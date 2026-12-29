@@ -231,6 +231,7 @@ fn parse(p: &Value) -> Result<Settings> {
     let mut flatten = flattener(&q, &[])?;
     flatten.discards_overprints = flatten.preserve_overprints && overprint == Overprint::Discard;
     flatten.preserve_overprints &= overprint == Overprint::Preserve;
+    flatten.prints_overprints = flatten.preserve_overprints;
     // The writer draws colorized images in their ink.
     flatten.keeps_colorize = true;
     let level = q.level.as_ref().map(super::dxf::text);
@@ -395,9 +396,9 @@ fn thumbnail_of(preview: &Rendered, rect: Rect) -> Result<Raster> {
 
 /// What the file carries to reopen: `doc` (with only artboard `board` when the file is one of
 /// several artboards), with linked images whole when `include_linked`, and without an Export for
-/// Screens folder outside the read roots ([`super::access::with_readable_settings_folder`]).
+/// Screens folder outside the read roots ([`super::access::for_native_file`]).
 fn native(doc: &Document, board: Option<usize>, include_linked: bool) -> std::result::Result<Vec<u8>, vectorcraft_format::FormatError> {
-    let doc = &*super::access::with_readable_settings_folder(doc);
+    let doc = &*super::access::for_native_file(doc, include_linked);
     let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(doc), ..Default::default() };
     let several = board.filter(|_| doc.artboards.len() > 1);
     if several.is_none() && !include_linked {

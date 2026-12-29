@@ -21,7 +21,8 @@ use craft::ui::fonts::FontRef;
 use craft::ui::primitives::{DataWidth, DocRun, DocText, Draw, PaintShape, StrokeWidth, TextRun};
 use craft::ui::runtime::env::Label;
 use craft::ui::style::{ComponentStyle, DataColor, StyleColor, StyleCx, TypeRole, UiTokens};
-use craft_geom::{BezPath, Point, Rect};
+use craft_geom::curvature::{CombTooth, MAX_COMB_TEETH, comb_closes, curvature_comb};
+use craft_geom::{BezPath, Point, Rect, SubPath};
 use egui::{Color32, CornerRadius, Pos2, Response, Vec2};
 use vectorcraft_doc::placed_document::reads_revision;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, SymbolBoxes};
@@ -420,21 +421,8 @@ pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) ->
             let reach = || slice_reach(&mut app.canvas.slice_reach, st.uid, &st.doc, inputs, interaction);
             st.doc.slice_layout(|_| st.plugin_effects.view(reach))
         });
-        // A single explicit slice needs only one membership check. For multiple slices, index the
-        // selection once rather than scanning it separately for each slice (auto slices have no id).
-        let selected = layout
-            .iter()
-            .filter_map(|a| a.id)
-            .nth(1)
-            .is_some()
-            .then(|| st.selection.slices.iter().chain(&st.selection.objects).copied().collect::<HashSet<_>>());
-        // A targeted layer's slice is selected alone, not the slices of the art its target selects.
-        let targeted = app.session.targeted_layer_slice();
-        let is_selected = |id| match (targeted, &selected) {
-            (Some(layer), _) => id == layer,
-            (None, Some(ids)) => ids.contains(&id),
-            (None, None) => st.selection.slices.contains(&id) || st.selection.objects.contains(&id),
-        };
+        let selected: HashSet<NodeId> =
+            if layout.iter().any(|a| a.id.is_some()) { st.selected_slice_ids().into_iter().collect() } else { HashSet::new() };
         let prefs = &app.session.prefs;
         m.slice_color = Some(Srgba::from(pref_color(&prefs.slice_line_color, Color32::from_rgb(0xff, 0x3f, 0x3f))));
         m.slice_numbers = prefs.show_slice_numbers;
@@ -446,7 +434,7 @@ pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) ->
             };
             // PLAN: `SliceItem::id` is `Option<u32>`; a stored slice's node id is `NodeId(u64)`.
             m.slices.push(SliceItem::new(a.number, a.id.and_then(|id| u32::try_from(id.0).ok()), a.rect, origin));
-            if a.id.is_some_and(is_selected) {
+            if a.id.is_some_and(|id| selected.contains(&id)) {
                 m.slice_selected.push(a.number);
             }
         }
@@ -1320,16 +1308,47 @@ pub(in crate::canvas) fn live_paint_gap_overlays(app: &mut VectorcraftApp) -> Ve
 /// Teeth View → Show Curvature Comb draws on each segment.
 const COMB_SAMPLES: usize = 16;
 /// The comb's length at zoom 1, in screen points squared: a curve that bends with a radius of
-/// 100 screen points has teeth 20 screen points long at any zoom. VectorCraft's own value.
+/// 100 screen points has teeth 20 screen points long at any zoom, before [`limited_tooth`].
+/// VectorCraft's own value.
 const COMB_SCALE: f64 = 2000.0;
+/// The length in screen points that no tooth passes.
+const COMB_LONGEST: f64 = 60.0;
+/// The same limit as a share of the longer side of the subpath's bounds.
+const COMB_LONGEST_SHARE: f64 = 0.15;
+
+/// The length of a tooth that the curvature alone would make `length` long, where no tooth passes
+/// `longest`: unchanged up to a third of `longest`, then nearer and nearer to `longest`, so a
+/// tighter bend still has a longer tooth.
+fn limited_tooth(length: f64, longest: f64) -> f64 {
+    let knee = longest / 3.0;
+    if length <= knee {
+        return length;
+    }
+    let room = longest - knee;
+    knee + room / (1.0 + room / (length - knee))
+}
+
+/// Shortens `teeth`, the comb of `sp`, to [`limited_tooth`] at `zoom`, so that they do not cover a
+/// path that is small on screen. The bounds are the box round the subpath's anchors and handles,
+/// which the anchor list keeps. They are the document's, so turning the canvas keeps the lengths.
+fn limit_comb(sp: &SubPath, teeth: &mut [CombTooth], zoom: f64) {
+    let Some(bounds) = sp.anchors.control_bounds() else { return };
+    let longest = COMB_LONGEST.min(COMB_LONGEST_SHARE * bounds.width().max(bounds.height()) * zoom);
+    for t in teeth {
+        let tooth = t.tip - t.at;
+        let length = tooth.hypot() * zoom;
+        if length > 0.0 {
+            t.tip = t.at + tooth * (limited_tooth(length, longest) / length);
+        }
+    }
+}
 
 /// View → Show Curvature Comb: on each selected path, and each path of a selected compound path, a
-/// tooth along the normal at evenly spaced points of every segment, as long as the curvature there,
-/// and a line through the teeth's tips, in the path's layer color. At most
-/// [`craft_geom::curvature::MAX_COMB_TEETH`] teeth in all, shared among the subpaths by their
+/// tooth along the normal at evenly spaced points of every segment, longer where the curvature is
+/// greater ([`COMB_SCALE`], [`limit_comb`]), and a line through the teeth's tips, in the path's
+/// layer color. At most [`MAX_COMB_TEETH`] teeth in all, shared among the subpaths by their
 /// number of segments, so a large selection gets fewer teeth everywhere.
 pub(in crate::canvas) fn curvature_comb_overlays(app: &VectorcraftApp, zoom: f64) -> Vec<Overlay> {
-    use craft_geom::curvature::{MAX_COMB_TEETH, comb_closes, curvature_comb};
     let Some(st) = app.session.active() else { return vec![] };
     if !(zoom.is_finite() && zoom > 0.0) {
         return vec![];
@@ -1356,7 +1375,8 @@ pub(in crate::canvas) fn curvature_comb_overlays(app: &VectorcraftApp, zoom: f64
     for (sp, color) in chosen {
         let extra = (spare as u128) * (sp.segment_count() as u128) / (total.max(1) as u128);
         let share = 2usize.saturating_add(usize::try_from(extra).unwrap_or(usize::MAX));
-        let teeth = curvature_comb(sp, COMB_SAMPLES, scale, share);
+        let mut teeth = curvature_comb(sp, COMB_SAMPLES, scale, share);
+        limit_comb(sp, &mut teeth, zoom);
         let mut envelope = BezPath::new();
         for t in &teeth {
             o.push(Overlay::Line { a: t.at, b: t.tip, color, dashed: false });

@@ -25,7 +25,9 @@ pub use classic::{CLASSIC_EXTRUDE, CLASSIC_ROTATE, ROTATE_SURFACES, SHADING_COLO
 pub(crate) mod bent_type;
 mod source;
 pub use source::{any_placed_document, shows_placed_document, three_d_document};
-pub(crate) use source::{placing_work, resolve, resolve_for, resolves_live, spend_sliced_anchors, spend_symbol_anchors, without_instance_pathfinder};
+pub(crate) use source::{
+    placing_work, resolve, resolve_for, resolves, resolves_live, spend_sliced_anchors, spend_symbol_anchors, without_instance_pathfinder,
+};
 
 pub(crate) mod graphics;
 pub use graphics::map_art::{
@@ -83,6 +85,11 @@ pub fn is_three_d(id: &str) -> bool {
 /// (Classic)?
 pub fn is_classic_three_d(id: &str) -> bool {
     id == CLASSIC_EXTRUDE || id == crate::CLASSIC_REVOLVE || id == CLASSIC_ROTATE
+}
+
+/// Does 3D effect `id` build solids or surfaces: is it one other than Rotate and Rotate (Classic)?
+pub fn is_solid_effect(id: &str) -> bool {
+    is_three_d(id) && !is_plane(id)
 }
 
 /// Does 3D effect `id` turn the art as a flat plane: Rotate or Rotate (Classic)?

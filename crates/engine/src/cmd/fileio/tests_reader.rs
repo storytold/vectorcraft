@@ -1693,7 +1693,7 @@ fn a_plot_with_a_long_prolog_that_does_not_fit_when_read_again_is_refused() {
     let read = s.prepare_place(&json!({"path": path.to_string_lossy()})).unwrap().read().unwrap();
     // About 708,661 pt square, which extends past the canvas at the moved artboard.
     write("IN;SP1;PA0,0;PD10000000,10000000;PU;");
-    s.execute("artboard.setProps", &json!({"index": 0, "x": 3899850, "y": -100})).unwrap();
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).artboards[0].rect = craft_geom::Rect::new(3_899_850.0, -100.0, 3_900_150.0, 100.0);
     let nodes = s.doc().unwrap().doc.node_count();
     let refused = s.place_read(read).unwrap_err().to_string();
     assert!(refused.contains("no art to place"), "{refused}");
