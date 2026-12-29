@@ -2184,13 +2184,14 @@ pub(super) fn unread_preview_key(link: &LinkInfo, preview: &[u8]) -> Option<Stri
 }
 
 /// Whether `key` is that of an image with `preview` whose `link` to the file at its path has never been
-/// read.
+/// read. The path is relative in a drawing that was opened and not placed: the file is beside it.
 fn is_unread_key(key: &str, link: &LinkInfo, preview: &[u8]) -> bool {
-    if !Path::new(&link.path).is_absolute() {
-        return false;
-    }
     unread_preview_key(link, preview).is_some_and(|preview_key| {
         let hash = hash_bytes(preview);
+        if !Path::new(&link.path).is_absolute() {
+            return matches_image_key(key, &preview_key)
+                || dropped_path(key).is_some_and(|stored| matches_image_key(key, &format!("{hash}{DROPPED_PATH}{stored}")));
+        }
         matches_image_key(key, &preview_key)
             || matches_image_key(key, &vectorcraft_eps::page_picture_key(&preview_key))
             // A path that a computer of another system did not know, and this one does.
