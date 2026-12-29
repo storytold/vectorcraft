@@ -743,13 +743,13 @@ fn has_own_overprint_flags(n: &Node, images: bool, characters: bool, stored_type
 }
 
 /// Whether a file that keeps overprints marks any paint of `n` itself ([`mode_overprints`]). Characters
-/// have no blend mode of their own. A paint of None, a stroke without a width and a white that `white`
-/// discards are not marked, nor is the paper white of an image, which puts no ink down.
+/// have no blend mode of their own. A paint of None, a fill or stroke at 0%, a stroke without a width and a
+/// white that `white` discards are not marked, nor is the paper white of an image, which puts no ink down.
 fn marks_overprint(n: &Node, white: &DiscardWhite) -> bool {
     let paints = |p: &Paint| !p.is_none() && !white.discards(p);
     let row = |i: &crate::AppearanceItem| {
         let drawn = !matches!(i, crate::AppearanceItem::Stroke(s) if s.width <= 0.0);
-        drawn && i.visible() && i.overprint() && mode_overprints(i.blend()) && paints(i.paint())
+        drawn && i.visible() && i.opacity() > 0.0 && i.overprint() && mode_overprints(i.blend()) && paints(i.paint())
     };
     let image = || n.extras().colorize.as_deref().is_some_and(|p| !white.paper_white(p));
     n.appearance.items.iter().any(row)

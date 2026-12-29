@@ -88,6 +88,11 @@ pub(super) fn character_overprints(overprints: bool, paint: &Paint, plate: bool,
 }
 
 impl PaintOverprint {
+    /// The overprint `on` of a fill or stroke at `opacity`. A clear one paints nothing that could overprint.
+    pub(super) fn object(on: bool, opacity: f32) -> Self {
+        Self::Object(on && opacity > 0.0)
+    }
+
     /// Whether the fill or stroke is set to overprint.
     fn asked(self) -> bool {
         match self {
@@ -2560,7 +2565,7 @@ impl Exporter<'_> {
                         continue;
                     }
                     self.warn_raster(&fl.effects, || "fills".into());
-                    let overprint = PaintOverprint::Object(fl.overprint);
+                    let overprint = PaintOverprint::object(fl.overprint, fl.opacity);
                     overprint.draw_non_contour(self, s, &fl.paint, fl.blend, |ex, s| {
                         if ex.area(s, (&path, bp), rule(r), &fl.paint, (fl.opacity, fl.blend, overprint), bounds, bounds, true, page) {
                             ex.warn_mesh_ink_loss(n);
@@ -2587,7 +2592,7 @@ impl Exporter<'_> {
                         continue;
                     }
                     self.warn_raster(&st.effects, || "strokes".into());
-                    let overprint = PaintOverprint::Object(st.overprint);
+                    let overprint = PaintOverprint::object(st.overprint, st.opacity);
                     self.stroke(s, (bp, source), &path, r, st, page, bounds, overprint, None);
                 }
             }
@@ -3852,10 +3857,11 @@ fn unpainted_path(s: &mut Surface, path: &BezPath, r: FillRule) {
     s.pop();
 }
 
-/// The warning for an overprinting paint of several objects whose opacity is written as an isolated group.
+/// The warning for overprinting paint in a fill, stroke, object or brush art that is written as an isolated group.
 pub(crate) const OPACITY_KNOCKS_OUT: &str = concat!(
-    "some see-through overprinting fills and strokes knock out what is below them: their brush art blends or holds too many objects to check, ",
-    "their gradient along or across a stroke has translucent colors, or the file can't hold transparency or a mask over the page"
+    "some overprinting paint in see-through or blending fills, strokes, objects and groups knocks out what is below it: ",
+    "it is in brush art that blends, isolates blending or holds too many objects to check, ",
+    "its gradient along or across a stroke has translucent colors, or the file can't hold transparency or a mask over the page"
 );
 
 /// The warning for a knockout group whose elements are too many to draw through soft masks: it is

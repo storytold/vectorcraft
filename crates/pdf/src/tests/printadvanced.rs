@@ -394,9 +394,9 @@ fn flattening_gets_the_answer_of_a_job_with_hidden_rows_and_nested_brush_names()
     assert_eq!(answers(&d), [true; 2], "the same brush overprints when the document stroke uses it directly");
 }
 
-/// Paint that is set to overprint and puts nothing down is not marked: a paint of None, a stroke without a
-/// width, a white that Discard White Overprint knocks out, and the members of a compound path, which its own
-/// fills and strokes paint.
+/// Paint that is set to overprint and puts nothing down is not marked: a paint of None, a fill or stroke at
+/// 0%, a stroke without a width, a white that Discard White Overprint knocks out, and the members of a
+/// compound path, which its own fills and strokes paint.
 #[test]
 fn flattening_gets_the_answer_of_a_job_with_overprinting_rows_that_paint_nothing() {
     let black = || Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
@@ -428,6 +428,12 @@ fn flattening_gets_the_answer_of_a_job_with_overprinting_rows_that_paint_nothing
     assert_eq!(answers_with(&fill(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)))), [false; 2], "a discarded white");
     assert_eq!(answers_with(&stroke(2.0)), [true; 2]);
     assert_eq!(answers_with(&stroke(0.0)), [false; 2], "a stroke without a width");
+    assert_eq!(answers_with(&|n| n.appearance.fill_mut().unwrap().opacity = 0.0), [false; 2], "a clear fill");
+    let clear_stroke = |n: &mut Node| {
+        stroke(2.0)(n);
+        n.appearance.stroke_mut().unwrap().opacity = 0.0;
+    };
+    assert_eq!(answers_with(&clear_stroke), [false; 2], "a clear stroke");
     assert_eq!(answers_with(&compound(true)), [true; 2]);
     assert_eq!(answers_with(&compound(false)), [false; 2], "only a member of the compound path is set to overprint");
 }

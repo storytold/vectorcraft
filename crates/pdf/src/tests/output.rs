@@ -2247,10 +2247,39 @@ fn overprinting_colors_that_are_no_ink_values_knock_out_with_a_warning() {
         ("a spot ink in an RGB document", rgb, ink, true, plain.clone(), [0, 0]),
         ("RGB separated in a CMYK document", cmyk, Paint::solid(red), true, plain.clone(), [0, 0]),
         ("a gray in a CMYK document", cmyk, Paint::solid(gray), true, plain, [0, 0]),
-        ("CMYK with a profile", cmyk, Paint::solid(cyan), true, tagged, [1, 0]),
+        ("CMYK with a profile", cmyk, Paint::solid(cyan), true, tagged.clone(), [1, 0]),
+        ("all four inks with a profile", cmyk, Paint::solid(Color::cmyk(0.5, 0.5, 0.5, 0.5)), true, tagged, [0, 0]),
         ("RGB in PDF/A", rgb, Paint::solid(red), true, json!({"standard": "pdfA2b"}), [0, 1]),
     ] {
         assert_eq!(written(mode, paint, overprint, set), warnings, "{case}");
+    }
+}
+
+/// Overprinting paint at 0%, its own or that of its object, shows nothing, so the export does not warn that
+/// it knocks out.
+#[test]
+fn clear_overprinting_paint_gives_no_warning() {
+    use crate::export::{PDFA_KNOCKS_OUT, SOLIDS_KNOCK_OUT};
+    let written = |paint_opacity: f32, object_opacity: f32, set: Value| {
+        let red = || Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+        let mut d = Document::new(200.0, 100.0);
+        d.color_mode = ColorMode::Rgb;
+        let mut look = Appearance::basic(red(), red(), 4.0);
+        let fill = look.fill_mut().unwrap();
+        (fill.overprint, fill.opacity) = (true, paint_opacity);
+        let stroke = look.stroke_mut().unwrap();
+        (stroke.overprint, stroke.opacity) = (true, paint_opacity);
+        let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), look);
+        n.opacity = object_opacity;
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, n).unwrap();
+        let r = standard_pdf(&d, set);
+        [SOLIDS_KNOCK_OUT, PDFA_KNOCKS_OUT].map(|warning| r.warnings.iter().filter(|w| *w == warning).count())
+    };
+    for (paint, object, plain, pdfa) in [(1.0, 1.0, [1, 0], [0, 1]), (0.0, 1.0, [0, 0], [0, 0]), (1.0, 0.0, [0, 0], [0, 0])] {
+        let case = format!("paint at {paint}, object at {object}");
+        assert_eq!(written(paint, object, json!({})), plain, "{case}");
+        assert_eq!(written(paint, object, json!({"standard": "pdfA2b"})), pdfa, "{case}, PDF/A");
     }
 }
 

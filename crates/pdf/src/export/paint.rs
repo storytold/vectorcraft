@@ -703,12 +703,13 @@ impl Exporter<'_> {
 
     /// Warn when `c`, the solid color of overprinting paint, sets the plates of process inks it has none of.
     /// Only a DeviceCMYK color leaves them as they are, with the overprint mode of the file, and no color
-    /// does in PDF/A.
+    /// does in PDF/A. Art that shows nothing ([`Exporter::unseen_art`]) loses no overprint.
     fn warn_solid_knocks_out(&mut self, c: &Color) {
+        if self.unseen_art || self.leaves_an_ink_out([*c]) == Some(false) {
+            return;
+        }
         if self.out.standard == Standard::PdfA2b {
-            if self.leaves_an_ink_out([*c]) != Some(false) {
-                self.warn(PDFA_KNOCKS_OUT);
-            }
+            self.warn(PDFA_KNOCKS_OUT);
             return;
         }
         let keeps = match self.page_color(c) {
