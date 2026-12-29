@@ -84,6 +84,12 @@ impl Parts {
     }
 }
 
+/// Whether `p` is a diamond gradient that may be drawn as four linear ones ([`Exporter::diamond`]). One that is
+/// drawn as pixels counts too.
+pub(super) fn in_quadrants(p: &Paint) -> bool {
+    matches!(p, Paint::Gradient(g) if g.gradient.kind == GradientKind::Diamond) && opaque_paint(p)
+}
+
 impl Exporter<'_> {
     /// The group that `n` needs at full opacity. `masked`: an opacity mask is opened for it, which makes
     /// it a group that does not isolate. `knockout`: its members knock each other out.
@@ -309,9 +315,8 @@ impl Exporter<'_> {
     fn paint_parts(&self, p: &Paint, opacity: f32, parts: &mut Parts) {
         if !parts.several && opacity >= 1.0 {
             parts.several = match p {
-                Paint::Gradient(g) => g.gradient.kind == GradientKind::Diamond && opaque_paint(p),
                 Paint::Pattern { pattern, xf } => self.pattern_has_parts(pattern, *xf, parts),
-                _ => false,
+                _ => in_quadrants(p),
             };
         }
     }

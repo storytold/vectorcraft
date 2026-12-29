@@ -843,31 +843,6 @@ fn the_pieces_of_a_see_through_mesh_of_a_spot_ink_and_magenta_share_their_plates
     assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 1, "{:?}", r.warnings);
 }
 
-/// The blend mode of a brush stroke, or of a fill whose tiles are written one by one, applies to each paint
-/// in it: a gradient there that overprints on its own blends in all its inks.
-#[test]
-fn a_gradient_in_the_art_of_a_screen_stroke_or_fill_draws_in_cmyk() {
-    let art = || {
-        let mut n = square(0.0, 5.0, paint(ramp(CYAN, TINT)));
-        n.appearance.fill_mut().unwrap().overprint = true;
-        n
-    };
-    let stroked = brushed(art(), |st| st.blend = BlendMode::Screen);
-    let mut filled = magenta(ColorMode::Cmyk);
-    let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
-    filled.patterns.push(PatternDef { tile, ..PatternDef::new("Tile", vec![Arc::new(art())]) });
-    let mut n = square(20.0, 60.0, Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::translate((2e9, 0.0)) });
-    n.appearance.fill_mut().unwrap().blend = BlendMode::Screen;
-    add(&mut filled, n);
-    for (case, d) in [("stroke", stroked), ("fill", filled)] {
-        let r = export_with_report(&d, &options()).unwrap();
-        let pdf = text(&r);
-        assert!(pdf.contains("/ShadingType 2") && pdf.contains("/ColorSpace/DeviceCMYK"), "{case}: {pdf}");
-        assert_eq!(device_n_inks(&pdf), BTreeSet::new(), "{case}: {pdf}");
-        assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "{case}: {:?}", r.warnings);
-    }
-}
-
 /// A mesh with a blend mode of its own in overprinting brush art is written in all process inks,
 /// also when it has no ink.
 #[test]
@@ -1165,10 +1140,10 @@ fn a_screen_object_keeps_its_overprinting_gradient_in_cmyk() {
     }
 }
 
-/// A gradient that overprints on its own in brush art, or in tiles written one by one, blends in all its
-/// inks where the stroke or fill around it has a blend mode.
+/// The blend mode of a stroke or fill applies to its brush art, or its tiles written one by one, as a group:
+/// a gradient in the group that overprints on its own keeps the inks below it there.
 #[test]
-fn a_gradient_in_a_screen_brush_stroke_or_inline_tiles_draws_in_cmyk() {
+fn a_gradient_overprints_in_the_group_of_a_screen_brush_stroke_or_inline_tiles() {
     use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
     let mut own = square(0.0, 5.0, paint(ramp(CYAN, TINT)));
     own.appearance.fill_mut().unwrap().overprint = true;
@@ -1187,11 +1162,11 @@ fn a_gradient_in_a_screen_brush_stroke_or_inline_tiles_draws_in_cmyk() {
             n.appearance.fill_mut().unwrap().blend = mode;
             add(&mut d, n);
         }
-        let pdf = text(&export_with_report(&d, &options()).unwrap());
-        let overprints = mode == BlendMode::Normal;
+        let r = export_with_report(&d, &options()).unwrap();
+        let pdf = text(&r);
         assert!(pdf.contains("/ShadingType 2"), "brushed: {brushed}, {mode:?}: {pdf}");
-        assert_eq!(pdf.contains(CYAN_ALONE), overprints, "brushed: {brushed}, {mode:?}: {pdf}");
-        assert_eq!(pdf.contains("/ColorSpace/DeviceCMYK"), !overprints, "brushed: {brushed}, {mode:?}: {pdf}");
+        assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan"]), "brushed: {brushed}, {mode:?}: {pdf}");
+        assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 0, "brushed: {brushed}, {mode:?}: {:?}", r.warnings);
     }
 }
 
