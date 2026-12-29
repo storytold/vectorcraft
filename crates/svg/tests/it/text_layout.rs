@@ -1963,10 +1963,20 @@ fn layout_spacing_places_each_character() {
 /// spaces as the layout does.
 #[test]
 fn underlined_type_with_layout_spacing_is_outlined() {
-    let optical = CharStyle { optical_kerning: true, ..style(9.0) };
-    let runs = vec![run("AVA To\n", optical), run("Tomorrow", CharStyle { underline: true, ..style(9.0) })];
+    let optical = run("AVA To\n", CharStyle { optical_kerning: true, ..style(9.0) });
+    let underlined = CharStyle { underline: true, ..style(9.0) };
+    let runs = vec![optical.clone(), run("Tomorrow", underlined.clone())];
     let out = vectorcraft_svg::export_full(&area_doc(runs, 280.0, Justify::Left), &ExportOptions::default(), None);
     assert!(out.svg.contains(">Tomorrow</tspan>") && out.warnings.is_empty(), "{:?} {}", out.warnings, out.svg);
+
+    let runs = vec![optical, run("aa bb", underlined.clone())];
+    let justified = with_type(area_doc(runs, 280.0, Justify::Left), |t| {
+        let spread = vectorcraft_doc::ParaStyle { justify: Justify::JustifyAll, ..t.para.clone() };
+        t.set_paragraph_styles(vec![t.para.clone(), spread]);
+    });
+    let out = vectorcraft_svg::export_full(&justified, &ExportOptions::default(), None);
+    assert!(out.svg.contains("<text") && out.warnings.is_empty(), "{:?} {}", out.warnings, out.svg);
+
     let whole = LAYOUT_SPACING.into_iter().filter(|(name, _)| !name.starts_with("Optical"));
     for (name, edit) in whole {
         for (underline, strikethrough) in [(true, false), (false, true), (false, false)] {
@@ -1980,8 +1990,8 @@ fn underlined_type_with_layout_spacing_is_outlined() {
         }
     }
 
-    let underlined = CharStyle { underline: true, ..style(9.0) };
-    let tab = area_doc(vec![run("i\tT", underlined.clone())], 280.0, Justify::Left);
+    // At 9 pt, the advance of o rounds up from 4.878 pt to 5 pt, leaving a gap before the tab.
+    let tab = area_doc(vec![run("o\tT", underlined.clone())], 280.0, Justify::Left);
     let mut inline = area_doc(
         vec![run("i", underlined.clone()), TextRun::inline(vectorcraft_doc::InlineArt::new("Square"), style(9.0)), run("T", underlined)],
         280.0,
@@ -1993,11 +2003,11 @@ fn underlined_type_with_layout_spacing_is_outlined() {
         vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
     );
     inline.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
-    for (separator, plain) in [("tab", tab), ("inline graphic", inline)] {
+    for (separator, plain, first) in [("tab", tab, "o"), ("inline graphic", inline, "i")] {
         let d = with_type(plain, |t| t.fractional_widths = false);
         let out = vectorcraft_svg::export_full(&d, &ExportOptions::default(), None);
         let drawn = viewer_glyph_positions(&out.svg, &[]);
-        assert_eq!(drawn.iter().map(|(text, _, _)| text.as_str()).collect::<Vec<_>>(), ["i", "T"], "{separator}: {}", out.svg);
+        assert_eq!(drawn.iter().map(|(text, _, _)| text.as_str()).collect::<Vec<_>>(), [first, "T"], "{separator}: {}", out.svg);
         assert!(out.warnings.is_empty(), "{separator}: {:?}", out.warnings);
     }
 

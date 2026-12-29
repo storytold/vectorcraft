@@ -213,26 +213,31 @@ fn letters_set_apart_by_optical_kerning_keep_their_own_advances() {
 
 /// The 32nd paragraph of a lettered list is numbered "ff.", whose letters join: with spacing that is the
 /// layout's own, also when only the marker has it, the type is written as outlines. Without that
-/// spacing, and in a list that ends at "ee.", it is live text.
+/// spacing, with fewer `<tspan>` elements, and in a list that ends at "ee.", it is live text.
 #[test]
 fn a_marker_with_a_ligature_and_layout_spacing_is_outlined() {
     use vectorcraft_doc::text::NumberStyle;
-    let written = |paragraphs: usize, optical_kerning: bool, kerning: Option<f64>, fractional_widths: bool| {
+    let written = |paragraphs: usize, optical_kerning: bool, kerning: Option<f64>, fractional_widths: bool, fewer_tspans: bool| {
         let st = CharStyle { optical_kerning, kerning, ..style() };
         let mut t = TextObject::point(Point::new(20.0, 20.0), "x\n".repeat(paragraphs).trim_end(), st);
         t.para.list = Some(ParaList::numbered(NumberStyle::LowerLetters));
         t.fractional_widths = fractional_widths;
-        let out = crate::export_full(&doc_of(t, vec![]), &crate::ExportOptions::default(), None);
+        let out = crate::export_full(&doc_of(t, vec![]), &crate::ExportOptions { fewer_tspans, ..Default::default() }, None);
         (out.svg.contains("<text"), out.warnings.len())
     };
     for (optical_kerning, kerning, fractional_widths, outlined) in
         [(false, None, true, false), (false, None, false, true), (true, None, true, true), (true, Some(10.0), true, true)]
     {
-        let got = [31, 32].map(|paragraphs| written(paragraphs, optical_kerning, kerning, fractional_widths));
+        let got = [31, 32].map(|paragraphs| written(paragraphs, optical_kerning, kerning, fractional_widths, false));
         assert_eq!(
             got,
             [(true, 0), (!outlined, usize::from(outlined))],
             "optical {optical_kerning}, kerning {kerning:?}, fractional widths {fractional_widths}"
+        );
+        assert_eq!(
+            written(32, optical_kerning, kerning, fractional_widths, true),
+            (true, 0),
+            "fewer tspans, optical {optical_kerning}, kerning {kerning:?}, fractional widths {fractional_widths}"
         );
     }
 }

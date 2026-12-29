@@ -1559,6 +1559,9 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
     // Insert Aki and Tsume move characters from where a reader draws them, with `fewer` too.
     let aki = t.runs.iter().any(|r| r.style.aki_left != 0.0 || r.style.aki_right != 0.0 || r.style.tsume != 0.0);
     let own_spacing = !fewer && layout_spaces(t, lay);
+    let marker_chars: HashMap<usize, &str> = own_spacing
+        .then(|| lay.markers.iter().filter(|m| layout_spaces_marker(t, lay, m)).filter_map(|m| marker_characters(t, lay, m)).flatten().collect())
+        .unwrap_or_default();
     for line in &lay.lines {
         let drawn_by = lines_by(lay, line);
         let para = plain.as_bytes().get(..line.start).map_or(0, |b| b.iter().filter(|&&c| c == b'\n').count());
@@ -1582,9 +1585,9 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
         let mut cluster = None;
         // A list marker's glyphs write its characters and then a tab (glyph `i` of the layout).
         let source = |i: usize, g: &vectorcraft_text::PositionedGlyph| {
-            own_spacing
-                .then(|| marker_character(t, lay, i))
-                .flatten()
+            marker_chars
+                .get(&i)
+                .copied()
                 .or_else(|| lay.marker_text(i))
                 .unwrap_or_else(|| if g.len == 0 { drawn_hyphen(g).unwrap_or("-") } else { plain.get(g.byte..g.byte + g.len).unwrap_or("") })
         };
@@ -1738,8 +1741,13 @@ fn text_lines(t: &TextObject, lay: &vectorcraft_text::TextLayout, fewer: bool) -
 /// off) and Optical kerning, which a kerning value replaces in all but the list markers.
 fn layout_spaces(t: &TextObject, lay: &vectorcraft_text::TextLayout) -> bool {
     t.whole_widths().is_some()
-        || t.runs.iter().any(|r| !r.text.is_empty() && r.style.optical_kerning && r.style.kerning.is_none())
+        || t.runs.iter().any(|r| !r.text.is_empty() && layout_spaces_run(t, &r.style))
         || lay.markers.iter().any(|m| layout_spaces_marker(t, lay, m))
+}
+
+/// Whether the layout spaces the run's characters with whole-point advances or Optical kerning.
+fn layout_spaces_run(t: &TextObject, st: &CharStyle) -> bool {
+    t.whole_widths().is_some() || (st.optical_kerning && st.kerning.is_none())
 }
 
 /// [`layout_spaces`] for the characters of list marker `m`, which has no kerning value
@@ -1768,13 +1776,6 @@ fn layout_spacing_outlines(t: &TextObject, lay: &vectorcraft_text::TextLayout, l
     )
 }
 
-/// The one character glyph `i` of `lay` draws of its list marker, which the layout spaces itself. `None`
-/// for the marker's tab and for any other glyph.
-fn marker_character<'a>(t: &TextObject, lay: &'a vectorcraft_text::TextLayout, i: usize) -> Option<&'a str> {
-    let m = lay.marker_of(i).filter(|m| layout_spaces_marker(t, lay, m))?;
-    marker_characters(t, lay, m)?.into_iter().find_map(|(j, c)| (j == i).then_some(c))
-}
-
 /// The glyphs of list marker `m` (their places in `lay`), its tab left out, each with the character it
 /// draws. `None` when a reader would not draw the characters with the same glyphs one at a time: the
 /// font joins them or draws one by those beside it.
@@ -1797,14 +1798,14 @@ fn marker_characters<'a>(t: &TextObject, lay: &vectorcraft_text::TextLayout, m: 
 fn breaks_decorations(t: &TextObject, line: &Line) -> bool {
     line.segs.windows(2).any(|pair| {
         let [a, b] = pair else { return false };
-        if a.marker || b.marker || a.text.ends_with('\t') {
+        if a.marker || b.marker || a.text.ends_with('\t') || b.text.starts_with('\t') {
             return false;
         }
         let runs = t.runs.get(a.run..=b.run).unwrap_or_default();
         let Some((first, last)) = runs.first().zip(runs.last()) else { return false };
         let (first, last) = (&first.style, &last.style);
         let continues = (first.underline && last.underline) || (first.strikethrough && last.strikethrough);
-        if !continues || runs.iter().any(|r| r.inline.is_some()) {
+        if !continues || !layout_spaces_run(t, first) || runs.iter().any(|r| r.inline.is_some()) {
             return false;
         }
         let gap = b.x - (a.x + a.advance * a.scale);
