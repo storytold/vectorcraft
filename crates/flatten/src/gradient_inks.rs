@@ -43,7 +43,7 @@ pub struct InkLayers {
     /// opacity mask, unless it is opaque.
     pub opacity: Option<Gradient>,
     /// Whether some colors look different than in the gradient: process colors with a spot ink in the
-    /// layer above, and the inks of a Perceptual gradient, which become tints.
+    /// layer above, and the tints of a Perceptual gradient and between a Lab ink and white.
     pub shifted: bool,
 }
 
@@ -273,7 +273,11 @@ pub fn ink_layers(d: &Document, g: &Gradient, parts: InkParts) -> Option<InkLaye
     };
     let opacity = see_through.then(|| with_stops(g, stops.iter().map(|m| GradientStop::new(m.offset, Color::gray(1.0 - m.opacity))).collect()));
     let above = |w: &[Mix]| (0..names.len()).any(|i| layer_of[i] > 0 && w.iter().any(|m| m.spots[i] > NO_INK));
+    // White beside a Lab ink mixes with it on screen, and its tints in Lab.
+    let lab = |s: &GradientStop| s.swatch.as_ref().is_some_and(|n| matches!(spot_color(d, n), Some(Color::Lab { .. })));
+    let lab_to_white = g.stops.windows(2).any(|w| (lab(&w[0]) && w[1].swatch.is_none()) || (lab(&w[1]) && w[0].swatch.is_none()));
     let shifted = (!names.is_empty() && !g.method.is_classic())
+        || lab_to_white
         || stops.windows(2).any(|w| w[0].offset < w[1].offset && w.iter().any(Mix::prints_process) && above(w));
     Some(InkLayers { layers: (0..count).map(layer).collect(), opacity, shifted })
 }
