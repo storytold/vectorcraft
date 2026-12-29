@@ -2584,9 +2584,11 @@ fn kept_read(key: &str) -> Option<KeptRead> {
         return read.map(prepared);
     }
     prepared_read(key, None).map(prepared).or_else(|| {
+        let plain = unnumbered_nested(key);
         let mut cache = cache();
-        let mut last = |key: &str| cache.last(key, false).or_else(|| cache.last(key, true));
-        last(key).or_else(|| last(&unnumbered_nested(key)?))
+        // A read of the file under either name comes before a preview.
+        let mut last = |preview: bool| [Some(key), plain.as_deref()].into_iter().flatten().find_map(|key| cache.last(key, preview));
+        last(false).or_else(|| last(true))
     })
 }
 
@@ -5905,6 +5907,11 @@ pub(crate) mod tests {
         for doc in [&d, &copy] {
             assert!(Arc::ptr_eq(&numbered.art_read(Some(doc)).0.unwrap(), &kept));
         }
+        // A preview kept under the numbered name does not stand in for the file.
+        let mut png = vec![];
+        image::RgbaImage::new(8, 4).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+        assert!(read_preview(&numbered.key, kept.frame, &Arc::new(png)).unwrap().preview);
+        assert!(Arc::ptr_eq(&kept_read(&numbered.key).unwrap().read, &kept));
     }
 
     /// The numbers go from the names of all the files around a nested one, and from no others.
