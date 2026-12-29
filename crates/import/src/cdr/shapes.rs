@@ -56,8 +56,10 @@ pub(super) struct Builder {
     pub(super) doc: Document,
     /// What mapping left out, as the reader's warning kinds.
     pub(super) notes: Vec<Warning>,
-    /// A page side was cut to the longest artboard side.
+    /// A page side was cut to the longest one ([`super::MAX_PAGE_SIDE`]).
     pub(super) pages_cut: bool,
+    /// A page side was made as long as the shortest one ([`super::MIN_PAGE_SIDE`]).
+    pub(super) pages_enlarged: bool,
     /// What copies of master art onto the pages may still take ([`super::MAX_MASTER_COPIES`] at
     /// the start).
     pub(super) copies_left: usize,
@@ -192,6 +194,7 @@ impl Builder {
             doc,
             notes: Vec::new(),
             pages_cut: false,
+            pages_enlarged: false,
             copies_left: chunks.count(super::MAX_MASTER_COPIES),
             room: super::room::Room::in_chunks(chunks),
             guide_list: Vec::new(),
@@ -1048,7 +1051,7 @@ mod tests {
                 (&[], &[]),
                 super::super::Portion::default(),
                 super::super::note,
-                super::super::PAGES_CUT,
+                (super::super::PAGES_CUT, super::super::PAGES_ENLARGED),
                 super::super::BITMAPS_CUT,
                 None,
             )

@@ -355,6 +355,8 @@ fn place_repainted_instances_bounded(doc: &mut Document, overprint_black: bool, 
     {
         return SeparationLosses::default();
     }
+    // Placed art can have another box, and the type that shows a symbol inline keeps its layout.
+    doc.keep_inline_sizes_of(&doc.clone());
     let held: i128 = doc.layers.iter().map(|n| n.count_with_masks() as i128).sum();
     let mut placing = Placing {
         holders,

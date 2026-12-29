@@ -217,7 +217,7 @@ pub(super) fn live_art(out: &mut Document, report: &mut FlattenReport) -> Vec<(S
         if !done.insert(name.clone()) {
             continue;
         }
-        report.in_definition(&name, |report| {
+        report.in_definition(false, &name, |report| {
             let live = std::mem::replace(&mut report.groups_live, true);
             let art = Arc::make_mut(&mut symbol.art);
             staged_masks(out, art, report);

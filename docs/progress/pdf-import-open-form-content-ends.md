@@ -1,0 +1,1 @@
+PDF import: an unpainted path, an unfinished clip and marked content that a form leaves open end with the form. Before, a hidden sequence that a form left open also hid the art drawn after the form, up to the next end of a sequence. Headline numbers unchanged.
