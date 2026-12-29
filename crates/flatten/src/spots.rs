@@ -675,6 +675,8 @@ struct Found<'a> {
     /// Those of `on_process_plates` in the art ([`Spots::process_plates`], [`Spots::registration`]).
     process_plates: BTreeSet<String>,
     overprinting_plates: BTreeSet<String>,
+    /// The symbols looked at, and whether art in them overprints ([`Self::symbol_overprints`]).
+    overprinting_symbols: BTreeMap<String, bool>,
     registration: bool,
     symbols: BTreeSet<String>,
     patterns: BTreeSet<String>,
@@ -772,9 +774,11 @@ impl Found<'_> {
                         })
                 }
                 NodeKind::SymbolInstance { symbol, .. } => {
-                    // The art that a paint of the instance colors can overprint.
-                    n.appearance.items.iter().for_each(|i| self.overprinting(i.paint()));
-                    e.symbol_overrides.iter().flat_map(|o| [&o.fill, &o.stroke]).flatten().for_each(|p| self.overprinting(p));
+                    // The paints of the instance overprint only as the art that they color does.
+                    if self.symbol_overprints(d, symbol) {
+                        n.appearance.items.iter().for_each(|i| self.overprinting(i.paint()));
+                        e.symbol_overrides.iter().flat_map(|o| [&o.fill, &o.stroke]).flatten().for_each(|p| self.overprinting(p));
+                    }
                     e.symbol_overrides
                         .iter()
                         .all(|o| o.blend.is_none_or(|mode| self.takes(mode)) && [&o.fill, &o.stroke].into_iter().flatten().all(|p| self.paint(d, p)))
@@ -831,6 +835,37 @@ impl Found<'_> {
         g.method.is_hue()
             && g.kind != GradientKind::Freeform
             && g.stops.windows(2).any(|w| w.iter().any(linked) && stops_need_color_mix(g.method, &w[0], &w[1]))
+    }
+
+    /// Whether a fill, stroke, character or image color in the art of symbol `name`, or of a symbol in it,
+    /// overprints.
+    fn symbol_overprints(&mut self, d: &Document, name: &str) -> bool {
+        if self.on_process_plates.is_empty() {
+            return false;
+        }
+        if let Some(&known) = self.overprinting_symbols.get(name) {
+            return known;
+        }
+        let (mut names, mut seen, mut found) = (vec![name.to_owned()], BTreeSet::new(), false);
+        while let Some(next) = names.pop().filter(|_| !found) {
+            let Some(symbol) = d.symbols.iter().find(|s| s.name == next) else { continue };
+            if !seen.insert(next) {
+                continue;
+            }
+            found = symbol.art.has_overprint();
+            symbol.art.walk(&mut |n| match &n.kind {
+                NodeKind::Text(t) => {
+                    for r in t.runs.iter() {
+                        found |= r.style.overprint_fill || r.style.overprint_stroke;
+                        names.extend(r.inline.as_ref().map(|a| a.symbol.clone()));
+                    }
+                }
+                NodeKind::SymbolInstance { symbol, .. } => names.push(symbol.clone()),
+                _ => {}
+            });
+        }
+        self.overprinting_symbols.insert(name.to_owned(), found);
+        found
     }
 
     /// Note the resources of symbol `name` and what its art shows, as [`Self::visit`] does.
