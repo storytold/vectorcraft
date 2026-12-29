@@ -1625,9 +1625,9 @@ mod tests {
         let k = 5.0_f64.sqrt();
         let near = |(w, h): (f64, f64), want: (f64, f64)| (w - want.0).abs() < 1e-6 && (h - want.1).abs() < 1e-6;
         for (what, n, want) in [
-            ("a corner cell", &members[1], (1.0, 1.0)),
-            ("the middle column", &members[2], (k / 5.0, k)),
-            ("across a guide", &members[3], (1.0, 1.0)),
+            ("a corner cell", &*members[1], (1.0, 1.0)),
+            ("the middle column", &*members[2], (k / 5.0, k)),
+            ("across a guide", &*members[3], (1.0, 1.0)),
             ("a symbol in the middle column", art(&d, shows(&members[4])), (2.0 * k, 10.0 * k)),
         ] {
             assert!(near(first_corner(n), want), "{what}: {:?}", first_corner(n));
