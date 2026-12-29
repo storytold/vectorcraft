@@ -320,6 +320,12 @@ enum Use {
     OtherArtboard,
     /// By an object with a drop shadow on an artboard that is not exported.
     OtherArtboardShadowed,
+    /// By a member of a group with Offset Path.
+    Reshaped,
+    /// By a member of a group with Offset Path on an artboard that is not exported.
+    OtherArtboardReshaped,
+    /// By a member of a group with Offset Path in a symbol, on an artboard that is not exported.
+    OtherArtboardReshapedInSymbol,
     /// By the brush that a stroke draws with.
     Brush,
     /// By nothing, while a brush of the same name that no stroke draws with is in the document.
@@ -419,6 +425,18 @@ fn strip_is_named(pattern: bool, used: Use, strip_effects: Vec<Effect>) -> bool 
                 user = with(user, shadow());
             }
             add(&mut d, user);
+        }
+        Use::Reshaped | Use::OtherArtboardReshaped | Use::OtherArtboardReshapedInSymbol => {
+            let offset = Effect { id: "path.offsetPath".into(), params: json!({"offset": 1}), visible: true };
+            let mut object = with(Node::group(d.alloc_id(), vec![Arc::new(user)]), offset);
+            if matches!(used, Use::OtherArtboardReshapedInSymbol) {
+                d.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(object), dynamic: false });
+                object = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: Affine::IDENTITY });
+            }
+            if !matches!(used, Use::Reshaped) {
+                object.transform(Affine::translate((0.0, 200.0)), false);
+            }
+            add(&mut d, object);
         }
         Use::Brush => {
             let line = brushed_line(&mut d, user);
@@ -564,6 +582,15 @@ fn pdf_resolution_cap_names_the_symbols_and_patterns_in_the_brush_of_a_stroke() 
 fn pdf_resolution_cap_names_the_art_of_a_shadowed_symbol_instance_only_on_the_exported_artboard() {
     for (used, named) in [(Use::Shadowed, true), (Use::TransparentShadowed, false), (Use::OtherArtboardShadowed, false)] {
         assert_eq!(strip_is_named(false, used, vec![hard_blur()]), named, "{used:?}");
+    }
+}
+
+/// A group whose effects reshape the image in the symbol that its member shows makes an image of its own,
+/// which counts only when the exported artboard shows the group, or the symbol instance that the group is in.
+#[test]
+fn pdf_resolution_cap_names_the_art_that_a_group_reshapes_only_on_the_exported_artboard() {
+    for (used, named) in [(Use::Reshaped, true), (Use::OtherArtboardReshaped, false), (Use::OtherArtboardReshapedInSymbol, false)] {
+        assert_eq!(strip_is_named(false, used, moved_image()), named, "{used:?}");
     }
 }
 

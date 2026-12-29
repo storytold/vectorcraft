@@ -22165,11 +22165,17 @@ effect, Vector Bevel or Vector Halftone, or other effects, fills or strokes of i
 PDF and SVG export write each instance of the symbol as a group in which those effects reshape the art before the
 images are made. Type in that group is written as outlines. A geometry effect other than Transform, or a Pathfinder
 effect, on a group or layer also reshapes the art of the symbols whose instances it holds before the images are made,
-and so does such a geometry effect on a symbol instance, blend, repeat or Intertwine group. An instance of a symbol
+and so does such a geometry effect on a symbol instance, blend, repeat or Intertwine group. The images that an effect
+of that last kind makes do not count against the limits. These effects do the same on an object in a blend, repeat or
+Intertwine group, which is then written as a group within the limits above. When it holds placed images only through
+symbols and not all the images these effects make fit, it stays as it is, with the images of the symbols. An instance
+of a symbol
 that shows itself or holds a 3D effect stays an instance in such a group, and its images keep their shape.
-The instances in a group past the limits also show the images of their symbols. If the group has a Pathfinder effect
+The instances in a group past the limits also show the images of their symbols, except those inside a member group
+with a Pathfinder effect or a compound shape, whose art is still reshaped. If the group itself has a Pathfinder effect
 or is a compound shape, the group's effects apply to the finished images. Otherwise, the effects still reshape the art
-of the other members before their images are made. An instance past the limits and an inline graphic show the images
+of the other members before their images are made. In the opacity mask of an object in a symbol, blend, repeat or
+Intertwine group, the effects of a group apply to the finished images of the symbols it shows. An instance past the limits and an inline graphic show the images
 made for the art of the symbol. A color adjustment on a group, layer, symbol instance, blend, repeat or Intertwine
 group recolors the art before these images are made, so the white background of Rasterize stays white. The images in a
 symbol instance past the limits of images, places and pixels are made of its moved and recolored art. When the art of

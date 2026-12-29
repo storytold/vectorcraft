@@ -14,6 +14,7 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
+use vectorcraft_doc::live::shows_hidden_members;
 use vectorcraft_doc::{Document, Node, NodeKind, Symbol};
 use vectorcraft_render::effects;
 
@@ -59,7 +60,7 @@ impl StagedSymbols {
         let free = (0..=used.len()).find(|i| !used.contains(i)).unwrap_or_default();
         found.prefix = format!("{LIVE}{free}:");
         let moving = |s: &Symbol| found.moving.contains(&s.name);
-        let groups = named(&|s| moving(s) && found.keeps_groups(d, &s.art, true));
+        let groups = named(&|s| moving(s) && drawn(&s.art, true) && found.keeps_groups(d, &s.art, false));
         let parts = named(&|s| moving(s) && overridden.contains(&s.name) && found.keeps_parts(&s.art, true));
         found.groups = with_symbols_around(&shown_by, groups);
         found.parts = with_symbols_around(&shown_by, parts);
@@ -129,7 +130,7 @@ impl StagedSymbols {
     pub fn reshapes_own_art(&self, n: &Node) -> bool {
         (matches!(n.kind, NodeKind::SymbolInstance { .. }) || vectorcraft_doc::live::is_live(n))
             && has_reshaping_effects(n)
-            && self.shows_drawn_moving(n)
+            && self.shows_moving(n)
             && effects::rasterize_stage(n).is_none()
             && effects::placed_image_group(n).is_none()
     }
@@ -153,19 +154,38 @@ impl StagedSymbols {
     /// Does `n`, art of a symbol, show a group or layer that staging leaves live there, with an image that
     /// moves in it: one whose own effects, fills or strokes change more than the place of the image, or an
     /// object with crop marks around it? Or an object that builds from the outlines of live art or reshapes it
-    /// ([`Self::reshapes_own_art`]), which only the layers keep until its effects are evaluated? `root`: `n` is
-    /// the whole art, drawn also when it is hidden.
-    fn keeps_groups(&self, d: &Document, n: &Node, root: bool) -> bool {
-        if !drawn(n, root) {
-            return false;
-        }
-        let members = || n.children().into_iter().flatten();
-        (reshapes_members(n) && members().any(|c| holds_shown_stage(c)))
-            || self.reshapes_nested(n)
+    /// ([`Self::reshapes_own_art`]), which only the layers keep until its effects are evaluated? `in_blend`: a
+    /// blend around `n` can show its hidden members.
+    fn keeps_groups(&self, d: &Document, n: &Node, in_blend: bool) -> bool {
+        (reshapes_members(n) && n.children().into_iter().flatten().any(|c| holds_shown_stage(c)))
+            || self.reshapes_shown(d, n)
+            || any_drawn_member(n, in_blend, &|c, in_blend| self.keeps_groups(d, c, in_blend))
+    }
+
+    /// Do the own effects of `n` draw more than the finished images that move in the symbols it shows:
+    /// effects that reshape the images ([`Self::reshapes_nested`], [`Self::reshapes_own_art`]) or build from
+    /// the outlines of live art, or crop marks around them?
+    fn reshapes_shown(&self, d: &Document, n: &Node) -> bool {
+        self.reshapes_nested(n)
             || self.reshapes_own_art(n)
             || (effects::has_outer_crop_marks(n) && super::holds_moved_members(self, n))
             || builds_from_outlines(d, n, self)
-            || members().any(|c| self.keeps_groups(d, c, false))
+    }
+
+    /// Does live object `n` show, at any depth, an object whose own effects draw more than the finished images
+    /// in the symbols that object shows ([`Self::reshapes_shown`]), or an instance of a symbol that leaves such
+    /// an object to its instances ([`Self::placed_apart`])? Staging has to look at each of them.
+    pub fn reshapes_inside(&self, d: &Document, n: &Node) -> bool {
+        !self.moving.is_empty() && self.reshapes_member(d, n, false)
+    }
+
+    /// [`Self::reshapes_inside`] for object `n` in the live object. `in_blend` is as in [`Self::keeps_groups`].
+    fn reshapes_member(&self, d: &Document, n: &Node, in_blend: bool) -> bool {
+        any_drawn_member(n, in_blend, &|c, in_blend| {
+            self.reshapes_shown(d, c)
+                || matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. } if self.placed_apart(symbol, false))
+                || self.reshapes_member(d, c, in_blend)
+        })
     }
 
     /// Does `n`, art of a symbol with changed parts, show an adjusted or live object that staging leaves as it
@@ -271,6 +291,14 @@ fn shown_symbols<'a>(n: &'a Node, root: bool, found: &mut Vec<&'a str>) {
         found.push(symbol);
     }
     n.children().into_iter().flatten().for_each(|c| shown_symbols(c, false, found));
+}
+
+/// Is `holds` true for a member of `n` that staging looks at ([`drawn`])? The steps of a blend can show hidden
+/// members ([`shows_hidden_members`]), so those count there. `in_blend`: a blend around `n` can show its hidden
+/// members. `holds` also gets whether `n` or a blend around it can.
+fn any_drawn_member(n: &Node, in_blend: bool, holds: &dyn Fn(&Node, bool) -> bool) -> bool {
+    let hidden = shows_hidden_members(n, in_blend);
+    n.children().into_iter().flatten().any(|c| (hidden || drawn(c, false)) && holds(c, hidden))
 }
 
 /// Does staging look at `n`, or at what it draws? `root`: it is the whole art of a symbol.

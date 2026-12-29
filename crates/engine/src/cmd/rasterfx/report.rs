@@ -442,6 +442,13 @@ impl FlattenReport {
         (self.reductions.len(), self.lost.len(), self.staging_fallbacks.len())
     }
 
+    /// Drop what was recorded since `checkpoint`, for art that the export does not use.
+    pub fn forget_since(&mut self, (reductions, lost, staging_fallbacks): (usize, usize, usize)) {
+        self.reductions.truncate(reductions);
+        self.lost.truncate(lost);
+        self.staging_fallbacks.truncate(staging_fallbacks);
+    }
+
     /// Give the reductions, lost images and staging fallbacks recorded since `checkpoint` on pieces the
     /// flattening made to `original`, a document object (the innermost one, as the walk returns from it). A
     /// reduction on a piece with the id of `original` but no name takes its name. So do the symbol

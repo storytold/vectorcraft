@@ -2171,21 +2171,32 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport, stage_
         }
         return staged_image(out, n, v, report);
     }
-    if outlined || report.symbols.reshapes_own_art(n) {
+    if outlined || report.symbols.reshapes_own_art(n) || bakes_reshaped_members(out, n, &report.symbols) {
         // The symbols of instances in `n` show their live art to its effects.
         let mut m = n.clone();
         let named = report.symbols.show_live_art(&mut m);
         return (staged_masks(out, &mut m, report) || named).then_some(m);
     }
-    if let Some((group, stage_group_own)) = live_images_group(out, n, report) {
-        return Some(staged_with_own_effects(out, &group, report, stage_own && stage_group_own).unwrap_or(group));
+    if let Some(group) = staged_live_group(out, n, report, stage_own) {
+        return Some(group);
     }
     let drawn = drawn_before_images(out, n, report);
     let evaluated = drawn.is_some();
+    let nested = evaluated && report.symbols.reshapes_nested(n);
     let mut m = drawn.unwrap_or_else(|| n.clone());
-    let mask = staged_mask(out, &mut m, report);
-    let members = is_container(&m) && staged_members(out, &mut m, report);
-    (evaluated || mask || members).then_some(m)
+    let changed = staged_for(n, nested, report, |report| {
+        let mask = staged_mask(out, &mut m, report);
+        let members = is_container(&m) && staged_members(out, &mut m, report);
+        mask || members
+    });
+    (evaluated || changed).then_some(m)
+}
+
+/// Run `make` on the art that group or layer `n` draws. With `nested`, it holds the art of symbols that the
+/// members of `n` show, whose objects keep their ids: the reductions of their images note `n`, as those in the
+/// art of an instance note the instance ([`FlattenReport::in_instance`]).
+fn staged_for<T>(n: &Node, nested: bool, report: &mut FlattenReport, make: impl FnOnce(&mut FlattenReport) -> T) -> T {
+    if nested { report.in_instance(n.id, make) } else { make(report) }
 }
 
 /// The part of [`staged_inner`] that comes before the image of `n` itself: its crop marks apart from it
@@ -2209,7 +2220,8 @@ fn staged_before_own_image(out: &mut Document, n: &Node, report: &mut FlattenRep
             && let Some(recolored) = effects::adjust_in_document(out, drawn.as_ref().unwrap_or(n), None).or(drawn)
         {
             let stage_own = stage_own && !has_own_adjustment(n);
-            return Some(staged_with_own_effects(out, &recolored, report, stage_own).unwrap_or(recolored));
+            let made = staged_for(n, nested, report, |report| staged_with_own_effects(out, &recolored, report, stage_own));
+            return Some(made.unwrap_or(recolored));
         }
     }
     placed_instance(out, n, report)
@@ -2385,7 +2397,7 @@ fn placed_instance(out: &mut Document, n: &Node, report: &mut FlattenReport) -> 
     report.live_raster = budget;
 
     report.placed_symbols.push(symbol.clone());
-    let made = staged_with_own_effects(out, &art, report, !has_own_adjustment(n));
+    let made = report.in_instance(n.id, |report| staged_with_own_effects(out, &art, report, !has_own_adjustment(n)));
     report.placed_symbols.pop();
     Some(made.unwrap_or(art))
 }
@@ -2413,14 +2425,23 @@ fn placed_instance_art(d: &Document, source: &Node, n: &Node, report: &mut Flatt
     art
 }
 
-/// Does live object `n` draw its members' own images, as a group does ([`effects::keeps_canvas_type`]),
-/// and hold one that the Transform effects after a Rasterize effect move ([`holds_stage`])? Not when a
-/// clipping path in it has raster effects ([`holds_raster_clip`]).
+/// Does live object `n` draw its members' own images, as a group does ([`draws_member_images`]), and hold
+/// one that the Transform effects after a Rasterize effect move ([`holds_stage`])?
 fn moves_live_images(n: &Node) -> bool {
-    vectorcraft_doc::live::is_live(n)
-        && effects::keeps_canvas_type(n)
-        && n.children().is_some_and(|ch| ch.iter().any(|c| holds_stage(c)))
-        && !holds_raster_clip(n)
+    draws_member_images(n) && n.children().is_some_and(|ch| ch.iter().any(|c| holds_stage(c)))
+}
+
+/// Does live object `n` draw its members' own images, as a group does ([`effects::keeps_canvas_type`])?
+/// Not when a clipping path in it has raster effects ([`holds_raster_clip`]).
+fn draws_member_images(n: &Node) -> bool {
+    vectorcraft_doc::live::is_live(n) && effects::keeps_canvas_type(n) && !holds_raster_clip(n)
+}
+
+/// Does live object `n` hold objects that reshape images in the symbols they show
+/// ([`StagedSymbols::reshapes_inside`]), while the bake makes one object of its art
+/// ([`draws_member_images`])? Those objects then need the live art of the symbols.
+fn bakes_reshaped_members(d: &Document, n: &Node, symbols: &StagedSymbols) -> bool {
+    vectorcraft_doc::live::is_live(n) && symbols.reshapes_inside(d, n) && !draws_member_images(n)
 }
 
 /// Does `n` or anything inside it clip by art with raster effects? Images in a clipping path would
@@ -2432,14 +2453,31 @@ fn holds_raster_clip(n: &Node) -> bool {
     n.clipping_path().is_some_and(|clip| has_raster(clip)) || n.children().is_some_and(|ch| ch.iter().any(|c| holds_raster_clip(c)))
 }
 
+/// [`live_images_group`] of `n` with [`staged_with_own_effects`] applied. When only the symbols that its
+/// members show hold images that move, and one of its objects does not get its images, record the fallback
+/// for `n` and return `None`: `n` stays as it is, so that all its copies look the same.
+fn staged_live_group(out: &mut Document, n: &Node, report: &mut FlattenReport, stage_own: bool) -> Option<Node> {
+    let (group, stage_group_own) = live_images_group(out, n, report)?;
+    let before = report.checkpoint();
+    let made = staged_with_own_effects(out, &group, report, stage_own && stage_group_own).unwrap_or(group);
+    if !moves_live_images(n) && report.checkpoint().2 > before.2 {
+        report.forget_since(before);
+        report.record_staging_fallback(n);
+        return None;
+    }
+    Some(made)
+}
+
 /// The group of the objects that `n` draws, with the effects and attributes of `n`, for a live object
-/// whose members' images move ([`moves_live_images`]): each of those objects then gets its image as one in
-/// a group does. The color adjustments of `n` recolor the objects in the group. A repeat or an Intertwine
-/// group stays one element of a knockout group around it. `None` for any other object, and when expansion
-/// or the members' images exceed the export's remaining work. The flag tells the caller whether
-/// to stage the group's own effects.
+/// whose members' images move ([`moves_live_images`]), or which holds objects that reshape such images in the
+/// symbols they show ([`StagedSymbols::reshapes_inside`]) where the effects of groups do not stay live: each
+/// of those objects then gets its image as one in a group does. The color adjustments of `n` recolor the
+/// objects in the group. A repeat or an Intertwine group stays one element of a knockout group around it.
+/// `None` for any other object, and when expansion or the members' images exceed the export's remaining
+/// work. The flag tells the caller whether to stage the group's own effects.
 fn live_images_group(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Option<(Node, bool)> {
-    if report.keeps_parts || !moves_live_images(n) {
+    let reshaped = || !report.groups_live && draws_member_images(n) && report.symbols.reshapes_inside(out, n);
+    if report.keeps_parts || !(moves_live_images(n) || reshaped()) {
         return None;
     }
     let Some(mut group) = reserve_live_images_group(out, n, report) else {
@@ -4118,6 +4156,144 @@ mod tests {
             assert_eq!(report.symbols.is_live_art(symbol), id == "path.offsetPath", "{case}");
             let mask = staged.extras().mask.as_ref().map(|m| images_and_effects(&m.art).0);
             assert_eq!(mask, masked.then_some(1), "{case}");
+        }
+    }
+
+    /// Offset Path in a repeat reshapes the path of the image that moves in a symbol: on a group around an
+    /// instance of the symbol, in the art of another symbol, or on the instance. The repeat is on a layer or in a
+    /// symbol, and each of its two cells gets one image.
+    #[test]
+    fn a_repeat_reshapes_the_images_in_the_symbols_its_members_show() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Effect, Node, RepeatKind, RepeatSpec, Symbol};
+
+        let image_widths = |n: &Node| {
+            let mut widths = vec![];
+            n.walk(&mut |c| widths.extend(matches!(c.kind, NodeKind::Image(_)).then(|| drawn_width(c))));
+            widths
+        };
+        for (member, in_symbol) in [("group", false), ("group", true), ("symbol with the group", false), ("instance", false), ("instance", true)] {
+            let (mut doc, turned) = turned_square();
+            doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(turned) });
+            let mut cell = instance_of(&mut doc, "S");
+            if member != "instance" {
+                cell = Node::group(doc.alloc_id(), vec![Arc::new(cell)]);
+            }
+            cell.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true });
+            if member == "symbol with the group" {
+                doc.symbols.push(Symbol { dynamic: false, name: "Group".into(), art: Arc::new(cell) });
+                cell = instance_of(&mut doc, "Group");
+            }
+            let mut repeat = RepeatSpec::grid(vec![Arc::new(cell)], 40.0, 40.0);
+            let RepeatKind::Grid { rows, cols, .. } = &mut repeat.kind else { panic!("a grid repeat") };
+            (*rows, *cols) = (1, 2);
+            let mut object = Node::new(doc.alloc_id(), NodeKind::Repeat(repeat));
+            if in_symbol {
+                doc.symbols.push(Symbol { dynamic: false, name: "Around".into(), art: Arc::new(object) });
+                object = instance_of(&mut doc, "Around");
+            }
+            doc.insert(Some(doc.layers[0].id), 0, object).unwrap();
+
+            let flat = super::flatten_raster_effects(&doc).unwrap();
+            let case = format!("{member}, in a symbol: {in_symbol}");
+            let alone = drawn_width(&flat.symbols[0].art);
+            let widths = image_widths(&flat.layers[0]);
+            assert_eq!(widths.len(), 2, "{case}");
+            for width in widths {
+                assert!(width > alone + 10.0, "{case}: {width} wide beside {alone}");
+            }
+        }
+    }
+
+    /// A blend with two keys can show a hidden one in its steps, so a hidden group that reshapes the image in a
+    /// symbol makes it a group of the objects it draws. A blend with that key alone draws nothing of it.
+    #[test]
+    fn a_blend_with_a_hidden_key_that_reshapes_a_symbol_becomes_a_group() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, Effect, Node, Symbol};
+
+        for beside in [false, true] {
+            let (mut doc, turned) = turned_square();
+            doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(turned) });
+            let instance = instance_of(&mut doc, "S");
+            let mut key = Node::group(doc.alloc_id(), vec![Arc::new(instance)]);
+            key.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true });
+            key.visible = false;
+            let mut children = vec![Arc::new(key)];
+            if beside {
+                let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(60.0, 10.0, 80.0, 30.0));
+                children.push(Arc::new(Node::path(doc.alloc_id(), square, Appearance::default_art())));
+            }
+            let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+            let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children, spec });
+
+            let mut report = super::FlattenReport::new(super::Which::All, &doc);
+            report.symbols = super::StagedSymbols::of(&doc, &Default::default());
+            let staged = super::staged(&mut doc, &blend, &mut report).unwrap_or(blend);
+            assert_eq!(matches!(staged.kind, NodeKind::Group { .. }), beside, "a key beside it: {beside}");
+        }
+    }
+
+    /// Without room for the images of all its cells, a repeat of a group that reshapes the image in a symbol stays
+    /// as it is, and is recorded once. With a Transform effect of its own, which the bake applies to one object made
+    /// of its cells, it shows the live art of the symbol to the group.
+    #[test]
+    fn a_repeat_that_stays_one_object_shows_the_images_or_the_live_art_of_its_symbols() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Effect, Node, RepeatSpec, Symbol};
+
+        for (moved, room) in [(false, 0), (false, 1), (true, 0)] {
+            let (mut doc, turned) = turned_square();
+            doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(turned) });
+            let instance = instance_of(&mut doc, "S");
+            let mut cell = Node::group(doc.alloc_id(), vec![Arc::new(instance)]);
+            cell.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true });
+            let grid = RepeatSpec::grid(vec![Arc::new(cell)], 40.0, 40.0);
+            let mut repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(grid));
+            repeat.appearance.effects.extend(moved.then(|| Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true }));
+
+            let mut report = super::FlattenReport::new(super::Which::All, &doc);
+            report.symbols = super::StagedSymbols::of(&doc, &Default::default());
+            report.live_raster.images = room;
+            let staged = super::staged(&mut doc, &repeat, &mut report);
+            assert_eq!(staged.is_some(), moved, "moved: {moved}, room for {room} images");
+            assert_eq!(report.checkpoint(), (0, 0, usize::from(!moved)), "moved: {moved}, room for {room} images");
+            let repeat = staged.unwrap_or(repeat);
+            let NodeKind::SymbolInstance { symbol, .. } = &repeat.children().unwrap()[0].children().unwrap()[0].kind else {
+                panic!("the instance stays")
+            };
+            assert_eq!(report.symbols.is_live_art(symbol), moved, "moved: {moved}");
+        }
+    }
+
+    /// Offset Path on a group reshapes the image in the symbol its member shows, also when the group is the art of
+    /// an opacity mask or of a pattern tile.
+    #[test]
+    fn a_group_in_a_mask_or_a_tile_reshapes_the_images_in_the_symbols_it_shows() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Appearance, Effect, Node, OpacityMask, PatternDef, Symbol};
+
+        let (mut doc, turned) = turned_square();
+        doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(turned) });
+        let [masking, tile] = [(); 2].map(|()| {
+            let instance = instance_of(&mut doc, "S");
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(instance)]);
+            group.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true });
+            group
+        });
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 50.0, 50.0));
+        let mut masked = Node::path(doc.alloc_id(), square, Appearance::default_art());
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(masking, true)));
+        doc.insert(Some(doc.layers[0].id), 0, masked).unwrap();
+        doc.patterns.push(PatternDef::new("P", vec![Arc::new(tile)]));
+
+        let mut report = super::FlattenReport::new(super::Which::All, &doc);
+        let out = super::effects::evaluating_before_raster(|| super::staged_document(&doc, &mut report)).unwrap();
+        let alone = drawn_width(&out.symbols[0].art);
+        let mask = &out.layers[0].children().unwrap()[0].extras().mask.as_ref().unwrap().art;
+        for (place, art) in [("mask", mask), ("tile", &out.patterns[0].art[0])] {
+            assert_eq!(images_and_effects(art), (1, vec![]), "{place}");
+            assert!(drawn_width(art) > alone + 10.0, "{place}");
         }
     }
 
