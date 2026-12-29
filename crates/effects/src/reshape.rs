@@ -964,8 +964,9 @@ fn outline_printed_type(n: &mut Node, transfer: RowTransfer<'_>, frames: MarkedF
     let member = RowTransfer { level: transfer.level + 1, ..transfer };
     if n.clipping_path().is_some_and(|c| c.visible && matches!(c.kind, NodeKind::Text(_)) && crate::clip::clip_paints(c)) {
         let charge = |nodes| reserve(nodes).then_some(()).ok_or(());
-        // The split gives the frame of the clipping type apart from its characters ([`Node::clip_paint`]).
         let outline = |c: &mut Arc<Node>| outline_printed_member(c, member, frames).then_some(()).ok_or(());
+        // A fill or stroke around the clip group can paint the frame that the split gives as a path.
+        let _left_out = (frames == MarkedFrames::Carried).then(MarkedFramesLeftOut::enter);
         let Ok(separated) = try_separate_type_clip_reserving(n, charge, outline) else { return false };
         if let Some(separated) = separated {
             *n = separated;

@@ -3119,6 +3119,48 @@ fn an_extruded_blend_leaves_crop_marks_out_of_its_scaled_members() {
     }
 }
 
+/// A group fill in a transformed Blend leaves the crop-mark frame of clipping type unpainted in print.
+#[test]
+fn a_printed_blend_does_not_fill_the_crop_mark_frame_of_clipping_type() {
+    use vectorcraft_doc::Symbol;
+
+    let mut instance = Node::new(NodeId(10), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
+    instance.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+    instance.appearance.fill_mut().unwrap().effects.push(fx("distort.transform", json!({"moveH": 3})));
+
+    for empty in [false, true] {
+        let [with_marks, without_marks] = [true, false].map(|marked| {
+            let mut text = area_type(marked);
+            if empty {
+                let NodeKind::Text(t) = &mut text.kind else { panic!("area type") };
+                t.runs.clear();
+            }
+            let clip = Node::new(NodeId(2), NodeKind::Group { children: vec![Arc::new(text)], clip: true });
+            assert_eq!(crate::clip::clip_paints(clip.clipping_path().unwrap()), !empty || marked);
+            let square = Node::path(NodeId(4), shapes::rectangle(Rect::new(160.0, 60.0, 180.0, 80.0)), Appearance::basic(green(), Paint::None, 0.0));
+            let mut group = Node::group(NodeId(5), vec![Arc::new(clip), Arc::new(square)]);
+            group.appearance = Appearance::basic(blue(), Paint::None, 0.0).into();
+            let mut printed = Node::new(NodeId(8), NodeKind::Blend { children: vec![Arc::new(group)], spec: Default::default() });
+            printed.appearance.effects.push(fx("distort.transform", json!({"moveH": 5})));
+            let mut doc = Document::new(200.0, 200.0);
+            doc.symbols.push(Symbol { name: "S".into(), art: Arc::new(printed.clone()), dynamic: false });
+
+            let symbols = doc.symbol_boxes().quick();
+            let outline = |n: &Node, _: usize, _: usize, _: bool| crate::outline_text(n);
+            crate::InstanceEffectTransfer::new(&symbols)
+                .transfer_instance(&instance, &mut printed, &|_| true, &outline, &std::collections::HashSet::new())
+                .expect("print takes the art");
+            let art = crate::evaluate_container(Some(&doc), &printed).unwrap_or(printed);
+            unmarked_paths(&art)
+        });
+        assert!(!without_marks.is_empty(), "empty: {empty}: the group draws paths");
+        assert_eq!(with_marks.len(), without_marks.len(), "empty: {empty}: {with_marks:?}, want {without_marks:?}");
+        for (with, without) in with_marks.into_iter().zip(without_marks) {
+            assert!(near_rect(with, without), "empty: {empty}: {with:?}, want {without:?}");
+        }
+    }
+}
+
 /// A clip group inside a clipping path clips by the letters of its type alone when a geometry effect
 /// around it reshapes the region: the frame and the strokes that the type paints are no part of it.
 #[test]
