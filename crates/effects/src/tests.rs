@@ -21,6 +21,7 @@ mod tilework;
 mod transformfx;
 mod typecombine;
 mod typereach;
+mod typerows;
 mod typestroke;
 
 /// Store an empty file in `d` for each placed document in it without one. A document shows a kept

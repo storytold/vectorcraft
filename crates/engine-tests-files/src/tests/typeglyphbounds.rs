@@ -252,6 +252,23 @@ fn preview_bounds_add_the_character_strokes_to_the_ink() {
     assert!((s.transform_box(&[t]).unwrap().rect.height() - 80.0).abs() < 1e-6, "{:?}", s.transform_box(&[t]));
 }
 
+/// The character strokes of type scaled 300% across and 100% down paint three times as far beside the
+/// ink as above it. The bounding box and the Align commands measure each direction by its own reach.
+#[test]
+fn preview_bounds_of_unevenly_scaled_type_follow_the_strokes_in_each_direction() {
+    let (mut s, t) = with_type(json!({"x": 100, "y": 300, "size": 60, "text": "Hg"}));
+    run(&mut s, "text.setStyle", json!({"ids": [t.0], "stroke": "#000000", "strokeWidth": 6}));
+    run(&mut s, "object.scale", json!({"ids": [t.0], "sx": 300, "sy": 100}));
+    run(&mut s, "prefs.set", json!({"values": {"typeGlyphBounds": true, "usePreviewBounds": true, "alignGlyphBoundsPoint": true}}));
+    let o = text(&s, t).char_stroke_outsets();
+    assert!(o.y > 1.0 && (o.x - 3.0 * o.y).abs() < 1e-9, "{o:?}");
+    let b = s.transform_box(&[t]).unwrap().rect;
+    assert!(near(b, ink(&s, t).inflate(o.x, o.y), 1e-9), "{b:?}");
+    run(&mut s, "object.align", json!({"horizontal": "left", "vertical": "top", "to": "artboard"}));
+    let i = ink(&s, t);
+    assert!((i.x0 - o.x).abs() < 1e-6 && (i.y0 - o.y).abs() < 1e-6, "the strokes touch the artboard's corner: {i:?} with {o:?}");
+}
+
 /// With Use Preview Bounds, a shadow on type measured by its glyphs leaves the ink as the box, and a
 /// typed width is the width of the ink.
 #[test]
