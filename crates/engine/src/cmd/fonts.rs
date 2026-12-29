@@ -3,7 +3,7 @@
 //! available (the bundled and installed ones) and rescanning the installed fonts.
 
 use std::cell::Cell;
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -624,6 +624,8 @@ pub(super) struct PrintedArt {
 #[derive(Default)]
 pub(super) struct PrintedObjects {
     pub ids: HashSet<NodeId>,
+    /// The objects of placed files, and of the symbols and patterns that they draw, by the file's key.
+    pub in_files: HashMap<String, HashSet<NodeId>>,
     /// The art of each placed file that shows, as the document shows it, by the file's key. `None` for
     /// a file that could not be read.
     pub files: BTreeMap<String, Option<Arc<Node>>>,
@@ -936,8 +938,10 @@ struct Printed<'a> {
     omit_masks: bool,
     /// What applies around the object being walked, without its own effects.
     around: Around<'a>,
-    /// [`PrintedObjects::ids`], while the images are collected.
+    /// The objects that print of the document or placed file being walked, while the images are collected.
     objects: HashSet<NodeId>,
+    /// [`PrintedObjects::in_files`].
+    objects_in_files: HashMap<String, HashSet<NodeId>>,
     /// [`PrintedObjects::files`]: the placed files whose art was walked.
     files: BTreeMap<String, Option<Arc<Node>>>,
     /// Which images in the art being walked draw their pixels, for [`Printed::images`].
@@ -1183,6 +1187,7 @@ impl<'a> Printed<'a> {
             omit_masks: false,
             around: Around::default(),
             objects: HashSet::new(),
+            objects_in_files: HashMap::new(),
             files: BTreeMap::new(),
             pixels: ImagePixels::All,
             painting: true,
@@ -1214,7 +1219,7 @@ impl<'a> Printed<'a> {
             images: self.images.unwrap_or_default().into_values().collect(),
             missing_image: self.missing_image,
             missing_in_effect: self.missing_in_effect,
-            objects: PrintedObjects { ids: self.objects, files: self.files, unshown_files },
+            objects: PrintedObjects { ids: self.objects, in_files: self.objects_in_files, files: self.files, unshown_files },
         }
     }
 
@@ -1475,8 +1480,14 @@ impl<'a> Printed<'a> {
                 let d = self.d;
                 self.files.entry(p.key.clone()).or_insert_with(|| p.art_read(Some(d)).0.map(|read| read.shown_art().clone()));
                 let own = std::mem::replace(&mut self.own, false);
+                // The file's objects have ids of its own, which objects around it can have too.
+                let around = std::mem::take(&mut self.objects);
                 for art in p.art_in(n, Some(self.d)) {
                     self.node(&art, areas);
+                }
+                let in_file = std::mem::replace(&mut self.objects, around);
+                if !in_file.is_empty() {
+                    self.objects_in_files.entry(p.key.clone()).or_default().extend(in_file);
                 }
                 self.own = own;
             }

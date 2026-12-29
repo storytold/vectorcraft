@@ -81,9 +81,14 @@ impl LostImages {
     fn written<'a>(&'a self, art: &Document, objects: &'a PrintedObjects) -> impl Iterator<Item = &'a DecodeFailures> {
         let first_new_id = art.peek_next_id();
         let shown = move |loss: &ObjectLoss| loss.file.as_ref().is_none_or(|file| !objects.unshown_files.contains(file));
-        let is_new = move |loss: &ObjectLoss| loss.id.0 >= first_new_id && !objects.ids.contains(&loss.id);
-        // The ids that no object of the document has, by the file that the loss is in, without those of
-        // the objects of that file.
+        // The document holds the symbols and patterns of its files, so a loss in one of them has no file.
+        let prints = move |loss: &ObjectLoss| match &loss.file {
+            Some(file) => objects.in_files.get(file).is_some_and(|ids| ids.contains(&loss.id)),
+            None => objects.ids.contains(&loss.id) || objects.in_files.values().any(|ids| ids.contains(&loss.id)),
+        };
+        let is_new = move |loss: &ObjectLoss| (loss.file.is_some() || loss.id.0 >= first_new_id) && !prints(loss);
+        // The ids that no object of the document has, and those of each file without the objects of that
+        // file.
         let mut pieces: HashMap<Option<&'a str>, HashSet<_>> = HashMap::new();
         for loss in self.by_object.iter().filter(|loss| shown(loss) && is_new(loss)) {
             pieces.entry(loss.file.as_deref()).or_default().insert(loss.id);
@@ -96,7 +101,7 @@ impl LostImages {
             }
         }
         let is_piece = move |loss: &ObjectLoss| pieces.get(&loss.file.as_deref()).is_some_and(|ids| ids.contains(&loss.id));
-        let written = move |loss: &&ObjectLoss| shown(loss) && (objects.ids.contains(&loss.id) || is_piece(loss));
+        let written = move |loss: &&ObjectLoss| shown(loss) && (prints(loss) || is_piece(loss));
         self.by_object.iter().filter(written).map(|loss| &loss.images)
     }
 
@@ -314,6 +319,35 @@ mod tests {
             let mut warnings = vec![];
             lost_by(id, Some(key), Which::All).note_over(&doc, Some(&[area]), HiddenArtwork::Omitted, false, &mut warnings);
             assert_eq!(warnings, expected, "{id:?} over {area:?}");
+        }
+    }
+
+    /// A loss of an object that a placed file has outside the exported area is not noted because an object
+    /// of the document with the same id shows there, beside another object of the file.
+    #[test]
+    fn a_loss_of_a_cropped_object_in_a_placed_file_is_not_noted_for_an_object_with_its_id() {
+        let key = "engine-file-lost-image-shared-id";
+        let mut file = Document::new(100.0, 100.0);
+        let (near, far) = (NodeId(60), NodeId(61));
+        let art = [(near, 0.0), (far, 60.0)].map(|(id, moved)| {
+            let mut n = blurred_missing_image(&mut file);
+            n.id = id;
+            if let NodeKind::Image(image) = &mut n.kind {
+                image.xf = Affine::translate((10.0 + moved, 10.0 + moved));
+            }
+            n
+        });
+        let (mut doc, _) = placing(key, 65, file, art.into());
+        doc.reserve_ids(far.0 + 1);
+        let mut own = blurred_missing_image(&mut doc);
+        own.id = far;
+        doc.insert(Some(doc.layers[0].id), 0, own).unwrap();
+
+        let near_area = Rect::new(0.0, 0.0, 45.0, 45.0);
+        for (id, file, expected) in [(far, Some(key), vec![]), (near, Some(key), vec![UNDECODED]), (far, None, vec![UNDECODED])] {
+            let mut warnings = vec![];
+            lost_by(id, file, Which::All).note_over(&doc, Some(&[near_area]), HiddenArtwork::Omitted, false, &mut warnings);
+            assert_eq!(warnings, expected, "{id:?} of {file:?}");
         }
     }
 
