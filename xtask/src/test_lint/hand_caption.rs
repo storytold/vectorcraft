@@ -121,7 +121,8 @@ fn names_next_control(m: &[u8], src: &[u8], end: usize) -> Option<bool> {
 /// Reads the statement `m[from..to]` into `controls`, the names of the locals that hold a control with the caption,
 /// when it is a `let` or an assignment to a local: its value makes such a control (`captioned`) or is made from one
 /// (`field.enabled(on)`, `off_for(field, on)`). A statement that gives one of the names another value takes it out,
-/// unless it has a `cfg`: a build without that statement keeps the control.
+/// unless it has a `cfg`: a build without that statement keeps the control. So does an assignment inside the
+/// statement, as in a block of its own.
 fn bind_control(m: &[u8], (from, to): (usize, usize), has_cfg: bool, controls: &mut Vec<String>, captioned: &dyn Fn(usize, usize) -> bool) {
     let (word, word_end) = name_at(m, from);
     let is_let = &m[word..word_end] == b"let";
@@ -131,14 +132,32 @@ fn bind_control(m: &[u8], (from, to): (usize, usize), has_cfg: bool, controls: &
     } else if word_end > word && is_assignment(m, equals) {
         Some((String::from_utf8_lossy(&m[word..word_end]).into_owned(), (equals + 1, to)))
     } else {
+        controls.retain(|control| has_cfg || !assigns(m, (from, to), control, captioned));
         return;
     };
+    // `TextField::new(caption, bind).label(other)` has the other caption.
+    let relabels = |&at: &usize| arguments(m, at).last().is_some_and(|&(_, end)| captioned(receiver(m, at).0, at) && !captioned(at, end));
+    let makes = |(from, to)| captioned(from, to) && !words(m, b"label", from, to).iter().any(relabels);
     let keeps = |value: (usize, usize)| controls.iter().any(|control| keeps_control(m, value, control, value.0));
-    let bound = bound.filter(|&(_, value)| captioned(value.0, value.1) || keeps(value));
+    let bound = bound.filter(|&(_, value)| makes(value) || keeps(value));
     let is_rebound =
         |control: &str| if is_let { pattern_binds(m, control.as_bytes(), word_end, equals) } else { control.as_bytes() == &m[word..word_end] };
     controls.retain(|control| has_cfg || !is_rebound(control));
     controls.extend(bound.map(|(name, _)| name));
+}
+
+/// Whether the statement `m[from..to]` gives the local `control` a value that neither has the caption nor is made
+/// from the local.
+fn assigns(m: &[u8], (from, to): (usize, usize), control: &str, captioned: &dyn Fn(usize, usize) -> bool) -> bool {
+    words(m, control.as_bytes(), from, to).into_iter().any(|at| {
+        let end = at + control.len();
+        let equals = skip_ws(m, end);
+        let value = (equals + 1, statement_end(m, equals + 1).min(to));
+        is_assignment(m, equals)
+            && holds_control(m, (at, end), control, from)
+            && !captioned(value.0, value.1)
+            && !keeps_control(m, value, control, from)
+    })
 }
 
 /// Whether a call in the statement `m[from..to]` puts the local `control` on `ui`: `control.show(ui)`,
@@ -179,10 +198,20 @@ fn keeps_control(m: &[u8], (from, to): (usize, usize), control: &str, since: usi
 }
 
 /// Whether the expression uses the local `control`. Fields, methods, functions and modules are excluded, along
-/// with locals bound at `since` or later, such as closure parameters, and the names that a `let` declares.
+/// with locals bound at `since` or later, such as closure parameters, the names that a `let` declares and a
+/// control that is only measured.
 fn holds_control(m: &[u8], (from, to): (usize, usize), control: &str, since: usize) -> bool {
+    let measured: Vec<(usize, usize)> = (from..to)
+        .filter(|&open| m[open] == b'(')
+        .filter_map(|open| {
+            let head = turbofish_head(m[..open].trim_ascii_end());
+            let name = head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count();
+            let is_method = m[..name].trim_ascii_end().ends_with(b".");
+            (is_method && head[name..].starts_with(b"measure")).then(|| (receiver(m, name).0, matching(m, open).unwrap_or(to)))
+        })
+        .collect();
     words(m, control.as_bytes(), from, to).into_iter().any(|at| {
-        if name_scopes::binders(m).let_declares(control.as_bytes(), at) {
+        if name_scopes::binders(m).let_declares(control.as_bytes(), at) || measured.iter().any(|&(from, to)| from <= at && at < to) {
             return false;
         }
         let after = m[at + control.len()..to].trim_ascii_start();
@@ -365,6 +394,10 @@ mod tests {
             "let field = TextField::new(a, bind);\nui.add(field);",
             "let mut field = TextField::new(a, bind);\nfield = field.enabled(on);\nfield.show(ui);",
             "let field;\nfield = TextField::new(a, bind);\nfield.show(ui);",
+            "let mut field = TextField::new(a, bind);\n{ let field = TextField::new(b, bind); }\nfield.show(ui);",
+            "let mut field = TextField::new(a, bind);\nif on { field = field.enabled(false); }\nfield.show(ui);",
+            "let field = TextField::new(b, bind).label(a);\nfield.show(ui);",
+            "let field = TextField::new(a, bind).label(a);\nfield.show(ui);",
             "#[cfg(windows)]\nlet field = TextField::new(a, bind);\n#[cfg(not(windows))]\nlet field = TextField::new(b, bind);\nfield.show(ui);",
         ] {
             assert_eq!(lines(&format!("Text::new(a).show(ui);\n{after}")), [1], "{after}");
@@ -390,6 +423,10 @@ mod tests {
             "let field = TextField::new(a, bind);\nfield.label(b).show(ui);",
             "let field = TextField::new(a, bind);\noff_for(field, on).label(b).show(ui);",
             "let id = Id::new(a);\nTextField::new(b, bind).id(id).show(ui);",
+            "let mut field = TextField::new(a, bind);\n{ field = TextField::new(b, bind); }\nfield.show(ui);",
+            "let mut field = TextField::new(a, bind);\nif on { field = TextField::new(b, bind); }\nfield.show(ui);",
+            "let field = TextField::new(a, bind).label(b);\nfield.show(ui);",
+            "let field = TextField::new(a, bind);\nrecord_size(ui, field.measure_in(ui, Proposal::Ideal));",
         ] {
             assert_eq!(lines(&format!("Text::new(a).show(ui);\n{after}")), [0; 0], "{after}");
         }
