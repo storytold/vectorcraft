@@ -2123,6 +2123,48 @@ fn simulated_character_outlines_keep_the_art_of_a_projected_solid_flat() {
     }
 }
 
+/// The symbol instances with a 3D effect in a blend beside the type of an instance in perspective build
+/// their solids from the art on the plane, as groups with that effect do.
+#[test]
+fn simulated_character_outlines_build_the_solids_of_a_blend_beside_the_type_from_the_plane() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    use vectorcraft_render::effects::{EXTRUDE, new_effect, solid_art_in};
+
+    // The right side of the solid that the last key makes.
+    let right = |grouped: bool, projected: bool| {
+        let mut doc = Document::new(300.0, 100.0);
+        let chip = patch(&mut doc, "Chip", Color::BLACK, Rect::new(0.0, 0.0, 40.0, 40.0));
+        define(&mut doc, "Chip", chip);
+        let keys = [20.0, 120.0].map(|x| {
+            let mut key = if grouped {
+                let chip = patch(&mut doc, "Chip", Color::BLACK, Rect::new(x, 20.0, x + 40.0, 60.0));
+                Node::group(doc.alloc_id(), vec![Arc::new(chip)])
+            } else {
+                instance(&mut doc, "Solid", "Chip", Affine::translate((x, 20.0)))
+            };
+            key.name = Some("Solid".into());
+            key.appearance.effects.push(new_effect(EXTRUDE, &json!({})).unwrap());
+            Arc::new(key)
+        });
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys.into(), spec });
+        let glyph = text(&mut doc, true, &[]);
+        let art = Node::group(doc.alloc_id(), vec![Arc::new(glyph), Arc::new(blend)]);
+        define(&mut doc, "Artwork", art);
+        let mut placed = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+        if projected {
+            attach_projection(&mut placed, Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.005, 0.0, 1.0]]).to_array());
+        }
+        insert(&mut doc, placed);
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        let solid = named(&doc.layers[0], "Solid").expect("the object with the 3D effect");
+        solid_art_in(Some(&doc), solid).expect("a solid").geometric_bounds().unwrap().x1
+    };
+    let (instance, group, flat) = (right(false, true), right(true, true), right(false, false));
+    assert!((instance - group).abs() < 0.05, "{instance}, not {group}");
+    assert!((flat - group).abs() > 1.0, "the plane moves the solid: {flat}, {group}");
+}
+
 #[test]
 fn simulated_character_outlines_distort_envelope_appearance() {
     let fixture = |distort| {

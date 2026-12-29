@@ -1361,6 +1361,95 @@ mod tests {
         }
     }
 
+    /// The nodes with a 3D effect under `art`.
+    fn solids(art: &Node) -> Vec<Node> {
+        let mut out = vec![];
+        art.walk(&mut |n| out.extend(makes_solid(n).then(|| n.clone())));
+        out
+    }
+
+    /// An instance with a 3D effect in the symbol of an instance in perspective makes its solid from what
+    /// the plane draws, as a group with that effect does, on the page and in print artwork. Its geometry
+    /// effects listed before the 3D effect run on its flat art, and a perspective of its own does nothing.
+    #[test]
+    fn a_plane_draws_the_art_of_an_instance_in_it_that_makes_a_solid() {
+        use vectorcraft_doc::Effect;
+
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let extrude = || effect(crate::EXTRUDE, serde_json::json!({"depth": 10}));
+        let offset = || effect("path.offsetPath", serde_json::json!({"offset": 4}));
+        let with = |mut n: Node, effects: Vec<Effect>| {
+            n.appearance.effects.extend(effects);
+            n
+        };
+        let held = |n: Node| Node::group(NodeId(41), vec![Arc::new(n)]);
+        let mark = held(square(31, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+        let grouped =
+            |own: Vec<Effect>, rest: Vec<Effect>| held(with(Node::group(NodeId(42), vec![Arc::new(with(instance(43, "Mark"), own))]), rest));
+        let solid = || with(instance(42, "Mark"), vec![extrude()]);
+        for (what, got, want) in [
+            ("plain", held(solid()), grouped(vec![], vec![extrude()])),
+            ("in perspective", held(on_plane(solid())), grouped(vec![], vec![extrude()])),
+            ("offset first", held(with(instance(42, "Mark"), vec![offset(), extrude()])), grouped(vec![offset()], vec![extrude()])),
+            ("offset last", held(with(solid(), vec![offset()])), grouped(vec![], vec![extrude(), offset()])),
+        ] {
+            let doc = doc_with_symbols(vec![("Mark", mark.clone()), ("Got", got.clone()), ("Want", want)]);
+            let built = |art: &Node| {
+                let found = solids(art);
+                let [solid] = found.as_slice() else { panic!("{what}: one object with a 3D effect: {found:?}") };
+                let art = crate::solid_art_drawn_in(Some(&doc), solid).unwrap();
+                crate::group::evaluate_container(Some(&doc), &art).unwrap_or(art)
+            };
+            let page = |name: &str| {
+                let art = &doc.symbol(name).unwrap().art;
+                built(&crate::reshape(Some(&doc), &on_plane(instance(10, name)), Some(&**art)).unwrap())
+            };
+            let made = Cell::new(0);
+            let reserve = |nodes: usize| {
+                made.set(made.get() + nodes);
+                true
+            };
+            let mut print = got.clone();
+            assert!(crate::reshape::project_leaves_reserving(&mut print, &PLANE, Some(&doc), &reserve));
+            assert_eq!(made.get(), 1, "{what}: print is charged for the group with the 3D effect");
+
+            let want = page("Want");
+            assert_drawn_alike(&page("Got"), &want, what);
+            assert_drawn_alike(&built(&print), &want, &format!("{what}, in print"));
+            assert!((far_side(&built(&got)) - far_side(&want)).abs() > 0.2, "{what}: the plane moves the art");
+        }
+    }
+
+    /// The group that a plane makes for an instance with a 3D effect has the instance's transparency and
+    /// opacity mask, which the plane draws once, also when the instance is itself in mask artwork.
+    #[test]
+    fn a_plane_draws_the_mask_of_an_instance_that_makes_a_solid_once() {
+        let look = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let doc = doc_with_symbols(vec![("Mark", Node::group(NodeId(30), vec![Arc::new(square(31, look()))]))]);
+        let mut solid = instance(42, "Mark");
+        solid.name = Some("Solid".into());
+        solid.opacity = 0.5;
+        solid.appearance.effects.push(crate::new_effect(crate::EXTRUDE, &serde_json::json!({})).unwrap());
+        solid.extras_mut().mask = Some(Box::new(OpacityMask::new(square(32, look()), true)));
+        let mut masked = square(33, look());
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(solid.clone(), true)));
+        let mask_of = |n: &Node| Arc::clone(&n.extras().mask.as_ref().unwrap().art);
+
+        let mut art = Node::group(NodeId(40), vec![Arc::new(solid), Arc::new(masked)]);
+        assert!(crate::reshape::project_leaves_reserving(&mut art, &PLANE, Some(&doc), &|_| true));
+        let [drawn, masked] = art.children().unwrap().as_slice() else { panic!("two objects") };
+        for (what, group) in [("in the art", Arc::clone(drawn)), ("in a mask", mask_of(masked))] {
+            assert_eq!((group.name.as_deref(), group.opacity), (Some("Solid"), 0.5), "{what}");
+            let [flat] = group.children().expect("a group").as_slice() else { panic!("{what}: one instance") };
+            assert_eq!(flat.opacity, 1.0, "{what}");
+            assert!(flat.extras().mask.is_none() && flat.appearance.effects.is_empty(), "{what}: {flat:?}");
+            assert_eq!(flat.projection().map(|h| h.to_array()), Some(PLANE.to_array()), "{what}");
+            // The right side of the square is at 30, and the plane takes it to 30 / 1.3.
+            let right = mask_of(&group).geometric_bounds().unwrap().x1;
+            assert!((right - 30.0 / 1.3).abs() < 0.05, "{what}: {right}");
+        }
+    }
+
     /// Type and a symbol instance in perspective with a 3D effect of their own draw the solid of their flat
     /// art on the page, and an envelope bends that.
     #[test]
