@@ -3,8 +3,9 @@
 
 nightly_die() { printf 'error: %s\n' "$*" >&2; exit 2; }
 
+# nightly_init <os> <arch> <rust target> [build stage]
 nightly_init() {
-  local os="$1" arch="$2" target="$3" date_digits
+  local os="$1" arch="$2" target="$3" stage="${4-all}" date_digits
   [[ "${VECTORCRAFT_BUILD_CHANNEL:-}" == nightly-v1 ]] || nightly_die 'VECTORCRAFT_BUILD_CHANNEL must be nightly-v1'
   [[ "${VECTORCRAFT_VERSION:-}" =~ ^[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.[0-9]+\.[0-9]+\.g[0-9a-f]{12}$ ]] || nightly_die 'an exact prepared nightly version is required'
   [[ "${VECTORCRAFT_BUILD_SHA:-}" =~ ^[0-9a-f]{40}$ ]] || nightly_die 'an exact source commit is required'
@@ -25,6 +26,9 @@ nightly_init() {
   # env.sh retains the established notice copier. Required values above prohibit its stable fallbacks.
   # shellcheck source=env.sh
   . "$ROOT/packaging/env.sh"
+  # shellcheck source=build-stage.sh
+  . "$ROOT/packaging/build-stage.sh"
+  stage_select "$stage"
   export CARGO_TARGET_DIR="$CARGO_TARGET_DIR/nightly-v1/$os-$arch"
   NIGHTLY_RUST_TARGET="$target"
   mkdir -p "$CARGO_TARGET_DIR"
@@ -37,14 +41,19 @@ nightly_compile_gui() {
   # Signing material never reaches compilation (the Windows -CheckBuildEnvironment rule).
   nightly_refuse_signing_env
   # VECTORCRAFT_EMBED_FONTS: the nightly GUI compiles its fonts in and has no font folder.
-  (cd "$ROOT" && VECTORCRAFT_OVERRIDE_VERSION="$VERSION" VECTORCRAFT_EMBED_FONTS=1 cargo build --profile nightly --locked -p vectorcraft --target "$NIGHTLY_RUST_TARGET")
   NIGHTLY_GUI="$CARGO_TARGET_DIR/$NIGHTLY_RUST_TARGET/nightly/vectorcraft"
-  [[ -f "$NIGHTLY_GUI" && ! -L "$NIGHTLY_GUI" ]] || nightly_die 'the owned GUI build did not produce a regular executable'
+  STAGE_PROGRAMS=("$NIGHTLY_GUI")
+  VECTORCRAFT_OVERRIDE_VERSION="$VERSION" VECTORCRAFT_EMBED_FONTS=1 \
+    stage_build nightly --profile nightly --locked -p vectorcraft --target "$NIGHTLY_RUST_TARGET"
+  if [[ "$BUILD_STAGE" != libraries ]]; then
+    [[ -f "$NIGHTLY_GUI" && ! -L "$NIGHTLY_GUI" ]] || nightly_die 'the owned GUI build did not produce a regular executable'
+  fi
   [[ "$(git -C "$ROOT" rev-parse HEAD)" == "$VECTORCRAFT_BUILD_SHA" && -z "$(git -C "$ROOT" status --porcelain)" ]] || nightly_die 'source changed during the build'
 }
 
 nightly_build_gui() {
   nightly_compile_gui
+  [[ "$BUILD_STAGE" != libraries ]] || return 0
   local actual
   actual="$("$NIGHTLY_GUI" --version)" || nightly_die 'side-effect-free nightly version verification failed'
   # Exactly what the flavor prints for a nightly build (apps/vectorcraft: build_flavor::version):
