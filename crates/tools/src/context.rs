@@ -333,6 +333,8 @@ pub struct ToolContext<'a> {
     pub glyph_snap: GlyphSnap,
     /// View → Show Corner Widget: paths show draggable Live Corners widgets in their corners.
     pub corner_widgets: bool,
+    /// View → Show Edges: the Shared Points tool marks the edges under the pointer and the selected ones.
+    pub edges: bool,
     /// The Control bar's Show Shape Widgets: selected live shapes show their corner, pie and side
     /// widgets to the Selection tool and the shape tools. Direct Selection's corner widgets follow
     /// [`Self::corner_widgets`] alone.

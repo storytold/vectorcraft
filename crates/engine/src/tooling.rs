@@ -169,6 +169,8 @@ pub struct ViewInfo {
     pub snap_to_glyph: bool,
     /// View → Show Corner Widget.
     pub corner_widgets: bool,
+    /// View → Show Edges: the Shared Points tool marks the edges under the pointer and the selected ones.
+    pub edges: bool,
     /// The Control bar's Show Shape Widgets: selected live shapes show their corner, pie and side
     /// widgets to the Selection tool and the shape tools.
     pub shape_widgets: bool,
@@ -204,6 +206,7 @@ impl Default for ViewInfo {
             snap_to_point: true,
             snap_to_glyph: false,
             corner_widgets: true,
+            edges: true,
             shape_widgets: true,
             screen: None,
             artboard: 0,
@@ -1099,6 +1102,7 @@ impl Session {
             snap_to_glyph: view.snap_to_glyph && smart_guides && !view.snap_to_grid,
             glyph_snap: self.prefs.glyph_snap,
             corner_widgets: view.corner_widgets,
+            edges: view.edges,
             shape_widgets: view.shape_widgets,
             radial_repeat_center: self.prefs.radial_repeat_center_handle,
             fill_active: self.fill_active,

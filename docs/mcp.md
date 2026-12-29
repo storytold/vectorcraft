@@ -16667,12 +16667,16 @@ handles keep their directions and only change length, as that preference describ
 With `nearPointer: true` (default: the `reshapeBendsNearPointer` preference; `keepAngles` and `perpendicular` win over
 it) the handle nearer the point at `t` moves more, as that preference describes.
 `with: [{id, subpath?, segment, reversed?}]` bends other segments the same way in the same undo step, those with
-`reversed: true` at `1 - t`; a segment listed twice bends once. A `with` that is not an array of objects, or that names
+`reversed: true` at `1 - t`; a segment listed twice bends once. With `keepAngles: true`, a nearly coincident listed
+segment follows the main segment's handle motion so the curves stay shared. A `with` that is not an array of objects, or that names
 a path or segment that is not there or a path that is locked or hidden, is refused and nothing changes; `with: null` is
 the same as no `with`. A bend that would take a listed path past the canvas limit is refused too.
 `path.reshapeSegment`, `path.setHandle` and `path.moveHandles` take `follow: [{id, anchors: [[subpath, anchor], ...]}]`:
 anchors of other paths at the places of the anchors whose handles the command changes. In the same undo step, each handle
-of theirs that ended where a moved or turned handle did takes its new end. A smooth anchor among them turns its other
+of theirs that ended where a moved or turned handle did, or that lies on the same edge of both shapes and ended near it,
+takes its new end. An edge counts as the same when its ends are at the same places and its handles are apart by no more than a
+fiftieth of the length of its ends and handles in a row, at most 1.5 pt. Of an anchor with both handles at one place, the one on the shared edge
+follows. A smooth anchor among them turns its other
 handle too, except with `independent: true`, and the listed anchors that share that one follow in turn. If the other
 handle is shared with one the edit leaves in place, it stays in place and the smooth anchor becomes a corner.
 A listed handle that is retracted into its anchor stays there.
@@ -16688,7 +16692,8 @@ drag stays, and the drag goes on without it. `object.nudge` takes the same `with
 objects are selected, and refuses it otherwise, and with `copy: true` or `typeAreas: true` unless anchors are selected; a path in it that has a selected curved segment keeps its segments selected,
 and that segment bends, or moves when both its ends are listed. Its `with` also takes `segments: [[subpath, segment], ...]`
 in place of or beside `anchors`: curved segments that bend as a selected one does, without joining the selection. One
-whose path or both ends move goes along with them, and a segment that is not there or is straight is refused.
+whose path or both ends move goes along with them, and a segment that is not there or is straight is refused. Nearly
+coincident curves that bend together follow the same handle motion so they stay shared.
 For `object.nudge`, `with: []` is the same as omitting `with`. When only whole objects are selected, a nonempty
 `with` defaults to a canvas offset (`drawn: true`) and honors `drawn: false`. Selected anchors always move by
 the canvas offset.
@@ -16699,8 +16704,11 @@ that is not there and an object that is locked or hidden are refused; an object 
 and the drag goes on without it. `object.transformAgain` does not repeat a move with `meshPoints`. `object.nudge`
 refuses them with `objects: false` or `typeAreas: true`, and with `copy: true` unless anchors are selected.
 `path.insertAnchor` takes
-`with: [{id, subpath?, segment, reversed?, t?}]`, segments that get an anchor at `t` too (at `1 - t` with
-`reversed: true`, or at the `t` of the item, from 0 to 1, which cannot go with `reversed`), each once, in the same undo step. With `selectAnchor: true`, or when the path `id` was not selected, the new anchors of
+`with: [{id, subpath?, segment, reversed?, t?, matchCurve?}]`, segments that get an anchor at `t` too (at `1 - t` with
+`reversed: true`, or at the `t` of the item, from 0 to 1, which cannot go with `reversed`), each once, in the same undo step. With
+`matchCurve: true` (default false) a listed segment first takes the handles of the main segment, so that the new anchors of an
+edge whose handles differ a little are at one place; its ends stay, and a smooth anchor that is no longer in line becomes a
+corner. With `selectAnchor: true`, or when the path `id` was not selected, the new anchors of
 the listed paths are direct-selected with its own. Otherwise every path keeps its own selection: a new anchor is selected
 only where the segment it splits was. `path.editSegment` deletes or
 straightens the segments its `with` lists too. `path.removeAnchor` takes `with: [{id, anchors: [[subpath, anchor], ...]}]`,
@@ -17172,11 +17180,14 @@ gives Shift+A to another command keeps it there, and the tool then has no shortc
 Choosing Keep Both in Keyboard Shortcuts leaves Shift+A with the tool too.
 A press on an anchor or a segment picks the anchors at the same place, or the segments with the same ends and handles, on other visible, unlocked paths too (in isolation mode, those in the isolated
 object), and a drag moves or bends them together in one undo step. Guides, connector lines, the source shapes of a repeat
-and the content of an envelope that is not being edited do not take part. Points count as shared within 0.002 pt,
-VectorCraft's own value. A shared edge that is straight in one of the shapes moves instead of bending. `mods.shift` at a click adds or removes the shared points together, and during a drag constrains it.
+and the content of an envelope that is not being edited do not take part. Points count as shared within 0.002 pt, and an edge
+also when its handles differ a little (`follow` of `path.setHandle`); both are
+VectorCraft's own values. The pointer over an edge marks the edge that a press there acts on in every shape that has it, and selected
+edges show a thicker line in every shape; View › Hide Edges hides both. A shared edge that is straight in one of the shapes moves instead of bending. `mods.shift` at a click adds or removes the shared points together, and during a drag constrains it.
 A press on a point or an edge that a shape selected whole shares with one that isn't picks the point or the edge. A
-drag of the fill of a shape that isn't selected whole selects that shape and moves it; when it is selected whole,
-the drag moves the whole selection, the points picked on other shapes with the points that share their places included.
+press on a fill, on type or on an image picks nothing. A drag from there moves the selected points, edges and shapes, wherever it
+starts, and makes no copy with `mods.alt`; with nothing selected it moves nothing. A click there deselects, as one on the empty
+canvas does, and with `mods.shift` it keeps the selection.
 The points of other shapes at the places of a moved shape's anchors go with it, and so do the ends of a straight edge that
 lies on one of its edges for a part of the length and the points there. Those shapes do not join the selection.
 `object.transformAgain` takes them along too. The Selection and Direct Selection tools move a shape alone.
@@ -17190,10 +17201,10 @@ takes one undo step. The press finds its first path as a plain click does. A fil
 Once a visible path is hit, the edit includes shared anchors or edges covered by a fill. Clipping masks still limit which
 anchors and edges take part. A press that finds
 nothing to edit leaves the document and selection intact, including picked blend spine points and handles. `mods.alt`
-held after the press, during a drag, copies the selected shapes, each one whole, and leaves their neighbors where they are.
+held after the press, during a drag of whole shapes by one of their anchors or edges, copies them and leaves their neighbors where they are.
 A corner that touches the
 middle of another shape's edge has no point there to move with. A drag of a direction handle also moves the handles of
-other shapes that start and end at the same places, incoming or outgoing. The handle of an anchor that a clipping mask
+other shapes that start and end at the same places or lie on the same edge, incoming or outgoing. The handle of an anchor that a clipping mask
 hides stays, unless its shape is selected.
 `select.sharedPoints {x, y, tolerance?, mode?}` selects what shares a place, without the tool: every
 visible coincident anchor at the nearest anchor within `tolerance` (1 pt), or the nearest visible segment with those
@@ -20309,7 +20320,7 @@ first" and leaves the preference unchanged. Empty params still read the set, and
 - `transformToolsGuides` (on by default): off, no readout while scaling, rotating or shearing with the Selection
   tool, the Free Transform tool or the Rotate, Scale, Shear and Reflect tools.
 - `objectHighlighting` (on by default; desktop app): off, the Selection tools no longer outline the object under the
-  pointer. The outline also needs View › Smart Guides on.
+  pointer. The outline also needs View › Smart Guides on. The Shared Points tool marks shared edges instead, with this on or off.
 - `snappingTolerance` (0–40 px, 4 by default): how near an anchor, edge, centre or artboard edge pulls a drawn point,
   a dragged selection, a bounding-box handle, a ruler guide or an artboard. With Smart Guides off, Snap to Point uses
   `snapToPointTolerance` instead. The reference point of the Rotate, Reflect, Scale and Shear tools, clicked or dragged,

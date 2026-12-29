@@ -2861,7 +2861,7 @@ pub(crate) struct PreparedClip {
 /// Alternative filled areas within one required part of a clipping region.
 struct PreparedClipPart {
     regions: Vec<(BezPath, FillRule)>,
-    boundaries: std::cell::OnceCell<Vec<ClipBoundary>>,
+    boundaries: std::sync::OnceLock<Vec<ClipBoundary>>,
 }
 
 /// One filled area of a clipping region by its boundary.

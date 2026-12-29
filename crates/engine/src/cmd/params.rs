@@ -415,7 +415,7 @@ const MEMBER_KEYS: &[(&str, &str, &[&str])] = &[
     ("path.setHandle", "follow", &["id", "anchors"]),
     ("path.moveHandles", "follow", &["id", "anchors"]),
     ("path.removeAnchor", "with", &["id", "anchors"]),
-    ("path.insertAnchor", "with", &["id", "subpath", "segment", "reversed", "t"]),
+    ("path.insertAnchor", "with", &["id", "subpath", "segment", "reversed", "t", "matchCurve"]),
     ("path.editSegment", "with", &["id", "subpath", "segment", "reversed"]),
     ("path.reshapeSegment", "with", &["id", "subpath", "segment", "reversed"]),
     ("path.reshapeSegment", "follow", &["id", "anchors"]),

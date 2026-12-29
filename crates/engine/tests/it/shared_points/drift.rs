@@ -1,0 +1,243 @@
+//! An edge of two shapes whose handles are a little apart counts as shared, and the edges that the pointer is over or
+//! that are selected are marked in every shape.
+
+use super::joined::quarters;
+use super::*;
+use craft_geom::{AnchorKind, CubicBez, ParamCurve};
+use vectorcraft_tools::Overlay;
+
+const NONE: Mods = Mods { alt: false, shift: false, cmd: false, ctrl: false, space: false };
+
+/// [`quarters`] with the handles of the shapes to the right, to the left and below up to 1 pt off those of the same
+/// curves of the shape they lie beside.
+fn drifted() -> (Session, [NodeId; 4]) {
+    let (mut s, [above, right, left, below]) = quarters();
+    for (id, anchor, which, x, y) in [
+        (right, 0, "out", 360.5, 270.8),
+        (right, 1, "in", 440.125, 270.0),
+        (left, 0, "out", 240.0, 329.0),
+        (left, 1, "in", 160.6, 330.6),
+        (below, 0, "out", 330.6, 360.6),
+        (below, 2, "out", 210.0, 441.0),
+    ] {
+        run(&mut s, "path.setHandle", json!({"id": id, "anchor": anchor, "which": which, "x": x, "y": y, "independent": true}));
+    }
+    ready(&mut s);
+    (s, [above, right, left, below])
+}
+
+/// The handles at the common point of [`drifted`] that lie on one curve end at one place.
+fn one_handle_per_curve(s: &Session, [above, right, left, below]: [NodeId; 4]) {
+    near(anchor(s, right, 0).h_out, anchor(s, above, 1).h_out.into());
+    near(anchor(s, left, 0).h_out, anchor(s, above, 1).h_in.into());
+    assert!(anchor(s, right, 0).h_in.distance(anchor(s, below, 0).h_out) <= 1.0);
+}
+
+/// A click on the common point picks it in each shape, and one handle there takes along those on the same curves.
+#[test]
+fn a_handle_drag_moves_every_handle_on_the_same_curves() {
+    let (mut s, ids) = drifted();
+    click(&mut s, (300.0, 300.0), NONE);
+    assert_eq!(picked(&s, &ids), [[(0, 1)], [(0, 0)], [(0, 0)], [(0, 0)]]);
+    let undo = undo_len(&s);
+    drag(&mut s, (360.0, 270.0), (340.0, 360.0));
+    assert!(anchor(&s, ids[0], 1).h_out.distance(Point::new(340.0, 360.0)) <= 1.0);
+    assert!(anchor(&s, ids[0], 1).h_in.y < 290.0, "the other handle turns");
+    one_handle_per_curve(&s, ids);
+    assert_eq!(undo_len(&s), undo + 1, "one undo step");
+}
+
+/// A bend moves the curve in both shapes, and the curve that the smooth point turns stays on its neighbor's.
+#[test]
+fn a_bend_keeps_the_curves_of_a_smooth_point_on_their_neighbors() {
+    let (mut s, ids) = drifted();
+    let was = anchor(&s, ids[0], 1);
+    drag(&mut s, (400.0, 277.5), (400.0, 340.0));
+    let now = anchor(&s, ids[0], 1);
+    assert!(now.h_in.distance(was.h_in) > 5.0 && now.h_out.distance(was.h_out) > 5.0, "{now:?}");
+    near(anchor(&s, ids[2], 0).h_out, now.h_in.into());
+    assert!(anchor(&s, ids[1], 0).h_out.distance(now.h_out) <= 1.5);
+}
+
+fn drifted_curves(s: &Session, [above, right, _, _]: [NodeId; 4]) -> [CubicBez; 2] {
+    [(above, 1), (right, 0)].map(|(id, seg)| s.doc().unwrap().doc.node(id).unwrap().path_data().unwrap().subpaths[0].segment(seg))
+}
+
+fn assert_shared_bend(before: [CubicBez; 2], after: [CubicBez; 2]) {
+    let handles = |[a, b]: [CubicBez; 2]| [(a.p1, b.p1), (a.p2, b.p2)];
+    for ((a, b), (moved_a, moved_b)) in handles(before).into_iter().zip(handles(after)) {
+        assert!(moved_a.distance(a) > 5.0 && moved_b.distance(b) > 5.0);
+        assert!(moved_a.distance(moved_b) <= a.distance(b) + 1e-6);
+    }
+}
+
+/// A long bend keeps both edges close enough for another drag to move them together.
+#[test]
+fn keeping_handle_angles_does_not_pull_shared_curves_apart() {
+    let (mut s, ids) = drifted();
+    run(&mut s, "prefs.set", json!({"key": "reshapeKeepsHandleAngles", "value": true}));
+    for dy in [100.0, 25.0] {
+        let before = drifted_curves(&s, ids);
+        let p = before[1].eval(0.5);
+        drag(&mut s, p.into(), (p.x, p.y + dy));
+        assert_shared_bend(before, drifted_curves(&s, ids));
+    }
+}
+
+/// A nudge keeps the handle gaps from growing on a selected edge.
+#[test]
+fn nudging_a_shared_curve_does_not_pull_it_apart() {
+    let (mut s, ids) = drifted();
+    let before = drifted_curves(&s, ids);
+    run(&mut s, "select.segments", json!({"id": ids[1], "segments": [[0, 0]], "mode": "add"}));
+    run(&mut s, "object.nudge", json!({"dx": 100, "with": [{"id": ids[0], "segments": [[0, 1]]}]}));
+    assert_shared_bend(before, drifted_curves(&s, ids));
+}
+
+/// An Alt-click adds the point at one place in both shapes, on curves that run the same way and opposite ways, and the
+/// point then moves in both.
+#[test]
+fn an_added_point_is_one_point_in_both_shapes() {
+    // The curve of the shapes above and to the right, then that of the shapes to the right and below.
+    for (at, on, i) in [((400.0, 277.5), [0, 1], [2, 1]), ((357.5, 400.0), [1, 3], [4, 1])] {
+        let (mut s, ids) = drifted();
+        let before = counts(&s, ids);
+        let undo = undo_len(&s);
+        click(&mut s, at, ALT);
+        let mut added = before;
+        on.iter().for_each(|&n: &usize| added[n] += 1);
+        assert_eq!((counts(&s, ids), undo_len(&s)), (added, undo + 1), "{at:?}");
+        let points = |s: &Session| [0, 1].map(|n| anchor(s, ids[on[n]], i[n]).p);
+        let [a, b] = points(&s);
+        near(a, b.into());
+        assert!(a.distance(Point::from(at)) < 2.0, "{a:?}");
+        drag(&mut s, a.into(), (a.x + 15.0, a.y - 10.0));
+        let [moved, with] = points(&s);
+        near(moved, (a.x + 15.0, a.y - 10.0));
+        near(with, moved.into());
+    }
+}
+
+/// Curves with the same ends and handles that are farther apart are two edges.
+#[test]
+fn a_curve_farther_away_is_another_edge() {
+    let (mut s, ids) = quarters();
+    run(&mut s, "path.setHandle", json!({"id": ids[1], "anchor": 0, "which": "out", "x": 360, "y": 274, "independent": true}));
+    ready(&mut s);
+    let before = counts(&s, ids);
+    click(&mut s, (400.0, 278.8), ALT);
+    assert_eq!(counts(&s, ids).iter().sum::<usize>(), before.iter().sum::<usize>() + 1);
+}
+
+/// `matchCurve` gives the listed segment the handles of the main one. A smooth point that is bent by that becomes a
+/// corner, and a value that is not true or false is refused.
+#[test]
+fn match_curve_puts_a_listed_segment_on_the_main_one() {
+    let (mut s, ids) = drifted();
+    let params = |matches: Value| json!({"id": ids[1], "segment": 0, "t": 0.5, "with": [{"id": ids[0], "segment": 1, "matchCurve": matches}]});
+    let before = (document(&s), undo_len(&s));
+    let error = s.execute("path.insertAnchor", &params(json!(3))).unwrap_err().to_string();
+    assert!(error.contains("`matchCurve` must be true or false"), "{error}");
+    assert_eq!((document(&s), undo_len(&s)), before);
+    run(&mut s, "path.insertAnchor", params(json!(true)));
+    let (listed, main) = (anchor(&s, ids[0], 1), anchor(&s, ids[1], 0));
+    near(listed.h_out, main.h_out.into());
+    near(anchor(&s, ids[0], 2).p, anchor(&s, ids[1], 1).p.into());
+    assert_eq!(listed.kind, AnchorKind::Corner);
+    near(listed.h_in, (240.0, 330.0));
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "path.insertAnchor", params(json!(false)));
+    assert_eq!(anchor(&s, ids[0], 1).kind, AnchorKind::Smooth);
+}
+
+/// The second shape has both handles of the common point at one place. Of the two, the one on the shared curve follows.
+#[test]
+fn the_shared_curve_decides_which_of_two_handles_follows() {
+    let mut s = session();
+    let edited = shape(
+        &mut s,
+        json!([{"x": 300, "y": 300, "in": [240, 330], "out": [360, 300]}, {"x": 500, "y": 300, "in": [440, 270]}, {"x": 300, "y": 100}]),
+    );
+    let follower = shape(
+        &mut s,
+        json!([{"x": 300, "y": 300, "in": [360, 300], "out": [360, 300]}, {"x": 500, "y": 500}, {"x": 500, "y": 300, "out": [440, 270]}]),
+    );
+    let follow = json!([{"id": follower, "anchors": [[0, 0]]}]);
+    run(&mut s, "path.setHandle", json!({"id": edited, "anchor": 0, "which": "out", "x": 350, "y": 250, "follow": follow}));
+    let now = anchor(&s, follower, 0);
+    assert!(now.h_in.distance((350.0, 250.0).into()) < 1e-6 && now.h_out.distance((360.0, 300.0).into()) < 1e-6, "{now:?}");
+}
+
+/// How thick the lines along edges are that `view` shows, thinnest first.
+fn edge_marks(s: &mut Session, view: ViewInfo) -> Vec<f32> {
+    let mut widths: Vec<f32> =
+        s.overlays(view).iter().filter_map(|o| if let Overlay::Path { width, .. } = o { Some(*width) } else { None }).collect();
+    widths.sort_by(f32::total_cmp);
+    widths
+}
+
+/// Two edges on one line that lie on each other from x = 200 to x = 300. The edges are marked that the press picks,
+/// adds an anchor to or, with Cmd/Ctrl and Alt, deletes.
+#[test]
+fn an_edge_that_overlaps_in_part_is_marked_where_the_press_acts_on_it() {
+    let mut s = session();
+    for (x, y) in [(100, 100), (200, 200)] {
+        shape(&mut s, json!([{"x": x, "y": y}, {"x": x + 200, "y": y}, {"x": x + 200, "y": y + 100}, {"x": x, "y": y + 100}]));
+    }
+    ready(&mut s);
+    let both = Mods { cmd: true, ..ALT };
+    // One edge right after the other, so that what was found for the first is used again.
+    for (at, mods, marked) in [(250.0, NONE, 2), (250.0, both, 1), (250.0, ALT, 2), (350.0, ALT, 1), (350.0, NONE, 2)] {
+        pointer(&mut s, PointerKind::Move, (at, 200.0), mods);
+        let marks = edge_marks(&mut s, view());
+        // The edge that a click deletes has a mark of its own besides.
+        assert_eq!(marks.iter().filter(|w| **w == 2.0).count(), marked, "{at}, {mods:?}: {marks:?}");
+    }
+}
+
+/// Alt marks an edge only where its clip group shows the insertion point.
+#[test]
+fn add_hover_agrees_with_insertion_on_a_clipped_shared_edge() {
+    for bottom in [200, 250] {
+        let mut s = session();
+        let clipped = shape(&mut s, json!([{"x": 200, "y": 100}, {"x": 300, "y": 100}, {"x": 300, "y": bottom}, {"x": 200, "y": bottom}]));
+        let mask = shape(&mut s, json!([{"x": 180, "y": 90}, {"x": 320, "y": 90}, {"x": 320, "y": 150}, {"x": 180, "y": 150}]));
+        run(&mut s, "select.set", json!({"ids": [clipped, mask]}));
+        run(&mut s, "object.clippingMask.make", json!({}));
+        let front = shape(&mut s, json!([{"x": 100, "y": 100}, {"x": 200, "y": 100}, {"x": 200, "y": 200}, {"x": 100, "y": 200}]));
+        ready(&mut s);
+
+        for (y, shown) in [(125.0, 2), (175.0, 1), (125.0, 2), (175.0, 1)] {
+            pointer(&mut s, PointerKind::Move, (200.0, y), ALT);
+            assert_eq!(edge_marks(&mut s, view()).len(), shown, "bottom={bottom}, y={y}");
+        }
+        click(&mut s, (200.0, 175.0), ALT);
+        assert_eq!(counts(&s, [front, clipped]), [5, 4]);
+        run(&mut s, "edit.undo", json!({}));
+        click(&mut s, (200.0, 125.0), ALT);
+        assert_eq!(counts(&s, [front, clipped]), [5, 5]);
+    }
+}
+
+/// The pointer over an edge marks it in every shape that has it. Selected edges have a thicker line in each shape.
+/// Neither shows over a fill, with the edges hidden or with Direct Selection.
+#[test]
+fn hovered_and_selected_edges_are_marked_in_every_shape() {
+    for (mut s, at) in [(map().0, (200.0, 150.0)), (drifted().0, (400.0, 277.5))] {
+        pointer(&mut s, PointerKind::Move, at, NONE);
+        let hovered = edge_marks(&mut s, view());
+        assert_eq!(hovered.len(), 2, "{at:?}");
+        assert!(edge_marks(&mut s, ViewInfo { edges: false, ..view() }).is_empty(), "{at:?}: the edges are hidden");
+        pointer(&mut s, PointerKind::Move, (250.0, 250.0), NONE);
+        assert!(edge_marks(&mut s, view()).is_empty(), "{at:?}: over a fill");
+        click(&mut s, at, NONE);
+        pointer(&mut s, PointerKind::Move, (250.0, 250.0), NONE);
+        let selected = edge_marks(&mut s, view());
+        assert_eq!(selected.len(), 2, "{at:?}");
+        assert!(hovered.iter().all(|w| *w > 1.0 && *w < selected[0]), "{hovered:?} and {selected:?}");
+        assert!(edge_marks(&mut s, ViewInfo { edges: false, ..view() }).is_empty(), "{at:?}: the edges are hidden");
+        s.select_tool("directSelection", view()).unwrap();
+        pointer(&mut s, PointerKind::Move, at, NONE);
+        assert!(edge_marks(&mut s, view()).is_empty(), "{at:?}: with Direct Selection");
+    }
+}

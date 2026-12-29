@@ -68,6 +68,25 @@ fn shared_points_are_searched_for_on_the_press_and_as_the_drag_begins() {
     assert_eq!(shared::SEARCHES.get(), before + 1, "a press that deletes anchors");
 }
 
+/// The pointer moving along one edge searches for the shapes that share it once, and again after an edit.
+#[test]
+fn an_edge_under_the_pointer_is_searched_for_once() {
+    let (d, arch) = arch_doc();
+    let path = d.node(arch).unwrap().path_data().unwrap().clone();
+    let (none, p) = (Selection::default(), paint());
+    let c = cx(&d, &none, &p);
+    let mut t = DirectSelectionTool::shared_points();
+    let before = shared::SEARCHES.get();
+    let mut hover = |c: &ToolContext, along: f64| {
+        let at = craft_geom::ParamCurve::eval(&path.subpaths[0].segment(0), along);
+        t.pointer(c, &PointerEvent::new(PointerKind::Move, at.x, at.y));
+        (t.overlays(c).iter().filter(|o| matches!(o, Overlay::Path { .. })).count(), shared::SEARCHES.get() - before)
+    };
+    assert_eq!([0.4, 0.5, 0.6].map(|along| hover(&c, along)), [(1, 1); 3]);
+    let edited = ToolContext { revision: (1, 0), ..c };
+    assert_eq!(hover(&edited, 0.6), (1, 2));
+}
+
 /// The search for a handle's twins compares only what is near it: with many shapes, one walk of the document finds
 /// them, and a drag that goes on searches no more.
 #[test]
@@ -1100,7 +1119,7 @@ fn objects_behind_one_mask_share_it_prepared() {
     let (s, p) = (Selection::default(), paint());
     let c = cx(&d, &s, &p);
     let masks = Masks::new(&c);
-    assert!(Rc::ptr_eq(&masks.around(art).unwrap(), &masks.around(other).unwrap()));
+    assert!(Arc::ptr_eq(&masks.around(art).unwrap(), &masks.around(other).unwrap()));
     assert!(!masks.show(other)(Point::new(350.0, 350.0)));
     assert!(masks.show(clip)(Point::new(350.0, 350.0)));
 }
@@ -3907,6 +3926,14 @@ fn segment_preview_yields_to_corner_widgets_and_ruler_guides() {
         let mut t = DirectSelectionTool::new(false);
         let no_widgets = ToolContext { corner_widgets: false, ..c };
         assert!(t.segment_edit_at(&no_widgets, at, mods).is_some(), "the curve is editable without the widget");
+        let mut shared = DirectSelectionTool::shared_points();
+        let hidden = ToolContext { edges: false, ..no_widgets };
+        let hover = PointerEvent::new(PointerKind::Move, at.x, at.y).with_mods(mods);
+        shared.pointer(&ToolContext { edges: true, ..no_widgets }, &hover);
+        assert!(shared.edge_hover.is_some());
+        shared.pointer(&hidden, &hover);
+        assert!(shared.edge_hover.is_none());
+        assert!(shared.segment_hover.is_some());
         assert!(t.segment_edit_at(&c, at, mods).is_none(), "the widget takes priority over the curve");
         assert!(!t.keeps_cmd_press(&c, at, mods), "the segment must not retain the command press");
         t.pointer(&c, &PointerEvent::new(PointerKind::Move, at.x, at.y).with_mods(mods));
