@@ -17,6 +17,7 @@ use super::{
     Affine, AppearanceItem, Arc, BezPath, Channels, DefaultHasher, Document, FillRule, Frame, GeomContext, Hash, Hasher, Ink, Node, PixelFx,
     RasterFx, Rect, RenderContext, Renderer, Shape, blend_mode, effects, fill_rule, paint, peniko,
 };
+use crate::definitions::DefinitionHashes;
 use crate::effects::stroke::{note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
 use crate::made_art::MadeArt;
 use crate::pattern::with_nesting;
@@ -1281,26 +1282,7 @@ impl Renderer {
             return d.clone();
         }
         let cms = vectorcraft_color::cms::active();
-        let hash = |each: &mut dyn FnMut(&mut DefaultHasher)| {
-            let mut h = DefaultHasher::new();
-            each(&mut h);
-            h.finish()
-        };
-        let address = |a: &Arc<Node>| Arc::as_ptr(a) as usize;
-        let patterns = hash(&mut |h| doc.patterns.iter().for_each(|p| crate::pattern::hash_tiling(p, h)));
-        let symbols = hash(&mut |h| {
-            for s in &doc.symbols {
-                (&s.name, address(&s.art)).hash(h);
-                // The 9-slice guides and natural size that place the art.
-                doc.symbol_nine_slice(&s.name).map(|g| [g.left, g.top, g.right, g.bottom].map(f64::to_bits)).hash(h);
-                doc.symbol_natural_xf(&s.name).as_coeffs().map(f64::to_bits).hash(h);
-            }
-        });
-        let images = hash(&mut |h| {
-            for (key, blob) in &doc.images {
-                (key, Arc::as_ptr(&blob.bytes) as usize, blob.proxy.as_ref().map(|p| Arc::as_ptr(p) as usize)).hash(h);
-            }
-        });
+        let DefinitionHashes { patterns, symbols, images } = DefinitionHashes::of(doc);
         let names = paint_names(doc);
         let raster_ppi = doc.raster_ppi().to_bits();
         let found = (patterns, symbols, images, names, Arc::as_ptr(&cms) as usize, raster_ppi);
@@ -1310,8 +1292,7 @@ impl Renderer {
             Some((_, d)) => d.clone(),
             None => {
                 let doc_art = || doc.patterns.iter().flat_map(|p| &p.art).chain(doc.symbols.iter().map(|s| &s.art));
-                let art = doc_art().map(Arc::downgrade).collect();
-                let pixels = doc.images.values().flat_map(|b| std::iter::once(&b.bytes).chain(&b.proxy)).map(Arc::downgrade).collect();
+                let (art, pixels) = crate::definitions::held(doc);
                 let plugins = doc_art().any(|a| crate::holds_plugin_effect(a));
                 let placed_documents = doc_art().any(|a| crate::holds_placed_document(a));
                 Arc::new(DocInputs {

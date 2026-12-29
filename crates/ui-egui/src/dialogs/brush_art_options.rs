@@ -59,7 +59,7 @@ use vectorcraft_engine::cmd::{color_value, stored_color_value};
 use super::brush_options::{clamped, controls_row, mode_key, set_choice, set_number, set_varied};
 use super::color_context::OwnerProfiles;
 use crate::VectorcraftApp;
-use crate::panels::color_key;
+use crate::panels::picture_key;
 
 /// Scatter values: (field, suffix), in [`Scatter::RANGES`] order.
 const SCATTER: [(&str, UnitKind); 4] =
@@ -572,10 +572,10 @@ impl ArtSource {
         Self { doc: st.doc.clone(), version: (st.uid, st.revision) }
     }
 
-    /// What the pictures of art depend on besides the art: the document version, the stroke trimming and the color
-    /// settings they are drawn with.
-    fn picture_revision(&self) -> Revision {
-        Revision::of(&(self.version, vectorcraft_render::effects::stroke::trim_key(), color_key()))
+    /// What the pictures of art depend on besides the art: the document version, the stroke trimming, the color settings
+    /// and the installed plug-ins.
+    pub(super) fn picture_revision(&self) -> Revision {
+        Revision::of(&(self.version, vectorcraft_render::effects::stroke::trim_key(), picture_key()))
     }
 }
 

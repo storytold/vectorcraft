@@ -1272,7 +1272,7 @@ impl ExportForScreensDialog {
         let caption = |at: usize| items.rows.get(at).map(|(_, name)| name.clone()).unwrap_or_default();
         let paint = |at: usize, cx: &ContentPainterCx, rect: egui::Rect| {
             if let Some(a) = doc.assets.get(at) {
-                crate::panels::asset_export::paint_thumb(&cx.painter, (key.0, key.1), doc, a, rect);
+                crate::panels::asset_export::paint_thumb(&cx.painter, (key.0, key.1), &shown.doc, a, rect);
             }
         };
         let checked = |at: usize| items.rows.get(at).is_some_and(|(id, _)| checked_ids.contains(id));

@@ -1,5 +1,7 @@
 //! Symbol instances written as their symbol's art where live effects change that art or the instance.
 
+use craft_geom::{ParamCurve, Point};
+
 use super::*;
 
 /// The appearance of type whose own fill in `color` has an Offset Path of 3 pt.
@@ -492,4 +494,256 @@ fn a_fill_given_to_type_that_warps_make_outlines_of_is_written_as_the_instances_
         assert!(!changed.is_empty() && changed.iter().all(|f| *f == red), "{what}: {changed:?}");
         assert!(!beside.is_empty() && !beside.contains(&red), "{what}: {beside:?}");
     }
+}
+
+/// What each path the canvas draws on the layers of `doc` looks like, in order ([`path_shapes`]).
+fn drawn_on_canvas(doc: &Document) -> Vec<(Vec<Point>, usize)> {
+    let layers = vectorcraft_effects::WrittenLayers { non_printing: true, ..Default::default() };
+    let baked = vectorcraft_effects::bake_document_placing_symbols(doc, true, layers);
+    path_shapes(baked.as_ref().unwrap_or(doc))
+}
+
+/// The ends and the middle of each segment of each path of `doc`, which has no effects, and how many
+/// anchors the path has.
+fn path_shapes(doc: &Document) -> Vec<(Vec<Point>, usize)> {
+    let mut all = vec![];
+    paths(&doc.layers, &mut all);
+    let shape = |p: &PathData| {
+        let points = p.to_bezpath().segments().flat_map(|s| [0.0, 0.5, 1.0].map(|t| s.eval(t))).collect();
+        (points, p.subpaths.iter().map(|s| s.anchors.len()).sum())
+    };
+    all.iter().filter_map(Node::path_data).map(shape).collect()
+}
+
+fn assert_same_shapes(got: &[(Vec<Point>, usize)], want: &[(Vec<Point>, usize)], what: &str) {
+    assert!(!want.is_empty(), "{what}");
+    assert_eq!(got.len(), want.len(), "{what}: {got:?}, on the canvas {want:?}");
+    // The two can start at different anchors.
+    let on = |a: &[Point], b: &[Point]| a.iter().all(|p| b.iter().any(|q| p.distance(*q) < 0.05));
+    for ((got, anchors), (want, want_anchors)) in got.iter().zip(want) {
+        assert!(!want.is_empty(), "{what}");
+        assert!(on(got, want) && on(want, got), "{what}: {got:?}, on the canvas {want:?}");
+        assert_eq!(anchors, want_anchors, "{what}");
+    }
+}
+
+/// `Badge`, a 20 pt square with `effect` in a group, placed by `xf` on a 300 × 300 page.
+fn shaped_badge(effect: vectorcraft_doc::Effect, xf: Affine) -> Document {
+    let mut doc = one_swatch_document(300.0, 300.0);
+    let mut art = square(&mut doc, Rect::new(-10.0, -10.0, 10.0, 10.0), LEAF);
+    art.appearance.effects = vec![effect];
+    put(&mut doc, art);
+    let mut doc = layer_as_symbol(doc, true);
+    let id = doc.layers[0].children().unwrap()[0].id;
+    doc.node_mut(id).unwrap().kind = NodeKind::SymbolInstance { symbol: "Badge".into(), xf };
+    doc
+}
+
+/// Effects that change the shape of a symbol's art have their own size and direction in each instance,
+/// as on the canvas, whatever the instance does with the art. An instance that only moves it stays an
+/// instance.
+#[test]
+fn effects_in_a_symbols_art_have_their_size_in_each_instance() {
+    let at = |xf: Affine| Affine::translate((150.0, 120.0)) * xf;
+    let placed = [
+        ("scaled", Affine::scale(7.0)),
+        ("stretched", Affine::scale_non_uniform(7.0, 3.0)),
+        ("turned", Affine::rotate(0.5) * Affine::scale(4.0)),
+        ("mirrored", Affine::scale_non_uniform(-4.0, 4.0)),
+        ("small", Affine::scale(0.5)),
+    ];
+    let effects = [
+        fx("path.offsetPath", serde_json::json!({"offset": 10})),
+        fx("distort.zigZag", serde_json::json!({})),
+        fx("stylize.roundCorners", serde_json::json!({"radius": 2})),
+        fx("distort.transform", serde_json::json!({"moveH": 12, "moveV": 5, "copies": 1})),
+    ];
+    for effect in effects {
+        for (how, xf) in placed {
+            let what = format!("{}, {how}", effect.id);
+            let doc = shaped_badge(effect.clone(), at(xf));
+            let (private, warnings) = private_data(&doc, &opts()).unwrap();
+            assert!(warnings.iter().any(|w| w == writer::SYMBOL_ART), "{what}: {warnings:?}");
+            let back = crate::ai_alone(&private.data).unwrap().0;
+            assert_same_shapes(&path_shapes(&back), &drawn_on_canvas(&doc), &what);
+        }
+        let back = read_back(&shaped_badge(effect.clone(), at(Affine::IDENTITY)));
+        let one = &back.layers[0].children().unwrap()[0];
+        assert!(matches!(one.kind, NodeKind::SymbolInstance { .. }), "{}: moved", effect.id);
+    }
+}
+
+/// A Warp follows the box of the art, so an instance that scales it evenly stays an instance. One that
+/// turns, mirrors or stretches it is written as its art.
+#[test]
+fn an_even_scale_keeps_an_instance_of_warped_art() {
+    let placed = [
+        ("scaled", Affine::scale(4.0), true),
+        ("turned", Affine::rotate(0.5), false),
+        ("mirrored", Affine::scale_non_uniform(1.0, -1.0), false),
+        ("stretched", Affine::scale_non_uniform(4.0, 2.0), false),
+    ];
+    // One measured with the strokes of the art, which keep their weight, has a size of its own.
+    let own_size = shaped_badge(fx("warp.arc", serde_json::json!({"bend": 50, "strokeBounds": true})), Affine::scale(4.0));
+    assert!(!matches!(read_back(&own_size).layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
+    for (how, xf, live) in placed {
+        let doc = shaped_badge(fx("warp.arc", serde_json::json!({"bend": 50})), Affine::translate((150.0, 120.0)) * xf);
+        let back = read_back(&doc);
+        let one = &back.layers[0].children().unwrap()[0];
+        assert_eq!(matches!(one.kind, NodeKind::SymbolInstance { .. }), live, "{how}");
+        if !live {
+            assert_same_shapes(&path_shapes(&back), &drawn_on_canvas(&doc), how);
+        }
+    }
+}
+
+/// Outline Object gives the same shape at any size, and an Offset Path of 0 changes nothing, so their
+/// instances stay instances.
+#[test]
+fn an_effect_that_keeps_the_shape_keeps_an_instance() {
+    let turned = Affine::translate((150.0, 120.0)) * Affine::rotate(0.5) * Affine::scale(4.0);
+    let back = read_back(&shaped_badge(fx("path.outlineObject", serde_json::json!({})), turned));
+    assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
+    let back = read_back(&shaped_badge(fx("path.offsetPath", serde_json::json!({"offset": 0})), Affine::scale(4.0)));
+    assert!(matches!(back.layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. }));
+
+    // Neither does an effect of what draws nothing. The same effect on what draws makes the instance art.
+    let kept = |change: &dyn Fn(&mut Document, &mut Node)| {
+        let mut doc = shaped_badge(fx("path.offsetPath", serde_json::json!({"offset": 0})), turned);
+        let mut art = (*doc.symbols[0].art).clone();
+        change(&mut doc, &mut art);
+        doc.symbols[0].art = Arc::new(art);
+        matches!(read_back(&doc).layers[0].children().unwrap()[0].kind, NodeKind::SymbolInstance { .. })
+    };
+    let offset = || fx("path.offsetPath", serde_json::json!({"offset": 3}));
+    let stroked = |change: &dyn Fn(&mut StrokeLayer)| {
+        kept(&|_, art| {
+            let mut stroke = StrokeLayer { effects: vec![offset()], ..StrokeLayer::new(solid(SKY), 1.0) };
+            change(&mut stroke);
+            let path = Arc::make_mut(&mut art.children_mut().unwrap()[0]);
+            path.appearance.effects.clear();
+            path.appearance.items.retain(|i| i.is_fill());
+            path.appearance.items.push(AppearanceItem::Stroke(stroke));
+        })
+    };
+    assert!(stroked(&|s| s.visible = false), "a hidden stroke");
+    assert!(stroked(&|s| s.paint = Paint::None), "a stroke without a paint");
+    assert!(stroked(&|s| s.width = 0.0), "a stroke without a width");
+    assert!(!stroked(&|_| {}), "a stroke that draws");
+    let member = |change: &dyn Fn(&mut Node)| {
+        kept(&|doc, art| {
+            let mut beside = square(doc, Rect::new(-4.0, -4.0, 4.0, 4.0), SKY);
+            beside.appearance.effects = vec![offset()];
+            change(&mut beside);
+            let members = art.children_mut().unwrap();
+            Arc::make_mut(&mut members[0]).appearance.effects.clear();
+            members.push(Arc::new(beside));
+        })
+    };
+    assert!(member(&|n| n.visible = false), "a hidden object");
+    assert!(!member(&|_| {}), "an object that draws");
+    // At 0% opacity it can still cut its shape out of a knockout group.
+    assert!(!member(&|n| n.opacity = 0.0), "an object at 0% opacity");
+}
+
+/// So have those in a symbol with 9-slice guides, also when the instance places it at its natural size,
+/// which its definition has.
+#[test]
+fn effects_in_a_sliced_symbols_art_have_their_size() {
+    let made = |xf: Option<Affine>| {
+        let mut doc = shaped_badge(fx("path.offsetPath", serde_json::json!({"offset": 3})), Affine::IDENTITY);
+        doc.unknown.insert("symbolSizes".into(), serde_json::json!({"Badge": [80.0, 80.0]}));
+        doc.set_symbol_nine_slice("Badge", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        let xf = Affine::translate((150.0, 120.0)) * xf.unwrap_or_else(|| doc.symbol_natural_xf("Badge"));
+        let id = doc.layers[0].children().unwrap()[0].id;
+        doc.node_mut(id).unwrap().kind = NodeKind::SymbolInstance { symbol: "Badge".into(), xf };
+        doc
+    };
+    assert_ne!(made(None).symbol_natural_xf("Badge").as_coeffs()[0], 1.0);
+    for (what, xf) in [("natural size", None), ("stretched", Some(Affine::scale_non_uniform(6.0, 3.0)))] {
+        let doc = made(xf);
+        assert_same_shapes(&path_shapes(&read_back(&doc)), &drawn_on_canvas(&doc), what);
+    }
+}
+
+/// Art with an opacity mask that has effects can't be baked where it is placed, and the save says so, also
+/// when nothing but the mask has any.
+#[test]
+fn effects_that_keep_their_size_in_the_symbol_warn() {
+    let warned = |xf: Affine, large: bool, only_mask: bool| {
+        let mut doc = shaped_badge(fx("path.offsetPath", serde_json::json!({"offset": 3})), Affine::translate((150.0, 120.0)) * xf);
+        let mut mask = square(&mut doc, Rect::new(-9.0, -9.0, 9.0, 9.0), Color::WHITE);
+        mask.appearance.effects = vec![fx("path.offsetPath", serde_json::json!({"offset": 1}))];
+        let art = Arc::make_mut(&mut doc.symbols[0].art);
+        let masked = Arc::make_mut(&mut art.children_mut().unwrap()[0]);
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        if only_mask {
+            masked.appearance.effects.clear();
+        }
+        let doc = if large { on_large_canvas(doc) } else { doc };
+        export_ai_editing(&doc, &opts()).unwrap().warnings.iter().any(|w| w == writer::SYMBOL_SIZE_EFFECTS)
+    };
+    for (large, only_mask) in [(false, false), (true, false), (false, true), (true, true)] {
+        let what = format!("large canvas: {large}, only the mask has an effect: {only_mask}");
+        assert!(warned(Affine::scale(4.0), large, only_mask) && !warned(Affine::IDENTITY, large, only_mask), "{what}");
+    }
+
+    // So with a symbol that has such a mask and shows one whose art has effects.
+    let holder = |xf: Affine| {
+        let mut doc = shaped_badge(fx("path.offsetPath", serde_json::json!({"offset": 3})), Affine::IDENTITY);
+        let badge = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().remove(0);
+        let mut masked = square(&mut doc, Rect::new(20.0, -10.0, 40.0, 10.0), SKY);
+        let mut mask = square(&mut doc, Rect::new(22.0, -8.0, 38.0, 8.0), Color::WHITE);
+        mask.appearance.effects = vec![fx("path.offsetPath", serde_json::json!({"offset": 1}))];
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        let art = group(&mut doc, vec![(*badge).clone(), masked], false);
+        doc.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(art) });
+        let outer = instance(&mut doc, "Outer", Affine::translate((150.0, 120.0)) * xf);
+        put(&mut doc, outer);
+        export_ai_editing(&doc, &opts()).unwrap().warnings.iter().any(|w| w == writer::SYMBOL_SIZE_EFFECTS)
+    };
+    assert!(holder(Affine::rotate(0.5)) && !holder(Affine::IDENTITY));
+}
+
+/// The same in a symbol inside another, on an instance with an effect of its own, in an
+/// inline graphic and on a large canvas.
+#[test]
+fn effects_in_a_symbols_art_have_their_size_wherever_it_is_placed() {
+    let offset = || fx("path.offsetPath", serde_json::json!({"offset": 3}));
+    let xf = Affine::translate((150.0, 120.0)) * Affine::scale(4.0);
+    let mut nested = shaped_badge(offset(), Affine::scale(2.0));
+    let inner = Arc::make_mut(&mut nested.layers[0]).children_mut().unwrap().remove(0);
+    nested.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: inner });
+    let outer = instance(&mut nested, "Outer", xf);
+    put(&mut nested, outer);
+    let mut own = shaped_badge(offset(), xf);
+    let id = own.layers[0].children().unwrap()[0].id;
+    own.node_mut(id).unwrap().appearance.effects.push(offset());
+    for (what, doc) in [("nested", nested), ("own effect", own), ("large canvas", on_large_canvas(shaped_badge(offset(), xf)))] {
+        assert_same_shapes(&path_shapes(&read_back(&doc)), &drawn_on_canvas(&doc), what);
+    }
+
+    let mut doc = shaped_badge(offset(), xf);
+    let mut line = label(&mut doc, 20.0, 60.0, "I");
+    if let NodeKind::Text(t) = &mut line.kind {
+        let inline = Some(vectorcraft_doc::InlineArt::new("Badge"));
+        t.runs.push(vectorcraft_doc::TextRun { text: vectorcraft_doc::text::INLINE_CHAR.to_string(), inline, ..t.runs[0].clone() });
+    }
+    Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().clear();
+    put(&mut doc, line);
+    let grown = |d: &Document| {
+        // The graphic is the only green path.
+        let mut all = vec![];
+        paths(&d.layers, &mut all);
+        let green = all.iter().filter(|n| n.appearance.fill().is_some_and(|f| f.paint == solid(LEAF)));
+        green.filter_map(|n| n.geometric_bounds()).map(|b| b.width()).fold(0.0, f64::max)
+    };
+    let with = grown(&read_back(&doc));
+    Arc::make_mut(&mut doc.symbols[0].art).children_mut().unwrap()[0] = {
+        let mut plain = (*doc.symbols[0].art.children().unwrap()[0]).clone();
+        plain.appearance.effects.clear();
+        Arc::new(plain)
+    };
+    let without = grown(&read_back(&doc));
+    assert!(without > 0.0 && (with - without - 6.0).abs() < 0.05, "3 pt more on each side: {with}, {without} without the effect");
 }

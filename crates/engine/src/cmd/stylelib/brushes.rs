@@ -8,8 +8,8 @@ use std::sync::Arc;
 use serde_json::Value;
 use vectorcraft_brush::{self as brush, Brush, BrushKind};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::style_libs::{art_brushes, unlink_paint};
-use vectorcraft_doc::swatches::{graph_paints, map_node_paints, node_paints, walk_with_masks};
+use vectorcraft_doc::style_libs::{art_brushes, unlink_art};
+use vectorcraft_doc::swatches::{graph_paints, node_paints, walk_with_masks};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, GraphicStyle, Node, NodeKind, StyleLibrary};
 
 use super::clipping_paths_on_top;
@@ -33,36 +33,13 @@ fn standalone(b: &Brush) -> Option<Brush> {
         pattern.start_swatch = None;
         pattern.end_swatch = None;
     }
-    for art in b.art_mut() {
-        map_node_paints(art, &mut |p| {
-            let mut plain = p.clone();
-            unlink_paint(&mut plain);
-            (plain != *p).then_some(plain)
-        });
-        unlink_recipe_paints(art);
-        drop_style_links(art);
-    }
+    b.art_mut().into_iter().for_each(unlink_art);
     Some(b)
 }
 
 /// The looks a Shaper group's recipe gives its faces and strokes.
 pub(super) fn recipe_looks(n: &Node) -> impl Iterator<Item = &Appearance> {
     n.extras().shaper.iter().flat_map(|spec| spec.looks())
-}
-
-/// Unlink the Shaper recipe looks of `n` and its subtree, opacity masks included, from swatches.
-fn unlink_recipe_paints(n: &mut Node) {
-    if let Some(e) = n.extras_if_any() {
-        if let Some(mask) = e.mask.as_deref_mut() {
-            unlink_recipe_paints(Arc::make_mut(&mut mask.art));
-        }
-        if let Some(spec) = e.shaper.as_deref_mut() {
-            spec.looks_mut().flat_map(|look| look.items.iter_mut()).for_each(|item| unlink_paint(item.paint_mut()));
-        }
-    }
-    for c in n.children_mut().into_iter().flatten() {
-        unlink_recipe_paints(Arc::make_mut(c));
-    }
 }
 
 /// Is `art` made only of vector objects that name no pattern, brush, symbol or image?
@@ -87,21 +64,6 @@ fn stands_alone(art: &Node) -> bool {
 /// Do the 3D effects of `look` show a symbol, or a material with images the document stores?
 pub(super) fn effects_need_document(look: &Appearance) -> bool {
     look.material_texture_keys().next().is_some() || !vectorcraft_render::effects::appearance_graphic_symbols(look).is_empty()
-}
-
-/// Unlink `n` and its subtree, opacity masks included, from the graphic styles of its document.
-fn drop_style_links(n: &mut Node) {
-    if let Some(e) = n.extras_if_any() {
-        if let Some(mask) = e.mask.as_deref_mut() {
-            drop_style_links(Arc::make_mut(&mut mask.art));
-        }
-        if e.graphic_style.is_some() {
-            n.extras_mut().graphic_style = None;
-        }
-    }
-    for c in n.children_mut().into_iter().flatten() {
-        drop_style_links(Arc::make_mut(c));
-    }
 }
 
 /// The brushes `lib` holds.

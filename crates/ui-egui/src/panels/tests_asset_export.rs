@@ -1114,7 +1114,7 @@ fn joint_exports_follow_a_save_being_written() {
 }
 
 /// A CMYK Gray asset, kept unchanged while its rendering inputs vary.
-fn thumbnail_fixture() -> (vectorcraft_doc::Document, vectorcraft_doc::ExportAsset) {
+fn thumbnail_fixture() -> (std::sync::Arc<vectorcraft_doc::Document>, vectorcraft_doc::ExportAsset) {
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{Appearance, ColorMode, Document, ExportAsset, Node};
     let mut doc = Document::new_with_mode(20.0, 20.0, ColorMode::Cmyk);
@@ -1125,11 +1125,16 @@ fn thumbnail_fixture() -> (vectorcraft_doc::Document, vectorcraft_doc::ExportAss
     );
     let asset = ExportAsset { id: 99, name: "Tile".into(), nodes: vec![node.id], format_3d: None };
     doc.insert(Some(doc.layers[0].id), 0, node).unwrap();
-    (doc, asset)
+    (std::sync::Arc::new(doc), asset)
 }
 
 /// Texture uploads for one asset frame, consumed as the drawing host consumes them.
-fn thumbnail_uploads(ctx: &egui::Context, doc: &vectorcraft_doc::Document, asset: &vectorcraft_doc::ExportAsset, revision: u64) -> usize {
+fn thumbnail_uploads(
+    ctx: &egui::Context,
+    doc: &std::sync::Arc<vectorcraft_doc::Document>,
+    asset: &vectorcraft_doc::ExportAsset,
+    revision: u64,
+) -> usize {
     let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(100.0, 100.0))), ..Default::default() };
     let mut out = ctx.run_ui(raw, |ui| {
         let painter = ui.ctx().layer_painter(egui::LayerId::background());
@@ -1145,6 +1150,7 @@ fn thumbnail_uploads(ctx: &egui::Context, doc: &vectorcraft_doc::Document, asset
 #[test]
 fn asset_thumbnail_cache_follows_color_settings() {
     use vectorcraft_color::cms::{Cms, ColorSettings, FOGRA51_CMYK, with_active};
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let (doc, mut asset) = thumbnail_fixture();
     let ctx = egui::Context::default();
     let draw = |asset: &vectorcraft_doc::ExportAsset, revision| thumbnail_uploads(&ctx, &doc, asset, revision);
@@ -1155,8 +1161,14 @@ fn asset_thumbnail_cache_follows_color_settings() {
         assert!(draw(&asset, 1) > 0, "changed settings upload a fresh texture without editing the art");
         assert_eq!(draw(&asset, 2), 0, "unrelated edits reuse the texture");
     });
+    // The asset's object draws swatches, symbols and patterns by name.
+    let mut spot = (*doc).clone();
+    let ink = vectorcraft_color::Color::cmyk(0.0, 1.0, 0.0, 0.0);
+    spot.swatches.push(vectorcraft_color::Swatch { name: "Ink One".into(), paint: vectorcraft_color::Paint::solid(ink), global: true, spot: true });
+    let spot = std::sync::Arc::new(spot);
+    assert!(thumbnail_uploads(&ctx, &spot, &asset, 3) > 0, "a new spot ink uploads a fresh texture");
     asset.nodes = vec![vectorcraft_doc::NodeId(u64::MAX)];
-    assert_eq!(draw(&asset, 3), 0, "missing art uploads no stale image");
+    assert_eq!(draw(&asset, 4), 0, "missing art uploads no stale image");
 }
 
 /// A thumbnail made again, because it lacks a CMYK image for want of memory for its inks, takes the
@@ -1166,12 +1178,14 @@ fn an_asset_thumbnail_made_again_replaces_the_one_before() {
     use crate::canvas::INKS_RETRY_SECS;
     use vectorcraft_doc::cmyk::{Inks, with_image_room};
     use vectorcraft_doc::{Document, ExportAsset, ImageBlob, ImageObject, Node, NodeKind};
+    let _steady = vectorcraft_plugins::steady::steady_plugins();
     let mut doc = Document::new(20.0, 20.0);
     doc.images.insert("inks".into(), ImageBlob::cmyk_tiff(&Inks::new(4, 4, [0, 203, 31, 77].repeat(16)).unwrap()).unwrap());
     let xf = craft_geom::Affine::scale(5.0);
     let im = ImageObject { key: "inks".into(), width: 4, height: 4, xf, link: None, placement: Default::default(), pixels: None };
     let (id, layer) = (doc.alloc_id(), doc.layers[0].id);
     doc.insert(Some(layer), 0, Node::new(id, NodeKind::Image(Box::new(im)))).unwrap();
+    let doc = std::sync::Arc::new(doc);
     let asset = ExportAsset { id: 99, name: "Photo".into(), nodes: vec![id], format_3d: None };
     let ctx = crate::testing::ui_context();
     let draw = |time: f64| {
