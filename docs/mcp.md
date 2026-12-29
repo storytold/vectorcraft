@@ -22307,16 +22307,22 @@ effects before its own. Each image can have up to 1,001 places, and the fills an
 outline of the rest of the art, as one area. One past the limits keeps as many of its later images as fit in what the
 earlier fills and strokes leave. One with none that fits is drawn as an image of its moved art, and so is
 each fill and stroke of an object that has a live-effect plug-in, has Outline Stroke on the object or on a fill, or
-has more than one fill or stroke that its own Transform effect copies. A stroke's own Feather, Inner Glow and
-`clippingMask` cut its image to the outline of the stroke with its arrowheads or of its brush art, and the image moves
-with that outline.
+has more than one fill or stroke that its own Transform effect copies. When a Transform before Rasterize in the
+effects of a fill or stroke makes copies that each carry the raster effects listed before it, such as Drop Shadow, the
+image that is moved holds the copies with those effects. Without such effects, a fill or stroke with a gradient,
+arrowheads, an opacity below 100 or the even-odd fill rule is also drawn as an image of its moved art when such a
+Transform makes copies. The same goes for one with Transform Patterns or Scale Strokes & Effects on in a Transform before
+Rasterize, and for a stroke of copies with a Feather, an Inner Glow or `clippingMask` of its own. A stroke's own Feather,
+Inner Glow and `clippingMask` cut its image to the outline of the stroke with its arrowheads or of its brush art, and
+the image moves with that outline.
 After Rasterize on white without `clippingMask`, Feather and Inner Glow follow the edges of the image.
 When Feather, Inner Glow or a second Rasterize with `clippingMask` is listed after a Transform that moves the image of
 an earlier Rasterize in the stroke's effects, and all three are visible, no image is placed, and the stroke's raster
 effects apply to the moved art. A fill's or stroke's own Rasterize on type, an image, a symbol instance, a group or a layer makes its image of the
 moved art.
 Where each copy carries the image, Expand Appearance makes a group with the image in each place if Rasterize is the
-only visible raster effect in the object's own list and the image is within the size limits above.
+only visible raster effect in the object's own list, other than those that the copies in the image carry, and the image
+is within the size limits above.
 The group leaves out a copy that a Transform flattens to a line or a point, such as with `scaleH: 0`; when one place
 is left, the result is that place's image, without a group around it. With `clippingMask`, the image in each place is in a clip group of its own
 with the art's outline, also when one place is left. An image that keeps spot inks is a group of images in each
@@ -22333,7 +22339,7 @@ Transform effects copy the art instead of an image, and the Rasterize after them
 As many of the later images as the limits allow stay nested. The images that objects in the art of a symbol instance
 place, the painted frame or path of type included, count toward the same limits on draws and nesting as the images of
 the instance, those in an inline graphic count with the images around its type, and those in the file of a placed
-document count with the images around the placed document. There too, as many of the later images as fit are placed. When the copied art can't be painted as one path, as with both a fill and a stroke, Rasterize makes one image of all the copies. The number of anchors in its art
+document count with the images around the placed document. There too, as many of the later images as fit are placed. The number of anchors in its art
 does not limit how often an image is placed, but the copies stop before one would reach past 1,000,000,000 pt from
 the origin. Copies of the art stop there too, and at 2,000,000 anchors in all; the rest are left out. After a
 Rasterize with a transparent background, Feather, Inner Glow and `clippingMask` follow the outline of the art in the

@@ -7977,7 +7977,7 @@ impl<'a> ItemPieces<'a> {
         let marked = cuts_to_stroke || !moves_art.is_empty();
         image.extras_mut().image_marks = marked.then(|| Box::new(ImageMarks { moves_art, cuts_to_stroke, ..Default::default() }));
         crate::raster::blend_image(&mut image, blend);
-        (places_own_image(&image) && self.room.take(&image)).then_some(image)
+        ((places_own_image(&image) || images_row_copies(&image)) && self.room.take(&image)).then_some(image)
     }
 
     /// Make a member of the fills and strokes since the last one, when one of them draws anything.
@@ -8029,6 +8029,24 @@ pub(crate) fn places_own_image(n: &Node) -> bool {
     let Some(at) = crate::rasterize_stage(image) else { return false };
     let stage = crate::staged(image, &at);
     !has_transform_art(&stage) || own_image_group(&stage).is_some()
+}
+
+/// Do the effects of `image`, a fill or stroke as a path of its own ([`ItemPieces::image_of`]), place an
+/// image of copies that each carry the raster effects listed before them ([`images_transform_art`])? Each
+/// copy is an object of its own in the list of a fill or stroke too then ([`copied_row_raster_at`]).
+/// Copies without such effects are one path there, and so are those that a Transform effect before the
+/// raster effects makes. Not when an effect cuts the image to what a stroke paints ([`cuts_to_stroke`]).
+fn images_row_copies(image: &Node) -> bool {
+    if places_no_image(image) || cuts_to_stroke(image) {
+        return false;
+    }
+    let group = own_image_group(image);
+    let image = group.as_ref().and_then(|g| g.children()?.first()).map_or(image, |c| &**c);
+    let Some(at) = crate::rasterize_stage(image) else { return false };
+    let stage = crate::staged(image, &at);
+    let effects = &stage.appearance.effects;
+    let carried = copied_row_raster_at(effects).is_some_and(|t| !effects.get(..t).is_some_and(geometry_makes_copies));
+    carried && images_transform_art(&stage)
 }
 
 /// Does an inline graphic of type `n` show an object whose own effects place an image of it

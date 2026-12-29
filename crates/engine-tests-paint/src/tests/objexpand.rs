@@ -3249,6 +3249,31 @@ fn an_outlined_stroke_keeps_the_scaled_image_of_copies_with_shadows() {
     assert_eq!(strokes, 0);
 }
 
+/// Expand of a gradient fill keeps the look of an image of copies that each carry a Drop Shadow and paint
+/// the whole gradient, with the effects on the object or on the fill.
+#[test]
+fn an_expanded_gradient_keeps_the_scaled_image_of_copies_with_shadows() {
+    use vectorcraft_render::effects::new_effect;
+    let shadow = json!({"x": 0, "y": 10, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+    let effects = [
+        new_effect("stylize.dropShadow", &shadow).unwrap(),
+        new_effect("distort.transform", &json!({"moveH": 50, "copies": 1})).unwrap(),
+        white_image(),
+        new_effect("distort.transform", &json!({"scaleH": 50, "scaleV": 50})).unwrap(),
+    ];
+    for on_fill in [false, true] {
+        let (own, object) = if on_fill { (&effects[..], &[][..]) } else { (&[][..], &effects[..]) };
+        let (mut s, _) = image_object(Painted::Gradient, own, object);
+        let before = render(&s);
+        run(&mut s, "object.expand", json!({"object": false, "stroke": false, "steps": 64}));
+        let off = differing(&before, &render(&s), 64);
+        assert!(off < 100, "on the fill: {on_fill}: {off} pixels off the canvas");
+        let mut gradients = 0;
+        selected(&s).walk(&mut |n| gradients += n.appearance.items.iter().filter(|i| matches!(i.paint(), Paint::Gradient(_))).count());
+        assert_eq!(gradients, 0, "on the fill: {on_fill}");
+    }
+}
+
 /// The outline of a stroke keeps the Transform effect that places its Rasterize image live, here one
 /// that turns the image about the top left corner of the path. It turns the outline about the same
 /// point, also after the outline is moved.

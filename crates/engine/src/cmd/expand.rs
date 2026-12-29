@@ -1675,7 +1675,7 @@ fn expand_piece_fills(d: &mut Document, l: &Node, to: GradientTo) -> Option<Node
         return None;
     }
     if let Some(image) = PlacedImage::of(l) {
-        let placed = expanded_image(d, &image, usize::MAX, |d, art| expand_piece_fills(d, art, to))?;
+        let placed = expanded_image(d, &image, usize::MAX, |d, art, _| expand_piece_fills(d, art, to))?;
         return Some(stand_in(d, l, placed));
     }
     let images = item_images(l, |i| gradient_fill(i).is_some());
@@ -1690,7 +1690,7 @@ fn expand_piece_fills(d: &mut Document, l: &Node, to: GradientTo) -> Option<Node
     for (at, item) in l.appearance.items.iter().enumerate() {
         // Items that paint nothing go; a gradient that can't be expanded stays.
         let art = if let Some(image) = image_at(&images, at) {
-            expanded_image(d, image, usize::MAX, |d, art| expand_piece_fills(d, art, to))
+            expanded_image(d, image, usize::MAX, |d, art, _| expand_piece_fills(d, art, to))
         } else {
             gradient_fill(item).and_then(|_| {
                 let (fl, path, bounds, moved) = fill_shape(d, l, item, &path, bounds)?;

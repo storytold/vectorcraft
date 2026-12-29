@@ -224,14 +224,21 @@ pub fn image_at(images: &[ItemImage], at: usize) -> Option<&PlacedImage> {
 }
 
 /// What `expand` makes of the art in `image`, where the Transform effects place the image
-/// ([`PlacedImage::placed`]). `None` when it makes nothing, or more than `limit` objects once placed.
+/// ([`PlacedImage::placed`]). Art of separate objects, such as copies that each paint a gradient by
+/// themselves ([`images_transform_art`](vectorcraft_render::effects::images_transform_art)), is expanded
+/// object by object ([`expand_pieces`]). `expand` gets a path and how many objects it may become. `None`
+/// when it makes nothing, or more than `limit` objects once placed.
 pub fn expanded_image(
     d: &mut Document,
     image: &PlacedImage,
     limit: usize,
-    expand: impl FnOnce(&mut Document, &Node) -> Option<Node>,
+    mut expand: impl FnMut(&mut Document, &Node, usize) -> Option<Node>,
 ) -> Option<Node> {
-    let art = expand(d, &image.art)?;
+    let art = if vectorcraft_render::effects::images_transform_art(&image.art) {
+        expand_pieces(d, &image.art, limit, expand)?
+    } else {
+        expand(d, &image.art, limit)?
+    };
     image.placed(d, art, limit)
 }
 
@@ -674,18 +681,21 @@ fn blended(n: &Node) -> bool {
 pub fn expand_patterns_where(d: &mut Document, l: &Node, which: impl Fn(&Document, &AppearanceItem) -> bool, budget: usize) -> Option<Node> {
     let definitions = Definitions::of(d);
     let art = if vectorcraft_render::effects::has_painted_effects(l) {
-        expand_pieces(d, l, budget, |d, piece, room| {
-            // A refused piece can stay beside pieces that expand.
-            let definitions = Definitions::of(d);
-            let art = expand_piece_patterns(d, piece, &which, room);
-            if art.is_none() {
-                definitions.restore(d);
-            }
-            art
-        })
+        expand_pieces(d, l, budget, |d, piece, room| expand_or_restore(d, piece, &which, room))
     } else {
         expand_piece_patterns(d, l, &which, budget)
     };
+    if art.is_none() {
+        definitions.restore(d);
+    }
+    art
+}
+
+/// [`expand_piece_patterns`] of a piece that can stay beside pieces that expand: the patterns and
+/// swatches it adds to `d` are removed when it stays.
+fn expand_or_restore(d: &mut Document, piece: &Node, which: &dyn Fn(&Document, &AppearanceItem) -> bool, room: usize) -> Option<Node> {
+    let definitions = Definitions::of(d);
+    let art = expand_piece_patterns(d, piece, which, room);
     if art.is_none() {
         definitions.restore(d);
     }
@@ -703,7 +713,7 @@ fn expand_piece_patterns(d: &mut Document, l: &Node, which: &dyn Fn(&Document, &
         // The opacity mask of `l`, and the group that its transparency can need.
         let around = l.count_with_masks().saturating_sub(l.count()) + usize::from(blended(l));
         let room = budget.saturating_sub(around);
-        let placed = expanded_image(d, &image, room, |d, art| expand_piece_patterns(d, art, which, room))?;
+        let placed = expanded_image(d, &image, room, |d, art, room| expand_or_restore(d, art, which, room))?;
         return Some(stand_in(d, l, placed));
     }
     let images = item_images(l, |i| pattern_fill(d, i).is_some() && which(d, i));
@@ -741,7 +751,7 @@ fn expand_piece_patterns(d: &mut Document, l: &Node, which: &dyn Fn(&Document, &
         let room = if later > 0 { left.saturating_sub(l.count() + 1) } else { left };
         let image = image_at(&images, at).filter(|_| !full);
         let definitions = Definitions::of(d);
-        let placed = image.and_then(|image| expanded_image(d, image, room, |d, art| expand_piece_patterns(d, art, which, room)));
+        let placed = image.and_then(|image| expanded_image(d, image, room, |d, art, room| expand_or_restore(d, art, which, room)));
         full |= image.is_some() && placed.is_none() && budget < usize::MAX;
         let tiles = fill.filter(|_| !full && image.is_none()).and_then(|(f, def, xf)| {
             let (fl, _, bounds, _) = fill_shape(d, l, item, &path, bounds)?;

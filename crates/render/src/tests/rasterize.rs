@@ -2890,16 +2890,70 @@ fn a_transform_after_rasterize_moves_the_image_of_copies_with_their_shadows() {
 }
 
 /// The shadow that each copy of type, an image or a symbol instance carries counts once in the bounds:
-/// the copies reach as far down as the object without the Transform effect does.
+/// the copies reach 15 pt further down than copies without a shadow do.
 #[test]
 fn the_shadows_that_copies_carry_count_once_in_the_bounds() {
     let shadow = ("stylize.dropShadow", json!({"x": 0, "y": 15, "blur": 0}));
+    let copies = ("distort.transform", json!({"moveH": 40, "copies": 1}));
     for art in ARTS {
-        let [one, two] = [vec![shadow.clone()], vec![shadow.clone(), ("distort.transform", json!({"moveH": 40, "copies": 1}))]].map(|fx| {
+        let [plain, shaded] = [vec![copies.clone()], vec![shadow.clone(), copies.clone()]].map(|fx| {
             let d = art_doc(art, &[fx]);
             crate::fx::painted_reach(&d.symbol_boxes(), &first(&d)).unwrap()
         });
-        assert!((one.y1 - two.y1).abs() < 0.5 && two.x1 > one.x1 + 30.0, "{art:?}: {one:?} {two:?}");
+        // Counted twice, the shadow would reach 30 pt further.
+        assert!((14.0..19.0).contains(&(shaded.y1 - plain.y1)), "{art:?}: {plain:?} {shaded:?}");
+    }
+}
+
+/// The effects of a fill or stroke in the order Drop Shadow, Transform with copies, Rasterize, Transform
+/// draw what the same effects of the object draw: the last Transform effect moves the image of the
+/// copies with the shadow each of them carries.
+#[test]
+fn a_fills_or_strokes_own_transform_moves_its_image_of_copies() {
+    let shadow = || ("stylize.dropShadow", json!({"mode": "normal", "opacity": 100, "x": 0, "y": 8, "blur": 0, "color": "#00ff00"}));
+    let fx = [
+        shadow(),
+        ("distort.transform", json!({"moveH": 30, "copies": 1})),
+        ("rasterize", hard(json!({"background": "white", "addAround": 3}))),
+        ("distort.transform", json!({"scaleH": 50, "scaleV": 50})),
+    ];
+    for (what, listed) in [("a fill", doc(triangle(), &fx, 72.0)), ("a stroke", stroked(&fx))] {
+        let own = on_item(listed.clone(), &[]);
+        assert_same_picture(&draw(&own, 10.0, 700), &draw(&listed, 10.0, 700), what);
+        let reach = |d: &Document| crate::fx::painted_reach(&d.symbol_boxes(), &first(d)).unwrap();
+        let (b, want) = (reach(&own), reach(&listed));
+        let off = [b.x0 - want.x0, b.y0 - want.y0, b.x1 - want.x1, b.y1 - want.y1].iter().filter(|d| d.abs() > 1e-6).count();
+        assert_eq!(off, 0, "{what}: {b:?}, not {want:?}");
+    }
+}
+
+/// The plain art that selection and clicks use has the strokes of copies as wide as they are in the image
+/// that a Transform effect after Rasterize makes smaller, with and without a shadow on each copy.
+#[test]
+fn the_plain_art_of_a_smaller_image_of_copies_has_its_narrower_strokes() {
+    let shadow = ("stylize.dropShadow", json!({"x": 0, "y": 5, "blur": 0}));
+    let copies = ("distort.transform", json!({"moveH": 30, "copies": 1}));
+    let raster = ("rasterize", hard(json!({"background": "transparent"})));
+    let shrink = |strokes: bool| ("distort.transform", json!({"scaleH": 50, "scaleV": 50, "strokes": strokes}));
+    let shaded = |strokes| vec![shadow.clone(), copies.clone(), raster.clone(), shrink(strokes)];
+    let plain = vec![copies.clone(), raster.clone(), shrink(false)];
+    for (what, fx) in [("a shadow", shaded(false)), ("no shadow", plain), ("Scale Strokes & Effects", shaded(true))] {
+        let mut d = stroked(&fx);
+        let l = d.layers[0].id;
+        // A fill beside the stroke makes each copy an object of its own.
+        let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(0.0, 1.0, 0.0))));
+        Arc::make_mut(&mut d.children_mut(Some(l)).unwrap()[0]).appearance.items.insert(0, fill);
+        let art = crate::effects::preview::drawn_own_art(&d.symbol_boxes(), &first(&d)).expect(what);
+        let mut widths = vec![];
+        art.walk(&mut |n| {
+            widths.extend(n.appearance.items.iter().filter_map(|i| match i {
+                AppearanceItem::Stroke(s) => Some(s.width),
+                AppearanceItem::Fill(_) => None,
+            }));
+        });
+        // The 2 pt strokes of the original and its copy are 1 pt wide.
+        let narrow = widths.iter().filter(|w| (**w - 1.0).abs() < 1e-9).count();
+        assert_eq!((narrow, widths.len()), (2, 2), "{what}: {widths:?}");
     }
 }
 

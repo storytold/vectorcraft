@@ -650,11 +650,10 @@ pub(crate) fn drawn_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 
 /// The art of `n`, a path or compound path whose copies carry crop marks, or carry raster effects into
 /// the image of a later Rasterize effect ([`effects::images_copies`]) that no Transform effect moves:
-/// a group of the copies and
-/// their marks with the effects around all of them. `None` for any other object: the art that other
-/// objects are measured by has their copies' marks in it. An object with crop marks around its whole
-/// art is drawn and measured as [`effects::crop_marks_art`], and the object in that art has only the
-/// marks that its copies carry.
+/// a group of the copies and their marks with the effects around all of them. `None` for any other
+/// object: the art that other objects are measured by has their copies' marks in it. An object with
+/// crop marks around its whole art is drawn and measured as [`effects::crop_marks_art`], and the object
+/// in that art has only the marks that its copies carry.
 fn marked_path_art(symbols: &SymbolBoxes, n: &Node) -> Option<Node> {
     let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
     let marked = path && effects::has_crop_marks(n) && !effects::has_outer_crop_marks(n);

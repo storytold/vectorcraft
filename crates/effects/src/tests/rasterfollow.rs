@@ -1258,6 +1258,27 @@ fn a_fill_whose_image_stays_is_drawn_with_the_object() {
     assert_eq!(members(&copied).len(), 0);
 }
 
+/// The image of the copies that a fill's own Transform effect makes moves with a later one when each copy
+/// is an object of its own, carrying the shadow before it. A partly transparent fill paints other copies
+/// as one path, which copies that overlap as objects would not match, so its art moves instead.
+#[test]
+fn a_fills_image_of_copies_moves_when_each_carries_a_shadow() {
+    let copies = || transform(json!({"moveH": 10, "copies": 2}));
+    let after = || vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 30}))];
+    let list = |before: Vec<Effect>| before.into_iter().chain(after()).collect::<Vec<_>>();
+    let shaded = || list(vec![shadow(1.0, 1.0, 0.0), copies()]);
+    let copied_first = list(vec![copies(), shadow(1.0, 1.0, 0.0), copies()]);
+    // The effects of the fill, its opacity, and the members that are images.
+    let cases = [(shaded(), 1.0, 1), (shaded(), 0.5, 1), (list(vec![copies()]), 1.0, 1), (list(vec![copies()]), 0.5, 0), (copied_first, 0.5, 0)];
+    for (effects, opacity, images) in cases {
+        let what = format!("opacity {opacity}: {effects:?}");
+        let fill = FillLayer { effects, opacity, ..FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0))) };
+        let mut n = filled(vec![vec![]], vec![]);
+        n.appearance.items = vec![AppearanceItem::Fill(fill)];
+        assert_eq!(members(&n).len(), images, "{what}");
+    }
+}
+
 /// The image of a stroke's own Rasterize moves with the stroke's or the object's Transform effect,
 /// also with an effect that cuts to the outline of what the stroke paints. The path that draws it is
 /// marked, so that the effect does not cut the stroke to the path. The image stays when such an effect
