@@ -1689,34 +1689,74 @@ fn a_generated_blend_step_copies_only_its_members_paint() {
     assert_eq!(blue_paths, 2);
 }
 
-/// Clipboard expansion keeps the image fallback for container paint that an effect can read.
-#[test]
-fn containers_with_strokes_used_by_effects_copy_as_images() {
-    use crate::tests_persp_select::images_and_paths;
+/// `n` with a red stroke of its own and an Outline Stroke effect.
+fn with_outlined_stroke(mut n: Node) -> Node {
+    n.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 6.0)));
+    n.appearance.effects.push(Effect { id: "path.outlineStroke".into(), params: json!({}), visible: true });
+    n
+}
+
+/// A 3D Rotate effect that turns nothing.
+fn flat_rotation() -> Effect {
+    Effect { id: "threeD.rotate".into(), params: json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0}), visible: true }
+}
+
+/// A Blend of two squares with one step, and a Repeat of three squares.
+fn blend_and_repeat() -> [(&'static str, Node); 2] {
     use vectorcraft_doc::RepeatSpec;
     use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
 
-    let spec = || Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
-    let outlined = |mut n: Node| {
-        n.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 6.0)));
-        n.appearance.effects.push(Effect { id: "path.outlineStroke".into(), params: json!({}), visible: true });
-        n
-    };
-    let keys = vec![small_square(1, 0.0).into(), small_square(2, 20.0).into()];
-    let key = outlined(Node::new(NodeId(3), NodeKind::Blend { children: keys, spec: spec() }));
-    let keys = vec![key.into(), small_square(4, 60.0).into()];
-    let blend = Node::new(NodeId(5), NodeKind::Blend { children: keys, spec: spec() });
-    let mut rotated = Node::group(NodeId(6), vec![blend.into()]);
-    rotated.appearance.effects.push(Effect {
-        id: "threeD.rotate".into(),
-        params: json!({"rotationX": 0.0, "rotationY": 0.0, "rotationZ": 0.0}),
-        visible: true,
-    });
-    let repeat = RepeatSpec::radial(vec![small_square(1, 0.0).into()], 3, Some(40.0));
-    let repeat = outlined(Node::new(NodeId(2), NodeKind::Repeat(repeat)));
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+    let blend = NodeKind::Blend { children: vec![small_square(1, 0.0).into(), small_square(2, 20.0).into()], spec };
+    let repeat = NodeKind::Repeat(RepeatSpec::radial(vec![small_square(1, 0.0).into()], 3, Some(40.0)));
+    [("Blend", Node::new(NodeId(3), blend)), ("Repeat", Node::new(NodeId(3), repeat))]
+}
+
+/// Without a 3D effect, Outline Stroke on a live object does not read the object's own stroke, which the
+/// canvas does not draw: the object pastes as paths without that stroke.
+#[test]
+fn live_objects_with_outline_stroke_copy_as_paths_without_their_own_stroke() {
+    use crate::tests_persp_select::images_and_paths;
+
+    let mut doc = Clipboard::default().to_document();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, small_square(9010, 0.0)).unwrap();
+    let (_dir, placed) = copy_document_placed_whole("clipboard-placed-outline-stroke", &doc);
+    let intertwine = NodeKind::Intertwine { children: vec![small_square(1, 0.0).into(), small_square(2, 6.0).into()] };
+    let [blend, repeat] = blend_and_repeat();
+    let objects = [blend, repeat, ("Intertwine", Node::new(NodeId(3), intertwine)), ("placed document", placed.nodes[0].clone())];
+    for (what, node) in objects {
+        let clip = Clipboard { nodes: vec![with_outlined_stroke(node)], ..placed.clone() };
+        let (back, _) = round_trip(&clip);
+        assert_eq!(back.nodes.len(), 1, "{what}");
+        let (images, paths) = images_and_paths(&back.nodes[0]);
+        assert!(images == 0 && paths > 0, "{what}: {images} images, {paths} paths");
+        let mut own = 0;
+        back.nodes[0].walk(&mut |n| {
+            let red = |i: &&AppearanceItem| matches!(i.paint(), Paint::Solid { color, .. } if color.to_rgb()[0] > 0.5);
+            own += n.appearance.items.iter().filter(red).count();
+        });
+        assert_eq!(own, 0, "{what}: the object's own stroke appeared");
+    }
+}
+
+/// Clipboard expansion keeps the image fallback for container paint that the faces of a 3D effect follow.
+#[test]
+fn containers_with_strokes_used_by_effects_copy_as_images() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+    use vectorcraft_flatten::own_paint::PaintScope;
+
+    let [(_, blend), (_, repeat)] = blend_and_repeat();
+    let keys = vec![with_outlined_stroke(blend).into(), small_square(4, 60.0).into()];
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+    let mut rotated = Node::group(NodeId(6), vec![Node::new(NodeId(5), NodeKind::Blend { children: keys, spec }).into()]);
+    rotated.appearance.effects.push(flat_rotation());
+    let mut repeat = with_outlined_stroke(repeat);
+    repeat.appearance.effects.push(flat_rotation());
 
     let mut plugin_repeat = repeat.clone();
-    for (what, node) in [("Blend key in a rotated group", rotated), ("Repeat", repeat)] {
+    for (what, node) in [("Blend key in a rotated group", rotated), ("rotated Repeat", repeat)] {
         let clip = Clipboard { nodes: vec![node], ..Default::default() };
         let (back, _) = round_trip(&clip);
         assert_eq!(back.nodes.len(), 1, "{what}");
@@ -1729,9 +1769,11 @@ fn containers_with_strokes_used_by_effects_copy_as_images() {
     vectorcraft_plugins::registry::install_bytes(&module).unwrap();
     plugin_repeat.appearance.items = vec![fill(Paint::solid(Color::BLACK))];
     plugin_repeat.appearance.effects = vec![Effect { id: vectorcraft_plugins::effect::effect_id(PLUGIN), params: json!({}), visible: true }];
-    let result = crate::cmd::expand::discard_own_paint(&mut plugin_repeat);
+    let mut turned = plugin_repeat.clone();
+    turned.appearance.effects.push(flat_rotation());
+    let results = [plugin_repeat, turned].map(|mut n| crate::cmd::expand::discard_own_paint(&mut n, PaintScope::default()).is_ok());
     vectorcraft_plugins::registry::remove(PLUGIN);
-    assert!(result.is_err(), "a live-effect plug-in can read the container's fill");
+    assert_eq!(results, [true, false], "a live-effect plug-in can read the container's fill in the faces of a 3D effect only");
 }
 
 /// An Intertwine key and a step that copies it paste as paths without the Intertwine's own fill.
@@ -1791,14 +1833,30 @@ fn an_intertwine_step_ignores_the_fill_it_inherits_from_a_path() {
     assert_eq!(blue_paths, 2);
 }
 
+/// An Intertwine of two squares with `effect`.
+fn intertwine_with(id: u64, effect: Effect) -> Node {
+    let children = vec![small_square(id + 1, 0.0).into(), small_square(id + 2, 6.0).into()];
+    let mut n = Node::new(NodeId(id + 3), NodeKind::Intertwine { children });
+    n.appearance.effects.push(effect);
+    n
+}
+
+/// An Offset Path effect of 5 points.
+fn offset_path() -> Effect {
+    Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true }
+}
+
 /// A Blend from an Intertwine with an Offset Path of 5 points to a square. The canvas gives the fill of a
 /// group around the Blend the offset shapes of the Intertwine.
 fn blend_of_offset_intertwine(id: u64) -> Node {
+    blend_of_intertwine(id, offset_path())
+}
+
+/// A Blend from an Intertwine with `effect` to a square.
+fn blend_of_intertwine(id: u64, effect: Effect) -> Node {
     use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
 
-    let children = vec![small_square(id + 1, 0.0).into(), small_square(id + 2, 6.0).into()];
-    let mut key = Node::new(NodeId(id + 3), NodeKind::Intertwine { children });
-    key.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true });
+    let key = intertwine_with(id, effect);
     let children = vec![key.into(), small_square(id + 4, 60.0).into()];
     let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
     Node::new(NodeId(id), NodeKind::Blend { children, spec })
@@ -1858,38 +1916,186 @@ fn groups_that_paint_nested_live_effects_copy_as_images() {
     }
 }
 
-/// Expand for the clipboard goes on past a hidden Repeat with a stroke that its effect can read, also
-/// when the group around the Repeat is what is hidden. It is refused when the Repeat is visible.
+/// The fill of a group has the same shapes with and without a color adjustment or a Pathfinder effect on a
+/// live object that a Blend in the group holds, so the group pastes as paths.
+#[test]
+fn groups_that_paint_live_objects_with_effects_on_color_copy_as_paths() {
+    use crate::tests_persp_select::images_and_paths;
+    use vectorcraft_doc::RepeatSpec;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    for (id, params) in [("adjust.hueSaturation", json!({"hue": 120})), ("pathfinder.add", json!({}))] {
+        let effect = Effect { id: id.into(), params, visible: true };
+        let badge = painted_group(1, fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6))), vec![blend_of_intertwine(10, effect)]);
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..BlendSpec::default() });
+        let blend = NodeKind::Blend { children: vec![badge.clone().into(), small_square(2, 200.0).into()], spec };
+        let repeat = NodeKind::Repeat(RepeatSpec::radial(vec![badge.into()], 3, Some(40.0)));
+        for (what, kind) in [("Blend", blend), ("Repeat", repeat)] {
+            let clip = Clipboard { nodes: vec![Node::new(NodeId(100), kind)], ..Default::default() };
+            let (back, _) = round_trip(&clip);
+            assert_eq!(back.nodes.len(), 1, "{what}, {id}");
+            let images = images_and_paths(&back.nodes[0]).0;
+            let blue = blue_paths(&back.nodes[0]);
+            assert!(images == 0 && blue > 0, "{what}, {id}: {images} images, {blue} blue paths");
+        }
+    }
+}
+
+/// How many paths in `n` have a fill with blue in it.
+fn blue_paths(n: &Node) -> usize {
+    let mut paths = 0;
+    n.walk(&mut |n| {
+        let blue = |f: &FillLayer| matches!(&f.paint, Paint::Solid { color, .. } if color.to_rgb()[2] > 0.3);
+        paths += usize::from(n.path_data().is_some() && n.appearance.fill().is_some_and(blue));
+    });
+    paths
+}
+
+/// Expand for the clipboard is refused for a live object in a group with a 3D effect when the faces of that
+/// effect can follow the object's own stroke. It goes on when the object is hidden, or a group around it.
 #[test]
 fn clipboard_expansion_goes_on_past_hidden_paint_for_effects() {
-    use crate::cmd::expand::expand_painting;
-    use vectorcraft_doc::RepeatSpec;
-
-    let expanded = |repeat_visible: bool, group_visible: bool| {
-        let mut repeat = Node::new(NodeId(2), NodeKind::Repeat(RepeatSpec::radial(vec![small_square(1, 0.0).into()], 3, Some(40.0))));
-        repeat.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 6.0)));
-        repeat.appearance.effects.push(Effect { id: "path.outlineStroke".into(), params: json!({}), visible: true });
-        repeat.visible = repeat_visible;
-        let mut inner = Node::group(NodeId(3), vec![repeat.into()]);
+    let mut doc = Clipboard::default().to_document();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, small_square(9010, 0.0)).unwrap();
+    let (_dir, placed) = copy_placed_document("clipboard-placed-hidden-paint", &doc);
+    let expanded = |object: &Node, object_visible: bool, group_visible: bool| {
+        let mut object = with_outlined_stroke(object.clone());
+        object.visible = object_visible;
+        let mut inner = Node::group(NodeId(9003), vec![object.into()]);
         inner.visible = group_visible;
-        let root = Node::group(NodeId(6), vec![inner.into(), small_square(4, 0.0).into()]);
-        let mut s = crate::Session::new();
-        s.add_document(Clipboard { nodes: vec![root], ..Default::default() }.to_document(), None);
-        let doc = &s.doc().unwrap().doc;
-        let id = doc.layers[0].children().unwrap()[0].id.0;
-        s.execute("select.set", &json!({ "ids": [id] })).unwrap();
-        let mut paint = |_: &mut vectorcraft_doc::Document, _: NodeId| Ok(());
-        s.execute_with("object.expand", &json!({ "fill": false }), |s, _, p| expand_painting(s, p, &mut paint))
+        let mut root = Node::group(NodeId(9006), vec![inner.into(), small_square(9004, 0.0).into()]);
+        root.appearance.effects.push(flat_rotation());
+        expand_for_clipboard(&Clipboard { nodes: vec![root], ..placed.clone() })
     };
-    let error = expanded(true, true).unwrap_err().to_string();
+    let [blend, repeat] = blend_and_repeat();
+    for (what, object) in [blend, repeat, ("placed document", placed.nodes[0].clone())] {
+        let error = expanded(&object, true, true).unwrap_err().to_string();
+        assert!(error.contains("would paint other shapes"), "{what}: {error}");
+        expanded(&object, false, true).unwrap_or_else(|e| panic!("{what}, hidden: {e}"));
+        expanded(&object, true, false).unwrap_or_else(|e| panic!("{what} in a hidden group: {e}"));
+    }
+}
+
+/// Expand the first object of `clip` for the clipboard, without making the fills and strokes of groups art.
+fn expand_for_clipboard(clip: &Clipboard) -> crate::Result<serde_json::Value> {
+    use crate::cmd::expand::expand_painting;
+
+    let mut s = crate::Session::new();
+    s.add_document(clip.to_document(), None);
+    let id = s.doc().unwrap().doc.layers[0].children().unwrap()[0].id.0;
+    s.execute("select.set", &json!({ "ids": [id] })).unwrap();
+    let mut paint = |_: &mut vectorcraft_doc::Document, _: NodeId| Ok(());
+    s.execute_with("object.expand", &json!({ "fill": false }), |s, _, p| expand_painting(s, p, &mut paint))
+}
+
+/// The gradient of a group is fitted to the frame of a placed document, which the strokes of the document
+/// widen, and to the paths of its art after Expand.
+#[test]
+fn clipboard_expansion_is_refused_when_it_moves_the_gradient_of_a_group() {
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(0.2, 0.4, 0.6))];
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    for (name, stroked) in [("clipboard-placed-gradient", false), ("clipboard-placed-stroked-gradient", true)] {
+        let mut square = small_square(9010, 0.0);
+        if stroked {
+            square.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 8.0)));
+        }
+        let mut doc = Clipboard::default().to_document();
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, square).unwrap();
+        let (_dir, mut clip) = copy_document_placed_whole(name, &doc);
+        let group = painted_group(9020, fill(gradient.clone()), vec![clip.nodes[0].clone()]);
+        let outer = painted_group(9021, fill(Paint::solid(Color::BLACK)), vec![group.clone()]);
+        for (what, node) in [("group", group), ("group in a painted group", outer)] {
+            clip.nodes = vec![node];
+            let result = expand_for_clipboard(&clip);
+            if stroked {
+                let error = result.unwrap_err().to_string();
+                assert!(error.contains("would paint other shapes"), "{name}, {what}: {error}");
+            } else {
+                result.unwrap_or_else(|e| panic!("{name}, {what}: {e}"));
+            }
+        }
+    }
+}
+
+/// A group with a fill and a Transform effect pastes as paths with a placed document in it when the fill
+/// has the same shapes once the document is art: the artboard it is clipped to, or its paths. It pastes
+/// as an image when the file holds an Intertwine whose Offset Path the fill follows only until then.
+#[test]
+fn a_painted_group_with_an_effect_around_a_placed_document_copies_as_paths() {
+    use crate::tests_persp_select::images_and_paths;
+
+    for (name, member, clipped, as_paths) in [
+        ("clipboard-painted-placed-artboard", small_square(9010, 0.0), true, true),
+        ("clipboard-painted-placed-paths", small_square(9010, 0.0), false, true),
+        ("clipboard-painted-placed-offset", intertwine_with(9010, offset_path()), false, false),
+    ] {
+        let mut doc = Clipboard::default().to_document();
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, member).unwrap();
+        let (_dir, mut clip) = if clipped { copy_placed_document(name, &doc) } else { copy_document_placed_whole(name, &doc) };
+        let blue = fill(Paint::solid(Color::rgb(0.2, 0.4, 0.6)));
+        let mut group = painted_group(9020, blue, vec![clip.nodes.pop().unwrap()]);
+        group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true });
+        clip.nodes.push(group);
+
+        let (back, _) = round_trip(&clip);
+        assert_eq!(back.nodes.len(), 1, "{name}");
+        let counts = images_and_paths(&back.nodes[0]);
+        if as_paths {
+            assert!(counts.0 == 0 && blue_paths(&back.nodes[0]) > 0, "{name}: {counts:?} images and paths");
+        } else {
+            assert_eq!(counts, (1, 0), "{name}");
+        }
+    }
+}
+
+/// A hidden gradient of a group is not drawn, so its place does not matter.
+#[test]
+fn clipboard_expansion_ignores_a_hidden_fitted_gradient_on_a_painted_group() {
+    let mut square = small_square(9010, 0.0);
+    square.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 8.0)));
+    let mut doc = Clipboard::default().to_document();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, square).unwrap();
+    let (_dir, mut clip) = copy_document_placed_whole("clipboard-placed-hidden-gradient", &doc);
+
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(0.2, 0.4, 0.6))];
+    let mut hidden = FillLayer::new(Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops)))));
+    hidden.visible = false;
+    let mut group = painted_group(9020, fill(Paint::solid(Color::BLACK)), vec![clip.nodes.pop().unwrap()]);
+    group.appearance.items.push(AppearanceItem::Fill(hidden));
+    clip.nodes.push(group);
+
+    expand_for_clipboard(&clip).unwrap();
+}
+
+/// A clip group keeps the paint of a group around it off its members, so the shapes of a painted group in
+/// it are compared on their own.
+#[test]
+fn clipboard_expansion_checks_painted_shapes_inside_a_clip() {
+    let mut doc = Clipboard::default().to_document();
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, intertwine_with(9010, offset_path())).unwrap();
+    let (_dir, mut clip) = copy_document_placed_whole("clipboard-placed-painted-inside-clip", &doc);
+
+    let black = || fill(Paint::solid(Color::BLACK));
+    let placed = clip.nodes.pop().unwrap();
+    let bounds = placed.geometric_bounds().unwrap().inflate(10.0, 10.0);
+    let inner = painted_group(9020, black(), vec![placed]);
+    let outline = path(9021, shapes::rectangle(bounds), vec![]);
+    let children = vec![Arc::new(outline), Arc::new(inner)];
+    let clipped = Node::new(NodeId(9022), NodeKind::Group { children, clip: true });
+    clip.nodes.push(painted_group(9023, black(), vec![clipped]));
+
+    let error = expand_for_clipboard(&clip).unwrap_err().to_string();
     assert!(error.contains("would paint other shapes"), "{error}");
-    expanded(false, true).expect("the Repeat is hidden");
-    expanded(true, false).expect("the group around the Repeat is hidden");
 }
 
 /// The midpoint is a visible painted group with a placed document from the hidden group key.
 #[test]
-fn a_painted_blend_step_with_a_placed_document_copies_as_an_image() {
+fn a_painted_blend_step_with_a_placed_document_copies_as_paths() {
     use crate::tests_persp_select::images_and_paths;
     use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
 
@@ -1907,7 +2113,9 @@ fn a_painted_blend_step_with_a_placed_document_copies_as_an_image() {
 
     let (back, _) = round_trip(&clip);
     assert_eq!(back.nodes.len(), 1);
-    assert_eq!(images_and_paths(&back.nodes[0]), (1, 0));
+    let images = images_and_paths(&back.nodes[0]).0;
+    let blue = blue_paths(&back.nodes[0]);
+    assert!(images == 0 && blue >= 2, "{images} images, {blue} blue paths: the visible key and the step have the fill");
 }
 
 /// A group that keeps its own fill until Object › Expand has put a symbol's art in it pastes as one
@@ -2143,24 +2351,31 @@ fn sampled_paint_checks_the_effects_in_symbol_art() {
     }
 }
 
+/// The own stroke of a Repeat in the art of a sampled symbol is dropped, and pastes as an image only when
+/// the faces of a 3D effect follow it.
 #[test]
-fn a_sampled_symbol_with_an_outlined_repeat_copies_as_an_image() {
+fn a_sampled_symbol_with_an_outlined_repeat_copies_as_an_image_with_a_3d_effect() {
     use crate::tests_persp_select::images_and_paths;
-    use vectorcraft_doc::{RepeatSpec, Symbol};
+    use vectorcraft_doc::Symbol;
 
-    let mut inner = Node::new(NodeId(11), NodeKind::Repeat(RepeatSpec::radial(vec![small_square(10, 0.0).into()], 3, Some(40.0))));
-    inner.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 6.0)));
-    inner.appearance.effects.push(Effect { id: "path.outlineStroke".into(), params: json!({}), visible: true });
-    let badge = Node::group(NodeId(20), vec![inner.into()]);
-    let symbols = vec![Symbol { name: "Badge".into(), art: Arc::new(badge), dynamic: false }];
-    let mut instance = Node::new(NodeId(30), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
-    instance.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
-    let root = Node::new(NodeId(31), NodeKind::Repeat(RepeatSpec::radial(vec![instance.into()], 3, Some(90.0))));
-    let clip = Clipboard { nodes: vec![root], symbols, ..Clipboard::default() };
+    for solid in [false, true] {
+        let [_, (_, repeat)] = blend_and_repeat();
+        let mut inner = with_outlined_stroke(repeat);
+        if solid {
+            inner.appearance.effects.push(flat_rotation());
+        }
+        let badge = Node::group(NodeId(20), vec![inner.into()]);
+        let symbols = vec![Symbol { name: "Badge".into(), art: Arc::new(badge), dynamic: false }];
+        let mut instance = Node::new(NodeId(30), NodeKind::SymbolInstance { symbol: "Badge".into(), xf: Affine::IDENTITY });
+        instance.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+        let root = Node::new(NodeId(31), NodeKind::Repeat(vectorcraft_doc::RepeatSpec::radial(vec![instance.into()], 3, Some(90.0))));
+        let clip = Clipboard { nodes: vec![root], symbols, ..Clipboard::default() };
 
-    let (back, _) = round_trip(&clip);
-    assert_eq!(back.nodes.len(), 1);
-    assert_eq!(images_and_paths(&back.nodes[0]), (1, 0));
+        let (back, _) = round_trip(&clip);
+        assert_eq!(back.nodes.len(), 1);
+        let (images, paths) = images_and_paths(&back.nodes[0]);
+        assert_eq!((images, paths > 0), (usize::from(solid), !solid), "3D effect: {solid}, {paths} paths");
+    }
 }
 
 #[test]
@@ -2424,7 +2639,25 @@ fn distorted_images_reuse_files_already_in_the_payload() {
 /// The clipboard with `doc`, saved as a file and placed, and the folder of that file, which has to last
 /// as long as the clipboard is read.
 fn copy_placed_document(name: &str, doc: &vectorcraft_doc::Document) -> (crate::tests_links::Folder, Clipboard) {
-    use crate::tests_links::{Folder, place, session, write};
+    copy_document_placed_by(name, doc, crate::tests_links::place)
+}
+
+/// [`copy_placed_document`] with all the art of `doc`, not clipped to its artboard.
+fn copy_document_placed_whole(name: &str, doc: &vectorcraft_doc::Document) -> (crate::tests_links::Folder, Clipboard) {
+    copy_document_placed_by(name, doc, |s, file| {
+        let placed = s.execute("file.place", &json!({"path": file, "at": [200, 150], "crop": "bounding"})).unwrap();
+        assert_eq!(placed["linked"], true, "{placed}");
+        NodeId(placed["ids"][0].as_u64().unwrap())
+    })
+}
+
+/// [`copy_placed_document`] with the file placed by `place`.
+fn copy_document_placed_by(
+    name: &str,
+    doc: &vectorcraft_doc::Document,
+    place: impl FnOnce(&mut crate::Session, &str) -> NodeId,
+) -> (crate::tests_links::Folder, Clipboard) {
+    use crate::tests_links::{Folder, session, write};
 
     let dir = Folder::new(name);
     let file = dir.file(&format!("{name}.vectorcraft"));
@@ -2447,6 +2680,34 @@ fn a_placed_documents_expanded_symbol_art_uses_the_copy_budget() {
     assert!(matches!(writer.fallback(&group, 1.0), Some(Fallback::Nodes(_))));
     writer.symbols = super::budget::SymbolBudget::with_room(0);
     assert!(matches!(writer.fallback(&group, 1.0), Some(Fallback::Image { .. })));
+}
+
+/// Placed documents outside blends count against the limit on what Expand makes for the clipboard before
+/// their art is copied.
+#[test]
+fn clipboard_expansion_charges_placed_copies_outside_blends() {
+    use std::collections::HashSet;
+
+    use crate::cmd::expand::{TOO_MANY_PLACED_OBJECTS, expand_placed_under};
+    use crate::cmd::place::document::Passes;
+
+    let mut source = Clipboard::default().to_document();
+    let layer = source.layers[0].id;
+    source.insert(Some(layer), 0, small_square(9010, 0.0)).unwrap();
+    let (_dir, clip) = copy_document_placed_whole("clipboard-placed-copy-limit", &source);
+    let mut doc = clip.to_document();
+    let layer = doc.layers[0].id;
+    let mut copy = (**doc.layers[0].children().unwrap().first().unwrap()).clone();
+    let first = copy.id;
+    copy.id = doc.alloc_id();
+    let ids = [first, copy.id];
+    doc.insert(Some(layer), 1, copy).unwrap();
+
+    let mut left = 1;
+    let error = expand_placed_under(&mut doc, &ids, &mut left, &mut HashSet::new(), &mut Passes::new(true)).unwrap_err();
+    assert_eq!(error.to_string(), TOO_MANY_PLACED_OBJECTS);
+    let placed = ids.iter().filter(|id| matches!(doc.node(**id).unwrap().kind, NodeKind::PlacedDocument(_))).count();
+    assert_eq!(placed, 2, "neither is art yet");
 }
 
 /// 256 placed documents fill the room for PNGs. Each copy in a Repeater counts, and so does one in a
