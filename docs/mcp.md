@@ -28303,8 +28303,11 @@ of the run's font, at the em size, as each TEXT entity's height (group 40, the h
 is the one the document carries for the run, else the installed face of its family and style or the closest style
 of that family, for a composite font its base font; a character that another font draws for lack of a glyph does
 not change it. The height is 0.7 times the em size for a font that gives no cap height or one outside 0.1 to 2 em,
-and for a family that is missing (the font that stands in is not measured). DXF and DWG import size text the same
-way.
+and for a family that is missing (the font that stands in is not measured). DXF and DWG import read only the family
+a drawing names for its text, the default font when it names none. They set the text at the size at which the
+capitals of that family's installed Regular face, or of its closest style, are as high as the drawing asks, and at
+the size that height is 0.7 of when the family is missing. Type exported in another face of the family, or in a
+font the document carries, can therefore come back at another size.
 Saved only when not `emBox`. One undo step.
 
 ```json
