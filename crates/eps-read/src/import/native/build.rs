@@ -4018,10 +4018,11 @@ fn outline_text_size(object: &[Arc<Node>]) -> (usize, f64) {
 /// page as a fallback. Contours must have their centers on that page. The page can have the same
 /// contours, under other art. Objects with the fewest contours to spare go first, with ties ordered by
 /// vertical then horizontal position. Each takes the available contours closest to its vertical
-/// center. The returned areas cover nearby eligible contours.
+/// center, and the others move to further ones when that leaves it short ([`make_room`]). The returned
+/// areas cover nearby eligible contours.
 fn outlined_type(objects: &[Vec<Arc<Node>>], doc: &Document, frame: &Frame<'_>) -> Option<OutlinedType> {
     let mut contours = vec![];
-    painted_contours(&doc.layers, (false, frame.non_printing, None), &mut contours);
+    painted_contours(&doc.layers, (None, frame.non_printing, None), &mut contours);
     if objects.len().saturating_mul(contours.len()) > MAX_PAIRS {
         return None;
     }
@@ -4063,32 +4064,124 @@ fn outlined_type(objects: &[Vec<Arc<Node>>], doc: &Document, frame: &Frame<'_>) 
             .then_with(|| size_a.total_cmp(size_b))
             .then_with(|| needed_a.cmp(needed_b))
     });
-    let mut taken = vec![false; contours.len()];
-    for (_, _, _, needed, mut free) in matches {
-        free.retain(|(_, i)| !taken[*i]);
-        if free.len() < needed {
-            return None;
+    let mut counts = vec![];
+    let mut candidates: Vec<Vec<usize>> = vec![];
+    for (_, _, _, needed, mut nearest) in matches {
+        nearest.sort_by(|a, b| a.0.total_cmp(&b.0));
+        counts.push(needed);
+        candidates.push(nearest.into_iter().map(|(_, i)| i).collect());
+    }
+    let mut owners = vec![None; contours.len()];
+    let mut work = MAX_PAIRS;
+    for (object, needed) in counts.into_iter().enumerate() {
+        let free: Vec<usize> = candidates[object].iter().copied().filter(|i| owners[*i].is_none()).take(needed).collect();
+        for &i in &free {
+            owners[i] = Some(object);
         }
-        free.sort_by(|a, b| a.0.total_cmp(&b.0));
-        free.iter().take(needed).for_each(|(_, i)| taken[*i] = true);
+        for _ in free.len()..needed {
+            make_room(object, &candidates, &mut owners, &mut work)?;
+        }
     }
     found_type.areas.extend(contours.into_iter().zip(near).filter_map(|(contour, near)| near.then_some(contour)));
     Some(found_type)
 }
 
+/// Gives `object` one more of its `candidates` when all of them have `owners`: the owner of one takes
+/// another of its own instead, whose owner can do the same. `None` when no such exchange ends at a
+/// contour without an owner, or `work`, the candidates that may still be looked at, runs out.
+fn make_room(object: usize, candidates: &[Vec<usize>], owners: &mut [Option<usize>], work: &mut usize) -> Option<()> {
+    *work = work.checked_sub(owners.len())?;
+    // The object that reached each contour, and the contour each object was reached through.
+    let mut reached_by = vec![None; owners.len()];
+    let mut reached_through = vec![None; candidates.len()];
+    let mut waiting = std::collections::VecDeque::from([object]);
+    while let Some(taker) = waiting.pop_front() {
+        *work = work.checked_sub(candidates[taker].len())?;
+        for &contour in &candidates[taker] {
+            if reached_by[contour].is_some() {
+                continue;
+            }
+            reached_by[contour] = Some(taker);
+            let Some(owner) = owners[contour] else {
+                let mut next = Some(contour);
+                while let Some(contour) = next {
+                    let taker = reached_by[contour]?;
+                    owners[contour] = Some(taker);
+                    next = reached_through[taker];
+                }
+                return Some(());
+            };
+            if owner != object && reached_through[owner].is_none() {
+                reached_through[owner] = Some(contour);
+                waiting.push_back(owner);
+            }
+        }
+    }
+    None
+}
+
+/// Can live effects draw `n` away from its path: a visible Transform or another effect that distorts
+/// or warps, on the object, or on each fill and stroke that shows of a path or a compound path? The fills
+/// and strokes of a group or a layer are drawn apart from its contents, which stay. A Transform that leaves
+/// the geometry in place doesn't move it.
+fn moved_by_effects(n: &Node) -> bool {
+    let stays = |e: &vectorcraft_doc::Effect| {
+        if e.id != "distort.transform" {
+            return false;
+        }
+        // Whether it takes patterns along doesn't change where the geometry is.
+        let mut plain = e.clone();
+        if let Some(params) = plain.params.as_object_mut() {
+            params.insert("patterns".into(), false.into());
+        }
+        e.params["objects"].as_bool() == Some(false)
+            || vectorcraft_effects::transform_translation(&plain).is_some_and(|(by, _)| by == craft_geom::Vec2::ZERO)
+    };
+    let moves = |effects: &[vectorcraft_doc::Effect]| {
+        effects.iter().any(|e| {
+            let distorts = (e.id.starts_with("distort.") || e.id.starts_with("warp.")) && vectorcraft_effects::is_geometry(&e.id);
+            e.visible && distorts && !stays(e)
+        })
+    };
+    let outline = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+    let mut rows = n.appearance.items.iter().filter(|i| i.visible() && i.opacity() > 0.0 && !i.paint().is_none()).peekable();
+    moves(&n.appearance.effects) || (outline && rows.peek().is_some() && rows.all(|i| moves(i.effects())))
+}
+
+/// Does the outline of `contour` pass through `clip`, the line that closes an open contour for its fill
+/// included? Where it does not, the clip shows an even area at most, and no edge of a glyph.
+fn outline_enters(contour: &craft_geom::SubPath, clip: Rect) -> bool {
+    let corners = [(clip.x0, clip.y0), (clip.x1, clip.y0), (clip.x1, clip.y1), (clip.x0, clip.y1)];
+    let sides = [(0, 1), (1, 2), (2, 3), (3, 0)].map(|(a, b)| kurbo::Line::new(corners[a], corners[b]));
+    let crosses = |segment: kurbo::PathSeg| sides.iter().any(|side| !segment.intersect_line(*side).is_empty());
+    let closing = contour.anchors.last().zip(contour.anchors.first()).filter(|_| !contour.closed);
+    contour.anchors.iter().any(|a| clip.contains(a.p))
+        || closing.is_some_and(|(last, first)| crosses(kurbo::PathSeg::Line(kurbo::Line::new(last.p, first.p))))
+        || (0..contour.segment_count()).any(|i| {
+            let curve = contour.segment(i);
+            let straight = contour.segment_is_line(i);
+            crosses(if straight { kurbo::PathSeg::Line(kurbo::Line::new(curve.p0, curve.p3)) } else { kurbo::PathSeg::Cubic(curve) })
+        })
+}
+
 /// Collects anchor bounds of visible contours painted by their path or enclosing compound path
-/// (`painted`). Skips masked art and art under clips that do not fill their bounds with a single
-/// contour. A contour's center must lie in the intersection of the clips' bounds (`clip`).
-/// `non_printing` follows [`on_page`].
-fn painted_contours(nodes: &[Arc<Node>], (painted, non_printing, clip): (bool, bool, Option<Rect>), out: &mut Vec<Rect>) {
-    for n in nodes.iter().filter(|n| n.visible && n.opacity > 0.0 && n.extras().mask.is_none() && on_page(n, non_printing)) {
+/// (`painted`, with how far that paints past the contour). Skips masked art, art that live effects can
+/// move ([`moved_by_effects`]) and art under clips that do not fill their bounds with a single contour.
+/// A contour's center must lie in the intersection of the clips' bounds (`clip`), and its outline or the
+/// edge of its stroke must pass through it. `non_printing` follows [`on_page`].
+fn painted_contours(nodes: &[Arc<Node>], (painted, non_printing, clip): (Option<f64>, bool, Option<Rect>), out: &mut Vec<Rect>) {
+    let shown = |n: &Node| n.visible && n.opacity > 0.0 && n.extras().mask.is_none() && on_page(n, non_printing);
+    for n in nodes.iter().filter(|n| shown(n) && !moved_by_effects(n)) {
         let outline = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
-        let painted = painted || (outline && paint_shows(n) == Some(true));
-        match &n.kind {
-            NodeKind::Path { clipping: true, .. } | NodeKind::Path { guide: true, .. } => {}
-            NodeKind::Path { path, .. } if painted => {
-                let boxes = path.subpaths.iter().filter_map(|s| s.anchors.iter().map(|a| Rect::from_points(a.p, a.p)).reduce(|a, b| a.union(b)));
-                out.extend(boxes.filter(|b| clip.is_none_or(|clip| clip.contains(b.center()))));
+        let painted = painted.or_else(|| (outline && paint_shows(n) == Some(true)).then(|| n.appearance.outset()));
+        match (&n.kind, painted) {
+            (NodeKind::Path { clipping: true, .. } | NodeKind::Path { guide: true, .. }, _) => {}
+            (NodeKind::Path { path, .. }, Some(reach)) => {
+                out.extend(path.subpaths.iter().filter_map(|s| {
+                    let bounds = s.anchors.iter().map(|a| Rect::from_points(a.p, a.p)).reduce(|a, b| a.union(b))?;
+                    let enters = |clip: Rect| clip.contains(bounds.center()) && outline_enters(s, clip.inflate(reach, reach));
+                    clip.is_none_or(enters).then_some(bounds)
+                }));
             }
             _ => {
                 let Some(c) = n.children() else { continue };
@@ -5368,29 +5461,122 @@ mod candidate_tests {
     use vectorcraft_doc::pattern::pattern_paint;
     use vectorcraft_doc::swatches::swatch_scans;
 
+    /// Ten letters of 8 points with their baseline at `y`, which need five outlines.
+    fn words(y: f64) -> Vec<Arc<Node>> {
+        let style = vectorcraft_doc::CharStyle { size: 8.0, ..Default::default() };
+        let text = TextObject::point(craft_geom::Point::new(10.0, y), "Ten letters", style);
+        vec![Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(text))))]
+    }
+
+    /// Five contours of `side` points per baseline, changed by `change`.
+    fn outlines_at(side: f64, baselines: &[f64], change: &dyn Fn(&mut Node)) -> Document {
+        let mut doc = Document::new(200.0, 200.0);
+        let layer = doc.layers[0].id;
+        for (y, i) in baselines.iter().copied().flat_map(|y| (0..5).map(move |i| (y, i))) {
+            let (id, x) = (doc.alloc_id(), 10.0 + 5.0 * f64::from(i));
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let mut n = Node::path(id, craft_geom::shapes::rectangle(Rect::new(x, y - side, x + side, y)), look);
+            change(&mut n);
+            doc.insert(Some(layer), usize::MAX, n).unwrap();
+        }
+        doc
+    }
+
+    /// How many of `objects` have outlines in `doc`, `None` when one of them lacks its own.
+    fn outlined_in(objects: &[Vec<Arc<Node>>], doc: &Document) -> Option<usize> {
+        let empty = Document::new(200.0, 200.0);
+        let frame = Frame::alone(&empty, empty.artboards[0].rect);
+        outlined_type(objects, doc, &frame).map(|found| found.objects.len())
+    }
+
+    /// Two lines of type share the contours between them: the first leaves the second enough of them
+    /// and takes further ones that only it can use.
+    #[test]
+    fn type_shares_the_outlines_that_two_lines_can_use() {
+        // `apart` contours that only one of the lines can use, on each side, and five between the lines.
+        let outlines = |apart: usize| {
+            outlines_at(4.0, &[78.0, 108.0, 140.0], &|n| {
+                let b = n.geometric_bounds().unwrap();
+                n.visible = b.y1 == 108.0 || b.x0 < 10.0 + 5.0 * apart as f64;
+            })
+        };
+        for (apart, found) in [(3, Some(2)), (2, None)] {
+            let doc = outlines(apart);
+            assert_eq!(outlined_in(&[words(100.0), words(120.0)], &doc), found, "{apart} apart");
+            assert_eq!(outlined_in(&[words(120.0), words(100.0)], &doc), found, "{apart} apart, the second line first");
+        }
+    }
+
+    /// Contours that live effects can move away from their paths stand for no type, also where the
+    /// effect is on a group around them or on their only fill.
+    #[test]
+    fn outlines_moved_by_live_effects_are_not_those_of_the_type() {
+        let effect = |id: &str, params: serde_json::Value, visible: bool| vectorcraft_doc::Effect { id: id.into(), params, visible };
+        let away = || serde_json::json!({"moveH": 500.0});
+        for (effect, found) in [
+            (effect("distort.transform", away(), true), None),
+            (effect("warp.arc", serde_json::json!({"bend": 50.0}), true), None),
+            (effect("distort.transform", away(), false), Some(1)),
+            (effect("distort.transform", serde_json::json!({"moveH": 500.0, "objects": false}), true), Some(1)),
+            (effect("distort.transform", serde_json::json!({"scaleH": 100.0, "moveV": 0.0, "patterns": true}), true), Some(1)),
+            (effect("stylize.dropShadow", serde_json::json!({}), true), Some(1)),
+        ] {
+            let own = outlines_at(4.0, &[100.0], &|n| n.appearance.effects = vec![effect.clone()]);
+            assert_eq!(outlined_in(&[words(100.0)], &own), found, "{effect:?} on each path");
+            let on_fill = outlines_at(4.0, &[100.0], &|n| *n.appearance.items[0].effects_mut() = vec![effect.clone()]);
+            assert_eq!(outlined_in(&[words(100.0)], &on_fill), found, "{effect:?} on each fill");
+            let mut around = outlines_at(4.0, &[100.0], &|_| {});
+            Arc::make_mut(&mut around.layers[0]).appearance.effects = vec![effect.clone()];
+            assert_eq!(outlined_in(&[words(100.0)], &around), found, "{effect:?} on the layer");
+            // A fill of the layer's own is drawn apart from the paths in it.
+            let mut beside = outlines_at(4.0, &[100.0], &|_| {});
+            let mut fill = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).items;
+            *fill[0].effects_mut() = vec![effect.clone()];
+            Arc::make_mut(&mut beside.layers[0]).appearance.items = fill;
+            assert_eq!(outlined_in(&[words(100.0)], &beside), Some(1), "{effect:?} on the layer's own fill");
+        }
+    }
+
+    /// A contour counts under a clipping path that its outline passes through, not where the clip only
+    /// has the middle of its bounds.
+    #[test]
+    fn outlines_clipped_away_around_their_middle_are_not_those_of_the_type() {
+        // Five L shapes of 4 points with a stroke of `weight`, each clipped to a square of `side` points
+        // around its middle.
+        let clipped = |side: f64, weight: f64| {
+            let mut doc = Document::new(200.0, 200.0);
+            let layer = doc.layers[0].id;
+            for x in (0..5).map(|i| 10.0 + 5.0 * f64::from(i)) {
+                let corners = [(0.0, 96.0), (0.5, 96.0), (0.5, 99.5), (4.0, 99.5), (4.0, 100.0), (0.0, 100.0)];
+                let shape = craft_geom::SubPath::polyline(&corners.map(|(across, y)| craft_geom::Point::new(x + across, y)), true);
+                let stroke = if weight > 0.0 { Paint::solid(Color::BLACK) } else { Paint::None };
+                let look = Appearance::basic(Paint::solid(Color::BLACK), stroke, weight);
+                let letter = Node::path(doc.alloc_id(), PathData::new(vec![shape]), look);
+                let square = craft_geom::shapes::rectangle(Rect::from_center_size((x + 2.0, 98.0), (side, side)));
+                let mut clip = Node::path(doc.alloc_id(), square, Appearance::default());
+                clip.set_clipping_path(true);
+                let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(letter)], clip: true });
+                doc.insert(Some(layer), usize::MAX, group).unwrap();
+            }
+            doc
+        };
+        assert_eq!(outlined_in(&[words(100.0)], &clipped(2.0, 0.0)), None);
+        assert_eq!(outlined_in(&[words(100.0)], &clipped(3.6, 0.0)), Some(1));
+        assert_eq!(outlined_in(&[words(100.0)], &clipped(2.0, 2.0)), Some(1), "the edge of the stroke is in the clip");
+        // One diagonal crosses the clip, with both of its ends outside.
+        let diagonal = |clip| outline_enters(&craft_geom::SubPath::polyline(&[(0.0, 0.0).into(), (10.0, 10.0).into()], false), clip);
+        assert!(diagonal(Rect::new(4.0, 3.0, 6.0, 7.0)));
+        assert!(!diagonal(Rect::new(1.0, 4.0, 3.0, 9.0)));
+        // The fill of an open triangle ends at the line between its ends.
+        let open = craft_geom::SubPath::polyline(&[(0.0, 0.0).into(), (10.0, 0.0).into(), (10.0, 10.0).into()], false);
+        assert!(outline_enters(&open, Rect::new(4.0, 4.0, 6.0, 6.0)));
+        assert!(!outline_enters(&open, Rect::new(6.0, 2.0, 8.0, 4.0)));
+    }
+
     /// Visible painted contours of glyph size can count for nearby text. Each contour counts once,
     /// and text with fewer contours to spare claims its outlines first.
     #[test]
     fn outlines_of_type_are_found_lines_away_and_counted_once() {
-        // Ten letters of 8 points with their baseline at `y`.
-        let words = |y: f64| {
-            let style = vectorcraft_doc::CharStyle { size: 8.0, ..Default::default() };
-            let text = TextObject::point(craft_geom::Point::new(10.0, y), "Ten letters", style);
-            vec![Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(text))))]
-        };
-        // Five contours of `side` points per baseline, changed by `change`.
-        let outlines_at = |side: f64, baselines: &[f64], change: &dyn Fn(&mut Node)| {
-            let mut doc = Document::new(200.0, 200.0);
-            let layer = doc.layers[0].id;
-            for (y, i) in baselines.iter().copied().flat_map(|y| (0..5).map(move |i| (y, i))) {
-                let (id, x) = (doc.alloc_id(), 10.0 + 5.0 * f64::from(i));
-                let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
-                let mut n = Node::path(id, craft_geom::shapes::rectangle(Rect::new(x, y - side, x + side, y)), look);
-                change(&mut n);
-                doc.insert(Some(layer), usize::MAX, n).unwrap();
-            }
-            doc
-        };
         let outlines = |side: f64, change: &dyn Fn(&mut Node)| outlines_at(side, &[100.0], change);
         let empty = Document::new(200.0, 200.0);
         let frame = Frame::alone(&empty, empty.artboards[0].rect);

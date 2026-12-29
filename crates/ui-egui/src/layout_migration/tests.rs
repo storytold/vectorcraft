@@ -1,4 +1,5 @@
 use super::*;
+use crate::VectorcraftApp;
 use serde_json::json;
 
 include!("../tests/support/layout_migration/tests.rs");
@@ -215,6 +216,47 @@ fn unreadable_docking_data_is_dropped_and_reported() {
     assert!(UiState::read_preferences(b"[1, 2]").is_none());
 }
 
+/// Preferences and a workspace that hold panels and settings this version does not have load as if they were not there,
+/// and nothing is reported.
+#[test]
+fn removed_panels_and_settings_are_left_out_without_a_report() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), crate::Services::default());
+    let removed = [("glyphs", "generateImage"), ("navigator", "artcraftLibrary")];
+    for (panel, _) in removed {
+        app.run("window.panel", json!({ "panel": panel })).unwrap();
+        assert!(panel_docking::layout_of(&app.ui).contains(&panel.to_string()), "{panel}");
+    }
+    crate::workspaces::save_as(&mut app.ui, "Studio").unwrap();
+    let mut saved = serde_json::to_value(&app.ui).unwrap();
+    for key in ["dock", "workspaces"] {
+        let mut text = saved[key].to_string();
+        for (panel, id) in removed {
+            text = text.replace(&format!("\"{panel}\""), &format!("\"{id}\""));
+            assert!(text.contains(id), "{key}: {id}");
+        }
+        saved[key] = serde_json::from_str(&text).unwrap();
+    }
+    saved["artcraft"] = json!({"on": false, "known": "0123456789abcdef"});
+    saved["image_trace_enlarge"] = json!(false);
+
+    let read = read(&saved);
+    assert!(read.intact && !read.converted && read.unread.is_empty(), "{:?}", read.unread);
+    app.ui = read.ui.sanitized();
+    for workspace in [None, Some("Essentials"), Some("Studio")] {
+        if let Some(name) = workspace {
+            crate::workspaces::switch(&mut app, name).unwrap();
+        }
+        let layout = panel_docking::layout_of(&app.ui);
+        assert!(app.ui.dock_workspace.validate().is_ok() && layout.contains(&CANVAS.to_string()), "{workspace:?}");
+        for (_, id) in removed {
+            assert!(!layout.contains(&id.to_string()), "{workspace:?}: {id}");
+        }
+    }
+    assert_eq!((app.ui.status.as_str(), &app.ui.status_notes), ("", &None));
+    let again = serde_json::to_value(&app.ui).unwrap();
+    assert!(again.get("artcraft").is_none() && again.get("image_trace_enlarge").is_none());
+}
+
 /// A value of an unknown kind or the wrong type gets its default and is reported by its key; every
 /// other value, beside it in the same object too, is read.
 #[test]
@@ -242,6 +284,33 @@ fn an_unreadable_value_resets_only_itself() {
     unread.sort_unstable();
     let expected = ["flattener_preview.highlight", "recent_files", "recent_keys", "strips_hidden_with", "toolbar_compact", "window"];
     assert_eq!(unread, expected, "by the settings' names, without the user's");
+}
+
+/// A reset docking value changes the layout, so the file is kept as it was, and the values beside it are read.
+#[test]
+fn an_unreadable_docking_value_keeps_the_file() {
+    let read = read(&json!({"dock_width": 400.0, "dock_collapsed": "invalid", "toolbar_compact": "invalid"}));
+    assert!(!read.intact);
+    let mut unread = read.unread;
+    unread.sort_unstable();
+    assert_eq!(unread, ["dock_collapsed", "toolbar_compact"]);
+    assert_eq!(dock(&read.ui.dock_workspace, DockEdge::End)[0].width, Some(400.0));
+}
+
+/// Workspace lists of another type are reported and keep the file; a current workspace of another type is reported.
+#[test]
+fn workspace_data_of_another_type_is_reported() {
+    for (saved, intact, reported) in [
+        (json!({"custom_workspaces": {}}), false, vec!["custom_workspaces"]),
+        (json!({"workspace_changes": "x", "custom_workspaces": 1}), false, vec!["custom_workspaces", "workspace_changes"]),
+        (json!({"workspace": 5, "custom_workspaces": []}), true, vec!["workspace"]),
+        (json!({"workspace": null, "custom_workspaces": null, "workspace_changes": null}), true, vec![]),
+    ] {
+        let read = read(&saved);
+        assert_eq!(read.intact, intact, "{saved}");
+        assert_eq!(read.unread, reported, "{saved}");
+        assert_eq!(crate::workspaces::current_name(&read.ui), "Essentials", "{saved}");
+    }
 }
 
 /// An object without a value it needs, and with no default for it, is reset whole.

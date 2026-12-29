@@ -242,8 +242,8 @@ pub(crate) use types::default_black;
 pub(crate) use types::{APPEARANCE_LEFT_OUT, INSTANCE_CHANGES_LEFT_OUT, TYPE_STYLE_UNREAD};
 pub use types::{BLEND_BUDGET, MAX_NODES, MAX_PATTERNS};
 use types::{
-    BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, LayerMark, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope, Place,
-    PlacedTail, Raster, SymbolHead, UnreadMarks,
+    BlendArt, BrushArtColors, FLIP, Frame, GState, Kind, LayerMark, LockOrigins, MAX_PLACED_DOCUMENT, ObjectState, PatternHead, PendingEnvelope,
+    Place, PlacedTail, Raster, SymbolHead, UnreadMarks,
 };
 #[cfg(test)]
 pub use types::{GRAPH_PATTERN_UNREAD, GRAPH_PLAIN, GRAPH_UNENDED, NON_NATIVE_ART, NON_NATIVE_ART_UNREAD, VERSIONED_UNENDED};
@@ -1179,6 +1179,10 @@ struct Reader<'a> {
     /// hidden beside the envelope's drawn art, and the art of text that was never updated, which is
     /// read with a state of its own ([`ops::show_look_members`]).
     own_states: HashMap<NodeId, bool>,
+    /// Which lock directive each locked object inherited. A drawn look can carry one lock on many
+    /// objects even though only the outer replacement group should keep it.
+    lock_origins: LockOrigins,
+    lock_serial: u64,
     /// The objects the reader makes where the file has none ([`Reader::joined`]) that hold nothing
     /// shown: that they show says nothing of the `Xw` state around them.
     joined_hidden: HashSet<NodeId>,
@@ -1672,14 +1676,15 @@ impl<'a> Reader<'a> {
         if r.names.cmyk
             && let Some(mut header) = header
         {
-            let of_type: Vec<_> =
-                r.type_colors().into_iter().filter_map(|(_, (_, named))| named.as_ref()).map(|n| (n.name.clone(), n.color)).collect();
-            r.names.add_inks(of_type.into_iter());
+            let of_type: Vec<_> = r.type_colors().into_iter().filter_map(|(_, (_, named))| named.clone()).collect();
+            r.names.type_before_mesh(&of_type);
+            r.names.add_inks(of_type.iter().map(|n| (n.name.clone(), n.color)));
             header.extend_custom_colors(program_colors.iter().cloned());
             // An RGB one keeps its place, as its swatch does: [`obj::Names::ink`] gives only CMYK colors.
             r.names.add_inks(header.custom_colors.into_iter().map(|n| (n.name, n.color)));
-            let inks: Vec<_> = r.style_colors().map(|n| (n.name.clone(), n.color)).collect();
-            r.names.add_inks(inks.into_iter());
+            let styles: Vec<_> = r.style_colors().cloned().collect();
+            r.names.add_inks(styles.iter().map(|n| (n.name.clone(), n.color)));
+            r.names.add_sources(of_type.into_iter().chain(styles).filter_map(|n| Some((n.name, n.color, n.rgb?))));
         }
         r
     }
@@ -1802,6 +1807,8 @@ impl<'a> Reader<'a> {
             blend_art: BlendArt::default(),
             envelope_art: None,
             own_states: HashMap::new(),
+            lock_origins: LockOrigins::default(),
+            lock_serial: 0,
             joined_hidden: HashSet::new(),
             envelope_blocks: Vec::new(),
             envelopes: Vec::new(),

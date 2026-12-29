@@ -343,7 +343,7 @@ fn load_actions_refuses_a_file_that_is_not_an_action_set() {
         (json!(long.to_string()), "an action in the action set file has more than 10,000 steps"),
         (json!(" ".repeat(files::MAX_SET_FILE + 1)), "the action set file is larger than 8 MiB"),
         (
-            json!("{\"format\": \"vcactions\", \"version\": 13, \"name\": \"S\", \"actions\": []}"),
+            json!("{\"format\": \"vcactions\", \"version\": 14, \"name\": \"S\", \"actions\": []}"),
             "the action set file needs a later version of VectorCraft",
         ),
     ] {
@@ -677,6 +677,23 @@ fn a_saved_repeater_make_with_data_requires_version_10() {
     }
 }
 
+/// A saved Repeater make with a Create Mode requires version 13, excluded and in a recorded batch too, and loads back.
+/// A null one does not.
+#[test]
+fn a_saved_repeater_create_mode_requires_version_13() {
+    let make = "object.repeater.make";
+    let params = json!({"createMode": "all", "resizeChangesCount": false});
+    let nested = json!({"commands": [{"command": make, "params": params}]});
+    for (command, params) in [(make, params), ("command.batch", nested)] {
+        let mut a = action("A", &[(command, params)]);
+        a.disabled.insert(0);
+        assert_eq!(saved_version(std::slice::from_ref(&a)), json!(13), "{command}");
+        let (_, loaded) = files::read_set(&files::write_set("Repeat", std::slice::from_ref(&a)), "Test").unwrap();
+        assert_eq!(loaded[0].steps, a.steps, "{command}");
+    }
+    assert_eq!(saved_version(&[action("A", &[(make, json!({"createMode": null}))])]), json!(1));
+}
+
 /// The version of the file that Save Actions… writes for a set with `actions`.
 fn saved_version(actions: &[Action]) -> Value {
     serde_json::from_str::<Value>(&files::write_set("Repeat", actions)).unwrap()["version"].clone()
@@ -891,7 +908,7 @@ fn a_saved_stop_survives_and_older_files_still_load() {
             json!({"format": "vcactions", "version": version, "name": "Old", "actions": [{"name": "A", "steps": [{"command": "object.move"}]}]});
         assert_eq!(files::read_set(&old.to_string(), "Test").unwrap().1[0].steps.len(), 1, "version {version}");
     }
-    let later = json!({"format": "vcactions", "version": 13, "name": "New", "actions": []});
+    let later = json!({"format": "vcactions", "version": 14, "name": "New", "actions": []});
     assert_eq!(files::read_set(&later.to_string(), "Test").unwrap_err(), "the action set file needs a later version of VectorCraft");
     for params in [json!({"message": 5}), json!({"allowContinue": "yes"}), json!(42)] {
         let stop = json!({"command": "action.stop", "params": params});

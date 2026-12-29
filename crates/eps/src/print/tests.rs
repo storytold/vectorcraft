@@ -1452,6 +1452,41 @@ fn overprinted(ps: &str) -> &str {
     ps.split_once("true op\n").and_then(|(_, rest)| rest.split_once("false op\n")).unwrap().0
 }
 
+#[test]
+fn brush_art_inherits_overprint_in_eps_and_composite_postscript() {
+    let mut d = doc();
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    for (y, overprint) in [(40.0, false), (85.0, true)] {
+        let line = shapes::line(Point::new(10.0, y), Point::new(130.0, y));
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), 1.0);
+        let stroke = look.stroke_mut().unwrap();
+        stroke.brush = Some("3 pt. Round".into());
+        stroke.overprint = overprint;
+        let n = Node::path(d.alloc_id(), line, look);
+        d.insert(d.default_layer(), usize::MAX, n).unwrap();
+    }
+    let opts = EpsOptions { region: d.artboards[0].rect, ..Default::default() };
+    let eps = crate::export(&d, &opts, None, None).unwrap();
+    let composite = print(&[page(&d, None)], &[0], &PrintJob::default()).unwrap();
+    for out in [eps, composite] {
+        let ps = text(&out);
+        let marked = overprinted(&ps);
+        let row = *fill_heights(marked).first().expect("the brush fill of the marked stroke overprints");
+        // The strokes are 45 pt apart, and the corners of the red rectangle 25 and 65 pt from the marked one.
+        let plain = |y: &f64| ((y - row).abs() - 45.0).abs() < 5.0;
+        let marked_plain = fill_heights(marked).iter().filter(|y| plain(y)).count();
+        let others = fill_heights(&ps.replacen(marked, "", 1)).iter().filter(|y| plain(y)).count();
+        assert_eq!((marked_plain, others > 0), (0, true), "the brush fill of the other stroke is outside the marks: {ps}");
+    }
+}
+
+/// Where each path that `ps` fills last starts, up the page.
+fn fill_heights(ps: &str) -> Vec<f64> {
+    let filled = ps.rsplit_once("\nf\n").map_or("", |(filled, _)| filled);
+    let start = |path: &str| path.lines().rev().find_map(|l| l.strip_suffix(" m")?.split_whitespace().last()?.parse().ok());
+    filled.split("\nf\n").filter_map(start).collect()
+}
+
 /// Fill `fill` set to overprint, over a page of 100% cyan.
 fn over_cyan(fill: Paint) -> Document {
     let mut art = overprinting(fill, Paint::None);

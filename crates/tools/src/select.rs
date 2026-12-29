@@ -685,7 +685,7 @@ impl MoveSnap {
         let point = cx.snap_to_point && !cx.smart_guides && !cx.grid_overrides_snap_targets();
         let targets = targets.as_ref().filter(|_| smart).map(|t| t.of(cx));
         let points = points.as_ref().filter(|_| point).map(|t| t.of(cx));
-        let rulers = self.rulers.as_ref().filter(|_| smart && cx.snap_to_point && cx.guides);
+        let rulers = self.rulers.as_ref().filter(|_| smart && cx.snap_to_point && cx.guides_visible);
         if let Some(ov) = targets.and_then(|t| t.snap_back(self.bounds, d, cx.snap_tol())) {
             return (Vec2::ZERO, ov);
         }
@@ -757,7 +757,7 @@ impl MoveSnap {
         let point = cx.snap_to_point && !cx.smart_guides && !cx.grid_overrides_snap_targets();
         let targets = targets.as_ref().filter(|_| smart).map(|t| t.of(cx));
         let points = points.as_ref().filter(|_| point).map(|t| t.of(cx));
-        let rulers = self.rulers.as_ref().filter(|_| smart && cx.snap_to_point && cx.guides);
+        let rulers = self.rulers.as_ref().filter(|_| smart && cx.snap_to_point && cx.guides_visible);
         if let Some(ov) = targets.and_then(|t| t.snap_back(self.bounds, d, cx.snap_tol())) {
             return (Vec2::ZERO, ov);
         }
@@ -3173,7 +3173,8 @@ impl SelectionTool {
     }
 
     /// Moves what the press `ev` took on `shown` to the art as it is `now`: a box drag works on the box there is now, and
-    /// a move of selected art, which can lie elsewhere now, snaps by the pointer. `out`: what the press asked for.
+    /// a move of selected art, which can lie elsewhere now, snaps by the pointer. The side widget and the blend widgets
+    /// read their shape or blend again as their drag begins, whichever tool drags them. `out`: what the press asked for.
     fn settle_press(&mut self, shown: &ToolContext, now: &ToolContext, ev: &PointerEvent, out: &[Action]) {
         self.guide.on_moved(now);
         let path_widget = match &self.state {

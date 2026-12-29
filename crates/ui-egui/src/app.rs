@@ -322,7 +322,6 @@ impl VectorcraftApp {
             plugin_runs: Default::default(),
             placing: Default::default(),
             trace_runs: Default::default(),
-            ai_enlarge: Default::default(),
             concept_runs: Default::default(),
             retype_runs: Default::default(),
             document_fonts: Default::default(),
@@ -330,10 +329,6 @@ impl VectorcraftApp {
             retype_scan: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             language_packs: Default::default(),
-            #[cfg(not(target_arch = "wasm32"))]
-            artcraft_account: Default::default(),
-            #[cfg(not(target_arch = "wasm32"))]
-            artcraft_generate: Default::default(),
             #[cfg(not(target_arch = "wasm32"))]
             font_downloads: Default::default(),
             font_library: Default::default(),
@@ -671,13 +666,9 @@ impl VectorcraftApp {
         // The output collects every pass of the last frame, so each fired command runs once here
         // whatever number of passes fired it.
         if let Some(ctx) = self.ui_ctx.clone() {
-            #[cfg(not(target_arch = "wasm32"))]
-            crate::artcraft_account::relays(self, true);
             for fired in &out.fired {
                 shortcuts::run_fired(self, &ctx, fired);
             }
-            #[cfg(not(target_arch = "wasm32"))]
-            crate::artcraft_account::relays(self, false);
             for fired in &out.dimmed {
                 shortcuts::run_dimmed(self, &ctx, fired);
             }
@@ -710,11 +701,11 @@ impl VectorcraftApp {
     }
 
     /// What the window's close button (or the system quitting the app) does, from `embed::logic`:
-    /// it waits for a running script to be asked and for a file dialog's sheet, and asks about a picture
-    /// being made with ArtCraft. While files are being written in the background the window stays, and
-    /// Quit goes on in a later frame ([`unsaved::pump_waiting`]). It then applies a Shape Builder merge
-    /// being computed and asks about unsaved documents. With nothing to ask, the window closes and no
-    /// recovery copies are left behind. After Quit Without Waiting it closes at once and the copies stay.
+    /// it waits for a running script to be asked and for a file dialog's sheet. While files are being
+    /// written in the background the window stays, and Quit goes on in a later frame
+    /// ([`unsaved::pump_waiting`]). It then applies a Shape Builder merge being computed and asks
+    /// about unsaved documents. With nothing to ask, the window closes and no recovery copies are
+    /// left behind. After Quit Without Waiting it closes at once and the copies stay.
     pub fn close_decision(&mut self) -> CloseDecision {
         if self.close_waits.quit_now() {
             return CloseDecision::Close;
@@ -729,13 +720,6 @@ impl VectorcraftApp {
         if self.file_sheet_open() {
             self.status(file_asks::busy());
             return CloseDecision::Hold;
-        }
-        #[cfg(not(target_arch = "wasm32"))]
-        {
-            let by = crate::closed_docs::By::now(self);
-            if crate::artcraft_generate::asks_to_quit(self, by) {
-                return CloseDecision::Hold;
-            }
         }
         if unsaved::quit_waits(self) {
             return CloseDecision::Hold;
@@ -825,7 +809,7 @@ impl VectorcraftApp {
         // them, even if the worker below finishes them during this same tick.
         ctx.data_mut(|d| d.insert_temp(egui::Id::unique("clipboard.pending-at-tick"), self.clipboard_publishing.is_pending()));
         screen_color::tick(self, ctx);
-        crate::ai_enlarge::tick(self);
+        crate::color_fields::begin_frame(self, ctx);
         let script_was_running = self.session.script_running();
         // Once a frame: work that finishes during a frame's first pass is applied in the next frame, not in a second
         // pass of this one.
@@ -940,9 +924,6 @@ impl VectorcraftApp {
         crate::language_packs::tick(self, ctx);
         #[cfg(not(target_arch = "wasm32"))]
         crate::panels::fonts::tick(self);
-        crate::artcraft_account::tick(self, ctx);
-        #[cfg(not(target_arch = "wasm32"))]
-        crate::artcraft_generate::tick(self, ctx);
         if self.session.plugins_loading() {
             if self.session.poll_plugin_loads() {
                 ctx.request_repaint_after(std::time::Duration::from_millis(50));
@@ -1339,6 +1320,8 @@ pub(crate) fn root_env_for(prefs: &vectorcraft_engine::Prefs, native_ppp: f32, p
     root.values.set(DrawingCursorLook::Monochrome);
     // At the framework's compact size: about as tall as the system's arrow, with whole-pixel lines at every display scale.
     root.values.set(ToolCursorSize::Compact);
+    // The hand of the Hand tool, of Space and of a middle-button drag is the app's own drawing.
+    root.values.set(crate::cursors::hand_pointers());
     // A brush tip too large for a cursor image, or partly under a panel, keeps its center mark in the ring's own frame.
     root.values.set(BrushTipMarks::WithRing);
     root.sizes = theme::app_sizes_for(prefs.compact_tabs);

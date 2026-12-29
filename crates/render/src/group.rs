@@ -364,7 +364,7 @@ impl Renderer {
         let sub = frame_over(f, r);
         let backdrop = (!isolated).then(|| self.flatten(ctx, r));
         self.twice_drawn += u32::from(twice);
-        let made = self.made_drawn;
+        let made = self.made_art();
         let content = self.offscreen(r, &sub, backdrop.clone(), draw);
         let at = (r.x as f64, r.y as f64);
         let push = |ctx: &mut RenderContext, mode: BlendMode| {
@@ -620,8 +620,11 @@ impl Renderer {
         // A piece of a mesh-warped image knocks out its whole triangle, where its neighbors
         // overlap it, at full coverage whatever the image's own alpha there. One whose opacity and
         // mask define its knockout shape is erased as it is painted.
+        // The pass that adds a piece counts it as made art, or as left out; one left out erases nothing.
         if shape && let Some(outline) = c.knocked_out_outline() {
-            if let Some(region) = self.clip_of(f.doc, outline) {
+            if !self.leaves_out_made(f, c)
+                && let Some(region) = self.clip_of(f.doc, outline)
+            {
                 ctx.set_transform(f.view);
                 ctx.set_paint(f.ink.fixed([255, 255, 255, 255]));
                 ctx.set_fill_rule(fill_rule(region.1));
@@ -656,7 +659,7 @@ impl Renderer {
         let sub = Frame { mt: false, exact_pans: true, view, visible, ..*f };
         let whole = (r.x, r.y, r.w, r.h) == (0, 0, backdrop.width(), backdrop.height());
         let below = if whole { backdrop.clone() } else { Arc::new(cropped(backdrop, r)) };
-        let made = self.made_drawn;
+        let made = self.made_art();
         let over = self.offscreen(r, &sub, Some(below.clone()), &mut |s, cx, fr| s.draw_arc(cx, fr, c));
         let shape = self.drawing_again(made, |s| s.offscreen(r, &sub, None, &mut |s, cx, fr| s.knockout_pass(cx, fr, c, Compose::SrcOver)));
         ctx.set_transform(Affine::IDENTITY);

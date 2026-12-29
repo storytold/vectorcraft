@@ -1182,6 +1182,38 @@ pub fn wait_until(app: &mut VectorcraftApp, ready: impl Fn(&VectorcraftApp) -> b
     }
 }
 
+/// Sends the job's result. Dropping the reply releases the sender and then wakes the interface if there is a UI context.
+/// This also wakes the interface when the job panics or is dropped before sending a result.
+pub(crate) struct JobReply<T> {
+    sender: Option<Sender<T>>,
+    ctx: Option<egui::Context>,
+}
+
+impl<T> JobReply<T> {
+    /// Creates a reply with an optional UI context to wake.
+    pub fn new(sender: Sender<T>, ctx: Option<egui::Context>) -> Self {
+        JobReply { sender: Some(sender), ctx }
+    }
+
+    /// Sends the result and wakes the interface if there is a UI context. It ignores a dropped receiver.
+    pub fn send(self, result: T) {
+        if let Some(sender) = &self.sender {
+            // The receiver is gone when nothing waits for the result anymore.
+            let _ = sender.send(result);
+        }
+    }
+}
+
+impl<T> Drop for JobReply<T> {
+    fn drop(&mut self) {
+        // Drop the sender before requesting a frame so it can see a missing result.
+        drop(self.sender.take());
+        if let Some(ctx) = &self.ctx {
+            ctx.request_repaint();
+        }
+    }
+}
+
 fn finish(app: &mut VectorcraftApp, (id, r): Done) {
     let Some(i) = app.background.jobs.iter().position(|j| j.id == id) else { return };
     let job = app.background.jobs.remove(i);
@@ -1256,11 +1288,6 @@ fn apply(app: &mut VectorcraftApp, job: Job, r: Result<Value, String>) {
     } else {
         return;
     };
-    add_note(app, note);
-}
-
-/// Insert `note` after the current status message and update the indexes of existing notes.
-pub(crate) fn add_note(app: &mut VectorcraftApp, note: String) {
     let status = app.ui.status.clone();
     let mut notes = app
         .ui

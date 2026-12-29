@@ -64,4 +64,4 @@ pub(crate) use transform::{
     transform_character_tiles, transform_node, transform_node_in_frame, transform_patterns, transform_with_snap_warning, transforms_objects,
     with_pattern_tiles,
 };
-pub use transform::{reflect_axis, scale_factors, shear_tangent};
+pub use transform::{nudge_distance, reflect_axis, scale_factors, shear_matrix, shear_tangent};

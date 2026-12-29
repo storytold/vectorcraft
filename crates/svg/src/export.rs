@@ -26,6 +26,8 @@ use craft_svg::write::SvgWriter;
 
 use crate::css::{self, Props, blend_css, css_string};
 
+mod drawn;
+mod glow;
 mod images;
 mod nodes;
 mod output;
@@ -35,12 +37,12 @@ mod variables;
 
 pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
-use nodes::{BlendSearch, BlendsInside, Links, MaskLog, PaintReach, SharedMasks, ShownArt, SymbolDef, SymbolKey};
+use nodes::{BlendSearch, BlendsInside, DrawnRuns, Links, MaskLog, PaintReach, SharedMasks, ShownArt, SymbolDef, SymbolKey};
 pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
 pub use paint::SHARED_IMAGE_SIZE;
-pub(crate) use paint::{one_place, smooth_offset_decimals};
+pub(crate) use paint::{one_place, shown_gradient, smooth_offset_decimals};
 use text::{CarriedFace, FaceKey, FontPlace, FontUse};
 
 /// The space in which a stroke's weight and turns are measured.
@@ -263,7 +265,7 @@ fn write(
         changed_paths: Default::default(),
         symbol_blends: Default::default(),
         blend_search: Default::default(),
-        inline_runs: Default::default(),
+        type_runs: Default::default(),
         anonymous: false,
         suppress_identity: false,
         links: Links::default(),
@@ -566,7 +568,7 @@ struct WrittenPattern {
     fine_for: f64,
     /// The sizes its images were sampled for.
     sampled: SampledFor,
-    /// This records the tile's mask context if any images depend on it.
+    /// This records the tile's mask context if any gradients depend on it.
     in_mask: Option<bool>,
 }
 
@@ -701,6 +703,9 @@ struct ArtPlace {
     /// Outside tiles it is the identity, except in a symbol's definition, where it corrects the
     /// rounded page size to the rounded canvas size.
     drawn: Affine,
+    /// [`Self::drawn`] for the actual size on the page ([`Self::shown`]) instead of the rounded one: the
+    /// two together map the space to the canvas before any rounding for image sampling.
+    shown_drawn: Affine,
 }
 
 /// How the canvas and the page draw the art being written, which images of gradients are sampled for.
@@ -713,7 +718,8 @@ struct CanvasSpace {
     in_mask: bool,
     /// Counts the images that depend on the size they are drawn at.
     images: SizedImages,
-    /// Counts images of all-Lab freeform gradients in CMYK documents and uses of definitions that contain them.
+    /// Counts images of all-Lab freeform gradients in CMYK documents, gradients that mix spot inks there
+    /// ([`Writer::note_mask_mix`]), and uses of definitions that contain either.
     mask_images: usize,
 }
 
@@ -802,8 +808,8 @@ struct Writer<'a> {
     symbol_blends: std::cell::RefCell<HashMap<ShownArt, BlendsInside>>,
     /// The search of symbol, file and brush art under way ([`Writer::search_symbol_art`]).
     blend_search: std::cell::RefCell<Option<BlendSearch>>,
-    /// What [`Writer::drawn_inline_runs`] found in the type of each object it laid out, with that type.
-    inline_runs: std::cell::RefCell<HashMap<vectorcraft_doc::NodeId, (vectorcraft_doc::TextObject, Vec<usize>)>>,
+    /// What [`Writer::drawn_runs`] found in the type of each object it laid out, with that type.
+    type_runs: std::cell::RefCell<HashMap<vectorcraft_doc::NodeId, (vectorcraft_doc::TextObject, DrawnRuns)>>,
     /// Writing a copy of an object (a knockout mask): no object ids, so they stay unique.
     anonymous: bool,
     /// Suppress duplicate object identity while retaining character links.

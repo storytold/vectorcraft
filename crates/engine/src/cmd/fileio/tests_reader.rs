@@ -879,12 +879,25 @@ fn noisy_bmp(side: u32) -> Vec<u8> {
     for n in [54 + pixels, 0, 54, 40, side, side, 1 | (24 << 16), 0, pixels, 0, 0, 0, 0] {
         bmp.extend(n.to_le_bytes());
     }
+    bmp.extend(noise(pixels));
+    bmp
+}
+
+/// A lossless JPEG XL codestream of `side` by `side` pixels that do not compress.
+fn noisy_jxl(side: u32) -> Vec<u8> {
+    use craft_jxl::{EncodeOptions, ImageRef, Layout, Metadata, Samples};
+    let pixels: Vec<u8> = noise(side * side * 3).collect();
+    let image = ImageRef { width: side, height: side, layout: Layout::Rgb, samples: Samples::U8(&pixels) };
+    craft_jxl::encode(&image, EncodeOptions { lossless: true, ..EncodeOptions::default() }, &Metadata::default()).unwrap()
+}
+
+/// `len` bytes that do not compress, the same ones each time.
+fn noise(len: u32) -> impl Iterator<Item = u8> {
     let mut x = 1u32;
-    bmp.extend((0..pixels).map(|_| {
+    (0..len).map(move |_| {
         x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         (x >> 24) as u8
-    }));
-    bmp
+    })
 }
 
 /// FreeHand 8 stores its records raw and later versions compress them.
@@ -940,6 +953,32 @@ fn only_an_error_of_the_file_lets_it_be_another_format() {
     assert!(blames(EngineError::Other("the FreeHand file is cut off in a record".into())));
     assert!(!blames(SourceError::Memory.into()));
     assert!(!blames(EngineError::Cancelled));
+}
+
+/// A PICT with a painted inversion warns only when placed in a CMYK document.
+#[test]
+fn placing_a_pict_warns_about_transfer_colors_only_in_cmyk() {
+    let words = |v: &[i16]| v.iter().flat_map(|w| w.to_be_bytes()).collect::<Vec<u8>>();
+    for color_mode in ["rgb", "cmyk"] {
+        for invert in [false, true] {
+            let mut picture = vec![0xA5; 512];
+            picture.extend(words(&[0, 0, 0, 50, 50, 0x11, 0x02FF, 0x0C00, -1, 0]));
+            picture.extend([0; 20]);
+            picture.extend(words(&[0x1A, -1, 0, 0, 0x31, 0, 0, 20, 20]));
+            if invert {
+                picture.extend(words(&[0x33, 10, 10, 30, 30]));
+            }
+            picture.extend(words(&[0xFF]));
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"colorMode": color_mode})).unwrap();
+            let art = s.execute("file.place", &json!({"name": "transfer.pict", "dataBase64": vectorcraft_format::base64_encode(&picture)})).unwrap();
+            assert_eq!(art["format"], "pict");
+            assert_eq!(
+                art["warnings"].as_array().unwrap().iter().any(|w| w == "PICT transfer modes can change colors in a CMYK document"),
+                invert && color_mode == "cmyk"
+            );
+        }
+    }
 }
 
 /// A file on disk that looks like a FreeHand drawing and can't be read as one opens as the picture it is.
@@ -1422,10 +1461,11 @@ fn an_image_file_that_changes_after_its_pixels_are_read_opens_no_document() {
 fn an_image_that_changes_during_its_partial_read_opens_no_document() {
     let dir = TempDir::new("reader-changed-image");
     let path = dir.join("art.jxl");
-    // Exif is read before decoding. The free box is skipped.
-    let mut exif = jxl_exif();
-    exif.resize(2 << 20, 0);
-    let file = [JXL_HEADER, &boxed(b"jxlc", &jxl_codestream()), &boxed(b"Exif", &exif), &boxed(b"free", &vec![0; 2 * HEAD])].concat();
+    // Of the Exif box only the resolution is read, and the free box is skipped, so the pixels are more
+    // than the 1 MiB after which a read reports its progress. They do not compress.
+    let codestream = noisy_jxl(700);
+    assert!(codestream.len() > (1 << 20) + HEAD, "{} bytes", codestream.len());
+    let file = [JXL_HEADER, &boxed(b"jxlc", &codestream), &boxed(b"Exif", &jxl_exif()), &boxed(b"free", &vec![0; 2 * HEAD])].concat();
     std::fs::write(&path, &file).unwrap();
     let changed = std::rc::Rc::new(std::cell::Cell::new(false));
     let seen = changed.clone();
@@ -1571,6 +1611,39 @@ fn a_large_drawing_is_placed_from_disk_as_from_memory() {
     let kept = job();
     std::fs::write(&path, &small).unwrap();
     assert_eq!(kept.read().err().map(|e| e.to_string()), Some(SourceError::Changed.to_string()));
+}
+
+/// A large drawing that is gone when the changed artboard has it laid out again comes in as it was first read,
+/// as a small one does.
+#[test]
+fn a_large_drawing_that_is_gone_is_laid_out_again_as_it_was_read() {
+    let mut large = super::tests_dxfimport::plan();
+    large.resize(MAX_HELD_DRAWING as usize + 1, b'\n');
+    let dir = TempDir::new("reader-large-drawing-gone");
+    let path = dir.join("plan.dxf");
+    let params = json!({"path": path.to_string_lossy(), "dxf": {"fit": true}});
+    let placed = |gone: bool, given: bool| {
+        std::fs::write(&path, &large).unwrap();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let job = s.prepare_place(&params).unwrap();
+        // The import options give the file they read, and any other place opens it by its path.
+        let job = if given { job.with_file(std::sync::Arc::new(OpenFile::open(&path).unwrap())) } else { job };
+        let read = job.read().unwrap();
+        s.execute("artboard.setProps", &json!({"index": 0, "width": 1200, "height": 800})).unwrap();
+        if gone {
+            std::fs::remove_file(&path).unwrap();
+        }
+        let r = s.place_read(read).unwrap();
+        let notes = r["warnings"].as_array().map_or(0, |w| w.iter().filter(|w| *w == crate::cmd::place::KEPT_FILES).count());
+        (notes, serde_json::to_value(&s.doc().unwrap().doc.layers).unwrap())
+    };
+    let (none, there) = placed(false, false);
+    let (one, gone) = placed(true, false);
+    assert_eq!((none, one), (0, 1));
+    assert_eq!(gone, there);
+    // The file that was given is still the one that is open.
+    assert_eq!(placed(true, true), (0, there));
 }
 
 /// A plot and a metafile larger than Place holds stay on disk, and come in as from memory, a plot that is
@@ -1813,18 +1886,26 @@ fn a_large_plot_that_changes_while_it_is_placed_places_nothing() {
     assert_eq!(s.doc().unwrap().doc.node_count(), nodes);
 }
 
-/// A plot on disk that is gone when it has to be read again places nothing.
+/// A plot on disk that is gone when it has to be read again comes in as it was first read, with a note.
 #[test]
-fn a_large_plot_that_is_gone_when_it_is_read_again_is_an_error() {
+fn a_large_plot_that_is_gone_when_it_is_read_again_is_placed_as_it_was_read() {
     let (_dir, path) = plot_file(1 << 20);
-    let mut s = Session::new();
-    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
-    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
-    let nodes = s.doc().unwrap().doc.node_count();
-    let read = s.prepare_place(&json!({"path": path, "replace": true})).unwrap().read().unwrap();
-    std::fs::remove_file(&path).unwrap();
-    assert_eq!(s.place_read(read).unwrap_err().to_string(), SourceError::Changed.to_string());
-    assert_eq!(s.doc().unwrap().doc.node_count(), nodes);
+    let placed = |gone: bool| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let read = s.prepare_place(&json!({"path": path, "replace": true})).unwrap().read().unwrap();
+        if gone {
+            std::fs::remove_file(&path).unwrap();
+        }
+        let r = s.place_read(read).unwrap();
+        let notes = r["warnings"].as_array().map_or(0, |w| w.iter().filter(|w| *w == crate::cmd::place::KEPT_FILES).count());
+        (notes, serde_json::to_value(&s.doc().unwrap().doc.layers).unwrap())
+    };
+    let (none, there) = placed(false);
+    let (one, gone) = placed(true);
+    assert_eq!((none, one), (0, 1));
+    assert_eq!(gone, there);
 }
 
 #[test]

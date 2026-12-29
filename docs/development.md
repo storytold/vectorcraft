@@ -453,7 +453,7 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
 
 ### Adding a cursor
 
-The app decides which cursors exist; whoever draws them works from the list. For a new tool state with a cursor of its own: add the `Cursor` variant (`crates/tools/src/cursor.rs`, with a doc comment), return it from the tool's `cursor()` with a tool test, map it in `cursors::tool_cursor` (`crates/ui-egui/src/cursors.rs`), using an SVG in `assets/cursors/` (with its `ASSETS.md` row and `CURSOR_ICONS` entry) whose point is the hotspot, or `marked(Crosshair, ...)` with the tool's icon or a simpler mark for a tool that aims at an exact spot, and add its `[[cursor]]` entry to `crates/tools/src/cursors.toml` (when it shows, in plain behaviour terms, and its hotspot). A missing entry only warns (`cargo xtask cursors`): the cursor still works.
+The app decides which cursors exist; whoever draws them works from the list. For a new tool state with a cursor of its own: add the `Cursor` variant (`crates/tools/src/cursor.rs`, with a doc comment), return it from the tool's `cursor()` with a tool test, map it in `cursors::tool_cursor` (`crates/ui-egui/src/cursors.rs`), using an SVG in `assets/cursors/` (with its `ASSETS.md` row and `CURSOR_ICONS` entry) whose point is the hotspot (`drawn`: a 48-unit box, one unit per point, the white edge and the black shape as the file has them), or `beside(Crosshair, ...)` with an SVG of the mark alone for a tool that aims at an exact spot, and add its `[[cursor]]` entry to `crates/tools/src/cursors.toml` (when it shows, in plain behaviour terms, and its hotspot). A missing entry only warns (`cargo xtask cursors`): the cursor still works.
 
 ## Vendor names gate
 
@@ -559,7 +559,7 @@ The test runner decides the stack of a test's thread, and the machine decides wh
 - `fitted-bounds`: a test compares the `geometric_bounds()` of art that a projection or a curve fit made (`project_leaves`, `map_smooth_within` and the others in `xtask/src/test_lint/fitted_bounds.rs`) exactly with a `Rect::new` of numbers. The edges round in the last bits, so they can differ between processors. Assert that each edge is within `1e-9` of its number. The rule does not report a comparison with the bounds of other art.
 - `exact-rounding`: a test leaves no room for rounding between two results that are calculated in different ways. It reports an assertion on `a.contains_rect(b)`, or an `assert_eq!` of `a.union(b)` with `a`, when both boxes are measured from art (`geometric_bounds()`, `visual_bounds()`, `cull_bounds(…)` and the others in `xtask/src/test_lint/exact_rounding.rs`), and an `assert_eq!` of a value that the test reads with a `lerp` between two others. Write `a.inflate(1e-9, 1e-9).contains_rect(b)`, or assert that the difference is small. The rule does not report boxes on the screen, a box made of numbers, `!a.contains_rect(b)`, a `lerp` at 0 or 1, or a `lerp` compared with numbers. When the two results are exact, write `// test-lint: allow exact-rounding <reason>` above the assertion.
 - `session-fonts`: a test about composite fonts lays out type of two sessions with `vectorcraft_text::layout(FontDb::global(), …)`. The font database holds the composite fonts of one session at a time, so the type of one session can take its glyphs from the fonts of the other. Hold `FontDb::global().lend_document_composite_fonts(&doc.composite_fonts)` while the type of a document is laid out. The rule does not report a test that lends the fonts of a document anywhere.
-- `font-version`: a test expects two reads of `dock::body_version`, `layout_inputs` or `shared_layout_inputs` to be equal. The app scans the system's fonts in the background, and the end of the scan changes these values, so the test fails when the scan ends between the reads. Hold `vectorcraft_text::test_fonts::steady_fonts(FontDb::global())` from before the app is made. An `assert_ne!` of two reads of `body_version` passes for the same reason and is reported too. The rule does not report a test that holds the fonts or waits for them before the first read, or an `assert_ne!` of the other two values. The lint fails on a hit of it.
+- `font-version`: a test expects two reads of `dock::body_version`, `control_version`, `layout_inputs` or `shared_layout_inputs` to be equal. The app scans the system's fonts in the background, and the end of the scan changes these values, so the test fails when the scan ends between the reads. Hold `vectorcraft_text::test_fonts::steady_fonts(FontDb::global())` from before the app is made. An `assert_ne!` of two reads of `body_version` or `control_version` passes for the same reason and is reported too. The rule does not report a test that holds the fonts or waits for them before the first read, or an `assert_ne!` of the other two values. The lint fails on a hit of it.
 
 ### Moves a test does not see
 
@@ -633,11 +633,12 @@ egui keeps the nodes of an accessibility tree in a hash map and lists them in th
 
 ### Values, messages and frames a test loses
 
-The lint also fails on a hit of these three rules:
+The lint also fails on a hit of these four rules:
 
 - `dropped-parse`: a test collects parsed values with `filter_map(|t| t.parse().ok())` or `flat_map(|t| t.parse())`. A value that the code wrote wrong, such as `12pt`, is then not in the list, and the assertions about the rest pass. Leave out what is no value by what it is, then `unwrap` each parse: `d.split(' ').filter(|t| !t.is_empty()).map(|t| t.parse::<f64>().unwrap())`. The rule also reads `from_str`, `from_str_radix`, a `.parse().ok()?` inside the closure, and a function or closure of the file that is passed by name. It does not report `find_map`, or a parse with a value to use instead (`.ok().unwrap_or(0)`).
 - `message-borrow`: the message of an `assert_eq!` or `assert_ne!` borrows or locks a value that a compared operand still holds, as in `assert_eq!(lefts(&panel.app()), [10.0], "{}", panel.app().ui.status)`. When the values differ, the test panics with `RefCell already mutably borrowed` instead of its message, and with a `Mutex` it hangs. Bind the compared value to a local first, or let a helper take the panel and borrow the app itself. `assert!` drops the values of its condition before it writes the message, so it is not reported.
 - `dropped-frame`: `let _ = ctx.run_ui(…)` or `drop(ctx.run_ui(…))` throws away the output of an egui frame. egui panics when it drops texture changes that nobody applied, so the test fails as soon as the frame draws a new letter or image. End the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`.
+- `idle-frame`: a test draws the app with `tick` or `app_frame` and expects a `repaint_delay` of `Duration::MAX`, so no more frames. The app scans the system's fonts in the background and asks for a frame when the scan ends, so the test fails when that happens during the frame. Call `vectorcraft_text::FontDb::global().wait_for_installed()` before the first frame. The rule follows the functions of the same file. A wait inside an `if` still counts. It does not report a comparison that ends a loop, or a test that calls a function of another file with `settle` or `steady` in its name.
 
 ### Two borrows of one cell
 
@@ -740,12 +741,19 @@ The rule looks for a manifest with `"kind": "tool"`, for `vc_event` in a string,
 
 ### Searches repeated in a loop
 
-Two rules read the code that ships instead of the tests. They report loops whose time grows with the square of what a file holds: a file with twice as many names or characters takes four times as long to open.
+Three rules read the code that ships instead of the tests. They report loops whose time grows with the square of what a file holds: a file with twice as many names, objects or characters takes four times as long.
 
-- `name-scan-in-loop` reports a loop that searches a list by `name`, `key` or `family` and adds to the same list, such as `if !sheet.rows.iter().any(|r| r.name == name) { sheet.rows.push(…) }`. Keep the names in a `HashSet`, or their places in a `HashMap`, and fill it before the loop. The rule does not report a list whose length the loop compares with a constant (`kept.len() >= SavedView::MAX`), a loop over an array or a constant, or a loop that ends when it has added an entry.
+- `name-scan-in-loop` reports a loop that searches a list by `name`, `key` or `family` and adds to the same list, such as `if !sheet.rows.iter().any(|r| r.name == name) { sheet.rows.push(…) }`. Keep the names in a `HashSet`, or their places in a `HashMap`, and fill it before the loop. The rule does not report a list whose length the loop compares with a constant (`kept.len() >= SavedView::MAX`), a search of a fixed number of entries (`rows.iter().take(8)`), a loop over an array or a constant, or a loop that ends when it has added an entry.
+- `repeat-scan-in-loop` reports a loop that searches the list it builds to leave out repeats, such as `if !ids.contains(&id) { ids.push(id); }`, `if !rows.iter().any(|r| r.id == id) { rows.push(…) }` or `if ids.contains(&id) { continue; }`. Keep a `HashSet` next to the list and add an entry when `seen.insert(id)` is true. The rule reads `contains` for a list that grows with `push` or `push_back`, and `any` and `all` also for one that grows with `insert` or `extend`. It does not find a search with `find` or `position`. The rule makes the same exceptions as `name-scan-in-loop`. It also does not report a list whose name ends in `warnings` or `notes`, or a test that compares with `<` or `>`.
 - `paired-search` reports a loop that cuts a text from its start and searches the rest of it twice on each pass, with `find`, `position` or `split_once`, when it compares the two results. In a text with many `;` and a `{` only at its end, `s.find('{')` reads the whole rest for each `;`. Search once for whichever comes first (`s.find(['{', ';'])`, or `find_any` in `crates/svg/src/import/scan.rs`). A second search that goes only up to the first result (`s[..open].find(';')`) is not reported, but it does not help such a text: `s.find('{')` still reads the whole rest on each pass. The rule does not report a text that each pass gets anew, such as a line of `text.lines()`.
 
-Neither rule reads code that only test builds have, and neither follows a search into a function that the loop calls. When something keeps the list or the text short, write `// test-lint: allow <rule> <reason>` with the limit on the line above the search.
+None of these rules reads code that only test builds have, and none follows a search into a function that the loop calls. When something keeps the list or the text short, write `// test-lint: allow <rule> <reason>` with the limit on the line above the search.
+
+### Outlines that a clipping mask cuts
+
+`node_outline` in `crates/tools/src/builder` gives the whole outline of a path, also where a clip group hides it. A tool that finds a click with it takes art that the user cannot see.
+
+- `uncut-outline` reports `node_outline` in the code of `crates/tools/src` and `crates/engine/src/cmd` that ships, unless the function also uses `shape_builder_shapes`, `shown_paths`, `clip_area` or `is_masked`. `shape_builder_shapes` cuts a path to every mask around it. `shown_paths` cuts the paths inside the object it gets to the masks inside that object. Give it the outermost clip group to include all the masks. `clip_area` gives the outline that one clip group clips to. It leaves the group's members uncut. The rule does not follow an import under another name or check which object a helper gets. It does not find a function that reads the path of an object without `node_outline`, and it does not read `builder/clipped.rs`, which holds the helpers. When no mask can be around the path, or the tool changes hidden parts on purpose, write `// test-lint: allow uncut-outline <reason>` on the line above.
 
 ### Shapes a boolean operation refuses
 
@@ -788,6 +796,19 @@ To build for `wasm32-unknown-unknown`, a program must select a `getrandom` sourc
 The rule follows the locals of one function, also into the text of `format!("{now}")`. A parameter of a closure, a loop or a match arm hides a local of its name. A default is allowed for an `Option`, as in `getrandom::u64().map(Some).unwrap_or_default()`, because it gives no other value. The rule does not follow the time into another function or a field, does not read `Instant::now()`, and does not find an error that a `match` or an `if` drops. When the value may repeat, write `// test-lint: allow random-source <reason>` on the line above it.
 
 `shared-method` below reports `RandomState::new()` and `RandomState::default()`.
+
+### Paths written with `/`
+
+`path-slash` reads the code that ships. It reports `replace('\\', "/")` on the text of a path from `to_string_lossy`, `to_str` or `display`, in one expression or through one local. Only Windows writes `\` between the names of a path. On other systems it is a character of a file's name, and the changed text names another file. Replace it only where `cfg!(windows)`, as `with_slashes` in `crates/ui-dialogs/src/io/export.rs` does. The rule does not follow a path that a function gets as text.
+
+### Settings of a file that cannot be used
+
+A document opens without a value that this version cannot read, and a warning says what is missing. `vectorcraft_doc::lost` counts such values, and `vectorcraft_format::load_file` gives the warnings in `depth_notes`.
+
+- `lost-setting` reports a `.ok()` in a function of `crates/doc` whose parameters name a `Deserializer`, unless the function calls `lost::count`. Add a field to `Lost` for a new kind of value.
+- `dropped-notes` reports `vectorcraft_format::load(…)` in the commands of `crates/engine`, which gives the document without the notes. Use `load_file` and give its `depth_notes` on. The rule does not check what becomes of the notes.
+
+When nothing the user can see is lost, or another command warned already, write `// test-lint: allow <rule> <reason>` on the line above.
 
 ### Methods that code has to go through
 

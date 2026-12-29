@@ -24,8 +24,8 @@ use craft::ui::style::TypeRole;
 use serde_json::{Map, Value, json};
 use vectorcraft_engine::cmd::{FlattenOptions, FlattenerPreset, fileio};
 use vectorcraft_eps::{Level, Overprint, Preview};
+use vectorcraft_ui_dialogs::drawing_options::{check_param, choice_param};
 
-use super::dxf_options::{check_param, choice_param};
 use super::export_host::{self, After, Export, Open};
 use super::{flatten, form};
 use crate::{VectorcraftApp, io};

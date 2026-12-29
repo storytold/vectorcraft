@@ -867,6 +867,171 @@ fn action_studio_links_a_command_to_the_stroke_it_ran_on() {
     }
 }
 
+/// A batch links to the stroke when one of its steps runs on it: on the selection as the steps before left it, or by
+/// `ids`. A step that only picks objects runs on none.
+#[test]
+fn action_studio_links_a_batch_by_the_objects_its_steps_run_on() {
+    type Steps = fn(NodeId, NodeId) -> [serde_json::Value; 2];
+    fn moved() -> serde_json::Value {
+        json!({"command": "object.move", "params": {"dx": 40, "dy": 60}})
+    }
+    fn pick(command: &str, id: NodeId) -> serde_json::Value {
+        json!({"command": command, "params": {"ids": [id.0]}})
+    }
+    let cases: [(&str, bool, bool, Steps); _] = [
+        ("the seed moves, then the stroke is selected", false, false, |stroke, _| [moved(), pick("select.set", stroke)]),
+        ("the seed moves, then the stroke is added", false, false, |stroke, _| [moved(), pick("select.add", stroke)]),
+        ("the stroke is selected, then moves", false, true, |stroke, _| [pick("select.set", stroke), moved()]),
+        ("the stroke is added, then both move", false, true, |stroke, _| [pick("select.add", stroke), moved()]),
+        ("the stroke moves, then the seed is selected", true, true, |_, seed| [moved(), pick("select.set", seed)]),
+        ("the seed is selected, then moves", true, false, |_, seed| [pick("select.set", seed), moved()]),
+        ("the seed is added, then both move", true, true, |_, seed| [pick("select.add", seed), moved()]),
+        ("no text is being edited to select, then the stroke moves", true, true, |_, _| {
+            [json!({"command": "select.all", "params": {"editing": true}}), moved()]
+        }),
+        ("nothing is selected, then the stroke moves by its id", true, true, |stroke, _| {
+            [json!({"command": "select.none", "params": {}}), json!({"command": "object.move", "params": {"dx": 40, "dy": 60, "ids": [stroke.0]}})]
+        }),
+        ("the selection is saved, then cleared", true, true, |_, _| {
+            [json!({"command": "select.save", "params": {"name": "Stroke"}}), json!({"command": "select.none", "params": {}})]
+        }),
+        ("a pick of art that is gone is skipped, then the stroke moves", true, true, |_, _| {
+            [json!({"command": "select.set", "params": {"ids": [999_999]}, "restoredSelection": true}), moved()]
+        }),
+    ];
+    for (what, on_stroke, linked, steps) in cases {
+        let (mut s, seed) = seeded(true);
+        s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+        stroke_with(&mut s, "blobBrush", false, 100.0);
+        let stroke = newest(&s);
+        s.execute("select.set", &json!({"ids": [if on_stroke { stroke.0 } else { seed.0 }]})).unwrap();
+        s.execute("command.batch", &json!({"commands": steps(stroke, seed)})).unwrap();
+        let live = &s.doc().unwrap().action_studio;
+        assert_eq!(live.nodes.len(), 2, "{what}");
+        let link = live.find_entry(live.nodes[1].id()).unwrap().ran_on_stroke;
+        assert_eq!(link, linked.then(|| live.nodes[0].id()), "{what}");
+    }
+}
+
+/// A batch that recalls a saved selection and then runs a step on it links to the stroke when that selection holds the
+/// stroke as the step runs.
+#[test]
+fn action_studio_links_a_batch_by_the_saved_selection_it_recalls() {
+    for (saves_stroke, saves_seed_again, linked) in [(true, false, true), (false, false, false), (true, true, false)] {
+        let (mut s, seed) = seeded(true);
+        s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+        stroke_with(&mut s, "blobBrush", false, 100.0);
+        let stroke = newest(&s);
+        s.execute("actionStudio.setRecording", &json!({"paused": true})).unwrap();
+        s.execute("select.set", &json!({"ids": [if saves_stroke { stroke.0 } else { seed.0 }]})).unwrap();
+        s.execute("select.save", &json!({"name": "Kept"})).unwrap();
+        s.execute("select.set", &json!({"ids": [stroke.0]})).unwrap();
+        s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+        let mut steps = if saves_seed_again {
+            vec![json!({"command": "select.set", "params": {"ids": [seed.0]}}), json!({"command": "select.save", "params": {"name": "Kept"}})]
+        } else {
+            vec![json!({"command": "select.none", "params": {}})]
+        };
+        steps.push(json!({"command": "select.recall", "params": {"name": "Kept"}}));
+        steps.push(json!({"command": "object.move", "params": {"dx": 40, "dy": 60}}));
+        s.execute("command.batch", &json!({"commands": steps})).unwrap();
+        let live = &s.doc().unwrap().action_studio;
+        assert_eq!(live.nodes.len(), 2, "{steps:?}");
+        let link = live.find_entry(live.nodes[1].id()).unwrap().ran_on_stroke;
+        assert_eq!(link, linked.then(|| live.nodes[0].id()), "stroke saved: {saves_stroke}, {steps:?}");
+    }
+}
+
+/// After `select.remove` or `select.toggle` in a batch, a step on the selection links to the stroke when the stroke is
+/// still selected, by itself or in its group.
+#[test]
+fn action_studio_links_a_batch_by_what_a_removal_leaves_selected() {
+    #[derive(Clone, Copy)]
+    enum Pick {
+        Stroke,
+        Group,
+        Seed,
+    }
+    use Pick::{Group, Seed, Stroke};
+    let cases: &[(&[Pick], &str, &[Pick], bool)] = &[
+        (&[Stroke, Seed], "select.remove", &[Stroke], false),
+        (&[Stroke, Seed], "select.remove", &[Seed], true),
+        (&[Group, Seed], "select.remove", &[Stroke], false),
+        (&[Stroke, Seed], "select.remove", &[Group], true),
+        (&[Group, Stroke, Seed], "select.remove", &[Group], true),
+        (&[Stroke, Seed], "select.toggle", &[Stroke], false),
+        (&[Stroke, Seed], "select.toggle", &[Stroke, Stroke], true),
+        (&[Stroke, Seed], "select.toggle", &[Seed], true),
+        (&[Group, Seed], "select.toggle", &[Group], false),
+        (&[Seed], "select.toggle", &[Stroke], true),
+    ];
+    for &(picked, command, named, linked) in cases {
+        let (mut s, seed) = seeded(true);
+        s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+        stroke_with(&mut s, "blobBrush", false, 100.0);
+        let stroke = newest(&s);
+        s.execute("actionStudio.setRecording", &json!({"paused": true})).unwrap();
+        let group = s.execute("object.group", &json!({"ids": [stroke.0]})).unwrap()["id"].as_u64().unwrap();
+        s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+        let ids = |picks: &[Pick]| -> Vec<u64> {
+            let id = |pick: &Pick| match pick {
+                Stroke => stroke.0,
+                Group => group,
+                Seed => seed.0,
+            };
+            picks.iter().map(id).collect()
+        };
+        let steps = json!([
+            {"command": "select.set", "params": {"ids": ids(picked)}},
+            {"command": command, "params": {"ids": ids(named)}},
+            {"command": "object.move", "params": {"dx": 40, "dy": 60}},
+        ]);
+        s.execute("command.batch", &json!({"commands": steps})).unwrap();
+        let live = &s.doc().unwrap().action_studio;
+        assert_eq!(live.nodes.len(), 2, "{steps}");
+        let link = live.find_entry(live.nodes[1].id()).unwrap().ran_on_stroke;
+        assert_eq!(link, linked.then(|| live.nodes[0].id()), "group {group}, stroke {}: {steps}", stroke.0);
+    }
+}
+
+/// A Blob Brush step that merges only with the selection does not link its batch to the stroke when a step before it
+/// picked the stroke with other objects: it may merge with one of those.
+#[test]
+fn action_studio_does_not_link_a_merge_with_other_objects_a_batch_picks() {
+    type Steps<'a> = &'a dyn Fn(&[u64]) -> Vec<serde_json::Value>;
+    let recall = |_: &[u64]| vec![json!({"command": "select.recall", "params": {"name": "Kept"}})];
+    let set = |ids: &[u64]| vec![json!({"command": "select.set", "params": {"ids": ids}})];
+    // The objects are added to the stroke selected before the batch, which playback selects again.
+    let add = |ids: &[u64]| vec![json!({"command": "select.add", "params": {"ids": ids}})];
+    let picks: [(&str, Steps<'_>, bool); _] = [("select.recall", &recall, false), ("select.set", &set, false), ("select.add", &add, true)];
+    for (what, steps, links_with_others) in picks {
+        for with_others in [false, true] {
+            let (mut s, _) = seeded(true);
+            s.execute("actionStudio.setRecording", &json!({"paused": true})).unwrap();
+            stroke_with(&mut s, "blobBrush", false, 300.0);
+            let other = newest(&s);
+            s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+            stroke_with(&mut s, "blobBrush", false, 100.0);
+            let stroke = newest(&s);
+            assert_ne!(stroke, other);
+            let kept = if with_others { vec![stroke.0, other.0] } else { vec![stroke.0] };
+            s.execute("actionStudio.setRecording", &json!({"paused": true})).unwrap();
+            s.execute("select.set", &json!({"ids": kept})).unwrap();
+            s.execute("select.save", &json!({"name": "Kept"})).unwrap();
+            s.execute("select.set", &json!({"ids": [stroke.0]})).unwrap();
+            s.execute("actionStudio.setRecording", &json!({"paused": false})).unwrap();
+            let mut steps = steps(&kept);
+            steps.push(json!({"command": "path.blob", "params": {"points": [[120, 300], [220, 310]], "size": 10, "mergeOnlySelection": true}}));
+            s.execute("command.batch", &json!({"commands": steps})).unwrap();
+            let live = &s.doc().unwrap().action_studio;
+            assert_eq!(live.nodes.len(), 2, "{what}");
+            let link = live.find_entry(live.nodes[1].id()).unwrap().ran_on_stroke;
+            let linked = !with_others || links_with_others;
+            assert_eq!(link, linked.then(|| live.nodes[0].id()), "{what}, with others: {with_others}");
+        }
+    }
+}
+
 /// `ids` that name the stroke link a command to it while another object is selected.
 #[test]
 fn action_studio_links_a_command_given_the_stroke_by_id() {

@@ -7,7 +7,7 @@ use vectorcraft_doc::symbol_overrides::SymbolOverride;
 use vectorcraft_doc::{InlinePlacement, Knockout, MaskId, OpacityMask};
 
 use super::output::{sanitize_id, valid_xml_value, xml_attr_escape};
-use super::paint::{MAX_IMAGE_SIZES, SHARED_IMAGE_SIZE, StrokePlan, exact_matrix, has_raster, pixel_gradient};
+use super::paint::{MAX_IMAGE_SIZES, SHARED_IMAGE_SIZE, StrokePlan, exact_matrix, has_raster, pixel_gradient, shown_ramp, shown_stroke};
 use super::text::OUTLINE_TOLERANCE;
 use super::{
     Affine, AppearanceItem, ArtPlace, BezPath, BlendMode, Document, DrawnSize, FillRule, FilterContext, HashMap, ImageSizes, ImageTag, KnockoutMark,
@@ -59,7 +59,7 @@ struct WrittenSymbol {
     links: Option<FoundLinks>,
     /// The sizes its images were sampled for.
     sampled: SampledFor,
-    /// This records the symbol's mask context if any images depend on it.
+    /// This records the symbol's mask context if any gradients depend on it.
     in_mask: Option<bool>,
     /// The copies of symbol art written in the def ([`MaskLog::copies`]).
     copies: usize,
@@ -290,7 +290,8 @@ fn uneven_width(stroke: &StrokeLayer) -> bool {
 
 /// The canvas places the centerline before stroking it. When SVG outlines in local coordinates,
 /// a reflection reverses the path normal, so exchange the two widths before forming the outline.
-fn reflected_width_appearance(appearance: &vectorcraft_doc::Appearance) -> Option<vectorcraft_doc::Appearance> {
+/// `in_mask`: the art is in an opacity mask ([`shown_ramp`]).
+fn reflected_width_appearance(doc: &Document, appearance: &vectorcraft_doc::Appearance, in_mask: bool) -> Option<vectorcraft_doc::Appearance> {
     if !appearance.painted_strokes().any(|s| s.width > 0.0 && uneven_width(s)) {
         return None;
     }
@@ -308,7 +309,11 @@ fn reflected_width_appearance(appearance: &vectorcraft_doc::Appearance) -> Optio
                 && let Paint::Gradient(paint) = &mut stroke.paint
             {
                 // Across uses the same path normal. Reverse its complete visible ramp, including
-                // repeated runs, so its colors reach the same sides as on the canvas.
+                // repeated runs, so its colors reach the same sides as on the canvas. Two spot inks
+                // mix before the runs are written out, which can straighten Smooth midpoints.
+                if let std::borrow::Cow::Owned(shown) = shown_ramp(doc, paint, in_mask) {
+                    **paint = shown;
+                }
                 if let std::borrow::Cow::Owned(ramp) = paint.gradient.unrolled() {
                     paint.gradient = ramp;
                 }
@@ -320,7 +325,7 @@ fn reflected_width_appearance(appearance: &vectorcraft_doc::Appearance) -> Optio
 }
 
 /// The node's appearance and, for type outside perspective, its drawable type path's appearance.
-fn node_appearances(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Appearance> {
+pub(super) fn node_appearances(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Appearance> {
     let type_path = match &n.kind {
         NodeKind::Text(t) if n.extras().perspective.is_none() => t.type_path_appearance(),
         _ => None,
@@ -329,7 +334,7 @@ fn node_appearances(n: &Node) -> impl Iterator<Item = &vectorcraft_doc::Appearan
 }
 
 /// Whether [`Writer::shape`] writes `i`: it is visible, painted and, as a stroke, has a width.
-fn item_paints(i: &AppearanceItem) -> bool {
+pub(super) fn item_paints(i: &AppearanceItem) -> bool {
     match i {
         AppearanceItem::Fill(f) => f.visible && !f.paint.is_none(),
         AppearanceItem::Stroke(s) => s.visible && !s.paint.is_none() && s.width > 0.0,
@@ -957,6 +962,46 @@ pub(super) fn paints_nothing(n: &Node) -> bool {
         }
 }
 
+/// Is `n` a path without points, or a compound path without a visible member that has some?
+pub(super) fn shapeless(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Path { path, .. } => path.is_empty(),
+        NodeKind::Compound { children, .. } => visible_compound_paths(children).next().is_none(),
+        _ => false,
+    }
+}
+
+/// The runs of a type object that are written, by index ([`Writer::drawn_runs`]).
+#[derive(Clone)]
+pub(super) struct DrawnRuns {
+    /// Those whose inline graphics are written, if they have one.
+    pub(super) inlines: Vec<usize>,
+    /// Those with characters or ruby that are written.
+    pub(super) characters: HashSet<usize>,
+}
+
+/// The members of `n` as the file draws them: in place of the clipping path of a clip group or clipping
+/// layer, the parts that it paints ([`Node::clip_paint`]), if any. Those parts alone when its outline
+/// encloses no area, which hides what it clips.
+pub(super) fn drawn_members(n: &Node) -> Vec<Arc<Node>> {
+    let clip = n.clipping_path_index();
+    let shows = |clip: &Arc<Node>| {
+        let outline = vectorcraft_effects::stroke::without_lobe_fallback(|| vectorcraft_effects::clip_outline(clip));
+        outline.is_some_and(|(path, rule)| vectorcraft_effects::preview::encloses_area(&path, rule))
+    };
+    let hides = n.children().is_some_and(|members| members.len() > 1) && n.clipping_path().is_some_and(|clip| !shows(clip));
+    let mut members = vec![];
+    for (i, c) in n.children().into_iter().flatten().enumerate() {
+        if Some(i) == clip {
+            let paint = c.clip_paint();
+            members.extend([paint.background, paint.fill, paint.stroke].into_iter().flatten().map(Arc::new));
+        } else if !hides {
+            members.push(c.clone());
+        }
+    }
+    members
+}
+
 /// The one member that group or layer `n` paints, when it paints nothing else.
 fn sole_member(n: &Node) -> Option<usize> {
     let (children, clip) = match &n.kind {
@@ -1381,7 +1426,8 @@ impl Writer<'_> {
         let id = self.id_attr(n);
         let clear_contour =
             |i: &AppearanceItem| (i.opacity() <= 0.0 || i.opacity().is_nan()) && matches!(i.paint(), Paint::Gradient(g) if g.contour().is_some());
-        let reflected = if self.xf.determinant() < 0.0 { reflected_width_appearance(&n.appearance) } else { None };
+        let in_mask = self.canvas_space.in_mask;
+        let reflected = if self.xf.determinant() < 0.0 { reflected_width_appearance(self.doc, &n.appearance, in_mask) } else { None };
         let appearance = reflected.as_ref().unwrap_or(&n.appearance);
         let items: Vec<(&AppearanceItem, &AppearanceItem)> = appearance
             .items
@@ -1438,7 +1484,7 @@ impl Writer<'_> {
             let it = if matches!(&plan, Some(StrokePlan::Written { placed: Some(_), .. })) { original } else { local };
             // The item's own raster effects filter that item alone, with its opacity.
             let mixes = item_mixes(it);
-            let (filters, _) = self.open_filters(n, it.effects(), &mut None, mixes);
+            let (filters, _) = self.open_filters(n, Some(it), &mut None, mixes);
             if clear_contour(it) {
                 self.close_filters(filters);
                 continue;
@@ -1561,15 +1607,17 @@ impl Writer<'_> {
                         }
                         (WrittenShape::Fill(outlines), _) if s.path_gradient().is_some() => {
                             // A gradient along or across the stroke: slices clipped to its outlines.
+                            self.note_paint_mask_mix(original.paint());
+                            let drawn = shown_stroke(self.doc, &paint_stroke, in_mask);
                             let (slices, slice_xf) = if let Some(line) = &placed {
                                 let outlines: Vec<_> = outlines.iter().map(|o| plan_xf * o).collect();
-                                (stroke::written_slices(line, rule, &paint_stroke, &outlines), xf * plan_xf.inverse())
+                                (stroke::written_slices(line, rule, &drawn, &outlines), xf * plan_xf.inverse())
                             } else {
-                                (bp.as_ref().and_then(|bp| stroke::written_slices(bp, rule, s, outlines)), xf)
+                                (bp.as_ref().and_then(|bp| stroke::written_slices(bp, rule, &drawn, outlines)), xf)
                             };
                             if let Some(ws) = slices {
                                 // Note original stops as well as colors derived for the slices.
-                                self.note_paint(&s.paint);
+                                self.note_paint(original.paint());
                                 p.extend(opacity);
                                 p.extend(blend);
                                 self.xf = slice_xf;
@@ -1805,20 +1853,28 @@ impl Writer<'_> {
     }
 
     /// The runs of `t`, the type of object `id`, whose inline graphics are written if they have one, by
-    /// index, as [`Self::text_node`] lays the type out: not those past the end of its frame or path. The
-    /// type is laid out for this once.
+    /// index ([`Self::drawn_runs`]).
     fn drawn_inline_runs(&self, id: vectorcraft_doc::NodeId, t: &vectorcraft_doc::TextObject) -> Vec<usize> {
+        self.drawn_runs(id, t).inlines
+    }
+
+    /// The runs of `t`, the type of object `id`, that are written, as [`Self::text_node`] lays the type
+    /// out: not those past the end of its frame or path. The type is laid out for this once.
+    pub(super) fn drawn_runs(&self, id: vectorcraft_doc::NodeId, t: &vectorcraft_doc::TextObject) -> DrawnRuns {
         if matches!(t.kind, vectorcraft_doc::TextKind::Point) {
-            return (0..t.runs.len()).collect();
+            return DrawnRuns { inlines: (0..t.runs.len()).collect(), characters: (0..t.runs.len()).collect() };
         }
-        if let Some((_, runs)) = self.inline_runs.borrow().get(&id).filter(|(of, _)| of == t) {
+        if let Some((_, runs)) = self.type_runs.borrow().get(&id).filter(|(of, _)| of == t) {
             return runs.clone();
         }
         let db = vectorcraft_text::FontDb::global();
         let resolved = self.doc.inline_resolved(t);
         let lay = vectorcraft_text::layout(db, &db.font_heights_resolved(&resolved));
-        let runs: Vec<usize> = lay.inlines.iter().map(|ig| ig.run).collect();
-        self.inline_runs.borrow_mut().insert(id, (t.clone(), runs.clone()));
+        let runs = DrawnRuns {
+            inlines: lay.inlines.iter().map(|ig| ig.run).collect(),
+            characters: lay.glyphs.iter().chain(&lay.ruby).map(|g| g.run).collect(),
+        };
+        self.type_runs.borrow_mut().insert(id, (t.clone(), runs.clone()));
         runs
     }
 
@@ -2198,26 +2254,41 @@ impl Writer<'_> {
         let knocks_out = art.knocks_out(false) && art.extras().mask.as_deref().is_none_or(|m| m.disabled);
         let isolates = |n: &Node| n.isolate || knocks_out && std::ptr::eq(n, art);
         let found = |n: &Node| n.blend != BlendMode::Normal || !isolates(n) && blends_inside(n);
-        self.holds_in(&[art], self.opts.hidden_layers, found, |n| !isolates(n))
+        self.holds_in(&[art], false, found, |n| !isolates(n), |n| n.visible || self.opts.hidden_layers)
     }
 
     /// Is `found` true of one of `nodes`, their members at any depth, their symbols' art or the
-    /// art their live objects are written as?
+    /// art their live objects are written as? Include hidden art only with `hidden`.
     fn holds(&self, nodes: &[&Node], hidden: bool, found: impl Fn(&Node) -> bool) -> bool {
-        self.holds_in(nodes, hidden, found, |_| true)
+        self.holds_in(nodes, false, found, |_| true, |n| n.visible || hidden)
+    }
+
+    /// Whether the drawn art contains a node matching `found`, skipping transparent subtrees and what
+    /// paints nothing.
+    pub(super) fn holds_painted(&self, nodes: &[&Node], found: impl Fn(&Node) -> bool) -> bool {
+        self.holds_in(nodes, true, found, |_| true, |n| !paints_nothing(n) && !shapeless(n) && super::glow::written_opacity(n.opacity) > 0.0)
     }
 
     /// [`Self::holds`], looking at the members and the symbol art of the objects `enters` takes.
-    /// Hidden objects, with the art in them, are looked at only with `hidden`.
+    /// Objects and their subtrees are visited only when `eligible` accepts the object. With `drawn`, the members
+    /// of compound paths, which only give them their shape, are left out, a clipping path counts with what
+    /// it paints ([`drawn_members`]), and the inline graphics that type draws are looked at too.
     /// An instance with overrides is looked at in the art it is written as
     /// ([`vectorcraft_brush::instance_art`]). The walk keeps its own stack, and looks at each
     /// shared symbol appearance at its shallowest visited depth.
-    fn holds_in(&self, nodes: &[&Node], hidden: bool, found: impl Fn(&Node) -> bool, enters: impl Fn(&Node) -> bool) -> bool {
+    fn holds_in(
+        &self,
+        nodes: &[&Node],
+        drawn: bool,
+        found: impl Fn(&Node) -> bool,
+        enters: impl Fn(&Node) -> bool,
+        eligible: impl Fn(&Node) -> bool,
+    ) -> bool {
         let mut stack: Vec<(std::sync::Arc<Node>, u32)> = vec![];
         let mut symbols = HashMap::new();
         // Whether `n` itself is one; else its members, symbol art or expanded art go on the stack.
         let mut visit = |n: &Node, nesting: u32, stack: &mut Vec<(std::sync::Arc<Node>, u32)>| {
-            if !(n.visible || hidden) {
+            if !eligible(n) {
                 return false;
             }
             if found(n) {
@@ -2258,7 +2329,21 @@ impl Writer<'_> {
                     stack.push((art, nesting + 1));
                 }
             }
-            stack.extend(n.children().into_iter().flatten().map(|child| (child.clone(), nesting)));
+            if let NodeKind::Text(t) = &n.kind
+                && drawn
+            {
+                // Type without inline graphics isn't laid out for this.
+                let runs = if t.runs.iter().any(|r| r.inline.is_some()) { self.drawn_inline_runs(n.id, t) } else { vec![] };
+                for graphic in runs.into_iter().filter_map(|run| t.runs.get(run)?.inline.as_ref()) {
+                    let kind = NodeKind::SymbolInstance { symbol: graphic.symbol.clone(), xf: Affine::IDENTITY };
+                    stack.push((std::sync::Arc::new(Node::new(vectorcraft_doc::NodeId(u64::MAX), kind)), nesting));
+                }
+            }
+            if drawn && n.clips() {
+                stack.extend(drawn_members(n).into_iter().map(|member| (member, nesting)));
+            } else if !(drawn && matches!(n.kind, NodeKind::Compound { .. })) {
+                stack.extend(n.children().into_iter().flatten().map(|child| (child.clone(), nesting)));
+            }
             false
         };
         for n in nodes {
@@ -3663,6 +3748,7 @@ impl Writer<'_> {
                             let c = a.count_with_masks() as u64;
                             (a, c)
                         }) else {
+                            self.warn("symbol instances that exceeded the object limit were left out");
                             break 'instance_art;
                         };
                         let Some(copy) = self.start_symbol_copy(&art) else { break 'instance_art };
@@ -4039,7 +4125,7 @@ impl Writer<'_> {
         if self.opts.editor_markers {
             return ArtPlace::default();
         }
-        let ArtPlace { page, shown, drawn } = self.canvas_space.place;
+        let ArtPlace { page, shown, drawn, shown_drawn } = self.canvas_space.place;
         let (page, shown, canvas) = (page * placed, shown * placed, drawn * page * placed);
         // Rounding up a tile's pixel dimensions can make a turned symbol lean slightly.
         let leans = |a| DrawnSize::of(a).lean.abs() > 0.05;
@@ -4051,11 +4137,11 @@ impl Writer<'_> {
                 Affine::scale_non_uniform(x.min(across * 2.0), y.min(down * 2.0))
             };
             // A freeform gradient uses the edge colors of its size on the canvas, including at smaller sizes.
-            let (sampled, canvas) = (step(page, shown, least_page_scale, 1e-6), step(canvas, drawn * shown, 0.0, 0.05));
-            return ArtPlace { page: sampled, shown, drawn: canvas * sampled.inverse() };
+            let (sampled, canvas) = (step(page, shown, least_page_scale, 1e-6), step(canvas, shown_drawn * shown, 0.0, 0.05));
+            return ArtPlace { page: sampled, shown, drawn: canvas * sampled.inverse(), shown_drawn };
         }
         let back = Some(def_xf.inverse()).filter(|back| back.is_finite()).unwrap_or_default();
-        ArtPlace { page: page * back, shown: shown * back, drawn }
+        ArtPlace { page: page * back, shown: shown * back, drawn, shown_drawn }
     }
 
     /// The size and turn that the definition of symbol `key` for the instance being written is written
@@ -4141,7 +4227,7 @@ fn size_step(length: f64, slack: f64) -> f64 {
 }
 
 /// The visible, nonempty member paths that SVG paints as a compound path.
-fn visible_compound_paths(children: &[Arc<Node>]) -> impl Iterator<Item = (&Node, &PathData)> {
+pub(super) fn visible_compound_paths(children: &[Arc<Node>]) -> impl Iterator<Item = (&Node, &PathData)> {
     children.iter().filter(|child| child.visible).filter_map(|child| Some((child.as_ref(), child.path_data().filter(|p| !p.is_empty())?)))
 }
 
@@ -5277,6 +5363,44 @@ mod symbol_copy_tests {
 #[cfg(test)]
 mod stroke_placement_tests {
     use super::*;
+
+    /// A mirrored stroke's ramp across it, with more Smooth midpoints between two spot inks than one
+    /// gradient draws Smooth, has the ink mixes of the canvas in reverse.
+    #[test]
+    fn a_reversed_ramp_of_two_spot_inks_keeps_their_smooth_midpoints() {
+        use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientSpread, GradientStop, MidpointCurve, Swatch};
+
+        let inks = [("Flame Ink", Color::rgb(1.0, 0.4, 0.0)), ("Midnight Ink", Color::rgb(0.0, 0.1, 0.4))];
+        let mut doc = Document::new(100.0, 100.0);
+        for (name, color) in inks {
+            doc.swatches.push(Swatch { name: name.into(), paint: Paint::solid(color), global: true, spot: true });
+        }
+        let stops = [0, 1, 0, 1].into_iter().zip([0.0, 1.0 / 3.0, 2.0 / 3.0, 1.0]).map(|(ink, at)| {
+            let (name, color): (&str, Color) = inks[ink];
+            GradientStop { swatch: Some(name.into()), midpoint: 0.8, ..GradientStop::new(at, color) }
+        });
+        let ramp = Gradient {
+            midpoints: MidpointCurve::Smooth,
+            spread: GradientSpread::Repeat,
+            repeats: 100,
+            ..Gradient::new(GradientKind::Linear, stops.collect())
+        };
+        let mixed = vectorcraft_doc::inks::shown_gradient(&doc, &ramp).unwrap();
+        let mut look = vectorcraft_doc::Appearance::basic(Paint::None, Paint::Gradient(Box::new(GradientPaint::new(ramp))), 20.0);
+        let stroke = look.stroke_mut().unwrap();
+        stroke.gradient_mode = vectorcraft_doc::StrokeGradientMode::Across;
+        stroke.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, 1.0, 0.2), (1.0, 1.0, 0.2)] });
+
+        let mut reflected = reflected_width_appearance(&doc, &look, false).unwrap();
+        let Paint::Gradient(reversed) = &reflected.stroke_mut().unwrap().paint else { panic!("the stroke keeps its gradient") };
+        let canvas = mixed.unrolled();
+        // Halfway between two stops of the first run and of the 51st.
+        for at in [0.5 / 300.0, 150.5 / 300.0] {
+            let (got, want) = (reversed.gradient.sample(1.0 - at).0.to_rgb(), canvas.sample(at).0.to_rgb());
+            assert_eq!(got.len(), want.len());
+            assert!(got.iter().zip(want).all(|(g, w)| (g - w).abs() < 0.02), "at {at}: {got:?} is not {want:?}");
+        }
+    }
 
     #[test]
     fn svg_reports_baked_fallbacks_in_emitted_compound_geometry() {

@@ -1,3 +1,5 @@
+use std::collections::BTreeMap;
+
 use super::super::path::SegmentBend;
 use super::common::{MAX_INPUT, path_kind, path_mut, point_entry, usize_opt, usize_req, with_anchor_path, within_input_bound};
 use super::{
@@ -128,16 +130,41 @@ pub(super) fn curvature_edit(s: &mut Session, p: &Value) -> Result<Value> {
 
 // ---------- anchor tools ----------
 
+/// `path.removeAnchor`: removes an anchor, and the ones `with` lists of other paths, as one undo step.
 pub(super) fn remove_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.removeAnchor";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
     let si = usize_opt(p, "subpath", C)?.unwrap_or(0);
     let ai = usize_req(p, "anchor", C)?;
     let curvature = switch_or(p, "curvature", false, C)?;
+    let listed = crate::cmd::path::listed_with(s, p, C, |w, path, i| crate::cmd::path::listed_anchors(w, path, i, C))?;
+    // Each path once, with all its anchors that go: removing one numbers the others anew.
+    let mut anchors: BTreeMap<NodeId, BTreeSet<(usize, usize)>> = BTreeMap::from([(id, BTreeSet::from([(si, ai)]))]);
+    for (id, more) in listed.into_iter().filter(|(_, more)| !more.is_empty()) {
+        anchors.entry(id).or_default().extend(more);
+    }
+    let ids: Vec<NodeId> = anchors.keys().copied().collect();
     let remove = |d: &mut Document, sel: &mut Selection| -> Result<bool> {
-        if matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
-            // Type on a path keeps its path: the anchor goes only while two or more stay.
-            with_anchor_path(d, id, |path| {
+        let mut gone = false;
+        for (&path, refs) in &anchors {
+            let removed = remove_anchors_from(d, sel, path, refs, curvature)?;
+            gone |= removed && path == id;
+        }
+        Ok(gone)
+    };
+    let removed = holding(s, ids.iter().copied(), |s| {
+        // The curve refitted where the anchor was can reach farther than it did.
+        s.edit_with_unselected_geometry("Delete Anchor Point", remove, |_| ids.iter().copied())
+    })?;
+    Ok(json!({ "removedObject": removed }))
+}
+
+/// Removes the anchors `refs` of `id`, a path or type on a path. True when the path went with them.
+fn remove_anchors_from(d: &mut Document, sel: &mut Selection, id: NodeId, refs: &BTreeSet<(usize, usize)>, curvature: bool) -> Result<bool> {
+    if matches!(d.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
+        // Type on a path keeps its path: the anchor goes only while two or more stay.
+        with_anchor_path(d, id, |path| {
+            for &(si, ai) in refs.iter().rev() {
                 let sp = path.subpaths.get_mut(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
                 if ai >= sp.anchors.len() {
                     return Err(EngineError::Other("no such anchor".into()));
@@ -147,32 +174,31 @@ pub(super) fn remove_anchor(s: &mut Session, p: &Value) -> Result<Value> {
                 } else {
                     po::remove_anchors(sp, &[ai]);
                 }
-                Ok(())
-            })?;
-            sel.anchors.remove(&id);
-            sel.segments.remove(&id);
-            return Ok(false);
-        }
-        let path = match d.node(id).map(|n| &n.kind) {
-            Some(NodeKind::Path { path, .. }) => path,
-            Some(_) => return Err(EngineError::Other(format!("object {id} is not a path"))),
-            None => return Err(EngineError::NoNode(id)),
-        };
+            }
+            Ok(())
+        })?;
+        sel.anchors.remove(&id);
+        sel.segments.remove(&id);
+        return Ok(false);
+    }
+    let path = match d.node(id).map(|n| &n.kind) {
+        Some(NodeKind::Path { path, .. }) => path,
+        Some(_) => return Err(EngineError::Other(format!("object {id} is not a path"))),
+        None => return Err(EngineError::NoNode(id)),
+    };
+    for &(si, ai) in refs {
         let sp = path.subpaths.get(si).ok_or_else(|| EngineError::Other("no such subpath".into()))?;
         if ai >= sp.anchors.len() {
             return Err(EngineError::Other("no such anchor".into()));
         }
-        let mut emptied = Beside::replacing(d, &[id]);
-        let removed = remove_anchors_of(d, sel, &mut emptied, id, vec![(si, ai)], curvature)?;
-        emptied.finish(d)?;
-        if removed {
-            sel.remove(id);
-        }
-        Ok(removed)
-    };
-    // The curve refitted where the anchor was can reach farther than it did.
-    let removed = s.edit_with_unselected_geometry("Delete Anchor Point", remove, |_| Some(id))?;
-    Ok(json!({ "removedObject": removed }))
+    }
+    let mut emptied = Beside::replacing(d, &[id]);
+    let removed = remove_anchors_of(d, sel, &mut emptied, id, refs.iter().copied().collect(), curvature)?;
+    emptied.finish(d)?;
+    if removed {
+        sel.remove(id);
+    }
+    Ok(removed)
 }
 
 pub(super) fn remove_anchors(s: &mut Session, _: &Value) -> Result<Value> {

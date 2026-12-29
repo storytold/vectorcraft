@@ -406,6 +406,33 @@ mod tests {
         assert_eq!(read(1 << 40), Ok(MAX_PART - archive.work("word/h.xml").unwrap()));
     }
 
+    /// Without the memory for a part past the first chunk's bytes, the ones that fit in those are still read,
+    /// as when no package could have more.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn parts_within_the_first_chunk_are_read_when_memory_is_short() {
+        let small = part_of("hdr", "");
+        let large = [small.as_str(), &" ".repeat(MAX_PART)].concat();
+        let parts = [(MAIN, " "), ("word/a.xml", large.as_str()), ("word/b.xml", small.as_str())];
+        let package = zip::deflate(&parts, zip::FIXED_TIME, || false).unwrap();
+        let archive = Archive::open(&package, MAX_FILES).unwrap();
+        let after = MAX_PART - 1 - archive.work("word/b.xml").unwrap();
+        // A package of three chunks, one of whose parts may unpack to more than one chunk's bytes.
+        let checked = limits::reading_package((3 * 64) << 10, || {
+            assert_eq!(limits::unpack(MAX_PART), 3 * MAX_PART);
+            for (free, read) in [(0, Err(SourceError::Memory.to_string())), (1 << 40, Ok(()))] {
+                let mut room = Room::after(&archive, MAIN, 3 * MAX_PART);
+                let mut part =
+                    |name: &str, free: u64| with_free(Some(free), None, || room.read(&archive, name, &["hdr"], "a header", "test")).map(drop);
+                assert_eq!(part("word/a.xml", free), read);
+                assert_eq!(part("word/b.xml", 0), Ok(()));
+                assert_eq!((room.most, room.left), (MAX_PART, after), "{free}");
+            }
+            Ok(())
+        });
+        checked.unwrap();
+    }
+
     /// The headers, the settings and the relationships of the headers share the bytes that the main part
     /// leaves. The ones that a page shows come before the others.
     #[test]
