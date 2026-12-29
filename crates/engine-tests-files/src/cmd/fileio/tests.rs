@@ -714,6 +714,22 @@ fn an_export_of_one_format_refuses_another() {
     }
 }
 
+/// `document.exportDxf` writes a DWG file for `dwg`, and in a saved step for `dws` too, which it
+/// took as `dwg` when the step was recorded.
+#[test]
+fn a_dxf_export_writes_dwg_when_asked() {
+    if !vectorcraft_cad::dwg::DECODES {
+        return;
+    }
+    vectorcraft_cad::dwg::allow_in_process();
+    let mut s = session(100.0, 100.0, 1);
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 30, "height": 30})).unwrap();
+    let made = s.execute("document.exportDxf", &json!({"format": ".DWG"})).unwrap();
+    assert!(vectorcraft_cad::is_dwg(&b64(&made)));
+    let replayed = s.replay("document.exportDxf", &json!({"format": "dws"})).unwrap();
+    assert!(vectorcraft_cad::is_dwg(&b64(&replayed)));
+}
+
 /// The extensions usage texts list for export: one per writable format, each picking that format
 /// (`.png` picks PNG; PNG-8 is asked for by `format`).
 #[test]

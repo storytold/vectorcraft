@@ -5433,8 +5433,8 @@ gives them in that reply. An export that first asks a question (the one before r
 then answers gives none. `document.exportPdf`, `document.pdfSettings` and `pdf.preset.save`
 refuse a key that PDF doesn't take, `document.exportEps` one that EPS doesn't take and `document.exportDxf` one that DXF
 doesn't take. The three export commands also refuse a `format` other than their own (`pdf`; `eps`; `dxf` or `dwg`) and
-write nothing. A saved step with such a `format` writes PDF, EPS or DXF, as it did when it was recorded; as a step of a
-new `action.batch` call it fails. All of these commands refuse an unknown key inside an option object they take
+write nothing. A saved step with such a `format` writes PDF, EPS or DXF, as it did when it was recorded
+(`document.exportDxf` writes DWG for `dws` there); as a step of a new `action.batch` call it fails. All of these commands refuse an unknown key inside an option object they take
 (`marks`, `bleed`, `compression`, `output`, `advanced`, `security`, `flattener`, `svg`), naming its path:
 
 ```json

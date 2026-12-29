@@ -108,7 +108,8 @@ pub(super) fn serialize(s: &mut Session, p: &Value) -> Result<Value> {
 /// The id of the format that export command `cmd`, which writes only `default` and the formats
 /// `others`, writes for the `format` in `p` (an id or extension, as [`super::format`] reads it):
 /// `default` when it is left out. A format the command does not write is an error, except in a
-/// saved step, which writes `default` as it did when it was recorded.
+/// saved step, which writes `default` as it did when it was recorded, or DWG when `others` has it
+/// and `format` is `dws`, which is read as `dwg`.
 pub(super) fn own_format(cmd: &str, p: &Value, default: &'static str, others: &[&'static str]) -> Result<&'static str> {
     let ids = || std::iter::once(default).chain(others.iter().copied());
     let own = |f: &Format| ids().find(|id| *id == f.id);
