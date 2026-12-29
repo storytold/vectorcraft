@@ -30179,7 +30179,7 @@ also on the web, and adds a file it reads from disk to Open Recent. With `path` 
 on the desktop a picked file is read off the UI thread and the reply is `{background: true, status}`, and
 `file.cancelOpen` stops the importer. An importer with parameters, given no `params`, first asks for them in the
 `pluginImport` dialog. `params` holds the importer's parameters (their defaults when
-omitted). A generator ([plug-ins](plugins.md#generators)) draws art from its parameters alone:
+omitted). A generator ([plug-ins](plugins.md#generators)) draws art from its parameters and is given no objects of the document:
 `plugin.generate {id, params?}` runs it and adds its art to the current layer as a new generated art object (a group
 that keeps the plug-in's id and name, the parameters and the art), selected, as one undo step named after the plug-in,
 and returns `{id, plugin}`. A parameter the manifest doesn't declare, a value of the wrong type, a number outside its
