@@ -869,12 +869,16 @@ Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifier
   otherwise with `cargo test`, and then the doctests (`cargo test --workspace --doc`), which nextest
   doesn't run. `cargo xtask ci` runs the same two as its `test` and `doctests` steps.
 - On a pull request and on main, CI builds the tests in one job for each group of crates in
-  `xtask/src/gate_groups.rs`: `interface` (`vectorcraft-ui-egui` and `-tests`), `engine`
-  (`vectorcraft-engine` and its test crates) and `rest`, which has every crate that no other group
+  `xtask/src/gate_groups.rs`: `interface` (`vectorcraft-ui-egui`), `interface-tests` (its test
+  crates), `engine` (`vectorcraft-engine`), `engine-tests` (its test crates and
+  `vectorcraft-engine-test-support`), `formats` (`vectorcraft-effects`, `-eps`, `-eps-read`, `-js`,
+  `-pdf`, `-render`, `-svg`, `-three-d` and `-trace`, which do not need the interface) and `rest`,
+  which has every crate that no other group
   names. The job of `rest` is called `gate / build (ubuntu-24.04)`. Each job runs its tests as soon as
   its own build ends. On a pull request a job tests the crates of its group that the changes reach,
-  and passes without a build when they reach none. `gate / gate (ubuntu-24.04)` passes when all three
-  passed.
+  and passes without a build when they reach none. `gate / gate (ubuntu-24.04)` passes when all six
+  passed. On main, once `gate / build` has passed, `gate / cache replace` fails when
+  the branch has no gate cache entry from after that job's start.
 - `cargo xtask ci group engine` builds and runs one group as CI does, and `cargo xtask shards` lists
   the groups and fails when `.github/workflows/ci.yml` does not match them. A new crate needs no change
   there: it is in `rest` until a group names it. A group that does not test the desktop app also
