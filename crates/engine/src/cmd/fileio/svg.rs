@@ -391,14 +391,14 @@ fn encode_flattening(
         let regions = regions.as_deref().unwrap_or_default();
         enc.add_warnings(super::export::contour_warnings_over(doc, regions, hidden, |artwork| flatten(artwork).0));
     }
-    // Outlines and embedded fonts use the fallback font. Check the source while it still
+    // Outlines and fonts embedded in SVG 1.1 use the fallback font. Check the source while it still
     // contains type that the raster preparation turns into images. A chosen artboard's file shows
     // only the type of the art over it: an image that reaches the artboard with nothing but its
     // padding shows none. Without those options only type the writer can't keep as text uses the
     // fallback font, so the check waits for the files.
     let font_warnings = |written: &vectorcraft_svg::WrittenType| {
         let over = regions.as_deref().map(|regions| super::export::art_over_any(doc, regions));
-        let written = (!opts.outline_text && !opts.embed_fonts).then_some(written);
+        let written = (!(opts.outline_text || (opts.embed_fonts && filters))).then_some(written);
         crate::cmd::fonts::svg_font_warnings(doc, &over.as_ref().unwrap_or(doc).layers, hidden, !filters, written)
     };
     let mut written_type = vectorcraft_svg::WrittenType::default();

@@ -340,16 +340,19 @@ fn written_art_with_templates(d: Document, hidden: HiddenObjects, keep_clip_type
 /// outlines. Type that the effects of its object move off the artboard isn't in the file, and neither
 /// are the objects `omitted`, whose images are left out.
 fn written_fonts(mut d: Document, hidden: HiddenObjects, omitted: &[NodeId]) -> std::collections::BTreeSet<crate::cmd::fonts::UsedFont> {
-    use super::export::HiddenArtwork;
-    use crate::cmd::fonts::export_fonts;
-
     for id in omitted {
         let _ = d.remove(*id); // An image of a placed file is not an object of `d`.
     }
     let page = d.artboards.first().map(|a| [a.rect]);
     let page = page.as_ref().map(|page| &page[..]);
+    // Instances on hidden layers are written with the hidden objects in their symbol art.
+    if matches!(hidden, HiddenObjects::Omit) && d.layers.iter().all(|layer| layer.visible) {
+        for symbol in &mut d.symbols {
+            drop_unwritten(Arc::make_mut(&mut symbol.art), true, false, true);
+        }
+    }
     let d = written_art_with_templates(d, hidden, true);
-    export_fonts(&d, &d.layers, page, HiddenArtwork::Included, true)
+    crate::cmd::fonts::legacy_ai_fonts(&d, &d.layers, page)
 }
 
 /// Make the template layers in layer or group `n`, and `n` itself, ordinary layers.

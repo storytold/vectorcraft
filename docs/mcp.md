@@ -4399,12 +4399,14 @@ pattern) and at its box.
 Text becomes point type, one object per run of a line in
 the file's font (by name; fonts that aren't available are listed in `warnings` and show in the fallback font, a style
 that an available family lacks is listed there with its family and shows in the closest style of the family, an
-available font without a glyph for some of its type is listed there as for editing data, and
-every export or save that draws type whose family or style isn't available — PDF, EPS, EMF/WMF, raster images, legacy `.ai`
-with `outlineText`, SVG with outlined or embedded fonts, and any other SVG for the type it holds as outlines or images (type
-in a composite font, vertical type, type with effects) — says in its `warnings` that it wrote the fallback font or the closest style; those
-warnings don't name an available font that lacks a glyph). A line whose see-through glyphs overlap and show through each
-other in the file (text knockout off, or glyphs of two text objects) comes in as outlines instead, with a warning.
+available font without a glyph for some of its type is listed there as for editing data).
+Every export or save that draws type whose family or style isn't available reports the fallback font or closest style
+in the `warnings` that accompany the written file. This applies to PDF, EPS, EMF/WMF, raster images, legacy `.ai` with
+`outlineText`, SVG with outlined or embedded fonts, and any other SVG for the type it holds as outlines or images
+(type in a composite font, vertical type, type with effects). A background save that replies before the file is
+written leaves this warning out of its early reply. These warnings exclude available fonts that lack a glyph.
+A line whose see-through glyphs overlap and show through each other in the file (text knockout off, or glyphs of two
+text objects) comes in as outlines instead, with a warning.
 Where only see-through strokes overlap, over opaque fills with replacement text (`ActualText`) or, with text knockout
 off, over fills that come in as type apart from them, they stay type, and a warning says that they can look different.
 With replacement text, a line whose overlapping strokes have more than eight opacities can still come in as outlines.

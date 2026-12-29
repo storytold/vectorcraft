@@ -820,6 +820,11 @@ fn saves_and_exports_of_outlined_type_name_a_missing_font_once() {
     let export = json!({"format": "ai", "aiVersion": "7", "outlineText": true, "hiddenObjects": "omit"});
     let rect = s.execute("shape.rectangle", &json!({"x": 20, "y": 80, "width": 200, "height": 120})).unwrap()["id"].as_u64().unwrap();
     s.execute("object.arrange.sendToBack", &json!({"ids": [rect]})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [rect, id]})).unwrap();
+    let r = s.execute("document.export", &export).unwrap();
+    assert!(!warnings(&r).iter().any(|w| w.contains(FONT)), "type in an opacity mask: {r}");
+    s.execute("edit.undo", &json!({})).unwrap();
+
     s.execute("transparency.set", &json!({"ids": [id], "opacity": 0, "item": null})).unwrap();
     let r = s.execute("document.export", &export).unwrap();
     assert!(!warnings(&r).iter().any(|w| w.contains(FONT)), "type at zero opacity: {r}");
@@ -832,6 +837,42 @@ fn saves_and_exports_of_outlined_type_name_a_missing_font_once() {
     s.execute("object.hide", &json!({"ids": [id]})).unwrap();
     let r = s.execute("document.export", &export).unwrap();
     assert_eq!(warnings(&r).iter().filter(|w| w.contains(FONT)).count(), 1, "hidden clipping type: {r}");
+}
+
+/// Hidden type in a symbol counts only in a legacy .ai that writes hidden objects.
+#[test]
+fn legacy_ai_names_the_font_of_hidden_symbol_type_only_when_written() {
+    const FONT: &str = "No Such Hidden Symbol Family";
+    let mut s = session(400.0, 300.0, 1);
+    let rect = s.execute("shape.rectangle", &json!({"x": 20, "y": 80, "width": 200, "height": 120})).unwrap()["id"].as_u64().unwrap();
+    let text = s.execute("text.create", &json!({"x": 60, "y": 150, "text": "Ab", "size": 40, "font": FONT})).unwrap()["id"].as_u64().unwrap();
+    let group = s.execute("object.group", &json!({"ids": [rect, text]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.hide", &json!({"ids": [text]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Sign", "ids": [group]})).unwrap();
+    for (hidden, named) in [("visible", 1), ("omit", 0)] {
+        let r = s.execute("document.export", &json!({"format": "ai", "aiVersion": "7", "outlineText": true, "hiddenObjects": hidden})).unwrap();
+        let notes = warnings(&r);
+        assert_eq!(notes.iter().filter(|w| w.contains(FONT)).count(), named, "{hidden}: {notes:?}");
+    }
+}
+
+/// The files of two artboards share their warnings: each missing font is named once.
+#[test]
+fn legacy_ai_names_each_missing_font_once_across_artboards() {
+    const BOTH: &str = "No Such Shared Artboard Family";
+    const SECOND: &str = "No Such Second Artboard Family";
+    let mut s = session(400.0, 300.0, 2);
+    let first = s.doc().unwrap().doc.artboards[0].rect;
+    let second = s.doc().unwrap().doc.artboards[1].rect;
+    for (board, offset, font) in [(first, 60.0, BOTH), (second, 60.0, BOTH), (second, 180.0, SECOND)] {
+        s.execute("text.create", &json!({"x": board.x0 + offset, "y": board.y0 + 150.0, "text": "Ab", "size": 40, "font": font})).unwrap();
+    }
+    let r = s.execute("document.export", &json!({"format": "ai", "aiVersion": "7", "outlineText": true})).unwrap();
+    assert_eq!(r["files"].as_array().map(Vec::len), Some(2));
+    let notes = warnings(&r);
+    for font in [BOTH, SECOND] {
+        assert_eq!(notes.iter().filter(|w| w.contains(font)).count(), 1, "{notes:?}");
+    }
 }
 
 /// A canceled export stops looking for see-through images.

@@ -445,9 +445,9 @@ pub struct Output {
 /// document carries doesn't count.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WrittenType {
-    /// The type objects whose characters are live text and nothing else.
+    /// The type objects whose characters are live text. Fills and strokes beside them can be outlines.
     pub live: std::collections::HashSet<vectorcraft_doc::NodeId>,
-    /// The fonts of live text.
+    /// The fonts of all runs of those objects, including runs that don't fit.
     pub live_fonts: std::collections::BTreeSet<(String, String)>,
     /// The fonts of the glyphs written as outlines, those that fills and strokes beside live text
     /// paint included.

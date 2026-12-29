@@ -2984,22 +2984,27 @@ fn laid_out_runs(t: &vectorcraft_doc::TextObject, check_ruby: bool) -> DrawnRuns
 /// `hidden` names the hidden objects the export writes anyway: hidden layers alone, or every hidden
 /// object. Each warning is an entry of its own; none when every font draws its type.
 pub(super) fn export_font_warnings(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>, hidden: HiddenArtwork) -> Vec<String> {
-    export_font_warnings_of(export_fonts(d, layers, areas, hidden, false))
+    export_font_warnings_of(export_fonts(d, layers, areas, hidden))
 }
 
 /// The fonts that [`export_font_warnings`] counts.
-pub(super) fn export_fonts(
-    d: &Document,
-    layers: &[Arc<Node>],
-    areas: Option<&[Rect]>,
-    hidden: HiddenArtwork,
-    count_clip_fonts: bool,
-) -> BTreeSet<UsedFont> {
+fn export_fonts(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>, hidden: HiddenArtwork) -> BTreeSet<UsedFont> {
     // The document's own composite fonts, also when it isn't the one in front.
     let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&d.composite_fonts);
     let mut walk = Printed::new(d);
     walk.hidden = hidden;
-    walk.count_clip_fonts = count_clip_fonts;
+    walk.children(layers, areas.map(PrintAreas::Sheet).as_ref());
+    walk.fonts
+}
+
+/// The fonts of type a legacy .ai draws, including clipping outlines and hidden art it writes.
+/// Opacity masks count only inside art made into an image.
+pub(super) fn legacy_ai_fonts(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>) -> BTreeSet<UsedFont> {
+    let _lent = vectorcraft_text::FontDb::global().lend_composite_fonts(&d.composite_fonts);
+    let mut walk = Printed::new(d);
+    walk.hidden = HiddenArtwork::Included;
+    walk.count_clip_fonts = true;
+    walk.omit_masks = true;
     walk.children(layers, areas.map(PrintAreas::Sheet).as_ref());
     walk.fonts
 }

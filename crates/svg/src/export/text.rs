@@ -379,7 +379,9 @@ impl Writer<'_> {
     fn note_type(&mut self, id: NodeId, t: &TextObject, lay: &vectorcraft_text::TextLayout, outlined: bool, painted: bool) {
         let drawn: BTreeSet<usize> = lay.glyphs.iter().map(|g| g.run).collect();
         let written = &mut self.written_type;
-        let mut live = !outlined;
+        if !outlined {
+            written.live.insert(id);
+        }
         for (i, r) in t.runs.iter().enumerate().filter(|(_, r)| r.inline.is_none()) {
             let (family, style) = (&r.style.font_family, &r.style.font_style);
             if self.carried.iter().any(|(f, s, _)| f == family && s == style) {
@@ -394,11 +396,7 @@ impl Writer<'_> {
             }
             if (outlined || painted || aligned(&r.style)) && drawn.contains(&i) {
                 written.outlined_fonts.extend(fonts());
-                live = false;
             }
-        }
-        if live {
-            written.live.insert(id);
         }
     }
 

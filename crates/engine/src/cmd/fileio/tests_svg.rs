@@ -7,14 +7,14 @@ use super::*;
 
 include!("../../tests/support/cmd/fileio/tests_svg.rs");
 
-/// An SVG that keeps type as text names a missing font only where it holds the type as outlines:
-/// vertical type, type in a composite font (whose part is missing), type with an effect and type that
-/// clips or masks, also beside live type in the same font and inside a symbol. Live type alone gives no warning.
+/// An SVG that keeps type as text names missing fonts of type it holds as outlines or pixels,
+/// including alongside live type in the same font or within the same object.
 #[test]
 fn an_svg_names_the_missing_fonts_of_the_type_it_outlines() {
     const FONT: &str = "No Such Svg Family";
     const MIX: &str = "Svg Outlined Mix";
-    let warned = |outlined: &str, live: bool| {
+    const LIVE: &str = "No Such Svg Live Run Family";
+    let warned = |outlined: &str, live: bool, params: Value| {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
         let mut create = |p: Value| s.execute("text.create", &p).unwrap()["id"].as_u64().unwrap();
@@ -34,9 +34,16 @@ fn an_svg_names_the_missing_fonts_of_the_type_it_outlines() {
                 }
                 s.execute("symbol.new", &json!({"name": "Sign", "ids": [id]})).unwrap();
             }
-            "effect" => {
+            "effect" | "raster effect" => {
                 let id = create(json!({"x": 40, "y": 200, "text": "Ab", "size": 40, "font": FONT}));
-                s.execute("effect.apply", &json!({"id": id, "effect": "warp.arc"})).unwrap();
+                let effect = if outlined == "effect" { "warp.arc" } else { "blur.radial" };
+                s.execute("effect.apply", &json!({"id": id, "effect": effect, "item": null})).unwrap();
+            }
+            "inside stroke" => {
+                let id = create(json!({"x": 40, "y": 200, "text": "Ab", "size": 40, "font": LIVE}));
+                let style =
+                    json!({"id": id, "start": 0, "end": 1, "font": FONT, "stroke": "#000000", "strokeOptions": {"weight": 2, "align": "inside"}});
+                assert_eq!(s.execute("text.setRangeStyle", &style).unwrap()["runs"], 2);
             }
             "clip" | "mask" => {
                 let id = create(json!({"x": 40, "y": 200, "text": "Ab", "size": 40, "font": FONT}));
@@ -59,14 +66,19 @@ fn an_svg_names_the_missing_fonts_of_the_type_it_outlines() {
         // A document exported while another is in front uses its own composite fonts.
         let doc = s.doc().unwrap().doc.clone();
         s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
-        let (_, warnings) = super::encode::encode_with_warnings(&doc, "svg", &json!({})).unwrap();
+        let (svg, warnings) = super::encode::encode_with_warnings(&doc, "svg", &params).unwrap();
+        if outlined == "raster effect" {
+            assert!(String::from_utf8(svg).unwrap().contains("<image"));
+        }
         assert!(!warnings.iter().any(|w| w.contains(MIX)), "{outlined}: {warnings:?}");
+        assert!(!warnings.iter().any(|w| w.contains(LIVE)), "{outlined}: {warnings:?}");
         warnings.iter().filter(|w| w.contains(FONT)).count()
     };
-    assert_eq!(warned("none", true), 0, "live type names its font");
-    for outlined in ["vertical", "symbol", "effect", "effect in a symbol", "clip", "mask", "composite"] {
+    assert_eq!(warned("none", true, json!({})), 0, "live type names its font");
+    assert_eq!(warned("none", true, json!({"profile": "tiny12", "embedFonts": true})), 0, "SVG Tiny keeps type live without embedding fonts");
+    for outlined in ["vertical", "symbol", "effect", "raster effect", "effect in a symbol", "inside stroke", "clip", "mask", "composite"] {
         for live in [false, true] {
-            assert_eq!(warned(outlined, live), 1, "{outlined}, beside live type: {live}");
+            assert_eq!(warned(outlined, live, json!({})), 1, "{outlined}, beside live type: {live}");
         }
     }
 }
