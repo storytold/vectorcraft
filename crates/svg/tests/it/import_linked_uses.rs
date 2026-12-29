@@ -301,21 +301,33 @@ fn linked_art_fits_by_imported_objects() {
     let text = svg(&format!(r##"{empty}<use href="large.svg#art"/><use href="icon.svg#r"/>"##));
     let drawing = svg(&format!(r#"<g id="art">{}</g>"#, r#"<rect width="20" height="8"/>"#.repeat(cap + 1)));
     let icon = svg(&rect(6));
+    let (doc, warnings) = open_within(&text, &[("large.svg", drawing), ("icon.svg", icon)], cap);
+    assert_eq!(widths(&doc), [6]);
+    assert_eq!(left_out(&warnings), [ONE_LEFT_OUT]);
+}
+
+/// The small icon fits within the bounded search even when many larger pieces of art are linked before it.
+#[test]
+fn small_linked_art_fits_after_many_larger_links() {
+    let cap = 8;
+    let rectangles = r#"<rect width="20" height="8"/>"#.repeat(cap + 1);
+    let drawing: String = (0..100).map(|i| format!(r#"<g id="art{i}">{rectangles}</g>"#)).collect();
+    let uses: String = (0..100).map(|i| format!(r##"<use href="large.svg#art{i}"/>"##)).collect();
+    let text = svg(&format!(r##"{uses}<use href="icon.svg#r"/>"##));
+    let (doc, warnings) = open_within(&text, &[("large.svg", svg(&drawing)), ("icon.svg", svg(&rect(6)))], cap);
+    assert_eq!(widths(&doc), [6]);
+    assert_eq!(left_out(&warnings), ["100 use elements were left out: the art they link to in another file wasn't read"]);
+}
+
+/// Import an SVG in a folder with `files`, within the given object cap.
+fn open_within(text: &str, files: &[(&str, String)], cap: usize) -> (Document, Vec<String>) {
     let read = |path: &str| {
         let path = Path::new(path);
-        let art = if path.ends_with("large.svg") {
-            &drawing
-        } else if path.ends_with("icon.svg") {
-            &icon
-        } else {
-            return None;
-        };
+        let (_, art) = files.iter().find(|(file, _)| path.ends_with(*file))?;
         Some((art.as_bytes().to_vec(), LinkInfo::new(path.to_string_lossy().into_owned())))
     };
     let opts = ImportOptions { folder: Some("/art"), file: None, read: Some(&read) };
-    let (doc, warnings) = import_within(&text, &opts, cap).unwrap();
-    assert_eq!(widths(&doc), [6]);
-    assert_eq!(left_out(&warnings), [ONE_LEFT_OUT]);
+    import_within(text, &opts, cap).unwrap()
 }
 
 /// A rectangle `width` wide with id `r`.

@@ -125,8 +125,9 @@ pub(super) struct Before {
 }
 
 /// What `import` makes of `svg` with the art its `<use>`s link to in other files copied into it. When it makes
-/// nothing of all that art, it looks for a subset that imports ([`most_that_fit`]). At the default object
-/// limit it first picks a subset by the safety limits alone, then checks candidates by importing them if needed.
+/// nothing of all that art, it looks for a subset that imports ([`most_that_fit`]), trying small art first.
+/// At the default object limit it first picks a subset by the safety limits alone, then checks candidates
+/// by importing them if needed.
 /// `None` when there is no art to copy, none of it fits, or the SVG can't be read.
 pub(super) fn imported<T>(svg: &str, opts: &ImportOptions, max_nodes: usize, import: impl Fn(Before, &str) -> Option<T>) -> Option<T> {
     if opts.read.is_none() || !may_link_out(svg) {
@@ -146,7 +147,7 @@ pub(super) fn imported<T>(svg: &str, opts: &ImportOptions, max_nodes: usize, imp
     let mut own = Own::of(xml);
     art.gather(&mut own);
     let mut seen = HashSet::new();
-    let linked: Vec<Place> = own.links.iter().map(|link| link.to).filter(|to| seen.insert(*to)).collect();
+    let mut linked: Vec<Place> = own.links.iter().map(|link| link.to).filter(|to| seen.insert(*to)).collect();
     if linked.is_empty() {
         return None;
     }
@@ -157,6 +158,7 @@ pub(super) fn imported<T>(svg: &str, opts: &ImportOptions, max_nodes: usize, imp
     if linked.len() == 1 || !fits(&flat) {
         return None;
     }
+    linked.sort_by_cached_key(|&place| art.size(place));
     let mut candidate = |kept: &[Place]| {
         art.keep_only(kept);
         let mut own = Own::of(xml);
@@ -197,7 +199,8 @@ fn joined(svg: &str, opts: &ImportOptions) -> Option<(String, Before)> {
 /// The most times art is measured to find what fits: VectorCraft's own limit.
 const MAX_FITTINGS: usize = 16;
 
-/// The most candidates checked when the search uses full imports.
+/// The most candidates checked when the search uses full imports. Each import reads the files that the
+/// art's images link to again.
 const MAX_IMPORTS: usize = 8;
 
 /// Those of `all`, which don't fit together, that pass the given check: halves are added to those kept while they fit,
@@ -332,7 +335,7 @@ fn shown_children<'a, 'i: 'a>(n: XNode<'a, 'i>) -> impl DoubleEndedIterator<Item
 
 /// Does usvg leave out element `n`, with all it holds, because its conditions (`requiredExtensions`) don't
 /// hold? A symbol, a resource and a span show whatever theirs are, and a `<tref>` may read a `<text>`.
-fn is_rejected(n: XNode) -> bool {
+pub(super) fn is_rejected(n: XNode) -> bool {
     let checked = matches!(
         svg_name(n),
         Some("a" | "circle" | "ellipse" | "g" | "image" | "line" | "path" | "polygon" | "polyline" | "rect" | "svg" | "switch" | "use")
@@ -805,6 +808,15 @@ impl<'o> Art<'o> {
             kept: None,
             before: Before::default(),
         }
+    }
+
+    /// How many elements `place` holds. They directly follow it in the file, each after the one it is in.
+    fn size(&self, place: Place) -> usize {
+        let (file, element) = place;
+        self.files
+            .get(file)
+            .and_then(|file| file.elements.get(element + 1..))
+            .map_or(0, |rest| rest.iter().take_while(|e| e.parent.is_some_and(|parent| parent >= element)).count())
     }
 
     /// Take none of the art yet, and then only what the elements `kept` need.

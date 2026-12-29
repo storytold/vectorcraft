@@ -475,12 +475,14 @@ fn a_use_in_unused_defs_gives_no_link_warning() {
 }
 
 #[test]
-fn an_unselected_switch_branch_gives_no_link_warning() {
-    let art = r##"<switch><rect width="9" height="9"/><a href="https://example.com/a" clip-path="url(#c)" mask="url(#m)">
-        <rect width="9" height="9"/></a></switch>"##;
-    let (d, warnings) = import_with_report(&shown_twice("", art)).unwrap();
-    assert!(urls(&d).is_empty());
-    assert!(warnings.is_empty(), "{warnings:?}");
+fn art_that_is_not_shown_gives_no_link_warning() {
+    let link = r##"<a href="https://example.com/a" clip-path="url(#c)" mask="url(#m)"><rect width="9" height="9"/></a>"##;
+    let drawn = r#"<rect width="9" height="9"/>"#;
+    for art in [format!("<switch>{drawn}{link}</switch>"), format!(r#"{drawn}<g requiredExtensions="http://example.com/none">{link}</g>"#)] {
+        let (d, warnings) = import_with_report(&shown_twice("", &art)).unwrap();
+        assert!(urls(&d).is_empty(), "{art}");
+        assert!(warnings.is_empty(), "{art}: {warnings:?}");
+    }
 }
 
 /// The link of an object in a symbol comes back from an exported SVG.

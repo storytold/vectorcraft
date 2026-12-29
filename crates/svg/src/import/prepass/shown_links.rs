@@ -3,7 +3,12 @@
 //! when that property is available. Import ignores the marks.
 
 use super::{Edits, Found, HashMap, HashSet, OWN_LOOK, XNode, css, end_of_root, href, id_styles, roxmltree, rules_reach_styles};
-use crate::import::{budget::svg_name, circles::is_span, circles::outside::switch_child, linked_uses::url_ids};
+use crate::import::{
+    budget::svg_name,
+    circles::is_span,
+    circles::outside::switch_child,
+    linked_uses::{is_rejected, url_ids},
+};
 
 /// How many more levels the marks can make the SVG nest: a mark, and the shape in it.
 pub(super) const DEPTH: usize = 2;
@@ -31,7 +36,7 @@ fn shown<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> Vec<(XNode<'a, 'i>, &'a st
     let mut copied = HashMap::new();
     // Visit the drawing first so a copy reached from both walks can still warrant a warning.
     while let Some(((n, in_copy), certain)) = todo.pop().map(|at| (at, true)).or_else(|| maybe.pop().map(|at| (at, false))) {
-        if !seen.insert((n.id(), in_copy)) {
+        if is_rejected(n) || !seen.insert((n.id(), in_copy)) {
             continue;
         }
         if in_copy {
