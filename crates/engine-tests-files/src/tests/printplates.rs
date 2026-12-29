@@ -788,6 +788,14 @@ fn an_expanded_gradient_prints_on_its_own_plates() {
                 "a hard edge",
                 json!({"stops": [{"offset": 0, "swatch": "Red Ink"}, {"offset": 0.55, "swatch": "Red Ink", "tint": 40}, {"offset": 0.55, "swatch": "Blue Ink"}, {"offset": 1, "color": {"gray": 0}}]}),
             ),
+            (
+                "opaque before the first stop",
+                json!({"stops": [{"offset": 0.4, "swatch": "Red Ink"}, {"offset": 0.4, "swatch": "Red Ink", "opacity": 20}, {"offset": 1, "swatch": "Red Ink", "opacity": 20}]}),
+            ),
+            (
+                "opaque past the last stop",
+                json!({"stops": [{"offset": 0, "swatch": "Red Ink", "opacity": 20}, {"offset": 0.6, "swatch": "Red Ink", "opacity": 20}, {"offset": 0.6, "swatch": "Red Ink"}]}),
+            ),
         ];
         for (name, gradient) in gradients {
             // The canvas of a CMYK document mixes screen colors at a moved midpoint, not inks.
