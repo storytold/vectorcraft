@@ -8,7 +8,7 @@ use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, pattern};
 use vectorcraft_engine_base::{EngineError, Result};
 
-use crate::own_paint::{PaintScope, before_samples};
+use crate::own_paint::{PaintScope, before_samples, repeats_sampled};
 use crate::symbols::InstanceClip;
 
 /// Fresh-id deep copies of `nodes`.
@@ -68,6 +68,17 @@ pub fn holds_repeat(n: &Node) -> bool {
     found
 }
 
+/// The Repeats in `n`, itself included.
+pub fn repeats_in(n: &Node) -> Vec<NodeId> {
+    let mut ids = vec![];
+    n.walk(&mut |c| {
+        if pattern::is_repeat(c) {
+            ids.push(c.id);
+        }
+    });
+    ids
+}
+
 pub struct RepeatExpansion<'a> {
     placed: &'a mut HashSet<NodeId>,
     copies_left: usize,
@@ -78,6 +89,8 @@ pub struct RepeatExpansion<'a> {
     /// The objects that stay as they are to keep the look of the art; `None` when Expand refuses them
     /// instead. `scope` is what the groups around the art being expanded do to it.
     pub kept: Option<HashSet<NodeId>>,
+    /// The Repeats in the copies that are left to the envelope around them.
+    pub left_to_envelopes: HashSet<NodeId>,
     /// Whether placing selected sources leaves group paint that reaches a changed Repeat.
     pub(crate) painted_over: bool,
     scope: PaintScope,
@@ -92,6 +105,7 @@ impl<'a> RepeatExpansion<'a> {
             linked_sampled_symbols: Vec::new(),
             painting: false,
             kept: Some(HashSet::new()),
+            left_to_envelopes: HashSet::new(),
             painted_over: false,
             scope: PaintScope::default(),
         }
@@ -100,6 +114,16 @@ impl<'a> RepeatExpansion<'a> {
     /// Whether `n` stays as it is.
     fn stays(&self, n: &Node) -> bool {
         self.kept.as_ref().is_some_and(|kept| kept.contains(&n.id))
+    }
+
+    /// Whether Repeat `n` at `clip` is left to an envelope around it, because its copies can become art of
+    /// symbol instances. Notes it with the Repeats in it.
+    fn leave_to_envelope(&mut self, n: &Node, clip: InstanceClip) -> bool {
+        let left = clip.bends_art() && repeats_sampled(n);
+        if left {
+            self.left_to_envelopes.extend(repeats_in(n));
+        }
+        left
     }
 
     /// Prepare `art`, new art at the current scope, for expanding what is in it, the Repeats too with
@@ -256,7 +280,7 @@ impl<'a> RepeatExpansion<'a> {
     // Lay out live Repeats before touching their sources. Repeat Expand leaves a
     // nested Repeat live, including the sampled paint on its source instances.
     // `clip` is the place of `art`: sampled instances that add nothing to a clipping region
-    // stay linked, since their art would add to it.
+    // stay linked, since their art would add to it, and so do those that an envelope bends.
     // `check_paint` tracks whether clipboard expansion checks paint in this visible branch.
     fn finish_copies(
         &mut self,
@@ -272,7 +296,7 @@ impl<'a> RepeatExpansion<'a> {
         }
         let original_id = art.id;
         let stays = self.stays(art);
-        let linked = clip.adds_nothing || stays;
+        let linked = clip.adds_nothing || clip.bends_art() || stays;
         let placed_depth = if linked { depth } else { crate::symbols::expand_colored_instance(d, art, &mut self.symbols_left, depth)? };
         let check_paint = check_paint && art.visible;
         if placed_depth != depth {
@@ -303,7 +327,7 @@ impl<'a> RepeatExpansion<'a> {
             });
         }
         if pattern::is_repeat(art) {
-            if !nested || self.stays(art) {
+            if !nested || self.stays(art) || self.leave_to_envelope(art, clip) {
                 return Ok(());
             }
             if check_paint {

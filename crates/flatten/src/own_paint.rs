@@ -199,10 +199,11 @@ pub fn outlines_add_shapes(n: &Node) -> bool {
         || layout().glyphs.iter().any(|g| g.colour.is_some())
 }
 
-/// Does expanding this Repeat make art of sampled symbols outside its nested Repeats?
+/// Does expanding this Repeat make art of sampled symbols outside its nested Repeats? Those in an envelope
+/// stay linked.
 fn samples_outside_repeats(n: &Node) -> bool {
     fn makes_art(n: &Node, samples: bool) -> bool {
-        !matches!(n.kind, NodeKind::Repeat(_))
+        !matches!(n.kind, NodeKind::Repeat(_) | NodeKind::Envelope { .. })
             && (sampling_makes_art(n, samples) || n.children().into_iter().flatten().any(|c| makes_art(c, samples)))
     }
     matches!(&n.kind, NodeKind::Repeat(spec) if spec.source.iter().any(|c| makes_art(c, spec.samples_colors())))

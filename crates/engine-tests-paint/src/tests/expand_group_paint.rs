@@ -1291,6 +1291,33 @@ fn expanding_an_envelope_of_instances_keeps_its_look() {
     }
 }
 
+/// The envelopes in the copies of a Repeat map from the squares that stand for the instances in them too. Expand
+/// makes art of all of it, and Repeat Expand leaves the instances in the envelopes linked.
+#[test]
+fn expanding_a_repeat_around_an_envelope_of_instances_keeps_its_look() {
+    let mut sampled = Node::clone(&dot(103, 70.0, 20.0));
+    sampled.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+    let repeated = Node::new(NodeId(104), NodeKind::Repeat(RepeatSpec::mirror(vec![Arc::new(sampled.clone())], 90.0, 5.0)));
+    for (what, content, live) in [("instance", sampled, (2, 0)), ("Repeat", repeated, (2, 2))] {
+        let envelope = Arc::new(envelope_around(102, content));
+        let repeat = || Node::new(NodeId(110), NodeKind::Repeat(RepeatSpec::mirror(vec![envelope.clone()], 90.0, 15.0)));
+        let group = painted_group(100, vec![square(101, 20.0, 120.0), Arc::new(repeat())]);
+        for (art, selected, converted) in [(repeat(), 110, vec![]), (group, 100, vec![NodeId(100)])] {
+            let mut s = holding(vec![art], &[selected]);
+            let reply = command_keeps_shapes(&mut s, "object.expand", json!({}), &converted, what);
+            assert_eq!((envelope_objects(&s), live_objects(&s)), (0, (0, 0)), "{what}: expanded");
+            assert!(reply["linkedSampledSymbols"].is_null(), "{what}: {reply}");
+        }
+
+        let mut s = holding(vec![repeat()], &[110]);
+        let reply = command_keeps_shapes(&mut s, "object.repeat.expand", json!({}), &[], what);
+        assert_eq!((envelope_objects(&s), live_objects(&s)), (2, live), "{what}: the envelopes keep what they hold");
+        // A Repeat in a copy is left as it is, and what is in it is not reported.
+        let linked = reply["linkedSampledSymbols"].as_array().map_or(0, Vec::len);
+        assert_eq!(linked, if live.1 == 0 { 2 } else { 0 }, "{what}: {reply}");
+    }
+}
+
 #[test]
 fn expanding_an_envelope_in_a_reshaped_painted_group_leaves_it() {
     for (what, envelope) in envelopes(102) {
@@ -1312,8 +1339,8 @@ fn expanding_an_envelope_in_a_reshaped_painted_group_leaves_it() {
     }
 }
 
-/// The live ellipse and the type in an envelope that stays are as they were, while Expand outlines the type
-/// beside it.
+/// The live ellipse, the type, the symbol instance and the Repeat of an instance with a sampled color in an
+/// envelope that stays are as they were, while Expand outlines the type beside it.
 #[test]
 fn expand_leaves_what_an_envelope_that_stays_holds() {
     let mut s = holding(vec![], &[]);
@@ -1325,17 +1352,18 @@ fn expand_leaves_what_an_envelope_that_stays_holds() {
         let style = CharStyle { font_family: vectorcraft_text::FALLBACK_FAMILY.into(), size: 30.0, ..CharStyle::default() };
         Node::new(NodeId(id), NodeKind::Text(Box::new(TextObject::point(Point::new(90.0, y), "HE", style))))
     };
-    let mut s = holding(vec![Node::group(NodeId(103), vec![Arc::new(ellipse), Arc::new(letters(105, 90.0))])], &[103]);
-    let made = run(&mut s, "object.envelope.makeWithMesh", json!({"rows": 1, "cols": 1}));
-    let mut envelope = node(&s, NodeId(made["ids"][0].as_u64().or(made["id"].as_u64()).unwrap()));
-    envelope.id = NodeId(102);
+    let mut sampled = Node::clone(&dot(107, 90.0, 100.0));
+    sampled.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+    let repeat = Node::new(NodeId(108), NodeKind::Repeat(RepeatSpec::mirror(vec![Arc::new(sampled)], 90.0, 5.0)));
+    let content = vec![Arc::new(ellipse), Arc::new(letters(105, 90.0)), dot(106, 40.0, 100.0), Arc::new(repeat)];
+    let envelope = envelope_around(102, Node::group(NodeId(103), content));
 
     let mut group = painted_group(100, vec![square(101, 20.0, 20.0), Arc::new(envelope)]);
     group.appearance.effects.push(effect("path.offsetPath", json!({"offset": 4})));
     let mut s = holding(vec![group, letters(110, 180.0)], &[102, 110]);
     let before = node(&s, NodeId(102));
     let reply = run(&mut s, "object.expand", json!({"fill": false, "stroke": false}));
-    assert_eq!(reply["leftLive"], json!([102]), "{reply}");
+    assert_eq!(reply["leftLive"], json!([108, 102]), "{reply}");
     assert!(node(&s, NodeId(102)) == before, "the envelope and its contents are as they were");
     assert_eq!(text_objects(&s), 1, "the type beside the envelope is outlined");
 }

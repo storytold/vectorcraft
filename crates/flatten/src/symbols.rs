@@ -216,6 +216,13 @@ pub struct InstanceClip {
 }
 
 impl InstanceClip {
+    /// Whether an envelope around the object bends the art of an instance at this place. The envelope maps
+    /// its contents from bounds that have an instance as a square of a fixed size, so the instance becomes
+    /// art together with the envelope, and stays an instance before that.
+    pub(crate) fn bends_art(self) -> bool {
+        self.in_envelope && !self.adds_nothing
+    }
+
     /// The place of object `id` of `d`.
     pub fn of(d: &Document, id: NodeId) -> Self {
         let mut clip = Self::default();

@@ -11,6 +11,7 @@ use vectorcraft_flatten::own_paint::{
     PaintScope, before_leaving, changes_shapes, collect_reaching_paint, is_replaced_live, kept_under, painted_roots, put_painted, repeats_sampled,
 };
 pub(super) use vectorcraft_flatten::own_paint::{before_placed, is_placed};
+use vectorcraft_flatten::repeats::repeats_in;
 
 use super::super::brushsym::{InstanceClip, expandable_instances, instances_fit, instances_outside_envelopes, sampling_makes_art};
 use super::super::edit::selected_roots;
@@ -68,13 +69,13 @@ pub(super) fn paint_to_art<'d>(d: &'d Document, roots: &[NodeId]) -> Vec<&'d App
     out
 }
 
-/// The Repeats in the envelopes under `roots` of `d` whose copies can become art of symbol instances. They
-/// expand with the envelope, which maps its contents from bounds that have an instance as a square of a fixed
-/// size. Instances in a clipping path stay linked, so the Repeats there are left out.
-pub(super) fn sampled_repeats_in_envelopes(d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
-    fn collect(d: &Document, n: &Node, enveloped: bool, out: &mut Vec<NodeId>) {
+/// The Repeats in the envelopes under `roots` of `d` whose copies can become art of symbol instances, with the
+/// Repeats in them. They expand with the envelope, which maps its contents from bounds that have an instance as
+/// a square of a fixed size. Instances in a clipping path stay linked, so the Repeats there are left out.
+pub(super) fn sampled_repeats_in_envelopes(d: &Document, roots: &[NodeId]) -> HashSet<NodeId> {
+    fn collect(d: &Document, n: &Node, enveloped: bool, out: &mut HashSet<NodeId>) {
         if enveloped && repeats_sampled(n) && !InstanceClip::of(d, n.id).adds_nothing {
-            out.push(n.id);
+            out.extend(repeats_in(n));
             return;
         }
         let enveloped = enveloped || matches!(n.kind, NodeKind::Envelope { .. });
@@ -82,7 +83,7 @@ pub(super) fn sampled_repeats_in_envelopes(d: &Document, roots: &[NodeId]) -> Ve
             collect(d, c, enveloped, out);
         }
     }
-    let mut out = vec![];
+    let mut out = HashSet::new();
     for n in roots.iter().filter_map(|id| d.node(*id)) {
         collect(d, n, false, &mut out);
     }
@@ -266,7 +267,35 @@ pub(in crate::cmd) fn report_left_because(reply: &mut Value, left: &[NodeId], re
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
+    use craft_geom::{Affine, Rect, shapes};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::live::EnvelopeKind;
+    use vectorcraft_doc::{Appearance, RepeatSpec};
+
     use super::*;
+
+    /// A sampled Repeat in an envelope is left to it with the Repeats in it, and not when the envelope is a
+    /// clipping path.
+    #[test]
+    fn sampled_repeats_are_left_to_an_envelope_that_is_no_clipping_path() {
+        let mut dot = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+        dot.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+        let repeat = |id, source| Arc::new(Node::new(NodeId(id), NodeKind::Repeat(RepeatSpec::mirror(vec![source], 90.0, 5.0))));
+        let content = vec![repeat(3, repeat(2, Arc::new(dot)))];
+        let kind = Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 20.0, h: 0.0, v: 0.0, horizontal: true, version: 0 });
+        let envelope = NodeKind::Envelope { content, kind, fidelity: 50.0, editing: false, options: Default::default(), frame: Default::default() };
+        let square = Node::path(NodeId(5), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
+        for (clips, left) in [(false, HashSet::from([NodeId(2), NodeId(3)])), (true, HashSet::new())] {
+            let mut group = Node::group(NodeId(6), vec![Arc::new(Node::new(NodeId(4), envelope.clone())), Arc::new(square.clone())]);
+            group.set_clips(clips);
+            let mut d = Document::new(100.0, 100.0);
+            d.raise_next_id(100);
+            let group = d.insert(d.default_layer(), 0, group).unwrap();
+            assert_eq!(sampled_repeats_in_envelopes(&d, &[group]), left, "clips: {clips}");
+        }
+    }
 
     #[test]
     fn left_live_extends_the_separate_warnings() {

@@ -203,7 +203,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Repeat",
             [],
             None,
-            "{ids?: Repeat ids (default: selection)} replace the repeats by groups of their instances, keeping each repeat's effects, transparency and object attributes, with Knockout Group off with a visible 3D effect and where the repeat's setting would make the instances knock each other out; sampled symbol colors become editable artwork, with copies in perspective, with visible fill or stroke effects, in a clipping path (where a symbol instance adds nothing to the region), or in a group whose own fill or stroke would paint their art and can't become paths, kept linked. Where the own fills and strokes of a group around a repeat would paint other shapes, they become paths among its members first; where they can't (such as under an effect that reshapes the members), the repeat stays, and the command fails when all of them do → {ids, linkedSampledSymbols?, leftLive?: [the repeats that stay], warning?: copies stayed linked, repeats stayed, or editable artwork lost text wrap options because wrapping text around it would take too much work, joined by \"; \", warningDetails?: the same warnings as separate strings in order}",
+            "{ids?: Repeat ids (default: selection)} replace the repeats by groups of their instances, keeping each repeat's effects, transparency and object attributes, with Knockout Group off with a visible 3D effect and where the repeat's setting would make the instances knock each other out; sampled symbol colors become editable artwork, with copies in perspective, with visible fill or stroke effects, in a clipping path (where a symbol instance adds nothing to the region), in an envelope (which maps an instance from a square of a fixed size and not from its art), or in a group whose own fill or stroke would paint their art and can't become paths, kept linked. Where the own fills and strokes of a group around a repeat would paint other shapes, they become paths among its members first; where they can't (such as under an effect that reshapes the members), the repeat stays, and the command fails when all of them do → {ids, linkedSampledSymbols?, leftLive?: [the repeats that stay], warning?: copies stayed linked, repeats stayed, or editable artwork lost text wrap options because wrapping text around it would take too much work, joined by \"; \", warningDetails?: the same warnings as separate strings in order}",
             has_repeat,
             repeat_expand
         ),
@@ -1446,8 +1446,8 @@ fn repeat_expand(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn report_linked_sampled_symbols(reply: &mut Value, ids: &[NodeId]) {
     if !ids.is_empty() {
-        let warning = "Sampled symbol copies in perspective, in a clipping path, in a group whose fill or stroke would paint them, or with visible \
-                       fill or stroke effects remain linked.";
+        let warning = "Sampled symbol copies in perspective, in a clipping path, in an envelope, in a group whose fill or stroke would \
+                       paint them, or with visible fill or stroke effects remain linked.";
         reply["linkedSampledSymbols"] = json!(ids.iter().map(|id| id.0).collect::<Vec<_>>());
         reply["warning"] = json!(warning);
         reply["warningDetails"] = json!([warning]);
@@ -1456,12 +1456,14 @@ pub(super) fn report_linked_sampled_symbols(reply: &mut Value, ids: &[NodeId]) {
 
 /// Object › Expand: replace all Repeats below the selected roots with their placed copies, but those in
 /// `kept`, which gets the objects in the copies that stay as they are too. Without `kept`, Expand
-/// refuses such objects. Return the sampled instances that stay linked.
+/// refuses such objects. The Repeats in `enveloped` are left to the envelopes around them, and it gets those
+/// in the copies. Return the sampled instances that stay linked.
 pub(super) fn expand_repeats(
     d: &mut Document,
     roots: &[NodeId],
     placed: &mut HashSet<NodeId>,
     kept: Option<&mut HashSet<NodeId>>,
+    enveloped: &mut HashSet<NodeId>,
 ) -> Result<Vec<NodeId>> {
     fn gather(n: &Node, out: &mut Vec<NodeId>) {
         if pattern::is_repeat(n) {
@@ -1478,6 +1480,7 @@ pub(super) fn expand_repeats(
     }
     let mut work = RepeatExpansion::new(placed);
     work.painting = kept.is_none();
+    reps.retain(|id| !enveloped.contains(id));
     if let Some(kept) = &kept {
         reps.retain(|id| !kept.contains(id));
     }
@@ -1485,6 +1488,7 @@ pub(super) fn expand_repeats(
     for id in reps {
         work.replace(d, id, true)?;
     }
+    enveloped.extend(work.left_to_envelopes.drain());
     if let (Some(kept), Some(all)) = (kept, work.kept.take()) {
         *kept = all;
     }
@@ -1658,7 +1662,7 @@ mod expansion_tests {
     }
 
     /// The clipping path of a clip group among the copies keeps its sampled instance, and the art it
-    /// clips does not, also in an envelope. In an envelope that is a clipping path both stay.
+    /// clips does not. In an envelope both stay, in a clipping path or not.
     #[test]
     fn a_sampled_instance_that_clips_among_the_copies_stays_linked() {
         let mut doc = Document::new(100.0, 100.0);
@@ -1691,14 +1695,16 @@ mod expansion_tests {
         }
         let stays = |group: &Node| [0, 1].map(|i| matches!(group.children().unwrap()[i].kind, NodeKind::SymbolInstance { .. }));
         assert_eq!(stays(&group), [true, false]);
-        assert_eq!(stays(&envelope.children().unwrap()[0]), [true, false]);
+        assert_eq!(stays(&envelope.children().unwrap()[0]), [true, true]);
 
         let envelope_id = clipping_envelope.id;
         let art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
         let mut holder = Node::group(doc.alloc_id(), vec![Arc::new(clipping_envelope), Arc::new(art)]);
         holder.set_clips(true);
         let holder = doc.insert(doc.default_layer(), 0, holder).unwrap();
-        expand_repeats(&mut doc, &[holder], &mut HashSet::new(), Some(&mut HashSet::new())).unwrap();
+        let mut enveloped = HashSet::new();
+        expand_repeats(&mut doc, &[holder], &mut HashSet::new(), Some(&mut HashSet::new()), &mut enveloped).unwrap();
+        assert_eq!(enveloped, HashSet::new(), "the Repeat in a clipping path expands");
         let mut instances = 0;
         doc.node(envelope_id).unwrap().walk(&mut |node| {
             assert!(!matches!(node.kind, NodeKind::Path { .. }));
@@ -1707,6 +1713,46 @@ mod expansion_tests {
             }
         });
         assert_eq!(instances, 4);
+    }
+
+    /// Repeat Expand on a Repeat in an envelope leaves its sampled copies as instances, from which the
+    /// envelope maps.
+    #[test]
+    fn a_repeat_expanded_in_an_envelope_keeps_its_sampled_copies_linked() {
+        let mut doc = Document::new(100.0, 100.0);
+        let sampled = sampled_instance(&mut doc);
+        let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::mirror(vec![Arc::new(sampled)], 90.0, 0.0)));
+        let id = repeat.id;
+        for (enveloped, linked) in [(false, 0), (true, 2)] {
+            let mut doc = doc.clone();
+            let art = if enveloped {
+                let kind =
+                    vectorcraft_doc::live::EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+                let envelope = NodeKind::Envelope {
+                    content: vec![Arc::new(repeat.clone())],
+                    kind: Box::new(kind),
+                    fidelity: 50.0,
+                    editing: false,
+                    options: Default::default(),
+                    frame: Default::default(),
+                };
+                Node::new(doc.alloc_id(), envelope)
+            } else {
+                repeat.clone()
+            };
+            doc.insert(doc.default_layer(), 0, art).unwrap();
+            let mut placed = HashSet::new();
+            let mut work = RepeatExpansion::new(&mut placed);
+            work.replace(&mut doc, id, false).unwrap();
+            let mut instances = vec![];
+            doc.node(id).unwrap().walk(&mut |n| {
+                if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+                    instances.push(n.id);
+                }
+            });
+            assert_eq!(instances.len(), linked, "in an envelope: {enveloped}");
+            assert_eq!(work.into_linked(), instances, "in an envelope: {enveloped}");
+        }
     }
 
     /// The envelope around a nested Repeat becomes its art. Type in it that is a clipping path, which
