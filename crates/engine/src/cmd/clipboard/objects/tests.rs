@@ -4228,6 +4228,44 @@ fn pngs_count_the_steps_of_a_blend_in_a_repeater_of_a_slanted_symbol() {
     }
 }
 
+/// A Repeater that is the source of another one in a slanted symbol lays its copies out for the slant and then for
+/// the turned copy of the outer one, which gives it other cells than one placement by both.
+#[test]
+fn pngs_count_the_copies_of_a_repeater_in_a_turned_copy_of_a_slanted_one() {
+    use vectorcraft_doc::pattern::place_art;
+    use vectorcraft_doc::{RepeatKind, RepeatSpec};
+
+    let boundary = |id: u64, bounds: Rect| Arc::new(path(id, shapes::rectangle(bounds), vec![]));
+    let inner = RepeatSpec::repeater(vec![Arc::new(small_square(1, 0.0))], boundary(2, Rect::new(-101.0, -103.0, 102.0, 104.0)));
+    let inner = Node::new(NodeId(3), NodeKind::Repeat(inner));
+    let mut outer = RepeatSpec::repeater(vec![Arc::new(inner)], boundary(4, Rect::new(-400.0, -410.0, 400.0, 410.0)));
+    let RepeatKind::Repeater(grid) = &mut outer.kind else { panic!("a Repeater") };
+    grid.copy_rotation = 90.0;
+    let mut clip = doubling_symbols(0);
+    clip.symbols[0].art = Arc::new(Node::new(NodeId(5), NodeKind::Repeat(outer.clone())));
+    let doc = clip.to_document();
+    let slant = Affine::new([1.0, 1.0, 0.0, 1.0, 0.0, 0.0]);
+
+    let mut drawn = outer.clone();
+    drawn.transform(slant, false);
+    let copies = drawn.transforms_by_source(Some(&doc));
+    let (first, _) = copies[0];
+    let made = |source: &Node, placed: Affine| {
+        let mut copy = source.clone();
+        place_art(&mut copy, placed, false);
+        let NodeKind::Repeat(repeat) = &copy.kind else { panic!("a Repeater") };
+        repeat.instances(Some(&doc)) as u64
+    };
+    let in_order = made(&drawn.repeated()[0], first);
+    assert_ne!(in_order, made(&outer.repeated()[0], first * slant), "the cells differ from those of one placement");
+    // The instance, the outer Repeater, a group of the inner one, its boundary, and a group of a square for each
+    // of its copies, and the outer boundary.
+    let objects = 2 + copies.len() as u64 * (1 + 1 + 2 * in_order + 1) + 1;
+    assert!(objects > 512, "a PNG counts at least 512 objects");
+    let instance = Node::new(NodeId(20), NodeKind::SymbolInstance { symbol: "S0".into(), xf: slant });
+    assert_png_objects(&doc, &instance, false, objects, "a turned copy");
+}
+
 /// A step between a Repeater and a key of other proportions stretches the Repeater unevenly, so the blends in it
 /// count the most steps there can be.
 #[test]
@@ -4330,7 +4368,6 @@ fn pngs_count_the_one_source_that_each_repeater_copy_draws() {
     let boundary = Arc::new(path(4, shapes::rectangle(Rect::new(-200.0, -150.0, 400.0, 160.0)), vec![]));
     let squares = Node::group(NodeId(3), (0..51_u32).map(|k| Arc::new(small_square(100 + u64::from(k), 4.0 * f64::from(k)))).collect());
     let blended = blend(3, vec![small_square(1, 0.0), small_square(2, 200.0)], BlendSpacing::Distance(4.0));
-    // The blend counts as itself, two keys and 49 steps, and the group as itself and its members.
     // Black over the left half of the boundary, and white over the right one.
     let halves = Affine::translate((-200.0, -150.0)) * Affine::scale_non_uniform(300.0, 310.0);
     let sample = Arc::new(BackdropSample::new(2, 1, halves, vec![[0; 3], [255; 3]]).unwrap());
@@ -4346,6 +4383,7 @@ fn pngs_count_the_one_source_that_each_repeater_copy_draws() {
             let [small, large] = [0, 1].map(|index| placements.iter().filter(|(_, source)| *source == Some(index)).count() as u64);
             assert!(small > 0 && large > 0, "{what}: {small} and {large} copies");
             assert_eq!(small + large, placements.len() as u64, "{what}");
+            // The blend counts as itself, two keys and 49 steps, and the group as itself and its members.
             let objects = 1 + small * (1 + 1) + large * (1 + 52) + 1;
             assert!(objects > 512, "a PNG counts at least 512 objects");
             assert_png_objects(&doc, &Node::new(NodeId(9002), NodeKind::Repeat(spec)), true, objects, &what);

@@ -107,51 +107,84 @@ enum ShownArt {
     AnyColors,
 }
 
-/// How unevenly an object is stretched. It is the same for placements that differ only by a turn, a
-/// reflection, a move or an even scale, since a Repeater lays its copies out alike in all of them. The bits of
-/// `k` and `s`, for a placement that takes the axes to (1, 0) and (`k`, `s`).
+/// The uneven placements of a Repeater that are told apart: one of the symbol art, and one for each Repeater
+/// around it. More of them count as one placement with the last, which can give a Repeater other cells than drawn.
+const UNEVEN_PLACEMENTS: usize = 3;
+
+/// How unevenly an object is stretched, by up to [`UNEVEN_PLACEMENTS`] placements in the order in which they apply,
+/// with [`Self::EVEN`] after the last one. A Repeater keeps no skew: it lays its copies out along its own axes
+/// after each placement, so two placements can give it other cells than the product of them. Each entry has the
+/// bits of `k` and `s`, for a placement that takes the axes to (1, 0) and (`k`, `s`). It is the same for placements
+/// that differ only by a turn, a reflection, a move or an even scale, since a Repeater lays its copies out alike in
+/// all of them.
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-struct Shear([u32; 2]);
+struct Shear([[u32; 2]; UNEVEN_PLACEMENTS]);
 
 impl Shear {
+    /// A placement that does not stretch unevenly.
+    const EVEN: [u32; 2] = [0.0_f32.to_bits(), 1.0_f32.to_bits()];
     /// Not stretched unevenly.
-    const NONE: Self = Self([0.0_f32.to_bits(), 1.0_f32.to_bits()]);
+    const NONE: Self = Self([Self::EVEN; UNEVEN_PLACEMENTS]);
     /// Stretched in a way that is not known.
-    const UNKNOWN: Self = Self([u32::MAX; 2]);
+    const UNKNOWN: Self = Self([[u32::MAX; 2]; UNEVEN_PLACEMENTS]);
 
-    /// How `xf` stretches. [`Self::NONE`] when it flattens the art, which then draws nothing.
-    fn of(xf: Affine) -> Self {
+    /// How `xf` stretches. [`Self::EVEN`] when it flattens the art, which then draws nothing.
+    fn stretch(xf: Affine) -> [u32; 2] {
         let [a, b, c, d, _, _] = xf.as_coeffs();
         let across = a * a + b * b;
         let near = |value: f64, whole: f64| if (value - whole).abs() <= 1e-9 { whole } else { value };
         let (k, s) = (near((a * c + b * d) / across, 0.0) as f32, near((a * d - b * c).abs() / across, 1.0) as f32);
-        if k.is_finite() && s.is_finite() && s > 0.0 { Self([k.to_bits(), s.to_bits()]) } else { Self::NONE }
+        if k.is_finite() && s.is_finite() && s > 0.0 { [k.to_bits(), s.to_bits()] } else { Self::EVEN }
     }
 
-    /// The placement with this shear that keeps the direction and the length of the x axis, or `None` for one
-    /// that is not known.
+    /// The placement of `entry` that keeps the direction and the length of the x axis.
+    fn entry_placement(entry: [u32; 2]) -> Affine {
+        let [k, s] = entry.map(|bits| f64::from(f32::from_bits(bits)));
+        Affine::new([1.0, 0.0, k, s, 0.0, 0.0])
+    }
+
+    /// The shear of an object stretched so that `xf` then places. The last entry takes the product of all
+    /// placements past [`UNEVEN_PLACEMENTS`].
+    fn then(self, xf: Affine) -> Self {
+        let stretch = Self::stretch(xf);
+        if self == Self::UNKNOWN || stretch == Self::EVEN {
+            return self;
+        }
+        let Self(mut entries) = self;
+        if let Some(free) = entries.iter_mut().find(|entry| **entry == Self::EVEN) {
+            *free = stretch;
+        } else if let Some(last) = entries.last_mut() {
+            *last = Self::stretch(xf * Self::entry_placement(*last));
+        }
+        Self(entries)
+    }
+
+    /// The uneven placements in order.
+    fn placements(self) -> impl Iterator<Item = Affine> {
+        self.0.into_iter().filter(|entry| *entry != Self::EVEN).map(Self::entry_placement)
+    }
+
+    /// The product of [`Self::placements`], or `None` when the shear is not known.
     fn placement(self) -> Option<Affine> {
-        let [k, s] = self.0.map(|bits| f64::from(f32::from_bits(bits)));
-        (self != Self::UNKNOWN).then(|| Affine::new([1.0, 0.0, k, s, 0.0, 0.0]))
+        (self != Self::UNKNOWN).then(|| self.placements().fold(Affine::IDENTITY, |placed, next| next * placed))
     }
 
-    /// The shear of art placed by `xf` in art stretched so.
+    /// The shear of art placed by `xf` in art stretched so. An instance or type takes the product of all
+    /// placements before it places its art.
     fn around(self, xf: Affine) -> Self {
-        self.placement().map_or(Self::UNKNOWN, |outer| Self::of(outer * xf))
+        self.placement().map_or(Self::UNKNOWN, |outer| Self::NONE.then(outer * xf))
     }
 
     /// `repeat` stretched so. A Repeater then fits its sources to its cells and fills its boundary again. Other
     /// Repeats make the same copies. With [`Self::UNKNOWN`] a Repeater counts the copies that it makes
     /// at its own proportions, an estimate that can be too low.
     fn stretched(self, repeat: &RepeatSpec) -> Cow<'_, RepeatSpec> {
-        match self.placement() {
-            Some(xf) if self != Self::NONE && matches!(repeat.kind, RepeatKind::Repeater(_)) => {
-                let mut stretched = repeat.clone();
-                stretched.transform(xf, false);
-                Cow::Owned(stretched)
-            }
-            _ => Cow::Borrowed(repeat),
+        if self == Self::NONE || self == Self::UNKNOWN || !matches!(repeat.kind, RepeatKind::Repeater(_)) {
+            return Cow::Borrowed(repeat);
         }
+        let mut stretched = repeat.clone();
+        self.placements().for_each(|xf| stretched.transform(xf, false));
+        Cow::Owned(stretched)
     }
 }
 
@@ -218,7 +251,7 @@ impl Counted {
     }
 
     /// A copy that a Repeat stretched by [`Self::shear`] places by `xf`, next to the Repeat itself. The Repeat
-    /// is stretched first, and `xf` moves the stretched source. `self` has a scale of 1.
+    /// is stretched first, and `xf` then places the stretched source ([`Shear::then`]). `self` has a scale of 1.
     fn copy(self, xf: Affine) -> Self {
         let Some(first) = self.shear.placement() else {
             // The cells can give the copies any size.
@@ -226,7 +259,7 @@ impl Counted {
         };
         let sized = self.resized(max_stretch(xf * first) / max_stretch(first));
         let placed = self.through(xf);
-        Self { scale: sized.scale, smaller: sized.smaller || placed.smaller, shear: Shear::of(xf * first), ..placed }
+        Self { scale: sized.scale, smaller: sized.smaller || placed.smaller, shear: self.shear.then(xf), ..placed }
     }
 
     /// The scale, or one that gives a Blend spaced by distance the most steps past the largest.

@@ -997,8 +997,10 @@ fn the_brushed_strokes_of_a_group_leave_out_those_of_members_with_its_id() {
     s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
     scatter_of_type(&mut s, "Words", "Nonexistent Sans Probe");
     let d = &s.doc().unwrap().doc;
+    // The strokes of the group are 2 pt wide, and those of its members 1 pt.
     let brushed = |mut n: Node| {
-        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+        let width = if n.children().is_some() { 2.0 } else { 1.0 };
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), width);
         stroke.brush = Some("Words".into());
         n.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() }.into();
         n
@@ -1015,6 +1017,20 @@ fn the_brushed_strokes_of_a_group_leave_out_those_of_members_with_its_id() {
     });
     assert!(apart.iter().sum::<usize>() > 0, "the own stroke of the group draws the brush");
     assert_eq!(shared, apart, "the copies along its own stroke alone");
+
+    // A clip group among the members, with brushed art in it.
+    for ids in [[1, 2, 3, 4, 5], [0; 5]] {
+        let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(30.0, 30.0, 100.0, 100.0));
+        let mut clip = Node::path(NodeId(ids[2]), shape, Appearance::default());
+        clip.set_clipping_path(true);
+        let mut clipped = Node::group(NodeId(ids[1]), vec![std::sync::Arc::new(clip), square(ids[3], 40.0)]);
+        clipped.set_clips(true);
+        let group = brushed(Node::group(NodeId(ids[0]), vec![std::sync::Arc::new(clipped), square(ids[4], 140.0)]));
+        let mut widths = vec![];
+        vectorcraft_render::each_brushed_stroke(&Default::default(), d, &group, None, &mut |stroke, _, _| widths.push(stroke.width));
+        widths.dedup();
+        assert_eq!(widths, [2.0], "ids {ids:?}: only the own stroke of the group");
+    }
 }
 
 /// The type of a brush on the own stroke of type, a group or a layer is named on a page that shows one
