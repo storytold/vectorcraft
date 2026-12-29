@@ -14379,10 +14379,13 @@ sublayer is kept whole, with its settings.
 `preset` is `high`, `medium` (the default) or `low`; option keys (`balance` 0–100, `lineArtPpi`, `gradientPpi`,
 `textToOutlines`, `strokesToOutlines`, `clipComplexRegions`, `antiAlias`, `preserveAlpha`, `preserveOverprints`)
 override it, at the top level or in `options`. With `antiAlias` off, as in `high`, the areas that become images get hard
-edges, but raster effects such as a Drop Shadow, a glow, a blur or a Feather, and images with partly transparent pixels, keep
-their fades. The rest of the art in the same image then has smooth edges too. When the command outlines type or replaces a symbol instance with its
-art, type and instances on a perspective plane become the art drawn on the plane, their geometry effects applied before
-the projection. Type that is the clipping path of a group or layer, or in it, still clips by its glyph outlines alone
+edges, but raster effects such as a Drop Shadow, a glow, a blur or a Feather, and images with partly transparent pixels or
+with an image as their opacity mask, keep their fades, also in the tiles of a pattern. A path or type that fades by an
+opacity mask still gets a hard edge. When a
+raster effect or image keeps its fade, the rest of the art in the same flattened image has smooth edges too. When the
+command outlines type or replaces a symbol instance with its art, type and instances on a perspective plane become the
+art drawn on the plane, their geometry effects applied before the projection. Type that is the clipping path of a group
+or layer, or in it, still clips by its glyph outlines alone
 (flat ones for type on a plane), as it does on the canvas: its underline, strikethrough, color glyph art, strokes and
 painted frame do not clip. What type that is itself the clipping path paints becomes art of that group or layer.
 When `textToOutlines` changes selected source text outside a clipping path in a Radial Repeat, Grid Repeat, or
