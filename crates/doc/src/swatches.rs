@@ -388,11 +388,23 @@ pub fn colorizes_transparency_with(paint: &Paint, spot: impl FnOnce(&str) -> boo
 
 /// Is `c` black or white (white, or black alone at 100%)?
 fn black_or_white(c: &Color) -> bool {
-    let (none, full) = (|v: f32| v <= 0.0, |v: f32| v >= 1.0);
-    match *c {
-        Color::Gray { k } => none(k) || full(k),
-        Color::Cmyk { c, m, y, k } => none(c) && none(m) && none(y) && (none(k) || full(k)),
-        Color::Rgb { r, g, b } => [r, g, b].into_iter().all(none) || [r, g, b].into_iter().all(full),
+    let none = |v: f32| v <= 0.0;
+    is_process_black(*c)
+        || match *c {
+            Color::Gray { k } => none(k),
+            Color::Cmyk { c, m, y, k } => [c, m, y, k].into_iter().all(none),
+            Color::Rgb { r, g, b } => [r, g, b].into_iter().all(|v| v >= 1.0),
+            Color::Lab { .. } => false,
+        }
+}
+
+/// Whether the color is black in RGB, Gray, or on the black CMYK plate alone.
+pub fn is_process_black(color: Color) -> bool {
+    let none = |v: f32| v <= 0.0;
+    match color {
+        Color::Gray { k } => k >= 1.0,
+        Color::Cmyk { c, m, y, k } => [c, m, y].into_iter().all(none) && k >= 1.0,
+        Color::Rgb { r, g, b } => [r, g, b].into_iter().all(none),
         Color::Lab { .. } => false,
     }
 }

@@ -54,9 +54,8 @@ pub struct RasterImage {
     /// as Color Settings' CMYK policy has it (the engine's `ImagePolicies` sets it). `None` when
     /// no policy was applied: an object that shows another image already keeps what it has.
     pub embedded_profile: Option<bool>,
-    /// The linked file is black-and-white or gray ([`super::freehand::is_gray`]).
-    /// A palette of grays or a gray PSD with pixels stored in RGB keeps its own look.
-    /// The engine warns if it leaves off see-through white or a color other than black.
+    /// Only the engine's link readers set this when the file is black-and-white or gray
+    /// ([`super::freehand::is_gray`]). False also means the file was not checked.
     pub gray: bool,
 }
 
@@ -138,8 +137,7 @@ pub fn is_raster_image(bytes: &[u8]) -> bool {
 /// limit and convert as those TIFFs do. 8- and 16-bit gray and RGB ones keep the gray or RGB ICC
 /// profile their file embeds, 32-bit RGB ones can carry one made from it, and 32-bit gray ones carry
 /// none ([`psdread::decode_tagged`]).
-/// 1-bit TIFFs compressed with CCITT Group 3, which the decoder can't read either, become RGBA
-/// too ([`vectorcraft_doc::cmyk::group3_tiff_rgba`]).
+/// 1-bit TIFFs compressed with CCITT Group 3 become 8-bit gray.
 /// Grayscale TIFFs with 32-bit offsets and extra channels become RGBA, whether they store their
 /// channels together or one plane per channel. Gray BigTIFFs keep their gray samples and alpha at
 /// their original depth.
@@ -342,7 +340,11 @@ fn decode_raster(bytes: &[u8], shared: Option<&std::sync::Arc<Vec<u8>>>, most: u
     let mut img = match (kind == F::Tiff).then(extra_samples).transpose().map_err(err)?.flatten() {
         Some(img) => image::DynamicImage::ImageRgba8(img),
         None => match (kind == F::Tiff).then(|| vectorcraft_doc::cmyk::group3_tiff_rgba_within(bytes, most)).flatten() {
-            Some(read) => image::DynamicImage::ImageRgba8(read.map_err(err)?),
+            Some(read) => {
+                let fax = read.map_err(err)?;
+                let gray = image::GrayImage::from_fn(fax.width(), fax.height(), |x, y| image::Luma([fax.get_pixel(x, y).0[0]]));
+                image::DynamicImage::ImageLuma8(gray)
+            }
             None => {
                 // The allowance counts the decoded samples and the RGBA pixels they become (#1717).
                 let (w, h, per_pixel) = vectorcraft_doc::decode::decoded_layout(bytes, kind).ok_or_else(|| err("the image's size can't be read"))?;

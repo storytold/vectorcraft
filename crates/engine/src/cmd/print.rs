@@ -783,20 +783,22 @@ fn print_leaves_template_sublayers_out_of_a_symbols_fill() {
 }
 
 fn full_print_art(state: &crate::DocState, which: PrintLayers) -> Document {
-    full_print_art_of(&state.doc, super::links::LinkBase::of(state), which)
+    full_print_art_of(&state.doc, super::links::LinkBase::of(state), which).0
 }
 
 /// [`full_print_art`] of `doc`, whose links are looked for from `base`.
-fn full_print_art_of(doc: &Document, base: super::links::LinkBase<'_>, which: PrintLayers) -> Document {
+fn full_print_art_of(doc: &Document, base: super::links::LinkBase<'_>, which: PrintLayers) -> (Document, Vec<String>) {
     let selected = select_print_layers(doc, which);
     let selected = match selected.with_open_fills_hidden() {
         Cow::Borrowed(_) => selected,
         Cow::Owned(drawn) => drawn,
     };
-    match super::place::document::full_print_documents(&selected, doc, base) {
+    let (full, warnings) = super::place::document::full_print_documents(&selected, doc, base);
+    let full = match full {
         Cow::Borrowed(_) => selected,
         Cow::Owned(full) => full,
-    }
+    };
+    (full, warnings)
 }
 
 fn print(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1076,11 +1078,12 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
             return Ok(pages_only(pages));
         }
     }
-    let full = match &preview_art {
-        Some(art) => Cow::Borrowed(art.as_ref()),
+    let (full, color_notes) = match &preview_art {
+        Some(art) => (Cow::Borrowed(art.as_ref()), vec![]),
         None => {
             let base = super::links::LinkBase::of_files(link_paths.0.as_deref(), link_paths.1.as_deref());
-            Cow::Owned(full_print_art_of(&source, base, set.print_layers))
+            let (art, notes) = full_print_art_of(&source, base, set.print_layers);
+            (Cow::Owned(art), notes)
         }
     };
     let _reads = full.use_prepared_placed_reads();
@@ -1152,12 +1155,12 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         let r = vectorcraft_pdf::print(printed, &options).map_err(|e| pdf_error(PRINT, e))?;
         // What the job loses comes first, then the notes on the options. Preparing the art and the
         // PDF writer can both report the same loss.
-        for w in &prepared_losses {
+        for w in prepared_losses.iter().chain(&color_notes) {
             if !warnings.contains(w) {
                 warnings.push(w.clone());
             }
         }
-        warnings.extend(r.warnings.into_iter().filter(|w| !prepared_losses.contains(w)));
+        warnings.extend(r.warnings.into_iter().filter(|w| !prepared_losses.contains(w) && !color_notes.contains(w)));
         warnings.extend(printed_strokes_warning(warning_art, &printed_areas, uncut_before));
         warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened, bitmap));
         note_printed_contours(warning_art, &printed_areas, &contours, bitmap, &mut warnings);
@@ -1253,7 +1256,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     warnings.extend(printed_strokes_warning(warning_art, &areas, uncut_before));
     warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened, bitmap));
     note_printed_contours(warning_art, &areas, &contours, bitmap, &mut warnings);
-    for w in prepared_losses.iter().chain(&plan.warnings).chain(&out.warnings) {
+    for w in prepared_losses.iter().chain(&color_notes).chain(&plan.warnings).chain(&out.warnings) {
         if !warnings.contains(w) {
             warnings.push(w.clone());
         }

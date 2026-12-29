@@ -41,7 +41,7 @@ use vectorcraft_doc::links::{
 use vectorcraft_doc::separated::PlateFile;
 use vectorcraft_doc::source::{Source, SourceError};
 use vectorcraft_doc::source_icc::{InkSource, watch_inks_within};
-use vectorcraft_doc::swatches::colorizes_transparency_with;
+use vectorcraft_doc::swatches::{colorizes_transparency_with, is_process_black};
 use vectorcraft_doc::{
     Appearance, ColorMode, DataValue, Document, GraySource, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, PageBox, PlacedDocument,
     PlacementOptions, StoredPlace, StoredRoot,
@@ -76,7 +76,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Update Links",
             [],
             None,
-            "{ids?: [image or placed document ids] (default: the linked images whose file was modified or is showing its preview, and placed documents whose file was modified)} read their linked files again; each keeps its bounds. A file with a palette of grays or a gray PSD with pixels stored in RGB keeps its own look. The reply warns if it leaves off see-through white or a color other than black. Images and placed documents inside symbols, graph designs, patterns, opacity masks and the art of stored brushes have ids of their own, as links.list gives them; those that show the same content as one read again are read again too. An image changed by Perspective Distort or Free Distort keeps its corners, with the file's pixels between them, and its Placement Options do not apply; the clipping path its file names is drawn through the corners, and a clip group of the old file's clipping path gets the new one, or becomes a plain group when the file names none. One undo step → {updated: [ids], missing: [ids], warnings?: [a DCS file's spot plate whose ink a swatch of the document already names, as file.place warns; a .pcraft file read only as its reduced preview, after the file's name; each gray file with an alpha channel that does not take the color given to its image before the file was read, by its name; each file whose embedded CMYK profile can't be used for an image shown through it, by its name]}",
+            "{ids?: [image or placed document ids] (default: the linked images whose file was modified or is showing its preview, and placed documents whose file was modified)} read their linked files again; each keeps its bounds. A color file keeps its own colors. A file with a palette of grays or a gray PSD with pixels stored in RGB keeps its own look and warns if it leaves off see-through white or a color other than black. Images and placed documents inside symbols, graph designs, patterns, opacity masks and the art of stored brushes have ids of their own, as links.list gives them; those that show the same content as one read again are read again too. An image changed by Perspective Distort or Free Distort keeps its corners, with the file's pixels between them, and its Placement Options do not apply; the clipping path its file names is drawn through the corners, and a clip group of the old file's clipping path gets the new one, or becomes a plain group when the file names none. One undo step → {updated: [ids], missing: [ids], warnings?: [a DCS file's spot plate whose ink a swatch of the document already names, as file.place warns; a .pcraft file read only as its reduced preview, after the file's name; each gray file with an alpha channel that does not take the color given to its image before the file was read, by its name; each file whose embedded CMYK profile can't be used for an image shown through it, by its name]}",
             has_doc,
             update
         ),
@@ -1321,7 +1321,8 @@ pub(super) enum OutputArt<'a> {
         image_warnings: bool,
     },
     AllWithReadableLinks(&'a SvgLinkChecks),
-    Visible,
+    /// Visible art for print, with the notes from the linked raster reads.
+    Print(&'a RefCell<ProfileNotes>),
     /// All the art but the placed documents whose keys are not given.
     Placed(&'a std::collections::HashSet<String>),
 }
@@ -1335,7 +1336,7 @@ impl OutputArt<'_> {
     pub(super) fn includes(self, n: &Node, mask: Option<&vectorcraft_doc::OpacityMask>, symbol_root: bool) -> bool {
         match self {
             Self::All | Self::Editable { .. } | Self::AllWithReadableLinks(_) => true,
-            Self::Visible => mask.map_or(n.visible || symbol_root, |mask| !mask.disabled) && !n.is_template(),
+            Self::Print(_) => mask.map_or(n.visible || symbol_root, |mask| !mask.disabled) && !n.is_template(),
             Self::Placed(keys) => !matches!(&n.kind, NodeKind::PlacedDocument(p) if !keys.contains(&p.key)),
         }
     }
@@ -1589,9 +1590,22 @@ pub(super) fn output_linked_images_with_cache<'a>(
         editing_brush_art(doc, |doc| {
             // SVG hrefs for the exported document can follow a readable source independently
             // of the verified pixels used for output.
-            let refused = use_raster_sources(doc, &recovered, base, (&svg_candidates, svg_checks), verify_primary, decoded);
+            let mut notes = ProfileNotes::default();
+            let mut printed = match art {
+                OutputArt::Print(notes) => Some(notes.borrow_mut()),
+                _ => None,
+            };
+            use_raster_sources(
+                doc,
+                &recovered,
+                base,
+                (&svg_candidates, svg_checks),
+                verify_primary,
+                decoded,
+                printed.as_deref_mut().unwrap_or(&mut notes),
+            );
             if !matches!(art, OutputArt::Editable { image_warnings: false }) {
-                warnings.extend(refused);
+                warnings.extend(notes.warnings());
             }
             let update_masks = !recovered.is_empty();
             for (key, recovered) in recovered {
@@ -1735,8 +1749,8 @@ impl SvgLinkChecks {
 /// Each candidate names the stored blob and, for a full DCS image, its saved sidecars.
 type SvgHrefCandidates = BTreeMap<NodeId, (String, Arc<Vec<PlateFile>>)>;
 
-/// The linked images of `d` show the files in `sources`, by the key of their preview. The result is
-/// the warnings for what those files leave off ([`LinkColors::settle`]).
+/// The linked images of `d` show the files in `sources`, by the key of their preview. `refused`
+/// collects what those files leave off ([`LinkColors::settle`]).
 fn use_raster_sources(
     d: &mut Document,
     sources: &BTreeMap<String, RecoveredImage>,
@@ -1744,7 +1758,8 @@ fn use_raster_sources(
     (svg_candidates, svg_checks): (&SvgHrefCandidates, Option<&SvgLinkChecks>),
     verify_primary: bool,
     decoded: &mut OutputImageCache,
-) -> BTreeSet<String> {
+    refused: &mut ProfileNotes,
+) {
     let pick = |n: &Node| {
         matches!(&n.kind, NodeKind::Image(im) if im.link.is_some()
             && (sources.contains_key(&im.key) || svg_candidates.contains_key(&n.id)))
@@ -1757,7 +1772,6 @@ fn use_raster_sources(
     let spots = spot_names(d);
     let colors: BTreeMap<_, _> =
         sources.iter().filter(|(_, source)| source.unread).map(|(key, source)| (key.as_str(), LinkColors::of(&source.image, &spots))).collect();
-    let mut refused = BTreeSet::new();
     let mut readable = BTreeMap::new();
     let mut hrefs = BTreeMap::new();
     let mut make = |n: &Node, held: Option<(&PathData, FillRule)>| {
@@ -1831,17 +1845,20 @@ fn use_raster_sources(
         if n.is_distorted_image() {
             let link = im.link.clone();
             let clip = refill_distorted(&mut out, None, link.as_ref(), img, held);
-            refused.extend(colors.settle(&mut out, awaits_file_color(n)).map(|loss| named_note(&source.link, loss)));
+            if let Some(loss) = colors.settle(&mut out, awaits_file_color(n)) {
+                refused.add(&source.link.path, loss.to_owned());
+            }
             return (out, clip);
         }
         let xf = im.xf * Affine::scale_non_uniform(f64::from(im.width) / f64::from(img.width), f64::from(im.height) / f64::from(img.height));
         let clip = clip_to(im.xf, None, None, img, xf, held);
         (im.width, im.height, im.xf) = (img.width, img.height, xf);
-        refused.extend(colors.settle(&mut out, awaits_file_color(n)).map(|loss| named_note(&source.link, loss)));
+        if let Some(loss) = colors.settle(&mut out, awaits_file_color(n)) {
+            refused.add(&source.link.path, loss.to_owned());
+        }
         (out, clip)
     };
     Nested { pick: &pick, make: &mut make, next: 0 }.run_in_layers(d);
-    refused
 }
 
 /// Verify full DCS images directly against the plate identity in their stored TIFF.
@@ -2394,8 +2411,14 @@ fn read_for(d: &Document, f: &mut Found, g: &Group, cmd: &str, reads: &mut Image
 
 /// Objects `ids` show what was read (see [`install`], [`install_document`]), and with `also`, the
 /// objects outside the layer tree that show group `also`'s content (of placed documents, only those
-/// with one of its `matched` links when it has them).
-fn install_read(d: &mut Document, ids: &[NodeId], read: Read, force: Option<Preserve>, also: Option<&Group>) -> Result<()> {
+/// with one of its `matched` links when it has them). The result names any color loss.
+fn install_read(
+    d: &mut Document,
+    ids: &[NodeId],
+    read: Read,
+    force: Option<Preserve>,
+    also: Option<&Group>,
+) -> Result<Option<(String, &'static str)>> {
     let shown = also.map(Group::showing);
     let matched = also.and_then(|g| g.matched.as_deref());
     match read {
@@ -2410,9 +2433,10 @@ fn install_read(d: &mut Document, ids: &[NodeId], read: Read, force: Option<Pres
             } else {
                 BTreeMap::new()
             };
-            install_with(d, ids, (Some(&link), img), force, shown.as_ref(), &point_sizes, false)
+            let loss = install_with(d, ids, (Some(&link), img), force, shown.as_ref(), &point_sizes, false)?;
+            Ok(loss.map(|note| (link.path, note)))
         }
-        Read::Document(link, src) => install_document(d, ids, &link, &src, force, shown.as_ref(), matched),
+        Read::Document(link, src) => install_document(d, ids, &link, &src, force, shown.as_ref(), matched).map(|()| None),
     }
 }
 
@@ -3025,9 +3049,8 @@ pub(crate) fn set_image_from_path(d: &mut Document, id: NodeId, path: &str, doc_
     Ok(())
 }
 
-/// The image files a command read whose embedded CMYK profile can't be used, each once, with the
-/// note that says so ([`fileio::ImagePolicies::choose_shown_profile`]). A data set's image can have
-/// a note about color or see-through white that was left off ([`LinkColors::loss`]).
+/// The image files a command read, each once, with a note about an embedded CMYK profile
+/// ([`fileio::ImagePolicies::choose_shown_profile`]) or color left off ([`LinkColors::loss`]).
 #[derive(Default)]
 pub(crate) struct ProfileNotes {
     /// Each file's path and note.
@@ -3082,7 +3105,7 @@ fn replace_embedded(s: &mut Session, p: &Value) -> Result<Value> {
     let kept_colors = kept_colors.filter(|note| fileio::keep_policy_note(note, img.note.as_slice()));
     let loss = LinkColors::of(&img, &spot_names(doc)).first_loss(doc, &ids).map(str::to_owned);
     let warnings: Vec<String> = img.note.clone().into_iter().chain(kept_colors).chain(loss).collect();
-    s.edit("Replace Image", |d, _| install_with(d, &ids, (None, img), Some(Preserve::Fit), None, &BTreeMap::new(), false))?;
+    s.edit("Replace Image", |d, _| install_with(d, &ids, (None, img), Some(Preserve::Fit), None, &BTreeMap::new(), false).map(|_| ()))?;
     let mut out = json!({ "replaced": ids_json(&ids) });
     if !warnings.is_empty() {
         out["warnings"] = json!(warnings);
@@ -3168,7 +3191,7 @@ impl<'a> LinkColors<'a> {
         let paint = n.extras().colorize.as_deref()?;
         if self.source.is_some_and(|source| source.alpha) && !colorizes_transparency_with(paint, |name| self.spots.contains(name)) {
             Some(REFUSED_COLOR)
-        } else if self.source.is_none() && self.img.gray && (!n.colorize_opaque() || paint.color() != Some(Color::BLACK)) {
+        } else if self.source.is_none() && self.img.gray && (!n.colorize_opaque() || !paint.color().is_some_and(is_process_black)) {
             Some(GRAY_IN_RGB)
         } else {
             None
@@ -3212,16 +3235,14 @@ fn give_back_colors(d: &mut Document, restored: &[(NodeId, &Node)]) {
 /// The warnings for what the image files in `reads` leave off ([`LinkColors::loss`]), each file once.
 fn refused_color_notes<'a>(d: &Document, reads: impl Iterator<Item = (&'a [NodeId], &'a Read)>) -> Vec<String> {
     let spots = spot_names(d);
-    let mut out = vec![];
+    let mut notes = ProfileNotes::default();
     for (ids, read) in reads {
         let Read::Image((link, img)) = read else { continue };
-        let Some(loss) = LinkColors::of(img, &spots).first_loss(d, ids) else { continue };
-        let note = named_note(link, loss);
-        if !out.contains(&note) {
-            out.push(note);
+        if let Some(loss) = LinkColors::of(img, &spots).first_loss(d, ids) {
+            notes.add(&link.path, loss.to_owned());
         }
     }
-    out
+    notes.warnings()
 }
 
 /// `path` with its anchors and handles mapped through `map` as a distort maps a path's points
@@ -3248,7 +3269,7 @@ pub(super) fn warped(path: &PathData, map: &Homography) -> Option<PathData> {
 /// placed as its Placement Options say (`force`: as that Preserve choice says, whatever they say);
 /// with `also`, so do the images outside the layer tree that show it.
 fn install(d: &mut Document, ids: &[NodeId], (link, img): FileRead, force: Option<Preserve>, also: Option<&Showing>) -> Result<()> {
-    install_with(d, ids, (Some(&link), img), force, also, &BTreeMap::new(), false)
+    install_with(d, ids, (Some(&link), img), force, also, &BTreeMap::new(), false).map(|_| ())
 }
 
 /// What Unembed (`unembed`) does with the clip `to` of an image whose clip group holding just it
@@ -3263,7 +3284,7 @@ fn unembed_clip(to: ClipTo, held: bool) -> ClipTo {
 }
 
 /// Installs raster pixels with their filesystem link, if any. With `unembed`, each clip goes
-/// through [`unembed_clip`].
+/// through [`unembed_clip`]. The result is the first color loss.
 fn install_with(
     d: &mut Document,
     ids: &[NodeId],
@@ -3272,11 +3293,17 @@ fn install_with(
     also: Option<&Showing>,
     point_sizes: &BTreeMap<NodeId, (f64, f64)>,
     unembed: bool,
-) -> Result<()> {
+) -> Result<Option<&'static str>> {
     let keep = |to: ClipTo, held: bool| if unembed { unembed_clip(to, held) } else { to };
     let new_pt = super::place::pt_per_px(img.ppi);
-    let spots = spot_names(d);
-    let colors = LinkColors::of(&img, &spots);
+    let source = img.blob.gray_source();
+    let alpha = source.is_some_and(|source| source.alpha);
+    let spots = OnceCell::new();
+    if alpha && ids.iter().filter_map(|id| d.node(*id)).any(awaits_file_color) {
+        spots.get_or_init(|| spot_names(d));
+    }
+    let empty = BTreeSet::new();
+    let mut loss = None;
     let mut clips = vec![];
     let nested = nested_ids(d, ids);
     if also.is_some() || !nested.is_empty() {
@@ -3287,11 +3314,16 @@ fn install_with(
         d.visit_stored(|n, _| {
             if let NodeKind::Image(im) = &n.kind
                 && pick(n)
-                && !old.contains_key(&im.key)
             {
-                old.insert(im.key.clone(), (file_pt(d, &im.key), d.images.get(&im.key).and_then(file_clip)));
+                if alpha && awaits_file_color(n) {
+                    spots.get_or_init(|| spot_names(d));
+                }
+                if !old.contains_key(&im.key) {
+                    old.insert(im.key.clone(), (file_pt(d, &im.key), d.images.get(&im.key).and_then(file_clip)));
+                }
             }
         });
+        let colors = LinkColors { img: &img, spots: spots.get().unwrap_or(&empty), source };
         let mut make = |n: &Node, held: Option<(&PathData, FillRule)>| {
             let awaited = awaits_file_color(n);
             let mut n = n.clone();
@@ -3302,7 +3334,7 @@ fn install_with(
                     _ => None,
                 };
                 let clip = refill_distorted(&mut n, old_clip.as_ref(), link, &img, held);
-                let _ = colors.settle(&mut n, awaited);
+                loss = loss.or(colors.settle(&mut n, awaited));
                 return (n, keep(clip, held.is_some()));
             }
             if let NodeKind::Image(im) = &mut n.kind {
@@ -3317,12 +3349,13 @@ fn install_with(
                 clip = keep(clip_to(im.xf, old_clip, c, &img, xf, held), held.is_some());
                 (im.key, im.width, im.height, im.xf, im.link) = (img.key.clone(), img.width, img.height, xf, link.cloned());
                 show_as_read(&mut n, &img);
-                let _ = colors.settle(&mut n, awaited);
+                loss = loss.or(colors.settle(&mut n, awaited));
             }
             (n, clip)
         };
         Nested { pick: &pick, make: &mut make, next: 0 }.run(d);
     }
+    let colors = LinkColors { img: &img, spots: spots.get().unwrap_or(&empty), source };
     for id in ids {
         let awaited = d.node(*id).is_some_and(awaits_file_color);
         if d.node(*id).is_some_and(Node::is_distorted_image) {
@@ -3333,7 +3366,7 @@ fn install_with(
             let held = clip_path_of(d, *id).map(|(path, rule)| (path.clone(), rule));
             if let Some(n) = d.node_mut(*id) {
                 let clip = refill_distorted(n, old_clip.as_ref(), link, &img, held.as_ref().map(|(path, rule)| (path, *rule)));
-                let _ = colors.settle(n, awaited);
+                loss = loss.or(colors.settle(n, awaited));
                 clips.push((*id, keep(clip, held.is_some())));
             }
             continue;
@@ -3353,7 +3386,7 @@ fn install_with(
         {
             (im.key, im.width, im.height, im.xf, im.link) = (img.key.clone(), img.width, img.height, xf, link.cloned());
             show_as_read(n, &img);
-            let _ = colors.settle(n, awaited);
+            loss = loss.or(colors.settle(n, awaited));
         }
     }
     // A DCS file's spot plates print on spot swatches of their inks.
@@ -3378,7 +3411,8 @@ fn install_with(
             clip_image_to(d, id, placement)?;
             new_clip_group(d, id, file)
         }
-    })
+    })?;
+    Ok(loss)
 }
 
 /// Take the clipping path of the clip group holding just object `id` of `d` away: the group stays
@@ -3992,6 +4026,12 @@ pub(crate) fn replaced_missing_file(first: &LinkInfo, path: &str, document: Opti
     first.path != path && !there() && differs()
 }
 
+#[derive(Default)]
+struct LinkReadNotes {
+    profiles: ProfileNotes,
+    colors: ProfileNotes,
+}
+
 /// Reads the modified file `f` of the objects of `g`, or one that they have only a preview of because it
 /// has never been read, and shows it.
 fn read_modified(
@@ -3999,7 +4039,7 @@ fn read_modified(
     f: &mut Found,
     g: &Group,
     out: &mut Resolved,
-    profile_notes: &mut ProfileNotes,
+    read_notes: &mut LinkReadNotes,
     image_reads: &mut ImageReads,
 ) -> Listing {
     let unread = is_unread(d, &g.link, &g.key, g.document.is_some());
@@ -4010,11 +4050,12 @@ fn read_modified(
         let profile = if unread { None } else { refreshed_profile_note(d, g, &read) };
         let profile = profile.map(|(path, note)| (path.to_owned(), note));
         let mut notes = spot_swatch_notes(d, std::iter::once(&read));
-        notes.extend(refused_color_notes(d, std::iter::once((g.ids.as_slice(), &read))));
         notes.extend(file_notes(std::iter::once(&read)));
-        install_read(d, &g.ids, read, force, Some(g))?;
+        if let Some((path, note)) = install_read(d, &g.ids, read, force, Some(g))? {
+            read_notes.colors.add(&path, note.to_owned());
+        }
         if let Some((path, note)) = profile {
-            profile_notes.add(&path, note);
+            read_notes.profiles.add(&path, note);
         }
         Ok(notes)
     });
@@ -4035,20 +4076,20 @@ fn read_lost_document(
     g: &Group,
     update: bool,
     out: &mut Resolved,
-    profile_notes: &mut ProfileNotes,
+    read_notes: &mut LinkReadNotes,
     image_reads: &mut ImageReads,
 ) -> Listing {
     // Use the same bytes that were checked against the hash.
     match f.holds_what_was_hashed() {
         Some(true) => {}
-        Some(false) if update => return read_modified(d, f, g, out, profile_notes, image_reads),
+        Some(false) if update => return read_modified(d, f, g, out, read_notes, image_reads),
         Some(false) => return Listing::Modified,
         None => return Listing::Missing,
     }
     let Ok(read) = read_for(d, f, g, "document.open", image_reads) else { return Listing::Missing };
     let notes = no_preview_notes(&read);
     match install_read(d, &g.ids, read, Some(Preserve::Bounds), Some(g)) {
-        Ok(()) => {
+        Ok(_) => {
             out.warn(notes);
             Listing::Unlisted
         }
@@ -4060,7 +4101,7 @@ fn read_lost_document(
 /// before it can change the document or add an update row or profile warning.
 fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_eps: bool, first: Option<&Document>) -> Resolved {
     let mut out = Resolved::default();
-    let mut profile_notes = ProfileNotes::default();
+    let mut read_notes = LinkReadNotes::default();
     let first_groups = first.map(|doc| groups(doc, None).into_iter().filter(|g| !stale(doc, g)).collect::<Vec<_>>());
     let first_links: BTreeMap<_, _> = first_groups.iter().flatten().flat_map(|g| g.ids.iter().map(move |id| (*id, g))).collect();
     // The image (with its preview), hash and size of each file read for a preview here, by path and by
@@ -4098,13 +4139,13 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
         match (status, found) {
             (Status::Missing, _) => out.missing.extend(row),
             (Status::Modified, Some(mut f)) if update || unread => {
-                let listing = read_modified(d, &mut f, &g, &mut out, &mut profile_notes, &mut image_reads);
+                let listing = read_modified(d, &mut f, &g, &mut out, &mut read_notes, &mut image_reads);
                 out.list(listing, row);
             }
             (Status::Modified, _) => out.modified.extend(row),
             // A placed document keeps its file's bytes: only lost ones are read again.
             (Status::Ok, Some(mut f)) if g.document.is_some() && stale(d, &g) => {
-                let listing = read_lost_document(d, &mut f, &g, update, &mut out, &mut profile_notes, &mut image_reads);
+                let listing = read_lost_document(d, &mut f, &g, update, &mut out, &mut read_notes, &mut image_reads);
                 out.list(listing, row);
             }
             (Status::Ok, Some(mut f)) if g.document.is_some() => {
@@ -4176,7 +4217,8 @@ fn resolve_links(d: &mut Document, base: LinkBase, update: bool, low_res_proxy_e
     set_moved_links(d, moved);
     // Color masks of images whose files were read again are made for the new pixels.
     super::refresh_color_masks(None, d);
-    out.warn(profile_notes.warnings());
+    out.warn(read_notes.profiles.warnings());
+    out.warn(read_notes.colors.warnings());
     out
 }
 
@@ -4803,7 +4845,7 @@ fn update_where(s: &mut Session, ids: Option<Vec<NodeId>>, path: Option<&str>, m
     let st = s.doc()?;
     let (mut reads, mut missing) = (vec![], vec![]);
     let mut warnings = vec![];
-    let mut profile_notes = ProfileNotes::default();
+    let mut read_notes = LinkReadNotes::default();
     let mut image_reads = ImageReads::new();
     let asked = ids.is_some() || path.is_some();
     let groups = groups_by_file(&st.doc, ids.as_deref(), LinkBase::of(st), |g| path.is_none_or(|p| g.document.is_some() && g.link.path == p));
@@ -4826,7 +4868,6 @@ fn update_where(s: &mut Session, ids: Option<Vec<NodeId>>, path: Option<&str>, m
         }
     }
     let updated: Vec<u64> = reads.iter().flat_map(|(g, _)| ids_json(&g.ids)).collect();
-    warnings.extend(refused_color_notes(&with_brush_art(&st.doc), reads.iter().map(|(g, read)| (g.ids.as_slice(), read))));
     warnings.extend(spot_swatch_notes(&st.doc, reads.iter().map(|(_, read)| read)));
     warnings.extend(file_notes(reads.iter().map(|(_, read)| read)));
     vectorcraft_doc::cancel::check()?;
@@ -4839,16 +4880,19 @@ fn update_where(s: &mut Session, ids: Option<Vec<NodeId>>, path: Option<&str>, m
                     let left_out = if let Read::Image((_, img)) = &read { img.note.as_slice() } else { &[] };
                     let noted = refreshed_profile_note(d, &g, &read).filter(|(_, note)| fileio::keep_policy_note(note, left_out));
                     if let Some((path, note)) = noted {
-                        profile_notes.add(path, note);
+                        read_notes.profiles.add(path, note);
                     }
-                    install_read(d, &g.ids, read, None, Some(&g))?;
+                    if let Some((path, note)) = install_read(d, &g.ids, read, None, Some(&g))? {
+                        read_notes.colors.add(&path, note.to_owned());
+                    }
                 }
                 note_given(d, before, |_, _| true);
                 Ok(())
             })
         })?;
     }
-    warnings.extend(profile_notes.warnings());
+    warnings.extend(read_notes.profiles.warnings());
+    warnings.extend(read_notes.colors.warnings());
     clear_markers(s, &updated)?;
     let mut out = json!({ "updated": updated, "missing": missing });
     if !warnings.is_empty() {
@@ -5242,7 +5286,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
         s.edit("Relink", |d, _| {
             editing_brush_art(d, |d| {
                 let before = shown_files(d);
-                reads.into_iter().try_for_each(|(ids, read)| install_read(d, &ids, read, preserve, None))?;
+                reads.into_iter().try_for_each(|(ids, read)| install_read(d, &ids, read, preserve, None).map(|_| ()))?;
                 note_given(d, before, |_, _| false);
                 Ok(())
             })

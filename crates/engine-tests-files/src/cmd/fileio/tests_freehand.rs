@@ -414,14 +414,22 @@ fn a_linked_gray_picture_takes_the_see_through_white_of_the_drawing_and_a_color_
     let grays = |file: &std::path::Path| {
         image::GrayImage::from_fn(3, 2, |x, _| image::Luma([if x == 0 { 0 } else { 255 }])).save_with_format(file, image::ImageFormat::Png).unwrap();
     };
-    // Still a gray file, though its pixels are read as colors.
-    let gray_palette = |file: &std::path::Path| {
-        let level = |x| if x == 0 { 0 } else { 255 };
-        let frame = image::Frame::new(image::RgbaImage::from_fn(3, 2, |x, _| image::Rgba([level(x), level(x), level(x), 255])));
-        image::codecs::gif::GifEncoder::new(std::fs::File::create(file).unwrap()).encode_frames([frame]).unwrap();
+    let group3 = |file: &std::path::Path| {
+        use vectorcraft_testkit::tiff::{Group3, group3};
+        let fax = group3(&Group3 {
+            rows: &[vec![true, false, false], vec![false, true, false]],
+            compression: 3,
+            t4_options: 0,
+            photometric: 0,
+            fill_order: 1,
+            rows_per_strip: 2,
+            tile: None,
+            rtc: true,
+        });
+        std::fs::write(file, fax).unwrap();
     };
     let files: [(&str, &dyn Fn(&std::path::Path), bool); _] =
-        [("gray", &grays, true), ("palette of grays", &gray_palette, false), ("color", &write_picture, false)];
+        [("gray", &grays, true), ("Group 3 fax", &group3, true), ("palette of grays", &write_gray_palette, false), ("color", &write_picture, false)];
     for (what, write, takes) in files {
         for how in ["open", "links.update", "links.relink"] {
             let case = format!("{what}, {how}");
@@ -481,6 +489,130 @@ fn a_linked_gray_picture_with_an_alpha_channel_leaves_the_color_off_with_a_warni
 }
 
 #[test]
+fn an_unreadable_link_keeps_its_color_until_a_gray_file_is_read() {
+    use vectorcraft_color::{Color, Paint};
+
+    let dir = vectorcraft_testkit::TempDir::new("freehand-corrupt-link");
+    let red = Paint::solid(Color::rgb8(255, 0, 0));
+    let mut s = open_colored(&dir, &red, false);
+    let file = dir.join("logo.png");
+    std::fs::write(&file, b"corrupt PNG").unwrap();
+    let r = s.execute("links.update", &json!({"ids": linked_ids(&s)})).unwrap();
+    assert_eq!(r["missing"], json!(linked_ids(&s)));
+    assert_eq!(picture_colors(&s), vec![(Some(red.clone()), false); 2]);
+
+    image::GrayImage::from_pixel(3, 2, image::Luma([90])).save(&file).unwrap();
+    for _ in 0..2 {
+        let ids = linked_ids(&s);
+        let r = s.execute("links.update", &json!({"ids": ids})).unwrap();
+        assert_eq!(r["updated"], json!(ids));
+        assert!(linked_images(&s).iter().all(|im| im.link.as_ref().unwrap().hash.is_some()));
+        assert_eq!(picture_colors(&s), vec![(Some(red.clone()), false); 2]);
+    }
+}
+
+#[test]
+fn relink_keeps_the_spot_color_of_a_gray_picture_with_an_alpha_channel() {
+    use vectorcraft_color::{Color, Paint, swatch::Swatch};
+
+    let dir = vectorcraft_testkit::TempDir::new("freehand-spot-link");
+    let color = Color::rgb8(255, 0, 0);
+    let paint = Paint::Solid { color, swatch: Some("Ink".into()), tint: 1.0 };
+    let mut s = open_colored(&dir, &paint, false);
+    s.edit("Add Spot Swatch", |d, _| {
+        d.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(color), global: true, spot: true });
+        Ok(())
+    })
+    .unwrap();
+
+    let file = dir.join("other.png");
+    write_gray_with_alpha(&file);
+    let r = s.execute("links.relink", &json!({"ids": linked_ids(&s), "path": file})).unwrap();
+    assert_eq!(picture_colors(&s), vec![(Some(paint), false); 2]);
+    assert_eq!(notes_of(&r, "other.png"), 0, "{r}");
+}
+
+#[test]
+fn relink_settles_the_color_of_a_distorted_placeholder_and_keeps_its_corners() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::NodeId;
+
+    let dir = vectorcraft_testkit::TempDir::new("freehand-distorted-link");
+    let red = Paint::solid(Color::rgb8(255, 0, 0));
+    let mut s = open_colored(&dir, &red, false);
+    let id = linked_ids(&s)[0];
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    s.execute("object.distort", &json!({"corners": [[50, 100], [80, 105], [90, 160], [45, 150]]})).unwrap();
+    let corners = |s: &Session| {
+        let n = s.doc().unwrap().doc.node(NodeId(id)).unwrap();
+        assert!(n.is_distorted_image());
+        n.image_corners().unwrap()
+    };
+    let before = corners(&s);
+    let file = dir.join("other.png");
+    write_gray_with_alpha(&file);
+    let r = s.execute("links.relink", &json!({"ids": [id], "path": file})).unwrap();
+    assert_eq!(corners(&s), before);
+    assert_eq!(picture_colors(&s)[0], (Some(Paint::solid(Color::BLACK)), false));
+    assert_eq!(notes_of(&r, "other.png"), 1, "{r}");
+}
+
+#[test]
+fn embed_warns_and_leaves_the_black_fallback_when_a_gray_file_turns_up() {
+    use vectorcraft_color::{Color, Paint};
+
+    let dir = vectorcraft_testkit::TempDir::new("freehand-embed-alpha");
+    let red = Paint::solid(Color::rgb8(255, 0, 0));
+    let mut s = open_colored(&dir, &red, false);
+    write_gray_with_alpha(&dir.join("logo.png"));
+    let r = s.execute("links.embed", &json!({"ids": linked_ids(&s)})).unwrap();
+    assert_eq!(notes_of(&r, "logo.png"), 1, "{r}");
+    assert_eq!(picture_colors(&s), vec![(Some(Paint::solid(Color::BLACK)), false); 2]);
+    assert!(linked_images(&s).iter().all(|im| im.link.is_none()));
+}
+
+#[test]
+fn selecting_a_data_set_warns_of_the_gray_file_that_refuses_the_color() {
+    use vectorcraft_color::{Color, Paint};
+
+    let dir = vectorcraft_testkit::TempDir::new("freehand-dataset-alpha");
+    let red = Paint::solid(Color::rgb8(255, 0, 0));
+    let mut s = open_colored(&dir, &red, false);
+    let file = dir.join("other.png");
+    write_gray_with_alpha(&file);
+    s.execute("variable.define", &json!({"name": "Picture", "kind": "image"})).unwrap();
+    s.execute("variable.bind", &json!({"variable": "Picture", "ids": [linked_ids(&s)[0]]})).unwrap();
+    s.execute("dataset.new", &json!({"name": "Gray", "values": {"Picture": file}})).unwrap();
+
+    let r = s.execute("dataset.select", &json!({"name": "Gray"})).unwrap();
+    assert_eq!(r["applied"], 1, "{r}");
+    assert_eq!(notes_of(&r, "other.png"), 1, "{r}");
+}
+
+#[test]
+fn updating_a_canvas_picture_warns_of_the_color_left_off_in_a_symbol() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::NodeId;
+
+    let dir = vectorcraft_testkit::TempDir::new("freehand-symbol-alpha");
+    let red = Paint::solid(Color::rgb8(255, 0, 0));
+    let mut s = open_colored(&dir, &red, false);
+    let ids = linked_ids(&s);
+    s.execute("symbol.new", &json!({"name": "Mark", "ids": [ids[1]]})).unwrap();
+    s.edit("Clear Color", |d, _| {
+        d.node_mut(NodeId(ids[0])).unwrap().extras_mut().colorize = None;
+        Ok(())
+    })
+    .unwrap();
+
+    write_gray_with_alpha(&dir.join("logo.png"));
+    let r = s.execute("links.update", &json!({"ids": [ids[0]]})).unwrap();
+    assert_eq!(r["updated"], json!([ids[0]]));
+    assert_eq!(notes_of(&r, "logo.png"), 1, "{r}");
+    assert_eq!(picture_colors(&s)[1], (Some(Paint::solid(Color::BLACK)), false));
+}
+
+#[test]
 fn replacing_a_missing_picture_with_gray_pixels_that_refuse_its_color_warns() {
     let dir = vectorcraft_testkit::TempDir::new("freehand-replace-embedded");
     let red = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(255, 0, 0));
@@ -491,6 +623,48 @@ fn replacing_a_missing_picture_with_gray_pixels_that_refuse_its_color_warns() {
     let r = s.execute("links.replaceEmbedded", &json!({"ids": linked_ids(&s), "dataBase64": data})).unwrap();
     assert_eq!(picture_colors(&s), [(None, true), (None, true)]);
     assert_eq!(r["warnings"].as_array().map(Vec::len), Some(1), "{r}");
+}
+
+/// A gray picture with a palette.
+fn write_gray_palette(file: &std::path::Path) {
+    let level = |x| if x == 0 { 0 } else { 255 };
+    let frame = image::Frame::new(image::RgbaImage::from_fn(3, 2, |x, _| image::Rgba([level(x), level(x), level(x), 255])));
+    image::codecs::gif::GifEncoder::new(std::fs::File::create(file).unwrap()).encode_frames([frame]).unwrap();
+}
+
+#[test]
+fn a_gray_palette_with_solid_white_leaves_off_black_without_a_warning() {
+    use vectorcraft_color::{Color, Paint};
+
+    for black in [Color::Gray { k: 1.0 }, Color::cmyk(0.0, 0.0, 0.0, 1.0)] {
+        let dir = vectorcraft_testkit::TempDir::new("freehand-gray-palette");
+        let mut s = open_colored(&dir, &Paint::solid(black), true);
+        write_gray_palette(&dir.join("logo.png"));
+        let r = s.execute("links.update", &json!({})).unwrap();
+        assert_eq!(notes_of(&r, "logo.png"), 0, "{r}");
+        assert_eq!(picture_colors(&s), vec![(None, true); 2]);
+    }
+}
+
+#[test]
+fn updating_gray_pictures_of_one_name_warns_by_path() {
+    let dir = vectorcraft_testkit::TempDir::new("freehand-alpha-one-name");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+    for folder in ["one", "two"] {
+        std::fs::create_dir(dir.join(folder)).unwrap();
+        let drawing = write_see_through(dir.join(folder).join("mark.fh9"));
+        s.execute("file.place", &json!({"path": drawing})).unwrap();
+    }
+    let paths: std::collections::BTreeSet<_> = linked_images(&s).into_iter().map(|im| im.link.unwrap().path).collect();
+    assert_eq!(paths.len(), 2);
+    for path in &paths {
+        write_gray_palette(path.as_ref());
+    }
+    let r = s.execute("links.update", &json!({})).unwrap();
+    for path in paths {
+        assert_eq!(notes_of(&r, &path), 1, "{r}");
+    }
 }
 
 /// A gray picture with an alpha channel.
@@ -529,6 +703,20 @@ fn an_export_warns_of_a_color_that_a_picture_found_later_does_not_take() {
     write_gray_with_alpha(&dir.join("logo.png"));
     let r = s.execute("document.export", &json!({"format": "png", "path": dir.join("out.png").to_string_lossy()})).unwrap();
     assert_eq!(notes_of(&r, "logo.png"), 1, "{r}");
+}
+
+#[test]
+fn printing_warns_once_of_a_color_that_a_picture_found_later_does_not_take() {
+    use vectorcraft_color::{Color, Paint};
+
+    let dir = vectorcraft_testkit::TempDir::new("freehand-print-alpha");
+    let red = Paint::solid(Color::rgb8(255, 0, 0));
+    let mut s = open_colored(&dir, &red, false);
+    write_gray_with_alpha(&dir.join("logo.png"));
+    for format in ["pdf", "postscript"] {
+        let r = s.execute("file.print", &json!({"format": format})).unwrap();
+        assert_eq!(notes_of(&r, "logo.png"), 1, "{r}");
+    }
 }
 
 /// Export reads a file that turned up after the drawing was opened, before Update Links does.
