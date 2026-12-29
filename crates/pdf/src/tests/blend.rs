@@ -1619,7 +1619,7 @@ fn a_blending_warp_piece_with_a_clipping_stroke_uses_soft_masks() {
         upper.blend = BlendMode::Multiply;
         if stroked {
             let clip = std::sync::Arc::make_mut(&mut upper.children_mut().unwrap()[0]);
-            clip.appearance = Appearance::basic(Paint::None, Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 40.0);
+            clip.appearance = Appearance::basic(Paint::None, Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 40.0).into();
             clip.appearance.stroke_mut().unwrap().opacity = 0.5;
         }
         let mut group = Node::group(NodeId(0), vec![lower.into(), upper.into()]);
@@ -1650,7 +1650,7 @@ fn a_clipping_stroke_of_a_warp_piece_knocks_out_by_its_own_opacity() {
         let mut upper = half_piece(&mut d, "upper", [255, 0, 0, 255], false, true);
         upper.knockout_shape = true;
         let clip = std::sync::Arc::make_mut(&mut upper.children_mut().unwrap()[0]);
-        clip.appearance = Appearance::basic(Paint::None, Paint::solid(Color::rgb(0.0, 1.0, 0.0)), 40.0);
+        clip.appearance = Appearance::basic(Paint::None, Paint::solid(Color::rgb(0.0, 1.0, 0.0)), 40.0).into();
         clip.appearance.stroke_mut().unwrap().opacity = opacity;
         let mut corner = half_piece(&mut d, "corner", [0, 160, 0, 255], false, true);
         corner.transform(craft_geom::Affine::translate((90.0, 90.0)), false);
