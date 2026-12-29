@@ -996,7 +996,9 @@ impl<'a> Separator<'a> {
     /// ([`Self::no_ink`]) and that `discard_white` doesn't knock out. They become paper white, and
     /// one marked so is cut out of the tile, not painted. So is a gradient mesh none of whose points
     /// has the ink. The parts of gradients without the ink
-    /// become paper white, which the writer leaves out in these tiles. Brush art is marked as a whole.
+    /// become paper white, which the writer leaves out in these tiles. A stroke whose art a brush makes
+    /// (`defer_stroke`) isn't marked: the writer overprints its art only where it leaves the art of the
+    /// tiles out, so that it covers the art below it where the tiles knock out or are flattened.
     fn mark_inkless_tile_art(&self, plate: &str, n: &mut Node, discard_white: &DiscardWhite, defer_stroke: &impl Fn(&StrokeLayer) -> bool) {
         // Exactly paper white: a black can carry a trace of another ink that counts as none.
         let paper = || Paint::solid(Color::Gray { k: 0.0 });
@@ -1032,7 +1034,7 @@ impl<'a> Separator<'a> {
         };
         for it in n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|appearance| &mut appearance.items)) {
             match it {
-                AppearanceItem::Stroke(st) if defer_stroke(st) => st.overprint = true,
+                AppearanceItem::Stroke(st) if defer_stroke(st) => {}
                 AppearanceItem::Stroke(st) if st.blend == BlendMode::Normal => mark(&mut st.paint, &mut st.overprint),
                 AppearanceItem::Fill(fl) if fl.blend == BlendMode::Normal => mark(&mut fl.paint, &mut fl.overprint),
                 _ => {}

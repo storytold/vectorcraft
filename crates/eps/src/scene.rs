@@ -1872,6 +1872,9 @@ impl<'a> Scene<'a> {
         }
         let doc = self.doc;
         let Some(b) = self.brushes.stroke(doc, st) else { return false };
+        // The separator leaves out the art without the plate's ink of a stroke that overprints.
+        let kept = self.tiles_keep_below.then(|| StrokeLayer { overprint: true, ..st.clone() });
+        let st = kept.as_ref().unwrap_or(st);
         let plate = doc.brush_plate.as_ref().filter(|plate| self.plate && plate.is_postscript());
         let mut used = 0;
         let mut budget = vectorcraft_brush::BrushSymbolBudget::new(&mut used, vectorcraft_doc::MAX_SYMBOL_NODES);

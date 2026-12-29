@@ -317,7 +317,7 @@ impl Scene<'_> {
         let before = found.pieces.len();
         self.find_whole((node, clips, settled), &members, Depth { nest: depth.nest + 1, ..depth.deeper() }, depth.nest, found)?;
         // On a plate the art without its ink is left out as it is drawn.
-        if self.tiles_keep_below && st.overprint {
+        if self.tiles_keep_below {
             found.pieces.iter_mut().skip(before).for_each(|p| p.opaque = false);
         }
         Some(())

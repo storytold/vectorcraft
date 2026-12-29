@@ -2337,6 +2337,39 @@ fn an_overprinting_pattern_keeps_the_ink_below_on_postscript_plates() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// A magenta brushed stroke in the tiles of an overprinting pattern keeps the page's cyan below it. Over
+/// a cyan square of its tile, which can't be cut to it, it covers that cyan.
+#[test]
+fn a_brushed_stroke_in_an_overprinting_pattern_covers_the_art_of_its_tile() {
+    use std::sync::Arc;
+    use vectorcraft_brush::{BrushKind, find, store};
+
+    let (cyan, magenta) = (Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)));
+    let square = Node::path(NodeId(0), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), Appearance::basic(cyan.clone(), Paint::None, 0.0));
+    let mut look = Appearance::basic(Paint::None, magenta, 1.0);
+    look.stroke_mut().unwrap().brush = Some("Nib".into());
+    let line = Node::path(NodeId(0), shapes::line((5.0, 20.0).into(), (35.0, 20.0).into()), look);
+    for (page, art) in [(None, vec![Arc::new(square), Arc::new(line.clone())]), (Some(cyan), vec![Arc::new(line)])] {
+        let covers = page.is_none();
+        let mut d = over(page, &[overprinting(Paint::Pattern { pattern: "Brushed".into(), xf: Affine::IDENTITY }, Paint::None)]);
+        let mut nib = find(&d, "3 pt. Round").unwrap();
+        nib.name = "Nib".into();
+        let BrushKind::Calligraphic(shape) = &mut nib.kind else { panic!("a calligraphic nib") };
+        shape.size = 10.0;
+        store(&mut d, &[nib]);
+        d.patterns.push(vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 40.0, 40.0), ..vectorcraft_doc::PatternDef::new("Brushed", art) });
+        for level in [Level::Three, Level::Two] {
+            // In the tile that starts at (80, 40): the stroke, and the cyan beside it.
+            let (_, printed) = plate_of(&d, "Cyan", level);
+            let (stroke, beside) = (printed.over_white(100, 60)[0], printed.over_white(100, 68)[0]);
+            assert!(if covers { stroke >= 253 } else { stroke <= 2 }, "{level:?}, over the tile's art: {covers}: {stroke} under the stroke");
+            assert!(beside <= 2, "{level:?}, over the tile's art: {covers}: {beside} beside it");
+            let (_, own) = plate_of(&d, "Magenta", level);
+            assert!(own.over_white(100, 60)[0] <= 2 && own.over_white(100, 68)[0] >= 253, "{level:?}: the stroke prints in magenta");
+        }
+    }
+}
+
 /// An image's ASCII85 data whose end, `~>`, is split over two lines is sent as its own raw bytes,
 /// and what the page draws before the next image stays (#13948).
 #[test]

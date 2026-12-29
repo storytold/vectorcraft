@@ -434,3 +434,48 @@ fn an_overprinting_pattern_beside_see_through_art_keeps_the_ink_below_on_separat
         }
     }
 }
+
+/// In a tile of an overprinting pattern, a magenta brushed stroke covers the cyan square below it on the
+/// Cyan plate, also when see-through art on the page has the plate flattened.
+#[test]
+fn a_brushed_stroke_in_an_overprinting_pattern_covers_its_tile_on_separations() {
+    for see_through in [false, true] {
+        let (mut s, _) = square("cmyk", Color::cmyk(0.0, 0.0, 1.0, 0.0));
+        s.edit("Pattern", |d, _| {
+            let rectangle = |x: f64, side: f64, paint: Paint| {
+                let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, x, x + side, x + side));
+                Node::path(NodeId(0), path, Appearance::basic(paint, Paint::None, 0.0))
+            };
+            let mut nib = vectorcraft_brush::find(d, "3 pt. Round").unwrap();
+            nib.name = "Nib".into();
+            let vectorcraft_brush::BrushKind::Calligraphic(shape) = &mut nib.kind else { panic!("a calligraphic nib") };
+            shape.size = 10.0;
+            vectorcraft_brush::store(d, &[nib]);
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), 1.0);
+            look.stroke_mut().unwrap().brush = Some("Nib".into());
+            let line = Node::path(NodeId(0), craft_geom::shapes::line((5.0, 20.0).into(), (35.0, 20.0).into()), look);
+            let cyan = rectangle(10.0, 20.0, Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+            let tile = craft_geom::Rect::new(0.0, 0.0, 40.0, 40.0);
+            d.patterns.push(PatternDef { tile, ..PatternDef::new("Brushed", vec![Arc::new(cyan), Arc::new(line)]) });
+            let mut art = rectangle(20.0, 160.0, Paint::Pattern { pattern: "Brushed".into(), xf: craft_geom::Affine::IDENTITY });
+            *art.appearance.items[0].overprint_mut() = true;
+            let mut faded = rectangle(140.0, 50.0, Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)));
+            faded.opacity = 0.5;
+            for mut n in std::iter::once(art).chain(see_through.then_some(faded)) {
+                n.id = d.alloc_id();
+                d.insert(d.default_layer(), usize::MAX, n)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        // Paper of the page's size, so that the plate's pixels are the page's.
+        s.execute("print.setup", &json!({"settings": {"media": "custom", "width": 200, "height": 200}})).unwrap();
+        for format in ["pdf", "postscript"] {
+            let cyan = plate(&mut s, format, &json!({}), &PROCESS, "Cyan");
+            // In the tile that starts at (80, 40): the stroke, and the cyan square beside it.
+            let (stroke, beside) = (cyan[60 * 200 + 100], cyan[68 * 200 + 100]);
+            assert!(stroke <= 2, "{format}, see-through art: {see_through}: {stroke} under the stroke");
+            assert!(beside >= 253, "{format}, see-through art: {see_through}: {beside} beside it");
+        }
+    }
+}
