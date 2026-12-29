@@ -14287,7 +14287,9 @@ visible sublayer that is a template or prints differently from the layer, leaves
 sublayer is kept whole, with its settings.
 `preset` is `high`, `medium` (the default) or `low`; option keys (`balance` 0–100, `lineArtPpi`, `gradientPpi`,
 `textToOutlines`, `strokesToOutlines`, `clipComplexRegions`, `antiAlias`, `preserveAlpha`, `preserveOverprints`)
-override it, at the top level or in `options`. When the command outlines type or replaces a symbol instance with its
+override it, at the top level or in `options`. With `antiAlias` off, as in `high`, the areas that become images get hard
+edges, but raster effects such as a Drop Shadow, a glow, a blur or a Feather, and images with partly transparent pixels, keep
+their fades. The rest of the art in the same image then has smooth edges too. When the command outlines type or replaces a symbol instance with its
 art, type and instances on a perspective plane become the art drawn on the plane, their geometry effects applied before
 the projection. Type that is the clipping path of a group or layer, or in it, still clips by its glyph outlines alone
 (flat ones for type on a plane), as it does on the canvas: its underline, strikethrough, color glyph art, strokes and

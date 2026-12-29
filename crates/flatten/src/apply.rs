@@ -876,10 +876,11 @@ fn plan_keeping(
         };
         // A plate of PostScript separations holds the amounts of one ink, as an ink image does of four.
         let inks = o.ink_images || o.plate;
-        let tiles = o.over_white.is_some() && g.iter().any(|&i| shows_transparent_tiles(&sc.doc, &plain[i], o));
-        let fading = tiles
-            || (o.over_white.is_some() && g.iter().any(|&i| o.draws_see_through_image(&plain[i])))
-            || (inks && g.iter().any(|&i| fades_by_image(&plain[i])));
+        let tiled = |i: usize| o.over_white.is_some() && shows_transparent_tiles(&sc.doc, &plain[i], o);
+        let fades_out =
+            |i: usize| (o.over_white.is_some() && o.draws_see_through_image(&plain[i])) || (inks && fades_by_image(&plain[i])) || tiled(i);
+        let tiles = g.iter().any(|&i| tiled(i));
+        let fading = tiles || g.iter().any(|&i| fades_out(i));
         // Over bare paper the file writes the images as they look.
         let mut painted_under = vec![];
         if fading
@@ -898,15 +899,6 @@ fn plan_keeping(
             out.kept.extend(g.iter().map(|&i| roots[i]));
             continue;
         }
-        // An image that fades out past the art under it keeps its fade with Anti-alias off too, and
-        // so does the raster effect that print makes such an image of.
-        let fading_options;
-        let o = if !o.anti_alias && (fading || (inks && g.iter().any(|&i| fades_by_effect(&plain[i])))) {
-            fading_options = FlattenOptions { anti_alias: true, ..o.clone() };
-            &fading_options
-        } else {
-            o
-        };
         // Where the file writes clear pixels white, the raster is clipped to its art, so that it
         // hides nothing beside that art.
         let clip_art = fading && o.whitens_clear_pixels();
@@ -981,6 +973,19 @@ fn plan_keeping(
         let under_shown = under.iter().copied().filter(|&i| drawn_under(i));
         let composited: Vec<usize> = under_shown.chain(g.iter().copied()).collect();
         let below = composited.len() - g.len();
+        // Anti-alias off gives hard edges to paths and type. An image that fades out past the art under
+        // it keeps its fade, and so does a raster effect, live or as the image it was expanded to. The
+        // option is for the whole image, so only the objects drawn into it count. A group without
+        // transparency stays as it is, so its images aren't read.
+        let fading_options;
+        let fades =
+            |i: usize| fades_out(i) || fades_by_effect(&plain[i]) || (!inks && (fades_by_image(&plain[i]) || shows_faded_image(&sc.doc, &plain[i])));
+        let o = if !o.anti_alias && g.iter().any(|&i| see_through[i]) && composited.iter().any(|&i| fades(i)) {
+            fading_options = FlattenOptions { anti_alias: true, ..o.clone() };
+            &fading_options
+        } else {
+            o
+        };
         let extent = composited.iter().filter_map(|&i| reaches[i]).reduce(|a, b| a.union(b)).unwrap_or_default();
         let mut shown = |nodes: &[Node]| -> Vec<Node> {
             let mut seen = HashSet::new();
@@ -2044,14 +2049,29 @@ fn fades_by_image(n: &Node) -> bool {
     n.visible && ((masked() && shows_image(n)) || n.children().is_some_and(|children| children.iter().any(|c| fades_by_image(c))))
 }
 
-/// Whether `n` shows art, itself or inside, with a raster effect that is still live, as EPS export
-/// flattens it. Print turns those effects into images first, which fade ([`fades_by_image`]).
+/// Whether `n` shows art, itself or inside, with a raster effect that is still live, as Flatten
+/// Transparency and EPS export flatten it. Print turns those effects into images first, which fade
+/// ([`fades_by_image`]).
 fn fades_by_effect(n: &Node) -> bool {
     let raster = |fx: &[Effect]| fx.iter().any(|e| e.visible && effects::is_raster(&e.id));
     n.visible
         && (raster(&n.appearance.effects)
             || n.appearance.items.iter().any(|i| effects::draws_effects(n, i) && raster(i.effects()))
             || n.children().is_some_and(|children| children.iter().any(|c| fades_by_effect(c))))
+}
+
+/// Whether `n` shows an image of `d`, itself or inside, with partly transparent pixels. Clear pixels
+/// beside opaque ones, as around a cut-out, have a hard edge of their own.
+fn shows_faded_image(d: &Document, n: &Node) -> bool {
+    n.visible
+        && match &n.kind {
+            NodeKind::Image(im) => {
+                // With a Color Mask, the pixels that it leaves.
+                let shown = d.shown_image(n, im);
+                d.image_blob(&shown).is_some_and(|b| b.mime != "image/jpeg" && b.has_partial_transparency())
+            }
+            _ => n.children().is_some_and(|children| children.iter().any(|c| shows_faded_image(d, c))),
+        }
 }
 
 /// Whether `n` shows an image, itself or inside.
@@ -10372,7 +10392,8 @@ mod tests {
     /// with its own alpha does. A path with such a mask gets hard edges.
     #[test]
     fn only_an_image_fades_by_an_image_mask_without_anti_aliasing() {
-        for (mode, fades) in [(ColorMode::Cmyk, true), (ColorMode::Cmyk, false), (ColorMode::Rgb, true), (ColorMode::Rgb, false)] {
+        let modes = [(ColorMode::Cmyk, true), (ColorMode::Rgb, true), (ColorMode::Cmyk, false), (ColorMode::Rgb, false)];
+        for ((mode, ink_images), fades) in modes.into_iter().flat_map(|m| [(m, true), (m, false)]) {
             let mut d = Document::new(100.0, 20.0);
             d.color_mode = mode;
             // An image over the whole page.
@@ -10396,26 +10417,57 @@ mod tests {
             art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
             let layer = d.layers[0].id;
             let id = d.insert(Some(layer), 0, art).unwrap();
-            let o = FlattenOptions { ink_images: true, anti_alias: false, ..Default::default() };
+            let o = FlattenOptions { ink_images, anti_alias: false, ..Default::default() };
             let p = plan(&d, &[id], &o, true, None).unwrap();
             let blob = &p.flat[0].raster.as_ref().unwrap().blob;
+            let what = format!("{mode:?}, print {ink_images}, image {fades}");
             // How much of each pixel the art covers.
             let pixels = match blob.cmyk() {
                 Some(inks) => inks.data,
                 None => image::load_from_memory_with_format(&blob.bytes, image::ImageFormat::Png).unwrap().to_rgba8().into_raw(),
             };
             let covers: Vec<u8> = pixels.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
-            assert_eq!(blob.is_cmyk(), mode == ColorMode::Cmyk, "{mode:?}, image {fades}");
-            assert!(covers.iter().any(|k| *k >= 250) && covers.iter().any(|k| *k <= 5), "{mode:?}, image {fades}: art and paper");
-            assert_eq!(covers.iter().any(|k| (30..=225).contains(k)), fades, "{mode:?}, image {fades}");
+            assert_eq!(blob.is_cmyk(), ink_images && mode == ColorMode::Cmyk, "{what}");
+            assert!(covers.iter().any(|k| *k >= 250) && covers.iter().any(|k| *k <= 5), "{what}: art and paper");
+            assert_eq!(covers.iter().any(|k| (30..=225).contains(k)), fades, "{what}");
         }
     }
 
-    /// EPS flattens raster effects while they are live. A feathered edge fades there with Anti-alias
-    /// off too, on an object, on its fill and in a group. A hidden Feather and a color adjustment
-    /// leave the hard edges that the setting asks for, and so does flattening for other output.
+    /// With Anti-alias off, an opaque image whose Color Mask fades some of its pixels keeps that fade
+    /// where Flatten Transparency makes an image of it.
     #[test]
-    fn a_live_raster_effect_fades_without_anti_aliasing_for_eps() {
+    fn a_soft_color_mask_fades_without_anti_aliasing() {
+        for masked in [true, false] {
+            let mut d = Document::new(100.0, 20.0);
+            for (key, alpha) in [("art", [255; 4]), ("masked", [255, 170, 85, 0])] {
+                let mut png = std::io::Cursor::new(vec![]);
+                let pixels = alpha.into_iter().flat_map(|a| [40, 40, 40, a]).collect();
+                image::RgbaImage::from_raw(4, 1, pixels).unwrap().write_to(&mut png, image::ImageFormat::Png).unwrap();
+                d.images.insert(key.into(), ImageBlob::png(png.into_inner()));
+            }
+            let xf = Affine::scale_non_uniform(20.0, 10.0);
+            let object = ImageObject { key: "art".into(), width: 4, height: 1, xf, link: None, placement: Default::default(), pixels: None };
+            let mut art = Node::new(d.alloc_id(), NodeKind::Image(Box::new(object)));
+            if masked {
+                let mask = json!({"key": "masked", "from": "art", "softness": 50});
+                art.extras_mut().color_mask = Some(Box::new(serde_json::from_value(mask).unwrap()));
+            }
+            art.opacity = 0.5;
+            let layer = d.layers[0].id;
+            let id = d.insert(Some(layer), 0, art).unwrap();
+            let o = FlattenOptions { anti_alias: false, ..Default::default() };
+            let p = plan(&d, &[id], &o, true, None).unwrap();
+            let (.., pixels) = p.flat[0].raster.as_ref().unwrap().blob.rgba().unwrap();
+            let fades = pixels.as_chunks::<4>().0.iter().any(|p| (30..=225).contains(&p[3]));
+            assert_eq!(fades, masked);
+        }
+    }
+
+    /// EPS export and Flatten Transparency flatten raster effects while they are live. A feathered edge
+    /// fades there with Anti-alias off too, on an object, on its fill and in a group. A hidden Feather
+    /// and a color adjustment leave the hard edges that the setting asks for.
+    #[test]
+    fn a_live_raster_effect_fades_without_anti_aliasing() {
         let (feather, adjust) = ("stylize.feather", "adjust.brightnessContrast");
         for (at, effect, visible, ink_images, fades) in [
             ("object", feather, true, true, true),
@@ -10423,7 +10475,9 @@ mod tests {
             ("group", feather, true, true, true),
             ("object", feather, false, true, false),
             ("object", adjust, true, true, false),
-            ("object", feather, true, false, false),
+            ("object", feather, true, false, true),
+            ("object", feather, false, false, false),
+            ("object", adjust, true, false, false),
         ] {
             let what = format!("{effect} on {at}, visible {visible}, print {ink_images}");
             let mut d = Document::new(60.0, 50.0);
