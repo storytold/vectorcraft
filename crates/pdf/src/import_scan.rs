@@ -2426,13 +2426,7 @@ impl<'p> Walker<'_, 'p> {
         if state.contains_key(b"SMask") && state.get::<Name<'_>>(b"SMask").is_none_or(|name| name.as_ref() == b"None") {
             selection.mask = self.select_mask(state, res, depth);
         }
-        let font = state.get::<Array<'_>>(b"Font").and_then(|font| {
-            let mut entries = font.iter::<Object<'_>>();
-            let dict = entries.next()?.into_dict()?;
-            entries.next()?.into_number()?;
-            Some(dict)
-        });
-        if let Some(font) = font {
+        if let Some(font) = state_font(state) {
             selection.font = self.select_type3(Some(font), name, b" gs", res);
         }
     }
@@ -2692,23 +2686,28 @@ impl<'p> Walker<'_, 'p> {
             return;
         }
         for key in res.fonts.keys() {
-            if let Some(f) = res.fonts.get::<Dict<'_>>(key.as_ref())
-                && let Some(name) = font_name(&f)
-            {
-                let is_type3 = f.get::<Name<'_>>(b"Subtype").is_some_and(|s| s.as_ref() == b"Type3");
-                let f_key = f.cache_key();
-                if is_type3 {
-                    self.note_type3_keys(&f);
-                }
-                // A font is noted once for the document, so its glyph procedures are read only the
-                // first time any page or form lists it.
-                self.fonts.entry(f_key).or_insert_with(|| {
-                    let embedded = embeds_glyphs(&f);
-                    let is_colour = is_type3 && sets_glyph_colors(&f);
-                    let to_unicode = f.get::<Object<'_>>(b"ToUnicode").is_some();
-                    FontNote { name, embedded, vertical: vertical_metrics(&f, embedded), is_type3, to_unicode, is_colour }
-                });
+            if let Some(f) = res.fonts.get::<Dict<'_>>(key.as_ref()) {
+                self.note_font(&f);
             }
+        }
+    }
+
+    /// Note font `f`, which the resources list or a graphics state selects.
+    fn note_font(&mut self, f: &Dict<'_>) {
+        let is_type3 = f.get::<Name<'_>>(b"Subtype").is_some_and(|s| s.as_ref() == b"Type3");
+        if is_type3 {
+            self.note_type3_keys(f);
+        }
+        // A font is noted once for the document, so its glyph procedures are read only the
+        // first time any page or form lists or selects it.
+        let key = f.cache_key();
+        if !self.fonts.contains_key(&key)
+            && let Some(name) = font_name(f)
+        {
+            let embedded = embeds_glyphs(f);
+            let is_colour = is_type3 && sets_glyph_colors(f);
+            let to_unicode = f.get::<Object<'_>>(b"ToUnicode").is_some();
+            self.fonts.insert(key, FontNote { name, embedded, vertical: vertical_metrics(f, embedded), is_type3, to_unicode, is_colour });
         }
     }
 
@@ -3054,6 +3053,9 @@ impl<'p> Walker<'_, 'p> {
                 TypedInstruction::RestoreState(_) => self.restore_in_stream(),
                 TypedInstruction::SetGraphicsState(gs) => {
                     if let Some(d) = res.get_ext_g_state(gs.0) {
+                        if let Some(font) = state_font(&d) {
+                            self.note_font(&font);
+                        }
                         let mut selection = self.state().images;
                         self.graphics_state_images(&mut selection, gs.0, &d, res, depth);
                         let Some(s) = self.states.last_mut() else { continue };
@@ -3317,6 +3319,16 @@ pub(crate) fn without_subset_tag(name: &str) -> &str {
         Some((tag, rest)) if tag.len() == 6 && tag.bytes().all(|b| b.is_ascii_uppercase()) => rest,
         _ => name,
     }
+}
+
+/// The font that graphics state `state` selects: the first entry of its `Font` array, whose second is the
+/// size (ISO 32000-1 §8.4.5).
+fn state_font<'p>(state: &Dict<'p>) -> Option<Dict<'p>> {
+    let font = state.get::<Array<'_>>(b"Font")?;
+    let mut entries = font.iter::<Object<'_>>();
+    let dict = entries.next()?.into_dict()?;
+    entries.next()?.into_number()?;
+    Some(dict)
 }
 
 /// The PostScript name of font `f`: its `BaseFont`. A composite (Type 0) font's `BaseFont` is its

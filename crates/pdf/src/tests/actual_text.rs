@@ -973,14 +973,37 @@ fn kept_pdf(content: &str) -> Vec<u8> {
 
 /// [`kept_pdf`], with these `resources` beside the font and `extra` objects from object 8 on.
 fn kept_pdf_with(content: &str, resources: &str, extra: &[Vec<u8>]) -> Vec<u8> {
+    let [font, descriptor, program] = kept_font();
+    let mut objects = vec![descriptor, program];
+    objects.extend_from_slice(extra);
+    custom_pdf(content, &font, resources, &objects)
+}
+
+/// The font of [`kept_pdf`], its descriptor (object 6) and its font program (object 7).
+fn kept_font() -> [Vec<u8>; 3] {
     let widths = (32u8..=126).map(|c| kept_glyph(char::from(c)).1.to_string()).collect::<Vec<_>>().join(" ");
     let font = format!(
         "<< /Type /Font /Subtype /TrueType /BaseFont /SourceSerif9-Regular /Encoding /WinAnsiEncoding /FontDescriptor 6 0 R /FirstChar 32 /LastChar 126 /Widths [{widths}] >>"
     );
     let descriptor = b"<< /Type /FontDescriptor /FontName /SourceSerif9-Regular /Flags 32 /FontBBox [-500 -300 1500 1000] /ItalicAngle 0 /Ascent 1000 /Descent -300 /CapHeight 700 /StemV 80 /FontFile2 7 0 R >>".to_vec();
-    let mut objects = vec![descriptor, stream("", &crate::tests::live_text::uninstalled_serif())];
-    objects.extend_from_slice(extra);
-    custom_pdf(content, font.as_bytes(), resources, &objects)
+    [font.into_bytes(), descriptor, stream("", &crate::tests::live_text::uninstalled_serif())]
+}
+
+/// A font that only a graphics state selects opens as type as one in the page's resources does: the type of
+/// a Type 3 font with a ToUnicode map, and type in a font kept with the document.
+#[test]
+fn a_font_that_only_a_graphics_state_selects_opens_as_type() {
+    let states = "/ExtGState << /G << /Font [8 0 R 20] >> >>";
+    let type3 = super::text_placement::type3_with_to_unicode(8, 1000.0).into_iter().map(String::into_bytes).collect::<Vec<_>>();
+    let [font, descriptor, program] = kept_font();
+    let helvetica = b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>";
+    let kept = custom_pdf("/G gs (ab) Tj", helvetica, states, &[descriptor, program, font]);
+    for (bytes, in_file_font) in [(kept_pdf_with("/G gs (ab) Tj", states, &type3), false), (kept, true)] {
+        let report = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        assert_eq!(lines(&report), ["ab"], "{:?}", report.warnings);
+        assert_eq!(texts(&report)[0].file_fonts.is_some(), in_file_font, "{:?}", report.warnings);
+        assert_no_outline(&report);
+    }
 }
 
 /// Strokes over the glyphs of a span, apart from their fills, draw the replacement text again: in a
