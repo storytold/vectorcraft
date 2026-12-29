@@ -12,7 +12,7 @@ use vectorcraft_doc::Document;
 use vectorcraft_text::{FontDb, FontFace, FontMatch, OpenedFont, WantedFont, WantedFonts};
 
 use super::findfiles::{self, Limits, Visitor};
-use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, has_doc, openfont};
+use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, has_doc, openfont, recorded_switch_or};
 use crate::DocState;
 use crate::file_access::ScopeHandle;
 
@@ -284,7 +284,7 @@ fn font_list(v: &Value) -> Option<Vec<(String, String)>> {
 fn find(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.findFontFiles";
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    if bool_or(p, "stop", false) {
+    if recorded_switch_or(p, "stop", false, C)? {
         if let Some(f) = &s.font_search {
             f.search.stop();
         }
