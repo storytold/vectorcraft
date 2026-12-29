@@ -2,7 +2,7 @@
 //!
 //! `while written(&file).len() < 2 { std::thread::yield_now(); }` ends when the other thread has
 //! written. When it never does, the test hangs until nextest ends it after 30 minutes
-//! (`.config/nextest.toml`), and the log does not say what it waited for.
+//! (`.config/nextest.toml`), and the log does not say what it waited for. `cargo test` does not end it.
 //! `vectorcraft_testkit::wait_until` makes the same wait, and fails with the text it is given when the
 //! wait takes too long.
 //!
