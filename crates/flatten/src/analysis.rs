@@ -508,8 +508,9 @@ impl Scratch {
     /// [`Self::plain_in`] for `root` of `source`, with the opacity, knockout, effects and paint of the
     /// groups and layers around it that isolation leaves out, and with their effects' use of 3D art
     /// ([`Faces`]). `n` is baked, with the 3D art those groups and layers ask for
-    /// ([`effects::bake_isolated_document`]). They do not reshape what is still live in it, such as a
-    /// symbol instance without geometry effects, so that draws its 3D art as on its own.
+    /// ([`effects::bake_isolated_document`]). They do not reshape the 3D art of what is still live in it,
+    /// such as a symbol instance without geometry effects whose symbol shows an object with a 3D effect, so
+    /// that draws its 3D art as on its own.
     pub fn plain_root(&mut self, n: &Node, source: &Document, root: NodeId, output: Option<OutlineOutput<'_>>) -> Node {
         let previous = (self.ancestor_opacity, self.parent_knockout, self.in_shapes, self.faces);
         (self.ancestor_opacity, self.parent_knockout) = enclosing_transparency(source, root);
@@ -5250,8 +5251,8 @@ mod tests {
 
     /// A root converted without its layer gives the image of a rendered member in its symbol's art,
     /// or its shaded faces when the layer has an effect that reshapes paths only. That effect does not
-    /// reach the art of an instance without a geometry effect of its own, nor art in a painted group or
-    /// layer.
+    /// reach the 3D art that an instance without a geometry effect of its own shows, nor art in a painted
+    /// group or layer.
     #[test]
     fn rendered_members_in_a_root_follow_the_effects_of_its_layer() {
         use serde_json::json;
