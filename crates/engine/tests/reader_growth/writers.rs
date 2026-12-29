@@ -317,6 +317,45 @@ fn a_panic_restores_the_limit() {
     assert_eq!(max_generated(), MAX_GENERATED);
 }
 
+/// A PDF that keeps editing data adds an editing copy when clipping path copies exceed the limit,
+/// even when the art fits on the page.
+#[test]
+fn copied_clipping_paths_past_the_limit_keep_the_editing_copy() {
+    let _one = measuring();
+    set_up();
+    let d = holding(|d| {
+        let shape = shapes::rectangle(Rect::new(20.0, 20.0, 10.0, 10.0));
+        let mut clip = Node::path(d.alloc_id(), shape.clone(), Appearance::default());
+        clip.set_clipping_path(true);
+        clip.appearance.effects.push(copying(2));
+        let member = Node::path(d.alloc_id(), shape, Appearance::default_art());
+        let mut clipped = group(d, vec![clip, member]);
+        clipped.set_clips(true);
+        clipped
+    });
+    let clipped = &d.layers[0].children().unwrap()[0];
+    let clip = clipped.clipping_path().unwrap().clone();
+    let id = clipped.id;
+    let mut s = Session::new();
+    s.add_document(d, None);
+    let export = |s: &mut Session| {
+        let out = s.execute("document.exportPdf", &json!({"preserveEditing": true})).unwrap();
+        vectorcraft_format::base64_decode(out["dataBase64"].as_str().unwrap()).unwrap()
+    };
+    let normal = export(&mut s);
+    let past = with_max_generated(2, || export(&mut s));
+    assert!(!vectorcraft_pdf::has_illustrator_data(&normal, None));
+    assert!(vectorcraft_pdf::has_illustrator_data(&past, None));
+    for pdf in [normal, past] {
+        let mut reader = Session::new();
+        let params = json!({"name": "copied-clip.pdf", "dataBase64": vectorcraft_format::base64_encode(&pdf)});
+        let opened = reader.execute("document.open", &params).unwrap();
+        assert_eq!(opened["restored"], true);
+        let restored = reader.doc().unwrap().doc.node(id).unwrap().clipping_path().unwrap();
+        assert_eq!(restored, &clip);
+    }
+}
+
 /// EPS and EMF export write the art of each tile again. A fill whose tiles hold too much is written as
 /// one color.
 #[test]

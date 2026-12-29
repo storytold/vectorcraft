@@ -573,7 +573,7 @@ pub(super) fn printed_art(
     skip_overprints: Option<&dyn Fn(&Node) -> bool>,
     separations: bool,
 ) -> PrintedArt {
-    let mut walk = Printed::new(d);
+    let mut walk = Printed::for_layers(d, layers);
     walk.fallbacks = Some(PrintedFallbacks::default());
     walk.images = Some(BTreeMap::new());
     walk.skip_overprints = skip_overprints;
@@ -679,7 +679,8 @@ pub(super) fn drawn_preview_warnings_with_trace_views(
     let _reads = d.nest_placed_reads();
     let scoped = vectorcraft_brush::with_placed_brushes(&d);
     let mounted = scoped.with_placed_art();
-    let mut walk = Printed::new(&mounted);
+    let layers = [&mounted.layers[..], extra].concat();
+    let mut walk = Printed::for_layers(&mounted, &layers);
     walk.fallbacks = Some(PrintedFallbacks::default());
     walk.hidden = hidden;
     walk.trace_options = trace_options;
@@ -695,7 +696,7 @@ pub(super) fn drawn_preview_warnings_with_trace_views(
 /// a template layer. For an export that writes the art past the pages whole (WMF, PICT): nothing
 /// it draws is cut by a page's edge.
 pub(super) fn export_overflow_warning(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>) -> Option<String> {
-    let mut walk = Printed::new(d);
+    let mut walk = Printed::for_layers(d, layers);
     let areas = areas.map(PrintAreas::Sheet);
     for l in layers {
         walk.node(l, areas.as_ref());
@@ -710,7 +711,7 @@ pub(super) fn export_overflow_warning(d: &Document, layers: &[Arc<Node>], areas:
 /// one of them, as the part past the edge isn't drawn (#3784). Type wholly outside every area, or
 /// cut only by its own clipping paths, is left alone. While it is off, no type is measured.
 pub(super) fn export_type_warnings(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>) -> Vec<String> {
-    type_warnings(Printed::new(d), layers, areas)
+    type_warnings(Printed::for_layers(d, layers), layers, areas)
 }
 
 /// What `walk` finds in `layers` over `areas`: the warnings about type that doesn't fit its frame,
@@ -778,7 +779,7 @@ pub(super) fn export_text_warnings_in(d: &Document, layers: &[Arc<Node>], areas:
         scoped
     });
     let mounted = scoped.as_ref().unwrap_or(d).with_placed_art();
-    type_warnings(Printed { check_ruby: true, ..Printed::new(&mounted) }, layers, areas)
+    type_warnings(Printed { check_ruby: true, ..Printed::for_layers(&mounted, layers) }, layers, areas)
 }
 
 /// The objects behind production findings. Resource art points to its first visible owner on
@@ -793,7 +794,7 @@ pub(super) struct PreflightType {
 }
 
 pub(super) fn preflight_type(d: &Document, layers: &[Arc<Node>], areas: &[Rect], check_fallbacks: bool) -> PreflightType {
-    let mut walk = Printed::new(d);
+    let mut walk = Printed::for_layers(d, layers);
     walk.preflight = Some(PreflightType::default());
     walk.fallbacks = check_fallbacks.then(PrintedFallbacks::default);
     walk.children(layers, Some(&PrintAreas::Sheet(areas)));
@@ -858,6 +859,8 @@ struct Around<'a> {
 /// The walk of [`printed_art`].
 struct Printed<'a> {
     d: &'a Document,
+    /// The layers whose clipping path copies count.
+    layers: &'a [Arc<Node>],
     /// `d`'s symbols, found by name. Each object is measured in boxes of its own made from these
     /// ([`vectorcraft_doc::SymbolBoxes::unmeasured`]).
     boxes: vectorcraft_doc::SymbolBoxes<'a>,
@@ -1099,9 +1102,15 @@ fn object_draws_art_as_is(n: &Node) -> bool {
 impl<'a> Printed<'a> {
     /// A walk of `d` among its own objects, nothing found yet.
     fn new(d: &'a Document) -> Self {
+        Self::for_layers(d, &d.layers)
+    }
+
+    /// A walk of `layers` using the resources of `d`.
+    fn for_layers(d: &'a Document, layers: &'a [Arc<Node>]) -> Self {
         let boxes = d.symbol_boxes();
         Self {
             d,
+            layers,
             boxes,
             measured: std::cell::OnceCell::new(),
             brushes: Rc::default(),
@@ -2126,9 +2135,10 @@ impl<'a> Printed<'a> {
     }
 
     /// The document to measure objects in when the copies that its clipping paths make do not fit in the
-    /// limit of the output ([`vectorcraft_render::effects::measured_without_clip_copies`]).
+    /// limit of the output ([`vectorcraft_render::effects::measured_layers_without_clip_copies`]).
+    /// Counts the layers given to the walk and uses the resources of the whole document.
     fn without_clip_copies(&self) -> Option<&WithoutClipCopies> {
-        let measured = || vectorcraft_render::effects::measured_without_clip_copies(self.d).map(WithoutClipCopies::new);
+        let measured = || vectorcraft_render::effects::measured_layers_without_clip_copies(self.d, self.layers).map(WithoutClipCopies::new);
         self.measured.get_or_init(measured).as_ref()
     }
 
@@ -2565,7 +2575,7 @@ fn laid_out_runs(t: &vectorcraft_doc::TextObject, check_ruby: bool) -> DrawnRuns
 /// `hidden` names the hidden objects the export writes anyway: hidden layers alone, or every hidden
 /// object.
 pub(super) fn substitution_warning(d: &Document, layers: &[Arc<Node>], areas: Option<&[Rect]>, hidden: HiddenArtwork) -> Option<String> {
-    let mut walk = Printed::new(d);
+    let mut walk = Printed::for_layers(d, layers);
     walk.hidden = hidden;
     walk.children(layers, areas.map(PrintAreas::Sheet).as_ref());
     substitution_warning_of(walk.fonts)
@@ -2575,7 +2585,8 @@ pub(super) fn substitution_warning(d: &Document, layers: &[Arc<Node>], areas: Op
 /// and of `art`, what its layer records draw ([`vectorcraft_render::encode::psd::LayerReport::art`]),
 /// those of hidden layers and objects included.
 pub(super) fn psd_fonts(d: &Document, area: Rect, art: &[Arc<Node>]) -> BTreeSet<UsedFont> {
-    let mut walk = Printed::new(d);
+    let layers = [&d.layers[..], art].concat();
+    let mut walk = Printed::for_layers(d, &layers);
     let area = [area];
     let areas = PrintAreas::Sheet(&area);
     walk.children(&d.layers, Some(&areas));
@@ -3302,6 +3313,36 @@ pub(crate) fn rescan(s: &mut Session, _: &Value) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A layer outside the walk does not take room from clipping paths in the layers it measures.
+    #[test]
+    fn omitted_layers_do_not_count_toward_the_clip_copy_limit() {
+        use craft_geom::{Affine, shapes};
+        use vectorcraft_doc::{Appearance, LayerColor, Symbol};
+
+        let mut d = Document::new(200.0, 100.0);
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut clip = Node::path(d.alloc_id(), square.clone(), Appearance::default());
+        let copying = Effect { id: "distort.transform".into(), params: json!({"moveH": 1, "copies": 2}), visible: true };
+        clip.appearance.effects.push(copying);
+        let member = Node::path(d.alloc_id(), square, Appearance::default_art());
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip.clone()), Arc::new(member)]);
+        group.set_clips(true);
+        d.symbols.push(Symbol { dynamic: false, name: "Clipped".into(), art: Arc::new(group) });
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Clipped".into(), xf: Affine::IDENTITY });
+        d.insert(Some(d.layers[0].id), 0, instance.clone()).unwrap();
+        let mut omitted = Node::layer(d.alloc_id(), "Omitted", LayerColor::Preset(0));
+        let mut copies = Node { id: d.alloc_id(), ..instance };
+        copies.appearance.effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": 1, "copies": 1000}), visible: true }; 3];
+        omitted.children_mut().unwrap().push(Arc::new(copies));
+        d.layers.push(Arc::new(omitted));
+
+        let included = Printed::new(&d);
+        let measured = included.without_clip_copies().unwrap();
+        assert!(measured.d.symbols[0].art.clipping_path().unwrap().appearance.effects.is_empty());
+        let selected = Printed::for_layers(&d, &d.layers[..1]);
+        assert_eq!(selected.measured_clip(&Arc::new(clip.clone())).as_ref(), &clip);
+    }
 
     /// A change of the fonts that is counted while a change of the Language packs is being counted
     /// doesn't take its place: a document measured at the fonts' count is older than the packs.

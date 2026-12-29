@@ -1761,6 +1761,11 @@ fn draws_within_depth(d: &Document, baked: &Node) -> bool {
 /// Counts one more instance, or a blend whose steps draw too deep, in [`LEFT_OUT`].
 fn note_left_out() {
     left_clips::note_left();
+    count_left_out();
+}
+
+/// Counts one more omission in [`LEFT_OUT`].
+fn count_left_out() {
     LEFT_OUT.set(LEFT_OUT.get().wrapping_add(1));
 }
 
@@ -5259,7 +5264,7 @@ fn bake_all(
         if past {
             left_clips::drop_file_clip_copies(d);
             crate::note_incomplete_effect();
-            note_left_out();
+            count_left_out();
             count_left_out_art();
         }
     }

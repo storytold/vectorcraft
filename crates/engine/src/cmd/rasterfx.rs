@@ -2940,16 +2940,26 @@ mod tests {
     /// The copies of an image that another object has already had made are refused like those of the first.
     #[test]
     fn copies_of_a_shared_image_are_refused_past_the_limit() {
-        let (mut d, n) = placed_square();
+        let (mut d, mut n) = placed_square();
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        n.appearance.effects[0].params = json!({"background": "transparent"});
         let mut report = super::FlattenReport::new(super::Which::All, &d);
-        let mut place = |left: &mut usize| {
-            let make = || (super::rasterize_effect_image(&mut d, &n, false, Some(&mut report), &mut false), 0);
+        let mut place = |report: &mut super::FlattenReport, left: &mut usize, refused: &mut bool| {
+            let make = || (super::rasterize_effect_image(&mut d, &n, true, Some(report), refused), 0);
             vectorcraft_doc::live::with_placement_work(left, make).and_then(|(image, _)| image)
         };
-        let mut left = 6;
-        assert_eq!(place(&mut left).unwrap().children().unwrap().len(), 5);
-        assert_eq!(left, 2);
-        assert!(place(&mut left).is_none());
+        let mut left = 100;
+        let first = place(&mut report, &mut left, &mut false).unwrap();
+        let images = first.children().unwrap();
+        assert_eq!(images.len(), 5);
+        assert!(images[0].count_with_masks() > 1);
+        // Four bare copies fit the report's budget, but their masks also count.
+        report.placements_left = 4;
+        let before = left;
+        let mut refused = false;
+        assert!(place(&mut report, &mut left, &mut refused).is_none());
+        assert!(refused);
+        assert_eq!(left, before - 4);
     }
 
     /// The opacity masks of the images placed count toward an expansion's limit with the copies.

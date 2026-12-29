@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::depth::MAX_DRAWN_DEPTH;
+use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
 use vectorcraft_doc::placed_document::MAX_DEPTH;
 use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::{Document, Effect, Node, NodeKind, PlacedDocument};
@@ -160,7 +161,9 @@ struct ClipCopies<'a> {
     files: HashMap<String, DrawnCount>,
     /// The patterns found so far and the tiles still to count.
     patterns: HashSet<(&'a str, bool)>,
-    pending_tiles: VecDeque<(&'a str, bool, Option<super::WrittenLayers>)>,
+    pending_tiles: VecDeque<PendingTile<'a>>,
+    /// How many tiles surround the art being counted.
+    tile_depth: u32,
     /// Whether an export writes opacity masks, when only what it writes counts ([`super::written_layers`]).
     written: Option<bool>,
     layers: Option<super::WrittenLayers>,
@@ -169,6 +172,14 @@ struct ClipCopies<'a> {
     /// How deep the art looked into draws, the art around `d` included.
     level: usize,
     cut_short: bool,
+}
+
+/// A tile to count with its nesting level and export settings.
+struct PendingTile<'a> {
+    name: &'a str,
+    own: bool,
+    layers: Option<super::WrittenLayers>,
+    depth: u32,
 }
 
 impl<'a> ClipCopies<'a> {
@@ -182,6 +193,7 @@ impl<'a> ClipCopies<'a> {
             files: HashMap::new(),
             patterns: HashSet::new(),
             pending_tiles: VecDeque::new(),
+            tile_depth: 0,
             written,
             layers: None,
             files_around,
@@ -219,9 +231,11 @@ impl<'a> ClipCopies<'a> {
     }
 
     /// Adds each used tile once, including tiles used by other tiles.
+    /// Visits tiles in order of nesting depth, so the first visit is the shallowest.
     fn with_tiles(&mut self, mut sum: usize) -> usize {
-        while let Some((name, own, layers)) = self.pending_tiles.pop_front() {
+        while let Some(PendingTile { name, own, layers, depth }) = self.pending_tiles.pop_front() {
             self.set_layers(layers);
+            self.tile_depth = depth;
             let tile = self.tiles[name];
             sum = sum.saturating_add(super::with_blend(false, || self.sum(tile, own)));
         }
@@ -304,9 +318,13 @@ impl<'a> ClipCopies<'a> {
     }
 
     fn pattern(&mut self, name: &str, own: bool) {
+        let depth = self.tile_depth + 1;
+        if self.written.is_some() && depth > MAX_TILE_DEPTH {
+            return;
+        }
         let Some((&name, _)) = self.tiles.get_key_value(name).filter(|_| self.layers.is_none_or(|l| l.tiles)) else { return };
         if self.patterns.insert((name, own)) {
-            self.pending_tiles.push_back((name, own, self.layers));
+            self.pending_tiles.push_back(PendingTile { name, own, layers: self.layers, depth });
         }
     }
 
@@ -361,6 +379,7 @@ impl<'a> ClipCopies<'a> {
         // An unmounted file uses its own resources.
         let mut nested = ClipCopies::new(&read.doc, self.written, self.files_around + 1, self.level);
         nested.layers = self.layers;
+        nested.tile_depth = self.tile_depth;
         let sum = nested.shown(read.shown_art(), true);
         let copies = nested.with_tiles(sum);
         self.cut_short |= nested.cut_short;

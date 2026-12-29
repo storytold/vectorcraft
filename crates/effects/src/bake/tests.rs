@@ -8586,6 +8586,24 @@ fn clipping_paths_of_placed_files_keep_to_the_limit() {
     }
 }
 
+/// An over-limit placed file leaves the clipping copies of an inline symbol intact.
+#[test]
+fn placed_file_clip_omissions_keep_local_clip_copies() {
+    let mut text = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "", CharStyle::default());
+    text.runs = vec![vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Clipped"), CharStyle::default())];
+    let mut d = doc_with(Node::new(NodeId(600), NodeKind::Text(Box::new(text))));
+    add_symbol(&mut d, "Clipped", clipped_by_copies(2));
+    let file = (Document::new(100.0, 100.0), clipped_by_copies(15));
+    let placed = placed_in(&mut d, "large-clip", 710, Affine::IDENTITY, file);
+    d.insert(Some(d.layers[0].id), 1, placed).unwrap();
+
+    let (out, left_out, _) = baked_within(&d, 15);
+    let file = out.placed_file_art("large-clip").unwrap();
+    assert_eq!(left_out, 1);
+    assert_eq!(clipped_region(&file.children().unwrap()[0]).width(), 10.0);
+    assert_eq!(clipped_region(&out.symbols[0].art).width(), 12.0);
+}
+
 /// Only the places where an export draws a placed file count: not a hidden one or a pattern that nothing
 /// uses, but each inline graphic that shows it.
 #[test]
@@ -8720,6 +8738,35 @@ fn unwritten_pattern_tiles_take_no_clip_copies() {
         let art = out.placed_file_art("clips-in-tile").unwrap();
         assert_eq!(clipped_region(&art.children().unwrap()[0]).width(), width, "tiles: {tiles}");
     }
+}
+
+/// A placed file in a tile counts only when the tile is reached within the nesting limit.
+#[test]
+fn tiles_past_the_nesting_limit_take_no_clip_copies() {
+    use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
+
+    let mut d = doc_with(patterned(720, "0"));
+    let file = (Document::new(100.0, 100.0), clipped_by_copies(15));
+    let placed = placed_in(&mut d, "nested-clip", 710, Affine::IDENTITY, file);
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 1, placed.clone()).unwrap();
+    for depth in 0..MAX_TILE_DEPTH {
+        let next = patterned(721 + u64::from(depth), &(depth + 1).to_string());
+        d.patterns.push(vectorcraft_doc::PatternDef::new(&depth.to_string(), vec![Arc::new(next)]));
+    }
+    let deepest = MAX_TILE_DEPTH.to_string();
+    let tile = Node { id: NodeId(711), ..placed };
+    d.patterns.push(vectorcraft_doc::PatternDef::new(&deepest, vec![Arc::new(tile)]));
+
+    let width = |d: &Document| {
+        let (out, _, _) = baked_within(d, 16);
+        let art = out.placed_file_art("nested-clip").unwrap();
+        clipped_region(&art.children().unwrap()[0]).width()
+    };
+    assert_eq!(width(&d), 25.0);
+    // Starting one tile later reaches the placed file at the nesting limit.
+    d.insert(Some(layer), 2, patterned(730, "1")).unwrap();
+    assert_eq!(width(&d), 10.0);
 }
 
 /// A count cut short on a deep walk is made again when the same art is reached higher up.
