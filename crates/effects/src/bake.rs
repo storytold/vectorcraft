@@ -4727,19 +4727,26 @@ fn is_plain_compound_shape(doc: Option<&Document>, n: &Node) -> bool {
 /// Does `n`, in a compound shape, take part with the same shape once Distort Appearance has baked its
 /// appearance? A path does without a stroke or a geometry effect of a fill, which become filled paths, and
 /// without a pattern fill, whose tiles take part whole once Distort Pattern Fills makes art of them. So do
-/// groups of such paths without a Pathfinder effect or such a fill or stroke of their own. The art of
-/// other objects can hold strokes, so they do not. A symbol instance has no art without `doc`: the envelope
-/// then bends what its outline hook gives.
+/// groups and Intertwine groups of such paths without a Pathfinder effect or such a fill or stroke of their
+/// own. None of them does with a 3D effect, whose faces would take part in place of the outlines, nor does
+/// a path that draws nothing and has a geometry effect, of which the bake leaves no shape. The copy of a
+/// raised member ([`vectorcraft_doc::NodeExtras::raised_copy`]) adds no shapes. The art of other
+/// objects can hold strokes, so they do not. A symbol instance has no art without `doc`: the envelope then
+/// bends what its outline hook gives.
 fn bakes_to_its_shape(doc: Option<&Document>, n: &Node) -> bool {
     let tiled = |i: &AppearanceItem| matches!(i.paint(), Paint::Pattern { .. });
     let plain = |i: &AppearanceItem| !crate::draws(i) || (i.is_fill() && !tiled(i) && !crate::has_geometry(i.effects()));
-    let fills_only = || n.appearance.items.iter().all(plain);
-    if !n.visible {
+    let fills_only = || n.appearance.items.iter().all(plain) && !crate::has_solid(n) && !crate::has_revolve(n);
+    if !n.visible || n.extras().raised_copy {
         return true;
     }
     match &n.kind {
-        NodeKind::Path { .. } | NodeKind::Compound { .. } => fills_only(),
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => {
+            let items = &n.appearance.items;
+            let reshaped = has_geometry(&n.appearance.effects) || items.iter().any(|i| has_geometry(item_effects(i)));
+            fills_only() && (!reshaped || items.iter().any(makes_piece))
+        }
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } | NodeKind::Intertwine { children } => {
             let operates = n.appearance.effects.iter().any(|e| e.visible && crate::is_pathfinder(&e.id));
             !operates && fills_only() && children.iter().all(|c| bakes_to_its_shape(doc, c))
         }
