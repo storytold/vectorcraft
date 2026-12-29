@@ -1,0 +1,1 @@
+The Transparency panel's Gradient Mask button adds an editable linear opacity mask to one unmasked bitmap. The fade follows the bitmap's frame, including sheared edges, and opens for editing with Fill active. Use `transparency.makeOpacityMask` with `gradient: true` to create the same mask by command.

@@ -6,7 +6,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{Affine, Vec2};
+use craft_geom::{Affine, Rect, Vec2};
 use vectorcraft_doc::color::Paint;
 use vectorcraft_doc::placed_document::FileArt;
 use vectorcraft_doc::swatches::{node_paints, override_paints, walk_with_masks};
@@ -216,12 +216,11 @@ pub(crate) fn materialize_path_effects(n: &Node, doc: &Document, linear: Affine)
             return None;
         }
         if effect.id == TRANSFORM {
-            let seed = Some(n.id.0);
-            let original = crate::raster::transform_step(effect, seed)?;
+            // Each copy takes the map once more than the one before it, so one step stands for them all.
+            let step = |e: &Effect| crate::distort::transform_map(Rect::ZERO, &crate::merged_params(&e.id, &e.params), n.id.0).0;
             let mut followed = effect.clone();
             follow_transform_effect(&mut followed, linear, linear);
-            let placed = crate::raster::transform_step(&followed, seed)?;
-            if same_linear(linear * original * linear.inverse(), placed) {
+            if same_linear(linear * step(effect) * linear.inverse(), step(&followed)) {
                 return None;
             }
         } else if !matches!(effect.id.as_str(), "distort.freeDistort" | "distort.tweak") && !effect.id.starts_with("warp.") {

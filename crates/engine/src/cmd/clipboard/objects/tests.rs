@@ -1989,6 +1989,47 @@ fn expand_for_clipboard(clip: &Clipboard) -> crate::Result<serde_json::Value> {
     s.execute_with("object.expand", &json!({ "fill": false }), |s, _, p| expand_painting(s, p, &mut paint))
 }
 
+/// An envelope around a Repeat of a symbol instance with a sampled color becomes the same art for the
+/// clipboard as with Envelope Distort › Expand. The envelope maps from the square that stands for the instance,
+/// and the symbol's art has another place and size.
+#[test]
+fn clipboard_expansion_keeps_the_place_of_sampled_instances_in_an_envelope() {
+    use crate::cmd::expand::expand_painting;
+    use vectorcraft_doc::{RepeatSpec, Symbol};
+
+    let mut s = crate::Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let art = path(9001, shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 30.0)), vec![fill(Paint::solid(Color::BLACK))]);
+    doc.symbols.push(Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(art) });
+    let mut dot = Node::new(NodeId(9002), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::translate((60.0, 60.0)) });
+    dot.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+    let repeat = Node::new(NodeId(9003), NodeKind::Repeat(RepeatSpec::mirror(vec![Arc::new(dot)], 90.0, 10.0)));
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), 0, repeat).unwrap();
+    doc.fix_next_id();
+    s.execute("select.set", &json!({"ids": [9003]})).unwrap();
+    let envelope = s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap()["id"].as_u64().unwrap();
+
+    let sides = |s: &crate::Session| {
+        let art = &s.doc().unwrap().doc.layers[0];
+        art.walk(&mut |n| assert!(!matches!(n.kind, NodeKind::Envelope { .. } | NodeKind::SymbolInstance { .. }), "expanded"));
+        let bounds = art.geometric_bounds().unwrap();
+        [bounds.x0, bounds.y0, bounds.x1, bounds.y1]
+    };
+    s.execute("select.set", &json!({"ids": [envelope]})).unwrap();
+    s.execute("object.envelope.expand", &json!({})).unwrap();
+    let expanded = sides(&s);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [envelope]})).unwrap();
+    let mut paint = |_: &mut vectorcraft_doc::Document, _: NodeId| Ok(());
+    s.execute_with("object.expand", &json!({"fill": false}), |s, _, p| expand_painting(s, p, &mut paint)).unwrap();
+    let copied = sides(&s);
+    for (a, b) in expanded.into_iter().zip(copied) {
+        assert!((a - b).abs() < 1e-6, "{expanded:?} became {copied:?}");
+    }
+}
+
 /// The gradient of a group is fitted to the frame of a placed document, which the strokes of the document
 /// widen, and to the paths of its art after Expand.
 #[test]

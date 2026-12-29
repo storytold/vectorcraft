@@ -5,19 +5,16 @@
 //! art is written whole and gradients and patterns as one colour. Contour gradients are written
 //! as one colour in both formats.
 
-use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
 use craft_geom::{Affine, BezPath, FillRule, PathData, Point, Rect, Shape};
 use kurbo::PathEl;
-use vectorcraft_color::cms::{Model, with_ink_table};
-use vectorcraft_color::freeform::{Freeform, ModelField, painted_box, spread_scale};
+use vectorcraft_color::freeform::painted_box;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, GradientPaint, Paint};
 use vectorcraft_doc::coverage::gradient_has_positive_opacity;
-use vectorcraft_doc::inks::{ink_ramp, shown_gradient, shown_rgb8, shown_solid};
-use vectorcraft_doc::resample::{Resample, resized};
+use vectorcraft_doc::inks::{freeform_pixels, ink_ramp, shown_gradient, shown_rgb8, shown_solid};
 use vectorcraft_doc::{
     AppearanceItem, ColorMode, Dash, Document, ImageBlob, ImageObject, Knockout, LineCap, LineJoin, MAX_INLINE_DEPTH, Node, NodeKind, PatternDef,
     StrokeLayer, SymbolBoxes,
@@ -43,9 +40,6 @@ const MAX_GRADIENT_PX: f64 = 512.0;
 const MAX_GRADIENT_PIXELS: usize = 64_000_000;
 /// Most shown gradient ramps kept for reuse across pattern tiles.
 const MAX_GRADIENT_RAMPS: usize = 8;
-/// Most cells along a side of a freeform gradient's image in which Lab colors are separated into inks
-/// one by one, as many as the canvas separates.
-const MAX_LAB_CELLS: u16 = 64;
 /// Opacity at or above this is written as opaque.
 const OPAQUE: f32 = 0.998;
 
@@ -198,33 +192,6 @@ fn shown_clip(region: Option<Rect>, outline: impl FnOnce() -> Option<(BezPath, F
     let (outline, lobes) = stroke::without_lobe_fallback(|| stroke::with_lobe_fallback(outline));
     let shows = |path: &BezPath, rule| region.is_none_or(|r| overlaps(path.bounding_box(), r)) && encloses_area(path, rule);
     (outline.filter(|(path, rule)| shows(path, *rule)), lobes)
-}
-
-/// Give the points of freeform gradient `f` their inks when they are in different color models: the
-/// canvas of a CMYK document mixes those in inks. Points that share a model mix in it first
-/// ([`freeform_pixels`]).
-fn mix_in_inks(f: &mut Cow<'_, Freeform>) {
-    if f.shared_model().is_none() {
-        f.to_mut().points.iter_mut().for_each(|p| p.color = p.color.separated());
-    }
-}
-
-/// The RGBA pixels of a freeform gradient's `field` over `area`, each color as `doc` shows it: in a
-/// CMYK document, in the inks it separates into. Each pixel can have a color of its own, so the inks
-/// of RGB colors are read from a table, and Lab colors, which the table does not hold, are separated
-/// in at most [`MAX_LAB_CELLS`] cells a side and smoothed between them.
-fn freeform_pixels(doc: &Document, field: &ModelField, area: Rect, cols: u16, rows: u16) -> Vec<u8> {
-    if doc.color_mode != ColorMode::Cmyk {
-        return field.display_grid(area, cols, rows).flat_map(|(c, a)| [q(c[0]), q(c[1]), q(c[2]), q(a)]).collect();
-    }
-    let shown = |cols, rows| with_ink_table(|| field.grid(area, cols, rows).flat_map(|(c, a)| shown_solid(doc, &c).to_rgba8(a)).collect());
-    let (across, down) = (cols.min(MAX_LAB_CELLS), rows.min(MAX_LAB_CELLS));
-    if field.model() != Some(Model::Lab) || (across, down) == (cols, rows) {
-        return shown(cols, rows);
-    }
-    let Some(cells) = image::RgbaImage::from_raw(across.into(), down.into(), shown(across, down)) else { return shown(cols, rows) };
-    let smooth = Resample::Filter(image::imageops::FilterType::Triangle);
-    resized(image::DynamicImage::ImageRgba8(cells), cols.into(), rows.into(), smooth).into_rgba8().into_raw()
 }
 
 /// The RGBA pixels of gradient `g` over `area`, with its geometry and sample positions enlarged by
@@ -1009,15 +976,8 @@ impl<'a> Scene<'a> {
             if up != 1.0 && g.has_freeform_points() {
                 placed.to_mut().transform(Affine::scale(up));
             }
-            // Its colors at the box's edge run on past the box, as on the canvas.
-            let in_inks = self.doc.color_mode == ColorMode::Cmyk;
             let scale = (self.drawn_space * self.placed).determinant().abs().sqrt();
-            let cells = placed.page_grid(b, scale / up, in_inks);
-            if in_inks {
-                mix_in_inks(&mut placed);
-            }
-            let field = placed.model_field(spread_scale(b)).padded(b, cells);
-            freeform_pixels(self.doc, &field, large(area), cols, rows)
+            freeform_pixels(&placed, b, scale / up, large(area), (cols, rows), self.doc.color_mode == ColorMode::Cmyk)
         } else {
             let mode = self.doc.color_mode;
             let shown = self.gradient_ramp(&g.gradient).unwrap_or(&g.gradient);

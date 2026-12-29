@@ -43,7 +43,7 @@ use super::{
     ImageObject, Inks, Knockout, MAX_PIXELS, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Swatch, composite, effects, isolated_doc, leaves,
     node_path, planes_cmyk, po, separate, shape_node, shapes, try_outline_strokes_with_retry, unique_key,
 };
-use crate::own_paint::{PAINTED_OVER, PaintScope, before_targets, changes_shapes, outlines_add_shapes};
+use crate::own_paint::{PAINTED_OVER, PaintScope, before_targets, changes_shapes_in, outlines_add_shapes};
 use crate::spots::{self, FlattenedSpots};
 use crate::wraps::{carry_wrap, holds_objects, is_wrap_object, on_copy, pieces_keep, shared_by_wrap_objects, wrapped_units};
 
@@ -1747,7 +1747,7 @@ impl Kept {
             let next: Vec<NodeId> = if self.outline_repeats.is_empty() {
                 self.linked.iter().map(|(id, _)| *id).collect()
             } else {
-                self.outline_repeats.iter().copied().filter(|id| d.node(*id).is_some_and(changes_shapes)).collect()
+                self.outline_repeats.iter().copied().filter(|id| changes_shapes_in(d, *id)).collect()
             };
             applied.painted_over |= !before_targets(d, &next, vectorcraft_doc::live::max_generated())?.is_empty();
             for repeat in &self.outline_repeats {
@@ -1780,7 +1780,8 @@ impl Kept {
 
     /// The shapes and type that the options give other shapes, in a group or layer that paints those with its
     /// own fills or strokes: the ones whose strokes become outlines, type with inline graphics, which
-    /// become art, and type whose outlines have more than its letters ([`outlines_add_shapes`]).
+    /// become art, and type whose outlines have more than its letters ([`outlines_add_shapes`]), unless it is in
+    /// a clipping path, which clips by the letters alone.
     fn painted_outlines(&self, d: &Document, o: &FlattenOptions) -> Vec<NodeId> {
         let strokes = o.strokes_to_outlines;
         let changes = |step: &Step| match *step {
@@ -1788,7 +1789,7 @@ impl Kept {
                 let NodeKind::Text(t) = &n.kind else { return false };
                 t.runs.iter().any(|r| r.inline.is_some() || (strokes && leaf && r.style.has_stroke()))
                     || (strokes && leaf && (paints_stroke(&n.appearance) || t.type_path_appearance().is_some_and(paints_stroke)))
-                    || outlines_add_shapes(n)
+                    || (!super::in_clipping_path(d, id) && outlines_add_shapes(n))
             }),
             Step::Leaf(id) => strokes && d.node(id).is_some_and(stroked),
         };
@@ -1974,7 +1975,7 @@ pub fn place_selected_repeat_sources(
                 remaining.push(id);
             }
         }
-        let changed: Vec<_> = by_repeat.keys().copied().filter(|id| d.node(*id).is_some_and(changes_shapes)).collect();
+        let changed: Vec<_> = by_repeat.keys().copied().filter(|id| changes_shapes_in(d, *id)).collect();
         expansion.painted_over |= !before_targets(d, &changed, vectorcraft_doc::live::max_generated())?.is_empty();
         for (repeat, group) in by_repeat {
             let mut tracked: HashMap<NodeId, Vec<NodeId>> = group.iter().map(|id| (*id, vec![])).collect();

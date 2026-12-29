@@ -40,6 +40,7 @@ fn placed_live_paths_evaluate_unrepresentable_effects_in_the_files_frame() {
     };
     let cases = [
         ("distort.transform", json!({"rotate": 45}), Affine::scale_non_uniform(2.0, 1.0)),
+        ("distort.transform", json!({"moveH": 50, "rotate": 30, "copies": 2}), Affine::scale_non_uniform(0.6, 1.8)),
         ("warp.flag", json!({"bend": 50}), Affine::scale_non_uniform(-1.0, 1.0)),
         ("distort.tweak", json!({"h": 27, "v": 14, "relative": true, "seed": 12}), Affine::scale_non_uniform(-1.0, 1.0)),
         ("distort.freeDistort", json!({"corners": [[0, 0], [1, -0.6], [1, 1], [0, 1]], "version": 1}), Affine::scale_non_uniform(-1.0, 1.0)),

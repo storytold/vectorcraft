@@ -27,11 +27,11 @@ use vectorcraft_doc::open_fills::{CLOSED_PARTS, OPEN_PARTS, clear_open_fills, jo
 use vectorcraft_doc::random_transform::settle_own;
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, Symbol, TextObject};
-pub(super) use vectorcraft_flatten::expand::{bake_seeded, clear_own_paint, discard_own_paint, drop_unused_paint, refuse_painted};
 use vectorcraft_flatten::expand::{
-    drop_live_except, expand_patterns_where, expand_pieces, expanded_image, fill_effects, image_at, item_images, only_shapes, pattern_fill,
-    placing_images, unexpanded_copy, with_path,
+    Definitions, drop_live_except, expand_patterns_where, expand_pieces, expanded_image, fill_effects, image_at, item_images, only_shapes,
+    pattern_fill, placing_images, unexpanded_copy, with_path,
 };
+pub(super) use vectorcraft_flatten::expand::{bake_seeded, clear_own_paint, discard_own_paint, drop_unused_paint, refuse_painted};
 pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns, fill_shape, has_seeded, reshaped};
 #[cfg(test)]
 pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns_within, fresh_ids, has_transparent_image_patterns};
@@ -704,6 +704,7 @@ fn blends_to_painted_steps(
 /// Expand Repeats in the selection and record the copies that stay live and the instances that
 /// stay linked. Looks again at what the selection holds, `e`: the art of sampled symbols in the copies
 /// can add effects, strokes and type to expand, and so can the copies' group paint in Object › Expand.
+/// The Repeats of [`own_paint::sampled_repeats_in_envelopes`] are left to their envelopes, in the copies too.
 fn expand_selected_repeats(
     s: &mut Session,
     painting: bool,
@@ -717,9 +718,18 @@ fn expand_selected_repeats(
     refuse_painted(painting && paints_effects_under(d, &roots))?;
     arrivals.push(Arrivals::instances_in_repeats(d, &roots));
     let mut kept_copies = stays.now.clone();
+    let mut enveloped = own_paint::sampled_repeats_in_envelopes(d, &roots);
+    if !enveloped.is_empty() {
+        stays.note(&enveloped);
+        e.leave(d, &roots, &kept_copies.union(&enveloped).copied().collect());
+        if !e.repeats {
+            return Ok(vec![]);
+        }
+    }
     let linked = s.edit_with_placed_backdrops("Expand", |d, _, placed| {
-        super::patterncmds::expand_repeats(d, &roots, placed, (!painting).then_some(&mut kept_copies))
+        super::patterncmds::expand_repeats(d, &roots, placed, (!painting).then_some(&mut kept_copies), &mut enveloped)
     })?;
+    kept_copies.extend(enveloped);
     stays.note(&kept_copies);
     let d = &s.doc()?.doc;
     *e = Expandable::of(d, &roots);
@@ -1093,7 +1103,7 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
         e.symbols = super::brushsym::expandable_instances(doc, &roots).iter().any(|id| !in_blends.contains(id));
     }
     // Then the symbol instances, those in the placed documents' art included: their art expands
-    // below, and the instances it holds stay instances.
+    // below, and the instances it holds stay instances. Those in envelopes expand with them.
     if object && e.symbols {
         stays.before(s, Step::Instances(&in_blends), &mut e)?;
         let roots = selected_roots(s)?;
@@ -1486,13 +1496,15 @@ impl FillEffects {
     }
 
     /// Does type `n` stay type? It does in an object that Expand Appearance left to keep 3D faces, and where
-    /// its outlines would give a 3D effect around it more fills and strokes or split its solids.
+    /// its outlines would give a 3D effect around it more fills and strokes or split its solids. Type in a
+    /// compound shape ([`only_shapes`]) only gives shapes, which its outlines do not change.
     fn keep_type(&mut self, d: &Document, n: &Node) -> bool {
         use vectorcraft_render::effects::{paints, paints_type_in_more_than_one_look};
         let (below, above) = n.appearance.split_contents();
         let keeps = self.objects.held.contains(&n.id)
-            || self.around.hold(d, n.id, false, || paints_type_in_more_than_one_look(n))
-            || (below.iter().any(paints) && above.iter().any(paints) && self.around.hold(d, n.id, true, || true));
+            || (!only_shapes(d, n)
+                && (self.around.hold(d, n.id, false, || paints_type_in_more_than_one_look(n))
+                    || (below.iter().any(paints) && above.iter().any(paints) && self.around.hold(d, n.id, true, || true))));
         self.faces_left |= keeps;
         keeps
     }
@@ -1884,7 +1896,12 @@ fn expand_pattern_fills(s: &mut Session, effects: &mut FillEffects) -> Result<()
                     return Ok(None);
                 }
                 let objects = effects.objects_of(d, &drawn, own_fill, |i| pattern_fill(d, i).is_some());
-                Ok(with_whole_effects(effects, objects, own_fill, || expand_patterns(d, &drawn).map(|art| with_open_parts(d, l, &drawn, art))))
+                let definitions = Definitions::of(d);
+                let art = with_whole_effects(effects, objects, own_fill, || expand_patterns(d, &drawn).map(|art| with_open_parts(d, l, &drawn, art)));
+                if art.is_none() {
+                    definitions.restore(d);
+                }
+                Ok(art)
             })?;
             ids.push(id);
             changed += n;
