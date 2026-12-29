@@ -7,7 +7,7 @@ use vectorcraft_doc::{Appearance, Document, Effect, Node};
 
 use super::{DRAG_PIXEL_BUDGET, Drawn, PIXEL_BUDGET, drag_scale, filter_region, filter_region_within, pan_margin};
 use crate::tests_fontchange::{fonts_steady, with_fonts_unchanged};
-use crate::{RenderOptions, Rendered, Renderer};
+use crate::{RenderOptions, Rendered, Renderer, effects};
 
 #[test]
 fn reusing_placed_document_inputs_keeps_the_host_inputs() {
@@ -9453,8 +9453,8 @@ fn a_clipping_path_of_rasterized_type_clips_to_the_letters_of_its_image() {
             d
         };
         let (alone, shown, glowing) = with_fonts_unchanged(|| {
-            let alone = draw(&type_page(Point::new(10.37, baseline), "H", false, &[image.clone()]));
-            (alone, draw(&clipped(&[])), draw(&clipped(&[glow.clone()])))
+            let alone = draw(&type_page(Point::new(10.37, baseline), "H", false, std::slice::from_ref(&image)));
+            (alone, draw(&clipped(&[])), draw(&clipped(std::slice::from_ref(&glow))))
         });
         let drawn = last_row(&alone, &|p| p[3] >= 128);
         // The black square shows in the letter, and the glow is blue over it.
