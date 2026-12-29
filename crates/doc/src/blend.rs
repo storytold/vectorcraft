@@ -2452,16 +2452,34 @@ fn anchor_fractions(sp: &SubPath) -> Option<Vec<f64>> {
 /// that both land on one anchor are always merged before they can duplicate it.
 const ANCHOR_STATION_TOL: f64 = 1e-5;
 
-/// The fractions along two open contours where both need an anchor: the union of their own, so a
-/// station on one sits at the same relative length as its partner's. `None` where either contour
-/// has no length to measure.
+/// The fractions along two open contours where both need an anchor: the union of their own, clustered
+/// so a cluster never holds two anchors of the same key; `None` where either contour has no length
+/// or no safe station list exists.
 fn common_stations(a: &SubPath, b: &SubPath) -> Option<Vec<f64>> {
-    let mut stations = anchor_fractions(a)?;
-    stations.extend(anchor_fractions(b)?);
-    stations.sort_by(f64::total_cmp);
-    // Arc-length fractions carry numerical error: two anchors that are the same on both contours can
-    // read a few parts in 1e-7 apart, and keeping both would add a second anchor a hair away.
-    stations.dedup_by(|x, y| (*x - *y).abs() <= 2.0 * ANCHOR_STATION_TOL);
+    const MERGE: f64 = 2.0 * ANCHOR_STATION_TOL;
+    let mut tagged: Vec<(f64, bool)> =
+        anchor_fractions(a)?.into_iter().map(|f| (f, false)).chain(anchor_fractions(b)?.into_iter().map(|f| (f, true))).collect();
+    tagged.sort_by(|x, y| x.0.total_cmp(&y.0));
+    let mut stations = Vec::new();
+    let mut i = 0;
+    while i < tagged.len() {
+        let mut cluster = vec![tagged[i]];
+        let mut j = i + 1;
+        while j < tagged.len() && tagged[j].0 - cluster[cluster.len() - 1].0 <= MERGE {
+            cluster.push(tagged[j]);
+            j += 1;
+        }
+        // Two anchors of one key this close cannot share a station without losing one, so this
+        // pair cannot be aligned; the caller grows the shorter contour instead.
+        let first = cluster.iter().filter(|(_, side)| !side).count();
+        if first > 1 || cluster.len() - first > 1 {
+            return None;
+        }
+        let lo = cluster[0].0;
+        let hi = cluster[cluster.len() - 1].0;
+        stations.push(0.5 * (lo + hi));
+        i = j;
+    }
     Some(stations)
 }
 
@@ -9560,6 +9578,49 @@ mod tests {
         }
     }
 
+    /// Foreign representative (the bug): key A keeps its own anchor instead of adopting B's.
+    #[test]
+    fn foreign_station_does_not_swallow_anchor() {
+        let at = |p: (f64, f64)| Point::new(p.0, p.1);
+        let a = PathData::single(SubPath::polyline(&[at((0.0, 0.0)), at((4.5e-5, 0.0)), at((1.0, 0.0))], false));
+        let b = PathData::single(SubPath::polyline(&[at((0.0, 0.0)), at((2.9e-5, 0.0)), at((0.5, 0.0)), at((1.0, 0.0))], false));
+        let original = a.subpaths[0].clone();
+        let pair = PathPair::new(&a, &b, (None, None));
+        assert_eq!(pair.a[0].anchors.len(), 4);
+        assert_eq!(pair.b[0].anchors.len(), 4);
+        assert!((pair.a[0].anchors[1].p.x - 4.5e-5).abs() <= 1e-9);
+        assert!((pair.b[0].anchors[1].p.x - 2.9e-5).abs() <= 1e-9, "B keeps its own anchor: {:?}", pair.b[0].anchors);
+        let sampled_pair: Vec<Point> = sample_subpath(&pair.a[0], 64);
+        let sampled_orig: Vec<Point> = sample_subpath(&original, 64);
+        let drift = sampled_pair.iter().zip(&sampled_orig).map(|(p, q)| p.distance(*q)).fold(0.0, f64::max);
+        assert!(drift <= 1e-7, "drift {drift}");
+        for (got, want) in sampled_pair.iter().zip(&sampled_orig) {
+            assert!(got.distance(*want) <= 1e-7);
+        }
+    }
+
+    /// Two anchors of one key this close cannot share a station, so the pair refuses to align and
+    /// grows instead; key A keeps both of its own anchors. The counts differ, because equal-count
+    /// pairs are already paired index by index without alignment.
+    #[test]
+    fn same_key_anchors_too_close_refuse_alignment() {
+        let at = |p: (f64, f64)| Point::new(p.0, p.1);
+        // A's first two anchors sit 4e-6 apart along the path; B has more anchors, so alignment runs.
+        let a = PathData::single(SubPath::polyline(&[at((0.0, 0.0)), at((4e-6, 0.0)), at((8e-6, 0.0)), at((1.0, 0.0))], false));
+        let b = PathData::single(SubPath::polyline(&[at((0.0, 0.0)), at((0.25, 0.0)), at((0.5, 0.0)), at((0.75, 0.0)), at((1.0, 0.0))], false));
+        assert!(common_stations(&a.subpaths[0], &b.subpaths[0]).is_none(), "A's close anchors cannot share a station");
+        let pair = PathPair::new(&a, &b, (None, None));
+        assert_eq!(pair.a[0].anchors.len(), 5, "A grew to B's count: {:?}", pair.a[0].anchors);
+        for want in &a.subpaths[0].anchors {
+            assert!(
+                pair.a[0].anchors.iter().any(|got| (got.p - want.p).hypot() <= 1e-12),
+                "A lost its anchor at {}: {:?}",
+                want.p,
+                pair.a[0].anchors
+            );
+        }
+    }
+
     /// An S-shaped five-anchor curve blended to a two-point line, as in #12166's third demo: each
     /// cubic of either key bends one way, so every step keeps that instead of flattening and
     /// flipping a handle as it heads for the flat key.
@@ -9752,20 +9813,15 @@ mod tests {
         }
     }
 
-    /// Two stations on opposite sides of one anchor are the same station: merging them must not push
-    /// the anchor twice and leave a zero-length segment (#12166). The union dedups at twice the
-    /// exact tolerance so both stations always merge.
+    /// Two stations on opposite sides of one anchor are refused rather than merged: the cluster
+    /// holds two anchors of the second key, so alignment falls back to growth instead of dropping
+    /// one (#12166).
     #[test]
     fn stations_straddling_an_anchor_do_not_duplicate_it() {
         let at = |p: (f64, f64)| Point::new(p.0, p.1);
         let a = SubPath::polyline(&[at((0.0, 0.0)), at((10.0, 0.0)), at((20.0, 0.0))], false);
         let b = SubPath::polyline(&[at((0.0, 0.0)), at((10.0 - 1.8e-4, 0.0)), at((10.0 + 1.8e-4, 0.0)), at((20.0, 0.0))], false);
-        let stations = common_stations(&a, &b).expect("both contours have length");
-        let mut aligned = a.clone();
-        align_anchors(&mut aligned, &stations);
-        for (prev, next) in aligned.anchors.iter().zip(aligned.anchors.iter().skip(1)) {
-            assert!((next.p - prev.p).hypot() > 1e-9, "two stations straddling an anchor duplicated it");
-        }
+        assert!(common_stations(&a, &b).is_none(), "straddling anchors cannot be aligned safely");
     }
 
     /// Splitting one curved segment at several stations must reproduce the segment: the inserted
