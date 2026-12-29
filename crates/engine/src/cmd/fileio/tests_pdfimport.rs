@@ -10,13 +10,14 @@ include!("../../tests/support/cmd/fileio/tests_pdfimport.rs");
 #[test]
 fn pages_can_link_a_pdf_up_to_the_largest_file_placed() {
     let small = three_pages();
-    assert!(pages_can_link("pages.pdf", &small));
-    assert!(!pages_can_link("pages.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"));
+    let can_link = |name: &str, bytes: &[u8]| pages_can_link(name, reader::Source::Borrowed(bytes));
+    assert!(can_link("pages.pdf", &small));
+    assert!(!can_link("pages.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"));
     let mut big = vec![0u8; crate::cmd::place::document::MAX_FILE + 1];
     big[..small.len()].copy_from_slice(&small);
-    assert!(!pages_can_link("pages.pdf", &big), "over the limit");
+    assert!(!can_link("pages.pdf", &big), "over the limit");
     big.pop();
-    assert!(pages_can_link("pages.pdf", &big), "at the limit");
+    assert!(can_link("pages.pdf", &big), "at the limit");
 }
 
 /// A `.ai` whose PDF part can't be read opens from its editing data, unless the open was
