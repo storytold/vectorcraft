@@ -22822,7 +22822,9 @@ all caps, small caps, superscript or
 subscript, baseline shift and color, and each paragraph's alignment, indents, space before and after and direction.
 Table cells are separated by tabs and each row is a paragraph; hidden text, deleted text (with a warning) and pictures
 are left out. Of cells merged into one, only the first gives its text: one that `\clmrg` merges into the cell to its left
-adds no tab, and one that `\clvmrg` merges into the cell above it, which has the same edges, is blank. What such a cell
+adds no tab, and one that `\clvmrg` merges into the set above it is blank. Its edges must be within 3 twips of the
+first cell in that set. A cell deleted with Track Changes gives no text, and one that `\cldel` deletes adds no tab. When it is the first
+of the merged cells, the next one in its row gives its own text, as in a Word document (below). What a merged cell
 holds is left out without a warning, its notes included, and neither its paragraphs count in lists nor its notes in the
 numbers of the others. Some cells keep their text although the file marks them as merged: one that follows no merged
 cell, those of a row that has more or fewer cells than definitions (`\cellx`) or that the file doesn't end, a row's
@@ -23098,7 +23100,10 @@ The text of the text boxes in headers and footers follows them by the same rules
 text box anchored in a header or footer that is not placed is left out with it, under the warning about that header or
 footer and with none of its own, and one in a group, which has no anchor of its own, is always placed. The headers and
 footers of a section whose text is hidden or deleted are placed like those of any other section. Table cells are separated by tabs and each row is a paragraph, and a field, a page number included,
-places as its result. A symbol, the mark of a note included, places as its character in the font it names, without
+places as its result. A tracked change that deletes a field's separator or its end doesn't hide the text after the field.
+A field character that starts a field without a separator or an end in the same text (the main text, a text box, a note,
+a header or a footer) starts no field, and the text after it places.
+A symbol, the mark of a note included, places as its character in the font it names, without
 all caps and small caps. In a font the file marks as a symbol font, the codes 0x20 to 0xFF place as U+F020 to
 U+F0FF. The type keeps that font and character when the font isn't installed or doesn't have the character
 (`text.missingFonts` lists fonts that aren't available).
@@ -23150,7 +23155,8 @@ placed type (blank paragraphs dropped at the end of the main text, of a text box
 style sheet counts 4,094 styles or more or holds fewer styles than it counts, and one whose styles are based on each
 other in a loop.
 Of cells merged into one, only the first gives its text, as in a `.docx` document: one merged into the cell to its left
-adds no tab, and one merged into the cell above it, which has the same edges, is blank. Such a cell's text, pictures,
+adds no tab, and one merged into the set above it is blank. Its edges must be within 3 twips of the first cell in that set.
+Such a cell's text, pictures,
 text boxes, notes and tables are left out without a warning, and a field that begins or ends in it still does. A cell
 that says it is merged but follows no merged cell keeps its text, and so do all cells of a row that has another number of
 them than its table properties define or whose definitions are damaged, of the rows of tables nested more than 64 deep,

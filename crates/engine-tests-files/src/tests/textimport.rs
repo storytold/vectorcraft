@@ -1774,10 +1774,52 @@ fn doc_text_boxes_place_after_the_main_text_in_the_order_of_their_anchors() {
     assert_eq!(r["warnings"], json!(["the Word document's text boxes were placed after its text", "the Word document's footnotes were left out"]));
 }
 
+/// Tracked changes that delete some of a field's characters leave the text after the field in place.
+#[test]
+fn a_doc_field_with_deleted_characters_hides_no_text_after_it() {
+    let results = "the Word document's fields were placed as the text of their results";
+    let without = "the Word document's fields without a result that could be read were left out";
+    let changes = "the Word document's tracked changes were accepted: deleted text was left out and inserted text kept";
+    // The text, the characters deleted in it, and what is placed.
+    for (text, deleted, expected, warnings) in [
+        // The end of a field without a result.
+        ("a\u{13} PAGE \u{15}b\r", 8..9, "ab", vec![without, changes]),
+        // The separator, the separator with the result, and with the end too.
+        ("a\u{13} X \u{14}7\u{15}b\r", 5..6, "a7b", vec![results, changes]),
+        ("a\u{13} X \u{14}7\u{15}b\r", 5..7, "ab", vec![results, changes]),
+        ("a\u{13} X \u{14}7\u{15}b\r", 5..8, "ab", vec![results, changes]),
+        // The start alone, which hides nothing.
+        ("a\u{13} X \u{14}7\u{15}b\r", 1..2, "a X 7b", vec![changes]),
+        // The start of a field that has no end, in the instructions of another one.
+        ("a\u{13} X \u{13} Y \u{14}7\u{15}b\r", 5..9, "a7b", vec![results, changes]),
+        // The same with its separator.
+        ("a\u{13} X \u{13} Y \u{14}7\u{15}b\r", 5..10, "a7b", vec![results, changes]),
+        // One in the instructions of a field that is in the result of another one.
+        ("a\u{13} X \u{14}y\u{13} Z \u{13} W \u{14}7\u{15}z\u{15}b\r", 11..15, "ay7zb", vec![results, changes]),
+        // An unfinished field follows a balanced field with a deleted nested start in its instructions.
+        ("a\u{13} X \u{13} Y \u{14}7\u{15} Z \u{14}8\u{15}b\u{13}c\r", 5..6, "a8bc", vec![results, changes]),
+    ] {
+        let doc = Word97 { pieces: vec![(text, true)], chpx: vec![(deleted.start, deleted.end, prls(&[(0x0800, &[1])]))], ..Word97::default() };
+        assert_eq!(place_doc(&mut session(), &doc), Ok((expected.into(), json!(warnings))), "{text:?} {deleted:?}");
+    }
+}
+
+/// The result of the 64th field in the results of others is placed, and that of the next one isn't.
+#[test]
+fn a_doc_field_nested_too_deep_is_left_out_up_to_its_end() {
+    let results = "the Word document's fields were placed as the text of their results";
+    let without = "the Word document's fields without a result that could be read were left out";
+    for (fields, expected, warnings) in [(64, "axb", vec![results]), (65, "ab", vec![results, without])] {
+        let text = format!("a{}x{}b\r", "\u{13}\u{14}".repeat(fields), "\u{15}".repeat(fields));
+        let doc = Word97 { pieces: vec![(text.leak(), true)], ..Word97::default() };
+        assert_eq!(place_doc(&mut session(), &doc), Ok((expected.into(), json!(warnings))), "{fields}");
+    }
+}
+
 #[test]
 fn a_doc_text_box_ends_its_own_fields_and_table_cells_and_a_blank_one_places_nothing() {
     // A blank main text; then text boxes with a field that never ends (its mark at 9), blank centered
-    // paragraphs (marks at 12 and 13), one more nested field than is read, a table cell whose row
+    // paragraphs (marks at 12 and 13), 65 starts of fields that never end, a table cell whose row
     // never ends, and a picture, none of them anchored in the main text. The table's text box is
     // right before one with text, which a tab left over from the cell would separate from it.
     let text = format!("\ra\u{13} PAGE \r  \r\rb{}\rc\u{7}\rd\u{1}\r\r", "\u{13}".repeat(65));
@@ -1792,7 +1834,7 @@ fn a_doc_text_box_ends_its_own_fields_and_table_cells_and_a_blank_one_places_not
     };
     let mut s = session();
     let r = s.execute("file.place", &json!({"name": "a.doc", "dataBase64": vectorcraft_format::base64_encode(&doc.build())})).unwrap();
-    assert_eq!(placed(&s, &r).0, "a\nb\nc\nd");
+    assert_eq!(placed(&s, &r).0, "a PAGE \nb\nc\nd");
     let n = s.doc().unwrap().doc.node(NodeId(r["ids"][0].as_u64().unwrap())).unwrap().clone();
     let NodeKind::Text(t) = &n.kind else { panic!("not type") };
     let justify: Vec<_> = t.paragraph_styles().iter().map(|p| p.justify).collect();
@@ -1800,7 +1842,6 @@ fn a_doc_text_box_ends_its_own_fields_and_table_cells_and_a_blank_one_places_not
     assert_eq!(
         r["warnings"],
         json!([
-            "the Word document's fields without a result that could be read were left out",
             "the Word document's tables were placed as paragraphs with their cells separated by tabs",
             "the Word document's text boxes were placed after its text",
             "1 picture in the Word document was left out: missing from the document or damaged",
@@ -2128,11 +2169,10 @@ fn a_doc_note_ends_its_own_fields_and_table_cells_and_a_blank_one_places_nothing
         ..Word97::default()
     };
     let warnings = json!([
-        "the Word document's fields without a result that could be read were left out",
         "the Word document's tables were placed as paragraphs with their cells separated by tabs",
         "the Word document's footnotes were placed after its text",
     ]);
-    assert_eq!(place_doc(&mut session(), &doc), Ok(("x*y*z*\na\nb\tc".into(), warnings)));
+    assert_eq!(place_doc(&mut session(), &doc), Ok(("x*y*z*\na PAGE \nb\tc".into(), warnings)));
 }
 
 #[test]
@@ -2314,7 +2354,8 @@ fn doc_symbols_that_cant_be_read_are_left_out_with_a_warning() {
 #[test]
 fn a_doc_note_referred_to_at_the_start_of_a_field_without_a_result_is_left_out() {
     // The footnotes are referred to at the start of a field that has no result, at 1, of the field
-    // around one with none, at 7, and of a field that never ends, at 20; the last text is numbered.
+    // around one with none, at 7, and of a character that starts no field, as none ends, at 20; the text
+    // before the last one is numbered.
     let doc = Word97 {
         pieces: vec![("a\u{13} X \u{15}b\u{13} Y\u{13} Z\u{15}\u{14}*\u{15}c\u{2}d\u{13} E\r* p\r* q\r\u{2} r\r* s\r\r", true)],
         ccp_text: Some(24),
@@ -2329,7 +2370,7 @@ fn a_doc_note_referred_to_at_the_start_of_a_field_without_a_result_is_left_out()
         "the Word document's footnotes were placed after its text, numbered from 1",
         "the Word document's footnotes referred to in hidden or deleted text or in a field's instructions were left out",
     ]);
-    assert_eq!(place_doc(&mut session(), &doc), Ok(("ab*c1d\n* q\n1 r".into(), warnings)));
+    assert_eq!(place_doc(&mut session(), &doc), Ok(("ab*c1d E\n* q\n1 r\n* s".into(), warnings)));
 }
 
 /// A document of one paragraph for each section, which refers to as many automatically numbered notes
@@ -2803,11 +2844,10 @@ fn a_doc_header_places_its_page_number_and_ends_its_own_fields_and_table_cells()
     let sections = [["", "Page \u{13} PAGE \u{14}7\u{15}\r", "", "x\u{13} PAGE \r", "", ""], ["", "b\u{7}", "", "c\r", "", ""]];
     let warnings = json!([
         "the Word document's fields were placed as the text of their results",
-        "the Word document's fields without a result that could be read were left out",
         "the Word document's tables were placed as paragraphs with their cells separated by tabs",
         HEADERS_PLACED,
     ]);
-    assert_eq!(place_doc(&mut session(), &with_headers("Main\r", &sections)), Ok(("Main\nPage 7\nx\nb\nc".into(), warnings)));
+    assert_eq!(place_doc(&mut session(), &with_headers("Main\r", &sections)), Ok(("Main\nPage 7\nx PAGE \nb\nc".into(), warnings)));
 }
 
 #[test]
@@ -3083,10 +3123,10 @@ fn malformed_doc_fails_cleanly() {
     let r = place(&mut s, "a.doc", &Word97 { pieces: vec![("a\u{13} PAGE \u{15}b\r", true)], ..Word97::default() }.build()).unwrap();
     assert_eq!(placed(&s, &r).0, "ab");
     assert_eq!(r["warnings"], json!(["the Word document's fields without a result that could be read were left out"]));
-    // So is a field that never ends, with the text after it.
+    // One that never ends is no field.
     let r = place(&mut s, "a.doc", &Word97 { pieces: vec![("a\rb\u{13} PAGE c\r", true)], ..Word97::default() }.build()).unwrap();
-    assert_eq!(placed(&s, &r).0, "a\nb");
-    assert_eq!(r["warnings"], json!(["the Word document's fields without a result that could be read were left out"]));
+    assert_eq!(placed(&s, &r).0, "a\nb PAGE c");
+    assert_eq!(r["warnings"], json!([]));
     // A bin table whose file positions don't rise, and one that lists a property page twice.
     let e = place(&mut s, "a.doc", &Word97 { chpx_bin: Some(|b| b.swap(0, 1)), ..words() }.build()).unwrap_err();
     assert!(e.contains("properties are damaged"), "{e}");
