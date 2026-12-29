@@ -797,6 +797,11 @@ fn unexpanded_pattern_fills_count_when_their_tiles_are_drawn_see_through() {
         let copies = vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true };
         n.appearance.effects.extend([copies.clone(), copies]);
     }
+    /// A Transform effect that makes the pattern of what it is on a thousand times as large.
+    fn scaling() -> vectorcraft_doc::Effect {
+        let params = json!({"scaleH": 100_000, "scaleV": 100_000, "patterns": true});
+        vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true }
+    }
     fn clip(n: &mut Node) {
         n.set_clipping_path(true);
     }
@@ -877,6 +882,60 @@ fn unexpanded_pattern_fills_count_when_their_tiles_are_drawn_see_through() {
             [true, true],
         ),
         (
+            "too many copies on a stroke row without width",
+            Affine::IDENTITY,
+            |n| {
+                with_copies(n, |n| {
+                    n.opacity = 1.0;
+                    let mut stroke = vectorcraft_doc::StrokeLayer::new(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), 0.0);
+                    stroke.effects = std::mem::take(&mut n.appearance.effects);
+                    n.appearance.items.push(AppearanceItem::Stroke(stroke));
+                });
+            },
+            |_| {},
+            whole,
+            [true, true],
+        ),
+        (
+            "too many copies on a member of a compound path",
+            Affine::IDENTITY,
+            |n| {
+                compound(n);
+                n.opacity = 0.5;
+                copied(Arc::make_mut(&mut n.children_mut().unwrap()[0]));
+            },
+            |_| {},
+            whole,
+            [true, true],
+        ),
+        (
+            "more tiles than a fill places, scaled by an effect of the shape",
+            Affine::scale(1e-3),
+            see_through,
+            |n| n.appearance.effects.push(scaling()),
+            whole,
+            [true, true],
+        ),
+        (
+            "more tiles than a fill places, scaled by an effect of the fill",
+            Affine::scale(1e-3),
+            see_through,
+            |n| n.appearance.items[0].effects_mut().push(scaling()),
+            whole,
+            [true, true],
+        ),
+        (
+            "more tiles than a fill places, scaled by an effect of the group",
+            Affine::scale(1e-3),
+            see_through,
+            |n| {
+                *n = Node::group(vectorcraft_doc::NodeId(9001), vec![Arc::new(n.clone())]);
+                n.appearance.effects.push(scaling());
+            },
+            whole,
+            [true, true],
+        ),
+        (
             "a see-through guide in the tiles",
             Affine::IDENTITY,
             |n| {
@@ -901,6 +960,57 @@ fn unexpanded_pattern_fills_count_when_their_tiles_are_drawn_see_through() {
         let eps = FlattenOptions { over_white: Some(OverWhite::of(d, true).unwrap()), ..Default::default() };
 
         let found = [FlattenOptions::default(), eps].map(|o| unexpanded_tiles_show_transparency(d, &o, &[page]));
+
+        assert_eq!(found, counts, "{case}");
+    }
+}
+
+/// A see-through symbol in the tiles of a fill that EPS draws in one paint does not count. It does when an
+/// effect scales the fill, as the tiles are not measured where they are drawn.
+#[test]
+fn see_through_symbols_in_tiles_count_for_eps_unless_the_fill_is_drawn_in_one_paint() {
+    use crate::cmd::flatten::{FlattenOptions, OverWhite, drawn_art_shows_transparency};
+    use std::sync::Arc;
+
+    use craft_geom::{Affine, Rect};
+    use vectorcraft_doc::{Effect, Node, NodeId, NodeKind};
+
+    fn scaling(params: serde_json::Value) -> Effect {
+        Effect { id: "distort.transform".into(), params, visible: true }
+    }
+    fn hold(n: &mut Node) {
+        *n = Node::group(NodeId(9001), vec![Arc::new(n.clone())]);
+    }
+    type Edit = fn(&mut Node);
+    let tiny = Affine::scale(1e-3);
+    let cases: [(&str, Affine, Edit, bool); _] = [
+        ("tiles that are written", Affine::IDENTITY, |_| {}, true),
+        ("more tiles than a fill places", tiny, |_| {}, false),
+        ("such tiles in a group", tiny, hold, false),
+        ("with an effect that leaves the pattern", tiny, |n| n.appearance.effects.push(scaling(json!({"scaleH": 50}))), false),
+        ("with an effect that scales the pattern", tiny, |n| n.appearance.effects.push(scaling(json!({"patterns": true}))), true),
+        (
+            "in a group that an effect scales",
+            tiny,
+            |n| {
+                hold(n);
+                n.appearance.effects.push(scaling(json!({"scaleH": 50})));
+            },
+            true,
+        ),
+    ];
+    for (case, xf, shape, counts) in cases {
+        let (mut s, square) = green_pattern_over_blue(xf, |_| {});
+        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let tile = &mut d.patterns.last_mut().unwrap().art[0];
+        let instance = Node::new(NodeId(9003), NodeKind::SymbolInstance { symbol: "clear".into(), xf: Affine::IDENTITY });
+        let mut art = std::mem::replace(tile, Arc::new(instance));
+        Arc::make_mut(&mut art).opacity = 0.5;
+        d.symbols.push(vectorcraft_doc::Symbol { name: "clear".into(), art, dynamic: false });
+        shape(d.node_mut(square).unwrap());
+        let eps = FlattenOptions { over_white: Some(OverWhite::of(d, true).unwrap()), ..Default::default() };
+
+        let found = drawn_art_shows_transparency(d, &eps, &[Rect::new(0.0, 0.0, 200.0, 200.0)]);
 
         assert_eq!(found, counts, "{case}");
     }

@@ -215,6 +215,12 @@ pub fn transform_translation(effect: &vectorcraft_doc::Effect) -> Option<(Vec2, 
         .and_then(|params| transform_move(&params))
 }
 
+/// Whether a visible Transform effect in `effects` moves the patterns of the paints it is on along
+/// (Transform Patterns).
+pub fn moves_patterns(effects: &[Effect]) -> bool {
+    effects.iter().any(|e| e.visible && e.id == "distort.transform" && TransformOptions::of(&e.params).patterns)
+}
+
 /// Returns the offsets of successive translation-only Transform effects, with the original first.
 /// Tracks bounds, anchors, and nonempty subpaths to check copy limits without building outlines.
 /// Returns `None` for an unsupported transform or a copy that exceeds the anchor, placement work, or reach limit.
