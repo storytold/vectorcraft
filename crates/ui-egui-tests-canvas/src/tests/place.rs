@@ -907,6 +907,34 @@ fn an_unfinished_crop_value_does_not_reach_another_image() {
     }
 }
 
+/// The PPI list drops its highlighted preset when another image is selected.
+#[test]
+fn a_highlighted_crop_resolution_does_not_reach_another_image() {
+    use craft::ui::contract::Role;
+    use egui::{Key, Modifiers};
+    let dir = Folder::new("ui-place-crop-ppi-other");
+    let path = dir.file("crop.png", &png(100, 50, 300.0));
+    let mut app = app();
+    let [first, second] = [(); 2].map(|()| {
+        app.run("file.place", json!({"path": path, "link": false})).unwrap();
+        selected_image(&app).id.0
+    });
+    app.run("select.set", json!({"ids": [first]})).unwrap();
+    app.run("ui.cropImage", json!({})).unwrap();
+    let mut bar = super::panel_harness::Panel::new(app, crate::toolbar::control_bar_options);
+    bar.room(vec2(1600.0, 200.0));
+    bar.click_role("PPI", Role::COMBO_BOX);
+    bar.hover("96 ppi");
+    assert!(bar.shows_role("96 ppi", Role::LIST_BOX_OPTION), "the PPI list is open");
+    bar.app().run("select.set", json!({"ids": [second]})).unwrap();
+    bar.frame();
+    bar.key(Key::Enter, Modifiers::NONE);
+    bar.frame();
+    let app = bar.app();
+    assert_eq!(app.session.tool_id(), "cropImage");
+    assert!(app.session.tool_options().get("ppi").is_none());
+}
+
 /// Crop Image's Apply and Object › Rasterize say in the status bar when the image couldn't be
 /// decoded, as raster exports do.
 #[test]

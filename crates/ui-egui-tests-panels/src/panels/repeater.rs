@@ -52,10 +52,7 @@ mod tests {
         panel.key(Key::A, Modifiers::COMMAND);
         panel.type_text("40+");
         panel.app().run("edit.undo", json!({})).unwrap();
-        // The typing may have made an undo step of its own, and then Undo leaves the Repeater.
-        if selected(&mut panel.app()).is_some() {
-            panel.app().run("edit.undo", json!({})).unwrap();
-        }
+        assert!(selected(&mut panel.app()).is_none(), "the typing is no undo step, so Undo takes Make back");
         panel.app().run("select.all", json!({})).unwrap();
         panel.app().run("object.repeater.make", json!({})).unwrap();
         assert_eq!(option(&panel, "id"), id, "the new Repeater has the id of the one undone");

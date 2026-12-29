@@ -1431,7 +1431,8 @@ fn crop_options(app: &mut VectorcraftApp, ui: &mut Ui) {
     let label = |v: f64| crate::i18n::fmt(tl!("{n} ppi"), &[("n", &format!("{}", (v * 100.0).round() / 100.0))]);
     let choices: Vec<Entry<f64>> = PPI_CHOICES.iter().map(|&v| Entry::new(v, label(v)).enabled(v <= max + 1e-6)).collect();
     Field::new(tl!("PPI")).show(ui, |ui, _| {
-        if let Some(v) = Select::new(tl!("PPI"), Bind::given(ppi), &choices).placeholder(label(ppi)).show(ui).events.committed().copied() {
+        let select = Select::new(tl!("PPI"), Bind::given(ppi), &choices).placeholder(label(ppi)).edit_target(target);
+        if let Some(v) = select.show(ui).events.committed().copied() {
             edits.push(("ppi", json!(v)));
         }
         // An image's own resolution above the limit (a linked image's, or one past 2400 ppi) still

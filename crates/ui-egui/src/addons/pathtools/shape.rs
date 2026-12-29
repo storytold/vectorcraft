@@ -279,6 +279,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             // An edit that began on a shape no longer selected is canceled without a value, and its undo step ends.
             for event in shape.iter().chain(edits.iter().flatten()).filter(|event| matches!(event, EditEvent::Cancel { .. })) {
                 apply_event(app, event, &EditPath::Scope, &mut |_, _: &Option<Value>, _| {});
+                app.ui.parametric_shape_resize.take_if(|resize| Some(resize.gesture) == event.id());
             }
             for values in shape.committed().into_iter().chain(edits.iter().filter_map(EditEvents::landed)).flatten() {
                 run(app, "tool.setOption", json!({ "tool": tool::ID, "values": values }));
@@ -454,6 +455,7 @@ mod tests {
             panel.app().run("select.set", json!({ "ids": ids })).unwrap();
             panel.frame();
             assert!(panel.app().edit_scopes.is_empty(), "deselect {deselect}: the typing's undo step has ended");
+            assert!(panel.app().ui.parametric_shape_resize.is_none(), "deselect {deselect}: the resize has ended");
             panel.key(Key::Enter, Modifiers::NONE);
             panel.frame();
             let app = panel.app();

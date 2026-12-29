@@ -55,9 +55,11 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
 /// Whether the call of `name` at `at` makes a number field that shows a value it is given.
 fn makes_given_field(m: &[u8], at: usize, name: &str) -> bool {
     match name {
-        "new" | "length" => {
+        "new" | "length" | "named" => {
             norm(&m[path_start(m, at)..at]).ends_with("NumberField::")
-                && arguments(m, at).into_iter().any(|(from, to)| norm(&m[from..to]).starts_with("Bind::given("))
+                && arguments(m, at).into_iter().any(|(from, to)| {
+                    norm(&m[from..to]).split_once('(').is_some_and(|(path, _)| path == "Bind::given" || path.ends_with("::Bind::given"))
+                })
         }
         "size_field" => norm(&m[path_start(m, at)..at]).ends_with("fields::"),
         _ => false,
@@ -84,7 +86,7 @@ fn returns_field(m: &[u8], start: usize, open: usize) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Ctx, finish, lint_file};
+    use super::super::{Ctx, counts_unchanged, finish, lint_file, parse_diff, touches};
     use super::Hit;
 
     const PANEL: &str = "crates/ui-egui/src/panels/fold.rs";
@@ -108,6 +110,8 @@ mod tests {
             LENGTH,
             "NumberField::new(tl!(\"Angle\"), Bind::given(angle)).unit(\"°\")",
             "craft::ui::text::NumberField::new(\n            tl!(\"Angle\"),\n            Bind::given(angle),\n        )",
+            "NumberField::named(tl!(\"Angle\"), Bind::given(angle))",
+            "NumberField::new(tl!(\"Angle\"), craft::ui::contract::Bind::given(angle))",
             "fields::size_field(ui, tl!(\"Corner Radius\"), Some(r), lengths)",
         ] {
             let lines: Vec<usize> = hits_in(PANEL, &panel(field)).iter().map(|h| h.line).collect();
@@ -116,6 +120,23 @@ mod tests {
         // Another function's target is not this field's.
         let other = format!("{}fn other(ui: &mut Ui) {{\n    field.edit_target(1).show(ui);\n}}\n", panel(LENGTH));
         assert_eq!(hits_in(PANEL, &other).len(), 1);
+    }
+
+    #[test]
+    fn deleting_a_target_reports_the_unchanged_constructor() {
+        let field = format!("{LENGTH}\n            .fixed_decimals(1)");
+        let target = "            .edit_target(target)\n";
+        let before = panel(&format!("{field}\n{}", target.trim_end()));
+        let after = before.replace(target, "");
+        assert_eq!(after, panel(&field));
+        assert_eq!(hits_in(PANEL, &before), []);
+        let diff = format!("diff --git a/{PANEL} b/{PANEL}\n--- a/{PANEL}\n+++ b/{PANEL}\n@@ -5 +4,0 @@\n-{target}");
+        let changed = parse_diff(&diff, &|_, _| false);
+        assert_eq!(changed[PANEL], Some([4, 5].into_iter().collect()));
+        let hits = hits_in(PANEL, &after);
+        assert_eq!(hits.iter().map(|hit| hit.line).collect::<Vec<_>>(), [3]);
+        assert!(!touches(&hits[0], changed[PANEL].as_ref()));
+        assert!(counts_unchanged(&hits[0]));
     }
 
     #[test]
@@ -148,7 +169,9 @@ mod tests {
         for path in ["crates/ui-egui/src/dialogs/fold.rs", "crates/ui-egui/src/prefs_dialog/rows.rs", "crates/ui-dialogs/src/fold.rs"] {
             assert_eq!(hits_in(path, &src), [], "{path}");
         }
-        assert_eq!(hits_in(PANEL, &src.replace("apply_edits(", "set_option(")), [], "an option of a tool");
+        let options = src.replace("apply_edits(", "set_option(");
+        assert_eq!(hits_in(PANEL, &options), [], "an option of a tool");
+        assert_eq!(hits_in(PANEL, &format!("use crate::edits::apply_edits;\n{options}")), [], "the import has no call");
         assert_eq!(hits_in(PANEL, &format!("#[cfg(test)]\nmod tests {{\n{src}}}\n")), []);
     }
 
