@@ -6279,13 +6279,15 @@ pub fn paint_groups_of_shared_ids(doc: Option<&Document>, n: &mut Arc<Node>, lef
         return true;
     }
     if crate::group::has_own_paint(n) && shares_ids(n) {
-        // The work can reserve the same objects at several stages. The fills and strokes reserve at most the
-        // finished art, and one more group for each of them. Each Transform effect with copies reserves at most
-        // twice the finished art: the original, the copies it keeps and one that it discards. Other effects have
-        // the room of one such stage. The exact limit applies to the objects the finished art adds.
+        // The work can reserve the same objects at several stages. Each fill or stroke reserves a group and all
+        // the shapes, at most the finished art, also those it does not paint. Each Transform effect with copies
+        // reserves at most twice the finished art: the original, the copies it keeps and one that it discards.
+        // Other effects have the room of one such stage. The exact limit applies to the objects the finished
+        // art adds.
         let stages = copies_made(&n.appearance.effects).filter(|&copies| copies > 0).count().max(1);
+        let rows = n.appearance.items.len();
         let finished = left.saturating_add(n.count_with_masks());
-        let mut room = finished.saturating_mul(stages.saturating_mul(2).saturating_add(1)).saturating_add(n.appearance.items.len());
+        let mut room = finished.saturating_mul(stages.saturating_mul(2).saturating_add(rows)).saturating_add(rows);
         let made = vectorcraft_doc::live::with_placement_work(&mut room, || {
             let art = crate::evaluate_container(doc, n);
             let added = art.as_ref().map_or(0, |art| art.count_with_masks().saturating_sub(n.count_with_masks()));
@@ -16355,6 +16357,38 @@ mod row_effect_transfer_tests {
         left = charged;
         assert!(paint_groups_of_shared_ids(None, &mut fitted, &mut left), "{what}: art that just fits");
         assert_eq!(left, 0, "{what}");
+    }
+
+    /// Fills that leave open paths out are painted when the finished art just fits, though an effect of the
+    /// group closes those paths: making the fills reserves every closed path.
+    #[test]
+    fn painting_fills_that_leave_open_paths_out_uses_the_exact_budget() {
+        let framed = framed_type_group(None, &crop_marked_type("H"), MarkedFrames::Carried).expect("only Crop Marks draw the frame");
+        let mut members = vec![Arc::new(framed_group_art(None, framed, MarkedFrames::Carried))];
+        for i in 0..20_u32 {
+            let x = 100.0 + 30.0 * f64::from(i);
+            let corner = craft_geom::SubPath::polyline(&[Point::new(x, 0.0), Point::new(x + 20.0, 0.0), Point::new(x, 20.0)], false);
+            members.push(Arc::new(Node::path(NodeId(u64::from(i) + 10), PathData::single(corner), Appearance::default_art())));
+        }
+        let mut source = Node::group(NodeId(6), members);
+        let black = vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK);
+        let filled = Appearance::basic(black, vectorcraft_doc::color::Paint::None, 0.0);
+        source.appearance.items = (0..20).flat_map(|_| filled.items.clone()).collect();
+        source.appearance.effects = vec![Effect { id: "addon.path.close".into(), params: serde_json::json!({}), visible: true }];
+        let mut doc = Document::new(1000.0, 1000.0);
+        doc.setup.dont_fill_open_paths = true;
+        let source = Arc::new(doc.with_open_fills_hidden_in(&source).into_owned());
+
+        let mut painted = Arc::clone(&source);
+        let mut left = 10_000;
+        assert!(paint_groups_of_shared_ids(Some(&doc), &mut painted, &mut left));
+        let charged = 10_000 - left;
+        assert!(charged < 20 * 20, "the fills leave the open paths out: {charged}");
+
+        let mut fitted = source;
+        left = charged;
+        assert!(paint_groups_of_shared_ids(Some(&doc), &mut fitted, &mut left), "art that just fits");
+        assert_eq!(left, 0);
     }
 
     /// The type in the copies of a repeat in mask art keeps its marked frame while a group with a fill
