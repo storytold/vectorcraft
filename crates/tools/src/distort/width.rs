@@ -64,7 +64,7 @@ use vectorcraft_doc::{Document, NodeId, NodeKind, StrokeAlign, StrokeLayer, Widt
 use super::pathutil::{eval_fraction, eval_fraction_side, fraction_at, left_normal, nearest_fraction, seg_lengths, tangent};
 use super::{BLUE, diamond};
 use crate::guides::{SnapScope, Targets};
-use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
+use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, ScreenFrame, Tool, ToolContext, ToolKey};
 
 /// Width points closer than this (in t) are at the same place (the two sides of a discontinuous
 /// point).
@@ -226,7 +226,7 @@ impl Drag {
         let arm = n * (off.signum() * cx.snap_tol());
         let from = if off.abs() < cx.snap_tol() { center } else { end - arm };
         if off != 0.0
-            && let Some(q) = snap.crossing(cx, owner, PathSeg::Line(Line::new(from, end + arm)), end, true)
+            && let Some(q) = snap.crossing(cx, owner, PathSeg::Line(Line::new(from, end + arm)), end, Some(center))
         {
             off = (q - center).dot(n);
         }
@@ -729,6 +729,7 @@ fn path_geom_hash(sp_list: &[SubPath]) -> u64 {
 
 struct WidthTargets {
     revision: (u64, u64),
+    screen: Option<ScreenFrame>,
     owner: NodeId,
     guides_visible: bool,
     hide_templates: bool,
@@ -742,7 +743,7 @@ struct WidthSnap(RefCell<Option<Box<WidthTargets>>>);
 
 impl WidthSnap {
     /// Placement, moving and copying follow the same branch of the stroke at a crossing.
-    fn on_stroke(&self, cx: &ToolContext, owner: NodeId, sp: &SubPath, (seg, u, q): (usize, f64, Point), dragging: bool) -> (f64, Point, Vec2) {
+    fn on_stroke(&self, cx: &ToolContext, owner: NodeId, sp: &SubPath, (seg, u, q): (usize, f64, Point)) -> (f64, Point, Vec2) {
         let c = sp.segment(seg);
         let count = sp.segment_count();
         let tol = cx.snap_tol();
@@ -756,7 +757,7 @@ impl WidthSnap {
         for i in [Some(seg), prev, next].into_iter().flatten() {
             let curve = sp.segment(i);
             let along = if sp.segment_is_line(i) { PathSeg::Line(Line::new(curve.p0, curve.p3)) } else { PathSeg::Cubic(curve) };
-            if let Some(hit) = self.crossing(cx, owner, along, q, dragging) {
+            if let Some(hit) = self.crossing(cx, owner, along, q, None) {
                 let t = curve.nearest(hit, 1e-9).t;
                 let p = curve.eval(t);
                 let distance = p.distance(q);
@@ -769,13 +770,17 @@ impl WidthSnap {
         (fraction_at(sp, seg, u), q, left_normal(tangent(&sp.segment(seg), u)))
     }
 
-    fn crossing(&self, cx: &ToolContext, owner: NodeId, along: PathSeg, p: Point, dragging: bool) -> Option<Point> {
-        if !cx.smart_guides || cx.snap_to_grid || cx.snaps_to_pixel(crate::PixelOp::Drawing) || cx.snap_tol() <= 0.0 {
+    fn crossing(&self, cx: &ToolContext, owner: NodeId, along: PathSeg, p: Point, except: Option<Point>) -> Option<Point> {
+        if !cx.smart_guides || cx.grid_overrides_snap_targets() || cx.snaps_to_pixel(crate::PixelOp::Drawing) || cx.snap_tol() <= 0.0 {
             self.0.take();
             return None;
         }
-        // Width previews change the revision but only touch the excluded stroke. Keep the
-        // press's targets throughout the drag, then refresh on the next hover.
+        // Width previews only change the excluded stroke. Gather from the interaction's base
+        // so a command that changes the art during the drag can refresh the targets.
+        let (doc, revision) = cx.interaction_base.map_or((cx.doc, cx.revision.1), |(_, revision)| {
+            (cx.interaction_doc.unwrap_or(cx.doc), revision)
+        });
+        let revision = (cx.revision.0, revision);
         let art = cx.snap_art();
         let mut cache = self.0.borrow_mut();
         if cache.as_ref().is_none_or(|c| {
@@ -784,20 +789,22 @@ impl WidthSnap {
                 || c.hide_templates != cx.hide_templates
                 || c.scope != art.scope
                 || c.masks != art.masks
-                || c.revision.0 != cx.revision.0
-                || (!dragging && c.revision != cx.revision)
+                || c.revision != revision
+                || c.screen != cx.screen
         }) {
+            let fixed = ToolContext { doc, ..*cx };
             *cache = Some(Box::new(WidthTargets {
-                revision: cx.revision,
+                revision,
+                screen: cx.screen,
                 owner,
                 guides_visible: cx.guides_visible,
                 hide_templates: cx.hide_templates,
                 scope: art.scope,
                 masks: art.masks,
-                targets: Targets::for_width(cx, owner),
+                targets: Targets::for_width(&fixed, owner),
             }));
         }
-        cache.as_ref()?.targets.crossing_on(along, p, cx.snap_tol())
+        cache.as_ref()?.targets.crossing_on(along, p, cx.snap_tol(), except)
     }
 }
 
@@ -1000,7 +1007,7 @@ impl WidthTool {
         // without changing which segment (or branch of a self-crossing) gets edited.
         let st = stroke_of(cx.doc, owner)?;
         let sp = cx.doc.node(id)?.path_data()?.subpaths.get(sub)?;
-        let (raw_t, q, n) = self.snap.on_stroke(cx, owner, sp, (seg, u, q), false);
+        let (raw_t, q, n) = self.snap.on_stroke(cx, owner, sp, (seg, u, q));
         let mut at = (st.profile_t(raw_t, sp.closed), q, n);
         if runs_round(cx.doc, owner) || (st.profile.is_none() && smooth_closed_start(cx.doc, owner)) {
             at = Self::off_seam(st, st.profile.as_ref(), sp, at);
@@ -1753,7 +1760,7 @@ impl Tool for WidthTool {
                         {
                             (stroke.map_or(o.t, |st| st.path_t(o.t, sp.closed)), o.t, o.p, o.n)
                         } else {
-                            let (t, q, n) = self.snap.on_stroke(cx, d.spot.owner, sp, (seg, u, q), true);
+                            let (t, q, n) = self.snap.on_stroke(cx, d.spot.owner, sp, (seg, u, q));
                             (t, stroke.map_or(t, |st| st.profile_t(t, sp.closed)), q, n)
                         };
                         if sp.closed {
@@ -2393,13 +2400,13 @@ mod tests {
         let open = SubPath::polyline(&[Point::new(100.0, 200.0), corner, end], false);
         let q = Point::new(197.0, 200.0);
         let t = open.segment(0).nearest(q, 1e-9).t;
-        let (fraction, position, normal) = snap.on_stroke(&c, owner, &open, (0, t, q), false);
+        let (fraction, position, normal) = snap.on_stroke(&c, owner, &open, (0, t, q));
         assert!((fraction - 0.51).abs() < 1e-6);
         assert!(position.distance(Point::new(200.0, 202.0)) < 1e-6);
         assert_eq!(normal, left_normal(Vec2::new(0.0, 1.0)));
 
         let isolated = ToolContext { snap_scope: SnapScope { isolated: Some(owner), ..c.snap_scope }, ..c };
-        let (_, position, _) = snap.on_stroke(&isolated, owner, &open, (0, t, q), true);
+        let (_, position, _) = snap.on_stroke(&isolated, owner, &open, (0, t, q));
         assert_eq!(position, q, "changing snap scope drops the cached crossing outside it");
         let c = cx(&d, &s, &p);
 
@@ -2408,7 +2415,7 @@ mod tests {
         for closed in [false, true] {
             let path = SubPath::polyline(&[corner, Point::new(300.0, 200.0), end], closed);
             let t = path.segment(0).nearest(q, 1e-9).t;
-            let (fraction, position, normal) = snap.on_stroke(&c, owner, &path, (0, t, q), false);
+            let (fraction, position, normal) = snap.on_stroke(&c, owner, &path, (0, t, q));
             if closed {
                 let length = 200.0 + 100.0 * 2.0_f64.sqrt();
                 assert!((fraction - (1.0 - 2.0 / length)).abs() < 1e-6);
@@ -2485,6 +2492,92 @@ mod tests {
         assert_eq!(v["id"], json!(id.0));
         assert!((v["left"].as_f64().unwrap() - 20.0).abs() < 1e-5);
         assert_eq!(v["right"], 5.0);
+    }
+
+    #[test]
+    fn width_handles_ignore_their_own_center_crossing_on_both_sides() {
+        let (mut d, id) = doc_three_points();
+        let guide = add_line(&mut d, (180.0, 180.0), (220.0, 220.0));
+        let guide = d.node_mut(guide).unwrap();
+        guide.locked = true;
+        let NodeKind::Path { guide, .. } = &mut guide.kind else { panic!("diagonal guide path") };
+        *guide = true;
+
+        let (s, p) = (Selection::default(), paint());
+        let c = ToolContext { guides_visible: true, ..cx(&d, &s, &p) };
+        for direction in [-1.0, 1.0] {
+            let mut tool = WidthTool::default();
+            let press = PointerEvent::new(PointerKind::Down, 200.0, 200.0 + direction * 5.0);
+            assert_eq!(tool.pointer(&c, &press), vec![Action::Begin("Width Point".into())]);
+            let drag = PointerEvent::new(PointerKind::Drag, 200.0, 200.0 + direction * 3.0);
+            let acts = tool.pointer(&c, &drag);
+            let (command, width) = preview(&acts);
+            assert_eq!(command, "stroke.widthPoint.set");
+            assert_eq!((&width["id"], &width["index"]), (&json!(id.0), &json!(2)));
+            for side in ["left", "right"] {
+                assert!((width[side].as_f64().unwrap() - 3.0).abs() < 1e-6, "{width}");
+            }
+        }
+    }
+
+    #[test]
+    fn width_crossings_respect_grid_priority() {
+        let (mut d, id) = doc_line();
+        let guide = add_line(&mut d, (150.0, 100.0), (150.0, 300.0));
+        d.node_mut(guide).unwrap().locked = true;
+        let (s, p) = (Selection::default(), paint());
+        let mut tool = WidthTool::default();
+        for (prefer_snap_targets_over_grid, expected) in [(false, 152.0), (true, 150.0), (false, 152.0)] {
+            let c = ToolContext { snap_to_grid: true, prefer_snap_targets_over_grid, ..cx(&d, &s, &p) };
+            tool.pointer(&c, &PointerEvent::new(PointerKind::Move, 152.0, 201.0));
+            let hover = tool.hover.unwrap();
+            assert_eq!(hover.owner, id);
+            assert!((hover.p.x - expected).abs() < 1e-6, "{hover:?}");
+        }
+    }
+
+    #[test]
+    fn width_targets_follow_the_rebased_interaction_and_the_view() {
+        let (mut before, owner) = doc_line();
+        let guide = add_line(&mut before, (150.0, 100.0), (150.0, 300.0));
+        before.node_mut(guide).unwrap().locked = true;
+        let moved = |dx| {
+            let mut d = before.clone();
+            d.node_mut(guide).unwrap().transform(craft_geom::Affine::translate(Vec2::new(dx, 0.0)), false);
+            d
+        };
+        let (rebased, preview) = (moved(4.0), moved(2.0));
+        let (s, p) = (Selection::default(), paint());
+        let c = cx(&before, &s, &p);
+        let along = PathSeg::Line(Line::new((140.0, 200.0), (160.0, 200.0)));
+        let snap = WidthSnap::default();
+        let crossing = |context: &ToolContext| snap.crossing(context, owner, along, Point::new(152.0, 200.0), None);
+        let assert_x = |context: &ToolContext, expected| {
+            let hit = crossing(context).unwrap();
+            assert!((hit.x - expected).abs() < 1e-6, "{hit:?} != {expected}");
+        };
+
+        assert_x(&c, 150.0);
+        let drag = ToolContext { doc: &preview, revision: (0, 1), interaction_doc: Some(&before), interaction_base: Some((&s, 0)), ..c };
+        assert_x(&drag, 150.0);
+        let updated = ToolContext { interaction_doc: Some(&rebased), interaction_base: Some((&s, 1)), ..drag };
+        assert_x(&updated, 154.0);
+
+        let screen = ScreenFrame {
+            origin: Point::new(140.0, 190.0),
+            right: Vec2::new(1.0, 0.0),
+            down: Vec2::new(0.0, 1.0),
+            size: (20.0, 20.0),
+            bars: (0.0, 0.0),
+        };
+        let visible = ToolContext { screen: Some(screen), ..updated };
+        assert_x(&visible, 154.0);
+        let panned = ToolContext { screen: Some(ScreenFrame { origin: Point::new(133.0, 190.0), ..screen }), ..visible };
+        assert!(crossing(&panned).is_none(), "a pan drops the offscreen target during a drag");
+        assert_x(&visible, 154.0);
+
+        let end = ToolContext { doc: &preview, revision: (0, 2), ..c };
+        assert_x(&end, 152.0);
     }
 
     #[test]

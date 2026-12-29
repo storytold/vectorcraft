@@ -2263,6 +2263,9 @@ impl Targets {
     /// but the edited stroke (including all members of a compound) cannot attract itself.
     pub(crate) fn for_width(cx: &ToolContext, owner: NodeId) -> Self {
         let art = cx.snap_art();
+        let visible = super::snap::visible(cx);
+        // Include zero-area bounds, such as a straight path along an edge of the window.
+        let shown = |b: Rect| visible.is_none_or(|v| b.x0 <= v.x1 && b.x1 >= v.x0 && b.y0 <= v.y1 && b.y1 >= v.y0);
         let skip = art.skipping(&[owner]);
         let moving = HashSet::new();
         let mut targets = Self::default();
@@ -2273,27 +2276,27 @@ impl Targets {
                 return;
             }
             let clipped = v.masks(art.masks);
-            if (art.scope.artboard.is_some() || clipped.is_some())
-                && !v.node.geometric_bounds().is_some_and(|bounds| art.keeps(bounds) && clipped.as_ref().is_none_or(|masks| masks.may_show(bounds)))
+            if (visible.is_some() || art.scope.artboard.is_some() || clipped.is_some())
+                && !v.node.geometric_bounds().is_some_and(|bounds| {
+                    shown(bounds) && art.keeps(bounds) && clipped.as_ref().is_none_or(|masks| masks.may_show(bounds))
+                })
             {
                 return;
             }
-            if let Some(masks) = clipped {
-                let segments = path.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(move |seg| segment_target(sp, seg)));
-                for (bounds, seg) in segments.take(budget) {
-                    budget -= 1;
-                    let mut pieces = masks.clip_segment(seg);
-                    if pieces == [seg] {
-                        targets.segments.push((bounds, seg));
-                    } else {
-                        pieces.truncate(pieces_left);
-                        pieces_left -= pieces.len();
-                        targets.segments.extend(pieces.into_iter().map(with_bounds));
-                    }
-                }
-            } else {
-                for sp in &path.subpaths {
-                    targets.push_segments(sp, |_| false, &mut budget);
+            let segments = path.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(move |seg| segment_target(sp, seg)));
+            for (bounds, seg) in segments.filter(|(bounds, _)| shown(*bounds)).take(budget) {
+                budget -= 1;
+                let Some(masks) = &clipped else {
+                    targets.segments.push((bounds, seg));
+                    continue;
+                };
+                let mut pieces = masks.clip_segment(seg);
+                if pieces == [seg] {
+                    targets.segments.push((bounds, seg));
+                } else {
+                    pieces.truncate(pieces_left);
+                    pieces_left -= pieces.len();
+                    targets.segments.extend(pieces.into_iter().map(with_bounds));
                 }
             }
         });
@@ -2302,13 +2305,14 @@ impl Targets {
 
     /// Unlike a free point, a width point must stay on its stroke and a handle on its normal.
     /// Test only that segment against nearby paths, with the same limit as [`Self::crossing`].
-    pub(crate) fn crossing_on(&self, along: PathSeg, p: Point, tol: f64) -> Option<Point> {
+    /// For a handle, `except` is its own width point at the center of the stroke.
+    pub(crate) fn crossing_on(&self, along: PathSeg, p: Point, tol: f64, except: Option<Point>) -> Option<Point> {
         self.segments
             .iter()
             .filter(|(b, c)| b.inflate(tol, tol).contains(p) && c.nearest(p, 1e-6).distance_sq <= tol * tol)
             .take(32)
             .flat_map(|(_, c)| crossings(&along, c, p))
-            .filter(|q| q.distance(p) <= tol)
+            .filter(|q| q.distance(p) <= tol && except.is_none_or(|center| q.distance(center) > 1e-6))
             .min_by(|a, b| a.distance(p).total_cmp(&b.distance(p)))
     }
 
@@ -3218,8 +3222,8 @@ mod angled_crossing_tests {
         let p = a.eval(0.52);
         let mut paths = Targets::default();
         paths.segments.push((Rect::new(0.0, -7.5, 100.0, 12.5), b));
-        assert!(paths.crossing_on(a, p, 4.0).unwrap().distance(Point::new(50.0, 0.0)) < 1e-6);
-        assert!(paths.crossing_on(a, p, 1.0).is_none());
+        assert!(paths.crossing_on(a, p, 4.0, None).unwrap().distance(Point::new(50.0, 0.0)) < 1e-6);
+        assert!(paths.crossing_on(a, p, 1.0, None).is_none());
         assert!(crossings(&a, &arc(3.5, -1.5, 3.5), p).is_empty(), "separated arcs");
         assert!(crossings(&a, &arc(2.7, 7.7, 22.7), a.eval(0.01)).is_empty(), "the extensions meet beyond the endpoints");
     }
@@ -3233,10 +3237,63 @@ mod angled_crossing_tests {
         paths.segments.push((slope.bounding_box(), PathSeg::Cubic(PathSeg::Line(slope).to_cubic())));
         let p = Point::new(62.0, 0.0);
         let hit = Point::new(60.0, 0.0);
-        assert!(paths.crossing_on(along, p, 4.0).unwrap().distance(hit) < 1e-6);
-        assert!(paths.crossing_on(along, p, 1.0).is_none());
+        assert!(paths.crossing_on(along, p, 4.0, None).unwrap().distance(hit) < 1e-6);
+        assert!(paths.crossing_on(along, p, 1.0, None).is_none());
         paths.segments.push((flat.bounding_box(), along));
         assert!(paths.crossing(p, 4.0).unwrap().distance(hit) < 1e-6);
+    }
+
+    #[test]
+    fn a_width_handle_can_choose_the_next_crossing_beyond_its_center() {
+        let mut targets = Targets::default();
+        for y in [0.0, 6.0] {
+            targets.segments.push(with_bounds(PathSeg::Line(Line::new((-8.0, y), (8.0, y)))));
+        }
+        let center = Point::ORIGIN;
+        let normal = PathSeg::Line(Line::new(center, (0.0, 7.0)));
+        let p = Point::new(0.0, 2.5);
+        assert_eq!(targets.crossing_on(normal, p, 4.0, None), Some(center));
+        let crossing = targets.crossing_on(normal, p, 4.0, Some(center)).unwrap();
+        assert!(crossing.distance(Point::new(0.0, 6.0)) < 1e-6);
+    }
+
+    #[test]
+    fn offscreen_paths_do_not_spend_the_width_target_budget() {
+        use crate::testutil::{cx, paint};
+        use craft_geom::PathData;
+        use vectorcraft_doc::Appearance;
+
+        let mut doc = Document::new(500.0, 500.0);
+        let layer = doc.layers[0].id;
+        let mut add = |points: &[Point]| {
+            let id = doc.alloc_id();
+            let path = PathData::single(SubPath::polyline(points, false));
+            doc.insert(Some(layer), usize::MAX, Node::path(id, path, Appearance::default_art())).unwrap();
+            id
+        };
+        let owner = add(&[Point::new(100.0, 200.0), Point::new(200.0, 200.0)]);
+        let guide = add(&[Point::new(140.0, 100.0), Point::new(140.0, 300.0)]);
+        let offscreen: Vec<_> = (0..=BUDGET).map(|i| Point::new(1000.0 + (i % 2) as f64, 1000.0 + i as f64)).collect();
+        add(&offscreen);
+        doc.node_mut(guide).unwrap().locked = true;
+
+        let (selection, defaults) = (Selection::default(), paint());
+        let c = cx(&doc, &selection, &defaults);
+        let screen = crate::ScreenFrame {
+            origin: Point::new(140.0, 190.0),
+            right: Vec2::new(1.0, 0.0),
+            down: Vec2::new(0.0, 1.0),
+            size: (20.0, 20.0),
+            bars: (0.0, 0.0),
+        };
+        let visible = ToolContext { screen: Some(screen), ..c };
+        let along = PathSeg::Line(Line::new((100.0, 200.0), (200.0, 200.0)));
+        let p = Point::new(142.0, 200.0);
+        assert!(Targets::for_width(&c, owner).crossing_on(along, p, 4.0, None).is_none(), "headless collection spends its normal cap");
+        let targets = Targets::for_width(&visible, owner);
+        assert_eq!(targets.segments.len(), 1);
+        let crossing = targets.crossing_on(along, p, 4.0, None).unwrap();
+        assert!(crossing.distance(Point::new(140.0, 200.0)) < 1e-6, "a locked segment crosses the window edge");
     }
 
     #[test]
