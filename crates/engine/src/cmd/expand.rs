@@ -12,6 +12,7 @@
 mod own_paint;
 
 use std::borrow::Cow;
+use std::cell::Cell;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::Arc;
 
@@ -1461,23 +1462,23 @@ fn effect_objects(d: &Document, l: &Node, picked: impl Fn(&AppearanceItem) -> bo
 /// What `expand` makes of a path, or `None`, which keeps the path with its effects, when a geometry
 /// effect or the outline of a stroke one makes could not be made in full, or when the `objects` that its
 /// effects make ([`FillEffects::objects_of`]) are more than may still be made or `None`. `effects.left` is
-/// then set if the path has a fill to expand, of its own (`own_fill`) or in what its effects made.
-fn with_whole_effects(effects: &mut FillEffects, objects: Option<usize>, own_fill: bool, expand: impl FnOnce() -> Option<Node>) -> Option<Node> {
+/// then set if the path has a fill to expand, of its own (`own_fill`) or in what its effects made, for
+/// which `expand` sets the cell it gets.
+fn with_whole_effects(
+    effects: &mut FillEffects,
+    objects: Option<usize>,
+    own_fill: bool,
+    expand: impl FnOnce(&Cell<bool>) -> Option<Node>,
+) -> Option<Node> {
     use vectorcraft_render::effects::{try_live_outlines, try_whole_effects};
     let Some(objects_left) = objects.and_then(|objects| effects.objects.left.checked_sub(objects)) else {
         effects.left |= own_fill;
         return None;
     };
-    let mut expands = own_fill;
-    let made = try_live_outlines(|| {
-        try_whole_effects(|| {
-            let made = expand();
-            expands |= made.is_some();
-            made
-        })
-    });
+    let has_fill = Cell::new(own_fill);
+    let made = try_live_outlines(|| try_whole_effects(|| expand(&has_fill)));
     let Ok(Ok(made)) = made else {
-        effects.left |= expands;
+        effects.left |= has_fill.get();
         return None;
     };
     if made.is_some() {
@@ -1501,7 +1502,9 @@ fn expand_gradient_fills(s: &mut Session, to: GradientTo, effects: &mut FillEffe
                     return Ok(None);
                 }
                 let objects = effects.objects_of(d, &drawn, own_fill, |i| gradient_fill(i).is_some());
-                Ok(with_whole_effects(effects, objects, own_fill, || expand_fills(d, &drawn, to).map(|art| with_open_parts(d, l, &drawn, art))))
+                Ok(with_whole_effects(effects, objects, own_fill, |found| {
+                    expand_fills(d, &drawn, to, found).map(|art| with_open_parts(d, l, &drawn, art))
+                }))
             })?;
             ids.push(id);
             changed += n;
@@ -1667,10 +1670,14 @@ fn baked_open_fill(d: &mut Document, from: &Node, items: &[AppearanceItem], inde
 /// ([`fill_shape`]) shape the outline the art fills first, as on the canvas. `None` when no
 /// gradient fill can be expanded. A path drawn through art of separate objects, such as copies that each
 /// paint the gradient, is expanded object by object ([`expand_drawn`]). If the expanded pieces together
-/// pass the generated object limit, the path keeps its fills and Expand warns.
-fn expand_fills(d: &mut Document, l: &Node, to: GradientTo) -> Option<Node> {
+/// pass the generated object limit, the path keeps its fills and Expand warns. Sets `found` when the
+/// path or an object of that art has a gradient fill.
+fn expand_fills(d: &mut Document, l: &Node, to: GradientTo, found: &Cell<bool>) -> Option<Node> {
     let picked = |_: &Document, i: &AppearanceItem| gradient_fill(i).is_some();
-    expand_drawn(d, l, usize::MAX, &picked, &mut |d, piece, _| expand_piece_fills(d, piece, to))
+    expand_drawn(d, l, usize::MAX, &picked, &mut |d, piece, _| {
+        found.set(found.get() || piece.appearance.items.iter().any(|i| gradient_fill(i).is_some()));
+        expand_piece_fills(d, piece, to)
+    })
 }
 
 /// [`expand_fills`] of a path that is not drawn through art of separate objects.
@@ -1778,7 +1785,9 @@ fn expand_pattern_fills(s: &mut Session, effects: &mut FillEffects) -> Result<()
                 }
                 let objects = effects.objects_of(d, &drawn, own_fill, |i| pattern_fill(d, i).is_some());
                 let definitions = Definitions::of(d);
-                let art = with_whole_effects(effects, objects, own_fill, || expand_patterns(d, &drawn).map(|art| with_open_parts(d, l, &drawn, art)));
+                let art = with_whole_effects(effects, objects, own_fill, |found| {
+                    expand_patterns(d, &drawn, found).map(|art| with_open_parts(d, l, &drawn, art))
+                });
                 if art.is_none() {
                     definitions.restore(d);
                 }
@@ -1803,9 +1812,14 @@ fn expand_pattern_fills(s: &mut Session, effects: &mut FillEffects) -> Result<()
 /// (`pattern_tiles` in vectorcraft-flatten). A pattern fill that lays no tile there stays. `None` when no pattern fill
 /// lays a tile. A path drawn through art of separate objects, such as copies, expands object by object
 /// ([`expand_drawn`]). If the expanded pieces together pass the generated object limit, the path keeps
-/// its fills and Expand warns.
-fn expand_patterns(d: &mut Document, l: &Node) -> Option<Node> {
-    expand_patterns_where(d, l, |_, _| true, usize::MAX)
+/// its fills and Expand warns. Sets `found` when the path or an object of that art has a pattern fill.
+fn expand_patterns(d: &mut Document, l: &Node, found: &Cell<bool>) -> Option<Node> {
+    // Called for the pattern fills only.
+    let which = |_: &Document, _: &AppearanceItem| {
+        found.set(true);
+        true
+    };
+    expand_patterns_where(d, l, which, usize::MAX)
 }
 
 /// The color and opacity gradient fill `g` paints at a document point of an object whose box is

@@ -198,12 +198,14 @@ fn expand_beside_images(
     let around = l.count_with_masks().saturating_sub(l.count()) + 1;
     let mut left = parts.iter().try_fold(budget.checked_sub(around)?, |left, part| left.checked_sub(part.count_with_masks()))?;
     let mut expanded = false;
+    // What the expanded parts may still hold: an image past it is refused before its places are made.
+    let mut generated = vectorcraft_doc::live::max_generated();
     for (run, part) in runs.iter().zip(&mut parts) {
         let room = left.saturating_add(part.count_with_masks());
         let image = run.first().and_then(|at| image_at(&taken_apart, *at));
         let definitions = Definitions::of(d);
         let made = if let Some(image) = image {
-            expanded_image(d, image, room, &mut *expand)
+            expanded_image_within(d, image, (room, room.min(generated)), &mut *expand)
         } else if run.iter().any(|at| images.contains(at)) {
             None
         } else {
@@ -220,7 +222,9 @@ fn expand_beside_images(
             definitions.restore(d);
             continue;
         };
-        left = room.saturating_sub(made.count_with_masks());
+        let count = made.count_with_masks();
+        left = room.saturating_sub(count);
+        generated = generated.saturating_sub(count);
         *part = made;
         expanded = true;
     }
@@ -385,6 +389,17 @@ pub fn expanded_image(
     d: &mut Document,
     image: &PlacedImage,
     limit: usize,
+    expand: impl FnMut(&mut Document, &Node, usize) -> Option<Node>,
+) -> Option<Node> {
+    expanded_image_within(d, image, (limit, limit), expand)
+}
+
+/// [`expanded_image`] with `limit` objects for the art in the image and `placed` for all its places. Past
+/// `placed` it reports an incomplete effect.
+fn expanded_image_within(
+    d: &mut Document,
+    image: &PlacedImage,
+    (limit, placed): (usize, usize),
     mut expand: impl FnMut(&mut Document, &Node, usize) -> Option<Node>,
 ) -> Option<Node> {
     let art = if vectorcraft_render::effects::images_transform_art(&image.art) {
@@ -392,7 +407,7 @@ pub fn expanded_image(
     } else {
         expand(d, &image.art, limit)?
     };
-    image.placed(d, art, limit)
+    image.placed(d, art, placed)
 }
 
 /// Path `l` for the copies of it whose Rasterize images its own Transform effects place

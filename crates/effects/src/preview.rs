@@ -3292,8 +3292,8 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// The shape of path or compound path `n` where Transform effects make the image of its Rasterize
     /// effect smaller ([`Self::raster_stage`]), with or without raster effects after them: the art in the
     /// image in each place, its strokes as wide as in the image. Where a place scales the image unevenly, a
-    /// stroke is as wide as its widest part there. Enlarged images keep the original stroke width unless
-    /// Scale Strokes & Effects is on in a Transform effect that places the image.
+    /// stroke is as wide as its widest part there. In an enlarged image a stroke grows at most as much as
+    /// the placing Transform effects with Scale Strokes & Effects on enlarge it, and else keeps its width.
     /// `None` when `n` paints no stroke, when no place is smaller in every direction or one is flattened,
     /// for art drawn in 3D, and past [`Budget::EFFECTS`].
     fn shrunk_image_art(&self, n: &Node) -> Option<Node> {
@@ -3317,12 +3317,21 @@ impl<'s, 'd> Drawn<'s, 'd> {
             return None;
         }
         let scales_strokes = |e: &Effect| e.visible && e.id == "distort.transform" && crate::distort::TransformOptions::of(&e.params).strokes;
-        let count_scaled = |n: &Node| {
+        // The most that effect `e` enlarges strokes: with its scale once, or once more for each copy. Random
+        // takes a share of the scale.
+        let enlarges = |e: &Effect| {
+            let p = crate::merged_params(&e.id, &e.params);
+            let scale = |key| crate::util::num(&p, key, 100.0).abs() / 100.0;
+            let (_, copies) = crate::distort::transform_map(Rect::ZERO, &p, 0);
+            scale("scaleH").max(scale("scaleV")).max(1.0).powi(i32::try_from(copies.max(1)).unwrap_or(i32::MAX))
+        };
+        let enlarged = |n: &Node| -> f64 {
             let ap = &n.appearance;
-            ap.effects.iter().chain(ap.items.iter().filter(|i| draws(i)).flat_map(|i| i.effects())).filter(|e| scales_strokes(e)).count()
+            let effects = ap.effects.iter().chain(ap.items.iter().filter(|i| draws(i)).flat_map(|i| i.effects()));
+            effects.filter(|e| scales_strokes(e)).map(enlarges).product()
         };
         // The stage hides the placing effects and keeps those that shape the art in the image.
-        let enlarge_strokes = count_scaled(n) > count_scaled(&stage.node);
+        let most = (enlarged(n) / enlarged(&stage.node)).max(1.0);
         let art = self.own_art(&stage.node).map(|(art, _)| art).or_else(|| path_art(&stage.node))?;
         let mut cost = Budget { anchors: 0, lines: 0 };
         art.walk(&mut |c| cost = c.path_data().map_or(cost, |p| cost.plus(Budget::of(p))));
@@ -3331,8 +3340,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let place = |(m, k): (&Affine, &f64)| {
             let mut placed = art.clone();
-            let k = if enlarge_strokes { *k } else { k.min(1.0) };
-            placed.transform(*m, Scaling { strokes: true, stroke_scale: Some(k), ..Default::default() });
+            placed.transform(*m, Scaling { strokes: true, stroke_scale: Some(k.min(most)), ..Default::default() });
             Arc::new(placed)
         };
         Some(Node::group(n.id, stage.maps.iter().zip(&scales).map(place).collect()))

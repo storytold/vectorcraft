@@ -2930,7 +2930,7 @@ fn a_fills_or_strokes_own_transform_moves_its_image_of_copies() {
 /// The plain art that selection and clicks use has the strokes of copies as wide as they are in the image
 /// that a Transform effect after Rasterize makes smaller, with and without a shadow on each copy, and
 /// also when that effect has Transform Patterns or Scale Strokes & Effects on. A larger copy's
-/// strokes grow only when Scale Strokes & Effects is on in a Transform effect that places the image.
+/// strokes grow only when Scale Strokes & Effects is on in a Transform effect that enlarges the image.
 #[test]
 fn the_plain_art_of_a_smaller_image_of_copies_has_its_narrower_strokes() {
     let shadow = ("stylize.dropShadow", json!({"x": 0, "y": 5, "blur": 0}));
@@ -2950,7 +2950,10 @@ fn the_plain_art_of_a_smaller_image_of_copies_has_its_narrower_strokes() {
     };
     let mut scales_before_rasterize = mixed(false);
     scales_before_rasterize.insert(0, ("distort.transform", json!({"moveH": 5, "strokes": true})));
+    let mut moves_with_scaling = mixed(false);
+    moves_with_scaling.push(("distort.transform", json!({"moveH": 5, "strokes": true})));
     let cases = [
+        ("75% and 150%, with stroke scaling in a move alone", moves_with_scaling, [1.5, 2.0]),
         ("a shadow", shaded(false), [1.0, 1.0]),
         ("no shadow", plain, [1.0, 1.0]),
         ("Scale Strokes & Effects", shaded(true), [1.0, 1.0]),
