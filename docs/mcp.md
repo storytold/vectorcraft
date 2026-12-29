@@ -23860,9 +23860,10 @@ opacity mask. A pattern fill whose tile holds such an image is expanded into its
 fill when nothing else in the document needs flattening. A warning reports the flattening. Export trimming follows the General preference. EPS flattens over white and does not use `preserveAlpha`.
 The image of a Rasterize effect with a Transform effect after it is made first, and the Transform effect moves the image,
 as on the canvas. Symbol instances that change colors, parts or stroke widths, that have geometry effects, or whose
-containers use their paths still get the image of the transformed path, as do all instances of symbols whose containers
-need the paths of their rasterized members. Beside such an instance, a plain one shows the turned image when it is directly
-in a layer or in groups or clipping groups without effects.
+containers use their paths still get the image of the transformed path. So does the art of a symbol, in all its instances,
+when a container in it needs the paths of its rasterized members. Beside such an instance, a plain one shows the turned
+image when it is directly in a layer, in groups or clipping groups without effects, or in the art of a symbol that such a
+plain instance shows.
 Kept linear and radial gradients are smooth shadings at PostScript Level 3 and bands with `compatibleGradients` or
 Level 2. Colors are checked at sample points along each span, and stops are added until the sampled colors are within
 1/255 of the art's, color weighted by alpha. Gradient regions stay in the image when visible art in the region contributes

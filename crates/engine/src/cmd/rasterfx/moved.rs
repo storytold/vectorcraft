@@ -19,7 +19,7 @@ use super::{
 use crate::cmd::fileio::{HiddenArtwork, shown_art, writes_blend_loss};
 
 /// Restore live art where a shared image cannot show the instance or its symbol's appearance.
-/// Plain instances in the layers can still share a staged copy.
+/// Plain instances in the layers and in the art of symbols can still share a staged copy.
 fn keep_recolored_symbols(source: &Document, made: &mut Document, report: &mut FlattenReport) {
     let mounted = source.with_placed_art();
     let art: HashMap<&str, &Arc<Node>> = mounted.symbols.iter().rev().map(|s| (s.name.as_str(), &s.art)).collect();
@@ -32,20 +32,24 @@ fn keep_recolored_symbols(source: &Document, made: &mut Document, report: &mut F
         })
         .collect();
     let names = recolored_symbols(&mounted, containers.clone());
-    let mut staged = HashMap::new();
-    let mut seen = BTreeSet::new();
+    let mut shared: HashMap<String, Shared> = HashMap::new();
     for symbol in &mut made.symbols {
         if !names.contains(&symbol.name) {
             continue;
         }
         if let Some(&live) = art.get(symbol.name.as_str()) {
-            if seen.insert(symbol.name.clone()) && !Arc::ptr_eq(live, &symbol.art) && !containers.contains(&symbol.name) {
-                staged.entry(symbol.name.clone()).or_insert_with(|| symbol.clone());
+            if containers.contains(&symbol.name) {
+                symbol.art = Arc::clone(live);
             }
+            let staged = !Arc::ptr_eq(live, &symbol.art);
+            shared.entry(symbol.name.clone()).or_insert_with(|| Shared { symbol: symbol.clone(), staged });
             symbol.art = Arc::clone(live);
         }
     }
-    let copies = keep_plain_instances(&mounted, made, staged);
+    let staged: BTreeSet<String> = shared.iter().filter(|(_, kept)| kept.staged).map(|(name, _)| name.clone()).collect();
+    let mut copies = keep_plain_instances(&mounted, made, &names, shared);
+    // The other copies hold no images of their own.
+    copies.retain(|name, _| staged.contains(name));
     report.keep_reductions(|_, definition| {
         definition.is_none_or(|d| {
             let (pattern, name) = &d.key;
@@ -85,29 +89,102 @@ fn changes_symbol_art(n: &Node) -> bool {
     !extras.symbol_overrides.is_empty() || extras.repeater_color.is_some() || stain(n).is_some() || scales_art_strokes(n)
 }
 
-/// Add a staged definition for each symbol that an ordinary instance in the layers can share.
-fn keep_plain_instances(source: &Document, made: &mut Document, mut staged: HashMap<String, Symbol>) -> HashMap<String, String> {
-    let mut copies = HashMap::new();
-    if staged.is_empty() {
-        return copies;
+/// A symbol whose definition stays live, as ordinary instances can draw it.
+struct Shared {
+    symbol: Symbol,
+    /// Whether its own art holds the images. Otherwise only symbols nested in it can.
+    staged: bool,
+}
+
+/// Point the ordinary instances of the `shared` symbols at definitions with the images: those in the
+/// layers and in the art of other symbols, however deep. `live` names the symbols that keep their live
+/// art. Returns the name of the added definition by the name of its symbol.
+fn keep_plain_instances(
+    source: &Document,
+    made: &mut Document,
+    live: &BTreeSet<String>,
+    mut shared: HashMap<String, Shared>,
+) -> HashMap<String, String> {
+    let drawn = symbols_with_images(&shared);
+    if drawn.is_empty() {
+        return HashMap::new();
     }
+    shared.retain(|name, _| drawn.contains(name));
+    let count = made.symbols.len();
     let mut layers = std::mem::take(&mut made.layers);
-    let mut copy_for = |name: &str| {
-        if let Some(mut symbol) = staged.remove(name) {
-            symbol.name = made.unique_symbol_name(&format!("Rasterized {name}"));
-            made.copy_symbol_placement(source, name, &symbol.name);
-            copies.insert(name.to_owned(), symbol.name.clone());
-            made.symbols.push(symbol);
+    let mut copies = SymbolCopies { source, made, shared, names: HashMap::new(), unread: vec![] };
+    for i in 0..count {
+        if !live.contains(&copies.made.symbols[i].name) {
+            copies.use_in_symbol(i);
         }
-        copies.get(name).cloned()
-    };
+    }
     for layer in &mut layers {
-        if let Some(replaced) = use_plain_copy(layer, &mut copy_for) {
+        if let Some(replaced) = copies.used_in(layer) {
             *layer = replaced;
         }
     }
-    made.layers = layers;
-    copies
+    while let Some(i) = copies.unread.pop() {
+        copies.use_in_symbol(i);
+    }
+    copies.made.layers = layers;
+    copies.names
+}
+
+/// The names of the `shared` symbols whose art holds images, or an ordinary instance of such a symbol.
+fn symbols_with_images(shared: &HashMap<String, Shared>) -> BTreeSet<String> {
+    let mut users: HashMap<String, Vec<&str>> = HashMap::new();
+    for (name, kept) in shared {
+        let user = name.as_str();
+        let mut note = |used: &str| -> Option<String> {
+            users.entry(used.to_owned()).or_default().push(user);
+            None
+        };
+        use_plain_copy(&kept.symbol.art, &mut note);
+    }
+    let mut found: BTreeSet<String> = shared.iter().filter(|(_, kept)| kept.staged).map(|(name, _)| name.clone()).collect();
+    let mut pending: Vec<String> = found.iter().cloned().collect();
+    while let Some(name) = pending.pop() {
+        for &user in users.get(&name).into_iter().flatten() {
+            if found.insert(user.to_owned()) {
+                pending.push(user.to_owned());
+            }
+        }
+    }
+    found
+}
+
+/// The definitions that [`keep_plain_instances`] adds to `made`, each when the first instance uses it.
+struct SymbolCopies<'a> {
+    source: &'a Document,
+    made: &'a mut Document,
+    shared: HashMap<String, Shared>,
+    names: HashMap<String, String>,
+    /// The places in `made.symbols` of the added definitions whose own instances are not looked at yet.
+    unread: Vec<usize>,
+}
+
+impl SymbolCopies<'_> {
+    fn copy_for(&mut self, name: &str) -> Option<String> {
+        if let Some(Shared { mut symbol, .. }) = self.shared.remove(name) {
+            symbol.name = self.made.unique_symbol_name(&format!("Rasterized {name}"));
+            self.made.copy_symbol_placement(self.source, name, &symbol.name);
+            self.names.insert(name.to_owned(), symbol.name.clone());
+            self.unread.push(self.made.symbols.len());
+            self.made.symbols.push(symbol);
+        }
+        self.names.get(name).cloned()
+    }
+
+    fn used_in(&mut self, art: &Arc<Node>) -> Option<Arc<Node>> {
+        use_plain_copy(art, &mut |name: &str| self.copy_for(name))
+    }
+
+    fn use_in_symbol(&mut self, i: usize) {
+        let art = Arc::clone(&self.made.symbols[i].art);
+        if let Some(replaced) = self.used_in(&art) {
+            self.made.symbols[i].art = replaced;
+        }
+    }
 }
 
 fn use_plain_copy(n: &Arc<Node>, copy_for: &mut impl FnMut(&str) -> Option<String>) -> Option<Arc<Node>> {

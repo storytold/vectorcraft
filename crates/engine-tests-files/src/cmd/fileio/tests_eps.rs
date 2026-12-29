@@ -391,13 +391,7 @@ fn a_recolored_instance_of_turned_rasterized_art_keeps_its_color_in_flattened_fi
     filled_rect(&mut s, [0.0, 0.0, 400.0, 200.0], "#ffdd00");
     let instance = turned_rasterized_symbol(&mut s, false);
     s.execute("symbol.place", &json!({"name": "Box", "x": 310, "y": 100})).unwrap();
-    s.edit("Override", |d, _| {
-        let fill = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(0x20, 0xc0, 0x40));
-        d.node_mut(instance).unwrap().extras_mut().symbol_overrides =
-            vec![vectorcraft_doc::SymbolOverride { path: vec![], fill: Some(fill), ..Default::default() }];
-        Ok(())
-    })
-    .unwrap();
+    recolor_instance(&mut s, instance);
     check_flattened_symbol_colors(
         &mut s,
         &[
@@ -406,6 +400,44 @@ fn a_recolored_instance_of_turned_rasterized_art_keeps_its_color_in_flattened_fi
             craft_geom::Rect::new(346.0, 109.0, 348.0, 111.0),
         ],
     );
+}
+
+/// An instance of a symbol whose art holds an instance of turned rasterized art shows the turned image
+/// when another instance of either symbol fills its art with another color.
+#[test]
+fn turned_rasterized_art_in_a_nested_symbol_stays_turned_beside_a_recolored_instance_in_flattened_files() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for recolored in ["Box", "Outer"] {
+        let mut s = session(400.0, 200.0, 1);
+        filled_rect(&mut s, [0.0, 0.0, 400.0, 200.0], "#ffdd00");
+        let nested = turned_rasterized_symbol(&mut s, false).0;
+        let group = s.execute("object.group", &json!({"ids": [nested]})).unwrap()["id"].as_u64().unwrap();
+        s.execute("symbol.new", &json!({"name": "Outer", "ids": [group]})).unwrap();
+        s.execute("symbol.place", &json!({"name": "Outer", "x": 310, "y": 100})).unwrap();
+        let other = s.execute("symbol.place", &json!({"name": recolored, "x": 70, "y": 100})).unwrap()["id"].as_u64().unwrap();
+        recolor_instance(&mut s, vectorcraft_doc::NodeId(other));
+        // Inside the turned white margin and beyond the bounds of the upright rasterization.
+        check_flattened_symbol_colors(&mut s, &[craft_geom::Rect::new(346.0, 109.0, 348.0, 111.0)]);
+    }
+}
+
+/// The tiles of a pattern show the turned image of a Rasterize effect with a Transform effect after it.
+#[test]
+fn turned_rasterized_art_in_a_pattern_tile_stays_turned_in_flattened_files() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    let ground = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [ground], "color": "#ffdd00"})).unwrap();
+    let art = s.execute("shape.rectangle", &json!({"x": 40, "y": 40, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [art], "color": "#dc1428"})).unwrap();
+    for (effect, params) in [("rasterize", json!({"background": "white", "addAround": 20})), ("distort.transform", json!({"rotate": 30}))] {
+        s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [art]})).unwrap();
+    }
+    s.execute("object.pattern.make", &json!({"ids": [ground, art], "name": "Tile", "edit": false})).unwrap();
+    let filled = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 400, "height": 200})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [filled], "swatch": "Tile"})).unwrap();
+    // The path, and a place inside the turned white margin and beyond the bounds of the upright rasterization.
+    check_flattened_symbol_colors(&mut s, &[craft_geom::Rect::new(146.0, 46.0, 154.0, 54.0), craft_geom::Rect::new(186.0, 59.0, 188.0, 61.0)]);
 }
 
 /// A symbol of turned rasterized art cuts its hole when the Pathfinder effect of a group uses its path.
@@ -483,6 +515,16 @@ fn turned_rasterized_symbol(s: &mut Session, stroked: bool) -> vectorcraft_doc::
     }
     s.execute("symbol.new", &json!({"name": "Box", "ids": [id]})).unwrap();
     s.doc().unwrap().selection.objects[0]
+}
+
+fn recolor_instance(s: &mut Session, instance: vectorcraft_doc::NodeId) {
+    s.edit("Override", |d, _| {
+        let fill = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(0x20, 0xc0, 0x40));
+        d.node_mut(instance).unwrap().extras_mut().symbol_overrides =
+            vec![vectorcraft_doc::SymbolOverride { path: vec![], fill: Some(fill), ..Default::default() }];
+        Ok(())
+    })
+    .unwrap();
 }
 
 fn check_flattened_symbol_colors(s: &mut Session, areas: &[craft_geom::Rect]) {
