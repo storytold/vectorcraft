@@ -7115,4 +7115,14 @@ fn rotated_view_cross_guide_shows_only_while_dragging_and_latches_past_shift_rel
     let done = run(&mut app, &ctx, vec![button(end, false, none)]);
     assert_eq!(red_cross_lines(&done, red).len(), 0, "cross hides on mouse release");
     run(&mut app, &ctx, vec![key(egui::Key::Space, false, none)]);
+
+    // Releasing a Rotate View drag and pressing a Hand drag in the same frame clears the latch.
+    app.select_tool("rotateView");
+    run(&mut app, &ctx, vec![]);
+    let start_rot = run(&mut app, &ctx, vec![egui::Event::PointerMoved(start), button(start, true, none)]);
+    assert_eq!(red_cross_lines(&start_rot, red).len(), 2);
+    app.select_tool("hand");
+    let same_frame_hand = run(&mut app, &ctx, vec![button(start, false, none), egui::Event::PointerMoved(mid), button(mid, true, none)]);
+    assert_eq!(red_cross_lines(&same_frame_hand, red).len(), 0, "same-frame release and Hand press must hide cross");
+    run(&mut app, &ctx, vec![button(mid, false, none)]);
 }

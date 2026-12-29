@@ -821,7 +821,8 @@ fn rotated_view_cross(app: &mut VectorcraftApp, ui: &Ui, space: &CanvasSpace) {
         Some(tool) => tool == MomentaryTool::RotateView,
         None => app.session.tool_id() == "rotateView",
     };
-    let active = dragging && (was_active || (!was_dragging && rotating));
+    let new_press = ui.input(|i| i.pointer.primary_pressed());
+    let active = dragging && ((was_active && !new_press) || (rotating && (new_press || !was_dragging)));
     ui.data_mut(|d| {
         d.insert_temp(key, active);
         d.insert_temp(drag_key, dragging);
