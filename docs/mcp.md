@@ -22045,10 +22045,13 @@ as it is. Where the places of an image would need more than 2,000,000 anchors, a
 reference point from the boxes of the places. PDF and SVG export keep the placed images and put shadows and outer glows under them, and make one image of the object
 when any other raster effect follows. They also keep the placed images of the objects in a blend, a repeat or an
 Intertwine group, and write it as a group of the objects it draws. One export makes at most 4,004 such images with
-4,004 places and 64,000,000 pixels in all. A blend, repeat or Intertwine group past those limits is not written this
+4,004 places and 64,000,000 pixels in all, from blends, repeats, Intertwine groups and recolored symbol instances that
+draw at most 4,000,000 objects in all. A blend, repeat or Intertwine group past those limits is not written this
 way, and neither is one that draws more than 8,009 objects or has a clipping path with raster effects: the Transform
 effects move the art of its members, and only its own raster effects make an image. PDF export returns a warning with
-the number of objects past the limits. A color adjustment on a group, layer, symbol instance, blend, repeat or
+the number of objects past the limits. An object with a 3D effect, Vector Bevel or Vector Halftone keeps these effects:
+they are made of the art of its members and not of placed images. Crop Marks on an object that holds placed images stay
+where the canvas draws them. A color adjustment on a group, layer, symbol instance, blend, repeat or
 Intertwine group recolors the art before these images are made, so the white background of Rasterize stays white. The
 images in a symbol instance past the limits are made of its moved and recolored art. In the art of a
 symbol whose instances change parts of it, a color adjustment recolors the images instead, and a blend, repeat or

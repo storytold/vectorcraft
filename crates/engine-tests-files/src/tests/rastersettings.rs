@@ -1447,6 +1447,45 @@ fn blend_of_turned_letters(d: &mut Document) -> vectorcraft_doc::Node {
     Node::new(d.alloc_id(), kind)
 }
 
+/// PDF export of a blend or a group of type with Rasterize and then Transform, with Extrude & Bevel on the
+/// blend or group, writes the solids of the turned letters: the faces of the same object without Rasterize.
+#[test]
+fn an_extruded_blend_or_group_of_rasterized_type_exports_its_solids() {
+    use vectorcraft_doc::{Effect, Node};
+
+    let faces = |d: &Document| {
+        let (mut faces, mut images) = (vec![], 0);
+        d.layers[0].walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Path { .. }) {
+                faces.push(n.geometric_bounds());
+            }
+            images += usize::from(matches!(n.kind, NodeKind::Image(_)));
+        });
+        (faces, images)
+    };
+    for blended in [true, false] {
+        let mut d = turned_letter();
+        let mut object = blend_of_turned_letters(&mut d);
+        if !blended {
+            let letters = std::mem::take(object.children_mut().unwrap());
+            object = Node::group(d.alloc_id(), letters);
+        }
+        let extrude = json!({"depth": 10, "rotationX": 20, "rotationY": 30, "rotationZ": 0});
+        object.appearance.effects.push(Effect { id: "threeD.extrude".into(), params: extrude, visible: true });
+        let mut plain = d.clone();
+        let mut turned = object.clone();
+        for letter in turned.children_mut().unwrap() {
+            std::sync::Arc::make_mut(letter).appearance.effects.retain(|e| e.id != "rasterize");
+        }
+        plain.insert(Some(plain.layers[0].id), 0, turned).unwrap();
+        d.insert(Some(d.layers[0].id), 0, object).unwrap();
+
+        let (want, _) = faces(&vectorcraft_render::effects::bake_document(&plain).unwrap());
+        assert!(want.len() > 10, "blend: {blended}, {} faces", want.len());
+        assert_eq!(faces(&crate::flatten_raster_effects(&d).unwrap()), (want, 0), "blend: {blended}");
+    }
+}
+
 /// Staging a blend preserves the path and image in each step when a Pathfinder effect is on the blend.
 #[test]
 fn a_pathfinder_effect_on_a_blend_does_not_apply_to_its_staged_group() {
@@ -1629,7 +1668,7 @@ fn a_repeat_past_the_staged_placement_budget_stays_live_in_pdf() {
     s.doc_mut().unwrap().doc = Arc::new(d);
     let exported = s.execute("document.exportPdf", &json!({})).unwrap();
     let mut warnings = exported["warnings"].as_array().unwrap().iter().filter_map(Value::as_str).filter(|w| w.contains("turned images"));
-    assert!(warnings.next().is_some_and(|w| w.starts_with("One live object holds") && w.ends_with("the images stay unturned.")));
+    assert!(warnings.next().is_some_and(|w| w.starts_with("One object holds") && w.ends_with("the images stay unturned.")));
     assert_eq!(warnings.next(), None);
 }
 

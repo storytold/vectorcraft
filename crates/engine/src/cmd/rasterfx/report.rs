@@ -1,6 +1,6 @@
 //! PDF export warns once per object when the 64 million pixel cap or the 32,768 pixel side limit
 //! reduces an image below the document's raster effects resolution or a Rasterize effect's finer resolution.
-//! It also warns about live objects that hold more turned images than the export can make.
+//! It also warns about live objects and symbol instances that hold more turned images than the export can make.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -438,12 +438,12 @@ impl FlattenReport {
         match count {
             0 => {}
             1 => warnings.push(
-                "One live object holds more turned images than the export can make, so its Transform effects move the art \
+                "One object holds more turned images than the export can make, so its Transform effects move the art \
                  and the images stay unturned."
                     .into(),
             ),
             _ => warnings.push(format!(
-                "{count} live objects hold more turned images than the export can make, so their Transform effects move the art \
+                "{count} objects hold more turned images than the export can make, so their Transform effects move the art \
                  and the images stay unturned."
             )),
         }
