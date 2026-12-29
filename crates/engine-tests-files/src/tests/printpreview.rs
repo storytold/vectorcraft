@@ -2056,6 +2056,100 @@ fn a_damaged_image_in_a_hidden_clipping_path_is_not_named() {
     assert_eq!(preview_and_print_notes(&mut s, &live, &json!({})), [0, 0], "the repeat clips");
 }
 
+/// A Repeat, Repeater or group with type in a missing font, `kind` saying how it holds the type.
+fn repeated_type(s: &mut Session, kind: &str) -> NodeId {
+    let made = |v: Value| NodeId(v["id"].as_u64().unwrap());
+    let text = NodeId(type_in(s, 20.0, 50.0, "Nonexistent Sans Probe"));
+    let size = if kind == "boundary" { 2 } else { 80 };
+    let rect = made(s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": size, "height": size})).unwrap());
+    let art = match kind {
+        "clipped Repeater" | "open Repeater" | "boundary" => {
+            let boundary = if kind == "boundary" { text } else { rect };
+            let options = json!({"ids": [text.0, rect.0], "boundary": boundary.0, "clipped": kind != "open Repeater"});
+            return made(s.execute("object.repeater.make", &options).unwrap());
+        }
+        "symbol" => {
+            let instance = made(s.execute("symbol.new", &json!({"name": "Word", "ids": [text.0]})).unwrap());
+            made(s.execute("object.group", &json!({"ids": [instance.0, rect.0]})).unwrap())
+        }
+        "inline graphic" => {
+            let instance = made(s.execute("symbol.new", &json!({"name": "Word", "ids": [text.0]})).unwrap());
+            s.execute("edit.clear", &json!({"ids": [instance.0]})).unwrap();
+            let plain = type_in(s, 20.0, 50.0, vectorcraft_text::FALLBACK_FAMILY);
+            s.execute("text.insertInline", &json!({"id": plain, "at": 1, "symbol": "Word"})).unwrap();
+            NodeId(plain)
+        }
+        "transparent" => {
+            s.execute("transparency.set", &json!({"ids": [text.0], "opacity": 0})).unwrap();
+            text
+        }
+        _ => {
+            let clips = kind.ends_with("clipping path");
+            let order = if clips { [text, rect] } else { [rect, text] };
+            let nested = s
+                .edit("Nested clip group", |d, _| {
+                    let id = d.alloc_id();
+                    d.node_mut(text).unwrap().visible = kind != "hidden clipping path";
+                    Ok(d.wrap(&order, |children| vectorcraft_doc::Node::new(id, NodeKind::Group { children, clip: true }))?)
+                })
+                .unwrap();
+            if !kind.contains("operation") {
+                nested
+            } else {
+                let group = made(s.execute("object.group", &json!({"ids": [nested.0]})).unwrap());
+                s.edit("Add", |d, _| {
+                    let add = vectorcraft_doc::Effect { id: "pathfinder.add".into(), params: json!({}), visible: true };
+                    d.node_mut(group).unwrap().appearance.effects.push(add);
+                    Ok(())
+                })
+                .unwrap();
+                group
+            }
+        }
+    };
+    if kind == "unrepeated operation" {
+        return art;
+    }
+    made(s.execute("object.repeat.grid", &json!({"ids": [art.0], "rows": 1, "cols": 2})).unwrap())
+}
+
+/// A hidden repeat used as a clipping path names only the type whose outlines shape the region: not
+/// the type of symbols, the type that a nested clip group clips or the source of a clipped Repeater.
+/// A Pathfinder operation takes the type that a clip group in it clips, so that type is named. Where
+/// the repeat prints, it names all the type that it draws.
+#[test]
+fn a_live_clipping_path_names_only_the_type_that_shapes_its_region() {
+    for (kind, printed, clipping) in [
+        ("symbol", 1, 0),
+        ("inline graphic", 1, 0),
+        ("clipped by a nested group", 1, 0),
+        ("clipped in an operation", 1, 1),
+        ("unrepeated operation", 1, 1),
+        ("clipping path", 1, 1),
+        ("hidden clipping path", 1, 1),
+        ("clipped Repeater", 1, 0),
+        ("open Repeater", 1, 1),
+        ("boundary", 1, 1),
+        ("transparent", 0, 1),
+    ] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        let repeat = repeated_type(&mut s, kind);
+        let warnings = preview_fallback(&mut s, json!({}));
+        assert_eq!(warnings.len(), printed, "{kind}, printed: {warnings:?}");
+        let art = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 300, "height": 200})).unwrap();
+        let art = NodeId(art["id"].as_u64().unwrap());
+        s.edit("Make Live Clipping Path", |d, _| {
+            let id = d.alloc_id();
+            d.node_mut(repeat).unwrap().visible = false;
+            Ok(d.wrap(&[repeat, art], |children| vectorcraft_doc::Node::new(id, NodeKind::Group { children, clip: true }))?)
+        })
+        .unwrap();
+        let warnings = preview_fallback(&mut s, json!({}));
+        assert_eq!(warnings.len(), clipping, "{kind}, clipping: {warnings:?}");
+    }
+}
+
 /// A 3D face draws the fills and strokes of its symbol's art and none of its images, so a damaged
 /// image there is not missing from the page, unless it is in a pattern that paints a fill.
 #[test]
