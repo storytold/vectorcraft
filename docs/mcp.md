@@ -14295,7 +14295,8 @@ topmost objects that have one flatten together, drawn over the fills and over th
 its own layers draw it (over nothing with `preserveAlpha`), and the others are flattened on their own. Objects over a fill
 or over art in its clip group or clipping layer flatten apart from the rest when that gives the topmost object a place
 below the fill. Flat art over a stroke or type frame of a clipping path, or over a look of a layer or group, that it does
-not have in it keeps its opacity, unless one of its objects blends or knocks out. Where only objects that are flattened
+not have in it keeps its opacity, unless one of its objects blends or knocks out art below it regardless of its own
+opacity. Where only objects that are flattened
 apart from it show, the flat art covers nothing, but an image in it that is not clipped covers its whole rectangle.
 A layer among the targets that is not flattened as one object stands for the objects in it and in its sublayers. In such
 a layer, the clipping path of a clipping layer stays
