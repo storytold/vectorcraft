@@ -5,7 +5,9 @@ use craft_geom::{Affine, Point, Rect, shapes};
 use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, PatternBrush, Scatter};
 use vectorcraft_color::{BlendMode, Color, Paint, Swatch};
 use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
-use vectorcraft_doc::{Appearance, AppearanceItem, ColorMode, Document, Effect, FillLayer, Knockout, Node, NodeId, NodeKind, StrokeLayer, Symbol};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, ColorMode, Document, Effect, FillLayer, Knockout, Node, NodeId, NodeKind, OpacityMask, StrokeLayer, Symbol,
+};
 
 use crate::{Arc, RenderOptions, Renderer, proof};
 
@@ -190,11 +192,11 @@ fn pixels_in_overprinting_brush_art_leave_the_inks_below_them() {
     }
 }
 
-/// Type in a brush leaves the inks below it, with its inline symbols, also when it is see-through or clipped, and when
-/// the type it was made from, which doesn't overprint, is still on the page. With a white that knocks out in it, its
-/// other characters do.
+/// Type in a brush leaves the inks below it, with its inline symbols, and so do paths, in every group that is drawn
+/// apart from what is below it, and when the type the brush was made from, which doesn't overprint, is still on the
+/// page. With a white that knocks out in the type, its other characters do.
 #[test]
-fn type_in_overprinting_brush_art_leaves_the_inks_below_it() {
+fn art_drawn_apart_in_overprinting_brush_art_leaves_the_inks_below_it() {
     let style = |fill: Paint| CharStyle { font_family: "Source Sans 3".into(), size: 60.0, fill, ..Default::default() };
     let yellow = || cmyk(0.0, 0.0, 1.0, 0.0);
     let typed = |runs: Vec<TextRun>| {
@@ -203,25 +205,49 @@ fn type_in_overprinting_brush_art_leaves_the_inks_below_it() {
         text.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text).bounds);
         Node::new(NodeId(905), NodeKind::Text(Box::new(text)))
     };
-    let inline = || typed(vec![TextRun::inline(InlineArt::new("Dot"), style(yellow()))]);
     let letter = |fill: Paint| TextRun::new("H", style(fill));
-    let mut see_through = inline();
-    see_through.opacity = 0.5;
-    let mut clip =
-        Node::path(NodeId(907), shapes::rectangle(Rect::new(-50.0, -50.0, 150.0, 150.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
-    clip.set_clipping_path(true);
-    let clipped = Node::new(NodeId(908), NodeKind::Group { children: vec![Arc::new(inline()), Arc::new(clip)], clip: true });
-    let arts = [
-        ("an inline symbol", inline()),
-        ("see-through", see_through),
-        ("clipped", clipped),
-        ("letters", typed(vec![letter(yellow()), letter(yellow())])),
-        ("a letter after a white one", typed(vec![letter(cmyk(0.0, 0.0, 0.0, 0.0)), letter(yellow())])),
+    let plain = |id: u64, fill: Paint| filled(id, Rect::new(0.0, 0.0, 60.0, 60.0), fill);
+    let wide = |id: u64, fill: Paint| filled(id, Rect::new(-50.0, -50.0, 150.0, 150.0), fill);
+    let shadow = || {
+        let params = serde_json::json!({"x": 5, "y": 5, "blur": 0, "opacity": 75});
+        Effect { id: "stylize.dropShadow".into(), params, visible: true }
+    };
+    // What draws an object, or a group around it, apart from what is below.
+    let apart: [(&str, &dyn Fn(&mut Node)); 7] = [
+        ("as it is", &|_| {}),
+        ("see-through", &|n| n.opacity = 0.5),
+        ("masked", &|n| n.extras_mut().mask = Some(Box::new(OpacityMask::new(wide(910, Paint::solid(Color::WHITE)), true)))),
+        ("isolated", &|n| n.isolate = true),
+        ("a knockout group", &|n| n.knockout = Knockout::On),
+        ("with a shadow", &|n| n.appearance.effects.push(shadow())),
+        ("clipped", &|n| {
+            if let NodeKind::Group { children, clip } = &mut n.kind {
+                let mut path = wide(911, Paint::None);
+                path.set_clipping_path(true);
+                children.push(Arc::new(path));
+                *clip = true;
+            }
+        }),
     ];
+    let objects = [
+        ("an inline symbol", typed(vec![TextRun::inline(InlineArt::new("Dot"), style(yellow()))])),
+        ("letters", typed(vec![letter(yellow()), letter(yellow())])),
+        ("a path", plain(906, yellow())),
+    ];
+    let mut arts = vec![("a letter after a white one".to_string(), typed(vec![letter(cmyk(0.0, 0.0, 0.0, 0.0)), letter(yellow())]))];
+    for (what, object) in &objects {
+        for (how, change) in apart {
+            let (mut alone, mut group) = (object.clone(), Node::group(NodeId(908), vec![Arc::new(object.clone())]));
+            change(&mut alone);
+            change(&mut group);
+            arts.push((format!("{what}, {how}"), alone));
+            arts.push((format!("{what} in a group, {how}"), group));
+        }
+    }
+    let mut covers = vec![];
     for (what, art) in arts {
         let mut d = under_brush(|_| BrushKind::Scatter(Scatter { art: art.clone(), spacing: (100.0, 100.0), ..Default::default() }), Paint::None);
-        let dot = filled(906, Rect::new(0.0, 0.0, 60.0, 60.0), yellow());
-        d.symbols.push(Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(dot) });
+        d.symbols.push(Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(plain(907, yellow())) });
         // The object the brush was made from, off the part of the page that is drawn.
         let mut source = art.clone();
         source.transform(Affine::translate((1000.0, 0.0)), false);
@@ -234,16 +260,18 @@ fn type_in_overprinting_brush_art_leaves_the_inks_below_it() {
             shown.pixels.as_chunks::<4>().0.iter().map(|p| 255 - p[0]).collect()
         };
         let [yellow, magenta, red] = ["Yellow", "Magenta", "Red Ink"].map(ink);
-        // The pixels of each half that the yellow shows on, away from the edge between them, and the least of the ink
-        // below there.
+        let most = yellow.iter().copied().max().unwrap();
+        // The least of the ink below where the yellow shows on a half of the page, away from the edge between them.
         let least = |below: &[u8], columns: std::ops::Range<usize>| {
-            let most = yellow.iter().copied().max().unwrap();
             let on = (0..below.len()).filter(|i| columns.contains(&(i % 100)) && most > 100 && yellow[*i] == most);
             on.map(|i| below[i]).min()
         };
-        assert_eq!(least(&magenta, 0..48), Some(255), "{what}: over the magenta");
-        assert_eq!(least(&red, 52..100), Some(255), "{what}: over the spot color");
+        let least = [least(&magenta, 0..48), least(&red, 52..100)];
+        if least != [Some(255); 2] {
+            covers.push(format!("{what}: {least:?}"));
+        }
     }
+    assert_eq!(covers, Vec::<String>::new(), "the least magenta and Red Ink below");
 }
 
 /// The knockout setting has no effect on a path, whose paints overprint each other all the same.
