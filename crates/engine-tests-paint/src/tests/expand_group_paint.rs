@@ -1304,6 +1304,7 @@ fn expanding_a_repeat_around_an_envelope_of_instances_keeps_its_look() {
         let group = painted_group(100, vec![square(101, 20.0, 120.0), Arc::new(repeat())]);
         for (art, selected, converted) in [(repeat(), 110, vec![]), (group, 100, vec![NodeId(100)])] {
             let mut s = holding(vec![art], &[selected]);
+            assert!(differing(&render(&holding(vec![], &[])), &render(&s), 64) > 500, "{what}: the art shows");
             let reply = command_keeps_shapes(&mut s, "object.expand", json!({}), &converted, what);
             assert_eq!((envelope_objects(&s), live_objects(&s)), (0, (0, 0)), "{what}: expanded");
             assert!(reply["linkedSampledSymbols"].is_null(), "{what}: {reply}");
@@ -1315,6 +1316,42 @@ fn expanding_a_repeat_around_an_envelope_of_instances_keeps_its_look() {
         // A Repeat in a copy is left as it is, and what is in it is not reported.
         let linked = reply["linkedSampledSymbols"].as_array().map_or(0, Vec::len);
         assert_eq!(linked, if live.1 == 0 { 2 } else { 0 }, "{what}: {reply}");
+
+        // The stroke of a group in the copies reaches no object that changes, so it stays on the group.
+        let group = painted_group(100, vec![square(101, 20.0, 120.0), envelope.clone()]);
+        let repeat = Node::new(NodeId(110), NodeKind::Repeat(RepeatSpec::mirror(vec![Arc::new(group)], 90.0, 15.0)));
+        let mut s = holding(vec![repeat], &[110]);
+        command_keeps_shapes(&mut s, "object.repeat.expand", json!({}), &[], what);
+        assert_eq!(group_strokes(&s), 2, "{what}: both copies of the group keep their stroke");
+    }
+}
+
+/// The visible strokes that groups have of their own.
+fn group_strokes(s: &Session) -> usize {
+    let mut count = 0;
+    let stroked = |n: &Node| n.appearance.stroke().is_some_and(|st| st.visible && !st.paint.is_none());
+    s.doc().unwrap().doc.walk(|n| count += usize::from(matches!(n.kind, NodeKind::Group { .. }) && stroked(n)));
+    count
+}
+
+/// The copies of a Repeat in an envelope that does not expand with it stay instances, so the stroke of the group
+/// around them stays, also where an effect keeps it from becoming paths.
+#[test]
+fn expanding_a_repeat_in_an_envelope_leaves_the_stroke_of_the_group_around_it() {
+    let mut sampled = Node::clone(&dot(103, 70.0, 20.0));
+    sampled.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+    let repeat = Arc::new(Node::new(NodeId(104), NodeKind::Repeat(RepeatSpec::mirror(vec![Arc::new(sampled)], 90.0, 5.0))));
+    for (what, effects) in [("plain group", vec![]), ("offset group", vec![effect("path.offsetPath", json!({"offset": 4}))])] {
+        let mut group = painted_group(100, vec![square(101, 20.0, 120.0), repeat.clone()]);
+        group.appearance.effects.extend(effects);
+        let envelope = envelope_around(102, group);
+        for command in ["object.repeat.expand", "object.expand"] {
+            let mut s = holding(vec![envelope.clone()], &[104]);
+            let reply = command_keeps_shapes(&mut s, command, json!({}), &[], what);
+            assert_eq!((envelope_objects(&s), live_objects(&s)), (1, (2, 0)), "{what}: {command} places the copies");
+            assert_eq!(reply["linkedSampledSymbols"].as_array().map(Vec::len), Some(2), "{what}: {command}: {reply}");
+            assert_eq!(group_strokes(&s), 1, "{what}: {command} leaves the group's stroke");
+        }
     }
 }
 

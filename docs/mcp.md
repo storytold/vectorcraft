@@ -14734,7 +14734,8 @@ instance adds nothing to the region, and those in a group whose own fill or stro
 become paths. Sampled copies in an envelope stay linked too, as the envelope maps an instance from a square of a fixed
 size and not from its art. When Object Expand expands that envelope, the copies become art with it, and so do the nested
 Repeats in it that hold such copies. Both commands return the IDs of the copies that stay linked, including copies
-in opacity masks, in `linkedSampledSymbols` and include a `warning` when this happens. Object Expand reports the
+in opacity masks, in `linkedSampledSymbols` and include a `warning` when this happens. Repeat Expand does not list
+those in the nested Repeats that it leaves live. Object Expand reports the
 final IDs after applying effects that make copies. When Object Expand also expands a geometry effect of the Repeater
 itself or of a group around it, a sampled copy with a geometry effect on its own topmost fill or stroke, visible and
 with an opacity above 0, becomes the editable art it draws there. Such a copy stays linked when neither the

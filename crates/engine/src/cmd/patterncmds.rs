@@ -1723,36 +1723,47 @@ mod expansion_tests {
         let sampled = sampled_instance(&mut doc);
         let repeat = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::mirror(vec![Arc::new(sampled)], 90.0, 0.0)));
         let id = repeat.id;
-        for (enveloped, linked) in [(false, 0), (true, 2)] {
-            let mut doc = doc.clone();
-            let art = if enveloped {
-                let kind =
-                    vectorcraft_doc::live::EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
-                let envelope = NodeKind::Envelope {
-                    content: vec![Arc::new(repeat.clone())],
-                    kind: Box::new(kind),
-                    fidelity: 50.0,
-                    editing: false,
-                    options: Default::default(),
-                    frame: Default::default(),
-                };
-                Node::new(doc.alloc_id(), envelope)
-            } else {
-                repeat.clone()
-            };
-            doc.insert(doc.default_layer(), 0, art).unwrap();
-            let mut placed = HashSet::new();
-            let mut work = RepeatExpansion::new(&mut placed);
-            work.replace(&mut doc, id, false).unwrap();
+        let envelope = |content: &Node| {
+            let kind = vectorcraft_doc::live::EnvelopeKind::Warp { style: "arc".into(), bend: 50.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+            NodeKind::Envelope {
+                content: vec![Arc::new(content.clone())],
+                kind: Box::new(kind),
+                fidelity: 50.0,
+                editing: false,
+                options: Default::default(),
+                frame: Default::default(),
+            }
+        };
+        let instances = |doc: &Document, id: NodeId| {
             let mut instances = vec![];
             doc.node(id).unwrap().walk(&mut |n| {
                 if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
                     instances.push(n.id);
                 }
             });
+            instances
+        };
+        for (enveloped, linked) in [(false, 0), (true, 2)] {
+            let mut doc = doc.clone();
+            let art = if enveloped { Node::new(doc.alloc_id(), envelope(&repeat)) } else { repeat.clone() };
+            doc.insert(doc.default_layer(), 0, art).unwrap();
+            let mut placed = HashSet::new();
+            let mut work = RepeatExpansion::new(&mut placed);
+            work.replace(&mut doc, id, false).unwrap();
+            let instances = instances(&doc, id);
             assert_eq!(instances.len(), linked, "in an envelope: {enveloped}");
             assert_eq!(work.into_linked(), instances, "in an envelope: {enveloped}");
         }
+
+        // Expand on a Repeat in the envelope lays out the Repeat in it too: the envelope does not expand.
+        let outer = Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::mirror(vec![Arc::new(repeat)], 90.0, 0.0)));
+        let art = Node::new(doc.alloc_id(), envelope(&outer));
+        doc.insert(doc.default_layer(), 0, art).unwrap();
+        let (mut kept, mut left) = (HashSet::new(), HashSet::new());
+        let linked = expand_repeats(&mut doc, &[outer.id], &mut HashSet::new(), Some(&mut kept), &mut left).unwrap();
+        assert_eq!((kept, left), (HashSet::new(), HashSet::new()), "no Repeat stays");
+        assert!(!vectorcraft_flatten::repeats::holds_repeat(doc.node(outer.id).unwrap()));
+        assert_eq!((linked.len(), linked), (4, instances(&doc, outer.id)));
     }
 
     /// The envelope around a nested Repeat becomes its art. Type in it that is a clipping path, which
