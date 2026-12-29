@@ -1,8 +1,9 @@
 //! The Free Transform widget (#598): while the Free Transform tool is active, a small floating box
 //! at the canvas's top left with Constrain (as holding Shift: proportional scaling, moves and
-//! rotations by 45°, and Free Distort corners kept on their diagonal) over the tool's three modes,
+//! rotations in steps, and Free Distort corners kept on their diagonal) over the tool's three modes,
 //! Free Transform, Perspective Distort and Free Distort. It sets the tool's options through `tool.setOption` (`constrain`, `mode`), as agents
 //! do; the modifier keys keep working while dragging. The Contextual Task Bar shows the same buttons under the selection.
+//! Constrained rotation uses the step set by `rotationShiftStep`.
 
 use craft::behavior::IconId;
 use craft::ui::bars::{Bar, BarKind};

@@ -22,8 +22,8 @@ use serde_json::Value;
 use serde_json::json;
 
 #[cfg(not(target_arch = "wasm32"))]
-use super::super::{ParamsPlace, check_switches, find_command, switch_or, text_param};
-use super::super::{Result, Session, bad};
+use super::super::{ParamsPlace, check_switches, find_command, switch_or};
+use super::super::{Result, Session, bad, text_param};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::EngineError;
 #[cfg(not(target_arch = "wasm32"))]
@@ -836,7 +836,8 @@ pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
     let redirected = |key: &str| folder && p.get(key).and_then(Value::as_bool).unwrap_or(true);
     let (save, export) = (redirected("overrideSave"), redirected("overrideExport"));
     let steps = p.get("commands").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-    if p.get("destination").and_then(Value::as_str) == Some("saveAndClose") && !saves_move_to_each_file(steps, steps.len(), save) {
+    let closes = matches!(text_param(p, "destination", "action.batch"), Ok(Some("saveAndClose")));
+    if closes && !saves_move_to_each_file(steps, steps.len(), save) {
         return true;
     }
     // The format of the open document's own file, which a Save step without a `path` writes.
@@ -873,11 +874,11 @@ pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
 
 /// Whether the Package step with `params` at the index `at` of `steps` writes the same folder on disk for each data set:
 /// its name is fixed, or no save before it gives the document another file name (`save`: Override Save applies). After a
-/// save that comes later, the document still has the last data set's file name when the next one is packaged.
+/// save that comes later, the document still has the last data set's file name when the next one is packaged. A step
+/// whose `folder` or `name` the command refuses writes nothing.
 fn package_overwrites_one_file(params: &Value, steps: &[Value], at: usize, save: bool) -> bool {
-    params.get("folder").and_then(Value::as_str).is_some()
-        && super::super::package::check_name(params).is_ok()
-        && (params.get("name").and_then(Value::as_str).is_some() || !saves_move_to_each_file(steps, at, save))
+    let (Ok(Some(_)), Ok(name)) = (text_param(params, "folder", PACKAGE), text_param(params, "name", PACKAGE)) else { return false };
+    super::super::package::check_name(params).is_ok() && (name.is_some() || !saves_move_to_each_file(steps, at, save))
 }
 
 /// Is `id` an export that writes a file at its `path`, which Override Export points into the
