@@ -89,11 +89,6 @@ impl PluginOverlays {
         }
     }
 
-    /// Whether these are the overlays of a frame that drew `doc`.
-    pub(crate) fn are_of(&self, doc: &Arc<Document>) -> bool {
-        Arc::ptr_eq(&self.doc, doc)
-    }
-
     /// Whether these are the overlays of the frame that drew `doc` with `opts`, with the plug-ins
     /// installed `now`, and nothing they waited for can have come into the cache.
     fn stands(&self, doc: &Arc<Document>, opts: &RenderOptions, trim: bool, now: Plugins) -> bool {

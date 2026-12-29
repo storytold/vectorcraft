@@ -783,11 +783,8 @@ impl crate::CanvasCache {
         self.still.take_if(|(key, _)| closed(key));
         // A frame asked for again has no key that names its document.
         if self.key.as_ref().is_none_or(closed) {
-            (self.key, self.shown, self.texture) = (None, None, None);
+            (self.key, self.shown, self.texture, self.plugin_overlays) = (None, None, None, None);
         }
-        // They hold the document of the frame they were collected for. The next frame drawn collects them again.
-        let shown = self.shown.as_ref().map(|(doc, _)| doc);
-        self.plugin_overlays.take_if(|overlays| shown.is_none_or(|doc| !overlays.are_of(doc)));
     }
 }
 
