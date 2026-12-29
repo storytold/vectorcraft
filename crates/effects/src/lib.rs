@@ -111,8 +111,8 @@ pub use clip::{
     unread_warp_pieces, warp_pieces_translucent, warp_pieces_translucent_under, without_clipped_raster,
 };
 pub use distort::{
-    TransformGrowth, forget_reference_maps, has_reference_maps, keep_reference_maps, pick_reference, same_reference_maps, transform_growth,
-    transform_move, valid_placement_map,
+    TransformGrowth, edit_settled, forget_reference_maps, has_reference_maps, keep_reference_maps, pick_reference, same_reference_maps,
+    transform_growth, transform_move, valid_placement_map,
 };
 pub use drawn::{BrushArt, MAX_LOOKED_AT, art_draws};
 pub use group::{
@@ -139,7 +139,7 @@ pub use offset::offset_filled;
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
 pub use passes::{beside_pixels, draws_art_again, inner_glow_over_soft_paint, last_pass, paints_silhouette};
 pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace, drawn_length_range};
-pub use placed::{TileSlices, draw_mask_art, draw_rendered_mask_art, effect_reach, place_from_file, plain_transforms};
+pub use placed::{TileSlices, draw_mask_art, draw_rendered_mask_art, effect_reach, has_random, place_from_file, plain_transforms, settle_random};
 pub use placed_image::PlacedImage;
 pub use placement::pinned_gradient_item;
 pub use raster::{

@@ -364,9 +364,10 @@ struct Shown {
 /// ([`node_paints`]) and in those dynamic symbol instances keep ([`override_paints`]), the address
 /// of the art of each symbol that an instance, an inline graphic of type or a 3D effect
 /// ([`mapped_symbols`]) shows with its 9-slice guides and natural size, and the address of the read
-/// of each placed file that [`vectorcraft_doc::PlacedDocument::art_in`] shows (none before the file is read), the
-/// mounted reads of its nested files, whether one of its files could not be read
-/// ([`crate::placed_document::holds_unreadable`]), its brush scope, and whether that art is the crossed box
+/// of each placed file that [`vectorcraft_doc::PlacedDocument::art_in`] shows (none before the file is read), what
+/// the names of its resources start with, the mounted reads of its nested files, whether one of its
+/// files could not be read ([`crate::placed_document::holds_unreadable`]), its brush scope, and
+/// whether that art is the crossed box
 /// ([`vectorcraft_doc::placed_document::Crossed`]), and the address of the document's pixels for each image whose
 /// own fills or strokes follow them ([`crate::effects::follows_image_pixels`]). The work list starts
 /// with the nodes in `art` and grows with the opacity-mask, pattern and symbol art they show. Each
@@ -458,6 +459,7 @@ fn hash_placed_files(symbols: &SymbolBoxes, files: &[&vectorcraft_doc::PlacedDoc
         // Any file that its art holds, however deep, shows once it can be read.
         crate::placed_document::holds_unreadable(p).hash(h);
         shown.reads.extend(read.as_ref().map(Arc::downgrade));
+        read.as_ref().map(|r| effective.placed_prefix_of(&p.key, r)).hash(h);
         for (key, read) in effective.nested_resource_reads(&p.key) {
             key.hash(h);
             read.as_ref().map(|r| Arc::as_ptr(r) as usize).hash(h);
@@ -1210,6 +1212,39 @@ mod tests {
         vectorcraft_brush::scope_placed_brushes(&mut scoped);
         let n = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(placement)));
         assert_ne!(resources_key(&doc.symbol_boxes(), 0, 0, &n).0, resources_key(&scoped.symbol_boxes(), 0, 0, &n).0);
+    }
+
+    /// Kept art names a placed file's resources, so it is made again when the document gets or loses
+    /// a symbol of its own under those names, which gives the file's a number.
+    #[test]
+    fn a_symbol_of_the_document_under_a_placed_files_names_changes_the_live_cache_key() {
+        use vectorcraft_doc::placed_document::{PageBox, prime};
+        use vectorcraft_doc::{ImageBlob, LinkInfo, NodeId, PlacedDocument};
+        let frame = Rect::new(0.0, 0.0, 20.0, 20.0);
+        let placement = PlacedDocument {
+            link: LinkInfo::new("own-names.vectorcraft"),
+            key: "live-cache-own-names".into(),
+            bounding: false,
+            page_box: PageBox::Crop,
+            width: frame.width(),
+            height: frame.height(),
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let mut file = Document::new(20.0, 20.0);
+        file.symbols.push(Symbol { name: "Star".into(), art: Arc::new(Node::group(NodeId(1), vec![])), dynamic: false });
+        let art = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Star".into(), xf: Affine::IDENTITY });
+        let mut doc = Document::new(20.0, 20.0);
+        let blob = ImageBlob::new("application/json", b"live-cache-own-names".to_vec());
+        prime(&placement, blob.bytes.clone(), (file, art, frame));
+        doc.images.insert(placement.key.clone(), blob);
+        let mut taken = doc.clone();
+        let own = Symbol { name: "placed:live-cache-own-names/Star".into(), art: Arc::new(Node::group(NodeId(4), vec![])), dynamic: false };
+        taken.symbols.push(own);
+        let n = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(placement)));
+        let key = |doc: &Document| resources_key(&doc.symbol_boxes(), 0, 0, &n).0;
+        assert_eq!(key(&doc), key(&doc.clone()));
+        assert_ne!(key(&doc), key(&taken));
     }
 
     /// A mesh is drawn whole above art whose paint has a transform of its own, which the drawing context
