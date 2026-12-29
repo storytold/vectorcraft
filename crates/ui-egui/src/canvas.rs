@@ -288,11 +288,10 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     // A view the app asks for this pass (a fit, a zoom command) keeps its exact center.
     let requested = !queued.is_empty();
     let mut cv = view.canvas(scaling, area);
+    // The canvas draws the view inside its rulers.
+    let inside = if app.ui.view.rulers && !presenting { rulers::inside(ui, area) } else { area };
     if fit_first {
-        // The canvas draws the view inside its rulers.
-        cv.rect = if app.ui.view.rulers && !presenting { rulers::inside(ui, area) } else { area };
-        ViewCommands::FitArtboard.apply(&mut cv, &target, None, ppp, &scheme);
-        cv.rect = area;
+        fit_inside(&mut cv, inside, |cv| ViewCommands::FitArtboard.apply(cv, &target, None, ppp, &scheme));
     }
     let given = cv;
     // A zoom percentage (Actual Size) counts from the density of the display that shows this
@@ -300,7 +299,7 @@ fn show_document_body(app: &mut VectorcraftApp, ui: &mut Ui, win: Win, kind: Bod
     let mut moved = moved;
     let layers = move || bounds;
     let (handled_fit_all, ease) = apply_queued_fit_on_screen(&mut queued, &mut cv, &target, &layers, ppp, &scheme, |cv| {
-        crate::app::view::fit_all_in_window(app, win, cv, ppp, &scheme)
+        fit_inside(cv, inside, |cv| crate::app::view::fit_all_in_window(app, win, cv, ppp, &scheme))
     });
     if ease {
         moved = Some(ViewMove::Ease(given));
@@ -871,6 +870,15 @@ pub(crate) fn view_target(app: &mut VectorcraftApp, win: Win, scheme: &ZoomSchem
 /// They start wherever the topmost and leftmost of those are, which may be above or left of the first artboard.
 pub(crate) fn document_bounds(all: Option<Rect>) -> Rect {
     all.map_or(Rect::new(0.0, 0.0, 1.0, 1.0), |r| Rect::from_origin_size(r.origin(), (r.width().max(1.0), r.height().max(1.0))))
+}
+
+/// Runs `fit` on `cv` in `inside`, the part of the canvas inside its rulers, and gives `cv` its own
+/// rectangle back. Returns what `fit` returns.
+fn fit_inside(cv: &mut CanvasView, inside: egui::Rect, fit: impl FnOnce(&mut CanvasView) -> bool) -> bool {
+    let area = std::mem::replace(&mut cv.rect, inside);
+    let fitted = fit(cv);
+    cv.rect = area;
+    fitted
 }
 
 /// Applies queued `FitOnScreen` requests in exact queue order (running any earlier queued
