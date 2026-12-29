@@ -142,10 +142,10 @@ console.log(result.added);
 `fontBytes` is a Uint8Array. The method returns an object with an `added`
 field containing the number of new faces. It throws an Error for an invalid
 file, a duplicate, or a file over the byte limit.
-Each font file is limited to 64 MiB, and fonts added through the picker and this
-method share a 256 MiB session budget. The catalog holds up to 1,000 added face
-records. A collection with new faces uses one record for each readable face in
-the file.
+Each font file is limited to 64 MiB. Fonts added through the picker, fonts added
+with `vectorcraft.addFont`, and kept fonts loaded at startup share a 256 MiB
+session budget. The catalog holds up to 1,000 added face records. A collection
+with new faces uses one record for each readable face in the file.
 If any selected file exceeds 64 MiB, the web app's picker rejects the selection
 before reading. It can read files up to that size even when the session is full,
 so you can pick a font already in use to keep it in the browser. After reading,

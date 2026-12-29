@@ -10,7 +10,9 @@ use std::borrow::Cow;
 
 use craft::behavior::{DisplayOrder, ItemSource, Selection, SelectionChange};
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, CollectionEvent, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, clicked};
+use craft::ui::contract::{
+    Bind, CollectionEvent, Politeness, Props as _, SelectMode, Show as _, ShowCollection as _, ShowContainer as _, announce, clicked,
+};
 use craft::ui::dialog::{Dialog, DialogId, DialogResult, DialogStack, FieldRefusal, StackDialog, dialog_id};
 use craft::ui::display::{Shade, Text};
 use craft::ui::layout_components::{Row, Stack};
@@ -219,7 +221,7 @@ fn current(app: &VectorcraftApp) -> Option<Result<Vec<KeptFont>, String>> {
 
 /// Once per frame while the dialog is open: does what a button asked for, and gives the dialog the
 /// latest list.
-pub(crate) fn pump(app: &mut VectorcraftApp) {
+pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
     let Some(dialogs) = app.dialogs() else { return };
     let Some(action) = dialogs.with(|host| host.get_mut::<AddedFonts>().map(|dialog| dialog.action.take())) else { return };
     match action {
@@ -233,6 +235,13 @@ pub(crate) fn pump(app: &mut VectorcraftApp) {
             && dialog.fonts != fonts
         {
             dialog.take_list(fonts);
+            let message = match &dialog.fonts {
+                None => return,
+                Some(Err(e)) => crate::i18n::msg(e),
+                Some(Ok(fonts)) if fonts.is_empty() => tl!("No fonts are kept in this browser.").into(),
+                Some(Ok(fonts)) => crate::i18n::fmt(tl!("Font files kept in this browser: {count}"), &[("count", &fonts.len().to_string())]),
+            };
+            announce(ctx, message, Politeness::Polite);
         }
     });
 }

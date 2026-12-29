@@ -125,6 +125,36 @@ fn the_list_takes_only_the_id_of_a_listed_font() {
 }
 
 #[test]
+fn the_dialog_announces_changed_lists_and_failures_once() {
+    let (mut panel, store) = opened(&["a.ttf"]);
+    panel.take_said();
+
+    store.fonts.borrow_mut().push(font("b.ttf"));
+    kept_fonts::refresh(&mut panel.app());
+    settle(&mut panel);
+    let said = panel.take_said();
+    assert!(matches!(said.as_slice(), [message] if message.contains("browser: 2")), "{said:?}");
+
+    kept_fonts::refresh(&mut panel.app());
+    settle(&mut panel);
+    assert!(panel.take_said().is_empty());
+
+    store.fonts.borrow_mut().clear();
+    kept_fonts::refresh(&mut panel.app());
+    settle(&mut panel);
+    assert_eq!(panel.take_said(), ["No fonts are kept in this browser."]);
+
+    store.refuses.set(true);
+    kept_fonts::refresh(&mut panel.app());
+    settle(&mut panel);
+    assert_eq!(panel.take_said(), ["no storage"]);
+
+    kept_fonts::refresh(&mut panel.app());
+    settle(&mut panel);
+    assert!(panel.take_said().is_empty());
+}
+
+#[test]
 fn the_command_removes_fonts_without_the_dialog() {
     let ids = ["a", "b", "c"].map(|digit| digit.repeat(64));
     let store = Rc::new(Listed { fonts: RefCell::new(ids.iter().map(|id| font(id)).collect()), ..Default::default() });

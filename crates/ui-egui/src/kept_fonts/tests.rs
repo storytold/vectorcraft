@@ -9,6 +9,8 @@ use super::*;
 use crate::Services;
 use crate::testing::{in_own_process, ui_context};
 
+type ListReply = (Answer<Vec<KeptFont>>, Vec<KeptFont>);
+
 #[test]
 fn a_kept_font_description_needs_a_supported_extension_and_size() {
     let limit = session_fonts::picker_read_limit(true);
@@ -33,6 +35,8 @@ struct Shelf {
     read_error: Cell<Option<&'static str>>,
     reads: Cell<usize>,
     writes: Cell<usize>,
+    /// When set, list replies wait here with a snapshot from the time of each request.
+    held_lists: RefCell<Option<VecDeque<ListReply>>>,
     /// When set, successful write answers wait here in request order.
     held_writes: RefCell<Option<VecDeque<Answer<()>>>>,
 }
@@ -57,7 +61,12 @@ impl Shelf {
 
 impl KeptFontStore for Shelf {
     fn list(&self, done: Answer<Vec<KeptFont>>) {
-        done(Ok(self.records.borrow().iter().map(|(font, _)| font.clone()).collect()));
+        let fonts = self.records.borrow().iter().map(|(font, _)| font.clone()).collect();
+        if let Some(held) = self.held_lists.borrow_mut().as_mut() {
+            held.push_back((done, fonts));
+        } else {
+            done(Ok(fonts));
+        }
     }
 
     fn read(&self, font: &KeptFont, done: Answer<Option<Vec<u8>>>) {
@@ -193,8 +202,47 @@ fn kept_fonts_load_in_the_order_they_were_kept() {
     assert_eq!(versions, ["Version 2.000", "Version 1.000"]);
 }
 
+#[test]
+fn a_late_startup_list_loads_its_fonts_without_replacing_the_displayed_list() {
+    use craft::ui::dialog::StackDialog as _;
+
+    use crate::dialogs::added_fonts::{AddedFonts, COMMAND};
+
+    if !in_own_process("kept_fonts::tests::a_late_startup_list_loads_its_fonts_without_replacing_the_displayed_list") {
+        return;
+    }
+    let shelf = Rc::new(Shelf { held_lists: RefCell::new(Some(VecDeque::new())), ..Default::default() });
+    let family = "Kept Startup Sans";
+    let (startup, bytes) = file(family);
+    shelf.put(startup.clone(), bytes);
+    let (mut app, ctx) = visit(&shelf);
+    pump(&mut app, &ctx);
+
+    let (later, bytes) = file("Kept Later Sans");
+    shelf.put(later.clone(), bytes);
+    app.run(COMMAND, json!({})).unwrap();
+    let mut replies = shelf.held_lists.borrow_mut().take().unwrap();
+    assert_eq!(replies.len(), 2, "the startup and refresh lists are both pending");
+    let (done, fonts) = replies.pop_back().unwrap();
+    done(Ok(fonts));
+    frames(&mut app, &ctx);
+    assert!(!has(family), "the startup font waits for the startup reply");
+
+    let dialogs = app.dialogs().unwrap();
+    let shown = || dialogs.with(|host| host.get::<AddedFonts>().unwrap().json_fields().unwrap()["fonts"].clone());
+    let row = |font: &KeptFont| json!({"id": font.digest, "name": font.name, "size": font.size});
+    let newer_list = json!([row(&later), row(&startup)]);
+    assert_eq!(shown(), newer_list);
+
+    let (done, fonts) = replies.pop_front().unwrap();
+    done(Ok(fonts));
+    frames(&mut app, &ctx);
+    assert!(has(family));
+    assert_eq!(shown(), newer_list);
+}
+
 /// Type in a kept font that is not read yet shows in the fallback font, and the status line says that
-/// a font is missing. Both follow the font.
+/// fonts are missing. The layout and the notice update as fonts load.
 #[test]
 fn type_waiting_for_a_kept_font_is_laid_out_in_it() {
     if !in_own_process("kept_fonts::tests::type_waiting_for_a_kept_font_is_laid_out_in_it") {
@@ -202,20 +250,29 @@ fn type_waiting_for_a_kept_font_is_laid_out_in_it() {
     }
     let shelf = Rc::new(Shelf::default());
     let family = "Kept Waiting Sans";
-    let (font, bytes) = file(family);
-    shelf.put(font, bytes);
+    let other = "Kept Waiting Serif";
+    for family in [family, other] {
+        let (font, bytes) = file(family);
+        shelf.put(font, bytes);
+    }
     let (mut app, ctx) = visit(&shelf);
     app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
     let id = app.run("text.create", json!({"x": 10, "y": 40, "text": "Waiting for it", "font": family})).unwrap()["id"].as_u64().unwrap();
     let width =
         |app: &VectorcraftApp| app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().geometric_bounds().unwrap().width();
     let before = width(&app);
+    app.run("text.create", json!({"x": 10, "y": 80, "text": "Waiting too", "font": other})).unwrap();
     crate::dialogs::missing_fonts::after_open_on_web(&mut app);
-    let notice = app.ui.status.clone();
-    assert!(!notice.is_empty(), "the status line says that a font is missing");
+    assert!(app.ui.status.starts_with("2 fonts "), "{}", app.ui.status);
+
+    pump(&mut app, &ctx);
+    crate::dialogs::host::pump(&mut app, &ctx);
+    assert!(has(family));
+    assert!(!has(other));
+    assert!(app.ui.status.starts_with("1 font "), "{}", app.ui.status);
 
     frames(&mut app, &ctx);
-    assert!(has(family));
+    assert!(has(other));
     assert!(width(&app) > before, "{} and {before}", width(&app));
     assert_eq!(app.ui.status, "", "the line about the missing font goes away");
 }
@@ -349,6 +406,29 @@ fn a_kept_font_already_added_is_skipped_even_when_the_session_is_full() {
     assert_eq!(listed(&app), ["Kept Already Added Sans.ttf"]);
     assert_eq!(shelf.reads.get(), 0);
     assert_eq!(app.ui.status, "Ready");
+}
+
+#[test]
+fn a_kept_font_over_the_remaining_budget_stays_in_the_store() {
+    if !in_own_process("kept_fonts::tests::a_kept_font_over_the_remaining_budget_stays_in_the_store") {
+        return;
+    }
+    let family = "Kept Over Budget Sans";
+    let shelf = Rc::new(Shelf::default());
+    let (font, bytes) = file(family);
+    assert!(session_fonts::check(&font.name, font.size).is_ok());
+    let name = font.name.clone();
+    shelf.put(font, bytes);
+    session_fonts::fill_budget_for_test();
+
+    let (mut app, ctx) = visit(&shelf);
+    frames(&mut app, &ctx);
+    assert_eq!(shelf.reads.get(), 0);
+    assert!(!has(family));
+    assert_eq!(shelf.names(), [name.as_str()]);
+    assert_eq!(listed(&app), [name.as_str()]);
+    assert!(app.ui.status.contains(&name), "{}", app.ui.status);
+    assert!(app.ui.status.contains("session font byte limit"), "{}", app.ui.status);
 }
 
 /// The page's `vectorcraft.addFont` goes through [`session_fonts::add`], which keeps nothing.
