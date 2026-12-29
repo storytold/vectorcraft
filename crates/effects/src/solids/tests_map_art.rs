@@ -4,8 +4,7 @@ use vectorcraft_doc::color::{Gradient, GradientKind, GradientPaint, GradientStop
 use vectorcraft_doc::{StrokeLayer, Symbol};
 
 use super::super::super::{
-    CLASSIC_EXTRUDE, CLASSIC_ROTATE, MapSurface, map_surfaces_at, map_surfaces_at_checked, profile, solid_art_in, validate_three_d_at_in,
-    validate_three_d_in,
+    CLASSIC_EXTRUDE, CLASSIC_ROTATE, MapSurface, map_surfaces_at, map_surfaces_at_checked, solid_art_in, validate_three_d_at_in, validate_three_d_in,
 };
 use super::*;
 use crate::CLASSIC_REVOLVE;
@@ -726,16 +725,10 @@ fn an_object_draws_mapped_symbols_only_where_its_effect_draws_them() {
 #[test]
 fn an_object_draws_no_mapped_symbol_in_a_hole_of_a_flat_face() {
     let d = document();
-    let subpath = |r: Rect| shapes::rectangle(r).subpaths[0].clone();
-    let holed = PathData { subpaths: vec![subpath(Rect::new(0.0, 0.0, 100.0, 100.0)), subpath(Rect::new(30.0, 30.0, 70.0, 70.0))] };
-    let object = |id: &str, params: Value, holed: Option<&PathData>| {
-        let mut n = object(id, params);
-        if let NodeKind::Path { path, rule, .. } = &mut n.kind {
-            *path = holed.cloned().unwrap_or_else(|| path.clone());
-            *rule = FillRule::EvenOdd;
-        }
-        n
-    };
+    let same_way = "M0 0L100 0L100 100L0 100Z M30 30L70 30L70 70L30 70Z";
+    let against = "M0 0L100 0L100 100L0 100Z M30 30L30 70L70 70L70 30Z";
+    let holed = [(same_way, FillRule::EvenOdd), (against, FillRule::EvenOdd), (against, FillRule::NonZero)]
+        .map(|(d, rule)| (PathData::from_bezpath(&BezPath::from_svg(d).unwrap()), rule));
     // The symbol is 10 pt wide and goes to the center of the object moved by `x`.
     for (x, in_ring) in [(0.0, false), (14.0, false), (18.0, true), (35.0, true)] {
         let cases = [
@@ -746,24 +739,85 @@ fn an_object_draws_no_mapped_symbol_in_a_hole_of_a_flat_face() {
             (crate::ROTATE, json!({"graphics": [{"symbol": "Mark", "x": x}]})),
         ];
         for (id, params) in cases {
-            let drawn = [None, Some(&holed)].map(|path| crate::draws_mapped_symbols(&d, &object(id, params.clone(), path)));
-            assert_eq!(drawn, [true, in_ring], "{id} {params}");
+            let mut n = object(id, params);
+            assert!(crate::draws_mapped_symbols(&d, &n), "{id} without a hole, moved by {x}");
+            for (path, rule) in &holed {
+                set_outline(&mut n, path, *rule);
+                assert_eq!(crate::draws_mapped_symbols(&d, &n), in_ring, "{id}, {rule:?}, {path:?}, moved by {x}");
+            }
         }
     }
 }
 
+/// Gives path object `n` the outline `outline`, filled by `fill`.
+fn set_outline(n: &mut Node, outline: &PathData, fill: FillRule) {
+    let NodeKind::Path { path, rule, .. } = &mut n.kind else { panic!("a path fixture") };
+    *path = outline.clone();
+    *rule = fill;
+}
+
+/// Without the outline of one stroke, a graphic in a hole of the known area counts as drawn. So does one on
+/// a stroke of Rotate that reaches past the frame. One past all of these does not.
 #[test]
 fn an_empty_stroke_outline_keeps_mapped_symbols_within_the_frame() {
     let d = document();
-    let mut stroke = StrokeLayer::new(Paint::solid(GREEN), 10.0);
-    // The entire perimeter of the square lies inside one dash gap.
-    stroke.dash = Some(vectorcraft_doc::Dash { pattern: vec![10.0, 1024.0], offset: 512.0, align_corners: false });
-    for (x, drawn) in [(0.0, true), (1000.0, false)] {
-        let mut n = object(crate::EXTRUDE, json!({"graphics": [{"symbol": "Mark", "x": x}]}));
-        let (path, rule) = profile(&n).unwrap();
-        assert!(crate::stroke::outline_region(&path, rule, &stroke).subpaths.is_empty());
-        n.appearance.items.push(AppearanceItem::Stroke(stroke.clone()));
-        assert_eq!(crate::draws_mapped_symbols(&d, &n), drawn, "moved by {x}");
+    let mut unknown = StrokeLayer::new(Paint::solid(GREEN), 10.0);
+    // Each contour lies inside one dash gap.
+    unknown.dash = Some(vectorcraft_doc::Dash { pattern: vec![10.0, 4096.0], offset: 512.0, align_corners: false });
+    let wide = StrokeLayer::new(Paint::solid(GREEN), 40.0);
+    let holed = PathData::from_bezpath(&BezPath::from_svg("M0 0L100 0L100 100L0 100Z M30 30L70 30L70 70L30 70Z").unwrap());
+    let cases = [
+        (crate::EXTRUDE, None, 0.0, true),
+        (crate::EXTRUDE, None, 1000.0, false),
+        (crate::ROTATE, None, 0.0, true),
+        (crate::ROTATE, None, 60.0, false),
+        (crate::ROTATE, Some(&wide), 60.0, true),
+        (crate::ROTATE, Some(&wide), 1000.0, false),
+    ];
+    for (id, known, x, drawn) in cases {
+        let mut n = object(id, json!({"graphics": [{"symbol": "Mark", "x": x}]}));
+        set_outline(&mut n, &holed, FillRule::EvenOdd);
+        assert_eq!(crate::stroke::outline_region(&holed, FillRule::EvenOdd, &unknown).subpaths.len(), 0);
+        n.appearance.items.extend(known.into_iter().chain([&unknown]).cloned().map(AppearanceItem::Stroke));
+        assert_eq!(crate::draws_mapped_symbols(&d, &n), drawn, "{id}, with a known stroke: {}, moved by {x}", known.is_some());
+    }
+}
+
+/// A group of two squares, one above the other, one of them at 0% opacity: the symbol on that one does not
+/// show. A graphic of Revolve goes on the upper square, the first of two of one height.
+#[test]
+fn a_member_at_zero_opacity_shows_no_mapped_symbol() {
+    let d = document();
+    let gray = Color::rgb(0.5, 0.5, 0.5);
+    let group = |id: &str, params: Value, clear: Option<usize>| {
+        let mut members = [(1, 0.0), (2, 200.0)].map(|(id, y)| square(id, Rect::new(0.0, y, 100.0, y + 100.0), gray));
+        if let Some(n) = clear.and_then(|k| members.get_mut(k)) {
+            n.opacity = 0.0;
+        }
+        let mut g = Node::group(NodeId(9), members.map(Arc::new).to_vec());
+        g.appearance.effects.clone_from(&object(id, params).appearance.effects);
+        g
+    };
+    let shown = |id: &str, params: &Value| [None, Some(0), Some(1)].map(|clear| crate::draws_mapped_symbols(&d, &group(id, params.clone(), clear)));
+    // The symbol goes to the center of the upper square, then of the lower one.
+    for (y, drawn) in [(-100.0, [true, false, true]), (100.0, [true, true, false])] {
+        let params = json!({"volume": 0, "graphics": [{"symbol": "Mark", "y": y}]});
+        for id in [crate::EXTRUDE, crate::INFLATE, crate::ROTATE] {
+            assert_eq!(shown(id, &params), drawn, "{id}, moved by {y}");
+        }
+    }
+    assert_eq!(shown(crate::REVOLVE, &json!({"graphics": [{"symbol": "Mark"}]})), [true, false, true]);
+    for (id, mut params) in [(CLASSIC_EXTRUDE, json!({})), (CLASSIC_REVOLVE, json!({"mapRuns": true}))] {
+        // The surfaces of the upper square come first, as many as those of the lower one.
+        let listed = surfaces(&group(id, params.clone(), None));
+        let half = listed.len() / 2;
+        let seen = |from: usize| 1 + from + listed[from..].iter().position(|s| s.visible).unwrap();
+        let (upper, lower) = (seen(0), seen(half));
+        assert!(upper <= half, "{id}: {listed:?}");
+        for (surface, drawn) in [(upper, [true, false, true]), (lower, [true, true, false])] {
+            params["mapArt"] = json!([{"surface": surface, "symbol": "Mark"}]);
+            assert_eq!(shown(id, &params), drawn, "{id}, surface {surface}");
+        }
     }
 }
 

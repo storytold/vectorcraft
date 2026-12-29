@@ -10,8 +10,8 @@
 //! names one of the types that such an evaluation holds ([`FOR_INSTANCE`]), it reports each call that takes
 //! the paint from the clipping path, unless the function also names `mark_clip_paint`. A function that
 //! gives each part to a `visit` of its caller leaves the mark to the caller. The rule does not check that
-//! every part is marked, or which parts such a `visit` gets. In another file it does not find a function that names none of the types and is
-//! called while such an evaluation runs.
+//! every part is marked, or which parts such a `visit` gets. In another file it does not find a function
+//! that names none of the types and is called while such an evaluation runs.
 
 use super::flow::{Callable, arguments, callables};
 use super::loops::shipped;

@@ -3428,15 +3428,14 @@ fn paints_shapes(doc: &Document, n: &Node, (item, index): (Option<usize>, usize)
     };
     let p = crate::merged_params(&fx.id, &fx.params);
     let gradient_masks = gradient_masks_art(&fx.id, &p);
-    let paints = |i: &AppearanceItem| shows_mapped_art(i, gradient_masks);
+    let surface_shows = |s: &Profile| crate::revolve::surface_item(&s.items).is_some_and(|i| shows_mapped_art(i, s.opacity, gradient_masks));
     match fx.id.as_str() {
         crate::REVOLVE => union_bounds(&shapes)
             .and_then(|b| crate::revolve::graphics_member(&shapes, b, crate::revolve::options_of(&fx.id, &p)))
             .and_then(|k| shapes.get(k))
-            .and_then(|s| crate::revolve::surface_item(&s.items))
-            .is_some_and(paints),
-        crate::CLASSIC_REVOLVE => shapes.iter().filter_map(|s| crate::revolve::surface_item(&s.items)).any(paints),
-        _ => drawn_items(&fx.id, &shapes).any(paints),
+            .is_some_and(surface_shows),
+        crate::CLASSIC_REVOLVE => shapes.iter().any(surface_shows),
+        _ => shapes.iter().any(|s| drawn_items(&fx.id, std::slice::from_ref(s)).any(|i| shows_mapped_art(i, s.opacity, gradient_masks))),
     }
 }
 
@@ -3453,10 +3452,11 @@ fn gradient_masks_art(id: &str, p: &Value) -> bool {
     }
 }
 
-/// Does fill or stroke `i` let the art mapped on what it paints show? A clear one does not, nor a clear
-/// gradient that masks the art ([`gradient_masks_art`]). Pattern tiles paint independently of the art.
-fn shows_mapped_art(i: &AppearanceItem, gradient_masks: bool) -> bool {
-    crate::paints(i) && i.opacity() > 0.0 && (!gradient_masks || vectorcraft_doc::coverage::draws_color(i.paint()))
+/// Does fill or stroke `i` of a shape with opacity `member` ([`Profile::opacity`]) let the art mapped on
+/// what it paints show? A clear one does not, nor one of a clear shape, nor a clear gradient that masks the
+/// art ([`gradient_masks_art`]). Pattern tiles paint independently of the art.
+fn shows_mapped_art(i: &AppearanceItem, member: f32, gradient_masks: bool) -> bool {
+    crate::paints(i) && i.opacity() > 0.0 && member > 0.0 && (!gradient_masks || vectorcraft_doc::coverage::draws_color(i.paint()))
 }
 
 /// The symbols of the graphics that 3D effect `fx`, at `index` of the effects of `n` or its `item`,
@@ -3530,7 +3530,7 @@ fn retain_graphics_on_flat_faces(doc: &Document, fx: &Effect, shapes: &[Profile]
             bounds.is_some_and(|b| paths_reach([(area, *rule)], &rect_corners(b), &QUAD, &mut steps))
         });
         if inflate {
-            solids.iter().filter(|(_, opacity, i, _)| *opacity > 0.0 && shows_mapped_art(i, gradient_masks)).map(|(.., area)| area).collect()
+            solids.iter().filter(|(_, opacity, i, _)| shows_mapped_art(i, *opacity, gradient_masks)).map(|(.., area)| area).collect()
         } else {
             let runs = graphic_runs(&solids, has_masks(shapes), |(member, opacity, i, _)| GraphicLook {
                 member: *member,
@@ -3538,7 +3538,7 @@ fn retain_graphics_on_flat_faces(doc: &Document, fx: &Effect, shapes: &[Profile]
                 blend: i.knockout_blend(),
                 masked: masks_surface(i.paint(), gradient_masks),
             });
-            let shown = runs.into_iter().filter(|run| run.last().is_some_and(|(_, _, i, _)| shows_mapped_art(i, gradient_masks)));
+            let shown = runs.into_iter().filter(|run| run.last().is_some_and(|(_, opacity, i, _)| shows_mapped_art(i, *opacity, gradient_masks)));
             shown.flatten().map(|(.., area)| area).collect()
         }
     };
@@ -3636,7 +3636,7 @@ struct NumberedMapSurface {
     surface: MapSurface,
     /// Where a map goes on it, for a flat cap the viewer sees.
     cap: Option<CapPlacement>,
-    /// Does the paint of its solid let a map on it show ([`shows_mapped_art`])?
+    /// Do the paint and the opacity of its solid let a map on it show ([`shows_mapped_art`])?
     shows_art: bool,
 }
 
@@ -3737,7 +3737,7 @@ fn numbered_map_surfaces(
                 continue;
             }
             let project = |end| layout.ends.as_ref().and_then(|ends| ends.face_map(end));
-            let shows_art = crate::revolve::surface_item(&s.items).is_some_and(|i| shows_mapped_art(i, gradient_masks));
+            let shows_art = crate::revolve::surface_item(&s.items).is_some_and(|i| shows_mapped_art(i, s.opacity, gradient_masks));
             let edges = if numbered.whole.is_some() {
                 seen(&layout.surfaces, &facets).into_iter().map(whole).collect()
             } else {
@@ -3753,14 +3753,14 @@ fn numbered_map_surfaces(
     let project = |end| vectorcraft_three_d::extrude_face_map(bounds, options, view, end);
     // The faces of the solids count together against the limit the art draws within.
     let mut kept = 0usize;
-    for (item, _, area, rule, _, _) in &parts {
+    for (item, opacity, area, rule, _, _) in &parts {
         let surfaces = vectorcraft_three_d::extrude_surfaces(area, *rule, bounds, options).unwrap_or_default();
         let facets = vectorcraft_three_d::extrude(area, *rule, bounds, options, view).unwrap_or_default();
         kept = kept.saturating_add(facets.len());
         if kept > object_face_limit() {
             return None;
         }
-        let shows_art = shows_mapped_art(item, gradient_masks);
+        let shows_art = shows_mapped_art(item, *opacity, gradient_masks);
         let edges = seen(&surfaces, &facets).into_iter().map(whole);
         out.extend(surfaces.iter().zip(edges).map(|(s, edges)| listed(s, edges, cap(s, &facets, &project), shows_art)));
     }
