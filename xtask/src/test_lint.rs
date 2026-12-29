@@ -295,6 +295,9 @@
 //! `param-in-edit` also reads code that ships: a param that can refuse a command after its edit has ended
 //! the typing in progress ([`param_in_edit`]).
 //!
+//! `spliced-plural` also reads code that ships: a message that puts the singular or the plural form of a
+//! word into a sentence, which a translation cannot match as a whole ([`spliced_plural`]).
+//!
 //! One rule reads all the code at every run, and fails on every hit:
 //! - `shared-method`: code that does by itself what a shared method does, from a table of the methods, the
 //!   calls that go around each one and the functions that keep such a call ([`shared_method`]).
@@ -402,6 +405,7 @@ mod shared_process;
 mod shared_state;
 mod shared_test;
 mod silent_cut;
+mod spliced_plural;
 mod subset;
 mod tag_count;
 mod thread_limit;
@@ -552,6 +556,7 @@ pub enum Rule {
     LostSetting,
     ParamInEdit,
     DroppedNotes,
+    SplicedPlural,
     IdleFrame,
 }
 
@@ -644,6 +649,7 @@ impl Rule {
         Rule::LostSetting,
         Rule::ParamInEdit,
         Rule::DroppedNotes,
+        Rule::SplicedPlural,
         Rule::IdleFrame,
     ];
 
@@ -736,6 +742,7 @@ impl Rule {
             Rule::LostSetting => "lost-setting",
             Rule::ParamInEdit => "param-in-edit",
             Rule::DroppedNotes => "dropped-notes",
+            Rule::SplicedPlural => "spliced-plural",
             Rule::IdleFrame => "idle-frame",
         }
     }
@@ -955,6 +962,9 @@ impl Rule {
             Rule::DroppedNotes => {
                 "read the file with `vectorcraft_format::load_file` and give its `depth_notes` on, in the command's `warnings` or the `read_warnings` of a `Clipboard`. If no art of the file is used, or another command warned already, say so in an allow comment"
             }
+            Rule::SplicedPlural => {
+                "write two whole sentences, one for 1 and one for other counts, both with the count: `if n == 1 { format!(\"{n} page was left out\") } else { format!(\"{n} pages were left out\") }`. A catalog translates a message as a whole"
+            }
             Rule::IdleFrame => "call `vectorcraft_text::FontDb::global().wait_for_installed()` first: the end of the font scan asks for a frame",
         }
     }
@@ -1056,8 +1066,8 @@ fn route_gate_changed(
 /// when the lint did not report it at the base: only test builds had the code, in a module file or in an
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
-/// `uncut-outline`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit` and `dropped-notes`, which read the
-/// code that ships too.
+/// `uncut-outline`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit`, `dropped-notes` and
+/// `spliced-plural`, which read the code that ships too.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
@@ -1074,6 +1084,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::LostSetting
             | Rule::ParamInEdit
             | Rule::DroppedNotes
+            | Rule::SplicedPlural
             | Rule::IdleFrame
     )
 }
@@ -3764,6 +3775,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(path_slash::hits(&file, inherited_cfgs));
     hits.extend(lost_setting::hits(&file, inherited_cfgs));
     hits.extend(dropped_notes::hits(&file, inherited_cfgs));
+    hits.extend(spliced_plural::hits(&file, inherited_cfgs));
     hits.extend(param_in_edit::hits(&file, inherited_cfgs));
     hits.extend(idle_frame::hits(&file));
     hits.retain(|h| {

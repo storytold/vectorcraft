@@ -810,6 +810,16 @@ A document opens without a value that this version cannot read, and a warning sa
 
 When nothing the user can see is lost, or another command warned already, write `// test-lint: allow <rule> <reason>` on the line above.
 
+### Messages with a count
+
+`spliced-plural` reads the code of `crates` that ships. It reports an `if` or a `match` that gives the singular or the plural of a word, such as `if n == 1 { "" } else { "s" }` or `if n == 1 { "was" } else { "were" }`, when the value goes into the text of a `format!`, `format_args!`, `write!` or `writeln!`. The catalogs translate a message as a whole, and the list for translators shows the texts in the source. Write two whole sentences, both with the count:
+
+```rust
+if n == 1 { format!("{n} page was left out") } else { format!("{n} pages were left out") }
+```
+
+The rule follows locals and the functions and closures of the file. It skips a value when both forms have at least three words and the format string has no letters outside its placeholders, as in `format!("{path}: {detail}")` with a complete message in `detail`. Doubled braces count as literal text. The rule does not find a form that comes from a tuple, a field or a method, and it does not read a text without a space. When no person reads the text, write `// test-lint: allow spliced-plural <reason>` on the line above.
+
 ### Methods that code has to go through
 
 `shared-method` reports code that does by itself what a shared method does. `ROWS` in `xtask/src/test_lint/shared_method.rs` lists the methods:

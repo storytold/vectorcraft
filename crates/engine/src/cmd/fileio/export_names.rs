@@ -323,11 +323,17 @@ pub fn portal_grants_only<'a>(path: &str, paths: impl IntoIterator<Item = &'a st
         return Ok(());
     }
     let name = path.rsplit('/').next().unwrap_or(path);
+    if others == 1 {
+        return Err(EngineError::Other(format!(
+            "{path}: the file chooser lets the app write only “{name}” in this folder, and this export writes {others} other file \
+             with it (a file per artboard, linked images, an image map or a web page's images): change the options so that the \
+             export writes only “{name}”; for a file per artboard, Export for Screens writes into a folder"
+        )));
+    }
     Err(EngineError::Other(format!(
-        "{path}: the file chooser lets the app write only “{name}” in this folder, and this export writes {others} other file{s} \
+        "{path}: the file chooser lets the app write only “{name}” in this folder, and this export writes {others} other files \
          with it (a file per artboard, linked images, an image map or a web page's images): change the options so that the \
-         export writes only “{name}”; for a file per artboard, Export for Screens writes into a folder",
-        s = if others == 1 { "" } else { "s" }
+         export writes only “{name}”; for a file per artboard, Export for Screens writes into a folder"
     )))
 }
 
