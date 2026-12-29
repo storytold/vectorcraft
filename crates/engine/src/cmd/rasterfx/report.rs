@@ -33,6 +33,8 @@ pub(super) struct FlattenReport {
     /// The names of the symbols and patterns and the keys of the placed files that only opacity masks
     /// show ([`super::masks::own_definitions`]).
     pub mask_definitions: BTreeSet<String>,
+    /// The key of the placed file that each file of `mask_definitions` is a copy of, by the key of the copy.
+    pub mask_files: HashMap<String, String>,
     /// The key of the placed file whose art is made into images, which has object ids of its own.
     file: Option<String>,
     /// The object IDs present in the file art before this pass prepares it.
@@ -209,6 +211,7 @@ impl FlattenReport {
             shadow_cache: None,
             spot_plates: Default::default(),
             mask_definitions: Default::default(),
+            mask_files: HashMap::new(),
             file: None,
             file_source_ids: BTreeSet::new(),
             sized_from: Default::default(),
@@ -440,11 +443,13 @@ impl FlattenReport {
     }
 
     /// Note the images that failed to decode since [`vectorcraft_render::decode_failures`] was
-    /// `before`, while the raster effects of `original` were drawn.
+    /// `before`, while the raster effects of `original` were drawn. In the copy of a placed file that
+    /// opacity masks show, they are of the source, whose key the document has.
     pub fn record_lost(&mut self, original: &Node, before: u64) {
         let images = DecodeFailures::since(before);
         if images.any() {
-            self.lost.push(ObjectLoss { file: self.file.clone(), id: original.id, images });
+            let file = self.file.as_ref().map(|key| self.mask_files.get(key).unwrap_or(key).clone());
+            self.lost.push(ObjectLoss { file, id: original.id, images });
         }
     }
 
@@ -598,6 +603,19 @@ mod tests {
             report.record(&doc, &source, &image(36.0));
         });
         assert!(matches!(&report.lost[..], [loss] if loss.id == source.id && loss.images.any()));
+
+        // In the copy of a placed file, a loss names the file that the copy is made of.
+        report.lost.clear();
+        report.mask_files.insert("File copy".into(), "File".into());
+        for key in ["File copy", "File"] {
+            report.file = Some(key.into());
+            let before = vectorcraft_render::decode_failures();
+            let opts = vectorcraft_render::RenderOptions { anti_alias: vectorcraft_render::AntiAlias::None, ..Default::default() };
+            super::super::render(&mut doc, source.clone(), craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0), 1.0, opts);
+            report.record_lost(&source, before);
+        }
+        let files: Vec<Option<&str>> = report.lost.iter().map(|loss| loss.file.as_deref()).collect();
+        assert_eq!(files, [Some("File"); 2]);
         assert!(report.warnings().is_empty());
     }
 

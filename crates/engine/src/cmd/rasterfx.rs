@@ -2610,9 +2610,10 @@ pub(super) fn flatten_raster_effects_noting(doc: &Document, print: Option<&vecto
     }
     let masked = if report.spot_plates.is_empty() { None } else { masks::own_definitions(doc) };
     let run = || match masked {
-        Some((masked, names)) => {
-            report.mask_definitions = names;
-            flatten_noting(&masked, &mut report)
+        Some(masked) => {
+            report.mask_definitions = masked.names;
+            report.mask_files = masked.files;
+            flatten_noting(&masked.doc, &mut report)
         }
         None => flatten_noting(doc, &mut report),
     };
@@ -3235,10 +3236,11 @@ mod tests {
         masked.extras_mut().mask = Some(Box::new(OpacityMask::new(placed, true)));
         let masked_id = masked.id;
         d.insert(Some(d.layers[0].id), 0, masked).unwrap();
-        let (out, names) = super::masks::own_definitions(&d).expect("a copy for the mask");
+        let super::masks::OwnMaskArt { doc: out, names, files } = super::masks::own_definitions(&d).expect("a copy for the mask");
         let NodeKind::PlacedDocument(p) = &out.node(masked_id).unwrap().extras().mask.as_ref().unwrap().art.kind else { panic!("the placed file") };
         assert_ne!(p.key, key);
         assert!(names.contains(&p.key) && !names.contains(key), "{names:?}");
+        assert_eq!(files.get(&p.key).map(String::as_str), Some(key), "what the copy is made of");
         assert!(out.placed_art_of(&p.key).is_some(), "the copy shows the file");
     }
 
@@ -3262,7 +3264,7 @@ mod tests {
         file.images.insert("inner".into(), read.images[inner].clone());
         let (d, _) = placing(outer, 54, file, vec![visible, masked]);
 
-        let (out, names) = super::masks::own_definitions(&d).expect("a copy for the mask");
+        let super::masks::OwnMaskArt { doc: out, names, files } = super::masks::own_definitions(&d).expect("a copy for the mask");
         let (mut shown, mut in_masks) = (vec![], vec![]);
         out.placed_art_of(outer).unwrap().walk(&mut |n| {
             let mask = n.extras().mask.as_ref().map(|m| &m.art.kind);
@@ -3276,6 +3278,7 @@ mod tests {
         assert_eq!(in_masks.len(), 1);
         assert_ne!(in_masks[0], inner);
         assert!(names.contains(&in_masks[0]) && !names.contains(inner), "{names:?}");
+        assert_eq!(files.get(&in_masks[0]).map(String::as_str), Some(inner), "what the copy is made of");
     }
 
     /// No images are made for a placed file that shows only in a disabled opacity mask or in a hidden
