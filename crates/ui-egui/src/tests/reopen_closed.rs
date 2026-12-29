@@ -126,7 +126,7 @@ fn a_canceled_wait_for_import_options_leaves_the_closed_version_listed() {
     std::fs::write(&path, &pages).unwrap();
     assert_eq!(run(&mut app, LAST, json!({})), json!({"pending": "reopenClosed"}));
     // Another file asks for its pages before the answer.
-    assert!(crate::dialogs::import_opens::offer(&mut app, "b.pdf", &pages, None, &json!({})));
+    assert!(crate::dialogs::import_opens::offer(&mut app, "b.pdf", &pages, None, &json!({})).unwrap());
     answer_changed(&mut app, PromptChoice::Alternate);
     assert!(!app.import_opens.is_empty(), "the file waits for the other one's question: {}", app.ui.status);
     run(&mut app, "file.cancelOpen", json!({}));
@@ -152,7 +152,7 @@ fn canceled_import_options_leave_the_closed_version_listed() {
     run(&mut app, LAST, json!({}));
     answer_changed(&mut app, PromptChoice::Alternate);
     assert!(io::being_opened(&app, &path), "the file asks for its pages: {}", app.ui.status);
-    assert!(crate::dialogs::import_opens::offer(&mut app, "b.pdf", &pages, None, &json!({})));
+    assert!(crate::dialogs::import_opens::offer(&mut app, "b.pdf", &pages, None, &json!({})).unwrap());
     assert!(!app.import_opens.is_empty(), "the other file waits");
     let ctx = app.ui_ctx.clone().unwrap();
     app.dialogs().unwrap().with(|h| {

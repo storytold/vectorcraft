@@ -1592,14 +1592,24 @@ impl<'a> FileBytes<'a> {
         }
     }
 
+    /// Whether keeping this file as a shared buffer allocates another copy.
+    pub fn copies_to_shared(self) -> bool {
+        match self {
+            Self::Borrowed(_) => true,
+            Self::Shared(bytes) => has_excess_capacity(bytes),
+        }
+    }
+
     /// Returns the file bytes to keep after this read. Reuses a shared buffer if its spare capacity
     /// is at most one eighth of the file size. Copies borrowed bytes and shared bytes with more
     /// spare capacity.
     pub fn to_shared(self) -> Arc<Vec<u8>> {
-        match self {
-            Self::Borrowed(bytes) => Arc::new(bytes.to_vec()),
-            Self::Shared(bytes) if has_excess_capacity(bytes) => Arc::new(bytes.to_vec()),
-            Self::Shared(bytes) => Arc::clone(bytes),
+        if let Self::Shared(bytes) = self
+            && !self.copies_to_shared()
+        {
+            Arc::clone(bytes)
+        } else {
+            Arc::new(self.bytes().to_vec())
         }
     }
 
