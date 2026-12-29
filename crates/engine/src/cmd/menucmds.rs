@@ -752,7 +752,8 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     // a side left out staying as it is.
     let relative = switch_or(p, "relative", true, "object.transformEach")?;
     if moves_off_canvas(&s.doc()?.doc, p) {
-        return Err(bad("object.transformEach", crate::OFF_DRAWING_AREA_ERR));
+        // As the check of the moved art words it, so that a commit after a refused preview reports it.
+        return Err(EngineError::Other(crate::OFF_DRAWING_AREA_ERR.into()));
     }
     let [sh, sv, mh, mv] = each_numbers(p, relative)?;
     let (sh, sv) = if relative { (sh.or(Some(100.0)), sv.or(Some(100.0))) } else { (sh, sv) };
