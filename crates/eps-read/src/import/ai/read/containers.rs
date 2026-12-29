@@ -1796,7 +1796,8 @@ impl<'a> Reader<'a> {
     }
 
     /// Splits the final group if it only applies an opacity mask and its second child is a type slot that can clip.
-    /// Both children inherit the group's visibility, lock, and mask. The copied mask art counts toward the object limit.
+    /// Both children keep their compositing settings and inherit the group's visibility, lock, and mask.
+    /// The copied mask art counts toward the object limit.
     fn look_beside_type(&mut self, kids: &mut Vec<Node>) -> Result<(), String> {
         let Some(group) = kids.last().filter(|n| self.text_looks.contains_key(&n.id) && is_opaque(n)) else { return Ok(()) };
         let Some(mask) = &group.extras().mask else { return Ok(()) };
@@ -1806,8 +1807,6 @@ impl<'a> Reader<'a> {
         }
         let [mut look, mut text] = [look, text].map(|n| {
             let mut n = Node::clone(n);
-            (n.opacity, n.blend, n.isolate, n.knockout, n.knockout_shape) =
-                (group.opacity, group.blend, group.isolate, group.knockout, group.knockout_shape);
             (n.visible, n.locked) = (group.visible, group.locked);
             n
         });

@@ -1,5 +1,5 @@
 use super::compound_looks::PartLook;
-use super::containers::{close, drop_waiting_blends, drop_waiting_blends_in_last, look_of, with_parts};
+use super::containers::{close, depth, drop_waiting_blends, drop_waiting_blends_in_last, look_of, with_parts};
 use super::directives::masks_with_text_slot;
 use super::document::{drawn_as, slot_of};
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, last_kept, legacy_data_end};
@@ -1455,6 +1455,7 @@ impl<'a> Reader<'a> {
         }
         let Some(mut object) = f.children.pop() else { return };
         self.drop_styled_blends((!is_text).then_some(&mut object), hidden);
+        let nesting = self.nesting();
         let Some(f) = self.frames.last_mut() else { return };
         // The look stands for an object other than type, which goes.
         f.wraps.forget_from(f.children.len() + usize::from(is_text));
@@ -1495,7 +1496,9 @@ impl<'a> Reader<'a> {
             self.dashed_type.extend(dashed.and_then(|(ap, brushed)| dashed_look(&object, look, ap, type_copies, style, brushed)));
             // Type used as a clipping path keeps its own mask. When the clipping group has no path,
             // the last type can clip if its look and type do not need to composite together.
-            let mask = mask_for_look(look, &object, &self.alpha_masked).filter(|m| !m.disabled && !empty && !clips);
+            // The mask also stays on the type if sharing it exceeds the depth limit.
+            let mask = mask_for_look(look, &object, &self.alpha_masked)
+                .filter(|m| !m.disabled && !empty && !clips && nesting + 1 + depth(look).max(depth(&m.art)) <= vectorcraft_doc::MAX_DEPTH);
             if empty || (is_opaque(look) && mask.is_none()) {
                 (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =
                     (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
@@ -1505,21 +1508,9 @@ impl<'a> Reader<'a> {
                 f.children.push(object);
                 return;
             }
-            // The look and the type go into a group that has the transparency and the opacity mask.
-            let Some(mut look) = f.children.pop() else { return };
-            let state = (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
-            (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape) = (1.0, BlendMode::Normal, false, Knockout::Neutral, false);
-            let (visible, locked, slot) = (object.visible, object.locked, object.id);
-            (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =
-                (1.0, BlendMode::Normal, false, Knockout::Neutral, false);
-            // The group has the hidden state and the lock, not the look or the type in it.
-            (look.visible, look.locked) = (true, false);
-            object.visible = true;
-            object.locked = false;
-            let mut group = look_and_type(self.doc.alloc_id(), look, object, mask);
-            (group.opacity, group.blend, group.isolate, group.knockout, group.knockout_shape) = state;
-            group.visible = visible;
-            group.locked = locked;
+            let Some(look) = f.children.pop() else { return };
+            let slot = object.id;
+            let group = look_and_type(self.doc.alloc_id(), look, object, mask);
             self.text_looks.insert(group.id, slot);
             if let Some(f) = self.frames.last_mut() {
                 f.children.push(group);
@@ -1656,13 +1647,30 @@ fn type_beside(look: &Node, type_copies: usize, room: &mut usize) -> Vec<NodeId>
     beside
 }
 
-/// Group `id` of the drawn look `look` and the type `object` over it. It has the opacity mask `mask` of the
-/// type ([`mask_for_look`]) in place of the type, so that the mask covers both.
-fn look_and_type(id: NodeId, look: Node, mut object: Node, mask: Option<Box<vectorcraft_doc::OpacityMask>>) -> Node {
+/// Groups the look and the type under any shared mask. The group takes the type's visibility and lock.
+/// When the look has transparency, the group takes its compositing settings. Otherwise both members
+/// keep the look's knockout setting.
+fn look_and_type(id: NodeId, mut look: Node, mut object: Node, mask: Option<Box<vectorcraft_doc::OpacityMask>>) -> Node {
+    let defaults = (1.0, BlendMode::Normal, false, Knockout::Neutral, false);
+    let state = if is_opaque(&look) {
+        (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =
+            (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
+        defaults
+    } else {
+        let state = (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
+        (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape) = defaults;
+        (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) = defaults;
+        state
+    };
     if mask.is_some() {
         object.extras_mut().mask = None;
     }
+    let (visible, locked) = (object.visible, object.locked);
+    (look.visible, look.locked) = (true, false);
+    (object.visible, object.locked) = (true, false);
     let mut group = Node::group(id, vec![Arc::new(look), Arc::new(object)]);
+    (group.opacity, group.blend, group.isolate, group.knockout, group.knockout_shape) = state;
+    (group.visible, group.locked) = (visible, locked);
     if mask.is_some() {
         group.extras_mut().mask = mask;
     }
