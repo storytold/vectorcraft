@@ -696,7 +696,7 @@ fn members_drawn(at: &OnLayers, m: &Measure, stack: &mut Vec<OnLayers>) -> Drawn
         return Drawn::Nothing;
     }
     let Some((path, clipped)) = vectorcraft_doc::split_clipping_path(children) else { return Drawn::Nothing };
-    let Some(region) = clip_region(path, m.symbols) else { return Drawn::Nothing };
+    let Some(region) = clip_region(path, m) else { return Drawn::Nothing };
     let mut drawn = at.painted_around(m);
     if shown {
         let inside = m.inside(region);
@@ -813,7 +813,7 @@ fn shapes_drawn(n: &Node, m: &Measure) -> Drawn {
                 return members.iter().fold(own(m), |acc, c| acc.join(drawn_bounds(c, &member)));
             }
             let Some((path, clipped)) = vectorcraft_doc::split_clipping_path(children) else { return Drawn::Nothing };
-            let Some(region) = clip_region(path, m.symbols) else { return Drawn::Nothing };
+            let Some(region) = clip_region(path, m) else { return Drawn::Nothing };
             let inside = member.inside(region);
             clipped.fold(own(&inside), |acc, c| acc.join(drawn_bounds(c, &inside))).join(clip_paint_drawn(path, region, m))
         }
@@ -849,14 +849,14 @@ fn shows_framed_type(n: &Node) -> bool {
     n.visible && (bounded_by_frame(n) || n.children().into_iter().flatten().any(|c| shows_framed_type(c)))
 }
 
-/// The box of the region `clip` clips to after its geometry effects. Uses [`Node::clip_box`] for
-/// an unchanged clip or when no outline results.
-fn clip_region(clip: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Option<craft_geom::Rect> {
-    effects::measuring_effects(|| effects::reshaped_clip_outline(clip))
-        .flatten()
-        .filter(|(outline, _)| !outline.elements().is_empty())
-        .map(|(outline, _)| outline.bounding_box())
-        .or_else(|| clip.clip_box(Some(symbols)))
+/// The box of the region `clip` clips to after its geometry effects; `None` when they leave no region.
+/// It is [`Node::clip_box`] for a clip that nothing reshapes and past [`MAX_MEASURED_ART`].
+fn clip_region(clip: &Node, m: &Measure) -> Option<craft_geom::Rect> {
+    let reshaped = if m.take(art_cost(clip)) { effects::measuring_effects(|| effects::reshaped_clip_outline(clip)) } else { None };
+    match reshaped {
+        Some(outline) => outline.filter(|(outline, _)| !outline.elements().is_empty()).map(|(outline, _)| outline.bounding_box()),
+        None => clip.clip_box(Some(m.symbols)),
+    }
 }
 
 /// What clipping path `clip` paints itself ([`Node::clip_paint`]): its fills inside `region`, the

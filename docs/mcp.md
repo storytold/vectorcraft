@@ -17938,9 +17938,12 @@ A layer's own fills, strokes and effects are drawn without the sublayers that th
 VectorCraft also checks the art against the bleed. When a page has a bleed, the export warns with a count of the
 objects that reach within 0.5 pt of the trim edge but end more than 0.5 pt before the bleed edge on a side whose bleed
 is more than 0.5 pt, for example `3 objects reach the trim edge but stop short of the bleed`. The check measures each object on the
-visible layers (a group counts as one) by its visual bounds, strokes included. It measures a clip group or a clipping
-layer by the art inside the clipping path's geometric bounds and by the fill and stroke the clipping path paints
-itself. It leaves out hidden objects, guides, objects at 0% opacity and paths with no fill or stroke. It does not
+visible layers (a group counts as one) by its visual bounds, strokes included, after its geometry, Pathfinder and 3D
+effects. It measures a compound shape by its area, a symbol instance by the art it places (by the box of that art when
+the art holds an object that the check does not measure), and a clip group or a clipping
+layer by the art inside the bounds of the clipping path, after the effects of the path, and by the fill and stroke the
+clipping path paints itself. A gradient whose stops are all at 0% opacity and the fill of a straight line or a lone anchor
+do not count. It leaves out hidden objects, guides, objects at 0% opacity and paths with no fill or stroke. It does not
 measure objects with brushed strokes or an opacity mask, area type, type on a path, or groups that hold one of them.
 It leaves out template layers (those in groups and symbol art too) and layers with an opacity mask.
 Non-printing layers are left out unless `includeNonPrinting` or `createLayers` keeps them,

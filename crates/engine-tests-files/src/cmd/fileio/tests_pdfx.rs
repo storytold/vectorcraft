@@ -878,6 +878,22 @@ fn the_bleed_check_uses_the_reshaped_clipping_path() {
     }
 }
 
+/// Art inside a clipping path that an Offset Path effect leaves without a region does not show.
+#[test]
+fn the_bleed_check_leaves_out_art_in_a_clip_without_a_region() {
+    use vectorcraft_doc::{Appearance, Document};
+    for (offset, count) in [(0, 1), (-60, 0)] {
+        let mut d = Document::new(200.0, 200.0);
+        let mut look = Appearance::default();
+        look.effects.push(effect("path.offsetPath", json!({"offset": offset})));
+        let clip = band(&mut d, [100.0, 209.0], look);
+        let art = band(&mut d, [150.0, 200.0], fill_look());
+        let mut group = holder(&mut d, false, vec![clip, art], Appearance::default());
+        group.set_clips(true);
+        assert_eq!(short_of_9pt(&put(d, group)), count, "offset by {offset} pt");
+    }
+}
+
 /// The members of a layer with a geometry effect count one by one, as those of other layers do: the one
 /// that covers the bleed does not hide the ones that end at the trim.
 #[test]
