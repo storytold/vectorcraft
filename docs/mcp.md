@@ -18823,7 +18823,9 @@ file and makes it the document's own first. When `destinationFolder` is set and 
 Save As step into it, that step makes each data set's file the document's own, and `saveAndClose` saves each data
 set to its own file. The result carries `warning` when every data set saves over the same file:
 with `saveAndClose` without such a step, or with a Save, Save a Copy, Save as Template, print, Unembed or export step (PDF, EPS, DXF, Save for Web,
-Save for Office Documents, cut file, CSS, color table and the asset, 3D asset, font, font feature, font collection and specimen exports included) that writes a file and that the batch does not point into `destinationFolder`. The dialog shows the same
+Save for Office Documents, cut file, CSS, color table and the asset, 3D asset, font, font feature, font collection and specimen exports included) that writes a file and that the batch does not point into `destinationFolder`.
+A `document.compare` step with a `diffPath` counts too. A `links.unembed` step with a `path` always counts, although it
+fails for a later data set when the image is still linked to the file and no step embeds it again. The dialog shows the same
 warning. For a Data Sets source,
 `datasetFileNaming?: fileNumber | fileDataSetName | dataSetName` chooses File + Number (`source001`),
 File + Data Set Name (`source_Alpha`), or Data Set Name (`Alpha`). An omitted parameter keeps File + Data Set Name
@@ -18896,7 +18898,8 @@ saves that preset, before or after the export, the files it gives count too. Whe
 can give the preset, every format and layout counts, in the step's own `folder` or, without one, in any folder. A save
 or an export to a `path` can write artboard files, images or an image map beside its file, so a file there, or in a
 folder there, counts when it has the extension of an export format, `.vctemplate`, `.html` or `.map`. So does a file named
-as the `path` with an extension added, since a path without one gets it as the step runs. Prints, font exports and
+as the `path` with an extension added, since a path without one gets it as the step runs. For
+`document.exportForWeb.saveColorTable` and `links.unembed` only that file and the one at the `path` count. Prints, font exports and
 `cut.export` count only by the file they name. A step that Override Save or Override Export points into the destination
 folder is not checked. Canceling the batch once it has made the file does not stop the log from being
 written; one canceled before that leaves a file there as it is. The reply gives the file as `errorLogPath`. When the log cannot be written after the batch ran, or the file there no longer holds what the

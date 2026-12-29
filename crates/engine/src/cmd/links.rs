@@ -6374,6 +6374,9 @@ fn unembed(s: &mut Session, p: &Value) -> Result<Value> {
     let stored = stored_extension(blob);
     let path = str_param(p, "path");
     let ext = match path.map(fileio::extension) {
+        _ if path.is_some_and(|path| path.trim().is_empty()) => {
+            return Err(bad(C, "`path` is empty: give a file path, or leave it out for `dataBase64`"));
+        }
         Some(e) if UNEMBED_EXTS.contains(&e.as_str()) => e,
         Some(e) if !e.is_empty() => return Err(bad(C, format!("can't write .{e} images: use .png, .jpg, .gif, .webp, .tif or .bmp"))),
         _ => stored.to_string(),

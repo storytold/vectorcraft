@@ -716,6 +716,13 @@ fn relink_embed_and_unembed_keep_a_distorted_images_corners() {
     assert!(image(&s, id).link.is_none());
     assert!(near(centre_colour(&s.doc().unwrap().doc), BLUE));
 
+    // A blank path names no file, and the image stays embedded.
+    for blank in ["", " "] {
+        let e = s.execute("links.unembed", &json!({"id": id.0, "path": blank})).unwrap_err();
+        assert!(image(&s, id).link.is_none(), "{e}");
+        assert_eq!(undo_len(&s), undo + 2, "{e}");
+    }
+
     let r = s.execute("links.unembed", &json!({"id": id.0, "path": written})).unwrap();
     assert_eq!(r["id"], json!(id.0), "{r}");
     assert_eq!(undo_len(&s), undo + 3);

@@ -3886,14 +3886,19 @@ mod tests {
         for id in ["css.export", "document.exportForWeb.saveColorTable", "links.unembed"] {
             assert!(!with(json!({"commands": [{"command": id, "params": {}}]})), "{id} without a path: the data comes back");
         }
+        let compare = |params: Value| json!({"commands": [{"command": "document.compare", "params": params}]});
+        assert!(with(compare(json!({"path": "/x/a.png", "diffPath": "/x/diff.png"}))), "each comparison replaces the picture of the last");
+        assert!(!with(compare(json!({"path": "/x/a.png"}))), "the image at `path` is only read");
     }
 
-    /// Every command that writes a file at its `path` is one that the batch points into the destination
-    /// folder or warns about, or is listed here because no data set changes what it writes. A new
-    /// command that writes the art goes into `redirects_export_file` or `batch_overwrites_one_file`.
+    /// Every command that writes a file at the path a param gives is one that the batch points into the
+    /// destination folder or warns about, or is listed here because no data set changes what it writes. A
+    /// new command that writes the art goes into `redirects_export_file` or `batch_overwrites_one_file`.
     #[test]
     fn every_command_that_writes_a_file_at_its_path_is_covered_or_is_the_same_for_each_data_set() {
         const SAME_FOR_EACH_DATA_SET: &[&str] = &[
+            // A batch does not run in a batch.
+            "action.batch",
             // Libraries, presets, preferences and settings.
             "brush.saveLibrary",
             "document.exportPresets.export",
@@ -3917,11 +3922,12 @@ mod tests {
             "variable.saveLibrary",
         ];
         let session = with_data_sets(&["A", "B"]);
-        let warns = |id: &str| {
-            let step = json!({"command": id, "params": {"path": "/x/a.out"}});
+        let warns = |id: &str, key: &str| {
+            let step = json!({"command": id, "params": {key: "/x/a.out"}});
             batch_overwrites_one_file(&session, &json!({"source": "datasets", "commands": [step]}))
         };
-        let not_covered: BTreeSet<&str> = vectorcraft_testkit::path_roots::write_a_file_at_path().filter(|id| !warns(id)).collect();
+        let written = vectorcraft_testkit::path_roots::written_files();
+        let not_covered: BTreeSet<&str> = written.filter(|(id, key)| !warns(id, key)).map(|(id, _)| id).collect();
         assert_eq!(not_covered, SAME_FOR_EACH_DATA_SET.iter().copied().collect::<BTreeSet<&str>>());
     }
 

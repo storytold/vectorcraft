@@ -412,8 +412,15 @@ fn writes_beside_path(id: &str) -> bool {
         || (redirects_export_file(id) && !exports_font_file(id) && id != CUT_EXPORT)
 }
 
+/// Whether `id` writes only the file at its `path`, and adds an extension to a `path` without one.
+#[cfg(not(target_arch = "wasm32"))]
+fn only_adds_extension(id: &str) -> bool {
+    matches!(id, COLOR_TABLE | "links.unembed")
+}
+
 /// Whether an export among `steps` can write the existing file `file` in the folder its params or its
-/// export preset give, or a save or an export beside the file at its `path`. Paired PDFs are known by
+/// export preset give, a save or an export beside the file at its `path`, or a step at its `path` with
+/// an extension added ([`only_adds_extension`]). Paired PDFs are known by
 /// name. The other steps name their files after the art of each source, so a file counts there when it has
 /// an extension the step writes and is where it puts its files.
 #[cfg(not(target_arch = "wasm32"))]
@@ -426,7 +433,8 @@ fn exports_write<'a>(s: &Session, steps: impl Iterator<Item = &'a Value>, file: 
 
     let Some(existing) = ExistingFile::at(file) else { return false };
     let changes_presets = |id: &str| matches!(id, PRESET_SAVE | PRESET_IMPORT);
-    let commands = commands_of(steps, |id| exports_folder(id) || writes_beside_path(id) || changes_presets(id));
+    let writes = |id: &str| exports_folder(id) || writes_beside_path(id) || only_adds_extension(id);
+    let commands = commands_of(steps, |id| writes(id) || changes_presets(id));
     let (changes, exports): (Vec<_>, Vec<_>) = commands.into_iter().partition(|(id, _)| changes_presets(id));
     exports.into_iter().any(|(id, params)| match id {
         paired_pdf::CMD => paired_pdf::files(params).is_ok_and(|files| files.iter().any(|f| same_file(file, f))),
@@ -434,6 +442,7 @@ fn exports_write<'a>(s: &Session, steps: impl Iterator<Item = &'a Value>, file: 
         // Each source adds the settings it remembers, so any format and any folder layout counts.
         "assets.export" => existing.is_written(params, 1..=3, &writes_extension),
         "document.exportForScreens" => existing.is_written_for_screens(s, params, &changes),
+        id if only_adds_extension(id) => existing.is_path_with_extension(params),
         _ => existing.is_beside_path(params),
     })
 }
@@ -486,17 +495,23 @@ impl ExistingFile {
     }
 
     /// Whether the file is one that a save or an export with the `path` of `params` can write beside it, or
-    /// in a folder there as a page's images are ([`writes_beside_path`]). A path without an extension gets
-    /// one as the step runs, so a file with the name of the path and any extension counts too.
+    /// in a folder there as a page's images are ([`writes_beside_path`]), or the one that
+    /// [`Self::is_path_with_extension`] finds.
     fn is_beside_path(&self, params: &Value) -> bool {
         let Some(path) = path_param(params, "path") else { return false };
-        let with_extension = |name: &PathBuf| {
-            let ext = name.extension().map(|ext| ext.to_string_lossy()).unwrap_or_default();
-            same_file(name, Path::new(&format!("{}.{ext}", path.to_string_lossy())))
-        };
         let template = |ext: &str| super::format(ext).is_some_and(|f| f.id == "template");
         let written = |ext: &str| super::screens::writes_extension(ext) || template(ext) || matches!(ext, "html" | "map");
-        self.names.iter().any(with_extension) || path.parent().is_some_and(|folder| self.is_in(Some(folder), &(1..=2), &written))
+        self.is_path_with_extension(params) || path.parent().is_some_and(|folder| self.is_in(Some(folder), &(1..=2), &written))
+    }
+
+    /// Whether the file has the name of the `path` of `params` with an extension added. A path without an
+    /// extension gets one as the step runs, so any extension counts.
+    fn is_path_with_extension(&self, params: &Value) -> bool {
+        let Some(path) = path_param(params, "path") else { return false };
+        self.names.iter().any(|name| {
+            let ext = name.extension().map(|ext| ext.to_string_lossy()).unwrap_or_default();
+            same_file(name, Path::new(&format!("{}.{ext}", path.to_string_lossy())))
+        })
     }
 }
 
@@ -726,6 +741,9 @@ const ONE_FILE_WARNING: &str = "each data set saves over the same file, which ke
 /// Save for Web, whose settings give the file its extension.
 const WEB_EXPORT: &str = "document.exportForWeb";
 
+/// Save Color Table of Save for Web.
+const COLOR_TABLE: &str = "document.exportForWeb.saveColorTable";
+
 /// Export Cut File, whose machine or language gives the file its extension.
 const CUT_EXPORT: &str = "cut.export";
 
@@ -736,6 +754,7 @@ const CUT_EXPORT: &str = "cut.export";
 /// same file every time when it writes one: a Save, Save As, Save a Copy, Save as Template, Export,
 /// Export Selection, Export Font, Export Font Features, Export Font Collection, Export Font Specimen, PDF, EPS, DXF, Save for Web, Save for Office
 /// Documents, Export Cut File, Export CSS, Save Color Table, Unembed or Print step that gives a `path` (Print with `maxPages: 0` only counts pages);
+/// a Compare with Image step that gives a `diffPath`;
 /// a Save step without a `path` when the document has a file of its own (saved, and not converted from an older version or restored by
 /// Data Recovery) and the step gives no `format` or
 /// the document's own; a Save step that puts the document back into the library graphic or text item it
@@ -772,7 +791,9 @@ pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
             // The batch does not point these into `destinationFolder`: pictures that a style sheet
             // refers to are named after the objects, a color table goes with an image, an unembedded image
             // is linked at its path, and a print is no export.
-            "css.export" | "document.exportForWeb.saveColorTable" | "links.unembed" => path,
+            "css.export" | COLOR_TABLE | "links.unembed" => path,
+            // The picture of the differences from the image at `path`.
+            "document.compare" => names(params.get("diffPath")),
             "file.print" => path && params.get("maxPages").and_then(Value::as_u64) != Some(0),
             // Override Export gives a folder export a folder for each data set; otherwise its `folder` stays.
             "document.exportForScreens" => !export && super::screens::with_preset(s, &params).is_ok_and(|p| names(p.get("folder"))),
@@ -2831,6 +2852,11 @@ mod tests {
             (&template, "Card-2.vctemplate", true),
             (&template, "Card.txt", true),
             (&template, "Cards.txt", false),
+            // A color table and an unembedded image get theirs too, and are the only files of their steps.
+            (&at(COLOR_TABLE, "Palette"), "Palette.act", true),
+            (&at(COLOR_TABLE, "Palette"), "Palette-2.png", false),
+            (&at("links.unembed", "Photo"), "Photo.png", true),
+            (&at("links.unembed", "Photo"), "Photo-2.png", false),
         ];
         for &(step, name, written) in cases {
             let file = out.join(name);
