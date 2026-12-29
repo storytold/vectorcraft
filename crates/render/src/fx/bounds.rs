@@ -6219,7 +6219,7 @@ mod tests {
             let (drawn, culled) = reaches(&symbols, &envelope);
             // The shadow of 20 falls from the letters of the fill, and the type's box already holds the
             // 4 pt that their stroke paints around them.
-            assert!(drawn >= 16.0 - 1e-6 && drawn < 20.0 - 1e-6, "{what}: the shadow of 20 counts from the letters: {drawn}");
+            assert!((16.0 - 1e-6..20.0 - 1e-6).contains(&drawn), "{what}: the shadow of 20 counts from the letters: {drawn}");
             assert!(culled >= spikes.max(drawn) - 1e-6, "{what}: culling leaves {culled} for spikes of {spikes} and paint {drawn} past the type");
         }
     }
