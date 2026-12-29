@@ -1864,7 +1864,9 @@ fn operand_geometry(l: &Node, lines: bool) -> Option<(PathData, FillRule, bool)>
         for sp in path.subpaths.iter_mut().filter(|sp| !sp.closed) {
             let mut area = sp.clone();
             clipped::close_outline(&mut area);
-            if area.area().abs() > 1e-9 {
+            // Lobes in opposite directions cancel out in the signed area. An area that can't be measured
+            // counts as one.
+            if area.area().abs() > 1e-9 || !po::try_area(&PathData::single(area.clone()), rule).is_ok_and(|a| a <= 0.0) {
                 *sp = area;
                 closed_only_by_operation = !had_closed;
             }

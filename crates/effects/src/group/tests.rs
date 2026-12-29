@@ -10099,6 +10099,23 @@ fn divide_takes_the_fill_of_a_nested_group_in_its_open_outlines() {
     assert!((got - 100.0).abs() < 0.01, "the square alone: {got}");
 }
 
+/// An open outline takes part in Divide as the area its fill paints also when its lobes run in opposite
+/// directions, so that its signed area is zero, and as a line when it encloses nothing.
+#[test]
+fn an_open_outline_with_a_fill_is_closed_where_it_encloses_an_area() {
+    for (what, svg, closed) in
+        [("a triangle", "M0 0 L10 0 L10 10", true), ("a bow tie", "M0 0 L10 10 L10 0 L0 10", true), ("a line", "M0 0 L5 0 L10 0", false)]
+    {
+        let path = PathData::from_bezpath(&BezPath::from_svg(svg).unwrap());
+        let mut leaf = with_green_fill(Node::path(NodeId(1), path, Appearance::default()));
+        let is_closed = |l: &Node, lines: bool| operand_geometry(l, lines).unwrap().0.subpaths[0].closed;
+        assert!(!is_closed(&leaf, true), "{what}: without the mark");
+        leaf.extras_mut().open_outline = true;
+        assert_eq!(is_closed(&leaf, true), closed, "{what}");
+        assert!(!is_closed(&leaf, false), "{what}: for an operation that does not cut along lines");
+    }
+}
+
 /// A square from `x` to `x + 10` without a fill or stroke.
 fn bare_sq(id: u64, x: f64) -> Arc<Node> {
     let mut n = (*sq(id, x, Color::BLACK)).clone();
