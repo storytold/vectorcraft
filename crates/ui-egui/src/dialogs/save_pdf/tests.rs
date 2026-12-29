@@ -225,6 +225,30 @@ fn confirm_runs_export_pdf_with_the_dialog_options() {
     assert!(app.ui.status.starts_with("Saved /tmp/out.pdf"), "{}", app.ui.status);
 }
 
+/// If opening a saved PDF with its system viewer fails, try the browser instead.
+#[test]
+fn a_failed_system_pdf_viewer_falls_back_to_the_file_url() {
+    let (mut app, written) = app();
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let seen = opened.clone();
+    app.services.open_file = Some(Box::new(move |path| {
+        seen.borrow_mut().push(path.to_owned());
+        Err("no system viewer available".into())
+    }));
+    let path = "/tmp/a proof (100%).pdf";
+    app.run("ui.savePdfDialog", json!({"path": path})).unwrap();
+    set_field(&app, "viewAfterSaving", json!(true));
+    confirm(&mut app);
+    assert!(!is_open(&app), "the PDF was saved");
+    let w = written.borrow();
+    assert_eq!(w.len(), 1);
+    assert_eq!(w[0].0, path);
+    assert!(w[0].1.starts_with(b"%PDF"));
+    assert_eq!(*opened.borrow(), [std::path::absolute(path).unwrap().to_string_lossy().into_owned()]);
+    let url = app.pending_url.as_deref().expect("the browser is the fallback viewer");
+    assert!(url.starts_with("file:///") && url.ends_with("/tmp/a%20proof%20%28100%25%29.pdf"), "{url}");
+}
+
 /// Opened for a page of the art's bounds (Export As with Use Artboards off), the dialog has no
 /// artboard choice, and OK writes one page of the art's bounds with its options, a saved preset
 /// and View PDF after Saving included.
