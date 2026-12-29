@@ -169,6 +169,8 @@ impl Reader<'_> {
 
 #[cfg(test)]
 mod tests {
+    use std::borrow::Cow;
+
     use super::super::Sheet;
     use super::*;
 
@@ -202,7 +204,7 @@ mod tests {
         let deleted = [0x00, 0x08, 1];
         let chars = std::iter::once('\u{13}').chain(std::iter::repeat_n('\u{14}', before - 1)).chain(['\u{13}', '\u{15}']);
         let text: Vec<Char> = chars.zip(0..).map(|(c, fc)| (c, fc, 1, 0)).collect();
-        let run = |start: usize, end: usize, grpprl| Run { start: start as u32, end: end as u32, istd: 0, grpprl };
+        let run = |start: usize, end: usize, grpprl| Run { start: start as u32, end: end as u32, istd: 0, grpprl: Cow::Borrowed(grpprl) };
         let (chpx, papx) = ([run(before, before + 1, &deleted)], [run(0, before, &shared)]);
         let sheet = Sheet::default();
         let mut reader = Reader::new(&sheet, &[], &[]);

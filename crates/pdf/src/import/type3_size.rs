@@ -291,7 +291,7 @@ impl Ink {
             path.apply_affine(transform);
             let alone = self.bounds.is_none() && self.clips.is_empty();
             self.add(path.bounding_box());
-            self.outline = Some(path).filter(|_| alone);
+            self.outline = alone.then_some(path);
         }
     }
 }

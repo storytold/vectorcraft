@@ -1110,7 +1110,7 @@ fn a_plot_of_the_arts_bounds_leaves_out_a_placed_file_it_draws_nothing_of() {
         write(&src, &vectorcraft_format::save_file(&file));
         let mut s = session();
         s.execute("file.place", &json!({"path": src, "at": [300, 300]})).unwrap();
-        let bounds = |s: &Session| super::output_art_bounds(&s.doc().unwrap().doc, "hpgl");
+        let bounds = |s: &Session| super::output_art_bounds(&s.doc().unwrap().doc, "hpgl", Default::default());
         assert_eq!(bounds(&s).is_some(), measured, "{name} alone");
         let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
         let near = Rect::new(-30.0, -30.0, -10.0, -10.0);

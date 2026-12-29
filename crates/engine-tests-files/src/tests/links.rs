@@ -4511,7 +4511,7 @@ fn an_update_read_retries_only_targets_that_keep_their_links() {
     let r = s.execute("links.update", &call).unwrap();
     assert_eq!(r["updated"], json!([id.0]));
     let im = image(&s, id);
-    assert_eq!((im.link.unwrap().path, im.width), (other, 30));
+    assert_eq!((im.link.unwrap().path, im.width), (other.clone(), 30));
 
     s.execute("edit.undo", &json!({})).unwrap();
     s.execute("edit.undo", &json!({})).unwrap();

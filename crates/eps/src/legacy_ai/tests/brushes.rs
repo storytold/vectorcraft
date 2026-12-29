@@ -74,7 +74,8 @@ fn raster_effects_in_live_objects_are_left_out_with_a_warning() {
     let offset = effect("path.offsetPath", serde_json::json!({"offset": 5}), true);
     let mut doc = Document::new(300.0, 100.0);
     let square = shape(&mut doc, shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), red(), Paint::None);
-    let kinds: [fn(Vec<Arc<Node>>) -> NodeKind; 3] = [
+    type Make = fn(Vec<Arc<Node>>) -> NodeKind;
+    let kinds: [Make; 3] = [
         |content| NodeKind::Envelope {
             content,
             kind: Box::new(EnvelopeKind::Warp { style: "arc".into(), bend: 30.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }),

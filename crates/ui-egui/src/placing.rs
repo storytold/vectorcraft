@@ -39,6 +39,9 @@ use crate::dialogs::import_opens::Held;
 use crate::export_progress::Shown;
 use crate::sysclip::{ArtPaste, CopySource, DecodedCopy, SystemPaste};
 
+/// What runs after a relink, with the objects relinked since ([`Pending::links`]).
+type AfterRelink = Box<dyn FnOnce(&mut VectorcraftApp, BTreeSet<u64>) + Send>;
+
 /// What was read: one file to place (and where new art went when it was placed), the files to load
 /// the place cursor with (and whether they ask for their import options when placed), a bitmap
 /// to paste, a paste whose question was answered, the images to embed (and what embeds them), the
@@ -49,7 +52,7 @@ enum Read {
     Queue(QueueRead, bool),
     Embed(Box<EmbedRead>, Box<dyn FnOnce(&mut VectorcraftApp) + Send>),
     /// What was read, and what runs then, which gets the objects relinked since ([`Pending::links`]).
-    Relink(Box<RelinkRead>, Box<dyn FnOnce(&mut VectorcraftApp, BTreeSet<u64>) + Send>),
+    Relink(Box<RelinkRead>, AfterRelink),
     Update(Box<UpdateRead>, Box<dyn FnOnce(&mut VectorcraftApp) + Send>),
     Paste(Box<Paste>),
     Answered(Box<AnsweredPaste>),

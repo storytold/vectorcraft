@@ -257,7 +257,7 @@ impl Exporter<'_> {
         if !drawn.iter().any(|p| p.gradient) {
             return None;
         }
-        let Some(reach) = drawn.iter().map(|p| p.area).reduce(|a, b| a.union(b)) else { return false };
+        let reach = drawn.iter().map(|p| p.area).reduce(|a, b| a.union(b))?;
         let cell = compared_region(def, reach);
         let offsets = def.offsets_covering(cell);
         if offsets.is_empty() || offsets.len().saturating_mul(drawn.len()) > MAX_PIECES {

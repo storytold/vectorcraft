@@ -202,6 +202,11 @@ impl Session {
     pub fn selected_slice_ids(&self) -> Vec<NodeId> {
         self.active().map_or_else(Vec::new, DocState::selected_slice_ids)
     }
+    /// The layer the Layers panel targets when it is an object slice: its slice is then the only
+    /// selected one ([`Session::selected_slice_ids`]).
+    pub fn targeted_layer_slice(&self) -> Option<NodeId> {
+        self.active().and_then(|st| targeted_layer_slice(&st.doc, &st.selection))
+    }
 
     /// View → Hide Slices.
     pub fn slices_hidden(&self) -> bool {
