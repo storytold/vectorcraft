@@ -277,11 +277,10 @@ fn the_combined_previews_do_not_darken_below_an_overprinting_object_in_multiply(
         assert_ne!(multiplied(true), pixel(square(Paint::None, false)), "{what}: the cyan shows");
         // Type, whose characters overprint.
         let darkest = |blend, overprint| {
-            let fill = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
-            let style = CharStyle { font_family: "Source Sans 3".into(), size: 90.0, fill, overprint_fill: overprint, ..Default::default() };
+            let style = CharStyle { font_family: "Source Sans 3".into(), size: 90.0, fill: cyan(), overprint_fill: overprint, ..Default::default() };
             let text = Node::new(NodeId(903), NodeKind::Text(Box::new(TextObject::point(Point::new(10.0, 90.0), "H", style))));
             let shown = Renderer::new().render(&over_inks(blended(text, blend)), 100, 100, Affine::IDENTITY, &opts);
-            shown.pixels.as_chunks::<4>().0.iter().map(|p| [p[1], p[0], p[2]]).min().unwrap()
+            shown.pixels.as_chunks::<4>().0.iter().map(|p| [p[0], p[1], p[2]]).min().unwrap()
         };
         assert_eq!(darkest(BlendMode::Multiply, true), darkest(BlendMode::Multiply, false), "{what}: type");
         assert_ne!(darkest(BlendMode::Multiply, true), darkest(BlendMode::Normal, false), "{what}: type multiplies");
