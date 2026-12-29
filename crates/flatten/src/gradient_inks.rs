@@ -43,7 +43,7 @@ pub struct InkLayers {
     /// opacity mask, unless it is opaque.
     pub opacity: Option<Gradient>,
     /// Whether some colors look different than in the gradient: process colors with a spot ink in the
-    /// layer above, and the tints of a Perceptual gradient and between a Lab ink and white.
+    /// layer above, and the tints of a Perceptual gradient and of a Lab ink that fades.
     pub shifted: bool,
 }
 
@@ -157,6 +157,18 @@ fn mixes(d: &Document, g: &Gradient, names: &[String], cms: &Cms, intent: Intent
     let stops: Vec<Mix> = g.stops.iter().map(own).collect();
     let mut out = Vec::with_capacity(stops.len());
     if g.method == GradientMethod::Perceptual {
+        // Tints of one ink go by their lightness, as PDF export finds them.
+        if let [name] = names
+            && !stops.iter().any(Mix::prints_process)
+            && let Some(ink) = spot_color(d, name)
+            && let Some(tints) = g.ink_tints(&ink, &stops.iter().map(|m| m.spots[0]).collect::<Vec<_>>())
+        {
+            let mix = |(offset, tint, opacity): (f32, f32, f32)| -> Option<Mix> {
+                let color = d.tint_paint(name, tint)?.color()?;
+                Some(Mix { offset, opacity, color, spots: vec![tint], ..stops.first()?.clone() })
+            };
+            return tints.into_iter().map(mix).collect();
+        }
         for (offset, i, v, opacity) in g.ink_mixes()? {
             let a = stops.get(i)?;
             match stops.get(i + 1).filter(|_| v > 0.0) {
@@ -273,12 +285,13 @@ pub fn ink_layers(d: &Document, g: &Gradient, parts: InkParts) -> Option<InkLaye
     };
     let opacity = see_through.then(|| with_stops(g, stops.iter().map(|m| GradientStop::new(m.offset, Color::gray(1.0 - m.opacity))).collect()));
     let above = |w: &[Mix]| (0..names.len()).any(|i| layer_of[i] > 0 && w.iter().any(|m| m.spots[i] > NO_INK));
-    // White beside a Lab ink mixes with it on screen, and its tints in Lab.
+    // The gradient mixes a Lab ink with white or a lighter tint on screen, and a tint is a mix in Lab.
     let lab = |s: &GradientStop| s.swatch.as_ref().is_some_and(|n| matches!(spot_color(d, n), Some(Color::Lab { .. })));
-    let white = |s: &GradientStop| s.swatch.is_none() && is_white(&s.color);
-    let lab_to_white = g.stops.windows(2).any(|w| (lab(&w[0]) && white(&w[1])) || (white(&w[0]) && lab(&w[1])));
+    let fades =
+        |a: &GradientStop, b: &GradientStop| lab(a) && if b.swatch == a.swatch { b.tint != a.tint } else { b.swatch.is_none() && is_white(&b.color) };
+    let lab_fades = g.stops.windows(2).any(|w| fades(&w[0], &w[1]) || fades(&w[1], &w[0]));
     let shifted = (!names.is_empty() && !g.method.is_classic())
-        || lab_to_white
+        || lab_fades
         || stops.windows(2).any(|w| w[0].offset < w[1].offset && w.iter().any(Mix::prints_process) && above(w));
     Some(InkLayers { layers: (0..count).map(layer).collect(), opacity, shifted })
 }
