@@ -79,6 +79,9 @@ pub(super) struct FlattenReport {
     /// Whether the art being looked at keeps its geometry effects live: that of a symbol, and the tiles
     /// of a pattern that nothing drawn uses.
     pub keeps_live: bool,
+    /// Whether the object being looked at is a member of an object whose own live effects reshape its
+    /// members ([`super::reshapes_outlines`]).
+    pub reshaping: bool,
     pub blends_lost: BlendLosses,
     /// The object being staged whose image has nothing under it in an object that isolates its
     /// blending, so that it loses no blend mode.
@@ -107,6 +110,8 @@ pub(super) struct LiveRasterBudget {
     pub placements: usize,
     /// Can the images hold ink amounts, whose transparency is an opacity mask of its own?
     pub inks: bool,
+    /// Does staging make the images in opacity masks ([`Which::writes_masks`])?
+    pub masks: bool,
 }
 
 #[derive(Default)]
@@ -233,6 +238,7 @@ impl FlattenReport {
                 pixels: super::super::menucmds::MAX_PIXELS as u64,
                 placements: super::effects::MAX_IMAGE_DRAWS,
                 inks: which == Which::All,
+                masks: which.writes_masks(),
             },
             recolored_symbols: vec![],
             overridden_symbols: Default::default(),
@@ -245,6 +251,7 @@ impl FlattenReport {
             svg_previews: None,
             art_left: vectorcraft_render::effects::ArtAllowance::new(vectorcraft_doc::live::max_generated()),
             keeps_live: false,
+            reshaping: false,
             blends_lost: Default::default(),
             alone: None,
             prepared_masks: HashMap::new(),
@@ -262,7 +269,7 @@ impl FlattenReport {
         self.placed_rasters.clear();
         self.clear_prepared_masks();
         let enclosing = (self.defining, self.keeps_parts);
-        (self.defining, self.keeps_parts) = (true, self.overridden_symbols.contains(name));
+        (self.defining, self.keeps_parts) = (true, !pattern && self.overridden_symbols.contains(name));
         let source = if self.staging && !pattern { self.sized_from.get(name) } else { None };
         let definition = Definition { staged: self.staging, key: (pattern, source.map_or_else(|| name.to_owned(), String::clone)) };
         let around = self.definition.replace(definition);
@@ -298,13 +305,16 @@ impl FlattenReport {
     }
 
     /// Run `make` on the art of an opacity mask, which no plate separates: its images show it as the
-    /// canvas does. The mask is no element of a knockout group around the masked object.
+    /// canvas does. The mask is no element of a knockout group around the masked object, and the effects
+    /// around that object do not reshape it.
     pub fn in_mask<T>(&mut self, make: impl FnOnce(&mut Self) -> T) -> T {
         let spot_plates = std::mem::take(&mut self.spot_plates);
         let enclosing = std::mem::replace(&mut self.knocked_out, false);
+        let reshaping = std::mem::replace(&mut self.reshaping, false);
         let placed_rasters = std::mem::take(&mut self.placed_rasters);
         let made = make(self);
         self.placed_rasters = placed_rasters;
+        self.reshaping = reshaping;
         self.knocked_out = enclosing;
         self.spot_plates = spot_plates;
         made
@@ -562,6 +572,16 @@ mod tests {
         let (limited, _) =
             vectorcraft_doc::live::with_copy_room(10, || report.prepare_mask(&mask, |_| Some(Node::group(NodeId(5), vec![]))).unwrap());
         assert_eq!(limited.id, NodeId(5));
+    }
+
+    /// A pattern with the name of a symbol whose instances change its parts does not keep its parts.
+    #[test]
+    fn a_pattern_named_like_an_overridden_symbol_does_not_keep_its_parts() {
+        let mut report = FlattenReport::new(Which::All, &Document::new(10.0, 10.0));
+        report.overridden_symbols.insert("Mark".into());
+        assert!(report.in_definition(false, "Mark", |report| report.keeps_parts));
+        assert!(!report.in_definition(true, "Mark", |report| report.keeps_parts));
+        assert!(!report.keeps_parts);
     }
 
     #[test]
