@@ -1474,6 +1474,45 @@ mod tests {
         assert!(app.ui.status.contains("turn on Construction Guides first"), "{}", app.ui.status);
     }
 
+    /// A rotation step dialog keeps fractions and shows the closest allowed value before saving it.
+    #[test]
+    fn a_pick_of_a_rotation_step_asks_for_the_step() {
+        use craft::ui::contract::Role;
+
+        let mut app = app_on(Session::new());
+        app.session.prefs.rotation_angle_ticks = true;
+        let commands = [menus::smart_guides::TICK_STEP, menus::smart_guides::SHIFT_STEP];
+        for command in commands {
+            app.run(command, json!({"angle": 22.5})).unwrap();
+            pick(&mut app, command);
+            close_dialogs(&mut app, true);
+            assert_eq!(app.run(command, json!({})).unwrap(), json!({"angle": 22.5}), "OK with nothing changed keeps the step in use");
+
+            pick(&mut app, command);
+            let dialog = crate::tests::picks::open_dialogs(&app).pop().expect("the dialog").id;
+            crate::tests::picks::answer_dialog(&mut app, dialog, &[("angle", json!(11.25))], true);
+            assert!(!app.any_dialog_open());
+            assert_eq!(app.run(command, json!({})).unwrap(), json!({"angle": 11.25}), "{command}");
+        }
+        let prefs = &app.session.prefs;
+        assert_eq!([prefs.rotation_tick_step, prefs.rotation_shift_step], [11.25, 11.25]);
+
+        let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+        for command in commands {
+            pick(&mut panel.app(), command);
+            // Enter commits the typed field and leaves the corrected number in the open dialog.
+            panel.type_into("Angle", "181");
+            assert!(panel.app().any_dialog_open(), "{command}");
+            assert_eq!(panel.value_role("Angle", Role::SPIN_BUTTON).unwrap().parse::<f64>(), Ok(180.0));
+            assert_eq!(panel.app().run(command, json!({})).unwrap(), json!({"angle": 11.25}), "{command}");
+
+            panel.click("OK");
+            panel.frame();
+            assert!(!panel.app().any_dialog_open(), "{command}");
+            assert_eq!(panel.app().run(command, json!({})).unwrap(), json!({"angle": 180.0}), "{command}");
+        }
+    }
+
     /// Every palette command whose menu bar items all give it the same params does what a click on
     /// such an item does: with no document open, in an empty document and with one or several
     /// objects selected, the pick and the click leave the same dialog, undo steps and status. While
