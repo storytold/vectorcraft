@@ -1,7 +1,8 @@
 //! The blend modes that one image of a group, a layer, a symbol instance or a live object loses
 //! because of the art in it.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind};
@@ -22,7 +23,7 @@ pub(crate) fn members_lose_blend(doc: &Document, n: &Node) -> bool {
     }
     let own = effects::raster_effects(&n.appearance.effects);
     let looks = Looks { glow: blended_inner_glow(&own) && !white_background(&own), direct: draws_directly(&own) };
-    Members { doc, seen: HashSet::new(), changed_left: 1_000 }.inside(n, looks)
+    Members { doc, seen: HashSet::new(), changed_left: 1_000, transparency: HashMap::new() }.inside(n, looks)
 }
 
 /// What an object is looked at for.
@@ -41,6 +42,8 @@ struct Members<'a> {
     /// How many more instances that change their symbol's art are looked in. One past them counts as art
     /// that has what is looked for.
     changed_left: usize,
+    /// Image transparency by shared blob bytes for this traversal.
+    transparency: HashMap<*const Vec<u8>, bool>,
 }
 
 impl Members<'_> {
@@ -100,7 +103,28 @@ impl Members<'_> {
         let reaches = looks.direct && !n.isolate;
         let glow = (looks.glow || (reaches && blended_inner_glow(&own))) && !white_background(&own);
         let looks = Looks { glow, direct: reaches && draws_directly(&own) };
-        if paints_itself(n) { looks.glow && shows_behind(self.doc, n) } else { self.inside(n, looks) }
+        if paints_itself(n) { looks.glow && self.shows_behind(n) } else { self.inside(n, looks) }
+    }
+
+    /// Does `n`, a path, a compound path, type or an image, show the art behind it inside its outline? A
+    /// stroke does not cover that outline.
+    fn shows_behind(&mut self, n: &Node) -> bool {
+        if n.appearance.items.iter().any(covers) {
+            return false;
+        }
+        let painted = n.appearance.items.iter().any(effects::paints);
+        match &n.kind {
+            NodeKind::Path { .. } | NodeKind::Compound { .. } => painted,
+            NodeKind::Text(t) => {
+                let mut fills = t.runs.iter().map(|r| &r.style.fill).filter(|fill| !fill.is_none()).peekable();
+                let characters = fills.peek().is_some();
+                fills.any(see_through) || (painted && !characters)
+            }
+            NodeKind::Image(im) => self.doc.image_blob(im).is_some_and(|blob| {
+                blob.mime != "image/jpeg" && *self.transparency.entry(Arc::as_ptr(&blob.bytes)).or_insert_with(|| blob.has_transparency())
+            }),
+            _ => false,
+        }
     }
 }
 
@@ -138,23 +162,4 @@ fn white_background(own: &[RasterFx]) -> bool {
 /// Is `item` an opaque fill with hard edges?
 fn covers(item: &AppearanceItem) -> bool {
     effects::paints(item) && item.is_fill() && !translucent(item) && !soft_edges(&effects::raster_effects(item.effects()))
-}
-
-/// Does `n`, a path, a compound path, type or an image, show the art behind it inside its outline? A
-/// stroke does not cover that outline.
-fn shows_behind(doc: &Document, n: &Node) -> bool {
-    if n.appearance.items.iter().any(covers) {
-        return false;
-    }
-    let painted = n.appearance.items.iter().any(effects::paints);
-    match &n.kind {
-        NodeKind::Path { .. } | NodeKind::Compound { .. } => painted,
-        NodeKind::Text(t) => {
-            let mut fills = t.runs.iter().map(|r| &r.style.fill).filter(|fill| !fill.is_none()).peekable();
-            let characters = fills.peek().is_some();
-            fills.any(see_through) || (painted && !characters)
-        }
-        NodeKind::Image(im) => doc.image_blob(im).is_some_and(|blob| blob.mime != "image/jpeg" && blob.has_transparency()),
-        _ => false,
-    }
 }

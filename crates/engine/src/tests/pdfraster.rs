@@ -1176,6 +1176,7 @@ fn pdf_warns_of_blends_that_a_groups_inner_glow_makes_an_image_lose_in_its_membe
 
     for (what, mode, isolate, warned) in [
         ("opaque", "multiply", false, false),
+        ("filtered", "multiply", false, true),
         ("half opaque", "multiply", false, true),
         ("half opaque", "multiply", true, false),
         ("half opaque", "normal", false, false),
@@ -1195,6 +1196,13 @@ fn pdf_warns_of_blends_that_a_groups_inner_glow_makes_an_image_lose_in_its_membe
             "half-transparent PNG" => inner_glow_image_member(&mut d, true),
             _ => square,
         };
+        if what == "filtered" {
+            let xml = concat!(
+                r#"<filter id="f"><feComponentTransfer in="SourceGraphic">"#,
+                r#"<feFuncA type="linear" slope="0.5"/></feComponentTransfer></filter>"#,
+            );
+            member.appearance.fill_mut().unwrap().effects.push(Effect { id: effects::SVG_FILTER.into(), params: json!({"xml": xml}), visible: true });
+        }
         if what.starts_with("half opaque") || what == "hidden" {
             member.opacity = 0.5;
         }

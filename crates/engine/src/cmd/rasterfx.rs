@@ -1463,10 +1463,11 @@ fn translucent(item: &AppearanceItem) -> bool {
     item.opacity() < 1.0 || see_through(item.paint())
 }
 
-/// Do raster effects `fx` leave what they apply to translucent along its edges, as a Gaussian Blur or
-/// a Feather with a positive radius does?
+/// Does the effect stack in `fx` leave what it applies to faded, cleared, or spread?
+/// A Rasterize effect on white ends any softness from earlier effects.
+/// Shadows and outer glows do not count. Every SVG filter counts regardless of what it does to the alpha.
 fn soft_edges(fx: &[RasterFx]) -> bool {
-    fx.iter().any(|fx| matches!(fx, RasterFx::GaussianBlur { radius, .. } | RasterFx::Feather { radius, .. } if *radius > 0.0))
+    fx.iter().filter(|fx| !fx.is_below()).fold(false, |soft, fx| effects::paints_silhouette(soft, std::slice::from_ref(fx)))
 }
 
 /// Does an Inner Glow with a blend mode, of `n` or of a fill or stroke of it, blend with the art under
