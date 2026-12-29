@@ -666,6 +666,7 @@ pub(crate) fn repeated_each_params(p: &Value, coord_limit: f64) -> Value {
     } else if seed_overflow(p).is_some() {
         params["seed"] = json!(u64::MAX);
     }
+    // test-lint: allow ignored-type Transform Each has run with these params, and it refuses a `relative` of another type
     for (key, limit) in each_limits(bool_or(p, "relative", true), coord_limit) {
         if let Some(v) = number(key).filter(|v| v.abs() > limit) {
             params[key] = json!(limit.copysign(v));
@@ -695,13 +696,13 @@ fn each_numbers(p: &Value, relative: bool) -> Result<[Option<f64>; 4]> {
 /// limit, which is wider than the canvas: every object would leave the drawing area, and the error says
 /// so instead of naming the range. A scale, a turn, a reflection or a Random share could keep an object
 /// there, and without Transform Objects only pattern tiles move, so then the error names the range.
-fn moves_off_canvas(doc: &vectorcraft_doc::Document, p: &Value) -> bool {
+/// `turned` is whether it also rotates, reflects or has Random on.
+fn moves_off_canvas(doc: &vectorcraft_doc::Document, p: &Value, relative: bool, turned: bool) -> bool {
     let reach = transform_each_move_limit(doc.coord_limit());
     let far = |key: &str| p.get(key).and_then(Value::as_f64).is_some_and(|v| v.abs() > reach);
     // A scale left out keeps the size, and so does 100% with Relative.
-    let same = bool_or(p, "relative", true).then_some(100.0);
+    let same = relative.then_some(100.0);
     let full_size = ["scaleH", "scaleV"].iter().all(|key| p.get(key).and_then(Value::as_f64).is_none_or(|v| Some(v) == same));
-    let turned = f64_or(p, "rotate", 0.0) != 0.0 || ["reflectX", "reflectY", "random"].iter().any(|key| bool_or(p, key, false));
     let only_moves = full_size && !turned && super::object::transforms_objects(p);
     only_moves && !super::is_reading_saved_step() && !doc.canvas.is_infinite() && (far("moveH") || far("moveV"))
 }
@@ -751,21 +752,21 @@ fn transform_each_as(s: &mut Session, p: &Value, label: &str) -> Result<Value> {
     // (`relative: false`, the dialog's Absolute) takes each object to the width and height given,
     // a side left out staying as it is.
     let relative = switch_or(p, "relative", true, "object.transformEach")?;
-    if moves_off_canvas(&s.doc()?.doc, p) {
+    let rot = f64_or(p, "rotate", 0.0);
+    let rx = switch_or(p, "reflectX", false, "object.transformEach")?;
+    let ry = switch_or(p, "reflectY", false, "object.transformEach")?;
+    let random = switch_or(p, "random", false, "object.transformEach")?;
+    let copy = switch_or(p, "copy", false, "object.transformEach")?;
+    let switches = ["strokes", "corners", "objects", "patterns", "symbolArtStrokes", "repeaterExtent", "repeaterExtentDefault"];
+    check_switches(p, &switches, "object.transformEach")?;
+    if moves_off_canvas(&s.doc()?.doc, p, relative, rot != 0.0 || rx || ry || random) {
         // As the check of the moved art words it, so that a commit after a refused preview reports it.
         return Err(EngineError::Other(crate::OFF_DRAWING_AREA_ERR.into()));
     }
     let [sh, sv, mh, mv] = each_numbers(p, relative)?;
     let (sh, sv) = if relative { (sh.or(Some(100.0)), sv.or(Some(100.0))) } else { (sh, sv) };
     let (mh, mv) = (mh.unwrap_or(0.0), mv.unwrap_or(0.0));
-    let rot = f64_or(p, "rotate", 0.0);
-    let rx = switch_or(p, "reflectX", false, "object.transformEach")?;
-    let ry = switch_or(p, "reflectY", false, "object.transformEach")?;
-    let random = switch_or(p, "random", false, "object.transformEach")?;
     let refi = each_reference(p)?;
-    let copy = switch_or(p, "copy", false, "object.transformEach")?;
-    let switches = ["strokes", "corners", "objects", "patterns", "symbolArtStrokes", "repeaterExtent", "repeaterExtentDefault"];
-    check_switches(p, &switches, "object.transformEach")?;
     let objects = super::object::transforms_objects(p);
     if sh == Some(0.0) || sv == Some(0.0) {
         return Err(bad("object.transformEach", "scale must be non-zero"));
