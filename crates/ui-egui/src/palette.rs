@@ -863,19 +863,43 @@ pub(crate) fn button_texts(app: &mut VectorcraftApp, ui: &egui::Ui, ids: &[Strin
 
 /// [`ButtonText`] of the entry `e`.
 fn button_text_of(e: &HelpEntry) -> ButtonText {
-    ButtonText { label: last_segment(e.label().as_str()).to_string(), name: full_name(e), command: e.command().clone() }
+    ButtonText { label: own_label(e).to_string(), name: full_name(e), command: e.command().clone() }
 }
 
 /// The full name of the entry `e` in the interface language: its menu path and its label.
 fn full_name(e: &HelpEntry) -> String {
-    let path: Vec<&str> = e.path().iter().map(|p| p.as_str()).collect();
-    // A label that already starts with its menu path (a plug-in command's) is the full name.
-    let joined = path.join(" › ");
-    let full = e.label().as_str();
-    if path.is_empty() || full.starts_with(&format!("{joined} › ")) { full.to_string() } else { format!("{joined} › {full}") }
+    let (path, label) = path_and_label(e);
+    if path.is_empty() { label.to_string() } else { format!("{path} › {label}") }
 }
 
-/// The label at the end of the full name `name`, without the menu path in front of it and without a closing ellipsis.
+/// The label of the entry `e` in the interface language without its menu path and without a closing ellipsis. A
+/// plug-in's label can have ` › ` in it and stays whole.
+fn own_label(e: &HelpEntry) -> &str {
+    without_ellipsis(path_and_label(e).1.trim_end())
+}
+
+/// The menu path of the entry `e` and its label without that path. A row whose home shows its path, alone or with the
+/// label of its menu item, has left the path out of its label: a label that starts with the same words is a plug-in's own.
+/// The item does not have the id that a result with another's name shows ([`distinct_names`]).
+fn path_and_label(e: &HelpEntry) -> (String, &str) {
+    let path = e.path().iter().map(|p| p.as_str()).collect::<Vec<_>>().join(" › ");
+    let label = e.label().as_str();
+    let left_out = e.home().is_some_and(|home| {
+        let home = home.as_str();
+        let unkeyed = e.ids().first().and_then(|id| label.strip_suffix(&format!(" ({id})"))).unwrap_or(label);
+        home == path || after_path(home, &path).is_some_and(|item| [label, unkeyed].map(without_ellipsis).contains(&without_ellipsis(item)))
+    });
+    let own = if left_out { label } else { after_path(label, &path).unwrap_or(label) };
+    (path, own)
+}
+
+/// What follows the menu path `path` in `text`; none when `text` does not start with that path.
+fn after_path<'a>(text: &'a str, path: &str) -> Option<&'a str> {
+    text.strip_prefix(path)?.strip_prefix(" › ")
+}
+
+/// The label at the end of a built-in result's full name `name`, without the menu path in front of it and without a
+/// closing ellipsis. For a plug-in's result, whose label can have ` › ` in it, see [`own_label`].
 fn last_segment(name: &str) -> &str {
     let name = name.trim_end();
     without_ellipsis(name.rsplit(" › ").next().unwrap_or(name))
@@ -1448,6 +1472,45 @@ mod tests {
         pick(&mut app, command);
         assert!(!app.any_dialog_open());
         assert!(app.ui.status.contains("turn on Construction Guides first"), "{}", app.ui.status);
+    }
+
+    /// A rotation step dialog keeps fractions and shows the closest allowed value before saving it.
+    #[test]
+    fn a_pick_of_a_rotation_step_asks_for_the_step() {
+        use craft::ui::contract::Role;
+
+        let mut app = app_on(Session::new());
+        app.session.prefs.rotation_angle_ticks = true;
+        let commands = [menus::smart_guides::TICK_STEP, menus::smart_guides::SHIFT_STEP];
+        for command in commands {
+            app.run(command, json!({"angle": 22.5})).unwrap();
+            pick(&mut app, command);
+            close_dialogs(&mut app, true);
+            assert_eq!(app.run(command, json!({})).unwrap(), json!({"angle": 22.5}), "OK with nothing changed keeps the step in use");
+
+            pick(&mut app, command);
+            let dialog = crate::tests::picks::open_dialogs(&app).pop().expect("the dialog").id;
+            crate::tests::picks::answer_dialog(&mut app, dialog, &[("angle", json!(11.25))], true);
+            assert!(!app.any_dialog_open());
+            assert_eq!(app.run(command, json!({})).unwrap(), json!({"angle": 11.25}), "{command}");
+        }
+        let prefs = &app.session.prefs;
+        assert_eq!([prefs.rotation_tick_step, prefs.rotation_shift_step], [11.25, 11.25]);
+
+        let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+        for command in commands {
+            pick(&mut panel.app(), command);
+            // Enter commits the typed field and leaves the corrected number in the open dialog.
+            panel.type_into("Angle", "181");
+            assert!(panel.app().any_dialog_open(), "{command}");
+            assert_eq!(panel.value_role("Angle", Role::SPIN_BUTTON).unwrap().parse::<f64>(), Ok(180.0));
+            assert_eq!(panel.app().run(command, json!({})).unwrap(), json!({"angle": 11.25}), "{command}");
+
+            panel.click("OK");
+            panel.frame();
+            assert!(!panel.app().any_dialog_open(), "{command}");
+            assert_eq!(panel.app().run(command, json!({})).unwrap(), json!({"angle": 180.0}), "{command}");
+        }
     }
 
     /// Every palette command whose menu bar items all give it the same params does what a click on
@@ -2264,6 +2327,51 @@ mod tests {
         let [object, plugins, open] = ["Object", "Plug-ins", "Open"].map(|s| crate::i18n::tr(de, s));
         assert_ne!(open, "Open", "German translates the app's Open");
         assert_eq!(gone.name(de), format!("{object} › {plugins} › Batch › Output › Open"));
+    }
+
+    /// A toolbar button shows the whole label of a plug-in's result that has ` › ` in it, also one that starts with
+    /// the title of the menu that holds it, and the full name has the menu path once.
+    #[test]
+    fn a_plugins_button_shows_its_whole_label() {
+        use vectorcraft_plugins::wat as tpl;
+        let _names = crate::tests::SHARED_PLUGIN_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+        let id = "test.UI.palette_button_label";
+        let manifest = format!(
+            r#"{{"id":"{id}","name":"Batch › Output","version":"1","api":2,"kind":"filter","commands":[{{"id":"crop","label":"Crop › Preview"}},
+                {{"id":"put","label":"Object › Lift","menu":{{"path":["Object"]}}}}]}}"#
+        );
+        vectorcraft_plugins::registry::install_bytes(&wat::parse_str(tpl::returning(&manifest, r#"{"objects":[]}"#)).unwrap()).unwrap();
+        crate::i18n::set_current(Lang::EN);
+        let entries = entries(&app_on(Session::new()), Lang::EN);
+        vectorcraft_plugins::registry::remove(id);
+        let button = |key: &str| {
+            let text = button_text_of(entry(&entries, key));
+            (text.label, text.name)
+        };
+        let shown = |label: &str, name: &str| (label.to_string(), name.to_string());
+        assert_eq!(button(&format!("plugin.{id}.crop")), shown("Crop › Preview", "Object › Plug-ins › Batch › Output › Crop › Preview"));
+        assert_eq!(button(&format!("plugin.{id}.put")), shown("Object › Lift (Batch › Output)", "Object › Object › Lift (Batch › Output)"));
+        assert_eq!(button(&format!("plugin:{id}")), shown("Batch › Output", "Object › Plug-ins › Batch › Output › Batch › Output"));
+    }
+
+    /// A row that keeps its menu path in its label gives a button the label after that path, without its ellipsis.
+    #[test]
+    fn a_button_leaves_out_the_menu_path_its_row_shows() {
+        let row = HelpEntry::new(CommandRef::new("test.row"), "File › Export › Large…").with_path(["File".to_string()]).with_home("No menu item");
+        let text = button_text_of(&row);
+        assert_eq!((text.label.as_str(), text.name.as_str()), ("Export › Large", "File › Export › Large…"));
+        // The home names the item, so the label has no path in front of it: alone, with the id after it that makes its
+        // name distinct, and with that id as a part of the item's own label.
+        for (label, item) in
+            [("File › Large", "File › Large…"), ("File › Large (test.row)", "File › Large…"), ("File › Large (test.row)", "File › Large (test.row)…")]
+        {
+            let row = HelpEntry::new(CommandRef::new("test.row"), label)
+                .with_path(["File".to_string()])
+                .with_home(format!("File › {item}"))
+                .with_ids(["test.row"]);
+            let text = button_text_of(&row);
+            assert_eq!((text.label, text.name), (label.to_string(), format!("File › {label}")));
+        }
     }
 
     /// A filter whose name the UI language translates shows the translation, English included, and

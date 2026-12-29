@@ -31,6 +31,7 @@ mod depth;
 mod layout;
 mod plates;
 mod settings;
+mod tiles;
 mod tiling;
 
 use std::borrow::Cow;
@@ -269,8 +270,13 @@ fn prepare_art<'a>(doc: &'a Document, set: &PrintSettings) -> (Cow<'a, Document>
         let baked = if separations { vectorcraft_effects::keeping_spot_blends(bake) } else { bake() };
         baked.unwrap_or(kept)
     };
-    // Keep the source inks of baked mesh pieces when the output device makes the plates.
-    let mut d = if set.output.mode == OutputMode::InRip { vectorcraft_doc::symbol_overrides::with_source_inks(bake) } else { bake() };
+    // Composite pages keep the source meshes of baked pieces, for the plates of those that overprint.
+    // Keep their source inks too when the output device makes the plates.
+    let mut d = match set.output.mode {
+        OutputMode::Separations => bake(),
+        OutputMode::InRip => vectorcraft_doc::with_mesh_sources(|| vectorcraft_doc::symbol_overrides::with_source_inks(bake)),
+        OutputMode::Composite => vectorcraft_doc::with_mesh_sources(bake),
+    };
     composite_overprints(&mut d, set);
     let losses = separation_overprint_black(&mut d, set);
     (Cow::Owned(d), losses)
@@ -730,9 +736,11 @@ impl Placing {
         // The group that replaces the live object is no longer drawn as live art, whose groups the PDF
         // writer paints, so the groups in it are painted here. The object stays live when that does
         // not fit.
-        let expanded = vectorcraft_doc::symbol_overrides::with_source_inks(|| {
-            let (mut g, _) = vectorcraft_effects::expanded_live_group_charged(Some(doc), n, &mut generation_left)?;
-            vectorcraft_effects::paint_groups_charged(doc, &mut g, &mut generation_left).then_some(g)
+        let expanded = vectorcraft_doc::with_mesh_sources(|| {
+            vectorcraft_doc::symbol_overrides::with_source_inks(|| {
+                let (mut g, _) = vectorcraft_effects::expanded_live_group_charged(Some(doc), n, &mut generation_left)?;
+                vectorcraft_effects::paint_groups_charged(doc, &mut g, &mut generation_left).then_some(g)
+            })
         });
         self.generation_left -= limit - generation_left;
         let mut g = self.check_limit(expanded)?;
@@ -1210,10 +1218,19 @@ pub struct PrintPlan<'a> {
 pub fn plan<'a>(doc: &'a Document, opts: &PrintOptions) -> Result<PrintPlan<'a>, PdfError> {
     vectorcraft_doc::cancel::check().map_err(|_| PdfError::Cancelled)?;
     let set = &opts.settings;
-    let job = Job::new(doc, set, opts.postscript)?;
+    let mut job = Job::new(doc, set, opts.postscript)?;
+    let mut overprinting_tiles = BTreeSet::new();
+    if opts.postscript
+        && set.output.mode == OutputMode::Separations
+        && let Some((copied, names)) = tiles::overprinting_tiles(&job.doc)
+    {
+        job.doc = Cow::Owned(copied);
+        overprinting_tiles = names;
+    }
     let title = opts.title.clone().unwrap_or_else(|| job.doc.title.clone());
     let created = opts.created.or_else(vectorcraft_doc::metadata::output_time);
-    let sep = Separator::new(&job.doc, set, opts.postscript);
+    let mut sep = Separator::new(&job.doc, set, opts.postscript);
+    sep.overprinting_tiles = overprinting_tiles;
     let inks: Vec<_> = (0..job.plates.len()).filter_map(|p| job.ink(Some(p))).collect();
     let process_images = sep.psd_process_images(inks.iter().filter(|i| !i.spot).map(|i| i.name.as_str())).map_err(|_| PdfError::Cancelled)?;
     let plates: Vec<Document> = inks.into_iter().map(|i| sep.plate_cancellable(&i.name, &process_images)).collect::<Result<_, _>>()?;

@@ -764,13 +764,14 @@ fn needs_full_size(n: &Node) -> bool {
 /// of those whose art draws a blend, has an opacity mask that isn't linked to its object, or has an
 /// envelope that bends pattern tiles ([`bends_tiles`]): in the art itself, its opacity masks' art, a
 /// file it places (`files`), or the art of a symbol that one of these shows, at any depth. A symbol
-/// whose art shows one with guides is among them too.
-pub(in crate::ai_editing) fn symbols_at_full_size(doc: &Document, files: &mut FileBlends) -> HashSet<String> {
+/// whose art shows one with guides is among them too. So are those in `shaped`, whose effects are
+/// applied where an instance puts the art ([`super::expanded::ShapedSymbols`]).
+pub(in crate::ai_editing) fn symbols_at_full_size(doc: &Document, shaped: &HashSet<&String>, files: &mut FileBlends) -> HashSet<String> {
     // The symbols whose art shows each symbol.
     let mut shown_by: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut todo: Vec<&str> = vec![];
     for s in &doc.symbols {
-        let mut holds = doc.symbol_nine_slice(&s.name).is_some();
+        let mut holds = doc.symbol_nine_slice(&s.name).is_some() || shaped.contains(&s.name);
         walk_with_masks(&s.art, &mut |n| {
             holds |= match &n.kind {
                 NodeKind::Blend { .. } => true,
@@ -1091,7 +1092,7 @@ mod tests {
             let repeat = Arc::new(Node::new(doc.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![envelope.clone()], 8.0, 12.0))));
             doc.symbols.push(Symbol { name: "Bent".into(), art: envelope.clone(), dynamic: false });
             let mut files = FileBlends::default();
-            let symbols = symbols_at_full_size(&doc, &mut files);
+            let symbols = symbols_at_full_size(&doc, &HashSet::new(), &mut files);
             assert_eq!(symbols.contains("Bent"), full, "{what}");
             let counted = counted_at_full_size(&doc, std::slice::from_ref(&repeat), &symbols, &mut files, 0.1);
             assert_eq!([repeat.id, envelope.id].map(|id| counted.contains_key(&id)), [full; 2], "{what}");
@@ -1123,7 +1124,7 @@ mod tests {
             for (room, fits) in [(4, true), (3, false)] {
                 let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
                 (w.symbols_live, w.canvas_scale, w.mask_canvas_scale) = (false, 10.0, 10.0);
-                w.full_size_symbols = symbols_at_full_size(&doc, &mut w.file_blends);
+                w.full_size_symbols = symbols_at_full_size(&doc, &HashSet::new(), &mut w.file_blends);
                 w.symbol_nodes = MAX_SYMBOL_NODES - room;
                 w.node(n);
                 assert_eq!(MAX_SYMBOL_NODES - w.symbol_nodes, if fits { 0 } else { room }, "{what}, room for {room}");

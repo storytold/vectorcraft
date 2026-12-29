@@ -3,7 +3,8 @@
 //! the same undo transaction. Rendering and exporters only see ordinary groups and paths.
 use super::pathops::Beside;
 use super::{
-    CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, has_doc, id_param, number_or, object_param, point_param, switch_or,
+    CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, has_doc, id_param, number_or, object_param, point_param,
+    recorded_switch_or, switch_or,
 };
 use craft_geom::{FillRule, PathData, Point, Rect, Shape as _};
 use craft_pathops as po;
@@ -47,7 +48,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release Shaper Group",
             ["Object", "Shaper"],
             None,
-            "{id? (default: selection)} restore the original paths, which take the text wrap options of the group when it has some → {ids}",
+            "{id? (default: selection; a group that is hidden, locked or on a locked artboard is refused)} restore the original paths, which take the text wrap options of the group when it has some → {ids}",
             has_doc,
             release
         ),
@@ -56,7 +57,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Shaper Group",
             ["Object", "Shaper"],
             None,
-            "{id? (default: selection)} keep the visible result as ordinary paths → {id}",
+            "{id? (default: selection; a group that is hidden, locked or on a locked artboard is refused)} keep the visible result as ordinary paths → {id}",
             has_doc,
             expand
         ),
@@ -947,7 +948,7 @@ fn source_at(node: &Node, point: Point, masks: &AncestorClips, shown: bool) -> R
 fn select(s: &mut Session, p: &Value) -> Result<Value> {
     let point = point_param(p, "point").filter(|p| finite(*p)).ok_or_else(|| bad("shaper.select", "missing point"))?;
     let st = s.doc()?;
-    let source = switch_or(p, "source", false, "shaper.select")?;
+    let source = recorded_switch_or(p, "source", false, "shaper.select")?;
     let tolerance = number_or(p, "tolerance", 3.0, "shaper.select")?;
     if !tolerance.is_finite() || !(0.0..=1000.0).contains(&tolerance) {
         return Err(bad("shaper.select", "invalid tolerance"));
@@ -1004,6 +1005,7 @@ fn target(s: &Session, p: &Value, cmd: &str) -> Result<NodeId> {
         .or_else(|| s.active().and_then(|d| d.selection.objects.first().copied()))
         .ok_or_else(|| bad(cmd, "select a Shaper group"))?;
     s.doc()?.doc.node(id).filter(|n| n.extras().shaper.is_some()).ok_or_else(|| bad(cmd, "select a Shaper group"))?;
+    super::edit::check_named_editable(s, p, &[id], cmd)?;
     Ok(id)
 }
 fn release(s: &mut Session, p: &Value) -> Result<Value> {
