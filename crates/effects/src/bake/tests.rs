@@ -640,8 +640,9 @@ fn an_adjustment_recolors_the_shaded_faces_of_3d_and_vector_bevel() {
             assert!(shades.len() > 1, "{what}: {shades:?}");
             assert_eq!(inverted.len(), plain.len(), "{what}");
             for (got, from) in inverted.iter().zip(&plain) {
-                let off = got.iter().zip(from).map(|(a, b)| (a + b - 1.0).abs()).fold(0.0, f32::max);
-                assert!(off < 1e-3, "{what}: {from:?} became {got:?}");
+                for (a, b) in got.iter().zip(from) {
+                    assert!((a + b - 1.0).abs() < 1e-3, "{what}: {from:?} became {got:?}");
+                }
             }
         }
     }
@@ -702,8 +703,9 @@ fn an_adjustment_recolors_the_fallback_faces_of_rendered_revolve() {
         assert!(shades.len() > 1, "{shades:?}");
         assert_eq!(inverted.len(), plain.len());
         for (got, from) in inverted.iter().zip(&plain) {
-            let off = got.to_rgb().into_iter().zip(from.to_rgb()).map(|(a, b)| (a + b - 1.0).abs()).fold(0.0, f32::max);
-            assert!(off < 1e-3, "{from:?} became {got:?}");
+            for (a, b) in got.to_rgb().into_iter().zip(from.to_rgb()) {
+                assert!((a + b - 1.0).abs() < 1e-3, "{from:?} became {got:?}");
+            }
         }
     }
 }
