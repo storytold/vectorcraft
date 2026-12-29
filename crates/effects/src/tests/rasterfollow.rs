@@ -5172,6 +5172,13 @@ fn crop_marks_go_around_the_art_of_a_3d_effect() {
         let [copy, original] = marks[..] else { panic!("{mode} {kind}: marks on both copies: {marks:?}") };
         let double = (copy.width() - 2.0 * original.width()).abs() < 1e-6 && (copy.height() - 2.0 * original.height()).abs() < 1e-6;
         assert!(double, "{mode} {kind}: {copy:?} is not twice as large as {original:?}");
+        // With a turned copy, both sets together go around what the object draws without Crop Marks.
+        let turned = || transform(json!({"rotate": 90, "moveV": 300, "copies": 1}));
+        let solids = crate::three_d_bounds_art_in(Some(&d), &object(vec![solid(), turned()])).unwrap();
+        let drawn = crate::evaluate_container(Some(&d), &solids).unwrap().visual_bounds().unwrap();
+        let marks = marks_of_each_copy(&crate::crop_marks_art(Some(&d), &object(vec![solid(), crop_marks(), turned()])).unwrap());
+        let [copy, original] = marks[..] else { panic!("{mode} {kind}: marks on the turned copy and the original: {marks:?}") };
+        assert!(rects_near(&[copy.union(original)], &[framed(drawn, 1.0)]), "{mode} {kind}: {copy:?} and {original:?}, not around {drawn:?}");
         assert_marks_at_each_depth(&object(vec![solid(), moved()]), by(40.0));
     }
 }
@@ -5419,6 +5426,65 @@ fn each_copy_in_perspective_has_its_crop_marks_on_the_plane() {
     }
 }
 
+/// The marks on a turned copy of a symbol instance in perspective are turned with it on the plane.
+#[test]
+fn a_turned_copy_in_perspective_has_its_crop_marks_around_it() {
+    let mut d = Document::new(800.0, 800.0);
+    let upright = shapes::rectangle(Rect::new(-10.0, -20.0, 10.0, 20.0));
+    let art = Node::path(NodeId(900), upright, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+    let turned = transform(json!({"rotate": 90, "moveH": 300, "copies": 1}));
+    let (n, _) = instance(401, vec![crop_marks(), turned]);
+    let want = [marks_on_plane(Rect::new(330.0, 40.0, 370.0, 60.0)), marks_on_plane(Rect::new(40.0, 30.0, 60.0, 70.0))];
+    let marks = marks_of_each_copy(&crate::crop_marks_art(Some(&d), &in_perspective(n)).unwrap());
+    assert!(rects_near(&marks, &want), "{marks:?}, expected {want:?}");
+}
+
+/// Copies of an object in perspective or with a 3D effect have no marks of their own when the object has a
+/// linked opacity mask, or when it is drawn without its copies. One set goes around the original.
+#[test]
+fn copies_without_crop_marks_of_their_own_leave_one_set_around_the_original() {
+    let mut d = Document::new(800.0, 800.0);
+    let (_, art) = instance(401, vec![]);
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+    let solid = fx("threeD.extrude", json!({"depth": 60, "rotationX": 0, "rotationY": 30, "rotationZ": 0, "render": {"mode": "shaded"}}));
+    let placed = |effects: Vec<Effect>| in_perspective(instance(401, effects).0);
+    let built = |effects: Vec<Effect>| square(398, [vec![solid.clone()], effects].concat());
+    let objects: [(&str, Make); _] = [("in perspective", &placed), ("with a 3D effect", &built)];
+    for (what, object) in objects {
+        let copied = object(vec![crop_marks(), transform(json!({"moveH": 300, "copies": 1}))]);
+        let sets = |n: &Node| marks_of_each_copy(&crate::crop_marks_art(Some(&d), n).unwrap());
+        assert_eq!(sets(&copied).len(), 2, "{what}: marks on each copy");
+        let original = sets(&object(vec![crop_marks()]));
+        assert_eq!(original.len(), 1, "{what}: {original:?}");
+
+        let undrawn = vectorcraft_doc::live::without_copies(|| sets(&copied));
+        assert!(rects_near(&undrawn, &original), "{what}, drawn without its copies: {undrawn:?}, expected {original:?}");
+        let mut masked = copied;
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(square(430, vec![]), true)));
+        let masked = sets(&masked);
+        assert!(rects_near(&masked, &original), "{what}, with a linked mask: {masked:?}, expected {original:?}");
+    }
+}
+
+/// When the effect budget stops the copies of a symbol instance in perspective, one set of marks goes around
+/// the original.
+#[test]
+fn copies_in_perspective_past_the_budget_leave_one_set_of_crop_marks() {
+    let mut d = Document::new(800.0, 800.0);
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(path_node(900, wavy(30_000), vec![])) });
+    let (n, _) = instance(401, vec![crop_marks(), transform(json!({"moveV": 50, "copies": 1000}))]);
+    let drawn = marks_of_each_copy(&crate::reshape::own_effects_art(Some(&d), &n).unwrap()).len();
+    assert!(drawn > 1 && drawn < 1001, "{drawn}");
+
+    let original = in_perspective(instance(401, vec![crop_marks()]).0);
+    let want = marks_of_each_copy(&crate::crop_marks_art(Some(&d), &original).unwrap());
+    let marks = marks_of_each_copy(&crate::crop_marks_art(Some(&d), &in_perspective(n)).unwrap());
+    assert_eq!(marks.len(), 1, "{marks:?}");
+    assert!(rects_near(&marks, &want), "{marks:?}, expected {want:?}");
+}
+
+/// Art that a clip group in the symbol hides can be past the horizon: only what the clipping path shows counts.
 #[test]
 fn clipped_symbol_copies_keep_their_crop_marks_at_the_horizon() {
     let mut d = Document::new(800.0, 800.0);
@@ -5441,6 +5507,24 @@ fn clipped_symbol_copies_keep_their_crop_marks_at_the_horizon() {
     assert!(rects_near(&marks, &want), "{marks:?}, expected {want:?}");
 }
 
+/// An object in a hidden group of a symbol draws nothing, so its 3D effect leaves the copies in perspective
+/// their own marks.
+#[test]
+fn a_hidden_3d_object_in_a_symbol_leaves_each_copy_in_perspective_its_crop_marks() {
+    let mut d = Document::new(800.0, 800.0);
+    let (n, shown) = instance(401, vec![crop_marks(), transform(json!({"moveH": 300, "copies": 1}))]);
+    let solid = square(902, vec![fx(crate::EXTRUDE, json!({"depth": 60, "rotationY": 30, "render": {"mode": "shaded"}}))]);
+    let mut hidden = group(903, vec![solid], vec![]);
+    hidden.visible = false;
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(group(904, vec![shown, hidden], vec![])) });
+    let flat = Rect::new(40.0, 40.0, 60.0, 60.0);
+    let want = [marks_on_plane(flat + Vec2::new(300.0, 0.0)), marks_on_plane(flat)];
+    let marks = marks_of_each_copy(&crate::crop_marks_art(Some(&d), &in_perspective(n)).unwrap());
+    assert!(rects_near(&marks, &want), "{marks:?}, expected {want:?}");
+}
+
+/// A symbol in perspective that shows a 3D object in a nested symbol has one set of marks, around the
+/// original without its copies.
 #[test]
 fn a_nested_symbol_with_a_3d_effect_has_one_set_of_crop_marks_in_perspective() {
     let mut d = Document::new(800.0, 800.0);
@@ -5555,6 +5639,18 @@ fn copies_beside_a_slanted_horizon_keep_their_crop_marks() {
     assert_eq!(sets(vec![crop_marks(), down, along]), 1, "a copy past the horizon");
 }
 
+/// Area type 905 in `frame` with characters that have no paint and a black frame fill that an effect of its
+/// own moves 300 pt to the right.
+fn moved_frame_fill(frame: Rect) -> Node {
+    let mut area = area_node(905, frame, vec![]);
+    let mut fill = FillLayer::new(Paint::solid(Color::BLACK));
+    fill.effects.push(transform(json!({"moveH": 300})));
+    let NodeKind::Text(t) = &mut area.kind else { panic!("expected area type") };
+    t.runs[0].style.fill = Paint::None;
+    t.type_path_paint = Some(Box::new(Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() }));
+    area
+}
+
 /// Characters without a paint beside a reshaped frame fill in a symbol do not widen the crop marks when the
 /// instance has a Transform effect of its own, on the instance, in groups, in perspective and on copies.
 #[test]
@@ -5565,13 +5661,7 @@ fn crop_marks_leave_out_unpainted_characters_in_a_symbol_instance_that_moves() {
     }
     let mut d = Document::new(800.0, 800.0);
     let frame = Rect::new(0.0, 0.0, 200.0, 150.0);
-    let mut area = area_node(905, frame, vec![]);
-    let mut fill = FillLayer::new(Paint::solid(Color::BLACK));
-    fill.effects.push(transform(json!({"moveH": 300})));
-    let NodeKind::Text(t) = &mut area.kind else { panic!("expected area type") };
-    t.runs[0].style.fill = Paint::None;
-    t.type_path_paint = Some(Box::new(Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() }));
-    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(area) });
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(moved_frame_fill(frame)) });
 
     let moved = || transform(json!({"moveH": 40}));
     let copied = || vec![crop_marks(), transform(json!({"moveV": 400, "copies": 1}))];
@@ -5608,13 +5698,7 @@ fn crop_marks_leave_out_unpainted_characters_under_a_painted_group_in_a_symbol()
     }
     let mut d = Document::new(800.0, 800.0);
     let frame = Rect::new(0.0, 0.0, 200.0, 150.0);
-    let mut area = area_node(905, frame, vec![]);
-    let mut fill = FillLayer::new(Paint::solid(Color::BLACK));
-    fill.effects.push(transform(json!({"moveH": 300})));
-    let NodeKind::Text(t) = &mut area.kind else { panic!("expected area type") };
-    t.runs[0].style.fill = Paint::None;
-    t.type_path_paint = Some(Box::new(Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() }));
-    d.symbols.push(Symbol { dynamic: false, name: "Inner".into(), art: Arc::new(area) });
+    d.symbols.push(Symbol { dynamic: false, name: "Inner".into(), art: Arc::new(moved_frame_fill(frame)) });
 
     let mut inner = instance_of("Inner", &[]);
     inner.id = NodeId(906);
@@ -5636,13 +5720,7 @@ fn a_symbols_second_crop_mark_stage_surrounds_both_painted_frames() {
     }
     let mut d = Document::new(800.0, 800.0);
     let frame = Rect::new(0.0, 0.0, 200.0, 150.0);
-    let mut area = area_node(905, frame, vec![]);
-    let mut fill = FillLayer::new(Paint::solid(Color::BLACK));
-    fill.effects.push(transform(json!({"moveH": 300})));
-    let NodeKind::Text(t) = &mut area.kind else { panic!("expected area type") };
-    t.runs[0].style.fill = Paint::None;
-    t.type_path_paint = Some(Box::new(Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() }));
-    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(area) });
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(moved_frame_fill(frame)) });
 
     let first = transform(json!({"moveV": 400, "copies": 1}));
     let second = transform(json!({"moveH": 500, "copies": 1}));

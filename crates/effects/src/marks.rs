@@ -554,7 +554,7 @@ fn marks_of_copies(art: &Node, n: &Node, t: usize) -> Option<Vec<Arc<Node>>> {
 ///
 /// `None` for other objects, without marks before the copies, where `n` is drawn without copies, where its
 /// copies carry no effects ([`crate::copies_carry_raster`]), where the 3D effect builds nothing or
-/// is on a fill or stroke, for symbol art in perspective that holds 3D effects, when the copies with their
+/// is on a fill or stroke, for symbol art in perspective that shows 3D effects, when the copies with their
 /// marks go past a limit and when the art or its marks reach past the horizon.
 fn copied_marks(d: &Document, n: &Node) -> Option<(Node, bool)> {
     let effects = &n.appearance.effects;
