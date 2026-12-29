@@ -134,7 +134,7 @@ mod tests {
 
     #[test]
     fn empty_served_projection_does_not_open_a_table() {
-        rewrite_served_urls(Path::new(""), []).unwrap();
+        assert_eq!(rewrite_served_urls(Path::new(""), []), Ok(()));
     }
 
     #[test]
