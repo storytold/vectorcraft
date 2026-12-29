@@ -433,12 +433,16 @@ impl Followed<'_> {
         let mut rects: Vec<String> = vec![];
         for (i, &pattern) in patterns.iter().enumerate() {
             let Some(&value) = call.and_then(|(_, args)| args.get(i)) else { continue };
-            let list = matching(m, value.0).filter(|_| m[value.0] == b'[').map(|close| (value.0, close + 1));
+            // The span of an unknown value is empty.
+            let is_list = value.0 < value.1 && m[value.0] == b'[';
+            // Another adapter after the list, such as `map` or `enumerate`, changes what the closure gets.
+            let is_whole = |close: &usize| matches!(norm(&m[*close + 1..value.1]).as_str(), "" | ".iter()" | ".into_iter()" | ".iter().copied()");
+            let list = matching(m, value.0).filter(|_| is_list).filter(is_whole).map(|close| (value.0, close + 1));
             let pattern = (pattern.0, annotation_start(m, pattern.0, pattern.1));
             rects.extend(list.into_iter().flat_map(|list| self.listed_rects(pattern, list)));
             let (from, to) = unborrowed(m, pattern);
             let name = m[from..to].strip_prefix(b"mut ").unwrap_or(&m[from..to]);
-            if list.is_none() && self.is_rect(value) && name.iter().all(|&c| is_ident(c)) {
+            if !is_list && self.is_rect(value) && name.iter().all(|&c| is_ident(c)) {
                 rects.push(String::from_utf8_lossy(name).into_owned());
             }
         }
@@ -763,7 +767,9 @@ fn passed(file: &File, all: &[Callable], closure: &Closure, count: usize) -> Vec
                 let Some((_, Some(Source::Let(next)))) = bound else { return (arg.0, arg.0) };
                 value = unborrowed(m, next);
             }
-            value
+            // In `drawn(&n)`, another object can have the name of the one that the closure sees.
+            let is_same = |(at, name): &(usize, String)| binding(m, all, name, *at) == binding(m, all, name, closure.open);
+            if locals(m, value).iter().all(is_same) { value } else { (arg.0, arg.0) }
         };
         let calls = calls_of(file, all, named).into_iter().filter(|(_, args)| args.len() == count);
         return calls.map(|(at, args)| (at, args.into_iter().map(given).collect())).collect();
@@ -1030,6 +1036,8 @@ mod tests {
             "items().walk(&mut |n| assert_eq!(drawn(n), frame));",
             "n.geometric_bounds().ok_or(frame).map_err(|b| assert_eq!(b, frame));",
             "let check = |b: Rect, want: Rect| assert_eq!(b, want);\nlet n = other();\ncheck(n, frame);",
+            "let check = |b: Rect, want: Rect| assert_eq!(b, want);\nlet n = other();\ncheck(drawn(&n), frame);",
+            "[frame].into_iter().map(|r| placed_by(&t, r)).for_each(|want| assert_eq!(drawn(&n), want));",
             "let mut placed = frame;\nlet check = |want: Rect| assert_eq!(drawn(&n), want);\nplaced = other;\ncheck(placed);",
             "let check = |b: Rect, want: Rect| assert_eq!(b, want);\ncheck(drawn(&n), other);\ncheck(other, frame);",
             "let check = |n: &Node, want: Rect| assert_eq!(drawn(n), want);\ncheck(&other, frame);",

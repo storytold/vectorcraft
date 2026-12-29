@@ -93,6 +93,10 @@ fn decides(m: &[u8], at: usize, walk: &Walk) -> bool {
     if m[after..].starts_with(b"|=") {
         return false;
     }
+    // In `masked || whole.extras().mask.is_some()` it tells with the other mask whether there is one.
+    if m[after..].starts_with(b"||") || m[..at].trim_ascii_end().ends_with(b"||") {
+        return false;
+    }
     // In `(masked, mask)`, `log(masked)` or `Look { masked, mask }` the local is only a value.
     let is_value = m[..at].trim_ascii_end().last().is_some_and(|c| b"([{,:".contains(c));
     if is_value && m.get(after).is_some_and(|c| b")]},".contains(c)) {
@@ -168,6 +172,7 @@ mod tests {
             "if masked { look.extras().mask.clone() } else { None }",
             "whole.extras().mask.clone()",
             "(masked, whole.extras().mask.clone())",
+            "if masked || whole.extras().mask.is_some() {\n        return None;\n    }\n    None",
             "Look { masked, mask: whole.extras().mask.clone() }",
             "masked = off;\n    whole.extras().mask.clone().filter(|_| !masked)",
             "let masked = off;\n    whole.extras().mask.clone().filter(|_| !masked)",

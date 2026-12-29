@@ -2956,12 +2956,12 @@ fn keep_clip_paint(region: &mut Node, source: &Node, outlined: &dyn Fn(NodeId) -
 }
 
 /// Give what is in `n` with a random Transform effect the values it draws with under its own id, so
-/// that a copy under another id draws the same. The keys of a blend, the sources of a repeat and the
-/// members of an Intertwine group stay: objects without an id of their own take their effects too.
+/// that a copy under another id draws the same. The keys of a blend and the sources of a repeat keep
+/// Random on: its steps and its copies take their effects under id 0.
 fn settle_random(d: &mut Document, n: &mut Node) -> Result<(), effects::IncompleteEffect> {
     fn settle(n: &mut Node) {
         vectorcraft_doc::random_transform::settle_own(n);
-        if !matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. }) {
+        if !matches!(n.kind, NodeKind::Blend { .. } | NodeKind::Repeat(_)) {
             n.children_mut().into_iter().flatten().for_each(|c| settle(Arc::make_mut(c)));
         }
     }
@@ -4007,7 +4007,8 @@ mod tests {
         }
     }
 
-    /// The steps of a blend copy the effects of its keys under id 0, so the keys keep Random on.
+    /// The steps of a blend copy the effects of its keys under id 0, so the keys keep Random on. The raised copies in
+    /// an Intertwine group take the values of its members, so the members are settled.
     #[test]
     fn random_values_are_set_only_on_objects_drawn_with_their_own_id() {
         let square = |id| {
@@ -4020,7 +4021,7 @@ mod tests {
         for (kind, stays) in [
             (NodeKind::Group { children: children.clone(), clip: false }, false),
             (NodeKind::Blend { children: children.clone(), spec: Default::default() }, true),
-            (NodeKind::Intertwine { children }, true),
+            (NodeKind::Intertwine { children }, false),
         ] {
             let mut n = Node::group(NodeId(1), vec![Arc::new(Node::new(NodeId(3), kind))]);
             settle_random(&mut Document::new(40.0, 40.0), &mut n).unwrap();
