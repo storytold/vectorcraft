@@ -141,8 +141,7 @@ pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
 pub use passes::{beside_pixels, draws_art_again, inner_glow_over_soft_paint, last_pass, paints_silhouette};
 pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace, drawn_length_range};
 pub use placed::{
-    TileSlices, draw_mask_art, draw_rendered_mask_art, drop_stale_around, effect_reach, has_random, place_as_objects, place_from_file,
-    plain_transforms, settle_random,
+    TileSlices, draw_mask_art, draw_rendered_mask_art, drop_stale_around, effect_reach, place_as_objects, place_from_file, plain_transforms,
 };
 pub use placed_image::PlacedImage;
 pub use placement::pinned_gradient_item;
