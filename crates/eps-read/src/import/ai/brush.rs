@@ -1608,8 +1608,8 @@ pub(super) fn settings_unread(drafts: &[BrushDraft], taken: &[Cell<bool>], art: 
             _ => {}
         }
     }
-    let notes: [(usize, fn(usize) -> String); 3] = [(patterns, settings_unread_note), (folds, folds_unread_note), (colors, colors_unread_note)];
-    notes.into_iter().filter(|(n, _)| *n > 0).map(|(n, note)| note(n)).collect()
+    let notes = [(patterns, settings_unread_note(patterns)), (folds, folds_unread_note(folds)), (colors, colors_unread_note(colors))];
+    notes.into_iter().filter(|(n, _)| *n > 0).map(|(_, note)| note).collect()
 }
 
 /// The note for the Scatter and Art brushes [`settings_unread`] counts for their colorization.
