@@ -1567,19 +1567,16 @@ fn prepared_read(key: &str, bytes: Option<&Arc<Vec<u8>>>) -> Option<Arc<ReadDocu
 }
 
 /// Vector output adds a resource prefix for each parent placement. Follow those prefixes back
-/// to the prepared child in its own source document, without the number that a prefix can end with
-/// ([`Document::free_prefix`]).
+/// to the prepared child in its own source document, without the number that the prefix of a parent
+/// can end with ([`Document::free_prefix`]). A number at the end of `key` itself is part of it.
 fn prepared_entry<'a>(reads: &'a PreparedReads, key: &str, depth: usize) -> Option<&'a Arc<ReadDocument>> {
-    prepared_child(reads, key, depth).or_else(|| prepared_child(reads, unnumbered(key)?, depth))
-}
-
-fn prepared_child<'a>(reads: &'a PreparedReads, key: &str, depth: usize) -> Option<&'a Arc<ReadDocument>> {
     if let Some(read) = reads.get(key) {
         return Some(read);
     }
     let (parent, local) = key.rsplit_once('/')?;
-    let parent = prepared_entry(reads, parent.strip_prefix(RESOURCE_PREFIX)?, depth.checked_sub(1)?)?;
-    parent.doc.prepared_placed.get(local)
+    let (parent, depth) = (parent.strip_prefix(RESOURCE_PREFIX)?, depth.checked_sub(1)?);
+    let read = prepared_entry(reads, parent, depth).or_else(|| prepared_entry(reads, unnumbered(parent)?, depth))?;
+    read.doc.prepared_placed.get(local)
 }
 
 type PlacementFiles = BTreeMap<String, Option<Arc<ReadDocument>>>;
@@ -2789,10 +2786,11 @@ pub fn rename_with_brushes(n: &mut Node, doc: &Document, key: &str) {
     rename_resources(n, &doc.shown_prefix(key, None), BrushNames::Placement(key));
 }
 
-/// Name the resources of a brush of the file placed under `key` as `doc` has those of the file, and
-/// name the brushes of its own strokes by `names`, as [`Document::set_carried_brushes`] takes them.
-pub fn rename_with_carried_brushes(n: &mut Node, doc: &Document, key: &str, names: &BTreeMap<String, String>) {
-    rename_resources(n, &doc.shown_prefix(key, None), BrushNames::Carried(names));
+/// Name the resources of a placed file's brush under `prefix`, what the document has before the names
+/// of that file's ([`Document::shown_prefix`]), and name the brushes of its own strokes by `names`, as
+/// [`Document::set_carried_brushes`] takes them.
+pub fn rename_with_carried_brushes(n: &mut Node, prefix: &str, names: &BTreeMap<String, String>) {
+    rename_resources(n, prefix, BrushNames::Carried(names));
 }
 
 /// Give the strokes in `n` that name the placement their brush is from
@@ -4284,7 +4282,7 @@ impl Document {
 
     /// [`Self::placed_prefix_of`] of the read whose art the placed documents of `key` show here
     /// ([`PlacedDocument::art_read`]).
-    pub(crate) fn shown_prefix(&self, key: &str, placement: Option<&PlacedDocument>) -> String {
+    pub fn shown_prefix(&self, key: &str, placement: Option<&PlacedDocument>) -> String {
         if let Some(prefix) = self.known_prefix(key) {
             return prefix;
         }
@@ -7347,6 +7345,27 @@ pub(crate) mod tests {
         let names: Vec<&str> = mounted.symbols.iter().map(|s| s.name.as_str()).collect();
         let leaf = "placed:placed:placed-again-outer~2/inner/Leaf";
         assert_eq!(names, ["placed:placed-again-outer/Star", "placed:placed-again-outer~2/Star", leaf]);
+    }
+
+    /// The verified read of a file is not that of a file whose own key ends with a number after its
+    /// key. A number that only the names of an outer file's resources have is left out.
+    #[test]
+    fn a_key_that_ends_with_a_number_has_no_verified_read_of_another_file() {
+        let read = |doc: Document| (doc, Node::group(NodeId(0), vec![]), Rect::new(0.0, 0.0, 40.0, 20.0));
+        let mut file = Document::new(40.0, 20.0);
+        file.keep_placed_read(&placed("inner"), Arc::new(vec![]), read(Document::new(40.0, 20.0)));
+        let mut host = Document::new(200.0, 200.0);
+        host.keep_placed_read(&placed("ends-numbered"), Arc::new(vec![]), read(file));
+        let cases = [
+            ("ends-numbered", Some("ends-numbered")),
+            ("ends-numbered~2", None),
+            ("placed:ends-numbered/inner", Some("inner")),
+            ("placed:ends-numbered~2/inner", Some("inner")),
+            ("placed:ends-numbered/inner~2", None),
+        ];
+        for (key, want) in cases {
+            assert_eq!(prepared_entry(&host.prepared_placed, key, MAX_DEPTH).map(|read| read.key.as_str()), want, "{key}");
+        }
     }
 
     /// The colors of the document's own symbol keep their swatches when a file is mounted whose
