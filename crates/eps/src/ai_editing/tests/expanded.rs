@@ -1,5 +1,7 @@
 //! Symbol instances written as their symbol's art where live effects change that art or the instance.
 
+use craft_geom::{ParamCurve, Point};
+
 use super::*;
 
 /// The appearance of type whose own fill in `color` has an Offset Path of 3 pt.
@@ -303,30 +305,34 @@ fn a_fill_given_to_type_that_warps_make_outlines_of_is_written_as_the_instances_
     }
 }
 
-/// The box and the number of anchors of each path the canvas draws on the layers of `doc`, in order.
-fn drawn_on_canvas(doc: &Document) -> Vec<([f64; 4], usize)> {
+/// What each path the canvas draws on the layers of `doc` looks like, in order ([`path_shapes`]).
+fn drawn_on_canvas(doc: &Document) -> Vec<(Vec<Point>, usize)> {
     let layers = vectorcraft_effects::WrittenLayers { non_printing: true, ..Default::default() };
     let baked = vectorcraft_effects::bake_document_placing_symbols(doc, true, layers);
     path_shapes(baked.as_ref().unwrap_or(doc))
 }
 
-/// [`drawn_on_canvas`] of a document without effects.
-fn path_shapes(doc: &Document) -> Vec<([f64; 4], usize)> {
+/// The ends and the middle of each segment of each path of `doc`, which has no effects, and how many
+/// anchors the path has.
+fn path_shapes(doc: &Document) -> Vec<(Vec<Point>, usize)> {
     let mut all = vec![];
     paths(&doc.layers, &mut all);
     let shape = |p: &PathData| {
-        let b = p.to_bezpath().bounding_box();
-        ([b.x0, b.y0, b.x1, b.y1], p.subpaths.iter().map(|s| s.anchors.len()).sum())
+        let points = p.to_bezpath().segments().flat_map(|s| [0.0, 0.5, 1.0].map(|t| s.eval(t))).collect();
+        (points, p.subpaths.iter().map(|s| s.anchors.len()).sum())
     };
     all.iter().filter_map(Node::path_data).map(shape).collect()
 }
 
-fn assert_same_shapes(got: &[([f64; 4], usize)], want: &[([f64; 4], usize)], what: &str) {
+fn assert_same_shapes(got: &[(Vec<Point>, usize)], want: &[(Vec<Point>, usize)], what: &str) {
     assert!(!want.is_empty(), "{what}");
     assert_eq!(got.len(), want.len(), "{what}: {got:?}, on the canvas {want:?}");
-    for ((got, points), (want, want_points)) in got.iter().zip(want) {
-        let near = got.iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0, f64::max) < 0.05;
-        assert!(near && points == want_points, "{what}: {got:?} of {points} points, on the canvas {want:?} of {want_points}");
+    // The two can start at different anchors.
+    let on = |a: &[Point], b: &[Point]| a.iter().all(|p| b.iter().any(|q| p.distance(*q) < 0.05));
+    for ((got, anchors), (want, want_anchors)) in got.iter().zip(want) {
+        assert!(!want.is_empty(), "{what}");
+        assert!(on(got, want) && on(want, got), "{what}: {got:?}, on the canvas {want:?}");
+        assert_eq!(anchors, want_anchors, "{what}");
     }
 }
 
@@ -446,6 +452,22 @@ fn effects_that_keep_their_size_in_the_symbol_warn() {
     for large in [false, true] {
         assert!(warned(Affine::scale(4.0), large) && !warned(Affine::IDENTITY, large), "large canvas: {large}");
     }
+
+    // So with a symbol that has such a mask and shows one whose art has effects.
+    let holder = |xf: Affine| {
+        let mut doc = shaped_badge(fx("path.offsetPath", serde_json::json!({"offset": 3})), Affine::IDENTITY);
+        let badge = Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().remove(0);
+        let mut masked = square(&mut doc, Rect::new(20.0, -10.0, 40.0, 10.0), SKY);
+        let mut mask = square(&mut doc, Rect::new(22.0, -8.0, 38.0, 8.0), Color::WHITE);
+        mask.appearance.effects = vec![fx("path.offsetPath", serde_json::json!({"offset": 1}))];
+        masked.extras_mut().mask = Some(Box::new(OpacityMask::new(mask, true)));
+        let art = group(&mut doc, vec![(*badge).clone(), masked], false);
+        doc.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(art) });
+        let outer = instance(&mut doc, "Outer", Affine::translate((150.0, 120.0)) * xf);
+        put(&mut doc, outer);
+        export_ai_editing(&doc, &opts()).unwrap().warnings.iter().any(|w| w == writer::SYMBOL_SIZE_EFFECTS)
+    };
+    assert!(holder(Affine::rotate(0.5)) && !holder(Affine::IDENTITY));
 }
 
 /// The same in a symbol inside another, on an instance with an effect of its own, in an

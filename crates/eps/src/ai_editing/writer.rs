@@ -4019,8 +4019,17 @@ impl<'a> Writer<'a> {
                 placement.place(&mut art_node);
                 if live.is_some() {
                     let placed = art_node.count_with_masks();
-                    art_node = self.baked_where_placed(art_node, false);
-                    self.symbol_nodes = self.symbol_nodes.saturating_add(art_node.count_with_masks().saturating_sub(placed) as u64);
+                    let over = self.over_budget_baked_symbols.contains(&art.symbol) || {
+                        art_node = self.baked_where_placed(art_node, false);
+                        let added = art_node.count_with_masks().saturating_sub(placed) as u64;
+                        vectorcraft_doc::charge_symbol_art(&mut self.symbol_nodes, added, || ((), added)).is_none()
+                    };
+                    if over {
+                        self.over_budget_baked_symbols.insert(art.symbol.clone());
+                        self.symbols_left_out += 1;
+                        self.warn(SYMBOL_LIMIT);
+                        continue;
+                    }
                 }
                 (art_node.visible, art_node.locked, art_node.name) = (true, false, None);
                 self.nest += 1;

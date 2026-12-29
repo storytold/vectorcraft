@@ -170,9 +170,13 @@ impl ShapedSymbols {
             doc.symbols.iter().map(|s| s.name.as_str()).filter(|s| found.sized.contains(*s) || found.upright.contains(*s)).collect();
         while let Some(name) = todo.pop() {
             for holder in shown_by.get(name).into_iter().flatten() {
-                if !found.sized.contains(*holder) && !found.kept.contains(*holder) && found.upright.insert((*holder).to_string()) {
-                    todo.push(holder);
+                if found.sized.contains(*holder) || found.kept.contains(*holder) || found.upright.contains(*holder) {
+                    continue;
                 }
+                let apart = doc.symbols.iter().find(|s| s.name == *holder).is_some_and(|s| bakes_apart(&s.art, doc));
+                let into = if apart { &mut found.upright } else { &mut found.kept };
+                into.insert((*holder).to_string());
+                todo.push(holder);
             }
         }
         // An instance of a symbol that shows one of those kept as they are scales it as well.
