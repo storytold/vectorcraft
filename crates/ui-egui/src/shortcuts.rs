@@ -547,8 +547,8 @@ pub(crate) fn nudge(app: &mut VectorcraftApp, direction: egui::Vec2, mods: Mods,
         {
             params["gridDelta"] = json!([delta.x, delta.y]);
         }
-        // With the Shared Points tool, what a drag of the points would take along moves with them.
-        if !patterns_only && anchors {
+        // With the Shared Points tool, what a drag of the points or shapes would take along moves with them.
+        if !patterns_only && (!mods.alt || anchors) {
             let with = app.session.tool_nudged_along(view);
             if !with.is_empty() {
                 params["with"] = json!(with);

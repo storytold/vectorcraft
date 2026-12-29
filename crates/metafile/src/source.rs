@@ -2,9 +2,10 @@
 //! on disk.
 
 use std::io::{self, Read, Seek, SeekFrom};
+use std::num::NonZeroUsize;
 
-use craft_metafile::{Blended, Cgm, CgmError, Error, Kind, PartReader, Picture, UnitFacts};
-use vectorcraft_doc::source::{Source, SourceError};
+use craft_metafile::{Blended, Cgm, CgmError, Error, Kind, Limits, PartReader, Picture, UnitFacts};
+use vectorcraft_doc::source::{Chunks, Source, SourceError, free_memory, need_memory};
 
 /// Why a metafile gives no document.
 #[derive(Debug)]
@@ -46,58 +47,74 @@ impl From<String> for ReadError {
 }
 
 /// A metafile and the readers of `craft_metafile`: those that take a slice for a file in memory, and
-/// those that take one record at a time for a file on disk. The outer error is a failed read.
+/// those that take one record at a time for a file on disk. The outer error of a method that parses is a
+/// failed read, or no memory for what the file holds; the inner one is a file that is damaged or of another
+/// format.
 pub(crate) enum Metafile<'a> {
-    Memory(&'a [u8]),
+    /// The file's bytes and the reader's limits.
+    Memory(&'a [u8], Limits),
+    /// A disk reader with its limits set.
     Disk(PartReader<Seekable<'a>>),
 }
 
+/// The reader's limits for a file of so many `chunks`, with a check of the free memory for what it holds past
+/// the first 256 MiB. They are those of one chunk where the free memory isn't known.
+fn limits_of(chunks: Chunks) -> Limits {
+    match NonZeroUsize::new(chunks.count(1)) {
+        Some(chunks) if free_memory().is_some() => Limits::for_chunks(chunks).with_room(|bytes| need_memory(bytes).is_ok()),
+        _ => Limits::default(),
+    }
+}
+
 impl<'a> Metafile<'a> {
-    pub(crate) fn new(source: Source<'a>) -> io::Result<Self> {
+    /// Opens the metafile in `source`. The reader's limits apply to each chunk if the amount of free
+    /// memory is known. Otherwise, they apply to the whole file.
+    pub(crate) fn new(source: Source<'a>, chunks: Chunks) -> io::Result<Self> {
+        let limits = limits_of(chunks);
         match source {
-            Source::File(_) => PartReader::new(Seekable { source, at: 0 }).map(Self::Disk),
-            memory => Ok(Self::Memory(memory.head())),
+            Source::File(_) => Ok(Self::Disk(PartReader::new(Seekable { source, at: 0 })?.with_limits(limits))),
+            memory => Ok(Self::Memory(memory.head(), limits)),
         }
     }
 
     pub(crate) fn sniff(&self) -> Option<Kind> {
         match self {
-            Self::Memory(bytes) => craft_metafile::sniff(bytes),
+            Self::Memory(bytes, _) => craft_metafile::sniff(bytes),
             Self::Disk(file) => file.sniff(),
         }
     }
 
     pub(crate) fn parse(&mut self) -> io::Result<Result<Picture, Error>> {
         match self {
-            Self::Memory(bytes) => Ok(craft_metafile::parse(bytes)),
+            Self::Memory(bytes, limits) => limits.parse(bytes),
             Self::Disk(file) => file.parse(),
         }
     }
 
     pub(crate) fn unit_facts(&mut self) -> io::Result<Option<UnitFacts>> {
         match self {
-            Self::Memory(bytes) => Ok(craft_metafile::unit_facts(bytes)),
+            Self::Memory(bytes, _) => Ok(craft_metafile::unit_facts(bytes)),
             Self::Disk(file) => file.unit_facts(),
         }
     }
 
     pub(crate) fn ends_early(&mut self, kind: Kind) -> io::Result<bool> {
         match self {
-            Self::Memory(bytes) => Ok(craft_metafile::ends_early(bytes, kind)),
+            Self::Memory(bytes, _) => Ok(craft_metafile::ends_early(bytes, kind)),
             Self::Disk(file) => file.ends_early(kind),
         }
     }
 
     pub(crate) fn parse_pict_blended(&mut self) -> io::Result<Result<Blended, Error>> {
         match self {
-            Self::Memory(bytes) => Ok(craft_metafile::parse_pict_blended(bytes)),
+            Self::Memory(bytes, limits) => limits.parse_pict_blended(bytes),
             Self::Disk(file) => file.parse_pict_blended(),
         }
     }
 
     pub(crate) fn parse_cgm(&mut self, side: f64) -> io::Result<Result<Cgm, CgmError>> {
         match self {
-            Self::Memory(bytes) => Ok(craft_metafile::parse_cgm(bytes, side)),
+            Self::Memory(bytes, limits) => limits.parse_cgm(bytes, side),
             Self::Disk(file) => file.parse_cgm(side),
         }
     }

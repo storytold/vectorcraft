@@ -17,7 +17,8 @@ use craft::draw::ui::transform::{SizeUnit, TransformField, TransformFields, Tran
 use craft::ui::buttons::{Button, ControlPlace, IconButton, PopupMark, RibbonLook, ToggleButton};
 use craft::ui::choice::Checkbox;
 use craft::ui::contract::{
-    Bind, BodyCx, Entry, Gap, MemoKey, MemoProps, MemoView, Outbox, PopupKind, Props as _, Show as _, ShowContainer as _, Tracked, Trigger,
+    Bind, BodyCx, Entry, Gap, MemoKey, MemoProps, MemoView, Outbox, PanelRules, PopupKind, Props as _, Show as _, ShowContainer as _, Tracked,
+    Trigger,
 };
 use craft::ui::display::Divider;
 use craft::ui::docking::{DockGrid, DockSizes, GroupAt};
@@ -643,6 +644,8 @@ struct RailInputs {
     density: RailDensity,
     /// User Interface › Show Tool Group Labels.
     captions: bool,
+    /// User Interface › Panel Dividers: the look of the rule above the controls under the tools.
+    rules: PanelRules,
     /// The Edit Toolbar drawer is open on the rail.
     editing: bool,
 }
@@ -677,6 +680,7 @@ impl RailInputs {
             located,
             density: rail_density(app, owner),
             captions: app.session.prefs.tool_group_labels,
+            rules: crate::theme::panel_rules(&app.session.prefs),
             editing: editing(app, owner),
         })
     }
@@ -746,7 +750,7 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
     // What the rail reads of the app goes through `RailInputs`, so that its version holds it.
     // PLAN: the sheet's `Cards<'a> { app }` cannot be held beside the footer's `&mut app`; Cards copies the two prefs.
     let Some(inputs) = RailInputs::of(app, &owner) else { return 0.0 };
-    let RailInputs { name, source, last_used, current, cards, opens, located, reveal: _, density, captions, editing: edited } = inputs;
+    let RailInputs { name, source, last_used, current, cards, opens, located, reveal: _, density, captions, rules, editing: edited } = inputs;
     model.refresh(source, last_used);
     let current = current.to_string();
     let tools_panel = owner == Owner::Tools;
@@ -771,6 +775,7 @@ fn show_rail(app: &mut VectorcraftApp, ui: &mut Ui, owner: Owner, at: GroupAt, m
         .tips(&cards)
         .active_look(crate::theme::active_look(&app.session.prefs, Some(ui.ctx())))
         .density(density)
+        .rules(rules)
         .bar_at_rest();
     if let Some(tool) = &located {
         rail = rail.mark(tool);

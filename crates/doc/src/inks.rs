@@ -113,7 +113,7 @@ pub fn swatch_ink(swatch: &vectorcraft_color::Swatch) -> Option<Color> {
 pub type Link<'a> = Option<(&'a str, f32)>;
 
 /// An ink amount clamped to 0..1; an amount that is not a finite number prints no ink.
-fn ink_amount(v: f32) -> f32 {
+pub fn ink_amount(v: f32) -> f32 {
     if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 }
 }
 
@@ -233,6 +233,27 @@ pub fn shown_gradient_in(doc: &Document, g: &Gradient, in_mask: bool) -> Option<
         return None;
     }
     SpotInks::among(g, doc.color_mode == ColorMode::Cmyk && !in_mask, |name| spot_color(doc, name))?.mixed(g)
+}
+
+/// Solid color `c` as `doc` shows it, for output in display colors: a CMYK document draws a Gray, RGB
+/// or Lab color in the inks it separates into with the active color settings ([`Color::separated`]).
+/// One that is black ink alone at 100% stays plain black. Not for the art of an opacity mask, which is
+/// drawn in the colors themselves: its callers leave those as they are.
+pub fn shown_solid(doc: &Document, c: &Color) -> Color {
+    if doc.color_mode != ColorMode::Cmyk || matches!(c, Color::Cmyk { .. }) {
+        return *c;
+    }
+    match c.separated() {
+        Color::Cmyk { c, m, y, k } if c <= 0.0 && m <= 0.0 && y <= 0.0 && k >= 1.0 => Color::gray(1.0),
+        inks => inks,
+    }
+}
+
+/// Solid color `c` in 8-bit display RGB as `doc` shows it ([`shown_solid`]), for a file that holds
+/// one RGB color for a paint.
+pub fn shown_rgb8(doc: &Document, c: &Color) -> [u8; 3] {
+    let [r, g, b, _] = shown_solid(doc, c).to_rgba8(1.0);
+    [r, g, b]
 }
 
 /// Gradient `g` as the ink planes of a CMYK document draw it, for output that mixes display colors
@@ -681,6 +702,18 @@ mod tests {
         assert_eq!(n.blend, BlendMode::Normal, "the finished picture blends with the plate");
         assert_eq!(item_modes(&n), [BlendMode::Difference; 2]);
         assert_eq!(n.appearance.effects, [shadow("difference"), shadow("normal")]);
+    }
+
+    /// Only a CMYK document separates a solid color, and black ink alone at 100% stays plain black.
+    #[test]
+    fn a_solid_color_shows_in_its_inks_in_a_cmyk_document() {
+        let (rgb, cmyk) = (Document::new(10.0, 10.0), Document::new_with_mode(10.0, 10.0, ColorMode::Cmyk));
+        let ink = Color::cmyk(0.2, 0.4, 0.0, 1.0);
+        for c in [Color::gray(0.5), Color::rgb(0.0, 0.0, 1.0), Color::lab(50.0, 70.0, -70.0), ink] {
+            assert_eq!((shown_solid(&rgb, &c), shown_solid(&cmyk, &c)), (c, c.separated()));
+        }
+        // Gray, which shows as #000000 whatever black the working RGB space has.
+        assert_eq!(shown_solid(&cmyk, &Color::gray(1.0)), Color::gray(1.0));
     }
 
     #[test]

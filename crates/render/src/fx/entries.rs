@@ -867,6 +867,11 @@ pub(super) type Held = (Vec<Weak<Node>>, Vec<Weak<Vec<u8>>>, Weak<Cms>);
 /// was made from ([`Made`]): the least recently drawn go beyond it.
 pub(crate) const FX_RASTER_BUDGET: usize = 512 << 20;
 
+/// [`FX_RASTER_BUDGET`], or less when the limit on generated objects is lowered.
+pub(super) fn fx_raster_budget() -> usize {
+    crate::lru::made_budget(FX_RASTER_BUDGET)
+}
+
 pub(super) fn raster_bytes(pm: &vello_cpu::Pixmap) -> usize {
     pm.width() as usize * pm.height() as usize * 4
 }

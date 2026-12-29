@@ -53,6 +53,94 @@ pub(in crate::ai_editing) fn type_back(doc: &Document, baked: &mut Document, cop
     out
 }
 
+/// Does baking `doc` make outlines of type in the art of a symbol instance that it expands for the
+/// instance's own effects or perspective? `baked` includes the type that [`type_back`] restores,
+/// and `put_back` tracks that type.
+pub(in crate::ai_editing) fn outlines_instance_type(doc: &Document, baked: &Document, put_back: &ExpandedType) -> bool {
+    let mut types = ShownType::new(doc);
+    let mut loses_type = |before: &[Arc<Node>], after: &[Arc<Node>], put_back: Option<&ExpandedType>| {
+        // Instances with one id in this tree show at least the least of their counts.
+        let mut shown: HashMap<NodeId, usize> = HashMap::new();
+        for root in before {
+            vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+                if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+                    && n.id != NodeId(0)
+                    && vectorcraft_effects::needs_bake(n)
+                {
+                    let count = types.in_symbol(symbol, 0);
+                    shown.entry(n.id).and_modify(|c| *c = count.min(*c)).or_insert(count);
+                }
+            });
+        }
+        shown.retain(|_, count| *count > 0);
+        // Other expanded symbols can contain unrelated objects with the same id, so keep the largest count per id.
+        let mut retained: HashMap<NodeId, usize> = HashMap::new();
+        for root in after.iter().take_while(|_| !shown.is_empty()) {
+            vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+                if !matches!(n.kind, NodeKind::SymbolInstance { .. }) && shown.contains_key(&n.id) {
+                    let count = types.of(n, put_back.and_then(|types| types.get(&n.id)), 0, false);
+                    retained.entry(n.id).and_modify(|c| *c = count.max(*c)).or_insert(count);
+                }
+            });
+        }
+        shown.into_iter().any(|(id, count)| retained.get(&id).is_some_and(|&kept| kept < count))
+    };
+    loses_type(&doc.layers, &baked.layers, Some(put_back))
+        || doc
+            .symbols
+            .iter()
+            .zip(&baked.symbols)
+            .any(|(before, after)| before.name == after.name && loses_type(std::slice::from_ref(&before.art), std::slice::from_ref(&after.art), None))
+        || doc.patterns.iter().zip(&baked.patterns).any(|(before, after)| before.name == after.name && loses_type(&before.art, &after.art, None))
+}
+
+/// Counts the objects of type with visible characters that art shows.
+struct ShownType<'a> {
+    /// The art of the document's symbols, by name.
+    art: HashMap<&'a str, &'a Node>,
+    /// How many each symbol looked at so far shows, by its name and how many symbols deep it was.
+    known: HashMap<(&'a str, u32), usize>,
+}
+
+impl<'a> ShownType<'a> {
+    fn new(doc: &'a Document) -> Self {
+        let mut art: HashMap<&str, &Node> = HashMap::new();
+        for s in &doc.symbols {
+            art.entry(&s.name).or_insert(&s.art);
+        }
+        Self { art, known: HashMap::new() }
+    }
+
+    /// How many an instance of symbol `name` shows, `nest` symbols deep: 0 from [`MAX_NEST`] on.
+    fn in_symbol(&mut self, name: &str, nest: u32) -> usize {
+        let Some((&name, &art)) = self.art.get_key_value(name).filter(|_| nest < MAX_NEST) else { return 0 };
+        if let Some(known) = self.known.get(&(name, nest)) {
+            return *known;
+        }
+        let count = self.of(art, None, nest + 1, false);
+        self.known.insert((name, nest), count);
+        count
+    }
+
+    /// How many `n`, taken as shown, holds in its groups and live objects and in the symbols that they
+    /// show, clipping paths aside. An object of `put_back`, which baking may have made art of, counts as the
+    /// type it is written as.
+    fn of(&mut self, n: &Node, put_back: Option<&StyledMap>, nest: u32, in_blend: bool) -> usize {
+        if put_back.is_some_and(|types| types.contains_key(&n.id)) {
+            return 1;
+        }
+        match &n.kind {
+            NodeKind::Text(t) => usize::from(!t.plain_text().trim().is_empty()),
+            NodeKind::SymbolInstance { symbol, .. } => self.in_symbol(symbol, nest),
+            _ => {
+                let blend = vectorcraft_doc::live::shows_hidden_members(n, in_blend);
+                let members = n.children_over_clipping_path().skip(usize::from(n.clips())).filter(|c| blend || c.visible);
+                members.fold(0, |sum: usize, c| sum.saturating_add(self.of(c, put_back, nest, blend)))
+            }
+        }
+    }
+}
+
 /// Add the symbol instances in `n`, art of the layers, to `found` by their ids, each with how far it moves
 /// its art when it is one of [`only_moved`]; `None` for the others and for an id that several have.
 /// Those in clipping paths, in graphs and in containers that baking changes itself are left out.
