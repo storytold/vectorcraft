@@ -953,42 +953,33 @@ impl TypedBlends {
 }
 
 /// The objects of `doc`'s layers that `is` picks and that have text wrap options or are in a group
-/// that has, when the layers also hold area type to wrap around them: any outside the innermost
-/// object with options around the picked one, also in another group with options. Area type keeps out
-/// of the outline of each step of a blend read as drawn, and out of the bounds of a live blend.
+/// that has, when area type wraps around them: type below the innermost object with options around the
+/// picked one in the same top-level layer, also in another group with options. Area type keeps out of the
+/// outline of each step of a blend read as drawn, and out of the bounds of a live blend.
 pub fn wrapped_around(doc: &Document, is: &dyn Fn(&Node) -> bool) -> HashSet<NodeId> {
     #[derive(Default)]
     struct Found {
-        /// How many area type objects that have no text wrap options themselves were met.
-        texts: usize,
-        /// How many of them are in each object with options.
-        held: Vec<usize>,
-        /// The picked objects, each with the place in `held` of the innermost object with options.
-        picked: Vec<(NodeId, usize)>,
+        /// Whether the layer has area type without text wrap options of its own below the object visited.
+        text_below: bool,
+        /// The picked objects with type below the innermost object with options around them.
+        picked: HashSet<NodeId>,
     }
-    fn find(n: &Node, around: Option<usize>, is: &dyn Fn(&Node) -> bool, out: &mut Found) {
-        let own = (n.extras().wrap.is_some() && !matches!(n.kind, NodeKind::Layer { .. })).then_some(out.held.len());
-        if own.is_some() {
-            out.held.push(0);
+    /// `wrapped` is whether type is below the innermost object with options around `n`.
+    fn find(n: &Node, wrapped: bool, is: &dyn Fn(&Node) -> bool, out: &mut Found) {
+        let own = n.extras().wrap.is_some() && !matches!(n.kind, NodeKind::Layer { .. });
+        let wrapped = if own { out.text_below } else { wrapped };
+        if wrapped && is(n) {
+            out.picked.insert(n.id);
         }
-        let around = own.or(around);
-        if let Some(at) = around
-            && is(n)
-        {
-            out.picked.push((n.id, at));
-        }
-        let before = out.texts;
-        out.texts += usize::from(own.is_none() && matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. })));
-        n.children().into_iter().flatten().for_each(|c| find(c, around, is, out));
-        let inside = out.texts - before;
-        if let Some(held) = own.and_then(|at| out.held.get_mut(at)) {
-            *held = inside;
-        }
+        out.text_below |= !own && matches!(&n.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. }));
+        n.children().into_iter().flatten().for_each(|c| find(c, wrapped, is, out));
     }
     let mut out = Found::default();
-    doc.layers.iter().for_each(|l| find(l, None, is, &mut out));
-    let Found { texts, held, picked } = out;
-    picked.into_iter().filter(|(_, at)| held.get(*at).is_some_and(|held| texts > *held)).map(|(id, _)| id).collect()
+    for layer in &doc.layers {
+        out.text_below = false;
+        find(layer, false, is, &mut out);
+    }
+    out.picked
 }
 
 /// Take the objects `ids` out of `n`, at any depth, into `taken`.
@@ -4878,6 +4869,45 @@ mod tests {
             doc.insert(Some(layer), usize::MAX, wrap(Node::group(NodeId(42), art))).unwrap();
             let found = wrapped_around(&doc, &|n| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Group { .. }));
             assert_eq!(found.into_iter().collect::<Vec<_>>(), wrapped, "own options {own}, type in the group {in_text}");
+        }
+    }
+
+    /// Area type wraps around the wrap objects above it in its top-level layer. Type above such an object or in
+    /// another layer does not, and neither does type above it in a group with options.
+    #[test]
+    fn area_type_wraps_only_around_the_objects_above_it_in_its_layer() {
+        let wrap = |mut n: Node| {
+            n.extras_mut().wrap = Some(Default::default());
+            n
+        };
+        let rect = |side| craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, side, side));
+        let square = || wrap(Node::path(NodeId(41), rect(10.0), Default::default()));
+        let text = || {
+            let mut t = TextObject::point(Point::ZERO, "Area", CharStyle::default());
+            t.kind = TextKind::Area { frame: rect(50.0) };
+            Node::new(NodeId(40), NodeKind::Text(Box::new(t)))
+        };
+        let group = |art: Vec<Node>| wrap(Node::group(NodeId(42), art.into_iter().map(Arc::new).collect()));
+        let cases = [
+            ("type below", vec![vec![text(), square()]], vec![NodeId(41)]),
+            ("type above", vec![vec![square(), text()]], vec![]),
+            ("type in the layer below", vec![vec![text()], vec![square()]], vec![]),
+            ("type below a group", vec![vec![text(), group(vec![square()])]], vec![NodeId(41), NodeId(42)]),
+            ("type above in a group", vec![vec![group(vec![square(), text()])]], vec![]),
+        ];
+        for (what, layers, wrapped) in cases {
+            let mut doc = Document::new(200.0, 100.0);
+            doc.layers = (50..)
+                .zip(layers)
+                .map(|(id, art)| {
+                    let mut layer = Node::layer(NodeId(id), "", vectorcraft_doc::LayerColor::Preset(0));
+                    layer.children_mut().unwrap().extend(art.into_iter().map(Arc::new));
+                    Arc::new(layer)
+                })
+                .collect();
+            let mut found: Vec<_> = wrapped_around(&doc, &|n| matches!(n.kind, NodeKind::Path { .. } | NodeKind::Group { .. })).into_iter().collect();
+            found.sort_unstable();
+            assert_eq!(found, wrapped, "{what}");
         }
     }
 

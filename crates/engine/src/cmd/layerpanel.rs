@@ -13,6 +13,7 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
 
 use super::buildcmds::LivePaintMove;
 use super::layer::{MAX_ROWS, NewLayers, can_leave, row_roots, rows_param};
+use super::textwrap_results::{warn_dropped, with_dropped};
 use super::{CommandSpec, Result, Session, bad, checked_id, cmd, has_doc, object_param, ok, switch_or};
 use crate::EngineError;
 
@@ -458,16 +459,20 @@ thread_local! {
 fn merge(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = rows_param(s, p, "layer.merge")?;
     let (into, others, live_paint) = merge_plan(&s.doc()?.doc, ids)?;
-    s.edit("Merge Selected", |d, sel| {
-        merge_rows(d, sel, into, &others, live_paint)?;
-        sel.prune(d);
-        sel.deselect_uneditable(d);
-        Ok(())
+    let ((), wrap_dropped) = with_dropped(|| {
+        s.edit("Merge Selected", |d, sel| {
+            merge_rows(d, sel, into, &others, live_paint)?;
+            sel.prune(d);
+            sel.deselect_uneditable(d);
+            Ok(())
+        })
     })?;
     let st = s.doc_mut()?;
     st.active_layer = Some(into);
     st.layer_rows = vec![into];
-    Ok(json!({ "id": into.0 }))
+    let mut reply = json!({ "id": into.0 });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 fn flatten(s: &mut Session, p: &Value) -> Result<Value> {

@@ -295,6 +295,7 @@ impl Session {
             port_marks: Default::default(),
             font_search: None,
             font_reflow_selection_lost: HashSet::new(),
+            type_wrap_warnings: HashMap::new(),
             link_search: None,
             search_rules: None,
             deferred_overlay_cache: None,
@@ -915,6 +916,7 @@ impl Session {
         // forget pending warnings for documents that really closed.
         if self.batch_stash.is_none() {
             self.font_reflow_selection_lost.retain(|uid| self.docs.iter().any(|st| st.uid == *uid));
+            self.type_wrap_warnings.retain(|uid, _| self.docs.iter().any(|st| st.uid == *uid));
         }
         let (changed, waits, selection_lost) = self.poll_fonts_inner(true, remap_selection);
         self.note_font_reflow_selection_loss(selection_lost);
@@ -934,6 +936,14 @@ impl Session {
         let waits = self.poll_fonts();
         let selection_lost = self.active().map(|st| st.uid).is_some_and(|uid| self.font_reflow_selection_lost.remove(&uid));
         (waits, selection_lost.then_some(cmd::FONT_REFLOW_SELECTION_WARNING))
+    }
+
+    /// The warning, given once, that area type of the active document kept the wrap shapes it had when its
+    /// type was last measured in changed fonts, for the window's status bar and the replies of commands
+    /// that change the fonts.
+    pub fn take_type_wrap_warning(&mut self) -> Option<&'static str> {
+        let uid = self.active()?.uid;
+        self.type_wrap_warnings.remove(&uid)
     }
 
     /// [`Session::poll_fonts`] without telling the active tool → (whether the type of the
@@ -992,7 +1002,15 @@ impl Session {
             let Some(st) = self.docs.get_mut(index) else { continue };
             let kept = st.doc.clone();
             match crate::guard::catch_panic(|| measure_document(st, now)) {
-                Ok(changed) => active_changed |= changed && self.active == Some(index),
+                Ok((changed, warning)) => {
+                    active_changed |= changed && self.active == Some(index);
+                    let uid = st.uid;
+                    if let Some(warning) = warning {
+                        self.type_wrap_warnings.insert(uid, warning);
+                    } else if changed {
+                        self.type_wrap_warnings.remove(&uid);
+                    }
+                }
                 Err(_) => st.measuring_failed(kept, now),
             }
             drop(lent);
@@ -1224,6 +1242,7 @@ impl Session {
         if self.batch_stash.is_none() {
             self.forget_concept_jobs(uid);
             self.font_reflow_selection_lost.remove(&uid);
+            self.type_wrap_warnings.remove(&uid);
         }
         // Fonts from the document's own files that another open document is drawn in stay with that one.
         cmd::documentfonts::hand_over(&mut self.docs, index);
@@ -1316,29 +1335,30 @@ fn threads_pack_changes_reach(doc: &Document, threads_wait: bool) -> Vec<NodeId>
 /// Measure the type of `st`'s document in the fonts and with the Language packs now
 /// ([`Session::poll_fonts`]) → whether it changed. Only the type whose measuring differs is
 /// replaced, with the nodes on the way to it; when none differs and no thread flows again, the
-/// document is left as it is, marked measured.
-fn measure_document(st: &mut DocState, now: u64) -> bool {
+/// document is left as it is, marked measured. Also the warning of [`measure_type`].
+fn measure_document(st: &mut DocState, now: u64) -> (bool, Option<&'static str>) {
     // Outside a command, or for a document in the back, the limit set is not this document's.
     let _limit = vectorcraft_doc::canvas::CoordLimit::set(st.doc.coord_limit());
     // The canvas redraws type in the fonts now either way: a face may draw differently in the
     // same measurements.
     st.revision += 1;
-    let mut changed = false;
+    let (mut changed, mut warning) = (false, None);
     let threads_wait = st.threads_wait_for_packs;
-    st.change_unsaved(|doc| changed = measure_type(doc, threads_wait));
+    st.change_unsaved(|doc| (changed, warning) = measure_type(doc, threads_wait));
     let sampled_changed = refresh_repeaters(st, cmd::repeater::RenderInputs::Fonts).unwrap_or_else(|e| {
         log::warn!("Repeater backdrops keep their previous samples after refreshing fonts: {e}");
         false
     });
     st.threads_wait_for_packs = false;
     st.doc.type_measured.set(now);
-    changed || sampled_changed
+    (changed || sampled_changed, warning)
 }
 
 /// Measure the type of `doc` in the fonts and with the Language packs now, with the font names it
 /// still has as its file gave them looked up first ([`Document::unresolved_fonts`]) → whether it
-/// changed ([`measure_document`]). `threads_wait` as in [`threads_pack_changes_reach`].
-fn measure_type(doc: &mut Arc<Document>, threads_wait: bool) -> bool {
+/// changed ([`measure_document`]), and the warning when area type keeps the wrap shapes it had because
+/// wrapping it again takes too much work. `threads_wait` as in [`threads_pack_changes_reach`].
+fn measure_type(doc: &mut Arc<Document>, threads_wait: bool) -> (bool, Option<&'static str>) {
     let resolves = !doc.unresolved_fonts.is_empty() && !vectorcraft_text::FontDb::global().answers_without_installed();
     if resolves {
         resolve_fonts(Arc::make_mut(doc));
@@ -1360,7 +1380,7 @@ fn measure_type(doc: &mut Arc<Document>, threads_wait: bool) -> bool {
     }
     let flowing = threads_pack_changes_reach(doc, threads_wait);
     if trees.is_empty() && original.is_empty() && flowing.is_empty() {
-        return resolves;
+        return (resolves, None);
     }
     let before = doc.clone();
     let d = Arc::make_mut(doc);
@@ -1381,13 +1401,13 @@ fn measure_type(doc: &mut Arc<Document>, threads_wait: bool) -> bool {
     d.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
     // Area type in the art of symbols, graph designs and patterns and in opacity masks follows the
     // wrap objects measured in that art.
-    if let Some(warning) = cmd::textwrap::refresh_stored_after_measurement(&before, d) {
-        log::warn!("{warning}");
-    }
+    let stored = cmd::textwrap::refresh_stored_after_measurement(&before, d);
     // As after an edit: area type follows its wrap objects within the limit on the wrap work, threads
     // with a frame that changed flow again, and the symbol or opacity mask being edited takes what
     // its editing layer has now.
-    if let Some(warning) = cmd::textwrap::refresh_layers_after_measurement(&before, d) {
+    let layers = cmd::textwrap::refresh_layers_after_measurement(&before, d);
+    let warning = stored.or(layers);
+    if let Some(warning) = warning {
         log::warn!("{warning}");
     }
     // A thread flows again when a frame of it is another node than in `before`.
@@ -1426,7 +1446,7 @@ fn measure_type(doc: &mut Arc<Document>, threads_wait: bool) -> bool {
     if d.mask_edit.is_some() {
         cmd::maskedit::sync(d);
     }
-    true
+    (true, warning)
 }
 
 impl DocState {

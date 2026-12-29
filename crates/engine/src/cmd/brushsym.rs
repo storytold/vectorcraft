@@ -17,6 +17,7 @@ use vectorcraft_doc::{AppearanceItem, Document, FillLayer, Node, NodeId, NodeKin
 use vectorcraft_flatten::symbols::SIZES_KEY;
 
 use super::edit::{editable_roots, outermost, roots_in_paint_order, selected_roots};
+use super::library::layers::FLOWS_BETWEEN_LAYERS;
 use super::pathops::{remove_each, separate};
 use super::swatch::{anchor, names_param};
 use super::{
@@ -469,10 +470,24 @@ fn symbol_art_roots(s: &Session, p: &Value, keep_art: bool, cmd: &str) -> Result
     art_roots(s, p, cmd)
 }
 
-/// The objects `cmd` takes ([`art_roots`]) as one art node (a group for several objects), ids kept.
-pub(crate) fn selection_art(s: &Session, p: &Value, cmd: &str) -> Result<Option<Node>> {
+/// The objects `cmd` takes ([`art_roots`]) as one art node (a group for several objects), ids kept, joined
+/// as [`joined_art`] joins them.
+pub(crate) fn selection_art(s: &mut Session, p: &Value, cmd: &str) -> Result<Option<Node>> {
+    let roots = art_roots(s, p, cmd)?;
     let d = &s.doc()?.doc;
-    Ok(as_one_art(art_roots(s, p, cmd)?.iter().filter_map(|id| d.node(*id).cloned()).collect()))
+    let (art, flows_between_layers) = joined_art(d, roots.iter().filter_map(|id| d.node(*id).cloned()).collect());
+    if flows_between_layers {
+        s.note_settled_warning(FLOWS_BETWEEN_LAYERS);
+    }
+    Ok(art)
+}
+
+/// The objects `nodes` of `d` as one art node ([`as_one_art`]), without the text wrap options that would
+/// make type flow around an object that was on another layer, and whether some still can
+/// ([`super::library::layers::join`]).
+fn joined_art(d: &Document, nodes: Vec<Node>) -> (Option<Node>, bool) {
+    let (nodes, flows_between_layers) = super::library::layers::join(d, nodes);
+    (as_one_art(nodes), flows_between_layers)
 }
 
 /// `nodes` as one art node (a group for several, in their order), ids kept.

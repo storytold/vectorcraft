@@ -33,6 +33,7 @@ use vectorcraft_pdf::CropTo;
 
 use super::super::expand::{clear_own_paint, discard_own_paint};
 use super::super::fileio;
+use super::super::library::layers::{FLOWS_BETWEEN_LAYERS, join_layers};
 use super::super::links::{AlternatePaths, LinkBase, OutputSearch};
 use super::super::{EngineError, NodeId, Result, bad};
 use crate::file_access::ScopeHandle;
@@ -140,6 +141,9 @@ pub(crate) struct DocumentArt {
     pub editing_data: bool,
     /// Uncropped layers used as alternate link sources during output recovery.
     pub source_layers: Vec<Arc<Node>>,
+    /// Whether, once the art is on one layer, its type can flow around a wrap object that was on another
+    /// layer ([`join_layers`]).
+    pub flows_between_layers: bool,
 }
 
 /// Artboard `page` (1-based) of the VectorCraft document `name` (`bytes`, read from `path` when
@@ -302,10 +306,12 @@ fn loaded_art(
     let drawn = l.doc.without_template_sublayers();
     let symbols = drawn.symbol_boxes();
     let (nodes, bounds) = super::on_artboard(&symbols, &layers, board, !bounding);
+    let (nodes, flows_between_layers) = join_layers(&l.doc, &layers, nodes);
     let frame = if bounding { bounds } else { Some(board) };
     let frame = frame.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| bad(cmd, format!("`{file}` has no art to place")))?;
     let source_layers = if keeps_layers { layers } else { vec![] };
-    Ok(DocumentArt { doc: l.doc, nodes, clip: (!bounding).then_some(board), frame, warnings: l.warnings, editing_data: false, source_layers })
+    let clip = (!bounding).then_some(board);
+    Ok(DocumentArt { doc: l.doc, nodes, clip, frame, warnings: l.warnings, editing_data: false, source_layers, flows_between_layers })
 }
 
 /// The most placed documents read inside one another while their links are resolved.
@@ -1345,7 +1351,7 @@ pub(crate) struct Passes {
     /// What they have taken of the limits on fitting the symbols of each file, by the file's
     /// [`file_id`].
     spent: BTreeMap<(String, String), super::symbols::Spent>,
-    /// The notes of art that nested too deep, each once.
+    /// The notes of art that nested too deep, and of type that can flow around art of another layer, each once.
     pub(crate) warnings: Vec<String>,
     /// Refuse a placed document whose own paint an effect can read, instead of dropping that paint.
     pub(crate) discard_paint: bool,
@@ -1410,9 +1416,12 @@ fn expand_copies(
     let blob = d.images.get(&p.key).ok_or_else(|| bad(cmd, format!("object {} has lost its file's contents: relink it", first.0)))?;
     let bytes = vectorcraft_doc::placed_document::full_bytes(p, blob)
         .ok_or_else(|| bad(cmd, format!("{} can't be read, or changed since it was read: relink or update it first", p.link.path)))?;
-    let DocumentArt { doc: mut src, mut nodes, clip, frame, .. } =
+    let DocumentArt { doc: mut src, mut nodes, clip, frame, flows_between_layers, .. } =
         document_art(p.link.name(), &bytes, Some(&p.link.path), p.page(), p.bounding, p.page_box, cmd)?;
     drop(bytes);
+    if flows_between_layers && !passes.warnings.iter().any(|w| w == FLOWS_BETWEEN_LAYERS) {
+        passes.warnings.push(FLOWS_BETWEEN_LAYERS.to_owned());
+    }
     let spent = passes.spent.entry(file_id(p)).or_default();
     // The transforms the copies are placed by, and the one of each copy.
     let mut placements: Vec<Affine> = vec![];

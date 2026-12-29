@@ -25,7 +25,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point, Rect, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_color::recolor::Rng;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, OrientedBox, SymbolBoxes};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, OrientedBox, Scaling, Selection, SymbolBoxes};
 use vectorcraft_render::effects;
 
 use super::super::appearance::series_children_in_paint_order;
@@ -39,6 +39,7 @@ use super::super::object::{
     transform_node, transform_patterns,
 };
 use super::super::objects_on_path;
+use super::super::textwrap_results::{warn_dropped, with_dropped};
 use super::super::typecmd::refresh_bounds_of;
 use super::super::{CommandSpec, bad, check_switches, checked_ids_or_selection, cmd, has_doc, has_multi, has_selection, number_or, switch_or};
 use crate::{EngineError, Result, Session};
@@ -660,7 +661,7 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
         placed = crate::cmd::intertwine::Placed::leaving(d, &targets, parent);
         left = crate::cmd::intertwine::groups_of(d, &targets);
     }
-    let count = json!({ "source": source.0, "count": targets.len() });
+    let mut count = json!({ "source": source.0, "count": targets.len() });
     if xfs.is_empty() && !restack {
         return Ok(count);
     }
@@ -671,7 +672,7 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
     let measure = s.bounds_measure();
     let doc = &s.doc()?.doc;
     let before = (!left.is_empty() || !checked.is_empty()).then(|| Arc::clone(doc));
-    s.edit_with_mesh_transforms("Match Objects", |d, _, record| {
+    let apply = |d: &mut Document, _: &mut Selection, record: &mut dyn FnMut(NodeId, Affine, Scaling)| {
         let on_area_before = on_drawing_area(d, &ids);
         for id in unchanged {
             record(id, Affine::IDENTITY, sc);
@@ -728,7 +729,9 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
             }
         }
         Ok(())
-    })?;
+    };
+    let ((), wrap_dropped) = with_dropped(|| s.edit_with_mesh_transforms("Match Objects", apply))?;
+    warn_dropped(&mut count, wrap_dropped);
     Ok(count)
 }
 

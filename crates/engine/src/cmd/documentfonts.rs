@@ -540,8 +540,8 @@ pub fn apply(s: &mut Session, uid: u64, found: Found) -> Result<Value> {
     let mut notes = found.notes;
     notes.extend(drawn_elsewhere(st.document_fonts.as_ref()));
     let mut out = json!({ "fonts": rows(st.document_fonts.as_ref()), "notes": notes });
-    if super::fonts::measure_again(s, before) {
-        out["warning"] = json!(super::FONT_REFLOW_SELECTION_WARNING);
+    if let Some(warning) = super::fonts::measure_again(s, before) {
+        out["warning"] = json!(warning);
     }
     Ok(out)
 }

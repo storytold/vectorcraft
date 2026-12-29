@@ -17,6 +17,7 @@ use vectorcraft_tools::builder::{is_live_paint, node_outline, sources};
 use super::buildcmds::LivePaintMove;
 use super::intertwine::Placed;
 use super::layerpanel::{ClippingPathsAround, is_clipping_path};
+use super::textwrap_results::{warn_dropped, with_dropped};
 use super::{
     CommandSpec, Result, Session, bad, bool_or, check_numbers, check_switches, checked_id, checked_ids_param, checked_node, checked_nodes_param, cmd,
     color_value, f64_or, has_doc, has_selection, ids_param, index, object_param, ok, str_param, switch_or,
@@ -806,16 +807,20 @@ fn collect(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = row_roots(&s.doc()?.doc, &ids);
     let Some(top) = ids.last().copied() else { return Err(bad(C, "select rows or objects to collect")) };
     let live_paint = collect_plan(&s.doc()?.doc, &ids, top)?;
-    let lid = s.edit("Collect in New Layer", |d, sel| {
-        let lid = collect_rows(d, sel, &ids, top, live_paint)?;
-        sel.prune(d);
-        sel.deselect_uneditable(d);
-        Ok(lid)
+    let (lid, wrap_dropped) = with_dropped(|| {
+        s.edit("Collect in New Layer", |d, sel| {
+            let lid = collect_rows(d, sel, &ids, top, live_paint)?;
+            sel.prune(d);
+            sel.deselect_uneditable(d);
+            Ok(lid)
+        })
     })?;
     let st = s.doc_mut()?;
     st.active_layer = Some(lid);
     st.layer_rows = vec![lid];
-    Ok(json!({ "id": lid.0 }))
+    let mut reply = json!({ "id": lid.0 });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 /// Plan [`collect_rows`] for `ids` and `top`, before anything changes. Refuses the clipping path of a
@@ -947,7 +952,9 @@ pub(super) fn can_leave<T>(d: &Document, roots: &[NodeId], leave: impl FnOnce(&m
     let mut copy = d.clone();
     copy.clear_checked_templates();
     super::object::drop_masks_around(&mut copy, roots);
-    leave(&mut copy).is_ok() && super::shaper::refresh(d, &mut copy).is_ok() && copy.recheck_template_sources().is_ok()
+    vectorcraft_flatten::wraps::on_copy(|| leave(&mut copy)).is_ok()
+        && super::shaper::refresh(d, &mut copy).is_ok()
+        && copy.recheck_template_sources().is_ok()
 }
 
 /// Whether the layer or group `n` surely stays drawable without the rows `moved`. A Shaper Group and
@@ -1159,7 +1166,7 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
     let rows = if copy { vec![] } else { Placed::leaving(d, &ids, parent) };
     let left = if copy { vec![] } else { super::intertwine::groups_of(d, &ids) };
     let before = (!left.is_empty()).then(|| Arc::clone(d));
-    let moved = s.edit(label, |d, sel| {
+    let move_rows = |d: &mut Document, sel: &mut Selection| {
         // A copy takes nothing from where it is.
         let taken: &[NodeId] = if copy { &[] } else { &ids };
         let out = d.keep_template_sources(taken, |d| -> Result<Vec<NodeId>> {
@@ -1209,10 +1216,13 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
         sel.prune(d);
         sel.deselect_uneditable(d);
         Ok(out)
-    })?;
+    };
+    let (moved, wrap_dropped) = with_dropped(|| s.edit(label, move_rows))?;
     let st = s.doc_mut()?;
     st.layer_rows = moved.clone();
-    Ok(json!({ "ids": moved.iter().map(|i| i.0).collect::<Vec<_>>() }))
+    let mut reply = json!({ "ids": moved.iter().map(|i| i.0).collect::<Vec<_>>() });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 fn move_node(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1225,8 +1235,10 @@ fn move_node(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let index = p.get("index").and_then(Value::as_u64).map_or(usize::MAX, index);
     let plan = NodeMove::plan(&s.doc()?.doc, id, parent, index, C)?;
-    s.edit(plan.label(), |d, sel| plan.apply(d, sel))?;
-    ok()
+    let ((), wrap_dropped) = with_dropped(|| s.edit(plan.label(), |d, sel| plan.apply(d, sel)))?;
+    let mut reply = Value::Null;
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 /// The move of one object to a place in the tree, as `node.move` makes it: planned on the document

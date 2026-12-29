@@ -23,7 +23,7 @@
 //! A text item is kept as a native document of one type object with the resources it uses, and a
 //! thumbnail. It is placed as it was added, without its formatting, or into type.
 
-mod layers;
+pub(super) mod layers;
 mod text;
 
 pub use text::TEXT_ITEM_LOSSES;

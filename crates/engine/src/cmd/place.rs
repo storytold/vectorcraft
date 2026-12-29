@@ -78,6 +78,7 @@ use super::clipboard::{layer_has_look, layer_looks};
 use super::fileio::dxfimport::KeptXrefs;
 pub(crate) use super::fileio::ppi::pt_per_px;
 use super::fileio::{self, Format, LoadOptions, RasterImage, Read, Reader, Reading};
+use super::library::layers::{FLOWS_BETWEEN_LAYERS, join_layers};
 use super::{
     CommandSpec, Result, Session, always, bad, bool_or, check_numbers, check_switches, cmd, finite_numbers, has_doc, object_param, str_param,
     switch_or,
@@ -768,7 +769,10 @@ fn check_crop(crop: CropTo, cmd: &str) -> Result<()> {
 }
 
 /// The art `a` of the VectorCraft document or the PDF page `name`, placed without a link.
-fn editable_copy(name: String, format: &'static Format, a: document::DocumentArt) -> Loaded {
+fn editable_copy(name: String, format: &'static Format, mut a: document::DocumentArt) -> Loaded {
+    if a.flows_between_layers {
+        a.warnings.push(FLOWS_BETWEEN_LAYERS.to_owned());
+    }
     let art = Art::Vector { src: Box::new(a.doc), nodes: a.nodes, clip: a.clip };
     Loaded { name, format, art, natural: a.frame, warnings: a.warnings, link: None, board: None }
 }
@@ -1089,6 +1093,10 @@ fn place_vector(p: &Value, cmd: &str, name: String, read: VectorRead, page: usiz
         (nodes, crop.then_some(board), bounds)
     };
     let natural = clip.or(bounds).filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| no_art(cmd, &format!("`{name}`"), &warnings))?;
+    let (nodes, flows_between_layers) = join_layers(&doc, &layers, nodes);
+    if flows_between_layers {
+        warnings.push(FLOWS_BETWEEN_LAYERS.to_owned());
+    }
     Ok(Loaded { name, format, art: Art::Vector { src: Box::new(doc), nodes, clip }, natural, warnings, link: None, board })
 }
 
@@ -1155,9 +1163,13 @@ fn svg_measurement_art(node: &Node, painted: bool) -> Option<Cow<'_, Node>> {
 /// `params`, as art to place: its objects in paint order, guides left out, in a group whose natural
 /// box is the bounds of what they draw. The placed group is embedded and its image links are kept.
 fn plugin_art(name: String, src: PlacedFile<'_>, plugin: &vectorcraft_plugins::Plugin, p: &Value, cmd: &str) -> Result<Loaded> {
-    let (format, mut doc, warnings) = fileio::importer::read_for_place(src, plugin, p, cmd)?;
+    let (format, mut doc, mut warnings) = fileio::importer::read_for_place(src, plugin, p, cmd)?;
     let layers = std::mem::take(&mut doc.layers);
     let nodes: Vec<Node> = layers.iter().flat_map(|l| layer_objects(l, false)).collect();
+    let (nodes, flows_between_layers) = join_layers(&doc, &layers, nodes);
+    if flows_between_layers {
+        warnings.push(FLOWS_BETWEEN_LAYERS.to_owned());
+    }
     let natural = shown_bounds(&doc.without_template_sublayers().symbol_boxes(), &nodes)
         .filter(|r| r.width() > 0.0 || r.height() > 0.0)
         .ok_or_else(|| bad(cmd, format!("`{name}` has no art to place")))?;
@@ -1188,11 +1200,12 @@ pub(crate) fn document_group(st: &crate::DocState, name: &str, warnings: &[Strin
             *node = kept;
         }
     }
+    let (nodes, flows_between_layers) = join_layers(&doc, &layers, nodes);
     let svg = matches!(fileio::extension(name).as_str(), "svg" | "svgz");
     let natural = placed_bounds(&doc.without_template_sublayers().symbol_boxes(), &nodes, svg)
         .filter(|r| r.width() > 0.0 || r.height() > 0.0)
         .ok_or_else(|| no_art(cmd, &format!("`{name}`"), warnings))?;
-    Ok(DocumentGroup { name: name.to_string(), src: Box::new(doc), nodes, natural })
+    Ok(DocumentGroup { name: name.to_string(), src: Box::new(doc), nodes, natural, flows_between_layers })
 }
 
 /// An open document's art, ready to join another document ([`document_group`]).
@@ -1203,6 +1216,8 @@ pub(crate) struct DocumentGroup {
     src: Box<Document>,
     nodes: Vec<Node>,
     natural: Rect,
+    /// Whether its type can flow around a wrap object that was on another layer ([`join_layers`]).
+    flows_between_layers: bool,
 }
 
 /// Add `group` to the active document at the top of the layer new art goes to, centered on the first
@@ -1210,7 +1225,7 @@ pub(crate) struct DocumentGroup {
 /// the objects `placed_before` are selected.
 #[cfg(not(target_arch = "wasm32"))]
 pub(crate) fn add_group(s: &mut Session, label: &str, group: DocumentGroup, placed_before: &[NodeId], cmd: &str) -> Result<NodeId> {
-    let DocumentGroup { name, mut src, mut nodes, natural } = group;
+    let DocumentGroup { name, mut src, mut nodes, natural, flows_between_layers } = group;
     let st = s.doc()?;
     let parent = st.target_parent()?;
     let center = st.doc.artboards.first().map(|a| a.rect.center()).unwrap_or_default();
@@ -1220,12 +1235,16 @@ pub(crate) fn add_group(s: &mut Session, label: &str, group: DocumentGroup, plac
         return Err(bad(cmd, "placed art lies outside the canvas"));
     }
     symbols::fit(&mut src, &mut nodes, m, cmd)?;
-    s.edit(label, |d, sel| {
+    let id = s.edit(label, |d, sel| {
         let node = placed(vector_group(d, *src, nodes, None, name, cmd)?, m);
         let id = d.insert(parent, usize::MAX, node)?;
         sel.set(placed_before.iter().copied().filter(|id| d.node(*id).is_some()).chain([id]));
         Ok(id)
-    })
+    })?;
+    if flows_between_layers {
+        s.note_settled_warning(FLOWS_BETWEEN_LAYERS);
+    }
+    Ok(id)
 }
 
 /// `natural` grown to the geometric bounds of every object in `nodes`, art of `src`, and in their
@@ -1386,11 +1405,12 @@ pub(crate) fn pdf_art(
     let board = doc.artboards.get(index).map(|a| a.rect).ok_or_else(|| bad(cmd, format!("page {page}: `{name}` has {n} {pages}")))?;
     let pages = if alone { &layers[..] } else { layers.get(index..=index).unwrap_or_default() };
     let (nodes, bounds) = on_artboard(&symbols, pages, board, !bounding);
+    let (nodes, flows_between_layers) = join_layers(&doc, pages, nodes);
     let clip = (!bounding).then_some(board);
     let frame = clip.or(bounds);
     let frame = frame.filter(|r| r.width() > 0.0 || r.height() > 0.0).ok_or_else(|| bad(cmd, format!("`{name}` has no art to place")))?;
     let source_layers = if alone && base.is_none() { layers } else { vec![] };
-    Ok(document::DocumentArt { doc, nodes, clip, frame, warnings, editing_data: alone, source_layers })
+    Ok(document::DocumentArt { doc, nodes, clip, frame, warnings, editing_data: alone, source_layers, flows_between_layers })
 }
 
 /// A thumbnail document of the requested zero-based page, with the same artwork and frame as File Place.

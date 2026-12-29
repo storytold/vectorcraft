@@ -3,10 +3,10 @@ use std::collections::{HashMap, HashSet};
 use super::dynamic::{fit_overrides, type_id, type_param};
 use super::symbolism::{Grid, Mean, Method, Sides, look, mean, method_param, natural_side, record_set_density, spacing, spray_modes, wrap_angle};
 use super::{
-    Affine, AppearanceItem, Arc, CURRENT_SYMBOL, Color, Document, EngineError, FillLayer, HALF, Node, NodeId, NodeKind, Paint, Point, Result,
-    SIZES_KEY, Session, Symbol, SymbolExportType, SymbolNineSlice, SymbolRegistration, Value, Vec2, appearance_owner, as_one_art, bad, brush,
-    color_param, ids_json, json, name_param, named_ids, number_or, ok, remove_each, roots, selected_roots, separate, set_unknown, str_param,
-    switch_or, symbol_art_roots,
+    Affine, AppearanceItem, Arc, CURRENT_SYMBOL, Color, Document, EngineError, FLOWS_BETWEEN_LAYERS, FillLayer, HALF, Node, NodeId, NodeKind, Paint,
+    Point, Result, SIZES_KEY, Session, Symbol, SymbolExportType, SymbolNineSlice, SymbolRegistration, Value, Vec2, appearance_owner, bad, brush,
+    color_param, ids_json, joined_art, json, name_param, named_ids, number_or, ok, remove_each, roots, selected_roots, separate, set_unknown,
+    str_param, switch_or, symbol_art_roots,
 };
 use crate::cmd::textwrap_results::{warn_dropped, with_dropped};
 use crate::cmd::{edit::roots_in_paint_order, textwrap::WrapRefreshBudget};
@@ -410,11 +410,13 @@ fn refuse_clipping_path(d: &Document, ids: &[NodeId], cmd: &str, what: &str) -> 
 
 /// The objects `ids` as the art of a symbol, each with the text wrap options it takes along from a live
 /// object it leaves ([`crate::cmd::textwrap::taken_to`]). An instance goes where the last of them is, or,
-/// with `keep_art`, the art is a copy and the objects stay.
-fn symbol_art(d: &Document, ids: &[NodeId], keep_art: bool) -> Result<Node> {
+/// with `keep_art`, the art is a copy and the objects stay. The second value is whether type in the art can
+/// flow around an object that was on another layer ([`joined_art`]).
+fn symbol_art(d: &Document, ids: &[NodeId], keep_art: bool) -> Result<(Node, bool)> {
     let to = ids.last().filter(|_| !keep_art).and_then(|id| d.parent_of(*id));
     let taken = ids.iter().filter_map(|id| crate::cmd::textwrap::taken_to(d, *id, to));
-    as_one_art(taken.map(std::borrow::Cow::into_owned).collect()).ok_or_else(|| EngineError::Other("nothing selected".into()))
+    let (art, flows_between_layers) = joined_art(d, taken.map(std::borrow::Cow::into_owned).collect());
+    Ok((art.ok_or_else(|| EngineError::Other("nothing selected".into()))?, flows_between_layers))
 }
 
 pub(super) fn symbol_new(s: &mut Session, p: &Value) -> Result<Value> {
@@ -425,7 +427,7 @@ pub(super) fn symbol_new(s: &mut Session, p: &Value) -> Result<Value> {
     if !keep_art {
         refuse_clipping_path(&s.doc()?.doc, &ids, C, "a symbol instance")?;
     }
-    let mut art = symbol_art(&s.doc()?.doc, &ids, keep_art)?;
+    let (mut art, flows_between_layers) = symbol_art(&s.doc()?.doc, &ids, keep_art)?;
     crate::cmd::threads::keep_shown_text(&s.doc()?.doc, &mut art);
     let (art, size, c) = normalize(art)?;
     let name = s.doc()?.doc.unique_symbol_name(str_param(p, "name").map(str::trim).filter(|n| !n.is_empty()).unwrap_or("New Symbol"));
@@ -457,6 +459,9 @@ pub(super) fn symbol_new(s: &mut Session, p: &Value) -> Result<Value> {
         sel.set([id]);
         Ok(Some(id))
     })?;
+    if flows_between_layers {
+        s.note_settled_warning(FLOWS_BETWEEN_LAYERS);
+    }
     Ok(json!({
         "name": name,
         "id": id.map(|i| i.0),
@@ -500,13 +505,13 @@ pub(super) fn symbol_duplicate_linked(s: &mut Session, p: &Value) -> Result<Valu
         }),
         _ => None,
     };
-    let (name, art) = match &existing {
-        Some((_, name)) => (name.clone(), None),
+    let (name, art, flows_between_layers) = match &existing {
+        Some((_, name)) => (name.clone(), None, false),
         None => {
             refuse_clipping_path(&st.doc, &ids, C, "a linked symbol")?;
-            let mut art = symbol_art(&st.doc, &ids, false)?;
+            let (mut art, flows_between_layers) = symbol_art(&st.doc, &ids, false)?;
             crate::cmd::threads::keep_shown_text(&st.doc, &mut art);
-            (st.doc.unique_symbol_name("Linked Artwork"), Some(normalize(art)?))
+            (st.doc.unique_symbol_name("Linked Artwork"), Some(normalize(art)?), flows_between_layers)
         }
     };
     let (original, id) = s.edit("Duplicate Linked", |d, sel| {
@@ -523,6 +528,9 @@ pub(super) fn symbol_duplicate_linked(s: &mut Session, p: &Value) -> Result<Valu
             .ok_or(EngineError::NoNode(original))?;
         Ok((original, id))
     })?;
+    if flows_between_layers {
+        s.note_settled_warning(FLOWS_BETWEEN_LAYERS);
+    }
     Ok(json!({"name": name, "original": original.0, "id": id.0}))
 }
 
@@ -830,7 +838,7 @@ pub(super) fn symbol_update(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(EngineError::Other("a symbol can't hold an instance of itself".into()));
         }
     }
-    let mut art = symbol_art(&s.doc()?.doc, &ids, keep_art)?;
+    let (mut art, flows_between_layers) = symbol_art(&s.doc()?.doc, &ids, keep_art)?;
     // Nor can art that holds an instance of it, directly or through the symbols it nests.
     if s.doc()?.doc.art_holds_symbol(&art, &name) {
         return Err(EngineError::Other("a symbol can't hold an instance of itself".into()));
@@ -880,6 +888,9 @@ pub(super) fn symbol_update(s: &mut Session, p: &Value) -> Result<Value> {
     })?;
     if let Some(warning) = warning {
         s.note_settled_warning(warning);
+    }
+    if flows_between_layers {
+        s.note_settled_warning(FLOWS_BETWEEN_LAYERS);
     }
     if let Some(se) = &session {
         crate::cmd::symboledit::leave_editing(s, se)?;

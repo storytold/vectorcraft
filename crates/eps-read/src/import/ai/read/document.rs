@@ -1669,7 +1669,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Record a visible wrap object other than a clipping path.
-    fn note_object_wrap(&mut self) {
+    pub(super) fn note_object_wrap(&mut self) {
         let Some(f) = self.frames.last_mut() else { return };
         let Some((object, before)) = f.children.split_last() else { return };
         if f.clips.last().copied() != Some(before.len()) && is_wrap_object(object) {

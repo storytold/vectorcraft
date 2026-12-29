@@ -129,10 +129,10 @@ fn install(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// `reply` of a command that changed the packs, once every open document's type is laid out with
-/// them: with a warning when the selected text `before` was lost.
+/// them, with the warnings of [`super::fonts::measure_again`], which keeps the selected text `before`.
 fn laid_out_again(s: &mut Session, before: Option<(NodeId, usize, usize)>, mut reply: Value) -> Value {
-    if super::fonts::measure_again(s, before) {
-        reply["warning"] = json!(super::FONT_REFLOW_SELECTION_WARNING);
+    if let Some(warning) = super::fonts::measure_again(s, before) {
+        reply["warning"] = json!(warning);
     }
     reply
 }
