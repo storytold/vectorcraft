@@ -554,8 +554,8 @@ mod tests {
         }
     }
 
-    /// #973: a Free Transform rotation with Shift held goes in the steps of Smart Guides › Shift Step
-    /// While Rotating.
+    /// #973: a Free Transform rotation with Shift held or Constrain on goes in the steps of Smart
+    /// Guides › Shift Step While Rotating.
     #[test]
     fn a_shift_rotation_goes_in_the_steps_of_the_preference() {
         let (d, id) = doc_with_rect();
@@ -564,14 +564,14 @@ mod tests {
         let p = paint();
         let (center, press) = (Point::new(150.0, 150.0), Point::new(210.0, 210.0));
         let to = center + Vec2::from_angle(76f64.to_radians()) * (press - center).hypot();
-        for (step, want) in [(45.0, 45.0), (10.0, 30.0)] {
+        for (step, shift, want) in [(45.0, true, 45.0), (10.0, true, 30.0), (10.0, false, 30.0)] {
             let cx = ToolContext { rotation_shift_step: step, ..cx(&d, &s, &p) };
-            let mut t = FreeTransformTool::default();
+            let mut t = FreeTransformTool { constrain: !shift, ..Default::default() };
             t.pointer(&cx, &ev(PointerKind::Down, press.x, press.y));
-            let a = t.pointer(&cx, &ev(PointerKind::Drag, to.x, to.y).with_mods(Mods { shift: true, ..Default::default() }));
+            let a = t.pointer(&cx, &ev(PointerKind::Drag, to.x, to.y).with_mods(Mods { shift, ..Default::default() }));
             let Some(Action::Preview(_, v)) = a.last() else { panic!("{a:?}") };
             let m: Vec<f64> = v["matrix"].as_array().unwrap().iter().map(|x| x.as_f64().unwrap()).collect();
-            assert!((m[1].atan2(m[0]).to_degrees() - want).abs() < 1e-9, "{step}: {m:?}");
+            assert!((m[1].atan2(m[0]).to_degrees() - want).abs() < 1e-9, "{step}, Shift {shift}: {m:?}");
         }
     }
 

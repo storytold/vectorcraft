@@ -1216,7 +1216,7 @@ mod tests {
         s.guides.push(g);
         let p = paint();
         let c = ToolContext { rotation_angle_ticks: true, rotation_tick_step: 30.0, rotation_shift_step: 15.0, ..cx(&d, &s, &p) };
-        for (deg, shift, want) in [(46.0, true, 45.0), (46.0, false, 46.0), (31.0, false, 30.0)] {
+        for (deg, shift, want) in [(16.0, true, 15.0), (46.0, false, 46.0), (31.0, false, 30.0)] {
             let (turn, ticks, up) = turn_guide(&c, deg, shift);
             assert!((turn - want).abs() < 1e-9, "{deg}: {turn}");
             assert!((turn_of(&up[0]) - want).abs() < 1e-9, "{deg}: {up:?}");
