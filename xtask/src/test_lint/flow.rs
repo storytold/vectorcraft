@@ -618,7 +618,7 @@ pub(super) fn binding(m: &[u8], all: &[Callable], name: &str, pos: usize) -> Opt
 }
 
 /// The innermost closure around `at`: its text, and its index in `all` when a `let` names it.
-fn closure_around(m: &[u8], all: &[Callable], at: usize) -> Option<(Span, Option<usize>)> {
+pub(super) fn closure_around(m: &[u8], all: &[Callable], at: usize) -> Option<(Span, Option<usize>)> {
     let named = || holder(all, at).filter(|&own| all[own].scope.is_some()).map(|own| (all[own].span, Some(own)));
     unnamed(m, all, at).map(|span| (span, None)).or_else(named)
 }

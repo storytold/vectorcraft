@@ -2239,7 +2239,10 @@ until a mode is picked for it.
 Color Picker… with no default key; a key assigned there opens the picker for the proxy in front, as `{}` does. With no
 document open, `ui.colorPicker` returns `no document open` and opens nothing.
 In a CMYK drawing, the picker previews out-of-gamut RGB and Lab swatch tiles through the opening drawing's CMYK profile.
-Selecting a tile uses the swatch's display RGB value before CMYK preview adjustments.
+Selecting a tile takes the swatch's color in its own values (CMYK, gray, Lab or RGB), without a link to the swatch. An
+RGB color still becomes CMYK in a CMYK drawing. When the picker opens without `color` on a
+target that has a solid color, OK on a swatch that has that color keeps the paint. A target with no paint, a gradient
+or a pattern takes the swatch's color.
 An open picker keeps to the drawing it was opened for, also behind another drawing. When `edit.assignProfile` gives that
 drawing another profile, the picker's RGB and CMYK fields, gamut warning and swatch tiles follow it, and the color it
 holds stays. In an RGB drawing, the CMYK fields of a picker opened on an RGB color use the built-in coated CMYK instead.
@@ -4707,6 +4710,11 @@ shows it too, unless a file keeps each spot ink on a plate of its own there. Whe
 library's spot color of such a name shows the overprint when it takes a numbered name in the document, such as
 `Black 2`, because another swatch or a color group has its name or because the document already holds the color under
 the numbered name.
+The canvas of a CMYK document mixes the inks of any two colors, outside opacity mask art, which it draws in display
+colors. SVG and CSS exports add stops there that follow the mixed inks to within about one color level, and leave
+out those that a straight mix of display colors doesn't need. The images and conic wedges that SVG writes for a gradient
+have the colors of the mixed inks too. A moved midpoint that gets such stops beside it opens from the SVG as ordinary
+stops.
 In a CMYK document, a gradient of a spot ink that an `.ai` file defines in RGB goes through the tints of that RGB color, to
 paper white, to another tint of the ink and over another such ink. A `tint` below 100 of that ink, in a solid paint or a
 stop, is mixed from the RGB color too, until the swatch gets another color or is no longer a spot color.
@@ -15329,7 +15337,9 @@ and names Object › Path › Outline Stroke. The members stay editable (Direct 
 the Layers panel, isolation mode). `object.compoundShape.setMode {mode, ids?}` sets the mode of the members the
 selection is or is in, `object.compoundShape.release` gives the members back as they were, except
 that they can take the shape's text wrap options (see Text Wrap around groups), and
-`object.compoundShape.expand` turns each compound shape into the path, or compound path, of its area. A saved file
+`object.compoundShape.expand` turns each compound shape into the path, or compound path, of its area.
+`object.path.outlineStroke`, and `object.expand` with `stroke` on, turn a compound shape with a stroke of its own into the
+path of its area and the filled outline of that stroke, if the stroke is visible and has paint and a width above 0. The strokes its members keep paint nothing, so they are left out. A saved file
 keeps the compound shape (`compound_shape` on the group, `shape_mode` on each member); a mode the file doesn't name
 reads as Add.
 
@@ -16189,7 +16199,7 @@ shape keeps its gradient and pattern fills, which the compound shape does not pa
 and those of the object shape the outline of the clip group, the gradient fits that outline and the tiles reach its
 box, as the canvas paints the fill; the expanded art does not keep them. With `fill: false` gradient and pattern fills
 stay live. `object.expand.info` answers which options have something to expand in the selection
-(`{object, fill, stroke, gradient, appearance, symbolArt?}`; `gradient` says whether Fill has a gradient fill, which Expand
+(`{object, fill, stroke, gradient, appearance, symbolArt?, strokeArt?}`; `gradient` says whether Fill has a gradient fill, which Expand
 Gradient To applies to, that it turns into art: it is false when every such fill repeats or reflects in more than 256
 runs across the box it fills, which for type, symbol art included, is the box of each outline Object makes of a character,
 ruby character, underline or strikethrough, and for a fill of the type object itself the box of its whole outline;
@@ -16198,7 +16208,9 @@ only when the type has an outline, which type of only spaces does not); `appeara
 for which Object → Expand… is dimmed in the menus; `symbolArt: {fill, stroke, gradient}`, present when the selection
 holds symbol instances that `object` expands, or when a group whose own fills and strokes `object` turns into paths adds
 a stroke, a gradient fill or a pattern fill that nothing else in the selection has (a solid fill does not count), whether
-only their art or that group holds it, which Fill and Stroke reach only with `object` on), and `object.mesh.create` on a gradient-filled object colours the
+only their art or that group holds it, which Fill and Stroke reach only with `object` on;
+`strokeArt: {fill, gradient}`, present when only a compound shape with a stroke of its own holds such a fill, which Fill
+expands only with `stroke` on, since that makes the shape a path), and `object.mesh.create` on a gradient-filled object colours the
 mesh points as the gradient paints them, with the colors Object › Expand gives them.
 `object.expand`, `effect.expandAppearance`, `type.createOutlines` and `object.path.outlineStroke` turn a dimension whose
 art they change into a plain group of that art, in the same undo step. `object.expand`, `effect.expandAppearance` and
@@ -17075,8 +17087,9 @@ the drag moves the whole selection, the points picked on other shapes with the p
 The arrow keys also move the corners that a drag would take along, and bend the curves that lie on a picked one. With
 `doubleClickAddsAnchorPoints` on, a double-click on a shared edge adds an anchor wherever that edge is visible through its clipping masks.
 Straight segments that lie on each other for a part of their length count as shared too: they are picked and move together,
-each one whole. `mods.alt` alone adds an anchor on a shared edge or on an edge that passes through the pressed corner
-(`path.insertAnchor`). `mods.cmd` alone (Ctrl except on a Mac) deletes coincident anchors (`path.removeAnchor`). Each edit
+each one whole. Anchors and edges that clipping masks hide where they are shared are not picked and do not move.
+`mods.alt` alone adds an anchor on a shared edge or on each straight edge that passes through the pressed corner
+(`path.insertAnchor`); a curved edge that passes through the corner stays as it is. `mods.cmd` alone (Ctrl except on a Mac) deletes coincident anchors (`path.removeAnchor`). Each edit
 takes one undo step. The press finds its first path as a plain click does. A fill over all candidate paths blocks the edit.
 Once a visible path is hit, the edit includes shared anchors or edges covered by a fill. Clipping masks still limit which
 anchors and edges take part. A press that finds
@@ -19492,10 +19505,15 @@ The Selection & Anchor Display and General preferences apply to `pointer_gesture
   envelopes or symbol instances); off, it no longer does.
 - `showClippedArtInIsolation` (General › Show Clipped Art in Isolation Mode, off by default; the desktop and web apps):
   on, while a clip group, a clipping layer or an object in one is isolated, the canvas shows the isolated art outside the
-  clipping paths at half opacity over the page, and outlines those paths in the layer's color. Off, that art stays
+  clipping paths dimmed to `isolationDimOpacity` over the page, and outlines those paths in the layer's color. Off, that art stays
   hidden. On or off, the selection tools click it there. Art in a live object, a compound shape or an Image Trace
   object, or in a group or layer with an effect other than a shadow, glow, feather or Gaussian blur, stays hidden. Outline
   mode, which hides none of the art, exports and print do not change.
+- `isolationDimOpacity` (0–100%, 50 by default; changed from the Dim others control on the isolation mode bar): sets the
+  opacity of non-isolated artwork in isolation mode in both Preview and Outline modes (0% skips drawing it, 100% draws it
+  without an extra dimming layer). In Preview mode, when `showClippedArtInIsolation` is on, the clipped-art overlay
+  outside the clipping paths also follows this setting (Outline mode draws isolated clip-group members without clipping
+  and does not apply the clipped-art overlay).
 - `isolateActiveLayerWhenNothingSelected` (General › Enter Isolation Mode Isolates the Active Layer When Nothing Is
   Selected, off by default): on, `object.isolate` with no `id` and nothing selected isolates the active layer, when
   the document has more than one top-level layer and no isolation mode is active; an explicit `id` or a selection
@@ -22187,7 +22205,7 @@ write the path relative to the new file of the place the file is found, or for a
 relative path names, and a document made with New Document from State keeps the same places, so a document moved while
 its linked files were missing finds them once they are back in that folder. In the open document, a link
 is looked for at its path, then at its relative path from the folder of the file the document was opened from and from
-the document's own folder, then by name in those two folders, then after the last one, two or three folders of its path
+the document's own folder, then by name in the document's own folder and in that of the file it was opened from, then after the last one, two or three folders of its path
 (`Links/photo.png`) in the document's own folder. A link found away from its path takes the relative path
 of the place it was found.
 The result lists `missingLinks`
@@ -24260,7 +24278,23 @@ inside a blend (a mesh whose every point is at 0% opacity draws nothing). An env
 type in it can be left out even where that type reaches the artboard. A symbol instance is drawn as its symbol's art with the art's effects, in the colors of the instance's stain.
 Clipping masks cut the art they clip, and the art is cut at the artboard's edges. Hidden and non-printing layers,
 hidden objects, objects at 0% opacity, template layers and guides are left out, and so are placed images, with a
-warning. Coordinates are plotter units (1016 to the inch, y up) from the artboard's bottom-left corner, or its
+warning. A stroked path in an envelope is its distorted center line too, also with `distortAppearance` on. The one
+exception is an envelope in a placed document that another envelope holds: its strokes are drawn as their outlines.
+A placed file is plotted with the effects in its art, and with all its art on the artboard, also the art past the box
+that the file was placed by.
+
+A plot without lines gives the warning `the plot is empty`, or `the plot of artboard 2 is empty` in a document with more
+than one artboard. The warning names what the plot leaves out: art off the artboard, hidden or non-printing art (art at
+0% opacity included), and paths and type with no visible fill or stroke. A plot with lines gives the warning
+`the plot leaves out …` with the same reasons, where art counts as off the artboard only when it lies off every artboard
+of the document. Guides, template layers, clipping paths, empty type and paths without a length are not counted. The art
+of a symbol instance, live object or placed file counts as one object, and so does the art under a clipping mask, which counts as off the
+artboard also where the mask hides all of it. Art off the artboard under the clipping mask of a layer is not named, nor
+is a symbol instance or placed file off every artboard whose art has effects that change its shape when other art is
+plotted, and in a very large document the search for art off every artboard stops early, so the warning can be missing. The search of
+symbol instances with a stain or other changes of their own stops after 100,000 objects of their symbols' art.
+
+Coordinates are plotter units (1016 to the inch, y up) from the artboard's bottom-left corner, or its
 center with `origin: "center"`, rounded to whole units, as the HP-GL/2 and HP RTL Reference Guide defines them
 ([book listing](https://informit.com/store/hp-gl-2-and-hp-rtl-reference-guide-a-handbook-for-program-9780201310146);
 the [vendor's support page](https://support.hp.com/sg-en/document/c01121263) names it as the language reference).
@@ -24286,7 +24320,9 @@ These defaults, the 255-pen limit and the rules for pen numbers, colors and the 
 VectorCraft's own.
 
 `hpglVersion: "hpgl"` (the default) writes `IN;`, then for each pen `PU;SP<n>;` and each path `PUx,y;PDx,y,…;`, and
-ends with `PU;SP0;`. `"hpgl2"` also writes the palette (`NP` and a `PC` color for each pen) and draws each pen's
+ends with `PU;SP0;`. A path with more moves than fit in 255 bytes takes several `PD` instructions in a row, each at most
+255 bytes long, and draws the same unbroken line. The language sets no limit on the length of a `PD` instruction, but some
+readers cut long ones short; the 255 bytes are VectorCraft's own. `"hpgl2"` also writes the palette (`NP` and a `PC` color for each pen) and draws each pen's
 paths as one encoded polyline (`PE`, base 64), which takes fewer bytes than the same moves as text. An `"hpgl"` plot
 with a coordinate outside −32,768 to 32,767 units (about 82 cm from the origin, the range of 16-bit numbers) is written
 as it is, with a warning that older devices may not read it; this check is VectorCraft's own. `warnings` names
@@ -30060,6 +30096,11 @@ nothing. The ranges are VectorCraft's own (for example the Smooth tool's `fideli
 Shape Builder's `gapLength` are set to the nearest end of their range when a number outside it is given, as their
 sections above say.
 
+For the Dimension tool, a `style` that omits `units`, `precision` and `scale` keeps the current measurements and
+does not change the document. If per-document measurements are enabled and the saved style cannot be read or fails
+validation, the document stores the measurements in use. A `style` with only one or two of these keys uses the
+defaults for the others.
+
 ```json
 {"name":"run_command","arguments":{"command":"tool.setOption","params":{"tool":"twirl","values":{"width":60,"rate":90}}}}
 {"name":"run_command","arguments":{"command":"tool.setOption","params":{"tool":"smooth","key":"fidelity","value":-3}}}
@@ -30256,7 +30297,9 @@ a stroke when it has `rect`. With both `rect` and `points`, the command also tou
 `press_key` Escape during a Shape Builder drag, a marquee included, cancels it: the release sends no
 `shapeBuilder.merge`. During a pending merge, Escape cancels a queued press that is still held and lets the merge
 finish. Otherwise, Escape cancels the pending merge and the clicks waiting for it. Escape also cancels a released
-gesture waiting for its first region map.
+gesture waiting for its first region map. With more than 128 path segments selected, or art clipped by type, a group or
+a path with an effect, the art is read on another thread too, so the window goes on and Escape works during that time.
+The web build has no other threads: there the window waits while the art is read, and Escape cannot stop it.
 
 A clip group with filled art, an image or type in it is one object for the Shape Builder, with the outline of its
 clipping path. Its edges cannot be erased on their own. Deleting or merging a region makes the clipping path smaller
@@ -30267,7 +30310,8 @@ where their masks show them. When a region or edge is removed from a closed, str
 its own outline under the masks. Contours the masks hide completely are dropped.
 The merged shape goes in place of its style source. If a surrounding mask would hide part of the union, it goes in
 place of the front-most contributor whose surrounding masks show the whole union, and keeps the opacity and blending
-mode that the groups around the style source gave it. If no placement shows the whole
+mode that the groups around the style source gave it. Its own opacity goes no higher than 100%, so in a group with a
+lower opacity than that look it shows at the group's: a shape from a 50% group that goes into a 20% group shows at 20%. If no placement shows the whole
 union, the merge returns an error and changes nothing.
 
 ```json
@@ -30285,8 +30329,8 @@ found, no part of it bounds an area, and an area it crosses or comes within the 
 when every mask around it reaches that area. While the
 pointer hovers an area, the tool outlines it in red and the pointer shows the bucket with paint; elsewhere the pointer
 shows the empty bucket, and a click there does nothing. The new path appears on the press and is kept on the release;
-Escape or a canceled touch before the release takes it back. In a document of more than 128 path segments the tool looks
-for the hovered area on another thread, and the outline appears when that search is done. The tool sends `shapeBuilder.copyRegion` with `point`, the Shape Builder's gap
+Escape or a canceled touch before the release takes it back. In a document of more than 128 path segments, or with art clipped by type, a group
+or a path with an effect, the tool reads the paths and looks for the hovered area on another thread, and the outline appears when that search is done. The web build does both at once, and the window waits for them. The tool sends `shapeBuilder.copyRegion` with `point`, the Shape Builder's gap
 length (`gap`, 0 with Gap Detection off) and its `openFilledAsClosed`: the two tools share `gapDetection`, `gapLength`
 and `openFilledAsClosed`, so `tool.setOption` on either one sets them for both, and `fillArea` has no other options.
 Double-clicking the Fill Area tool opens the Shape Builder Tool Options (`tool.options {tool: "fillArea"}`, dialog
@@ -33220,12 +33264,15 @@ Document Tools is a built-in add-on for whole-document chores: its commands are 
 app it lives in Object › Plug-ins › Document Tools.
 
 `addon.document.saveTimestampedCopy {folder?, format?, time?}` writes a copy of the document named
-`<name>_YYYY-MM-DD_HH-MM.<ext>`, with `-2`, `-3`… added when that name is taken. The date and time are `time` (Unix
-seconds; now by default) in UTC. The copy goes in the document's own folder, or in `folder`, which a document never
-saved needs (the desktop app asks for one with the folder picker); `format` is a save format (`vectorcraft`, `pdf`,
-`svg`, `svgz`, `ai`, `eps`; the document's own by default). It is written as `file.saveCopy` writes, inside the
-automation roots in force: the document keeps its path, title and modified state, and no undo step is made. The
-command is off where there is no clock (the web). → `{path, format, bytes, warnings}`
+`<name>_YYYY-MM-DD_HH-MM.<ext>`, with `-2`, `-3`… added when that name, or the name of an artboard file the copy
+writes beside it, is taken, so neither is replaced. An image that an SVG copy links to is named after its content and
+is written as `file.saveCopy` writes it. When another program takes an artboard file's name once the first file of the
+copy is written, its file is kept and the command returns an error that says the copy is not complete. The date and
+time are `time` (Unix seconds; now by default) in UTC. The copy goes in the document's own folder, or in `folder`,
+which a document never saved needs (the desktop app asks for one with the folder picker); `format` is a save format
+(`vectorcraft`, `pdf`, `svg`, `svgz`, `ai`, `eps`; the document's own by default). It is written as `file.saveCopy`
+writes, inside the automation roots in force: the document keeps its path, title and modified state, and no undo step
+is made. The command is off where there is no clock (the web). → `{path, format, bytes, warnings}`
 
 ```json
 {"name":"run_command","arguments":{"command":"addon.document.saveTimestampedCopy","params":{}}}

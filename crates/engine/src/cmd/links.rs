@@ -297,7 +297,12 @@ pub(crate) struct WatchedLink {
 /// Every link of `d` with the ids of the objects that have it, wherever they are stored. No file is
 /// looked for.
 pub(crate) fn watched_links(d: &Document) -> Vec<WatchedLink> {
-    groups_by_relative(d, None)
+    watched_links_of(d, None)
+}
+
+/// [`watched_links`] of objects `ids` alone, or of every object.
+pub(crate) fn watched_links_of(d: &Document, ids: Option<&[NodeId]>) -> Vec<WatchedLink> {
+    groups_by_relative(d, ids)
         .into_iter()
         .filter(|g| !g.ids.is_empty())
         .map(|g| WatchedLink { ids: ids_json(&g.ids), plates: g.plate_files.into_iter().map(|f| f.name).collect(), link: g.link })

@@ -86,10 +86,11 @@ pub fn specs() -> Vec<CommandSpec> {
 fn selected_groups(s: &Session) -> Vec<NodeId> {
     let Some(st) = s.active().filter(|st| st.selection.symbol_part.is_none()) else { return vec![] };
     let mut out = vec![];
+    let mut seen = HashSet::new();
     for id in &st.selection.objects {
         let group = st.doc.ancestry(*id).unwrap_or_default().into_iter().rev().find(|a| st.doc.node(*a).is_some_and(is_intertwine));
         if let Some(g) = group
-            && !out.contains(&g)
+            && seen.insert(g)
         {
             out.push(g);
         }

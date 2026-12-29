@@ -56,6 +56,59 @@ pub fn tga_rows(n: usize) -> Vec<u8> {
     picture(256, n, Format::Tga)
 }
 
+/// The number of pixels in each row of [`tga_wide_rows`].
+pub const WIDE: usize = 8192;
+/// The number of pixels in each run of one color in [`tga_wide_rows`].
+pub const RUN: usize = 128;
+
+/// A run-length encoded picture [`WIDE`] pixels wide, whose samples take 96 times the bytes of its
+/// file: 32 MiB of them are 1,366 rows. Each run of [`RUN`] pixels has the next color of [`noise`].
+pub fn tga_wide_rows(n: usize) -> Vec<u8> {
+    // Type 10 is run-length encoded true color, and descriptor 0x20 starts at the top.
+    let mut out = vec![0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    out.extend([(WIDE as u16).to_le_bytes(), (n as u16).to_le_bytes(), [24, 0x20]].concat());
+    for color in noise(n * WIDE / RUN * 3).as_chunks::<3>().0 {
+        // The top bit marks a run, and the others hold its length less one.
+        out.push(0x80 | (RUN - 1) as u8);
+        out.extend(color);
+    }
+    out
+}
+
+/// A binary glTF file of one material, whose base color map has `n` rows, and of `n` named nodes.
+pub fn glb_material(n: usize) -> Vec<u8> {
+    let png = png_rows(n);
+    let mut nodes = list(n, |i| format!(r#"{{"name":"Node {i}","translation":[{i},0,0]}},"#));
+    nodes.pop();
+    let mut json = format!(
+        r#"{{"asset":{{"version":"2.0"}},"scene":0,"scenes":[{{"nodes":[0]}}],"nodes":[{nodes}],"materials":[{{"name":"M","pbrMetallicRoughness":{{"baseColorTexture":{{"index":0}}}}}}],"textures":[{{"source":0}}],"images":[{{"bufferView":0,"mimeType":"image/png"}}],"bufferViews":[{{"buffer":0,"byteLength":{len}}}],"buffers":[{{"byteLength":{len}}}]}}"#,
+        len = png.len()
+    )
+    .into_bytes();
+    // Each chunk is padded to four bytes: the JSON with spaces, the pixels with zeros.
+    json.resize(json.len().next_multiple_of(4), b' ');
+    let mut pixels = png;
+    pixels.resize(pixels.len().next_multiple_of(4), 0);
+    let length = |n: usize| (n as u32).to_le_bytes();
+    let head = [&b"glTF"[..], &length(2), &length(28 + json.len() + pixels.len()), &length(json.len()), b"JSON"].concat();
+    [head, json, length(pixels.len()).to_vec(), b"BIN\0".to_vec(), pixels].concat()
+}
+
+/// A zipped MaterialX file whose base color map has `n` rows, and which has `n` nodes that the
+/// material doesn't use.
+pub fn materialx_material(n: usize) -> Vec<u8> {
+    let nodes =
+        list(n, |i| format!("<constant name=\"C{i}\" type=\"color3\"><input name=\"value\" type=\"color3\" value=\"0.5,0.25,0.75\"/></constant>\n"));
+    let xml = format!(
+        r#"<materialx version="1.38">
+{nodes}<image name="Color" type="color3"><input name="file" type="filename" value="color.png" colorspace="srgb_texture"/></image>
+<standard_surface name="Surface" type="surfaceshader"><input name="base_color" type="color3" nodename="Color"/></standard_surface>
+<surfacematerial name="M" type="material"><input name="surfaceshader" type="surfaceshader" nodename="Surface"/></surfacematerial>
+</materialx>"#
+    );
+    fileio::zip::store(&[("material.mtlx", xml.into_bytes()), ("color.png", png_rows(n))]).unwrap()
+}
+
 /// A PNG with `n` short text chunks before its pixels.
 pub fn png_text_chunks(n: usize) -> Vec<u8> {
     let png = png_rows(4);

@@ -327,7 +327,7 @@ fn swatch_paint(s: &Session, p: &Value, source: &Value, cmd: &str) -> Result<Opt
     }
     // A null `mode` counts as left out.
     let has_mode = !p["mode"].is_null() && super::recorded_text(p, "mode", cmd)?.is_some();
-    let keeps = has_mode || bool_or(source, "keepModel", super::recorded_switch_or(p, "keepModel", false, cmd)?);
+    let keeps = has_mode || bool_or(source, "keepModel", super::switch_or(p, "keepModel", false, cmd)?);
     if keeps { paint_from(s, &keeping_model(source)) } else { paint_from(s, source) }
 }
 

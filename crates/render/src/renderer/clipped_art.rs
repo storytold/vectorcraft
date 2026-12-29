@@ -6,8 +6,8 @@ use vectorcraft_doc::OpacityMask;
 
 use super::paint::cut_tolerance;
 use super::{
-    Arc, BezPath, BlendMode, Compose, Composite, Document, FillRule, Frame, ISOLATION_DIM, Mix, Node, NodeId, NodeKind, Rect, RenderContext,
-    RenderOptions, Renderer, fill_rule, group,
+    Arc, BezPath, BlendMode, Compose, Composite, Document, FillRule, Frame, Mix, Node, NodeId, NodeKind, Rect, RenderContext, RenderOptions,
+    Renderer, fill_rule, group,
 };
 use crate::guard;
 
@@ -52,8 +52,9 @@ impl RenderOptions {
 }
 
 impl Renderer {
-    /// Draw the isolated art outside its clipping paths over the page, dimmed to [`ISOLATION_DIM`],
-    /// and, when requested, outline those paths in the color of the object's layer.
+    /// Draw the isolated art outside its clipping paths over the page, dimmed to
+    /// [`RenderOptions::isolation_dim`], and, when requested, outline those paths in the color of
+    /// the object's layer.
     pub(super) fn draw_art_outside_clips(&mut self, ctx: &mut RenderContext, f: &Frame) {
         let Some(found) = self.clipped_isolated_art(f) else { return };
         let regions: Vec<Region> = found.clips.iter().map(|clip| self.frame_clip_of(f, clip)).collect();
@@ -78,6 +79,10 @@ impl Renderer {
     /// Draw the art of `found` outside `regions`, those of its clipping paths, through its opacity
     /// masks.
     fn draw_outside(&mut self, ctx: &mut RenderContext, f: &Frame, found: &ClippedArt, regions: &[Region]) {
+        let dim = f.opts.isolation_dim.clamp(0.0, 1.0);
+        if dim <= 0.0 {
+            return;
+        }
         let bounds = self.bounds_of_all(f, &found.art);
         let Some((r, sub)) = group::area(ctx, f, bounds) else { return };
         let mut coverage = self.outside_coverage(&sub, r, regions);
@@ -91,7 +96,7 @@ impl Renderer {
             }
         }
         let tpl = found.template_dim.unwrap_or(1.0);
-        let comp = Composite { opacity: ISOLATION_DIM * found.opacity * tpl, mask: Some(group::Mask::Scale(coverage)), bounds, ..Default::default() };
+        let comp = Composite { opacity: dim * found.opacity * tpl, mask: Some(group::Mask::Scale(coverage)), bounds, ..Default::default() };
         self.draw_blended(ctx, f, found, &found.blends, comp);
     }
 

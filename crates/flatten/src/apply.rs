@@ -983,7 +983,7 @@ fn plan_keeping(
         let below = composited.len() - g.len();
         let extent = composited.iter().filter_map(|&i| reaches[i]).reduce(|a, b| a.union(b)).unwrap_or_default();
         let mut shown = |nodes: &[Node]| -> Vec<Node> {
-            let mut seen = vec![];
+            let mut seen = HashSet::new();
             let (mut under, mut out) = (vec![], vec![]);
             for (k, &i) in composited.iter().enumerate() {
                 let own = if k < below { own_layers(src, roots[i], top) } else { vec![] };
@@ -1889,7 +1889,7 @@ fn clipped_by_ancestors(
     src: &Document,
     id: NodeId,
     plain: &Node,
-    mut fills: Option<(&mut Vec<NodeId>, Rect)>,
+    mut fills: Option<(&mut HashSet<NodeId>, Rect)>,
     outlines: &mut ClipOutlines,
     left: &mut u64,
 ) -> (Node, bool) {
@@ -1930,7 +1930,7 @@ fn clipped_by_ancestors(
             && let Some(fill) = clip.clip_paint().fill
         {
             let r = *r;
-            seen.push(clip.id);
+            seen.insert(clip.id);
             let mut area = Node::path(clip.id, shapes::rectangle(r), Appearance::default());
             area.set_clipping_path(true);
             let mut at = Node::group(above.id, vec![Arc::new(area), Arc::new(fill)]);
