@@ -141,28 +141,54 @@ fn variants(m: &[u8], open: usize) -> Vec<(String, usize)> {
     }
 }
 
-/// Whether an attribute that turns `lint` off (`#[allow(dead_code)]`) covers the code at `at`: one of the item, or
-/// of an item or a block around it, or an inner attribute of the enclosing block or file.
-pub(super) fn turned_off(m: &[u8], lint: &str, at: usize) -> bool {
-    words(m, lint.as_bytes(), 0, m.len()).into_iter().any(|named| {
+pub(super) const DEAD_CODE: &[&str] = &["dead_code", "unused"];
+pub(super) const TYPE_COMPLEXITY: &[&str] = &["type_complexity"];
+
+/// Whether an attribute that turns a lint off (`#[allow(dead_code)]`) covers the code at `at`: one of the item, or
+/// of an item or a block around it, or an inner attribute of the enclosing block or file. The innermost one that
+/// names the lint or one of its groups counts, also inside a `cfg_attr`.
+pub(super) fn turned_off(m: &[u8], names: &[&str], at: usize) -> bool {
+    setting(m, names, at) == Some(false)
+}
+
+/// Whether an attribute that turns a lint on (`#[deny(dead_code)]`) covers the code at `at`, as in [`turned_off`].
+/// It takes back an `allow` of a file above.
+pub(super) fn turned_on(m: &[u8], names: &[&str], at: usize) -> bool {
+    setting(m, names, at) == Some(true)
+}
+
+/// The setting of the innermost attribute that names the lint or a group and covers `at`.
+/// An `allow` inside `cfg_attr` counts. Levels that turn the lint on there apply only in some builds, so they are skipped.
+fn setting(m: &[u8], names: &[&str], at: usize) -> Option<bool> {
+    let set = |named: usize| {
         // The `[` around the name, outside the `(` of `allow(…)` and `cfg_attr(…)`.
-        let mut open = enclosing_open(m, named);
-        let level = m[..open.unwrap_or(0)].trim_ascii_end();
-        // `deny(dead_code)` leaves the lint on.
-        if !level.ends_with(b"allow") && !level.ends_with(b"expect") {
-            return false;
+        let level_open = enclosing_open(m, named)?;
+        let level = m[..level_open].trim_ascii_end();
+        let is_level = |levels: &[&str]| levels.iter().any(|own| level.ends_with(own.as_bytes()));
+        let is_on = is_level(&["warn", "deny", "forbid"]);
+        if !is_on && !is_level(&["allow", "expect"]) {
+            return None;
         }
+        let mut open = enclosing_open(m, level_open);
         while let Some(around) = open.filter(|&open| m[open] == b'(') {
+            if is_on {
+                return None;
+            }
             open = enclosing_open(m, around);
         }
-        let Some((open, close)) = open.filter(|&open| m[open] == b'[').and_then(|open| Some((open, matching(m, open)?))) else { return false };
+        let open = open.filter(|&open| m[open] == b'[')?;
+        let close = matching(m, open)?;
         let before = m[..open].trim_ascii_end();
-        if before.strip_suffix(b"!").is_some_and(|prefix| prefix.trim_ascii_end().ends_with(b"#")) {
-            enclosing_open(m, open).is_none_or(|around| around < at && matching(m, around).is_some_and(|end| at <= end))
+        let (from, is_covered) = if before.strip_suffix(b"!").is_some_and(|prefix| prefix.trim_ascii_end().ends_with(b"#")) {
+            let around = enclosing_open(m, open);
+            (around.unwrap_or(0), around.is_none_or(|around| around < at && matching(m, around).is_some_and(|end| at <= end)))
         } else {
-            before.ends_with(b"#") && close < at && at <= item_end(m, close + 1)
-        }
-    })
+            (open, before.ends_with(b"#") && close < at && at <= item_end(m, close + 1))
+        };
+        // Of two that cover the code, the inner one starts later. On one item the later attribute counts.
+        is_covered.then_some((from, named, is_on))
+    };
+    names.iter().flat_map(|name| words(m, name.as_bytes(), 0, m.len())).filter_map(set).max().map(|(_, _, is_on)| is_on)
 }
 
 /// The end of the item that starts at `from`, with its attributes: its `;` or the end of its block.
@@ -620,12 +646,12 @@ mod tests {
         let src = "#[cfg_attr(windows, allow(dead_code, unused))]\n#[inline]\nfn first() {\n    a();\n}\nfn second() {\n    b();\n}\n";
         let at = |text: &str| src.find(text).unwrap();
         let m = mask(src);
-        assert!(turned_off(&m, "dead_code", at("fn first")) && turned_off(&m, "dead_code", at("a()")));
-        assert!(!turned_off(&m, "dead_code", at("fn second")) && !turned_off(&m, "type_complexity", at("a()")));
+        assert!(turned_off(&m, DEAD_CODE, at("fn first")) && turned_off(&m, DEAD_CODE, at("a()")));
+        assert!(!turned_off(&m, DEAD_CODE, at("fn second")) && !turned_off(&m, TYPE_COMPLEXITY, at("a()")));
         let whole = mask(&format!("#![allow(dead_code)]\n{src}"));
-        assert!(turned_off(&whole, "dead_code", whole.len() - 1));
+        assert!(turned_off(&whole, DEAD_CODE, whole.len() - 1));
         for src in ["fn dead_code() {}\nfn second() {}\n", "#[deny(dead_code)]\nfn second() {}\n", "#![warn(dead_code)]\nfn second() {}\n"] {
-            assert!(!turned_off(&mask(src), "dead_code", src.find("fn second").unwrap()), "{src}");
+            assert!(!turned_off(&mask(src), DEAD_CODE, src.find("fn second").unwrap()), "{src}");
         }
     }
 
@@ -633,7 +659,26 @@ mod tests {
     fn an_inner_attribute_covers_its_module() {
         let src = "mod inner {\n    #![allow(dead_code)]\n    fn inside() {}\n}\nfn outside() {}\n";
         let m = mask(src);
-        assert!(turned_off(&m, "dead_code", src.find("fn inside").unwrap()));
-        assert!(!turned_off(&m, "dead_code", src.find("fn outside").unwrap()));
+        assert!(turned_off(&m, DEAD_CODE, src.find("fn inside").unwrap()));
+        assert!(!turned_off(&m, DEAD_CODE, src.find("fn outside").unwrap()));
+    }
+
+    #[test]
+    fn the_innermost_attribute_counts() {
+        for (src, is_off) in [
+            ("#![allow(dead_code)]\n#[deny(dead_code)]\nmod a;\n", false),
+            ("#![allow(dead_code)]\n#[cfg_attr(windows, deny(dead_code))]\nmod a;\n", true),
+            ("#![allow(unused)]\n#[deny(dead_code)]\nmod a;\n", false),
+            ("#![deny(dead_code)]\n#[allow(unused)]\nmod a;\n", true),
+            ("#![allow(dead_code)]\nmod b {\n    #![warn(unused)]\n    mod a;\n}\n", false),
+            ("#![deny(dead_code)]\n#[allow(dead_code)]\nmod a;\n", true),
+            ("#![allow(dead_code)]\nmod b {\n    #![warn(dead_code)]\n    mod a;\n}\n", false),
+            ("#![allow(dead_code)]\n#[deny(dead_code)]\nmod b;\nmod a;\n", true),
+        ] {
+            let at = src.find("mod a").unwrap();
+            let m = mask(src);
+            assert_eq!((turned_off(&m, DEAD_CODE, at), turned_on(&m, DEAD_CODE, at)), (is_off, !is_off), "{src}");
+        }
+        assert!(!turned_on(&mask("mod a;"), DEAD_CODE, 0));
     }
 }

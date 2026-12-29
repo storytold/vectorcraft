@@ -6,21 +6,23 @@
 //! that write one.
 //!
 //! As in Clippy, a `type` alias, a method of a trait's `impl` and an item with
-//! `#[allow(clippy::type_complexity)]` are left out. The rule does not read the parameters of closures, and
-//! an `impl Trait` counts nothing.
+//! `#[allow(clippy::type_complexity)]` are left out. The `allow` can also be on the `mod` of the file or of one
+//! above it, or at the top of a file above it. The rule does not read the parameters of closures, and an
+//! `impl Trait` counts nothing.
 
-use super::types::{Type, declared, fields, name_len, turned_off, type_at};
+use super::loaded::LintsOff;
+use super::types::{TYPE_COMPLEXITY, Type, declared, fields, name_len, turned_off, type_at};
 use super::{File, Hit, Rule, angle_end, enclosing_open, matching, skip_ws, words};
 
 /// The highest score that Clippy accepts: the default of `type-complexity-threshold`.
 const LIMIT: u64 = 250;
 
-pub(super) fn hits(file: &File) -> Vec<Hit> {
+pub(super) fn hits(file: &File, lints_off: &LintsOff) -> Vec<Hit> {
     let m = &file.m;
     let mut found: Vec<Type> = of_functions(m);
     found.extend(of_values(m));
     found.extend(declared(m).into_iter().filter_map(|(_, open)| fields(m, open)).flatten().map(|field| field.ty));
-    found.retain(|ty| ty.score > LIMIT && !turned_off(m, "type_complexity", ty.at));
+    found.retain(|ty| ty.score > LIMIT && !turned_off(m, TYPE_COMPLEXITY, ty.at) && !lints_off.covers(file.path, m, TYPE_COMPLEXITY, ty.at));
     let hit = |ty: Type| {
         let note = format!("the type scores {} and Clippy accepts {LIMIT}", ty.score);
         let last = file.lines.of(ty.end.saturating_sub(1));

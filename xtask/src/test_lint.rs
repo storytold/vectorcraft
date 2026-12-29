@@ -309,9 +309,11 @@
 //! - `missing-field`: a struct or a variant written without a field that the change or the main branch adds
 //!   to it ([`missing_field`]). `--all` has no base and leaves this rule out.
 //!
-//! One rule reads all the code at every run, and fails on every hit:
+//! Two rules read all the code at every run, and fail on every hit:
 //! - `shared-method`: code that does by itself what a shared method does, from a table of the methods, the
 //!   calls that go around each one and the functions that keep such a call ([`shared_method`]).
+//! - `unloaded-file`: a source file that no `mod` and no target of a package loads, so nothing builds it
+//!   ([`loaded`]).
 //!
 //! Each run also checks the file formats and the code that opens files as a whole, whatever changed: which
 //! of them read a user's file whole ([`whole_file`]).
@@ -390,6 +392,7 @@ mod ignored_type;
 mod inexact_turn;
 mod last_by_name;
 mod link_time;
+mod loaded;
 mod loops;
 mod lost_setting;
 mod memo;
@@ -580,6 +583,7 @@ pub enum Rule {
     TestOnlyFn,
     MissingParam,
     MissingField,
+    UnloadedFile,
 }
 
 impl Rule {
@@ -678,6 +682,7 @@ impl Rule {
         Rule::TestOnlyFn,
         Rule::MissingParam,
         Rule::MissingField,
+        Rule::UnloadedFile,
     ];
 
     pub fn id(self) -> &'static str {
@@ -776,6 +781,7 @@ impl Rule {
             Rule::TestOnlyFn => "test-only-fn",
             Rule::MissingParam => "missing-param",
             Rule::MissingField => "missing-field",
+            Rule::UnloadedFile => "unloaded-file",
         }
     }
 
@@ -1009,6 +1015,7 @@ impl Rule {
             }
             Rule::MissingParam => "give the command the parameter, or check the refusal with `unwrap_err()`",
             Rule::MissingField => "write the field, after a merge of the main branch when the field is only there",
+            Rule::UnloadedFile => "load the file with a `mod`, or delete it when its code is not needed",
         }
     }
 
@@ -1067,8 +1074,9 @@ impl Hit {
 /// `cfg` predicates each file's module inherits from the `mod` declarations above it, by module the
 /// titles of the collapsible sections with whether each starts open, the parameters that commands and
 /// effects take with the functions of other files that run a command, by crate the limits of a thread
-/// with the functions that work on another one, by crate the messages that a constant holds, and the
-/// crates whose tests give plug-in events no more time than the app does.
+/// with the functions that work on another one, by crate the messages that a constant holds, the
+/// crates whose tests give plug-in events no more time than the app does, and the lints that the
+/// files above a file turn off for it.
 #[derive(Default)]
 pub struct Ctx {
     pub helpers: HashMap<String, HashSet<String>>,
@@ -1079,6 +1087,7 @@ pub struct Ctx {
     pub threads: thread_limit::Threads,
     pub messages: copied_message::Messages,
     pub short_crates: HashSet<String>,
+    lints_off: loaded::LintsOff,
 }
 
 /// Whether a parent file's changed lines touch a `mod` declaration or `cfg` attribute that `gates`
@@ -1187,7 +1196,10 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let opts = Options::parse(args)?;
     let repo = crate::repo_files(root)?;
     let ci_env = ci_env(root, &repo)?;
-    let files: Vec<String> = repo.into_iter().filter(|p| is_scanned(p)).collect();
+    let files: Vec<String> = repo.iter().filter(|p| is_scanned(p)).cloned().collect();
+    let modules = loaded::Modules::read(root, &repo, &files)?;
+    let lints_off = modules.lints_off();
+    let unloaded = modules.unloaded(&files, &|p| read_small(root, p));
     if opts.all {
         let read_work = cached_read(|p| read_small(root, p));
         let sources = read_all(root, &files)?;
@@ -1197,9 +1209,10 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let (sections, threads) = (section_name::titles(&sources), thread_limit::threads(&sources));
         let messages = copied_message::messages(&sources, &module_cfgs);
         let short_crates = plugin_time::short_crates(&files.iter().map(|p| crate_of(p)).collect::<BTreeSet<_>>(), &read_work);
-        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections, params, threads, messages, short_crates };
+        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections, params, threads, messages, short_crates, lints_off };
         let mut hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
-        hits.extend(test_only_fn::all(&sources, &ctx.module_cfgs));
+        hits.extend(test_only_fn::all(&sources, &ctx.module_cfgs, &ctx.lints_off));
+        hits.extend(unloaded);
         hits.sort();
         print!("{}", report(&hits, sources.len()));
         let repo = crate::repo_files(root)?;
@@ -1219,10 +1232,11 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     direct_files::check(root, &repo)?;
     let shared = shared_method::check(root, &files);
     let base = resolve_base(root, opts.base)?;
-    let mut found = hits_since(root, &base, &files, ci_env)?;
+    let mut found = hits_since(root, &base, &files, ci_env, &lints_off)?;
     // These also read files that the change does not have.
-    found.counted.extend(test_only_fn::since(root, &base, &files)?);
+    found.counted.extend(test_only_fn::since(root, &base, &files, &lints_off)?);
     found.counted.extend(missing_field::since(root, &base)?);
+    found.counted.extend(unloaded);
     found.counted.sort();
     match (shared, finish(&found.counted, found.older, found.files, &base)) {
         (Err(shared), Err(changed)) => Err(format!("{shared}\n{changed}")),
@@ -1241,8 +1255,8 @@ struct Since {
 }
 
 /// The hits in `root` that the change since `base` brings in. `files` are the scanned files of the
-/// work tree.
-fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>) -> Result<Since, String> {
+/// work tree, and `lints_off` the lints that the files above each one turn off now.
+fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>, lints_off: &loaded::LintsOff) -> Result<Since, String> {
     let read_work = cached_read(|p| read_small(root, p));
     let diff = line_diff(root, base)?;
     let hunks = moved_code::Hunks::by_file(&diff);
@@ -1306,7 +1320,8 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     let (sections, threads) = (section_name::titles(&beside), thread_limit::threads(&beside));
     let messages = copied_message::messages(&beside, &self::module_cfgs(&copied_message::holders(&beside), &read_work, &overrides));
     let short_crates = plugin_time::short_crates(&gated.iter().map(|p| crate_of(p)).collect::<BTreeSet<_>>(), &read_work);
-    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections, params, threads, messages, short_crates };
+    let lints_off = lints_off.clone();
+    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections, params, threads, messages, short_crates, lints_off };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
     // test when it becomes newly off, moves from report-only to failing, or gains a `plugin-time` hit.
     // The files that code moved out of can be gone from the work tree.
@@ -1319,6 +1334,7 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
         ci_env: ctx.ci_env.clone(),
         module_cfgs: base_cfgs,
         short_crates: plugin_time::short_crates(&base_crates, &read_base),
+        lints_off: ctx.lints_off.clone(),
         ..Ctx::default()
     };
     // The base's `never-run` hits on the file as it was at the base (the current source when the
@@ -1480,11 +1496,17 @@ fn inline_module_blocks(m: &[u8], at: usize) -> Vec<(usize, &[u8])> {
 }
 
 fn inline_module_name(before_brace: &[u8]) -> Option<&[u8]> {
+    inline_module_head(before_brace).map(|(_, name)| name)
+}
+
+/// The offset of `mod` and the module name without a raw identifier prefix.
+fn inline_module_head(before_brace: &[u8]) -> Option<(usize, &[u8])> {
     let head = before_brace.trim_ascii_end();
     let n = head.iter().rev().take_while(|&&c| is_ident(c)).count();
     let (before, name) = head.split_at(head.len() - n);
+    let before = before.strip_suffix(b"r#").unwrap_or(before);
     let before = before.trim_ascii_end().strip_suffix(b"mod")?;
-    (n > 0 && !before.last().copied().is_some_and(is_ident)).then_some(name)
+    (n > 0 && !before.last().copied().is_some_and(is_ident)).then_some((before.len(), name))
 }
 
 /// Changes of the innermost inline module across the masked file, in source order.
@@ -3848,7 +3870,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(dropped_notes::hits(&file, inherited_cfgs));
     hits.extend(param_in_edit::hits(&file, inherited_cfgs));
     hits.extend(idle_frame::hits(&file));
-    hits.extend(complex_type::hits(&file));
+    hits.extend(complex_type::hits(&file, &ctx.lints_off));
     hits.extend(fixed_chunks::hits(&file));
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
@@ -16628,13 +16650,14 @@ fn cfg_attr_path_args(text: &str, outer: Option<&str>) -> Vec<(String, String)> 
     out
 }
 
-/// `rel` joined to the directory `base`, with `.` and `..` resolved.
+/// `rel` joined to the directory `base`, with `.` and `..` resolved. A `..` that leaves `base` stays, for a
+/// directory that is joined to another one later.
 fn join_path(base: &str, rel: &str) -> String {
     let mut parts: Vec<&str> = base.split('/').filter(|s| !s.is_empty()).collect();
     for seg in rel.split('/') {
         match seg {
             "" | "." => {}
-            ".." => {
+            ".." if parts.last().is_some_and(|last| *last != "..") => {
                 parts.pop();
             }
             s => parts.push(s),
@@ -16664,15 +16687,9 @@ fn inline_routes(m: &[u8], src: &[u8], at: usize) -> Vec<(Vec<String>, Vec<Strin
         }
     }
     for open in opens.into_iter().filter(|&open| matching(m, open).is_some()) {
-        let head = m[..open].trim_ascii_end();
-        let name = head.iter().rev().take_while(|&&c| is_ident(c)).count();
-        let before = head[..head.len() - name].trim_ascii_end();
-        if name == 0 || !before.ends_with(b"mod") || before[..before.len() - 3].last().copied().is_some_and(is_ident) {
-            continue;
-        }
-        let kw = before.len() - 3;
+        let Some((kw, name)) = inline_module_head(&m[..open]) else { continue };
         let item = m[..kw].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
-        let seg = path_attr(m, src, item, kw).unwrap_or_else(|| String::from_utf8_lossy(&head[head.len() - name..]).into_owned());
+        let seg = path_attr(m, src, item, kw).unwrap_or_else(|| String::from_utf8_lossy(name).into_owned());
         let conditional = cfg_attr_paths(m, src, item, kw);
         let mut options: Vec<(String, Vec<String>)> = conditional.iter().map(|(c, rel)| (rel.clone(), vec![c.clone()])).collect();
         let fallback =
