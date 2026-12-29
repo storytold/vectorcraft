@@ -3158,7 +3158,7 @@ impl Clipboard {
             }
             let mut art = (*g.art).clone();
             out.relink.node(&mut art);
-            let art = d.reid(&art);
+            let art = d.reid_with_connectors(&art);
             d.graph_designs.push(GraphDesign { name: g.name.clone(), art: Arc::new(art) });
             out.placed(Res::GraphDesign, &g.name, &Placed::Added);
             out.added_designs.insert(g.name.clone());

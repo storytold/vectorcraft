@@ -2043,6 +2043,91 @@ mod tests {
         assert_eq!(combining, 1);
     }
 
+    /// The art drawn for an instance keeps its connector attached where the ports of the drawn shapes
+    /// are at the connector's ends, including in each copy made by the instance's Transform effect.
+    #[test]
+    fn a_drawn_instance_keeps_the_attachments_its_connector_still_meets() {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_doc::connector::{Binding, Connector, Port, Route};
+
+        let look = || vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        // The affine projection runs the instance's own effect without moving the ports off the wire.
+        for (projection, copied) in [(None, false), (Some(0.001), false), (Some(0.0), true)] {
+            let mut d = Document::new(200.0, 200.0);
+            let mut square = |at: f64, name: &str| {
+                let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(at, at, at + 20.0, at + 20.0)), look());
+                n.name = Some(name.into());
+                n
+            };
+            let (first, second) = (square(0.0, "First"), square(60.0, "Second"));
+            let line = Route::Elbow.path(Point::new(20.0, 10.0), Point::new(60.0, 70.0), Vec2::new(1.0, 0.0), Vec2::new(-1.0, 0.0));
+            let mut wire = Node::path(d.alloc_id(), line, vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+            wire.extras_mut().connector = Some(Connector {
+                route: Route::Elbow,
+                start: Some(Binding { object: first.id, port: Port::Right }),
+                end: Some(Binding { object: second.id, port: Port::Left }),
+                keep_copied_route: false,
+            });
+            let art = Node::group(d.alloc_id(), [first, second, wire].into_iter().map(Arc::new).collect());
+            d.symbols.push(Symbol { name: "Joined".into(), art: Arc::new(art), dynamic: false });
+            let id = d.alloc_id();
+            let xf = if copied { Affine::IDENTITY } else { craft_geom::rotate_deg(30.0) };
+            let mut instance = Node::new(id, NodeKind::SymbolInstance { symbol: "Joined".into(), xf });
+            if let Some(depth) = projection {
+                instance.extras_mut().perspective = Some(Box::new(vectorcraft_doc::PerspectiveAttachment {
+                    projection: Some([1.0, 0.0, 50.0, 0.0, 1.0, 50.0, depth, 0.0, 1.0]),
+                    ..Default::default()
+                }));
+            } else {
+                instance.appearance = look().into();
+                let moved = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"moveH": 10}), visible: true };
+                instance.appearance.items.first_mut().unwrap().effects_mut().push(moved);
+            }
+            if copied {
+                instance.appearance.effects.push(vectorcraft_doc::Effect {
+                    id: "distort.transform".into(),
+                    params: json!({"moveH": 100, "copies": 1}),
+                    visible: true,
+                });
+            }
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, instance).unwrap();
+
+            assert_eq!(expand_drawn_instance(&mut d, id, &mut 1_000, None).unwrap(), Some(true));
+
+            let art = d.node(id).unwrap();
+            let groups: Vec<&Node> = if copied {
+                let children = art.children().unwrap();
+                assert_eq!(children.len(), 2);
+                children.iter().map(Arc::as_ref).collect()
+            } else {
+                vec![art]
+            };
+            let stays_attached = projection.is_none() || copied;
+            for group in groups {
+                assert_drawn_connector(group, stays_attached);
+            }
+        }
+    }
+
+    fn assert_drawn_connector(group: &Node, stays_attached: bool) {
+        let mut found = vec![];
+        let mut squares = [None, None];
+        group.walk(&mut |n| {
+            found.extend(n.extras().connector);
+            match n.name.as_deref() {
+                Some("First") => assert!(squares[0].replace(n.id).is_none()),
+                Some("Second") => assert!(squares[1].replace(n.id).is_none()),
+                _ => {}
+            }
+        });
+        let [connector] = found[..] else { panic!("one connector in the drawn art: {found:?}") };
+        assert!(squares.iter().all(Option::is_some));
+        let attached = [connector.start, connector.end].map(|end| end.map(|b| b.object));
+        assert_eq!(attached, if stays_attached { squares } else { [None, None] });
+        assert_eq!(connector.keep_copied_route, stays_attached);
+    }
+
     #[test]
     fn over_budget_placement_skips_later_cost_estimates() {
         let limit = MAX_EXPAND_NODES as u64;

@@ -1,5 +1,7 @@
 //! A connector is a path with optional bindings to ports on other objects.
 
+use std::collections::HashMap;
+
 use craft_geom::{Affine, BezPath, Homography, PathData, Point, Rect, Vec2};
 use serde::{Deserialize, Serialize};
 
@@ -82,12 +84,7 @@ enum PortGeometry {
 
 impl PortFrame {
     fn new(doc: &Document, node: &Node, symbols: &SymbolBoxes, existing: bool) -> Option<Self> {
-        if node.extras().connector.is_some()
-            || node.is_ruler_guide()
-            || matches!(node.kind, NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. })
-        {
-            return None;
-        }
+        let frame = Self::of(node, symbols)?;
         // Hidden envelope sources are unavailable for new links. Compound and imported
         // clipping masks may have no path-level clipping flag.
         if doc.ancestry(node.id).is_some_and(|chain| {
@@ -98,6 +95,17 @@ impl PortFrame {
                 })
             })
         }) {
+            return None;
+        }
+        Some(frame)
+    }
+
+    /// The frame of `node` by itself, wherever it is.
+    fn of(node: &Node, symbols: &SymbolBoxes) -> Option<Self> {
+        if node.extras().connector.is_some()
+            || node.is_ruler_guide()
+            || matches!(node.kind, NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. })
+        {
             return None;
         }
         let live = node.live_shape();
@@ -300,6 +308,64 @@ impl Node {
         for child in self.children_mut().into_iter().flatten() {
             std::sync::Arc::make_mut(child).keep_connector_routes();
         }
+    }
+}
+
+/// The transform that places a copy rounds its ports and its path apart by less than this, in points.
+pub const PLACED_ROUNDING: f64 = 1e-6;
+
+impl Document {
+    /// Detaches each connector end in `art`, whose connectors are attached to objects of it, where the
+    /// port is not at the end, as after a perspective plane or an effect reshaped the art. The
+    /// connectors keep their paths ([`Connector::keep_copied_route`]). `art` is not in the document.
+    /// Connectors in opacity-mask art stay as they are.
+    pub fn release_moved_connector_ends(&self, art: &mut Node) {
+        let mut wires = vec![];
+        art.walk(&mut |n| {
+            if let Some(connector) = n.extras().connector
+                && (connector.start.is_some() || connector.end.is_some())
+            {
+                wires.push((n, connector));
+            }
+        });
+        if wires.is_empty() {
+            return;
+        }
+        let mut held: HashMap<_, _> = wires
+            .iter()
+            .flat_map(|(_, connector)| [connector.start, connector.end].into_iter().flatten())
+            .map(|binding| (binding.object, None))
+            .collect();
+        art.walk(&mut |n| {
+            if let Some(target) = held.get_mut(&n.id) {
+                *target = Some(n);
+            }
+        });
+        let boxes = self.symbol_boxes();
+        let at = |binding: Binding, end: Option<Point>| {
+            let target = held.get(&binding.object).copied().flatten()?;
+            let (port, _) = PortFrame::of(target, &boxes)?.resolve(binding.port)?;
+            (port.distance(end?) < PLACED_ROUNDING).then_some(binding)
+        };
+        let mut kept = HashMap::new();
+        for (n, mut connector) in wires {
+            let part = n.path_data().and_then(|path| path.subpaths.first());
+            connector.start = connector.start.and_then(|b| at(b, part.and_then(|p| p.anchors.first()).map(|a| a.p)));
+            connector.end = connector.end.and_then(|b| at(b, part.and_then(|p| p.anchors.last()).map(|a| a.p)));
+            connector.keep_copied_route = connector.start.is_some() || connector.end.is_some();
+            kept.insert(n.id, connector);
+        }
+        put_connectors(art, &kept);
+    }
+}
+
+/// Gives the objects of `n` the connectors that `kept` has for their ids.
+fn put_connectors(n: &mut Node, kept: &HashMap<NodeId, Connector>) {
+    if let Some(connector) = kept.get(&n.id) {
+        n.extras_mut().connector = Some(*connector);
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        put_connectors(std::sync::Arc::make_mut(child), kept);
     }
 }
 

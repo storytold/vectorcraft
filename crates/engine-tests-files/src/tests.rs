@@ -93,6 +93,7 @@ mod saveoptions;
 mod shadow_attributes;
 mod slices;
 mod spelling;
+mod stored_connectors;
 mod textcombos;
 mod textedit;
 pub(super) mod textimport;

@@ -525,6 +525,55 @@ fn a_plain_library_gives_its_new_pattern_fresh_ids_and_reuses_it_on_repeat() {
     assert!(doc(&target).node(existing).is_some());
 }
 
+/// The connector in a library pattern's tile stays attached to a square in a clip group of the tile
+/// and to one beside it. The pattern matches the library's wherever each keeps the clipping path.
+#[test]
+fn a_library_pattern_keeps_its_connector_attached_and_is_reused_on_repeat() {
+    use vectorcraft_doc::NodeKind;
+    use vectorcraft_doc::connector::{Binding, Connector, Port, Route};
+
+    let mut source = session();
+    source
+        .edit("Pattern", |d, _| {
+            let mut square = |x: f64| {
+                let look = vectorcraft_doc::Appearance::default_art();
+                Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 4.0, 4.0)), look)
+            };
+            let (a, b, mut clip) = (square(0.0), square(10.0), square(0.0));
+            clip.set_clipping_path(true);
+            let line = Route::Straight.path(Point::new(4.0, 2.0), Point::new(10.0, 2.0), Default::default(), Default::default());
+            let mut wire = Node::path(d.alloc_id(), line, vectorcraft_doc::Appearance::default_art());
+            wire.extras_mut().connector = Some(Connector {
+                route: Route::Straight,
+                start: Some(Binding { object: a.id, port: Port::Right }),
+                end: Some(Binding { object: b.id, port: Port::Left }),
+                keep_copied_route: false,
+            });
+            let clipped = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(a), Arc::new(clip)], clip: true });
+            d.patterns.push(PatternDef::new("Joints", [clipped, b, wire].into_iter().map(Arc::new).collect()));
+            d.swatches.push(Swatch { name: "Joints".into(), paint: pattern("Joints"), global: false, spot: false });
+            Ok(())
+        })
+        .unwrap();
+    let shape = rect(&mut source, 0.0, 0.0, 40.0, 40.0);
+    run(&mut source, "paint.setFill", json!({"ids": [shape.0], "swatch": "Joints"}));
+    run(&mut source, "graphicStyle.new", json!({"name": "Joined", "id": shape.0}));
+    let saved = run(&mut source, "graphicStyle.saveLibrary", json!({"names": ["Joined"]}));
+
+    let mut target = session();
+    let loaded = run(&mut target, "graphicStyle.loadLibrary", json!({"data": saved["data"], "name": "joints.vcstyles"}));
+    let added = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": loaded["library"]}));
+    assert_eq!(added["added"], json!(["Joined"]));
+    let art = &doc(&target).pattern("Joints").unwrap().art;
+    let clip = art[0].clipping_path().unwrap().id;
+    let square = art[0].children().unwrap().iter().find(|c| c.id != clip).unwrap().id;
+    let connector = art[2].extras().connector.expect("a connector");
+    assert_eq!([connector.start, connector.end].map(|end| end.map(|end| end.object)), [Some(square), Some(art[1].id)]);
+
+    let repeat = run(&mut target, "graphicStyle.addFromLibrary", json!({"library": loaded["library"]}));
+    assert_eq!((&repeat["added"], &repeat["existing"]), (&json!([]), &json!(["Joined"])));
+}
+
 #[test]
 fn a_plain_library_reuses_the_pattern_named_by_an_existing_style() {
     let mut source = session();

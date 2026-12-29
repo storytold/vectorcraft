@@ -337,10 +337,11 @@ fn count_name() {
     NAMES_READ.with(|n| n.set(n.get() + 1));
 }
 
-/// `n` as `dst` would copy it in ([`Document::reid`]), with the ids a document of its own gives it:
-/// art copied in once, which differs from the file's only in its ids, compares equal to the file's.
+/// `n` as `dst` would copy it in ([`Document::reid_with_connectors`]), with the ids a document of its
+/// own gives it: art copied in once, which differs from the file's only in its ids, compares equal to
+/// the file's.
 fn canon(dst: &Document, n: &Node) -> Node {
-    let mut canonical = canon_document(dst, [n]).reid(n);
+    let mut canonical = canon_document(dst, [n]).reid_with_connectors(n);
     clear_layout_caches(&mut canonical);
     canonical
 }
@@ -448,9 +449,11 @@ fn same_brush(dst: &Document, ours: &Brush, theirs: &Brush) -> bool {
     named == *theirs
 }
 
-/// Do graph designs `a` and `b` draw the same, whatever ids their art has ([`canon`])?
+/// Do graph designs `a` and `b` draw the same, with their connectors attached to the same objects of
+/// the art, whatever ids it has ([`canon_linked`])?
 fn same_design(dst: &Document, a: &GraphDesign, b: &GraphDesign) -> bool {
-    Arc::ptr_eq(&a.art, &b.art) || canon(dst, &a.art) == canon(dst, &b.art)
+    let linked = |design: &GraphDesign| canon_linked(dst, std::slice::from_ref(&design.art));
+    Arc::ptr_eq(&a.art, &b.art) || linked(a) == linked(b)
 }
 
 /// Does art `a` use a resource that `m` (images, symbols, patterns, brushes, swatches, graph
@@ -1796,7 +1799,7 @@ pub(super) fn adopt_beside(dst: &mut Document, src: &Document, nodes: &mut [Node
         if let Some(mut def) = src.graph_designs.iter().find(|g| g.name == old).cloned() {
             def.name = new.to_string();
             refs(Arc::make_mut(&mut def.art), &mut rename);
-            def.art = Arc::new(dst.reid(&def.art));
+            def.art = Arc::new(dst.reid_with_connectors(&def.art));
             dst.graph_designs.push(def);
         }
     }

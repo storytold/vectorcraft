@@ -1000,8 +1000,18 @@ pub(super) fn brush_place_art(s: &mut Session, p: &Value) -> Result<Value> {
         art.transform(craft_geom::Affine::translate(at - r.center()), false);
     }
     let parent = s.doc()?.target_parent()?;
+    let tiles = matches!(b.kind, BrushKind::Pattern(_));
     let id = s.edit("Place Brush Art", |d, sel| {
-        let art = d.reid(&art);
+        if tiles {
+            // Tiles made of the same art have the same ids, which each tile's connectors name.
+            for tile in art.children_mut().into_iter().flatten() {
+                *tile = Arc::new(d.reid_with_connectors(tile));
+            }
+            d.set_fresh_id(&mut art);
+        } else {
+            art = d.reid_with_connectors(&art);
+        }
+        art.keep_connector_routes();
         let id = art.id;
         d.insert(parent, usize::MAX, art)?;
         crate::cmd::intertwine::check_placed(d, &[id], C)?;
