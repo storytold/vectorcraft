@@ -1972,6 +1972,9 @@ fn image_buffers(doc: &Document) -> impl Iterator<Item = &Arc<Vec<u8>>> {
     doc.images.values().flat_map(|blob| blob.proxy.iter().chain([&blob.bytes]))
 }
 
+/// The maximum number of proofs in the frame's retained map.
+const MAX_FRAME_PROOFS: usize = 1024;
+
 /// The composite proofs that [`Renderer::placed_composite_proof`] does not take, kept until the frame
 /// ends. The frame's reads hold the art and images that a proof shares with its file, so a proof counts
 /// with what it adds to them.
@@ -1979,13 +1982,14 @@ pub(crate) struct FrameProofs {
     kept: HashMap<usize, (CompositeProof, usize)>,
     bytes: usize,
     budget: usize,
-    /// The most recent proof that does not fit in `kept` or cannot be measured.
+    most: usize,
+    /// The most recent proof that exceeds the count or byte limit of `kept`, or cannot be measured.
     last: Option<CompositeProof>,
 }
 
 impl Default for FrameProofs {
     fn default() -> Self {
-        Self { kept: HashMap::new(), bytes: 0, budget: crate::lru::FRAME_COMPOSITE_PROOF_BUDGET, last: None }
+        Self { kept: HashMap::new(), bytes: 0, budget: crate::lru::FRAME_COMPOSITE_PROOF_BUDGET, most: MAX_FRAME_PROOFS, last: None }
     }
 }
 
@@ -1997,8 +2001,7 @@ impl FrameProofs {
     }
 
     /// Drop proofs whose reads are gone. Those proofs can still hold art and images excluded from
-    /// their byte counts. The byte budget bounds how many proofs this checks, and each check costs
-    /// less than the preparation it precedes.
+    /// their byte counts. This checks at most `most` entries in `kept` and one in `last`.
     fn drop_unread(&mut self) {
         let is_live = |proof: &CompositeProof| proof.read.strong_count() > 0;
         self.kept.retain(|_, (proof, bytes)| {
@@ -2035,7 +2038,9 @@ impl FrameProofs {
 
     /// Keep `proof`, prepared from `file`.
     fn insert(&mut self, proof: CompositeProof, file: &Document) {
-        if let Some(bytes) = proof.added_bytes(file).filter(|&bytes| self.bytes.saturating_add(bytes) <= self.budget) {
+        if self.kept.len() < self.most
+            && let Some(bytes) = proof.added_bytes(file).filter(|&bytes| self.bytes.saturating_add(bytes) <= self.budget)
+        {
             let key = proof.read.as_ptr() as usize;
             if let Some((_, previous_bytes)) = self.kept.insert(key, (proof, bytes)) {
                 self.bytes -= previous_bytes;
@@ -2812,6 +2817,24 @@ mod tests {
         assert!(Arc::ptr_eq(&last, &overprint_proof(&mut renderer, &third)));
         assert!(Arc::ptr_eq(&second_proof, &overprint_proof(&mut renderer, &second)), "the second proof uses the freed room");
         assert_eq!(renderer.frame_placed_composite_proofs.bytes, budget);
+    }
+
+    #[test]
+    fn overprint_proofs_past_the_frame_count_limit_use_last() {
+        let file = large_file();
+        let first = overprinting_read("overprint-first", file.clone());
+        let second = overprinting_read("overprint-second", file);
+        let mut renderer = Renderer::new();
+        renderer.begin_frame();
+        renderer.frame_placed_composite_proofs.most = 1;
+        let kept = overprint_proof(&mut renderer, &first);
+        let last = overprint_proof(&mut renderer, &second);
+
+        let proofs = &renderer.frame_placed_composite_proofs;
+        assert_eq!(proofs.kept.len(), 1);
+        let last_doc = proofs.last.as_ref().and_then(|proof| proof.doc.as_ref()).expect("the overflow proof is kept in last");
+        assert!(Arc::ptr_eq(&last, last_doc));
+        assert!(Arc::ptr_eq(&kept, &overprint_proof(&mut renderer, &first)));
     }
 
     /// A cache miss releases the images held by a proof whose read is gone, even when the new proof
