@@ -728,13 +728,14 @@ fn generation(listed: &Listed, plays: &[(String, craft::keymap::Chord)], type_ke
     h.finish()
 }
 
-/// The catalog's generation: `base` ([`generation`]) with each row's key, label and kind, so it moves when a row comes,
-/// goes or is renamed, and not when a menu shows or hides an item the rows already had.
+/// The catalog's generation: `base` ([`generation`]) with each row's key, label, kind, menu paths and the parts of them
+/// that are the user's own names, so it moves when a row comes, goes, is renamed or moves to another menu, and not when
+/// a menu shows or hides an item the rows already had.
 fn rows_generation(base: u64, defs: &[CommandDef]) -> u64 {
     let mut h = DefaultHasher::new();
     base.hash(&mut h);
     for def in defs {
-        (def.command.key(), &def.label, &def.kind).hash(&mut h);
+        (def.command.key(), &def.label, &def.kind, &def.paths, &def.own_names).hash(&mut h);
     }
     h.finish()
 }
@@ -1431,6 +1432,19 @@ mod tests {
         let ctx = crate::testing::ui_context();
         refresh(&mut app, &ctx);
         (app, ctx)
+    }
+
+    /// The catalog's generation moves when a part of a row's menu path becomes a name of the user's own, or when the row
+    /// goes to another menu, with the same key and label.
+    #[test]
+    fn a_rows_menu_path_and_its_own_names_move_the_generation() {
+        let row = |menu: &str, own: std::ops::Range<usize>| {
+            [CommandDef::new(CommandRef::new("test.row"), "Open", Scope::app()).with_named_path(vec![menu.to_string(), "Open".to_string()], own)]
+        };
+        let before = rows_generation(0, &row("File", 0..0));
+        assert_eq!(rows_generation(0, &row("File", 0..0)), before);
+        assert_ne!(rows_generation(0, &row("File", 1..2)), before, "the label is marked as the user's own");
+        assert_ne!(rows_generation(0, &row("Object", 0..0)), before, "another menu");
     }
 
     #[test]

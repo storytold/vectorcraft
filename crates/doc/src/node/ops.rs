@@ -1295,8 +1295,12 @@ impl Node {
                         // A move or a stretch along the page leaves the content as upright as it was: axes would
                         // only turn it in the turned copies of a Repeat around the envelope.
                         let turns = crate::live::envelope_frame(a) != Affine::IDENTITY;
-                        if sc.start_corner_axes && turns && axes.is_none() && corners.is_none() {
-                            *corners = crate::live::Coons::top_object_corners(path, None, None);
+                        if sc.start_corner_axes && turns && axes.is_none() {
+                            // Stored corners stay. The axes keep how each side shares out the content through a
+                            // shear, and find the corners again when an edit removes one of their anchors.
+                            if corners.is_none() {
+                                *corners = crate::live::Coons::top_object_corners(path, None, None);
+                            }
                             *axes = Some(crate::live::CornerAxes::PAGE);
                         }
                         *axes = axes.map(|x| x.turned(a));
