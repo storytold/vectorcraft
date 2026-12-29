@@ -2746,7 +2746,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
                 || crate::has_painted_effects(c)
                 || match &c.kind {
                     NodeKind::SymbolInstance { symbol, .. } => !c.extras().symbol_overrides.is_empty() || in_symbol(symbol),
-                    NodeKind::Text(t) => t.type_path_appearance().is_some_and(&brushed) || t.runs.iter().any(|r| r.inline.is_some()),
+                    NodeKind::Text(t) => t.type_path_appearance().is_some_and(brushed) || t.runs.iter().any(|r| r.inline.is_some()),
                     NodeKind::PlacedDocument(_) => true,
                     _ => false,
                 };
