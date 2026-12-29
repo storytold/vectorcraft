@@ -70,6 +70,8 @@ pub(super) struct SymbolBudget {
     recolored: Vec<Recolored>,
     /// The objects that [`Self::recolored`] may still hold.
     recolored_left: usize,
+    /// How many objects the art of each symbol has, by address, once an instance recolors it.
+    symbol_objects: HashMap<usize, usize>,
     /// The objects that each [`Self::recolored`] art shows, by its index and by how it is counted.
     recolored_arts: HashMap<(usize, Counted), u64>,
     /// What the art of the symbols holds, once that is needed.
@@ -330,6 +332,7 @@ impl SymbolBudget {
             shears: HashSet::new(),
             recolored: vec![],
             recolored_left: RECOLORED_OBJECTS,
+            symbol_objects: HashMap::new(),
             recolored_arts: HashMap::new(),
             in_symbols: None,
             #[cfg(test)]
@@ -614,9 +617,12 @@ impl SymbolBudget {
         if let Some(index) = self.recolored.iter().position(same) {
             return ShownArt::Recolored(index);
         }
+        if self.recolored.len() >= MAX_WAYS {
+            return ShownArt::AnyColors;
+        }
         let Some(found) = doc.symbols.iter().find(|s| s.name == symbol) else { return ShownArt::Own };
-        let left = self.recolored_left.checked_sub(found.art.count_with_masks());
-        let Some(left) = left.filter(|_| self.recolored.len() < MAX_WAYS) else { return ShownArt::AnyColors };
+        let objects = *self.symbol_objects.entry(std::ptr::from_ref(&*found.art) as usize).or_insert_with(|| found.art.count_with_masks());
+        let Some(left) = self.recolored_left.checked_sub(objects) else { return ShownArt::AnyColors };
         self.recolored_left = left;
         // Only what the art is looked up by. A color sampled by a Repeater counts apart ([`Counted::one_color`]).
         let mut instance = Node::new(n.id, NodeKind::SymbolInstance { symbol: symbol.to_string(), xf: Affine::IDENTITY });
