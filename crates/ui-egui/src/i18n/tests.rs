@@ -1,5 +1,7 @@
 use super::*;
 
+mod warnings;
+
 const ZH: fn() -> Lang = || lang("zh-hant");
 
 /// The language with `code`.
@@ -1228,6 +1230,8 @@ struct SourceFn<'a> {
     label: Option<usize>,
     /// Takes `self`: called as `.name(`, so a free function of the same name (`background::run`) is not it.
     method: bool,
+    /// What stands between its parameters and its body: the return type, and a `where` clause.
+    returns: &'a str,
     body: &'a str,
 }
 
@@ -1535,7 +1539,7 @@ fn source_fns(file: usize, text: &str) -> Vec<SourceFn<'_>> {
         let skip = usize::from(names.first().is_some_and(|n| n.ends_with("self")));
         let line = &text[text[..at].rfind('\n').map_or(0, |n| n + 1)..at];
         let label = names.iter().position(|n| *n == "label").map(|k| k - skip);
-        out.push(SourceFn { file, name, public: line.contains("pub"), label, method: skip == 1, body });
+        out.push(SourceFn { file, name, public: line.contains("pub"), label, method: skip == 1, returns: &after_params[..open], body });
     }
     out
 }
@@ -2043,9 +2047,13 @@ fn untranslated_report() {
         add(code, "menu labels", missing.cloned().collect::<BTreeSet<_>>());
     }
 
+    // Message templates match by shape as well as by their exact catalog key.
+    let shapes = warnings::message_shapes();
     for code in COMPLETE_MESSAGES {
         let lang = lang(code);
-        add(code, "messages", messages.iter().filter(|m| !has_message_row(&catalog, lang, m)).cloned().collect::<BTreeSet<_>>());
+        let has_row =
+            |m: &String| has_message_row(&catalog, lang, m) || shapes.get(*code).is_some_and(|shapes| shapes.contains(&warnings::message_shape(m)));
+        add(code, "messages", messages.iter().filter(|m| !has_row(m)).cloned().collect::<BTreeSet<_>>());
         add(code, "text item loss names", text_item_loss_gaps(&catalog, lang));
         let meanings = vectorcraft_eps::POSTSCRIPT_ERRORS.iter().filter(|(_, m)| message(lang, m) == *m).map(|(_, m)| m.to_string());
         add(code, "PostScript error meanings", meanings.collect());
@@ -2094,7 +2102,8 @@ fn untranslated_report() {
 /// [`MESSAGE_CRATES`], the phrases a parameter schema's error builds at run time
 /// ([`SCHEMA_PHRASES`]), path operation errors ([`path_op_messages`]), the compensation warning
 /// that arrives in command replies, the templates for a paste that dropped features, the warnings
-/// for settings a text item does not keep, and the font messages ([`font_sentences`]). The Create Font window looks up
+/// for settings a text item does not keep, the warnings that files and commands report
+/// ([`warnings::warning_literals`]), and the font messages ([`font_sentences`]). The Create Font window looks up
 /// the first line of a font error by itself, so the error stands here without the detail on its second line.
 fn reported_messages() -> std::collections::BTreeSet<String> {
     let mut messages = message_literals();
@@ -2109,6 +2118,7 @@ fn reported_messages() -> std::collections::BTreeSet<String> {
     messages.insert(crate::sysclip::PASTED_WITH_LOSSES.join("|"));
     messages.insert(crate::sysclip::UNKNOWN_FEATURE.to_string());
     messages.extend(TEXT_ITEM_LOSS_WARNINGS.map(String::from));
+    messages.extend(warnings::warning_literals());
     messages
 }
 
@@ -2253,6 +2263,10 @@ fn untranslated_report_checks_every_message_crate() {
         ("color", "not a swatch library (.vcswatches or .gpl)"),
         ("render", "invalid scale {scale}"),
         ("three-d", "3D effects require one to ten lights"),
+        ("eps-read", "the file names no plate"),
+        ("import", "the image's size can't be read"),
+        ("cut", "nothing to cut: the objects hold no paths (type, images, symbols and live art are left out)"),
+        ("text-import", "not a Word document: its package has no main document part"),
     ];
     assert!(reported.contains(vectorcraft_tools::objects_on_path::CLICK_PATH), "the report skips the tools' statuses");
     for m in ["the shapes are too degenerate to combine", "the shapes cross themselves and each other too often to combine"] {
@@ -3115,9 +3129,8 @@ const COMPLETE_MESSAGES: &[&str] = &[
     "nl", "da", "id", "bg", "gu", "fa", "ar", "he", "ta",
 ];
 
-/// Crates whose error and status messages reach the status bar, the crates whose errors the
-/// engine and the effects pass on included (effects, swatch libraries, raster sizes and encoders,
-/// 3D solids). Path operation errors come from craft-libs ([`path_op_messages`]), and the tools'
+/// Crates whose errors, status messages, and warnings reach the user, including those the engine and effects pass on.
+/// Path operation errors come from craft-libs ([`path_op_messages`]), and the tools'
 /// statuses have a scan of their own ([`tool_statuses`]).
 const MESSAGE_CRATES: &[&str] = &[
     "ui-egui",
@@ -3127,10 +3140,14 @@ const MESSAGE_CRATES: &[&str] = &[
     "svg",
     "pdf",
     "eps",
+    "eps-read",
+    "import",
     "text",
+    "text-import",
     "plugins",
     "metafile",
     "cad",
+    "cut",
     "trace",
     "js",
     "effects",
@@ -3146,7 +3163,7 @@ const MESSAGE_MARKERS: &[&str] = &[".status(", "ui.status = ", "status = ", "Oth
 
 /// Helpers that make an error from a message, by crate, with the number of arguments before the
 /// message: the engine's `bad(cmd, msg)` (`EngineError::BadParams`), `err(msg)` (`cmd/fileio`)
-/// and `error(msg)` (`cmd/dimension.rs`), the script host's `fail(msg)` (`script/files.rs`,
+/// and `error(msg)` (`cmd/dimension.rs`), the same `err(msg)` and `bad(cmd, msg)` in the importers, the script host's `fail(msg)` (`script/files.rs`,
 /// `script/dollar.rs`) and `value(msg)`, which gives the messages the script `File` object's own
 /// code throws (`script/files.rs`), `.over(limit)` for a limit a run passes (`script/mod.rs`) and
 /// `param(msg)` for `script.run`'s parameters (`cmd/scripts.rs`), the PDF writer's `bad(why)` (`forms.rs`) and `failed(why)` (`encrypt.rs`, `linearize.rs`), the
@@ -3169,6 +3186,8 @@ const ERROR_HELPERS: &[(&str, &str, usize)] = &[
     ("engine", "value(", 0),
     ("engine", ".over(", 0),
     ("engine", "param(", 0),
+    ("import", "err(", 0),
+    ("text-import", "bad(", 1),
     ("pdf", "bad(", 0),
     ("pdf", "failed(", 0),
     ("plugins", "bad(", 0),
