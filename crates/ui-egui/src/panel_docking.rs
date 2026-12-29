@@ -392,7 +392,44 @@ pub(crate) fn apply(app: &mut VectorcraftApp, ctx: Option<&egui::Context>, actio
         },
         None => actions,
     };
-    let closed = Arc::make_mut(&mut app.ui.dock_workspace).apply_all(actions, false, |p: &String| permissions(p)).map_err(|e| e.to_string())?;
+    let moved: BTreeSet<String> = actions
+        .iter()
+        .filter_map(|action| match action {
+            Action::Move { panel, .. }
+            | Action::Float { panel, .. }
+            | Action::MoveGroup { panel, .. }
+            | Action::StepGroup { panel, .. }
+            | Action::MoveColumn { panel, .. }
+            | Action::MoveWindow { panel, .. }
+            | Action::MovePanel { panel, .. }
+            | Action::Restore { panel, .. }
+                if is_rail(panel) =>
+            {
+                Some(panel.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let rights = |p: &String| permissions(p);
+    let closed = if moved.is_empty() {
+        Arc::make_mut(&mut app.ui.dock_workspace).apply_all(actions, false, rights).map_err(|e| e.to_string())?
+    } else {
+        // Commands outside a dock pass must do the same sizing as moves handled by the DockArea.
+        let before = layout_of(&app.ui);
+        let mut next = (*app.ui.dock_workspace).clone();
+        let closed = next.apply_all(actions, false, rights).map_err(|e| e.to_string())?;
+        let sizes = ctx.map_or_else(|| DockSizes::of(&egui::Context::default()), DockSizes::of);
+        let after = next.layout();
+        let spec = |panel: &String| match rail_owner(&app.ui, panel) {
+            Some(owner) => PanelSpec::new(panel.clone()).grid(crate::toolbar::dock_grid(app, &owner)),
+            None => PanelSpec::new(panel.clone()),
+        };
+        let shown = |panel: &String| after.panel_state(panel) == PanelState::Front;
+        let steps: Vec<_> = moved.iter().filter_map(|panel| sizes.missing_steps(before, after, panel, &spec, &shown)).collect();
+        next.apply_all(steps, false, rights).map_err(|e| e.to_string())?;
+        app.ui.dock_workspace = Arc::new(next);
+        closed
+    };
     settle(app);
     Ok(closed)
 }
