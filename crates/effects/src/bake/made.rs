@@ -4,22 +4,80 @@
 //!
 //! In a Repeater or live object, and wherever else a placement limit runs, they come out of that limit
 //! ([`vectorcraft_doc::live::reserve_placement_work`]). In the art of symbol instances they come out of
-//! separate limits of [`vectorcraft_doc::live::MAX_GENERATED`] for written and omitted art. Other
-//! objects have no limit here.
+//! separate limits of [`vectorcraft_doc::live::MAX_GENERATED`] for written and omitted art, and in other
+//! objects out of two more such limits.
 
 use std::cell::Cell;
 
-use vectorcraft_doc::Node;
-use vectorcraft_doc::live::{MAX_GENERATED, charging_unreserved, reserve_placement_work};
+#[cfg(test)]
+use vectorcraft_doc::live::MAX_GENERATED;
+use vectorcraft_doc::live::{charging_unreserved, reserve_placement_work, with_inner_placement_work};
+use vectorcraft_doc::{Node, NodeKind};
 
-use super::{IN_REPEATER, INSTANCE_DEPTH, UNWRITTEN};
+use super::{IN_REPEATER, INSTANCE_DEPTH, UNWRITTEN, charges_hidden, subtree_makes_copies};
+
+/// How many objects baking has added to written art and to omitted art, in that order.
+type Added = (usize, usize);
+
+/// How many objects baking has added in the outermost bake.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub(super) struct Counts {
+    /// Those in the art of symbol instances.
+    pub(super) instances: Added,
+    /// Those in other objects ([`in_object`]).
+    pub(super) objects: Added,
+}
+
+impl Counts {
+    /// What the counts are now.
+    pub(super) fn now() -> Self {
+        COUNTS.get()
+    }
+
+    /// Counts with room for `room` more objects of each kind before the limit, or for as many as it allows
+    /// when that is less.
+    pub(super) fn leaving(room: usize) -> Self {
+        let used = limit().saturating_sub(room);
+        Self { instances: (used, used), objects: (used, used) }
+    }
+
+    /// Makes these the counts.
+    pub(super) fn put_back(self) {
+        COUNTS.set(self);
+    }
+
+    /// What the counts gained since they were `self`.
+    pub(super) fn gained(self) -> Self {
+        let gained = |now: Added, before: Added| (now.0.saturating_sub(before.0), now.1.saturating_sub(before.1));
+        let now = Self::now();
+        Self { instances: gained(now.instances, self.instances), objects: gained(now.objects, self.objects) }
+    }
+
+    /// Takes what art baked before added ([`Self::gained`]) once more, for another object that uses it.
+    /// When it does not fit, nothing is taken: the caller bakes the art again, which refuses it.
+    pub(super) fn take_again(self) -> bool {
+        let limit = limit();
+        let total = |now: usize, more: usize| {
+            let total = now.saturating_add(more);
+            (more == 0 || total <= limit).then_some(total)
+        };
+        let both = |now: Added, more: Added| Some((total(now.0, more.0)?, total(now.1, more.1)?));
+        let now = Self::now();
+        let (Some(instances), Some(objects)) = (both(now.instances, self.instances), both(now.objects, self.objects)) else {
+            return false;
+        };
+        Self { instances, objects }.put_back();
+        true
+    }
+}
 
 thread_local! {
-    /// How many objects baking has added to written symbol instance art in the outermost bake.
-    static IN_WRITTEN_INSTANCES: Cell<usize> = const { Cell::new(0) };
-    /// How many objects baking has added to omitted symbol instance art in the outermost bake.
-    static IN_UNWRITTEN_INSTANCES: Cell<usize> = const { Cell::new(0) };
-    /// Whether what the instance being baked holds did not fit ([`in_instance`]).
+    /// What baking has added so far.
+    static COUNTS: Cell<Counts> = const { Cell::new(Counts { instances: (0, 0), objects: (0, 0) }) };
+    /// Whether an object outside symbol art is being baked that stays as it is when what its effects make
+    /// does not fit ([`in_object`]).
+    static IN_OBJECT: Cell<bool> = const { Cell::new(false) };
+    /// Whether what the instance or object being baked holds did not fit ([`in_instance`], [`in_object`]).
     static REFUSED: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -29,48 +87,38 @@ thread_local! {
     pub(super) static LIMIT: Cell<usize> = const { Cell::new(MAX_GENERATED) };
 }
 
-/// The limit on the art of instances, and on the copies in the steps and cells of a live object that
-/// stays live ([`super::bake_kept_members`]).
+/// The limit on the art of instances, on that of other objects, and on the copies in the steps and cells
+/// of a live object that stays live ([`super::bake_kept_members`]).
 pub(super) fn limit() -> usize {
     #[cfg(test)]
     return LIMIT.get();
     #[cfg(not(test))]
-    MAX_GENERATED
+    vectorcraft_doc::live::max_generated()
 }
 
-/// The counts of objects added to written and omitted instance art, in that order.
-pub(super) fn in_instances() -> (usize, usize) {
-    (IN_WRITTEN_INSTANCES.get(), IN_UNWRITTEN_INSTANCES.get())
+/// The count that the art being baked adds to: that of instances or of other objects.
+fn count_of(instances: bool) -> usize {
+    let counts = COUNTS.get();
+    let (written, omitted) = if instances { counts.instances } else { counts.objects };
+    if in_omitted() { omitted } else { written }
 }
 
-/// Restores both counts saved by [`in_instances`].
-pub(super) fn set_in_instances((written, unwritten): (usize, usize)) {
-    IN_WRITTEN_INSTANCES.set(written);
-    IN_UNWRITTEN_INSTANCES.set(unwritten);
+/// Is baking in art that the export omits, or in a hidden object of a bake that does not know whether its
+/// caller writes it ([`charges_hidden`])?
+fn in_omitted() -> bool {
+    UNWRITTEN.get() || charges_hidden()
 }
 
-/// What both counts gained since [`in_instances`] gave `before`.
-pub(super) fn added_since(before: (usize, usize)) -> (usize, usize) {
-    let (written, unwritten) = in_instances();
-    (written.saturating_sub(before.0), unwritten.saturating_sub(before.1))
-}
-
-/// Takes what art baked before added ([`added_since`]) once more, for another object that uses it. When
-/// it does not fit, nothing is taken: the caller bakes the art again, which refuses it.
-pub(super) fn take_again(added: (usize, usize)) -> bool {
-    let (written, unwritten) = in_instances();
-    let total = (written.saturating_add(added.0), unwritten.saturating_add(added.1));
-    let fits = |added: usize, total: usize| added == 0 || total <= limit();
-    if !fits(added.0, total.0) || !fits(added.1, total.1) {
-        return false;
-    }
-    set_in_instances(total);
-    true
-}
-
-/// Selects the counter for the art being baked.
-fn instance_count() -> &'static std::thread::LocalKey<Cell<usize>> {
-    if UNWRITTEN.get() { &IN_UNWRITTEN_INSTANCES } else { &IN_WRITTEN_INSTANCES }
+/// Adds `more` to [`count_of`]. Does it fit? What does not fit counts too, so nothing more is made after
+/// it ([`spent`]). Art without added objects fits also after the limit.
+fn add_to(instances: bool, more: usize) -> bool {
+    let mut counts = COUNTS.get();
+    let added = if instances { &mut counts.instances } else { &mut counts.objects };
+    let count = if in_omitted() { &mut added.1 } else { &mut added.0 };
+    *count = count.saturating_add(more);
+    let fits = more == 0 || *count <= limit();
+    COUNTS.set(counts);
+    fits
 }
 
 /// Has a limit refused what is being baked? The rest of it is then left as it is, as the caller that
@@ -79,18 +127,28 @@ pub(super) fn refused() -> bool {
     REFUSED.get() || !reserve_placement_work(|| 0)
 }
 
-/// Has the limit on the art of instances refused the instance being baked ([`in_instance`])?
+/// Has the limit refused the instance or other object being baked ([`in_instance`], [`in_object`])?
 pub(super) fn instance_refused() -> bool {
     REFUSED.get()
 }
 
-/// Take `count` more objects from the limit on the art of instances, when baking is in one outside
+/// Set what [`instance_refused`] gives, for a bake that starts again from an earlier state.
+pub(super) fn set_instance_refused(refused: bool) {
+    REFUSED.set(refused);
+}
+
+/// Is baking in the art of an instance or in another object with a limit ([`in_object`])?
+fn limited() -> bool {
+    INSTANCE_DEPTH.get() > 0 || IN_OBJECT.get()
+}
+
+/// Take `count` more objects from the limit on the art of instances, or on that of other objects, outside
 /// Repeaters and live objects, which have their own.
 pub(super) fn take(count: impl FnOnce() -> usize) -> bool {
-    if INSTANCE_DEPTH.get() == 0 {
+    if !limited() {
         return true;
     }
-    let fits = !REFUSED.get() && take_for_instance(count);
+    let fits = !REFUSED.get() && (IN_REPEATER.get() || add_to(INSTANCE_DEPTH.get() > 0, count()));
     if !fits {
         REFUSED.set(true);
     }
@@ -99,16 +157,9 @@ pub(super) fn take(count: impl FnOnce() -> usize) -> bool {
 
 /// Take the `count` objects that the effects of a symbol instance, and those in its art, added when they
 /// reshaped it. In a Repeater or live object they are charged there. The caller leaves an instance that
-/// does not fit as it is. What did not fit counts too, so nothing more is made after it ([`spent`]).
+/// does not fit as it is.
 pub(super) fn take_for_instance(count: impl FnOnce() -> usize) -> bool {
-    if IN_REPEATER.get() {
-        return true;
-    }
-    let (used, count) = (instance_count(), count());
-    let total = used.get().saturating_add(count);
-    used.set(total);
-    // Art without added objects fits also after the limit.
-    count == 0 || total <= limit()
+    IN_REPEATER.get() || add_to(true, count())
 }
 
 /// Has the art of instances made more than its limit already? The instance being baked is then refused
@@ -121,9 +172,19 @@ pub(super) fn spent() -> bool {
     spent
 }
 
+/// Have the objects outside symbol art made more than their limit already? The one being baked, whose
+/// effects make copies, is then refused before they do.
+pub(super) fn spent_by_objects() -> bool {
+    let spent = IN_OBJECT.get() && INSTANCE_DEPTH.get() == 0 && !IN_REPEATER.get() && count_of(false) > limit();
+    if spent {
+        REFUSED.set(true);
+    }
+    spent
+}
+
 /// Checks the shared instance allowance before baking an instance's own effects.
 pub(super) fn instance_allowance_spent() -> bool {
-    !IN_REPEATER.get() && instance_count().get() > limit()
+    !IN_REPEATER.get() && count_of(true) > limit()
 }
 
 /// Reserve `count` objects before they are made.
@@ -131,10 +192,38 @@ pub(super) fn reserve(count: usize) -> bool {
     reserve_placement_work(|| count) && take(|| count)
 }
 
-/// What `make` makes to take the place of `n`, with the objects it adds charged. `None` as well when they
-/// do not fit or a limit has refused before ([`refused`]).
+/// Returns what `make` makes to replace `n` and charges the objects it adds. Returns `None` when they do
+/// not fit or a limit has already refused the art ([`refused`]). An instance outside symbol art uses its
+/// own allowance ([`take_for_instance`]).
 pub(super) fn made(n: &Node, make: impl FnOnce() -> Option<Node>) -> Option<Node> {
-    placed(n, make).filter(|art| take(|| added(n, art)))
+    if INSTANCE_DEPTH.get() == 0 && matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        return placed(n, make);
+    }
+    placed(n, || within_work(n, make)).filter(|art| take(|| added(n, art)))
+}
+
+/// Runs `make` under a work limit when `n` or its descendants make copies outside symbols and Repeaters.
+/// Refuses the object before evaluation if the shared object allowance is spent and drawn art makes
+/// copies. The work limit is four times the object limit because each pass can charge for both copied
+/// subpaths and placed objects, and the trial that preserves type can be followed by a full container
+/// evaluation. Any surrounding placement budget also pays for the work, including work done before a refusal.
+pub(super) fn within_work(n: &Node, make: impl FnOnce() -> Option<Node>) -> Option<Node> {
+    if !IN_OBJECT.get() || INSTANCE_DEPTH.get() > 0 || IN_REPEATER.get() || !subtree_makes_copies(n, false) {
+        return make();
+    }
+    if subtree_makes_copies(n, true) && spent_by_objects() {
+        return None;
+    }
+    let mut work = limit().saturating_mul(4);
+    let Some((art, _)) = with_inner_placement_work(&mut work, || (make(), 0)) else {
+        // Exhausting this work limit stops later objects from making copies.
+        if reserve_placement_work(|| 0) {
+            add_to(false, limit().saturating_add(1));
+        }
+        REFUSED.set(true);
+        return None;
+    };
+    art
 }
 
 /// [`made`] for the art of symbol instance `n`, charged only to a placement limit: its symbol's art is not
@@ -151,12 +240,61 @@ fn added(n: &Node, art: &Node) -> usize {
     art.count_with_masks().saturating_sub(n.count_with_masks())
 }
 
+/// Has [`REFUSED`] tell of the art baked from here on, until it is dropped: that, how deep baking is in
+/// instances, and whether it is in an object with a limit are then what they were.
+struct Scope {
+    refused: bool,
+    instances: usize,
+    object: bool,
+}
+
+impl Scope {
+    fn enter() -> Self {
+        Self { refused: REFUSED.replace(false), instances: INSTANCE_DEPTH.get(), object: IN_OBJECT.get() }
+    }
+}
+
+impl Drop for Scope {
+    fn drop(&mut self) {
+        REFUSED.set(self.refused);
+        INSTANCE_DEPTH.set(self.instances);
+        IN_OBJECT.set(self.object);
+    }
+}
+
 /// `bake` run for the art of a symbol instance, and whether that art did not fit: the instance then stays
 /// as it is.
 pub(super) fn in_instance<T>(bake: impl FnOnce() -> T) -> (T, bool) {
-    let before = REFUSED.replace(false);
-    INSTANCE_DEPTH.set(INSTANCE_DEPTH.get() + 1);
+    let scope = Scope::enter();
+    INSTANCE_DEPTH.set(scope.instances + 1);
     let out = bake();
-    INSTANCE_DEPTH.set(INSTANCE_DEPTH.get() - 1);
-    (out, REFUSED.replace(before))
+    (out, REFUSED.get())
+}
+
+/// What `bake` makes of an object that the export omits. `None` when that did not fit, which does not
+/// refuse the written art around the object.
+pub(super) fn omitted<T>(bake: impl FnOnce() -> Option<T>) -> Option<T> {
+    let _scope = Scope::enter();
+    let out = bake();
+    if REFUSED.get() {
+        crate::note_incomplete_effect();
+        super::left_clips::note_left();
+        return None;
+    }
+    out
+}
+
+/// Does an object baked here start a limit of its own ([`in_object`])? Not in one that has one already,
+/// in the art of an instance, or in a Repeater or live object.
+pub(super) fn starts_object() -> bool {
+    !limited() && !IN_REPEATER.get()
+}
+
+/// `bake` run for an object outside symbol art, and whether what the effects of the object and of those in
+/// it make did not fit: the object then stays as it is. All such objects of a bake share the limit.
+pub(super) fn in_object<T>(bake: impl FnOnce() -> T) -> (T, bool) {
+    let _scope = Scope::enter();
+    IN_OBJECT.set(true);
+    let out = bake();
+    (out, REFUSED.get())
 }

@@ -16,6 +16,7 @@ use super::exporter::{
     UNDECODED, address, blend, color, constant_mask, cover, covers, ctm, in_range, norm, rects_overlap, rects_share_area, rule, to_path, writable, xf,
 };
 use super::paint::{CellOverprint, GRADIENTS_KNOCK_OUT, process_ink};
+use super::parts::Whole;
 use super::tile_inks::TileInks;
 use super::transparency::{draws_members, isolates};
 use super::{
@@ -80,7 +81,21 @@ pub(super) enum PaintOverprint {
     Character(bool),
 }
 
+/// Whether a character paint overprints. Plate preparation already applied Discard White Overprint.
+pub(super) fn character_overprints(overprints: bool, paint: &Paint, plate: bool, discards_white: impl FnOnce(&Paint) -> bool) -> bool {
+    overprints && !paint.is_none() && (plate || !discards_white(paint))
+}
+
 impl PaintOverprint {
+    /// Whether the fill or stroke is set to overprint.
+    fn asked(self) -> bool {
+        match self {
+            Self::Object(on) | Self::Character(on) => on,
+        }
+    }
+
+    /// Sets the overprint blend state for `draw` and restores it afterward.
+    /// Uses `mode` to decide how to handle inks and leaves pushing it to the caller.
     pub(super) fn draw<'a>(
         self,
         ex: &mut Exporter<'a>,
@@ -89,9 +104,7 @@ impl PaintOverprint {
         mode: BlendMode,
         draw: impl FnOnce(&mut Exporter<'a>, &mut Surface),
     ) {
-        let on = match self {
-            Self::Object(on) | Self::Character(on) => on,
-        };
+        let on = self.asked();
         let outer = ex.overprint_blends;
         // A blend mode applies to the paints until a group or a soft mask is opened in it, which blends as
         // a whole: the paints in that keep the inks below them there.
@@ -426,7 +439,7 @@ pub(super) fn generation_limit() -> usize {
 
 #[cfg(not(test))]
 pub(super) fn generation_limit() -> usize {
-    vectorcraft_doc::live::MAX_GENERATED
+    vectorcraft_doc::live::max_generated()
 }
 
 impl<'a> Exporter<'a> {
@@ -451,8 +464,9 @@ impl Exporter<'_> {
         #[cfg(test)]
         MASKS_DRAWN.with(|n| n.set(n.get() + 1));
         let transform = s.group_transform();
+        let split = s.splits_resources();
         let mut sb = s.stream_builder();
-        let mut ms = Surface::stream(sb.surface());
+        let mut ms = Surface::separate_stream(sb.surface(), split);
         ms.push_transform(&transform);
         // An opaque backdrop when it matters: white outside the art (no clip), or black for the
         // inverting Difference pass below to turn white.
@@ -564,12 +578,40 @@ impl Exporter<'_> {
             s.push_isolated();
         }
         let unmeasured = children.len().saturating_sub(measured.len());
-        for (i, c) in children.iter().enumerate() {
-            self.measured_node(s, c, page, false, i.checked_sub(unmeasured).and_then(|i| measured.get(i)));
-        }
+        let boxes = |i: usize| i.checked_sub(unmeasured).and_then(|i| measured.get(i));
+        self.stream_objects(s, children.len(), true, |ex, s, i| {
+            ex.measured_node(s, &children[i], page, false, boxes(i));
+        });
         if isolated {
             s.pop();
         }
+    }
+
+    /// Draws objects in order, starting a form when the current stream fills up.
+    #[inline]
+    fn stream_objects(&mut self, s: &mut Surface, len: usize, can_split: bool, mut draw: impl FnMut(&mut Self, &mut Surface, usize)) {
+        let mut i = 0;
+        while i < len {
+            if can_split && s.stream_is_full() && !s.compositing().blends {
+                self.objects_in_form(s, &mut i, len, &mut draw);
+            } else {
+                s.count_resources(1);
+                draw(self, s, i);
+                i += 1;
+            }
+        }
+    }
+
+    /// Draws objects starting at `i` in a separate form until it fills up.
+    #[inline(never)]
+    fn objects_in_form(&mut self, s: &mut Surface, i: &mut usize, len: usize, draw: &mut impl FnMut(&mut Self, &mut Surface, usize)) {
+        crate::forms::plain_form(s, |s| {
+            while *i < len && !s.stream_is_full() {
+                s.count_resources(1);
+                draw(self, s, *i);
+                *i += 1;
+            }
+        });
     }
 
     /// The children of a knockout group ([`Self::measured_children`]), over `fill`, the fill of the
@@ -1022,14 +1064,15 @@ impl Exporter<'_> {
     /// white, then black through an alpha mask of the shapes drawn one over another.
     fn shapes_mask(&mut self, s: &mut Surface, shapes: &[(&Node, Option<&Measured>)], page: Rect) -> krilla::mask::Mask {
         let transform = s.group_transform();
+        let split = s.splits_resources();
         let mut sb = s.stream_builder();
-        let mut ms = Surface::stream(sb.surface());
+        let mut ms = Surface::separate_stream(sb.surface(), split);
         ms.push_transform(&transform);
         cover(&mut ms, page, 255, 1.0);
         let alpha = {
             let transform = ms.group_transform();
             let mut ab = ms.stream_builder();
-            let mut als = Surface::stream(ab.surface());
+            let mut als = Surface::separate_stream(ab.surface(), split);
             als.push_transform(&transform);
             let overprint = std::mem::take(&mut self.overprint);
             let tagging = std::mem::take(&mut self.tagging);
@@ -1113,8 +1156,9 @@ impl Exporter<'_> {
     /// the Color Dodge of black with white: P is 0 where A is 1.
     fn knockout_mask_art(&mut self, s: &mut Surface, shapes: &[KnockoutShape], page: Rect) -> (krilla::mask::Mask, Vec<Tiled>) {
         let transform = s.group_transform();
+        let split = s.splits_resources();
         let mut sb = s.stream_builder();
-        let mut ms = Surface::stream(sb.surface());
+        let mut ms = Surface::separate_stream(sb.surface(), split);
         ms.push_transform(&transform);
         // The white is in a group with the Color Dodge, which PDF import keeps together: it reads
         // a cover at the bottom of a mask as the color outside the mask's art.
@@ -1134,7 +1178,7 @@ impl Exporter<'_> {
             let alpha = {
                 let transform = ms.group_transform();
                 let mut ab = ms.stream_builder();
-                let mut als = Surface::stream(ab.surface());
+                let mut als = Surface::separate_stream(ab.surface(), split);
                 als.push_transform(&transform);
                 let overprint = std::mem::take(&mut self.overprint);
                 let tagging = std::mem::take(&mut self.tagging);
@@ -1568,30 +1612,24 @@ impl Exporter<'_> {
         // group). The steps of a blend object do as the children of a group ([`Self::live_art`]).
         let knockout = n.knocks_out(self.knockout) || (matches!(n.kind, NodeKind::Blend { .. }) && n.knockout.resolve(self.knockout));
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
-        // A reader can leave out a transparency group in which nothing is painted.
         let unpainted = self.doc.hides_open_fills() && vectorcraft_doc::open_fills::holds_only_outlines(n);
+        let mask = n.extras().mask.as_deref().filter(|m| !m.disabled && !unpainted);
+        let masked = match (&n.kind, mask) {
+            (NodeKind::Image(im), Some(m)) if self.shares_mask_grid(n, im, m) => Some(self.image_with_mask(n, im, m)),
+            _ => None,
+        };
+        // A mask written into its image opens no group.
+        let mask = mask.filter(|_| masked.as_ref().is_none_or(|i| i.image.is_none()));
+        // A reader can leave out a transparency group in which nothing is painted.
         let (mut pushes, isolation) = if unpainted {
             (0, Isolation::None)
         } else {
-            let grouped = (draws_members(n) && (n.isolate || n.blend != BlendMode::Normal || knockout)) || self.isolates_paints(n);
-            transparency(s, &self.symbols, n, page, grouped, knockout)
+            let whole = self.object_group(n, mask.is_some(), knockout);
+            transparency(s, &self.symbols, n, page, whole, knockout)
         };
         let outer_cover = self.inkless_covers;
         self.inkless_covers |= !matches!(isolation, Isolation::None);
-        let mask = n.extras().mask.as_deref().filter(|m| !m.disabled && !unpainted);
-        let masked = match (&n.kind, mask) {
-            // Only images with the same corners share a pixel grid. A separated PSD needs
-            // the mask around its entire group of process and spot images.
-            (NodeKind::Image(im), Some(m))
-                if n.image_quad() == m.art.image_quad() && !self.doc.image_blob(im).is_some_and(vectorcraft_doc::ImageBlob::is_psd_separated) =>
-            {
-                Some(self.image_with_mask(n, im, m))
-            }
-            _ => None,
-        };
-        if let Some(m) = mask
-            && masked.as_ref().is_none_or(|i| i.image.is_none())
-        {
+        if let Some(m) = mask {
             let area = measured.map_or_else(|| self.painted_box(n), |m| m.bounds).filter(|_| !self.brushed(n));
             if !self.push_soft_mask(s, m, page, area) {
                 self.knockout = enclosing;
@@ -1990,9 +2028,19 @@ impl Exporter<'_> {
             })
         });
         let placed = placed.flatten().map(Box::new);
-        // A knockout mask that leaves the art out no longer matches what it masks.
-        self.mask_art_left_out |= placed.is_none() && self.in_knockout_mask;
+        if placed.is_none() {
+            self.note_symbol_art_left_out("symbol instances that exceeded the object limit were left out");
+        }
         placed
+    }
+
+    fn note_symbol_art_left_out(&mut self, warning: &str) {
+        if self.in_knockout_mask {
+            // A knockout mask that leaves the art out no longer matches what it masks.
+            self.mask_art_left_out = true;
+        } else if !self.unseen_art {
+            self.warn(warning);
+        }
     }
 
     /// Draw live object or distorted image `n` as its evaluated (expanded) form, an image as
@@ -2002,15 +2050,14 @@ impl Exporter<'_> {
     /// whose translucency is in their fills and strokes ([`Self::knockout_adds_nothing`]).
     #[inline(never)]
     fn live_art(&mut self, s: &mut Surface, n: &Node, page: Rect, masked: Option<Box<MaskedImage>>) {
+        let outer_blends = self.overprint_blends;
         match &n.kind {
             NodeKind::PlacedDocument(p) if self.doc.mounted_placement(p).is_some() => return self.mounted_document(s, p, page),
             NodeKind::Mesh(m) => {
-                // A mesh drawn with a blend mode blends in all its inks.
-                let outer = self.overprint_blends;
-                self.overprint_blends |= s.compositing().blends;
-                let written = self.mesh(s, m);
-                self.overprint_blends = outer;
-                if written {
+                // A mesh drawn with a blend mode blends in all its inks, also in a group with that mode.
+                self.overprint_blends |= s.compositing().blends || n.blend != BlendMode::Normal;
+                if self.mesh(s, m) {
+                    self.overprint_blends = outer_blends;
                     return;
                 }
             }
@@ -2042,6 +2089,7 @@ impl Exporter<'_> {
                 self.piece_image = outer;
             }
         });
+        self.overprint_blends = outer_blends;
     }
 
     /// The evaluated form of live object or distorted image `n`, and the image its pieces draw
@@ -2372,7 +2420,7 @@ impl Exporter<'_> {
     /// with [`Self::darken_overprints`] an overprinting one is drawn with Darken. Plate
     /// preparation has already applied Discard White Overprint to the source paint.
     pub(super) fn char_overprinting(&mut self, s: &mut Surface, overprints: bool, paint: &Paint, draw: impl FnOnce(&mut Self, &mut Surface)) {
-        if overprints && self.darken_overprints && !paint.is_none() && (self.brush_plate.is_some() || !self.discards_white(paint)) {
+        if self.darken_overprints && character_overprints(overprints, paint, self.brush_plate.is_some(), |p| self.discards_white(p)) {
             s.push_blend_mode(krilla::blend::BlendMode::Darken);
             self.overprinting(s, overprints, paint, draw);
             s.pop();
@@ -2700,70 +2748,79 @@ impl Exporter<'_> {
         let mut cuts_fit = true;
         // The objects looked at for strokes that get an even width, once for all the tiles.
         let mut evened = HashSet::new();
-        for o in def.offsets_covering(at.inverse().transform_rect_bbox(area)) {
-            let instance = at * def.instance_xf(o);
+        let offsets = def.offsets_covering(at.inverse().transform_rect_bbox(area));
+        // Keeps each tile object separate in a knockout group.
+        let can_split = !s.compositing().knocks_out;
+        self.stream_objects(s, offsets.len(), can_split, |ex, s, k| {
+            let instance = at * def.instance_xf(offsets[k]);
             for run in &runs {
                 let placed = instance * Affine::translate(run.origin);
                 let local_area = placed.inverse().transform_rect_bbox(area);
                 let fits: Vec<bool> = run.art.iter().map(|(_, b)| writable(s, placed, *b)).collect();
-                let mut art = run.art.iter();
+                let mut remaining = run.art.as_slice();
                 for same in fits.chunk_by(|a, b| a == b) {
-                    let art = art.by_ref().take(same.len());
+                    let (art, rest) = remaining.split_at(same.len());
+                    remaining = rest;
                     if same[0] {
-                        (self.mounted_origin, self.tile_placement) = (run.origin, placement * placed);
+                        (ex.mounted_origin, ex.tile_placement) = (run.origin, placement * placed);
                         let moved = placed != Affine::IDENTITY;
                         if moved {
                             s.push_transform(&xf(placed));
                         }
-                        for (n, _) in art {
-                            let page = shown.map_or(Some(local_area), |shown| self.tile_page(n, placed, shown));
-                            self.with_unseen(page.is_none(), |ex| ex.node(s, n, page.unwrap_or(local_area), true));
-                        }
+                        ex.stream_objects(s, art.len(), can_split, |ex, s, i| {
+                            let (n, _) = &art[i];
+                            let page = shown.map_or(Some(local_area), |shown| ex.tile_page(n, placed, shown));
+                            ex.with_unseen(page.is_none(), |ex| ex.node(s, n, page.unwrap_or(local_area), true));
+                        });
                         if moved {
                             s.pop();
                         }
                     } else {
-                        // A plain move is the same as another origin to draw the art about.
                         let origin = if instance.with_translation(Vec2::ZERO) == Affine::IDENTITY { -instance.translation() } else { Vec2::ZERO };
-                        (self.mounted_origin, self.tile_placement) = (origin, placement);
-                        // One copy at a time: art this large can reach the area from many tiles.
-                        for (n, _) in art {
-                            // The placement scales strokes and effects, as in the space of the tile. An
-                            // uneven one scales them by its mean scale, as it scales any art. The effects
-                            // in a symbol's art keep their size.
-                            if evened.insert(address(n))
-                                && vectorcraft_doc::stroke_geometry::placed_width_scale(placed).is_none()
-                                && shows_stroke(self.doc, n)
-                            {
-                                self.warn("strokes in a stretched pattern whose tiles are past PDF's number limits have an even width");
-                            }
-                            let mut n = n.clone();
-                            let scaling = vectorcraft_doc::Scaling {
-                                strokes: true,
-                                effects: Some(vectorcraft_effects::scale_effect),
-                                symbol_art_strokes: true,
-                                patterns: true,
-                                ..Default::default()
-                            };
-                            vectorcraft_doc::pattern::place_art(&mut n, placed, scaling);
-                            let cut = if cuts_fit { slices.cut(&n, instance) } else { None };
-                            let nodes = self.symbol_nodes.saturating_add(cut.as_ref().map_or(0, |_| slices.objects()));
-                            cuts_fit &= cut.is_none() || nodes <= self.symbol_limit;
-                            let cut = cut.filter(|_| cuts_fit);
-                            if cut.is_some() {
-                                self.symbol_nodes = nodes;
-                            }
-                            let n = cut.as_ref().unwrap_or(&n);
-                            let page = shown.map_or(Some(area), |shown| self.tile_page(n, Affine::IDENTITY, shown));
-                            self.with_unseen(page.is_none(), |ex| ex.node(s, n, page.unwrap_or(area), true));
-                        }
+                        (ex.mounted_origin, ex.tile_placement) = (origin, placement);
+                        ex.stream_objects(s, art.len(), can_split, |ex, s, i| {
+                            let (n, _) = &art[i];
+                            let n = ex.place_tile_object(n, (placed, instance), (&slices, &mut cuts_fit), &mut evened);
+                            let page = shown.map_or(Some(area), |shown| ex.tile_page(&n, Affine::IDENTITY, shown));
+                            ex.with_unseen(page.is_none(), |ex| ex.node(s, &n, page.unwrap_or(area), true));
+                        });
                     }
                 }
             }
-        }
+        });
         self.open_symbols = open_symbols;
         self.pattern_depth -= 1;
         (self.mounted_origin, self.tile_placement, self.drawn_space) = (mounted_origin, placement, drawn);
+    }
+
+    /// A copy of a tile object placed directly when its coordinates exceed PDF limits.
+    fn place_tile_object(
+        &mut self,
+        n: &Node,
+        (placed, instance): (Affine, Affine),
+        (slices, cuts_fit): (&vectorcraft_effects::TileSlices<'_>, &mut bool),
+        evened: &mut HashSet<usize>,
+    ) -> Node {
+        if evened.insert(address(n)) && vectorcraft_doc::stroke_geometry::placed_width_scale(placed).is_none() && shows_stroke(self.doc, n) {
+            self.warn("strokes in a stretched pattern whose tiles are past PDF's number limits have an even width");
+        }
+        let mut n = n.clone();
+        let scaling = vectorcraft_doc::Scaling {
+            strokes: true,
+            effects: Some(vectorcraft_effects::scale_effect),
+            symbol_art_strokes: true,
+            patterns: true,
+            ..Default::default()
+        };
+        vectorcraft_doc::pattern::place_art(&mut n, placed, scaling);
+        let cut = if *cuts_fit { slices.cut(&n, instance) } else { None };
+        let nodes = self.symbol_nodes.saturating_add(cut.as_ref().map_or(0, |_| slices.objects()));
+        *cuts_fit &= cut.is_none() || nodes <= self.symbol_limit;
+        if let Some(cut) = cut.filter(|_| *cuts_fit) {
+            self.symbol_nodes = nodes;
+            return cut;
+        }
+        n
     }
 
     /// The box round the `shown` parts that object `n` of a tile, placed by `placed`, reaches, in the
@@ -3150,6 +3207,15 @@ impl Exporter<'_> {
                 if grouped {
                     self.push_paint_opacity(s, page, st.opacity, overprints);
                     pushes += 1;
+                } else if outlines.len() > 1 && self.blends_in_group(s) {
+                    // They take the blend mode of the stroke, or of its object, once too.
+                    if overprint.asked() {
+                        // The inks below stay in a group that does not isolate.
+                        self.push_constant_mask(s, page, 1.0);
+                    } else {
+                        s.push_isolated();
+                    }
+                    pushes += 1;
                 }
                 let opacity = if grouped { NormalizedF32::ONE } else { norm(st.opacity) };
                 let fill = Fill { paint, opacity, rule: krilla::paint::FillRule::NonZero };
@@ -3227,6 +3293,11 @@ impl Exporter<'_> {
     /// a pattern cell marked to overprint and does not blend. Ask before opening its blend mode or clip.
     pub(super) fn overprints_on(&self, s: &Surface, mode: BlendMode) -> bool {
         self.overprint && self.tiles_overprint && mode == BlendMode::Normal && !s.compositing().blends
+    }
+
+    /// Whether what is drawn next on `s` blends as a whole only in a group, which the file can hold.
+    fn blends_in_group(&self, s: &Surface) -> bool {
+        s.compositing().blends && self.holds_groups()
     }
 
     /// Open opacity for a paint that can use a mask over `page` when it overprints.
@@ -3375,10 +3446,10 @@ impl Exporter<'_> {
         let drawn = given.as_ref().unwrap_or(st);
         let (mut art, blend_mode) =
             vectorcraft_brush::drawing_pieces_with_budget(doc, &b, bp, drawn, self.brush_plate, (self.mounted_origin, source), &mut budget);
+        let left_out = budget.left_out;
         if let Some(colors) = self.brush_colors {
             art.iter_mut().for_each(|piece| colors.convert(piece));
         }
-        self.mask_art_left_out |= self.in_knockout_mask && budget.left_out;
         overprint.draw(self, s, &st.paint, blend_mode, |ex, s| {
             let mut pushes = 0;
             let plate = ex.brush_plate.is_some() && st.overprint && blend_mode == BlendMode::Normal;
@@ -3417,9 +3488,11 @@ impl Exporter<'_> {
             let tagging = std::mem::take(&mut ex.tagging);
             // The brush art of a clear stroke shows nothing.
             ex.with_unseen(st.opacity <= 0.0, |ex| {
-                for piece in &art {
-                    ex.node(s, piece, page, false);
+                if left_out {
+                    ex.note_symbol_art_left_out("some brush artwork was left out because it exceeded an export limit");
                 }
+                let can_split = !s.compositing().knocks_out;
+                ex.stream_objects(s, art.len(), can_split, |ex, s, i| ex.node(s, &art[i], page, false));
             });
             (ex.gradients_in_group, ex.gradients_cover) = (outer_group, outer_cover);
             ex.tagging = tagging;
@@ -3495,22 +3568,23 @@ enum Isolation {
 }
 
 /// Opens the blend mode and transparency group for `n` in the document of `symbols`
-/// (`grouped` when it can need a group at full opacity too, `knockout` when its children knock each
+/// (`whole`: the group it can need at full opacity too, `knockout` when its children knock each
 /// other out). Returns the number of pushes and where isolation applies. The knockout group of an
 /// unclipped group's elements is its isolated group too.
 /// An opaque knockout group in Normal mode that does not isolate opens no group: its elements are
 /// drawn on the art below it, in a knockout group without `/I` when there are several.
 #[inline(never)]
-fn transparency(s: &mut Surface, symbols: &SymbolBoxes, n: &Node, page: Rect, grouped: bool, knockout: bool) -> (usize, Isolation) {
+fn transparency(s: &mut Surface, symbols: &SymbolBoxes, n: &Node, page: Rect, whole: Whole, knockout: bool) -> (usize, Isolation) {
     let mut pushes = 0;
     if n.blend != BlendMode::Normal {
         s.push_blend_mode(blend(n.blend));
         pushes += 1;
     }
     let mut isolation = Isolation::None;
-    if n.opacity < 1.0 || grouped {
-        if !n.isolate && n.blends_through_in(symbols) {
-            // Not isolated: blending inside reaches the art below the group.
+    if n.opacity < 1.0 || whole != Whole::No {
+        if whole == Whole::Open || (!n.isolate && n.blends_through_in(symbols)) {
+            // Not isolated: blending inside reaches the art below the group. The writer's own group
+            // with neither attribute is a plain form, whose parts each take the blend mode.
             let alpha = constant_mask(s, page, n.opacity);
             s.push_mask(alpha);
             pushes += 1;
@@ -4116,6 +4190,37 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn a_blended_mesh_drawn_in_pieces_restores_overprint_state() {
+        use vectorcraft_color::Color;
+        use vectorcraft_doc::live::{GradientMesh, MeshAppearance};
+
+        let d = Document::new(100.0, 100.0);
+        let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let path = shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0));
+        let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+        let mut mesh = GradientMesh::for_path(&path, 1, 2, cyan, MeshAppearance::Flat, 0.0).unwrap();
+        for p in &mut mesh.points {
+            p.opacity = 0.5;
+        }
+        let mesh = Node { blend: BlendMode::Multiply, ..Node::new(NodeId(1), NodeKind::Mesh(mesh)) };
+        let mut paint = Node::path(NodeId(2), path, Appearance::basic(Paint::solid(cyan), Paint::None, 0.0));
+        paint.appearance.fill_mut().unwrap().overprint = true;
+        let settings = crate::PdfSettings::default();
+        let mut ex = Exporter::new(&d, &settings);
+        ex.overprint = true;
+        let mut pdf = krilla::Document::new();
+        let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
+        let mut surface = Surface::page(written.surface(), 100.0);
+        ex.node(&mut surface, &mesh, page, true);
+        assert!(!ex.overprint_blends);
+        assert!(!ex.overprinted);
+        ex.node(&mut surface, &paint, page, true);
+        assert!(ex.overprinted);
+        surface.finish();
+        written.finish();
+    }
+
     /// The stroke of an area type frame is the type path's own, not the object's.
     #[test]
     fn a_type_paths_stroke_shows_a_stroke() {
@@ -4237,11 +4342,18 @@ mod tests {
         let bounds = plate.artboards[0].rect;
         let settings = crate::PdfSettings::default();
         let mut exporter = Exporter::new(&plate, &settings);
-        exporter.symbol_limit = 2;
 
         let mut pdf = krilla::Document::new();
         let mut page = pdf.start_page_with(krilla::page::PageSettings::from_wh(100.0, 100.0).unwrap());
         let mut surface = Surface::page(page.surface(), 100.0);
+        let line = plate.node(lines[1]).unwrap();
+        let path = line.path_data().unwrap().to_bezpath();
+        let stroke = StrokeLayer { opacity: 0.0, ..line.appearance.stroke().unwrap().clone() };
+        exporter.symbol_limit = 0;
+        assert!(exporter.brush_art(&mut surface, (&path, None), &stroke, bounds, PaintOverprint::Object(stroke.overprint), None));
+        assert!(!exporter.warnings.iter().any(|warning| warning.contains("brush artwork was left out")));
+
+        exporter.symbol_limit = 2;
         for id in [stamp_id, lines[0], lines[1]] {
             exporter.node(&mut surface, plate.node(id).unwrap(), bounds, false);
         }
@@ -4253,6 +4365,7 @@ mod tests {
         assert!(pixels.over_white(50, 15)[0] < 32, "the ordinary instance uses one symbol node");
         assert!((0..100).any(|x| pixels.over_white(x, 40)[0] < 32), "the first stroke uses the remaining symbol node");
         assert!((0..100).all(|x| pixels.over_white(x, 80)[0] > 240), "the second stroke has no symbol nodes left");
+        assert!(exporter.warnings.iter().any(|warning| warning.contains("brush artwork was left out")));
     }
 
     /// A pattern whose tile is too large for a tiling pattern is written as its tiles while the file

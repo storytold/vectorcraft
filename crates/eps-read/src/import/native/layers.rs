@@ -87,7 +87,7 @@ pub(in super::super) fn layered(
     match result {
         Ok(read) => Ok(read),
         Err(_) if vectorcraft_doc::cancel::is_cancelled() => Err(vectorcraft_doc::cancel::Cancelled.to_string()),
-        Err(why) => Ok(on_its_page(visible, data.as_deref().ok(), (&tree, on), &why, (page_space, ai_file.then_some(ps)), names)),
+        Err(why) => on_its_page(visible, data.as_deref().ok(), (&tree, on), &why, (page_space, ai_file.then_some(ps)), names),
     }
 }
 
@@ -109,6 +109,7 @@ pub(in super::super) fn on_header_artboard(page: &mut Imported, ps: &[u8], space
     for layer in &mut doc.layers {
         place_art(Arc::make_mut(layer), &[old], &[by]);
     }
+    doc.recenter_canvas();
     for stroke in page.line_strokes.values_mut() {
         Arc::make_mut(stroke).transform(Affine::translate(by), PAGE_MOVE);
     }
@@ -211,7 +212,8 @@ fn from_layers(mut structure: Box<ai::Structure>, data: &[u8], visible: &Importe
 /// the layers of that copy when `on` says how the page draws them, or else on a layer above its layer
 /// tree `tree`. `page_space` takes art space to the page. With the program of a `.ai`, the page then
 /// takes the artboard of its header ([`on_header_artboard`]): the art is matched with its layers on the
-/// page as the program draws it.
+/// page as the program draws it. An error only when the import was canceled, which ends the matching too:
+/// its art is then on no layer for another reason than the file's.
 #[inline(never)]
 fn on_its_page(
     mut v: Box<Imported>,
@@ -220,8 +222,9 @@ fn on_its_page(
     why: &str,
     (page_space, ai_program): (Affine, Option<&[u8]>),
     names: ai::NameEncoding,
-) -> Box<Imported> {
+) -> Result<Box<Imported>, String> {
     let on_layers = data.zip(on).and_then(|(data, page)| page_on_layers(&mut v.document, data, page, names));
+    vectorcraft_doc::cancel::check().map_err(|e| e.to_string())?;
     let page_space = ai_program.map_or(page_space, |ps| on_header_artboard(&mut v, ps, page_space));
     if let Some(data) = data {
         let mut read = ai::Names::new(names);
@@ -238,11 +241,11 @@ fn on_its_page(
         let empty = if left_empty { EPS_LEFT_EMPTY } else { "" };
         v.warnings.push(format!("{LAYERS_UNREAD} ({why}): {HOLD_EPS_ART}{empty}"));
         add_legacy_name_notes(&mut v.warnings, notes);
-        return v;
+        return Ok(v);
     }
     if tree.is_empty() {
         v.warnings.push(format!("{LAYERS_UNREAD} ({why}): it comes in as its page, in one layer"));
-        return v;
+        return Ok(v);
     }
     let doc = &mut v.document;
     let mut layers: Vec<Arc<Node>> = tree.iter().map(|l| Arc::new(doc.reid(l))).collect();
@@ -263,7 +266,7 @@ fn on_its_page(
         }
     }
     v.warnings.push(format!("{LAYERS_UNREAD} ({why}): it comes in as its page, on a layer above its layers, which come in empty"));
-    v
+    Ok(v)
 }
 
 /// Put the art of `visible`, an EPS read as its page, on the layers of its editing copy `data`, which the
@@ -559,6 +562,7 @@ pub fn layered_ai_with_mismatch(
                 && let [board] = done.artboards.as_mut_slice()
             {
                 board.rect = crop;
+                done.recenter_canvas();
             }
             let mut all = warnings;
             // The layers keep their inks: the notes on the page's mixed inks are only for its own art.
@@ -1413,6 +1417,7 @@ fn place_pages(boards: &[(String, Rect)], active: Option<usize>, doc: &mut Docum
     for (a, v) in doc.artboards.iter_mut().zip(&moves) {
         a.rect = a.rect + *v;
     }
+    doc.recenter_canvas();
     true
 }
 
@@ -1581,6 +1586,27 @@ pub(super) fn closed_where_ends_meet(mut path: PathData) -> PathData {
         sp.closed = true;
     }
     path
+}
+
+#[cfg(test)]
+mod canceled_page_tests {
+    use vectorcraft_doc::cancel::{CancelToken, Cancelled, scope};
+
+    use super::{Affine, Document, HashMap, Imported, ai, on_its_page};
+
+    /// An import canceled while the page's art is put on the layers is an error, not the page in one layer.
+    #[test]
+    fn a_canceled_import_does_not_come_in_as_its_page() {
+        let read = |token: &CancelToken| {
+            let page = Box::new(Imported { document: Document::new(100.0, 100.0), warnings: vec![], preview: false, line_strokes: HashMap::new() });
+            let read = || on_its_page(page, None, (&[], None), "why", (Affine::IDENTITY, None), ai::NameEncoding::default());
+            scope(token, None, read).map(|v| v.warnings.len())
+        };
+        let token = CancelToken::new();
+        assert_eq!(read(&token), Ok(1));
+        token.cancel();
+        assert_eq!(read(&token), Err(Cancelled.to_string()));
+    }
 }
 
 #[cfg(test)]

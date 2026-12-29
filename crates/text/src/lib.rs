@@ -26,6 +26,7 @@ mod fitted;
 #[cfg(not(target_arch = "wasm32"))]
 mod font_folder;
 mod fontdb;
+mod glyph_needs;
 mod harakat;
 pub mod hyphen;
 mod justify;
@@ -36,9 +37,11 @@ pub mod letter_shapes;
 pub mod retype;
 mod sfnt;
 mod shape;
+mod shaper_rules;
 #[cfg(not(target_arch = "wasm32"))]
 mod suitcase;
 mod svg_glyph;
+mod table_order;
 #[cfg(any(test, feature = "test-fonts"))]
 pub mod test_fonts;
 pub mod thread;
@@ -46,7 +49,8 @@ pub mod thread;
 pub use bitmap::GlyphImage;
 pub use by_run::ByRun;
 pub use context_alternates::{
-    ContextAlternate, ContextAlternates, FeatureChange, alternate_changes, alternates_in_context, is_alternate_feature, shaped_features,
+    ContextAlternate, ContextAlternates, FeatureChange, alternate_changes, alternates_in_context, glyph_drawn_at, is_alternate_feature,
+    shaped_features,
 };
 pub use craft_fonts::{CRAFT_FONTS, EmbeddedFace, FOLDER_FONTS, INTERFACE_FACES, LANGUAGE_NAME_FACES, PACKED_FONTS, PackedFace, WEB_FONTS, WebFont};
 #[cfg(target_arch = "wasm32")]
@@ -59,20 +63,21 @@ pub use features::{
 };
 pub use file_font::{
     FILE_FONT_UPEM, FileFontInfo, FileGlyph, FileLigature, MAX_FILE_GLYPHS, MAX_LIGATURE_CHARS, MAX_MERGED_NAMES, build_file_font,
-    build_merged_file_font, can_write_file_glyph, separate_file_font_names,
+    build_merged_file_font, can_write_file_advance, can_write_file_glyph, separate_file_font_names,
 };
 pub use fitted::{FitAt, Side, fit_to_path, side_of};
 pub use fontdb::{
     CARRIED_FONTS_NOTE, CARRIED_STYLES_NOTE, CompositeCoverage, CssFace, CssFaceGap, DecorationMetrics, DocumentFont, DocumentFontFile,
     FALLBACK_FAMILY, FaceRequest, FontClass, FontDb, FontFace, FontLikeness, FontMatch, FontTraits, FontWait, FontWaitGuard, GENERIC_FAMILIES,
     GlyphAlternate, GlyphCategory, GlyphCategoryKind, GlyphOrigin, HostIndexError, IcfMargins, InstalledFace, JoiningPosition, LACKING_GLYPHS_NOTE,
-    LentCompositeFonts, LookedAt, MAX_FILE_FACES, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, OpenedFont, OutlineFormat,
+    LentCompositeFonts, LigatureText, LookedAt, MAX_FILE_FACES, MISSING_FONTS_NOTE, MISSING_STYLES_NOTE, OTHER_FACES_NOTE, OpenedFont, OutlineFormat,
     PlatformFontFiles, RECENTLY_ADDED_WITHIN, RecentlyAdded, Refusal, SavedFontDirs, Settled, StylisticSet, Substitution, SubstitutionKind,
     TYPE1_FONTS_NOTE, UnavailableFonts, UnloadedFile, WantedFont, WantedFonts, app_font_dir, css_style_name, for_each_text, is_font_file,
     is_generic_family, is_suitcase, save_user_font_dirs, set_app_font_dir, set_platform_font_files, set_platform_font_files_complete,
     set_saved_font_list_dir, set_user_font_dirs, set_user_font_dirs_confined, style_weight, system_font_dirs, take_back_user_font_dirs,
     user_font_dirs, with_deep_stack,
 };
+pub use glyph_needs::GlyphNeeds;
 pub use hyphen::{
     hyphenation_exceptions, save_hyphenation_exceptions, set_hyphenation_exceptions, set_hyphenation_exceptions_by, take_back_hyphenation_exceptions,
 };
@@ -88,8 +93,9 @@ pub use layout::{
     take_source_composer, uses_shaped_frame,
 };
 pub use shape::{
-    aki_space, cased_chars, cased_text, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, is_cjk, is_mark, kinsoku_set_from,
-    line_breaks, line_start_space, repeat_base, shaped_texts, spacing_scale, undrawn_chars, undrawn_in_runs, upright_spacing_scale,
+    aki_space, cased_chars, cased_text, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, is_cjk, is_east_asian_character,
+    is_mark, kinsoku_set_from, line_breaks, line_start_space, repeat_base, shaped_texts, spacing_scale, undrawn_chars, undrawn_in_runs,
+    upright_spacing_scale,
 };
 pub use vectorcraft_doc::TextObject;
 

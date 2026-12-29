@@ -1987,6 +1987,124 @@ fn delete_empty_artboards_measures_clipped_art_through_the_clip() {
     assert_eq!(artboard_names(&s), ["Artboard 1", "Artboard 3"]);
 }
 
+/// A brush on a path or on the frame of type, a mask or not, can reach a board beyond its source geometry.
+#[test]
+fn delete_empty_artboards_keeps_a_board_reached_only_by_a_paths_brush() {
+    for (clipping, brushed, hidden, text) in [
+        (false, true, false, false),
+        (true, false, false, false),
+        (true, true, false, false),
+        (true, true, true, false),
+        (true, true, false, true),
+        (true, true, true, true),
+        (false, false, false, true),
+        (false, true, false, true),
+        (false, true, true, true),
+    ] {
+        let mut s = row_of_artboards(1);
+        s.execute("artboard.new", &json!({"x": 200, "y": 0, "width": 200, "height": 150})).unwrap();
+        // The box of type leaves 5 pt round its 1 pt frame for the points of mitered corners, and the
+        // brush reaches 10 pt: 7 pt from the first board only the brush gets there.
+        let member = box_at(&mut s, 209.0, 6.0);
+        let clip = box_at(&mut s, 207.0, 12.0);
+        let clip = if text {
+            let made = s.execute("text.createInPath", &json!({"path": clip.0, "mode": "area", "text": "I", "size": 8})).unwrap();
+            NodeId(made["id"].as_u64().unwrap())
+        } else {
+            clip
+        };
+        if clipping {
+            s.execute("select.set", &json!({"ids": [member.0, clip.0]})).unwrap();
+            s.execute("object.clippingMask.make", &json!({})).unwrap();
+        }
+        s.execute("brush.options", &json!({"name": "3 pt. Round", "params": {"size": 20}})).unwrap();
+        s.edit("t", |d, _| {
+            let node = d.node_mut(clip).unwrap();
+            let mut paint = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            if brushed {
+                paint.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+            }
+            if let NodeKind::Text(t) = &mut node.kind {
+                t.type_path_paint = Some(Box::new(paint));
+            } else {
+                node.appearance = paint.into();
+            }
+            node.visible = !hidden;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            delete_empty_enabled_and_outcome(&mut s),
+            (!brushed, !brushed),
+            "clipping={clipping}, brushed={brushed}, hidden={hidden}, text={text}"
+        );
+        assert_eq!(s.doc().unwrap().doc.artboards.len(), if brushed { 2 } else { 1 });
+    }
+}
+
+/// The hidden pieces of a clipping path count as its hidden paths do, also in a hidden group of them,
+/// and the hidden members of an ordinary group that clips paint nothing.
+#[test]
+fn delete_empty_artboards_keeps_a_board_reached_only_by_the_brush_of_a_hidden_clip_piece() {
+    for (pieces, brushed, nested, text) in [
+        (true, true, false, false),
+        (true, true, true, false),
+        (true, true, false, true),
+        (true, true, true, true),
+        (true, false, false, false),
+        (false, true, false, false),
+    ] {
+        let mut s = row_of_artboards(1);
+        s.execute("artboard.new", &json!({"x": 200, "y": 0, "width": 200, "height": 150})).unwrap();
+        // Plain art keeps the second board in every case.
+        box_at(&mut s, 300.0, 20.0);
+        let member = box_at(&mut s, 206.0, 6.0);
+        let clip = box_at(&mut s, 204.0, 12.0);
+        let clip = if text {
+            let made = s.execute("text.createInPath", &json!({"path": clip.0, "mode": "area", "text": "I", "size": 8})).unwrap();
+            NodeId(made["id"].as_u64().unwrap())
+        } else {
+            clip
+        };
+        s.execute("select.set", &json!({"ids": [member.0, clip.0]})).unwrap();
+        s.execute("object.clippingMask.make", &json!({})).unwrap();
+        s.execute("brush.options", &json!({"name": "3 pt. Round", "params": {"size": 20}})).unwrap();
+        s.edit("t", |d, _| {
+            let mut paint = vectorcraft_doc::Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            if brushed {
+                paint.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+            }
+            let mut piece = d.node(clip).unwrap().clone();
+            piece.id = d.alloc_id();
+            piece.set_clipping_path(false);
+            if let NodeKind::Text(t) = &mut piece.kind {
+                t.type_path_paint = Some(Box::new(paint));
+            } else {
+                piece.appearance = paint.into();
+            }
+            piece.visible = false;
+            if nested {
+                piece = vectorcraft_doc::Node::group(d.alloc_id(), vec![std::sync::Arc::new(piece)]);
+                piece.visible = false;
+            }
+            let mut group = vectorcraft_doc::Node::group(clip, vec![std::sync::Arc::new(piece)]);
+            group.set_clipping_path(true);
+            group.extras_mut().clip_pieces = pieces;
+            *d.node_mut(clip).unwrap() = group;
+            Ok(())
+        })
+        .unwrap();
+        let keeps_both = pieces && brushed;
+        assert_eq!(
+            delete_empty_enabled_and_outcome(&mut s),
+            (!keeps_both, !keeps_both),
+            "pieces={pieces}, brushed={brushed}, nested={nested}, text={text}"
+        );
+        let names: &[&str] = if keeps_both { &["Artboard 1", "Artboard 2"] } else { &["Artboard 2"] };
+        assert_eq!(artboard_names(&s), names);
+    }
+}
+
 /// Is Delete Empty Artboards enabled, and does running it then delete something? The two answers
 /// must agree.
 fn delete_empty_enabled_and_outcome(s: &mut Session) -> (bool, bool) {

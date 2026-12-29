@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use craft_geom::{Affine, Point};
 use vectorcraft_color::BlendMode;
 use vectorcraft_doc::{Appearance, Effect, ImageBlob, Node, NodeId, NodeKind, PatternDef};
 use vectorcraft_effects::EffectWork;
@@ -91,27 +92,120 @@ pub fn checks_needed(appearance: &Appearance) -> usize {
     if needed > MAX_IMAGE_CHECKS { usize::MAX } else { needed }
 }
 
-/// Does VectorCraft draw each Gaussian Blur of `appearance` on `object`, an image, moved, turned and
-/// scaled with the art by the Transforms listed after it, as the file does? It doesn't for a blur
-/// before a Transform that makes copies when the image has a linked opacity mask, one that is turned
-/// off too, as it then blurs the copies together, each by the same radius, or for a blur that the Transforms scale past the
-/// largest radius drawn. The style's reader checks that each Transform scales by one factor in every
-/// direction (`style`'s `scales_evenly`).
+/// What the Transforms listed after an effect do to a direction, such as a shadow's offset.
+struct LaterTransforms {
+    /// Without copies, the map they make together.
+    map: Affine,
+    /// With copies, how many times its length along x and along y a direction can get at most.
+    reach: [f64; 2],
+    /// One of them makes copies.
+    copied: bool,
+    /// One of them turns by another angle than a right one.
+    turned: bool,
+}
+
+impl Default for LaterTransforms {
+    fn default() -> Self {
+        Self { map: Affine::IDENTITY, reach: [1.0; 2], copied: false, turned: false }
+    }
+}
+
+impl LaterTransforms {
+    /// Puts a Transform that scales by `scales` along x and y, turns by `rotate` degrees and makes
+    /// `copies` before the others.
+    fn add(&mut self, scales: [f64; 2], rotate: f64, copies: i32) {
+        self.copied |= copies > 0;
+        self.turned |= rotate.rem_euclid(90.0) != 0.0;
+        self.map = self.map * craft_geom::rotate_deg(-rotate) * Affine::scale_non_uniform(scales[0], scales[1]);
+        let largest = |s: f64| if copies > 0 { s.abs().max(1.0).powi(copies) } else { s.abs() };
+        let [across, down] = scales.map(largest);
+        self.reach = if rotate.rem_euclid(180.0) == 0.0 {
+            [self.reach[0] * across, self.reach[1] * down]
+        } else if copies <= 0 && rotate.rem_euclid(180.0) == 90.0 {
+            // One right turn takes each axis to the other.
+            [self.reach[1] * across, self.reach[0] * down]
+        } else if rotate.rem_euclid(180.0) == 90.0 {
+            // The right turns of copies take each axis to the other in turn.
+            let [x, y] = [(scales[0].abs(), self.reach[0]), (scales[1].abs(), self.reach[1])];
+            [reach_in_turns(x, y, copies), reach_in_turns(y, x, copies)]
+        } else {
+            // Any other turn can point it along either.
+            [self.reach[0].max(self.reach[1]) * across.max(down); 2]
+        };
+    }
+
+    /// How long `offset` gets along x and along y at most.
+    fn longest_offset(&self, offset: Point) -> [f64; 2] {
+        if !self.copied {
+            let placed = self.map * offset;
+            return [placed.x.abs(), placed.y.abs()];
+        }
+        if self.turned {
+            // The offsets of turned copies point in many directions, so one can be along an axis.
+            return [offset.to_vec2().hypot() * self.reach[0].max(self.reach[1]); 2];
+        }
+        [offset.x.abs() * self.reach[0], offset.y.abs() * self.reach[1]]
+    }
+}
+
+/// How many times its length a direction gets at most in the art and its `copies`, each of which is the one
+/// before it scaled and then turned a right turn. `along` is the axis that the direction points along at first
+/// and `across` the other one, each with its scale and how many times longer later Transforms make what points
+/// along it.
+fn reach_in_turns(mut along: (f64, f64), mut across: (f64, f64), copies: i32) -> f64 {
+    let (mut scale, mut longest) = (1.0, along.1);
+    for _ in 0..copies {
+        scale *= along.0;
+        std::mem::swap(&mut along, &mut across);
+        longest = longest.max(scale * along.1);
+    }
+    longest
+}
+
+/// Does VectorCraft draw each Gaussian Blur, shadow, glow and Feather of `appearance` on `object`, an
+/// image, moved, turned and scaled with the art by the Transforms listed after it, as the file does? It
+/// doesn't for a blur before a Transform that makes copies when the image has a linked opacity mask, one
+/// that is turned off too, as it then blurs the copies together, each by the same radius, or for an effect
+/// whose lengths the Transforms scale past the largest ones drawn. The style's reader checks that each
+/// Transform after a Gaussian Blur scales by one factor in every direction (`style`'s `scales_evenly`).
 pub fn blurs_follow(object: &Node, appearance: &Appearance) -> bool {
+    /// The longest blur of a shadow or glow and the largest radius of a Feather drawn.
+    const MAX_BLUR: f64 = 1000.0;
+    const MAX_SHADOW_OFFSET: f64 = 1e4;
     let masked = object.extras().mask.as_ref().is_some_and(|m| m.linked);
-    // How much larger the Transforms after the effect at hand make its largest copy, and whether one
-    // of them makes copies.
-    let (mut grown, mut copied) = (1.0_f64, false);
-    // The file rounds a radius, so one read back can pass the limit by a little.
-    let largest = vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS * (1.0 + 1e-4);
+    // How much larger the Transforms after the effect at hand make its largest copy.
+    let mut grown = 1.0_f64;
+    let mut later = LaterTransforms::default();
     for e in appearance.effects.iter().rev().filter(|e| e.visible) {
         let number = |key: &str, default: f64| e.params[key].as_f64().unwrap_or(default);
-        if e.id == "distort.transform" && e.params["objects"].as_bool() != Some(false) {
-            let scale = (number("scaleH", 100.0) * number("scaleV", 100.0)).abs().sqrt() / 100.0;
-            let copies = number("copies", 0.0).clamp(0.0, 1000.0) as i32;
-            grown *= if copies > 0 { scale.max(1.0).powi(copies) } else { scale };
-            copied |= copies > 0;
-        } else if e.id == "blur.gaussian" && ((masked && copied) || (grown > 1.0 && number("radius", 0.0) * grown > largest)) {
+        // The file rounds a length, so one read back can pass its limit by a little.
+        let fits = |key: &str, largest: f64| grown <= 1.0 || number(key, 0.0).abs() * grown <= largest * (1.0 + 1e-4);
+        let follows = match e.id.as_str() {
+            "distort.transform" if e.params["objects"].as_bool() != Some(false) => {
+                let scale = (number("scaleH", 100.0) * number("scaleV", 100.0)).abs().sqrt() / 100.0;
+                let copies = number("copies", 0.0).clamp(0.0, 1000.0) as i32;
+                grown *= if copies > 0 { scale.max(1.0).powi(copies) } else { scale };
+                let flip = |key: &str| if e.params[key].as_bool() == Some(true) { -0.01 } else { 0.01 };
+                let scales = [number("scaleH", 100.0) * flip("reflectX"), number("scaleV", 100.0) * flip("reflectY")];
+                later.add(scales, number("rotate", 0.0), copies);
+                true
+            }
+            "blur.gaussian" => !(masked && later.copied) && fits("radius", vectorcraft_effects::GAUSSIAN_BLUR_MAX_RADIUS),
+            "stylize.feather" => fits("radius", MAX_BLUR),
+            "stylize.innerGlow" | "stylize.outerGlow" => fits("blur", MAX_BLUR),
+            "stylize.dropShadow" => {
+                let offset = Point::new(number("x", 0.0), number("y", 0.0));
+                let [across, down] = later.longest_offset(offset);
+                let within = |x: f64, y: f64| across <= x.abs() && down <= y.abs();
+                // One past the limit draws as it is when no Transform makes a part of it longer. Right
+                // turns can swap the parts.
+                let as_listed = !later.turned && (within(offset.x, offset.y) || within(offset.y, offset.x));
+                let largest = MAX_SHADOW_OFFSET * (1.0 + 1e-4);
+                fits("blur", MAX_BLUR) && (as_listed || within(largest, largest))
+            }
+            _ => true,
+        };
+        if !follows {
             return false;
         }
     }
@@ -192,21 +286,27 @@ fn clear_effects(n: &mut Node) {
 
 #[cfg(test)]
 mod tests {
-    use craft_geom::Affine;
     use serde_json::{Value, json};
     use vectorcraft_doc::{ImageObject, OpacityMask};
 
     use super::*;
 
     /// A blur follows the Transforms after it, unless they copy an image under a linked opacity mask
-    /// or make the largest copy's radius larger than the largest one drawn. A hidden effect, a
-    /// Transform before the blur and one with Transform Objects off don't keep a blur from following,
-    /// nor does a radius past the largest one that no Transform makes larger.
+    /// or make the largest copy's radius larger than the largest one drawn, as they can the lengths of a
+    /// shadow, a glow or a Feather. A hidden effect, a Transform before the blur and one with Transform
+    /// Objects off don't keep a blur from following, nor does a radius past the largest one that no
+    /// Transform makes larger.
     #[test]
     fn a_blur_follows_the_transforms_after_it() {
         let effect = |id: &str, params: Value| Effect { id: id.into(), params, visible: true };
         let blur = |radius: f64| effect("blur.gaussian", json!({"radius": radius}));
+        let feather = |radius: f64| effect("stylize.feather", json!({"radius": radius}));
+        let shadow = |blur: f64, x: f64, y: f64| effect("stylize.dropShadow", json!({"blur": blur, "x": x, "y": y}));
+        let glow = |id: &str| effect(id, json!({"blur": 501.0}));
         let scaled = |percent: f64, copies: i64| effect("distort.transform", json!({"scaleH": percent, "scaleV": -percent, "copies": copies}));
+        let rotated = |angle: f64, percent: f64| effect("distort.transform", json!({"rotate": angle, "scaleH": percent, "scaleV": percent}));
+        let stretched = |h: f64, v: f64, copies: i64| effect("distort.transform", json!({"scaleH": h, "scaleV": v, "copies": copies}));
+        let turned = |h: f64, v: f64, copies: i64| effect("distort.transform", json!({"rotate": 90.0, "scaleH": h, "scaleV": v, "copies": copies}));
         let off = effect("distort.transform", json!({"scaleH": 300.0, "scaleV": 300.0, "copies": 2, "objects": false}));
         let hidden = Effect { visible: false, ..blur(600.0) };
         let unlinked = |mut mask: OpacityMask| {
@@ -231,6 +331,52 @@ mod tests {
             (vec![blur(1500.0), scaled(100.0, 0)], (true, true, true)),
             (vec![effect("warp.arc", json!({"bend": 40.0})), blur(1500.0)], (true, true, true)),
             (vec![hidden, scaled(200.0, 1)], (true, true, true)),
+            // A mask with copies keeps only a blur from following, and a length over its limit keeps any.
+            (vec![blur(1.0), feather(600.0), scaled(200.0, 0)], (false, false, false)),
+            (vec![blur(1.0), feather(500.0), scaled(200.0, 0)], (true, true, true)),
+            (vec![feather(5.0), scaled(200.0, 1)], (true, true, true)),
+            (vec![feather(1500.0), scaled(100.0, 0)], (true, true, true)),
+            (vec![shadow(501.0, 0.0, 0.0), scaled(200.0, 0)], (false, false, false)),
+            (vec![shadow(0.0, 5001.0, 0.0), scaled(200.0, 0)], (false, false, false)),
+            (vec![shadow(0.0, 0.0, -5001.0), scaled(200.0, 0)], (false, false, false)),
+            (vec![shadow(500.0, 5000.0, -5000.0), scaled(200.0, 0)], (true, true, true)),
+            // An offset of 8485 pt that is turned onto one axis.
+            (vec![shadow(5.0, 6000.0, 6000.0), rotated(45.0, 150.0)], (false, false, false)),
+            (vec![shadow(5.0, 6000.0, 6000.0), rotated(90.0, 150.0)], (true, true, true)),
+            (vec![shadow(5.0, 6000.0, 6000.0), rotated(45.0, 100.0)], (true, true, true)),
+            (vec![shadow(5.0, 8000.0, 8000.0), rotated(45.0, 100.0)], (false, false, false)),
+            // One of 12,728 pt whose parts stay under the limit, turned a little, and one along an axis turned off it.
+            (vec![shadow(5.0, 9000.0, 9000.0), rotated(1.0, 100.0)], (true, true, true)),
+            (vec![shadow(5.0, 8000.0, 0.0), rotated(45.0, 150.0)], (true, true, true)),
+            (vec![shadow(5.0, 8000.0, 8000.0), rotated(30.0, 100.0), rotated(-30.0, 100.0)], (true, true, true)),
+            // A turned copy can have it along an axis.
+            (vec![shadow(5.0, 8000.0, 8000.0), rotated(1.0, 100.0), scaled(100.0, 1)], (false, false, false)),
+            // Each part of an offset has the scale of its own axis: 4 and 0.5 times, with a mean of 1.41.
+            (vec![shadow(0.0, 0.0, 9000.0), stretched(400.0, 50.0, 0)], (true, true, true)),
+            (vec![shadow(0.0, 3000.0, 0.0), stretched(400.0, 50.0, 0)], (false, false, false)),
+            (vec![shadow(0.0, 0.0, 9000.0), stretched(400.0, 50.0, 1)], (true, true, true)),
+            (vec![shadow(0.0, 3000.0, 0.0), stretched(400.0, 50.0, 1)], (false, false, false)),
+            // A mean scale under 1 does not keep one axis from passing the limit.
+            (vec![shadow(0.0, 9000.0, 0.0), stretched(400.0, 5.0, 0)], (false, false, false)),
+            // A right turn before the copies takes each part to the other axis.
+            (vec![shadow(0.0, 9000.0, 0.0), rotated(90.0, 100.0), stretched(200.0, 50.0, 1)], (true, true, true)),
+            (vec![shadow(0.0, 0.0, 9000.0), rotated(90.0, 100.0), stretched(200.0, 50.0, 1)], (false, false, false)),
+            // Right turns of copies scale it along each axis in turn: by 0.5, then 2, then 0.5 again.
+            (vec![shadow(0.0, 8000.0, 0.0), turned(50.0, 200.0, 1)], (true, true, true)),
+            (vec![shadow(0.0, 8000.0, 0.0), turned(50.0, 200.0, 3)], (true, true, true)),
+            (vec![shadow(0.0, 0.0, 8000.0), turned(50.0, 200.0, 1)], (false, false, false)),
+            (vec![shadow(0.0, 0.0, 4000.0), turned(50.0, 200.0, 3)], (true, true, true)),
+            // The second copy is 1.5 times longer, the first one shorter.
+            (vec![shadow(0.0, 8000.0, 0.0), turned(50.0, 300.0, 1)], (true, true, true)),
+            (vec![shadow(0.0, 8000.0, 0.0), turned(50.0, 300.0, 2)], (false, false, false)),
+            // A later Transform makes what the turn points down longer.
+            (vec![shadow(0.0, 8000.0, 0.0), turned(100.0, 100.0, 1), stretched(100.0, 200.0, 0)], (false, false, false)),
+            // One past the limit that nothing makes longer.
+            (vec![shadow(0.0, 12_000.0, 0.0), stretched(100.0, 50.0, 1)], (true, true, true)),
+            // One whose shorter part passes the limit, while its longer part shrinks below it.
+            (vec![shadow(0.0, 12_000.0, 5000.0), stretched(50.0, 220.0, 0)], (false, false, false)),
+            (vec![glow("stylize.innerGlow"), scaled(200.0, 0)], (false, false, false)),
+            (vec![glow("stylize.outerGlow"), scaled(200.0, 0)], (false, false, false)),
         ];
         let image =
             ImageObject { key: "a".into(), width: 1, height: 1, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };

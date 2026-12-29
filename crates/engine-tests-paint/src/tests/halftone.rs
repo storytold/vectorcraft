@@ -79,21 +79,28 @@ fn halftone_keeps_the_dots_around_type_with_an_inline_graphic() {
     assert!(b.x0 < own.x0 - 6.0 && b.x1 > own.x1 + 6.0 && b.y1 > own.y1 + 80.0, "{b:?} around {own:?}");
 }
 
-/// A graphic in moved type keeps the dots around it when no letter has such a gradient.
+/// A graphic in moved type keeps the dots around it when no letter has such a gradient, also when the
+/// graphic is a symbol that places the one with the gradient.
 #[test]
 fn halftone_keeps_the_dots_around_a_moved_inline_graphic() {
-    let mut s = session();
-    red_rect(&mut s);
-    s.execute("paint.setFill", &json!({"gradient": {"kind": "contour", "contour": {"direction": "outward", "distance": 12}}})).unwrap();
-    s.execute("symbol.new", &json!({"name": "Mark"})).unwrap();
-    let id = s.execute("text.create", &json!({"x": 100, "y": 60, "text": "HH", "size": 40})).unwrap()["id"].as_u64().unwrap();
-    s.execute("text.insertInline", &json!({"id": id, "at": 2, "symbol": "Mark"})).unwrap();
-    s.execute("select.set", &json!({"ids": [id]})).unwrap();
-    s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"moveV": 150}})).unwrap();
-    let r = s.execute("object.vectorHalftone", &json!({"frequency": 24})).unwrap();
-    let b = node(&s, NodeId(r["id"].as_u64().unwrap())).geometric_bounds().unwrap();
-    // The moved baseline is at 210, where the letters and the graphic end.
-    assert!(b.y0 > 150.0 && b.y1 > 214.0, "{b:?}");
+    for graphic in ["Mark", "Around"] {
+        let mut s = session();
+        red_rect(&mut s);
+        s.execute("paint.setFill", &json!({"gradient": {"kind": "contour", "contour": {"direction": "outward", "distance": 12}}})).unwrap();
+        s.execute("symbol.new", &json!({"name": "Mark"})).unwrap();
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let kind = NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY };
+        let art = std::sync::Arc::new(Node::new(doc.alloc_id(), kind));
+        doc.symbols.push(vectorcraft_doc::Symbol { name: "Around".into(), art, dynamic: false });
+        let id = s.execute("text.create", &json!({"x": 100, "y": 60, "text": "HH", "size": 40})).unwrap()["id"].as_u64().unwrap();
+        s.execute("text.insertInline", &json!({"id": id, "at": 2, "symbol": graphic})).unwrap();
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"moveV": 150}})).unwrap();
+        let r = s.execute("object.vectorHalftone", &json!({"frequency": 24})).unwrap();
+        let b = node(&s, NodeId(r["id"].as_u64().unwrap())).geometric_bounds().unwrap();
+        // The moved baseline is at 210, where the letters and the graphic end.
+        assert!(b.y0 > 150.0 && b.y1 > 214.0, "{graphic}: {b:?}");
+    }
 }
 
 /// The gradient of scaled type is scaled with it, and its dots reach as far.

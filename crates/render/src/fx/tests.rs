@@ -760,6 +760,69 @@ fn a_rasterize_image_drawn_in_bands_keeps_a_childs_shadow_continuous() {
     }
 }
 
+/// The bands of a Rasterize image each draw the group's blend, which counts once against the limit on
+/// the art that live objects make: a limit that the whole image fits in leaves out nothing.
+#[test]
+fn a_rasterize_image_drawn_in_bands_counts_its_live_art_once() {
+    use super::pixels::BAND_STACK_WORK;
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED, RASTERIZED_FROM_FRAME};
+    use vectorcraft_doc::NodeKind;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    let mut d = Document::new(12.0, 12.0);
+    let keys = [1.0, 10.0].map(|x| {
+        let rect = Rect::new(x, 1.0, x + 1.0, 11.0);
+        Arc::new(Node::path(d.alloc_id(), shapes::rectangle(rect), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+    });
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(6), ..Default::default() });
+    let blend = Arc::new(Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec }));
+    let mut group = Node::group(d.alloc_id(), vec![blend]);
+    let params = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 2400});
+    group.appearance.effects.push(Effect { id: "rasterize".into(), params, visible: true });
+    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+    let render = |made_art, rasterize_bands| {
+        let opts = RenderOptions { rasterize_bands, background: None, artboards: false, made_art, ..Default::default() };
+        let mut r = Renderer::new();
+        r.threads = 0;
+        r.set_stack_budget(10);
+        let image = r.render(&d, 400, 400, Affine::scale(400.0 / 12.0), &opts);
+        (image, r.made_drawn)
+    };
+    let (_, made) = render(None, true);
+    assert!(made > 0);
+    let left_out = crate::made_art_left_out();
+    let (before, budget) = (RASTERIZED.get(), RASTERIZE_BUDGET.replace(55_000.0));
+    let (all, _) = render(None, true);
+    let bands = RASTERIZED.get() - before;
+    let (limited, _) = render(Some(made), true);
+    RASTERIZE_BUDGET.set(budget);
+    assert!(bands > 2, "{bands} bands");
+    assert_eq!(crate::made_art_left_out(), left_out);
+    assert!(limited.pixels == all.pixels);
+
+    // The discarded bands draw the same limited art as the retry. Only the retry is counted.
+    let budget = RASTERIZE_BUDGET.replace(55_000.0);
+    let before = crate::made_art_left_out();
+    let (without_bands, _) = render(Some(made / 2), false);
+    let omitted = crate::made_art_left_out() - before;
+    // Bands that are kept leave out the same art, which counts once for all of them.
+    let before = crate::made_art_left_out();
+    render(Some(made / 2), true);
+    assert_eq!(crate::made_art_left_out() - before, omitted, "bands that are kept");
+    let before = crate::made_art_left_out();
+    let (draws, from_frame) = (RASTERIZED.get(), RASTERIZED_FROM_FRAME.get());
+    let band_work = BAND_STACK_WORK.replace(6);
+    let (rejected, _) = render(Some(made / 2), true);
+    BAND_STACK_WORK.set(band_work);
+    RASTERIZE_BUDGET.set(budget);
+    assert_eq!(RASTERIZED_FROM_FRAME.get() - from_frame, 1);
+    assert!(RASTERIZED.get() - draws > 1, "bands are drawn before the retry");
+    assert!(omitted > 0);
+    assert_eq!(crate::made_art_left_out() - before, omitted);
+    assert!(rejected.pixels == without_bands.pixels);
+}
+
 /// A drop shadow that reaches past its caster into Rasterize bands holding none of the caster
 /// draws there as the whole image draws it.
 #[test]

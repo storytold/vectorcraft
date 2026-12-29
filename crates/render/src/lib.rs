@@ -16,6 +16,7 @@ pub use contour::with_contour_work_limit;
 pub use contour::{contour_fallbacks, contour_reductions};
 mod dither;
 pub mod encode;
+mod free_memory;
 mod freeform;
 mod fx;
 mod group;
@@ -35,7 +36,7 @@ pub use fx::{
 };
 #[doc(hidden)]
 pub use paint::with_decode_room;
-pub use paint::{DecodeFailures, DrawMark, allowance_for as image_allowance, decode_failures, image_decodes, reduced_size};
+pub use paint::{DecodeFailures, DrawMark, allowance_for as image_allowance, decode_failures, drawn_in_tiles, image_decodes, reduced_size};
 mod pattern;
 pub mod placed_document;
 pub mod proof;
@@ -318,6 +319,27 @@ pub struct Renderer {
     /// [`Self::placed_art`] did not keep, evaluations of live objects and effect art that their
     /// caches did not keep, and brush art that the brush cache did not keep.
     made_again: bool,
+    /// How many outlines of such art `strokes` has been given since they were last let go
+    /// ([`Self::forget_made`]).
+    made_strokes: usize,
+    /// Whether the art being drawn was made by a live object or an effect.
+    in_made_art: bool,
+    /// How much of that art the frame has drawn, counted for [`RenderOptions::made_art`].
+    made_drawn: u64,
+    /// [`made_art_left_out`] when the frame started ([`made_art::MadeArt::left_out`]).
+    left_out_before: u64,
+    /// Whether this frame left out made art that could affect cached pixels.
+    made_art_omitted: bool,
+    /// About how many tiles the edges drawn into the current context cross since it was last
+    /// rendered, and the most it holds ([`Self::render_queued`]).
+    queued: u64,
+    queue_limit: u64,
+    /// How the art in the current context can be rendered in parts.
+    held: made_art::Held,
+    /// The pixels that the layers being drawn again keep alive, and the most that those inside
+    /// another one may ([`Self::layer_content`]).
+    apart_pixels: u64,
+    apart_limit: u64,
     /// The node `draw_shape_fx` may cache the live-effect geometry of (the one `draw_arc` is drawing).
     /// In Outline view its path comes from `geom` too ([`Self::outline_path`]), and
     /// [`Self::draw_outline_member`] sets it to each member of a clip group or shape of an Image
@@ -327,8 +349,9 @@ pub struct Renderer {
     /// a member of a clip group in Outline view, kept brush art): [`Self::draw_content`] draws its
     /// evaluation from the live cache.
     live_root: Option<Arc<Node>>,
-    /// Live-effect geometry per node ([`fx::FxGeom`]), keyed by `Arc` identity like `geom`.
-    fx_geom: PtrMap<usize, fx::FxGeom>,
+    /// Live-effect geometry per node ([`fx::FxGeom`]), keyed by `Arc` identity like `geom`, within a
+    /// byte budget.
+    fx_geom: FrameCache<usize, fx::FxGeom>,
     /// Per node whose Rasterize image moves with the Transform effects after it, keyed by `Arc`
     /// identity like `fx_geom` ([`FxStage`]).
     fx_stages: PtrMap<usize, FxStage>,
@@ -499,7 +522,7 @@ pub struct Renderer {
     blends_swept: usize,
     /// Clip paths pushed on the current context (path, rule, transform): starting the context
     /// again from a picture of it pushes them again (see [`Self::group`]).
-    clip_paths: Vec<(BezPath, FillRule, Affine)>,
+    clip_paths: Vec<group::ClipPath>,
     /// The picture [`Self::flatten`] started the current context again from, with 8-bit
     /// compositing: [`Self::finish`] renders the context over it.
     picture: Option<Arc<Pixmap>>,
@@ -620,6 +643,10 @@ pub struct Renderer {
     proof_plates: Option<Arc<proof::PlateLut>>,
     /// Plate-prepared art and its last use, kept for the placed documents the frame shows.
     placed_proof_art: HashMap<String, placed_document::PlacedProof>,
+    /// Composite proof documents keyed by the exact placed-file read.
+    placed_composite_proof: FrameCache<usize, placed_document::CompositeProof>,
+    /// The most recent exact-read composite proof that could not be cached, kept during the frame.
+    frame_placed_composite_proof: Option<placed_document::CompositeProof>,
     /// [`Self::proof_art`] for the symbols and patterns of placed files that effects and live
     /// objects draw with ([`Self::with_placed_resources`]).
     mounted_proof_art: Option<proof::Prepared>,
@@ -686,6 +713,7 @@ mod clock;
 mod frame;
 mod geometry;
 mod kept_paths;
+mod made_art;
 mod node_checks;
 mod options;
 mod renderer;
@@ -696,10 +724,12 @@ mod thin;
 mod threads;
 mod view_items;
 
+pub use bounds::with_path_brush_hits;
 pub use bounds::{
-    drawn_bounds, drawn_bounds_with, drawn_bounds_with_brush_art, drawn_outline, drawn_outlines, effect_bounds, effect_bounds_without_brush_art,
-    effect_source_bounds, export_bounds, export_bounds_each, export_bounds_without_brush_art_each, output_bounds, output_bounds_each, painted_bounds,
-    painted_bounds_with, painted_extent, painted_extent_with, rasterize_bounds, rasterize_bounds_with, rasterize_stage, rasterizes_in,
+    bounds_within_limit, brush_art_meets_with, drawn_bounds, drawn_bounds_with, drawn_bounds_with_brush_art, drawn_bounds_with_brush_art_each,
+    drawn_outline, drawn_outlines, effect_bounds, effect_bounds_without_brush_art, effect_source_bounds, export_bounds, export_bounds_each,
+    export_bounds_without_brush_art_each, output_bounds, output_bounds_each, painted_bounds, painted_bounds_with, painted_extent,
+    painted_extent_with, rasterize_bounds, rasterize_bounds_with, rasterize_stage, rasterizes_in,
 };
 pub use frame::FrameStats;
 use frame::{
@@ -709,6 +739,7 @@ use frame::{
 #[cfg(test)]
 use frame::{OFFSCREEN_PIXELS, Slices};
 pub use geometry::region_pixels;
+pub use made_art::{PICTURE_ART, made_art_left_out};
 pub use node_checks::draws_placed_documents;
 pub use node_checks::draws_plugin_effects;
 #[cfg(test)]

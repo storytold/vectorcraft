@@ -10,13 +10,14 @@ include!("../../tests/support/cmd/fileio/tests_pdfimport.rs");
 #[test]
 fn pages_can_link_a_pdf_up_to_the_largest_file_placed() {
     let small = three_pages();
-    assert!(pages_can_link("pages.pdf", &small));
-    assert!(!pages_can_link("pages.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"));
+    let can_link = |name: &str, bytes: &[u8]| pages_can_link(name, reader::Source::Borrowed(bytes));
+    assert!(can_link("pages.pdf", &small));
+    assert!(!can_link("pages.svg", b"<svg xmlns=\"http://www.w3.org/2000/svg\"/>"));
     let mut big = vec![0u8; crate::cmd::place::document::MAX_FILE + 1];
     big[..small.len()].copy_from_slice(&small);
-    assert!(!pages_can_link("pages.pdf", &big), "over the limit");
+    assert!(!can_link("pages.pdf", &big), "over the limit");
     big.pop();
-    assert!(pages_can_link("pages.pdf", &big), "at the limit");
+    assert!(can_link("pages.pdf", &big), "at the limit");
 }
 
 /// A `.ai` whose PDF part can't be read opens from its editing data, unless the open was
@@ -94,8 +95,47 @@ fn a_canceled_page_of_a_shared_file_is_not_read() {
     let opts = LoadOptions::default();
     let read = cancel::scope(&token, None, || shared_page_document(&bytes, 0, &opts));
     assert!(matches!(read, Err(crate::EngineError::Cancelled)), "{read:?}");
-    assert!(cancel::scope(&token, None, || crate::cmd::place::pdf_preview_document("three.pdf", &bytes, None, 0, &opts)).is_none());
+    let preview = cancel::scope(&token, None, || crate::cmd::place::pdf_preview_document("three.pdf", &bytes, None, 0, &opts));
+    assert!(matches!(preview, Err(crate::EngineError::Cancelled)), "{preview:?}");
     assert_eq!(vectorcraft_pdf::reads_of_since(&bytes, mark), 0);
+}
+
+/// Place's preview of a page that can't be read gives the error `file.place` gives for that page.
+#[test]
+fn a_preview_of_an_unreadable_page_gives_the_error_of_place() {
+    let bytes = pdf(&[PdfPage::new(100.0, 50.0, "1 0 0 rg 5 5 20 20 re f"), PdfPage::new(80.0, 40.0, "0 g (unfinished")], None);
+    let preview = |page| crate::cmd::place::pdf_preview_document("two.pdf", &bytes, None, page, &LoadOptions::default());
+    assert_eq!(preview(0).unwrap().artboards[0].rect.width(), 100.0);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let place = json!({"name": "two.pdf", "dataBase64": vectorcraft_format::base64_encode(&bytes), "page": 2, "link": false});
+    let refused = s.execute("file.place", &place).unwrap_err().to_string();
+    assert_eq!(preview(1).unwrap_err().to_string(), refused);
+    assert!(preview(usize::MAX).unwrap_err().to_string().contains("page must be a whole number from 1"));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn pdf_page_bytes_rejects_non_pdf_and_overflow_before_reading() {
+    use crate::cmd::place::{pdf_page_bytes, pdf_preview_document};
+
+    let dir = vectorcraft_testkit::TempDir::new("pdf-page-bytes-validation");
+    let opts = LoadOptions::default();
+    let bytes = three_pages();
+    let overflow = pdf_preview_document("three.pdf", bytes.as_slice(), None, usize::MAX, &opts).unwrap_err().to_string();
+    for (name, bytes, page, expected) in [
+        ("drawing.ai", b"%!PS-Adobe-3.0\n".as_slice(), 0, "`drawing.ai` is not a PDF"),
+        ("three.pdf", bytes.as_slice(), usize::MAX, overflow.as_str()),
+    ] {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let file = OpenFile::open(&path).unwrap();
+        // A read from this source would report that the file changed.
+        std::fs::write(&path, b"changed").unwrap();
+        let error = pdf_page_bytes(name, &file, page, &opts).unwrap_err().to_string();
+        assert!(error.contains(expected), "{error}");
+        assert!(!file.is_held_whole());
+    }
 }
 
 /// A PDF page and a VectorCraft document placed linked from a file read already have the buffer the

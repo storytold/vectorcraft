@@ -8,8 +8,14 @@ use std::collections::HashMap;
 use craft_geom::Point;
 use kurbo::ParamCurve;
 use vectorcraft_color::Paint;
+use vectorcraft_doc::cancel::{CancelToken, scope};
+use vectorcraft_doc::source::SourceError;
+#[cfg(not(target_family = "wasm"))]
+use vectorcraft_doc::source::with_free;
 use vectorcraft_doc::{Document, Node, NodeKind, Unit};
 
+#[cfg(not(target_family = "wasm"))]
+use super::xref::TOO_MANY_REPEATS;
 use super::*;
 
 /// A DXF file: `header` variables, `tables`, `blocks` and `entities`, each `(code, value)` pairs.
@@ -75,7 +81,7 @@ impl Disk {
         };
         match self.files.get(path.as_str()) {
             Some(b) if b.len() as u64 > max => XrefFile::TooLarge { path: format!("/x/{path}") },
-            Some(b) => XrefFile::Read { path: format!("/x/{path}"), bytes: b.clone() },
+            Some(b) => XrefFile::in_memory(format!("/x/{path}"), b.clone()),
             None => XrefFile::NotFound,
         }
     }
@@ -148,13 +154,42 @@ fn an_external_reference_draws_the_drawing_it_names_with_its_own_layers() {
     assert_eq!(stroke(symbol(doc, "Plan")), [0, 255, 0, 255]);
 }
 
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_later_alias_draws_the_rewritten_file() {
+    use std::sync::Arc;
+    use vectorcraft_doc::source::OpenFile;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plan.dxf");
+    std::fs::write(&path, plan()).unwrap();
+    let mut longer = WALL.to_vec();
+    longer[4].1 = "100";
+    let revised = drawing(&[], &layer("Walls", "3"), &[], &longer);
+    let read = |stored: &str, _: Option<&str>, _: u64| {
+        if stored == "./plan.dxf" {
+            std::fs::write(&path, &revised).unwrap();
+        }
+        let file = OpenFile::open(&path).unwrap();
+        XrefFile::Read { path: stored.into(), file: XrefData::Disk(Arc::new(file)) }
+    };
+    let identity = |path: &str| path.trim_start_matches("./").to_owned();
+    let xrefs = Xrefs { read: &read, identity: &identity, ..Xrefs::none() };
+    let blocks = [xref_block("A", "plan.dxf", "4"), xref_block("B", "./plan.dxf", "4")].concat();
+    let host = drawing(&[], &[], &blocks, &[insert("A", "0", "0"), insert("B", "0", "20")].concat());
+    let r = import_with(&host, &points(), &xrefs).unwrap();
+    let (a, b) = ends(symbol(&r.document, "A"));
+    let (c, d) = ends(symbol(&r.document, "B"));
+    assert!(c.distance(d) > a.distance(b));
+}
+
 #[test]
 fn fitting_after_a_scale_refusal_reads_the_reference_once() {
     let disk = Disk::new(&[("plan.dxf", plan())]);
     let read = |stored: &str, from: Option<&str>, max: u64| disk.read(stored, from, max);
     let xrefs = Xrefs { path: Some("/x/host.dxf"), read: &read, ..Xrefs::none() };
     let o = ImportOptions { scale: Some(1e-6), ..points() };
-    let (imported, refused) = import_or_fitted(&host("4"), &o, &xrefs).unwrap();
+    let (imported, refused) = import_or_fitted(Source::Borrowed(&host("4")), &o, &xrefs).unwrap();
 
     assert!(refused.is_some());
     assert_eq!(names(&imported.document), ["Plan"]);
@@ -563,6 +598,7 @@ fn cyclic_reads_use_the_drawing_and_byte_allowances() {
     let none = Xrefs::none();
     let r = import_with(&host, &points(), &Xrefs { path: Some("/x/host.dxf"), read: &read, ..none }).unwrap();
     assert_eq!(disk.asked.borrow().len(), MAX_XREF_FILES, "{:?}", disk.asked.borrow());
+    assert_eq!(r.checked_xrefs.len(), MAX_XREF_FILES, "the rest are not looked for");
     assert!(allowances.borrow().len() > 1);
     assert!(allowances.borrow().windows(2).all(|pair| pair[1] < pair[0]), "cyclic reads consume bytes");
     assert!(r.warnings.iter().any(|w| w.contains("past 64 drawings")), "{:?}", r.warnings);
@@ -680,21 +716,153 @@ fn references_past_the_lookup_limit_are_not_looked_for() {
     assert_eq!(disk.asked.borrow().len(), MAX_XREF_LOOKUPS + 1);
     // Those past the limit are listed too, so that a path can be given for them.
     assert_eq!(r.missing_xrefs.len(), gone.len());
+    assert_eq!(r.checked_xrefs.split_last(), Some((&"Zed".to_string(), &gone[..MAX_XREF_LOOKUPS])), "only the others were looked for");
     assert!(names(&r.document).contains(&"Zed"), "{:?}", names(&r.document));
     assert!(r.warnings.iter().any(|w| w.contains("past the first 256 looked for")), "{:?}", r.warnings);
 }
 
+/// Where the free memory is known, a drawing has no limit on the references it names, found or not.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_drawing_may_name_any_number_of_references_while_there_is_memory() {
+    let named: Vec<String> = (0..MAX_XREF_LOOKUPS + 10).map(|i| format!("Ref{i:03}")).collect();
+    let blocks: Vec<_> = named.iter().flat_map(|name| xref_block(name, name, "4")).collect();
+    let bytes = plan();
+    // Every other one is there.
+    let read = |stored: &str, _: Option<&str>, _: u64| {
+        if stored.ends_with(['0', '2', '4', '6', '8']) { XrefFile::in_memory(stored, bytes.clone()) } else { XrefFile::NotFound }
+    };
+    let xrefs = Xrefs { read: &read, ..Xrefs::none() };
+    let host = drawing(&[], &[], &blocks, &[]);
+    let r = with_free(Some(u64::MAX), None, || import_with(&host, &points(), &xrefs)).unwrap();
+    assert_eq!((r.read_xrefs.len(), r.missing_xrefs.len()), (named.len() / 2, named.len() / 2));
+    let not_found = r.warnings.iter().filter(|w| w.contains("wasn't found")).count();
+    assert_eq!(not_found, named.len() / 2, "{:?}", r.warnings);
+    assert!(r.warnings.iter().all(|w| !w.contains("past")), "{:?}", r.warnings);
+}
+
+/// A few small drawings that name each other many times are not read without end.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn references_that_multiply_stop_in_proportion_to_the_drawings_read() {
+    // Each of eight drawings names the next one five times: 5^8 references in all.
+    let names = ["A", "B", "C", "D", "E"];
+    let asked = std::cell::Cell::new(0usize);
+    let read = |stored: &str, _: Option<&str>, _: u64| {
+        asked.set(asked.get() + 1);
+        let next = (stored.parse::<u32>().unwrap() + 1).to_string();
+        let blocks: Vec<_> = names.iter().flat_map(|name| xref_block(name, &next, "4")).collect();
+        XrefFile::in_memory(stored, drawing(&[], &[], &blocks, WALL))
+    };
+    let xrefs = Xrefs { read: &read, ..Xrefs::none() };
+    let blocks: Vec<_> = names.iter().flat_map(|name| xref_block(name, "1", "4")).collect();
+    let host = drawing(&[], &[], &blocks, &[]);
+    let r = with_free(Some(u64::MAX), None, || import_with(&host, &points(), &xrefs)).unwrap();
+    // The drawings are the host and eight others. Those five that each first names come on top.
+    let most = MAX_XREF_FILES * 9 + names.len() * 8;
+    assert!((names.len() * 8..=most).contains(&asked.get()), "{}", asked.get());
+    assert!(r.warnings.iter().any(|w| w == TOO_MANY_REPEATS), "{:?}", r.warnings);
+}
+
+/// The references without a path of a drawing that is referenced many times are listed only up to the limit.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn references_without_a_path_are_not_listed_again_without_end() {
+    let nameless: Vec<String> = (0..20).map(|i| format!("None{i}")).collect();
+    let inner: Vec<_> = nameless.iter().flat_map(|name| xref_block(name, "", "4")).collect();
+    let bytes = drawing(&[], &[], &inner, WALL);
+    let read = |stored: &str, _: Option<&str>, _: u64| XrefFile::in_memory(stored, bytes.clone());
+    let xrefs = Xrefs { read: &read, ..Xrefs::none() };
+    let aliases: Vec<String> = (0..100).map(|i| format!("Ref{i}")).collect();
+    let blocks: Vec<_> = aliases.iter().flat_map(|name| xref_block(name, "plan.dxf", "4")).collect();
+    let host = drawing(&[], &[], &blocks, &[]);
+    let r = with_free(Some(u64::MAX), None, || import_with(&host, &points(), &xrefs)).unwrap();
+    // Two drawings were read: the host and the one that all the names stand for.
+    assert_eq!(r.missing_xrefs.len(), nameless.len() + MAX_XREF_LOOKUPS * 2);
+    assert!(r.warnings.iter().any(|w| w == TOO_MANY_REPEATS), "{:?}", r.warnings);
+}
+
 #[test]
 fn a_reference_too_large_or_unreadable_is_listed_to_be_located() {
-    let blocks: Vec<_> = [xref_block("Big", "big.dxf", "4"), xref_block("Junk", "junk.dxf", "4")].concat();
+    let blocks = [xref_block("Big", "big.dxf", "4"), xref_block("Changed", "changed.dxf", "4"), xref_block("Junk", "junk.dxf", "4")].concat();
+    let changed = SourceError::Changed.to_string();
     let read = |stored: &str, _: Option<&str>, _: u64| match stored {
         "big.dxf" => XrefFile::TooLarge { path: "/x/big.dxf".into() },
-        _ => XrefFile::Read { path: format!("/x/{stored}"), bytes: b"not a drawing".to_vec() },
+        "changed.dxf" => XrefFile::Unreadable { path: "/x/changed.dxf".into(), why: changed.clone() },
+        _ => XrefFile::in_memory(format!("/x/{stored}"), b"not a drawing".to_vec()),
     };
     let none = Xrefs::none();
     let r = import_with(&drawing(&[], &[], &blocks, &[]), &points(), &Xrefs { path: Some("/x/host.dxf"), read: &read, ..none }).unwrap();
     let listed: Vec<(&str, &str)> = r.missing_xrefs.iter().map(|x| (x.name.as_str(), x.path.as_str())).collect();
-    assert_eq!(listed, [("Big", "big.dxf"), ("Junk", "junk.dxf")]);
+    assert_eq!(listed, [("Big", "big.dxf"), ("Changed", "changed.dxf"), ("Junk", "junk.dxf")]);
+    assert!(r.warnings.iter().any(|w| w.contains("`Changed`") && w.contains(&changed)), "{:?}", r.warnings);
+}
+
+#[test]
+fn canceling_a_reference_lookup_skips_the_next_reference() {
+    let blocks = [xref_block("A", "a.dxf", "4"), xref_block("B", "b.dxf", "4")].concat();
+    let token = CancelToken::new();
+    let asked = RefCell::new(vec![]);
+    let read = |stored: &str, _: Option<&str>, _: u64| {
+        asked.borrow_mut().push(stored.to_owned());
+        token.cancel();
+        XrefFile::NotFound
+    };
+    let xrefs = Xrefs { read: &read, ..Xrefs::none() };
+    let result = scope(&token, None, || import_with(&drawing(&[], &[], &blocks, WALL), &points(), &xrefs));
+    assert_eq!(result.err().as_deref(), Some(parts::CANCELED));
+    assert_eq!(asked.into_inner(), ["a.dxf"]);
+}
+
+/// The text of a reference past what one chunk may have needs free memory. Without it the drawing opens, with
+/// that text left out.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn art_from_a_reference_read_in_batches_needs_free_memory() {
+    let long = "x".repeat(50 << 10);
+    let note = |y| [(0, "TEXT"), (8, "0"), (10, "0"), (20, y), (40, "5"), (1, long.as_str())];
+    let bytes = drawing(&[], &[], &[], &["0", "100"].map(note).concat());
+    let read = |stored: &str, _: Option<&str>, _: u64| XrefFile::in_memory(stored, bytes.clone());
+    let xrefs = Xrefs { read: &read, ..Xrefs::none() };
+    let host = host("4");
+    let room = Room { chunk_bytes: 50 << 10, ..super::tests_parts::NO_ROOM };
+    let options = ImportOptions::default();
+    let import = |free| with_free(Some(free), None, || import_impl(Source::Borrowed(&host), &options, &xrefs, false, room));
+    let texts = |free| {
+        let read = import(free).unwrap().0;
+        let mut texts = 0;
+        symbol(&read.document, "Plan").walk(&mut |n: &Node| texts += usize::from(matches!(n.kind, NodeKind::Text(_))));
+        (texts, read.warnings.iter().any(|w| w.contains("64 MB of text")))
+    };
+    assert_eq!(texts(parts::CHUNK_MEMORY + vectorcraft_doc::source::SPARE_MEMORY), (2, false));
+    assert_eq!(texts(0), (1, true));
+}
+
+#[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+#[test]
+fn a_nested_dwg_reference_read_in_batches_matches_the_whole_read() {
+    crate::dwg::allow_in_process();
+    let host = host("4");
+    let plan = drawing(&[], &[], &xref_block("Detail", "detail.dwg", "4"), &insert("Detail", "0", "0"));
+    let detail = drawing(&[(9, "$ACADVER"), (1, "AC1018")], &layer("Walls", "3"), &[], &WALL.repeat(3));
+    let detail = craft_dwg::dxf_to_dwg_as(&detail, "AC1018").unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("detail.dwg");
+    std::fs::write(&path, detail).unwrap();
+    let read = |stored: &str, _: Option<&str>, _: u64| match stored {
+        "plan.dxf" => XrefFile::in_memory(stored, plan.clone()),
+        "detail.dwg" => XrefFile::Read {
+            path: path.to_string_lossy().into_owned(),
+            file: XrefData::Disk(std::sync::Arc::new(vectorcraft_doc::source::OpenFile::open(&path).unwrap())),
+        },
+        _ => XrefFile::NotFound,
+    };
+    let xrefs = Xrefs { read: &read, ..Xrefs::none() };
+    let import = |room| import_impl(Source::Borrowed(&host), &points(), &xrefs, false, room).unwrap().0;
+    let whole = import(Room::default());
+    let batched = import(super::tests_parts::NO_ROOM);
+    assert!(names(&whole.document).contains(&"Plan|Detail"));
+    assert_eq!(serde_json::to_value(&batched.document).unwrap(), serde_json::to_value(&whole.document).unwrap());
 }
 
 #[test]

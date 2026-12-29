@@ -1,0 +1,1 @@
+DXF and DWG export name image files from the encoded output. An SVG can link the original image in the same folder while DXF or DWG links the converted image. Identical encoded files can still share a name. Scores unchanged.

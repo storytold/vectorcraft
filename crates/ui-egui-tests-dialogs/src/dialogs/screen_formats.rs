@@ -95,6 +95,87 @@ mod tests {
         }
     }
 
+    /// PLT is chosen from a row's format list, the gear opens on the options of a plot, and the file that
+    /// is written has them.
+    #[test]
+    fn a_plot_is_chosen_from_the_format_list_with_its_own_settings() {
+        let mut panel = export_panel();
+        panel.app().run("shape.rectangle", json!({"x": 20, "y": 20, "width": 60, "height": 40})).unwrap();
+        set(&panel, "formats", json!([{"format": "dxf", "scale": "1x", "suffix": ""}]));
+        panel.frame();
+        panel.click_role("Format", Role::COMBO_BOX);
+        // The list shows its first rows, and End scrolls it to the last ones.
+        panel.key(egui::Key::End, egui::Modifiers::NONE);
+        panel.click_role("PLT", Role::LIST_BOX_OPTION);
+        assert_eq!(fields(&panel)["formats"], json!([{"format": "hpgl", "scale": "1x", "suffix": ""}]));
+        assert_eq!(panel.value_role("Format", Role::COMBO_BOX).as_deref(), Some("PLT"));
+
+        panel.click_role("Format Settings", Role::BUTTON);
+        panel.frame();
+        assert_eq!(fields(&panel)["__settings"], "hpgl");
+        assert_eq!(panel.value_role("Origin", Role::COMBO_BOX).as_deref(), Some("Bottom Left"));
+        panel.click_role("Draw Inner Paths First", Role::CHECK_BOX);
+        panel.frame();
+        let settings = fields(&panel)["settings"].clone();
+        assert_eq!((&settings["hpgl"]["insideFirst"], &settings["hpgl"]["sortPaths"]), (&json!(true), &json!(false)));
+
+        let params = json!({"formats": fields(&panel)["formats"], "settings": settings});
+        let r = panel.app().run("document.exportForScreens", params).unwrap();
+        assert_eq!((&r["files"][0]["name"], &r["warnings"]), (&json!("Artboard-1.plt"), &json!([])));
+    }
+
+    #[test]
+    fn editing_plot_settings_keeps_the_pen_table() {
+        let mut panel = export_panel();
+        let pens = json!(["#0000ff", "#ff0000"]);
+        set(&panel, "settings", json!({"hpgl": {"pens": pens}}));
+        show_settings(&mut panel, "hpgl", &[]);
+        panel.click_role("Draw Inner Paths First", Role::CHECK_BOX);
+        panel.frame();
+        let settings = fields(&panel)["settings"]["hpgl"].clone();
+        assert_eq!(settings["insideFirst"], true);
+        assert_eq!(settings["pens"], pens);
+    }
+
+    /// The preset of a drawing sets its options, and an option changed shows Custom, as DXF Options do.
+    #[test]
+    fn the_preset_of_a_drawing_sets_its_format_settings() {
+        let mut panel = export_panel();
+        show_settings(&mut panel, "dxf", &[]);
+        let start = fields(&panel)["settings"]["dxf"].clone();
+        assert_eq!((&start["dxfPreset"], &start["version"], &start["includeImages"]), (&json!("custom"), &json!("2018"), &json!(true)));
+        let mut settings = fields(&panel)["settings"].clone();
+        settings["dxf"]["unit"] = json!("Inches");
+        settings["dxf"]["selectedOnly"] = json!(true);
+        set(&panel, "settings", settings);
+        panel.frame();
+        panel.click_role("Preset", Role::COMBO_BOX);
+        panel.click_role("CNC / CAM", Role::LIST_BOX_OPTION);
+        panel.frame();
+        let cnc = fields(&panel)["settings"]["dxf"].clone();
+        assert_eq!((&cnc["dxfPreset"], &cnc["version"], &cnc["includeImages"]), (&json!("cnc"), &json!("2000"), &json!(false)));
+        assert_eq!(cnc["unit"], "Millimeters");
+        assert_eq!(cnc["selectedOnly"], true);
+        assert_eq!(cnc.as_object().unwrap().len(), start.as_object().unwrap().len() + 1);
+        panel.click_role("Include Placed Images", Role::CHECK_BOX);
+        panel.frame();
+        let changed = fields(&panel)["settings"]["dxf"].clone();
+        assert_eq!((&changed["dxfPreset"], &changed["version"], &changed["includeImages"]), (&json!("custom"), &json!("2000"), &json!(true)));
+    }
+
+    /// Settings a script saved with a preset alone open on the options of that preset, and a saved scale is the drawing's.
+    #[test]
+    fn saved_settings_of_a_drawing_open_on_their_preset_and_scale() {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let settings = json!({"dxf": {"dxfPreset": "cnc", "scale": 5, "suffix": "-x"}});
+        app.run("document.exportForScreens", json!({"formats": [{"format": "dxf"}], "settings": settings})).unwrap();
+        app.run("file.exportForScreens", json!({})).unwrap();
+        let dxf = super::super::tests_export::fields(&app)["settings"]["dxf"].as_object().unwrap().clone();
+        assert!(!dxf.contains_key("suffix"), "a row's own key is not a setting");
+        assert_eq!((&dxf["version"], &dxf["includeHatches"], dxf["scale"].as_f64()), (&json!("2000"), &json!(false), Some(5.0)));
+    }
+
     /// Either word for no color shows as the row's own word for it, without a swatch.
     #[test]
     fn transparent_format_settings_have_no_color_swatches() {

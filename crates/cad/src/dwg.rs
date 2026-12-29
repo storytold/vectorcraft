@@ -9,14 +9,13 @@
 //! there.
 
 use std::hash::{BuildHasher, Hasher, RandomState};
-use std::io::Read;
 use std::ops::ControlFlow;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::time::Duration;
 
 use craft_dwg::{LimitOptions, StreamError, StreamLimits, StreamProgress};
 use vectorcraft_doc::cancel;
-use vectorcraft_doc::source::Source;
+use vectorcraft_doc::source::{Chunks, Source, need_memory};
 
 use crate::rendition::{Reader, Rendition};
 
@@ -97,13 +96,20 @@ pub fn use_own_worker_for(limit: std::time::Duration) {
 const MAX_KEPT: u64 = 128 << 20;
 
 /// How much of a drawing is read at a time for its key ([`key_of`]).
-const KEY_STEP: u64 = 1 << 20;
+const KEY_STEP: usize = 1 << 20;
+
+/// The largest DWG that one request to the converter holds (8 GiB).
+const MAX_DWG_BYTES: u64 = 8 << 30;
+/// The error of a drawing past [`MAX_DWG_BYTES`].
+pub(crate) const TOO_LARGE: &str = "the DWG drawing is larger than 8 GiB";
 
 /// How much of [`crate::import::STEPS`] the conversion of a DWG drawing takes.
 pub(crate) const CONVERTED: u64 = 400;
 
 /// The error of a drawing that needs more memory than there is.
 pub(crate) const NO_MEMORY: &str = "there is not enough memory to open the drawing";
+/// The error of a drawing whose DXF does not fit on the disk of the temporary files.
+pub(crate) const NO_DISK: &str = "there is not enough free disk space to open the drawing: free some on the disk that holds the temporary files";
 
 /// Is `bytes` a DWG drawing (an `AC10nn` or `AD10nn` version code first)?
 pub fn is_dwg(bytes: &[u8]) -> bool {
@@ -189,17 +195,23 @@ type Key = (u64, u64);
 /// are, so a file on disk has the key it has in memory. `None` when they can't be read.
 fn key_of(hasher: &RandomState, source: Source<'_>) -> Option<Key> {
     let mut hash = hasher.build_hasher();
-    let mut from = Reader::new(source);
-    let mut step = Vec::new();
-    loop {
-        cancel::check().ok()?;
-        step.clear();
-        from.by_ref().take(KEY_STEP).read_to_end(&mut step).ok()?;
-        hash.write(&step);
-        if (step.len() as u64) < KEY_STEP {
-            return Some((hash.finish(), source.len()));
+    // The conversion reports its own progress.
+    cancel::quiet(|| {
+        for chunk in source.chunks(KEY_STEP) {
+            hash.write(&chunk.ok()?);
         }
-    }
+        Some((hash.finish(), source.len()))
+    })
+}
+
+/// craft-dwg's limits hold for one chunk of a drawing (512 MiB of DWG, 8 GiB of DXF): a drawing of `len`
+/// bytes gets them for each of its chunks.
+fn opening_limits(len: u64) -> StreamLimits {
+    let mut limits = StreamLimits::default();
+    let chunks = Chunks::of(len, limits.max_dwg_bytes);
+    limits.max_dwg_bytes = chunks.most(limits.max_dwg_bytes);
+    limits.max_dxf_bytes = chunks.most(limits.max_dxf_bytes);
+    limits
 }
 
 /// The outcome of the last drawing converted, by a hash of its bytes and its length, and the
@@ -246,12 +258,9 @@ impl Kept {
 /// passing cause (memory, its deadline, a failed start), so a later read converts the drawing again.
 const FAILURE_KEPT: Duration = Duration::from_secs(10);
 
-/// The key of the drawing in `source` for `kept`. `None` when its bytes can't be read, or are more than
-/// the conversion takes: the conversion then says why, and its outcome is not kept.
+/// The key of the drawing in `source` for `kept`. `None` when its bytes can't be read: the conversion then
+/// says why, and its outcome is not kept.
 fn key_in(kept: &Mutex<Kept>, source: Source<'_>) -> Option<Key> {
-    if source.len() > StreamLimits::default().max_dwg_bytes {
-        return None;
-    }
     let hasher = kept.lock().unwrap_or_else(PoisonError::into_inner).hasher.clone();
     key_of(&hasher, source)
 }
@@ -278,10 +287,12 @@ fn through(
     outcome
 }
 
-/// [`through`], and the conversion stays where `kept` finds it while the [`Held`] lasts.
+/// [`through`], and the conversion stays where `kept` finds it while the [`Held`] lasts. An error when the
+/// file changed after its key was made.
 fn hold_in(kept: &Mutex<Kept>, source: Source<'_>, convert: impl FnOnce(Source<'_>) -> Result<Converted, String>) -> Result<Held, String> {
     let key = key_in(kept, source);
     let converted = through(kept, (source, key), &now, convert)?;
+    cancel::quiet(|| source.finish()).map_err(|e| e.to_string())?;
     if let Some(key) = key {
         kept.lock().unwrap_or_else(PoisonError::into_inner).hold(key, &converted);
     }
@@ -290,8 +301,32 @@ fn hold_in(kept: &Mutex<Kept>, source: Source<'_>, convert: impl FnOnce(Source<'
 
 static KEPT: LazyLock<Mutex<Kept>> = LazyLock::new(Mutex::default);
 
-/// The DWG drawing in `source` as DXF, within craft-dwg's default limits (512 MiB of DWG, 8 GiB of DXF).
+/// Refuses a drawing whose size alone says that it can't be converted, without reading its bytes.
+pub fn check_input_size(source: Source<'_>) -> Result<(), String> {
+    let len = source.len();
+    if len > MAX_DWG_BYTES {
+        return Err(TOO_LARGE.into());
+    }
+    if needs_more_memory(len) {
+        // Allow a key lookup for a cached conversion of the same length.
+        let kept = KEPT.lock().unwrap_or_else(PoisonError::into_inner);
+        let last = kept.last.as_ref().is_some_and(|((_, bytes), outcome, _)| *bytes == len && outcome.is_ok());
+        let held = kept.held.iter().any(|((_, bytes), conversion)| *bytes == len && conversion.strong_count() > 0);
+        if !last && !held {
+            return Err(NO_MEMORY.into());
+        }
+    }
+    Ok(())
+}
+
+/// Whether a drawing of `len` bytes, more than one chunk, doesn't fit in the free memory.
+fn needs_more_memory(len: u64) -> bool {
+    len > StreamLimits::default().max_dwg_bytes && need_memory(len).is_err()
+}
+
+/// The DWG drawing in `source` as DXF, within [`opening_limits`].
 pub(crate) fn to_dxf(source: Source<'_>) -> Outcome {
+    check_input_size(source)?;
     through(&KEPT, (source, key_in(&KEPT, source)), &now, convert)
 }
 
@@ -318,7 +353,13 @@ impl Held {
 /// Convert `bytes` (a DWG drawing), or take the conversion already kept, and keep it while the
 /// returned [`Held`] exists → the conversion's error when it fails.
 pub fn hold(bytes: &[u8]) -> Result<Held, String> {
-    hold_in(&KEPT, Source::Borrowed(bytes), convert)
+    hold_from(Source::Borrowed(bytes))
+}
+
+/// [`hold`] of the drawing in `source`, which can be on disk.
+pub fn hold_from(source: Source<'_>) -> Result<Held, String> {
+    check_input_size(source)?;
+    hold_in(&KEPT, source, convert)
 }
 
 /// The limits for writing a DWG: from 1 GiB of DXF to 8 GiB where the free memory holds it, with the
@@ -332,13 +373,17 @@ fn saving_limits() -> LimitOptions {
 }
 
 fn convert(source: Source<'_>) -> Result<Converted, String> {
-    convert_within(source, StreamLimits::default())
+    convert_within(source, opening_limits(source.len()))
 }
 
 /// The conversion of the DWG drawing in `source` within `limits`.
 fn convert_within(source: Source<'_>, limits: StreamLimits) -> Result<Converted, String> {
     if let Some(why) = unreadable(source.head()) {
         return Err(why);
+    }
+    // The conversion holds the whole DWG while it reads it.
+    if needs_more_memory(source.len()) {
+        return Err(NO_MEMORY.into());
     }
     let mut dxf = Rendition::new();
     let mut steps = crate::import::Steps::new(source.len(), 0, CONVERTED);
@@ -356,6 +401,7 @@ fn convert_within(source: Source<'_>, limits: StreamLimits) -> Result<Converted,
 fn refusal(e: &StreamError) -> String {
     match e {
         StreamError::Io(e) if e.kind() == std::io::ErrorKind::OutOfMemory => NO_MEMORY.into(),
+        StreamError::Io(e) if matches!(e.kind(), std::io::ErrorKind::StorageFull | std::io::ErrorKind::QuotaExceeded) => NO_DISK.into(),
         e => worded(&e.to_string()),
     }
 }
@@ -419,6 +465,8 @@ fn worded(message: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Read;
+
     use super::*;
 
     fn counting<'a>(calls: &'a std::cell::Cell<usize>, dxf: &'a [u8]) -> impl FnOnce(Source<'_>) -> Result<Converted, String> + 'a {
@@ -465,7 +513,7 @@ mod tests {
         let path = dir.path().join("plan.dwg");
         // Longer than one step, so both are hashed in two.
         let mut bytes = b"AC1015 one".to_vec();
-        bytes.resize(KEY_STEP as usize + 7, b' ');
+        bytes.resize(KEY_STEP + 7, b' ');
         std::fs::write(&path, &bytes).unwrap();
         let file = vectorcraft_doc::source::OpenFile::open(&path).unwrap();
         let kept = Mutex::new(Kept::default());
@@ -492,6 +540,27 @@ mod tests {
         assert_eq!(dxf_of(&through(&kept, &bytes, counting(&calls, b"0\nEOF\n")).unwrap()), b"0\nEOF\n");
     }
 
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_conversion_of_a_changed_file_is_not_held() {
+        use vectorcraft_doc::source::{OpenFile, SourceError};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plan.dwg");
+        std::fs::write(&path, b"AC1015 one").unwrap();
+        let file = OpenFile::open(&path).unwrap();
+        let kept = Mutex::new(Kept::default());
+        let calls = std::cell::Cell::new(0);
+        let result = super::hold_in(&kept, Source::File(&file), |source| {
+            std::fs::write(&path, b"AC1015 other").unwrap();
+            counting(&calls, b"other")(source)
+        });
+        assert_eq!(result.unwrap_err(), SourceError::Changed.to_string());
+        let kept = kept.into_inner().unwrap();
+        assert!(kept.last.is_none());
+        assert!(kept.held.is_empty());
+    }
+
     #[test]
     fn a_canceled_conversion_is_not_kept_as_a_failure() {
         let kept = Mutex::new(Kept::default());
@@ -512,7 +581,79 @@ mod tests {
     fn a_drawing_that_does_not_fit_in_memory_says_so() {
         let full = StreamError::Io(std::io::ErrorKind::OutOfMemory.into());
         assert_eq!(refusal(&full), NO_MEMORY);
+        assert_eq!(refusal(&StreamError::Io(std::io::ErrorKind::StorageFull.into())), NO_DISK);
         assert!(refusal(&StreamError::Io(std::io::Error::other("no space"))).ends_with("no space"));
+    }
+
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn the_limits_hold_for_each_chunk_of_a_drawing() {
+        let one = StreamLimits::default();
+        assert_eq!([0, 1, one.max_dwg_bytes].map(opening_limits), [one; 3]);
+        // 3 GiB of DWG and a byte: seven chunks.
+        let limits = opening_limits((3 << 30) + 1);
+        assert_eq!((limits.max_dwg_bytes, limits.max_dxf_bytes), (7 * one.max_dwg_bytes, 7 * one.max_dxf_bytes));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_large_drawing_is_refused_before_reading_its_bytes_for_the_key() {
+        use vectorcraft_doc::source::{HEAD, OpenFile, with_free};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plan.dwg");
+        std::fs::write(&path, b"AC1015").unwrap();
+        let sparse = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        for (len, free, error) in [(StreamLimits::default().max_dwg_bytes + 1, 1 << 30, NO_MEMORY), (MAX_DWG_BYTES + 1, u64::MAX, TOO_LARGE)] {
+            sparse.set_len(len).unwrap();
+            let file = OpenFile::open(&path).unwrap();
+            let source = Source::File(&file);
+            // Leave one key chunk readable and keep the original length on the open source.
+            sparse.set_len(KEY_STEP as u64).unwrap();
+            let (held, converted) = with_free(Some(free), None, || (hold_from(source), to_dxf(source)));
+            assert_eq!(held.unwrap_err(), error);
+            assert_eq!(converted.unwrap_err(), error);
+
+            let read = std::rc::Rc::new(std::cell::Cell::new(0));
+            let seen = read.clone();
+            let progress: cancel::ProgressSink = std::rc::Rc::new(move |done, _, _| seen.set(done));
+            cancel::scope(&cancel::CancelToken::new(), Some(progress), || {
+                source.read_at(0, (KEY_STEP - HEAD) as u64).unwrap().unwrap();
+            });
+            assert_eq!(read.get(), KEY_STEP as u64);
+        }
+    }
+
+    /// A held conversion can be reused under low memory only by a drawing with matching bytes.
+    #[cfg(unix)]
+    #[test]
+    fn an_oversized_drawing_reuses_only_its_held_conversion() {
+        use vectorcraft_doc::source::{OpenFile, with_free};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("held.dwg");
+        std::fs::write(&path, b"AC1015 held").unwrap();
+        let len = StreamLimits::default().max_dwg_bytes + 1;
+        std::fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(len).unwrap();
+        let file = OpenFile::open(&path).unwrap();
+        let source = Source::File(&file);
+        let mut dxf = Rendition::new();
+        std::io::Write::write_all(&mut dxf, b"0\nEOF\n").unwrap();
+        let converted = Arc::new(Converted { dxf, notes: vec![] });
+        let key = key_in(&KEPT, source).unwrap();
+        KEPT.lock().unwrap_or_else(PoisonError::into_inner).hold(key, &converted);
+        let held = Held { _converted: converted };
+
+        with_free(Some(0), None, || {
+            let reused = hold_from(source).unwrap();
+            assert!(reused.same(&held));
+
+            use std::io::Write;
+            std::fs::OpenOptions::new().write(true).open(&path).unwrap().write_all(b"AC1015 else").unwrap();
+            let other = OpenFile::open(&path).unwrap();
+            assert_eq!(other.len(), len);
+            assert_eq!(to_dxf(Source::File(&other)).unwrap_err(), NO_MEMORY);
+        });
     }
 
     /// A limit that follows the memory is one whose error names the memory; a fixed one says that the

@@ -245,6 +245,11 @@ const ROWS: &[Row] = &[
                 function: "OutputCrops::measure",
                 why: "it reads the placed files that the copy shows",
             },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/screens.rs",
+                function: "empty_rows",
+                why: "it checks whether a format draws anything of the copy, which is not written",
+            },
         ],
         older: &[],
     },

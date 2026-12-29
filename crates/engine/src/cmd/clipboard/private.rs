@@ -213,6 +213,7 @@ impl Clipboard {
         let side: Side = serde_json::from_slice(side).map_err(|e| bad(CMD, e.to_string()))?;
         let fonts = crate::cmd::fonts::generation();
         let file = vectorcraft_format::load_file_capped(doc, MAX_DOCUMENT).map_err(|e| bad(CMD, e.to_string()))?;
+        let mut read_warnings = file.depth_notes;
         let mut source_settings = side.source_settings.within_limits();
         source_settings.adopt_profiles(&file.profiles);
         let mut d = file.doc;
@@ -232,6 +233,7 @@ impl Clipboard {
             crate::Session::refresh_text_bounds_keeping_wrap(&mut d, false);
             before.and_then(|before| track_rewrapped_designs(&mut d, &mut rewrapped_designs, |d| refresh_stored_alone_after_measurement(&before, d)))
         };
+        read_warnings.extend(kept_shapes.map(str::to_string));
         d.type_measured.set(fonts);
         let symbol_options = side.symbol_options.into_iter().map(|name| (SymbolOptions::of(&d, &name), name)).map(|(o, n)| (n, o)).collect();
         let here = Clipboard {
@@ -254,7 +256,7 @@ impl Clipboard {
             rewrapped_designs,
             source_canvas: side.source_canvas,
             source_settings,
-            read_warnings: kept_shapes.into_iter().map(str::to_string).collect(),
+            read_warnings,
             ..Clipboard::default()
         };
         Ok(here.with_document(&d))

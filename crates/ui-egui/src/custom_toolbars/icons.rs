@@ -15,6 +15,7 @@ use craft::ui::primitives::{AppIcons, register_app_icons};
 /// menu of its family. An icon is listed only where it stands for what the command does and no
 /// other button here shows it.
 pub(crate) const ICONS: &[(&str, &str)] = &[
+    ("art.replace", "dc-find-replace-art"),
     // File
     ("file.newDialog", "file-plus"),
     ("file.newFromTemplate", "dc-new-from-template"),
@@ -84,6 +85,10 @@ pub(crate) const ICONS: &[(&str, &str)] = &[
     // Edit
     ("edit.undo", "undo-2"),
     ("edit.redo", "redo-2"),
+    (crate::panels::action_studio::REPLAY, "dc-recorded-replay"),
+    (crate::panels::action_studio::TOGGLE_RECORDING, "dc-recorded-toggle"),
+    (crate::panels::action_studio::LIMIT, "dc-recorded-limit"),
+    (crate::panels::action_studio::OPEN_PANEL, "dc-recorded-panel"),
     ("edit.undoGroup.begin", "dc-undo-group-begin"),
     ("edit.undoGroup.end", "dc-undo-group-end"),
     ("edit.clearHistory", "dc-clear-history"),
@@ -167,6 +172,7 @@ pub(crate) const ICONS: &[(&str, &str)] = &[
     ("object.vectorHalftone", "dc-vector-halftone"),
     ("object.createTrimMarks", "dc-trim-marks"),
     ("cut.marks", "dc-registration-marks"),
+    ("cut.exportPdfs", "dc-print-and-cut-pdfs"),
     ("ui.flattenTransparencyDialog", "dc-flatten-transparency"),
     ("object.makePixelPerfect", "dc-pixel-perfect"),
     ("object.slice.make", "dc-slice"),
@@ -1809,6 +1815,7 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-preview-in-browser", include_bytes!("../../../../assets/icons/dc-preview-in-browser.svg")),
     ("dc-previous-artboard", include_bytes!("../../../../assets/icons/dc-previous-artboard.svg")),
     ("dc-previous-document", include_bytes!("../../../../assets/icons/dc-previous-document.svg")),
+    ("dc-print-and-cut-pdfs", include_bytes!("../../../../assets/icons/dc-print-and-cut-pdfs.svg")),
     ("dc-print-ink-fixes", include_bytes!("../../../../assets/icons/dc-print-ink-fixes.svg")),
     ("dc-print-preset-edit", include_bytes!("../../../../assets/icons/dc-print-preset-edit.svg")),
     ("dc-print-presets", include_bytes!("../../../../assets/icons/dc-print-presets.svg")),
@@ -1834,6 +1841,10 @@ const COMMAND_DRAWINGS: &[(&str, &[u8])] = &[
     ("dc-recolor-artwork", include_bytes!("../../../../assets/icons/dc-recolor-artwork.svg")),
     ("dc-recolor-redo", include_bytes!("../../../../assets/icons/dc-recolor-redo.svg")),
     ("dc-recolor-undo", include_bytes!("../../../../assets/icons/dc-recolor-undo.svg")),
+    ("dc-recorded-limit", include_bytes!("../../../../assets/icons/dc-recorded-limit.svg")),
+    ("dc-recorded-panel", include_bytes!("../../../../assets/icons/dc-recorded-panel.svg")),
+    ("dc-recorded-replay", include_bytes!("../../../../assets/icons/dc-recorded-replay.svg")),
+    ("dc-recorded-toggle", include_bytes!("../../../../assets/icons/dc-recorded-toggle.svg")),
     ("dc-recovery-discard", include_bytes!("../../../../assets/icons/dc-recovery-discard.svg")),
     ("dc-recovery-restore", include_bytes!("../../../../assets/icons/dc-recovery-restore.svg")),
     ("dc-recovery-save", include_bytes!("../../../../assets/icons/dc-recovery-save.svg")),

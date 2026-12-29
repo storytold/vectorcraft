@@ -31,6 +31,7 @@ mod clipped_art;
 mod images;
 pub(crate) use images::{KeptTiles, image_tint};
 mod nodes;
+pub(crate) use nodes::geom_key;
 #[cfg(test)]
 pub(crate) use nodes::with_wide_layer_budget;
 mod paint;
@@ -169,9 +170,19 @@ impl Renderer {
             effect_strokes: FrameCache::new(lru::EFFECT_STROKE_BUDGET, 0),
             cur: None,
             made_again: false,
+            made_strokes: 0,
+            in_made_art: false,
+            made_drawn: 0,
+            left_out_before: 0,
+            made_art_omitted: false,
+            queued: 0,
+            queue_limit: super::made_art::QUEUE_LIMIT,
+            held: Default::default(),
+            apart_pixels: 0,
+            apart_limit: super::made_art::APART_PIXELS,
             fx_owner: None,
             live_root: None,
-            fx_geom: PtrMap::default(),
+            fx_geom: FrameCache::new(lru::FX_GEOM_BUDGET, 256),
             fx_stages: PtrMap::default(),
             fx_placement: None,
             fx_placed: None,
@@ -274,6 +285,8 @@ impl Renderer {
             placed_inks: None,
             proof_plates: None,
             placed_proof_art: HashMap::new(),
+            placed_composite_proof: FrameCache::new(lru::PLACED_COMPOSITE_PROOF_BUDGET, 0),
+            frame_placed_composite_proof: None,
             mounted_proof_art: None,
             mounted_proof_source_art: None,
             hairline: 1.0,
@@ -420,7 +433,8 @@ impl Renderer {
         }
         let source = on_heap(|| proof::source_colors(doc, opts, &mut self.proof_source_art));
         let unseparated = (*source).as_ref().map(|_| doc.symbol_boxes().quick().with_brush_check(vectorcraft_brush::is_brush));
-        let bitmap_source = (*source).as_deref().map(|doc| doc.symbol_boxes().quick().with_brush_check(vectorcraft_brush::is_brush));
+        let bitmap_source =
+            (*source).as_deref().map(|doc| doc.symbol_boxes().quick().with_darkened_files(true).with_brush_check(vectorcraft_brush::is_brush));
         let prepared = on_heap(|| proof::prepare(doc, opts, &mut self.proof_art));
         let doc: &Document = &prepared;
         self.measure_reaches_in(&[doc]);
@@ -443,7 +457,7 @@ impl Renderer {
             None if opts.rich_black => (Ink::RichBlack, None),
             None => (Ink::Display, None),
         };
-        let symbols = doc.symbol_boxes().quick().with_darkened_files(proof::separates(opts)).with_brush_check(vectorcraft_brush::is_brush);
+        let symbols = doc.symbol_boxes().quick().with_darkened_files(proof::overprints(opts)).with_brush_check(vectorcraft_brush::is_brush);
         let display = matches!(output, FrameOutput::Display | FrameOutput::Sample(_));
         let plates = proof::plate_lut_kept(opts, doc, self.proof_plates.as_ref());
         self.proof_plates.clone_from(&plates);
@@ -710,7 +724,11 @@ impl Renderer {
 
     /// Start a frame: cache entries used from now on are marked with its stamp.
     pub(crate) fn begin_frame(&mut self) {
+        if std::mem::take(&mut self.made_art_omitted) {
+            self.clear_drawn_pixels();
+        }
         self.stamp += 1;
+        self.frame_placed_composite_proof = None;
         self.measuring = false;
         self.inline_depth = 0;
         self.open_symbols.clear();
@@ -718,6 +736,8 @@ impl Renderer {
         self.bitmap_ink_pass = false;
         // Nothing is drawn offscreen yet (even if an earlier frame stopped part way).
         (self.offscreen_live, self.offscreen_budget) = (0, 0);
+        self.in_made_art = false;
+        self.start_made_art();
         (self.fx_placement, self.fx_placed, self.fx_places, self.fx_place) = (None, None, None, 0);
         self.fx_stage_instance = None;
         self.repeat_levels = 0;
@@ -811,6 +831,7 @@ impl Renderer {
     fn sweep_frames(&mut self, g: u64, first: u64) {
         let recent = |stamp: u64| g.saturating_sub(stamp) <= 3;
         self.kept_tiles.clear();
+        self.frame_placed_composite_proof = None;
         self.placed_proof_art.retain(|_, entry| entry.stamp >= first);
         self.sweep_node_geometry(g);
         if self.strokes.len() > 1024 {
@@ -826,9 +847,7 @@ impl Renderer {
         if self.shadows.len() > 256 {
             self.shadows.retain(|_, e| recent(e.stamp));
         }
-        if self.fx_geom.len() > 256 {
-            self.fx_geom.retain(|_, e| recent(e.stamp));
-        }
+        self.fx_geom.sweep(g);
         if self.fx_stages.len() > 256 {
             self.fx_stages.retain(|_, e| recent(e.3));
         }
@@ -853,6 +872,7 @@ impl Renderer {
         // Only the 3D art still kept (in `fx_arts`) keeps its bounds.
         self.let_go_of_measured();
         self.placed_arts.sweep(g);
+        self.placed_composite_proof.sweep(g);
         self.brushes.sweep(g);
         self.live.sweep(g);
     }
@@ -892,6 +912,7 @@ impl Renderer {
         }
         (self.nested, self.backdrop, self.picture) = (0, None, None);
         self.clip_paths.clear();
+        let earlier = self.count_made_art_again();
         if opts.trim && !f.doc.artboards.is_empty() {
             let mut clip = BezPath::new();
             for ab in &f.doc.artboards {
@@ -903,6 +924,7 @@ impl Renderer {
         } else {
             self.draw_page(&mut ctx, f);
         }
+        self.raise_made_art(earlier);
         let pixels = if f.patch_rejected() {
             self.picture = None;
             None
@@ -1265,7 +1287,7 @@ impl Renderer {
         let px = 1.0 / view.determinant().abs().sqrt().max(1e-12);
         let mut ctx = single_threaded_context(w, h);
         ctx.set_aliasing_threshold(opts.anti_alias.threshold());
-        let symbols = doc.symbol_boxes().quick().with_darkened_files(proof::separates(opts)).with_brush_check(vectorcraft_brush::is_brush);
+        let symbols = doc.symbol_boxes().quick().with_darkened_files(proof::overprints(opts)).with_brush_check(vectorcraft_brush::is_brush);
         let output = Affine::scale(1.0 / f64::from(cell.max(1))) * view;
         let hidden_inputs = Frame::hidden_inputs(opts);
         let frame = Frame {
@@ -1309,12 +1331,14 @@ impl Renderer {
             ctx.set_aliasing_threshold(opts.anti_alias.threshold());
             (r.knockout, r.nested, r.backdrop, r.picture) = (false, 0, None, None);
             r.clip_paths.clear();
+            let earlier = r.count_made_art_again();
             let frame = Frame { ink, ..frame };
             if forced {
                 r.draw_forced_arc(&mut ctx, &frame, n);
             } else {
                 r.draw_arc(&mut ctx, &frame, n);
             }
+            r.raise_made_art(earlier);
             Vec::<u8>::finish(r, &mut ctx)
         };
         let pixels = if !display && Self::blends_in_cmyk(doc, opts) {
@@ -1740,7 +1764,7 @@ fn reshapes(path: &Node) -> bool {
 }
 
 /// The options of [`Renderer::render_region`]: as exported, transparent or on white.
-fn region_options(white: bool) -> RenderOptions {
+pub(crate) fn region_options(white: bool) -> RenderOptions {
     RenderOptions { background: white.then_some([255, 255, 255, 255]), skip_templates: true, ..Default::default() }
 }
 

@@ -42,6 +42,7 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::coverage::draws_color;
 use vectorcraft_doc::node::ClipPaint;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes, TextObject};
+use vectorcraft_effects::ArtAllowance;
 
 use crate::MAX_NEST;
 use clip::Region;
@@ -71,6 +72,19 @@ const MAX_MASK_POINTS: usize = if cfg!(test) { 10_000 } else { 10_000_000 };
 /// evaluation of live art may make ([`vectorcraft_doc::live::MAX_GENERATED`]).
 const MAX_GENERATED: u64 = if cfg!(test) { 1_000 } else { vectorcraft_doc::live::MAX_GENERATED as u64 };
 
+/// [`MAX_GENERATED`], or less when a test runs with a lower limit on one evaluation
+/// ([`vectorcraft_doc::live::max_generated`]).
+fn max_generated() -> u64 {
+    MAX_GENERATED.min(vectorcraft_doc::live::max_generated() as u64)
+}
+
+/// What the effects in the art of all the symbol instances of a plot may make: [`max_generated`] objects,
+/// and as many of distorted Repeaters.
+fn symbol_effects_allowance() -> ArtAllowance {
+    let most = usize::try_from(max_generated()).unwrap_or(usize::MAX);
+    ArtAllowance::new(most).with_added_objects(most)
+}
+
 /// How many steps [`Walk::inner_effects_reach`] takes to double the size of the art it measures.
 const SIZE_STEPS: f64 = 4.0;
 /// The most steps it takes up or down from the art's own size: a million times larger or smaller.
@@ -87,7 +101,8 @@ const CLIP_WORK: &str = "clipping masks are too complex to apply in full: the ar
 const MASK_POINTS: &str = "clipping masks past 10 million points together are left out: the art they clip is drawn unclipped by them";
 const OUT_OF_RANGE: &str = "art past 8,388,607 plotter units (about 210 m) from the origin is cut off";
 const PAST_CLASSIC_RANGE: &str = "the plot has coordinates past 32,767 plotter units (about 82 cm) from the origin, which older HP-GL devices may not read: HP-GL/2 takes a wider range";
-const MANY_COLORS: &str = "the art has more than 255 colors: the colors past those draw with the pen of the nearest color";
+/// The warning on art with more colors than [`MAX_PENS`].
+pub const MANY_COLORS: &str = "the art has more than 255 colors: the colors past those draw with the pen of the nearest color";
 const UNSORTED: &str = "the plot has too many paths to sort in full: the rest are drawn in paint order";
 const UNSORTED_INSIDE: &str = "the plot has too many paths to sort in full: the rest are drawn in paint order, each after the paths inside it";
 const UNNESTED: &str = "the plot has too many paths to find in full which lie inside others: from the pen where that stopped, a path may be drawn before the paths inside it";
@@ -595,6 +610,10 @@ struct Walk<'a> {
     nest: u32,
     /// Objects the symbol instances written held, together ([`vectorcraft_doc::MAX_SYMBOL_NODES`]).
     symbol_nodes: u64,
+    /// What the effects in the art of the symbol instances may still make, together
+    /// ([`symbol_effects_allowance`]). Instances off the region take from it too, as what holds an
+    /// instance of such art is not skipped by its bounds ([`Walk::effect_symbols`]).
+    symbol_effects: ArtAllowance,
     /// Objects the live art written made, together ([`MAX_GENERATED`]).
     generated: u64,
     /// Objects left to look at for the raster effects warning.
@@ -631,6 +650,7 @@ struct Spent {
     points: usize,
     clip_tests: u64,
     symbol_nodes: u64,
+    symbol_effects: ArtAllowance,
     generated: u64,
     look_left: usize,
 }
@@ -660,13 +680,21 @@ impl<'a> Walk<'a> {
             symbol_nodes: crate::expansion_test::initial_used(),
             #[cfg(not(test))]
             symbol_nodes: 0,
+            symbol_effects: symbol_effects_allowance(),
             generated: 0,
             spreads: vec![],
             fill_clip: None,
             spread_asked: false,
             copies_left: std::cell::Cell::new(vectorcraft_effects::MAX_LOOKED_AT),
             symbol_reaches: Default::default(),
-            range_walks: Spent { points: 0, clip_tests: 0, symbol_nodes: 0, generated: 0, look_left: vectorcraft_effects::MAX_LOOKED_AT },
+            range_walks: Spent {
+                points: 0,
+                clip_tests: 0,
+                symbol_nodes: 0,
+                symbol_effects: symbol_effects_allowance(),
+                generated: 0,
+                look_left: vectorcraft_effects::MAX_LOOKED_AT,
+            },
             range_walking: false,
             scratch: None,
             effect_symbols: effect_symbols(doc),
@@ -1025,7 +1053,8 @@ impl<'a> Walk<'a> {
         self.swap_spent();
         self.range_walking = false;
         let warned = |w: &str| walked.iter().any(|walked| walked == w);
-        let crosses = [OUT_OF_RANGE, TOO_MANY_POINTS, TOO_DEEP, LIVE_LEFT_OUT, SYMBOLS_LEFT_OUT].into_iter().any(warned);
+        let limits = [TOO_MANY_POINTS, TOO_DEEP, LIVE_LEFT_OUT, SYMBOLS_LEFT_OUT, vectorcraft_effects::ART_LEFT_OUT];
+        let crosses = warned(OUT_OF_RANGE) || limits.into_iter().any(warned);
         if !crosses {
             for w in [IMAGES, INLINE_GRAPHICS, RASTER_FX].into_iter().filter(|w| warned(w)) {
                 self.warn(w);
@@ -1040,6 +1069,7 @@ impl<'a> Walk<'a> {
         std::mem::swap(&mut self.points, &mut other.points);
         std::mem::swap(&mut self.clip_tests, &mut other.clip_tests);
         std::mem::swap(&mut self.symbol_nodes, &mut other.symbol_nodes);
+        std::mem::swap(&mut self.symbol_effects, &mut other.symbol_effects);
         std::mem::swap(&mut self.generated, &mut other.generated);
         std::mem::swap(&mut self.look_left, &mut other.look_left);
     }
@@ -1103,16 +1133,16 @@ impl<'a> Walk<'a> {
                     return;
                 }
                 // Once the budget is spent, nothing more is evaluated.
-                if self.generated >= MAX_GENERATED {
+                if self.generated >= max_generated() {
                     self.warn(LIVE_LEFT_OUT);
                     return;
                 }
-                let left = MAX_GENERATED - self.generated;
+                let left = max_generated() - self.generated;
                 let written = vectorcraft_effects::WrittenArt { hidden: false, clear: false, masks: false, nested: false };
                 let expand = || vectorcraft_effects::expand_live_counted(self.doc, n, left);
                 let ((mut art, count), undistorted) = vectorcraft_effects::expand_finding_undistorted(self.doc, n, written, expand);
                 if count > left {
-                    self.generated = MAX_GENERATED;
+                    self.generated = max_generated();
                     self.warn(LIVE_LEFT_OUT);
                     return;
                 }
@@ -1133,13 +1163,13 @@ impl<'a> Walk<'a> {
 
     /// Convert group fills and strokes in evaluated live art to paths within the export budget.
     fn paint_groups(&mut self, art: &mut [Node]) {
-        let mut left = usize::try_from(MAX_GENERATED.saturating_sub(self.generated)).unwrap_or(usize::MAX);
+        let mut left = usize::try_from(max_generated().saturating_sub(self.generated)).unwrap_or(usize::MAX);
         for c in art {
             if !vectorcraft_effects::paint_groups_charged_where(self.doc, c, &mut left, |n| !skips_plot_paint(n, false)) {
                 self.warn(LIVE_LEFT_OUT);
             }
         }
-        self.generated = MAX_GENERATED - left as u64;
+        self.generated = max_generated() - left as u64;
     }
 
     /// A symbol instance's art, placed (clip groups included), within the budget for the export.
@@ -1179,7 +1209,9 @@ impl<'a> Walk<'a> {
 
     /// Placed symbol art with its geometry effects applied: the document's bake reaches the
     /// layers, not the symbols' art. Nor does the marking of the open paths to draw as lines
-    /// ([`with_outlines`]), which goes first.
+    /// ([`with_outlines`]), which goes first. An object whose effects make more objects than the plot has
+    /// left for them ([`Walk::symbol_effects`]) keeps its geometry without them, with a warning, and so do
+    /// the later ones whose effects make any. Hidden objects take nothing from the shown ones.
     fn baked(&mut self, art: Node) -> Node {
         let art = Arc::new(art);
         let art = with_outlines(self.doc, &self.brushes, std::slice::from_ref(&art)).and_then(|mut a| a.pop()).unwrap_or(art);
@@ -1201,9 +1233,15 @@ impl<'a> Walk<'a> {
             d
         });
         scratch.layers = vec![art];
+        let left_out = || (vectorcraft_effects::art_left_out(), vectorcraft_effects::group_effects_left_out());
+        let before = left_out();
         // The document's bake has baked the art of the placed files already.
-        let baked = vectorcraft_effects::bake_document_leaving_files(scratch).and_then(|b| b.layers.into_iter().next());
+        let baked = vectorcraft_effects::bake_document_leaving_files_within(scratch, &mut self.symbol_effects);
         let art = std::mem::take(&mut scratch.layers).into_iter().next();
+        if left_out() != before {
+            self.warn(vectorcraft_effects::ART_LEFT_OUT);
+        }
+        let baked = baked.and_then(|b| b.layers.into_iter().next());
         baked.or(art).map(Arc::unwrap_or_clone).unwrap_or_else(|| Node::group(vectorcraft_doc::NodeId(0), vec![]))
     }
 

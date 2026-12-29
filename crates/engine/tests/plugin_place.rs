@@ -189,6 +189,51 @@ fn a_placing_importer_reads_a_range_in_place_mode() {
     assert_eq!(kids, [Some("A".to_string()), Some("B".to_string())]);
 }
 
+/// An importer that reads its file in parts places a file at a path past the input limit, named or by its
+/// extension. The limit applies to one given as data, to one whose start leaves its format open, and to one
+/// that a script places.
+#[test]
+fn a_file_read_in_parts_is_placed_past_the_input_limit() {
+    use std::io::{Seek, SeekFrom, Write};
+    use vectorcraft_plugins::import::MAX_INPUT_BYTES;
+    let dir = vectorcraft_testkit::TempDir::new("plugin-place-parts");
+    let mut s = with_document();
+    let at = MAX_INPUT_BYTES as u64 + 7;
+    let manifest = placing("test.place.large", r#"["tplarge"]"#).replace(r#""place":true"#, r#""place":true,"api":10,"readsParts":true"#);
+    install(&mut s, &tpl::returning_part(&manifest, "", at, ART.len()));
+    // A file without data between its first bytes and the art.
+    let large = |name: &str, head: &[u8]| {
+        let path = dir.join(name);
+        let mut file = std::fs::File::create(&path).unwrap();
+        file.write_all(head).unwrap();
+        file.seek(SeekFrom::Start(at)).unwrap();
+        file.write_all(ART.as_bytes()).unwrap();
+        path.to_string_lossy().into_owned()
+    };
+    let (path, archive) = (large("big.tplarge", b"TPL"), large("archive.tplarge", b"PK\x03\x04"));
+    let named = "plugin.test.place.large";
+    for p in [json!({"path": path}), json!({"path": path, "importer": named}), json!({"path": archive, "importer": named})] {
+        let r = s.execute("file.place", &p).unwrap();
+        assert_eq!(r["format"], named, "{p}");
+        let (_, kids, _) = object(&s, r["ids"][0].as_u64().unwrap());
+        assert_eq!(kids, [Some("A".to_string()), Some("B".to_string())], "{p}");
+        let info = s.execute("file.place.info", &p).unwrap();
+        assert_eq!((&info["width"], &info["height"]), (&json!(100.0), &json!(50.0)), "{p}");
+    }
+
+    let before = state(&mut s);
+    let e = s.execute("file.place", &json!({"path": archive})).unwrap_err();
+    assert!(e.to_string().contains("larger than"), "{e}");
+    let e = place(&mut s, "big.tplarge", &vec![0; MAX_INPUT_BYTES + 1], json!({})).unwrap_err();
+    assert!(e.to_string().contains("larger than"), "{e}");
+    s.attach_script_data(dir.join("settings/Script Data"));
+    let script = dir.join("main.jsx");
+    std::fs::write(&script, format!("Folder.userData; vc.run('file.place', {{path: {}, importer: '{named}'}});", json!(path))).unwrap();
+    let e = s.execute("script.run", &json!({"path": script.to_string_lossy()})).unwrap_err();
+    assert!(e.to_string().contains("larger than"), "{e}");
+    assert_eq!(state(&mut s).3, before.3);
+}
+
 /// `rect` fits the group in with its aspect, Template puts it on a new template layer, Replace swaps
 /// the selected object at its center and stacking place, and `file.place.info` and the place cursor
 /// read the file the same way.

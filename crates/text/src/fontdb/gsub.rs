@@ -11,11 +11,15 @@
 //! <https://learn.microsoft.com/en-us/typography/opentype/spec/gsub#lookuptype-3-alternate-substitution-subtable>
 //! <https://learn.microsoft.com/en-us/typography/opentype/spec/features_ae#tag-aalt>
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use skrifa::MetadataProvider;
 use skrifa::raw::TableProvider;
-use skrifa::raw::tables::gsub::{AlternateSubstFormat1, LigatureSubstFormat1, MultipleSubstFormat1, SingleSubst, SubstitutionSubtables};
+use skrifa::raw::tables::gsub::{
+    AlternateSubstFormat1, Ligature, LigatureSubstFormat1, MultipleSubstFormat1, SingleSubst, SubstitutionLookup, SubstitutionLookupList,
+    SubstitutionSubtables,
+};
+use skrifa::raw::tables::layout::{ChainedSequenceContext, SequenceContext, SequenceLookupRecord};
 
 use super::FontFace;
 
@@ -69,8 +73,10 @@ pub struct Substitution {
     pub feature: [u8; 4],
     pub kind: SubstitutionKind,
     /// The glyphs, in the font's order: the one glyph of a single substitution, or the alternate
-    /// set (the feature at value `N` gives the `N`th).
+    /// set, with invalid glyph IDs omitted. Use [`Self::value_for`] for the original slot.
     pub glyphs: Vec<u32>,
+    /// Original feature values when invalid glyph IDs left gaps in the alternate set.
+    pub(crate) values: Vec<u16>,
 }
 
 impl Substitution {
@@ -78,8 +84,32 @@ impl Substitution {
     pub fn value_for(&self, glyph: u32) -> Option<u16> {
         match self.kind {
             SubstitutionKind::Single => (self.glyphs.first() == Some(&glyph)).then_some(1),
-            SubstitutionKind::Alternate => self.glyphs.iter().position(|g| *g == glyph).and_then(|i| u16::try_from(i + 1).ok()),
+            SubstitutionKind::Alternate => self.glyphs.iter().position(|g| *g == glyph).and_then(|index| self.value_at(index)),
         }
+    }
+
+    /// Returns the original feature value for the glyph at `index` in the filtered list.
+    pub(crate) fn value_at(&self, index: usize) -> Option<u16> {
+        if index >= self.glyphs.len() {
+            return None;
+        }
+        self.values.get(index).copied().or_else(|| u16::try_from(index + 1).ok())
+    }
+
+    /// Records valid output glyphs and keeps their feature values if filtering shifts their slots.
+    fn filtered(feature: Tag, kind: SubstitutionKind, out: Vec<u32>, glyph_count: u32) -> Self {
+        let mut glyphs = Vec::new();
+        let mut values = Vec::new();
+        let has_gaps = kind == SubstitutionKind::Alternate && out.iter().any(|&g| g >= glyph_count);
+        for (index, glyph) in out.into_iter().enumerate() {
+            if glyph < glyph_count {
+                glyphs.push(glyph);
+                if has_gaps && let Ok(value) = u16::try_from(index + 1) {
+                    values.push(value);
+                }
+            }
+        }
+        Self { feature, kind, glyphs, values }
     }
 }
 
@@ -94,6 +124,14 @@ pub(super) struct GsubIndex {
     /// The first feature, listed ones first, that gives each glyph: by a single, multiple,
     /// alternate or ligature substitution, and the glyph it replaces (not known for a ligature).
     reached: HashMap<u32, (Tag, Option<u32>)>,
+    /// The first substitution of a source glyph that the spelling resolver can use for each glyph,
+    /// and the value its feature takes to give the glyph.
+    spelling_origins: HashMap<u32, (Tag, u32, u16)>,
+    /// The ligature substitutions that give each glyph, with directly named lookups first: a
+    /// feature that text can have on ([`can_be_on`]) and the glyphs it joins.
+    ligatures: HashMap<u32, Vec<(Tag, Vec<u32>)>>,
+    /// What [`FontFace::ligature_texts`] gives for each glyph, read the first time it is asked for.
+    ligature_texts: std::sync::OnceLock<HashMap<u32, Vec<LigatureText>>>,
     /// The features [`FontFace::text_features`] gives.
     in_text: Vec<Tag>,
     /// The face's glyph categories ([`FontFace::glyph_categories`]), read the first time they are
@@ -410,17 +448,194 @@ fn multiple_pairs(t: &MultipleSubstFormat1<'_>, room: usize) -> Vec<(u32, Vec<u3
 }
 
 fn ligature_glyphs(t: &LigatureSubstFormat1<'_>, room: usize) -> Vec<u32> {
+    ligatures_of(t, room, |_, l| u32::from(l.ligature_glyph().to_u16()))
+}
+
+/// What `read` gives for each ligature of ligature substitution `t`, with the glyph that starts it.
+fn ligatures_of<T>(t: &LigatureSubstFormat1<'_>, room: usize, read: impl Fn(u32, Ligature<'_>) -> T) -> Vec<T> {
     let Ok(coverage) = t.coverage() else { return vec![] };
     let sets = t.ligature_sets();
     let mut out = vec![];
-    for (i, _) in coverage.iter().enumerate().take(room) {
+    for (i, first) in coverage.iter().enumerate().take(room) {
         let Ok(set) = sets.get(i) else { continue };
-        out.extend(set.ligatures().iter().flatten().take(room).map(|l| u32::from(l.ligature_glyph().to_u16())));
+        out.extend(set.ligatures().iter().flatten().take(room).map(|l| read(first.to_u32(), l)));
         if out.len() >= room {
             break;
         }
     }
     out
+}
+
+/// The most characters of a [`LigatureText`], and the most glyphs one ligature joins to be read.
+const MAX_LIGATURE_TEXT: usize = 64;
+
+/// The most ligatures read for one glyph.
+const MAX_LIGATURES_PER_GLYPH: usize = 16;
+
+/// The most ligatures inside one another that [`FontFace::ligature_texts`] follows (`f_f_i` from
+/// `f_f` and `i`).
+const MAX_NESTED_LIGATURES: usize = 4;
+
+/// The features the shaper has on for every text or for the script that uses them, without a tag
+/// that a style can hold.
+/// <https://learn.microsoft.com/en-us/typography/opentype/spec/featurelist>
+const ALWAYS_ON: [&[u8; 4]; 24] = [
+    b"abvf", b"abvs", b"akhn", b"blwf", b"blws", b"ccmp", b"cjct", b"fina", b"half", b"haln", b"init", b"isol", b"ljmo", b"locl", b"medi", b"nukt",
+    b"pref", b"pres", b"pstf", b"psts", b"rclt", b"rlig", b"rphf", b"vatu",
+];
+
+/// Characters that a font's ligature substitutions join into one glyph
+/// ([`FontFace::ligature_texts`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LigatureText {
+    /// A candidate Unicode spelling whose glyph depends on the surrounding text and style.
+    pub text: String,
+    /// The features that join them, each once: features the shaper has on for every text, and
+    /// features a character style can turn on (`calt`, `dlig`, `clig` with `liga`), with the value
+    /// that gives the glyph (`salt=2`).
+    pub features: Vec<String>,
+}
+
+/// Can text have feature `tag` on: is it on for every text, or has it a tag that a style can hold?
+fn can_be_on(tag: Tag) -> bool {
+    ALWAYS_ON.contains(&&tag) || tag == *b"clig" || std::str::from_utf8(&tag).is_ok_and(crate::OtFeatures::known_tag)
+}
+
+/// The most ways to type one glyph of a ligature, and one ligature, that are followed.
+const MAX_SPELLINGS: usize = 4;
+
+impl LigatureText {
+    /// Counts compatibility ligature characters in this spelling.
+    fn compatibility_chars(&self) -> usize {
+        self.text.chars().filter(|&c| is_compatibility_ligature(c)).count()
+    }
+
+    /// These characters with those of `next` after them.
+    fn then(&self, next: &Self) -> Self {
+        Self { text: format!("{}{}", self.text, next.text), features: self.features.clone() }.with(&next.features)
+    }
+
+    /// These characters with `features` too.
+    fn with(mut self, features: &[String]) -> Self {
+        for f in features {
+            if !self.features.contains(f) {
+                self.features.push(f.clone());
+            }
+        }
+        self
+    }
+}
+
+/// How the glyphs of a face are typed.
+struct Spellings<'a> {
+    index: &'a GsubIndex,
+    /// The lowest character of each glyph outside the Arabic presentation forms, and in them.
+    typed: HashMap<u32, char>,
+    forms: HashMap<u32, char>,
+    /// The characters of the ligatures found so far.
+    found: HashMap<u32, Vec<LigatureText>>,
+}
+
+impl Spellings<'_> {
+    /// Returns the characters that draw glyph `gid`: its own character, any ligature spellings,
+    /// or the spellings of the glyph it replaces. An ordinary character comes before expansions,
+    /// and a compatibility ligature character comes after them.
+    fn of(&self, gid: u32) -> Vec<LigatureText> {
+        let one = |c: &char| LigatureText { text: c.to_string(), features: vec![] };
+        let mut features: Vec<String> = vec![];
+        let mut at = gid;
+        for _ in 0..MAX_ORIGIN_STEPS {
+            let typed = self.typed.get(&at);
+            let found = self.found.get(&at).map_or(&[][..], Vec::as_slice);
+            if typed.is_some() || !found.is_empty() {
+                let room = MAX_SPELLINGS - usize::from(typed.is_some());
+                let mut texts: Vec<_> = found.iter().take(room).map(|t| t.clone().with(&features)).collect();
+                if let Some(c) = typed {
+                    let first = if is_compatibility_ligature(*c) { texts.len() } else { 0 };
+                    texts.insert(first, one(c).with(&features));
+                }
+                return texts;
+            }
+            let Some(&(tag, from, value)) = self.index.spelling_origins.get(&at) else { break };
+            features.push(self.index.feature_giving((tag, value), from, at));
+            at = from;
+        }
+        self.forms.get(&gid).map(one).into_iter().collect()
+    }
+
+    /// The characters of the ligature of glyphs `glyphs` by feature `tag`.
+    fn joined(&self, tag: Tag, glyphs: &[u32]) -> Vec<LigatureText> {
+        let mut out = vec![LigatureText { text: String::new(), features: vec![String::from_utf8_lossy(&tag).into_owned()] }];
+        for g in glyphs {
+            let parts = self.of(*g);
+            let all = out.iter().flat_map(|start| parts.iter().map(move |part| start.then(part)));
+            out = all.filter(|t| t.text.chars().count() <= MAX_LIGATURE_TEXT).take(MAX_SPELLINGS).collect();
+        }
+        out
+    }
+}
+
+/// [`FontFace::ligature_texts`] of every glyph of `face`: first the ligatures of characters, then
+/// those that join ligatures already found (a glyph can have both), then the glyphs that a feature
+/// puts in place of a ligature.
+fn read_ligature_texts(face: &FontFace) -> HashMap<u32, Vec<LigatureText>> {
+    let index = face.gsub_index();
+    if index.ligatures.is_empty() {
+        return HashMap::new();
+    }
+    let mut spellings = Spellings { index, typed: HashMap::new(), forms: HashMap::new(), found: HashMap::new() };
+    for &(c, g) in face.mapped_chars().iter().filter(|(c, _)| !c.is_control()) {
+        let chars = if is_presentation_form(u32::from(c)) { &mut spellings.forms } else { &mut spellings.typed };
+        chars.entry(g).or_insert(c);
+    }
+    for _ in 0..MAX_NESTED_LIGATURES {
+        let mut next = Vec::new();
+        for (g, all) in &index.ligatures {
+            let previous = spellings.found.get(g).map_or(&[][..], Vec::as_slice);
+            let mut known = previous.to_vec();
+            for text in all.iter().flat_map(|(tag, glyphs)| spellings.joined(*tag, glyphs)) {
+                if !known.contains(&text) {
+                    // Expansions may be found a round after the compatibility characters they replace.
+                    let count = text.compatibility_chars();
+                    let place = known.partition_point(|t| t.compatibility_chars() <= count);
+                    if place < MAX_LIGATURES_PER_GLYPH {
+                        known.insert(place, text);
+                        known.truncate(MAX_LIGATURES_PER_GLYPH);
+                    }
+                }
+            }
+            if known.as_slice() != previous {
+                next.push((*g, known));
+            }
+        }
+        if next.is_empty() {
+            break;
+        }
+        spellings.found.extend(next);
+    }
+    let mut alternates: Vec<(u32, Vec<LigatureText>)> = vec![];
+    for g in index.spelling_origins.keys() {
+        if spellings.found.contains_key(g) || spellings.typed.contains_key(g) {
+            continue;
+        }
+        let texts = spellings.of(*g);
+        // One character alone is a letter's form and not a ligature's.
+        if texts.iter().any(|t| t.text.chars().nth(1).is_some()) {
+            alternates.push((*g, texts));
+        }
+    }
+    spellings.found.extend(alternates);
+    spellings.found
+}
+
+/// Is `c` in one of the Arabic Presentation Forms blocks?
+fn is_presentation_form(c: u32) -> bool {
+    (0xFB50..=0xFDFF).contains(&c) || (0xFE70..=0xFEFF).contains(&c)
+}
+
+/// Identifies the Latin and Armenian compatibility ligature characters.
+fn is_compatibility_ligature(c: char) -> bool {
+    matches!(c, '\u{FB00}'..='\u{FB06}' | '\u{FB13}'..='\u{FB17}')
 }
 
 /// Does `features` (a `GSUB` or `GPOS` feature list) have feature `tag` with at least one lookup?
@@ -484,7 +699,185 @@ fn read_text_features<'a>(
     found.into_iter().map(|f| f.2).collect()
 }
 
+/// The total number of ligature sets, rules, and component glyphs read for spellings.
+const MAX_LIGATURE_READS: usize = 1 << 16;
+
+/// The maximum number of contextual calls followed from a feature's lookup.
+const MAX_CONTEXT_DEPTH: usize = 4;
+
+/// The total number of contextual rule sets, rules, and lookup records read for ligature spellings.
+const MAX_CONTEXT_READS: usize = 1 << 16;
+
+/// Adds the lookup indices that these contextual records call, within the remaining read budget.
+fn read_calls(records: &[SequenceLookupRecord], reads: &mut usize, calls: &mut Vec<u16>) {
+    let count = records.len().min(*reads);
+    *reads -= count;
+    calls.extend(records.iter().take(count).map(SequenceLookupRecord::lookup_list_index));
+}
+
+/// Reads the lookup records of contextual formats that store rules in sets.
+fn read_rule_sets<'a, S, R>(mut sets: impl Iterator<Item = Option<S>>, rules: impl Fn(S) -> R, reads: &mut usize, calls: &mut Vec<u16>)
+where
+    R: Iterator<Item = Option<&'a [SequenceLookupRecord]>>,
+{
+    while *reads > 0 {
+        let Some(set) = sets.next() else { break };
+        *reads -= 1;
+        let Some(set) = set else { continue };
+        let mut rules = rules(set);
+        while *reads > 0 {
+            let Some(rule) = rules.next() else { break };
+            *reads -= 1;
+            if let Some(records) = rule {
+                read_calls(records, reads, calls);
+            }
+        }
+    }
+}
+
 impl GsubIndex {
+    /// Records a substitution's first origin for glyph discovery and its first usable origin, with the
+    /// value `spelling` gives its feature, for spelling.
+    fn note_origin(&mut self, tag: Tag, spelling: Option<(Tag, u16)>, input: u32, glyph: u32) {
+        if self.reached.len() < MAX_ENTRIES {
+            self.reached.entry(glyph).or_insert((tag, Some(input)));
+        }
+        if let Some((tag, value)) = spelling
+            && self.spelling_origins.len() < MAX_ENTRIES
+        {
+            self.spelling_origins.entry(glyph).or_insert((tag, input, value));
+        }
+    }
+
+    /// Returns the feature and value that put glyph `to` in place of `from` (`salt=2`).
+    /// Prefers a listed feature other than `aalt` when available and falls back to the usable
+    /// `origin`, a feature and its value, when none is listed (`sups=2`).
+    fn feature_giving(&self, origin: (Tag, u16), from: u32, to: u32) -> String {
+        let subs = self.by_input.get(&from).map_or(&[][..], Vec::as_slice);
+        let listed = subs.iter().filter(|s| can_be_on(s.feature)).filter_map(|s| Some((s.feature, s.value_for(to)?)));
+        let (feature, value) = listed.min_by_key(|(feature, _)| feature == b"aalt").unwrap_or(origin);
+        let name = String::from_utf8_lossy(&feature);
+        if value == 1 { name.into_owned() } else { format!("{name}={value}") }
+    }
+
+    /// Reads ligature rules within the remaining budget and stores the bounded rules usable for
+    /// spelling.
+    fn read_ligature_subtable(&mut self, t: &LigatureSubstFormat1<'_>, tag: Tag, glyphs: u32, room: &mut usize) {
+        let Ok(coverage) = t.coverage() else { return };
+        let sets = t.ligature_sets();
+        let mut covered = coverage.iter().enumerate();
+        while *room > 0 {
+            let Some((i, first)) = covered.next() else { break };
+            *room -= 1;
+            let Ok(set) = sets.get(i) else { continue };
+            let mut rules = set.ligatures().iter();
+            while *room > 0 {
+                let Some(rule) = rules.next() else { break };
+                *room -= 1;
+                let Ok(rule) = rule else { continue };
+                let rest = rule.component_glyph_ids();
+                let Some(left) = room.checked_sub(rest.len() + 1) else {
+                    *room = 0;
+                    return;
+                };
+                *room = left;
+                let glyph = u32::from(rule.ligature_glyph().to_u16());
+                if glyph >= glyphs || rest.len() >= MAX_LIGATURE_TEXT {
+                    continue;
+                }
+                let kept = self.ligatures.entry(glyph).or_default();
+                if kept.len() < MAX_LIGATURES_PER_GLYPH {
+                    let joins = std::iter::once(first.to_u32()).chain(rest.iter().map(|g| u32::from(g.get().to_u16()))).collect();
+                    kept.push((tag, joins));
+                }
+            }
+        }
+    }
+
+    /// Indexes spellings from directly named ligature lookups and from bounded contextual calls.
+    fn read_ligatures(&mut self, lookups: &SubstitutionLookupList<'_>, roots: impl Iterator<Item = (u16, Tag)>, glyphs: u32) {
+        let all = lookups.lookups();
+        let mut seen = HashSet::new();
+        let mut pending: VecDeque<_> = roots.filter(|pair| seen.insert(*pair)).map(|(lookup, tag)| (lookup, tag, 0)).collect();
+        let mut reads = MAX_SUBTABLE_READS;
+        let mut rule_reads = MAX_CONTEXT_READS;
+        let mut room = MAX_LIGATURE_READS;
+        while let Some((lookup, tag, depth)) = pending.pop_front() {
+            if reads == 0 || room == 0 {
+                break;
+            }
+            let Ok(lookup) = all.get(usize::from(lookup)) else { continue };
+            if let SubstitutionLookup::Extension(ext) = &lookup {
+                // The reader scans extension headers to identify the subtable type.
+                let headers = ext.subtable_offsets().len();
+                if headers >= reads {
+                    continue;
+                }
+                reads -= headers;
+            }
+            let Ok(subtables) = lookup.subtables() else { continue };
+            let n = MAX_SUBTABLES.min(reads);
+            let mut calls = Vec::new();
+            match subtables {
+                SubstitutionSubtables::Ligature(subtables) => {
+                    for t in subtables.iter().take(n).inspect(|_| reads -= 1).flatten() {
+                        self.read_ligature_subtable(&t, tag, glyphs, &mut room);
+                        if room == 0 {
+                            break;
+                        }
+                    }
+                }
+                SubstitutionSubtables::Contextual(subtables) if depth < MAX_CONTEXT_DEPTH && rule_reads > 0 => {
+                    for t in subtables.iter().take(n).inspect(|_| reads -= 1).flatten() {
+                        match t {
+                            SequenceContext::Format1(t) => read_rule_sets(
+                                t.seq_rule_sets().iter().map(|s| s.and_then(Result::ok)),
+                                |s| s.seq_rules().iter().map(|r| r.ok().map(|r| r.seq_lookup_records())),
+                                &mut rule_reads,
+                                &mut calls,
+                            ),
+                            SequenceContext::Format2(t) => read_rule_sets(
+                                t.class_seq_rule_sets().iter().map(|s| s.and_then(Result::ok)),
+                                |s| s.class_seq_rules().iter().map(|r| r.ok().map(|r| r.seq_lookup_records())),
+                                &mut rule_reads,
+                                &mut calls,
+                            ),
+                            SequenceContext::Format3(t) => read_calls(t.seq_lookup_records(), &mut rule_reads, &mut calls),
+                        }
+                    }
+                }
+                SubstitutionSubtables::ChainContextual(subtables) if depth < MAX_CONTEXT_DEPTH && rule_reads > 0 => {
+                    for t in subtables.iter().take(n).inspect(|_| reads -= 1).flatten() {
+                        match t {
+                            ChainedSequenceContext::Format1(t) => read_rule_sets(
+                                t.chained_seq_rule_sets().iter().map(|s| s.and_then(Result::ok)),
+                                |s| s.chained_seq_rules().iter().map(|r| r.ok().map(|r| r.seq_lookup_records())),
+                                &mut rule_reads,
+                                &mut calls,
+                            ),
+                            ChainedSequenceContext::Format2(t) => read_rule_sets(
+                                t.chained_class_seq_rule_sets().iter().map(|s| s.and_then(Result::ok)),
+                                |s| s.chained_class_seq_rules().iter().map(|r| r.ok().map(|r| r.seq_lookup_records())),
+                                &mut rule_reads,
+                                &mut calls,
+                            ),
+                            ChainedSequenceContext::Format3(t) => read_calls(t.seq_lookup_records(), &mut rule_reads, &mut calls),
+                        }
+                    }
+                }
+                _ => {}
+            }
+            for called in calls {
+                if seen.len() == MAX_LOOKUPS {
+                    break;
+                }
+                if usize::from(called) < all.len() && seen.insert((called, tag)) {
+                    pending.push_back((called, tag, depth + 1));
+                }
+            }
+        }
+    }
+
     /// Read `face`'s `GSUB` table. Empty when the face has none or it cannot be read; glyph ids past
     /// the face's glyph count are left out; the caps above bound what a damaged table makes it read.
     fn read(face: &FontFace) -> Self {
@@ -517,6 +910,15 @@ impl GsubIndex {
             wanted.extend(feature.lookup_list_indices().iter().take(MAX_FEATURE_LOOKUPS.min(room)).map(|i| (rank, i.get(), tag)));
         }
         wanted.sort_by_key(|w| (w.0, w.1));
+        let usable = wanted.iter().filter(|w| can_be_on(w.2)).map(|&(_, lookup, tag)| (lookup, tag));
+        index.read_ligatures(&lookups, usable, glyphs);
+        // Keep the first usable tag even when a higher priority tag shares the same lookup.
+        let mut spelling_tags = HashMap::new();
+        for &(rank, lookup, tag) in &wanted {
+            if tag != *b"ccmp" && can_be_on(tag) {
+                spelling_tags.entry((rank, lookup)).or_insert(tag);
+            }
+        }
         wanted.dedup_by_key(|w| (w.0, w.1));
         let all = lookups.lookups();
         index.in_text = read_text_features(&features, &all);
@@ -529,21 +931,20 @@ impl GsubIndex {
             let Ok(subtables) = all.get(usize::from(lookup)).and_then(|l| l.subtables()) else { continue };
             let n = MAX_SUBTABLES.min(reads);
             let listed = rank != UNLISTED;
+            let spelling_tag = spelling_tags.get(&(rank, lookup)).copied();
             // A glyph takes the first subtable of a lookup whose coverage holds it.
             let mut seen: HashSet<u32> = HashSet::new();
             let mut note = |index: &mut Self, input: u32, kind: SubstitutionKind, out: Vec<u32>| {
                 if !seen.insert(input) {
                     return;
                 }
-                let out: Vec<u32> = out.into_iter().filter(|g| *g < glyphs).collect();
-                for g in &out {
-                    if *g != input && index.reached.len() < MAX_ENTRIES {
-                        index.reached.entry(*g).or_insert((tag, Some(input)));
-                    }
+                let sub = Substitution::filtered(tag, kind, out, glyphs);
+                for (i, &g) in sub.glyphs.iter().enumerate().filter(|&(_, &g)| g != input) {
+                    index.note_origin(tag, spelling_tag.zip(sub.value_at(i)), input, g);
                 }
-                if listed && !out.is_empty() && entries < MAX_ENTRIES {
+                if listed && !sub.glyphs.is_empty() && entries < MAX_ENTRIES {
                     entries += 1;
-                    index.by_input.entry(input).or_default().push(Substitution { feature: tag, kind, glyphs: out });
+                    index.by_input.entry(input).or_default().push(sub);
                 }
             };
             match subtables {
@@ -567,10 +968,9 @@ impl GsubIndex {
                         for (input, to) in multiple_pairs(&t, MAX_ENTRIES) {
                             // Not listed as alternates, only reached.
                             if covered.insert(input) {
+                                let spelling = spelling_tag.filter(|_| to.len() == 1).map(|tag| (tag, 1));
                                 for g in to.into_iter().filter(|g| *g < glyphs && *g != input) {
-                                    if index.reached.len() < MAX_ENTRIES {
-                                        index.reached.entry(g).or_insert((tag, Some(input)));
-                                    }
+                                    index.note_origin(tag, spelling, input, g);
                                 }
                             }
                         }
@@ -685,6 +1085,22 @@ impl FontFace {
         self.gsub_index().reached.get(&gid).map(|r| r.0)
     }
 
+    /// The characters that ligature substitutions of the `GSUB` table join into glyph `gid`, in
+    /// lookup order: `/m5` for a glyph that `calt` gives for a slash, an m and a 5. A ligature that
+    /// joins another ligature can use its expanded spelling. Ordinary characters are tried before
+    /// expansions, and spellings with fewer compatibility ligature characters come first.
+    /// A glyph that a feature puts in place of a character's has that character (lam for its
+    /// initial form), and one put in place of a ligature has the ligature's characters. A ligature
+    /// is left out when one of its glyphs has no character, or when a character style has no tag
+    /// for its feature and the shaper does not have the feature on for every text. The text around the characters and their style
+    /// can keep the ligature from being drawn ([`crate::glyph_drawn_at`] gives the glyph drawn).
+    /// Includes lookups called by contextual and chained contextual rules under the calling
+    /// feature's tag. The spelling contains only the characters joined by the ligature. Read once
+    /// for the face.
+    pub fn ligature_texts(&self, gid: u32) -> &[LigatureText] {
+        self.gsub_index().ligature_texts.get_or_init(|| read_ligature_texts(self)).get(&gid).map_or(&[], Vec::as_slice)
+    }
+
     /// Where glyph `gid` comes from: the character whose glyph the `GSUB` table's substitutions
     /// lead to it from, and the features on the way, `gid`'s own first (`aalt`, then `fina` for
     /// `yehfarsi.fina.alt2`, whose character is U+06CC). The chain follows the first substitution
@@ -694,18 +1110,27 @@ impl FontFace {
     /// ends on (the lowest of all when only presentation forms do). `None` when no character maps
     /// that glyph (a glyph no feature reaches, a ligature).
     pub fn glyph_origin(&self, gid: u32) -> Option<GlyphOrigin> {
-        let index = self.gsub_index();
+        self.origin_from(gid, |at| self.gsub_index().reached.get(&at).copied())
+    }
+
+    /// Returns the source character and feature chain usable for spelling this glyph.
+    pub fn usable_glyph_origin(&self, gid: u32) -> Option<GlyphOrigin> {
+        self.origin_from(gid, |at| self.gsub_index().spelling_origins.get(&at).map(|&(tag, from, _)| (tag, Some(from))))
+            .filter(|origin| !origin.features.is_empty())
+    }
+
+    /// Follows substitution origins back to a mapped character.
+    fn origin_from(&self, gid: u32, substitution: impl Fn(u32) -> Option<(Tag, Option<u32>)>) -> Option<GlyphOrigin> {
         let mut features = vec![];
         let mut at = gid;
         for _ in 0..MAX_ORIGIN_STEPS {
-            let Some((tag, from)) = index.reached.get(&at) else { break };
-            features.push(*tag);
-            at = (*from)?;
+            let Some((tag, from)) = substitution(at) else { break };
+            features.push(tag);
+            at = from?;
         }
         let map = self.character_map()?;
-        let presentation = |c: u32| (0xFB50..=0xFDFF).contains(&c) || (0xFE70..=0xFEFF).contains(&c);
         let mut chars: Vec<u32> = map.mappings().filter(|(_, g)| g.to_u32() == at).map(|(c, _)| c).collect();
-        chars.sort_by_key(|c| (presentation(*c), *c));
+        chars.sort_by_key(|c| (is_presentation_form(*c), *c));
         let ch = chars.first().copied().and_then(char::from_u32)?;
         Some(GlyphOrigin { ch, features })
     }

@@ -2,6 +2,7 @@ use super::run::{normalize_panel, opt_bool, toolbar_double, toolbar_panel};
 use super::slots::{perspective_grid, recent_font_slot, recent_slot, saved_selection_name, saved_selection_slot, saved_view, saved_view_slot};
 use super::{Brightness, Value, VectorcraftApp};
 use crate::i18n::LangExt as _;
+use crate::panels::action_studio;
 use craft::keymap::{Chord, CommandRef};
 use craft::ui::runtime::commands;
 
@@ -455,6 +456,10 @@ pub(super) fn why_off_with_graph_selection(app: &VectorcraftApp, id: &str, graph
     if id == "path.join" {
         return vectorcraft_engine::cmd::can_join_selection(&app.session).err().map(Some);
     }
+    // The paired export needs a native folder picker. Engine commands return before ui_enabled.
+    if cfg!(target_arch = "wasm32") && id == crate::dialogs::paired_pdf::CMD {
+        return Some(None);
+    }
     if let Some(c) = vectorcraft_engine::find_command(id) {
         return match (c.enabled)(&app.session) {
             Ok(()) if matches!(id, "graph.setData" | "graph.setType" | "graph.column" | "graph.marker") => {
@@ -474,6 +479,9 @@ pub(super) fn why_off_with_graph_selection(app: &VectorcraftApp, id: &str, graph
     }
     if id == "ui.expandDialog" {
         return expand_dialog_off(app);
+    }
+    if id == action_studio::REPLAY && document_shown(app) {
+        return action_studio::replay_off_reason(app).map(Some);
     }
     (!ui_enabled(app, id, || document_shown(app))).then_some(None)
 }
@@ -510,7 +518,9 @@ fn expand_dialog_off(app: &VectorcraftApp) -> Option<Option<String>> {
 fn ui_enabled(app: &VectorcraftApp, id: &str, document_shown: impl FnOnce() -> bool) -> bool {
     match id {
         // Presentation Mode shows no panel.
-        "window.panel" | "ui.threeDMaterials" => app.ui.screen_mode < 3,
+        "window.panel" | "ui.threeDMaterials" | action_studio::OPEN_PANEL => app.ui.screen_mode < 3,
+        action_studio::PLAY_ENTRY => document_shown() && !action_studio::still_playing(app),
+        action_studio::REPLAY | action_studio::TOGGLE_RECORDING | action_studio::LIMIT => document_shown(),
         // Save is off for a clean document that already has its own file.
         "file.save" => app.session.active().is_some_and(|d| d.path.is_none() || d.converted || crate::unsaved::has_unsaved_changes(app, d)),
         // Also with no type selected, for new type.
