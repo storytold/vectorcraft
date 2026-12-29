@@ -1129,7 +1129,8 @@ fn a_shadow_painted_by_a_matrix_has_the_color_the_filter_draws() {
         assert_eq!(shadow(&d).3.to_hex(), gray, "{space}");
         // The middle of the shadow, as another renderer draws it.
         let (canvas, drawn) = (render_artboard(&d).over_white(100, 50), resvg_render(&svg(&body), 200, 120).over_white(100, 50));
-        assert!(canvas.iter().zip(drawn).all(|(a, b)| a.abs_diff(b) <= 2), "{space}: {canvas:?} {drawn:?}");
+        let off = canvas.iter().zip(drawn).map(|(a, b)| a.abs_diff(b)).max();
+        assert!(off.is_some_and(|off| off <= 2), "{space}: {canvas:?} {drawn:?}");
     }
 }
 
