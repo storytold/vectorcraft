@@ -251,7 +251,9 @@ fn adjustments_recolor_what_solids_and_bevels_are_made_from() {
             assert_ne!(want.pixel(50, 50), [255; 4], "{what}, {owner}: the square is drawn");
             for (x, y) in (0..100).flat_map(|y| (0..100).map(move |x| (x, y))) {
                 let (a, b) = (got.pixel(x, y), want.pixel(x, y));
-                assert!(a.iter().zip(&b).all(|(a, b)| a.abs_diff(*b) <= 2), "{what}, {owner}, at {x}, {y}: {a:?}, not {b:?}");
+                for (one, other) in a.into_iter().zip(b) {
+                    assert!(one.abs_diff(other) <= 2, "{what}, {owner}, at {x}, {y}: {a:?}, not {b:?}");
+                }
             }
         }
     }
