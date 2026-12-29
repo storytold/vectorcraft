@@ -7,8 +7,8 @@ use crate::cmd::globaledit::{MeshEffect, Propagation};
 use crate::swatch_state::Delivery;
 
 use super::{
-    Arc, Document, EngineError, Interaction, LastTransform, NamedStep, NodeKind, Result, Selection, Session, TOO_DEEP, Value, cmd, deselect_hidden,
-    doc_sane, objects_in_range,
+    Arc, Document, DrawMode, EngineError, Interaction, LastTransform, NamedStep, NodeKind, Result, Selection, Session, TOO_DEEP, Value, cmd,
+    deselect_hidden, doc_sane, objects_in_range,
 };
 use crate::doc_state::{DocState, kept_from, objects_only};
 use crate::interaction::TextPlace;
@@ -1448,13 +1448,16 @@ impl Session {
     /// ([`Session::edit`] keeps it as a step of its own), for the Quick Pen's own interaction
     /// (an edit made outside it ends the path it draws), and for a copy made with `object.transform` during a drag that
     /// copies (it copies the document as the drag's move left it), and for `document.patch`, which
-    /// applies beneath the drag itself, keeping what the drag changed ([`cmd::patch`]): set aside, the
-    /// drag would move again what a patch wrote back as the drag had moved it. A command that settles,
+    /// applies beneath the drag itself, keeping what the drag changed ([`Session::patch_beneath`]): set
+    /// aside, the drag would move again what a patch wrote back as the drag had moved it. A command that settles,
     /// commits or cancels the interaction, or that hands the active tool actions to apply, gets it
     /// back first ([`Session::put_back_interaction`]), as it found it.
     pub(crate) fn outside_interaction(&mut self, id: &str, params: &Value, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
-        if cmd::typing_in_progress(self) || id == cmd::patch::CMD {
+        if cmd::typing_in_progress(self) {
             return f(self);
+        }
+        if id == cmd::patch::CMD {
+            return self.patch_beneath(f);
         }
         let quick_pen = self.tool_id() == vectorcraft_tools::quickpen::ID;
         let appearance_item = self.active_appearance_item.clone();
@@ -1996,6 +1999,50 @@ impl Session {
             self.journal_rebased_preview(&mut journaled, Some(start), context, false);
         }
         self.cancel_interaction_with(false)
+    }
+
+    /// Runs a patch beneath the interaction in progress. If the patch changes where the tool's
+    /// shown preview belongs, the preview runs again. The reply keeps the revision from before
+    /// that run, so it can be older than the document's revision if the preview changes the document.
+    fn patch_beneath(&mut self, f: impl FnOnce(&mut Self) -> Result<Value>) -> Result<Value> {
+        let shown = |s: &Self| {
+            let st = s.active()?;
+            let it = st.interaction.as_ref()?;
+            (it.tool_preview && !it.preview_queued).then(|| (it.id, it.doc.clone(), st.doc.clone()))
+        };
+        let before = shown(self);
+        let r = f(self);
+        if let Some((id, began, preview)) = before
+            && shown(self).is_some_and(|(now, doc, _)| now == id && !Arc::ptr_eq(&doc, &began))
+        {
+            self.preview_where_drawn(&began, &preview);
+        }
+        r
+    }
+
+    /// Runs the tool's shown preview again if the patch changes the placement of an object it
+    /// edits or a container where it drew.
+    fn preview_where_drawn(&mut self, began: &Document, preview: &Document) {
+        let mode = self.draw_mode;
+        let inside = self.draw_inside;
+        let Some(st) = self.active_mut() else { return };
+        let Some(it) = st.interaction.as_mut() else { return };
+        let Some((cmd, p)) = &it.preview else { return };
+        let containers: Vec<_> = cmd::patch::changed_child_lists(began, preview).collect();
+        let mut placed = cmd::oncanvas::edited_on_canvas(cmd, p, &it.selection);
+        if mode == DrawMode::Inside && !containers.is_empty() {
+            // Draw Inside can create a clip group that is absent from the baseline.
+            placed.extend(inside);
+        }
+        placed.extend(containers);
+        if !cmd::oncanvas::placed_anew(placed, began, &it.doc) {
+            return;
+        }
+        it.keep_preview_on_canvas();
+        let (warn_on_snap, tool_preview) = (it.preview_warn_on_snap, it.tool_preview);
+        if let Some((cmd, p)) = it.preview.clone() {
+            self.preview_again(&cmd, &p, warn_on_snap, tool_preview);
+        }
     }
 
     /// Runs the preview `cmd` again on the document a command from outside the interaction left, and keeps its warning
