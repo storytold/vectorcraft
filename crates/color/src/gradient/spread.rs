@@ -226,7 +226,7 @@ fn inner_level(geom: &GradientGeom, kind: GradientKind, area: Rect) -> f64 {
 /// an end or at one of those crossings.
 fn diamond_least(a: Vec2, b: Vec2) -> f64 {
     let d = b - a;
-    let crossings = [(d.x != 0.0).then(|| -a.x / d.x), (d.y != 0.0).then(|| -a.y / d.y)];
+    let crossings = [(d.x != 0.0).then_some(-a.x / d.x), (d.y != 0.0).then_some(-a.y / d.y)];
     [Some(0.0), Some(1.0), crossings[0], crossings[1]]
         .into_iter()
         .flatten()

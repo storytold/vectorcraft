@@ -33,7 +33,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::objects_on_path::{CENTER, Held, ObjectsOnPath, attachable_path, held, is_objects_on_path, place};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, changed_nodes};
 
-use super::edit::{roots_of, selected_roots};
+use super::edit::{roots_in_paint_order, selected_roots};
 use super::{CommandSpec, EngineError, Result, Session, bad, check_numbers, checked_id, checked_ids_param, cmd, has_doc, has_selection};
 
 /// The id of the Objects on Path tool.
@@ -164,8 +164,8 @@ fn pivot_rotate(p: &Value, cmd: &str, pivot: u8, rotate: f64) -> Result<(u8, f64
 
 /// `ids` in their order along the path: column by column from left to right, top to bottom in each
 /// column. A column is a run of objects, taken by their left edges, that each start left of the
-/// right edge of the column so far. Objects without bounds go last. Symbol instances are measured
-/// by their art.
+/// right edge of the column so far. Objects with the same left and top edges keep the order of
+/// `ids`. Objects without bounds go last. Symbol instances are measured by their art.
 fn path_order(d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
     let symbols = d.symbol_boxes();
     let mut placed: Vec<(NodeId, Rect)> = vec![];
@@ -243,7 +243,7 @@ fn attach(s: &mut Session, p: &Value) -> Result<Value> {
     let tool_rotate = saved.get("rotate").and_then(Value::as_f64).filter(|r| r.is_finite()).map_or(0.0, |r| r.clamp(-360.0, 360.0));
     let (pivot, rotate) = pivot_rotate(p, C, tool_pivot, tool_rotate)?;
     let roots = match p.get("ids") {
-        Some(_) => roots_of(&s.doc()?.doc, checked_ids_param(s, p, "ids", C)?),
+        Some(_) => roots_in_paint_order(&s.doc()?.doc, &checked_ids_param(s, p, "ids", C)?),
         None => selected_roots(s)?,
     };
     let ids: Vec<NodeId> = roots.into_iter().filter(|id| *id != path).collect();

@@ -336,6 +336,7 @@ fn node(s: &plot::Shape, to_points: Affine) -> Node {
             offset: d.offset * PT_PER_PLU,
             align_corners: d.adaptive,
         });
+        layer.keep_in_range();
         items.push(AppearanceItem::Stroke(layer));
     }
     let mut n = Node::path(NodeId(0), PathData::from_bezpath(&path), Appearance { items, ..Appearance::default() });

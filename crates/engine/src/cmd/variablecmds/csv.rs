@@ -2,11 +2,12 @@ use super::{
     BTreeMap, BTreeSet, DataSet, DataValue, EngineError, MAX_NAME, Result, Session, Value, Variable, VariableKind, Variables, absolute_path, bad,
     json, read_file_head, str_param, variables_unlocked, write_file,
 };
+pub use vectorcraft_engine_art::utf16_order_without_mark;
+
 use crate::cmd::place::text::windows_1252;
 use crate::cmd::{MAX_GRAPH_DATA_FILE, text_param};
 
-/// Cap on a graph variable's CSV (MCP and files are untrusted).
-pub(super) const MAX_GRAPH_CSV: usize = 256 * 1024;
+pub(super) use vectorcraft_doc::graph::MAX_GRAPH_CSV;
 
 /// Caps on a datasets CSV (paths and MCP payloads are untrusted).
 const MAX_CSV_BYTES: usize = 1_048_576;
@@ -58,30 +59,6 @@ fn utf16(bytes: &[u8], le: bool) -> Option<String> {
     let (units, odd) = bytes.as_chunks::<2>();
     let units = units.iter().map(|&c| if le { u16::from_le_bytes(c) } else { u16::from_be_bytes(c) });
     char::decode_utf16(units).collect::<std::result::Result<String, _>>().ok().filter(|_| odd.is_empty())
-}
-
-/// The byte order of `bytes`, which hold NUL bytes and no byte-order mark, read as UTF-16:
-/// `Some(true)` for little-endian, or `None` when they don't read as UTF-16. At least half of the
-/// two-byte units must hold a NUL byte, as characters from U+0001 to U+00FF do; a file with fewer,
-/// such as UTF-8 or Windows-1252 text with stray NUL bytes, is refused. The byte order is the one
-/// that reads a line break (`\n` or `\r`). The other order reads one only from U+0A00 or U+0D00,
-/// so a file that reads one in both orders is refused. A file that reads none in either order (one
-/// line) is big-endian when more of its units start with a NUL byte than end with one, as
-/// characters from U+0001 to U+00FF do in that order, and little-endian otherwise. An odd last
-/// byte is left out of the count.
-pub fn utf16_order_without_mark(bytes: &[u8]) -> Option<bool> {
-    let units = bytes.as_chunks::<2>().0;
-    if units.iter().filter(|c| c.contains(&0)).count() * 2 < units.len() {
-        return None;
-    }
-    let is_line_break = |u: u16| matches!(u, 0x0A | 0x0D);
-    let lines_le = units.iter().any(|&c| is_line_break(u16::from_le_bytes(c)));
-    let lines_be = units.iter().any(|&c| is_line_break(u16::from_be_bytes(c)));
-    match (lines_le, lines_be) {
-        (true, true) => None,
-        (false, false) => Some(units.iter().filter(|c| c[0] == 0).count() <= units.iter().filter(|c| c[1] == 0).count()),
-        (_, lines_be) => Some(!lines_be),
-    }
 }
 
 /// `bytes`, which hold NUL bytes and no byte-order mark, as UTF-16 in the byte order

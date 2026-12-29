@@ -1,13 +1,16 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 
 use super::envelope::{EnvelopeKind, H_DOWN, H_LEFT, H_RIGHT, H_UP, envelope_grid, mesh_at};
 use super::warp::{WarpNet, WarpStyle, flatten_subpath, resample, uses_net, warp_point};
 use super::{
-    Affine, Anchor, Arc, Color, CubicBez, Deserialize, Node, Paint, ParamCurve, PathData, Point, Rect, Serialize, Shape, SubPath, Vec2, fifty,
-    lerp_color, one,
+    Affine, Anchor, Arc, Color, CubicBez, Deserialize, Node, NodeKind, Paint, ParamCurve, PathData, Point, Rect, Serialize, Shape, SubPath, Vec2,
+    fifty, lerp_color, one,
 };
 
+mod extent;
 mod slide;
+
+pub(super) use extent::surface_extent;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct MeshPoint {
@@ -1575,6 +1578,19 @@ impl GradientMesh {
         out
     }
 
+    /// [`Self::pieces`], or `None` when there are more than `most` of them, found out before a mesh of
+    /// more patches than that is cut at all and before pieces past `most` are kept.
+    pub fn pieces_within(&self, n: usize, most: usize) -> Option<Vec<MeshPiece>> {
+        // Each patch gives at least one piece.
+        if self.is_valid() && self.patches() > most {
+            return None;
+        }
+        let left = std::cell::Cell::new(most);
+        let reserve = |made: usize| left.get().checked_sub(made).inspect(|rest| left.set(*rest)).is_some();
+        let mut out = Vec::new();
+        self.try_piece_patches(n, &reserve, |pieces| out.extend(pieces)).then_some(out)
+    }
+
     /// Stream nonoverlapping pieces a patch at a time. Stop before tessellating the next patch
     /// if the caller cancels or cannot retain the current output.
     pub(super) fn try_piece_patches(&self, n: usize, reserve: &dyn Fn(usize) -> bool, mut emit: impl FnMut(Vec<MeshPiece>)) -> bool {
@@ -2061,9 +2077,57 @@ fn lines_around(gone: &BTreeSet<usize>) -> impl Iterator<Item = (usize, usize)> 
 // Envelopes
 // =====================================================================================
 
-/// Union of the geometric bounds of `nodes`.
+/// Union of the geometric bounds of `nodes`. A symbol instance is measured by a 20 × 20 square
+/// ([`Node::geometric_bounds`]); [`nodes_bounds_with`] measures it by its art.
 pub fn nodes_bounds(nodes: &[Arc<Node>]) -> Option<Rect> {
     nodes.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.geometric_bounds()))
+}
+
+/// [`nodes_bounds`] with each symbol instance measured by its artwork in `doc`, through turned
+/// instances nested in that artwork ([`crate::SymbolBoxes::with_exact_geometry`]). Art too complex to
+/// measure that way is measured by the boxes of its symbols' art ([`Node::geometric_bounds_with`]).
+/// An envelope is measured where it draws the symbol art it bends, which can reach past its surface,
+/// also in the art of a symbol and in the copies of a Repeat
+/// ([`crate::SymbolBoxes::with_drawn_envelopes`]).
+pub fn nodes_bounds_with(nodes: &[Arc<Node>], doc: &crate::Document) -> Option<Rect> {
+    let [bounds] = nodes_bounds_alike([nodes], doc);
+    bounds
+}
+
+/// [`nodes_bounds_with`] of each list, all measured the same way, so that their boxes compare: when
+/// one is too complex, every list is measured by the boxes of its symbols' art, and when that is too
+/// much work as well, with each envelope by its surface.
+pub fn nodes_bounds_alike<const N: usize>(lists: [&[Arc<Node>]; N], doc: &crate::Document) -> [Option<Rect>; N] {
+    // Each list has all of the work for placing copies of repeats, so equal art measures equal.
+    let measure = |symbols: &crate::SymbolBoxes| {
+        let union = |nodes: &[Arc<Node>]| nodes.iter().fold(None, |acc, c| craft_geom::union_opt(acc, c.geometric_bounds_with(symbols)));
+        lists.map(|nodes| symbols.with_all_copy_work(|| union(nodes)))
+    };
+    let (exact, quick) = (doc.symbol_boxes().with_exact_geometry(), doc.symbol_boxes());
+    let mut seen = HashSet::new();
+    let bends = lists.iter().any(|nodes| nodes.iter().any(|n| bends_symbols(n, &quick, &mut seen)));
+    let tries = if bends { [exact.with_drawn_envelopes(), quick.with_drawn_envelopes()] } else { [exact, quick] };
+    for symbols in tries {
+        let bounds = measure(&symbols);
+        if !symbols.geometric_work_limit_hit() {
+            return bounds;
+        }
+    }
+    measure(&doc.symbol_boxes())
+}
+
+/// Whether `n` holds an envelope around a symbol instance, also in the art of the symbols it shows.
+/// The symbols in `seen` have been checked. A symbol that is measured by a square
+/// ([`crate::SymbolBoxes::depth`]) has no art to bend.
+fn bends_symbols(n: &Node, symbols: &crate::SymbolBoxes, seen: &mut HashSet<String>) -> bool {
+    match &n.kind {
+        NodeKind::Envelope { content, .. } if content.iter().any(|c| crate::inline::holds_instances(c)) => true,
+        NodeKind::SymbolInstance { symbol, .. } => {
+            let art = if seen.insert(symbol.clone()) { symbols.depth(symbol).and(symbols.symbol_art(symbol)) } else { None };
+            art.is_some_and(|art| bends_symbols(art, symbols, seen))
+        }
+        _ => n.children().into_iter().flatten().any(|c| bends_symbols(c, symbols, seen)),
+    }
 }
 
 /// A `(rows+1)×(cols+1)` grid over `r` (row-major).
@@ -2083,9 +2147,9 @@ fn catmull(p0: Vec2, p1: Vec2, p2: Vec2, p3: Vec2, t: f64) -> Vec2 {
     0.5 * (2.0 * p1 + (p2 - p0) * t + (2.0 * p0 - 5.0 * p1 + 4.0 * p2 - p3) * t2 + (3.0 * p1 - p0 - 3.0 * p2 + p3) * t3)
 }
 
-/// Point map from the unit square onto a point grid (tensor-product Catmull-Rom; linear
-/// extrapolation at the borders so an undistorted grid is the identity, also past the square).
-pub(super) fn grid_eval(rows: usize, cols: usize, pts: &[Point], u: f64, v: f64) -> Point {
+/// The 4×4 points, row by row, that patch (`ri`, `ci`) of the smooth surface through a point grid
+/// is made from: its corners and the points round them, past the borders by linear extrapolation.
+fn grid_neighbors(rows: usize, cols: usize, pts: &[Point], ri: i64, ci: i64) -> [[Vec2; 4]; 4] {
     let at = |r: i64, c: i64| -> Vec2 {
         let rr = r.clamp(0, rows as i64);
         let cc = c.clamp(0, cols as i64);
@@ -2104,16 +2168,27 @@ pub(super) fn grid_eval(rows: usize, cols: usize, pts: &[Point], u: f64, v: f64)
         }
         p
     };
+    std::array::from_fn(|k| std::array::from_fn(|j| at(ri - 1 + k as i64, ci - 1 + j as i64)))
+}
+
+/// Point map from the unit square onto a point grid (tensor-product Catmull-Rom; linear
+/// extrapolation at the borders so an undistorted grid is the identity, also past the square).
+pub(super) fn grid_eval(rows: usize, cols: usize, pts: &[Point], u: f64, v: f64) -> Point {
     // Past the grid's edges the outer patches go on (art can reach past the content's box).
     let (su, sv) = (u * cols as f64, v * rows as f64);
     let (ci, ri) = ((su.floor() as i64).clamp(0, cols as i64 - 1), (sv.floor() as i64).clamp(0, rows as i64 - 1));
     let (fu, fv) = (su - ci as f64, sv - ri as f64);
-    let mut rowsv = [Vec2::ZERO; 4];
-    for (k, rv) in rowsv.iter_mut().enumerate() {
-        let r = ri - 1 + k as i64;
-        *rv = catmull(at(r, ci - 1), at(r, ci), at(r, ci + 1), at(r, ci + 2), fu);
-    }
-    catmull(rowsv[0], rowsv[1], rowsv[2], rowsv[3], fv).to_point()
+    let [a, b, c, d] = grid_neighbors(rows, cols, pts, ri, ci).map(|[a, b, c, d]| catmull(a, b, c, d, fu));
+    catmull(a, b, c, d, fv).to_point()
+}
+
+/// The Bézier net a warp of `kind` draws with over content bounds `src`: `None` for a mesh, a top
+/// object, and a warp that draws with [`warp_point`].
+fn warp_net(kind: &EnvelopeKind, src: Rect) -> Option<WarpNet> {
+    let EnvelopeKind::Warp { style, bend, h, v, horizontal, version } = kind else { return None };
+    let share = |x: &f64| x.clamp(-100.0, 100.0) / 100.0;
+    let style = WarpStyle::from_id(style).unwrap_or(WarpStyle::Arc);
+    uses_net(*version).then(|| WarpNet::new(style, share(bend), share(h), share(v), src.width(), src.height(), !*horizontal))
 }
 
 /// The surface (u, v ∈ [0,1]) an envelope of `kind` maps content onto, for content whose bounds in
@@ -2122,12 +2197,11 @@ pub(super) fn grid_eval(rows: usize, cols: usize, pts: &[Point], u: f64, v: f64)
 pub(super) fn surface_of<'a>(kind: &'a EnvelopeKind, src: Rect, frame: Affine) -> Box<dyn Fn(f64, f64) -> Point + 'a> {
     let flat = move |u: f64, v: f64| frame * Point::new(src.x0 + u * src.width(), src.y0 + v * src.height());
     match kind {
-        EnvelopeKind::Warp { style, bend, h: dh, v: dv, horizontal, version } => {
+        EnvelopeKind::Warp { style, bend, h: dh, v: dv, horizontal, .. } => {
             let st = WarpStyle::from_id(style).unwrap_or(WarpStyle::Arc);
             let b = bend.clamp(-100.0, 100.0) / 100.0;
             let (dh, dv) = (dh.clamp(-100.0, 100.0) / 100.0, dv.clamp(-100.0, 100.0) / 100.0);
-            if uses_net(*version) {
-                let net = WarpNet::new(st, b, dh, dv, src.width(), src.height(), !*horizontal);
+            if let Some(net) = warp_net(kind, src) {
                 // Content with no width or no height takes the middle of the patch along that side.
                 let (flat_u, flat_v) = (src.width() <= 0.0, src.height() <= 0.0);
                 return Box::new(move |u: f64, v: f64| {

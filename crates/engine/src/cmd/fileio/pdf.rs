@@ -16,7 +16,9 @@ use vectorcraft_pdf::{
 use vectorcraft_render::RenderOptions;
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
-use super::super::flatten::{FlattenOptions, GAPS_COVERED, GRADIENTS_RASTERIZED, OutputNotes, flatten_document_noting_in, see_through_images};
+use super::super::flatten::{
+    FlattenOptions, GAPS_COVERED, GRADIENTS_RASTERIZED, OutputNotes, flatten_document_noting_in, live_instance_warning, see_through_images,
+};
 use super::super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, str_param, switch_or, text_param};
 use super::{ArtboardPick, FormatOption, Note, note_texts, write_or_return};
 use crate::EngineError;
@@ -353,7 +355,8 @@ pub(super) fn art_page(cmd: &str, doc: &Document, p: &Value) -> Result<Option<(D
     let keeps = set.include_non_printing || set.create_layers;
     // The bounds leave template sublayers out of a layer's own fills, strokes and effects, so the
     // page, which carries no editing data, does too.
-    super::encode::art_page(cmd, &doc.without_template_sublayers(), p, |l| !keeps && matches!(l.kind, NodeKind::Layer { printable: false, .. }))
+    let left_out = |l: &Node| !keeps && matches!(l.kind, NodeKind::Layer { printable: false, .. });
+    super::encode::art_page(cmd, "pdf", &doc.without_template_sublayers(), p, false, left_out)
 }
 
 /// The warning for a PDF/X file that leaves out the document's bleed
@@ -368,7 +371,8 @@ const EDGE_TOLERANCE: f64 = 0.5;
 /// one of `artboards` (`None`: all of them) on a side where `bleed` (`[top, bottom, left, right]`
 /// in points) is set, but end before that side's bleed edge. The objects are the members of the
 /// visible layers and sublayers, a group counted as one, measured as [`drawn_bounds`] measures them
-/// and cut to the clipping paths of the layers they are on. Template layers, layers with an opacity
+/// and cut to the clipping paths of the layers they are on. Template layers, also those in groups and
+/// symbol art ([`Document::measuring_without_template_layers`]), layers with an opacity
 /// mask and, unless `non_printing`, layers whose Print option is off are left out. A side whose
 /// bleed is [`EDGE_TOLERANCE`] or less counts as having none. Each object counts once.
 pub fn short_of_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize]>, non_printing: bool) -> usize {
@@ -384,6 +388,8 @@ fn check_bleed(doc: &Document, bleed: [f64; 4], artboards: Option<&[usize]>, non
     if !check_short && !check_neighbours {
         return (0, false);
     }
+    // The pages draw no template layers, and nothing for the instances of symbols without other art.
+    let doc = &doc.measuring_without_template_layers();
     let trims: Vec<craft_geom::Rect> = match artboards {
         Some(picked) => picked.iter().filter_map(|&i| doc.artboards.get(i)).map(|a| a.rect).collect(),
         None => doc.artboards.iter().map(|a| a.rect).collect(),
@@ -471,11 +477,11 @@ fn paints(n: &Node) -> bool {
 /// What `n` draws on a page, by its visual bounds (strokes included): a group without a clipping
 /// path by the members that draw, and a clip group by the part of them inside its clipping path
 /// together with what the clipping path paints itself ([`clip_paint_drawn`]).
-/// Hidden objects, guides, objects at 0% opacity and paths that paint nothing draw nothing. Art
-/// with a brushed stroke that draws, in `n` or (outside groups) in the objects it holds, art with
-/// an opacity mask, and area type and type on a path are [`Drawn::Unknown`].
+/// Hidden objects, guides, template layers, objects at 0% opacity and paths that paint nothing draw
+/// nothing. Art with a brushed stroke that draws, in `n` or (outside groups) in the objects it
+/// holds, art with an opacity mask, and area type and type on a path are [`Drawn::Unknown`].
 fn drawn_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
-    if !n.visible || n.is_guide() || n.opacity <= 0.0 || !paints(n) {
+    if !n.visible || n.is_guide() || n.is_template() || n.opacity <= 0.0 || !paints(n) {
         return Drawn::Nothing;
     }
     // An opacity mask decides what shows of the object, and the bounds of area type and type on a
@@ -510,6 +516,9 @@ fn drawn_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Drawn {
                 Drawn::Nothing => art,
             }
         }
+        // Symbol art that is empty, at any depth of symbols, draws nothing: its instance would
+        // measure as a default square.
+        NodeKind::SymbolInstance { symbol, .. } if symbols.is_empty(symbol) => None,
         _ if vectorcraft_brush::reach_within(n) > 0.0 => return Drawn::Unknown,
         _ => n.visual_bounds_with(symbols),
     };
@@ -602,7 +611,8 @@ pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, modified: Option<i
         if !has_pasteboard_art(&art) {
             return Ok(None);
         }
-        let (mut data, lost) = editor_data(cmd, &art, vectorcraft_eps::AiVersion::Current)?;
+        // A PDF's profiles are its `output.profiles`, on the pages.
+        let (mut data, lost) = editor_data(cmd, &art, vectorcraft_eps::AiVersion::Current, false)?;
         data.editable_pdf = true;
         Ok(Some((data, lost)))
     };
@@ -621,11 +631,17 @@ pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, modified: Option<i
     Ok((bytes, notes))
 }
 
+/// How far (points) art may reach past every artboard before it counts as outside them: as far as
+/// PDF import leaves art unclipped past its page ([`vectorcraft_pdf::PAGE_EDGE_TOLERANCE`]), and a
+/// thousandth of a point for rounding.
+const PASTEBOARD_TOLERANCE: f64 = vectorcraft_pdf::PAGE_EDGE_TOLERANCE + 0.001;
+
+/// Does art of `doc` reach past every artboard by more than [`PASTEBOARD_TOLERANCE`]?
+///
 /// Measure a layer's own appearance when it paints or transforms its children. Check the
 /// children of plain layers individually so artwork on separate artboards counts separately.
-/// Tolerate rounding at the page edge, as in `Document::art_on_artboard`.
-fn has_pasteboard_art(doc: &Document) -> bool {
-    let artboards: Vec<_> = doc.artboards.iter().map(|a| a.rect.inflate(1e-6, 1e-6)).collect();
+pub(super) fn has_pasteboard_art(doc: &Document) -> bool {
+    let artboards: Vec<_> = doc.artboards.iter().map(|a| a.rect.inflate(PASTEBOARD_TOLERANCE, PASTEBOARD_TOLERANCE)).collect();
     let symbols = doc.symbol_boxes();
     let mut objects: Vec<(&Node, bool, bool)> = doc.layers.iter().map(|layer| (layer.as_ref(), true, false)).collect();
     while let Some((node, measure_drawn, ancestor_hidden)) = objects.pop() {
@@ -655,11 +671,13 @@ fn has_pasteboard_art(doc: &Document) -> bool {
     false
 }
 
-/// The text warnings for a PDF of `doc` with the options in `p`: on the pages chosen, leaving out
-/// the layers that don't print unless the PDF writes them.
+/// The text warnings for a PDF of `doc` with the options in `p`: on the pages chosen, as far as
+/// each draws the art (its bleed box: with printer's marks, the art is clipped there and type cut
+/// off short of the marks runs over the page's edge), leaving out the layers that don't print
+/// unless the PDF writes them.
 fn text_warnings(cmd: &str, doc: &Document, p: &Value) -> Result<Vec<String>> {
     let opts = options(cmd, doc, p)?;
-    let areas = vectorcraft_pdf::page_areas(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
+    let areas = vectorcraft_pdf::page_art_areas(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
     Ok(crate::cmd::fonts::export_text_warnings(doc, &pdf_art(doc, &opts.settings).layers, &areas))
 }
 
@@ -678,14 +696,22 @@ pub(super) fn encode_carrying(
 }
 
 /// The editing copy for compatible editors in the form of `version`, with any losses reported by
-/// its writer.
-pub(super) fn editor_data(cmd: &str, doc: &Document, version: vectorcraft_eps::AiVersion) -> Result<(vectorcraft_pdf::PrivateData, Vec<String>)> {
+/// its writer. `embed_profiles`: whether it carries the document's assigned profile. Colors are
+/// worked out in the document's own spaces, whichever document is in front.
+pub(super) fn editor_data(
+    cmd: &str,
+    doc: &Document,
+    version: vectorcraft_eps::AiVersion,
+    embed_profiles: bool,
+) -> Result<(vectorcraft_pdf::PrivateData, Vec<String>)> {
     let options = vectorcraft_eps::AiEditingOptions {
         title: doc.info_title().to_owned(),
         created: doc.metadata.created.or_else(vectorcraft_doc::metadata::output_time),
         version,
+        embed_profiles,
     };
-    vectorcraft_eps::ai_private_data(doc, &options).map_err(|e| bad(cmd, e))
+    let spaces = crate::cmd::colormgmt::doc_cms(doc);
+    cms::with_active(spaces, || vectorcraft_eps::ai_private_data(doc, &options)).map_err(|e| bad(cmd, e))
 }
 
 /// [`encode_carrying`] modified at `modified` (Unix seconds) when given, instead of the time of
@@ -699,6 +725,10 @@ fn encode_carrying_at(
     native: impl FnOnce() -> Result<Vec<u8>>,
     private: impl FnOnce(&Document) -> Result<Option<(vectorcraft_pdf::PrivateData, Vec<String>)>>,
 ) -> Result<(Vec<u8>, Vec<Note>)> {
+    // The pages and the editing copy draw no fill in an open path when Document Setup says so; the
+    // native document keeps it.
+    let hidden = doc.with_open_fills_hidden();
+    let doc = &*hidden;
     let mut opts = options_at(cmd, doc, p, modified.or_else(vectorcraft_doc::metadata::output_time))?;
     // Measured before the pages' background colors join the art. Only art that prints counts:
     // createLayers writes non-printing layers with /PrintState /OFF, so they count only with
@@ -716,6 +746,7 @@ fn encode_carrying_at(
     // A page the file can't hold fails the export before the thumbnails and the flattening.
     vectorcraft_pdf::check_page_sizes(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
+    let effects_left_out = vectorcraft_render::effects::group_effects_left_out();
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     if opts.settings.thumbnails {
         opts.thumbnails = thumbnails(doc, &opts).map_err(|e| pdf_error(cmd, e))?;
@@ -820,6 +851,8 @@ fn encode_carrying_at(
             notes.push(Note::loss(GAPS_COVERED));
         }
     }
+    // Convert Text to Outlines writes the type that stays as outlines too.
+    notes.extend(live_instance_warning(flat_notes.live_text && !set.advanced.outline_text, flat_notes.live_strokes).map(Note::loss));
     // The flattener, the editing data and the PDF pages can report the same loss.
     let fallback = fallback.then(|| STROKE_OUTLINE_LOBES.to_string());
     for warning in undecoded.map(str::to_owned).into_iter().chain(r.warnings).chain(fallback) {
@@ -828,10 +861,12 @@ fn encode_carrying_at(
     // Fallbacks counted outside that preparation come from the thumbnails and the editing data.
     let drawn = super::super::rasterfx::rasterize_band_warning(band_fallbacks);
     notes.extend(drawn.or(band).map(Note::loss));
+    let lost = super::super::rasterfx::group_effects_warning(effects_left_out, notes.iter().map(|n| n.text.as_str()));
+    notes.extend(lost.map(Note::loss));
     let uncut = if uncut_in_copy {
         super::super::rasterfx::uncut_strokes_warning(uncut_before)
     } else {
-        super::export::uncut_strokes_warning_over(&art, &regions, hidden == super::export::HiddenArtwork::PdfLayers, uncut_before)
+        super::export::uncut_strokes_warning_over(&art, &regions, hidden, uncut_before)
     };
     if let Some(w) = uncut {
         super::encode::add_note(&mut notes, Note::loss(w));
@@ -881,9 +916,9 @@ fn flattener_options(cmd: &str, set: &PdfSettings, p: &Value) -> Result<Option<F
 /// Resolution) and `p`'s `flattener` options over it; images with see-through pixels and colorized
 /// images, including those in pattern tiles, count as transparency. Rasterized areas are clipped to
 /// their regions and keep no alpha, and discarded overprints are dropped. → the document to write
-/// (`None`: `doc` as it is), the flattener's options when it was flattened, and whether an image
+/// (`None`: `doc` as it is), the flattener's options when it was flattened, whether an image
 /// made on the pages holds a gradient or mesh, can cover gaps in its art or misses an image that
-/// couldn't be decoded.
+/// couldn't be decoded, and whether the outline options left type or strokes on the pages.
 fn flatten_for(
     cmd: &str,
     doc: &Document,
@@ -902,7 +937,8 @@ fn flatten_for(
     let (flat, notes) = flatten_document_noting_in(doc, &o, regions)?;
     Ok(match flat {
         Some(flat) => (Some(flat), Some(o), notes),
-        None => (None, None, OutputNotes::default()),
+        // Art that stays as it is can be all the outline options find.
+        None => (None, None, notes),
     })
 }
 

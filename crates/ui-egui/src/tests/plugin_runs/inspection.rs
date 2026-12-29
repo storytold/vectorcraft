@@ -1,4 +1,5 @@
 //! Existing manually driven workers make inspection deterministic without real sleeps or threads.
+
 use super::*;
 use serde_json::Value;
 use vectorcraft_plugins::worker::FromWorker;

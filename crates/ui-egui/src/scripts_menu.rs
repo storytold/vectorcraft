@@ -98,20 +98,16 @@ impl State {
     }
 }
 
-/// The listing the menus show. One per process in the app; one per thread in unit tests, which run
-/// in parallel threads, each with its own folder.
+/// The listing the menus show. One per process in the app; one per thread in tests, which run in
+/// parallel threads, each with its own folder.
 fn state() -> MutexGuard<'static, State> {
-    #[cfg(not(test))]
-    let state: &'static Mutex<State> = {
-        static S: std::sync::OnceLock<Mutex<State>> = std::sync::OnceLock::new();
-        S.get_or_init(Default::default)
-    };
-    #[cfg(test)]
-    let state: &'static Mutex<State> = {
-        thread_local!(static S: &'static Mutex<State> = Box::leak(Box::default()));
-        S.with(|s| *s)
-    };
-    state.lock().unwrap_or_else(|e| e.into_inner())
+    #[cfg(any(test, feature = "testing"))]
+    if crate::under_test() {
+        thread_local!(static OF_THREAD: &'static Mutex<State> = Box::leak(Box::default()));
+        return OF_THREAD.with(|s| *s).lock().unwrap_or_else(|e| e.into_inner());
+    }
+    static S: std::sync::OnceLock<Mutex<State>> = std::sync::OnceLock::new();
+    S.get_or_init(Default::default).lock().unwrap_or_else(|e| e.into_inner())
 }
 
 /// The clock the notes follow, in seconds.
@@ -126,17 +122,15 @@ pub const MAX_NAMES: usize = 16_384;
 /// Leak-once interning of the names the menu shows; `None` for a new name once [`MAX_NAMES`] are
 /// kept, so renaming scripts over and over keeps the memory bounded.
 pub(crate) fn intern(s: &str) -> Option<&'static str> {
-    #[cfg(not(test))]
-    let set: &'static Mutex<std::collections::HashSet<&'static str>> = {
-        static SET: std::sync::OnceLock<Mutex<std::collections::HashSet<&'static str>>> = std::sync::OnceLock::new();
-        SET.get_or_init(Default::default)
+    type Names = Mutex<std::collections::HashSet<&'static str>>;
+    static SET: std::sync::OnceLock<Names> = std::sync::OnceLock::new();
+    let names = || SET.get_or_init(Default::default);
+    #[cfg(any(test, feature = "testing"))]
+    let names = || {
+        thread_local!(static OF_THREAD: &'static Names = Box::leak(Box::default()));
+        if crate::under_test() { OF_THREAD.with(|s| *s) } else { names() }
     };
-    #[cfg(test)]
-    let set: &'static Mutex<std::collections::HashSet<&'static str>> = {
-        thread_local!(static SET: &'static Mutex<std::collections::HashSet<&'static str>> = Box::leak(Box::default()));
-        SET.with(|s| *s)
-    };
-    let mut set = set.lock().unwrap_or_else(|e| e.into_inner());
+    let mut set = names().lock().unwrap_or_else(|e| e.into_inner());
     if let Some(v) = set.get(s) {
         return Some(v);
     }

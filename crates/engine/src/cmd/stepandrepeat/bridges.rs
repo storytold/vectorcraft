@@ -7,6 +7,7 @@ use std::hash::Hash;
 use craft_geom::PathData;
 use craft_geom::bez::{has_length, subpaths, tangent};
 use craft_geom::kurbo::{self, Affine, BezPath, ParamCurve, ParamCurveArclen, ParamCurveExtrema, ParamCurveNearest, PathSeg, Point, Rect, Vec2};
+use vectorcraft_brush::BrushLookup;
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientSpread, Paint};
 use vectorcraft_cut::{Language, MM_PER_PT};
 use vectorcraft_doc::{
@@ -81,8 +82,8 @@ impl<'a> CutPaint<'a> {
         match paint {
             // Tile art can miss the stroke after placement. Keep checking the stroke for
             // gap coverage, but require independent evidence that the retained cut is painted.
-            Paint::Pattern { pattern, .. } => {
-                if PatternPaint::new(doc, false).can_draw(pattern, 0) {
+            Paint::Pattern { pattern, xf } => {
+                if PatternPaint::new(doc, false).can_draw(pattern, *xf, 0) {
                     Self::Unverified
                 } else {
                     Self::Absent
@@ -341,11 +342,12 @@ struct PatternPaint<'a> {
     doc: &'a Document,
     canvas: bool,
     tiles: HashMap<(&'a str, usize), bool>,
+    brushes: BrushLookup,
 }
 
 impl<'a> PatternPaint<'a> {
     fn new(doc: &'a Document, canvas: bool) -> Self {
-        Self { doc, canvas, tiles: HashMap::new() }
+        Self { doc, canvas, tiles: HashMap::new(), brushes: BrushLookup::default() }
     }
 
     fn stroke_can_draw(&mut self, owner: Option<&Node>, stroke: &StrokeLayer, depth: usize) -> bool {
@@ -378,26 +380,29 @@ impl<'a> PatternPaint<'a> {
                 (stops.is_empty() && (freeform || stopless_conic_draws_as_wedges(g, fill) || path_gradient))
                     || stops.iter().any(|stop| draws(stop.opacity))
             }
-            Paint::Pattern { pattern, .. } => self.can_draw(pattern, depth),
+            Paint::Pattern { pattern, xf } => self.can_draw(pattern, *xf, depth),
             Paint::Solid { .. } => true,
         }
     }
 
-    fn can_draw(&mut self, name: &str, depth: usize) -> bool {
+    fn can_draw(&mut self, name: &str, xf: Affine, depth: usize) -> bool {
         let Some(def) = self.doc.pattern(name) else { return self.canvas };
-        if def.art.is_empty() {
+        if def.art.is_empty() || !xf.inverse().is_finite() {
             return false;
-        }
-        // The canvas uses a placeholder beyond its tile renderer's nesting limit. SVG
-        // omits paint beyond its own limit. Both also bound cyclic pattern references.
-        if depth >= if self.canvas { 3 } else { 5 } {
-            return self.canvas;
         }
         let key = (def.name.as_str(), depth);
         if let Some(&draws) = self.tiles.get(&key) {
             return draws;
         }
-        let draws = def.art.iter().any(|node| self.tile_art_can_draw(node, depth + 1, false));
+        // The canvas and SVG draw one color for tiles nested deeper. The limit also bounds cyclic
+        // pattern references.
+        let draws = if depth >= vectorcraft_doc::pattern::MAX_TILE_DEPTH as usize {
+            // `None` is the gray for art whose color isn't looked up.
+            let found = def.stand_in_paint(false, &|st| self.brushes.stroke(self.doc, st).is_some());
+            found.is_none_or(|found| !found.paint.is_none() && (self.canvas || exported_opacity(found.opacity) > 0.0))
+        } else {
+            def.art.iter().any(|node| self.tile_art_can_draw(node, depth + 1, false))
+        };
         self.tiles.insert(key, draws);
         draws
     }

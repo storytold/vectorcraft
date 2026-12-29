@@ -935,13 +935,14 @@ impl Drop for Checking {
 }
 
 /// The document's warnings for `settings` (`document.pdfSettings` with an export in memory), kept
-/// until a field, the document, the saved PDF or flattener presets, the loaded color profiles or the
-/// available fonts change, or the caller needs a scope with different read access. The export runs on a
+/// until a field, the document, the saved PDF or flattener presets, the color settings in use, the loaded color
+/// profiles or the available fonts change, or the caller needs a scope with different read access. The export runs on a
 /// worker: `None` while it runs, unless `wait`, which waits for the current check. A stale check is canceled
 /// and its result dropped. The frame waits for it to end before starting another. A caller with `wait`
 /// can replace a stale worker that has not started at once; it waits for one already in the encoder, and for one that
 /// OK or another drawing canceled. A check dropped by a closed dialog is waited for the same way. `None` also when fonts or
-/// a color profile arrived before the check ended, with a result or without one: the next call checks again.
+/// a color profile arrived or the color settings changed before the check ended, with a result or without one: the next
+/// call checks again.
 fn check<'a>(
     app: &VectorcraftApp,
     open: &'a mut SavePdfOpen,
@@ -1075,12 +1076,13 @@ impl Drop for CheckReply {
 
 /// The stamp of what [`check`] reads: the option generation and settings, the active document and its revision, the
 /// revision of the saved PDF presets (which `preset` can name) and flattener presets (which
-/// `flattenerPreset` can name), the loaded color profiles (which `output.destination` and
-/// `output.outputIntent` can name) and the available fonts (which decide what is embedded or outlined).
+/// `flattenerPreset` can name), the color settings in use and the loaded color profiles (which
+/// `output.destination` and `output.outputIntent` can name; [`crate::panels::color_key`]) and the
+/// available fonts (which decide what is embedded or outlined).
 fn summary_key(app: &VectorcraftApp, option_generation: u64, settings: &Value) -> egui::Id {
     let document = app.session.active().map(|s| (s.uid, s.revision));
     let presets = app.session.export_presets_revision();
-    let shared = (vectorcraft_color::cms::profiles_generation(), vectorcraft_text::FontDb::global().generation());
+    let shared = (crate::panels::color_key(), vectorcraft_text::FontDb::global().generation());
     egui::Id::unique((option_generation, settings.to_string(), document, presets, shared))
 }
 
@@ -1153,7 +1155,7 @@ pub(crate) fn save_summary(app: &mut VectorcraftApp, p: &Value) -> Result<Value,
     write_summary(app, None, path, &text?)
 }
 
-/// How many checks [`check_now`] runs when the fonts or the color profiles keep changing during them.
+/// How many checks [`check_now`] runs when the fonts, the color profiles or the color settings keep changing during them.
 const MAX_CHECKS: usize = 4;
 
 /// Lays out the document's type in the fonts there are now, as the next frame would, the fonts the watch of the
@@ -1164,8 +1166,9 @@ fn lay_out_in_fonts_now(app: &mut VectorcraftApp) {
 }
 
 /// The warnings of the document for `settings`, waiting for the check. A font scan or a color profile that arrives
-/// during the wait makes the result stale, so the document is laid out and checked again. So does one that arrived after
-/// the document was laid out and before its check started: the document is laid out again before its result counts.
+/// during the wait, or a change of the color settings, makes the result stale, so the document is laid out and checked
+/// again. So does one that arrived after the document was laid out and before its check started: the document is laid
+/// out again before its result counts.
 fn check_now(app: &mut VectorcraftApp, open: &mut SavePdfOpen, settings: &Value) -> Result<Vec<String>, String> {
     let scope = ScopeHandle::capture();
     lay_out_in_fonts_now(app);

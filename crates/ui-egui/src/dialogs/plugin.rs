@@ -588,7 +588,7 @@ impl PluginDialog {
     }
 
     /// Its id on the host.
-    pub(super) fn id(&self) -> DialogId {
+    pub(crate) fn id(&self) -> DialogId {
         self.id
     }
 

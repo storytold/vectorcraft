@@ -100,7 +100,6 @@ pub(crate) fn plugin_change() -> PluginChange {
     }
     let holder = STEADY.with(std::cell::Cell::get) > 0;
     let mut s = steadiness();
-    #[cfg(test)]
     changes_asked().push(std::thread::current().id());
     s.waiting += 1;
     s.holders_waiting += usize::from(holder);
@@ -116,10 +115,15 @@ pub(crate) fn plugin_change() -> PluginChange {
 }
 
 /// The threads that have asked to make a change ([`plugin_change`]).
-#[cfg(test)]
 fn changes_asked() -> std::sync::MutexGuard<'static, Vec<std::thread::ThreadId>> {
     static ASKED: std::sync::Mutex<Vec<std::thread::ThreadId>> = std::sync::Mutex::new(Vec::new());
     ASKED.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Whether the thread `id` has asked to make a change: an install or a removal it started has been made, or waits for
+/// the [`SteadyPlugins`] that other threads hold.
+pub fn change_asked(id: std::thread::ThreadId) -> bool {
+    changes_asked().contains(&id)
 }
 
 /// Waits until the thread `id` has asked to make a change, or `finished` says it ended. Fails after
@@ -127,7 +131,7 @@ fn changes_asked() -> std::sync::MutexGuard<'static, Vec<std::thread::ThreadId>>
 #[cfg(test)]
 pub(crate) fn asked(id: std::thread::ThreadId, finished: impl Fn() -> bool) {
     let start = std::time::Instant::now();
-    while !finished() && !changes_asked().contains(&id) {
+    while !finished() && !change_asked(id) {
         if start.elapsed().as_secs() >= 120 {
             panic!("waited two minutes for {id:?} to ask for its change");
         }

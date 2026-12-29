@@ -107,6 +107,8 @@ pub(super) fn opens_or_activates(id: &str) -> bool {
             | "file.newFromTemplate"
             | "edit.newDocumentFromState"
             | "file.newProfiles.edit"
+            | "library.editGraphic"
+            | "library.editText"
             | "stroke.arrowheads.edit"
             | "threeD.bevels.edit"
             | "addon.document.batchTraceFolder"
@@ -139,7 +141,7 @@ pub(crate) fn draw_shape_trail(s: &mut Session, p: &Value) -> Result<Value> {
     let mut commands = steps.to_vec();
     let label = str_param(p, "label").unwrap_or("Draw Shape Trail");
     let options = StepOptions { keep_shape_selection: true, ..StepOptions::default() };
-    let results = run_steps(s, label, options, &mut commands, &mut vec![], |_| {})?;
+    let results = run_steps(s, label, options, &mut commands, &mut vec![], None, |_| {})?;
     s.note_journal("commands", Value::Array(commands));
     Ok(json!({ "results": results }))
 }
@@ -149,7 +151,7 @@ pub(crate) fn draw_shape_trail(s: &mut Session, p: &Value) -> Result<Value> {
 /// command, script or plug-in call that ran the batch. The command depth, the preview and selection restoring flags and
 /// the notes for the batch's journal entry go back to how they were before the steps, and the selection commands held
 /// for a document switch are dropped.
-fn run_unwinding<T>(s: &mut Session, f: impl FnOnce(&mut Session) -> Result<T>) -> (Result<T>, Option<Box<dyn Any + Send>>) {
+pub(super) fn run_unwinding<T>(s: &mut Session, f: impl FnOnce(&mut Session) -> Result<T>) -> (Result<T>, Option<Box<dyn Any + Send>>) {
     let (depth, previewing, restoring_selection) = (s.depth, s.previewing, s.restoring_selection);
     let notes = (s.journal_note.clone(), s.note_depth);
     match catch_unwind(AssertUnwindSafe(|| f(s))) {
@@ -192,7 +194,8 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     // (paint defaults, drawing mode, clipboard, the copied Repeater geometry, the Repeater geometry
     // presets, the Untitled-N count, a begun undo group, the Concept to Vector jobs, the selected
     // gradient stop, midpoint and freeform point, its saved press selection, the Appearance panel's
-    // active row, the Caps Lock state and whether `view.capsLock` set it).
+    // active row, the Caps Lock state and whether `view.capsLock` set it, the snap to a marked size,
+    // whose mark is in the documents).
     // A drag or typing still in progress is a step of its own, as before Undo: the batch's steps
     // would otherwise run inside it and take its baseline as theirs (#1697).
     if s.active().is_some() && !s.previewing {
@@ -212,6 +215,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     );
     let (clipboard_copied, copies, repeater_geometry) = (s.clipboard_copied, s.copies, s.repeater_geometry_clipboard.clone());
     let repeater_presets = s.prefs.repeater_presets.clone();
+    let snap_to_size_reference = s.prefs.snap_to_size_reference;
     let repeater_last = s.repeater_last.clone();
     let gradient_marks = s.gradient_marks();
     let press_point = s.press_point;
@@ -221,27 +225,29 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     // The documents as they are now, whole: what a failed step brings back. Their art, history,
     // file, format and saved state share their data with the open ones until a step changes them.
     let start = s.docs.clone();
+    let graphic_saves = s.libraries.saves();
     let active = s.active;
     // A font scan may reflow the Type selection into another frame. On error the old drawing
     // comes back, but the available fonts do not. Keep the original tool range for that rollback.
-    let font_selection = if cmds.iter().any(|step| matches!(step["command"].as_str(), Some("text.rescanFonts" | "text.addFontFiles")))
-        && super::super::font_reflow_selection(s).is_some()
-    {
-        Some((s.tool_id(), s.tool_options(), super::super::fonts::generation()))
-    } else {
-        None
-    };
+    let font_selection =
+        if cmds.iter().any(|step| step["command"].as_str().is_some_and(crate::refreshes_fonts)) && super::super::font_reflow_selection(s).is_some() {
+            Some((s.tool_id(), s.tool_options(), super::super::fonts::generation()))
+        } else {
+            None
+        };
     let style_trail = s.script_in_run.then(|| s.script_style_trail.clone());
     // A rollback puts back the swatch renames recorded before the batch, including any its steps pushed out of the record.
     let swatch_renames = s.swatch_renames.clone();
     let opens = s.plugin_events_mark();
     s.batch_stash = Some(BatchStash::default());
     let mut grouped = Vec::new();
+    let mut live_cmds = (!s.previewing && !keep_shape_selection && s.action_studio_recording()).then(Vec::new);
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
     s.notify_text_tool("batch.begin");
     let options = StepOptions { artboard, require_save_path, keep_shape_selection };
-    let (r, panic) =
-        run_unwinding(s, |s| crate::file_access::confine(no_files.as_ref(), || run_steps(s, &label, options, &mut cmds, &mut grouped, hook)));
+    let (r, panic) = run_unwinding(s, |s| {
+        crate::file_access::confine(no_files.as_ref(), || run_steps(s, &label, options, &mut cmds, &mut grouped, live_cmds.as_mut(), hook))
+    });
     let stash = s.batch_stash.take().unwrap_or_default();
     let results = match r {
         Ok(results) => {
@@ -254,7 +260,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         }
         Err(e) => {
             s.swatch_renames = swatch_renames;
-            roll_back(s, start, &stash.docs);
+            roll_back(s, start, &stash.docs, graphic_saves);
             // The undo groups begun before the batch that a step canceled are open again, with their entries.
             if let Some(journal) = stash.journal {
                 s.journal.put_back(journal);
@@ -284,6 +290,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.draw_mode_picks, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
             (s.clipboard_copied, s.copies, s.repeater_geometry_clipboard) = (clipboard_copied, copies, repeater_geometry);
             s.prefs.repeater_presets = repeater_presets;
+            s.prefs.snap_to_size_reference = snap_to_size_reference;
             s.repeater_last = repeater_last;
             s.put_gradient_marks(gradient_marks);
             s.press_point = press_point;
@@ -391,7 +398,19 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
             o.insert("commands".into(), Value::Array(cmds));
         }
         s.note_shape_drawn("command.batch", &entry);
-        s.journal.push(("command.batch".into(), entry));
+        s.journal.push(("command.batch".into(), entry.clone()));
+        let live = if let Some(live_cmds) = live_cmds {
+            let mut e = entry;
+            if let Some(o) = e.as_object_mut() {
+                o.insert("commands".into(), Value::Array(live_cmds));
+            }
+            s.record_action_studio("command.batch", &e)
+        } else {
+            None
+        };
+        if let Some(slot) = s.journal.len().checked_sub(1) {
+            s.journal.set_live(slot, live);
+        }
     }
     Ok(json!({ "results": results }))
 }
@@ -464,7 +483,7 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
     let uid = s.doc()?.uid;
     // What a failed step brings back, as a failed batch does: the documents and the session-level
     // state the steps may change.
-    let (start, active, journaled) = (s.docs.clone(), s.active, s.journal.len());
+    let (start, active, journaled, graphic_saves) = (s.docs.clone(), s.active, s.journal.len(), s.libraries.saves());
     let saved = (
         s.paint.clone(),
         s.fill_active,
@@ -476,18 +495,15 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
         s.explicit_undo_group.clone(),
     );
     let (clipboard_copied, copies, appearance_item) = (s.clipboard_copied, s.copies, s.active_appearance_item.clone());
+    let snap_to_size_reference = s.prefs.snap_to_size_reference;
     let repeater_last = s.repeater_last.clone();
     let (gradient_marks, press_point, caps_lock) = (s.gradient_marks(), s.press_point, (s.caps_lock, s.caps_lock_set));
     let (concept_jobs, swatch_renames, opens) = (s.concept_jobs_snapshot(), s.swatch_renames.clone(), s.plugin_events_mark());
-    let refreshes_fonts = parsed.iter().any(|(id, _)| matches!(*id, "text.rescanFonts" | "text.addFontFiles"))
+    let refreshes_fonts = parsed.iter().any(|(id, _)| crate::refreshes_fonts(id))
         || preview.as_ref().is_some_and(|(id, params)| {
-            matches!(*id, "text.rescanFonts" | "text.addFontFiles")
+            crate::refreshes_fonts(id)
                 || (*id == "command.batch"
-                    && params["commands"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .any(|step| matches!(step["command"].as_str(), Some("text.rescanFonts" | "text.addFontFiles"))))
+                    && params["commands"].as_array().into_iter().flatten().any(|step| step["command"].as_str().is_some_and(crate::refreshes_fonts)))
         });
     let font_selection =
         refreshes_fonts.then(|| super::super::font_reflow_selection(s)).flatten().map(|range| (range, super::super::fonts::generation()));
@@ -510,10 +526,14 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
     });
     let (results, entry) = match r {
         Ok((results, preview, commands)) => {
+            if let (Some(before), Some(st)) = (active.and_then(|i| start.get(i)), s.active_mut()) {
+                st.document_fonts.clone_from(&before.document_fonts);
+                st.looked_for_document_fonts.clone_from(&before.looked_for_document_fonts);
+            }
             if let Some((range, generation)) = font_selection
                 && generation != super::super::fonts::generation()
             {
-                // The document was restored, but the available fonts survived the discard.
+                // The available fonts may have changed while the steps ran.
                 // Remap the restored range before the outer command's quiet font poll.
                 s.notify_text_tool("batch.rollBack");
                 if s.measure_type_in_fonts_now(true).0 {
@@ -538,7 +558,7 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Err(e) => {
             s.swatch_renames = swatch_renames;
-            roll_back(s, start, &[]);
+            roll_back(s, start, &[], graphic_saves);
             if let Some(mut trail) = style_trail {
                 trail.resources_scanned = s.script_style_trail.resources_scanned;
                 s.script_style_trail = trail;
@@ -549,6 +569,7 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
             s.sync_front_profiles();
             (s.paint, s.fill_active, s.draw_mode, s.draw_inside, s.draw_mode_picks, s.clipboard, s.untitled_counter, s.explicit_undo_group) = saved;
             (s.clipboard_copied, s.copies, s.active_appearance_item) = (clipboard_copied, copies, appearance_item);
+            s.prefs.snap_to_size_reference = snap_to_size_reference;
             s.repeater_last = repeater_last;
             s.put_gradient_marks(gradient_marks);
             s.press_point = press_point;
@@ -622,6 +643,7 @@ fn run_discarded(
         let step_error = |reason: &str| EngineError::Other(format!("batch step {index} (`{id}`) failed: {reason}"));
         let (no_files, step_require_save_path) = execution_options(step)?;
         s.defaults_only_ran = None;
+        s.weight_given_back = None;
         let selection = super::super::select::loads_paints(id, params).then(|| s.active().map(|d| d.selection.clone())).flatten();
         let (v, noted) = crate::file_access::confine(no_files.as_ref(), || s.execute_step(id, params)).map_err(|e| step_error(&e.to_string()))?;
         let ran_defaults_only = s.defaults_only_ran.is_some();
@@ -702,6 +724,7 @@ fn run_steps(
     options: StepOptions,
     cmds: &mut Vec<Value>,
     grouped: &mut Vec<BatchStepGroups>,
+    mut live_cmds: Option<&mut Vec<Value>>,
     mut hook: impl FnMut(Step<'_>),
 ) -> Result<Vec<Value>> {
     let StepOptions { artboard, require_save_path, keep_shape_selection } = options;
@@ -783,12 +806,18 @@ fn run_steps(
             // Like a top-level command, this step starts without the preceding command's
             // defaults-only guard. Ordinary batch steps keep sharing that guard.
             s.defaults_only_ran = None;
+            s.weight_given_back = None;
         }
         let selection =
             (standalone_paints && super::super::select::loads_paints(&id, &params)).then(|| s.active().map(|d| d.selection.clone())).flatten();
         // Record restoration before a tab switch when the step can run after the departing
         // selection is restored. New Document from State reads art and history, but no selection.
         s.batch_step_prefix = opens_or_activates(&id).then(Vec::new);
+        let pre_effect_rel = if live_cmds.is_some() && matches!(id.as_str(), "effect.apply" | "appearance.addEffect") {
+            crate::cmd::actionstudio::relativize_effect_origin(s, &params)
+        } else {
+            None
+        };
         s.restoring_selection = restored;
         let step = crate::file_access::confine(no_files.as_ref(), || {
             if s.replaying() && c[PREVIEW_OUTPUT_RECORDED] == true {
@@ -797,10 +826,18 @@ fn run_steps(
             s.execute_step(&id, &params)
         });
         s.restoring_selection = false;
+        let rotate_rel = if live_cmds.is_some()
+            && matches!(id.as_str(), "object.rotate" | "object.scale" | "object.reflect" | "object.shear" | "object.transform")
+        {
+            s.rotate_pivot_rel.take()
+        } else {
+            None
+        };
         let prefix = s.batch_step_prefix.take().unwrap_or_default();
         let (v, noted) = match step {
             Ok(done) => {
                 s.follow_bookmarks();
+                crate::script::note_selecting_step(s, &id, &params, &done.0);
                 done
             }
             Err(e) => match restored.then(|| skipped_restoration(&e)).flatten() {
@@ -846,6 +883,9 @@ fn run_steps(
         for (group, (command, params)) in prefix {
             let groups = selection_step_group(&command, group);
             let step = json!({ "command": command, "params": params, (RESTORED_SELECTION): true });
+            if let Some(live) = live_cmds.as_deref_mut() {
+                live.push(step.clone());
+            }
             resolved.push((step, groups));
         }
         if crate::command_sets::svg_source_unchanged(&id, &v) {
@@ -868,6 +908,9 @@ fn run_steps(
         {
             c.insert("params".into(), noted);
         }
+        if let Some(live) = live_cmds.as_deref_mut() {
+            push_live_step(live, &id, &c, rotate_rel, pre_effect_rel);
+        }
         resolved.push((c, groups));
         results.push(v);
     }
@@ -879,6 +922,42 @@ fn run_steps(
         s.active_appearance_item = appearance_item;
     }
     Ok(results)
+}
+
+/// Normalize a recorded batch step for Action Studio playback (relativizing transform origins and
+/// effect origins) and append it to `live`.
+fn push_live_step(live: &mut Vec<Value>, id: &str, step: &Value, rotate_rel: Option<[f64; 2]>, pre_effect_rel: Option<Value>) {
+    let mut live_step = step.clone();
+    let step_params = live_step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}));
+    if id == "object.transform"
+        && let Some(rotated) = crate::cmd::actionstudio::rotate_params_from_transform(&step_params, rotate_rel)
+        && let Some(obj) = live_step.as_object_mut()
+    {
+        obj.insert("command".into(), Value::String("object.rotate".into()));
+        obj.insert("params".into(), rotated);
+    } else if id == "object.transform"
+        && step_params.get("ids").is_none_or(Value::is_null)
+        && step_params.get("anchors").and_then(Value::as_bool) != Some(true)
+        && let Some([rx, ry]) = rotate_rel
+        && let Some(obj) = live_step.get_mut("params").and_then(Value::as_object_mut)
+    {
+        obj.insert("originRel".into(), json!([rx, ry]));
+    } else if matches!(id, "object.rotate" | "object.scale" | "object.reflect" | "object.shear")
+        && let Some(obj) = live_step.get_mut("params").and_then(Value::as_object_mut)
+        && obj.remove("origin").is_some()
+        && let Some([rx, ry]) = rotate_rel
+        && (rx.abs() > 1e-9 || ry.abs() > 1e-9)
+    {
+        obj.insert("originRel".into(), json!([rx, ry]));
+    } else if matches!(id, "effect.apply" | "appearance.addEffect")
+        && let Some(rel) = pre_effect_rel
+        && let Some(rel_val) = rel.get("params").and_then(|p| p.get("originRel")).cloned()
+        && let Some(inner) = live_step.get_mut("params").and_then(|p| p.get_mut("params")).and_then(Value::as_object_mut)
+    {
+        inner.remove("origin");
+        inner.insert("originRel".into(), rel_val);
+    }
+    live.push(live_step);
 }
 
 /// Why the save command `id` wrote no file, from its `reply`, which holds the bytes instead; none
@@ -934,12 +1013,19 @@ fn selection_step_group(id: &str, group: Option<u64>) -> BatchStepGroups {
 /// history, file, format and saved state again (#1697: undoing the batch's interaction alone left
 /// a Save As step's new file and an Undo step's history in place). Files the steps wrote stay
 /// written. Lock Guides, Lock Slices and Hide Slices stay as the steps left them, and the guides
-/// and slices they keep from being selected are deselected.
-fn roll_back(s: &mut Session, start: Vec<DocState>, stash: &[DocState]) {
+/// and slices they keep from being selected are deselected. `graphic_saves` is the count of saves to
+/// library graphics and text items before the batch.
+fn roll_back(s: &mut Session, start: Vec<DocState>, stash: &[DocState], graphic_saves: u64) {
     let open = std::mem::take(&mut s.docs);
     s.docs = start;
     for st in &mut s.docs {
         let (mut newest, mut rollbacks, mut replaced) = (st.revision, st.rollbacks, false);
+        // The library keeps what a step saved to it, from this document or from another one opened
+        // from the same item, and stays without an item a step deleted, so the restored document of
+        // that item holds art or text that is saved nowhere.
+        if s.libraries.opened(st) && !s.libraries.holds_art_of(st, graphic_saves) {
+            st.mark_unsaved();
+        }
         for reached in open.iter().chain(stash).filter(|d| d.uid == st.uid) {
             newest = newest.max(reached.revision);
             rollbacks = rollbacks.max(reached.rollbacks);

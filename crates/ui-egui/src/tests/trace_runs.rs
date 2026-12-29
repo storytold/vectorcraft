@@ -348,3 +348,26 @@ fn the_progress_window_shows_a_trace() {
     wait(&mut app);
     assert_eq!(undos(&app), before + 1, "it went on");
 }
+
+/// A trace that ended waits for an edit under way to end, and its progress window stays away
+/// meanwhile, so the edit can end.
+#[test]
+fn the_progress_window_of_a_trace_waits_for_an_edit() {
+    let mut app = app();
+    app.now_override = Some(0.0);
+    let ctx = crate::testing::ui_context();
+    let before = undos(&app);
+    crate::menus::invoke(&mut app, "imageTrace.make", json!({"preset": "Default"}));
+    app.trace_runs.running[0].started -= DELAY;
+    assert!(trace_runs::wait_until_done(&mut app, WAIT), "the trace ended");
+    app.session.begin_interaction("Preview").unwrap();
+    trace_runs::poll(&mut app);
+    assert_eq!((app.trace_runs.running.len(), undos(&app)), (1, before), "held while the edit is under way");
+    progress(&mut app, &ctx, 0.0); // a new window measures itself unseen first
+    assert_eq!(progress(&mut app, &ctx, 0.05), "", "the window would block the input that ends the edit");
+    app.session.cancel_interaction().unwrap();
+    progress(&mut app, &ctx, 0.1);
+    assert!(progress(&mut app, &ctx, 0.15).contains("Tracing the image…"), "shown once the edit ended");
+    wait(&mut app);
+    assert_eq!(undos(&app), before + 1);
+}

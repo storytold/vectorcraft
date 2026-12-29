@@ -1,5 +1,5 @@
 use super::*;
-use craft::platform::logs::{Filter, KEEP, LogFile, MAX_FILE_BYTES, MAX_PENDING, Sink, format_line, rotate};
+use craft::platform::logs::{KEEP, LogFile, MAX_FILE_BYTES, MAX_PENDING, Sink, format_line, rotate};
 use log::LevelFilter;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, UNIX_EPOCH};
@@ -31,6 +31,29 @@ fn temp_dir(tag: &str) -> TestPath {
 
 fn read(path: &Path) -> String {
     std::fs::read_to_string(path).expect("read log")
+}
+
+/// The HTTP client asks `enabled` before it writes, and a record can come without asking, so both are refused, however
+/// `RUST_LOG` names the target.
+#[test]
+fn no_filter_logs_what_the_http_client_sends_and_receives() {
+    use log::{Level, Log as _, Metadata, Record};
+    let dir = temp_dir("secrets");
+    for spec in ["trace", "ureq_proto::util=trace,ureq::util=trace", "ureq_proto*=trace,ureq*=trace"] {
+        let logger = SafeLogger(AppLogger::new(NAMES, Filter::parse(spec), false));
+        let path = logger.0.attach_dir(&dir).unwrap();
+        let log = |target: &str, level: Level, text: &str| {
+            logger.log(&Record::builder().target(target).level(level).args(format_args!("{text}")).build());
+            logger.enabled(&Metadata::builder().target(target).level(level).build())
+        };
+        assert!(!log("ureq_proto::util", Level::Trace, "raw-bytes"), "{spec}");
+        assert!(!log("ureq_proto::util", Level::Debug, "raw-bytes"), "{spec}");
+        assert!(!log("ureq::util", Level::Trace, "whole-address"), "{spec}");
+        assert!(log("ureq::util", Level::Debug, "short-address"), "{spec}");
+        let written = read(&path);
+        assert!(written.contains("short-address"), "{written}");
+        assert!(!written.contains("raw-bytes") && !written.contains("whole-address"), "{written}");
+    }
 }
 
 #[test]

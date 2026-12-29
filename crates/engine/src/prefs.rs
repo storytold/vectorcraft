@@ -100,12 +100,15 @@ pub struct Prefs {
     /// General › Repeat › Preview in Radial and Mirror Repeat Options (off by default).
     /// Adds the Preview checkbox to Radial and Mirror Repeat Options.
     pub repeat_preview_radial_mirror: bool,
-    /// General › Repeat › Resize Repeater Grids by Changing the Copy Count (off by default). On,
-    /// stretching a Repeater with Grid geometry and no template (with its bounding box, turned or
-    /// not, the Scale tool or the Transform panel's W and H) resizes only its boundary: the cells
-    /// keep their size and spacing, so more or fewer copies fit, and Fixed Tile Count fits the steps
-    /// to the new boundary ([`vectorcraft_doc::Scaling::repeater_extent`]). Off, the whole Repeater
-    /// scales, copies included.
+    /// Resize Repeater Grids by Changing the Copy Count (off by default): what new Repeaters start with as their own
+    /// Resize Changes Copy Count option in the Repeater panel
+    /// ([`vectorcraft_doc::repeater::RepeaterGrid::resize_changes_count`]). The panel sets it while no Repeater is
+    /// selected. A Repeater saved before that option existed follows it until a stretch by it, or a change of the
+    /// Repeater's options or geometry, gives the Repeater an option of its own. On, stretching a
+    /// Repeater with Grid geometry and no template (with its bounding box, turned or not, the Scale tool or the
+    /// Transform panel's W and H) resizes only its boundary: the cells keep their size and spacing, so more or fewer
+    /// copies fit, and Fixed Tile Count fits the steps to the new boundary
+    /// ([`vectorcraft_doc::Scaling::repeater_extent`]). Off, the whole Repeater scales, copies included.
     pub repeater_resize_changes_count: bool,
     pub use_precise_cursors: bool,
     pub show_tool_tips: bool,
@@ -121,10 +124,15 @@ pub struct Prefs {
     /// default.
     pub run_startup_scripts: bool,
     pub anti_aliased_artwork: bool,
-    /// General › Gradients › Show Contour Gradient Type.
+    /// General › Gradients › Show Contour Gradient Type: the Gradient and Properties panels offer
+    /// the Contour type. Off, they show it only for a paint that is a contour gradient. Commands
+    /// take contour gradients either way.
     pub show_contour_gradient: bool,
     pub select_same_tint_percent: bool,
     pub show_home_screen: bool,
+    /// Action Studio panel menu › Record on Start (off by default): newly opened or created
+    /// documents begin with Action Studio recording active instead of paused.
+    pub action_studio_auto_record: bool,
     /// General › New Document › Offer a Clipboard Preset Sized to Copied Art (off by default): New
     /// Document lists a Clipboard card the size of the art on the internal clipboard, opens on it,
     /// and marks the cards smaller than that art. The clipboard is read when the dialog opens.
@@ -159,6 +167,10 @@ pub struct Prefs {
     /// Artboard Options › Convert to Artboards Offset, in points: how far outside an object's bounds
     /// Convert to Artboards puts each edge of its artboard; negative, how far inside.
     pub convert_to_artboards_offset: f64,
+    /// Artboards Panel Click Selects the Artboard Tool: a plain click on an unlocked artboard's row in the
+    /// Artboards panel also chooses the Artboard tool. Off (the default), the click makes the artboard active and
+    /// keeps the tool in use.
+    pub artboards_panel_selects_tool: bool,
     /// Use the application checkerboard colors and size for a visible transparency grid.
     pub transparency_grid_override: bool,
     pub transparency_grid_size: GridSize,
@@ -212,6 +224,11 @@ pub struct Prefs {
     /// spectrum pick or a hex value) stores whole percents. Off, they show and take up to two decimals. Colors already
     /// in the document keep their values.
     pub whole_ink_percents: bool,
+    /// General › Show Selection Count in Control Bar (off by default; #15375). On, when two or
+    /// more objects are selected, the Control bar prefixes its object label with the selection
+    /// count in parentheses (e.g. `(2) Mixed Objects`, `(5) Polygon`), counting each group as one
+    /// object. Off, the label omits the count.
+    pub show_selection_count_in_control_bar: bool,
     /// A two-finger rotation on a Mac trackpad turns the view about the pointer once it reaches 5°.
     pub trackpad_rotate_view: bool,
     /// Space pans with pointer motion alone instead of requiring a drag, off by default.
@@ -258,9 +275,9 @@ pub struct Prefs {
     /// Select the objects the drawing and type tools and their click-to-size dialogs make (on by
     /// default); off, the selection from before stays.
     pub select_newly_drawn_objects: bool,
-    /// When using the Scissors tool with Shift+Alt, split an open path's variable-width profile
-    /// between the two pieces or rotate a closed path's profile so widths stay in place (off by
-    /// default); off, Shift+Alt adds an anchor point like Alt.
+    /// Stored for older preferences files and scripts; nothing reads it. Shift+Alt with the Scissors
+    /// tool always splits an open path's variable-width profile between the two pieces or rotates a
+    /// closed path's profile, so widths stay in place.
     pub scissors_cut_width_profile: bool,
     /// Select an unselected path (or compound path) when the Width tool or its Width Point Edit
     /// dialog modifies its variable-width stroke (off by default); off, the selection from before
@@ -280,6 +297,12 @@ pub struct Prefs {
     pub ctrl_click_selects_behind: bool,
     pub keep_drawing_tool_during_selection_hold: bool,
     pub zoom_to_selection: bool,
+    /// Selection & Anchor Display › Arrow Keys Nudge Artwork After a Click in the Layers Panel (VectorCraft's own, off
+    /// by default): a click on a row of the Layers panel leaves the arrow keys with the canvas, where they nudge the
+    /// selected art. Off, they move the highlight through the rows. A click there that selects art leaves them with the
+    /// canvas either way, and a click after it on the square or circle of a row with no art to select leaves them there
+    /// unless Tab gave them to the rows in between.
+    pub arrow_keys_nudge_after_layers_click: bool,
     pub move_locked_with_artboard: bool,
     /// Selection & Anchor Display › Keep Handle Angles When Reshaping Segments: the default of the
     /// `keepAngles` param of `path.reshapeSegment` and `object.blend.spine.reshapeSegment` (a curved
@@ -291,6 +314,10 @@ pub struct Prefs {
     /// Selection Cmd/Ctrl-drag of a direction handle scales both handles of its anchor by one
     /// factor, each on its own line. Off (the default), it mirrors the opposite handle.
     pub cmd_drag_scales_handles: bool,
+    /// Selection & Anchor Display › Alt-Drag Keeps the Copy When Alt Is Released First: on, a drag
+    /// that has shown a copy keeps it when Alt is let go before the mouse button. Off (the
+    /// default), Alt at the release of the button decides between a copy and a move.
+    pub alt_drag_keeps_copy: bool,
     pub anchor_size: u32,
     pub handle_style: String,
     pub highlight_anchors_on_hover: bool,
@@ -368,7 +395,8 @@ pub struct Prefs {
     // Smart Guides
     /// Allow View snapping during tool gestures without changing individual modes.
     pub allow_snapping: bool,
-    /// Snap selection resizes to a size marked in the current document.
+    /// Snap selection resizes to a size marked in the current document. `select.markSizeReference` turns it on, and
+    /// `select.clearSizeReference` turns it off when no open document has a marked size left.
     pub snap_to_size_reference: bool,
     /// With Smart Guides on, snap to the edges and centers of the shown user slices.
     pub snap_to_slices: bool,
@@ -384,7 +412,10 @@ pub struct Prefs {
     pub type_path_angle_ticks: bool,
     pub anchor_path_labels: bool,
     pub measurement_labels: bool,
+    /// Kept for saved preferences and `prefs.set`; nothing reads it. Shift and Alt over a curve always show its normals
+    /// with the Measure & Inspect tool.
     pub measure_curve_normals: bool,
+    /// Measure & Inspect Tool Options › Curve Normal Divisions: the equal steps of a segment that Shift shows normals at.
     pub measure_curve_normal_divisions: u32,
     pub spacing_guides: bool,
     pub drawing_spacing_guides: bool,
@@ -423,6 +454,10 @@ pub struct Prefs {
     /// keeps it with the folder.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fonts_folder_confined: Option<ConfinedFolder>,
+    /// Type › Fonts › Load fonts from the document's Fonts folder: a document that opens without
+    /// some of its fonts uses the exact matches in the Fonts folder next to it while it is open
+    /// ([`crate::cmd::documentfonts`]). Off by default.
+    pub load_document_fonts: bool,
     // Plug-ins & Scratch Disks
     pub plugins_folder: String,
     /// `fonts_folder_confined` for `plugins_folder`.
@@ -446,7 +481,8 @@ pub struct Prefs {
     /// User Interface › Color Scheme: "modern" (with the accent above) or "classic" (neutral
     /// greys and a blue accent, the default).
     pub ui_color_scheme: String,
-    /// User Interface › Contrast: standard or high contrast for interface chrome.
+    /// User Interface › Contrast: "standard" (the default) or "high" contrast for interface chrome, or "system" for the
+    /// contrast the system's settings ask for.
     pub ui_contrast: String,
     pub canvas_color: String,
     /// User Interface > Show Artboard Shadows: draw the shadow around each artboard in normal Preview.
@@ -481,7 +517,10 @@ pub struct Prefs {
     pub tool_icon_size: String,
     pub open_documents_as_tabs: bool,
     pub large_tabs: bool,
-    /// User Interface › Document Tabs › Regular-Width Tab Titles. Off by default. This changes standard-size tab titles
+    /// User Interface › Document Tabs › Compact Tabs. Off by default. Makes standard-size document tabs and panel tabs
+    /// shorter to save vertical space; Large Tabs keep their height.
+    pub compact_tabs: bool,
+    /// User Interface › Document Tabs › Regular-Width Tab Titles. Off by default. This changes document tab titles
     /// to the semibold label face on builds that embed the condensed tab-title face.
     pub regular_width_tab_titles: bool,
     /// Use fixed labels with checkmarks for menu rows that toggle a state.
@@ -543,11 +582,18 @@ pub struct Prefs {
     /// file's name and the Preset list of the format rows. Off by default; off, the dialog shows
     /// only its standard controls.
     pub export_for_screens_extended: bool,
-    /// File Handling › Export Selection: one asset per object; an object inside another selected
-    /// object is part of that object's asset. The default for `multiple` when File › Export
-    /// Selection is invoked without that parameter. Off by default.
+    /// File › Export Selection… makes one asset per object; an object inside another selected
+    /// object is part of that object's asset. The default for `multiple` when `file.exportSelection`
+    /// is run without that parameter. It has no row in the Preferences window: File › Export
+    /// Selection as Multiple Assets… makes one asset per object whatever it says. Off by default.
     #[serde(deserialize_with = "saved_true")]
     pub export_selection_per_object: bool,
+    /// File Handling › Warn When Type Runs Over an Artboard's Edge: an export that crops to its
+    /// pages or artboards (PDF, EPS and SVG of chosen artboards, EMF, HP-GL, the raster formats)
+    /// warns about the type whose glyphs run over the edge of one, as the part past the edge isn't
+    /// drawn, naming the objects (#3784). Off by default; off, no type is measured.
+    #[serde(deserialize_with = "saved_true")]
+    pub warn_type_over_artboard_edge: bool,
     pub autosave_recovery: bool,
     pub autosave_interval: u32,
     pub recovery_folder: String,
@@ -959,6 +1005,12 @@ impl Prefs {
             }
             out["svgSizing"] = serde_json::json!("standard");
         }
+        if self.load_document_fonts && out.get("loadDocumentFonts").is_none_or(serde_json::Value::is_null) {
+            if !out.is_object() {
+                out = serde_json::json!({});
+            }
+            out["loadDocumentFonts"] = serde_json::json!(true);
+        }
         out
     }
 
@@ -999,6 +1051,7 @@ impl Default for Prefs {
             show_contour_gradient: false,
             select_same_tint_percent: false,
             show_home_screen: true,
+            action_studio_auto_record: false,
             new_document_clipboard_preset: false,
             use_preview_bounds: false,
             align_optical_centers: false,
@@ -1010,6 +1063,7 @@ impl Default for Prefs {
             fade_region_outside_artboard: true,
             artboard_update_while_dragging: true,
             convert_to_artboards_offset: 0.0,
+            artboards_panel_selects_tool: false,
             transparency_grid_override: false,
             transparency_grid_size: GridSize::default(),
             transparency_grid_color1: GRID_COLOR_PRESETS[0].1[0].to_hex(),
@@ -1029,6 +1083,7 @@ impl Default for Prefs {
             alt_selects_menu_bar: false,
             scrub_numeric_fields: true,
             whole_ink_percents: false,
+            show_selection_count_in_control_bar: false,
             trackpad_rotate_view: true,
             pan_with_space_without_click: false,
             hold_tool_keys: true,
@@ -1053,9 +1108,11 @@ impl Default for Prefs {
             ctrl_click_selects_behind: true,
             keep_drawing_tool_during_selection_hold: false,
             zoom_to_selection: true,
+            arrow_keys_nudge_after_layers_click: false,
             move_locked_with_artboard: false,
             reshape_keeps_handle_angles: false,
             cmd_drag_scales_handles: false,
+            alt_drag_keeps_copy: false,
             anchor_size: 3,
             handle_style: s("solid"),
             highlight_anchors_on_hover: true,
@@ -1112,7 +1169,7 @@ impl Default for Prefs {
             anchor_path_labels: true,
             measurement_labels: true,
             measure_curve_normals: false,
-            measure_curve_normal_divisions: 20,
+            measure_curve_normal_divisions: vectorcraft_tools::addons::measure_inspect::DIVISIONS,
             spacing_guides: true,
             drawing_spacing_guides: false,
             distance_guides: true,
@@ -1138,6 +1195,7 @@ impl Default for Prefs {
             hyphenation_exceptions: String::new(),
             fonts_folder: String::new(),
             fonts_folder_confined: None,
+            load_document_fonts: false,
             plugins_folder: String::new(),
             plugins_folder_confined: None,
             plugin_zip_archives: false,
@@ -1163,6 +1221,7 @@ impl Default for Prefs {
             tool_icon_size: s("regular"),
             open_documents_as_tabs: true,
             large_tabs: false,
+            compact_tabs: false,
             regular_width_tab_titles: false,
             menu_toggle_checkmarks: false,
             ui_scaling: 1.0,
@@ -1185,6 +1244,7 @@ impl Default for Prefs {
             export_as_raster_options: false,
             export_for_screens_extended: false,
             export_selection_per_object: false,
+            warn_type_over_artboard_edge: false,
             autosave_recovery: true,
             autosave_interval: 2,
             recovery_folder: String::new(),

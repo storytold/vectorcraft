@@ -479,7 +479,8 @@ fn pdf_layers_stay_with_a_linearised_file() {
     // The optional content groups open the document: they come first, with the catalog.
     let text = String::from_utf8_lossy(&r.bytes);
     let at = text.find("/OCGs[").unwrap() + 6;
-    let ocgs: Vec<u32> = text[at..at + text[at..].find(']').unwrap()].split(" 0 R").filter_map(|n| n.trim().parse().ok()).collect();
+    let numbers = text[at..at + text[at..].find(']').unwrap()].split(" 0 R").map(str::trim).filter(|n| !n.is_empty());
+    let ocgs: Vec<u32> = numbers.map(|n| n.parse().unwrap()).collect();
     assert!(ocgs.len() == 2 && ocgs.iter().all(|n| l.first_part.contains(n)), "{ocgs:?}");
     assert_eq!(l.pages.len(), 3);
     let back = import(&r.bytes).unwrap();

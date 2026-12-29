@@ -39,6 +39,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::host::{HeldOptions, open_held_with};
 use super::preview::LivePreview; // PLAN: assumed path of wg.A20's `LivePreview`
+use super::tool_options::{length_value, set_reference};
 use super::transform::{add_object_options, add_scale_options, with_scale_options}; // PLAN: assumed (app, &DialogFields, ..) forms of od.OS6
 use crate::VectorcraftApp;
 
@@ -247,6 +248,9 @@ const MODE: &str = "__mode";
 const SEEN: &str = "__seen";
 /// The width and height the selected objects share ([`shared_size`]), kept for the set-time rule.
 const SHARED: [&str; 2] = ["__sharedH", "__sharedV"];
+/// The farthest the Move fields go ([`MoveLimit`]), kept for the set-time rule. The Transform effect holds none: its
+/// limit is [`STANDARD_MOVE_LIMIT`].
+const MOVE_LIMIT: &str = "__moveLimit";
 
 /// The link and mode rules, run before every pass and before a confirm or an automation set: a
 /// switch to Absolute shows the size the objects share, a turned link or a mode switch takes the
@@ -297,16 +301,29 @@ fn shared_of(f: &DialogFields) -> Shared {
     (f.number(SHARED[0]), f.number(SHARED[1]))
 }
 
-/// The Transform row's set-time rule: automation's value is written as the row keeps it (a size may come as text in a
-/// unit, "10 mm"), then the link and mode rules run as before a pass, so a switch to Absolute shows the shared size and
-/// a scale set with the link on sets the other.
+/// The set-time rule of the numbers in the Scale, Move and Rotate groups: a distance or a size takes a length
+/// ([`length_value`]). A scale or an angle takes a number, or text that is one, and refuses a length's unit. A number
+/// past the limit of its field in [`rows`] is refused.
+pub(super) fn set_group_number(f: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    let plain = |value: &Value| value.as_f64().or_else(|| vectorcraft_doc::parse_number(value.as_str()?.trim()));
+    let (number, limit) = match key {
+        "scaleH" | "scaleV" => (plain(&value), MAX_SCALE),
+        "rotate" => (plain(&value), f64::MAX),
+        "moveH" | "moveV" => (length_value(&value), f.number(MOVE_LIMIT).unwrap_or(STANDARD_MOVE_LIMIT)),
+        _ => (length_value(&value), MAX_ABSOLUTE),
+    };
+    f.set(key, number.filter(|number| number.abs() <= limit).ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?);
+    Ok(())
+}
+
+/// The Transform row's set-time rule: automation's value is written as the row keeps it ([`set_group_number`]), then
+/// the link and mode rules run as before a pass, so a switch to Absolute shows the shared size and a scale set with the
+/// link on sets the other.
 fn set_from_outside(f: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
-    let refused = || FieldRefusal::Rejects(&value).message(key);
-    match (&value, matches!(key, "relative" | LINK)) {
-        (Value::Bool(on), true) => f.set(key, *on),
-        (Value::Number(n), false) => f.set(key, n.as_f64().ok_or_else(refused)?),
-        (Value::String(text), false) => f.set(key, vectorcraft_doc::Unit::Points.parse(text).ok_or_else(refused)?),
-        _ => return Err(refused()),
+    if matches!(key, "relative" | LINK) {
+        f.set(key, value.as_bool().ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?);
+    } else {
+        set_group_number(f, key, value)?;
     }
     apply_links(f, shared_of(f));
     Ok(())
@@ -528,18 +545,13 @@ fn dialog_params(lengths: LengthUnits, move_limit: MoveLimit) -> Vec<Param> {
                 Ok(())
             })
             .full_width(),
-        Param::custom("reference", tl!("Reference Point"), |ui, f, _| labelled_reference_point(ui, f))
-            .on_set(|f, key, value| {
-                let at = value.as_i64().filter(|at| (0..=8).contains(at)).ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?;
-                f.set(key, at);
-                Ok(())
-            })
-            .full_width(),
+        Param::custom("reference", tl!("Reference Point"), |ui, f, _| labelled_reference_point(ui, f)).on_set(set_reference).full_width(),
     ]
 }
 
-/// The dialog over `fields`, after the link and mode rules.
+/// The dialog over `fields`, after the link and mode rules and with the Move limit of now.
 fn form(fields: &mut DialogFields, shared: Shared, lengths: LengthUnits, move_limit: MoveLimit) -> ParamDialog<'_> {
+    fields.set(MOVE_LIMIT, move_limit.get());
     apply_links(fields, shared);
     ParamDialog::new(KEY, tl!("Transform Each"), dialog_params(lengths, move_limit))
         .values(Bind::bound(fields))
@@ -632,6 +644,15 @@ fn ok(app: &mut VectorcraftApp, ctx: &egui::Context, result: &ParamResult) -> Re
     Ok(())
 }
 
+/// Each frame and before a dialog request of automation: the Move limit follows the canvas the opening document has now.
+pub(crate) fn sync(app: &VectorcraftApp) {
+    if let Some(open) = app.object_dialogs.each.as_ref().filter(|open| open.in_source(app))
+        && let Some(active) = app.session.active()
+    {
+        open.move_limit.follow(&active.doc);
+    }
+}
+
 /// Each frame: previews the dialog's values while Preview is on, and turns a press of Copy into a
 /// confirm that copies.
 pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
@@ -643,9 +664,6 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         return;
     };
     if in_source && let Some(mut open) = app.object_dialogs.each.take() {
-        if let Some(active) = app.session.active() {
-            open.move_limit.follow(&active.doc);
-        }
         let tool_resets = app.session.tool_resets();
         if open.preview_tool_resets == tool_resets || !app.session.in_interaction() {
             if open.preview_tool_resets != tool_resets {
@@ -835,6 +853,49 @@ mod tests {
         assert_eq!(entered_move("infinite", "infinite"), 1.8e9);
         assert_eq!(entered_move("standard", "infinite"), 1.8e9, "the limit follows the canvas");
         assert_eq!(entered_move("infinite", "standard"), 1.0e7, "the limit follows the canvas");
+    }
+
+    /// Automation's numbers stay within the limits of the fields, and Move's follows the canvas as the field's does.
+    #[test]
+    fn set_refuses_a_number_past_the_limit_of_its_field() {
+        let (app, _) = square_app();
+        let mut h = start(app);
+        open(h.state_mut());
+        set(&mut h, "preview", json!(false));
+        h.run_steps(2);
+        let refused = |h: &Harness, key: &str, value: Value| {
+            let (ctx, id) = (h.ctx.clone(), id(h));
+            let answer = h.state().dialogs().unwrap().with(|host| host.set_json_field(&ctx, id, key, value.clone()));
+            assert_eq!(answer, Err(format!("`{key}` can't take {value}")));
+        };
+        for (key, value) in [
+            ("moveH", json!(2.0e7)),
+            ("moveV", json!("-20000000 pt")),
+            ("scaleH", json!(100_001)),
+            ("scaleV", json!("-100001")),
+            ("absH", json!(1.1e7)),
+            ("absV", json!(-1.1e7)),
+        ] {
+            refused(&h, key, value);
+        }
+        assert_eq!(["moveH", "moveV", "scaleH", "scaleV"].map(|key| number(&h, key)), [0.0, 0.0, 100.0, 100.0]);
+        set(&mut h, "moveV", json!(-1.0e7));
+        set(&mut h, "scaleH", json!("50\n"));
+        assert_eq!((number(&h, "moveV"), number(&h, "scaleH")), (-1.0e7, 50.0));
+
+        // A request sees the canvas a request before it set, with no frame between them.
+        let mut on_canvas = |canvas: &str, value: f64| {
+            let app = h.state_mut();
+            app.session.execute("document.setup", &json!({"canvas": canvas})).unwrap();
+            crate::testing::control_reply(app, "ui.dialog.set", json!({"field": "moveH", "value": value}))
+        };
+        let taken = on_canvas("infinite", 1.8e9);
+        assert_eq!(taken["ok"], true, "{taken}");
+        let past = on_canvas("infinite", 2.1e9);
+        assert_eq!(past["error"], "`moveH` can't take 2100000000.0", "{past}");
+        let past = on_canvas("standard", 1.8e9);
+        assert_eq!(past["error"], "`moveH` can't take 1800000000.0", "{past}");
+        assert_eq!(number(&h, "moveH"), 1.8e9, "a refused value leaves the one before");
     }
 
     fn confirm(h: &mut Harness) {

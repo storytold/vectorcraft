@@ -7,6 +7,9 @@
 use crate::NodeId;
 use crate::node::Node;
 
+/// The name of an Image Trace object: a group of this name whose first member is its source image.
+pub const TRACE_NAME: &str = "Image Trace";
+
 /// The key of an Image Trace object's `trace` settings that names the objects its trace made.
 pub const TRACE_MADE: &str = "made";
 

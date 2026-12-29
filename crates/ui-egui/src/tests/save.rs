@@ -1,48 +1,15 @@
 //! The File menu around saving, in the app: Revert's confirmation, Show in Folder and documents
 //! reopening at their saved view.
 
-use std::cell::RefCell;
-use std::rc::Rc;
-
-use craft_geom::Point;
 use serde_json::json;
 use vectorcraft_engine::Session;
 
+use super::panel_harness::Panel;
 use super::picks::{self, answer_dialog, answer_replace, cancel_dialog, open_dialogs, scripted};
 use crate::dialogs::confirm;
 use crate::{Services, VectorcraftApp, io, menus};
 
-/// An app that reads and writes real files.
-fn app() -> VectorcraftApp {
-    let services = Services {
-        read: Some(Box::new(|p: &str| std::fs::read(p).map_err(|e| e.to_string()))),
-        write: Some(Box::new(|p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string()))),
-        ..Default::default()
-    };
-    crate::testing::windowed(VectorcraftApp::new(Session::new(), services))
-}
-
-/// A fresh folder for one test.
-fn dir(tag: &str) -> std::path::PathBuf {
-    let d = std::env::temp_dir().join(format!("vc-ui-save-{tag}-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&d);
-    std::fs::create_dir_all(&d).unwrap();
-    d
-}
-
-fn rect(app: &mut VectorcraftApp) {
-    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
-}
-
-fn objects(app: &VectorcraftApp) -> usize {
-    app.session.doc().unwrap().doc.node_count()
-}
-
-/// Press OK (or Cancel) on the dialog or question open on top.
-fn answer_top(app: &mut VectorcraftApp, ok: bool) {
-    let id = open_dialogs(app).pop().map(|d| d.id).expect("a dialog is open");
-    if ok { answer_dialog(app, id, &[], true) } else { cancel_dialog(app, id) }
-}
+include!("../tests/support/tests/save.rs");
 
 fn poll(app: &mut VectorcraftApp) {
     let ctx = app.ui_ctx.clone().expect("a window context");
@@ -111,7 +78,7 @@ fn revert_asks_then_reloads_in_the_same_tab_keeping_every_zoom() {
     assert!(menus::enabled(&app, "file.revert"));
     let r = app.run("file.revert", json!({})).unwrap();
     assert_eq!(r["pending"], confirm::KIND);
-    assert!(confirm::open_question(&app).is_some());
+    assert!(confirm::revert_question_open(&app));
     assert_eq!(objects(&app), 3, "nothing happens before OK");
     answer_top(&mut app, true);
     assert!(!app.any_dialog_open());
@@ -205,17 +172,6 @@ fn batch_with_the_artboard_tool_keeps_the_active_artboard() {
 }
 
 #[test]
-fn new_from_template_takes_bytes_from_agents() {
-    let mut app = app();
-    app.run("file.new", json!({})).unwrap();
-    let bytes = app.session.execute("document.serialize", &json!({"format": "template"})).unwrap();
-    let r = app.run("file.newFromTemplate", json!({"name": "flyer.vctemplate", "dataBase64": bytes["dataBase64"]})).unwrap();
-    assert!(r["title"].as_str().is_some_and(|t| t.starts_with("Untitled-")), "{r}");
-    assert_eq!((app.session.documents().len(), app.views.len()), (2, 2));
-    assert_eq!(app.session.active().unwrap().path, None);
-}
-
-#[test]
 fn new_from_template_opens_browser_bytes_and_desktop_paths_as_untitled_copies() {
     let folder = dir("new-from-template-pick");
     let name = "Source Drawing.svg";
@@ -258,65 +214,6 @@ fn new_from_template_opens_browser_bytes_and_desktop_paths_as_untitled_copies() 
         }
     }
     let _ = std::fs::remove_dir_all(folder);
-}
-
-#[test]
-fn show_in_folder_needs_a_saved_document_and_a_file_manager() {
-    let shown = Rc::new(RefCell::new(vec![]));
-    let s = shown.clone();
-    let mut app = app();
-    app.run("file.new", json!({})).unwrap();
-    assert!(!menus::enabled(&app, "file.reveal"));
-    app.session.doc_mut().unwrap().path = Some("/art/a.vectorcraft".into());
-    assert!(!menus::enabled(&app, "file.reveal"), "no file manager (web)");
-    app.services.reveal = Some(Box::new(move |p: &str| {
-        s.borrow_mut().push(p.to_string());
-        Ok(())
-    }));
-    assert!(menus::enabled(&app, "file.reveal"));
-    assert_eq!(app.run("file.reveal", json!({})).unwrap()["path"], "/art/a.vectorcraft");
-    assert_eq!(*shown.borrow(), ["/art/a.vectorcraft"]);
-}
-
-#[test]
-fn a_document_reopens_at_its_saved_view() {
-    let d = dir("view");
-    let path = d.join("v.vectorcraft").to_string_lossy().to_string();
-    let mut app = app();
-    app.run("file.new", json!({"width": 300, "height": 200})).unwrap();
-    {
-        let v = app.view_mut().unwrap();
-        (v.zoom, v.center, v.rotation, v.fitted) = (3.0, Point::new(70.0, 40.0), 30.0, true);
-    }
-    app.run("file.saveAs", json!({"path": path})).unwrap();
-    // Moving around afterwards isn't an edit.
-    app.view_mut().unwrap().zoom = 0.5;
-    assert!(!app.session.active().unwrap().is_dirty());
-    // Reopened: an open file would only come to the front (#3455).
-    app.run("file.close", json!({})).unwrap();
-    io::open_path(&mut app, &path).unwrap();
-    let v = *app.view().unwrap();
-    assert_eq!((v.zoom, v.center, v.rotation, v.fitted), (3.0, Point::new(70.0, 40.0), 30.0, true));
-    // A document without a saved view is fitted on first display.
-    app.run("file.new", json!({})).unwrap();
-    assert!(!app.view().unwrap().fitted);
-    let _ = std::fs::remove_dir_all(d);
-}
-
-#[test]
-fn a_saved_ai_file_reopens_on_the_artboard_active_when_saved() {
-    let d = dir("ai-artboard");
-    let path = d.join("a.ai").to_string_lossy().to_string();
-    let mut app = app();
-    app.run("file.new", json!({"width": 100, "height": 100, "artboards": 3})).unwrap();
-    app.sync_views();
-    app.view_mut().unwrap().artboard = 1;
-    app.run("file.saveAs", json!({"path": path})).unwrap();
-    app.run("file.close", json!({})).unwrap();
-    let r = io::open_path(&mut app, &path).unwrap();
-    assert_eq!(r["restored"], json!(true), "{r}");
-    assert_eq!(app.view().map(|v| v.artboard), Some(1), "{r}");
-    let _ = std::fs::remove_dir_all(d);
 }
 
 #[test]
@@ -510,6 +407,121 @@ fn an_eps_save_with_use_artboards_asks_before_replacing_an_artboard_file_that_is
     let _ = std::fs::remove_dir_all(d);
 }
 
+/// Another program creates a file beside the picked one while the save writes the ones before it: the
+/// save stops there and asks. Cancel leaves that file and the document as they were, and OK writes
+/// every file. A finished file that changes while the question is open is asked about before that.
+#[test]
+fn a_save_asks_about_a_file_beside_it_created_while_it_writes() {
+    let d = dir("eps-artboards-meanwhile");
+    let path = d.join("Art.eps").to_string_lossy().to_string();
+    let options = json!({"useArtboards": true, "previewFormat": "none", "thumbnails": false});
+    // The names of the artboard files, from another document's save.
+    let mut other = app();
+    other.run("file.new", json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    let _ = other.run("file.saveAs", json!({"path": path, "options": options}));
+    crate::background::wait_all(&mut other);
+    let there = artboard_files(&d);
+    assert_eq!(there.len(), 2, "{there:?}");
+    for f in there.iter().chain([&path]) {
+        std::fs::remove_file(f).unwrap();
+    }
+    let mut app = app();
+    checks_files_there(&mut app);
+    let (first, late) = (path.clone(), there[1].clone());
+    app.services.write = Some(Box::new(move |p: &str, b: &[u8]| {
+        if p == first && !std::path::Path::new(&late).exists() {
+            std::fs::write(&late, b"other").map_err(|e| e.to_string())?;
+        }
+        std::fs::write(p, b).map_err(|e| e.to_string())
+    }));
+    app.run("file.new", json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    rect(&mut app);
+    for (proceed, changed) in [(false, false), (true, true), (true, false)] {
+        for f in there.iter().chain([&path]) {
+            let _ = std::fs::remove_file(f);
+        }
+        let r = app.run("file.saveAs", json!({"path": path, "options": options})).unwrap();
+        crate::background::wait_all(&mut app);
+        assert_eq!(confirm::open_replace_files(&app), Some(vec![there[1].clone()]), "{r}");
+        assert_eq!(std::fs::read(&there[1]).unwrap(), b"other", "it is not replaced while it asks");
+        if changed {
+            // One finished file changes while this question is open, and the other while the next one is.
+            for finished in [&path, &there[0]] {
+                std::fs::write(finished, b"changed").unwrap();
+                answer_replace(&mut app, true);
+                crate::background::wait_all(&mut app);
+                assert_eq!(confirm::open_replace_files(&app), Some(vec![finished.clone()]));
+                assert_eq!(std::fs::read(finished).unwrap(), b"changed", "it is not replaced while it asks");
+            }
+            answer_replace(&mut app, false);
+            assert!(app.session.active().unwrap().is_dirty());
+            continue;
+        }
+        answer_replace(&mut app, proceed);
+        crate::background::wait_all(&mut app);
+        assert!(!app.any_dialog_open(), "OK asks nothing more");
+        assert_eq!(std::fs::read(&there[1]).unwrap() == b"other", !proceed);
+        assert_eq!(app.session.active().unwrap().is_dirty(), !proceed);
+    }
+    assert!(there.iter().chain([&path]).all(|f| std::fs::read(f).unwrap().starts_with(b"%!PS")));
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A finished file that changes after the OK, while the save writes the files before it again, is asked
+/// about once and kept until then.
+#[test]
+fn a_save_asks_about_a_finished_file_that_changes_while_it_writes_again() {
+    let d = dir("eps-artboards-rewritten");
+    let path = d.join("Art.eps").to_string_lossy().to_string();
+    let options = json!({"useArtboards": true, "previewFormat": "none", "thumbnails": false});
+    // The names of the artboard files, from another document's save.
+    let mut other = app();
+    other.run("file.new", json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    let _ = other.run("file.saveAs", json!({"path": path, "options": options}));
+    crate::background::wait_all(&mut other);
+    let there = artboard_files(&d);
+    assert_eq!(there.len(), 2, "{there:?}");
+    for f in there.iter().chain([&path]) {
+        std::fs::remove_file(f).unwrap();
+    }
+    let mut app = app();
+    checks_files_there(&mut app);
+    // The writes so far, and the finished file that changed while the other one was written again.
+    let writes = std::sync::Arc::new(std::sync::Mutex::new((Vec::<String>::new(), None::<String>)));
+    let (log, late) = (writes.clone(), there[1].clone());
+    app.services.write = Some(Box::new(move |p: &str, b: &[u8]| {
+        std::fs::write(p, b).map_err(|e| e.to_string())?;
+        let mut log = log.lock().unwrap();
+        log.0.push(p.to_string());
+        match log.0.len() {
+            2 => std::fs::write(&late, b"other").map_err(|e| e.to_string())?,
+            3 => {
+                let next = log.0[1].clone();
+                std::fs::write(&next, b"changed").map_err(|e| e.to_string())?;
+                log.1 = Some(next);
+            }
+            _ => {}
+        }
+        Ok(())
+    }));
+    app.run("file.new", json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    rect(&mut app);
+    let r = app.run("file.saveAs", json!({"path": path, "options": options})).unwrap();
+    crate::background::wait_all(&mut app);
+    assert_eq!(confirm::open_replace_files(&app), Some(vec![there[1].clone()]), "{r}");
+    answer_replace(&mut app, true);
+    crate::background::wait_all(&mut app);
+    let changed = writes.lock().unwrap().1.clone().expect("the first file is written again");
+    assert_eq!(confirm::open_replace_files(&app), Some(vec![changed.clone()]));
+    assert_eq!(std::fs::read(&changed).unwrap(), b"changed", "it is not replaced while it asks");
+    answer_replace(&mut app, true);
+    crate::background::wait_all(&mut app);
+    assert!(!app.any_dialog_open(), "OK asks nothing more");
+    assert!(!app.session.active().unwrap().is_dirty());
+    assert!(there.iter().chain([&path]).all(|f| std::fs::read(f).unwrap().starts_with(b"%!PS")));
+    let _ = std::fs::remove_dir_all(d);
+}
+
 /// A background save that automation confined to a folder started asks about the files it would
 /// replace once its result arrives, outside the request; OK still runs the save again under that
 /// folder and as automation.
@@ -543,30 +555,6 @@ fn a_background_save_asks_about_replacing_files_under_the_access_of_the_request_
 }
 
 #[test]
-fn native_saves_stream_into_the_file() {
-    let d = dir("stream");
-    let streamed = std::sync::Arc::new(std::sync::Mutex::new(vec![]));
-    let log = streamed.clone();
-    let mut app = app();
-    app.services.stream_shared = Some(std::sync::Arc::new(move |p: &str, fill: &mut dyn FnMut(&mut dyn std::io::Write) -> std::io::Result<()>| {
-        log.lock().unwrap().push(p.to_string());
-        let mut f = std::fs::File::create(p).map_err(|e| e.to_string())?;
-        fill(&mut f).map_err(|e| e.to_string())
-    }));
-    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
-    rect(&mut app);
-    let native = d.join("a.vectorcraft").to_string_lossy().to_string();
-    let r = app.run("file.saveAs", json!({"path": native, "compress": true})).unwrap();
-    let bytes = std::fs::read(&native).unwrap();
-    assert_eq!(r["bytes"], bytes.len(), "{r}");
-    assert!(vectorcraft_format::is_compressed(&bytes));
-    assert_eq!(vectorcraft_format::load(&bytes).unwrap().node_count(), objects(&app));
-    assert!(!app.session.doc().unwrap().is_dirty(), "the file is the document's own");
-    assert_eq!(*streamed.lock().unwrap(), [native]);
-    let _ = std::fs::remove_dir_all(&d);
-}
-
-#[test]
 fn file_save_writes_opened_eps_back_without_another_save_as_dialog() {
     let d = dir("eps-original-format");
     let path = d.join("Artwork.eps").to_string_lossy().to_string();
@@ -597,7 +585,7 @@ fn revert_confirmation_never_discards_another_drawings_changes() {
     }
     app.run("document.activate", json!({"index": 0})).unwrap();
     app.run("file.revert", json!({})).unwrap();
-    assert!(confirm::open_question(&app).unwrap().0.contains("first"));
+    assert!(confirm::revert_question_open(&app));
     app.run("document.activate", json!({"index": 1})).unwrap();
     let count = objects(&app);
     answer_top(&mut app, true);
@@ -606,37 +594,101 @@ fn revert_confirmation_never_discards_another_drawings_changes() {
     assert_eq!(result, (count, true), "the second drawing must retain its unsaved edits");
 }
 
-#[test]
-fn acknowledging_import_loss_does_not_overwrite_the_source_with_another_drawing() {
-    let d = dir("lossy-drawing-switch");
-    let path = d.join("source.vectorcraft").to_string_lossy().to_string();
+/// An app with one document, saved with nothing in it and changed since, in the folder `tag` names.
+fn changed_since_saved(tag: &str) -> (std::path::PathBuf, VectorcraftApp) {
+    crate::i18n::set_current(crate::i18n::Lang::EN);
+    let d = dir(tag);
+    let path = d.join("poster.vectorcraft").to_string_lossy().to_string();
     let mut app = app();
     app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
     app.run("file.saveAs", json!({"path": path})).unwrap();
-    let saved = std::fs::read(&path).unwrap();
-    let st = app.session.doc_mut().unwrap();
-    st.imported_from = Some(path.clone());
-    st.import_losses = vec!["hidden type".into()];
     rect(&mut app);
+    (d, app)
+}
 
-    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-    rect(&mut app);
-    app.run("document.activate", json!({"index": 0})).unwrap();
-    let params = json!({"path": path, "options": {"compress": true}});
-    assert_eq!(app.run("file.saveAs", params.clone()).unwrap()["pending"], confirm::KIND);
-    app.run("document.activate", json!({"index": 1})).unwrap();
-    answer_top(&mut app, true);
-    crate::background::wait_all(&mut app);
-    let after_switch = std::fs::read(&path).unwrap();
-
-    app.run("document.activate", json!({"index": 0})).unwrap();
-    app.run("file.saveAs", params).unwrap();
-    answer_top(&mut app, true);
-    crate::background::wait_all(&mut app);
-    let after_original = std::fs::read(&path).unwrap();
+/// File › Revert's question opens on Cancel, and no key but Revert's own takes the changes: Enter leaves the question
+/// open, Escape and Space (on the focused Cancel) close it, and the Revert button reverts.
+#[test]
+fn only_the_revert_button_of_the_revert_question_discards_the_changes() {
+    use egui::{Key, Modifiers};
+    let (d, app) = changed_since_saved("revert-keys");
+    let changed = objects(&app);
+    let mut panel = Panel::new(app, picks::dialogs);
+    panel.room(egui::vec2(800.0, 600.0));
+    let ask = |panel: &mut Panel| {
+        panel.app().run("file.revert", json!({})).unwrap();
+        for _ in 0..3 {
+            panel.frame();
+        }
+        assert!(panel.shows("Revert") && !panel.shows("OK"), "the button says what it does");
+        assert!(panel.focused("Cancel"), "Cancel has the focus first");
+    };
+    let state = |panel: &Panel| {
+        let app = panel.app();
+        (confirm::revert_question_open(&app), objects(&app), app.session.active().unwrap().is_dirty())
+    };
+    ask(&mut panel);
+    assert!(panel.texts().iter().any(|(text, _)| text.contains("poster.vectorcraft")), "the question names the document");
+    panel.key(Key::Enter, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(state(&panel), (true, changed, true), "Enter answers nothing");
+    panel.key(Key::Escape, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(state(&panel), (false, changed, true), "Escape keeps the changes");
+    ask(&mut panel);
+    panel.key(Key::Space, Modifiers::NONE);
+    panel.frame();
+    assert_eq!(state(&panel), (false, changed, true), "Space answers Cancel, which has the focus");
+    ask(&mut panel);
+    panel.click("Revert");
+    panel.frame();
+    let reverted = state(&panel);
     let _ = std::fs::remove_dir_all(d);
-    assert!(after_switch == saved, "drawing B must never overwrite A's file");
-    assert!(after_original != saved, "approval in drawing A must still save A");
+    assert_eq!(reverted, (false, changed - 1, false), "Revert reloads the saved file");
+}
+
+/// Automation answers File › Revert's question: `choice` `cancel` keeps the changes, a value the question has no button
+/// for is refused, and `ui.dialog.confirm`, on its own or with `choice` `proceed`, reverts.
+#[test]
+fn automation_answers_the_revert_question() {
+    use crate::testing::control_reply;
+    let (d, mut app) = changed_since_saved("revert-control");
+    let changed = objects(&app);
+    app.run("file.revert", json!({})).unwrap();
+    let refused = control_reply(&mut app, "ui.dialog.set", json!({"field": "choice", "value": "save"}));
+    assert_eq!(refused["ok"], false, "there is no Save answer: {refused}");
+    let canceled = control_reply(&mut app, "ui.dialog.set", json!({"fields": [{"field": "choice", "value": "cancel"}], "action": "confirm"}));
+    assert_eq!(canceled["ok"], true, "{canceled}");
+    assert!(!confirm::revert_question_open(&app));
+    assert_eq!(objects(&app), changed, "Cancel keeps the changes");
+    for (method, params) in
+        [("ui.dialog.confirm", json!({})), ("ui.dialog.set", json!({"fields": [{"field": "choice", "value": "proceed"}], "action": "confirm"}))]
+    {
+        app.run("file.revert", json!({})).unwrap();
+        let fields = open_dialogs(&app).pop().and_then(|dialog| dialog.fields);
+        assert_eq!(fields, Some(json!({"choice": "proceed"})), "the fields of every confirm dialog");
+        let confirmed = control_reply(&mut app, method, params);
+        assert_eq!(confirmed["ok"], true, "{method}: {confirmed}");
+        assert!(!confirm::revert_question_open(&app), "{method}");
+        assert_eq!(objects(&app), changed - 1, "{method} answers Revert");
+        rect(&mut app);
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// Another confirmation asked while File › Revert's is open takes its place, and its answer runs its own command.
+#[test]
+fn a_confirmation_replaces_the_revert_question() {
+    let (d, mut app) = changed_since_saved("revert-replaced");
+    let changed = objects(&app);
+    app.run("file.revert", json!({})).unwrap();
+    confirm::ask(&mut app, "Add a rectangle?", "", "shape.rectangle", json!({"x": 0, "y": 0, "width": 5, "height": 5}));
+    assert_eq!(open_dialogs(&app).len(), 1);
+    assert!(confirm::open_question(&app).is_some() && !confirm::revert_question_open(&app));
+    answer_top(&mut app, true);
+    let result = (open_dialogs(&app).len(), objects(&app));
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(result, (0, changed + 1), "only the rectangle's command ran");
 }
 
 /// Puts `bytes` at `path` as a new file, as a cloud-sync folder puts a file back after uploading
@@ -1341,6 +1393,214 @@ fn a_comparison_waits_while_a_script_runs() {
     assert!(unwritten, "nothing is written while the script runs");
     assert!(ended, "the script ended");
     assert!(written, "the save finishes once the script ends");
+}
+
+/// Close with Save of a document whose file another app changed asks before it writes over that file. Cancel leaves the
+/// file as it is and the document open; Replace writes the document and closes it.
+#[test]
+fn close_with_save_asks_before_it_replaces_a_changed_file() {
+    let (d, path, app) = opened_then_put_back("close-changed", false);
+    let mut app = crate::testing::windowed(app);
+    let other = std::fs::read(&path).unwrap();
+    let mut outcomes = Vec::new();
+    for replace in [false, true] {
+        app.run("file.close", json!({})).unwrap();
+        let prompt = open_dialogs(&app).pop().expect("Save Changes").id;
+        answer_dialog(&mut app, prompt, &[("choice", json!("save"))], true);
+        io::save::wait_for_checks(&mut app);
+        let asked = open_dialogs(&app).pop();
+        let unwritten = std::fs::read(&path).unwrap() == other;
+        if let Some(question) = asked.as_ref().map(|q| q.id) {
+            if replace {
+                answer_dialog(&mut app, question, &[("choice", json!("proceed"))], true);
+            } else {
+                cancel_dialog(&mut app, question);
+            }
+        }
+        crate::background::wait_all(&mut app);
+        poll(&mut app);
+        let kept = std::fs::read(&path).unwrap() == other;
+        outcomes.push((asked.is_some(), unwritten, kept, app.session.documents().len(), app.closing.is_some()));
+    }
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(outcomes[0], (true, true, true, 1, false), "Cancel: (asked, unwritten before, unwritten after, open, still closing)");
+    assert_eq!(outcomes[1], (true, true, false, 0, false), "Replace: (asked, unwritten before, unwritten after, open, still closing)");
+}
+
+/// While the save that a Save answer started compares the document's file, closing again waits for it without a second
+/// question, and a prompt says what a slow comparison holds up. Once the file is written the document closes.
+#[test]
+fn closing_again_while_the_save_compares_the_file_waits_for_it() {
+    let (d, path, app) = opened_then_put_back("close-compare-again", true);
+    let mut app = crate::testing::windowed(app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    let before = std::fs::read(&path).unwrap();
+    app.now_override = Some(0.0);
+    app.run("file.close", json!({})).unwrap();
+    let prompt = open_dialogs(&app).pop().expect("Save Changes").id;
+    answer_dialog(&mut app, prompt, &[("choice", json!("save"))], true);
+    let again = app.run("file.close", json!({})).unwrap();
+    let questions = open_dialogs(&app).len();
+    app.now_override = Some(2.0 * crate::export_progress::DELAY);
+    crate::unsaved::pump_waiting(&mut app, &ctx);
+    let waiting = open_dialogs(&app).len();
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    crate::unsaved::pump_waiting(&mut app, &ctx);
+    crate::unsaved::pump(&mut app, &ctx);
+    let written = std::fs::read(&path).unwrap() != before;
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(again["pending"], "saving", "closing again waits for the first close");
+    assert_eq!(questions, 0, "and asks nothing");
+    assert_eq!(waiting, 1, "the prompt says that the document is still being saved");
+    assert!(written, "the save writes the file");
+    assert_eq!((app.session.documents().len(), open_dialogs(&app).len()), (0, 0), "the document and the prompt close");
+}
+
+/// Quit Without Waiting, pressed while the Save answer's file is still compared, quits without asking about the document
+/// again: a recovery copy holds its changes.
+#[test]
+fn quit_without_waiting_leaves_a_file_being_compared() {
+    use vectorcraft_engine::cmd::recovery::{MemoryStore, RecoveryStore};
+    let (d, path, app) = opened_then_put_back("quit-compare", true);
+    let mut app = crate::testing::windowed(app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    let store = std::sync::Arc::new(MemoryStore::default());
+    app.session.recovery.set_store(store.clone());
+    let before = std::fs::read(&path).unwrap();
+    app.now_override = Some(0.0);
+    app.run("app.quit", json!({})).unwrap();
+    let prompt = open_dialogs(&app).pop().expect("Save Changes").id;
+    answer_dialog(&mut app, prompt, &[("choice", json!("save"))], true);
+    app.now_override = Some(2.0 * crate::export_progress::DELAY);
+    crate::unsaved::pump_waiting(&mut app, &ctx);
+    // Only the prompt is read: a whole pass would also take the comparison's answer and write the file.
+    app.dialogs().unwrap().with(|h| {
+        let prompt = &mut h.get_mut::<crate::unsaved::WaitPrompt>().expect("the prompt about the save").0;
+        prompt.set_choice(craft::ui::dialog::PromptChoice::Alternate);
+        assert!(h.confirm::<crate::unsaved::WaitPrompt>(&ctx));
+    });
+    crate::unsaved::pump_waiting(&mut app, &ctx);
+    let (questions, status) = (open_dialogs(&app).len(), app.ui.status.clone());
+    let unwritten = std::fs::read(&path).unwrap() == before;
+    let copies = store.list().unwrap().iter().filter(|name| name.ends_with(".vectorcraft")).count();
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!((questions, status.as_str()), (0, "quit"), "the app quits without another question");
+    assert!(unwritten, "the file is not written");
+    assert_eq!(copies, 1, "a recovery copy holds the changes");
+}
+
+/// A control client that closes again while the Save answer's file is compared gets its reply once the file is written and
+/// the document is closed.
+#[test]
+fn a_clients_close_waits_for_the_comparison_of_the_save_before_it() {
+    let (d, path, app) = opened_then_put_back("client-close-compare", true);
+    let mut app = crate::testing::windowed(app);
+    let before = std::fs::read(&path).unwrap();
+    let uid = app.session.active().unwrap().uid;
+    app.run("file.close", json!({})).unwrap();
+    let prompt = open_dialogs(&app).pop().expect("Save Changes").id;
+    answer_dialog(&mut app, prompt, &[("choice", json!("save"))], true);
+    let compared = io::save::checking(&app, uid);
+    let _ = crate::background::in_foreground(&mut app, |app| app.run("file.close", json!({ "index": 0 })));
+    let written = std::fs::read(&path).unwrap() != before;
+    let _ = std::fs::remove_dir_all(d);
+    assert!(compared, "the first close compares the file");
+    assert!(written, "the file is written when the reply comes: {}", app.ui.status);
+    assert!(app.session.documents().is_empty(), "and the document is closed");
+}
+
+/// Continue in Background, pressed while the save still compares the file, also hides the write that follows.
+#[test]
+fn continue_in_background_during_the_comparison_hides_the_write_after_it() {
+    let (d, _, app) = opened_then_put_back("close-compare-hidden", true);
+    let mut app = crate::testing::windowed(app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.services.write_shared = Some(std::sync::Arc::new(|p: &str, b: &[u8]| std::fs::write(p, b).map_err(|e| e.to_string())));
+    app.now_override = Some(0.0);
+    app.run("file.close", json!({})).unwrap();
+    let prompt = open_dialogs(&app).pop().expect("Save Changes").id;
+    answer_dialog(&mut app, prompt, &[("choice", json!("save"))], true);
+    app.now_override = Some(2.0 * crate::export_progress::DELAY);
+    crate::unsaved::pump_waiting(&mut app, &ctx);
+    let prompt = open_dialogs(&app).pop().expect("the prompt about the save").id;
+    answer_dialog(&mut app, prompt, &[("choice", json!("proceed"))], true);
+    crate::unsaved::pump_waiting(&mut app, &ctx);
+    io::save::wait_for_checks(&mut app);
+    crate::unsaved::pump_waiting(&mut app, &ctx);
+    let hidden: Vec<bool> = app.background.jobs.iter().map(|job| job.hidden).collect();
+    crate::background::wait_all(&mut app);
+    crate::unsaved::pump(&mut app, &ctx);
+    let _ = std::fs::remove_dir_all(d);
+    assert_eq!(hidden, [true], "the write runs out of sight");
+    assert!(app.session.documents().is_empty(), "the document closes: {}", app.ui.status);
+}
+
+/// Close with Save takes the place of another save of the document that is under way: a Save As whose panel is still open,
+/// or a copy over the document's own file, which would leave the document modified. The file is written and the document
+/// closes.
+#[test]
+fn close_with_save_takes_the_place_of_a_save_under_way() {
+    for command in ["file.saveAs", "file.saveCopy"] {
+        let (d, path, app) = opened_then_put_back("close-over-save", true);
+        let mut app = crate::testing::windowed(app);
+        let ctx = app.ui_ctx.clone().unwrap();
+        let copies = command == "file.saveCopy";
+        // The copy's comparison stays pending until the close, however soon its thread answers.
+        app.saves.hold_answers = copies;
+        app.saves.held_from_thread = copies;
+        let picker = scripted(&mut app);
+        let before = std::fs::read(&path).unwrap();
+        app.run(command, json!({})).unwrap();
+        let asked = picker.requests().len();
+        let uid = app.session.active().unwrap().uid;
+        if copies {
+            picker.answer_saved(&path, None);
+            poll(&mut app);
+        }
+        let compares = io::save::checking(&app, uid);
+        app.run("file.close", json!({})).unwrap();
+        // Only the prompt about the changes is read: a whole pass would take the copy's answer first and write it.
+        app.dialogs().unwrap().with(|h| {
+            h.get_mut::<craft::ui::dialog::HostedUnsavedChangesDialog>().expect("Save Changes").set_answer(craft::quit::CloseAnswer::Save);
+            assert!(h.confirm::<craft::ui::dialog::HostedUnsavedChangesDialog>(&ctx));
+        });
+        crate::unsaved::pump(&mut app, &ctx);
+        io::save::wait_for_checks(&mut app);
+        crate::background::wait_all(&mut app);
+        crate::unsaved::pump(&mut app, &ctx);
+        let changed = std::fs::read(&path).unwrap() != before;
+        let _ = std::fs::remove_dir_all(d);
+        assert_eq!((asked, compares), (1, copies), "{command} is under way");
+        assert!(changed, "{command}: the document's own file is written: {}", app.ui.status);
+        assert_eq!(picker.written(), [path], "{command}: only the close's save writes");
+        assert!(app.session.documents().is_empty(), "{command}: the document closes: {}", app.ui.status);
+    }
+}
+
+/// A held comparison stays pending after the pick that names the document's own file, also when its answer comes with the
+/// pick. The copy is written once the test waits for it.
+#[test]
+fn a_held_comparison_of_a_picked_file_stays_pending_when_it_answers_at_once() {
+    let (d, path, mut app) = opened_then_put_back("compare-picked-at-once", true);
+    io::save::use_inline_watch(&mut app);
+    let uid = app.session.active().unwrap().uid;
+    app.saves.known_now(uid, std::path::Path::new(&path));
+    assert_eq!(io::save::wait_for_contents(&app), Some(()), "the watcher recorded a digest");
+    put_back(&path, &std::fs::read(&path).unwrap());
+    // The inline watcher compares without a thread.
+    app.saves.held_from_thread = false;
+    let picker = scripted(&mut app);
+    app.run("file.saveCopy", json!({})).unwrap();
+    picker.answer_saved(&path, None);
+    poll(&mut app);
+    let (pending, early) = (io::save::checking(&app, uid), picker.written());
+    io::save::wait_for_checks(&mut app);
+    crate::background::wait_all(&mut app);
+    let _ = std::fs::remove_dir_all(d);
+    assert!(pending, "the copy waits for its comparison");
+    assert_eq!(early, Vec::<String>::new(), "nothing is written before the test takes the answer");
+    assert_eq!(picker.written(), [path], "the copy is written after it");
 }
 
 /// Close with Save waits while the save compares the document's file, then closes the document

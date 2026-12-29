@@ -174,17 +174,9 @@ pub fn open(app: &mut VectorcraftApp, keep_art: bool) -> Result<Value, String> {
 pub fn open_edit(app: &mut VectorcraftApp, name: Option<&str>) -> Result<Value, String> {
     let st = app.session.active().ok_or("no document open")?;
     let name = match name.filter(|n| !n.is_empty()) {
-        Some(n) if st.doc.symbols.iter().any(|s| s.name == n) => n.to_string(),
+        Some(n) if st.doc.symbols.iter().any(|s| s.name == n) => st.doc.base_symbol(n).to_string(),
         Some(n) => return Err(format!("no symbol named `{n}`")),
-        None => st
-            .doc
-            .unknown
-            .get("currentSymbol")
-            .and_then(|v| v.as_str())
-            .filter(|n| st.doc.symbols.iter().any(|s| s.name == *n))
-            .map(str::to_string)
-            .or_else(|| st.doc.symbols.first().map(|s| s.name.clone()))
-            .ok_or_else(|| "the document has no symbols".to_string())?,
+        None => vectorcraft_engine::cmd::current_symbol(&st.doc).ok_or_else(|| "the document has no symbols".to_string())?,
     };
     let export = st.doc.symbol_export_type(&name).id();
     let registration = st.doc.symbol_registration(&name).0;

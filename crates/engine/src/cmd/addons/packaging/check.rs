@@ -217,6 +217,3 @@ fn check(s: &mut Session, p: &Value) -> Result<Value> {
         "scope": scope,
     }))
 }
-
-#[cfg(test)]
-mod tests;

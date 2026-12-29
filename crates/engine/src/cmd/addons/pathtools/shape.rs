@@ -110,6 +110,7 @@ fn reshape(n: &mut Node, old: &ParametricShape, new: &ParametricShape, sc: Scali
     let path = outline(new, cmd)?;
     if let Some(xf) = carry(old, new) {
         n.transform(xf, sc);
+        n.drop_plain_port_frame();
     }
     shape_node(n, new, path);
     Ok(())

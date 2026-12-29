@@ -124,6 +124,11 @@ pub struct BlendSpec {
     /// stroke.
     #[serde(default, rename = "rings", skip_serializing_if = "is_false", deserialize_with = "lenient_bool")]
     pub rings: bool,
+    /// Blend Stroke Edges: between two closed keys whose strokes have different alignments, the
+    /// inner and the outer edge of each step's stroke go evenly from one key's to the other's
+    /// ([`crate::blend::Lerp::with_stroke_edges`]). Off: the alignment switches halfway.
+    #[serde(default, rename = "strokeEdges", skip_serializing_if = "is_false", deserialize_with = "lenient_bool")]
+    pub stroke_edges: bool,
     /// Per pair of neighboring keys, how their closed contours were matched when the blend was
     /// made ([`crate::blend::blend_matches`]). A match is used while the pair keeps its contour
     /// layout and member order, and the match keeps its drawn winding, normalization, and fold.
@@ -334,6 +339,11 @@ pub enum BlendFold {
 }
 
 impl BlendSpec {
+    /// Whether the steps turn with the spine they sit on.
+    pub(crate) fn turns_steps(&self) -> bool {
+        self.spine.is_some() && self.orientation == BlendOrientation::AlignToPath
+    }
+
     /// The start anchor of key `i` (see [`Self::starts`]).
     pub fn start(&self, i: usize) -> Option<usize> {
         self.starts.get(i).copied().flatten().map(|a| a as usize)
@@ -394,6 +404,9 @@ pub struct BlendDefaults {
     /// Fill to Stroke as Rings ([`BlendSpec::rings`]) for new blends.
     #[serde(default, rename = "rings", skip_serializing_if = "is_false", deserialize_with = "lenient_bool")]
     pub rings: bool,
+    /// Blend Stroke Edges ([`BlendSpec::stroke_edges`]) for new blends.
+    #[serde(default, rename = "strokeEdges", skip_serializing_if = "is_false", deserialize_with = "lenient_bool")]
+    pub stroke_edges: bool,
 }
 
 fn is_false(v: &bool) -> bool {
@@ -412,8 +425,8 @@ fn is_auto(v: &BlendSpineMode) -> bool {
     *v == BlendSpineMode::Auto
 }
 
-/// Reading a native file never fails over a `noSpine` that is not a boolean: the blend keeps its
-/// spine.
+/// Reading a native file never fails over a switch that is not a boolean, such as `noSpine`: it
+/// is read as off.
 fn lenient_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<bool, D::Error> {
     Ok(serde_json::Value::deserialize(d)?.as_bool().unwrap_or(false))
 }

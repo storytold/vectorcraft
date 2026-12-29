@@ -288,7 +288,22 @@ choice! {
     OutputMode {
         Composite = "composite", "Composite";
         Separations = "separations", "Separations";
+        /// One composite page that PostScript output asks the output device to separate.
+        InRip = "inRipSeparations", "In-RIP Separations";
     } default Composite
+}
+
+impl OutputMode {
+    /// Whether the job separates into inks, on pages of its own or in the output device: the ink
+    /// list, Convert All Spot Colors to Process and Overprint Black apply.
+    pub fn separates(self) -> bool {
+        self != Self::Composite
+    }
+
+    /// The ids of the modes that separate ([`Self::separates`]).
+    pub fn separating_ids() -> impl Iterator<Item = &'static str> {
+        Self::ALL.iter().filter(|m| m.separates()).map(|m| m.id())
+    }
 }
 
 choice! {
@@ -478,8 +493,9 @@ pub struct PrintOutput {
     pub image: PrintImage,
     /// Separate spot colours into process inks: no spot plates.
     pub spots_to_process: bool,
-    /// Separations: solid 100% black fills and strokes overprint, the characters' too, in the
-    /// printed copy only ([`super::printed_document`]). Composite output leaves it unused.
+    /// Separations ([`OutputMode::separates`]): solid 100% black fills and strokes overprint, the
+    /// characters' too, in the printed copy only ([`super::printed_document`]). Composite output
+    /// leaves it unused.
     pub overprint_black: bool,
     /// Per-ink options, by ink name; inks not listed print with their defaults.
     pub inks: Vec<InkSettings>,
@@ -599,7 +615,8 @@ pub struct PrintColor {
     pub preserve_numbers: bool,
     /// The printer profile (an RGB or CMYK profile by name): composite output converts colours to
     /// it with the intent (CMYK colours keep their numbers with `preserve_numbers`), and
-    /// separations separate with it when it is a CMYK one. Empty: colours print as they are.
+    /// separations separate with it when it is a CMYK one. Empty: composite output writes the
+    /// document's colors as [`DocumentColors`] says.
     pub profile: String,
 }
 
@@ -607,6 +624,23 @@ impl Default for PrintColor {
     fn default() -> Self {
         Self { intent: Intent::RelativeColorimetric, preserve_numbers: true, profile: String::new() }
     }
+}
+
+choice! {
+    /// How composite PDF output writes the colors of a CMYK document that has no printer profile
+    /// ([`PrintColor::profile`]), by where the job goes. RGB documents, separations, PostScript and
+    /// jobs with a printer profile are written the same way with each.
+    DocumentColors {
+        /// With their own numbers, tagged with the document's CMYK profile. Art with overprints
+        /// that are kept stays device CMYK, which overprints ink by ink, and the profile is the
+        /// file's output intent.
+        Profile = "profile", "Document Profile";
+        /// With their own numbers as device CMYK, for a printer that interprets the PDF itself.
+        Device = "device", "Device CMYK";
+        /// Converted to sRGB, for a route that draws the pages in RGB. Spot and Registration colors
+        /// and printer's marks are converted too, and overprints knock out unless they are simulated.
+        Srgb = "srgb", "sRGB";
+    } default Profile
 }
 
 choice! {

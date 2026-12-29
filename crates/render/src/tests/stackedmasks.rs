@@ -242,6 +242,38 @@ fn stacked_layers_share_their_pixels_on_every_ink_plane() {
     assert!((k - 63.75).abs() <= 4.0, "{what}: half black covers the other half");
 }
 
+/// A stack of CMYK images that show through the profile they embed is worked out again when the
+/// document's color mode changes: an RGB document shows them through it, a CMYK one doesn't.
+#[test]
+fn a_stack_of_cmyk_images_follows_the_documents_color_mode() {
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::ColorMode;
+    let inks = vectorcraft_doc::cmyk::Inks::new(64, 64, [0, 255, 0, 0].repeat(64 * 64)).unwrap();
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let blob = ImageBlob::cmyk_tiff_with_icc(&inks, Some(&icc)).unwrap();
+    let doc = |embedded: bool| {
+        let mut d = stacked(64, &[(Color::rgb(1.0, 0.0, 0.0), 0), (Color::rgb(0.0, 0.0, 1.0), 1)]);
+        for key in ["ink0", "ink1"] {
+            d.images.insert(key.into(), blob.clone());
+        }
+        let ids: Vec<NodeId> = d.layers[0].children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Image(_))).map(|n| n.id).collect();
+        assert_eq!(ids.len(), 2);
+        for id in ids {
+            d.node_mut(id).unwrap().extras_mut().embedded_profile = embedded;
+        }
+        d
+    };
+    let opts = RenderOptions::default();
+    let mut d = doc(true);
+    let through_its_own = mean(&d, 1.0, &opts);
+    assert_ne!(through_its_own, mean(&doc(false), 1.0, &opts), "the profiles differ");
+    d.color_mode = ColorMode::Cmyk;
+    let mut r = Renderer::new();
+    let _ = mean_by(&mut r, &d, 1.0, &opts);
+    d.color_mode = ColorMode::Rgb;
+    assert_eq!(mean_by(&mut r, &d, 1.0, &opts), through_its_own);
+}
+
 /// A warm frame looks up the pixels of each image of a large stack at most once, shrunk (each
 /// image drawn from its stacked level) or enlarged (each drawn unsmoothed when every image of the
 /// stack is black and white): the keys and that answer are kept for the stack, not found again for

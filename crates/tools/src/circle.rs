@@ -64,6 +64,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::canvas::coord_limit;
 
 use crate::guides::{DrawSnap, Leave};
+use crate::select::past_mark;
 use crate::value_box::{Typed, ValueBox, ValueEdit, ValueKind, direction};
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
@@ -221,6 +222,8 @@ pub struct CircleTool {
     press: Option<Press>,
     /// Where the pointer is, snapped: the point the next press or release places.
     pointer: Option<Point>,
+    /// Where the pointer is before snapping: the label shows beside it.
+    raw: Point,
     /// Is the circle being drawn drawn from its center (From Center when its first point was
     /// placed)?
     centered: bool,
@@ -244,6 +247,7 @@ impl Default for CircleTool {
             second: None,
             press: None,
             pointer: None,
+            raw: Point::ZERO,
             centered: false,
             aim: None,
             values: ValueBox::new(&[("Diameter", ValueKind::Length), ("Angle", ValueKind::Angle)]),
@@ -632,6 +636,7 @@ impl Tool for CircleTool {
         if !ev.pos.is_finite() {
             return vec![];
         }
+        self.raw = ev.pos;
         if self.reaimed(cx).is_some() {
             self.retype(cx);
         }
@@ -955,7 +960,7 @@ impl Tool for CircleTool {
         }
         let color = crate::draw2::FEEDBACK;
         let circle = drawn_circle(&points, self.centered, self.options.standard_anchors);
-        let label = |p: Point, text: String| Overlay::Measure { p: p + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text };
+        let label = |text: String| Overlay::Measure { p: past_mark(cx, self.raw), text };
         let values = self.value_box(cx, circle);
         if let Some((c, r)) = circle {
             // The path the release draws: with `standardAnchors` off, the one with an anchor at each
@@ -980,13 +985,13 @@ impl Tool for CircleTool {
                 o.push(Overlay::Line { a: c - Vec2::new(arm, 0.0), b: c + Vec2::new(arm, 0.0), color: lines, dashed: false });
                 o.push(Overlay::Line { a: c - Vec2::new(0.0, arm), b: c + Vec2::new(0.0, arm), color: lines, dashed: false });
             }
-            if let Some(p) = self.pointer.filter(|_| values.is_none() && cx.measurement_labels && opts.diameter) {
-                o.push(label(p, format!("D: {}", cx.len(2.0 * r))));
+            if self.pointer.is_some() && values.is_none() && cx.measurement_labels && opts.diameter {
+                o.push(label(format!("D: {}", cx.len(2.0 * r))));
             }
         } else if let Some(p) = self.pointer.filter(|_| too_large(&points, self.centered, self.options.standard_anchors)) {
             o.push(Overlay::Label { p, text: "Circle too large".into(), color });
         } else if let Some(p) = self.pointer.filter(|_| self.first.is_none() && cx.measurement_labels) {
-            o.push(label(p, cx.position_label(p)));
+            o.push(label(cx.position_label(p)));
         }
         o.extend(values);
         // A pending second point uses the same resolved endpoint as the outline. A placed second

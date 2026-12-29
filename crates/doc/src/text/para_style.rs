@@ -338,13 +338,48 @@ impl ParaStyle {
         }
     }
 
-    /// Spacing before and after Latin text, in thousandths of a Japanese em.
+    /// Multiplies the paragraph's distances by the scale of its type: the ones along its lines
+    /// (indents, tab stops and the distance between implicit ones, the hyphenation zone) by `along`,
+    /// and the space before and after by `between`. A list level's own indent has a fixed size, so
+    /// the left indent takes the rest of what the level's text moves by.
+    pub(super) fn scale_lengths(&mut self, along: f64, between: f64) {
+        let near = super::round_drawn_length;
+        let level = self.list.map_or(0.0, |l| l.level_indent());
+        // Round the effective distance before removing the retained list contribution.
+        // An across-line-only scale must leave the stored indent exactly as it was.
+        if along != 1.0 {
+            self.left_indent = near((self.left_indent + level) * along) - level;
+        }
+        let interval = near(self.tab_interval() * along);
+        self.default_tab_interval = (interval != super::DEFAULT_TAB_INTERVAL).then_some(interval);
+        for v in [&mut self.right_indent, &mut self.first_line_indent, &mut self.hyphenation.zone] {
+            *v = near(*v * along);
+        }
+        for v in [&mut self.space_before, &mut self.space_after] {
+            *v = near(*v * between);
+        }
+        for tab in &mut self.tabs {
+            tab.position = near(tab.position * along);
+        }
+    }
+
+    /// Spacing before and after Latin text, in thousandths of a Japanese em. BetaGumi's own spacing
+    /// is the one next to a letter ([`Self::mojikumi_digit_spacing`]).
     pub fn mojikumi_roman_spacing(&self) -> (u16, u16) {
         let preset = match self.mojikumi {
-            Mojikumi::None | Mojikumi::YakumonoZenkaku => 0,
-            _ => 250,
+            Mojikumi::None | Mojikumi::YakumonoZenkaku | Mojikumi::GyomatsuYakumonoZenkakuOrHankaku | Mojikumi::TsumeGumi => 0,
+            Mojikumi::BetaGumi => 125,
+            Mojikumi::LineEndHalf | Mojikumi::YakumonoHankaku | Mojikumi::GyomatsuYakumonoHankaku | Mojikumi::GyomatsuYakumonoZenkaku => 250,
         };
         (self.mojikumi_before_roman.unwrap_or(preset).min(1000), self.mojikumi_after_roman.unwrap_or(preset).min(1000))
+    }
+
+    /// Spacing before and after a Latin digit: as [`Self::mojikumi_roman_spacing`], without BetaGumi's
+    /// own spacing.
+    pub fn mojikumi_digit_spacing(&self) -> (u16, u16) {
+        let (before, after) = self.mojikumi_roman_spacing();
+        let digit = |own: Option<u16>, spacing| if own.is_none() && self.mojikumi == Mojikumi::BetaGumi { 0 } else { spacing };
+        (digit(self.mojikumi_before_roman, before), digit(self.mojikumi_after_roman, after))
     }
 
     /// The paragraph style attributes as a reusable text-style definition, including defaults
@@ -693,6 +728,20 @@ pub enum Mojikumi {
     /// YakumonoZenkaku: punctuation keeps its full width, with no added space between Japanese and
     /// Latin text.
     YakumonoZenkaku,
+    /// GyomatsuYakumonoZenkakuOrHankaku: a closing bracket, comma or full stop ending a line keeps
+    /// its full width where the line has room for it and is set half width where it has not, an
+    /// opening bracket starting a line is set flush, and no space is added between Japanese and
+    /// Latin text. The space around punctuation inside a line follows [`Mojikumi::pair_spacing`],
+    /// as with the two sets below.
+    GyomatsuYakumonoZenkakuOrHankaku,
+    /// TsumeGumi: punctuation is set half width without the space around it, except an eighth of an
+    /// em after a full stop inside a line that no middle dot or closing mark follows, and no space is
+    /// added between Japanese and Latin text.
+    TsumeGumi,
+    /// BetaGumi: as GyomatsuYakumonoZenkakuOrHankaku, with an eighth of an em between Japanese and
+    /// Latin letters, a full stop that keeps an eighth of an em after it unless a middle dot or a
+    /// closing mark follows, and brackets that close up before commas do.
+    BetaGumi,
 }
 
 impl Mojikumi {

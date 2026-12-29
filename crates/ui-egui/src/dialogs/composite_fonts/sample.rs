@@ -24,6 +24,8 @@ use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{ThumbAspect, ThumbSize};
 use craft::ui::pickers::Select;
 use craft::ui::primitives::Revision;
+use craft::ui::runtime::env::Env;
+use craft::ui::style::StyleCx;
 use craft_geom::kurbo::BezPath;
 use craft_geom::{Affine, Point};
 use egui::{Color32, Ui};
@@ -289,7 +291,8 @@ pub(super) fn show(ui: &mut Ui, fields: &mut Map<String, Value>, f: &CompositeFo
     let zoom_now = zoom(fields);
     let marks: Vec<Mark> = Mark::ALL.into_iter().filter(|m| on(fields, m.field())).collect();
     let ppp = ui.ctx().pixels_per_point();
-    let ink = ui.visuals().text_color();
+    let env = Env::of(ui);
+    let ink = StyleCx::of_env(ui.ctx(), &env).color(env.tokens.color.text.normal).egui();
     // The image changes with everything it is drawn from; the picture keeps its texture while the revision holds.
     let revision = Revision::of(&(
         serde_json::to_string(f).unwrap_or_default(),
@@ -417,6 +420,38 @@ mod zoom_tests {
 
     fn fields(panel: &Panel) -> Map<String, Value> {
         with_dialog(&panel.app(), |dialog| dialog.sample.clone()).expect("the Composite Fonts dialog remains open")
+    }
+
+    /// The sample draws in the text color of the interface theme, as the caption beside it does.
+    #[test]
+    fn composite_sample_draws_in_the_theme_text_color() {
+        let mut panel = opened(1280.0);
+        // Large enough for the strokes to have pixels that no edge softens.
+        with_dialog(&panel.app(), |dialog| dialog.sample.insert("zoom".into(), json!(400))).unwrap();
+        for brightness in ["light", "mediumDark"] {
+            panel.app().session.prefs.ui_brightness = brightness.into();
+            let (mut caption, mut drawn) = (None, Vec::new());
+            for _ in 0..3 {
+                let (shapes, uploads) = panel.paint_at(1.0);
+                caption = shapes.iter().find_map(|shape| match shape {
+                    egui::Shape::Text(text) if text.galley.text() == "Zoom" => Some(
+                        text.override_text_color
+                            .or_else(|| text.galley.job.sections.first().map(|section| section.format.color))
+                            .filter(|color| *color != egui::Color32::PLACEHOLDER)
+                            .unwrap_or(text.fallback_color),
+                    ),
+                    _ => None,
+                });
+                drawn.extend(uploads.into_iter().filter(|(id, _)| *id != egui::TextureId::default()).map(|(_, delta)| delta.image));
+            }
+            let caption = caption.expect("the Zoom caption is painted");
+            // The renderer may round a channel differently.
+            let near = |pixel: &egui::Color32| pixel.to_array().iter().zip(caption.to_array()).all(|(a, b)| a.abs_diff(b) <= 2);
+            let shows = |image: &egui::ImageData| match image {
+                egui::ImageData::Color(image) => image.size == [WIDTH as usize, HEIGHT as usize] && image.pixels.iter().any(near),
+            };
+            assert!(drawn.iter().any(shows), "{brightness}: no pixel of the sample is {caption:?}");
+        }
     }
 
     #[test]

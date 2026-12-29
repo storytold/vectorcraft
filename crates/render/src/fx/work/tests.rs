@@ -77,6 +77,105 @@ fn a_reused_pixel_raster_charges_its_symbols_again() {
     assert!(warm.pixels == cold.pixels);
 }
 
+fn feather() -> (&'static str, Value) {
+    ("stylize.feather", json!({"radius": 1}))
+}
+
+/// A document with a line whose stroke scatters instances of "Square" and has `effects`.
+fn scattered(effects: Vec<(&str, Value)>) -> Document {
+    let mut d = doc();
+    let art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+    scatter(d, art, shapes::line((20.0, 30.0).into(), (80.0, 30.0).into()), effects)
+}
+
+/// `d` with a stroke along `line` that scatters `art` and has `effects`.
+fn scatter(mut d: Document, art: Node, line: craft_geom::PathData, effects: Vec<(&str, Value)>) -> Document {
+    let mut lib = vectorcraft_brush::library(&d);
+    let scatter = vectorcraft_brush::Scatter { art, ..Default::default() };
+    lib.push(vectorcraft_brush::Brush { name: "Squares".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) });
+    vectorcraft_brush::store(&mut d, &lib);
+    let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    let st = ap.stroke_mut().unwrap();
+    st.brush = Some("Squares".into());
+    st.effects = effects.into_iter().map(|(id, params)| Effect { id: id.into(), params, visible: true }).collect();
+    let n = Node::path(d.alloc_id(), line, ap);
+    let layer = Some(d.layers[0].id);
+    d.insert(layer, 0, n).unwrap();
+    d
+}
+
+/// The symbols that a first drawing of `d` charges.
+fn charged(d: &Document) -> u64 {
+    let mut r = Renderer::new();
+    draw(&mut r, d, 1000, &plain());
+    r.symbol_nodes - (MAX_SYMBOL_NODES - 1000)
+}
+
+/// Feather on a stroke that scatters symbols draws them a second time to measure what they cover.
+/// It charges them once, as a blur of the same stroke does, also when a shadow has drawn the
+/// Rasterize image of the stroke before it.
+#[test]
+fn feather_on_scattered_symbols_charges_them_once() {
+    let blurred = charged(&scattered(vec![blur()]));
+    assert!(blurred > 0, "the brush draws symbols");
+    assert_eq!(charged(&scattered(vec![feather()])), blurred);
+    let after_shadow = |last| charged(&scattered(vec![rasterize(), shadow(), last]));
+    assert_eq!(after_shadow(feather()), after_shadow(blur()), "after Rasterize and Drop Shadow");
+}
+
+fn inner_glow() -> (&'static str, Value) {
+    ("stylize.innerGlow", json!({"mode": "normal", "opacity": 100, "blur": 2, "color": "#ff0000", "source": "edge"}))
+}
+
+/// Inner Glow draws a stroke's scattered symbols for the source of the glow and again for its mask.
+/// It charges them once, and the mask shows them also when the source takes the last of the room.
+#[test]
+fn the_mask_of_an_inner_glow_holds_the_symbols_that_cast_it() {
+    let once = charged(&scattered(vec![blur()]));
+    assert!(once > 0, "the brush draws symbols");
+    let d = scattered(vec![inner_glow()]);
+    let whole = draw(&mut Renderer::new(), &d, 1000, &plain());
+    assert!(whole.pixels.as_chunks::<4>().0.iter().any(|p| p[0] > 40), "the glow paints red");
+    // One draw of the symbols for the stroke and one for its glow.
+    let full = draw(&mut Renderer::new(), &d, 2 * once, &plain());
+    assert!(full.pixels == whole.pixels, "the glow shows with room for its symbols once");
+    assert_eq!(charged(&d), 2 * once);
+}
+
+/// The source of a glow drawn offscreen also holds the symbols just outside the canvas. The mask
+/// takes the room for symbols in the same order, so it shows no symbol that the source left out.
+#[test]
+fn the_mask_of_an_inner_glow_leaves_out_the_symbols_its_source_does() {
+    let mut d = doc();
+    let mut square =
+        |x: f64| Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::translate((x, 0.0)) }));
+    let squares = vec![square(0.0), square(63.0)];
+    // One copy: the squares are at x -23 to -3 and 40 to 60, and y 20 to 40.
+    let art = Node::group(d.alloc_id(), squares);
+    let d = scatter(d, art, shapes::line((-33.0, 20.0).into(), (27.0, 20.0).into()), vec![inner_glow()]);
+    let glow = |room| {
+        let mut r = Renderer::new();
+        r.threads = 1;
+        let out = draw(&mut r, &d, room, &plain());
+        (out.pixel(50, 30), r.symbol_nodes - (MAX_SYMBOL_NODES - room))
+    };
+    assert_eq!(glow(1000), (BLACK, 3), "the stroke draws the square on the canvas, and its glow both");
+    assert_eq!(glow(2).0, BLACK, "the glow has room for the first square only and leaves the second as it is");
+}
+
+/// Inner Glow draws the full-opacity image that Feather made. When the feathered raster is reused,
+/// it makes that image again with the room Feather had.
+#[test]
+fn an_inner_glow_over_a_reused_feather_shows_the_same_symbols() {
+    let d = scattered(vec![rasterize(), shadow(), feather(), inner_glow()]);
+    let room = charged(&d);
+    let mut r = Renderer::new();
+    let cold = draw(&mut r, &d, room, &plain());
+    let warm = draw(&mut r, &d, room, &plain());
+    assert_eq!(r.symbol_nodes, MAX_SYMBOL_NODES, "the second frame charges the symbols once");
+    assert!(warm.pixels == cold.pixels, "the glow of the second frame follows every symbol");
+}
+
 /// A drop shadow reused from its cache charges the symbols of its silhouette again.
 #[test]
 fn a_reused_shadow_charges_its_symbols_again() {
@@ -270,6 +369,46 @@ fn a_raster_moved_with_its_object_charges_its_symbols_once() {
         assert_eq!(r.symbol_nodes, still, "{effects:?}: the frame of the move charges the same symbols");
         draw(&mut r, &at(13.5), 1_000, &live);
         assert_eq!(r.symbol_nodes, still, "{effects:?}: so does one that compares the content");
+    }
+}
+
+/// The places of an image share the images in it that charge nothing. One that charges symbols is
+/// made again for the next place, whose rasters then hold its charge, and so is one drawn in a
+/// Rasterize band, which can be discarded.
+#[test]
+fn places_share_the_images_in_them_that_charge_nothing() {
+    use crate::fx::PlacedImages;
+    use std::rc::Rc;
+
+    let colors = (crate::ink::Ink::default(), false, false);
+    let images = PlacedImages::default();
+    let free = images.drawn_in(colors).0;
+    images.drop_unshared(colors, false);
+    assert!(Rc::ptr_eq(&images.drawn_in(colors).0, &free), "an image without charges is shared");
+
+    free.charge(super::KeptMode::Live).set(Some(super::ImageCharge { start: Default::default(), left_out: false, grid: true, band_draw: None }));
+    images.drop_unshared((colors.0, true, false), false);
+    assert!(Rc::ptr_eq(&images.drawn_in(colors).0, &free), "the images in other colors stay");
+    images.drop_unshared(colors, false);
+    let next = images.drawn_in(colors).0;
+    assert!(!Rc::ptr_eq(&next, &free), "a charged image is made again");
+    images.drop_unshared(colors, true);
+    assert!(!Rc::ptr_eq(&images.drawn_in(colors).0, &next), "so is one drawn in a band");
+}
+
+/// A draw of a kept image that was made from moved rasters counts as moved, so the raster around it
+/// is drawn again once nothing moves.
+#[test]
+fn a_kept_image_made_from_moved_rasters_counts_as_moved() {
+    use crate::fx::{Kept, TileId};
+
+    let mut r = Renderer::new();
+    for moved in [1, 0] {
+        let kept = Kept::for_placements();
+        r.stats.moved = 0;
+        r.charge_image_once(Some(&kept), super::KeptMode::Live, TileId { art: 1, coverage: false }, |r| r.stats.moved += moved);
+        r.charge_kept_image(&kept, super::KeptMode::Live);
+        assert_eq!(r.stats.moved, 2 * moved);
     }
 }
 

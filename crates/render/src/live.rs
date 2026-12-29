@@ -22,6 +22,7 @@ use std::sync::{Arc, Weak};
 use craft_geom::{Affine, BezPath, Point, Vec2};
 use vectorcraft_doc::live::{GradientMesh, MeshQuad};
 use vectorcraft_doc::placed_document::ReadDocument;
+use vectorcraft_doc::swatches::{node_paints, override_paints};
 use vectorcraft_doc::{Node, NodeKind, SymbolBoxes};
 use vello_cpu::RenderContext;
 use vello_cpu::peniko;
@@ -185,11 +186,12 @@ struct Shown {
 }
 
 /// Hash into `h` what the evaluation of `n` reads from the document and from placed files: the
-/// tilings ([`crate::pattern::hash_tiling`]) of the patterns in the fills and strokes of its
-/// objects and of type's characters, the address of the art of each symbol that an instance or an
-/// inline graphic of type shows with its 9-slice guides and natural size, and the address of
-/// the read of each placed file that [`vectorcraft_doc::PlacedDocument::art_in`] shows (none before
-/// the file is read), its brush scope, and whether that art is the crossed box
+/// tilings ([`crate::pattern::hash_tiling`]) of the patterns in the paints of its objects
+/// ([`node_paints`]) and in those dynamic symbol instances keep ([`override_paints`]), the address
+/// of the art of each symbol that an instance, an inline graphic of type or a 3D effect
+/// ([`mapped_symbols`]) shows with its 9-slice guides and natural size, and the address of the read
+/// of each placed file that [`vectorcraft_doc::PlacedDocument::art_in`] shows (none before the file is read), the
+/// mounted reads of its nested files, its brush scope, and whether that art is the crossed box
 /// ([`vectorcraft_doc::placed_document::Crossed`]), and the address of the document's pixels for each image whose
 /// own fills or strokes follow them ([`crate::effects::follows_image_pixels`]). It walks `n` and
 /// then, one at a time from a list, the opacity-mask, pattern and symbol art it finds, each pattern
@@ -208,8 +210,7 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
                 NodeKind::Text(t) => t.runs.as_slice(),
                 _ => &[],
             };
-            let paints = c.appearance.items.iter().map(|i| i.paint()).chain(runs.iter().flat_map(|r| [&r.style.fill, &r.style.stroke]));
-            for paint in paints {
+            for paint in node_paints(c).chain(override_paints(c)) {
                 if let vectorcraft_color::Paint::Pattern { pattern, .. } = paint
                     && let Some(def) = doc.pattern(pattern)
                     && first_seen(&mut shown.seen, std::ptr::from_ref(def) as usize)
@@ -222,8 +223,14 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
                 NodeKind::SymbolInstance { symbol, .. } => Some(symbol.as_str()),
                 _ => None,
             };
-            for symbol in instance.into_iter().chain(runs.iter().filter_map(|r| Some(r.inline.as_ref()?.symbol.as_str()))) {
-                if let Some(s) = symbols.symbol(symbol) {
+            let mapped = mapped_symbols(c);
+            let inline = runs.iter().filter_map(|r| Some(r.inline.as_ref()?.symbol.as_str()));
+            for symbol in instance.into_iter().chain(inline).chain(mapped.iter().map(String::as_str)) {
+                let found = symbols.symbol(symbol);
+                // Two names that share one art, of which one or the other has a symbol, show it in
+                // different places.
+                found.is_some().hash(h);
+                if let Some(s) = found {
                     (Arc::as_ptr(&s.art) as usize).hash(h);
                     // Names that share the same art can place it differently.
                     doc.symbol_nine_slice(symbol).map(|g| [g.left, g.top, g.right, g.bottom].map(f64::to_bits)).hash(h);
@@ -240,6 +247,13 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
                     // The art is the crossed box instead in some Outline frames.
                     vectorcraft_doc::placed_document::crossed().hash(h);
                     shown.reads.extend(read.as_ref().map(Arc::downgrade));
+                    let mounted = symbols.placed_resources();
+                    let effective = mounted.as_deref().unwrap_or(doc);
+                    for (key, read) in effective.nested_resource_reads(&p.key) {
+                        key.hash(h);
+                        read.as_ref().map(|r| Arc::as_ptr(r) as usize).hash(h);
+                        shown.reads.extend(read.as_ref().map(Arc::downgrade));
+                    }
                     // Its art, which is not walked, can hold type and plug-in effects.
                     shown.text = true;
                     shown.plugins = true;
@@ -260,6 +274,17 @@ fn hash_resources<'a>(symbols: &SymbolBoxes<'a>, n: &'a Node, shown: &mut Shown,
         });
         next = todo.pop();
     }
+}
+
+/// The symbols that the 3D effects of `n`, and of the type path of type `n`, map onto their faces.
+fn mapped_symbols(n: &Node) -> Vec<String> {
+    let mut names = crate::effects::graphic_symbols(n);
+    if let NodeKind::Text(t) = &n.kind
+        && let Some(paint) = t.type_path_paint.as_deref()
+    {
+        names.extend(crate::effects::appearance_graphic_symbols(paint));
+    }
+    names
 }
 
 /// Is `address` not in `seen` yet? It is added when it isn't.
@@ -528,7 +553,6 @@ impl Renderer {
     /// Pathfinder result, else its evaluation, kept with `cache` while `a` and what it reads from
     /// outside it stay the same.
     pub(crate) fn live_expanded(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, cache: bool) -> Expanded {
-        let doc = symbols.document();
         let key = Arc::as_ptr(a) as usize;
         let cache = cache && !crate::effects::requires_complete_outlines();
         // An evaluation the cache does not keep is made without the key, so the copy that
@@ -548,11 +572,15 @@ impl Renderer {
         {
             self.live.evaluated += 1;
         }
+        let placed = crate::placed_document::shown_resources(symbols, a);
+        let doc = placed.as_deref().unwrap_or(symbols.document());
         let hook = |c: &Node| crate::effects::outline_object(Some(doc), c);
-        let (v, fallback) = with_lobe_fallback(|| match crate::effects::pathfinder_children(Some(doc), a, Some(&hook)) {
+        let expand = || match crate::effects::pathfinder_children(Some(doc), a, Some(&hook)) {
             Some(children) => Arc::new(children),
             None => Arc::new(crate::effects::expand_live_for_drawing(Some(doc), a).into_iter().map(Arc::new).collect()),
-        });
+        };
+        let ((v, fallback), solids) = crate::effects::counting_three_d_members(|| with_lobe_fallback(expand));
+        self.stats.three_d_built += solids;
         if let Some(resources) = resources {
             let bytes = size_of::<Expanded>() + v.iter().map(|n| lru::node_bytes(n)).sum::<usize>();
             self.live.expanded.insert(key, (a.clone(), v.clone(), resources, fallback), bytes, self.stamp);
@@ -616,7 +644,7 @@ impl Renderer {
             && vectorcraft_doc::live::steps_knockout_shows(&self.live_expanded(f.symbols, a, true));
         let enclosing = std::mem::replace(&mut self.knockout, knockout);
         if !f.opts.outline && (opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal || a.isolate || knockout) {
-            let blends = self.blends_through(a);
+            let blends = self.blends_through(f.symbols, a);
             let editor_marks = f.editor_probe.is_some() && !f.neutral_editor_marks && crate::proof::raster_can_hold_editor_marks(f, a);
             let bounds = if blends || editor_marks { self.offscreen_bounds_of(f, a) } else { None };
             let comp = crate::group::Composite { blend, editor_marks, opacity, isolated: a.isolate, blends, bounds, ..Default::default() };
@@ -661,15 +689,18 @@ impl Renderer {
                 let kept = cache && self.live.expanded.get(&(Arc::as_ptr(a) as usize), self.stamp).is_some_and(|e| Arc::ptr_eq(&e.1, &items));
                 let outer = self.made_again;
                 self.made_again = outer || !kept;
-                // The flag holds while this blend is drawn (see `draw_live`).
-                if self.knockout && matches!(a.kind, NodeKind::Blend { .. }) {
-                    self.draw_knockout(ctx, f, &items);
-                } else {
-                    for c in items.iter() {
-                        self.draw_arc(ctx, f, c);
+                self.with_placed_resources(f, a, |r, f| {
+                    // The flag holds while this blend is drawn (see `draw_live`).
+                    if r.knockout && matches!(a.kind, NodeKind::Blend { .. }) {
+                        r.draw_knockout(ctx, f, &items);
+                    } else {
+                        for c in items.iter() {
+                            r.draw_arc(ctx, f, c);
+                        }
                     }
-                }
+                });
                 self.made_again = outer;
+                self.ask_for_placed_files(f, a, &items);
                 self.outline_type_ids.truncate(type_outer);
             }
             _ => {}

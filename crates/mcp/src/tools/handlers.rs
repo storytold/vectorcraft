@@ -440,7 +440,12 @@ pub(super) fn answer_dialog(b: &mut dyn Backend, a: &Args) -> Result<Value, Stri
         None => Ok(json!({"dialog": reply, "result": Value::Null})),
         // The app answered the dialog in the same request.
         Some(_) if reply.get("dialog").is_some() => Ok(reply),
-        // An app that predates `action` replied with the dialog alone and did not answer it.
+        // Releases 0.25.0 to 0.25.2 answered it too, but replied with the answer's own result, null here.
+        Some(_) if reply.is_null() => Ok(json!({"dialog": Value::Null, "result": Value::Null})),
+        // Releases 0.25.3 to 0.27.0 pressed the button in Find and Replace, then replied with the dialog as
+        // the button left it, `{id, key, fields, …}`.
+        Some(_) if reply.get("id").is_some() => Ok(json!({"dialog": Value::Null, "result": reply})),
+        // An app older than 0.24.0 replied with the dialog alone, `{kind, fields}`, and did not answer it.
         Some(method) => {
             let result = b.call(method, json!({}))?;
             Ok(json!({"dialog": reply, "result": result}))

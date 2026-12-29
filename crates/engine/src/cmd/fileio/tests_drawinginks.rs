@@ -1,0 +1,171 @@
+//! The bitmaps of CDR, FreeHand and Affinity drawings whose inks can't be kept: the color settings that
+//! turn them into RGB when the drawing opens, and when it is read into another document.
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use craft_cdr::synth::{self as cdr_synth, V, chunk, list};
+use serde_json::json;
+use vectorcraft_affinity::synth::{self as affinity_synth, F, Method, tag};
+use vectorcraft_color::cms;
+
+use super::*;
+
+/// Magenta at 100%, the other inks at none.
+const MAGENTA: [u8; 4] = [0, 255, 0, 0];
+
+/// [`MAGENTA`] in the uncalibrated CMYK space, where each ink takes all of the light of its complement.
+const SHOWN: [u8; 3] = [255, 0, 255];
+
+/// A drawing of a 3 × 2 magenta bitmap, half transparent or opaque.
+fn cdr(see_through: bool) -> Vec<u8> {
+    let v = V(1300);
+    let bitmap = |model, bpp, row: Vec<u8>| cdr_synth::Bitmap { model, bpp, width: 3, height: 2, palette: vec![], rows: vec![row.clone(), row] };
+    // Model 3 holds four inks of a byte each, model 99 the opacity of a bitmap.
+    let (inks, alpha) = (bitmap(3, 32, MAGENTA.repeat(3)), bitmap(99, 8, vec![128; 3]));
+    let picture = cdr_synth::bmp(v, 1, &inks, see_through.then_some(&alpha));
+    let object = cdr_synth::bitmap_object(v, 1, (0.0, 2.0), (3.0, 0.0), None);
+    cdr_file(vec![list(b"bmpt", vec![picture])], object)
+}
+
+/// A drawing of a 1-bit bitmap whose 0 bits show a magenta outline color, on a clear ground.
+fn cdr_1_bit() -> Vec<u8> {
+    let v = V(1300);
+    let rows = vec![vec![0b1010_0000], vec![0b0110_0000]];
+    let mono = cdr_synth::Bitmap { model: 6, bpp: 1, width: 3, height: 2, palette: vec![], rows };
+    let pen = cdr_synth::Pen { line_type: 2, width: 0.5, cap: 0, join: 0 };
+    // Color model 2 holds four inks in percent.
+    let paints = list(b"doc ", vec![chunk(b"outl", v.outline(3, pen, &cdr_synth::color(2, [0, 100, 0, 0]), &[]))]);
+    let id = |n: u32| n.to_le_bytes().to_vec();
+    let object = cdr_synth::bitmap_object_with(v, 1, (0.0, 2.0), (3.0, 0.0), None, &[(20, id(0)), (10, id(3))]);
+    cdr_file(vec![list(b"bmpt", vec![paints, cdr_synth::bmp(v, 1, &mono, None)])], object)
+}
+
+/// A version 13 drawing of `object` on one page, with the lists `before` the page.
+fn cdr_file(before: Vec<cdr_synth::Node>, object: cdr_synth::Node) -> Vec<u8> {
+    let mut body = vec![chunk(b"vrsn", 1300u16.to_le_bytes().to_vec())];
+    body.extend(before);
+    body.push(cdr_synth::page(false, vec![cdr_synth::layer(V(1300), [0, 0, 0, 0x98], "Art", vec![object])]));
+    cdr_synth::riff(1300, &body)
+}
+
+/// A FreeHand drawing that places a 4 × 4 magenta TIFF without a profile, half transparent or opaque.
+fn freehand(see_through: bool) -> Vec<u8> {
+    use vectorcraft_render::encode::tiff::{ByteOrder, Compression, Image, Layout, Photometric, write};
+    let samples = if see_through { 5 } else { 4 };
+    let data = [0u8, 255, 0, 0, 128][..usize::from(samples)].repeat(16);
+    let image = Image { width: 4, height: 4, data: &data, photometric: Photometric::Separated, samples, bits: 8, alpha: see_through };
+    let tiff = write(&image, &Layout { byte_order: ByteOrder::Little, compression: Compression::None, ppi: 72.0, icc: None, xmp: None }).unwrap();
+    vectorcraft_freehand::synth::placed_image(&tiff, 9)
+}
+
+/// An Affinity document without a profile that holds a 2 × 2 magenta pixel layer, half transparent or
+/// opaque.
+fn affinity(see_through: bool) -> Vec<u8> {
+    // The format is 8-bit CMYK with an opacity channel.
+    let mut bitmap = vec![(tag(b"Frmt"), F::Enum(4, 0)), (tag(b"BmpW"), F::I32(2)), (tag(b"BmpH"), F::I32(2))];
+    // Each channel is one tile: of zeros (1), of 255 (2) or stored (4).
+    let alpha = if see_through { 4 } else { 2 };
+    for (state, across, down, tiles) in [
+        (1, b"TWi1", b"THi1", b"Sta1"),
+        (2, b"TWi2", b"THi2", b"Sta2"),
+        (1, b"TWi3", b"THi3", b"Sta3"),
+        (1, b"TWi4", b"THi4", b"Sta4"),
+        (alpha, b"TWi5", b"THi5", b"Sta5"),
+    ] {
+        bitmap.extend([(tag(across), F::I32(1)), (tag(down), F::I32(1)), (tag(tiles), F::U8s(vec![state]))]);
+    }
+    bitmap.push((tag(b"Idx5"), F::Shared(vec![F::Def(20, vec![tag(b"Blck")], vec![(tag(b"Data"), F::Entry("d/5".into()))])])));
+    let layer = F::Def(10, vec![tag(b"Rstr")], vec![(tag(b"Bitm"), F::Obj(tag(b"DyBm"), bitmap))]);
+    let spread = F::Def(2, vec![tag(b"Sprd")], vec![(tag(b"SprB"), F::F64s(vec![0.0, 0.0, 40.0, 40.0])), (tag(b"Chld"), F::Shared(vec![layer]))]);
+    let doc = affinity_synth::stream(&[(tag(b"DocR"), F::Def(1, vec![tag(b"DocN")], vec![(tag(b"Chld"), F::Shared(vec![spread]))]))]);
+    let tile = vec![128; 256 * 256];
+    affinity_synth::container(&[("doc.dat", &doc, Method::Zlib), ("d/5", &tile, Method::Zlib)], None)
+}
+
+/// The drawings whose inks become RGB as they are read, with their names.
+fn converted() -> [(&'static str, Vec<u8>); 4] {
+    [("picture.cdr", cdr(true)), ("line-art.cdr", cdr_1_bit()), ("picture.fh9", freehand(true)), ("picture.af", affinity(true))]
+}
+
+/// Color settings with the working CMYK space `cmyk`.
+fn under(cmyk: &str) -> Arc<cms::Cms> {
+    Arc::new(cms::Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap())
+}
+
+/// The color settings in force while a document assigned the uncalibrated CMYK space is in front.
+fn uncalibrated_in_front() -> Arc<cms::Cms> {
+    cms::for_document(None, Some(cms::DEVICE_CMYK))
+}
+
+/// The colors of the visible pixels of the images `doc` stores.
+fn colors(doc: &vectorcraft_doc::Document) -> BTreeSet<[u8; 3]> {
+    let mut found = BTreeSet::new();
+    for blob in doc.images.values() {
+        let pixels = craft_image_codecs::decode(&blob.bytes).unwrap().to_rgba8();
+        found.extend(pixels.as_chunks::<4>().0.iter().filter(|p| p[3] > 0).map(|p| [p[0], p[1], p[2]]));
+    }
+    found
+}
+
+/// The drawing `file` read for Open as the color settings `through` are in force.
+fn read(name: &str, file: &[u8], through: Arc<cms::Cms>) -> load::ReadFile {
+    cms::with_active(through, || read_for_open(name, file, None, &json!({}), false, false)).unwrap()
+}
+
+/// A drawing whose inks became RGB as it was read opens in the working CMYK space in force, not in the
+/// one it was read under, with the notes of a read under it. It is decoded once more for that, and not
+/// again.
+#[test]
+fn a_drawing_whose_inks_became_rgb_opens_in_the_cmyk_space_in_force() {
+    for (name, file) in converted() {
+        load::DECODES.set(0);
+        let mut read_before = read(name, &file, under(cms::GENERIC_CMYK));
+        let first = colors(read_before.document());
+        assert_eq!(first.len(), 1, "{name}: one color, {first:?}");
+        assert!(!first.contains(&SHOWN), "{name}: {first:?}");
+        assert_eq!(load::DECODES.get(), 1, "{name}");
+        let (r, want) = cms::with_active(under(cms::DEVICE_CMYK), || {
+            assert!(read_before.read_left(), "{name}: to decode again");
+            read_before.finish_read().unwrap();
+            assert!(!read_before.read_left(), "{name}: done");
+            read_before.finish_read().unwrap();
+            assert_eq!(load::DECODES.get(), 2, "{name}");
+            assert_eq!(colors(read_before.document()), BTreeSet::from([SHOWN]), "{name}");
+            let at_once = read_for_open(name, &file, None, &json!({}), false, false).unwrap();
+            (open_read(&mut Session::new(), read_before).unwrap(), open_read(&mut Session::new(), at_once).unwrap())
+        });
+        assert_eq!(r["warnings"], want["warnings"], "{name}");
+    }
+}
+
+/// A drawing whose bitmaps keep their inks is decoded once, whatever the working CMYK space becomes
+/// before it opens.
+#[test]
+fn a_drawing_whose_bitmaps_keep_their_inks_is_decoded_once() {
+    for (name, file) in [("picture.cdr", cdr(false)), ("picture.fh9", freehand(false)), ("picture.af", affinity(false))] {
+        load::DECODES.set(0);
+        let mut read = read(name, &file, under(cms::GENERIC_CMYK));
+        let blobs: Vec<_> = read.document().images.values().map(|blob| (blob.mime.clone(), blob.is_cmyk())).collect();
+        assert_eq!(blobs, [("image/tiff".to_string(), true)], "{name}: the inks are kept");
+        cms::with_active(under(cms::DEVICE_CMYK), || {
+            assert!(!read.read_left(), "{name}");
+            read.finish_read().unwrap();
+        });
+        assert_eq!(load::DECODES.get(), 1, "{name}");
+    }
+}
+
+/// The CMYK profile of the document in front does not color a drawing that opens as a document of its
+/// own. One read into that document takes its colors.
+#[test]
+fn only_a_drawing_read_into_the_front_document_takes_its_cmyk_profile() {
+    for (name, file) in converted() {
+        let alone = colors(read(name, &file, under(cms::GENERIC_CMYK)).document());
+        assert_eq!(alone.len(), 1, "{name}: {alone:?}");
+        assert!(!alone.contains(&SHOWN), "{name}: {alone:?}");
+        assert_eq!(colors(read(name, &file, uncalibrated_in_front()).document()), alone, "{name}");
+        let placed = cms::with_active(uncalibrated_in_front(), || load::load_with(name, &file, &LoadOptions::default())).unwrap();
+        assert_eq!(colors(&placed.doc), BTreeSet::from([SHOWN]), "{name}");
+    }
+}

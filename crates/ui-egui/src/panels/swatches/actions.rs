@@ -7,7 +7,7 @@ use super::dnd::group_of;
 use super::index::SwatchIndex;
 use super::libraries::SwatchLibraries;
 use super::library_panel;
-use super::{View, active_paint, index_of, selected};
+use super::{View, active_paint, index_of, select_swatches, selected};
 use crate::VectorcraftApp;
 use crate::panels::popup_view;
 
@@ -50,6 +50,44 @@ fn mergeable_in(app: &VectorcraftApp, index: &SwatchIndex, sel: &[String]) -> Ve
     sel.iter().filter(|n| index.swatch(&st.doc, n).is_some_and(|w| w.paint.color().is_some())).cloned().collect()
 }
 
+/// Solid non-reserved swatch names (deduped in selection and group order) that `Make Gradient`
+/// turns into evenly spaced stops for the selected names `sel`. Selected color groups expand to
+/// their solid swatches. Returns an empty list when fewer than two solid swatches qualify.
+pub(super) fn gradient_swatches_in(app: &VectorcraftApp, index: &SwatchIndex, sel: &[String]) -> Vec<String> {
+    let Some(st) = app.session.active() else { return vec![] };
+    let is_solid = |name: &str| index.swatch(&st.doc, name).is_some_and(|s| !s.is_reserved() && s.paint.color().is_some());
+    let mut seen = std::collections::BTreeSet::new();
+    let mut out = Vec::new();
+    for name in sel {
+        let mut expanded = false;
+        for g in index.groups(&st.doc, name) {
+            expanded = true;
+            for w in &g.swatches {
+                if is_solid(&w.name) && seen.insert(w.name.clone()) {
+                    out.push(w.name.clone());
+                }
+            }
+        }
+        if !expanded && is_solid(name) && seen.insert(name.clone()) {
+            out.push(name.clone());
+        }
+    }
+    if out.len() >= 2 { out } else { vec![] }
+}
+
+/// Runs `swatch.makeGradient` for `targets` and posts the confirmation toast on success.
+pub(super) fn run_make_gradient(app: &mut VectorcraftApp, targets: Vec<String>) -> Result<Value, String> {
+    if targets.len() < 2 {
+        return Ok(Value::Null);
+    }
+    let res = app.run("swatch.makeGradient", json!({ "names": targets }));
+    if res.is_ok() {
+        app.session
+            .toast(vectorcraft_engine::cmd::toast::Toast::new(tl!("Gradient added to the Swatches"), vectorcraft_engine::cmd::toast::Level::Success));
+    }
+    res
+}
+
 /// The first selected colour group (Ungroup Color Group).
 pub(super) fn selected_group(app: &VectorcraftApp, sel: &[String]) -> Option<String> {
     if sel.is_empty() {
@@ -75,6 +113,19 @@ pub(super) fn sole_group(app: &VectorcraftApp, sel: &[String]) -> Option<String>
 /// Edit or Apply Color Group: Recolor Artwork on colour group `group` (and the selected art).
 pub(super) fn edit_group(app: &mut VectorcraftApp, group: &str) {
     app.run("ui.recolorDialog", json!({ "group": group })).ok();
+}
+
+/// Add to Library: color group `group` as a color theme of the current library. A group the library
+/// cannot hold (no color, or more than 5) is refused in the status bar, which also names the theme
+/// the library already keeps these colors as.
+pub(super) fn add_to_library(app: &mut VectorcraftApp, group: &str) {
+    match app.run("library.add", json!({ "kind": "colorTheme", "colorGroup": group })) {
+        Ok(r) if r["existing"] == true => {
+            app.status(format!("The library already has these colors as `{}`", r["name"].as_str().unwrap_or_default()));
+        }
+        Ok(_) => {}
+        Err(e) => app.status(e),
+    }
 }
 
 /// Delete `names` (swatches and colour groups) after asking, or at once with `now` (Alt-click).
@@ -109,7 +160,7 @@ pub(super) fn duplicate(app: &mut VectorcraftApp, names: &[String]) {
             .map(|r| r["results"].as_array().cloned().unwrap_or_default())
     };
     match made {
-        Ok(made) => app.ui.swatches_panel.set_swatches(made.iter().filter_map(|r| r["name"].as_str().map(str::to_string)).collect()),
+        Ok(made) => select_swatches(app, made.iter().filter_map(|r| r["name"].as_str().map(str::to_string)).collect()),
         Err(e) => app.status(e),
     }
 }
@@ -172,10 +223,12 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
         cmd("newColorGroup"),
         cmd("duplicate"),
         cmd("merge"),
+        cmd("makeGradient"),
         cmd("delete"),
         cmd("editGroup"),
         cmd("ungroup"),
         cmd("groupOptions"),
+        cmd("addToLibrary"),
         cmd("selectUnused"),
         cmd("addUsedColors"),
         cmd("addSelectedColors"),
@@ -218,10 +271,12 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     let enabled = [
         ("duplicate", opts.is_some()),
         ("merge", mergeable_in(app, &index, &sel).len() > 1),
+        ("makeGradient", gradient_swatches_in(app, &index, &sel).len() >= 2),
         ("delete", !del.is_empty()),
         ("editGroup", group.is_some()),
         ("ungroup", group.is_some()),
         ("groupOptions", sole_group(app, &sel).is_some()),
+        ("addToLibrary", sole_group(app, &sel).is_some()),
         ("addSelectedColors", art_selected),
         ("options", opts.is_some()),
         ("spotColors", doc),
@@ -248,10 +303,12 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
         ("newColorGroup", "New Color Group…"),
         ("duplicate", "Duplicate Swatch"),
         ("merge", "Merge Swatches"),
+        ("makeGradient", "Make Gradient"),
         ("delete", "Delete Swatch"),
         ("editGroup", "Edit or Apply Color Group…"),
         ("ungroup", "Ungroup Color Group"),
         ("groupOptions", "Color Group Options…"),
+        ("addToLibrary", "Add to Library"),
         ("selectUnused", "Select All Unused"),
         ("addUsedColors", "Add Used Colors"),
         ("addSelectedColors", "Add Selected Colors"),
@@ -289,6 +346,10 @@ fn run_row(app: &mut VectorcraftApp, row: &str, params: &Value) -> Option<Result
             None => done,
         },
         "merge" => app.run("swatch.merge", json!({ "names": mergeable(app, &sel) })),
+        "makeGradient" => {
+            let targets = gradient_swatches_in(app, &index_of(app), &sel);
+            run_make_gradient(app, targets)
+        }
         "delete" => {
             if !del.is_empty() {
                 delete(app, del, false);
@@ -309,9 +370,15 @@ fn run_row(app: &mut VectorcraftApp, row: &str, params: &Value) -> Option<Result
             Some(g) => app.run("ui.colorGroupOptions", json!({ "group": g })),
             None => done,
         },
+        "addToLibrary" => {
+            if let Some(g) = sole_group(app, &sel) {
+                add_to_library(app, &g);
+            }
+            done
+        }
         "selectUnused" => app.run("swatch.unused", json!({})).map(|r| {
             let names = r["names"].as_array().into_iter().flatten().filter_map(Value::as_str).map(str::to_string).collect();
-            app.ui.swatches_panel.set_swatches(names);
+            select_swatches(app, names);
             r
         }),
         "addUsedColors" => app.run("swatch.addUsedColors", json!({})),

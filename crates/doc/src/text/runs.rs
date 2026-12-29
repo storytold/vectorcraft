@@ -8,6 +8,19 @@ pub struct TextStyleDef {
     pub name: String,
     #[serde(default)]
     pub attrs: serde_json::Map<String, serde_json::Value>,
+    /// The character attributes a paragraph style gives the characters of its paragraphs, by the
+    /// serialized names of [`CharStyle`]'s fields, under their own character style and overrides
+    /// ([`super::TypeStyles`]). A character style leaves it empty: its attributes are `attrs`.
+    #[serde(default, skip_serializing_if = "crate::skip::is_empty_map")]
+    pub char_attrs: serde_json::Map<String, serde_json::Value>,
+}
+
+impl TextStyleDef {
+    /// Style `name` with the attributes `attrs`, which gives characters none when it is a
+    /// paragraph style.
+    pub fn new(name: impl Into<String>, attrs: serde_json::Map<String, serde_json::Value>) -> Self {
+        Self { name: name.into(), attrs, char_attrs: serde_json::Map::new() }
+    }
 }
 
 /// A run of text sharing one character style.

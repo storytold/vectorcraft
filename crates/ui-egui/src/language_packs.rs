@@ -1,6 +1,6 @@
-//! Language packs in the window (#4936): Preferences › Language Packs lists the packs that spell-check and
-//! hyphenate languages other than English, with Install and Remove, and the missing-pack bar over the canvas offers
-//! the pack for a language the document's type is in. The engine does the work ([`vectorcraft_engine::packs`]):
+//! Language packs in the window (#4936): Preferences › Language Packs lists the packs that spell-check, and in some
+//! languages hyphenate, languages other than English, with Install and Remove, and the missing-pack bar over the canvas
+//! offers the pack for a language the document's type is in. The engine does the work ([`vectorcraft_engine::packs`]):
 //! installs run on its thread, and the buttons go through `proof.installPack`, `proof.removePack` and
 //! `proof.packs {refresh}`, as an agent's would.
 //!
@@ -53,8 +53,10 @@ pub(crate) fn bar(_app: &mut VectorcraftApp, _ui: &mut Ui, _area: egui::Rect) {}
 /// with Remove, and the packs of the list with Install, each with its progress or its last failure.
 pub(crate) fn page(app: &mut VectorcraftApp, ui: &mut Ui) {
     Stack::new().show(ui, |ui, _| {
-        Text::new(tl!("Language packs add spelling and hyphenation for languages other than English. They are shared with the other Craft apps."))
-            .show(ui);
+        Text::new(tl!(
+            "Language packs add spelling for languages other than English, and hyphenation for some of them. They are shared with the other Craft apps."
+        ))
+        .show(ui);
         #[cfg(target_arch = "wasm32")]
         {
             let _ = &app;

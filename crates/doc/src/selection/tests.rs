@@ -18,6 +18,114 @@ fn renumber_anchors_checks_direction_for_each_subpath() {
     assert_eq!(selection.anchors[&id], BTreeSet::from([(0, 0), (0, 1), (1, 0), (1, 3)]), "two mapped anchors do not establish reversal");
 }
 
+/// After an edit, a path with the same subpaths and anchor counts keeps its picks. One with an
+/// anchor more, one opened, one reversed, one that was not selected and one left out do not.
+#[test]
+fn picks_are_kept_where_their_numbers_still_fit() {
+    let mut before = Document::new(100.0, 100.0);
+    let layer = before.default_layer();
+    let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+    let ids: Vec<NodeId> = (0..6)
+        .map(|i| {
+            let id = before.alloc_id();
+            before.insert(layer, i, Node::path(id, square.clone(), crate::Appearance::default())).unwrap()
+        })
+        .collect();
+    let [moved, longer, opened, reversed, unselected, left_out] = ids[..] else { panic!("six paths") };
+    let mut after = before.clone();
+    let mut edit = |id: NodeId, change: &dyn Fn(&mut PathData)| match &mut after.node_mut(id).unwrap().kind {
+        NodeKind::Path { path, .. } => change(path),
+        other => panic!("not a path: {other:?}"),
+    };
+    edit(moved, &|p| p.subpaths[0].anchors[1].p.x += 5.0);
+    edit(longer, &|p| {
+        let last = p.subpaths[0].anchors[3];
+        p.subpaths[0].anchors.push(last);
+    });
+    edit(opened, &|p| p.subpaths[0].closed = false);
+    edit(reversed, &|p| p.subpaths[0].anchors.reverse());
+    let mut s = Selection::default();
+    s.set([moved, longer, opened, reversed, left_out]);
+    for &id in &ids {
+        s.anchors.insert(id, BTreeSet::from([(0, 1), (0, 2)]));
+        s.segments.insert(id, BTreeSet::from([(0, 1)]));
+    }
+    s.set_keeping_picks([moved, longer, opened, reversed, unselected], &before, &after);
+    assert_eq!(s.objects, [moved, longer, opened, reversed, unselected]);
+    assert_eq!(s.anchors, BTreeMap::from([(moved, BTreeSet::from([(0, 1), (0, 2)]))]));
+    assert_eq!(s.segments, BTreeMap::from([(moved, BTreeSet::from([(0, 1)]))]));
+}
+
+/// A compound path's picked member stays selected in its place after an edit that moves its
+/// subpaths. Once a member is gone or two trade subpaths, a member may hold another's subpath: the
+/// compound path is selected whole.
+#[test]
+fn a_compound_member_keeps_its_picks_while_every_member_does() {
+    let mut before = Document::new(100.0, 100.0);
+    let square = |x: f64| craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 10.0, 10.0));
+    let ids: Vec<NodeId> = (0..3).map(|_| before.alloc_id()).collect();
+    // The first of `ids` as members, each a square at its place in `at`.
+    let members = |at: &[f64]| {
+        let member = |(id, x): (&NodeId, &f64)| Arc::new(Node::path(*id, square(*x), crate::Appearance::default()));
+        NodeKind::Compound { children: ids.iter().zip(at).map(member).collect(), rule: craft_geom::FillRule::NonZero }
+    };
+    let compound = Node::new(before.alloc_id(), members(&[0.0, 20.0, 40.0]));
+    let compound = before.insert(before.default_layer(), 0, compound).unwrap();
+    let mut picked = Selection::default();
+    picked.set([ids[1]]);
+    picked.anchors.insert(ids[1], BTreeSet::from([(0, 2)]));
+    // Where the members' squares are after the edit, and what is then selected: all moved, the first
+    // subpath gone, the last two traded.
+    for (at, selected) in [(&[5.0, 25.0, 45.0][..], ids[1]), (&[20.0, 40.0], compound), (&[0.0, 40.0, 20.0], compound)] {
+        let mut after = before.clone();
+        after.node_mut(compound).unwrap().kind = members(at);
+        let mut s = picked.clone();
+        s.set_keeping_picks([compound], &before, &after);
+        assert_eq!(s.objects, [selected]);
+        assert_eq!(s.anchors.is_empty(), selected == compound);
+    }
+    // A member selected whole beside the picked one stays selected with it, also when nothing
+    // changed. Without picks on any member, the compound path is selected whole.
+    let mut beside = picked.clone();
+    beside.add(ids[2]);
+    let mut s = beside.clone();
+    s.set_keeping_picks([compound], &before, &before);
+    assert_eq!((&s.objects, &s.anchors), (&vec![ids[1], ids[2]], &beside.anchors));
+    beside.anchors.clear();
+    beside.set_keeping_picks([compound], &before, &before);
+    assert_eq!(beside.objects, [compound]);
+}
+
+/// Two subpaths of a path that trade places take their anchors' numbers with them, so the picks go,
+/// also when another subpath moved. Subpaths that each moved to where the next one was keep them.
+#[test]
+fn picks_go_when_two_subpaths_trade_places() {
+    let squares = |at: [f64; 3]| {
+        PathData::new(at.iter().flat_map(|&x| craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 0.0, x + 10.0, 10.0)).subpaths).collect())
+    };
+    for (was, at, kept) in [
+        ([0.0, 20.0, 40.0], [20.0, 0.0, 40.0], false),
+        ([0.0, 20.0, 40.0], [20.0, 0.0, 41.0], false),
+        ([0.0, 20.0, 40.0], [20.0, 40.0, 0.0], false),
+        ([0.0, 20.0, 40.0], [20.0, 40.0, 60.0], true),
+        // Two subpaths with the same points.
+        ([0.0, 0.0, 40.0], [40.0, 0.0, 0.0], false),
+        ([0.0, 0.0, 40.0], [40.0, 0.0, 60.0], true),
+    ] {
+        let mut before = Document::new(100.0, 100.0);
+        let id = before.alloc_id();
+        let id = before.insert(before.default_layer(), 0, Node::path(id, squares(was), crate::Appearance::default())).unwrap();
+        let mut after = before.clone();
+        let NodeKind::Path { path, .. } = &mut after.node_mut(id).unwrap().kind else { panic!("a path") };
+        *path = squares(at);
+        let mut s = Selection::default();
+        s.set([id]);
+        s.anchors.insert(id, BTreeSet::from([(0, 1)]));
+        s.set_keeping_picks([id], &before, &after);
+        assert_eq!((s.objects, s.anchors.contains_key(&id)), (vec![id], kept), "{was:?} to {at:?}");
+    }
+}
+
 #[test]
 fn basic_ops() {
     let mut s = Selection::default();
@@ -51,6 +159,73 @@ fn type_paths_end_when_the_selection_holds_anything_else() {
     s.set_type_paths([NodeId(2)]);
     s.set([NodeId(2)]);
     assert!(!s.is_type_paths());
+}
+
+/// Adding type paths to selected type paths keeps the ruler guides, the key guide and the key
+/// object; toggling the key object away clears the key only.
+#[test]
+fn adding_and_toggling_type_paths_keep_the_key_and_the_guides() {
+    let ids = [1, 2, 3].map(NodeId);
+    let guide = NodeId(9);
+    let mut s = Selection::default();
+    s.set_type_paths([ids[0], ids[1]]);
+    s.guides = vec![guide];
+    s.key = Some(ids[0]);
+    s.slices = vec![NodeId(8)];
+    s.target = Some(ids[0]);
+    s.add_type_paths([ids[2], ids[0], ids[2]]);
+    assert_eq!(s.objects, ids);
+    assert_eq!(s.type_paths, BTreeSet::from(ids));
+    assert_eq!((s.key, s.guides.as_slice()), (Some(ids[0]), [guide].as_slice()));
+    assert_eq!((s.target, s.slices.len()), (None, 0), "as adding an object does");
+    let before = s.clone();
+    s.add_type_paths([]);
+    s.toggle_type_paths([]);
+    assert_eq!(s, before, "no ids");
+    s.toggle_type_paths([ids[1]]);
+    assert_eq!((s.objects.as_slice(), s.key), ([ids[0], ids[2]].as_slice(), Some(ids[0])));
+    s.toggle_type_paths([ids[0], ids[1]]);
+    assert_eq!(s.objects, [ids[2], ids[1]]);
+    assert_eq!(s.type_paths, BTreeSet::from([ids[1], ids[2]]));
+    assert_eq!((s.key, s.guides.as_slice()), (None, [guide].as_slice()));
+    s.key_guide = Some(guide);
+    s.toggle_type_paths([ids[2], ids[2]]);
+    assert_eq!(s.objects, [ids[1], ids[2]], "listed twice: away, then back at the end");
+    assert!(s.is_type_paths());
+    assert_eq!(s.key_guide, Some(guide));
+    s.toggle_type_paths([ids[1], ids[2]]);
+    assert!(s.is_empty() && s.type_paths.is_empty());
+    assert_eq!(s.guides, [guide]);
+}
+
+/// Type paths added to other selected objects take their place: picked anchors and the key anchor
+/// go with those objects, and the ruler guides stay.
+#[test]
+fn type_paths_take_the_place_of_other_selected_objects() {
+    let [path, text, guide] = [1, 2, 9].map(NodeId);
+    let start = || {
+        let mut s = Selection::default();
+        s.set([path, text]);
+        s.guides = vec![guide];
+        s
+    };
+    for toggle in [false, true] {
+        let apply = |s: &mut Selection| if toggle { s.toggle_type_paths([text]) } else { s.add_type_paths([text]) };
+        let mut s = start();
+        s.anchors.insert(path, BTreeSet::from([(0, 0), (0, 1)]));
+        s.segments.insert(path, BTreeSet::from([(0, 0)]));
+        s.key_anchor = Some((path, (0, 0)));
+        apply(&mut s);
+        assert_eq!(s.objects, [text], "toggle: {toggle}");
+        assert!(s.is_type_paths() && s.anchors.is_empty() && s.segments.is_empty());
+        assert_eq!((s.key_anchor, s.guides.as_slice()), (None, [guide].as_slice()));
+        for (key, kept) in [(path, None), (text, Some(text))] {
+            let mut s = start();
+            s.key = Some(key);
+            apply(&mut s);
+            assert_eq!(s.key, kept, "toggle: {toggle}");
+        }
+    }
 }
 
 /// Pruning keeps valid type paths, then ends the mode for the whole selection when one selected

@@ -156,6 +156,45 @@ fn editing_the_parameters_draws_the_art_again_as_one_undo_step() {
     assert_eq!(art(&s, id), ["Small"]);
 }
 
+/// A 3D effect in a generator's art takes a graphic of a symbol the document has, when the art is
+/// made and when it is drawn again; one that names a symbol it lacks makes nothing. Art that has
+/// the graphic is drawn again with it after the symbol is renamed or deleted.
+#[test]
+fn generated_3d_graphics_name_symbols_of_the_document() {
+    let mut s = Session::new();
+    let mut solid: Value = serde_json::from_str(SMALL).unwrap();
+    solid["objects"][0]["effects"] = json!([{"id": "threeD.extrude", "params": {"graphics": [{"symbol": "Mark"}]}}]);
+    let src = tpl::when_given_else(&tpl::generator("test.gen.graphics", PARAMS), Given::Params, r#""size":20"#, &solid.to_string(), SMALL);
+    install(&mut s, &src, false);
+    let id = generated(&mut s, "test.gen.graphics");
+    let before = s.doc().unwrap().doc.clone();
+    for (command, p) in [
+        ("plugin.generate", json!({"id": "test.gen.graphics", "params": {"size": 20}})),
+        ("plugin.editGenerated", json!({"id": id, "params": {"size": 20}})),
+    ] {
+        let e = s.execute(command, &p).unwrap_err().to_string();
+        assert!(e.contains("objects[0].effects") && e.contains("no symbol named `Mark`"), "{command}: {e}");
+        assert_eq!(s.doc().unwrap().doc, before, "{command}");
+    }
+    let mark = s.execute("shape.rectangle", &json!({"x": 100, "y": 100, "width": 10, "height": 10})).unwrap();
+    s.execute("threeD.addGraphic", &json!({"name": "Mark", "ids": [mark["id"]]})).unwrap();
+    s.execute("plugin.editGenerated", &json!({"id": id, "params": {"size": 20}})).unwrap();
+    let symbol = |s: &Session| node(s, id).children().unwrap()[0].appearance.effects[0].params["graphics"][0]["symbol"].clone();
+    assert_eq!(symbol(&s), "Mark");
+    // Renaming the symbol renames it in the art, and the generator still gives "Mark".
+    s.execute("symbol.options", &json!({"name": "Mark", "newName": "Logo"})).unwrap();
+    assert_eq!(symbol(&s), "Logo");
+    s.execute("plugin.editGenerated", &json!({"id": id, "params": {"size": 20, "label": "c"}})).unwrap();
+    assert_eq!(symbol(&s), "Mark");
+    s.edit("Set up", |d, _| {
+        d.symbols.clear();
+        Ok(())
+    })
+    .unwrap();
+    s.execute("plugin.editGenerated", &json!({"id": id, "params": {"size": 20, "label": "b"}})).unwrap();
+    assert_eq!(symbol(&s), "Mark");
+}
+
 /// A generator's art: a line with a 2 pt stroke.
 const STROKED: &str = r#"{"objects":[{"type":"path","name":"Stroked","path":{"subpaths":[{"closed":false,"anchors":[{"p":[0,0]},{"p":[10,0]}]}]},"strokes":[{"paint":{"type":"solid","color":{"model":"rgb","r":0,"g":0,"b":0}},"width":2}]}]}"#;
 

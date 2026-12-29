@@ -1059,7 +1059,9 @@ fn saved_guides_follow_folded_destination_wrappers() {
         (r#"<g opacity="0.5"><g id="UnusedBefore" data-vc-layer="sublayer"/>"#, "</g>", true),
         (r#"<g opacity="0.5">"#, r#"<g id="UnusedAfter" data-vc-layer="sublayer"/></g>"#, true),
         (r#"<g opacity="0.5"><g id="UnusedBranch" data-vc-layer="sublayer"><g id="UnusedNested" data-vc-layer="sublayer"/></g>"#, "</g>", true),
-        (r#"<g opacity="0.5"><g transform="translate(2 3)"><g style="mix-blend-mode:multiply">"#, "</g></g></g>", true),
+        (r#"<g transform="translate(2 3)"><g style="mix-blend-mode:multiply">"#, "</g></g>", true),
+        // The translucent group limits what the one inside blends with, so it stays.
+        (r#"<g opacity="0.5"><g transform="translate(2 3)"><g style="mix-blend-mode:multiply">"#, "</g></g></g>", false),
         (r#"<g id="Named" opacity="0.5">"#, "</g>", false),
         (r#"<g opacity="0.5" data-owner="wrapper">"#, "</g>", false),
         (r#"<g opacity="0.5" onclick="void(0)">"#, "</g>", false),

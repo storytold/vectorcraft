@@ -332,11 +332,7 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
             o.entry(k).or_insert(v);
         }
     }
-    if ["at", "rect", "replace"].iter().all(|k| p.get(k).is_none())
-        && let Some(v) = app.view()
-    {
-        p["at"] = json!([v.center.x, v.center.y]);
-    }
+    default_at(app, &mut p);
     if let Some(o) = p.as_object_mut() {
         o.remove(ASKED);
         o.remove(DROPPED);
@@ -382,6 +378,25 @@ fn place_file_in(app: &mut VectorcraftApp, p: &Value, read: Read) -> Result<Valu
                 r
             }
         },
+    }
+}
+
+/// The document `file.place` puts a file in with the params `p`: the one it was dropped on
+/// ([`DROPPED`]), else the active one.
+pub(crate) fn target_doc<'a>(app: &'a VectorcraftApp, p: &Value) -> Option<&'a vectorcraft_doc::Document> {
+    let st = match p.get(DROPPED) {
+        Some(target) => app.session.documents().iter().find(|st| Some(st.uid) == target.get("doc").and_then(Value::as_u64)),
+        None => app.session.active(),
+    };
+    st.map(|st| &*st.doc)
+}
+
+/// Places at the center of the view when `p` names no place of its own.
+pub(crate) fn default_at(app: &VectorcraftApp, p: &mut Value) {
+    if ["at", "rect", "replace"].iter().all(|k| p.get(k).is_none())
+        && let Some(v) = app.view()
+    {
+        p["at"] = json!([v.center.x, v.center.y]);
     }
 }
 
@@ -550,7 +565,8 @@ fn lines(app: &mut VectorcraftApp, files: &[Value], units: vectorcraft_doc::Unit
         let (tx, read) = std::sync::mpsc::channel();
         // The automation roots in force here are in force there.
         let scope = vectorcraft_engine::file_access::ScopeHandle::capture();
-        let spawned = std::thread::Builder::new().name("vectorcraft-place-info".into()).spawn(move || {
+        // Room for files that hold others, each read inside the one around it.
+        let spawned = std::thread::Builder::new().name("vectorcraft-place-info".into()).stack_size(8 << 20).spawn(move || {
             let lines: Vec<String> = scope.run(|| {
                 sources
                     .iter()
@@ -1371,7 +1387,7 @@ impl LinkAction {
 pub(crate) fn is_dcs_image(app: &VectorcraftApp, id: u64) -> bool {
     let Some(st) = app.session.active() else { return false };
     let Some(NodeKind::Image(im)) = st.doc.node(vectorcraft_doc::NodeId(id)).map(|n| &n.kind) else { return false };
-    im.link.is_some() && st.doc.images.get(&im.key).is_some_and(vectorcraft_doc::ImageBlob::is_separated)
+    im.link.is_some() && st.doc.images.get(&im.key).is_some_and(|b| b.is_separated() && !b.is_psd_separated())
 }
 
 /// Several selected objects that are all images or placed documents: the ids of the linked ones
@@ -1405,7 +1421,7 @@ impl SeveralImages {
             };
             match &im.link {
                 None => out.embedded.push(id.0),
-                Some(_) if st.doc.images.get(&im.key).is_some_and(vectorcraft_doc::ImageBlob::is_separated) => {}
+                Some(_) if st.doc.images.get(&im.key).is_some_and(|b| b.is_separated() && !b.is_psd_separated()) => {}
                 Some(_) => out.linked.push(id.0),
             }
         }

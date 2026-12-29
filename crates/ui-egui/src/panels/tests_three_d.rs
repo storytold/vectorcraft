@@ -20,18 +20,7 @@ use crate::panels::Live;
 use crate::tests_labels::painted_text;
 use crate::{Services, VectorcraftApp};
 
-/// An app with a selected blue square.
-fn app() -> VectorcraftApp {
-    let mut app = VectorcraftApp::new(Session::new(), Services::default());
-    app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-    app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100})).unwrap();
-    app.run("paint.setFill", json!({"color": "#338ad6"})).unwrap();
-    app
-}
-
-fn undo_len(app: &VectorcraftApp) -> usize {
-    app.session.doc().unwrap().history.undo.len()
-}
+include!("../tests/support/panels/three_d/tests.rs");
 
 fn effect(app: &VectorcraftApp) -> (String, Value) {
     let t = target(app).unwrap();
@@ -118,6 +107,144 @@ fn an_object_type_applies_its_effect_then_changes_it_in_place() {
     assert_eq!(undo_len(&app), history);
 }
 
+/// #14013: switching object types remembers each type's settings. Extrude's depth and bevel
+/// come back after a round trip through Plane, while the shared rotation stays as Plane left it.
+#[test]
+fn switching_object_types_remembers_each_types_settings() {
+    let mut app = app();
+    set_type(&mut app, "extrude").unwrap();
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"depth": 70.0, "bevel": "rounded", "rotationX": 15.0}})).unwrap();
+    let history = undo_len(&app);
+    set_type(&mut app, "plane").unwrap();
+    assert_eq!(effect(&app).0, "threeD.rotate");
+    assert_eq!(undo_len(&app), history + 1, "the switch is one undo step");
+    // The shared rotation moves on Plane: switching back must keep Plane's value, not Extrude's.
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"rotationX": 40.0}})).unwrap();
+    // Undoing and redoing back across the type switch keeps Extrude's remembered settings.
+    app.run("edit.undo", json!({})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(effect(&app).0, "threeD.extrude");
+    app.run("edit.redo", json!({})).unwrap();
+    app.run("edit.redo", json!({})).unwrap();
+    assert_eq!(effect(&app).0, "threeD.rotate");
+    let history = undo_len(&app);
+    set_type(&mut app, "extrude").unwrap();
+    let (id, params) = effect(&app);
+    assert_eq!(id, "threeD.extrude");
+    assert_eq!(undo_len(&app), history + 1, "the switch back is one undo step");
+    let merged = vectorcraft_effects::merged_params(&id, &params);
+    assert_eq!(merged["depth"], json!(70.0), "extrude's depth comes back");
+    assert_eq!(merged["bevel"], json!("rounded"), "extrude's bevel comes back");
+    assert_eq!(merged["rotationX"], json!(40.0), "the shared rotation stays as Plane left it");
+}
+
+/// #14013: an object that never had the destination type takes its defaults, not another
+/// object's remembered settings.
+#[test]
+fn switching_types_does_not_share_settings_between_objects() {
+    let mut app = app();
+    let a = app.session.active().unwrap().selection.objects[0].0;
+    set_type(&mut app, "extrude").unwrap();
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"depth": 70.0}})).unwrap();
+    set_type(&mut app, "plane").unwrap();
+    // A second object that was never extruded takes Extrude's defaults.
+    let b = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    set_type(&mut app, "extrude").unwrap();
+    let params_of = |app: &VectorcraftApp, id: u64| {
+        let n = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
+        vectorcraft_effects::merged_params(&n.appearance.effects[0].id, &n.appearance.effects[0].params)
+    };
+    assert_eq!(params_of(&app, b)["depth"], json!(50.0), "the new object takes the defaults");
+    // The first object still brings back its own depth.
+    app.run("select.set", json!({"ids": [a]})).unwrap();
+    set_type(&mut app, "extrude").unwrap();
+    assert_eq!(params_of(&app, a)["depth"], json!(70.0), "the first object's depth comes back");
+}
+
+/// #14013: two selected objects with different depths each bring back their own.
+#[test]
+fn switching_types_remembers_each_selected_objects_settings() {
+    let mut app = app();
+    let a = app.session.active().unwrap().selection.objects[0].0;
+    set_type(&mut app, "extrude").unwrap();
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"depth": 70.0}})).unwrap();
+    let b = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [b]})).unwrap();
+    set_type(&mut app, "extrude").unwrap();
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"depth": 90.0}})).unwrap();
+    let params_of = |app: &VectorcraftApp, id: u64| {
+        let n = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().clone();
+        vectorcraft_effects::merged_params(&n.appearance.effects[0].id, &n.appearance.effects[0].params)
+    };
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    let history = undo_len(&app);
+    set_type(&mut app, "plane").unwrap();
+    assert_eq!(undo_len(&app), history + 1, "the switch is one undo step");
+    set_type(&mut app, "extrude").unwrap();
+    assert_eq!(undo_len(&app), history + 2, "the switch back is one undo step");
+    assert_eq!(params_of(&app, a)["depth"], json!(70.0), "the first object's depth comes back");
+    assert_eq!(params_of(&app, b)["depth"], json!(90.0), "the second object's depth comes back");
+}
+
+/// #14013: deleting a mapped symbol does not block switching back to the type that used it.
+/// Graphics stay with the conversion, so they are not seeded from the remembered settings: the
+/// side graphic Plane drops is not seeded back onto Extrude once its symbol is gone.
+#[test]
+fn switching_types_after_a_mapped_symbol_is_deleted() {
+    let (mut app, _) = materials_app();
+    app.run("threeD.mapGraphic", json!({"symbol": "Graphic", "face": "side"})).unwrap();
+    assert_eq!(graphics(&app).as_array().map(Vec::len), Some(1));
+    set_type(&mut app, "plane").unwrap();
+    assert_eq!(graphics(&app).as_array().map(Vec::len), Some(0), "plane drops the side graphic");
+    app.run("symbol.delete", json!({"name": "Graphic"})).unwrap();
+    let history = undo_len(&app);
+    set_type(&mut app, "extrude").unwrap();
+    assert_eq!(effect(&app).0, "threeD.extrude");
+    assert_eq!(undo_len(&app), history + 1, "the switch back is one undo step");
+    assert_eq!(graphics(&app).as_array().map(Vec::len), Some(0), "the deleted graphic is not seeded back");
+}
+
+/// #14013: removing a converted 3D effect (whether replaced by a new one at the same position or
+/// undone back) does not seed the effect with the removed effect's remembered settings.
+#[test]
+fn removing_and_replacing_a_3d_effect_does_not_seed_removed_settings() {
+    let mut app = app();
+    set_type(&mut app, "extrude").unwrap();
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"depth": 70.0}})).unwrap();
+    set_type(&mut app, "plane").unwrap();
+    app.run("effect.remove", json!({"index": 0, "item": null})).unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.rotate", "item": null})).unwrap();
+    set_type(&mut app, "extrude").unwrap();
+    let (id, params) = effect(&app);
+    assert_eq!(id, "threeD.extrude");
+    let merged = vectorcraft_effects::merged_params(&id, &params);
+    assert_eq!(merged["depth"], json!(50.0), "replacement effect takes default depth, not removed effect's 70");
+
+    // Removing without replacing and undoing the removal keeps the entry cleared.
+    app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"depth": 70.0}})).unwrap();
+    set_type(&mut app, "plane").unwrap();
+    app.run("effect.remove", json!({"index": 0, "item": null})).unwrap();
+    app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(effect(&app).0, "threeD.rotate");
+    set_type(&mut app, "extrude").unwrap();
+    let (id, params) = effect(&app);
+    let merged = vectorcraft_effects::merged_params(&id, &params);
+    assert_eq!(merged["depth"], json!(50.0), "undone removal keeps the cache cleared and uses default depth");
+}
+
+/// In a panel too narrow for the four object types, the More tabs menu applies the type that does not fit.
+#[test]
+fn the_more_tabs_menu_applies_an_object_type_that_does_not_fit() {
+    let mut app = app();
+    set_type(&mut app, "extrude").unwrap();
+    let history = undo_len(&app);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    panel.pick_hidden_tab("Inflate");
+    assert_eq!(effect(&panel.app()).0, "threeD.inflate");
+    assert_eq!(undo_len(&panel.app()), history + 1);
+}
+
 /// The ids of the effects of objects `ids`, in order.
 fn effect_ids(app: &VectorcraftApp, ids: &[u64]) -> Vec<Vec<String>> {
     let st = app.session.active().unwrap();
@@ -149,6 +276,46 @@ fn an_object_type_reaches_every_selected_object_in_one_undo_step() {
     let history = undo_len(&app);
     set_type(&mut app, "extrude").unwrap();
     assert_eq!(undo_len(&app), history);
+}
+
+/// The strip shows the first selected object's type. While the types differ, a pick of that type, on the strip or in the
+/// More tabs menu, applies it to every selected object as one undo step; once they agree, it records nothing.
+#[test]
+fn a_pick_of_the_type_shown_applies_it_to_a_mixed_selection() {
+    use craft::ui::contract::Role;
+    let mut app = app();
+    let a = app.session.active().unwrap().selection.objects[0].0;
+    set_type(&mut app, "extrude").unwrap();
+    let b = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("effect.apply", json!({"effect": "threeD.revolve", "item": null})).unwrap();
+    let c = app.run("shape.rectangle", json!({"x": 100, "y": 250, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a, b, c]})).unwrap();
+    let mixed = effect_ids(&app, &[a, b, c]);
+    let all = |id: &str| vec![vec![id.to_string()]; 3];
+    let history = undo_len(&app);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    assert_eq!(effect_ids(&panel.app(), &[a, b, c]), mixed, "showing the panel applies nothing");
+    assert_eq!(undo_len(&panel.app()), history);
+
+    panel.click_role("Extrude", Role::TAB);
+    assert_eq!(effect_ids(&panel.app(), &[a, b, c]), all("threeD.extrude"), "a click on the tab shown applies it");
+    assert_eq!(undo_len(&panel.app()), history + 1);
+    panel.click_role("Extrude", Role::TAB);
+    assert_eq!(undo_len(&panel.app()), history + 1, "every object already has the type");
+
+    panel.app().run("edit.undo", json!({})).unwrap();
+    // Narrows the strip until it has a More tabs menu.
+    panel.pick_hidden_tab("Inflate");
+    assert_eq!(effect_ids(&panel.app(), &[a, b, c]), all("threeD.inflate"));
+    panel.app().run("edit.undo", json!({})).unwrap();
+    panel.app().run("select.set", json!({"ids": [a, b, c]})).unwrap();
+    panel.frame();
+    assert_eq!(effect_ids(&panel.app(), &[a, b, c]), mixed);
+    panel.click("More tabs");
+    panel.frame();
+    panel.click_menu_item("Extrude");
+    assert_eq!(effect_ids(&panel.app(), &[a, b, c]), all("threeD.extrude"), "the menu's row of the tab shown applies it");
+    assert_eq!(undo_len(&panel.app()), history + 1);
 }
 
 #[test]
@@ -739,18 +906,6 @@ fn a_drag_ends_when_the_panel_is_no_longer_drawn() {
     assert_eq!(effect(&app).1["depth"], 90.0);
 }
 
-/// The panel's controls, drawn once with the accessibility tree on.
-fn controls(app: &mut VectorcraftApp, ctx: &egui::Context) -> Vec<egui::accesskit::Node> {
-    let mut out = ctx.run_ui(egui::RawInput::default(), |ui| show(app, ui));
-    out.textures_delta.clear();
-    out.platform_output.accesskit_update.map(|u| u.nodes.into_iter().map(|(_, n)| n).collect()).unwrap_or_default()
-}
-
-/// The control named `label`: a row's side label carries the same name, in no set order among the nodes.
-fn named<'a>(nodes: &'a [egui::accesskit::Node], label: &str) -> &'a egui::accesskit::Node {
-    nodes.iter().find(|n| n.role() != egui::accesskit::Role::Label && n.label() == Some(label)).unwrap_or_else(|| panic!("no {label:?}"))
-}
-
 /// A checkbox setting the selected effects hold with different values shows a dash, leaves the
 /// controls it guards available, and another change leaves it as each effect has it.
 #[test]
@@ -784,50 +939,6 @@ fn a_mixed_checkbox_shows_a_dash_and_another_change_keeps_each_effects_value() {
     app.run("effect.setParams", json!({"index": 0, "item": null, "params": {"lightIntensity": 40.0}})).unwrap();
     app.run("select.set", json!({"ids": [a, b]})).unwrap();
     assert!(named(&controls(&mut app, &ctx), "Add Light").is_disabled());
-}
-
-/// The Bevel heading's Reset sets every bevel setting back to its default on each selected Extrude &
-/// Bevel, as one undo step, and leaves Depth and the rotation as each effect has them. With every
-/// bevel setting at its default it is off and records nothing.
-#[test]
-fn the_bevel_reset_restores_only_the_bevel_settings_of_each_selected_effect() {
-    use crate::panels::tests_appearance::click;
-    let mut app = app();
-    let bevelled = json!({"bevel": "rounded", "bevelWidth": 9.0, "bevelHeight": 6.0, "bevelRepeat": 3, "bevelSpace": 20.0, "bevelInside": true, "bevelBothSides": true, "depth": 70.0, "rotationX": 15.0});
-    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": bevelled})).unwrap();
-    let a = app.session.active().unwrap().selection.objects[0].0;
-    let b = app.run("shape.rectangle", json!({"x": 250, "y": 100, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
-    app.run("effect.apply", json!({"effect": "threeD.extrude", "item": null, "params": {"bevel": "cove", "bevelWidth": 2.0, "depth": 30.0}}))
-        .unwrap();
-    app.run("select.set", json!({"ids": [a, b]})).unwrap();
-    let ctx = crate::testing::ui_context();
-    ctx.enable_accesskit();
-    let nodes = controls(&mut app, &ctx);
-    let reset = named(&nodes, "Reset");
-    assert!(!reset.is_disabled(), "changed bevel settings turn Reset on");
-    let at = reset.bounds().map(|r| egui::pos2(((r.x0 + r.x1) / 2.0) as f32, ((r.y0 + r.y1) / 2.0) as f32)).unwrap();
-    let history = undo_len(&app);
-    click(&ctx, &mut app, at, show);
-    assert_eq!(undo_len(&app), history + 1, "one undo step for both objects");
-    let defaults = vectorcraft_effects::default_params("threeD.extrude").unwrap();
-    let merged = |app: &VectorcraftApp, id: u64| {
-        let params = app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(id)).unwrap().appearance.effects[0].params.clone();
-        vectorcraft_effects::merged_params("threeD.extrude", &params)
-    };
-    for id in [a, b] {
-        for key in ["bevel", "bevelWidth", "bevelHeight", "bevelRepeat", "bevelSpace", "bevelInside", "bevelBothSides"] {
-            // A whole number the panel wrote is a JSON integer: the same number as the default's.
-            let (got, want) = (&merged(&app, id)[key], &defaults[key]);
-            assert!(got == want || got.as_f64().is_some_and(|v| Some(v) == want.as_f64()), "{key} of {id}: {got} for {want}");
-        }
-    }
-    assert_eq!((merged(&app, a)["depth"].as_f64(), merged(&app, b)["depth"].as_f64()), (Some(70.0), Some(30.0)));
-    assert_eq!(merged(&app, a)["rotationX"], 15.0);
-    let nodes = controls(&mut app, &ctx);
-    assert!(named(&nodes, "Reset").is_disabled(), "every bevel setting at its default: Reset is off");
-    let history = undo_len(&app);
-    click(&ctx, &mut app, at, show);
-    assert_eq!(undo_len(&app), history, "an unavailable Reset records nothing");
 }
 
 /// The app with a graphic "Graphic" made from a red square beside the blue one, and the blue square
@@ -946,6 +1057,96 @@ fn art_can_be_added_as_a_graphic_before_any_3d_effect() {
     let id = app.session.active().unwrap().selection.objects[0];
     assert!(matches!(app.session.active().unwrap().doc.node(id).unwrap().kind, vectorcraft_doc::NodeKind::Path { .. }));
     assert!(painted_text(&mut app, show).contains("Add as Single Graphic"));
+}
+
+/// Answers Yes to the open delete question.
+fn answer_yes(panel: &mut crate::tests::panel_harness::Panel) {
+    let ctx = panel.ctx().clone();
+    {
+        let mut app = panel.app();
+        let host = app.dialogs().expect("a window");
+        let id = host.with(|h| h.open_dialogs()).last().expect("a delete question").id;
+        host.with(|h| {
+            h.set_json_field(&ctx, id, "choice", json!(craft::ui::dialog::PromptChoice::Proceed)).unwrap();
+            h.confirm_by_id(&ctx, id)
+        });
+        crate::dialogs::host::pump(&mut app, &ctx);
+    }
+    panel.frame();
+}
+
+#[test]
+fn delete_graphic_deletes_the_selected_graphic_in_one_undo_step() {
+    let mut app = app();
+    for name in ["Logo", "Badge"] {
+        app.run("threeD.addGraphic", json!({"name": name})).unwrap();
+    }
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 2400.0));
+    panel.frame();
+    assert!(!panel.enabled("Delete Graphic"), "no graphic is selected");
+    panel.click("Logo");
+    let history = undo_len(&panel.app());
+    panel.click("Delete Graphic");
+    assert_eq!(symbols(&panel.app()), ["Logo", "Badge"], "it asks first");
+    answer_yes(&mut panel);
+    assert_eq!(symbols(&panel.app()), ["Badge"]);
+    assert_eq!(undo_len(&panel.app()), history + 1);
+    assert!(!panel.enabled("Delete Graphic"), "the selected graphic is gone");
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(symbols(&panel.app()), ["Logo", "Badge"]);
+    // Another document's graphic of the same name is not selected.
+    panel.click("Badge");
+    assert!(panel.enabled("Delete Graphic"));
+    panel.app().run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    panel.app().run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    panel.app().run("threeD.addGraphic", json!({"name": "Badge"})).unwrap();
+    panel.frame();
+    assert!(!panel.enabled("Delete Graphic"));
+}
+
+/// The Delete key in the thumbnails asks about the selected graphic, and art added later under its
+/// name starts unselected.
+#[test]
+fn the_delete_key_deletes_the_selected_graphic() {
+    let mut app = app();
+    for name in ["Logo", "Badge"] {
+        app.run("threeD.addGraphic", json!({"name": name})).unwrap();
+    }
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 2400.0));
+    panel.frame();
+    panel.click("Logo");
+    panel.key(egui::Key::Delete, egui::Modifiers::NONE);
+    answer_yes(&mut panel);
+    assert_eq!(symbols(&panel.app()), ["Badge"]);
+    // Nothing is selected now, so the key asks about no other graphic.
+    panel.key(egui::Key::Delete, egui::Modifiers::NONE);
+    let host = panel.app().dialogs().expect("a window");
+    assert!(host.with(|h| h.open_dialogs()).is_empty());
+    panel.app().run("threeD.addGraphic", json!({"name": "Logo"})).unwrap();
+    panel.frame();
+    assert!(!panel.enabled("Delete Graphic"));
+}
+
+#[test]
+fn a_right_click_deletes_a_graphic_without_mapping_it() {
+    let (mut app, _) = materials_app();
+    app.run("threeD.mapGraphic", json!({"symbol": "Graphic"})).unwrap();
+    let mapped = graphics(&app);
+    let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+    panel.room(egui::vec2(400.0, 2400.0));
+    panel.frame();
+    let history = undo_len(&panel.app());
+    panel.secondary_click("Graphic");
+    panel.click_menu_item("Delete Graphic");
+    answer_yes(&mut panel);
+    assert_eq!(symbols(&panel.app()), Vec::<String>::new());
+    assert_eq!(undo_len(&panel.app()), history + 1);
+    assert_eq!(graphics(&panel.app()), mapped, "the object keeps its place for the graphic");
+    assert!(panel.enabled("Remove Graphic"));
+    panel.app().run("edit.undo", json!({})).unwrap();
+    assert_eq!(symbols(&panel.app()), ["Graphic"]);
 }
 
 #[test]
@@ -1751,7 +1952,7 @@ fn a_key_leaves_the_other_setting_as_each_selected_effect_has_it() {
     assert_eq!((settings(a), settings(b)), ((1.0, 20.0), (1.0, 40.0)));
 }
 
-/// A press on a light selects it in the list without an undo step, and the button below the sphere
+/// A press on a light selects it in the list without an undo step, and the button beside Add Light and Delete Light
 /// moves only the selected light to the back of the object, then back to the front.
 #[test]
 fn the_lighting_widget_selects_a_light_and_moves_it_behind_the_object() {
@@ -1819,10 +2020,125 @@ fn the_intensity_reset_dot_sets_the_default_the_effect_draws_with() {
     assert_eq!(undo_len(&panel.app()), history + 1);
 }
 
+/// The reset dots beside a light's Rotation and Height set the default the effect draws with, each click one undo step,
+/// and are clear once they have.
+#[test]
+fn the_rotation_and_height_reset_dots_set_the_defaults_the_effect_draws_with() {
+    use crate::tests::panel_harness::Panel;
+    use craft::ui::contract::Role;
+
+    let mut app = app();
+    let params = json!({"lightRotation": 20.0, "lightHeight": 55.0});
+    app.run("effect.apply", json!({"effect": "threeD.revolve", "item": null, "params": params})).unwrap();
+    app.three_d.page = "lighting".into();
+    let mut panel = Panel::new(app, show);
+    // As tall as a docked panel, so the rows below the sphere are in it.
+    panel.room(crate::tests::panel_harness::ROOM);
+    panel.frame();
+    let defaults = vectorcraft_effects::default_params("threeD.revolve").unwrap();
+    for (name, key) in [("Rotation", "lightRotation"), ("Height", "lightHeight")] {
+        // A label has the reset part only while its value differs from the default.
+        let dot = |panel: &Panel| panel.part_rect_role(name, Role::LABEL, craft::behavior::PartKey::new("reset"));
+        let at = dot(&panel).unwrap_or_else(|| panic!("the {name} reset dot")).center();
+        let history = undo_len(&panel.app());
+        panel.click_at(at);
+        let (id, params) = effect(&panel.app());
+        assert_eq!(vectorcraft_effects::merged_params(&id, &params)[key].as_f64(), defaults[key].as_f64(), "{name}");
+        assert_eq!(undo_len(&panel.app()), history + 1, "{name}: one undo step");
+        panel.frame();
+        assert!(dot(&panel).is_none(), "{name} is at its default");
+    }
+}
+
+/// The rects of the controls named `name` of role `role` in the shown panel, in the tree's order.
+fn rects(fixture: &Fixture, name: &str, role: craft::ui::contract::Role) -> Vec<egui::Rect> {
+    let tree = fixture.tree();
+    let keys = tree.keys().into_iter().filter(|key| tree.name_of(*key) == Some(name) && tree.role_of(*key) == Some(role));
+    keys.filter_map(|key| fixture.target(key)).map(|target| target.rect).collect()
+}
+
+/// In the panel the selected light's color is on the light list's line, and Add Light, Delete Light and Move Light to
+/// Back are on one line under it, in that order. A 3D (Classic) effect's lights have no color, so its list has no swatch.
+#[test]
+fn the_light_list_and_its_buttons_take_a_line_each_in_the_panel() {
+    use craft::ui::contract::Role;
+    for (id, colored) in [("threeD.extrude", true), ("threeD.classicExtrude", false)] {
+        let mut app = app();
+        let params = if colored { json!({}) } else { json!({"surface": "plastic"}) };
+        app.run("effect.apply", json!({"effect": id, "item": null, "params": params})).unwrap();
+        app.three_d.page = "lighting".into();
+        let (_app, mut fixture) = shown(app);
+        fixture.room(egui::vec2(290.0, crate::tests::panel_harness::ROOM.y)).settle();
+        let one = |name: &str, role: Role| {
+            let found = rects(&fixture, name, role);
+            assert_eq!(found.len(), 1, "{id}: one {name} of role {role:?}");
+            found[0]
+        };
+        let list = one("Lights", Role::COMBO_BOX);
+        let swatches = rects(&fixture, "Color", Role::COLOR_WELL);
+        assert_eq!(swatches.len(), usize::from(colored), "{id}: the light's color");
+        if let Some(swatch) = swatches.first() {
+            assert!(swatch.y_range().contains(list.center().y), "{id}: the swatch {swatch:?} is on the line of the list {list:?}");
+            assert!(swatch.left() >= list.right(), "{id}: the swatch {swatch:?} is after the list {list:?}");
+        }
+        let buttons = ["Add Light", "Delete Light", "Move Light to Back"].map(|name| one(name, Role::BUTTON));
+        assert!(buttons[0].top() >= list.bottom(), "{id}: the buttons {buttons:?} are under the list {list:?}");
+        for pair in buttons.windows(2) {
+            assert!(pair[0].y_range().contains(pair[1].center().y), "{id}: the buttons share a line: {buttons:?}");
+            assert!(pair[0].right() <= pair[1].left(), "{id}: the buttons are in order and apart: {buttons:?}");
+        }
+    }
+}
+
+/// The Object page of Extrude & Bevel (Classic) in the panel has Edit Bevels…, and no Map Art…, whose page only the
+/// options dialog can leave.
+#[test]
+fn the_classic_object_page_in_the_panel_has_the_panels_buttons() {
+    use craft::ui::contract::Role;
+    let mut app = app();
+    app.run("effect.apply", json!({"effect": "threeD.classicExtrude", "item": null})).unwrap();
+    app.three_d.page = "object".into();
+    let (_app, mut fixture) = shown(app);
+    fixture.room(crate::tests::panel_harness::ROOM).settle();
+    let shows = |name: &str| rects(&fixture, name, Role::BUTTON).len();
+    assert_eq!((shows("Edit Bevels…"), shows("Map Art…")), (1, 0));
+}
+
+/// In a panel too narrow for a label, a slider and a number on one line, the labels go above their sliders and every
+/// number field and button stays inside the panel.
+#[test]
+fn the_lighting_page_keeps_its_controls_inside_a_narrow_panel() {
+    use craft::ui::contract::Role;
+    let width = 200.0;
+    let (_app, mut fixture) = lighting(json!({}));
+    fixture.room(egui::vec2(width, crate::tests::panel_harness::ROOM.y)).settle();
+    let left = rects(&fixture, "Add Light", Role::BUTTON).first().expect("Add Light").left();
+    let named = [
+        ("Color", Role::COLOR_WELL),
+        ("Delete Light", Role::BUTTON),
+        ("Move Light to Back", Role::BUTTON),
+        ("Intensity", Role::SPIN_BUTTON),
+        ("Rotation", Role::SPIN_BUTTON),
+        ("Height", Role::SPIN_BUTTON),
+        ("Softness", Role::SPIN_BUTTON),
+        ("Ambient Light", Role::SPIN_BUTTON),
+        ("Environment Rotation", Role::SPIN_BUTTON),
+        ("Environment Intensity", Role::SPIN_BUTTON),
+    ];
+    for (name, role) in named {
+        let rect = *rects(&fixture, name, role).first().unwrap_or_else(|| panic!("the panel shows {name}"));
+        assert!(rect.left() >= left - 0.5 && rect.right() <= left + width + 0.5, "{name} at {rect:?} is inside the panel, {width} wide from {left}");
+        if role == Role::SPIN_BUTTON {
+            let label = *rects(&fixture, name, Role::LABEL).first().unwrap_or_else(|| panic!("{name} has a label"));
+            assert!(label.bottom() <= rect.top() + 0.5, "{name}'s label {label:?} is above its field {rect:?}");
+        }
+    }
+}
+
 /// The lights' list, buttons and sphere are one group and the selected light's settings another, a stack gap apart;
 /// the rows inside the first group are a row gap apart.
 #[test]
-fn the_light_settings_are_a_stack_gap_below_the_sphere_and_its_button() {
+fn the_light_settings_are_a_stack_gap_below_the_sphere() {
     let gaps = Rc::new(std::cell::Cell::new((0.0, 0.0)));
     let seen = Rc::clone(&gaps);
     Fixture::new(move |ui| {
@@ -1833,24 +2149,16 @@ fn the_light_settings_are_a_stack_gap_below_the_sphere_and_its_button() {
     let (row, stack) = gaps.get();
     assert!(row > 0.0 && stack > row, "the interface resolved its gaps: row {row}, stack {stack}");
     let (_app, fixture) = lighting(json!({}));
-    let tree = fixture.tree();
-    let rect = |name: &str, role: craft::ui::contract::Role| {
-        tree.keys()
-            .into_iter()
-            .find(|key| tree.name_of(*key) == Some(name) && tree.role_of(*key) == Some(role))
-            .and_then(|key| fixture.target(key))
-            .unwrap_or_else(|| panic!("the panel shows {name}"))
-            .rect
-    };
+    let rect = |name: &str, role: craft::ui::contract::Role| *rects(&fixture, name, role).first().unwrap_or_else(|| panic!("the panel shows {name}"));
     let (sphere, button, settings) = (
         rect("Lights", craft::ui::contract::Role::GROUP),
         rect("Move Light to Back", craft::ui::contract::Role::BUTTON),
         rect("Light Settings", craft::ui::contract::Role::GROUP),
     );
-    let below_button = settings.min.y - button.max.y;
-    assert!((below_button - stack).abs() < 0.01, "the settings are {below_button} below the button, the stack gap is {stack}");
-    let below_sphere = button.min.y - sphere.max.y;
-    assert!((below_sphere - row).abs() < 0.01, "the button is {below_sphere} below the sphere, the row gap is {row}");
+    let below_sphere = settings.min.y - sphere.max.y;
+    assert!((below_sphere - stack).abs() < 0.01, "the settings are {below_sphere} below the sphere, the stack gap is {stack}");
+    let below_button = sphere.min.y - button.max.y;
+    assert!((below_button - row).abs() < 0.01, "the sphere is {below_button} below the button, the row gap is {row}");
 }
 
 /// A light the pointer took has the keyboard focus: the arrow keys raise and lower it and turn it

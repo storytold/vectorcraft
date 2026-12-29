@@ -138,6 +138,7 @@ fn a_replayed_status_bar_paints_the_shapes_of_its_run() {
         last_pass_memo_runs(ctx).into_iter().filter(|(name, _, _)| name.contains("::app_shell::SlotView<")).map(|(_, id, run)| (id, run)).collect()
     };
     let mut window = Window::new();
+    let _steady = crate::testing::steady_inputs();
     window.settled();
     window.app.status("Saved recovery data");
     let run = window.frame(vec![]);

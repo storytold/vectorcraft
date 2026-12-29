@@ -48,7 +48,7 @@ fn app(background: bool) -> VectorcraftApp {
 /// Runs the export `id` to its end: its files are written, or it asks.
 fn export(app: &mut VectorcraftApp, id: &str, p: &Value) {
     let r = match id {
-        JOINT => stage_joint_assets(app, p.clone(), p.clone()).and_then(|staged| {
+        JOINT => stage_joint_assets(app, p.clone(), ("assets.export", p.clone())).and_then(|staged| {
             let asking = ReplaceAsk::new(app, "");
             staged.write(app, asking)
         }),
@@ -361,6 +361,52 @@ fn an_acknowledged_loss_stays_acknowledged_through_the_question() {
         answer_replace(&mut app, true);
         assert!(open_replace_files(&app).is_none(), "{id}: {:?}", open_replace_note(&app));
         assert_ne!(std::fs::read(&source).unwrap(), b"the original", "{id}: {}", app.ui.status);
+    }
+}
+
+/// An export that waits for an earlier job asks about the source file once its turn comes, and says what is lost unless
+/// the request acknowledged that.
+#[test]
+fn an_export_that_waited_asks_about_the_source() {
+    for (id, p) in [("document.exportForScreens", json!({"formats": [{"format": "svg"}]})), ("assets.export3D", json!({}))] {
+        for acknowledged in [false, true] {
+            let case = format!("{id}, acknowledged: {acknowledged}");
+            let dir = TempDir::new("lossy-exports-waited");
+            let out = dir.join("out");
+            std::fs::create_dir(&out).unwrap();
+            let mut p = p.clone();
+            p["folder"] = json!(out.to_string_lossy().replace('\\', "/"));
+            let mut app = app(true);
+            super::background::threaded(&mut app);
+            app.session.prefs.background_export = false;
+            export(&mut app, id, &p);
+            let source = files_under(&out).pop().unwrap_or_else(|| panic!("{case}: {}", app.ui.status));
+            std::fs::write(&source, b"the original").unwrap();
+            opened_with_losses(&mut app, &source);
+            if acknowledged {
+                p["acknowledgeLoss"] = json!(true);
+            }
+
+            let gate = super::background::Gate::default();
+            let held = gate.clone();
+            let work = move |_: crate::background::Writer| {
+                held.wait();
+                Ok(Value::Null)
+            };
+            crate::background::run(&mut app, true, "Working".into(), None, work, |_, r| r).unwrap();
+            let r = export_files(&mut app, id, p).unwrap();
+            assert_eq!(r["queued"], true, "{case}: {r}");
+            assert!(open_replace_files(&app).is_none(), "{case}: it asks when its turn comes");
+            gate.open();
+            crate::background::wait_all(&mut app);
+            assert!(open_replace_files(&app).is_some_and(|files| files.iter().any(|f| Path::new(f) == source)), "{case}");
+            assert_eq!(names_the_loss(&app, &source), !acknowledged, "{case}: {:?}", open_replace_note(&app));
+            assert_eq!(std::fs::read(&source).unwrap(), b"the original", "{case}: nothing is written while it asks");
+            answer_replace(&mut app, true);
+            crate::background::wait_all(&mut app);
+            assert!(open_replace_files(&app).is_none(), "{case}: asked once");
+            assert_ne!(std::fs::read(&source).unwrap(), b"the original", "{case}: {}", app.ui.status);
+        }
     }
 }
 

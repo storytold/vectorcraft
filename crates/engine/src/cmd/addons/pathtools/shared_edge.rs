@@ -14,9 +14,6 @@ use super::super::super::{CommandSpec, always, bad, checked_id, cmd, finite_numb
 use super::{edit_whole, set_path};
 use crate::{Result, Session};
 
-#[cfg(test)]
-mod tests;
-
 pub(super) fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(

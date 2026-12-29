@@ -95,6 +95,7 @@ const CONTEXTS: &[(&str, &str)] = &[
 ];
 
 /// A palette result before its name is made distinct ([`distinct_names`]).
+#[derive(Clone)]
 struct Draft {
     /// The English menu path, `›`-separated; each segment translates.
     path: String,
@@ -217,8 +218,9 @@ fn drafts() -> Vec<Draft> {
     // script of the Scripts folder runs from File › Scripts, by its path. The palette's own toggle
     // is no result ([`PALETTE_TOGGLE`]). A UI command that wraps an engine command, or has an
     // engine command's id, takes that command's menu path, so a search for the path still finds it.
+    // A UI command that only answers when it runs with no params is no result either.
     let skipped = ["plugin.dialog", crate::scripts_menu::COMMAND, PALETTE_TOGGLE];
-    for c in menus::UI_COMMANDS.iter().filter(|c| !skipped.contains(&c.0)) {
+    for c in menus::UI_COMMANDS.iter().filter(|c| !skipped.contains(&c.0) && !crate::shortcut_editor::UI_ANSWERS.contains(&c.0)) {
         let engine = WRAPPED.iter().find(|(_, ui)| *ui == c.0).map_or(c.0, |(engine, _)| *engine);
         let engine = vectorcraft_engine::find_command(engine);
         let path = engine.map(|e| e.menu.join(" › ")).unwrap_or_default();
@@ -506,14 +508,17 @@ fn tie_order(id: &str, in_menu: bool) -> u8 {
 
 /// Where result `d` lives, as its row shows it: a tool's place on the toolbars ([`tool_home`]),
 /// the menu path of the item of the menu bar that runs it (`home`, with the item's label when it
-/// differs from the result's), or "No menu item".
+/// differs from the result's), or "No menu item". A Show or Hide result ([`Toggle`]) shows the path
+/// alone, since its row already has the item's label.
 fn home_text(app: &VectorcraftApp, d: &Draft, home: Option<&Home>) -> String {
     let lang = crate::i18n::current();
     if let Some(tool) = d.id.strip_prefix("tool:") {
         return tool_home(app, tool);
     }
     match home {
-        Some(h) if !h.item.is_empty() && h.item != d.label => format!("{} › {}", h.path, item_label(lang, &d.id, &h.item)),
+        Some(h) if !h.item.is_empty() && h.item != d.label && menus::actions(&d.id).is_none() => {
+            format!("{} › {}", h.path, item_label(lang, &d.id, &h.item))
+        }
         Some(h) => h.path.clone(),
         None => tl!("No menu item").to_string(),
     }
@@ -571,24 +576,40 @@ fn tool_homes(app: &VectorcraftApp) -> Vec<String> {
     vectorcraft_tools::catalog::tools().map(|t| tool_home(app, t.id)).collect()
 }
 
-/// Whether `e` is a tool's result.
-fn is_tool(e: &HelpEntry) -> bool {
-    e.ids().first().is_some_and(|id| id.starts_with("tool:"))
+/// The tool whose result, or whose options' setting, `e` is.
+fn tool_of(e: &HelpEntry) -> Option<&str> {
+    let tool = e.ids().first()?.strip_prefix("tool:")?;
+    Some(tool.split_once('#').map_or(tool, |(tool, _)| tool))
+}
+
+/// A result whose command shows or hides something, or switches between two states
+/// ([`menus::actions`]). A pick reverses the state, so the palette's row for it has the label
+/// that names what the pick does now, as its menu item has.
+#[derive(Clone)]
+struct Toggle {
+    /// Where the result is in [`Built::entries`] and [`Built::rows`].
+    at: usize,
+    id: String,
+    /// The palette's entry while the state is on (Hide Rulers) and while it is off (Show Rulers).
+    on: HelpEntry,
+    off: HelpEntry,
+}
+
+/// The state of each of `toggles`, in their order.
+fn toggle_states(app: &VectorcraftApp, toggles: &[Toggle]) -> Vec<bool> {
+    toggles.iter().map(|t| menus::action_state(app, &t.id).unwrap_or(false)).collect()
 }
 
 /// The palette's entries in `lang`, one per [`named_drafts`] result. A pick runs the entry's
 /// command, the one its result id stands for ([`crate::keymap::command_of`]); the runner runs a
 /// command with no params as its menu item does. An entry is found by its label, its English name,
-/// its menu path, its id (and the id of the engine command a UI command wraps) and its
-/// description, and shows its home ([`home_text`]) in place of its path. The homes name places in
-/// the menu bar as it is shown now. The Preferences pages follow the commands, and the settings
-/// inside windows ([`settings`]) follow the pages while the preference that lists them is on.
-fn entries(app: &VectorcraftApp, lang: Lang) -> Vec<HelpEntry> {
-    entries_with(app, lang, app.session.prefs.search_finds_settings)
-}
-
-/// [`entries`] with (`every`) or without what the preference that lists settings adds.
-fn entries_with(app: &VectorcraftApp, lang: Lang, every: bool) -> Vec<HelpEntry> {
+/// its menu path, its id (and the id of the engine command a UI command wraps), its description and
+/// both labels of a [`Toggle`], and shows its home ([`home_text`]) in place of its path. The homes
+/// name places in the menu bar as it is shown now. The Preferences pages follow the commands, and
+/// the settings inside windows ([`settings`]) follow the pages with `every`, which the preference
+/// that lists them gives. The second list tells which of the entries are a [`Toggle`].
+fn entries_with(app: &VectorcraftApp, lang: Lang, every: bool) -> (Vec<HelpEntry>, Vec<Toggle>) {
+    let mut toggles = Vec::new();
     let homes = menu_homes(&home_bar(app));
     let tools = crate::icons::ToolIcons::of(&app.session.prefs);
     let drafts = named_drafts(lang);
@@ -597,40 +618,61 @@ fn entries_with(app: &VectorcraftApp, lang: Lang, every: bool) -> Vec<HelpEntry>
         .iter()
         .zip(params)
         .filter(|(d, _)| d.id != menus::TODO)
-        .map(|(d, params)| {
+        .enumerate()
+        .map(|(at, (d, params))| {
             let home = homes.get(&d.id);
-            let shown = d.name(lang);
-            // A plug-in command's path names its plug-in as the menu does ([`Draft::name`]).
-            let path = match shown.rsplit_once(" › ") {
-                Some((path, _)) if d.plugin_command && !d.in_context => path.to_string(),
-                _ => shown_label(lang, &d.path),
+            // The labels of a [`Toggle`] while its state is on and off, then its item's label while it is off, which
+            // differs for one result: Show Perspective Grid keeps that name, and its item, Show Grid, leaves the name of
+            // its submenu out.
+            let actions = menus::actions(&d.id).map(|[on, off]| [on, if d.label == on { off } else { d.label.as_str() }, off]);
+            // The entry of `d`, or of `d` with the other label of a [`Toggle`].
+            let entry_of = |d: &Draft| {
+                let shown = d.name(lang);
+                // A plug-in command's path names its plug-in as the menu does ([`Draft::name`]).
+                let path = match shown.rsplit_once(" › ") {
+                    Some((path, _)) if d.plugin_command && !d.in_context => path.to_string(),
+                    _ => shown_label(lang, &d.path),
+                };
+                // A row with a home shows its label without the menu path in front of it. A path that
+                // makes the name distinct ([`distinct_names`]) stays, unless the row's home shows that
+                // same path or it is the Tools in front of a tool's name, which the tool's toolbar shows.
+                let tool = d.id.starts_with("tool:");
+                let drop = if d.in_context { home.is_some_and(|h| h.path == path) || (tool && d.path == "Tools") } else { home.is_some() || tool };
+                let label = match shown.strip_prefix(&format!("{path} › ")) {
+                    Some(label) if drop && !d.path.is_empty() => label.to_string(),
+                    _ => shown.clone(),
+                };
+                let segments: Vec<String> = if d.path.is_empty() { Vec::new() } else { path.split(" › ").map(str::to_string).collect() };
+                let wrapped = WRAPPED.iter().find(|(_, ui)| *ui == d.id).map(|(engine, _)| (*engine).to_string());
+                // A plug-in item is also found by its manifest's own text ([`Draft::plain`]).
+                let (english, plain) = (d.name(Lang::EN), d.plain());
+                let entry = HelpEntry::new(crate::keymap::command_of(&d.id), label)
+                    .with_english(plain.clone())
+                    .with_path(segments)
+                    .with_home(home_text(app, d, home))
+                    .with_icon(IconSpec::svg(IconId::new(kind_of(&d.id, tools).0)))
+                    .with_ids(std::iter::once(d.id.clone()).chain(wrapped))
+                    .with_tie_order(tie_order(&d.id, home.is_some()));
+                // The name in English matches too where the manifest's own text differs from it.
+                let mut words = description(params);
+                if english != plain {
+                    words = if words.is_empty() { english } else { format!("{words}\n{english}") };
+                }
+                // A tool is also found by the settings of its options, listed as their own results or not.
+                for name in settings::tool_option_names(&d.id, lang) {
+                    words = if words.is_empty() { name } else { format!("{words}\n{name}") };
+                }
+                // A Show or Hide result is also found by the labels it does not have now.
+                for action in actions.into_iter().flatten().filter(|action| **action != *d.label) {
+                    words = format!("{words}\n{action}\n{}", crate::i18n::tr(lang, action));
+                }
+                if words.is_empty() { entry } else { entry.with_words(words) }
             };
-            // A row with a home shows its label without the menu path in front of it. A path that
-            // makes the name distinct ([`distinct_names`]) stays, unless the row's home shows that
-            // same path or it is the Tools in front of a tool's name, which the tool's toolbar shows.
-            let tool = d.id.starts_with("tool:");
-            let drop = if d.in_context { home.is_some_and(|h| h.path == path) || (tool && d.path == "Tools") } else { home.is_some() || tool };
-            let label = match shown.strip_prefix(&format!("{path} › ")) {
-                Some(label) if drop && !d.path.is_empty() => label.to_string(),
-                _ => shown.clone(),
-            };
-            let segments: Vec<String> = if d.path.is_empty() { Vec::new() } else { path.split(" › ").map(str::to_string).collect() };
-            let wrapped = WRAPPED.iter().find(|(_, ui)| *ui == d.id).map(|(engine, _)| (*engine).to_string());
-            // A plug-in item is also found by its manifest's own text ([`Draft::plain`]).
-            let (english, plain) = (d.name(Lang::EN), d.plain());
-            let entry = HelpEntry::new(crate::keymap::command_of(&d.id), label)
-                .with_english(plain.clone())
-                .with_path(segments)
-                .with_home(home_text(app, d, home))
-                .with_icon(IconSpec::svg(IconId::new(kind_of(&d.id, tools).0)))
-                .with_ids(std::iter::once(d.id.clone()).chain(wrapped))
-                .with_tie_order(tie_order(&d.id, home.is_some()));
-            // The name in English matches too where the manifest's own text differs from it.
-            let mut words = description(params);
-            if english != plain {
-                words = if words.is_empty() { english } else { format!("{words}\n{english}") };
+            if let Some([on, off, _]) = actions {
+                let entry = |label: &str| entry_of(&Draft { label: label.to_string(), ..d.clone() });
+                toggles.push(Toggle { at, id: d.id.clone(), on: entry(on), off: entry(off) });
             }
-            if words.is_empty() { entry } else { entry.with_words(words) }
+            entry_of(d)
         })
         .collect::<Vec<_>>();
     let preferences = crate::i18n::tr(lang, "Preferences");
@@ -651,7 +693,13 @@ fn entries_with(app: &VectorcraftApp, lang: Lang, every: bool) -> Vec<HelpEntry>
         let settings = settings::entries(app, lang, &entries);
         entries.extend(settings);
     }
-    entries
+    (entries, toggles)
+}
+
+/// The entries of [`entries_with`], with the settings inside windows while the preference lists them.
+#[cfg(test)]
+fn entries(app: &VectorcraftApp, lang: Lang) -> Vec<HelpEntry> {
+    entries_with(app, lang, app.session.prefs.search_finds_settings).0
 }
 
 /// What the palette's entries are built from besides the tool homes: the catalog's generation
@@ -680,7 +728,14 @@ impl BuildKey {
 /// their place. `tool_homes` are the homes the tool entries show.
 #[derive(Clone)]
 pub(crate) struct Built {
+    /// The entries the toolbars' command buttons read. The label of a [`Toggle`] stays the same here: a
+    /// toolbar's button shows the state by looking pressed.
     entries: Vec<HelpEntry>,
+    /// The entries as the palette lists and searches them: each [`Toggle`] has its entry for its state.
+    rows: Vec<HelpEntry>,
+    toggles: Vec<Toggle>,
+    /// The states `rows` was made for ([`toggle_states`]).
+    states: Vec<bool>,
     // PLAN: an `Arc`, not the `SearchIndex` the decision names: `SearchIndex` is not `Clone`, and re-homing a tool entry goes through `Arc::make_mut` on `Built`
     index: Arc<SearchIndex>,
     tool_homes: Vec<String>,
@@ -689,19 +744,33 @@ pub(crate) struct Built {
     /// The menu bar's items that a toolbar can hold and the palette does not list
     /// ([`crate::custom_toolbars::items`]), with their index, made by the first [`command_matches`].
     menu_items: Arc<OnceLock<(Vec<HelpEntry>, SearchIndex)>>,
-    /// The entries as they are while settings are not listed, with their index, made by the first [`command_matches`]
-    /// while they are: a setting that has a query's word would keep the search from finding a command by a near
-    /// spelling.
+    /// `entries` as they are while settings are not listed, with their index, made by the first [`command_matches`]: a
+    /// setting that has a query's word would keep the search from finding a command by a near spelling.
     without_settings: Arc<OnceLock<(Vec<HelpEntry>, SearchIndex)>>,
+}
+
+/// Puts the entry of each of `toggles` for its state in `states` in its place in `rows`.
+fn put_toggles(rows: &mut [HelpEntry], toggles: &[Toggle], states: &[bool]) {
+    for (toggle, &on) in toggles.iter().zip(states) {
+        if let Some(row) = rows.get_mut(toggle.at) {
+            *row = if on { toggle.on.clone() } else { toggle.off.clone() };
+        }
+    }
 }
 
 /// The entries in the UI language and their index, which `ui`'s words fold and expand.
 fn build(app: &VectorcraftApp, ui: &egui::Ui) -> Built {
-    let entries = entries(app, crate::i18n::current());
-    let index = index_of(ui, &entries);
+    let (entries, toggles) = entries_with(app, crate::i18n::current(), app.session.prefs.search_finds_settings);
+    let states = toggle_states(app, &toggles);
+    let mut rows = entries.clone();
+    put_toggles(&mut rows, &toggles, &states);
+    let index = index_of(ui, &rows);
     let by_id = entries.iter().enumerate().filter_map(|(i, e)| Some((e.ids().first()?.clone(), i))).collect();
     Built {
         entries,
+        rows,
+        toggles,
+        states,
         index: Arc::new(index),
         tool_homes: tool_homes(app),
         by_id: Arc::new(by_id),
@@ -802,16 +871,12 @@ pub(crate) fn command_matches(app: &mut VectorcraftApp, ui: &egui::Ui, q: &str, 
         (items, index)
     });
     let items = found(items, items_index, |_| true, most / 2);
-    let (entries, index) = if app.session.prefs.search_finds_settings {
-        let kept = built.without_settings.get_or_init(|| {
-            let entries = entries_with(app, crate::i18n::current(), false);
-            let index = index_of(ui, &entries);
-            (entries, index)
-        });
-        (&kept.0, &kept.1)
-    } else {
-        (&built.entries, &*built.index)
-    };
+    let (entries, index) = built.without_settings.get_or_init(|| {
+        let finds_settings = app.session.prefs.search_finds_settings;
+        let entries = if finds_settings { entries_with(app, crate::i18n::current(), false).0 } else { built.entries.clone() };
+        let index = index_of(ui, &entries);
+        (entries, index)
+    });
     let mut out = found(entries, index, is_command, most - items.len());
     out.extend(items);
     out
@@ -860,7 +925,9 @@ fn kept_commands(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
 
 /// The built entries for the current [`BuildKey`]: built again when the key moves (the index is
 /// as costly as production's, so not per pass or per open), with the tool entries re-homed in
-/// place when a toolbar changes. A home is shown and never searched, so the index stays.
+/// place when a toolbar changes. A home is shown and never searched, so the index stays then. When
+/// the state of a [`Toggle`] changes, its row changes and the index is made again, since the rows'
+/// labels are searched.
 fn kept_build(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
     let key = BuildKey::of(app);
     // PLAN: assumed hub-w1 `CanvasCache::palette: Option<(BuildKey, Arc<Built>)>` (decision request)
@@ -871,10 +938,20 @@ fn kept_build(app: &mut VectorcraftApp, ui: &egui::Ui) -> Arc<Built> {
     let homes = tool_homes(app);
     if built.tool_homes != homes {
         let b = Arc::make_mut(&mut built);
-        for (entry, home) in b.entries.iter_mut().filter(|e| is_tool(e)).zip(&homes) {
-            *entry = entry.clone().with_home(home.clone());
+        let home_of: HashMap<&str, &String> = vectorcraft_tools::catalog::tools().map(|t| t.id).zip(&homes).collect();
+        for entry in b.entries.iter_mut().chain(&mut b.rows) {
+            if let Some(home) = tool_of(entry).and_then(|tool| home_of.get(tool)) {
+                *entry = entry.clone().with_home((*home).clone());
+            }
         }
         b.tool_homes = homes;
+    }
+    let states = toggle_states(app, &built.toggles);
+    if built.states != states {
+        let b = Arc::make_mut(&mut built);
+        put_toggles(&mut b.rows, &b.toggles, &states);
+        b.index = Arc::new(index_of(ui, &b.rows));
+        b.states = states;
     }
     app.canvas.palette = Some((key, built.clone()));
     built
@@ -1050,10 +1127,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
     let crate::state::UiState { palette_open, recent_commands, command_uses, .. } = &mut app.ui;
     let uses: &CommandUses = command_uses;
     let count = |command: &CommandRef| uses.count_of(&command.key_text());
-    let shown = CommandPalette::new(label, &built.entries, &built.index, Bind::bound(palette_open))
-        .recents(Bind::bound(recent_commands))
-        .uses(&count)
-        .show(ui);
+    let shown =
+        CommandPalette::new(label, &built.rows, &built.index, Bind::bound(palette_open)).recents(Bind::bound(recent_commands)).uses(&count).show(ui);
     if let Some(command) = shown.refused {
         app.ui.palette_open = false;
         if let Some(why) = refusal(app, &command) {
@@ -1333,7 +1408,7 @@ mod tests {
                 })
             }),
             ("edit.findReplace", |app| app.dialogs().is_some_and(|d| d.with(|h| h.is_open::<craft::text::ui::find::FindReplaceDialog>()))),
-            ("object.path.smooth", crate::dialogs::smooth_slider::showing),
+            ("object.path.smooth", |app| crate::dialogs::smooth_slider::showing(app)),
             ("view.snapToPixel.options", |app| {
                 app.dialogs()
                     .is_some_and(|d| d.with(|h| h.open_dialogs().iter().any(|d| d.key.as_deref() == Some(crate::dialogs::pixel_snap_options::KIND))))
@@ -1353,6 +1428,40 @@ mod tests {
             assert_eq!(app.session.active().unwrap().history.undo.len(), before, "{id} changes nothing yet");
             assert!(app.ui.status.is_empty(), "{id}: {}", app.ui.status);
         }
+    }
+
+    /// A pick of Snapping Preset opens a dialog on the preset in use, and OK applies the one chosen. For switches that match
+    /// no preset it opens on Custom, and OK waits for a preset. The command run directly reports the preset in use and opens
+    /// nothing.
+    #[test]
+    fn a_pick_of_snapping_preset_asks_for_the_preset() {
+        let command = menus::snapping_presets::COMMAND;
+        let mut app = app_on(Session::new());
+        let in_use = |app: &mut VectorcraftApp| app.run(command, json!({})).unwrap()["preset"].clone();
+        app.run(command, json!({"preset": "grid"})).unwrap();
+        assert_eq!(in_use(&mut app), "grid");
+        assert!(!app.any_dialog_open());
+
+        pick(&mut app, command);
+        assert!(app.any_dialog_open(), "{}", app.ui.status);
+        close_dialogs(&mut app, true);
+        assert_eq!(in_use(&mut app), "grid", "OK with nothing changed keeps the preset in use");
+
+        pick(&mut app, command);
+        let dialog = crate::tests::picks::open_dialogs(&app).pop().expect("the dialog").id;
+        crate::tests::picks::answer_dialog(&mut app, dialog, &[("preset", json!("glyph"))], true);
+        assert!(!app.any_dialog_open());
+        assert_eq!(in_use(&mut app), "glyph");
+
+        app.run("view.snapToPixel", json!({})).unwrap();
+        assert_eq!(in_use(&mut app), "custom");
+        pick(&mut app, command);
+        close_dialogs(&mut app, true);
+        assert_eq!(in_use(&mut app), "custom", "OK with no preset chosen changes no switch");
+        let dialog = crate::tests::picks::open_dialogs(&app).pop().expect("the dialog waits for a preset").id;
+        crate::tests::picks::answer_dialog(&mut app, dialog, &[("preset", json!("default"))], true);
+        assert!(!app.any_dialog_open());
+        assert_eq!(in_use(&mut app), "default");
     }
 
     /// Every palette command whose menu bar items all give it the same params does what a click on
@@ -2072,6 +2181,29 @@ mod tests {
         assert_eq!(undo(&app), before + 1, "{}", app.ui.status);
     }
 
+    /// UI commands that only answer without params are no results: List Tutorials, a query, and Set Workspace Units, whose
+    /// dialog's command, Workspace Options…, stays one. A pick of Playback Options opens its dialog, which the command run
+    /// directly does not, and a pick of AI Integrations in a window without that Preferences page says why.
+    #[test]
+    fn a_ui_command_that_only_answers_is_no_result() {
+        let ids: std::collections::HashSet<String> = items().into_iter().map(|(_, id)| id).collect();
+        for (query, stays) in [("learn.list", "learn.skills"), ("window.workspace.setUnits", "window.workspace.options")] {
+            assert!(!ids.contains(query), "{query} is no result");
+            assert!(ids.contains(stays), "{stays} stays");
+        }
+        let mut app = app_on(Session::new());
+        let options = crate::panels::actions::PLAYBACK_OPTIONS;
+        assert_eq!(app.run(options, json!({})).unwrap()["speed"], "accelerated");
+        assert!(!app.any_dialog_open());
+        pick(&mut app, options);
+        let open: Vec<_> = crate::tests::picks::open_dialogs(&app).into_iter().map(|d| d.key).collect();
+        assert_eq!(open, [Some("actionPlayback".to_string())], "{}", app.ui.status);
+        close_dialogs(&mut app, false);
+        pick(&mut app, "prefs.agents");
+        assert!(crate::prefs_dialog::page(&app).is_none());
+        assert!(app.ui.status.contains("agents can't use this window"), "{}", app.ui.status);
+    }
+
     /// The UI commands that open an engine command's dialog or ask first are still listed, and the
     /// engine commands they wrap are not.
     #[test]
@@ -2080,8 +2212,11 @@ mod tests {
         for (engine, ui) in WRAPPED {
             assert!(ids.contains(*ui) && !ids.contains(*engine), "{ui} listed, {engine} not");
         }
+        let answers = crate::shortcut_editor::UI_ANSWERS;
         let skipped = ["plugin.dialog", crate::scripts_menu::COMMAND, PALETTE_TOGGLE];
-        assert!(menus::UI_COMMANDS.iter().filter(|c| !skipped.contains(&c.0)).all(|c| ids.contains(c.0)));
+        let kept: Vec<&str> = menus::UI_COMMANDS.iter().map(|c| c.0).filter(|c| !skipped.contains(c) && !answers.contains(c)).collect();
+        assert_eq!(kept.len(), menus::UI_COMMANDS.len() - 3 - answers.len(), "each skipped command is a UI command");
+        assert!(kept.iter().all(|c| ids.contains(*c)));
     }
 
     /// Each panel is a result under Window › Show Panel. A pick shows the panel, and a second pick
@@ -2329,8 +2464,10 @@ mod tests {
             assert_eq!(home(&format!("tool:{tool}")), tool_home(&app, tool), "{tool}");
         }
         assert!(!label("tool:knife").contains(" › "), "{}", label("tool:knife"));
-        let none =
-            entries.iter().find(|e| !is_tool(e) && e.home().is_some_and(|h| h.as_str() == tl!("No menu item"))).expect("a command with no menu item");
+        let none = entries
+            .iter()
+            .find(|e| tool_of(e).is_none() && e.home().is_some_and(|h| h.as_str() == tl!("No menu item")))
+            .expect("a command with no menu item");
         assert_eq!(none.label().as_str(), name_of(&names(Lang::EN), id_of(none)), "a row with no home keeps its whole name");
     }
 
@@ -2700,6 +2837,8 @@ mod tests {
         assert_eq!(first("ea"), "file.exportAs", "the initials of Export As…");
         assert_eq!(first("save"), "file.save");
         assert!(within("export", "file.exportAs", 3));
+        assert_eq!(first("export selection as multiple assets"), "file.exportSelectionMultiple");
+        assert!(place("multiple assets", "file.exportSelectionMultiple").is_some());
         assert_eq!(first("rect"), "tool:rectangle");
         let (tool, effect) = (place("rect", "tool:rectangle"), place("rect", "effect:convertToShape.rectangle"));
         assert!(effect.is_some() && tool < effect, "{tool:?} {effect:?}");
@@ -2739,13 +2878,13 @@ mod tests {
             crate::i18n::set_current(Lang::from_code(code).unwrap());
             let c = built_for(&app_on_current(Session::new()));
             let plain = |n: &str| n.trim_end_matches('…').to_lowercase();
-            for e in &c.entries {
+            for e in &c.rows {
                 let english = e.english().map_or("", |l| l.as_str());
                 for query in [english, e.label().as_str()] {
                     let results = ranked(&c, query);
                     assert!(results.iter().any(|r| r == id_of(e)), "{code}: {query} finds {}", id_of(e));
                     let named = c
-                        .entries
+                        .rows
                         .iter()
                         .filter(|o| plain(o.label().as_str()) == plain(query) || o.english().is_some_and(|n| plain(n.as_str()) == plain(query)))
                         .count();
@@ -2976,6 +3115,104 @@ mod tests {
                 assert_eq!(k0, k1, "step {}: nothing the catalog reads changed", i + 1);
             }
         }
+    }
+
+    /// The palette's row for a Show or Hide command names what a pick does now, and both labels find it. The entry a
+    /// toolbar's button reads keeps its label.
+    #[test]
+    fn a_show_or_hide_row_names_what_a_pick_does() {
+        let mut window = Window::new();
+        for (id, show, hide, on_a_button) in [
+            ("ui.gradient.contourType", "Show Contour Gradient Type", "Hide Contour Gradient Type", "Show Contour Gradient Type"),
+            ("view.edges", "Show Edges", "Hide Edges", "Hide Edges"),
+        ] {
+            for _ in 0..2 {
+                window.app.ui.palette_open = true;
+                window.frame(vec![]);
+                let built = window.built();
+                let on = menus::flip_state(&window.app, id).expect("a Show or Hide command");
+                assert_eq!(entry(&built.rows, id).label().as_str(), if on { hide } else { show }, "{id}: the row, on: {on}");
+                assert_eq!(entry(&built.entries, id).label().as_str(), on_a_button, "{id}: the entry a button reads, on: {on}");
+                for query in [show, hide] {
+                    assert!(ranked(&built, query).iter().any(|found| found == id), "{query} finds {id}, on: {on}");
+                }
+                let shown = if on { hide } else { show };
+                assert_eq!(ranked(&built, shown).first().map(String::as_str), Some(id), "{shown} finds {id} first");
+                fire(&mut window.app, &window.ctx, crate::keymap::command_of(id), FireSource::Palette);
+                assert_eq!(menus::flip_state(&window.app, id), Some(!on), "{id}: the pick does what the row says");
+            }
+        }
+    }
+
+    /// The rows of Start Global Edit and of an envelope's Edit Contents, whose menu items have no check, name what a pick
+    /// does now, with and without checkmarks for menu toggles, and both labels find them.
+    #[test]
+    fn a_start_or_stop_row_names_what_a_pick_does() {
+        for checkmarks in [false, true] {
+            let mut window = Window::new();
+            window.app.session.prefs.menu_toggle_checkmarks = checkmarks;
+            for (id, before, after) in
+                [("select.globalEdit", "Start Global Edit", "Stop Global Edit"), ("object.envelope.editContents", "Edit Contents", "Edit Envelope")]
+            {
+                window.app.run("shape.rectangle", json!({"x": 60, "y": 10, "width": 40, "height": 40})).unwrap();
+                if id == "object.envelope.editContents" {
+                    window.app.run("object.envelope.makeWithWarp", json!({})).unwrap();
+                }
+                for (on, label) in [(false, before), (true, after), (false, before)] {
+                    window.app.ui.palette_open = true;
+                    window.frame(vec![]);
+                    let built = window.built();
+                    let case = format!("{id}, on: {on}, checkmarks: {checkmarks}");
+                    assert_eq!(menus::action_state(&window.app, id), Some(on), "{case}");
+                    let row = entry(&built.rows, id).label().as_str().to_string();
+                    // The path that tells this Edit Contents from a clipping mask's can stand before the label.
+                    assert_eq!(row.rsplit(" › ").next(), Some(label), "{case}: the row");
+                    for query in [before, after] {
+                        assert!(ranked(&built, query).iter().any(|found| found == id), "{case}: {query} finds it");
+                    }
+                    fire(&mut window.app, &window.ctx, crate::keymap::command_of(id), FireSource::Palette);
+                }
+                // The last pick turned it on again.
+                window.app.run(id, json!({})).unwrap();
+            }
+        }
+    }
+
+    /// A Show or Hide command is found by the label its row has now also where that label is a word of two characters,
+    /// which the search does not read in descriptions (Preview in Chinese, Simplified).
+    #[test]
+    fn a_show_or_hide_row_is_found_by_a_short_translated_label() {
+        let zh = Lang::from_code("zh-hans").unwrap();
+        crate::i18n::set_current(zh);
+        let mut app = app_on_current(Session::new());
+        app.run("file.new", json!({})).unwrap();
+        app.run("view.outline", json!({})).unwrap();
+        let built = built_for(&app);
+        crate::i18n::set_current(Lang::EN);
+        let preview = crate::i18n::tr(zh, "Preview");
+        assert_eq!(entry(&built.rows, "view.outline").label().as_str(), preview);
+        assert_eq!(preview.chars().count(), 2, "{preview}");
+        assert!(ranked(&built, preview).iter().any(|id| id == "view.outline"), "{preview} finds the command");
+    }
+
+    /// Show Perspective Grid keeps its name in the palette and is found by it, in the language of the window, also while
+    /// the grid shows and its row reads Hide Grid as its menu item does.
+    #[test]
+    fn show_perspective_grid_is_found_while_the_grid_shows() {
+        let german = Lang::from_code("de").unwrap();
+        crate::i18n::set_current(german);
+        let mut app = app_on_current(Session::new());
+        app.run("file.new", json!({})).unwrap();
+        for (visible, label) in [(true, "Hide Grid"), (false, "Show Perspective Grid")] {
+            app.run("perspective.grid.show", json!({"visible": visible})).unwrap();
+            let built = built_for(&app);
+            assert_eq!(entry(&built.rows, "perspective.grid.show").label().as_str(), crate::i18n::tr(german, label), "visible: {visible}");
+            // Its own name and its item's.
+            for query in ["Show Perspective Grid", "Show Grid"].map(|label| crate::i18n::tr(german, label)) {
+                assert!(ranked(&built, query).iter().any(|id| id == "perspective.grid.show"), "{query}, visible: {visible}");
+            }
+        }
+        crate::i18n::set_current(Lang::EN);
     }
 
     /// Smooth Bridge is part of Common Tangents (#10465): the palette lists Common Tangents once, a search for

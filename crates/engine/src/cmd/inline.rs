@@ -28,18 +28,30 @@ pub fn specs() -> Vec<CommandSpec> {
 /// symbol's type before the type that shows that symbol inline). `last` is the document the last
 /// refresh left resolved, with what it measured: when nothing the inline art depends on changed
 /// since, only the layer trees that differ from its own are checked
-/// ([`Document::resolve_inline_art_since`]). Returns what this refresh measured, or `None` when
-/// neither document has symbols and nothing was checked.
+/// ([`Document::resolve_inline_art_since`]). The composite fonts of `d` are lent when they are not
+/// those of `before`: the fonts an edit brings are registered after the command. Returns what this
+/// refresh measured, or `None` when neither document has symbols and nothing was checked.
 pub(crate) fn refresh(last: Option<&Resolved>, before: &Document, d: &mut Document) -> Option<InlineMeasured> {
     if before.symbols.is_empty() && d.symbols.is_empty() {
         return None;
     }
+    let _fonts = (d.composite_fonts[..] != before.composite_fonts[..])
+        .then(|| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&d.composite_fonts));
     #[cfg(test)]
     let last = last.filter(|_| !FULL_PASS.get());
     let pass = d.resolve_inline_art_since(last.map(|(doc, m)| (&**doc, m)), &mut refresh_bounds);
     #[cfg(test)]
     PASSES.with(|p| p.borrow_mut().push((pass.partial, pass.changed.clone())));
     Some(pass.measured)
+}
+
+/// A copy of `d` to measure type with before an edit ends: the type in its symbols is laid out around
+/// the symbols it shows inline, each symbol after those. The symbols of `d` are left to the
+/// [`refresh`] at the end of the edit, which also finds the ones whose text wrap changed.
+pub(crate) fn symbols_sized(d: &Document) -> Document {
+    let mut sized = d.clone();
+    sized.resolve_symbols_inline_art_with(&mut refresh_bounds);
+    sized
 }
 
 /// A document a [`refresh`] left resolved, and what that refresh measured.
@@ -85,7 +97,7 @@ fn insert_inline(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let (mut a, mut b) = range(len)?;
     let symbol = match str_param(p, "symbol") {
-        Some(n) if doc.symbols.iter().any(|s| s.name == n) => n.to_string(),
+        Some(n) if doc.symbols.iter().any(|s| s.name == n) => doc.base_symbol(n).to_string(),
         Some(n) => return Err(bad(C, format!("no symbol named `{n}`"))),
         None if p.get("symbol").is_some_and(|v| !v.is_null()) => return Err(bad(C, "`symbol` must be a symbol name")),
         None => current_symbol(doc).ok_or_else(|| EngineError::Other("the document has no symbols".into()))?,
@@ -115,11 +127,13 @@ fn insert_inline(s: &mut Session, p: &Value) -> Result<Value> {
     let caret = s.edit("Insert Inline Symbol", |d, _| {
         let mut art = InlineArt { scale, baseline_shift: shift, ..InlineArt::new(symbol.clone()) };
         art.bounds = d.inline_art_bounds(&symbol);
+        let styles = vectorcraft_doc::text::TypeStyles::of(d);
         let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { return Err(EngineError::NoNode(id)) };
+        let around = edit::ParagraphEdit::of(t, a, b);
         let style = edit::insertion_style(&t.runs, a, b);
-        let caret = edit::replace_range_styled(&mut t.runs, a, b, &[TextRun::inline(art, style)]);
-        // The inline character is one plain-text byte range: ruby over it follows the text.
-        t.ruby_after_replace(a, b, vectorcraft_doc::text::INLINE_CHAR.len_utf8());
+        // The paragraph styles and the ruby follow the text, as `text.editRange` moves them.
+        let caret = edit::replace_text(t, a, b, "", Some(&[TextRun::inline(art, style)]));
+        around.follow(t, caret, true, &styles);
         refresh_bounds(t);
         Ok(caret)
     })?;

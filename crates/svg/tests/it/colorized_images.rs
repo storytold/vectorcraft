@@ -128,7 +128,7 @@ fn bilevel_process_and_spot_use_coverage_in_embed_link_and_tiny() {
             assert_eq!(rendered(&embedded.svg), ([255, 0, 0, 255], [255, 255, 255, 255]), "{}", embedded.svg);
             assert!(!embedded.svg.contains("data-vc-shared-image"), "single images stay inline");
             assert_eq!(embedded.svg.contains("<mask id=\"colorize-mask"), profile == Profile::Svg11);
-            assert!(embedded.svg.contains("image-rendering=\"pixelated\""));
+            assert!(embedded.svg.contains("image-rendering=\"optimizeSpeed\""));
             let linked = export_full(&d, &ExportOptions { images: ImageMode::Link, ..opts }, None);
             assert_eq!(linked.linked.len(), 1);
             let file = &linked.linked[0];
@@ -318,18 +318,26 @@ fn opaque_images_in_colors_of_one_rgb_keep_their_own_midtones() {
 }
 
 /// A black-and-white colorized image (a 1-bit image mask) keeps hard pixels, as the renderer and
-/// PDF export draw it, without the Pixelated setting of its own: it asks for `crisp-edges`, which
+/// PDF export draw it, with or without the Pixelated setting of its own: it asks for `crisp-edges`, which
 /// keeps them hard at any scale, after `pixelated` for viewers without it, both in a style (as
 /// attributes, viewers ignore those CSS values), and an `optimizeSpeed` attribute, which SVG Tiny
-/// has alone. One with grey pixels asks for nothing. The node's own setting stays a `pixelated`
-/// attribute (see `bilevel_process_and_spot_use_coverage_in_embed_link_and_tiny`).
+/// has alone. One with grey pixels asks for nothing; its own setting is a `pixelated` attribute.
 #[test]
 fn a_black_and_white_colorized_image_asks_for_hard_pixels() {
     let gray = png(image::DynamicImage::ImageLuma8(image::GrayImage::from_raw(2, 1, vec![128, 255]).unwrap()));
-    for (bytes, hard) in [(bilevel(), true), (gray, false)] {
+    let d = document(gray.clone(), Some(Paint::solid(Color::rgb8(255, 0, 0))));
+    let svg = export_full(&d, &ExportOptions { artboard: Some(0), ..Default::default() }, None).svg;
+    // The attribute is on the image in the mask and on the rectangle the mask cuts out, and there is
+    // no other request.
+    let marked = svg.lines().filter(|l| l.contains(" image-rendering=\"pixelated\""));
+    let mut elements: Vec<_> = marked.filter_map(|l| l.split_whitespace().next()).collect();
+    elements.sort_unstable();
+    assert_eq!(elements, ["<image", "<rect"], "{svg}");
+    assert_eq!(svg.matches("image-rendering").count(), 2, "{svg}");
+    for (bytes, hard, marked) in [(bilevel(), true, false), (bilevel(), true, true), (gray, false, false)] {
         let mut d = document(bytes, Some(Paint::solid(Color::rgb8(255, 0, 0))));
         let id = d.layers[0].children().unwrap()[0].id;
-        d.node_mut(id).unwrap().extras_mut().pixelated = false;
+        d.node_mut(id).unwrap().extras_mut().pixelated = marked;
         for profile in [Profile::Svg11, Profile::Tiny12] {
             let svg = export_full(&d, &ExportOptions { profile, artboard: Some(0), ..Default::default() }, None).svg;
             let style = "style=\"image-rendering:pixelated;image-rendering:crisp-edges\"";

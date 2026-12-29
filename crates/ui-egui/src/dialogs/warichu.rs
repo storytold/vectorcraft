@@ -453,6 +453,8 @@ pub(super) mod driver {
 
     use crate::VectorcraftApp;
 
+    include!("../tests/support/dialogs/warichu/driver.rs");
+
     fn ctx(app: &VectorcraftApp) -> egui::Context {
         app.ui_ctx.clone().expect("installed")
     }
@@ -487,16 +489,6 @@ pub(super) mod driver {
         app.dialogs().expect("window").with(|h| h.set_json_field(&ctx, id, key, value))
     }
 
-    /// Steps a focused number field up once and clicks the dialog's OK button.
-    pub fn step_number_and_ok(panel: &mut crate::tests::panel_harness::Panel, label: &str) {
-        panel.frame();
-        let field = panel.rect_role(label, craft::ui::contract::Role::SPIN_BUTTON).center();
-        panel.click_at(field);
-        panel.key(egui::Key::ArrowUp, egui::Modifiers::NONE);
-        panel.key(egui::Key::Tab, egui::Modifiers::NONE);
-        panel.click("OK");
-    }
-
     /// Runs the frame's pump.
     pub fn pump(app: &mut VectorcraftApp) {
         let ctx = ctx(app);
@@ -526,14 +518,7 @@ mod tests {
     use super::*;
     use vectorcraft_engine::Session;
 
-    /// A selected point type object with four characters.
-    fn app() -> (VectorcraftApp, u64) {
-        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
-        let id = app.run("text.create", json!({"x": 10, "y": 50, "text": "abcd"})).unwrap()["id"].as_u64().unwrap();
-        app.run("select.set", json!({"ids": [id]})).unwrap();
-        (app, id)
-    }
+    include!("../tests/support/dialogs/warichu/tests.rs");
 
     /// (warichu, Lines, Line Gap, Scale, Alignment) of each run.
     fn settings(app: &VectorcraftApp, id: u64) -> Vec<(bool, u8, f64, f64, WarichuAlign)> {
@@ -689,14 +674,6 @@ mod tests {
         assert_eq!(settings(&app, id), before);
     }
 
-    /// (Characters Before Break, Characters After Break) of each run.
-    fn breaks(app: &VectorcraftApp, id: u64) -> Vec<(u8, u8)> {
-        match &app.session.active().unwrap().doc.node(NodeId(id)).unwrap().kind {
-            NodeKind::Text(t) => t.runs.iter().map(|r| (r.style.warichu_chars_before, r.style.warichu_chars_after)).collect(),
-            _ => panic!("not text"),
-        }
-    }
-
     /// Line Breaking Options: the dialog opens on the characters' values, OK sets the changed one in
     /// one undo step and leaves the other, characters that differ open with a blank field that OK
     /// leaves alone, and a value outside 1..10 is refused as it is set.
@@ -729,17 +706,6 @@ mod tests {
         driver::set(&mut app, "warichuCharsAfter", json!(2));
         driver::ok(&mut app);
         assert_eq!(breaks(&app, id), [(5, 2), (3, 2)]);
-    }
-
-    /// The Line Breaking Options fields step like Lines: a click and the Up Arrow key on the field,
-    /// then OK, set the next whole number.
-    #[test]
-    fn warichu_line_breaking_options_step_on_ok() {
-        let (app, id) = app();
-        let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
-        panel.app().run("ui.warichuSettings", json!({})).unwrap();
-        driver::step_number_and_ok(&mut panel, "Characters After Break");
-        assert_eq!(breaks(&panel.app(), id), [(1, 2)]);
     }
 
     /// A value it opened with outside its range (Line Gap of 200 pt on an object scaled by 2) is

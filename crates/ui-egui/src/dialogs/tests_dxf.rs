@@ -197,6 +197,43 @@ fn always_export_group_as_block_reference_writes_an_insert_and_stays_through_a_p
     assert_eq!(fields(&app).bool("groupBlocks"), Some(true));
 }
 
+/// Binary DXF is off at first, stays through a preset, writes a binary file and is remembered.
+#[test]
+fn binary_dxf_writes_a_binary_file_and_stays_through_a_preset() {
+    let is_binary = |bytes: &[u8]| bytes.starts_with(vectorcraft_cad::import::BINARY_SENTINEL);
+    let (mut app, written) = app(1);
+    app.run("ui.dxfOptionsDialog", json!({"path": "/out/a.dxf"})).unwrap();
+    frame(&mut app);
+    assert_eq!(fields(&app).bool("binary"), Some(false), "off by default");
+    confirm(&mut app);
+    assert!(!is_binary(&written.borrow()[0].1));
+    app.run("ui.dxfOptionsDialog", json!({"path": "/out/b.dxf"})).unwrap();
+    set(&mut app, "binary", json!(true));
+    set(&mut app, "dxfPreset", json!("cnc"));
+    frame(&mut app);
+    assert_eq!((show(&fields(&app), "dxfPreset"), fields(&app).bool("binary")), ("cnc".into(), Some(true)));
+    confirm(&mut app);
+    assert!(is_binary(&written.borrow()[1].1));
+    crate::menus::invoke(&mut app, "ui.dxfOptionsDialog", json!({}));
+    assert_eq!(fields(&app).bool("binary"), Some(true), "remembered for the next export");
+}
+
+/// DWG Options leave Binary DXF out, and exporting a DWG keeps the choice made for DXF.
+#[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
+#[test]
+fn dwg_options_leave_binary_dxf_out_and_keep_its_choice() {
+    vectorcraft_engine::dwg::allow_in_process();
+    let (mut app, written) = app(1);
+    app.ui.dxf_options = json!({"binary": true});
+    app.run("ui.dxfOptionsDialog", json!({"format": "dwg", "path": "/out/a.dwg"})).unwrap();
+    frame(&mut app);
+    assert!(!fields(&app).contains("binary"));
+    assert!(try_set(&mut app, "binary", json!(false)).is_err(), "DWG Options have no such row");
+    confirm(&mut app);
+    assert_eq!(&written.borrow()[0].1[..6], b"AC1032");
+    assert_eq!(app.ui.dxf_options["binary"].as_bool(), Some(true));
+}
+
 #[test]
 fn bad_dxf_options_keep_the_dialog_open() {
     let (mut app, written) = app(1);

@@ -427,14 +427,9 @@ fn a_grid_dialog_sends_its_skews_switch_and_fill() {
             for (a, b) in offset(id).iter().zip(offset(dragged)) {
                 assert!((b.x - a.x - 290.0).abs() < 1e-9 && (b.y - a.y - 280.0).abs() < 1e-9, "{a:?} {b:?}");
             }
-            assert!(
-                doc.node(dragged)
-                    .unwrap()
-                    .children()
-                    .unwrap()
-                    .iter()
-                    .all(|n| n.appearance.fill().is_some_and(|f| f.paint != vectorcraft_color::Paint::None))
-            );
+            let drawn = doc.node(dragged).unwrap().children().unwrap();
+            assert_eq!(drawn.len(), 8);
+            assert!(drawn.iter().all(|n| n.appearance.fill().is_some_and(|f| f.paint != vectorcraft_color::Paint::None)));
         } else {
             // Two rings under four radial dividers.
             assert_eq!(
@@ -444,6 +439,7 @@ fn a_grid_dialog_sends_its_skews_switch_and_fill() {
             let widths: Vec<f64> = children[0].children().unwrap().iter().map(|n| n.geometric_bounds().unwrap().width()).collect();
             assert!((widths[0] - 100.0).abs() < 1e-6 && (widths[1] - 93.75).abs() < 1e-6, "outward: {widths:?}");
             let tips: Vec<f64> = children[3..].iter().map(|n| n.path_data().unwrap().subpaths[0].anchors[1].p.x).collect();
+            assert_eq!(tips.len(), 3);
             assert!(tips.iter().all(|x| *x > 60.0), "right of the top divider: {tips:?}");
             let saved = json!({
                 "concentric": 3, "radial": 4, "concentricSkew": 100.0, "radialSkew": 500.0, "compound": true, "fill": true,
@@ -507,5 +503,25 @@ fn the_documented_tool_options_reference_is_an_index() {
             assert_eq!(r["ok"], true, "{tool}: {method} {params} is refused: {r}");
         }
         assert_eq!(app.session.tool_options_of(tool)["reference"], json!(8), "{tool}: confirm keeps the bottom right");
+    }
+}
+
+/// The Arc and grid Tool Options refuse a `reference` that is not an index from 0 to 8, and confirm keeps the one before.
+#[test]
+fn tool_options_refuse_a_reference_that_is_not_an_index() {
+    for tool in ["arc", KIND, "polarGrid"] {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
+        app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+        app.run("tool.setOption", json!({"tool": tool, "values": {"reference": 2}})).unwrap();
+        app.run("tool.options", json!({"tool": tool})).unwrap();
+        super::tests::frame(&mut app, vec![]);
+        for value in [json!("bottomRight"), json!(9), json!(-1), json!(4.5), json!(null)] {
+            let r = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "reference", "value": value}));
+            assert_eq!(r["error"], format!("`reference` can't take {value}"), "{tool}: {r}");
+            assert_eq!(super::tests::num(&app, "reference"), 2.0, "{tool}: {value} leaves the reference as it was");
+        }
+        let r = crate::testing::control_reply(&mut app, "ui.dialog.confirm", json!({}));
+        assert_eq!(r["ok"], true, "{tool}: {r}");
+        assert_eq!(app.session.tool_options_of(tool)["reference"], json!(2), "{tool}: confirm keeps the top right");
     }
 }

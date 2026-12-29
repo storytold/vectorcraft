@@ -71,7 +71,7 @@ pub fn open(app: &mut VectorcraftApp, f: &Format, params: Value) {
 /// [`open`] for Export Selection when `selection`: the size shown is the selection's crop.
 pub(crate) fn open_with(app: &mut VectorcraftApp, f: &Format, mut params: Value, selection: bool) {
     let size = app.session.active().and_then(|st| match selection {
-        true => vectorcraft_engine::cmd::fileio::selection_doc(st, "document.exportSelection", false).ok().map(|(_, r)| (r.width(), r.height())),
+        true => vectorcraft_engine::cmd::fileio::selection_doc(st, "document.exportSelection", f.id).ok().map(|(_, r)| (r.width(), r.height())),
         false => export_size(&st.doc, &params),
     });
     if let Some(o) = params.as_object_mut() {
@@ -152,7 +152,7 @@ fn export_size(doc: &vectorcraft_doc::Document, p: &Value) -> Option<(f64, f64)>
     let pick = ArtboardPick::deserialize(p).ok()?;
     let n = doc.artboards.len();
     let r = match p["useArtboards"].as_bool() {
-        Some(false) => vectorcraft_render::encode::art_bounds(doc)?,
+        Some(false) => vectorcraft_render::encode::output_bounds(doc)?,
         Some(true) => match pick.resolve(n).ok()?.as_deref() {
             Some([i]) => doc.artboards.get(*i)?.rect,
             None if n == 1 => doc.artboards.first()?.rect,
@@ -169,17 +169,20 @@ fn heading(label: &str) -> String {
 
 /// The rows of raster format `id`'s options: resolution, the size it gives, background,
 /// anti-aliasing and the format's own. `screens` (Export for Screens' Format Settings) leaves out
-/// what its rows choose (JPEG quality) and what writes other files (image maps). `size` is the
-/// region's size in points, when one region is exported.
+/// what its rows choose (the resolution with the size it gives, and JPEG quality) and what writes
+/// other files (image maps). `size` is the region's size in points, when one region is exported.
 pub(crate) fn raster_params(id: &str, screens: bool, size: Option<[f64; 2]>) -> Vec<Param> {
     raster_rows(id, screens, size, &DialogFields::new())
 }
 
 /// [`raster_params`] for a dialog whose rows depend on its values (BMP's palette rows).
 pub(super) fn raster_rows(id: &str, screens: bool, size: Option<[f64; 2]>, fields: &DialogFields) -> Vec<Param> {
-    let mut rows = vec![resolution_row()];
-    if let Some([w, h]) = size {
-        rows.push(size_row(w, h));
+    let mut rows = vec![];
+    if !screens {
+        rows.push(resolution_row());
+        if let Some([w, h]) = size {
+            rows.push(size_row(w, h));
+        }
     }
     // JPEG has no transparency, nor have some TIFF, BMP and Targa options: their list starts at
     // White, which is what transparent becomes.
@@ -256,7 +259,7 @@ fn size_row(w: f64, h: f64) -> Param {
 /// A colour row: one of `ids` shown by its label, or Other (the last label) with a swatch that
 /// asks the host's colour picker. The value is an id or `"#rrggbb"`. `first` is where the list
 /// starts for the current values.
-fn color_choice(
+pub(super) fn color_choice(
     key: &'static str,
     label: &'static str,
     ids: &'static [&'static str],
@@ -297,8 +300,8 @@ pub(super) fn normalize(id: &str, fields: &mut DialogFields) {
 
 /// The picker answers a colour row with a colour value; the dialog keeps one representation, the
 /// `"#rrggbb"` text the export reads.
-fn normalize_colors(fields: &mut DialogFields) {
-    for key in ["background", "matte"] {
+pub(super) fn normalize_colors(fields: &mut DialogFields) {
+    for key in ["background", "matte", "backgroundColor"] {
         if let Some([r, g, b]) = fields.color(key) {
             let to8 = |c: f32| (c.clamp(0.0, 1.0) * 255.0).round() as u8;
             fields.set(key, format!("#{:02x}{:02x}{:02x}", to8(r), to8(g), to8(b)));

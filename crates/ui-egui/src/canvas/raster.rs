@@ -97,7 +97,8 @@ pub(super) fn changed_pixels(
     } else {
         0.5
     };
-    match app.canvas.renderer.changed(shown, doc, opts).and(placed) {
+    let px = 1.0 / view.determinant().abs().sqrt().max(1e-12);
+    match app.canvas.renderer.changed_at(shown, doc, opts, px).and(placed) {
         vectorcraft_render::Changed::Nothing => Some(None),
         vectorcraft_render::Changed::Area(area) => match vectorcraft_render::view_pixels(area, view, w, h) {
             None => Some(None),
@@ -1049,7 +1050,7 @@ pub(super) fn upload(app: &mut VectorcraftApp, ctx: &egui::Context, img: vectorc
 /// the display's `ppp`, lowered when a side of the frame would be more than `max_side` pixels, the
 /// largest texture side the display supports (egui's `max_texture_side`). The frame is then drawn
 /// scaled up over the canvas, at a lower resolution.
-pub(super) fn frame_ppp(size: egui::Vec2, ppp: f32, max_side: usize) -> f32 {
+pub(crate) fn frame_ppp(size: egui::Vec2, ppp: f32, max_side: usize) -> f32 {
     let longest = size.x.max(size.y) * ppp;
     let max = max_side.clamp(1, usize::from(u16::MAX)) as f32;
     if longest.round() <= max { ppp } else { ppp * (max / longest) }
@@ -1387,7 +1388,7 @@ fn report_deferred(app: &mut VectorcraftApp, effects: &vectorcraft_plugins::defe
 pub(super) fn poll_worker(app: &mut VectorcraftApp, ui: &Ui, key_doc: usize) {
     if !app.canvas.worker_started {
         app.canvas.worker_started = true;
-        if !cfg!(test) && std::env::var_os("VECTORCRAFT_SYNC_RENDER").is_none() {
+        if !crate::under_test() && std::env::var_os("VECTORCRAFT_SYNC_RENDER").is_none() {
             app.canvas.worker = crate::render_worker::Worker::spawn(ui.ctx().clone());
             app.canvas.fill_worker = crate::render_worker::Worker::spawn(ui.ctx().clone());
         }
@@ -1609,16 +1610,18 @@ struct Frame<'a> {
 /// shows the document's paper without the art: about a frame at 60 Hz.
 pub(crate) const FIRST_FRAME_GRACE: std::time::Duration = std::time::Duration::from_millis(16);
 
-/// How long a render on this thread that began at `t0` ([`monotonic_ms`]) took, in milliseconds.
+/// How long a render on this thread that began at `t0` ([`monotonic_ms`]) took, in milliseconds. In the crates that hold
+/// this crate's tests it is the time `TEST_RENDER_MS` starts with.
 #[cfg(not(test))]
 fn render_ms(t0: f64) -> f64 {
-    monotonic_ms() - t0
+    if crate::under_test() { 1.0 } else { monotonic_ms() - t0 }
 }
 
-/// How long the UI thread waits for a document's first frame: [`FIRST_FRAME_GRACE`].
+/// How long the UI thread waits for a document's first frame: [`FIRST_FRAME_GRACE`], and not at all in the crates that
+/// hold this crate's tests.
 #[cfg(not(test))]
 fn first_frame_grace() -> std::time::Duration {
-    FIRST_FRAME_GRACE
+    if crate::under_test() { std::time::Duration::ZERO } else { FIRST_FRAME_GRACE }
 }
 
 #[cfg(test)]
@@ -1864,6 +1867,7 @@ fn draw_frame(app: &mut VectorcraftApp, ui: &Ui, frame: Frame) {
                 view,
                 opts: opts.clone(),
                 scope: vectorcraft_engine::file_access::ScopeHandle::capture(),
+                fonts: vectorcraft_text::FontWait::current(),
                 effects: effects.clone(),
                 may_copy,
                 may_keep: true,

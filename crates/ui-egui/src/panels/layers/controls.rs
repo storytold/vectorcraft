@@ -81,6 +81,8 @@ fn items(app: &VectorcraftApp) -> Vec<Item> {
         [id] => doc.node(*id).is_some_and(|n| matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. })),
         _ => false,
     };
+    let release_ok = matches!(targets.as_slice(), [id] if vectorcraft_engine::cmd::can_release_to_layers(doc, *id));
+    let taken = (rows.len() >= 2).then(|| vectorcraft_engine::cmd::rows_taken(&st.doc, &st.highlighted_rows()));
     let first_layer = targets.iter().filter_map(|id| doc.node(*id)).find(|n| n.is_layer());
     let template = first_layer.is_some_and(|l| l.is_template());
     // The top-level layers holding the rows, and the others.
@@ -111,6 +113,12 @@ fn items(app: &VectorcraftApp) -> Vec<Item> {
         p
     };
     let export_ok = if ids.is_empty() { has_sel } else { collects };
+    // The rows listed, as for Duplicate Selection. With no row highlighted it takes the selected art.
+    let (collect, collect_ok) = if rows.is_empty() {
+        (json!({}), vectorcraft_engine::cmd::can_collect_selection(st))
+    } else {
+        (json!({ "ids": export_ids }), can_collect(st, &export_ids))
+    };
     let mut items = vec![
         command("ui.newLayer", json!({}), tl!("New Layer…"), new_layer_ok),
         command("ui.newLayer", json!({"sublayer": true}), tl!("New Sublayer…"), current.is_some() && new_sublayer_ok),
@@ -135,9 +143,9 @@ fn items(app: &VectorcraftApp) -> Vec<Item> {
         command("layer.selectHighlighted", json!({}), tl!("Select Art of Highlighted Rows"), !rows.is_empty()),
         save_selection(app),
         Item::Separator,
-        command("layer.merge", json!({}), tl!("Merge Selected"), rows.len() >= 2),
+        command("layer.merge", json!({}), tl!("Merge Selected"), taken.is_some_and(|t| t.merge)),
         command("layer.flatten", json!({}), tl!("Flatten Artwork"), true),
-        command("layer.collectInNew", json!({}), tl!("Collect in New Layer"), !rows.is_empty() || has_sel),
+        command("layer.collectInNew", collect, tl!("Collect in New Layer"), collect_ok),
         Item::Submenu(
             tl!("Collect for Export").to_string(),
             vec![
@@ -145,9 +153,9 @@ fn items(app: &VectorcraftApp) -> Vec<Item> {
                 command("ui.collectForExport", export(true), "As Multiple Assets", export_ok),
             ],
         ),
-        command("layer.releaseToLayers", json!({}), tl!("Release to Layers (Sequence)"), one_container),
-        command("layer.releaseToLayersBuild", json!({}), tl!("Release to Layers (Build)"), one_container),
-        command("layer.reverse", json!({}), tl!("Reverse Order"), rows.len() >= 2),
+        command("layer.releaseToLayers", json!({}), tl!("Release to Layers (Sequence)"), release_ok),
+        command("layer.releaseToLayersBuild", json!({}), tl!("Release to Layers (Build)"), release_ok),
+        command("layer.reverse", json!({}), tl!("Reverse Order"), taken.is_some_and(|t| t.reverse)),
         Item::Separator,
         toggle_or_enabled_template(first_layer.is_some(), template),
     ];
@@ -288,6 +296,9 @@ fn object_menu(tree: &DocLayers, id: NodeId, ids: &[u64]) -> Vec<MenuRow<String>
     let hide_label = if hide == "layer.hideOthers" { "Hide Others" } else { "Show All Layers" };
     let (export_ids, export_ok) = collect_targets(doc, ids);
     let export = |multiple: bool| json!({ "ids": export_ids, "multiple": multiple });
+    // The rows listed: a highlighted row outside the isolated art stays where it is.
+    let collect_ids: Vec<u64> = export_ids.iter().copied().filter(|&id| in_isolated_art(tree.state(), NodeId(id))).collect();
+    let collect_ok = can_collect(tree.state(), &collect_ids);
     let mut rows = vec![
         entry("ui.layerOptions", json!({ "ids": ids }), options, true),
         entry("layer.duplicate", json!({ "ids": ids }), duplicate, duplicate_ok),
@@ -298,6 +309,7 @@ fn object_menu(tree: &DocLayers, id: NodeId, ids: &[u64]) -> Vec<MenuRow<String>
         separator(),
         locate_entry(tree),
         separator(),
+        entry("layer.collectInNew", json!({ "ids": collect_ids }), tl!("Collect in New Layer").to_string(), collect_ok),
         MenuRow::Submenu(
             tl!("Collect for Export").to_string().into(),
             vec![
@@ -653,12 +665,19 @@ fn holds_art(layer: &Node) -> bool {
     layer.children().into_iter().flatten().any(|c| if c.is_layer() { holds_art(c) } else { !c.is_guide() })
 }
 
-/// The rows among `ids` that Collect for Export sends to `assets.add`, which refuses ruler guides, and whether
-/// `assets.add` finds art to collect under any of them ([`vectorcraft_engine::cmd::collects_art`]).
+/// The rows among `ids` that Collect for Export sends to `assets.add` and Collect in New Layer to
+/// `layer.collectInNew`, which refuse ruler guides, and whether `assets.add` finds art to collect under any of them
+/// ([`vectorcraft_engine::cmd::collects_art`]).
 fn collect_targets(doc: &Document, ids: &[u64]) -> (Vec<u64>, bool) {
     let rows: Vec<u64> = ids.iter().copied().filter(|&id| doc.node(NodeId(id)).is_some_and(|n| !n.is_ruler_guide())).collect();
     let collects = rows.iter().any(|&id| vectorcraft_engine::cmd::collects_art(doc, NodeId(id)));
     (rows, collects)
+}
+
+/// Whether Collect in New Layer is on for the rows `ids`, in the panel menu and the row menu.
+fn can_collect(st: &vectorcraft_engine::DocState, ids: &[u64]) -> bool {
+    let ids: Vec<NodeId> = ids.iter().map(|&id| NodeId(id)).collect();
+    vectorcraft_engine::cmd::can_collect_in_new(st, &ids)
 }
 
 /// `ui.layersExpand {ids?, open?}`: open (or close) rows of the active document's Layers panel;

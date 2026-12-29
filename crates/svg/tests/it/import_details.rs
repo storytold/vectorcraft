@@ -7,7 +7,10 @@ use std::path::{Path, PathBuf};
 
 use craft_geom::Rect;
 use vectorcraft_doc::{Document, ImageObject, LinkInfo, Node, NodeKind};
-use vectorcraft_svg::{ImportOptions, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, SvgError, import_with, import_with_report, import_within};
+use vectorcraft_svg::{
+    ImportOptions, ImportSizing, MAX_NESTED_SVG_IMAGES, MAX_NESTED_SVG_READS, SvgError, import_noting_placeholders, import_with, import_with_report,
+    import_within,
+};
 use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard};
 
 fn svg(body: &str) -> String {
@@ -141,6 +144,26 @@ fn each_missing_file_has_its_own_placeholder_key() {
     assert_eq!(a.key, a2.key, "one file, one key");
     assert!(d.images[&a.key].is_proxy() && d.images[&b.key].is_proxy(), "placeholders, not the files");
     assert_eq!(d.images[&a.key].bytes, d.images[&b.key].bytes, "the same placeholder");
+}
+
+/// Import returns each placeholder the document shows by its image key, with its warning: one for
+/// each spelling of the file's name, and none for a file that was read or an image never shown.
+#[test]
+fn placeholders_are_returned_with_their_warnings() {
+    let dir = folder("noted-placeholders");
+    std::fs::write(dir.join("img").join("read.png"), png(4, 4)).unwrap();
+    let body = r#"<defs><image href="img/unused.png" width="10" height="10"/></defs><image href="img/read.png" width="10" height="10"/><image href="img/gone.png" x="20" width="10" height="10"/><image href="./img/gone.png" x="40" width="10" height="10"/>"#;
+    let folder = dir.to_string_lossy();
+    let opts = ImportOptions { folder: Some(&folder), read: Some(&read) };
+    let r = import_noting_placeholders(&svg(body), &opts, &Default::default(), ImportSizing::Legacy).unwrap();
+    let [_, (_, gone), (_, again)] = images(&r.document)[..] else { panic!("{:?}", art(&r.document)) };
+    assert_eq!(gone.key, again.key, "one file, one key");
+    let [first, second] = &r.placeholders[..] else { panic!("{:?}", r.placeholders) };
+    assert!(first.key == gone.key && second.key == gone.key, "{first:?} {second:?}");
+    assert!(first.warning.contains("'img/gone.png'") && second.warning.contains("'./img/gone.png'"), "{first:?} {second:?}");
+    let [unused, rest @ ..] = &r.warnings[..] else { panic!("no warnings") };
+    assert!(unused.contains("'img/unused.png'"), "{unused}");
+    assert_eq!(rest, [first.warning.clone(), second.warning.clone()]);
 }
 
 /// Two files with the same pixels are linked under keys of their own: the images of one file share
@@ -400,6 +423,60 @@ fn an_svg_file_too_deep_in_one_place_shows_its_links_in_another() {
     assert_eq!(Path::new(&im.link.as_ref().unwrap().path), dir.join("img").join("photo.png"));
 }
 
+/// The import replaces each text before usvg reads the file, so an id the spans of a text repeat
+/// goes back to the element before it: masks chained past the depth cap are found there too.
+#[test]
+fn ids_repeated_in_a_text_hide_no_deep_masks() {
+    let most = vectorcraft_svg::MAX_ELEMENT_DEPTH;
+    let file = |n: usize| {
+        let masks: String = (0..n).map(|i| format!("<mask id='m{i}' mask='url(#m{})'/>", i + 1)).collect();
+        let spans: String = (0..n).map(|i| format!("<tspan id='m{i}'>a</tspan>")).collect();
+        svg(&format!("{masks}<rect width='9' height='9' mask='url(#m0)'/><text>{spans}</text>"))
+    };
+    assert!(import_with_report(&file(3)).is_ok());
+    let result = import_with_report(&file(most));
+    assert!(matches!(result, Err(SvgError::TooDeep(cap)) if cap == most), "{:?}", result.err());
+}
+
+/// Masks chained under nested groups past the depth cap are found from a rule usvg drops (the import
+/// writes what it sets in the element's `style`), and from one a later rule doesn't override in usvg.
+/// Neither the masks nor the groups are too deep alone.
+#[test]
+fn links_set_by_rules_hide_no_deep_masks() {
+    let most = vectorcraft_svg::MAX_ELEMENT_DEPTH;
+    let file = |sheet: &str, n: usize| {
+        let masks: String = (0..n).map(|i| format!("<mask id='m{i}' mask='url(#m{})'/>", i + 1)).collect();
+        let (open, close) = ("<g>".repeat(n), "</g>".repeat(n));
+        svg(&format!("<style>{sheet}</style>{masks}{open}<rect class='a' width='9' height='9'/>{close}"))
+    };
+    assert!(import_with_report(&file(".b { mask: url(#m0) }", most / 2)).is_ok());
+    for sheet in [".a:not(.b) { mask: url(#m0) }", ".a { mask: url(#m0) !important } .a { mask: none !important }"] {
+        assert!(import_with_report(&file(sheet, 3)).is_ok(), "{sheet}");
+        let result = import_with_report(&file(sheet, most / 2));
+        assert!(matches!(result, Err(SvgError::TooDeep(cap)) if cap == most), "{sheet} {:?}", result.err());
+    }
+}
+
+/// `<use>`s in one another are each filled with a pattern whose art takes the fill of the `<use>`
+/// around it. The tree holds the patterns in one another, past the depth cap, though neither they nor
+/// the `<use>`s are too deep alone.
+#[test]
+fn patterns_taken_as_context_paints_are_measured_in_one_another() {
+    let most = vectorcraft_svg::MAX_ELEMENT_DEPTH;
+    let file = |n: usize, fill: &str| {
+        let (open, close) = ("<g>".repeat(n), "</g>".repeat(n));
+        let art = format!("{open}<rect width='2' height='2' fill='{fill}'/>{close}");
+        let patterns: String =
+            (0..n).map(|i| format!("<pattern id='p{i}' width='4' height='4' patternUnits='userSpaceOnUse'>{art}</pattern>")).collect();
+        let uses: String = (0..n).map(|i| format!("<g id='u{i}'><use href='#u{}' fill='url(#p{i})'/></g>", i + 1)).collect();
+        svg(&format!("<defs>{patterns}{uses}<rect id='u{n}' width='9' height='9' fill='context-fill'/></defs><use href='#u0'/>"))
+    };
+    assert!(import_with_report(&file(3, "context-fill")).is_ok());
+    assert!(import_with_report(&file(most / 12, "red")).is_ok());
+    let result = import_with_report(&file(most / 12, "context-fill"));
+    assert!(matches!(result, Err(SvgError::TooDeep(cap)) if cap == most), "{:?}", result.err());
+}
+
 const SVG_NS: &str = r#"xmlns="http://www.w3.org/2000/svg""#;
 
 /// An image showing `svg`, from a base64 data URL of type `mime` (none when empty).
@@ -423,6 +500,11 @@ fn rects(d: &Document) -> usize {
     art(d).iter().filter(|n| n.path_data().is_some()).count()
 }
 
+/// Do the warnings `w` say that SVG images were left out for how deep they nest?
+fn left_out_too_deep(w: &[String]) -> bool {
+    w.iter().any(|w| w.starts_with("SVG images were left out: with the SVGs around them, their elements nest more than"))
+}
+
 /// usvg reads an SVG image while it reads the SVG showing it, on the same stack, so images in
 /// images share one depth cap, whatever type their data URL has (usvg reads SVG from
 /// `image/svg+xml`, `text/plain` and untyped data): what is past it is left out, with a warning,
@@ -441,7 +523,7 @@ fn svg_images_in_svg_images_share_the_depth_cap() {
         for (levels, n, kept) in [(3, 1000, 0), (12, most - 4, 1)] {
             let (d, w) = import_with_report(&nested_images(levels, n, mime)).unwrap();
             assert_eq!(rects(&d), kept, "{mime}: {levels} × {n}");
-            assert!(left_out(&w), "{mime}: {levels} × {n}: {w:?}");
+            assert!(left_out_too_deep(&w), "{mime}: {levels} × {n}: {w:?}");
         }
     }
     // Shallow XML, a deep tree: a chain of `<use>`, measured as in the file itself.
@@ -449,7 +531,51 @@ fn svg_images_in_svg_images_share_the_depth_cap() {
     let chain = format!(r##"<svg {SVG_NS} width="9" height="9"><defs>{links}<rect id="u3000" width="1" height="1"/></defs><use href="#u0"/></svg>"##);
     let (d, w) = import_with_report(&svg(&image_of("image/svg+xml", &chain))).unwrap();
     assert_eq!(rects(&d), 0);
-    assert!(left_out(&w), "{w:?}");
+    assert!(left_out_too_deep(&w), "{w:?}");
+}
+
+/// Two markers that draw each other nest in one another once. In an SVG image they count with what
+/// is around the image.
+#[test]
+fn a_circle_of_markers_in_an_svg_image_shares_the_depth_cap() {
+    let most = vectorcraft_svg::MAX_ELEMENT_DEPTH;
+    let nest = |n: usize, inner: &str| format!("{}{inner}{}", "<g>".repeat(n), "</g>".repeat(n));
+    let line = |marker: &str| format!("<path d='M0 0h2v2' stroke='red' marker-start='url(#{marker})'/>");
+    // Marker `a` draws a line with marker `next[0]`, and marker `b` one with `next[1]`.
+    let image = |next: [&str; 2]| {
+        let marker = |id: &str, next: &str| format!("<marker id='{id}' markerWidth='4' markerHeight='4'>{}</marker>", nest(most / 4, &line(next)));
+        let art = format!("<defs>{}{}</defs>{}", marker("a", next[0]), marker("b", next[1]), line("a"));
+        image_of("image/svg+xml", &format!(r#"<svg {SVG_NS} width="20" height="10">{art}</svg>"#))
+    };
+    let left_out = |around: usize, next: [&str; 2]| {
+        let (_, w) = import_with_report(&svg(&nest(around, &image(next)))).unwrap();
+        w.iter().any(|w| w.contains("SVG images were left out"))
+    };
+    assert!(!left_out(0, ["b", "a"]), "the circle alone");
+    assert!(!left_out(most / 2, ["none", "none"]), "the markers without the circle");
+    assert!(left_out(most / 2, ["b", "a"]));
+}
+
+/// usvg reads the first text of a `<style>` alone. In an SVG image with a group that blends through, the
+/// import writes the rules of all of it in `style` attributes, and the masks they name count.
+#[test]
+fn masks_set_after_a_comment_in_a_style_count_in_an_svg_image() {
+    let most = vectorcraft_svg::MAX_ELEMENT_DEPTH;
+    let warnings = |n: usize, mask: &str| {
+        let sheet = format!("<style>.b {{ fill: red !important }}<!-- -->.a {{ mask: {mask} }}</style>");
+        let masks: String = (0..n).map(|i| format!("<mask id='m{i}' mask='url(#m{})'/>", i + 1)).collect();
+        let blends = "<g data-vc-blend-through='true'><path d='M0 0h1v1z'/></g>";
+        let art = format!("{}<rect class='a' width='9' height='9'/>{}", "<g>".repeat(n), "</g>".repeat(n));
+        let image = format!(r#"<svg {SVG_NS} width="20" height="10">{sheet}{masks}{blends}{art}</svg>"#);
+        import_with_report(&svg(&image_of("image/svg+xml", &image))).unwrap().1
+    };
+    // Neither the masks nor the groups are too deep alone.
+    for (n, mask) in [(3, "url(#m0)"), (most / 2, "none")] {
+        let w = warnings(n, mask);
+        assert!(!w.iter().any(|w| w.contains("SVG images were left out")), "{w:?}");
+    }
+    let w = warnings(most / 2, "url(#m0)");
+    assert!(left_out_too_deep(&w), "{w:?}");
 }
 
 #[test]
@@ -648,6 +774,37 @@ fn undisplayed_objects_import_hidden() {
     assert!(matches!(top[3].kind, NodeKind::Image(_)));
     assert_eq!(top[2].name.as_deref(), Some("p"), "named after its id");
     assert!(top[0].name.is_none() && top[1].name.is_none(), "made-up ids aren't names");
+}
+
+/// An open path that export marked as unpainted opens as a path with no fill and no stroke. The other
+/// paths that paint nothing (frames, guides, the path that text runs along) are left out, and so is a
+/// path of an SVG image that has the id of a marked one.
+#[test]
+fn marked_unpainted_paths_import_as_paths() {
+    let inner = r#"<svg xmlns='http://www.w3.org/2000/svg' width='9' height='9'><path id='bent' d='M0 0H9V9' fill='none'/><rect id='dot' width='9' height='9'/></svg>"#;
+    let inner = inner.replace('<', "%3C").replace('>', "%3E");
+    let body = format!(
+        r##"<path id="bent" d="M20 20L80 20L80 70" data-vc-unpainted="true" fill="none"/>
+        <polyline points="5,5 15,5 15,15" data-vc-unpainted="true" fill="none"/>
+        <line id="line" x1="1" y1="2" x2="30" y2="2" data-vc-unpainted="true" fill="none"/>
+        <path id="frame" d="M0 0H24V24H0" fill="none"/><path id="hidden" d="M0 0H9V9" visibility="hidden"/>
+        <path id="along" d="M0 90H150" fill="none"/><text font-size="12"><textPath href="#along">Text</textPath></text>
+        <image width="9" height="9" href="data:image/svg+xml,{inner}"/>"##
+    );
+    let (d, w) = import_with_report(&svg(&body)).unwrap();
+    assert!(w.is_empty(), "{w:?}");
+    let unpainted: Vec<&Node> = art(&d).into_iter().filter(|n| n.path_data().is_some() && n.appearance.items.is_empty()).collect();
+    let names: Vec<Option<&str>> = unpainted.iter().map(|n| n.name.as_deref()).collect();
+    assert_eq!(names, [Some("bent"), None, Some("line")], "a made-up id is no name");
+    let points = |n: &Node| {
+        let [sp] = &n.path_data().unwrap().subpaths[..] else { panic!("{n:?}") };
+        assert!(!sp.closed);
+        sp.anchors.iter().map(|a| (a.p.x, a.p.y)).collect::<Vec<_>>()
+    };
+    assert_eq!(points(unpainted[0]), [(20.0, 20.0), (80.0, 20.0), (80.0, 70.0)]);
+    assert_eq!(points(unpainted[1]), [(5.0, 5.0), (15.0, 5.0), (15.0, 15.0)]);
+    assert_eq!(points(unpainted[2]), [(1.0, 2.0), (30.0, 2.0)]);
+    assert!(art(&d).iter().any(|n| n.name.as_deref() == Some("dot")), "the image's own art is there");
 }
 
 #[test]
@@ -893,6 +1050,219 @@ fn past_the_element_limit(err: &SvgError) -> bool {
 fn a_use_chain_past_the_elements_usvg_reads_is_refused() {
     let err = import_with(&use_chain(20, ""), &ImportOptions::default()).unwrap_err();
     assert!(past_the_element_limit(&err), "{err:?}");
+}
+
+/// Patterns `p0` to `p2`, each filling its rectangle with the next and the last with `last`, and a
+/// rectangle filled with the first.
+fn pattern_ring(last: &str) -> String {
+    let patterns: String = ["url(#p1)", "url(#p2)", last]
+        .iter()
+        .enumerate()
+        .map(|(i, fill)| {
+            format!(r#"<pattern id="p{i}" width="4" height="4" patternUnits="userSpaceOnUse"><rect width="2" height="2" fill="{fill}"/></pattern>"#)
+        })
+        .collect();
+    svg(&format!(r##"<defs>{patterns}</defs><rect width="60" height="60" fill="url(#p0)"/>"##))
+}
+
+/// An SVG whose patterns paint with each other in a circle is refused, and an SVG image with one is
+/// left out with a warning. Without the circle both are read.
+#[test]
+fn a_circle_of_patterns_is_refused_and_left_out_of_images() {
+    let ring = pattern_ring("url(#p0)");
+    let err = import_with(&ring, &ImportOptions::default()).unwrap_err();
+    assert!(matches!(err, SvgError::EndlessLinks), "{err:?}");
+    assert_eq!(err.to_string(), "the SVG's patterns, masks, clip paths, filters or markers use each other in a circle");
+    let (d, _) = import_with(&pattern_ring("red"), &ImportOptions::default()).unwrap();
+    assert_eq!(rects(&d), 1);
+
+    let showing = |image: &str| {
+        let body = format!(r#"<rect width="9" height="9"/>{}"#, image_of("image/svg+xml", image));
+        import_with_report(&svg(&body)).unwrap()
+    };
+    let warning = "SVG images were left out: their patterns, masks, clip paths, filters or markers use each other in a circle";
+    let (d, w) = showing(&ring);
+    assert!(w.iter().any(|w| w == warning), "{w:?}");
+    assert_eq!(rects(&d), 1);
+    let (d, w) = showing(&pattern_ring("red"));
+    assert!(!w.iter().any(|w| w == warning), "{w:?}");
+    assert_eq!(rects(&d), 2);
+}
+
+/// `n` clip paths, each with two rectangles clipped by the next, and a rectangle clipped by the
+/// first.
+fn clip_layers(n: usize) -> String {
+    let rect = |next: usize| {
+        let clip = if next < n { format!(r#"clip-path="url(#c{next})""#) } else { String::new() };
+        format!(r#"<rect width="60" height="60" {clip}/>"#)
+    };
+    let clips: String = (0..n).map(|i| format!(r#"<clipPath id="c{i}">{}</clipPath>"#, rect(i + 1).repeat(2))).collect();
+    svg(&format!("{clips}{}", rect(0)))
+}
+
+/// `n` filters, each with two images of a rectangle with the next, and a rectangle with the first.
+fn filter_layers(n: usize) -> String {
+    let filters: String = (0..n)
+        .map(|i| {
+            let filter = if i + 1 < n { format!(r#"filter="url(#f{})""#, i + 1) } else { String::new() };
+            let image = format!(r##"<feImage href="#r{i}"/>"##);
+            format!(r#"<filter id="f{i}">{}</filter><defs><rect id="r{i}" width="9" height="9" {filter}/></defs>"#, image.repeat(2))
+        })
+        .collect();
+    svg(&format!(r#"{filters}<rect width="60" height="60" filter="url(#f0)"/>"#))
+}
+
+/// Resources in layers that double their uses are refused before usvg converts them: clip paths
+/// that usvg makes once and reads at each use, and filters it makes at each use. Fewer layers are
+/// read, and an SVG image past the limit refuses the SVG showing it.
+#[test]
+fn resources_converted_or_read_past_the_limits_are_refused() {
+    let read_too_much = |e: &SvgError| matches!(e, SvgError::TooLarge(50_000_000));
+    let err = import_with(&clip_layers(24), &ImportOptions::default()).unwrap_err();
+    assert!(read_too_much(&err), "{err:?}");
+    let err = import_with(&svg(&image_of("image/svg+xml", &clip_layers(24))), &ImportOptions::default()).unwrap_err();
+    assert!(read_too_much(&err), "{err:?}");
+    assert!(import_with(&clip_layers(5), &ImportOptions::default()).is_ok());
+
+    let err = import_with(&filter_layers(20), &ImportOptions::default()).unwrap_err();
+    assert!(matches!(err, SvgError::TooLarge(n) if n == vectorcraft_svg::MAX_NODES), "{err:?}");
+    assert!(import_with(&filter_layers(5), &ImportOptions::default()).is_ok());
+}
+
+/// Patterns that name one another many times, and arcs and ellipses with very large radii, are
+/// refused before usvg goes through them, drawn or not. Fewer, and smaller, import.
+#[test]
+fn searches_and_curves_past_the_limits_are_refused() {
+    let refused = |body: &str| import_with(&svg(body), &ImportOptions::default()).unwrap_err();
+    let named = |n: usize| {
+        let tile = |id: &str, fill: &str| {
+            let rects = format!(r#"<rect width="9" height="9" fill="{fill}"/>"#).repeat(n);
+            format!(r#"<pattern id="{id}" width="9" height="9" patternUnits="userSpaceOnUse">{rects}</pattern>"#)
+        };
+        format!(r#"{}{}<rect width="60" height="60"/>"#, tile("a", "url(#b)"), tile("b", "red"))
+    };
+    let err = refused(&named(30_000));
+    assert!(matches!(err, SvgError::TooLarge(50_000_000)), "{err:?}");
+    let (d, _) = import_with(&svg(&named(300)), &ImportOptions::default()).unwrap();
+    assert_eq!(rects(&d), 1);
+
+    let arc = |r: &str| format!(r#"<path d="M-{r} 0A{r} {r} 0 0 0 {r} 0"/>"#);
+    let err = refused(&arc("1e30"));
+    assert!(matches!(err, SvgError::TooLarge(50_000_000)), "{err:?}");
+    let ellipses = |r: &str| format!(r#"<ellipse rx="{r}" ry="{r}"/>"#).repeat(200);
+    let err = refused(&ellipses("1e38"));
+    assert!(matches!(err, SvgError::TooLarge(n) if n == vectorcraft_svg::MAX_NODES), "{err:?}");
+    let (d, _) = import_with(&svg(&format!("{}{}", arc("1e3"), ellipses("1e3"))), &ImportOptions::default()).unwrap();
+    assert_eq!(rects(&d), 201);
+}
+
+/// A resource whose links lead into a circle of others is refused, and an SVG image with one is left
+/// out. The first assertion fails, or usvg doesn't end, when such a circle isn't found.
+#[test]
+fn links_into_a_circle_are_refused_and_left_out_of_images() {
+    let linked = |last: &str| {
+        let gradient = |id: &str, to: &str| format!(r##"<linearGradient id="{id}" href="#{to}"/>"##);
+        format!(r#"{}{}{}<rect width="60" height="60" fill="url(#a)"/>"#, gradient("a", "b"), gradient("b", "c"), gradient("c", last))
+    };
+    let err = import_with(&svg(&linked("b")), &ImportOptions::default()).unwrap_err();
+    assert!(matches!(err, SvgError::EndlessLinks), "{err:?}");
+    // One that links back to the first, or to itself, ends.
+    for last in ["a", "c"] {
+        let read = import_with(&svg(&linked(last)), &ImportOptions::default());
+        assert!(!matches!(read, Err(SvgError::EndlessLinks)), "{last}");
+    }
+    let shown = format!(r#"{}<rect width="60" height="60"/>"#, image_of("image/svg+xml", &svg(&linked("b"))));
+    let (d, w) = import_with_report(&svg(&shown)).unwrap();
+    let warning = "SVG images were left out: their patterns, masks, clip paths, filters or markers use each other in a circle";
+    assert!(w.iter().any(|w| w == warning), "{w:?}");
+    assert_eq!(rects(&d), 1);
+}
+
+/// Long dashes count for each shape that takes them from the group around it, and stops for each shape
+/// when usvg makes a plain color of a radial gradient. Shapes that share short ones import.
+#[test]
+fn values_shapes_share_are_refused_past_the_limits_only() {
+    let refused = |body: &str| import_with(&svg(body), &ImportOptions::default()).unwrap_err();
+    let dashed = |dashes: usize, shapes: usize| {
+        let shapes = r#"<rect width="60" height="60"/>"#.repeat(shapes);
+        format!(r#"<g stroke="red" stroke-dasharray="{}">{shapes}</g>"#, "4 ".repeat(dashes))
+    };
+    // 100 KiB of dashes count as 100 elements.
+    let err = refused(&dashed(51_200, vectorcraft_svg::MAX_NODES / 100 + 1));
+    assert!(matches!(err, SvgError::TooLarge(n) if n == vectorcraft_svg::MAX_NODES), "{err:?}");
+    let (d, _) = import_with(&svg(&dashed(4, 2000)), &ImportOptions::default()).unwrap();
+    assert_eq!(rects(&d), 2000);
+
+    let radial = |stops: usize, shapes: usize| {
+        let stops: String = (0..stops).map(|i| format!(r#"<stop offset="{}" stop-color="red"/>"#, i as f64 / stops as f64)).collect();
+        let shapes = r#"<rect width="60" height="60" fill="url(#g)"/>"#.repeat(shapes);
+        format!(r#"<radialGradient id="g" r="0">{stops}</radialGradient>{shapes}"#)
+    };
+    let err = refused(&radial(10_000, 5_001));
+    assert!(matches!(err, SvgError::TooLarge(50_000_000)), "{err:?}");
+    let (d, _) = import_with(&svg(&radial(4, 2000)), &ImportOptions::default()).unwrap();
+    assert_eq!(rects(&d), 2000);
+}
+
+/// A long paint counts for each shape that takes it from the group around it, and the way to the
+/// element a `<tref>` names for each `<tref>`. Shapes that share a short paint import.
+#[test]
+fn long_values_and_searches_for_text_are_refused_past_the_limits_only() {
+    let refused = |body: &str| import_with(&svg(body), &ImportOptions::default()).unwrap_err();
+    let filled = |bytes: usize, shapes: usize| {
+        let shapes = r#"<rect width="60" height="60"/>"#.repeat(shapes);
+        // Padded with spaces: `format!` takes no width over 65,535.
+        format!(r#"<g fill="red{}">{shapes}</g>"#, " ".repeat(bytes - 3))
+    };
+    // 1 MiB counts as 32,768 elements read.
+    let err = refused(&filled(1 << 20, 50_000_000 / 32_768 + 1));
+    assert!(matches!(err, SvgError::TooLarge(50_000_000)), "{err:?}");
+    let (d, _) = import_with(&svg(&filled(100, 2000)), &ImportOptions::default()).unwrap();
+    assert_eq!(rects(&d), 2000);
+
+    // The title is behind 60,000 elements, which 30,000 `<tref>`s are looked for in.
+    let texts = format!("{}<title id='t'>a</title>", "<text><tref href='#t'/></text>".repeat(30_000));
+    let err = refused(&texts);
+    assert!(matches!(err, SvgError::TooLarge(50_000_000)), "{err:?}");
+}
+
+/// An SVG image in a pattern counts each time the pattern is used, and one beside it once.
+#[test]
+fn an_svg_image_in_a_pattern_counts_at_each_use() {
+    // About 15,000 elements, and one.
+    let (large, small) = (image_of("image/svg+xml", &use_chain(10, "")), image_of("image/svg+xml", &svg("")));
+    let tiled = |image: &str, uses: usize| {
+        let shapes = r#"<rect width="60" height="60" fill="url(#p)"/>"#.repeat(uses);
+        format!(r#"<pattern id="p" width="20" height="10" patternUnits="userSpaceOnUse">{image}</pattern>{shapes}"#)
+    };
+    let err = import_with(&svg(&tiled(&large, 3500)), &ImportOptions::default()).unwrap_err();
+    assert!(matches!(err, SvgError::TooLarge(50_000_000)), "{err:?}");
+    let (d, _) = import_with(&svg(&format!("{}{large}", tiled(&small, 3500))), &ImportOptions::default()).unwrap();
+    assert!(rects(&d) >= 3500, "{}", rects(&d));
+}
+
+/// A pattern that shows nothing is read once, however many objects it fills: read for each of
+/// them, the SVG image in it would pass the most SVG images an import reads.
+#[test]
+fn a_pattern_without_art_is_read_once() {
+    let hidden = image_of("image/svg+xml", &svg(r#"<rect width="9" height="9" visibility="hidden"/>"#));
+    let uses = MAX_NESTED_SVG_IMAGES + 1;
+    let filled = r#"<rect width="60" height="60" fill="url(#p)" stroke="red"/>"#.repeat(uses);
+    let body = format!(r#"<pattern id="p" width="20" height="10" patternUnits="userSpaceOnUse">{hidden}</pattern>{filled}"#);
+    let (d, _) = import_with(&svg(&body), &ImportOptions::default()).unwrap();
+    assert_eq!(rects(&d), uses);
+    assert!(d.patterns.is_empty());
+}
+
+/// A mask many objects use is read for each of them, whether usvg keeps it or not.
+#[test]
+fn a_mask_used_many_times_masks_each_object() {
+    for units in ["userSpaceOnUse", "objectBoundingBox"] {
+        let mask = format!(r#"<mask id="m" maskUnits="{units}" x="0" y="0" width="1" height="1"><rect width="60" height="60" fill="white"/></mask>"#);
+        let masked = r#"<rect width="60" height="60" mask="url(#m)"/>"#.repeat(2000);
+        let (d, _) = import_with(&svg(&format!("{mask}{masked}")), &ImportOptions::default()).unwrap();
+        assert_eq!(art(&d).iter().filter(|n| n.extras().mask.is_some()).count(), 2000, "{units}");
+    }
 }
 
 /// An SVG image whose styles expand past the limit refuses the SVG showing it, and the SVG images

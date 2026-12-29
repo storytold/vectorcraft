@@ -557,12 +557,13 @@ pub(crate) struct Scene<'a> {
     style_names: Names,
     images: Vec<ImageDef>,
     files: Vec<DxfImage>,
-    /// Image keys → index into `images` (`None`: left out).
-    by_key: HashMap<String, Option<usize>>,
+    /// Image keys, and whether they show through the CMYK profile they embed → index into `images`
+    /// (`None`: left out).
+    by_key: HashMap<(String, bool), Option<usize>>,
     warnings: Vec<String>,
     /// What was left out because an option asked for it ([`DxfOutput::setting_notes`]).
     setting_notes: Vec<String>,
-    brushes: Option<Vec<vectorcraft_brush::Brush>>,
+    brushes: vectorcraft_brush::BrushLookup,
     extents: Option<[f64; 4]>,
     /// How many points the entities written so far have placed: art that adds none wrote no entity.
     points: u64,
@@ -609,7 +610,7 @@ impl<'a> Scene<'a> {
             by_key: HashMap::new(),
             warnings: vec![],
             setting_notes: vec![],
-            brushes: None,
+            brushes: Default::default(),
             extents: None,
             points: 0,
             cropped: 0,
@@ -717,7 +718,7 @@ impl<'a> Scene<'a> {
                     if self.raster && !self.warned(RASTER_FX) && !self.left_out(n.opacity) {
                         // Art at 0% opacity counts in the versions that write it.
                         let (doc, clear_counts, mut left) = (self.doc, self.o.version.true_color(), self.look_left);
-                        let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brush(st)?.art_along(doc, path, st, left);
+                        let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brushes.art_along(doc, path, st, left);
                         let draws = vectorcraft_effects::art_draws(doc, n, clear_counts, &mut left, &mut art);
                         self.look_left = left;
                         self.cropped += usize::from(draws);
@@ -772,12 +773,15 @@ impl<'a> Scene<'a> {
                 // DXF clips nothing, so a distorted image is written at the affine placement nearest
                 // its corners, with the warning once it is written.
                 Some(xf) => {
-                    if self.image(&ImageObject { xf, ..self.doc.shown_image(n, im).into_owned() }) {
+                    if self.image(
+                        &ImageObject { xf, ..self.doc.shown_image(n, im).into_owned() },
+                        vectorcraft_render::shows_embedded_profile(self.doc, n),
+                    ) {
                         self.warn(DISTORTED_IMAGES);
                     }
                 }
                 None => {
-                    self.image(&self.doc.shown_image(n, im));
+                    self.image(&self.doc.shown_image(n, im), vectorcraft_render::shows_embedded_profile(self.doc, n));
                 }
             },
             NodeKind::SymbolInstance { symbol, xf } => {
@@ -897,7 +901,7 @@ impl<'a> Scene<'a> {
         // Asked until the first warning: it can take the art of brushes.
         if !self.warned(RASTER_FX) {
             let (doc, mut left) = (self.doc, self.look_left);
-            let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brush(st)?.art_along(doc, path, st, left);
+            let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brushes.art_along(doc, path, st, left);
             let draw = vectorcraft_effects::raster_effects_draw(doc, n, written || cropped, &mut left, &mut art);
             self.look_left = left;
             if draw {
@@ -930,7 +934,7 @@ impl<'a> Scene<'a> {
             Paint::Gradient(g) => Some(self.gradient_rgb(g)),
             Paint::Pattern { pattern, .. } => {
                 self.warn("pattern fills are written as one colour");
-                let first = self.doc.pattern(pattern).and_then(|def| def.art.iter().find_map(|a| first_solid(a)));
+                let first = self.doc.pattern(pattern).and_then(|def| def.first_solid());
                 Some(first.map_or([128; 3], |c| rgb_of(&c)))
             }
         }
@@ -1036,6 +1040,13 @@ impl<'a> Scene<'a> {
         if bp.elements().is_empty() {
             return;
         }
+        // An open path that Document Setup leaves unfilled, with no stroke: the drawing keeps it as
+        // plain lines, which stay open.
+        if n.appearance.keeps_outline() {
+            let style = self.style([0; 3], 1.0, None, None);
+            self.lines(bp, &style, 0.0, None);
+            return;
+        }
         for item in &n.appearance.items {
             match item {
                 i if i.paint().is_none() || self.left_out(i.opacity()) => {}
@@ -1079,7 +1090,7 @@ impl<'a> Scene<'a> {
         let rgb = match &st.paint {
             // A brush's own art draws under a gradient with only clear stops too: the line that
             // stands for the art is written.
-            Paint::Gradient(g) if self.brush(st).is_some_and(|b| b.has_art()) => Some(self.gradient_rgb(g)),
+            Paint::Gradient(g) if self.brushes.stroke(self.doc, st).is_some_and(|b| b.has_art()) => Some(self.gradient_rgb(g)),
             paint => self.paint_rgb(paint),
         };
         let Some(rgb) = rgb else { return };
@@ -1127,15 +1138,10 @@ impl<'a> Scene<'a> {
         }
     }
 
-    /// The brush stroke `st` draws with; `None` without one, or when the document lacks it.
-    fn brush(&mut self, st: &StrokeLayer) -> Option<&vectorcraft_brush::Brush> {
-        let (doc, name) = (self.doc, st.brush.as_deref()?);
-        self.brushes.get_or_insert_with(|| vectorcraft_brush::library(doc)).iter().find(|b| b.name == name)
-    }
-
     fn brush_art(&mut self, bp: &BezPath, st: &StrokeLayer) -> Option<Vec<Node>> {
         let doc = self.doc;
-        self.brush(st).map(|b| vectorcraft_brush::stroke_pieces(doc, b, bp, st))
+        let b = self.brushes.stroke(doc, st)?;
+        Some(vectorcraft_brush::stroke_pieces(doc, &b, bp, st))
     }
 
     /// A filled area as its outlines followed by a solid hatch (R12, or with hatches left out: the
@@ -1462,7 +1468,7 @@ impl<'a> Scene<'a> {
     fn text(&mut self, n: &Node, t: &TextObject) {
         let outline = self.o.preserve == Preserve::Appearance || self.o.outline_text || matches!(t.kind, TextKind::OnPath { .. });
         if outline {
-            if let Some(o) = vectorcraft_effects::outline_text(n) {
+            if let Some(o) = vectorcraft_effects::outline_text_with_graphics(self.doc, n) {
                 self.node(&o, true);
             }
             return;
@@ -1548,8 +1554,8 @@ impl<'a> Scene<'a> {
     }
 
     /// A placed image, linked to its file (written once per image). False when no `IMAGE` entity is
-    /// written.
-    fn image(&mut self, im: &ImageObject) -> bool {
+    /// written. `embedded` as in [`Self::encode_image`].
+    fn image(&mut self, im: &ImageObject, embedded: bool) -> bool {
         if !self.o.version.handles() {
             self.warn(NO_IMAGES);
             return false;
@@ -1558,7 +1564,7 @@ impl<'a> Scene<'a> {
             self.note_setting(IMAGES_OFF);
             return false;
         }
-        let Some(i) = self.image_def(im) else { return false };
+        let Some(i) = self.image_def(im, embedded) else { return false };
         let Some((dw, dh)) = self.images.get(i).map(|d| (f64::from(d.size.0), f64::from(d.size.1))) else { return false };
         let (w, h) = (f64::from(im.width.max(1)), f64::from(im.height.max(1)));
         let map = self.to_dxf * im.xf;
@@ -1602,17 +1608,20 @@ impl<'a> Scene<'a> {
     }
 
     /// The image file for image `im`, encoded once in the chosen format (`None`: left out).
-    fn image_def(&mut self, im: &ImageObject) -> Option<usize> {
-        let key = im.key.as_str();
-        if let Some(i) = self.by_key.get(key) {
+    fn image_def(&mut self, im: &ImageObject, embedded: bool) -> Option<usize> {
+        let key = (im.key.clone(), embedded);
+        if let Some(i) = self.by_key.get(&key) {
             return *i;
         }
-        let made = self.encode_image(im);
+        let made = self.encode_image(im, embedded);
         let i = match made {
             Ok((file, size)) => {
                 let handle = self.handle();
                 self.images.push(ImageDef { name: file.name.clone(), size, handle, reactors: vec![] });
-                self.files.push(file);
+                // Shown through its own profile or the document's, an image can come out the same.
+                if !self.files.iter().any(|f| f.name == file.name) {
+                    self.files.push(file);
+                }
                 Some(self.images.len() - 1)
             }
             Err(e) => {
@@ -1620,12 +1629,14 @@ impl<'a> Scene<'a> {
                 None
             }
         };
-        self.by_key.insert(key.to_string(), i);
+        self.by_key.insert(key, i);
         i
     }
 
-    /// Image `im` as a file in the chosen format, and its size in pixels.
-    fn encode_image(&self, im: &ImageObject) -> Result<(DxfImage, (u32, u32)), String> {
+    /// Image `im` as a file in the chosen format, and its size in pixels. The file holds the colors
+    /// the image shows, in sRGB, and carries no profile; a CMYK image shows through the profile its
+    /// file embeds with `embedded`.
+    fn encode_image(&self, im: &ImageObject, embedded: bool) -> Result<(DxfImage, (u32, u32)), String> {
         use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image as CodecImage, SampleType};
         let blob = self.doc.image_blob(im).filter(|b| !b.bytes.is_empty()).ok_or_else(|| "an image has no pixels and was left out".to_string())?;
         // The pixels it converts to (RGBA, 4 bytes each) are read from its header before decoding.
@@ -1633,9 +1644,16 @@ impl<'a> Scene<'a> {
         if u64::from(w) * u64::from(h) > MAX_IMAGE_PIXELS {
             return Err("an image is too large for DXF and was left out".to_string());
         }
-        let decoded = craft_image_codecs::decode(&blob.bytes).map_err(|_| UNDECODED.to_string())?;
-        let size = decoded.dimensions();
-        let mut rgba = decoded.to_rgba8();
+        let shown = vectorcraft_render::cmyk_rgba(blob, embedded);
+        let converted = shown.is_some();
+        let (w, h, mut rgba) = match shown {
+            Some(shown) => shown,
+            None => {
+                let decoded = vectorcraft_doc::decode::decode_stored(&blob.bytes, &Default::default()).map_err(|_| UNDECODED.to_string())?;
+                (decoded.width(), decoded.height(), vectorcraft_doc::source_icc::shown_rgba8(&decoded))
+            }
+        };
+        let size = (w, h);
         let bytes = match self.o.raster {
             RasterFormat::Png => {
                 let img = CodecImage::from_raw(size.0, size.1, ChannelLayout::Rgba, SampleType::U8, rgba)
@@ -1657,7 +1675,10 @@ impl<'a> Scene<'a> {
             }
         }
         .map_err(|e| format!("an image could not be written: {e}"))?;
-        Ok((DxfImage { name: format!("{}.{}", blob.content_key(), self.o.raster.extension()), bytes }, size))
+        // A CMYK image's pixels depend on the profile too, so its file is named after what is
+        // written: drawings with different profiles in one folder don't replace each other's.
+        let name = if converted { format!("cmyk-{}", vectorcraft_doc::links::hash_bytes(&bytes)) } else { blob.content_key() };
+        Ok((DxfImage { name: format!("{name}.{}", self.o.raster.extension()), bytes }, size))
     }
 }
 
@@ -1665,15 +1686,6 @@ impl<'a> Scene<'a> {
 fn rgb_of(c: &vectorcraft_color::Color) -> [u8; 3] {
     let [r, g, b, _] = c.to_rgba8(1.0);
     [r, g, b]
-}
-
-/// The first visible solid fill colour in `n` (pattern art).
-fn first_solid(n: &Node) -> Option<vectorcraft_color::Color> {
-    let own = n.appearance.items.iter().find_map(|i| match i {
-        AppearanceItem::Fill(f) if f.visible => f.paint.color(),
-        _ => None,
-    });
-    own.or_else(|| n.children().into_iter().flatten().find_map(|c| first_solid(c)))
 }
 
 #[cfg(test)]

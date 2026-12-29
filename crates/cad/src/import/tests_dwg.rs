@@ -1,11 +1,12 @@
 //! DWG import: drawings written as DXF, converted to DWG by craft-dwg's writer (2004 and 2018) or
-//! acadrust's (R12, R13 and R14), come in as the DXF does; damaged files are errors. craft-dwg reads and writes DWG everywhere but wasm32 and FreeBSD
+//! acadrust's (R12, R13 and R14), come in as the DXF does; leaders of a 2018 drawing run along their
+//! text; damaged files are errors. craft-dwg reads and writes DWG everywhere but wasm32 and FreeBSD
 //! on aarch64.
 #![cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
 
 use craft_geom::{Rect, shapes};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, Document, Node, Unit};
+use vectorcraft_doc::{Appearance, Document, Node, NodeKind, Unit};
 
 use super::*;
 use crate::{DxfOptions, DxfVersion};
@@ -106,6 +107,36 @@ fn a_2018_dwg_drawing_comes_in_as_its_dxf_does() {
     crate::dwg::allow_in_process();
     let dxf = dxf_as(DxfVersion::R2018);
     assert_comes_in_as(&dxf, &craft_dwg::dxf_to_dwg_as(&dxf, "AC1032").unwrap(), DxfVersion::R2018);
+}
+
+#[test]
+fn a_leader_of_a_2018_dwg_runs_along_its_text() {
+    use acadrust::entities::Leader;
+    use acadrust::{CadDocument, EntityType, MText, Vector3};
+    crate::dwg::allow_in_process();
+    // Text 30 wide above the line of its leader, with a gap of 2: the format stores no width with
+    // a leader from 2010 on.
+    let mut d = CadDocument::new();
+    let style = d.dim_styles.get_mut("Standard").unwrap();
+    (style.dimscale, style.dimgap, style.dimtad) = (1.0, 2.0, 1);
+    let mut text = MText::with_value("Note", Vector3::new(122.0, 30.0, 0.0)).with_height(7.0);
+    text.extents_width = 30.0;
+    let text = d.add_entity(EntityType::MText(Box::new(text))).unwrap();
+    let mut leader = Leader::from_vertices([(0.0, 0.0), (100.0, 0.0), (120.0, 20.0)].map(|(x, y)| Vector3::new(x, y, 0.0)).to_vec());
+    leader.annotation_handle = text;
+    d.add_entity(EntityType::Leader(leader)).unwrap();
+    let dwg = acadrust::DwgWriter::write_to_vec(&d).unwrap();
+    assert_eq!(craft_dwg::version(&dwg).as_deref(), Some(DxfVersion::R2018.acadver()));
+    let o = ImportOptions { unit: Some(Unit::Points), scale: Some(1.0), center: false, ..ImportOptions::default() };
+    let r = import(&dwg, &o).unwrap();
+    assert!(!r.warnings.iter().any(|w| w.contains("gives no width")), "{:?}", r.warnings);
+    // The leader is a group with its line first.
+    let line = r.document.layers.iter().filter_map(|l| l.children()).flatten().find_map(|n| match &n.kind {
+        NodeKind::Group { children, .. } => children.first(),
+        _ => None,
+    });
+    let end = line.unwrap().geometric_bounds().unwrap().x1;
+    assert!((end - 152.0).abs() < 1e-9, "{end}");
 }
 
 #[test]

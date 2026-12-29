@@ -6,9 +6,6 @@
 //! the panel's next-segment choice and Close or Join. The tool, panel and submenu (Object ›
 //! Plug-ins › Smart Pen) are the tools crate's and the UI's.
 
-#[cfg(test)]
-mod tests;
-
 use std::collections::BTreeSet;
 
 use craft_geom::{Anchor, AnchorKind, Point, SubPath, Vec2};

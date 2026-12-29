@@ -4,7 +4,8 @@
 //! at its Rotation and Height, a filled sun in front of the object and a hollow one behind it.
 //! The 3D (Classic) effects' lights have no color, so their suns are white.
 //! Dragging a light moves it on its side of the object, a press selects it in the list of lights,
-//! and the button below the sphere moves the selected light to the back or the front of the object.
+//! and a button moves the selected light to the back or the front of the object: below the sphere in the
+//! options dialog, beside Add Light and Delete Light in the panel.
 //! Each light takes the keyboard focus, where the arrow keys move it, and has a name for screen
 //! readers. The widget edits the panel's fields as the light settings do, so the panel previews a
 //! drag and records it as one undo step when the pointer is released.
@@ -91,7 +92,8 @@ impl Light {
     }
 }
 
-fn round(n: f64) -> f64 {
+/// `n` to a tenth, as the light's rows round their degrees.
+pub(super) fn round(n: f64) -> f64 {
     (n * 10.0).round() / 10.0
 }
 
@@ -397,9 +399,8 @@ impl Component for LightSphere<'_> {
     }
 }
 
-/// Draws the sphere with the lights and the button that moves the selected light to the back or
-/// the front, editing `fields`. `classic` is whether the effect is a 3D (Classic) one, whose lights are white. The control's
-/// events go to the rows through `cx`, so the panel and the dialog's preview follow a drag.
+/// Draws the sphere with the lights, editing `fields`. `classic` is whether the effect is a 3D (Classic) one, whose lights
+/// are white. The control's events go to the rows through `cx`, so the panel and the dialog's preview follow a drag.
 pub(crate) fn sphere(ui: &mut egui::Ui, fields: &mut DialogFields, cx: &mut CustomContext, classic: bool) -> Response {
     let list = lights_for(fields, classic);
     let current = selected(fields, list.len());
@@ -415,18 +416,37 @@ pub(crate) fn sphere(ui: &mut egui::Ui, fields: &mut DialogFields, cx: &mut Cust
         write_moved(fields, &from, lights);
         from.clone_from(lights);
     }
-    let current = selected(fields, list.len());
-    let behind = list.get(current).is_some_and(|l| l.behind);
-    let text = if behind { tl!("Move Light to Front") } else { tl!("Move Light to Back") };
-    if Button::new(text).show(ui).clicks > 0 {
-        select(fields, current);
-        set_light_value(fields, "lightBehind", json!(!behind));
-        // The rows hear of a custom row's change through its events: the move is one step.
-        let mut moved = craft::behavior::EditEvents::new();
-        moved.push(craft::behavior::EditEvent::set(craft::behavior::Mixed::Same(behind), !behind, text.into(), None));
-        cx.gesture(&moved);
-    }
     out.edit.response
+}
+
+/// The name of the button that moves a light to the other side of the object.
+fn side_text(behind: bool) -> &'static str {
+    if behind { tl!("Move Light to Front") } else { tl!("Move Light to Back") }
+}
+
+/// Whether the selected light is behind the object, and its index.
+fn selected_side(fields: &DialogFields, classic: bool) -> (bool, usize) {
+    let list = lights_for(fields, classic);
+    let current = selected(fields, list.len());
+    (list.get(current).is_some_and(|light| light.behind), current)
+}
+
+/// The button that moves the selected light to the back or the front of the object: whether it was pressed.
+/// [`turn_side`] makes the move.
+pub(crate) fn side_button(ui: &mut egui::Ui, fields: &DialogFields, classic: bool) -> bool {
+    let (behind, _) = selected_side(fields, classic);
+    Button::new(side_text(behind)).show(ui).clicks > 0
+}
+
+/// Moves the selected light to the other side of the object, as one step.
+pub(crate) fn turn_side(fields: &mut DialogFields, cx: &mut CustomContext, classic: bool) {
+    let (behind, current) = selected_side(fields, classic);
+    select(fields, current);
+    set_light_value(fields, "lightBehind", json!(!behind));
+    // The rows hear of a custom row's change through its events: the move is one step.
+    let mut moved = craft::behavior::EditEvents::new();
+    moved.push(craft::behavior::EditEvent::set(craft::behavior::Mixed::Same(behind), !behind, side_text(behind).into(), None));
+    cx.gesture(&moved);
 }
 
 /// A light's sun: filled with its color in front of the object, hollow behind it, larger and

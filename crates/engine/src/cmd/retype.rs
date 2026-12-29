@@ -31,7 +31,7 @@ use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
 use craft_geom::FillRule;
-use kurbo::{Affine, BezPath, Point, Vec2};
+use kurbo::{Affine, BezPath, Point, Rect, Shape as _, Vec2};
 use serde_json::{Value, json};
 use vectorcraft_doc::{Appearance, CharStyle, Document, Node, NodeId, NodeKind, TextObject};
 use vectorcraft_text::retype::{GlyphMatch, MAX_NEAR_KEYS, NearKey, RetypeIndex, near_key};
@@ -71,6 +71,8 @@ pub(super) mod fonts;
 mod image;
 #[path = "retype_installed.rs"]
 mod installed;
+#[path = "retype_scan.rs"]
+pub(super) mod scan;
 #[path = "retype_similar.rs"]
 pub(super) mod similar;
 
@@ -107,9 +109,21 @@ struct Piece {
 /// shape lies before the next one; it starts set for a root that does not follow the last root.
 /// `truncated` is set when shapes past [`MAX_PIECES`] or [`MAX_DEPTH`] were left out.
 fn collect(n: &Node, parent: Option<NodeId>, depth: usize, barrier: &mut bool, truncated: &mut bool, out: &mut Vec<Piece>) {
-    if out.len() >= MAX_PIECES || depth > MAX_DEPTH {
+    collect_in(n, parent, depth, None, barrier, truncated, out);
+}
+
+/// [`collect`], keeping only the shapes whose middle lies in `area` when one is given: the others
+/// take no place of [`MAX_PIECES`].
+fn collect_in(n: &Node, parent: Option<NodeId>, depth: usize, area: Option<Rect>, barrier: &mut bool, truncated: &mut bool, out: &mut Vec<Piece>) {
+    let outside = |path: &BezPath| area.is_some_and(|area| !area.contains(path.bounding_box().center()));
+    if depth > MAX_DEPTH {
         *barrier = true;
         *truncated = true;
+        return;
+    }
+    // Nothing more is taken, and that is known.
+    if *truncated && out.len() >= MAX_PIECES {
+        *barrier = true;
         return;
     }
     // Hidden and locked art is left as it is: a hidden glyph must not come back as visible type.
@@ -133,12 +147,21 @@ fn collect(n: &Node, parent: Option<NodeId>, depth: usize, barrier: &mut bool, t
     match &n.kind {
         NodeKind::Group { children, clip: false } => {
             for c in children {
-                collect(c, Some(n.id), depth + 1, barrier, truncated, out);
+                collect_in(c, Some(n.id), depth + 1, area, barrier, truncated, out);
             }
         }
         // Only closed shapes can be glyphs: an open path stroked along a glyph's outline is not one.
         NodeKind::Path { path, rule, clipping: false, guide: false, .. } if path.is_closed() => {
-            out.push(piece(path.to_bezpath(), std::mem::take(barrier), *rule))
+            let path = path.to_bezpath();
+            if outside(&path) {
+                *barrier = true;
+                return;
+            }
+            if out.len() >= MAX_PIECES {
+                (*barrier, *truncated) = (true, true);
+                return;
+            }
+            out.push(piece(path, std::mem::take(barrier), *rule))
         }
         NodeKind::Compound { children, rule } => {
             let mut path = BezPath::new();
@@ -151,6 +174,14 @@ fn collect(n: &Node, parent: Option<NodeId>, depth: usize, barrier: &mut bool, t
                         return;
                     }
                 }
+            }
+            if outside(&path) {
+                *barrier = true;
+                return;
+            }
+            if out.len() >= MAX_PIECES {
+                (*barrier, *truncated) = (true, true);
+                return;
             }
             out.push(piece(path, std::mem::take(barrier), *rule));
         }
@@ -166,8 +197,15 @@ fn type_can_paint(ap: &Appearance) -> bool {
 }
 
 /// The faces to match against: the families in `fonts`, the document's fonts, the faces earlier
-/// searches of the installed fonts loaded ([`installed::found`]), then every other loaded face.
-fn candidate_faces(db: &FontDb, d: &Document, fonts: &[String]) -> Vec<Arc<vectorcraft_text::FontFace>> {
+/// searches of the installed fonts loaded ([`installed::found`]), then every other loaded face. With
+/// `script`, those a search limited to it compares alone, and no family it does not read is loaded.
+fn candidate_faces(
+    db: &FontDb,
+    d: &Document,
+    fonts: &[String],
+    script: Option<vectorcraft_text::retype::Script>,
+) -> Vec<Arc<vectorcraft_text::FontFace>> {
+    let compared = |f: &vectorcraft_text::FontFace| script.is_none_or(|s| s.compares(f));
     let mut families: Vec<String> = fonts.iter().take(MAX_FONT_PARAMS).cloned().collect();
     d.walk(|n| {
         if let NodeKind::Text(t) = &n.kind {
@@ -181,12 +219,16 @@ fn candidate_faces(db: &FontDb, d: &Document, fonts: &[String]) -> Vec<Arc<vecto
     let cap = vectorcraft_text::retype::MAX_FACES;
     let mut faces = vec![];
     'families: for f in &families {
+        if script.is_some_and(|s| !s.reads(db, f)) {
+            continue;
+        }
         for style in db.styles(f) {
             // No more faces are loaded than the index takes.
             if faces.len() >= cap {
                 break 'families;
             }
             if let Some(face) = db.face(f, &style)
+                && compared(&face)
                 && !faces.iter().any(|k: &Arc<vectorcraft_text::FontFace>| k.id() == face.id())
             {
                 faces.push(face);
@@ -198,7 +240,7 @@ fn candidate_faces(db: &FontDb, d: &Document, fonts: &[String]) -> Vec<Arc<vecto
         if faces.len() >= cap {
             break;
         }
-        if !faces.iter().any(|k| k.id() == face.id()) {
+        if compared(&face) && !faces.iter().any(|k| k.id() == face.id()) {
             faces.push(face);
         }
     }
@@ -2054,6 +2096,13 @@ fn image_readable(d: &Document, n: &Node) -> bool {
 /// left out; and the selected images that are not read. An error when the selection holds no
 /// shape and no image that is read.
 fn retype_pieces(d: &Document, roots: &[NodeId], threshold: Option<u8>) -> Result<(Vec<Piece>, bool, Vec<NodeId>)> {
+    retype_pieces_in(d, roots, threshold, None)
+}
+
+/// [`retype_pieces`], with an `area` only the shapes whose middle lies in it: an image's letters are
+/// then traced from the pixels in the area, at a threshold of their own
+/// ([`image::letters_in_area`]), and an area without a shape is no error.
+fn retype_pieces_in(d: &Document, roots: &[NodeId], threshold: Option<u8>, area: Option<Rect>) -> Result<(Vec<Piece>, bool, Vec<NodeId>)> {
     let mut pieces = vec![];
     let mut truncated = false;
     let mut last: Option<(Option<NodeId>, usize)> = None;
@@ -2086,10 +2135,15 @@ fn retype_pieces(d: &Document, roots: &[NodeId], threshold: Option<u8>) -> Resul
                     (None, _) => {}
                     // No letter would be taken: the image is not traced.
                     (Some(threshold), 0) => {
-                        image::validate(d, n, img)?;
-                        truncated |= threshold != 0;
+                        if area.is_none_or(|area| image::lies_in(d, n, img, area)) {
+                            image::validate(d, n, img)?;
+                            truncated |= threshold != 0;
+                        }
                     }
-                    (Some(threshold), room) => pieces.extend(image::letters(d, n, img, threshold, room, &mut next_letter, &mut truncated)?),
+                    (Some(threshold), room) => pieces.extend(match area {
+                        Some(area) => image::letters_in_area(d, n, img, area, room, &mut next_letter, &mut truncated)?,
+                        None => image::letters(d, n, img, threshold, room, &mut next_letter, &mut truncated)?,
+                    }),
                 }
             } else {
                 not_read.push(n.id);
@@ -2097,9 +2151,9 @@ fn retype_pieces(d: &Document, roots: &[NodeId], threshold: Option<u8>) -> Resul
             barrier = true;
             continue;
         }
-        collect(n, parent, 0, &mut barrier, &mut truncated, &mut pieces);
+        collect_in(n, parent, 0, area, &mut barrier, &mut truncated, &mut pieces);
     }
-    if pieces.is_empty() && images == 0 {
+    if pieces.is_empty() && images == 0 && area.is_none() {
         return Err(EngineError::Other(if not_read.is_empty() {
             "Retype: select outlined text (paths or compound paths)".into()
         } else {
@@ -2123,7 +2177,7 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
     let search_installed = installed::wanted(C, p)?;
     let roots = selected_roots(s)?;
     let traced = installed::traced(s, &roots, threshold);
-    let handed = installed::handed(s);
+    let handed = installed::handed(s, None);
     let db = FontDb::global();
     let system_layout = s.doc()?.doc.setup.system_layout;
     let (lines, unmatched, letters_unmatched, not_read, truncated, installed) = {
@@ -2157,7 +2211,7 @@ fn retype(s: &mut Session, p: &Value) -> Result<Value> {
         let near = tolerance > 0.0 || (image_tolerance > 0.0 && pieces.iter().any(|pc| pc.image.is_some()));
         // Nothing to match (every shape stays an outline): no font is read.
         let keyed = !(wanted.is_empty() && near_wanted.is_empty());
-        let cands = if keyed { candidate_faces(db, d, &fonts) } else { vec![] };
+        let cands = if keyed { candidate_faces(db, d, &fonts, None) } else { vec![] };
         let mut compared: Vec<u32> = cands.iter().map(|f| f.id()).collect();
         let build = |faces: Vec<Arc<vectorcraft_text::FontFace>>| {
             if keyed { RetypeIndex::build_near(db, faces, &wanted, &near_wanted) } else { RetypeIndex::default() }

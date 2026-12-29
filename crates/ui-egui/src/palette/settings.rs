@@ -13,8 +13,10 @@ use std::collections::{HashMap, HashSet};
 
 use craft::cms::convert::CmykConverter;
 use craft::color_ui::{CmykModel, GrayModel};
+use craft::keymap::CommandRef;
 use craft::theme::{ColorModel, HsbModel, LabModel, RgbModel};
 use craft::ui::menu::HelpEntry;
+use vectorcraft_engine::cmd::prefscmds::spec;
 
 use super::{full_name, last_segment, without_ellipsis};
 use crate::VectorcraftApp;
@@ -109,6 +111,7 @@ const PANELS: &[(&str, &[&str])] = &[
         &[
             "Preset",
             "Enhanced",
+            "AI Enlarge",
             "View",
             "Divider",
             "Mode:",
@@ -193,6 +196,7 @@ const PANELS: &[(&str, &[&str])] = &[
             "Angle:",
             "Fixed Tile Count",
             "Vertical First",
+            "Resize Changes Copy Count",
             "Rotation:",
             "Clipped Content",
             "Colorizer:",
@@ -570,6 +574,7 @@ const DIALOGS: &[Dialog] = &[
             "Canvas:",
             "Show Images in Outline Mode",
             "Highlight Substituted Glyphs",
+            "Don't Fill Open Paths",
             "Grid Size:",
             "Grid Colors:",
             "Simulate Colored Paper",
@@ -1038,6 +1043,7 @@ const DIALOGS: &[Dialog] = &[
         &[
             "Preset:",
             "Version:",
+            "Binary DXF",
             "Scale:",
             "Scale Lineweights",
             "Number of Colors:",
@@ -1054,6 +1060,7 @@ const DIALOGS: &[Dialog] = &[
         "ui.hpglOptionsDialog",
         &["Version:", "Curve Tolerance:", "Origin:", "Pens:", "Pen color", "Draw the Nearest Path Next", "Draw Inner Paths First"],
     ),
+    dialog("type.addSelectionAsCharacters", &["Characters in order", "Fit the glyph artboards"]),
     dialog("type.findFont", &["Replace With Font From", "Find In"]),
     dialog(
         "ui.newCharStyle",
@@ -1231,6 +1238,17 @@ const KEYED: &[(&str, &[&str])] = &[
     ("object.path.offsetPath", &["offset", "joins", "miterLimit"]),
 ];
 
+/// The labels of the tool options dialogs' settings, as the dialogs write them: (tool id, labels). Their results open
+/// the dialog as a double-click on the tool does ([`opening`]).
+const TOOL_OPTIONS: &[(&str, &[&str])] = &[(vectorcraft_tools::addons::measure_inspect::ID, &["Curve Normal Divisions"])];
+
+/// The names, in English and in `lang`, of the settings [`TOOL_OPTIONS`] gives the tool whose result is `id`.
+pub(super) fn tool_option_names(id: &str, lang: Lang) -> impl Iterator<Item = String> {
+    let tool = id.strip_prefix("tool:");
+    let labels = TOOL_OPTIONS.iter().filter(move |(listed, _)| Some(*listed) == tool).flat_map(|(_, labels)| labels.iter());
+    labels.flat_map(move |label| <[String; 2]>::from(in_both(lang, label)))
+}
+
 /// The settings' results in `lang` for the windows `windows` open (the palette's other results): Preferences pages, then
 /// panels, dialogs and effects. A window `windows` does not list has none.
 pub(super) fn entries(app: &VectorcraftApp, lang: Lang, windows: &[HelpEntry]) -> Vec<HelpEntry> {
@@ -1277,6 +1295,16 @@ pub(super) fn entries(app: &VectorcraftApp, lang: Lang, windows: &[HelpEntry]) -
         let heading = (title.to_string(), crate::dialogs::command::heading_in(lang, title));
         found.add(command, Some(heading), DIALOG_ORDER, names);
     }
+    for (tool, labels) in TOOL_OPTIONS {
+        let heading = |lang| in_language(lang, || crate::dialogs::tool_options::title(tool));
+        let names = labels.iter().map(|label| in_both(lang, label));
+        found.add(&format!("tool:{tool}"), Some((heading(Lang::EN), heading(lang))), DIALOG_ORDER, names);
+    }
+    // The preferences whose control is on a panel or in a dialog, by their own names, which can differ from the control's.
+    for moved in crate::prefs_dialog::moved::MOVED {
+        let order = if moved.target.starts_with("panel:") { PANEL_ORDER } else { DIALOG_ORDER };
+        found.add(moved.target, None, order, spec(moved.key).map(|sp| in_both(lang, sp.label)));
+    }
     let mut effects = crate::dialogs::effect_params::RowNames::new(app);
     for window in windows {
         let Some(id) = window.ids().first() else { continue };
@@ -1321,6 +1349,7 @@ fn setting_shown(app: &VectorcraftApp, target: &str, label: &str) -> bool {
         ) => prefs.show_east_asian_options,
         ("panel:character", "Kashidas" | "Character Direction" | "Horizontal Diacritic Position" | "Vertical Diacritic Position")
         | ("panel:paragraph", "Insert Kashidas" | "Direction") => prefs.show_indic_options,
+        ("panel:imageTrace", "AI Enlarge") => crate::ai_enlarge::offered(app),
         ("file.print", "PPD:") => !cfg!(target_arch = "wasm32"),
         ("file.print", "Send PDF directly (bypass driver)") => cfg!(windows) && app.services.print.is_some(),
         ("file.exportForScreens", "Export to:" | "Open Location after Export") => !crate::io::is_web(app),
@@ -1351,6 +1380,15 @@ fn setting_shown(app: &VectorcraftApp, target: &str, label: &str) -> bool {
 /// Does `ui.paramDialog` open a dialog of `command`'s own, not the generic one?
 fn has_own_dialog(command: &str) -> bool {
     matches!(command, crate::dialogs::object_mosaic::COMMAND | crate::dialogs::find_replace::COMMAND)
+}
+
+/// The command that opens the window of a setting found in the result `target`, whose own command is `command`: a tool's
+/// result chooses the tool, so its settings open the tool's options instead ([`TOOL_OPTIONS`]).
+fn opening(target: &str, command: &CommandRef) -> CommandRef {
+    match target.strip_prefix("tool:") {
+        Some(tool) => CommandRef::with_params("tool.options", serde_json::json!({ "tool": tool })),
+        None => command.clone(),
+    }
 }
 
 /// The label `english` with its translation.
@@ -1460,8 +1498,8 @@ impl<'a> Settings<'a> {
                     (entry.english, entry.shown)
                 };
                 // Sharing the window's command lets recents resolve to the window's own entry.
-                let mut result =
-                    HelpEntry::new(opens.command().clone(), shown).with_english(english).with_ids([entry.id]).with_tie_order(entry.order);
+                let command = opening(entry.target, opens.command());
+                let mut result = HelpEntry::new(command, shown).with_english(english).with_ids([entry.id]).with_tie_order(entry.order);
                 if let Some(home) = opens.home() {
                     result = result.with_home(home.clone());
                 }

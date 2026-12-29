@@ -54,17 +54,33 @@ fn dynamic_instance(s: &Session, p: &Value, cmd: &str) -> Result<(NodeId, Arc<No
     let [id] = roots(s, p)?[..] else { return Err(not_one()) };
     let Some(NodeKind::SymbolInstance { symbol, .. }) = d.node(id).map(|n| &n.kind) else { return Err(not_one()) };
     let sym = d.symbols.iter().find(|x| x.name == *symbol).ok_or_else(|| bad(cmd, format!("no symbol named `{n}`", n = symbol)))?;
-    if !sym.dynamic {
-        let name = &sym.name;
-        return Err(bad(cmd, format!("`{name}` is a static symbol: set its Symbol Type to Dynamic first")));
-    }
+    refuse_static(sym, cmd)?;
     Ok((id, sym.art.clone()))
+}
+
+/// Refuse `sym` when it is a static symbol: its instances take no changes of their own.
+pub(super) fn refuse_static(sym: &vectorcraft_doc::Symbol, cmd: &str) -> Result<()> {
+    if sym.dynamic {
+        return Ok(());
+    }
+    let name = &sym.name;
+    Err(bad(cmd, format!("`{name}` is a static symbol: set its Symbol Type to Dynamic first")))
 }
 
 /// The selected object of a dynamic symbol instance's art (Direct Selection): the instance and the
 /// object's path in the symbol's art.
 pub(crate) fn selected_part(s: &Session) -> Result<Option<(NodeId, Vec<u32>)>> {
     Ok(s.doc()?.selection.symbol_part.as_ref().map(|sp| (sp.instance, sp.path.clone())))
+}
+
+/// [`selected_part`] for the commands that change its fill and stroke: refused for a nested symbol
+/// instance, which takes neither ([`symbol_overrides::takes_part_paint`]).
+pub(crate) fn selected_paint_part(s: &Session) -> Result<Option<(NodeId, Vec<u32>)>> {
+    let st = s.doc()?;
+    if super::variants::picked_nested_symbol(&st.doc, &st.selection).is_some() {
+        return Err(part_only());
+    }
+    selected_part(s)
 }
 
 /// Change instance `id`'s own appearance for the object at `path` of its art by `f`, as one undo
@@ -92,7 +108,7 @@ pub(crate) fn edit_part(s: &mut Session, id: NodeId, path: &[u32], label: &str, 
 
 /// The refusal of a change that is not the fill, stroke, opacity or blend of a path, compound path
 /// or type while an object of a symbol instance's art is selected ([`selected_part`]), and of
-/// selecting any other object of the art.
+/// selecting an object of the art that is neither one of those nor a nested symbol instance.
 pub(crate) fn part_only() -> EngineError {
     EngineError::Other("Only the fill, stroke, opacity and blend of a path, compound path or type selected in a symbol instance can change".into())
 }
@@ -110,8 +126,8 @@ pub(super) fn symbol_instance_select_part(s: &mut Session, p: &Value) -> Result<
     if !s.doc()?.doc.is_editable(id) || !(0..=path.len()).all(|k| symbol_overrides::part(&art, &path[..k]).is_some_and(editable)) {
         return Err(bad(C, "the object is hidden or locked"));
     }
-    if !symbol_overrides::part(&art, &path).is_some_and(symbol_overrides::takes_part_paint) {
-        // Playback skips a recorded part that no longer takes paint; a live pick gets the status message.
+    if !symbol_overrides::part(&art, &path).is_some_and(symbol_overrides::selectable_part) {
+        // Playback skips a recorded part that can no longer be selected; a live pick gets the status message.
         return Err(if s.restoring_selection { bad(C, part_only().to_string()) } else { part_only() });
     }
     let shown = json!(path);
@@ -120,7 +136,7 @@ pub(super) fn symbol_instance_select_part(s: &mut Session, p: &Value) -> Result<
 }
 
 /// The `path` param: child indices from the art's root, naming an object of `art`.
-fn path_param(p: &Value, art: &Node, cmd: &str) -> Result<Vec<u32>> {
+pub(super) fn path_param(p: &Value, art: &Node, cmd: &str) -> Result<Vec<u32>> {
     let path: Option<Vec<u32>> =
         p.get("path").and_then(Value::as_array).and_then(|a| a.iter().map(|i| i.as_u64().and_then(|i| u32::try_from(i).ok())).collect());
     let path = path.ok_or_else(|| bad(cmd, "path must be a list of child indices"))?;
@@ -273,14 +289,10 @@ pub(super) fn symbol_instance_reset(s: &mut Session, p: &Value) -> Result<Value>
         return Err(EngineError::Other("no symbol instances selected".into()));
     }
     let d = &s.doc()?.doc;
-    let changed: Vec<NodeId> = ids.into_iter().filter(|id| d.node(*id).is_some_and(|n| !n.extras().symbol_overrides.is_empty())).collect();
+    let changed: Vec<NodeId> = ids.into_iter().filter(|id| d.node(*id).is_some_and(|n| super::variants::instance_changed(d, n))).collect();
     if !changed.is_empty() {
         s.edit("Reset Symbol Instance", |d, _| {
-            for id in &changed {
-                if let Some(n) = d.node_mut(*id) {
-                    n.extras_mut().symbol_overrides.clear();
-                }
-            }
+            super::variants::reset(d, &changed);
             Ok(())
         })?;
     }

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::{Document, ImageBlob, ImageObject, Node, NodeKind};
+use crate::{Document, ImageBlob, ImageObject, Node, NodeId, NodeKind};
 
 /// The longest side of a linked image's preview (pixels). Smaller images keep no preview: their
 /// full pixels are saved instead.
@@ -44,6 +44,76 @@ pub struct LinkInfo {
     /// Mapped spot plates that were absent when the linked file was last read.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub absent_plates: BTreeSet<String>,
+}
+
+/// The link an object was given, which stays the same while its file is read again
+/// ([`Document::link_given`]).
+#[derive(Clone, Debug)]
+pub enum LinkGiven {
+    /// The one with this number, which no other link has ([`Self::new`]).
+    New(u64),
+    /// The link to this file, which the object had when its document was read or taken in.
+    File(ShownFile),
+}
+
+/// The links given to a document's objects ([`Document::link_given`]). Any two are equal, so that they
+/// never make two documents differ.
+#[derive(Clone, Debug, Default)]
+pub struct LinksGiven(Arc<BTreeMap<NodeId, LinkGiven>>);
+
+impl PartialEq for LinksGiven {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl LinksGiven {
+    /// The one noted for object `id`.
+    pub fn get(&self, id: NodeId) -> Option<&LinkGiven> {
+        self.0.get(&id)
+    }
+
+    /// Object `id` was given `link`.
+    pub fn set(&mut self, id: NodeId, link: LinkGiven) {
+        Arc::make_mut(&mut self.0).insert(id, link);
+    }
+
+    /// The new links that these have and `before` does not, with their objects.
+    pub fn new_since(&self, before: &Self) -> Vec<(NodeId, LinkGiven)> {
+        if Arc::ptr_eq(&self.0, &before.0) {
+            return vec![];
+        }
+        let new = |(id, link): (&NodeId, &LinkGiven)| {
+            let LinkGiven::New(number) = link else { return None };
+            let had = matches!(before.get(*id), Some(LinkGiven::New(old)) if old == number);
+            (!had).then(|| (*id, link.clone()))
+        };
+        self.0.iter().filter_map(new).collect()
+    }
+}
+
+/// A linked file as an object shows it.
+#[derive(Clone, Debug)]
+pub struct ShownFile {
+    pub path: String,
+    /// The hash of the content last read from it, which links kept no hash of once.
+    pub hash: Option<String>,
+    /// The key of the content the object shows.
+    pub key: String,
+}
+
+impl LinkGiven {
+    /// One that no link has yet.
+    pub fn new() -> Self {
+        static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        Self::New(LAST.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+    }
+}
+
+impl Default for LinkGiven {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl LinkInfo {
@@ -144,6 +214,20 @@ impl ImageBlob {
     pub fn with_proxy(mut self) -> Self {
         if self.proxy.is_none() {
             self.proxy = proxy_png(&self.bytes).map(Arc::new);
+        }
+        self
+    }
+
+    /// This blob with the preview [`Self::with_proxy`] makes, made from `shown` in place of the one it
+    /// has: the width, the height and the pixels (straight RGBA in sRGB) the image shows with, such as a
+    /// CMYK image's inks through the profile chosen for them. Unchanged when the image is no larger than
+    /// a preview.
+    pub fn with_shown_proxy(mut self, (width, height, shown): (u32, u32, Vec<u8>)) -> Self {
+        if width.max(height) > PROXY_SIZE
+            && let Some(img) = image::RgbaImage::from_raw(width, height, shown)
+            && let Some(proxy) = proxy_of(&img.into())
+        {
+            self.proxy = Some(Arc::new(proxy));
         }
         self
     }
@@ -525,7 +609,6 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::NodeId;
     use craft_geom::Affine;
 
     fn png(w: u32, h: u32) -> Vec<u8> {
@@ -659,6 +742,21 @@ mod tests {
         assert!(!big.is_proxy(), "the bytes are the full image");
         assert!(ImageBlob::new("image/png", png(40, 20)).with_proxy().proxy.is_none(), "small images keep their pixels");
         assert!(ImageBlob::new("image/png", vec![1, 2, 3]).with_proxy().proxy.is_none(), "undecodable");
+    }
+
+    /// A preview made from the pixels an image shows with has their colors, takes the place of the one
+    /// made from the file and is kept when the image is read again; an image no larger than a preview
+    /// gets none.
+    #[test]
+    fn a_preview_is_made_from_the_pixels_shown() {
+        let shown = |w: u32, h: u32| (w, h, [200u8, 20, 30, 255].repeat((w * h) as usize));
+        let big = ImageBlob::new("image/png", png(600, 300)).with_proxy().with_shown_proxy(shown(600, 300));
+        let checked = big.clone().checked_with_proxy(true).unwrap();
+        for blob in [&big, &checked] {
+            let p = image::load_from_memory(blob.proxy.as_ref().unwrap()).unwrap().to_rgba8();
+            assert_eq!((p.dimensions(), p.get_pixel(128, 64).0), ((256, 128), [200, 20, 30, 255]));
+        }
+        assert!(ImageBlob::new("image/png", png(256, 20)).with_shown_proxy(shown(256, 20)).proxy.is_none(), "small images keep their pixels");
     }
 
     /// A checked image's pixels are decoded once: the preview comes from that decode, and an image
@@ -827,6 +925,7 @@ mod tests {
         for blob in [ImageBlob::png(full.clone()).with_proxy(), ImageBlob::png(full.clone()).checked_with_proxy(true).unwrap()] {
             let p = image::load_from_memory(blob.proxy.as_ref().unwrap()).unwrap().into_rgba8();
             assert_eq!(p.dimensions(), (PROXY_SIZE, 1));
+            // test-lint: allow all-unguarded the preview has the width and height asserted above
             assert!(p.pixels().all(|q| q.0 == [200, 30, 30, 128]), "{:?}", p.get_pixel(0, 0));
         }
     }

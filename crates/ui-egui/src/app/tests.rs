@@ -17,6 +17,18 @@ fn app_with_a_document() -> VectorcraftApp {
     app
 }
 
+/// The app's state can lie on the stack, once for each window a test makes, so a file that waits for
+/// its profile question is kept behind a pointer, and a read file holds one document by value: the
+/// copies it keeps to apply Color Settings' policies again lie on the heap.
+#[test]
+fn a_file_that_waits_for_its_question_adds_no_document_to_the_app_state() {
+    use std::mem::{size_of, size_of_val};
+    let app = app_with_a_document();
+    assert_eq!(size_of_val(&app.pending_profile_open), size_of::<usize>(), "the waiting file lies in the app's state");
+    let (file, document) = (size_of::<vectorcraft_engine::cmd::fileio::ReadFile>(), size_of::<vectorcraft_doc::Document>());
+    assert!(file < 2 * document, "a read file of {file} bytes holds more than one document of {document} bytes");
+}
+
 /// The smoke trial: a debug assert or a panic anywhere in the whole frame (the shell, the dock,
 /// the canvas, the dialogs and the messages) shows only when the whole window runs, which no
 /// component trial does.
@@ -77,40 +89,4 @@ fn the_close_caption_asks_about_unsaved_documents() {
     let mut app = app_with_a_document();
     assert_eq!(close_frame(&mut app, &ctx), Some(CloseDecision::Close));
     assert!(!asks_about_unsaved(&app), "nothing unsaved, nothing asked");
-}
-
-/// A color swatch fills its well to the corners: every opaque rectangle the well paints has square corners, so a
-/// small sample shows its whole color.
-#[test]
-fn a_color_swatch_paints_a_square_well() {
-    use craft::theme::Srgba;
-    use craft::ui::choice::Swatch;
-    use craft::ui::contract::Show as _;
-    let mut well = egui::Rect::NOTHING;
-    let mut out = crate::testing::ui_context().run_ui(Default::default(), |ui| {
-        well = Swatch::new("Color", Srgba::rgb(0.2, 0.6, 0.4)).show(ui).response.rect;
-    });
-    out.textures_delta.clear();
-    let fills: Vec<(egui::Rect, egui::CornerRadius)> = out
-        .shapes
-        .iter()
-        .filter_map(|clipped| match &clipped.shape {
-            egui::Shape::Rect(rect) if rect.fill.a() == 255 && well.expand(1.0).contains_rect(rect.rect) => Some((rect.rect, rect.corner_radius)),
-            _ => None,
-        })
-        .collect();
-    assert!(!fills.is_empty(), "the well paints its color in {well:?}");
-    let rounded: Vec<_> = fills.iter().filter(|(_, corners)| *corners != egui::CornerRadius::ZERO).collect();
-    assert!(rounded.is_empty(), "the well's corners are square: {rounded:?}");
-}
-
-/// Floating panel groups and tool palettes take the palette frame, square with a small shadow, not the rounded frame
-/// of a floating window.
-#[test]
-fn floating_groups_take_the_palette_frame() {
-    use craft::ui::docking::FloatingGroupLook;
-    use craft::ui::runtime::env::Env;
-    let mut look = None;
-    crate::testing::ui_context().run_ui(Default::default(), |ui| look = Some(Env::of(ui).get::<FloatingGroupLook>())).textures_delta.clear();
-    assert_eq!(look, Some(FloatingGroupLook::Palette));
 }

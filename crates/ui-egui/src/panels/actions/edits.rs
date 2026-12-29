@@ -79,7 +79,7 @@ fn index(p: &Value, key: &str) -> Option<usize> {
 }
 
 /// The refusal text of a list edit; a taken name has the command surface's own words.
-fn list_error(e: ActionListError) -> String {
+pub(super) fn list_error(e: ActionListError) -> String {
     match e {
         ActionListError::NameTaken(_) => "an action with this name already exists".into(),
         e => e.to_string(),
@@ -252,6 +252,44 @@ pub(super) fn follow_step_dialogs(app: &VectorcraftApp, set: usize, action: usiz
     });
 }
 
+/// The steps that a command's `{set, action?, step?}` params name: every step of a set, every step of one action, or one
+/// step.
+pub(super) struct StepTargets {
+    pub(super) set: usize,
+    /// The set's name.
+    pub(super) name: String,
+    /// The index of the action in its set.
+    pub(super) action: Option<usize>,
+    pub(super) step: Option<usize>,
+    /// The list indexes of the actions the steps are in.
+    pub(super) targets: Vec<usize>,
+}
+
+impl StepTargets {
+    /// An error for an index past the last set, action or step, one that is not a whole number, and `step` without
+    /// `action`.
+    pub(super) fn of(app: &VectorcraftApp, p: &Value) -> Result<Self, String> {
+        let set = index(p, "set").ok_or("no such action set")?;
+        let action = if p.get("action").is_some() { Some(index(p, "action").ok_or("no such action")?) } else { None };
+        let step = if p.get("step").is_some() { Some(index(p, "step").ok_or("no such action step")?) } else { None };
+        if step.is_some() && action.is_none() {
+            return Err("no such action step".into());
+        }
+        let name = set_named(app, set)?;
+        let members = model::members(&app.ui.actions, &name);
+        let targets = match action {
+            None => members,
+            Some(at) => vec![*members.get(at).ok_or("no such action")?],
+        };
+        if let Some(step) = step
+            && targets.first().is_none_or(|&flat| step >= app.ui.actions.step_count(flat))
+        {
+            return Err("no such action step".into());
+        }
+        Ok(Self { set, name, action, step, targets })
+    }
+}
+
 /// `{set, action?, step?, included, others?}` includes or excludes all steps of a set, all steps
 /// of one action, or one step. With `step` and `others: true`, leaves that step as it was and
 /// applies `included` to the other steps of its action. Invalid indexes change nothing. So does an
@@ -259,27 +297,14 @@ pub(super) fn follow_step_dialogs(app: &VectorcraftApp, set: usize, action: usiz
 /// Actions… reads, counting the steps that the recording in progress adds to the set; it is an
 /// error. A change that leaves the file as large or makes it smaller is never refused.
 pub fn include_steps(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
-    let set = index(p, "set").ok_or("no such action set")?;
     let included = p.get("included").and_then(Value::as_bool).ok_or("included must be true or false")?;
     let others = match p.get("others") {
         None => false,
         Some(Value::Bool(value)) => *value,
         _ => return Err("others must be true or false".into()),
     };
-    let action = if p.get("action").is_some() { Some(index(p, "action").ok_or("no such action")?) } else { None };
-    let step = if p.get("step").is_some() { Some(index(p, "step").ok_or("no such action step")?) } else { None };
-    if (step.is_some() && action.is_none()) || (others && step.is_none()) {
-        return Err("no such action step".into());
-    }
-    let name = set_named(app, set)?;
-    let members = model::members(&app.ui.actions, &name);
-    let targets: Vec<usize> = match action {
-        None => members.clone(),
-        Some(at) => vec![*members.get(at).ok_or("no such action")?],
-    };
-    if let (Some(&flat), Some(si)) = (targets.first().filter(|_| action.is_some()), step)
-        && si >= app.ui.actions.step_count(flat)
-    {
+    let StepTargets { set, name, action, step, targets } = StepTargets::of(app, p)?;
+    if others && step.is_none() {
         return Err("no such action step".into());
     }
     // The exclusions each action gets, worked out before any of them changes.

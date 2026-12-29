@@ -1,4 +1,5 @@
 //! The track cube's rotations and grips.
+
 use super::*;
 use egui::pos2;
 use vectorcraft_effects::ROTATION_PRESETS;
@@ -84,6 +85,7 @@ fn an_x_edge_turns_x_only_and_other_edges_keep_their_axis() {
         let (m0, m1) = (rotation(start), rotation(after));
         let column = |m: M3| [m[0][axis], m[1][axis], m[2][axis]];
         let (a, b) = (column(m0), column(m1));
+        // test-lint: allow all-unguarded a column is always three numbers
         assert!(a.iter().zip(b).all(|(a, b)| (a - b).abs() < 1e-3), "axis {axis} stays put: {a:?} {b:?}");
         assert!(!same_rotation(m0, m1), "axis {axis}: the cube turned");
     }

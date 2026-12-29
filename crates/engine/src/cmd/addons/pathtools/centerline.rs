@@ -248,7 +248,7 @@ const GREEDY_PROFILE_ROUNDS: usize = 64;
 
 /// Few enough of the measured `sides` to edit, whose smooth profile is within [`profile_slack`] of
 /// them all. Points are added where the profile strays farthest, one between each pair of points a round.
-fn sparse_profile(sides: &[(f64, f64, f64)], slack: f64) -> Result<WidthProfile> {
+pub(in crate::cmd) fn sparse_profile(sides: &[(f64, f64, f64)], slack: f64) -> Result<WidthProfile> {
     sparse_profile_with_rounds(sides, slack).map(|(profile, _)| profile)
 }
 

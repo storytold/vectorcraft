@@ -134,19 +134,21 @@ fn here(font: &Font) -> bool {
     FontDb::global().resolve(&font.family, &font.style).is_some_and(|(_, m)| m == FontMatch::Exact)
 }
 
-/// Looks for fonts like the selection, for the list the panel's search just filled: only when no font matches every
-/// shape, and where fonts can be downloaded.
-pub(super) fn look(app: &mut VectorcraftApp) {
+/// Looks for fonts like the selection, for the list the panel was just filled with: only when no font matches every
+/// shape, and where fonts can be downloaded. With `area`, for the shapes of the selection in that marquee, in
+/// document points, and with `members`, for those of a group the scan found, by the numbers it gave them.
+pub(super) fn look(app: &mut VectorcraftApp, area: Option<craft_geom::Rect>, members: &[usize]) {
     reset(app);
     let view = &app.ui.retype;
-    if view.fonts.first().is_some_and(|f| f.matched >= view.shapes) {
+    // A marquee can hold no shape.
+    if view.shapes == 0 || view.fonts.first().is_some_and(|f| f.matched >= view.shapes) {
         return;
     }
     app.similar_fonts.has_store = app.font_downloads.access().is_some();
     if !app.similar_fonts.has_store {
         return;
     }
-    let Ok(search) = SimilarSearch::prepare(&app.session) else { return };
+    let Ok(search) = SimilarSearch::prepare_in(&app.session, area, members) else { return };
     let token = CancelToken::new();
     let (tx, done) = channel();
     let run = {

@@ -862,6 +862,9 @@ mod tests {
     /// past the last one, though the mix beside them can't reach it.
     #[test]
     fn linear_face_keeps_end_colors_outside_the_working_space() {
+        if !crate::testing::in_own_process("paint_preview::tests::linear_face_keeps_end_colors_outside_the_working_space") {
+            return;
+        }
         use vectorcraft_color::cms::{Cms, ColorSettings, register_icc, unregister_icc, with_active};
         let (first, last) = (0.3, 0.6);
         let (red, green) = (Color::lab(54.3, 80.8, 69.9), Color::lab(87.8, -79.3, 81.0));

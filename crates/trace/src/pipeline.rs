@@ -18,6 +18,10 @@ pub struct TracedPath {
     /// Create Strokes: the path is stroked this wide (px), not filled (centre lines, or the
     /// outlines of wider areas without Fills).
     pub stroke: Option<f64>,
+    /// Variable Width: how the stroke's width changes along `path`, which is one subpath, as
+    /// (position 0..1 along it, factor of `stroke`), in order from 0 to 1. On a closed path both
+    /// have the same factor. Empty for a stroke of one width.
+    pub widths: Vec<(f64, f64)>,
     /// Shapes: the shape the path is, exactly (`path` is that shape's outline).
     pub shape: Option<TracedShape>,
     /// Gradients: the linear gradient the path is filled with (`color` is its middle colour).
@@ -511,7 +515,7 @@ fn prepare<'a>(src: Source<'a>, params: &TraceParams, max_anchors: usize, steps:
     let labs = quantize::palette_labs(&q.palette);
     let source =
         quantize::Source { labs: &labs, rgba: &img.rgba, blended: &blended, gray: matches!(params.mode, Mode::Grayscale | Mode::BlackAndWhite) };
-    quantize::denoise_nearest(&mut q.labels, w, h, params.noise as usize, &keep, Some(&source));
+    quantize::denoise_scaled(&mut q.labels, w, h, params.noise as usize, &keep, Some(&source), params.pixel_area());
     drop(blended);
     go_on()?;
     // Ignore Color, background only: the labels traced, with the ignored color's areas that reach

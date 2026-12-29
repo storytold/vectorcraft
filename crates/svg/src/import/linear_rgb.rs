@@ -178,7 +178,7 @@ mod tests {
     fn opacity_mixes_evenly_and_the_stop_count_is_capped() {
         let a = GradientStop { opacity: 0.0, ..GradientStop::new(0.0, Color::BLACK) };
         let baked = bake(vec![a, GradientStop::new(1.0, Color::WHITE)]);
-        assert!(baked.iter().all(|s| (s.opacity - s.offset).abs() < 1e-5));
+        assert!(baked.len() > 1 && baked.iter().all(|s| (s.opacity - s.offset).abs() < 1e-5));
         let many: Vec<GradientStop> =
             (0..3000).map(|i| GradientStop::new(i as f32 / 2999.0, if i % 2 == 0 { Color::BLACK } else { Color::WHITE })).collect();
         let baked = bake(many);

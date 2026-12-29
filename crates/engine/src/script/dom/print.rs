@@ -302,7 +302,7 @@ const SEPARATION: Class = Class {
     fields: &[
         f(
             "colorSeparationMode",
-            choice("PrintColorSeparationMode", PRINT_COLOR_SEPARATION_MODE, &["COMPOSITE", "HOSTBASEDSEPARATION"]),
+            choice("PrintColorSeparationMode", PRINT_COLOR_SEPARATION_MODE, PRINT_COLOR_SEPARATION_MODE),
             Start::Member("COMPOSITE"),
         ),
         f("convertSpotColors", Kind::Bool, Start::Bool(false)),
@@ -746,7 +746,12 @@ fn map_separation(h: &Host, slot: usize, job: &mut Job) {
     for (k, v) in assigned(h, slot) {
         match k {
             "colorSeparationMode" => {
-                g.insert("mode".into(), json!(if member_of(&v) == "HOSTBASEDSEPARATION" { "separations" } else { "composite" }));
+                let mode = match member_of(&v) {
+                    "HOSTBASEDSEPARATION" => "separations",
+                    "INRIPSEPARATION" => "inRipSeparations",
+                    _ => "composite",
+                };
+                g.insert("mode".into(), json!(mode));
             }
             "convertSpotColors" => {
                 g.insert("spotsToProcess".into(), json!(flag(&v)));
@@ -978,7 +983,7 @@ fn print_params(job: &mut Job) -> Map<String, Value> {
 /// Everything is checked before the job is composed, and its size after.
 fn prepare(h: &Host, doc: Doc, mut job: Job) -> Answer {
     let state = &h.dom.printing;
-    let (printer, for_printer, spooler_copies) = {
+    let (printer, for_printer, spooler_copies, draws_in_srgb) = {
         let printers = state.printers.borrow();
         let Some(printers) = printers.as_ref() else { return Err(HostError::Error(NO_PRINTER.into())) };
         let printer = match job.printer.take().filter(|n| !n.is_empty()) {
@@ -986,7 +991,7 @@ fn prepare(h: &Host, doc: Doc, mut job: Job) -> Answer {
             Some(name) => return Err(HostError::Error(format!("PrintOptions.printerName names no installed printer: {name}"))),
             None => printers.default_name().map(str::to_string).ok_or_else(|| HostError::Error(NO_DEFAULT_PRINTER.into()))?,
         };
-        (printer, printers.for_printer, printers.spooler_copies)
+        (printer, printers.for_printer, printers.spooler_copies, printers.draws_in_srgb)
     };
     if state.waiting.get() {
         return Err(HostError::Error(PRINT_WAITING.into()));
@@ -1008,6 +1013,9 @@ fn prepare(h: &Host, doc: Doc, mut job: Job) -> Answer {
     }
     if spooler_copies {
         p.insert("spoolerCopies".into(), json!(true));
+    }
+    if draws_in_srgb {
+        p.insert("documentColors".into(), json!("srgb"));
     }
     // `file.print` counts the pages of the art as it prints and composes the job only when they fit.
     p.insert("maxPages".into(), json!(MAX_SHEETS.saturating_sub(sheets)));
@@ -1154,7 +1162,7 @@ const PRINT: &str = "file.print";
 
 /// Runs `run`, which runs `id`, a command scripts may not run through `vc.run`, for a member that
 /// checked its params: only `id` passes the fence, and only while `run` runs.
-fn unfenced<T>(h: &Host, id: &'static str, run: impl FnOnce() -> std::result::Result<T, HostError>) -> std::result::Result<T, HostError> {
+pub(super) fn unfenced<T>(h: &Host, id: &'static str, run: impl FnOnce() -> std::result::Result<T, HostError>) -> std::result::Result<T, HostError> {
     h.session.borrow_mut().script_unfenced = Some(id);
     #[cfg(test)]
     if crate::script::PANIC_WHILE_UNFENCED.with(std::cell::Cell::get) {

@@ -5,9 +5,11 @@ use super::{
     root_ids, source_nodes, source_shapes, switch_or,
 };
 
-/// `options` as stored on a Live Paint group: none for the defaults.
-fn stored_gap_options(options: GapOptions) -> Option<Box<GapOptions>> {
-    (options != GapOptions::default()).then(|| Box::new(options))
+/// `options` as stored on a Live Paint group named `name`: none for the defaults, unless the name
+/// doesn't mark the group as one ([`is_live_paint`]).
+fn stored_gap_options(options: GapOptions, name: Option<&str>) -> Option<Box<GapOptions>> {
+    let marked = name.is_some_and(|n| n.starts_with(b::LIVE_PAINT_PREFIX));
+    (!marked || options != GapOptions::default()).then(|| Box::new(options))
 }
 
 /// The Gap Options of Live Paint groups merged into one, given bottom-most first: the bottom-most
@@ -49,6 +51,7 @@ fn make_live(d: &mut Document, sel: &mut Selection, roots: &[NodeId]) -> Result<
     let mut g = Node::group(gid, children);
     g.name = Some(LIVE_PAINT_NAME.into());
     d.keep_template_sources(roots, |d| replace_roots(d, roots, vec![g]))?;
+    crate::cmd::intertwine::check_placed(d, &[gid], "livePaint.make")?;
     sel.set([gid]);
     Ok((gid, nf, ne))
 }
@@ -71,6 +74,14 @@ fn set_parts(g: &mut Node, mut parts: Vec<Arc<Node>>, gone: &[NodeId]) {
     parts.extend(others_in(g).filter(|c| !gone.contains(&c.id)).cloned());
     if let Some(ch) = g.children_mut() {
         *ch = parts;
+    }
+}
+
+/// Before `n` is renamed: a Live Paint group that is known by its name alone stores its Gap Options,
+/// the defaults, so it stays one under any name.
+pub(crate) fn keep_live_paint(n: &mut Node) {
+    if n.extras().live_paint_gaps.is_none() && is_live_paint(n) {
+        n.extras_mut().live_paint_gaps = Some(Box::default());
     }
 }
 
@@ -229,7 +240,7 @@ fn merge_live(d: &mut Document, sel: &mut Selection, roots: &[NodeId], keep_empt
     if let Some(ch) = g.children_mut() {
         ch.extend(others);
     }
-    g.extras_mut().live_paint_gaps = stored_gap_options(options);
+    g.extras_mut().live_paint_gaps = stored_gap_options(options, g.name.as_deref());
     for (pt, carried) in keep_faces {
         if let Some(fid) = face_at(&g, pt).map(|f| f.id)
             && let Some(ch) = g.children_mut()
@@ -574,7 +585,10 @@ pub(super) fn lp_expand(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit("Expand Live Paint", |d, sel| {
         for g in &targets {
             let n = d.node_mut(*g).ok_or(EngineError::NoNode(*g))?;
-            n.name = None;
+            // The default name goes; one the group was given stays.
+            if n.name.as_deref().is_some_and(|name| name.starts_with(b::LIVE_PAINT_PREFIX)) {
+                n.name = None;
+            }
             {
                 let mut e = n.extras_mut();
                 e.trace = None;
@@ -712,7 +726,7 @@ pub(super) fn lp_gap_options(s: &mut Session, p: &Value) -> Result<Value> {
                 set_parts(&mut n, children, &[]);
                 repaint_from(&mut n, &old);
             }
-            n.extras_mut().live_paint_gaps = stored_gap_options(options);
+            n.extras_mut().live_paint_gaps = stored_gap_options(options, n.name.as_deref());
             faces += b::faces(&n).len();
             // The reply lists the gaps Info lists, with gapsLimited past the work limit. The lines
             // Close Gaps With Paths adds are searched too, so past the limit it stops with the status

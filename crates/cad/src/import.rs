@@ -7,8 +7,9 @@
 //! becomes a layer (hidden, frozen, locked and non-plotting layers keep that), or all art goes on
 //! one. Lines, polylines with arc segments, circles, arcs, ellipses, splines (NURBS), solid and
 //! gradient hatches, pattern hatches' lines, solids and regions become paths; text and multiline
-//! text point type; named blocks symbols
-//! (anonymous ones, such as dimensions, groups of their art); raster images linked images of the
+//! text point type; points the marks the drawing shows them with; leaders and multileaders their
+//! lines, arrowheads and text or block; multilines their lines, caps, joints and fill; named blocks
+//! symbols (anonymous ones, such as dimensions, groups of their art); raster images linked images of the
 //! files they name, clipped by their clip boundaries. Colours (indexed and true colour),
 //! lineweights, linetypes and transparency come through layers and blocks as CAD apps resolve
 //! them. External references draw the drawings they name ([`import_with`]). What can't come in is
@@ -16,7 +17,9 @@
 //!
 //! - `reader`: what the import uses of the drawing `craft_dxf::model` reads: header, tables,
 //!   blocks and layouts.
-//! - `entity`: entities to items (geometry and properties).
+//! - `refs`: what entities look up in their drawing: styles and blocks by handle, how points show.
+//! - `entity`: entities to items (geometry and properties); `mark` the points, `leader` the leaders
+//!   and multileaders, `mline` the multilines.
 //! - `curve`: bulges, arcs, ellipses and NURBS as Bézier paths.
 //! - `hatch`: pattern hatches' lines and gradient hatches' fills.
 //! - `text`: text values to plain text.
@@ -29,7 +32,11 @@ mod build;
 mod curve;
 mod entity;
 mod hatch;
+mod leader;
+mod mark;
+mod mline;
 mod reader;
+mod refs;
 mod text;
 mod xref;
 
@@ -251,6 +258,15 @@ pub fn import(bytes: &[u8], o: &ImportOptions) -> Result<Imported, String> {
 /// Import a DXF or DWG drawing with `o`, reading the drawings its external references name
 /// through `x`.
 pub fn import_with(bytes: &[u8], o: &ImportOptions, x: &Xrefs<'_>) -> Result<Imported, String> {
+    import_impl(bytes, o, x, false).map(|(imported, _)| imported)
+}
+
+/// Import a drawing, fitting it if the requested scale fails and returning the reason.
+pub fn import_or_fitted(bytes: &[u8], o: &ImportOptions, x: &Xrefs<'_>) -> Result<(Imported, Option<String>), String> {
+    import_impl(bytes, o, x, true)
+}
+
+fn import_impl(bytes: &[u8], o: &ImportOptions, x: &Xrefs<'_>, fit_on_refusal: bool) -> Result<(Imported, Option<String>), String> {
     let (w, h) = o.fit_to;
     if !(w > 0.0 && h > 0.0 && w.max(h) <= build::MAX_EXTENT) {
         return Err(format!("the artboard to fit must be a positive size up to {} pt", build::MAX_EXTENT));
@@ -287,15 +303,24 @@ pub fn import_with(bytes: &[u8], o: &ImportOptions, x: &Xrefs<'_>) -> Result<Imp
         (None, None) => natural,
         (u, s) => u.unwrap_or(unit).points() / s.unwrap_or(1.0),
     };
-    let (mut document, mut warnings) = build::Build::new(&d, o).run(layout, natural, ratio)?;
-    document.units = if o.fit { unit } else { o.unit.unwrap_or(unit) };
+    let ((mut document, mut warnings), refused) = match build::Build::new(&d, o).run(layout, natural, ratio) {
+        Ok(built) => (built, None),
+        Err(why) if fit_on_refusal && !o.fit => {
+            let fitted = ImportOptions { fit: true, ..o.clone() };
+            (build::Build::new(&d, &fitted).run(layout, natural, ratio)?, Some(why))
+        }
+        Err(why) => return Err(why),
+    };
+    document.units = if o.fit || refused.is_some() { unit } else { o.unit.unwrap_or(unit) };
     warnings.extend(notes);
     document.limit_depth_noting(&mut warnings);
-    Ok(Imported { document, warnings, missing_xrefs: missing, read_xrefs })
+    Ok((Imported { document, warnings, missing_xrefs: missing, read_xrefs }, refused))
 }
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_annotation;
 #[cfg(test)]
 mod tests_dwg;
 #[cfg(test)]

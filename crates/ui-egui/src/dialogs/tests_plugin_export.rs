@@ -1,4 +1,4 @@
-//! Exporter plug-ins in File › Export › Export As: listed after the built-in formats, written
+//! Exporter plug-ins in File › Export › Export As: listed by name among the built-in formats, written
 //! whole (Use Artboards is not theirs to apply), and their parameters asked for once the file is
 //! picked. Each test installs exporters of its own and removes them: plug-ins are process-wide, and
 //! a format left installed would show in other tests' Export As.
@@ -20,17 +20,18 @@ fn install(app: &mut VectorcraftApp, src: &str) {
     app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&wasm)})).unwrap();
 }
 
-/// Export As lists an exporter after the built-in formats and writes its file of the whole
+/// Export As lists an exporter by name among the built-in formats and writes its file of the whole
 /// document (Use Artboards greyed out), with the exporter's warnings in the status bar.
 #[test]
 fn export_as_lists_exporters_and_writes_their_file_whole() {
     let (mut app, written) = app(2);
     install(&mut app, &tpl::returning(&tpl::exporter("test.ui.whole", r#"["tuw"]"#, "{}"), r#"{"dataBase64":"SGk=","warnings":["a note"]}"#));
-    // After the built-in formats, with the other exporters installed.
-    let listed: Vec<&str> = export_as::formats().iter().map(|f| f.id).collect();
-    let first = listed.iter().position(|id| id.starts_with("plugin.")).expect("an exporter listed");
-    let added = listed.get(first..).unwrap_or_default();
-    assert!(added.iter().all(|id| id.starts_with("plugin.")) && added.contains(&"plugin.test.ui.whole"), "{listed:?}");
+    // By name, ignoring letter case: "Test test.ui.whole" comes between Targa and TIFF.
+    let formats = export_as::formats();
+    let listed: Vec<&str> = formats.iter().map(|f| f.id).collect();
+    let at = |id: &str| listed.iter().position(|l| *l == id).unwrap_or_else(|| panic!("{id} is not listed: {listed:?}"));
+    assert!(at("tga") < at("plugin.test.ui.whole") && at("plugin.test.ui.whole") < at("tiff"), "{listed:?}");
+    assert!(formats.iter().map(|f| f.label.to_lowercase()).is_sorted(), "{listed:?}");
     // It isn't a filter: Object › Plug-ins' command says where it is.
     let e = app.run("plugin.dialog", json!({"id": "test.ui.whole"})).unwrap_err();
     assert!(e.contains("is an exporter (File › Export › Export As…)"), "{e}");
@@ -67,9 +68,35 @@ fn an_exporter_with_parameters_asks_for_them_once_the_file_is_picked() {
     try_confirm(&mut app).unwrap();
     assert!(kind(&app).is_none());
     assert_eq!(names(&written), ["/out/Untitled-1.tup"]);
-    let sent: Value = serde_json::from_slice(&written.borrow()[0].1).unwrap();
+    let mut sent: Value = serde_json::from_slice(&written.borrow()[0].1).unwrap();
+    for key in ["fuel", "timeMs"] {
+        assert!(sent["_context"].as_object_mut().unwrap().remove(key).is_some_and(|f| f.as_u64().is_some()), "{key}: {sent}");
+    }
     assert_eq!(sent, json!({"density": 7.0, "_context": {"mode": "export", "extension": "tup", "name": "Untitled-1"}}));
     app.run("plugin.remove", json!({"id": "test.ui.params"})).unwrap();
+}
+
+/// Export As run at once, with Background Export off, gives a heavy exporter its heavy budget: it
+/// writes its file where a plain exporter of the same work is stopped and writes nothing.
+#[test]
+fn a_heavy_exporter_run_at_once_gets_its_heavy_budget() {
+    let (mut app, written) = app(1);
+    app.session.prefs.background_export = false;
+    let limits = vectorcraft_plugins::Limits { fuel_per_byte: 0, export_fuel: 500_000, heavy_export_fuel: 100_000_000, ..Default::default() };
+    let plain = tpl::exporter("test.ui.plain", r#"["tup"]"#, "{}");
+    let heavy = tpl::exporter("test.ui.heavy", r#"["tuh"]"#, "{}").replace(r#""kind":"exporter""#, r#""kind":"exporter","budget":"heavy""#);
+    for manifest in [&plain, &heavy] {
+        let wasm = wat::parse_str(tpl::spinning(manifest, 1_000_000, r#"{"dataBase64":"SGk="}"#)).unwrap();
+        vectorcraft_plugins::registry::install(vectorcraft_plugins::Plugin::load(&wasm, limits.clone()).unwrap()).unwrap();
+    }
+    let e = crate::io::export(&mut app, Some("plugin.test.ui.plain"), Some("/out/plain.tup".into()), &Value::Null).unwrap_err();
+    assert!(e.contains("instruction budget"), "{e}");
+    assert!(written.borrow().is_empty(), "nothing written");
+    crate::io::export(&mut app, Some("plugin.test.ui.heavy"), Some("/out/heavy.tuh".into()), &Value::Null).unwrap();
+    assert_eq!(names(&written), ["/out/heavy.tuh"]);
+    for id in ["test.ui.plain", "test.ui.heavy"] {
+        app.run("plugin.remove", json!({"id": id})).unwrap();
+    }
 }
 
 /// [`app`] with a second drawing that has no ellipse, the first active and saved in `dir`, so it
@@ -183,7 +210,10 @@ fn an_exporter_is_told_its_file_whatever_the_options_are() {
     crate::io::export(&mut app, Some("plugin.test.ui.nulloptions"), None, &Value::Null).unwrap();
     answer_saves(&mut app);
     assert_eq!(names(&written), ["/out/plotter-job.tnb"]);
-    let sent: Value = serde_json::from_slice(&written.borrow()[0].1).unwrap();
+    let mut sent: Value = serde_json::from_slice(&written.borrow()[0].1).unwrap();
+    for key in ["fuel", "timeMs"] {
+        assert!(sent["_context"].as_object_mut().unwrap().remove(key).is_some_and(|f| f.as_u64().is_some()), "{key}: {sent}");
+    }
     assert_eq!(sent, json!({"_context": {"mode": "export", "extension": "tnb", "name": "plotter-job"}}));
     app.run("plugin.remove", json!({"id": "test.ui.nulloptions"})).unwrap();
 }

@@ -1,6 +1,7 @@
 //! Typography tests: rich-text editing, caret navigation, selection, area flow, composer,
 //! hyphenation, OpenType features, area type options.
 
+use super::{LOREM, point};
 use crate::*;
 use craft_geom::PathData;
 use kurbo::{Affine, Circle, Shape};
@@ -759,6 +760,7 @@ fn text_flow_fills_the_cells_by_columns_or_by_rows() {
         assert_eq!((frame.x0, frame.y0), second, "{flow:?}");
         let line = l.lines.iter().find(|li| li.region == 1).expect("text reaches the second cell");
         assert!(line.x0 >= second.0 - 1e-6 && line.baseline >= second.1, "{flow:?}: {line:?}");
+        // test-lint: allow all-unguarded the line of the second cell found above is one of them
         assert!(l.lines.iter().all(|li| l.lines.iter().all(|m| m.region >= li.region || m.start <= li.start)), "{flow:?}: text runs in cell order");
     }
     // The object's own option lays out the same way.
@@ -1155,6 +1157,7 @@ fn every_line_composer_balances_ragged_lines() {
         assert_eq!(line_texts(&t, &layout(db(), &t)), every, "{justify:?} {direction:?} with burasagari");
         if (justify, direction) == (Justify::Auto, Some(ParaDirection::RightToLeft)) {
             let l = layout(db(), &t);
+            assert_eq!(l.lines.len(), 2);
             assert!(l.lines.iter().all(|li| li.rtl && (li.x1 - w).abs() < 1e-6), "right to left Auto is flush right: {:?}", l.lines);
         }
         // The options override wins over the object's setting.
@@ -1272,14 +1275,14 @@ fn each_run_hyphenates_in_its_own_language() {
     let saved_without_one = hyphens(None);
     assert!(saved_without_one > 0, "some words hyphenated");
     assert_eq!(hyphens(Some("en-GB")), saved_without_one);
-    assert_eq!(hyphens(Some("fr")), 0, "French has no break points yet");
+    assert_eq!(hyphens(Some("sv")), 0, "Swedish has no break points");
     assert_eq!(hyphens(Some("ru")), 0, "English words in a Russian run are not hyphenated as English");
     assert_eq!(hyphens(Some("x-from-a-file")), 0, "a tag that isn't known has no hyphenation");
 
-    // both in one paragraph: the English run breaks and the French one doesn't
+    // both in one paragraph: the English run breaks and the Swedish one doesn't
     let mut t = area(&format!("{text} {text}"), style(14.0), frame, Justify::Left);
     t.para.hyphenate = true;
-    edit::style_range(&mut t.runs, text.len(), 2 * text.len() + 1, |s| s.language = Some("fr".into()));
+    edit::style_range(&mut t.runs, text.len(), 2 * text.len() + 1, |s| s.language = Some("sv".into()));
     let l = layout(db(), &t);
     let at: Vec<usize> = l.glyphs.iter().filter(|g| g.len == 0).map(|g| g.byte).collect();
     assert!(!at.is_empty() && at.iter().all(|b| *b < text.len()), "hyphens only in the English run: {at:?}");
@@ -1289,16 +1292,40 @@ fn each_run_hyphenates_in_its_own_language() {
 /// points with either composer, and not at all with Hyphenate off.
 #[test]
 fn a_russian_run_hyphenates_at_russian_break_points() {
-    let text = "Государственное законодательство регулирует достопримечательности.";
+    breaks_at_the_languages_points("ru-RU", "Государственное законодательство регулирует достопримечательности.");
+}
+
+/// So does a paragraph in each language with bundled patterns, whose long word is wider than the
+/// frame.
+#[test]
+fn bundled_language_runs_hyphenate_with_both_composers() {
+    for (language, text) in [
+        ("fr", "Les mots anticonstitutionnellement longs."),
+        ("es", "Una electroencefalografista internacional."),
+        ("nl", "De arbeidsongeschiktheidsverzekering betaalt."),
+        ("da", "En speciallægepraksisplanlægning begynder."),
+        ("fi", "Se kansainvälistymissuunnitelma alkaa."),
+        ("et", "Uus raamatukoguhoidjatele mõeldud."),
+        ("lt", "Tai nebeprisikiškiakopūsteliaujantiesiems skirta."),
+        ("sk", "Pri najneobhospodarovávateľnejšieho poli."),
+        ("sl", "Iz najneprilagodljivejšega kraja."),
+        ("el", "Το ηλεκτροεγκεφαλογράφημα τελείωσε."),
+        ("uk", "Ця електроенцефалографія почалася."),
+    ] {
+        breaks_at_the_languages_points(language, text);
+    }
+}
+
+fn breaks_at_the_languages_points(language: &str, text: &str) {
     let frame = Rect::new(0.0, 0.0, 120.0, 600.0);
-    let st = CharStyle { language: Some("ru-RU".into()), ..style(14.0) };
+    let st = CharStyle { language: Some(language.into()), ..style(14.0) };
     for composer in [Composer::EveryLine, Composer::SingleLine] {
         let mut t = area(text, st.clone(), frame, Justify::JustifyLeft);
         t.para.composer = composer;
         t.para.hyphenate = true;
         let l = layout(db(), &t);
         let at: Vec<usize> = l.glyphs.iter().filter(|g| g.len == 0).map(|g| g.byte).collect();
-        assert!(!at.is_empty(), "{composer:?}: some words hyphenated");
+        assert!(!at.is_empty(), "{language} {composer:?}: some words hyphenated");
         for b in at {
             // The word the hyphen splits, and where in it the line ends.
             let start = text[..b].rfind(' ').map_or(0, |i| i + 1);
@@ -1306,12 +1333,12 @@ fn a_russian_run_hyphenates_at_russian_break_points() {
             let word = &text[start..end];
             let point = text[start..b].chars().count();
             assert!(
-                hyphen::hyphen_points_for_language(word, &t.para.hyphenation, Some("ru")).contains(&point),
-                "{composer:?}: {word} broken after {point} letters"
+                hyphen::hyphen_points_for_language(word, &t.para.hyphenation, Some(language)).contains(&point),
+                "{language} {composer:?}: {word} broken after {point} letters"
             );
         }
         t.para.hyphenate = false;
-        assert_eq!(layout(db(), &t).glyphs.iter().filter(|g| g.len == 0).count(), 0, "{composer:?}: Hyphenate off");
+        assert_eq!(layout(db(), &t).glyphs.iter().filter(|g| g.len == 0).count(), 0, "{language} {composer:?}: Hyphenate off");
     }
 }
 
@@ -2259,6 +2286,7 @@ fn caret_moves_over_whole_clusters() {
     let s = "กน\u{0E49}\u{0E33}e\u{0301}x";
     let stops: Vec<usize> = std::iter::successors(Some(0), |&i| (i < s.len()).then(|| edit::next_cluster(s, i))).collect();
     assert_eq!(stops, [0, 3, 12, 15, 16]);
+    assert_eq!(edit::cluster_starts(s).collect::<Vec<_>>(), [0, 3, 12, 15]);
     let back: Vec<usize> = std::iter::successors(Some(s.len()), |&i| (i > 0).then(|| edit::prev_cluster(s, i))).collect();
     assert_eq!(back, [16, 15, 12, 3, 0]);
     // Inside a cluster (a caret left there by a click), the arrows go to its edges.
@@ -2450,4 +2478,64 @@ fn fragment_scaling_keeps_default_tab_positions() {
         t.xf = Affine::scale(0.0);
         assert_eq!(t.fragment_to_document(f.clone()), f);
     }
+}
+
+/// #14504: Scale Text Attributes keeps the shape and the place of characters that a Horizontal Scale
+/// would draw another way than the object's stretch does: the stretch stays on the object. Other
+/// characters take it.
+#[test]
+fn scale_text_attributes_keeps_the_shape_of_turned_characters() {
+    let turned = |rotation: f64| CharStyle { rotation, ..style(40.0) };
+    let mut one = point("Rotate AV", style(40.0));
+    edit::style_range(&mut one.runs, 2, 3, |s| s.rotation = 25.0);
+    let optical = CharStyle { optical_kerning: true, ..style(40.0) };
+    let cases = [
+        ("a quarter turn", point("Rotate AV", turned(90.0)), true),
+        ("a slight turn", point("Rotate AV", turned(-30.0)), true),
+        ("one turned letter", one, true),
+        ("in a frame", area(LOREM, CharStyle { size: 14.0, ..turned(30.0) }, Rect::new(0.0, 0.0, 200.0, 300.0), Justify::Left), true),
+        ("optical kerning", point("Office AVATAR To", optical), true),
+        ("upside down", point("Rotate AV", turned(180.0)), false),
+        ("not turned", point("Rotate AV", style(40.0)), false),
+    ];
+    // Two points of each glyph on the page.
+    let on_page = |t: &TextObject| -> Vec<Point> {
+        layout(db(), t).glyphs.iter().flat_map(|g| [Point::ZERO, Point::new(400.0, 700.0)].map(|p| t.xf * (g.xf * p))).collect()
+    };
+    let mut moved = vec![];
+    for (name, t, keeps) in cases {
+        for xf in [
+            Affine::scale_non_uniform(4.0, 2.0),
+            Affine::rotate(0.4) * Affine::skew(0.3, 0.0) * Affine::scale_non_uniform(-0.9, 1.5),
+            Affine::rotate(0.4) * Affine::scale(1.5),
+        ] {
+            let mut t = TextObject { xf, ..t.clone() };
+            let (before, was) = (on_page(&t), t.style_scale().unwrap());
+            assert_eq!(t.try_scale_text_attributes(), Ok(true), "{name}");
+            let after = on_page(&t);
+            assert_eq!(after.len(), before.len(), "{name}");
+            let apart = before.iter().zip(&after).map(|(a, b)| a.distance(*b)).fold(0.0, f64::max);
+            if apart > 1e-6 {
+                moved.push(format!("{name}, stretched {:.2}: {apart:.3} pt", was.horizontal));
+            }
+            let left = t.style_scale().unwrap();
+            let stretch = if keeps { was.horizontal } else { 1.0 };
+            assert!((left.points - 1.0).abs() < 1e-9, "{name}: the even part goes into the size");
+            if (left.horizontal - stretch).abs() > 1e-9 {
+                moved.push(format!("{name}, stretched {:.2}: {:.2} is left on the object", was.horizontal, left.horizontal));
+            }
+        }
+    }
+    assert!(moved.is_empty(), "{}", moved.join("\n"));
+
+    // A run without characters draws nothing, so its rotation doesn't count.
+    let mut t = point("Rotate AV", style(40.0));
+    t.runs.push(TextRun::new("", turned(30.0)));
+    t.xf = Affine::scale_non_uniform(2.0, 1.0);
+    let before = on_page(&t);
+    assert_eq!(t.try_scale_text_attributes(), Ok(true));
+    assert_eq!(t.xf, Affine::IDENTITY, "nothing is left on the object");
+    let after = on_page(&t);
+    assert_eq!(after.len(), before.len());
+    assert!(before.iter().zip(&after).all(|(a, b)| a.distance(*b) < 1e-6), "{before:?} became {after:?}");
 }

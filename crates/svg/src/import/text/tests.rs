@@ -69,6 +69,43 @@ fn uses_of_a_text_on_a_path_read_the_path_once() {
     assert_eq!((texts, reads), (51, 1));
 }
 
+/// The languages of the runs [`prepare`] builds from `body`, text by text, and how many language
+/// tags it read.
+fn languages(body: &str) -> (Vec<Vec<Option<String>>>, u64) {
+    let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="400" height="400">{body}</svg>"#);
+    let xml = roxmltree::Document::parse(&svg).unwrap();
+    let before = LANGUAGE_READS.get();
+    let (_, slots) = prepare(&svg, &xml, None, 96.0, &mut vec![]);
+    let runs = slots.texts.iter().map(|t| t.obj.runs.iter().map(|r| r.style.language.clone()).collect()).collect();
+    (runs, LANGUAGE_READS.get() - before)
+}
+
+/// A language tag is read once for all the text that inherits it, also one that names no language.
+#[test]
+fn an_inherited_language_is_read_once() {
+    let german = Some("de-CH".to_string());
+    let blank = " ".repeat(100);
+    for (tag, language) in [(" de-CH ", german.clone()), (blank.as_str(), None)] {
+        // The spans of a text.
+        let spans = "<tspan>a</tspan>".repeat(20);
+        assert_eq!(languages(&format!(r#"<g xml:lang="{tag}"><text>{spans}</text></g>"#)), (vec![vec![language.clone()]], 1), "{tag:?}");
+        // The text nodes of flowed text, split by elements that hold no text.
+        let nodes = "a<flowSpan/>".repeat(20);
+        let region = r#"<flowRegion><rect width="100" height="50"/></flowRegion>"#;
+        let flow = format!(r#"<flowRoot xml:lang="{tag}">{region}<flowPara>{nodes}</flowPara></flowRoot>"#);
+        assert_eq!(languages(&flow), (vec![vec![language.clone()]], 1), "{tag:?}");
+        // The `<use>` elements that show a text.
+        let uses: String = (101..=120).map(|i| format!(r##"<use href="#t" font-size="{i}"/>"##)).collect();
+        let (runs, reads) = languages(&format!(r#"<g xml:lang="{tag}"><defs><text id="t">a</text></defs>{uses}</g>"#));
+        assert_eq!((runs, reads), (vec![vec![language]; 21], 1), "{tag:?}");
+    }
+    // Each element that sets a language is read by itself, and a `<use>` passes on its own.
+    let (runs, reads) = languages(
+        r##"<g xml:lang="de-CH"><defs><text id="t">a</text></defs><use href="#t" font-size="20" xml:lang="fr"/><use href="#t" font-size="30"/></g>"##,
+    );
+    assert_eq!((runs, reads), (vec![vec![german.clone()], vec![Some("fr".to_string())], vec![german]], 2));
+}
+
 /// How many times [`prepare`] walked the document's elements to find the element a
 /// `<textPath>` names.
 fn id_walks(body: &str) -> u64 {

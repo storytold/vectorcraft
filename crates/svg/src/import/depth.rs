@@ -6,7 +6,8 @@
 //! What counts is the tree usvg walks, not the XML alone: a `<use>` holds a copy of what it
 //! refers to, and a clip path, mask, pattern, marker or filter is converted where it is used
 //! (`clip-path: url(#a)` on an element of a clip path makes a chain as deep as there are clip
-//! paths). So each element's depth is the deepest of what it holds and what it refers to.
+//! paths). So each element's depth is the deepest of what it holds and what it refers to
+//! ([`nesting`]).
 //!
 //! An SVG image (`<image>` of SVG data or an SVG file) is read while the SVG showing it is, on
 //! the same stack: the depths of the SVGs around it are added to its own, and an image past the
@@ -14,11 +15,13 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::collections::hash_map::Entry;
+use std::ops::Range;
 
 use craft_svg::tree::usvg::roxmltree;
 
-use super::css::{Styles, XNode, parse_decls};
+use super::budget::{XLINK_NS, is_part, svg_name};
+use super::css::XNode;
+use super::{SVG_NS, nesting, scan};
 
 /// The deepest an SVG's elements may nest, references followed. Far beyond what drawing apps
 /// write, and deeper than a document's objects may nest ([`vectorcraft_doc::MAX_DEPTH`]: wrappers
@@ -42,36 +45,72 @@ const LEVEL_STACK: usize = 15 << 10;
 /// measure. 1,048,576 / (2 × 15,360) = 34.
 const WEB_DEPTH: usize = WEB_STACK / (2 * LEVEL_STACK);
 
-/// Properties whose value an element's descendants use too: the paint server they name is
-/// converted at each descendant, under everything between.
-const INHERITED: [&str; 6] = ["fill", "stroke", "marker", "marker-start", "marker-mid", "marker-end"];
-
-/// The ids of the `url(#id)` references in a property value.
-fn urls(value: &str) -> impl Iterator<Item = &str> {
-    value.split("url(").skip(1).filter_map(|rest| {
-        let id = rest.trim_start().trim_start_matches(['"', '\'']).strip_prefix('#')?;
-        id.split([')', '"', '\'']).next().map(str::trim).filter(|id| !id.is_empty())
+/// The ids of the `url(#id)` references in a property value, as usvg reads them: one in quotes goes
+/// up to the closing quote, a `)` in it included, and any other up to a space or `)`. A `filter`
+/// may have spaces before its `(`. Only spaces may come before the `)` that closes it: usvg reads
+/// nothing from there on otherwise.
+pub(super) fn urls(value: &str) -> impl Iterator<Item = &str> {
+    let mut left = value;
+    std::iter::from_fn(move || {
+        loop {
+            left = left.split_once("url")?.1.trim_start();
+            let Some(inside) = left.strip_prefix('(') else { continue };
+            left = inside.trim_start();
+            let quote = left.chars().next().filter(|c| matches!(c, '"' | '\''));
+            if let Some(quoted) = quote.and_then(|q| left.strip_prefix(q)) {
+                left = quoted.trim_start();
+            }
+            let Some(named) = left.strip_prefix('#') else { continue };
+            let (id, rest) = match quote {
+                Some(q) => named.split_once(q).map(|(id, rest)| (id.trim_end(), rest)),
+                None => named.find([' ', ')']).map(|at| named.split_at(at)),
+            }?;
+            left = rest.trim_start().strip_prefix(')')?;
+            if !id.is_empty() {
+                return Some(id);
+            }
+        }
     })
 }
 
-/// The elements `n` refers to, each with whether `n`'s descendants use it too.
-fn references<'a, 'i>(n: XNode<'a, 'i>, ids: &HashMap<&str, XNode<'a, 'i>>, css: &Styles, out: &mut Vec<(XNode<'a, 'i>, bool)>) {
-    let add = |out: &mut Vec<(XNode<'a, 'i>, bool)>, name: &str, value: &str| {
-        let inherited = INHERITED.contains(&name);
-        out.extend(urls(value).filter_map(|id| ids.get(id)).map(|t| (*t, inherited)));
-    };
-    for a in n.attributes() {
-        match a.name() {
-            "href" => out.extend(a.value().trim().strip_prefix('#').and_then(|id| ids.get(id)).map(|t| (*t, false))),
-            // Read with the style sheets' rules below.
-            "style" if css.has_rules() => {}
-            "style" => parse_decls(a.value()).iter().for_each(|(k, v, _)| add(out, k, v)),
-            name => add(out, name, a.value()),
+/// The elements the ids of an SVG name in usvg, for every link but that of a `<use>`: it looks them up
+/// in the tree it made, where the last element it kept with an id is the one the id names. (A `<use>`
+/// shows the first element of the XML with the id: `budget`.)
+pub(super) fn by_id<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> HashMap<&'a str, XNode<'a, 'i>> {
+    kept(xml).filter_map(|n| Some((kept_id(n)?, n))).collect()
+}
+
+/// The elements of `xml` that usvg keeps with their ids, in document order. It skips the elements it
+/// doesn't read and a `<style>`, each with all it holds. Of what a `<text>` holds it keeps only the
+/// spans, and of a `<use>` only what it shows, without the ids. The spans of a text a `<use>` shows
+/// do keep theirs and are left out here: usvg converts nothing for a link to a span, so a file can
+/// only come out deeper for it.
+fn kept<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> impl Iterator<Item = XNode<'a, 'i>> {
+    // Each with whether it is in a text.
+    let mut todo = vec![(xml.root_element(), false)];
+    std::iter::from_fn(move || {
+        let (n, in_text) = todo.pop()?;
+        let name = svg_name(n);
+        let (is_text, is_tref) = (name == Some("text"), name == Some("tref"));
+        if in_text || is_text {
+            let span = |c: &XNode| match svg_name(*c) {
+                Some("a" | "tspan" | "tref") => !is_tref,
+                Some("textPath") => is_text,
+                _ => false,
+            };
+            todo.extend(n.children().rev().filter(span).map(|c| (c, true)));
+        } else if name != Some("use") {
+            todo.extend(n.children().rev().filter(is_part).map(|c| (c, false)));
         }
-    }
-    if css.has_rules() {
-        css.declared(n).iter().for_each(|(k, v)| add(out, k, v));
-    }
+        Some(n)
+    })
+}
+
+/// The id usvg keeps for element `n`: the first of an `id` and an `xml:id`, and none in a namespace
+/// it doesn't read.
+fn kept_id<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
+    let read = |ns: Option<&str>| matches!(ns, None | Some(SVG_NS | XLINK_NS | roxmltree::NS_XML_URI));
+    n.attributes().find(|a| a.name() == "id" && read(a.namespace())).map(|a| a.value())
 }
 
 /// What one pass over the XML text `svg` finds before any XML reader: whether its elements nest
@@ -102,25 +141,293 @@ pub(crate) fn prescan(svg: &str) -> Prescan<'_> {
     prescan_with(svg, MAX_ELEMENT_DEPTH)
 }
 
+/// How deep the elements read so far nest.
+#[derive(Default)]
+struct Nested {
+    /// The elements open now.
+    now: usize,
+    deepest: usize,
+}
+
+impl Nested {
+    /// A start tag, of an element that ends with it when `empty`.
+    fn open(&mut self, empty: bool) {
+        self.deepest = self.deepest.max(self.now + 1);
+        self.now += usize::from(!empty);
+    }
+
+    /// An end tag.
+    fn close(&mut self) {
+        self.now = self.now.saturating_sub(1);
+    }
+}
+
+/// Past the first `what` in `b` at or after `from`; the end of `b` when there is none.
+fn past(b: &[u8], from: usize, what: &[u8]) -> usize {
+    let end = b.get(from..).and_then(|rest| rest.windows(what.len()).position(|w| w == what)).map_or(b.len(), |at| from + at + what.len());
+    scan::count(end.saturating_sub(from));
+    end
+}
+
+/// The text of `b` from `from` up to the next `<`, and where that is; all that is left of `b` when
+/// there is none.
+fn up_to_tag(b: &[u8], from: usize) -> (&[u8], Option<usize>) {
+    let left = b.get(from..).unwrap_or_default();
+    let tag = left.iter().position(|c| *c == b'<');
+    (left.get(..tag.unwrap_or(left.len())).unwrap_or_default(), tag.map(|at| from + at))
+}
+
+/// Past the comment, character data or instruction that starts at `at`, whose text holds no markup;
+/// `None` when none does.
+fn past_unread(b: &[u8], at: usize) -> Option<usize> {
+    const UNREAD: [(&[u8], &[u8]); 3] = [(b"<!--", b"-->"), (b"<![CDATA[", b"]]>"), (b"<?", b"?>")];
+    let rest = b.get(at..)?;
+    let (open, close) = UNREAD.iter().find(|(open, _)| rest.starts_with(open))?;
+    Some(past(b, at + open.len(), close))
+}
+
+/// Past the `>` of the tag that starts at `at`, and whether the tag closes itself. A `>` in a quoted
+/// value ends nothing.
+fn past_tag(b: &[u8], at: usize) -> (usize, bool) {
+    let mut i = at;
+    while let Some(&c) = b.get(i) {
+        i = match c {
+            b'"' | b'\'' => past(b, i + 1, &[c]),
+            b'>' => return (i + 1, b.get(i.wrapping_sub(1)) == Some(&b'/')),
+            _ => i + 1,
+        };
+    }
+    (b.len(), false)
+}
+
+/// What the entities of a document type hold.
+#[derive(Default)]
+struct Entities<'s> {
+    /// The names declared or referred to.
+    names: scan::Names<'s>,
+    /// The entity of each name, by the name's number.
+    named: HashMap<usize, Entity>,
+}
+
+/// An entity of a document type, by its name.
+#[derive(Default)]
+struct Entity {
+    declared: bool,
+    /// How deep the elements of its value nest, and once [`Entities::follow_references`] has run the
+    /// deepest of the values it leads to. [`Entity::OPEN`] when one of them leaves an element open.
+    deepest: usize,
+    /// The entities whose values refer to it, each once.
+    referrers: Vec<usize>,
+}
+
+impl Entity {
+    /// Past any depth: the XML reader nests what follows a reference to an entity that leaves an
+    /// element open in that element, so each reference nests the rest one deeper.
+    const OPEN: usize = usize::MAX;
+}
+
+impl<'s> Entities<'s> {
+    /// Adds a quoted value of the document type. `before` is the text before its opening quote, back
+    /// to the start of its declaration or the quoted value before it.
+    fn add(&mut self, before: &'s [u8], value: &'s [u8]) {
+        let mut refers_to = vec![];
+        let nested = measure_entity(value, |text| refers_to.extend(references(text)));
+        // XML reads the first of the declarations of a name.
+        let Some(name) = entity_name(before) else { return };
+        let number = self.names.number(name);
+        let entity = self.entity(number);
+        if std::mem::replace(&mut entity.declared, true) {
+            return;
+        }
+        entity.deepest = if nested.now > 0 { Entity::OPEN } else { nested.deepest };
+        for to in refers_to {
+            let to = self.names.number(to);
+            let referrers = &mut self.entity(to).referrers;
+            // A value's references are added together, so an entity added before is the last.
+            if referrers.last() != Some(&number) {
+                referrers.push(number);
+            }
+        }
+    }
+
+    /// The entity whose name has number `number`.
+    fn entity(&mut self, number: usize) -> &mut Entity {
+        self.named.entry(number).or_default()
+    }
+
+    /// Gives each entity the depth of the deepest value it leads to, by way of others too. For when
+    /// every value is added.
+    fn follow_references(&mut self) {
+        let mut holding: Vec<(usize, usize)> =
+            self.named.iter().filter(|(_, entity)| entity.deepest > 0).map(|(number, entity)| (entity.deepest, *number)).collect();
+        // The deepest first: what leads to one has its depth then, and is not gone through again.
+        holding.sort_unstable();
+        while let Some((deepest, number)) = holding.pop() {
+            let mut todo = vec![number];
+            while let Some(number) = todo.pop() {
+                for by in std::mem::take(&mut self.entity(number).referrers) {
+                    let entity = self.entity(by);
+                    entity.deepest = entity.deepest.max(deepest);
+                    todo.push(by);
+                }
+            }
+        }
+    }
+
+    /// The deepest value that `text`, between two tags, leads to.
+    fn deepest_in(&self, text: &[u8]) -> usize {
+        if self.named.is_empty() {
+            return 0;
+        }
+        let named = |name| self.names.known(name).and_then(|number| self.named.get(&number));
+        references(text).filter_map(named).map(|entity| entity.deepest).max().unwrap_or(0)
+    }
+}
+
+/// The name of the entity declared with a value whose opening quote comes right after `before`;
+/// `None` when the value is no entity's text but where to find it (`SYSTEM`, `PUBLIC`), which the
+/// XML reader doesn't follow.
+fn entity_name(before: &[u8]) -> Option<&[u8]> {
+    scan::count(before.len());
+    let mut words = before.rsplit(u8::is_ascii_whitespace).filter(|word| !word.is_empty());
+    let name = words.next()?;
+    let start = words.next().filter(|word| *word != b"%").or_else(|| words.next())?;
+    start.ends_with(b"<!ENTITY").then_some(name)
+}
+
+/// The names of the entities `text` refers to, without the five XML has itself: the XML reader
+/// reads those as characters, whatever a file declares.
+fn references(text: &[u8]) -> impl Iterator<Item = &[u8]> {
+    // Each part after a `&`: a name, a `;` and what follows.
+    let names = text.split(|c| *c == b'&').skip(1).filter_map(|part| part.get(..part.iter().position(|c| *c == b';')?));
+    names.filter(|name| ![b"amp".as_slice(), b"lt", b"gt", b"quot", b"apos"].contains(name))
+}
+
+/// Past the document type that starts at `at`, read as roxmltree reads it. Each quoted value its
+/// internal subset (`[` … `]`) declares is given to `declared`: where the text before its opening quote
+/// is, from the start of its declaration or the end of the value before it, so that no text is given
+/// twice, then where the value and its closing quote are. What a quoted value, a comment or an
+/// instruction holds ends nothing, and an element, attribute list or notation declaration ends at its
+/// first `>`, one in quotes included.
+fn past_doctype(b: &[u8], at: usize, mut declared: impl FnMut(Range<usize>, Range<usize>)) -> usize {
+    let skipped = |rest: &[u8]| [b"<!ELEMENT".as_slice(), b"<!ATTLIST", b"<!NOTATION"].iter().any(|kind| rest.starts_with(kind));
+    let mut subset = false;
+    let mut declaration = at;
+    let mut i = at;
+    while let Some(&c) = b.get(i) {
+        i = match c {
+            b'"' | b'\'' => {
+                let end = past(b, i + 1, &[c]);
+                if subset {
+                    declared(declaration..i, i + 1..end);
+                }
+                declaration = end;
+                end
+            }
+            b'<' if subset => match past_unread(b, i) {
+                Some(end) => end,
+                None if b.get(i..).is_some_and(skipped) => past(b, i, b">"),
+                None => {
+                    declaration = i;
+                    i + 1
+                }
+            },
+            b'[' => {
+                subset = true;
+                i + 1
+            }
+            b']' => {
+                subset = false;
+                i + 1
+            }
+            b'>' if !subset => {
+                i += 1;
+                break;
+            }
+            _ => i + 1,
+        };
+    }
+    scan::count(i.saturating_sub(at));
+    i
+}
+
+/// A document type declaration, as [`document_type`] reads it.
+#[derive(Debug, PartialEq)]
+pub struct DocumentType<'s> {
+    /// How many bytes it takes: all of the text when nothing ends it.
+    pub len: usize,
+    /// The name and the value, as written, of each general entity it declares with a quoted value.
+    pub entities: Vec<(&'s str, &'s str)>,
+}
+
+/// The document type declaration `text` starts with, `None` when it starts with none. Brackets,
+/// `>` and declarations in quoted values, comments and instructions are text.
+pub fn document_type(text: &str) -> Option<DocumentType<'_>> {
+    if !text.starts_with("<!DOCTYPE") {
+        return None;
+    }
+    let mut entities = vec![];
+    let len = past_doctype(text.as_bytes(), 0, |declaration, value| {
+        // Before the value is the name alone: a parameter entity has a `%` there, an external one a keyword.
+        let name = text.get(declaration).and_then(|d| d.strip_prefix("<!ENTITY")).map(|d| d.trim_matches(|c: char| c.is_ascii_whitespace()));
+        let name = name.filter(|name| !name.is_empty() && !name.contains(|c: char| c.is_ascii_whitespace() || c == '%'));
+        entities.extend(name.zip(text.get(value).and_then(|v| v.strip_suffix(['"', '\'']))));
+    });
+    Some(DocumentType { len, entities })
+}
+
+/// How many bytes the tag `text` starts with takes, all of it when nothing ends the tag, and
+/// whether the tag closes itself. A `>` in a quoted value ends nothing.
+pub fn tag_len(text: &str) -> (usize, bool) {
+    past_tag(text.as_bytes(), 0)
+}
+
+/// How deep the markup in the entity value `value` nests, and the elements it leaves open. `text` is
+/// given each text outside the markup.
+fn measure_entity<'s>(value: &'s [u8], mut text: impl FnMut(&'s [u8])) -> Nested {
+    let mut nested = Nested::default();
+    let mut i = 0;
+    loop {
+        let (before, tag) = up_to_tag(value, i);
+        text(before);
+        let Some(at) = tag else { break };
+        let rest = value.get(at..).unwrap_or_default();
+        i = if let Some(end) = past_unread(value, at) {
+            end
+        } else if rest.starts_with(b"<!") {
+            // Nothing XML has here.
+            at + 2
+        } else if rest.starts_with(b"</") {
+            nested.close();
+            past_tag(value, at).0
+        } else {
+            let (end, empty) = past_tag(value, at);
+            nested.open(empty);
+            end
+        };
+    }
+    nested
+}
+
 /// The one pass, with elements allowed to nest `most` deep: tags are counted as the text has
-/// them; markup in the values of a document type's entities counts ten times (how deep entities
-/// may refer to one another), on top of the deepest element. Past the cap the pass stops, and
-/// the markers are the whole text.
+/// them; markup in the values of the entities the text leads to counts ten times (how deep entities
+/// may refer to one another), on top of the deepest element. That holds while each value ends the
+/// elements it starts, as XML asks of it (<https://www.w3.org/TR/xml/#wf-entities>), so a file that
+/// uses an entity that doesn't is too deep at any depth. Past the cap the pass stops, and the
+/// markers are the whole text.
 fn prescan_with(svg: &str, most: usize) -> Prescan<'_> {
     let b = svg.as_bytes();
-    let find =
-        |from: usize, what: &[u8]| b.get(from..).and_then(|rest| rest.windows(what.len()).position(|w| w == what)).map(|at| from + at + what.len());
     // The `data:` attribute values seen: each from past its opening quote to its closing quote.
     let mut data_values: Vec<(usize, usize)> = vec![];
     let is = |at: usize, what: &[u8]| b.get(at..at + what.len()).is_some_and(|v| v.eq_ignore_ascii_case(what));
-    // The end of the tag starting at `from` (past its `>`), and whether it closes itself. An
-    // element's `data:` values are noted, and in its other values (a `style`, a `fill`) the data
-    // URL of each `url(…)`, up to its closing quote or `)`: what follows it, `display:none` say,
-    // stays. The document type's quoted values are entities, whose markup becomes elements, so
-    // none of them is. Where a URL's end is unclear, less is left out, never more.
     // The first `what` or `quote` at or after `at`: a data URL's end, or its value's.
     let next = |at: usize, what: u8, quote: u8| b.get(at..).and_then(|rest| rest.iter().position(|c| *c == what || *c == quote)).map(|n| at + n);
-    let mut tag_end = |from: usize, element: bool| {
+    // [`past_tag`] for an element's start tag. Its `data:` values are noted, and in its other values
+    // (a `style`, a `fill`) the data URL of each `url(…)`, up to its closing quote or `)`: what
+    // follows it, `display:none` say, stays. Where a URL's end is unclear, less is left out, never
+    // more. The document type's quoted values are entities, whose markup becomes elements, so none
+    // of them is noted.
+    let mut tag_end = |from: usize| {
         let mut quote = None;
         let mut i = from;
         while let Some(&c) = b.get(i) {
@@ -128,7 +435,7 @@ fn prescan_with(svg: &str, most: usize) -> Prescan<'_> {
                 None if c == b'"' || c == b'\'' => {
                     quote = Some(c);
                     // A `data:` value: one search for its closing quote, not a step a byte.
-                    if element && is(i + 1, b"data:") {
+                    if is(i + 1, b"data:") {
                         let Some(end) = next(i + 1, c, c) else { return (b.len(), false) };
                         data_values.push((i + 1, end));
                         i = end;
@@ -137,7 +444,7 @@ fn prescan_with(svg: &str, most: usize) -> Prescan<'_> {
                 }
                 None if c == b'>' => return (i + 1, b.get(i.wrapping_sub(1)) == Some(&b'/')),
                 Some(q) if c == q => quote = None,
-                Some(q) if element && is(i, b"url(") => {
+                Some(q) if is(i, b"url(") => {
                     let at = b.get(i + 4..).and_then(|rest| rest.iter().position(|c| !c.is_ascii_whitespace())).map_or(b.len(), |n| i + 4 + n);
                     let (at, close) = match b.get(at) {
                         Some(&inner @ (b'"' | b'\'')) if inner != q => (at + 1, inner),
@@ -159,46 +466,42 @@ fn prescan_with(svg: &str, most: usize) -> Prescan<'_> {
         }
         (b.len(), false)
     };
-    // (now, deepest) of the elements, and of the markup inside the document type.
-    let (mut elements, mut entities) = ((0usize, 0usize), (0usize, 0usize));
-    let mut doctype_end = 0;
+    let (mut elements, mut entities) = (Nested::default(), Entities::default());
+    let mut doctype_read = false;
+    // The deepest value of the entities the text so far leads to.
+    let mut in_entities = 0;
     let mut i = 0;
-    while let Some(at) = b.get(i..).and_then(|rest| rest.iter().position(|c| *c == b'<')).map(|at| i + at) {
-        let rest = b.get(at..).unwrap_or_default();
-        let depth = if at < doctype_end { &mut entities } else { &mut elements };
-        i = if rest.starts_with(b"<!--") {
-            find(at, b"-->").unwrap_or(b.len())
-        } else if rest.starts_with(b"<![CDATA[") {
-            find(at, b"]]>").unwrap_or(b.len())
-        } else if rest.starts_with(b"<?") {
-            find(at, b"?>").unwrap_or(b.len())
-        } else if rest.starts_with(b"<!DOCTYPE") {
-            // Up to the `>` that ends it: after its internal subset (`[` … `]`) when it has one.
-            let plain = tag_end(at, false).0;
-            let subset = b.get(at..plain).is_some_and(|head| head.contains(&b'['));
-            doctype_end = if subset { find(at, b"]>").unwrap_or(b.len()) } else { plain };
-            at + 2
-        } else if rest.starts_with(b"<!") {
-            // A declaration of the document type: the markup in its value is counted as it comes.
-            at + 2
-        } else if rest.starts_with(b"</") {
-            depth.0 = depth.0.saturating_sub(1);
-            tag_end(at, false).0
-        } else if at < doctype_end {
-            // In an entity's value, itself in quotes: up to the tag's `>`.
-            let end = find(at, b">").unwrap_or(b.len());
-            depth.1 = depth.1.max(depth.0 + 1);
-            depth.0 += usize::from(b.get(end.wrapping_sub(2)) != Some(&b'/'));
-            end
-        } else {
-            let (end, empty) = tag_end(at, true);
-            depth.1 = depth.1.max(depth.0 + 1);
-            depth.0 += usize::from(!empty);
-            end
-        };
-        if elements.1 + 10 * entities.1 > most {
+    loop {
+        // The text after the last tag counts too: the root's end tag may be in an entity.
+        let (text, tag) = up_to_tag(b, i);
+        in_entities = in_entities.max(entities.deepest_in(text));
+        if elements.deepest.saturating_add(in_entities.saturating_mul(10)) > most {
             return Prescan { too_deep: true, markers: Cow::Borrowed(svg) };
         }
+        let Some(at) = tag else { break };
+        let rest = b.get(at..).unwrap_or_default();
+        i = if let Some(end) = past_unread(b, at) {
+            end
+        } else if !doctype_read && rest.starts_with(b"<!DOCTYPE") {
+            // XML has one document type at most, so another is not measured: the XML reader refuses
+            // the file.
+            doctype_read = true;
+            let end = past_doctype(b, at, |before, value| {
+                entities.add(b.get(before).unwrap_or_default(), b.get(value).unwrap_or_default());
+            });
+            entities.follow_references();
+            end
+        } else if rest.starts_with(b"<!") {
+            // Nothing XML has here.
+            at + 2
+        } else if rest.starts_with(b"</") {
+            elements.close();
+            past_tag(b, at).0
+        } else {
+            let (end, empty) = tag_end(at);
+            elements.open(empty);
+            end
+        };
     }
     let markers = if data_values.is_empty() {
         Cow::Borrowed(svg)
@@ -217,52 +520,10 @@ fn prescan_with(svg: &str, most: usize) -> Prescan<'_> {
 }
 
 /// How deep the elements of `xml` nest, references followed (the root alone is 1); `None` past
-/// `most`. Without recursion.
+/// `most`. At least as deep as usvg goes, whichever values its cascade picks ([`nesting`]); for an SVG
+/// `budget` passed, which bounds the rules matched here. Without recursion.
 pub(super) fn height(xml: &roxmltree::Document, most: usize) -> Option<usize> {
-    let elements = || xml.descendants().filter(|n| n.is_element());
-    // The first element of an id, as usvg resolves references: a later one of the same id would
-    // hide a deep target behind a shallow one.
-    let mut ids: HashMap<&str, XNode> = HashMap::new();
-    for n in elements() {
-        if let Some(id) = n.attribute("id") {
-            ids.entry(id).or_insert(n);
-        }
-    }
-    let css = Styles::new(xml);
-    // How deep each element's own tree goes, itself included; 0 while it is being worked out: a
-    // reference back to it then is a loop, which usvg leaves out.
-    let mut heights: HashMap<roxmltree::NodeId, usize> = HashMap::new();
-    enum Step<'a, 'i> {
-        Enter(XNode<'a, 'i>),
-        Leave(XNode<'a, 'i>, Vec<(XNode<'a, 'i>, bool)>),
-    }
-    let mut stack = vec![Step::Enter(xml.root_element())];
-    while let Some(step) = stack.pop() {
-        match step {
-            Step::Enter(n) => {
-                match heights.entry(n.id()) {
-                    Entry::Occupied(_) => continue,
-                    Entry::Vacant(v) => v.insert(0),
-                };
-                let mut refs = vec![];
-                references(n, &ids, &css, &mut refs);
-                let targets: Vec<XNode> = refs.iter().map(|(t, _)| *t).collect();
-                stack.push(Step::Leave(n, refs));
-                stack.extend(n.children().filter(|c| c.is_element()).chain(targets).map(Step::Enter));
-            }
-            Step::Leave(n, refs) => {
-                let of = |n: XNode| heights.get(&n.id()).copied().unwrap_or(0);
-                let held = n.children().filter(|c| c.is_element()).map(of).max().unwrap_or(0);
-                let used = |inherited: bool| refs.iter().filter(|(_, i)| *i == inherited).map(|(t, _)| of(*t)).max().unwrap_or(0);
-                let height = 1 + held.max(used(false)) + used(true);
-                if height > most {
-                    return None;
-                }
-                heights.insert(n.id(), height);
-            }
-        }
-    }
-    heights.get(&xml.root_element().id()).copied()
+    Some(nesting::deepest(xml)).filter(|height| *height <= most)
 }
 
 #[cfg(test)]
@@ -315,6 +576,254 @@ mod tests {
         let bomb = format!("<!DOCTYPE svg [ <!ENTITY a \"{}&a;{}\"> ]>", "<g>".repeat(tenth), "</g>".repeat(tenth));
         assert!(xml_too_deep(&format!("{bomb}<svg>&a;</svg>")));
         assert!(!xml_too_deep(""));
+    }
+
+    /// A `<!DOCTYPE` in an entity's value doesn't end the document type it is in: the markup of the
+    /// entities after it still counts ten times.
+    #[test]
+    fn a_document_type_in_an_entity_starts_no_other() {
+        let tenth = MAX_ELEMENT_DEPTH / 10 + 1;
+        let nested = format!("{}{}", "<g>".repeat(tenth), "</g>".repeat(tenth));
+        let file = |markup: &str| format!("<!DOCTYPE svg [ <!ENTITY a \"<!DOCTYPE x>\"> <!ENTITY b \"{markup}\"> ]><svg>&b;</svg>");
+        assert!(xml_too_deep(&file(&nested)));
+        assert!(!xml_too_deep(&file("<g></g>")));
+    }
+
+    /// `svg` as the XML reader reads it, its entities put in.
+    fn read(svg: &str) -> roxmltree::Document<'_> {
+        let options = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
+        roxmltree::Document::parse_with_options(svg, options).unwrap()
+    }
+
+    /// How many `<g>` the XML reader finds in `svg`.
+    fn groups_read(svg: &str) -> usize {
+        read(svg).descendants().filter(|n| n.has_tag_name("g")).count()
+    }
+
+    /// How deep the elements the XML reader finds in `svg` nest.
+    fn depth_read(svg: &str) -> usize {
+        read(svg).descendants().map(|n| n.ancestors().filter(roxmltree::Node::is_element).count()).max().unwrap()
+    }
+
+    /// `start` starts a group and leaves it open, and `end` ends one. Each reference to `start`
+    /// nests what follows one deeper, however little the entity holds.
+    #[test]
+    fn a_reference_that_leaves_an_element_open_is_too_deep() {
+        let n = MAX_ELEMENT_DEPTH;
+        let (starts, ends) = ("&start;".repeat(n), "&end;".repeat(n));
+        let in_root = format!("{starts}{ends}</svg>");
+        for (declared, body) in [
+            ("<!ENTITY start '<g>'>", in_root.clone()),
+            // After another element, and with the name on a line of its own.
+            ("<!ENTITY\nstart\n\"<g></g><g>\" >", in_root.clone()),
+            ("<!ENTITY start '<g>'>", format!("<a>{starts}{ends}</a></svg>")),
+            // The root's end tag is in an entity too, so no tag comes after the references.
+            ("<!ENTITY start '<g>'><!ENTITY root '<rect/></svg>'>", format!("{starts}{ends}&root;")),
+            // By way of another entity, declared before the one it refers to.
+            ("<!ENTITY other '&start;'><!ENTITY start '<g>'>", format!("{}{ends}</svg>", "&other;".repeat(n))),
+            // The first declaration of a name is the one that counts, and one that only says where
+            // to find an entity declares no value.
+            ("<!ENTITY start '<g>'><!ENTITY start ''>", in_root.clone()),
+            ("<!ENTITY start SYSTEM 'a.xml'><!ENTITY % start '<g>'>", in_root),
+        ] {
+            let file = format!("<!DOCTYPE svg [ {declared}<!ENTITY end '<rect/></g>'> ]><svg>{body}");
+            assert!(depth_read(&file) > MAX_ELEMENT_DEPTH, "{declared}");
+            assert!(xml_too_deep(&file), "{declared}");
+        }
+        // One reference is refused too: the references aren't counted, and XML has no such entity.
+        let once = "<!DOCTYPE svg [ <!ENTITY start '<g>'><!ENTITY end '<rect/></g>'> ]><svg>&start;&end;</svg>";
+        assert_eq!(depth_read(once), 3);
+        assert!(xml_too_deep(once));
+    }
+
+    /// Entities that leave an element open count for nothing where no text refers to them: neither
+    /// their number, nor a mention in a comment or character data, nor a name that starts alike.
+    #[test]
+    fn an_unused_entity_that_leaves_an_element_open_is_not_deep() {
+        let unused: String = (0..MAX_ELEMENT_DEPTH).map(|i| format!("<!ENTITY e{i} '<g>'>")).collect();
+        let file = format!("<!DOCTYPE svg [ {unused}<!ENTITY e '<g></g>'> ]><svg><!-- &e0; --><![CDATA[&e0;]]>&e;&amp;e0;</svg>");
+        assert_eq!((groups_read(&file), depth_read(&file)), (1, 2));
+        assert!(!xml_too_deep(&file));
+        for declared in [
+            // Only an unused entity refers to the open one.
+            "<!ENTITY start '<g>'><!ENTITY other '&start;'><!ENTITY used '<g></g>'>",
+            // The mention is in a comment.
+            "<!ENTITY start '<g>'><!ENTITY used '<g><!-- &start; --></g>'>",
+            // The later declaration of a name counts for nothing.
+            "<!ENTITY used '<g></g>'><!ENTITY used '<g>'>",
+            // XML has its own `lt`, whatever a file declares.
+            "<!ENTITY lt '<'><!ENTITY used '<g></g>'>",
+        ] {
+            let file = format!("<!DOCTYPE svg [ {declared} ]><svg>&lt;&used;</svg>");
+            assert_eq!((groups_read(&file), depth_read(&file)), (1, 2), "{declared}");
+            assert!(!xml_too_deep(&file), "{declared}");
+        }
+    }
+
+    /// An entity's markup counts where the text leads to it, by way of other entities too, and not
+    /// where nothing uses it.
+    #[test]
+    fn an_entity_is_as_deep_as_what_it_leads_to_once_it_is_used() {
+        let tenth = MAX_ELEMENT_DEPTH / 10 + 1;
+        for start in ["<g>", "<g a='/>'>"] {
+            let deep = format!("{}{}", start.repeat(tenth), "</g>".repeat(tenth));
+            let declared =
+                format!("<!ENTITY far \"<g></g>&near;\"><!ENTITY near \"<g><g></g></g>&deep;\"><!ENTITY deep \"{deep}\"><!ENTITY flat \"<g></g>\">");
+            let file = |used: &str| format!("<!DOCTYPE svg [ {declared} ]><svg>{used}</svg>");
+            for (used, groups) in [("&flat;", 1), ("<rect/>", 0), ("<!-- &deep; -->", 0)] {
+                assert_eq!(groups_read(&file(used)), groups, "{used}");
+                assert!(!xml_too_deep(&file(used)), "{start} {used}");
+            }
+            for (used, groups) in [("&deep;", tenth), ("&near;", tenth + 2), ("&flat;<rect/>&far;", tenth + 4)] {
+                assert_eq!(groups_read(&file(used)), groups, "{used}");
+                assert!(xml_too_deep(&file(used)), "{start} {used}");
+            }
+        }
+    }
+
+    /// The name of an entity is looked for back to the value before it, not to the start of the
+    /// document type.
+    #[test]
+    fn the_names_of_a_damaged_document_type_are_read_once() {
+        let text = format!("<!DOCTYPE svg [{}", "'<g>'".repeat(1000));
+        let read = scan::bytes_read(|| assert!(!xml_too_deep(&text)));
+        assert!(read >= text.len(), "the document type is counted: {read}");
+        assert!(read <= 3 * text.len(), "{read} bytes read of {}", text.len());
+    }
+
+    /// The name of an entity is read for its declaration and for each reference to it, not again for
+    /// each reference its own value holds: to one entity many times, or to many.
+    #[test]
+    fn an_entity_that_refers_to_others_many_times_is_named_once() {
+        let name = "n".repeat(1000);
+        let (one, each): (String, String) = ("&a;".repeat(200), (0..200).map(|i| format!("&e{i};")).collect());
+        let open: String = (0..200).map(|i| format!("<!ENTITY e{i} '<g>'>")).collect();
+        for value in [one, each] {
+            let text = format!("<!DOCTYPE svg [ <!ENTITY a '<g>'>{open}<!ENTITY {name} '{value}'> ]><svg>&{name};</svg>");
+            let read = scan::bytes_read(|| assert!(xml_too_deep(&text)));
+            assert!(read >= text.len(), "the names are counted: {read}");
+            assert!(read <= 4 * text.len(), "{read} bytes read of {}", text.len());
+        }
+    }
+
+    /// An entity that refers to another more than once is among those that lead to it once.
+    #[test]
+    fn a_referrer_is_kept_once() {
+        let mut entities = Entities::default();
+        entities.add(b"<!ENTITY a ", b"<g>'");
+        entities.add(b"<!ENTITY b ", b"&a;&c;&a;<g/>&a;'");
+        entities.add(b"<!ENTITY c ", b"&a;'");
+        let mut referrers = |name: &'static [u8]| {
+            let number = entities.names.number(name);
+            entities.entity(number).referrers.len()
+        };
+        assert_eq!((referrers(b"a"), referrers(b"b"), referrers(b"c")), (2, 0, 1));
+    }
+
+    /// What looks like a mark in a quoted value, a declaration or a comment of the document type
+    /// neither ends it nor hides the entity after it.
+    #[test]
+    fn an_entity_is_measured_whatever_is_declared_before_it() {
+        let tenth = MAX_ELEMENT_DEPTH / 10 + 1;
+        let nested = format!("{}{}", "<g>".repeat(tenth), "</g>".repeat(tenth));
+        let befores = [
+            "[ <!ENTITY a \"]>\">",
+            "[ <!ENTITY a '<!--'>",
+            "[ <!ENTITY a '<![CDATA['>",
+            "[ <!ENTITY a '<?'>",
+            "SYSTEM ']>' [",
+            "SYSTEM '<!--' [",
+            "[ <!ELEMENT svg ]>",
+            "[ <!-- it's ]> -->",
+            "[ <?pi it's ]> ?>",
+        ];
+        for before in befores {
+            let file = |markup: &str| format!("<!DOCTYPE svg {before} <!ENTITY b \"{markup}\"> ]  ><svg>&b;</svg>");
+            let (past, within) = (file(&nested), file("<g></g>"));
+            assert_eq!((groups_read(&past), groups_read(&within)), (tenth, 1), "{before}");
+            assert!(xml_too_deep(&past), "{before}");
+            assert!(!xml_too_deep(&within), "{before}");
+        }
+    }
+
+    /// What looks like a mark or a declaration in a quoted value, a comment or an instruction is
+    /// neither, and only general entities with a quoted value are listed.
+    #[test]
+    fn a_document_type_is_read_to_its_end_with_the_entities_it_declares() {
+        let cases: [(&str, &[(&str, &str)]); 9] = [
+            ("<!DOCTYPE svg>", &[]),
+            ("<!DOCTYPE svg SYSTEM \"a[b\">", &[]),
+            ("<!DOCTYPE svg PUBLIC 'a]' \"b>[\" [ <!ENTITY a 'x'> ] >", &[("a", "x")]),
+            ("<!DOCTYPE svg [<!ENTITY a \"]>\"><!ENTITY\n b\t'<!ENTITY c \"y\">'>]>", &[("a", "]>"), ("b", "<!ENTITY c \"y\">")]),
+            ("<!DOCTYPE svg [<!-- ]> <!ENTITY a \"x\"> it's --><!ENTITY a \"y\">]>", &[("a", "y")]),
+            ("<!DOCTYPE svg [<?pi ]> <!ENTITY a \"x\"> it's ?><!ENTITY a \"y\">]>", &[("a", "y")]),
+            ("<!DOCTYPE svg [<!ENTITY % a \"x\"><!ENTITY b SYSTEM \"y\"><!ENTITY c PUBLIC \"y\" \"z\">]>", &[]),
+            ("<!DOCTYPE svg [<!ATTLIST svg a CDATA \"x\"><!ENTITY a \"\">]>", &[("a", "")]),
+            ("<!DOCTYPE svg [<!ELEMENT svg ANY><!NOTATION n SYSTEM \"x\">]>", &[]),
+        ];
+        for (doctype, entities) in cases {
+            let read = document_type(doctype).unwrap();
+            assert_eq!((read.len, read.entities.as_slice()), (doctype.len(), entities), "{doctype}");
+            // What comes after it is not part of it.
+            assert_eq!(document_type(&format!("{doctype}<svg a=\"[]\"/>")).unwrap().len, doctype.len(), "{doctype}");
+        }
+        for unclosed in ["<!DOCTYPE svg [ <!ENTITY a \"x\"> ", "<!DOCTYPE svg \"> ", "<!DOCTYPE svg [ <!-- ]>"] {
+            assert_eq!(document_type(unclosed).unwrap().len, unclosed.len(), "{unclosed}");
+        }
+        assert_eq!(document_type(" <!DOCTYPE svg>"), None);
+    }
+
+    #[test]
+    fn the_markup_of_an_entity_is_measured_as_xml_reads_it() {
+        let tenth = MAX_ELEMENT_DEPTH / 10 + 1;
+        let file = |markup: &str| format!("<!DOCTYPE svg [ <!ENTITY a \"{markup}\"> ]><svg>&a;</svg>");
+        // A `/>` in an attribute's value ends no tag.
+        let slashed = file(&format!("{}{}", "<g a='/>'>".repeat(tenth), "</g>".repeat(tenth)));
+        assert_eq!(groups_read(&slashed), tenth);
+        assert!(xml_too_deep(&slashed));
+        // An end tag in a comment, character data or an instruction ends no element.
+        let ends = file(&format!("{}{}", "<g><!--</g>--><![CDATA[</g>]]><?pi </g>?>".repeat(tenth), "</g>".repeat(tenth)));
+        assert_eq!(groups_read(&ends), tenth);
+        assert!(xml_too_deep(&ends));
+        // Nor does a start tag there begin one, and elements side by side don't nest.
+        let flat = file(&"<!--<g>--><![CDATA[<g>]]><?pi <g>?><g a='>'/><g></g>".repeat(tenth));
+        assert_eq!(groups_read(&flat), 2 * tenth);
+        assert!(!xml_too_deep(&flat));
+    }
+
+    /// The `>` right after a `<!--` is part of the comment.
+    #[test]
+    fn a_comment_ends_after_its_start() {
+        let file = |body: &str| format!("<svg><!--><![CDATA[-->{body}</svg>");
+        let (past, within) = (file(&groups(MAX_ELEMENT_DEPTH)), file(&groups(8)));
+        assert_eq!((groups_read(&past), groups_read(&within)), (MAX_ELEMENT_DEPTH, 8));
+        assert!(xml_too_deep(&past));
+        assert!(!xml_too_deep(&within));
+    }
+
+    #[test]
+    fn a_damaged_document_type_is_searched_for_its_end_once() {
+        // Without the `]>` that ends the first, and without any `>`.
+        for start in ["<!DOCTYPE svg [>", "<!DOCTYPE svg "] {
+            let text = start.repeat(500);
+            let read = scan::bytes_read(|| assert!(!xml_too_deep(&text)));
+            assert!(read >= text.len(), "the search for the end is counted: {read}");
+            assert!(read <= 2 * text.len(), "{read} bytes read of {}", text.len());
+        }
+    }
+
+    /// The text before each value goes to its reader once, however many values a declaration has.
+    #[test]
+    fn a_declaration_of_many_values_is_read_once() {
+        let text = format!("<!DOCTYPE svg [<!ENTITY a {}>]>", "\"b\"".repeat(500));
+        let (mut values, mut given) = (0, 0);
+        let end = past_doctype(text.as_bytes(), 0, |before, value| {
+            values += 1;
+            given += before.len() + value.len();
+        });
+        assert_eq!((end, values), (text.len(), 500));
+        assert!(given <= text.len(), "{given} bytes given of {}", text.len());
+        assert_eq!(document_type(&text).unwrap().entities, [("a", "b")]);
     }
 
     /// The prepass searches the markers, not the text: an embedded picture is left out of them,
@@ -402,13 +911,97 @@ mod tests {
     }
 
     #[test]
-    fn a_reference_follows_the_first_element_of_its_id() {
+    fn a_use_follows_the_first_element_of_its_id() {
         // A chain of `<use>`s as deep as the cap, each link's id given again later to an empty group:
         // usvg follows the first, so the chain is deep.
         let chain: String = (1..MAX_ELEMENT_DEPTH).map(|i| format!("<g id='a{i}'><use href='#a{}'/></g>", i - 1)).collect();
         let shallow: String = (1..MAX_ELEMENT_DEPTH).map(|i| format!("<g id='a{i}'/>")).collect();
         let top = format!("<use href='#a{}'/>", MAX_ELEMENT_DEPTH - 1);
         assert!(deep(&svg(&format!("<defs><g id='a0'><rect width='1' height='1'/></g>{chain}{shallow}</defs>{top}"))));
+    }
+
+    /// `n` clip paths, each clipped by the next, and a rectangle clipped by the first.
+    fn clips(n: usize) -> String {
+        let chain: String = (0..n).map(|i| format!("<clipPath id='c{i}' clip-path='url(#c{})'/>", i + 1)).collect();
+        format!("{chain}<rect width='1' height='1' clip-path='url(#c0)'/>")
+    }
+
+    /// An empty clip path for each id of [`clips`].
+    fn empty_clips(n: usize) -> String {
+        (0..n).map(|i| format!("<clipPath id='c{i}'/>")).collect()
+    }
+
+    #[test]
+    fn a_link_by_url_or_href_follows_the_last_element_of_its_id() {
+        let n = MAX_ELEMENT_DEPTH;
+        let (chain, empty) = (clips(n), empty_clips(n));
+        assert!(deep(&svg(&format!("{empty}{chain}"))), "the empty ones come first");
+        assert!(!deep(&svg(&format!("{chain}{empty}"))), "the empty ones come last");
+        let patterns: String = (0..n).map(|i| format!("<pattern id='p{i}' href='#p{}'/>", i + 1)).collect();
+        let bare: String = (0..n).map(|i| format!("<pattern id='p{i}'/>")).collect();
+        let filled = "<rect width='1' height='1' fill='url(#p0)'/>";
+        assert!(deep(&svg(&format!("{bare}{patterns}{filled}"))));
+        assert!(!deep(&svg(&format!("{patterns}{bare}{filled}"))));
+    }
+
+    #[test]
+    fn an_id_usvg_does_not_keep_hides_no_deep_target() {
+        let n = MAX_ELEMENT_DEPTH;
+        let (chain, empty) = (clips(n), empty_clips(n));
+        for (open, close) in [
+            ("<foreignObject>", "</foreignObject>"),
+            ("<metadata>", "</metadata>"),
+            ("<q:part xmlns:q='urn:test'>", "</q:part>"),
+            ("<style>", "</style>"),
+            ("<use>", "</use>"),
+            ("<text>", "</text>"),
+        ] {
+            assert!(deep(&svg(&format!("{chain}{open}{empty}{close}"))), "{open}");
+        }
+        for (open, close) in [("<g>", "</g>"), ("<defs>", "</defs>"), ("<a>", "</a>"), ("<symbol>", "</symbol>")] {
+            assert!(!deep(&svg(&format!("{chain}{open}{empty}{close}"))), "{open}");
+        }
+        let spans = |tag: &str| -> String { (0..n).map(|i| format!("<{tag} id='c{i}'/>")).collect() };
+        assert!(!deep(&svg(&format!("{chain}<text>{}</text>", spans("tspan")))));
+        assert!(!deep(&svg(&format!("{chain}<text>{}</text>", spans("textPath")))));
+        assert!(deep(&svg(&format!("{chain}<text><tspan>{}</tspan></text>", spans("textPath")))), "only directly in a text");
+        assert!(deep(&svg(&format!("{chain}<text><tref>{}</tref></text>", spans("tspan")))), "a `<tref>` shows other text");
+    }
+
+    #[test]
+    fn an_element_goes_by_the_first_id_usvg_reads() {
+        let n = MAX_ELEMENT_DEPTH;
+        let with = |attributes: &dyn Fn(usize) -> String| {
+            let later: String = (0..n).map(|i| format!("<clipPath {}/>", attributes(i))).collect();
+            svg(&format!("{}{later}", clips(n)))
+        };
+        assert!(!deep(&with(&|i| format!("xml:id='c{i}'"))));
+        assert!(!deep(&with(&|i| format!("id='c{i}' xml:id='x{i}'"))));
+        assert!(deep(&with(&|i| format!("id='x{i}' xml:id='c{i}'"))));
+        assert!(deep(&with(&|i| format!("xmlns:q='urn:test' q:id='c{i}'"))));
+    }
+
+    #[test]
+    fn the_ids_of_urls_are_read_as_usvg_reads_them() {
+        let ids = |value| urls(value).collect::<Vec<_>>();
+        assert_eq!(ids("url(#a) red"), ["a"]);
+        assert_eq!(ids("url( #a )"), ["a"]);
+        assert_eq!(ids("url( ' #a ' )"), ["a"]);
+        assert_eq!(ids(r##"url("#a)b")"##), ["a)b"]);
+        assert_eq!(ids(r##"url("#a url(#b")"##), ["a url(#b"]);
+        assert_eq!(ids("blur(2) url(#a) url('#b')"), ["a", "b"]);
+        assert_eq!(ids("blur(2) url (#a) url\n( '#b')"), ["a", "b"]);
+        assert_eq!(ids("url(a.svg#a) url(#) url() url #a"), [""; 0]);
+        for unclosed in ["url(#a", "url(#a junk)", "url('#a)", "url('#a' junk)", "url('#a'", "url(#a url(#b)"] {
+            assert_eq!(ids(unclosed), [""; 0], "{unclosed}");
+        }
+        // A chain whose links hold a `)`.
+        let chain = |n: usize| -> String {
+            let clips: String = (0..n).map(|i| format!("<clipPath id='c){i}' clip-path='url(\"#c){}\")'/>", i + 1)).collect();
+            svg(&format!("{clips}<rect width='1' height='1' clip-path='url(\"#c)0\")'/>"))
+        };
+        assert!(!deep(&chain(MAX_ELEMENT_DEPTH - 2)));
+        assert!(deep(&chain(MAX_ELEMENT_DEPTH)));
     }
 
     #[test]

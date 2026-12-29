@@ -34,6 +34,7 @@ use vectorcraft_doc::NodeId;
 use vectorcraft_doc::canvas::coord_limit;
 
 use crate::option_check;
+use crate::select::past_mark;
 use crate::{Action, Cursor, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey};
 
 pub const ID: &str = "curvatureCircle";
@@ -103,6 +104,8 @@ pub struct CurvatureCircleTool {
     /// The press in progress, where the pointer was pressed: what a release draws.
     press: Option<(Hit, bool)>,
     from: Point,
+    /// Where the pointer is, which can be [`reach`] away from the path: the label shows beside it.
+    raw: Point,
     /// The circles the pointer skips.
     drawn: HashSet<NodeId>,
     /// The selected objects after the last draw with Select Newly Drawn Objects off.
@@ -201,6 +204,7 @@ impl Tool for CurvatureCircleTool {
         if !ev.pos.is_finite() {
             return vec![];
         }
+        self.raw = ev.pos;
         if cx.interaction_doc.is_none() {
             self.forget_unselected(cx);
         }
@@ -330,7 +334,7 @@ impl Tool for CurvatureCircleTool {
                 o.push(Overlay::Anchor { p: c.at, color, filled: true, size: 6.0 });
                 if cx.measurement_labels && self.options.annotate_radius {
                     let star = if c.nominal { "*" } else { "" };
-                    o.push(Overlay::Measure { p: c.at + Vec2::new(cx.tol(12.0), cx.tol(12.0)), text: format!("R: {}{star}", cx.len(r)) });
+                    o.push(Overlay::Measure { p: past_mark(cx, self.raw), text: format!("R: {}{star}", cx.len(r)) });
                 }
             }
             Some(Found::Refused(text, at)) => o.push(Overlay::Label { p: at, text: text.into(), color }),

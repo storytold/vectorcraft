@@ -41,7 +41,7 @@ struct Params {
 }
 
 /// The DXF import options in `p` (the `dxf` object of `document.open` and `file.place`).
-pub(super) fn options(cmd: &str, p: Option<&Value>) -> Result<ImportOptions> {
+pub fn options(cmd: &str, p: Option<&Value>) -> Result<ImportOptions> {
     let d = ImportOptions::default();
     let Some(p) = p.filter(|v| !v.is_null()) else { return Ok(d) };
     if !p.is_object() {
@@ -128,13 +128,15 @@ pub fn import_drawing(bytes: &[u8], o: &ImportOptions, path: Option<&str>) -> st
 /// ([`import_drawing_held`]).
 pub const MAX_HELD_BYTES: usize = 512 << 20;
 
+/// A drawing imported for a preview, the referenced DWG conversions kept for the dialog's later
+/// reads, and why Open and Place refuse the drawing with these options, when they do: a drawing
+/// that can't come in at a set scale is fitted instead, so a preview still shows its art and
+/// references.
+pub type PreviewDrawing = (vectorcraft_cad::Imported, Vec<vectorcraft_cad::dwg::Held>, Option<String>);
+
 /// Import a preview, keeping referenced DWG conversions for the dialog's later reads, up to
 /// [`MAX_HELD_BYTES`] of DXF: Open or Place converts the others again.
-pub fn import_drawing_held(
-    bytes: &[u8],
-    o: &ImportOptions,
-    path: Option<&str>,
-) -> std::result::Result<(vectorcraft_cad::Imported, Vec<vectorcraft_cad::dwg::Held>), String> {
+pub fn import_drawing_held(bytes: &[u8], o: &ImportOptions, path: Option<&str>) -> std::result::Result<PreviewDrawing, String> {
     import_drawing_held_within(bytes, o, path, MAX_HELD_BYTES)
 }
 
@@ -144,7 +146,7 @@ pub(super) fn import_drawing_held_within(
     o: &ImportOptions,
     path: Option<&str>,
     budget: usize,
-) -> std::result::Result<(vectorcraft_cad::Imported, Vec<vectorcraft_cad::dwg::Held>), String> {
+) -> std::result::Result<PreviewDrawing, String> {
     let held = std::cell::RefCell::new(HeldConversions::default());
     let keep = |file: XrefFile| {
         if let XrefFile::Read { bytes, .. } = &file
@@ -158,17 +160,14 @@ pub(super) fn import_drawing_held_within(
         file
     };
     let path = path.map(super::absolute_path);
-    let imported = vectorcraft_cad::import_with(
-        bytes,
-        o,
-        &Xrefs {
-            path: path.as_deref(),
-            read: &|stored, from, max| keep(read_xref(stored, from, max)),
-            given: &|path, max| keep(read_given_xref(path, max)),
-            identity: &file_identity,
-        },
-    )?;
-    Ok((imported, held.into_inner().kept))
+    let xrefs = Xrefs {
+        path: path.as_deref(),
+        read: &|stored, from, max| keep(read_xref(stored, from, max)),
+        given: &|path, max| keep(read_given_xref(path, max)),
+        identity: &file_identity,
+    };
+    let (imported, refused) = vectorcraft_cad::import_or_fitted(bytes, o, &xrefs)?;
+    Ok((imported, held.into_inner().kept, refused))
 }
 
 /// The referenced DWG conversions a preview import holds.

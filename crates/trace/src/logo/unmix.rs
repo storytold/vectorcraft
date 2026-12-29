@@ -264,6 +264,73 @@ pub(crate) fn unmix(pix: &[Px], width: usize, height: usize, classes: &[[f64; 4]
     (planes, residual, switched)
 }
 
+/// Mixes the pixels of opaque flat areas ([`in_flat_area`]) wider than a stroke, and the pixels of their
+/// color joined to them, again without the classes `strokes`, the colors of thin strokes, unless the
+/// class nearest the pixel is one of them. A flat area is no blend, but a color named some levels off it
+/// leaves room for a mix with a stroke's color that comes nearer. So does the speckle of an uneven image:
+/// there each pixel that is not `beside` a stroke ([`super::thin::beside_strokes`]) is mixed again as well,
+/// whichever class is nearest it.
+pub(crate) fn unmix_flat_areas(
+    planes: &mut [Vec<f32>],
+    pix: &[Px],
+    (width, height): (usize, usize),
+    classes: &[[f64; 4]],
+    strokes: std::ops::Range<usize>,
+    beside: Option<&[bool]>,
+) {
+    let mut subs = subsets(classes);
+    subs.retain(|s| !s.idx.iter().take(s.n).any(|c| strokes.contains(c)));
+    // The class nearest a pixel, of the strokes' or of the others, with its squared distance.
+    let nearest = |px: &Px, of_strokes: bool| {
+        let far = |c: &[f64; 4]| (0..4).map(|j| (f64::from(px[j]) - c[j]).powi(2)).sum::<f64>();
+        let near = classes.iter().map(far).enumerate().filter(|(c, _)| strokes.contains(c) == of_strokes);
+        near.map(|(c, d)| (d, c)).min_by(|a, b| a.0.total_cmp(&b.0))
+    };
+    let of_stroke = |px: &Px| nearest(px, true).zip(nearest(px, false)).is_some_and(|(stroke, other)| stroke.0 < other.0);
+    let away_at = |i: usize| beside.and_then(|b| b.get(i)) == Some(&false);
+    let mut to_mix: Vec<bool> = (0..width.saturating_mul(height))
+        .map(|i| {
+            let held = strokes.clone().any(|c| planes.get(c).and_then(|pl| pl.get(i)).is_some_and(|&v| v > 0.0));
+            // (A translucent stroke's color comes near a darker solid one.)
+            held && pix.get(i).is_some_and(|px| px[3] >= 1.0 && (away_at(i) || !of_stroke(px)))
+        })
+        .collect();
+    let around = |i: usize, by: usize| {
+        let (x, y) = (i % width, i / width);
+        (y.saturating_sub(by)..(y + by + 1).min(height))
+            .flat_map(move |yy| (x.saturating_sub(by)..(x + by + 1).min(width)).map(move |xx| yy * width + xx))
+    };
+    let mut mixed: HashMap<[u32; 4], Weights> = HashMap::new();
+    let mut joined: Vec<usize> = Vec::new();
+    // The area is wider than a stroke, and than a pixel of an enlarged picture.
+    let wide = |i: usize| around(i, 2).count() == 25 && around(i, 2).all(|j| in_flat_area(pix, width, height, j % width, j / width));
+    // The wide areas with the pixels joined to them first, then each pixel that no stroke is beside.
+    let starts = [true, false].into_iter().flat_map(|areas| (0..width.saturating_mul(height)).map(move |i| (areas, i)));
+    for (areas, start) in starts {
+        if to_mix.get(start) != Some(&true) || !(if areas { wide(start) } else { away_at(start) }) {
+            continue;
+        }
+        let Some(color) = pix.get(start) else { continue };
+        joined.push(start);
+        while let Some(i) = joined.pop() {
+            let (Some(todo @ true), Some(px)) = (to_mix.get_mut(i), pix.get(i)) else { continue };
+            *todo = false;
+            let Some(near) = nearest(px, false) else { continue };
+            let mix = mixed.entry(px.map(f32::to_bits)).or_insert_with(|| best_mixes(px.map(f64::from), near, &subs).best);
+            for pl in planes.iter_mut() {
+                if let Some(v) = pl.get_mut(i) {
+                    *v = 0.0;
+                }
+            }
+            set_weights(planes, i, mix, 1.0);
+            if !areas {
+                continue;
+            }
+            joined.extend(around(i, 1).filter(|&j| to_mix.get(j) == Some(&true) && pix.get(j).is_some_and(|q| distance(q, color) < PURE)));
+        }
+    }
+}
+
 /// Whether pixel `i` lies on an edge between the two classes of `other`, rather than in an area of
 /// a class of `best` that `other` leaves out. For a class left out that lies between the classes of
 /// `other` on the line between them, a path of pixels from `i` that keeps going toward one class of
@@ -817,6 +884,32 @@ mod tests {
         let pix = vec![[1.0, 0.0, 0.0, 1.0], [0.0, 0.0, 0.0, 0.0]];
         let (pl, _, _) = unmix(&pix, 2, 1, &classes());
         assert_eq!((pl[0][0], pl[2][1]), (1.0, 1.0));
+    }
+
+    /// An orange some levels off its class mixes better from red and yellow. Only a wide opaque area of
+    /// it, with the pixels joined to it, gives up the red of thin strokes, and each pixel that no stroke
+    /// is beside.
+    #[test]
+    fn only_a_wide_opaque_area_gives_up_a_stroke_color() {
+        let classes = [[1.0, 1.0, 0.0, 1.0], [0.95, 0.42, 0.05, 1.0], [1.0, 0.0, 0.0, 1.0], [0.5, 0.0, 0.0, 1.0], [0.0; 4]];
+        let blend = [1.0, 0.45, 0.0, 1.0];
+        let red_left = |size: usize, px: Px, beside: Option<&[bool]>| {
+            // A square with a tail a pixel wide on yellow, and a lone line of the same color below them.
+            let on = |x: usize, y: usize| (3..3 + size).contains(&x) && (2..2 + size).contains(&y) || y == 2 && x > 3 && x < 20 || y == 18;
+            let pix: Vec<Px> = (0..600).map(|i| if on(i % 30, i / 30) { px } else { [1.0, 1.0, 0.0, 1.0] }).collect();
+            let (mut planes, _, _) = unmix(&pix, 30, 20, &classes);
+            // The middle of the square, the tail and the line.
+            let red = |planes: &[Vec<f32>]| [(4, 4), (17, 2), (9, 18)].map(|(x, y)| planes[2][y * 30 + x] > 0.2);
+            assert_eq!(red(&planes), [true; 3], "before, size {size}, {px:?}");
+            unmix_flat_areas(&mut planes, &pix, (30, 20), &classes, 2..3, beside);
+            red(&planes)
+        };
+        assert_eq!(red_left(12, blend, None), [false, false, true]);
+        assert_eq!(red_left(4, blend, None), [true; 3], "an enlarged pixel");
+        assert_eq!(red_left(12, [0.6, 0.0, 0.0, 0.6], None), [true; 3], "a translucent red");
+        let tail: Vec<bool> = (0..600).map(|i| i / 30 == 2).collect();
+        assert_eq!(red_left(4, blend, Some(&tail)), [false, true, false], "a stroke beside the tail only");
+        assert_eq!(red_left(12, blend, Some(&tail)), [false; 3], "a tail joined to a wide area");
     }
 
     #[test]

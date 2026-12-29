@@ -10,24 +10,7 @@ use super::tests_export::{cancel, fields, frame, kind, set, try_confirm, try_set
 use super::*;
 use crate::{Services, VectorcraftApp};
 
-/// An app with a window, where the dialogs open, and tool plug-in `id`, which joins `group` and has
-/// the parameters `params`, installed.
-fn app(id: &str, group: &str, params: Value) -> VectorcraftApp {
-    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
-    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-    install(&mut app, id, group, params);
-    app
-}
-
-fn install(app: &mut VectorcraftApp, id: &str, group: &str, params: Value) {
-    let permissions = json!(["doc.write", "ui.tool"]);
-    let manifest = json!({
-        "id": id, "name": "Ray", "version": "1.0.0", "abi": 1, "api": 8, "kind": "tool", "toolGroup": group, "permissions": permissions, "params": params,
-    });
-    app.session.allow_plugin_grants_from_requests();
-    let data = vectorcraft_format::base64_encode(&wat::parse_str(tpl::tool(&manifest.to_string(), &[("down", "{}"), ("up", "{}")])).unwrap());
-    app.run("plugin.install", json!({"dataBase64": data, "grant": permissions, "replace": true})).unwrap();
-}
+include!("../tests/support/dialogs/tests_plugin_tool.rs");
 
 /// The toolbar slot that holds `tool`.
 fn slot(app: &VectorcraftApp, tool: &str) -> Option<Vec<&'static str>> {
@@ -69,21 +52,6 @@ fn an_installed_tool_joins_the_toolbars_and_a_removed_one_leaves_them() {
     app.run("toolbar.addTool", json!({"tool": tool, "slot": 0})).unwrap();
     assert_eq!(slot(&app, tool).unwrap(), [tool]);
     app.run("plugin.remove", json!({"id": id})).unwrap();
-}
-
-/// Help's results keep a tool with its current name while its plug-in is installed, and lose it when
-/// the plug-in is removed.
-#[test]
-fn a_removed_tool_leaves_the_results_of_help() {
-    let (id, tool) = ("test.ui.tool.help", "plugin.test.ui.tool.help");
-    let mut app = app(id, "rectangle", json!({}));
-    let hits = |found: &Value| found["results"].as_array().unwrap().iter().filter(|hit| hit["kind"] == "tool" && hit["id"] == tool).count();
-    let found = app.run("help.discover.search", json!({"query": tool})).unwrap();
-    assert_eq!(hits(&found), 1, "{found}");
-    app.run("tool.select", json!({"tool": "pen"})).unwrap();
-    assert_eq!(hits(&app.run("help.discover", json!({})).unwrap()), 1);
-    app.run("plugin.remove", json!({"id": id})).unwrap();
-    assert_eq!(hits(&app.run("help.discover", json!({})).unwrap()), 0);
 }
 
 /// Letting go of a tool that stood in for a plug-in's, removed meanwhile, chooses the Selection tool.

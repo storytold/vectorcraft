@@ -1082,45 +1082,6 @@ mod tests {
         assert!(preview_heights.iter().all(|(_, height)| *height >= 64.0), "the preview is an artwork sample: {preview_heights:?}");
     }
 
-    #[test]
-    fn the_narrow_filter_gallery_elides_a_long_word_and_shows_it_on_hover() {
-        use crate::tests::panel_harness::Panel;
-        use craft::ui::contract::tooltip::DELAY;
-
-        const NAME: &str = "Underpainting";
-        let mut app = VectorcraftApp::new(Session::new(), Default::default());
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
-        let mut panel = Panel::new(app, |app, ui| {
-            app.tick(ui.ctx());
-            app.ui(ui);
-        });
-        panel.room(egui::vec2(800.0, 600.0)).frame();
-        panel.app().run("ui.effectGalleryDialog", json!({})).unwrap();
-        panel.frame();
-        panel.frame();
-
-        let start = panel.painted("Cutout").into_iter().next().expect("the Artistic category opens with Cutout");
-        let caption = (0..8)
-            .find_map(|_| {
-                if let Some((rect, _, elided)) = panel.painted_runs(NAME).into_iter().find(|(rect, clip, _)| clip.contains(rect.center())) {
-                    assert!(elided, "the gallery cuts the word at the end of the line");
-                    return Some(rect);
-                }
-                panel.scroll_at(start.center(), -90.0);
-                None
-            })
-            .expect("Underpainting can scroll into view in the Artistic grid");
-
-        let whole = |panel: &Panel| panel.painted_runs(NAME).iter().filter(|(_, _, elided)| !elided).count();
-        let before = whole(&panel);
-        panel.frame_with(vec![egui::Event::PointerMoved(caption.center())]);
-        panel.advance(DELAY + 0.1);
-        panel.frame();
-        panel.frame();
-        assert!(whole(&panel) > before, "hovering the elided caption shows the full word");
-    }
-
     /// The bounds of the first accessibility node named `label` (and of `role`, when given), in `window` points, at
     /// `scale` pixels to a point.
     fn bounds(app: &mut VectorcraftApp, window: egui::Rect, scale: f32, label: &str, role: Option<egui::accesskit::Role>) -> Option<egui::Rect> {
@@ -1653,11 +1614,11 @@ mod tests {
         let ctx = panel.ctx().clone();
         let dialogs = panel.app().dialogs().unwrap();
         let before = layer_colors(&panel);
-        assert_eq!(before, [Some("#4da6ff".to_owned()), Some("#4da6ff".to_owned())]);
+        assert_eq!(before, [Some("#0000ff".to_owned()), Some("#0000ff".to_owned())]);
 
         let picker = press_swatch(&mut panel);
         let opened = crate::tests::picks::open_dialogs(&panel.app()).into_iter().find(|dialog| dialog.id == picker).unwrap();
-        assert_eq!(opened.fields.unwrap()["color"], "#4da6ff");
+        assert_eq!(opened.fields.unwrap()["color"], "#0000ff");
         dialogs.with(|host| host.set_json_field(&ctx, picker, "color", json!("#204060"))).unwrap();
         assert!(dialogs.with(|host| host.cancel_by_id(&ctx, picker)));
         panel.frame();
@@ -1893,7 +1854,8 @@ mod tests {
                 }
             }
             pick(&mut panel, picker, "#204060");
-            assert_eq!(panel.app().ui.status.contains(changed), refuses, "{}", panel.app().ui.status);
+            let refused = panel.app().ui.status.contains(changed);
+            assert_eq!(refused, refuses, "{}", panel.app().ui.status);
             (layer_colors(&panel), default)
         };
         let filter = |key: &str| ("filter", json!(key));
