@@ -556,9 +556,10 @@ fn fill_below(
     let stroke = if facts.leaning_pen { None } else { stroked_only(n) };
     for (i, (below, under)) in kept.iter().enumerate().rev().take(MAX_LINES_BETWEEN + 1) {
         let found = match groups.get(&below.id) {
-            // Each stroke taken off the line replaces its own glyph's fill, and with text knockout on the
-            // strokes before it too.
             Some(fill) => {
+                // Each stroke taken off the line replaces its own glyph's fill, and with text knockout on the
+                // strokes before it too. With text knockout off, strokes of different glyphs that overlap
+                // replace each other in the group as well: `Builder::overlaps_note` warns of such overlaps.
                 let replaces = facts.over == Some(*fill) && lines.get(fill).is_some_and(|line| stroke_replaces_fill(line, facts, true));
                 if replaces { Some(Pair::Element) } else { None }
             }

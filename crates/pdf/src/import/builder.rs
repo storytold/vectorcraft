@@ -246,11 +246,13 @@ impl<'p> Builder<'p> {
         id
     }
 
-    /// The id of a group made of finished art, which counts against the import's objects. `None`: no
-    /// objects or no memory are left.
+    /// Allocates an ID for an optional group of finished art and spends one object on success.
+    /// Returns `None` if the group cannot fit, preserving the import's memory and object budgets.
     pub(super) fn group_id(&mut self) -> Option<NodeId> {
         let left = self.objects_left.checked_sub(1)?;
+        let before = (self.room, self.objects_left, self.split_objects_left);
         if self.out_of_memory_for(1) {
+            (self.room, self.objects_left, self.split_objects_left) = before;
             return None;
         }
         self.objects_left = left;
@@ -5096,6 +5098,29 @@ mod tests {
         let out = f(&mut b);
         TEST_MAX_KEPT_LENGTH.set(old);
         out
+    }
+
+    #[test]
+    fn an_optional_group_only_spends_an_object_if_it_fits() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+        with_builder(16, usize::MAX, |b| {
+            b.split_objects_left = 4;
+            let (objects, split_objects) = (b.objects_left, b.split_objects_left);
+            b.most_objects = objects + split_objects;
+            b.room = Some(Room::new(1, OBJECT_MEMORY));
+            b.id();
+
+            with_free(Some(SPARE_MEMORY), None, || {
+                assert!(b.group_id().is_none());
+                assert_eq!((b.objects_left, b.split_objects_left), (objects, split_objects));
+                assert!(!b.out_of_memory());
+            });
+            with_free(Some(SPARE_MEMORY + OBJECT_MEMORY), None, || {
+                assert!(b.group_id().is_some());
+                assert_eq!((b.objects_left, b.split_objects_left), (objects - 1, split_objects));
+            });
+        });
     }
 
     /// A soft mask needs memory for its whole copy before any of its objects get fresh ids.

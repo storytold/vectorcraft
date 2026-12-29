@@ -1145,8 +1145,8 @@ fn read_pages(
             let outlined_lines = std::mem::take(&mut b.outlined_lines);
             let mut full = false;
             let mut ids = || {
-                let id = b.group_id();
-                full |= id.is_none();
+                let id = if full { None } else { b.group_id() };
+                full = id.is_none();
                 id
             };
             crate::import_lines::rebuild(art, &lines, &pages, &outlined_lines, &mut ids);
