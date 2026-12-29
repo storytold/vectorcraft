@@ -34,6 +34,9 @@ fn a_style_refuses_a_text_range_that_is_not_whole_numbers() {
         s.execute(&new, &json!({"name": "First", "id": id})).unwrap();
         assert_eq!(size(&s, "Saved"), size(&s, "First"), "{kind}");
         assert_ne!(size(&s, "Saved"), size(&s, "Large"), "{kind}");
+        // Without a usable `end`, a style takes the look at `start`, here the last of the small characters.
+        s.replay(&redefine, &json!({"name": "Large", "id": id, "start": 3, "end": "6"})).unwrap();
+        assert_eq!(size(&s, "Large"), size(&s, "First"), "{kind}");
     }
 }
 

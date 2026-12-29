@@ -1278,6 +1278,62 @@ fn a_number_given_as_another_type_is_refused_and_a_saved_step_plays() {
     assert_eq!(s.doc().unwrap().selection.objects, [crate::NodeId(id)]);
 }
 
+/// An index or a count that is negative or written with a decimal point is refused and changes nothing. A saved step with
+/// one plays with the default.
+#[test]
+fn an_index_or_count_that_is_not_whole_is_refused_and_a_saved_step_plays() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 100, "height": 100, "artboards": 2})).unwrap();
+    let shape = |x: i32| json!({"x": x, "y": x, "width": 10, "height": 10});
+    let ids: Vec<Value> = [0, 20, 60].map(|x| s.execute("shape.rectangle", &shape(x)).unwrap()["id"].clone()).into();
+    s.execute("select.set", &json!({"ids": ids})).unwrap();
+    let doc = s.doc().unwrap().doc.clone();
+    let undo = s.doc().unwrap().history.undo.len();
+    let align = json!({"horizontal": "left", "to": "artboard"});
+    let harmony = json!({"color": "#3a7bd5", "rule": "triad"});
+    for (cmd, base, key) in [
+        ("object.align", &align, "artboard"),
+        ("object.distribute", &align, "artboard"),
+        ("object.distributeSpacing", &json!({"axis": "horizontal", "to": "artboard"}), "artboard"),
+        ("swatch.move", &json!({"name": "White"}), "to"),
+        ("color.harmony", &harmony, "steps"),
+    ] {
+        for v in [json!(-1), json!(0.5), json!(1.0)] {
+            let mut p = base.clone();
+            p[key] = v;
+            let error = s.execute(cmd, &p).unwrap_err().to_string();
+            assert!(error.contains(&format!("`{key}` must be a whole number")), "{cmd} {p}: {error}");
+        }
+    }
+    assert_eq!(s.doc().unwrap().doc, doc);
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+    let with = |base: &Value, key: &str, v: Value| {
+        let mut p = base.clone();
+        p[key] = v;
+        p
+    };
+    let default = s.execute("color.harmony", &harmony).unwrap();
+    assert_eq!(s.replay("color.harmony", &with(&harmony, "steps", json!(-1))).unwrap(), default);
+    let six = s.execute("color.harmony", &with(&harmony, "steps", json!(6))).unwrap();
+    assert_eq!(six["grid"][0].as_array().map(Vec::len), Some(13));
+    let place = |s: &Session| s.doc().unwrap().doc.swatches.iter().position(|w| w.name == "White").unwrap();
+    s.replay("swatch.move", &json!({"name": "White", "to": 1.0})).unwrap();
+    assert_eq!(place(&s), s.doc().unwrap().doc.swatches.len() - 1);
+    s.execute("swatch.move", &json!({"name": "White", "to": 1})).unwrap();
+    assert_eq!(place(&s), 1);
+    // The objects are on the first artboard, which a saved step without a usable index aligns them to.
+    let left = |s: &Session| {
+        let d = &s.doc().unwrap().doc;
+        d.node(crate::NodeId(ids[2].as_u64().unwrap())).unwrap().geometric_bounds().unwrap().x0
+    };
+    let boards: Vec<f64> = s.doc().unwrap().doc.artboards.iter().map(|a| a.rect.x0).collect();
+    assert_eq!(boards.len(), 2);
+    s.replay("object.align", &with(&align, "artboard", json!(-1))).unwrap();
+    assert_eq!(left(&s), boards[0]);
+    s.execute("object.align", &with(&align, "artboard", json!(1))).unwrap();
+    assert_eq!(left(&s), boards[1]);
+}
+
 /// A null `onLayer` keeps its own meaning: the shape is drawn normally on the active layer, outside
 /// the group in isolation mode, and isolation mode is still on afterwards.
 #[test]

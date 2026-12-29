@@ -12,7 +12,9 @@ use vectorcraft_doc::{Document, ImageBlob, NodeId, Selection};
 use super::graph::{follow_wedge_shades, recolor_with_wedge_labels, wedge_shades};
 use super::library::{SwatchTarget, add_swatches};
 use super::paint::paint_from;
-use super::{CommandSpec, Result, Session, bad, bool_or, check_numbers, check_switches, cmd, color_value, has_doc, index, ok, switch_or, text_param};
+use super::{
+    CommandSpec, Result, Session, bad, bool_or, check_numbers, check_switches, cmd, color_value, has_doc, ok, recorded_index, switch_or, text_param,
+};
 use crate::EngineError;
 use crate::session::EditValidation;
 
@@ -695,7 +697,7 @@ fn swatch_move(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "swatch.move";
     check_numbers(p, &["to"], C)?;
     let names = names_param(p, C)?;
-    let to = p.get("to").and_then(Value::as_u64).map(index);
+    let to = recorded_index(p, "to", C)?;
     let group = optional_swatch_text(p, "group", C)?.map(str::to_string);
     let moved = names.len();
     s.edit("Move Swatch", |d, _| {
