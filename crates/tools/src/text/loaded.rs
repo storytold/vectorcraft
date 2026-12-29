@@ -40,9 +40,9 @@ impl LoadedText {
         self.press.is_some()
     }
 
-    /// Whether the type it came from is still in the document and can thread.
+    /// Whether the source type is editable and can thread.
     pub(crate) fn has_source(self, cx: &ToolContext) -> bool {
-        cx.doc.node(self.from).is_some_and(is_threadable)
+        cx.doc.is_editable(self.from) && cx.doc.node(self.from).is_some_and(is_threadable)
     }
 
     /// The text as it was before the press that places it.

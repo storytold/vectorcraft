@@ -531,8 +531,8 @@ impl Tool for TypeTool {
     /// Editing ends when a command takes the text out of the selection (Deselect, another object
     /// picked in the Layers panel) or removes it. After an Undo that takes back a list typed
     /// characters started, the caret goes on after the characters, and after its Redo the caret
-    /// goes before the paragraph's text. Text loaded from a port is dropped when the type it came
-    /// from is gone.
+    /// goes before the paragraph's text. Text loaded from a port drops when its source type is
+    /// gone, locked or hidden.
     fn after_command(&mut self, cx: &ToolContext) -> Vec<Action> {
         self.loaded = self.loaded.filter(|text| text.has_source(cx));
         self.after_typed_list(cx);

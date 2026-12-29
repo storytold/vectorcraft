@@ -2502,7 +2502,7 @@ impl Tool for SelectionTool {
         matches!(self.state, State::Loaded(text) if !text.pressed()) && !self.guide.busy()
     }
 
-    /// Text loaded from a port is dropped when a command took away the type it came from.
+    /// Text loaded from a port drops when its source type is gone, locked or hidden.
     fn after_command(&mut self, cx: &ToolContext) -> Vec<Action> {
         if matches!(self.state, State::Loaded(text) if !text.has_source(cx)) {
             self.state = State::Idle;

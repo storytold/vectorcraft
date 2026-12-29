@@ -29,30 +29,18 @@ fn right_alt_state_at_the_chord() {
 /// the port or the one that places the text is held, they wait.
 #[test]
 fn shortcuts_run_while_text_is_loaded_and_wait_while_it_is_placed() {
-    use vectorcraft_doc::NodeKind;
-    use vectorcraft_tools::text::{Port, port_centre};
     use vectorcraft_tools::{Cursor, Mods, PointerEvent, PointerKind};
 
     use crate::canvas::{busy_tool, dispatch};
 
     for tool in ["selection", "type"] {
-        let mut app = new_app();
-        let text = json!({"x": 20, "y": 20, "text": "Words that overflow the frame. ".repeat(4), "size": 20, "area": {"width": 100, "height": 40}});
-        let id = NodeId(app.session.execute("text.create", &text).unwrap()["id"].as_u64().unwrap());
-        app.session.execute("select.set", &json!({"ids": [id.0]})).unwrap();
-        app.select_tool(tool);
-        let ctx = ready(&mut app);
-        focus_canvas(&mut app, &ctx);
+        let (mut app, ctx, id) = app_with_overflowing_type(tool);
         let view = app.view_info();
-        let port = {
-            let NodeKind::Text(t) = &app.session.doc().unwrap().doc.node(id).unwrap().kind else { panic!("expected type") };
-            port_centre(t, Port::Out, 1.0 / view.zoom).unwrap()
-        };
         let empty = craft_geom::Point::new(150.0, 150.0);
 
-        dispatch(&mut app, &PointerEvent::new(PointerKind::Down, port.x, port.y), view);
+        on_its_port(&mut app, id, PointerKind::Down);
         assert!(busy_tool(&app), "{tool}: the press on the port is held");
-        dispatch(&mut app, &PointerEvent::new(PointerKind::Up, port.x, port.y), view);
+        on_its_port(&mut app, id, PointerKind::Up);
         assert_eq!(app.session.cursor(empty, Mods::default(), view), Cursor::LoadedText, "{tool}");
         assert!(!busy_tool(&app), "{tool}: no press is held");
 
@@ -63,13 +51,44 @@ fn shortcuts_run_while_text_is_loaded_and_wait_while_it_is_placed() {
 
         key_frame(&mut app, &ctx, typed(Key::P, Modifiers::NONE, "p"));
         assert_eq!(app.session.tool_id(), "pen", "{tool}: P chooses the Pen");
+    }
+}
 
-        // A command that takes away the type the text came from drops the text.
-        app.select_tool(tool);
-        for kind in [PointerKind::Down, PointerKind::Up] {
-            dispatch(&mut app, &PointerEvent::new(kind, port.x, port.y), view);
-        }
-        assert!(app.session.tool_holds_loaded_text(), "{tool}: loaded again");
+/// An app with `tool` chosen and area type selected that holds more text than fits, its context, whose canvas has the
+/// keyboard, and the type.
+fn app_with_overflowing_type(tool: &str) -> (VectorcraftApp, egui::Context, NodeId) {
+    let mut app = new_app();
+    let text = json!({"x": 20, "y": 20, "text": "Words that overflow the frame. ".repeat(4), "size": 20, "area": {"width": 100, "height": 40}});
+    let id = NodeId(app.session.execute("text.create", &text).unwrap()["id"].as_u64().unwrap());
+    app.session.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    app.select_tool(tool);
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    (app, ctx, id)
+}
+
+/// Sends the pointer event `kind` on the out port of area type `id`.
+fn on_its_port(app: &mut VectorcraftApp, id: NodeId, kind: vectorcraft_tools::PointerKind) {
+    use vectorcraft_tools::text::{Port, port_centre};
+    let view = app.view_info();
+    let port = {
+        let vectorcraft_doc::NodeKind::Text(t) = &app.session.doc().unwrap().doc.node(id).unwrap().kind else { panic!("expected type") };
+        port_centre(t, Port::Out, 1.0 / view.zoom).unwrap()
+    };
+    crate::canvas::dispatch(app, &vectorcraft_tools::PointerEvent::new(kind, port.x, port.y), view);
+}
+
+/// A command that deletes or locks the type the loaded text came from drops the text. Deselecting the type and a
+/// canceled preview of its deletion keep the text loaded.
+#[test]
+fn loaded_text_is_dropped_with_the_type_it_came_from() {
+    use vectorcraft_tools::PointerKind;
+
+    for tool in ["selection", "type"] {
+        let (mut app, _, id) = app_with_overflowing_type(tool);
+        on_its_port(&mut app, id, PointerKind::Down);
+        on_its_port(&mut app, id, PointerKind::Up);
+        assert!(app.session.tool_holds_loaded_text(), "{tool}: loaded");
         app.session.execute("select.none", &json!({})).unwrap();
         assert!(app.session.tool_holds_loaded_text(), "{tool}: the type is still there");
         app.session.execute("select.set", &json!({"ids": [id.0]})).unwrap();
@@ -81,6 +100,14 @@ fn shortcuts_run_while_text_is_loaded_and_wait_while_it_is_placed() {
         app.session.preview("edit.clear", &json!({})).unwrap();
         app.session.commit_interaction().unwrap();
         assert!(!app.session.tool_holds_loaded_text(), "{tool}: the type is gone");
+
+        app.session.execute("edit.undo", &json!({})).unwrap();
+        app.session.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        on_its_port(&mut app, id, PointerKind::Down);
+        on_its_port(&mut app, id, PointerKind::Up);
+        assert!(app.session.tool_holds_loaded_text(), "{tool}: loaded again");
+        app.session.execute("object.lock", &json!({})).unwrap();
+        assert!(!app.session.tool_holds_loaded_text(), "{tool}: the type is locked");
     }
 }
 
