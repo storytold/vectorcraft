@@ -20,7 +20,9 @@ pub(crate) use vectorcraft_graph::{
     rows_showing_series_paint, series_drawn_designs, series_group_marks, series_group_marks_where, series_groups_among, series_marks_in,
     series_object_opacity_differs, shown_paint, shown_stroke_style, top_overprint_changed, update_kept_labels, wedge_shades, without_bands,
 };
-pub use vectorcraft_graph::{MAX_GRAPH_DATA_FILE, calculated_axes, graph_cell_text, graph_data_from_grid, graph_data_text, graph_grid_from_text};
+pub use vectorcraft_graph::{
+    MAX_GRAPH_DATA_FILE, calculated_axes, graph_block_from_text, graph_cell_text, graph_data_from_grid, graph_data_text, graph_grid_from_text,
+};
 
 #[cfg(test)]
 use vectorcraft_doc::default_series_color;

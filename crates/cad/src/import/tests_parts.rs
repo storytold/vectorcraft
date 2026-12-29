@@ -201,6 +201,38 @@ fn an_owned_file_changed_by_a_batch_callback_is_rejected() {
     assert_eq!(result.unwrap_err(), SourceError::Changed.to_string());
 }
 
+/// A block that keeps no more of a referenced drawing's entities has the ones so far. When the file changed by
+/// then, that is an error all the same.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn a_reference_that_changed_is_an_error_also_when_the_rest_is_not_kept() {
+    let block = [(0, "BLOCK"), (8, "0"), (2, "Plan"), (70, "0"), (10, "0"), (20, "0"), (0, "ENDBLK")];
+    let host = file(&[("BLOCKS", &block), ("ENTITIES", &LINE)]);
+    let read = |changes: bool| {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("plan.dxf");
+        std::fs::write(&path, lines(3)).unwrap();
+        let open = OpenFile::open(&path).unwrap();
+        let parts = Parts::read_owned(XrefData::Disk(Arc::new(open)), NO_ROOM).unwrap();
+        let tags = craft_dxf::parse(&host).unwrap();
+        let mut d = reader::Drawing::read(craft_dxf::model::Document::read(&tags));
+        let mut def = d.blocks.remove("PLAN").unwrap();
+        def.batches = Some(&parts);
+        let mut seen = 0;
+        let mut conv = entity::Converter::new(d.refs.clone(), Default::default(), Default::default());
+        let items = conv.block_items("Plan", &def, |_, _| {
+            seen += 1;
+            if changes && seen == 2 {
+                std::fs::write(&path, lines(5)).unwrap();
+            }
+            seen < 2
+        });
+        (items.map(|items| items.len()), seen)
+    };
+    assert_eq!(read(false), (Ok(1), 2));
+    assert_eq!(read(true), (Err(SourceError::Changed.to_string()), 2));
+}
+
 /// A referenced drawing whose file changes before all its entities are read ends the import with an error
 /// that names it, and one that changes while it is first read is left out.
 #[cfg(not(target_family = "wasm"))]

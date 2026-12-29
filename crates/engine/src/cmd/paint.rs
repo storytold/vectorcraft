@@ -3045,7 +3045,7 @@ fn set_part_and_props(s: &mut Session, command: &str, params: &Value, props: ser
 /// edit or changes nothing. During an interaction, whose edits record no step, a refusal puts back
 /// the document and selection `f` started from, and the interaction's step names its objects as it
 /// did before `f`.
-fn edits_as_one(s: &mut Session, f: impl Fn(&mut Session) -> Result<Value>) -> Result<Value> {
+pub(super) fn edits_as_one(s: &mut Session, f: impl Fn(&mut Session) -> Result<Value>) -> Result<Value> {
     if !s.previewing && super::typing_in_progress(s) {
         let mut unchanged = false;
         s.check_before_edit(|s| {

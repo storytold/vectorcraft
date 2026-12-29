@@ -71,7 +71,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Other Library…",
             ["Window", "Graphic Style Libraries"],
             None,
-            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load a .vcstyles library, or the graphic styles of any document VectorCraft opens (see document.formats), for the library panel (Window → Graphic Style Libraries lists it until the app quits; a file of the user library folder, or a file with the same extension and bytes as one there, opens as that User Defined library; a .ai or EPS style painting with one of the file's gradients by name takes it at the style's angle, fitted to each object it is applied to, VectorCraft's own placement; a .ai or EPS whose style list names styles none of which can be read is refused with its import notes; a brush whose art graphicStyle.saveLibrary would refuse is left out, and adding its style warns when the document has no brush of that name) → {library: id, name, count, warnings: [the document's import notes, those of what was left out first (none for a .vcstyles file); path finds the files an SVG, DXF or DWG links to]}",
+            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load a .vcstyles library, or the graphic styles of any document VectorCraft opens (see document.formats), for the library panel (Window → Graphic Style Libraries lists it until the app quits; a file of the user library folder, or a file with the same extension and bytes as one there, opens as that User Defined library; a .ai or EPS style painting with one of the file's gradients by name takes it at the style's angle, fitted to each object it is applied to, VectorCraft's own placement; a .ai or EPS whose style list names styles none of which can be read is refused with its import notes; a brush whose art graphicStyle.saveLibrary would refuse is left out, and adding its style warns when the document has no brush of that name) → {library: id, name, count, warnings: [import notes, those of what was left out first; path finds the files an SVG, DXF or DWG links to]}",
             always,
             load
         ),
@@ -80,7 +80,7 @@ pub fn specs() -> Vec<CommandSpec> {
 
 impl LibraryFile for StyleLibrary {
     const EXTS: &'static [&'static str] = &[STYLES_EXT];
-    fn read(bytes: &[u8], stem: &str) -> std::result::Result<Self, String> {
+    fn read(bytes: &[u8], stem: &str) -> std::result::Result<(Self, Vec<String>), String> {
         read_library(&String::from_utf8_lossy(bytes), stem)
     }
     fn name(&self) -> &str {
@@ -89,11 +89,14 @@ impl LibraryFile for StyleLibrary {
 }
 
 /// The library in the `.vcstyles` file `text` (called `name` when it has no name), without the
-/// brushes a library can't hold.
-fn read_library(text: &str, name: &str) -> std::result::Result<StyleLibrary, String> {
-    let mut lib = style_libs::read(text, name)?;
-    brushes::tidy(&mut lib);
-    Ok(lib)
+/// brushes a library can't hold, and notes about what its pattern and brush art lost.
+fn read_library(text: &str, name: &str) -> std::result::Result<(StyleLibrary, Vec<String>), String> {
+    let (lib, lost) = vectorcraft_doc::lost::counting(|| {
+        let mut lib = style_libs::read(text, name)?;
+        brushes::tidy(&mut lib);
+        Ok::<_, String>(lib)
+    });
+    Ok((lib?, lost.notes()))
 }
 
 /// User Defined and loaded graphic style libraries.
@@ -282,7 +285,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, format!("`{}` has no graphic styles to apply", lib.name)));
     }
     let undo_before = s.doc()?.history.undo.len();
-    let (placed, kept_shapes) = add_plain(s, &lib, &picked)?;
+    let (placed, changed, kept_shapes) = add_plain(s, &lib, &picked)?;
     let mut out = json!({
         "library": shown_library_id(s, &info.id),
         "added": placed.iter().filter(|(_, added)| *added).map(|(name, _)| name).collect::<Vec<_>>(),
@@ -290,7 +293,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     });
     let missing = brushes::missing(&s.doc()?.doc, placed.iter().map(|(name, _)| name.as_str()));
     let missing = missing.iter().map(|b| format!("The brush `{b}` is missing, so the strokes that use it are drawn without it"));
-    let warnings: Vec<String> = missing.chain(kept_shapes.map(str::to_string)).collect();
+    // A style the document has can still bring back its missing brush from the library.
+    let lost = if changed { s.style_libraries.notes(&info.id) } else { &[] };
+    let warnings: Vec<String> = lost.iter().cloned().chain(missing).chain(kept_shapes.map(str::to_string)).collect();
     if !warnings.is_empty() {
         out["warning"] = json!(warnings.join("; "));
         out["warningDetails"] = json!(warnings);
@@ -315,9 +320,9 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 /// The names of styles in the document, with whether each was added.
 type PlacedStyles = Vec<(String, bool)>;
 
-/// The names of the styles `picked` of `lib` in the document, with whether each was added, and the
-/// warning when type in the patterns added keeps its wrap shapes.
-fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> Result<(PlacedStyles, Option<&'static str>)> {
+/// The names of the styles `picked` of `lib` in the document, with whether each was added, whether a
+/// style or a brush was added, and the warning when type in the patterns added keeps its wrap shapes.
+fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> Result<(PlacedStyles, bool, Option<&'static str>)> {
     let d = &s.doc()?.doc;
     let mut brushes = Brushes::new(d, lib);
     let (existing, mut renamed) = loop {
@@ -356,7 +361,7 @@ fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> R
         }
     };
     if existing.iter().all(Option::is_some) && !brushes.has_additions() {
-        return Ok((existing.into_iter().flatten().map(|name| (name, false)).collect(), None));
+        return Ok((existing.into_iter().flatten().map(|name| (name, false)).collect(), false, None));
     }
     s.edit("Add to Graphic Styles", |d, _| {
         let mut wrap = AddedWrap::new();
@@ -374,7 +379,7 @@ fn add_plain(s: &mut Session, lib: &StyleLibrary, picked: &[&GraphicStyle]) -> R
             })
             .collect();
         brushes.store(d);
-        Ok((placed, wrap.note()))
+        Ok((placed, true, wrap.note()))
     })
 }
 
@@ -514,7 +519,11 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
         // is a document.
         let text = (!matches!(held, Source::File(_))).then_some(held.head()).and_then(|bytes| std::str::from_utf8(bytes).ok());
         match text.filter(|t| style_libs::sniff(t)) {
-            Some(t) => read_library(t, stem(file)).map_err(|e| bad(C, e)),
+            Some(t) => {
+                let (library, notes) = read_library(t, stem(file)).map_err(|e| bad(C, e))?;
+                warnings = notes;
+                Ok(library)
+            }
             None => {
                 let mut loaded = super::fileio::load_library_document(file, held, p, C)?;
                 if loaded.preview_only {

@@ -434,7 +434,8 @@ fn shape_builder_merge_leaves_a_locked_group_member() {
     assert!((area(&s, merged) - 10000.0).abs() < 1.0, "A whole: {}", area(&s, merged));
 }
 
-/// In a clip group, the clipping path stays and the merged shape stays inside the group.
+/// Members of a clip group merge as the clipping path shows them, and the merged shape stays inside
+/// the group, whose clipping path stays.
 #[test]
 fn shape_builder_merge_keeps_a_clip_groups_clipping_path() {
     let mut s = session();
@@ -442,12 +443,13 @@ fn shape_builder_merge_keeps_a_clip_groups_clipping_path() {
     let m = rect(&mut s, 0.0, 0.0, 120.0, 100.0);
     s.execute("select.set", &json!({"ids": [a.0, b.0, m.0]})).unwrap();
     let g = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
-    let r = s.execute("shapeBuilder.merge", &json!({"ids": [g.0], "points": [[25, 50], [125, 50]]})).unwrap();
+    let r = s.execute("shapeBuilder.merge", &json!({"ids": [a.0, b.0], "points": [[25, 50], [110, 50]]})).unwrap();
     let merged = NodeId(r["merged"].as_u64().unwrap());
     let gn = node(&s, g);
     let NodeKind::Group { children, clip: true } = &gn.kind else { panic!("a clip group: {:?}", gn.kind) };
     assert_eq!(vectorcraft_doc::split_clipping_path(children).map(|(c, _)| c.id), Some(m), "the clipping path");
     assert_eq!(parent(&s, merged), Some(g));
+    assert!((area(&s, merged) - 12000.0).abs() < 1.0, "the part the mask shows: {}", area(&s, merged));
 }
 
 /// A group goes when deleting regions leaves it empty, and stays while anything is left in it.
@@ -791,6 +793,23 @@ fn shape_builder_merges_a_large_selection_on_another_thread() {
     assert!(undated(&s) == undated(&direct), "the same document as the command gives");
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(layer_children(&s), 40, "one undo step");
+}
+
+/// A find that does not select reads the document while the merge is computed, and leaves it pending.
+#[test]
+fn a_find_that_only_counts_leaves_a_merge_pending() {
+    let v = ViewInfo::default();
+    let mut s = session();
+    square_row(&mut s);
+    click_row(&mut s, v);
+    for (find, params) in [("document.find", json!({"kind": "group"})), ("art.find", json!({})), ("art.find", json!({"mode": "preview"}))] {
+        s.execute(find, &params).unwrap();
+        assert!(s.tool_editing(), "{find} {params}");
+        assert_eq!(layer_children(&s), 40, "{find} {params}");
+    }
+    s.execute("art.find", &json!({"mode": "replace"})).unwrap();
+    assert!(!s.tool_editing(), "a find that selects takes the merge first");
+    assert_eq!(layer_children(&s), 41);
 }
 
 /// What comes after a click whose merge is being computed on another thread waits for the merge
@@ -2134,9 +2153,10 @@ fn shape_builder_closes_open_paths_by_the_fill_rows_that_draw() {
         );
         let r = s.execute("shapeBuilder.regions", &json!({"openFilledAsClosed": false})).unwrap();
         assert_eq!((r["regions"].as_array().unwrap().len(), r["lines"].as_array().unwrap().len()), (0, 1), "{what}, option off: {r}");
-        let n = node(&s, p);
         for on in [true, false] {
-            let inputs = vectorcraft_tools::builder::merge_inputs(&s.doc().unwrap().doc, &[&n], on);
+            let d = &s.doc().unwrap().doc;
+            let (shapes, leaves) = vectorcraft_tools::builder::shape_builder_shapes(d, &[p], on);
+            let inputs = vectorcraft_tools::builder::merge_inputs(d, &leaves, &shapes, on);
             assert_eq!(inputs.iter().map(|i| i.fill_closes).collect::<Vec<_>>(), vec![closes && on], "{what}, option {on}");
         }
         let merged = s.execute("shapeBuilder.merge", &json!({"points": [[75, 25]]}));

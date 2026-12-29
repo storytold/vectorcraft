@@ -20,7 +20,11 @@ pub fn export_with_report(doc: &Document, opts: &PdfOptions) -> Result<ExportRep
     let (report, fallback) = crate::output::in_document_spaces(doc, || {
         with_lobe_fallback(|| {
             write::guard(|| {
-                leaving_out_undecodable(doc, |left_out| grouping_masked_pages(|masked| export_with_report_inner(doc, opts, left_out, masked)))
+                leaving_out_undecodable(doc, |left_out| {
+                    splitting_resources(&opts.settings, |split| {
+                        grouping_masked_pages(|masked| export_with_report_inner(doc, opts, left_out, masked, split))
+                    })
+                })
             })
         })
     });
@@ -68,11 +72,35 @@ pub(crate) fn grouping_masked_pages<T>(mut write: impl FnMut(&mut HashSet<usize>
     }
 }
 
+/// Run `write` (a whole PDF with `set`), and run it again with `true` when it fails because a dictionary
+/// has more entries than a file of its version holds: then the objects of a page with that many
+/// gradients, patterns or images are written in several forms, each with its own resources
+/// ([`Exporter::split_resources`]).
+fn splitting_resources<T>(set: &PdfSettings, mut write: impl FnMut(bool) -> Result<T, PdfError>) -> Result<T, PdfError> {
+    let too_long = |e: &PdfError| matches!(e, PdfError::Write(e) if e.contains("TooLongDictionary"));
+    match write(false) {
+        Err(e) if too_long(&e) => {}
+        done => return done,
+    }
+    write(true).map_err(|e| if too_long(&e) { too_many_resources(set) } else { e })
+}
+
+/// The error for a file with `set` in which an object, or a knockout group, whose objects stay in one
+/// form, has too many gradients, patterns or images for one resource dictionary.
+pub(crate) fn too_many_resources(set: &PdfSettings) -> PdfError {
+    let label = if set.standard == Standard::None { set.compatibility.label() } else { set.standard.label() };
+    PdfError::BadSetting(format!(
+        "{label} files hold up to 4,095 gradients, patterns or images in one object or knockout group, and one in the artwork has more: divide it, or choose PDF 1.5 or later without a standard"
+    ))
+}
+
+/// `split`: see [`splitting_resources`].
 fn export_with_report_inner(
     doc: &Document,
     opts: &PdfOptions,
     left_out: &mut HashSet<String>,
     masked: &mut HashSet<usize>,
+    split: bool,
 ) -> Result<Option<ExportReport>, PdfError> {
     let set = &opts.settings;
     let profiles = ActiveProfiles::default();
@@ -123,8 +151,9 @@ fn export_with_report_inner(
     let display_doc_title = opts.display_doc_title || opts.title.as_deref().is_some_and(|title| !title.trim().is_empty());
     let mut w = Writer::new(doc, set, &title, created_at, doc.color_mode == vectorcraft_doc::ColorMode::Cmyk)?;
     w.masked_pages = masked.clone();
-    // The run that groups them follows one that reported every page: its progress would start over.
-    let reports = masked.is_empty();
+    // The run that groups them, or that divides the objects into forms, follows one that reported every
+    // page: its progress would start over.
+    let reports = masked.is_empty() && !split;
     // Preserve Editing: the native document as an embedded file (`check` refused PDF/A with it).
     let mut warnings = vec![];
     let mut settings: Vec<String> = set.warnings(&profiles).into_iter().map(|w| w.message).collect();
@@ -152,6 +181,7 @@ fn export_with_report_inner(
     }
 
     let mut ex = Exporter::new(doc, set);
+    ex.split_resources = split;
     ex.non_printing = set.include_non_printing || set.create_layers;
     ex.out = w.out.clone();
     ex.left_out = left_out.clone();
@@ -234,7 +264,7 @@ fn export_with_report_inner(
     w.absorb(ex);
     let (bytes, more, catalog) = match w.finish(left_out, display_doc_title) {
         Ok(done) => done,
-        Err(e) => return Err(writer_error(doc, opts, left_out, &long, e)),
+        Err(e) => return Err(writer_error(doc, opts, (left_out, split), &long, e)),
     };
     let bytes = crate::forms::finish(bytes, doc, set, layers, overprinted, invisible)?;
     // After the layers' forms are marked as optional content, which artifacts stay inside.
@@ -413,8 +443,14 @@ fn page_too_long(set: &PdfSettings, artboard: usize, side: f64) -> Result<(), Pd
 /// [`MAX_PDF14_REAL`] in a PDF 1.3 or 1.4 file, the error for the page of `long` (artboards and
 /// sides past it) that needs one. With several such pages, the first [`MAX_PROBES`] are each
 /// written alone, without the editing data and the thumbnails, to find it; past them, the first
-/// page is named.
-fn writer_error(doc: &Document, opts: &PdfOptions, left_out: &mut HashSet<String>, long: &[(usize, f64)], error: PdfError) -> PdfError {
+/// page is named. `left_out` and `split` are those of the run that failed.
+fn writer_error(
+    doc: &Document,
+    opts: &PdfOptions,
+    (left_out, split): (&mut HashSet<String>, bool),
+    long: &[(usize, f64)],
+    error: PdfError,
+) -> PdfError {
     const MAX_PROBES: usize = 8;
     let too_large = format!("{:?}", krilla::error::KrillaError::Limit(krilla::error::LimitError::TooLargeFloat));
     if !matches!(&error, PdfError::Write(e) if *e == too_large) {
@@ -441,7 +477,7 @@ fn writer_error(doc: &Document, opts: &PdfOptions, left_out: &mut HashSet<String
                     thumbnails: vec![],
                     links_from: None,
                 };
-                let written = grouping_masked_pages(|masked| export_with_report_inner(doc, &alone, left_out, masked));
+                let written = grouping_masked_pages(|masked| export_with_report_inner(doc, &alone, left_out, masked, split));
                 matches!(written, Err(PdfError::BadSetting(_)))
             })
             .unwrap_or(*first),
@@ -543,5 +579,41 @@ impl RgbInCmyk {
             ));
         }
         (!sentences.is_empty()).then(|| format!("{CMYK_DOCUMENT}{}", sentences.join("; and ")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A file is written again in forms only when a dictionary was too long, and the error of one that
+    /// still has too many resources names the format and what to do.
+    #[test]
+    fn only_a_dictionary_that_is_too_long_divides_the_objects() {
+        let set = PdfSettings { compatibility: Compatibility::Pdf14, ..Default::default() };
+        let limit = |limit| PdfError::Write(format!("{:?}", krilla::error::KrillaError::Limit(limit)));
+        let written = |errors: [Option<krilla::error::LimitError>; 2]| {
+            let (mut errors, mut runs) = (errors.into_iter(), vec![]);
+            let done = splitting_resources(&set, |split| {
+                runs.push(split);
+                errors.next().flatten().map_or(Ok(split), |e| Err(limit(e)))
+            });
+            (done, runs)
+        };
+        let too_long = || Some(krilla::error::LimitError::TooLongDictionary);
+        let (done, runs) = written([None, None]);
+        assert_eq!((done.unwrap(), runs), (false, vec![false]));
+        let (done, runs) = written([too_long(), None]);
+        assert_eq!((done.unwrap(), runs), (true, vec![false, true]));
+        let (done, runs) = written([Some(krilla::error::LimitError::TooLargeFloat), None]);
+        assert!(matches!(done, Err(PdfError::Write(_))), "{done:?}");
+        assert_eq!(runs, [false]);
+        let (done, runs) = written([too_long(), too_long()]);
+        let error = done.unwrap_err().to_string();
+        assert!(error.contains(set.compatibility.label()) && error.contains("4,095") && error.contains("divide it"), "{error}");
+        assert_eq!(runs, [false, true]);
+        let (done, runs) = written([too_long(), Some(krilla::error::LimitError::TooLargeFloat)]);
+        assert_eq!(done.unwrap_err(), limit(krilla::error::LimitError::TooLargeFloat));
+        assert_eq!(runs, [false, true]);
     }
 }
