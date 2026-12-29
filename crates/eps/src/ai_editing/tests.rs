@@ -32581,6 +32581,16 @@ fn a_photo_shadow_takes_no_comparisons_on_pages_the_photo_does_not_reach() {
     assert!(!notes.iter().any(|n| n.contains("drawn look")), "{notes:?}");
 }
 
+/// `n` linked to a new graphic style `Repeated` of `doc` with its appearance: a group is written live with a
+/// Transform only through such a link.
+fn with_own_graphic_style(doc: &mut Document, mut n: Node) -> Node {
+    let mut style = vectorcraft_doc::GraphicStyle::new("Repeated", (*n.appearance).clone());
+    style.id = 9;
+    doc.graphic_styles.push(style);
+    n.extras_mut().graphic_style = Some(9);
+    n
+}
+
 /// Images and groups in an opacity mask take what their effects make from the budget on saving as often as
 /// opening draws them for ten artboards: with just enough all stay live, also when opening has no more than
 /// four times that, and with an anchor less one is written as its drawn look, with a warning.
@@ -32612,20 +32622,20 @@ fn art_in_a_mask_takes_the_budget_for_effects_for_its_artboards() {
     let masked = masked_square(&mut photos, art);
     put(&mut photos, masked);
 
-    // It draws the group, whose Transform moves its member's opacity mask, up to four times and once more
-    // on each artboard.
-    let mut moved = new_doc();
-    let dot = square(&mut moved, Rect::new(20.0, 20.0, 40.0, 40.0), SKY);
-    let member = masked_square(&mut moved, dot);
-    let other = square(&mut moved, Rect::new(20.0, 60.0, 60.0, 80.0), SKY);
-    let transform = fx("distort.transform", serde_json::json!({"moveH": 80.0}));
-    let art = with_effects(group(&mut moved, vec![member, other], false), &[transform]);
-    let group_work = (1 + 13 / 4) * made(&art);
-    let masked = masked_square(&mut moved, art);
-    put(&mut moved, masked);
+    // The save draws the group with its copies and with a copy fewer. Opening does so too, and draws the
+    // group with its copies up to three times more and once more on each artboard.
+    let mut copied = new_doc();
+    let dot = square(&mut copied, Rect::new(20.0, 20.0, 40.0, 40.0), SKY);
+    let other = square(&mut copied, Rect::new(20.0, 60.0, 50.0, 80.0), SKY);
+    let members = group(&mut copied, vec![dot, other], false);
+    let art = |copies: u32| with_effects(members.clone(), &[fx("distort.transform", serde_json::json!({"moveH": 40.0, "copies": copies}))]);
+    let group_work = made(&art(2)) + made(&art(1)) + (1 + 11 / 4) * made(&art(2));
+    let art = with_own_graphic_style(&mut copied, art(2));
+    let masked = masked_square(&mut copied, art);
+    put(&mut copied, masked);
 
     for (doc, all, id, warning, count) in
-        [(photos, photo_work, "warp.arc", writer::WARPED_IMAGES, 3), (moved, group_work, "distort.transform", writer::MASK_COMPARISONS, 1)]
+        [(photos, photo_work, "warp.arc", writer::WARPED_IMAGES, 3), (copied, group_work, "distort.transform", writer::MASK_COMPARISONS, 1)]
     {
         assert!(all > 0, "{id}");
         for (anchors, live) in [(all, count), (all - 1, count - 1)] {
@@ -32644,6 +32654,53 @@ fn art_in_a_mask_takes_the_budget_for_effects_for_its_artboards() {
             assert_eq!(kept, live, "{id}, {anchors} of {all}: {notes:?}");
         }
     }
+}
+
+/// A group in an opacity mask whose copies take all of the budget for effects, with nothing left for the
+/// drawings that opening makes for the artboards, is written as its drawn look and gives back what its
+/// copies took: a photo with a Warp after it stays live.
+#[test]
+fn a_group_with_copies_that_does_not_fit_leaves_the_budget_to_later_art() {
+    use crate::import::SAVE_WORK_LIMIT;
+    use vectorcraft_effects::EffectWork;
+    let lines = 1_000_000;
+    let mut doc = Document::new(200.0, 100.0);
+    for i in 1..10 {
+        let rect = Rect::new(0.0, 0.0, 200.0, 100.0 + f64::from(i));
+        doc.artboards.push(Artboard { id: doc.next_artboard_id(), rect, ..doc.artboards[0].clone() });
+    }
+    // The box of the art is the first artboard's.
+    let below = square(&mut doc, Rect::new(0.0, 0.0, 200.0, 100.0), SKY);
+    put(&mut doc, below);
+    let squares = (0..20)
+        .map(|i| {
+            let y = 5.0 + 4.5 * f64::from(i);
+            square(&mut doc, Rect::new(10.0, y, 14.0, y + 3.0), SKY)
+        })
+        .collect();
+    let squares = group(&mut doc, squares, false);
+    let copied = |copies: u32| with_effects(squares.clone(), &[fx("distort.transform", serde_json::json!({"moveH": 15.0, "copies": copies}))]);
+    let photo = arched_photo(&mut doc);
+    let made = |n: &Node| EffectWork::new(100_000, lines).work_out(n).unwrap().anchors();
+    // The save draws the group with its copies and with a copy fewer.
+    let all = made(&copied(10)) + made(&copied(9));
+    // Opening draws the photo twice, and once more on each of the ten artboards.
+    let photo_work = (1 + 11 / 4) * made(&photo);
+    assert!(0 < photo_work && photo_work <= all, "{photo_work} of {all}");
+    let repeated = with_own_graphic_style(&mut doc, copied(10));
+    let art = group(&mut doc, vec![repeated, photo], false);
+    let masked = masked_square(&mut doc, art);
+    put(&mut doc, masked);
+
+    let before = SAVE_WORK_LIMIT.replace(EffectWork::new(all, lines));
+    let out = export_ai_editing(&doc, &opts());
+    SAVE_WORK_LIMIT.set(before);
+    let out = out.unwrap();
+    assert_eq!([writer::MASK_COMPARISONS, writer::WARPED_IMAGES].map(|text| out.warnings.iter().any(|w| w == text)), [true, false]);
+    let (back, notes) = crate::ai_alone(&out.program).unwrap();
+    let mut kept = vec![];
+    vectorcraft_doc::swatches::walk_with_masks(&back.layers[0], &mut |n| kept.extend(n.appearance.effects.iter().map(|e| e.id.clone())));
+    assert_eq!(kept, ["warp.arc"], "{notes:?}");
 }
 
 /// A document of `envelopes` envelopes, which take one of the reader's checks each, and above them an
