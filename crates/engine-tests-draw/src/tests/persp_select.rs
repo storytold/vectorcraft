@@ -409,7 +409,8 @@ fn a_saved_perspective_edit_keeps_its_plane_fallback() {
         assert!(error.contains("isn't on a perspective plane"), "{command}: {error}");
 
         p["plane"] = json!(5);
-        assert!(s.execute(command, &p).unwrap_err().to_string().contains("`plane`"), "{command}");
+        let error = s.execute(command, &p).unwrap_err().to_string();
+        assert!(error.contains("plane must be left|right|ground"), "{command}: {error}");
         s.replay(command, &p).unwrap();
         assert_eq!(attached(&s, flat).map(|(plane, _)| plane), Some(Plane::Right), "{command}");
     }
