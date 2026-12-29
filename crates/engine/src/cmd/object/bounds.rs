@@ -865,6 +865,7 @@ fn fitted_size(
         Some((xf, Scaling { repeater_extent: if can_resize_repeater_extent(xf) { extent } else { RepeaterExtent::Whole }, ..sc }))
     };
     let transform_root = |root: &vectorcraft_doc::Node, xf, sc: Scaling| {
+        let sc = sc.for_edit();
         // Evaluate direction-dependent boundary effects in the stored frame.
         // When the resize reflows area text, measure the reflowed text because a Repeater
         // in its linked mask does not affect the measured box.

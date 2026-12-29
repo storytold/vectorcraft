@@ -33,7 +33,8 @@ pub(crate) fn document_bar_visible(app: &VectorcraftApp) -> bool {
 /// The values the Document Bar draws, beyond the shell's own.
 pub(crate) fn document_bar_version(app: &VectorcraftApp, ctx: &egui::Context) -> Option<u64> {
     let artboards = artboard_names_version(app, ctx);
-    Some(crate::dock::inputs::generation(ctx, "document-bar-slot", (Navigation::of(app), artboards, crate::i18n::current())))
+    let rules = crate::theme::panel_rules(&app.session.prefs);
+    Some(crate::dock::inputs::generation(ctx, "document-bar-slot", (Navigation::of(app), artboards, rules, crate::i18n::current())))
 }
 
 /// Shows the Document Bar: the artboard navigator with New Artboard, then the fit views, the zoom steps and the Zoom
@@ -45,11 +46,13 @@ pub fn document_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut picks = Vec::new();
     let mut pressed = None;
     let mut hide = false;
+    let rules = crate::theme::panel_rules(&app.session.prefs);
     // The comfortable density gives the bar's controls and menus their larger targets at either interface density.
     Stack::new().fill_width().theme(ThemeScope::new().density(Size::Comfortable)).show(ui, |ui, _| {
         let mut body_rect = None;
         // A tool bar's buttons leave the keyboard with the canvas or the type being edited.
-        let bar = Bar::new(tl!("Document Bar"), BarKind::Tool).gap(Gap::Item).background_press(BarBackgroundPress::Absorb).show(ui, |ui, _| {
+        let bar = Bar::new(tl!("Document Bar"), BarKind::Tool).gap(Gap::Item).rules(rules).background_press(BarBackgroundPress::Absorb);
+        let bar = bar.show(ui, |ui, _| {
             let mut button = |ui: &mut Ui, icon: &'static str, label: &'static str, action: Action| {
                 if IconButton::new(IconId::new(icon)).label(label).enabled(on).show(ui).clicked() {
                     pressed = Some(action);
