@@ -54,7 +54,7 @@ use vectorcraft_brush::{ArtBrush, ArtScale, Brush, BrushKind, Colorization, Corn
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, Document, Node, NodeId, NodeKind, PatternDef};
 use vectorcraft_engine::DocState;
-use vectorcraft_engine::cmd::{color_is_finite, color_value};
+use vectorcraft_engine::cmd::{color_value, stored_color_value};
 
 use super::brush_options::{clamped, controls_row, mode_key, set_choice, set_number, set_varied};
 use super::color_context::OwnerProfiles;
@@ -283,24 +283,15 @@ fn art_hash(art: &Value) -> u64 {
 pub(super) const KEY_COLOR_FIELDS: [&str; 2] = ["keyColor", "keyColorPick"];
 
 /// Sets field `key` of [`KEY_COLOR_FIELDS`] to `value` from outside its row: a color as the commands read one
-/// ([`given_key_color`]), held as a color object, or whether the eyedropper samples. Any other value is refused.
+/// ([`stored_color_value`]), held as a color object, or whether the eyedropper samples. Any other value is refused.
 pub(super) fn set_key_color(f: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
     let read = match key {
-        "keyColor" => given_key_color(&value).map(|color| FieldValue::Json(json!(color))),
+        "keyColor" => stored_color_value(&value).map(|color| FieldValue::Json(json!(color))),
         "keyColorPick" => value.as_bool().map(FieldValue::Bool),
         _ => None,
     };
     f.set(key, read.ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?);
     Ok(())
-}
-
-/// The color `value` gives: a color object with a `model`, as a brush holds it, with its components unchanged, or another
-/// form that [`color_value`] reads. `None` for any other value.
-fn given_key_color(value: &Value) -> Option<Color> {
-    if value.get("model").is_some() {
-        return serde_json::from_value(value.clone()).ok().filter(color_is_finite);
-    }
-    color_value(value)
 }
 
 /// The Key Color: the art's own color (JSON), from its swatches or the eyedropper, or the color set in the field.
@@ -620,7 +611,7 @@ fn id_select(ui: &mut Ui, f: &mut DialogFields, key: &str, label: &'static str, 
 
 /// The entries of the variations `offered`.
 fn variation_entries(offered: &[Variation]) -> Vec<Entry<String>> {
-    offered.iter().map(|m| Entry::new(m.id().to_string(), m.label())).collect()
+    offered.iter().map(|m| Entry::new(m.id().to_string(), tl!(m.label()))).collect()
 }
 
 /// A scatter value's row: Min, Max (live while the value varies) and how it varies.

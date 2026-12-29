@@ -21,7 +21,7 @@ use super::super::flatten::{
     see_through_images,
 };
 use super::super::links::{LinkBase, LinkPaths};
-use super::super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, str_param, switch_or, text_param};
+use super::super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, recorded_switch_or, str_param, switch_or, text_param};
 use super::{ArtboardPick, FormatOption, Note, note_texts, write_or_return};
 use crate::EngineError;
 
@@ -615,7 +615,7 @@ pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, base: LinkBase<'_>
     let carries_copy = std::cell::Cell::new(false);
     // The editing data leaves out an Export for Screens folder outside the read roots.
     let native = |notes: &mut Vec<Note>| {
-        let doc = super::access::with_readable_settings_folder(doc);
+        let doc = super::access::for_native_file(doc, false);
         let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(&doc), ..Default::default() };
         let saved = vectorcraft_format::save_with(&doc, &options);
         Ok(super::encode::editing_attachment(saved, |warning| notes.push(Note::loss(warning))))
@@ -994,6 +994,7 @@ fn flatten_for(
     let Some(mut o) = flattener_options(cmd, set, p)? else { return Ok((None, None, OutputNotes::default())) };
     o.discards_overprints = o.preserve_overprints && set.advanced.overprint == Overprint::Discard;
     o.preserve_overprints &= set.advanced.overprint == Overprint::Preserve;
+    o.prints_overprints = o.preserve_overprints;
     o.no_transparency = Some(see_through_images(doc));
     o.converts_process = !vectorcraft_pdf::keeps_process_numbers(doc, set);
     o.process_images = !vectorcraft_pdf::keeps_spot_plates(doc, set);
@@ -1046,7 +1047,7 @@ pub(super) fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Resu
 /// template layers and, unless includeNonPrinting or createLayers keeps them, those whose Print
 /// option is off. A layer's own fills, strokes and effects read its sublayers, so this comes before
 /// they are evaluated.
-fn pdf_art<'a>(doc: &'a Document, set: &PdfSettings) -> Cow<'a, Document> {
+pub(crate) fn pdf_art<'a>(doc: &'a Document, set: &PdfSettings) -> Cow<'a, Document> {
     match without_left_out(&doc.layers, set.include_non_printing || set.create_layers) {
         Some(layers) => {
             let mut d = doc.clone();
@@ -1138,7 +1139,7 @@ fn pdf_settings(s: &mut Session, p: &Value) -> Result<Value> {
     if tagged {
         diff.push(json!({ "option": "tagged", "value": true }));
     }
-    let warnings = if bool_or(p, "includeDocument", false) {
+    let warnings = if recorded_switch_or(p, "includeDocument", false, Q)? {
         snapshot_document_check(s, Q, p)?.warnings()?
     } else {
         set.warnings(&ActiveProfiles::default()).into_iter().map(|w| w.message).collect()

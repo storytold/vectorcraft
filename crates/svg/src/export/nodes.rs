@@ -7,7 +7,9 @@ use vectorcraft_doc::symbol_overrides::SymbolOverride;
 use vectorcraft_doc::{InlinePlacement, Knockout, MaskId, OpacityMask};
 
 use super::output::{sanitize_id, valid_xml_value, xml_attr_escape};
-use super::paint::{MAX_IMAGE_SIZES, SHARED_IMAGE_SIZE, StrokePlan, exact_matrix, has_raster, pixel_gradient, shown_ramp, shown_stroke};
+use super::paint::{
+    MAX_IMAGE_SIZES, SHARED_IMAGE_SIZE, StrokePlan, exact_matrix, has_raster, mixes_spot_inks, pixel_gradient, shown_ramp, shown_stroke,
+};
 use super::text::OUTLINE_TOLERANCE;
 use super::{
     Affine, AppearanceItem, ArtPlace, BezPath, BlendMode, Document, DrawnSize, FillRule, FilterContext, HashMap, ImageSizes, ImageTag, KnockoutMark,
@@ -89,6 +91,18 @@ pub(super) struct Links {
 /// A hidden member of a knockout group ([`Writer::kept_hidden`]): the number of the group's elements
 /// below it, the member and the link it inherits from a flattened group.
 type HiddenMember<'n> = (usize, &'n Node, Option<&'n str>);
+
+/// The pieces of a mesh-warped image as they are written ([`Writer::page_pieces`]).
+struct PagePieces {
+    /// The pieces, each reaching past its triangle by a set distance on the page
+    /// ([`vectorcraft_effects::page_warp_piece`]), so that a viewer shows no seams between them.
+    wide: Vec<Arc<Node>>,
+    /// Which pieces may show what is below them, `None` when the image is partly transparent
+    /// ([`vectorcraft_effects::unread_warp_pieces`]).
+    unread: Option<Vec<bool>>,
+    /// Whether a piece can show the pieces below it ([`vectorcraft_effects::warp_pieces_show_through`]).
+    show_through: bool,
+}
 
 /// The links of some objects: one URL that all of them have, or several.
 #[derive(Clone)]
@@ -664,6 +678,10 @@ const NESTED_LINKS: &str = "links inside linked symbols, placed files and live a
 
 /// What a knockout group too large to mask is written as.
 const KNOCKOUT_SIZE: &str = "knockout groups with too many overlapping elements to mask are written as plain groups";
+
+/// What the pieces of a mesh-warped image do that are written without masks because too many others
+/// overlap them.
+const KNOCKOUT_WARP_PIECES: &str = "pieces of warped images with too many overlapping neighbors to mask can show the pieces below them";
 
 /// What a knockout clip group is written as when it is too large to mask with the fill of its
 /// clipping path.
@@ -1621,7 +1639,7 @@ impl Writer<'_> {
                                 p.extend(opacity);
                                 p.extend(blend);
                                 self.xf = slice_xf;
-                                self.sliced(&ws, &p, &side);
+                                self.sliced(&ws, &p, &side, original.paint());
                             }
                         }
                         (WrittenShape::Fill(outlines), _) => {
@@ -1662,8 +1680,9 @@ impl Writer<'_> {
     }
 
     /// A stroke whose gradient runs along or across it ([`stroke::written_slices`]): a group (with
-    /// `props` and the `side` attribute) of its slices, clipped to its outlines.
-    fn sliced(&mut self, ws: &stroke::WrittenSlices, props: &Props, side: &str) {
+    /// `props` and the `side` attribute) of its slices, clipped to its outlines. `own` is the
+    /// stroke's paint.
+    fn sliced(&mut self, ws: &stroke::WrittenSlices, props: &Props, side: &str, own: &Paint) {
         self.warn("gradients along or across strokes are written as slices of linear gradients");
         let cid = self.clip_path_id();
         let clip = self.path_d(&PathData::from_bezpath(&ws.clip), self.xf);
@@ -1675,12 +1694,17 @@ impl Writer<'_> {
         self.depth += 1;
         self.line(&format!("<g clip-path=\"url(#{cid})\">"));
         self.depth += 1;
+        // Slices of a ramp in display colors ([`shown_ramp`]) mix them, as mask art does. The others mix
+        // their colors in inks.
+        let in_mask = self.canvas_space.in_mask;
+        self.canvas_space.in_mask |= matches!(own, Paint::Gradient(g) if mixes_spot_inks(self.doc, &g.gradient, false));
         for (shape, paint) in &ws.slices {
             let fill = self.paint(paint, None);
             let fill = self.attrs(&vec![("fill", fill)]);
             let d = self.path_d(&PathData::from_bezpath(shape), self.xf);
             self.line(&format!("<path d=\"{d}\"{fill}/>"));
         }
+        self.canvas_space.in_mask = in_mask;
         self.depth -= 1;
         self.line("</g>");
         self.depth -= 1;
@@ -2411,15 +2435,23 @@ impl Writer<'_> {
 
     /// The box of what `n` paints in the current user space, as [`Self::region_attrs`] measures
     /// it: `Some(None)` when it has no box, `None` when the box can't be told (type, or nesting
-    /// deeper than [`MAX_REACH_DEPTH`]).
+    /// deeper than [`MAX_REACH_DEPTH`]). The box of a piece of a mesh-warped image also holds the
+    /// outline it can knock out ([`Self::outline_box`]).
     fn paint_box(&self, symbols: &vectorcraft_doc::SymbolBoxes, art_reach: &mut HashMap<String, PaintReach>, n: &Node) -> Option<Option<Rect>> {
-        let Some(v) = n.visual_bounds_with(symbols) else { return Some(None) };
+        let knocked_out = self.outline_box(n);
+        let Some(v) = n.visual_bounds_with(symbols) else { return Some(knocked_out) };
         let r = self.paint_reach(symbols, art_reach, n, v, 0)?.all;
         let g = n.geometric_bounds_with(symbols).unwrap_or(v);
         let stroke = [g.x0 - v.x0, g.y0 - v.y0, v.x1 - g.x1, v.y1 - g.y1].into_iter().fold(0.0, f64::max);
         let scaled = self.xf.transform_rect_bbox(v.inflate(r, r));
         let unscaled = self.xf.transform_rect_bbox(g).inflate(stroke + r, stroke + r);
-        Some(Some(scaled.union(unscaled)))
+        Some(craft_geom::union_opt(Some(scaled.union(unscaled)), knocked_out))
+    }
+
+    /// The box, in the current user space, of the knockout outline of piece `n` of a mesh-warped image
+    /// ([`vectorcraft_effects::knockout_outline_box`]).
+    fn outline_box(&self, n: &Node) -> Option<Rect> {
+        vectorcraft_effects::knockout_outline_box(n).map(|b| self.xf.transform_rect_bbox(b)).filter(|b| b.is_finite())
     }
 
     /// [`Self::region_attrs`] with the document's symbol boxes and the symbols' art reach so far.
@@ -2705,7 +2737,7 @@ impl Writer<'_> {
             }
             // Without knockout masks, a wider overlap of partly transparent pieces would show.
             let pieces = if self.knockout { self.page_pieces(&children.iter().collect::<Vec<_>>()) } else { None };
-            let children = pieces.as_ref().filter(|(_, translucent)| !translucent).map_or(children, |(pieces, _)| pieces.as_slice());
+            let children = pieces.as_ref().filter(|pieces| pieces.unread.is_some()).map_or(children, |pieces| pieces.wide.as_slice());
             for c in children {
                 self.node(c);
             }
@@ -2714,19 +2746,18 @@ impl Writer<'_> {
         let elements = Node::knockout_elements(children);
         let mut hidden = self.kept_hidden(children);
         let links = self.unwrapped_links(children, &hidden);
-        if let Some((wide, translucent)) = self.page_pieces(&elements) {
+        if let Some(pieces) = self.page_pieces(&elements) {
             self.knockout_restores = false;
             let over_fill = fill.is_some();
             if let Some(fill) = fill {
-                self.fill_under_image(fill, &elements, &wide);
+                self.fill_under_image(fill, &pieces);
             }
-            let elements: Vec<&Arc<Node>> = wide.iter().collect();
-            if translucent {
-                return self.warp_pieces(&elements, &links, hidden, over_fill);
+            if pieces.show_through {
+                return self.warp_pieces(&elements, &pieces.wide, &links, hidden, over_fill);
             }
-            for (i, c) in elements.iter().enumerate() {
+            for (i, c) in pieces.wide.iter().enumerate() {
                 self.hidden_up_to(&mut hidden, i);
-                self.with_link(links.get(i).copied().flatten(), |w| w.knockout_element(c, (over_fill || i > 0) && c.knockout_shape));
+                self.with_link(links.get(i).copied().flatten(), |w| w.knockout_element(c, over_fill || i > 0));
             }
             self.hidden_up_to(&mut hidden, elements.len());
             return;
@@ -2949,13 +2980,14 @@ impl Writer<'_> {
     /// them keep their knockout opacity. Pieces that cover their whole knockout shape need no mask.
     fn knockout_opacities(&self, elements: &[&Node]) -> Vec<Option<f32>> {
         let pieces: Vec<&Node> = elements.iter().copied().filter(|c| c.knockout_outline().is_some()).collect();
-        let unread = if pieces.is_empty() {
-            None
-        } else {
-            vectorcraft_effects::unread_warp_pieces(self.doc, &pieces, self.opts.images == crate::ImageMode::Link)
-        };
+        let unread = if pieces.is_empty() { None } else { vectorcraft_effects::unread_warp_pieces(self.doc, &pieces, None, self.links_images()) };
         let mut unread = unread.into_iter().flatten();
         elements.iter().map(|c| if c.knockout_outline().is_some() && unread.next() == Some(false) { None } else { knockout_opacity(c) }).collect()
+    }
+
+    /// Whether linked images are written as links to their files.
+    fn links_images(&self) -> bool {
+        self.opts.images == crate::ImageMode::Link
     }
 
     /// The masks of the elements of a knockout group. From the top down, the elements that paint
@@ -3106,7 +3138,9 @@ impl Writer<'_> {
                 NodeKind::Image(im) => {
                     let e = n.extras();
                     // An image that can't be read here can be partly transparent where the file is
-                    // drawn, except a JPEG, which has no alpha.
+                    // drawn, except a JPEG, which has no alpha. So can a linked file that shows a
+                    // stand-in here.
+                    let stand_in = || self.links_images() && vectorcraft_effects::shows_linked_stand_in(self.doc, im);
                     let faded = |b: &vectorcraft_doc::ImageBlob| {
                         b.mime != "image/jpeg" && b.alpha().is_none_or(|(_, _, alpha)| alpha.iter().any(|&a| a < 255))
                     };
@@ -3114,7 +3148,7 @@ impl Writer<'_> {
                         Some(b) => faded(b),
                         None => *images.borrow_mut().entry(im.key.clone()).or_insert_with(|| self.doc.images.get(&im.key).is_none_or(faded)),
                     };
-                    e.color_mask.is_some() || e.colorize.is_some() || pixels()
+                    e.color_mask.is_some() || e.colorize.is_some() || stand_in() || pixels()
                 }
                 _ => false,
             };
@@ -3211,20 +3245,20 @@ impl Writer<'_> {
         mid
     }
 
-    /// When `elements` are the pieces of a mesh-warped image: each reaching past its triangle by a
-    /// set distance on the page ([`vectorcraft_effects::page_warp_piece`]), so that a viewer shows
-    /// no seams between them, and whether the image is partly transparent. With
+    /// `elements` as they are written when they are the pieces of a mesh-warped image. With
     /// [`super::ExportOptions::editor_markers`] the pieces stay as they are: that SVG holds the
     /// document's own shapes.
-    fn page_pieces(&self, elements: &[&std::sync::Arc<Node>]) -> Option<(Vec<std::sync::Arc<Node>>, bool)> {
+    fn page_pieces(&self, elements: &[&std::sync::Arc<Node>]) -> Option<PagePieces> {
         if elements.is_empty() || !elements.iter().all(|c| c.knockout_outline().is_some()) {
             return None;
         }
         let pieces: Vec<&Node> = elements.iter().map(|c| &***c).collect();
-        let translucent = vectorcraft_effects::warp_pieces_translucent(self.doc, &pieces);
+        let unread = vectorcraft_effects::unread_warp_pieces(self.doc, &pieces, None, self.links_images());
+        let show_through = vectorcraft_effects::warp_pieces_show_through(&pieces, unread.as_deref());
         let placed = self.outer_xf * self.xf;
-        let widen = |c: &Node| if self.opts.editor_markers { None } else { vectorcraft_effects::page_warp_piece(c, placed, translucent) };
-        Some((elements.iter().map(|c| widen(c).map_or_else(|| (*c).clone(), std::sync::Arc::new)).collect(), translucent))
+        let widen = |c: &Node| if self.opts.editor_markers { None } else { vectorcraft_effects::page_warp_piece(c, placed, show_through) };
+        let wide = elements.iter().map(|c| widen(c).map_or_else(|| (*c).clone(), std::sync::Arc::new)).collect();
+        Some(PagePieces { wide, unread, show_through })
     }
 
     /// The decimal places for the pieces of a bent image written in a user space that `placed` puts
@@ -3235,46 +3269,65 @@ impl Writer<'_> {
         self.decimals.max(self.opts.decimals.saturating_add(extra))
     }
 
-    /// The pieces of a partly transparent mesh-warped image (`elements`, with their `links` as in
-    /// [`Self::plain_elements`]) as the elements of a knockout group
-    /// ([`vectorcraft_effects::warp_pieces_translucent`]). Each piece is drawn through one mask of
-    /// where the pieces above it that reach it don't cover (their triangles,
-    /// [`vectorcraft_effects::knockout_silhouette`], black over white):
-    /// only neighbors overlap, so each mask holds a few triangles and no mask nests in another.
-    /// A piece above that overlaps it only over opaque pixels ([`vectorcraft_effects::WarpSeams`])
-    /// is left out of its mask, and so is one that knocks out by its own alpha
-    /// ([`Node::knocked_out_outline`]). A piece that paints as its knockout shape is isolated from
-    /// the pieces below it, and from the fill when `over_fill` is true, by its mask or by
-    /// [`Self::knockout_element`]. The `hidden` pieces ([`Self::kept_hidden`]) are written in their
-    /// place.
-    fn warp_pieces(&mut self, elements: &[&Arc<Node>], links: &[Option<&str>], mut hidden: VecDeque<HiddenMember<'_>>, over_fill: bool) {
-        // Each piece's triangle and its box: a piece paints inside its triangle only.
-        let silhouette = |c: &Node| {
-            let b = c.knockout_outline()?.geometric_bounds()?;
-            Some((vectorcraft_effects::knockout_silhouette(c, vectorcraft_doc::color::Color::BLACK)?, b))
-        };
-        let silhouettes: Vec<Option<(Node, Rect)>> = elements.iter().map(|c| silhouette(c)).collect();
-        let pieces: Vec<&Node> = elements.iter().map(|c| &***c).collect();
-        let seams = vectorcraft_effects::WarpSeams::new(self.doc, &pieces);
-        for (i, c) in elements.iter().enumerate() {
+    /// The pieces of a mesh-warped image that can show each other through (`cut`, written as `wide`,
+    /// with their `links` as in [`Self::plain_elements`]) as the elements of a knockout group
+    /// ([`vectorcraft_effects::warp_pieces_show_through`]). Each piece is drawn through one mask of
+    /// where the pieces above it that reach what it paints don't cover (their triangles,
+    /// [`vectorcraft_effects::knockout_silhouette`], black over white): only neighbors overlap, so
+    /// each mask holds a few triangles and no mask nests in another. A piece above that overlaps it
+    /// only over opaque pixels ([`vectorcraft_effects::WarpSeams`], told from `cut`) is left out of
+    /// its mask, and so is one that knocks out by its own alpha ([`Node::knocked_out_outline`]). A
+    /// piece is isolated from the pieces below it, and from the fill when `over_fill` is true, by its
+    /// mask or by [`Self::knockout_element`]. The `hidden` pieces ([`Self::kept_hidden`]) are written
+    /// in their place.
+    fn warp_pieces(
+        &mut self,
+        cut: &[&Arc<Node>],
+        wide: &[Arc<Node>],
+        links: &[Option<&str>],
+        mut hidden: VecDeque<HiddenMember<'_>>,
+        over_fill: bool,
+    ) {
+        let silhouettes: Vec<Option<Node>> = wide
+            .iter()
+            .map(|c| c.knocked_out_outline().and_then(|_| vectorcraft_effects::knockout_silhouette(c, vectorcraft_doc::color::Color::BLACK)))
+            .collect();
+        let last_silhouette = silhouettes.iter().rposition(Option::is_some);
+        let silhouette_boxes: Vec<Option<Rect>> =
+            wide.iter().zip(&silhouettes).map(|(c, shape)| shape.as_ref().and_then(|_| self.outline_box(c))).collect();
+        let cut: Vec<&Node> = cut.iter().map(|c| &***c).collect();
+        let drawn: Vec<&Node> = wide.iter().map(|c| &**c).collect();
+        let boxes = self.paint_boxes(&drawn);
+        let seams = vectorcraft_effects::WarpSeams::new(self.doc, &cut, self.links_images()).drawn_as(&drawn);
+        // An opaque piece needs no mask of the pieces that cover their outlines, which are most of a mesh.
+        let uncovered = silhouette_boxes.iter().enumerate().map(|(j, b)| b.filter(|_| !seams.covers_outline(j)));
+        let over_opaque = vectorcraft_effects::PieceBoxes::new(uncovered, 2.0);
+        let over_others = vectorcraft_effects::PieceBoxes::new(silhouette_boxes.iter().copied(), 2.0);
+        for (i, c) in wide.iter().enumerate() {
             self.hidden_up_to(&mut hidden, i);
             let url = links.get(i).copied().flatten();
-            let Some((own, reach)) = &silhouettes[i] else { continue };
-            let reach = reach.inflate(1.0, 1.0);
-            let overlaps = |b: &Rect| b.x0 <= reach.x1 && reach.x0 <= b.x1 && b.y0 <= reach.y1 && reach.y0 <= b.y1;
-            let above: Vec<&Node> = silhouettes
-                .iter()
-                .enumerate()
-                .skip(i + 1)
-                .filter(|&(j, _)| pieces[j].knocked_out_outline().is_some())
-                .filter_map(|(j, s)| s.as_ref().filter(|(_, b)| overlaps(b) && seams.shows_through(i, j)))
-                .map(|(n, _)| n)
-                .collect();
+            let outlines = if seams.paints_opaque(i) { &over_opaque } else { &over_others };
+            let near = if last_silhouette.is_some_and(|last| i < last) {
+                // A piece whose box can't be told can reach any other.
+                match boxes[i] {
+                    Some(None) => Some(vec![]),
+                    Some(Some(reach)) if reach.is_finite() => outlines.above(i, Some(reach)),
+                    _ => outlines.above(i, None),
+                }
+            } else {
+                Some(vec![])
+            };
+            let Some(near) = near else {
+                self.warn(KNOCKOUT_WARP_PIECES);
+                self.with_link(url, |w| w.knockout_element(c, over_fill || i > 0));
+                continue;
+            };
+            let above: Vec<&Node> = near.into_iter().filter_map(|j| silhouettes[j].as_ref().filter(|_| seams.shows_through(i, j))).collect();
             if above.is_empty() {
-                self.with_link(url, |w| w.knockout_element(c, (over_fill || i > 0) && c.knockout_shape));
+                self.with_link(url, |w| w.knockout_element(c, over_fill || i > 0));
                 continue;
             }
-            let region = self.region_attrs(&[own]);
+            let region = self.region_attrs(&[c]);
             let mid = self.silhouette_mask(&above, &region);
             self.line(&format!("<g mask=\"url(#{mid})\">"));
             self.depth += 1;
@@ -3282,14 +3335,19 @@ impl Writer<'_> {
             self.depth -= 1;
             self.line("</g>");
         }
-        self.hidden_up_to(&mut hidden, elements.len());
+        self.hidden_up_to(&mut hidden, wide.len());
     }
 
     /// The mask over `region` ([`Self::region_attrs`]) that hides what is under the black
-    /// `silhouettes` of the pieces of a mesh-warped image. Returns its id.
+    /// `silhouettes` of the pieces of a mesh-warped image, black in any document. Returns its id.
     fn silhouette_mask(&mut self, silhouettes: &[&Node], region: &str) -> String {
         let anonymous = std::mem::replace(&mut self.anonymous, true);
+        // As in an opacity mask, their black is not drawn in inks.
+        let in_mask = std::mem::replace(&mut self.canvas_space.in_mask, true);
+        let mask_images = self.canvas_space.mask_images;
         let art: Vec<String> = silhouettes.iter().map(|a| self.detached_picture(2, |w| w.node(a))).collect();
+        self.canvas_space.mask_images = mask_images;
+        self.canvas_space.in_mask = in_mask;
         self.anonymous = anonymous;
         let mid = self.fresh_id("knockout");
         self.def(1, &format!("<mask id=\"{mid}\" {MASK} {region}>"));
@@ -3301,14 +3359,12 @@ impl Writer<'_> {
         mid
     }
 
-    /// The fill of a clipping path under a mesh-warped image whose pieces `elements` are written as
-    /// `wide` ([`Self::page_pieces`]). All of them hide the fill below them when the image is partly
-    /// transparent, else those that may show it: their image's alpha is unknown, or they blend with
-    /// what is below.
-    fn fill_under_image(&mut self, fill: ClipFill, elements: &[&Arc<Node>], wide: &[Arc<Node>]) {
-        let pieces: Vec<&Node> = elements.iter().map(|c| &***c).collect();
-        let unread = vectorcraft_effects::unread_warp_pieces(self.doc, &pieces, self.opts.images == crate::ImageMode::Link);
-        let blends = self.holds_blend(&pieces);
+    /// The fill of a clipping path under the `pieces` of a mesh-warped image. All of them hide the fill
+    /// below them when the image is partly transparent, else those that may show it: their image's
+    /// alpha is unknown or does not fill their outline, or they blend with what is below.
+    fn fill_under_image(&mut self, fill: ClipFill, pieces: &PagePieces) {
+        let PagePieces { wide, unread, .. } = pieces;
+        let blends = self.holds_blend(&wide.iter().map(|c| &**c).collect::<Vec<_>>());
         let shows = |i: usize| unread.as_ref().is_none_or(|unread| unread.get(i).copied().unwrap_or(true));
         let masking: Vec<&Node> =
             wide.iter().enumerate().filter(|(i, c)| shows(*i) || (blends && self.blends_with_backdrop(c))).map(|(_, c)| &**c).collect();
@@ -3321,15 +3377,8 @@ impl Writer<'_> {
     /// without a mask, with a warning, when too many silhouettes can reach it.
     fn fill_under_pieces(&mut self, fill: ClipFill, pieces: &[&Node]) {
         let reach = self.paint_boxes(&[fill.node])[0].flatten().filter(|b| b.is_finite()).map(|b| b.inflate(2.0, 2.0));
-        let overlaps = |c: &Node| {
-            reach.is_none_or(|a| {
-                c.knockout_outline()
-                    .and_then(|outline| outline.geometric_bounds())
-                    .map(|b| self.xf.transform_rect_bbox(b))
-                    .filter(|b| b.is_finite())
-                    .is_none_or(|b| a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1)
-            })
-        };
+        let overlaps =
+            |c: &Node| reach.is_none_or(|a| self.outline_box(c).is_none_or(|b| a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1));
         let candidates: Vec<&Node> = pieces.iter().copied().filter(|c| !c.knockout_shape && overlaps(c)).take(MAX_KNOCKOUT_MASK_SHAPES + 1).collect();
         if candidates.len() > MAX_KNOCKOUT_MASK_SHAPES {
             self.warn(KNOCKOUT_FILL);
@@ -3598,6 +3647,18 @@ impl Writer<'_> {
     }
 
     pub(super) fn node_body(&mut self, n: &Node) {
+        let in_mask = self.canvas_space.in_mask;
+        // A knockout group can write the editing layer's children directly.
+        self.canvas_space.in_mask = in_mask
+            || self
+                .doc
+                .mask_edit
+                .is_some_and(|edit| n.id == edit.layer || (self.knockout && self.doc.ancestry(n.id).is_some_and(|ids| ids.contains(&edit.layer))));
+        self.write_node_body(n);
+        self.canvas_space.in_mask = in_mask;
+    }
+
+    fn write_node_body(&mut self, n: &Node) {
         let isolated = std::mem::take(&mut self.wrapped);
         // Hidden layers and objects are left out, unless the options keep them (hidden). Template
         // layers never print.

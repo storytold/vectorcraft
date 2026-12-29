@@ -4,6 +4,7 @@ use craft::ui::contract::{Politeness, announce};
 use craft::ui::runtime::frame::{ChromeToggle, request_chrome_toggle};
 use vectorcraft_engine::EngineError;
 use vectorcraft_engine::cmd::params::{check_file_values, check_saved_file_values};
+use vectorcraft_ui_dialogs::menus::run::opt_texts;
 pub(crate) use vectorcraft_ui_dialogs::menus::run::{opt_bool, opt_text};
 
 use super::invoke::open_menu_dialog;
@@ -165,10 +166,52 @@ pub(crate) fn check_request_path(method: &str, p: &Value) -> Result<(), String> 
     }
 }
 
+/// Pairs of UI command IDs and params whose values must be strings when supplied and non-null.
+pub(crate) const UI_TEXT_PARAMS: &[(&str, &str)] = &[
+    ("edit.preferences", "category"),
+    ("print.printerSetup", "printer"),
+    ("ui.brushOptions", "name"),
+    ("ui.flattenerPresetsDialog", "selected"),
+    ("ui.graphicStyleOptions", "name"),
+    ("ui.newSwatch", "group"),
+    ("ui.pdfPresetsDialog", "selected"),
+    ("ui.perspectivePresetsDialog", "selected"),
+    ("ui.printPresetsDialog", "selected"),
+    ("ui.symbolOptions", "name"),
+    ("tool.select", "tool"),
+    ("ui.charStyleOptions", "name"),
+    ("ui.paraStyleOptions", "name"),
+    ("ui.swatchOptions", "name"),
+];
+
+/// Pairs of UI command IDs and params whose values must be lists of names when supplied and non-null.
+pub(crate) const UI_NAME_LIST_PARAMS: &[(&str, &str)] = &[
+    ("ui.mergeGraphicStyles", "names"),
+    ("ui.newColorGroup", "swatches"),
+    ("ui.saveBrushLibrary", "names"),
+    ("ui.saveGraphicStyleLibrary", "names"),
+    ("ui.saveSwatchLibrary", "names"),
+    ("ui.saveSymbolLibrary", "names"),
+];
+
+/// Checks the types of non-null values listed for `id` in [`UI_TEXT_PARAMS`] and [`UI_NAME_LIST_PARAMS`].
+fn check_ui_texts(id: &str, p: &Value) -> Result<(), String> {
+    for (_, key) in UI_TEXT_PARAMS.iter().filter(|(command, _)| *command == id) {
+        opt_text(p, key)?;
+    }
+    for (_, key) in UI_NAME_LIST_PARAMS.iter().filter(|(command, _)| *command == id) {
+        opt_texts(p, key)?;
+    }
+    Ok(())
+}
+
 /// Runs `id` when the UI runs it itself: one of [`UI_COMMANDS`], or an engine command the UI
 /// handles its own way (a Window menu panel item that toggles, …) → `None` to leave it to the
 /// engine.
 pub fn run_ui_command(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<Value, String>> {
+    if let Err(e) = check_ui_texts(id, p) {
+        return Some(Err(e));
+    }
     // Window menu items and the named panel function keys toggle against the checked state;
     // other commands that open panels show them.
     let toggles = if id == "window.panel" { opt_bool(p, "toggle").and_then(|t| Ok((t, opt_bool(p, "toggleGroup")?))) } else { Ok((None, None)) };
@@ -344,6 +387,7 @@ fn run_ui_part1(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             }
         }
         "type.addSessionFonts" => io::add_session_fonts(app),
+        crate::dialogs::added_fonts::COMMAND => crate::dialogs::added_fonts::run(app, p),
         _ => return None,
     };
     Some(r)
@@ -593,6 +637,7 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         super::smart_guides::PREFERENCES => super::smart_guides::open_preferences(app, p),
         super::smart_guides::ANGLES => super::smart_guides::run_angles(app, p),
         id if let Some(option) = super::smart_guides::option(id) => super::smart_guides::run(app, option, p),
+        id if let Some(step) = super::smart_guides::step(id) => super::smart_guides::run_step(app, step, p),
         "view.grid" => flag(&mut app.ui.view.grid),
         "view.snapToGrid" => flag(&mut app.ui.view.snap_to_grid),
         super::snapping_presets::COMMAND => super::snapping_presets::run(&mut app.ui.view, p),
@@ -1489,11 +1534,7 @@ fn open_presets(app: &mut VectorcraftApp, p: &Value, open: fn(&mut VectorcraftAp
 
 /// Reads the swatch names for a new color group. Omission or null gives an empty list.
 fn color_group_swatches(p: &Value) -> Result<Vec<String>, String> {
-    let error = || "`swatches` must be an array of strings".to_owned();
-    match p.get("swatches") {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(value) => value.as_array().ok_or_else(error)?.iter().map(|name| name.as_str().map(str::to_owned).ok_or_else(error)).collect(),
-    }
+    Ok(opt_texts(p, "swatches")?.unwrap_or_default().into_iter().map(str::to_owned).collect())
 }
 
 /// UI commands, part 13.

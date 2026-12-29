@@ -263,6 +263,47 @@ fn art_draws_when_a_fill_or_stroke_in_it_does() {
     assert_eq!([(); 3].map(|()| draws(&unpainted, &mut left)), [false, false, true], "two objects to look at");
 }
 
+/// Crop Marks draw around a path, a group and a type frame that paint nothing themselves, also where
+/// an instance places them. A hidden Crop Marks effect and one of a group without members draw nothing.
+#[test]
+fn crop_marks_draw_around_art_without_paint() {
+    let bare = |effects: Vec<Effect>| {
+        let mut n = square(1, effects);
+        n.appearance.items.clear();
+        n
+    };
+    let framed = |effects: Vec<Effect>| {
+        let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "", Default::default());
+        t.kind = vectorcraft_doc::text::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)) };
+        t.type_path_paint = Some(Box::new(Appearance { items: vec![], effects, ..Default::default() }));
+        Node::new(NodeId(2), NodeKind::Text(Box::new(t)))
+    };
+    let group = |members: Vec<Node>, effects: Vec<Effect>| {
+        let mut g = Node::group(NodeId(3), members.into_iter().map(Arc::new).collect());
+        g.appearance.effects = effects;
+        g
+    };
+    let off = || Effect { visible: false, ..crop_marks() };
+    let mut d = Document::new(200.0, 200.0);
+    for (name, effect) in [("marked", crop_marks()), ("unmarked", off())] {
+        d.symbols.push(Symbol { name: name.into(), art: Arc::new(bare(vec![effect])), dynamic: false });
+    }
+    let instance = |name: &str| Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+    for (what, n, draws) in [
+        ("a path", bare(vec![crop_marks()]), true),
+        ("a path with hidden marks", bare(vec![off()]), false),
+        ("a type frame", framed(vec![crop_marks()]), true),
+        ("a type frame with hidden marks", framed(vec![off()]), false),
+        ("a group", group(vec![bare(vec![])], vec![crop_marks()]), true),
+        ("a group around a marked path", group(vec![bare(vec![crop_marks()])], vec![]), true),
+        ("a group without members", group(vec![], vec![crop_marks()]), false),
+        ("an instance", instance("marked"), true),
+        ("an instance with hidden marks", instance("unmarked"), false),
+    ] {
+        assert_eq!(art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None), draws, "{what}");
+    }
+}
+
 /// A brushed stroke draws when its path is long enough for a copy of the brush's art: in a symbol, the
 /// path as the instance places it. In a pattern it counts as drawing, as each tile places the
 /// copies at random. The pieces along the path aren't asked for when the brush's art is clear.

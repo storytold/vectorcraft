@@ -83,7 +83,7 @@ pub(super) fn shown(doc: &Document, line: &[NodeId], shape: po::Shape, masks: &m
 }
 
 /// Cut `shape` to its masks, reporting a failed cut separately from a hidden shape.
-fn try_shown(doc: &Document, line: &[NodeId], shape: po::Shape, masks: &mut Masks) -> Result<Option<po::Shape>, Uncut> {
+pub(super) fn try_shown(doc: &Document, line: &[NodeId], shape: po::Shape, masks: &mut Masks) -> Result<Option<po::Shape>, Uncut> {
     let Some((_, around)) = line.split_last() else { return Ok(Some(shape)) };
     let mut out = shape;
     for a in around {
@@ -132,7 +132,7 @@ pub fn first_showing(doc: &Document, places: &[&Node], path: &PathData) -> Optio
 
 /// The path could not be cut to its clipping mask.
 #[derive(Debug)]
-struct Uncut;
+pub(super) struct Uncut;
 
 /// `shape` cut to `mask` as [`clip_to_with`] cuts it, but unchanged when the mask shows all of it. A
 /// subpath whose crossings with the mask cannot be found at once is cut in parts. None when the mask
@@ -196,33 +196,42 @@ pub struct ShownPath<'a> {
 /// masks in the subtree show them. Guides, clipping paths, hidden objects and paths that a mask
 /// hides are skipped. A Live Paint group contributes its faces and edges.
 pub fn shown_paths<'a>(n: &'a Node, out: &mut Vec<ShownPath<'a>>) {
-    push_shown(n, &mut vec![], 1.0, out);
+    visit_shown(n, &mut vec![], 1.0, &mut |path| {
+        out.push(path);
+        false
+    });
 }
 
-/// [`shown_paths`] of `n`, with the clipping masks around it and the opacity of the groups around it.
-fn push_shown<'a>(n: &'a Node, masks: &mut Vec<Area>, opacity: f32, out: &mut Vec<ShownPath<'a>>) {
+/// Whether the masks in `n` show a part, with at least one segment, of one of its [`shown_paths`].
+/// A path that could not be cut to its masks counts. The search stops at the first path found.
+pub(super) fn shows_an_outline(n: &Node) -> bool {
+    visit_shown(n, &mut vec![], 1.0, &mut |s| s.uncut || s.path.subpaths.iter().any(|sp| sp.segment_count() > 0))
+}
+
+/// Gives `visit` the [`shown_paths`] of `n`, with the clipping masks around it and the opacity of the
+/// groups around it. Stops when `visit` returns true, and returns whether it did.
+fn visit_shown<'a>(n: &'a Node, masks: &mut Vec<Area>, opacity: f32, visit: &mut impl FnMut(ShownPath<'a>) -> bool) -> bool {
     if !n.visible {
-        return;
+        return false;
     }
     let within = |c: &Node| if matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) { opacity * c.opacity } else { opacity };
     if n.extras().shaper.is_some() {
-        n.children().into_iter().flatten().skip(1).for_each(|c| push_shown(c, masks, within(c), out));
-        return;
+        return n.children().into_iter().flatten().skip(1).any(|c| visit_shown(c, masks, within(c), visit));
     }
     match &n.kind {
-        NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => {}
-        NodeKind::Path { .. } | NodeKind::Compound { .. } => out.extend(shown_path(n, masks, opacity)),
+        NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => false,
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => shown_path(n, masks, opacity).is_some_and(visit),
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
             let Some((mask, area)) = mask_of(n) else {
-                children.iter().for_each(|c| push_shown(c, masks, within(c), out));
-                return;
+                return children.iter().any(|c| visit_shown(c, masks, within(c), visit));
             };
-            let Some(area) = area else { return };
+            let Some(area) = area else { return false };
             masks.push(area);
-            children.iter().filter(|c| c.id != mask).for_each(|c| push_shown(c, masks, within(c), out));
+            let stopped = children.iter().filter(|c| c.id != mask).any(|c| visit_shown(c, masks, within(c), visit));
             masks.pop();
+            stopped
         }
-        _ => {}
+        _ => false,
     }
 }
 
