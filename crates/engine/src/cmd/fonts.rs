@@ -2,6 +2,7 @@
 //! another everywhere or in the selection, and selecting the text that uses a font. Also the fonts
 //! available (the bundled and installed ones) and rescanning the installed fonts.
 
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
 use std::sync::Arc;
@@ -873,9 +874,13 @@ struct Around<'a> {
     skip_overprints: Option<&'a dyn Fn(&Node) -> bool>,
 }
 
+/// The most objects made for the art of live objects and symbol instances in one walk
+/// ([`Printed::live_brush_art`]).
+const LIVE_BRUSH_ART: usize = 200_000;
+
 /// The shared brush budget and source object IDs for a walk of reshaped art.
 struct ReshapedBrushes {
-    room: vectorcraft_render::BrushRoom,
+    room: Rc<vectorcraft_render::BrushRoom>,
     source_ids: HashSet<NodeId>,
 }
 
@@ -962,6 +967,13 @@ struct Printed<'a> {
     unbrushed: bool,
     /// Holds the shared state when only the brushes in reshaped art count.
     brushes_only: Option<Rc<ReshapedBrushes>>,
+    /// Whether the reshaped art being walked lies where the output draws it. The art of a symbol that
+    /// is walked once for all its instances does not.
+    placed: bool,
+    /// What is left of [`LIVE_BRUSH_ART`], and the brush budget that all live objects and symbol
+    /// instances share.
+    live_left: Cell<usize>,
+    live_room: Rc<vectorcraft_render::BrushRoom>,
     /// What becomes of the inline graphics in the object walked next.
     inline_art: InlineArt,
     trace_options: Option<&'a vectorcraft_render::RenderOptions>,
@@ -988,6 +1000,12 @@ impl PrintAreas<'_> {
             Self::Translated(..) => true,
             Self::Knockout(_, _, parent) => parent.is_moved(),
         }
+    }
+
+    /// The box that the clipping paths right around the art leave, without the sheets.
+    fn clip(&self) -> Option<Rect> {
+        let Self::Clip(rect, parent) = *self else { return None };
+        Some(parent.and_then(Self::clip).map_or(rect, |outer| rect.intersect(outer)))
     }
 
     fn meets(&self, query: Rect) -> bool {
@@ -1178,6 +1196,9 @@ impl<'a> Printed<'a> {
             hidden: HiddenArtwork::Omitted,
             unbrushed: false,
             brushes_only: None,
+            placed: false,
+            live_left: Cell::new(LIVE_BRUSH_ART),
+            live_room: Rc::default(),
             inline_art: InlineArt::Drawn,
             trace_options: None,
         }
@@ -1265,12 +1286,12 @@ impl<'a> Printed<'a> {
         self.knockout = n.knocks_out(knockout);
         self.painting &= self.fallbacks.is_none() || n.opacity > 0.0;
         if self.painting || self.preflight.is_some() {
-            let counted = (self.unbrushed, self.brushes_only.clone(), self.inline_art);
+            let counted = (self.unbrushed, self.brushes_only.clone(), self.inline_art, self.placed);
             // Without the brushes, nothing is left of a walk of the brushes alone.
             if !(self.unbrushed && self.brushes_only.is_some()) {
                 self.visible_contents(n, areas, in_effect);
             }
-            (self.unbrushed, self.brushes_only, self.inline_art) = counted;
+            (self.unbrushed, self.brushes_only, self.inline_art, self.placed) = counted;
         }
         self.painting = painting;
         self.knockout = knockout;
@@ -1362,6 +1383,7 @@ impl<'a> Printed<'a> {
         let unbrushed = std::mem::take(&mut self.unbrushed);
         let reshaped_brushes = self.brushes_only.take();
         let brushes_only = reshaped_brushes.is_some();
+        let placed = std::mem::take(&mut self.placed);
         let inline_art = std::mem::replace(&mut self.inline_art, InlineArt::Drawn);
         // Separations hide inkless images along with their opacity masks.
         if self.separations
@@ -1417,7 +1439,7 @@ impl<'a> Printed<'a> {
                 (&paint, &frame),
                 drawn.layout.as_ref(),
                 clipped.as_ref().or(areas),
-                reshaped_brushes.as_ref().map(|brushes| &brushes.room),
+                reshaped_brushes.as_ref().map(|brushes| (&*brushes.room, placed)),
             );
         }
         // Each is found once: the art of a solid is built to answer.
@@ -1425,6 +1447,8 @@ impl<'a> Printed<'a> {
         self.unbrushed = unbrushed || solid == Some(false);
         self.brushes_only = reshaped_brushes;
         self.inline_art = Self::inline_art_in(n, inline_art, solid.is_some());
+        self.placed = placed;
+        self.live_brushes(n, areas);
         match &n.kind {
             NodeKind::Text(t) => self.text_contents(n, t, &drawn),
             NodeKind::Image(im) => self.record_image(n, &self.d.shown_image(n, im)),
@@ -1475,7 +1499,7 @@ impl<'a> Printed<'a> {
             }
             NodeKind::Layer { children, clip, .. } | NodeKind::Group { children, clip } => {
                 if let Some(art) = &reshaped {
-                    self.reshaped_brushes(n, art, areas);
+                    self.reshaped_brushes(n, art, areas, Rc::default());
                 }
                 let offset = print_move(n);
                 self.enter_drawn(n, moved, offset);
@@ -1660,24 +1684,72 @@ impl<'a> Printed<'a> {
         evaluated(n)
     }
 
+    /// Adds the art of the brushes in what live object or symbol instance `n` draws
+    /// ([`Printed::live_brush_art`]). The walk of what `n` is made of then leaves its brushes out. So does
+    /// that of the members of a compound shape, which draws their area in its own fills and strokes.
+    fn live_brushes(&mut self, n: &Node, areas: Option<&PrintAreas<'_>>) {
+        if matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
+            self.unbrushed |= self.draws_area(n);
+            return;
+        }
+        if let Some(art) = self.live_brush_art(n) {
+            // The output keeps the art of a symbol apart from the objects of the document.
+            let own = self.own;
+            self.placed |= own;
+            self.own &= !matches!(n.kind, NodeKind::SymbolInstance { .. });
+            self.reshaped_brushes(n, &art, areas, self.live_room.clone());
+            self.own = own;
+        }
+        // What `n` is made of lies elsewhere than `n` draws it.
+        self.placed = false;
+    }
+
+    /// Whether the output draws the members of `n`, a compound shape with a stroke in it that can have a
+    /// brush, as one area. It draws the members themselves when they are too many to combine.
+    fn draws_area(&self, n: &Node) -> bool {
+        use vectorcraft_render::effects;
+        let outlined = |c: &Node| effects::outline_object(Some(self.d), c);
+        n.is_compound_shape()
+            && !(self.unbrushed || self.region_only)
+            && vectorcraft_render::can_hold_brush(&self.boxes.unmeasured(), n)
+            && effects::compound_shape_area(Some(self.d), n, Some(&outlined)).is_some()
+    }
+
+    /// The art that live object or symbol instance `n` draws, with the brushes on its strokes
+    /// ([`vectorcraft_render::live_brush_art`]). `None` where the brushes don't count, where the walk
+    /// is not in the place that the output draws `n` in, and when the output writes hidden objects in
+    /// `n`.
+    fn live_brush_art(&self, n: &Node) -> Option<Node> {
+        if self.unbrushed || self.region_only || !(self.own || self.placed) || self.with_written_art_visible(n).is_some() {
+            return None;
+        }
+        let mut left = self.live_left.get();
+        let art = vectorcraft_render::live_brush_art(&self.boxes, n, &mut left);
+        self.live_left.set(left);
+        art
+    }
+
     /// Adds the art of the brushes in `art`, the members of group or layer `n` as its effects leave them
-    /// ([`Printed::reshaped_members`]), hidden ones that the output writes too. The walk of the members
-    /// themselves then leaves their brushes out. That walk alone checks which type a page cuts off, so
-    /// this one checks no pages for it and keeps the clipping paths and moves around `n`.
-    fn reshaped_brushes(&mut self, n: &Node, art: &Node, areas: Option<&PrintAreas<'_>>) {
-        let previous = self.brushes_only.clone();
+    /// ([`Printed::reshaped_members`]), hidden ones that the output writes too, or what live object or
+    /// symbol instance `n` draws. The walk of the members themselves then leaves their brushes out. That
+    /// walk alone checks which type a page cuts off, so this one checks no pages for it and keeps the
+    /// clipping paths and moves around `n`. `room` is the brush budget of the art when `n` is not in
+    /// other such art.
+    fn reshaped_brushes(&mut self, n: &Node, art: &Node, areas: Option<&PrintAreas<'_>>, room: Rc<vectorcraft_render::BrushRoom>) {
+        let previous = (self.brushes_only.clone(), self.placed);
+        self.placed |= self.own;
         let around = (std::mem::take(&mut self.pages), self.clips.len(), self.shift);
         self.brushes_only.get_or_insert_with(|| {
             let mut source_ids = HashSet::new();
             n.walk(&mut |source| {
                 source_ids.insert(source.id);
             });
-            Rc::new(ReshapedBrushes { room: vectorcraft_render::BrushRoom::default(), source_ids })
+            Rc::new(ReshapedBrushes { room, source_ids })
         });
         self.node_contents(art, areas, true);
         self.clips.truncate(around.1);
         (self.pages, self.shift) = (around.0, around.2);
-        self.brushes_only = previous;
+        (self.brushes_only, self.placed) = previous;
         self.unbrushed = true;
     }
 
@@ -1860,7 +1932,7 @@ impl<'a> Printed<'a> {
         (paint, frame): (&PaintArt<'_>, &PaintArt<'_>),
         layout: Option<&TextLayout>,
         areas: Option<&PrintAreas<'_>>,
-        room: Option<&vectorcraft_render::BrushRoom>,
+        room: Option<(&vectorcraft_render::BrushRoom, bool)>,
     ) {
         if let Some(m) = mask {
             let overprints = self.skip_overprints.take();
@@ -1901,8 +1973,10 @@ impl<'a> Printed<'a> {
     /// pieces are made where the output draws them, after geometry effects
     /// ([`vectorcraft_render::each_brushed_stroke`]). Only those that meet one of `areas` count. All of
     /// them count when the output can draw the stroke elsewhere: other effects draw its shadow or an
-    /// image of it, and the random values of a brush follow the place of its path. `room`: `n` is in the
-    /// art that the effects around it make, whose objects share that limit on copies.
+    /// image of it, and the random values of a brush follow the place of its path. The raster effects of
+    /// the stroke itself draw around its pieces, so there only the clipping paths leave pieces out.
+    /// `room`: `n` is in the art that the effects or live objects around it make, whose objects share
+    /// that limit on copies, and whether that art lies where the output draws it.
     fn brush_art(
         &mut self,
         n: &Node,
@@ -1910,15 +1984,16 @@ impl<'a> Printed<'a> {
         layout: Option<&TextLayout>,
         areas: Option<&PrintAreas<'_>>,
         around: Around<'a>,
-        room: Option<&vectorcraft_render::BrushRoom>,
+        room: Option<(&vectorcraft_render::BrushRoom, bool)>,
     ) {
-        use vectorcraft_render::effects;
+        use vectorcraft_render::{BrushPlace, effects};
         let object = &path.appearance.effects;
         // Whether effects make other art of the path, whose strokes don't carry all of theirs. Where that
         // art has a member for each image, the strokes without raster effects are drawn beside them.
         let beside_images = effects::placed_image_group(path).is_some();
         let other_art = beside_images || effects::has_transform_art(path);
-        let areas = areas.filter(|a| self.own && !a.is_moved());
+        let in_place = self.own || room.is_some_and(|(_, placed)| placed);
+        let areas = areas.filter(|a| in_place && !a.is_moved());
         // On plates, every image that a brush draws counts.
         let skips = around.skip_overprints.filter(|_| !self.separations && object_draws_art_as_is(path));
         // The raster effects of a fill or stroke draw it alone where the output draws each on its own. The
@@ -1927,21 +2002,35 @@ impl<'a> Printed<'a> {
         let apart = split && object.iter().all(|e| !e.visible || effects::is_geometry(&e.id));
         let (in_effect, overprints) = (self.in_effect, self.skip_overprints);
         let (brushes, d) = (self.brushes.clone(), self.d);
-        let mut add = |stroke: &StrokeLayer, changed: bool, pieces: Vec<Node>| {
+        let mut add = |stroke: &StrokeLayer, place: BrushPlace, pieces: Vec<Node>| {
             let apart = apart && (!other_art || beside_images && is_plain_stroke(path, stroke));
             self.in_effect = in_effect && (!apart || around.in_effect || !effects::raster_effects(&stroke.effects).is_empty());
             self.skip_overprints = skips.filter(|_| only_reshapes(&stroke.effects));
-            let areas = areas.filter(|_| !changed);
-            for piece in &pieces {
-                self.art(piece, areas);
+            let clip = areas.filter(|_| place == BrushPlace::Around).and_then(PrintAreas::clip);
+            let shown = clip.map(|clip| self.shown_in_clip(clip, &pieces, (&stroke.effects, path.id)));
+            let areas = areas.filter(|_| place == BrushPlace::OnPieces);
+            for (index, piece) in pieces.iter().enumerate() {
+                if shown.as_ref().is_none_or(|shown| shown.get(index) != Some(&false)) {
+                    self.art(piece, areas);
+                }
             }
         };
         match room {
-            Some(room) => vectorcraft_render::each_brushed_stroke_in_art(&brushes, d, n, layout, room, &mut add),
+            Some((room, _)) => vectorcraft_render::each_brushed_stroke_in_art(&brushes, d, n, layout, room, &mut add),
             None => vectorcraft_render::each_brushed_stroke(&brushes, d, n, layout, &mut add),
         }
         self.in_effect = in_effect;
         self.skip_overprints = overprints;
+    }
+
+    /// Whether each of `pieces`, those of a brushed stroke, can show in the box `clip` once the raster
+    /// effects of the stroke have drawn around it: its effects, in the object with that id. A piece
+    /// without bounds counts as shown.
+    fn shown_in_clip(&self, clip: Rect, pieces: &[Node], (list, id): (&[Effect], NodeId)) -> Vec<bool> {
+        let bounds: Vec<Option<Rect>> = pieces.iter().map(|piece| self.painted_bounds(piece)).collect();
+        let all = bounds.iter().flatten().copied().reduce(|a, b| a.union(b)).unwrap_or_default();
+        let reach = vectorcraft_render::effects::outset(list, all, id.0);
+        bounds.into_iter().map(|b| b.is_none_or(|b| meets_rect(clip, b.inflate(reach, reach)))).collect()
     }
 
     /// Adds the art of the patterns and symbols of `paint` that the walk hasn't been through yet.

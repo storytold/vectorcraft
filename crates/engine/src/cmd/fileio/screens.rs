@@ -231,9 +231,21 @@ fn check_drawing_options(f: &Format, options: &Value) -> Result<()> {
 /// Whether a format row can write a file with the extension `ext`, in lower case.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn writes_extension(ext: &str) -> bool {
+    any_written(|f| f.extensions.first() == Some(&ext))
+}
+
+/// Whether `ext`, in lower case, is any extension of a format that a format row can write (`jpeg` as well as `jpg`):
+/// a file written at a given path keeps the extension it has there. Not one that is only read, such as `dws`.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) fn writes_at_path(ext: &str) -> bool {
+    super::dxf::read_only_hint(ext).is_none() && any_written(|f| f.extensions.contains(&ext))
+}
+
+/// Whether `is` holds for a format, built in or of a plug-in, that a format row can write.
+#[cfg(not(target_arch = "wasm32"))]
+fn any_written(is: impl Fn(&Format) -> bool) -> bool {
     let added = super::plugin_formats();
-    let mut written = super::FORMATS.iter().chain(added.iter().copied()).filter(|f| writes(f));
-    written.any(|f| f.extensions.first() == Some(&ext))
+    super::FORMATS.iter().chain(added.iter().copied()).any(|f| writes(f) && is(f))
 }
 
 /// The extensions of the files an export with params `p` writes besides a ZIP, with those of the images a

@@ -225,13 +225,20 @@ pub(crate) fn draws_type_rows(n: &Node) -> bool {
     outlined_for_rows(n) && !effects::has_crop_marks(n) && !effects::has_vector_bevel(n) && !effects::addons::halftone::has_halftone(n)
 }
 
+/// Does a drawing with the view and edge smoothing `grid` put the outlines of `n` on whole pixels, when
+/// they are those of type ([`draws_type_rows`])?
+pub(crate) fn snaps_type_rows(n: &Node, grid: (Affine, crate::AntiAlias)) -> bool {
+    let NodeKind::Text(t) = &n.kind else { return false };
+    draws_type_rows(n) && crate::frame::text_snap(grid, t).is_some_and(|xf| vectorcraft_text::snaps_to_pixels(t, xf))
+}
+
 /// Can [`crate::RenderOptions::shadows_only`] draw the drop shadows and outer glows that `n` paints
 /// below its art, its own and those of its lowest `rows` fills and strokes? Not when its Crop
 /// Marks, Vector Halftone or copies paint its own, and not when one of those fills and strokes with
 /// raster effects paints through art made from `n` rather than on its path, as a fill or stroke does
 /// when Transform effects move the image of its Rasterize effect ([`effects::item_image_group`]).
 /// Type paints those below its characters on one path of its outline, the lowest piece of its art
-/// unless its frame or path paints under it.
+/// unless its frame or path paints under it or its Vector Bevel makes other art.
 pub fn casts_alone(n: &Node, rows: usize) -> bool {
     if effects::has_crop_marks(n)
         || effects::addons::halftone::has_halftone(n)
@@ -241,7 +248,7 @@ pub fn casts_alone(n: &Node, rows: usize) -> bool {
         return false;
     }
     let on_path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) && !has_object_fx(n) && effects::item_image_group(n).is_none();
-    let under_type = outlined_for_rows(n) && !effects::has_painted_type_frame(n);
+    let under_type = draws_type_rows(n) && !effects::has_painted_type_frame(n);
     let lowest = if under_type { n.appearance.contents_at() } else { 0 };
     on_path
         || n.appearance.items.iter().take(rows).skip(lowest).all(|i| !effects::draws_effects(n, i) || effects::raster_effects(i.effects()).is_empty())
