@@ -134,7 +134,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Polygon",
             [],
             None,
-            "{cx, cy, radius? (required unless edgeLength is given), edgeLength?: positive pt between adjacent corners (sets size instead of radius), onLayer?: layer id|null (draw normally on this layer), parent?: id (as shape.rectangle), memberOf?: id (as shape.rectangle), reversed?: bool = false (as shape.rectangle), sides=6, rotation?: deg clockwise (0: a corner straight up), select?: bool = true (false keeps the prior selection)} → {id}",
+            "{cx, cy, radius? (required unless edgeLength is given), edgeLength?: positive pt between adjacent corners (sets size instead of radius), onLayer?: layer id|null (draw normally on this layer), parent?: id (as shape.rectangle), memberOf?: id (as shape.rectangle), reversed?: bool = false (as shape.rectangle), sides=6 (3..1000), rotation?: deg clockwise (0: a corner straight up), select?: bool = true (false keeps the prior selection)} → {id}",
             has_doc,
             polygon
         ),
@@ -143,7 +143,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Star",
             [],
             None,
-            "{cx, cy, radius1? (required unless edgeLength is given), radius2?: pt (default: half radius1), edgeLength?: positive pt between adjacent anchors (scales both radii proportionally; with no radii, inner:outer is 1:2), onLayer?: layer id|null (draw normally on this layer), parent?: id (as shape.rectangle), memberOf?: id (as shape.rectangle), reversed?: bool = false (as shape.rectangle), points=5, rotation?: deg clockwise (0: a point straight up), select?: bool = true (false keeps the prior selection)} → {id}: a live star (a plain path when reversed or in a compound path) whose points and ratio object.setLiveShape changes",
+            "{cx, cy, radius1? (required unless edgeLength is given), radius2?: pt (default: half radius1), edgeLength?: positive pt between adjacent anchors (scales both radii proportionally; with no radii, inner:outer is 1:2), onLayer?: layer id|null (draw normally on this layer), parent?: id (as shape.rectangle), memberOf?: id (as shape.rectangle), reversed?: bool = false (as shape.rectangle), points=5 (2..1000), rotation?: deg clockwise (0: a point straight up), select?: bool = true (false keeps the prior selection)} → {id}: a live star (a plain path when reversed or in a compound path) whose points and ratio object.setLiveShape changes",
             has_doc,
             star
         ),
@@ -206,7 +206,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Spiral",
             [],
             None,
-            "{cx, cy, radius, decay=80 (%), segments=10, clockwise?, rotation?: deg clockwise about (cx, cy), select?: bool = true (false keeps the prior selection)} (0: outer end at (cx + radius, cy)) → {id}",
+            "{cx, cy, radius, decay=80 (%), segments=10 (2..1000), clockwise?, rotation?: deg clockwise about (cx, cy), select?: bool = true (false keeps the prior selection)} (0: outer end at (cx + radius, cy)) → {id}",
             has_doc,
             spiral
         ),
@@ -863,13 +863,19 @@ fn curvature_circle(s: &mut Session, p: &Value) -> Result<Value> {
 
 /// The whole-number count `p` gives for `key` (`5` or `5.0`), or `default` when it is left out or
 /// null. A fraction, a negative, a non-finite or a non-number is an error rather than the default.
-fn count_or(p: &Value, key: &str, default: u64, cmd: &str) -> Result<u64> {
-    let n = number_or(p, key, default as f64, cmd)?;
+fn count_or(p: &Value, key: &str, default: f64, cmd: &str) -> Result<f64> {
+    let n = number_or(p, key, default, cmd)?;
     if n.is_finite() && n >= 0.0 && n.fract() == 0.0 {
-        Ok(n as u64)
+        Ok(n)
     } else {
         Err(bad(cmd, format!("`{key}` must be a whole number of at least 0, not {n}")))
     }
+}
+
+/// The count of a shape's sides, points or segments, as [`count_or`] reads it: from `least` to 1000.
+fn part_count(p: &Value, key: &str, default: f64, least: f64, cmd: &str) -> Result<u32> {
+    let count = count_or(p, key, default, cmd)?;
+    super::in_range(count, key, (least, 1000.0), cmd).map(|n| n as u32)
 }
 
 fn edge_length(p: &Value, command: &str) -> Result<Option<f64>> {
@@ -887,7 +893,7 @@ fn polygon(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "shape.polygon";
     let c = Point::new(f64_req(p, "cx", C)?, f64_req(p, "cy", C)?);
     check_numbers(p, &["rotation"], C)?;
-    let sides = count_or(p, "sides", 6, C)?.clamp(3, 1000) as u32;
+    let sides = part_count(p, "sides", 6.0, 3.0, C)?;
     let edge = edge_length(p, C)?;
     let r = match edge {
         Some(edge) => {
@@ -914,7 +920,7 @@ fn star(s: &mut Session, p: &Value) -> Result<Value> {
     let mut r1 = if edge.is_some() { number_or(p, "radius1", 1.0, C)? } else { f64_req(p, "radius1", C)? }.abs();
     check_numbers(p, &["radius2", "rotation"], C)?;
     let mut r2 = f64_or(p, "radius2", r1 / 2.0).abs();
-    let n = count_or(p, "points", 5, C)?.clamp(2, 1000) as u32;
+    let n = part_count(p, "points", 5.0, 2.0, C)?;
     if let Some(edge) = edge {
         let largest = r1.max(r2);
         if largest == 0.0 {
@@ -1082,7 +1088,7 @@ fn spiral(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad("shape.spiral", "rotation must be finite"));
     }
     let c = Point::new(f64_req(p, "cx", "shape.spiral")?, f64_req(p, "cy", "shape.spiral")?);
-    let segments = count_or(p, "segments", 10, "shape.spiral")?.clamp(2, 1000) as u32;
+    let segments = part_count(p, "segments", 10.0, 2.0, "shape.spiral")?;
     let path = shapes::spiral(
         c,
         f64_req(p, "radius", "shape.spiral")?,
@@ -1321,7 +1327,7 @@ fn grid_group(s: &mut Session, label: &str, (paths, bbox_angle): (Vec<PathData>,
 /// anything else, such as null, 2.5, -1 or `"3"`, is an error; at most 999) with its skew `key` in
 /// percent (0 when absent, clamped to ±[`shapes::GRID_SKEW_MAX`]; null is an error).
 fn dividers(p: &Value, count: &str, key: &str, cmd: &str) -> Result<(u32, f64)> {
-    let n = count_or(p, count, 5, cmd)?.min(999) as u32;
+    let n = count_or(p, count, 5.0, cmd)?.min(999.0) as u32;
     let skew = match super::given(p, key) {
         None => 0.0,
         Some(v) => v.as_f64().filter(|v| v.is_finite()).ok_or_else(|| bad(cmd, format!("`{key}` must be a number")))?,

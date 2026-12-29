@@ -1527,6 +1527,77 @@ fn a_saved_step_with_a_null_still_plays() {
     assert_eq!(anchors(&s, id).len(), 6);
 }
 
+/// A number outside the range of its param is refused with an error that names the param, the range
+/// and the number, and changes nothing. Both ends of the range are accepted.
+#[test]
+fn a_number_outside_its_range_is_refused() {
+    let (mut s, id) = square();
+    let polygon = |sides: u32| json!({"cx": 50, "cy": 50, "radius": 20, "sides": sides});
+    let calls = [
+        ("shape.polygon", polygon(2), "`sides` must be from 3 to 1000, not 2"),
+        ("shape.polygon", polygon(1001), "`sides` must be from 3 to 1000, not 1001"),
+        (
+            "shape.polygon",
+            json!({"cx": 50, "cy": 50, "radius": 20, "sides": 1e30}),
+            "`sides` must be from 3 to 1000, not 1000000000000000000000000000000",
+        ),
+        ("shape.star", json!({"cx": 50, "cy": 50, "radius1": 20, "points": 1}), "`points` must be from 2 to 1000, not 1"),
+        ("shape.spiral", json!({"cx": 50, "cy": 50, "radius": 20, "segments": 1}), "`segments` must be from 2 to 1000, not 1"),
+        ("path.insertAnchor", json!({"id": id, "segment": 0, "t": 1.5}), "`t` must be from 0 to 1, not 1.5"),
+        ("path.reshapeSegment", json!({"id": id, "segment": 0, "t": -0.5, "dx": 5, "dy": 5}), "`t` must be from 0 to 1, not -0.5"),
+        ("stroke.widthPoint.set", json!({"id": id, "t": 2, "left": 1, "right": 1}), "`t` must be from 0 to 1, not 2"),
+        ("object.repeat.grid", json!({"rows": 0}), "`rows` must be from 1 to 500, not 0"),
+        ("object.repeat.grid", json!({"cols": 501}), "`cols` must be from 1 to 500, not 501"),
+        ("object.puppetWarp", json!({"pins": [[0, 0]], "moved": [[5, 5]], "expand": -1}), "`expand` must be from 0 to 1000, not -1"),
+        ("object.puppetWarp.pins", json!({"expand": 1001}), "`expand` must be from 0 to 1000, not 1001"),
+        ("object.envelope.makeWithWarp", json!({"bend": 150}), "`bend` must be from -100 to 100, not 150"),
+        ("object.envelope.makeWithWarp", json!({"horizontalDistortion": -101}), "`horizontalDistortion` must be from -100 to 100, not -101"),
+        ("object.mesh.create", json!({"highlight": -5}), "`highlight` must be from 0 to 100, not -5"),
+        ("object.path.offsetPath", json!({"offset": 5, "miterLimit": 0.5}), "`miterLimit` must be from 1 to 500, not 0.5"),
+        ("addon.contour.set", json!({"offset": 5, "miterLimit": 501}), "`miterLimit` must be from 1 to 500, not 501"),
+        ("object.path.simplify", json!({"cornerAngle": 181}), "`cornerAngle` must be from 0 to 180, not 181"),
+        ("shapeBuilder.merge", json!({"points": [[50, 50]], "erase": true, "tolerance": -1}), "`tolerance` must be from 0 to 1000, not -1"),
+        ("edit.colors.adjustBalance", json!({"r": 200}), "`r` must be from -100 to 100, not 200"),
+        ("edit.colors.overprintBlack", json!({"percentage": 101}), "`percentage` must be from 0 to 100, not 101"),
+        ("symbol.adjust", json!({"tool": "size", "points": [[0, 0]], "radius": 0}), "`radius` must be from 1 to 2000, not 0"),
+        ("symbol.adjust", json!({"tool": "size", "points": [[0, 0]], "intensity": 11}), "`intensity` must be from 1 to 10, not 11"),
+        ("artboard.rearrange", json!({"spacing": 200_000}), "`spacing` must be from -100000 to 100000, not 200000"),
+    ];
+    let state = |s: &Session| (s.doc().unwrap().doc.clone(), s.doc().unwrap().history.undo.len());
+    let before = state(&s);
+    for (cmd, p, want) in calls {
+        let r = s.execute(cmd, &p);
+        assert!(matches!(&r, Err(EngineError::BadParams { msg, .. }) if msg == want), "{cmd} {p}: {r:?}");
+        assert!(state(&s) == before, "{cmd} {p} changed the document");
+    }
+    s.execute("path.insertAnchor", &json!({"id": id, "segment": 0, "t": 1})).unwrap();
+    for sides in [3, 1000] {
+        s.execute("shape.polygon", &polygon(sides)).unwrap();
+    }
+}
+
+/// A saved step recorded with a number outside its range, as older versions accepted it, plays with
+/// the nearest end of the range.
+#[test]
+fn a_saved_step_with_a_number_outside_its_range_still_plays() {
+    let after = |cmd: &str, saved: Value, live: Value| {
+        let (mut replayed, id) = square();
+        let (mut run, _) = square();
+        for s in [&mut replayed, &mut run] {
+            s.execute("paint.setFill", &json!({"color": "#204060"})).unwrap();
+        }
+        let made = replayed.replay(cmd, &saved).unwrap();
+        assert_eq!(made, run.execute(cmd, &live).unwrap(), "{cmd}");
+        let node = |s: &Session| s.doc().unwrap().doc.node(crate::NodeId(made["id"].as_u64().unwrap_or(id))).cloned();
+        let changed = node(&replayed);
+        assert!(changed.is_some(), "{cmd}");
+        assert!(changed == node(&run), "{cmd}");
+    };
+    let polygon = |sides: u32| json!({"cx": 50, "cy": 50, "radius": 20, "sides": sides});
+    after("shape.polygon", polygon(2), polygon(3));
+    after("edit.colors.adjustBalance", json!({"r": 200}), json!({"r": 100}));
+}
+
 /// Local readers share the live-null contract, including mixed requests that could otherwise edit.
 #[test]
 fn local_null_readers_reject_before_editing_and_keep_saved_defaults() {

@@ -3870,7 +3870,7 @@ fn insert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
     let si = usize_opt(p, "subpath", C)?.unwrap_or(0);
     let seg = index_opt(p, "segment", C)?.ok_or_else(|| bad(C, "missing segment"))?;
-    let t = number_or(p, "t", 0.5, C)?.clamp(0.0, 1.0);
+    let t = super::number_in(p, "t", 0.5, (0.0, 1.0), C)?;
     let select_anchor = switch_or(p, "selectAnchor", false, C)?;
     // Each segment once, with where on it the anchor goes.
     let mut at = BTreeMap::from([((id, si, seg), t)]);

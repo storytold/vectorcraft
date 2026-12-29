@@ -343,7 +343,7 @@ fn step(app: &mut VectorcraftApp, open: &mut Open) {
             }
             return;
         }
-        let value = call(&open.command, &open.fixed, open.linked, json);
+        let value = call(open, json);
         // Centerline runs only once its values are traced, off the UI thread.
         if open.command == crate::addons::pathtools::CENTERLINE {
             // An edit a tool computes on another thread lands before the interaction begins: the art it leaves is the
@@ -403,7 +403,7 @@ fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> 
         return Err(repeat_targets_refusal().into());
     }
     let params = command_params(&open.command, &open.opening, Setting::of(app));
-    let value = call(&open.command, &open.fixed, open.linked, form::json_of(&params, fields));
+    let value = call(&open, form::json_of(&params, fields));
     let result = if open.previews {
         // Commit refuses OK during a gesture that suspended the preview, so nothing waits for a trace then.
         if open.command == crate::addons::pathtools::CENTERLINE && !app.session.dialog_preview_suspended() {
@@ -987,18 +987,26 @@ fn first_selected_previews(app: &VectorcraftApp) -> bool {
 }
 
 /// The parameters the command runs with: the dialog's values and the fixed ones.
-fn call(command: &str, fixed: &Map<String, Value>, linked: Option<f64>, mut params: Map<String, Value>) -> Value {
-    params.extend(fixed.clone());
+fn call(open: &Open, mut params: Map<String, Value>) -> Value {
+    // Keep each object's spacing when the field still shows an out-of-range opening value.
+    if open.command == "type.pathOptions"
+        && let Some(spacing) = open.opening.get("spacing").and_then(Value::as_f64)
+        && !(-1000.0..=1000.0).contains(&spacing)
+        && params.get("spacing").and_then(Value::as_f64) == Some(spacing)
+    {
+        params.remove("spacing");
+    }
+    params.extend(open.fixed.clone());
     // Area Type Options: a Row Gutter left as it opened, on rows without a gutter of their own,
     // isn't sent, so the rows take the Gutter.
-    if let Some(linked) = linked
+    if let Some(linked) = open.linked
         && params.get("rowGutter").and_then(Value::as_f64) == Some(linked)
     {
         params.remove("rowGutter");
     }
     // Weed Box and Lines: a Spacing of 0, or none, leaves the Count in use; any other Spacing is
     // sent instead of the Count, so the command refuses one below 0.
-    if command == crate::addons::cutting::WEED {
+    if open.command == crate::addons::cutting::WEED {
         let zero = |s: &Value| match s {
             Value::Null => true,
             Value::String(t) => vectorcraft_doc::Unit::Points.parse(t).or_else(|| t.trim().parse().ok()) == Some(0.0),

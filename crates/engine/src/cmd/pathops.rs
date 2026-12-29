@@ -160,7 +160,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Offset Path…",
             ["Object", "Path"],
             None,
-            "{offset: pt (negative insets), joins?: \"miter\"|\"round\"|\"bevel\", miterLimit?: 4} → {ids} (new objects above the originals: a path for a path, and for a group a group of its paths' offsets, without its clipping paths and hidden and locked members, and without what an inset leaves nothing of; in a selected group that clips, or has opacity, a blend mode, an opacity mask, isolated blending, knockout, fills, strokes or effects, or that holds such a group, each offset goes inside the group, above its original; live or generated art, such as a compound shape or a graph, and a group that is a clipping path or, unless it is a clip group, has a Pathfinder effect get a group of offsets above them with their opacity, blending, knockout and opacity mask, locked members included)",
+            "{offset: pt (negative insets), joins?: \"miter\"|\"round\"|\"bevel\", miterLimit?: 1..500 (4)} → {ids} (new objects above the originals: a path for a path, and for a group a group of its paths' offsets, without its clipping paths and hidden and locked members, and without what an inset leaves nothing of; in a selected group that clips, or has opacity, a blend mode, an opacity mask, isolated blending, knockout, fills, strokes or effects, or that holds such a group, each offset goes inside the group, above its original; live or generated art, such as a compound shape or a graph, and a group that is a clipping path or, unless it is a clip group, has a Pathfinder effect get a group of offsets above them with their opacity, blending, knockout and opacity mask, locked members included)",
             can_offset_path,
             offset_path
         ),
@@ -169,7 +169,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Simplify…",
             ["Object", "Path"],
             None,
-            "{tolerance?: pt (1), level?: 0..100 (the Simplify slider, in place of tolerance: 0 fewest anchor points, 50 is 1 pt, every 10 levels halves or doubles it), auto?: bool (Auto-Simplify: the lowest level whose tolerance is at most 1/400 of the selection's longer side, or 100 when that side is under 12.5 pt), cornerAngle?: deg (30), straightLines?: bool, wholePaths?: bool (false: a path with segments direct-selected, or between direct-selected anchors, simplifies only each run of them between its end anchors, which stay as they are, and keeps the runs selected; true simplifies those paths whole)} → {ids, before, after} anchor counts, and the level used with level or auto",
+            "{tolerance?: pt (1), level?: 0..100 (the Simplify slider, in place of tolerance: 0 fewest anchor points, 50 is 1 pt, every 10 levels halves or doubles it), auto?: bool (Auto-Simplify: the lowest level whose tolerance is at most 1/400 of the selection's longer side, or 100 when that side is under 12.5 pt), cornerAngle?: deg 0..180 (30), straightLines?: bool, wholePaths?: bool (false: a path with segments direct-selected, or between direct-selected anchors, simplifies only each run of them between its end anchors, which stay as they are, and keeps the runs selected; true simplifies those paths whole)} → {ids, before, after} anchor counts, and the level used with level or auto",
             has_selected_path,
             simplify
         ),
@@ -248,6 +248,15 @@ pub(crate) fn number_given(p: &Value, key: &str, cmd: &str) -> Result<Option<f64
         .ok_or_else(|| bad(cmd, format!("`{key}` must be a number, not {v}"))),
     }
 }
+
+/// The number `p` gives `cmd` for `key`, as [`number_given`] reads it, or `default` when `p` leaves it
+/// out. A number outside `range` is an error ([`super::in_range`]).
+pub(crate) fn number_given_in(p: &Value, key: &str, default: f64, range: (f64, f64), cmd: &str) -> Result<f64> {
+    number_given(p, key, cmd)?.map_or(Ok(default), |n| super::in_range(n, key, range, cmd))
+}
+
+/// The miter limits an offset takes.
+pub(crate) const MITER_LIMITS: (f64, f64) = (1.0, 500.0);
 
 /// The distance `p` gives `cmd` for `key`, or `None` when `p` leaves it out. A string counts only
 /// when all of it is a length that [`vectorcraft_doc::Unit::parse`] reads (`"5 mm"`) or a number. Any
@@ -2620,7 +2629,7 @@ fn offset_path(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "offset out of range"));
     }
     let join = join_param(p, "joins", C)?;
-    let miter = number_given(p, "miterLimit", C)?.unwrap_or(4.0).clamp(1.0, 500.0);
+    let miter = number_given_in(p, "miterLimit", 4.0, MITER_LIMITS, C)?;
     let roots = selected_roots(s)?;
     let ids = s.edit("Offset Path", |d, sel| {
         let mut found = OffsetTargets::default();
@@ -3025,7 +3034,7 @@ fn simplify(s: &mut Session, p: &Value) -> Result<Value> {
     if given_level.is_some_and(|l| !(0.0..=100.0).contains(&l)) {
         return Err(bad(C, "`level` must be from 0 to 100"));
     }
-    let corner_angle = number_given(p, "cornerAngle", C)?.unwrap_or(30.0).clamp(0.0, 180.0);
+    let corner_angle = number_given_in(p, "cornerAngle", 30.0, (0.0, 180.0), C)?;
     let (straight_lines, whole) = (switch_or(p, "straightLines", false, C)?, switch_or(p, "wholePaths", false, C)?);
     // With auto, the slider's level is Auto-Simplify's for the selection's size; otherwise it is the level given.
     let level = if auto {

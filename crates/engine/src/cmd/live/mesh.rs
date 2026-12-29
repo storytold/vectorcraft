@@ -32,7 +32,7 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
         None => MeshAppearance::Flat,
     };
     check_numbers(p, &["highlight", "tolerance"], C)?;
-    let highlight = f64_or(p, "highlight", 100.0).clamp(0.0, 100.0);
+    let highlight = crate::cmd::number_in(p, "highlight", 100.0, (0.0, 100.0), C)?;
     let tol = f64_or(p, "tolerance", 0.0).max(0.0);
     let at = match super::super::given(p, "at") {
         None => None,

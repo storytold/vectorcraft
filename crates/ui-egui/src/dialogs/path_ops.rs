@@ -43,7 +43,7 @@ const AXES: [ColumnWidth; 2] = [ColumnWidth::Content; 2];
 /// Simplify's tolerance when the dialog opens from the menu, in points.
 const DEFAULT_TOLERANCE: f64 = 1.0;
 
-/// Offset Path's Miter Limit range: the command clamps a limit to it.
+/// The Miter Limit range that Offset Path accepts.
 const MITER_LIMITS: (f64, f64) = (1.0, 500.0);
 
 // PLAN: the save-key prefix is assumed.
@@ -470,7 +470,7 @@ fn open_dialog(app: &mut VectorcraftApp, op: PathOp, fields: DialogFields, remem
     let opening = op.opening();
     let key = op.key();
     let canvas = preview_canvas(app);
-    let dialog = HostedParamDialog::new(&ctx, key, fields, move |f| {
+    let mut dialog = HostedParamDialog::new(&ctx, key, fields, move |f| {
         let mut d = ParamDialog::new(key, op.title(), rows(op, &opening, lengths)).values(Bind::bound(f));
         if let Some(k) = remember.clone() {
             d = d.remember(k);
@@ -480,6 +480,12 @@ fn open_dialog(app: &mut VectorcraftApp, op: PathOp, fields: DialogFields, remem
         }
         if op == PathOp::Simplify { d.below(counts_row) } else { d }
     });
+    if op == PathOp::OffsetPath
+        && let Some(limit) = dialog.fields().number("miterLimit")
+        && !(MITER_LIMITS.0..=MITER_LIMITS.1).contains(&limit)
+    {
+        dialog.set_field("miterLimit", FieldValue::Number(limit.clamp(MITER_LIMITS.0, MITER_LIMITS.1)));
+    }
     let ok = move |app: &mut VectorcraftApp, result: &craft::ui::patterns::form_dialogs::ParamResult| {
         let (cmd, params) = command(op, &result.fields);
         if op.previews() {

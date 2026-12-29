@@ -1194,7 +1194,9 @@ fn saturate(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn adjust_balance(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "edit.colors.adjustBalance";
-    check_numbers(p, &["r", "g", "b", "c", "m", "y", "k", "gray", "tint"], C)?;
+    for key in ["r", "g", "b", "c", "m", "y", "k", "gray", "tint"] {
+        super::number_in(p, key, 0.0, (-100.0, 100.0), C)?;
+    }
     let convert = switch_or(p, "convert", false, C)?;
     let given = |keys: &[&str]| keys.iter().any(|k| p.get(*k).is_some());
     let mode = match text_param(p, "mode", C)? {
@@ -1205,6 +1207,7 @@ fn adjust_balance(s: &mut Session, p: &Value) -> Result<Value> {
         None if given(&["tint"]) => "global".into(),
         None => return Err(bad(C, "give a mode or r/g/b, c/m/y/k, gray or tint adjustments")),
     };
+    // A saved step can hold a number outside the range, which counts as its nearest end.
     let g = |k: &str| (f64_or(p, k, 0.0).clamp(-100.0, 100.0) / 100.0) as f32;
     let cl = |v: f32| v.clamp(0.0, 1.0);
     let adjust: Box<dyn Fn(Color) -> Color> = match mode.as_str() {

@@ -50,6 +50,25 @@ pub fn number_or(p: &Value, key: &str, default: f64, cmd: &str) -> Result<f64> {
     }
 }
 
+/// The number `p` gives for `key`, as [`number_or`] reads it, or `default` when `p` leaves it out. A
+/// number outside `range` is an error, as [`in_range`] words it.
+pub fn number_in(p: &Value, key: &str, default: f64, range: (f64, f64), cmd: &str) -> Result<f64> {
+    if given(p, key).is_none() { Ok(default) } else { in_range(number_or(p, key, default, cmd)?, key, range, cmd) }
+}
+
+/// `v`, which a command was given for `key`, or an error when it is outside `lo` to `hi`: "`{key}`
+/// must be from {lo} to {hi}, not {v}". While a saved step plays, the nearest end is used, as when
+/// the step was recorded.
+pub fn in_range(v: f64, key: &str, (lo, hi): (f64, f64), cmd: &str) -> Result<f64> {
+    if (lo..=hi).contains(&v) {
+        Ok(v)
+    } else if SAVED_STEP.get() && !v.is_nan() {
+        Ok(v.clamp(lo, hi))
+    } else {
+        Err(bad(cmd, format!("`{key}` must be from {lo} to {hi}, not {v}")))
+    }
+}
+
 /// The true or false `p` gives for `key`, or `default` when `p` leaves it out. Any other value,
 /// null and `"false"` included, is an error: "`{key}` must be true or false".
 pub fn switch_or(p: &Value, key: &str, default: bool, cmd: &str) -> Result<bool> {

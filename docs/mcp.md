@@ -5623,6 +5623,18 @@ Distorted images share one cause with no object IDs. `skipped` lists only reques
 If nothing converts, the command returns the first refusal in paint order as an error. If there was no refusal,
 it asks for a path, compound path, or embedded image.
 
+These commands refuse a number outside the range that their params text gives with
+`` `sides` must be from 3 to 1000, not 2 ``, naming the key, and change nothing: `sides` in `shape.polygon`; `points` in
+`shape.star`; `segments` in `shape.spiral`; `t` in `path.insertAnchor`, `path.reshapeSegment`,
+`object.blend.spine.reshapeSegment`, `stroke.widthPoint.set` and `stroke.widthPoint.copy`; `rows` and `cols` in
+`object.repeat.grid`; `expand` in `object.puppetWarp` and `object.puppetWarp.pins`; `bend`, `h`, `v`,
+`horizontalDistortion` and `verticalDistortion` in the warp envelope commands; `highlight` in `object.mesh.create`;
+`miterLimit` in `object.path.offsetPath` and `addon.contour.set`; `cornerAngle` in `object.path.simplify`; `tolerance` in
+`shapeBuilder.merge` and `livePaint.strokeEdge`; the channels and `tint` in `edit.colors.adjustBalance`; `percentage` in
+`edit.colors.overprintBlack`; `radius` and `scale` in `symbol.spray`; `radius` and `intensity` in `symbol.adjust`;
+`spacing` in `type.pathOptions` and `artboard.rearrange`; and `thumbnailSize` in `document.pdfInfo`. A saved step that holds
+such a number plays with the nearest end of the range.
+
 The graph commands refuse a value of the wrong type, naming the key, and leave the graph and the undo history as they
 were. `graph.setType` refuses `` `columnWidth` must be a number, not "50" `` for `columnWidth` and `clusterWidth`;
 `` `legend` must be true or false `` for `legend`, `markPoints`, `connectPoints`, `edgeToEdge`, `separateScales`,

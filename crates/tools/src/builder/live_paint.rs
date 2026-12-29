@@ -578,7 +578,7 @@ impl LivePaintBucketTool {
                 lp_part_at(cx.doc, p, cx.tol(4.0), true, &lp_paintable(cx), &|id| crate::in_isolation(cx.doc, cx.isolation, id))
             && crate::direct::in_scope(cx.doc, cx.isolation, e.id)
         {
-            let mut v = json!({ "group": g.0, "point": point, "tolerance": cx.tol(4.0), "scope": scope });
+            let mut v = json!({ "group": g.0, "point": point, "tolerance": super::line_tolerance(cx), "scope": scope });
             let like = self.before(cx, e.id, clicks, lp_stroke_paint(e));
             if clicks == 2
                 && let Some(group) = cx.doc.node(g)
@@ -755,7 +755,8 @@ impl Tool for LivePaintBucketTool {
                 {
                     self.note_part(e, true, p);
                     self.drag_from = cx.doc.node(g).map_or(LpDragFrom::None, |n| LpDragFrom::Edges(Arc::new(n.clone())));
-                    return self.begin_fill("livePaint.strokeEdge", json!({ "group": g.0, "point": point, "tolerance": cx.tol(4.0) }), p);
+                    let tolerance = super::line_tolerance(cx);
+                    return self.begin_fill("livePaint.strokeEdge", json!({ "group": g.0, "point": point, "tolerance": tolerance }), p);
                 }
                 if !matches!(paint, LpPaint::Fills | LpPaint::Both) {
                     self.note_press(None);

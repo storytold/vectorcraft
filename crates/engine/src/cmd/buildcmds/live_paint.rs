@@ -1015,7 +1015,7 @@ pub(super) fn lp_stroke_edge(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "width out of range"));
     }
     let bucket = Bucket { fill: false, paint: &paint, swatch, params: p, width };
-    let tol = number_or(p, "tolerance", 4.0, C)?.clamp(0.0, 1000.0);
+    let tol = crate::cmd::number_in(p, "tolerance", 4.0, (0.0, 1000.0), C)?;
     let scope = scope_param(p, C)?;
     let like = match_param(p, C, scope != LpScope::One, "\"connected\" or \"samePaint\"")?;
     let path = path_param(p, C, pt, scope)?;

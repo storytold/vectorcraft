@@ -166,7 +166,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Grid",
             ["Object", "Repeat"],
             None,
-            "{ids?, hSpacing?: pt, vSpacing?: pt (¼ of the art size), rows?: n (3), cols?: n (3), nest?: bool (default false)} grid repeat of the selection (nest: true wraps it in a new live repeat; an object in `ids` that is hidden, locked or on a locked artboard is refused) → {id}",
+            "{ids?, hSpacing?: pt, vSpacing?: pt (¼ of the art size), rows?: 1..500 (3), cols?: 1..500 (3), nest?: bool (default false)} grid repeat of the selection (nest: true wraps it in a new live repeat; an object in `ids` that is hidden, locked or on a locked artboard is refused) → {id}",
             has_selection,
             repeat_grid
         ),
@@ -1330,11 +1330,15 @@ fn repeat_radial(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn repeat_grid(s: &mut Session, p: &Value) -> Result<Value> {
-    check_numbers(p, &["hSpacing", "vSpacing", "rows", "cols"], "object.repeat.grid")?;
+    const C: &str = "object.repeat.grid";
+    check_numbers(p, &["hSpacing", "vSpacing", "rows", "cols"], C)?;
     let (hs, vs) = (p.get("hSpacing").and_then(Value::as_f64), p.get("vSpacing").and_then(Value::as_f64));
-    let rows = p.get("rows").and_then(Value::as_f64).map(|v| (v as u32).clamp(1, 500));
-    let cols = p.get("cols").and_then(Value::as_f64).map(|v| (v as u32).clamp(1, 500));
-    make_repeat(s, p, "object.repeat.grid", "Grid Repeat", |src| {
+    let count = |key: &str| -> Result<Option<u32>> {
+        let given = p.get(key).and_then(Value::as_f64);
+        given.map(|n| super::in_range(n, key, (1.0, 500.0), C).map(|n| n as u32)).transpose()
+    };
+    let (rows, cols) = (count("rows")?, count("cols")?);
+    make_repeat(s, p, C, "Grid Repeat", |src| {
         let b = vectorcraft_doc::live::nodes_bounds(&src).unwrap_or(Rect::new(0.0, 0.0, 10.0, 10.0));
         let mut r = RepeatSpec::grid(src, hs.unwrap_or(b.width() / 4.0), vs.unwrap_or(b.height() / 4.0));
         if let RepeatKind::Grid { rows: rr, cols: cc, .. } = &mut r.kind {
