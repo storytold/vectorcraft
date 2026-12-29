@@ -207,7 +207,7 @@ mod types;
 use art::{included_document, preview_png};
 pub(crate) use art::{join_and, linked_content_key};
 #[cfg(test)]
-pub(crate) use containers::{GROUPED_TYPE_TAGS, SHARED_TYPE_ASSET, WRAPAROUND_PAINT_CLIP};
+pub(crate) use containers::{GROUPED_TYPE_TAGS, SHARED_TYPE_ASSET, WRAPAROUND_PAINT_CLIP, WRAPAROUND_PATH_PAINT_CUT};
 pub(crate) use containers::{PATH_EFFECTS_LEFT_OUT, with_parts};
 pub use document::{
     BindingRef, Brushes, GraphicStyles, PaletteSwatches, Symbols, VariableRead, active_artboard, artboards, bindings_note, brushes, graphic_styles,
@@ -1425,6 +1425,10 @@ struct Reader<'a> {
     /// The type used as a mask that went out of wraparound text ([`Self::end_wraparound`]), each with the group of the
     /// other objects of that text, until the container around them ends.
     wrapped_masks: HashMap<NodeId, NodeId>,
+    /// The clipping paths that stop clipping, with a warning, where there are otherwise too many to nest: paths left of a
+    /// compound clipping path whose type doesn't clip ([`Self::without_type_clips`], [`Self::take_deep_linked_members`]),
+    /// and copies of the clipping paths in wraparound text ([`Self::clips_out_of_wraparound`]).
+    spare_clips: HashSet<NodeId>,
     /// The groups of wraparound text whose references don't reach all the type masks that went out of it.
     shared_type_stand_ins: HashSet<NodeId>,
     /// The groups that stand for a masked layer's art or for a sublayer in it ([`Self::layer_mask`]).
@@ -1902,6 +1906,7 @@ impl<'a> Reader<'a> {
             type_clips: HashMap::new(),
             linked_clips: HashMap::new(),
             wrapped_masks: HashMap::new(),
+            spare_clips: HashSet::new(),
             shared_type_stand_ins: HashSet::new(),
             layer_marks: HashMap::new(),
             referred_groups: HashSet::new(),

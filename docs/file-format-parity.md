@@ -723,16 +723,19 @@ private editing data. VectorCraft:
   areas are one clipping path, a group that clips to the letters in all of them. In modes 4 to 6, or with a painted
   frame, that group paints as the type does, the fill under the art and the stroke over it. Type in a compound path clips with
   the compound path's paths by its fill rule, as a group or a compound shape whose type stays editable. The frames of
-  type in linked areas are one part there, a group in that group or shape. Type in
-  wraparound text clips what is around that text too, and still flows around the text's objects. Area type in
+  type in linked areas are one part there, a group in that group or shape, painted or not. Type in
+  wraparound text clips what is around that text too, and still flows around the text's objects. So does a `W` path in
+  visible wraparound text directly in a clipping group (`q` … `Q`), by an unpainted copy that clips the group.
+  The copy also cuts the path's own stroke to the inside of the path, and the fill of an earlier `W` path there to the
+  inside of a later one, with a warning. Area type in
   wraparound text that follows an object with text wrap in the same group clips only its own text's objects (or
   the group in between, with the other type in it), with a warning. So does type in wraparound text directly in the
   art of a symbol, a pattern or a brush, or in the kept art of legacy text. Type in hidden wraparound text stays in it.
   These don't clip, with a warning: type in a compound path that is past VectorCraft's
   limits, directly in the art of a symbol, a pattern or a brush, in a clipping group in another compound path, with a
   clipping group of several paths, parts or a group of painted paths under one opacity mask, or other art, such as type
-  that isn't used as a mask, in it, or in a symbol where several paths cut the letters, and type in linked areas that is painted (modes 4 to 6,
-  or a painted frame) beside other parts of a compound path, past VectorCraft's limits, partly in mirrored areas with paths over them under the nonzero rule, or
+  that isn't used as a mask, in it, or in a symbol where several paths cut the letters, and type in linked areas
+  past VectorCraft's limits, partly in mirrored areas with paths over them under the nonzero rule, or
   in the art of an opacity mask, a symbol or a pattern. Type in a compound path that doesn't clip with it is beside it, with its paint and the opacity
   masks of the groups it was in. Grouped paths there lose such a mask, with a warning. A `Tr` operand that is not a whole number from 0 to 9 leaves the mode as it was.
   Legacy `.ai` placed EPS files in the version 7 form (`` ` `` … `~` with no `%AI5_BeginPlace`) are read like
