@@ -104,6 +104,19 @@ fn glyphs_that_stand_for_no_character_are_drawn_from_the_font() {
     assert_eq!(paths, 2);
 }
 
+/// The group of a string's outlines is named by the characters of the glyphs that stand for one, or by the font when
+/// none does.
+#[test]
+fn a_group_of_outlines_leaves_glyphs_without_a_character_out_of_its_name() {
+    let (h, bullet) = (glyph('H').0, glyph('•').0);
+    let program = font(&[h, bullet, alternate_glyph()]);
+    for (shown, name) in [("\\001\\003", "H"), ("\\002\\003", "•"), ("\\003\\003", "Plain42")] {
+        let r = read(&format!("{program}/Plain42 findfont 40 scalefont setfont 10 20 moveto ({shown}) show"));
+        let names: Vec<_> = all(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Group { .. })).map(|n| n.name.clone()).collect();
+        assert_eq!(names, [Some(name.to_string())], "{shown}");
+    }
+}
+
 /// A code whose glyph name the font lacks shows the font's glyph for missing characters, glyph 0. A
 /// control code without a glyph shows nothing.
 #[test]

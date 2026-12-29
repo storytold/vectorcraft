@@ -8765,6 +8765,39 @@ mod candidate_tests {
         assert_eq!([path_boxes(&doc, first), path_boxes(&doc, second)], [vec![SQUARE, ELSEWHERE], vec![own[0]]]);
     }
 
+    /// A group can't take page art that depends on a faded group reaching out of its placed file's other box, and
+    /// leaves it to a group whose file has a box around the faded group. It also does when it has a second file whose
+    /// box is around the faded group but holds a part of another faded group too, so that box can't be used either.
+    #[test]
+    fn a_group_leaves_art_in_a_faded_page_group_to_the_group_that_can_take_all_of_it() {
+        let rect = |x0, x1| Rect::new(x0, 70.0, x1, 80.0);
+        let (around, part, wide) = (rect(50.0, 72.0), rect(60.0, 70.0), rect(50.0, 80.0));
+        let faded = [[rect(52.0, 58.0), part], [rect(74.0, 78.0), rect(90.0, 95.0)]];
+        let own = [Rect::new(10.0, 50.0, 20.0, 60.0), Rect::new(30.0, 50.0, 40.0, 60.0), Rect::new(50.0, 50.0, 60.0, 60.0)];
+        for others in [&[part][..], &[wide, part]] {
+            let mut doc = Document::new(100.0, 100.0);
+            let (first, first_file) = group_with_file(&mut doc);
+            let members: Vec<Node> = own.iter().take(1 + others.len()).map(|b| filled_rect(&mut doc, *b, vectorcraft_color::Color::BLACK)).collect();
+            let mut elsewhere = vec![(first_file, around)];
+            elsewhere.extend(members.iter().skip(1).map(|file| file.id).zip(others.iter().copied()));
+            let group = Node::group(doc.alloc_id(), members.into_iter().map(Arc::new).collect());
+            let second = group.id;
+            doc.insert(Some(doc.layers[0].id), 1, group).unwrap();
+            let mut page = page_of_squares(&[SQUARE, own[0]]);
+            for boxes in faded {
+                let art = boxes.map(|b| Arc::new(filled_rect(&mut page, b, vectorcraft_color::Color::BLACK)));
+                let mut art = Node::group(page.alloc_id(), art.to_vec());
+                art.opacity = 0.5;
+                page.insert(Some(page.layers[0].id), usize::MAX, art).unwrap();
+            }
+            let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+            let unread = [(first, vec!["placed files".into()]), (second, vec!["placed files".into()])];
+            replace_unread(&mut doc, &frame, &unread, &elsewhere, &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
+            let taken = [path_boxes(&doc, first), path_boxes(&doc, second)];
+            assert_eq!(taken, [vec![SQUARE, faded[0][0], part], vec![own[0]]], "{others:?}");
+        }
+    }
+
     /// The other box of a placed file whose art lacks its group's opacity is left out, but kept when there are no
     /// checks left to find that out.
     #[test]

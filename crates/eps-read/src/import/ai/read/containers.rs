@@ -1280,30 +1280,25 @@ impl<'a> Reader<'a> {
         }
         let masks: Vec<(usize, NodeId)> =
             clips.iter().filter_map(|&i| kids.get(i).and_then(|n| self.wrapped_masks.remove(&n.id)).map(|group| (i, group))).collect();
-        let mut painted_types: HashMap<NodeId, usize> = HashMap::new();
+        // How many parts the type of each group paints, and how many of those are in visible type.
+        let mut painted_types: HashMap<NodeId, (usize, usize)> = HashMap::new();
         for &(i, group) in &masks {
-            let painted = kids.get(i).map_or(0, |n| {
-                if let Some(paint) = self.type_paints.get(&n.id) {
-                    paint.behind.len() + paint.under.len() + paint.over.len()
-                } else if matches!(n.kind, NodeKind::Group { .. }) && n.extras().clip_pieces {
-                    let paint = n.clip_paint();
-                    usize::from(paint.background.is_some()) + usize::from(paint.fill.is_some()) + usize::from(paint.stroke.is_some())
-                } else {
-                    usize::from(is_painted(n))
-                }
-            });
-            *painted_types.entry(group).or_default() += painted;
+            let Some(n) = kids.get(i) else { continue };
+            let parts = self.painted_parts(n);
+            let (painted, shown) = painted_types.entry(group).or_default();
+            *painted += parts;
+            *shown += if n.visible { parts } else { 0 };
         }
         // The indexes of the groups with no object.
         let mut stand_ins: Vec<usize> = Vec::new();
         // Each group's transparency and mask, whether its type shares the group, and whether the group blends as one.
         let mut looks: HashMap<NodeId, (PartState, Option<OpacityMask>, bool, bool)> = HashMap::new();
         for (i, k) in kids.iter().enumerate() {
-            let Some(&painted) = painted_types.get(&k.id) else { continue };
+            let Some(&(painted, shown)) = painted_types.get(&k.id) else { continue };
             let has_objects = k.children().is_some_and(|c| !c.is_empty());
             let mask = k.extras().mask.as_deref();
             let active_mask = mask.is_some_and(|m| !m.disabled);
-            let shared = has_objects || painted > 1;
+            let shared = has_objects || shown > 1;
             let group_blends = k.opacity < 1.0 || k.blend != BlendMode::Normal || k.knockout == Knockout::On || active_mask;
             let mask = mask.filter(|m| !has_objects || !m.disabled).cloned();
             looks.insert(k.id, (look_of(k), mask, shared, group_blends));
@@ -1324,7 +1319,9 @@ impl<'a> Reader<'a> {
                 Some(own) if !mask.disabled && own.disabled => n.extras_mut().mask = None,
                 // Active masks need separate objects when the outer mask shows what is outside its art.
                 Some(_) if !mask.disabled && (!mask.clip || mask.invert) => {
-                    self.warn(LEGACY_MASK_LEFT_OUT);
+                    if n.visible {
+                        self.warn(LEGACY_MASK_LEFT_OUT);
+                    }
                     continue;
                 }
                 _ => {}
@@ -1345,12 +1342,25 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// Apply the group's transparency to lifted type and account for the paint that it draws separately.
+    /// How many parts `n`, a type mask that went out of wraparound text, paints.
+    fn painted_parts(&self, n: &Node) -> usize {
+        if let Some(paint) = self.type_paints.get(&n.id) {
+            paint.behind.len() + paint.under.len() + paint.over.len()
+        } else if matches!(n.kind, NodeKind::Group { .. }) && n.extras().clip_pieces {
+            let paint = n.clip_paint();
+            usize::from(paint.background.is_some()) + usize::from(paint.fill.is_some()) + usize::from(paint.stroke.is_some())
+        } else {
+            usize::from(is_painted(n))
+        }
+    }
+
+    /// Apply the group's transparency to lifted type and account for the paint that it draws separately. Hidden type gives
+    /// no warning.
     fn take_wraparound_transparency(&mut self, n: &mut Node, state: PartState, shared: bool, group_blends: bool) {
         let (_, blend, isolate, _) = state;
         let part_blends = isolate && self.type_paints.get_mut(&n.id).is_some_and(|paint| paint.isolate_blends(blend, shared));
         // Isolation limits the type's own blending to the objects inside the group.
-        if shared && (group_blends || (isolate && (n.blend != BlendMode::Normal || part_blends))) {
+        if n.visible && shared && (group_blends || (isolate && (n.blend != BlendMode::Normal || part_blends))) {
             self.warn(WRAPAROUND_TRANSPARENCY);
         }
         take_transparency(n, state);

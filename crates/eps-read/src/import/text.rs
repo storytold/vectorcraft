@@ -1510,11 +1510,21 @@ impl Interp<'_> {
             if !(pen.x.is_finite() && pen.y.is_finite()) {
                 return ps_err("undefinedresult", "a show");
             }
-            text.push(g.ch.unwrap_or('\u{2022}'));
+            text.extend(g.ch);
         }
         self.g.cur = Some(self.xf() * pen);
-        self.group_glyphs(start, &text);
+        let name = self.glyph_group_name(text);
+        self.group_glyphs(start, &name);
         Ok(())
+    }
+
+    /// The name of a group of glyphs that show `text`: `text`, or the current font's name when no character is known.
+    fn glyph_group_name(&self, text: String) -> String {
+        if !text.trim().is_empty() {
+            return text;
+        }
+        let name = self.g.font.as_ref().and_then(|f| f.borrow().get(&Key::name("FontName")).and_then(font_name));
+        name.map_or(text, |name| name.to_string())
     }
 
     /// Glyph outline `outline` (glyph space) under font matrix `fm` at user point `at`: filled, or
@@ -2623,17 +2633,13 @@ impl Interp<'_> {
                 text.extend(g.name.as_deref().map_or_else(|| code_char(&g.font.borrow(), g.code), any_char));
             }
         }
-        if text.trim().is_empty()
-            && let Some(name) = self.g.font.as_ref().and_then(|f| f.borrow().get(&Key::name("FontName")).and_then(font_name))
-        {
-            text = name.to_string();
-        }
+        let name = self.glyph_group_name(text);
         // What `kshow`'s procedure draws goes after the type, outside its group.
         let mut art = Vec::new();
         for run in kerned.into_iter().rev() {
             art.splice(0..0, self.out.drawn.drain(run));
         }
-        self.group_glyphs(start, &text);
+        self.group_glyphs(start, &name);
         self.out.drawn.extend(art);
         Ok(())
     }
