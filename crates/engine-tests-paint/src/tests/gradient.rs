@@ -2522,6 +2522,11 @@ fn a_gradient_placed_past_the_warps_horizon_goes_with_the_art() {
     s.execute("paint.setFill", &radial).unwrap();
     warp(&mut s, id);
     assert_eq!(fill_geom(&s, id).start, Point::new(220.0, 10.0));
+    // At (220, 10), the derivative maps the axes to (100, 5) and (0, -10).
+    // For this mirror, the closest counterclockwise angle to zero is -atan(5 / 100).
+    let expected_angle = -0.05_f64.atan().to_degrees();
+    let angle = node(&s, id).bbox_angle;
+    assert!((angle - expected_angle).abs() < 1e-6, "expected {expected_angle} degrees, got {angle}");
     let mut s = session();
     let id = rect(&mut s, 40.0, 0.0, 20.0, 20.0);
     let points = json!([{"at": [40, 10], "color": "#ff0000"}, {"at": [220, 10], "color": "#0000ff"}]);
