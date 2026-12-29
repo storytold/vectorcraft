@@ -767,8 +767,8 @@ impl<'a> Reader<'a> {
         }
         // Once the patches are joined, as their corners meet in the CMYK colors.
         match &mut one {
-            Ok(mesh) => show_tints([mesh], &m.named, &self.names),
-            Err(_) => show_tints(&mut m.patches, &m.named, &self.names),
+            Ok(mesh) => show_tints([mesh], (&m.named, &m.in_rgb), &self.names),
+            Err(_) => show_tints(&mut m.patches, (&m.named, &m.in_rgb), &self.names),
         }
         // The mesh's color spaces define whether its named swatches are spot or global process.
         self.mesh_spots.extend(m.named);
