@@ -3816,7 +3816,7 @@ fn a_png_of_many_placed_documents_counts_as_the_most_that_one_draws() {
     let placed = Arc::new(clip.nodes[0].clone());
     assert!(matches!(placed.kind, NodeKind::PlacedDocument(_)));
     let group = Node::group(NodeId(9500), vec![placed; 300]);
-    const { assert!(300 * PLACED_FILE_OBJECTS > MAX_SYMBOL_NODES) };
+    const { assert!(300 * PLACED_FILE_OBJECTS > MAX_SYMBOL_NODES) }
     let (doc, mut budget) = (clip.to_document(), SymbolBudget::default());
     assert_eq!(budget.fallback(&doc, &group, true, false), Ok(()));
     assert_eq!(budget.fallback(&doc, &group, true, false), Err(NoRoom));
