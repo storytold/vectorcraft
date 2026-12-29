@@ -1998,7 +1998,7 @@ fn drawn_bounds(node: &Node, symbols: &SymbolBoxes<'_>, non_printing: bool) -> O
     if undrawn(node, non_printing) {
         return whole();
     }
-    let Some(drawn) = without_left_out(node, non_printing).filter(holds_drawn_art) else { return whole() };
+    let Some(drawn) = without_left_out(node, non_printing, false).filter(holds_drawn_art) else { return whole() };
     drawn.visual_bounds_with(symbols).or_else(whole)
 }
 
@@ -2013,11 +2013,20 @@ fn holds_drawn_art(node: &Node) -> bool {
     node.children().is_some_and(|children| children.iter().enumerate().any(draws))
 }
 
+/// Do the fills and strokes of a group or layer paint along its member `node`? They do at 0% opacity too,
+/// but not along a hidden object, a layer the page doesn't draw, a guide, an image or a symbol instance.
+fn takes_container_paint(node: &Node, non_printing: bool) -> bool {
+    let unpainted = matches!(node.kind, NodeKind::Path { guide: true, .. } | NodeKind::Image(_) | NodeKind::SymbolInstance { .. });
+    node.visible && on_page(node, non_printing) && !unpainted
+}
+
 /// The group or layer `node` without the art in it that the page leaves out ([`undrawn_in`]), and without
-/// the groups and layers in it that then hold no art. `None` when the page draws all of it, for a Shaper
-/// group whose bounds leave its first member out by its place ([`Node::editing_children`]), or when the
-/// node's Crop Marks use the bounds of all its members.
-fn without_left_out(node: &Node, non_printing: bool) -> Option<Node> {
+/// the groups and layers in it that then hold no art. Members at 0% opacity stay where the fills and
+/// strokes of `node`, or of a group or layer around it (`painted`), paint along them, and so does a clipping
+/// group, whose region they paint. `None` when nothing is taken out, for a Shaper group whose bounds leave
+/// its first member out by its place ([`Node::editing_children`]), or when the node's Crop Marks use the
+/// bounds of all its members.
+fn without_left_out(node: &Node, non_printing: bool, painted: bool) -> Option<Node> {
     let (NodeKind::Group { children, .. } | NodeKind::Layer { children, .. }) = &node.kind else { return None };
     let draws_marks = |e: &vectorcraft_doc::Effect| e.visible && e.id == vectorcraft_effects::CROP_MARKS;
     if node.extras().shaper.is_some()
@@ -2028,14 +2037,17 @@ fn without_left_out(node: &Node, non_printing: bool) -> Option<Node> {
     }
     let non_printing = non_printing_in(node, non_printing);
     let clips = usize::from(node.clips());
+    // The paint of a clipping group follows its clipping path, not its members.
+    let painted = clips == 0 && (painted || node.appearance.paints_members());
     let mut changed = false;
     let mut kept: Vec<Arc<Node>> = Vec::with_capacity(children.len());
     for (i, child) in children.iter().enumerate() {
-        if i < clips || child.is_clipping_path() {
+        let takes_paint = painted && takes_container_paint(child, non_printing);
+        if i < clips || child.is_clipping_path() || (takes_paint && child.clips()) {
             kept.push(Arc::clone(child));
-        } else if undrawn(child, non_printing) {
+        } else if !takes_paint && undrawn(child, non_printing) {
             changed = true;
-        } else if let Some(drawn) = without_left_out(child, non_printing) {
+        } else if let Some(drawn) = without_left_out(child, non_printing, painted) {
             changed = true;
             kept.extend(holds_drawn_art(&drawn).then(|| Arc::new(drawn)));
         } else {
@@ -9289,6 +9301,60 @@ mod candidate_tests {
                 keeps_hidden,
                 "item: {on_item}, item visible: {item_visible}, effect visible: {effect_visible}"
             );
+        }
+    }
+
+    /// The fill of a group paints along its members at 0% opacity, in groups inside it too, and over the
+    /// region of a clipping group whose art is hidden: the box of an unread group takes them in. A fill that
+    /// draws nothing doesn't, and hidden members take no paint.
+    #[test]
+    fn members_at_no_opacity_are_in_the_box_of_a_group_whose_fill_paints_them() {
+        let black = vectorcraft_color::Color::BLACK;
+        let (drawn, far) = (Rect::new(10.0, 10.0, 30.0, 30.0), Rect::new(60.0, 60.0, 80.0, 80.0));
+        let filled = |opacity: f32| {
+            let mut fill = vectorcraft_doc::FillLayer::new(vectorcraft_color::Paint::solid(black));
+            fill.opacity = opacity;
+            vectorcraft_doc::AppearanceItem::Fill(fill)
+        };
+        // What the group holds beside its visible square, the opacity of the fills of the group and of the
+        // group inside it, and whether the box reaches that member.
+        let cases = [
+            ("clear", None, None, false),
+            ("clear", Some(1.0), None, true),
+            ("clear", Some(0.0), None, false),
+            ("clear", None, Some(1.0), true),
+            ("in a clear group", Some(1.0), None, true),
+            ("in a clear group", None, Some(1.0), false),
+            ("hidden", Some(1.0), Some(1.0), false),
+            ("hidden in a clipping group", Some(1.0), None, true),
+            ("hidden in a clipping group", None, None, false),
+        ];
+        for (member, outer, inner, reached) in cases {
+            let mut doc = Document::new(100.0, 100.0);
+            let mut art = filled_rect(&mut doc, far, black);
+            match member {
+                "clear" => art.opacity = 0.0,
+                "in a clear group" => {}
+                _ => art.visible = false,
+            }
+            let clips = member == "hidden in a clipping group";
+            let mut members = vec![Arc::new(art)];
+            if clips {
+                let mut clip = filled_rect(&mut doc, far, black);
+                unpaint(&mut clip);
+                clip.set_clipping_path(true);
+                members.insert(0, Arc::new(clip));
+            }
+            let mut nested = Node::new(doc.alloc_id(), NodeKind::Group { children: members, clip: clips });
+            if member == "in a clear group" {
+                nested.opacity = 0.0;
+            }
+            nested.appearance.items.extend(inner.map(filled));
+            let held = filled_rect(&mut doc, drawn, black);
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(held), Arc::new(nested)]);
+            group.appearance.items.extend(outer.map(filled));
+            let bounds = drawn_bounds(&group, &doc.symbol_boxes(), false).unwrap();
+            assert_eq!(bounds.contains(far.center()), reached, "{member}, outer fill: {outer:?}, inner fill: {inner:?}");
         }
     }
 
