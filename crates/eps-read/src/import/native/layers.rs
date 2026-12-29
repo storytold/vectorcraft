@@ -1155,9 +1155,9 @@ fn use_styles(
         LibraryPage::Pdf { .. } => None,
     };
     let pattern_placement_known = !matches!(page, LibraryPage::Pdf { trim: Some(PdfTrim { transform: None, .. }), .. });
-    let ai::GraphicStyles { mut styles, patterns, images, swatches, canvas_scale, own_size, warning, appearance_note } =
+    let ai::GraphicStyles { mut styles, patterns, images, swatches, canvas_scale, own_size, warning, notes, appearance_note } =
         ai::graphic_styles(data, visible_space.is_some(), page_patterns, doc.color_mode, visible_space, pattern_placement_known, names);
-    add_notes(warnings, warning.into_iter().chain(appearance_note.map(str::to_owned)).collect());
+    add_notes(warnings, warning.into_iter().chain(notes).chain(appearance_note.map(str::to_owned)).collect());
     if styles.is_empty() {
         return HashMap::new();
     }

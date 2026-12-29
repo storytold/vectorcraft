@@ -65,7 +65,7 @@
 //! One listed before the chain's stack applies to the members, and one after it to what the stack paints
 //! ([`after_paint`]).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Map, Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
@@ -319,6 +319,47 @@ pub(super) struct ArtStyle {
     /// keeps it from being [`Self::plain`]: what an object with no drawn look in the file takes
     /// (`read::ops`' `style_without_look`).
     pub without_unread: Option<Box<Self>>,
+    /// What can be read of a style that isn't [`Self::plain`], or whose [`Self::one_paint`] isn't read,
+    /// which the Graphic Styles panel takes (`read::ops`' `part_of_art_style`). `None` for the others.
+    pub partial: Option<Box<PartialStyle>>,
+}
+
+/// What a fill that isn't read is called in [`PartialStyle::left_out`].
+pub(super) const A_FILL: &str = "a fill";
+/// What a stroke that isn't read is called in [`PartialStyle::left_out`].
+pub(super) const A_STROKE: &str = "a stroke";
+/// What an arrowhead that isn't read is called in [`PartialStyle::left_out`].
+pub(super) const AN_ARROWHEAD: &str = "an arrowhead";
+
+/// The parts a style goes without, in the order they were found, each once.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct PartNames {
+    pub names: Vec<String>,
+    seen: HashSet<String>,
+}
+
+impl PartNames {
+    /// Adds `name`, unless it is there already.
+    pub fn add(&mut self, name: impl Into<String>) {
+        let name = name.into();
+        if self.seen.insert(name.clone()) {
+            self.names.push(name);
+        }
+    }
+}
+
+/// An art style without the fills, strokes and effects that aren't read.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub(super) struct PartialStyle {
+    /// The rest of the style, which is [`ArtStyle::plain`]. One with Convert to Shape on a fill or
+    /// stroke is plain here too.
+    pub style: ArtStyle,
+    /// What was left out, each once: an effect by the title the file gives it, or a fill or stroke.
+    pub left_out: Vec<String>,
+    /// Is a fill or stroke among them?
+    pub paint_left_out: bool,
+    /// Is one that paints with a pattern?
+    pub pattern_left_out: bool,
 }
 
 impl ArtStyle {
@@ -430,6 +471,10 @@ impl StrokeArrows {
 /// other entry whose key starts with `BSArrow` isn't read, so the stroke keeps its drawn look.
 const ARROW_ENTRIES: [&str; 4] = ["BSArrowBeginSymbol", "BSArrowEndSymbol", "BSArrowBeginScale", "BSArrowEndScale"];
 
+/// The entries of [`ARROW_ENTRIES`] for the head on a stroke's start and the one on its end: its symbol
+/// and its scale.
+const ARROW_ENDS: [(&str, &str); 2] = [("BSArrowBeginSymbol", "BSArrowBeginScale"), ("BSArrowEndSymbol", "BSArrowEndScale")];
+
 /// The scales an arrowhead takes, in percent.
 const ARROW_SCALES: std::ops::RangeInclusive<f64> = 1.0..=1000.0;
 
@@ -465,6 +510,8 @@ enum Kind {
 struct Filter {
     named: Vec<paint::Named>,
     name: String,
+    /// The name its effect or brush has in the menus of the app that wrote it (`(title) /Title ,`).
+    title: Option<String>,
     visible: bool,
     /// The compound filter it is in (`None`: the style's first).
     parent: Option<usize>,
@@ -503,6 +550,10 @@ struct Filter {
     pattern: Option<StylePattern>,
     /// The same for the stroke, `(name) … [matrix] P`, when it is the stroke's last paint.
     stroke_pattern: Option<StylePattern>,
+    /// The stroke's last paint is a pattern whose operands aren't read.
+    stroke_pattern_unread: bool,
+    /// The fill's last paint is a pattern, even if its operands aren't read.
+    fill_pattern_last: bool,
     /// Its last fill paint, which replaces those before it.
     fill_last: LastPaint,
     /// Its freeform gradient (`/SmoothShadingStyle :`), `Err` when it isn't read.
@@ -528,6 +579,7 @@ impl Default for Filter {
         Self {
             named: Vec::new(),
             name: String::new(),
+            title: None,
             visible: true,
             parent: None,
             compound: false,
@@ -552,6 +604,8 @@ impl Default for Filter {
             fill_gradient: false,
             pattern: None,
             stroke_pattern: None,
+            stroke_pattern_unread: false,
+            fill_pattern_last: false,
             fill_last: LastPaint::None,
             freeform: None,
             on_stroke: false,
@@ -568,6 +622,11 @@ impl Filter {
     /// Does a fill or stroke it turns on overprint?
     fn overprints(&self) -> bool {
         (self.paints.0 && self.overprint.0) || (self.paints.1 && self.overprint.1)
+    }
+
+    /// Does a fill or stroke it turns on paint with a pattern, one whose operands aren't read included?
+    fn paints_pattern(&self) -> bool {
+        (self.paints.0 && (self.stroke_pattern.is_some() || self.stroke_pattern_unread)) || (self.paints.1 && self.fill_pattern_last)
     }
 }
 
@@ -732,9 +791,9 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64, writer: St
                 st.pattern_stroke = one.stroke_unread && one.paint.stroke_pattern.is_some() && (!one.xd || one.paint.paints.0);
                 (st.overprint, st.knockout_shape) = (one.paint.overprints(), one.paint.knockout_shape);
                 let items = one.items();
-                st.looks =
-                    items.iter().flatten().map(|i| ItemLook { overprint: item_overprints(i, one.paint.overprint), ..ItemLook::default() }).collect();
+                st.looks = one.looks(items.as_deref().unwrap_or_default());
                 st.one_paint = Some(items);
+                st.partial = one.partial(&st).map(Box::new);
             }
             styles.insert(name, st);
         }
@@ -830,6 +889,10 @@ pub(super) fn art_styles_in(data: &[u8], names: &mut Names, ppi: f64, writer: St
                 b"SymbolArt" => {
                     symbol_entry(&mut lex, &mut operands, &mut other_entry, names, filters.last_mut().filter(|_| in_basic));
                     continue;
+                }
+                b"Title" if in_basic => {
+                    keep_title(&operands, names, filters.last_mut());
+                    other_entry = Some(None);
                 }
                 b"PluginObject" if in_basic => {
                     keep_plugin_object(&operands, names, filters.last_mut());
@@ -962,6 +1025,22 @@ fn keep_plugin_object(operands: &[V], names: &mut Names, filter: Option<&mut Fil
     }
 }
 
+/// The longest title of an effect that a warning shows, in characters.
+const MAX_TITLE: usize = 60;
+
+/// Keeps the first title `filter` has, `(title) /Title ,`, from the values `operands` before `/Title`:
+/// its first [`MAX_TITLE`] characters in the encoding of `names`, without control characters. A blank
+/// one is no title.
+fn keep_title(operands: &[V], names: &Names, filter: Option<&mut Filter>) {
+    if let Some(f) = filter
+        && f.title.is_none()
+        && let Some(V::Str(title)) = operands.last()
+    {
+        let title: String = names.quiet(title).chars().filter(|c| !c.is_control()).take(MAX_TITLE).collect();
+        f.title = Some(title.trim().to_string()).filter(|t| !t.is_empty());
+    }
+}
+
 /// Does a `,` follow what `lex` has just read, comment lines aside? `lex` is left where it is.
 fn ends_entry(lex: &mut Lexer) -> bool {
     let at = lex.offset();
@@ -1075,9 +1154,11 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) -> Option<O
         "Xa" | "k" | "g" | "x" | "Xx" | "Xk" | "Xs" | "Xz" | "XA" | "K" | "G" | "X" | "XX" | "XK" | "XS" | "XZ" | "xa" | "xx" | "xk" | "xs"
         | "xz" => {
             let of_fill = is_fill_color(op);
+            f.fill_pattern_last &= !of_fill;
             // A color replaces the stroke's paint before it, even one that isn't read.
             if !of_fill {
                 (f.stroke, f.stroke_pattern, f.stroke_gradient) = (None, None, None);
+                f.stroke_pattern_unread = false;
             }
             let Some((p, named)) = paint::color_op_in(op, vals, names) else { return of_fill.then_some(None) };
             f.named.extend(named);
@@ -1150,16 +1231,21 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) -> Option<O
             let angle = n.get(2).copied().filter(|a| a.is_finite()).unwrap_or(0.0);
             if f.in_stroke_instance {
                 (f.stroke_gradient, f.stroke_pattern) = (Some((name.clone(), angle)), None);
+                f.stroke_pattern_unread = false;
             } else {
                 f.fill_gradient = true;
+                f.fill_pattern_last = false;
             }
             f.gradient_of = Some((name, angle));
         }
         "Bb" => f.in_stroke_instance = last == Some(1.0),
         "BB" => f.in_stroke_instance = false,
-        "p" => (f.pattern, f.fill_last) = (pattern_operands(vals, names), LastPaint::Pattern),
+        "p" => (f.pattern, f.fill_last, f.fill_pattern_last) = (pattern_operands(vals, names), LastPaint::Pattern, true),
         // A pattern replaces the stroke's colour, even one whose name isn't read.
-        "P" => (f.stroke, f.stroke_pattern, f.stroke_gradient) = (None, pattern_operands(vals, names), None),
+        "P" => {
+            (f.stroke, f.stroke_pattern, f.stroke_gradient) = (None, pattern_operands(vals, names), None);
+            f.stroke_pattern_unread = f.stroke_pattern.is_none();
+        }
         _ => {}
     }
     left
@@ -1279,42 +1365,69 @@ impl OnePaint {
     /// with default stops: `read::ops`' `appearance_from_art_style` gives it the file's gradient of
     /// that name. A pattern stroke names its swatch as a stroke filter's does ([`stroke_item`]).
     fn items(&self) -> Result<Vec<StyleItem>, ()> {
-        let f = &self.paint;
         if !self.xd {
             return Err(());
         }
-        let (stroked, filled) = f.paints;
-        let mut items = vec![];
-        if filled {
-            match (&f.fill, &self.fill_gradient) {
-                (Some(p), _) if !self.fill_unread => items.push(StyleItem::Fill(p.clone())),
-                (_, Some((name, angle))) if self.fill_unread => items.push(StyleItem::Gradient { name: Some(name.clone()), angle: *angle }),
-                _ if self.fill_pattern.is_some() => items.extend(self.fill_pattern.iter().cloned()),
-                _ => return Err(()),
-            }
+        Ok([self.fill()?, self.stroke()?].into_iter().flatten().collect())
+    }
+
+    /// Its fill, `Ok(None)` when that is off, and `Err` when it isn't read.
+    fn fill(&self) -> Result<Option<StyleItem>, ()> {
+        if !self.paint.paints.1 {
+            return Ok(None);
         }
-        if stroked {
-            let named = self.stroke_gradient.as_ref().filter(|_| self.stroke_unread).map(|(name, angle)| named_gradient_paint(name, *angle));
-            let pattern = f.stroke_pattern.clone().filter(|_| self.stroke_unread && named.is_none());
-            let patterned = pattern.as_ref().map(|(name, ..)| Paint::Pattern { pattern: name.clone(), xf: kurbo::Affine::IDENTITY });
-            match named.as_ref().or(patterned.as_ref()).or(f.stroke.as_ref().filter(|_| !self.stroke_unread)) {
-                Some(p) => items.push(StyleItem::Stroke {
-                    paint: p.clone(),
-                    width: f.width,
-                    cap: f.cap,
-                    join: f.join,
-                    miter: f.miter,
-                    dash: f.dash.clone(),
-                    profile: None,
-                    align: StrokeAlign::Center,
-                    brush: None,
-                    arrows: None,
-                    pattern,
-                }),
-                _ => return Err(()),
-            }
+        match (&self.paint.fill, &self.fill_gradient) {
+            (Some(p), _) if !self.fill_unread => Ok(Some(StyleItem::Fill(p.clone()))),
+            (_, Some((name, angle))) if self.fill_unread => Ok(Some(StyleItem::Gradient { name: Some(name.clone()), angle: *angle })),
+            _ => self.fill_pattern.clone().map(Some).ok_or(()),
         }
-        Ok(items)
+    }
+
+    /// Its stroke, as [`Self::fill`] gives its fill.
+    fn stroke(&self) -> Result<Option<StyleItem>, ()> {
+        let f = &self.paint;
+        if !f.paints.0 {
+            return Ok(None);
+        }
+        let named = self.stroke_gradient.as_ref().filter(|_| self.stroke_unread).map(|(name, angle)| named_gradient_paint(name, *angle));
+        let pattern = f.stroke_pattern.clone().filter(|_| self.stroke_unread && named.is_none());
+        let patterned = pattern.as_ref().map(|(name, ..)| Paint::Pattern { pattern: name.clone(), xf: kurbo::Affine::IDENTITY });
+        let paint = named.or(patterned).or_else(|| f.stroke.clone().filter(|_| !self.stroke_unread)).ok_or(())?;
+        Ok(Some(StyleItem::Stroke {
+            paint,
+            width: f.width,
+            cap: f.cap,
+            join: f.join,
+            miter: f.miter,
+            dash: f.dash.clone(),
+            profile: None,
+            align: StrokeAlign::Center,
+            brush: None,
+            arrows: None,
+            pattern,
+        }))
+    }
+
+    /// The looks of `items`, its fill and stroke ([`ArtStyle::looks`]).
+    fn looks(&self, items: &[StyleItem]) -> Vec<ItemLook> {
+        items.iter().map(|i| ItemLook { overprint: item_overprints(i, self.paint.overprint), ..ItemLook::default() }).collect()
+    }
+
+    /// Style `st`, which is this paint, with only the one of its fill and stroke that is read: `None`
+    /// when both are, and when nothing says which of them is on.
+    fn partial(&self, st: &ArtStyle) -> Option<PartialStyle> {
+        let sides = [(self.fill(), A_FILL), (self.stroke(), A_STROKE)];
+        if !self.xd || sides.iter().all(|(side, _)| side.is_ok()) {
+            return None;
+        }
+        let left_out = sides.iter().filter(|(side, _)| side.is_err()).map(|(_, name)| (*name).to_string()).collect();
+        let items: Vec<StyleItem> = sides.into_iter().filter_map(|(side, _)| side.ok().flatten()).collect();
+        Some(PartialStyle {
+            style: ArtStyle { looks: self.looks(&items), one_paint: Some(Ok(items)), ..st.clone() },
+            left_out,
+            paint_left_out: true,
+            pattern_left_out: self.paint.paints_pattern(),
+        })
     }
 }
 
@@ -2100,19 +2213,8 @@ fn stroke_item(f: &Filter, align: StrokeAlign) -> Result<Option<StyleItem>, ()> 
 /// beside an arrowhead entry [`ARROW_ENTRIES`] doesn't name, a scale that isn't a number in
 /// [`ARROW_SCALES`], or a symbol entry with no symbol's name.
 fn stroke_arrows(f: &Filter) -> Result<Option<Box<StrokeArrows>>, ()> {
-    let end = |symbol: &str, scale: &str| -> Result<Option<(String, f64)>, ()> {
-        if !f.kinds.contains_key(symbol) {
-            return Ok(None);
-        }
-        let name = f.symbols.get(symbol).ok_or(())?;
-        let pct = match f.kinds.get(scale) {
-            None => Some(100.0),
-            Some(Kind::Real) => entry(f, scale, Kind::Real)?,
-            Some(_) => entry(f, scale, Kind::Int)?,
-        };
-        Ok(Some((name.clone(), pct.filter(|p| ARROW_SCALES.contains(p)).ok_or(())?)))
-    };
-    let arrows = StrokeArrows { start: end("BSArrowBeginSymbol", "BSArrowBeginScale")?, end: end("BSArrowEndSymbol", "BSArrowEndScale")? };
+    let [start, end] = ARROW_ENDS;
+    let arrows = StrokeArrows { start: arrow_end(f, start)?, end: arrow_end(f, end)? };
     if arrows.start.is_none() && arrows.end.is_none() {
         return Ok(None);
     }
@@ -2121,6 +2223,52 @@ fn stroke_arrows(f: &Filter) -> Result<Option<Box<StrokeArrows>>, ()> {
         return Err(());
     }
     Ok(Some(Box::new(arrows)))
+}
+
+/// The symbol and scale of the arrowhead that stroke filter `f` has on the end with the entries
+/// `symbol` and `scale`; `None` and `Err` as for [`stroke_arrows`].
+fn arrow_end(f: &Filter, (symbol, scale): (&str, &str)) -> Result<Option<(String, f64)>, ()> {
+    if !f.kinds.contains_key(symbol) {
+        return Ok(None);
+    }
+    let name = f.symbols.get(symbol).ok_or(())?;
+    let pct = match f.kinds.get(scale) {
+        None => Some(100.0),
+        Some(Kind::Real) => entry(f, scale, Kind::Real)?,
+        Some(_) => entry(f, scale, Kind::Int)?,
+    };
+    Ok(Some((name.clone(), pct.filter(|p| ARROW_SCALES.contains(p)).ok_or(())?)))
+}
+
+/// Takes out of `f`, a stroke that paints, the arrowhead of each end that isn't read, or both when
+/// another entry may change how they draw ([`stroke_arrows`]). Was there one, on a stroke that is read
+/// without it?
+fn drop_unread_heads(f: &mut Filter) -> bool {
+    if !matches!(f.name.as_str(), STROKE | STROKE_OFFSET) || !f.paints.0 || stroke_arrows(f).is_ok() {
+        return false;
+    }
+    for (symbol, scale) in ARROW_ENDS {
+        if arrow_end(f, (symbol, scale)).is_err() {
+            f.kinds.remove(symbol);
+            f.kinds.remove(scale);
+        }
+    }
+    if stroke_arrows(f).is_err() {
+        f.kinds.retain(|k, _| !k.starts_with("BSArrow"));
+    }
+    paint_item(f).is_ok()
+}
+
+/// Keeps a readable stroke without its unread brush and returns the brush's label.
+fn drop_unread_brush(f: &mut Filter) -> Option<String> {
+    if !matches!(f.name.as_str(), CALLIGRAPHIC | ART_BRUSH) || paint_item(f).is_ok() || !matches!(stroke_item(f, StrokeAlign::Center), Ok(Some(_))) {
+        return None;
+    }
+    f.name = STROKE.into();
+    Some(match &f.plugin_object {
+        Some((name, _)) if !name.is_empty() => format!("brush `{name}`"),
+        _ => f.title.clone().unwrap_or_else(|| "a brush".into()),
+    })
 }
 
 /// A symbol the dictionary of `filter`, the basic filter being read, refers to,
@@ -2369,11 +2517,41 @@ struct Builder<'a> {
     /// A fill or stroke has Convert to Shape, which only a path or compound path is read with
     /// ([`path_row_takes`]).
     shaped: bool,
+    /// The filters to pass over, by index, with those in them.
+    skip: &'a HashSet<usize>,
 }
 
 impl Builder<'_> {
     fn children(&self, parent: usize) -> Vec<usize> {
-        self.filters.iter().enumerate().filter(|(_, f)| f.parent == Some(parent)).map(|(i, _)| i).collect()
+        self.filters.iter().enumerate().filter(|(i, f)| f.parent == Some(parent) && !self.skip.contains(i)).map(|(i, _)| i).collect()
+    }
+
+    /// The filters in the style's first one, `root`, or that one alone when it holds no others.
+    fn top(&self, root: usize) -> Vec<usize> {
+        if self.filters[root].compound { self.children(root) } else { vec![root] }
+    }
+
+    /// What the effects among `kids`, the filters of one fill or stroke, could change: its own paint,
+    /// and its other effects' distances.
+    fn under(&self, kids: &[usize]) -> Under {
+        let mut under = Under { strokes: false, patterns: false };
+        let mut effects = 0;
+        for c in kids.iter().map(|&k| &self.filters[k]).filter(|c| !c.compound) {
+            match c.name.as_str() {
+                BLEND => {}
+                name if is_paint(name) => match paint_item(c) {
+                    Ok(Some(StyleItem::Stroke { pattern, .. })) => {
+                        under.strokes = true;
+                        under.patterns |= pattern.is_some();
+                    }
+                    Ok(Some(StyleItem::Pattern { .. })) => under.patterns = true,
+                    _ => {}
+                },
+                _ => effects += 1,
+            }
+        }
+        under.strokes |= effects > 1;
+        under
     }
 
     /// The fill or stroke a stack holds as `id`: a basic one, or a chain of one with its effects
@@ -2401,31 +2579,12 @@ impl Builder<'_> {
         let mut painted: Option<StyleItem> = None;
         let mut paints = 0;
         let kids = self.children(id);
-        // What this item's effects could change: its own paint, and its other effects' distances.
-        let mut under = Under { strokes: false, patterns: false };
-        let mut effects = 0;
-        for &k in &kids {
-            let c = &filters[k];
-            match c.name.as_str() {
-                _ if c.compound => {}
-                FILL | FREEFORM | STROKE | STROKE_OFFSET | CALLIGRAPHIC | ART_BRUSH => match paint_item(c) {
-                    Ok(Some(StyleItem::Stroke { pattern, .. })) => {
-                        under.strokes = true;
-                        under.patterns |= pattern.is_some();
-                    }
-                    Ok(Some(StyleItem::Pattern { .. })) => under.patterns = true,
-                    _ => {}
-                },
-                BLEND => {}
-                _ => effects += 1,
-            }
-        }
-        under.strokes |= effects > 1;
+        let under = self.under(&kids);
         for k in kids {
             let c = &filters[k];
             match c.name.as_str() {
                 _ if c.compound => self.plain = false,
-                FILL | FREEFORM | STROKE | STROKE_OFFSET | CALLIGRAPHIC | ART_BRUSH => {
+                name if is_paint(name) => {
                     paints += 1;
                     look.visible &= c.visible;
                     match paint_item(c) {
@@ -2643,19 +2802,204 @@ fn after_paint(mut e: Effect, f: &Filter, own: bool) -> Effect {
     e
 }
 
-/// The style of `filters`, with [`ArtStyle::without_unread`] where only effects on the object aren't read.
-/// `own`: VectorCraft wrote them ([`after_paint`]).
-fn style(filters: &[Filter], own: bool) -> ArtStyle {
-    let (mut st, unread) = style_of(filters, own, false);
+/// Is `name` that of a filter that paints a fill or a stroke ([`paint_item`])?
+fn is_paint(name: &str) -> bool {
+    matches!(name, FILL | FREEFORM | STROKE | STROKE_OFFSET | CALLIGRAPHIC | ART_BRUSH)
+}
+
+/// Is `e` read only as the one effect of a style: Crop Marks or Rasterize?
+fn read_alone(e: &Effect) -> bool {
+    [vectorcraft_effects::CROP_MARKS, vectorcraft_effects::RASTERIZE].contains(&e.id.as_str())
+}
+
+/// How many effects `st` has, on the object and on its fills and strokes.
+fn effect_count(st: &ArtStyle) -> usize {
+    st.effects.len() + st.looks.iter().map(|l| l.effects.len()).sum::<usize>()
+}
+
+/// Does `st` have a stroke with a paint?
+fn paints_a_stroke(st: &ArtStyle) -> bool {
+    st.items.iter().any(|i| matches!(i, StyleItem::Stroke { paint, .. } if !paint.is_none()))
+}
+
+/// Is `f` a visible Inner Glow with no color in the file ([`ArtStyle::default_inner_glow`])?
+fn glows_without_color(f: &Filter) -> bool {
+    f.name == INNER_GLOW && f.visible && !f.kinds.contains_key("gclr")
+}
+
+/// The style of `filters`, with [`ArtStyle::without_unread`] where only effects on the object aren't read
+/// and [`ArtStyle::partial`] where it isn't plain. `own`: VectorCraft wrote them ([`after_paint`]).
+fn style(filters: &mut [Filter], own: bool) -> ArtStyle {
+    let skip = HashSet::new();
+    let (mut st, unread, _) = style_of(filters, own, false, &skip);
     if unread {
-        st.without_unread = Some(style_of(filters, own, true).0).filter(|rest| rest.plain).map(Box::new);
+        st.without_unread = Some(style_of(filters, own, true, &skip).0).filter(|rest| rest.plain).map(Box::new);
+    }
+    if !st.plain {
+        st.partial = partial_style(filters, own).map(Box::new);
     }
     st
 }
 
+/// The style of `filters` without unread parts, including brushes and arrowheads.
+fn partial_style(filters: &mut [Filter], own: bool) -> Option<PartialStyle> {
+    let headless = filters.iter_mut().map(drop_unread_heads).filter(|dropped| *dropped).count() > 0;
+    let brushes: Vec<_> = filters.iter_mut().enumerate().filter_map(|(i, f)| drop_unread_brush(f).map(|name| (i, name))).collect();
+    let mut left = LeftOut::unread(filters);
+    if headless {
+        left.parts.add(AN_ARROWHEAD);
+    }
+    let (mut style, _, mut read) = style_of(filters, own, false, &left.skip);
+    if !read && left.drop_default_glows(filters, &style) {
+        (style, _, read) = style_of(filters, own, false, &left.skip);
+    }
+    if !read {
+        left.clashing(filters, &style);
+        (style, _, read) = style_of(filters, own, false, &left.skip);
+    }
+    read.then(|| {
+        style.plain = true;
+        for (i, name) in brushes {
+            if !left.skip.contains(&i) {
+                left.parts.add(name);
+            }
+        }
+        let pattern_left_out = left.skip.iter().any(|i| filters[*i].paints_pattern());
+        PartialStyle { style, left_out: left.parts.names, paint_left_out: left.paint, pattern_left_out }
+    })
+}
+
+/// The filters of a style that aren't read, for [`partial_style`].
+#[derive(Default)]
+struct LeftOut {
+    /// Their indexes, with those of the filters in them.
+    skip: HashSet<usize>,
+    /// What each is ([`PartialStyle::left_out`]).
+    parts: PartNames,
+    /// Is one of them a fill or stroke ([`PartialStyle::paint_left_out`])?
+    paint: bool,
+}
+
+impl LeftOut {
+    /// The effects, fills and strokes of `filters` that aren't read, each on its own.
+    fn unread(filters: &[Filter]) -> Self {
+        let mut left = Self::default();
+        let Some(root) = filters.iter().position(|f| f.parent.is_none()) else { return left };
+        let chained = filters[root].compound && filters[root].name == CHAIN;
+        let none = HashSet::new();
+        let b = Builder { filters, plain: true, shaped: false, skip: &none };
+        for id in b.top(root) {
+            let f = &filters[id];
+            match f.name.as_str() {
+                STACK if f.compound => b.children(id).into_iter().filter(|k| filters[*k].name != CONDUIT).for_each(|k| left.row(&b, k)),
+                CONDUIT | BLEND => {}
+                name if is_paint(name) || name == CHAIN => left.row(&b, id),
+                _ if whole_effect(f).is_some_and(|e| chained || !is_pathfinder(&e.id)) => {}
+                _ => left.leave(id, f),
+            }
+        }
+        // A filter comes after the one it is in.
+        for (i, f) in filters.iter().enumerate() {
+            if f.parent.is_some_and(|p| left.skip.contains(&p)) {
+                left.skip.insert(i);
+            }
+        }
+        left
+    }
+
+    /// What isn't read of the fill or stroke `id` of a stack ([`Builder::item`]): its effects, or all of
+    /// it when its paint isn't read.
+    fn row(&mut self, b: &Builder<'_>, id: usize) {
+        let f = &b.filters[id];
+        if !f.compound {
+            if paint_item(f).is_err() {
+                self.leave_paint(id, f);
+            }
+            return;
+        }
+        let kids = b.children(id);
+        let paints: Vec<&Filter> = kids.iter().map(|&k| &b.filters[k]).filter(|c| !c.compound && is_paint(&c.name)).collect();
+        if let Some(unread) = paints.iter().find(|c| paint_item(c).is_err()) {
+            return self.leave_paint(id, unread);
+        }
+        if f.name != CHAIN || paints.len() != 1 {
+            return self.leave_paint(id, f);
+        }
+        // First the effects that aren't read whatever is beside them. How the others are read depends on
+        // the effects that are left.
+        let on_its_own: Vec<usize> = kids.iter().copied().filter(|&k| is_paint(&b.filters[k].name)).collect();
+        let read = |k: usize, under: Under| {
+            let c = &b.filters[k];
+            !c.compound && (c.name == BLEND || is_paint(&c.name) || effect(c, under).is_some_and(|e| !is_pathfinder(&e.id)))
+        };
+        let alone = b.under(&on_its_own);
+        let left: Vec<usize> = kids.iter().copied().filter(|&k| read(k, alone)).collect();
+        let under = b.under(&left);
+        for k in kids {
+            if !read(k, alone) || !read(k, under) {
+                self.leave(k, &b.filters[k]);
+            }
+        }
+    }
+
+    /// Drops Inner Glow without a color over a stroke, before counting the remaining effects.
+    fn drop_default_glows(&mut self, filters: &[Filter], st: &ArtStyle) -> bool {
+        if !st.default_inner_glow || !paints_a_stroke(st) {
+            return false;
+        }
+        let before = self.skip.len();
+        for (i, f) in filters.iter().enumerate() {
+            if glows_without_color(f) && !self.skip.contains(&i) {
+                self.leave(i, f);
+            }
+        }
+        self.skip.len() != before
+    }
+
+    /// Drops Pathfinder after another effect, and Crop Marks or Rasterize beside other effects.
+    fn clashing(&mut self, filters: &[Filter], st: &ArtStyle) {
+        let Some(root) = filters.iter().position(|f| f.parent.is_none()) else { return };
+        let top = Builder { filters, plain: true, shaped: false, skip: &self.skip }.top(root);
+        let several = effect_count(st) > 1;
+        let mut reshaped = false;
+        for id in top {
+            let f = &filters[id];
+            if f.compound || is_paint(&f.name) {
+                continue;
+            }
+            let Some(e) = whole_effect(f) else { continue };
+            if (several && read_alone(&e)) || (reshaped && is_pathfinder(&e.id)) {
+                self.leave(id, f);
+            } else {
+                reshaped |= !is_pathfinder(&e.id);
+            }
+        }
+    }
+
+    /// [`Self::leave`] for a fill or stroke of a stack.
+    fn leave_paint(&mut self, id: usize, f: &Filter) {
+        self.paint = true;
+        self.leave(id, f);
+    }
+
+    /// Leave out filter `id`, named after `f`: itself, or the paint in it that isn't read.
+    fn leave(&mut self, id: usize, f: &Filter) {
+        self.skip.insert(id);
+        let name = match f.name.as_str() {
+            _ if f.compound => "a fill or stroke",
+            FILL | FREEFORM => A_FILL,
+            name if is_paint(name) => A_STROKE,
+            _ => f.title.as_deref().unwrap_or("an effect"),
+        };
+        self.parts.add(name);
+    }
+}
+
 /// The style of `filters`, and whether it has effects on the object that aren't read: with
 /// `leave_out` it is read as if it didn't have them, and otherwise it isn't plain. `own` as in [`style`].
-fn style_of(filters: &[Filter], own: bool, leave_out: bool) -> (ArtStyle, bool) {
+/// The filters `skip` are passed over. The last value is whether everything else is read: so is a style
+/// that is not plain only because of Convert to Shape on a fill or stroke.
+fn style_of(filters: &[Filter], own: bool, leave_out: bool, skip: &HashSet<usize>) -> (ArtStyle, bool, bool) {
     let mut unread = false;
     let mut st = ArtStyle {
         named: filters.iter().flat_map(|f| f.named.iter().cloned()).collect(),
@@ -2664,19 +3008,18 @@ fn style_of(filters: &[Filter], own: bool, leave_out: bool) -> (ArtStyle, bool) 
         knockout_shape: filters.iter().any(|f| f.knockout_shape),
         ..ArtStyle::default()
     };
-    let Some(root) = filters.iter().position(|f| f.parent.is_none()) else { return (st, false) };
-    let mut b = Builder { filters, plain: true, shaped: false };
+    let Some(root) = filters.iter().position(|f| f.parent.is_none()) else { return (st, false, true) };
+    let mut b = Builder { filters, plain: true, shaped: false, skip };
     let chained = filters[root].compound && filters[root].name == CHAIN;
-    let top = if filters[root].compound { b.children(root) } else { vec![root] };
     let mut past_stack = false;
-    for id in top {
+    for id in b.top(root) {
         let f = &filters[id];
         match f.name.as_str() {
             STACK if f.compound => {
                 b.stack(id, &mut st);
                 past_stack = true;
             }
-            FILL | FREEFORM | STROKE | STROKE_OFFSET | CALLIGRAPHIC | ART_BRUSH | CHAIN => {
+            name if is_paint(name) || name == CHAIN => {
                 if let Some((item, look)) = b.item(id) {
                     st.items.push(item);
                     st.looks.push(look);
@@ -2708,13 +3051,12 @@ fn style_of(filters: &[Filter], own: bool, leave_out: bool) -> (ArtStyle, bool) 
     }
     // Crop Marks and Rasterize are read as the object's only effect: how VectorCraft orders them among
     // others, those of its fills and strokes included, hasn't been compared with a file.
-    let effects = st.effects.len() + st.looks.iter().map(|l| l.effects.len()).sum::<usize>();
-    if effects > 1 && st.effects.iter().any(|e| [vectorcraft_effects::CROP_MARKS, vectorcraft_effects::RASTERIZE].contains(&e.id.as_str())) {
+    if effect_count(&st) > 1 && st.effects.iter().any(read_alone) {
         b.plain = false;
     }
     // The file's inner glow covers the object's strokes too, and VectorCraft's stays inside its outline.
-    st.default_inner_glow = filters.iter().any(|f| f.name == INNER_GLOW && f.visible && !f.kinds.contains_key("gclr"));
-    if st.default_inner_glow && st.items.iter().any(|i| matches!(i, StyleItem::Stroke { paint, .. } if !paint.is_none())) {
+    st.default_inner_glow = filters.iter().enumerate().any(|(i, f)| glows_without_color(f) && !skip.contains(&i));
+    if st.default_inner_glow && paints_a_stroke(&st) {
         b.plain = false;
     }
     st.plain = b.plain && !b.shaped;
@@ -2777,7 +3119,7 @@ fn style_of(filters: &[Filter], own: bool, leave_out: bool) -> (ArtStyle, bool) 
         && !st.items.iter().all(|i| matches!(i, StyleItem::Fill(p) | StyleItem::Stroke { paint: p, .. } if p.is_none()))
         && st.looks.iter().all(|l| row_takes(&l.effects))
         && st.effects.iter().all(|e| warp(&e) || any_object_takes(e));
-    (st, unread)
+    (st, unread, b.plain)
 }
 
 /// Whether `f` is a painted Stroke Style filter with a variable width written as one centered array,

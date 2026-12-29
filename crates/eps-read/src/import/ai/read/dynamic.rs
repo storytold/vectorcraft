@@ -5,7 +5,7 @@
 //! (`/GObjRef : (style) /ArtStyle ; (id) ,`), then `; (AI19SymbolAppearanceMap) ,`.
 
 use super::document::slot_of;
-use super::ops::appearance_from_art_style;
+use super::ops::{StyleParts, appearance_from_art_style};
 use super::types::{INSTANCE_CHANGES_LEFT_OUT, line_width};
 use super::{Appearance, AppearanceItem, Arc, BlendMode, CustomArrowhead, HashMap, HashSet, Knockout, Node, NodeId, NodeKind, Obj, Paint, Reader, V};
 use crate::import::ai::style::{ArtStyle, StyleItem};
@@ -168,7 +168,9 @@ impl Reader<'_> {
 /// overprints.
 fn part_change(part: &Node, st: &ArtStyle, arrowheads: &HashMap<String, Option<Arc<CustomArrowhead>>>, k: f64) -> Option<SymbolOverride> {
     let unpainted = |ap: &Appearance| ap.items.iter().all(|i| i.paint().is_none());
-    let mut look = appearance_from_art_style(st, &HashMap::new(), arrowheads, |_, _, _| None)?;
+    let gradients = HashMap::new();
+    let mut parts = StyleParts { gradients: &gradients, arrowheads, pattern: &mut |_, _, _| None, brushes: &[] };
+    let mut look = appearance_from_art_style(st, &mut parts)?;
     match part.kind {
         _ if slot_of(part.name.as_deref()).is_some() => return None,
         NodeKind::Path { .. } | NodeKind::Compound { .. } => {}

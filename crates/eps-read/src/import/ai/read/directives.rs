@@ -684,15 +684,7 @@ impl<'a> Reader<'a> {
         self.pending_unread_stroke = false;
         self.instance = None;
         self.end_path_quietly();
-        // The color part has the overprint and the colors only.
-        let mut lex = super::Lexer::new(&layer.color);
-        while let Some(t) = lex.next_token() {
-            match t.tok {
-                Tok::Num(_) | Tok::Str(_) | Tok::Hex(_) => {}
-                Tok::Word(w) if LAYER_COLOR_OPS.contains(&w) => {}
-                _ => return Err("a pattern layer's colors hold something else".into()),
-            }
-        }
+        self.validate_pattern_colors(&layer.color)?;
         self.run_string(&layer.color)?;
         match &layer.tile {
             Some(art) => self.run_string(art)?,
@@ -707,6 +699,28 @@ impl<'a> Reader<'a> {
         }
         // A path the layer leaves unpainted paints nothing.
         self.end_path_quietly();
+        Ok(())
+    }
+
+    /// Checks the operators and color operands in a pattern layer's color string.
+    fn validate_pattern_colors(&mut self, color: &[u8]) -> Result<(), String> {
+        let mut lex = Lexer::new(color);
+        let mut vals = vec![];
+        while let Some(t) = lex.next_token() {
+            match t.tok {
+                Tok::Num(v) => vals.push(V::Num(v)),
+                Tok::Str(s) | Tok::Hex(s) => vals.push(V::Str(s)),
+                Tok::Word(b"O" | b"R") => vals.clear(),
+                Tok::Word(w) if LAYER_COLOR_OPS.contains(&w) => {
+                    let op = std::str::from_utf8(w).unwrap_or_default();
+                    if paint::color_op_in(op, &vals, &mut self.names).is_none() {
+                        return Err("a pattern layer's color has unreadable operands".into());
+                    }
+                    vals.clear();
+                }
+                _ => return Err("a pattern layer's colors hold something else".into()),
+            }
+        }
         Ok(())
     }
 
@@ -1468,8 +1482,9 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// The operators a pattern layer's colors (`@`) may hold: overprint, gray, process and custom colors.
-const LAYER_COLOR_OPS: &[&[u8]] = &[b"O", b"R", b"g", b"G", b"k", b"K", b"x", b"X"];
+/// The color operators a pattern layer's colors (`@`) may hold: gray, process and custom colors,
+/// and the RGB, custom and process colors that version 8 and later write.
+const LAYER_COLOR_OPS: &[&[u8]] = &[b"g", b"G", b"k", b"K", b"x", b"X", b"Xa", b"XA", b"Xx", b"XX", b"Xk", b"XK"];
 
 /// The longest string a pattern layer may have (the format's limit, 64K bytes).
 const MAX_LAYER_STRING: usize = 65_535;
