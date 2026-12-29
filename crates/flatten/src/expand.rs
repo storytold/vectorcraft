@@ -302,13 +302,13 @@ pub fn fill_effects(l: &Node, f: &FillLayer) -> Vec<vectorcraft_doc::Effect> {
     vectorcraft_render::effects::without_geometry(&f.effects, l.id.0)
 }
 
-/// Expand the pattern fills under `root` that paint a transparent or colorized image into the tiles they paint
-/// ([`expand_patterns_where`]), so each tile image becomes an object of its own; the other
-/// pattern fills stay. A tile image counts when its key is in `see_through` (it has see-through
-/// pixels), when it has a colorize paint that `colorize` counts, or when it, a group
-/// in the tile art, the fill, the shape or a group the shape is in has opacity or a blending
-/// mode. Blends, envelopes, repeats and Intertwine groups that hold such a fill are expanded
-/// first ([`expand_live_with_transparent_image_patterns`]). Hidden shapes and shapes in hidden
+/// Expand the pattern fills under `root` that paint a transparent or colorized image, or a shape, mesh or
+/// type with transparency, into the tiles they paint ([`expand_patterns_where`]), so each object of a tile
+/// becomes an object of its own; the other pattern fills stay. A tile image counts when its key is in
+/// `see_through` (it has see-through pixels), or when it has a colorize paint that `colorize` counts. Any of
+/// this art counts when it, a group in the tile art, the fill, the shape or a group the shape is in has
+/// opacity or a blending mode. Blends, envelopes, repeats and Intertwine groups that hold such a fill are
+/// expanded first ([`expand_live_with_transparent_image_patterns`]). Hidden shapes and shapes in hidden
 /// groups or layers and in template layers stay as they are. Members of compound paths and shapes
 /// stay as they are too ([`only_shapes`]). A pattern fill in tile art counts
 /// too, down to the [`MAX_TILE_DEPTH`] tiles the canvas draws one inside another, and the tile art
@@ -632,9 +632,13 @@ impl<'a> TileSearch<'a> {
     }
 
     /// Whether visible tile art `n` needs flattening: image pixel alpha or colorization, transparent
-    /// painted shapes, or patterns containing such art down to `levels` patterns. Pattern strokes
+    /// painted shapes or type, or patterns containing such art down to `levels` patterns. Pattern strokes
     /// are checked only at `levels == 0`, where their pattern is drawn in one paint. `on` carries
-    /// object and group opacity, blending and opacity masks into visible art.
+    /// object and group opacity, blending and opacity masks into visible art. The art of symbols,
+    /// inline graphics, placed documents and brushes, and the patterns that characters are painted with,
+    /// are left to [`symbol_art_shows_transparency`](crate::symbol_art_shows_transparency),
+    /// [`placed_art_shows_transparency`](crate::placed_art_shows_transparency) and
+    /// [`brush_art_shows_transparency`](crate::brush_art_shows_transparency).
     fn art(&self, n: &Node, on: bool, levels: u32) -> bool {
         let (d, colorize) = (self.d, self.colorize);
         if !n.visible {
@@ -650,13 +654,31 @@ impl<'a> TileSearch<'a> {
                 on || counted || (!colorized && (self.keys.contains(&im.key) || self.keys.contains(&shown.key)))
             }
             NodeKind::Path { .. } | NodeKind::Compound { .. } => {
-                (n.appearance.items.iter().any(|i| i.visible() && !i.paint().is_none()) && (on || n.shows_transparency_with(&|c| colorize(d, c))))
+                (draws_shape(n) && (on || n.shows_transparency_with(&|c| colorize(d, c))))
                     || n.appearance.items.iter().any(|i| self.paint(i, on, levels, levels == 0))
             }
             NodeKind::Mesh(mesh) => on || mesh.points.iter().any(|p| p.opacity < 1.0),
+            NodeKind::Text(t) => {
+                // Characters count whatever their paint is, as color glyphs draw without one, but not
+                // when their measured ink is empty.
+                let inked = t.ink() != Some(None);
+                let characters = t.runs.iter().any(|run| (inked && !run.text.is_empty()) || run.inline.is_some());
+                (characters && (on || n.shows_transparency_with(&|c| colorize(d, c))))
+                    // The effects of the type draw its frame too.
+                    || n.type_path_shape().is_some_and(|shape| self.art(&shape, on || n.appearance.effects.iter().any(|e| e.visible), levels))
+            }
             _ => n.children().is_some_and(|ch| ch.iter().any(|c| self.art(c, on, levels))),
         }
     }
+}
+
+/// Whether path or compound path `n` draws anything: a fill or stroke that does, or an effect that
+/// draws without them.
+fn draws_shape(n: &Node) -> bool {
+    use vectorcraft_render::effects;
+
+    let look = &n.appearance;
+    look.items.iter().any(effects::draws) || effects::paints_without_input(&look.effects) || look.has_crop_marks() || effects::has_painted_effects(n)
 }
 
 /// Whether `n` has opacity or a blending mode of its own.
