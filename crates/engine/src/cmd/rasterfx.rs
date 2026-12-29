@@ -2298,8 +2298,8 @@ fn staged_masks(out: &mut Document, n: &mut Node, report: &mut FlattenReport) ->
 }
 
 /// Apply [`staged`] to the members of group or layer `n` and return `true` when one changes.
-/// The clipping path of a clip group defines the clip region, so stage only its opacity mask and
-/// only when it is visible.
+/// The clipping path of a clip group defines the clip region, so stage only its opacity mask and the
+/// inline graphics of type that also paints there, and only when it is visible.
 fn staged_members(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> bool {
     let clip_at = n.clipping_path_index();
     let clipped: Vec<Arc<Node>> = n.children_over_clipping_path().skip(usize::from(clip_at.is_some())).cloned().collect();
@@ -2308,8 +2308,13 @@ fn staged_members(out: &mut Document, n: &mut Node, report: &mut FlattenReport) 
     let Some(members) = n.children_mut() else { return false };
     report.knocked_out = knocked_out;
     let mut changed = false;
-    if let Some(clip) = clip_at.and_then(|at| members.get_mut(at)).filter(|c| c.visible && c.extras().mask.is_some()) {
-        changed = staged_mask(out, Arc::make_mut(clip), report);
+    if let Some(clip) = clip_at.and_then(|at| members.get_mut(at)).filter(|c| c.visible) {
+        if clip.extras().mask.is_some() {
+            changed = staged_mask(out, Arc::make_mut(clip), report);
+        }
+        if report.symbols.shows_moving_inline(clip) && clip.paints_as_clip() {
+            changed |= inline::staged_clip_graphics(out, Arc::make_mut(clip), report);
+        }
     }
     if let Some(mut ch) = staged_all(out, &clipped, report) {
         if let Some((at, clip)) = clip_at.and_then(|at| Some((at, members.get(at)?.clone()))) {
@@ -4071,6 +4076,32 @@ mod tests {
         }
     }
 
+    /// Past the image limit, a group with Offset Path stays live for the bake when type in it also shows a
+    /// symbol with an image that moves: only instances can stay in place in its art. Its direct member is one
+    /// image, and the fallback is recorded once.
+    #[test]
+    fn a_group_past_the_image_limit_that_shows_a_moving_image_inline_keeps_its_effects_live() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Effect, Node, Symbol};
+
+        let (mut doc, turned) = turned_square();
+        doc.symbols.push(Symbol { dynamic: false, name: "S".into(), art: Arc::new(turned.clone()) });
+        let text = type_showing(&mut doc, "S");
+        let instance = instance_of(&mut doc, "S");
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(turned), Arc::new(instance), Arc::new(text)]);
+        group.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true });
+
+        let mut report = super::FlattenReport::new(super::Which::All, &doc);
+        report.symbols = super::StagedSymbols::of(&doc, &Default::default());
+        report.live_raster.images = 0;
+        let staged = super::staged(&mut doc, &group, &mut report).unwrap();
+        assert_eq!(report.checkpoint(), (0, 0, 1));
+        assert_eq!(images_and_effects(&staged), (1, vec!["path.offsetPath".to_string()]));
+        let [_, instance, text] = staged.children().unwrap().as_slice() else { panic!("expected three members") };
+        assert!(matches!(&instance.kind, NodeKind::SymbolInstance { symbol, .. } if symbol == "S"));
+        assert_eq!(super::effects::inline_symbols(text).collect::<Vec<_>>(), ["S"]);
+    }
+
     /// Past the image limit, Trap and Offset Path stay live for the bake, and the fallback is recorded once.
     #[test]
     fn a_group_past_the_image_limit_keeps_its_pathfinder_effects_live() {
@@ -4415,6 +4446,43 @@ mod tests {
         let flat = super::flatten_raster_effects(&doc).unwrap();
         let written = shown(&flat.layers[0].children().unwrap()[0]);
         assert_eq!(images_and_effects(&flat.symbols.iter().find(|s| s.name == written).unwrap().art), (1, vec![]));
+    }
+
+    /// Type that paints as the clipping path of a clip group draws its inline graphics: one of a symbol with a
+    /// group that reshapes an image shows a symbol with that image. With Offset Path on the type, it shows the
+    /// live art of the symbol. Type that only clips keeps the symbol.
+    #[test]
+    fn an_inline_graphic_of_type_that_paints_as_a_clipping_path_gets_its_images() {
+        use std::sync::Arc;
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, Effect, Node};
+
+        for (painted, offset) in [(true, false), (true, true), (false, false)] {
+            let mut doc = offset_group_in_a_symbol();
+            let mut clip = type_showing(&mut doc, "S");
+            clip.set_clipping_path(true);
+            if let NodeKind::Text(text) = &mut clip.kind {
+                for run in &mut text.runs {
+                    run.style.fill = if painted { Paint::solid(Color::BLACK) } else { Paint::None };
+                }
+            }
+            if offset {
+                clip.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 5}), visible: true });
+            }
+            let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 50.0, 50.0));
+            let art = Node::path(doc.alloc_id(), square, Appearance::default_art());
+            let children = vec![Arc::new(clip), Arc::new(art)];
+            let mut group = Node::new(doc.alloc_id(), NodeKind::Group { children, clip: true });
+            let mut report = super::FlattenReport::new(super::Which::All, &doc);
+            report.symbols = super::StagedSymbols::of(&doc, &Default::default());
+
+            let case = format!("painted: {painted}, with Offset Path: {offset}");
+            assert_eq!(super::staged_members(&mut doc, &mut group, &mut report), painted, "{case}");
+            let name = super::effects::inline_symbols(group.clipping_path().unwrap()).next().unwrap();
+            assert_eq!((name != "S", report.symbols.is_live_art(name)), (painted, offset), "{case}");
+            let made = doc.symbols.iter().find(|s| s.name == name && name != "S").map(|s| images_and_effects(&s.art));
+            assert_eq!(made, if painted && !offset { Some((1, vec![])) } else { None }, "{case}");
+        }
     }
 
     /// Past the image limit, an inline graphic keeps showing its symbol, and the fallback is recorded.

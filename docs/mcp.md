@@ -14188,7 +14188,7 @@ The canvas draws the art inside the type's transparency (its opacity and blend m
 def (or a copy of its art); type on a path with graphics is written as outlines. PDF draws the art as vector paths
 where the layout puts it. The effects in the symbol's art, such as Offset Path or a color adjustment, apply to the art
 at the size of the graphic, on the canvas and in exports: a file gets a further symbol for each size and angle at which
-type shows such a symbol. Past the 16,000,000 objects that an export writes for symbol instances, a graphic keeps the
+type shows such a symbol, also type with a fill or stroke that clips other art. Past the 16,000,000 objects that an export writes for symbol instances, a graphic keeps the
 symbol's art without these effects. The type's geometry effects and its perspective plane reshape the graphics with the letters,
 on the canvas and in exports. Warp leaves an inline graphic containing an image with a linked opacity mask
 and its mask unchanged, and Expand Appearance keeps that type editable. The effects take their reference box from the letters and the type's painted frame,
@@ -22208,8 +22208,8 @@ of a symbol
 that shows itself or holds a 3D effect stays an instance in such a group, and its images keep their shape.
 The instances in a group past the limits also show the images of their symbols, except those inside a member group
 with a Pathfinder effect or a compound shape, whose art is still reshaped. If the group itself has a Pathfinder effect
-or is a compound shape, the group's effects apply to the finished images. Otherwise, the effects still reshape the art
-of the other members before their images are made. The effects of a group in the opacity mask of an object do the
+or is a compound shape, or type in it shows such a symbol inline, the group's effects apply to the finished images.
+Otherwise, the effects still reshape the art of the other members before their images are made. The effects of a group in the opacity mask of an object do the
 same, also when the object is in a symbol, blend, repeat or Intertwine group. An inline graphic in type gets a symbol
 of its own with the art that an instance would be written as. An instance or inline graphic past the limits shows the
 images made for the art of the symbol. A color adjustment on a group, layer, symbol instance, blend, repeat or Intertwine

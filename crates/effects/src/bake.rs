@@ -202,6 +202,9 @@ thread_local! {
     /// symbol instances add nothing to the region ([`Node::clip_shapes`]) and stay as they are, and
     /// live objects supply a region and stay live ([`bake_live_contents`]).
     static CLIPPING_PATH: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether the clipping path that [`CLIPPING_PATH`] tells of also paints ([`Node::paints_as_clip`]) in
+    /// a clip group that draws: the writers draw the inline graphics of its type with that paint.
+    static PAINTED_CLIP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Inside [`keeping_failed_outlines`]: a live object with a stroke too complex to outline
     /// completely stays live.
     static KEEP_FAILED_OUTLINES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
@@ -1472,14 +1475,15 @@ fn shows_repeater_symbol(n: &Node, in_blend: bool) -> bool {
     })
 }
 
-/// Calls `found` with the symbol of `n`, when it is an instance, and of each instance in it that is
-/// not at 0% opacity and that an export of `layers` writes, a hidden one included. The instances in
-/// the art of those symbols are left out. `in_blend`: `n` is in a blend, whose steps can show members
-/// that are hidden or at 0% opacity.
+/// Calls `found` with the symbol of `n`, when it is an instance, with those that `n` shows inline, when it is
+/// type, and with those of each instance and type in it that is not at 0% opacity and that an export of
+/// `layers` writes, a hidden one included. What the art of those symbols shows is left out. `in_blend`: `n`
+/// is in a blend, whose steps can show members that are hidden or at 0% opacity.
 fn shown_instances(n: &Node, in_blend: bool, layers: WrittenLayers, found: &mut dyn FnMut(&str)) {
     if n.opacity <= 0.0 && !in_blend {
         return;
     }
+    graphics::inline_symbols(n).for_each(&mut *found);
     let blend = shows_hidden_members(n, in_blend);
     let members = match &n.kind {
         NodeKind::SymbolInstance { symbol, .. } => return found(symbol),
@@ -1529,6 +1533,21 @@ pub(crate) fn with_clipping_path<T>(clipping: bool, f: impl FnOnce() -> T) -> T 
     let out = f();
     CLIPPING_PATH.with(|c| c.set(around));
     out
+}
+
+/// `f`, which bakes `clip`, the clipping path of a clip group, run with [`CLIPPING_PATH`] set and with
+/// [`PAINTED_CLIP`] for `clip`. In a clipping path, the clip group only clips, and so does `clip`.
+fn with_clip_of_group<T>(clip: &Node, f: impl FnOnce() -> T) -> T {
+    let paints = !baking_clipping_path() && clip.paints_as_clip();
+    let around = PAINTED_CLIP.replace(paints);
+    let out = with_clipping_path(true, f);
+    PAINTED_CLIP.set(around);
+    out
+}
+
+/// Is the art being baked in a clipping path that only clips?
+fn only_clips() -> bool {
+    baking_clipping_path() && !PAINTED_CLIP.get()
 }
 
 /// The symbols whose instances [`bake_document_placing_symbols`] replaces by their placed art, and
@@ -3482,7 +3501,7 @@ fn bake_members(d: &mut Document, n: &Node, faces: bool) -> Option<Node> {
             }
             let clips = Some(i) == clip;
             let baked = if clips {
-                with_clipping_path(true, || baked_with_lobes(|| bake_clip(d, c)))
+                with_clip_of_group(c, || baked_with_lobes(|| bake_clip(d, c)))
             } else {
                 for_members(n, || one_deeper(|| bake_node(d, c)))
             };
@@ -3912,8 +3931,8 @@ fn bake_pieces(d: &mut Document, mut m: Node) -> Node {
         .into_iter()
         .enumerate()
         .map(|(i, c)| {
-            let clipping = baking_clipping_path() || Some(i) == clip_at;
-            let baked = with_clipping_path(clipping, || if Some(i) == clip { bake_clip(d, &c) } else { one_deeper(|| bake_node(d, &c)) });
+            let mut bake = || if Some(i) == clip { bake_clip(d, &c) } else { one_deeper(|| bake_node(d, &c)) };
+            let baked = if Some(i) == clip_at { with_clip_of_group(&c, bake) } else { bake() };
             let mut c = baked.unwrap_or_else(|| Arc::unwrap_or_clone(c));
             fresh_ids(d, &mut c, &mut seen);
             if Some(i) == clip {
@@ -5140,8 +5159,8 @@ pub fn bake_document_leaving_files_within(doc: &Document, left: &mut ArtAllowanc
 /// Instances the export does not write (template layers, and the hidden objects and layers
 /// `layers` leaves out, with what is in them) stay as they are, and so do instances in a clipping
 /// path, which add nothing to the region. An inline graphic of type that shows such a symbol shows a new
-/// symbol with the art baked at the scale and angle that the type gives it
-/// ([`graphics::bake_inline_graphics`]). The symbols' own art is left as it is. When `layers` tells
+/// symbol with the art baked at the scale and angle that the type gives it, also in type that paints as a
+/// clipping path ([`graphics::bake_inline_graphics`]). The symbols' own art is left as it is. When `layers` tells
 /// that the exporter writes the art of opacity masks and pattern tiles, that of the enabled masks and
 /// of the patterns that the written art uses is baked too, the tiles after the layers, out of the same
 /// allowances.

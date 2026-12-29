@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use vectorcraft_doc::depth::MAX_DEPTH;
-use vectorcraft_doc::{Document, InlinePlacement, Node};
+use vectorcraft_doc::{Document, InlinePlacement, Node, NodeKind};
 use vectorcraft_render::effects;
 
 use super::report::FlattenReport;
@@ -153,6 +153,32 @@ pub(super) fn staged_graphics(out: &mut Document, n: &mut Node, report: &mut Fla
         }
         None => false,
     }
+}
+
+/// [`staged_graphics`] for the type in `clip`, a clipping path that paints or a piece of one: it draws its
+/// inline graphics with its paint. Type or pieces whose own effects reshape the images in the symbols they
+/// show get the live art of those symbols ([`StagedSymbols::show_live_art`](super::symbols::StagedSymbols::show_live_art)).
+pub(super) fn staged_clip_graphics(out: &mut Document, clip: &mut Node, report: &mut FlattenReport) -> bool {
+    if !clip.visible {
+        return false;
+    }
+    let checkpoint = report.checkpoint();
+    let live = report.groups_live;
+    report.groups_live |= clip.opacity <= 0.0;
+    let changed = if report.symbols.reshapes_own_art(clip) || report.symbols.reshapes_nested(clip) {
+        report.symbols.show_live_art(clip)
+    } else if matches!(clip.kind, NodeKind::Text(_)) {
+        staged_graphics(out, clip, report)
+    } else {
+        let mut changed = false;
+        for piece in clip.children_mut().into_iter().flatten() {
+            changed |= staged_clip_graphics(out, Arc::make_mut(piece), report);
+        }
+        changed
+    };
+    report.groups_live = live;
+    report.attribute_since(checkpoint, clip);
+    changed
 }
 
 /// The art of `symbol` staged as type `n` places it by `placement`, in symbol space. `None` when it stays as

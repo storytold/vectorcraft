@@ -12,8 +12,8 @@ use std::sync::Arc;
 use vectorcraft_doc::{Document, InlinePlacement, Node, NodeKind, symbol_overrides};
 
 use super::{
-    BakedMask, Before, DROPPED_NODES, INSTANCE_DEPTH, MaskKey, PLACED_NODES, PLACING, Placing, UNWRITTEN, bake_node, baking_clipping_path, copies,
-    count_left_out_art, count_left_out_instance, made, one_deeper, placed_fits, placed_have_room,
+    BakedMask, Before, DROPPED_NODES, INSTANCE_DEPTH, MaskKey, PLACED_NODES, PLACING, Placing, UNWRITTEN, bake_node, copies, count_left_out_art,
+    count_left_out_instance, made, one_deeper, only_clips, placed_fits, placed_have_room, with_clipping_path,
 };
 
 /// The symbols made for inline graphics so far.
@@ -100,15 +100,18 @@ pub fn reserved_symbol_names(d: &Document) -> HashSet<String> {
 
 /// Type `n` with the inline graphics that show one of [`Placing::symbols`] showing symbols of their own,
 /// whose art is baked as the type places it. `None` for other objects, and when every graphic stays as it
-/// is: in a clipping path, to which graphics add nothing, in an object that the export leaves out, and where
-/// the art does not fit in the limits on the art of symbol instances.
+/// is: in a clipping path that only clips, as graphics add nothing to the region, in an object that the export
+/// leaves out, and where the art does not fit in the limits on the art of symbol instances. Type that also
+/// paints as a clipping path draws its graphics with that paint, as ordinary art.
 pub(super) fn bake_inline_graphics(d: &mut Document, n: &Node) -> Option<Node> {
     let placing = PLACING.with(|p| p.borrow().clone())?;
-    if baking_clipping_path() || UNWRITTEN.get() || !inline_symbols(n).any(|symbol| placing.symbols.contains(symbol)) {
+    if only_clips() || UNWRITTEN.get() || !inline_symbols(n).any(|symbol| placing.symbols.contains(symbol)) {
         return None;
     }
-    with_own_inline_symbols(d, n, &mut |d, symbol, placement| {
-        if placing.symbols.contains(symbol) { symbol_for(d, &placing, symbol, placement) } else { None }
+    with_clipping_path(false, || {
+        with_own_inline_symbols(d, n, &mut |d, symbol, placement| {
+            if placing.symbols.contains(symbol) { symbol_for(d, &placing, symbol, placement) } else { None }
+        })
     })
 }
 

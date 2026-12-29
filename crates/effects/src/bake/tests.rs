@@ -6463,6 +6463,23 @@ fn the_instances_an_object_shows_include_the_hidden_keys_of_a_blend() {
     }
 }
 
+/// A Pathfinder operation takes in the inline graphics of type as it does instances, so a symbol whose type
+/// shows a distorted Repeater inline counts as one that shows it, and type at 0% opacity shows none.
+#[test]
+fn the_symbols_an_object_shows_include_the_inline_graphics_of_type() {
+    let typed = |id: u64, name: &str| showing_inline(id, vec![vectorcraft_doc::InlineArt::new(name)]);
+    let clear = Node { opacity: 0.0, ..typed(812, "Clear") };
+    let group = Node::group(NodeId(820), vec![Arc::new(typed(811, "Inline")), Arc::new(shows("Member")), Arc::new(clear)]);
+    let mut names = vec![];
+    shown_instances(&group, false, WrittenLayers::default(), &mut |name| names.push(name.to_owned()));
+    assert_eq!(names, ["Inline", "Member"]);
+
+    let mut d = doc_with_copies();
+    d.symbols.push(symbol("Typed", typed(813, "Copies")));
+    d.symbols.push(symbol("Clear", Node { opacity: 0.0, ..typed(814, "Copies") }));
+    assert_eq!(repeater_symbols(&d, WrittenLayers::default()), HashSet::from(["Copies", "Outer", "Typed"].map(String::from)));
+}
+
 /// A distorted Repeater that is hidden in the art of a symbol, or in a hidden instance, counts when
 /// the export writes hidden objects: the effect that takes it in stays with the live Repeater when it
 /// does not fit. Left out of the file, it does not count and the effect is applied.
@@ -8829,6 +8846,41 @@ fn discarding_a_bake_removes_its_inline_symbols_and_sizes() {
     assert_eq!(placing.graphics.borrow().len(), 1);
     assert!(!placing.graphic_objects.borrow().contains_key(&dropped));
     assert_eq!(show(&mut d, 1.0), kept);
+}
+
+/// Type that paints as the clipping path of a clip group draws its inline graphics with that paint, so they
+/// show baked art. Those of type without a paint, or in a clip group that is a clipping path itself, draw
+/// nothing and keep their symbol.
+#[test]
+fn placing_symbols_bakes_the_inline_graphics_of_type_that_paints_as_a_clipping_path() {
+    let square = |id| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art()));
+    let clipped = |id, mut clip: Node| {
+        clip.set_clipping_path(true);
+        Node::new(NodeId(id), NodeKind::Group { children: vec![Arc::new(clip), square(id + 1)], clip: true })
+    };
+    for (painted, clips, own) in [(true, false, true), (false, false, false), (true, true, false)] {
+        let mut text = showing_inline(900, vec![vectorcraft_doc::InlineArt::new("S")]);
+        if let NodeKind::Text(t) = &mut text.kind {
+            for run in &mut t.runs {
+                run.style.fill = if painted { Paint::solid(Color::BLACK) } else { Paint::None };
+            }
+        }
+        let mut group = clipped(910, text);
+        if clips {
+            group = clipped(920, group);
+        }
+        let mut d = doc_with(group);
+        add_symbol(&mut d, "S", moved_square(800));
+
+        let out = bake_document_placing_symbols(&d, true, ALL).unwrap_or_else(|| d.clone());
+        let text = out.node(NodeId(900)).unwrap();
+        let what = format!("painted: {painted}, in a clipping path: {clips}");
+        assert!(text.is_clipping_path(), "{what}");
+        let name = inline_symbols(text).next().unwrap();
+        assert_eq!(name != "S", own, "{what}");
+        let art = &out.symbols.iter().find(|s| s.name == name).unwrap().art;
+        assert_eq!(art.appearance.effects.is_empty(), own, "{what}");
+    }
 }
 
 /// The type in the art of a symbol that other type shows inline shows its own graphics baked too.
