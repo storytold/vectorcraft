@@ -243,30 +243,34 @@ fn hrefs_as_written(
     (xml, held, files)
 }
 
-/// The element name of primitive `k` (`feGaussianBlur`).
-fn element_name(k: &Kind) -> String {
-    let debug = format!("{k:?}");
-    format!("fe{}", debug.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default())
+/// The element name of a primitive from its Debug form.
+fn element_name(form: &str) -> String {
+    format!("fe{}", form.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or_default())
 }
 
-/// The source of `filter` in `sources`: by its id, else (usvg gives each further element that uses
-/// a filter a copy with an id of its own) the only source with the same primitives, compared by
-/// element name and then as usvg reads them. Sources that differ only in their ids draw alike: the
-/// first of them in document order is taken. usvg's tree doesn't say which `<filter>` an element
-/// named, so other sources with the same primitives leave the filter without a source.
+/// Finds a filter's source by ID or matches its primitives as usvg reads them.
+/// Identical filters with different IDs use the first source in document order.
 fn source_of<'a>(filter: &Filter, sources: &'a HashMap<String, Source>) -> Option<&'a Source> {
     use vectorcraft_effects::svg_filter::with_id;
     if let Some(s) = sources.get(filter.id()) {
         return Some(s);
     }
-    let names: Vec<String> = filter.primitives().iter().map(|p| element_name(p.kind())).collect();
-    let same: Vec<&Source> = sources.values().filter(|s| s.primitives == names).collect();
+    let names: Vec<String> = filter.primitives().iter().map(|p| element_name(&format!("{:?}", p.kind()))).collect();
+    let fits = |s: &Source| s.primitives.len() == names.len() && s.primitives.iter().zip(&names).all(|(own, read)| own == read || read == "feFlood");
+    let same: Vec<&Source> = sources.values().filter(|s| fits(s)).collect();
     if let [one] = same.as_slice() {
         return Some(one);
     }
     let forms: Vec<String> = filter.primitives().iter().map(|p| format!("{:?}", p.kind())).collect();
-    let read_alike: Vec<&Source> = same.into_iter().filter(|s| s.forms() == Some(&forms)).collect();
-    let first = read_alike.iter().copied().min_by_key(|s| s.order)?;
+    let read_alike: Vec<&Source> = same.iter().copied().filter(|s| s.forms() == Some(&forms)).collect();
+    let Some(first) = read_alike.iter().copied().min_by_key(|s| s.order) else {
+        // Lengths that depend on the object's box read differently in each copy.
+        let mut named = same.into_iter().filter(|s| match s.forms() {
+            Some(forms) => forms.iter().map(|form| element_name(form)).eq(names.iter().map(String::as_str)),
+            None => s.primitives == names,
+        });
+        return named.next().filter(|_| named.next().is_none());
+    };
     let unnamed = |s: &Source| with_id(&s.xml, "");
     read_alike.iter().all(|s| unnamed(s) == unnamed(first)).then_some(first)
 }
