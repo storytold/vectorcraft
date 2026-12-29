@@ -9137,9 +9137,8 @@ fn a_rasterize_image_has_room_for_letters_moved_by_nested_inline_symbols() {
     let outer = inline(&mut d, "Inner", vec![square, inner]);
     let room = Rect::new(0.0, 0.0, 11.0, 80.0);
     // The bar starts at 1.53 and ends inside the room. Its three snaps put it at 3, past column 12.
-    let grown = with_fonts_unchanged(|| {
-        effects::with_letters_room_of(&d.symbol_boxes(), std::slice::from_ref(outer.as_ref()), raster, room, Some(room))
-    });
+    let grown =
+        with_fonts_unchanged(|| effects::with_letters_room_of(&d.symbol_boxes(), std::slice::from_ref(outer.as_ref()), raster, room, Some(room)));
     let right = grown.x1;
     assert!(right >= bar_end(3.0), "the image ends at {right}, inside the snapped bar");
     assert!(right < bar_end(3.0) + 1.0, "the image ends at {right}, more than a pixel past the snapped bar");
@@ -9171,6 +9170,30 @@ fn inner_glow_on_a_group_clips_letters_in_copies_to_where_they_are_drawn() {
         let off = most_off(&between, &whole);
         assert!(off <= 4, "{name}: a pixel is {off} levels off that of the letters as drawn");
     }
+}
+
+/// Inner Glow on type with a raster effect on a fill of its own clips to the letters as drawn on whole
+/// pixels.
+#[test]
+fn inner_glow_on_type_with_a_raster_effect_on_its_fill_clips_to_the_letters_as_drawn() {
+    use vectorcraft_doc::AppearanceItem;
+
+    let _fonts = fonts_steady();
+    let glow = ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3}));
+    let draw = |x: f64, y: f64| {
+        let mut d = type_page(Point::new(x, y), "H", false, std::slice::from_ref(&glow));
+        let letter = Arc::make_mut(&mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0]);
+        letter.appearance.items = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).items;
+        let AppearanceItem::Fill(fill) = &mut letter.appearance.items[0] else { panic!("the first item is a fill") };
+        // The fill keeps its sharp edges.
+        fill.effects = vec![Effect { id: "blur.gaussian".into(), params: json!({"radius": 0}), visible: true }];
+        assert!(super::draws_type_rows(letter));
+        Renderer::new().render(&d, 60, 60, Affine::IDENTITY, &page_options(crate::AntiAlias::Type)).pixels
+    };
+    let (between, whole, next) = with_fonts_unchanged(|| (draw(10.37, 40.61), draw(10.0, 41.0), draw(11.0, 41.0)));
+    assert!(most_off(&whole, &next) > 100, "the letters show");
+    let off = most_off(&between, &whole);
+    assert!(off <= 4, "a pixel is {off} levels off that of the letters as drawn");
 }
 
 /// One past the last row of `pixels`, 480 wide, with a pixel that `shows`.
@@ -9278,10 +9301,7 @@ fn an_outline_on_pixels_has_rasterized_letters_on_the_pixels_of_their_image() {
                 let before = end(crate::drawn_outline(&d, art));
                 for anti_alias in crate::AntiAlias::ALL {
                     let off = end(crate::drawn_outline_on_pixels(&d, art, Affine::IDENTITY, anti_alias)) - before;
-                    assert!(
-                        (off - moved).abs() < 1e-3,
-                        "{resolution} ppi, {anti_alias:?}, {name}: the outline moves by {off}, the bar by {moved}"
-                    );
+                    assert!((off - moved).abs() < 1e-3, "{resolution} ppi, {anti_alias:?}, {name}: the outline moves by {off}, the bar by {moved}");
                 }
             }
             moved
@@ -9289,6 +9309,32 @@ fn an_outline_on_pixels_has_rasterized_letters_on_the_pixels_of_their_image() {
         apart += usize::from(moved.abs() > 0.05);
     }
     assert!(apart > 0, "an image puts the bar on another baseline than the type has");
+}
+
+/// Type with a raster effect on a fill of its own has its letters on the whole pixels of the image, as
+/// the same type without that effect has.
+#[test]
+fn an_outline_on_pixels_moves_type_with_a_raster_effect_on_its_fill() {
+    use vectorcraft_doc::AppearanceItem;
+
+    let _fonts = fonts_steady();
+    let d = Document::new(60.0, 60.0);
+    let mut plain = barred_group(10.5).layers[0].children().unwrap()[0].children().unwrap()[0].as_ref().clone();
+    plain.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+    let mut blurred = plain.clone();
+    let AppearanceItem::Fill(fill) = &mut blurred.appearance.items[0] else { panic!("the first item is a fill") };
+    fill.effects = vec![Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true }];
+    assert!(effects::has_type_row_raster(&blurred));
+    with_fonts_unchanged(|| {
+        let end = |n: &Node, anti_alias| {
+            let (outline, _) = crate::drawn_outline_on_pixels(&d, n, Affine::IDENTITY, anti_alias).unwrap();
+            craft_geom::Shape::bounding_box(&outline).x1
+        };
+        let (still, moved) = (end(&blurred, crate::AntiAlias::Art), end(&blurred, crate::AntiAlias::Type));
+        assert!((still - bar_end(10.5)).abs() < 1e-3, "without Type anti-aliasing the outline ends at {still}");
+        assert!((moved - bar_end(11.0)).abs() < 1e-3, "on whole pixels the outline ends at {moved}");
+        assert!((moved - end(&plain, crate::AntiAlias::Type)).abs() < 1e-3);
+    });
 }
 
 /// Outer Glow follows the moved letters on their image grid. A later white Rasterize clips to its box.
@@ -9513,10 +9559,8 @@ fn an_output_clip_uses_the_glyphs_in_a_transformed_white_rasterize_image() {
     let (id, mut params) = point_pixels("type", false);
     params["addAround"] = json!(3);
     params["background"] = json!("transparent");
-    clip.appearance.effects = vec![
-        Effect { id: id.into(), params, visible: true },
-        Effect { id: "distort.transform".into(), params: json!({"moveV": 7}), visible: true },
-    ];
+    clip.appearance.effects =
+        vec![Effect { id: id.into(), params, visible: true }, Effect { id: "distort.transform".into(), params: json!({"moveV": 7}), visible: true }];
     let transparent = Arc::clone(group);
     let clip = Arc::make_mut(&mut Arc::make_mut(group).children_mut().unwrap()[0]);
     clip.appearance.effects[0].params["background"] = json!("white");

@@ -2,7 +2,9 @@ use super::brush_reach::{
     PLACEMENTS, brush_art_bounds, brush_art_bounds_before_raster, brush_art_bounds_each, images_around, made_brush_art_bounds, path_brush_bounds,
     stroke_outline,
 };
-use super::predicates::{as_layers_draw, has_fx, has_object_fx, has_own_effects, is_container, with_letters_room, without_own_effects};
+use super::predicates::{
+    as_layers_draw, draws_type_rows, has_fx, has_object_fx, has_own_effects, is_container, with_letters_room, without_own_effects,
+};
 use super::raster::doc_raster_ppi;
 use super::renderer::MAX_PASS_SPLITS;
 use super::{
@@ -1525,7 +1527,8 @@ fn outline_on_pixels(symbols: &SymbolBoxes, n: &Node, grid: (Affine, crate::Anti
     let snapped = grid.and_then(|grid| {
         let mut r = Renderer::new();
         let art = Arc::new(n.clone());
-        let art = if has_object_fx(n) { r.fx_art(symbols, &art, false) } else { art };
+        // The art of type with raster effects on its fills and strokes is outlines already.
+        let art = if has_object_fx(n) && !draws_type_rows(n) { r.fx_art(symbols, &art, false) } else { art };
         r.type_on_pixels(symbols, &art, grid)
     });
     match snapped {

@@ -79,6 +79,12 @@ fn shown_image_bounds(symbols: &SymbolBoxes, n: &Node, items: ViewItems, shown: 
     Some(effects::with_letters_room(symbols, n, b, &|n| items.hold(n)))
 }
 
+/// The object whose live type can be drawn on whole pixels when `a` is drawn as `art`: `a` for type
+/// with raster effects on its fills and strokes, whose art is outlines ([`draws_type_rows`]).
+fn letters_art<'a>(a: &'a Arc<Node>, art: &'a Arc<Node>) -> &'a Arc<Node> {
+    if draws_type_rows(a) { a } else { art }
+}
+
 /// The outline of the images in a group of placed images ([`Renderer::placed_reach`]).
 pub(super) type PlacedOutline = Option<Arc<(BezPath, FillRule)>>;
 
@@ -1464,7 +1470,7 @@ impl Renderer {
                     reach,
                     object: reach,
                     outline: region.as_deref().map(|r| (&r.0, r.1)),
-                    letters: (!group).then_some(Letters { art, grid: None, seen: &seen }),
+                    letters: (!group).then_some(Letters { art: letters_art(a, art), grid: None, seen: &seen }),
                     loose: false,
                     bounds,
                     kept: image.as_deref().filter(|_| rasterizes),
