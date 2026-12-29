@@ -2535,13 +2535,25 @@ pub(super) fn flatten_svg_link_effects(doc: &Document, filters: bool) -> Flatten
     (flat, report.svg_previews, lost, report.blends_lost)
 }
 
-/// Whether the layers, symbols and pattern tiles of `doc`, or the art, symbols and pattern tiles of its
-/// placed files, hold raster effects that `which` turns into images ([`needs`]).
-fn document_needs(doc: &Document, which: Which) -> bool {
-    let any = |nodes: &[Arc<Node>]| nodes.iter().any(|n| needs(n, which));
-    let definitions = |d: &Document| d.symbols.iter().any(|s| needs_shown(&s.art, which)) || d.patterns.iter().any(|p| any(&p.art));
-    let files = |d: &Document| !d.placed_files_where(|n| needs(n, which)).is_empty();
-    any(&doc.layers) || definitions(doc) || matches!(&doc.with_placed_art(), Cow::Owned(mounted) if definitions(mounted) || files(mounted))
+/// Whether the symbols or pattern tiles of `doc` hold raster effects that `which` turns into images
+/// ([`needs`]).
+fn definitions_need(doc: &Document, which: Which) -> bool {
+    doc.symbols.iter().any(|s| needs_shown(&s.art, which)) || doc.patterns.iter().any(|p| p.art.iter().any(|n| needs(n, which)))
+}
+
+/// `doc` with the brushes of its placed files as a writer resolves them
+/// ([`vectorcraft_brush::with_placed_brushes`]), when its layers, symbols or pattern tiles, or the art,
+/// symbols or pattern tiles of its placed files, hold raster effects that `which` turns into images
+/// ([`needs`]). `None` otherwise: without a placed file, no brushes are resolved then.
+fn scoped_for_images(doc: &Document, which: Which) -> Option<Cow<'_, Document>> {
+    let own = doc.layers.iter().any(|n| needs(n, which)) || definitions_need(doc, which);
+    if !own && !doc.mounts_placed(vectorcraft_brush::brush_dependencies) {
+        return None;
+    }
+    let scoped = vectorcraft_brush::with_placed_brushes(doc);
+    let in_files = |mounted: &Document| definitions_need(mounted, which) || !mounted.placed_files_where(|n| needs(n, which)).is_empty();
+    let needed = own || matches!(&scoped.with_placed_art(), Cow::Owned(mounted) if in_files(mounted));
+    needed.then_some(scoped)
 }
 
 fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
@@ -2550,10 +2562,7 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     }
     let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let which = report.which;
-    let scoped = vectorcraft_brush::with_placed_brushes(doc);
-    if !document_needs(&scoped, which) {
-        return None;
-    }
+    let scoped = scoped_for_images(doc, which)?;
     let shown = symbol_roots_shown(&scoped);
     let doc = &*shown;
     // Rasterize images that Transform effects after them move, before those effects are baked.
@@ -3119,6 +3128,53 @@ mod tests {
         let files = mounted.placed_files_where(|n| super::needs(n, super::Which::All));
         assert_eq!(files, [inner.as_str()]);
         assert!(drawn.contains(&inner), "{drawn:?}");
+    }
+
+    /// Brushes are resolved for a document that has raster effects or draws with a file that has them.
+    #[test]
+    fn brushes_are_resolved_only_for_raster_effects_or_placed_files() {
+        use std::borrow::Cow;
+
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_brush::{Brush, BrushKind, Scatter};
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, Document, Effect, Node, NodeId};
+
+        let shadow = || Effect { id: "stylize.dropShadow".into(), params: json!({}), visible: true };
+        let square = || Node::path(NodeId(2), shapes::rectangle(Rect::new(20.0, 30.0, 60.0, 50.0)), Appearance::default_art());
+        // A stroke drawn with a brush of this art.
+        let draw = |d: &mut Document, art: Node| {
+            let brush = Brush { name: "Resolved Dots".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) };
+            let mut appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+            appearance.stroke_mut().unwrap().brush = Some(brush.name.clone());
+            vectorcraft_brush::store(d, &[brush]);
+            let stroke = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), appearance);
+            let id = stroke.id;
+            d.insert(Some(d.layers[0].id), 0, stroke).unwrap();
+            id
+        };
+        // Whether a file is mounted, and whether the brushes are resolved for images.
+        let resolved = |d: &Document| {
+            let scoped = super::scoped_for_images(d, super::Which::All);
+            (d.mounts_placed(vectorcraft_brush::brush_dependencies), scoped.map(|scoped| matches!(scoped, Cow::Owned(_))))
+        };
+
+        let mut d = Document::new(100.0, 100.0);
+        let stroke = draw(&mut d, square());
+        assert_eq!(resolved(&d), (false, None));
+        d.node_mut(stroke).unwrap().appearance.effects.push(shadow());
+        assert_eq!(resolved(&d), (false, Some(true)));
+
+        let mut shadowed = square();
+        shadowed.appearance.effects.push(shadow());
+        let files = [("engine-file-brush-plain", 61, square(), None), ("engine-file-brush-shadow", 62, shadowed, Some(true))];
+        for (key, bytes, art, scoped) in files {
+            // Only the brush places the file.
+            let (mut d, placed) = placing(key, bytes, Document::new(100.0, 100.0), vec![art]);
+            d.remove(placed.id).unwrap();
+            draw(&mut d, placed);
+            assert_eq!(resolved(&d), (true, scoped), "{key}");
+        }
     }
 
     #[test]
