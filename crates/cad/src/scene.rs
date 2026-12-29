@@ -440,7 +440,7 @@ fn overlaps_itself(bp: &BezPath) -> bool {
     let areas = (non_zero_area(&closed), once_against(&frame), once_against(&frame.reverse_subpaths()));
     let (Ok(all), Ok(one_way), Ok(other_way)) = areas else { return true };
     // Allow a small absolute error and roundoff proportional to the frame's area.
-    let slack = 1e-6 + 1e-12 * around.area();
+    let slack = 1e-6 + 1e-14 * around.area();
     all - one_way - other_way > slack
 }
 
@@ -452,6 +452,10 @@ fn non_zero_area(bp: &BezPath) -> Result<f64, craft_pathops::PathOpsError> {
 /// Keeps subpaths with no area or an area too thin to survive cleanup, using the midpoint of
 /// the first nonzero segment to check whether each lies outside the united outline.
 fn thin_subpaths(bp: &BezPath, outline: &BezPath) -> BezPath {
+    let contours: Vec<_> = outline.elements().chunk_by(|_, next| !matches!(next, PathEl::MoveTo(_))).map(|c| (c, c.bounding_box())).collect();
+    let winding = |p: Point| {
+        contours.iter().filter(|(_, b)| b.x0 <= p.x && p.x <= b.x1 && b.y0 <= p.y && p.y <= b.y1).map(|(contour, _)| contour.winding(p)).sum::<i32>()
+    };
     let mut out = BezPath::new();
     for sub in subpaths(bp) {
         let mut path = sub.open_path();
@@ -461,7 +465,7 @@ fn thin_subpaths(bp: &BezPath, outline: &BezPath) -> BezPath {
         let closed = closed_fill(&path);
         let wide = 2.0 * closed.area().abs() >= craft_pathops::DEFAULT_PRECISION * closed.perimeter(1e-3);
         let thin = || craft_pathops::try_normalize(&PathData::from_bezpath(&closed), FillRule::NonZero).is_ok_and(|area| area.is_empty());
-        if !wide && thin() && path.segments().find(|seg| seg.arclen(1e-3) > 0.0).is_some_and(|seg| outline.winding(seg.eval(0.5)) == 0) {
+        if !wide && thin() && path.segments().find(|seg| seg.arclen(1e-3) > 0.0).is_some_and(|seg| winding(seg.eval(0.5)) == 0) {
             out.extend(path);
         }
     }
