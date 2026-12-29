@@ -9717,11 +9717,17 @@ changes nothing. With `mode` `replace`, `add`, `remove` or `intersect` it change
 and returns the selected `ids` with their `count`, `matched` (the number found) and `notSelected: {locked, hidden}`.
 Locked and hidden objects are searched only with `lockedLayers` and `hiddenLayers`, and `replace` and `add` leave them
 unselected. A match inside another match is selected with it. Select > Reselect repeats `mode: "replace"`.
+`remove` and `intersect` also reach the matches inside a selected group: `remove` selects the other objects of the group
+in its place, as `select.remove` does, and `intersect` selects the matching ones. A group without a match stays selected
+with `remove` and not with `intersect`. A locked or hidden match does not take its group apart with `remove`, and
+`intersect` leaves it unselected and counts it in `notSelected`.
 
 `art.replace` takes the same filters without `mode` and changes the objects they find, in one undo step. It returns
 `{count, changed, notChanged: {locked, hidden}}`. `remove` with `objects` or `invisible` takes no replacement beside it.
 When an object to be removed has to stay, the reply adds `notRemoved`; with `invisible`, that leaves out the matches that
-are visible. `simplifyTolerance` is 0.0001 to 10000 pt. When rotation or scaling skips a match that holds hidden or locked art, it adds `notTransformed` even if another
+are visible. A key of a blend, or a part of one, counts as visible while the steps of the blend can show. Each match turns
+and scales about the center of its box, in which a symbol instance has the size of its art.
+`simplifyTolerance` is 0.0001 to 10000 pt. When rotation or scaling skips a match that holds hidden or locked art, it adds `notTransformed` even if another
 replacement changes the same match. Both lists contain `{id, reason}` entries. When nothing changes it records no undo
 step. `replaceColor` recolors the paints that match the color filters, or both paints without a color filter.
 `anyColor` compares the fill and the stroke, and only the ones that match are recolored: with a red fill and a blue
