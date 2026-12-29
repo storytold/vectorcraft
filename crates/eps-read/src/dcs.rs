@@ -122,6 +122,50 @@ pub fn read(bytes: &[u8]) -> Option<Dcs> {
 /// Most header lines looked at for the DCS comments.
 const MAX_HEADER_LINES: usize = 10_000;
 
+/// Most bytes kept from each header line.
+const MAX_HEADER_LINE: usize = 64 << 10;
+
+/// Most spaces and tabs in a row kept in a header line. More of them than the longest plate name has
+/// bytes only pad a comment's value.
+const MAX_BLANKS: usize = 1 << 10;
+
+/// Reads nonempty header lines in order, splitting at LF or CR and discarding the blanks in a row
+/// past `MAX_BLANKS`, then bytes past `MAX_HEADER_LINE`, on each line. Stops after
+/// `%%EndComments`, at the first byte of a non-comment line, after `MAX_HEADER_LINES` nonempty lines, or at EOF.
+pub(crate) fn header(mut text: impl std::io::BufRead) -> std::io::Result<Vec<u8>> {
+    let mut header = Vec::new();
+    let (mut start, mut blanks) = (0, 0);
+    let mut lines = 0;
+    while lines < MAX_HEADER_LINES {
+        let buf = text.fill_buf()?;
+        let Some(&first) = buf.first() else { break };
+        let len = header.len() - start;
+        if len == 0 && !matches!(first, b'%' | b'\n' | b'\r') {
+            break;
+        }
+        let end = memchr::memchr2(b'\n', b'\r', buf);
+        let kept = buf.iter().take(end.unwrap_or(buf.len())).filter(|b| {
+            blanks = if matches!(b, b' ' | b'\t') { blanks + 1 } else { 0 };
+            blanks <= MAX_BLANKS
+        });
+        header.extend(kept.take(MAX_HEADER_LINE - len));
+        if end.is_some() {
+            blanks = 0;
+        }
+        let consumed = end.map_or(buf.len(), |i| i + 1);
+        text.consume(consumed);
+        if end.is_some() && header.len() > start {
+            header.push(b'\n');
+            if header.get(start..).is_some_and(|line| line.starts_with(b"%%EndComments")) {
+                break;
+            }
+            start = header.len();
+            lines += 1;
+        }
+    }
+    Ok(header)
+}
+
 /// Header line `raw` as text: UTF-8 when it is, else Latin-1 (each byte one character), as the
 /// octal escapes of names are read.
 fn header_line(raw: &[u8]) -> std::borrow::Cow<'_, str> {

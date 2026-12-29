@@ -21,7 +21,7 @@
 use craft_geom::{FillRule, PathData};
 use serde_json::{Map, Value};
 use vectorcraft_color::gradient::MAX_REPEATS;
-use vectorcraft_color::{BlendMode, Color, GradientSpread, Paint};
+use vectorcraft_color::{BlendMode, Color, GradientSpread, GradientStop, Paint};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, LineCap, LineJoin};
 
 use crate::gradients::GivenGradients;
@@ -429,13 +429,16 @@ fn number_value(v: &Value, key: &str, at: &str) -> Result<()> {
     Ok(())
 }
 
-/// Refuses an unknown key of a gradient's `contour`, a `distance` that is not a number and a
-/// `direction` that is not a direction's name.
+/// Refuses an unknown key of a gradient's `contour`, a `distance` that is not a number, and a
+/// `direction` or `corners` that is not one of its names.
 fn contour_values(contour: &Value, at: &str) -> Result<()> {
-    only_keys(contour, at, &["distance", "direction"])?;
+    only_keys(contour, at, &["distance", "direction", "corners"])?;
     number_value(contour, "distance", at)?;
     if contour.get("direction").is_some_and(|d| !matches!(d.as_str(), Some("inward" | "outward"))) {
         return Err(out_err(&format!("{at}.direction"), "`direction` must be \"inward\" or \"outward\""));
+    }
+    if contour.get("corners").is_some_and(|c| !matches!(c.as_str(), Some("round" | "sharp"))) {
+        return Err(out_err(&format!("{at}.corners"), "`corners` must be \"round\" or \"sharp\""));
     }
     Ok(())
 }
@@ -618,20 +621,24 @@ pub fn check_references(pieces: &[Piece], doc: Option<&Document>) -> Result<()> 
 /// The current color of a paint or stop linked to global swatch `name` at `tint`, when it differs
 /// from `color`.
 fn newer_color(color: Color, name: Option<&str>, tint: f32, doc: &Document) -> Option<Color> {
-    doc.global_color(name?).map(|c| c.tinted(tint)).filter(|c| *c != color)
+    doc.ink_color(name?).map(|ink| ink.tinted(tint)).filter(|c| *c != color)
 }
 
-/// Does `p` hold a color older than the global swatch it is linked to?
+/// Does `p` hold a color older than the global swatch it is linked to, or a gradient stop without the
+/// source of its swatch's tints ([`Document::stop_source`])?
 fn behind_swatches(p: &Paint, doc: &Document) -> bool {
     match p {
         Paint::Solid { color, swatch, tint } => newer_color(*color, swatch.as_deref(), *tint, doc).is_some(),
-        Paint::Gradient(g) => g.gradient.stops.iter().any(|s| newer_color(s.color, s.swatch.as_deref(), s.tint, doc).is_some()),
+        Paint::Gradient(g) => {
+            let behind = |s: &GradientStop| newer_color(s.color, s.swatch.as_deref(), s.tint, doc).is_some() || s.tints != doc.stop_source(s);
+            g.gradient.stops.iter().any(behind)
+        }
         Paint::None | Paint::Pattern { .. } => false,
     }
 }
 
 /// Gives a solid paint or gradient stop of `p` linked to a global swatch that swatch's current
-/// color at its own tint.
+/// color at its own tint, and a stop the source of the swatch's tints.
 fn take_swatch_colors(p: &mut Paint, doc: &Document) {
     match p {
         Paint::Solid { color, swatch, tint } => {
@@ -645,6 +652,7 @@ fn take_swatch_colors(p: &mut Paint, doc: &Document) {
                     s.color = c;
                 }
             }
+            doc.source_stops(&mut g.gradient);
         }
         Paint::None | Paint::Pattern { .. } => {}
     }

@@ -807,6 +807,40 @@ fn the_warning_says_when_a_script_is_too_large_to_check() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn a_scripts_file_dialog_wraps_long_paths_in_a_narrow_window() {
+    use super::panel_harness::Panel;
+
+    let mut app = app();
+    app.session.prefs.show_external_script_warning = false;
+    let mut panel = Panel::new(app, |app, ui| app.ui(ui));
+    let size = egui::vec2(420.0, 800.0);
+    panel.exact_window(size);
+    let path = format!("/picked/{}.txt", "W".repeat(96));
+    {
+        let mut app = panel.app();
+        menus::run_ui_command(&mut app, "ui.runScript", &json!({"source": "File.openDialog('Pick', '', true);"})).unwrap().unwrap();
+        script_runs::poll(&mut app);
+    }
+
+    for paths in [vec![path.clone()], vec![path.clone(), "/picked/other.txt".into()]] {
+        script_run::with_host(&*panel.app(), |host, _| host.get_mut::<ScriptFiles>().unwrap().add(paths, false, false)).unwrap();
+        for _ in 0..8 {
+            panel.advance(0.1);
+            panel.frame();
+        }
+        let (wrapped, _) = panel.texts().into_iter().find(|(text, _)| text.replace('\n', "") == path).expect("the whole path is painted");
+        assert!(wrapped.contains('\n'), "the path wraps: {wrapped}");
+        let runs = panel.painted_runs(&wrapped);
+        let [(rect, clip, elided)] = runs.as_slice() else { panic!("expected one text run for the path: {runs:?}") };
+        assert!(!elided && rect.right() <= clip.right().min(size.x) + 1.0, "the path fits horizontally: {rect:?} in {clip:?}");
+    }
+
+    let mut app = panel.app();
+    cancel(&mut app, PICKER_KIND);
+    finish(&mut app);
+}
+
 /// With two files picked, the file dialog lists them in a scrolled group named Picked files.
 #[test]
 fn a_scripts_file_dialog_lists_several_picked_files_in_a_named_group() {

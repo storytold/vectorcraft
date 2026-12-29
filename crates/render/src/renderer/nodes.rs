@@ -100,7 +100,7 @@ type SharedRuns = Vec<(std::ops::Range<usize>, std::ops::Range<usize>)>;
 /// whether placed documents are crossed ([`vectorcraft_doc::placed_document::Crossed`]), since the
 /// art its effects make from a placed document in it is the crossed box then. Placed documents are
 /// crossed only in a mode. A node's address is aligned to 8 bytes, so no other node has that key.
-fn geom_key(a: &Node) -> usize {
+pub(crate) fn geom_key(a: &Node) -> usize {
     let at = std::ptr::from_ref(a) as usize;
     match a.kind {
         NodeKind::Path { .. } | NodeKind::Compound { .. } => at,
@@ -216,7 +216,7 @@ impl Renderer {
     /// Cached cull bounds of a node (containers union their cached children), symbol instances
     /// measured by their art box from `symbols`.
     pub(crate) fn bounds_of(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>) -> Option<Rect> {
-        self.bounds_with_patch(symbols, a, None)
+        self.bounds_with_patch(symbols, a, None, self.knockout)
     }
 
     /// `a` as it is drawn and measured in Outline view (`outline`): without its own effects, which
@@ -268,10 +268,10 @@ impl Renderer {
     }
 
     pub(crate) fn frame_bounds_of(&mut self, f: &Frame, a: &Arc<Node>) -> Option<Rect> {
-        self.bounds_with_patch(f.symbols, a, f.patch.map(|_| f))
+        self.bounds_with_patch(f.symbols, a, f.patch.map(|_| f), self.knockout)
     }
 
-    fn bounds_with_patch(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, patch: Option<&Frame<'_>>) -> Option<Rect> {
+    fn bounds_with_patch(&mut self, symbols: &SymbolBoxes, a: &Arc<Node>, patch: Option<&Frame<'_>>, enclosing_knockout: bool) -> Option<Rect> {
         if patch.is_some_and(Frame::patch_rejected) {
             return None;
         }
@@ -279,7 +279,7 @@ impl Renderer {
         // In Outline view an object is measured without its effects, as it is drawn there.
         let outline = LayerMode::now().is_some_and(|m| m.outline);
         if let Some(plain) = self.plain_in(outline, a) {
-            return self.bounds_with_patch(symbols, &plain, patch);
+            return self.bounds_with_patch(symbols, &plain, patch, enclosing_knockout);
         }
         // Undo may restore a layer that still has cached parent geometry. Rebuild its
         // child boxes once if this is the sole large layer and it has not been checked yet.
@@ -307,6 +307,8 @@ impl Renderer {
         }
         let b = match &a.kind {
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } if !fx::has_object_fx(a) => {
+                let knockout = a.knocks_out(enclosing_knockout);
+                let uses_shapes = effects::has_pathfinder(a) || a.is_compound_shape() || a.extras().shaper.is_some();
                 let mut boxes = collect_flat.then(|| Vec::with_capacity(children.len()));
                 let mut acc: Option<Rect> = None;
                 // An Image Trace object's hidden source image shows in some of its views.
@@ -323,7 +325,12 @@ impl Renderer {
                             Some(known) => known.bounds,
                             None => {
                                 let _mode = enter_layer(c);
-                                let bounds = self.bounds_with_patch(symbols, c, patch);
+                                let mut measure = || self.bounds_with_patch(symbols, c, patch, knockout);
+                                let bounds = if effects::requires_whole_effects() && !outline && !knockout && !uses_shapes && c.opacity <= 0.0 {
+                                    effects::measuring_effects(measure)
+                                } else {
+                                    measure()
+                                };
                                 if let Some(entry) = wide.as_mut().and_then(|(w, _)| w.get_mut(i))
                                     && !matches!(c.kind, NodeKind::Layer { .. })
                                     && !c.is_ruler_guide()
@@ -397,7 +404,7 @@ impl Renderer {
                 let mut acc: Option<Rect> = None;
                 for c in children.iter().filter(|c| c.visible) {
                     let _mode = enter_layer(c);
-                    acc = craft_geom::union_opt(acc, self.bounds_with_patch(symbols, c, patch));
+                    acc = craft_geom::union_opt(acc, self.bounds_with_patch(symbols, c, patch, enclosing_knockout));
                     if patch.is_some_and(Frame::patch_rejected) {
                         return None;
                     }
@@ -459,7 +466,11 @@ impl Renderer {
         for c in items.iter().filter(|c| c.visible) {
             let _mode = enter_layer(c);
             // Members use cached bounds; generated pieces stay outside the geometry cache.
-            let b = if members.contains(&Arc::as_ptr(c)) { self.bounds_with_patch(symbols, c, patch) } else { brush_fx::cull_bounds(symbols, c) };
+            let b = if members.contains(&Arc::as_ptr(c)) {
+                self.bounds_with_patch(symbols, c, patch, self.knockout)
+            } else {
+                brush_fx::cull_bounds(symbols, c)
+            };
             acc = craft_geom::union_opt(acc, b);
             if patch.is_some_and(Frame::patch_rejected) {
                 return None;
@@ -505,10 +516,11 @@ impl Renderer {
         brush_fx::path_cull_bounds(symbols, a, || {
             let b = k.geometric()?;
             let bp = k.path.clone();
-            Some(a.appearance.stroked_bounds_by(b, |s| {
+            let shaped = |s: &vectorcraft_doc::StrokeLayer| {
                 let tips = k.tips(s);
                 s.bounds_with_tips(&bp, b, tips)
-            }))
+            };
+            Some(a.appearance.stroked_bounds_by(b, || BezPath::clone(&bp), shaped))
         })
     }
 
@@ -644,7 +656,7 @@ impl Renderer {
         self.moved_strokes.clear();
         self.char_strokes.clear();
         self.effect_strokes.clear();
-        self.type_edges.clear();
+        self.clear_drawn_pixels();
         self.stroke_slices.clear();
         self.moved_slices.clear();
         self.geom.clear();
@@ -657,12 +669,17 @@ impl Renderer {
         self.snapped_clips.clear();
         self.letters_grids.clear();
         self.clip_paints.clear();
-        self.shadows.clear();
-        self.pixel_fx.clear();
         self.placed_arts.clear();
         self.live.clear();
         self.shown_bounds.clear();
         self.let_go_of_measured();
+    }
+
+    /// Clear cached shadows, raster effects and type edge rasters. The source geometry stays.
+    pub(crate) fn clear_drawn_pixels(&mut self) {
+        self.shadows.clear();
+        self.pixel_fx.clear();
+        self.type_edges.clear();
     }
 
     /// When a plug-in has been installed or removed since the last check
@@ -697,7 +714,7 @@ impl Renderer {
             self.pass_bounds.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
             self.let_go_of_pass_brush_art();
             self.pass_result_art.retain(|_, e| !holds_plugin_effect(&e.0) && !holds_instance(&e.0) && !crate::holds_placed_document(&e.0));
-            self.fx_geom.retain(|_, e| !effects::has_plugin_effect(&e.node));
+            self.fx_geom.retain(|e| !effects::has_plugin_effect(&e.node));
             // Symbol art can hold a plug-in effect.
             self.fx_stages.retain(|_, e| !effects::has_plugin_effect(&e.0) && !holds_instance(&e.0));
             self.fx_reach.retain(|_, e| !holds_plugin_effect(&e.group));
@@ -716,7 +733,7 @@ impl Renderer {
 
     /// The region that the clipping path `a` of a clip group clips to in frame `f`: its type clips
     /// where the frame draws it.
-    fn frame_clip_of(&mut self, f: &Frame, a: &Arc<Node>) -> Option<Arc<(BezPath, FillRule)>> {
+    pub(super) fn frame_clip_of(&mut self, f: &Frame, a: &Arc<Node>) -> Option<Arc<(BezPath, FillRule)>> {
         self.clip_on_grid(f.doc, a, (f.opts.anti_alias == AntiAlias::Type).then_some((f.view, AntiAlias::Type)))
     }
 
@@ -816,6 +833,16 @@ impl Renderer {
                 self.letters_grids.insert(key, (Arc::downgrade(a), grid), bytes, self.stamp);
             }
             _ => self.letters_grids.remove(&key),
+        }
+    }
+
+    /// Marks those that [`Self::keep_letters_grid`] kept for the members of `n`, at any depth, as used in
+    /// this frame, while the unused ones are dropped. A frame that draws `n` from its kept raster, made
+    /// through `view`, doesn't draw the members, and nothing works out their grids again once they are
+    /// gone.
+    pub(crate) fn keep_member_grids(&mut self, n: &Node, view: Affine) {
+        if self.letters_grids.crowded() {
+            self.find_member_grids(n, view, &mut MemberGrids::default());
         }
     }
 
@@ -958,12 +985,13 @@ impl Renderer {
         {
             return self.draw_arc(ctx, f, &plain);
         }
-        if !f.opts.outline && !self.knockout && self.object_composite(f, a).0 <= 0.0 && effects::requires_complete_outlines() {
+        if self.adds_nothing_strictly(f, a) {
             return;
         }
-        if f.patch_rejected() || self.skipped(f, a) {
+        if f.patch_rejected() || self.layer_is_full() || self.skipped(f, a) || self.past_made_art(f, a) {
             return;
         }
+        self.render_queued(ctx);
         // An image masked by one white shape painted straight into the shape, as an image in a
         // clip group is (envelopes with Preserve Shape Using Transparency cut distorted images into
         // many such pieces).
@@ -985,6 +1013,29 @@ impl Renderer {
             return;
         }
         self.draw_arc_body(ctx, f, a);
+    }
+
+    /// Whether `a` is at 0% opacity, where it adds nothing, in a render that requires complete outlines
+    /// or whole effects: what `a` can't draw in full does not count then. In a knockout group it still
+    /// removes the art below it.
+    fn adds_nothing_strictly(&self, f: &Frame, a: &Node) -> bool {
+        let strict = effects::requires_complete_outlines() || effects::requires_whole_effects();
+        strict && !f.opts.outline && !self.knockout && self.object_composite(f, a).0 <= 0.0
+    }
+
+    /// Whether clip group or clipping layer `n`, whose members do not knock each other out, draws
+    /// nothing in a render that requires complete outlines or whole effects: neither the `parts` that
+    /// its clipping path paints nor what the path clips. An effect that can't be applied on the path
+    /// does not count then.
+    fn clip_draws_nothing_strictly(&self, f: &Frame, n: &Node, parts: [&Option<Arc<Node>>; 3]) -> bool {
+        let strict = effects::requires_complete_outlines() || effects::requires_whole_effects();
+        if !strict || self.is_shape(n) || fx::has_object_fx(n) {
+            return false;
+        }
+        let left_out = |c: &Node| crate::node_checks::left_out(f.opts, f.doc, c);
+        // The clipping path itself comes first.
+        let clipped = n.children_over_clipping_path().skip(1);
+        !parts.into_iter().flatten().chain(clipped).any(|c| crate::node_checks::may_draw(c, false, &left_out))
     }
 
     /// Draw `a` through its opacity mask when it has one. Forced roots draw regardless of their
@@ -1034,6 +1085,9 @@ impl Renderer {
         if let Some(plain) = self.plain_in(self.outline_for(f, a), a) {
             return self.draw_forced_arc(ctx, f, &plain);
         }
+        if self.adds_nothing_strictly(f, a) {
+            return;
+        }
         if !self.draw_masked_arc(ctx, f, a, true) {
             self.draw_node(ctx, f, a, true);
         }
@@ -1048,17 +1102,22 @@ impl Renderer {
         if !effects::render_allowance::take_image(u64::from(w) * u64::from(h)) {
             return None;
         }
+        let _shapes = vectorcraft_effects::TypeOnOnePath::separate();
         self.masks_drawn += 1;
         let mut mctx = f.offscreen_context(w, h);
         // Mask art is a picture of its own: it takes no part in a knockout group around the object,
-        // shares no masks with it, and its luminance is that of its screen colours.
+        // shares no masks with it, and its luminance is that of its screen colours. Isolation mode
+        // doesn't dim it: it is no object around the isolated one.
         let shared_masks = std::mem::take(&mut self.shared_masks);
+        let settled = std::mem::replace(&mut self.isolation_settled, true);
         let outer = (
             std::mem::take(&mut self.knockout),
             std::mem::take(&mut self.nested),
             self.backdrop.take(),
             std::mem::take(&mut self.clip_paths),
             self.picture.take(),
+            std::mem::take(&mut self.queued),
+            std::mem::take(&mut self.held),
         );
         let image_left_out = self.image_left_out.replace(false);
         let failures = crate::paint::decode_failures();
@@ -1071,6 +1130,10 @@ impl Renderer {
         // applies to colorized images, ordinary images and generated art inside the mask.
         let symbols = f.mask_source;
         let original = symbols.map(crate::SymbolBoxes::document);
+        // Linked art draws without Darken in masks, even when the preview flag stays on.
+        let (darkens_files, brush_plate) = f.symbols.darkened_overprints();
+        let mask_symbols = (symbols.is_none() && darkens_files)
+            .then(|| f.symbols.unmeasured().quick().with_brush_plate(brush_plate).with_brush_check(vectorcraft_brush::is_brush));
         let opts = RenderOptions {
             proof: if original.is_some() { None } else { f.opts.proof.clone().filter(|p| p.separations.is_none()) },
             overprint_preview: original.is_none() && f.opts.overprint_preview,
@@ -1084,7 +1147,7 @@ impl Renderer {
             ink: Ink::Display,
             plates: if preserving || separating || original.is_some() { None } else { f.plates },
             doc: original.unwrap_or(f.doc),
-            symbols: symbols.unwrap_or(f.symbols),
+            symbols: symbols.or(mask_symbols.as_ref()).unwrap_or(f.symbols),
             opts: &opts,
             unseparated: None,
             bitmap_source: None,
@@ -1105,8 +1168,9 @@ impl Renderer {
             || (!f.opts.mark_undecoded_images && crate::paint::decode_failures() > failures);
         self.image_left_out = image_left_out.map(|outer| outer || incomplete);
         let pm = self.finish(&mut mctx, self.raster);
-        (self.knockout, self.nested, self.backdrop, self.clip_paths, self.picture) = outer;
+        (self.knockout, self.nested, self.backdrop, self.clip_paths, self.picture, self.queued, self.held) = outer;
         self.shared_masks = shared_masks;
+        self.isolation_settled = settled;
         if incomplete {
             if matches!(self.rasterize_band, Some(crate::RasterizeBand::Drawing)) {
                 self.rasterize_band = Some(crate::RasterizeBand::Rejected);
@@ -1116,15 +1180,25 @@ impl Renderer {
         Some(pm.data().iter().map(|p| mask_value(p.r, p.g, p.b, p.a, m.clip, m.invert)).collect())
     }
 
-    /// Everything [`Self::draw_arc`] does after culling.
+    /// What [`Self::draw_arc`] does after culling and the object's opacity mask. The isolated object itself draws the art
+    /// made for it (brush art, or a repeat isolated to edit its source, #5054) as usual, as an
+    /// isolated group draws its members in [`Self::draw_layer_node`].
     fn draw_arc_body(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
+        let outer = self.isolation_settled;
+        self.isolation_settled = outer || f.opts.isolated == Some(a.id);
+        self.draw_arc_now(ctx, f, a);
+        self.isolation_settled = outer;
+    }
+
+    /// [`Self::draw_arc_body`] with isolation mode's dimming settled for the isolated object.
+    fn draw_arc_now(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
         effects::stroke::note_baked_lobe_fallback(a);
         // A layer with effects of its own draws them in the mode its Layer Options give it, as
         // `draw_node` draws any other layer.
         if let Some(mode) = self.layer_mode(f).inside(a) {
             let opts = RenderOptions { outline: mode.outline, ..f.opts.clone() };
             let _mode = mode.enter();
-            return self.draw_arc_body(ctx, &Frame { opts: &opts, ..*f }, a);
+            return self.draw_arc_now(ctx, &Frame { opts: &opts, ..*f }, a);
         }
         // Fast path for plain paths: cached geometry, opacity folded into the paint.
         // A blend mode on a single plain fill applies per draw (exact for one paint operation);
@@ -1154,6 +1228,13 @@ impl Renderer {
             return;
         }
         if fx::has_object_fx(a) {
+            if let NodeKind::Layer { template: true, dim_images: Some(p), dim_all_art: true, .. } = &a.kind
+                && f.opts.dim_templates
+                && !f.opts.skip_templates
+            {
+                let p = *p;
+                return self.with_template_dim(ctx, f, a, p, &mut |r, c, fr| r.draw_object_fx(c, fr, a, true));
+            }
             return self.draw_object_fx(ctx, f, a, true);
         }
         if let NodeKind::Text(t) = &a.kind
@@ -1173,14 +1254,7 @@ impl Renderer {
             return;
         }
         if vectorcraft_doc::live::is_drawn_live(a) || effects::has_pathfinder(a) {
-            // The isolated object itself (a repeat isolated to edit its source, #5054) draws its
-            // art as usual, as an isolated group does in `draw_layer_node`.
-            let settle = f.opts.isolated == Some(a.id) && f.doc.mask_edit.is_none();
-            let outer = self.isolation_settled;
-            self.isolation_settled = outer || settle;
-            self.draw_live(ctx, f, a);
-            self.isolation_settled = outer;
-            return;
+            return self.draw_live(ctx, f, a);
         }
         // Its live-effect geometry depends on the node alone, and for plug-in effects on the
         // plug-ins installed (`check_plugins`), so it can be kept across frames.
@@ -1207,10 +1281,11 @@ impl Renderer {
         } else if !n.is_container() {
             return;
         }
-        // Layer Options on screen: a layer whose Preview is off draws in outline, and Dim Images
-        // fades its images, a template's too (exports and thumbnails, which leave templates out,
-        // ignore both).
-        if let NodeKind::Layer { dim_images, .. } = &n.kind
+        // Layer Options on screen: a layer whose Preview is off draws in outline; Dim Images
+        // fades the images of a layer, and with Dim All Art enabled on a template layer it fades
+        // all of that layer's art (#11321). Exports and thumbnails, which leave templates out,
+        // ignore both.
+        if let NodeKind::Layer { dim_images, dim_all_art, .. } = &n.kind
             && f.opts.dim_templates
             && !f.opts.skip_templates
         {
@@ -1222,6 +1297,9 @@ impl Renderer {
                 return self.draw_node(ctx, &Frame { opts: &opts, ..*f }, n, force);
             }
             if let Some(p) = *dim_images {
+                if n.is_template() && *dim_all_art {
+                    return self.with_template_dim(ctx, f, n, p, &mut |r, c, fr| r.draw_layer_node(c, fr, n));
+                }
                 let outer = self.dim_images;
                 let dim = f32::from(p).clamp(0.0, 100.0) / 100.0;
                 self.dim_images = Some(outer.map_or(dim, |o| o.min(dim)));
@@ -1249,6 +1327,36 @@ impl Renderer {
             return;
         }
         self.draw_layer_node(ctx, f, n);
+    }
+
+    /// Runs `draw` inside a template layer's Dim All Art group, fading vectors, type, layer
+    /// effects, and images together to the smallest enclosing percentage.
+    fn with_template_dim(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, p: u8, draw: &mut group::Content) {
+        let dim = f32::from(p).clamp(0.0, 100.0) / 100.0;
+        let outer = self.template_dim;
+        let base = outer.unwrap_or(1.0);
+        let eff = base.min(dim);
+        self.template_dim = Some(eff);
+        if base > 0.0 && eff >= base {
+            draw(self, ctx, f);
+        } else {
+            let blends = self.blends_through(f.symbols, n) || self.object_composite(f, n).1 != vectorcraft_color::BlendMode::Normal;
+            let comp = Composite { opacity: if base > 0.0 { eff / base } else { 0.0 }, blends, ..Default::default() };
+            self.group(ctx, f, comp, draw);
+        }
+        self.template_dim = outer;
+    }
+
+    /// The white fade still to apply to images inside the current Layer Options, after any
+    /// enclosing template group's opacity has already dimmed the whole layer.
+    pub(crate) fn image_fade(&self) -> Option<f32> {
+        let img = self.dim_images?;
+        let fade = match self.template_dim {
+            Some(tpl) if img < tpl && tpl > 0.0 => img / tpl,
+            Some(_) => 1.0,
+            None => img,
+        };
+        (fade < 1.0).then_some(fade)
     }
 
     /// [`Self::draw_node`] after culling and Layer Options.
@@ -1320,8 +1428,8 @@ impl Renderer {
     /// What `n` draws inside its transparency group (`knockout`: its children knock each other out).
     fn draw_content(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, knockout: bool) {
         match &n.kind {
-            NodeKind::Group { children, clip: false } if f.opts.trace_views && !f.opts.outline && Self::trace_view(f, n) != TraceView::Result => {
-                self.draw_trace_view(ctx, f, children, (Self::trace_view(f, n), n.trace_split()), knockout)
+            NodeKind::Group { children, clip: false } if f.opts.trace_view(n) != TraceView::Result => {
+                self.draw_trace_view(ctx, f, n, children, knockout)
             }
             NodeKind::Layer { children, clip: false, .. } | NodeKind::Group { children, clip: false } => {
                 if !knockout && let Some(boxes) = self.flat_layer_boxes(f, n) {
@@ -1379,6 +1487,9 @@ impl Renderer {
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                 let (background, fill, stroke) = n.clipping_path().map(|clip| self.clip_parts(f, clip)).unwrap_or_default();
+                if !knockout && self.clip_draws_nothing_strictly(f, n, [&background, &fill, &stroke]) {
+                    return;
+                }
                 // Outlined clipping type uses the source inks of the same painted part.
                 let source = [&fill, &stroke]
                     .into_iter()
@@ -1776,20 +1887,11 @@ impl Renderer {
         self.live_root = outer;
     }
 
-    /// The View `n` draws with on screen: Source Image when it is an Image Trace object listed in
-    /// [`RenderOptions::trace_source`], else its own.
-    fn trace_view(f: &Frame, n: &Node) -> TraceView {
-        match &f.opts.trace_source {
-            Some(ids) if n.extras().trace.is_some() && ids.contains(&n.id) => TraceView::Source,
-            _ => n.trace_view(),
-        }
-    }
-
-    /// An Image Trace object's `children` (the hidden source image, then the traced shapes) as
-    /// `view` shows them on screen, with `split`, the Split view's divider
-    /// ([`TraceView::split_of`]).
-    fn draw_trace_view(&mut self, ctx: &mut RenderContext, f: &Frame, children: &[Arc<Node>], (view, split): (TraceView, f64), knockout: bool) {
-        let Some((source, shapes)) = children.split_first() else { return };
+    /// Draws the hidden source image and traced shapes as the Image Trace object's view shows them.
+    fn draw_trace_view(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node, children: &[Arc<Node>], knockout: bool) {
+        let Some((_, shapes)) = children.split_first() else { return };
+        let view = f.opts.trace_view(n);
+        let source = f.opts.trace_view_source(n);
         if view == TraceView::Split {
             // Each side is drawn once under a plain clip (no layer and no second render), in the
             // image's own pixels so the divider turns with the image: the source image on the part
@@ -1797,13 +1899,10 @@ impl Renderer {
             // of the image's edges included. Without an image, with one of no size or that can't
             // be inverted, or with the divider at the image's left edge, the traced shapes draw as
             // they are.
+            let Some(source) = source else { return self.draw_children(ctx, f, shapes, knockout) };
             let NodeKind::Image(im) = &source.kind else { return self.draw_children(ctx, f, shapes, knockout) };
             let (w, h) = (f64::from(im.width), f64::from(im.height));
-            let at = w * split.clamp(0.0, 1.0);
-            let det = im.xf.determinant();
-            if w <= 0.0 || h <= 0.0 || at <= 0.0 || !det.is_finite() || det.abs() < 1e-12 {
-                return self.draw_children(ctx, f, shapes, knockout);
-            }
+            let at = w * n.trace_split();
             // The result's side covers the image and the traced shapes' cached bounds with their
             // widened strokes, two screen pixels more so anti-aliased edges are not cut, in the
             // image's pixels, less the source's side.
@@ -1836,7 +1935,7 @@ impl Renderer {
             self.group(ctx, f, comp, &mut |r, c, fr| r.draw_children(c, fr, shapes, knockout));
             return;
         }
-        if view.shows_source() && matches!(source.kind, NodeKind::Image(_)) {
+        if let Some(source) = source {
             self.draw_forced_arc(ctx, f, source);
         }
         if view.shows_result() {
@@ -2146,28 +2245,32 @@ impl Renderer {
         let mut run: (usize, Vec<Arc<Node>>) = (0, vec![]);
         elements(f, children, &mut |c| {
             let place = if c.extras().warp_piece { places.next() } else { None };
-            if c.extras().warp_piece && painted_straight(c) {
-                if effects::collapsed_warp_piece(c) {
-                    return;
+            let straight = c.extras().warp_piece && painted_straight(c);
+            if self.layer_is_full() || straight && effects::collapsed_warp_piece(c) {
+                return;
+            }
+            if straight
+                && let Some((&Some(image), sides)) = place
+                && let Some(drawn) = self.widened_piece(f, c, Some(*sides))
+            {
+                if image != run.0 {
+                    self.draw_warp_pieces(ctx, f, outline(run.0), std::mem::take(&mut run.1));
+                    run.0 = image;
                 }
-                if let Some((&Some(image), sides)) = place
-                    && let Some(drawn) = self.widened_piece(f, c, Some(*sides))
-                {
-                    if image != run.0 {
-                        self.draw_warp_pieces(ctx, f, outline(run.0), std::mem::take(&mut run.1));
-                        run.0 = image;
-                    }
+                if !self.layer_is_full() {
                     run.1.push(drawn);
-                    return;
                 }
+                return;
             }
             self.draw_warp_pieces(ctx, f, outline(run.0), std::mem::take(&mut run.1));
             // A piece over a backdrop, or given another look, reaches past its triangle too.
             let widened = self.widened_piece(f, c, None);
             let c = widened.as_ref().unwrap_or(c);
-            if self.skipped(f, c) {
+            if self.layer_is_full() || self.skipped(f, c) {
                 return;
             }
+            // The passes of an element open layers, so what the context holds is rendered before them.
+            self.render_queued(ctx);
             // Hard-edge coverage is binary, so an opaque fill replaces its knockout shape exactly.
             // This also serves supersampled exports. Analytical AA keeps the erase/add passes:
             // their intermediate rounding can differ from source-over at partially covered edges.
@@ -2184,8 +2287,9 @@ impl Renderer {
                 return self.knockout_once(ctx, f, c, backdrop.as_ref());
             }
             self.knockout_passes += u32::from(nests);
+            let made = self.made_art();
             self.knockout_pass(ctx, f, c, Compose::DestOut);
-            self.knockout_add(ctx, f, c, backdrop.as_ref());
+            self.drawing_again(made, |r| r.knockout_add(ctx, f, c, backdrop.as_ref()));
             self.knockout_passes -= u32::from(nests);
         });
         self.draw_warp_pieces(ctx, f, outline(run.0), run.1);
@@ -2197,12 +2301,27 @@ impl Renderer {
     /// every pixel the image touches, so no seams show. `outline`, the area that all the pieces of
     /// the image show, then clips the layer. It keeps them out of the other images of the group and
     /// gives the image's outer edge its coverage once however many pieces meet there. With it comes
-    /// the area that they knock out, which reaches past an image that covers less than its pieces.
+    /// the area that they knock out, which reaches past an image that covers less than its pieces. The
+    /// limit on made art admits or leaves out all of them, so it erases nothing under a piece that isn't
+    /// drawn.
     fn draw_warp_pieces(&mut self, ctx: &mut RenderContext, f: &Frame, outline: Option<(&BezPath, &BezPath)>, mut pieces: Vec<Arc<Node>>) {
-        pieces.retain(|c| !self.skipped(f, c));
-        if pieces.is_empty() || f.patch_rejected() {
+        if pieces.is_empty() || f.patch_rejected() || self.layer_is_full() {
             return;
         }
+        pieces.retain(|c| {
+            if self.skipped(f, c) {
+                return false;
+            }
+            let left_out = self.leaves_out_made(f, c);
+            if left_out {
+                self.count_left_out();
+            }
+            !left_out
+        });
+        if pieces.is_empty() {
+            return;
+        }
+        self.render_queued(ctx);
         let layer = |ctx: &mut RenderContext, clip: Option<&BezPath>, compose: Compose| {
             ctx.set_transform(f.view);
             ctx.set_fill_rule(fill_rule(FillRule::NonZero));
@@ -2226,8 +2345,9 @@ impl Renderer {
         self.nested += 1;
         let outer = std::mem::replace(&mut self.in_warp_run, true);
         for piece in &pieces {
+            let made = self.made_art();
             self.knockout_pass(ctx, f, piece, Compose::DestOut);
-            self.knockout_pass(ctx, f, piece, Compose::Plus);
+            self.drawing_again(made, |r| r.knockout_pass(ctx, f, piece, Compose::Plus));
         }
         self.in_warp_run = outer;
         self.nested -= 1;

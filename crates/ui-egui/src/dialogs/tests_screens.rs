@@ -798,6 +798,19 @@ fn an_exported_preset_file_is_named_after_the_preset() {
     }
 }
 
+#[test]
+fn a_non_boolean_open_location_is_refused() {
+    use craft::ui::dialog::FieldRefusal;
+
+    let (mut app, _) = app(1, false);
+    open(&mut app);
+    let initial = values(&app);
+    let value = json!("true");
+    let refusal = super::batch::refused_in::<super::export_for_screens::ExportForScreensDialog>(&app, &[("openLocation", value.clone())]);
+    assert_eq!(refusal, FieldRefusal::Rejects(&value).message("openLocation"));
+    assert_eq!(values(&app), initial);
+}
+
 /// A refused batch keeps the choice of folder per item, which the older field for it would replace.
 #[test]
 fn a_refused_batch_keeps_a_folder_per_item() {

@@ -247,11 +247,13 @@ fn check_bridge_parent(parent: &Node) -> Result<()> {
 }
 
 fn reshapes_cut_members(node: &Node) -> bool {
+    // A Rasterize on white draws on a fill or stroke at 0% opacity too.
+    let shows = |item: &AppearanceItem| effects::draws(item) && (item.opacity() > 0.0 || effects::item_paints_without_input(item));
     effects::has_pathfinder(node)
         || effects::addons::halftone::has_halftone(node)
         || effects::has_vector_bevel(node)
         || node.appearance.effects.iter().any(|effect| effect.visible && (effects::is_geometry(&effect.id) || effects::is_three_d(&effect.id)))
-        || node.appearance.items.iter().any(|item| item.opacity() > 0.0 && effects::paints(item) && effects::has_geometry(item.effects()))
+        || node.appearance.items.iter().any(|item| shows(item) && effects::has_geometry(item.effects()))
 }
 
 fn cut_destination(doc: &Document, name: &str) -> Result<Option<NodeId>> {
@@ -656,18 +658,23 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
             roots = vec![group_nodes(d, &roots)?];
         }
         // Every copy is made first, and all of them go in with one insertion.
+        let on_area_before = super::object::on_drawing_area(d, &roots);
         let originals: Vec<(NodeId, Node)> = roots.iter().filter_map(|id| d.node(*id).map(|n| (*id, n.clone()))).collect();
         let mut lists: Vec<(NodeId, Vec<Node>)> = originals.iter().map(|(id, _)| (*id, Vec::with_capacity(cells.len()))).collect();
         let mut copied: Vec<NodeId> = vec![];
+        let mut copied_on_area: Vec<NodeId> = vec![];
         for c in &cells {
             if c.row == 0 && c.col == 0 {
                 continue;
             }
             let m = place(c);
-            for ((_, original), (_, list)) in originals.iter().zip(lists.iter_mut()) {
+            for ((orig_id, original), (_, list)) in originals.iter().zip(lists.iter_mut()) {
                 let mut n = d.reid(original);
                 n.transform(m, sc);
                 super::object::keep_pixel_aligned(&mut n, sc);
+                if on_area_before.contains(orig_id) {
+                    copied_on_area.push(n.id);
+                }
                 copied.push(n.id);
                 list.push(n);
             }
@@ -679,6 +686,7 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
             }
             d.insert_beside(lists, false)?;
             super::typecmd::refresh_bounds_of(d, &copied);
+            super::object::ensure_stayed_on_drawing_area(d, &copied_on_area)?;
         }
         if first != Affine::IDENTITY {
             for id in &roots {
@@ -687,6 +695,7 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
                     super::object::keep_pixel_aligned(n, sc);
                 }
             }
+            super::object::ensure_stayed_on_drawing_area(d, &on_area_before)?;
         }
         let mut out: Vec<NodeId> = roots.clone();
         out.extend(copied);

@@ -2,14 +2,15 @@
 //! gestures make (guides dragged out of a strip, the zero point dragged out of the corner).
 
 use craft::behavior::{Axis, CanvasView, EditEvent, GesturePhase, Mixed, RulerUnits, TickLabels, Ticks};
-use craft::ui::canvas::{CanvasRulers, GuideDrag, RulerText, Rulers, RulersOutput};
+use craft::ui::canvas::{CanvasRulers, GuideDrag, LABEL_STEP_MIN, RulerText, Rulers, RulersOutput};
 use craft::ui::contract::Bind;
 use craft::ui::runtime::env::{LengthUnits, UnitKind};
-use craft_geom::Point;
+use craft_geom::{Point, Vec2};
 use egui::{Context, Ui};
 use serde_json::{Value, json};
 use vectorcraft_doc::Unit;
-use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+use vectorcraft_tools::{Mods, PointerEvent, PointerKind, RulerTicks};
+pub(crate) use vectorcraft_ui_dialogs::canvas::rulers::length_decimals;
 pub(crate) use vectorcraft_ui_dialogs::lengths::{general_lengths, lengths, unit_kind};
 
 use super::BodyKind;
@@ -36,11 +37,6 @@ const UNITS: [UnitKind; Unit::ALL.len()] = [
 /// The document unit a ruler menu row stands for. Searched from the end so Feet, not Feet-Inches, answers Feet.
 fn unit_of(kind: UnitKind) -> Option<Unit> {
     Unit::ALL.iter().rev().copied().find(|unit| unit_kind(*unit) == kind)
-}
-
-/// Length fields use [`Unit::decimals`] for document units and the framework's maximum for other values of `kind`.
-pub(crate) fn length_decimals(kind: UnitKind) -> usize {
-    Unit::EAST_ASIAN.iter().rev().copied().find(|unit| unit_kind(*unit) == kind).map_or(*kind.decimals().end(), Unit::decimals)
 }
 
 /// The units the rulers' menu lists.
@@ -119,6 +115,20 @@ fn scales(app: &VectorcraftApp) -> (RulerText, RulerText, Point) {
 pub(crate) fn texts(app: &VectorcraftApp, win: Win) -> (RulerText, RulerText, Point) {
     let (unit, pixel_aspect, origin) = coordinates(app, win);
     (axis(unit, 1.0 / (unit.points() * pixel_aspect)), axis(unit, 1.0 / unit.points()), origin)
+}
+
+/// The ticks the current window's video rulers draw at `zoom` (screen points per document point), for the tools; none
+/// with Video Rulers off.
+pub(crate) fn video_ticks(app: &VectorcraftApp, zoom: f64) -> Option<RulerTicks> {
+    if !app.ui.view.video_rulers {
+        return None;
+    }
+    let (x, y, zero) = texts(app, crate::doc_windows::current(app)?);
+    let spacing = |text: RulerText| {
+        let (step, subdivisions) = text.units.step(zoom, LABEL_STEP_MIN);
+        step / f64::from(subdivisions) / text.units.per_doc
+    };
+    Some(RulerTicks { zero, spacing: Vec2::new(spacing(x), spacing(y)) })
 }
 
 /// The rulers are hidden: a zero-point drag they were showing for ends, so its snapping guides do not stay.

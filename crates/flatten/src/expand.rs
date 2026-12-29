@@ -155,6 +155,8 @@ pub fn reshaped(doc: &Document, l: &Node) -> Option<Node> {
     let (path, _) = node_path(l)?;
     let (g, carry) = apply_geometry_carrying(&l.appearance.effects, &path, path.bounds()?, &GeomContext { doc: Some(doc), ..GeomContext::of(l) });
     let mut m = with_path(l, g);
+    // A fill that paints only the closed subpaths goes by those the path had before its effects.
+    vectorcraft_render::effects::keep_parts(l, &mut m, Some(doc));
     // Its gradients move with the outline, as the canvas paints them.
     if carry.moves(&m.appearance) {
         carry.apply(&mut m.appearance);
@@ -189,7 +191,7 @@ pub fn fill_shape(doc: &Document, l: &Node, item: &AppearanceItem, path: &PathDa
 }
 
 /// Path or compound path `l` with `path` as its path, a plain path.
-fn with_path(l: &Node, path: PathData) -> Node {
+pub fn with_path(l: &Node, path: PathData) -> Node {
     let mut m = l.clone();
     m.kind = match &l.kind {
         NodeKind::Path { rule, clipping, guide, .. } => NodeKind::Path { path, rule: *rule, live: None, clipping: *clipping, guide: *guide },
@@ -306,7 +308,8 @@ pub fn fill_effects(l: &Node, f: &FillLayer) -> Vec<vectorcraft_doc::Effect> {
 /// stay as they are too ([`only_shapes`]). A pattern fill in tile art counts
 /// too, down to the [`PATTERN_LEVELS`] the canvas draws, and the tile art the expansion makes is
 /// expanded again for it. A pattern fill stays, and a live object stays live, when its art would
-/// take the expanded art past [`MAX_GENERATED`](vectorcraft_doc::live::MAX_GENERATED) objects.
+/// take the expanded art past [`MAX_GENERATED`](vectorcraft_doc::live::MAX_GENERATED) objects, and a
+/// pattern fill whose tiles make more copies than a page can hold ([`copies_in_tiles_fit`]) stays too.
 /// Returns how many objects changed.
 pub fn expand_transparent_image_patterns(
     d: &mut Document,
@@ -314,7 +317,7 @@ pub fn expand_transparent_image_patterns(
     see_through: &BTreeSet<String>,
     colorize: &dyn Fn(&Document, &Node) -> bool,
 ) -> Result<usize> {
-    expand_transparent_image_patterns_within(d, root, see_through, colorize, vectorcraft_doc::live::MAX_GENERATED)
+    expand_transparent_image_patterns_within(d, root, see_through, colorize, vectorcraft_doc::live::max_generated())
 }
 
 /// [`expand_transparent_image_patterns`] with the expanded art held to `budget` objects.
@@ -359,7 +362,7 @@ pub(crate) fn expand_transparent_image_patterns_noting(
             let Some(art) = expand_patterns_where(d, l, which, budget - made.get()) else { return Ok(None) };
             // The copies of the shape's other items count too.
             let count = art.count_with_masks();
-            if count > budget - made.get() {
+            if count > budget - made.get() || !copies_in_tiles_fit(&art) {
                 return Ok(None);
             }
             made.set(made.get() + count);
@@ -372,6 +375,17 @@ pub(crate) fn expand_transparent_image_patterns_noting(
         changed += live + n;
     }
     Ok(changed)
+}
+
+/// Can a page hold the tiles in `art`, which a pattern fill was expanded to, with the copies that
+/// the effects in them make? The limit is that of the writers on the tiles of a page
+/// ([`TileWork`](vectorcraft_render::effects::TileWork)). Past it, flattening the tiles would hold every
+/// copy, and the writer of a fill that stays says what it draws in place of the tiles. Tiles without such
+/// effects have no limit here.
+fn copies_in_tiles_fit(art: &Node) -> bool {
+    use vectorcraft_render::effects::{TileWork, copied_size, holds_copying_effects};
+
+    !holds_copying_effects(art) || copied_size(art) <= TileWork::default().left()
 }
 
 /// How many levels of patterns the canvas draws: a pattern fill in the art of a pattern, and so
@@ -418,11 +432,12 @@ fn holds_transparent_image_patterns_within(
             let include_stroke = painted_clips && (clip_child || n.is_clipping_path());
             n.appearance.items.iter().any(|i| transparent_pattern_paint(d, n, i, see_through, colorize, levels, include_stroke))
         }
-        _ => n.children().is_some_and(|children| {
-            children.iter().enumerate().any(|(index, child)| {
-                holds_transparent_image_patterns_within(d, child, see_through, colorize, levels, painted_clips, index == 0 && n.clips())
+        _ => {
+            let clip_at = n.clipping_path_index();
+            n.children().into_iter().flatten().enumerate().any(|(index, child)| {
+                holds_transparent_image_patterns_within(d, child, see_through, colorize, levels, painted_clips, clip_at == Some(index))
             })
-        }),
+        }
     }
 }
 

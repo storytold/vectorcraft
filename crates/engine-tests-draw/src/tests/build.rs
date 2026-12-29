@@ -434,7 +434,8 @@ fn shape_builder_merge_leaves_a_locked_group_member() {
     assert!((area(&s, merged) - 10000.0).abs() < 1.0, "A whole: {}", area(&s, merged));
 }
 
-/// In a clip group, the clipping path stays and the merged shape stays inside the group.
+/// Members of a clip group merge as the clipping path shows them, and the merged shape stays inside
+/// the group, whose clipping path stays.
 #[test]
 fn shape_builder_merge_keeps_a_clip_groups_clipping_path() {
     let mut s = session();
@@ -442,12 +443,13 @@ fn shape_builder_merge_keeps_a_clip_groups_clipping_path() {
     let m = rect(&mut s, 0.0, 0.0, 120.0, 100.0);
     s.execute("select.set", &json!({"ids": [a.0, b.0, m.0]})).unwrap();
     let g = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
-    let r = s.execute("shapeBuilder.merge", &json!({"ids": [g.0], "points": [[25, 50], [125, 50]]})).unwrap();
+    let r = s.execute("shapeBuilder.merge", &json!({"ids": [a.0, b.0], "points": [[25, 50], [110, 50]]})).unwrap();
     let merged = NodeId(r["merged"].as_u64().unwrap());
     let gn = node(&s, g);
     let NodeKind::Group { children, clip: true } = &gn.kind else { panic!("a clip group: {:?}", gn.kind) };
-    assert_eq!(children.first().map(|c| c.id), Some(m), "the clipping path");
+    assert_eq!(vectorcraft_doc::split_clipping_path(children).map(|(c, _)| c.id), Some(m), "the clipping path");
     assert_eq!(parent(&s, merged), Some(g));
+    assert!((area(&s, merged) - 12000.0).abs() < 1.0, "the part the mask shows: {}", area(&s, merged));
 }
 
 /// A group goes when deleting regions leaves it empty, and stays while anything is left in it.
@@ -791,6 +793,23 @@ fn shape_builder_merges_a_large_selection_on_another_thread() {
     assert!(undated(&s) == undated(&direct), "the same document as the command gives");
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(layer_children(&s), 40, "one undo step");
+}
+
+/// A find that does not select reads the document while the merge is computed, and leaves it pending.
+#[test]
+fn a_find_that_only_counts_leaves_a_merge_pending() {
+    let v = ViewInfo::default();
+    let mut s = session();
+    square_row(&mut s);
+    click_row(&mut s, v);
+    for (find, params) in [("document.find", json!({"kind": "group"})), ("art.find", json!({})), ("art.find", json!({"mode": "preview"}))] {
+        s.execute(find, &params).unwrap();
+        assert!(s.tool_editing(), "{find} {params}");
+        assert_eq!(layer_children(&s), 40, "{find} {params}");
+    }
+    s.execute("art.find", &json!({"mode": "replace"})).unwrap();
+    assert!(!s.tool_editing(), "a find that selects takes the merge first");
+    assert_eq!(layer_children(&s), 41);
 }
 
 /// What comes after a click whose merge is being computed on another thread waits for the merge
@@ -2134,9 +2153,10 @@ fn shape_builder_closes_open_paths_by_the_fill_rows_that_draw() {
         );
         let r = s.execute("shapeBuilder.regions", &json!({"openFilledAsClosed": false})).unwrap();
         assert_eq!((r["regions"].as_array().unwrap().len(), r["lines"].as_array().unwrap().len()), (0, 1), "{what}, option off: {r}");
-        let n = node(&s, p);
         for on in [true, false] {
-            let inputs = vectorcraft_tools::builder::merge_inputs(&[&n], on);
+            let d = &s.doc().unwrap().doc;
+            let (shapes, leaves) = vectorcraft_tools::builder::shape_builder_shapes(d, &[p], on);
+            let inputs = vectorcraft_tools::builder::merge_inputs(d, &leaves, &shapes, on);
             assert_eq!(inputs.iter().map(|i| i.fill_closes).collect::<Vec<_>>(), vec![closes && on], "{what}, option {on}");
         }
         let merged = s.execute("shapeBuilder.merge", &json!({"points": [[75, 25]]}));
@@ -7624,15 +7644,40 @@ fn collecting_a_live_paint_path_in_a_new_layer_makes_the_faces_again() {
     assert_eq!(faces(&node(&s, g)).len(), 1, "one path bounds one face");
 }
 
-/// Collect in New Layer refuses a Live Paint path when the path left has no size or only lone
-/// anchors, as the group has nothing to make its faces and edges from. The Layers panel does not
-/// offer it there.
+/// Merge Selected makes a Live Paint group's faces again when one of its paths goes into a layer, and
+/// refuses the group that holds those paths, as a row drag does.
+#[test]
+fn merging_a_live_paint_path_into_a_layer_makes_the_faces_again() {
+    use vectorcraft_tools::builder::{faces, sources};
+    let mut s = session();
+    let g = live(&mut s);
+    let layer = s.doc().unwrap().doc.parent_of(g).unwrap();
+    let held = sources(&node(&s, g)).unwrap().clone();
+    let paths: Vec<NodeId> = held.children().unwrap().iter().map(|c| c.id).collect();
+    assert_eq!(faces(&node(&s, g)).len(), 3);
+    let before = s.doc().unwrap().doc.clone();
+    assert!(!crate::cmd::rows_taken(&s.doc().unwrap().doc, &[held.id, layer]).merge);
+    assert!(s.execute("layer.merge", &json!({"ids": [held.id.0, layer.0]})).is_err());
+    assert_eq!(s.doc().unwrap().doc, before);
+
+    assert!(crate::cmd::rows_taken(&s.doc().unwrap().doc, &[paths[1], layer]).merge);
+    s.execute("layer.merge", &json!({"ids": [paths[1].0, layer.0]})).unwrap();
+    assert_eq!(s.doc().unwrap().doc.parent_of(paths[1]), Some(layer));
+    assert_eq!(faces(&node(&s, g)).len(), 1, "one path bounds one face");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(faces(&node(&s, g)).len(), 3);
+}
+
+/// Collect in New Layer and Merge Selected refuse a Live Paint path when the path left has no size or
+/// only lone anchors, as the group has nothing to make its faces and edges from. The Layers panel does
+/// not offer them there.
 #[test]
 fn collect_in_new_layer_is_not_offered_when_live_paint_keeps_only_a_point() {
     use craft_geom::{Anchor, SubPath};
     use vectorcraft_tools::builder::sources;
     let mut s = session();
     let g = live(&mut s);
+    let layer = s.doc().unwrap().doc.parent_of(g).unwrap();
     let paths: Vec<NodeId> = sources(&node(&s, g)).unwrap().children().unwrap().iter().map(|c| c.id).collect();
     assert!(crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
     let sizeless = vec![SubPath::polyline(&[Point::ZERO, Point::ZERO], false)];
@@ -7643,6 +7688,8 @@ fn collect_in_new_layer_is_not_offered_when_live_paint_keeps_only_a_point() {
         let before = s.doc().unwrap().doc.clone();
         assert!(!crate::cmd::can_collect_in_new(s.doc().unwrap(), &[paths[1]]));
         assert!(s.execute("layer.collectInNew", &json!({"ids": [paths[1].0]})).is_err());
+        assert!(!crate::cmd::rows_taken(&s.doc().unwrap().doc, &[paths[1], layer]).merge);
+        assert!(s.execute("layer.merge", &json!({"ids": [paths[1].0, layer.0]})).is_err());
         assert_eq!(s.doc().unwrap().doc, before);
     }
 }
@@ -7818,15 +7865,13 @@ fn layers_drag_of_an_empty_live_paint_group_into_another_joins_it() {
     assert!(s.doc().unwrap().doc.node(h).is_some());
 }
 
-/// Give Live Paint group `g` a lock, hidden state, appearance, knockout, opacity mask and
+/// Give Live Paint group `g` an isolated blending state, appearance, knockout, opacity mask and
 /// graphic style link, and return it as it then is.
 fn dress_live_group(s: &mut Session, g: NodeId) -> Node {
     use vectorcraft_doc::{Knockout, OpacityMask};
     let mask = Node::path(NodeId(0), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Default::default());
     s.edit("t", |d, _| {
         let n = d.node_mut(g).unwrap();
-        n.locked = true;
-        n.visible = false;
         n.isolate = true;
         n.knockout = Knockout::On;
         n.appearance.set_stroke(Paint::solid(Color::rgb(0.0, 0.5, 0.0)));
@@ -7841,7 +7886,7 @@ fn dress_live_group(s: &mut Session, g: NodeId) -> Node {
 
 /// Asserts that `after` is `before` with other children and Gap Options.
 fn same_group_but_children(before: &Node, after: &Node) {
-    assert_eq!((after.locked, after.visible, after.isolate), (true, false, true));
+    assert_eq!((after.locked, after.visible, after.isolate), (false, true, true));
     assert_eq!(after.appearance, before.appearance, "the group's own appearance");
     assert_eq!(after.extras().mask, before.extras().mask, "the opacity mask");
     assert_eq!(after.extras().graphic_style, Some(7), "the graphic style link");
@@ -7851,12 +7896,26 @@ fn same_group_but_children(before: &Node, after: &Node) {
     assert_eq!(after, &want);
 }
 
+/// Merge keeps the group's own properties. A locked or hidden group named in `ids` is refused, and
+/// nothing changes.
 #[test]
-fn live_paint_merge_keeps_the_groups_lock_visibility_mask_and_graphic_style() {
+fn live_paint_merge_keeps_the_groups_mask_and_graphic_style_and_refuses_a_locked_group() {
     let mut s = session();
     let g = live(&mut s);
     let before = dress_live_group(&mut s, g);
     let c = rect(&mut s, 120.0, 20.0, 100.0, 20.0);
+    let state = |s: &mut Session, locked: bool, visible: bool| {
+        let n = Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(g).unwrap();
+        (n.locked, n.visible) = (locked, visible);
+    };
+    for (locked, visible) in [(true, true), (false, false)] {
+        state(&mut s, locked, visible);
+        let kept = s.doc().unwrap().doc.clone();
+        let e = s.execute("livePaint.merge", &json!({"ids": [g.0, c.0]})).unwrap_err().to_string();
+        assert!(e.ends_with(&format!("object {} is hidden or locked, or on a locked artboard", g.0)), "{e}");
+        assert_eq!(s.doc().unwrap().doc, kept);
+    }
+    state(&mut s, false, true);
     let r = s.execute("livePaint.merge", &json!({"ids": [g.0, c.0]})).unwrap();
     assert_eq!(NodeId(r["id"].as_u64().unwrap()), g);
     let after = node(&s, g);
@@ -9437,6 +9496,53 @@ fn image_trace_refuses_an_unknown_setting() {
         let e = s.execute(id, &library).unwrap_err().to_string();
         assert!(e.contains(&format!("`{id}`")) && e.contains("no swatch library"), "{e}");
     }
+}
+
+/// The `enlarge` setting of a recorded trace, a saved preset, a preset file or an object is left out without a warning,
+/// and a setting that never existed beside it is still an error.
+#[test]
+fn image_trace_leaves_out_the_removed_enlarge_setting() {
+    let clean = |s: &Session, r: &Value| {
+        assert_eq!((&r["warnings"], r.get("enlarge")), (&json!([]), None), "{r}");
+        let stored = node(s, NodeId(r["id"].as_u64().unwrap())).extras().trace.clone().unwrap();
+        assert_eq!((stored["params"].get("enlarge"), &stored["params"]["noise"]), (None, &json!(40)), "{stored}");
+    };
+    let mut s = session();
+    let img = image_doc(&mut s);
+    // A step an action or the journal recorded: its params, and the settings its saved preset had.
+    let recorded = json!({"id": img.0, "params": {"enlarge": true, "noise": 40}});
+    let r = s.execute("imageTrace.make", &recorded).unwrap();
+    clean(&s, &r);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let recorded = json!({"id": img.0, "preset": "Gone", "savedPreset": {"enlarge": true, "noise": 40}});
+    let r = s.execute("imageTrace.make", &recorded).unwrap();
+    clean(&s, &r);
+    // An object that holds the setting is traced again.
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let st = s.active_mut().unwrap();
+    let object = Arc::make_mut(&mut st.doc).node_mut(id).unwrap();
+    object.extras_mut().trace.as_mut().unwrap()["params"]["enlarge"] = json!(true);
+    let r = s.execute("imageTrace.make", &json!({"id": id.0, "params": {"enlarge": true, "noise": 40}})).unwrap();
+    clean(&s, &r);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("imageTrace.makeAndExpand", &json!({"id": img.0, "params": {"enlarge": false}})).unwrap();
+
+    // A saved preset, in a command, in the preferences and in a preset file.
+    let mut s = session();
+    s.execute("imageTrace.presets.save", &json!({"name": "Saved", "params": {"enlarge": true, "noise": 40}})).unwrap();
+    let mut prefs = s.prefs.to_json();
+    prefs["tracePresets"][0]["params"]["enlarge"] = json!(true);
+    let prefs: Prefs = serde_json::from_value(prefs).unwrap();
+    assert_eq!(prefs.trace_presets, s.prefs.trace_presets);
+    let file = json!({"format": "vctracepresets", "version": 1, "presets": [{"name": "File", "params": {"enlarge": true, "noise": 40}}]});
+    let r = s.execute("imageTrace.presets.import", &json!({"data": file.to_string()})).unwrap();
+    assert_eq!(r, json!({"imported": ["File"], "replaced": [], "skipped": []}));
+    assert_eq!(s.trace_preset("File").unwrap().params, s.trace_preset("Saved").unwrap().params);
+
+    let img = image_doc(&mut s);
+    let e = s.execute("imageTrace.make", &json!({"id": img.0, "params": {"enlarge": true, "enlarged": true}})).unwrap_err().to_string();
+    assert!(e.contains("unknown parameter `enlarged`") && !e.contains("`enlarge`"), "{e}");
 }
 
 /// A preset's settings, as imageTrace.presets lists them, trace when passed back whole, and the

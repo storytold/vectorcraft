@@ -585,6 +585,44 @@ fn edge_panels_are_the_docked_panels_on_each_side_of_the_canvas() {
     assert!(peek::edge_panels(&mirrored, peek::Edge::Right).is_empty());
 }
 
+/// A layout saved while a panel that no longer exists was closed together with Layers: Layers reopens without it, from
+/// the Window menu and with the panel shortcut, which reopens the tabs it hid.
+#[test]
+fn a_tab_closed_together_with_a_removed_panel_reopens_without_it() {
+    for removed in REMOVED_PANELS {
+        let mut h = Harness::new();
+        // Which column Layers is in.
+        let column = |h: &Harness| column_panels(&h.layout()).iter().position(|panels| panels.contains(&"layers".to_string()));
+        let before = column(&h);
+        hide_group(&mut h.app, "layers").unwrap();
+        let hidden = &h.app.ui.docking_hidden_groups;
+        assert!(hidden[0].contains(&"libraries".to_string()), "{hidden:?}");
+        // The removed panel stands where Libraries was.
+        let mut saved = serde_json::to_value(&h.app.ui).unwrap();
+        for key in ["dock", "docking_hidden_groups"] {
+            let text = saved[key].to_string().replace("\"libraries\"", &format!("\"{removed}\""));
+            assert!(text.contains(removed), "{key}");
+            saved[key] = serde_json::from_str(&text).unwrap();
+        }
+        let load = || serde_json::from_value::<UiState>(saved.clone()).unwrap().sanitized();
+        for with_shortcut in [false, true] {
+            h.app.ui = load();
+            let hidden = inspect(&h.app, &h.ctx)["hidden"].clone();
+            let hidden = hidden.as_array().unwrap();
+            assert!(hidden.contains(&json!("layers")) && !hidden.contains(&json!(removed)), "{hidden:?}");
+            if with_shortcut {
+                restore_hidden_group(&mut h.app, "layers").unwrap();
+            } else {
+                h.app.run("window.panel", json!({"panel": "layers"})).unwrap();
+            }
+            let layout = h.layout();
+            assert!(layout.contains(&"layers".to_string()), "{removed}, shortcut {with_shortcut}");
+            assert_eq!(column(&h), before, "{removed}, shortcut {with_shortcut}: back in its column");
+            assert!(!layout.contains(&removed.to_string()), "{removed}, shortcut {with_shortcut}");
+        }
+    }
+}
+
 #[test]
 fn a_library_panel_opens_renames_and_closes() {
     let mut h = Harness::new();
@@ -2237,26 +2275,25 @@ fn a_floating_panel_resized_past_the_panel_minimum_stops_at_it() {
     }
 }
 
-/// The opaque rects the last frame painted inside `cell`.
+/// The opaque rects the last frame painted inside `cell`, each cut to the part its clip shows.
 fn opaque_rects_in(shapes: &[egui::epaint::ClippedShape], cell: Rect) -> Vec<egui::epaint::RectShape> {
     crate::tests_labels::painted_shapes(shapes)
         .into_iter()
-        .filter_map(|(shape, transform, _)| match shape {
+        .filter_map(|(shape, transform, clip)| match shape {
             egui::Shape::Rect(r) if r.fill.a() == 255 => {
                 let mut r = r.clone();
-                r.rect = transform * r.rect;
-                cell.expand(0.75).contains_rect(r.rect).then_some(r)
+                r.rect = (transform * r.rect).intersect(clip);
+                (r.rect.is_positive() && cell.expand(0.75).contains_rect(r.rect)).then_some(r)
             }
             _ => None,
         })
         .collect()
 }
 
-/// The docked Tools card, in each color scheme and at UI Scaling 100% and 200%: its bar and its body keep to the
-/// card's rounded top corners. Every opaque surface that reaches a top corner of the card is rounded there at least as
-/// much as the card's foot is, so no square corner shows past the bar's rounded one.
+/// The docked Tools column with no document open, in each color scheme and at UI Scaling 100% and 200%: its bar and its
+/// body are square and fill the column from the dock's outer corner, so it does not look like a floating window.
 #[test]
-fn the_docked_tools_card_keeps_its_rounded_top_corners() {
+fn the_docked_tools_column_is_square_and_flush_with_no_document_open() {
     let near = |a: f32, b: f32| (a - b).abs() <= 0.75;
     for scheme in ["classic", "modern"] {
         for scaling in [1.0, 2.0] {
@@ -2273,24 +2310,19 @@ fn the_docked_tools_card_keeps_its_rounded_top_corners() {
             }
             let cell = app.dock_rt.columns.iter().find(|(panel, _)| panel == crate::toolbar::TOOLS).map(|(_, rect)| *rect);
             let cell = cell.unwrap_or_else(|| panic!("{case}: the Tools column is docked"));
-            let rects = opaque_rects_in(&shapes, cell);
-            // The card's foot: the largest surface in the column with rounded lower corners.
-            let foot = rects
-                .iter()
-                .filter(|r| r.corner_radius.sw > 0 && r.corner_radius.se > 0)
-                .max_by(|a, b| a.rect.area().total_cmp(&b.rect.area()))
-                .unwrap_or_else(|| panic!("{case}: the Tools card is painted: {rects:?}"));
-            let spans = |r: &&egui::epaint::RectShape| near(r.rect.left(), foot.rect.left()) && near(r.rect.right(), foot.rect.right());
-            let top = rects.iter().filter(spans).map(|r| r.rect.top()).fold(foot.rect.top(), f32::min);
-            let at_top: Vec<_> = rects.iter().filter(|r| near(r.rect.top(), top)).collect();
-            let left: Vec<_> = at_top.iter().filter(|r| near(r.rect.left(), foot.rect.left())).collect();
-            let right: Vec<_> = at_top.iter().filter(|r| near(r.rect.right(), foot.rect.right())).collect();
-            assert!(!left.is_empty() && !right.is_empty(), "{case}: the card's top is painted: {at_top:?}");
-            for r in left {
-                assert!(r.corner_radius.nw >= foot.corner_radius.sw, "{case}: a square corner shows at the card's top left: {r:?}");
-            }
-            for r in right {
-                assert!(r.corner_radius.ne >= foot.corner_radius.se, "{case}: a square corner shows at the card's top right: {r:?}");
+            let area = app.dock_rt.space.as_ref().unwrap_or_else(|| panic!("{case}: the dock is laid out")).area;
+            assert_eq!(cell.min, area.min, "{case}: the column starts at the dock's outer corner");
+            assert_eq!(cell.bottom(), area.bottom(), "{case}: the column ends at the dock's bottom");
+            // The surfaces that start at the column's top: its body and its bar.
+            let mut surfaces = opaque_rects_in(&shapes, cell);
+            surfaces.retain(|r| near(r.rect.top(), cell.top()) && r.rect.width() > cell.width() / 2.0);
+            let (body, parts): (Vec<_>, Vec<_>) = surfaces.iter().partition(|r| near(r.rect.bottom(), cell.bottom()));
+            assert!(!body.is_empty(), "{case}: the body fills the column's height: {surfaces:?}");
+            assert!(parts.iter().any(|r| r.rect.height() > 1.0), "{case}: the bar starts at the column's top: {surfaces:?}");
+            for r in &surfaces {
+                assert!(near(r.rect.left(), cell.left()), "{case}: a gap shows at the column's left: {r:?}");
+                assert!(near(r.rect.right(), cell.right()), "{case}: a gap shows at the column's right: {r:?}");
+                assert_eq!(r.corner_radius, egui::CornerRadius::ZERO, "{case}: a rounded corner shows: {r:?}");
             }
         }
     }

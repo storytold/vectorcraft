@@ -178,6 +178,7 @@ thread_local! {
 }
 
 /// 32 bytes from the OS random source, and the time.
+// test-lint: allow random-source the time goes in beside the random bytes, whose error `seeded` returns
 fn seed_sources() -> SeedSources {
     test_seed_sources().unwrap_or_else(|| {
         let mut os = [0u8; 32];

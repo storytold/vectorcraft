@@ -8,6 +8,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use vectorcraft_color::Color;
+use vectorcraft_color::gradient::TintSource;
 
 use super::paint::Global;
 
@@ -323,7 +324,12 @@ pub struct Names {
     /// values the file gives beside its RGB ones.
     pub(super) cmyk: bool,
     /// The color each named color of a CMYK document has, by name ([`Names::add_inks`]).
-    inks: Arc<HashMap<String, Color>>,
+    pub(super) inks: Arc<HashMap<String, Color>>,
+    /// The RGB color that the file defines each spot ink of a CMYK document in, by name, where it gives
+    /// CMYK values beside it ([`Names::tint_source`]).
+    pub(super) sources: Arc<HashMap<String, Color>>,
+    /// The names of the global process colors of a CMYK document ([`Names::is_process`]).
+    pub(super) process: Arc<HashSet<String>>,
 }
 
 impl Names {
@@ -342,9 +348,32 @@ impl Names {
         }
     }
 
+    /// Keep RGB tint sources paired with the CMYK colors already recorded for their names.
+    pub(super) fn add_sources(&mut self, sources: impl Iterator<Item = (String, Color, Color)>) {
+        for (name, shown, rgb) in sources {
+            if self.inks.get(&name) == Some(&shown) && matches!(shown, Color::Cmyk { .. }) {
+                Arc::make_mut(&mut self.sources).entry(name).or_insert(rgb);
+            }
+        }
+    }
+
     /// The names for a reader of part of the same data: these without their notes.
     pub(super) fn part(&self) -> Self {
-        Self { encoding: self.encoding, cmyk: self.cmyk, inks: self.inks.clone(), ..Self::default() }
+        Self {
+            encoding: self.encoding,
+            cmyk: self.cmyk,
+            inks: self.inks.clone(),
+            sources: self.sources.clone(),
+            process: self.process.clone(),
+            ..Self::default()
+        }
+    }
+
+    /// The CMYK color of the spot ink `name`, shortened as [`Names::swatch`] does, and the RGB color its
+    /// tints are mixed from, for an ink of a CMYK document that the file defines in both.
+    pub(super) fn tint_source(&self, name: &str) -> Option<TintSource> {
+        let (shown, ink) = (*self.inks.get(name)?, *self.sources.get(name)?);
+        matches!(shown, Color::Cmyk { .. }).then_some(TintSource { shown, ink })
     }
 
     /// The color of the named color `name`, read without a note, when that is a CMYK one. The colors
@@ -360,6 +389,12 @@ impl Names {
             _ => None,
         };
         color.copied().filter(|c| matches!(c, Color::Cmyk { .. }))
+    }
+
+    /// Is `name`, shortened as [`Names::swatch`] does, a global process color, which a gradient stop
+    /// names as it does an ink?
+    pub(super) fn is_process(&self, name: &str) -> bool {
+        self.process.contains(name)
     }
 
     /// `bytes` read in the encoding, without a note (a list or a parameter string that repeats
@@ -618,6 +653,8 @@ pub(super) struct Obj {
     pub partly_read: bool,
     /// The warnings about that art, given once the mask is known to be enabled.
     pub notes: Vec<&'static str>,
+    /// Where the ASCII85 data of a `/Binary` dictionary is in the editing data (the first).
+    pub data: Option<std::ops::Range<usize>>,
 }
 
 impl Obj {

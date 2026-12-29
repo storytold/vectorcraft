@@ -105,7 +105,7 @@ fn presets_files_import_and_export() {
 fn preset_differences_name_their_choices() {
     let mut app = new_app(Default::default());
     app.run("print.presets.save", json!({"name": "Proof", "settings": {"scaling": "tileFull", "color": {"intent": "perceptual"}}})).unwrap();
-    let lines: Vec<String> = (super::print_presets::SOURCE.detail)(&app, "Proof")
+    let lines: Vec<String> = (vectorcraft_ui_dialogs::print_presets::SOURCE.detail)(&app, "Proof")
         .into_iter()
         .filter_map(|d| match d {
             super::preset_manager::Detail::Text(line) => Some(line),

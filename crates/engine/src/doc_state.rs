@@ -13,7 +13,7 @@ pub(crate) struct IsolationChanges {
     choices: u64,
     /// The last explicit scope, including an exit.
     choice: Option<NodeId>,
-    /// The explicit choice in force when an edit most recently ended isolation.
+    /// The explicit choice in force when an edit most recently changed isolation.
     edit_choice: u64,
 }
 
@@ -45,14 +45,24 @@ pub struct SourceFile {
     pub(crate) stamp: Option<SourceStamp>,
 }
 
-/// A file's size and modification time ([`SourceFile::stamp_of`]).
-#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+/// A file's size and modification time ([`SourceFile::stamp_of`]). Stamps are equal when both are.
+#[derive(Clone, Copy, Debug, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SourceStamp {
     /// In bytes.
     pub(crate) size: u64,
     /// The modification time as the file system gives it: how far it is from the Unix epoch, and
     /// whether it is before it. `None` when the file system keeps none.
     pub(crate) modified: Option<(bool, std::time::Duration)>,
+    /// The modification time a link made from the bytes read next keeps ([`crate::cmd::links::settled`]
+    /// when the stamp was taken); `None` in a stamp read back from a saved record.
+    #[serde(skip)]
+    pub(crate) link_time: Option<u64>,
+}
+
+impl PartialEq for SourceStamp {
+    fn eq(&self, other: &Self) -> bool {
+        (self.size, self.modified) == (other.size, other.modified)
+    }
 }
 
 impl SourceFile {
@@ -102,6 +112,12 @@ impl WindowView {
     /// `zoom_range` returns this window's allowed displayed zoom ratios.
     pub fn zoom_range(&self) -> (f64, f64) {
         let (min, max) = self.camera_range();
+        (min / self.zoom_baseline, max / self.zoom_baseline)
+    }
+
+    /// Allowed displayed zoom ratios accounting for whether the document is in Large Canvas mode.
+    pub fn zoom_range_for(&self, large: bool) -> (f64, f64) {
+        let (min, max) = self.canvas.zoom_range_for(large);
         (min / self.zoom_baseline, max / self.zoom_baseline)
     }
 
@@ -169,7 +185,7 @@ pub struct DocState {
     pub selected_swatches: std::collections::BTreeSet<String>,
     /// Isolation mode container.
     pub isolation: Option<NodeId>,
-    /// Edit-driven exits and explicit choices used to restore canceled isolation changes.
+    /// Edit-driven changes and explicit choices used to restore canceled isolation changes.
     pub(crate) isolation_changes: crate::doc_state::IsolationChanges,
     /// Select › Start Global Edit: the objects edited together until Stop Global Edit or Escape
     /// ([`cmd::globaledit`]). Editing state: not saved, not undoable.
@@ -260,6 +276,8 @@ pub struct DocState {
     /// groups and locks. Stored in an `Arc` so cloning `DocState` for batch rollback is O(1).
     /// Kept while the document is open: not saved, not undoable.
     pub action_studio: Arc<vectorcraft_doc::ActionStudio>,
+    /// The latest recorded hand-drawn stroke with Keep Selected off.
+    pub(crate) pending_stroke: Option<crate::cmd::actionstudio::PendingStroke>,
     /// View → Show Transparency Grid, per document (saved view state, not undoable).
     pub transparency_grid: bool,
     /// View → Show Missing Links: transient canvas decoration, never document artwork.
@@ -429,6 +447,7 @@ pub(crate) struct SelectionRecord {
 /// slices, ruler guides, object of a symbol instance's art, object on a path, or type paths.
 pub(crate) fn objects_only(sel: &Selection) -> bool {
     sel.anchors.is_empty()
+        && !sel.direction_handles
         && sel.segments.is_empty()
         && sel.key.is_none()
         && sel.target.is_none()
@@ -486,6 +505,8 @@ struct EmptyArtboards {
     /// The document measured. While this reference lasts, its allocation holds no other document,
     /// and `Arc::make_mut` moves a document it changes to a new allocation.
     doc: std::sync::Weak<Document>,
+    outside: (u64, u64, u64),
+    trim: u64,
     any: bool,
 }
 
@@ -820,6 +841,7 @@ impl DocState {
     }
 
     pub fn new(mut doc: Document, path: Option<String>) -> Self {
+        doc.ensure_canvas_center();
         let active_layer = doc.default_layer();
         // Saved view state lives here while the document is open (saves write it back).
         let view = doc.last_view.take();
@@ -881,6 +903,7 @@ impl DocState {
             mask_view: None,
             spelling_ignored: Default::default(),
             action_studio,
+            pending_stroke: None,
             transparency_grid,
             show_missing_links: false,
             missing_link_markers: None,
@@ -1023,15 +1046,17 @@ impl DocState {
             self.by_script = Some(ByScript::Changed { doc: doc.clone(), path: path.clone(), links_from: links_from.clone() });
         }
     }
-    /// `measure`'s answer for the document now. `measure` runs once for each version of the document,
-    /// so a menu that asks on every frame measures it once, and a change of the selection or the view
-    /// keeps the answer.
+    /// `measure`'s answer for this document while its external measurement inputs stay the same.
+    /// The selection and the view leave this answer intact.
     pub(crate) fn any_empty_artboards(&self, measure: impl FnOnce(&Document) -> bool) -> bool {
-        let mut last = self.empty_artboards.borrow_mut();
-        if !std::ptr::eq(last.doc.as_ptr(), Arc::as_ptr(&self.doc)) {
+        let (outside, trim) = (outside_inputs(), vectorcraft_render::effects::stroke::trim_key());
+        let Ok(mut last) = self.empty_artboards.try_borrow_mut() else {
+            return measure(&self.doc);
+        };
+        if !std::ptr::eq(last.doc.as_ptr(), Arc::as_ptr(&self.doc)) || last.outside != outside || last.trim != trim {
             #[cfg(test)]
             EMPTY_ARTBOARD_MEASURES.with(|c| c.set(c.get() + 1));
-            *last = EmptyArtboards { doc: Arc::downgrade(&self.doc), any: measure(&self.doc) };
+            *last = EmptyArtboards { doc: Arc::downgrade(&self.doc), outside, trim, any: measure(&self.doc) };
         }
         last.any
     }
@@ -1184,6 +1209,25 @@ impl DocState {
     pub(crate) fn saved_from(&self, start: &Arc<Document>) -> Arc<Document> {
         if self.unsaved_changes.holds(&self.saved_doc, start) { self.saved_doc.clone() } else { start.clone() }
     }
+
+    /// Record `command` with `params` in the Action Studio list under `label`. `ran_on_stroke` is the
+    /// entry of the stroke it ran on. `stroke_art` is the art this command drew or changed, when it is
+    /// itself a hand-drawn stroke with Keep Selected off.
+    pub(crate) fn record_live_entry(
+        &mut self,
+        label: &str,
+        command: &str,
+        params: serde_json::Value,
+        ran_on_stroke: Option<u64>,
+        stroke_art: Option<NodeId>,
+    ) -> Option<crate::journal::LiveTakeBack> {
+        let recorded =
+            Arc::make_mut(&mut self.action_studio).record_tracked_on_stroke(label.to_owned(), command.to_owned(), params, ran_on_stroke)?;
+        let previous_stroke =
+            recorded.id.zip(stroke_art).and_then(|(entry, art)| self.pending_stroke.replace(cmd::actionstudio::PendingStroke { entry, art }));
+        Some(crate::journal::LiveTakeBack { doc_uid: self.uid, reverts: self.reverts, recorded, previous_stroke })
+    }
+
     /// Keep what interaction `it` (taken from this document) changed, as one undo step.
     pub(crate) fn keep_interaction(&mut self, it: Interaction) {
         it.kept_rollbacks.store(it.taken_back(self.rollbacks), std::sync::atomic::Ordering::Relaxed);
@@ -1427,7 +1471,7 @@ impl DocState {
         self.isolation = isolation;
     }
     /// End ordinary isolation as part of an edit, preserving a mask, pattern or symbol editing
-    /// layer. Replacing a preview must undo this state change even when the old root still exists.
+    /// layer.
     pub(crate) fn end_edit_isolation(&mut self) {
         let next = self
             .doc
@@ -1436,6 +1480,10 @@ impl DocState {
             .or_else(|| self.doc.pattern_edit.as_ref().map(|e| e.layer))
             .or_else(|| self.doc.symbol_edit.as_ref().map(|e| e.layer))
             .filter(|id| self.doc.node(*id).is_some());
+        self.set_edit_isolation(next);
+    }
+    /// Set isolation as part of an edit so rolling back a preview restores the earlier scope.
+    pub(crate) fn set_edit_isolation(&mut self, next: Option<NodeId>) {
         if self.isolation != next {
             self.isolation_changes.edit_choice = self.isolation_changes.choices;
             self.isolation_changes.edits = self.isolation_changes.edits.wrapping_add(1);
@@ -1453,10 +1501,8 @@ impl DocState {
             self.revision += 1;
         }
     }
-    /// After the document went back from `undone` to a state from when `before` was isolated (a
-    /// canceled undo group or undo scope, an interaction's next preview): `before` is isolated
-    /// again when the edits taken back had removed it or ended isolation, unless an explicit
-    /// choice has since superseded that scope.
+    /// Restore `before` when rollback reverses edits that remove the isolated object or change
+    /// isolation, unless a later explicit choice supersedes that scope.
     pub(crate) fn restore_isolation(&mut self, before: Option<NodeId>, undone: &Document, isolation_changes: crate::doc_state::IsolationChanges) {
         let valid = |id: NodeId| self.doc.node(id).is_some();
         let changed = self.isolation_changes;

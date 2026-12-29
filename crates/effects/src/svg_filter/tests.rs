@@ -47,6 +47,27 @@ fn blue_square(w: usize, inset: usize) -> Vec<u8> {
 
 const RED_FLOOD: &str = r##"<filter id="Red"><feFlood flood-color="#ff0000"/><feComposite in2="SourceGraphic" operator="in"/></filter>"##;
 
+/// Only a blur that the last primitive reads, directly or through others, blurs the filter's result.
+#[test]
+fn a_filter_blurs_when_a_blur_reaches_its_result() {
+    for (primitives, blurs) in [
+        (r#"<feGaussianBlur stdDeviation="4 8"/>"#, true),
+        (r#"<feGaussianBlur stdDeviation="0"/>"#, false),
+        ("<feGaussianBlur/>", false),
+        (r#"<feDropShadow dx="2"/>"#, true),
+        (r#"<feDropShadow dx="2" stdDeviation="0"/>"#, false),
+        (r#"<feGaussianBlur stdDeviation="4"/><feOffset dx="2"/>"#, true),
+        (r#"<feGaussianBlur stdDeviation="4"/><feOffset in="SourceGraphic" dx="2"/>"#, false),
+        (r#"<feGaussianBlur stdDeviation="4"/><feFlood/>"#, false),
+        (r#"<feGaussianBlur stdDeviation="4" result="b"/><feFlood/><feComposite in2="b" operator="in"/>"#, true),
+        (r#"<feGaussianBlur stdDeviation="4" result="b"/><feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="b"/></feMerge>"#, true),
+        (r#"<feGaussianBlur stdDeviation="4" result="b"/><feMerge><feMergeNode in="SourceGraphic"/></feMerge>"#, false),
+    ] {
+        let f = filter(json!({ "xml": format!(r#"<filter id="f">{primitives}</filter>"#) }));
+        assert_eq!(f.blurs(), blurs, "{primitives}");
+    }
+}
+
 #[test]
 fn check_names_a_filter_by_its_id() {
     assert_eq!(check(RED_FLOOD), Ok("Red".into()));
@@ -1022,6 +1043,34 @@ fn a_large_filter_region_keeps_the_object_drawn_over_it() {
     let (opaque, clear) = coarse_stripes(glow);
     assert_eq!(opaque, [0, 0, 255, 255]);
     assert!(clear[3] > 0, "the glow is visible between the source columns");
+}
+
+#[test]
+fn input_only_primitives_keep_clear_input_clear() {
+    let w = 8;
+    for primitives in [
+        r#"<feOffset in="SourceGraphic" dx="1"/>"#,
+        r#"<feGaussianBlur in="SourceAlpha" stdDeviation="1"/>"#,
+        r#"<feOffset in="FillPaint"/>"#,
+        r#"<feMerge><feMergeNode in="BackgroundImage"/></feMerge>"#,
+        r#"<feOffset in="unknown"/><feOffset in="unknown"/>"#,
+        r#"<feOffset result="shifted"/><feMerge><feMergeNode in="shifted"/><feMergeNode/></feMerge>"#,
+        r#"<feMorphology operator="erode" radius="1"/>"#,
+        r#"<feTile/>"#,
+        r#"<feDropShadow flood-color="red"/>"#,
+        r#"<feBlend in="SourceGraphic" in2="SourceGraphic" mode="multiply"/>"#,
+        r#"<feDisplacementMap in="SourceGraphic" in2="SourceGraphic" scale="2"/>"#,
+    ] {
+        let f = filter(json!({"xml": format!(r#"<filter id="f">{primitives}</filter>"#)}));
+        assert!(f.needs_input(), "{primitives}");
+        let mut pixels = vec![0; w * w * 4];
+        f.apply(&mut pixels, w, w, &space(w, w, 1.0, 1.0));
+        assert_eq!(pixels, vec![0; w * w * 4], "{primitives}");
+    }
+    let flood = filter(json!({"xml": r#"<filter id="f"><feFlood/></filter>"#}));
+    assert!(!flood.needs_input());
+    let blended = filter(json!({"xml": r#"<filter id="f"><feFlood/><feBlend in2="SourceGraphic"/></filter>"#}));
+    assert!(!blended.needs_input());
 }
 
 #[test]

@@ -1,10 +1,14 @@
+use super::clipped::clip_inputs;
 use super::lookup::{drawn_outlines, faces_of, shape_builder_shapes, shapes_for};
-use super::map::{BuilderMap, sorted_roots};
+use super::map::{BuilderMap, sorted_roots, whole_roots};
 use super::{Arc, Document, NodeId, PathData, Point, Receiver, ToolContext, TryRecvError, po};
 
 /// What a [`RegionCache`] map was built for: the document's address and revision, the selected ids
 /// and whether filled open paths count as closed.
 pub(super) type CacheKey = (usize, (u64, u64), Vec<NodeId>, bool);
+
+/// Shapes, drawn outlines, and clip group input indices for the map.
+pub(super) type MapInputs = (Vec<po::Shape>, Vec<PathData>, Vec<usize>);
 
 /// Hovering builds the map of inputs with more segments than this on another thread
 /// ([`RegionCache::ready`]); smaller maps are built on the calling thread.
@@ -16,6 +20,7 @@ pub(super) struct Pending {
     pub(super) key: CacheKey,
     pub(super) shapes: Vec<po::Shape>,
     outlines: Vec<PathData>,
+    pub(super) clip_inputs: Vec<usize>,
     pub(super) done: Receiver<BuilderMap>,
 }
 
@@ -52,18 +57,18 @@ pub(super) struct RegionCache {
 
 /// The map of `shapes`: Live Paint faces with `live`, else the Shape Builder map with its edges,
 /// closing gaps up to `gap`.
-fn build_map(shapes: Vec<po::Shape>, live: bool, gap: f64) -> BuilderMap {
+fn build_map(shapes: Vec<po::Shape>, live: bool, gap: f64, clip_inputs: Vec<usize>) -> BuilderMap {
     if live {
         let regions = if shapes.is_empty() { vec![] } else { faces_of(po::live_paint(&shapes).0) };
         BuilderMap { regions, ..Default::default() }
     } else {
-        BuilderMap::of_shapes(shapes, true, gap)
+        BuilderMap::of_shapes(shapes, true, gap).without_clip_edges(clip_inputs)
     }
 }
 
 /// Builds the map of `shapes` ([`build_map`]) on a new thread; None when no thread starts.
 #[cfg(not(target_arch = "wasm32"))]
-fn spawn_build(shapes: Vec<po::Shape>, live: bool, gap: f64) -> Option<Receiver<BuilderMap>> {
+fn spawn_build(shapes: Vec<po::Shape>, live: bool, gap: f64, clip_inputs: Vec<usize>) -> Option<Receiver<BuilderMap>> {
     let (tx, done) = std::sync::mpsc::channel();
     #[cfg(test)]
     let tell = super::background_finished().tell();
@@ -71,7 +76,7 @@ fn spawn_build(shapes: Vec<po::Shape>, live: bool, gap: f64) -> Option<Receiver<
         // The sender goes first, so the count comes after the result or the build's failure.
         #[cfg(test)]
         let (_tell, tx) = (tell, tx);
-        let map = build_map(shapes, live, gap);
+        let map = build_map(shapes, live, gap, clip_inputs);
         // The tool may have dropped the receiver meanwhile (another tool, another selection).
         let _ = tx.send(map);
     });
@@ -80,7 +85,7 @@ fn spawn_build(shapes: Vec<po::Shape>, live: bool, gap: f64) -> Option<Receiver<
 
 /// The web build has no threads.
 #[cfg(target_arch = "wasm32")]
-fn spawn_build(_shapes: Vec<po::Shape>, _live: bool, _gap: f64) -> Option<Receiver<BuilderMap>> {
+fn spawn_build(_shapes: Vec<po::Shape>, _live: bool, _gap: f64, _clip_inputs: Vec<usize>) -> Option<Receiver<BuilderMap>> {
     None
 }
 
@@ -103,14 +108,14 @@ impl RegionCache {
 
     /// The inputs of the selection's map, back → front, and their drawn outlines (Shape Builder
     /// only).
-    pub(super) fn inputs(&self, cx: &ToolContext, open_filled_as_closed: bool) -> (Vec<po::Shape>, Vec<PathData>) {
-        let roots = sorted_roots(cx.doc, &cx.selection.objects);
+    pub(super) fn inputs(&self, cx: &ToolContext, open_filled_as_closed: bool) -> MapInputs {
         if self.live {
-            (shapes_for(cx.doc, &roots).0, vec![])
+            (shapes_for(cx.doc, &whole_roots(cx.doc, &cx.selection.objects)).0, vec![], vec![])
         } else {
+            let roots = sorted_roots(cx.doc, &cx.selection.objects);
             let (shapes, leaves) = shape_builder_shapes(cx.doc, &roots, open_filled_as_closed);
             let outlines = drawn_outlines(cx.doc, &leaves);
-            (shapes, outlines)
+            (shapes, outlines, clip_inputs(cx.doc, &leaves))
         }
     }
 
@@ -158,8 +163,8 @@ impl RegionCache {
                     b
                 }
                 None => {
-                    let (shapes, outlines) = inputs.unwrap_or_else(|| self.inputs(cx, open_filled_as_closed));
-                    (build_map(shapes.clone(), self.live, self.gap), shapes, outlines)
+                    let (shapes, outlines, clip_inputs) = inputs.unwrap_or_else(|| self.inputs(cx, open_filled_as_closed));
+                    (build_map(shapes.clone(), self.live, self.gap, clip_inputs), shapes, outlines)
                 }
             };
             self.install(key, map, shapes, outlines);
@@ -172,7 +177,7 @@ impl RegionCache {
     /// made from, files it under the key of `cx`: nothing it is made from changed. Returns the
     /// inputs it computed when that did not file a map (they changed), for the caller to build
     /// from.
-    pub(super) fn rekey(&mut self, cx: &ToolContext, open_filled_as_closed: bool) -> Option<(Vec<po::Shape>, Vec<PathData>)> {
+    pub(super) fn rekey(&mut self, cx: &ToolContext, open_filled_as_closed: bool) -> Option<MapInputs> {
         let key = Self::key_for(cx, open_filled_as_closed);
         let other = |k: &CacheKey| *k != key && (&k.2, k.3) == (&key.2, key.3);
         if self.pending.as_ref().is_some_and(|p| p.key == key) {
@@ -185,16 +190,18 @@ impl RegionCache {
             return None;
         }
         self.compared = Some(key.clone());
-        let (shapes, outlines) = self.inputs(cx, open_filled_as_closed);
-        if installed && self.shapes == shapes && self.outlines == outlines {
+        let (shapes, outlines, clip_inputs) = self.inputs(cx, open_filled_as_closed);
+        if installed && self.shapes == shapes && self.outlines == outlines && self.map.clip_inputs == clip_inputs {
             self.key = Some(key);
             return None;
         }
-        if let Some(p) = self.pending.as_mut().filter(|p| other(&p.key) && p.shapes == shapes && p.outlines == outlines) {
+        if let Some(p) =
+            self.pending.as_mut().filter(|p| other(&p.key) && p.shapes == shapes && p.outlines == outlines && p.clip_inputs == clip_inputs)
+        {
             p.key = key;
             return None;
         }
-        Some((shapes, outlines))
+        Some((shapes, outlines, clip_inputs))
     }
 
     /// Takes the map being built on another thread once it has arrived, or with `wait` once it
@@ -234,17 +241,17 @@ impl RegionCache {
         if self.pending.is_some() || self.failed.as_ref() == Some(&key) {
             return None;
         }
-        let (shapes, outlines) = inputs.unwrap_or_else(|| self.inputs(cx, open_filled_as_closed));
+        let (shapes, outlines, clip_inputs) = inputs.unwrap_or_else(|| self.inputs(cx, open_filled_as_closed));
         let segments: usize = shapes.iter().map(|s| s.path.subpaths.iter().map(|sp| sp.segment_count()).sum::<usize>()).sum();
         if segments > BACKGROUND_SEGMENTS && cfg!(not(target_arch = "wasm32")) {
-            if let Some(done) = spawn_build(shapes.clone(), self.live, self.gap) {
-                self.pending = Some(Pending { key, shapes, outlines, done });
+            if let Some(done) = spawn_build(shapes.clone(), self.live, self.gap, clip_inputs.clone()) {
+                self.pending = Some(Pending { key, shapes, outlines, clip_inputs, done });
                 return None;
             }
             // No thread started: build here.
             return Some(self.get(cx, open_filled_as_closed));
         }
-        let map = build_map(shapes.clone(), self.live, self.gap);
+        let map = build_map(shapes.clone(), self.live, self.gap, clip_inputs);
         self.install(key, map, shapes, outlines);
         Some(&self.map)
     }

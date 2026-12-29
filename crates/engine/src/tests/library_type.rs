@@ -814,6 +814,9 @@ fn library_text_put_into_a_frame_reports_read_wrap_warnings_once() {
 
 #[test]
 fn clipboard_font_refresh_keeps_one_wrap_warning_until_another_copy() {
+    if !crate::tests::in_own_process("tests::library_type::clipboard_font_refresh_keeps_one_wrap_warning_until_another_copy") {
+        return;
+    }
     let mut s = session();
     let mut path = Node::path(NodeId(2000), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
     path.extras_mut().mask = Some(Box::new(OpacityMask::new(Node::group(NodeId(1000), art_past_the_wrap_limit()), true)));
@@ -1202,6 +1205,9 @@ fn library_inline_graphs_measure_labels_in_the_imported_composite_font() {
 
 #[test]
 fn clipboard_font_refresh_keeps_the_warning_for_layers_past_the_wrap_limit() {
+    if !crate::tests::in_own_process("tests::library_type::clipboard_font_refresh_keeps_the_warning_for_layers_past_the_wrap_limit") {
+        return;
+    }
     let mut s = session();
     let mut source = Document::new(200.0, 200.0);
     source.layers = vec![Arc::new(Node::group(NodeId(9999), art_past_the_wrap_limit()))];
@@ -1247,6 +1253,9 @@ fn added_wrap_without_inline_art_leaves_unrelated_symbol_type_unmeasured() {
 
 #[test]
 fn clipboard_font_refresh_keeps_warnings_for_unchanged_oversized_definitions() {
+    if !crate::tests::in_own_process("tests::library_type::clipboard_font_refresh_keeps_warnings_for_unchanged_oversized_definitions") {
+        return;
+    }
     for kind in ["symbol", "pattern", "design"] {
         let mut s = session();
         let mut source = Document::new(200.0, 200.0);

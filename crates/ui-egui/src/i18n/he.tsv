@@ -11179,7 +11179,7 @@ file-filter	Templates	תבניות
 @msg	the circles are too far apart for this gap: raise the gap	העיגולים רחוקים מדי זה מזה עבור מרווח זה: יש להגדיל את המרווח
 @msg	the circles are too far apart for this radius	העיגולים רחוקים מדי זה מזה עבור רדיוס זה
 @msg	the circles are too far apart for this radius: raise the radius	העיגולים רחוקים מדי זה מזה עבור רדיוס זה: יש להגדיל את הרדיוס
-@msg	the clipping path stays at the bottom of its clip group; release the clipping mask first	נתיב החיתוך נשאר בתחתית קבוצת החיתוך שלו; יש לשחרר תחילה את מסכת החיתוך
+@msg	the clipping path stays in its clip group; release the clipping mask first	נתיב החיתוך נשאר בקבוצת החיתוך שלו; יש לשחרר תחילה את מסכת החיתוך
 	The closest color that passes {level}: click to apply it.	הצבע הקרוב ביותר שעובר {level}: לחיצה תיישם אותו.
 @msg	the CMYK image couldn't be written	לא ניתן היה לכתוב את תמונת ה-CMYK
 @msg	the code runs past its last instruction	הקוד רץ מעבר להוראה האחרונה שלו

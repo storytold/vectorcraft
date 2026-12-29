@@ -459,16 +459,64 @@ fn results_of(primitives: &[roxmltree::Node]) -> Vec<String> {
     drawn
 }
 
+/// Whether every primitive preserves transparency. Inputs read the source or earlier results,
+/// with unknown names reading the previous result or the source on the first primitive.
+fn needs_input(f: roxmltree::Node) -> bool {
+    primitives_of(f).iter().all(|p| vectorcraft_doc::appearance::INPUT_PRIMITIVES.contains(&p.tag_name().name()))
+}
+
+/// The primitive whose result primitive `i` reads as `input` (its `in`, for one), by index among the
+/// `results` of all ([`results_of`]): the one before it without a name or with an unknown one, and
+/// `None` for the source.
+fn read_by(results: &[String], i: usize, input: Option<&str>) -> Option<usize> {
+    match input {
+        Some("SourceGraphic" | "SourceAlpha" | "BackgroundImage" | "BackgroundAlpha" | "FillPaint" | "StrokePaint") => None,
+        v => v.and_then(|v| results.get(..i)?.iter().rposition(|r| r == v)).or(i.checked_sub(1)),
+    }
+}
+
+/// Does a blur reach the result of filter `f`: is an `feGaussianBlur` or `feDropShadow` with a
+/// `stdDeviation` other than zero its last primitive, or one that the last reads, also through others?
+fn blurs_result(f: roxmltree::Node) -> bool {
+    let primitives = primitives_of(f);
+    let results = results_of(&primitives);
+    let mut reached = vec![false; primitives.len()];
+    if let Some(last) = reached.last_mut() {
+        *last = true;
+    }
+    for (i, p) in primitives.iter().enumerate().rev() {
+        if reached.get(i) != Some(&true) {
+            continue;
+        }
+        let inputs: Vec<Option<&str>> = match p.tag_name().name() {
+            name @ ("feGaussianBlur" | "feDropShadow") => {
+                // Without one a shadow is blurred by 2 and a blur does nothing.
+                let blurred = |v: &str| numbers(v).is_some_and(|v| v.iter().any(|d| *d > 0.0));
+                if p.attribute("stdDeviation").map_or(name == "feDropShadow", blurred) {
+                    return true;
+                }
+                vec![p.attribute("in")]
+            }
+            "feFlood" | "feImage" | "feTurbulence" => vec![],
+            "feMerge" => p.children().filter(|c| c.tag_name().name() == "feMergeNode").map(|c| c.attribute("in")).collect(),
+            "feBlend" | "feComposite" | "feDisplacementMap" => vec![p.attribute("in"), p.attribute("in2")],
+            _ => vec![p.attribute("in")],
+        };
+        for from in inputs.into_iter().filter_map(|input| read_by(&results, i, input)) {
+            if let Some(r) = reached.get_mut(from) {
+                *r = true;
+            }
+        }
+    }
+    false
+}
+
 /// Which of `primitives` has the subregion that an `feTile` repeats: the one its `in` names, or
 /// the one before it. An `feOffset` of another result has that result's subregion in resvg, so the
 /// one it moves counts too.
 fn tiled(primitives: &[roxmltree::Node]) -> Vec<bool> {
     let results = results_of(primitives);
-    // The primitive that the input of primitive `i` is the result of.
-    let input = |i: usize| match primitives.get(i)?.attribute("in") {
-        Some("SourceGraphic" | "SourceAlpha" | "BackgroundImage" | "BackgroundAlpha" | "FillPaint" | "StrokePaint") => None,
-        v => v.and_then(|v| results.get(..i)?.iter().rposition(|r| r == v)).or(i.checked_sub(1)),
-    };
+    let input = |i: usize| read_by(&results, i, primitives.get(i)?.attribute("in"));
     let named = |i: usize, name: &str| primitives.get(i).is_some_and(|n| n.tag_name().name() == name);
     let mut tiled = vec![false; primitives.len()];
     for i in (0..primitives.len()).filter(|&i| named(i, "feTile")) {
@@ -1611,6 +1659,9 @@ pub struct SvgFilterFx {
     box_units: bool,
     /// Does resvg need the object's box and the region as they are ([`fitted`])?
     fitted: bool,
+    needs_input: bool,
+    /// Does a blur reach its result ([`blurs_result`])?
+    blurs: bool,
     /// The edit that leaves out the object when it is drawn unchanged over the rest of the result
     /// ([`under_source`]): on coarser pixels the filter runs without that layer, and the object
     /// is drawn over its result at the raster's own pixels.
@@ -1851,7 +1902,9 @@ impl SvgFilterFx {
         let scale = scale_param(p);
         let under = under_source(f, head).map(Box::new);
         let cut = cut_of(f);
-        Some(Self { xml, scale, origin: origin_param(p), axes, region, measured, window, blur, box_units, fitted, under, cut })
+        let needs_input = needs_input(f);
+        let blurs = blurs_result(f);
+        Some(Self { xml, scale, origin: origin_param(p), axes, region, measured, window, blur, box_units, fitted, needs_input, blurs, under, cut })
     }
 
     /// The filter's user space → the document: moved to `origin`, scaled by `scale`, along `axes`.
@@ -1958,6 +2011,11 @@ impl SvgFilterFx {
         &self.xml
     }
 
+    /// Does its result hold something blurred ([`blurs_result`])?
+    pub fn blurs(&self) -> bool {
+        self.blurs
+    }
+
     /// Is its region in user space measured against the object's box ([`region_length`])? SVG
     /// output keeps such a filter as a filter only when no other raster effect comes before it.
     pub fn measured(&self) -> bool {
@@ -1968,6 +2026,10 @@ impl SvgFilterFx {
     /// document's (`scale` 1, no `axes`)?
     pub fn moves_only(&self) -> bool {
         self.scale == 1.0 && self.axes == Affine::IDENTITY
+    }
+
+    pub(crate) fn needs_input(&self) -> bool {
+        self.needs_input
     }
 
     /// Can SVG import store the filter's user space ([`Self::to_doc`]) again ([`user_space`])? Its

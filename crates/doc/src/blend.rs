@@ -52,7 +52,8 @@
 //!   position separately); text interpolates its colours and sizes run by run.
 //! - **Spine** ([`blend_spine`]): the straight lines between the key centres until it is edited
 //!   or replaced; then a path whose anchors the keys sit on (`key_anchors`). Steps follow it by
-//!   arc length; Align to Path turns them to its direction.
+//!   arc length, or by the curve parameter of its segments ([`BlendSpec::even_along_curves`]);
+//!   Align to Path turns them to its direction.
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
@@ -64,7 +65,8 @@ use craft_geom::kurbo::{CubicBez, Line, ParamCurve, ParamCurveArclen, ParamCurve
 use craft_geom::shapes::CornerKind;
 use craft_geom::{Affine, Anchor, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
 use vectorcraft_color::{
-    Color, Freeform, FreeformPoint, Gradient, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, MidpointCurve, Paint,
+    Color, Freeform, FreeformPoint, Gradient, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, MidpointCurve,
+    Paint,
 };
 
 use crate::ShapeMode;
@@ -323,13 +325,13 @@ fn lerp_freeform(a: &Freeform, b: &Freeform, t: f64, tc: f32) -> Option<Freeform
     Some(Freeform { points: points.collect(), lines: near.lines.clone(), mode: near.mode, clears_paper: near.clears_paper })
 }
 
-/// Unplaced gradient angle `a` (degrees) turned toward `b` by `t`, the shorter way round.
+/// Unplaced gradient angle `a` (degrees) turned toward `b` by `t` as a placed gradient turns
+/// ([`GradientGeom::shorter_turn`]).
 fn lerp_degrees(a: f64, b: f64, t: f64) -> f64 {
-    if (b - a).abs() <= 180.0 {
+    if (b - a).abs() < 179.0 {
         return lerp_f64(a, b, t);
     }
-    let turn = (b - a + 180.0).rem_euclid(360.0) - 180.0;
-    (a + turn * t + 180.0).rem_euclid(360.0) - 180.0
+    (a + GradientGeom::shorter_turn(a, b) * t + 180.0).rem_euclid(360.0) - 180.0
 }
 
 /// Whether any stop carries a swatch link or plates that freeform points cannot carry.
@@ -4329,22 +4331,27 @@ fn strokes_open_contour(n: &Node) -> bool {
 /// that a clipping group's clipping path comes first wherever it sits, as files keep it. The steps
 /// draw what they make from a hidden member, as they do from a hidden key, so the first
 /// member of a group that does not clip is left out when it is art the group keeps to be made
-/// again: the original shapes of a Shaper group, or the hidden source image of an Image Trace
-/// object, whose view is for the screen only.
+/// again ([`keeps_source`]).
 fn paired_members(n: &Node) -> Vec<usize> {
     if let NodeKind::Group { children, clip: true } = &n.kind
         && let Some(k) = crate::clipping_path_in(children)
     {
         return std::iter::once(k).chain((0..children.len()).filter(|i| *i != k)).collect();
     }
-    let source = match &n.kind {
+    (usize::from(keeps_source(n))..members_of(n)).collect()
+}
+
+/// Is the first member of `n`, a group that does not clip, art the group keeps to be made again: the
+/// original shapes of a Shaper group, or the hidden source image of an Image Trace object, whose view
+/// is for the screen only?
+fn keeps_source(n: &Node) -> bool {
+    match &n.kind {
         NodeKind::Group { children, clip: false } => {
             let image = |c: &Arc<Node>| !c.visible && matches!(c.kind, NodeKind::Image(_));
             n.extras().shaper.is_some() || (n.extras().trace.is_some() && children.first().is_some_and(image))
         }
         _ => false,
-    };
-    (usize::from(source)..members_of(n)).collect()
+    }
 }
 
 /// `n` as the only member of a group with no appearance of its own ([`stands_in_for_group`]). When
@@ -4384,14 +4391,17 @@ type MemberMode = Option<ShapeMode>;
 /// when `in_live` is true because a blend, repeat, or envelope can give the clipping paths of its
 /// raised regions even when the group holds only images. A path without points and a compound shape
 /// with an empty area count. So do hidden objects and guides in a plain group or blend, since the
-/// steps draw them. A symbol instance and a placed document always count because their art is external
+/// steps draw them. The original shapes of a Shaper group do not, since neither the area nor the steps
+/// draw them ([`keeps_source`]). A symbol instance and a placed document always count because their art is external
 /// to `n`.
 fn member_gives_shape(n: &Node, in_live: bool) -> bool {
     let shown = |members: &[Arc<Node>]| members.iter().any(|m| m.visible && !m.is_guide() && member_gives_shape(m, true));
     match &n.kind {
         NodeKind::Image(_) | NodeKind::RulerGuide { .. } => false,
         NodeKind::Intertwine { .. } => in_live,
-        NodeKind::Group { children, .. } => n.is_compound_shape() || children.iter().any(|m| member_gives_shape(m, in_live)),
+        NodeKind::Group { children, .. } => {
+            n.is_compound_shape() || children.iter().skip(usize::from(keeps_source(n))).any(|m| member_gives_shape(m, in_live))
+        }
         NodeKind::Blend { children, .. } => children.iter().any(|m| member_gives_shape(m, true)),
         NodeKind::Repeat(r) => matches!(&r.kind, crate::RepeatKind::Repeater(g) if g.clipped || g.distorted) || shown(r.repeated()),
         NodeKind::Envelope { content, options, .. } => options.preserve_shape == PreserveShape::ClippingMask || shown(content),
@@ -4645,7 +4655,7 @@ fn effects_weight(effects: &[crate::Effect]) -> usize {
 }
 
 /// The appearance rows and their owned lists copied or interpolated for each member pair.
-fn appearance_weight(a: &Appearance) -> usize {
+pub(crate) fn appearance_weight(a: &Appearance) -> usize {
     a.items
         .iter()
         .map(|item| {
@@ -4677,7 +4687,7 @@ fn appearance_weight(a: &Appearance) -> usize {
 /// a live object such as a blend, an envelope or a repeat is never shared. Members that copy mask
 /// art are also excluded from sharing when masked. Mask art is counted by `weight`. Text wrap
 /// has fixed-size options, and mesh ink sources and mounted artwork are shared by Arc.
-fn extras_weight(e: &NodeExtras) -> usize {
+pub(crate) fn extras_weight(e: &NodeExtras) -> usize {
     let anchors = |p: &PathData| p.subpaths.iter().map(|s| s.anchors.len()).fold(p.subpaths.len(), usize::saturating_add);
     let overrides = e
         .symbol_overrides
@@ -4770,8 +4780,19 @@ fn link_weight(link: &crate::LinkInfo) -> usize {
 /// runs and bytes, including member and opacity mask art, text frames and wrap paths, blend spines
 /// and envelope geometry.
 fn weight(n: &Node) -> usize {
+    let mask = n.extras().mask.as_ref().map_or(0, |m| weight(&m.art));
+    let own = kind_weight(&n.kind)
+        .saturating_add(appearance_weight(&n.appearance))
+        .saturating_add(extras_weight(n.extras()))
+        .saturating_add(n.name.as_ref().map_or(0, String::len))
+        .saturating_add(1);
+    n.children().into_iter().flatten().map(|c| weight(c)).fold(own.saturating_add(mask), usize::saturating_add)
+}
+
+/// The variable-length data of an object of kind `kind`, without its members.
+pub(crate) fn kind_weight(kind: &NodeKind) -> usize {
     let anchors = |p: &PathData| p.subpaths.iter().map(|s| s.anchors.len()).fold(p.subpaths.len(), usize::saturating_add);
-    let own = match &n.kind {
+    match kind {
         NodeKind::Path { path, live, .. } => anchors(path).saturating_add(live.as_deref().map_or(0, |live| match live {
             LiveShape::Polygon { radii, kinds, .. } | LiveShape::Star { radii, kinds, .. } => radii.len().saturating_add(kinds.len()),
             LiveShape::Path { base, radii, kinds, .. } => anchors(base).saturating_add(radii.len()).saturating_add(kinds.len()),
@@ -4820,11 +4841,8 @@ fn weight(n: &Node) -> usize {
             crate::RepeatKind::Repeater(grid) => {
                 let template =
                     grid.template.as_ref().map_or(0, |t| t.areas().iter().map(|a| a.name.len()).fold(t.areas().len(), usize::saturating_add));
-                template.saturating_add(
-                    grid.boundary_distortion
-                        .as_ref()
-                        .map_or(0, |d| effects_weight(&d.effects).saturating_add(d.outline.as_ref().map_or(0, |(p, _)| anchors(p)))),
-                )
+                let effects = grid.boundary_distortion.as_ref().map_or(0, |d| effects_weight(&d.effects));
+                grid.boundary_outlines().map(anchors).fold(template.saturating_add(effects), usize::saturating_add)
             }
             _ => 0,
         },
@@ -4834,15 +4852,7 @@ fn weight(n: &Node) -> usize {
             crate::EnvelopeKind::Warp { style, .. } => style.len(),
         },
         _ => 0,
-    };
-    let mask = n.extras().mask.as_ref().map_or(0, |m| weight(&m.art));
-    let own = own
-        .saturating_add(mask)
-        .saturating_add(appearance_weight(&n.appearance))
-        .saturating_add(extras_weight(n.extras()))
-        .saturating_add(n.name.as_ref().map_or(0, String::len))
-        .saturating_add(1);
-    n.children().into_iter().flatten().map(|c| weight(c)).fold(own, usize::saturating_add)
+    }
 }
 
 /// The pairs a path makes with `n` when it stands in for a group ([`stands_in_for_group`]): one
@@ -6618,8 +6628,115 @@ fn color_steps(d: f64, ba: Rect, bb: Rect, scale: f64) -> usize {
     by_color.min(by_density) as usize
 }
 
-/// Number of intermediate steps between two keys. Specified Distance counts along the spine, `len`
-/// long between them. Smooth Color counts from the keys' colors, opacities, and visible bounds,
+/// The length Specified Distance divides into steps between keys `i` and `i + 1`, `a` and `b`: the
+/// arc length between them along a spine the blend stores, and otherwise the distance between their
+/// corresponding edges ([`edges_apart`]), which is also taken where a stored spine has no length
+/// between them. With `turned`, the most it can be once the blend is turned by any angle.
+fn spaced_length(a: &Node, b: &Node, i: usize, spec: &BlendSpec, rail: Option<&Rail>, turned: bool) -> f64 {
+    let edges = if turned { edges_apart_turned } else { edges_apart };
+    spacing_spine_length(i, spec, rail).unwrap_or_else(|| edges(a, b))
+}
+
+/// The stored spine length used for spacing, if the span has length.
+fn spacing_spine_length(i: usize, spec: &BlendSpec, rail: Option<&Rail>) -> Option<f64> {
+    length_along(i, spec, rail).filter(|l| *l > 1e-9)
+}
+
+/// The arc length between keys `i` and `i + 1` along the spine the blend stores, 0 when that has no
+/// length, and `None` for a blend that stores none.
+fn length_along(i: usize, spec: &BlendSpec, rail: Option<&Rail>) -> Option<f64> {
+    stored_spine(spec).map(|_| rail.map_or(0.0, |r| r.len(i)))
+}
+
+/// The geometric bounds of two keys whose edges can be compared. `None` when a key has none, or holds a
+/// symbol instance, whose bounds are not those of the symbol's art.
+fn compared_bounds(a: &Node, b: &Node) -> Option<(Rect, Rect)> {
+    let holds_instance = |key: &Node| {
+        let mut found = false;
+        key.walk(&mut |n| found |= matches!(n.kind, NodeKind::SymbolInstance { .. }));
+        found
+    };
+    if holds_instance(a) || holds_instance(b) {
+        return None;
+    }
+    a.geometric_bounds().zip(b.geometric_bounds())
+}
+
+/// How far apart the corresponding edges of two keys' geometric bounds are: the diagonal of the
+/// larger distance between their left or right edges and the larger one between their top or bottom
+/// edges. For keys of one size it is the distance between their centers, and that is also used when
+/// the keys have no bounds to compare ([`compared_bounds`]).
+fn edges_apart(a: &Node, b: &Node) -> f64 {
+    let Some((ba, bb)) = compared_bounds(a, b) else { return center_of(a).distance(center_of(b)) };
+    let across = (ba.x0 - bb.x0).abs().max((ba.x1 - bb.x1).abs());
+    let down = (ba.y0 - bb.y0).abs().max((ba.y1 - bb.y1).abs());
+    across.hypot(down)
+}
+
+/// An upper bound on [`edges_apart`] when both keys turn by the same angle.
+fn edges_apart_turned(a: &Node, b: &Node) -> f64 {
+    let Some((ba, bb)) = compared_bounds(a, b) else { return center_of(a).distance(center_of(b)) };
+    let (ca, cb) = (ba.center(), bb.center());
+    let centers = ca.distance(cb);
+    if let Some(residual) = moved_copy_residual(a, b, ca, cb) {
+        // Each axis can add at most the residual to the edge distance.
+        return centers + residual * std::f64::consts::SQRT_2;
+    }
+    let reach = |r: Rect| r.width().hypot(r.height()) / 2.0;
+    (centers + reach(ba).max(reach(bb))) * std::f64::consts::SQRT_2
+}
+
+/// The largest point mismatch after translating matching paths or groups by their center offset.
+fn moved_copy_residual(a: &Node, b: &Node, ca: Point, cb: Point) -> Option<f64> {
+    let by = cb - ca;
+    let component = |p: f64, q: f64, offset: f64, center: f64| {
+        let gap = (q - p - offset).abs();
+        // Moving a point and measuring the centers can each round the translation.
+        let rounding = p.abs().max(q.abs()) * f64::EPSILON + center * f64::EPSILON;
+        if offset != 0.0 && gap <= rounding { 0.0 } else { gap }
+    };
+    let (cx, cy) = (ca.x.abs().max(cb.x.abs()), ca.y.abs().max(cb.y.abs()));
+    let mut largest = 0.0_f64;
+    let mut moved = |p: Point, q: Point| {
+        let dx = component(p.x, q.x, by.x, cx);
+        let dy = component(p.y, q.y, by.y, cy);
+        let gap = dx.hypot(dy);
+        largest = largest.max(gap);
+        gap < 1e-9
+    };
+    matching_copy_points(a, b, &mut moved).then_some(largest)
+}
+
+/// Visit corresponding points in order until the structure, a point, or what a clipping path clips to
+/// (visible members, guides, and whether its members intersect) fails to match.
+fn matching_copy_points(a: &Node, b: &Node, moved: &mut impl FnMut(Point, Point) -> bool) -> bool {
+    if a.visible != b.visible || a.is_guide() != b.is_guide() || a.extras().clip_intersect != b.extras().clip_intersect {
+        return false;
+    }
+    let mut members_match = |x: &[Arc<Node>], y: &[Arc<Node>]| {
+        x.len() == y.len()
+            && a.editing_children().len() == b.editing_children().len()
+            && x.iter().zip(y).all(|(p, q)| matching_copy_points(p, q, moved))
+    };
+    match (&a.kind, &b.kind) {
+        (NodeKind::Group { children: x, .. }, NodeKind::Group { children: y, .. }) => {
+            a.clipping_path_index() == b.clipping_path_index() && members_match(x, y)
+        }
+        (NodeKind::Compound { children: x, .. }, NodeKind::Compound { children: y, .. }) => members_match(x, y),
+        (NodeKind::Path { path: x, .. }, NodeKind::Path { path: y, .. }) => {
+            x.subpaths.len() == y.subpaths.len()
+                && x.subpaths.iter().zip(&y.subpaths).all(|(x, y)| {
+                    x.closed == y.closed
+                        && x.anchors.len() == y.anchors.len()
+                        && x.anchors.iter().zip(&y.anchors).all(|(p, q)| moved(p.p, q.p) && moved(p.h_in, q.h_in) && moved(p.h_out, q.h_out))
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Number of intermediate steps between two keys. Specified Distance counts from `len`, the length
+/// between them ([`spaced_length`]). Smooth Color counts from the keys' colors, opacities, and visible bounds,
 /// whatever the spine: keys whose colors or opacities differ make [`color_steps`] ([`level_steps`]
 /// when either key has no bounds), and others make [`spatial_steps`] (1 when either key has no bounds).
 pub fn blend_step_count(a: &Node, b: &Node, spacing: BlendSpacing, len: f64) -> usize {
@@ -6635,6 +6752,12 @@ fn blend_step_count_with_rings(a: &Node, b: &Node, spacing: BlendSpacing, len: f
         }
         BlendSpacing::SmoothColor => smooth_steps(a, b, color_distance(a, b, rings), scale),
     }
+}
+
+/// Does Smooth Color count the steps between keys `a` and `b` from their colors or opacities, not from
+/// the distance between them? A difference below a thousandth of a step counts as none.
+pub fn counts_by_color(a: &Node, b: &Node) -> bool {
+    color_distance(a, b, false).is_some_and(|d| d * 255.0 > 1e-3)
 }
 
 /// Smooth Color's steps between two keys whose colors or opacities differ by `distance`
@@ -6813,6 +6936,29 @@ impl Spine {
         self.on_segment(i, s)
     }
 
+    /// Arc length of the point at `u` segments from the start: 1.5 is the point at parameter 0.5 of
+    /// the second segment's curve. On a closed spine, `u` past the last segment goes on round it; on
+    /// an open one it is the end.
+    fn length_on_curve(&self, u: f64) -> f64 {
+        let sp = &self.subpath;
+        let n = sp.segment_count();
+        if n == 0 || !u.is_finite() {
+            return 0.0;
+        }
+        let laps = if self.closed { (u / n as f64).floor() } else { 0.0 };
+        let u = (u - laps * n as f64).clamp(0.0, n as f64);
+        let i = (u.floor() as usize).min(n - 1);
+        let t = u - i as f64;
+        let (start, end) = self.segment_span(i);
+        let share = if sp.segment_is_line(i) {
+            t
+        } else {
+            let c = sp.segment(i);
+            c.subsegment(0.0..t).arclen(1e-9) / c.arclen(1e-9).max(1e-12)
+        };
+        laps * self.length() + start + (end - start) * share
+    }
+
     /// Arc length at the start and at the end of segment `i`.
     fn segment_span(&self, i: usize) -> (f64, f64) {
         let start = if i == 0 { 0.0 } else { self.anchor_length(i).unwrap_or(0.0) };
@@ -6883,6 +7029,28 @@ pub fn blend_spine(keys: &[Arc<Node>], spec: &BlendSpec) -> Option<(PathData, Op
         return None;
     }
     layout_spine(keys, spec)
+}
+
+/// The points that [`blend_spine`] puts on the segments of a spine from Replace Spine once a key is moved
+/// off it: for each, the index of its key in `keys` and the number of the point. The lengths of the
+/// segments place them, so resizing the blend can put them between other points. The copy of a closed
+/// spine's first point that opening it adds at the end is not among them.
+pub fn added_key_points(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<(usize, usize)> {
+    let Some(first) = stored_spine(spec).and_then(|path| path.subpaths.first()) else { return vec![] };
+    if pinned(spec, keys.len(), first.anchors.len()).is_some() {
+        return vec![];
+    }
+    let mut path = PathData::single(first.clone());
+    if Spine::new(&path).is_none_or(|sp| keys_spread_along(keys, &sp)) {
+        return vec![];
+    }
+    let mut added = HashSet::new();
+    let Some(anchors) = spread_anchors_recording(&mut path, keys.len(), |_| {}, &mut |at, _, _| {
+        added.insert(at);
+    }) else {
+        return vec![];
+    };
+    anchors.into_iter().enumerate().filter(|(_, at)| added.contains(at)).collect()
 }
 
 /// The line the steps of a blend of `keys` are placed along: [`blend_spine`]'s path for a blend
@@ -7265,6 +7433,9 @@ struct Rail {
     spine: Spine,
     /// Arc length of each key.
     stops: Vec<f64>,
+    /// With [`BlendSpec::even_along_curves`], how many segments from the spine's start each key is
+    /// ([`Spine::length_on_curve`]); empty when the steps go evenly by arc length.
+    segments: Vec<f64>,
     centers: Vec<Point>,
     /// With Align to Path, where the direction of the objects between keys `i` and `i + 1` comes
     /// from; empty with Align to Page.
@@ -7324,12 +7495,14 @@ impl Rail {
         let spine = Spine::new(&path)?;
         let total = spine.length();
         let k = keys.len();
+        let mut segments = Vec::new();
         let stops = match anchors {
             Some(ka) => {
                 let mut v: Vec<f64> = Vec::with_capacity(k);
                 let mut used = HashSet::new();
                 for a in ka {
                     let mut s = spine.anchor_length(a).unwrap_or(0.0);
+                    let mut segment = a as f64;
                     let back = !used.insert(a);
                     // On a closed spine the key back at the start sits at its far end. One on an
                     // anchor of its own in the same place sits there with the key before it.
@@ -7339,8 +7512,12 @@ impl Rail {
                         && (back || s < *prev - 1e-9)
                     {
                         s += total;
+                        segment += spine.subpath.segment_count() as f64;
                     }
                     v.push(s);
+                    if spec.even_along_curves {
+                        segments.push(segment);
+                    }
                 }
                 v
             }
@@ -7352,7 +7529,7 @@ impl Rail {
                 .collect(),
         };
         let spans = if rotate { span_angles(&spine, &stops) } else { Vec::new() };
-        let mut rail = Self { spine, stops, centers: keys.iter().map(|k| center_of(k)).collect(), spans, reference: None };
+        let mut rail = Self { spine, stops, segments, centers: keys.iter().map(|k| center_of(k)).collect(), spans, reference: None };
         let nearest_start = (0..rail.stops.len()).min_by(|&a, &b| rail.stops[a].total_cmp(&rail.stops[b]));
         rail.reference = nearest_start.and_then(|i| {
             let raw = rail.stops[i];
@@ -7427,7 +7604,13 @@ impl Rail {
     fn transform(&self, n: &Node, i: usize, t: f64) -> Affine {
         let (Some(&s0), Some(&c0)) = (self.stops.get(i), self.centers.get(i)) else { return Affine::IDENTITY };
         let (raw, base) = match (self.stops.get(i + 1), self.centers.get(i + 1)) {
-            (Some(&s1), Some(&c1)) if t > 0.0 => (lerp_f64(s0, s1, t), c0.lerp(c1, t)),
+            (Some(&s1), Some(&c1)) if t > 0.0 => {
+                let raw = match (self.segments.get(i), self.segments.get(i + 1)) {
+                    (Some(&u0), Some(&u1)) => self.spine.length_on_curve(lerp_f64(u0, u1, t)),
+                    _ => lerp_f64(s0, s1, t),
+                };
+                (raw, c0.lerp(c1, t))
+            }
             _ => (s0, c0),
         };
         let s = Self::on_spine(&self.spine, raw);
@@ -7575,8 +7758,10 @@ pub fn steps_knockout_shows(steps: &[Arc<Node>]) -> bool {
 /// proportionally fewer steps between each pair of keys ([`fit_steps`]).
 pub const MAX_BLEND_STEPS: usize = 100_000;
 
-/// The steps between each pair of keys, as the blend's spacing asks for them.
-fn requested_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>, scale: f64) -> Vec<usize> {
+/// The steps between each pair of keys, as the blend's spacing asks for them. With `placed`, those of
+/// the blend scaled by it, and as many as Specified Distance can ask for at any rotation.
+fn requested_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>, placed: Option<f64>) -> Vec<usize> {
+    let scale = placed.unwrap_or(1.0);
     keys.windows(2)
         .enumerate()
         .map(|(i, w)| match w {
@@ -7586,7 +7771,8 @@ fn requested_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>, sc
                     smooth_steps(source_a, source_b, *distance, scale)
                 }
                 _ => {
-                    let len = rail.map_or_else(|| center_of(a).distance(center_of(b)), |r| r.len(i));
+                    let by_length = matches!(spec.spacing, BlendSpacing::Distance(_));
+                    let len = if by_length { spaced_length(a, b, i, spec, rail, placed.is_some()) } else { 0.0 };
                     blend_step_count_with_rings(a, b, spec.spacing, len, spec.rings, scale)
                 }
             },
@@ -7948,8 +8134,8 @@ enum StepStrokes<'a> {
 /// address while the count runs.
 #[derive(Default)]
 struct StepCount {
-    /// The scale the blends are drawn at, 1 when `None`.
-    scale: Option<f64>,
+    /// The scale of a placement that can also turn the blends, or `None` for blends as they are.
+    placed: Option<f64>,
     known: std::collections::HashMap<(usize, bool), usize>,
 }
 
@@ -8055,7 +8241,7 @@ impl StepCount {
     /// in all, its keys' included. `keep` as in [`Self::steps`].
     fn blend(&mut self, keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>, keep: impl FnMut(usize, Lerp)) -> (Vec<usize>, usize) {
         let inside = self.nodes(keys, false);
-        let want = requested_steps(keys, spec, rail, self.scale.unwrap_or(1.0));
+        let want = requested_steps(keys, spec, rail, self.placed);
         let each = self.steps(keys, spec, &want, inside, keep);
         let kept = fit_steps(&want, &each, inside);
         let total = kept.iter().zip(&each).map(|(&n, &c)| n.saturating_mul(c)).fold(inside, usize::saturating_add);
@@ -8084,13 +8270,45 @@ impl StepCount {
 /// spacing asks for, fewer when they and the steps of the blends nested in them would pass
 /// [`MAX_BLEND_STEPS`] ([`blend_expand`] makes these).
 pub fn blend_steps(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<usize> {
-    blend_steps_at(keys, spec, 1.0)
+    StepCount::default().blend(keys, spec, Rail::new(keys, spec).as_ref(), |_, _| ()).0
 }
 
-/// [`blend_steps`] of the blend scaled by `scale`, a positive number. The scale changes the lengths
-/// used for spacing without resizing the keys.
+/// [`blend_steps`] of the blend scaled by `scale`, a positive number, with as many steps of a
+/// Specified Distance as it can make at any rotation. The scale changes the lengths used for spacing
+/// without resizing the keys. Where the blend or one in its keys has steps that turning changes, the
+/// counts are not lowered to [`MAX_BLEND_STEPS`] in all: a pair estimated too high would lower the
+/// others below what they make.
 pub fn blend_steps_at(keys: &[Arc<Node>], spec: &BlendSpec, scale: f64) -> Vec<usize> {
-    StepCount { scale: Some(scale), ..StepCount::default() }.blend(keys, spec, Rail::new(keys, spec).as_ref(), |_, _| ()).0
+    let rail = Rail::new(keys, spec);
+    if turning_changes_steps(keys, spec, rail.as_ref()) {
+        return requested_steps(keys, spec, rail.as_ref(), Some(scale));
+    }
+    StepCount { placed: Some(scale), ..StepCount::default() }.blend(keys, spec, rail.as_ref(), |_, _| ()).0
+}
+
+/// Whether turning a blend can change how far apart the edges are that Specified Distance measures,
+/// in the blend itself or in one in its keys.
+fn turning_changes_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>) -> bool {
+    let changes = |keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>| {
+        matches!(spec.spacing, BlendSpacing::Distance(_))
+            && keys.iter().zip(keys.iter().skip(1)).enumerate().any(|(i, (a, b))| {
+                spacing_spine_length(i, spec, rail).is_none()
+                    && compared_bounds(a, b).is_some_and(|(ba, bb)| moved_copy_residual(a, b, ba.center(), bb.center()) != Some(0.0))
+            })
+    };
+    changes(keys, spec, rail)
+        || keys.iter().any(|key| {
+            let mut found = false;
+            key.walk(&mut |n| {
+                if !found
+                    && let NodeKind::Blend { children, spec } = &n.kind
+                    && matches!(spec.spacing, BlendSpacing::Distance(_))
+                {
+                    found = changes(children, spec, Rail::new(children, spec).as_ref());
+                }
+            });
+            found
+        })
 }
 
 /// The most anchor points that a step between `a` and `b`, paths or compound paths, can have. Two
@@ -8199,8 +8417,9 @@ pub fn blend_steps_made(n: &Node) -> usize {
 }
 
 /// Does each pair of `keys` blended with `spec` ask for the same number of steps
-/// ([`blend_step_count`]) when each coordinate it counts from moves by up to `length` points and,
-/// for Smooth Color, a nonzero color or opacity difference changes by up to `color` (0 to 1)?
+/// ([`blend_step_count`]) when the length that Specified Distance counts from
+/// ([`spaced_length`]), or each coordinate that Smooth Color counts from, moves by up to `length`
+/// points and, for Smooth Color, a nonzero color or opacity difference changes by up to `color` (0 to 1)?
 /// False when a count sits that close to where it changes, and for Smooth Color by distance when
 /// the keys are at most `4 × length` wide or high. Specified Steps always asks for the same number.
 pub fn blend_steps_settled(keys: &[Arc<Node>], spec: &BlendSpec, length: f64, color: f64) -> bool {
@@ -8211,9 +8430,15 @@ pub fn blend_steps_settled(keys: &[Arc<Node>], spec: &BlendSpec, length: f64, co
             BlendSpacing::Steps(_) => true,
             // The count is `len / d` rounded, which grows with `len`.
             BlendSpacing::Distance(d) => {
-                let len = rail.as_ref().map_or_else(|| center_of(a).distance(center_of(b)), |r| r.len(i));
                 let count = |len: f64| blend_step_count(a, b, BlendSpacing::Distance(d), len);
-                count(len - length) == count(len + length)
+                let settled = |len: f64| count(len - length) == count(len + length);
+                let edges = edges_apart(a, b);
+                match length_along(i, spec, rail.as_ref()) {
+                    Some(along) if along > length + 1e-9 => settled(along),
+                    // The change can decide whether the spine or the edges count.
+                    Some(along) => settled(along) && settled(edges) && count(along) == count(edges),
+                    None => settled(edges),
+                }
             }
             BlendSpacing::SmoothColor => smooth_color_settled(a, b, length, color, spec.rings),
         }
@@ -13247,12 +13472,19 @@ mod tests {
         assert_eq!(spec.matches.len(), 2);
         let mut json = serde_json::to_value(&spec).unwrap();
         json["matches"][1]["contours"][0]["start"] = serde_json::json!("x");
-        let read = serde_json::from_value::<BlendSpec>(json).unwrap();
-        assert_eq!(read.matches, spec.matches[..1]);
+        // Each blend that loses matches is counted.
+        let read = |json| {
+            let (read, lost) = crate::lost::counting(|| serde_json::from_value::<BlendSpec>(json).unwrap());
+            (read.matches, lost.blends)
+        };
+        assert_eq!(read(json), (spec.matches[..1].to_vec(), 1));
 
         let mut json = serde_json::to_value(&spec).unwrap();
+        assert_eq!(read(json.clone()), (spec.matches, 0));
         json["matches"] = serde_json::json!({});
-        assert!(serde_json::from_value::<BlendSpec>(json).unwrap().matches.is_empty());
+        assert_eq!(read(json.clone()), (vec![], 1));
+        json["matches"] = serde_json::Value::Null;
+        assert_eq!(read(json), (vec![], 0));
     }
 
     #[test]
@@ -13886,6 +14118,42 @@ mod tests {
         let mid = out[1].geometric_bounds().unwrap().center();
         assert!(mid.distance(Point::new(55.0, -95.0)) < 1e-6, "{mid:?}");
         assert_eq!(out[0].geometric_bounds().unwrap().center(), Point::new(5.0, 5.0), "keys stay put");
+    }
+
+    /// With [`BlendSpec::even_along_curves`], the steps are at even curve parameters of the segments between two
+    /// keys' anchors, in either direction and across the seam of a closed spine; the keys stay on
+    /// their anchors. Without it, they are at even arc lengths.
+    #[test]
+    fn steps_go_evenly_by_the_curve_parameter_when_asked() {
+        let p = Point::new;
+        // The first handle is short and the second long, so the steps crowd at the start.
+        let first = Anchor::with_handles(p(5.0, 5.0), p(5.0, 5.0), p(5.0, -5.0));
+        let last = Anchor::with_handles(p(205.0, 5.0), p(205.0, -195.0), p(205.0, 5.0));
+        let keys = vec![key(0.0), key(200.0)];
+        let centers = |keys: &[Arc<Node>], spec: &BlendSpec| -> Vec<Point> {
+            blend_expand(keys, spec).iter().filter_map(|n| n.geometric_bounds()).map(|b| b.center()).collect()
+        };
+        for (closed, anchors, start) in [(false, vec![0, 1], 0.0), (false, vec![1, 0], 1.0), (true, vec![0, 1], 0.0), (true, vec![1, 0], 1.0)] {
+            let path = SubPath::new(vec![first, last], closed);
+            let (sp, order) = (path.clone(), if start > 0.0 { vec![keys[1].clone(), keys[0].clone()] } else { keys.clone() });
+            let spine = Some(PathData::single(path));
+            let even = BlendSpec { spacing: BlendSpacing::Steps(3), spine, key_anchors: anchors, even_along_curves: true, ..Default::default() };
+            let got = centers(&order, &even);
+            assert_eq!(got.len(), 5, "closed {closed}, from {start}");
+            for (i, c) in got.iter().enumerate() {
+                let t = i as f64 / 4.0;
+                // On from the last anchor of a closed spine, the steps take its closing segment.
+                let want = match (closed, start > 0.0) {
+                    (true, true) => sp.segment(1).p0.lerp(sp.segment(1).p3, t),
+                    (false, true) => sp.segment(0).eval(1.0 - t),
+                    _ => sp.segment(0).eval(t),
+                };
+                assert!(c.distance(want) < 0.01, "closed {closed}, from {start}, step {i}: {c:?}, not {want:?}");
+            }
+            let by_length = centers(&order, &BlendSpec { even_along_curves: false, ..even });
+            let moved = got.iter().zip(&by_length).any(|(a, b)| a.distance(*b) > 5.0);
+            assert_eq!(moved, !(closed && start > 0.0), "closed {closed}, from {start}: {got:?} and {by_length:?}");
+        }
     }
 
     #[test]
@@ -14891,6 +15159,208 @@ mod tests {
         assert_eq!(step_gradient(&Lerp::new(&at(-30.0), &at(90.0), (None, None)).at(0.25)).angle, 0.0);
         // It follows the step's shape when the colors are eased apart from it.
         assert_eq!(step_gradient(&Lerp::new(&at(-30.0), &at(90.0), (None, None)).at_eased(0.25, 0.75)).angle, 0.0);
+    }
+
+    #[test]
+    fn opposite_gradients_turn_the_same_way_in_either_key_order() {
+        let fill = |angle: f64| GradientPaint { angle, ..red_to_blue(GradientKind::Linear) };
+        let unplaced = |angle: f64| shaded_square(50.0, gradient_fill(fill(angle)));
+        let placed = |angle: f64| shaded_square(50.0, placed_at(50.0, fill(angle)));
+        let angle = |a: &Node, b: &Node, t: f64| {
+            let g = step_gradient(&Lerp::new(a, b, (None, None)).at(t));
+            g.geom.map_or(g.angle, |geom| geom.angle_deg())
+        };
+        // -180 degrees is the direction of 180.
+        for (from, to, halfway) in [(0.0, 180.0, 90.0), (0.0, -180.0, 90.0), (90.0, -90.0, 0.0)] {
+            for key in [&unplaced as &dyn Fn(f64) -> Node, &placed] {
+                let (a, b) = (key(from), key(to));
+                assert!(turn_between(angle(&a, &b, 0.5), halfway) < 1e-6, "{from} to {to}: {}", angle(&a, &b, 0.5));
+                let (there, back) = (angle(&a, &b, 0.25), angle(&b, &a, 0.75));
+                assert!(turn_between(there, back) < 1e-6, "{from} to {to}: {there} and {back}");
+            }
+        }
+    }
+
+    fn square_and_diamond_keys() -> [Node; 2] {
+        let around = |id, points: &[(f64, f64)]| {
+            let points: Vec<Point> = points.iter().map(|&p| p.into()).collect();
+            Node::path(NodeId(id), PathData::single(SubPath::polyline(&points, true)), Appearance::default())
+        };
+        [around(1, &[(-50.0, -50.0), (50.0, -50.0), (50.0, 50.0), (-50.0, 50.0)]), around(2, &[(0.0, -50.0), (50.0, 0.0), (0.0, 50.0), (-50.0, 0.0)])]
+    }
+
+    #[test]
+    fn a_placed_blend_counts_the_steps_that_turning_its_keys_can_make() {
+        let spec = BlendSpec { spacing: BlendSpacing::Distance(10.0), ..Default::default() };
+        let [square, diamond] = square_and_diamond_keys();
+        let keys = [Arc::new(square.clone()), Arc::new(diamond.clone())];
+        assert_eq!(blend_steps(&keys, &spec), [0], "the same bounds");
+        let turned = [square.clone(), diamond].map(|mut key| {
+            key.transform(craft_geom::rotate_deg(45.0), false);
+            Arc::new(key)
+        });
+        let made = blend_steps(&turned, &spec)[0];
+        assert!(made > 0, "the turned bounds differ");
+        assert!(blend_steps_at(&keys, &spec, 1.0)[0] >= made, "{made}");
+        // Many pairs that only might make steps leave the count of one that does.
+        let near = BlendSpec { spacing: BlendSpacing::Distance(0.05), ..Default::default() };
+        let mut far = square.clone();
+        far.transform(Affine::translate((40.0, 0.0)), false);
+        let mut many: Vec<Arc<Node>> = keys.iter().cloned().cycle().take(400).collect();
+        many.extend([Arc::new(square.clone()), Arc::new(far)]);
+        let steps = blend_steps(&many, &near);
+        assert_eq!(steps.last(), Some(&799));
+        assert_eq!(blend_steps_at(&many, &near, 1.0).last(), Some(&799));
+
+        let anchors = 0..102;
+        let points: Vec<_> = anchors.clone().map(|i| Point::new(100.0 * f64::from(i), 0.0)).collect();
+        let children: Vec<_> = points
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| {
+                let mut key = square.clone();
+                key.transform(Affine::scale(if i % 2 == 0 { 1.0 } else { 0.5 }), false);
+                key.transform(Affine::translate((p.x, p.y)), false);
+                Arc::new(key)
+            })
+            .collect();
+        let spine = BlendSpec { spine: Some(PathData::single(SubPath::polyline(&points, false))), key_anchors: anchors.collect(), ..near };
+        let capped = blend_steps(&children, &spine);
+        assert!(capped.iter().max().is_some_and(|n| (1..1000).contains(n)), "{:?}", capped.first());
+        assert_eq!(blend_steps_at(&children, &spine, 1.0), capped);
+        let nested = Arc::new(Node::new(NodeId(2), NodeKind::Blend { children, spec: Box::new(spine) }));
+        let outer = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        assert_eq!(blend_steps_at(&[nested.clone(), nested], &outer, 1.0), [0]);
+
+        let group = |id| Arc::new(Node::group(NodeId(id), vec![Arc::new(Node::group(NodeId(3), vec![keys[0].clone(), keys[1].clone()]))]));
+        assert_eq!(blend_steps_at(&[group(4), group(5)], &spec, 1.0), [0]);
+
+        let mut smaller = square.clone();
+        smaller.transform(Affine::scale(1.0 - 4e-12), false);
+        let almost = [Arc::new(square.clone()), Arc::new(smaller)];
+        let scale = 1e12;
+        let count = blend_steps_at(&almost, &spec, scale)[0];
+        let grown = almost.map(|key| {
+            let mut key = (*key).clone();
+            key.transform(Affine::scale(scale), false);
+            Arc::new(key)
+        });
+        assert!((1..1000).contains(&count));
+        assert!(count >= blend_steps(&grown, &spec)[0]);
+
+        // An open path is not a moved copy of a closed one.
+        let mut open = square.clone();
+        if let NodeKind::Path { path, .. } = &mut open.kind {
+            path.subpaths[0].closed = false;
+        }
+        assert!(moved_copy_residual(&square, &open, Point::ZERO, Point::ZERO).is_none());
+        // A moved copy stays as far away at any rotation.
+        let mut moved = square.clone();
+        moved.transform(Affine::translate((100.0, 0.0)), false);
+        let keys = [Arc::new(square), Arc::new(moved)];
+        assert_eq!(blend_steps_at(&keys, &spec, 1.0), [9]);
+        assert_eq!(blend_steps_at(&keys, &spec, 2.0), [19]);
+    }
+
+    #[test]
+    fn different_clipping_member_visibility_changes_the_steps_when_turned() {
+        let clip_key = |show_square: bool| {
+            let [mut square, mut diamond] = square_and_diamond_keys();
+            square.visible = show_square;
+            diamond.visible = !show_square;
+            let mask = Node::group(NodeId(3), vec![Arc::new(square), Arc::new(diamond)]);
+            let art = Node::path(NodeId(4), shapes::rectangle(Rect::new(-100.0, -100.0, 100.0, 100.0)), Appearance::default_art());
+            Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(art)], clip: true })
+        };
+        let (a, b) = (clip_key(true), clip_key(false));
+        assert!(moved_copy_residual(&a, &b, center_of(&a), center_of(&b)).is_none());
+        // Nor are a group and one whose members clip to where they intersect.
+        let union = Node::group(NodeId(6), square_and_diamond_keys().map(Arc::new).to_vec());
+        let mut crossed = union.clone();
+        crossed.extras_mut().clip_intersect = true;
+        assert!(moved_copy_residual(&union, &union, Point::ZERO, Point::ZERO).is_some());
+        assert!(moved_copy_residual(&union, &crossed, Point::ZERO, Point::ZERO).is_none());
+        let spec = BlendSpec { spacing: BlendSpacing::Distance(10.0), ..Default::default() };
+        let keys = [Arc::new(a.clone()), Arc::new(b.clone())];
+        let turned = [a, b].map(|mut key| {
+            key.transform(craft_geom::rotate_deg(45.0), false);
+            Arc::new(key)
+        });
+        let made = blend_steps(&turned, &spec)[0];
+        assert!(made > 0);
+        assert!(blend_steps_at(&keys, &spec, 1.0)[0] >= made);
+    }
+
+    #[test]
+    fn turning_a_nested_distance_blend_keeps_the_outer_step_count() {
+        let children = square_and_diamond_keys().map(Arc::new).to_vec();
+        let inner = BlendSpec { spacing: BlendSpacing::Distance(0.01), ..Default::default() };
+        let nested = Arc::new(Node::new(NodeId(3), NodeKind::Blend { children, spec: Box::new(inner) }));
+        let keys = [nested.clone(), nested];
+        let outer = BlendSpec { spacing: BlendSpacing::Steps(99), ..Default::default() };
+        assert_eq!(blend_steps(&keys, &outer), [99]);
+        let mut placed = StepCount { placed: Some(1.0), ..Default::default() };
+        assert!(placed.blend(&keys, &outer, None, |_, _| ()).0[0] < 99);
+        assert!(turning_changes_steps(&keys, &outer, None));
+        assert_eq!(blend_steps_at(&keys, &outer, 1.0), [99]);
+    }
+
+    #[test]
+    fn specified_distance_counts_from_centers_when_a_key_has_no_bounds() {
+        let spec = BlendSpec { spacing: BlendSpacing::Distance(2.0), ..Default::default() };
+        let empty = Node::path(NodeId(1), PathData::default(), Appearance::default());
+        let path = smooth_key((12.0, 16.0), (4.0, 4.0), Paint::solid(Color::BLACK), Paint::None, 0.0);
+        assert!(empty.geometric_bounds().is_none());
+        let len = center_of(&empty).distance(center_of(&path));
+        let count = blend_step_count(&empty, &path, spec.spacing, len);
+        assert!(count > 0);
+        assert_eq!(blend_steps(&[empty, path].map(Arc::new), &spec), [count]);
+    }
+
+    #[test]
+    fn specified_distance_counts_from_the_centers_of_symbol_instances() {
+        let spec = BlendSpec { spacing: BlendSpacing::Distance(2.0), ..Default::default() };
+        let instance = Node::new(NodeId(2), NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::IDENTITY });
+        let center = center_of(&instance);
+        let path = |x: f64| Arc::new(smooth_key((center.x + x, center.y), (4.0, 4.0), Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let group = Arc::new(Node::group(NodeId(3), vec![Arc::new(instance.clone())]));
+        for key in [Arc::new(instance), group] {
+            assert_eq!(blend_steps(&[key.clone(), path(0.0)], &spec), [0]);
+            assert_eq!(blend_steps(&[key, path(20.0)], &spec), [9]);
+        }
+    }
+
+    #[test]
+    fn specified_distance_counts_from_the_edges_of_concentric_gradient_keys() {
+        for kind in [GradientKind::Linear, GradientKind::Radial] {
+            let mut turned = red_to_blue(kind);
+            turned.angle = 180.0;
+            turned.gradient.stops[0].color = Color::rgb8(0, 255, 0);
+            let outer = smooth_key((250.0, 250.0), (500.0, 500.0), gradient_fill(red_to_blue(kind)), Paint::None, 0.0);
+            let inner = |x: f64| smooth_key((x, 250.0), (200.0, 200.0), gradient_fill(turned.clone()), Paint::None, 0.0);
+            let steps = |keys: [Node; 2], spec: &BlendSpec| blend_steps(&keys.map(Arc::new), spec);
+            let spec = BlendSpec { spacing: BlendSpacing::Distance(20.0), ..Default::default() };
+            // Each corner of the outer square is 150 pt across and 150 pt down from the inner one's.
+            assert_eq!(steps([outer.clone(), inner(250.0)], &spec), [10], "{kind:?}");
+            assert_eq!(steps([inner(250.0), outer.clone()], &spec), [10], "{kind:?}, reversed");
+            assert_eq!(steps([outer.clone(), inner(251.0)], &spec), [10], "{kind:?}, one key moved 1 pt");
+            let path = BlendSpec { orientation: BlendOrientation::AlignToPath, ..spec.clone() };
+            assert_eq!(steps([outer.clone(), inner(251.0)], &path), [10], "{kind:?}, along the path");
+            // A spine of the blend's own is measured by its length, and by the edges where it has none.
+            let spine = |bend: f64| {
+                let points = [Point::new(250.0, 250.0), Point::new(250.0, 250.0 + bend), Point::new(250.0, 250.0)];
+                BlendSpec { spine: Some(PathData::single(SubPath::polyline(&points, false))), key_anchors: vec![0, 2], ..spec.clone() }
+            };
+            assert_eq!(steps([outer.clone(), inner(250.0)], &spine(50.0)), [4], "{kind:?}, a spine 100 pt long");
+            assert_eq!(steps([outer.clone(), inner(250.0)], &spine(0.0)), [10], "{kind:?}, a spine without length");
+
+            let blended = blend_expand(&[Arc::new(outer.clone()), Arc::new(inner(250.0))], &spec);
+            assert_eq!(blended.len(), 12, "{kind:?}");
+            for step in &blended[1..11] {
+                let g = step_gradient(step).gradient;
+                assert!(g != step_gradient(&outer).gradient && g != turned.gradient, "{kind:?}: {g:?}");
+            }
+        }
     }
 
     #[test]
@@ -18042,8 +18512,9 @@ mod tests {
     }
 
     /// A count is settled when moving the lengths by 0.01 pt and the colors by 0.001 can't change
-    /// it: Specified Steps always; Specified Distance unless the spine's length is a half step from
-    /// where its count changes; Smooth Color unless the colors differ by too little to count, the
+    /// it: Specified Steps always; Specified Distance unless the length between the keys is where its
+    /// count changes, or the spine is shorter than 0.01 pt and the keys' edges give another count;
+    /// Smooth Color unless the colors differ by too little to count, the
     /// color difference or the keys' reach sits where its count changes, or keys of the same color
     /// are at most four times 0.01 pt wide.
     #[test]
@@ -18060,6 +18531,19 @@ mod tests {
         assert!(settled(gray(0.0), gray(100.0), BlendSpacing::Steps(3)));
         assert!(settled(gray(0.0), gray(100.0), BlendSpacing::Distance(25.0)));
         assert!(!settled(gray(0.0), gray(100.0), BlendSpacing::Distance(100.0 / 3.5)));
+        // Around one center, the edges of squares 10 and 110 pt wide are 50 pt apart each way.
+        let around = |d: f64| settled(gray(0.0), filled(0.0, 110.0, Color::BLACK), BlendSpacing::Distance(d));
+        assert!(around(50.0_f64.hypot(50.0) / 4.0));
+        assert!(!around(50.0_f64.hypot(50.0) / 3.5));
+        // On a spine shorter than the change, the count may come from the spine or from the edges.
+        let on_spine = |d: f64| {
+            let spine = PathData::single(SubPath::polyline(&[Point::ZERO, Point::new(0.005, 0.0)], false));
+            let spec = BlendSpec { spacing: BlendSpacing::Distance(d), spine: Some(spine), key_anchors: vec![0, 1], ..Default::default() };
+            let keys = [gray(0.0), filled(0.005, 110.0, Color::BLACK)].map(Arc::new);
+            blend_steps_settled(&keys, &spec, length, color)
+        };
+        assert!(!on_spine(50.0_f64.hypot(50.0) / 4.0));
+        assert!(on_spine(500.0));
 
         // Smooth Color between colors that differ: by a 2,000th of a step, by 51 steps of 255
         // (settled) and by 51.5 (where the count changes).
@@ -18740,7 +19224,15 @@ mod tests {
         if let NodeKind::Text(t) = &mut ruby.kind {
             t.ruby.push(crate::RubySpan::new(0, 1, "Hi"));
         }
+        // The first member of a Shaper group holds its original shapes, which are not drawn.
+        let shaper = |drawn: Node| {
+            let mut n = group_of(vec![group_of(vec![square()]), drawn]);
+            n.extras_mut().shaper = Some(Box::default());
+            n
+        };
         for (name, member, mode) in [
+            ("a Shaper group that draws an image", shaper(small_image()), Add),
+            ("a Shaper group that draws a path", shaper(square()), Intersect),
             ("a blend of images", blend(small_image()), Add),
             ("a blend of paths", blend(square()), Intersect),
             ("a repeat of an image", mirror(small_image()), Add),
@@ -19053,6 +19545,21 @@ mod tests {
     fn zigzag(x: f64, n: usize) -> Node {
         let points: Vec<Point> = (0..n).map(|i| Point::new(x + i as f64, (i % 2) as f64)).collect();
         Node::path(NodeId(2), PathData::single(SubPath::polyline(&points, false)), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0))
+    }
+
+    /// The letters saved for a Repeater's boundary weigh as those of a path do: one for each anchor
+    /// and one for each contour.
+    #[test]
+    fn the_letters_saved_for_a_repeater_weigh_as_a_path_does() {
+        let letters = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let (anchors, contours) = (letters.anchor_count(), letters.subpaths.len());
+        let repeater = |region: Option<PathData>| {
+            let mut grid = crate::repeater::RepeaterGrid::for_source(Rect::new(0.0, 0.0, 2.0, 2.0));
+            grid.boundary_region = region.map(|path| Box::new((path, FillRule::NonZero)));
+            NodeKind::Repeat(crate::RepeatSpec { kind: crate::RepeatKind::Repeater(Box::new(grid)), source: vec![] })
+        };
+        let bare = kind_weight(&repeater(None));
+        assert_eq!(kind_weight(&repeater(Some(letters))), bare + anchors + contours);
     }
 
     /// An open path shared among closed ones runs out and back in every pair, which counts toward

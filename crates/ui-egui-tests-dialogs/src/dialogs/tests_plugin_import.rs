@@ -4,9 +4,14 @@
 //! its own and removes them: plug-ins are process-wide, and an importer left installed would show
 //! in other tests' Open dialog.
 
+use std::sync::mpsc::Sender;
+
+use craft::automation::ControlRequest;
 use serde_json::json;
 use vectorcraft_engine::Session;
+use vectorcraft_engine::file_access::AutomationRoots;
 use vectorcraft_plugins::wat::{self as tpl, Given};
+use vectorcraft_ui_egui::testing::steps::AppSteps;
 
 use super::tests_export::{cancel, fields, frame, kind, set, try_confirm};
 use super::*;
@@ -19,6 +24,15 @@ include!("../../../ui-egui/src/tests/support/dialogs/tests_plugin_import.rs");
 /// The extensions of the filter named `name` in the last request `requests` holds.
 fn filter_exts(requests: &[craft::host::PickRequest], name: &str) -> Option<Vec<String>> {
     requests.last()?.filters.iter().find(|f| f.name == name).map(|f| f.extensions.clone())
+}
+
+/// Sends a request through the control channel and returns its reply.
+fn request(app: &mut VectorcraftApp, tx: &Sender<ControlRequest>, method: &str, params: serde_json::Value) -> serde_json::Value {
+    let ctx = app.ui_ctx().clone().unwrap();
+    let (req, reply) = ControlRequest::new(method, params);
+    tx.send(req).unwrap();
+    app.run_control(&ctx);
+    reply.try_recv().unwrap()
 }
 
 /// Open With lists an importer by name; it opens an `.svg` with the importer, where File › Open
@@ -51,6 +65,25 @@ fn open_with_lists_importers_and_opens_a_file_with_one() {
     let r = control(&mut app, json!({"path": svg, "importer": "plugin.test.ui.svgreader"}));
     assert_eq!(r["result"]["format"], "plugin.test.ui.svgreader", "{r}");
     assert_eq!(app.session.documents().len(), 3);
+
+    // With a read root, the importer opens a file in it and none beside it.
+    let root = dir.join("root");
+    std::fs::create_dir(&root).unwrap();
+    std::fs::copy(&svg, root.join("a.svg")).unwrap();
+    let (tx, rx) = std::sync::mpsc::channel();
+    let mut confined = self::app().with_control(rx).with_automation_roots(AutomationRoots::new(&[&root], &[]).unwrap());
+    let inside = root.join("a.svg");
+    for (path, allowed) in [(svg.as_str(), false), (inside.to_str().unwrap(), true)] {
+        let params = json!({"importer": "plugin.test.ui.svgreader", "path": path});
+        for (method, params) in [("engine.execute", json!({"command": "file.openWith", "params": params})), ("app.open", params)] {
+            let r = request(&mut confined, &tx, method, params);
+            if allowed {
+                assert_eq!(r["result"]["format"], "plugin.test.ui.svgreader", "{method}: {r}");
+            } else {
+                assert!(r["error"].as_str().is_some_and(|e| e.contains("outside the read root")), "{method}: {r}");
+            }
+        }
+    }
 
     // An importer is not a filter: Object › Plug-ins' command says where it is.
     let e = app.run("plugin.dialog", json!({"id": "test.ui.svgreader"})).unwrap_err();
@@ -249,6 +282,7 @@ fn importer_filters_leave_out_what_file_open_opens_as_something_else() {
         cmd::perspgrid::PRESET_EXTS,
         fileio::SCREEN_EXPORT_PRESET_EXTS,
         cmd::compositefonts::EXTS,
+        cmd::mojikumi_sets::EXTS,
         cmd::library::LIBRARY_EXTS,
         cmd::swatchlib::LIBRARY_EXTS,
     ];

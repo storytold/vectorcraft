@@ -5,7 +5,7 @@ use crate::*;
 use craft_geom::shapes;
 use vectorcraft_color::blend::{blend_rgb, composite};
 use vectorcraft_color::{BlendMode as Blend, Color, Paint};
-use vectorcraft_doc::{Appearance, Knockout, Node};
+use vectorcraft_doc::{Appearance, Knockout, Node, OpacityMask};
 
 /// The backdrop colour (a full-page rectangle) and the blended child's colour.
 const B: [f32; 3] = [0.8, 0.6, 0.2];
@@ -376,6 +376,53 @@ fn a_group_around_a_placed_document_blends_as_the_files_art_does() {
             placed_as(d, &format!("isolation {how} {blend:?}"), file, n)
         };
         assert_blends_as_drawn_directly(how, &show, &art);
+    }
+}
+
+#[test]
+fn composite_overprint_preview_includes_placed_art() {
+    let top = |d: &mut Document| {
+        let mut n = rect(d, Rect::new(20.0, 20.0, 80.0, 80.0), S);
+        n.appearance.fill_mut().unwrap().overprint = true;
+        n
+    };
+    let mut renderer = Renderer::new();
+    let preview = RenderOptions { overprint_preview: true, ..Default::default() };
+    for grouped in [false, true] {
+        let wrap = |d: &mut Document, n: Node| if grouped { group(d, vec![n], 0.5, Blend::Normal, false) } else { n };
+        let direct = doc(|d| {
+            let n = top(d);
+            wrap(d, n)
+        });
+        let expected = render_with(&mut renderer, &direct, &preview).pixel(50, 50);
+        let knockout = render(&direct).pixel(50, 50);
+        assert_ne!(expected, knockout, "the direct fill overprints the backdrop");
+
+        for (nested, prepared) in [(false, false), (true, false), (false, true)] {
+            let with_file = doc(|d| {
+                let mut file = Document::new(100.0, 100.0);
+                let mut art = top(&mut file);
+                let key = format!("overprint preview: nested {nested}, grouped {grouped}, prepared {prepared}");
+                if nested {
+                    let mut outer = Document::new(100.0, 100.0);
+                    art = placed_as(&mut outer, &format!("inner {key}"), file, art);
+                    file = outer;
+                }
+                let prepared_read = prepared.then(|| (file.clone(), art.clone()));
+                let n = placed_as(d, &key, file, art);
+                if let Some((file, art)) = prepared_read {
+                    let NodeKind::PlacedDocument(placed) = &n.kind else { panic!("expected a placed file") };
+                    let bytes = d.images[&key].bytes.clone();
+                    // A prepared read can still have the document's default layer alongside its art.
+                    d.keep_placed_read(placed, bytes, (file, art, Rect::new(0.0, 0.0, 100.0, 100.0)));
+                }
+                wrap(d, n)
+            });
+            let case = format!("nested {nested}, grouped {grouped}, prepared {prepared}");
+            assert_eq!(render(&with_file).pixel(50, 50), knockout, "{case}: ordinary preview");
+            let overprinted = render_with(&mut renderer, &with_file, &preview).pixel(50, 50);
+            assert_eq!(overprinted, expected, "{case}: Overprint Preview");
+        }
     }
 }
 
@@ -1495,6 +1542,72 @@ fn isolation_mode_dims_the_art_around_the_isolated_group() {
     }
     // An object that isn't in the document dims nothing.
     assert_eq!(isolated(NodeId(u64::MAX)).pixels, plain.pixels);
+}
+
+/// Isolation mode doesn't dim the opacity mask of the isolated object or of a group around it: a
+/// white mask, a path or a group of one, shows the masked art whole. The art around the isolated
+/// object still dims after the mask is drawn.
+#[test]
+fn isolation_mode_does_not_dim_the_opacity_mask_of_the_isolated_art() {
+    let page = Rect::new(0.0, 0.0, 100.0, 100.0);
+    for grouped in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let l = d.layers[0].id;
+        let inside = rect(&mut d, Rect::new(10.0, 10.0, 40.0, 40.0), [0.0, 0.0, 0.0]);
+        let beside = rect(&mut d, Rect::new(60.0, 10.0, 90.0, 40.0), [0.0, 0.0, 0.0]);
+        let inner = group(&mut d, vec![inside], 1.0, Blend::Normal, false);
+        let mut mask = rect(&mut d, page, [1.0, 1.0, 1.0]);
+        if grouped {
+            mask = group(&mut d, vec![mask], 1.0, Blend::Normal, false);
+        }
+        // The group beside it has the mask too, drawn while that group is dimmed.
+        let beside = group(&mut d, vec![beside], 1.0, Blend::Normal, false).with_mask(Some(Box::new(OpacityMask::new(mask.clone(), true))));
+        let inner_id = inner.id;
+        let outer = group(&mut d, vec![inner, beside], 1.0, Blend::Normal, false).with_mask(Some(Box::new(OpacityMask::new(mask, true))));
+        let outer_id = outer.id;
+        d.insert(Some(l), usize::MAX, outer).unwrap();
+        let alphas = |isolated: Option<NodeId>| {
+            let img = render_with(&mut Renderer::new(), &d, &RenderOptions { isolated, ..Default::default() });
+            (img.pixel(25, 25)[3], img.pixel(75, 25)[3])
+        };
+        assert_eq!(alphas(None), (255, 255), "grouped {grouped}: outside isolation mode");
+        assert_eq!(alphas(Some(outer_id)), (255, 255), "grouped {grouped}: the masked group isolated");
+        let (isolated, around) = alphas(Some(inner_id));
+        assert_eq!(isolated, 255, "grouped {grouped}: a group in the masked group isolated");
+        assert!((120..=135).contains(&around), "grouped {grouped}: the art beside it: {around}");
+    }
+}
+
+/// Isolation mode draws the brush art of an isolated path as usual.
+#[test]
+fn isolation_mode_does_not_dim_the_brush_art_of_the_isolated_path() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization};
+    let mut d = Document::new(100.0, 100.0);
+    let l = d.layers[0].id;
+    let art = rect(&mut d, Rect::new(0.0, 0.0, 80.0, 20.0), [0.0, 0.0, 0.0]);
+    let kind = BrushKind::Art(ArtBrush { art, colorization: Colorization::None, ..Default::default() });
+    vectorcraft_brush::store(&mut d, &[Brush { name: "Bar".into(), kind }]);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("Bar".into());
+    let line = Node::path(d.alloc_id(), shapes::line((10.0, 50.0).into(), (90.0, 50.0).into()), look);
+    let id = line.id;
+    d.insert(Some(l), usize::MAX, line).unwrap();
+    let other = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), [0.0, 0.0, 0.0]);
+    let other_id = other.id;
+    d.insert(Some(l), usize::MAX, other).unwrap();
+    // One renderer draws every frame, so what a frame leaves behind shows in the next.
+    let mut r = Renderer::new();
+    let mut alphas = |isolated| {
+        let img = render_with(&mut r, &d, &RenderOptions { isolated, ..Default::default() });
+        (img.pixel(50, 50)[3], img.pixel(10, 10)[3])
+    };
+    assert_eq!(alphas(None), (255, 255), "outside isolation mode");
+    let (brushed, around) = alphas(Some(id));
+    assert_eq!(brushed, 255, "the path isolated");
+    assert!((120..=135).contains(&around), "the art around the path: {around}");
+    let (brushed, isolated) = alphas(Some(other_id));
+    assert_eq!(isolated, 255, "the other object isolated");
+    assert!((120..=135).contains(&brushed), "the brush art around it: {brushed}");
 }
 
 /// Symbol editing mode entered from an instance of art at 50% opacity, plain, with a drop shadow,

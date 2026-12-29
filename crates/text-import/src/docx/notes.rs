@@ -264,7 +264,7 @@ mod tests {
 
     use vectorcraft_doc::text::NumberStyle;
 
-    use super::super::{MAX_BOXES, MAX_FILES, MAX_PARAGRAPHS, MAX_PART, MAX_RUNS, W, child, import, import_within, numbers, parse, text};
+    use super::super::{FileSource, MAX_BOXES, MAX_FILES, MAX_PARAGRAPHS, MAX_PART, MAX_RUNS, W, child, import, import_within, numbers, parse, text};
     use super::*;
     use crate::tests::{READERS, png};
 
@@ -286,7 +286,7 @@ mod tests {
             };
             let [foot, end] = [part(&KINDS[0], foot), part(&KINDS[1], end)];
             let files = [("word/document.xml", &main), ("word/footnotes.xml", &foot), ("word/endnotes.xml", &end)];
-            import(&zip::store(&files).unwrap(), READERS, "test").map(|(story, _)| story.paras.len())
+            import(FileSource::Borrowed(&zip::store(&files).unwrap()), READERS, "test").map(|(story, _)| story.paras.len())
         };
         let half = MAX_PARAGRAPHS / 2;
         assert_eq!(places(half, half - 1).unwrap(), MAX_PARAGRAPHS);
@@ -319,7 +319,8 @@ mod tests {
         ];
         let zip = zip::store(&files).unwrap();
         let shown = |pictures: usize| {
-            let (story, warnings) = import_within(&zip, pictures::Limits { pictures, ..pictures::Limits::default() }, READERS, "test").unwrap();
+            let (story, warnings) =
+                import_within(FileSource::Borrowed(&zip), pictures::Limits { pictures, ..pictures::Limits::default() }, READERS, "test").unwrap();
             (story.pictures.art.len(), story.pictures.shown.len(), warnings.iter().any(|w| w.contains("past the limits")))
         };
         assert_eq!(shown(2), (1, 2, false), "the image is read once for both parts");

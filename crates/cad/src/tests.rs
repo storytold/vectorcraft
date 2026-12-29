@@ -1096,6 +1096,46 @@ fn fills_without_hatches_keep_their_outlines() {
     assert!(off.setting_notes.is_empty());
 }
 
+/// 800 diamonds, each around the one before, have more overlapping pairs of segments than one sweep
+/// takes. They are united a few at a time into the largest one.
+#[test]
+fn a_fill_with_very_many_overlaps_is_written_as_one_outline() {
+    use craft_geom::FillRule;
+
+    let mut bp = craft_geom::BezPath::new();
+    for i in 0..800 {
+        let r = 20.0 + 0.02 * f64::from(i);
+        bp.move_to((50.0 - r, 50.0));
+        bp.line_to((50.0, 50.0 - r));
+        bp.line_to((50.0 + r, 50.0));
+        bp.line_to((50.0, 50.0 + r));
+        bp.close_path();
+    }
+    let written = |bp: &craft_geom::BezPath, fill_rule| {
+        let d = doc_with(|d| {
+            let mut n = path(d, PathData::from_bezpath(bp), Paint::solid(Color::BLACK), Paint::None, 0.0);
+            if let NodeKind::Path { rule, .. } = &mut n.kind {
+                *rule = fill_rule;
+            }
+            vec![n]
+        });
+        let out = export(&d, &opts(&d)).unwrap();
+        let loops = entities(&out).iter().find(|e| kind(e) == "HATCH").and_then(|h| get(h, 91)?.trim().parse::<usize>().ok());
+        let outlines = kinds(&out).iter().filter(|k| *k == "LWPOLYLINE").count();
+        (outlines, loops, art_warnings(&out).contains(&crate::scene::UNRESOLVED_FILLS))
+    };
+    assert_eq!(written(&bp, FillRule::NonZero), (1, Some(1), false));
+    // The overlaps of an even-odd fill are part of its look: every outline stays, without a warning.
+    assert_eq!(written(&bp, FillRule::EvenOdd), (800, Some(800), false));
+    // A bar that turns the other way cancels the diamonds where it lies over them, so they can't be
+    // united in parts: every outline is written, with a warning.
+    for (i, p) in [(0.0, 45.0), (0.0, 55.0), (100.0, 55.0), (100.0, 45.0)].into_iter().enumerate() {
+        if i == 0 { bp.move_to(p) } else { bp.line_to(p) }
+    }
+    bp.close_path();
+    assert_eq!(written(&bp, FillRule::NonZero), (801, Some(801), true));
+}
+
 #[test]
 fn an_open_path_s_fill_outline_keeps_its_closing_edge() {
     let mut bp = craft_geom::BezPath::new();
@@ -1829,6 +1869,52 @@ fn type_is_text_or_outlines() {
     }
 }
 
+/// 100 pt type of an `H` whose crossbar ends inside its stems, crossed by a bar that runs against it,
+/// with `fill` and a 1 pt stroke.
+fn crossed_type_doc(fill: Paint) -> Document {
+    let stroke = Paint::solid(Color::rgb(1.0, 0.0, 0.0));
+    let style = CharStyle { size: 100.0, fill, stroke, stroke_width: 1.0, ..CharStyle::default() };
+    doc_with(|d| {
+        let t = vectorcraft_text::test_fonts::crossed_type(Point::new(10.0, 80.0), false, style).unwrap();
+        vec![Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)))]
+    })
+}
+
+/// The hatch of stroked type fills the spot that two contours of a letter cover under a letter that
+/// runs against it, and is open where one contour does.
+#[test]
+fn the_hatch_of_stroked_type_follows_the_contours_of_its_font() {
+    let d = crossed_type_doc(Paint::solid(Color::BLACK));
+    let e = entities(&export(&d, &opts(&d)).unwrap());
+    // The fill's hatch comes before anything the stroke writes.
+    let hatch = e.iter().find(|o| kind(o) == "HATCH").unwrap();
+    // The first point is the hatch's elevation.
+    let mut points = all(hatch, 10).into_iter().zip(all(hatch, 20)).skip(1).map(|(x, y)| Point::new(x, y));
+    let mut area = craft_geom::BezPath::new();
+    for count in all(hatch, 93) {
+        area.move_to(points.next().unwrap());
+        points.by_ref().take(count as usize - 1).for_each(|p| area.line_to(p));
+        area.close_path();
+    }
+    assert_eq!(points.next(), None);
+    let shown = |x: f64| area.winding(Point::new(x, 55.0)) % 2 != 0;
+    // The end of the crossbar in the left stem, and the crossbar beside the stem.
+    assert_eq!((shown(29.0), shown(35.0)), (true, false));
+}
+
+/// R12 writes a fill as lines. Those of stroked type go around the outside of each letter.
+#[test]
+fn r12_draws_the_fill_of_stroked_type_around_its_letters() {
+    let polylines = |fill: Paint| {
+        let d = crossed_type_doc(fill);
+        kinds(&export(&d, &DxfOptions { version: DxfVersion::R12, ..opts(&d) }).unwrap()).iter().filter(|k| *k == "POLYLINE").count()
+    };
+    let unfilled = polylines(Paint::None);
+    let filled = polylines(Paint::solid(Color::BLACK));
+    // The `H` and the bar.
+    assert_eq!(filled - unfilled, 2);
+}
+
 /// Type written as outlines has the art of its inline graphics.
 #[test]
 fn outlined_type_has_its_inline_graphics() {
@@ -2040,9 +2126,12 @@ fn an_image_with_a_profile_is_written_in_srgb() {
         let im = ImageObject { key: "raster-1".into(), width: 2, height: 2, xf: Affine::scale(5.0), link, placement, pixels: None };
         vec![Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)))]
     });
-    d.images.insert("raster-1".into(), ImageBlob::new("image/png", png));
+    let original = ImageBlob::new("image/png", png);
+    let original_name = format!("{}.png", original.content_key());
+    d.images.insert("raster-1".into(), original);
     let out = export(&d, &opts(&d)).unwrap();
     assert_eq!(out.images.len(), 1);
+    assert_ne!(out.images[0].name, original_name, "an SVG can link the original PNG beside this drawing");
     let written = craft_image_codecs::decode(&out.images[0].bytes).unwrap();
     assert_eq!((written.to_rgba8(), written.icc), (shown, None));
 }

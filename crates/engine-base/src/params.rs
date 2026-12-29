@@ -69,6 +69,12 @@ pub fn text_param<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a s
     }
 }
 
+/// The string `p` gives for `key`, or `None` when `p` leaves it out or gives null. Any other value
+/// is the error [`text_param`] gives.
+pub fn text_or_null<'a>(p: &'a Value, key: &str, cmd: &str) -> Result<Option<&'a str>> {
+    if p.get(key).is_none_or(Value::is_null) { Ok(None) } else { text_param(p, key, cmd) }
+}
+
 /// `v` as exactly `N` finite numbers (`[x, y]`, `[x, y, width, height]`…): `None` when it isn't an
 /// array of that length or an entry isn't a number, so nothing malformed is left out or padded.
 pub fn finite_numbers<const N: usize>(v: &Value) -> Option<[f64; N]> {

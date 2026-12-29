@@ -35,6 +35,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_color::harmony::THEME_SIZE;
 use vectorcraft_color::swatch::{REGISTRATION, registration};
 use vectorcraft_color::{Color, GradientPaint, Paint, Swatch, SwatchGroup};
+use vectorcraft_doc::source::{SourceError, need_memory};
 use vectorcraft_doc::{Appearance, CanvasKind, ColorMode, Document, Node, NodeId, NodeKind, TextStyleDef};
 
 use super::clipboard::resources::Imported;
@@ -50,7 +51,8 @@ pub const LIBRARY_EXT: &str = "vclibrary";
 pub const LIBRARY_EXTS: &[&str] = &[LIBRARY_EXT];
 /// The name of a library made without one.
 const DEFAULT_NAME: &str = "My Library";
-/// Bytes a library file may have when read or written (graphics with large images included).
+/// Bytes a library file may have when read or written (graphics with large images included), without a
+/// look at the free memory, and the most in the web app ([`fits`]).
 const MAX_FILE: u64 = 512 << 20;
 /// Items of one kind a library may hold.
 const MAX_ITEMS: usize = 10_000;
@@ -267,10 +269,11 @@ pub struct Libraries {
     /// See [`Self::changes`].
     changes: u64,
     /// The items `library.editGraphic` and `library.editText` opened, by their documents'
-    /// [`DocState::uid`]; `None` once the item is deleted. Kept here because a `command.batch` that
+    /// [`DocState::uid`]; `None` once the item is deleted, or once the document came back from the list
+    /// of closed ones without the item ([`Self::lost`]). Kept here because a `command.batch` that
     /// fails puts its documents back, but not the libraries: an item deleted in it, whose key a new
-    /// one may take, stays deleted here. A closed document keeps its entry, since that batch may open
-    /// it again.
+    /// one may take, stays deleted here. A closed document keeps its entry, since that batch or File ›
+    /// Reopen Closed Document may open it again.
     edits: HashMap<u64, Option<EditedItem>>,
     /// How many times `document.save` has changed an item.
     saves: u64,
@@ -361,8 +364,8 @@ impl Libraries {
     }
 
     /// The item `library.editGraphic` or `library.editText` opened `st` from, which a save of `st`
-    /// changes. `None` for any other document, once `st` has a file of its own, and once the item is
-    /// deleted.
+    /// changes. `None` for any other document, once `st` has a file of its own, once the item is
+    /// deleted, and once `st` reopened without the item ([`Self::lost`]).
     pub(crate) fn edited_in(&self, st: &DocState) -> Option<&EditedItem> {
         self.edits.get(&st.uid)?.as_ref().filter(|at| st.path.is_none() && self.stored(at).is_some())
     }
@@ -384,18 +387,38 @@ impl Libraries {
         self.edited_in(st).is_some_and(|at| self.saved_at.get(at).is_none_or(|n| *n <= saves))
     }
 
+    /// Whether `st`, which saved to its item when it closed after `saves` saves ([`Self::saves`]), has
+    /// lost that item since: it was deleted, it was saved from another document, or one of the
+    /// documents `open` has it open for editing.
+    pub(crate) fn lost(&self, st: &DocState, saves: u64, open: &[DocState]) -> bool {
+        !self.holds_art_of(st, saves) || open.iter().any(|d| self.edited_in(d) == self.edited_in(st))
+    }
+
+    /// Document `uid` saves to no item from now on.
+    pub(crate) fn end_edit(&mut self, uid: u64) {
+        if let Some(link) = self.edits.get_mut(&uid) {
+            *link = None;
+        }
+    }
+
     /// Item `from` of library `library`, keyed by its name, is called `name` now: the document open
     /// to edit it saves to it under that name.
     fn follow_rename(&mut self, library: &str, from: &ItemRef, name: &str) {
-        for at in self.edits.values_mut().flatten().filter(|at| at.library == library && at.item == *from) {
-            at.item.item = name.to_string();
-        }
         let old = EditedItem { library: library.to_string(), item: from.clone() };
         let new = EditedItem { library: library.to_string(), item: ItemRef { kind: from.kind, item: name.to_string() } };
-        match self.saved_at.remove(&old) {
-            Some(n) => self.saved_at.insert(new, n),
-            None => self.saved_at.remove(&new),
-        };
+        self.follow_item(&old, new);
+    }
+
+    /// Graphic or text item `was` is `now` from here on: a save of a document opened from it changes
+    /// it there. The saves of an earlier item of that key don't count.
+    fn follow_item(&mut self, was: &EditedItem, now: EditedItem) {
+        for link in self.edits.values_mut().flatten().filter(|at| *at == was) {
+            link.clone_from(&now);
+        }
+        self.saved_at.remove(&now);
+        if let Some(saves) = self.saved_at.remove(was) {
+            self.saved_at.insert(now, saves);
+        }
     }
 
     /// Library `key` by id, else by name (ignoring case).
@@ -456,10 +479,11 @@ impl Libraries {
     fn save(&self, id: &str) -> std::result::Result<Unflushed, WriteFailed> {
         let Some(lib) = self.get(id) else { return Ok(None) };
         let Some(path) = self.path(id) else {
-            return match serde_json::to_writer(Room(max_file()), lib) {
-                Ok(()) => Ok(None),
-                Err(_) => Err(EngineError::Other(too_large()).into()),
-            };
+            let length = checked_file_len(lib).map_err(EngineError::Other)?;
+            if length > max_file() {
+                build_file_text(lib).map_err(EngineError::Other)?;
+            }
+            return Ok(None);
         };
         let text = file_text(lib).map_err(EngineError::Other)?;
         let written = crate::file_access::unconfined(|| {
@@ -476,6 +500,12 @@ impl Libraries {
             }
             Err(e) => Err(e),
         }
+    }
+
+    /// An error unless the folder of the file of library `id`, which was just saved, is known to be
+    /// flushed. [`Libraries::save`] doesn't wait for a folder that is slow to answer.
+    fn flushed(&self, id: &str) -> Result<()> {
+        self.path(id).map_or(Ok(()), |path| super::fileio::folder_flushed(&path))
     }
 
     /// Change library `id` with `f` and save it; when `f` fails, or the save does, the change is
@@ -963,11 +993,13 @@ fn clean_gradient(g: &mut GradientPaint) -> bool {
 
 #[cfg(test)]
 thread_local! {
-    /// The bytes [`file_text`] and [`read_library`] allow in a test, in place of [`MAX_FILE`].
+    /// The bytes [`fits`] takes in a test without a look at the free memory, in place of [`MAX_FILE`].
     pub(crate) static MAX_FILE_IN_TEST: std::cell::Cell<u64> = const { std::cell::Cell::new(MAX_FILE) };
+    /// How many times a library's text was built.
+    pub(crate) static FILE_TEXT_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
-/// The bytes a library's file may have: [`MAX_FILE`], or fewer in a test.
+/// The bytes one chunk of a library's file may have: [`MAX_FILE`], or fewer in a test.
 fn max_file() -> u64 {
     #[cfg(test)]
     return MAX_FILE_IN_TEST.get();
@@ -975,23 +1007,82 @@ fn max_file() -> u64 {
     MAX_FILE
 }
 
+/// Can a library's file of `len` bytes be read? One of more than [`max_file`] bytes needs free memory for
+/// its text and for the library read from it, and is not read in the web app.
+fn fits(len: u64) -> bool {
+    len <= max_file() || (!cfg!(target_family = "wasm") && need_memory(len.saturating_mul(2)).is_ok())
+}
+
+/// Can the library's file `text`, now in memory, be parsed? One that [`fits`] only with a look at the
+/// free memory also needs room for its values: a long list of small ones takes many times its text.
+fn parses(text: &[u8]) -> bool {
+    text.len() as u64 <= max_file() || (!cfg!(target_family = "wasm") && need_memory(values_memory(text)).is_ok())
+}
+
+/// Explains why a library file exceeds the read allowance.
+fn library_read_refusal() -> String {
+    if cfg!(target_family = "wasm") { format!("the file is larger than {} MB", MAX_FILE >> 20) } else { SourceError::Memory.to_string() }
+}
+
+/// The most memory the values of the JSON `text` take, in bytes: its strings, and what each object, list
+/// and further item or member takes beside them.
+fn values_memory(text: &[u8]) -> u64 {
+    const OBJECT: u64 = 4 << 10;
+    const VALUE: u64 = 128;
+    let (mut in_string, mut escaped) = (false, false);
+    let mut memory = text.len() as u64;
+    for b in text {
+        if in_string {
+            in_string = escaped || *b != b'"';
+            escaped = !escaped && *b == b'\\';
+        } else {
+            in_string = *b == b'"';
+            let more = match b {
+                b'{' => OBJECT,
+                b'[' | b',' => VALUE,
+                _ => 0,
+            };
+            memory = memory.saturating_add(more);
+        }
+    }
+    memory
+}
+
 fn too_large() -> String {
-    format!("the library's file would be larger than {} MB", MAX_FILE >> 20)
+    if cfg!(target_family = "wasm") {
+        format!("the library's file would be larger than {} MB", MAX_FILE >> 20)
+    } else {
+        format!("the library's file could not be read again: {}", SourceError::Memory)
+    }
 }
 
-/// The text of `lib`'s file. An error when it has more than [`max_file`] bytes: the file could not
-/// be read again.
+/// The text of `lib`'s file. An error when the file could not be read again ([`fits`], [`parses`]).
 fn file_text(lib: &Library) -> std::result::Result<String, String> {
-    let text = serde_json::to_string(lib).map_err(|e| e.to_string())?;
-    if text.len() as u64 > max_file() { Err(too_large()) } else { Ok(text) }
+    checked_file_len(lib)?;
+    build_file_text(lib)
 }
 
-/// Takes at most this many bytes, keeping none: measures a library's file without its text.
-struct Room(u64);
+/// Measures the serialized file and checks that memory has room for it.
+fn checked_file_len(lib: &Library) -> std::result::Result<u64, String> {
+    let mut length = Length(0);
+    serde_json::to_writer(&mut length, lib).map_err(|e| e.to_string())?;
+    if fits(length.0) { Ok(length.0) } else { Err(too_large()) }
+}
 
-impl std::io::Write for Room {
+/// Builds the library text after its length was checked, then checks that its values can be read.
+fn build_file_text(lib: &Library) -> std::result::Result<String, String> {
+    #[cfg(test)]
+    FILE_TEXT_BUILDS.set(FILE_TEXT_BUILDS.get() + 1);
+    let text = serde_json::to_string(lib).map_err(|e| e.to_string())?;
+    if parses(text.as_bytes()) { Ok(text) } else { Err(too_large()) }
+}
+
+/// Counts the bytes written to it and keeps none: measures a library's file without its text.
+struct Length(u64);
+
+impl std::io::Write for Length {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        self.0 = self.0.checked_sub(bytes.len() as u64).ok_or(std::io::ErrorKind::FileTooLarge)?;
+        self.0 = self.0.saturating_add(bytes.len() as u64);
         Ok(bytes.len())
     }
 
@@ -1065,8 +1156,17 @@ fn thumbnail_ok(b64: &str) -> bool {
 /// file is the app's own: automation roots don't apply to it ([`crate::file_access`]).
 fn read_library(path: &str) -> Option<Library> {
     let bytes = crate::file_access::unconfined(|| {
-        super::fileio::file_stamp(path).filter(|(len, _)| *len <= max_file()).and_then(|_| super::fileio::read_file(path).ok())
+        let (len, _) = super::fileio::file_stamp(path)?;
+        if !fits(len) {
+            log::warn!("Skipping library `{path}`: {}", library_read_refusal());
+            return None;
+        }
+        super::fileio::read_file(path).ok()
     })?;
+    if !parses(&bytes) {
+        log::warn!("Skipping library `{path}`: {}", library_read_refusal());
+        return None;
+    }
     let mut lib = serde_json::from_slice::<Library>(&bytes).ok()?;
     lib.sanitize();
     Some(lib)
@@ -1273,7 +1373,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Use Library Item",
             [],
             None,
-            "{library?, kind, item: name (graphic: id or name), center?: [x, y] (graphic, and text that isn't put inline; default: the first artboard's centre), place?: copy|withoutStyles|inline (text; default: copy), id?: type object, start?: byte, end?: byte, clear?: [id…] (text put inline; default: the type the Type tool edits, over its selection or at its caret, or with another `id` the end of its text; one of `start` and `end` alone is a caret; `clear` as in text.editRange), selectedText?: {id, start, end, clear?} (text put inline: the journal records the Type tool's selection here, for a replay), to?: fill|stroke (colors, gradients, patterns; default: the kind's), defaultsOnly?: bool (colors, gradients, patterns: paint only the defaults, as with paint.setFill's; the journal records it for an item used while the Live Paint Bucket is the active tool), recorded?: the item as it was when used (recorded in the journal so a replay matches)} graphic: place a copy centred on `center`, its resources pasted along (in a document in CMYK mode its RGB colors become CMYK, as edit.paste brings them), selected, one undo step; its area type keeps its lines: an object that would wrap type of another of the layers its art came from is placed without its text wrap options (objects in it keep theirs unless they would change its lines too), and `warning` tells when one keeps them because it wraps type of its own layer or holds area type; text: copy places it centered on `center` as a graphic, with its formatting and styles; withoutStyles places its text there with the default character and paragraph attributes and no styles; inline puts its text, with its formatting, into a type object in place of the range, the caret after it, one undo step (typing in progress is a step of its own); colors and gradients: paint the selection (and the defaults) as paint.setFill/paint.setStroke, a gradient fitting each object; a spot color links to the document's spot swatch of its ink's name, added when the document has none of that colour (a name taken by another colour gets a number), one undo step; patterns: add the pattern and its swatch to the document under the item's name (a name the document gives another pattern or swatch, or that a pattern or swatch the item's art uses has, gets a number; the same pattern is reused, whatever name the document gives it, or, when its art links to the document's own color of a name, under the item's name, the pattern's name in the item or a numbered copy of one; a global or spot color its art links to whose name the document gives another color comes in numbered, or as the document's numbered copy of the same color, and the pattern links to it) and paint the selection (and the defaults) with it, one undo step; charStyle/paraStyle: add the style to the document (a name taken by different attributes gets a number; a character style's color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked; the patterns its characters are painted with come along, a pattern whose name the document gives another one under a number) and apply it to the selected text, one undo step; colorTheme: refused (library.addToSwatches adds one) → {kind, ids?, style?, id?, caret?, warning?: as symbol.addFromLibrary (a graphic: its type can flow another way), warnings?: [as symbol.addFromLibrary's warning, for a graphic, as separate strings]} (id and caret: the type object and the byte in it where the caret goes, after the text put inline; in threaded text that can be another frame, and between two frames it is the one the text was put into)",
+            "{library?, kind, item: name (graphic: id or name), center?: [x, y] (graphic, and text that isn't put inline; default: the first artboard's centre), place?: copy|withoutStyles|inline (text; default: copy), id?: type object, start?: byte, end?: byte, clear?: [id…] (text put inline; default: the type the Type tool edits, over its selection or at its caret, or with another `id` the end of its text; one of `start` and `end` alone is a caret; `clear` as in text.editRange), selectedText?: {id, start, end, clear?} (text put inline: the journal records the Type tool's selection here, for a replay), to?: fill|stroke (colors, gradients, patterns; default: the kind's), defaultsOnly?: bool (colors, gradients, patterns: paint only the defaults, as with paint.setFill's; the journal records it for an item used while the Live Paint Bucket is the active tool), recorded?: the item as it was when used (recorded in the journal so a replay matches)} graphic: place a copy centred on `center`, its resources pasted along (in a document in CMYK mode its RGB colors become CMYK, as edit.paste brings them), selected, one undo step; its area type keeps its lines: an object that would wrap type of another of the layers its art came from is placed without its text wrap options (objects in it keep theirs unless they would change its lines too), and `warning` tells when one keeps them because it wraps type of its own layer or holds area type; text: copy places it centered on `center` as a graphic, with its formatting and styles; withoutStyles places its text there with the default character and paragraph attributes and no styles; inline puts its text, with its formatting, into a type object in place of the range, the caret after it, one undo step (typing in progress is a step of its own); colors and gradients: paint the selection (and the defaults) as paint.setFill/paint.setStroke, a gradient fitting each object; a spot color links to the document's spot swatch of its ink's name, added when the document has none of that colour (a name taken by another colour gets a number), one undo step; patterns: add the pattern and its swatch to the document under the item's name (a name the document gives another pattern or swatch, or that a pattern or swatch the item's art uses has, gets a number; the same pattern is reused, whatever name the document gives it, or, when its art links to the document's own color of a name, under the item's name, the pattern's name in the item or a numbered copy of one; a global or spot color its art links to whose name the document gives another color comes in numbered, or as the document's numbered copy of the same color, and the pattern links to it) and paint the selection (and the defaults) with it, one undo step; charStyle/paraStyle: add the style to the document (a name taken by different attributes gets a number; a character style's color linked to a swatch that isn't a global or spot swatch of the document keeps the color it shows, unlinked; the patterns its characters are painted with come along, a pattern whose name the document gives another one under a number) and apply it to the selected text, one undo step; colorTheme: refused (library.addToSwatches adds one) → {kind, ids?, style?, id?, caret?, warning?: as symbol.addFromLibrary (a graphic: its type can flow another way), warnings?: [as symbol.addFromLibrary's warning, for a graphic, as separate strings]} (id and caret: the type object and the byte in it where the caret goes, after the text put inline; in threaded text that can be another frame, and between two frames it is the one the text was put into). A graphic with a Mockup whose settings can't be used is placed as a plain group with a `warning`.",
             has_doc,
             use_item
         ),
@@ -1309,7 +1409,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Copy Library Items",
             [],
             None,
-            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library} copy items to another library, after its items of their kinds and in none of its groups; the originals stay; an item `to` has already (same kind, name and contents) is not added again; a name another item of its kind has there gets a number (`Blue 2`), and an item `to` has under such a numbered name with the same contents is not added again either, unless another of `items` is that one; all are copied or, on an error, none; not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
+            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library (one kept in the same file is an error)} copy items to another library, after its items of their kinds and in none of its groups; the originals stay; an item `to` has already (same kind, name and contents) is not added again; a name another item of its kind has there gets a number (`Blue 2`), and an item `to` has under such a numbered name with the same contents is not added again either, unless another of `items` is that one; all are copied or, on an error, none; not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
             always,
             copy_items
         ),
@@ -1318,7 +1418,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Library Items",
             [],
             None,
-            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library} move items to another library: they are added there as library.copyItems adds them, then removed from the library they were in and from its groups; all are moved or, on an error, none (both libraries keep them when the file of the first is left damaged or the file of `to` can't be written again); not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
+            "{library?: id or name (default: the current library), items: [{kind, item: name (graphic: id or name)}], to: id or name of another library (one kept in the same file is an error)} move items to another library: they are added there as library.copyItems adds them, then, once its file is known to be flushed, removed from the library they were in and from its groups; a document open to edit one of them keeps saving to it, or has no file from then on when `to` had the item already; all are moved or, on an error, none (both libraries keep them when the file of the first is left damaged or the file of `to` can't be written again); not undoable → {library, to: its id, items: [{kind, item: name in `to` (graphic: id), name, existing: bool}]}",
             always,
             move_items
         ),
@@ -1539,7 +1639,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
             let para = kind == Kind::ParaStyle;
             let attrs = super::textstyles::selected_style_attrs(s, para)?.ok_or_else(|| bad(C, "select some type first"))?;
             let patterns = super::clipboard::resources::pattern_resources(&s.doc()?.doc, if para { &attrs.chars } else { &attrs.attrs });
-            let data = patterns.map(|d| vectorcraft_format::base64_encode(&vectorcraft_format::save(&d, false))).unwrap_or_default();
+            let data = patterns.map(|d| encode_art(&d, C)).transpose()?.unwrap_or_default();
             Item::Style(para, attrs, data)
         }
         Kind::Text => {
@@ -1830,9 +1930,16 @@ fn stored_art(clip: &Clipboard, from: &[NodeId], mode: ColorMode, nothing: &str,
         Some(a) => a.rect = board,
         None => return Err(bad(cmd, "the graphic's document has no artboard")),
     }
+    let data = encode_art(&doc, cmd)?;
     let thumbnail = super::fileio::small_preview_png(&doc)?.map(|b| vectorcraft_format::base64_encode(&b)).unwrap_or_default();
-    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&doc, false));
     Ok(StoredArt { bounds, data, thumbnail })
+}
+
+/// Serializes library artwork as base64-encoded native document data.
+fn encode_art(doc: &Document, cmd: &str) -> Result<String> {
+    let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(doc), ..Default::default() };
+    let bytes = vectorcraft_format::save_with(doc, &options).map_err(|e| bad(cmd, e.to_string()))?;
+    Ok(vectorcraft_format::base64_encode(&bytes))
 }
 
 fn edit_graphic(s: &mut Session, p: &Value) -> Result<Value> {
@@ -1866,6 +1973,7 @@ fn edit_item(s: &mut Session, p: &Value, kind: ItemKind, cmd: &str) -> Result<Va
             let unreadable =
                 |e: String| bad(cmd, if text { format!("the text can't be read: {e}") } else { format!("the graphic can't be read: {e}") });
             let bytes = vectorcraft_format::base64_decode(data).ok_or_else(damaged)?;
+            // test-lint: allow dropped-notes the item is only checked, and the reply has the warnings of opening it
             if text && !text::is_text_item(&vectorcraft_format::load(&bytes).map_err(|e| unreadable(e.to_string()))?) {
                 return Err(damaged());
             }
@@ -1940,6 +2048,23 @@ fn edited_graphic(doc: &Document, name: String, warnings: &mut Vec<String>, cmd:
     document_notes(doc, "graphic", warnings);
     let nothing = "the graphic has no art: draw or show something before saving it";
     let (clip, from) = Clipboard::from_layers(doc);
+    if doc.units != vectorcraft_doc::Unit::Points {
+        warnings.push("the graphic does not keep the document's ruler units".into());
+    }
+    if doc.artboards.len() > 1 {
+        warnings.push("the graphic does not keep extra artboards".into());
+    }
+    // The stored graphic starts with the default palette and replaces entries that its art brings.
+    let (defaults, groups) = vectorcraft_color::default_swatches(doc.color_mode.model());
+    let kept: HashMap<_, _> = defaults
+        .iter()
+        .chain(groups.iter().flat_map(|group| &group.swatches))
+        .chain(&clip.swatches)
+        .map(|swatch| (swatch.name.as_str(), swatch))
+        .collect();
+    if doc.swatches_iter().any(|swatch| kept.get(swatch.name.as_str()).copied() != Some(swatch)) {
+        warnings.push("the graphic does not keep unused swatches".into());
+    }
     stored_graphic(&clip, &from, doc.color_mode, name, nothing, cmd)
 }
 
@@ -1976,14 +2101,17 @@ fn layer_notes(layer: &Node, notes: &mut Vec<String>) {
 }
 
 /// Whether a document without a file of its own is open to edit `item`, whether or not the library
-/// still has the item.
+/// still has the item. In a running batch, one that a step closed or saved to a file counts too: an
+/// error puts it back ([`crate::interaction::BatchStash::item_docs`]).
 fn open_to_edit(s: &Session, item: &EditedItem) -> bool {
-    s.docs.iter().any(|st| st.path.is_none() && s.libraries.edits.get(&st.uid).and_then(Option::as_ref) == Some(item))
+    let edits_it = |uid: &u64| s.libraries.edits.get(uid).and_then(Option::as_ref) == Some(item);
+    s.docs.iter().any(|st| st.path.is_none() && edits_it(&st.uid)) || s.batch_stash.iter().flat_map(|stash| &stash.item_docs).any(edits_it)
 }
 
 /// Documents open to edit item `item` of library `library` (`None`: any of its items), which was
-/// deleted, moved to another library, or changed by another program, are documents without a file
-/// from now on. Their art or text may be the only copy, so they count as not saved.
+/// deleted, joined to one another library had already, or changed by another program, are documents
+/// without a file from now on. No item is saved from them any more, and their art or text may be the
+/// only copy, so they count as not saved.
 fn end_edits(s: &mut Session, library: &str, item: Option<&ItemRef>) {
     for (uid, link) in &mut s.libraries.edits {
         if link.take_if(|at| at.library == library && item.is_none_or(|r| at.item == *r)).is_some()
@@ -2125,8 +2253,8 @@ fn pattern_item(d: &Document, name: &str, cmd: &str) -> Result<Item> {
     if !CanvasKind::Standard.contains_rect(r) {
         doc.canvas = CanvasKind::Infinite;
     }
+    let data = encode_art(&doc, cmd)?;
     let thumbnail = super::fileio::small_preview_png(&doc)?.map(|b| vectorcraft_format::base64_encode(&b)).unwrap_or_default();
-    let data = vectorcraft_format::base64_encode(&vectorcraft_format::save(&doc, false));
     Ok(Item::Pattern(LibraryPattern { name: name.to_string(), pattern: name.to_string(), data, thumbnail }, Box::new(doc)))
 }
 
@@ -2223,7 +2351,8 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
                 .and_then(Value::as_str)
                 .and_then(vectorcraft_format::base64_decode)
                 .ok_or_else(|| bad(C, "the graphic's data is damaged"))?;
-            let doc = vectorcraft_format::load(&bytes).map_err(|e| bad(C, format!("the graphic can't be read: {e}")))?;
+            let vectorcraft_format::NativeFile { doc, depth_notes: mut warnings, .. } =
+                vectorcraft_format::load_file(&bytes).map_err(|e| bad(C, format!("the graphic can't be read: {e}")))?;
             let (clip, flows_between_layers) = graphic_to_place(doc);
             if clip.is_empty() {
                 return Err(bad(C, "the graphic is empty"));
@@ -2232,8 +2361,9 @@ fn use_item(s: &mut Session, p: &Value) -> Result<Value> {
             let mut r = super::edit::place_clip(s, &clip, center)?;
             r["kind"] = json!("graphic");
             if flows_between_layers {
-                Imported::warn(&[layers::FLOWS_BETWEEN_LAYERS.to_string()], &mut r);
+                warnings.push(layers::FLOWS_BETWEEN_LAYERS.to_string());
             }
+            Imported::warn(&warnings, &mut r);
             Ok(r)
         }
         Kind::FillColor | Kind::StrokeColor => {
@@ -2378,6 +2508,7 @@ fn same_pattern(old: &LibraryPattern, new: &LibraryPattern, doc: &vectorcraft_do
     let likely = size(old).zip(size(new)).is_none_or(|(old, new)| old == new);
     likely
         && vectorcraft_format::base64_decode(&old.data)
+            // test-lint: allow dropped-notes the two patterns are only compared
             .and_then(|bytes| vectorcraft_format::load(&bytes).ok())
             .is_some_and(|stored| super::patternlib::holds_pattern_as(doc, &stored, &old.pattern, &new.pattern))
 }
@@ -2392,7 +2523,8 @@ fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Resul
     const C: &str = "library.use";
     let damaged = || bad(C, "the library item is damaged");
     let bytes = data.get("data").and_then(Value::as_str).and_then(vectorcraft_format::base64_decode).ok_or_else(damaged)?;
-    let mut doc = vectorcraft_format::load(&bytes).map_err(|_| damaged())?;
+    let vectorcraft_format::NativeFile { mut doc, depth_notes: mut read_warnings, .. } =
+        vectorcraft_format::load_file(&bytes).map_err(|_| damaged())?;
     let mut name = data.get("pattern").and_then(Value::as_str).filter(|n| doc.pattern(n).is_some()).ok_or_else(damaged)?.to_string();
     // Only what paints with the pattern is brought along.
     let painted = |doc: &vectorcraft_doc::Document, name: &str| {
@@ -2467,7 +2599,8 @@ fn use_pattern(s: &mut Session, data: &Value, stroke: bool, only: bool) -> Resul
         super::paint::apply_paint(s, &super::paint::with_defaults_only(json!({ "swatch": target }), only), paint.clone(), !stroke)?;
         Ok(warnings)
     })?;
-    Ok((target, warnings))
+    read_warnings.extend(warnings);
+    Ok((target, read_warnings))
 }
 
 /// Run `f`'s commands as one undo step, or as part of the step of an undo group open in the active
@@ -2516,7 +2649,8 @@ fn move_items(s: &mut Session, p: &Value) -> Result<Value> {
 /// Copy the `items` of the library `p` names to its library `to`, and take them out of the first
 /// one when `leave`. All of them go, or on an error none do, except that `to` keeps them when the
 /// file they were in was left damaged or the file of `to` can't be written again. A document open to
-/// edit an item that leaves is a document without a file from then on, as after a delete.
+/// edit an item that leaves saves to it in `to` from then on. Where `to` had the item already, it is a
+/// document without a file, as after a delete.
 fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Value> {
     let from = library_id(s, p, cmd)?;
     let key = key_param(p, "to", cmd)?.ok_or_else(|| bad(cmd, "missing `to` (a library's id or name)"))?;
@@ -2535,13 +2669,15 @@ fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Valu
     let lib = s.libraries.get(&from).ok_or_else(|| bad(cmd, format!("no library `{from}`")))?;
     let refs = lib.item_refs(&wanted, cmd)?;
     let items = lib.picked(&refs);
+    let picked: Vec<ItemRef> = items.items().map(|(kind, key, _)| ItemRef { kind, item: key.to_string() }).collect();
     // The file is written also when `to` has every item already: another program may have changed it.
     let (got, unflushed) = s.libraries.change_noting(&to, |lib| lib.receive(items, cmd)).map_err(|e| e.error)?;
     if leave {
-        let left = match unflushed {
+        let flushed = unflushed.map_or_else(|| s.libraries.flushed(&to), Err);
+        let left = match flushed {
             // A power cut could still lose the items in `to`: they don't leave the other library.
-            Some(error) => Err(EngineError::Other(format!("the items were not moved: {error}")).into()),
-            None => s.libraries.change_noting(&from, |lib| {
+            Err(error) => Err(EngineError::Other(format!("the items were not moved: {error}")).into()),
+            Ok(()) => s.libraries.change_noting(&from, |lib| {
                 lib.remove_items(&refs);
                 Ok(())
             }),
@@ -2566,8 +2702,16 @@ fn to_library(s: &mut Session, p: &Value, cmd: &str, leave: bool) -> Result<Valu
                 _ => error,
             });
         }
-        for r in &refs {
-            end_edits(s, &from, Some(r));
+        // `got` has the items in the order they were picked.
+        for (item, now) in picked.into_iter().zip(&got).filter(|(r, _)| matches!(r.kind, ItemKind::Graphic | ItemKind::Text)) {
+            // Where `to` had the item already, another document may be open for it, and one document
+            // edits an item: that of the moved item is a document without a file from now on.
+            if now.existing {
+                end_edits(s, &from, Some(&item));
+            } else {
+                let there = EditedItem { library: to.clone(), item: now.r.clone() };
+                s.libraries.follow_item(&EditedItem { library: from.clone(), item }, there);
+            }
         }
     }
     let items: Vec<Value> = got.iter().map(|x| json!({ "kind": x.r.kind, "item": x.r.item, "name": x.name, "existing": x.existing })).collect();
@@ -2677,13 +2821,13 @@ fn recorded_style(t: &LibraryStyle) -> Value {
 /// the active document: colors as [`unlink_missing_swatches`] does, and patterns as
 /// [`import_patterns`](super::clipboard::resources::import_patterns) does (the same pattern there is
 /// used, any other comes in under a free name with what its art uses) → that document with the
-/// patterns it lacked, or `None` when it lacked none, and the import warnings.
+/// patterns it lacked, or `None` when it lacked none, and the warnings of the read and the import.
 fn relink_style(s: &mut Session, item: &Value, attrs: &mut Map<String, Value>, cmd: &str) -> Result<(Option<Document>, Vec<String>)> {
     let Some(data) = str_param(item, "data").filter(|d| !d.is_empty()) else {
         unlink_missing_swatches(&s.doc()?.doc, attrs);
         return Ok((None, vec![]));
     };
-    let src = style_patterns(data).ok_or_else(|| bad(cmd, "the library item is damaged"))?;
+    let (src, mut warnings) = style_patterns(data).ok_or_else(|| bad(cmd, "the library item is damaged"))?;
     // The typing `s.edit` would settle first is settled now, so the document [`add_patterns`]
     // installs has it.
     if !s.previewing && super::typing_in_progress(s) {
@@ -2691,16 +2835,17 @@ fn relink_style(s: &mut Session, item: &Value, attrs: &mut Map<String, Value>, c
     }
     let doc = &s.doc()?.doc;
     let mut with: vectorcraft_doc::Document = (**doc).clone();
-    let warnings = super::clipboard::resources::import_patterns(&src, &mut with, attrs)?;
+    warnings.extend(super::clipboard::resources::import_patterns(&src, &mut with, attrs)?);
     // After the import: a link to a swatch the patterns bring stays, now and when the style is used
     // again.
     unlink_missing_swatches(&with, attrs);
     Ok(((with != **doc).then_some(with), warnings))
 }
 
-/// The document [`LibraryStyle::data`] holds.
-fn style_patterns(data: &str) -> Option<vectorcraft_doc::Document> {
-    vectorcraft_format::base64_decode(data).and_then(|bytes| vectorcraft_format::load(&bytes).ok())
+/// The document [`LibraryStyle::data`] holds, and the warnings of reading it.
+fn style_patterns(data: &str) -> Option<(vectorcraft_doc::Document, Vec<String>)> {
+    let file = vectorcraft_format::base64_decode(data).and_then(|bytes| vectorcraft_format::load_file(&bytes).ok())?;
+    Some((file.doc, file.depth_notes))
 }
 
 /// Whether the patterns that style attributes `attrs` paint with are the same in the
@@ -2709,7 +2854,7 @@ fn same_style_patterns(attrs: &Map<String, Value>, old: &str, new: &str) -> bool
     if old == new {
         return true;
     }
-    let (Some(old), Some(new)) = (style_patterns(old), style_patterns(new)) else { return false };
+    let (Some((old, _)), Some((new, _))) = (style_patterns(old), style_patterns(new)) else { return false };
     let mut painted = ["fill", "stroke"].iter().filter_map(|k| super::textstyles::attr_pattern(attrs, k));
     painted.all(|n| super::patternlib::holds_pattern_as(&new, &old, &n, &n))
 }
@@ -3090,19 +3235,24 @@ fn export(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "library.import";
-    let too_big = || bad(C, format!("the file is larger than {} MB", MAX_FILE >> 20));
+    let too_big = || bad(C, library_read_refusal());
     let bytes: std::borrow::Cow<[u8]> = match (str_param(p, "path"), str_param(p, "data"), str_param(p, "dataBase64")) {
         (Some(path), ..) => {
-            if super::fileio::file_stamp(path).is_some_and(|(len, _)| len > MAX_FILE) {
+            if super::fileio::file_stamp(path).is_some_and(|(len, _)| !fits(len)) {
                 return Err(too_big());
             }
             super::fileio::read_file(path)?.into()
         }
         (None, Some(text), _) => text.as_bytes().into(),
-        (None, None, Some(b64)) => vectorcraft_format::base64_decode(b64).ok_or_else(|| bad(C, "bad dataBase64"))?.into(),
+        (None, None, Some(b64)) => {
+            if !fits(vectorcraft_format::base64_decoded_len(b64)) {
+                return Err(too_big());
+            }
+            vectorcraft_format::base64_decode(b64).ok_or_else(|| bad(C, "bad dataBase64"))?.into()
+        }
         _ => return Err(bad(C, "give `path`, `data` or `dataBase64`")),
     };
-    if bytes.len() as u64 > MAX_FILE {
+    if !parses(&bytes) {
         return Err(too_big());
     }
     let not_library = |e: String| bad(C, format!("not a library file: {e}"));

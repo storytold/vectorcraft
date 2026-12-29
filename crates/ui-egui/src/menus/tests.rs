@@ -2,6 +2,8 @@ use craft::menu::Node;
 
 use super::*;
 use crate::i18n::LangExt;
+use craft::keymap::CommandRef;
+use serde_json::Value;
 
 include!("../tests/support/menus/tests.rs");
 
@@ -685,7 +687,8 @@ fn the_document_bar_is_on_in_touch_and_kept_with_each_workspace() {
     let older: WorkspaceRecord = serde_json::from_value(json!({"name": "Old workspace"})).unwrap();
     assert_eq!(older.document_bar, None);
     let window = menu_nodes("Window");
-    assert!(command_rows(&window).iter().any(|(label, id, _)| (*label, *id) == ("Document Bar", "window.documentBar")));
+    let toolbars = submenu_nodes(&window, "Toolbars").unwrap();
+    assert!(command_rows(toolbars).iter().any(|(label, id, _)| (*label, *id) == ("Document Bar", "window.documentBar")));
 }
 
 /// No application menu in the window (as in Illustrator): the bar starts at File.

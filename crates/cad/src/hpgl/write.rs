@@ -41,7 +41,8 @@ use kurbo::{PathEl, Shape as _};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::coverage::draws_color;
 use vectorcraft_doc::node::ClipPaint;
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer, SymbolBoxes, TextObject};
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes, TextObject};
+use vectorcraft_effects::ArtAllowance;
 
 use crate::MAX_NEST;
 use clip::Region;
@@ -71,6 +72,19 @@ const MAX_MASK_POINTS: usize = if cfg!(test) { 10_000 } else { 10_000_000 };
 /// evaluation of live art may make ([`vectorcraft_doc::live::MAX_GENERATED`]).
 const MAX_GENERATED: u64 = if cfg!(test) { 1_000 } else { vectorcraft_doc::live::MAX_GENERATED as u64 };
 
+/// [`MAX_GENERATED`], or less when a test runs with a lower limit on one evaluation
+/// ([`vectorcraft_doc::live::max_generated`]).
+fn max_generated() -> u64 {
+    MAX_GENERATED.min(vectorcraft_doc::live::max_generated() as u64)
+}
+
+/// What the effects in the art of all the symbol instances of a plot may make: [`max_generated`] objects,
+/// and as many of distorted Repeaters.
+fn symbol_effects_allowance() -> ArtAllowance {
+    let most = usize::try_from(max_generated()).unwrap_or(usize::MAX);
+    ArtAllowance::new(most).with_added_objects(most)
+}
+
 /// How many steps [`Walk::inner_effects_reach`] takes to double the size of the art it measures.
 const SIZE_STEPS: f64 = 4.0;
 /// The most steps it takes up or down from the art's own size: a million times larger or smaller.
@@ -87,7 +101,8 @@ const CLIP_WORK: &str = "clipping masks are too complex to apply in full: the ar
 const MASK_POINTS: &str = "clipping masks past 10 million points together are left out: the art they clip is drawn unclipped by them";
 const OUT_OF_RANGE: &str = "art past 8,388,607 plotter units (about 210 m) from the origin is cut off";
 const PAST_CLASSIC_RANGE: &str = "the plot has coordinates past 32,767 plotter units (about 82 cm) from the origin, which older HP-GL devices may not read: HP-GL/2 takes a wider range";
-const MANY_COLORS: &str = "the art has more than 255 colors: the colors past those draw with the pen of the nearest color";
+/// The warning on art with more colors than [`MAX_PENS`].
+pub const MANY_COLORS: &str = "the art has more than 255 colors: the colors past those draw with the pen of the nearest color";
 const UNSORTED: &str = "the plot has too many paths to sort in full: the rest are drawn in paint order";
 const UNSORTED_INSIDE: &str = "the plot has too many paths to sort in full: the rest are drawn in paint order, each after the paths inside it";
 const UNNESTED: &str = "the plot has too many paths to find in full which lie inside others: from the pen where that stopped, a path may be drawn before the paths inside it";
@@ -233,6 +248,8 @@ pub fn export_regions(doc: &Document, opts: &HpglOptions, regions: &[Rect]) -> R
         return Err("the pen table holds more than 255 pens".into());
     }
     let tolerance = opts.tolerance;
+    // The pen draws along each path once, for its fill and its stroke together.
+    let _shapes = vectorcraft_effects::TypeOnOnePath::enter();
     let drawn = doc.with_open_fills_hidden();
     let doc: &Document = &drawn;
     // Layers the plot leaves out go first: baking can wrap one in art that would be drawn (its
@@ -593,6 +610,10 @@ struct Walk<'a> {
     nest: u32,
     /// Objects the symbol instances written held, together ([`vectorcraft_doc::MAX_SYMBOL_NODES`]).
     symbol_nodes: u64,
+    /// What the effects in the art of the symbol instances may still make, together
+    /// ([`symbol_effects_allowance`]). Instances off the region take from it too, as what holds an
+    /// instance of such art is not skipped by its bounds ([`Walk::effect_symbols`]).
+    symbol_effects: ArtAllowance,
     /// Objects the live art written made, together ([`MAX_GENERATED`]).
     generated: u64,
     /// Objects left to look at for the raster effects warning.
@@ -629,6 +650,7 @@ struct Spent {
     points: usize,
     clip_tests: u64,
     symbol_nodes: u64,
+    symbol_effects: ArtAllowance,
     generated: u64,
     look_left: usize,
 }
@@ -658,13 +680,21 @@ impl<'a> Walk<'a> {
             symbol_nodes: crate::expansion_test::initial_used(),
             #[cfg(not(test))]
             symbol_nodes: 0,
+            symbol_effects: symbol_effects_allowance(),
             generated: 0,
             spreads: vec![],
             fill_clip: None,
             spread_asked: false,
             copies_left: std::cell::Cell::new(vectorcraft_effects::MAX_LOOKED_AT),
             symbol_reaches: Default::default(),
-            range_walks: Spent { points: 0, clip_tests: 0, symbol_nodes: 0, generated: 0, look_left: vectorcraft_effects::MAX_LOOKED_AT },
+            range_walks: Spent {
+                points: 0,
+                clip_tests: 0,
+                symbol_nodes: 0,
+                symbol_effects: symbol_effects_allowance(),
+                generated: 0,
+                look_left: vectorcraft_effects::MAX_LOOKED_AT,
+            },
             range_walking: false,
             scratch: None,
             effect_symbols: effect_symbols(doc),
@@ -968,9 +998,9 @@ impl<'a> Walk<'a> {
             NodeKind::Blend { children, .. } => children.iter().map(|c| with_own(c, nest, steps)).fold(0.0, f64::max),
             NodeKind::PlacedDocument(p) if nest < MAX_NEST => self.placed_art(n, p).iter().map(|c| with_own(c, nest + 1, steps)).fold(0.0, f64::max),
             NodeKind::SymbolInstance { .. } | NodeKind::Compound { .. } => 0.0,
-            NodeKind::Layer { children, clip: true, .. } | NodeKind::Group { children, clip: true } => {
-                let ClipPaint { background, stroke, .. } =
-                    shown(children.get(..1).unwrap_or_default()).next().map(|c| c.clip_paint()).unwrap_or_default();
+            NodeKind::Layer { clip: true, .. } | NodeKind::Group { clip: true, .. } => {
+                let clip = n.clipping_path().map_or(&[][..], std::slice::from_ref);
+                let ClipPaint { background, stroke, .. } = shown(clip).next().map(|c| c.clip_paint()).unwrap_or_default();
                 [background, stroke].iter().flatten().map(|c| with_own(c, nest, steps)).fold(0.0, f64::max)
             }
             _ => shown(n.editing_children()).map(|c| with_own(c, nest, steps)).fold(0.0, f64::max),
@@ -1023,7 +1053,8 @@ impl<'a> Walk<'a> {
         self.swap_spent();
         self.range_walking = false;
         let warned = |w: &str| walked.iter().any(|walked| walked == w);
-        let crosses = [OUT_OF_RANGE, TOO_MANY_POINTS, TOO_DEEP, LIVE_LEFT_OUT, SYMBOLS_LEFT_OUT].into_iter().any(warned);
+        let limits = [TOO_MANY_POINTS, TOO_DEEP, LIVE_LEFT_OUT, SYMBOLS_LEFT_OUT, vectorcraft_effects::ART_LEFT_OUT];
+        let crosses = warned(OUT_OF_RANGE) || limits.into_iter().any(warned);
         if !crosses {
             for w in [IMAGES, INLINE_GRAPHICS, RASTER_FX].into_iter().filter(|w| warned(w)) {
                 self.warn(w);
@@ -1038,6 +1069,7 @@ impl<'a> Walk<'a> {
         std::mem::swap(&mut self.points, &mut other.points);
         std::mem::swap(&mut self.clip_tests, &mut other.clip_tests);
         std::mem::swap(&mut self.symbol_nodes, &mut other.symbol_nodes);
+        std::mem::swap(&mut self.symbol_effects, &mut other.symbol_effects);
         std::mem::swap(&mut self.generated, &mut other.generated);
         std::mem::swap(&mut self.look_left, &mut other.look_left);
     }
@@ -1101,16 +1133,16 @@ impl<'a> Walk<'a> {
                     return;
                 }
                 // Once the budget is spent, nothing more is evaluated.
-                if self.generated >= MAX_GENERATED {
+                if self.generated >= max_generated() {
                     self.warn(LIVE_LEFT_OUT);
                     return;
                 }
-                let left = MAX_GENERATED - self.generated;
+                let left = max_generated() - self.generated;
                 let written = vectorcraft_effects::WrittenArt { hidden: false, clear: false, masks: false, nested: false };
                 let expand = || vectorcraft_effects::expand_live_counted(self.doc, n, left);
                 let ((mut art, count), undistorted) = vectorcraft_effects::expand_finding_undistorted(self.doc, n, written, expand);
                 if count > left {
-                    self.generated = MAX_GENERATED;
+                    self.generated = max_generated();
                     self.warn(LIVE_LEFT_OUT);
                     return;
                 }
@@ -1131,13 +1163,13 @@ impl<'a> Walk<'a> {
 
     /// Convert group fills and strokes in evaluated live art to paths within the export budget.
     fn paint_groups(&mut self, art: &mut [Node]) {
-        let mut left = usize::try_from(MAX_GENERATED.saturating_sub(self.generated)).unwrap_or(usize::MAX);
+        let mut left = usize::try_from(max_generated().saturating_sub(self.generated)).unwrap_or(usize::MAX);
         for c in art {
             if !vectorcraft_effects::paint_groups_charged_where(self.doc, c, &mut left, |n| !skips_plot_paint(n, false)) {
                 self.warn(LIVE_LEFT_OUT);
             }
         }
-        self.generated = MAX_GENERATED - left as u64;
+        self.generated = max_generated() - left as u64;
     }
 
     /// A symbol instance's art, placed (clip groups included), within the budget for the export.
@@ -1177,7 +1209,9 @@ impl<'a> Walk<'a> {
 
     /// Placed symbol art with its geometry effects applied: the document's bake reaches the
     /// layers, not the symbols' art. Nor does the marking of the open paths to draw as lines
-    /// ([`with_outlines`]), which goes first.
+    /// ([`with_outlines`]), which goes first. An object whose effects make more objects than the plot has
+    /// left for them ([`Walk::symbol_effects`]) keeps its geometry without them, with a warning, and so do
+    /// the later ones whose effects make any. Hidden objects take nothing from the shown ones.
     fn baked(&mut self, art: Node) -> Node {
         let art = Arc::new(art);
         let art = with_outlines(self.doc, &self.brushes, std::slice::from_ref(&art)).and_then(|mut a| a.pop()).unwrap_or(art);
@@ -1199,9 +1233,15 @@ impl<'a> Walk<'a> {
             d
         });
         scratch.layers = vec![art];
+        let left_out = || (vectorcraft_effects::art_left_out(), vectorcraft_effects::group_effects_left_out());
+        let before = left_out();
         // The document's bake has baked the art of the placed files already.
-        let baked = vectorcraft_effects::bake_document_leaving_files(scratch).and_then(|b| b.layers.into_iter().next());
+        let baked = vectorcraft_effects::bake_document_leaving_files_within(scratch, &mut self.symbol_effects);
         let art = std::mem::take(&mut scratch.layers).into_iter().next();
+        if left_out() != before {
+            self.warn(vectorcraft_effects::ART_LEFT_OUT);
+        }
+        let baked = baked.and_then(|b| b.layers.into_iter().next());
         baked.or(art).map(Arc::unwrap_or_clone).unwrap_or_else(|| Node::group(vectorcraft_doc::NodeId(0), vec![]))
     }
 
@@ -1219,21 +1259,22 @@ impl<'a> Walk<'a> {
             self.node(background, false);
         }
         // A stroke at 0% opacity isn't drawn, so the clipping path is drawn in its fill.
-        let type_stroke =
-            |s: &Node| matches!(&s.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.has_stroke() && draws_color(&r.style.stroke)));
         // The strokes of a clipping path whose stroke effects were applied are a group of pieces,
         // which effects around it may have put in groups of their own.
         let (doc, brushes) = (self.doc, &self.brushes);
         paint.stroke = paint.stroke.filter(|s| top_stroke(doc, brushes, s).is_some() || type_stroke(s) || strokes_in_pieces(doc, brushes, s));
+        let clips_as_type = clip_path.clips_as_type();
+        let grouped_type = clips_as_type && matches!(clip_path.kind, NodeKind::Group { .. });
+        let stroked_members = if clips_as_type && paint.stroke.is_some() { stroked_clip_members(doc, brushes, clip_path) } else { HashSet::new() };
         let outline = vectorcraft_effects::clip_outline(clip_path);
         let mut spread_asked = false;
-        if let Some(fill) = &paint.fill {
+        if let Some(fill) = &mut paint.fill {
             // The canvas clips the fill, with its effects, to the clipping path as well.
             let clip = outline.as_ref().map(|(bp, _)| (self.spreads.len(), bp.bounding_box()));
             let outer = std::mem::replace(&mut self.fill_clip, clip);
-            if paint.stroke.is_none() {
+            if paint.stroke.is_none() || (grouped_type && retain_type_pass(fill, &stroked_members, false)) {
                 self.node(fill, false);
-            } else if !self.spreads.is_empty() && !matches!(clip_path.kind, NodeKind::Text(_)) && clip_path.visible && clip_path.opacity > 0.0 {
+            } else if !self.spreads.is_empty() && !clips_as_type && clip_path.visible && clip_path.opacity > 0.0 {
                 // The stroke alone, or the path whole, is drawn below.
                 self.spread_warning(fill, true);
                 spread_asked = true;
@@ -1262,16 +1303,15 @@ impl<'a> Walk<'a> {
         // without a stroke are drawn too. Pieces of a clipping path whose fill and stroke effects
         // were applied are drawn in its stroke pieces alone, closed where its fill paints.
         if let Some(stroke) = &paint.stroke {
-            if clip_path.extras().clip_pieces {
+            if clips_as_type {
+                let mut above = (**clip_path).clone();
+                if retain_type_pass(&mut above, &stroked_members, true) {
+                    self.node(&above, false);
+                }
+            } else if clip_path.extras().clip_pieces {
                 let closing = std::mem::replace(&mut self.closing, paint.fill.as_ref().is_some_and(fills_in_pieces));
                 self.node(stroke, false);
                 self.closing = closing;
-            } else if matches!(clip_path.kind, NodeKind::Text(_)) {
-                let mut foreground = (**clip_path).clone();
-                if let NodeKind::Text(t) = &mut foreground.kind {
-                    t.type_path_paint = None;
-                }
-                self.node(&foreground, false);
             } else {
                 if spread_asked {
                     self.spread_warning(stroke, true);
@@ -1695,6 +1735,42 @@ fn top_stroke<'n>(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &
         }
         _ => None,
     })
+}
+
+/// Whether `n` is type with a character stroke that paints, or a group that holds some, with it and the
+/// groups around it shown and not fully transparent.
+fn type_stroke(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Text(t) => t.runs.iter().any(|r| r.style.has_stroke() && draws_color(&r.style.stroke)),
+        NodeKind::Group { children, clip: false } => children.iter().any(|c| c.visible && c.opacity > 0.0 && type_stroke(c)),
+        _ => false,
+    }
+}
+
+/// The clipping members whose strokes determine their plotting pass.
+fn stroked_clip_members(doc: &Document, brushes: &vectorcraft_brush::BrushLookup, n: &Node) -> HashSet<NodeId> {
+    let mut stroked = HashSet::new();
+    n.walk(&mut |member| {
+        if top_stroke(doc, brushes, member).is_some() || (matches!(member.kind, NodeKind::Text(_)) && type_stroke(member)) {
+            stroked.insert(member.id);
+        }
+    });
+    stroked
+}
+
+/// Keep fill-only members below the clipped art and stroked members above it, with type frames drawn separately.
+fn retain_type_pass(n: &mut Node, stroked_members: &HashSet<NodeId>, above: bool) -> bool {
+    match &mut n.kind {
+        NodeKind::Text(t) => {
+            t.type_path_paint = None;
+            stroked_members.contains(&n.id) == above
+        }
+        NodeKind::Group { children, clip: false } => {
+            children.retain_mut(|c| retain_type_pass(Arc::make_mut(c), stroked_members, above));
+            !children.is_empty()
+        }
+        _ => stroked_members.contains(&n.id) == above,
+    }
 }
 
 /// Whether a member of `n`, at any depth of its groups, has a stroke that paints ([`top_stroke`]),

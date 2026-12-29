@@ -12,7 +12,7 @@ use std::sync::Arc;
 use craft_geom::{Point, Shape};
 use serde_json::{Value, json};
 use vectorcraft_brush::{Brush, BrushLookup, Variation};
-use vectorcraft_doc::{NodeId, NodeKind};
+use vectorcraft_doc::{NodeId, NodeKind, StrokeLayer};
 
 use crate::draw2::{FEEDBACK, GestureTool};
 use crate::{Action, Cursor, MAX_STROKE_SAMPLES, Mods, Overlay, PointerEvent, PointerKind, TipRing, Tool, ToolContext, ToolKey, previews_at};
@@ -422,7 +422,7 @@ impl BrushPaintTool {
     /// hidden stroke counts: it keeps the brush and the samples for when it is shown.
     fn released_brush(&self, cx: &ToolContext, continued: Option<NodeId>) -> Option<Arc<Brush>> {
         let lookup = BrushLookup::default();
-        let chosen = self.chosen_brush(cx, &lookup);
+        let chosen = if self.inner.keeps_look() { None } else { self.chosen_brush(cx, &lookup) };
         let stroke = if let Some(id) = continued {
             // A compound's brush paints the compound, while the samples go on its member path.
             if cx.doc.parent_of(id).and_then(|p| cx.doc.node(p)).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })) {
@@ -449,11 +449,41 @@ impl BrushPaintTool {
             }
             stroke.brush = Some(chosen.name.clone());
         }
-        let brush = lookup.stroke(cx.doc, &stroke)?;
+        Self::stroke_brush(cx, &lookup, &stroke)
+    }
+    /// The brush `stroke` draws with, with the options of its own that the stroke has.
+    fn stroke_brush(cx: &ToolContext, lookup: &BrushLookup, stroke: &StrokeLayer) -> Option<Arc<Brush>> {
+        let brush = lookup.stroke(cx.doc, stroke)?;
         if stroke.brush_options.is_empty() {
             return Some(brush);
         }
         Some(brush.with_stroke_options(&stroke.brush_options).map(Arc::new).unwrap_or(brush))
+    }
+    /// Can Join to Open Path Ends continue a path whose own brush varies with the wheel? Such a path keeps
+    /// its brush, and which path a stroke continues is known only at the press, too late for a host that
+    /// opens the wheel for the stroke. While a stroke continues a path, only that one counts, until the
+    /// release and also with the option turned off.
+    fn continues_a_wheel_brush(&self, cx: &ToolContext) -> bool {
+        let continued = self.inner.continued();
+        if continued.is_none() && !self.inner.joins() {
+            return false;
+        }
+        let (lookup, editable) = (BrushLookup::default(), cx.doc.editable());
+        let mut found = false;
+        cx.doc.walk(|n| {
+            let NodeKind::Path { path, guide: false, .. } = &n.kind else { return };
+            let Some(stroke) = n.appearance.stroke().filter(|stroke| stroke.brush.is_some() && !stroke.paint.is_none()) else { return };
+            // The stroke's own preview can have closed the path it continues.
+            let counts = match continued {
+                Some(id) => id == n.id,
+                None => path.subpaths.iter().any(|sp| !sp.closed && !sp.anchors.is_empty()) && editable(n.id),
+            };
+            if found || !counts {
+                return;
+            }
+            found = Self::stroke_brush(cx, &lookup, stroke).is_some_and(|brush| Self::brush_varies_with(&brush, Variation::StylusWheel));
+        });
+        found
     }
     /// Does the brush vary with the pen's `mode`: a Calligraphic brush with a value on
     /// it and a variation other than 0, a Scatter brush with a value on it whose two values differ,
@@ -473,6 +503,10 @@ impl BrushPaintTool {
     }
     fn map(&self, cx: &ToolContext, acts: Vec<Action>) -> Vec<Action> {
         if !acts.iter().any(|a| matches!(a, Action::Preview(c, _) if c == "path.freehand")) {
+            return acts;
+        }
+        // A path that Join to Open Path Ends continues or joins keeps the stroke it has.
+        if self.inner.keeps_look() {
             return acts;
         }
         let Some(b) = self.brush_name(cx) else { return acts };
@@ -562,9 +596,11 @@ impl Tool for BrushPaintTool {
     /// The brush it paints with varies with the wheel: a Calligraphic brush with a value on Stylus
     /// Wheel and a variation other than 0, a Scatter brush with a value on it whose two values
     /// differ, an Art brush whose width is on it with two different widths, or a Pattern brush
-    /// whose scale is on it with two different scales.
+    /// whose scale is on it with two different scales. With Join to Open Path Ends on, a path that a
+    /// stroke can continue with such a brush counts too.
     fn reads_wheel(&self, cx: &ToolContext) -> bool {
         self.chosen_brush(cx, &BrushLookup::default()).is_some_and(|brush| Self::brush_varies_with(&brush, Variation::StylusWheel))
+            || self.continues_a_wheel_brush(cx)
     }
     fn reads_pen(&self) -> bool {
         self.inner.reads_pen()
@@ -1057,6 +1093,56 @@ mod tests {
         t.set_option("brush", &json!("Nib"));
         d.unknown.remove(vectorcraft_brush::CURRENT_KEY);
         assert!(reads(&d, &t), "and reads the wheel");
+    }
+
+    /// With Join to Open Path Ends on, the Paintbrush reads the wheel for the brush of a path it can
+    /// continue, which keeps that brush: not for a closed or locked path, and not with the option off.
+    #[test]
+    fn the_paintbrush_reads_the_wheel_for_a_path_it_can_continue() {
+        use vectorcraft_brush::{Brush, BrushKind, Calligraphic, Variation};
+        let nib = |name: &str, mode| {
+            let modes = Some([Variation::Fixed, Variation::Fixed, mode]);
+            let kind = BrushKind::Calligraphic(Calligraphic { variation: [0.0, 0.0, 2.0], modes, ..Calligraphic::default() });
+            Brush { name: name.into(), kind }
+        };
+        let library = [nib("Nib", Variation::StylusWheel), nib("Plain", Variation::Pressure)];
+        type Change = fn(&mut vectorcraft_doc::Node);
+        let cases: [(&str, bool, bool, Change); _] = [
+            ("Nib", true, true, |_| {}),
+            ("Nib", false, false, |_| {}),
+            ("Plain", true, false, |_| {}),
+            ("Nib", true, false, |n| n.locked = true),
+            ("Nib", true, false, |n| n.path_data_mut().unwrap().subpaths[0].closed = true),
+        ];
+        for (i, (brush, join, want, change)) in cases.into_iter().enumerate() {
+            let (mut d, id) = doc_with_rect();
+            d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), serde_json::to_value(&library).unwrap());
+            let n = d.node_mut(id).unwrap();
+            n.path_data_mut().unwrap().subpaths[0].closed = false;
+            n.appearance.stroke_mut().unwrap().brush = Some(brush.into());
+            change(n);
+            let (s, p) = (Selection::default(), paint());
+            let mut t = BrushPaintTool::default();
+            t.set_option("join", &json!(join));
+            let cx = cx(&d, &s, &p);
+            assert_eq!(t.reads_wheel(&cx), want, "case {i}: {brush}, join {join}");
+            if want {
+                // Turned off during the stroke, the wheel is read until the release.
+                t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 100.0, 100.0));
+                t.set_option("join", &json!(false));
+                t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 40.0, 60.0));
+                assert!(t.reads_wheel(&cx), "during the stroke");
+                t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 40.0, 60.0));
+                assert!(!t.reads_wheel(&cx), "after it");
+                // Escape ends the stroke as the release does.
+                t.set_option("join", &json!(true));
+                t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 100.0, 100.0));
+                t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 40.0, 60.0));
+                t.set_option("join", &json!(false));
+                t.key(&cx, ToolKey::Escape, Mods::default());
+                assert!(!t.reads_wheel(&cx), "after Escape");
+            }
+        }
     }
 
     /// A Paintbrush stroke with a brush that varies with pressure says in the status bar when the

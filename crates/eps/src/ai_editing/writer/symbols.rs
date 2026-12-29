@@ -297,6 +297,10 @@ fn changes_kept(
     held: Affine,
     version: AiVersion,
 ) -> Option<MovedPaths> {
+    // A tint goes on every paint in its object, and the definition can hold some of those as other art.
+    if overrides.iter().any(|o| o.tint.is_some()) {
+        return None;
+    }
     let mut moved = vec![];
     for (at, o) in overrides.iter().enumerate() {
         let (n, path) = kept_part(art, &o.path, !o.is_empty(), omissions, version)?;
@@ -788,13 +792,16 @@ impl Writer<'_> {
     /// Is instance `n` of symbol `symbol`, placed by `xf` on the layers or in a symbol's definition
     /// (`in_symbol`), written as an instance ([`Self::live_instance`]) of a definition that takes only
     /// matrices that move it, as one with an envelope does ([`Self::keeps_scale`])? One of a symbol that
-    /// shows itself is not: some of its art is written as art.
+    /// shows itself is not: some of its art is written as art. In a document of more symbols than
+    /// [`MAX_SYMBOLS`], any symbol not defined yet may be one of those left out
+    /// ([`Self::define_symbol`]), whose instances are written as art.
     pub(super) fn keeps_moved_definition(&mut self, n: &Node, symbol: &str, xf: Affine, in_symbol: bool) -> bool {
         let sym = self.symbol_doc.symbols.iter().find(|s| s.name == symbol);
         let overrides = &n.extras().symbol_overrides;
         let held = self.definition_xf(symbol);
         let xf = xf * held.inverse();
         (self.symbols_live || in_symbol)
+            && (self.symbol_doc.symbols.len() <= MAX_SYMBOLS || self.defined_symbols.contains(symbol))
             && only_moves(xf)
             && self.needs_definition(n, symbol, xf)
             && !self.symbol_paints_pattern(symbol)
@@ -1017,9 +1024,10 @@ impl Writer<'_> {
             // The art's type and its masks' objects are written with their art styles, those of no other art.
             (std::mem::replace(&mut self.styled, self.symbol_styled.get(name).cloned().unwrap_or_default()), self.mask_level.take()),
             // Nor is any of it a member of a group being written around the instance.
-            self.group_level.take(),
-            // The styles that hold its type's patterns place them in this art's space.
-            std::mem::take(&mut self.texts.links),
+            (self.group_level.take(), std::mem::take(&mut self.styled_around), self.gradients_flat, self.gradients_limited),
+            // The styles that hold its type's patterns place them in this art's space, and its type is at
+            // its own size on a large canvas too.
+            (std::mem::take(&mut self.texts.links), std::mem::replace(&mut self.texts.canvas_scale, 1.0)),
         );
         // The matrices of gradients, instances and type's patterns are written about the canvas point
         // of art space's origin, y up; `Bg` places a gradient on the art as it lies in the symbol's space.
@@ -1108,8 +1116,8 @@ impl Writer<'_> {
             (self.wrote_fixed, self.inner_scale),
             (self.wrote_gradient_art, self.wrote_freeform),
             (self.styled, self.mask_level),
-            self.group_level,
-            self.texts.links,
+            (self.group_level, self.styled_around, self.gradients_flat, self.gradients_limited),
+            (self.texts.links, self.texts.canvas_scale),
         ) = saved;
         self.doc = page_doc;
         (self.in_look, self.drawn, self.pattern_mask_art, self.copied) = placed_in;

@@ -120,7 +120,7 @@ pub(super) fn as_layers_draw(n: &Node) -> std::borrow::Cow<'_, Node> {
 }
 
 /// Is `n` a group or layer that draws its members as they are, with no effects of its own but raster
-/// effects painted around them, such as a drop shadow? One with a fill or stroke that paints, or with
+/// effects painted around them, such as a drop shadow? One with a fill or stroke that draws, or with
 /// a geometry, Pathfinder or 3D effect, draws the art that [`effects::evaluate_container`] makes of
 /// its members.
 fn paints_around_members(n: &Node) -> bool {
@@ -129,7 +129,7 @@ fn paints_around_members(n: &Node) -> bool {
         && !effects::has_pathfinder(n)
         && !effects::has_geometry(&n.appearance.effects)
         && !has_non_container_art_fx(n)
-        && !n.appearance.items.iter().any(effects::paints)
+        && !n.appearance.items.iter().any(effects::draws)
 }
 
 /// Does this node need the effects path (a path or compound path with visible effects)?
@@ -141,6 +141,32 @@ pub(crate) fn has_fx(n: &Node) -> bool {
         || n.appearance.items.iter().any(|i| match i {
             AppearanceItem::Fill(f) => visible(&f.effects),
             AppearanceItem::Stroke(s) => visible(&s.effects),
+        })
+}
+
+/// Does a node's own appearance draw effects that count against the frame's limit?
+pub(crate) fn has_drawn_fx(n: &Node) -> bool {
+    if !matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) {
+        return has_object_fx(n);
+    }
+    let reshapes = |e: &Effect| {
+        e.visible
+            && ((effects::is_geometry(&e.id) && effects::transform_translation(e).is_none_or(|(by, copies)| by != Vec2::ZERO || copies != 0))
+                || effects::is_adjustment(&e.id)
+                || effects::is_three_d(&e.id))
+    };
+    let draws = |fx: &[Effect]| {
+        fx.iter().any(reshapes)
+            || (fx.iter().any(|e| e.visible && effects::is_raster(&e.id))
+                && effects::raster_effects_of(fx, n.id.0).iter().any(|fx| effects::changes_pixels(fx) || effects::paints_with_mode(fx)))
+    };
+    draws(&n.appearance.effects)
+        || effects::has_crop_marks(n)
+        || effects::has_vector_bevel(n)
+        || effects::addons::halftone::has_halftone(n)
+        || effects::has_pathfinder(n)
+        || n.appearance.items.iter().any(|i| {
+            !i.effects().is_empty() && effects::draws(i) && (i.opacity() > 0.0 || effects::item_paints_without_input(i)) && draws(i.effects())
         })
 }
 
@@ -232,7 +258,7 @@ pub(super) fn is_container(n: &Node) -> bool {
 /// their evaluated outlines ([`effects::evaluate_container`]).
 pub(super) fn evaluates_live(n: &Node) -> bool {
     use vectorcraft_doc::live::{is_live, subtree_has_live};
-    let to_members = effects::has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(effects::paints);
+    let to_members = effects::has_geometry(&n.appearance.effects) || n.appearance.items.iter().any(effects::draws);
     is_live(n) || (is_container(n) && to_members && !effects::has_pathfinder(n) && subtree_has_live(n))
 }
 

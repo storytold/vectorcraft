@@ -11,6 +11,12 @@ pub(crate) struct MeshPickSnapshot {
     pub(crate) cleared: Option<MeshPointSelection>,
 }
 
+/// Error returned when a transformation would move an on-canvas object completely outside the drawing area.
+pub const OFF_DRAWING_AREA_ERR: &str = "Objects cannot be moved completely outside the drawing area";
+
+/// Error returned when an artboard edit would move an on-canvas artboard outside the drawing area.
+pub const ARTBOARD_OFF_DRAWING_AREA_ERR: &str = "Artboards cannot be moved outside the drawing area; the result would exceed the canvas";
+
 /// An in-progress drag: the snapshot the previews are applied to.
 #[derive(Clone, Debug)]
 pub struct Interaction {
@@ -48,10 +54,15 @@ pub struct Interaction {
     /// document's next revision. Previews and save dates keep this value.
     pub revision: u64,
     pub preview: Option<(String, Value)>,
+    /// The art drawn or changed by the current stroke preview.
+    pub(crate) preview_stroke_art: Option<NodeId>,
     /// Whether the stored matrix should report pixel alignment when reapplied.
     pub(crate) preview_warn_on_snap: bool,
     /// The preview is queued for release rather than already applied.
     pub(crate) preview_queued: bool,
+    /// The latest preview is one of the tool's drag, applied or queued. In an interaction the drag only joined, a
+    /// caller's preview can be the latest.
+    pub(crate) tool_preview: bool,
     /// Successful direct commands already applied, retained for replay on commit.
     /// A replacement preview discards them along with the document they changed.
     pub(crate) preview_commands: Vec<(String, Value)>,
@@ -162,6 +173,10 @@ pub struct Interaction {
     /// An edit of the Type tool's text moved its place into the document without the preview
     /// ([`crate::Session::text_place_to_baseline`]). Stores the art selection and the editing frame on show before the move.
     pub(crate) text_place_on_baseline: Option<(Selection, NodeId)>,
+    /// A preview rejected with an error (e.g. moving off the drawing area): committing the
+    /// interaction fails with the same error so the user is alerted, instead of silently dropping
+    /// the drag.
+    pub rejected: Option<String>,
 }
 
 /// A frame of type with an anchor and a caret: bytes in that frame's text, or byte positions in its story.
@@ -540,6 +555,9 @@ pub(crate) struct BatchStash {
     pub(crate) open: Vec<u64>,
     /// The documents of `open` that its steps closed or replaced (Revert).
     pub(crate) docs: Vec<crate::DocState>,
+    /// The documents of `open` that library items were opened in and that had no file of their own when it started
+    /// ([`crate::cmd::library::Libraries::opened`]).
+    pub(crate) item_docs: Vec<u64>,
     /// The journal as it was before the first `edit.undoGroup.end {cancel: true}` step that took entries out of it.
     /// `None` until then, so other batches copy nothing.
     pub(crate) journal: Option<crate::Journal>,

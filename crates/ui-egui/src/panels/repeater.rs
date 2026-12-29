@@ -5,7 +5,7 @@
 //! Content, Angle, Fixed Tile Count, Vertical First, Resize Changes Copy Count (a Repeater without this
 //! option shows the `repeaterResizeChangesCount` preference), the four buttons that flip every other row or
 //! column, Copy Rotation (every layout) and Clipped Content. The footer runs Make
-//! (`object.repeater.make`, on the selected shapes and a path for them to fill), Release (`object.repeat.release`), Options…
+//! (`object.repeater.make`, on the selected shapes and a path, text object or image for them to fill), Release (`object.repeat.release`), Options…
 //! (the Repeater Style dialog), Expand (`object.repeat.expand`) and Convert to Symbol Set
 //! (`object.repeater.toSymbolSet`): icon buttons that stay on the panel whether or not a Repeater
 //! is selected. All but Make act on the Repeater the panel shows. Make is dimmed when Make Repeater
@@ -21,15 +21,16 @@
 //! it on. The panel menu saves the Repeater's geometry as a
 //! style in the document or as a preset (`object.repeater.geometry.save`), applies a saved one
 //! (`object.repeater.geometry.apply`), and copies and pastes it (`object.repeater.geometry.copy`
-//! and `object.repeater.geometry.paste`). Its last row is Convert to Symbol Set.
+//! and `object.repeater.geometry.paste`). Below Convert to Symbol Set, Create Mode chooses what Make
+//! fills (the `repeaterCreateMode` preference): the largest object, the one selected first or none.
 
 use craft::behavior::IconId;
 use craft::keymap::CommandRef;
 use craft::ui::buttons::{Button, IconButton, ToggleButton};
 use craft::ui::choice::Checkbox;
-use craft::ui::contract::{Bind, Bracket, Entry, Props, Show as _, ShowContainer as _, TooltipSpec};
+use craft::ui::contract::{Bind, Bracket, Entry, Props as _, Show as _, ShowContainer as _, TooltipSpec};
 use craft::ui::display::{Divider, Shade, Text};
-use craft::ui::form::{Field, FieldGroup};
+use craft::ui::form::FieldGroup;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::menu::PanelRow;
 use craft::ui::pickers::Select;
@@ -39,29 +40,17 @@ use craft::ui::text::{NumberField, link_toggle};
 use egui::Ui;
 use serde_json::{Value, json};
 use vectorcraft_doc::repeater::{MIN_FIXED_SEGMENT_GAP, applied_turn};
+#[cfg(test)]
+pub(crate) use vectorcraft_ui_dialogs::panels::repeater::SHOWN_FLIP_ICONS;
+pub(crate) use vectorcraft_ui_dialogs::panels::repeater::{FLIPS, RESIZE_COUNT, dimmed_for, hex_grids, layout_option};
+use vectorcraft_ui_dialogs::panels::repeater::{row, row_unless};
 
-use super::attributes::side_name;
 use super::selection_len;
 use super::transform::{nearer_quarter_turn, turned_flip_icons};
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
 
 pub const ID: &str = "repeater";
-
-/// The Grid layout's flips: (options key, label, whether it flips alternate grid rows rather than
-/// columns, whether the flip is horizontal rather than vertical along the grid's axes). Each button's
-/// icon and description follow the grid's Angle ([`flip_look`]).
-pub(crate) const FLIPS: [(&str, &str, bool, bool); 4] = [
-    ("flipRowsHorizontal", "Flip Alternate Rows Horizontally", true, true),
-    ("flipRowsVertical", "Flip Alternate Rows Vertically", true, false),
-    ("flipColumnsHorizontal", "Flip Alternate Columns Horizontally", false, true),
-    ("flipColumnsVertical", "Flip Alternate Columns Vertically", false, false),
-];
-
-/// The Hex Grid choices: (`hexGrid` value, name).
-pub(crate) fn hex_grids() -> [(&'static str, &'static str); 4] {
-    [("none", tl!("None")), ("auto", tl!("Automatic")), ("hexByRow", tl!("Hex by Row")), ("hexByColumn", tl!("Hex by Column"))]
-}
 
 /// The icon of a flip that mirrors every other grid row or column running across the page, left to right.
 const FLIP_ROWS_LEFT_RIGHT_ICON: &str = "dc-flip-rows-left-right";
@@ -85,9 +74,6 @@ const FLIP_TONE_NOTE: &str = tl_later!("Rotate by Tone then turns each copy by a
 /// The sentence that a flip button's description adds while Distorted is on.
 const FLIP_DISTORTED_NOTE: &str =
     tl_later!("Distorted then applies any visible object-level geometry effects of the boundary to the copies as a group.");
-
-/// The Grid option that makes a resize change the number of copies.
-pub(crate) const RESIZE_COUNT: &str = tl_later!("Resize Changes Copy Count");
 
 /// What [`RESIZE_COUNT`] does.
 const RESIZE_COUNT_NOTE: &str = tl_later!(
@@ -147,12 +133,6 @@ fn flip_look(rows: bool, horizontal: bool, angle: f64, staggered: bool) -> (&'st
 #[cfg(test)]
 thread_local! { static SELECTED_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
 
-#[cfg(test)]
-thread_local! {
-    /// The (options key, icon) of each flip button the panel showed.
-    static SHOWN_FLIP_ICONS: std::cell::RefCell<Vec<(&'static str, &'static str)>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
 /// The key [`selected`] keeps its result for: document uid, revision, full selection and the preference
 /// `repeaterResizeChangesCount`, which a Repeater without a Resize Changes Copy Count option of its own shows.
 pub(crate) type InfoKey = (u64, u64, vectorcraft_doc::Selection, bool);
@@ -188,26 +168,6 @@ pub(crate) fn any_selected(app: &mut VectorcraftApp) -> bool {
 fn command(app: &mut VectorcraftApp, id: &str, params: Value) {
     if let Err(e) = app.run(id, params) {
         app.status(e);
-    }
-}
-
-/// A labeled row: `label` (a catalog string with its colon) names the row and its control.
-fn row(ui: &mut Ui, label: &str, body: impl FnMut(&mut Ui, &str)) {
-    row_unless(ui, label, None, body);
-}
-
-/// A [`row`] whose label is dimmed while `off` gives a reason. The body dims its control with [`dimmed_for`].
-fn row_unless(ui: &mut Ui, label: &str, off: Option<&'static str>, mut body: impl FnMut(&mut Ui, &str)) {
-    let name = side_name(label);
-    Field::new(name.clone()).enabled(off.is_none()).show(ui, |ui, _| body(ui, &name));
-}
-
-/// `control`, named `name`, as it is with no reason in `off`. With one, the control is dimmed and takes no edits, and
-/// its tooltip and accessible description give the reason.
-pub(crate) fn dimmed_for<P: Props>(control: P, name: &str, off: Option<&'static str>) -> P {
-    match off {
-        Some(reason) => control.enabled(false).description(reason).tooltip(TooltipSpec::new(name.to_owned()).disabled_text(reason)),
-        None => control,
     }
 }
 
@@ -555,54 +515,6 @@ fn show_recursion_options(ui: &mut Ui, info: &Value, lengths: LengthUnits, edits
     edits.extend(out.events.committed().map(|on| json!({ "recursionOptions": { "sampleColors": on } })));
 }
 
-pub(crate) fn layout_option(ui: &mut Ui, layout: &str, path: &Value, has_template: bool, template: Option<u64>) -> Option<Value> {
-    let layouts = [
-        ("grid", tl!("Grid")),
-        ("alongPath", tl!("Along Path")),
-        ("offsetPath", tl!("Offset Path")),
-        ("zigZag", tl!("ZigZag")),
-        ("waves", tl!("Waves")),
-        ("concentric", tl!("Concentric")),
-        ("spiral", tl!("Spiral")),
-        ("offsetSpiral", tl!("Offset Spiral")),
-        ("polygonalSpiral", tl!("Polygonal Spiral")),
-        ("swirlingLines", tl!("Swirling Lines")),
-        ("sunflower", tl!("Sunflower")),
-        ("random", tl!("Random")),
-        ("dispersed", tl!("Dispersed")),
-        ("halton", tl!("Halton")),
-        ("hammersley", tl!("Hammersley")),
-        ("scattered", tl!("Scattered")),
-        ("shapes", tl!("Shapes")),
-        ("template", tl!("Template")),
-        ("recursion", tl!("Recursion Tiles")),
-    ]
-    .map(|(id, name)| Entry::new(id.to_owned(), name));
-    let mut choice = None;
-    row(ui, tl!("Geometry:"), |ui, name| {
-        let pick = Select::new(name.to_owned(), Bind::given(layout.to_owned()), &layouts).show(ui);
-        if let Some(next) = pick.events.committed() {
-            // ZigZag and Waves with automatic segments read the path gap as the fixed segment
-            // gap, so switching to them raises a gap below the minimum in the same edit.
-            let automatic = path["fixedSegments"].as_u64().unwrap_or(0) == 0;
-            let low = automatic && path["fixedSegmentGap"] == true && path["gap"].as_f64().is_none_or(|gap| gap < MIN_FIXED_SEGMENT_GAP);
-            choice = Some(
-                if next == "template"
-                    && !has_template
-                    && let Some(id) = template
-                {
-                    json!({ "geometry": next, "templateId": id })
-                } else if low && matches!(next.as_str(), "zigZag" | "waves") {
-                    json!({ "geometry": next, "pathOptions": { "gap": MIN_FIXED_SEGMENT_GAP } })
-                } else {
-                    json!({ "geometry": next })
-                },
-            );
-        }
-    });
-    choice
-}
-
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some(r) = selected(app) else {
         idle(app, ui);
@@ -787,7 +699,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// [`RESIZE_COUNT`] option and the footer's icon buttons.
 fn idle(app: &mut VectorcraftApp, ui: &mut Ui) {
     Text::new(tl!(
-        "Select the shapes to repeat and a path for them to fill, then click Make. Or select the shapes, choose the Repeater tool and click the path."
+        "Select the shapes to repeat and a path, text object or image for them to fill, then click Make. Or select the shapes, choose the Repeater tool and click what to fill."
     ))
     .shade(Shade::Muted)
     .show(ui);
@@ -924,10 +836,25 @@ fn run_action(app: &mut VectorcraftApp, id: &str, shown: Option<&Value>) {
     }
 }
 
-/// The panel menu's rows that no catalog command names, run by [`run`]: Save Geometry Style… and
+/// Two of the panel menu's rows that no catalog command names, run by [`run`]: Save Geometry Style… and
 /// Save Geometry Preset….
 const SAVE_STYLE: &str = "ui.repeater.saveGeometryStyle";
 const SAVE_PRESET: &str = "ui.repeater.saveGeometryPreset";
+/// The rows of the panel menu's Create Mode submenu, run by [`run`] with the mode as the param `mode`.
+const CREATE_MODE: &str = "ui.repeater.createMode";
+/// The preference that holds the Create Mode.
+const CREATE_MODE_KEY: &str = "repeaterCreateMode";
+/// Each value of [`CREATE_MODE_KEY`] with the label of its row.
+const CREATE_MODES: [(&str, &str); 3] = [
+    ("largest", tl_later!("Create in Largest Object")),
+    ("first", tl_later!("Create in First Selected")),
+    ("all", tl_later!("Create from All Selected")),
+];
+
+/// The command of the Create Mode row that chooses `mode`.
+fn create_mode_ref(mode: &str) -> CommandRef {
+    CommandRef::with_params(CREATE_MODE, json!({ "mode": mode }))
+}
 
 /// The id of the Repeater the panel shows: the first one selected, in the order
 /// `object.repeater.info` lists them. The fields, the footer and the panel menu act on it.
@@ -958,6 +885,8 @@ enum MenuLine {
     /// A submenu, by its label, of the geometry saved in a scope (`style` or `preset`, as
     /// [`saved_names`] reads them) that its rows apply, dimmed while it has no rows.
     Saved(&'static str, &'static str),
+    /// The Create Mode submenu, with a checked row for the mode in the preferences.
+    CreateMode,
 }
 
 /// The panel menu in its order, each command row with its state: one list for [`menu_rows`] and
@@ -980,6 +909,8 @@ fn menu_lines(app: &VectorcraftApp, shown: Option<u64>) -> Vec<MenuLine> {
         row("object.repeater.geometry.paste", target, on && app.session.has_repeater_geometry(), tl!("Paste Geometry")),
         MenuLine::Separator,
         row(TO_SYMBOL_SET, json!({ "ids": shown.map(|id| [id]) }), on, tl!("Convert to Symbol Set")),
+        MenuLine::Separator,
+        MenuLine::CreateMode,
     ]
 }
 
@@ -992,6 +923,10 @@ pub(crate) fn menu_rows(app: &VectorcraftApp) -> Vec<PanelRow> {
         .map(|line| match line {
             MenuLine::Command(command, _) => PanelRow::Command(command),
             MenuLine::Separator => PanelRow::Separator,
+            MenuLine::CreateMode => {
+                let rows = CREATE_MODES.iter().map(|(mode, _)| PanelRow::Command(create_mode_ref(mode))).collect();
+                PanelRow::Submenu(tl!("Create Mode").into(), rows)
+            }
             MenuLine::Saved(label, scope) => {
                 let Some(id) = shown else { return PanelRow::SubmenuEnabled(label.into(), false, vec![]) };
                 let rows: Vec<_> = saved_names(app, scope)
@@ -1014,14 +949,22 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
             states.set(command, state);
         }
     }
+    let chosen = vectorcraft_engine::cmd::repeater_create_mode(&app.session.prefs);
+    for (mode, label) in CREATE_MODES {
+        states.set(create_mode_ref(mode), CommandState::new().title(tl!(label)).checked(chosen == mode));
+    }
 }
 
 /// Opens a name dialog to save the geometry of the Repeater named by `params.id` in the active
 /// document. Null parameters or an object with a missing or null ID use the shown Repeater.
 /// Other parameter types and invalid targets return an error before opening a dialog.
 /// OK saves only while the original document is active (`__doc`).
-/// `None` for commands other than Save Geometry Style… and Save Geometry Preset….
+/// A Create Mode row sets the preference, and gives an error for a mode that is not in the submenu.
+/// `None` for other commands.
 pub(crate) fn run(app: &mut VectorcraftApp, id: &str, params: &Value) -> Option<Result<Value, String>> {
+    if id == CREATE_MODE {
+        return Some(crate::prefs_dialog::moved::set(app, CREATE_MODE_KEY, params["mode"].clone()));
+    }
     let (scope, heading, base) = match id {
         SAVE_STYLE => ("style", "Save Geometry Style", "Geometry Style"),
         SAVE_PRESET => ("preset", "Save Geometry Preset", "Geometry Preset"),
@@ -1336,6 +1279,34 @@ mod tests {
         let rows = menu_rows(&app);
         assert!(matches!(&rows[2], PanelRow::SubmenuEnabled(_, false, styles) if styles.is_empty()), "Apply Geometry Style is dimmed");
         assert!(app.run(SAVE_STYLE, Value::Null).is_err(), "Save Geometry Style… needs a Repeater");
+    }
+
+    /// The Create Mode rows of the panel menu set what Make fills: one row is checked, the preferences file is written,
+    /// and Make's button follows the mode at once.
+    #[test]
+    fn the_create_mode_rows_set_what_make_fills() {
+        let panel = panel();
+        let mut app = panel.app();
+        app.run("shape.rectangle", json!({"x": 20, "y": 20, "width": 10, "height": 10})).unwrap();
+        let checked = |app: &VectorcraftApp| {
+            let mut states = CommandStates::new();
+            menu_states(app, &mut states);
+            CREATE_MODES.map(|(mode, _)| states.get(&create_mode_ref(mode)).unwrap().is_checked().unwrap())
+        };
+        assert_eq!(checked(&app), [true, false, false]);
+        assert!(make_eligible(&mut app).unwrap().is_err(), "one object has nothing to fill");
+        app.prefs_changed = false;
+        run_row(&mut app, "Create from All Selected");
+        assert_eq!(checked(&app), [false, false, true]);
+        assert!(app.prefs_changed);
+        assert_eq!(make_eligible(&mut app), Some(&Ok(())), "one object repeats without a boundary");
+        run_row(&mut app, "Create in First Selected");
+        assert_eq!(checked(&app), [false, true, false]);
+        assert!(app.run(CREATE_MODE, json!({"mode": "none"})).is_err());
+        assert_eq!(checked(&app), [false, true, false], "an unknown mode changes nothing");
+        // A mode that a saved preference names and this build does not know.
+        app.session.prefs.repeater_create_mode = "smallest".into();
+        assert_eq!(checked(&app), [true, false, false], "Make fills the largest object");
     }
 
     /// A save dialog's OK saves nothing once another document is the active one, though that document has a

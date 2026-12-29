@@ -101,6 +101,9 @@ impl Entry {
 pub(super) struct Palette {
     pub swatches: Vec<Entry>,
     pub groups: Vec<(String, Vec<Entry>)>,
+    /// The spot swatches that have an RGB color beside their CMYK one ([`Named::rgb`]): each one's name,
+    /// CMYK color and RGB color.
+    pub sources: Vec<(String, Color, Color)>,
 }
 
 impl Palette {
@@ -108,10 +111,10 @@ impl Palette {
         self.swatches.is_empty() && self.groups.iter().all(|(_, s)| s.is_empty())
     }
 
-    /// The names and colors of the global colors among the swatches, in order.
-    pub fn colors(&self) -> impl Iterator<Item = (String, Color)> {
+    /// The names, colors and spot flags of the global swatches, in order.
+    pub fn colors(&self) -> impl Iterator<Item = (String, Color, bool)> {
         self.swatches.iter().chain(self.groups.iter().flat_map(|(_, s)| s)).filter_map(|e| match &e.cell {
-            Cell::Color { color, global: true, .. } => Some((e.name.clone(), *color)),
+            Cell::Color { color, global: true, spot } => Some((e.name.clone(), *color, *spot)),
             _ => None,
         })
     }
@@ -138,6 +141,8 @@ pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
     // The paint of the swatch being read, with the name it gets when `Pc` gives none, and whether that
     // is a color's name that was shortened.
     let (mut cell, mut cell_short) = (None::<Entry>, false);
+    // The CMYK and RGB colors of the last color, if it is a spot ink with both.
+    let mut cell_source = None;
     // How many swatches have been read.
     let mut count = 0usize;
     // Inside a gradient's `Bb` … `BB`.
@@ -207,8 +212,12 @@ pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
             "Xs" | "Xz" | "XS" | "XZ" => cell = None,
             "g" | "k" | "x" | "Xa" | "Xx" | "Xk" => {
                 names.take_shortened();
+                cell_source = None;
                 cell = paint::color_op_in(w, &vals, names).and_then(|(p, named)| match named {
-                    Some(Named { name, color, spot, .. }) => Some(Entry::color(name, color, true, spot)),
+                    Some(Named { name, color, rgb, spot, .. }) => {
+                        cell_source = rgb.filter(|_| spot).map(|ink| (color, ink));
+                        Some(Entry::color(name, color, true, spot))
+                    }
                     None => p.color().map(|color| Entry::color(color_name(color), color, false, false)),
                 });
                 cell_short = !names.take_shortened().is_empty();
@@ -239,6 +248,9 @@ pub(super) fn palette(data: &[u8], names: &mut Names) -> Palette {
                         kept_short.push(e.read_as.as_ref().unwrap_or(&e.name).clone());
                     }
                     count += 1;
+                    if let Some((shown, ink)) = cell_source.filter(|_| color) {
+                        out.sources.push((e.name.clone(), shown, ink));
+                    }
                     match out.groups.last_mut() {
                         Some((_, g)) => g.push(e),
                         None => out.swatches.push(e),

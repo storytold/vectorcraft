@@ -91,6 +91,12 @@ fn registration_tints(points: &[vectorcraft_doc::live::MeshPoint]) -> Option<Vec
 /// tests, and viewers limit the nesting depth. Longer curves use an image ([`Exporter::area_paint`]).
 pub(super) const MAX_SWEEP_STOPS: usize = 97;
 
+/// The alpha from which a cell of a contour gradient's image is painted in a PDF 1.3 file, which
+/// holds no soft mask.
+const PDF13_COVERAGE: u8 = 128;
+/// Most path elements of the clip around those cells.
+const PDF13_CLIP_ELEMENTS: usize = 65_000;
+
 /// A gradient's stops in the inks it prints: the offset, the ink's or inks' tints as a `C`, and
 /// the opacity.
 type InkStops<C> = Vec<(f32, C, f32)>;
@@ -510,7 +516,8 @@ impl Exporter<'_> {
     /// The Separation color space of spot swatch `name`. Its alternate is the RGB color of an ink
     /// with an RGB alternate ([`ColorOut::rgb_alternate`](crate::output::ColorOut::rgb_alternate)),
     /// else its CMYK equivalent (a Lab spot color also gets a Lab one, [`crate::lab_spot`], unless
-    /// the Spot Colors options use CMYK values); `None` when `name` isn't a spot color.
+    /// the Spot Colors options use CMYK values or it is named as a process plate); `None` when
+    /// `name` isn't a spot color.
     fn separation(&mut self, name: &str) -> Option<SeparationSpace> {
         let (ink, full) = self.spot_ink(name)?;
         self.note_long_ink(name);
@@ -539,13 +546,15 @@ impl Exporter<'_> {
 
     /// Records the alternate color for a spot ink named `ink` where the PDF uses Lab or RGB.
     fn record_spot_alternate(&mut self, ink: &str, color: Color) {
-        if let Color::Lab { l, a, b } = color
+        // An ink named as a process plate prints on it, and process art uses that name too: its
+        // spaces keep their CMYK alternate.
+        let process = vectorcraft_color::cms::PROCESS_PLATES.contains(&ink);
+        if !process
+            && let Color::Lab { l, a, b } = color
             && !self.lab_spots.iter().any(|(n, _)| n.as_str() == ink)
         {
             self.lab_spots.push((ink.to_owned(), vectorcraft_color::cms::Lab::new(l, a, b)));
         }
-        // An ink named as a process plate prints on it, and process art uses that name too.
-        let process = vectorcraft_color::cms::PROCESS_PLATES.contains(&ink);
         if !process
             && !self.rgb_spots.iter().any(|(n, _)| n.as_str() == ink)
             && let Some(alternate) = self.out.rgb_alternate(&color, self.intent, self.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk)
@@ -1270,7 +1279,7 @@ impl Exporter<'_> {
     pub(super) fn sweep_unwritable(&self, g: &vectorcraft_color::Gradient) -> bool {
         !self.calculators
             || self.overfills_sweep(g)
-            || (g.links_two_inks()
+            || (g.mixes_inks()
                 && !self.keeps_spot_stops(g)
                 && self.shown_gradient(g).is_some_and(|shown| shown.expanded().nth(MAX_SWEEP_STOPS).is_some()))
     }
@@ -1289,14 +1298,7 @@ impl Exporter<'_> {
     /// takes an opacity mask from the colors on screen, so the art of a mask in a CMYK document mixes
     /// two inks as an RGB document does.
     fn shown_gradient(&self, g: &vectorcraft_color::Gradient) -> Option<vectorcraft_color::Gradient> {
-        use vectorcraft_doc::inks::{SpotInks, shown_gradient, spot_color};
-        if self.image_left_out.is_none() {
-            return shown_gradient(self.doc, g);
-        }
-        if !g.links_two_inks() {
-            return None;
-        }
-        SpotInks::among(g, false, |name| spot_color(self.doc, name))?.mixed(g)
+        vectorcraft_doc::inks::shown_gradient_in(self.doc, g, self.image_left_out.is_some())
     }
 
     /// Gradient paint `g` with its gradient as [`Self::shown_gradient`] gives it.
@@ -1323,7 +1325,7 @@ impl Exporter<'_> {
         page: Rect,
     ) -> Option<vectorcraft_color::gradient::Padded> {
         let (own, _) = g.runs_on_page(geom, area, page, self.repeats_in_inks(g))?;
-        if g.links_two_inks()
+        if g.mixes_inks()
             && self.spot_stops(&own.gradient).is_none()
             && let Some(mut shown) = self.shown_gradient(g).and_then(|mixed| g.runs_as(&mixed, geom, area, page, self.repeats_in_inks(&mixed)))
         {
@@ -1440,6 +1442,7 @@ impl Exporter<'_> {
             Paint::None => None,
             Paint::Solid { color: c, swatch, tint } => Some(self.solid(c, swatch.as_deref(), *tint).into()),
             Paint::Gradient(g) => {
+                s.count_resources(1);
                 let geom = g.resolve(bounds);
                 // A linear or radial gradient that repeats or reflects, where it isn't an area
                 // paint ([`Self::padded`]): its stops repeated over `bounds`, padding past them.
@@ -1656,12 +1659,14 @@ impl Exporter<'_> {
         if !writes_tiling(def, at) {
             return None;
         }
+        s.count_resources(1);
         let (pw, ph) = def.period();
         let cell = Rect::new(0.0, 0.0, pw, ph);
         let space = ctm(s);
         let transform = self.near_tiling(space, at, (pw, ph));
+        let split = s.splits_resources();
         let mut sb = s.stream_builder();
-        let mut cs = Surface::stream(sb.surface());
+        let mut cs = Surface::separate_stream(sb.surface(), split);
         match overprint {
             CellOverprint::Inherit => {}
             CellOverprint::KnockOut => crate::forms::mark_cell(&mut cs, false),
@@ -2011,8 +2016,41 @@ impl Exporter<'_> {
         }
     }
 
-    /// Draw a contour in its path's space, as a page image or a coarser whole image. If both fail, use
-    /// the first stop. In an opacity mask, a failed image makes the mask art incomplete.
+    /// The image of the contour gradient `shown` along `path` at `scale` pixels per point: of what `page`
+    /// shows when it is large, or whole without a `page`. A PDF 1.3 file clips the image to its covered
+    /// cells. With `coarser`, an image of many parts gets coarser cells until that outline fits, as long
+    /// as they show each part and no translucent stop that the finest image missed.
+    fn contour_raster(
+        &self,
+        shown: &vectorcraft_color::GradientPaint,
+        path: &craft_geom::BezPath,
+        even_odd: bool,
+        scale: f64,
+        fill: bool,
+        (page, coarser): (Option<Rect>, bool),
+    ) -> Result<Option<ContourRaster>, vectorcraft_effects::contour::ContourRasterError> {
+        let sampled = |max_side| ContourRaster::within_on_page(shown, path, even_odd, scale, fill, (max_side, page), &Color::to_rgb);
+        let fits = |image: &ContourRaster| image.has_stop_transparency || image.coverage_path(PDF13_COVERAGE, PDF13_CLIP_ELEMENTS).is_some();
+        let Some(finest) = sampled(ContourRaster::MAX_SIDE)? else { return Ok(None) };
+        if self.pdf13 && coarser && !fits(&finest) {
+            let mut side = finest.coarser_side();
+            while let Some(max_side) = side
+                && let Ok(Some(image)) = sampled(max_side)
+                && !image.has_stop_transparency
+                && image.keeps_parts_of(&finest, PDF13_COVERAGE)
+            {
+                if fits(&image) {
+                    return Ok(Some(image));
+                }
+                side = image.coarser_side();
+            }
+        }
+        Ok(Some(finest))
+    }
+
+    /// Draw a contour in its path's space, as a page image, a coarser whole image or, in a PDF 1.3 file, a
+    /// coarser page image. If all fail, use the first stop. In an opacity mask, a failed image makes the
+    /// mask art incomplete.
     #[inline(never)]
     #[allow(clippy::too_many_arguments)]
     pub(super) fn contour_image(
@@ -2040,8 +2078,7 @@ impl Exporter<'_> {
         let even_odd = rule == krilla::paint::FillRule::EvenOdd;
         let mut rasters = Vec::new();
         for scale in (here < on_page).then_some(on_page).into_iter().chain([here]) {
-            let raster = ContourRaster::on_page(&shown, geometry, even_odd, scale, fill, page, &Color::to_rgb);
-            let Ok(raster) = raster else { continue };
+            let Ok(raster) = self.contour_raster(&shown, geometry, even_odd, scale, fill, (Some(page), false)) else { continue };
             let Some(raster) = raster else { return };
             rasters.push((scale, raster));
         }
@@ -2054,18 +2091,28 @@ impl Exporter<'_> {
         });
         let mut failed = Vec::new();
         for (scale, raster) in rasters {
-            failed.push((scale, raster.bounds));
+            failed.push((scale, raster.bounds, (raster.width, raster.height)));
             if self.write_contour_image(s, paint, g, style, raster, page).is_some() {
                 return;
             }
         }
         // The whole contour, coarser, where an image of the part that shows can't be written.
         let whole_bounds = shown.contour().map(|contour| contour.bounds(geometry.bounding_box()));
-        for (scale, bounds) in failed {
-            if whole_bounds.is_some_and(|whole| whole != bounds)
-                && let Ok(Some(whole)) = ContourRaster::new(&shown, geometry, even_odd, scale, fill, &Color::to_rgb)
-                && whole.bounds != bounds
+        for (scale, bounds, _) in &failed {
+            if whole_bounds.is_some_and(|whole| whole != *bounds)
+                && let Ok(Some(whole)) = self.contour_raster(&shown, geometry, even_odd, *scale, fill, (None, true))
+                && whole.bounds != *bounds
                 && self.write_contour_image(s, paint, g, style, whole, page).is_some()
+            {
+                return;
+            }
+        }
+        // Coarser images of the part that shows, whose covered cells a PDF 1.3 clip has room for.
+        let clipped = if self.pdf13 { failed } else { vec![] };
+        for (scale, _, size) in clipped {
+            if let Ok(Some(image)) = self.contour_raster(&shown, geometry, even_odd, scale, fill, (Some(page), true))
+                && (image.width, image.height) != size
+                && self.write_contour_image(s, paint, g, style, image, page).is_some()
             {
                 return;
             }
@@ -2144,7 +2191,7 @@ impl Exporter<'_> {
             return None;
         }
         let clip = if self.pdf13 {
-            let mask = raster.coverage_path(128, 65_000)?;
+            let mask = raster.coverage_path(PDF13_COVERAGE, PDF13_CLIP_ELEMENTS)?;
             let clip = super::exporter::to_path(s, &mask)?;
             for pixel in raster.rgba.as_chunks_mut::<4>().0 {
                 pixel[3] = 255;
@@ -2160,6 +2207,9 @@ impl Exporter<'_> {
             self.warn("contour gradients have hard raster edges in PDF 1.3");
         }
         self.warn("contour gradients are exported as raster images");
+        if raster.is_reduced {
+            self.warn(ContourRaster::REDUCED_WARNING);
+        }
         self.warn_spot_image(g);
         self.draw_contour(s, paint, style, page, |ex, s| {
             ex.warn_gradient_knocks_out();
@@ -2281,7 +2331,7 @@ impl Exporter<'_> {
             let mut points = ramp.freeform_on(bounds).into_owned();
             // The canvas draws a pattern's tiles as an image, which can be larger or smaller than they
             // are on the page, and draws an opacity mask's art in screen colors.
-            let scale = on_page.determinant().abs().sqrt() * self.drawn_share;
+            let scale = (self.drawn_space * on_page).determinant().abs().sqrt();
             let cells = points.page_grid(bounds, scale, cmyk_doc && self.image_left_out.is_none());
             for p in &mut points.points {
                 p.color = self.ink_color(&p.color);

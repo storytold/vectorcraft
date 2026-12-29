@@ -167,12 +167,12 @@ pub(super) fn contour_bar(app: &mut VectorcraftApp, ui: &mut Ui, space: &CanvasS
             result = app.run("addon.contour.set", json!({"offset": s.offset, "corners": id}));
         }
         if let Err(e) = result {
-            app.ui.status = e;
+            app.status(e);
         }
     }
     if let Some((cmd, params)) = run
         && let Err(e) = app.run(cmd, params)
     {
-        app.ui.status = e;
+        app.status(e);
     }
 }

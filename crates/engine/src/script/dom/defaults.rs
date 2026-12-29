@@ -14,6 +14,10 @@
 //!   `defaultStroked` set to true with no default fill or stroke gives black.
 //! - An RGB color is stored in the color mode of the document in front, as `paint.setFill` stores
 //!   it.
+//! - The `Spot`, `Gradient` or `Pattern` of a `SpotColor`, `GradientColor` or `PatternColor` must be
+//!   one of the document in front, whichever open document the member is set on; another document's
+//!   throws. Reading a default names the resource of the document in front, with a null `gradient`
+//!   or `pattern`, or no `spot`, when it does not have it.
 //! - `defaultStrokeWidth` is 0 to 1000 points, a dash or gap 0 to 1,000,000 points (at most 64 of
 //!   them, not all 0), and `defaultStrokeDashOffset` -1,000,000 to 1,000,000 points, which needs a
 //!   dash pattern unless it is 0.
@@ -26,8 +30,9 @@ use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, LineCap, LineJoin};
 use vectorcraft_js::{Data, HostError, MemberInfo};
 
+use super::links::Linked;
 use super::paths::{CAPS, JOINS, MAX_STROKE_WIDTH, dash_lengths};
-use super::{Answer, Described, Host, Link, arg, boolean, colors, command, get, named, num, number, property, this_doc, typed};
+use super::{Answer, Described, Doc, Host, Link, arg, boolean, colors, command, get, named, num, number, property, this_doc, typed};
 
 /// New art's appearance, after the check that the document `this` names is still open.
 fn new_art(h: &Host, a: &[Data]) -> std::result::Result<Appearance, HostError> {
@@ -47,20 +52,32 @@ fn top_paint(ap: &Appearance, fill: bool) -> Paint {
     if fill { ap.fill_paint() } else { ap.stroke_paint() }
 }
 
+/// The document in front, whose swatches and patterns `appearance.setNewArt` paints with, after the
+/// check that the document `this` names is still open.
+fn front(h: &Host, a: &[Data]) -> std::result::Result<Doc, HostError> {
+    let this = this_doc(h, a)?;
+    let s = h.session.borrow();
+    Ok(s.active_index().and_then(|index| s.documents().get(index).map(|d| Doc { index, uid: d.uid })).unwrap_or(this))
+}
+
 fn default_color(h: &Host, a: &[Data], fill: bool) -> Answer {
-    Ok(colors::of_paint(&top_paint(&new_art(h, a)?, fill)))
+    super::resources::paint_color(h, front(h, a)?, &top_paint(&new_art(h, a)?, fill))
 }
 
 fn set_default_color(h: &Host, a: &[Data], fill: bool) -> Answer {
-    let what = if fill { "defaultFillColor" } else { "defaultStrokeColor" };
-    let color = colors::assigned(arg(a, 1), what)?;
+    let (key, what) = if fill { ("fill", "defaultFillColor") } else { ("stroke", "defaultStrokeColor") };
     let now = top_paint(&new_art(h, a)?, fill);
+    let doc = front(h, a)?;
+    if let Some(linked) = Linked::assigned(h, doc, arg(a, 1))? {
+        let paint = linked.params(h, doc, &now, craft_geom::Affine::IDENTITY)?;
+        return set(h, paint.is_none(), json!({ key: paint }));
+    }
+    let color = colors::assigned(arg(a, 1), what)?;
     let same = colors::unchanged(arg(a, 1), color, &now, |c| crate::cmd::newart::stored_color(&h.session.borrow(), c));
     let paint = match color {
         Some(c) => json!({"color": colors::param(&c)}),
         None => json!({"none": true}),
     };
-    let key = if fill { "fill" } else { "stroke" };
     set(h, same, json!({ key: paint }))
 }
 

@@ -294,9 +294,11 @@ with the {effect} effect.
 
 Method:
 1. open_file the image: it becomes a document of the image's size at the resolution it declares
-   (1 px = 1 pt at 72 ppi or when it declares none), with nothing selected.
-   Then run_command select.all to select the image, or pass the image's `id` (inspect_document
-   lists it) to imageTrace.make.
+   (1 px = 1 pt at 72 ppi or when it declares none), with nothing selected, and answers the
+   image's object id as `imageId` when the file is read (an open document that is only brought
+   to the front has no `imageId`; inspect_document lists its `id`).
+   Run select.all, or pass `imageId` (or the `id` from inspect_document) directly as `id`, before
+   imageTrace.make.
 2. imageTrace.make with the preset name. The Default preset traces in black and white; a color
    preset such as 6 Colors or 16 Colors, or `params` with mode color, keeps the image's colors.
    Adjust `params`: mode blackAndWhite, grayscale,
@@ -674,6 +676,7 @@ mod tests {
         let at = |s: &str| text.find(s).unwrap_or(usize::MAX);
         assert!(at("select.all") < at("imageTrace.make") && at("imageTrace.make") < at("imageTrace.expand"), "{text}");
         assert!(text.contains("black and white"), "{text}");
+        assert!(text.contains("inspect_document"), "{text}");
         assert!(!text.contains("screenshots show it") && text.contains("traceViews: true"), "{text}");
         assert!(!text.contains("own pixel size") && text.contains("resolution it declares"), "{text}");
         // No step of its own paints the trace with set_paint.

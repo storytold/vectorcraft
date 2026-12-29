@@ -686,6 +686,50 @@ pub(crate) fn transform_node_in_frame(n: &mut Node, stored: Affine, canvas: Affi
     super::pixelgrid::keep_pixel_aligned_drawn(n, sc, frame)
 }
 
+/// Returns the subset of `ids` whose nodes currently do not fall completely outside `doc.drawing_area()`.
+pub(crate) fn on_drawing_area(doc: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    if doc.canvas.is_infinite() || ids.is_empty() {
+        return Vec::new();
+    }
+    let da = doc.drawing_area();
+    let symbols = (!doc.symbols.is_empty()).then(|| doc.symbol_boxes());
+    if ids.len() == 1 {
+        let id = ids[0];
+        return doc.node(id).is_some_and(|n| !Document::node_falls_off_rect(n, da, symbols.as_ref())).then_some(id).into_iter().collect();
+    }
+    let paths = doc.index_paths(ids.iter().copied());
+    ids.iter()
+        .copied()
+        .filter(|id| paths.get(id).and_then(|p| node_arc(doc, p)).is_some_and(|n| !Document::node_falls_off_rect(&n, da, symbols.as_ref())))
+        .collect()
+}
+
+/// Rejects an edit when any node that started on the drawing area (`before`) now falls completely outside it.
+pub(crate) fn ensure_stayed_on_drawing_area(doc: &Document, before: &[NodeId]) -> Result<()> {
+    if doc.canvas.is_infinite() || before.is_empty() {
+        return Ok(());
+    }
+    let da = doc.drawing_area();
+    let symbols = (!doc.symbols.is_empty()).then(|| doc.symbol_boxes());
+    if before.len() == 1 {
+        if let Some(n) = doc.node(before[0])
+            && Document::node_falls_off_rect(n, da, symbols.as_ref())
+        {
+            return Err(crate::EngineError::Other(crate::OFF_DRAWING_AREA_ERR.into()));
+        }
+        return Ok(());
+    }
+    let paths = doc.index_paths(before.iter().copied());
+    for id in before {
+        if let Some(n) = paths.get(id).and_then(|p| node_arc(doc, p))
+            && Document::node_falls_off_rect(&n, da, symbols.as_ref())
+        {
+            return Err(crate::EngineError::Other(crate::OFF_DRAWING_AREA_ERR.into()));
+        }
+    }
+    Ok(())
+}
+
 /// Apply `xf` to `ids` (`copy` param: duplicate first; `strokes`/`corners`: see [`scaling`];
 /// `patterns`: see [`transform_patterns`]; `objects`: see [`transforms_objects`]; `typeAreas`:
 /// see [`resize_type_area`]; `drawn`: `xf` maps what the canvas shows, where a blend can draw a key
@@ -934,8 +978,25 @@ fn apply_transform_moving_guides(
             let copies: Vec<(NodeId, NodeId)> = if turned_copies { originals.iter().copied().zip(targets.iter().copied()).collect() } else { vec![] };
             let copied_from: HashMap<NodeId, NodeId> = copies.iter().map(|(from, to)| (*to, *from)).collect();
             let frame_for = |id: &NodeId| frames.get(copied_from.get(id).unwrap_or(id)).copied().unwrap_or(Affine::IDENTITY);
+            let check_da = objects && !d.canvas.is_infinite();
+            let da = d.drawing_area();
+            let has_symbols = check_da && !d.symbols.is_empty();
+            // Capture pre-move on-area membership via `paths` (zero id lookups) before mutating nodes.
+            let mut on_area_before: Vec<NodeId> = if has_symbols {
+                let symbols = d.symbol_boxes();
+                targets
+                    .iter()
+                    .copied()
+                    .filter(|id| paths.get(id).and_then(|p| node_arc(d, p)).is_some_and(|n| !Document::node_falls_off_rect(&n, da, Some(&symbols))))
+                    .collect()
+            } else {
+                Vec::new()
+            };
             for id in &targets {
                 let Some(n) = paths.get(id).and_then(|p| d.node_mut_at(p)) else { continue };
+                if check_da && !has_symbols && !Document::node_falls_off_rect(n, da, None) {
+                    on_area_before.push(*id);
+                }
                 let frame = frame_for(id);
                 let by = stored_transform_in(frame, xf);
                 if !(objects && areas && resize_type_area(n, by, sc.patterns.then_some(xf))) {
@@ -968,6 +1029,16 @@ fn apply_transform_moving_guides(
                         } else {
                             super::pixelgrid::keep_compound_aligned_drawn(d, *id, sc, frame)
                         };
+                    }
+                }
+                if !on_area_before.is_empty() {
+                    let symbols = has_symbols.then(|| d.symbol_boxes());
+                    for id in &on_area_before {
+                        if let Some(n) = paths.get(id).and_then(|p| node_arc(d, p))
+                            && Document::node_falls_off_rect(&n, da, symbols.as_ref())
+                        {
+                            return Err(crate::EngineError::Other(crate::interaction::OFF_DRAWING_AREA_ERR.into()));
+                        }
                     }
                 }
                 // Moving all of the tile art moves the tile as far.
@@ -1275,18 +1346,33 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let objects = transforms_objects(p);
     let with = p.get("with").is_some_and(|v| !v.is_null());
-    if objects && !s.doc()?.selection.anchors.is_empty() {
+    let mesh_points = crate::cmd::given(p, "meshPoints").is_some();
+    let anchors = !s.doc()?.selection.anchors.is_empty();
+    if mesh_points && !objects {
+        return Err(bad("object.nudge", "`meshPoints` moves art, and `objects` is false"));
+    }
+    if mesh_points && bool_or(p, "typeAreas", false) {
+        return Err(bad("object.nudge", "`meshPoints` and `typeAreas: true` cannot be used together"));
+    }
+    if mesh_points && !anchors && bool_or(p, "copy", false) {
+        return Err(bad("object.nudge", "`copy` copies whole objects: leave `meshPoints` out"));
+    }
+    if with && !(objects && anchors) {
+        return Err(bad("object.nudge", "`with` moves with direct-selected anchors, and none move"));
+    }
+    if objects && (anchors || mesh_points) {
         // When the anchors move by 0, the document and its undo history stay as they are. The anchors
-        // `with` lists are checked all the same.
-        if dx == 0.0 && dy == 0.0 && !with {
+        // `with` lists and the points `meshPoints` lists are checked all the same.
+        if dx == 0.0 && dy == 0.0 && !with && !mesh_points {
             return ok();
         }
-        let mut q = crate::cmd::passed_on(p, &["patterns", "interpolate", "with"]);
-        (q["dx"], q["dy"], q["drawn"]) = (json!(dx), json!(dy), json!(true));
+        let mut q = crate::cmd::passed_on(p, &["patterns", "interpolate", "with", "meshPoints", "drawn"]);
+        (q["dx"], q["dy"]) = (json!(dx), json!(dy));
+        // Selected anchors always move by the step on the canvas.
+        if anchors {
+            q["drawn"] = json!(true);
+        }
         return crate::cmd::path::nudge_anchors(s, &q, Vec2::new(gx, gy));
-    }
-    if with {
-        return Err(bad("object.nudge", "`with` moves with direct-selected anchors, and none move"));
     }
     if objects && s.doc()?.selection.is_empty() {
         let copy = bool_or(p, "copy", false);
@@ -1496,7 +1582,7 @@ const SHEAR_AXIS_MAX: f64 = 359.0;
 /// Each is repeated by running it again (its transform is per object, about each one's bounds).
 pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &TRANSFORM_SWITCHES, "object.transformAgain")?;
-    check_switches(p, &["interpolate", "onePlane"], "object.transformAgain")?;
+    check_switches(p, &["interpolate", "onePlane", "skipPastHorizon"], "object.transformAgain")?;
     if let Some(again) = s.doc()?.last_perspective.clone() {
         return crate::cmd::distortcmds::transform_again(s, &again, p);
     }

@@ -239,7 +239,7 @@ pub(super) fn text_of(s: &mut Session, p: &Value, cmd: &str) -> Result<(LibraryT
     });
     let (t, name) = match picked {
         Some((a, b, len)) if a < b && b - a < len => {
-            let copied = Clipboard::of_type_in(doc, st.uid, first, Some(a..b)).ok_or_else(empty)?;
+            let copied = Clipboard::of_type_in(doc, Some(st), first, Some(a..b)).ok_or_else(empty)?;
             let mut t = only_text(copied.nodes).ok_or_else(empty)?;
             t.vertical = source.vertical;
             (t, None)
@@ -262,7 +262,7 @@ pub(super) fn text_of(s: &mut Session, p: &Value, cmd: &str) -> Result<(LibraryT
 fn threaded_text(doc: &Document, head: NodeId) -> Option<TextObject> {
     let mut t = text_in(doc, head).ok()??.clone();
     // Only the characters of the copy are taken, so it needs no source document.
-    let all = Clipboard::of_type_in(doc, 0, head, None)?.type_range?;
+    let all = Clipboard::of_type_in(doc, None, head, None)?.type_range?;
     let all = t.fragment_from_document((*all).clone());
     t.runs = all.runs;
     t.ruby = all.ruby;
@@ -347,9 +347,10 @@ pub(super) fn use_text(s: &mut Session, p: &Value, data: &Value) -> Result<Value
     }
     let damaged = || bad(C, "the library item is damaged");
     let bytes = data.get("data").and_then(Value::as_str).and_then(vectorcraft_format::base64_decode).ok_or_else(damaged)?;
-    let mut doc = vectorcraft_format::load(&bytes).map_err(|e| bad(C, format!("the text can't be read: {e}")))?;
+    let vectorcraft_format::NativeFile { mut doc, depth_notes: mut read_warnings, .. } =
+        vectorcraft_format::load_file(&bytes).map_err(|e| bad(C, format!("the text can't be read: {e}")))?;
     let mut rewrapped_designs = BTreeSet::new();
-    let read_warnings = measure_all(&mut doc, Some(&mut rewrapped_designs));
+    read_warnings.extend(measure_all(&mut doc, Some(&mut rewrapped_designs)));
     let mut t = only_text(Clipboard::from_document(&doc).nodes).ok_or_else(damaged)?;
     if t.runs.iter().all(|r| r.text.is_empty()) {
         return Err(damaged());

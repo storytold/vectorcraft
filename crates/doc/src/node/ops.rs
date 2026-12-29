@@ -191,12 +191,15 @@ impl Node {
     /// Is this type with a visible Pathfinder effect that combines its letters? With a 3D effect it
     /// combines the faces of the type instead ([`Node::has_faces`]), and a clipping path clips by all
     /// its letters. The outlines of the type are then the shapes the effect leaves, so the group of
-    /// those outlines does not carry it ([`crate::Effect::goes_on_art`]).
+    /// those outlines does not carry it ([`crate::Effect::goes_on_art`]). An effect that leaves the
+    /// letters as they are does not combine them ([`crate::Effect::leaves_members`]).
     pub fn combines_letters(&self) -> bool {
-        matches!(self.kind, NodeKind::Text(_))
-            && self.appearance.effects.iter().any(|e| !e.goes_on_art())
-            && !self.is_clipping_path()
-            && !self.has_faces()
+        self.would_combine_letters() && !self.is_clipping_path()
+    }
+
+    /// [`Node::combines_letters`], whether or not this is a clipping path.
+    pub(crate) fn would_combine_letters(&self) -> bool {
+        matches!(self.kind, NodeKind::Text(_)) && self.appearance.effects.iter().any(|e| !e.goes_on_art() && !e.leaves_members()) && !self.has_faces()
     }
 
     /// Would a visible Pathfinder effect on this object combine the members of the group that takes its
@@ -235,7 +238,16 @@ impl Node {
     pub fn layer(id: NodeId, name: &str, color: LayerColor) -> Self {
         let mut n = Self::new(
             id,
-            NodeKind::Layer { color, template: false, printable: true, children: vec![], clip: false, preview: true, dim_images: None },
+            NodeKind::Layer {
+                color,
+                template: false,
+                printable: true,
+                children: vec![],
+                clip: false,
+                preview: true,
+                dim_images: None,
+                dim_all_art: false,
+            },
         );
         n.name = Some(name.to_string());
         n
@@ -385,6 +397,7 @@ impl Node {
             NodeKind::Group { clip: true, .. } => "Clip Group",
             NodeKind::Group { .. } if self.extras().objects_on_path.is_some() => "Objects on Path",
             NodeKind::Group { .. } if self.extras().compound_shape => "Compound Shape",
+            NodeKind::Group { .. } if crate::mockup::parts(self).is_some() => "Mockup",
             NodeKind::Group { .. } => "Group",
             NodeKind::Path { live: Some(l), .. } => l.label(),
             NodeKind::Path { guide: true, .. } => "Guide",
@@ -461,9 +474,7 @@ impl Node {
                 EnvelopeKind::Warp { .. } => 0,
             },
             NodeKind::Repeat(r) => match &r.kind {
-                crate::RepeatKind::Repeater(g) => {
-                    g.boundary_distortion.as_ref().and_then(|d| d.outline.as_ref()).map_or(0, |(path, _)| path.anchor_count())
-                }
+                crate::RepeatKind::Repeater(g) => g.boundary_outline_anchors(),
                 _ => 0,
             },
             _ => 0,
@@ -471,11 +482,12 @@ impl Node {
     }
 
     /// The path whose anchors the anchor tools edit, in document space: a path's, or the path of
-    /// type on a path outside perspective (Add, Delete and Anchor Point tools, Pen + Alt).
+    /// type on a path outside perspective (Add, Delete and Anchor Point tools, Pen + Alt). None for
+    /// type that follows another object's path ([`crate::TextObject::fitted`]): that path is the one to edit.
     pub fn anchor_path(&self) -> Option<std::borrow::Cow<'_, PathData>> {
         match &self.kind {
             NodeKind::Path { path, .. } => Some(std::borrow::Cow::Borrowed(path)),
-            NodeKind::Text(t) if self.extras().perspective.is_none() => t.type_path().map(std::borrow::Cow::Owned),
+            NodeKind::Text(t) if self.extras().perspective.is_none() && t.fitted.is_none() => t.type_path().map(std::borrow::Cow::Owned),
             _ => None,
         }
     }
@@ -1066,8 +1078,8 @@ impl Node {
     /// Moves what `a` moves in the node's extras: a dimension's measurement, a flare's center and
     /// end point, the place a generator's art is drawn again at, with what `sc` scales, the axes a
     /// graph's art is drawn along (also when the boxes keep their angles, as in a shear), the boxes
-    /// a path stands for between 9-slice guides and in a repeat, and the box and the art that its
-    /// gradients follow.
+    /// a path stands for between 9-slice guides and in a repeat, the box and the art that its
+    /// gradients follow, and the transform an open parametric slice keeps in its object data.
     fn transform_extras(&mut self, a: Affine, sc: &Scaling) {
         let Some(e) = self.extras_if_any() else { return };
         if let Some(graph) = &mut e.graph {
@@ -1081,6 +1093,9 @@ impl Node {
         }
         if let Some(generated) = &mut e.generated {
             generated.transform(a, sc);
+        }
+        if let Some(attrs) = &mut e.attrs {
+            crate::shape_data::transform(&mut attrs.data, a);
         }
         for b in [&mut e.slicing_box, &mut e.layout_box, &mut e.gradient_box].into_iter().flatten() {
             *b = a.transform_rect_bbox(*b);
@@ -1217,6 +1232,9 @@ impl Node {
         }
         if self.appearance.has_svg_filter() {
             self.appearance.transform_svg_filters(a);
+        }
+        if crate::open_fills::has_part_paths(&self.appearance) {
+            crate::open_fills::transform_part_paths(&mut self.appearance, a);
         }
         if sc.patterns {
             crate::pattern::transform_pattern_paints(self, sc.pattern_motion(a));
@@ -1590,6 +1608,13 @@ impl Node {
         matches!(self.kind, NodeKind::Path { clipping: true, .. }) || self.extras().clipping
     }
 
+    /// Can an effect in the list `item` names (a fill's or stroke's, or the object's own for `None`)
+    /// have [`ON_ART`](crate::appearance::ON_ART) on? Those of a whole path or compound path can, and
+    /// a guide's or clipping path's can't.
+    pub fn accepts_on_art(&self, item: Option<usize>) -> bool {
+        item.is_none() && !self.is_clipping_path() && matches!(self.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. })
+    }
+
     /// Mark this object as a clipping path, or take the mark off ([`Self::is_clipping_path`]).
     pub fn set_clipping_path(&mut self, on: bool) {
         let in_kind = if let NodeKind::Path { clipping, .. } = &mut self.kind {
@@ -1618,6 +1643,13 @@ impl Node {
     /// This clip group's or clipping layer's clipping path ([`Self::clipping_path_index`]).
     pub fn clipping_path(&self) -> Option<&Arc<Node>> {
         self.children()?.get(self.clipping_path_index()?)
+    }
+
+    /// Whether its child `child` is this object's clipping path ([`Self::clipping_path`]), by id. It
+    /// looks through the children only for a child that can be one: the first or a marked one.
+    pub fn clips_by(&self, child: &Node) -> bool {
+        let is_first = || self.children().and_then(|c| c.first()).is_some_and(|c| c.id == child.id);
+        (child.is_clipping_path() || is_first()) && self.clipping_path().is_some_and(|c| c.id == child.id)
     }
 
     /// This object's children, bottom to top, with its clipping path ([`Self::clipping_path`]) below

@@ -7,7 +7,7 @@ use super::shared_process::{Scope, type_head};
 use super::{
     File, angle_end, annotation_start, arm_binding, block_close, calls_at, closure_binding, closure_body_end, closure_body_start,
     closure_param_patterns, closure_params_end, enclosing_open, for_binding, is_assignment, is_ident, item_at, let_binding, let_pattern_end,
-    matching, norm, pattern_names, skip_turbofish, skip_ws, split_args, statement_end, statement_start, words,
+    matching, name_at, name_byte, norm, pattern_names, skip_turbofish, skip_ws, split_args, statement_end, statement_start, words,
 };
 
 pub(super) type Span = (usize, usize);
@@ -16,7 +16,7 @@ pub(super) type Span = (usize, usize);
 const STEPS: usize = 8;
 
 /// Words that [`locals`] does not take for names.
-const KEYWORDS: &[&str] = &[
+pub(super) const KEYWORDS: &[&str] = &[
     "as", "async", "await", "break", "continue", "else", "false", "for", "if", "in", "let", "loop", "match", "move", "mut", "ref", "return", "true",
     "unsafe", "while",
 ];
@@ -87,7 +87,7 @@ pub(super) fn plain_let(m: &[u8], at: usize) -> Option<(String, Span)> {
     let equals = let_pattern_end(m, at + "let".len());
     let pattern = m.get(at + "let".len()..equals).filter(|_| m.get(equals) == Some(&b'='))?.trim_ascii();
     let pattern = pattern.strip_prefix(b"mut ").unwrap_or(pattern).trim_ascii_start();
-    let name = pattern.iter().take_while(|&&c| is_ident(c)).count();
+    let name = pattern.iter().take_while(|&&c| name_byte(c)).count();
     let rest = pattern[name..].trim_ascii_start();
     let typed = rest.first() == Some(&b':') && rest.get(1) != Some(&b':');
     (name > 0 && (rest.is_empty() || typed))
@@ -220,12 +220,28 @@ pub(super) fn called(file: &File, all: &[Callable], name: &str, at: usize) -> Ve
 }
 
 /// The `Kit` of the head `impl<T> Case for a::Kit<T>`, `impl a::Kit` or `trait Kit`.
-pub(super) fn type_name(m: &[u8], (from, open): Span) -> String {
+pub(super) fn type_name(m: &[u8], head: Span) -> String {
+    type_path(m, head).rsplit(':').next().unwrap_or_default().to_owned()
+}
+
+/// The type of [`type_name`] with the modules that the head gives it: `a::Kit`.
+pub(super) fn type_path(m: &[u8], (from, open): Span) -> String {
     let end = |word: &[u8]| words(m, word, from, open).last().map(|&at| at + word.len());
     let after = end(b"for").or_else(|| end(b"impl")).or_else(|| end(b"trait")).map_or(open, |at| skip_ws(m, at));
     let start = if m[after] == b'<' { skip_ws(m, angle_end(m, after)) } else { after };
-    let path = m[start.min(open)..open].split(|&c| !is_ident(c) && c != b':').next().unwrap_or_default();
-    String::from_utf8_lossy(path.rsplit(|&c| c == b':').next().unwrap_or_default()).into_owned()
+    let mut path = String::new();
+    let mut at = start.min(open);
+    loop {
+        let separator = if m[at..open].starts_with(b"::") { "::" } else { "" };
+        let (from, to) = name_at(&m[..open], at + separator.len());
+        if from == to || separator.is_empty() && !path.is_empty() {
+            return path;
+        }
+        path.push_str(separator);
+        path.push_str(&String::from_utf8_lossy(&m[from..to]));
+        // The `::` can have whitespace around it.
+        at = skip_ws(m, to).min(open);
+    }
 }
 
 /// The lines of the `use` statements that lead a name in `code` to the function it stands for, among the names
@@ -550,8 +566,10 @@ pub(super) fn receiver(m: &[u8], at: usize) -> Span {
                 Some(open) => open,
                 None => break,
             },
-            b'.' | b':' | b'?' => from - 1,
-            _ if is_ident(c) => from - 1,
+            b'.' | b'?' => from - 1,
+            b':' if m[..from].ends_with(b"::") => from - 2,
+            // A name can have letters outside ASCII or be raw (`r#type`).
+            _ if is_ident(c) || c >= 0x80 || m[..from].ends_with(b"r#") => from - 1,
             // A chain over several lines.
             _ if c.is_ascii_whitespace() && (before.ends_with(b".") || m[from..end].starts_with(b".")) => before.len(),
             _ => break,
@@ -760,7 +778,7 @@ pub(super) fn locals(m: &[u8], (from, to): Span) -> Vec<(usize, String)> {
 #[cfg(test)]
 mod tests {
     use super::super::{File, mask};
-    use super::{Source, arguments, callables, called, calls_of, holder, locals, receiver, source, value_of, whole_call};
+    use super::{Source, arguments, callables, called, calls_of, holder, locals, receiver, source, type_name, type_path, value_of, whole_call};
 
     const SRC: &str = "fn helper(first: u8, key: &str) {\n    use_it(key);\n}\n\
          fn test() {\n    let own = \"a\";\n    let make = move |key: &str| place(key);\n    make(own);\n    \
@@ -987,9 +1005,11 @@ mod tests {
         for (text, from) in [
             ("assert!(!one.contains()", "one"),
             ("return a::b(c, d)[0]?.contains()", "a::b(c, d)[0]?"),
+            ("EmbeddedFile { data:native.to_vec().contains() }", "native.to_vec()"),
             ("= app\n    .panel(1)\n    .contains()", "app\n    .panel(1)"),
             ("!vec![a].contains()", "vec![a]"),
             ("!(a).contains()", "(a)"),
+            ("= r#type.größe.contains()", "r#type.größe"),
         ] {
             let (start, end) = receiver(text.as_bytes(), text.find("contains").unwrap());
             assert_eq!(&text[start..end], from, "{text}");
@@ -1036,6 +1056,23 @@ mod tests {
         let m = mask(src);
         let at = src.find("use_it(").unwrap() + "use_it(".len();
         assert_eq!(source(&m, &callables(&m), "key", at), Some(Source::Param(0, 2)));
+    }
+
+    #[test]
+    fn the_type_of_a_head_keeps_its_modules() {
+        for (head, path, name) in [
+            ("impl Kit ", "Kit", "Kit"),
+            ("impl a::Kit<T> ", "a::Kit", "Kit"),
+            ("impl a :: Kit ", "a::Kit", "Kit"),
+            ("impl<T> Case for a::\n    b ::Kit<T> ", "a::b::Kit", "Kit"),
+            ("impl Case for ::a::Kit ", "::a::Kit", "Kit"),
+            ("impl Kit::<T> ", "Kit", "Kit"),
+            ("trait Kit: Case ", "Kit", "Kit"),
+        ] {
+            let m = format!("{head}{{}}").into_bytes();
+            let span = (0, head.len());
+            assert_eq!((type_path(&m, span).as_str(), type_name(&m, span).as_str()), (path, name), "{head}");
+        }
     }
 
     #[test]

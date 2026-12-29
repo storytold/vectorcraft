@@ -1,12 +1,14 @@
 //! The Artistic filters that light or darken a share of the object's tones, Smudge Stick's strokes
 //! and Sponge's tones.
 
-use craft_geom::{Affine, Point, Vec2};
+use craft_geom::{Affine, Point, Rect, Vec2, rotate_deg};
 use serde_json::json;
 
 use super::patches::Canvas;
+use super::pixelate::rand;
 use super::tests_paint::{fx, grey, image, run, space, tone};
 use super::{Channels, PixelFx, PixelSpace};
+use crate::{PixelGrid, RasterFx};
 
 /// The object's bounds four times as large as the `w` × `h` raster of it: the rest is clear.
 fn mostly_clear(w: usize, h: usize) -> PixelSpace {
@@ -365,6 +367,101 @@ fn strokes_of_any_length_find_the_darkest_covered_value() {
             }
         }
     }
+}
+
+/// A stroke reads every pixel on it: one dark pixel is found from all those as near as the stroke
+/// is long, and a slightly longer stroke adds a pixel at each end at most.
+#[test]
+fn a_growing_stroke_skips_no_pixel() {
+    let (w, middle) = (121, 60);
+    let px: Vec<[u8; 4]> = (0..w).map(|x| grey(if x == middle { 0 } else { 255 })).collect();
+    let art = Canvas::new(&px, w, 1, &space(w, 1)).unwrap();
+    let plane = art.tone();
+    for tenths in 1..=500usize {
+        let found = art.darkest_along(&plane, (tenths as f64 / 10.0, 0.0), space(w, 1).center);
+        let reach = (tenths + 5) / 10;
+        let dark = Vec::from_iter((0..w).filter(|x| found[*x] == 0));
+        assert_eq!(dark, Vec::from_iter(middle - reach..=middle + reach), "{tenths} tenths of a pixel");
+    }
+}
+
+/// Smudge Stick draws a dark square out by the same length, without gaps, however many pixels a
+/// stroke covers.
+#[test]
+fn smudge_stick_draws_unbroken_strokes_at_any_resolution() {
+    for per_point in [1usize, 2, 4, 10] {
+        let (side, px) = (24 * per_point, 1.0 / per_point as f64);
+        let mark = 10 * per_point..14 * per_point;
+        let src = image(side, side, |x, y| grey(if mark.contains(&x) && mark.contains(&y) { 0 } else { 255 }));
+        let at = PixelSpace { to_doc: Affine::scale(px), px, ..space(24, 24) };
+        let out = applied("artistic.smudgeStick", json!({"strokeLength": 10, "intensity": 0}), &src, side, side, &at);
+        // Five points across and five down on either side.
+        let reach = 5 * per_point;
+        let dark = Vec::from_iter((0..side).filter(|k| out[(k * side + k) * 4] < 128));
+        assert_eq!(dark, Vec::from_iter(mark.start - reach..mark.end + reach), "{per_point} pixels per point");
+    }
+}
+
+/// The pixels of a slanted line a pixel wide touch only at their corners. The strokes across it find it
+/// from every pixel beside it, so it is drawn out into a solid band.
+#[test]
+fn smudge_strokes_do_not_slip_through_a_thin_slanted_line() {
+    let side = 48;
+    for per_point in [1.0, 2.0] {
+        // Strokes run 1.8 points to either side along each axis, and each pixel on one is two lines
+        // away from the next.
+        let reach = 2 * (1.8 * per_point as f64).round() as isize;
+        // The line rises to the right, or falls in a view turned by 90 degrees, as the strokes rise there.
+        // The joined pixels lie on its upper side.
+        for (turn, band) in [(0.0, -reach - 1..=reach), (90.0, -reach..=reach + 1)] {
+            let off = |x: usize, y: usize| if turn == 0.0 { (x + y) as isize - 47 } else { x as isize - y as isize };
+            let src = image(side, side, |x, y| grey(if off(x, y) == 0 { 20 } else { 200 }));
+            let px = 1.0 / per_point;
+            let to_doc = Affine::scale(px) * rotate_deg(turn);
+            let at = PixelSpace { to_doc, px, center: to_doc * Point::new(24.0, 24.0), ..space(side, side) };
+            let out = applied("artistic.smudgeStick", json!({"strokeLength": 2, "intensity": 0}), &src, side, side, &at);
+            for (x, y) in (14..34).flat_map(|y| (14..34).map(move |x| (x, y))) {
+                let dark = out[(y * side + x) * 4] < 80;
+                assert_eq!(dark, band.contains(&off(x, y)), "{per_point} pixels per point, turned {turn}, at {x}, {y}");
+            }
+        }
+    }
+}
+
+/// Without an intensity, Smudge Stick reads no farther than it says in pixels of any size, upright or
+/// turned, where outlines run through the art too.
+#[test]
+fn smudge_stick_reads_no_farther_than_it_says_in_pixels_of_any_size() {
+    let mut changed = 0;
+    for px in [1.0, 1.4, 2.0, 3.3, 6.0, 9.9, 14.0] {
+        for (turn, stroke) in [(0.0, 2), (0.0, 10), (45.0, 2), (45.0, 10)] {
+            let effect = fx("artistic.smudgeStick", json!({"strokeLength": stroke, "intensity": 0}));
+            let bounds = Rect::new(0.0, 0.0, 60.0 * px, 60.0 * px);
+            let reads = RasterFx::Pixel(effect.clone()).reads_on(bounds, PixelGrid { px, line: 1.0 });
+            let far = (reads / px + 1e-9).floor() as usize;
+            let (side, middle) = (2 * far + 7, far + 3);
+            let to_doc = Affine::scale(px) * rotate_deg(turn);
+            let half = 0.5 * side as f64;
+            let at = PixelSpace { to_doc, px, center: to_doc * Point::new(half, half), ..space(side, side) };
+            // Random gray art, some of it clear or half clear; past `keep` pixels from the middle, other art.
+            let drawn = |salt: u64, keep: usize| {
+                let mut out = image(side, side, |x, y| {
+                    let near = x.abs_diff(middle) <= keep && y.abs_diff(middle) <= keep;
+                    let value = |n: u64| rand(if near { salt } else { salt + 1000 }, x as i64, y as i64, n);
+                    let alpha = if x == middle && y == middle { 1.0 } else { (4.0 * value(1)).floor().min(2.0) / 2.0 };
+                    [value(0), value(0), value(0), 1.0].map(|v| (255.0 * v * alpha).round() as u8)
+                });
+                effect.apply(&mut out, side, side, &at);
+                out[(middle * side + middle) * 4]
+            };
+            for salt in 0..60 {
+                let whole = drawn(salt, side);
+                assert_eq!(whole, drawn(salt, far), "pixels {px} pt wide, turned {turn}, stroke {stroke}, art {salt}");
+                changed += usize::from(whole != drawn(salt, 0));
+            }
+        }
+    }
+    assert!(changed > 100, "the art around the middle counts: {changed}");
 }
 
 #[test]

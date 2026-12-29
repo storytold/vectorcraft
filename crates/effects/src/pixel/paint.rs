@@ -31,10 +31,26 @@ const SMUDGE_CLEAR: f64 = 3.0;
 /// How many light bristle marks (points along the stroke) Smudge Stick evens out into a streak.
 const BRISTLES: i64 = 4;
 
-/// How far (document units) Smudge Stick reaches for Stroke Length `stroke`: its strokes, and the
-/// window that clears the colours they smudge.
+/// How far (document units) Smudge Stick reaches for Stroke Length `stroke`: its strokes, the window
+/// that clears the colours they smudge, and [`join_corners`].
 pub(super) fn smudge_reach(stroke: f64) -> f64 {
-    smudge_length(stroke) + 0.5 * SMUDGE_CLEAR + 2.0 * MARGIN
+    smudge_length(stroke) + 0.5 * SMUDGE_CLEAR + 3.0 * MARGIN
+}
+
+/// Where two pixels of the thin marks `marks` in a raster `w` pixels wide touch only at a corner, a
+/// slanted stroke would slip between them: one of the two pixels beside that corner takes the
+/// lighter of their tones in `tone`, unless it is darker.
+fn join_corners(tone: &mut [u8], marks: &[bool], w: usize) {
+    for k in (0..marks.len().saturating_sub(w)).filter(|k| (k + 1) % w != 0) {
+        let joined = match [k, k + 1, k + w, k + w + 1].map(|k| marks[k]) {
+            [true, false, false, true] => Some((k + 1, tone[k].max(tone[k + w + 1]))),
+            [false, true, true, false] => Some((k, tone[k + 1].max(tone[k + w]))),
+            _ => None,
+        };
+        if let Some((at, v)) = joined {
+            tone[at] = tone[at].min(v);
+        }
+    }
 }
 
 /// The width (points) of the window whose median Sponge takes, for Brush Size `brush` (0..10) and
@@ -96,16 +112,17 @@ pub(super) fn smudge_stick(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixel
     // Light specks go, but not dark lines as thin: the strokes widen those.
     let (before, cleared) = (art.tone(), art.ranked((SMUDGE_CLEAR, SMUDGE_CLEAR), 0.5));
     let own = std::mem::replace(&mut art.colour, cleared);
-    for (k, (before, after)) in before.into_iter().zip(art.tone()).enumerate() {
-        if after.saturating_sub(before) > 80 {
-            for (plane, own) in art.colour.iter_mut().zip(&own) {
-                plane[k] = own[k];
-            }
+    let thin: Vec<bool> = before.into_iter().zip(art.tone()).map(|(before, after)| after.saturating_sub(before) > 80).collect();
+    for (k, _) in thin.iter().enumerate().filter(|(_, thin)| **thin) {
+        for (plane, own) in art.colour.iter_mut().zip(&own) {
+            plane[k] = own[k];
         }
     }
+    let mut tone = art.tone();
+    join_corners(&mut tone, &thin, w);
     let along = LEFT * smudge_length(stroke);
     let [a, b, c, d, ..] = place.to_px.as_coeffs();
-    let smudged = art.darkest_along(&art.tone(), (a * along.x + c * along.y, b * along.x + d * along.y), place.to_px * Point::ZERO);
+    let smudged = art.darkest_along(&tone, (a * along.x + c * along.y, b * along.x + d * along.y), place.to_px * Point::ZERO);
     // A few of the bristles leave much lighter marks, a sixth of the lightest on average.
     let marks = |i: i64, j: i64| {
         let mark = |d: i64| rand(SALT_SMUDGE, i.wrapping_add(d), j.wrapping_add(d), 0).powi(5);

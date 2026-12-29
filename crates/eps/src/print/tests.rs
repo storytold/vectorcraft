@@ -1271,6 +1271,39 @@ fn forbidden_font_stays_art_with_a_note() {
     assert!(warnings.is_empty(), "{warnings:?}");
 }
 
+/// A font kept with the document has only the glyphs its file shows: a complete job sends it when it
+/// may be embedded as a subset, and prints its type as outlines when it may be embedded whole only.
+#[test]
+fn a_kept_font_that_may_only_be_sent_whole_prints_as_outlines() {
+    use vectorcraft_doc::{FILE_FONT_MIME, FileFont, FileFonts};
+    use vectorcraft_text::{FileFontInfo, FileGlyph, build_file_font};
+
+    let family = "Printed Kept Blocks";
+    for (fs_type, sent) in [(0x0008, true), (0x0108, false)] {
+        let info = FileFontInfo { family: family.into(), style: "Regular".into(), fs_type: Some(fs_type), ..Default::default() };
+        let outline = shapes::rectangle(Rect::new(0.0, 0.0, 400.0, 700.0)).to_bezpath();
+        let font = build_file_font(&info, &[FileGlyph { ch: 'A', outline, advance: 500.0 }]).unwrap();
+        let mut d = Document::new(200.0, 100.0);
+        d.images.insert("kept".into(), ImageBlob::new(FILE_FONT_MIME, font));
+        let style = CharStyle { font_family: family.into(), size: 24.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+        let mut t = TextObject::point(Point::new(20.0, 60.0), "A", style);
+        t.file_fonts = Some(Box::new(FileFonts::new(vec![FileFont { family: family.into(), style: "Regular".into(), key: "kept".into() }], "A")));
+        let (id, layer) = (d.alloc_id(), d.layers[0].id);
+        d.insert(Some(layer), 0, Node::new(id, NodeKind::Text(Box::new(t)))).unwrap();
+        assert_eq!(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut d), Vec::<String>::new());
+
+        let out = print(&[page(&d, None)], &[0], &fonts_job(PrintFonts::Complete)).unwrap();
+        let ps = text(&out);
+        assert_eq!(ps.contains("> show"), sent, "{fs_type:#06x}: {ps}");
+        let warned = out.warnings.iter().any(|w| w.contains(family) && w.contains("doesn't allow"));
+        assert_eq!(warned, !sent, "{fs_type:#06x}: {:?}", out.warnings);
+        // Either way the page shows the block, about 10 × 17 pt.
+        let back = crate::import(&out.bytes).unwrap().document;
+        let ink = render_region(&back, Rect::new(36.0, 36.0, 236.0, 136.0), 2.0).ink();
+        assert!(ink > 200, "{fs_type:#06x}: {ink}");
+    }
+}
+
 #[test]
 fn complete_large_font_fails_before_partial_output() {
     let face = face_of(vectorcraft_text::FALLBACK_FAMILY);
@@ -1417,6 +1450,41 @@ fn a_printed_mesh_with_a_geometry_effect_warns_about_lost_registration_in_rip_on
 fn overprinted(ps: &str) -> &str {
     assert_eq!(ps.matches("true op\n").count(), 1, "{ps}");
     ps.split_once("true op\n").and_then(|(_, rest)| rest.split_once("false op\n")).unwrap().0
+}
+
+#[test]
+fn brush_art_inherits_overprint_in_eps_and_composite_postscript() {
+    let mut d = doc();
+    d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    for (y, overprint) in [(40.0, false), (85.0, true)] {
+        let line = shapes::line(Point::new(10.0, y), Point::new(130.0, y));
+        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)), 1.0);
+        let stroke = look.stroke_mut().unwrap();
+        stroke.brush = Some("3 pt. Round".into());
+        stroke.overprint = overprint;
+        let n = Node::path(d.alloc_id(), line, look);
+        d.insert(d.default_layer(), usize::MAX, n).unwrap();
+    }
+    let opts = EpsOptions { region: d.artboards[0].rect, ..Default::default() };
+    let eps = crate::export(&d, &opts, None, None).unwrap();
+    let composite = print(&[page(&d, None)], &[0], &PrintJob::default()).unwrap();
+    for out in [eps, composite] {
+        let ps = text(&out);
+        let marked = overprinted(&ps);
+        let row = *fill_heights(marked).first().expect("the brush fill of the marked stroke overprints");
+        // The strokes are 45 pt apart, and the corners of the red rectangle 25 and 65 pt from the marked one.
+        let plain = |y: &f64| ((y - row).abs() - 45.0).abs() < 5.0;
+        let marked_plain = fill_heights(marked).iter().filter(|y| plain(y)).count();
+        let others = fill_heights(&ps.replacen(marked, "", 1)).iter().filter(|y| plain(y)).count();
+        assert_eq!((marked_plain, others > 0), (0, true), "the brush fill of the other stroke is outside the marks: {ps}");
+    }
+}
+
+/// Where each path that `ps` fills last starts, up the page.
+fn fill_heights(ps: &str) -> Vec<f64> {
+    let filled = ps.rsplit_once("\nf\n").map_or("", |(filled, _)| filled);
+    let start = |path: &str| path.lines().rev().find_map(|l| l.strip_suffix(" m")?.split_whitespace().last()?.parse().ok());
+    filled.split("\nf\n").filter_map(start).collect()
 }
 
 /// Fill `fill` set to overprint, over a page of 100% cyan.
