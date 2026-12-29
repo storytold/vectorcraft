@@ -75,7 +75,9 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
-pub(crate) use vectorcraft_ui_dialogs::panels::{c32, color_key, label_or_name, paint_params, picture_key, section, srgba, whole_steps};
+pub(crate) use vectorcraft_ui_dialogs::panels::{
+    c32, color_key, label_or_name, paint_params, picture_key, picture_key_of, section, srgba, whole_steps,
+};
 
 use craft::behavior::{CancelReason, EditEvent, GestureId, IconId, Mixed, Selection};
 use craft::color_ui::GrayModel;

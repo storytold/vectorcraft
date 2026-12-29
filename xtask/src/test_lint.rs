@@ -1085,6 +1085,8 @@ pub struct Ctx {
     pub helpers: HashMap<String, HashSet<String>>,
     pub ci_env: HashSet<String>,
     pub module_cfgs: HashMap<String, Vec<String>>,
+    /// Files loaded through an include or a module path override.
+    pub alternate_modules: HashSet<String>,
     pub sections: HashMap<String, HashMap<String, Option<bool>>>,
     pub params: command_params::Known,
     pub threads: thread_limit::Threads,
@@ -1209,7 +1211,9 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let (sections, threads) = (section_name::titles(&sources), thread_limit::threads(&sources));
         let messages = copied_message::messages(&sources, &module_cfgs);
         let short_crates = plugin_time::short_crates(&files.iter().map(|p| crate_of(p)).collect::<BTreeSet<_>>(), &read_work);
-        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections, params, threads, messages, short_crates };
+        let alternate_modules = alternate_modules(&overrides, sources.iter().map(|(p, s)| (p.as_str(), s.as_str())));
+        let ctx =
+            Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates };
         let mut hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
         hits.extend(test_only_fn::all(&sources, &ctx.module_cfgs));
         hits.sort();
@@ -1318,7 +1322,8 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     let (sections, threads) = (section_name::titles(&beside), thread_limit::threads(&beside));
     let messages = copied_message::messages(&beside, &self::module_cfgs(&copied_message::holders(&beside), &read_work, &overrides));
     let short_crates = plugin_time::short_crates(&gated.iter().map(|p| crate_of(p)).collect::<BTreeSet<_>>(), &read_work);
-    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections, params, threads, messages, short_crates };
+    let alternate_modules = discover_alternate_modules(root, None, &read_work, &overrides);
+    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
     // test when it becomes newly off, moves from report-only to failing, or gains a `plugin-time` hit.
     // The files that code moved out of can be gone from the work tree.
@@ -1330,6 +1335,7 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
         helpers: ctx.helpers.clone(),
         ci_env: ctx.ci_env.clone(),
         module_cfgs: base_cfgs,
+        alternate_modules: discover_alternate_modules(root, Some(base), &read_base, &base_overrides),
         short_crates: plugin_time::short_crates(&base_crates, &read_base),
         ..Ctx::default()
     };
@@ -3726,6 +3732,7 @@ fn definition(m: &[u8], at: usize) -> Option<Def> {
 /// The source, its masked copy and its tests.
 struct File<'a> {
     path: &'a str,
+    alternate_module: bool,
     src: &'a [u8],
     m: Vec<u8>,
     /// The brace depth before each byte of [`File::m`] ([`brace_depths`]).
@@ -3749,7 +3756,7 @@ impl<'a> File<'a> {
         let regions = test_regions(path, &m, &tests);
         let exec = executed(&m, &tests);
         let cfgs = cfg_spans(&m, src.as_bytes());
-        File { path, src: src.as_bytes(), m, depths, exec, lines: Lines::new(src), tests, regions, cfgs }
+        File { path, alternate_module: false, src: src.as_bytes(), m, depths, exec, lines: Lines::new(src), tests, regions, cfgs }
     }
 
     fn hit(&self, at: usize, rule: Rule, test: &str, note: String) -> Hit {
@@ -3784,7 +3791,12 @@ impl<'a> File<'a> {
 
 /// Every hit in one file, exemptions applied.
 pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
-    let file = File::new(path, src);
+    let mut file = File::new(path, src);
+    file.alternate_module = ctx.alternate_modules.contains(path)
+        || path.match_indices('/').any(|(end, _)| {
+            let dir = &path[..end];
+            ctx.alternate_modules.contains(&format!("{dir}.rs")) || ctx.alternate_modules.contains(&format!("{dir}/mod.rs"))
+        });
     let allows = allows(src, &file.m);
     let mut hits: Vec<Hit> = file.tests.iter().flat_map(|t| test_hits(&file, t, ctx)).collect();
     hits.extend(ignore_hits(&file));
@@ -16518,6 +16530,40 @@ fn path_children(src: &str, parent: &str) -> Vec<(String, Vec<String>)> {
 /// as `graphics.rs` loading `tests_graphics.rs` is not among the files [`module_parent`] names.
 type Overrides = HashMap<String, Vec<(String, Vec<String>)>>;
 
+fn discover_alternate_modules(root: &Path, base: Option<&str>, read: &dyn Fn(&str) -> Option<String>, overrides: &Overrides) -> HashSet<String> {
+    let listing = match base {
+        Some(base) => git(root, &["grep", "-z", "-l", "-w", "include", base, "--", "*.rs"]),
+        None => git(root, &["grep", "-z", "--untracked", "-l", "-w", "include", "--", "*.rs"]),
+    }
+    .unwrap_or_default();
+    let sources = listed_sources(&listing, base, read);
+    alternate_modules(overrides, sources.iter().map(|(path, src)| (path.as_str(), src.as_str())))
+}
+
+fn alternate_modules<'a>(overrides: &Overrides, sources: impl IntoIterator<Item = (&'a str, &'a str)>) -> HashSet<String> {
+    let mut alternate: HashSet<String> = overrides.keys().cloned().collect();
+    for (path, src) in sources {
+        if !src.contains("include") {
+            continue;
+        }
+        let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let m = mask(src);
+        for at in words(&m, b"include", 0, m.len()) {
+            let bang = skip_ws(&m, at + "include".len());
+            if m.get(bang) != Some(&b'!') {
+                continue;
+            }
+            let open = skip_ws(&m, bang + 1);
+            if let Some(close) = matching(&m, open)
+                && let Some(literal) = whole_literal(src[open + 1..close].trim().trim_end_matches(',').trim_end())
+            {
+                alternate.insert(join_path(dir, &unescape(&literal[1..literal.len() - 1])));
+            }
+        }
+    }
+    alternate
+}
+
 /// Find the files carrying `#[path]` in the work tree or at `base`, then read that tree's sources.
 fn discover_path_overrides(root: &Path, base: Option<&str>, read: &dyn Fn(&str) -> Option<String>) -> Overrides {
     let with_path = match base {
@@ -16531,9 +16577,13 @@ fn discover_path_overrides(root: &Path, base: Option<&str>, read: &dyn Fn(&str) 
 
 /// Read paths from `git grep -z -l` (NUL-separated), removing the revision prefix for a base-tree listing.
 fn listed_path_overrides(list: &str, base: Option<&str>, read: &dyn Fn(&str) -> Option<String>) -> Overrides {
+    let sources = listed_sources(list, base, read);
+    path_overrides(sources.iter().map(|(p, s)| (p.as_str(), s.as_str())))
+}
+
+fn listed_sources(list: &str, base: Option<&str>, read: &dyn Fn(&str) -> Option<String>) -> Vec<(String, String)> {
     let prefix = base.map(|b| format!("{b}:"));
-    let sources: Vec<(String, String)> = list
-        .split('\0')
+    list.split('\0')
         .filter(|p| !p.is_empty())
         .filter_map(|p| match &prefix {
             Some(prefix) => p.strip_prefix(prefix),
@@ -16541,8 +16591,7 @@ fn listed_path_overrides(list: &str, base: Option<&str>, read: &dyn Fn(&str) -> 
         })
         .filter(|p| is_scanned(p))
         .filter_map(|p| read(p).map(|s| (p.to_owned(), s)))
-        .collect();
-    path_overrides(sources.iter().map(|(p, s)| (p.as_str(), s.as_str())))
+        .collect()
 }
 
 /// [`Overrides`] for the files `sources`, as `(path, source)` pairs.
