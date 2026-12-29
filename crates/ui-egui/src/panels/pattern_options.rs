@@ -30,7 +30,8 @@ use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
 use crate::edits::apply_number;
 
-const TILE_LABELS: [&str; 5] = ["Grid", "Brick by Row", "Brick by Column", "Hex by Column", "Hex by Row"];
+const TILE_LABELS: [&str; 5] =
+    [tl_later!("Grid"), tl_later!("Brick by Row"), tl_later!("Brick by Column"), tl_later!("Hex by Column"), tl_later!("Hex by Row")];
 const BRICK: [(&str, f64); 4] = [("1/2", 0.5), ("1/3", 1.0 / 3.0), ("1/4", 0.25), ("1/5", 0.2)];
 const COPIES: [(&str, u32); 4] = [("3 x 3", 3), ("5 x 5", 5), ("7 x 7", 7), ("9 x 9", 9)];
 /// The engine commands of the footer buttons and the panel menu, in order.
@@ -88,7 +89,7 @@ fn row(ui: &mut Ui, label: &str, mut body: impl FnMut(&mut Ui, &str)) {
 /// A select over `labels` named `name`, showing item `current`; the index picked this pass. `salt`
 /// keeps two selects of one name apart.
 fn choose(ui: &mut Ui, name: &str, salt: &'static str, current: usize, labels: &[&'static str], enabled: bool) -> Option<usize> {
-    let entries: Vec<Entry<usize>> = labels.iter().enumerate().map(|(i, l)| Entry::new(i, *l)).collect();
+    let entries: Vec<Entry<usize>> = labels.iter().enumerate().map(|(i, l)| Entry::new(i, tl!(*l))).collect();
     let pick = Select::new(name.to_owned(), Bind::given(current), &entries).id_salt(salt).keeps_name(true).enabled(enabled).show(ui);
     pick.events.committed().copied()
 }
@@ -190,7 +191,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     &format!("{caption} {}", tl!("Horizontal")),
                     "po-oh",
                     usize::from(def.overlap.right_in_front),
-                    &["Left in Front", "Right in Front"],
+                    &[tl_later!("Left in Front"), tl_later!("Right in Front")],
                     true,
                 );
                 edits.extend(h.map(|i| json!({ "overlap": { "h": if i == 1 { "right" } else { "left" } } })));
@@ -199,7 +200,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
                     &format!("{caption} {}", tl!("Vertical")),
                     "po-ov",
                     usize::from(def.overlap.bottom_in_front),
-                    &["Top in Front", "Bottom in Front"],
+                    &[tl_later!("Top in Front"), tl_later!("Bottom in Front")],
                     true,
                 );
                 edits.extend(v.map(|i| json!({ "overlap": { "v": if i == 1 { "bottom" } else { "top" } } })));
@@ -372,6 +373,29 @@ mod tests {
     #[test]
     fn overlap_names_identify_the_axis_for_accessible_keyboard_edits_german() {
         check_overlap_names_for_accessible_keyboard_edits("de");
+    }
+
+    /// The Tile Type menu shows its choices in the interface language, both the chosen one and those it lists.
+    #[test]
+    fn tile_types_show_in_the_interface_language() {
+        use crate::i18n::{Lang, LangExt, tr};
+        use craft::ui::contract::Role;
+
+        let cs = Lang::from_code("cs").unwrap();
+        let [grid, hex] = ["Grid", "Hex by Row"].map(|name| tr(cs, name));
+        assert!(grid != "Grid" && hex != "Hex by Row", "Czech has rows for the names");
+        let mut panel = editing_panel();
+        panel.app().session.prefs.interface_language = "cs".into();
+        crate::i18n::set_current(cs);
+        panel.frame();
+        let name = side_name(tl!("Tile Type:"));
+        let chosen = panel.value_role(&name, Role::COMBO_BOX);
+        panel.click_role(&name, Role::COMBO_BOX);
+        let listed = panel.shows(hex);
+        crate::i18n::set_current(Lang::EN);
+
+        assert_eq!(chosen.as_deref(), Some(grid));
+        assert!(listed, "the menu lists Hex by Row in Czech");
     }
 
     #[test]
