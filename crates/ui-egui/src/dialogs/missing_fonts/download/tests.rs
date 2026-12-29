@@ -615,6 +615,20 @@ fn files_found_for_a_downloaded_font_are_no_longer_chosen() {
     assert_eq!((state.fonts, state.chosen, state.found), (vec![b], vec![json!("/f/b.otf")], vec![row("B Sans", "/f/b.otf")]));
 }
 
+/// A file found for a font that is available now stays chosen while another missing font lists it.
+#[test]
+fn a_file_two_fonts_share_stays_chosen_until_both_are_available() {
+    let font = |style: &str| json!({"family": "A Sans", "style": style});
+    let row = |style: &str| json!({"family": "A Sans", "style": style, "files": ["/f/a.ttc"]});
+    let mut state = State::new(1, vec![font("Regular"), font("Bold")], String::new(), false);
+    state.found = vec![row("Regular"), row("Bold")];
+    state.chosen = vec![json!("/f/a.ttc")];
+    set_fonts(&mut state, vec![font("Bold")]);
+    assert_eq!((&state.chosen, &state.found), (&vec![json!("/f/a.ttc")], &vec![row("Bold")]));
+    set_fonts(&mut state, vec![]);
+    assert_eq!((state.chosen.len(), state.found.len()), (0, 0));
+}
+
 /// One frame of the whole app → its accessibility tree.
 fn frame(app: &mut VectorcraftApp, events: Vec<Event>) -> TreeUpdate {
     frame_with_focus(app, events, true)

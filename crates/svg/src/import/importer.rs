@@ -1,4 +1,5 @@
 use super::convert::{aff, bezpath, blend, clip_shapes, drawn_ellipse, gradient_stops, made_up, rule, uncut, unique_name, without_ids};
+use super::filter_budget::{Count, Outcomes, Past};
 use super::layers::{Background, filter_names};
 use super::prepass::{Label, UNCLIPPED, link};
 use super::{
@@ -27,11 +28,13 @@ pub(crate) const PT_PER_IN: f64 = 72.0;
 pub(super) const CSS_PX_PER_IN: f64 = 96.0;
 
 /// A `<symbol>` made a symbol: its name, its art with no object ids (what each `<use>` has to show
-/// to be an instance of it) and the instance transforms the art can stand for.
+/// to be an instance of it), the instance transforms the art can stand for and whether the filters of its
+/// objects fitted ([`super::filter_budget`]).
 pub(super) struct SymbolMade {
     name: String,
     art: Node,
     reuse: Reuse,
+    filters: Outcomes,
 }
 
 /// The image key of a linked image of the file at `path` that shows `bytes` (the file's pixels or
@@ -524,7 +527,7 @@ impl Importer {
         let converted_nodes = self.converted_nodes;
         // The real import reads the pixels ([`Self::read_blob`]).
         self.discovering = true;
-        let held = self.files.held_by_objects();
+        let filter_budget = std::mem::take(&mut self.filter_budget);
         for c in art {
             if is_layer(self, c) {
                 if let usvg::Node::Group(g) = c {
@@ -541,7 +544,7 @@ impl Importer {
         self.uneven = uneven_stroke::Uneven::default();
         self.converted_nodes = converted_nodes;
         self.discovering = false;
-        self.files.set_held_by_objects(held);
+        self.filter_budget = filter_budget;
         self.patterns.clear();
         self.symbols.clear();
         self.symbol_names.clear();
@@ -638,8 +641,8 @@ impl Importer {
     /// the symbol's art, placed by `xf`.
     fn instance_of(&mut self, sym: &str, g: &usvg::Group, inner: &usvg::Group, ts: Affine, xf: Affine) -> Option<Node> {
         let outer = self.uneven.enter_symbol(xf);
-        let comparing = self.symbols.contains_key(sym);
-        let mut kids = self.shared_children(inner, Affine::IDENTITY, comparing);
+        let count = self.symbols.get(sym).map_or_else(|| Count::Noted(vec![]), |made| Count::compared(&made.filters));
+        let (mut kids, count) = self.shared_children(inner, Affine::IDENTITY, count);
         self.uneven.leave(outer);
         let art = match kids.len() {
             0 => return None,
@@ -659,7 +662,7 @@ impl Importer {
                 let find = |n: &str| names.get(n).and_then(|&i| doc.symbols.get(i)).filter(|s| s.name == n);
                 let reuse = Reuse::of(doc, &find, &art);
                 self.symbol_names.insert(name.clone(), self.doc.symbols.len());
-                let made = SymbolMade { name: name.clone(), art: without_ids(&art), reuse };
+                let made = SymbolMade { name: name.clone(), art: without_ids(&art), reuse, filters: count.outcomes() };
                 self.doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: name.clone(), art: Arc::new(art) });
                 self.symbols.insert(sym.to_string(), made);
                 if !whole || !reuse.allows(xf) {
@@ -793,7 +796,7 @@ impl Importer {
             // SVG filters before it clips: the effects go on the art inside the clip.
             if !effects.is_empty() {
                 let mut inner = self.named("", NodeKind::Group { children, clip: false })?;
-                inner.appearance.effects = effects.clone();
+                inner.appearance.effects = effects;
                 children = vec![Arc::new(inner)];
             }
             let children = self.clipped(cp, ts, children, &label)?;
@@ -859,16 +862,18 @@ impl Importer {
         if let Some(effects) = fx::exact_effects(filters, ts, &self.filter_metadata) {
             return effects;
         }
-        let held = if self.files.held_by_filters() { fx::held(filters, &self.filter_sources) } else { 0 };
-        let held_before = self.files.held_by_objects();
-        let fits = held == 0 || self.files.fits_object(held);
-        if !fits {
-            self.warn(super::files::LINKED_FROM_FILTER.into());
-        }
-        let imported = fits.then(|| fx::fallback_effects(filters, ts, &self.filter_metadata, &self.filter_sources)).flatten();
-        if !matches!(imported, Some((_, false))) {
-            self.files.set_held_by_objects(held_before);
-        }
+        let take = |held| self.filter_budget.take(held);
+        let imported = match fx::fallback_effects(filters, ts, &self.filter_metadata, &self.filter_sources, take) {
+            Ok(imported) => imported,
+            Err(_) if self.filter_budget.is_comparing() => return vec![],
+            Err(past) => {
+                self.warn(past.warning());
+                if past == Past::Xml {
+                    return vec![];
+                }
+                None
+            }
+        };
         let Some((effects, live)) = imported else {
             // usvg wraps a filtered element in a group of its own: name the element then.
             let on = match g.children() {
@@ -920,16 +925,16 @@ impl Importer {
     }
 
     /// The children of `g` as the art of a symbol or a pattern: art outside the mask may show it
-    /// too, so it isn't made for the mask. Art made only to be compared with a symbol's (`comparing`)
-    /// doesn't count toward what the objects' filters may hold; the art of a new symbol or pattern does,
-    /// also while other art is compared.
-    fn shared_children(&mut self, g: &usvg::Group, acc: Affine, comparing: bool) -> Vec<Arc<Node>> {
+    /// too, so it isn't made for the mask. What the filters of its objects hold is counted by `count`,
+    /// given back with what it noted. Art made only to be compared with a symbol's doesn't count with the
+    /// document's; the art of a new symbol or pattern does, also while other art is compared.
+    fn shared_children(&mut self, g: &usvg::Group, acc: Affine, count: Count) -> (Vec<Arc<Node>>, Count) {
         let in_mask = std::mem::take(&mut self.in_mask);
-        let previous_comparison = self.files.replace_comparison_budget(comparing.then_some(0));
+        let outer = self.filter_budget.replace_count(count);
         let children = self.children(g, acc);
-        self.files.replace_comparison_budget(previous_comparison);
+        let count = self.filter_budget.replace_count(outer);
         self.in_mask = in_mask;
-        children
+        (children, count)
     }
 
     /// `n`, made of group `g` (whose user space `ts` maps to the document), clipped to the regions
@@ -1238,7 +1243,7 @@ impl Importer {
         }
         let tile = Rect::new(0.0, 0.0, r.width() as f64, r.height() as f64);
         let outer = self.uneven.enter_pattern(key);
-        let content = self.shared_children(pt.root(), aff(pt.root().transform()), false);
+        let (content, _) = self.shared_children(pt.root(), aff(pt.root().transform()), Count::Document);
         self.uneven.leave(outer);
         if content.is_empty() {
             self.patterns.insert(key, None);
@@ -1556,6 +1561,7 @@ impl Importer {
 mod tests {
     use super::*;
     use crate::import::files::Files;
+    use crate::import::filter_budget::MAX_KEPT_XML;
     use crate::import::text::TextSlots;
     use std::collections::{BTreeMap, HashMap, HashSet};
     use vectorcraft_doc::Document;
@@ -1581,6 +1587,7 @@ mod tests {
             pattern_suffixes: HashMap::new(),
             filter_metadata: Arc::default(),
             filter_sources: HashMap::new(),
+            filter_budget: Default::default(),
             files: Files::default(),
             image_keys: HashMap::new(),
             hidden_images: BTreeMap::new(),
@@ -1811,6 +1818,28 @@ mod tests {
         });
         std::fs::remove_dir_all(&dir).unwrap();
         assert_eq!(found, [(1, 1), (3, 3), (0, 0)]);
+    }
+
+    /// The XML of the filters in the objects' effects has a limit too when no filter links to a file. An
+    /// object past it comes in without its filters, none of them copied, and with one warning. The object
+    /// after it keeps its filter.
+    #[test]
+    fn the_xml_of_the_filters_objects_keep_has_a_limit() {
+        let long = "x".repeat(65_000);
+        let filter = format!(r#"<filter id="f"><!--{long}--><feTurbulence baseFrequency="0.05"/></filter>"#);
+        let past = MAX_KEPT_XML / long.len() + 1;
+        let rect = |uses: usize| format!(r#"<rect width="50" height="50" filter="{}"/>"#, "url(#f) ".repeat(uses));
+        fx::COPIED.set(0);
+        let svg = svg_of(&format!("{filter}{}{}", rect(past), rect(1)));
+        let (doc, warnings) = crate::import::import(&svg, &Default::default(), crate::MAX_NODES).unwrap();
+        let (mut rects, mut effects) = (0, 0);
+        doc.walk(|n| {
+            rects += usize::from(n.path_data().is_some());
+            effects += n.appearance.effects.len();
+        });
+        assert_eq!((rects, effects, fx::COPIED.get()), (2, 1, 1));
+        assert_eq!(warnings, [Past::Xml.warning()]);
+        assert!(crate::import::is_loss(&warnings[0]));
     }
 
     /// A TIFF, embedded or linked, is stored as a PNG made from its pixels, which aren't read again

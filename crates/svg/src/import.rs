@@ -61,6 +61,7 @@ mod css;
 mod css_transform;
 mod depth;
 mod files;
+mod filter_budget;
 mod foreign_object;
 mod fx;
 mod linear_rgb;
@@ -381,6 +382,7 @@ fn import_after(
         pattern_suffixes: HashMap::new(),
         filter_metadata: Arc::new(fx::filter_metadata(&xml, &scan.markers)),
         filter_sources: fx::sources(&xml, &scan.markers, |h| files.data_href(h)),
+        filter_budget: filter_budget::FilterBudget::default(),
         files,
         image_keys: HashMap::new(),
         hidden_images: BTreeMap::new(),
@@ -641,6 +643,8 @@ struct Importer {
     filter_metadata: Arc<fx::RecordedFilters>,
     /// Each `<filter>` element as written, by id ([`fx::sources`]).
     filter_sources: HashMap<String, fx::Source>,
+    /// What the filters that the objects made so far keep hold.
+    filter_budget: filter_budget::FilterBudget,
     /// The files `<image>` elements link to.
     files: files::Files,
     /// The image key of each raster image usvg got, by the address of its bytes, with the bytes
