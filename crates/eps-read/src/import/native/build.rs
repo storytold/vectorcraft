@@ -2757,25 +2757,32 @@ fn member_boxes(
     members
 }
 
+/// Most comparisons of page art in the other boxes of placed files with the bounds of other unread objects.
+/// Past them such a box isn't used.
+const MAX_OWNER_CHECKS: usize = 1 << 26;
+
+/// Returns the bounds of page art inside `area`, excluding clipping paths. `by_x` indexes art by its left edge.
+fn page_art_bounds_in<'a>(area: Rect, art: &'a [PageArt], by_x: &'a [usize]) -> impl Iterator<Item = Rect> + 'a {
+    let start = by_x.partition_point(|i| art[*i].bounds.x0 < area.x0 - ART_MARGIN);
+    let end = by_x.partition_point(|i| art[*i].bounds.x0 <= area.x1 + ART_MARGIN);
+    by_x[start..end].iter().filter_map(move |i| {
+        let a = &art[*i];
+        (!matches!(a.node.kind, NodeKind::Path { clipping: true, .. }) && inside(a.bounds, area)).then_some(a.bounds)
+    })
+}
+
 /// A group's `bounds`, then the other box of each of its placed files ([`member_boxes`]) that has no page
 /// art in its own box and has some in the other outside `bounds`, which isn't that of an object in `live`.
 /// `by_x`: the places of `art` in the order of their left edges, which `live` is in too.
 fn with_member_art(bounds: Rect, members: &[[Rect; 2]], art: &[PageArt], by_x: &[usize], live: &[Rect]) -> Vec<Rect> {
-    /// The boxes of the page art in `area`.
-    fn within<'a>(area: Rect, art: &'a [PageArt], by_x: &'a [usize]) -> impl Iterator<Item = Rect> + 'a {
-        let start = by_x.partition_point(|i| art[*i].bounds.x0 < area.x0 - ART_MARGIN);
-        let end = by_x.partition_point(|i| art[*i].bounds.x0 <= area.x1 + ART_MARGIN);
-        by_x[start..end].iter().filter_map(move |i| {
-            let a = &art[*i];
-            (!matches!(a.node.kind, NodeKind::Path { clipping: true, .. }) && inside(a.bounds, area)).then_some(a.bounds)
-        })
-    }
     let is_live = |r: Rect| {
         let start = live.partition_point(|b| b.x0 < r.x0 - ART_MARGIN);
         live[start..].iter().take_while(|b| b.x0 <= r.x0 + ART_MARGIN).any(|b| inside(*b, r) && inside(r, *b))
     };
     let missed = |[own, other]: &&[Rect; 2]| {
-        !inside(*other, bounds) && within(*own, art, by_x).next().is_none() && within(*other, art, by_x).any(|r| !inside(r, bounds) && !is_live(r))
+        !inside(*other, bounds)
+            && page_art_bounds_in(*own, art, by_x).next().is_none()
+            && page_art_bounds_in(*other, art, by_x).any(|r| !inside(r, bounds) && !is_live(r))
     };
     std::iter::once(bounds).chain(members.iter().filter(missed).map(|[_, other]| *other)).collect()
 }
@@ -2851,6 +2858,7 @@ fn replace_objects(
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
     let mut resources = PageResources::new(frame.page);
     let mut lost_wraps = LostWraps::default();
+    let checks_left = std::cell::Cell::new(MAX_OWNER_CHECKS);
     for ((id, kinds), bounds) in unread.iter().zip(&unread_bounds) {
         let Some((bounds, editing)) = (*bounds).zip(doc.node(*id).cloned()) else {
             return Err("an unread object has no readable bounds".into());
@@ -2862,10 +2870,21 @@ fn replace_objects(
         let mut page = 0;
         let mut moved = false;
         let mut first_rejection = None;
-        // The boxes of the other unread objects hold their own page art.
+        // Other unread objects can take the page art inside their own bounds or their other box.
+        let take_checks = |n: usize| {
+            let left = checks_left.get().checked_sub(n);
+            checks_left.set(left.unwrap_or(0));
+            left.is_some()
+        };
         let free = |area: Rect| {
-            let mut others = unread.iter().zip(&unread_bounds).filter(|((other, _), _)| other != id);
-            others.all(|(_, b)| b.is_none_or(|b| b.intersect(area).area() <= 0.0))
+            if !take_checks(unread.len().saturating_add(elsewhere.len())) {
+                return false;
+            }
+            let others = unread.iter().zip(&unread_bounds).filter_map(|((other, _), b)| Some((other, (*b)?)));
+            let other_boxes = elsewhere.iter().filter(|(other, _)| unread_ids.contains(other)).map(|(other, b)| (other, *b));
+            let near: Vec<Rect> =
+                others.chain(other_boxes).filter(|(other, b)| *other != id && b.intersect(area).area() > 0.0).map(|(_, b)| b).collect();
+            page_art_bounds_in(area, &art, &by_x).all(|r| take_checks(near.len()) && !near.iter().any(|b| inside(r, *b)))
         };
         let own = members.get(id).map_or_else(
             || vec![bounds],
@@ -8271,15 +8290,17 @@ mod candidate_tests {
     #[test]
     fn a_group_takes_page_art_from_the_other_box_of_its_placed_file() {
         let (member, own, other) = (Rect::new(10.0, 10.0, 20.0, 20.0), Rect::new(30.0, 10.0, 40.0, 20.0), Rect::new(60.0, 10.0, 70.0, 20.0));
+        let overlap = Rect::new(65.0, 10.0, 80.0, 20.0);
         let black = || Appearance::basic(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), vectorcraft_color::Paint::None, 0.0);
-        // `there`: whether an object of the layers in the other box, if there is one, is read.
+        // `there` gives the bounds of an object near the other box and whether it is read.
         for (what, own_art, hidden, clipped, there, moved) in [
             ("its own box is empty", false, false, false, None, true),
             ("its own box has art", true, false, false, None, false),
             ("a hidden file", false, true, false, None, false),
             ("a clipped file", false, false, true, None, false),
-            ("a live object in the other box", false, false, false, Some(true), false),
-            ("an unread object in the other box", false, false, false, Some(false), false),
+            ("a live object in the other box", false, false, false, Some((other, true)), false),
+            ("an unread object in the other box", false, false, false, Some((other, false)), false),
+            ("an unread object overlaps the other box without holding its art", false, false, false, Some((overlap, false)), true),
         ] {
             let mut doc = Document::new(100.0, 100.0);
             let layer = doc.layers[0].id;
@@ -8303,7 +8324,7 @@ mod candidate_tests {
             // An object between the group and the other box is not in the way.
             let between = Rect::new(45.0, 10.0, 55.0, 20.0);
             let mut unread = vec![(group_id, vec!["placed files".to_string()])];
-            for (bounds, read) in [Some((between, true)), there.map(|read| (other, read))].into_iter().flatten() {
+            for (bounds, read) in [Some((between, true)), there].into_iter().flatten() {
                 let object = Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(bounds), black());
                 if !read {
                     unread.push((object.id, vec!["placed files".to_string()]));
@@ -8312,7 +8333,8 @@ mod candidate_tests {
             }
 
             let mut page = Document::new(100.0, 100.0);
-            for bounds in [Some(member), own_art.then_some(own), Some(between), Some(other)].into_iter().flatten() {
+            let overlap_art = (there == Some((overlap, false))).then_some(Rect::new(72.0, 12.0, 78.0, 18.0));
+            for bounds in [Some(member), own_art.then_some(own), Some(between), Some(other), overlap_art].into_iter().flatten() {
                 let art = Node::path(page.alloc_id(), craft_geom::shapes::rectangle(bounds), black());
                 page.insert(Some(page.layers[0].id), usize::MAX, art).unwrap();
             }

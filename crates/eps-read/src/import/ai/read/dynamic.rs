@@ -123,11 +123,19 @@ impl Reader<'_> {
             let read = o.obj(CHANGES).filter(|_| self.symbol.is_none()).and_then(|map| self.overrides_of(map, &symbol, k));
             let Changes { list, named, type_fills, whole } = read.unwrap_or_default();
             all &= whole;
-            if let Some(n) = self.last_object().filter(|n| !list.is_empty() || !n.extras().symbol_overrides.is_empty()) {
-                let kept = &mut n.extras_mut().symbol_overrides;
-                kept.retain(|c| !named.contains(&c.path));
-                kept.extend(list);
+            if let Some(n) = self.last_object() {
+                if !list.is_empty() || !n.extras().symbol_overrides.is_empty() {
+                    let kept = &mut n.extras_mut().symbol_overrides;
+                    kept.retain(|c| !named.contains(&c.path));
+                    kept.extend(list);
+                }
                 let id = n.id;
+                if !named.is_empty() {
+                    // Only the trailing entries belong to the instance just read.
+                    let start = self.type_fills.iter().rposition(|(owner, _)| *owner != id).map_or(0, |i| i + 1);
+                    let given = self.type_fills.split_off(start);
+                    self.type_fills.extend(given.into_iter().filter(|(_, path)| !named.contains(path)));
+                }
                 self.type_fills.extend(type_fills.into_iter().map(|path| (id, path)));
             }
         }

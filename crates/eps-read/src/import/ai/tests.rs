@@ -14283,6 +14283,14 @@ fn an_instance_keeps_its_changes_to_type_and_to_an_object_after_it() {
         assert_eq!(r.type_fills, fills, "{what}");
         assert_eq!(art(&r.doc)[0].extras().symbol_overrides, kept, "{what}");
     }
+
+    let filled = hidden(std::slice::from_ref(&green_row));
+    let unfilled = hidden(&[]).replace("((Anon 1)) /Name", "((Anon 2)) /Name");
+    let placed = instance("Label", [1.0, 0.0, 0.0, -1.0, 100.0, 50.0]) + &instance_changes(&[("T", 1)]) + &instance_changes(&[("T", 2)]);
+    let r = read_ok(&format!("{}{filled}{unfilled}{}", symbols(&label), layer(&placed)));
+    assert!(r.unread.is_empty() && r.warnings.is_empty(), "{:?} {:?}", r.unread, r.warnings);
+    assert!(r.type_fills.is_empty());
+    assert_eq!(art(&r.doc)[0].extras().symbol_overrides, change(1, none(), none(), None, None));
 }
 
 /// The note that a change was left out, which saving over the file asks about, comes after any
