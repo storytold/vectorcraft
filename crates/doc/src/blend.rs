@@ -4,8 +4,10 @@
 //!   one grows out of a point), resampled to equal anchor counts, closed ones turned to the same
 //!   winding and to the start points that keep them from twisting, or to the anchors the Blend
 //!   tool clicked. Two closed subpaths with different anchor counts are each split where the other
-//!   has an anchor at the same position round it ([`contours`]). An open subpath paired with a closed one runs along itself and back as a
-//!   closed one; a key that is a single point takes the other key's open or closed state. The
+//!   has an anchor at the same position round it ([`contours`]). An open subpath paired with a closed one is closed with a straight segment
+//!   between its ends and matched as a closed one; one that lies on a straight line runs along itself and
+//!   back, and so does one whose saved match did. A key that is a single point takes the other key's
+//!   open or closed state. The
 //!   sharp corners an open subpath's ends open into are beveled where their miters would be long,
 //!   and width profiles and pen recordings follow the anchors between an open key and a closed
 //!   key with one subpath each.
@@ -74,7 +76,7 @@ use crate::appearance::{
     AngleProfile, Appearance, AppearanceItem, Dash, LineCap, LineJoin, PressureProfile, StrokeAlign, StrokeGradientMode, StrokeLayer, WidthProfile,
     stroke_paint_bounds,
 };
-use crate::live::{BlendFold, BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec, PreserveShape};
+use crate::live::{BlendFold, BlendMatch, BlendOrientation, BlendPairMatches, BlendSpacing, BlendSpec, BlendSplit, PreserveShape};
 use crate::node::{LiveShape, Node, NodeExtras, NodeId, NodeKind};
 use crate::reach::MiterSpike;
 use crate::text::TextObject;
@@ -2085,6 +2087,14 @@ fn grow(sp: &mut SubPath, n: usize) {
     grow_by(sp, n, None);
 }
 
+/// The most anchors that splitting can add to a contour.
+const MAX_GROWTH: usize = 20_000;
+
+/// Whether the counts split each segment into at least one part and add the required anchors.
+fn growth_parts_fit(parts: &[u32], segments: usize, added: usize) -> bool {
+    parts.len() == segments && parts.iter().all(|&k| k >= 1) && parts.iter().map(|&k| k as usize - 1).fold(0usize, usize::saturating_add) == added
+}
+
 /// Grow a subpath to `n` anchors (at most 20,000 more) by splitting its segments into parts of
 /// equal length, each new anchor going to the segment whose parts are longest, so they spread
 /// evenly along it. Segments whose parts are equally long, within [`NEAR_TIE`], take new anchors
@@ -2093,7 +2103,7 @@ fn grow(sp: &mut SubPath, n: usize) {
 /// into that many parts instead. Returns the parts each segment was split into, or nothing when no
 /// segment was split.
 fn grow_by(sp: &mut SubPath, n: usize, given: Option<&[u32]>) -> Vec<u32> {
-    let n = n.min(sp.anchors.len() + 20_000);
+    let n = n.min(sp.anchors.len() + MAX_GROWTH);
     if sp.anchors.len() >= n {
         return vec![];
     }
@@ -2113,12 +2123,7 @@ fn grow_by(sp: &mut SubPath, n: usize, given: Option<&[u32]>) -> Vec<u32> {
         })
         .collect();
     let added = n - sp.anchors.len();
-    let fits = |given: &[u32]| {
-        given.len() == lens.len()
-            && given.iter().all(|&k| k >= 1)
-            && given.iter().map(|&k| k as usize - 1).fold(0usize, usize::saturating_add) == added
-    };
-    let parts: Vec<usize> = match given.filter(|g| fits(g)) {
+    let parts: Vec<usize> = match given.filter(|g| growth_parts_fit(g, lens.len(), added)) {
         Some(given) => given.iter().map(|&k| k as usize).collect(),
         None => {
             let mut parts = vec![1usize; lens.len()];
@@ -2199,6 +2204,57 @@ fn out_and_back(sp: &mut SubPath) {
     }
     sp.anchors.extend(back);
     sp.closed = true;
+}
+
+/// Whether all of open subpath `sp` lies on one straight line. Blended with a closed subpath, such
+/// a line runs out and back, and any other open subpath closes with a straight segment.
+pub fn lies_on_a_line(sp: &SubPath) -> bool {
+    let Some(first) = sp.anchors.first().map(|a| a.p) else { return true };
+    let last = sp.anchors.len() - 1;
+    // The first incoming and the last outgoing handles of an open path draw nothing.
+    let points = || {
+        let drawn = |(i, a): (usize, &Anchor)| [a.p, if i > 0 { a.h_in } else { a.p }, if i < last { a.h_out } else { a.p }];
+        sp.anchors.iter().enumerate().flat_map(drawn).map(|p| p - first)
+    };
+    let along = points().max_by(|v, w| v.hypot2().total_cmp(&w.hypot2())).unwrap_or_default();
+    points().all(|v| v.cross(along).abs() <= 1e-6 * along.hypot2())
+}
+
+/// Close open subpath `sp` with a straight segment from its last anchor to its first, so that it
+/// pairs with a closed subpath as a closed one. Returns the share of the closed outline's length
+/// that the subpath's own segments take.
+fn close_straight(sp: &mut SubPath) -> f64 {
+    if let Some(l) = sp.anchors.last_mut() {
+        l.h_out = l.p;
+    }
+    if let Some(f) = sp.anchors.first_mut() {
+        f.h_in = f.p;
+    }
+    sp.closed = true;
+    let share = arc_fraction(sp, sp.anchors.len().saturating_sub(1));
+    if share > 0.0 { share } else { 1.0 }
+}
+
+/// Close the open one of paired subpaths `a` and `b` with a straight segment. Returns the share of
+/// its length that [`close_straight`] gives, on that subpath's side.
+fn close_open_side(a: &mut SubPath, b: &mut SubPath) -> [Option<f64>; 2] {
+    if a.closed { [None, Some(close_straight(b))] } else { [Some(close_straight(a)), None] }
+}
+
+/// The signed area of `sp`, an open one closed with a straight segment.
+fn closed_area(sp: &SubPath) -> f64 {
+    if sp.closed {
+        return sp.area();
+    }
+    let mut closed = sp.clone();
+    close_straight(&mut closed);
+    closed.area()
+}
+
+/// How many anchors open subpath `sp` of at least two has once it runs out and back
+/// ([`out_and_back`]).
+fn folded_anchors(sp: &SubPath) -> usize {
+    sp.anchors.len().saturating_mul(2).saturating_sub(2)
 }
 
 /// Where `sp` sits when everything it draws is one point (a one-click path), or `None` when it
@@ -2294,6 +2350,9 @@ struct Orient {
     /// An open subpath turned (as above) and then run along itself and back ([`out_and_back`]):
     /// where that closed path now starts, as a fraction of its length.
     fold: Option<f64>,
+    /// An open subpath closed with a straight segment before it was turned ([`close_straight`]):
+    /// the share of the closed outline's length that its own segments take.
+    closing: Option<f64>,
 }
 
 impl Orient {
@@ -2334,17 +2393,25 @@ impl Orient {
         if s > 1e-12 && s < 1.0 - 1e-12 { s } else { 0.0 }
     }
 
+    /// Whether the subpath starts and runs as drawn. One closed with a straight segment does too
+    /// until it turns.
     fn is_identity(&self) -> bool {
         !self.reversed && self.seam() == 0.0 && self.fold.is_none()
     }
 
-    /// Whether two subpaths share direction, seam, and fold state, ignoring closure.
+    /// Whether two subpaths share direction, seam, fold state and closing segment, ignoring closure.
     fn same_direction(&self, o: &Self) -> bool {
-        let fold = match (self.fold, o.fold) {
+        let same = |a: Option<f64>, b: Option<f64>| match (a, b) {
             (Some(a), Some(b)) => (a - b).abs() < 1e-9,
             (a, b) => a.is_none() && b.is_none(),
         };
-        self.reversed == o.reversed && (self.seam() - o.seam()).abs() < 1e-9 && fold
+        self.reversed == o.reversed && (self.seam() - o.seam()).abs() < 1e-9 && same(self.fold, o.fold) && same(self.closing, o.closing)
+    }
+
+    /// The lengths of the contours the subpath's stroke runs along, from the `drawn` ones: longer
+    /// by the closing segment of a subpath closed with one.
+    fn contour_lengths(&self, drawn: &[f64]) -> Vec<f64> {
+        drawn.iter().map(|len| len / self.closing.unwrap_or(1.0)).collect()
     }
 }
 
@@ -2682,57 +2749,71 @@ fn reoriented<V: Copy>(points: &[(f64, V)], o: Orient, at: impl Fn(f64) -> V, wr
     out
 }
 
-/// Gradient `g` laid along a closed subpath that now starts at fraction `s` of its length: the
-/// part from `s` on runs first, then the part before it, stepping where the old start now falls.
-/// The stops follow its colors as [`Gradient::span`] reads them, mixed linearly, and run once.
-/// One of `g`'s own stops keeps its swatch link (each stop of a step its own), and a stop between
-/// two of them the link [`link_at`] reads there.
-fn gradient_from(g: &Gradient, s: f32) -> Gradient {
-    // A hue gradient that reflects unrolls through its curve, whose stops have no links: the links
-    // come from its own stops unrolled as a Classic gradient's, which keep them.
-    let hue_reflect = g.is_spread() && g.spread == GradientSpread::Reflect && g.method.is_hue();
-    let classic = hue_reflect.then(|| Gradient { method: GradientMethod::Classic, ..g.clone() });
-    let mixes_tints = g.method.is_classic();
-    let g = g.unrolled();
-    let links = classic.as_ref().map_or_else(|| g.clone(), |c| c.unrolled());
-    let (mut own, curve) = (links.stops.clone(), links.painted_midpoints());
-    own.sort_by(|a, b| a.offset.total_cmp(&b.offset));
-    let mut stops = Vec::new();
-    // The part from `s` to the end runs first, then the part up to `s`.
-    for (from, to, at) in [(s, 1.0, 0.0), (0.0, s, 1.0 - s)] {
-        // The first of `own` not yet matched: the parts' stops run in order, so the links are
-        // found in one pass.
-        let mut j = 0;
-        for (k, st) in g.span(from, to).stops.into_iter().enumerate() {
-            let p = from + (to - from) * st.offset;
-            while own.get(j).is_some_and(|o| o.offset <= p - STEP) {
-                j += 1;
-            }
-            let same = |i: usize| own.get(i).is_some_and(|o| o.color == st.color && o.opacity == st.opacity);
-            let near = (j..own.len()).take_while(|&i| own.get(i).is_some_and(|o| o.offset < p + STEP));
-            let mut hit = near.clone().find(|&i| same(i));
-            // A part starting on a step starts with the color after it, so its first stop takes
-            // the link of the step's last stop of that color.
-            if k == 0
-                && let Some(at) = hit.and_then(|i| own.get(i)).map(|o| o.offset)
-            {
-                hit = near.filter(|&i| own.get(i).is_some_and(|o| o.offset == at) && same(i)).last().or(hit);
-            }
-            let link = match hit.and_then(|i| own.get(i).map(|o| (i, o))) {
-                Some((i, o)) => {
-                    j = i + 1;
-                    (o.swatch.clone(), o.tint, o.plates, o.tints.filter(|_| o.tint_source().is_some()))
-                }
-                None => {
-                    // Stops closer than `STEP` before `p` aren't passed yet: up to the first one that isn't before it.
-                    let end = (j..own.len()).find(|&i| own.get(i).is_some_and(|o| o.offset >= p)).map_or(own.len(), |i| i + 1);
-                    link_in(own.get(j.saturating_sub(1)..end).unwrap_or_default(), curve, mixes_tints, p)
-                }
-            };
-            stops.push(linked_stop(at + (to - from) * st.offset, st.color, st.opacity, link));
-        }
+/// Unroll the original stops as Classic to keep the inks of a reflecting hue gradient.
+fn reflected_hue_links(g: &Gradient) -> Option<Gradient> {
+    if !g.is_spread() || g.spread != GradientSpread::Reflect || !g.method.is_hue() {
+        return None;
     }
-    Gradient { stops, method: GradientMethod::Classic, spread: GradientSpread::Pad, repeats: 1, ..g.into_owned() }
+    let mut links = Gradient { method: GradientMethod::Classic, ..g.clone() }.unrolled().into_owned();
+    links.sort();
+    Some(links)
+}
+
+/// Restore swatch links, tints, plates and tint sources from the sorted stops in `links`.
+/// Map the new stops back to their source span between `from` and `to`. Only the stops of a gradient whose
+/// own method `mixes_tints` take a tint source between two stops ([`link_in`]).
+fn restore_gradient_links(stops: &mut [GradientStop], links: &Gradient, mixes_tints: bool, (from, to): (f32, f32), starts_after_step: bool) {
+    let (own, curve) = (&links.stops, links.painted_midpoints());
+    let mut j = 0;
+    for (k, st) in stops.iter_mut().enumerate() {
+        let p = from + (to - from) * st.offset;
+        while own.get(j).is_some_and(|o| o.offset <= p - STEP) {
+            j += 1;
+        }
+        let same = |i: usize| own.get(i).is_some_and(|o| o.color == st.color && o.opacity == st.opacity);
+        let near = (j..own.len()).take_while(|&i| own.get(i).is_some_and(|o| o.offset < p + STEP));
+        let mut hit = near.clone().find(|&i| same(i));
+        // A span starting after a step uses the last stop of that color at the step.
+        if k == 0
+            && starts_after_step
+            && let Some(at) = hit.and_then(|i| own.get(i)).map(|o| o.offset)
+        {
+            hit = near.filter(|&i| own.get(i).is_some_and(|o| o.offset == at) && same(i)).last().or(hit);
+        }
+        let link = match hit.and_then(|i| own.get(i).map(|o| (i, o))) {
+            Some((i, o)) => {
+                j = i + 1;
+                (o.swatch.clone(), o.tint, o.plates, o.tints.filter(|_| o.tint_source().is_some()))
+            }
+            None => {
+                // Stops closer than `STEP` before `p` aren't passed yet: up to the first one that isn't before it.
+                let end = (j..own.len()).find(|&i| own.get(i).is_some_and(|o| o.offset >= p)).map_or(own.len(), |i| i + 1);
+                link_in(own.get(j.saturating_sub(1)..end).unwrap_or_default(), curve, mixes_tints, p)
+            }
+        };
+        *st = GradientStop { midpoint: st.midpoint, ..linked_stop(st.offset, st.color, st.opacity, link) };
+    }
+}
+
+/// Rotate a closed subpath's gradient to start at fraction `s` of its length.
+/// The stops keep their links or take the shared link at their source position.
+fn gradient_from(g: &Gradient, s: f32) -> Gradient {
+    let unrolled = g.unrolled();
+    let links = reflected_hue_links(g).unwrap_or_else(|| {
+        let mut links = (*unrolled).clone();
+        links.sort();
+        links
+    });
+    let mut stops = Vec::new();
+    for (from, to, at) in [(s, 1.0, 0.0), (0.0, s, 1.0 - s)] {
+        let mut span = unrolled.span(from, to).stops;
+        restore_gradient_links(&mut span, &links, g.method.is_classic(), (from, to), true);
+        for st in &mut span {
+            st.offset = at + (to - from) * st.offset;
+        }
+        stops.extend(span);
+    }
+    Gradient { stops, method: GradientMethod::Classic, spread: GradientSpread::Pad, repeats: 1, ..unrolled.into_owned() }
 }
 
 fn dash_phases_agree(values: &[f64], period: f64) -> bool {
@@ -2773,7 +2854,7 @@ fn dashes_turn(node: &Node, o: Orient) -> bool {
         let Some(dash) = stroke.dash.as_ref().filter(|d| d.is_dashed() && d.offset.is_finite() && !d.align_corners) else { return true };
         let lengths = lengths.get_or_insert_with(|| path.subpaths.iter().map(|sp| PathData::new(vec![sp.clone()]).length()).collect());
         let period = dash_period(dash);
-        !period.is_finite() || dash_phases_agree(&dash_offsets(dash, o, lengths), period)
+        !period.is_finite() || dash_phases_agree(&dash_offsets(dash, o, &o.contour_lengths(lengths)), period)
     })
 }
 
@@ -2875,6 +2956,10 @@ fn reorient_profile_points(p: &WidthProfile, o: Orient) -> WidthProfile {
 /// dashes, a gradient along the path or across it (whose sides swap when reversed). Its arrowheads
 /// stay as they are.
 fn reorient_stroke(s: &mut StrokeLayer, o: Orient, lens: &[f64]) {
+    if let Some(share) = o.closing {
+        close_stroke(s, share);
+        return reorient_stroke(s, Orient { closing: None, ..o }, &o.contour_lengths(lens));
+    }
     if o.is_identity() {
         return;
     }
@@ -2944,9 +3029,15 @@ fn reorient_stroke(s: &mut StrokeLayer, o: Orient, lens: &[f64]) {
 /// subpath's ends (read with `at` where there are none) keep the values held past the first and
 /// last samples, and the step `flip` makes where the subpath turns back.
 fn folded<V: Copy>(points: &[(f64, V)], at: impl Fn(f64) -> V, flip: impl Fn(V) -> V) -> Vec<(f64, V)> {
-    if points.is_empty() {
-        return Vec::new();
-    }
+    let pts = with_end_samples(points, at);
+    let out = pts.iter().map(|&(t, v)| (t / 2.0, v));
+    let back = pts.iter().rev().map(|&(t, v)| (1.0 - t / 2.0, flip(v)));
+    out.chain(back).collect()
+}
+
+/// Samples along an open subpath with one at each of its ends, read with `at` where there is none.
+/// Empty for no samples.
+fn with_end_samples<V: Copy>(points: &[(f64, V)], at: impl Fn(f64) -> V) -> Vec<(f64, V)> {
     // An added end sample comes with a copy of the sample next to it, so the held value runs on its
     // own and does not change the curve through the samples.
     let mut pts = Vec::with_capacity(points.len() + 4);
@@ -2957,9 +3048,57 @@ fn folded<V: Copy>(points: &[(f64, V)], at: impl Fn(f64) -> V, flip: impl Fn(V) 
     if let Some(&last) = points.last().filter(|p| p.0 < 1.0) {
         pts.extend([last, (1.0, at(1.0))]);
     }
-    let out = pts.iter().map(|&(t, v)| (t / 2.0, v));
-    let back = pts.iter().rev().map(|&(t, v)| (1.0 - t / 2.0, flip(v)));
-    out.chain(back).collect()
+    pts
+}
+
+/// Fit the open subpath's samples into the first `share` of the closed outline.
+/// `closing_value` uses the first and last values to set the closing endpoint.
+fn closed_samples<V: Copy>(points: &[(f64, V)], at: impl Fn(f64) -> V, share: f64, closing_value: impl Fn(V, V) -> V) -> Vec<(f64, V)> {
+    let pts = with_end_samples(points, at);
+    let ends = pts.first().zip(pts.last()).map(|(first, last)| [(share, last.1), (1.0, closing_value(first.1, last.1))]);
+    pts.iter().map(|&(t, v)| (t * share, v)).chain(ends.into_iter().flatten()).collect()
+}
+
+/// Fit the stroke's profiles and along-path gradient into the first `share` of the closed outline.
+/// Return to their first values if the closing segment has length. Pen angles take the shortest turn.
+fn close_stroke(s: &mut StrokeLayer, share: f64) {
+    s.profile_start = 0.0;
+    if share >= 1.0 - 1e-12 {
+        return;
+    }
+    if s.path_gradient().is_some()
+        && s.gradient_mode == StrokeGradientMode::Along
+        && let Paint::Gradient(g) = &mut s.paint
+    {
+        g.gradient = closed_gradient(&g.gradient, share as f32);
+        g.swatch = None;
+    }
+    if let Some(p) = &mut s.profile {
+        let pts: Vec<(f64, (f64, f64))> = p.points.iter().map(|&(t, l, r)| (t, (l, r))).collect();
+        p.points = closed_samples(&pts, |f| p.at(f), share, |first, _| first).into_iter().map(|(t, (l, r))| (t, l, r)).collect();
+    }
+    for p in [&mut s.pressure, &mut s.tilt, &mut s.wheel].into_iter().flatten() {
+        p.points = closed_samples(&p.points, |f| p.at(f), share, |first, _| first);
+    }
+    for p in [&mut s.bearing, &mut s.rotation].into_iter().flatten() {
+        p.points = closed_samples(&p.points, |f| p.unwrapped_at(f), share, |first, last| first + 360.0 * ((last - first) / 360.0).round());
+    }
+}
+
+/// Fit the gradient along the first `share` of the outline and keep its stop links.
+/// Return to its first color along the closing segment.
+fn closed_gradient(g: &Gradient, share: f32) -> Gradient {
+    let mut out = g.unrolled().into_owned();
+    out.sort();
+    if let Some(links) = reflected_hue_links(g) {
+        restore_gradient_links(&mut out.stops, &links, g.method.is_classic(), (0.0, 1.0), false);
+    }
+    out.stops.iter_mut().for_each(|stop| stop.offset *= share);
+    if let (Some(first), Some(last)) = (out.stops.first().cloned(), out.stops.last().cloned()) {
+        out.stops.push(GradientStop { offset: share, midpoint: 0.5, ..last });
+        out.stops.push(GradientStop { offset: 1.0, ..first });
+    }
+    Gradient { spread: GradientSpread::Pad, repeats: 1, ..out }
 }
 
 /// A stroke read along its open subpath and back again, as [`out_and_back`] runs the subpath:
@@ -2995,7 +3134,7 @@ fn reverse_closed_offset(s: &mut StrokeLayer, seam: f64, orig_start: f64) {
 /// `n` with every stroke read along its subpaths turned as `o` says, and on a reversed open path
 /// its arrowheads swapped.
 fn reorient_strokes(n: &mut Node, o: Orient) {
-    if o.is_identity() {
+    if o.is_identity() && o.closing.is_none() {
         return;
     }
     let (lens, has_closed) = node_path(n)
@@ -3148,6 +3287,13 @@ fn match_counts(drawn: [usize; 2]) -> [u32; 2] {
     drawn.map(|n| u32::try_from(n).unwrap_or(u32::MAX))
 }
 
+/// Check the start and growth parts of a match without positional splits.
+fn growth_match_fits(m: &BlendMatch, drawn: [usize; 2]) -> bool {
+    let (fewer, more) = (drawn[0].min(drawn[1]), drawn[0].max(drawn[1]));
+    let parts_fit = if fewer == more { m.parts.is_empty() } else { growth_parts_fit(&m.parts, fewer, (more - fewer).min(MAX_GROWTH)) };
+    m.splits.iter().all(Vec::is_empty) && (m.start as usize) < more && parts_fit
+}
+
 impl<'a> Matcher<'a> {
     /// Indexes stored matches by contour, keeping the first entry for duplicates.
     fn with_stored(contours: &'a [BlendMatch]) -> Self {
@@ -3164,6 +3310,23 @@ impl<'a> Matcher<'a> {
         self.layout.push(match_counts(drawn));
         self.members.extend(members);
         at
+    }
+
+    /// The open contour runs out and back if it is straight or has a usable stored fold.
+    /// A stored fold must fit the side, picked starts, anchor counts, start, and growth.
+    fn runs_out_and_back(&self, at: u32, picked: [Option<u32>; 2], a: &SubPath, b: &SubPath) -> bool {
+        if lies_on_a_line(if a.closed { b } else { a }) {
+            return true;
+        }
+        let counts = [a, b].map(|sp| if sp.closed { sp.anchors.len() } else { folded_anchors(sp) });
+        self.stored.get(&at).is_some_and(|m| {
+            let same_side = match m.fold {
+                Some(BlendFold::First(_)) => !a.closed,
+                Some(BlendFold::Second(_)) => !b.closed,
+                None => false,
+            };
+            same_side && m.picked == picked && m.anchors == match_counts(counts) && growth_match_fits(m, counts)
+        })
     }
 
     /// The stored match for contour pair `at` with the same picked starts, counts, winding,
@@ -3203,7 +3366,8 @@ pub struct PathPair {
     /// Which prepared contours that only one key has run the other way in the ring steps nearer
     /// the other key ([`Self::turn_extras`]). Empty for a pair that does not step as rings.
     extras_turned: Vec<bool>,
-    /// Where each prepared contour turns back at the ends of an open key's line ([`out_and_back`]).
+    /// Where the ends of an open key's line are on each prepared contour that closed it
+    /// ([`out_and_back`], [`close_straight`]).
     folds: Vec<Option<FoldEnds>>,
     /// Whether a key's stroke stays as drawn on contours that turned ([`Self::keep_dashes`]).
     dashes_kept: bool,
@@ -3212,11 +3376,13 @@ pub struct PathPair {
     fold_fractions: Option<Vec<f64>>,
 }
 
-/// The ends of an open key's contour that runs out and back.
+/// The ends of an open key's contour that runs out and back, or closes with a straight segment.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct FoldEnds {
     /// The key with the open contour.
     side: Side,
+    /// Whether the contour runs out and back, not closed with a straight segment.
+    folded: bool,
     /// The prepared anchors at the two ends of its line.
     anchors: [usize; 2],
     /// The miter ratios of the closed key's contour at those anchors ([`miter_ratios`]).
@@ -3237,13 +3403,37 @@ impl FoldEnds {
             BlendFold::First(_) => (Side::A, a),
             BlendFold::Second(_) => (Side::B, b),
         };
-        Self { side, anchors: [0, folded.anchors.len() / 2], closed_miters: [None; 2] }
+        Self { side, folded: true, anchors: [0, folded.anchors.len() / 2], closed_miters: [None; 2] }
     }
 
-    /// The same ends once the contours have the anchors that `parts` lists ([`grow_by`]).
-    fn grown(mut self, parts: &(Vec<u32>, Vec<u32>)) -> Self {
-        let own = if self.side == Side::A { parts.0.as_slice() } else { parts.1.as_slice() };
-        own_after_growth(&mut self.anchors, None, [own, own]);
+    /// The ends of the one of `contours` that was open before a straight segment closed it, with
+    /// its own first anchor at `own`. `closings` says which one that is ([`close_open_side`]).
+    fn of_closing(closings: [Option<f64>; 2], own: [usize; 2], contours: [&SubPath; 2]) -> Option<Self> {
+        let key = closings.iter().position(Option::is_some)?;
+        let n = contours[key].anchors.len();
+        let side = if key == 0 { Side::A } else { Side::B };
+        Some(Self { side, folded: false, anchors: [own[key], (own[key] + n - 1) % n], closed_miters: [None; 2] })
+    }
+
+    /// The same ends once the contours have the anchors that `splits` ([`contours::split_contour`])
+    /// and `parts` ([`grow_by`]) list.
+    fn grown(mut self, splits: Option<&[Vec<BlendSplit>; 2]>, parts: &(Vec<u32>, Vec<u32>)) -> Self {
+        let key = usize::from(self.side == Side::B);
+        let own = [parts.0.as_slice(), parts.1.as_slice()][key];
+        for anchor in &mut self.anchors {
+            let mut at = [*anchor; 2];
+            own_after_growth(&mut at, splits, [own, own]);
+            *anchor = at[key];
+        }
+        self
+    }
+
+    /// The same ends once the front key's closed contour, of `n` anchors, runs the other way from
+    /// the same first anchor.
+    fn front_reversed(mut self, n: usize) -> Self {
+        if self.side == Side::B {
+            self.anchors = self.anchors.map(|i| (n - i) % n);
+        }
         self
     }
 
@@ -3421,9 +3611,22 @@ fn own_before_fold(sp: &SubPath, o: &Orient) -> usize {
     if o.reversed { sp.anchors.len().saturating_sub(1) } else { 0 }
 }
 
+/// Run open contour `open`, turned as `o` says, out and back ([`out_and_back`]) to pair with
+/// `closed`, from its end nearer the start of `closed` unless its start was `picked`. Returns the
+/// anchor that is its own first one.
+fn fold_beside(open: &mut SubPath, o: &mut Orient, closed: &SubPath, picked: bool) -> usize {
+    if !picked {
+        face_start(open, o, closed);
+    }
+    let own = own_before_fold(open, o);
+    out_and_back(open);
+    o.fold = Some(0.0);
+    own
+}
+
 /// Move each contour's own first anchor `own` past the anchors that `splits` and growth `parts`
 /// add before it.
-fn own_after_growth(own: &mut [usize; 2], splits: Option<&[Vec<crate::live::BlendSplit>; 2]>, parts: [&[u32]; 2]) {
+fn own_after_growth(own: &mut [usize; 2], splits: Option<&[Vec<BlendSplit>; 2]>, parts: [&[u32]; 2]) {
     for (i, own) in own.iter_mut().enumerate() {
         if let Some(splits) = splits {
             *own += splits[i].iter().take_while(|split| (split.segment as usize) < *own).count();
@@ -3490,9 +3693,16 @@ impl PathPair {
             // error away from the point.
             let points = (point_of(&sa), point_of(&sb));
             let can_align = points.0.is_none() && points.1.is_none();
-            let (mut oa, mut ob) = (Orient::of(&sa), Orient::of(&sb));
             let (ka, kb) = (la.filter(|l| l.0 == i).map(|l| l.1), lb.filter(|l| l.0 == i).map(|l| l.1));
             let explicit = ka.is_some() || kb.is_some();
+            let picked = [ka, kb].map(|k| k.map(|k| u32::try_from(k).unwrap_or(u32::MAX)));
+            // An open subpath paired with a closed one becomes a closed path: a straight line runs
+            // out and back below, and any other one closes here with a straight segment. A key
+            // that is a single point takes the other key's segments below.
+            let mixed = can_align && sa.closed != sb.closed && sa.anchors.len() > 1 && sb.anchors.len() > 1;
+            let folded = mixed && matcher.runs_out_and_back(at, picked, &sa, &sb);
+            let closings = if mixed && !folded { close_open_side(&mut sa, &mut sb) } else { [None; 2] };
+            let (mut oa, mut ob) = (Orient { closing: closings[0], ..Orient::of(&sa) }, Orient { closing: closings[1], ..Orient::of(&sb) });
             // Where each contour's own first anchor is, followed through the changes below.
             let mut own = [own_after_pick(&sa, ka), own_after_pick(&sb, kb)];
             if let Some((ta, tb)) = open_turns {
@@ -3514,42 +3724,26 @@ impl PathPair {
                     start_at(&mut sb, s);
                 }
             }
-            // A closed subpath paired with an open one: the open one becomes a closed path that runs
-            // along it and back, so every step keeps its closing segment and the closed one starts
-            // where the two match best. That path has no area, so the winding check is skipped. The
+            // A path that runs out and back has no area, so the winding check is skipped. The
             // open key's strokes run out and back with it. Unless the Blend tool clicked it, the open
             // one first runs from its end nearer the closed one's start, so its direction does not
-            // change the steps. A key that is a single point is not folded: it takes the other key's
-            // segments below.
-            let folded = can_align && sa.closed != sb.closed && sa.anchors.len() > 1 && sb.anchors.len() > 1;
-            let fold = if folded {
-                if !sa.closed {
-                    if ka.is_none() {
-                        face_start(&mut sa, &mut oa, &sb);
-                    }
-                    own[0] = own_before_fold(&sa, &oa);
-                    out_and_back(&mut sa);
-                    oa.fold = Some(0.0);
-                    Some(BlendFold::First(oa.reversed))
+            // change the steps.
+            let fold = folded.then(|| {
+                if sa.closed {
+                    own[1] = fold_beside(&mut sb, &mut ob, &sa, kb.is_some());
+                    BlendFold::Second(ob.reversed)
                 } else {
-                    if kb.is_none() {
-                        face_start(&mut sb, &mut ob, &sa);
-                    }
-                    own[1] = own_before_fold(&sb, &ob);
-                    out_and_back(&mut sb);
-                    ob.fold = Some(0.0);
-                    Some(BlendFold::Second(ob.reversed))
+                    own[0] = fold_beside(&mut sa, &mut oa, &sb, ka.is_some());
+                    BlendFold::First(oa.reversed)
                 }
-            } else {
-                None
-            };
-            let mut ends = fold.map(|f| FoldEnds::of(f, &sa, &sb));
+            });
+            let mut ends = fold.map(|f| FoldEnds::of(f, &sa, &sb)).or_else(|| FoldEnds::of_closing(closings, own, [&sa, &sb]));
             // A point supplies neither a winding nor a start for the other contour to match.
             // A contour of two anchors is aligned only where it can be matched by position. Two such
             // contours keep their starts and directions.
             let (fewer, more) = (sa.anchors.len().min(sb.anchors.len()), sa.anchors.len().max(sb.anchors.len()));
             let turns = fewer > 2 || (fewer == 2 && more > 2 && more <= contours::MAX_ANCHORS);
-            let align_closed = can_align && sa.closed && sb.closed && (folded || turns);
+            let align_closed = can_align && sa.closed && sb.closed && (mixed || turns);
             let area = |p: &SubPath, folded_side: bool| if align_closed && !folded_side { p.area() } else { 0.0 };
             let areas = [area(&sa, matches!(fold, Some(BlendFold::First(_)))), area(&sb, matches!(fold, Some(BlendFold::Second(_))))];
             let winding = areas.map(|a| (a > 0.0) as i8 - (a < 0.0) as i8);
@@ -3558,6 +3752,7 @@ impl PathPair {
                 ob.reverse();
                 reverse_closed(&mut sb);
                 own[1] = (sb.anchors.len() - own[1]) % sb.anchors.len();
+                ends = ends.map(|e| e.front_reversed(sb.anchors.len()));
             }
             let drawn = [sa.anchors.len(), sb.anchors.len()];
             let m = drawn[0].max(drawn[1]);
@@ -3565,7 +3760,6 @@ impl PathPair {
             // with the match. A picked start stays first, so only its splits or parts are stored.
             let matched = align_closed && !explicit;
             let anchors = match_counts(drawn);
-            let picked = [ka, kb].map(|k| k.map(|k| u32::try_from(k).unwrap_or(u32::MAX)));
             let stored = if align_closed { matcher.next(at, picked, anchors, winding, reversed, fold) } else { None };
             // Closed contours are matched by position, even with equal counts. Each is split
             // where the other has an unmatched anchor. Legacy equal-count rotations still fit
@@ -3585,8 +3779,9 @@ impl PathPair {
             }
             let m = if by_position.is_some() { sa.anchors.len() } else { m };
             let parts = (grow_by(&mut sa, m, given.filter(|_| drawn[0] < drawn[1])), grow_by(&mut sb, m, given.filter(|_| drawn[1] < drawn[0])));
-            own_after_growth(&mut own, by_position.as_ref().map(|m| &m.splits), [&parts.0, &parts.1]);
-            ends = ends.map(|e| e.grown(&parts));
+            let splits = by_position.as_ref().map(|m| &m.splits);
+            own_after_growth(&mut own, splits, [&parts.0, &parts.1]);
+            ends = ends.map(|e| e.grown(splits, &parts));
             // `grow` adds at most 20,000 anchors: a side still short then gets anchors of no
             // length at its end, so that pairing the anchors drops none of the other side's.
             pad(&mut sa, m);
@@ -3613,13 +3808,10 @@ impl PathPair {
             }
             let parts = if drawn[0] < drawn[1] { parts.0 } else { parts.1 };
             if matched || by_position.is_some() || (align_closed && !parts.is_empty()) {
-                // A stored start indexes the anchors after its stored splits.
-                let unsplit = |m: &BlendMatch| m.splits.iter().all(Vec::is_empty);
-                let stored = stored.filter(|m| matched && m.parts == parts && unsplit(m) && (drawn[0] == drawn[1] || !parts.is_empty()));
                 let r = if let Some(m) = &by_position {
                     m.start
                 } else if matched {
-                    stored.map(|m| m.start as usize).filter(|&s| s < sb.anchors.len()).unwrap_or_else(|| best_rotation(&sa, &sb))
+                    stored.filter(|m| growth_match_fits(m, drawn)).map(|m| m.start as usize).unwrap_or_else(|| best_rotation(&sa, &sb))
                 } else {
                     0
                 };
@@ -3627,6 +3819,7 @@ impl PathPair {
                     ob.rotate(arc_fraction(&sb, r));
                 }
                 if drawn[0] == drawn[1]
+                    && !mixed
                     && let Some(m) = &by_position
                     && !m.splits[0].is_empty()
                 {
@@ -3700,7 +3893,7 @@ impl PathPair {
     fn keep_dashes(&mut self, a: &Node, b: &Node) {
         for (o, key) in [(&mut self.orient.0, a), (&mut self.orient.1, b)] {
             if o.closed && o.fold.is_none() && !o.is_identity() && !dashes_turn(key, *o) {
-                *o = Orient::default();
+                *o = Orient { closing: o.closing, ..Orient::default() };
                 self.dashes_kept = true;
             }
         }
@@ -3952,8 +4145,10 @@ impl PathPair {
             && let Some((key, ..)) = node_path(base)
             && key.subpaths.len() == path.subpaths.len()
         {
-            for (sp, own) in path.subpaths.iter_mut().zip(&key.subpaths) {
-                if sp.closed && own.closed && sp.area() * own.area() < 0.0 {
+            for ((sp, own), ends) in path.subpaths.iter_mut().zip(&key.subpaths).zip(&self.folds) {
+                // A fill closes an open contour with the segment that closed it here.
+                let closes = own.closed || ends.is_some_and(|e| !e.folded);
+                if sp.closed && closes && sp.area() * closed_area(own) < 0.0 {
                     reverse_closed(sp);
                 }
             }
@@ -4071,8 +4266,9 @@ impl PathPair {
     }
 }
 
-/// Interpolate two paths anchor-by-anchor (see [`PathPair`]). At an exact key, equal-count
-/// contours that gained interpolation splits use their original anchors.
+/// Interpolate two paths anchor by anchor with [`PathPair`]. At an exact key, two closed contours
+/// with equal anchor counts recover their original anchors after splitting. A contour that was
+/// open keeps its generated anchors.
 pub fn lerp_path(a: &PathData, b: &PathData, t: f64) -> PathData {
     let pair = PathPair::new(a, b, (None, None));
     let mut path = pair.at(t);
@@ -5032,20 +5228,30 @@ impl PairGrowth {
             for (p, q) in ps.into_iter().zip(qs) {
                 let folds = p.closed != q.closed && [p, q].iter().all(|c| c.anchors.len() > 1 && point_of(c).is_none());
                 // A contour's anchors and segments once it is folded ([`out_and_back`]).
-                let sizes = |c: &SubPath| {
+                let folded = [p, q].map(|c| {
                     let n = c.anchors.len();
-                    if folds && !c.closed { (2 * n - 2, 2 * n - 2) } else { (n, c.segment_count()) }
-                };
-                let (p_size, q_size) = (sizes(p), sizes(q));
-                let (short, long) = if p_size.0 < q_size.0 { (p_size, q_size) } else { (q_size, p_size) };
-                self.anchors = self.anchors.saturating_add(long.0.saturating_sub(p.anchors.len().saturating_add(q.anchors.len())));
-                // `grow_by` adds at most 20,000 anchors.
-                work = work.saturating_add(short.1.saturating_mul((long.0 - short.0).min(20_000)));
+                    if folds && !c.closed { (folded_anchors(c), folded_anchors(c)) } else { (n, c.segment_count()) }
+                });
+                // A bent open contour closes with a straight segment instead, with a segment for
+                // each anchor ([`close_straight`]), but it can still fold in a saved blend. The
+                // larger of the two is counted.
+                let bent = folds && !lies_on_a_line(if p.closed { q } else { p });
+                let closed = if bent { [p, q].map(|c| (c.anchors.len(), c.anchors.len())) } else { folded };
+                let longest = folded[0].0.max(folded[1].0);
+                self.anchors = self.anchors.saturating_add(longest.saturating_sub(p.anchors.len().saturating_add(q.anchors.len())));
+                work = work.saturating_add(growth_work(folded).max(growth_work(closed)));
             }
             self.work = self.work.saturating_add(work);
             self.largest = self.largest.max(work);
         }
     }
+}
+
+/// The segments [`grow_by`] compares to give two paired contours, of these numbers of anchors and
+/// segments, as many anchors as each other. It adds at most 20,000 anchors.
+fn growth_work([p, q]: [(usize, usize); 2]) -> usize {
+    let (short, long) = if p.0 < q.0 { (p, q) } else { (q, p) };
+    short.1.saturating_mul((long.0 - short.0).min(20_000))
 }
 
 /// The contours of path or compound path `n` in the order [`node_path`] lists them; none for
@@ -7874,17 +8080,66 @@ fn edges_apart(a: &Node, b: &Node) -> f64 {
     across.hypot(down)
 }
 
-/// An upper bound on [`edges_apart`] when both keys turn by the same angle.
+/// An upper bound on [`edges_apart`] of the keys as they are and when both turn by the same angle.
 fn edges_apart_turned(a: &Node, b: &Node) -> f64 {
-    let Some((ba, bb)) = compared_bounds(a, b) else { return center_of(a).distance(center_of(b)) };
-    let (ca, cb) = (ba.center(), bb.center());
-    let centers = ca.distance(cb);
-    if let Some(residual) = moved_copy_residual(a, b, ca, cb) {
+    let Some(turned) = TurnedKeys::new(a, b) else { return center_of(a).distance(center_of(b)) };
+    let edges = match turned.residual {
         // Each axis can add at most the residual to the edge distance.
-        return centers + residual * std::f64::consts::SQRT_2;
+        Some(residual) => turned.centers + residual * std::f64::consts::SQRT_2,
+        None => (turned.centers + turned.reach) * std::f64::consts::SQRT_2,
+    };
+    turned.unturned.map_or(edges, |unturned| edges.max(unturned))
+}
+
+/// What limits how far apart the edges of two keys can get when both turn by the same angle.
+struct TurnedKeys {
+    /// The distance between the centers of the keys' bounds.
+    centers: f64,
+    /// [`moved_copy_residual`] of the keys.
+    residual: Option<f64>,
+    /// The most a turned edge adds to the distance between the centers, along either axis.
+    reach: f64,
+    /// [`edges_apart`] of the keys as they are, when they have bounds to compare only once they turn:
+    /// the distance between their centers, where a key without bounds counts from the origin.
+    unturned: Option<f64>,
+}
+
+impl TurnedKeys {
+    /// `None` when the keys have no bounds to compare at any angle ([`compared_bounds`]).
+    fn new(a: &Node, b: &Node) -> Option<Self> {
+        let [whole_a, whole_b] = [a, b].map(with_whole_overlaps);
+        let (ba, bb) = compared_bounds(whole_a.as_ref().unwrap_or(a), whole_b.as_ref().unwrap_or(b))?;
+        let (ca, cb) = (ba.center(), bb.center());
+        // An estimated and a measured overlap of the same shapes have different bounds.
+        let residual = if whole_a.is_some() == whole_b.is_some() { moved_copy_residual(a, b, ca, cb) } else { None };
+        let reach = |r: Rect| r.width().hypot(r.height()) / 2.0;
+        let (ra, rb) = (reach(ba), reach(bb));
+        // The turned bounds of a key hold its center, but those of an estimated overlap can lie
+        // anywhere within its reach.
+        let estimated = whole_a.is_some() || whole_b.is_some();
+        let reach = if estimated { ra + rb } else { ra.max(rb) };
+        // Members whose boxes share nothing as they are can share a box when they turn.
+        let unturned = (estimated && compared_bounds(a, b).is_none()).then(|| center_of(a).distance(center_of(b)));
+        Some(Self { centers: ca.distance(cb), residual, reach, unturned })
     }
-    let reach = |r: Rect| r.width().hypot(r.height()) / 2.0;
-    (centers + reach(ba).max(reach(bb))) * std::f64::consts::SQRT_2
+}
+
+/// `key` with each clipping path in it whose overlap is not measured clipping to all of its members
+/// instead. The box that such members share is only an estimate of their overlap
+/// ([`Node::clip_box`]), and it can grow when they turn. The box around all of them holds it at any angle.
+/// `None` when `key` has no such clipping path.
+fn with_whole_overlaps(key: &Node) -> Option<Node> {
+    let estimated =
+        |n: &Node| matches!(n.kind, NodeKind::Group { clip: false, .. }) && n.clips_by_overlap() && crate::hit::overlap_clip_box(n).is_none();
+    key.try_walk(&mut |n| if estimated(n) { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }).is_break().then(|| {
+        let mut whole = key.clone();
+        crate::placed_document::each_mut(&mut whole, &mut |n| {
+            if estimated(n) {
+                n.extras_mut().clip_intersect = false;
+            }
+        });
+        whole
+    })
 }
 
 /// The largest point mismatch after translating matching paths or groups by their center offset.
@@ -9094,7 +9349,8 @@ fn profile_weight(
         // A stroke against a stroke with no paint is not interpolated: the front key's stroke is
         // copied whole into every step, and a back key's stroke is hidden in the nearer key's row.
         match painted_against_none(source_paint(x), source_paint(y), 0.5) {
-            // An open front key blended with a closed one runs its stroke out and back, doubling it.
+            // An open front key blended with a closed one runs its stroke out and back at most,
+            // doubling it.
             Some(Side::B) => return if folds { ny.saturating_mul(2) } else { ny },
             Some(Side::A) => return nx.max(ny),
             None => {}
@@ -9183,7 +9439,17 @@ fn copied_profile_weight(ap: &Appearance) -> usize {
     profile_tuple_weight(tuples)
 }
 
-/// The most interior anchors a width profile can sample when two single contours fold together.
+/// The most anchors a step holds between contours `open` and `closed`. A straight line runs out and
+/// back ([`out_and_back`]). Any other open contour closes with a straight segment, and each contour
+/// then gains at most the anchors of the other, but a saved blend can still run it out and back
+/// ([`Matcher::runs_out_and_back`]).
+fn paired_with_closed(open: &SubPath, closed: &SubPath) -> usize {
+    let most = closed.anchors.len().max(folded_anchors(open));
+    if lies_on_a_line(open) { most } else { most.max(open.anchors.len().saturating_add(closed.anchors.len())) }
+}
+
+/// The most interior anchors a width profile can sample when an open single contour blends with a
+/// closed one.
 fn fold_profile_anchor_bound(a: &Node, b: &Node) -> usize {
     let (a, b) = (contours(a), contours(b));
     let ([a], [b]) = (a.as_slice(), b.as_slice()) else { return 0 };
@@ -9191,15 +9457,15 @@ fn fold_profile_anchor_bound(a: &Node, b: &Node) -> usize {
         return 0;
     }
     let (open, closed) = if a.closed { (b, a) } else { (a, b) };
-    let folded = open.anchors.len().saturating_mul(2).saturating_sub(2);
-    folded.max(closed.anchors.len()).saturating_sub(1).min(MAX_BLEND_PROFILE_POINTS)
+    paired_with_closed(open, closed).saturating_sub(1).min(MAX_BLEND_PROFILE_POINTS)
 }
 
 /// Whether keys `a` and `b` can hold a width profile that costs a step more or less once its stroke
 /// is turned along the pair's contours ([`reorient_strokes`]), so their steps are counted from the
 /// prepared pair. Only strokes of paths turn. Starting a closed contour elsewhere makes at most 8
 /// points of each point and 32 more for each key ([`reorient_profile_points`]). An open contour
-/// against a closed one first runs out and back ([`fold_stroke`]), so it makes at most 16 and 64.
+/// against a closed one first runs out and back ([`fold_stroke`]) or along a closing segment
+/// ([`close_stroke`]), so it makes at most 16 and 64.
 /// Folded profiles can also gain anchor readings. Reversing an open contour only moves its points.
 /// False for profiles that stay too short to cost anything, as the width presets do between closed keys.
 fn turning_can_cost(a: &Node, b: &Node) -> bool {
@@ -9240,7 +9506,10 @@ fn turning_can_cost(a: &Node, b: &Node) -> bool {
 fn can_start_elsewhere(a: &Node, b: &Node, starts: (Option<usize>, Option<usize>), stored: Option<&BlendPairMatches>) -> (bool, bool) {
     let picked = |s: Option<usize>| s.is_some_and(|s| s > 0);
     let one = |n: &Node| n.path_data().filter(|p| p.subpaths.len() == 1).and_then(|p| p.subpaths.first().cloned());
-    let kept = one(a).zip(one(b)).is_some_and(|(x, y)| {
+    let kept = one(a).zip(one(b)).is_some_and(|(mut x, mut y)| {
+        if x.closed != y.closed {
+            close_open_side(&mut x, &mut y);
+        }
         let counts = match_counts([x.anchors.len(), y.anchors.len()]);
         let winding = [&x, &y].map(|p| (p.area() > 0.0) as i8 - (p.area() < 0.0) as i8);
         let explicit = [(starts.0, &x), (starts.1, &y)].iter().any(|(s, p)| s.is_some_and(|s| s < p.anchors.len()));
@@ -9499,8 +9768,7 @@ pub fn blend_steps_at(keys: &[Arc<Node>], spec: &BlendSpec, scale: f64) -> Vec<u
 /// itself or in one in its keys: where the distance between the edges of two keys counts, and turning
 /// changes it or it counts only at a smaller scale.
 fn placing_changes_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>, scale: f64) -> bool {
-    let turning_changes =
-        |a: &Node, b: &Node| compared_bounds(a, b).is_some_and(|(ba, bb)| moved_copy_residual(a, b, ba.center(), bb.center()) != Some(0.0));
+    let turning_changes = |a: &Node, b: &Node| TurnedKeys::new(a, b).is_some_and(|turned| turned.residual != Some(0.0) || turned.unturned.is_some());
     let changes = |keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>| {
         matches!(spec.spacing, BlendSpacing::Distance(_))
             && keys.iter().zip(keys.iter().skip(1)).enumerate().any(|(i, (a, b))| {
@@ -9527,8 +9795,8 @@ fn placing_changes_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rai
 }
 
 /// The most anchor points that a step between `a` and `b`, paths or compound paths, can have. Two
-/// closed contours each gain at most the anchors of the other ([`contours::fits`]), and an open one runs
-/// out and back when it is paired with a closed one ([`out_and_back`]).
+/// closed contours each gain at most the anchors of the other ([`contours::fits`]), and an open one
+/// closes when it is paired with a closed one ([`paired_with_closed`]).
 pub fn most_step_anchors(a: &Node, b: &Node) -> usize {
     let (a, b) = (contours(a), contours(b));
     let most = |i: usize| match (a.get(i), b.get(i)) {
@@ -9536,8 +9804,8 @@ pub fn most_step_anchors(a: &Node, b: &Node) -> usize {
             let (m, n) = (p.anchors.len(), q.anchors.len());
             match (p.closed, q.closed) {
                 (true, true) => m.saturating_add(n),
-                (true, false) => m.max(n.saturating_mul(2)),
-                (false, true) => n.max(m.saturating_mul(2)),
+                (true, false) => paired_with_closed(q, p),
+                (false, true) => paired_with_closed(p, q),
                 (false, false) => m.max(n),
             }
         }
@@ -12588,6 +12856,307 @@ mod tests {
         assert_eq!(sorted(down.at(0.5)), sorted(up.at(0.5)), "the line's direction does not change the steps");
     }
 
+    /// A square with one side missing.
+    const THREE_SIDES: [(f64, f64); 4] = [(0.0, 0.0), (0.0, 100.0), (100.0, 100.0), (100.0, 0.0)];
+    /// The whole square, 300 pt to the right.
+    const FOUR_SIDES: [(f64, f64); 4] = [(300.0, 0.0), (300.0, 100.0), (400.0, 100.0), (400.0, 0.0)];
+
+    /// A bent open path closes with a straight segment against a closed one: three sides of a square
+    /// blend to the whole square as that square, in either key order, whichever way they are drawn,
+    /// with picked starts too, and when the open path ends where it starts.
+    #[test]
+    fn a_bent_open_key_closes_with_a_straight_segment() {
+        let mut backwards = THREE_SIDES;
+        backwards.reverse();
+        let mut around = THREE_SIDES.to_vec();
+        around.push(THREE_SIDES[0]);
+        let square = stroked_key(&FOUR_SIDES, true, |_| {});
+        let square = square.path_data().unwrap();
+        for (name, points, starts) in [
+            ("as drawn", THREE_SIDES.to_vec(), (None, None)),
+            ("backwards", backwards.to_vec(), (None, None)),
+            ("picked starts", THREE_SIDES.to_vec(), (Some(0), Some(0))),
+            ("a picked last anchor", backwards.to_vec(), (Some(3), Some(0))),
+            ("ends in one place", around, (None, None)),
+        ] {
+            let open = stroked_key(&points, false, |_| {});
+            let open = open.path_data().unwrap();
+            for (order, pair) in
+                [("open first", PathPair::new(open, square, starts)), ("closed first", PathPair::new(square, open, (starts.1, starts.0)))]
+            {
+                for t in [0.1, 0.5, 0.9] {
+                    let step = &pair.at(t).subpaths[0];
+                    assert!(step.closed, "{name}, {order}, at {t}: {step:?}");
+                    let area = step.area().abs();
+                    assert!((area - 10_000.0).abs() < 1.0, "{name}, {order}, at {t}: area {area}, {step:?}");
+                }
+            }
+        }
+    }
+
+    /// Three anchors of a circle, an open half of it, blend to a whole circle through shapes that
+    /// lie between the closed half and the circle in area, with no more anchors than counted.
+    #[test]
+    fn a_half_circle_opens_into_a_circle() {
+        let circle = shapes::ellipse(Rect::new(300.0, 0.0, 400.0, 100.0));
+        let mut half = shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 100.0));
+        half.subpaths[0].anchors.truncate(3);
+        half.subpaths[0].closed = false;
+        let key = |path: &PathData| Node::path(NodeId(1), path.clone(), Appearance::default_art());
+        let most = most_step_anchors(&key(&half), &key(&circle));
+        let whole = circle.subpaths[0].area().abs();
+        for (a, b) in [(&half, &circle), (&circle, &half)] {
+            let step = &PathPair::new(a, b, (None, None)).at(0.5).subpaths[0];
+            let area = step.area().abs();
+            assert!(area > whole * 0.55 && area < whole * 0.95, "area {area} of {whole}: {step:?}");
+            assert!(step.anchors.len() <= most, "{} anchors, {most} counted", step.anchors.len());
+        }
+    }
+
+    /// The width profile and pen pressure of a bent open key run along its own segments, and go
+    /// back to their first values along the segment that closes it, with the open key first or last.
+    #[test]
+    fn an_open_keys_widths_and_pressure_run_along_its_own_segments() {
+        let open = stroked_key(&THREE_SIDES, false, |s| {
+            s.profile = Some(WidthProfile::taper_end());
+            s.pressure = Some(PressureProfile { points: vec![(0.0, 1.0), (1.0, 0.0)] });
+        });
+        let square = stroked_key(&FOUR_SIDES, true, |_| {});
+        for (a, b, t) in [(&open, &square, 0.001), (&square, &open, 0.999)] {
+            let step = Lerp::new(a, b, (None, None)).at(t);
+            let stroke = step.appearance.stroke().unwrap();
+            for (point, want) in THREE_SIDES.map(Point::from).into_iter().zip([1.0, 2.0 / 3.0, 1.0 / 3.0, 0.0]) {
+                let at = farthest_anchor(&step, |p| -p.distance(point)).1;
+                let (width, pressure) = (stroke.profile.as_ref().unwrap().at(at).0, stroke.pressure.as_ref().unwrap().at(at));
+                assert!((width - want).abs() < 0.02, "width {width} at {point:?}, expected {want}: {:?}", stroke.profile);
+                assert!((pressure - want).abs() < 0.02, "pressure {pressure} at {point:?}, expected {want}: {:?}", stroke.pressure);
+            }
+        }
+    }
+
+    /// A short closing segment still returns to the first width.
+    #[test]
+    fn a_short_closing_segment_returns_to_the_first_width() {
+        let points = [(0.0, 0.0), (0.0, 100.0), (100.0, 100.0), (100.0, 0.0), (1e-4, 0.0)];
+        let mut open = stroked_key(&points, false, |s| {
+            s.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 2.0), (1.0, 3.0, 4.0)] });
+        });
+        let mut contour = open.path_data().unwrap().subpaths[0].clone();
+        let share = close_straight(&mut contour);
+        assert!(share > 1.0 - 1e-6 && share < 1.0);
+        let stroke = open.appearance.stroke_mut().unwrap();
+        close_stroke(stroke, share);
+        let profile = stroke.profile.as_ref().unwrap();
+        assert_eq!(profile.at(share), (3.0, 4.0));
+        assert_eq!(profile.points.last(), Some(&(1.0, 1.0, 2.0)));
+    }
+
+    /// Closing a bent open contour with coincident ends keeps its original width samples.
+    #[test]
+    fn closing_a_bent_open_contour_with_coincident_ends_keeps_its_widths() {
+        let points = [(0.0, 0.0), (0.0, 100.0), (100.0, 100.0), (0.0, 0.0)];
+        let samples = vec![(0.0, 1.0, 2.0), (0.5, 2.0, 3.0), (1.0, 3.0, 4.0)];
+        let mut open = stroked_key(&points, false, |s| {
+            s.profile = Some(WidthProfile { points: samples.clone() });
+        });
+        let mut contour = open.path_data().unwrap().subpaths[0].clone();
+        let share = close_straight(&mut contour);
+        assert_eq!(share, 1.0);
+        assert!(contour.closed);
+        let stroke = open.appearance.stroke_mut().unwrap();
+        close_stroke(stroke, share);
+        assert_eq!(stroke.profile.as_ref().unwrap().points, samples);
+    }
+
+    /// The closing segment takes a short turn back to the first bearing and rotation.
+    #[test]
+    fn an_open_keys_pen_angles_take_the_short_turn_on_the_closing_segment() {
+        let mut open = stroked_key(&THREE_SIDES, false, |s| {
+            let angle = AngleProfile { points: vec![(0.0, 0.0), (1.0, 350.0)] };
+            s.bearing = Some(angle.clone());
+            s.rotation = Some(angle);
+        });
+        let stroke = open.appearance.stroke_mut().unwrap();
+        close_stroke(stroke, 0.75);
+        for angle in [&stroke.bearing, &stroke.rotation] {
+            let angle = angle.as_ref().unwrap();
+            assert_eq!([0.0, 0.75, 0.875, 1.0].map(|t| angle.unwrapped_at(t)), [0.0, 350.0, 355.0, 360.0]);
+        }
+    }
+
+    /// A bent open contour that is a hole in a filled key stays a hole in the steps beside that key,
+    /// also when they take the stroke of the other key, whose inner contour runs the other way.
+    #[test]
+    fn an_open_hole_stays_a_hole_beside_its_key() {
+        let key = |x: f64, inner: &[(f64, f64)], closed: bool, stroke: Paint| {
+            let outer = shapes::rectangle(Rect::new(x, 0.0, x + 100.0, 100.0)).subpaths[0].clone();
+            let mut inner: Vec<Point> = inner.iter().map(|&(px, py)| Point::new(x + px, py)).collect();
+            // The inner contour of the open key runs against the outer one, that of the other key with it.
+            if (SubPath::polyline(&inner, true).area() * outer.area() > 0.0) != closed {
+                inner.reverse();
+            }
+            let path = PathData::new(vec![outer, SubPath::polyline(&inner, closed)]);
+            let mut node = Node::path(NodeId(1), path, Appearance::basic(Paint::solid(Color::BLACK), stroke, 2.0));
+            if let NodeKind::Path { rule, .. } = &mut node.kind {
+                *rule = FillRule::NonZero;
+            }
+            node.appearance.stroke_mut().unwrap().gradient_mode = StrokeGradientMode::Along;
+            node
+        };
+        let bent = [(30.0, 30.0), (70.0, 30.0), (50.0, 70.0)];
+        let open = key(0.0, &bent, false, Paint::solid(Color::BLACK));
+        let closed = key(300.0, &bent, true, Paint::Gradient(Box::new(GradientPaint::new(Gradient::default()))));
+        for (a, b, t) in [(&open, &closed, 0.25), (&closed, &open, 0.75)] {
+            let step = Lerp::new(a, b, (None, None)).at(t);
+            let [outer, inner] = step.path_data().unwrap().subpaths.as_slice() else { panic!("two contours: {step:?}") };
+            assert!(outer.area() * inner.area() < 0.0, "the inner contour is a hole at {t}: {step:?}");
+        }
+    }
+
+    /// A gradient along a bent open key keeps its colors on the key's own segments and goes back to
+    /// its first color along the closing one, one that reflects included.
+    #[test]
+    fn a_gradient_along_an_open_key_goes_back_on_the_closing_segment() {
+        let stops = vec![GradientStop::new(0.25, Color::BLACK), GradientStop::new(0.75, Color::WHITE)];
+        let plain = Gradient::new(GradientKind::Linear, stops);
+        let reflecting = Gradient { spread: GradientSpread::Reflect, repeats: 3, ..plain.clone() };
+        for g in [plain, reflecting] {
+            let closed = closed_gradient(&g, 0.75);
+            let same = |at: f32, of: f64| {
+                let (got, want) = (closed.sample(at).0.to_rgb(), g.sample(g.spread_param(of) as f32).0.to_rgb());
+                let [r, g, b] = [0, 1, 2].map(|i| (got[i] - want[i]).abs());
+                assert!(r.max(g).max(b) < 1e-3, "{got:?} at {at}, expected {want:?}: {closed:?}");
+            };
+            for of in [0.05, 0.3, 0.5, 0.62, 0.95] {
+                same(0.75 * of as f32, of);
+            }
+            same(0.7501, 1.0);
+            same(1.0, 0.0);
+        }
+    }
+
+    /// A reflecting hue gradient keeps its stop inks when the contour closes.
+    #[test]
+    fn closing_a_reflecting_hue_gradient_keeps_linked_stops() {
+        let linked = |offset, color, swatch: &str, tint, plates| GradientStop {
+            swatch: Some(swatch.into()),
+            tint,
+            plates: Some(plates),
+            ..GradientStop::new(offset, color)
+        };
+        let first = linked(0.0, Color::rgb(1.0, 0.0, 0.0), "Red", 0.25, [0.0, 0.7, 1.0, 0.0]);
+        let last = linked(1.0, Color::rgb(0.0, 0.0, 1.0), "Blue", 0.75, [1.0, 0.8, 0.0, 0.0]);
+        let g = Gradient {
+            method: GradientMethod::HueClockwise,
+            spread: GradientSpread::Reflect,
+            repeats: 2,
+            ..Gradient::new(GradientKind::Linear, vec![first.clone(), last.clone()])
+        };
+        let closed = closed_gradient(&g, 0.75);
+        let reflected = closed.stops.iter().find(|s| s.offset == 0.375).unwrap();
+        for (actual, expected) in [(closed.stops.first().unwrap(), &first), (reflected, &last), (closed.stops.last().unwrap(), &first)] {
+            assert_eq!((&actual.swatch, actual.tint, actual.plates), (&expected.swatch, expected.tint, expected.plates));
+        }
+    }
+
+    /// Exact dashes of a bent open key started elsewhere move by its place along the closed outline.
+    #[test]
+    fn an_open_keys_dashes_move_by_the_closed_outline() {
+        let dash = Dash { pattern: vec![7.0, 6.0], offset: 0.0, align_corners: false };
+        let open = stroked_key(&THREE_SIDES, false, |s| s.dash = Some(dash.clone()));
+        let square = stroked_key(&FOUR_SIDES, true, |_| {});
+        // The open key starts at its last anchor, 300 pt along an outline of 400 pt.
+        let blend = Lerp::new(&square, &open, (Some(0), Some(3)));
+        let turned = blend.b.appearance.stroke().unwrap().dash.as_ref().unwrap();
+        assert_eq!(turned.pattern, dash.pattern);
+        assert!((turned.offset.rem_euclid(13.0) - 300.0_f64.rem_euclid(13.0)).abs() < 1e-6, "{turned:?}");
+    }
+
+    /// A valid saved match folds a bent open key on either side, including when it needs growth.
+    /// An invalid saved match gives the same matches as a fresh blend.
+    #[test]
+    fn a_saved_blend_keeps_running_a_bent_open_key_out_and_back() {
+        let key = |id: u64, points: &[(f64, f64)], closed: bool| {
+            let mut key = stroked_key(points, closed, |_| {});
+            key.id = NodeId(id);
+            Arc::new(key)
+        };
+        let bent = [(0.0, 0.0), (0.0, 100.0), (100.0, 100.0)];
+        let area = |path: &PathData| path.subpaths[0].area().abs();
+        for (keys, fold) in [
+            ([key(1, &bent, false), key(2, &FOUR_SIDES, true)], BlendFold::First(false)),
+            ([key(1, &FOUR_SIDES, true), key(2, &bent, false)], BlendFold::Second(false)),
+        ] {
+            let plain = BlendSpec::default();
+            let fresh = blend_matches(&keys, &plain);
+            assert_eq!(fresh[0].contours[0].fold, None);
+            let counts = keys.each_ref().map(|k| k.path_data().unwrap().subpaths[0].anchors.len() as u32);
+            assert_eq!(fresh[0].contours[0].anchors, counts);
+            let mut spec = BlendSpec { matches: fresh.clone(), ..Default::default() };
+            let stored = BlendMatch {
+                contour: 0,
+                picked: [None; 2],
+                anchors: [4, 4],
+                start: 0,
+                reversed: false,
+                winding: None,
+                fold: Some(fold),
+                parts: vec![],
+                splits: Default::default(),
+            };
+            spec.matches[0].contours = vec![stored.clone()];
+            let kept = &blend_matches(&keys, &spec)[0].contours[0];
+            assert_eq!((kept.fold, kept.anchors, kept.start), (stored.fold, stored.anchors, stored.start));
+            // The path out and back has no area of its own, so half of it and half of the square
+            // enclose less than half of the closed corner and half of the square.
+            let (folded, closed) = (area(&middle_step(&keys, &spec)), area(&middle_step(&keys, &plain)));
+            assert!((folded - 5_000.0).abs() < 1.0, "{folded}");
+            assert!(closed > 1.2 * folded, "{closed}, {folded}");
+
+            spec.matches[0].contours[0].start = 4;
+            assert_eq!(blend_matches(&keys, &spec), fresh);
+
+            spec.matches[0].contours[0] = stored.clone();
+            spec.matches[0].contours[0].splits[0].push(BlendSplit { segment: 0, at: 0.5 });
+            assert_eq!(blend_matches(&keys, &spec), fresh);
+
+            let mut grown_keys = keys;
+            let closed_side = usize::from(matches!(fold, BlendFold::First(_)));
+            let mut five_sides = FOUR_SIDES.to_vec();
+            five_sides.push((350.0, 0.0));
+            grown_keys[closed_side] = key(closed_side as u64 + 1, &five_sides, true);
+            let fresh = blend_matches(&grown_keys, &plain);
+            spec.matches = fresh.clone();
+            let mut stored = BlendMatch { start: 4, parts: vec![2, 1, 1, 1], ..stored };
+            stored.anchors[closed_side] = 5;
+            spec.matches[0].contours = vec![stored.clone()];
+            let grown = &blend_matches(&grown_keys, &spec)[0].contours[0];
+            assert_eq!((grown.fold, grown.start, &grown.parts), (stored.fold, stored.start, &stored.parts));
+
+            spec.matches[0].contours[0].parts[0] = 3;
+            assert_eq!(blend_matches(&grown_keys, &spec), fresh);
+
+            spec.matches[0].contours[0].parts.clear();
+            assert_eq!(blend_matches(&grown_keys, &spec), fresh);
+        }
+    }
+
+    /// Only the handles that draw the open cubic affect whether it lies on a line.
+    #[test]
+    fn a_two_anchor_cubic_ignores_its_undrawn_handles_when_checking_for_a_line() {
+        let cubic = |y| {
+            SubPath::new(
+                vec![
+                    Anchor::with_handles(Point::new(0.0, 0.0), Point::new(-20.0, -20.0), Point::new(30.0, y)),
+                    Anchor::with_handles(Point::new(100.0, 0.0), Point::new(70.0, y), Point::new(120.0, -20.0)),
+                ],
+                false,
+            )
+        };
+        assert!(!lies_on_a_line(&cubic(20.0)));
+        assert!(lies_on_a_line(&cubic(0.0)));
+    }
+
     /// A line's pen pressure, blended to a square, runs out along the line and back, so the steps
     /// beside the line match its pressure at each end, whichever way the line was drawn.
     #[test]
@@ -13137,7 +13706,7 @@ mod tests {
     fn fold_ends_share_corners_only_with_connected_anchors() {
         let points = [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 0.0)];
         let contour = SubPath::polyline(&points.map(Point::from), true);
-        let ends = FoldEnds { side: Side::A, anchors: [0, 2], closed_miters: [None; 2] };
+        let ends = FoldEnds { side: Side::A, folded: true, anchors: [0, 2], closed_miters: [None; 2] };
         let ratios = miter_ratios(&contour);
         assert_eq!(ratios[0], ratios[3]);
         assert_eq!(ends.corners(&contour), vec![Some(0), None, Some(1), None, None, None, Some(0)]);
@@ -13187,7 +13756,7 @@ mod tests {
         assert!(limits[0] > ratio && limits[1] > ratio && limits[2] < ratio, "end {ratio}, limits {limits:?}");
     }
 
-    /// The steps beside an open key are beveled where its line turns back and keep the miter of
+    /// The steps beside an open key are beveled at the ends of its line and keep the miter of
     /// the key's own corner. A step near the closed key keeps the stroke's miter limit, and so
     /// does a stroke with round joins.
     #[test]
@@ -13218,7 +13787,20 @@ mod tests {
         let line = stroked_key(&[(1.0005, 0.0), (0.0, 1.0), (0.0, 0.5)], false, |_| {});
         let closed = stroked_key(&[(1.0005, 0.0), (0.0, 1.0), (0.0, 0.5), (0.0, -1.0)], true, |_| {});
         let closed = closed.path_data().unwrap();
-        let pair = PathPair::new(line.path_data().unwrap(), closed, (Some(0), Some(0)));
+        // A saved match keeps the bent line running out and back.
+        let stored = [BlendMatch {
+            contour: 0,
+            picked: [Some(0); 2],
+            anchors: [4, 4],
+            start: 0,
+            reversed: false,
+            winding: None,
+            fold: Some(BlendFold::First(false)),
+            parts: vec![],
+            splits: Default::default(),
+        }];
+        let mut matcher = Matcher::with_stored(&stored);
+        let pair = PathPair::with_open_turns(line.path_data().unwrap(), closed, (Some(0), Some(0)), None, None, &mut matcher);
         let step = pair.at(0.5);
         let ratios = miter_ratios(&step.subpaths[0]);
         let (end, corner) = (ratios[0].unwrap(), ratios[1].unwrap());
@@ -13229,7 +13811,7 @@ mod tests {
     /// A fold end shorter than the kept corner stays mitered while the longer end is beveled.
     #[test]
     fn a_shorter_fold_end_does_not_keep_a_longer_end_mitered() {
-        let ends = FoldEnds { side: Side::A, anchors: [0, 2], closed_miters: [None; 2] };
+        let ends = FoldEnds { side: Side::A, folded: true, anchors: [0, 2], closed_miters: [None; 2] };
         let miters = FoldMiters { ratios: vec![Some(1.9), Some(2.0), Some(2.001)], ends: Some((ends, vec![Some(0), None, Some(1)])) };
         let limit = PathPair::fold_miter_limit(&[miters], 0.5, 4.0, [None, Some(4.0)]);
         assert!((2.0..2.001).contains(&limit), "miter limit {limit}");
@@ -14119,7 +14701,8 @@ mod tests {
     }
 
     /// Every contour of a step starts where the nearer key's own contour does, and runs its way,
-    /// where the contours start apart: split ones, folded ones, and ones without a partner.
+    /// where the contours start apart: split ones, open ones that were closed or folded, and ones
+    /// without a partner.
     #[test]
     fn steps_next_to_a_key_start_contours_that_start_apart_where_the_key_does() {
         let disk = |x: f64| Rect::new(x - 100.0, -100.0, x + 100.0, 100.0);
@@ -14129,8 +14712,8 @@ mod tests {
             sp.anchors.rotate_left(turn);
             sp
         };
-        let line = |x: f64, back: bool| {
-            let mut points = [Point::new(x, 0.0), Point::new(x + 90.0, 0.0), Point::new(x + 90.0, 40.0)];
+        let line = |x: f64, height: f64, back: bool| {
+            let mut points = [Point::new(x, 0.0), Point::new(x + 50.0, 0.0), Point::new(x + 90.0, height)];
             if back {
                 points.reverse();
             }
@@ -14146,8 +14729,10 @@ mod tests {
         };
         for (name, a, b) in [
             ("split", key(pies().to_vec()), key(circles().to_vec())),
-            ("folded", key(vec![rect(0.0, 0), rect(200.0, 0)]), key(vec![rect(0.0, 1), line(200.0, false)])),
-            ("folded from its end", key(vec![rect(0.0, 0), rect(200.0, 0)]), key(vec![rect(0.0, 1), line(200.0, true)])),
+            ("closed", key(vec![rect(0.0, 0), rect(200.0, 0)]), key(vec![rect(0.0, 1), line(200.0, 40.0, false)])),
+            ("closed, drawn backwards", key(vec![rect(0.0, 0), rect(200.0, 0)]), key(vec![rect(0.0, 1), line(200.0, 40.0, true)])),
+            ("folded", key(vec![rect(0.0, 0), rect(200.0, 0)]), key(vec![rect(0.0, 1), line(200.0, 0.0, false)])),
+            ("folded from its end", key(vec![rect(0.0, 0), rect(200.0, 0)]), key(vec![rect(0.0, 1), line(200.0, 0.0, true)])),
             ("no partner", key(vec![rect(0.0, 0), rect(200.0, 0), rect(400.0, 0)]), key(vec![rect(0.0, 1), rect(200.0, 2)])),
         ] {
             for (way, x, y) in [("in order", &a, &b), ("swapped", &b, &a)] {
@@ -14465,7 +15050,7 @@ mod tests {
 
     fn check_fold_direction_change(open_second: bool) {
         let open = |first, last| {
-            let points = [Point::new(first, 0.0), Point::new(40.0, 50.0), Point::new(last, 0.0)];
+            let points = [Point::new(first, 0.0), Point::new(40.0, 0.0), Point::new(last, 0.0)];
             Arc::new(Node::path(NodeId(1), PathData::single(SubPath::polyline(&points, false)), Appearance::default_art()))
         };
         let points = [Point::new(0.0, 0.0), Point::new(50.0, 0.0), Point::new(100.0, 0.0), Point::new(100.0, 100.0), Point::new(0.0, 100.0)];
@@ -16584,6 +17169,53 @@ mod tests {
     }
 
     #[test]
+    fn an_estimated_overlap_of_clipping_members_counts_the_steps_that_turning_makes() {
+        // The live effect keeps the overlap from being measured, so the box its members share counts.
+        let key = |bars: [Rect; 2], by: f64| {
+            let bars = bars.map(|bar| Arc::new(Node::path(NodeId(1), shapes::rectangle(bar), Appearance::default())));
+            let mut mask = Node::group(NodeId(3), bars.to_vec());
+            mask.extras_mut().clip_intersect = true;
+            mask.appearance.effects.push(crate::Effect { id: "stylize.feather".into(), params: serde_json::json!({}), visible: true });
+            let art = Node::path(NodeId(4), shapes::rectangle(Rect::new(-600.0, -600.0, 600.0, 600.0)), Appearance::default_art());
+            let mut key = Node::new(NodeId(5), NodeKind::Group { children: vec![Arc::new(mask), Arc::new(art)], clip: true });
+            key.transform(Affine::translate((by, 0.0)), false);
+            key
+        };
+        let cross = |half: f64| [Rect::new(-half, -1.0, half, 1.0), Rect::new(-1.0, -half, 1.0, half)];
+        let apart = [Rect::new(-500.0, -1.0, 500.0, 1.0), Rect::new(-500.0, 9.0, 500.0, 11.0)];
+        let spec = BlendSpec { spacing: BlendSpacing::Distance(10.0), ..Default::default() };
+        let steps = |keys: [Node; 2]| {
+            let turned = keys.clone().map(|mut key| {
+                key.transform(craft_geom::rotate_deg(45.0), false);
+                Arc::new(key)
+            });
+            let keys = keys.map(Arc::new);
+            (blend_steps(&keys, &spec)[0], blend_steps(&turned, &spec)[0], blend_steps_at(&keys, &spec, 1.0)[0])
+        };
+
+        let (level, turned, most) = steps([key(cross(500.0), 0.0), key(cross(5.0), 0.0)]);
+        assert_eq!(level, 0, "the bars of both keys share the same box");
+        assert!(turned > 40 && most >= turned, "{turned} steps, at most {most}");
+
+        // The boxes of these bars share nothing until the bars turn.
+        let keys = [key(apart, 0.0), key(apart, 100.0)];
+        assert!(keys.iter().all(|key| key.geometric_bounds().is_none()));
+        assert_eq!(steps(keys), (0, 9, 9));
+
+        // As they are, a key of such bars has no bounds, so its distance to a key that has them counts from the origin.
+        let bars = || key([Rect::new(-10.0, -1.0, 10.0, 1.0), Rect::new(-10.0, 9.0, 10.0, 11.0)], 1000.0);
+        let square = || Node::path(NodeId(6), shapes::rectangle(Rect::new(999.0, -1.0, 1001.0, 1.0)), Appearance::default());
+        assert_eq!(steps([bars(), square()]), (99, 0, 99));
+        assert_eq!(steps([square(), bars()]), (99, 0, 99), "reversed");
+
+        // Members that clip together are left as they are.
+        let mut union = key(cross(500.0), 0.0);
+        assert!(with_whole_overlaps(&union).is_some());
+        crate::placed_document::each_mut(&mut union, &mut |n| n.extras_mut().clip_intersect = false);
+        assert!(with_whole_overlaps(&union).is_none());
+    }
+
+    #[test]
     fn turning_a_nested_distance_blend_keeps_the_outer_step_count() {
         let children = square_and_diamond_keys().map(Arc::new).to_vec();
         let inner = BlendSpec { spacing: BlendSpacing::Distance(0.01), ..Default::default() };
@@ -17330,7 +17962,7 @@ mod tests {
         }
 
         for reversed in [false, true] {
-            let turned = reorient_profile_points(&a, Orient { start: 0.4, reversed, closed: true, fold: None });
+            let turned = reorient_profile_points(&a, Orient { start: 0.4, reversed, closed: true, ..Orient::default() });
             assert!(turned.smooth_seam(), "{turned:?}");
             for u in [0.05, 0.3, 0.7, 0.95] {
                 let from = if reversed { 0.4 - u } else { 0.4 + u };
@@ -17671,10 +18303,10 @@ mod tests {
         assert_eq!(step_costs(&short, &BlendSpec { starts: vec![], ..turned_spec(2) }), vec![1 + profile_tuple_weight(1024 + 60)]);
     }
 
-    /// The profile of an open key against a closed one, which already runs out and back in the
-    /// prepared pair, is charged for those points once.
+    /// The profile of an open key against a closed one, which already runs along the closing segment
+    /// in the prepared pair, is charged for its points once, not as if it still had to run back.
     #[test]
-    fn a_folded_profile_is_charged_once() {
+    fn a_closed_up_profile_is_charged_once() {
         let mut back = profiled_square(0, &zigzag_profile(2), 0.0);
         let stroke = back.appearance.stroke_mut().unwrap();
         stroke.paint = Paint::None;
@@ -17686,7 +18318,7 @@ mod tests {
         }
         let step = Lerp::new(&back, &front, (None, None)).at(0.5);
         let drawn = step.appearance.stroke().unwrap().profile.as_ref().unwrap().points.len();
-        assert!((2 * points..2 * points + 100).contains(&drawn), "{drawn}");
+        assert!((points..points + 100).contains(&drawn), "{drawn}");
         let cost = profile_tuple_weight(drawn);
         assert_eq!(step_costs(&[Arc::new(back), Arc::new(front)], &BlendSpec::default()), vec![1 + cost]);
     }
@@ -17707,15 +18339,15 @@ mod tests {
         assert_eq!(step_costs(&[Arc::new(line), Arc::new(polygon)], &spec), vec![1 + cost]);
     }
 
-    /// A short profile of an open key gains points both when it runs out and back against a closed
-    /// key and when that key's start cuts it, which together can cost something.
+    /// A short profile of an open key gains points both when a segment closes the key against a
+    /// closed one and when that key's start cuts it, which together can cost something.
     #[test]
-    fn a_short_folded_profile_is_charged_for_the_points_it_gains() {
+    fn a_short_closed_up_profile_is_charged_for_the_points_it_gains() {
         let mut closed = profiled_square(0, &zigzag_profile(2), 0.0);
         closed.appearance.stroke_mut().unwrap().profile = None;
-        let profile = WidthProfile { points: (1..=7).map(|i| (f64::from(i) / 8.0, 1.0 + f64::from(i % 2), 1.0)).collect() };
+        let profile = WidthProfile { points: (1..=20).map(|i| (f64::from(i) / 21.0, 1.0 + f64::from(i % 2), 1.0)).collect() };
         let mut open = profiled_square(1, &profile, 0.0);
-        // Its ends are away from the closed key's start, so the folded path starts along it.
+        // Its ends are away from the closed key's start, so the closed path starts along it.
         if let NodeKind::Path { path, .. } = &mut open.kind {
             let around = [(110.0, 10.0), (110.0, 0.0), (100.0, 0.0), (100.0, 10.0), (109.0, 10.0)];
             *path = PathData::single(SubPath::polyline(&around.map(Point::from), false));
@@ -20854,7 +21486,7 @@ mod tests {
         assert_eq!(kind_weight(&repeater(Some(letters))), bare + anchors + contours);
     }
 
-    /// An open path shared among closed ones runs out and back in every pair, which counts toward
+    /// An open path shared among closed ones can run out and back in every pair, which counts toward
     /// the size of a step.
     #[test]
     fn folded_contours_count_toward_the_shared_weight() {
@@ -20877,7 +21509,11 @@ mod tests {
         let nested = group_of(vec![group_of((0..60).map(|i| zigzag(f64::from(i), 2)).collect()), zigzag(0.0, 3)]);
         let mut growth = PairGrowth::default();
         growth.add(&nested, &filled_square(0.0, 0.0, 2.0));
-        assert_eq!((growth.anchors, growth.work), (0, 60 * 2 * 2), "two anchors run out and back as two segments, three as four");
+        assert_eq!((growth.anchors, growth.work), (0, 60 * 2 * 2 + 3), "two anchors run out and back as two segments, three close as three");
+        // Three anchors run out and back as the square's four, but they gain one once they close.
+        growth = PairGrowth::default();
+        growth.add(&zigzag(0.0, 3), &filled_square(0.0, 0.0, 2.0));
+        assert_eq!((growth.anchors, growth.work), (0, 3), "the larger of the two is counted");
         growth = PairGrowth::default();
         growth.add(&nested, &open);
         assert_eq!((growth.anchors, growth.work, growth.largest), (0, 60 * 148 + 2 * 147, 2 * 147), "open contours do not fold against each other");

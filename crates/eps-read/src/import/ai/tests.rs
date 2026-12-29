@@ -24707,7 +24707,13 @@ pub(super) fn blend_record(ids: &[char]) -> String {
 /// [`blend_record`] with the spacing `spacing` at word 1 (0 Smooth Color, 1 Specified Steps, 2
 /// Specified Distance), the distance `distance` at word 2 and `steps` at word 4.
 fn blend_record_spaced(ids: &[char], spacing: u32, distance: f32, steps: u32) -> String {
-    let mut words: Vec<u32> = vec![u32::from_le_bytes(*b"DCBA"), spacing, distance.to_bits(), 0, steps, 0, 0, 0, 0, 0, ids.len() as u32];
+    blend_record_turned(ids, spacing, distance, steps, 0)
+}
+
+/// [`blend_record_spaced`] with the orientation `turned` at word 5: 0 for Align to Page, the bits of
+/// a 32-bit float of 8 or more for Align to Path.
+fn blend_record_turned(ids: &[char], spacing: u32, distance: f32, steps: u32, turned: u32) -> String {
+    let mut words: Vec<u32> = vec![u32::from_le_bytes(*b"DCBA"), spacing, distance.to_bits(), 0, steps, turned, 0, 0, 0, 0, ids.len() as u32];
     for id in ids {
         words.extend([*id as u32, 0, 0, 0, 0, 0]);
     }
@@ -25062,11 +25068,8 @@ fn a_blend_with_type_that_does_not_wait_keeps_its_steps() {
     }
 }
 
-/// A blend whose spine was never edited has no spine written, only its keys: its spine is the
-/// straight line between the keys' centers, in the record's order, and the blend comes in live.
-/// With the record naming the keys in their order (here the left key, named `B`, first) the blend
-/// has no spine of its own, which runs the same way; in the other order its spine is that line,
-/// from the right key to the left one.
+/// A blend with two keys and no written spine comes in live without a spine of its own.
+/// It runs straight between the keys in either order and orientation.
 #[test]
 fn a_blend_with_no_spine_written_runs_straight_between_its_keys() {
     let spine_part = format!("%_N\n{}", blend_part("S", None));
@@ -25086,10 +25089,43 @@ fn a_blend_with_no_spine_written_runs_straight_between_its_keys() {
     let body = blend_file("", [Some("B"), Some("A")], &blend_record(&['A', 'B']));
     let (blend, warnings) = read_blend(&body.replace(&spine_part, ""));
     let NodeKind::Blend { spec, .. } = &blend.kind else { panic!("a live blend: {:?} {warnings:?}", blend.kind) };
-    let spine = spec.spine.as_ref().and_then(|p| p.subpaths.first()).expect("a spine");
-    let points: Vec<(f64, f64)> = spine.anchors.iter().map(|a| (a.p.x, a.p.y)).collect();
-    assert!((points[0].0 - 110.0).abs() < 0.01 && (points[1].0 - 10.0).abs() < 0.01, "from the right key to the left one: {points:?}");
-    assert_eq!(spec.key_anchors, vec![1, 0]);
+    assert_eq!((&spec.spine, &spec.key_anchors), (&None, &vec![]), "aligned to the page, no spine of its own");
+
+    let body = blend_file("", [Some("B"), Some("A")], &blend_record_turned(&['A', 'B'], 1, 0.0, 0, 8.0_f32.to_bits()));
+    let (blend, warnings) = read_blend(&body.replace(&spine_part, ""));
+    let NodeKind::Blend { spec, .. } = &blend.kind else { panic!("a live blend: {:?} {warnings:?}", blend.kind) };
+    assert_eq!(spec.orientation, vectorcraft_doc::live::BlendOrientation::AlignToPath);
+    assert_eq!((&spec.spine, &spec.key_anchors), (&None, &vec![]), "aligned to the path, no spine of its own");
+}
+
+/// Specified Distance counts from edge to edge without a spine in either key order and orientation.
+/// The two squares fit three steps between their edges and two between their centers.
+#[test]
+fn a_blend_with_no_spine_written_is_spaced_from_edge_to_edge_in_either_order() {
+    use vectorcraft_doc::live::BlendOrientation::{AlignToPage, AlignToPath};
+
+    // The diagonal is 145.6 pt long.
+    let distance = 36.4;
+    let spine_part = format!("%_N\n{}", blend_part("S", None));
+    let orientations = [(0, AlignToPage), (8.0_f32.to_bits(), AlignToPath)];
+    for (order, (turned, orientation)) in [['B', 'A'], ['A', 'B']].into_iter().flat_map(|order| orientations.map(|entry| (order, entry))) {
+        let mut body = blend_file("", [Some("B"), Some("A")], &blend_record_turned(&order, 2, distance, 3, turned)).replace(&spine_part, "");
+        let key = |s: f64| square(100.0, 40.0, s, [0.0, 0.0, 1.0], true);
+        assert_eq!(body.matches(&key(20.0)).count(), 1, "{body}");
+        body = body.replace(&key(20.0), &key(60.0));
+        for i in 1..5 {
+            let t = f64::from(i) / 4.0;
+            let step = |s: f64| square(t * 100.0, 40.0, s, [1.0 - t, 0.0, t], false);
+            assert_eq!(body.matches(&step(20.0)).count(), 1, "step {i}: {body}");
+            body = body.replace(&step(20.0), &step(20.0 + 40.0 * t));
+        }
+        let (blend, warnings) = read_blend(&body);
+        let NodeKind::Blend { children, spec } = &blend.kind else { panic!("a live blend: {order:?} {:?} {warnings:?}", blend.kind) };
+        assert_eq!(spec.orientation, orientation, "{order:?}");
+        assert_eq!(spec.spacing, vectorcraft_doc::live::BlendSpacing::Distance(36.4), "{order:?}");
+        assert_eq!((&spec.spine, &spec.key_anchors), (&None, &vec![]), "{order:?}");
+        assert_eq!(vectorcraft_doc::blend::blend_steps(children, spec), [3], "{order:?}");
+    }
 }
 
 /// The tags after a blend's drawn steps are the live blend's.
