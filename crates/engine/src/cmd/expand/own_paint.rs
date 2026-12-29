@@ -12,7 +12,7 @@ use vectorcraft_flatten::own_paint::{
 };
 pub(super) use vectorcraft_flatten::own_paint::{before_placed, is_placed};
 
-use super::super::brushsym::{expandable_instances, instances_fit, sampling_makes_art};
+use super::super::brushsym::{InstanceClip, expandable_instances, instances_fit, instances_outside_envelopes, sampling_makes_art};
 use super::super::edit::selected_roots;
 use super::super::live::reshaped_envelopes_under;
 use super::super::typecmd::{outlined_on_plane_first, outlines_change_group_paint};
@@ -68,11 +68,32 @@ pub(super) fn paint_to_art<'d>(d: &'d Document, roots: &[NodeId]) -> Vec<&'d App
     out
 }
 
+/// The Repeats in the envelopes under `roots` of `d` whose copies can become art of symbol instances. They
+/// expand with the envelope, which maps its contents from bounds that have an instance as a square of a fixed
+/// size. Instances in a clipping path stay linked, so the Repeats there are left out.
+pub(super) fn sampled_repeats_in_envelopes(d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
+    fn collect(d: &Document, n: &Node, enveloped: bool, out: &mut Vec<NodeId>) {
+        if enveloped && repeats_sampled(n) && !InstanceClip::of(d, n.id).adds_nothing {
+            out.push(n.id);
+            return;
+        }
+        let enveloped = enveloped || matches!(n.kind, NodeKind::Envelope { .. });
+        for c in n.children().into_iter().flatten() {
+            collect(d, c, enveloped, out);
+        }
+    }
+    let mut out = vec![];
+    for n in roots.iter().filter_map(|id| d.node(*id)) {
+        collect(d, n, false, &mut out);
+    }
+    out
+}
+
 /// What a step of Expand replaces.
 #[derive(Clone, Copy)]
 pub(super) enum Step<'a> {
     PlacedDocuments,
-    /// The symbol instances but those listed.
+    /// The symbol instances outside envelopes but those listed.
     Instances(&'a HashSet<NodeId>),
     /// Intertwine groups, blends and Repeats.
     LiveObjects,
@@ -112,7 +133,7 @@ impl Kept {
         let roots = selected_roots(s)?;
         let d = &s.doc()?.doc;
         let instances: HashSet<NodeId> = match step {
-            Step::Instances(others) => expandable_instances(d, &roots).into_iter().filter(|id| !others.contains(id)).collect(),
+            Step::Instances(others) => instances_outside_envelopes(d, &roots).into_iter().filter(|id| !others.contains(id)).collect(),
             _ => HashSet::new(),
         };
         if !instances_fit(d, &instances) {

@@ -1269,6 +1269,28 @@ fn expanding_an_envelope_in_a_painted_group_keeps_its_look() {
     }
 }
 
+/// An envelope maps an instance from the square that stands for it, in which `Dot` has another place and size, so
+/// its art is bent together with the envelope. The copies of an instance with a sampled color do so too.
+#[test]
+fn expanding_an_envelope_of_instances_keeps_its_look() {
+    let mut sampled = Node::clone(&dot(103, 90.0, 20.0));
+    sampled.extras_mut().repeater_color = Some(Box::new(Paint::solid(Color::BLACK)));
+    let mut s = holding(vec![sampled], &[103]);
+    run(&mut s, "object.repeat.grid", json!({"hSpacing": 20, "rows": 1, "cols": 2}));
+    let repeated = node(&s, s.doc().unwrap().selection.objects[0]);
+    assert!(matches!(repeated.kind, NodeKind::Repeat(_)));
+    for (what, content) in [("instance", Node::clone(&dot(103, 90.0, 20.0))), ("Repeat", repeated)] {
+        let envelope = envelope_around(102, content);
+        let group = painted_group(100, vec![square(101, 20.0, 20.0), Arc::new(envelope.clone())]);
+        for (art, selected, converted) in [(envelope, 102, vec![]), (group, 100, vec![NodeId(100)])] {
+            let mut s = holding(vec![art], &[selected]);
+            assert!(differing(&render(&holding(vec![], &[])), &render(&s), 64) > 500, "{what}: the art shows");
+            command_keeps_shapes(&mut s, "object.expand", json!({}), &converted, what);
+            assert_eq!((envelope_objects(&s), live_objects(&s)), (0, (0, 0)), "{what}: expanded");
+        }
+    }
+}
+
 #[test]
 fn expanding_an_envelope_in_a_reshaped_painted_group_leaves_it() {
     for (what, envelope) in envelopes(102) {

@@ -704,6 +704,7 @@ fn blends_to_painted_steps(
 /// Expand Repeats in the selection and record the copies that stay live and the instances that
 /// stay linked. Looks again at what the selection holds, `e`: the art of sampled symbols in the copies
 /// can add effects, strokes and type to expand, and so can the copies' group paint in Object › Expand.
+/// Without `painting`, the Repeats of [`own_paint::sampled_repeats_in_envelopes`] are left to their envelopes.
 fn expand_selected_repeats(
     s: &mut Session,
     painting: bool,
@@ -717,6 +718,15 @@ fn expand_selected_repeats(
     refuse_painted(painting && paints_effects_under(d, &roots))?;
     arrivals.push(Arrivals::instances_in_repeats(d, &roots));
     let mut kept_copies = stays.now.clone();
+    let enveloped = if painting { vec![] } else { own_paint::sampled_repeats_in_envelopes(d, &roots) };
+    if !enveloped.is_empty() {
+        kept_copies.extend(enveloped);
+        stays.note(&kept_copies);
+        e.leave(d, &roots, &kept_copies);
+        if !e.repeats {
+            return Ok(vec![]);
+        }
+    }
     let linked = s.edit_with_placed_backdrops("Expand", |d, _, placed| {
         super::patterncmds::expand_repeats(d, &roots, placed, (!painting).then_some(&mut kept_copies))
     })?;
@@ -1093,7 +1103,7 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
         e.symbols = super::brushsym::expandable_instances(doc, &roots).iter().any(|id| !in_blends.contains(id));
     }
     // Then the symbol instances, those in the placed documents' art included: their art expands
-    // below, and the instances it holds stay instances.
+    // below, and the instances it holds stay instances. Those in envelopes expand with them.
     if object && e.symbols {
         stays.before(s, Step::Instances(&in_blends), &mut e)?;
         let roots = selected_roots(s)?;

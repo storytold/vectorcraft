@@ -706,13 +706,13 @@ fn break_links_within(d: &mut Document, ids: &[NodeId], left: &mut u64, cmd: &st
     Ok(out)
 }
 
-/// Object › Expand: the symbol instances under `roots` of `d` ([`expandable_instances`]) replaced
+/// Object › Expand: the symbol instances under `roots` of `d` ([`instances_outside_envelopes`]) replaced
 /// by their art, as Break Link places it, each keeping the instance's id and place. The instances
 /// that art holds stay instances. A hidden or locked instance's art stays hidden or locked. When
 /// the instances together would make more than [`MAX_EXPAND_NODES`] objects, all of them stay
 /// instances, and so do those in `kept`. Returns whether any instance was expanded.
 pub(crate) fn expand_instances_under(d: &mut Document, roots: &[NodeId], kept: &std::collections::HashSet<NodeId>) -> Result<bool> {
-    let mut ids = expandable_instances(d, roots);
+    let mut ids = instances_outside_envelopes(d, roots);
     ids.retain(|id| !kept.contains(id));
     if !instances_fit(d, &ids) {
         return Ok(false);
@@ -735,7 +735,19 @@ pub(crate) fn instances_fit<'a>(d: &Document, ids: impl IntoIterator<Item = &'a 
 /// Intertwine groups are left to Expand, which turns those into plain groups. The instances that
 /// add nothing to a clipping region ([`InstanceClip`]) are left out: their art would add to it.
 pub(crate) fn expandable_instances(d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
-    fn collect(d: &Document, n: &Node, clip: InstanceClip, out: &mut Vec<NodeId>) {
+    instances_under(d, roots, true)
+}
+
+/// Those of [`expandable_instances`] that become art on their own, before the envelopes under `roots`
+/// expand. An envelope maps its contents from their bounds, in which an instance counts as a square of a
+/// fixed size and not as its art, so the instances in an envelope become art together with it.
+pub(crate) fn instances_outside_envelopes(d: &Document, roots: &[NodeId]) -> Vec<NodeId> {
+    instances_under(d, roots, false)
+}
+
+/// [`expandable_instances`], without `enveloped` leaving out those in envelopes.
+fn instances_under(d: &Document, roots: &[NodeId], enveloped: bool) -> Vec<NodeId> {
+    fn collect(d: &Document, n: &Node, clip: InstanceClip, enveloped: bool, out: &mut Vec<NodeId>) {
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => {
                 if !clip.adds_nothing
@@ -748,17 +760,18 @@ pub(crate) fn expandable_instances(d: &Document, roots: &[NodeId]) -> Vec<NodeId
                 }
             }
             NodeKind::Blend { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {}
+            NodeKind::Envelope { .. } if !enveloped => {}
             _ => {
                 let clip_at = n.clipping_path_index();
                 for (i, c) in n.children().into_iter().flatten().enumerate() {
-                    collect(d, c, clip.member(n, clip_at == Some(i)), out);
+                    collect(d, c, clip.member(n, clip_at == Some(i)), enveloped, out);
                 }
             }
         }
     }
     let mut out = vec![];
     for n in roots.iter().filter_map(|r| d.node(*r)) {
-        collect(d, n, InstanceClip::of(d, n.id), &mut out);
+        collect(d, n, InstanceClip::of(d, n.id), enveloped, &mut out);
     }
     out
 }

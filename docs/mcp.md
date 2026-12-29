@@ -15911,8 +15911,9 @@ of a dynamic symbol the fills and strokes always stay. `symbol.delete`, `links.e
 and `object.flattenTransparency` where it outlines strokes or type or takes objects apart, make the paths too, but replace the
 objects also when they can't: the group then paints the new shapes, and `warning` (or `warnings`) says so.
 Hidden effects of the group stay on it, hidden.
-Paint that reaches only objects that stay is left as it is. Type and live shapes in an envelope that stays are left
-editable; Expand still expands the blends, repeats, symbol instances and effects in it, which it does first.
+Paint that reaches only objects that stay is left as it is. Type, live shapes and symbol instances in an envelope that stays
+are left editable, and so are the repeats in it whose copies of symbol instances have sampled colors. Expand still expands
+the blends, other repeats and placed documents in it, which it does first.
 When a compound shape, or a group around it, is selected, `object.path.outlineStroke`, `object.expand` and
 `object.flattenTransparency` leave the strokes of its members: the compound shape does not draw them, and outlines would
 change its area. A member selected on its own is outlined by `object.path.outlineStroke` and `object.expand`, for example
