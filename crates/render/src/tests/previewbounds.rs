@@ -971,6 +971,139 @@ fn an_image_ends_at_the_strokes_of_a_placed_instance() {
     }
 }
 
+/// A Transform effect moves a clipping path 150 pt to the right of its own place at x 40 to 100. The
+/// clip group is measured where the moved path clips, on its own and as the image of a Rasterize on
+/// white, its own or that of a group around it, and nothing is painted or measured at the first place.
+#[test]
+fn a_clip_group_is_measured_where_its_moved_clipping_path_clips() {
+    for (weight, expected) in [(0.0, Rect::new(190.0, 40.0, 250.0, 100.0)), (10.0, Rect::new(185.0, 35.0, 255.0, 105.0))] {
+        for (what, own, around) in [("alone", false, false), ("with a Rasterize", true, false), ("in a group with a Rasterize", false, true)] {
+            let mut d = doc();
+            let look = if weight > 0.0 { Appearance::basic(Paint::None, black(), weight) } else { Appearance::default() };
+            let clip = path(&mut d, shapes::rectangle(Rect::new(40.0, 40.0, 100.0, 100.0)), look);
+            let clip = with(clip, &[effect("distort.transform", json!({"moveH": 150}))]);
+            let art = square(&mut d, 20.0, 20.0, 300.0);
+            let mut g = group(&mut d, vec![clip, art]);
+            g.set_clips(true);
+            let image = [rasterize(true, false, 0.0)];
+            let g = if own { with(g, &image) } else { g };
+            let n = if around { with(group(&mut d, vec![g]), &image) } else { g };
+            let drawn = crate::drawn_bounds(&d, &n).unwrap();
+            let what = format!("{what}, stroke {weight}");
+            assert!(near(drawn, expected, 1e-6), "{what}, drawn: {drawn:?}");
+            let measured = assert_measured_as_painted(d, n, 1e-6, &what);
+            assert!(near(measured, expected, 1e-6), "{what}: {measured:?}");
+        }
+    }
+}
+
+/// A black 1 pt stroke with a round 40 pt nib, which becomes a brush of `d`.
+fn wide_nib(d: &mut Document) -> Appearance {
+    let mut brushes = vectorcraft_brush::library(d);
+    let round = brushes.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind);
+    let Some(vectorcraft_brush::BrushKind::Calligraphic(nib)) = round else { panic!("the 3 pt. Round brush") };
+    nib.size = 40.0;
+    vectorcraft_brush::store(d, &brushes);
+    let mut look = Appearance::basic(Paint::None, black(), 1.0);
+    look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    look
+}
+
+/// A 1 pt line under a round 40 pt nib. The image of a Rasterize on white holds the 40 pt wide brush
+/// art, on the line itself, around a group and around a symbol instance, and so does the image around a
+/// shadow of the stroke.
+#[test]
+fn an_image_holds_the_brush_art_of_a_stroke() {
+    for shadowed in [false, true] {
+        for holder in ["none", "group", "instance"] {
+            let mut d = doc();
+            let mut look = wide_nib(&mut d);
+            if shadowed {
+                look.stroke_mut().unwrap().effects = vec![shadow(0.0, 60.0)];
+            }
+            let line = path(&mut d, shapes::line((100.0, 200.0).into(), (200.0, 200.0).into()), look);
+            let image = [rasterize(true, false, 0.0)];
+            let n = match holder {
+                "none" => line,
+                "group" => group(&mut d, vec![line]),
+                _ => {
+                    let placed = instance(&mut d, line, Affine::IDENTITY);
+                    group(&mut d, vec![placed])
+                }
+            };
+            let n = with(n, &image);
+            let what = format!("holder {holder}, shadowed {shadowed}");
+            let measured = assert_measured_as_painted(d, n, 1.0, &what);
+            // The shadow gives the image 60 pt more on every side.
+            let room = if shadowed { 60.0 } else { 0.0 };
+            let expected = Rect::new(80.0, 180.0, 220.0, 220.0).inflate(room, room);
+            assert!(near(measured, expected, 1.0), "{what}: {measured:?}, not {expected:?}");
+        }
+    }
+}
+
+/// The image of a Rasterize on white has no room for the brush art of a line at 0% opacity.
+#[test]
+fn an_image_leaves_out_brush_art_at_zero_object_opacity() {
+    let mut d = doc();
+    let look = wide_nib(&mut d);
+    let mut line = path(&mut d, shapes::line((100.0, 200.0).into(), (200.0, 200.0).into()), look);
+    line.opacity = 0.0;
+    let square = square(&mut d, 140.0, 165.0, 10.0);
+    let n = with(group(&mut d, vec![square, line]), &[rasterize(true, false, 0.0)]);
+    assert_measured_as_painted(d, n, 1.0, "a brushed line at 0% object opacity");
+}
+
+/// A Rasterize on white holds the shadows of visible scatter brush art, including art with Outline
+/// Stroke. Members at zero opacity contribute no shadow to the image.
+#[test]
+fn an_image_holds_the_shadows_of_scatter_brush_art() {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+    for (outline, zero_opacity) in [(false, false), (true, false), (false, true)] {
+        let mut d = doc();
+        let mut art = square(&mut d, -5.0, -5.0, 10.0);
+        if outline {
+            art.appearance = Appearance::basic(black(), black(), 2.0);
+            art.appearance.effects.push(effect("path.outlineStroke", json!({"onArt": true})));
+        }
+        art.appearance.effects.push(shadow(0.0, 60.0));
+        if zero_opacity {
+            art.opacity = 0.0;
+            let shown = square(&mut d, -5.0, -5.0, 10.0);
+            art = group(&mut d, vec![shown, art]);
+        }
+        let kind = BrushKind::Scatter(Scatter { art, ..Default::default() });
+        vectorcraft_brush::store(&mut d, &[Brush { name: "Squares".into(), kind }]);
+        let mut look = Appearance::basic(Paint::None, black(), 1.0);
+        look.stroke_mut().unwrap().brush = Some("Squares".into());
+        let line = path(&mut d, shapes::line((100.0, 200.0).into(), (200.0, 200.0).into()), look);
+        let n = with(line, &[rasterize(true, false, 0.0)]);
+        let id = insert(&mut d, n);
+        let drawn = painted(&d).unwrap();
+        let measured = effects::preview::bounds_of(&d, &[id], true).unwrap();
+        if zero_opacity {
+            assert!(drawn.y1 < 230.0 && measured.y1 < 230.0, "zero opacity: painted {drawn:?}, measured {measured:?}");
+        } else {
+            // The shadows extend at least to y 265.
+            assert!(drawn.y1 > 264.0 && measured.y1 > 264.0, "outline {outline}: painted {drawn:?}, measured {measured:?}");
+        }
+    }
+}
+
+/// A Transform effect that doubles a brushed line doubles the offset of its stroke's shadow too, and the
+/// image of a Rasterize on white has room for it.
+#[test]
+fn an_image_holds_the_scaled_shadow_of_a_brushed_stroke() {
+    let mut d = doc();
+    let mut look = wide_nib(&mut d);
+    look.stroke_mut().unwrap().effects = vec![shadow(0.0, 30.0)];
+    let line = path(&mut d, shapes::line((160.0, 200.0).into(), (240.0, 200.0).into()), look);
+    let scale = effect("distort.transform", json!({"scaleH": 200, "scaleV": 200}));
+    let n = with(line, &[scale, rasterize(true, false, 0.0)]);
+    assert_measured_as_painted(d, n, 1.0, "a brushed stroke's shadow with twice the offset");
+}
+
 #[test]
 fn an_image_has_the_room_of_a_clipping_path_in_symbol_art() {
     for geometry in [false, true] {

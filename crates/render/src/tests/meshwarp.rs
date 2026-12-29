@@ -615,6 +615,8 @@ fn a_mask_that_shows_white_in_any_color_model_is_a_white_shape() {
         ("RGB white", Paint::solid(Color::WHITE), true),
         ("CMYK without ink", Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.0)), true),
         ("gray without ink", Paint::solid(Color::gray(0.0)), true),
+        ("Lab white", Paint::solid(Color::lab(100.0, 0.0, 0.0)), true),
+        ("a Lab yellow", Paint::solid(Color::lab(97.0, 0.0, 60.0)), false),
         ("a white swatch at half its tint", swatch(Color::cmyk(0.0, 0.0, 0.0, 0.0), 0.5), true),
         ("light gray", Paint::solid(Color::gray(0.1)), false),
         ("a yellow swatch", swatch(Color::cmyk(0.0, 0.0, 0.5, 0.0), 1.0), false),

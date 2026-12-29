@@ -14799,6 +14799,33 @@ mod review11_marks {
         }
     }
 
+    /// Copies of a clip group whose stroke is taken apart, with the id 0: each copy is told apart by its
+    /// own clip group, and the group around the copies is not.
+    #[test]
+    fn copies_of_a_clip_group_taken_apart_each_find_their_clip_group() {
+        let mut art = separate_clip(&clipped(0, 0, 6.0)).unwrap();
+        let room = copy_room(&art);
+        copy_art(&mut art, Affine::translate((100.0, 0.0)), 2, vectorcraft_doc::Scaling::default(), Budget::EFFECTS, &room);
+        assert!(!art.extras().clip_apart, "the group around the copies");
+        let inner: Vec<_> = art.children().unwrap().iter().map(|copy| (copy.extras().clip_apart, painted_clip_inner_at(copy))).collect();
+        assert_eq!(inner, [(true, Some(0)); 3], "two copies and the original");
+        // Each is measured by its 40 pt clipping square, the last one 200 pt to the right.
+        assert_eq!(clip_bounds(None, &art), Some(Rect::new(0.0, 0.0, 240.0, 40.0)));
+    }
+
+    /// The fill of a clip group whose stroke is taken apart paints inside that clip group, also when an
+    /// unrelated clip group with the same id 0 is below it.
+    #[test]
+    fn the_fill_of_a_clip_group_taken_apart_paints_inside_its_own_clip_group() {
+        use vectorcraft_doc::color::{Color, Paint};
+        let mut apart = separate_clip(&clipped(0, 0, 6.0)).unwrap();
+        apart.children_mut().unwrap().insert(0, Arc::new(clipped(0, 0, 0.0)));
+        apart.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+        let drawn = crate::group::evaluate_container(None, &apart).unwrap();
+        let members: Vec<usize> = drawn.children().unwrap().iter().map(|c| c.children().map_or(0, Vec::len)).collect();
+        assert_eq!(members, [2, 3, 0], "the unrelated clip group, the clip group with the fill in it, and the stroke");
+    }
+
     /// An object with an id of its own in a document keeps no flag of the art it was made from.
     #[test]
     fn a_clip_group_taken_apart_loses_its_flag_with_an_id_of_its_own() {
