@@ -9,7 +9,8 @@ use vectorcraft_doc::{Effect, Knockout};
 use vectorcraft_render::effects::{builds_solid, settle_object_pieces, take_group_effects};
 
 use super::super::expand::{
-    PaintScope, before_steps, discard_own_paint, drop_unused_paint, paints_around_effects, paints_effects_under, refuse_painted,
+    LEFT_AS_THEY_ARE, PaintScope, before_expanding, before_steps, discard_own_paint, drop_unused_paint, paints_around_effects, paints_effects_under,
+    refuse_painted, report_left_because,
 };
 use super::super::flatten::in_clipping_path;
 use super::super::intertwine::{fit_expanded_wraps, fit_freed_wraps, marks_around};
@@ -923,17 +924,19 @@ pub(super) fn blend_create_spine(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn blend_expand(s: &mut Session, _: &Value) -> Result<Value> {
     let blends = selected_of(s, is_blend);
-    let expand = |d: &mut Document, sel: &mut Selection| {
+    let expand = |d: &mut Document, sel: &mut Selection| -> Result<(Vec<NodeId>, Vec<NodeId>)> {
         let before = d.clone();
-        for b in &blends {
+        let (ids, left) = before_expanding(d, &blends)?;
+        for b in &ids {
             expand_blend(d, *b)?;
         }
-        fit_expanded_wraps(&before, d, &blends)?;
-        sel.set(blends.iter().copied());
-        Ok(())
+        fit_expanded_wraps(&before, d, &ids)?;
+        sel.set(ids.iter().copied());
+        Ok((ids, left))
     };
-    let ((), wrap_dropped) = with_dropped(|| s.edit("Expand Blend", expand))?;
-    let mut reply = ids_json(&blends);
+    let ((ids, left), wrap_dropped) = with_dropped(|| s.edit("Expand Blend", expand))?;
+    let mut reply = ids_json(&ids);
+    report_left_because(&mut reply, &left, LEFT_AS_THEY_ARE);
     warn_dropped(&mut reply, wrap_dropped);
     Ok(reply)
 }

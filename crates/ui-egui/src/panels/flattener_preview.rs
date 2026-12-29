@@ -254,7 +254,7 @@ fn flattening_fields(app: &VectorcraftApp, ui: &mut Ui, set: &mut Settings, comp
     let layout = if compact { FieldLayout::Above } else { FieldLayout::Beside };
     FieldGroup::new(tl!("Flattener options")).labels(LabelScheme::Inspector).show(ui, |ui, _| {
         Field::new(side_name(tl!("Overprints:"))).layout(layout).show(ui, |ui, _| {
-            let entries = Overprints::ALL.map(|o| Entry::new(o, o.label()));
+            let entries = Overprints::ALL.map(|o| Entry::new(o, tl!(o.label())));
             Select::new(tl!("Overprints"), Bind::bound(&mut set.overprints), &entries).sizing(Sizing::FillWidth).show(ui);
         });
         Field::new(side_name(tl!("Preset:"))).layout(layout).show(ui, |ui, _| {
@@ -295,7 +295,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut refresh_now = false;
     Row::new().fill_width().wrap(true).show(ui, |ui, _| {
         refresh_now = Button::new(tl!("Refresh")).tooltip(tl!("Preview the document as it is now")).show(ui).clicked();
-        let entries = Highlight::ALL.map(|h| Entry::new(h, h.label()));
+        let entries = Highlight::ALL.map(|h| Entry::new(h, tl!(h.label())));
         let picker = Select::new(tl!("Highlight"), Bind::bound(&mut set.highlight), &entries);
         let picker = if compact { picker.sizing(Sizing::FillWidth) } else { picker };
         picker.show(ui);
@@ -515,6 +515,31 @@ mod tests {
     use vectorcraft_engine::Session;
 
     include!("../tests/support/panels/flattener_preview/tests.rs");
+
+    /// The Highlight menu shows its choices in the interface language, both the chosen one and those it lists.
+    #[test]
+    fn highlights_show_in_the_interface_language() {
+        use crate::i18n::{Lang, LangExt, tr};
+        use craft::ui::contract::Role;
+
+        let cs = Lang::from_code("cs").unwrap();
+        let english = [Highlight::None, Highlight::TransparentObjects].map(|h| h.label());
+        let [none, transparent] = english.map(|name| tr(cs, name));
+        assert!(![none, transparent].iter().any(|name| english.contains(name)), "Czech has rows for the names");
+        let mut app = app();
+        app.session.prefs.interface_language = "cs".into();
+        crate::i18n::set_current(cs);
+        let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+        panel.frame();
+        let name = tl!("Highlight");
+        let chosen = panel.value_role(name, Role::COMBO_BOX);
+        panel.click_role(name, Role::COMBO_BOX);
+        let listed = panel.shows(transparent);
+        crate::i18n::set_current(Lang::EN);
+
+        assert_eq!(chosen.as_deref(), Some(none));
+        assert!(listed, "the menu lists Transparent Objects in Czech");
+    }
 
     /// Two headless frames of the panel (the texture uploads in the first).
     fn frame(app: &mut VectorcraftApp) -> egui::Context {
