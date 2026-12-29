@@ -18,6 +18,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, BezPath, PathData, Point, Rect, SubPath, Vec2, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::freeform::spread_scale;
+use vectorcraft_color::gradient::RunColors;
 use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
 use vectorcraft_doc::live::{GradientMesh, is_live};
@@ -550,7 +551,7 @@ fn piece_gradient_expands(d: &Document, l: &Node) -> bool {
     let Some((path, _)) = node_path(l) else { return false };
     let Some(bounds) = path.bounds() else { return false };
     l.appearance.items.iter().filter(|i| gradient_fill(i).is_some()).any(|item| {
-        fill_shape(d, l, item, &path, bounds).is_some_and(|(_, _, b, moved)| gradient_fill(&moved).is_some_and(|(_, g)| padded_on(g, b).is_some()))
+        fill_shape(d, l, item, &path, bounds).is_some_and(|(_, _, b, moved)| gradient_fill(&moved).is_some_and(|(_, g)| padded_on(d, g, b).is_some()))
     })
 }
 
@@ -1605,7 +1606,7 @@ fn gradient_art(d: &mut Document, l: &Node, path: &PathData, bounds: Rect, f: &F
     } else {
         // A gradient that repeats or reflects expands as its stops repeated over the box (and
         // stays a gradient when the box needs more runs than are written).
-        let (g, runs) = padded_on(g, bounds)?;
+        let (g, runs) = padded_on(d, g, bounds)?;
         let g = &*g;
         let frame = Frame::new(g, bounds);
         let mixed = as_drawn(&g.gradient, d);
@@ -1723,12 +1724,12 @@ type Runs = Option<(f64, usize)>;
 
 /// `g` placed on box `bounds` as a gradient that pads past its ends: a linear, radial or diamond
 /// gradient that repeats or reflects with its stops repeated as many times as the box needs
-/// ([`vectorcraft_color::Gradient::padded_within`]), a conic one with its stops repeated around the
-/// turn ([`vectorcraft_color::Gradient::unrolled_within`]); others as they are. With it, for the repeated
+/// ([`vectorcraft_color::Gradient::padded_in`]), a conic one with its stops repeated around the
+/// turn ([`vectorcraft_color::Gradient::unrolled_in`]); others as they are. With it, for the repeated
 /// stops, where along the vector (0 to 1) their first run starts and how many runs lie evenly from
 /// there to 1. `None` when the box needs more runs than are written
 /// ([`vectorcraft_color::Padded::capped`]): the gradient stays.
-fn padded_on(g: &GradientPaint, bounds: Rect) -> Option<(std::borrow::Cow<'_, GradientPaint>, Runs)> {
+fn padded_on<'g>(d: &Document, g: &'g GradientPaint, bounds: Rect) -> Option<(std::borrow::Cow<'g, GradientPaint>, Runs)> {
     use std::borrow::Cow;
     if !g.gradient.is_spread() {
         return Some((Cow::Borrowed(g), None));
@@ -1738,9 +1739,11 @@ fn padded_on(g: &GradientPaint, bounds: Rect) -> Option<(std::borrow::Cow<'_, Gr
     // the runs keep the curve of Smooth midpoints between two swatches.
     let stops = g.gradient.stops.iter().map(|s| GradientStop { swatch: None, ..s.clone() }).collect();
     let colors = Gradient { stops, ..g.gradient.clone() };
-    // Its colors are taken as `sample_keep_model` mixes them, on the curves of its midpoints too.
+    // Its colors are taken as `sample_keep_model` mixes them, on the curves of its midpoints too. A CMYK
+    // document mixes a gray and a CMYK color in inks ([`as_drawn`]).
+    let mixes = if d.color_mode == vectorcraft_doc::ColorMode::Cmyk { RunColors::Inks } else { RunColors::Model };
     let most = vectorcraft_color::gradient::MAX_SPREAD_STOPS;
-    match colors.padded_within(&geom, bounds, most) {
+    match colors.padded_in(&geom, bounds, most, mixes) {
         Some(p) if p.capped => None,
         Some(p) => {
             let runs = Some((p.first, p.runs));
@@ -1748,7 +1751,7 @@ fn padded_on(g: &GradientPaint, bounds: Rect) -> Option<(std::borrow::Cow<'_, Gr
         }
         None => {
             let runs = Some((0.0, g.gradient.repeat_count() as usize));
-            Some((Cow::Owned(GradientPaint { gradient: colors.unrolled_within(most).into_owned(), geom: Some(geom), ..g.clone() }), runs))
+            Some((Cow::Owned(GradientPaint { gradient: colors.unrolled_in(most, mixes).into_owned(), geom: Some(geom), ..g.clone() }), runs))
         }
     }
 }

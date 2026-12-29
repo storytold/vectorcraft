@@ -735,11 +735,11 @@ fn painted_slices(
         _ => craft_pathops::stroke_region(outlines).to_bezpath(),
     };
     let grow = if g.stops.iter().all(|s| s.opacity >= 1.0) { SLICE_GROW } else { 0.0 };
-    let (mut unrolled, mut simplified) = g.unrolled_simplified(false);
+    let (mut unrolled, mut simplified) = g.unrolled_simplified(vectorcraft_color::gradient::RunColors::Shown);
     let straightened = in_inks && unrolled.straightens(g);
     if !in_inks && unrolled.straightens(g) {
         let unlinked = g.without_links();
-        let (curves, fewer) = unlinked.unrolled_simplified(false);
+        let (curves, fewer) = unlinked.unrolled_simplified(vectorcraft_color::gradient::RunColors::Shown);
         (unrolled, simplified) = (std::borrow::Cow::Owned(curves.into_owned()), fewer);
     }
     let slices = gradient_slices(bp, rule, st, SLICE_TOL, SLICE_MARGIN, grow)

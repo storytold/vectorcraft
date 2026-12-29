@@ -1039,7 +1039,9 @@ fn plan_keeping(
                 names: vec![],
             });
             let stays = usize::from(stays > 0) * (plain.len() - g.len());
-            flatten_group((&plain.iter().collect::<Vec<_>>(), stays), wraps_from, spots, o, cmyk, grid, (clip_art, &spot_swatches))
+            let overprints = o.composited_overprints(&baked);
+            let (plain, named) = (plain.iter().collect::<Vec<_>>(), (clip_art, &spot_swatches, overprints));
+            flatten_group((&plain, stays), wraps_from, spots, o, cmyk, grid, named)
         });
         vectorcraft_doc::cancel::check()?;
         let Some((flat_regions, mut area, under_opaque, mixed_spots, erased)) = group.flatten() else {
@@ -2456,10 +2458,10 @@ fn flatten_group(
     o: &FlattenOptions,
     cmyk: bool,
     grid: effects::PixelGrid,
-    (clip_art, spot_swatches): (bool, &HashSet<String>),
+    (clip_art, spot_swatches, overprints): (bool, &HashSet<String>, Option<vectorcraft_doc::overprint::DiscardWhite>),
 ) -> Option<FlatGroup> {
     let see_through_images = o.no_transparency.as_ref();
-    let mut b = Builder { cmyk, grid, see_through_images, spots, spot_swatches: Some(spot_swatches), ..Default::default() };
+    let mut b = Builder { cmyk, grid, see_through_images, spots, spot_swatches: Some(spot_swatches), overprints, ..Default::default() };
     // The shapes of the art that stays come first.
     let mut staying = 0;
     let elems = plain.iter().enumerate().filter_map(|(k, n)| {
@@ -2852,11 +2854,21 @@ fn flat_fill<'a>(c: &mut Composer<'a>, elems: &'a [Elem], got: &Composited, spot
     let process = fill(Paint::solid(color), false);
     let Some((spots, _)) = used else { return Filled::Paint(process) };
     let Some(Printed { process: under, spots: amounts }) = printed else { return Filled::Mixed(process) };
-    let mut inked = amounts.into_iter().filter(|(_, amount)| *amount >= NO_INK);
+    let mut inked = amounts.iter().copied().filter(|(_, amount)| *amount >= NO_INK);
     let Some((ink, amount)) = inked.next() else { return Filled::Paint(process) };
     if inked.next().is_some() {
-        // Only an image can hold more than one spot ink.
-        return if spots.images { Filled::Complex } else { Filled::Mixed(process) };
+        // Whether `f` prints a spot ink and the region shows all of it: a see-through object prints less.
+        let whole = |f: &Fill| {
+            let mut own = amounts.iter().map(|&(ink, amount)| (f.solid_tint(ink), amount)).filter(|(tint, _)| *tint >= NO_INK).peekable();
+            own.peek().is_some() && own.all(|(tint, amount)| near(&[tint], &[amount]))
+        };
+        return match c.top {
+            // Only an image can hold more than one spot ink.
+            _ if spots.images => Filled::Complex,
+            // An overprinting spot paint stays in its own ink where the inks can't print together.
+            Some(f) if f.keeps_its_ink() && whole(f) => Filled::Paint(fill(f.paint.clone(), f.overprint)),
+            _ => Filled::Mixed(process),
+        };
     }
     let name = &spots.names[ink];
     let Some(solid) = spots.color(name) else { return Filled::Mixed(process) };
@@ -3185,10 +3197,13 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
     let mut r = vectorcraft_render::Renderer::new();
     let no_alpha = o.no_transparency.is_some() && clip.is_some() && !o.preserve_alpha;
     let ink_amounts = o.makes_ink_images(doc);
+    let overprints = o.composited_overprints(doc);
     let opts = vectorcraft_render::RenderOptions {
         background: (!o.preserve_alpha).then_some([255; 4]),
         skip_templates: true,
         rasterize_bands: true,
+        // An image that leaves the inks below its art holds them.
+        overprint_preview: overprints.is_some(),
         made_art: Some(raster_art()),
         ..Default::default()
     };
@@ -3216,7 +3231,7 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
     // The spot inks the art keeps, and the art with its process inks alone, for an ink image that
     // can hold their plates.
     let whole = Node::group(NodeId(0), art.iter().cloned().map(Arc::new).collect());
-    let spots = if o.keeps_spots() { FlattenedSpots::of(doc, &whole, &o.converted_spots) } else { FlattenedSpots::None };
+    let spots = if o.keeps_spots() { FlattenedSpots::of(doc, &whole, &o.converted_spots).overprinting(overprints) } else { FlattenedSpots::None };
     // A canceled job leaves plates of images unread.
     vectorcraft_doc::cancel::check()?;
     let kept = match &spots {
@@ -3429,6 +3444,8 @@ fn prints_spots(doc: &Document, art: &Node, spots: &FlattenedSpots, region: Rect
             background: Some([255; 4]),
             skip_templates: true,
             anti_alias,
+            // As the image is drawn, where an ink under an overprint stays.
+            overprint_preview: spots.overprints(),
             made_art: Some(raster_art()),
             ..Default::default()
         };

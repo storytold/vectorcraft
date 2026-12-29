@@ -1545,7 +1545,7 @@ impl Renderer {
                     // is no [`plain_image`]. Only the pixels under its clip are taken, when nothing
                     // but the image itself draws in it.
                     let piece = rest.len() == 1 && n.warp_piece_image().is_some_and(|image| image.has_default_transparency() && only_pixels(image));
-                    self.clipped_group(ctx, f, comp, knockout && background.is_some(), &mut |r, c, fr| {
+                    self.clipped_group(ctx, f, comp, (knockout, background.is_some()), &mut |r, c, fr| {
                         if let Some(fill) = &fill {
                             r.draw_clip_part(c, fr, fill, &mut shared, source.as_ref().and_then(|p| p.fill.as_ref()));
                         }

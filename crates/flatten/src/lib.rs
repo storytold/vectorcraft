@@ -58,7 +58,7 @@ use vectorcraft_color::{BlendMode, Color, Paint, Swatch};
 use vectorcraft_doc::appearance::{AppearanceItem, FillLayer};
 use vectorcraft_doc::cmyk::Inks;
 use vectorcraft_doc::{Appearance, ColorMode, Document, Effect, ImageBlob, ImageObject, Knockout, Node, NodeId, NodeKind, PlacedDocument};
-use vectorcraft_engine_base::{EngineError, Result, str_param};
+use vectorcraft_engine_base::{EngineError, Result};
 use vectorcraft_render::effects;
 
 use art::{MAX_PIXELS, isolated_doc, unique_key};
