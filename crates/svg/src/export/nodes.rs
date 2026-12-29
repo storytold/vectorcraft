@@ -2972,11 +2972,7 @@ impl Writer<'_> {
     /// them keep their knockout opacity. Pieces that cover their whole knockout shape need no mask.
     fn knockout_opacities(&self, elements: &[&Node]) -> Vec<Option<f32>> {
         let pieces: Vec<&Node> = elements.iter().copied().filter(|c| c.knockout_outline().is_some()).collect();
-        let unread = if pieces.is_empty() {
-            None
-        } else {
-            vectorcraft_effects::unread_warp_pieces(self.doc, &pieces, None, self.links_images())
-        };
+        let unread = if pieces.is_empty() { None } else { vectorcraft_effects::unread_warp_pieces(self.doc, &pieces, None, self.links_images()) };
         let mut unread = unread.into_iter().flatten();
         elements.iter().map(|c| if c.knockout_outline().is_some() && unread.next() == Some(false) { None } else { knockout_opacity(c) }).collect()
     }

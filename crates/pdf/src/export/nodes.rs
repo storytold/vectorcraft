@@ -958,14 +958,7 @@ impl Exporter<'_> {
     /// mixing piece must overlap a lower piece over opaque pixels. Soft masks handle overlaps that show
     /// through ([`Self::warp_pieces`]), which `can_show` says there can be.
     #[inline(never)]
-    fn warp_knockout(
-        &self,
-        cut: &[&Node],
-        elements: &[(&Node, Measured)],
-        unread: Option<&[bool]>,
-        can_show: bool,
-        over_fill: bool,
-    ) -> WarpKnockout {
+    fn warp_knockout(&self, cut: &[&Node], elements: &[(&Node, Measured)], unread: Option<&[bool]>, can_show: bool, over_fill: bool) -> WarpKnockout {
         let mixes: Vec<bool> = elements.iter().map(|(c, _)| self.mixes_below(c)).collect();
         let mix = mixes.iter().skip(1).any(|m| *m);
         let by_outline = elements.iter().enumerate().all(|(i, (c, _))| !c.knockout_shape || unread.is_some_and(|unread| !unread[i]));
@@ -4301,7 +4294,10 @@ fn is_one_image(doc: &Document, c: &Node) -> bool {
     let image = |n: &Node| {
         plain(n) && !n.is_distorted_image() && n.extras().colorize.is_none() && n.extras().mask.as_deref().is_none_or(|m| m.disabled) && !plates(n)
     };
-    plain(c) && c.warp_piece_image().is_some_and(image) && c.children().is_some_and(|c| c.len() == 2) && c.clipping_path().is_some_and(|clip| plain(clip))
+    plain(c)
+        && c.warp_piece_image().is_some_and(image)
+        && c.children().is_some_and(|c| c.len() == 2)
+        && c.clipping_path().is_some_and(|clip| plain(clip))
 }
 
 /// Whether element `c` of a knockout group is as opaque as its knockout shape wherever it paints: at

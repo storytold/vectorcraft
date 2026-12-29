@@ -991,7 +991,7 @@ fn a_warp_piece_with_a_moved_image_knocks_out_its_whole_triangle() {
         im.xf = Affine::translate((30.0, 0.0)) * im.xf;
         let d = knockout_page(d, vec![lower, upper], beside);
         let svg = export_full(&d, &ExportOptions::default(), None).svg;
-        for (what, image) in [("file", over_paper(&svg)),("canvas", render_artboard(&d))] {
+        for (what, image) in [("file", over_paper(&svg)), ("canvas", render_artboard(&d))] {
             // In the upper triangle left of its image and on it, and the lower piece alone.
             for (x, y, want) in [(15, 50, [255, 255, 255]), (40, 50, [255, 0, 0]), (50, 85, [0, 0, 200])] {
                 let got = image.over_white(x, y);
@@ -1016,7 +1016,7 @@ fn a_warp_piece_knocks_out_the_outline_its_effects_grow() {
         clip.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 10.0}), visible: true });
         let d = knockout_page(d, vec![lower, upper], beside);
         let svg = export_full(&d, &ExportOptions::default(), None).svg;
-        for (what, image) in [("file", over_paper(&svg)),("canvas", render_artboard(&d))] {
+        for (what, image) in [("file", over_paper(&svg)), ("canvas", render_artboard(&d))] {
             for (x, y, want) in [(20, 97, [255, 255, 255]), (20, 85, [0, 0, 200])] {
                 let got = image.over_white(x, y);
                 let off = got.iter().zip(want).map(|(g, w)| g.abs_diff(w)).max();

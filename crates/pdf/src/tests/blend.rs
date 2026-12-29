@@ -1749,12 +1749,9 @@ fn a_warp_piece_with_a_moved_image_knocks_out_its_whole_triangle() {
 /// path. The lower piece shows where the image leaves the triangle uncovered, without a warning.
 #[test]
 fn a_moved_warp_piece_whose_opacity_defines_its_shape_knocks_out_what_it_paints() {
-    for (blend, masked, brushed) in [
-        (BlendMode::Normal, false, false),
-        (BlendMode::Multiply, false, false),
-        (BlendMode::Multiply, true, false),
-        (BlendMode::Normal, false, true),
-    ] {
+    for (blend, masked, brushed) in
+        [(BlendMode::Normal, false, false), (BlendMode::Multiply, false, false), (BlendMode::Multiply, true, false), (BlendMode::Normal, false, true)]
+    {
         let mut d = Document::new(100.0, 100.0);
         let lower = half_piece(&mut d, "lower", [0, 0, 200, 255], masked, false);
         let mut upper = half_piece(&mut d, "upper", [255, 0, 0, 255], masked, true);
