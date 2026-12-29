@@ -814,40 +814,18 @@ fn drawn_art_bounds(symbols: &SymbolBoxes, n: &Node, ran: Option<&Node>, piece: 
 }
 
 /// The box of what the own fills and strokes of type `n` that have raster effects paint with those
-/// effects. Each one paints the letters and bars of the type, so its effects start from the box of the
-/// laid-out glyphs, bars and lines grown by that fill or stroke, and not from the type's frame or path
-/// or the strokes of its characters. The outlines are made only for a stroke or a contour fill that is
-/// measured by them. The effects of a brushed stroke start from `art`, the box of the type's art, which
-/// holds that of the brush. `Some(None)` when nothing in the type draws. `None` for any other object.
+/// effects, which start from the letters and bars that each one paints ([`effects::TypeRows`]). `art` is
+/// the box of the type's art. `Some(None)` when nothing in the type draws. `None` for any other object.
 fn type_rows_bounds(symbols: &SymbolBoxes, n: &Node, art: Rect) -> Option<Option<Rect>> {
-    let NodeKind::Text(t) = &n.kind else { return None };
-    let t = symbols.document().inline_resolved(t);
-    if t.ink() == Some(None) {
-        return Some(None);
-    }
-    let letters = t.xf.transform_rect_bbox(effects::laid_box(&t));
-    let brushed = vectorcraft_brush::has_brush(n);
-    let outline = std::cell::LazyCell::new(|| {
-        let db = vectorcraft_text::FontDb::global();
-        let layout = vectorcraft_text::layout(db, &t);
-        let mut paths = effects::whole_type_outline(&layout, &vectorcraft_text::decorations(&layout, db, &t), &n.appearance.items);
-        paths.apply_affine(t.xf);
-        paths.into_stroke()
-    });
-    let rows = n.appearance.items.iter().filter(|i| paints(i)).filter_map(|item| {
+    let rows = effects::TypeRows::of(symbols, n)?;
+    let painted = n.appearance.items.iter().filter(|i| paints(i)).filter_map(|item| {
         let raster = item_raster(n, item);
         if raster.is_empty() {
             return None;
         }
-        let painted = if brushed && !item.is_fill() {
-            art.union(letters)
-        } else {
-            let row = vectorcraft_doc::Appearance { items: vec![item.clone()], ..Default::default() };
-            row.stroked_bounds_by(letters, || BezPath::clone(&outline), |s| s.bounds_on(&outline, letters))
-        };
-        Some(spread(symbols, &raster, painted))
+        Some(spread(symbols, &raster, rows.painted(item, art)?))
     });
-    Some(rows.reduce(|a, b| a.union(b)))
+    Some(painted.reduce(|a, b| a.union(b)))
 }
 
 /// The area in which an inverted Vector Halftone of an object fills blank paper with dots
@@ -4341,9 +4319,7 @@ fn outlines_type(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Envelope { .. } => true,
         // Revolve builds no art from type.
-        NodeKind::Text(_) => {
-            effects::has_geometry(own) || n.projection().is_some() || effects::has_item_geometry(n) || effects::has_solid(n) || n.combines_letters()
-        }
+        NodeKind::Text(_) => effects::reshapes_letters(n),
         NodeKind::Group { .. } | NodeKind::Layer { .. } => {
             let cuts = || effects::cuts_members(n);
             // A 3D effect on one of its own fills or strokes leaves its members as they are.

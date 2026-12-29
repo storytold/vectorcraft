@@ -1139,9 +1139,27 @@ fn live_objects_leave_no_room_for_strokes_that_a_clip_cuts_off() {
     };
     let [path, _] = outsets(square(1, 10.0));
     assert!(path >= 5.0, "half of the 10 pt stroke on its own: {path}");
+    let clip_group = |members: Vec<Arc<Node>>| Arc::new(Node::new(NodeId(3), NodeKind::Group { children: members, clip: true }));
     for (clip, member, want) in [(0.0, 40.0, 0.0), (10.0, 40.0, path), (10.0, 0.0, path)] {
-        let group = Node::new(NodeId(3), NodeKind::Group { children: vec![square(1, clip), square(2, member)], clip: true });
-        assert_eq!(outsets(Arc::new(group)), [want; 2], "a clipping path with a stroke of {clip} pt over art with one of {member} pt");
+        let members = vec![square(1, clip), square(2, member)];
+        let mut layer = Node::layer(NodeId(3), "Layer", LayerColor::Preset(0));
+        let NodeKind::Layer { children, clip: clips, .. } = &mut layer.kind else { panic!("a layer") };
+        (*children, *clips) = (members.clone(), true);
+        for (what, n) in [("group", clip_group(members)), ("layer", Arc::new(layer))] {
+            assert_eq!(outsets(n), [want; 2], "a {what}: a clipping path with a stroke of {clip} pt over art with one of {member} pt");
+        }
+    }
+    // Between an inside stroke and a centered one, the steps of a blend can paint past both keys, but not
+    // past the clipping paths.
+    let mut inside = Node::clone(&square(2, 40.0));
+    inside.appearance.stroke_mut().unwrap().align = crate::StrokeAlign::Inside;
+    let inside = Arc::new(inside);
+    let blend = |keys: Vec<Arc<Node>>| Arc::new(Node::new(NodeId(4), NodeKind::Blend { children: keys, spec: Box::default() }));
+    let [open, _] = outsets(blend(vec![inside.clone(), square(2, 40.0)]));
+    assert!(open >= 20.0, "half of the 40 pt stroke of the steps: {open}");
+    for (clip, want) in [(0.0, 0.0), (10.0, path)] {
+        let keys = vec![clip_group(vec![square(1, clip), inside.clone()]), clip_group(vec![square(1, clip), square(2, 40.0)])];
+        assert_eq!(outsets(blend(keys)), [want; 2], "a blend of clip groups whose clipping paths have a stroke of {clip} pt");
     }
 }
 

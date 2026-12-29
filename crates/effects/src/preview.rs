@@ -2436,8 +2436,13 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let drawn = ran.as_deref().unwrap_or(n);
         let rows = n.appearance.items.iter().zip(&drawn.appearance.items).enumerate();
         let rows = rows.filter(|(_, (i, _))| evaluated.is_none() && draws(i) && i.effects().iter().any(|e| e.visible));
+        let type_rows = std::cell::LazyCell::new(|| crate::TypeRows::of(self.symbols, n));
         let grown = |(j, (i, shown)): (usize, (&AppearanceItem, &AppearanceItem))| {
             let fx = item_raster(drawn, shown);
+            // The renderer starts these effects of type from its letters, and `b` holds the art itself.
+            if let Some(rows) = &*type_rows {
+                return if fx.is_empty() { None } else { Some(self.grown_extent(rows.painted(i, b)?, &fx)) };
+            }
             // Without raster effects, the copy is measured only here ([`own_raster`]).
             let alone = if fx.is_empty() { Arc::new(with_item_alone(n, i)) } else { self.with_items(n, Items::One(j), || with_item_alone(n, i)) };
             Some(self.grown_extent(self.item_box(&alone)?, &fx))

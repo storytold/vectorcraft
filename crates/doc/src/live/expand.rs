@@ -3397,20 +3397,23 @@ fn content_outset(n: &Node, symbols: Option<&crate::SymbolBoxes>, turned: Option
 }
 
 /// How much more room than its keys a blend's steps need for the brushed art of the symbol instances in
-/// them: that art can turn more sharply at a step than at either key.
+/// them: that art can turn more sharply at a step than at either key. The instances that a clip group cuts
+/// off ([`painted_past_clip`]) take none.
 pub(crate) fn blend_step_room(keys: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>) -> f64 {
-    let mut steps: f64 = 0.0;
-    if let Some(s) = symbols.filter(|s| s.leaves_brush_room()) {
-        for key in keys {
-            key.walk_art(&mut |n| {
-                if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
-                    let pad = |around| s.scaled_brush_pad(n, symbol, *xf, || around);
-                    steps = steps.max(pad(Reshaping::Makes) - pad(Reshaping::Keeps));
-                }
-            });
-        }
+    fn room(n: &Node, s: &crate::SymbolBoxes) -> f64 {
+        let art = match &n.kind {
+            NodeKind::SymbolInstance { symbol, xf } => {
+                let pad = |around| s.scaled_brush_pad(n, symbol, *xf, || around);
+                return (pad(Reshaping::Makes) - pad(Reshaping::Keeps)).max(0.0);
+            }
+            NodeKind::Repeat(r) => r.repeated(),
+            _ if n.clips() => painted_past_clip(n),
+            _ => n.children().map_or(&[][..], |children| children.as_slice()),
+        };
+        art.iter().map(|c| room(c, s)).fold(0.0, f64::max)
     }
-    steps
+    let Some(s) = symbols.filter(|s| s.leaves_brush_room()) else { return 0.0 };
+    keys.iter().map(|key| room(key, s)).fold(0.0, f64::max)
 }
 
 /// The farthest the character fills and strokes in symbol art `art` can paint past their glyphs in

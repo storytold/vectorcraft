@@ -1073,6 +1073,28 @@ mod tests {
         assert!(down.height() > 2.0 * down.width() && down.height() > 100.0, "{down:?}");
     }
 
+    /// The strokes of characters on a path that are three times as wide as they are tall reach three
+    /// times as far beside the glyphs as above them.
+    #[test]
+    fn the_box_of_unevenly_scaled_type_on_a_path_follows_its_strokes_in_each_direction() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{CharStyle, TextKind, TextObject};
+        let boxed = |stroke: Paint| {
+            let mut t = TextObject::point(Point::ZERO, "TOP", CharStyle { size: 30.0, stroke, stroke_width: 4.0, ..CharStyle::default() });
+            t.xf = craft_geom::Affine::scale_non_uniform(3.0, 1.0);
+            let points = [Point::new(5.0, 100.0), Point::new(195.0, 100.0)];
+            t.kind = TextKind::OnPath { path: PathData::single(craft_geom::SubPath::polyline(&points, false)), start: 0.0, end: None };
+            let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+            let node = Node::new(NodeId(1), NodeKind::Text(Box::new(t.clone())));
+            path_glyph_box(&node, &t, &laid).expect("the glyphs have a box")
+        };
+        let (plain, stroked) = (boxed(Paint::None), boxed(Paint::solid(Color::BLACK)));
+        let past = [plain.x0 - stroked.x0, plain.y0 - stroked.y0, stroked.x1 - plain.x1, stroked.y1 - plain.y1];
+        for (side, want) in past.into_iter().zip([6.0, 2.0, 6.0, 2.0]) {
+            assert!((side - want).abs() < 1e-9, "{side}, not {want}, of {past:?}");
+        }
+    }
+
     /// Text in the same place, with a stroke before and after it, is one text object where all of it
     /// shows. Where some of it is hidden, only what shows alike is.
     #[test]

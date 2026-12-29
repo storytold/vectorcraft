@@ -5248,8 +5248,8 @@ fn never_paints(x: &StrokeLayer, y: &StrokeLayer) -> bool {
 
 /// The widest a step of a pair with a single point key ([`is_point_key`]), or of one whose strokes
 /// reach past both keys' own, paints past its shape, at any depth of paired groups: the largest
-/// amount by which [`point_pair_reach`] grows a box. Content whose reach misses the clipping masks'
-/// bounds contributes no padding. 0 when there is no such pair.
+/// amount by which [`point_pair_reach`] grows a box. The content of clip groups adds nothing, as their
+/// clipping paths cut it. 0 when there is no such pair.
 pub(crate) fn point_pair_pad(a: &Arc<Node>, b: &Arc<Node>, symbols: Option<&crate::SymbolBoxes>) -> f64 {
     point_pair_reach_with(a, b, &paint_outset(symbols), GroupPaint::default(), &Node::geometric_bounds).1
 }
@@ -5266,9 +5266,9 @@ fn paint_outset(symbols: Option<&crate::SymbolBoxes>) -> impl Fn(&Arc<Node>) -> 
 pub(crate) fn steps_outset(keys: &[Arc<Node>], held: f64, paint: &impl Fn(&Arc<Node>) -> f64) -> f64 {
     // The paint of an object that holds a blend is not measured again.
     let inner = |n: &Arc<Node>| if holds_blend(n) { held } else { paint(n) };
-    // All objects lie in one place, so art counts whether or not a clipping path cuts it.
-    let one_place = |_: &Node| Some(Rect::ZERO);
-    keys.windows(2).map(|pair| point_pair_reach_with(&pair[0], &pair[1], &inner, GroupPaint::default(), &one_place).1).fold(0.0, f64::max)
+    // The distance does not depend on the boxes of the objects.
+    let unmeasured = |_: &Node| None::<Rect>;
+    keys.windows(2).map(|pair| point_pair_reach_with(&pair[0], &pair[1], &inner, GroupPaint::default(), &unmeasured).1).fold(0.0, f64::max)
 }
 
 /// Combine the visual boxes of the keys (`painted`), the steps that paint past them, and a spine in the
@@ -5485,11 +5485,12 @@ fn point_pair_reach_with(
             let Some(&(Some(ka), Some(kb))) = pairs.first() else { return (None, 0.0) };
             let (Some(ma), Some(mb)) = (member_of(a, ka), member_of(b, kb)) else { return (None, 0.0) };
             let masks = craft_geom::union_opt(measure(ma), measure(mb));
-            let (content, content_pad) = reach(1, inside.round_clipped());
+            // The masks cut the content, so only their own paint goes past them.
+            let (content, _) = reach(1, inside.round_clipped());
             let content = content.zip(masks).map(|(r, m)| Rect::new(r.x0.max(m.x0), r.y0.max(m.y0), r.x1.min(m.x1), r.y1.min(m.y1)));
             let content = content.filter(|r| r.x0 <= r.x1 && r.y0 <= r.y1);
             let (mask, mask_pad) = point_pair_reach_with(ma, mb, inner, inside, measure);
-            (craft_geom::union_opt(mask, content), content.map_or(mask_pad, |_| mask_pad.max(content_pad)))
+            (craft_geom::union_opt(mask, content), mask_pad)
         }
         _ => {
             let points = (is_point_key(a), is_point_key(b));
