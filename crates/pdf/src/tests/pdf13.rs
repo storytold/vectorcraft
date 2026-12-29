@@ -93,8 +93,15 @@ fn pdf_1_3_files_hold_opaque_art_of_knockout_and_isolated_groups() {
                 n.isolate = true;
                 n.appearance.fill_mut().unwrap().overprint = true;
             });
-            let refused = matches!(export(&isolated, &flat), Err(PdfError::Unsupported(m)) if m.contains("PDF 1.3"));
-            assert!(refused, "{place}: overprinting art that isolates blending is refused");
+            let mut nested = isolated.clone();
+            let children = std::sync::Arc::make_mut(&mut nested.layers[0]).children_mut().unwrap();
+            let mut group = Node::group(vectorcraft_doc::NodeId(900), vec![children.pop().unwrap()]);
+            (group.isolate, group.knockout) = (true, Knockout::Off);
+            children.push(group.into());
+            for (what, d) in [("by itself", isolated), ("in a group", nested)] {
+                let refused = matches!(export(&d, &flat), Err(PdfError::Unsupported(m)) if m.contains("PDF 1.3"));
+                assert!(refused, "{place}: overprinting art that isolates blending is refused {what}");
+            }
         }
     }
 }
