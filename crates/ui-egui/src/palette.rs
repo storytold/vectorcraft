@@ -138,20 +138,7 @@ impl Draft {
     /// The name in `lang`: the path's segments and the label translate on their own, and the id
     /// follows in parentheses when the result shows it.
     fn name(&self, lang: crate::i18n::Lang) -> String {
-        // A plug-in command shows its label and its plug-in's name as its menu item does.
-        if self.plugin_command
-            && let Some((plugin, command)) = vectorcraft_engine::cmd::plugin::command_of(&self.id)
-        {
-            let m = plugin.manifest();
-            // A command placed in another menu keeps that menu's path, and its label names the plug-in.
-            let placed = vectorcraft_engine::cmd::plugin::placed_menu(&plugin, &command).is_some();
-            let path = if self.in_context || placed {
-                shown_label(lang, &self.path)
-            } else {
-                let top = self.path.rsplit_once(" › ").map_or("", |(top, _)| top);
-                format!("{} › {}", shown_label(lang, top), m.shown_name(lang.code()))
-            };
-            let label = if placed { m.shown_command_menu_label(&command, lang.code()) } else { m.shown_command_label(&command, lang.code()) };
+        if let Some((path, label)) = self.plugin_item(lang) {
             let name = format!("{path} › {label}");
             return if self.keyed { format!("{name} ({})", self.id) } else { name };
         }
@@ -160,7 +147,10 @@ impl Draft {
         } else {
             // Effects and filters use the same names as their menu items.
             std::borrow::Cow::Borrowed(match self.id.strip_prefix("effect:") {
-                _ if !self.translates => crate::dialogs::plugin::item_label_in(&self.id, lang.code()).unwrap_or(self.label.as_str()),
+                // Keep the cached label if the plug-in is gone.
+                _ if !self.translates || self.plugin_command => {
+                    crate::dialogs::plugin::item_label_in(&self.id, lang.code()).unwrap_or(self.label.as_str())
+                }
                 Some(effect) => crate::i18n::tr_id(lang, effect, &self.label),
                 None => crate::i18n::tr(lang, &self.label),
             })
@@ -169,8 +159,38 @@ impl Draft {
             true => std::borrow::Cow::Borrowed(self.path.as_str()),
             false => std::borrow::Cow::Owned(crate::dialogs::plugin::item_group_in(&self.id, &self.path, lang.code())),
         };
-        let name = if path.is_empty() { label.to_string() } else { format!("{} › {label}", shown_label(lang, &path)) };
+        let name = if path.is_empty() { label.to_string() } else { format!("{} › {label}", self.shown_path(lang, &path)) };
         if self.keyed { format!("{name} ({})", self.id) } else { name }
+    }
+
+    /// The menu path and the label of a plug-in command in `lang`, as its menu item shows them, but
+    /// without the ellipsis the item of a command with parameters has; `None` for any other result and
+    /// once the plug-in is gone.
+    fn plugin_item(&self, lang: crate::i18n::Lang) -> Option<(String, String)> {
+        let (plugin, command) = vectorcraft_engine::cmd::plugin::command_of(&self.id).filter(|_| self.plugin_command)?;
+        let m = plugin.manifest();
+        // A command placed in another menu keeps that menu's path, and its label names the plug-in.
+        let placed = vectorcraft_engine::cmd::plugin::placed_menu(&plugin, &command).is_some();
+        let path = if self.in_context || placed {
+            self.shown_path(lang, &self.path)
+        } else {
+            format!("{} › {}", self.shown_path(lang, &self.plug_ins_menu()), m.shown_name(lang.code()))
+        };
+        let label = if placed { m.shown_command_menu_label(&command, lang.code()) } else { m.shown_command_label(&command, lang.code()) };
+        Some((path, label))
+    }
+
+    /// The menu that holds the submenu of a plug-in command that no other menu lists: Object › Plug-ins or
+    /// Effect › Plug-ins. The plug-in's name follows it in the path, and can have ` › ` in it.
+    fn plug_ins_menu(&self) -> String {
+        self.path.split(" › ").take(2).collect::<Vec<_>>().join(" › ")
+    }
+
+    /// Menu path `path` of this result in `lang`: each `›`-separated menu title translates on its own,
+    /// except an installed plug-in's name in the path of its own items
+    /// ([`crate::dialogs::plugin::translate_path`]).
+    fn shown_path(&self, lang: crate::i18n::Lang, path: &str) -> String {
+        crate::dialogs::plugin::translate_path(path, self.plugin_command || !self.translates, |s| crate::i18n::tr(lang, s))
     }
 
     /// The English name a query matches: a plug-in item that shows a translated name by the
@@ -185,8 +205,7 @@ impl Draft {
                 return format!("{} › {}", self.path, command.menu_label(&plugin.manifest().name));
             }
             let own = permissions::display_text(plugin.manifest().name.trim(), permissions::MAX_SHOWN_NAME);
-            let top = self.path.rsplit_once(" › ").map_or("", |(top, _)| top);
-            return format!("{top} › {own} › {}", command.shown_label());
+            return format!("{} › {own} › {}", self.plug_ins_menu(), command.shown_label());
         }
         match &self.own {
             Some((path, label)) if path.is_empty() => label.clone(),
@@ -333,13 +352,6 @@ fn distinct_names(drafts: &mut [Draft], langs: &[crate::i18n::Lang]) {
             break;
         }
     }
-}
-
-/// A palette label in `lang`: each `›`-separated menu segment and the command label translate on
-/// their own, except a plug-in's name and items after Object › Plug-ins or Effect › Plug-ins
-/// ([`crate::dialogs::plugin::translate_path`]).
-fn shown_label(lang: crate::i18n::Lang, label: &str) -> String {
-    crate::dialogs::plugin::translate_path(label, |s| crate::i18n::tr(lang, s))
 }
 
 /// The label of the item of the menu bar that runs result `id`, English `menu_item`, in `lang`,
@@ -640,11 +652,8 @@ fn entries_with(app: &VectorcraftApp, lang: Lang, every: bool) -> (Vec<HelpEntry
             // The entry of `d`, or of `d` with the other label of a [`Toggle`].
             let entry_of = |d: &Draft| {
                 let shown = d.name(lang);
-                // A plug-in command's path names its plug-in as the menu does ([`Draft::name`]).
-                let path = match shown.rsplit_once(" › ") {
-                    Some((path, _)) if d.plugin_command && !d.in_context => path.to_string(),
-                    _ => shown_label(lang, &d.path),
-                };
+                // A plug-in command's path names its plug-in as the menu does.
+                let path = d.plugin_item(lang).map_or_else(|| d.shown_path(lang, &d.path), |(path, _)| path);
                 // A row with a home shows its label without the menu path in front of it. A path that
                 // makes the name distinct ([`distinct_names`]) stays, unless the row's home shows that
                 // same path or it is the Tools in front of a tool's name, which the tool's toolbar shows.
@@ -2225,6 +2234,38 @@ mod tests {
         assert!(haystack.contains("trim pack › shave ends"), "{haystack}");
     }
 
+    /// A plug-in command whose label and plug-in name have ` › ` in them shows its whole label, and a
+    /// search for its whole name finds it. A command placed in another menu has that menu's path and
+    /// names its plug-in in its label, and the plug-in's own item has the plug-in's name once in its
+    /// path. A result whose plug-in is gone keeps the path and the label it was made with.
+    #[test]
+    fn a_plugins_results_keep_the_path_separators_in_its_names() {
+        use vectorcraft_plugins::wat as tpl;
+        let _names = crate::tests::SHARED_PLUGIN_NAMES.lock().unwrap_or_else(|e| e.into_inner());
+        let id = "test.UI.palette_separators";
+        let manifest = format!(
+            r#"{{"id":"{id}","name":"Batch › Output","version":"1","api":2,"kind":"filter","commands":[{{"id":"crop","label":"Crop › Preview"}},
+                {{"id":"put","label":"Lift","menu":{{"path":["Object"]}}}}]}}"#
+        );
+        vectorcraft_plugins::registry::install_bytes(&wat::parse_str(tpl::returning(&manifest, r#"{"objects":[]}"#)).unwrap()).unwrap();
+        let key = format!("plugin.{id}.crop");
+        crate::i18n::set_current(Lang::EN);
+        let app = app_on(Session::new());
+        let found = entries(&app, Lang::EN).iter().find(|e| id_of(e) == key).map(|e| (e.label().as_str().to_string(), haystack(e)));
+        let names = names(Lang::EN);
+        vectorcraft_plugins::registry::remove(id);
+        let (shown, haystack) = found.expect("the command is a result");
+        assert_eq!(shown, "Crop › Preview");
+        assert!(haystack.contains("object › plug-ins › batch › output › crop › preview"), "{haystack}");
+        assert_eq!(name_of(&names, &format!("plugin.{id}.put")), "Object › Lift (Batch › Output)");
+        assert_eq!(name_of(&names, &format!("plugin:{id}")), "Object › Plug-ins › Batch › Output › Batch › Output");
+        let gone = Draft { plugin_command: true, ..Draft::new("Object › Plug-ins › Batch › Output", "Open", key) };
+        let de = Lang::from_code("de").unwrap();
+        let [object, plugins, open] = ["Object", "Plug-ins", "Open"].map(|s| crate::i18n::tr(de, s));
+        assert_ne!(open, "Open", "German translates the app's Open");
+        assert_eq!(gone.name(de), format!("{object} › {plugins} › Batch › Output › Open"));
+    }
+
     /// A filter whose name the UI language translates shows the translation, English included, and
     /// a search for the manifest's own name still finds it; in German, so does a search for its
     /// English translation.
@@ -2271,6 +2312,16 @@ mod tests {
         assert_ne!(crate::i18n::tr(de, "Open"), "Open", "German translates the app's Open");
         let path = format!("{} › {}", crate::i18n::tr(de, "Object"), crate::i18n::tr(de, "Plug-ins"));
         assert_eq!(shown, Some(format!("{path} › Open › Open")));
+    }
+
+    /// The submenus of Object › Plug-ins that VectorCraft itself has are in the UI language, as the
+    /// menu shows them.
+    #[test]
+    fn a_built_in_submenu_of_plug_ins_is_translated() {
+        let de = Lang::from_code("de").unwrap();
+        let [object, plugins, pen, label] = ["Object", "Plug-ins", "Smart Pen", "Close or Join"].map(|s| crate::i18n::tr(de, s));
+        assert_ne!(pen, "Smart Pen");
+        assert_eq!(name_of(&names(de), "addon.pen.closeJoin"), format!("{object} › {plugins} › {pen} › {label}"));
     }
 
     /// The home English result `id` shows with the app's current layout.

@@ -154,6 +154,7 @@ pub(crate) fn prepare_noting(
     // leaves the spot inks.
     o.discards_overprints = o.preserve_overprints && composite && set.advanced.overprints == PrintOverprints::Discard;
     o.preserve_overprints &= !composite || set.advanced.overprints == PrintOverprints::Preserve;
+    o.prints_overprints = o.preserve_overprints;
     o.converts_spots = !composite && set.output.spots_to_process;
     o.converts_process = !vectorcraft_pdf::prints_process_numbers(&printed, set, format.colors());
     o.converted_spots = vectorcraft_pdf::spots_printed_as_process(&printed, set, format.colors());

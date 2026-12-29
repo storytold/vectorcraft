@@ -563,6 +563,13 @@ impl Node {
         self.clip_part_paints(false, false)
     }
 
+    /// Whether this object, one of the pieces of a clipping path
+    /// ([`crate::NodeExtras::clip_pieces`]), is in the part that [`Self::clip_paint`] paints over the
+    /// clipped art and paints strokes there.
+    pub(crate) fn paints_strokes_as_piece(&self) -> bool {
+        pieces_paint(self, false, false)
+    }
+
     /// Whether [`Self::clip_paint_on`] gives the part of this object's fills (`fill`) or of its strokes.
     fn clip_part_paints(&self, fill: bool, plate: bool) -> bool {
         let items = || self.appearance.items.iter().any(|i| item_paints(fill, i, plate));
