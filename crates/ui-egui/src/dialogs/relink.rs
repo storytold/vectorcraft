@@ -8,7 +8,8 @@
 //! Fields: `ids` (the images and placed documents), `links` (`[{name, ids}]`, one row per stored path
 //! and found file, then one per embedded image), `scope` (each|selected|all|missingInFolder; default
 //! selected), `path` (the file; picked when empty) and `paths` (with each: the files chosen so
-//! far, one per row of `links` in order; the next OK takes `path` or picks one for the next row).
+//! far, one per row of `links` in order; the next OK takes `path` or picks one for the next row),
+//! and optional `page` (one selected placed document's replacement page or artboard).
 
 // PLAN: assumed craft_ui paths for CloseReason, HoldsOk, List, ListRow, SelectMode, ResetFooter, ResetPick, Field and craft_behavior's DisplayOrder/ItemSource.
 use std::borrow::Cow;
@@ -16,15 +17,18 @@ use std::collections::{HashMap, HashSet};
 
 use craft::behavior::{DisplayOrder, ItemSource};
 use craft::host::{Host, PickId, PickRequest};
-use craft::ui::contract::SelectMode;
+use craft::theme::variant::Tone;
 use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::contract::{Politeness, SelectMode};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, FieldRefusal, HeldAnswer, HeldOk, HoldsOk, StackDialog, dialog_id};
 use craft::ui::form::Field;
 use craft::ui::list::{List, ListRow};
+use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::form_dialogs::{FormDialog, ResetFooter, ResetPick};
 use craft::ui::pickers::Select;
 use craft::ui::runtime::env::Label;
 use craft::ui::runtime::overlay::CloseReason;
+use craft::ui::text::TextField;
 use serde_json::{Value, json};
 use vectorcraft_doc::links::path_separators;
 use vectorcraft_doc::{Document, LinkInfo, NodeKind};
@@ -70,6 +74,14 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     if ids.is_empty() {
         return Err("select the images to relink, or pass ids".into());
     }
+    // The stored metadata also identifies placed links in brush art without reading their files.
+    let can_choose_page = if let [id] = ids.as_slice()
+        && let Some(id) = id.as_u64()
+    {
+        app.session.execute("links.info", &json!({ "id": id, "metadataOnly": true })).is_ok_and(|info| info["document"] == true)
+    } else {
+        false
+    };
     let check = app.session.execute("links.check", &json!({ "ids": ids })).map_err(|e| e.to_string())?;
     let st = app.session.active().ok_or("no document open")?;
     let mut links = linked_rows(&check, &st.doc);
@@ -87,7 +99,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
             links.push(LinkRow { name, ids: vec![id], ..LinkRow::default() });
         }
     }
-    let dialog = RelinkDialog::new(document, ids, links);
+    let dialog = RelinkDialog::new(document, ids, links, can_choose_page);
     crate::dialogs::host::open_held(app, dialog, relink).ok_or("no window")?;
     Ok(Value::Null)
 }
@@ -302,13 +314,15 @@ pub(crate) struct RelinkDialog {
     scope: String,
     path: String,
     paths: Vec<String>,
+    /// The optional override as typed. Absent when the selected link is not one placed document.
+    page: Option<String>,
     /// The file picker OK asked for, answered in a later pass.
     pick: Option<PickId>,
     held: HeldAnswer<Value>,
 }
 
 impl RelinkDialog {
-    fn new(document: (u64, u64), ids: Vec<Value>, links: Vec<LinkRow>) -> Self {
+    fn new(document: (u64, u64), ids: Vec<Value>, links: Vec<LinkRow>, can_choose_page: bool) -> Self {
         RelinkDialog {
             id: dialog_id(KEY),
             document,
@@ -318,6 +332,7 @@ impl RelinkDialog {
             scope: "selected".into(),
             path: String::new(),
             paths: vec![],
+            page: can_choose_page.then(String::new),
             pick: None,
             held: HeldAnswer::new(),
         }
@@ -327,10 +342,14 @@ impl RelinkDialog {
         self.links.iter().map(|l| l.name.clone()).collect()
     }
 
+    fn valid_page(&self) -> bool {
+        replacement_page(&self.scope, self.page.as_deref()).is_ok()
+    }
+
     /// OK: the file in `path` (set by automation), else a file picked from the user. Does nothing while an answer is
     /// held or a pick is open.
     fn ok_step(&mut self, ctx: &egui::Context) {
-        if self.held.is_waiting() || self.pick.is_some() {
+        if self.held.is_waiting() || self.pick.is_some() || !self.valid_page() {
             return;
         }
         if !self.path.is_empty() {
@@ -348,6 +367,9 @@ impl RelinkDialog {
 
     /// `path` is the file for the next link. Nothing relinks before the last link has one.
     fn advance(&mut self, path: String) {
+        // The picker returns later. Do not silently drop an override if the fields
+        // became incompatible or invalid while the picker was open.
+        let Ok(page) = replacement_page(&self.scope, self.page.as_deref()) else { return };
         if self.scope == "each" {
             self.paths.push(path);
             if self.paths.len() < self.links.len() {
@@ -356,7 +378,11 @@ impl RelinkDialog {
             let entries: Vec<Value> = self.links.iter().zip(&self.paths).map(|(l, p)| json!({ "ids": l.ids, "path": p })).collect();
             self.held.file(json!({ "scope": "each", "paths": entries }));
         } else {
-            self.held.file(json!({ "ids": self.ids, "path": path, "scope": self.scope }));
+            let mut params = json!({ "ids": self.ids, "path": path, "scope": self.scope });
+            if let Some(page) = page {
+                params["page"] = json!(page);
+            }
+            self.held.file(params);
         }
     }
 
@@ -365,6 +391,19 @@ impl RelinkDialog {
             host.files().forget(ticket);
         }
     }
+}
+
+fn page_number(text: &str) -> Option<u32> {
+    text.trim().parse().ok().filter(|page| *page > 0)
+}
+
+fn replacement_page(scope: &str, text: Option<&str>) -> Result<Option<u32>, &'static str> {
+    let Some(text) = text.filter(|text| !text.trim().is_empty()) else { return Ok(None) };
+    let page = page_number(text).ok_or(tl!("Enter a positive page number or leave it blank to keep the current page."))?;
+    if scope != "selected" {
+        return Err(tl!("Choose Selected Instances to replace a page or artboard."));
+    }
+    Ok(Some(page))
 }
 
 impl HoldsOk for RelinkDialog {
@@ -405,13 +444,15 @@ impl StackDialog for RelinkDialog {
         let (each, done) = (self.scope == "each", self.paths.len());
         let entries: Vec<Entry<String>> = SCOPES.iter().map(|s| Entry::new((*s).to_owned(), scope_label(s))).collect();
         let (paths, folders) = (&self.paths, &self.folders);
+        let valid_page = self.valid_page();
+        let page = &mut self.page;
         let mut taken = None;
         let footer = ResetFooter::new(ui, None, true);
         let shown = FormDialog::new(tl!("Relink"), Bind::bound(&mut self.scope))
             .ok_label(tl!("Relink…"))
             .accept_stays_open(true)
             .enter_confirms(false)
-            .ok_enabled(!self.held.is_waiting() && ticket.is_none())
+            .ok_enabled(!self.held.is_waiting() && ticket.is_none() && valid_page)
             .show(ui, |ui, cx, scope| {
                 // A measuring run closes nothing: the real run of the pass makes the close.
                 if finish && !craft::ui::runtime::measure::active(ui.ctx()) {
@@ -436,6 +477,19 @@ impl StackDialog for RelinkDialog {
                 Field::new(tl!("Replace:")).show(ui, |ui, _| {
                     Select::new(tl!("Replace:"), Bind::bound(scope), &entries).show(ui);
                 });
+                if scope.as_str() == "selected"
+                    && let Some(page) = page.as_mut()
+                {
+                    let label = tl!("Replacement Page or Artboard (optional):");
+                    ui.add_enabled_ui(ticket.is_none(), |ui| {
+                        Field::new(label).show(ui, |ui, _| {
+                            TextField::new(label, Bind::bound(page)).show(ui);
+                        });
+                    });
+                }
+                if let Err(message) = replacement_page(scope, page.as_deref()) {
+                    Notice::new(Tone::Warn, message).layout(NoticeLayout::Inline).announce(Politeness::Polite).show(ui);
+                }
                 true
             });
         let ok = matches!(footer.pick(shown.picked), Some(ResetPick::Accept));
@@ -477,7 +531,14 @@ impl StackDialog for RelinkDialog {
     fn json_fields(&self) -> Option<Value> {
         // A caller with read roots can read a dialog opened without them, so a link's paths are left out.
         let links: Vec<Value> = self.links.iter().map(|l| json!({ "name": l.name, "ids": l.ids })).collect();
-        Some(json!({ "ids": self.ids, "links": links, "scope": self.scope, "path": self.path, "paths": self.paths }))
+        Some(json!({
+            "ids": self.ids,
+            "links": links,
+            "scope": self.scope,
+            "path": self.path,
+            "paths": self.paths,
+            "page": self.page.as_deref().and_then(page_number),
+        }))
     }
 
     fn set_json_field(&mut self, ctx: &egui::Context, field: &str, value: Value) -> Result<(), String> {
@@ -492,6 +553,19 @@ impl StackDialog for RelinkDialog {
                 self.scope = scope;
             }
             "path" => self.path = text()?,
+            "page" => {
+                let field = self.page.as_mut().ok_or_else(|| FieldRefusal::ReadOnly.message("page"))?;
+                if value.is_null() {
+                    field.clear();
+                } else {
+                    *field = value
+                        .as_u64()
+                        .and_then(|n| u32::try_from(n).ok())
+                        .filter(|n| *n > 0)
+                        .ok_or_else(|| FieldRefusal::Rejects(&value).message("page"))?
+                        .to_string();
+                }
+            }
             "paths" => {
                 let list = value.as_array().and_then(|a| a.iter().map(|p| p.as_str().map(str::to_owned)).collect::<Option<Vec<_>>>());
                 self.paths = list.ok_or_else(|| FieldRefusal::Rejects(&value).message(field))?;
@@ -509,6 +583,23 @@ mod tests {
     use vectorcraft_engine::Session;
 
     include!("../tests/support/dialogs/relink/tests.rs");
+
+    #[test]
+    fn a_picker_answer_does_not_discard_invalid_page_text() {
+        let links = vec![LinkRow { name: "original.pdf".into(), ids: vec![json!(1)], ..LinkRow::default() }];
+        let mut dialog = RelinkDialog::new((1, 0), vec![json!(1)], links, true);
+        // The JSON setter cannot create malformed text. Exercise the picker completion seam
+        // with raw input that would otherwise have been dropped before reaching the engine.
+        dialog.page = Some("0".into());
+        dialog.advance("replacement.pdf".into());
+        assert!(dialog.take_ok().is_none());
+        assert!(dialog.paths.is_empty());
+
+        dialog.page = Some("2".into());
+        dialog.advance("replacement.pdf".into());
+        let (_, answer) = dialog.take_ok().expect("a valid page reaches the relink command");
+        assert_eq!(answer["page"], 2);
+    }
 
     /// The folder shown by the row of each `(name, path, found)`; an empty path or found is one the row has not.
     fn shown_folders(rows: &[(&str, &str, &str)]) -> Vec<Option<String>> {

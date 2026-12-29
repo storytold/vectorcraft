@@ -54,6 +54,110 @@ mod tests {
         pass(app);
     }
 
+    fn setup_relink_pages(name: &str) -> (VectorcraftApp, std::path::PathBuf, std::path::PathBuf) {
+        use vectorcraft_testkit::pdf::{PdfPage, pdf};
+
+        let (app, dir) = setup(name, &[]);
+        let original = dir.join("original.pdf");
+        let replacement = dir.join("replacement.pdf");
+        let red = || PdfPage::new(100.0, 50.0, "1 0 0 rg 0 0 100 50 re f");
+        let blue = || PdfPage::new(100.0, 50.0, "0 0 1 rg 0 0 100 50 re f");
+        std::fs::write(&original, pdf(&[red(), blue()], None)).unwrap();
+        std::fs::write(&replacement, pdf(&[blue(), red()], None)).unwrap();
+        (app, original, replacement)
+    }
+
+    #[test]
+    fn relink_dialog_uses_the_requested_page_with_the_file_picker() {
+        let (mut app, original, replacement) = setup_relink_pages("replacement-page");
+        let picker = scripted(&mut app);
+        let place_at = |app: &mut VectorcraftApp, x| {
+            let placed = app.run("file.place", json!({"path": original, "page": 1, "link": true, "at": [x, 100]})).unwrap();
+            placed["ids"][0].as_u64().unwrap()
+        };
+        let id = place_at(&mut app, 100);
+        let other = place_at(&mut app, 260);
+        let info = |app: &mut VectorcraftApp, id| app.run("links.info", json!({ "id": id })).unwrap();
+        let original_info = info(&mut app, id);
+        app.run("ui.relinkDialog", json!({"ids": [id]})).unwrap();
+        assert!(fields(&app)["page"].is_null());
+        let before = app.session.active().unwrap().history.undo.len();
+        ok(&mut app, &[("page", json!(2))]);
+        assert_eq!(info(&mut app, id)["page"], json!(1));
+        assert_eq!(app.session.active().unwrap().history.undo.len(), before);
+        picker.answer(&[replacement.to_str().unwrap()]);
+        pass(&mut app);
+        assert!(open_dialogs(&app).is_empty());
+        let changed = info(&mut app, id);
+        assert_eq!(changed["page"], json!(2));
+        assert_eq!(changed["fileName"], "replacement.pdf");
+        let next = info(&mut app, other);
+        assert_eq!(next["page"], json!(1));
+        assert_eq!(next["fileName"], "original.pdf");
+        assert_eq!(app.session.active().unwrap().history.undo.len(), before + 1);
+        app.run("edit.undo", json!({})).unwrap();
+        let restored = info(&mut app, id);
+        assert_eq!((&restored["page"], &restored["fileName"]), (&original_info["page"], &original_info["fileName"]));
+        let _ = std::fs::remove_dir_all(original.parent().unwrap());
+    }
+
+    #[test]
+    fn replacement_page_field_is_disabled_while_the_file_picker_is_open() {
+        use craft::ui::contract::Role;
+
+        let (mut app, original, _) = setup_relink_pages("replacement-page-pending-picker");
+        let picker = scripted(&mut app);
+        let placed = app.run("file.place", json!({"path": original, "page": 1, "link": true, "at": [100, 100]})).unwrap();
+        let id = placed["ids"][0].as_u64().unwrap();
+        let mut panel = crate::tests::panel_harness::Panel::new(app, crate::tests::picks::dialogs);
+        panel.room(egui::vec2(900.0, 700.0));
+        panel.app().run("ui.relinkDialog", json!({"ids": [id]})).unwrap();
+        panel.frame();
+
+        let page = "Replacement Page or Artboard (optional):";
+        assert!(panel.enabled_role(page, Role::TEXT_INPUT));
+        panel.click("Relink…");
+        assert_eq!(picker.requests().len(), 1);
+        assert!(!panel.enabled_role(page, Role::TEXT_INPUT));
+
+        picker.cancel();
+        // The frame that consumes the answer still draws with the outstanding ticket.
+        panel.frame();
+        panel.frame();
+        assert!(panel.enabled_role(page, Role::TEXT_INPUT));
+        let _ = std::fs::remove_dir_all(original.parent().unwrap());
+    }
+
+    #[test]
+    fn all_instances_refuses_a_page_override_before_relinking() {
+        for pending_picker in [false, true] {
+            let name = if pending_picker { "relink-page-pending-scope" } else { "relink-page-all-instances" };
+            let (mut app, original, replacement) = setup_relink_pages(name);
+            let picker = scripted(&mut app);
+            let placed = app.run("file.place", json!({"path": original, "page": 1, "link": true, "at": [100, 100]})).unwrap();
+            let id = placed["ids"][0].as_u64().unwrap();
+            app.run("ui.relinkDialog", json!({"ids": [id]})).unwrap();
+            let before = app.session.active().unwrap().doc.clone();
+            let undo = app.session.active().unwrap().history.undo.len();
+            if pending_picker {
+                ok(&mut app, &[("page", json!(2))]);
+                assert_eq!(picker.requests().len(), 1);
+                let dialog = relink_dialog(&app).id;
+                answer_dialog(&mut app, dialog, &[("scope", json!("all"))], false);
+                picker.answer(&[replacement.to_str().unwrap()]);
+                pass(&mut app);
+            } else {
+                ok(&mut app, &[("scope", json!("all")), ("page", json!(2)), ("path", json!(replacement))]);
+                assert!(picker.requests().is_empty());
+            }
+            assert_eq!(fields(&app)["page"], 2, "the refused override remains visible to automation");
+            let active = app.session.active().unwrap();
+            assert_eq!(active.doc, before);
+            assert_eq!(active.history.undo.len(), undo);
+            let _ = std::fs::remove_dir_all(original.parent().unwrap());
+        }
+    }
+
     fn check_relink_stays_in_opening_drawing(native_picker: bool) {
         let (mut app, dir) = setup(if native_picker { "opening-picker" } else { "opening-path" }, &["source.png", "destination.png"]);
         let picker = scripted(&mut app);

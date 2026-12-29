@@ -1184,6 +1184,12 @@ fn a_dcs_file_that_an_older_ai_names_opens_as_an_image_of_its_plates() {
     let r = s.execute("links.update", &json!({ "ids": [id.0] })).unwrap();
     assert_eq!(r["updated"], json!([id.0]), "{r}");
     let square = write(&dir, "square.eps", &two_plates_square());
+    let before = relinked.doc().unwrap().doc.clone();
+    let undo = relinked.doc().unwrap().history.undo.len();
+    let reason = error(&mut relinked, "links.relink", json!({ "ids": [relink_id], "path": square, "page": 1 }));
+    assert!(reason.contains("DCS image has no page or artboard"), "{reason}");
+    assert_eq!(relinked.doc().unwrap().doc, before);
+    assert_eq!(relinked.doc().unwrap().history.undo.len(), undo);
     let r = relinked.execute("links.relink", &json!({ "ids": [relink_id], "path": square, "preserve": "transforms" })).unwrap();
     assert_eq!(r["relinked"], json!([relink_id]), "{r}");
     let mut opened = Session::new();
