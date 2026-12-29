@@ -289,7 +289,7 @@ mod tests {
         let first = app
             .run(
                 "text.create",
-                json!({"x": 10, "y": 10, "text": story, "font": family, "size": 12, "fit": "none", "area": {"width": 120, "height": 36}}),
+                json!({"x": 10, "y": 10, "text": story, "font": family, "size": 12, "area": {"width": 120, "height": 36, "fit": "none"}}),
             )
             .unwrap()["id"]
             .as_u64()
