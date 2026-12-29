@@ -415,12 +415,15 @@ fn reshaped_art(d: &Document, n: &Node, graphics: Graphics, budget: &SymbolArtBu
 /// The parameter that marks a geometry effect of a fill or stroke that [`set_rows_aside`] hides. The
 /// shapes of a group are reshaped without those effects, which would make a shape of each fill and
 /// stroke, and keep them for what the operation leaves, as in a group without effects. A Transform with
-/// Scale Strokes & Effects scales them while they are hidden. The name has a random part, so an effect of
-/// the document, of a symbol or of a plug-in does not have the mark.
-static ASIDE: LazyLock<String> = LazyLock::new(|| {
+/// Scale Strokes & Effects scales them while they are hidden.
+static ASIDE: LazyLock<String> = LazyLock::new(aside_mark);
+
+/// The name of [`ASIDE`]. It has a random part, so an effect of the document, of a symbol or of a plug-in
+/// does not have the mark.
+fn aside_mark() -> String {
     use std::hash::{BuildHasher, Hasher, RandomState};
     format!("_aside{:016x}", RandomState::new().build_hasher().finish())
-});
+}
 
 /// [`reshaped_art`] before the effects of the fills and strokes that are set aside show again.
 fn reshaped_group(d: &Document, n: &Node, graphics: Graphics, budget: &SymbolArtBudget) -> Option<Node> {

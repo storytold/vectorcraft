@@ -283,7 +283,8 @@ mod tests {
 
     /// The Shape Modes, Trap and Repeat each count what takes part in their own operation. A hidden square
     /// does not count. The copy that a group's Transform makes of its only square counts, except for Trap,
-    /// which works without that effect. A live compound shape still takes two selected objects.
+    /// whose traps go inside this group and are made from its shapes without the effect. A live compound shape
+    /// still takes two selected objects.
     #[test]
     fn the_panel_counts_what_takes_part_in_each_operation() {
         let on = |app: &VectorcraftApp| [operands(app) >= 2, trap_enabled(app), crate::menus::enabled(app, "pathfinder.repeat")];

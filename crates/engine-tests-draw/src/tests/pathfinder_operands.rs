@@ -558,8 +558,8 @@ fn trap_counts_ancestor_copies_for_a_directly_selected_path() {
 }
 
 /// In a group with a Transform a symbol instance counts as the shapes of its symbol, with the copies that are
-/// separate shapes, and a live object that the Transform copies counts as two. Trap leaves both out
-/// of reshaped art when traps go outside the group.
+/// separate shapes, and a live object that the Transform copies counts as two. Trap leaves both out,
+/// whether its traps go inside the group or outside it.
 #[test]
 fn symbols_and_live_objects_in_a_transformed_group_are_counted() {
     let counts =
@@ -571,7 +571,7 @@ fn symbols_and_live_objects_in_a_transformed_group_are_counted() {
         let instance = made(&s.execute("symbol.new", &json!({"ids": [one.0], "name": "One"})).unwrap());
         let g = group(&mut s, &[instance]);
         transform(&mut s, g, json!({"moveH": 50.0, "copies": copies}));
-        assert_eq!(counts(&s, g), [1 + copies, 1], "an instance with {copies} copies");
+        assert_eq!(counts(&s, g), [1 + copies, 0], "an instance with {copies} copies");
         edit(&mut s, g, |n| n.knockout = Knockout::On);
         assert_eq!(counts(&s, g), [1 + copies, 0], "an instance in a knockout group");
 
@@ -580,7 +580,7 @@ fn symbols_and_live_objects_in_a_transformed_group_are_counted() {
         let blend = made(&s.execute("object.blend.make", &json!({"steps": 1})).unwrap());
         let g = group(&mut s, &[blend]);
         transform(&mut s, g, json!({"moveV": 50.0, "copies": copies}));
-        assert_eq!(counts(&s, g), [1 + copies, 1], "a blend with {copies} copies");
+        assert_eq!(counts(&s, g), [1 + copies, 0], "a blend with {copies} copies");
         edit(&mut s, g, |n| n.knockout = Knockout::On);
         assert_eq!(counts(&s, g), [1 + copies, 0], "a blend in a knockout group");
     }
@@ -590,9 +590,31 @@ fn symbols_and_live_objects_in_a_transformed_group_are_counted() {
     let instance = made(&s.execute("symbol.new", &json!({"ids": squares.map(|id| id.0), "name": "Two"})).unwrap());
     let g = group(&mut s, &[instance]);
     transform(&mut s, g, json!({"scaleH": 200.0, "reference": 0}));
-    assert_eq!(counts(&s, g), [2, 1], "a symbol of two squares");
+    assert_eq!(counts(&s, g), [2, 0], "a symbol of two squares");
     select(&mut s, &[g]);
     assert_area(area(&pieces(&mut s, "minusFront"), &red()), 10_000.0);
+}
+
+/// The area of a compound shape takes the art of the blends in it, so Trap counts them in a reshaped group
+/// too, and traps that area with the square beside it.
+#[test]
+fn trap_counts_blends_in_a_compound_shape_of_a_transformed_group() {
+    let mut s = session();
+    let blends = [0.0, 100.0].map(|y| {
+        let ends = [200.0, 300.0].map(|x| rect(&mut s, Rect::new(x, y, x + 20.0, y + 20.0), red()));
+        select(&mut s, &ends);
+        made(&s.execute("object.blend.make", &json!({"steps": 1})).unwrap())
+    });
+    select(&mut s, &blends);
+    let shape = made(&s.execute("object.compoundShape.make", &json!({})).unwrap());
+    let square = rect(&mut s, Rect::new(310.0, 0.0, 360.0, 20.0), blue());
+    let g = group(&mut s, &[shape, square]);
+    transform(&mut s, g, json!({"moveV": 50.0}));
+    edit(&mut s, g, |n| n.knockout = Knockout::On);
+    assert_eq!(operand_count(&s.doc().unwrap().doc, &[g], OperandTaker::Trap), 3);
+    select(&mut s, &[g]);
+    let reply = s.execute("object.pathfinder.trap", &json!({"thickness": 2, "tintReduction": 100})).unwrap();
+    assert_eq!(reply["ids"].as_array().map(Vec::len), Some(1), "one group of traps above the group: {reply}");
 }
 
 /// Type that clips a group is no shape of it.

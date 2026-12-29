@@ -15255,7 +15255,8 @@ A shape that its own effects leave nothing of stays without area whatever effect
 Convert to Shape effect. The symbol instances in a selected object with geometry effects can hold 262,144 objects
 together, as on the canvas; past that the operation reports an error that ends in "select fewer objects" and leaves the
 art unchanged. Trap also takes the paths, compound paths and type in the group as those effects show them, with the
-copies of a Transform, but no symbol instance, blend or envelope, as without the effects. For a member that is
+copies of a Transform, but no symbol instance, blend or envelope, as without the effects. Trap reshapes such a group
+with everything in it, so the limit counts the symbol instances in it that are not selected too. For a member that is
 selected without its group, it takes the shapes that keep the style of that member; an area that a Pathfinder effect
 gives the style of another member is that member's. Its traps inside a
 group with a Transform effect are the exception: they are made from the shapes without the effect, which moves the traps
@@ -15275,8 +15276,9 @@ selected ones, objects that hold only hidden art, and a path, compound path or t
 clipping path of a clipping layer with a live Pathfinder effect counts, as the effect takes it. A path that a group's
 Transform copies into separate shapes counts as two. For Trap, this applies when traps stay outside that group or a
 group around it, including when a member is selected on its own. Where traps go inside the transformed group, the
-count uses the members before the effect. In reshaped art, Trap counts paths, compound paths and the letters of type,
-leaving out symbol instances, blends and envelopes. For the other operations a live object that a group's Transform
+count uses the members before the effect. In a group with geometry effects, Trap counts paths, compound paths and the
+letters of type. It leaves out symbol instances, blends and envelopes, except those in a compound shape or in an object
+with a Pathfinder effect, whose area takes their art. For the other operations a live object that a group's Transform
 copies counts as two, and a symbol instance in a group with geometry effects counts as the shapes of its symbol.
 Hidden objects take no part. The result of a Shape Mode or a Pathfinder operation replaces a group with everything in
 it, so a hidden member goes with the group, as an image in it does; Trap keeps the selected art and adds its traps to

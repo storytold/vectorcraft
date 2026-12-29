@@ -379,14 +379,15 @@ pub(crate) fn shape_count(d: &Document, n: &Node, taker: OperandTaker) -> usize 
 /// deep its groups nest (an expanded stroke is a group inside the group, #1635). Inside a compound
 /// shape or an object with a Pathfinder or geometry effect, a blend, an envelope or another live object
 /// and a symbol instance count as one shape each, as the area or the effect takes the art they draw. A
-/// symbol instance that only geometry effects take counts as the shapes of its symbol, except for Trap.
+/// symbol instance that only geometry effects take counts as the shapes of its symbol. Trap takes neither
+/// from geometry effects, so it counts them only in a compound shape or an object with a Pathfinder effect.
 /// The clipping path of a group or layer, a path, compound path or type, counts only when a Pathfinder
 /// effect of a clipping layer takes it. The effects are not evaluated: a shape that a Transform copies into
 /// separate shapes counts as two, and so does a live object that it copies. Trap counts separate copies
-/// where traps stay outside the group with the effect or a group around it. In that
-/// reshaped art Trap counts only paths, compound paths and type as its letters alone. Type counts as
-/// one shape with its inline graphics, or as one for its letters and those of the symbol of each graphic in
-/// `d` for a Pathfinder, and for a Shape Mode when its Pathfinder effects combine its letters.
+/// where traps stay outside the group with the effect or a group around it, and type as its letters alone.
+/// For the others type counts as one shape with its inline graphics, or as one for its letters and those of
+/// the symbol of each graphic in `d` for a Pathfinder, and for a Shape Mode when its Pathfinder effects
+/// combine its letters.
 fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node], traps_outside: bool) -> usize {
     // Counted without copying the shapes: the panel asks every frame.
     struct Count<'a> {
@@ -467,13 +468,12 @@ fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node]
         if !visible {
             return;
         }
-        // Trap takes only leaf shapes from reshaped art.
-        let takes_live_art = in_shape && (out.taker != OperandTaker::Trap || around.is_none());
         match &n.kind {
             NodeKind::Group { .. } | NodeKind::Layer { .. } => {
                 let reshaped = effects::has_geometry(&n.appearance.effects);
                 let operates = last_operation(n).is_some();
-                let in_shape = in_shape || reshaped || n.is_compound_shape() || operates;
+                // Trap takes only leaf shapes from the art that geometry effects reshape.
+                let in_shape = in_shape || n.is_compound_shape() || operates || reshaped && out.taker != OperandTaker::Trap;
                 // A top-level layer holds its traps and moves them with its geometry effects.
                 let traps_outside = traps_outside
                     || out.taker == OperandTaker::Trap
@@ -495,12 +495,12 @@ fn count_shapes(d: &Document, n: &Node, taker: OperandTaker, ancestors: &[&Node]
                 out.graphics = kept;
             }
             // Geometry effects and inline graphics take the shapes of the instance, and other effects its area.
-            NodeKind::SymbolInstance { symbol, .. } if takes_live_art && out.graphics => {
+            NodeKind::SymbolInstance { symbol, .. } if in_shape && out.graphics => {
                 let here = Around(n, around);
                 count_symbol(symbol, around.map(|_| &here), out);
             }
-            NodeKind::SymbolInstance { .. } if takes_live_art => count_leaf(n, around, out),
-            _ if takes_live_art && vectorcraft_doc::live::is_live(n) => count_leaf(n, around, out),
+            NodeKind::SymbolInstance { .. } if in_shape => count_leaf(n, around, out),
+            _ if in_shape && vectorcraft_doc::live::is_live(n) => count_leaf(n, around, out),
             _ => each_leaf(n, &mut |leaf| count_leaf(leaf, around, out)),
         }
     }
