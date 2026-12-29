@@ -7,7 +7,7 @@ use std::sync::Mutex;
 use craft_svg::tree::draw::resvg;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Document, LinkInfo, NodeKind};
-use vectorcraft_svg::{ImportOptions, MAX_NESTED_SVG_READS, import_with, import_within};
+use vectorcraft_svg::{ImportOptions, MAX_ELEMENT_DEPTH, MAX_NESTED_SVG_READS, import_with, import_within};
 use vectorcraft_testkit::raster::{Image, assert_similar, render_artboard};
 
 const ONE_LEFT_OUT: &str = "1 use element was left out: the art it links to in another file wasn't read";
@@ -864,6 +864,94 @@ fn a_link_without_a_fragment_shows_the_whole_file() {
         assert_eq!(paints(&opened.doc), [red.clone(), blue.clone(), red, blue.clone(), blue], "{id}");
         assert!(opened.warnings.is_empty(), "{id}: {:?}", opened.warnings);
         assert_eq!(opened.asked, ["art/icon.svg"], "{id}");
+    }
+}
+
+/// A `<use>` of a symbol or an SVG shows nothing with a width or a height of zero, or when what it shows has
+/// an empty `viewBox`, wherever that is. A `<use>` of any other element has no size.
+#[test]
+fn a_use_of_zero_size_shows_nothing() {
+    let art = rect(8);
+    let symbol = format!(r#"<symbol id="s" viewBox="0 0 20 20">{art}</symbol>"#);
+    let nested = format!(r#"<svg id="n" width="20" height="20">{art}</svg>"#);
+    let empty = format!(r#"<symbol id="e" viewBox="0 0 0 20">{art}</symbol><defs><svg id="v" viewBox="0,0,20,0">{art}</svg></defs>"#);
+    let files = [("icons.svg", svg(&symbol)), ("icon.svg", svg(&art))];
+    for (link, size, defs) in [
+        ("#s", r#"width="0" height="20""#, symbol.clone()),
+        ("#s", r#"width="20" height="0px""#, symbol.clone()),
+        ("#s", r#"height="0%""#, symbol.clone()),
+        ("#n", r#"width="0""#, format!("<defs>{nested}</defs>")),
+        ("#e", r#"width="20" height="20""#, empty.clone()),
+        ("#v", r#"width="20" height="20""#, empty),
+        ("icons.svg#s", r#"width="0" height="20""#, String::new()),
+        ("icon.svg", r#"height="0""#, String::new()),
+    ] {
+        for href in ["href", "xlink:href"] {
+            let body = format!(r##"{defs}<use {href}="{link}" {size}/><rect width="4" height="4"/>"##);
+            let opened = open(&svg(&body), &files);
+            assert_eq!(widths(&opened.doc), [4], "{link} {size} {href}");
+            let image = vectorcraft_svg::base64_encode(svg(&body).as_bytes());
+            let opened = open(&svg(&format!(r#"<image href="data:image/svg+xml;base64,{image}" width="200" height="120"/>"#)), &[]);
+            let shown = widths(&opened.doc);
+            assert_eq!([4, 8].map(|width| shown.contains(&width)), [true, false], "{link} {size} {href} in an SVG image: {shown:?}");
+        }
+    }
+    let plain = svg(r##"<defs><g id="g"><rect width="9" height="9"/></g></defs><use href="#g" width="0" height="0"/>"##);
+    assert_eq!(widths(&open(&plain, &[]).doc), [9]);
+}
+
+/// A nested SVG of zero size shows nothing where it stands. What it defines can be used, and a `<use>` that
+/// gives it a size shows it.
+#[test]
+fn a_nested_svg_of_zero_size_shows_nothing() {
+    let art = rect(8);
+    for size in [r#"width="0" height="0""#, r#"width="20" height="0mm" style="fill:red""#, r#"viewBox="0 0 0 0" style="display:inline!important""#] {
+        let text = svg(&format!(r##"<svg {size}><g id="a">{art}</g></svg><use href="#a" x="50"/><rect width="4" height="4"/>"##));
+        let opened = open(&text, &[]);
+        assert_eq!(widths(&opened.doc), [8, 4], "{size}");
+        assert!(opened.warnings.is_empty(), "{size}: {:?}", opened.warnings);
+    }
+    // Two beside each other, so that one starts where the other ends.
+    let sized: String = ["m", "n"].map(|id| format!(r#"<svg id="{id}" width="0" height="0" overflow="visible">{art}</svg>"#)).concat();
+    let uses = r##"<use href="#m" width="20" height="20"/><use href="#n" width="20" height="20"/>"##;
+    for body in [format!("{sized}{uses}"), format!("<defs>{sized}</defs>{uses}")] {
+        assert_eq!(widths(&open(&svg(&body), &[]).doc), [8, 8], "{body}");
+    }
+}
+
+#[test]
+fn zero_size_svg_wrappers_fit_by_branch() {
+    // The root, the nested SVG, and its rectangle account for the other three levels.
+    let groups = MAX_ELEMENT_DEPTH - 3;
+    let text = svg(&format!(
+        r##"{}<svg width="0" height="0" overflow="visible" style="display:inline!important">{}</svg>{}<svg id="shallow" width="0" height="0" overflow="visible">{}</svg><use href="#shallow" width="20" height="20"/>"##,
+        "<g>".repeat(groups),
+        rect(16),
+        "</g>".repeat(groups),
+        rect(8),
+    ));
+    let opened = open(&text, &[]);
+    assert_eq!(widths(&opened.doc), [8]);
+    assert_eq!(left_out(&opened.warnings).len(), 1, "{:?}", opened.warnings);
+}
+
+/// Style rules that select elements by the link of a `<use>` of zero size, or by where an SVG is, still reach
+/// the art beside them.
+#[test]
+fn style_rules_match_beside_art_of_zero_size() {
+    let art = rect(8);
+    let red = r#"<rect class="r" width="4" height="4"/>"#;
+    for body in [
+        format!(
+            r##"<style>use[href="#n"] + rect{{fill:#ff0000}}</style><defs><g><svg id="n">{art}</svg></g></defs><use href="#n" width="0"/>{red}"##
+        ),
+        format!(
+            r##"<style>svg + rect{{fill:#ff0000}}</style><svg id="n" width="0" height="0" overflow="visible"><g fill="#ff0000">{art}</g></svg>{red}<use href="#n" width="20" height="20"/>"##
+        ),
+    ] {
+        let paints = paints(&open(&svg(&body), &[]).doc);
+        let fills: Vec<&Paint> = paints.iter().map(|(fill, _)| fill).collect();
+        assert_eq!(fills, vec![&rgb(255, 0, 0); body.matches("fill=").count() + 1], "{body}");
     }
 }
 

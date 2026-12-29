@@ -859,11 +859,11 @@ impl Importer {
         if let Some(effects) = fx::exact_effects(filters, ts, &self.filter_metadata) {
             return effects;
         }
-        let held = if self.files.held_by_filters() { fx::held(filters, &self.filter_sources) } else { 0 };
+        let (held, has_files) = if self.filters_hold_pictures { fx::held(filters, &self.filter_sources) } else { (0, false) };
         let held_before = self.files.held_by_objects();
         let fits = held == 0 || self.files.fits_object(held);
         if !fits {
-            self.warn(super::files::LINKED_FROM_FILTER.into());
+            self.warn(if has_files { super::files::LINKED_FROM_FILTER } else { super::files::TOO_MANY_PICTURES }.into());
         }
         let imported = fits.then(|| fx::fallback_effects(filters, ts, &self.filter_metadata, &self.filter_sources)).flatten();
         if !matches!(imported, Some((_, false))) {
@@ -1581,6 +1581,7 @@ mod tests {
             pattern_suffixes: HashMap::new(),
             filter_metadata: Arc::default(),
             filter_sources: HashMap::new(),
+            filters_hold_pictures: false,
             files: Files::default(),
             image_keys: HashMap::new(),
             hidden_images: BTreeMap::new(),

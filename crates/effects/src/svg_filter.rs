@@ -21,6 +21,7 @@ use crate::pixel::PixelSpace;
 use crate::util::{num, text};
 
 pub mod defaults;
+pub mod pictures;
 #[cfg(test)]
 mod tests;
 
@@ -302,9 +303,17 @@ const MAX_NUMBER_TEXT: usize = 327;
 /// it: each of `x`, `y`, `width` and `height` as ` height="…"` with the longest number.
 const REGION_ROOM: usize = 4 * (" height=\"\"".len() + MAX_NUMBER_TEXT);
 
-/// The longest form SVG output writes ([`svg11`]): room is left within [`SvgFilter::MAX_XML`], the
-/// longest filter SVG import reads, for the id written into it. Measured with [`written_len`].
+/// The longest form SVG output writes ([`svg11`]), without its pictures: room is left within
+/// [`SvgFilter::MAX_XML`], the longest filter SVG import reads, for the id written into it. Measured with
+/// [`written_len`].
 const MAX_WRITTEN_XML: usize = SvgFilter::MAX_XML - WRITTEN_ID_ROOM;
+
+/// Can SVG output write `xml` with `room` more bytes in a form that import reads back
+/// ([`MAX_WRITTEN_XML`], [`SvgFilter::MAX_PICTURES`])?
+fn is_short_enough_written(xml: &str, room: usize) -> bool {
+    let pictures = SvgFilter::pictures(xml);
+    written_len(xml).saturating_sub(pictures) + room <= MAX_WRITTEN_XML && pictures <= SvgFilter::MAX_PICTURES
+}
 
 /// How long `s` is as SVG output can write it and import reads it back: SVG output with the Latin-1
 /// encoding writes each character past U+00FF as `&#x…;`, which import keeps as text, so the
@@ -342,9 +351,9 @@ fn written_len(s: &str) -> usize {
 /// others in [`LATER_BLEND_MODES`]); an `feDropShadow` whose `flood-color` isn't a color, such as
 /// `currentColor` (resvg draws it black), or in a filter with `primitiveUnits="objectBoundingBox"`
 /// (where resvg fills an `feFlood` without a subregion over the object's box alone); more than
-/// [`MAX_PRIMITIVES`] primitives once the shadows are expanded; or more than [`MAX_WRITTEN_XML`]
-/// bytes. SVG output then leaves the filter out like other pixel effects, and exports that turn
-/// such effects into images draw the object as an image.
+/// [`MAX_PRIMITIVES`] primitives once the shadows are expanded; or a form too long for import
+/// ([`is_short_enough_written`]). SVG output then leaves the filter out like other pixel effects, and
+/// exports that turn such effects into images draw the object as an image.
 fn svg11(xml: &str) -> Option<String> {
     use std::collections::HashSet;
     let (wrapped, _) = wrap(xml);
@@ -426,7 +435,7 @@ fn svg11(xml: &str) -> Option<String> {
         }
         out.push_str("</filter>");
     }
-    (written_len(&out) <= MAX_WRITTEN_XML).then_some(out)
+    is_short_enough_written(&out, 0).then_some(out)
 }
 
 /// The primitives of filter `f`, in order. usvg skips any other element in it, but stops there too
@@ -810,10 +819,11 @@ fn filter_element<'a, 'i>(doc: &'a roxmltree::Document<'i>) -> Result<roxmltree:
 }
 
 /// Check filter `xml` and return its name (its `id`): one `<filter>` element with an `id`, up to
-/// [`SvgFilter::MAX_XML`] bytes, 1 to [`MAX_PRIMITIVES`] primitives, `feTurbulence` octaves up to
-/// [`MAX_OCTAVES`], `feConvolveMatrix` kernels up to [`MAX_KERNEL`] cells a side, morphology
-/// radii, standard deviations and kernel units up to [`MAX_RADIUS`], [`MAX_STD_DEVIATION`] and
-/// [`MAX_KERNEL_UNIT`], images only as PNG, JPEG, GIF or WebP `data:` URLs, that resvg can draw.
+/// [`SvgFilter::MAX_XML`] bytes beside its pictures and [`SvgFilter::MAX_PICTURES`] of them, 1 to
+/// [`MAX_PRIMITIVES`] primitives, `feTurbulence` octaves up to [`MAX_OCTAVES`], `feConvolveMatrix`
+/// kernels up to [`MAX_KERNEL`] cells a side, morphology radii, standard deviations and kernel units up
+/// to [`MAX_RADIUS`], [`MAX_STD_DEVIATION`] and [`MAX_KERNEL_UNIT`], images only as PNG, JPEG, GIF or
+/// WebP `data:` URLs, that resvg can draw.
 pub fn check(xml: &str) -> Result<String, String> {
     checked_form(xml).map(|(name, _)| name)
 }
@@ -897,10 +907,10 @@ pub fn writes_live(effects: &[vectorcraft_doc::Effect]) -> bool {
 const MAX_DEPTH: usize = 16;
 
 /// How long the form of a filter that is drawn may be: a checked filter (at most
-/// [`SvgFilter::MAX_XML`] bytes) with the region attributes and id that drawing writes into it.
-const MAX_DRAWN_XML: usize = 2 * SvgFilter::MAX_XML;
+/// [`SvgFilter::MAX_WITH_PICTURES`] bytes) with the region attributes and id that drawing writes into it.
+const MAX_DRAWN_XML: usize = SvgFilter::MAX_XML + SvgFilter::MAX_WITH_PICTURES;
 
-/// Filter `xml`, `wrapped` by [`wrap`], read as XML: refused past [`SvgFilter::MAX_XML`] bytes and,
+/// Filter `xml`, `wrapped` by [`wrap`], read as XML: refused past the limits of [`SvgFilter::fits`] and,
 /// before the parser (which recurses) sees it, when its elements nest deeper than [`MAX_DEPTH`].
 fn read<'a>(xml: &str, wrapped: &'a str) -> Result<roxmltree::Document<'a>, String> {
     within_size(xml)?;
@@ -1189,10 +1199,11 @@ pub fn primitive_forms(xml: &str) -> Option<Vec<String>> {
     Some(first_filter(tree.root())?.primitives().iter().map(|p| format!("{:?}", p.kind())).collect())
 }
 
-/// Is filter `xml` at most [`SvgFilter::MAX_XML`] bytes? Checked before the text is copied.
+/// Is filter `xml` within the limits of [`SvgFilter::fits`]? Checked before the text is copied.
 fn within_size(xml: &str) -> Result<(), String> {
-    if xml.len() > SvgFilter::MAX_XML {
-        return Err(format!("an SVG filter is at most {} KB", SvgFilter::MAX_XML / 1024));
+    if !SvgFilter::is_short_enough(xml) {
+        let (code, pictures) = (SvgFilter::MAX_XML / 1024, SvgFilter::MAX_PICTURES / 1024);
+        return Err(format!("an SVG filter is at most {code} KB without its images, and their data URLs take at most {pictures} KB in all"));
     }
     Ok(())
 }
@@ -1977,7 +1988,7 @@ impl SvgFilterFx {
     /// 1.1 can't hold it ([`Self::writes_as_svg11`]).
     pub fn written_xml(&self, user_box: Rect) -> Option<String> {
         let out = self.with_region(&self.svg11_form()?, user_box)?;
-        (written_len(&out) <= MAX_WRITTEN_XML).then_some(out)
+        is_short_enough_written(&out, 0).then_some(out)
     }
 
     /// Can SVG 1.1 output write the filter as a `<filter>` element ([`svg11`]) that SVG import
@@ -1987,7 +1998,7 @@ impl SvgFilterFx {
     }
 
     /// The filter's SVG 1.1 form ([`svg11`]) when, with any region and id that SVG output writes
-    /// into it, it is a filter SVG import reads ([`check`]): at most [`SvgFilter::MAX_XML`] bytes,
+    /// into it, it is a filter SVG import reads ([`check`]): within the limits of [`SvgFilter::fits`],
     /// [`MAX_PRIMITIVES`] primitives and [`MAX_DEPTH`] levels deep, and drawn. Remembered for the
     /// filters seen last, so export does not check a filter again for each object.
     fn svg11_form(&self) -> Option<Arc<str>> {
@@ -1996,7 +2007,7 @@ impl SvgFilterFx {
         let region = if self.measured { REGION_ROOM } else { 0 };
         remembered(&FORMS, &self.xml, |xml| {
             let form = svg11(xml)?;
-            (written_len(&form) + region <= MAX_WRITTEN_XML && check(&form).is_ok()).then(|| Arc::from(form))
+            (is_short_enough_written(&form, region) && check(&form).is_ok()).then(|| Arc::from(form))
         })
     }
 

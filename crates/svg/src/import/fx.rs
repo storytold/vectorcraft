@@ -18,7 +18,7 @@ use craft_svg::tree::usvg::filter::{
 use craft_svg::tree::usvg::roxmltree;
 use serde_json::json;
 use vectorcraft_color::Color;
-use vectorcraft_doc::{Document, Effect};
+use vectorcraft_doc::{Document, Effect, SvgFilter};
 
 /// Attribute our export writes on the filter of a shadow or glow whose blend mode isn't normal
 /// (filters composite normally; the mode comes back on import).
@@ -129,7 +129,8 @@ pub(crate) struct Source {
     primitives: Vec<String>,
     order: usize,
     styled: bool,
-    /// The bytes of its XML that are the data URLs of files it links to.
+    /// The bytes of its XML that are the data URLs of files it links to, or of all its pictures when it is
+    /// longer than [`SvgFilter::MAX_XML`].
     held: usize,
     /// The names of those files.
     files: Vec<Arc<str>>,
@@ -138,6 +139,11 @@ pub(crate) struct Source {
 }
 
 impl Source {
+    /// Does it hold pictures that count for each object ([`held`])?
+    pub(super) fn holds_pictures(&self) -> bool {
+        self.held > 0
+    }
+
     /// The filter's name when [`vectorcraft_effects::svg_filter::check`] takes it.
     fn name(&self) -> Option<&String> {
         self.name.get_or_init(|| vectorcraft_effects::svg_filter::check(&self.xml).ok()).as_ref()
@@ -171,7 +177,7 @@ pub(super) fn sources(
         .filter_map(|(order, n)| {
             let id = n.attribute("id")?.to_string();
             let primitives = n.children().filter(roxmltree::Node::is_element).map(|p| p.tag_name().name().to_string()).collect();
-            let (mut xml, held, files) = hrefs_as_written(n, vectorcraft_effects::svg_filter::element_xml(n, text)?, &href);
+            let (mut xml, mut held, files) = hrefs_as_written(n, vectorcraft_effects::svg_filter::element_xml(n, text)?, &href);
             // A filter of another file is under an id made up for it, with its own as its label.
             // That may be longer than the name of an effect.
             let name: String = n.attribute("data-name").unwrap_or_default().trim().chars().take(vectorcraft_effects::svg_filter::MAX_NAME).collect();
@@ -180,6 +186,9 @@ pub(super) fn sources(
                 && let Some(named) = vectorcraft_effects::svg_filter::with_id(&xml, &name)
             {
                 xml = named;
+            }
+            if xml.len() > SvgFilter::MAX_XML {
+                held = held.max(SvgFilter::pictures(&xml));
             }
             let styled = vectorcraft_effects::svg_filter::depends_on_styles(n, &styles);
             Some((id, Source { xml, primitives, order, styled, held, files, ..Default::default() }))
@@ -299,9 +308,12 @@ fn keeps(filters: &[Arc<Filter>], ts: Affine, sources: &HashMap<String, Source>)
     vectorcraft_effects::svg_filter::user_space(ts).is_some() && filters.iter().all(|filter| source_kept(filter, sources).is_some())
 }
 
-/// The bytes of the data URLs of files that the effects [`kept`] makes of `filters` hold.
-pub(super) fn held(filters: &[Arc<Filter>], sources: &HashMap<String, Source>) -> usize {
-    filters.iter().filter_map(|filter| source_of(filter, sources)).map(|source| source.held).fold(0, usize::saturating_add)
+/// The bytes of pictures that the effects [`kept`] makes of `filters` hold, those that count for each
+/// object: the data URLs of files, and all the pictures of a filter longer than [`SvgFilter::MAX_XML`].
+/// With it, whether any of them is a file's.
+pub(super) fn held(filters: &[Arc<Filter>], sources: &HashMap<String, Source>) -> (usize, bool) {
+    let sources = filters.iter().filter_map(|filter| source_of(filter, sources));
+    sources.fold((0, false), |(held, has_files), source| (held.saturating_add(source.held), has_files || !source.files.is_empty()))
 }
 
 /// The names of the files that the effects [`kept`] made from `sources` hold in `doc`, the art of its

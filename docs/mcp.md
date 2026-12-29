@@ -3551,8 +3551,9 @@ found in the SVG's folder; only files on this computer or the SVG's network shar
 absolute paths) stay linked images (see Linked images); SVG files and `data:` SVGs become art; a file that
 can't be read becomes a placeholder in its box, named in `warnings` and, in `document.open`'s reply, in `missingLinks`.
 A raster file in the SVG's folder or its subfolders that an `<feImage>` links to is embedded in the SVG filter effect as
-a data URL, and one of the `warnings` names the embedded files. A filter holds at most 64 KB, its images included, and
-the files in the filters of all objects take at most 64 MB. A filter whose files are elsewhere, can't be read, aren't
+a data URL, and one of the `warnings` names the embedded files. A filter holds at most 64 KB without its images, whose
+data URLs take at most 1 MB together, and the files in the filters of all objects, with the other images of filters longer
+than 64 KB, take at most 64 MB. A filter whose files are elsewhere, can't be read, aren't
 raster images, have more than 16,777,216 pixels or pass these limits is left out, with `warnings`.
 A `<use>` in the drawing or in a definition the drawing uses shows the element it links to in another SVG file
 (`icons.svg#leaf`). A link without a fragment (`icon.svg`) shows the whole file, in the `width` and `height` of the
@@ -3565,7 +3566,9 @@ the link names no element or leads back to itself, or the SVG with the art of ot
 linked elements that fit come in, small ones first, found by measuring at most 16 sets of them and importing at most eight
 others). The links (`<a href>`) in art that a `<use>` shows come in with each copy; one whose `<a>` has both a clip path
 and a mask, holds a filter, nests too deeply, is in an XML entity or takes styles that can't be kept is left out, with one
-of the `warnings`. A `<use>` in an SVG that an `<image>` shows doesn't show the art of another file: it is left
+of the `warnings`. A `<use>` of a `<symbol>` or an `<svg>` shows nothing when its `width` or `height` is zero, and neither does
+a nested `<svg>` of zero size or one of them whose `viewBox` has no width or height; what is defined in it can still be used.
+A `<use>` in an SVG that an `<image>` shows doesn't show the art of another file: it is left
 out and counted too.
 Each reason an `<image>` is left out, but for `visibility="hidden"`, gives one of the `warnings`: a damaged data URL or
 one of a type that isn't read, a TIFF with more pixels than may be decoded, an SVG image that can't be read or has no
@@ -16342,7 +16345,7 @@ listed in the default's place. `svgFilter.delete` refuses a default the document
 lists the default again, and applying the default again makes the effects that still name it draw with it.
 `svgFilter.list {}` returns the document's filters as `filters: [{name, xml}]` and the defaults as
 `defaults: [{name, xml, inDocument}]`. Each filter is one `<filter>`
-element whose `id` is its name, with 1 to 64 primitives and at most 64 KB of XML (`feTurbulence` octaves up to 10,
+element whose `id` is its name, with 1 to 64 primitives and at most 64 KB of XML without its images, whose `data:` URLs take at most 1 MB together (`feTurbulence` octaves up to 10,
 `feConvolveMatrix` kernels up to 9 cells a side, `feMorphology` radii and `kernelUnitLength` up to 100 and
 `stdDeviation` up to 500 user units, elements nested at most 16 deep). It holds only filter primitives,
 what they hold, and `desc` and `title`: no scripts, no event attributes, and images only as PNG, JPEG, GIF or WebP
@@ -16360,8 +16363,9 @@ filter. Deleting a filter that objects use leaves their effects in place, still 
 empty) until a filter of that name is defined or imported again. A pasted effect that names one of the document's
 filters but draws another definition keeps its own filter under a free name (`Soft 2`); pasted back into the document
 it was copied from, it takes the document's filter. The free name is one that no filter of the document and no effect in
-its art, brushes or graphic styles uses; when no such name keeps the filter within 64 KB, the paste is refused. Opened from such an effect, Apply SVG Filter shows the
-name above the list, not selectable. `effect.apply {effect: "svg.filter", params: {xml}}` takes a filter
+its art, brushes or graphic styles uses; when no such name keeps the filter within these limits, the paste is refused. Opened from such an effect, Apply SVG Filter shows the
+name above the list, not selectable. In the `code` of its dialog a filter longer than 64 KB names its images `picture-1`,
+`picture-2` and so on, and Save puts their `data:` URLs back. `effect.apply {effect: "svg.filter", params: {xml}}` takes a filter
 directly and names it by its `id`; an `xml` that isn't one such filter is an error. A filter listed before the object's
 or group's own Transform effect with copies is drawn on each copy, its user space moved, turned, reflected and scaled
 with the copy; one listed after it is drawn once around all the copies. A copy's filter `scale` stops at 0.001 and
@@ -16432,7 +16436,7 @@ and an `feComposite` operator SVG 1.1 lacks, or `edgeMode` on a primitive other 
 the canvas draws them. A filter with an `feBlend` mode SVG 1.1 lacks (`overlay` and the others), an `feDropShadow`
 whose `flood-color` is `currentColor` or with `primitiveUnits="objectBoundingBox"`, or more than 64 primitives once
 its shadows are expanded, has no SVG 1.1 form. Neither does a filter whose written form, with its region and id, is
-one SVG import would not read, such as one longer than 64 KB. In that case, otherwise, and with the SVG Tiny 1.2 profile, the object
+one SVG import would not read, such as one longer than 64 KB without its images. In that case, otherwise, and with the SVG Tiny 1.2 profile, the object
 becomes an image. SVG import keeps a filter that the live effects (Drop Shadow, the
 glows, Gaussian Blur, Feather) can't express as an `svg.filter` effect holding the filter's XML, with `scale`,
 `origin` and, when the object's user space is turned, skewed or scaled unevenly (a `rotate`, `skewX`, `skewY`, uneven

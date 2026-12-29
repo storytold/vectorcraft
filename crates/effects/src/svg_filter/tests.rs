@@ -1267,6 +1267,39 @@ fn a_filters_images_share_the_pixel_cap() {
     assert!(check(&format!("<filter id=\"a\">{half}{half}</filter>")).is_ok(), "two halves fill the cap exactly");
 }
 
+/// The data URLs of a filter's images have a limit of their own, beside that for the rest of its text. SVG
+/// output writes a filter with long images in a form that import reads back.
+#[test]
+fn a_filters_images_have_their_own_size_limit() {
+    // A PNG file whose data URL is `length` bytes long: what follows its last chunk isn't read.
+    let url = |length: usize| {
+        let mut png = png_claiming(2, 2);
+        let head = "data:image/png;base64,";
+        png.resize((length - head.len()) / 4 * 3, 0);
+        format!("{head}{}", base64(&png))
+    };
+    let filter_of = |urls: &[&str], text: usize| {
+        let images: String = urls.iter().map(|url| format!(r#"<feImage href="{url}"/>"#)).collect();
+        let empty = r#"<filter id="a"><feOffset result=""/></filter>"#.len() + images.len() - urls.iter().map(|url| url.len()).sum::<usize>();
+        format!(r#"<filter id="a">{images}<feOffset result="{}"/></filter>"#, "r".repeat(text - empty))
+    };
+    let (half, small) = (url(SvgFilter::MAX_PICTURES / 2), url(SvgFilter::MAX_XML));
+    for (urls, text, fits) in [
+        (vec![half.as_str(), &half], 200, true),
+        (vec![half.as_str(), &half], SvgFilter::MAX_XML, true),
+        (vec![half.as_str(), &half], SvgFilter::MAX_XML + 1, false),
+        (vec![half.as_str(), &half, &small], 200, false),
+    ] {
+        let xml = filter_of(&urls, text);
+        assert_eq!(check(&xml).is_ok(), fits, "{} images, {text}: {:?}", urls.len(), check(&xml));
+        assert_eq!(xml.len() - SvgFilter::pictures(&xml), text);
+    }
+    let f = filter(json!({ "xml": filter_of(&[&half, &half], 200) }));
+    let written = f.written_xml(Rect::new(0.0, 0.0, 10.0, 10.0)).unwrap();
+    assert_eq!(written.matches(&half).count(), 2);
+    assert_eq!(check(&written), Ok("a".into()));
+}
+
 /// The image limit is for a filter's own images: the object it runs on is its source graphic
 /// whatever its size.
 #[test]

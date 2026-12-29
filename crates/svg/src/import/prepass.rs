@@ -9,7 +9,9 @@ use std::collections::hash_map::Entry;
 
 mod id_styles;
 mod shown_links;
+mod zero_size;
 pub(super) use id_styles::{MAX_STYLES, root_style};
+use zero_size::ZeroSize;
 
 /// What usvg would lose, found in the XML before it runs ([`prepass`]).
 #[derive(Default)]
@@ -304,7 +306,9 @@ pub(super) fn prepass<'s>(
     let foreign_attrs = markers.contains("xmlns:") && has_foreign_attributes(xml);
     let attribute_selectors = has_attribute_selectors(xml);
     let ellipses = !attribute_selectors && ["<circle", ":circle", "<ellipse", ":ellipse"].iter().any(|t| markers.contains(t));
-    if !css_transform
+    let zero_size = ZeroSize::find(xml);
+    if zero_size.is_empty()
+        && !css_transform
         && !not
         && !server_transforms
         && !events
@@ -340,7 +344,8 @@ pub(super) fn prepass<'s>(
     if markers.contains(crate::export::MIXES) {
         found.mixing = mixing(svg, xml, &mut edits);
     }
-    let room = room.saturating_sub(shown_links::mark(svg, xml, &mut edits, &mut found, room));
+    let link_depth = shown_links::mark(svg, xml, &mut edits, &mut found, room);
+    let room = room.saturating_sub(link_depth);
     if foreign_attrs {
         found.foreign = foreign_attributes(svg, xml, &mut edits, &mut found.warnings);
     }
@@ -393,6 +398,16 @@ pub(super) fn prepass<'s>(
             vector_effect::find(svg, xml, &css, &mut edits, &mut found);
         }
     }
+    // After the objects shown: what is in an `<svg>` left out stays out.
+    let hidden_depth = found.hidden_wraps.len();
+    found.moves_rules |= zero_size.leave_out(
+        svg,
+        xml,
+        room.saturating_sub(hidden_depth),
+        super::MAX_ELEMENT_DEPTH.saturating_sub(link_depth + hidden_depth),
+        &mut edits,
+        &mut found.warnings,
+    );
     found.files = files::Files::read(svg, xml, opts, read, &mut edits, &mut found.warnings);
     if !symbols.is_empty() && markers.contains('%') {
         edits.list.extend(symbol_units::rewrites(xml));
@@ -553,16 +568,28 @@ fn mixing(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) -> HashSet<St
     ids
 }
 
-/// [`mixing`] in an SVG image, `svg`, which has no prepass of its own: its style sheets keep matching what
-/// they matched. The text that takes comes out of `room`, in bytes; `None`, with none left, when it is
-/// more.
-pub(super) fn mixing_in_image(svg: &str, xml: &roxmltree::Document, edits: &mut Edits, room: &mut usize) -> Option<HashSet<String>> {
-    if !svg.contains(crate::export::MIXES) {
-        return Some(HashSet::new());
-    }
-    let ids = mixing(svg, xml, edits);
+/// [`mixing`] and [`ZeroSize`] in an SVG image, `svg`, which has no prepass of its own: its style sheets keep
+/// matching what they matched. The text that takes comes out of `room`, in bytes; `None`, with none left,
+/// when [`mixing`] needs more. There is room for `depth` more elements around those that nest the deepest,
+/// up to `limit` elements.
+pub(super) fn mixing_in_image(
+    svg: &str,
+    xml: &roxmltree::Document,
+    depth: usize,
+    limit: usize,
+    edits: &mut Edits,
+    room: &mut usize,
+    warnings: &mut Vec<String>,
+) -> Option<HashSet<String>> {
+    let ids = if svg.contains(crate::export::MIXES) { mixing(svg, xml, edits) } else { HashSet::new() };
+    let moves_rules = ZeroSize::find(xml).leave_out(svg, xml, depth, limit, edits, warnings);
     if rules_reach_marks(xml, &ids) {
         id_styles::preserve_within(svg, xml, edits, &mut vec![], room).ok()?;
+    } else if moves_rules {
+        let before = edits.clone();
+        if id_styles::preserve_within(svg, xml, edits, &mut vec![], room).is_err() {
+            *edits = before;
+        }
     }
     Some(ids)
 }
