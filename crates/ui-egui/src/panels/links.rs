@@ -846,8 +846,14 @@ pub(crate) fn openable_original(path: &str) -> Result<(), String> {
 /// (`links.list`'s `owner`): the symbol, graph design, pattern or brush whose art holds it, and the
 /// object whose opacity mask holds it, by `mask` (that object's name) or else by its id.
 pub(super) fn status_tip(r: &Value, mask: Option<String>) -> String {
-    let tip = file_tip(r);
-    let owner = &r["owner"];
+    let mut lines = vec![file_tip(r)];
+    lines.extend(owner_lines(&r["owner"], mask));
+    lines.join("\n")
+}
+
+/// Where an image outside the layer tree is stored, by its row's `owner` ([`status_tip`]): the art that holds it, then
+/// the object whose opacity mask holds it. Empty without an `owner`.
+pub(crate) fn owner_lines(owner: &Value, mask: Option<String>) -> Vec<String> {
     let name = owner["name"].as_str().unwrap_or_default();
     let art = match owner["kind"].as_str() {
         Some("symbol") => Some(tl!("Symbols")),
@@ -856,14 +862,9 @@ pub(super) fn status_tip(r: &Value, mask: Option<String>) -> String {
         Some("brush") => Some(tl!("Brushes")),
         _ => None,
     };
-    let tip = match art {
-        Some(kind) => format!("{tip}\n{} {name}", crate::i18n::colon(kind)),
-        None => tip,
-    };
-    match owner["maskOf"].as_u64() {
-        Some(id) => format!("{tip}\n{} {}", crate::i18n::colon(tl!("Opacity Mask")), mask.unwrap_or_else(|| id.to_string())),
-        None => tip,
-    }
+    let art = art.map(|kind| format!("{} {name}", crate::i18n::colon(kind)));
+    let mask = owner["maskOf"].as_u64().map(|id| format!("{} {}", crate::i18n::colon(tl!("Opacity Mask")), mask.unwrap_or_else(|| id.to_string())));
+    art.into_iter().chain(mask).collect()
 }
 
 /// The file, status and notes part of [`status_tip`].
