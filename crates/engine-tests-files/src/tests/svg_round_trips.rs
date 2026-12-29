@@ -41,7 +41,7 @@ proptest! {
 }
 
 #[test]
-fn rich_fixture_exports_with_all_options() {
+fn rich_fixture_exports_with_each_sample_option() {
     let s = fixtures::rich_session();
     let d = s.doc().unwrap().doc.clone();
     for o in sample_options() {

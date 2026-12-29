@@ -19,9 +19,8 @@
 //!
 //! Only `vectorcraft-testkit` may use this crate as a normal dependency. Every other crate uses it as
 //! a dev-dependency (enforced by `cargo xtask layers`).
-// Test support only (a dev-dependency of every crate that uses it): a failed setup or assertion
-// must panic, like `assert!`, so the shipped-code ban on panicking (AGENTS.md › Robustness) doesn't
-// apply here.
+// Test support only: a failed setup or assertion must panic, like `assert!`, so the shipped-code
+// ban on panicking (AGENTS.md › Robustness) doesn't apply here.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 #![forbid(unsafe_code)]
 #![doc(test(attr(forbid(unsafe_code))))]
