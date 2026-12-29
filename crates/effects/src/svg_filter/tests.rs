@@ -488,27 +488,50 @@ fn a_tile_repeats_the_subregion_of_its_input() {
     let of = |primitives: &str| {
         let xml = format!(r#"<filter id="F">{primitives}</filter>"#);
         let doc = roxmltree::Document::parse(&xml).unwrap();
-        let primitives = primitives_of(doc.root_element());
-        let [x, y] = [("x", "width"), ("y", "height")].map(|(from, size)| tiled(&primitives, from, size));
-        assert_eq!(x, y, "{primitives:?}");
-        x
+        tiled(&primitives_of(doc.root_element()))
     };
     assert_eq!(of(r#"<feFlood result="a"/><feFlood/><feTile in="a"/>"#), [true, false, false]);
     assert_eq!(of(r#"<feFlood/><feFlood/><feTile in="result1"/>"#), [true, false, false]);
     assert_eq!(of("<feFlood/><feFlood/><feTile/>"), [false, true, false]);
     assert_eq!(of(r#"<feFlood/><feFlood/><feTile in="unknown"/>"#), [false, true, false], "read as the one before it");
     assert_eq!(of("<feFlood/><feOffset/><feTile/>"), [true, true, false]);
-    let merged = |sides: &str| format!(r#"<feFlood result="a"/><feFlood/><feMerge{sides}><feMergeNode in="a"/><feMergeNode/></feMerge><feTile/>"#);
-    assert_eq!(of(&merged("")), [true, true, true, false], "a merge has its inputs' subregions");
-    assert_eq!(of(&merged(r#" x="0" y="0" width="2" height="2""#)), [false, false, true, false], "or its own");
-    assert_eq!(of(r#"<feFlood/><feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge><feTile/>"#), [false, true, false]);
     assert_eq!(of(r#"<feFlood/><feTile in="SourceGraphic"/>"#), [false, false]);
-    // A merge that sets its sides along x alone has its input's along y.
-    let xml = format!(r#"<filter id="F">{}</filter>"#, merged(r#" x="0" width="2""#));
-    let doc = roxmltree::Document::parse(&xml).unwrap();
-    let primitives = primitives_of(doc.root_element());
-    assert_eq!(tiled(&primitives, "x", "width"), [false, false, true, false]);
-    assert_eq!(tiled(&primitives, "y", "height"), [true, true, true, false]);
+}
+
+/// A primitive without sides of its own along an axis has the union of its inputs' there, and the
+/// filter's region when it reads the source or nothing.
+#[test]
+fn a_subregion_that_is_not_set_comes_from_the_results_read() {
+    let last = |primitives: &str| {
+        let xml = format!(
+            r#"<filter id="F"><feFlood x="1" width="2" y="0" height="4" result="a"/><feFlood x="5" width="1" result="b"/>{primitives}</filter>"#
+        );
+        let doc = roxmltree::Document::parse(&xml).unwrap();
+        let primitives = primitives_of(doc.root_element());
+        [("x", "width"), ("y", "height")].map(|(from, size)| *subregions(&primitives, from, size).last().unwrap())
+    };
+    let nodes = |inputs: &[&str]| inputs.iter().map(|i| format!(r#"<feMergeNode in="{i}"/>"#)).collect::<String>();
+    assert_eq!(last(&format!("<feMerge>{}</feMerge>", nodes(&["a", "b"]))), [Some((1.0, 6.0)), None]);
+    assert_eq!(last(&format!(r#"<feMerge y="1" height="2">{}</feMerge>"#, nodes(&["a", "b"]))), [Some((1.0, 6.0)), Some((1.0, 3.0))]);
+    assert_eq!(last(&format!("<feMerge>{}</feMerge><feGaussianBlur/>", nodes(&["a"]))), [Some((1.0, 3.0)), Some((0.0, 4.0))]);
+    assert_eq!(last(&format!("<feMerge>{}</feMerge>", nodes(&["a", "SourceGraphic"]))), [None; 2]);
+    assert_eq!(last(r#"<feTile in="a"/>"#), [None; 2]);
+    assert_eq!(last("<feFlood/>"), [None; 2]);
+    assert_eq!(last(r#"<feOffset in="a" x="1"/>"#), [None, Some((0.0, 4.0))], "one side alone isn't read here");
+}
+
+/// A tile made of two floods has the size of both together, in whole coarse pixels: 2.58 units, three
+/// of them, though the floods alone go to one and two.
+#[test]
+fn a_coarse_tile_of_several_results_repeats_at_their_size_together() {
+    let w = 128;
+    let xml = r##"<filter id="T" filterUnits="userSpaceOnUse" x="0" y="0" width="32" height="32"><feFlood flood-color="#ff0000" x="0.4" y="0" width="1" height="32" result="a"/><feFlood flood-color="#0000ff" x="1.49" y="0" width="1.49" height="32" result="b"/><feMerge><feMergeNode in="a"/><feMergeNode in="b"/></feMerge><feTile/></filter>"##;
+    let mut data = image(w, w, |_, _| [0, 255, 0, 255]);
+    filter(json!({ "xml": xml })).apply(&mut data, w, w, &space(w, w, 0.25, 1.0));
+    for period in [0, 1, 4, 9] {
+        let [first, second] = [2, 8].map(|x| at(&data, w, x + 12 * period, 64));
+        assert!(first[0] > first[2] && second[2] > second[0], "period {period}: {first:?}, {second:?}");
+    }
 }
 
 /// On coarser pixels, the subregion of a primitive before the last one is drawn within half of one

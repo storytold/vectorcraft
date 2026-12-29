@@ -1747,6 +1747,30 @@ fn shared_box_unit_shadows_with_a_cut_flood_stay_svg_filters() {
     assert_eq!(effect_ids(&d), ["svg.filter", "svg.filter"], "{body}");
 }
 
+/// A primitive without a size is read as a clear flood. The filter copied for the second object still
+/// finds its source, also beside a filter that has a flood in that place.
+#[test]
+fn shared_box_unit_filters_with_a_primitive_without_a_size_stay_svg_filters() {
+    let filter = |id: &str, first: &str| {
+        format!(
+            r##"<filter id="{id}" primitiveUnits="objectBoundingBox">{first}<feFlood flood-color="#ff0000" x="0" y="0" width="0.5" height="1"/></filter>"##
+        )
+    };
+    let tile = filter("f", r#"<feTile x="0" y="0" width="0" height="1"/>"#);
+    let squares = r##"<rect x="20" y="40" width="40" height="40" filter="url(#f)"/><rect x="110" y="30" width="60" height="60" filter="url(#f)"/>"##;
+    let flood = filter("g", r##"<feFlood flood-color="#00ff00"/>"##);
+    for (filters, more) in [(tile.clone(), ""), (format!("{flood}{tile}"), r##"<rect x="20" y="100" width="40" height="40" filter="url(#g)"/>"##)] {
+        let body = format!("<defs>{filters}</defs>{squares}{more}");
+        let (d, warnings) = open(&body);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let mut tiles = vec![];
+        d.visit_stored(|n, _| tiles.extend(n.appearance.effects.iter().filter_map(|e| Some(e.params["xml"].as_str()?.contains("feTile")))));
+        tiles.sort_unstable();
+        let expected = if more.is_empty() { vec![true, true] } else { vec![false, true, true] };
+        assert_eq!(tiles, expected, "{body}");
+    }
+}
+
 /// The steps of a Feather are its shares as export rounds them, down to its smallest radius. Steps that
 /// are only as close as that rounding, but not rounded, are of another filter.
 #[test]

@@ -1564,8 +1564,11 @@ fn an_imported_pdf_preset_drops_tagged_and_a_tagged_export_can_use_it() {
     s.execute("pdf.preset.import", &json!({"data": file.to_string()})).unwrap();
     assert!(!s.prefs.pdf_presets[0].settings.tagged);
 
-    let prefs: vectorcraft_engine::Prefs = serde_json::from_value(json!({"pdfPresets": [{"name": "Mine", "settings": {"tagged": true}}]})).unwrap();
-    assert!(!prefs.pdf_presets[0].settings.tagged);
+    for tagged in [json!(true), json!(null), json!("yes")] {
+        let saved = json!({"pdfPresets": [{"name": "Mine", "settings": {"tagged": tagged, "createLayers": true}}]});
+        let prefs: vectorcraft_engine::Prefs = serde_json::from_value(saved).unwrap();
+        assert!(!prefs.pdf_presets[0].settings.tagged && prefs.pdf_presets[0].settings.create_layers, "{tagged}");
+    }
 
     // The settings a query gives can be saved as a preset, which refuses `tagged`.
     let listed = s.execute("pdf.preset.list", &json!({})).unwrap()["presets"].as_array().unwrap().last().unwrap()["settings"].clone();

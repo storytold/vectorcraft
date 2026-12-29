@@ -554,30 +554,45 @@ fn blurs_result(f: roxmltree::Node) -> bool {
 }
 
 /// Which of `primitives` has the subregion that an `feTile` repeats: the one its `in` names, or
-/// the one before it. That one takes a side it doesn't set from the results it reads, when it reads
-/// no source, and an `feOffset` has its input's subregion in resvg whatever it sets, so those
-/// results count too. By the sides along one axis, attributes `from` and `size`.
-fn tiled(primitives: &[roxmltree::Node], from: &str, size: &str) -> Vec<bool> {
+/// the one before it. An `feOffset` of another result has that result's subregion in resvg, so the
+/// one it moves counts too.
+fn tiled(primitives: &[roxmltree::Node]) -> Vec<bool> {
     let results = results_of(primitives);
-    // The results that primitive `i` reads; none when it reads the source too.
-    let read = |i: usize, n: roxmltree::Node| -> Vec<usize> {
-        inputs_of(n).into_iter().map(|input| read_by(&results, i, input)).collect::<Option<_>>().unwrap_or_default()
-    };
-    let tile = |n: &roxmltree::Node| n.tag_name().name() == "feTile";
-    let takes = |n: roxmltree::Node| match n.tag_name().name() {
-        "feTile" => false,
-        "feOffset" => true,
-        _ => !n.has_attribute(from) || !n.has_attribute(size),
-    };
+    let input = |i: usize| read_by(&results, i, primitives.get(i)?.attribute("in"));
+    let named = |i: usize, name: &str| primitives.get(i).is_some_and(|n| n.tag_name().name() == name);
     let mut tiled = vec![false; primitives.len()];
-    let mut pending: Vec<usize> = primitives.iter().enumerate().filter(|(_, n)| tile(n)).flat_map(|(i, n)| read(i, *n)).collect();
-    while let Some(j) = pending.pop() {
-        let (Some(t), Some(n)) = (tiled.get_mut(j), primitives.get(j)) else { continue };
-        if !std::mem::replace(t, true) && takes(*n) {
-            pending.extend(read(j, *n));
+    for i in (0..primitives.len()).filter(|&i| named(i, "feTile")) {
+        let mut from = input(i);
+        while let Some(j) = from {
+            if let Some(t) = tiled.get_mut(j) {
+                *t = true;
+            }
+            from = if named(j, "feOffset") { input(j) } else { None };
         }
     }
     tiled
+}
+
+/// Where the subregion of each of `primitives` starts and ends along an axis, by its attributes
+/// `from` and `size`, in user units. One that sets neither has the union of the subregions of the
+/// results it reads. `None` for the filter's region, which one that reads the source or nothing and
+/// an `feTile` take, and for sides that can't be read here ([`sides_of`]).
+fn subregions(primitives: &[roxmltree::Node], from: &str, size: &str) -> Vec<Option<(f64, f64)>> {
+    let results = results_of(primitives);
+    let mut found: Vec<Option<(f64, f64)>> = Vec::with_capacity(primitives.len());
+    for (i, n) in primitives.iter().enumerate() {
+        let sides = if n.has_attribute(from) || n.has_attribute(size) {
+            sides_of(*n, from, size)
+        } else if n.tag_name().name() == "feTile" {
+            None
+        } else {
+            let read: Option<Vec<(f64, f64)>> =
+                inputs_of(*n).into_iter().map(|input| read_by(&results, i, input).and_then(|j| *found.get(j)?)).collect();
+            read.and_then(|read| read.into_iter().reduce(|a, b| (a.0.min(b.0), a.1.max(b.1))))
+        };
+        found.push(sides);
+    }
+    found
 }
 
 /// The result names of a filter's SVG 1.1 form ([`svg11`]): the names its elements use, and the
@@ -1373,16 +1388,16 @@ impl Canvas {
         }
         let primitives = primitives_of(f);
         let last = primitives.last();
-        let [cut_x, cut_y] = self.cut_by_last;
-        for ((n, tiled_x), tiled_y) in primitives.iter().zip(tiled(&primitives, "x", "width")).zip(tiled(&primitives, "y", "height")) {
+        let along = subregions(&primitives, "x", "width").into_iter().zip(subregions(&primitives, "y", "height"));
+        for ((n, tiled), (x, y)) in primitives.iter().zip(tiled(&primitives)).zip(along) {
             set_attributes(*n, head, self.offsets(*n), &mut edits)?;
             if self.placed {
-                let lines = [(cut_x, tiled_x), (cut_y, tiled_y)].map(|(cut, tiled)| match tiled {
-                    _ if cut && Some(n) == last => Lines::Around,
-                    true => Lines::Size,
-                    false => Lines::Nearest,
-                });
-                set_attributes(*n, head, self.subregion(*n, lines), &mut edits)?;
+                let others = if tiled { Lines::Size } else { Lines::Nearest };
+                let lines = self.cut_by_last.map(|cut| if cut && Some(n) == last { Lines::Around } else { others });
+                // A tile whose size comes from the results it is made of gets that size as its own:
+                // on the pixels nearest to each of them, their union can have another.
+                let sides = if tiled && n.tag_name().name() != "feOffset" { [x, y] } else { own_sides(*n) };
+                set_attributes(*n, head, self.subregion(sides, lines), &mut edits)?;
             }
         }
         edited(xml, edits)
@@ -1434,11 +1449,10 @@ impl Canvas {
             .collect()
     }
 
-    /// The subregion of primitive `n` on whole pixels of the canvas, its sides along x and along y
-    /// at `lines` ([`on_lines`]). In a turned view, where the canvas's lines don't run along them,
-    /// only sides that go `Around` are changed.
-    fn subregion(&self, n: roxmltree::Node, lines: [Lines; 2]) -> Attributes {
-        let [x, y] = own_sides(n);
+    /// A primitive's subregion on whole pixels of the canvas, its sides along x and along y at
+    /// `lines` ([`on_lines`]). In a turned view, where the canvas's lines don't run along them, only
+    /// sides that go `Around` are changed.
+    fn subregion(&self, [x, y]: [Option<(f64, f64)>; 2], lines: [Lines; 2]) -> Attributes {
         let mut set = vec![];
         let [within_x, within_y] = lines.map(|l| if l == Lines::Size { self.region } else { self.cut });
         for (sides, from, size, within, lines, map) in [
