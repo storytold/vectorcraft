@@ -141,12 +141,14 @@ impl Document {
     /// ([`Document::spot_use_lab`] off); any other colour is itself.
     pub fn linked_color(&self, color: Color, spot: bool) -> Color {
         match color {
-            Color::Lab { .. } if spot && !self.spot_use_lab => {
-                let cms = vectorcraft_color::cms::active();
-                cms.convert(&color, vectorcraft_color::cms::Model::Cmyk, cms.settings().intent)
-            }
+            Color::Lab { .. } if spot && !self.spot_use_lab => Self::cmyk_ink(color),
             _ => color,
         }
+    }
+    /// The working-CMYK equivalent of spot color `color`, which art shows when [`Document::spot_use_lab`] is off.
+    pub fn cmyk_ink(color: Color) -> Color {
+        let cms = vectorcraft_color::cms::active();
+        cms.convert(&color, vectorcraft_color::cms::Model::Cmyk, cms.settings().intent)
     }
     /// The link a colour taken from swatch `name` gets: a global solid colour links to itself at
     /// 100 %, a tint swatch to its base at its tint; `None` for other swatches.

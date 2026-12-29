@@ -308,14 +308,14 @@ impl<'a> Paints<'a> {
     }
 }
 
-/// Hash the appearance, transparency, referenced patterns, color mode, and active color settings
-/// and profiles of `g`. For a style that draws with a brush ([`Paints::draws_with_brush`]), include
+/// Hash the appearance, transparency, referenced patterns, color mode, active color settings
+/// and profiles, and installed plug-ins of `g`. For a style that draws with a brush ([`Paints::draws_with_brush`]), include
 /// the hash of the entire brush list that [`render`] makes available to pattern tiles and brush
 /// artwork. For a style that can mix two spot inks ([`may_mix_inks`]), include the hash of the
 /// document's inks.
 fn look_hash(paints: Paints, brush_hash: u64, ink_hash: u64, g: &GraphicStyle) -> u64 {
     let mut h = DefaultHasher::new();
-    super::color_key().hash(&mut h);
+    super::picture_key().hash(&mut h);
     serde_json::to_vec(&(&g.appearance, g.opacity, g.blend, g.isolate, g.knockout, paints.mode)).unwrap_or_default().hash(&mut h);
     for it in &g.appearance.items {
         if let Paint::Pattern { pattern, .. } = it.paint()
@@ -333,10 +333,10 @@ fn look_hash(paints: Paints, brush_hash: u64, ink_hash: u64, g: &GraphicStyle) -
     h.finish()
 }
 
-/// [`look_hash`] of every style of the active document, computed once per revision and color context.
+/// [`look_hash`] of every style of the active document, computed once per revision, color context and set of plug-ins.
 fn look_hashes(panel: &mut GraphicStylesPanel, app: &VectorcraftApp) -> Arc<Vec<u64>> {
     let Some(st) = app.session.active() else { return Arc::default() };
-    let key = (st.uid, st.revision, super::color_key());
+    let key = (st.uid, st.revision, super::picture_key());
     match &panel.looks {
         Some((k, looks)) if *k == key => looks.clone(),
         _ => {
@@ -415,6 +415,8 @@ fn thumb_revision(hash: u64, look: ThumbLook) -> Revision {
 pub(crate) struct StyleThumbs<'a> {
     uid: u64,
     revision: u64,
+    /// The color settings and plug-ins the thumbnails are drawn with ([`super::picture_key`]).
+    pictures: u64,
     #[memo_props(covered_by = "revision", reason = "a document version's styles are fixed")]
     d: &'a Document,
     #[memo_props(covered_by = "revision", reason = "worked out once from the document version")]
@@ -575,7 +577,7 @@ fn rename_key(ctx: &egui::Context, list: egui::Id) -> bool {
 /// `preview`.
 fn style_thumbs<'a>(app: &VectorcraftApp, doc: &'a Document, looks: &'a [u64], preview: Preview, store: &'static str) -> StyleThumbs<'a> {
     let (uid, revision) = app.session.active().map_or((0, 0), |st| (st.uid, st.revision));
-    StyleThumbs { uid, revision, d: doc, looks, look: ThumbLook::of(app, preview), store }
+    StyleThumbs { uid, revision, pictures: super::picture_key(), d: doc, looks, look: ThumbLook::of(app, preview), store }
 }
 
 /// The styles selected in the panel (those still in the document), in panel order.
@@ -1200,7 +1202,8 @@ impl LibStyle {
 type LibStyles = Arc<Vec<LibStyle>>;
 
 thread_local! {
-    /// The libraries the library panel showed, with their styles' looks (computed once per library and color context).
+    /// The libraries the library panel showed, with their styles' looks (computed once per library, color context and set
+    /// of plug-ins).
     static SHOWN_LIBS: RefCell<Vec<(Arc<StyleLibrary>, u64, LibStyles)>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -1208,8 +1211,8 @@ thread_local! {
 fn shown_library(lib: Arc<StyleLibrary>) -> LibStyles {
     SHOWN_LIBS.with(|c| {
         let mut c = c.borrow_mut();
-        let color = super::color_key();
-        if let Some((_, _, shown)) = c.iter().find(|(l, k, _)| Arc::ptr_eq(l, &lib) && *k == color) {
+        let pictures = super::picture_key();
+        if let Some((_, _, shown)) = c.iter().find(|(l, k, _)| Arc::ptr_eq(l, &lib) && *k == pictures) {
             return shown.clone();
         }
         let paints = Paints::library(&lib);
@@ -1220,7 +1223,7 @@ fn shown_library(lib: Arc<StyleLibrary>) -> LibStyles {
         if c.len() >= 16 {
             c.remove(0);
         }
-        c.push((lib, color, shown.clone()));
+        c.push((lib, pictures, shown.clone()));
         shown
     })
 }

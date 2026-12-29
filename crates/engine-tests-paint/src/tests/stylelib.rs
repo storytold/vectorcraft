@@ -442,6 +442,37 @@ fn pattern(name: &str) -> Paint {
     Paint::Pattern { pattern: name.into(), xf: Default::default() }
 }
 
+/// A style whose pattern tile is painted with a global swatch: the document it was loaded from has the style already, and
+/// another document takes the tile in the colors it shows, linked to no swatch of its own.
+#[test]
+fn a_style_with_a_linked_pattern_tile_is_reused_and_comes_in_unlinked() {
+    let mut s = session();
+    add_pattern(&mut s, "Dots", 4.0);
+    run(&mut s, "swatch.new", json!({"name": "Ink One", "color": "#cc3300", "global": true}));
+    let ink = doc(&s).tint_paint("Ink One", 1.0).unwrap();
+    s.edit("Ink", |d, _| {
+        Arc::make_mut(&mut d.patterns[0].art[0]).appearance.set_fill(ink.clone());
+        Ok(())
+    })
+    .unwrap();
+    let id = rect(&mut s, 0.0, 0.0, 40.0, 40.0);
+    run(&mut s, "paint.setFill", json!({"swatch": "Dots"}));
+    run(&mut s, "graphicStyle.new", json!({"name": "Dotted", "id": id.0}));
+    let data = run(&mut s, "document.serialize", json!({}))["dataBase64"].clone();
+    let library = run(&mut s, "graphicStyle.loadLibrary", json!({"dataBase64": data, "name": "Kit.vectorcraft"}))["library"].clone();
+
+    let before = doc(&s).clone();
+    let r = run(&mut s, "graphicStyle.addFromLibrary", json!({"library": library, "name": "Dotted"}));
+    assert_eq!((&r["added"], &r["existing"]), (&json!([]), &json!(["Dotted"])));
+    assert_eq!(*doc(&s), before, "the document's own style and tile are used");
+
+    run(&mut s, "file.new", json!({"width": 100, "height": 100}));
+    run(&mut s, "swatch.new", json!({"name": "Ink One", "color": "#0033cc", "global": true}));
+    run(&mut s, "graphicStyle.addFromLibrary", json!({"library": library, "name": "Dotted"}));
+    let tile = doc(&s).pattern("Dots").unwrap().art[0].appearance.fill_paint();
+    assert_eq!(tile, Paint::solid(ink.color().unwrap()));
+}
+
 #[test]
 fn save_and_load_round_trip_with_patterns_and_unlinked_swatches() {
     let mut s = session();

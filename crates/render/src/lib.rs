@@ -14,6 +14,8 @@ mod contour;
 #[doc(hidden)]
 pub use contour::with_contour_work_limit;
 pub use contour::{contour_fallbacks, contour_reductions};
+mod definitions;
+pub use definitions::DefinitionsKey;
 mod dither;
 pub mod encode;
 mod free_memory;

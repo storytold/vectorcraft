@@ -161,7 +161,8 @@ struct BrushPictures<'a> {
 
 impl ThumbSource<BrushThumb> for BrushPictures<'_> {
     fn revision(&self, thumb: &BrushThumb, _: &ThumbRequest) -> Revision {
-        Revision::of(&(thumb.key, vectorcraft_render::effects::stroke::trim_key()))
+        // A brush's art can hold plug-in effects.
+        Revision::of(&(thumb.key, vectorcraft_render::effects::stroke::trim_key(), vectorcraft_plugins::registry::revision()))
     }
 
     fn render(&self, thumb: &BrushThumb, request: &ThumbRequest) -> ThumbRender {
@@ -483,6 +484,8 @@ struct BrushSource<'a> {
     uid: u64,
     reverts: u64,
     revision: u64,
+    /// The color settings and plug-ins the previews are drawn with ([`super::picture_key`]).
+    pictures: u64,
     #[memo_props(covered_by = "revision", reason = "a document version's brushes and resources are fixed")]
     doc: Option<&'a Document>,
     #[memo_props(covered_by = "revision", reason = "worked out once from the document version")]
@@ -781,7 +784,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     };
     let ctx = ui.ctx().clone();
     let (doc, first, multi_ref, list_ref) = (doc.as_deref(), &first, multi.as_ref(), list.as_slice());
-    let source = brush_source(BrushSource { uid, reverts, revision, doc, shown: &memo, first, hidden: hidden.clone() }, in_place);
+    let pictures = super::picture_key();
+    let source = brush_source(BrushSource { uid, reverts, revision, pictures, doc, shown: &memo, first, hidden: hidden.clone() }, in_place);
     let browser = |ui: &mut Ui| {
         let mut state = PresetState::new();
         if view == PresetView::Grid {
@@ -1068,14 +1072,14 @@ impl LibBrush {
     }
 }
 
-/// The brushes of library `lib` as its panel shows them, worked out once per library: a frame of
-/// the panel serialises and hashes none.
+/// The brushes of library `lib` as its panel shows them, worked out once per library and color context: a frame of
+/// the panel serializes and hashes none.
 pub(crate) fn library_brushes(lib: &Arc<BrushLibrary>) -> Rc<Vec<LibBrush>> {
     thread_local! {
         static MEMO: RefCell<Memo<BrushLibrary, Vec<LibBrush>>> = RefCell::new(Memo::default());
     }
     MEMO.with(|m| {
-        m.borrow_mut().get(lib, 0, || {
+        m.borrow_mut().get(lib, super::color_key(), || {
             lib.brushes.iter().enumerate().map(|(index, b)| LibBrush { lib: lib.clone(), index, shown: Shown::of(&lib.doc, b) }).collect()
         })
     })

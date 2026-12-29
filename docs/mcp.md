@@ -13297,7 +13297,8 @@ has art and no earlier solid swatch (other than a linked tint) in the same libra
 Library the art still takes the swatch picked; the dialog drops a row's `swatch` when the row's new color changes. A
 `swatch` of `null` is the same as no `swatch`; any other `swatch` that is not `{name, library?}` is an error. `recolor.randomize`
 moves a row's `tint` and `swatch` with its new color and removes them from a color it changes, and moves a row's `model` with its new color. `swatch.editGroup {group, colors, rename?}` rewrites a colour group in one undo
-step (art linked to its global swatches follows); a tint swatch of the group takes the color given at its place, and one
+step (art linked to its global swatches follows, and art given a gradient swatch of the group that the rewrite removes
+or turns into a color keeps the gradient, unlinked); a tint swatch of the group takes the color given at its place, and one
 given the color it has keeps it, as a process color no longer linked to its base when the base's new color would change
 it (tint swatches outside the group follow the base); a `null` in `colors` removes the group's swatch at that place, and
 given the group's own colors in order and no new name, it records no undo step. A color key (`recolor.colors`) that
@@ -13644,7 +13645,9 @@ copy of the color that the art of a pattern picked with it takes; a numbered cop
 for that library swatch otherwise. When the document's tint or gradient links to a color the document no longer has
 (deleted without unlinking), that color comes back under its own name. A pattern is found again when it was pasted
 with Add or Merge for all of its colors; one pasted with Merge for some colors and Add for others is added again as a
-copy. `added` lists the colors the pattern's art, a tint or a gradient brings too. A document with
+copy. A tint, a gradient and a pattern's art linked to a Lab spot color come in with the color the document shows for
+it: its Lab values, or its CMYK equivalent when `swatch.spotOptions` has `useLab: false`.
+`added` lists the colors the pattern's art, a tint or a gradient brings too. A document with
 no swatches, and a `.ai`, `.eps` or PostScript file whose swatches are only the default ones, are refused with
 "`<file>` has no swatches of its own", unless the document has graph designs: it then loads with no swatches. The
 Swatch Libraries filter of Other Library… lists `.ai`, `.ait` and `.eps` (`.epsf`) files as well as the library files.
@@ -13733,7 +13736,8 @@ such a brush out, and adding its style gives the missing brush warning when the 
 `graphicStyle.loadLibrary {path? | data? | dataBase64?, name?}` loads a `.vcstyles`
 file, or another document's graphic styles, as a library to add from (a `.ai` or EPS whose editing data holds graphic
 styles and no layers gives the styles of its style list, in that order); a file in the user library folder, or a file
-with the same extension and bytes as one there, loads as that User Defined library. A `.ai` or EPS style that paints a
+with the same extension and bytes as one there, loads as that User Defined library. The art of the pattern tiles a loaded
+library holds is unlinked from swatches and graphic styles and keeps its colors. A `.ai` or EPS style that paints a
 fill or stroke with one of the file's gradients by name loads with that gradient at the style's angle. The style stores
 only the gradient's name and angle, so the gradient is fitted to the bounds of each object the style is applied to; this
 placement is VectorCraft's own rule. A style that names a gradient the file doesn't define, or paints with a pattern, is

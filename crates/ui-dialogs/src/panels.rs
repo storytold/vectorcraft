@@ -21,12 +21,19 @@ pub mod transform;
 
 pub use vectorcraft_tools::params::color_json;
 
+use std::cell::RefCell;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::rc::Rc;
+use std::sync::Arc;
+
 use craft::color_ui::ui::ChannelRule;
 use craft::theme::Srgba;
 use craft::ui::runtime::env::Label;
 use craft::ui::sections::{HeaderStrength, Section};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
+use vectorcraft_doc::Document;
+use vectorcraft_render::DefinitionsKey;
 
 /// [`crate::i18n::label_or_name`] in the UI language.
 pub fn label_or_name(s: &str, built_in: bool) -> &str {
@@ -74,4 +81,22 @@ pub fn section<'a>(title: impl Into<Label>) -> Section<'a> {
 /// The active color conversions and registered profile contents used by panel pictures.
 pub fn color_key() -> u64 {
     vectorcraft_render::color_settings_key(&vectorcraft_color::cms::active())
+}
+
+/// What pictures of art show besides the document: [`color_key`] and the installed plug-ins, whose effects the art can
+/// hold.
+pub fn picture_key() -> u64 {
+    let mut h = DefaultHasher::new();
+    (color_key(), vectorcraft_plugins::registry::revision()).hash(&mut h);
+    h.finish()
+}
+
+/// The version of the symbols, patterns, brushes, images and swatches that art of `doc` draws by name, worked out once
+/// for a version of the document.
+pub fn definitions(doc: &Arc<Document>) -> Rc<DefinitionsKey> {
+    thread_local! {
+        static MEMO: RefCell<memo::Memo<Document, DefinitionsKey>> = RefCell::new(memo::Memo::default());
+    }
+    // The memo's weak reference moves an edited document to another address, so the address alone names the version.
+    MEMO.with(|m| m.borrow_mut().get(doc, 0, || DefinitionsKey::of(doc)))
 }

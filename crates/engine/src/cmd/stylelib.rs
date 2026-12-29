@@ -181,8 +181,10 @@ fn tile_options(pattern: &PatternDef) -> PatternDef {
     PatternDef { name: String::new(), art: vec![], ..pattern.clone() }
 }
 
+/// `art` as a library holds it, unlinked from swatches and graphic styles, without what does not change its look.
 fn tile_art_for_comparison(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
-    let art = clipping_paths_on_top(&copy_tile_art(&mut Document::new(1.0, 1.0), art));
+    let mut art = clipping_paths_on_top(&copy_tile_art(&mut Document::new(1.0, 1.0), art));
+    art.iter_mut().for_each(|node| style_libs::unlink_art(Arc::make_mut(node)));
     art.iter().map(|node| Arc::new(vectorcraft_doc::comparable_art(node))).collect()
 }
 
@@ -547,6 +549,7 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
                 if check_tiles {
                     check_library_tiles(&library, C, "Open the source file as a document to use this style.")?;
                 }
+                library.unlink_tiles();
                 warnings = loaded.take_library_notes();
                 Ok(library)
             }
