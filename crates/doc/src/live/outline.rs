@@ -372,7 +372,9 @@ mod tests {
                 let (mut path, mut corners) = (PathData::single(sp.clone()), None);
                 let before = Coons::from_top_object(&path, None).unwrap();
                 let mut options = crate::live::EnvelopeOptions::NEW.with_corner_axes(&path, &mut corners);
-                for (step, to) in [(a, a), (a, a * a), (a.inverse(), a), (a.inverse(), Affine::IDENTITY)] {
+                let stretch = Affine::scale_non_uniform(2.0, 0.7);
+                let back = a.inverse() * stretch * a;
+                for (step, to) in [(a, a), (a, a * a), (a.inverse(), a), (stretch, stretch * a), (a.inverse(), back)] {
                     options.turn_corner_axes(step);
                     path.transform(step);
                     let after = Coons::from_top_object_in(&path, corners, options.corner_frame()).unwrap();

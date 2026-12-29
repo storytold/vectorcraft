@@ -160,15 +160,22 @@ impl EnvelopeOptions {
         Some(Affine::new([a, b, c, d, 0.0, 0.0])).filter(|m| *m != Affine::IDENTITY && usable_frame(*m))
     }
 
-    /// Take transform `a` of the envelope into its corner axes, as [`envelope_frame`] does into its
-    /// frame. They keep their scale, and an envelope flattened to a line keeps the axes it had.
+    /// Take transform `a` of the envelope into its corner axes. They keep their scale, so rounding
+    /// can't shrink them away. A stretch along the page leaves axes along the page as they are, and an
+    /// envelope flattened to a line keeps the axes it had.
     pub(crate) fn turn_corner_axes(&mut self, a: Affine) {
-        let Some([p, q, r, s]) = self.corner_axes else { return };
-        let [ma, mb, mc, md, _, _] = envelope_frame(a * Affine::new([p, q, r, s, 0.0, 0.0])).as_coeffs();
+        const PAGE: [f64; 4] = [1.0, 0.0, 0.0, 1.0];
+        let Some(was) = self.corner_axes else { return };
+        if was == PAGE && envelope_frame(a) == Affine::IDENTITY {
+            return;
+        }
+        let [p, q, r, s] = was;
+        let [ma, mb, mc, md, _, _] = (a * Affine::new([p, q, r, s, 0.0, 0.0])).as_coeffs();
         let scale = (ma * md - mb * mc).abs().sqrt();
         let axes = [ma, mb, mc, md].map(|v| v / scale);
         if axes.iter().all(|v| v.is_finite()) {
-            self.corner_axes = Some(axes);
+            let turned_back = axes.iter().zip(PAGE).all(|(v, w)| (v - w).abs() < 1e-12);
+            self.corner_axes = Some(if turned_back { PAGE } else { axes });
         }
     }
     /// Do gradients bend with the art?
