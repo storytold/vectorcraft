@@ -1310,22 +1310,9 @@ fn a_new_color_profile_runs_the_chips_and_the_proxy() {
     assert_eq!(after.2, before.2, "the mode buttons replay");
 }
 
-/// Adds the straight lines of `shape` inside `area`, each with its box and color, to `lines`.
-fn add_lines(shape: &egui::Shape, area: egui::Rect, lines: &mut Vec<(egui::Rect, egui::Color32)>) {
-    match shape {
-        egui::Shape::Vec(shapes) => shapes.iter().for_each(|shape| add_lines(shape, area, lines)),
-        egui::Shape::LineSegment { points, stroke } => {
-            let line = egui::Rect::from_two_pos(points[0], points[1]);
-            if area.contains_rect(line) {
-                lines.push((line, stroke.color));
-            }
-        }
-        _ => {}
-    }
-}
-
 /// The straight lines in the Tools rail, the Control bar, the Document Bar and the status bar of the whole window, by
-/// bar, after enough frames for a changed bar to be drawn again.
+/// bar and each with its box and color, after enough frames for a changed bar to be drawn again. The lines of a bar
+/// whose drawing is kept count too.
 fn bar_lines(app: &mut VectorcraftApp, ctx: &egui::Context) -> Vec<(&'static str, Vec<(egui::Rect, egui::Color32)>)> {
     settled(app, ctx, 0.0, TALL);
     let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, TALL)));
@@ -1338,10 +1325,13 @@ fn bar_lines(app: &mut VectorcraftApp, ctx: &egui::Context) -> Vec<(&'static str
         ("Document Bar", named_rect(&nodes, "Document Bar")),
         ("Status Bar", named_rect(&nodes, "Status Bar")),
     ];
-    let lines_in = |area| {
-        let mut lines = Vec::new();
-        out.shapes.iter().for_each(|clipped| add_lines(&clipped.shape, area, &mut lines));
-        lines
+    let shapes = crate::tests_labels::flat_painted_shapes(&out.shapes);
+    let lines_in = |area: egui::Rect| {
+        let line = |shape: &egui::Shape| match shape {
+            egui::Shape::LineSegment { points, stroke } => Some((egui::Rect::from_two_pos(points[0], points[1]), stroke.color)),
+            _ => None,
+        };
+        shapes.iter().filter_map(line).filter(|(line, _)| area.contains_rect(*line)).collect::<Vec<_>>()
     };
     areas.into_iter().map(|(bar, area)| (bar, lines_in(area))).collect()
 }
