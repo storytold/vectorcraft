@@ -913,11 +913,12 @@ fn a_stroke_over_two_knockout_groups_of_its_text_object_joins_them() {
 
 /// A line that has its own stroke is replaced by a later stroke of its text object that goes over it, as a
 /// line without one is: both lines are in one knockout group, each line and its stroke one object where one
-/// draws both. With text knockout off, and where the later stroke is opaque, there is no such group.
+/// draws both. So are lines a little further apart, of which only the strokes overlap. With text knockout
+/// off, and where the later stroke is opaque, there is no such group.
 #[test]
 fn a_stroke_over_a_line_with_its_own_stroke_is_in_one_group_with_it() {
     const HALF: f32 = 128.0 / 255.0;
-    let content = "/G gs BT /F1 24 Tf 2 Tr 1 0 0 1 20 150 Tm (H) Tj 0 -16 Td (H) Tj 0 Tr ET";
+    let content = |step| format!("/G gs BT /F1 24 Tf 2 Tr 1 0 0 1 20 150 Tm (H) Tj 0 -{step} Td (H) Tj 0 Tr ET");
     let apart = [fill_and_stroke("H", 1.0, HALF), fill_and_stroke("H", 1.0, HALF)].concat();
     let one = vec![one_opacity("H", HALF); 2];
     for (state, want, groups) in [
@@ -927,9 +928,28 @@ fn a_stroke_over_a_line_with_its_own_stroke_is_in_one_group_with_it() {
         ("/ca 0.5 /CA 0.5 /TK false", one, vec![]),
         ("/ca 0.5 /CA 1", vec![own_paint("H", HALF, 1.0); 2], vec![]),
     ] {
-        let d = with_states(&format!("/G << {state} >>"), content);
-        assert_eq!(type_looks(&d), want, "{state}");
-        assert_eq!(knocked_out(&d), groups, "{state}");
+        // The letter is about 17 points high, and the strokes reach 1.5 points past it.
+        for step in ["16", "19"] {
+            let d = with_states(&format!("/G << {state} >>"), &content(step));
+            assert_eq!(type_looks(&d), want, "{state}, {step} points apart");
+            assert_eq!(knocked_out(&d), groups, "{state}, {step} points apart");
+        }
+    }
+}
+
+/// A stroke over nothing but a stroke in the knockout group of its text object replaces that one, in the group.
+#[test]
+fn a_stroke_over_a_stroke_of_a_knockout_group_goes_in_it() {
+    for (x, want) in [(51.5, vec![3]), (90.0, vec![2, 1])] {
+        let mut d = Document::new(300.0, 100.0);
+        let mut lines = vec![
+            typed_line(&mut d, "A", 20.0, red_fill(), 0.5),
+            typed_line(&mut d, "B", 25.0, blue_stroke(), 0.25),
+            typed_line(&mut d, "C", x, blue_stroke(), 0.25),
+        ];
+        lines.iter_mut().for_each(|(_, facts)| facts.knockout_object = Some(0));
+        let nodes = rebuilt(&mut d, lines, |_| {});
+        assert_eq!(nodes.iter().map(|n| n.children().map_or(1, Vec::len)).collect::<Vec<_>>(), want, "stroke at {x}");
     }
 }
 
