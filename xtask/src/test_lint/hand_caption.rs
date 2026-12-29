@@ -9,7 +9,8 @@
 //!
 //! A caption that is a cell of its own in a `Grid` is none, because the grid lines it up.
 //! The rule goes by the names `Text` and `Grid` and does not follow imports that rename them. It takes every
-//! control in the next statement that uses the `ui` to be on that `ui`.
+//! control in the next statement that uses the `ui` to be on that `ui`. For a control that a function without
+//! a `ui` makes, it checks which `ui` shows it.
 //!
 //! It does not find a caption whose `Text` goes into a local before it is shown or whose response does, one that
 //! is the last expression of a closure or a block, or a caption that the two places write in different ways. A
@@ -279,13 +280,13 @@ impl Caption<'_> {
 }
 
 /// Where the path of the function that is called with the `(` at `open` starts. `None` for a method, a macro, a
-/// function of a type and a name with a capital, such as `Some`.
+/// constructor and a name with a capital, such as `Some`.
 fn function_start(m: &[u8], open: usize) -> Option<usize> {
     let head = turbofish_head(m[..open].trim_ascii_end());
     let name = head.len() - head.iter().rev().take_while(|&&c| is_ident(c)).count();
     let before = head[..name].trim_ascii_end();
     let is_function = head.get(name).is_some_and(|&c| c == b'_' || c.is_ascii_lowercase());
-    (is_function && !before.ends_with(b".") && !is_type(before.strip_suffix(b"::"))).then(|| path_start(m, name))
+    (is_function && !before.ends_with(b".") && !is_constructor(before.strip_suffix(b"::"), &head[name..])).then(|| path_start(m, name))
 }
 
 /// Whether one of the arguments `args` is a text. A text before the caption names the control in its place, as in
@@ -342,7 +343,7 @@ fn bind_control(caption: &Caption<'_>, (from, to): (usize, usize), has_cfg: bool
         controls.retain(|control| has_cfg || !assigns(caption, (from, to), control));
         return;
     };
-    // `{ TextField::new(caption, bind) }.label(other)` has the other caption.
+    // `Boxed::new(TextField::new(caption, bind)).label(other)` has the other caption.
     let relabels = |&at: &usize| {
         arguments(m, at).last().is_some_and(|&(_, end)| caption.is_given_in((receiver(m, at).0, at)) && !caption.is_given_in((at, end)))
     };
@@ -496,7 +497,7 @@ fn gives_caption(caption: &Caption<'_>, open: usize) -> bool {
             && caption.is(first)
             && !matches!(caption.follow((receiver(m, head.len() - name.len()).0, close + 1)), Fate::Relabeled);
     }
-    if is_type(before.strip_suffix(b"::")) {
+    if is_constructor(before.strip_suffix(b"::"), name) {
         let made = (path_start(m, head.len() - name.len()), close + 1);
         return name != b"from" && caption.is(first) && !matches!(caption.follow(made), Fate::Relabeled);
     }
@@ -506,13 +507,14 @@ fn gives_caption(caption: &Caption<'_>, open: usize) -> bool {
     caption.function_call(open).is_some_and(|call| matches!(caption.follow(call), Fate::Shown))
 }
 
-/// Whether the code before a `::` ends with the name of a type that can be a control, with generic arguments
-/// (`List::<usize>`) or without: `egui::Id` is none.
-fn is_type(owner: Option<&[u8]>) -> bool {
+/// Whether this is a call on a type that can make a control. `egui::Id` is none. A `Self` call with a name that
+/// starts with a small letter is a function, except for `Self::new`.
+fn is_constructor(owner: Option<&[u8]>, function: &[u8]) -> bool {
     let Some(owner) = owner.map(|owner| turbofish_head(owner.trim_ascii_end())) else { return false };
     let len = owner.iter().rev().take_while(|&&c| is_ident(c)).count();
     let name = &owner[owner.len() - len..];
-    name.first().is_some_and(u8::is_ascii_uppercase) && name != b"Id"
+    let self_function = name == b"Self" && function != b"new" && function.first().is_some_and(u8::is_ascii_lowercase);
+    name.first().is_some_and(u8::is_ascii_uppercase) && name != b"Id" && !self_function
 }
 
 /// The caption that an argument holds, without what only borrows, copies or converts it and without the colon
@@ -641,6 +643,7 @@ mod tests {
             "let mut field = TextField::new(a, bind);\n{ field = TextField::new(b, bind); }\nfield.show(ui);",
             "let mut field = TextField::new(a, bind);\nif on { field = TextField::new(b, bind); }\nfield.show(ui);",
             "let field = TextField::new(a, bind).label(b);\nfield.show(ui);",
+            "let field = Boxed::new(TextField::new(a, bind)).label(b);\nfield.show(ui);",
             "let field = TextField::new(a, bind);\nrecord_size(ui, field.measure_in(ui, Proposal::Ideal));",
         ] {
             assert_eq!(lines(&format!("Text::new(a).show(ui);\n{after}")), [0; 0], "{after}");
@@ -653,6 +656,9 @@ mod tests {
             "let field = whole(units, a, value).show(ui);",
             "whole(unit(\"px\"), a, value).show(ui);",
             "rows::whole::<u8>(&a, value)?.enabled(on).show(&mut *ui);",
+            "Self::whole(units, a, value).show(ui);",
+            "let field = Self::whole(units, a, value);\nfield.show(ui);",
+            "Self::field(ui, a);",
             "if let Some(n) = off_for(whole(a, value), on).show(ui).value() { save(n); }",
             "if (whole(a, value)).show(ui).changed() { save(); }",
             "Row::new().show(ui, |ui, _| { whole(a, value).show(ui); });",
@@ -687,7 +693,10 @@ mod tests {
             "whole(a, value).label(a).label(b).show(ui);",
             "off_for(whole(a, value), on).label(b).show(ui);",
             "whole(a, value).show(other);\nTextField::new(b, bind).show(ui);",
+            "Row::new().show(ui, |ui, _| { whole(a, value).show(other); });",
+            "Row::new().show(ui, |ui, _| { other.add(whole(a, value)); });",
             "Text::new(about(a)).show(ui);",
+            "Text::new(Self::about(a)).show(ui);",
             "announce(ui, about(a));",
             "about(a).lines.show(ui);",
             "let size = whole(a, value).measure_in(ui, Proposal::Ideal);",
