@@ -385,7 +385,7 @@ fn a_dropped_swatch_sets_the_color_it_lands_on() {
     assert_eq!(active(&panel.app()), None);
 
     panel.click("Pick Find Color");
-    let replace = panel.rect_role("Replace:", Role::TEXT_INPUT).center();
+    let replace = panel.rect("Pick Replace Color").center();
     let ink = swatch_at(&panel, SWATCHES, "Ink");
     panel.drag_between(ink, replace, Modifiers::NONE);
     assert_eq!(texts(&panel), ("cmyk 0 40 80 0".to_owned(), "Ink".to_owned()));
@@ -533,7 +533,7 @@ fn without_an_active_field_the_strip_paints() {
 fn a_focused_chip_fills_the_active_field() {
     let mut panel = window(app());
     let before = art(&panel);
-    panel.click_role("Replace:", Role::TEXT_INPUT);
+    panel.click("Pick Replace Color");
     assert_eq!(active(&panel.app()), Some(REPLACE));
     // The strip comes before the Swatches panel, so this is its chip.
     panel.focus("Ink");
@@ -716,23 +716,66 @@ fn from_selection_keeps_a_swatch_link_and_tint() {
 }
 
 /// Find and Replace stand beside each other at the width of a docked panel and one under the other in a narrow one. Each
-/// chip stays on the line of its text field.
+/// chip stays on the line of its eyedropper, and no hex/text input fields are shown.
 #[test]
 fn the_colors_stand_beside_each_other_where_there_is_room() {
-    for (width, beside) in [(300.0, true), (200.0, false)] {
+    for (width, beside) in [(300.0, true), (120.0, false)] {
         let mut panel = Panel::showing(app(), find_replace_art::show);
         panel.room(vec2(width, 600.0));
         (0..4).for_each(|_| panel.frame());
+        assert!(!panel.shows_role("Find:", Role::TEXT_INPUT));
+        assert!(!panel.shows_role("Replace:", Role::TEXT_INPUT));
         let chip = |name: &str| panel.rects(name)[0];
         let (find, replace) = (chip("Pick Find Color"), chip("Pick Replace Color"));
         assert_eq!((find.center().y - replace.center().y).abs() < 1.0, beside, "{width}: {find} {replace}");
-        for (chip, field) in [(find, "Find:"), (replace, "Replace:")] {
-            let rects = panel.rects(field);
-            assert!(!rects.is_empty(), "{field}");
-            let on_line = rects.into_iter().any(|text| (text.center().y - chip.center().y).abs() < 1.0);
-            assert!(on_line, "{width}: {field}");
+        for (chip, dropper) in [(find, "Take the Find color from the art"), (replace, "Take the Replace color from the art")] {
+            let rects = panel.rects(dropper);
+            assert!(!rects.is_empty(), "{dropper}");
+            let on_line = rects.into_iter().any(|r| (r.center().y - chip.center().y).abs() < 1.0);
+            assert!(on_line, "{width}: {dropper}");
         }
     }
+}
+
+#[test]
+fn clear_removes_only_the_cleared_sides_color_param() {
+    let mut a = app();
+    let st = a.session.doc().unwrap();
+    let ink = ColorPick::swatch(st.uid, &st.doc, "Ink", None).unwrap();
+    let other = ColorPick::color(vectorcraft_color::Color::rgb(0.0, 1.0, 0.0));
+    find_replace_art::set_color(&mut a, 1, false, ink);
+    find_replace_art::set_color(&mut a, 1, true, other);
+    let mut panel = window(a);
+    assert!(params(&panel).get("anyColor").is_some());
+    assert!(params(&panel).get("replaceColor").is_some());
+
+    panel.click("Clear Find Color");
+    assert_eq!(texts(&panel).0, "");
+    assert_eq!(texts(&panel).1, "#00ff00");
+    assert!(params(&panel).get("anyColor").is_none(), "clearing Find omits its color param");
+    assert!(params(&panel).get("replaceColor").is_some(), "Replace color stays");
+
+    panel.click("Clear Replace Color");
+    assert_eq!(texts(&panel), (String::new(), String::new()));
+    assert!(params(&panel).get("replaceColor").is_none(), "clearing Replace omits its color param");
+    assert!(params(&panel).get("colorTarget").is_none(), "clearing Replace omits colorTarget");
+}
+
+#[test]
+fn chip_exposes_empty_none_and_linked_swatch_values() {
+    let empty = window(app());
+    assert_eq!(empty.value("Pick Find Color").as_deref(), Some("Empty"));
+    assert_eq!(empty.value("Pick Replace Color").as_deref(), Some("Empty"));
+
+    let mut a = app();
+    let st = a.session.doc().unwrap();
+    let ink = ColorPick::swatch(st.uid, &st.doc, "Ink", None).unwrap();
+    find_replace_art::set_color(&mut a, 1, false, ColorPick::none());
+    find_replace_art::set_color(&mut a, 1, true, ink);
+    let panel = window(a);
+    assert_eq!(panel.value("Pick Find Color").as_deref(), Some("None"));
+    assert_eq!(panel.description("Pick Find Color").as_deref(), Some("none"));
+    assert_eq!(panel.description("Pick Replace Color").as_deref(), Some("Ink"));
 }
 
 #[test]
