@@ -14425,7 +14425,8 @@ It does not retry when a visible fill has an Outline Stroke effect and leaving t
 stroke that effect takes its settings from (the topmost painted stroke). If the retry
 leaves no stroke to outline, the flattened art uses
 the remaining rows and the kept object retains its original rows. If outlining still fails, the command fails
-without changes for art it flattens or visible art it keeps. A hidden object it keeps stays with its strokes.
+without changes for art it flattens or visible art it keeps. A hidden object it keeps stays with its strokes, and so
+does one at 0% opacity that does not count as transparency.
 An outline failure does not stop the command when a clipping path around the art hides it by its bounding box: the art
 is outside that box, or the path clips to nothing. A failure in art that is inside the box counts even where the path
 itself hides the art, as in a corner of the box around a circle. There are two exceptions. A member of a blend, envelope

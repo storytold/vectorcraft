@@ -6983,8 +6983,11 @@ fn outline_kept(
                         applied.wrap_dropped |= new.take_text_wrap(l);
                         put(d, l.id, new, &mut root)?;
                     }
-                    Err(error) if d.is_visible(l.id) && !OutlineOutput::new(regions, d, l.id).misses(d, l) => return Err(error),
-                    // A shape hidden, clipped out or outside the output keeps strokes that cannot be outlined.
+                    Err(error) if d.is_visible(l.id) && !region_unpainted(d, l.id) && !OutlineOutput::new(regions, d, l.id).misses(d, l) => {
+                        return Err(error);
+                    }
+                    // A shape that is hidden, at 0% opacity where nothing paints it, clipped out or outside the
+                    // output keeps strokes that cannot be outlined.
                     Ok((None, _)) | Err(_) => {}
                 }
             }

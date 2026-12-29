@@ -768,6 +768,32 @@ fn flatten_transparency_keeps_a_hidden_path_with_a_complex_stroke() {
     }
 }
 
+/// With every stroke outlined, a path at 0% opacity in a kept group stays as it is when its stroke cannot be
+/// outlined, and the stroke of the path that shows beside it becomes an outline.
+#[test]
+fn flatten_transparency_outlines_the_strokes_beside_a_kept_path_at_zero_opacity() {
+    let (mut s, id) = filled_path_with_complex_stroke();
+    s.execute("transparency.set", &json!({"ids": [id.0], "opacity": 0})).unwrap();
+    let visible = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setStroke", &json!({"ids": [visible], "color": "#000000"})).unwrap();
+    s.execute("stroke.set", &json!({"ids": [visible], "weight": 4})).unwrap();
+    s.execute("select.set", &json!({"ids": [id.0, visible]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let node = s.doc().unwrap().doc.node(id).unwrap().clone();
+
+    let out = s.execute("object.flattenTransparency", &json!({"ids": [group], "strokesToOutlines": true})).unwrap();
+
+    assert_eq!(out["ids"], json!([group]), "the group is kept");
+    assert_eq!(s.doc().unwrap().doc.node(id), Some(&node));
+    let mut stroked = vec![];
+    s.doc().unwrap().doc.node(NodeId(group)).unwrap().walk(&mut |n| {
+        if n.appearance.stroke().is_some_and(|stroke| !stroke.paint.is_none()) {
+            stroked.push(n.id);
+        }
+    });
+    assert_eq!(stroked, [id], "the other stroke is an outline");
+}
+
 #[test]
 fn flatten_transparency_keeps_an_opaque_fill_with_a_transparent_complex_stroke() {
     let (mut s, id) = filled_path_with_complex_stroke();
