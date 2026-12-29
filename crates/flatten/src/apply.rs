@@ -32,7 +32,7 @@ use super::compose::{
 };
 use super::files::{Files, Holds, unread_warning};
 use super::options::FlattenOptions;
-use super::place::{Fit, Places};
+use super::place::{Below, Carried, Fit, Places};
 use super::reach::{ClipReach, MAX_LINES, beside};
 use super::replaced::{ClipArea, FlattenedArt, MAX_PAGE_WORK, ReplacedArt, shown_on};
 use super::report::{LayerGroup, flattenable};
@@ -50,7 +50,8 @@ use crate::wraps::{carry_wrap, clear_wraps, holds_objects, is_wrap_object, on_co
 /// What the flattening does, worked out before the document changes.
 pub struct Plan {
     pub flat: Vec<Flat>,
-    /// Objects without transparency (they stay, but for the outline options).
+    /// Objects without transparency (they stay, but for the outline options), and those at 0% opacity that
+    /// keep art knocked out ([`ClearObjects::staying`]).
     pub kept: Vec<NodeId>,
     /// What the outline and overprint options do to each of `kept`, in its order.
     pub work: Vec<Kept>,
@@ -843,38 +844,33 @@ fn plan_keeping(
     };
     // Baking above stopped early when cancelled; each group is a place to stop (a plan changes nothing).
     vectorcraft_doc::cancel::check()?;
-    let groups = groups(src, roots, &plain, &reaches, &joining, o)?;
-    let tops: Vec<Vec<usize>> = groups.iter().filter(|g| o.in_layers && g.len() > 1).cloned().collect();
+    let reads: Vec<bool> = plain.iter().map(reads_backdrop).collect();
+    let (groups, mut clear) = groups_around_clear(src, roots, &plain, (&reaches, &reads), &joining, o)?;
+    let tops = GroupTops::new(&groups, &reaches, o)?;
     // The fills of clipping paths go behind the art as the canvas shows them.
     let as_drawn = drawn_document(src, o.plate);
-    let reads: Vec<bool> = plain.iter().map(reads_backdrop).collect();
-    let places = groups.iter().any(|g| g.len() > 1).then(|| Places::new(src, roots, &reaches, &reads, o)).transpose()?;
-    let mut queue = if preserve_source_order {
-        split_placed_source_groups(src, roots, &reaches, &reads, groups, &o.target_clip_layers)?
+    let several = groups.iter().any(|g| g.len() > 1);
+    let queued = if preserve_source_order {
+        placed_runs(src, roots, (&reaches, &reads), groups, &mut clear, o)?
     } else {
         groups.into_iter().map(|group| (group, false)).collect()
     };
-    queue.reverse();
+    let several = several || !clear.staying.is_empty();
+    let places = several.then(|| Places::new(src, roots, &reaches, &reads, &clear.staying, o)).transpose()?;
+    let mut queue: Vec<_> = queued.into_iter().rev().map(|(g, keep_layer_alpha)| Part { g, keep_layer_alpha, carried: None }).collect();
     // What flattens with one of these stays in its layer: the clip groups that hold the art of
     // clipping layers, and the layers that flatten with transparency of their own.
     let own = |id: &NodeId| o.in_layers && src.node(*id).is_some_and(|n| n.is_layer() && n.shows_own_transparency());
     let layered: Vec<NodeId> = roots.iter().copied().filter(|id| o.clip_layer_groups.contains(id) || own(id)).collect();
     // An export puts no art back in layers.
     let opaque_apart = o.in_layers.then_some(see_through.as_slice());
-    // Would parts of group `g` that stay at their own places lie under another group that they
-    // touch? The topmost object of that group is between two objects of `g`.
-    let crossed = |g: &[usize]| {
-        let touch = |i: usize, k: usize| reaches[i].zip(reaches[k]).is_some_and(|(a, b)| a.intersect(b).area() > 0.0);
-        let between = |t: usize| g.first().is_some_and(|&first| first < t) && g.last().is_some_and(|&top| t < top);
-        tops.iter().filter(|h| h.last().is_some_and(|&t| between(t))).flatten().any(|&k| g.iter().any(|&i| touch(i, k)))
-    };
     let spot_swatches = spot_names(src, &sc.placed_swatches, &o.converted_spots);
     let mut backdrops = vec![];
     // What [`colored_cells`] found for the images looked at, by their bytes.
     let file_colors = std::cell::RefCell::new(HashMap::new());
     // The outlines of the clipping paths around those images, and how many lines the others can have.
     let image_clips = std::cell::RefCell::new((HashMap::new(), MAX_LINES));
-    while let Some((g, keep_layer_alpha)) = queue.pop() {
+    while let Some(Part { g, keep_layer_alpha, carried }) = queue.pop() {
         vectorcraft_doc::cancel::check()?;
         let layer_options;
         let o = if keep_layer_alpha && !o.preserve_alpha {
@@ -914,10 +910,16 @@ fn plan_keeping(
         // A group without a place that keeps the look of all its objects replaces only those that have
         // one, over the others, which are flattened on their own.
         let fit = |g: &[usize]| places.as_ref().map_or(Ok(None), |places| places.fit(g, o.preserve_alpha, &layered));
-        let (mut g, mut under, place) = split_by_place(src, roots, g, &layered, opaque_apart, &crossed, &fit)?;
-        if !under.is_empty() {
-            queue.push((under.clone(), keep_layer_alpha));
+        let (mut g, under, place) = split_by_place(src, roots, g, &layered, opaque_apart, &|g| tops.crossed(g, &reaches), &fit)?;
+        // Of the objects under the group, the document needs only those near it in the backdrop.
+        let area = g.iter().filter_map(|&i| reaches[i]).reduce(|a, b| a.union(b)).map(|extent| clip_fill_area(extent, o));
+        let in_document = places.as_ref().filter(|_| o.in_layers);
+        if let Some(parts) = in_document.map_or(Ok(None), |places| clear.split(places, &g, &under))? {
+            Part::queue_split(&mut queue, parts, keep_layer_alpha, carried);
+            continue;
         }
+        let below = Below { under: &under, carried: carried.as_deref() };
+        let near = in_document.map_or_else(|| Ok(under.clone()), |places| area.map_or(Ok(vec![]), |area| places.near(below, area)))?;
         // Composited over white, the group covers what it is drawn over, so it is composited over
         // the fills of the clipping paths around it and the objects under it in the same kind of
         // layer. Composited over nothing, it keeps its alpha and they show through.
@@ -929,13 +931,14 @@ fn plan_keeping(
         // The backdrop does not have all that is between the objects, nor every look around them. Flat
         // art that keeps its opacity shows those.
         let hides_look = || match &places {
-            Some(places) if o.in_layers && backdrop && !under.is_empty() && g.iter().any(|&i| see_through[i]) && shows_below() => {
-                places.hides_look_of(&g, &under)
+            Some(places) if o.in_layers && backdrop && !below.is_empty() && g.iter().any(|&i| see_through[i]) && shows_below() => {
+                places.hides_look_of(&g, below, &near)
             }
             _ => Ok(false),
         };
         if hides_look()? {
-            queue.push((g, true));
+            Part::queue_under(&mut queue, under, keep_layer_alpha, &carried);
+            queue.push(Part { g, keep_layer_alpha: true, carried });
             continue;
         }
         let shows_art_under = !backdrop && composites_plainly();
@@ -982,17 +985,23 @@ fn plan_keeping(
             };
             images_below(&g, &reaches, opaque, image)
         };
-        let stays = (o.keeps_images && under.is_empty() && !preserve_source_order).then(images).unwrap_or_default();
+        let stays = (o.keeps_images && below.is_empty() && !preserve_source_order).then(images).unwrap_or_default();
         let (stays, place) = place_after_images(&g, stays, place, &fit)?;
-        under.extend(g.drain(..stays));
-        out.kept.extend(under.iter().take(stays).map(|&i| roots[i]));
+        out.kept.extend(g.iter().take(stays).map(|&i| roots[i]));
+        let by_alpha = g.iter().any(|&i| knocks_out_by_alpha(&plain[i]).0);
+        let composites = |i: usize| drawn_under(i) && !(o.in_layers && removes(src, roots[i], top, by_alpha));
+        let mut behind = in_document.zip(area).zip(g.last()).map_or_else(
+            || Ok(near.clone()),
+            |((places, area), &top)| places.backdrop((below, &near), &clear.staying, (top, place, area), backdrop.then_some(&composites)),
+        )?;
+        behind.extend(g.drain(..stays));
+        Part::queue_under(&mut queue, under, keep_layer_alpha, &carried);
         // The objects under the group show in the document, and art that is not flattened can lie over
         // them there. The flat art covers only what replaces the group.
-        let stays = if o.in_layers { under.len() } else { stays };
-        let by_alpha = g.iter().map(|&i| knocks_out_by_alpha(&plain[i])).fold((false, true), |(any, all), (a, b)| (any || a, all && b));
-        let under_shown = under.iter().copied().filter(|&i| drawn_under(i) && !(o.in_layers && removes(src, roots[i], top, by_alpha)));
-        let composited: Vec<usize> = under_shown.chain(g.iter().copied()).collect();
+        let stays = in_document.map_or(stays, |_| behind.len());
+        let composited: Vec<usize> = behind.into_iter().filter(|&i| composites(i)).chain(g.iter().copied()).collect();
         let below = composited.len() - g.len();
+        composited_under(below);
         // Anti-alias off gives hard edges to paths and type. An image that fades out past the art under
         // it keeps its fade, and so does a raster effect, live or as the image it was expanded to. The
         // option is for the whole image, so only the objects drawn into it count. A group without
@@ -1007,13 +1016,13 @@ fn plan_keeping(
             o
         };
         let extent = composited.iter().filter_map(|&i| reaches[i]).reduce(|a, b| a.union(b)).unwrap_or_default();
-        let knocks_out = composited.iter().any(|&i| knocks_out_around(src, roots[i]));
+        let in_groups_around = needs_containers(src, &composited.iter().map(|&i| (roots[i], o.in_layers && reads[i])).collect::<Vec<_>>());
         // [`ClipFills::fills`] of the art last made.
         let clip_fills = std::cell::RefCell::new(vec![]);
         // The art in paint order, and how many of its nodes hold only objects under the group.
-        let mut shown = |nodes: &[Node]| -> (Vec<Node>, usize) {
+        let mut shown = |nodes: &[Node]| -> InContainers {
             let mut behind = ClipFills { seen: HashSet::new(), area: clip_fill_area(extent, o), fills: vec![] };
-            if knocks_out {
+            if in_groups_around {
                 let contained = composited.iter().enumerate().map(|(k, &i)| {
                     let fills = backdrop.then_some(&mut behind);
                     let (art, _) = clipped_by_ancestors(&as_drawn, roots[i], &nodes[i], fills, &mut clip_outlines, &mut sc.symbol_nodes_left);
@@ -1021,7 +1030,7 @@ fn plan_keeping(
                 });
                 let contained = contained.collect();
                 *clip_fills.borrow_mut() = behind.fills;
-                return in_containers(contained, stays > 0);
+                return in_containers(contained, stays > 0 && !o.in_layers);
             }
             let (mut under, mut out) = (vec![], vec![]);
             for (k, &i) in composited.iter().enumerate() {
@@ -1056,12 +1065,12 @@ fn plan_keeping(
             let mut all = in_groups(under, 0);
             let first = all.len();
             all.extend(out);
-            (all, first)
+            InContainers { art: all.into_iter().map(Arc::new).collect(), first, staying: vec![] }
         };
         let ids: Vec<NodeId> = g.iter().map(|&i| roots[i]).collect();
         let wrap = shared_wrap(&g);
         let group = g.iter().any(|&i| see_through[i]).then(|| {
-            let (plain, first) = shown(&plain);
+            let InContainers { art: plain, first, staying } = shown(&plain);
             // The objects under the group stay where they are, and so do their options.
             let wraps_from = wrap.map(|_| first);
             // The largest pixels the group can be drawn in.
@@ -1076,9 +1085,10 @@ fn plan_keeping(
             });
             let own_reach = || g.iter().filter_map(|&i| reaches[i]).reduce(|a, b| a.union(b));
             let (fills, others) = if o.in_layers { (clip_fills.take(), own_reach()) } else { (vec![], None) };
-            let stays = Staying { nodes: usize::from(stays > 0) * first, fills, others };
+            let objects = if o.in_layers { staying } else { vec![] };
+            let stays = Staying { nodes: usize::from(stays > 0) * first, objects, fills, others };
             let overprints = o.composited_overprints(&baked);
-            let (plain, named) = (plain.iter().collect::<Vec<_>>(), (clip_art, &spot_swatches, overprints));
+            let (plain, named) = (plain.iter().map(|n| &**n).collect::<Vec<_>>(), (clip_art, &spot_swatches, overprints));
             flatten_group((&plain, &stays, src.page_knockout), wraps_from, spots, o, cmyk, grid, named)
         });
         vectorcraft_doc::cancel::check()?;
@@ -1132,7 +1142,7 @@ fn plan_keeping(
             Some(a) => {
                 // Drawn as planned: the image can land outside the clip groups and clipping layers
                 // around its art.
-                let (drawn, _) = shown(&art);
+                let drawn: Vec<Node> = shown(&art).art.into_iter().map(Arc::unwrap_or_clone).collect();
                 let failed = vectorcraft_render::decode_failures();
                 let (rect, clip) = image_underlap(a.rect, a.clip.clone(), &flat_regions, 1.0 / raster_scale(a.rect, a.ppi));
                 let gapped = clip.is_some() && !a.gapped.is_empty();
@@ -1186,6 +1196,7 @@ fn plan_keeping(
     }
     out.link_placed_swatches(src, &sc.placed_swatches, o)?;
     let mut files = Files::new();
+    out.kept.extend(clear.staying.iter().map(|&i| roots[i]));
     out.work = out.kept.iter().map(|id| Kept::of(src, *id, o, &mut files)).collect();
     Ok((out, backdrops))
 }
@@ -1329,6 +1340,21 @@ fn run_bounds_seen() {
 
 #[cfg(not(test))]
 fn run_bounds_seen() {}
+
+#[cfg(test)]
+thread_local! {
+    /// How many objects plans on this thread have composited under groups of others.
+    static COMPOSITED_UNDER: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Notes that a group is composited over `objects` others.
+#[cfg(test)]
+fn composited_under(objects: usize) {
+    COMPOSITED_UNDER.with(|c| c.set(c.get() + objects));
+}
+
+#[cfg(not(test))]
+fn composited_under(_: usize) {}
 
 /// Whether `n` paints something in a blend mode other than Normal over the art below it, its
 /// shadows and outer glows included. Guides and groups or layers that contain only guides paint
@@ -2003,6 +2029,199 @@ pub fn groups(
     Ok(out)
 }
 
+/// The parts of `n` in a knockout group that remove the art below them and paint nothing: those at 0%
+/// opacity, unless their opacity defines their knockout shape.
+fn clear_elements(n: &Node) -> Vec<&Node> {
+    let clear = |e: &Node| e.visible && e.opacity <= 0.0 && !e.knockout_shape;
+    match n.children().filter(|_| n.passes_knockout_through()) {
+        Some(children) => Node::knockout_elements(children).into_iter().map(|e| &**e).filter(|e| clear(e)).collect(),
+        None if clear(n) => vec![n],
+        None => vec![],
+    }
+}
+
+/// The objects a queue entry can replace and the lower parts it can composite over.
+struct Part {
+    g: Vec<usize>,
+    keep_layer_alpha: bool,
+    carried: Option<Arc<Carried>>,
+}
+
+impl Part {
+    /// Queues the objects `under` a part, if any, over the lower parts that are below it.
+    fn queue_under(queue: &mut Vec<Self>, under: Vec<usize>, keep_layer_alpha: bool, carried: &Option<Arc<Carried>>) {
+        if !under.is_empty() {
+            queue.push(Self { g: under, keep_layer_alpha, carried: carried.clone() });
+        }
+    }
+
+    /// Queues `parts`, in paint order, each over those before it and what was `carried` below them all.
+    fn queue_split(queue: &mut Vec<Self>, parts: Vec<Vec<usize>>, keep_layer_alpha: bool, carried: Option<Arc<Carried>>) {
+        let objects: Arc<Vec<usize>> = Arc::new(parts.iter().flatten().copied().collect());
+        let mut end = 0;
+        queue.extend(parts.into_iter().map(|g| {
+            let prefix =
+                if end == 0 { carried.clone() } else { Some(Arc::new(Carried { objects: Arc::clone(&objects), end, earlier: carried.clone() })) };
+            end += g.len();
+            Self { g, keep_layer_alpha, carried: prefix }
+        }));
+    }
+}
+
+/// The objects of a plan with clear parts ([`clear_elements`]). Without such an object, art that it
+/// removes and that is not in the same flat art would show again, so it stays as it is then.
+struct ClearObjects {
+    /// Each with where each of its clear parts can paint, in paint order.
+    areas: Vec<(usize, Vec<Rect>)>,
+    /// Those found to stay so far, in paint order.
+    staying: Vec<usize>,
+    /// Where the painting elements of groups with clear parts can paint.
+    painting: Option<LayerBounds>,
+}
+
+impl ClearObjects {
+    /// Where the painting elements of groups with clear parts can paint.
+    fn painting_bounds(&self, plain: &[Node], reaches: &[Option<Rect>]) -> Result<Option<LayerBounds>> {
+        let mut entries = vec![];
+        for &(i, _) in &self.areas {
+            vectorcraft_doc::cancel::check()?;
+            let Some((children, shown)) = plain[i].children().filter(|_| plain[i].passes_knockout_through()).zip(reaches[i]) else { continue };
+            let painting = Node::knockout_elements(children).into_iter().filter(|e| e.opacity > 0.0);
+            entries.extend(painting.filter_map(|e| reach(e).map(|r| (i, r.intersect(shown)))).filter(|(_, r)| r.area() > 0.0));
+        }
+        LayerBounds::build(&mut entries)
+    }
+
+    /// Whether object `i` has a clear part that `removes` something.
+    fn any_part(&self, i: usize, removes: &dyn Fn(Rect) -> Result<bool>) -> Result<bool> {
+        let Ok(at) = self.areas.binary_search_by_key(&i, |(i, _)| *i) else { return Ok(false) };
+        for &area in &self.areas[at].1 {
+            if removes(area)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// The parts that `g` and the objects `under` it flatten in, when an object of `g` removes one of
+    /// `under`: those between the objects that stay, which are added to [`Self::staying`]. All are in
+    /// paint order.
+    fn split(&mut self, places: &Places<'_>, g: &[usize], under: &[usize]) -> Result<Option<Vec<Vec<usize>>>> {
+        let Some(top) = under.last().filter(|_| !self.areas.is_empty()) else { return Ok(None) };
+        let mut lowest = None;
+        for &i in g {
+            if self.any_part(i, &|area| places.knocks_out_one_of(i, area, top + 1, &|k| under.binary_search(&k).is_ok()))? {
+                lowest = Some(i);
+                break;
+            }
+        }
+        let Some(mut last) = lowest else { return Ok(None) };
+        let mut all = [under, g].concat();
+        all.sort_unstable();
+        let (mut parts, mut part) = (vec![], vec![]);
+        let mut retained: Vec<usize> = vec![];
+        for &i in &all {
+            let removes = |area: Rect| -> Result<bool> {
+                let stays = |k: usize| retained.binary_search(&k).is_ok();
+                let flattens = |k: usize| all.binary_search(&k).is_ok() && !stays(k);
+                Ok(places.knocks_out_one_of(i, area, last + 1, &flattens)?
+                    || places.knocks_out_indexed(i, area, self.painting.as_ref(), last + 1, &stays)?)
+            };
+            if i == last || (i > last && self.any_part(i, &removes)?) {
+                last = i;
+                retained.push(i);
+                parts.push(std::mem::take(&mut part));
+            } else {
+                part.push(i);
+            }
+        }
+        parts.push(part);
+        parts.retain(|part| !part.is_empty());
+        self.staying.extend(retained);
+        self.staying.sort_unstable();
+        Ok(Some(parts))
+    }
+}
+
+/// [`split_placed_source_groups`] without the objects of `clear` that remove an object of another run.
+/// Those stay, and are added to [`ClearObjects::staying`].
+fn placed_runs(
+    src: &Document,
+    roots: &[NodeId],
+    (reaches, reads): (&[Option<Rect>], &[bool]),
+    groups: Vec<Vec<usize>>,
+    clear: &mut ClearObjects,
+    o: &FlattenOptions,
+) -> Result<Vec<(Vec<usize>, bool)>> {
+    let mut runs = split_placed_source_groups(src, roots, reaches, reads, groups, &o.target_clip_layers)?;
+    if clear.areas.is_empty() {
+        return Ok(runs);
+    }
+    let places = Places::new(src, roots, reaches, reads, &clear.staying, o)?;
+    let mut run_of: Vec<Option<usize>> = vec![None; roots.len()];
+    for (run, (g, _)) in runs.iter().enumerate() {
+        g.iter().for_each(|&i| run_of[i] = Some(run));
+    }
+    let mut staying: Vec<usize> = vec![];
+    for &(i, _) in &clear.areas {
+        let own = run_of[i];
+        let another = |k: usize| run_of[k].is_some() && run_of[k] != own;
+        if own.is_some() && clear.any_part(i, &|area| places.knocks_out_one_of(i, area, i, &another))? {
+            staying.push(i);
+            // Apart from every run.
+            run_of[i] = Some(runs.len());
+        }
+    }
+    runs.iter_mut().for_each(|(g, _)| g.retain(|i| staying.binary_search(i).is_err()));
+    runs.retain(|(g, _)| !g.is_empty());
+    clear.staying.extend(staying);
+    clear.staying.sort_unstable();
+    Ok(runs)
+}
+
+/// [`groups`] without the objects that stay as they are, and [`ClearObjects`]: with
+/// [`FlattenOptions::in_layers`], those that remove art that is not flattened or the paint of a clipping
+/// path ([`Places::knocks_out_kept`]) stay.
+fn groups_around_clear(
+    src: &Document,
+    roots: &[NodeId],
+    plain: &[Node],
+    (reaches, reads): (&[Option<Rect>], &[bool]),
+    joining: &[bool],
+    o: &FlattenOptions,
+) -> Result<(Vec<Vec<usize>>, ClearObjects)> {
+    let area = |(i, n): (usize, &Node)| {
+        let shown = reaches[i]?;
+        let areas: Vec<Rect> = clear_elements(n).into_iter().filter_map(|e| reach(e).map(|r| r.intersect(shown))).collect();
+        (!areas.is_empty()).then_some((i, areas))
+    };
+    let areas = if o.in_layers { plain.iter().enumerate().filter_map(area).collect() } else { vec![] };
+    let mut clear = ClearObjects { areas, staying: vec![], painting: None };
+    if !clear.areas.is_empty() {
+        let places = Places::new(src, roots, reaches, reads, &[], o)?;
+        clear.painting = clear.painting_bounds(plain, reaches)?;
+        for &(i, _) in &clear.areas {
+            let end = clear.staying.last().map_or(0, |last| last + 1);
+            if clear.any_part(i, &|area| {
+                Ok(places.knocks_out_kept(i, area)?
+                    || places.knocks_out_indexed(i, area, clear.painting.as_ref(), end, &|k| clear.staying.binary_search(&k).is_ok())?)
+            })? {
+                clear.staying.push(i);
+            }
+        }
+    }
+    let staying = &clear.staying;
+    if staying.is_empty() {
+        return Ok((groups(src, roots, plain, reaches, joining, o)?, clear));
+    }
+    let mut left = reaches.to_vec();
+    staying.iter().for_each(|&i| left[i] = None);
+    let mut groups = groups(src, roots, plain, &left, joining, o)?;
+    // Without a reach, each of them is a group of its own.
+    groups.retain(|g| !g.iter().any(|i| staying.binary_search(i).is_ok()));
+    Ok((groups, clear))
+}
+
 /// The clipping paths around the objects of one plan, each looked for once among the members of its
 /// clip and evaluated once ([`clip_outline_path`]).
 #[derive(Default)]
@@ -2188,19 +2407,22 @@ fn knocks_out_by_alpha(n: &Node) -> (bool, bool) {
 }
 
 /// Whether the art of objects over object `id` of `src`, the topmost of which is `top`, removes it from
-/// under them: a knockout page or group is around them all. `by_alpha` tells whether any of those objects,
-/// and whether all, hide it only as far as they paint ([`knocks_out_by_alpha`]).
-fn removes(src: &Document, id: NodeId, top: Option<NodeId>, by_alpha: (bool, bool)) -> bool {
+/// under them: a knockout page or group is around them all, and with `by_alpha` none of those objects
+/// hides it only as far as it paints ([`knocks_out_by_alpha`]).
+fn removes(src: &Document, id: NodeId, top: Option<NodeId>, by_alpha: bool) -> bool {
     let own = own_layers(src, id, top).len();
     let all = own_layers(src, id, None);
-    let shared: Vec<&Node> = all.iter().copied().take(all.len().saturating_sub(own)).collect();
-    if !shared.iter().fold(src.page_knockout, |knockout, a| a.knocks_out(knockout)) {
-        return false;
-    }
-    // Elements of the page knock each other out in the flat art. The objects in another knockout group
-    // that stay are in a group apart there ([`in_containers`]).
-    let on_page = shared.iter().all(|a| a.passes_knockout_through());
-    if on_page { !by_alpha.0 } else { !by_alpha.1 }
+    let shared = all.iter().take(all.len().saturating_sub(own));
+    !by_alpha && shared.fold(src.page_knockout, |knockout, a| a.knocks_out(knockout))
+}
+
+/// Whether the flat art of `objects` of `src`, in paint order, needs the groups and layers around them
+/// ([`in_containers`]): one of them is in a knockout group or on a knockout page, or one that blends with
+/// the art below it (`true`) is in an isolated group or layer that does not hold them all.
+fn needs_containers(src: &Document, objects: &[(NodeId, bool)]) -> bool {
+    let ends = [objects.first(), objects.last()].map(|end| end.map(|(id, _)| *id));
+    let isolated = |id: NodeId| ends.iter().any(|end| own_layers(src, id, *end).iter().any(|a| a.isolate));
+    objects.iter().any(|&(id, blends)| knocks_out_around(src, id) || (blends && isolated(id)))
 }
 
 /// An object that flattens on a knockout page or in a knockout group, and what it is in.
@@ -2220,7 +2442,8 @@ impl<'a> Contained<'a> {
     fn new(src: &'a Document, id: NodeId, top: Option<NodeId>, under: bool, art: Node) -> Self {
         let all = own_layers(src, id, None);
         let shared = if under { all.len().saturating_sub(own_layers(src, id, top).len()) } else { all.len() };
-        let around = all.into_iter().enumerate().map(|(depth, a)| (a, depth >= shared));
+        let looks = |a: &Node| a.opacity < 1.0 || a.blend != BlendMode::Normal || a.knockout_shape;
+        let around = all.into_iter().enumerate().map(|(depth, a)| (a, depth >= shared && looks(a)));
         Self { around: around.filter(|(a, _)| !a.passes_knockout_through()).collect(), art, under }
     }
 
@@ -2239,34 +2462,49 @@ impl<'a> Contained<'a> {
 }
 
 /// `items` in paint order, in one group for each layer or group around them, which draws them together
-/// and clips them once. They then knock each other out as they do in the document. → the art, and how
-/// many of its nodes hold only objects that stay under the others. These are apart from the others when
-/// `apart`. If not, there are none, and type does not run around the objects that stay.
-fn in_containers(mut items: Vec<Contained<'_>>, apart: bool) -> (Vec<Node>, usize) {
+/// and clips them once. They then knock each other out as they do in the document. The objects that stay
+/// under the others are apart from them when `apart`. If not, type does not run around those that stay.
+fn in_containers(mut items: Vec<Contained<'_>>, apart: bool) -> InContainers {
+    let mut staying = vec![];
     if apart {
         let above = items.split_off(items.partition_point(|item| item.under));
-        let mut all = nested(items, 0);
-        let first = all.len();
-        all.extend(nested(above, 0));
-        return (all, first);
+        let mut art = nested(items, 0, &mut staying);
+        let first = art.len();
+        art.extend(nested(above, 0, &mut staying));
+        return InContainers { art, first, staying };
     }
     for item in items.iter_mut().filter(|item| item.under) {
         clear_wraps(&mut item.art);
     }
-    (nested(items, 0), 0)
+    InContainers { art: nested(items, 0, &mut staying), first: 0, staying }
+}
+
+/// What [`in_containers`] returns.
+struct InContainers {
+    /// The art in paint order.
+    art: Vec<Arc<Node>>,
+    /// How many of its nodes hold only objects that stay.
+    first: usize,
+    /// The objects that stay, as they are in the art.
+    staying: Vec<Arc<Node>>,
 }
 
 /// [`in_containers`] from the `depth`th layer or group around `items` on.
-fn nested(items: Vec<Contained<'_>>, depth: usize) -> Vec<Node> {
+/// Adds the objects that stay to `staying`.
+fn nested(items: Vec<Contained<'_>>, depth: usize, staying: &mut Vec<Arc<Node>>) -> Vec<Arc<Node>> {
     let mut out = vec![];
     let mut items = items.into_iter().peekable();
     while let Some(item) = items.next() {
         let Some((a, looks)) = item.around.get(depth).copied() else {
-            out.push(item.art);
+            let art = Arc::new(item.art);
+            if item.under {
+                staying.push(art.clone());
+            }
+            out.push(art);
             continue;
         };
         let mut run = vec![item];
-        while let Some(next) = items.next_if(|item| item.around.get(depth).is_some_and(|(b, _)| b.id == a.id)) {
+        while let Some(next) = items.next_if(|item| item.around.get(depth).is_some_and(|(b, other)| b.id == a.id && *other == looks)) {
             run.push(next);
         }
         let mut children: Vec<Arc<Node>> = vec![];
@@ -2282,14 +2520,14 @@ fn nested(items: Vec<Contained<'_>>, depth: usize) -> Vec<Node> {
             children.extend(clip);
         }
         let clips = !children.is_empty();
-        children.extend(nested(run, depth + 1).into_iter().map(Arc::new));
+        children.extend(nested(run, depth + 1, staying));
         let mut g = Node::group(a.id, children);
         g.set_clips(clips);
         (g.isolate, g.knockout) = (a.isolate, a.knockout);
         if looks {
             (g.opacity, g.blend, g.knockout_shape) = (a.opacity, a.blend, a.knockout_shape);
         }
-        out.push(g);
+        out.push(Arc::new(g));
     }
     out
 }
@@ -2438,29 +2676,76 @@ fn split_by_place(
     mut g: Vec<usize>,
     layered: &[NodeId],
     see_through: Option<&[bool]>,
-    crossed: &dyn Fn(&[usize]) -> bool,
+    crossed: &dyn Fn(&[usize]) -> Result<bool>,
     fit: &dyn Fn(&[usize]) -> Result<Option<Fit>>,
 ) -> Result<(Vec<usize>, Vec<usize>, usize)> {
     let mut under = vec![];
     loop {
         let mut place = g.last().copied().unwrap_or_default();
-        let split = match fit(&g)? {
+        let mut split = match fit(&g)? {
             Some(Fit::At(at)) => {
                 place = at;
                 None
             }
-            Some(Fit::Apart(inside, below)) => (!crossed(&g)).then_some((inside, below)),
-            None => None,
+            Some(Fit::From(start)) if !crossed(&g)? => {
+                let inside = g.split_off(start);
+                Some((inside, std::mem::take(&mut g)))
+            }
+            Some(Fit::Apart(inside, below)) if !crossed(&g)? => Some((inside, below)),
+            _ => None,
         };
-        let split = split
-            .or_else(|| opaque_and_under(src, roots, &g, layered, see_through?).filter(|_| !crossed(&g)))
-            .or_else(|| in_layer_and_under(src, roots, &g, layered));
-        let Some((inside, below)) = split else {
+        if split.is_none() && !layered.is_empty() {
+            let opaque = see_through.and_then(|see_through| opaque_and_under(src, roots, &g, layered, see_through));
+            split = match opaque {
+                Some(opaque) if !crossed(&g)? => Some(opaque),
+                _ => in_layer_and_under(src, roots, &g, layered),
+            };
+        }
+        let Some((inside, below)) = split else { return Ok((g, under, place)) };
+        if under.is_empty() {
+            under = below;
+        } else {
+            under.extend(below);
             under.sort_unstable();
-            return Ok((g, under, place));
-        };
-        under.extend(below);
+        }
         g = inside;
+    }
+}
+
+/// The objects that flatten together with others, by the topmost object of their group.
+struct GroupTops {
+    /// The topmost objects of these groups, in paint order.
+    tops: Vec<usize>,
+    /// Where the objects of each group can paint, by the place of its topmost object in `tops`.
+    index: Option<LayerBounds>,
+}
+
+impl GroupTops {
+    /// Those of `groups` that hold more than one object. None in an export, which puts no art back.
+    fn new(groups: &[Vec<usize>], reaches: &[Option<Rect>], o: &FlattenOptions) -> Result<Self> {
+        let several = groups.iter().filter(|g| o.in_layers && g.len() > 1);
+        let mut together: Vec<(usize, &Vec<usize>)> = several.filter_map(|g| Some((*g.last()?, g))).collect();
+        together.sort_unstable_by_key(|(top, _)| *top);
+        let of_group = |(place, (_, g)): (usize, &(usize, &Vec<usize>))| g.iter().filter_map(|&i| Some((place, reaches[i]?))).collect::<Vec<_>>();
+        let mut entries: Vec<(usize, Rect)> = together.iter().enumerate().flat_map(of_group).collect();
+        let index = LayerBounds::build(&mut entries)?;
+        Ok(Self { tops: together.into_iter().map(|(top, _)| top).collect(), index })
+    }
+
+    /// Whether parts of `g`, in paint order, that stay at their own places would lie under another
+    /// group that they touch: the topmost object of that group is between two objects of `g`.
+    fn crossed(&self, g: &[usize], reaches: &[Option<Rect>]) -> Result<bool> {
+        let (Some(index), Some(first), Some(last)) = (&self.index, g.first(), g.last()) else { return Ok(false) };
+        let (from, to) = (self.tops.partition_point(|top| top <= first), self.tops.partition_point(|top| top < last));
+        if from >= to {
+            return Ok(false);
+        }
+        for reach in g.iter().filter_map(|&i| reaches[i]) {
+            if index.first_between(from, to, reach, &|_| true)? < to {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 }
 
@@ -2671,8 +2956,10 @@ type FlatGroup = (Regions, Option<Area>, Vec<PathData>, Vec<PathData>, Vec<Repla
 
 /// The art that [`flatten_group`] composites and that stays in the output under what replaces the rest.
 struct Staying {
-    /// How many objects, from the bottom up.
+    /// How many nodes hold only such art, from the bottom up.
     nodes: usize,
+    /// The objects of it that are in the groups and layers of the others ([`InContainers::staying`]).
+    objects: Vec<Arc<Node>>,
     /// The fills of clipping paths behind the other objects ([`ClipFills::fills`]).
     fills: Vec<Arc<Node>>,
     /// Where the other objects can paint, when an image of them covers no more than that.
@@ -2713,19 +3000,18 @@ fn flatten_group(
 ) -> Option<FlatGroup> {
     let see_through_images = o.no_transparency.as_ref();
     let clip_fills: HashSet<*const Node> = stays.fills.iter().map(Arc::as_ptr).collect();
+    let staying: HashSet<*const Node> =
+        stays.objects.iter().map(Arc::as_ptr).chain(plain.iter().take(stays.nodes).map(|n| std::ptr::from_ref(*n))).collect();
     let mut b = Builder { cmyk, grid, see_through_images, spots, spot_swatches: Some(spot_swatches), overprints, ..Default::default() };
     b.clip_fills = Some(&clip_fills);
-    // The shapes of the art that stays come first.
-    let mut staying = 0;
+    b.staying = Some(&staying);
     let elems = plain.iter().enumerate().filter_map(|(k, n)| {
         b.counts_wraps = wraps_from.is_some_and(|first| k >= first);
-        let elem = b.elem(n);
-        if k < stays.nodes {
-            staying = b.shapes.len();
-        }
-        elem
+        b.elem(n)
     });
     let elems = Elem::on_page(elems.collect(), page_knockout);
+    // The shapes of the art that stays come first.
+    let staying = b.staying_shapes;
     if b.shapes.is_empty() {
         return None;
     }
@@ -10196,7 +10482,7 @@ mod tests {
         }
         let reaches = [Some(Rect::new(0.0, 0.0, 30.0, 30.0)); OBJECTS];
         let o = FlattenOptions { in_layers: true, ..FlattenOptions::default() };
-        let places = Places::new(&doc, &roots, &reaches, &[false; OBJECTS], &o).unwrap();
+        let places = Places::new(&doc, &roots, &reaches, &[false; OBJECTS], &[], &o).unwrap();
         RUN_BOUNDS_SEEN.with(|s| s.set(0));
         let all: Vec<usize> = (0..OBJECTS).collect();
         let fit = places.fit(&all, false, &[]).unwrap();
@@ -10231,15 +10517,67 @@ mod tests {
         }
         let mut reaches = [Some(left); OBJECTS];
         reaches[0] = Some(right);
-        let places = Places::new(&doc, &roots, &reaches, &[false; OBJECTS], &FlattenOptions::default()).unwrap();
+        let places = Places::new(&doc, &roots, &reaches, &[false; OBJECTS], &[], &FlattenOptions::default()).unwrap();
         let all: Vec<usize> = (0..OBJECTS).collect();
         RUN_BOUNDS_SEEN.with(|s| s.set(0));
         for top in (1..OBJECTS).rev() {
-            let Some(Fit::Apart(inside, below)) = places.fit(&all[..=top], false, &[]).unwrap() else { panic!("object {top} splits off") };
-            assert_eq!((inside, below), (vec![top], all[..top].to_vec()));
+            let Some(Fit::From(start)) = places.fit(&all[..=top], false, &[]).unwrap() else { panic!("object {top} splits off") };
+            assert_eq!(start, top);
         }
         let seen = RUN_BOUNDS_SEEN.with(std::cell::Cell::take);
         assert!((1..=OBJECTS * 2).contains(&seen), "looked at bounds {seen} times");
+    }
+
+    /// See-through objects in a row that each overlap the next one, with art that is not flattened over
+    /// both between them, flatten one at a time. Each is composited over the one it overlaps and not over
+    /// all of those below it.
+    #[test]
+    fn flat_art_is_composited_over_the_objects_near_it() {
+        const OBJECTS: usize = 64;
+        let mut doc = Document::new(2000.0, 100.0);
+        let layer = doc.default_layer().unwrap();
+        let mut roots = vec![];
+        for i in 0..OBJECTS {
+            let x = 20.0 * i as f64;
+            for (width, opacity) in [(10.0, 1.0), (30.0, 0.5)] {
+                let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+                let mut art = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + width, 30.0)), look);
+                art.opacity = opacity;
+                if opacity < 1.0 {
+                    roots.push(art.id);
+                }
+                let at = doc.node(layer).unwrap().children().unwrap().len();
+                doc.insert(Some(layer), at, art).unwrap();
+            }
+        }
+        let o = FlattenOptions { in_layers: true, preserve_alpha: false, ..FlattenOptions::default() };
+        COMPOSITED_UNDER.with(|c| c.set(0));
+        let planned = plan(&doc, &roots, &o, false, None).unwrap();
+        assert_eq!(COMPOSITED_UNDER.with(std::cell::Cell::take), OBJECTS - 1);
+        let mut flat: Vec<Vec<NodeId>> = planned.flat.iter().map(|f| f.roots.clone()).collect();
+        flat.sort_by_key(|ids| roots.iter().position(|id| ids.contains(id)));
+        assert_eq!(flat, roots.iter().map(|id| vec![*id]).collect::<Vec<_>>());
+    }
+
+    /// Whether another group's topmost object lies between two objects of a group, and touches the group,
+    /// is found with a few looks at bounds for each group of many.
+    #[test]
+    fn groups_that_cross_are_found_in_few_looks_at_bounds() {
+        const PAIRS: usize = 256;
+        // Objects i and PAIRS + i flatten together, below each other and apart from the other pairs. The
+        // last pair reaches over the one before it.
+        let reach = |i: usize| {
+            let x = 40.0 * (i % PAIRS) as f64;
+            Rect::new(if i == 2 * PAIRS - 1 { x - 40.0 } else { x }, 0.0, x + 30.0, 30.0)
+        };
+        let reaches: Vec<Option<Rect>> = (0..2 * PAIRS).map(|i| Some(reach(i))).collect();
+        let groups: Vec<Vec<usize>> = (0..PAIRS).map(|i| vec![i, PAIRS + i]).collect();
+        let tops = GroupTops::new(&groups, &reaches, &FlattenOptions { in_layers: true, ..FlattenOptions::default() }).unwrap();
+        RUN_BOUNDS_SEEN.with(|s| s.set(0));
+        let crossed: Vec<usize> = (0..PAIRS).filter(|&i| tops.crossed(&groups[i], &reaches).unwrap()).collect();
+        assert_eq!(crossed, vec![PAIRS - 1]);
+        let seen = RUN_BOUNDS_SEEN.with(std::cell::Cell::take);
+        assert!((1..=PAIRS * 64).contains(&seen), "looked at bounds {seen} times");
     }
 
     #[test]
@@ -10256,6 +10594,34 @@ mod tests {
         let planned = plan_placed_sources(&doc, &[bottom, top], &FlattenOptions::default(), false).unwrap();
         let roots: Vec<_> = planned.flat.iter().map(|f| f.roots.clone()).collect();
         assert_eq!(roots, [vec![bottom], vec![top]], "each layer keeps its own flat art");
+    }
+
+    /// Placed art at 0% opacity in a knockout group flattens with the placed art that it removes. It stays
+    /// when art that is not flattened comes between the two, also where that art is beside them.
+    #[test]
+    fn placed_clear_art_stays_over_art_of_another_run() {
+        for between in [false, true] {
+            let mut doc = Document::new(100.0, 100.0);
+            let layer = doc.default_layer().unwrap();
+            let mut art = |rect: Rect, opacity: f32| {
+                let look = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0);
+                let mut art = Node::path(doc.alloc_id(), shapes::rectangle(rect), look);
+                art.opacity = opacity;
+                art
+            };
+            let below = art(Rect::new(0.0, 0.0, 40.0, 40.0), 1.0);
+            let beside = art(Rect::new(70.0, 70.0, 90.0, 90.0), 1.0);
+            let clear = art(Rect::new(20.0, 0.0, 60.0, 40.0), 0.0);
+            let (ids, clear_id) = ([below.id, clear.id], clear.id);
+            let children = [Some(below), between.then_some(beside), Some(clear)].into_iter().flatten().map(Arc::new).collect();
+            let mut group = Node::group(doc.alloc_id(), children);
+            group.knockout = Knockout::On;
+            doc.insert(Some(layer), 0, group).unwrap();
+            let o = FlattenOptions { in_layers: true, ..FlattenOptions::default() };
+            let planned = plan_placed_sources(&doc, &ids, &o, false).unwrap();
+            let flattens = planned.flat.iter().any(|f| f.roots.contains(&clear_id));
+            assert_eq!((flattens, planned.kept.contains(&clear_id)), (!between, between), "art between: {between}");
+        }
     }
 
     /// Art that blends with art of a lower layer, through its own or its layer's blend mode or its

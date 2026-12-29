@@ -14286,6 +14286,10 @@ There is one more exception: when the topmost object of another group of objects
 objects of this group in paint order and the two groups touch, this group stays whole in the place of its topmost object.
 The same goes for a knockout layer or group, and for one with Knockout Group off in a knockout group or page.
 Objects of a knockout page or group that flatten together knock each other out in the flat art as they do on the page.
+An object there that is at 0% opacity, or a group that holds one, stays as it is when its bounds overlap those of art
+that it knocks out and that is not a target, of a clipping path's paint there, or of a target there that is flattened
+apart from it. An object with `knockoutShape: true` does not count. In the flat art too, art that blends in an isolated
+layer or group blends only with the art in that layer or group.
 The place is also in a layer that prints, shows and is a template as that of the topmost object does. An object that
 blends with the art below it stays with that art in an isolated layer or group, and so does an object under art there that
 is not a target and blends with it. With `preserveAlpha`, an object that blends does not blend with targets that it is

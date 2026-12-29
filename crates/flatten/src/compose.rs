@@ -505,6 +505,10 @@ pub(super) struct Builder<'a> {
     pub(super) in_clip_fill: bool,
     /// Per shape, whether it is part of one of [`Self::clip_fills`].
     pub(super) clip_fill: Vec<bool>,
+    /// The objects in the art that stay in the document under those that flatten.
+    pub(super) staying: Option<&'a HashSet<*const Node>>,
+    /// How many shapes there are up to the last one of [`Self::staying`].
+    pub(super) staying_shapes: usize,
     /// Building a CMYK document's art.
     pub(super) cmyk: bool,
     /// The pixels the art's effects run on.
@@ -931,6 +935,9 @@ impl Builder<'_> {
         self.in_wrap = outer.or((self.counts_wraps && is_wrap_object(n)).then_some(self.shapes.len()));
         self.in_clip_fill |= self.clip_fills.is_some_and(|fills| fills.contains(&std::ptr::from_ref(n)));
         let elem = self.elem_of(n);
+        if self.staying.is_some_and(|staying| staying.contains(&std::ptr::from_ref(n))) {
+            self.staying_shapes = self.shapes.len();
+        }
         (self.in_wrap, self.in_clip_fill) = (outer, in_clip_fill);
         elem
     }
