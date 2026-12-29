@@ -6,8 +6,8 @@ use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint,
 use vectorcraft_doc::repeater::{BackdropMode, BackdropSample};
 use vectorcraft_doc::text::{CharStyle, TextKind, TextObject};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, BlendSpacing, BlendSpec, ColorMode, Document, Effect, FillLayer, Node, NodeId, NodeKind, RepeatKind, RepeatSpec,
-    Symbol,
+    Appearance, AppearanceItem, BlendSpacing, BlendSpec, ColorMode, Document, Effect, FillLayer, Knockout, Node, NodeId, NodeKind, RepeatKind,
+    RepeatSpec, Symbol,
 };
 
 use crate::{Arc, RenderOptions, Renderer, proof};
@@ -179,6 +179,30 @@ fn an_isolated_group_still_blends_as_one_picture() {
     let mut d = over_inks(alone);
     d.symbols.push(Symbol { dynamic: false, name: "Art".into(), art: Arc::new(blended(square(yellow(), true), BlendMode::Screen)) });
     assert_eq!(inks(&d)[1..], [0.0, 0.0]);
+}
+
+/// An overprinting yellow has no shape on the black plate, so in a knockout group it leaves the black of the member below
+/// it too, as on the printed PDF plates.
+#[test]
+fn an_overprinting_object_without_ink_knocks_nothing_out_in_a_knockout_group() {
+    for (what, group_blends, over_member) in [("the group in Multiply", true, 90.0), ("the yellow in Multiply", false, 80.0)] {
+        let left = shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 100.0));
+        let member = Node::path(NodeId(900), left, Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.8)), Paint::None, 0.0));
+        let mut above = square(yellow(), true);
+        above.id = NodeId(901);
+        let mut group = Node::group(NodeId(902), vec![Arc::new(member), Arc::new(above)]);
+        group.knockout = Knockout::On;
+        if group_blends {
+            group.blend = BlendMode::Multiply;
+        } else {
+            Arc::make_mut(&mut group.children_mut().unwrap()[1]).blend = BlendMode::Multiply;
+        }
+        let d = over_inks(group);
+        let mut r = Renderer::new();
+        let black =
+            [25.0, 75.0].map(|x| proof::sample_plate(&mut r, &d, &proof::ProofSetup::default(), "Black", Point::new(x, 50.0)).unwrap().round());
+        assert_eq!(black, [over_member, 50.0], "{what}: over the member and over the page");
+    }
 }
 
 /// A symbol instance in Multiply that stains its art black prints on the black plate, though the symbol's own yellow
