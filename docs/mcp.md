@@ -3162,6 +3162,9 @@ tone of the art, so black art shows none, and Patchwork's squares at the outline
 `crackBrightness` and `lightenGrout` set how light the cracks and the grout are, and `crackDepth` 0 leaves the object as
 it is.
 
+In CMYK documents, `sketch.plaster` reads the art's combined inks before drawing its gray relief. The finished relief
+is separated into inks once, including when using Separations Preview.
+
 Errors (unknown tool, bad arguments, a disabled or failing command) come back as a normal result with
 `isError: true` and a message. The model can read the message and retry.
 
