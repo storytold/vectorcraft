@@ -1024,6 +1024,43 @@ fn rotate(s: &mut Session, id: NodeId, deg: f64) -> Affine {
     Affine::rotate_about(-deg.to_radians(), c)
 }
 
+/// Turning the source in Global Edit turns a live mesh peer's local linked envelope mask together with its contents.
+#[test]
+fn turning_a_global_edit_source_turns_the_mesh_peers_envelope_mask_contents() {
+    use std::sync::Arc;
+    use vectorcraft_doc::live::EnvelopeMap;
+    use vectorcraft_doc::{EnvelopeKind, OpacityMask};
+
+    let mut s = session();
+    let content = rect(&mut s, 310.0, 110.0, 80.0, 40.0);
+    let top = NodeId(s.execute("path.create", &json!({"d": "M300 100 L400 110 L390 160 L310 150 Z"})).unwrap()["id"].as_u64().unwrap());
+    sel(&mut s, &[content, top]);
+    let envelope = NodeId(s.execute("object.envelope.makeWithTopObject", &json!({})).unwrap()["id"].as_u64().unwrap());
+    let mut before = Arc::unwrap_or_clone(Arc::make_mut(&mut s.doc_mut().unwrap().doc).remove(envelope).unwrap());
+    let NodeKind::Envelope { kind, .. } = &mut before.kind else { panic!("expected an envelope") };
+    let EnvelopeKind::TopObject { corners, axes, .. } = &mut **kind else { panic!("expected a top object envelope") };
+    (*corners, *axes) = (None, None);
+
+    let (source, peer) = (rect(&mut s, 100.0, 100.0, 100.0, 60.0), rect(&mut s, 300.0, 100.0, 100.0, 60.0));
+    assert_eq!(start(&mut s, source, json!({})), [source, peer]);
+    s.execute("object.mesh.create", &json!({"rows": 1, "cols": 1})).unwrap();
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let n = d.node_mut(peer).unwrap();
+    assert!(matches!(n.kind, NodeKind::Mesh(_)));
+    n.extras_mut().mask = Some(Box::new(OpacityMask::new(before.clone(), true)));
+
+    sel(&mut s, &[source]);
+    s.execute("object.rotate", &json!({"angle": 180, "origin": [150, 130]})).unwrap();
+    let turned = node(&s, peer);
+    let after = turned.extras().mask.as_ref().unwrap().art.as_ref();
+    let turn = Affine::rotate_about(-std::f64::consts::PI, Point::new(350.0, 130.0));
+    let (before, after) = (EnvelopeMap::of(&before).unwrap(), EnvelopeMap::of(after).unwrap());
+    for (u, v) in [(0.0, 0.0), (1.0, 0.0), (0.3, 0.6), (1.0, 1.0)] {
+        let want = turn * before.at(u, v);
+        assert!(after.at(u, v).distance(want) < 0.01, "({u}, {v}): {:?}, expected {want:?}", after.at(u, v));
+    }
+}
+
 /// A kite at the origin side of the page, a copy of it turned a quarter turn, and a copy at half
 /// the size turned by 30° → the three and the transforms that lay the first on the other two.
 fn turned_kites(s: &mut Session) -> ([NodeId; 3], [Affine; 2]) {

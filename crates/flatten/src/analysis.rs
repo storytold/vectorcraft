@@ -1358,8 +1358,8 @@ impl Scratch {
         if decorated && !self.preparing {
             return None;
         }
-        // Resource preparation supplies the cached read.
-        let read = vectorcraft_doc::placed_document::read_cached(p)?;
+        // Resource preparation supplies the read.
+        let read = p.art_read(Some(&self.doc)).0?;
         let placed_xf = p.art_xf(read.frame)?;
         // Expand at the file's size and origin so the art stays in file coordinates.
         let copy = Node {
@@ -1371,7 +1371,8 @@ impl Scratch {
             })),
             ..n.clone()
         };
-        let mut g = carry(&self.doc, n, vectorcraft_doc::live::expanded_group(&copy, None), false);
+        let hooks = vectorcraft_doc::live::Hooks { symbols: Some(&self.doc), ..Default::default() };
+        let mut g = carry(&self.doc, n, vectorcraft_doc::live::expanded_group_hooks(&copy, hooks), false);
         g.children().filter(|c| !c.is_empty())?;
         // Own paint follows the placement's frame, not the bounds of its source artwork.
         // Prepare it in the parent's resources before borrowing the placed file's brushes.
@@ -1385,7 +1386,7 @@ impl Scratch {
         // brushes.
         let _lent = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&read.doc.composite_fonts);
         let brushes = std::mem::replace(&mut self.brushes, vectorcraft_brush::library(&read.doc));
-        let prefix = format!("{}{}/", vectorcraft_doc::placed_document::RESOURCE_PREFIX, p.key);
+        let prefix = self.doc.placed_prefix_of(&p.key, &read);
         for b in &mut self.brushes {
             for a in b.art_mut() {
                 vectorcraft_doc::placed_document::rename(a, &prefix);
@@ -3797,7 +3798,7 @@ impl Blocks {
 }
 
 /// Objects (in paint order) grouped for flattening, each group in paint order and the groups by
-/// their first object; a group takes the place of its topmost object. `reach` is where each
+/// their first object, as if a group took the place of its topmost object. `reach` is where each
 /// object can paint ([`reach`]), `painted` where it paints ([`painted`]), and `see_through` whether
 /// it has transparency. An object whose box is missing or not finite is a group of its own.
 ///

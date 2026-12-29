@@ -368,6 +368,8 @@ pub(crate) fn apply_preset(fields: &mut Map<String, Value>, preset: &Value) -> R
         for (id, o) in given {
             match (all.get_mut(id).and_then(Value::as_object_mut), o.as_object()) {
                 (Some(mine), Some(o)) => fileio::dxf::merge_format_settings(id, mine, o),
+                // Null leaves the format's settings as they are.
+                _ if o.is_null() => {}
                 _ => _ = all.insert(id.clone(), o.clone()),
             }
         }

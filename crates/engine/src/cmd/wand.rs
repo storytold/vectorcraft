@@ -10,7 +10,7 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::{ColorMode, Document, Node, NodeId, NodeKind};
 
 use super::select::{locked_guide_path, open_groups, selectable_ids};
-use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, has_doc, object_param, str_param, switch_or};
+use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, has_doc, object_param, switch_or};
 
 /// Magic Wand panel settings. Tolerances: colors as a Euclidean distance, 0–255 between RGB
 /// values in an RGB document and 0–100 between CMYK percentages in a CMYK document; stroke
@@ -238,7 +238,7 @@ fn magic_wand(s: &mut Session, p: &Value) -> Result<Value> {
         .filter(|i| inside.as_ref().is_none_or(|set| set.contains(i)))
         .filter(|i| st.doc.node(*i).is_some_and(|n| w.matches(&reference, n, mode)))
         .collect();
-    let change = str_param(p, "mode").unwrap_or("set");
+    let change = super::text_param(p, "mode", "select.magicWand")?.unwrap_or("set");
     if change == "subtract" {
         hits.retain(|id| !locked_guide_path(&st.doc, *id, s.menu.guides_locked));
     }
