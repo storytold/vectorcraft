@@ -26460,8 +26460,8 @@ compound path or a Shaper Group in the Layers panel (moved, copied, merged, coll
 Mockups, compound paths and Live Paint groups, to `addon.cleanup.releaseAll`, to the Expand commands of envelopes, blends and Repeats,
 to `object.expand`, to `effect.expandAppearance`, to `object.expandBrush`, to `brush.delete` with `expandStrokes`, to
 `object.path.outlineStroke`, to `type.createOutlines`, to `symbol.breakLink`, to `symbol.delete` when it expands the instances,
-and to `object.flattenTransparency` when it replaces a Repeat with its copies. These commands other than Release also take a
-negative offset or an inverted wrap off the art they make, and off a group around it, when the pieces of that art or group have
+and to `object.flattenTransparency` when it replaces a Repeat with its copies. The Expand commands and
+those named after them here also take a negative offset or an inverted wrap off the art they make, and off a group around it, when the pieces of that art or group have
 more than 800 anchors and subpaths together, too many to join. This does not apply to the pieces of a gradient mesh. A gradient mesh counts as its
 bounds, and the group that `object.mesh.expand` or `object.expand` makes of it by the outlines of its pieces, so the same applies
 there. While its pieces wrap type they meet, and without the options they overlap, as those of a mesh without a text wrap do.
