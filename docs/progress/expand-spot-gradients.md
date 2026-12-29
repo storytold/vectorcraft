@@ -3,9 +3,9 @@
 Object › Expand of a gradient, and Outline Stroke of one along or across a stroke, leave its spot inks on their plates. The shapes and mesh points used to be plain colors without a link to a swatch, so they printed in cyan, magenta, yellow and black, and between two inks they showed other colors than the gradient.
 
 - Between tints of one swatch, and between a tint and paper white, each shape or mesh point is a tint of that swatch. This holds for global process swatches too.
-- Between two spot inks, each ink has its own part (steps or a mesh) in the clip group, and the upper part multiplies over the lower one. This shows the inks printed over each other, as the canvas shows the gradient, and each ink prints on its own plate. Translucent stops become an opacity mask over the parts.
+- Between two spot inks, each ink has its own part (steps or a mesh) in the clip group, and the upper part multiplies over the lower one. This shows the inks printed over each other, as the canvas shows the gradient, and each ink prints on its own plate. Translucent stops become an opacity mask over the parts, and over a mesh of a spot ink.
 - Between a spot ink and process colors, a step is filled with a gradient that has the same stop at both ends, as Flatten Transparency does, since only a gradient's stop holds a spot ink with process inks. Expand counts such a fill as a flat color.
-- A mesh point holds one ink or process colors. A mesh that needs a point with both, as with a moved midpoint or in a radial gradient, gets two parts. The colors in between then look a little different, and Expand warns. It warns the same way for the spot inks of a Perceptual gradient, whose steps are tints.
+- A mesh point holds one ink or process colors. A mesh that needs a point with both, as with a moved midpoint, translucent stops or in a radial gradient, gets two parts. The colors in between then look a little different, and Expand warns. It warns the same way for the spot inks of a Perceptual gradient, whose steps are tints.
 - The steps of a gradient that overprints lie under steps of the same ink only, so no other ink shows through them.
 - Freeform gradients, gradients mixed around the hue wheel and those that mix Registration with other colors become process colors as before, now with a warning.
 

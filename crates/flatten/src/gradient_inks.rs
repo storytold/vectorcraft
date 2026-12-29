@@ -23,13 +23,24 @@ pub const MIXES_SHIFTED: &str = "Some gradients became art with each spot color 
 /// An amount of ink that prints nothing.
 const NO_INK: f32 = 1e-4;
 
+/// What the layers of a gradient ([`ink_layers`]) become.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum InkParts {
+    /// Fills, which can hold a spot ink with process inks ([`flat_paint`]).
+    Steps,
+    /// Meshes without a point that prints a spot ink with process inks.
+    Mesh,
+    /// Meshes, with the process colors in a layer without spot inks.
+    Apart,
+}
+
 /// A gradient in layers from the bottom up, each printing one spot ink at most at any place.
 /// Their midpoints are all centered, and [`Gradient::stop_at`] gives the links of the colors between
 /// their stops.
 pub struct InkLayers {
     pub layers: Vec<Gradient>,
-    /// With several layers, which are opaque: the gradient's opacity as the grays of an opacity mask,
-    /// unless it is opaque.
+    /// With several layers, or a mesh, which are opaque then: the gradient's opacity as the grays of an
+    /// opacity mask, unless it is opaque.
     pub opacity: Option<Gradient>,
     /// Whether some colors look different than in the gradient: process colors with a spot ink in the
     /// layer above, and the inks of a Perceptual gradient, which become tints.
@@ -190,18 +201,22 @@ fn layers_of(stops: &[Mix], inks: usize, first: usize, with_process: bool) -> Ve
 
 /// Gradient `g` of document `d` in layers that keep its spot inks and the links of its other global
 /// swatches. A stop of the lowest layer can print process inks with its spot ink
-/// ([`GradientStop::plates`]); with `apart`, as for a mesh, whose points can't, the process colors have
-/// that layer to themselves. `None` when `g` links to no swatch or its colors aren't mixes of inks.
-pub fn ink_layers(d: &Document, g: &Gradient, apart: bool) -> Option<InkLayers> {
+/// ([`GradientStop::plates`]); with [`InkParts::Apart`], as for a mesh, whose points can't, the process
+/// colors have that layer to themselves. `None` when `g` links to no swatch or its colors aren't mixes of inks.
+pub fn ink_layers(d: &Document, g: &Gradient, parts: InkParts) -> Option<InkLayers> {
     let in_order = g.stops.windows(2).all(|w| w[0].offset <= w[1].offset);
     if !in_order || g.stops.iter().all(|s| s.swatch.is_none()) || !mixes_inks(g) {
         return None;
     }
     let (cms, names) = (doc_cms(d), spot_names(d, g));
     let stops = mixes(d, g, &names, &cms, cms.settings().intent)?;
+    // PDF export writes a translucent mesh of a spot ink and process colors without the ink.
+    let translucent = stops.iter().any(|m| m.opacity < 1.0);
+    let apart = parts == InkParts::Apart || (parts == InkParts::Mesh && translucent && !names.is_empty());
     let bottom = usize::from(apart && stops.iter().any(Mix::prints_process));
     let layer_of = layers_of(&stops, names.len(), bottom, bottom == 0);
     let count = layer_of.iter().map(|l| l + 1).max().unwrap_or(1).max(1);
+    let see_through = translucent && !names.is_empty() && (count > 1 || parts != InkParts::Steps);
     let layer = |l: usize| {
         let on = |m: &Mix, i: usize| layer_of[i] == l && m.spots[i] > NO_INK;
         // Stop `m` of a stretch where the layer prints ink `ink`, beside process colors or not.
@@ -223,7 +238,7 @@ pub fn ink_layers(d: &Document, g: &Gradient, apart: bool) -> Option<InkLayers> 
             };
             let (swatch, tint) = link.map_or((None, 1.0), |(name, tint)| (Some(name), tint));
             let plates = ink.filter(|_| beside).map(|_| m.process);
-            let opacity = if count == 1 { m.opacity } else { 1.0 };
+            let opacity = if see_through { 1.0 } else { m.opacity };
             GradientStop { opacity, swatch, tint, plates, ..GradientStop::new(m.offset, color) }
         };
         let mut out: Vec<GradientStop> = vec![];
@@ -256,7 +271,6 @@ pub fn ink_layers(d: &Document, g: &Gradient, apart: bool) -> Option<InkLayers> 
         }
         with_stops(g, out)
     };
-    let see_through = count > 1 && stops.iter().any(|m| m.opacity < 1.0);
     let opacity = see_through.then(|| with_stops(g, stops.iter().map(|m| GradientStop::new(m.offset, Color::gray(1.0 - m.opacity))).collect()));
     let above = |w: &[Mix]| (0..names.len()).any(|i| layer_of[i] > 0 && w.iter().any(|m| m.spots[i] > NO_INK));
     let shifted = (!names.is_empty() && !g.method.is_classic())
@@ -313,9 +327,8 @@ pub fn settle_links(d: &Document, m: &mut GradientMesh) {
 }
 
 /// The art of each of `layers`, from the bottom up, in one place: the upper parts multiply over the
-/// lowest one, with `opacity` as an opacity mask. A single part is itself. Parts that `overprint` reach
-/// the art under them.
-pub fn stacked(d: &mut Document, layers: &[Gradient], mut parts: Vec<Node>, opacity: Option<Node>, overprint: bool) -> Option<Node> {
+/// lowest one, which covers what is below, with `opacity` as an opacity mask. A single part is itself.
+pub fn stacked(d: &mut Document, layers: &[Gradient], mut parts: Vec<Node>, opacity: Option<Node>) -> Option<Node> {
     if parts.len() == 1 && opacity.is_none() {
         return parts.pop();
     }
@@ -330,8 +343,9 @@ pub fn stacked(d: &mut Document, layers: &[Gradient], mut parts: Vec<Node>, opac
         }
     }
     let mut group = Node::group(d.alloc_id(), parts.into_iter().map(Arc::new).collect());
-    // The parts mix with each other, also in a knockout group, and not with what is below them.
-    (group.isolate, group.knockout) = (!overprint, Knockout::Off);
+    // The parts mix with each other in a knockout group too. The group isn't isolated: it would be a
+    // transparency group in a PDF file, and one in RGB holds no spot ink that prints with process inks.
+    group.knockout = Knockout::Off;
     group.extras_mut().mask = opacity.map(|art| Box::new(OpacityMask::new(art, true)));
     Some(group)
 }
@@ -343,7 +357,7 @@ pub enum Expanded {
     Steps,
     /// A mesh over a fill.
     Mesh,
-    /// The meshes of a gradient along or across a stroke ([`ink_layers`] with `apart`).
+    /// The meshes of a gradient along or across a stroke ([`InkParts::Apart`]).
     StrokeMeshes,
 }
 
@@ -365,12 +379,12 @@ impl InkNotes {
         // The points of a mesh along a line are at the stops, so between two stops with one kind of
         // ink each, it holds both without a point that prints them together.
         let at_stops = g.kind == GradientKind::Linear && g.method.is_classic() && !g.moves_midpoints() && !g.stops.iter().any(prints_both);
-        let apart = match art {
-            Expanded::Steps => false,
-            Expanded::Mesh => !at_stops,
-            Expanded::StrokeMeshes => true,
+        let parts = match art {
+            Expanded::Steps => InkParts::Steps,
+            Expanded::Mesh if at_stops => InkParts::Mesh,
+            Expanded::Mesh | Expanded::StrokeMeshes => InkParts::Apart,
         };
-        match ink_layers(d, g, apart) {
+        match ink_layers(d, g, parts) {
             Some(kept) => self.shifted |= kept.shifted,
             None => self.lost = true,
         }

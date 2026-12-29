@@ -33,7 +33,9 @@ use vectorcraft_flatten::expand::{
 pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns, fill_shape, has_seeded, reshaped};
 #[cfg(test)]
 pub(crate) use vectorcraft_flatten::expand::{expand_transparent_image_patterns_within, fresh_ids, has_transparent_image_patterns};
-use vectorcraft_flatten::gradient_inks::{Expanded, InkLayers, InkNotes, flat_paint, ink_layers, is_flat_mix, prints_both, settle_links, stacked};
+use vectorcraft_flatten::gradient_inks::{
+    Expanded, InkLayers, InkNotes, InkParts, flat_paint, ink_layers, is_flat_mix, prints_both, settle_links, stacked,
+};
 use vectorcraft_flatten::outline::stand_in;
 use vectorcraft_flatten::symbols::MAX_EXPAND_NODES;
 
@@ -1644,10 +1646,11 @@ fn gradient_content(d: &mut Document, g: &GradientPaint, bounds: Rect, overprint
     let one_part = |d: &mut Document, mut art: Vec<Node>| -> Option<Node> {
         if art.len() == 1 { art.pop() } else { Some(Node::group(d.alloc_id(), art.into_iter().map(Arc::new).collect())) }
     };
-    for apart in [false, true] {
-        let Some(InkLayers { layers, opacity, .. }) = ink_layers(d, &g.gradient, apart) else { break };
+    let kinds = if to == GradientTo::Mesh { [InkParts::Mesh, InkParts::Apart].as_slice() } else { &[InkParts::Steps] };
+    for parts in kinds {
+        let Some(InkLayers { layers, opacity, .. }) = ink_layers(d, &g.gradient, *parts) else { break };
         let Some(mut arts) = layers.iter().map(|layer| art_of(d, layer, true)).collect::<Option<Vec<_>>>() else { continue };
-        if arts.len() == 1 {
+        if arts.len() == 1 && opacity.is_none() {
             return arts.pop();
         }
         let parts = arts.into_iter().map(|art| one_part(d, art)).collect::<Option<Vec<_>>>()?;
@@ -1658,7 +1661,7 @@ fn gradient_content(d: &mut Document, g: &GradientPaint, bounds: Rect, overprint
             }
             None => None,
         };
-        return stacked(d, &layers, parts, opacity, overprint).map(|art| vec![art]);
+        return stacked(d, &layers, parts, opacity).map(|art| vec![art]);
     }
     // Without links to swatches, any two stops mix as one stop, so the runs of a gradient that
     // repeats keep the curve of Smooth midpoints between two swatches.

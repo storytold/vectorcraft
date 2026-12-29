@@ -15983,7 +15983,7 @@ C, M, Y and K through its own profiles and mixes the inks.
 Colors between two tints of one global or spot swatch, or between a tint and paper white, stay linked to it at their
 tint. Where two spot inks mix, each ink has a part of its own in the clip group, named after the ink, and the upper part
 multiplies over the lower one: the inks stay on their plates and show printed over each other, as the gradient does. With
-translucent stops these parts share an opacity mask. A solid shape between a spot ink and process colors is filled with a
+translucent stops these parts share an opacity mask, and so does a mesh of a spot ink. A solid shape between a spot ink and process colors is filled with a
 gradient of that one color, since only a gradient's stop holds both; Expand leaves such a fill alone. A mesh point can't
 hold both either, so a mesh that needs one gets the process colors and the ink in two parts, and the colors in between
 look a little different, with a warning. So do the tints of a spot ink in a Perceptual gradient. Spot colors in a freeform gradient, in a gradient mixed around the hue

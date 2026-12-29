@@ -15,7 +15,7 @@ use vectorcraft_engine_base::{EngineError, Result};
 use vectorcraft_render::effects::is_id_seeded as seeded;
 
 use crate::expand::{ItemImage, fill_shape, image_at, item_images, placed_image_items, placing_images, reshaped, unexpanded_copy};
-use crate::gradient_inks::{InkLayers, ink_layers, settle_links, stacked};
+use crate::gradient_inks::{InkLayers, InkParts, ink_layers, settle_links, stacked};
 use crate::wraps::note_dropped;
 
 /// Paint identity carried through a Pathfinder operation.
@@ -260,7 +260,7 @@ pub fn outlined_stroke(
             }
             made
         };
-        let art = match ink_layers(d, &g.gradient, true) {
+        let art = match ink_layers(d, &g.gradient, InkParts::Apart) {
             Some(InkLayers { layers, opacity: None, .. }) if layers.len() == 1 => meshes(d, &layers[0]),
             Some(InkLayers { layers, opacity, .. }) => {
                 let part = |d: &mut Document, g: &Gradient| {
@@ -269,7 +269,7 @@ pub fn outlined_stroke(
                 };
                 let parts = layers.iter().map(|layer| part(d, layer)).collect();
                 let opacity = opacity.map(|grays| part(d, &grays));
-                stacked(d, &layers, parts, opacity, false).into_iter().collect()
+                stacked(d, &layers, parts, opacity).into_iter().collect()
             }
             None => meshes(d, &g.gradient.without_links()),
         };
