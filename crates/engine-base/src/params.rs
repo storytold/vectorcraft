@@ -149,7 +149,9 @@ mod tests {
                 assert!(message(recorded_switch_or(&p, key, default, C)).contains(&format!("`{key}`")), "{key}");
                 assert_eq!(reading_saved_step(true, || recorded_switch_or(&p, key, default, C)).unwrap(), default, "{key}");
             }
-            assert!(reading_saved_step(true, || recorded_switch_or(&p, "on", default, C)).unwrap());
+            for (key, value) in [("on", true), ("off", false)] {
+                assert_eq!(reading_saved_step(true, || recorded_switch_or(&p, key, default, C)).unwrap(), value, "{key}");
+            }
         }
     }
 

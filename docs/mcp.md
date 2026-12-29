@@ -5803,7 +5803,7 @@ These commands refuse a string, a number, an explicit null or another value that
 `overrideCharColor` in `graphicStyle.setOptions`, `stop` in `links.findFiles` and `text.findFontFiles`, `copy` in
 `links.relink`, `add` in `select.anchorsMany`, `appearance`, `size` and `includeCanvas` in `select.globalEditOptions` and
 when `select.globalEdit` starts, `source` in `shaper.select`, and `selectionOnly` in `text.fonts` and `text.replaceFont`.
-The `separateArtboards` option of a save in a VectorCraft format or as `.ai` and the `selectedOnly` option of an EPS save
+The `separateArtboards` option of a save in a VectorCraft format, `.ai` or `.ait` and the `selectedOnly` option of an EPS save
 are checked in the same way, but there a null counts as left out. A save with `aiVersion` `"7"` does not read
 `separateArtboards`. A saved step with such a value plays with the default.
 

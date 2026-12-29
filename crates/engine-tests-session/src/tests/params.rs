@@ -1963,6 +1963,7 @@ fn a_switch_that_is_not_true_or_false_is_refused_not_read_as_its_default() {
         ("links.relink", json!({"path": "missing.png"}), "copy"),
         ("print.tiling.set", json!({}), "reset"),
         ("select.anchorsMany", json!({"items": []}), "add"),
+        ("select.anchorsMany", json!({"items": [], "mode": "set"}), "add"),
         ("select.globalEdit", json!({}), "size"),
         ("select.globalEditOptions", json!({}), "appearance"),
         ("select.globalEditOptions", json!({}), "includeCanvas"),
@@ -2042,6 +2043,16 @@ fn a_save_after_a_saved_step_with_a_wrong_switch_works() {
         s.execute("document.save", &json!({})).unwrap_or_else(|e| panic!("{file}: {e}"));
     }
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// An EPS save of the selected objects only is refused, with the editable file's own reason when it is asked for.
+#[test]
+fn an_eps_save_refuses_selected_only() {
+    let (mut s, _) = square();
+    for (editable, reason) in [(false, "EPS Save writes all artwork"), (true, "Editable EPS requires the whole document")] {
+        let error = s.execute("file.saveCopy", &json!({"format": "eps", "editableEps": editable, "selectedOnly": true})).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error}");
+    }
 }
 
 /// The check for text that Replace Font skips refuses the switch as the command does.

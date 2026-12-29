@@ -2631,7 +2631,9 @@ impl Session {
         font_inventory(self, selected)
     }
 
-    /// List text currently unavailable to a Replace Font request in its original selection.
+    /// List text currently unavailable to a Replace Font request in its original selection, or in the whole
+    /// document when the request leaves `selectionOnly` out. A `selectionOnly` that is not true or false is an
+    /// error, as in `text.replaceFont`.
     pub fn skipped_font_ids(&self, params: &Value, selected: Option<&[NodeId]>) -> Result<Vec<NodeId>> {
         let (family, style) = font_param(params, "from", "text.replaceFont")?;
         let selection_only = switch_or(params, "selectionOnly", false, "text.replaceFont")?;
