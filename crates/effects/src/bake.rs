@@ -4296,7 +4296,7 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
         let before = nested_counts();
         // Live objects and type place no images ([`crate::drawn_container`]).
         let mut painted = Cow::Borrowed(n);
-        if crate::type_paths::members_only_paint(n) {
+        if crate::type_paths::groups_paint_first(n) {
             without_places(|| crate::group::paint_groups_of_type(Some(d), painted.to_mut()));
         }
         let keeps_type = crate::reshape::KeepsType::enter();

@@ -79,7 +79,7 @@ impl Look {
 }
 
 /// The images shared by placed paths and their copies during container evaluation.
-#[derive(Clone, Default)]
+#[derive(Default)]
 struct Placement {
     /// One entry per image made by [`images_of`], with its object's ID and appearance.
     list: Vec<(NodeId, Rc<Look>)>,
@@ -161,10 +161,18 @@ fn place_of(id: NodeId, e: &Effect) -> Option<Place> {
 
 /// The result of `attempt`. When it fails, the places are what they were before it.
 pub(crate) fn undoing_places<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
-    let before = PLACES.with_borrow(Option::clone);
+    let before = PLACES.with_borrow(|places| places.as_ref().map(|p| (p.list.len(), p.counted.len(), p.type_objects, p.refused)));
     let out = attempt();
-    if out.is_err() {
-        PLACES.set(before);
+    if out.is_err()
+        && let Some((entries, counted, type_objects, refused)) = before
+    {
+        uncount_places(counted);
+        PLACES.with_borrow_mut(|places| {
+            if let Some(places) = places {
+                places.list.truncate(entries);
+                (places.type_objects, places.refused) = (type_objects, refused);
+            }
+        });
     }
     out
 }
@@ -847,6 +855,38 @@ mod tests {
             assert_eq!((made, nested_counts()), (result, counts));
         }
         restore_nested((0, 0));
+    }
+
+    /// An attempt that fails leaves the places, their counts and the refusal as they were before it, and one
+    /// that succeeds keeps what it adds. The places before it are not copied for the attempt.
+    #[test]
+    fn a_failed_attempt_takes_back_only_its_own_places() {
+        let look = Rc::new(Look { inner: vec![], effects: vec![], items: vec![] });
+        let _places = Places::enter(Some(Placement::default()));
+        let place = || {
+            assert!(named(NodeId(1), Rc::clone(&look), Affine::IDENTITY).is_some());
+            count_places([(NodeId(1), 2)]);
+            PLACES.with_borrow_mut(|places| places.as_mut().unwrap().type_objects += 5);
+        };
+        let state = || {
+            PLACES.with_borrow(|places| {
+                let places = places.as_ref().unwrap();
+                (places.list.len(), places.counts[&NodeId(1)], places.counted.len(), places.type_objects, places.refused)
+            })
+        };
+        place();
+        let failed = undoing_places(|| {
+            assert_eq!(Rc::strong_count(&look), 2, "one here and one in the list");
+            place();
+            refuse_placement();
+            Err::<(), ()>(())
+        });
+        assert_eq!((failed, state()), (Err(()), (1, 2, 1, 5, false)));
+        let made = undoing_places(|| {
+            place();
+            Ok::<(), ()>(())
+        });
+        assert_eq!((made, state()), (Ok(()), (2, 4, 2, 10, false)));
     }
 
     /// The path or compound path that `art` draws of the member of [`group`] when its image is made of its
