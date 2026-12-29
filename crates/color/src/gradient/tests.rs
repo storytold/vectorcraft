@@ -43,6 +43,24 @@ fn a_shape_gives_a_fitted_gradient_its_aspect_and_focal_point() {
     }
 }
 
+/// A radial or diamond gradient that a file gives a negative aspect ratio is drawn with its size,
+/// and its shape keeps the focal point on the same side of the vector.
+#[test]
+fn a_negative_aspect_from_a_file_draws_as_its_size() {
+    let on = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let geom = GradientGeom { start: on.center(), end: Point::new(100.0, 50.0), aspect: -0.5, focal: Some(Point::new(60.0, 60.0)) };
+    let in_ellipse = |g: &GradientGeom| g.unit_frame().unwrap().inverse() * g.focal.unwrap();
+    for (kind, aspect) in [(GradientKind::Radial, 0.5), (GradientKind::Diamond, 0.5), (GradientKind::Conic, -0.5)] {
+        let placed = GradientPaint { geom: Some(geom), ..GradientPaint::new(Gradient { kind, ..Gradient::default() }) };
+        let own = placed.resolve(on);
+        assert_eq!(own, GradientGeom { aspect, ..geom }, "{kind:?}");
+        let fitted = GradientPaint { geom: None, shape: placed.own_shape(), ..placed };
+        let drawn = fitted.resolve(on);
+        assert_eq!(drawn.aspect, aspect, "{kind:?}");
+        assert!((in_ellipse(&drawn) - in_ellipse(&own)).hypot() < 1e-9, "{kind:?}: {drawn:?}");
+    }
+}
+
 /// A linear gradient from `a` to `b`, linked to the swatches "First" and "Second".
 fn two_swatches(a: Color, b: Color) -> Gradient {
     let stop = |c, name: &str, at| GradientStop { swatch: Some(name.into()), ..GradientStop::new(at, c) };

@@ -129,7 +129,7 @@ impl<'a> CutPaint<'a> {
                     }
                 } else if !exported_stops_paint(&exported, low, high) {
                     Self::Absent
-                } else if g.gradient.kind == GradientKind::Radial && g.geom.is_some_and(|geom| geom.aspect < SVG_MIN_ASPECT) {
+                } else if g.gradient.kind == GradientKind::Radial && g.geom.is_some_and(|geom| geom.aspect.abs() < SVG_MIN_ASPECT) {
                     Self::Unverified
                 } else if gradient_has_transparency(g) || exported.iter().any(|&(_, opacity)| opacity <= 0.0) {
                     Self::Gradient { paint: g, follows_cut }
@@ -934,8 +934,8 @@ struct Band {
 /// SVG rounds can give `point`, with the stop offsets and opacities SVG writes. `None` when the
 /// vector is degenerate, the parameters are not finite, or they can span half a run of a repeat.
 fn gradient_band(g: &GradientPaint, point: Point) -> Option<Band> {
-    let geom = g.geom?;
     let kind = g.gradient.kind;
+    let geom = g.geom?.drawn_as(kind);
     let (spread, runs) = g.gradient.painted_spread();
     let runs = f64::from(runs);
     let length = geom.length();

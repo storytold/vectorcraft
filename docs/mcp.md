@@ -4641,6 +4641,17 @@ radial shadings:
 {"name":"run_command","arguments":{"command":"paint.setGradientGeom","params":{"aspect":60,"focal":[130,140]}}}
 ```
 
+A radial `gradient` given to `paint.setFill`, `paint.setStroke` or another command that takes a paint, without `start` and
+`end`, fits each object. Its `focalOffset`, `[along, across]`, places the focal point there: `along` is a fraction of the
+radius along the vector and `across` a fraction of the radius across it, 90 degrees clockwise from the vector. A point
+outside the ellipse is pulled inside. `focalOffset` is an error with `start` and `end` and for the other kinds. New art
+takes the gradient without the aspect ratio and focal point, unless a swatch gives them. A radial
+gradient dragged from the Gradient panel or a Fill/Stroke proxy onto art keeps its focal point and aspect ratio this way:
+
+```json
+{"name":"run_command","arguments":{"command":"paint.setFill","params":{"gradient":{"kind":"radial","aspect":60,"focalOffset":[0.4,-0.2]}}}}
+```
+
 A conic gradient (`kind: "conic"`, also accepted as `angle` or `conical`) sweeps its stops once around the center
 (the start), clockwise on the page from the vector, with a seam where the last stop meets the first. Its annotator
 draws the extent ellipse, aspect dot and center ring of a radial gradient, without a focal point; a `focal` given
