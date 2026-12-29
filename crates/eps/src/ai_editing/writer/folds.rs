@@ -324,3 +324,20 @@ fn covers(i: &AppearanceItem) -> bool {
         && !i.overprint()
         && i.effects().is_empty()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Affine, NodeExtras, Vec2, same_extras};
+
+    #[test]
+    fn same_extras_ignores_port_axes() {
+        let base = NodeExtras::default();
+        let frame = NodeExtras { port_frame: Some(Affine::IDENTITY), ..NodeExtras::default() };
+        let segment = NodeExtras { port_segment_delta: Some(Vec2::new(2.0, 3.0)), ..NodeExtras::default() };
+        let pixelated = NodeExtras { pixelated: true, ..segment.clone() };
+
+        assert!(same_extras(&base, &frame));
+        assert!(same_extras(&base, &segment));
+        assert!(!same_extras(&base, &pixelated));
+    }
+}
