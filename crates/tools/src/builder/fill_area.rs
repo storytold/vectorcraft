@@ -74,7 +74,7 @@ pub struct AreaFinder {
     full: Option<(BuilderMap, Vec<usize>)>,
     /// The last maps of the paths in a window, each with the index of each of its shapes in
     /// `inputs`: a search near the last one maps the same paths. At most [`WINDOW_MAPS`], or one
-    /// with `one_shot`.
+    /// with `one_shot`. Only the newest of them holds its sweep ([`BuilderMap::filled_sweep`]).
     windows: Vec<(BuilderMap, Vec<usize>)>,
     /// Only one search is made, so a window's map goes before the next map is made.
     one_shot: bool,
@@ -663,6 +663,10 @@ impl AreaFinder {
                 let most = if self.one_shot { 1 } else { WINDOW_MAPS };
                 if self.windows.len() >= most {
                     self.windows.remove(0);
+                }
+                // Sweeps are large, so only the newest map keeps its own.
+                for (older, _) in &mut self.windows {
+                    older.release_sweep();
                 }
                 let map = self.map_of(&picked);
                 self.windows.push((map, picked));
@@ -1405,6 +1409,31 @@ mod mask_boundary_tests {
             }
             assert_eq!((once.windows.len(), once.full.is_some()), if found { (1, false) } else { (0, true) }, "{p:?}");
         }
+    }
+
+    /// Of the window maps a finder keeps, only the one made last holds its sweep. A map that let go
+    /// of its sweep gives the same area as before.
+    #[test]
+    fn fill_area_keeps_the_sweep_of_the_newest_window_only() {
+        let mut d = Document::new(2000.0, 2000.0);
+        let l = d.layers[0].id;
+        // Two pairs of overlapping squares, far apart: each pair is a window of its own.
+        let roots = [0.0, 50.0, 1000.0, 1050.0].map(|x| {
+            let id = d.alloc_id();
+            let square = shapes::rectangle(Rect::new(x, 0.0, x + 100.0, 100.0));
+            d.insert(Some(l), 0, Node::path(id, square, vectorcraft_doc::Appearance::default_art())).unwrap();
+            id
+        });
+        let mut finder = AreaFinder::new(&d, &roots, None, 0.0, false);
+        let [near, far] = [75.0, 1075.0].map(|x| Point::new(x, 50.0));
+        let held = |finder: &AreaFinder| finder.windows.iter().map(|(map, _)| map.holds_sweep()).collect::<Vec<_>>();
+        let area = finder.find(near).expect("the first pair overlaps here");
+        assert_eq!(held(&finder), [true]);
+        assert!(finder.find(far).is_some());
+        assert_eq!(held(&finder), [false, true]);
+        // The first pair's map answers again and goes last.
+        assert_eq!(finder.find(near), Some(area));
+        assert_eq!(held(&finder), [true, false]);
     }
 
     /// A path with too many segments for a window's map, checked against the area of the last
