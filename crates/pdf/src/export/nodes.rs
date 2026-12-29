@@ -1924,17 +1924,17 @@ impl Exporter<'_> {
     /// Draw image `im` of node `n`, which is not distorted, as `masked` has it.
     #[inline(never)]
     fn image_art(&mut self, s: &mut Surface, n: &Node, im: &vectorcraft_doc::ImageObject, masked: Option<Box<MaskedImage>>) {
-        match (n.extras().colorize.as_deref(), self.doc.shown_image(n, im)) {
-            (Some(p @ Paint::Solid { .. }), im) if self.doc.image_blob(&im).is_none_or(vectorcraft_doc::ImageBlob::takes_colorize) => {
-                let im = &*im;
+        let im = self.doc.shown_image(n, im);
+        match super::images::image_colorize(n, self.doc.image_blob(&im)) {
+            Some(p) => {
                 let pixels = Rect::new(0.0, 0.0, im.width.max(1).into(), im.height.max(1).into());
                 if writable(s, im.xf, pixels) {
-                    self.colorized(s, n, im, p);
+                    self.colorized(s, n, &im, p);
                 } else if self.left_out_of_mask(s, im.xf.transform_rect_bbox(pixels)) {
                     self.warn(super::exporter::UNWRITABLE_IMAGE);
                 }
             }
-            (_, im) => {
+            None => {
                 // A piece of a distorted image draws the image its mask was written into.
                 let alpha = masked
                     .and_then(|i| i.image)
@@ -2397,7 +2397,7 @@ impl Exporter<'_> {
         if self.overprint && self.overprints(overprints, paint) {
             self.overprinted = true;
             let outer = std::mem::replace(&mut self.tiles_overprint, true);
-            let outer_cover = std::mem::replace(&mut self.gradients_cover, false);
+            let outer_cover = self.gradients_cover.take();
             // The marked form is not a transparency group: the object's blend mode applies in it.
             crate::forms::form(s, Mark::Overprint, |s| draw(self, s));
             self.tiles_overprint = outer;
@@ -2597,9 +2597,10 @@ impl Exporter<'_> {
         let pushes = self.clip_area(s, clip, (opacity, mode), page) + usize::from(masked);
         self.warn("pattern fills with tiles too large for PDF are written as their tiles");
         let tagging = std::mem::take(&mut self.tagging);
-        let (outer_group, outer_cover) = (self.gradients_in_group, self.gradients_cover);
+        let (outer_group, outer_cover) = (self.gradients_in_group, self.gradients_cover.clone());
         self.gradients_in_group |= translucent;
-        self.gradients_cover |= self.keeps_inks_below() && self.gradient_covers_tiles(def);
+        let covered = if self.keeps_inks_below() { self.gradient_covers_tiles(def) } else { None };
+        self.cover_spots(covered);
         self.inked_instances(s, (def, at), inks, area, shown);
         (self.gradients_in_group, self.gradients_cover) = (outer_group, outer_cover);
         self.tagging = tagging;
@@ -2667,7 +2668,7 @@ impl Exporter<'_> {
             Some(_) => self.tile_instances(s, def, at, area, shown),
             None => {
                 let outer = (std::mem::take(&mut self.tiles_overprint), std::mem::replace(&mut self.tiles_knock_out, true));
-                let outer_cover = std::mem::take(&mut self.gradients_cover);
+                let outer_cover = self.gradients_cover.take();
                 crate::forms::form(s, Mark::KnockOut, |s| self.tile_instances(s, def, at, area, shown));
                 (self.tiles_overprint, self.tiles_knock_out) = outer;
                 self.gradients_cover = outer_cover;
@@ -2855,8 +2856,10 @@ impl Exporter<'_> {
         let outer_overprint = std::mem::replace(&mut self.tiles_overprint, inks.is_some());
         let outer_knock_out = std::mem::replace(&mut self.tiles_knock_out, matches!(overprint, CellOverprint::KnockOut));
         // In a cell that knocks out no gradient has inks of earlier art to cover.
-        let outer_cover = self.gradients_cover;
-        self.gradients_cover &= inks.is_some();
+        let outer_cover = self.gradients_cover.clone();
+        if inks.is_none() {
+            self.gradients_cover = None;
+        }
         let paint = self.tiling(s, name, at, overprint, shown);
         self.gradients_cover = outer_cover;
         self.tiles_overprint = outer_overprint;
@@ -3473,8 +3476,9 @@ impl Exporter<'_> {
                 s.push_blend_mode(blend(blend_mode));
                 pushes += 1;
             }
-            let (outer_group, outer_cover) = (ex.gradients_in_group, ex.gradients_cover);
-            ex.gradients_cover |= ex.keeps_inks_below() && ex.gradient_covers_pieces(&art);
+            let (outer_group, outer_cover) = (ex.gradients_in_group, ex.gradients_cover.clone());
+            let covered = if ex.keeps_inks_below() { ex.gradient_covers_pieces(&art) } else { None };
+            ex.cover_spots(covered);
             ex.gradients_in_group |= masked;
             if st.opacity < 1.0 && !masked {
                 if plate {

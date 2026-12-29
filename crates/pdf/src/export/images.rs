@@ -10,6 +10,11 @@ use vectorcraft_doc::{ImageBlob, ImageObject, NodeExtras, OpacityMask};
 use crate::images::{CMYK_KEPT_NO_MEMORY, CMYK_SHOWN_NO_MEMORY, JPEG_TO_ZIP, SourceProfiles, WrittenAlpha};
 use crate::output::InkReading;
 
+/// The solid paint that colorizes the shown image, when its pixels take colorization.
+pub(super) fn image_colorize<'n>(n: &'n Node, blob: Option<&ImageBlob>) -> Option<&'n Paint> {
+    n.extras().colorize.as_deref().filter(|p| matches!(p, Paint::Solid { .. }) && blob.is_none_or(ImageBlob::takes_colorize))
+}
+
 /// The warning for an image whose spot plates don't decode, are larger than an image is written or
 /// are more than a DeviceN color space has inks for.
 const PLATES_IN_PROCESS: &str =
@@ -376,6 +381,18 @@ impl Exporter<'_> {
         self.has_spot_plates(blob) && blob.separated().is_none_or(|image| image.spots().any(inked))
     }
 
+    /// Whether the image can write its plates together in a DeviceN space, with a warning for
+    /// plates that are written in composite colors. PSD spot channels are written separately.
+    pub(super) fn separated_plate_eligibility(&self, blob: &ImageBlob) -> Result<bool, &'static str> {
+        if blob.is_psd_separated() || !self.has_spot_plates(blob) {
+            return Ok(false);
+        }
+        if self.out.standard == Standard::PdfA2b || crate::images::declares_icc(blob) {
+            return Err(PLATES_LEFT_OUT);
+        }
+        Ok(true)
+    }
+
     /// Image `blob` placed `size` points wide and high in a DeviceN space of its process inks and its
     /// spot inks, when it holds a spot plate ([`vectorcraft_doc::separated`]) that has ink and a
     /// spot swatch of its name; a plate without one prints as its process equivalent. `None` for
@@ -385,15 +402,16 @@ impl Exporter<'_> {
     /// a print job in sRGB ([`Self::plain_rgb`]), where every spot ink is. Also `None` for an image
     /// with the spot channels of a PSD, which [`Self::psd_plates`] writes, with its own warnings.
     fn separated_image(&mut self, blob: &vectorcraft_doc::ImageBlob, size: (f64, f64), interpolate: bool) -> Option<Image> {
-        if blob.is_psd_separated() || !self.has_spot_plates(blob) {
-            return None;
+        match self.separated_plate_eligibility(blob) {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(warning) => {
+                // The plates are not decoded, so ones without ink warn too.
+                self.warn(warning);
+                return None;
+            }
         }
         let out = self.out.clone();
-        if self.out.standard == Standard::PdfA2b || crate::images::declares_icc(blob) {
-            // The plates are not decoded, so ones without ink warn too.
-            self.warn(PLATES_LEFT_OUT);
-            return None;
-        }
         let plates = blob.try_separated();
         self.lacks_inks |= plates.is_err() && self.draws_visibly();
         let Ok(Some(image)) = plates else {

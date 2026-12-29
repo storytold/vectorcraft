@@ -17,7 +17,7 @@ use vectorcraft_doc::{
 };
 
 use super::add;
-use crate::export::{GRADIENTS_KNOCK_OUT, PDFA_KNOCKS_OUT, TILES_KNOCK_OUT};
+use crate::export::{COVERED_SPOTS_SHOW, GRADIENTS_KNOCK_OUT, PDFA_KNOCKS_OUT, TILES_KNOCK_OUT};
 use crate::{ExportReport, Overprint, PdfOptions, Standard, export_with_report, import};
 
 const CYAN: Color = Color::Cmyk { c: 1.0, m: 0.0, y: 0.0, k: 0.0 };
@@ -1197,6 +1197,365 @@ fn spot_gradients_and_meshes_over_other_brush_art_are_in_process_colors_in_pdf_a
         assert_eq!(pdf.contains("/Separation"), !covers, "{case}: {pdf}");
         let warned = r.warnings.iter().any(|w| w.contains("without the spot ink in PDF/A files"));
         assert_eq!(warned, covers, "{case}: {:?}", r.warnings);
+    }
+}
+
+/// The colorants of a space of every process ink.
+const PROCESS: &str = "/Cyan/Magenta/Yellow/Black";
+/// The same with the spot ink `Ink`.
+const PROCESS_AND_INK: &str = "/Cyan/Magenta/Yellow/Black/Ink";
+
+/// A gradient of tints of the spot ink `name`.
+fn spot_ramp(name: &str) -> Gradient {
+    Gradient { stops: vec![spot_stop(name, 0.0, 1.0), spot_stop(name, 1.0, 0.25)], ..ramp(NONE, NONE) }
+}
+
+/// The spot ink `name` at 100%.
+fn full(name: &str) -> Paint {
+    Paint::Solid { color: MAGENTA, swatch: Some(name.into()), tint: 1.0 }
+}
+
+/// Overprinting brush art of `top` over `below`, in a document with the spot inks `names`.
+fn art_over(below: Vec<Node>, top: Node, names: &[&str]) -> Document {
+    let art = below.into_iter().chain([top]).map(Arc::new).collect();
+    let mut d = brushed(Node::group(NodeId(0), art), |st| st.overprint = true);
+    d.swatches.clear();
+    d.swatches.extend(names.iter().map(|name| Swatch { name: (*name).into(), paint: Paint::solid(MAGENTA), global: true, spot: true }));
+    d
+}
+
+/// A square outline in gradient `g`, which runs along or across it.
+fn outlined(g: Gradient, mode: StrokeGradientMode) -> Node {
+    let mut n = square(3.0, 6.0, Paint::None);
+    n.appearance = Appearance::basic(Paint::None, paint(g), 2.0).into();
+    n.appearance.stroke_mut().unwrap().gradient_mode = mode;
+    n
+}
+
+/// A gradient or mesh over art in a spot ink sets the plate of that ink too, at 0%, so the art does not show
+/// through it.
+#[test]
+fn gradients_and_meshes_over_other_brush_art_cover_its_spot_inks() {
+    let cyan = |kind: GradientKind| Gradient { kind, ..ramp(CYAN, TINT) };
+    let mixed = Gradient { stops: vec![spot_stop("Ink", 0.0, 1.0), GradientStop::new(1.0, YELLOW)], ..ramp(NONE, NONE) };
+    let (clear, half) = (Paint::solid(NONE), 0.5);
+    let (process, spot) = ("/Cyan/Magenta/Yellow/Black/Under", "/Cyan/Magenta/Yellow/Black/Ink/Under");
+    for (case, top, inks) in [
+        ("process colors", square(0.0, 10.0, paint(cyan(GradientKind::Linear))), vec![process]),
+        ("a conic gradient", square(0.0, 10.0, paint(cyan(GradientKind::Conic))), vec![process]),
+        ("a freeform gradient", square(0.0, 10.0, paint(cyan(GradientKind::Freeform))), vec![process]),
+        ("a dithered gradient", square(0.0, 10.0, paint(Gradient { dither: true, ..ramp(CYAN, TINT) })), vec![process]),
+        ("no ink", square(0.0, 10.0, paint(ramp(NONE, NONE))), vec![process]),
+        ("another spot ink", square(0.0, 10.0, paint(spot_ramp("Ink"))), vec![spot]),
+        ("another spot ink and yellow", square(0.0, 10.0, paint(mixed)), vec![spot]),
+        ("an image of another spot ink", square(0.0, 10.0, paint(Gradient { dither: true, ..spot_ramp("Ink") })), vec![spot]),
+        ("the same spot ink", square(0.0, 10.0, paint(spot_ramp("Under"))), vec![process]),
+        ("across a stroke", outlined(ramp(CYAN, TINT), StrokeGradientMode::Across), vec![process]),
+        ("along a stroke", outlined(spot_ramp("Ink"), StrokeGradientMode::Along), vec![spot, process]),
+        ("a mesh", two_patches(&clear, &Paint::solid(CYAN), 1.0), vec![process]),
+        ("a see-through mesh", two_patches(&clear, &Paint::solid(CYAN), half), vec![process]),
+        ("a see-through mesh of another spot ink", two_patches(&clear, &full("Ink"), half), vec![spot]),
+    ] {
+        let d = art_over(vec![square(0.0, 10.0, full("Under"))], top, &["Ink", "Under"]);
+        let r = export_with_report(&d, &options()).unwrap();
+        let pdf = text(&r);
+        assert_eq!(device_n_inks(&pdf), BTreeSet::from_iter(inks), "{case}: {pdf}");
+        assert_eq!([GRADIENTS_KNOCK_OUT, COVERED_SPOTS_SHOW].map(|w| count(&r, w)), [1, 0], "{case}: {:?}", r.warnings);
+    }
+}
+
+/// The colors of an RGB document are written in CMYK beside the spot ink that they cover.
+#[test]
+fn rgb_gradients_over_other_brush_art_cover_its_spot_inks() {
+    let (red, white) = (Color::rgb(1.0, 0.0, 0.0), Color::WHITE);
+    for (case, top) in [
+        ("a gradient", square(0.0, 10.0, paint(ramp(red, white)))),
+        ("a see-through mesh", two_patches(&Paint::solid(red), &Paint::solid(white), 0.5)),
+    ] {
+        let mut d = art_over(vec![square(0.0, 10.0, full("Under"))], top, &["Under"]);
+        d.color_mode = ColorMode::Rgb;
+        let r = export_with_report(&d, &options()).unwrap();
+        let pdf = text(&r);
+        assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan/Magenta/Yellow/Black/Under"]), "{case}: {pdf}");
+        assert_eq!(count(&r, COVERED_SPOTS_SHOW), 0, "{case}: {:?}", r.warnings);
+    }
+}
+
+/// The spot inks of the covered art are found in its solid colors, gradients, patterns and effects. Registration
+/// prints every spot ink. Art that the gradient does not reach over adds none.
+#[test]
+fn a_covering_gradient_names_the_spot_inks_of_the_art_it_covers() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, append};
+
+    let mut moved = square(0.0, 10.0, full("Under"));
+    let params = serde_json::json!({"moveH": 1.0, "label": "Other"});
+    moved.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    let mut hidden = square(0.0, 10.0, full("Other"));
+    hidden.visible = false;
+    let mut clear = square(0.0, 10.0, full("Under"));
+    clear.appearance.fill_mut().unwrap().opacity = 0.0;
+    let mut clear_object = square(0.0, 10.0, full("Under"));
+    clear_object.opacity = 0.0;
+    let mut clear_group = Node::group(NodeId(0), vec![Arc::new(square(0.0, 10.0, full("Under")))]);
+    clear_group.opacity = 0.0;
+    let mut clear_clip = Node::new(
+        NodeId(0),
+        NodeKind::Group { children: vec![Arc::new(square(0.0, 10.0, Paint::None)), Arc::new(square(0.0, 10.0, full("Under")))], clip: true },
+    );
+    clear_clip.opacity = 0.0;
+    let mut clear_symbol = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Square".into(), xf: craft_geom::Affine::IDENTITY });
+    clear_symbol.opacity = 0.0;
+    let part_hidden = Node::group(NodeId(0), vec![Arc::new(moved.clone()), Arc::new(hidden)]);
+    let registration = Paint::Solid { color: Color::BLACK, swatch: Some("[Registration]".into()), tint: 1.0 };
+    let (under, both) = ("/Cyan/Magenta/Yellow/Black/Under", "/Cyan/Magenta/Yellow/Black/Other/Under");
+    for (case, below, inks) in [
+        ("a solid color", vec![square(0.0, 10.0, full("Under"))], vec![under]),
+        ("a gradient", vec![square(0.0, 10.0, paint(spot_ramp("Under")))], vec![under]),
+        ("a pattern with an uncolorized brush", vec![square(0.0, 10.0, pattern_paint("Dots"))], vec![under]),
+        ("an effect label matching a swatch name", vec![moved], vec![under]),
+        ("a hidden object beside it", vec![part_hidden], vec![under]),
+        ("a fill at 0% opacity", vec![clear], vec![]),
+        ("an object at 0% opacity", vec![clear_object], vec![]),
+        ("a group at 0% opacity", vec![clear_group], vec![]),
+        ("a clipping group at 0% opacity", vec![clear_clip], vec![]),
+        ("a symbol instance at 0% opacity", vec![clear_symbol], vec![]),
+        ("Registration", vec![square(0.0, 10.0, registration)], vec![both]),
+        ("no spot ink below", vec![square(0.0, 10.0, Paint::solid(YELLOW)), square(20.0, 10.0, full("Under"))], vec![]),
+        ("0% of the ink", vec![square(0.0, 10.0, Paint::Solid { color: NONE, swatch: Some("Under".into()), tint: 0.0 })], vec![]),
+    ] {
+        let mut d = art_over(below, square(0.0, 10.0, paint(ramp(CYAN, TINT))), &["Under", "Other"]);
+        let mut dot = square(1.0, 2.0, Paint::None);
+        dot.appearance = Appearance::basic(full("Under"), full("Other"), 1.0).into();
+        dot.appearance.stroke_mut().unwrap().brush = Some("Ribbon".into());
+        let tip = square(0.0, 1.0, Paint::solid(YELLOW));
+        let kind = BrushKind::Art(ArtBrush { art: tip, colorization: Colorization::None, ..Default::default() });
+        append(&mut d, &[Brush { name: "Ribbon".into(), kind }]);
+        d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 5.0, 5.0), ..PatternDef::new("Dots", vec![Arc::new(dot)]) });
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Square".into(), art: Arc::new(square(0.0, 10.0, full("Under"))), dynamic: false });
+        let pdf = text(&export_with_report(&d, &options()).unwrap());
+        assert!(pdf.contains("/ShadingType 2"), "{case}: {pdf}");
+        assert_eq!(device_n_inks(&pdf), BTreeSet::from_iter(inks), "{case}: {pdf}");
+    }
+}
+
+/// A covered image counts its inked spot plates or the spot ink used to colorize it.
+#[test]
+fn a_covering_gradient_names_the_inked_spot_plates_of_an_image() {
+    use vectorcraft_doc::color_mask::ColorMask;
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    let under = "/Cyan/Magenta/Yellow/Black/Under";
+    for (case, tint, colorize, (proxy, masked), (pdfa, psd), covered) in [
+        ("an inked plate", 128, None, (false, false), (false, false), Some(under)),
+        ("an empty plate", 0, None, (false, false), (false, false), None),
+        ("a composite plate image in PDF/A", 128, None, (false, false), (true, false), None),
+        ("a PSD with an ICC profile", 128, None, (false, false), (false, true), Some(under)),
+        ("colorized in process ink", 128, Some(Paint::solid(YELLOW)), (false, false), (false, false), None),
+        ("colorized in spot ink", 128, Some(full("Ink")), (false, false), (false, false), Some(PROCESS_AND_INK)),
+        ("a color preview", 128, Some(full("Ink")), (true, false), (false, false), Some(under)),
+        ("colorized through a color mask", 128, Some(full("Ink")), (true, true), (false, false), Some(PROCESS_AND_INK)),
+    ] {
+        let plate = |name: &str, cmyk: [f32; 4], tint: u8| InkPlate { name: name.into(), cmyk, data: vec![tint; 2] };
+        let plates = vec![plate("Cyan", [1.0, 0.0, 0.0, 0.0], 255), plate("Under", [0.0, 1.0, 0.0, 0.0], tint)];
+        let plates = Separated::new(2, 1, plates).unwrap();
+        let mut blob = if psd {
+            let icc = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::GENERIC_CMYK).unwrap();
+            vectorcraft_doc::ImageBlob::psd_separated_tiff(&plates, None, None, Some(&icc))
+        } else {
+            vectorcraft_doc::ImageBlob::separated_tiff(&plates, None, &[])
+        }
+        .unwrap();
+        let shown = masked.then(|| blob.clone());
+        if proxy {
+            blob.proxy = Some(blob.bytes.clone());
+        }
+        let image = vectorcraft_doc::ImageObject {
+            key: "img".into(),
+            width: 2,
+            height: 1,
+            xf: craft_geom::Affine::scale(5.0),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut image = Node::new(NodeId(0), NodeKind::Image(Box::new(image)));
+        image.extras_mut().colorize = colorize.map(Box::new);
+        if masked {
+            image.extras_mut().color_mask = Some(Box::new(ColorMask {
+                key: "shown".into(),
+                from: "img".into(),
+                background: Default::default(),
+                colors: vec![],
+                contiguous: false,
+                measure: Default::default(),
+                tolerance: 0.0,
+                softness: 0.0,
+            }));
+        }
+        let mut d = art_over(vec![image], square(0.0, 10.0, paint(ramp(CYAN, TINT))), &["Under", "Ink"]);
+        d.images.insert("img".into(), blob);
+        if let Some(shown) = shown {
+            d.images.insert("shown".into(), shown);
+        }
+        let o = if pdfa { pdf_a() } else { options() };
+        let report = export_with_report(&d, &o).unwrap();
+        assert_eq!(count(&report, COVERED_SPOTS_SHOW), 0, "{case}: {:?}", report.warnings);
+        let pdf = text(&report);
+        assert!(pdf.contains("/ShadingType 2") && pdf.contains("/Subtype/Image"), "{case}: {pdf}");
+        let inks = device_n_inks(&pdf);
+        for space in [under, PROCESS_AND_INK, "/Cyan/Magenta/Yellow/Black/Ink/Under"] {
+            assert_eq!(inks.contains(space), covered == Some(space), "{case}: {pdf}");
+        }
+    }
+}
+
+/// A Perceptual gradient over a spot ink is a shading, as one with a spot ink of its own is.
+#[test]
+fn a_perceptual_gradient_over_a_spot_ink_is_a_shading() {
+    let top = Gradient { method: GradientMethod::Perceptual, ..ramp(CYAN, TINT) };
+    let d = art_over(vec![square(0.0, 10.0, full("Under"))], square(0.0, 10.0, paint(top)), &["Under"]);
+    let pdf = text(&export_with_report(&d, &options()).unwrap());
+    assert!(pdf.contains("/ShadingType 2") && !pdf.contains("/Subtype/Image"), "{pdf}");
+    assert_eq!(device_n_inks(&pdf), BTreeSet::from(["/Cyan/Magenta/Yellow/Black/Under"]), "{pdf}");
+}
+
+/// A gradient that can't name the spot inks it covers warns that they print through it.
+#[test]
+fn covered_spot_inks_that_a_gradient_can_not_name_are_reported() {
+    let under = || vec![square(0.0, 10.0, full("Under"))];
+    let cyan = || square(0.0, 10.0, paint(ramp(CYAN, TINT)));
+    let mesh = || two_patches(&Paint::solid(NONE), &Paint::solid(CYAN), 0.5);
+    let red = Gradient { kind: GradientKind::Freeform, ..ramp(Color::rgb(1.0, 0.0, 0.0), Color::WHITE) };
+    for (case, below, top, mode, o, warnings) in [
+        ("a PDF/A file", under(), cyan(), ColorMode::Cmyk, pdf_a(), 1),
+        ("a mesh in a PDF/A file", under(), mesh(), ColorMode::Cmyk, pdf_a(), 1),
+        ("a PDF/A file without a covered spot ink", vec![square(0.0, 10.0, Paint::solid(YELLOW))], cyan(), ColorMode::Cmyk, pdf_a(), 0),
+        ("an image in RGB colors", under(), square(0.0, 10.0, paint(red)), ColorMode::Rgb, options(), 1),
+    ] {
+        let mut d = art_over(below, top, &["Under"]);
+        d.color_mode = mode;
+        let r = export_with_report(&d, &o).unwrap();
+        assert_eq!(device_n_inks(&text(&r)), BTreeSet::new(), "{case}");
+        assert_eq!(count(&r, COVERED_SPOTS_SHOW), warnings, "{case}: {:?}", r.warnings);
+    }
+}
+
+/// A PDF 1.4 color space holds eight inks. The spot inks of a covering gradient come before the ones it covers,
+/// and a gradient of more than four is written in process colors.
+#[test]
+fn a_covering_gradient_in_pdf_1_4_names_at_most_four_spot_inks() {
+    let mut o = options();
+    o.settings.compatibility = crate::Compatibility::Pdf14;
+    let names = ["A", "B", "C", "D", "E"];
+    let all = |names: &[&str]| {
+        let stops = names.iter().enumerate().map(|(i, name)| spot_stop(name, i as f32 / 4.0, 1.0)).collect();
+        square(0.0, 10.0, paint(Gradient { stops, ..ramp(NONE, NONE) }))
+    };
+    let below = |names: &[&str]| -> Vec<Node> { names.iter().map(|name| square(0.0, 10.0, full(name))).collect() };
+    let cyan = square(0.0, 10.0, paint(ramp(CYAN, TINT)));
+    let plain = || vec![square(0.0, 10.0, Paint::solid(CYAN))];
+    let four = vec!["/Cyan/Magenta/Yellow/Black/A/B/C/D"];
+    for (case, below, top, inks, warnings) in [
+        ("four covered inks", below(&names[..4]), cyan.clone(), four.clone(), 0),
+        ("five covered inks", below(&names), cyan, four.clone(), 1),
+        ("two inks over three", below(&names[2..]), all(&names[..2]), four.clone(), 1),
+        ("four inks of its own", plain(), all(&names[..4]), four, 0),
+        ("five inks of its own", plain(), all(&names), vec![], 0),
+    ] {
+        let r = export_with_report(&art_over(below, top, &names), &o).unwrap();
+        let pdf = text(&r);
+        assert!(pdf.contains("/ShadingType 2"), "{case}: {pdf}");
+        assert_eq!(device_n_inks(&pdf), BTreeSet::from_iter(inks), "{case}: {pdf}");
+        assert_eq!(count(&r, COVERED_SPOTS_SHOW), warnings, "{case}: {:?}", r.warnings);
+    }
+}
+
+/// The most pixels of an image in `pdf`.
+fn image_pixels(pdf: &str) -> u64 {
+    let sides = |key: &str| -> Vec<u64> {
+        let digits = |rest: &str| rest.trim_start().chars().take_while(char::is_ascii_digit).collect::<String>();
+        pdf.split(key).skip(1).filter_map(|rest| digits(rest).parse().ok()).collect()
+    };
+    sides("/Width ").into_iter().zip(sides("/Height ")).map(|(w, h)| w * h).max().unwrap()
+}
+
+/// The size of an image in inks counts a byte a pixel for each colorant and one for the opacity. An ink named
+/// for a process plate adds no colorant. The covered inks are left out before the gradient's own.
+#[test]
+fn a_covering_gradient_image_at_the_size_limit_keeps_its_ink() {
+    use crate::images::TEST_MAX_COLOR_BYTES;
+    let with_under = "/Cyan/Magenta/Yellow/Black/Ink/Under";
+    for (case, name, below, bytes, inks, warnings) in [
+        ("an ink named for a plate", "Black", Paint::solid(CYAN), 5, vec![PROCESS], 0),
+        ("an ink named for a plate, past the limit", "Black", Paint::solid(CYAN), 4, vec![], 0),
+        ("the covered ink too", "Ink", full("Under"), 7, vec![with_under], 0),
+        ("no room for the covered ink", "Ink", full("Under"), 6, vec![PROCESS_AND_INK], 1),
+        ("no room for its own ink", "Ink", full("Under"), 5, vec![], 1),
+    ] {
+        let top = square(0.0, 10.0, paint(Gradient { dither: true, ..spot_ramp(name) }));
+        let mut d = art_over(vec![square(0.0, 10.0, below)], top, &[name, "Under"]);
+        // The side of an image is then no whole number of pixels, so every copy of the art rounds up alike.
+        d.raster_effects_ppi = 300.0;
+        let pixels = image_pixels(&text(&export_with_report(&d, &options()).unwrap()));
+        let old = TEST_MAX_COLOR_BYTES.replace(bytes * pixels);
+        let r = export_with_report(&d, &options());
+        TEST_MAX_COLOR_BYTES.set(old);
+        let r = r.unwrap();
+        let pdf = text(&r);
+        assert!(pdf.contains("/Subtype/Image"), "{case}: {pdf}");
+        assert_eq!(device_n_inks(&pdf), BTreeSet::from_iter(inks), "{case}: {pdf}");
+        assert_eq!(count(&r, COVERED_SPOTS_SHOW), warnings, "{case}: {:?}", r.warnings);
+    }
+}
+
+/// A pattern whose cell knocks out has no inks of earlier art to cover, in a tiling pattern or in tiles written
+/// one by one, so a spot gradient in it stays in its ink alone where the pattern fill covers other brush art.
+#[test]
+fn a_spot_gradient_in_a_cell_that_knocks_out_keeps_its_separation() {
+    for (case, far) in [("a tiling pattern", 0.0), ("tiles written one by one", 2e9)] {
+        let fill = Paint::Pattern { pattern: "Cell".into(), xf: craft_geom::Affine::translate((far, 0.0)) };
+        let mut d = art_over(vec![square(0.0, 10.0, Paint::solid(CYAN))], square(0.0, 10.0, fill), &["Ink"]);
+        // The see-through yellow over the gradient can't overprint as one with it.
+        let mut veil = square(0.0, 5.0, Paint::solid(YELLOW));
+        veil.appearance.fill_mut().unwrap().opacity = 0.5;
+        let art = vec![Arc::new(square(0.0, 5.0, paint(spot_ramp("Ink")))), Arc::new(veil)];
+        d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("Cell", art) });
+        let r = export_with_report(&d, &options()).unwrap();
+        let pdf = text(&r);
+        assert!(pdf.contains("/ShadingType 2") && pdf.contains("/Separation/Ink"), "{case}: {pdf}");
+        assert_eq!(device_n_inks(&pdf), BTreeSet::new(), "{case}: {pdf}");
+        assert_eq!(count(&r, TILES_KNOCK_OUT), 1, "{case}: {:?}", r.warnings);
+    }
+}
+
+/// A spot gradient over other art also sets every process plate in tiles written one by one, and along or across
+/// a stroke in the art.
+#[test]
+fn spot_gradients_over_art_in_inline_tiles_and_on_strokes_set_every_process_plate() {
+    let mut tiled = magenta(ColorMode::Cmyk);
+    tiled.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(MAGENTA), global: true, spot: true });
+    let art = vec![Arc::new(square(0.0, 5.0, Paint::solid(CYAN))), Arc::new(square(0.0, 5.0, paint(spot_ramp("Ink"))))];
+    tiled.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("Tile", art) });
+    add_overprinting(&mut tiled, Paint::Pattern { pattern: "Tile".into(), xf: craft_geom::Affine::translate((2e9, 0.0)) });
+    let stroked = |mode| spot_over_cyan("Ink", outlined(spot_ramp("Ink"), mode));
+    for (case, d) in [("tiles", tiled), ("across", stroked(StrokeGradientMode::Across)), ("along", stroked(StrokeGradientMode::Along))] {
+        let r = export_with_report(&d, &options()).unwrap();
+        let pdf = text(&r);
+        assert_eq!(device_n_inks(&pdf), BTreeSet::from([PROCESS_AND_INK]), "{case}: {pdf}");
+        assert_eq!(count(&r, GRADIENTS_KNOCK_OUT), 1, "{case}: {:?}", r.warnings);
+    }
+}
+
+/// A composite print job keeps the colors shown, so there a covering gradient of an ink named for a process plate
+/// is written in process colors. Another ink keeps its plate.
+#[test]
+fn a_covering_gradient_of_an_ink_named_for_a_plate_prints_in_process_colors_in_a_composite() {
+    for (name, inks) in [("Black", vec![]), ("Ink", vec![PROCESS_AND_INK])] {
+        let d = spot_over_cyan(name, square(0.0, 10.0, paint(spot_ramp(name))));
+        let settings = serde_json::from_value(serde_json::json!({"output": {"mode": "composite"}})).unwrap();
+        let printed = crate::print(&d, &crate::PrintOptions { settings, uncompressed: true, ..Default::default() }).unwrap();
+        let pdf = String::from_utf8_lossy(&printed.bytes);
+        assert!(pdf.contains("/ShadingType 2"), "{name}: {pdf}");
+        assert_eq!(device_n_inks(&pdf), BTreeSet::from_iter(inks), "{name}: {pdf}");
     }
 }
 

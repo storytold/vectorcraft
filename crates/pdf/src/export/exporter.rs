@@ -141,7 +141,7 @@ impl<'a> Exporter<'a> {
             inkless_covers: false,
             split_resources: false,
             gradients_in_group: false,
-            gradients_cover: false,
+            gradients_cover: None,
             slice_inks: [false; 4],
             drawn_mesh: None,
             tiles_knock_out: false,

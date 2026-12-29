@@ -33,6 +33,7 @@ use crate::surface::Surface;
 use crate::{Compatibility, ExportReport, PdfError, PdfOptions, Standard};
 
 mod clip;
+mod covered_spots;
 mod entry;
 mod exporter;
 mod images;
@@ -62,7 +63,7 @@ pub(crate) use nodes::{
     OPACITY_KNOCKS_OUT,
 };
 #[cfg(test)]
-pub(crate) use paint::{CMYK_KEPT_BESIDE_SPOT, GRADIENTS_KNOCK_OUT, INK_COVERAGE, INK_SPACES, PDFA_KNOCKS_OUT};
+pub(crate) use paint::{CMYK_KEPT_BESIDE_SPOT, COVERED_SPOTS_SHOW, GRADIENTS_KNOCK_OUT, INK_COVERAGE, INK_SPACES, PDFA_KNOCKS_OUT};
 #[cfg(test)]
 pub(crate) use tile_inks::TILES_KNOCK_OUT;
 pub(crate) use writer::{Sheet, Writer};
@@ -254,11 +255,12 @@ pub(crate) struct Exporter<'a> {
     /// Whether what is drawn is brush art or pattern tiles in the group of an opacity: the group knocks out
     /// what is below it, so gradients and meshes there warn and are not written in their inks alone.
     gradients_in_group: bool,
-    /// Whether a gradient or mesh of the brush art or pattern tiles being drawn covers earlier art of
+    /// Set while a gradient or mesh of the brush art or pattern tiles being drawn covers earlier art of
     /// them ([`Self::gradient_covers_pieces`], [`Self::gradient_covers_tiles`]): those that do not
     /// overprint on their own warn and set every process plate, beside their spot inks
-    /// ([`Self::covers_art`]).
-    gradients_cover: bool,
+    /// ([`Self::covers_art`]), and the plates of these spot inks, which the covered art prints
+    /// ([`Self::covered_spots`]).
+    gradients_cover: Option<covered_spots::CoveredSpots>,
     /// The process inks (C, M, Y, K) that the overprinting gradient being drawn in slices, or the mesh
     /// being drawn in flat pieces, uses: a slice or piece that lacks one of them knocks it out, as the
     /// gradient does where the ink is 0%.
