@@ -755,6 +755,12 @@ antiAlias	Sharp	锐利
 	Edit Path	编辑路径
 	Mask	蒙版
 	Crop Marks	裁切标记
+page-box	Art	图稿
+page-box	Bleed	出血
+page-box	Bounding Box	定界框
+page-box	Crop	裁剪
+page-box	Media	介质
+page-box	Trim	成品尺寸
 	Crop To	裁剪到
 	Crystallize Tool	晶格化工具
 	CSS Properties	CSS 属性

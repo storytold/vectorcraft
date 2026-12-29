@@ -2944,6 +2944,12 @@ digits	Malayalam	Malajálamské
 	Stroke When Editable	Tah, je-li upravitelný
 	The document has no colour swatches.	Dokument nemá ve vzorníku žádné barvy.
 	Style Name:	Název stylu:
+page-box	Art	Kresba
+page-box	Bleed	Spadávka
+page-box	Bounding Box	Ohraničovací rámeček
+page-box	Crop	Oříznutí
+page-box	Media	Médium
+page-box	Trim	Čistý formát
 	Crop To	Oříznout na
 	e.g. 1-3, 5	např. 1-3, 5
 	First Page	První stránka

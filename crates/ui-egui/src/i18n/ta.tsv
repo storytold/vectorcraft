@@ -1286,6 +1286,12 @@ arrowhead	Feather	இறகு
 	Remove Color Mask	நிற மறைப்பை அகற்று
 	Apply Color Mask	நிற மறைப்பைப் பயன்படுத்து
 	Crop Marks	வெட்டிச் சுருக்குக் குறிகள்
+page-box	Art	ஓவியம்
+page-box	Bleed	வெட்டு விளிம்பு
+page-box	Bounding Box	எல்லைப்பெட்டி
+page-box	Crop	வெட்டிச் சுருக்கல்
+page-box	Media	ஊடகம்
+page-box	Trim	இறுதி அளவு
 	Crop To	இதற்கு வெட்டிச் சுருக்கு
 	Cross	சிலுவை
 	Crosshatch	குறுக்குக்கோடிடல்

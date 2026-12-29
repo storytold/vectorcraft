@@ -316,9 +316,9 @@ font-technology	Variable	Değişken
 	Black and White	Siyah ve Beyaz
 	Black and White Logo	Siyah Beyaz Logo
 	BLANK DOCUMENT PRESETS	BOŞ BELGE ÖN AYARLARI
-	Bleed	kanama
-	Bleed:	Kanama:
-	Bleeds	Kanamalar
+	Bleed	Taşma payı
+	Bleed:	Taşma payı:
+	Bleeds	Taşma payları
 	Blend	Karışım
 	Blend Front to Back	Önden Arkaya Karıştırın
 	Blend Horizontally	Yatay Olarak Karıştır
@@ -787,6 +787,12 @@ font-technology	Variable	Değişken
 	Apply Color Mask	Renk Maskesini Uygula
 	Mask	Maske
 	Crop Marks	Kırpma İşaretleri
+page-box	Art	Çizim
+page-box	Bleed	Taşma payı
+page-box	Bounding Box	Sınırlayıcı kutu
+page-box	Crop	Kırpma
+page-box	Media	Ortam
+page-box	Trim	Kesim
 	Crop To	Kırpma Hedefi
 	Crystallize Tool	Kristalleştirme Aracı
 	CSS Properties	CSS Özellikleri
@@ -2254,7 +2260,7 @@ font-technology	Variable	Değişken
 	Marker…	işaretleyici…
 	Marks	İşaretler
 	Marks and Bleed	İşaretler ve Taşma Payı
-	Marks and Bleeds	İşaretler ve Kanamalar
+	Marks and Bleeds	İşaretler ve Taşma Payları
 	Match User Interface Brightness	Kullanıcı Arayüzü Parlaklığını Eşleştir
 	Light Gray	Açık Gri
 	Medium Gray	Orta Gri

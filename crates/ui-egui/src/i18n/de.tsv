@@ -811,6 +811,12 @@ font-technology	Variable	Variabel
 	Edit Path	Pfad bearbeiten
 	Mask	Maske
 	Crop Marks	Schnittmarken
+page-box	Art	Grafik
+page-box	Bleed	Anschnitt
+page-box	Bounding Box	Begrenzungsrahmen
+page-box	Crop	Zuschnitt
+page-box	Media	Medien
+page-box	Trim	Endformat
 	Crop To	Beschneiden auf
 	Crystallize Tool	Kristallisieren-Werkzeug
 	CSS Properties	CSS-Eigenschaften

@@ -313,6 +313,10 @@ const TERMS: &[(&str, &str, &str, &str)] = &[
     ("pl", "", "Line Art and Text Resolution:", "Rozdzielczość grafiki liniowej i tekstu:"),
     ("uk", "", "Color Library", "Бібліотека кольорів"),
     ("uk", "", "Color Library…", "Бібліотека кольорів…"),
+    ("nl", "", "Bleed", "Afloop"),
+    ("bg", "", "Bleed", "Наддаване"),
+    ("vi", "", "Bleed", "Tràn lề"),
+    ("tr", "", "Bleed", "Taşma payı"),
     // A field label's colon: French puts a no-break space before it, Chinese and Japanese write a
     // full-width colon.
     ("fr", "", ":", "\u{a0}:"),
@@ -333,6 +337,18 @@ fn rows_use_the_terms_of_their_language() {
         })
         .collect();
     assert!(wrong.is_empty(), "{} rows use the wrong term:\n{}", wrong.len(), wrong.join("\n"));
+}
+
+/// The PDF/X bleed warning names the check box to turn on as the dialogs label it.
+#[test]
+fn the_bleed_warning_names_its_check_box_as_labeled() {
+    use vectorcraft_engine::cmd::fileio::pdf::BLEED_LEFT_OUT;
+    for code in ["nl", "bg", "vi", "tr"] {
+        let label = tr(lang(code), "Use document bleed settings");
+        let shown = message(lang(code), BLEED_LEFT_OUT);
+        assert_ne!(shown, BLEED_LEFT_OUT, "{code} translates the warning");
+        assert!(shown.contains(label), "{code}: {shown:?} names {label:?}");
+    }
 }
 
 /// Strings of the features' dialogs and panels by family; every language but English has a row for
@@ -2226,6 +2242,20 @@ fn page_boxes_are_named_by_their_own_rows() {
     assert!(!gaps.contains("Trim"), "a translated box is not listed");
     assert!(gaps.contains("Crop"), "a box translated in another context only is listed");
     assert_eq!(gaps.len() + 1, CropTo::LABELS.len(), "every other box is listed: {gaps:?}");
+}
+
+/// Every language but English names each page box, so a Crop To menu does not mix two languages.
+#[test]
+fn every_complete_catalog_names_the_page_boxes() {
+    use vectorcraft_pdf::{Choice as _, CropTo};
+    // `cargo xtask catalog-rows` reads the names from this list.
+    let boxes = ["Bounding Box", "Art", "Crop", "Trim", "Bleed", "Media"];
+    assert_eq!(boxes.as_slice(), CropTo::LABELS);
+    let missing: Vec<String> = translated()
+        .into_iter()
+        .flat_map(|lang| page_box_gaps(i18n(), lang).into_iter().map(move |name| format!("{}: {name}", lang.code())))
+        .collect();
+    assert!(missing.is_empty(), "{} page box rows missing:\n{}", missing.len(), missing.join("\n"));
 }
 
 /// The text item setting names whose context has no row in `lang`.

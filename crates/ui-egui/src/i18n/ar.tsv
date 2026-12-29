@@ -3199,6 +3199,12 @@ swatch	Copper	نحاسي
 	Crop Image	اقتصاص الصورة
 	Crop Marks	علامات الاقتصاص
 @msg	crop rectangle doesn't overlap the image	مستطيل الاقتصاص لا يتداخل مع الصورة
+page-box	Art	العمل الفني
+page-box	Bleed	النزف
+page-box	Bounding Box	المربع المحيط
+page-box	Crop	الاقتصاص
+page-box	Media	حجم الوسائط
+page-box	Trim	الحجم النهائي
 	Crop To	اقتصاص إلى
 @msg	cropTo is not a crop box	قيمة cropTo ليست مربع اقتصاص
 	Cross	صليب

@@ -1532,6 +1532,12 @@ arrowhead	Feather	पंख
 	Remove Color Mask	रंग मास्क हटाएँ
 	Apply Color Mask	रंग मास्क लागू करें
 	Crop Marks	क्रॉप मार्क
+page-box	Art	आर्टवर्क
+page-box	Bleed	ब्लीड
+page-box	Bounding Box	बाउंडिंग बॉक्स
+page-box	Crop	क्रॉप
+page-box	Media	मीडिया
+page-box	Trim	ट्रिम
 	Crop To	इसके अनुसार क्रॉप करें
 	Cross	क्रॉस
 	Crosshatch	क्रॉसहैच

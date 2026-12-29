@@ -1132,6 +1132,12 @@
 	Create Text	ສ້າງຂໍ້ຄວາມ
 	Created	ສ້າງເມື່ອ
 	Created:	ສ້າງເມື່ອ:
+page-box	Art	ງານສິລະປະ
+page-box	Bleed	ໄລຍະຕັດຕົກ
+page-box	Bounding Box	ກອບຂອບເຂດ
+page-box	Crop	ການຕັດຂອບ
+page-box	Media	ຂະໜາດໜ້າເຕັມ
+page-box	Trim	ຂະໜາດຫຼັງຕັດເຈ້ຍ
 	Crop To	ຕັດຂອບໄປທີ່
 	Crystallize Tool	ເຄື່ອງມືສ້າງຜລຶກ
 	Current Brush	ແປງປັດຈຸບັນ

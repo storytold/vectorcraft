@@ -1135,6 +1135,12 @@ arrowhead	Target	Diana
 	Remove Color Mask	Elimina la màscara de color
 	Apply Color Mask	Aplica la màscara de color
 	Crop Marks	Marques de retall
+page-box	Art	Il·lustració
+page-box	Bleed	Sang
+page-box	Bounding Box	Quadre delimitador
+page-box	Crop	Escapçament
+page-box	Media	Suport
+page-box	Trim	Format final
 	Crop To	Retalla fins a
 	Cross	Creu
 	Crosshatch	Tramat creuat

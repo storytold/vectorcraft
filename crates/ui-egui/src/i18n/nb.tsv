@@ -957,6 +957,12 @@
 	Crop	Beskjær
 	Crop Image	Beskjær bilde
 	Crop Marks	Beskjæringsmerker
+page-box	Art	Grafikk
+page-box	Bleed	Utfall
+page-box	Bounding Box	Avgrensningsboks
+page-box	Crop	Beskjæring
+page-box	Media	Medium
+page-box	Trim	Ferdig format
 	Crop To	Beskjær til
 	Cross	Kryss
 	Crosshatch	Krysskravering

@@ -369,7 +369,8 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   English string).
 - A missing translation shows the English text until a translator adds the row, and fails no build. A few tests
   do fail on a missing row: every catalog with `complete_menus` needs the `UI_STRINGS` rows
-  (`strings_the_ui_shows_are_in_every_complete_catalog`) and the save panel's file types
+  (`strings_the_ui_shows_are_in_every_complete_catalog`), the PDF page box names
+  (`every_complete_catalog_names_the_page_boxes`) and the save panel's file types
   (`save_panel_file_types_are_in_complete_catalogs`), and every language in `COMPLETE_MESSAGES` needs the
   cutting-banner and recovery messages (`banner_and_recovery_messages_are_translated_in_every_complete_catalog`)
   and the script warning question (`script_warning_off_question_is_translated`). `cargo xtask i18n-report` prints, per language, the strings its catalog lacks (menu strings,
@@ -377,8 +378,8 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
   render-site labels, status and error messages, font messages, PostScript error meanings, default swatch names,
   the PDF page box names, which need rows with the context `page-box`, run-time choice names), and `cargo xtask ci` prints the same list in its `i18n-report` step.
   The report is the test `i18n::tests::untranslated_report`, run with `--nocapture`; it fails only when a
-  scan finds too few strings to be working. Tests don't check one language's exact wording: a test that needs a
-  translation compares with the catalog lookup (`tr(lang, "English")`).
+  scan finds too few strings to be working. The glossary terms in `TERMS` are checked word for word;
+  any other test that needs a translation compares with the catalog lookup (`tr(lang, "English")`) where it can.
 - `cargo xtask catalog-rows`, a step of `cargo xtask ci`, finds the missing rows of the tests above from the text of the
   sources and the catalogs, without building the interface. It also reads the words and menu paths written in
   `palette.rs` that the Command Palette's tests need in every catalog. It lists each string with the catalogs that have
