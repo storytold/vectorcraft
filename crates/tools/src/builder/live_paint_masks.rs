@@ -657,11 +657,12 @@ mod tests {
         use vectorcraft_doc::{CharStyle, InlineArt, Symbol, TextObject, TextRun};
 
         let mut d = Document::new(500.0, 500.0);
-        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default());
-        d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(square) });
+        // A graphic that is not measured is as wide as it is tall, so one twice as wide moves the letter.
+        let bar = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 200.0, 100.0)), Appearance::default());
+        d.symbols.push(Symbol { dynamic: false, name: "Bar".into(), art: Arc::new(bar) });
         let style = CharStyle { size: 200.0, ..Default::default() };
         let mut text = TextObject::point(Point::new(100.0, 300.0), "O", style.clone());
-        text.runs.insert(0, TextRun::inline(InlineArt::new("Square"), style));
+        text.runs.insert(0, TextRun::inline(InlineArt::new("Bar"), style));
         let letter = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(text))));
         let holds =
             |mask: &Node, p| vectorcraft_effects::clip_outline(mask).is_some_and(|(bp, rule)| path_contains(&PathData::from_bezpath(&bp), rule, p));
@@ -671,7 +672,7 @@ mod tests {
         let ink = Point::new(r.x1 - 5.0, 230.0);
         assert!(holds(&resolved, ink) && !holds(&letter, ink), "the graphic moves the letter to {r:?}");
         let mut kids = vec![];
-        let whole = shapes::rectangle(Rect::new(0.0, 0.0, 500.0, 500.0));
+        let whole = shapes::rectangle(Rect::new(0.0, 0.0, 1000.0, 500.0));
         let face = add(&mut d, &mut kids, FACE_NAME, whole.clone());
         let group = live(&mut d, kids);
         let id = group.id;
