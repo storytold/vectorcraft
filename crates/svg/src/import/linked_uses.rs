@@ -125,8 +125,8 @@ pub(super) struct Before {
 }
 
 /// What `import` makes of `svg` with the art its `<use>`s link to in other files copied into it. When it makes
-/// nothing of all that art, it looks for a subset within the import safety limits ([`most_that_fit`]).
-/// With a smaller object limit than [`super::MAX_NODES`], each candidate subset must also import successfully.
+/// nothing of all that art, it looks for a subset that imports ([`most_that_fit`]). At the default object
+/// limit it first picks a subset by the safety limits alone, then checks candidates by importing them if needed.
 /// `None` when there is no art to copy, none of it fits, or the SVG can't be read.
 pub(super) fn imported<T>(svg: &str, opts: &ImportOptions, max_nodes: usize, import: impl Fn(Before, &str) -> Option<T>) -> Option<T> {
     if opts.read.is_none() || !may_link_out(svg) {
@@ -157,32 +157,35 @@ pub(super) fn imported<T>(svg: &str, opts: &ImportOptions, max_nodes: usize, imp
     if linked.len() == 1 || !fits(&flat) {
         return None;
     }
-    let mut joined_with = |kept: &[Place]| {
+    let mut candidate = |kept: &[Place]| {
         art.keep_only(kept);
         let mut own = Own::of(xml);
         art.gather(&mut own);
-        art.joined(&flat, own).map(|joined| (art.before.clone(), joined))
+        art.joined(&flat, own).filter(|joined| fits(joined)).map(|joined| (art.before.clone(), joined))
+    };
+    let failed = if max_nodes >= super::MAX_NODES {
+        let kept = most_that_fit(linked.clone(), MAX_FITTINGS, |kept| candidate(kept).is_some());
+        if kept.is_empty() {
+            return None;
+        }
+        if let Some(imported) = candidate(&kept).and_then(|(before, joined)| import(before, &joined)) {
+            return Some(imported);
+        }
+        kept
+    } else {
+        vec![]
     };
     let mut fitting = None;
-    let kept = most_that_fit(linked, |kept| {
-        let Some((before, joined)) = joined_with(kept).filter(|(_, joined)| fits(joined)) else { return false };
-        if max_nodes >= super::MAX_NODES {
-            return true;
-        }
-        if let Some(imported) = import(before, &joined) {
+    most_that_fit(linked, MAX_IMPORTS, |kept| {
+        if kept != failed.as_slice()
+            && let Some(imported) = candidate(kept).and_then(|(before, joined)| import(before, &joined))
+        {
             fitting = Some(imported);
             return true;
         }
         false
     });
-    if fitting.is_some() {
-        return fitting;
-    }
-    if kept.is_empty() {
-        return None;
-    }
-    let (before, joined) = joined_with(&kept)?;
-    import(before, &joined)
+    fitting
 }
 
 /// `svg` with the art its `<use>`s link to in other files copied into it.
@@ -194,16 +197,19 @@ fn joined(svg: &str, opts: &ImportOptions) -> Option<(String, Before)> {
 /// The most times art is measured to find what fits: VectorCraft's own limit.
 const MAX_FITTINGS: usize = 16;
 
+/// The most candidates checked when the search uses full imports.
+const MAX_IMPORTS: usize = 8;
+
 /// Those of `all`, which don't fit together, that pass the given check: halves are added to those kept while they fit,
-/// and halved again when they don't. Past [`MAX_FITTINGS`] the rest is left out.
-fn most_that_fit(all: Vec<Place>, mut fits: impl FnMut(&[Place]) -> bool) -> Vec<Place> {
+/// and halved again when they don't. Past `limit` checks the rest is left out.
+fn most_that_fit(all: Vec<Place>, limit: usize, mut fits: impl FnMut(&[Place]) -> bool) -> Vec<Place> {
     let mut kept: Vec<Place> = vec![];
     let mut measured = 0;
     // Each with how many are kept when it is known not to fit with them.
     let mut todo = vec![(all, Some(0))];
     while let Some((mut part, too_many_after)) = todo.pop() {
         if too_many_after != Some(kept.len()) {
-            if measured == MAX_FITTINGS {
+            if measured == limit {
                 break;
             }
             measured += 1;
@@ -1384,20 +1390,43 @@ mod tests {
     #[test]
     fn the_elements_that_fit_are_found_in_few_steps() {
         let all: Vec<Place> = (0..64).map(|file| (file, 0)).collect();
-        let kept_without = |too_large: &[usize]| {
+        let kept_without = |too_large: &[usize], limit| {
             let mut measured = 0;
-            let kept = most_that_fit(all.clone(), |kept| {
+            let kept = most_that_fit(all.clone(), limit, |kept| {
                 measured += 1;
                 !kept.iter().any(|(file, _)| too_large.contains(file))
             });
             (kept.into_iter().map(|(file, _)| file).collect::<Vec<_>>(), measured)
         };
         for file in [0, 20, 63] {
-            let (kept, measured) = kept_without(&[file]);
+            let (kept, measured) = kept_without(&[file], MAX_FITTINGS);
             assert_eq!(kept, (0..64).filter(|n| *n != file).collect::<Vec<_>>());
             assert!(measured < MAX_FITTINGS, "{measured}");
         }
-        assert_eq!(kept_without(&(0..64).collect::<Vec<_>>()), (vec![], MAX_FITTINGS));
+        assert_eq!(kept_without(&(0..64).collect::<Vec<_>>(), MAX_IMPORTS), (vec![], MAX_IMPORTS));
+    }
+
+    #[test]
+    fn a_linked_subset_that_fits_but_fails_to_import_is_searched_again() {
+        let main = format!(r##"<svg xmlns="{SVG_NS}"><use href="sheet.svg#bad"/><use href="sheet.svg#icon"/></svg>"##);
+        let sheet = format!(r#"<svg xmlns="{SVG_NS}"><rect id="bad" width="9" height="9"/><circle id="icon" r="3"/></svg>"#);
+        let read = |path: &str| Some((sheet.clone().into_bytes(), LinkInfo::new(path.to_string())));
+        let opts = ImportOptions { folder: Some("/art"), file: None, read: Some(&read) };
+        let tried_bad_alone = std::cell::Cell::new(false);
+        let recovered = imported(&main, &opts, super::super::MAX_NODES, |_, svg| {
+            if svg.contains("<rect") {
+                if !svg.contains("<circle") {
+                    assert!(fits(svg));
+                    tried_bad_alone.set(true);
+                }
+                return None;
+            }
+            Some(svg.to_string())
+        })
+        .unwrap();
+        assert!(tried_bad_alone.get());
+        assert!(recovered.contains("<circle"));
+        assert!(!recovered.contains("<rect"));
     }
 
     /// Only the link of a `<use>` can lead to art in another file.

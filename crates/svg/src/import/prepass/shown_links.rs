@@ -1,9 +1,9 @@
 //! Marks on the `<a>`s that `<use>`s show. usvg drops the ids of the elements a `<use>` shows, but a group in
-//! its tree keeps the ids of its clip path and of its mask: an `<a>` without a clip path gets one that stands
-//! for its URL, else a mask that does. Import applies neither.
+//! its tree keeps the ids of its clip path and of its mask. A mark for the URL uses a clip path or a mask
+//! when that property is available. Import ignores the marks.
 
 use super::{Edits, Found, HashMap, HashSet, OWN_LOOK, XNode, css, end_of_root, href, id_styles, roxmltree, rules_reach_styles};
-use crate::import::{budget::svg_name, circles::is_span, linked_uses::url_ids};
+use crate::import::{budget::svg_name, circles::is_span, circles::outside::switch_child, linked_uses::url_ids};
 
 /// How many more levels the marks can make the SVG nest: a mark, and the shape in it.
 pub(super) const DEPTH: usize = 2;
@@ -44,7 +44,11 @@ fn shown<'a, 'i>(xml: &'a roxmltree::Document<'i>) -> Vec<(XNode<'a, 'i>, &'a st
         {
             walk.push((*target, true));
         }
-        walk.extend(n.children().filter(|&child| is_art(child)).map(|child| (child, in_copy)));
+        if svg_name(n) == Some("switch") {
+            walk.extend(switch_child(n).map(|child| (child, in_copy)));
+        } else {
+            walk.extend(n.children().filter(|&child| is_art(child)).map(|child| (child, in_copy)));
+        }
     }
     elements()
         .filter_map(|n| Some((n, *copied.get(&n.id())?)))
@@ -85,14 +89,18 @@ pub(super) fn mark(svg: &str, xml: &roxmltree::Document, edits: &mut Edits, foun
     // A `style` around a filter keeps it from becoming an effect.
     let around_filters: HashSet<_> = filters.flat_map(|f| f.ancestors()).map(|n| n.id()).collect();
     let css = css::Styles::new(xml);
+    // A selector outside Styles may match any link in usvg.
+    let (_, others) = css.of_rules(|block| ["clip-path", "mask"].map(|name| block.iter().any(|(k, v, _)| k == name && v.trim() != "none")));
+    let may_clip = others.iter().any(|&[clip, _]| clip);
+    let may_mask = others.iter().any(|&[_, mask]| mask);
     // By the URL and whether the mark is a mask.
     let mut marks: HashMap<(&str, bool), String> = HashMap::new();
     let mut defs = String::new();
     let mut unmarked = false;
     for (a, url, certain) in links {
         let has = |name: &str| css.own(a, name).is_some_and(|value| value.trim() != "none");
-        let is_mask = has("clip-path") || a.has_attribute(crate::export::MIXES);
-        if is_mask && has("mask") || a.range().start < start || around_filters.contains(&a.id()) {
+        let is_mask = may_clip || has("clip-path") || a.has_attribute(crate::export::MIXES);
+        if is_mask && (may_mask || has("mask")) || a.range().start < start || around_filters.contains(&a.id()) {
             unmarked |= certain;
             continue;
         }

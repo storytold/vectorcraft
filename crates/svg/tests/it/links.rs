@@ -433,6 +433,8 @@ fn links_in_art_that_a_use_shows_are_kept() {
         ("", link(OUTER, mask), vec![OUTER], (0, 2)),
         (rules, link(OUTER, ""), vec![OUTER], (0, 0)),
         ("a:not(.cut){clip-path:none;mask:none}", link(OUTER, ""), vec![OUTER], (0, 0)),
+        ("a:first-child{clip-path:url(#c)}", link(OUTER, ""), vec![OUTER], (2, 0)),
+        ("a:first-child{mask:url(#m)}", link(OUTER, ""), vec![OUTER], (0, 2)),
         ("", link(OUTER, &format!(r#"id="named" {clip}"#)), vec![OUTER], (2, 0)),
         (blending, link(OUTER, r#"clip-path="inherit""#), vec![OUTER], (0, 0)),
     ] {
@@ -467,6 +469,15 @@ fn a_link_that_cannot_be_marked_is_left_out_with_a_warning() {
 fn a_use_in_unused_defs_gives_no_link_warning() {
     let art = r##"<defs><a id="unused" href="https://example.com/a" clip-path="url(#c)" mask="url(#m)">
         <rect width="9" height="9"/></a><use href="#unused"/></defs><rect width="9" height="9"/>"##;
+    let (d, warnings) = import_with_report(&shown_twice("", art)).unwrap();
+    assert!(urls(&d).is_empty());
+    assert!(warnings.is_empty(), "{warnings:?}");
+}
+
+#[test]
+fn an_unselected_switch_branch_gives_no_link_warning() {
+    let art = r##"<switch><rect width="9" height="9"/><a href="https://example.com/a" clip-path="url(#c)" mask="url(#m)">
+        <rect width="9" height="9"/></a></switch>"##;
     let (d, warnings) = import_with_report(&shown_twice("", art)).unwrap();
     assert!(urls(&d).is_empty());
     assert!(warnings.is_empty(), "{warnings:?}");
