@@ -5785,20 +5785,29 @@ pub(crate) mod tests {
         };
         assert_eq!(kept(&older(&scaled)), copies);
         // At the size of the file, turned.
-        let turned = PlacedDocument { width: 40.0, height: 20.0, xf: Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]), ..scaled };
+        let turned = PlacedDocument { width: 40.0, height: 20.0, xf: Affine::new([0.0, 1.0, -1.0, 0.0, 0.0, 0.0]), ..scaled.clone() };
         let names = ["Panel", "Holder", "Plain", "Panel"].map(|name| format!("placed:sliced/{name}"));
         assert_eq!(shown(&turned, &host), names);
-        // Such a file without the copies, opened again, gets them back with the next placement.
+        // Such a file without the copies, opened again, holds its symbols as its own.
         let mut reopened = older(&turned);
         assert!(kept(&reopened).is_empty());
         reopened.placed_reads = PlacedReads::default();
         // The file holds the guides that cut the symbols it keeps, and their natural size.
         assert_eq!(names.each_ref().map(|name| reopened.symbol_nine_slice(name)), [Some(guides), None, None, Some(guides)]);
         assert_eq!(reopened.symbol_natural_xf(&names[0]), Affine::scale_non_uniform(4.0, 1.0));
-        reopened.mount_placed_resources([turned]);
-        assert_eq!(kept(&reopened), copies);
-        let named = |name: &str| reopened.symbols.iter().filter(|s| s.name == name).count();
-        assert!(names.iter().all(|name| named(name) == 1));
+        reopened.mount_placed_resources([turned.clone()]);
+        // The next placement adds the file's symbols under a number, the copies included, once each.
+        let again = ["Panel", "Holder", "Plain", "Panel"].map(|name| format!("placed:sliced~2/{name}"));
+        let again_copies = ["placed:sliced~2.unsliced/Panel", "placed:sliced~2.unsliced/Holder"];
+        let held: Vec<&str> = reopened.symbols.iter().map(|s| s.name.as_str()).collect();
+        let [panel, holder, plain, _] = names.each_ref().map(String::as_str);
+        assert_eq!(held, [panel, holder, plain, again_copies[0], &again[0], again_copies[1], &again[1], &again[2]]);
+        let marked: Vec<&str> = held.iter().copied().filter(|name| reopened.is_unsliced_copy(name)).collect();
+        assert_eq!(marked, again_copies);
+        assert_eq!(shown(&turned, &reopened), again);
+        assert_eq!(shown(&scaled, &reopened), [again_copies[0], again_copies[1], &again[2], again_copies[0]]);
+        // The file's guides cut its symbols under the new names, and not the copies.
+        assert_eq!([again_copies[0], &again[0], &again[1]].map(|name| reopened.symbol_nine_slice(name)), [None, Some(guides), None]);
 
         host.drop_placed_resources();
         assert_eq!(host.symbol_nine_slice("placed:sliced/Panel"), None);
@@ -5973,7 +5982,11 @@ pub(crate) mod tests {
         let png = Arc::new(png);
         d.images.get_mut(&deep.key).unwrap().proxy = Some(png.clone());
         d.images.get_mut(&inner.key).unwrap().proxy = Some(png);
-        read(&outer, &d.images[&outer.key].bytes).unwrap();
+        // The outer file holds the inner one, so the document's is not a different image of its own.
+        let bytes = d.images[&outer.key].bytes.clone();
+        let (mut file, art, frame) = stub_loader(&outer, &bytes).unwrap();
+        file.images.insert("inner".into(), d.images[&inner.key].clone());
+        prime(&outer, bytes, (file, art, frame));
         let boxes = d.symbol_boxes();
         let first = boxes.placed_resources().unwrap();
         assert_eq!(first.nested_resource_reads(&outer.key).count(), 0);
