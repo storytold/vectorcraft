@@ -14,7 +14,7 @@
 //! await vectorcraft.commands()                                 // command list
 //! const {data} = await vectorcraft.screenshot()                // the canvas as PNG (base64)
 //! await vectorcraft.openFile("logo.svg", bytes)               // opened as a dropped file is
-//! vectorcraft.addFont("family.ttf", bytes)                    // document font for this session
+//! vectorcraft.addFont("family.ttf", bytes)                    // document font for this session, not kept
 //! vectorcraft.captureDownloads(true)                           // saves stay in the page…
 //! vectorcraft.files(); await vectorcraft.readFile("logo.png")  // …to be read back
 //! ```
@@ -56,7 +56,8 @@ pub fn connect(tx: Option<Sender<ControlRequest>>, inbox: Inbox, ctx: egui::Cont
     CTX.with(|c| *c.borrow_mut() = Some(ctx));
 }
 
-fn repaint() {
+/// Asks the running app for a frame, also after its graphics were restarted.
+pub(crate) fn repaint() {
     CTX.with(|c| {
         if let Some(ctx) = c.borrow().as_ref() {
             ctx.request_repaint();

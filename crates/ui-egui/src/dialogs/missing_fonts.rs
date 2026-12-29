@@ -426,7 +426,7 @@ impl StackDialog for MissingFontsDialog {
 
 /// After a document opened (`document.open`'s result `r`): its Missing Fonts dialog waits for no other
 /// dialog to be open ([`open_next`]). On the web the status line shows how many fonts are missing
-/// instead, unless it shows the open's notes.
+/// instead, unless it shows the open's notes, and follows the fonts that arrive ([`follow_notice`]).
 pub fn after_open(app: &mut VectorcraftApp, r: &Value) {
     after_open_for(app, r, cfg!(target_arch = "wasm32"));
 }
@@ -435,19 +435,71 @@ fn after_open_for(app: &mut VectorcraftApp, r: &Value, web: bool) {
     let Some(st) = app.session.active() else { return };
     let uid = st.uid;
     if web {
+        // Read first: fonts that arrive meanwhile are counted again by the next frame.
+        let generation = vectorcraft_text::FontDb::global().generation();
         let n = vectorcraft_engine::cmd::fontfiles::missing_fonts(&st.doc).len();
         if n > 0 && r["warnings"].as_array().is_none_or(Vec::is_empty) {
-            app.status(crate::i18n::msg_n(
-                n as u64,
-                "{n} font isn't available here: its text shows in another font",
-                "{n} fonts aren't available here: their text shows in another font",
-                &[],
-            ));
+            show_notice(app, uid, n, generation);
         }
         return;
     }
     if !app.ui.pending_fonts.contains(&uid) {
         app.ui.pending_fonts.push(uid);
+    }
+}
+
+/// [`after_open`] of the active document as the web build runs it.
+#[cfg(test)]
+pub(crate) fn after_open_on_web(app: &mut VectorcraftApp) {
+    after_open_for(app, &Value::Null, true);
+}
+
+/// The web's line about the fonts a document misses, as the status bar shows it.
+pub(crate) struct Notice {
+    /// The uid of the document.
+    uid: u64,
+    text: String,
+    status_sets: u64,
+    /// The generation of the fonts the line counts.
+    generation: u64,
+}
+
+/// Says in the status line that `n` fonts of the document `uid` are missing among the fonts of `generation`.
+fn show_notice(app: &mut VectorcraftApp, uid: u64, n: usize, generation: u64) {
+    let text = crate::i18n::msg_n(
+        n as u64,
+        "{n} font isn't available here: its text shows in another font",
+        "{n} fonts aren't available here: their text shows in another font",
+        &[],
+    );
+    app.status(text.clone());
+    app.missing_fonts_notice = Some(Notice { uid, text, status_sets: app.ui.status_sets, generation });
+}
+
+/// Clears the notice when its document closes. While the document is open and the notice is still
+/// showing, counts missing fonts again only after the font generation changes.
+pub(crate) fn follow_notice(app: &mut VectorcraftApp) {
+    let Some(notice) = &app.missing_fonts_notice else { return };
+    if notice.status_sets != app.ui.status_sets || notice.text != app.ui.status {
+        app.missing_fonts_notice = None;
+        return;
+    }
+    let uid = notice.uid;
+    let Some(doc) = app.session.documents().iter().find(|st| st.uid == uid) else {
+        app.missing_fonts_notice = None;
+        app.status("");
+        return;
+    };
+    let generation = vectorcraft_text::FontDb::global().generation();
+    if notice.generation == generation {
+        return;
+    }
+    match vectorcraft_engine::cmd::fontfiles::missing_fonts(&doc.doc).len() {
+        0 => {
+            app.missing_fonts_notice = None;
+            app.status("");
+        }
+        n => show_notice(app, uid, n, generation),
     }
 }
 
