@@ -8,7 +8,10 @@
 //!   closed one; a key that is a single point takes the other key's open or closed state. Each
 //!   step is the canonical blend in normalised arc length, `F_t(u) = (1 - t)·A(u) + t·B(u)`, and
 //!   every cubic is the Hermite interpolant of `F` between two stations, so the steps follow the
-//!   curves rather than the way they were cut into anchors. The
+//!   curves rather than the way they were cut into anchors. Open contours of different counts take
+//!   the union of their anchor fractions, refined until the canonical handles follow the keys so a
+//!   step reaches them at `t -> 0`/`t -> 1`; equal-count open pairs keep index pairing, and closed
+//!   position matches and folds keep the plain Hermite limit. The
 //!   sharp corners an open subpath's ends open into are beveled where their miters would be long,
 //!   and width profiles and pen recordings follow the anchors between an open key and a closed
 //!   key with one subpath each.
@@ -2303,8 +2306,8 @@ fn lerp_hermite(a: &SubPath, b: &SubPath, t: f64, len_a: f64, len_b: f64) -> Sub
 /// exact scaled copy, while the Hermite has no length in the point to scale a handle by and would
 /// halve it. Otherwise the arc-length Hermite ([`lerp_hermite`]) follows the curves and keeps an
 /// arc blended to a line from curling.
-/// What one step needs to know about a prepared contour pair, cached on [`PathPair`] so it is
-/// measured once instead of for every step.
+/// What one step needs to know about a prepared contour pair, read from the facts cached on
+/// [`PathPair`] so each is measured once instead of for every step.
 struct StepFacts<'a> {
     /// The alignment left the keys' own anchors alone, so the plain control-point blend pairs them.
     linear: bool,
