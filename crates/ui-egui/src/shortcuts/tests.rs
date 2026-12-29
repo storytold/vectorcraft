@@ -25,6 +25,65 @@ fn right_alt_state_at_the_chord() {
     }
 }
 
+/// With text loaded from a port and no button down, the shortcuts run commands and choose tools. While the press on
+/// the port or the one that places the text is held, they wait.
+#[test]
+fn shortcuts_run_while_text_is_loaded_and_wait_while_it_is_placed() {
+    use vectorcraft_doc::NodeKind;
+    use vectorcraft_tools::text::{Port, port_centre};
+    use vectorcraft_tools::{Cursor, Mods, PointerEvent, PointerKind};
+
+    use crate::canvas::{busy_tool, dispatch};
+
+    for tool in ["selection", "type"] {
+        let mut app = new_app();
+        let text = json!({"x": 20, "y": 20, "text": "Words that overflow the frame. ".repeat(4), "size": 20, "area": {"width": 100, "height": 40}});
+        let id = NodeId(app.session.execute("text.create", &text).unwrap()["id"].as_u64().unwrap());
+        app.session.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        app.select_tool(tool);
+        let ctx = ready(&mut app);
+        focus_canvas(&mut app, &ctx);
+        let view = app.view_info();
+        let port = {
+            let NodeKind::Text(t) = &app.session.doc().unwrap().doc.node(id).unwrap().kind else { panic!("expected type") };
+            port_centre(t, Port::Out, 1.0 / view.zoom).unwrap()
+        };
+        let empty = craft_geom::Point::new(150.0, 150.0);
+
+        dispatch(&mut app, &PointerEvent::new(PointerKind::Down, port.x, port.y), view);
+        assert!(busy_tool(&app), "{tool}: the press on the port is held");
+        dispatch(&mut app, &PointerEvent::new(PointerKind::Up, port.x, port.y), view);
+        assert_eq!(app.session.cursor(empty, Mods::default(), view), Cursor::LoadedText, "{tool}");
+        assert!(!busy_tool(&app), "{tool}: no press is held");
+
+        dispatch(&mut app, &PointerEvent::new(PointerKind::Down, empty.x, empty.y), view);
+        assert!(busy_tool(&app), "{tool}: a press places the text");
+        crate::canvas::drop_press(&mut app);
+        assert_eq!(app.session.cursor(empty, Mods::default(), view), Cursor::LoadedText, "{tool}: a dropped press leaves the text loaded");
+
+        key_frame(&mut app, &ctx, typed(Key::P, Modifiers::NONE, "p"));
+        assert_eq!(app.session.tool_id(), "pen", "{tool}: P chooses the Pen");
+
+        // A command that takes away the type the text came from drops the text.
+        app.select_tool(tool);
+        for kind in [PointerKind::Down, PointerKind::Up] {
+            dispatch(&mut app, &PointerEvent::new(kind, port.x, port.y), view);
+        }
+        assert!(app.session.tool_holds_loaded_text(), "{tool}: loaded again");
+        app.session.execute("select.none", &json!({})).unwrap();
+        assert!(app.session.tool_holds_loaded_text(), "{tool}: the type is still there");
+        app.session.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        app.session.begin_interaction("Clear").unwrap();
+        app.session.preview("edit.clear", &json!({})).unwrap();
+        app.session.cancel_interaction().unwrap();
+        assert!(app.session.tool_holds_loaded_text(), "{tool}: a canceled preview put the type back");
+        app.session.begin_interaction("Clear").unwrap();
+        app.session.preview("edit.clear", &json!({})).unwrap();
+        app.session.commit_interaction().unwrap();
+        assert!(!app.session.tool_holds_loaded_text(), "{tool}: the type is gone");
+    }
+}
+
 /// The effect of the open Effect dialog, when the window's top dialog is it (its key is `effect`;
 /// the effect is the app's, not a field).
 fn open_effect(app: &VectorcraftApp) -> Option<String> {

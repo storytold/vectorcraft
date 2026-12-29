@@ -40,6 +40,11 @@ impl LoadedText {
         self.press.is_some()
     }
 
+    /// Whether the type it came from is still in the document and can thread.
+    pub(crate) fn has_source(self, cx: &ToolContext) -> bool {
+        cx.doc.node(self.from).is_some_and(is_threadable)
+    }
+
     /// The text as it was before the press that places it.
     pub(crate) fn unpressed(self) -> Self {
         Self { press: None, shown_to: None, ..self }
@@ -68,7 +73,7 @@ impl LoadedText {
             (PointerKind::Down, _) if port_at(cx, p) == Some((self.from, if self.before { Port::In } else { Port::Out })) => {
                 return (None, Some(vec![]));
             }
-            (PointerKind::Down, _) if !cx.doc.node(self.from).is_some_and(is_threadable) => return (None, None),
+            (PointerKind::Down, _) if !self.has_source(cx) => return (None, None),
             (PointerKind::Down, _) => (self.press, self.shown_to) = (Some((p, p)), None),
             (PointerKind::Drag, Some((start, _))) => self.press = Some((start, p)),
             (PointerKind::Up, Some((start, _))) => {

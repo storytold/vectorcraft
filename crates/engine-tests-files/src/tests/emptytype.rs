@@ -216,6 +216,66 @@ fn click_in(s: &mut Session, id: NodeId) {
     assert_eq!(s.tool_options()["editing"], id.0);
 }
 
+/// After a sample with the Eyedropper, Escape in the Type tool goes back to the tool whose double-click began the
+/// edit, or to the Selection tool when none did.
+#[test]
+fn escape_after_a_sample_goes_back_to_the_tool_the_edit_began_with() {
+    let v = ViewInfo::default();
+    for (began_with, goes_to) in
+        [(json!("directSelection"), "directSelection"), (json!("groupSelection"), "groupSelection"), (json!(null), "selection")]
+    {
+        let mut s = session();
+        red_rectangle(&mut s);
+        s.select_tool("type", v).unwrap();
+        click(&mut s, 100.0, 100.0);
+        s.tool_text("Hi", v).unwrap();
+        s.set_tool_option("prevTool", &began_with);
+        for _ in 0..2 {
+            sample_red(&mut s);
+            s.select_tool("type", v).unwrap();
+            assert!(s.tool_wants_text(), "{goes_to}: the edit goes on");
+        }
+        key(&mut s, ToolKey::Escape);
+        assert_eq!(s.tool_id(), goes_to);
+    }
+}
+
+/// A batch whose step ended the edit of new type and that then fails leaves the edit as it was: Escape goes back to
+/// the tool the edit began with and selects what was selected before the type, and type left empty is discarded.
+#[test]
+fn a_failed_batch_that_ended_the_edit_of_new_type_leaves_the_type_new() {
+    let v = ViewInfo::default();
+    for emptied in [false, true] {
+        let mut s = session();
+        s.prefs.select_newly_drawn_objects = false;
+        let rect = red_rectangle(&mut s);
+        let steps = undo_labels(&s);
+        s.select_tool("type", v).unwrap();
+        click(&mut s, 100.0, 100.0);
+        s.tool_text("Hi there", v).unwrap();
+        s.set_tool_option("prevTool", &json!("directSelection"));
+        s.set_tool_option("select", &json!({"start": 3, "end": 3}));
+
+        // The first step splits the type and ends its edit, so the second has no type to split.
+        let split = json!({"command": "addon.cleanup.splitText"});
+        let failed = s.execute("command.batch", &json!({"commands": [split, split]})).unwrap_err().to_string();
+        assert!(failed.contains("batch step 1 "), "the second step fails: {failed}");
+        assert!(matches!(&texts(&s)[..], [(_, true, text)] if text == "Hi there"), "{:?}", texts(&s));
+        assert!(s.tool_wants_text(), "the edit goes on");
+        assert_eq!((s.tool_options()["start"].as_u64(), s.tool_options()["end"].as_u64()), (Some(3), Some(3)));
+
+        if emptied {
+            s.execute("select.all", &json!({})).unwrap();
+            key(&mut s, ToolKey::Backspace);
+        }
+        key(&mut s, ToolKey::Escape);
+        assert_eq!(texts(&s).len(), usize::from(!emptied));
+        assert_eq!(undo_labels(&s) == steps, emptied);
+        assert_eq!(s.doc().unwrap().selection.objects, [rect], "emptied: {emptied}");
+        assert_eq!(s.tool_id(), "directSelection");
+    }
+}
+
 /// New type sampled into with the Eyedropper and emptied afterwards is discarded with all its steps, the
 /// Eyedropper's included, whichever type tool made it or goes on with the edit.
 #[test]

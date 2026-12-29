@@ -460,9 +460,10 @@ impl ScreenPress {
 }
 
 /// Whether the active tool's gesture runs (a press, an open pick or loop), outside text editing: production gave the
-/// keys to the tool then and ran no shortcut. A press that waits for its release ([`ScreenPress`]) counts.
+/// keys to the tool then and ran no shortcut. A press that waits for its release ([`ScreenPress`]) counts. A pointer
+/// loaded with text from a port does not until a press places the text: the shortcuts run meanwhile.
 pub(crate) fn busy_tool(app: &VectorcraftApp) -> bool {
-    app.session.tool_busy() && !app.session.tool_wants_text() || press_waits(app)
+    app.session.tool_busy() && !app.session.tool_wants_text() && !app.session.tool_holds_loaded_text() || press_waits(app)
 }
 
 /// Whether a press waits for its release before the tool gets it ([`ScreenPress`]). The Home screen shows no canvas to

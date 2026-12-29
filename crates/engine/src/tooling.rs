@@ -415,6 +415,8 @@ impl Session {
         self.freeform_point_pick = None;
         if let Some(selection) = text_selection {
             self.tool.set_option("textSelection", &selection);
+            // The tool that Escape goes back to when the edit ends.
+            self.tool.set_option("prevTool", &selection["prevTool"]);
             self.tool.replace_text_reselection(before_text);
             self.tool.set_new_type(new_type);
         }
@@ -2439,6 +2441,12 @@ impl Session {
         self.tool.busy()
     }
 
+    /// Whether the active tool's pointer is loaded with text from a port and no press is placing it
+    /// ([`vectorcraft_tools::Tool::holds_loaded_text`]).
+    pub fn tool_holds_loaded_text(&self) -> bool {
+        self.tool.holds_loaded_text() && !self.pointer_held
+    }
+
     /// Whether the release of the held press can edit the document (`Tool::edits_on_release`). For a Type tool, a press
     /// away from type can create new type on release. A plain click away during an edit only ends the edit.
     pub fn tool_edits_on_release(&self) -> bool {
@@ -3155,6 +3163,7 @@ impl Session {
 
     /// Let the active tool finish work a command from outside it ended ([`vectorcraft_tools::Tool::after_command`]):
     /// the Type tool and the Eyedropper clear a character range whose text is no longer selected,
+    /// the Selection tool and the Type tools drop text loaded from the port of type that is gone,
     /// the Curvature Circle tool lets the pointer reach its circles after Deselect or a selection change, and
     /// Direct Selection lets go of the points it picked, pressed or drags on a blend's spine whose points got other
     /// numbers.
@@ -3168,12 +3177,11 @@ impl Session {
         if self.field_preview_open() && self.active().is_some_and(|st| st.interaction.as_ref().is_some_and(|it| *it.selection == st.selection)) {
             return;
         }
-        let circle = self.tool.id() == vectorcraft_tools::curvature_circle::ID;
-        // A preview can still be canceled: these two hear of it when it commits.
-        let after_commit = circle || self.tool.holds_numbered_points();
+        // A preview can still be canceled: these tools hear of it when it commits.
+        let after_commit = self.tool_hears_commits();
         if self.in_tool_actions
             || (after_commit && (self.previewing || self.in_interaction()))
-            || (!after_commit && !self.tool.wants_text() && self.tool.id() != "eyedropper")
+            || !(after_commit || self.tool.wants_text() || self.tool.id() == "eyedropper")
         {
             return;
         }
@@ -3185,6 +3193,13 @@ impl Session {
         if let Err(e) = self.apply_actions(acts) {
             log::warn!("ending the text edit: {e}");
         }
+    }
+
+    /// Reports whether the tool hears preview commits, counting loaded text only outside a command batch.
+    pub(crate) fn tool_hears_commits(&self) -> bool {
+        self.tool.id() == vectorcraft_tools::curvature_circle::ID
+            || self.tool.holds_numbered_points()
+            || (self.depth == 0 && self.tool.holds_loaded_text())
     }
 
     /// Let the Curvature Circle tool reach the circles it drew after Deselect.
@@ -3233,9 +3248,11 @@ impl Session {
     /// Tell the active tool that `edit.undo` or `edit.redo` ran, on its own or as a step of
     /// `command.batch`, so the Type tool puts the caret where the step changed the text; or that a
     /// `command.batch` began, ended or was rolled back (`batch.begin`, `batch.end`,
-    /// `batch.rollBack`), so the Type tool puts back what its Undo and Redo steps changed when it fails.
+    /// `batch.rollBack`), so the Type tool puts back what its steps changed when it fails. A Type tool
+    /// hears of batches with no type being edited too: a step can end the edit.
     pub(crate) fn notify_text_tool(&mut self, what: &str) {
-        if self.in_tool_actions || (!self.tool.wants_text() && self.tool.id() != "eyedropper") {
+        let batch = what.starts_with("batch.") && holds_text_selection(self.tool.id());
+        if self.in_tool_actions || !(batch || self.tool.wants_text() || self.tool.id() == "eyedropper") {
             return;
         }
         self.with_tool_cx(self.last_view, |t, cx| t.notify(cx, what));

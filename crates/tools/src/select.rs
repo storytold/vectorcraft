@@ -2498,6 +2498,18 @@ impl Tool for SelectionTool {
         !matches!(self.state, State::Idle) || self.guide.busy()
     }
 
+    fn holds_loaded_text(&self) -> bool {
+        matches!(self.state, State::Loaded(text) if !text.pressed()) && !self.guide.busy()
+    }
+
+    /// Text loaded from a port is dropped when a command took away the type it came from.
+    fn after_command(&mut self, cx: &ToolContext) -> Vec<Action> {
+        if matches!(self.state, State::Loaded(text) if !text.has_source(cx)) {
+            self.state = State::Idle;
+        }
+        vec![]
+    }
+
     fn keeps_cmd_press(&self, cx: &ToolContext, p: Point, mods: Mods) -> bool {
         pattern_link_press(cx, p, mods)
     }
