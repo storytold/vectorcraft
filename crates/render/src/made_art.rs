@@ -48,7 +48,8 @@ fn queue_within(objects: usize) -> u64 {
 pub(crate) struct Queued {
     /// About how many squares of [`TILE`] pixels it holds: those that the edges drawn into it cross
     /// ([`tiles_crossed`]), and those that the pixmaps it paints with cover, but for the largest one.
-    /// One pixmap painted many times then never fills the context, however large it is.
+    /// The pixels of one pixmap painted many times then never fill the context, however large it is.
+    /// Its edges count each time.
     tiles: u64,
     /// The addresses of the pixmaps counted. The context holds each until it is rendered, and
     /// holds one that it paints with again only once.
@@ -1356,20 +1357,23 @@ mod tests {
     /// around them is drawn again, with the same pixels.
     #[test]
     fn copies_of_one_image_are_rendered_in_parts() {
-        let copies = |opacity: f32| {
+        let copies = |opacity: f32, rotate: f64| {
+            let moves = serde_json::json!({"moveH": 4, "moveV": 3, "rotate": rotate, "copies": 12});
             page(|d| {
                 let mut n = square(d, (3.3, 5.2), 30.0, Color::rgb8(200, 120, 0));
                 n.opacity = opacity;
                 n.appearance.effects.push(effect("rasterize", serde_json::json!({"useDocumentResolution": false, "resolution": 72})));
-                n.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 4, "moveV": 3, "copies": 12})));
+                n.appearance.effects.push(effect("distort.transform", moves));
                 vec![n]
             })
         };
-        for (opacity, layers) in [(1.0, 0), (0.5, 1)] {
-            let ([whole, parts], (queues, redrawn)) = whole_and_in_parts(&copies(opacity), Affine::IDENTITY, &RenderOptions::default());
-            assert!(queues >= 4, "opacity {opacity}: rendered {queues} times");
-            assert_eq!(redrawn, layers, "opacity {opacity}");
-            assert!(parts.0.pixels == whole.0.pixels, "opacity {opacity}");
+        // The second Transform effect turns its copies off the pixel grid.
+        for (opacity, rotate, layers) in [(1.0, 0.0, 0), (1.0, 5.0, 0), (0.5, 0.0, 1)] {
+            let what = format!("opacity {opacity}, rotated {rotate}");
+            let ([whole, parts], (queues, redrawn)) = whole_and_in_parts(&copies(opacity, rotate), Affine::IDENTITY, &RenderOptions::default());
+            assert!(queues >= 4, "{what}: rendered {queues} times");
+            assert_eq!(redrawn, layers, "{what}");
+            assert!(parts.0.pixels == whole.0.pixels, "{what}");
         }
     }
 

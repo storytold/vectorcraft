@@ -229,13 +229,13 @@ impl Default for LiveCache {
             expanded: FrameCache::new(lru::made_budget(lru::LIVE_BUDGET), 256),
             meshes: FrameCache::new(lru::MESH_BUDGET, 256),
             walks: FrameCache::new(lru::WALK_BUDGET, 256),
-            distorted: FrameCache::new(lru::LIVE_BUDGET, 256),
+            distorted: FrameCache::new(lru::made_budget(lru::LIVE_BUDGET), 256),
             three_d: FrameCache::new(lru::WALK_BUDGET, 256),
             separated: FrameCache::new(lru::made_budget(lru::LIVE_BUDGET), 256),
             images: None,
-            widened: FrameCache::new(lru::LIVE_BUDGET, 256),
-            warp_images: FrameCache::new(lru::LIVE_BUDGET, 8),
-            warp_edges: FrameCache::new(lru::LIVE_BUDGET, 8),
+            widened: FrameCache::new(lru::made_budget(lru::LIVE_BUDGET), 256),
+            warp_images: FrameCache::new(lru::made_budget(lru::LIVE_BUDGET), 8),
+            warp_edges: FrameCache::new(lru::made_budget(lru::LIVE_BUDGET), 8),
             #[cfg(test)]
             evaluated: 0,
             #[cfg(test)]

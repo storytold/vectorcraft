@@ -929,7 +929,7 @@ impl Renderer {
     /// pixels of a frame through the same view ([`PixelEntry::shown`]) is drawn instead, made again
     /// for a frame it does not serve, which includes every frame panned by part of a pixel from
     /// the one it was made for ([`ViewCrop::serves`]).
-    /// A copy that alone exceeds [`FX_RASTER_BUDGET`] is not made; the raster draws scaled. When
+    /// A copy that alone exceeds [`fx_raster_budget`] is not made; the raster draws scaled. When
     /// the cache exceeds its budget, [`Self::trim_fx_rasters`] replaces a frame's whole rasters
     /// with their view copies before it evicts that frame's entries, least recently drawn frames
     /// first.
@@ -1337,7 +1337,7 @@ impl Renderer {
         d
     }
 
-    /// Trim the shadow and filtered-content entries to `budget` bytes ([`FX_RASTER_BUDGET`]), one
+    /// Trim the shadow and filtered-content entries to `budget` bytes ([`fx_raster_budget`]), one
     /// frame stamp at a time from the least recently drawn: replace that stamp's whole rasters that
     /// have view copies with those copies, then, while the entries still exceed the budget, evict
     /// that stamp's entries, reduced ones included. The CMY and K entries of one content are paired
