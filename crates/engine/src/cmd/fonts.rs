@@ -3474,7 +3474,7 @@ mod tests {
         members.retain(|n| n.is_compound_shape());
         let mut shape = members.pop().unwrap();
         let black = Paint::solid(vectorcraft_doc::color::Color::BLACK);
-        Arc::make_mut(&mut shape).appearance = vectorcraft_doc::Appearance::basic(black, Paint::None, 0.0);
+        Arc::make_mut(&mut shape).appearance = vectorcraft_doc::Appearance::basic(black, Paint::None, 0.0).into();
         let id = doc.alloc_id();
         let set = Node::new(id, NodeKind::Group { children: vec![mask, shape], clip: true });
         Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(set));
