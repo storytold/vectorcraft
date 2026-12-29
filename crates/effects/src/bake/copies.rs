@@ -435,8 +435,16 @@ pub(super) fn adjusted(d: &mut Document, n: &Node, symbol_art: Option<Node>) -> 
     })
 }
 
+/// Report an effect left incomplete in the art that is kept, when it is `incomplete`.
+fn note_incomplete(incomplete: bool) {
+    if incomplete {
+        crate::note_incomplete_effect();
+    }
+}
+
 /// `n` baked by `bake` in `d`, with its copies counted, or without them when they don't fit
-/// ([`with_copied_anchor_limit`]).
+/// ([`with_copied_anchor_limit`]). An effect left incomplete in the form that is dropped is not
+/// reported ([`crate::try_whole_effects`]).
 pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -> Option<Node>) -> Option<Node> {
     if INSIDE.get() || COUNTING.with(|c| c.borrow().is_none()) || holds_members(n) {
         return bake(d);
@@ -454,9 +462,10 @@ pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -
         return bake(d);
     };
     let (first_id, spent) = (d.peek_next_id(), Spent::now());
-    let ((baked, made), images) = noting_images(d, |d| with_copy_room_of(room, limit, || bake(d)));
+    let (((baked, made), images), incomplete) = crate::trial_effects(|| noting_images(d, |d| with_copy_room_of(room, limit, || bake(d))));
     if !made.copied && !made.cut {
         counting(|c| c.keep(object, Some(Held::default())));
+        note_incomplete(incomplete);
         return baked;
     }
     // The form without copies is baked in the document as it was, which is put back rather than copied
@@ -465,9 +474,9 @@ pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -
     let images: BTreeMap<_, _> = images.iter().filter_map(|key| d.images.remove_entry(key)).collect();
     d.take_back_ids(first_id);
     spent.put_back();
-    let (plain, plain_images) = {
+    let ((plain, plain_images), plain_incomplete) = {
         let _masks = FreshMasks::enter();
-        noting_images(d, |d| without_copies(|| bake(d)))
+        crate::trial_effects(|| noting_images(d, |d| without_copies(|| bake(d))))
     };
     // Both are counted with the images of both: a key is made from the content of its image.
     let whole_images: HashSet<String> = images.keys().cloned().collect();
@@ -494,6 +503,7 @@ pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -
         }
         c.keep(object, copies);
     });
+    note_incomplete(if copies.is_some() { incomplete } else { plain_incomplete });
     // What the form that is dropped added to the document goes with it.
     if copies.is_none() {
         for key in whole_images.difference(&plain_images) {

@@ -7258,6 +7258,40 @@ fn copies_in_the_mask_of_a_plain_path_stay_within_the_anchor_limit() {
     assert_eq!(baked(11), (8, true));
 }
 
+/// A path that Simplify takes alone, and not with a copy of it, reports the incomplete effect when the
+/// copy is kept, and not when the path is baked without it.
+#[test]
+fn only_the_form_kept_with_or_without_copies_reports_an_incomplete_effect() {
+    let points: Vec<Point> = (0..crate::addons::path::MAX_SIMPLIFY_ANCHORS * 3 / 5).map(|i| Point::new(i as f64, 0.0)).collect();
+    let line = craft_geom::PathData::single(craft_geom::SubPath::polyline(&points, false));
+    let mut n = Node::path(NodeId(100), line, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0));
+    n.appearance.effects = vec![fx("distort.transform", json!({"moveV": 20.0, "copies": 1})), fx(crate::addons::path::SIMPLIFY, json!({}))];
+    let d = doc_with(n);
+    for (limit, left_out) in [(usize::MAX, false), (points.len() / 2, true)] {
+        let ((_, copies), incomplete) = crate::noting_incomplete_effects(|| with_copied_anchor_limit(limit, || bake_document(&d)));
+        assert_eq!((copies.left_out, incomplete), (left_out, !left_out), "room for {limit}");
+    }
+}
+
+/// An incomplete effect is reported when the anchor limit drops the copies, or when a Transform
+/// cannot make its first copy within the geometry reach limit.
+#[test]
+fn incomplete_effects_are_reported_when_no_copies_are_kept() {
+    let reach = crate::distort::MAX_REACH;
+    let cases = [(0.0, 1, true), (reach - 15.0, usize::MAX, false)];
+    for (x, limit, left_out) in cases {
+        let path = shapes::rectangle(Rect::new(x, 0.0, x + 10.0, 10.0));
+        let mut n = Node::path(NodeId(100), path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        n.appearance.effects.push(fx("distort.transform", json!({"moveH": 20.0, "copies": 1})));
+        if left_out {
+            n.appearance.effects.push(fx("plugin.test.effects.absent", json!({})));
+        }
+        let d = doc_with(n);
+        let ((_, copies), incomplete) = crate::noting_incomplete_effects(|| with_copied_anchor_limit(limit, || bake_document(&d)));
+        assert_eq!((copies.anchors, copies.left_out, incomplete), (0, left_out, true), "room for {limit}");
+    }
+}
+
 /// A group whose copies don't fit is baked without those of its type too, and with them when they do.
 #[test]
 fn type_in_a_group_is_copied_only_with_the_rest_of_the_group() {

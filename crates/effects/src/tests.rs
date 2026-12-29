@@ -1529,8 +1529,13 @@ fn an_evaluation_of_whole_effects_reports_one_left_incomplete() {
     let long = PathData::single(SubPath::polyline(&zigzag, false));
     let far = square.transformed(Affine::translate((1e13, 0.0)));
     let endless = PathData::single(SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(1e9, 0.0)], false));
+    // Overlapping squares too complex to offset together.
+    let squares = (0..300).map(|i| shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0) + kurbo::Vec2::splat(f64::from(i) * 0.1)));
+    let stacked = PathData::new(squares.flat_map(|p| p.subpaths).collect());
     let (all, few) = (Budget::EFFECTS, Budget { anchors: 10, lines: usize::MAX });
     for (effect, path, budget, whole) in [
+        (fx("path.offsetPath", json!({"offset": 5, "joins": "round"})), &square, all, true),
+        (fx("path.offsetPath", json!({"offset": 5, "joins": "round"})), &stacked, all, false),
         (fx("distort.transform", json!({"copies": 3, "moveH": 20})), &square, all, true),
         (fx("distort.transform", json!({"copies": 3, "moveH": 20})), &square, few, false),
         (fx("distort.transform", json!({"copies": 3, "moveH": 20, "objects": false})), &square, few, true),
@@ -1573,6 +1578,33 @@ fn an_incomplete_effect_fails_only_the_evaluation_it_is_in() {
     assert!(!crate::whole_effects_failed(), "nothing requires whole effects");
     assert_eq!(crate::trial_effects(draw), (square.clone(), false), "nothing requires whole effects");
     assert_eq!(crate::try_whole_effects(|| ()), Ok(()), "nothing is left from the calls before");
+}
+
+/// An evaluation with an incomplete effect runs again as it is drawn, also when only a measurement in
+/// it was incomplete, which is not reported. One whose effects are whole runs once.
+#[test]
+fn incomplete_effects_are_noted_with_what_is_drawn() {
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+    let absent = [fx("plugin.test.effects.absent", json!({}))];
+    let offset = [fx("path.offsetPath", json!({"offset": 5}))];
+    // The effect, whether it is only measured, then whether the last run requires whole effects, how
+    // many runs there are, and whether an incomplete effect is reported.
+    for (effect, measured, want) in [(&absent, false, (false, 2, true)), (&absent, true, (false, 2, false)), (&offset, false, (true, 1, false))] {
+        let mut runs = 0;
+        let run = || {
+            runs += 1;
+            let draw = || within(effect, &square, Budget::EFFECTS);
+            if measured {
+                crate::measuring_effects(draw)
+            } else {
+                draw()
+            };
+            crate::requires_whole_effects()
+        };
+        let (strict, incomplete) = crate::noting_incomplete_effects_as_drawn(run);
+        assert_eq!((strict, runs, incomplete), want, "{effect:?}, measured {measured}");
+    }
+    assert!(!crate::requires_whole_effects(), "nothing requires whole effects afterward");
 }
 
 /// An effect that the steps left for 3D geometry refuse is reported as incomplete, whichever of its

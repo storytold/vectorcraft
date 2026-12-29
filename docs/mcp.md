@@ -15921,8 +15921,9 @@ no stroke was too complex to outline.
 Expand and legacy `.ai` export also report this reason when their appearance expansion step skips an object.
 Expand Appearance also keeps an object as it is, with its effects, when a geometry effect on it or in it can't be
 applied in full: the result passes VectorCraft's own limits (2 million anchors or 8 million lines drawn, fewer for
-Pathfinder, Trap, Dashes and Simplify), a Transform effect can't make all the copies it asks for, a live-effect plug-in
-fails, is missing or is turned off, or a linked opacity mask can't take the effect. Effects that space their points
+Pathfinder, Trap, Dashes and Simplify), a path is too complex for Offset Path, a Transform effect can't make all the
+copies it asks for, a live-effect plug-in fails, is missing or is turned off,
+or a linked opacity mask can't take the effect. Effects that space their points
 further apart to stay within the limits, such as Roughen and Zig Zag, count as applied in full. A group with such an
 effect of its own stays whole. If other objects expand, the
 result includes "Expand Appearance left some objects as they were because a geometry effect could not be applied in
@@ -24264,6 +24265,9 @@ or in `options` (`file.formatOptions {format}` lists them with their values):
   artboard of the app's view when the app saves or exports the file, otherwise the artboard the document opened on (the
   active artboard of the `.ai` file it was opened from), else the first. A `.ai` file read from its editing copy
   opens on that artboard, and so does a `.ai` file restored from the native document it carries.
+- The editing copy of a `.ai`, `.ait` or `.eps` file holds the art that live effects make where it can't hold the
+  effects. When such an effect could not be applied in full, as a Pathfinder effect on art past its limit or one whose
+  plug-in is missing, the art holds what could be applied, and `warnings` says so.
 
 File → Save As asks for these in the save options dialog (VectorCraft Options) after the save panel, and Save a Copy
 does too for a `.ai` file; Save, Save a Copy to a native file and Save as Template reuse the options as last saved (or Use Compression).

@@ -1556,6 +1556,9 @@ thread_local! {
     /// Whether the current caller requires whole geometry effects, and whether one was left
     /// incomplete.
     static EFFECT_INCOMPLETE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// How many times an effect was left incomplete on this thread where whole effects are required,
+    /// in trials and measurements too ([`noting_incomplete_effects_as_drawn`]).
+    static INCOMPLETE_NOTES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 /// A geometry effect that could not be applied in full ([`try_whole_effects`]).
@@ -1581,8 +1584,8 @@ fn with_effect_state<T>(state: Option<bool>, evaluate: impl FnOnce() -> T) -> (T
 
 /// Evaluate live geometry for an edit that replaces the effects with what they make. `Err` when a
 /// geometry effect in it could not be applied in full: its result passed the geometry budget, a
-/// Transform effect made fewer copies than it asks for, a live-effect plug-in failed, is missing or
-/// is turned off, or an object's linked opacity mask could not take the effect with it. Copies left out
+/// Transform effect made fewer copies than it asks for, a path was too complex for Offset Path, a
+/// live-effect plug-in failed, is missing or is turned off, or an object's linked opacity mask could not take the effect with it. Copies left out
 /// because a writer has no room for them ([`vectorcraft_doc::live::copies_left_out`]) don't count.
 /// `Err` as well when the steps counted pass those left for 3D geometry
 /// ([`vectorcraft_three_d::within_geometry_work`]).
@@ -1596,6 +1599,24 @@ pub fn try_whole_effects<T>(evaluate: impl FnOnce() -> T) -> Result<T, Incomplet
 pub fn noting_incomplete_effects<T>(evaluate: impl FnOnce() -> T) -> (T, bool) {
     let (output, state) = with_effect_state(Some(false), evaluate);
     (output, state == Some(true))
+}
+
+/// What `evaluate` draws outside an evaluation that requires whole effects, and whether an effect in it
+/// was left incomplete. [`noting_incomplete_effects`] can leave out effects that follow an incomplete
+/// one, which are drawn otherwise, so `evaluate` runs a second time, without that requirement, when an
+/// effect in it was incomplete, also in a trial or a measurement ([`measuring_effects`]). The flag
+/// comes from the first run. An effect incomplete only in a measurement causes a second run and
+/// gives `false`. Each run of `evaluate` must start from the same input. Both runs count toward an
+/// enclosing limit on 3D geometry ([`vectorcraft_three_d::within_geometry_work`]), so it is for callers
+/// without one, such as a file save.
+pub fn noting_incomplete_effects_as_drawn<T>(mut evaluate: impl FnMut() -> T) -> (T, bool) {
+    let notes = INCOMPLETE_NOTES.get();
+    let (output, incomplete) = noting_incomplete_effects(&mut evaluate);
+    if !incomplete && INCOMPLETE_NOTES.get() == notes {
+        return (output, false);
+    }
+    drop(output);
+    (with_effect_state(None, evaluate).0, incomplete)
 }
 
 /// Is this thread evaluating an edit that requires whole geometry effects ([`try_whole_effects`])?
@@ -1614,6 +1635,7 @@ pub fn whole_effects_failed() -> bool {
 /// whole effects ([`try_whole_effects`]); nothing outside one.
 pub fn note_incomplete_effect() {
     if requires_whole_effects() {
+        INCOMPLETE_NOTES.set(INCOMPLETE_NOTES.get().wrapping_add(1));
         EFFECT_INCOMPLETE.set(Some(true));
     }
 }
@@ -1660,8 +1682,11 @@ fn apply_unchecked(id: &str, p: &Value, path: &PathData, b: Rect, ctx: &GeomCont
             match crate::offset_filled(path, ctx.rule, off, join(p, "joins"), num(p, "miterLimit", 4.0).clamp(1.0, 500.0)) {
                 Ok(offset) => offset,
                 Err(craft_pathops::PathOpsError::NonFinite) => PathData::default(),
-                // A path too complex to offset stays as it is (#4145).
-                Err(_) => path.clone(),
+                // A path too complex to offset stays as it is (#4145), and the effect is incomplete.
+                Err(_) => {
+                    note_incomplete_effect();
+                    path.clone()
+                }
             }
         }
         // Outline Object returns the geometry unchanged. Type reaches every geometry effect as its
