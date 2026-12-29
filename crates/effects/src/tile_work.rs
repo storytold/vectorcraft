@@ -46,7 +46,8 @@ impl PeriodCopies {
         })
     }
 
-    /// Whether the period needs more tile positions than a fill places.
+    /// Whether the copies in the period aren't looked for: that takes more tile positions than a fill
+    /// places, or the art is too far away to number them ([`PatternDef::exceeds_tile_limit`]).
     pub fn refused(&self, def: &PatternDef) -> bool {
         self.copies(def).is_none()
     }

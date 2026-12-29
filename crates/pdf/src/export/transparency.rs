@@ -1251,8 +1251,12 @@ impl<'s, 'a> Search<'s, 'a> {
             PaintTransforms::Rebased => (rebased(), rebased()),
         };
         let at = At { in_brush: false, ..at };
-        if (tiling || rebased_tiling) && (self.tiles(def, Tiles::Cell, at) || (self.ex.may_be_one_paint(def) && self.stand_in(def, opacity))) {
-            return true;
+        if tiling || rebased_tiling {
+            // A cell whose copies aren't looked for is never written.
+            let cell = !self.ex.period_copies.refused(def) && self.tiles(def, Tiles::Cell, at);
+            if cell || (self.ex.may_be_one_paint(def) && self.stand_in(def, opacity)) {
+                return true;
+            }
         }
         let blending = self.sought != Sought::Transparency;
         // Search tile instances if neither transform writes a tiling pattern, or if only one does
@@ -1574,12 +1578,21 @@ mod tests {
             let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
             doc.patterns.push(PatternDef { tile, ..PatternDef::new(name, vec![Arc::new(art)]) });
         }
+        // The cell of the last one is never written: only the color of its first object is.
+        let art = [false, true].map(|overprint| {
+            let area = shapes::rectangle(Rect::new(0.0, 0.0, 6_000.0, 6_000.0));
+            let mut art = Node::path(NodeId(0), area, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+            art.appearance.fill_mut().unwrap().overprint = overprint;
+            Arc::new(art)
+        });
+        doc.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("Refused", art.to_vec()) });
         let settings = crate::PdfSettings::default();
         let mut ex = Exporter::new(&doc, &settings);
         ex.overprint = true;
         let mut search = Search::new(&ex, Sought::Mixing, vectorcraft_doc::MAX_SYMBOL_NODES);
-        let mixes = ["Near", "Wide"].map(|name| search.paint(&Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY }, 1.0, At::default()));
-        assert_eq!(mixes, [false, true]);
+        let mixes =
+            ["Near", "Wide", "Refused"].map(|name| search.paint(&Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY }, 1.0, At::default()));
+        assert_eq!(mixes, [false, true, false]);
     }
 
     /// Art past the PDF number limits in the cell of a tiling pattern may be drawn already placed, so
