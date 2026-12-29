@@ -3160,6 +3160,29 @@ fn a_probe_returns_work_and_leaves_effects_complete() {
     });
 }
 
+/// Measuring an instance requires room for its symbol's art, masks, and enclosing group.
+#[test]
+fn an_instance_probe_checks_room_without_spending_or_refusing_work() {
+    use vectorcraft_doc::live::{generation_refusals, reserve_placement_work, with_inner_placement_work};
+
+    let art = masked_by(square_at_100(), white_square(4), true);
+    let needed = art.count_with_masks() + 1;
+    let doc = doc_with_symbols(vec![("s", art)]);
+    let instance = with_effect(instance_of(6, "s"), offset_10());
+    for (remaining, fits) in [(needed - 1, false), (needed, true)] {
+        let mut left = remaining + 1;
+        let made = with_inner_placement_work(&mut left, || {
+            assert!(reserve_placement_work(|| 1));
+            let refusals = generation_refusals();
+            assert_eq!(placed_member_has_room(Some(&doc), &instance), fits);
+            assert_eq!(generation_refusals(), refusals);
+            assert!(reserve_placement_work(|| remaining));
+            ((), 0)
+        });
+        assert_eq!(made, Some(((), 0)));
+    }
+}
+
 /// An instance with effects of its own is drawn with the changes it makes to its dynamic symbol: the
 /// second square of the symbol is red in it.
 #[test]

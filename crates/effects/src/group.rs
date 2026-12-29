@@ -4798,18 +4798,24 @@ fn draw_members(doc: Option<&Document>, n: &mut Node, masks: bool) {
     }
 }
 
+/// Is there room to measure the art of `n` for image placement?
+fn placed_member_has_room(doc: Option<&Document>, n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Image(_) => DrawnPlaced::has_image_room(crate::reshape::image_art_nodes(n)),
+        NodeKind::SymbolInstance { symbol, .. } if vectorcraft_doc::live::counts_work() => {
+            doc.is_some_and(|doc| probing_art(|| vectorcraft_doc::live::reserve_placement_work(|| source_nodes(doc, symbol))))
+        }
+        _ => DrawnPlaced::has_room(1) && doc.and_then(|doc| crate::reshape::instance_art_nodes(doc, n)).is_some_and(DrawnPlaced::has_room),
+    }
+}
+
 /// Replace `c`, an image or symbol instance with geometry effects of its own, by the art it draws
 /// ([`drawn_image`], [`drawn_instance`]). When its Transform effects place its Rasterize image and the
 /// effects around it only move that image, the art names a place for `c`
 /// ([`crate::member_images::name_own_images`]).
 fn draw_placed_member(doc: Option<&Document>, c: &mut Arc<Node>, masks: bool) {
     let n: &Node = c;
-    // Without it, [`drawn_image`] and [`drawn_instance`] refuse the art.
-    let room = || match &n.kind {
-        NodeKind::Image(_) => DrawnPlaced::has_image_room(crate::reshape::image_art_nodes(n)),
-        _ if vectorcraft_doc::live::counts_work() => true,
-        _ => DrawnPlaced::has_room(1) && doc.and_then(|doc| crate::reshape::instance_art_nodes(doc, n)).is_some_and(DrawnPlaced::has_room),
-    };
+    let room = || placed_member_has_room(doc, n);
     let images = crate::member_images::own_images(doc, n, room);
     let draw = || {
         replaced(n, || {
@@ -4912,6 +4918,11 @@ fn drawn_image(doc: Option<&Document>, n: &Node, masks: bool) -> Option<Node> {
     fits.then_some(art)
 }
 
+/// The symbol's art, including masks, and the group that holds it for the instance.
+fn source_nodes(doc: &Document, symbol: &str) -> usize {
+    doc.symbols.iter().find(|s| s.name == symbol).map_or(0, |s| s.art.count_with_masks().saturating_add(1))
+}
+
 /// The art of symbol instance `n` with its own geometry effects, if it has any, applied
 /// ([`crate::reshape::drawn_object_art`]), its linked opacity mask drawn as those of other members are
 /// ([`has_undrawn_mask`]). The art that its symbol places counts toward the total of
@@ -4960,9 +4971,7 @@ fn drawn_instance(doc: &Document, n: &Node, masks: bool) -> Option<Node> {
     if !fits(nodes, false) {
         return None;
     }
-    // The symbol's art goes in a group for the instance.
-    let source_nodes = || doc.symbols.iter().find(|s| s.name == *symbol).map_or(0, |s| s.art.count_with_masks().saturating_add(1));
-    if work && !vectorcraft_doc::live::reserve_placement_work(source_nodes) {
+    if work && !vectorcraft_doc::live::reserve_placement_work(|| source_nodes(doc, symbol)) {
         return None;
     }
     let images = DRAWN_IMAGES.get();
