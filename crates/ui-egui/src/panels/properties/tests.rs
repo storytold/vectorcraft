@@ -2451,7 +2451,7 @@ fn a_clamped_liquify_intensity_reports_the_range() {
     panel.key(Key::Enter, Modifiers::NONE);
     let env = Env::of_root(panel.ctx());
     let percent = |value| env.units().text(UnitKind::Percent, value, 0..=0);
-    let expected = env.words::<TextWords>().range_integer.fill(&[("low", &percent(1.0)), ("high", &percent(100.0))]);
+    let expected = env.words::<TextWords>().range_integer.fill(&[("low", &percent(0.0)), ("high", &percent(100.0))]);
     assert_eq!(tool_option(&panel, "scallop", "intensity").as_f64(), Some(1.0));
     assert_eq!(panel.app().ui.status, expected);
 }

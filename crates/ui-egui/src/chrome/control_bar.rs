@@ -24,11 +24,11 @@ use crate::panels::stroke as stroke_panel;
 /// The ranks of the Control bar's members. A narrow bar drops the lowest rank first and, within a rank, the
 /// member that comes last; a row with no rank never leaves by rank.
 pub(crate) mod rank {
-    /// The fields of the selected live shapes with the Selection tool. They leave before every other member.
-    /// Use the shape's own tool to reach them, including for spirals and 3D boxes.
-    pub const SHAPE: u8 = 0;
-    /// Keep Bounding Box Square to the Page, which leaves after [`SHAPE`] and before every other member: the Transform
-    /// link's panel and the View menu also have it.
+    /// The other fields of the selected live shapes with the Selection tool (arc, roundness, Reset), the last field
+    /// first. They leave before every other member; the shape's own tool shows them too.
+    pub const SHAPE_DETAIL: u8 = 0;
+    /// Keep Bounding Box Square to the Page, which leaves after [`SHAPE_DETAIL`] and before every other member: the
+    /// Transform link's panel and the View menu also have it.
     pub const SQUARE_BOX: u8 = 1;
     /// The Select Similar button and its menu: the first to leave after [`SQUARE_BOX`].
     pub const SELECT_SIMILAR: u8 = 2;
@@ -58,14 +58,18 @@ pub(crate) mod rank {
     /// The Opacity link and field: they leave before the groups, so the narrower Style link and chip after them
     /// can show without them.
     pub const OPACITY: u8 = 11;
+    /// The main fields of the selected live shapes with the Selection tool: corner radii, points or sides with the
+    /// star's ratio, a spiral's segments and a 3D box's angles. They leave before the reference point, the Align buttons
+    /// and the X/Y and Width/Height fields.
+    pub const SHAPE: u8 = 12;
     /// The inline reference point for an object, or the full set of artboard fields.
-    pub const FIELDS: u8 = 12;
+    pub const FIELDS: u8 = 13;
     /// The ordinary control groups, including the object's X/Y fields.
-    pub const GROUP: u8 = 13;
+    pub const GROUP: u8 = 14;
     /// The object's Width, Height and aspect ratio lock.
-    pub const SIZE: u8 = 14;
+    pub const SIZE: u8 = 15;
     /// The Envelope mode buttons keep the way back to editing the envelope or its contents.
-    pub const EDIT_MODE: u8 = 15;
+    pub const EDIT_MODE: u8 = 16;
 }
 
 /// An anchor button: icon, tooltip, command and the convert command's `to`.

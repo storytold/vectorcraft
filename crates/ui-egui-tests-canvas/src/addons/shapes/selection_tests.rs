@@ -211,10 +211,18 @@ fn a_mode_change_keeps_the_slices_angles_and_undoes_both_shapes() {
     assert_eq!([arc(&panel, a), arc(&panel, b)], opening);
 }
 
+/// Chooses `tool`; the 3D Box tool, which keeps the arc options, is set to draw ellipses.
+fn choose_for_ellipses(app: &mut VectorcraftApp, tool: &str) {
+    app.run("tool.select", json!({ "tool": tool })).unwrap();
+    if tool == "box3d" {
+        app.run("tool.setOption", json!({"key": "shape", "value": "ellipse"})).unwrap();
+    }
+}
+
 #[test]
 fn editing_a_slice_with_its_tool_sets_the_mode_for_future_shapes() {
     let (mut app, [id]) = drawn([("addon.shapes.ellipse", json!({"x": 20, "y": 20, "width": 100, "height": 60, "endAngle": 90, "arcMode": "pie"}))]);
-    app.run("tool.select", json!({"tool": "ellipse"})).unwrap();
+    choose_for_ellipses(&mut app, "box3d");
     assert_eq!(app.session.tool_options()["arcMode"], "whole");
     let mut panel = bar(app);
     select(&mut panel, &[id]);
@@ -225,12 +233,12 @@ fn editing_a_slice_with_its_tool_sets_the_mode_for_future_shapes() {
     assert_eq!(tool["arcEnd"].as_f64(), Some(135.0));
 }
 
-/// Returning a Start scrub to its opening angle leaves the ellipse whole with either tool.
+/// Returning a Start scrub to its opening angle leaves the ellipse and the tool's arc mode whole with each tool.
 #[test]
 fn a_scrub_back_to_the_start_leaves_an_ellipse_whole() {
-    for tool in ["ellipse", "selection"] {
+    for tool in ["box3d", "ellipse", "selection"] {
         let (mut app, [id]) = drawn([("addon.shapes.ellipse", json!({"x": 20, "y": 20, "width": 100, "height": 60}))]);
-        app.run("tool.select", json!({ "tool": tool })).unwrap();
+        choose_for_ellipses(&mut app, tool);
         let mut panel = bar(app);
         select(&mut panel, &[id]);
         let before = steps(&panel);
@@ -241,7 +249,7 @@ fn a_scrub_back_to_the_start_leaves_an_ellipse_whole() {
         panel.release();
         assert_eq!(arc(&panel, id), ((0.0, 360.0), EllipseMode::Whole), "{tool}");
         assert_eq!(steps(&panel), before, "{tool}");
-        assert_eq!(panel.app().session.tool_options_of("ellipse")["arcMode"], "whole", "{tool}");
+        assert_eq!(panel.app().session.tool_options_of("box3d")["arcMode"], "whole", "{tool}");
     }
 }
 
@@ -394,23 +402,41 @@ fn whole_bar(shape: (&'static str, Value), width: f32) -> Panel {
     panel
 }
 
-/// A Control bar short of room leaves the shape's fields out before Selection Options, the last field first.
+/// A Control bar short of room leaves the shape's other fields out before every other member, then Selection Options
+/// and Opacity, then the shape's main fields, and X and Width after them.
 #[test]
-fn a_narrow_bar_leaves_the_shape_fields_out_first() {
+fn a_narrow_bar_keeps_the_shapes_main_fields_over_opacity() {
     let mut panel = whole_bar(star(100.0, 5), 3000.0);
-    assert!(panel.shows("Reset") && panel.shows("Selection Options"), "a wide bar shows every member");
-    let (mut only_the_last_left, mut every_field_left) = (false, false);
+    let field = |panel: &Panel, name: &str| panel.shows_role(name, Role::SPIN_BUTTON);
+    assert!(panel.shows("Reset") && panel.shows("Selection Options") && panel.shows("Opacity:"), "a wide bar shows every member");
+    assert!(field(&panel, "X position") && field(&panel, "Width"));
+    let (mut main_alone, mut main_left) = (false, false);
     for width in (300_u16..3000).rev().step_by(50) {
         panel.room(vec2(f32::from(width), 300.0));
         panel.frame();
         panel.frame();
-        let (points, last, menu) = (panel.shows_role("Points", Role::SPIN_BUTTON), panel.shows("Reset"), panel.shows("Selection Options"));
-        assert!(menu || !points, "{width}: Selection Options left before the shape's fields");
-        assert!(points || !last, "{width}: Points left before Reset");
-        only_the_last_left |= points && !last;
-        every_field_left |= menu && !points;
+        let (points, ratio, reset) = (field(&panel, "Points"), field(&panel, "Ratio"), panel.shows("Reset"));
+        let (options, opacity) = (panel.shows("Selection Options"), panel.shows("Opacity:"));
+        assert!(options || !reset, "{width}: Selection Options left before Reset");
+        assert!(ratio || !(options || opacity), "{width}: Ratio left before Selection Options or Opacity");
+        assert!(points || !ratio, "{width}: Points left before Ratio");
+        assert!(field(&panel, "X position") || !points, "{width}: X left before Points");
+        assert!(field(&panel, "Width") || !points, "{width}: Width left before Points");
+        main_alone |= points && ratio && !opacity;
+        main_left |= !points && field(&panel, "Width");
     }
-    assert!(only_the_last_left && every_field_left);
+    assert!(main_alone && main_left);
+}
+
+/// The widths of common screens show the main field of a selected shape beside its X, Y, Width and Height.
+#[test]
+fn a_laptop_wide_bar_shows_the_shapes_main_field() {
+    for (shape, name) in [(star(100.0, 5), "Points"), (rectangle(20.0, [4.0; 4]), "Radius")] {
+        let panel = whole_bar(shape, 1728.0);
+        for name in [name, "X position", "Width"] {
+            assert!(panel.shows_role(name, Role::SPIN_BUTTON), "{name}");
+        }
+    }
 }
 
 /// The bar keeps its picture between changes. Single Corner Radius, set elsewhere, changes the fields it shows.

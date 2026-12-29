@@ -50,9 +50,20 @@ struct ShapeFields {
     target: IdSalt,
     /// When a narrow bar leaves the fields out.
     rank: u8,
+    /// When it leaves out the shape's main fields ([`Self::rank_of`]).
+    main_rank: u8,
 }
 
 impl ShapeFields {
+    /// The rank of the number field `key`.
+    fn rank_of(&self, key: &str) -> u8 {
+        match key {
+            "rect-r" | "rect-tl" | "rect-tr" | "rect-br" | "rect-bl" => self.main_rank,
+            "poly-corners" | "poly-spoke" | "spiral-turns" | "angleX" | "angleY" | "angleZ" => self.main_rank,
+            _ => self.rank,
+        }
+    }
+
     fn number(&self, key: &str) -> Option<f64> {
         self.values[key].as_f64()
     }
@@ -93,7 +104,7 @@ pub fn control_bar(app: &mut VectorcraftApp, ui: &mut Ui) -> bool {
     });
     let values = tool_values(&active_shape, &opts, selected_custom.as_ref());
     let target = IdSalt::new((shape_edit_target(app), tool.as_str(), active_shape.as_str(), values["polyIsStar"].as_bool()));
-    let fields = ShapeFields { values, sets_tool: true, target, rank: rank::GROUP };
+    let fields = ShapeFields { values, sets_tool: true, target, rank: rank::GROUP, main_rank: rank::GROUP };
 
     divider(ui, rank::GROUP);
     if tool == "box3d" {
@@ -133,9 +144,11 @@ pub(crate) fn selection_control_bar(app: &mut VectorcraftApp, ui: &mut Ui) {
         values: Value::Object(values),
         sets_tool: false,
         target: IdSalt::new((shape_edit_target(app), "selection", selected.kind)),
-        rank: rank::SHAPE,
+        rank: rank::SHAPE_DETAIL,
+        main_rank: rank::SHAPE,
     };
-    divider(ui, rank::SHAPE);
+    // An ellipse has no main field, so its rule leaves with the arc.
+    divider(ui, if selected.kind == "ellipse" { rank::SHAPE_DETAIL } else { rank::SHAPE });
     draw_shape_controls(app, ui, selected.kind, &fields);
 }
 
@@ -254,7 +267,7 @@ fn number(
     field: impl Fn(&Ui) -> NumberField<'static>,
     mut apply: impl FnMut(&mut VectorcraftApp, f64, Live, Option<&ShapeNumberGesture>),
 ) {
-    member(ui, fields.rank, |ui| {
+    member(ui, fields.rank_of(key), |ui| {
         let mut range_status = None;
         let mut response: Option<EditResponse<Option<f64>>> = None;
         Field::new(caption_of(caption)).id_salt(("cb-shape", key)).side(SideLabel::new().scrub(true)).show(ui, |ui, _| {
