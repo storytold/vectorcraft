@@ -387,6 +387,7 @@ fn run_ui_part1(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
             }
         }
         "type.addSessionFonts" => io::add_session_fonts(app),
+        crate::dialogs::added_fonts::COMMAND => crate::dialogs::added_fonts::run(app, p),
         _ => return None,
     };
     Some(r)
@@ -636,6 +637,7 @@ fn run_ui_part4(app: &mut VectorcraftApp, id: &str, p: &Value) -> Option<Result<
         super::smart_guides::PREFERENCES => super::smart_guides::open_preferences(app, p),
         super::smart_guides::ANGLES => super::smart_guides::run_angles(app, p),
         id if let Some(option) = super::smart_guides::option(id) => super::smart_guides::run(app, option, p),
+        id if let Some(step) = super::smart_guides::step(id) => super::smart_guides::run_step(app, step, p),
         "view.grid" => flag(&mut app.ui.view.grid),
         "view.snapToGrid" => flag(&mut app.ui.view.snap_to_grid),
         super::snapping_presets::COMMAND => super::snapping_presets::run(&mut app.ui.view, p),

@@ -22,7 +22,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::Selection;
 
 use super::effect_params::{EffectCx, effect_params, heading, label};
-use super::form;
+use super::form::{self, RecordedColors};
 use super::host::{HeldOptions, open_held_with};
 use super::preview::LivePreview;
 use crate::VectorcraftApp;
@@ -94,6 +94,8 @@ pub(crate) struct Open {
     /// When opened from Action Studio's Effect Settings…, `(doc_uid, reverts, entry_id)`:
     /// OK updates that entry's params in place instead of recording a new effect command.
     action_studio_entry: Option<(u64, u64, u64)>,
+    /// The Action Studio entry's colors, which the preview and OK keep until their rows are edited.
+    recorded: RecordedColors,
 }
 
 /// The interaction and preview last written by this opening.
@@ -230,6 +232,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         cx: EffectCx::new(app, id, false),
         asking: false,
         action_studio_entry: None,
+        recorded: RecordedColors::default(),
     };
     match p.get("index").and_then(Value::as_u64) {
         Some(k) => {
@@ -307,6 +310,7 @@ pub(crate) fn open_last(app: &mut VectorcraftApp, effect: &str, params: Value) -
         cx: EffectCx::new(app, effect, false),
         asking: false,
         action_studio_entry: None,
+        recorded: RecordedColors::default(),
     };
     let seed = match params.get("params").and_then(Value::as_object) {
         Some(inner) => inner.clone(),
@@ -341,6 +345,7 @@ pub(crate) fn open_for_action_studio(app: &mut VectorcraftApp, entry_id: u64, ef
         cx: EffectCx::new(app, effect, true),
         asking: false,
         action_studio_entry: Some((doc_uid, reverts, entry_id)),
+        recorded: RecordedColors::default(),
     };
     let seed = match params.get("params").and_then(Value::as_object) {
         Some(inner) => inner.clone(),
@@ -494,7 +499,7 @@ fn launch(app: &mut VectorcraftApp, mut open: Open, baseline: Map<String, Value>
     let id = open.cx.id.clone();
     let fresh = open.index.is_none();
     let mut shown = baseline.clone();
-    shown.extend(seed);
+    shown.extend(seed.clone());
     // A 3D effect has its own dialog: it takes the resolved record and the values to start from.
     if vectorcraft_effects::is_three_d(&id) {
         let params = normalized(app, &id, shown, fresh);
@@ -514,6 +519,10 @@ fn launch(app: &mut VectorcraftApp, mut open: Open, baseline: Map<String, Value>
     let rows = effect_params(&open.cx, &DialogFields::new());
     open.opened = params_of_rows(&id, &rows, &form::fields_of(&rows, &baseline));
     let fields = form::fields_of(&rows, &shown);
+    if open.action_studio_entry.is_some() {
+        let opening = params_of_rows(&id, &effect_params(&open.cx, &fields), &fields);
+        open.recorded = RecordedColors::new(&rows, seed, opening);
+    }
 
     let (cx, title) = (open.cx.clone(), heading(&open.cx));
     // A new effect's dialog opens with the values it was last confirmed with; an edit (or an
@@ -580,6 +589,7 @@ fn finish(app: &mut VectorcraftApp, ctx: &egui::Context, opening: &Arc<()>, resu
     if let Some((_, _, entry_id)) = open.action_studio_entry {
         let rows = effect_params(&open.cx, &result.fields);
         let mut edited = params_of_rows(&open.cx.id, &rows, &result.fields);
+        open.recorded.restore(&mut edited);
         let style = take_warp_style(&open.cx.id, &result.fields, &mut edited);
         if super::effect_params::loads_texture(&open.cx.id) {
             edited.remove("texturePath");
@@ -692,6 +702,7 @@ fn changed() -> &'static str {
 fn command(open: &Open, fields: &DialogFields) -> (&'static str, Value) {
     let rows = effect_params(&open.cx, fields);
     let mut params = params_of_rows(&open.cx.id, &rows, fields);
+    open.recorded.restore(&mut params);
     params.retain(|k, v| open.opened.get(k) != Some(v));
     let style = take_warp_style(&open.cx.id, fields, &mut params);
     // Load Texture's path is the dialog's: the image it loaded is in `textureImage`.
