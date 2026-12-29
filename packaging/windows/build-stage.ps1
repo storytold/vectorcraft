@@ -20,17 +20,16 @@ function Invoke-StageCommand([string] $What, [scriptblock] $Block) {
 # cargo build through the rustc wrapper, which compiles the crates of one stage (libraries or link).
 function Invoke-StageCargo([string] $Root, [string] $Folder, [string] $CargoStage, [string[]] $CargoArguments) {
   $wrapper = Join-Path $Folder 'stage-rustc.exe'
+  $previousWrapper = $env:RUSTC_WRAPPER
   Push-Location $Root
   try {
     Invoke-StageCommand 'compiling the rustc wrapper' { rustc --edition 2024 -o $wrapper (Join-Path $Root 'packaging/stage-rustc.rs') }
-  } finally { Pop-Location }
-  $previousWrapper = $env:RUSTC_WRAPPER
-  try {
     $env:VECTORCRAFT_STAGE = $CargoStage
     $env:VECTORCRAFT_STAGE_INNER_WRAPPER = if ($null -ne $previousWrapper) { $previousWrapper } else { $env:CARGO_BUILD_RUSTC_WRAPPER }
     $env:RUSTC_WRAPPER = $wrapper
     Invoke-StageCommand "cargo build (stage $CargoStage)" { cargo build @CargoArguments }
   } finally {
+    Pop-Location
     $env:RUSTC_WRAPPER = $previousWrapper
     $env:VECTORCRAFT_STAGE = $null
     $env:VECTORCRAFT_STAGE_INNER_WRAPPER = $null
@@ -60,7 +59,8 @@ function Get-StageProgramHashes([string[]] $Programs) {
 # Run the part of `cargo build` that belongs to a stage other than all. $Name tells apart the builds
 # that share a target folder. $Programs are the files the link stage builds.
 function Invoke-StageBuild([string] $BuildStage, [string] $Name, [string] $Root, [string] $TargetDir, [string] $Version, [string[]] $Programs, [string[]] $CargoArguments) {
-  $folder = [IO.Path]::GetFullPath((Join-Path $TargetDir 'packaging-stages'), (Get-Location).Path)
+  if (-not [IO.Path]::IsPathFullyQualified($TargetDir)) { throw "-BuildStage $BuildStage needs an absolute CARGO_TARGET_DIR, not '$TargetDir'" }
+  $folder = Join-Path $TargetDir 'packaging-stages'
   New-Item -ItemType Directory -Force -Path $folder | Out-Null
   $record = Join-Path $folder $Name
   $head = git -C $Root rev-parse HEAD

@@ -79,8 +79,8 @@ stage_build() {
     return
   fi
   commit="$(git -C "$ROOT" rev-parse HEAD)" || stage_die "--stage $BUILD_STAGE cannot read the checked-out commit"
+  [[ "$CARGO_TARGET_DIR" == /* ]] || stage_die "--stage $BUILD_STAGE needs an absolute CARGO_TARGET_DIR, not '$CARGO_TARGET_DIR'"
   folder="$CARGO_TARGET_DIR/packaging-stages"
-  [[ "$folder" == /* ]] || folder="$PWD/$folder"
   mkdir -p "$folder"
   STAGE_RECORD="$folder/$name"
   STAGE_IDENTITY="$(printf '%s\n' "$commit" "$VERSION" "${VECTORCRAFT_BUILD_SHA:-}" \

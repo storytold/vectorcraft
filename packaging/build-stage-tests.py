@@ -129,6 +129,16 @@ class StageBuild(Fixture):
         self.assertIn("packaged", self.run_ok(*self.driver("package")))
         self.assertIn("packaged", self.run_ok(*self.driver("link-package")))
 
+    def test_the_stages_replace_the_program_of_an_earlier_build(self):
+        self.run_ok(*self.driver("all"))
+        source = self.repo / "app/src/main.rs"
+        source.write_text('fn main() { println!("edited {}", fixture_core::word()); }\n')
+        later = source.stat().st_mtime + 10
+        os.utime(source, (later, later))
+        self.run_ok(*self.driver("libraries"))
+        self.run_ok(*self.driver("link"))
+        self.assertEqual(self.run_ok(str(self.target / "release/vectorcraft")), "edited fixture\n")
+
     def test_the_default_runs_plain_cargo_and_records_no_stage(self):
         self.assertIn("packaged", self.run_ok(*self.driver("all")))
         self.assertEqual(self.programs(), {"vectorcraft", "vectorcraft-cli", "vectorcraft_thumbnail_handler"})
@@ -187,7 +197,10 @@ class StageBuild(Fixture):
                 log.unlink()
                 shutil.rmtree(self.target)
 
-    def test_a_stage_without_a_commit_is_refused(self):
+    def test_a_stage_without_a_commit_or_an_absolute_target_folder_is_refused(self):
+        self.env["CARGO_TARGET_DIR"] = "target"
+        self.run_refused("needs an absolute CARGO_TARGET_DIR", *self.driver("libraries"))
+        self.env["CARGO_TARGET_DIR"] = str(self.target)
         shutil.rmtree(self.repo / ".git")
         self.run_refused("cannot read the checked-out commit", *self.driver("libraries"))
         self.assertFalse((self.target / "packaging-stages").exists())
@@ -208,6 +221,13 @@ class StageBuild(Fixture):
         arguments.write_text("--crate-name\nvectorcraft\n--crate-type\nlib\n")
         self.run_ok(str(wrapper), str(rustc), f"@{arguments}")
         self.assertEqual(compiled.read_text(), f"@{arguments}\n")
+        compiled.unlink()
+        self.env["VECTORCRAFT_STAGE"] = "other"
+        self.run_refused("VECTORCRAFT_STAGE must be libraries or link", str(wrapper), str(rustc), f"@{arguments}")
+        self.assertFalse(compiled.exists())
+        self.env["VECTORCRAFT_STAGE"] = "libraries"
+        self.run_refused("cannot run", str(wrapper), str(self.base / "missing"), f"@{arguments}")
+        self.run_refused("cargo passed no rustc", str(wrapper))
 
 
 class PackagingScripts(Fixture):
@@ -245,6 +265,7 @@ class PackagingScripts(Fixture):
         for script in ("packaging/linux/package.sh", "packaging/macos/package.sh"):
             with self.subTest(script=script):
                 self.run_refused("cannot be used together", "bash", script, "--skip-build", "--stage", "package")
+                self.run_refused("--stage needs all", "bash", script, "--stage")
 
     def test_linux_package(self):
         if platform.system() != "Linux":

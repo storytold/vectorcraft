@@ -1,4 +1,6 @@
-<# First nightly target only: Windows x86_64 GUI ZIP. No MSI, CLI, portable marker or association registration. #>
+<# First nightly target only: Windows x86_64 GUI ZIP. No MSI, CLI, portable marker or association registration.
+   -BuildStage builds or packages a part of it (build-stage.ps1); every stage needs -BuildOnly, and only
+   all, package and link-package write the ZIP. #>
 param(
   [string] $Arch = 'x64',
   [string] $Version,

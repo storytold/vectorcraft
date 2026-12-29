@@ -88,6 +88,12 @@ try {
   Assert-Refused 'the programs changed after -BuildStage link' { & $run 'package' }
   & $run 'libraries'
   Assert-Refused 'needs a finished -BuildStage link' { & $run 'package' }
+  & $run 'link-package'
+  & $run 'package'
+  Assert-Refused 'needs an absolute CARGO_TARGET_DIR' { Invoke-StageBuild 'libraries' 'fixture' $repo 'target' '1.2.3' @($app) $arguments }
+  Assert-Refused 'cannot read the checked-out commit' { Invoke-StageBuild 'libraries' 'fixture' $base $target '1.2.3' @($app) $arguments }
+  # The library is changed after the libraries stage.
+  & $run 'libraries'
   [IO.File]::AppendAllText($library, "`n// changed`n")
   (Get-Item -LiteralPath $library).LastWriteTimeUtc = [DateTime]::UtcNow.AddSeconds(10)
   Assert-Refused 'cargo build (stage link) failed' { & $run 'link' }

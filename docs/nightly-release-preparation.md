@@ -143,7 +143,8 @@ runs them with the Windows PowerShell suites, and `.github/workflows/nightly-mac
 verifies the unsigned bundle behind the `full-ci` label.
 
 The compile steps take the [build stages](releasing.md#build-stages) of the stable packaging scripts:
-`--stage` for the shell scripts and `-BuildStage` for `package.ps1`.
+`--stage` for the shell scripts and `-BuildStage` for `package.ps1`, beside the arguments in the table
+(`package.ps1 -Arch x64 -Nightly -BuildOnly -BuildStage libraries`).
 
 Every packaged Linux Nightly format starts the GUI the same way, through one launcher
 (`packaging/linux/nightly-launch.sh`): the deb/rpm's `/usr/bin/vectorcraft-nightly`, the AppImage's
