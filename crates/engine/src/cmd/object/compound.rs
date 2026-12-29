@@ -592,6 +592,8 @@ pub(super) fn clip_release(s: &mut Session, _: &Value) -> Result<Value> {
         if taken_apart.is_empty() {
             return Ok(());
         }
+        let left = taken_apart.iter().map(|(id, members)| (*id, members.iter().map(|m| m.id).collect())).collect();
+        crate::cmd::addons::keep_clip_paint(d, &ids, &left);
         // The members of the clip groups taken apart are selected in their place.
         let mut new_sel: Vec<NodeId> = ids.iter().copied().filter(|id| !taken_apart.iter().any(|(g, _)| g == id)).collect();
         new_sel.extend(taken_apart.iter().flat_map(|(_, members)| members.iter().map(|m| m.id)));

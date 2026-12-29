@@ -604,11 +604,21 @@ fn source_owner(doc: &Document, id: NodeId) -> Option<NodeId> {
     doc.parent_of(source).filter(|g| doc.node(*g).and_then(source_group).is_some_and(|s| s.id == source))
 }
 
-/// Fails when one of `rows` is a Shaper Group's sources group, the row that holds its original shapes: without it
+/// Whether `id` is a Shaper Group's sources group, the row that holds its original shapes.
+pub(super) fn is_source_group(doc: &Document, id: NodeId) -> bool {
+    doc.parent_of(id).and_then(|g| doc.node(g)).and_then(source_group).is_some_and(|s| s.id == id)
+}
+
+/// The lowest index that art can take in `parent`: above the sources group of a Shaper Group, which is found
+/// by its place at the bottom ([`source_group`]).
+pub(super) fn lowest_index(doc: &Document, parent: Option<NodeId>) -> usize {
+    usize::from(parent.and_then(|p| doc.node(p)).and_then(source_group).is_some())
+}
+
+/// Fails when one of `rows` is a Shaper Group's sources group ([`is_source_group`]): without it
 /// the group has nothing to draw and is removed ([`refresh`]), and the shapes moved out are transparent.
 pub(super) fn keep_source_groups(doc: &Document, rows: &[NodeId]) -> Result<()> {
-    let holds_originals = |id: &NodeId| doc.parent_of(*id).and_then(|g| doc.node(g)).and_then(source_group).is_some_and(|s| s.id == *id);
-    if rows.iter().any(holds_originals) {
+    if rows.iter().any(|id| is_source_group(doc, *id)) {
         return Err(EngineError::Other("a Shaper Group's sources group stays in the group: move the shapes in it instead".into()));
     }
     Ok(())

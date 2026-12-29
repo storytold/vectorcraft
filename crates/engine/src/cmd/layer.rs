@@ -132,7 +132,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reorder",
             [],
             None,
-            "{id, parent?: id (null = top level), index} put a row at `index` (0 = bottom) of `parent` (layers only at the top level or in layers; moving the mask among its siblings retains its clipping role; moving it outside releases the clip; a path also goes into a shown, unlocked compound path whose layer and groups are shown and unlocked and that is not on a locked artboard (unless it is new art there that is still selected), and gives up its own paint (the compound path becomes pixel-aligned when the path or the compound path it leaves was), and an empty compound path takes the paint the first path that goes in was drawn with; a path that leaves a compound path for a layer or a group takes its paint, fill rule, transparency and pixel alignment; an Intertwine group takes and gives up members as layer.move does), deselecting every selected object left hidden or locked (the key object too); a Live Paint group or its paths take a row as layer.move does",
+            "{id, parent?: id (null = top level), index} put a row at `index` (0 = bottom) of `parent` (layers only at the top level or in layers; moving the mask among its siblings retains its clipping role; moving it outside releases the clip; a path also goes into a shown, unlocked compound path whose layer and groups are shown and unlocked and that is not on a locked artboard (unless it is new art there that is still selected), and gives up its own paint (the compound path becomes pixel-aligned when the path or the compound path it leaves was), and an empty compound path takes the paint the first path that goes in was drawn with; a path that leaves a compound path for a layer or a group takes its paint, fill rule, transparency and pixel alignment; an Intertwine group takes and gives up members as layer.move does), deselecting every selected object left hidden or locked (the key object too); a Live Paint group or its paths take a row as layer.move does; the sources group of a Shaper Group stays at the bottom of the group",
             has_doc,
             move_node
         ),
@@ -860,6 +860,9 @@ fn collect_rows(d: &mut Document, sel: &mut Selection, ids: &[NodeId], top: Node
             }
             layer
         })?;
+        // The new layer goes below the ruler guides that stay, which lie above a layer's art.
+        let parent = d.parent_of(lid);
+        d.children_mut(parent)?.sort_by_key(|c| c.is_ruler_guide());
     } else {
         d.keep_template_sources(ids, |d| {
             let rows = d.remove_many(ids)?;
@@ -1214,8 +1217,9 @@ fn move_rows(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             };
             let out: Vec<NodeId> = nodes.iter().map(|n| n.id).collect();
+            let lowest = super::shaper::lowest_index(d, parent);
             let ch = d.children_mut(parent)?;
-            let index = index.min(ch.len());
+            let index = index.max(lowest).min(ch.len());
             ch.splice(index..index, nodes);
             // A layer's ruler guides stay above its art, each in the order it now has.
             ch.sort_by_key(|c| c.is_ruler_guide());
@@ -1275,6 +1279,8 @@ impl NodeMove {
     /// command `cmd`, which the errors name.
     pub(super) fn plan(d: &Document, id: NodeId, parent: Option<NodeId>, index: usize, cmd: &str) -> Result<Self> {
         let n = d.node(id).ok_or(EngineError::NoNode(id))?;
+        super::shaper::keep_source_groups(d, &[id])?;
+        let index = index.max(super::shaper::lowest_index(d, parent));
         let compound = parent.and_then(|p| d.node(p)).filter(|p| matches!(p.kind, NodeKind::Compound { .. }));
         if let Some(c) = compound {
             if !matches!(n.kind, NodeKind::Path { guide: false, .. }) {

@@ -246,12 +246,6 @@ pub(super) fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
                 new_sel.push(c.id);
                 out.push(c);
             }
-            if let Some(parent) = d.parent_of(*id).and_then(|parent| d.node_mut(parent))
-                && let Some(bounds) = parent.extras_if_any().and_then(|extras| extras.clip_paint_bounds.as_mut())
-                && let Some(at) = bounds.paint.iter().position(|paint| paint == id)
-            {
-                bounds.paint.splice(at..=at, out.iter().map(|n| n.id));
-            }
             // The one object of a group used as a clipping path clips in its place.
             if let [only] = out.as_slice()
                 && clip_of(d, *id).is_some()
@@ -261,6 +255,8 @@ pub(super) fn ungroup(s: &mut Session, p: &Value) -> Result<Value> {
             }
             ungrouped.push((*id, out));
         }
+        let left = ungrouped.iter().map(|(id, out): &(NodeId, Vec<Node>)| (*id, out.iter().map(|n| n.id).collect())).collect();
+        crate::cmd::addons::keep_clip_paint(d, &ids, &left);
         d.insert_beside(ungrouped, true)?;
         sel.set(new_sel);
         Ok(())

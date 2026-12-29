@@ -20,16 +20,21 @@ impl ClipPaintBounds {
         id != self.clip && self.paint.contains(&id)
     }
 
-    /// A plain group made solely of separated paint contributes no new reference geometry.
+    /// A plain group or sublayer made solely of separated paint contributes no new reference geometry.
     /// The original paint IDs remain the source of truth. If ordinary art enters the group,
     /// it becomes a normal measured group, and ungrouping retains the original paint exclusions.
+    /// A sublayer's ruler guides are not art.
     pub fn excludes_node(&self, node: &Node) -> bool {
         if node.id == self.clip {
             return false;
         }
+        let only_paint = |children: &Vec<Arc<Node>>| {
+            let mut art = children.iter().filter(|child| !child.is_ruler_guide()).peekable();
+            art.peek().is_some() && art.all(|child| self.excludes_node(child))
+        };
         self.excludes(node.id)
-            || matches!(node.kind, NodeKind::Group { clip: false, .. })
-                && node.children().is_some_and(|children| !children.is_empty() && children.iter().all(|child| self.excludes_node(child)))
+            || matches!(node.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. })
+                && node.children().is_some_and(only_paint)
     }
 
     /// Match the clipping child and separated paint to their reassigned IDs.

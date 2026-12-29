@@ -86,6 +86,7 @@ fn items(app: &VectorcraftApp) -> Vec<Item> {
         _ => false,
     };
     let release_ok = matches!(targets.as_slice(), [id] if vectorcraft_engine::cmd::can_release_to_layers(doc, *id));
+    let build_ok = matches!(targets.as_slice(), [id] if vectorcraft_engine::cmd::can_build_layers(doc, *id));
     let taken = (rows.len() >= 2).then(|| vectorcraft_engine::cmd::rows_taken(&st.doc, &st.highlighted_rows()));
     let first_layer = targets.iter().filter_map(|id| doc.node(*id)).find(|n| n.is_layer());
     let template = first_layer.is_some_and(|l| l.is_template());
@@ -158,7 +159,7 @@ fn items(app: &VectorcraftApp) -> Vec<Item> {
             ],
         ),
         command("layer.releaseToLayers", json!({}), tl!("Release to Layers (Sequence)"), release_ok),
-        command("layer.releaseToLayersBuild", json!({}), tl!("Release to Layers (Build)"), release_ok),
+        command("layer.releaseToLayersBuild", json!({}), tl!("Release to Layers (Build)"), build_ok),
         command("layer.reverse", json!({}), tl!("Reverse Order"), taken.is_some_and(|t| t.reverse)),
         Item::Separator,
         toggle_or_enabled_template(first_layer.is_some(), template),

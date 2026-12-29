@@ -6,7 +6,7 @@
 mod tests;
 
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use vectorcraft_doc::{Document, NodeId};
 
@@ -51,6 +51,41 @@ pub(super) fn clip_paint_holders(d: &Document, ids: impl IntoIterator<Item = Nod
     let mut seen = HashSet::new();
     let around = ids.into_iter().filter_map(|id| d.ancestry(id)).flatten().filter(|id| seen.insert(*id));
     around.filter(|id| d.node(*id).is_some_and(|n| n.clip_paint_bounds().is_some())).collect()
+}
+
+/// Has the groups and layers at or above `around` keep the objects `left` in place of others out of the
+/// bounds their effects measure, where they kept those others out ([`clip_paint_holders`]).
+pub(in crate::cmd) fn keep_clip_paint(d: &mut Document, around: &[NodeId], left: &HashMap<NodeId, Vec<NodeId>>) {
+    for holder in clip_paint_holders(d, around.iter().copied()) {
+        if let Some(node) = d.node_mut(holder) {
+            remap_clip_paint(node, left);
+        }
+    }
+}
+
+/// The layers around `id` that keep it out of the bounds their effects measure, as separated clipping
+/// paint or as part of such paint ([`vectorcraft_doc::ClipPaintBounds::excludes_node`]).
+pub(in crate::cmd) fn layers_keeping_out(d: &Document, id: NodeId) -> Vec<NodeId> {
+    let above = d.ancestry(id).unwrap_or_default();
+    let mut holders = clip_paint_holders(d, [id]);
+    holders.retain(|holder| {
+        let Some(n) = d.node(*holder).filter(|n| n.is_layer()) else { return false };
+        let inside = above.iter().skip_while(|a| *a != holder).skip(1);
+        n.clip_paint_bounds().is_some_and(|bounds| inside.filter_map(|a| d.node(*a)).any(|a| bounds.excludes_node(a)))
+    });
+    holders
+}
+
+/// Has the layers `holders` ([`layers_keeping_out`] for `id`) keep `new`, made of the art of `id`, out of
+/// those bounds too, in place of `id` when it is gone.
+pub(in crate::cmd) fn keep_out(d: &mut Document, holders: &[NodeId], id: NodeId, new: &[NodeId]) {
+    let gone = d.node(id).is_none();
+    for holder in holders {
+        if let Some(bounds) = d.node_mut(*holder).and_then(|n| n.extras_if_any()).and_then(|extras| extras.clip_paint_bounds.as_mut()) {
+            bounds.paint.retain(|paint| !gone || *paint != id);
+            bounds.paint.extend(new);
+        }
+    }
 }
 
 /// Takes apart the requested containers and selects the artwork they leave behind.
