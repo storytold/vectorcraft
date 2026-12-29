@@ -1,4 +1,5 @@
 use vectorcraft_color::{GradientGeom, GradientKind, GradientPaint};
+use vectorcraft_doc::hit::{AncestorClips, HitOptions};
 
 use super::clipped::{lines_of, shown, shows_an_outline};
 use super::fill_area::Masks;
@@ -109,25 +110,25 @@ pub fn edge_near(group: &Node, p: Point, tol: f64) -> Option<&Arc<Node>> {
 
 /// The edge of `group` nearest to `p` within `tol` among its edges that are not hidden.
 pub fn visible_edge_near(group: &Node, p: Point, tol: f64) -> Option<&Arc<Node>> {
-    visible_edge_near_where(group, p, tol, |_| true)
-}
-
-/// The nearest visible edge among candidates accepted by `takes`.
-pub fn visible_edge_near_where(group: &Node, p: Point, tol: f64, takes: impl Fn(NodeId) -> bool) -> Option<&Arc<Node>> {
-    nearest_edge(edges(group).into_iter().filter(|e| e.visible && takes(e.id)), p, tol)
+    nearest_edge(edges(group).into_iter().filter(|e| e.visible), p, tol)
 }
 
 /// The edges of `group` that are not hidden and that the polyline through the points of each chunk
 /// of `chunks` crosses or comes within [`LP_JOIN_TOL`] of, each once, in the group's order. Each
 /// stretch of the polyline tests only the edge segments whose bounds lie near it.
 pub fn visible_edges_along<'a>(group: &'a Node, chunks: &[Vec<Point>]) -> Vec<&'a Arc<Node>> {
+    edges_along(group, chunks, lp_segments)
+}
+
+/// Finds the visible edges touched by `chunks` using the segments supplied for each path.
+pub(super) fn edges_along<'a>(group: &'a Node, chunks: &[Vec<Point>], segments: impl Fn(&PathData) -> Vec<kurbo::CubicBez>) -> Vec<&'a Arc<Node>> {
     use kurbo::ParamCurveNearest as _;
     let shown: Vec<&Arc<Node>> = edges(group).into_iter().filter(|e| e.visible).collect();
     // Each edge segment, with the index in `shown` of its edge.
     let mut owner: Vec<usize> = vec![];
     let mut segs: Vec<(kurbo::CubicBez, bool)> = vec![];
     for (i, e) in shown.iter().enumerate() {
-        for s in e.path_data().map(lp_segments).unwrap_or_default() {
+        for s in e.path_data().map(&segments).unwrap_or_default() {
             owner.push(i);
             segs.push((s, true));
         }
@@ -282,7 +283,7 @@ fn unstroked(edge: &Node) -> bool {
 }
 
 /// The segments of `pd`.
-fn lp_segments(pd: &PathData) -> Vec<kurbo::CubicBez> {
+pub(super) fn lp_segments(pd: &PathData) -> Vec<kurbo::CubicBez> {
     pd.subpaths.iter().flat_map(|sp| (0..sp.segment_count()).map(|i| sp.segment(i))).collect()
 }
 
@@ -585,16 +586,18 @@ pub fn connected_edges_through(group: &Node, start: NodeId, paint: &Paint, throu
     reached.into_iter().filter_map(|i| es.get(i).map(|e| e.id)).collect()
 }
 
-/// The visible Live Paint group with a face under `p` that is not hidden (front-most in paint order).
+/// The visible Live Paint group with a face under `p` that is not hidden, where the clipping masks
+/// around the group show `p` (front-most in paint order).
 pub fn live_paint_at(doc: &Document, p: Point) -> Option<NodeId> {
-    live_paint_at_where(doc, p, |id| doc.is_visible(id))
+    live_paint_at_where(doc, p, HitOptions::default(), |id| doc.is_visible(id))
 }
 
-/// [`live_paint_at`] among the Live Paint groups for which `takes` is true.
-pub(super) fn live_paint_at_where(doc: &Document, p: Point, takes: impl Fn(NodeId) -> bool) -> Option<NodeId> {
+/// [`live_paint_at`] among the Live Paint groups for which `takes` is true, with the clipping masks
+/// that hide art in the view `opt`.
+pub(super) fn live_paint_at_where(doc: &Document, p: Point, opt: HitOptions, takes: impl Fn(NodeId) -> bool) -> Option<NodeId> {
     let mut hit = None;
     doc.walk(|n| {
-        if is_live_paint(n) && visible_face_at(n, p).is_some() && takes(n.id) {
+        if is_live_paint(n) && visible_face_at(n, p).is_some() && takes(n.id) && AncestorClips::new(doc, n.id, opt).contains(p) {
             hit = Some(n.id);
         }
     });
