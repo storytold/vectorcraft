@@ -1039,6 +1039,47 @@ fn warp_pieces_with_one_blend_mode_blend_with_the_art_below() {
     }
 }
 
+/// Pieces with one blend mode do not blend with the art below a warped image that is isolated, or that is
+/// over a green square in a knockout group that is isolated, on the canvas and in the file.
+#[test]
+fn warp_pieces_with_one_blend_mode_blend_with_nothing_below_an_isolated_group() {
+    // Whether the warped image is in a knockout group with the square, the alpha of its pixels, and the colors
+    // where the pieces overlap and of the lower piece alone.
+    for (over_square, alpha, upper_want, lower_want) in
+        [(false, 255, [200, 0, 200], [0, 200, 200]), (false, 128, [227, 127, 100], [127, 227, 100]), (true, 255, [200, 0, 200], [0, 200, 200])]
+    {
+        for masked in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            let mut lower = half_piece(&mut d, "lower", [0, 200, 200, alpha], masked, false);
+            let mut upper = half_piece(&mut d, "upper", [200, 0, 200, alpha], masked, true);
+            (lower.blend, upper.blend) = (BlendMode::Multiply, BlendMode::Multiply);
+            let mut group = Node::group(d.alloc_id(), vec![lower.into(), upper.into()]);
+            group.knockout = Knockout::On;
+            let mut square = |rgb: [u8; 3]| {
+                let fill = Appearance::basic(Paint::solid(Color::rgb8(rgb[0], rgb[1], rgb[2])), Paint::None, 0.0);
+                Node::path(d.alloc_id(), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 100.0, 100.0)), fill)
+            };
+            let (yellow, green) = (square([255, 255, 0]), square([0, 160, 0]));
+            if over_square {
+                group = Node::group(d.alloc_id(), vec![green.into(), group.into()]);
+                group.knockout = Knockout::On;
+            }
+            group.isolate = true;
+            d.insert(d.default_layer(), 0, yellow).unwrap();
+            d.insert(d.default_layer(), 1, group).unwrap();
+            let svg = export_full(&d, &ExportOptions::default(), None).svg;
+            let case = format!("over a square {over_square}, alpha {alpha}, masked {masked}");
+            for (what, image) in [("file", over_paper(&svg)), ("canvas", render_artboard(&d))] {
+                for (x, y, want) in [(15, 50, upper_want), (50, 85, lower_want)] {
+                    let got = image.over_white(x, y);
+                    let off = got.iter().zip(want).map(|(g, w)| g.abs_diff(w)).max();
+                    assert!(off <= Some(4), "{case}, {what} at {x},{y}: {got:?}, want {want:?}\n{svg}");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn editor_markers_keep_the_blend_mode_on_each_warp_piece() {
     let mut d = Document::new(100.0, 100.0);
@@ -1221,6 +1262,52 @@ fn scaled_pieces_of_an_opaque_distorted_image_take_no_knockout_masks() {
             let svg = export_full(&d, &ExportOptions::default(), None).svg;
             assert_eq!(svg.contains("id=\"knockout"), moved, "scale {scale}");
         }
+    }
+}
+
+/// The pieces of the opaque distorted image `key`, scaled up by `scale` and moved right by `right`, without the
+/// triangles that they were cut with. They reach past their triangles in proportion to the scale.
+fn pieces_without_cuts(d: &mut Document, key: &str, scale: f64, right: f64) -> Vec<Node> {
+    let q = [(10.0, 10.0), (90.0, 20.0), (90.0, 80.0), (10.0, 90.0)].map(|(x, y)| Point::new(x, y));
+    let n = distorted_image(d, q, 64);
+    let blob = d.images["pic"].clone();
+    d.images.insert(key.into(), blob);
+    let mut art = vectorcraft_doc::image_quad::distorted_art(&n).unwrap();
+    art.transform(Affine::translate((right, 0.0)) * Affine::scale(scale), true);
+    let mut pieces: Vec<Node> = vectorcraft_doc::image_quad::distorted_pieces(&art).iter().map(|piece| Node::clone(piece)).collect();
+    for piece in &mut pieces {
+        piece.extras_mut().warp_outline = None;
+        let image = std::sync::Arc::make_mut(&mut piece.children_mut().unwrap()[1]);
+        let NodeKind::Image(im) = &mut image.kind else { panic!("a piece clips its image") };
+        im.key = key.into();
+    }
+    pieces
+}
+
+/// In a file without the triangles that the pieces were cut with, the pieces of two opaque warped images of
+/// different scales in one knockout group take no knockout masks. They do when the image inside one piece of the
+/// smaller image was shrunk, also when the group has more pieces of the larger image.
+#[test]
+fn pieces_of_two_warped_images_are_compared_with_their_own_image() {
+    for shrunk in [false, true] {
+        let mut d = Document::new(1200.0, 1000.0);
+        let mut pieces = pieces_without_cuts(&mut d, "small", 2.0, 0.0);
+        let large = pieces_without_cuts(&mut d, "large", 10.0, 200.0);
+        assert!(large.len() > 4, "{}", large.len());
+        if shrunk {
+            pieces.truncate(4);
+            // The upper piece of the cell in the image's corner, shrunk about its incenter.
+            let corners = vectorcraft_doc::live::warp_piece_corners(&pieces[1]).unwrap();
+            let sides = [0, 1, 2].map(|i| corners[(i + 1) % 3].distance(corners[(i + 2) % 3]));
+            let perimeter: f64 = sides.iter().sum();
+            let center = corners.iter().zip(sides).fold(craft_geom::Vec2::ZERO, |sum, (p, side)| sum + p.to_vec2() * (side / perimeter));
+            let image = std::sync::Arc::make_mut(&mut pieces[1].children_mut().unwrap()[1]);
+            let NodeKind::Image(im) = &mut image.kind else { panic!("a piece clips its image") };
+            im.xf = Affine::translate(center) * Affine::scale(0.95) * Affine::translate(-center) * im.xf;
+        }
+        pieces.extend(large);
+        let svg = export_full(&knockout_page(d, pieces, false), &ExportOptions::default(), None).svg;
+        assert_eq!(svg.contains("id=\"knockout"), shrunk, "shrunk {shrunk}");
     }
 }
 
