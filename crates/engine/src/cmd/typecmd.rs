@@ -1654,6 +1654,19 @@ pub(super) fn taken_whole(range: Option<TextRange>, d: &Document, ids: &[NodeId]
     ids.iter().copied().filter(whole).collect()
 }
 
+/// The graph labels among `ids` by the stroke weight they show, 1 pt for those without one. A kind of
+/// label that keeps no weight takes it with a new stroke: the graph draws its labels again without
+/// their own scale.
+fn by_stroke_weight(d: &Document, ids: &[NodeId]) -> Vec<(f64, Vec<NodeId>)> {
+    let labels = super::graph::graph_labels_among(d, ids);
+    let mut groups: std::collections::BTreeMap<u64, Vec<NodeId>> = Default::default();
+    for id in ids.iter().copied().filter(|id| labels.contains(id)) {
+        let weight = super::textedit::shown_stroke_weight(d, id).filter(|w| *w > 0.0).unwrap_or(1.0);
+        groups.entry(weight.to_bits()).or_default().push(id);
+    }
+    groups.into_iter().map(|(weight, ids)| (f64::from_bits(weight), ids)).collect()
+}
+
 /// Paragraphs of `t` an optional range touches (None: every paragraph).
 pub(crate) fn para_span(range: Option<TextRange>, t: &TextObject) -> Option<std::ops::Range<usize>> {
     range.map(|r| r.paras(t))
@@ -1876,10 +1889,12 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
         let whole = taken_whole(range, d, &ids);
         // Labels with characters that kept their font leave the font of their kind alone.
         let (own_font, whole): (Vec<NodeId>, Vec<NodeId>) = whole.into_iter().partition(|id| protected.contains(id));
-        for (labels, takes_font) in [(own_font, false), (whole, true)] {
-            if labels.is_empty() {
-                continue;
-            }
+        let new_stroke = stroke.as_ref().is_some_and(|f| !f.is_none());
+        let groups = [(own_font, false), (whole, true)].map(|(labels, takes_font)| {
+            let groups = if new_stroke { by_stroke_weight(d, &labels) } else { vec![(1.0, labels)] };
+            groups.into_iter().map(move |(weight, labels)| (labels, takes_font, weight))
+        });
+        for (labels, takes_font, weight) in groups.into_iter().flatten().filter(|(labels, ..)| !labels.is_empty()) {
             let gives_character = (takes_font && (font.is_some() || style.is_some()))
                 || size.is_some()
                 || leading.is_some()
@@ -1889,8 +1904,6 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
                 || !stroke_weight.is_empty()
                 || features.is_some()
                 || feature_changes.as_ref().is_some_and(|c| !c.is_empty());
-            // A kind that keeps no stroke weight takes the label's with a new stroke, as the label shows it.
-            let weight = labels.first().and_then(|id| super::textedit::shown_stroke_weight(d, *id)).filter(|w| *w > 0.0);
             let change = |st: &mut vectorcraft_doc::CharStyle| {
                 if takes_font {
                     change_font(st, font.as_deref(), style.as_deref());
@@ -1909,7 +1922,7 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 if let Some(f) = &stroke {
                     if !f.is_none() && st.stroke_width == 0.0 {
-                        st.stroke_width = weight.unwrap_or(1.0);
+                        st.stroke_width = weight;
                     }
                     st.stroke = f.clone();
                 }

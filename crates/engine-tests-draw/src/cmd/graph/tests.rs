@@ -8894,6 +8894,20 @@ fn a_range_style_on_a_label_is_kept_without_the_labels_scale() {
     }
 }
 
+/// A stroke that `text.setStyle` gives the labels of two graphs at once is kept in each with the weight its labels show.
+#[test]
+fn a_new_stroke_on_labels_is_kept_with_the_weight_each_graph_shows() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let graphs = [graph(&mut s, "column"), graph(&mut s, "column")];
+    s.execute("select.set", &json!({"ids": [graphs[1].0]})).unwrap();
+    s.execute("object.scale", &json!({"sx": 200, "sy": 200})).unwrap();
+    let labels = graphs.map(|id| text_id(&s, id, "Axes", "Q2").0);
+    s.execute("text.setStyle", &json!({"ids": labels, "stroke": "#ff0000"})).unwrap();
+    let kept = graphs.map(|id| spec(&s, id).label_styles.categories.unwrap().stroke_width);
+    assert!((kept[0] - 1.0).abs() < 1e-6 && (kept[1] - 2.0).abs() < 1e-6, "{kept:?}");
+}
+
 /// A graph keeps a leading within the limits the label's own has, and a gradient that `keepSame` leaves on a label
 /// changes nothing the graph keeps.
 #[test]
