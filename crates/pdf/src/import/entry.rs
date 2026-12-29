@@ -122,6 +122,11 @@ pub(super) const SPAN_STROKES_OVER_FILLS: &str = "some text with replacement tex
 pub(super) const GROUP_TAKEN_APART: &str = "a see-through group that hides the art below it in a knockout group was taken apart: \
      its objects hide each other where they overlap";
 
+/// Warning: a knockout group with a blend mode, in which an image mask leaves part of an earlier object,
+/// became elements of the knockout group round it, over art of that one.
+pub(crate) const GROUP_BLENDS_APART: &str = "a group with a blend mode that hides the art below it in a knockout group was taken apart: \
+     where a mask mixes its objects, each blends on its own instead of their mix";
+
 /// Warning: a group with an opacity, a blend mode or a soft mask of its own, whose see-through objects,
 /// or the fill and stroke of one, overlap, is over other art of its knockout group.
 pub(crate) const GROUP_SHOWS_BELOW: &str = "a group in a knockout group holds see-through art that overlaps: \

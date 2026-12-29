@@ -1597,6 +1597,7 @@ fn load_given(s: &Session, c: &str, p: &Value) -> Result<(Plugin, Vec<u8>)> {
     let archive_hash = archive_param(c, p, "archiveHash", "`archiveHash` must be the SHA-256 of the .zip archive `path` gives")?;
     let path = str_param(p, "path").filter(|s| !s.is_empty());
     let data = str_param(p, "dataBase64");
+    let name = super::text_param(p, "name", c)?;
     if (entry.is_some() || archive_hash.is_some()) && (data.is_some() || !path.is_some_and(is_archive)) {
         return Err(bad(c, "`entry` and `archiveHash` name a plug-in in the .zip archive `path` gives, and need one"));
     }
@@ -1620,7 +1621,7 @@ fn load_given(s: &Session, c: &str, p: &Value) -> Result<(Plugin, Vec<u8>)> {
                 None => Plugin::load(&bytes, limits),
             }
             .map_err(err)?;
-            let plugin = match str_param(p, "name") {
+            let plugin = match name {
                 Some(name) => plugin.with_source(name),
                 None => plugin,
             };
