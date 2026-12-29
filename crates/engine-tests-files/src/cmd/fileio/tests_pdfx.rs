@@ -900,8 +900,7 @@ fn the_bleed_check_leaves_out_art_in_a_clip_without_a_region() {
 fn the_bleed_check_counts_the_members_of_a_layer_with_an_effect() {
     use vectorcraft_doc::{Appearance, Document};
     for move_h in [0, 9] {
-        let mut look = Appearance::default();
-        look.effects = vec![effect("distort.transform", json!({"moveH": move_h}))];
+        let look = Appearance { effects: vec![effect("distort.transform", json!({"moveH": move_h}))], ..Appearance::default() };
         let mut d = Document::new(200.0, 200.0);
         let trim = 200.0 - f64::from(move_h);
         let members = [trim, trim, trim + 9.0].map(|x1| band(&mut d, [100.0, x1], fill_look())).into();
