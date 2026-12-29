@@ -1255,10 +1255,12 @@ fn tool_settings_open_for_the_tools_that_have_them() {
 fn a_right_click_on_a_group_opens_the_settings_of_the_tool_it_shows() {
     let mut app = windowed(app_with(300, 200));
     app.run("window.toolbarAdvanced", json!({"advanced": true})).unwrap();
-    app.select_tool("blobBrush");
-    app.select_tool("selection");
     let ctx = app.ui_ctx.clone().expect("a window");
-    let at = tool_rect(&settled(&mut app, &ctx, 0.0, 2000.0), "blobBrush").center();
+    // The rail remembers the group's tool in a frame that shows it active.
+    app.select_tool("blobBrush");
+    settled(&mut app, &ctx, 0.0, 2000.0);
+    app.select_tool("selection");
+    let at = tool_rect(&settled(&mut app, &ctx, 0.5, 2000.0), "blobBrush").center();
     let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Default::default() };
     frame(&mut app, &ctx, 1.0, vec![Event::PointerMoved(at), button(true)], 2000.0);
     frame(&mut app, &ctx, 1.05, vec![button(false)], 2000.0);
@@ -1282,12 +1284,19 @@ fn a_right_click_on_the_selection_tool_opens_its_settings() {
     let mut app = windowed(app_with(300, 200));
     let ctx = app.ui_ctx.clone().expect("a window");
     ctx.enable_accesskit();
-    let at = tool_rect(&settled(&mut app, &ctx, 0.0, 1000.0), "selection").center();
+    let menu_rows = |nodes: &[Node]| -> Vec<String> {
+        nodes.iter().filter(|n| matches!(n.role(), Role::MenuItem | Role::MenuItemCheckBox)).filter_map(|n| n.label().map(str::to_owned)).collect()
+    };
+    let nodes = settled(&mut app, &ctx, 0.0, 1000.0);
+    let at = tool_rect(&nodes, "selection").center();
+    // The window's menu bar has menu items too.
+    let menu_bar = menu_rows(&nodes);
     let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Default::default() };
     frame(&mut app, &ctx, 1.0, vec![Event::PointerMoved(at), button(true)], 1000.0);
     frame(&mut app, &ctx, 1.05, vec![button(false)], 1000.0);
     let nodes = settled(&mut app, &ctx, 1.1, 1000.0);
-    let rows: Vec<&str> = nodes.iter().filter(|n| matches!(n.role(), Role::MenuItem | Role::MenuItemCheckBox)).filter_map(Node::label).collect();
+    let mut rows = menu_rows(&nodes);
+    rows.retain(|row| !menu_bar.contains(row));
     assert_eq!(rows, ["Selection Tool Settings…"]);
     let row = named_rect(&nodes, "Selection Tool Settings…").center();
     click(&mut app, &ctx, 2.0, row, 1000.0);
