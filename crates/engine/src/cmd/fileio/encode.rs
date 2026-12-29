@@ -823,6 +823,10 @@ fn bounds_without(doc: &Document, format: &str, objects: bool, left_out: &dyn Fn
     if let Some(layers) = layers {
         d.to_mut().layers = layers;
     }
+    if !symbols.is_empty() {
+        // Type that shows a symbol inline is laid out by the symbol's whole art.
+        d.to_mut().keep_inline_sizes_of(doc);
+    }
     for (i, art) in symbols {
         if let Some(s) = d.to_mut().symbols.get_mut(i) {
             s.art = art;
@@ -1077,6 +1081,7 @@ fn with_placed_copies(
         return None;
     }
     let mut d = doc.clone();
+    d.keep_inline_sizes_of(doc);
     for (n, new) in d.layers.iter_mut().chain(d.symbols.iter_mut().map(|s| &mut s.art)).zip(layers.into_iter().chain(arts)) {
         if let Some(new) = new {
             *n = new;
