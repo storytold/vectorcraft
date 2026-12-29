@@ -596,4 +596,15 @@ mod tests {
         }
         assert_eq!(shown_stretches(&AncestorClips::default(), &pts).unwrap(), [pts.to_vec()]);
     }
+
+    /// The fill of an open path ends at the straight line between its ends, whatever handles they carry.
+    #[test]
+    fn handles_past_the_ends_of_an_open_path_do_not_bend_its_fill() {
+        let mut outline = SubPath::polyline(&[(0.0, 0.0), (200.0, 50.0), (0.0, 100.0)].map(Point::from), false);
+        outline.anchors.first_mut().unwrap().h_in = Point::new(-80.0, 0.0);
+        outline.anchors.last_mut().unwrap().h_out = Point::new(-80.0, 100.0);
+        let source = Node::path(NodeId(1), PathData::single(outline), filled());
+        assert!(covers(&source, Point::new(10.0, 50.0)));
+        assert!(!covers(&source, Point::new(-10.0, 50.0)));
+    }
 }
