@@ -648,7 +648,7 @@ pub struct InstanceRowEffects {
 impl InstanceRowEffects {
     /// Add the inherited effects to a piece of art produced during outlining. Without `doc`, no
     /// symbol instance in it takes them.
-    pub(crate) fn apply_to_art(&self, doc: Option<&Document>, art: &mut Node) {
+    pub fn apply_to_art(&self, doc: Option<&Document>, art: &mut Node) {
         apply_rows(art, self, RowTransfer::new(doc, true));
     }
 }
