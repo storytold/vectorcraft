@@ -1109,6 +1109,8 @@ mod tests {
     /// region without the paint of either.
     #[test]
     fn a_clipping_path_without_its_paint_clips_to_the_same_region() {
+        use kurbo::Shape as _;
+
         let outline = craft_geom::shapes::rectangle(Rect::new(50.0, 50.0, 150.0, 150.0));
         let black = || Paint::solid(Color::BLACK);
         for effect_on in [0, 1] {

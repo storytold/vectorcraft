@@ -1383,6 +1383,25 @@ fn a_shared_handle_preview_of_locked_paths_alone_refuses_bad_params() {
     s.commit_interaction().unwrap();
 }
 
+/// An arrow key moves a visible corner, edge or curve without what lies on it where a clipping mask hides that.
+#[test]
+fn an_arrow_key_leaves_what_a_mask_hides() {
+    let corners = |s: &Session, id: NodeId| [0, 1, 2, 3].map(|i| anchor(s, id, i));
+    let mask = json!([{"x": 250, "y": 90}, {"x": 310, "y": 90}, {"x": 310, "y": 210}, {"x": 250, "y": 210}]);
+    // The left shape's corner at the top of the edge, and the curved edge itself.
+    for (at, moved) in [((200.0, 100.0), (205.0, 100.0)), ((222.5, 124.0625), (200.0, 100.0))] {
+        let mut s = session();
+        let [left, right] = curved_edge_in_a_mask(&mut s, mask.clone());
+        ready(&mut s);
+        click(&mut s, at, Mods::default());
+        let hidden = corners(&s, right);
+        nudge(&mut s, 5.0);
+        near(anchor(&s, left, 1).p, moved);
+        assert!(anchor(&s, left, 1).h_out.x > 240.5, "the visible shape changes: {:?}", anchor(&s, left, 1));
+        assert_eq!(corners(&s, right), hidden, "{at:?}");
+    }
+}
+
 /// An edge and an anchor that a clipping mask hides stay when the visible edge or corner they lie on is dragged.
 #[test]
 fn what_a_mask_hides_stays_when_the_edge_or_corner_under_it_moves() {

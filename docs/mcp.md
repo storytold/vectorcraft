@@ -30171,6 +30171,7 @@ a stroke when it has `rect`. With both `rect` and `points`, the command also tou
 finish. Otherwise, Escape cancels the pending merge and the clicks waiting for it. Escape also cancels a released
 gesture waiting for its first region map. With more than 128 path segments selected, or art clipped by type, a group or
 a path with an effect, the art is read on another thread too, so the window goes on and Escape works during that time.
+The web build has no other threads: there the window waits while the art is read, and Escape cannot stop it.
 
 A clip group with filled art, an image or type in it is one object for the Shape Builder, with the outline of its
 clipping path. Its edges cannot be erased on their own. Deleting or merging a region makes the clipping path smaller
@@ -30201,7 +30202,7 @@ when every mask around it reaches that area. While the
 pointer hovers an area, the tool outlines it in red and the pointer shows the bucket with paint; elsewhere the pointer
 shows the empty bucket, and a click there does nothing. The new path appears on the press and is kept on the release;
 Escape or a canceled touch before the release takes it back. In a document of more than 128 path segments, or with art clipped by type, a group
-or a path with an effect, the tool reads the paths and looks for the hovered area on another thread, and the outline appears when that search is done. The tool sends `shapeBuilder.copyRegion` with `point`, the Shape Builder's gap
+or a path with an effect, the tool reads the paths and looks for the hovered area on another thread, and the outline appears when that search is done. The web build does both at once, and the window waits for them. The tool sends `shapeBuilder.copyRegion` with `point`, the Shape Builder's gap
 length (`gap`, 0 with Gap Detection off) and its `openFilledAsClosed`: the two tools share `gapDetection`, `gapLength`
 and `openFilledAsClosed`, so `tool.setOption` on either one sets them for both, and `fillArea` has no other options.
 Double-clicking the Fill Area tool opens the Shape Builder Tool Options (`tool.options {tool: "fillArea"}`, dialog
