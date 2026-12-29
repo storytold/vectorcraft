@@ -1609,7 +1609,7 @@ fn with_whole_effects(effects: &mut FillEffects, objects: Option<usize>, own_fil
 /// in a compound shape ([`only_shapes`]).
 fn expand_gradient_fills(s: &mut Session, to: GradientTo, effects: &mut FillEffects) -> Result<()> {
     let roots = selected_roots(s)?;
-    s.edit("Expand", |d, sel| {
+    let mut expand = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| -> Result<()> {
         let (mut ids, mut changed) = (vec![], 0);
         for r in &roots {
             let (id, n) = replace_leaves(d, *r, |d, l| {
@@ -1629,7 +1629,9 @@ fn expand_gradient_fills(s: &mut Session, to: GradientTo, effects: &mut FillEffe
         }
         sel.set(ids);
         Ok(())
-    })
+    };
+    // Geometry effects shape the art, and an envelope maps from a box without them.
+    s.edit("Expand", |d, sel| d.keep_envelope_sources(&roots, |d| expand(d, sel)))
 }
 
 /// Give each fill on the plain copies in `art` that paints only the closed subpaths of its path a path
@@ -1886,7 +1888,7 @@ fn gradient_art(d: &mut Document, l: &Node, path: &PathData, bounds: Rect, f: &F
 /// So does one in a compound shape ([`only_shapes`]).
 fn expand_pattern_fills(s: &mut Session, effects: &mut FillEffects) -> Result<()> {
     let roots = selected_roots(s)?;
-    s.edit("Expand", |d, sel| {
+    let mut expand = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| -> Result<()> {
         let (mut ids, mut changed) = (vec![], 0);
         for r in &roots {
             let (id, n) = replace_leaves(d, *r, |d, l| {
@@ -1911,7 +1913,8 @@ fn expand_pattern_fills(s: &mut Session, effects: &mut FillEffects) -> Result<()
         }
         sel.set(ids);
         Ok(())
-    })
+    };
+    s.edit("Expand", |d, sel| d.keep_envelope_sources(&roots, |d| expand(d, sel)))
 }
 
 /// Path `l` with each pattern fill turned into the tiles it paints over the box of the outline it

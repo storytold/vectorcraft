@@ -1121,6 +1121,23 @@ mod tests {
         assert!(serde_json::to_value(margins).unwrap().get("boundsShift").is_none());
     }
 
+    /// The outline of a straight line is mapped with its thickness, which the line's own box does not have, and
+    /// keeps the length of that box. Margins give the line's box a height of its own.
+    #[test]
+    fn the_outline_of_a_straight_line_has_a_height_in_an_envelope() {
+        let path = |r: Rect| Node::path(NodeId(2), craft_geom::shapes::rectangle(r), crate::Appearance::default_art());
+        let (line, outline) = (Rect::new(0.0, 50.0, 100.0, 50.0), Rect::new(-5.0, 45.0, 105.0, 55.0));
+        let margins = EnvelopeOptions { bounds_margin: [0.0625, 0.0625, 0.0, 0.0], ..EnvelopeOptions::NEW };
+        for (options, want) in [(EnvelopeOptions::NEW, Rect::new(0.0, 45.0, 100.0, 55.0)), (margins, line)] {
+            let mut n = flat_envelope(3, path(line), Affine::IDENTITY, options);
+            let source = envelope_source(&n).unwrap();
+            n.children_mut().unwrap()[0] = Arc::new(path(outline));
+            keep_envelope_source(&mut n, Some(source));
+            let got = source_bounds(&n);
+            assert!(side_distance(got, want) < 1e-6, "{options:?}: {got:?}");
+        }
+    }
+
     /// Shifts that give a box inside out or one that isn't finite count as none.
     #[test]
     fn an_envelope_ignores_a_shift_that_leaves_no_box() {
@@ -1170,6 +1187,20 @@ mod tests {
         n.transform(Affine::scale(0.5) * craft_geom::rotate_deg(-90.0), true);
         let back = source_bounds(&n);
         assert!(side_distance(back, Rect::new(12.5, 27.5, 57.5, 117.5)) < 1e-6, "{back:?}");
+
+        // Content without a width or height, beside its box.
+        for (what, content) in [
+            ("a point", Rect::new(50.0, 65.0, 50.0, 65.0)),
+            ("a line across", Rect::new(50.0, 10.0, 150.0, 10.0)),
+            ("a line down", Rect::new(50.0, 10.0, 50.0, 90.0)),
+        ] {
+            let content = Node::path(NodeId(2), craft_geom::shapes::rectangle(content), crate::Appearance::default_art());
+            let mut n = flat_envelope(3, content, Affine::IDENTITY, EnvelopeOptions::NEW);
+            keep_envelope_source(&mut n, Some(EnvelopeSource { bounds: Rect::new(200.0, 60.0, 210.0, 70.0), edit_margin: false }));
+            n.transform(Affine::scale_non_uniform(2.0, 3.0), true);
+            let scaled = source_bounds(&n);
+            assert!(side_distance(scaled, Rect::new(400.0, 180.0, 420.0, 210.0)) < 1e-6, "{what}: {scaled:?}");
+        }
     }
 
     /// Replacing an object keeps the box of every envelope around it: the outer one is measured by the

@@ -5,10 +5,10 @@
 
 use std::sync::Arc;
 
-use craft_geom::{Affine, Point, Rect, shapes};
+use craft_geom::{Affine, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
-use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+use vectorcraft_color::{Color, Gradient, GradientPaint, Paint};
+use vectorcraft_doc::live::{BlendSpacing, BlendSpec, envelope_source};
 use vectorcraft_doc::{Appearance, AppearanceItem, CharStyle, Effect, Node, NodeKind, RepeatSpec, Symbol, SymbolOverride, TextKind, TextObject};
 use vectorcraft_flatten::own_paint::PAINTED_OVER;
 
@@ -1333,6 +1333,79 @@ fn breaking_a_link_in_an_envelope_keeps_its_look() {
             assert_eq!(differing(&drawn, &render(&s), 0), 0, "{what}: {command}, saved and opened");
         }
     }
+}
+
+/// The art of an effect and the outline of a stroke reach past the object they are made from, and have the place and
+/// size that an envelope around it gave them.
+#[test]
+fn expanding_effects_and_strokes_in_an_envelope_keeps_their_look() {
+    let mut offset = Node::clone(&dot(103, 90.0, 20.0));
+    offset.appearance.effects.push(effect("path.offsetPath", json!({"offset": 4})));
+    let [(_, stroked), _] = envelopes(102);
+    for (what, envelope, commands) in [
+        ("instance with an effect", envelope_around(102, offset), ["object.expand", "effect.expandAppearance"]),
+        ("stroked square", stroked, ["object.expand", "object.path.outlineStroke"]),
+    ] {
+        for command in commands {
+            let mut s = holding(vec![envelope.clone()], &[103]);
+            assert!(differing(&render(&holding(vec![], &[])), &render(&s), 64) > 500, "{what}: the art shows");
+            command_keeps_shapes(&mut s, command, json!({}), &[], what);
+            assert_eq!((envelope_objects(&s), live_objects(&s)), (1, (0, 0)), "{what}: {command} leaves the envelope live");
+        }
+    }
+}
+
+/// Commands that replace an object by art with other bounds leave the box that the envelope around it maps from.
+#[test]
+fn replacing_an_object_by_its_art_keeps_the_box_of_its_envelope() {
+    let [(_, stroked), _] = envelopes(102);
+    let mut shaded = Node::clone(&square(103, 90.0, 20.0));
+    shaded.appearance.set_fill(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default()))));
+    shaded.appearance.effects.push(effect("path.offsetPath", json!({"offset": 4})));
+    let [(_, framed), _] = type_with_more_than_letters(103);
+    let inner = envelope_around(103, Node::clone(&dot(104, 90.0, 20.0)));
+    let painted = painted_group(103, vec![square(104, 90.0, 20.0), dot(105, 60.0, 60.0)]);
+    // The steps are between the ends of the spine, and the spine turns to both sides of them.
+    let mut around = blend(103, vec![square(104, 90.0, 20.0), square(105, 90.0, 80.0)]);
+    let NodeKind::Blend { spec, .. } = &mut around.kind else { panic!("a blend") };
+    let turns = [(105.0, 35.0), (180.0, 50.0), (105.0, 65.0), (30.0, 80.0), (105.0, 95.0)].map(Point::from);
+    spec.spine.insert(PathData::default()).subpaths.push(SubPath::polyline(&turns, false));
+
+    let fills = json!({"object": false, "stroke": false, "fill": true});
+    let cases = [
+        ("stroke", stroked, 103, "object.rasterize", json!({})),
+        ("gradient fill with an effect", envelope_around(102, shaded), 103, "object.expand", fills),
+        ("type with a painted frame", envelope_around(102, framed), 103, "type.createOutlines", json!({})),
+        ("envelope", envelope_around(102, inner), 103, "object.envelope.expand", json!({})),
+        ("painted group", envelope_around(102, painted), 105, "symbol.breakLink", json!({})),
+        ("blend", envelope_around(102, around), 103, "object.blend.expand", json!({})),
+    ];
+    for (what, envelope, selected, command, params) in cases {
+        let before = envelope_source(&envelope).unwrap().bounds;
+        let mut s = holding(vec![envelope], &[selected]);
+        run(&mut s, command, params);
+        let made = node(&s, NodeId(102));
+        let NodeKind::Envelope { options, .. } = &made.kind else { panic!("{what}: the envelope stays") };
+        assert_ne!(options.bounds_shift, [0.0; 4], "{what}: the art has other bounds than the object");
+        let after = envelope_source(&made).unwrap().bounds;
+        let moved = [after.x0 - before.x0, after.y0 - before.y0, after.x1 - before.x1, after.y1 - before.y1];
+        assert!(moved.iter().fold(0.0, |most: f64, side| most.max(side.abs())) < 1e-6, "{what}: {before:?} became {after:?}");
+    }
+}
+
+/// The image of an object in an envelope and one outside it goes into the envelope, which maps from the box of all of
+/// the image. Another envelope around both objects keeps its box.
+#[test]
+fn rasterizing_objects_in_and_beside_an_envelope_maps_the_whole_image() {
+    let inner = Arc::new(envelope_around(102, Node::clone(&square(103, 90.0, 20.0))));
+    let outer = envelope_around(110, Node::group(NodeId(109), vec![square(101, 20.0, 20.0), inner]));
+    let before = envelope_source(&outer).unwrap().bounds;
+    let mut s = holding(vec![outer], &[101, 103]);
+    run(&mut s, "object.rasterize", json!({}));
+    let inner = envelope_source(&node(&s, NodeId(102))).unwrap().bounds;
+    assert!(inner.x0 < 25.0 && inner.x1 > 115.0, "the image reaches from one square to the other: {inner:?}");
+    let after = envelope_source(&node(&s, NodeId(110))).unwrap().bounds;
+    assert!((after.x0 - before.x0).abs() < 1e-6 && (after.x1 - before.x1).abs() < 1e-6, "{before:?} became {after:?}");
 }
 
 /// The box of a turned Repeat is larger than that of its copies, so an envelope around it keeps the box it maps from

@@ -2968,7 +2968,7 @@ fn paint_before_outlining(d: &mut Document, roots: &[NodeId], stays: StaysStroke
 /// Replace the strokes of `roots` with filled outlines in one undo step, and select the results. `left` as
 /// for [`outline_stroke_except`].
 fn outline_roots(s: &mut Session, roots: &[NodeId], stays: StaysStroked, left: &mut Vec<NodeId>) -> Result<Vec<NodeId>> {
-    s.edit("Outline Stroke", |d, sel| {
+    let mut outline = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| -> Result<Vec<NodeId>> {
         let before = d.clone();
         // Outlining the strokes in a graph does not move or scale its plot at the next redraw.
         let graphs = super::graph::graphs_holding(d, roots);
@@ -2997,7 +2997,9 @@ fn outline_roots(s: &mut Session, roots: &[NodeId], stays: StaysStroked, left: &
         super::graph::keep_placed(d, &graphs);
         sel.set(new_sel.iter().copied());
         Ok(new_sel)
-    })
+    };
+    // The outline of a stroke counts in the box an envelope maps from.
+    s.edit("Outline Stroke", |d, sel| d.keep_envelope_sources(roots, |d| outline(d, sel)))
 }
 
 // ---------- Simplify / Add Anchor Points ----------

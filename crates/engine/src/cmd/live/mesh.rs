@@ -1838,9 +1838,13 @@ pub(crate) fn expand_meshes(d: &mut Document, meshes: &[NodeId], left: MeshBudge
         groups.push((*id, mesh_group(d, &n, &expansion)?));
     }
     let count = groups.len();
-    for (id, g) in groups {
-        *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
-    }
+    let ids: Vec<NodeId> = groups.iter().map(|(id, _)| *id).collect();
+    d.keep_envelope_sources(&ids, |d| -> Result<()> {
+        for (id, g) in groups {
+            *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
+        }
+        Ok(())
+    })?;
     Ok(count)
 }
 
@@ -1851,11 +1855,12 @@ pub(super) fn mesh_expand(s: &mut Session, _: &Value) -> Result<Value> {
     let ids = s.edit_with_mesh_effect("Expand Gradient Mesh", super::super::globaledit::MeshEffect::Expand(&expansion), |d, sel| {
         let mut out = vec![];
         expansion.left.set(mesh_budget(d));
-        for m in &meshes {
-            let Some(n) = d.node(*m).cloned() else { continue };
+        d.keep_envelope_sources_each(&meshes, |d, m| -> Result<()> {
+            let Some(n) = d.node(m).cloned() else { return Ok(()) };
             let expanded = expand_mesh(d, &n, session_id.map(|session| (session, n.id)), &expansion)?;
-            out.extend(replace_with(d, *m, vec![expanded])?);
-        }
+            out.extend(replace_with(d, m, vec![expanded])?);
+            Ok(())
+        })?;
         check_mesh_document_budget(d)?;
         sel.set(out.iter().copied());
         Ok(out)

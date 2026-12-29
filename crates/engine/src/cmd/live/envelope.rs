@@ -431,9 +431,7 @@ fn expand_keeping_paint(d: &mut Document, envs: Vec<NodeId>, left: &mut Vec<Node
     *left = envs;
     let (ids, stay) = split?;
     *left = stay;
-    for e in &ids {
-        expand_envelope(d, *e)?;
-    }
+    d.keep_envelope_sources_each(&ids, expand_envelope)?;
     Ok(ids)
 }
 

@@ -2447,9 +2447,11 @@ fn expand_raster_pieces(
     skip: &mut AppearanceSkip,
     raster: &mut RasterBudget,
 ) -> Node {
+    let source = vectorcraft_doc::live::envelope_source(&m);
     for c in m.children_mut().into_iter().flatten() {
         expand_raster_piece(d, c, brushes, skip, raster);
     }
+    vectorcraft_doc::live::keep_envelope_source(&mut m, source);
     m
 }
 
@@ -2485,6 +2487,7 @@ fn expand_raster_piece(
 /// copies in that art keep the raster effects of their fills and strokes
 /// ([`rasterfx::split_at`]), for [`expand_raster_pieces`].
 fn expand_nested_instances(d: &mut Document, m: &mut Node, depth: usize, budget: &mut u64, splits: &mut bool, raster: &mut RasterBudget) {
+    let source = vectorcraft_doc::live::envelope_source(m);
     for c in m.children_mut().into_iter().flatten() {
         if !matches!(c.kind, NodeKind::SymbolInstance { .. }) {
             if c.children().is_some() {
@@ -2496,6 +2499,7 @@ fn expand_nested_instances(d: &mut Document, m: &mut Node, depth: usize, budget:
             *c = Arc::new(a);
         }
     }
+    vectorcraft_doc::live::keep_envelope_source(m, source);
 }
 
 /// Symbol instance `c`, art an instance placed (`depth` instances deep), as art: the raster
@@ -4237,7 +4241,7 @@ fn expand_appearance_of(
     let colorized_ok = super::paint::check_colorized(&s.doc()?.doc).is_ok();
     let held = held_by_faces(&s.doc()?.doc, &roots);
     let mut raster = RasterBudget { objects_left: objects.left, ..RasterBudget::new() };
-    let expanded = s.edit("Expand Appearance", |d, sel| {
+    let expand = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| -> Result<(Vec<NodeId>, Vec<NodeId>)> {
         let before = d.clone();
         // The art of graph designs in the graphs and series among the roots stays as the graph draws it. A group whose
         // own effect turns it into other art as a whole (a blur, feather or inner glow makes it an image) takes its
@@ -4285,7 +4289,9 @@ fn expand_appearance_of(
         }
         super::paint::check_colorized_kept(colorized_ok, d).map_err(|e| bad("Expand Appearance", e))?;
         Ok((out, skip.sampled_copies))
-    });
+    };
+    // The art can have other bounds than the object: effects reach past it, and an instance counts as a square.
+    let expanded = s.edit("Expand Appearance", |d, sel| d.keep_envelope_sources(&roots, |d| expand(d, sel)));
     objects.left = raster.objects_left;
     let d = &s.doc()?.doc;
     for n in raster.refused.iter().filter_map(|id| d.node(*id)) {

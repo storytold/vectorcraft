@@ -1485,7 +1485,8 @@ fn mark_clipping_paths_around(d: &mut Document, id: NodeId) {
 /// Return the outline IDs and whether any Repeater boundary paint or parts were omitted. `left` as for
 /// [`outline_type_except`].
 fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>, left: &mut Vec<NodeId>) -> Result<(Vec<NodeId>, bool)> {
-    s.edit("Create Outlines", |d, sel| {
+    let around = texts.clone();
+    let outline = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| -> Result<(Vec<NodeId>, bool)> {
         // Outlining a graph's labels does not move or scale its plot at the next redraw.
         let graphs = super::graph::graphs_holding(d, &texts);
         let before = (!super::dimension::reached(d, &roots).is_empty()).then(|| d.clone());
@@ -1666,7 +1667,9 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>, 
         super::graph::keep_placed(d, &graphs);
         sel.set(new_sel);
         Ok((out, boundary_parts_dropped))
-    })
+    };
+    // The outlines hold the frame of the type and its character strokes too, which its box leaves out.
+    s.edit("Create Outlines", |d, sel| d.keep_envelope_sources(&around, |d| outline(d, sel)))
 }
 
 /// [`Session::edit`] for a type command that may set what the type already has: `f` runs on a

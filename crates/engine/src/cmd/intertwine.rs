@@ -733,9 +733,8 @@ pub(crate) fn expand_intertwines(
             });
         }
     }
-    for g in groups.iter().rev() {
-        expand_group(d, *g, left)?;
-    }
+    groups.reverse();
+    d.keep_envelope_sources_each(&groups, |d, g| expand_group(d, g, left))?;
     Ok(groups.len())
 }
 

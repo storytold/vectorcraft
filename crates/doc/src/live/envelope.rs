@@ -240,6 +240,7 @@ impl EnvelopeOptions {
         if !now.is_finite() || !source.is_finite() {
             return unshifted;
         }
+        let source = self.with_lengths_of(now, source);
         let past = |r: Rect| [r.y0 - source.y0, source.y1 - r.y1, r.x0 - source.x0, source.x1 - r.x1];
         let size = [now.width(), now.height(), source.width(), source.height()].into_iter().fold(0.0, f64::max);
         let is_source = |r: Rect| past(r).iter().all(|p| p.abs() <= 1e-9 * size);
@@ -254,17 +255,41 @@ impl EnvelopeOptions {
         if bounds_shift.iter().all(|s| s.is_finite()) { Self { bounds_shift, ..self } } else { unshifted }
     }
 
-    /// These options for an envelope whose frame, moved with it, is `composed`. Where the envelope then
-    /// keeps the page's axes ([`envelope_frame`]), the shifts in points take the scale.
-    pub(crate) fn moved(self, composed: Affine) -> Self {
+    /// `source` with the sides of `now` along an axis where `source` has no length, also with the margins,
+    /// and `now` has one. The outline of a straight line would have no thickness mapped from the line's box.
+    fn with_lengths_of(&self, now: Rect, source: Rect) -> Rect {
+        let grown = self.with_margins(source);
+        let flat = |mapped: f64, new: f64| mapped < 1e-6 && new >= 1e-6;
+        let (x, y) = (flat(grown.width(), now.width()), flat(grown.height(), now.height()));
+        let (x0, x1) = if x { (now.x0, now.x1) } else { (source.x0, source.x1) };
+        let (y0, y1) = if y { (now.y0, now.y1) } else { (source.y0, source.y1) };
+        Rect::new(x0, y0, x1, y1)
+    }
+
+    /// These options for an envelope around `content`, which has not moved yet, when its frame `frame` moves to
+    /// `composed`. Where the envelope then keeps the page's axes ([`envelope_frame`]), the shifts in points
+    /// take the scale. So do the shares of content without a width or height, whose length can be the other
+    /// side's ([`envelope_margin_lengths`]).
+    pub(crate) fn moved(self, composed: Affine, content: &[Arc<Node>], frame: Affine) -> Self {
         if self.bounds_shift == [0.0; 4] || envelope_frame(composed) != Affine::IDENTITY {
             return self;
         }
         let [h, _, _, v, _, _] = composed.as_coeffs();
         let scales = [v, v, h, h];
+        let to_frame = if usable_frame(frame) { frame.inverse() } else { Affine::IDENTITY };
+        let inside = self.bounds_shift.iter().any(|s| *s < 0.0);
+        // The lengths that the shares are of, before and after, for content without a width or height.
+        let lengths = inside.then(|| content_geometry(content, to_frame)).flatten().and_then(|r| {
+            let of = |w: f64, h: f64| envelope_margin_lengths(Rect::new(0.0, 0.0, w, h)).unwrap_or([1.0; 4]);
+            (r.width() < 1e-6 || r.height() < 1e-6).then(|| (of(r.width(), r.height()), of(r.width() * h, r.height() * v)))
+        });
         let bounds_shift = std::array::from_fn(|side| {
             let shift = self.bounds_shift[side];
-            if shift > 0.0 { shift * scales[side] } else { shift }
+            match lengths {
+                _ if shift > 0.0 => shift * scales[side],
+                Some((before, after)) => shift * before[side] * scales[side] / after[side],
+                None => shift,
+            }
         });
         Self { bounds_shift, ..self }
     }
@@ -1331,7 +1356,8 @@ impl crate::Document {
     /// Run `edit`, which replaces objects `ids` by art that looks the same, and make the envelopes around
     /// them map from the boxes they mapped from before. An envelope maps from the bounds of its content,
     /// and the art can have other bounds than the object: a symbol instance counts as a square of a
-    /// fixed size, a turned Repeat as more than its copies, and a placed document as its page.
+    /// fixed size, a turned Repeat as more than its copies, a placed document as its page, and an object
+    /// with strokes or effects as its shape without them.
     ///
     /// The envelopes in the objects `ids` are left to `edit`, which can move them or make copies of them:
     /// it calls [`keep_envelope_source`] where it changes what they hold.
@@ -1453,7 +1479,8 @@ pub(crate) fn envelope_bounds_with(
                 // A reset or invalid frame remeasures live content on the transformed page
                 // axes. In particular, a Grid Repeat still uses its spacing on those axes.
                 if moved_frame != composed || !usable_frame(frame) || !usable_frame(composed) {
-                    return EnvelopeMap::new_with(kind, moved_frame, options.moved(composed), |to| measure(content, to * transform))?.bounds();
+                    return EnvelopeMap::new_with(kind, moved_frame, options.moved(composed, content, frame), |to| measure(content, to * transform))?
+                        .bounds();
                 }
             }
             EnvelopeMap::new_with(kind, frame, options, |to| measure(content, to))?.bounds_in(transform)
