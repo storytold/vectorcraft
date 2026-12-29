@@ -7,7 +7,7 @@ use std::sync::Arc;
 use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_doc::{ColorProfiles, Composer, Document, ImageBlob, ImageObject, Node, NodeKind, OpacityMask, Symbol};
-use vectorcraft_format::{FormatError, SaveOptions, VERSION, is_compressed, load, preview, save, save_with, sniff};
+use vectorcraft_format::{FormatError, LIVE_STAR_SINCE, SaveOptions, VERSION, is_compressed, load, preview, save, save_with, sniff};
 use vectorcraft_testkit::fixtures;
 use vectorcraft_testkit::invariants::{check_native_roundtrip, doc_json, json_approx_eq};
 
@@ -64,6 +64,31 @@ fn opts(version: u32, compress: bool) -> SaveOptions {
 }
 
 #[test]
+fn spot_tint_sources_round_trip() {
+    use vectorcraft_doc::color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint, Swatch};
+
+    let (cmyk, rgb) = (Color::cmyk(0.8, 0.3, 0.0, 0.1), Color::rgb(0.1, 0.4, 0.9));
+    let mut d = Document::new_with_mode(100.0, 100.0, vectorcraft_doc::ColorMode::Cmyk);
+    d.swatches.push(Swatch { name: "Harbor".into(), paint: Paint::solid(cmyk), global: true, spot: true });
+    d.set_tint_source("Harbor", rgb);
+    let mut g = Gradient::new(
+        GradientKind::Linear,
+        vec![
+            GradientStop { swatch: Some("Harbor".into()), tint: 0.5, ..GradientStop::new(0.0, rgb.tinted(0.5)) },
+            GradientStop::new(1.0, Color::WHITE),
+        ],
+    );
+    assert!(d.source_stops(&mut g));
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(g)));
+    d.swatches.push(Swatch { name: "Fade".into(), paint, global: false, spot: false });
+    let back = load(&save(&d, false)).unwrap();
+    assert_eq!(back.tint_paint("Harbor", 0.3).and_then(|p| p.color()), Some(rgb.tinted(0.3)));
+    let Paint::Gradient(g) = &back.swatch("Fade").unwrap().paint else { panic!("a gradient") };
+    let stop = &g.gradient.stops[0];
+    assert_eq!((stop.swatch.as_deref(), stop.tint, stop.tint_source()), (Some("Harbor"), 0.5, Some(rgb)));
+}
+
+#[test]
 fn area_type_vertical_alignment_round_trips() {
     let d = rich_doc();
     let text = String::from_utf8(save(&d, false)).unwrap();
@@ -115,7 +140,7 @@ fn compressed_files_load() {
     assert!(!flate2_unpack(&packed).contains(&b'\n'));
     // A legacy (v2, pre-rename) file compressed by hand opens too.
     let text = String::from_utf8(plain.clone()).unwrap();
-    let legacy = text.replacen(&format!("\"format\":\"vectorcraft\",\"version\":{VERSION}"), "\"format\":\"drawcraft\",\"version\":2", 1);
+    let legacy = text.replacen(&format!("\"format\":\"vectorcraft\",\"version\":{LIVE_STAR_SINCE}"), "\"format\":\"drawcraft\",\"version\":2", 1);
     assert_ne!(legacy, text);
     let legacy = gzip(legacy.as_bytes());
     assert!(sniff(&legacy));
@@ -222,15 +247,16 @@ fn text_composer_round_trips() {
     let mut v = json_of(&bytes);
     strip(&mut v);
     let d2 = load(&serde_json::to_vec(&v).unwrap()).unwrap();
+    assert_eq!(composers(&d2).len(), composers(&d).len());
     assert!(composers(&d2).iter().all(|c| *c == Composer::EveryLine), "{:?}", composers(&d2));
     assert!(!String::from_utf8_lossy(&save(&d2, false)).contains("composer"));
 }
 
-/// Every composer reads back as it was saved (the two Standard ones as their own values), and the
+/// Every composer reads back as it was saved (the Standard and Balanced ones as their own values), and the
 /// ME&SA names are the ones files have always used: `everyLine` stays the unwritten default and
 /// `singleLine` keeps its spelling, so a document that never picks a Standard composer is unchanged.
 #[test]
-fn all_four_composers_round_trip() {
+fn all_six_composers_round_trip() {
     use vectorcraft_doc::{TextKind, TextObject};
     let one = |c: Composer| {
         let mut d = Document::new(200.0, 200.0);
@@ -246,6 +272,8 @@ fn all_four_composers_round_trip() {
         (Composer::EveryLine, None),
         (Composer::StandardSingleLine, Some("standardSingleLine")),
         (Composer::StandardEveryLine, Some("standardEveryLine")),
+        (Composer::Balanced, Some("balanced")),
+        (Composer::StandardBalanced, Some("standardBalanced")),
     ] {
         let bytes = save(&one(c), false);
         let text = String::from_utf8_lossy(&bytes);
@@ -306,7 +334,8 @@ fn saves_down_to_older_versions() {
         assert_eq!(text.contains("\"p\":["), version == 2);
     }
     let v3 = json_of(&save(&d, false));
-    assert_eq!((v3["format"].as_str(), v3["version"].as_u64()), (Some("vectorcraft"), Some(VERSION as u64)));
+    // A standard canvas is saved as version 5 unless asked otherwise.
+    assert_eq!((v3["format"].as_str(), v3["version"].as_u64()), (Some("vectorcraft"), Some(u64::from(LIVE_STAR_SINCE))));
     assert_eq!(v3["document"]["color_profiles"], json!({"cmyk": "Coated"}));
     assert!(v3["document"]["unknown"].get("colorProfiles").is_none());
     // Out of range, and compression older apps can't read.
@@ -315,8 +344,8 @@ fn saves_down_to_older_versions() {
     assert!(matches!(save_with(&d, &opts(2, true)), Err(FormatError::CompressedTooOld(2))));
 }
 
-/// Versions before [`VERSION`] don't know live stars: a save for them writes the star's outline as
-/// a plain path, which those versions read; the current version keeps the star live.
+/// Versions before [`vectorcraft_format::LIVE_STAR_SINCE`] save and read a star's outline as a
+/// plain path. Versions at or after that cutoff keep the star live.
 #[test]
 fn older_versions_get_a_live_star_as_its_path() {
     let mut d = Document::new(100.0, 100.0);
@@ -336,7 +365,7 @@ fn older_versions_get_a_live_star_as_its_path() {
     }
     let layer = d.layers[0].id;
     d.insert(Some(layer), usize::MAX, node).unwrap();
-    for version in 1..VERSION {
+    for version in 1..vectorcraft_format::LIVE_STAR_SINCE {
         let bytes = save_with(&d, &opts(version, false)).unwrap();
         let text = String::from_utf8(bytes.clone()).unwrap();
         assert!(!text.contains("\"star\""), "v{version} writes no live star");
@@ -350,10 +379,12 @@ fn older_versions_get_a_live_star_as_its_path() {
         });
         assert_eq!(anchors, Some(10), "v{version} keeps the star's outline");
     }
-    let back = load(&save(&d, false)).unwrap();
-    let mut live = None;
-    back.walk(|n| live = live.clone().or(n.live_shape().cloned()));
-    assert_eq!(live, Some(star));
+    for version in vectorcraft_format::LIVE_STAR_SINCE..=VERSION {
+        let back = load(&save_with(&d, &opts(version, false)).unwrap()).unwrap();
+        let mut live = None;
+        back.walk(|n| live = live.clone().or(n.live_shape().cloned()));
+        assert_eq!(live.as_ref(), Some(&star), "v{version} keeps the live star");
+    }
 }
 
 #[test]

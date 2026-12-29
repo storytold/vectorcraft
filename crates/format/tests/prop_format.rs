@@ -42,6 +42,7 @@ proptest! {
         prop_assert_eq!(base64_decode(&spaced), Some(data));
     }
 
+    // test-lint: allow no-assertion a fuzz test: any text may decode or not; it only must not panic
     #[test]
     fn base64_decode_never_panics(s in ".{0,64}") {
         let _ = base64_decode(&s);
@@ -56,6 +57,7 @@ proptest! {
     }
 
     /// Mutating a valid file (byte flips / truncation) never panics the loader.
+    // test-lint: allow no-assertion a fuzz test: a damaged file may load or not; it only must not panic
     #[test]
     fn load_mutated_file_never_panics(cut in 0usize..4000, flips in prop::collection::vec((0usize..4000, any::<u8>()), 0..8)) {
         let mut bytes = save(&Document::new(100.0, 100.0), false);
@@ -186,7 +188,7 @@ fn rich_document_roundtrips() {
     assert!(sniff(&bytes));
     let v: Value = serde_json::from_slice(&bytes).unwrap();
     assert_eq!(v["format"], "vectorcraft");
-    assert_eq!(v["version"], vectorcraft_format::VERSION);
+    assert_eq!(v["version"], vectorcraft_format::LIVE_STAR_SINCE);
 }
 
 /// A file's Path Effects are its own business: whatever their parameters hold, they load and save

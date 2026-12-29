@@ -116,7 +116,7 @@ impl BlendWidget {
         let reach = lift.hypot() * (CLEAR_STEPS + 1) as f64 + f64::from(RADIUS_PX) / zoom;
         let boxes = boxes_near(doc, *id, Rect::new(on.x - reach, on.y - reach, on.x + reach, on.y + reach));
         let clear = |side: Vec2| {
-            let crowded = |p: Point| boxes.iter().filter(|b| b.x0 <= p.x && p.x <= b.x1 && b.y0 <= p.y && p.y <= b.y1).count() >= CROWDED;
+            let crowded = |p: Point| boxes.iter().filter(|b| b.x0 <= p.x && p.x <= b.x1 && b.y0 <= p.y && p.y <= b.y1).nth(CROWDED - 1).is_some();
             (1..=CLEAR_STEPS + 1).map(|k| on + side * k as f64).find(|p| !crowded(*p)).unwrap_or(on + side)
         };
         let value = |v: f64, control: BlendControl| {
@@ -192,6 +192,8 @@ pub struct BlendWidgetDrag {
     keys: f64,
     began: bool,
     value: f64,
+    /// The document's revision that `widget` was read from.
+    revision: (u64, u64),
 }
 
 impl BlendWidgetDrag {
@@ -203,10 +205,23 @@ impl BlendWidgetDrag {
     /// Start a drag when the press `ev` is on a blend widget of the selection.
     pub fn hit(cx: &ToolContext, ev: &PointerEvent) -> Option<Self> {
         let widget = BlendWidget::at_point(cx, ev.pos)?;
-        Some(Self { widget, start: ev.pos, at: ev.pos, keys: 0.0, began: false, value: widget.value })
+        Some(Self { widget, start: ev.pos, at: ev.pos, keys: 0.0, began: false, value: widget.value, revision: cx.revision })
     }
 
-    /// The value at the press plus the pointer's move along the spine, before the keys' steps
+    /// Before the drag begins, reads the blend again when the document changed since the press
+    /// (an edit the press entered, [`crate::Tool::press_shown`], or a command), so the drag starts from
+    /// the value it has now. False when it shows no such widget anymore.
+    fn settle(&mut self, cx: &ToolContext) -> bool {
+        if self.began || self.revision == cx.revision {
+            return true;
+        }
+        let same = |w: &BlendWidget| (w.id, w.control) == (self.widget.id, self.widget.control);
+        let Some(widget) = BlendWidget::for_tool(cx).into_iter().find(same) else { return false };
+        (self.widget, self.value, self.revision) = (widget, widget.value, cx.revision);
+        true
+    }
+
+    /// The value as the drag began plus the pointer's move along the spine, before the keys' steps
     /// and the range.
     fn dragged(&self, cx: &ToolContext) -> f64 {
         let moved = (self.at - self.start).dot(self.widget.along) * cx.zoom;
@@ -235,7 +250,7 @@ impl BlendWidgetDrag {
 
     pub fn drag(&mut self, cx: &ToolContext, p: Point) -> Vec<Action> {
         self.at = p;
-        if !self.began && p.distance(self.start) < cx.tol(3.0) {
+        if !self.began && p.distance(self.start) < cx.tol(3.0) || !self.settle(cx) {
             return vec![];
         }
         self.preview(cx)
@@ -243,6 +258,9 @@ impl BlendWidgetDrag {
 
     /// An arrow key during the drag: one point more (`more`) or less, ten with Shift.
     pub fn step(&mut self, cx: &ToolContext, more: bool, big: bool) -> Vec<Action> {
+        if !self.settle(cx) {
+            return vec![];
+        }
         let by = if big { 10.0 } else { 1.0 };
         // The step goes from the value shown, so past either end (by keys or by the drag) the way
         // back starts at once.
@@ -598,6 +616,44 @@ mod tests {
         assert_eq!(t.key(&c, ToolKey::Escape, Mods::default()), vec![Action::Cancel]);
         assert!(!t.busy() && !t.transforming());
         assert!(t.pointer(&c, &ev(PointerKind::Up, at)).is_empty(), "the release commits nothing");
+    }
+
+    /// An edit that the press enters, or a command before the drag, changes the value: the drag and the
+    /// arrow keys go on from the new one, and send nothing once the blend is no longer selected.
+    #[test]
+    fn a_drag_starts_from_the_value_a_change_after_the_press_left() {
+        let centers = [(100.0, 200.0), (300.0, 200.0)];
+        let (d, id, s) = blend_doc(&centers, eased());
+        let stronger = BlendSpec { ease: BlendEase { kind: BlendEaseType::InOut, ramp: 0.75 }, ..eased() };
+        let (edited, same, _) = blend_doc(&centers, stronger);
+        assert_eq!(id, same);
+        let p = paint();
+        let shown = cx(&d, &s, &p);
+        let now = ToolContext { revision: (0, 1), ..cx(&edited, &s, &p) };
+        let none = Selection::default();
+        let deselected = ToolContext { revision: (0, 1), ..cx(&edited, &none, &p) };
+        let at = Point::new(200.0, 216.0);
+        let (press, to) = (ev(PointerKind::Down, at), at + Vec2::new(10.0, 0.0));
+        let ramp = |v: f64| vec![Action::Begin(LABEL.into()), Action::Preview("object.blend.setEasing".into(), json!({"id": id.0, "ramp": v}))];
+        let tools: [Box<dyn Tool>; 2] = [Box::new(SelectionTool::default()), Box::new(crate::meshblend::BlendTool::default())];
+        for mut t in tools {
+            assert_eq!(t.pointer(&shown, &press), vec![]);
+            assert_eq!(t.pointer(&now, &ev(PointerKind::Drag, to)), ramp(85.0), "{}", t.id());
+            assert_eq!(t.pointer(&now, &ev(PointerKind::Up, to)), vec![Action::Commit], "{}", t.id());
+
+            assert_eq!(t.pointer(&shown, &press), vec![]);
+            assert_eq!(t.key(&now, ToolKey::Up, Mods::default()), ramp(76.0), "{}", t.id());
+            assert_eq!(t.pointer(&now, &ev(PointerKind::Up, at)), vec![Action::Commit], "{}", t.id());
+
+            assert_eq!(t.pointer(&shown, &press), vec![]);
+            assert_eq!(t.pointer(&deselected, &ev(PointerKind::Drag, to)), vec![], "{}", t.id());
+            assert_eq!(t.key(&deselected, ToolKey::Up, Mods::default()), vec![], "{}", t.id());
+            assert_eq!(t.pointer(&deselected, &ev(PointerKind::Up, to)), vec![], "{}", t.id());
+        }
+        let mut t = SelectionTool::default();
+        assert_eq!(t.press_shown(&shown, &now, &press), vec![]);
+        assert_eq!(t.pointer(&now, &ev(PointerKind::Drag, to)), ramp(85.0));
+        assert_eq!(t.pointer(&now, &ev(PointerKind::Up, to)), vec![Action::Commit]);
     }
 
     /// A double-click on a widget with the Selection tool does nothing to the artwork under it.

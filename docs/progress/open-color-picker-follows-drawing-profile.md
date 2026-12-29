@@ -1,0 +1,1 @@
+A Color Picker opened from a dialog fills its CMYK fields through the CMYK profile of the dialog's drawing, and an open picker follows a profile that is assigned to its drawing. Recolor Artwork converts a color typed or picked for a CMYK row through that profile, and the stroke preview in Brush Options follows an assigned profile.

@@ -114,6 +114,7 @@ use craft_geom::{Affine, BezPath, PathData, Point, Rect, Shape, Vec2};
 use serde::Serialize;
 use serde_json::{Value, json};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, NodeId, NodeKind, Scaling, Shared, StrokeLayer};
+use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::wand::{fill_of, stroke_of};
 use super::{CommandSpec, Result, Session, bad, bool_or, checked_id, cmd, has_doc};
@@ -226,6 +227,11 @@ pub struct Highlights {
 static NEXT_HIGHLIGHTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static NEXT_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// The revision of a new set of outlines the canvas shows, never given to another set.
+pub(crate) fn next_outlines_revision() -> u64 {
+    NEXT_HIGHLIGHTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// [`Highlights`] with no outline, shared so the frames that show none allocate nothing.
 static NO_HIGHLIGHTS: std::sync::LazyLock<std::sync::Arc<Highlights>> = std::sync::LazyLock::new(Default::default);
 
@@ -242,7 +248,7 @@ impl Highlights {
                 None => groups.push((color, vec![path])),
             }
         }
-        let revision = NEXT_HIGHLIGHTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let revision = next_outlines_revision();
         std::sync::Arc::new(Highlights { revision, groups: groups.into_iter().map(|(c, paths)| (c, paths.into())).collect() })
     }
 
@@ -809,6 +815,17 @@ fn editable(d: &Document, id: NodeId) -> bool {
     d.ancestry(id).is_some_and(|a| a.iter().all(|i| d.node(*i).is_some_and(|n| n.visible && !n.locked && !n.is_template())))
 }
 
+/// Whether Global Edit gives the paints that an edit of object `id` changes to the matching objects,
+/// as [`propagate`] does: `id` is one of them or is in one, which holds a selected object now or
+/// holds `id` selected after the edit (`selects`).
+pub(crate) fn shares_paints(st: &crate::DocState, id: NodeId, selects: bool) -> bool {
+    st.global_edit.as_ref().is_some_and(|ge| {
+        let holders = st.doc.ancestry(id).unwrap_or_default();
+        let selected = |m: NodeId| selects || st.doc.node(m).is_some_and(|n| holds(n, &st.selection.objects));
+        ge.members.iter().any(|(m, _)| holders.contains(m) && selected(*m))
+    })
+}
+
 /// After the document of `st` was put back to an earlier one (Undo, Redo, a cancelled interaction
 /// or undo group, a failed or panicked command, a preview starting again, Discard Empty Type): the
 /// members it lacks (or no longer supports) leave the Global Edit, so that an object made later
@@ -870,6 +887,9 @@ impl Changed {
         self.apply_properties(&model, n);
         if self.outline {
             check_outline(n, &model)?;
+            // The stored shape goes with the outline it draws.
+            CustomShape::copy_stored(&model, n);
+            vectorcraft_doc::shape_data::copy_stored(&model, n);
             n.kind = model.kind;
             n.bbox_angle = model.bbox_angle;
         }
@@ -982,12 +1002,25 @@ fn give_appearance(a: &Appearance, b: &Appearance, m: &Appearance, n: &mut Share
 
 /// Give the member's fill or stroke `n` the settings of the model's that changed from `a` to `b`,
 /// with the values of `m` (`b` placed on the member). A stroke's pen pressure, tilt, bearing,
-/// rotation and wheel stay its own.
+/// rotation and wheel, and the subpath its end arrowhead is on, stay its own.
 fn give_item(a: &AppearanceItem, b: &AppearanceItem, m: &AppearanceItem, n: &mut AppearanceItem) {
     use AppearanceItem::{Fill, Stroke};
     match (a, b, m, n) {
         (Fill(a), Fill(b), Fill(m), Fill(n)) => {
-            let FillLayer { paint, opacity, blend, visible, effects, overprint, source_inks: _ } = m;
+            let FillLayer {
+                paint,
+                opacity,
+                blend,
+                visible,
+                effects,
+                overprint,
+                source_inks: _,
+                mesh_inks: _,
+                plate_source: _,
+                darkened: _,
+                open: _,
+                part: _,
+            } = m;
             give_fields!(a, b, n: paint, opacity, blend, visible, effects, overprint);
         }
         (Stroke(a), Stroke(b), Stroke(m), Stroke(n)) => give_stroke(a, b, m, n),
@@ -1000,6 +1033,8 @@ fn give_stroke(a: &StrokeLayer, b: &StrokeLayer, m: &StrokeLayer, n: &mut Stroke
         source_inks: _,
         plate_source: _,
         brush_placement: _,
+        measure_in_clip_fill: _,
+        darkened: _,
         paint,
         width,
         cap,
@@ -1009,11 +1044,13 @@ fn give_stroke(a: &StrokeLayer, b: &StrokeLayer, m: &StrokeLayer, n: &mut Stroke
         dash,
         start_arrow,
         end_arrow,
+        end_arrow_subpath: _,
         arrow_scale,
         profile,
         profile_start,
         brush,
         brush_options,
+        brush_uses_width_profile,
         opacity,
         blend,
         visible,
@@ -1027,13 +1064,16 @@ fn give_stroke(a: &StrokeLayer, b: &StrokeLayer, m: &StrokeLayer, n: &mut Stroke
         rotation: _,
         wheel: _,
     } = m;
-    give_fields!(a, b, n: paint, width, cap, join, miter_limit, align, dash, start_arrow, end_arrow, arrow_scale, profile, profile_start, brush, brush_options, opacity, blend, visible, effects, arrow_align, overprint, gradient_mode);
+    give_fields!(a, b, n: paint, width, cap, join, miter_limit, align, dash, start_arrow, end_arrow, arrow_scale, profile, profile_start, brush, brush_options, brush_uses_width_profile, opacity, blend, visible, effects, arrow_align, overprint, gradient_mode);
     if n.profile.is_none() {
         n.profile_start = 0.0;
     }
     // A stroke's own brush settings go with the brush they set: a new brush takes the model's.
     if a.brush != b.brush {
         n.brush_options = brush_options.clone();
+    }
+    if a.brush != b.brush || a.profile != b.profile || a.profile_start != b.profile_start {
+        n.brush_uses_width_profile = n.profile.is_some() && *brush_uses_width_profile;
     }
 }
 
@@ -1043,9 +1083,11 @@ fn renumber(children: &mut [std::sync::Arc<Node>], own: &[NodeId], d: &mut Docum
     for (i, c) in children.iter_mut().enumerate() {
         let c = std::sync::Arc::make_mut(c);
         c.id = own.get(i).copied().unwrap_or_else(|| d.alloc_id());
-        if let Some(ch) = c.children_mut() {
-            renumber(ch, &[], d);
-        }
+        c.remap_blend_child_ids(|c| {
+            if let Some(ch) = c.children_mut() {
+                renumber(ch, &[], d);
+            }
+        });
     }
 }
 
@@ -1174,9 +1216,11 @@ fn give(a: &Node, b: &Node, mut m: Node, n: &mut Node, ctx: &mut GiveContext<'_>
         changed.outline = false;
     } else if changed.outline {
         let own: Vec<NodeId> = n.children().map(|c| c.iter().map(|c| c.id).collect()).unwrap_or_default();
-        if let Some(ch) = m.children_mut() {
-            renumber(ch, &own, ctx.doc);
-        }
+        m.remap_blend_child_ids(|m| {
+            if let Some(ch) = m.children_mut() {
+                renumber(ch, &own, ctx.doc);
+            }
+        });
     }
     if give_node {
         changed.apply(m, n, ctx.check_outline)?;
@@ -1194,7 +1238,7 @@ struct GiveContext<'a> {
     check_outline: &'a OutlineCheck<'a>,
 }
 
-type OutlineCheck<'a> = dyn Fn(&Node, &Node) -> Result<()> + 'a;
+pub(crate) type OutlineCheck<'a> = dyn Fn(&Node, &Node) -> Result<()> + 'a;
 type MeshTransform<'a> = dyn Fn(&Document, NodeId) -> Option<(Affine, Scaling)> + 'a;
 
 fn expanded_here(n: &Node, session_id: u64) -> bool {
@@ -1222,7 +1266,7 @@ fn group_holds_expanded(n: &Node, session_id: u64) -> bool {
 pub(crate) enum MeshEffect<'a> {
     None,
     Create { settings: super::live::MeshCreate, requested: &'a [NodeId] },
-    Expand(&'a std::cell::Cell<super::live::MeshBudget>),
+    Expand(&'a super::live::MeshExpansion),
     Transform(&'a MeshTransform<'a>),
     Distort(&'a MeshTransform<'a>),
     RecordedTransforms(&'a MeshTransform<'a>),
@@ -1350,9 +1394,9 @@ impl GiveContext<'_> {
                 self.convert_mesh_peer(settings, after, peer);
                 Some(true)
             }
-            MeshEffect::Expand(budget) if matches!((&before.kind, &after.kind), (NodeKind::Mesh(_), NodeKind::Group { .. })) => {
+            MeshEffect::Expand(expansion) if matches!((&before.kind, &after.kind), (NodeKind::Mesh(_), NodeKind::Group { .. })) => {
                 if matches!(peer.kind, NodeKind::Mesh(_)) {
-                    *peer = super::live::expand_mesh(self.doc, peer, Some((self.session_id, after.id)), budget)?;
+                    *peer = super::live::expand_mesh(self.doc, peer, Some((self.session_id, after.id)), expansion)?;
                     Some(true)
                 } else if expansion_model(peer, self.session_id) == Some(peer.id)
                     && self.before.node(peer.id).is_some_and(|p| matches!(p.kind, NodeKind::Mesh(_)))
@@ -1713,9 +1757,9 @@ fn same_holder(a: &Node, b: &Node) -> bool {
     let Node { id, name, visible, locked, opacity, blend, isolate, knockout, knockout_shape, appearance, kind, bbox_angle, extras } = a;
     let kinds = match (kind, &b.kind) {
         (
-            NodeKind::Layer { color, template, printable, children: _, clip, preview, dim_images },
-            NodeKind::Layer { color: c, template: t, printable: p, children: _, clip: cl, preview: pv, dim_images: di },
-        ) => color == c && template == t && printable == p && clip == cl && preview == pv && dim_images == di,
+            NodeKind::Layer { color, template, printable, children: _, clip, preview, dim_images, dim_all_art },
+            NodeKind::Layer { color: c, template: t, printable: p, children: _, clip: cl, preview: pv, dim_images: di, dim_all_art: da },
+        ) => color == c && template == t && printable == p && clip == cl && preview == pv && dim_images == di && dim_all_art == da,
         (NodeKind::Group { children: _, clip }, NodeKind::Group { children: _, clip: c }) => clip == c,
         _ => false,
     };
@@ -1823,6 +1867,33 @@ mod tests {
     use craft_geom::{Anchor, SubPath};
     use std::sync::Arc;
     use vectorcraft_doc::OpacityMask;
+
+    #[test]
+    fn renumbering_global_edit_copies_keeps_blend_matches() {
+        use crate::tests::blendfidelity::{blend_middle, stretched_blend};
+
+        let mut doc = Document::new(100.0, 100.0);
+        let blend = stretched_blend(&mut doc);
+        let expected = blend_middle(&blend);
+        let mut children = [Arc::new(blend)];
+        renumber(&mut children, &[], &mut doc);
+        assert_eq!(blend_middle(&children[0]), expected);
+    }
+
+    #[test]
+    fn global_edit_width_points_take_the_models_size_source() {
+        let mut before = StrokeLayer::new(crate::Paint::solid(crate::Color::BLACK), 1.0);
+        before.brush = Some("Band".into());
+        let width = |left| vectorcraft_doc::WidthProfile { points: vec![(0.0, left, 1.0), (1.0, 1.0, 1.0)] };
+        before.set_width_profile(Some(width(1.5)));
+        let mut after = before.clone();
+        after.set_width_profile(Some(width(2.0)));
+        let mut peer = before.clone();
+        peer.brush_uses_width_profile = false;
+        give_stroke(&before, &after, &after, &mut peer);
+        assert_eq!(peer.profile, after.profile);
+        assert!(peer.brush_uses_width_profile, "a peer following the points uses them");
+    }
 
     /// Global Edit's support as it was decided by building the form.
     fn by_form(n: &Node) -> bool {

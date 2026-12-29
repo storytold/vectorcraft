@@ -3,30 +3,32 @@
 //! stay as they are. The colors are matched as Remove Background matches them ([`super::clear`]);
 //! the image keeps its own pixels, and the mask's settings and the masked pixels are kept with it
 //! ([`vectorcraft_doc::color_mask`]), so the mask can be changed, removed, or applied to the
-//! pixels later. When an image's own pixels are replaced (a link updated or relinked, the image
-//! cropped or recolored), its mask is applied to the new pixels ([`refresh`]).
+//! pixels later. When an image's own pixels are replaced (a link updated or relinked), its mask is
+//! applied to the new pixels ([`refresh`]). A recolor and Crop Image keep the hidden pixels hidden
+//! without matching colors again: a recolor changes the mask's colors with the image
+//! ([`recolored`]), and Crop Image cuts the masked pixels as it cuts the image's own
+//! ([`MaskPixels`]).
 
 #[cfg(test)]
 mod tests;
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 use craft_geom::Affine;
 use serde_json::{Value, json};
 use vectorcraft_doc::color_mask::{ColorMask, MaskBackground, MaskMatch};
-use vectorcraft_doc::{Document, ImageBlob, Node, NodeId, NodeKind, changed_nodes};
+use vectorcraft_doc::source_icc::source_profile;
+use vectorcraft_doc::{Document, ImageBlob, ImageObject, Node, NodeId, NodeKind};
 
+use super::super::super::fileio::rgb_icc;
 use super::super::super::paint::{PROCESS_ON_TRANSPARENCY, colorized_with_process};
 use super::super::super::{CommandSpec, Result, Session, bad, cmd};
-use super::{Background, DecodedImages, MAX_COLORS, Match, Settings, clear, images, targets};
+use super::{DecodedImages, Settings, decode, images, targets};
 
-/// Color Mask's command.
-pub const COLOR_MASK: &str = "addon.image.colorMask";
-/// Remove Color Mask's command.
-pub const REMOVE_COLOR_MASK: &str = "addon.image.removeColorMask";
-/// Apply Color Mask's command.
-pub const APPLY_COLOR_MASK: &str = "addon.image.applyColorMask";
+use vectorcraft_addons::image::mask::{APPLY_COLOR_MASK, COLOR_MASK, INTENT, REMOVE_COLOR_MASK, masked, nearest_numbers, stale_in, stale_mask};
+pub(crate) use vectorcraft_addons::image::mask::{MaskPixels, hides_its_colors, recolored};
 
 /// The params that set a mask; with none of them, Color Mask only reports.
 const SETTINGS: [&str; 6] = ["background", "colors", "contiguous", "match", "tolerance", "softness"];
@@ -38,8 +40,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Color Mask…",
             ["Object", "Plug-ins", "Image Tools"],
             None,
-            "{background?: \"edges\" (default: the most common color along the image's edges) | \"corners\" (the average of the image's four corner pixels that are not clear) | \"colors\" (the colors in `colors`), colors?: [color…] or one string of them split by commas or spaces (1 to 16 hex colors or black, white, red, green and blue, as addon.image.removeBackground takes them; needed with background: colors), contiguous?: bool (true: only matching pixels that reach in from an edge are hidden; false: wherever they are; true), match?: \"distance\" (default: a color's RGB distance from a hidden color) | \"channels\" (its largest difference on one of red, green and blue), tolerance?: 0..100 (% as addon.image.removeBackground measures it; a pixel this near a hidden color is hidden; 10), softness?: 0..100 (% past the tolerance over which pixels fade from hidden to shown; 10), ids?: [id…] (default: the selected images)} hide colors of each image without changing its pixels, as one undo step: the image keeps its own pixels, and the mask (these settings, and the image's pixels with the hidden colors made clear, made as Remove Background makes them) is kept with the image and saved with the document; the canvas, printing and separations, PDF, SVG, EPS, raster formats, DXF, EMF, WMF, the legacy .ai and the .ai editing data, copy and paste, and placing a document show the masked pixels, and a click on any part of the image's frame selects it (the Eyedropper, Object Mosaic, Create Gradient Mesh, Crop Image's trim and Image Trace read the image's own pixels); setting the mask again replaces it, and an image whose mask does not change is left as it is (no undo step when none changes); when the image's own pixels are replaced later (Update Link, Relink, Crop Image, a recolor, a linked file read again on open), the mask is made again for the new pixels; an object in `ids` that is not an image, a CMYK image, a linked image that shows its preview (embed or relink it first), an image too large to change, a mask that would hide every pixel, and a mask that would hide pixels of a grayscale image colorized with a process color (masked gray pixels have transparency, which only a spot color, black or white colorizes; each image is checked on the pixels its new mask shows) are refused. With none of background, colors, contiguous, match, tolerance and softness given, nothing changes and the mask settings of the first image (or the defaults when it has no mask) are returned → {changed: the images changed, ids, hidden: the pixels made fully clear in them} or {background, colors, contiguous, match, tolerance, softness, masked}",
-            super::has_image,
+            "{background?: \"edges\" (default: the most common color along the image's edges) | \"corners\" (the average of the image's four corner pixels that are not clear) | \"colors\" (the colors in `colors`), colors?: [color…] or one string of them split by commas or spaces (1 to 16 hex colors or black, white, red, green and blue, as addon.image.removeBackground takes them; needed with background: colors), contiguous?: bool (true: only matching pixels that reach in from an edge are hidden; false: wherever they are; true), match?: \"distance\" (default: a color's RGB distance from a hidden color) | \"channels\" (its largest difference on one of red, green and blue), tolerance?: 0..100 (% as addon.image.removeBackground measures it; a pixel this near a hidden color is hidden; 10), softness?: 0..100 (% past the tolerance over which pixels fade from hidden to shown; 10), ids?: [id…] (default: the selected images)} hide colors of each image without changing its pixels, as one undo step: the image keeps its own pixels, and the mask (these settings, and the image's pixels with the hidden colors made clear, made as Remove Background makes them) is kept with the image and saved with the document; the canvas, printing and separations, PDF, SVG, EPS, raster formats, DXF, EMF, WMF, the legacy .ai and the .ai editing data, copy and paste, and placing a document show the masked pixels, and a click on any part of the image's frame selects it (the Eyedropper, Object Mosaic, Create Gradient Mesh, Crop Image's trim and Image Trace read the image's own pixels); setting the mask again replaces it, and an image whose mask does not change is left as it is (no undo step when none changes); when the image's own pixels are replaced later (Update Link, Relink, a linked file read again on open), the mask is made again for the new pixels, with `colors` converted when the pixels go from sRGB to another RGB profile or back; Crop Image keeps hidden what the mask hides, and so does a recolor (Edit Colors, Recolor Artwork), which recolors each of `colors` when it changes the image's pixels, and an image with hidden pixels stays RGB when the new colors are CMYK; an object in `ids` that is not an image, a CMYK image, a linked image that shows its preview (embed or relink it first), an image too large to change, a mask that would hide every pixel, and a mask that would hide pixels of a grayscale image colorized with a process color (masked gray pixels have transparency, which only a spot color, black or white colorizes; each image is checked on the pixels its new mask shows) are refused. With none of background, colors, contiguous, match, tolerance and softness given, nothing changes and the mask settings of the first image (or the defaults when it has no mask) are returned → {changed: the images changed, ids, hidden: the pixels made fully clear in them} or {background, colors, contiguous, match, tolerance, softness, masked}",
+            super::super::super::menucmds::has_image,
             color_mask
         ),
         cmd!(
@@ -71,47 +73,6 @@ fn has_color_mask(s: &Session) -> std::result::Result<(), String> {
     } else {
         Err("select an image with a color mask".into())
     }
-}
-
-impl Settings {
-    /// The settings a mask was made with, `None` when a file gave ones out of range.
-    fn of(m: &ColorMask) -> Option<Self> {
-        let percent = |v: f64| v.is_finite() && (0.0..=100.0).contains(&v);
-        if !percent(m.tolerance) || !percent(m.softness) {
-            return None;
-        }
-        let background = match m.background {
-            MaskBackground::Edges => Background::Edges,
-            MaskBackground::Corners => Background::Corners,
-            MaskBackground::Colors if (1..=MAX_COLORS).contains(&m.colors.len()) => Background::Colors(m.colors.clone()),
-            MaskBackground::Colors => return None,
-        };
-        let measure = match m.measure {
-            MaskMatch::Distance => Match::Distance,
-            MaskMatch::Channels => Match::Channels,
-        };
-        Some(Self { background, contiguous: m.contiguous, measure, tolerance: m.tolerance, softness: m.softness })
-    }
-
-    /// A mask with these settings whose masked pixels are `key`, made from the pixels `from`.
-    fn mask(&self, key: String, from: String) -> ColorMask {
-        let (background, colors) = match &self.background {
-            Background::Edges => (MaskBackground::Edges, vec![]),
-            Background::Corners => (MaskBackground::Corners, vec![]),
-            Background::Colors(c) => (MaskBackground::Colors, c.clone()),
-        };
-        let measure = match self.measure {
-            Match::Distance => MaskMatch::Distance,
-            Match::Channels => MaskMatch::Channels,
-        };
-        ColorMask { key, from, background, colors, contiguous: self.contiguous, measure, tolerance: self.tolerance, softness: self.softness }
-    }
-}
-
-/// The masked pixels of `blob` (`None`: no pixel is hidden, the image's own pixels show) as
-/// `settings` say, with errors of command `cmd`.
-fn masked(blob: &ImageBlob, settings: &Settings, kept: Option<&mut DecodedImages>, cmd: &str) -> Result<Option<(String, ImageBlob, u64)>> {
-    Ok(clear(blob, settings, kept, cmd)?.map(|out| (out.blob.content_key(), out.blob, out.cleared)))
 }
 
 fn color_mask(s: &mut Session, p: &Value) -> Result<Value> {
@@ -165,7 +126,9 @@ fn mask_changes(s: &Session, p: &Value, settings: &Settings, mut kept: Option<&m
             }
         };
         let mask = settings.mask(key, im.key.clone());
-        if st.doc.node(id).and_then(Document::color_mask_of) == Some(&mask) {
+        if let Some(old) = st.doc.node(id).and_then(Document::color_mask_of)
+            && (*old == mask || (ColorMask { key: old.key.clone(), ..mask.clone() } == *old && hides_the_same(&st.doc, &old.key, pixels.as_ref())))
+        {
             continue;
         }
         // Masked pixels that hide something have an alpha channel, which a grayscale image
@@ -181,6 +144,15 @@ fn mask_changes(s: &Session, p: &Value, settings: &Settings, mut kept: Option<&m
     Ok(out)
 }
 
+/// Whether the masked pixels stored in `doc` as `key` hide the same as `new`, made of the same
+/// image: Crop Image writes the ones it cuts as another PNG than a mask made for the cut pixels.
+fn hides_the_same(doc: &Document, key: &str, new: Option<&ImageBlob>) -> bool {
+    let read = |blob| decode(blob, None, COLOR_MASK).ok().map(|(px, ..)| px);
+    let (Some(old), Some(new)) = (doc.images.get(key).and_then(read), new.and_then(read)) else { return false };
+    let (w, h) = old.dimensions();
+    new.dimensions() == (w, h) && (0..w as usize * h as usize).all(|i| old.rgba16(i)[3] == new.rgba16(i)[3])
+}
+
 /// Whether masked pixels `shown`, made for image node `n`, have transparency that `n`'s colorize
 /// color can't take: gray pixels with an alpha channel and a process color
 /// ([`colorized_with_process`]).
@@ -188,12 +160,16 @@ fn refused_colorize(doc: &Document, n: &Node, shown: Option<&ImageBlob>) -> bool
     shown.and_then(ImageBlob::gray_source).is_some_and(|g| g.alpha) && colorized_with_process(doc, n)
 }
 
-/// Color Mask without settings: the first image's mask settings, or the defaults. It reads them
-/// for images a change would refuse too (CMYK, a linked image at its preview), so the dialog opens.
+/// Color Mask without settings: the first image's mask settings, or the defaults, with the colors in
+/// the numbers of the image's own pixels, which a new mask compares them with. It reads them for
+/// images a change would refuse too (CMYK, a linked image at its preview), so the dialog opens.
 fn report(s: &Session, p: &Value) -> Result<Value> {
     let st = s.doc()?;
-    let first = targets(s, p, COLOR_MASK)?.first().and_then(|id| st.doc.node(*id)).and_then(Document::color_mask_of).cloned();
-    let m = first.as_ref();
+    let first = targets(s, p, COLOR_MASK)?.first().and_then(|id| st.doc.node(*id)).and_then(|n| match &n.kind {
+        NodeKind::Image(im) => Document::color_mask_of(n).map(|m| in_own_numbers(&st.doc, im, m)),
+        _ => None,
+    });
+    let m = first.as_deref();
     let hex = |c: &[u8; 3]| format!("#{:02x}{:02x}{:02x}", c[0], c[1], c[2]);
     let colors =
         m.filter(|m| !m.colors.is_empty()).map_or_else(|| "#ffffff".to_string(), |m| m.colors.iter().map(hex).collect::<Vec<_>>().join(", "));
@@ -299,8 +275,9 @@ fn fresh(doc: &Document, n: &Node, cmd: &str) -> Option<Result<(ColorMask, Optio
     if !stale_mask(doc, n) {
         return None;
     }
+    let m = in_own_numbers(doc, im, m);
     let made = || -> Result<(ColorMask, Option<ImageBlob>)> {
-        let settings = Settings::of(m).ok_or_else(|| bad(cmd, "the color mask's settings are out of range"))?;
+        let settings = Settings::of(&m).ok_or_else(|| bad(cmd, "the color mask's settings are out of range"))?;
         let blob = doc.images.get(&im.key).ok_or_else(|| bad(cmd, "the image's pixels are missing"))?;
         if im.link.is_some() && blob.is_proxy() {
             return Err(bad(cmd, "the linked image shows its preview: embed or relink it first"));
@@ -314,6 +291,57 @@ fn fresh(doc: &Document, n: &Node, cmd: &str) -> Option<Result<(ColorMask, Optio
         })
     };
     Some(made())
+}
+
+/// Give the color mask of image node `n` the `colors` it hides, in the numbers of the image's new
+/// pixels, before [`refresh`] makes the mask for them. The masked pixels made from the old ones are
+/// dropped, so [`in_own_numbers`] leaves the colors as they are.
+pub(crate) fn set_hidden_colors(n: &mut Node, colors: Vec<[u8; 3]>) {
+    let NodeKind::Image(im) = &n.kind else { return };
+    let key = im.key.clone();
+    if let Some(m) = n.extras_mut().color_mask.as_deref_mut()
+        && m.from != key
+    {
+        (m.colors, m.key) = (colors, key);
+    }
+}
+
+/// Mask `m` of image `im` with the colors it lists in the numbers of the image's own pixels
+/// ([`colors_in_numbers_of`]).
+fn in_own_numbers<'a>(doc: &Document, im: &ImageObject, m: &'a ColorMask) -> Cow<'a, ColorMask> {
+    match doc.images.get(&im.key).and_then(|own| colors_in_numbers_of(doc, own, m)) {
+        Some(colors) => Cow::Owned(ColorMask { colors, ..m.clone() }),
+        None => Cow::Borrowed(m),
+    }
+}
+
+/// The colors mask `m` in `doc` lists, in the numbers of the pixels of `own`. When one of those
+/// pixels and the ones the mask was made from has an RGB profile other than sRGB, and the other is
+/// in sRGB (tagged so, or without an RGB profile), the colors are converted between the two: the
+/// mask hides the color it was given, as the image shows it. A profile that has no conversion from
+/// sRGB gives the numbers that show nearest to the color ([`nearest_numbers`]). `None` when the
+/// numbers stay the same. Reads only the images' headers.
+pub(crate) fn colors_in_numbers_of(doc: &Document, own: &ImageBlob, m: &ColorMask) -> Option<Vec<[u8; 3]>> {
+    if !hides_its_colors(m) {
+        return None;
+    }
+    // The masked pixels carry the profile of the pixels they were made from. A linked image's
+    // preview does not.
+    let masked = doc.images.get(&m.key)?;
+    if masked.is_proxy() || own.is_proxy() || Arc::ptr_eq(&masked.bytes, &own.bytes) {
+        return None;
+    }
+    let profile = |blob: &ImageBlob| source_profile(rgb_icc(&blob.bytes).as_deref(), true);
+    let convert: Box<dyn Fn([f32; 3]) -> Option<[f32; 3]>> = match (profile(masked), profile(own)) {
+        (None, Some(own)) => Box::new(move |c| match own.from_srgb(c, INTENT) {
+            Some(numbers) => numbers.try_into().ok(),
+            None => nearest_numbers(&own, c),
+        }),
+        (Some(old), None) => Box::new(move |c| old.to_srgb(&c, INTENT)),
+        _ => return None,
+    };
+    let number = |c: &[u8; 3]| convert(c.map(|v| f32::from(v) / 255.0)).map(|c| c.map(|v| (v * 255.0).round() as u8));
+    m.colors.iter().map(number).collect()
 }
 
 /// After an edit from `before` (`None`: everything is new, as after a document's links are read):
@@ -349,33 +377,6 @@ pub(crate) fn refresh(before: Option<&Document>, doc: &mut Document) {
             *root = new;
         }
     }
-}
-
-/// Whether `n`, or anything in it (opacity-mask art included), is an image whose mask is out of
-/// date ([`stale_mask`]). What is the same as in `old`, `n`'s counterpart before an edit, is not
-/// looked at.
-fn stale_in(doc: &Document, n: &Arc<Node>, old: Option<&Arc<Node>>) -> bool {
-    if old.is_some_and(|o| Arc::ptr_eq(o, n)) {
-        return false;
-    }
-    if stale_mask(doc, n) {
-        return true;
-    }
-    let old_mask = old.and_then(|o| o.extras().mask.as_ref()).map(|m| &m.art);
-    if n.extras().mask.as_ref().is_some_and(|m| stale_in(doc, &m.art, old_mask)) {
-        return true;
-    }
-    let Some(children) = n.children() else { return false };
-    let before = old.and_then(|o| o.children()).map_or(&[][..], Vec::as_slice);
-    changed_nodes(before, children).any(|(_, c, b)| stale_in(doc, c, b))
-}
-
-/// Whether `n` is an image whose color mask was not made from its own pixels (or whose masked
-/// pixels `doc` doesn't have). A mask that hides nothing (its masked pixels are the image's own)
-/// is up to date while the image's key stays the same, even when its pixels are missing.
-fn stale_mask(doc: &Document, n: &Node) -> bool {
-    matches!((&n.kind, Document::color_mask_of(n)), (NodeKind::Image(im), Some(m))
-        if im.pixels.is_none() && !(m.made_for(im) && (m.key == im.key || doc.images.contains_key(&m.key))))
 }
 
 /// One [`refresh`] pass: the masks made so far, by the image's pixels, the mask's settings and
@@ -415,12 +416,14 @@ impl Refresh<'_> {
         if !stale_mask(self.doc, n) {
             return None;
         }
-        let settings = ColorMask { key: String::new(), from: String::new(), ..m.clone() };
+        // The old masked pixels tell which numbers the colors are in.
+        let settings = ColorMask { from: String::new(), ..m.clone() };
         let at = (im.key.clone(), format!("{settings:?}"), colorized_with_process(self.doc, n));
         if let Some(made) = self.made.get(&at) {
             return Some(made.clone());
         }
-        let hides_nothing = || ColorMask { key: im.key.clone(), from: im.key.clone(), ..m.clone() };
+        let m = in_own_numbers(self.doc, im, m);
+        let hides_nothing = || ColorMask { key: im.key.clone(), from: im.key.clone(), ..ColorMask::clone(&m) };
         let mask = match fresh(self.doc, n, COLOR_MASK)? {
             Ok((mask, blob)) if refused_colorize(self.doc, n, blob.as_ref().or_else(|| self.doc.images.get(&mask.key))) => hides_nothing(),
             Ok((mask, blob)) => {

@@ -73,6 +73,28 @@ fn steps_inserted_into_a_recording_keep_an_action_set_that_load_actions_reads() 
     assert!(set_file(&app, 0).len() <= files::MAX_SET_FILE);
 }
 
+/// The commands a canceled panel preview dropped (a `command.batch` with `discard: true`) are left
+/// out of the action, so they do not count toward its 10,000 steps, journaled or about to run.
+#[test]
+fn dropped_preview_commands_do_not_count_toward_the_step_limit() {
+    let (mut app, _) = app_with_three_moves();
+    app.run(START_RECORDING, json!({})).unwrap();
+    for _ in 1..files::MAX_ACTION_STEPS {
+        app.session.journal.push(("object.group".to_string(), json!({})));
+    }
+    let dropped = json!({"discard": true, "commands": [{"command": "edit.copy"}]});
+    app.session.journal.push(("command.batch".to_string(), dropped.clone()));
+    let group = json!({});
+    assert_eq!(super::model::recording_room_for(&mut app, &[("object.group", &group)]), Ok(()), "the 10,000th step goes in");
+    app.session.journal.push(("object.group".to_string(), json!({})));
+    assert_eq!(super::model::recording_room_for(&mut app, &[("command.batch", &dropped)]), Ok(()), "a dropped preview's commands still run");
+    let steps = "the action already has 10,000 steps";
+    assert_eq!(super::model::recording_room_for(&mut app, &[("object.group", &group)]).unwrap_err(), steps);
+    // A recording past the limit (the Enclosing Lasso can leave one) still runs them.
+    app.session.journal.push(("object.group".to_string(), json!({})));
+    assert_eq!(super::model::recording_room_for(&mut app, &[("command.batch", &dropped)]), Ok(()), "they run past the limit too");
+}
+
 /// A step put by its set and action into the action that the recording in progress records into
 /// counts the steps recorded so far, which Stop Playing/Recording adds to that action.
 #[test]
@@ -155,6 +177,8 @@ fn recorded_commands_keep_an_action_at_10_000_steps() {
         let find = |select: bool| json!({"minWidth": 0, "select": select});
         assert_eq!(app.run("document.find", find(true)).unwrap_err(), steps, "Find Objects that selects is recorded");
         assert!(app.run("document.find", find(false)).is_ok());
+        assert_eq!(app.run("art.find", json!({"mode": "replace"})).unwrap_err(), steps, "and so is one of Find & Replace Art");
+        assert!(app.run("art.find", json!({"mode": "preview"})).is_ok());
         let batch = json!({"commands": [{"command": "object.move", "params": moved.clone()}]});
         assert_eq!(app.run("command.batch", batch).unwrap_err(), steps, "a batch is recorded");
         assert_eq!(x(&app), 1.0);
@@ -247,6 +271,48 @@ fn recording_with(app: &mut VectorcraftApp, filler: usize) {
     app.run(START_RECORDING, json!({})).unwrap();
     for _ in 0..filler {
         app.session.journal.push(("object.group".to_string(), json!({})));
+    }
+}
+
+#[test]
+fn a_full_recording_refuses_font_file_exports() {
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::{Appearance, Document, Node};
+
+    let mut doc = Document::new(600., 1000.);
+    doc.artboards[0].name = "A".into();
+    let layer = doc.layers[0].id;
+    let glyph = shapes::rectangle(Rect::new(50., 200., 500., 800.));
+    let node = Node::path(doc.alloc_id(), glyph, Appearance::default_art());
+    doc.insert(Some(layer), 0, node).unwrap();
+    let mut session = vectorcraft_engine::Session::new();
+    session.add_document(doc, None);
+    let mut app = VectorcraftApp::new(session, Default::default());
+    recording_with(&mut app, files::MAX_ACTION_STEPS);
+    let dir = vectorcraft_testkit::TempDir::new("full-font-export-recording");
+    let start = app.session.journal.len();
+
+    for preview in [false, true] {
+        if preview {
+            app.session.begin_interaction("Rename Artboard").unwrap();
+            app.session.doc_mut().unwrap().interaction.as_mut().unwrap().dialog = true;
+            app.session.preview("artboard.rename", &json!({"index": 0, "name": "B"})).unwrap();
+        }
+        for (id, name, params) in [
+            ("document.exportFont", "proof.ttf", json!({"family": "Proof", "format": "ttf"})),
+            (vectorcraft_engine::font_specimen::COMMAND, "proof.pdf", json!({"family": "Proof", "sizes": [12]})),
+        ] {
+            let path = dir.join(name);
+            let mut file_params = params.clone();
+            file_params["path"] = json!(path);
+            let result = app.run(id, file_params);
+            assert_eq!(result, Err("the action already has 10,000 steps".into()), "{id} with a path, preview: {preview}");
+            assert!(!path.exists(), "{id} writes no file, preview: {preview}");
+
+            let inline = app.run(id, params).unwrap();
+            assert!(inline["dataBase64"].as_str().is_some_and(|data| !data.is_empty()), "{id} returns bytes without a path");
+            assert_eq!(app.session.journal.len(), start, "{id} adds no step");
+        }
     }
 }
 
@@ -752,6 +818,32 @@ fn a_recorded_batch_that_edits_another_document_is_left_out_when_it_grows() {
     assert!(files::read_set(&set_file(&app, 0), "Test").is_ok());
 }
 
+/// The first recorded step that needs a file version of two digits makes the set's file one byte longer than its own
+/// bytes do. Stop Playing/Recording leaves the step out when only that byte is too many, and the set still loads.
+#[test]
+fn a_recorded_step_that_gives_the_file_version_a_digit_counts_that_byte() {
+    let on = json!({"key": "repeaterResizeChangesCount", "value": true});
+    let scale = json!({"sx": 200, "sy": 100});
+    let (mut app, _) = app_with_three_moves();
+    app.run("prefs.set", on.clone()).unwrap();
+    app.run("object.scale", scale.clone()).unwrap();
+    let noted = app.session.journal.last().unwrap().1.clone();
+    assert_eq!(noted["repeaterExtentDefault"], json!(true));
+    let bytes = files::step_bytes("object.scale", &noted);
+    for (short, kept) in [(bytes, 0), (bytes + files::VERSION_GROWTH_BYTES, 1)] {
+        let (mut app, _) = app_with_three_moves();
+        app.run("prefs.set", on.clone()).unwrap();
+        pad_set_to(&mut app, 0, short);
+        let into = set_actions(&app, 0).len() - 1;
+        app.run(START_RECORDING, json!({"set": 0, "action": into})).unwrap();
+        app.run("object.scale", scale.clone()).unwrap();
+        assert_eq!(app.ui.status == "the action set would be larger than 8 MiB", kept == 0, "{}", app.ui.status);
+        app.run(STOP_RECORDING, json!({})).unwrap();
+        assert_eq!(set_actions(&app, 0).last().unwrap().steps.len(), 1 + kept);
+        assert!(files::read_set(&set_file(&app, 0), "Test").is_ok());
+    }
+}
+
 /// Set Options… renaming the set that an action records into has the next recorded command
 /// measure the set's file again: a step that fit before the longer name does not run after it.
 #[test]
@@ -995,7 +1087,7 @@ fn joint_export_capacity(bytes: bool) {
                 app.session.journal.push(("object.group".into(), json!({})));
             }
         }
-        let staged = crate::io::export::stage_joint_assets(&mut app, meshes, pictures).unwrap();
+        let staged = crate::io::export::stage_joint_assets(&mut app, meshes, ("assets.export", pictures)).unwrap();
         if outcome == "changed" {
             app.session.journal.push(("object.group".into(), json!({})));
         }
@@ -1044,6 +1136,26 @@ fn joint_export_capacity(bytes: bool) {
     }
 }
 
+/// A joint export behind an Export for Screens is left out of the action with both its steps, so an
+/// action that has no room for them does not refuse its files.
+#[test]
+fn a_joint_export_left_out_of_a_full_action_is_not_refused() {
+    let (mut app, _) = app_with_three_moves();
+    app.run(START_RECORDING, json!({})).unwrap();
+    for _ in 1..files::MAX_ACTION_STEPS {
+        app.session.journal.push(("object.group".to_string(), json!({})));
+    }
+    let made_at = WriteSnapshot::capture(&app);
+    let folder = json!({"folder": "/out"});
+    let start = app.session.journal.len();
+    WrittenStep::save(&mut app, "document.exportForScreens", folder.clone(), false).unwrap().journal(&mut app);
+    let steps = WrittenStep::together(&mut app, [("assets.export3D", folder.clone()), ("assets.export", folder)], made_at).unwrap();
+    WrittenStep::journal_together(&mut app, steps);
+    let journaled: Vec<&str> = app.session.journal.since(start).iter().map(|(id, _)| id.as_str()).collect();
+    assert_eq!(journaled, ["document.exportForScreens"]);
+    assert_eq!(app.ui.status, recording::CHANGED_NOT_RECORDED);
+}
+
 /// A joint export still writes its snapshot after an edit, but must explain its omission from playback.
 #[test]
 fn joint_exports_preserve_recording_warning_after_replacement() {
@@ -1069,7 +1181,7 @@ fn joint_exports_preserve_recording_warning_after_replacement() {
         let staged = crate::io::export::stage_joint_assets(
             &mut app,
             json!({"assets": [mesh], "folder": folder}),
-            json!({"assets": [picture], "folder": folder, "subfolders": false}),
+            ("assets.export", json!({"assets": [picture], "folder": folder, "subfolders": false})),
         )
         .unwrap();
         let asking = crate::io::save::ReplaceAsk::new(&mut app, "");

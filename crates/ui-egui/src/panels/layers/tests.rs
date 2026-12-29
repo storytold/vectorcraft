@@ -3,12 +3,17 @@ use vectorcraft_engine::Session;
 
 use super::*;
 use crate::i18n::LangExt;
+use egui::Color32;
+use std::sync::Arc;
+use vectorcraft_doc::NodeKind;
 // PLAN: assumed paths for the framework and keymap types the table tests build events from.
 use craft::behavior::{CancelReason, EditEvent, GestureId, Mixed, SelectionChange};
-use craft::keymap::{Chord, Mods};
+use craft::keymap::Mods;
 use craft::layers::ui::panel::{LayerColumn, LayerSelect, LayerToggle, LayersEvent};
 use craft::layers::ui::tree::LayerRowKey;
 use craft::layers::ui::tree::LayerTree;
+
+include!("../../tests/support/panels/layers/tests.rs");
 
 /// A generated `<Kind>` name is translated where painted; an unnamed text object's text never
 /// is, even when it reads like one.
@@ -69,6 +74,36 @@ fn feed(app: &mut VectorcraftApp, events: Vec<LayersEvent<RowId>>) {
     rows::apply(app, events);
 }
 
+/// A clip group's clipping path is underlined wherever its row is: on top, where Make Clipping
+/// Mask leaves it, and between the art once moved there.
+#[test]
+fn a_clip_groups_clipping_path_row_is_underlined_wherever_it_is() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let run = |app: &mut VectorcraftApp, id: &str, p: serde_json::Value| app.session.execute(id, &p).unwrap();
+    run(&mut app, "file.new", json!({"width": 100, "height": 100}));
+    let rect = |app: &mut VectorcraftApp, x: u64, w: u64| {
+        run(app, "shape.rectangle", json!({"x": x, "y": x, "width": w, "height": w}))["id"].as_u64().unwrap()
+    };
+    let (art, small, mask) = (rect(&mut app, 0, 100), rect(&mut app, 40, 20), rect(&mut app, 25, 50));
+    run(&mut app, "select.set", json!({"ids": [art, small, mask]}));
+    run(&mut app, "object.clippingMask.make", json!({}));
+    run(&mut app, "select.none", json!({}));
+    expand(&mut app, &json!({})).unwrap();
+    // The rows inside the clip group, top down, each with whether it is underlined.
+    let members = |app: &VectorcraftApp| {
+        let st = app.session.active().unwrap();
+        let rows = LayerRows::new(app, st);
+        listed_ids(app)
+            .into_iter()
+            .filter(|(_, depth)| *depth == 2)
+            .map(|(id, _)| (id.0, rows.info(&RowId::Node(id)).underline == craft::ui::list::LabelUnderline::Solid))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(members(&app), [(mask, true), (small, false), (art, false)]);
+    run(&mut app, "layer.move", json!({"ids": [mask], "target": small, "place": "below"}));
+    assert_eq!(members(&app), [(small, false), (mask, true), (art, false)]);
+}
+
 /// Modifiers with only the named keys held.
 // PLAN: assumed `Mods` has public `alt` and `cmd` fields and `Mods::NONE` (keymap).
 fn mods(alt: bool, cmd: bool) -> Mods {
@@ -85,21 +120,6 @@ fn select_with(app: &mut VectorcraftApp, row: NodeId, mods: Mods) {
     feed(app, vec![LayersEvent::Select(select)]);
 }
 
-/// Answers the newest open dialog (OK when `ok`, Cancel otherwise) and runs what the answer asks for.
-fn answer(app: &mut VectorcraftApp, ctx: &egui::Context, ok: bool) {
-    if let Some(dialogs) = app.dialogs() {
-        dialogs.with(|host| {
-            let Some(id) = host.open_dialogs().last().map(|d| d.id) else { return };
-            if ok {
-                host.confirm_by_id(ctx, id);
-            } else {
-                host.cancel_by_id(ctx, id);
-            }
-        });
-    }
-    crate::dialogs::host::pump(app, ctx);
-}
-
 /// The four target/appearance combinations remain distinct, with the appearance diamond clear of
 /// the inner target ring in the theme's thin stroke.
 #[test]
@@ -109,18 +129,6 @@ fn target_circle_marks_follow_targeted_and_styled() {
     assert_eq!(target_marks(true, false), (Some(TARGET_RING), None));
     assert_eq!(target_marks(false, true), (None, Some(APPEARANCE_MARK)));
     assert_eq!(target_marks(true, true), (Some(TARGET_RING), Some(APPEARANCE_MARK_IN_RING)));
-}
-
-/// A document with two rectangles on one layer → (app, layer, [bottom, top]).
-pub(super) fn two_rects() -> (VectorcraftApp, NodeId, [NodeId; 2]) {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    let run = |app: &mut VectorcraftApp, id: &str, p: serde_json::Value| app.session.execute(id, &p).unwrap();
-    run(&mut app, "file.new", json!({"width": 200, "height": 200}));
-    let a = run(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50}))["id"].as_u64().unwrap();
-    let b = run(&mut app, "shape.rectangle", json!({"x": 60, "y": 0, "width": 50, "height": 50}))["id"].as_u64().unwrap();
-    run(&mut app, "select.none", json!({}));
-    let layer = app.session.active().unwrap().doc.layers[0].id;
-    (app, layer, [NodeId(a), NodeId(b)])
 }
 
 /// An eye or lock click with modifiers is `LayersEvent::CellClick`; the panel's rule turns it into
@@ -176,12 +184,6 @@ fn row_events_reach_their_commands() {
     assert!(app.session.active().unwrap().selection.objects.is_empty(), "Cmd+Alt is not the select-art gesture");
     select_with(&mut app, layer, mods(false, false));
     assert!(app.session.active().unwrap().selection.objects.is_empty(), "a plain press selects no art");
-}
-
-/// The message of the confirmation open now, if one is.
-fn asked(app: &VectorcraftApp) -> Option<String> {
-    // PLAN: assumed `confirm::open_question(&VectorcraftApp) -> Option<(String, String, String)>` (widgets-w10, files-w20).
-    crate::dialogs::confirm::open_question(app).map(|(message, _, _)| message)
 }
 
 /// `LayersEvent::Delete` on a layer holding art asks first, Cancel keeps it, and OK deletes it in
@@ -258,32 +260,6 @@ fn delete_selection_asks_only_for_layers_with_art() {
     app.run("layer.delete", json!({ "ids": [outer] })).unwrap();
     assert!(!app.any_dialog_open() && !exists(&app, outer));
     assert!(exists(&app, bottom));
-}
-
-/// Rows `layer.delete` refuses are refused without a question, and OK deletes nothing once another
-/// document is active.
-#[test]
-fn delete_selection_refusals_and_a_document_change() {
-    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-    let ctx = app.ui_ctx.clone().unwrap();
-    let run = |app: &mut VectorcraftApp, id: &str, p: serde_json::Value| app.session.execute(id, &p).unwrap();
-    run(&mut app, "file.new", json!({"width": 200, "height": 200}));
-    run(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}));
-    let only = app.session.active().unwrap().doc.layers[0].id.0;
-    let e = app.run("ui.layerDelete", json!({ "ids": [only] })).unwrap_err();
-    assert!(e.contains("at least one layer") && !app.any_dialog_open(), "{e}");
-    for bad in [json!({"ids": [999_999]}), json!({"id": "x"}), json!({"ids": 3}), json!({"confirmed": "yes"}), json!({"doc": -1})] {
-        assert!(app.run("ui.layerDelete", bad.clone()).is_err() && !app.any_dialog_open(), "{bad}");
-    }
-    let art = run(&mut app, "layer.new", json!({}))["id"].as_u64().unwrap();
-    run(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}));
-    app.run("ui.layerDelete", json!({ "ids": [art] })).unwrap();
-    assert!(asked(&app).is_some());
-    run(&mut app, "file.new", json!({"width": 100, "height": 100}));
-    answer(&mut app, &ctx, true);
-    assert!(app.ui.status.contains("nothing was deleted"), "{}", app.ui.status);
-    let first = &app.session.documents()[0].doc;
-    assert!(first.node(NodeId(art)).is_some(), "the first document keeps the layer");
 }
 
 /// Delete in the rows on the panel's selection: what [`LayerTree::selection`] lists, as the rows
@@ -393,30 +369,6 @@ pub(super) fn listed_ids(app: &VectorcraftApp) -> Vec<(NodeId, usize)> {
     out
 }
 
-/// Layer 1 holding rectangle `c` and a sublayer holding rectangle `a` and a group of
-/// rectangle `b`, every row open, nothing selected → (app, [layer, sub, g, b, a, c]): the rows
-/// top down.
-pub(super) fn nested() -> (VectorcraftApp, [NodeId; 6]) {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    let run = |app: &mut VectorcraftApp, id: &str, p: serde_json::Value| app.session.execute(id, &p).unwrap();
-    let id = |v: serde_json::Value| NodeId(v["id"].as_u64().unwrap());
-    run(&mut app, "file.new", json!({"width": 400, "height": 400}));
-    let layer = app.session.active().unwrap().doc.layers[0].id;
-    let c = id(run(&mut app, "shape.rectangle", json!({"x": 300, "y": 0, "width": 20, "height": 20})));
-    let sub = id(run(&mut app, "layer.newSublayer", json!({"name": "Sub"})));
-    let a = id(run(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})));
-    let b = id(run(&mut app, "shape.rectangle", json!({"x": 100, "y": 0, "width": 20, "height": 20})));
-    run(&mut app, "select.set", json!({"ids": [b.0]}));
-    let g = id(run(&mut app, "object.group", json!({})));
-    run(&mut app, "select.none", json!({}));
-    expand(&mut app, &json!({})).unwrap();
-    (app, [layer, sub, g, b, a, c])
-}
-
-pub(super) fn rows_of(app: &VectorcraftApp) -> Vec<NodeId> {
-    app.session.active().unwrap().highlighted_rows()
-}
-
 /// The rows of an open document list by depth, and a ruler guide node gets no object row.
 #[test]
 fn rows_list_by_depth_and_ruler_guide_nodes_get_no_object_row() {
@@ -460,11 +412,6 @@ fn horizontal_and_vertical_guide_rows_show_their_own_drawn_glyphs() {
     for icon in [&across, &down] {
         assert!(has_icon(icon), "{icon:?} is in no icon set, so the row draws nothing");
     }
-}
-
-/// The undo steps of the active document.
-pub(super) fn undo_len(app: &VectorcraftApp) -> usize {
-    app.session.active().unwrap().history.undo.len()
 }
 
 fn toggle_rows(app: &mut VectorcraftApp, column: LayerColumn, rows: &[NodeId], edit: EditEvent<bool>) {
@@ -529,6 +476,23 @@ fn cancelling_a_sweep_restores_mixed_flags_and_the_next_click_only_edits_its_row
     assert_eq!(undo_len(&app), before + 1);
 }
 
+/// The lock key pressed while a drag down the eye column runs changes no lock and leaves the drag's rows to its release.
+#[test]
+fn a_key_toggle_during_a_sweep_leaves_the_sweep_its_rows() {
+    let (mut app, layer, [a, b]) = two_rects();
+    let rows = [layer, a, b, a];
+    let before = undo_len(&app);
+    let id = GestureId::new(1);
+    toggle_rows(&mut app, LayerColumn::Visibility, &[a], EditEvent::begin(id, Mixed::Same(true), "Sweep".into(), None));
+    toggle_rows(&mut app, LayerColumn::Visibility, &[a, b], EditEvent::update(id, false));
+    toggle_rows(&mut app, LayerColumn::Lock, &[layer], EditEvent::set(Mixed::Same(false), true, "Lock".into(), None));
+    assert_eq!(own_toggle_state(&app, rows, LayerColumn::Lock), [false; 4]);
+    assert_eq!(undo_len(&app), before, "the drag is still on");
+    toggle_rows(&mut app, LayerColumn::Visibility, &[a], EditEvent::commit(id, Mixed::Same(true), false));
+    assert_eq!(own_toggle_state(&app, rows, LayerColumn::Visibility), [true, false, false, false]);
+    assert_eq!(undo_len(&app), before + 1);
+}
+
 #[test]
 fn a_sweep_release_does_not_apply_to_the_next_document() {
     let (mut app, layer, [a, _]) = two_rects();
@@ -550,57 +514,6 @@ fn a_sweep_release_does_not_apply_to_the_next_document() {
     let doc = &app.session.active().unwrap().doc;
     assert!(doc.node(layer).unwrap().locked && doc.node(a).unwrap().locked);
     assert_eq!(undo_len(&app), before + 1);
-}
-
-/// Cmd+Alt+L pressed through the key stage opens Layer Options for a new layer on the host, as
-/// Alt-clicking New Layer does; OK adds the layer, Cancel adds none, and Cmd+L adds one with no
-/// dialog.
-#[test]
-fn cmd_alt_l_opens_new_layer_options() {
-    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-    app.session.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
-    let ctx = app.ui_ctx.clone().unwrap();
-    let layers = |app: &VectorcraftApp| app.session.active().unwrap().doc.layers.len();
-    // PLAN: assumed `Chord::parse(&str) -> Option<Chord>` and `Chord::to_egui_shortcut() -> egui::KeyboardShortcut`.
-    let press = |app: &mut VectorcraftApp, chord: &str| {
-        let shortcut = Chord::parse(chord).unwrap().to_egui_shortcut();
-        let key = |pressed| egui::Event::Key { key: shortcut.logical_key, physical_key: None, pressed, repeat: false, modifiers: shortcut.modifiers };
-        // A keyboard's tap: a second press with no release between is a repeat.
-        crate::tests::synthetic::key_frame(app, &ctx, vec![key(true), key(false)]);
-    };
-    let open = |app: &VectorcraftApp| app.dialogs().map(|d| d.with(|host| host.open_dialogs())).unwrap_or_default();
-    // The window's first frame builds its keymap.
-    crate::tests::synthetic::key_frame(&mut app, &ctx, vec![]);
-    press(&mut app, "Cmd+Alt+L");
-    let dialogs = open(&app);
-    assert_eq!(dialogs.len(), 1, "one dialog opens");
-    assert_eq!(dialogs[0].fields.as_ref().and_then(|f| f.get("mode")), Some(&json!("new")), "Layer Options for a new layer");
-    assert_eq!(layers(&app), 1, "nothing is added before OK");
-    answer(&mut app, &ctx, false);
-    assert_eq!(layers(&app), 1, "Cancel adds none");
-    press(&mut app, "Cmd+Alt+L");
-    answer(&mut app, &ctx, true);
-    assert_eq!(layers(&app), 2, "OK adds the layer");
-    press(&mut app, "Cmd+L");
-    assert!(open(&app).is_empty(), "Cmd+L opens no dialog");
-    assert_eq!(layers(&app), 3, "and adds a layer");
-}
-
-/// `ui.layersFilter` reads its lists by name in the popup's order, keeps a list it is not given,
-/// and changes nothing when a list holds anything else.
-#[test]
-fn the_filter_command_reads_its_lists_by_name() {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    let r = app.run("ui.layersFilter", json!({"objects": ["guides", "paths", "paths"], "layers": ["hidden"]})).unwrap();
-    assert_eq!(r, json!({"objects": ["paths", "guides"], "layers": ["hidden"]}));
-    let r = app.run("ui.layersFilter", json!({"layers": []})).unwrap();
-    assert_eq!(r, json!({"objects": ["paths", "guides"], "layers": []}));
-    for bad in [json!({"objects": ["paths", "layers"]}), json!({"objects": "paths"}), json!({"objects": [], "layers": ["visible"]})] {
-        let e = app.run("ui.layersFilter", bad.clone()).unwrap_err();
-        let key = if bad["layers"].is_null() { "objects" } else { "layers" };
-        assert!(e.starts_with(&format!("`{key}` must be an array of these names: ")), "{bad}: {e}");
-    }
-    assert_eq!(app.run("ui.layersFilter", json!({})).unwrap(), json!({"objects": ["paths", "guides"], "layers": []}), "unchanged");
 }
 
 /// Others actions (Hide Others / Lock Others) retain all multiselected layers.
@@ -736,116 +649,6 @@ fn layer_row_footer_drops_after_next_document_leave_the_new_document_alone() {
             assert_eq!(panel.app().session.active().unwrap().doc.layers.len(), 3, "a same-document drop still duplicates its layer");
         }
     }
-}
-
-/// Whether object `id` in the active document has a basic appearance.
-fn basic(app: &VectorcraftApp, id: NodeId) -> bool {
-    app.session.active().unwrap().doc.node(id).unwrap().appearance.is_basic()
-}
-
-/// A target circle dropped on Delete Selection reduces its row's appearance to a basic appearance and keeps the row;
-/// Create New Layer refuses it. Neither button takes a paint or the selected art dragged from a panel.
-#[test]
-fn delete_selection_reduces_a_dropped_appearance_to_basic() {
-    use crate::panel_drag::PanelDrag;
-    use crate::tests::panel_harness::Panel;
-    use craft::ui::contract::Role;
-    use craft::ui::runtime::drag;
-
-    let (mut app, _, [a, b]) = two_rects();
-    name_row(&mut app, a, "A");
-    name_row(&mut app, b, "B");
-    app.run("appearance.addFill", json!({"ids": [a.0]})).unwrap();
-    app.run("select.none", json!({})).unwrap();
-    assert!(!basic(&app, a) && basic(&app, b));
-    let rows = rows_of(&app);
-    let mut panel = Panel::new(app, drag_sources_and_layers);
-
-    for (name, role) in [("Dragged paint", Role::LIST_ITEM), ("Dragged art", Role::LIST_ITEM), ("Target A", Role::BUTTON)] {
-        for button in ["Delete Selection", "Create New Layer"] {
-            if name == "Target A" && button == "Delete Selection" {
-                continue;
-            }
-            let from = panel.rect_role(name, role).center();
-            let to = panel.rect(button).center();
-            panel.drag_hold_role(name, role, to - from);
-            assert!(drag::active::<PanelDrag>(panel.ctx()).is_some(), "{name} carries its payload");
-            assert!(drag::mark(panel.ctx()).is_none(), "{button} refuses {name}");
-            let history = undo_len(&panel.app());
-            panel.release();
-            let app = panel.app();
-            assert_eq!(undo_len(&app), history, "{name} on {button} makes no edit");
-            assert!(!basic(&app, a) && rows_of(&app) == rows, "{name} on {button} leaves the rows as they were");
-        }
-    }
-
-    let from = panel.rect_role("Target A", Role::BUTTON).center();
-    let to = panel.rect("Delete Selection").center();
-    panel.drag_hold_role("Target A", Role::BUTTON, to - from);
-    assert!(drag::mark(panel.ctx()).is_some(), "Delete Selection takes a target circle's appearance");
-    let history = undo_len(&panel.app());
-    panel.release();
-    let app = panel.app();
-    assert!(basic(&app, a) && basic(&app, b), "the dropped appearance is reduced to a basic appearance");
-    assert_eq!(undo_len(&app), history + 1);
-    assert_eq!(rows_of(&app), rows, "the row is not deleted");
-    assert!(crate::dialogs::confirm::open_question(&app).is_none());
-}
-
-/// Delete Selection refuses an appearance carried over from another document: held across Next Document and
-/// released on the trash, it leaves the object with the same ID there as it was.
-#[test]
-fn delete_selection_refuses_an_appearance_from_another_document() {
-    use crate::panel_drag::PanelDrag;
-    use crate::tests::panel_harness::Panel;
-    use craft::ui::contract::Role;
-    use craft::ui::runtime::drag;
-    use egui::{Key, Modifiers};
-
-    let (app, [a, _]) = two_documents_with_a_styled();
-    let first = app.session.active().unwrap().uid;
-    let mut panel = Panel::new(app, show);
-    let from = panel.rect_role("Target A", Role::BUTTON).center();
-    let to = panel.rect("Delete Selection").center();
-    panel.drag_hold_role("Target A", Role::BUTTON, to - from);
-    assert!(drag::mark(panel.ctx()).is_some(), "Delete Selection takes an appearance from its own document");
-
-    panel.key(Key::F6, Modifiers::COMMAND);
-    let history = {
-        let app = panel.app();
-        let st = app.session.active().unwrap();
-        assert_ne!(st.uid, first, "Next Document switches documents during the drag");
-        st.history.undo.len()
-    };
-    let carried = drag::active::<PanelDrag>(panel.ctx());
-    assert!(matches!(carried.as_deref(), Some(PanelDrag::Appearance { document, source, .. }) if *document == first && *source == a));
-    assert!(drag::mark(panel.ctx()).is_none(), "Delete Selection refuses an appearance from another document");
-    panel.release();
-    {
-        let app = panel.app();
-        assert!(!basic(&app, a), "the object with the same ID keeps its appearance");
-        assert_eq!(undo_len(&app), history, "the foreign drop makes no edit");
-    }
-
-    panel.drag("Target A", "Delete Selection", Modifiers::NONE);
-    assert!(basic(&panel.app(), a), "a drag within the new document still reduces the appearance");
-}
-
-/// The footer's layer count is in the accessibility tree, and it follows the document's layers.
-#[test]
-fn the_footer_counts_the_layers() {
-    use crate::tests::panel_harness::Panel;
-    let (app, _, _) = two_rects();
-    let mut panel = Panel::new(app, show);
-    assert!(panel.shows("1 Layer"));
-    panel.app().session.execute("layer.new", &json!({})).unwrap();
-    panel.frame();
-    assert!(panel.shows("2 Layers") && !panel.shows("1 Layer"));
-}
-
-/// Names object `id` `name`, so its target circle is "Target {name}".
-fn name_row(app: &mut VectorcraftApp, id: NodeId, name: &str) {
-    app.session.execute("layer.setProps", &json!({"ids": [id.0], "name": name})).unwrap();
 }
 
 /// A row dragged over a locked layer's row shows no drop mark, and the release moves nothing, as
@@ -996,171 +799,6 @@ fn a_selection_square_drop_after_file_revert_leaves_the_restored_artwork_in_plac
     assert_eq!(layer(&panel.app()), Some(destination), "a selection-square drag started after the revert still moves the rectangle");
 }
 
-/// The target and the selected objects, sorted.
-fn targeted(app: &VectorcraftApp) -> (Option<NodeId>, Vec<NodeId>) {
-    let st = app.session.active().unwrap();
-    let mut ids = st.selection.objects.clone();
-    ids.sort();
-    (st.selection.target, ids)
-}
-
-/// Shift-clicking a target circle selects the art of every row from the last circle clicked to
-/// it, as Shift-clicking a name highlights a range of rows (#8639); Shift+Ctrl/Cmd adds a range to
-/// the selection. Nothing is targeted, and hidden art in the range is left out.
-#[test]
-fn shift_clicking_a_target_circle_selects_a_range_of_rows() {
-    use crate::tests::panel_harness::Panel;
-    use egui::Modifiers;
-    let (mut app, _, [a, b]) = two_rects();
-    let rect = |app: &mut VectorcraftApp, x: i32, y: i32| {
-        NodeId(app.session.execute("shape.rectangle", &json!({"x": x, "y": y, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap())
-    };
-    let (c, d) = (rect(&mut app, 120, 0), rect(&mut app, 0, 60));
-    for (id, name) in [(a, "A"), (b, "B"), (c, "C"), (d, "D")] {
-        name_row(&mut app, id, name);
-    }
-    app.session.execute("select.none", &json!({})).unwrap();
-    // Rows top down: the layer, D, C, B, A.
-    let mut panel = Panel::new(app, show);
-    panel.click_with("Target C", Modifiers::NONE);
-    assert_eq!(targeted(&panel.app()), (Some(c), vec![c]));
-    panel.click_with("Target A", Modifiers::SHIFT);
-    assert_eq!(targeted(&panel.app()), (None, vec![a, b, c]));
-    // A Shift range starts at the last circle clicked, not at the end of the last range.
-    panel.click_with("Target B", Modifiers::SHIFT);
-    assert_eq!(targeted(&panel.app()), (None, vec![b, c]));
-    // Shift+Ctrl/Cmd adds a range: from C up to D.
-    panel.click_with("Target D", Modifiers::SHIFT | Modifiers::COMMAND);
-    assert_eq!(targeted(&panel.app()), (None, vec![b, c, d]));
-    // Ctrl/Cmd takes one out again.
-    panel.click_with("Target D", Modifiers::COMMAND);
-    assert_eq!(targeted(&panel.app()), (None, vec![b, c]));
-    // Hidden art in a range stays unselected.
-    panel.app().session.execute("select.set", &json!({"ids": [b.0]})).unwrap();
-    panel.app().session.execute("object.hide", &json!({})).unwrap();
-    panel.click_with("Target C", Modifiers::NONE);
-    panel.click_with("Target A", Modifiers::SHIFT);
-    assert_eq!(targeted(&panel.app()), (None, vec![a, c]));
-}
-
-/// The Shift-click anchor of the target circles belongs to the document it was clicked in: node
-/// ids are per document, so in another document a Shift-click with no circle clicked there yet
-/// targets only its own row, never a range from a row that has the old anchor's id.
-#[test]
-fn the_target_circle_anchor_does_not_carry_over_to_another_document() {
-    use crate::tests::panel_harness::Panel;
-    let (mut app, _, [a, b]) = two_rects();
-    name_row(&mut app, a, "A");
-    name_row(&mut app, b, "B");
-    let mut panel = Panel::new(app, show);
-    panel.click_with("Target A", egui::Modifiers::NONE);
-    let (a2, b2) = {
-        let mut app = panel.app();
-        let run = |app: &mut VectorcraftApp, id: &str, p: serde_json::Value| app.session.execute(id, &p).unwrap();
-        run(&mut app, "file.new", json!({"width": 200, "height": 200}));
-        let a2 = NodeId(run(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50}))["id"].as_u64().unwrap());
-        let b2 = NodeId(run(&mut app, "shape.rectangle", json!({"x": 60, "y": 0, "width": 50, "height": 50}))["id"].as_u64().unwrap());
-        name_row(&mut app, a2, "A");
-        name_row(&mut app, b2, "B");
-        run(&mut app, "select.none", json!({}));
-        (a2, b2)
-    };
-    assert_eq!(a2, a, "the new document reuses the old anchor's id, so a stale anchor would find a row");
-    panel.click_with("Target B", egui::Modifiers::SHIFT);
-    assert_eq!(targeted(&panel.app()), (Some(b2), vec![b2]));
-}
-
-/// Shift-clicking a selection square selects the art of every row from the last square clicked to
-/// it, down or up and across a sublayer and a group, leaving out locked and hidden rows, and
-/// Shift+Ctrl/Cmd adds that art. A plain click selects one row's art, and Ctrl/Cmd adds it or takes
-/// it out again.
-#[test]
-fn shift_clicking_a_selection_square_selects_the_art_of_a_range_of_rows() {
-    use crate::tests::panel_harness::Panel;
-    use egui::Modifiers;
-    let (mut app, [_, _, g, b, a, c]) = nested();
-    for (id, name) in [(g, "G"), (b, "B"), (a, "A"), (c, "C")] {
-        name_row(&mut app, id, name);
-    }
-    // Rows top down: the layer, the sublayer, G, B (in G), A, then C on the layer itself.
-    let mut panel = Panel::new(app, show);
-    panel.click_with("Select art of A", Modifiers::NONE);
-    assert_eq!(targeted(&panel.app()), (None, vec![a]), "a plain click selects one row's art");
-    panel.click_with("Select art of C", Modifiers::SHIFT);
-    let (_, sel) = targeted(&panel.app());
-    assert!(sel.len() == 2 && sel.contains(&a) && sel.contains(&c), "a range down, out of the sublayer: {sel:?}");
-    // A range starts at the last square clicked, not at the end of the last range.
-    panel.click_with("Select art of G", Modifiers::SHIFT);
-    let (_, sel) = targeted(&panel.app());
-    assert!(sel.contains(&g) && sel.contains(&a) && !sel.contains(&c), "a range up, across the group: {sel:?}");
-    // Shift+Ctrl/Cmd adds a range: from A down to C.
-    panel.click_with("Select art of C", Modifiers::SHIFT | Modifiers::COMMAND);
-    let (_, sel) = targeted(&panel.app());
-    assert!(sel.contains(&g) && sel.contains(&a) && sel.contains(&c), "{sel:?}");
-    // Ctrl/Cmd takes one row's art out again.
-    panel.click_with("Select art of C", Modifiers::COMMAND);
-    let (_, sel) = targeted(&panel.app());
-    assert!(sel.contains(&g) && !sel.contains(&c), "{sel:?}");
-    // Locked and hidden rows in a range stay unselected.
-    panel.app().session.execute("layer.setProps", &json!({"ids": [a.0], "locked": true})).unwrap();
-    panel.app().session.execute("layer.setProps", &json!({"ids": [b.0], "visible": false})).unwrap();
-    panel.click_with("Select art of G", Modifiers::NONE);
-    panel.click_with("Select art of C", Modifiers::SHIFT);
-    let (_, sel) = targeted(&panel.app());
-    assert!(sel.contains(&g) && sel.contains(&c) && !sel.contains(&a) && !sel.contains(&b), "{sel:?}");
-}
-
-/// With no selection square clicked yet, Shift-clicking one adds its row's art, or takes it out
-/// when it is all selected, and that square becomes where the next Shift-click starts.
-#[test]
-fn shift_clicking_the_first_selection_square_adds_or_removes_one_row() {
-    use crate::tests::panel_harness::Panel;
-    use egui::Modifiers;
-    let (mut app, [_, _, g, _, a, c]) = nested();
-    for (id, name) in [(g, "G"), (a, "A"), (c, "C")] {
-        name_row(&mut app, id, name);
-    }
-    app.session.execute("select.set", &json!({"ids": [a.0, c.0]})).unwrap();
-    let mut panel = Panel::new(app, show);
-    panel.click_with("Select art of A", Modifiers::SHIFT);
-    assert_eq!(targeted(&panel.app()), (None, vec![c]), "a selected row's art is taken out");
-    panel.click_with("Select art of C", Modifiers::SHIFT);
-    let (_, sel) = targeted(&panel.app());
-    assert!(sel.contains(&a) && sel.contains(&c) && !sel.contains(&g), "the range from A to C: {sel:?}");
-}
-
-/// Each document keeps the selection square clicked last in it: after a click in a second
-/// document, a Shift-click back in the first selects the range from the first document's square.
-#[test]
-fn each_document_keeps_its_selection_square_anchor() {
-    use crate::tests::panel_harness::Panel;
-    use egui::Modifiers;
-    let (mut app, _, [a, b]) = two_rects();
-    let run = |app: &mut VectorcraftApp, id: &str, p: serde_json::Value| app.session.execute(id, &p).unwrap();
-    let c = NodeId(run(&mut app, "shape.rectangle", json!({"x": 120, "y": 0, "width": 50, "height": 50}))["id"].as_u64().unwrap());
-    for (id, name) in [(a, "A"), (b, "B"), (c, "C")] {
-        name_row(&mut app, id, name);
-    }
-    run(&mut app, "select.none", json!({}));
-    let mut panel = Panel::new(app, show);
-    panel.click_with("Select art of A", Modifiers::NONE);
-    {
-        let mut app = panel.app();
-        run(&mut app, "file.new", json!({"width": 200, "height": 200}));
-        let other = NodeId(run(&mut app, "shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50}))["id"].as_u64().unwrap());
-        name_row(&mut app, other, "D");
-        run(&mut app, "select.none", json!({}));
-    }
-    panel.click_with("Select art of D", Modifiers::NONE);
-    {
-        let mut app = panel.app();
-        run(&mut app, "document.activate", json!({"index": 0}));
-        run(&mut app, "select.none", json!({}));
-    }
-    panel.click_with("Select art of C", Modifiers::SHIFT);
-    assert_eq!(targeted(&panel.app()), (None, vec![a, b, c]), "the range from A, the first document's square, to C");
-}
-
 /// The rows among `rows` whose selection square is full-sized, then those whose square is the
 /// small one, in the order given.
 fn squares(app: &VectorcraftApp, rows: &[NodeId]) -> (Vec<NodeId>, Vec<NodeId>) {
@@ -1210,47 +848,8 @@ fn a_layer_with_all_its_art_selected_shows_the_full_square() {
     // With nothing targeted, the full layers' target circles show as targeted too.
     let app = panel.app();
     let st = app.session.active().unwrap();
-    let tree = DocLayers::new(&app, st);
+    let tree = DocLayers::new(&*app, st);
     assert!(rows::shows_targeted(&tree, st.doc.node(layer).unwrap(), false), "the layer shows as targeted");
-}
-
-/// A collapsed row's held-art mark stays legible next to a full selection and inside the hit cell.
-#[test]
-fn a_collapsed_layers_held_art_mark_is_legible_and_distinct() {
-    use crate::tests::panel_harness::Panel;
-    use egui::{Color32, Rect, Shape};
-
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    app.run("file.new", json!({"width": 320, "height": 240})).unwrap();
-    app.run("layer.new", json!({"name": "Empty", "color": "#20f1da"})).unwrap();
-    app.run("layer.new", json!({"name": "Full", "color": "#e33acf"})).unwrap();
-    let full = app.run("shape.rectangle", json!({"x": 35, "y": 80, "width": 35, "height": 25})).unwrap()["id"].clone();
-    app.run("layer.new", json!({"name": "Partial", "color": "#e3c33a"})).unwrap();
-    let held = app.run("shape.rectangle", json!({"x": 35, "y": 120, "width": 35, "height": 25})).unwrap()["id"].clone();
-    app.run("shape.rectangle", json!({"x": 120, "y": 120, "width": 35, "height": 25})).unwrap();
-    app.run("select.set", json!({"ids": [full, held]})).unwrap();
-    app.run("ui.layersExpand", json!({"open": false})).unwrap();
-    let mut panel = Panel::new(app, show);
-
-    for pixels_per_point in [1.0, 1.5] {
-        let (shapes, _) = panel.paint_at(pixels_per_point);
-        let cell = |row: &str| panel.rect(&format!("Select art of {row}"));
-        let mark = |cell: Rect, fill| {
-            shapes.iter().find_map(|shape| match shape {
-                Shape::Rect(rect) if rect.fill == fill && cell.contains(rect.rect.center()) => Some(rect.rect),
-                _ => None,
-            })
-        };
-        let held_cell = cell("Partial");
-        let full_cell = cell("Full");
-        let held = mark(held_cell, Color32::from_rgb(227, 195, 58)).expect("collapsed partial layer's mark");
-        let full = mark(full_cell, Color32::from_rgb(227, 58, 207)).expect("full selection mark");
-        assert!(held.width() >= 0.75 * full.width(), "the held mark remains easy to see at {pixels_per_point} px/pt");
-        assert!(held.width() < full.width(), "full and partial selection remain visibly different");
-        assert!(held_cell.contains_rect(held) && full_cell.contains_rect(full));
-        assert!(held_cell.width() > full.width() && held_cell.size() == full_cell.size());
-        assert!(mark(cell("Empty"), Color32::from_rgb(32, 241, 218)).is_none());
-    }
 }
 
 /// A layer with no selectable art shows no square, whatever else is selected.
@@ -1365,11 +964,6 @@ fn preset(name: &str) -> vectorcraft_doc::LayerColor {
     vectorcraft_doc::LayerColor::Preset(u8::try_from(i).unwrap())
 }
 
-/// Right-clicks the row named `row`, opening its menu.
-fn row_menu_on(panel: &mut crate::tests::panel_harness::Panel, row: &str) {
-    panel.secondary_click_role(row, craft::ui::contract::Role::TREE_ITEM);
-}
-
 /// Right-clicks the row named `row` and picks `color` in its Label Color submenu.
 fn pick_label_color(panel: &mut crate::tests::panel_harness::Panel, row: &str, color: &str) {
     row_menu_on(panel, row);
@@ -1396,7 +990,7 @@ fn label_color_sets_the_layer_color() {
     app.run("select.none", json!({})).unwrap();
     let info = |panel: &Panel, id: NodeId| {
         let app = panel.app();
-        DocLayers::new(&app, app.session.active().unwrap()).info(&RowId::Node(id))
+        DocLayers::new(&*app, app.session.active().unwrap()).info(&RowId::Node(id))
     };
 
     let mut panel = Panel::new(app, show);
@@ -1477,7 +1071,7 @@ fn row_menu_locate_object_finds_the_canvas_selection() {
     panel.app().run("select.set", json!({"ids": [b.0]})).unwrap();
     let (command, params, enabled) = {
         let app = panel.app();
-        let tree = DocLayers::new(&app, app.session.active().unwrap());
+        let tree = DocLayers::new(&*app, app.session.active().unwrap());
         let menu = controls::row_menu(&tree, &MenuTarget::new(Some(LayerRowKey::Layer(RowId::Guide(0)))));
         menu.iter()
             .find_map(|r| match r {
@@ -1492,6 +1086,175 @@ fn row_menu_locate_object_finds_the_canvas_selection() {
     assert!(enabled, "art is selected");
     panel.app().run(&command, params).unwrap();
     assert_eq!(rows_of(&panel.app()), vec![b], "the selected object's row, not the guide's");
+}
+
+/// Collect in New Layer in the row menu of `row`: its parameters and whether it is on. `None` when the menu has no
+/// such entry.
+fn row_menu_collect(app: &VectorcraftApp, row: RowId) -> Option<(serde_json::Value, bool)> {
+    use craft::keymap::CommandRef;
+    use craft::layers::ui::panel::MenuTarget;
+    use craft::ui::menu::MenuRow;
+
+    let tree = DocLayers::new(app, app.session.active().unwrap());
+    controls::row_menu(&tree, &MenuTarget::new(Some(LayerRowKey::Layer(row)))).iter().find_map(|r| {
+        let MenuRow::Entry(e) = r else { return None };
+        let c = CommandRef::parse_key(e.value()?)?;
+        (c.id == "layer.collectInNew").then(|| (c.params.clone(), e.is_enabled()))
+    })
+}
+
+/// Collect in New Layer in the panel menu: its parameters and whether it is on.
+fn panel_menu_collect(app: &VectorcraftApp) -> (serde_json::Value, bool) {
+    use craft::ui::menu::PanelRow;
+    use craft::ui::runtime::commands::{CommandState, CommandStates};
+
+    let mut states = CommandStates::default();
+    controls::menu_states(app, &mut states);
+    let command = controls::menu_rows(app).into_iter().find_map(|r| match r {
+        PanelRow::Command(c) if c.id == "layer.collectInNew" => Some(c),
+        _ => None,
+    });
+    let command = command.expect("the panel menu has the command");
+    (command.params.clone(), states.get(&command).is_some_and(CommandState::is_enabled))
+}
+
+/// Whether Collect in New Layer in the panel menu is on.
+fn panel_menu_collects(app: &VectorcraftApp) -> bool {
+    panel_menu_collect(app).1
+}
+
+/// Whether each entry of the panel menu whose command starts with `prefix` is on, in menu order.
+fn panel_menu_on(app: &VectorcraftApp, prefix: &str) -> Vec<bool> {
+    use craft::ui::menu::PanelRow;
+    use craft::ui::runtime::commands::{CommandState, CommandStates};
+
+    let mut states = CommandStates::default();
+    controls::menu_states(app, &mut states);
+    let commands = controls::menu_rows(app).into_iter().filter_map(|r| match r {
+        PanelRow::Command(c) if c.id.starts_with(prefix) => Some(c),
+        _ => None,
+    });
+    commands.map(|c| states.get(&c).is_some_and(CommandState::is_enabled)).collect()
+}
+
+/// Both Release to Layers entries are on for layers and groups with objects to release. They are off for
+/// individual objects, empty layers, a group that serves as a clipping path, and a layer holding only its clipping path.
+/// Merge Selected is on for a row and another layer, and off when the row is that clipping path or in it, or no layer is
+/// highlighted. Collect in New Layer is off for that clipping path and the art in it.
+/// Reverse Order is on for two objects of one layer, and off when they are in different layers or one is that clipping path.
+#[test]
+fn release_merge_and_reverse_are_off_for_a_group_that_clips() {
+    let (mut app, [layer, sub, g, b, a, c]) = nested();
+    let highlight = |app: &mut VectorcraftApp, rows: &[NodeId]| {
+        let ids: Vec<u64> = rows.iter().map(|r| r.0).collect();
+        app.session.execute("layer.highlight", &json!({ "ids": ids })).unwrap();
+    };
+    for (row, on) in [(layer, true), (sub, true), (g, true), (a, false)] {
+        highlight(&mut app, &[row]);
+        assert_eq!(panel_menu_on(&app, "layer.releaseToLayers"), [on, on], "{row:?}");
+    }
+    let top = NodeId(app.session.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap());
+    highlight(&mut app, &[top]);
+    assert_eq!(panel_menu_on(&app, "layer.releaseToLayers"), [false, false]);
+    for (rows, on) in [([g, top], true), ([a, top], true), ([a, g], false)] {
+        highlight(&mut app, &rows);
+        assert_eq!(panel_menu_on(&app, "layer.merge"), [on], "{rows:?}");
+    }
+    for (rows, on) in [([a, g], true), ([a, c], false)] {
+        highlight(&mut app, &rows);
+        assert_eq!(panel_menu_on(&app, "layer.reverse"), [on], "{rows:?}");
+    }
+    // With the group below the other object, the sublayer clips by it.
+    app.session
+        .edit("t", |d, _| {
+            d.move_node(g, Some(sub), 0)?;
+            d.node_mut(sub).unwrap().set_clips(true);
+            Ok(())
+        })
+        .unwrap();
+    for (row, on) in [(g, false), (sub, true), (b, false)] {
+        highlight(&mut app, &[row]);
+        assert_eq!(panel_menu_on(&app, "layer.releaseToLayers"), [on, on], "{row:?}");
+    }
+    for (rows, on) in [([g, top], false), ([b, top], false), ([a, top], true)] {
+        highlight(&mut app, &rows);
+        assert_eq!(panel_menu_on(&app, "layer.merge"), [on], "{rows:?}");
+    }
+    for (row, on) in [(g, false), (b, false), (a, true)] {
+        highlight(&mut app, &[row]);
+        assert_eq!(panel_menu_on(&app, "layer.collectInNew"), [on], "{row:?}");
+    }
+    highlight(&mut app, &[a, g]);
+    assert_eq!(panel_menu_on(&app, "layer.reverse"), [false]);
+
+    app.session
+        .edit("t", |d, _| {
+            d.remove(a)?;
+            Ok(())
+        })
+        .unwrap();
+    highlight(&mut app, &[sub]);
+    assert_eq!(panel_menu_on(&app, "layer.releaseToLayers"), [false, false]);
+}
+
+/// Collect in New Layer is on for layers, sublayers, groups and objects, locked and hidden ones included. In isolation
+/// mode it is off, in the row menu and the panel menu, when the new layer would go outside the isolated art, where the
+/// panel does not list it. A ruler guide's row does not have it, and a guide highlighted with a row is left out.
+#[test]
+fn collect_in_new_layer_is_off_when_the_new_layer_is_not_listed() {
+    let (mut app, [layer, sub, g, b, a, c]) = nested();
+    let on = |app: &VectorcraftApp, id: NodeId| row_menu_collect(app, RowId::Node(id)).unwrap().1;
+    app.run("layer.setProps", json!({"ids": [a.0], "locked": true})).unwrap();
+    app.run("layer.setProps", json!({"ids": [g.0], "visible": false})).unwrap();
+    assert_eq!([layer, sub, g, b, a].map(|id| on(&app, id)), [true; 5]);
+
+    // The new layer goes in the isolated sublayer for what the sublayer holds, and beside it for its own row.
+    app.run("layer.setProps", json!({"ids": [g.0], "visible": true})).unwrap();
+    app.run("object.isolate", json!({"id": sub.0})).unwrap();
+    assert_eq!([sub, g, b, a].map(|id| on(&app, id)), [false, true, true, true]);
+    for (row, want) in [(sub, false), (b, true)] {
+        app.run("layer.highlight", json!({"ids": [row.0]})).unwrap();
+        assert_eq!(panel_menu_collects(&app), want, "the panel menu follows the same rule");
+    }
+    // A row left highlighted outside the sublayer is not collected with the rows the panel lists, nor in their place.
+    app.session.active_mut().unwrap().layer_rows = vec![c, b];
+    let only_b = (json!({"ids": [b.0]}), true);
+    assert_eq!((row_menu_collect(&app, RowId::Node(b)), panel_menu_collect(&app)), (Some(only_b.clone()), only_b));
+    app.run("select.set", json!({"ids": [b.0]})).unwrap();
+    app.session.active_mut().unwrap().layer_rows = vec![c];
+    assert!(!panel_menu_collects(&app));
+    // No layer goes in a group, so the new one would go outside the isolated group.
+    app.run("object.isolate", json!({"id": g.0})).unwrap();
+    app.run("layer.highlight", json!({"ids": [b.0]})).unwrap();
+    assert!(!on(&app, b) && !panel_menu_collects(&app));
+    app.run("layer.highlight", json!({"ids": []})).unwrap();
+    app.run("select.set", json!({"ids": [b.0]})).unwrap();
+    assert!(!panel_menu_collects(&app), "nor for the selected art");
+    app.run("object.exitIsolation", json!({"all": true})).unwrap();
+    app.run("select.set", json!({"ids": [b.0]})).unwrap();
+    assert!(panel_menu_collects(&app), "the selected art, with no row highlighted");
+
+    app.run("guide.add", json!({"vertical": true, "pos": 40})).unwrap();
+    assert_eq!(row_menu_collect(&app, RowId::Guide(0)), None);
+    let guide = app.session.active().unwrap().doc.ruler_guides()[0].id.unwrap();
+    // `layer.highlight` refuses the id of a ruler guide, so the test sets the highlighted rows itself.
+    app.session.active_mut().unwrap().layer_rows = vec![guide, a];
+    assert_eq!(row_menu_collect(&app, RowId::Node(a)), Some((json!({"ids": [a.0]}), true)));
+}
+
+/// While an opacity mask is edited, Collect in New Layer is off for its art, as New Layer is refused there.
+#[test]
+fn collect_in_new_layer_is_off_while_an_opacity_mask_is_edited() {
+    let (mut app, _, [a, b]) = two_rects();
+    app.run("transparency.makeOpacityMask", json!({"ids": [a.0, b.0]})).unwrap();
+    app.run("select.set", json!({"ids": [a.0]})).unwrap();
+    app.run("transparency.editOpacityMask", json!({})).unwrap();
+    let st = app.session.active().unwrap();
+    let mask = st.doc.mask_edit.expect("editing the mask").layer;
+    let art = st.doc.node(mask).unwrap().children().unwrap()[0].id;
+    app.run("layer.highlight", json!({"ids": [art.0]})).unwrap();
+    assert!(!row_menu_collect(&app, RowId::Node(art)).unwrap().1);
+    assert!(!panel_menu_collects(&app));
 }
 
 /// Collect for Export in a row's menu makes an asset of that row's art, not the canvas selection, and shows the
@@ -1535,7 +1298,7 @@ fn row_menu_collect_for_export_shows_the_new_asset() {
     let empty = NodeId(panel.app().run("layer.new", json!({"name": "Empty"})).unwrap()["id"].as_u64().unwrap());
     let collect_entries = |row: NodeId| {
         let app = panel.app();
-        let tree = DocLayers::new(&app, app.session.active().unwrap());
+        let tree = DocLayers::new(&*app, app.session.active().unwrap());
         let menu = controls::row_menu(&tree, &craft::layers::ui::panel::MenuTarget::new(Some(layer_key(row))));
         let entries = menu.iter().find_map(|r| match r {
             craft::ui::menu::MenuRow::Submenu(label, entries) if label.as_str() == tl!("Collect for Export") => Some(entries.clone()),
@@ -1571,7 +1334,7 @@ fn row_menu_collect_for_export_shows_the_new_asset() {
     // The panel menu's entries follow the same rule for the highlighted rows.
     let panel_entry = |panel: &Panel, ids: &[NodeId]| {
         let mut states = craft::ui::runtime::commands::CommandStates::default();
-        controls::menu_states(&panel.app(), &mut states);
+        controls::menu_states(&*panel.app(), &mut states);
         let row = CommandRef::with_params("ui.collectForExport", json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>(), "multiple": false}));
         states.get(&row).map(craft::ui::runtime::commands::CommandState::is_enabled)
     };
@@ -1595,403 +1358,18 @@ fn row_menu_collect_for_export_shows_the_new_asset() {
     assert!(!shown(&panel));
 }
 
-/// Whether `a` and `b` are within float rounding of each other.
-fn near(a: f32, b: f32) -> bool {
-    (a - b).abs() < 1e-6
-}
-
-/// Object `id`'s opacity in the active document.
-fn opacity(app: &VectorcraftApp, id: NodeId) -> f32 {
-    app.session.active().unwrap().doc.node(id).unwrap().opacity
-}
-
-/// Two documents, each with rows "A" and "B" of the same local IDs in both; A has a second fill and 30% opacity.
-/// The first document is active.
-fn two_documents_with_a_styled() -> (VectorcraftApp, [NodeId; 2]) {
-    let mut app = VectorcraftApp::new(Session::new(), Default::default());
-    let mut ids = Vec::new();
-    for _ in 0..2 {
-        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
-        let mut add = |x| NodeId(app.run("shape.rectangle", json!({"x": x, "y": 0, "width": 50, "height": 50})).unwrap()["id"].as_u64().unwrap());
-        let (a, b) = (add(0), add(60));
-        name_row(&mut app, a, "A");
-        name_row(&mut app, b, "B");
-        app.run("appearance.addFill", json!({"ids": [a.0]})).unwrap();
-        app.run("transparency.set", json!({"ids": [a.0], "opacity": 30})).unwrap();
-        app.run("select.none", json!({})).unwrap();
-        ids.push([a, b]);
-    }
-    assert_eq!(ids[0], ids[1], "the documents have different objects with the same local IDs");
-    assert!(app.session.set_active(0));
-    (app, ids[0])
-}
-
-/// The Layers panel under three list rows that drag, from the active document, a paint, the bottom object as
-/// selected art and the bottom object's appearance.
-fn drag_sources_and_layers(app: &mut VectorcraftApp, ui: &mut Ui) {
-    use crate::panel_drag::PanelDrag;
-    use craft::ui::contract::ListDrag;
-    use craft::ui::contract::ShowCollection as _;
-    use craft::ui::list::{List, ListRow};
-
-    let st = app.session.active().unwrap();
-    let (document, reverts) = (st.uid, st.reverts);
-    let source = st.doc.layers[0].children().unwrap()[0].id;
-    let drags = [
-        ("Dragged paint", PanelDrag::paint(vectorcraft_color::Paint::None)),
-        ("Dragged art", PanelDrag::Art { document, reverts, ids: vec![source] }),
-        ("Dragged appearance", PanelDrag::Appearance { document, reverts, source }),
-    ];
-    egui::Panel::top("drag-sources").exact_size(150.0).show(ui, |ui| {
-        for (name, drag) in drags {
-            ui.allocate_ui(egui::vec2(ui.available_width(), 48.0), |ui| {
-                let keys = craft::behavior::keyed(&[0_usize], |key: &usize| *key);
-                List::<usize>::new(name)
-                    .drag_payload(move |_: &ListDrag<usize>| Some(drag.clone()))
-                    .show_items(ui, &keys, &mut |_, _| ListRow::new(name));
-            });
-        }
-    });
-    show(app, ui);
-}
-
-/// A target circle takes an appearance from another row's circle of the same document: a plain drop moves it and an
-/// Alt drop copies it. Held back over its own row's circle, the appearance is refused and nothing changes.
+/// A blend shows the appearance mark once it has a stroke of its own, as a group does.
 #[test]
-fn a_target_circle_takes_another_rows_appearance_and_refuses_its_own() {
-    use crate::tests::panel_harness::Panel;
-    use craft::ui::contract::Role;
-    use craft::ui::runtime::drag;
-    use egui::{Event, Modifiers};
-
+fn a_blend_with_its_own_stroke_shows_the_appearance_mark() {
     let (mut app, _, [a, b]) = two_rects();
-    name_row(&mut app, a, "A");
-    name_row(&mut app, b, "B");
-    app.run("transparency.set", json!({"ids": [a.0], "opacity": 30})).unwrap();
-    app.run("select.none", json!({})).unwrap();
-    let mut panel = Panel::new(app, show);
-
-    let own = panel.rect_role("Target A", Role::BUTTON).center();
-    let other = panel.rect_role("Target B", Role::BUTTON).center();
-    panel.drag_hold_role("Target A", Role::BUTTON, other - own);
-    assert!(drag::mark(panel.ctx()).is_some(), "another row's circle takes the appearance");
-    panel.frame_with(vec![Event::PointerMoved(own)]);
-    assert!(drag::mark(panel.ctx()).is_none(), "the circle refuses its own row's appearance");
-    let history = undo_len(&panel.app());
-    panel.release();
-    {
-        let app = panel.app();
-        assert_eq!(undo_len(&app), history, "the drop on its own circle makes no edit");
-        assert!(near(opacity(&app, a), 0.3) && near(opacity(&app, b), 1.0));
-    }
-
-    panel.drag("Target A", "Target B", Modifiers::ALT);
-    {
-        let app = panel.app();
-        assert!(near(opacity(&app, a), 0.3) && near(opacity(&app, b), 0.3), "an Alt drop copies the appearance");
-    }
-    panel.app().run("transparency.set", json!({"ids": [a.0], "opacity": 50})).unwrap();
-    panel.drag("Target A", "Target B", Modifiers::NONE);
-    let app = panel.app();
-    assert!(near(opacity(&app, a), 1.0) && near(opacity(&app, b), 0.5), "a plain drop moves the appearance");
-}
-
-/// A target circle refuses an appearance carried over from another document: held across Next Document and
-/// released on the new document's circle, it leaves the objects with the same IDs there as they were.
-#[test]
-fn a_target_circle_refuses_an_appearance_from_another_document() {
-    use crate::panel_drag::PanelDrag;
-    use crate::tests::panel_harness::Panel;
-    use craft::ui::contract::Role;
-    use craft::ui::runtime::drag;
-    use egui::{Event, Key, Modifiers};
-
-    let (app, [a, b]) = two_documents_with_a_styled();
-    let first = app.session.active().unwrap().uid;
-    let mut panel = Panel::new(app, show);
-    let from = panel.rect_role("Target A", Role::BUTTON).center();
-    let to = panel.rect_role("Target B", Role::BUTTON).center();
-    panel.drag_hold_role("Target A", Role::BUTTON, to - from);
-    assert!(drag::mark(panel.ctx()).is_some(), "the circle takes an appearance from its own document");
-
-    panel.key(Key::F6, Modifiers::COMMAND);
-    let history = {
-        let app = panel.app();
-        let st = app.session.active().unwrap();
-        assert_ne!(st.uid, first, "Next Document switches documents during the drag");
-        st.history.undo.len()
-    };
-    let to = panel.rect_role("Target B", Role::BUTTON).center();
-    panel.frame_with(vec![Event::PointerMoved(to)]);
-    let carried = drag::active::<PanelDrag>(panel.ctx());
-    assert!(matches!(carried.as_deref(), Some(PanelDrag::Appearance { document, source, .. }) if *document == first && *source == a));
-    assert!(drag::mark(panel.ctx()).is_none(), "the circle refuses an appearance from another document");
-    panel.release();
-    {
-        let app = panel.app();
-        assert!(near(opacity(&app, b), 1.0), "the object with the same ID keeps its look");
-        assert_eq!(undo_len(&app), history, "the foreign drop makes no edit");
-    }
-
-    panel.drag("Target A", "Target B", Modifiers::NONE);
-    assert!(near(opacity(&panel.app(), b), 0.3), "a drag within the new document still moves the appearance");
-}
-
-/// A target circle takes only an appearance: a paint or the selected art dragged from a panel is refused and
-/// leaves the row as it was.
-#[test]
-fn a_target_circle_refuses_a_paint_and_dragged_art() {
-    use crate::panel_drag::PanelDrag;
-    use crate::tests::panel_harness::Panel;
-    use craft::ui::contract::Role;
-    use craft::ui::runtime::drag;
-
-    let (mut app, _, [a, b]) = two_rects();
-    name_row(&mut app, a, "A");
-    name_row(&mut app, b, "B");
-    app.run("transparency.set", json!({"ids": [a.0], "opacity": 30})).unwrap();
-    app.run("select.none", json!({})).unwrap();
-    let mut panel = Panel::new(app, drag_sources_and_layers);
-    let hold = |panel: &mut Panel, name: &str| {
-        let from = panel.rect_role(name, Role::LIST_ITEM).center();
-        let to = panel.rect_role("Target B", Role::BUTTON).center();
-        panel.drag_hold_role(name, Role::LIST_ITEM, to - from);
-        drag::active::<PanelDrag>(panel.ctx()).map(|carried| (*carried).clone())
-    };
-
-    for name in ["Dragged paint", "Dragged art"] {
-        let carried = hold(&mut panel, name);
-        assert!(matches!(carried, Some(PanelDrag::Paint { .. } | PanelDrag::Art { .. })), "{name} carries its payload");
-        assert!(drag::mark(panel.ctx()).is_none(), "the circle refuses {name}");
-        let history = undo_len(&panel.app());
-        panel.release();
-        let app = panel.app();
-        assert_eq!(undo_len(&app), history, "{name} makes no edit");
-        assert!(near(opacity(&app, b), 1.0), "{name} leaves the row's appearance alone");
-    }
-
-    let carried = hold(&mut panel, "Dragged appearance");
-    let (document, reverts) = {
-        let app = panel.app();
-        let st = app.session.active().unwrap();
-        (st.uid, st.reverts)
-    };
-    assert_eq!(carried, Some(PanelDrag::Appearance { document, reverts, source: a }));
-    assert!(drag::mark(panel.ctx()).is_some(), "the circle takes an appearance from a panel");
-    panel.release();
-    assert!(near(opacity(&panel.app(), b), 0.3), "the dropped appearance moves to the row");
-}
-
-/// A target circle's appearance held across File › Revert and dropped on another row's circle
-/// leaves the restored objects with the same IDs as they were; a drag started after the revert
-/// still moves the appearance.
-#[test]
-fn a_target_circle_drop_after_file_revert_leaves_the_restored_appearance_in_place() {
-    use crate::panel_drag::PanelDrag;
-    use crate::tests::panel_harness::Panel;
-    use craft::ui::contract::Role;
-    use craft::ui::runtime::drag;
-    use egui::Modifiers;
-
-    let (mut app, _, [a, b]) = two_rects();
-    name_row(&mut app, a, "A");
-    name_row(&mut app, b, "B");
-    app.run("paint.setFill", json!({"color": "#ff0000", "ids": [a.0]})).unwrap();
-    app.run("paint.setFill", json!({"color": "#0000ff", "ids": [b.0]})).unwrap();
-    app.run("select.none", json!({})).unwrap();
-    let folder = vectorcraft_testkit::TempDir::new("layers-appearance-drag-revert");
-    let path = folder.join("drawing.vectorcraft");
-    app.services.read = Some(Box::new(|path| std::fs::read(path).map_err(|err| err.to_string())));
-    app.services.write = Some(Box::new(|path, bytes| std::fs::write(path, bytes).map_err(|err| err.to_string())));
-    app.run("file.saveAs", json!({"path": path.to_string_lossy()})).unwrap();
-    let fill = |app: &VectorcraftApp, id: NodeId| app.session.active().unwrap().doc.node(id).unwrap().appearance.fill_paint();
-    let (red, blue) = (fill(&app, a), fill(&app, b));
-    assert_ne!(red, blue);
-    // An edit that leaves the rows where they are, so the revert has changes to discard.
-    app.run("paint.setFill", json!({"color": "#00ff00", "ids": [b.0]})).unwrap();
-    app.run("select.none", json!({})).unwrap();
-
-    let mut panel = Panel::new(app, show);
-    let from = panel.rect_role("Target A", Role::BUTTON).center();
-    let to = panel.rect_role("Target B", Role::BUTTON).center();
-    panel.drag_hold_role("Target A", Role::BUTTON, to - from);
-    assert!(drag::mark(panel.ctx()).is_some(), "the other row's circle takes the appearance before the revert");
-    let opening = {
-        let app = panel.app();
-        let st = app.session.active().unwrap();
-        (st.uid, st.reverts)
-    };
-
-    panel.app().run("file.revert", json!({"confirmed": true})).unwrap();
-    panel.frame();
-    let history = {
-        let app = panel.app();
-        let st = app.session.active().unwrap();
-        assert_eq!((st.uid, st.reverts), (opening.0, opening.1 + 1));
-        st.history.undo.len()
-    };
-    let carried = drag::active::<PanelDrag>(panel.ctx());
-    assert!(matches!(carried.as_deref(), Some(PanelDrag::Appearance { source, .. }) if *source == a), "the revert leaves the drag held");
-    assert!(drag::mark(panel.ctx()).is_none(), "the circle refuses an appearance carried from before the revert");
-    panel.release();
-    {
-        let app = panel.app();
-        assert_eq!((fill(&app, a), fill(&app, b)), (red.clone(), blue.clone()), "the restored objects with the same IDs keep their looks");
-        assert_eq!(app.session.active().unwrap().history.undo.len(), history, "the stale drop makes no edit");
-    }
-
-    panel.drag("Target A", "Target B", Modifiers::NONE);
-    assert_eq!(fill(&panel.app(), b), red, "a target circle drag started after the revert still moves the appearance");
-}
-
-/// The cardinal four-point outline actually painted by the native cell, independently of its constants.
-fn appearance_diamond(shape: &egui::Shape) -> Option<(egui::Pos2, f32, f32)> {
-    let egui::Shape::Path(path) = shape else { return None };
-    if !path.closed || path.fill != egui::Color32::TRANSPARENT || path.points.len() != 4 {
-        return None;
-    }
-    let c = egui::pos2((path.points[0].x + path.points[2].x) / 2.0, (path.points[0].y + path.points[2].y) / 2.0);
-    let r = path.points[0].distance(c);
-    if ![2.5, 1.0].iter().any(|expected| (r - expected).abs() < 1e-4) {
-        return None;
-    }
-    let expected = [c - egui::vec2(0.0, r), c + egui::vec2(r, 0.0), c + egui::vec2(0.0, r), c - egui::vec2(r, 0.0)];
-    path.points.iter().zip(expected).all(|(a, b)| a.distance(b) < 1e-4).then_some((c, r, path.stroke.width))
-}
-
-/// The actual native cell's marks at `name`, read from the fixture's paint output: radius, diamond, width.
-fn target_marks_painted(panel: &mut crate::tests::panel_harness::Panel, name: &str) -> Vec<(f32, bool, f32)> {
-    let center = panel.rect(name).center();
-    let (shapes, _) = panel.paint_at(1.0);
-    let ink = shapes
-        .iter()
-        .find_map(|shape| match shape {
-            egui::Shape::Circle(circle) if circle.center.distance(center) < 0.01 && (circle.radius - 5.0).abs() < 1e-4 => Some(circle.stroke.color),
-            _ => None,
-        })
-        .expect("the cell's outer target ring");
-    for shape in &shapes {
-        if appearance_diamond(shape).is_some_and(|(at, _, _)| at.distance(center) < 0.01)
-            && let egui::Shape::Path(path) = shape
-        {
-            assert_eq!(path.stroke.color, egui::epaint::ColorMode::Solid(ink), "the native marker keeps the target ring's themed ink");
-            assert_eq!(path.stroke.kind, egui::StrokeKind::Middle, "the diamond's stroke is centered on its outline");
-        }
-    }
-    let mut marks: Vec<_> = shapes
-        .iter()
-        .filter_map(|shape| match shape {
-            egui::Shape::Circle(circle)
-                if circle.center.distance(center) < 0.01 && circle.radius < 5.0 && circle.fill == egui::Color32::TRANSPARENT =>
-            {
-                Some((circle.radius, false, circle.stroke.width))
-            }
-            shape => appearance_diamond(shape).filter(|(at, _, _)| at.distance(center) < 0.01).map(|(_, r, width)| (r, true, width)),
-        })
-        .collect();
-    marks.sort_by(|a, b| a.0.total_cmp(&b.0));
-    marks
-}
-
-/// Retain #8757's historical regression name: the own-appearance diamond leaves the actual inner
-/// ring visible, and neither, targeted, styled and both paint four different looks.
-#[test]
-fn a_targeted_circle_with_an_appearance_shows_both_ring_and_dot() {
-    use crate::tests::panel_harness::Panel;
-    let (mut app, _, [a, _]) = two_rects();
-    name_row(&mut app, a, "A");
-    let mut panel = Panel::new(app, show);
-    let neither = target_marks_painted(&mut panel, "Target A");
-    panel.click("Target A");
-    let targeted = target_marks_painted(&mut panel, "Target A");
-    panel.app().session.execute("transparency.set", &json!({"ids": [a.0], "opacity": 30})).unwrap();
-    panel.frame();
-    let both = target_marks_painted(&mut panel, "Target A");
-    panel.app().session.execute("select.none", &json!({})).unwrap();
-    panel.frame();
-    let styled = target_marks_painted(&mut panel, "Target A");
-    let ring = both.iter().find(|m| (m.0 - 2.8).abs() < 1e-4 && !m.1).expect("the actual inner ring");
-    let mark = both.iter().find(|m| m.1).expect("the actual hollow diamond");
-    let outer_extent = mark.0 + mark.2 * std::f32::consts::FRAC_1_SQRT_2;
-    assert!(outer_extent < ring.0 - ring.2 / 2.0 - 0.5, "the diamond {mark:?} covers the ring {ring:?}");
-    assert!((mark.0 - 1.0).abs() < 1e-4);
-    assert_eq!(mark.2, ring.2, "the marker retains the theme's thin stroke");
-    let alone = styled.iter().find(|m| m.1).expect("the standalone diamond");
-    assert!((alone.0 - 2.5).abs() < 1e-4);
-    let looks = [&neither, &targeted, &styled, &both];
-    for (i, x) in looks.iter().enumerate() {
-        for y in &looks[i + 1..] {
-            assert_ne!(x, y, "all four actual cell looks differ");
-        }
-    }
-}
-
-/// Hover and accessibility explain the mark without replacing the contextual row name; the same
-/// native cell still targets its art, while selecting other art leaves its own appearance intact.
-#[test]
-fn appearance_marker_names_its_state_and_keeps_targeting_actions() {
-    use crate::tests::panel_harness::Panel;
-    struct RestoreLanguage(crate::i18n::Lang);
-    impl Drop for RestoreLanguage {
-        fn drop(&mut self) {
-            crate::i18n::set_current(self.0);
-        }
-    }
-    let _language = RestoreLanguage(crate::i18n::current());
-    crate::i18n::set_current(crate::i18n::Lang::EN);
-    let (mut app, _, [a, b]) = two_rects();
-    name_row(&mut app, a, "A");
-    name_row(&mut app, b, "B");
-    app.session.execute("transparency.set", &json!({"ids": [a.0], "opacity": 30})).unwrap();
-    let mut panel = Panel::new(app, show);
-    let idle = "Target appearance: not targeted, additional appearance or transparency";
-    let active = "Target appearance: targeted, additional appearance or transparency";
-    assert_eq!(panel.description("Target A").as_deref(), Some(idle));
-    assert_eq!(panel.description("Target B").as_deref(), Some("Target appearance: not targeted, basic appearance"));
-    assert_eq!(panel.toggled("Target A"), Some(craft::behavior::Mixed::Same(false)));
-    let before = {
-        let app = panel.app();
-        (app.session.active().unwrap().selection.clone(), undo_len(&app))
-    };
-    panel.hover("Target A");
-    panel.advance(2.0);
-    panel.frame();
-    let (shapes, _) = panel.paint_at(1.0);
-    assert!(shapes.iter().any(|s| matches!(s, egui::Shape::Text(t) if t.galley.text() == idle)), "the native tooltip explains the mark");
-    {
-        let app = panel.app();
-        assert_eq!((app.session.active().unwrap().selection.clone(), undo_len(&app)), before, "hover changes no selection or history");
-    }
-    panel.click("Target A");
-    assert_eq!(targeted(&panel.app()), (Some(a), vec![a]));
-    assert_eq!(panel.description("Target A").as_deref(), Some(active));
-    assert_eq!(panel.toggled("Target A"), Some(craft::behavior::Mixed::Same(true)));
-    panel.click("Target B");
-    assert_eq!(panel.description("Target A").as_deref(), Some(idle));
-    assert_eq!(panel.description("Target B").as_deref(), Some("Target appearance: targeted, basic appearance"));
-    assert_eq!(panel.toggled("Target B"), Some(craft::behavior::Mixed::Same(true)));
-    assert!(target_marks_painted(&mut panel, "Target A").iter().any(|m| m.1), "the appearance stays after targeting other art");
-}
-
-/// The marker's native cell retains appearance move and Alt-copy admission and payloads.
-#[test]
-fn dragging_a_target_circle_moves_or_copies_the_appearance() {
-    use crate::tests::panel_harness::Panel;
-    let (mut app, layer, [a, b]) = two_rects();
-    name_row(&mut app, layer, "Layer");
-    name_row(&mut app, a, "A");
-    name_row(&mut app, b, "B");
-    app.session.execute("transparency.set", &json!({"ids": [a.0], "opacity": 30})).unwrap();
-    let mut panel = Panel::new(app, show);
-    let opacity = |app: &VectorcraftApp, id: NodeId| app.session.active().unwrap().doc.node(id).unwrap().opacity;
-    panel.drag("Target A", "Target B", egui::Modifiers::ALT);
-    {
-        let app = panel.app();
-        assert!((opacity(&app, a) - 0.3).abs() < 1e-6 && (opacity(&app, b) - 0.3).abs() < 1e-6);
-    }
-    panel.drag("Target B", "Target Layer", egui::Modifiers::NONE);
-    let app = panel.app();
-    assert!((opacity(&app, layer) - 0.3).abs() < 1e-6 && opacity(&app, b) == 1.0);
+    let made = app.session.execute("object.blend.make", &json!({"ids": [a.0, b.0]})).unwrap();
+    let blend = NodeId(made["id"].as_u64().unwrap());
+    // A new blend has Knockout Group on, which shows the mark by itself.
+    app.session.execute("transparency.set", &json!({"ids": [blend.0], "knockout": "neutral"})).unwrap();
+    let styled = |app: &VectorcraftApp| super::rows::has_styled_target(app.session.active().unwrap().doc.node(blend).unwrap());
+    assert!(!styled(&app), "the blend has no appearance of its own");
+    app.session.execute("appearance.addStroke", &json!({"ids": [blend.0]})).unwrap();
+    assert!(styled(&app));
 }
 
 /// The rows find which nodes hold selected art once per revision: frames that change nothing walk no node for the
@@ -2039,7 +1417,7 @@ fn a_selection_change_keeps_the_display_order() {
     assert_eq!(calls() - before, 0, "a selection change asks no row for its rows");
     assert!(panel.shows("A") && panel.shows("B"), "the rows stay");
 
-    expand(&mut panel.app(), &json!({"ids": [sub.0], "open": false})).unwrap();
+    expand(&mut *panel.app(), &json!({"ids": [sub.0], "open": false})).unwrap();
     let before = calls();
     panel.frame();
     panel.frame();
@@ -2057,7 +1435,7 @@ fn a_selection_change_keeps_the_display_order() {
     panel.frame();
     assert!(panel.shows("Sub") && !panel.shows("C"), "isolation mode lists only the isolated sublayer");
     panel.app().session.execute("object.exitIsolation", &json!({})).unwrap();
-    expand(&mut panel.app(), &json!({"ids": [sub.0], "open": true})).unwrap();
+    expand(&mut *panel.app(), &json!({"ids": [sub.0], "open": true})).unwrap();
     let made = panel.app().session.execute("shape.rectangle", &json!({"x": 200, "y": 200, "width": 10, "height": 10})).unwrap();
     let d = NodeId(made["id"].as_u64().unwrap());
     name_row(&mut panel.app(), d, "D");
@@ -2142,26 +1520,6 @@ fn delete_with_a_blend_and_a_guide_selected_keeps_other_selected_art() {
     assert!(doc.node(rect).is_some(), "the rectangle the rows don't show stays");
 }
 
-/// In isolation mode, Delete Selection with a ruler guide selected and no row highlighted deletes
-/// nothing outside the isolated art: the guide and the art stay.
-#[test]
-fn delete_selection_in_isolation_mode_keeps_a_selected_guide_outside_it() {
-    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Default::default()));
-    app.run("file.new", json!({"width": 300, "height": 300})).unwrap();
-    let layer = app.session.active().unwrap().doc.layers[0].id;
-    app.run("guide.add", json!({"vertical": false, "pos": 150, "layer": layer.0})).unwrap();
-    let a = NodeId(app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
-    let b = NodeId(app.run("shape.rectangle", json!({"x": 50, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap());
-    let group = NodeId(app.run("object.group", json!({"ids": [a.0, b.0]})).unwrap()["id"].as_u64().unwrap());
-    app.run("object.isolate", json!({"id": group.0})).unwrap();
-    app.run("select.none", json!({})).unwrap();
-    app.run("guide.select", json!({"indexes": [0]})).unwrap();
-    let _ = app.run("ui.layerDelete", json!({}));
-    let doc = &app.session.active().unwrap().doc;
-    assert_eq!(doc.ruler_guides().len(), 1, "the guide outside the isolated group stays");
-    assert!([layer, group, a, b].iter().all(|id| doc.node(*id).is_some()), "nothing else is deleted");
-}
-
 /// In isolation mode, Delete in the rows with a blend in the isolated group and a ruler guide
 /// selected deletes the blend and keeps the guide.
 #[test]
@@ -2206,57 +1564,4 @@ fn delete_in_isolation_mode_keeps_a_selected_guide() {
     let doc = &app.session.active().unwrap().doc;
     assert_eq!(doc.ruler_guides().len(), 1, "the guide stays in isolation mode");
     assert!([layer, group, a, b].iter().all(|id| doc.node(*id).is_some()), "nothing else is deleted");
-}
-
-/// The Layers panel beside the Swatches panel, for comparing their footer icons.
-fn layers_and_swatches(app: &mut VectorcraftApp, ui: &mut egui::Ui) {
-    show(app, ui);
-    crate::panels::swatches::show(app, ui);
-}
-
-/// The texture of the icon drawn inside `rect`, and the part of it the icon shows: icons share packed atlas pages.
-fn icon_texture(shapes: &[egui::Shape], rect: egui::Rect) -> (egui::TextureId, egui::Rect) {
-    shapes
-        .iter()
-        .find_map(|shape| match shape {
-            egui::Shape::Mesh(mesh) if mesh.texture_id != egui::TextureId::default() && rect.contains_rect(mesh.calc_bounds()) => {
-                let uv: Vec<egui::Pos2> = mesh.vertices.iter().map(|v| v.uv).collect();
-                Some((mesh.texture_id, egui::Rect::from_points(&uv)))
-            }
-            _ => None,
-        })
-        .unwrap_or_else(|| panic!("no icon drawn in {rect:?}"))
-}
-
-/// Create New Layer shows the icon the other panels' new-item buttons show (here New Swatch), and Create New
-/// Sublayer shows a different one, so the generic new-item glyph adds a layer rather than a sublayer. A click on
-/// each makes a layer directly above the current one and a sublayer inside it.
-#[test]
-fn the_new_item_icon_makes_a_layer_and_the_sublayer_button_has_its_own() {
-    use crate::tests::panel_harness::Panel;
-
-    let (app, layer, _) = two_rects();
-    let mut panel = Panel::new(app, layers_and_swatches);
-    let (shapes, _) = panel.paint_at(2.0);
-    let new_item = icon_texture(&shapes, panel.rect("New Swatch"));
-    let new_layer = icon_texture(&shapes, panel.rect("Create New Layer"));
-    let new_sublayer = icon_texture(&shapes, panel.rect("Create New Sublayer"));
-    assert_eq!(new_layer, new_item, "Create New Layer shows the new-item icon");
-    assert_ne!(new_sublayer, new_item, "Create New Sublayer does not show the new-item icon");
-
-    panel.click("Create New Layer");
-    let added = {
-        let app = panel.app();
-        let doc = &app.session.active().unwrap().doc;
-        let ids: Vec<NodeId> = doc.layers.iter().map(|l| l.id).collect();
-        assert_eq!(ids.len(), 2, "a top-level layer is added");
-        assert_eq!(ids[0], layer, "directly above the current layer");
-        assert!(doc.node(layer).unwrap().children().into_iter().flatten().all(|c| !c.is_layer()), "and not inside it");
-        ids[1]
-    };
-    panel.click("Create New Sublayer");
-    let app = panel.app();
-    let doc = &app.session.active().unwrap().doc;
-    assert_eq!(doc.layers.len(), 2, "no top-level layer is added");
-    assert!(doc.node(added).unwrap().children().into_iter().flatten().any(|c| c.is_layer()), "a sublayer goes inside the current layer");
 }

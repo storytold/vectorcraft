@@ -7,13 +7,15 @@
 //! `path.freehand` previews into `brush.freehand` when a brush is current (tool option `brush`,
 //! else the document's current brush).
 
+use std::sync::Arc;
+
 use craft_geom::{Point, Shape};
 use serde_json::{Value, json};
 use vectorcraft_brush::{Brush, BrushLookup, Variation};
-use vectorcraft_doc::{NodeId, NodeKind};
+use vectorcraft_doc::{NodeId, NodeKind, StrokeLayer};
 
-use crate::draw2::{FEEDBACK, GestureTool, points_json};
-use crate::{Action, Cursor, MAX_STROKE_SAMPLES, Mods, Overlay, PointerEvent, PointerKind, Tool, ToolContext, ToolKey, previews_at};
+use crate::draw2::{FEEDBACK, GestureTool};
+use crate::{Action, Cursor, MAX_STROKE_SAMPLES, Mods, Overlay, PointerEvent, PointerKind, TipRing, Tool, ToolContext, ToolKey, previews_at};
 
 /// Create a symbolism tool or the brush-aware Paintbrush (None = not one of ours).
 pub fn create(id: &str) -> Option<Box<dyn Tool>> {
@@ -149,7 +151,7 @@ impl SymbolismTool {
     pub fn command(&self, cx: &ToolContext) -> (String, Value) {
         let radius = self.diameter / 2.0;
         if self.id == "symbolSprayer" {
-            let pts = points_json(&self.points.iter().map(|(p, _)| *p).collect::<Vec<_>>());
+            let pts = Value::Array(self.points.iter().map(|(p, _)| json!([p.x, p.y])).collect());
             let attributes: serde_json::Map<String, Value> =
                 SPRAY_ATTRIBUTES.iter().zip(self.spray).map(|((_, key), mode)| (key.to_string(), json!(mode))).collect();
             let mut v = json!({"points": pts, "radius": radius, "density": self.density, "alt": self.alt, "attributes": attributes});
@@ -225,12 +227,23 @@ impl Tool for SymbolismTool {
     fn id(&self) -> &'static str {
         self.id
     }
+    /// With Use Pressure Pen, except the Sprayer, which does not use the pressure.
+    fn reads_pen(&self) -> bool {
+        self.use_pressure && self.id != "symbolSprayer"
+    }
     fn busy(&self) -> bool {
         self.active
     }
+    fn hover_ended(&mut self, _cx: &ToolContext) {
+        self.hover = None;
+    }
     fn pointer(&mut self, cx: &ToolContext, ev: &PointerEvent) -> Vec<Action> {
         let p = ev.pos;
-        self.hover = Some(p);
+        match ev.kind {
+            PointerKind::Move | PointerKind::Down | PointerKind::Drag => self.hover = Some(p),
+            PointerKind::Up => self.hover = None,
+            _ => {}
+        }
         let sample = (p, f64::from(ev.pressure).clamp(0.0, 1.0));
         match ev.kind {
             PointerKind::Down => {
@@ -247,7 +260,7 @@ impl Tool for SymbolismTool {
                 let step = if self.id == "symbolSprayer" { (self.diameter * 0.15).max(cx.tol(3.0)) } else { cx.tol(3.0) };
                 // With Use Pressure Pen a change of pressure of at least 0.05 is kept where the pen
                 // stays (the Sprayer does not use the pressure).
-                let pressed = self.use_pressure && self.id != "symbolSprayer";
+                let pressed = self.reads_pen();
                 let thinned = self.points.last().is_some_and(|(l, f)| l.distance(p) < step && !(pressed && (sample.1 - f).abs() >= 0.05));
                 // Each preview carries every point so far: a long drag stops growing and previews less often.
                 if self.points.len() >= MAX_STROKE_SAMPLES || thinned {
@@ -381,13 +394,35 @@ impl Default for BrushPaintTool {
 impl BrushPaintTool {
     /// The tool's brush, else the document's current brush, skipping a name the document's brush
     /// library no longer has (a deleted brush), so the stroke is drawn without it.
+    fn chosen_brush(&self, cx: &ToolContext, lookup: &BrushLookup) -> Option<Arc<Brush>> {
+        self.brush
+            .as_deref()
+            .and_then(|name| lookup.get(cx.doc, name))
+            .or_else(|| vectorcraft_brush::current(cx.doc).and_then(|name| lookup.get(cx.doc, &name)))
+    }
+
     fn brush_name(&self, cx: &ToolContext) -> Option<String> {
-        [self.brush.clone(), vectorcraft_brush::current(cx.doc)].into_iter().flatten().find(|n| vectorcraft_brush::find(cx.doc, n).is_some())
+        self.chosen_brush(cx, &BrushLookup::default()).map(|brush| brush.name.clone())
+    }
+    /// The Bristle brush whose paint opacity the number keys set: the brush [`Self::chosen_brush`]
+    /// gives, else the brush new art's stroke has. None when that is no Bristle brush, while a
+    /// stroke is painted, and while the perspective grid shows, whose planes the number keys pick.
+    fn opacity_brush(&self, cx: &ToolContext) -> Option<String> {
+        if self.inner.busy() || crate::distort::perspective::PerspectiveGrid::current(cx.doc).visible {
+            return None;
+        }
+        let of_new_art = || cx.paint.template(cx.new_art_basic)?.stroke().filter(|stroke| stroke.brush_placement.is_none())?.brush.clone();
+        let names: Vec<String> = [self.brush.clone(), vectorcraft_brush::current(cx.doc), of_new_art()].into_iter().flatten().collect();
+        // The canvas asks on every frame: a brush of another type is read only when a Bristle brush
+        // comes after it, to skip one the library cannot give.
+        let (before, from_bristle) = names.split_at(names.iter().position(|name| vectorcraft_brush::is_bristle(cx.doc, name))?);
+        from_bristle.first().filter(|_| !before.iter().any(|name| vectorcraft_brush::is_listed(cx.doc, name))).cloned()
     }
     /// The brush and stroke-specific settings on the stroke that receives the pen samples. A
     /// hidden stroke counts: it keeps the brush and the samples for when it is shown.
-    fn released_brush(&self, cx: &ToolContext, continued: Option<NodeId>) -> Option<Brush> {
-        let name = self.brush_name(cx);
+    fn released_brush(&self, cx: &ToolContext, continued: Option<NodeId>) -> Option<Arc<Brush>> {
+        let lookup = BrushLookup::default();
+        let chosen = if self.inner.keeps_look() { None } else { self.chosen_brush(cx, &lookup) };
         let stroke = if let Some(id) = continued {
             // A compound's brush paints the compound, while the samples go on its member path.
             if cx.doc.parent_of(id).and_then(|p| cx.doc.node(p)).is_some_and(|n| matches!(n.kind, NodeKind::Compound { .. })) {
@@ -401,24 +436,54 @@ impl BrushPaintTool {
             Some(stroke)
         } else {
             // New art's brushed stroke always has a paint (black when the stroke proxy is None).
-            cx.paint.appearance.as_ref().and_then(|ap| ap.stroke())
+            cx.paint.template(cx.new_art_basic).and_then(|ap| ap.stroke())
         };
-        let Some(stroke) = stroke else { return vectorcraft_brush::find(cx.doc, name.as_deref()?) };
+        let Some(stroke) = stroke else { return chosen };
         let mut stroke = stroke.clone();
-        if let Some(name) = name
-            && stroke.brush.as_deref() != Some(name.as_str())
+        if let Some(chosen) = chosen
+            && stroke.brush.as_deref() != Some(chosen.name.as_str())
         {
             // Changing the brush clears the continued path's options. New art keeps its template's options.
             if continued.is_some() {
-                stroke.brush_options.clear();
+                stroke.clear_brush_options();
             }
-            stroke.brush = Some(name);
+            stroke.brush = Some(chosen.name.clone());
         }
-        let brush = BrushLookup::default().stroke(cx.doc, &stroke)?;
+        Self::stroke_brush(cx, &lookup, &stroke)
+    }
+    /// The brush `stroke` draws with, with the options of its own that the stroke has.
+    fn stroke_brush(cx: &ToolContext, lookup: &BrushLookup, stroke: &StrokeLayer) -> Option<Arc<Brush>> {
+        let brush = lookup.stroke(cx.doc, stroke)?;
         if stroke.brush_options.is_empty() {
-            return Some((*brush).clone());
+            return Some(brush);
         }
-        Some(brush.with_stroke_options(&stroke.brush_options).unwrap_or_else(|_| (*brush).clone()))
+        Some(brush.with_stroke_options(&stroke.brush_options).map(Arc::new).unwrap_or(brush))
+    }
+    /// Can Join to Open Path Ends continue a path whose own brush varies with the wheel? Such a path keeps
+    /// its brush, and which path a stroke continues is known only at the press, too late for a host that
+    /// opens the wheel for the stroke. While a stroke continues a path, only that one counts, until the
+    /// release and also with the option turned off.
+    fn continues_a_wheel_brush(&self, cx: &ToolContext) -> bool {
+        let continued = self.inner.continued();
+        if continued.is_none() && !self.inner.joins() {
+            return false;
+        }
+        let (lookup, editable) = (BrushLookup::default(), cx.doc.editable());
+        let mut found = false;
+        cx.doc.walk(|n| {
+            let NodeKind::Path { path, guide: false, .. } = &n.kind else { return };
+            let Some(stroke) = n.appearance.stroke().filter(|stroke| stroke.brush.is_some() && !stroke.paint.is_none()) else { return };
+            // The stroke's own preview can have closed the path it continues.
+            let counts = match continued {
+                Some(id) => id == n.id,
+                None => path.subpaths.iter().any(|sp| !sp.closed && !sp.anchors.is_empty()) && editable(n.id),
+            };
+            if found || !counts {
+                return;
+            }
+            found = Self::stroke_brush(cx, &lookup, stroke).is_some_and(|brush| Self::brush_varies_with(&brush, Variation::StylusWheel));
+        });
+        found
     }
     /// Does the brush vary with the pen's `mode`: a Calligraphic brush with a value on
     /// it and a variation other than 0, a Scatter brush with a value on it whose two values differ,
@@ -438,6 +503,10 @@ impl BrushPaintTool {
     }
     fn map(&self, cx: &ToolContext, acts: Vec<Action>) -> Vec<Action> {
         if !acts.iter().any(|a| matches!(a, Action::Preview(c, _) if c == "path.freehand")) {
+            return acts;
+        }
+        // A path that Join to Open Path Ends continues or joins keeps the stroke it has.
+        if self.inner.keeps_look() {
             return acts;
         }
         let Some(b) = self.brush_name(cx) else { return acts };
@@ -469,23 +538,39 @@ impl Tool for BrushPaintTool {
                 acts.push(status);
             }
         }
-        // A click's dot (General › Paintbrush Click Draws a Dot) is drawn only without a named
-        // brush; with one, the click draws nothing.
+        // A click's dot (Paintbrush Click Draws a Dot) is drawn only without a named brush; with one, the click draws nothing.
         let dot = |a: &Action| matches!(a, Action::Exec(c, v) if c == "path.freehand" && v["dot"] == json!(true));
         if acts.iter().any(dot) && self.brush_name(cx).is_some() {
             return acts.into_iter().filter(|a| !dot(a)).collect();
         }
         self.map(cx, acts)
     }
+    /// The number keys set the paint opacity of a Bristle brush.
     fn claims_key(&self, cx: &ToolContext, key: ToolKey) -> bool {
-        self.inner.claims_key(cx, key)
+        if matches!(key, ToolKey::Digit(_)) { self.opacity_brush(cx).is_some() } else { self.inner.claims_key(cx, key) }
     }
+    /// The number keys only without modifiers; Shift, Alt and Cmd/Ctrl numbers keep their shortcuts.
+    fn claims_key_with(&self, cx: &ToolContext, key: ToolKey, mods: Mods) -> bool {
+        self.claims_key(cx, key) && (!matches!(key, ToolKey::Digit(_)) || crate::builder::plain(mods))
+    }
+    /// 1 to 9 set a Bristle brush's paint opacity to 10% to 90%, and 0 to 100%.
     fn key(&mut self, cx: &ToolContext, key: ToolKey, m: Mods) -> Vec<Action> {
+        if let ToolKey::Digit(digit) = key {
+            let Some(name) = self.opacity_brush(cx).filter(|_| crate::builder::plain(m)) else { return vec![] };
+            let opacity = if digit == 0 { 100 } else { u32::from(digit) * 10 };
+            return vec![Action::Exec("brush.options".into(), json!({"name": name, "params": {"opacity": opacity}}))];
+        }
         let acts = self.inner.key(cx, key, m);
         self.map(cx, acts)
     }
     fn overlays(&self, cx: &ToolContext) -> Vec<Overlay> {
         self.inner.overlays(cx)
+    }
+    fn pointer_ring(&self, cx: &ToolContext) -> Option<TipRing> {
+        self.inner.pointer_ring(cx)
+    }
+    fn hover_ended(&mut self, cx: &ToolContext) {
+        self.inner.hover_ended(cx);
     }
     fn cursor(&self, cx: &ToolContext, p: Point, m: Mods) -> Cursor {
         self.inner.cursor(cx, p, m)
@@ -511,11 +596,14 @@ impl Tool for BrushPaintTool {
     /// The brush it paints with varies with the wheel: a Calligraphic brush with a value on Stylus
     /// Wheel and a variation other than 0, a Scatter brush with a value on it whose two values
     /// differ, an Art brush whose width is on it with two different widths, or a Pattern brush
-    /// whose scale is on it with two different scales.
+    /// whose scale is on it with two different scales. With Join to Open Path Ends on, a path that a
+    /// stroke can continue with such a brush counts too.
     fn reads_wheel(&self, cx: &ToolContext) -> bool {
-        self.brush_name(cx)
-            .and_then(|name| vectorcraft_brush::find(cx.doc, &name))
-            .is_some_and(|brush| Self::brush_varies_with(&brush, Variation::StylusWheel))
+        self.chosen_brush(cx, &BrushLookup::default()).is_some_and(|brush| Self::brush_varies_with(&brush, Variation::StylusWheel))
+            || self.continues_a_wheel_brush(cx)
+    }
+    fn reads_pen(&self) -> bool {
+        self.inner.reads_pen()
     }
     fn busy(&self) -> bool {
         self.inner.busy()
@@ -725,6 +813,18 @@ mod tests {
         assert_eq!(stroke(false, [0.0, 1.0, 1.0]), json!([[5.0, 5.0]]));
     }
 
+    /// A symbolism tool reads the pen with Use Pressure Pen, and the Sprayer never does.
+    #[test]
+    fn use_pressure_pen_reads_the_pen_except_in_the_sprayer() {
+        for (id, reads) in [("symbolSizer", true), ("symbolSprayer", false)] {
+            let mut t = SymbolismTool::new(id);
+            assert!(!t.reads_pen(), "{id} without Use Pressure Pen");
+            t.set_option("usePressure", &json!(true));
+            assert_eq!(t.reads_pen(), reads, "{id} with Use Pressure Pen");
+        }
+        assert!(BrushPaintTool::default().reads_pen(), "the Paintbrush");
+    }
+
     /// The Sprayer sends its six options as `attributes`, and the fill color only while Stain is
     /// User Defined.
     #[test]
@@ -773,6 +873,19 @@ mod tests {
                 .collect::<Vec<_>>()
         };
         assert_eq!(rings(&t), [(80.0, false), (40.0, true)]);
+        t.hover_ended(&cx);
+        assert!(rings(&t).is_empty(), "brush and intensity rings clear when the pointer leaves the canvas");
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 50.0, 50.0));
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 55.0, 50.0));
+        assert!(!rings(&t).is_empty(), "rings are visible during the stroke");
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 50.0, 50.0));
+        assert!(rings(&t).is_empty(), "the stroke's release clears the rings");
+        for kind in [PointerKind::DoubleClick, PointerKind::TripleClick] {
+            t.pointer(&cx, &PointerEvent::new(kind, 50.0, 50.0));
+            assert!(rings(&t).is_empty(), "a release's multi-click event does not restore hover");
+        }
+        t.pointer(&cx, &PointerEvent::new(PointerKind::Move, 50.0, 50.0));
+        assert_eq!(rings(&t), [(80.0, false), (40.0, true)]);
         t.set_option("intensity", &json!(10));
         assert_eq!(rings(&t), [(80.0, false)]);
         t.set_option("intensity", &json!(2));
@@ -787,6 +900,27 @@ mod tests {
     }
 
     #[test]
+    fn paintbrush_bristle_tip_clears_when_hover_ends() {
+        let (mut doc, _) = doc_with_rect();
+        doc.unknown.insert(vectorcraft_brush::CURRENT_KEY.into(), json!("Bristle Flat Fan"));
+        let selection = Selection::default();
+        let paint = paint();
+        let context = cx(&doc, &selection, &paint);
+        let mut tool = BrushPaintTool::default();
+        let hover = PointerEvent {
+            pen: Some(crate::PenPose { tilt: Some([30.0, 0.0]), rotation: Some(0.0), wheel: None }),
+            ..PointerEvent::new(PointerKind::Move, 100.0, 50.0)
+        };
+        tool.pointer(&context, &hover);
+        assert!(tool.pointer_ring(&context).is_some());
+        assert!(tool.overlays(&context).is_empty(), "the pointer has the only tip");
+        tool.hover_ended(&context);
+        assert!(tool.pointer_ring(&context).is_none());
+        tool.pointer(&context, &hover);
+        assert!(tool.pointer_ring(&context).is_some());
+    }
+
+    #[test]
     fn brackets_change_diameter_and_intensity() {
         let (d, _) = doc_with_rect();
         let (s, p) = (Selection::default(), paint());
@@ -796,6 +930,71 @@ mod tests {
         t.key(&cx, ToolKey::BracketLeft, Mods { shift: true, ..Default::default() });
         assert_eq!(t.options()["diameter"], json!(90.0));
         assert_eq!(t.options()["intensity"], json!(4.0));
+    }
+
+    /// The number keys are the Paintbrush's with a Bristle brush: 3 sets its paint opacity to 30%
+    /// and 0 to 100%. They stay free with another brush, with a modifier, while a stroke is painted
+    /// and while the perspective grid shows.
+    #[test]
+    fn number_keys_set_a_bristle_brushs_paint_opacity() {
+        let (mut d, _) = doc_with_rect();
+        let (s, p) = (Selection::default(), paint());
+        let plain = Mods::default();
+        let sets = |name: &str, opacity: u32| vec![Action::Exec("brush.options".into(), json!({"name": name, "params": {"opacity": opacity}}))];
+        let free = |d: &vectorcraft_doc::Document, t: &mut BrushPaintTool, why: &str| {
+            let cx = cx(d, &s, &p);
+            assert!(!t.claims_key(&cx, ToolKey::Digit(3)), "{why}");
+            assert!(t.key(&cx, ToolKey::Digit(3), plain).is_empty(), "{why}");
+        };
+        let mut t = BrushPaintTool::default();
+        free(&d, &mut t, "no brush");
+        d.unknown.insert(vectorcraft_brush::CURRENT_KEY.into(), json!("Charcoal"));
+        free(&d, &mut t, "an Art brush");
+        // Without a chosen brush, strokes take the brush of new art's stroke; a chosen one goes before it.
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(p.stroke.clone(), 1.0);
+        stroke.brush = Some("Bristle Round".into());
+        let items = vec![vectorcraft_doc::AppearanceItem::Stroke(stroke)];
+        let look = crate::PaintDefaults { appearance: Some(vectorcraft_doc::Appearance { items, ..Default::default() }), ..paint() };
+        assert!(t.key(&cx(&d, &s, &look), ToolKey::Digit(3), plain).is_empty(), "the Art brush is chosen");
+        d.unknown.insert(vectorcraft_brush::CURRENT_KEY.into(), json!("Deleted brush"));
+        assert_eq!(t.key(&cx(&d, &s, &look), ToolKey::Digit(3), plain), sets("Bristle Round", 30));
+        // With New Art Has Basic Appearance on, strokes take nothing from the last selection's appearance.
+        let inherited = crate::PaintDefaults { inherited: true, ..look };
+        for (new_art_basic, expected) in [(true, vec![]), (false, sets("Bristle Round", 30))] {
+            let cx = ToolContext { new_art_basic, ..cx(&d, &s, &inherited) };
+            assert_eq!(t.claims_key(&cx, ToolKey::Digit(3)), !new_art_basic, "basic {new_art_basic}");
+            assert_eq!(t.key(&cx, ToolKey::Digit(3), plain), expected, "basic {new_art_basic}");
+        }
+        // The tool's own brush goes before the current one.
+        t.set_option("brush", &json!("Bristle Flat Fan"));
+        assert_eq!(t.key(&cx(&d, &s, &p), ToolKey::Digit(3), plain), sets("Bristle Flat Fan", 30));
+        t.set_option("brush", &json!(null));
+        d.unknown.insert(vectorcraft_brush::CURRENT_KEY.into(), json!("Bristle Round"));
+        let mut on_grid = d.clone();
+        let mut grid = crate::distort::perspective::PerspectiveGrid::current(&d);
+        grid.visible = true;
+        grid.store(&mut on_grid);
+        free(&on_grid, &mut t, "the perspective grid shows");
+
+        let view = cx(&d, &s, &p);
+        assert!(t.claims_key(&view, ToolKey::Digit(3)) && t.claims_key(&view, ToolKey::Digit(0)));
+        assert_eq!(t.key(&view, ToolKey::Digit(3), plain), sets("Bristle Round", 30));
+        assert_eq!(t.key(&view, ToolKey::Digit(0), plain), sets("Bristle Round", 100));
+        let cmd = Mods { cmd: true, ..plain };
+        assert!(!t.claims_key_with(&view, ToolKey::Digit(3), cmd));
+        assert!(t.key(&view, ToolKey::Digit(3), cmd).is_empty());
+        t.pointer(&view, &PointerEvent::new(PointerKind::Down, 0.0, 0.0));
+        t.pointer(&view, &PointerEvent::new(PointerKind::Drag, 30.0, 0.0));
+        free(&d, &mut t, "a stroke is painted");
+        t.pointer(&view, &PointerEvent::new(PointerKind::Up, 30.0, 0.0));
+        assert!(t.claims_key(&view, ToolKey::Digit(3)), "after the stroke");
+
+        // A stored entry that is no valid brush is skipped, as for the stroke.
+        let mut library = serde_json::to_value(vectorcraft_brush::library(&d)).unwrap();
+        library.as_array_mut().unwrap().push(json!({"name": "Broken", "type": "unknown"}));
+        d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), library);
+        t.set_option("brush", &json!("Broken"));
+        assert_eq!(t.key(&cx(&d, &s, &p), ToolKey::Digit(3), plain), sets("Bristle Round", 30));
     }
 
     #[test]
@@ -886,11 +1085,64 @@ mod tests {
             d.unknown.insert(vectorcraft_brush::CURRENT_KEY.into(), json!(name));
             assert_eq!(reads(&d, &t), varies, "the current brush {name}");
         }
+        t.set_option("brush", &json!("Deleted"));
+        d.unknown.insert(vectorcraft_brush::CURRENT_KEY.into(), json!("Nib"));
+        assert!(reads(&d, &t), "a deleted explicit brush falls back to the current wheel brush");
         t.set_option("brush", &json!("Plain"));
         assert!(!reads(&d, &t), "the tool's own brush comes first");
         t.set_option("brush", &json!("Nib"));
         d.unknown.remove(vectorcraft_brush::CURRENT_KEY);
         assert!(reads(&d, &t), "and reads the wheel");
+    }
+
+    /// With Join to Open Path Ends on, the Paintbrush reads the wheel for the brush of a path it can
+    /// continue, which keeps that brush: not for a closed or locked path, and not with the option off.
+    #[test]
+    fn the_paintbrush_reads_the_wheel_for_a_path_it_can_continue() {
+        use vectorcraft_brush::{Brush, BrushKind, Calligraphic, Variation};
+        let nib = |name: &str, mode| {
+            let modes = Some([Variation::Fixed, Variation::Fixed, mode]);
+            let kind = BrushKind::Calligraphic(Calligraphic { variation: [0.0, 0.0, 2.0], modes, ..Calligraphic::default() });
+            Brush { name: name.into(), kind }
+        };
+        let library = [nib("Nib", Variation::StylusWheel), nib("Plain", Variation::Pressure)];
+        type Change = fn(&mut vectorcraft_doc::Node);
+        let cases: [(&str, bool, bool, Change); _] = [
+            ("Nib", true, true, |_| {}),
+            ("Nib", false, false, |_| {}),
+            ("Plain", true, false, |_| {}),
+            ("Nib", true, false, |n| n.locked = true),
+            ("Nib", true, false, |n| n.path_data_mut().unwrap().subpaths[0].closed = true),
+        ];
+        for (i, (brush, join, want, change)) in cases.into_iter().enumerate() {
+            let (mut d, id) = doc_with_rect();
+            d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), serde_json::to_value(&library).unwrap());
+            let n = d.node_mut(id).unwrap();
+            n.path_data_mut().unwrap().subpaths[0].closed = false;
+            n.appearance.stroke_mut().unwrap().brush = Some(brush.into());
+            change(n);
+            let (s, p) = (Selection::default(), paint());
+            let mut t = BrushPaintTool::default();
+            t.set_option("join", &json!(join));
+            let cx = cx(&d, &s, &p);
+            assert_eq!(t.reads_wheel(&cx), want, "case {i}: {brush}, join {join}");
+            if want {
+                // Turned off during the stroke, the wheel is read until the release.
+                t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 100.0, 100.0));
+                t.set_option("join", &json!(false));
+                t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 40.0, 60.0));
+                assert!(t.reads_wheel(&cx), "during the stroke");
+                t.pointer(&cx, &PointerEvent::new(PointerKind::Up, 40.0, 60.0));
+                assert!(!t.reads_wheel(&cx), "after it");
+                // Escape ends the stroke as the release does.
+                t.set_option("join", &json!(true));
+                t.pointer(&cx, &PointerEvent::new(PointerKind::Down, 100.0, 100.0));
+                t.pointer(&cx, &PointerEvent::new(PointerKind::Drag, 40.0, 60.0));
+                t.set_option("join", &json!(false));
+                t.key(&cx, ToolKey::Escape, Mods::default());
+                assert!(!t.reads_wheel(&cx), "after Escape");
+            }
+        }
     }
 
     /// A Paintbrush stroke with a brush that varies with pressure says in the status bar when the
@@ -915,8 +1167,9 @@ mod tests {
         let (mut d, _) = doc_with_rect();
         d.unknown.insert(vectorcraft_brush::DOC_KEY.into(), serde_json::to_value(library).unwrap());
         let (s, p) = (Selection::default(), paint());
-        let message = |d: &vectorcraft_doc::Document, p: &crate::PaintDefaults, pressure: f32| {
-            let cx = cx(d, &s, p);
+        // With New Art Has Basic Appearance on (`basic`) or off.
+        let message_with = |d: &vectorcraft_doc::Document, p: &crate::PaintDefaults, pressure: f32, basic: bool| {
+            let cx = ToolContext { new_art_basic: basic, ..cx(d, &s, p) };
             let mut t = BrushPaintTool::default();
             let at = |kind, x| PointerEvent { pressure, ..PointerEvent::new(kind, x, 100.0) };
             t.pointer(&cx, &at(PointerKind::Down, 50.0));
@@ -925,6 +1178,7 @@ mod tests {
             let up = t.pointer(&cx, &at(PointerKind::Up, 150.0));
             up.into_iter().find(|a| matches!(a, Action::Status(m) | Action::ClearStatus(m) if m == NO_PEN_PRESSURE))
         };
+        let message = |d: &vectorcraft_doc::Document, p: &crate::PaintDefaults, pressure: f32| message_with(d, p, pressure, false);
         assert_eq!(message(&d, &p, 1.0), None, "no brush");
         let mut inherited = p.clone();
         let mut appearance = vectorcraft_doc::Appearance::default_art();
@@ -932,6 +1186,10 @@ mod tests {
         inherited.appearance = Some(appearance);
         inherited.inherited = true;
         assert_eq!(message(&d, &inherited, 1.0), Some(Action::Status(NO_PEN_PRESSURE.into())), "the new-art appearance supplies the brush");
+        assert_eq!(message_with(&d, &inherited, 1.0, true), None, "a basic appearance leaves an inherited brush out");
+        inherited.inherited = false;
+        assert_eq!(message_with(&d, &inherited, 1.0, true), Some(Action::Status(NO_PEN_PRESSURE.into())), "a brush set for new art stays");
+        inherited.inherited = true;
         inherited.appearance.as_mut().unwrap().stroke_mut().unwrap().visible = false;
         assert_eq!(message(&d, &inherited, 1.0), Some(Action::Status(NO_PEN_PRESSURE.into())), "a hidden new-art stroke keeps the brush");
         inherited.appearance.as_mut().unwrap().stroke_mut().unwrap().brush = Some("Still".into());

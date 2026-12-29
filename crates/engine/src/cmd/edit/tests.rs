@@ -11,6 +11,8 @@ use vectorcraft_doc::{Document, NodeId, NodeKind, tree_walks};
 use super::*;
 use crate::tests_large_edits::{session, square};
 
+include!("../../tests/support/cmd/edit/tests.rs");
+
 /// Cut's removal with every root selected whole or emptied taken out by its own
 /// [`Document::remove`], and its compound path removed right after when that left it empty. The
 /// tests compare [`cut_direct_selection`] with it.
@@ -82,18 +84,6 @@ fn reference_cut(s: &mut Session) {
     cut_one_at_a_time(s, &roots).unwrap();
 }
 
-fn run(s: &mut Session, cmd: &str, p: Value) -> Value {
-    s.execute(cmd, &p).unwrap_or_else(|e| panic!("{cmd}: {e}"))
-}
-
-/// Selects `whole` as objects, then anchors `anchors` of each path in `partial`.
-fn select_direct(s: &mut Session, whole: &[NodeId], partial: &[(NodeId, Value)]) {
-    run(s, "select.set", json!({"ids": whole.iter().map(|id| id.0).collect::<Vec<_>>()}));
-    for (id, anchors) in partial {
-        run(s, "select.anchors", json!({"id": id.0, "anchors": anchors, "mode": "add"}));
-    }
-}
-
 /// The ids of every node of the document, depth first, with the depth of each.
 fn tree(d: &Document) -> Vec<(usize, NodeId)> {
     fn walk(n: &vectorcraft_doc::Node, depth: usize, out: &mut Vec<(usize, NodeId)>) {
@@ -154,35 +144,9 @@ fn same_as_one_at_a_time(make: impl Fn() -> Session) -> Session {
     a
 }
 
-/// A new document; [`rect`] adds squares to it.
-fn new_doc() -> Session {
-    let mut s = Session::new();
-    run(&mut s, "file.new", json!({"width": 800, "height": 600}));
-    s
-}
-
-/// Adds a 10 pt square to the current layer, 20 pt right of the last one.
-fn rect(s: &mut Session) -> NodeId {
-    let x = 20.0 * s.doc().unwrap().doc.node_count() as f64;
-    NodeId(run(s, "shape.rectangle", json!({"x": x, "y": 10, "width": 10, "height": 10}))["id"].as_u64().unwrap())
-}
-
-/// Makes a compound path of `ids` and returns it with its members in order.
-fn compound(s: &mut Session, ids: &[NodeId]) -> (NodeId, Vec<NodeId>) {
-    run(s, "select.set", json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>()}));
-    let c = NodeId(run(s, "object.compoundPath.make", json!({}))["id"].as_u64().unwrap());
-    let members = s.doc().unwrap().doc.node(c).unwrap().children().unwrap().iter().map(|m| m.id).collect();
-    (c, members)
-}
-
 /// Anchors 0 to 2 of a square: Cut leaves it no segment, so it is removed.
 fn three_anchors() -> Value {
     json!([[0, 0], [0, 1], [0, 2]])
-}
-
-/// Anchors 0 and 1 of a square: Cut keeps its other three sides.
-fn two_anchors() -> Value {
-    json!([[0, 0], [0, 1]])
 }
 
 /// The compound path whose members are cut one whole and one emptied goes with them; the other
@@ -430,29 +394,4 @@ fn clear_removes_a_compound_path_emptied_through_an_emptied_inner_one() {
         assert!(d.node(inner).is_none(), "the emptied inner compound path goes (reversed: {reversed})");
         assert!(d.node(outer).is_none(), "the outer compound path it leaves empty goes too (reversed: {reversed})");
     }
-}
-
-/// With a direct-selected anchor of another path in the selection, Clear still removes the outer
-/// compound path that an emptied inner one leaves empty.
-#[test]
-fn clear_with_direct_anchors_removes_a_compound_path_emptied_through_an_emptied_inner_one() {
-    let mut s = new_doc();
-    let outer_paths = [(); 2].map(|()| rect(&mut s));
-    let (outer, outer_members) = compound(&mut s, &outer_paths);
-    let inner_paths = [(); 2].map(|()| rect(&mut s));
-    let (inner, inner_members) = compound(&mut s, &inner_paths);
-    let other = rect(&mut s);
-    s.edit("Nest", |d, _| {
-        let taken = d.remove_many(&[inner])?;
-        d.insert(Some(outer), 1, (*taken[0]).clone())?;
-        Ok(())
-    })
-    .unwrap();
-    let whole: Vec<NodeId> = outer_members.iter().chain(&inner_members).copied().collect();
-    select_direct(&mut s, &whole, &[(other, two_anchors())]);
-    run(&mut s, "edit.clear", json!({}));
-    let d = &s.doc().unwrap().doc;
-    assert!(d.node(inner).is_none(), "the emptied inner compound path goes");
-    assert!(d.node(outer).is_none(), "the outer compound path it leaves empty goes too");
-    assert!(d.node(other).is_some(), "the path with anchors picked keeps its other sides");
 }

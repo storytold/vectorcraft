@@ -2,6 +2,7 @@
 
 use craft_geom::{Affine, Point, Rect, Vec2};
 
+use crate::guides::level::LevelTurn;
 use crate::guides::ticks::TickSnap;
 
 /// The 8 handles, clockwise from top-left.
@@ -112,38 +113,65 @@ pub fn scale_for_drag(r: Rect, handle: Handle, p: Point, proportional: bool, fro
     Affine::translate(origin.to_vec2()) * Affine::scale_non_uniform(clamp(sx), clamp(sy)) * Affine::translate(-origin.to_vec2())
 }
 
-/// Rotation about `center` taking `from` to `to`; `snap` constrains to 45° steps.
-pub fn rotate_for_drag(center: Point, from: Point, to: Point, snap: bool) -> (Affine, f64) {
-    rotate_for_drag_step(center, from, to, snap.then_some(45.0))
+pub(crate) const DEFAULT_ROTATION_STEP: f64 = 45.0;
+
+/// The Shift rotation step at the press, before preview geometry can change the shape.
+/// Equal-sided live polygons of the same side count use half the central angle when enabled.
+pub(crate) fn shift_rotation_step(cx: &crate::ToolContext<'_>) -> f64 {
+    if !cx.polygon_shift_rotation || !cx.selection.anchors.is_empty() || !cx.selection.guides.is_empty() {
+        return DEFAULT_ROTATION_STEP;
+    }
+    let mut selected_sides = None;
+    for id in &cx.selection.objects {
+        let Some(shape) = cx.doc.node(*id).and_then(|node| node.live_shape()) else { return DEFAULT_ROTATION_STEP };
+        let vectorcraft_doc::LiveShape::Polygon { sides, .. } = shape else { return DEFAULT_ROTATION_STEP };
+        if *sides < 3 || !shape.polygon_sides_equal() || selected_sides.is_some_and(|count| count != *sides) {
+            return DEFAULT_ROTATION_STEP;
+        }
+        selected_sides = Some(*sides);
+    }
+    selected_sides.map_or(DEFAULT_ROTATION_STEP, |sides| 180.0 / f64::from(sides))
 }
 
-/// Rotation about `center` taking `from` to `to`, optionally snapped to a step in degrees.
+/// A pattern-only rotation keeps the regular Shift step. The cached polygon step
+/// belongs to the object and still applies if the gesture returns to rotating it.
+pub(crate) fn shift_rotation_step_for_mode(captured: f64, patterns_only: bool) -> f64 {
+    if patterns_only { DEFAULT_ROTATION_STEP } else { captured }
+}
+
+/// Rotation about `center` taking `from` to `to`; `snap` constrains to 45° steps.
+pub fn rotate_for_drag(center: Point, from: Point, to: Point, snap: bool) -> (Affine, f64) {
+    rotate_for_drag_step(center, from, to, snap.then_some(DEFAULT_ROTATION_STEP))
+}
+
 fn rotate_for_drag_step(center: Point, from: Point, to: Point, step_degrees: Option<f64>) -> (Affine, f64) {
     let a0 = (from - center).atan2();
     let a1 = (to - center).atan2();
     let mut a = a1 - a0;
-    if let Some(step_degrees) = step_degrees.filter(|step| step.is_finite() && *step > 0.0) {
-        let step = step_degrees.to_radians();
+    if let Some(step) = step_degrees {
+        let step = step.to_radians();
         a = (a / step).round() * step;
     }
     (Affine::translate(center.to_vec2()) * Affine::rotate(a) * Affine::translate(-center.to_vec2()), -a.to_degrees())
 }
 
-/// [`rotate_for_drag`] that snaps to the angle ticks ([`crate::guides::ticks`]): without `snap`
-/// (Shift's 45° steps), a turn whose pointer lies near enough to a 5° tick by `ticks`
-/// ([`TickSnap::turn`]) takes that tick's turn. [`TickSnap::NONE`], as
-/// [`TickSnap::rotation`] gives with the ticks off, snaps to none.
-pub(crate) fn rotate_for_drag_ticked(center: Point, from: Point, to: Point, snap: bool, ticks: TickSnap) -> (Affine, f64) {
-    rotate_for_drag_ticked_with_step(center, from, to, snap.then_some(45.0), ticks)
-}
-
-/// [`rotate_for_drag_ticked`] with a caller-selected Shift step in degrees.
-pub(crate) fn rotate_for_drag_ticked_with_step(center: Point, from: Point, to: Point, step_degrees: Option<f64>, ticks: TickSnap) -> (Affine, f64) {
+/// Rotation with a Shift step in degrees. Without a step, a turn whose pointer lies near enough
+/// to a 5° tick by [`TickSnap::turn`] takes that tick's turn. A turn near enough to a level
+/// by [`LevelTurn::turn`] takes the level first. [`TickSnap::NONE`] snaps to no angle ticks.
+pub(crate) fn rotate_for_drag_ticked(
+    center: Point,
+    from: Point,
+    to: Point,
+    step_degrees: Option<f64>,
+    ticks: TickSnap,
+    level: Option<LevelTurn<'_>>,
+) -> (Affine, f64) {
     let (a, deg) = rotate_for_drag_step(center, from, to, step_degrees);
     if step_degrees.is_some() {
         return (a, deg);
     }
-    match ticks.turn(deg, (to - center).hypot()) {
+    let radius = (to - center).hypot();
+    match level.and_then(|l| l.turn(deg, radius)).or_else(|| ticks.turn(deg, radius)) {
         Some(tick) => {
             let a = (0.0 - tick).to_radians();
             (Affine::translate(center.to_vec2()) * Affine::rotate(a) * Affine::translate(-center.to_vec2()), -a.to_degrees())
@@ -255,11 +283,56 @@ mod tests {
     }
 
     #[test]
-    fn rotate_snaps() {
-        let (_, deg) = rotate_for_drag(Point::ZERO, Point::new(10.0, 0.0), Point::new(10.0, 9.0), true);
-        assert!((deg + 45.0).abs() < 1e-9);
-        assert!(in_rotate_zone(R, Point::new(-8.0, -8.0), 4.0, 20.0).is_some());
-        assert!(in_rotate_zone(R, Point::new(5.0, 5.0), 4.0, 20.0).is_none());
+    fn shift_rotation_step_uses_matching_regular_live_polygons_only() {
+        use vectorcraft_doc::{Appearance, Document, LiveShape, Node, NodeId, NodeKind, Selection};
+
+        let mut doc = Document::new(500.0, 500.0);
+        let layer = doc.layers[0].id;
+        let add_shape = |doc: &mut Document, shape: LiveShape| {
+            let id = doc.alloc_id();
+            let mut node = Node::path(id, shape.to_path(), Appearance::default_art());
+            if let NodeKind::Path { live, .. } = &mut node.kind {
+                *live = Some(Box::new(shape));
+            }
+            doc.insert(Some(layer), 0, node).unwrap();
+            id
+        };
+        let polygon = |sides, xf| LiveShape::Polygon { radius: 60.0, sides, xf, radii: vec![], kinds: vec![], radii_relative: false };
+        let triangle = add_shape(&mut doc, polygon(3, Affine::IDENTITY));
+        let square = add_shape(&mut doc, polygon(4, Affine::IDENTITY));
+        let pentagon = add_shape(&mut doc, polygon(5, Affine::IDENTITY));
+        let hexagon = add_shape(&mut doc, polygon(6, Affine::IDENTITY));
+        let other_hexagon = add_shape(&mut doc, polygon(6, Affine::translate((200.0, 200.0))));
+        let stretched = add_shape(&mut doc, polygon(6, Affine::scale_non_uniform(2.0, 1.0)));
+        let star = add_shape(
+            &mut doc,
+            LiveShape::Star {
+                r1: 60.0,
+                r2: 30.0,
+                points: 5,
+                xf: Affine::IDENTITY,
+                radii: vec![],
+                kinds: vec![],
+                radii_relative: false,
+            },
+        );
+        let paint = crate::testutil::paint();
+        let step = |ids: &[NodeId], enabled| {
+            let mut selection = Selection::default();
+            selection.set(ids.iter().copied());
+            let mut context = crate::testutil::cx(&doc, &selection, &paint);
+            context.polygon_shift_rotation = enabled;
+            shift_rotation_step(&context)
+        };
+        for (id, degrees) in [(triangle, 60.0), (square, 45.0), (pentagon, 36.0), (hexagon, 30.0)] {
+            assert_eq!(step(&[id], false), 45.0);
+            assert_eq!(step(&[id], true), degrees);
+        }
+        assert_eq!(step(&[hexagon, other_hexagon], true), 30.0);
+        assert_eq!(step(&[triangle, hexagon], true), 45.0);
+        assert_eq!(step(&[stretched], true), 45.0);
+        assert_eq!(step(&[star], true), 45.0);
+        assert_eq!(step(&[hexagon, star], true), 45.0);
     }
 
     #[test]
@@ -268,9 +341,30 @@ mod tests {
         let from = Point::new(10.0, 0.0);
         let angle = 16.0_f64.to_radians();
         let to = Point::new(10.0 * angle.cos(), 10.0 * angle.sin());
-        let (turn, degrees) = rotate_for_drag_ticked_with_step(center, from, to, Some(30.0), TickSnap::NONE);
+        let (turn, degrees) = rotate_for_drag_ticked(center, from, to, Some(30.0), TickSnap::NONE, None);
         assert!((degrees + 30.0).abs() < 1e-9);
         let expected = Point::new(10.0 * 30.0_f64.to_radians().cos(), 10.0 * 30.0_f64.to_radians().sin());
         assert!((turn * from).distance(expected) < 1e-9);
+    }
+
+    #[test]
+    fn polygon_rotation_keeps_the_matrix_and_reported_angle_signs() {
+        let origin = Point::ZERO;
+        let from = Point::new(10.0, 0.0);
+        for sign in [-1.0, 1.0] {
+            let to = Affine::rotate((sign * 16.0_f64).to_radians()) * from;
+            let (turn, degrees) = rotate_for_drag_ticked(origin, from, to, Some(30.0), TickSnap::NONE, None);
+            assert!((degrees + sign * 30.0).abs() < 1e-9);
+            let expected = Affine::rotate((sign * 30.0_f64).to_radians()) * from;
+            assert!((turn * from).distance(expected) < 1e-9);
+        }
+    }
+
+    #[test]
+    fn rotate_snaps() {
+        let (_, deg) = rotate_for_drag(Point::ZERO, Point::new(10.0, 0.0), Point::new(10.0, 9.0), true);
+        assert!((deg + 45.0).abs() < 1e-9);
+        assert!(in_rotate_zone(R, Point::new(-8.0, -8.0), 4.0, 20.0).is_some());
+        assert!(in_rotate_zone(R, Point::new(5.0, 5.0), 4.0, 20.0).is_none());
     }
 }

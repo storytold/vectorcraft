@@ -148,6 +148,7 @@ fn a_gradient_mesh_is_written_as_a_smooth_patch_shading() {
     });
     for want in [rgb(0, 0), rgb(2, 2), rgb(1, 1)] {
         let want = want.to_rgb();
+        // test-lint: allow all-unguarded each corner and want are [f32; 3]
         assert!(corners.iter().any(|c| c.iter().zip(want).all(|(a, b)| (a - b).abs() < 0.02)), "{want:?} in {corners:?}");
     }
     assert_similar(&render_artboard(&d), &render_artboard(&back), 6.0, 0.01);
@@ -172,12 +173,29 @@ fn a_registration_mesh_is_written_on_every_plate() {
 
     let NodeKind::Mesh(m) = &mut d.node_mut(id).unwrap().kind else { panic!("a mesh") };
     m.points[0].color = Color::Cmyk { c: 1.0, m: 0.0, y: 0.0, k: 0.0 };
+    // Beside a process color it prints on the process plates, all there are.
     let report = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
-    assert!(
-        report.warnings.iter().any(|w| w == "gradient meshes that mix Registration with other colors are exported without it on the spot plates"),
-        "{:?}",
-        report.warnings
-    );
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let text = String::from_utf8_lossy(&report.bytes).into_owned();
+    assert!(!text.contains("/DeviceN") && text.contains("/ShadingType 6"));
+
+    // And on the plate of each spot ink of the document, while one space holds them all.
+    let spot = |i: usize| vectorcraft_color::Swatch {
+        name: format!("Spot{i}"),
+        paint: vectorcraft_color::Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1)),
+        global: true,
+        spot: true,
+    };
+    d.swatches.push(spot(0));
+    let report = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+    assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+    let text = String::from_utf8_lossy(&report.bytes).into_owned();
+    assert!(text.contains("/DeviceN[/Cyan/Magenta/Yellow/Black/Spot0]") && text.contains("/ShadingType 6"));
+
+    d.swatches.extend((1..29).map(spot));
+    let report = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+    assert!(!String::from_utf8_lossy(&report.bytes).contains("/DeviceN"));
+    assert!(report.warnings.iter().any(|w| w.contains("with a Registration color are exported without it")), "{:?}", report.warnings);
 }
 
 #[test]
@@ -231,6 +249,30 @@ fn a_see_through_mesh_warns_when_spot_ink_is_lost() {
 }
 
 #[test]
+fn a_see_through_registration_mesh_warns_only_with_a_separate_spot_plate() {
+    let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+    let mut d = doc(|_, _| cyan, 0.5);
+    d.color_mode = ColorMode::Cmyk;
+    let id = d.node(d.layers[0].id).unwrap().children().unwrap()[0].id;
+    let NodeKind::Mesh(m) = &mut d.node_mut(id).unwrap().kind else { panic!("a mesh") };
+    for p in &mut m.points[1..] {
+        p.set_paint(&Paint::registration());
+    }
+
+    for (spot_name, warns) in [(None, false), (Some("Cyan"), false), (Some("Gold"), true)] {
+        if let Some(name) = spot_name {
+            d.swatches.retain(|w| w.name != name);
+            d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(Color::cmyk(0.0, 0.2, 0.8, 0.1)), global: true, spot: true });
+        }
+        let report = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+        let (meshes, paths) = kinds(&import(&report.bytes).unwrap());
+        assert!(meshes == 0 && paths > 0, "the exported mesh is expanded into paths");
+        let warned = report.warnings.iter().any(|w| w.contains("exported without the spot ink there"));
+        assert_eq!(warned, warns, "{spot_name:?}: {:?}", report.warnings);
+    }
+}
+
+#[test]
 fn a_mesh_of_mixed_colour_models_still_exports() {
     // RGB, grey and CMYK points: the PDF writer needs one colour space a shading.
     let mixed = |r: usize, c: usize| match (r + c) % 3 {
@@ -242,6 +284,47 @@ fn a_mesh_of_mixed_colour_models_still_exports() {
     let back = import(&export(&d, &PdfOptions::default()).unwrap()).unwrap();
     assert!(kinds(&back).0 >= 1);
     assert_similar(&render_artboard(&d), &render_artboard(&back), 8.0, 0.02);
+}
+
+/// The RGB corners of a mesh of mixed models are written in one RGB space: sRGB when the file tags
+/// RGB, the working space's own numbers when untagged, or the destination's numbers when converted.
+#[test]
+fn a_mixed_mesh_keeps_its_colors_under_a_wide_working_space() {
+    use vectorcraft_color::cms::{Cms, ColorSettings, DISPLAY_P3, PROPHOTO_RGB, with_active};
+    let mixed = |r: usize, c: usize| match (r + c) % 3 {
+        0 => Color::rgb(0.5, 0.3, 0.4),
+        1 => Color::gray(0.4),
+        _ => Color::lab(60.0, 40.0, 30.0),
+    };
+    let settings = ColorSettings { rgb: PROPHOTO_RGB.into(), ..Default::default() };
+    let cms = std::sync::Arc::new(Cms::new(&settings).unwrap());
+    let shown = with_active(cms.clone(), || [mixed(0, 0), mixed(0, 1), mixed(1, 1)].map(|c| c.to_rgb()));
+    let destination = Cms::new(&ColorSettings { rgb: DISPLAY_P3.into(), ..Default::default() }).unwrap();
+    for (profiles, convert, expected) in [
+        (ProfileInclusion::All, false, shown),
+        (ProfileInclusion::None, false, shown.map(|c| cms.srgb_to_rgb(c))),
+        (ProfileInclusion::None, true, shown.map(|c| destination.srgb_to_rgb(c))),
+    ] {
+        let mut options = PdfOptions::default();
+        options.settings.output.profiles = Some(profiles);
+        if convert {
+            options.settings.output.conversion = ColorConversion::Destination;
+            options.settings.output.destination = DISPLAY_P3.into();
+        }
+        let bytes = with_active(cms.clone(), || export(&doc(mixed, 1.0), &options).unwrap());
+        // Read with sRGB as the working space, the corners are the numbers in the file.
+        let mut corners = vec![];
+        import(&bytes).unwrap().walk(|n| {
+            if let NodeKind::Mesh(m) = &n.kind {
+                corners.extend(m.points.iter().map(|p| p.color.to_rgb()));
+            }
+        });
+        assert!(!corners.is_empty(), "{profiles:?}, convert={convert}: the mesh comes back");
+        for want in expected {
+            let near = |got: &[f32; 3]| got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1.0 / 255.0);
+            assert!(corners.iter().any(near), "{profiles:?}, convert={convert}: no corner is {want:?}: {corners:?}");
+        }
+    }
 }
 
 /// An opaque mesh can also need flat pieces when a handle exceeds PDF's coordinate range.
@@ -321,6 +404,92 @@ fn mesh_ink_shadings_keep_their_corner_tints() {
             }
         });
         assert!(seen.iter().all(|&found| found), "all corners survived: {seen:?}");
+    }
+}
+
+/// A mesh of a spot ink, one named for a process plate and a process color is a shading in the spot
+/// ink and the process inks; one of the ink named for a plate alone is a shading in that plate's ink.
+#[test]
+fn a_mesh_with_an_ink_named_for_a_process_plate_keeps_the_other_plates() {
+    let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+    for (mixed, space) in [(true, "[/DeviceN[/Cyan/Magenta/Gold]"), (false, "[/DeviceN[/Cyan]")] {
+        let mut d = doc(|_, _| Color::WHITE, 1.0);
+        d.color_mode = ColorMode::Cmyk;
+        d.swatches.retain(|w| w.name != "Cyan");
+        for name in ["Gold", "Cyan"] {
+            d.swatches.push(Swatch { name: name.into(), paint: Paint::solid(gold), global: true, spot: true });
+        }
+        let id = d.node(d.layers[0].id).unwrap().children().unwrap()[0].id;
+        let NodeKind::Mesh(m) = &mut d.node_mut(id).unwrap().kind else { panic!("a mesh") };
+        for (i, p) in m.points.iter_mut().enumerate() {
+            let name = if mixed && i % 2 == 0 { "Gold" } else { "Cyan" };
+            p.set_paint(&Paint::Solid { color: gold, swatch: Some(name.into()), tint: 1.0 });
+        }
+        if mixed {
+            m.points[0].set_paint(&Paint::solid(Color::cmyk(0.5, 0.25, 0.0, 0.0)));
+        }
+        let report = export_with_report(&d, &PdfOptions::uncompressed()).unwrap();
+        assert!(report.warnings.is_empty(), "{:?}", report.warnings);
+        let text = String::from_utf8_lossy(&report.bytes);
+        assert!(text.contains("/ShadingType 6") && text.contains(space), "{space}: {text}");
+        assert!(!text.contains("[/Separation/Cyan"), "{space}: {text}");
+    }
+}
+
+/// A mesh with one RGB or Lab point among points of a spot ink is a DeviceN shading of that ink
+/// and process inks, with a warning; in a PDF/A file it is a shading in process colors.
+#[test]
+fn a_spot_mesh_with_an_rgb_or_lab_point_keeps_its_ink() {
+    for other in [Color::rgb(0.2, 0.7, 0.4), Color::lab(50.0, 40.0, -30.0)] {
+        for standard in [Standard::None, Standard::PdfA2b] {
+            let mut d = doc(|_, _| Color::WHITE, 1.0);
+            let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+            d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(gold), global: true, spot: true });
+            let id = d.node(d.layers[0].id).unwrap().children().unwrap()[0].id;
+            let NodeKind::Mesh(m) = &mut d.node_mut(id).unwrap().kind else { panic!("a mesh") };
+            for p in &mut m.points[1..] {
+                p.set_paint(&Paint::Solid { color: gold, swatch: Some("Gold".into()), tint: 1.0 });
+            }
+            m.points[0].set_paint(&Paint::solid(other));
+            let mut options = PdfOptions::uncompressed();
+            options.settings.standard = standard;
+            let report = export_with_report(&d, &options).unwrap();
+            let text = String::from_utf8_lossy(&report.bytes);
+            let what = format!("{other:?}, {standard:?}: {:?}", report.warnings);
+            assert!(text.contains("/ShadingType 6"), "{what}");
+            let keeps = standard == Standard::None;
+            assert_eq!(text.contains("/Gold]"), keeps, "a DeviceN space that ends in Gold: {what}");
+            assert_eq!(text.contains("/DeviceN"), keeps, "{what}");
+            assert_eq!(report.warnings.iter().any(|w| w.contains("so the spot ink keeps its plate")), keeps, "{what}");
+            assert_eq!(report.warnings.iter().any(|w| w.contains("without the spot ink in PDF/A files")), !keeps, "{what}");
+        }
+    }
+}
+
+/// A CMYK point among points of a spot ink keeps its inks when the export converts colors to RGB, with a
+/// warning. Without that conversion there is none.
+#[test]
+fn a_spot_mesh_with_a_cmyk_point_keeps_its_inks_with_an_rgb_destination() {
+    for converted in [true, false] {
+        let mut d = doc(|_, _| Color::WHITE, 1.0);
+        let gold = Color::cmyk(0.0, 0.2, 0.8, 0.1);
+        d.swatches.push(Swatch { name: "Gold".into(), paint: Paint::solid(gold), global: true, spot: true });
+        let id = d.node(d.layers[0].id).unwrap().children().unwrap()[0].id;
+        let NodeKind::Mesh(m) = &mut d.node_mut(id).unwrap().kind else { panic!("a mesh") };
+        for p in &mut m.points[1..] {
+            p.set_paint(&Paint::Solid { color: gold, swatch: Some("Gold".into()), tint: 1.0 });
+        }
+        m.points[0].set_paint(&Paint::solid(Color::cmyk(0.6, 0.0, 0.0, 0.0)));
+        let mut options = PdfOptions::uncompressed();
+        if converted {
+            options.settings.output.conversion = ColorConversion::Destination;
+            options.settings.output.destination = vectorcraft_color::cms::SRGB.into();
+        }
+        let report = export_with_report(&d, &options).unwrap();
+        let text = String::from_utf8_lossy(&report.bytes);
+        assert!(text.contains("/ShadingType 6") && text.contains("[/DeviceN[/Cyan/Gold]"), "converted {converted}: {text}");
+        let reported = report.warnings.iter().filter(|w| *w == crate::export::CMYK_KEPT_BESIDE_SPOT).count();
+        assert_eq!(reported, usize::from(converted), "converted {converted}: {:?}", report.warnings);
     }
 }
 
@@ -528,7 +697,11 @@ fn mesh_ink_loss_warnings_follow_exported_pieces() {
                         kind: Box::new(if nested == 1 {
                             EnvelopeKind::Warp { style: "arc".into(), bend: 0.0, h: 0.0, v: 0.0, horizontal: true, version: 0 }
                         } else {
-                            EnvelopeKind::TopObject { path: shapes::rectangle(Rect::new(20.0 + offset, 20.0, 420.0 + offset, 180.0)), corners: None }
+                            EnvelopeKind::TopObject {
+                                path: shapes::rectangle(Rect::new(20.0 + offset, 20.0, 420.0 + offset, 180.0)),
+                                corners: None,
+                                axes: None,
+                            }
                         }),
                         fidelity: 50.0,
                         editing: false,

@@ -17,6 +17,16 @@ const MAX_CHARS: usize = 64;
 /// The unit suffixes a length takes ([`vectorcraft_doc::Unit::parse`]).
 const SUFFIXES: [&str; 13] = ["pt", "px", "in", "mm", "cm", "m", "ft", "yd", "p", "pc", "q", "h", "ha"];
 
+/// An edit of the active cell that is not typed text ([`crate::Tool::value_box_edit`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ValueEdit {
+    /// Select the typed text, so the next character replaces it ([`ValueBox::select_all`]).
+    SelectAll,
+    /// Empty the active cell, as Cut does ([`ValueBox::clear_active`]). The host reads the cell's
+    /// text before, and copies it once this has succeeded.
+    Clear,
+}
+
 /// What a cell holds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ValueKind {
@@ -100,7 +110,7 @@ impl ValueBox {
         taken
     }
 
-    /// Backspace in the active cell: its last character goes, or all of the text Tab selected.
+    /// Backspace in the active cell: its last character goes, or all of the text Tab or Select All selected.
     pub fn erase(&mut self) {
         if let Some(cell) = self.cells.get_mut(self.active) {
             if std::mem::take(&mut cell.replace) {
@@ -118,6 +128,21 @@ impl ValueBox {
         if let Some(cell) = self.cells.get_mut(self.active) {
             cell.replace = !cell.text.is_empty();
         }
+    }
+
+    /// Select All in the active cell: its typed text is selected, so the next character or
+    /// Backspace replaces it. Returns whether that changed the cell; an empty cell already shows
+    /// the pointer's value selected.
+    pub fn select_all(&mut self) -> bool {
+        let Some(cell) = self.cells.get_mut(self.active) else { return false };
+        let select = !cell.text.is_empty() && !cell.replace;
+        cell.replace |= select;
+        select
+    }
+
+    /// Empty the active cell, as a Cut of its text does. Returns whether it held text.
+    pub fn clear_active(&mut self) -> bool {
+        self.clear(self.active)
     }
 
     /// Empty cell `index`, keeping the active cell. Returns whether it held text.
@@ -289,6 +314,28 @@ mod tests {
         assert!(!b.takes("m"), "an angle has no unit");
         b.type_text(&"1".repeat(200));
         assert_eq!(text(&b).len(), MAX_CHARS);
+    }
+
+    /// Select All selects the active cell's typed text, which the next character replaces whole;
+    /// a second Select All and one in an empty cell change nothing. Clearing the active cell
+    /// empties it and leaves the other cell's text.
+    #[test]
+    fn select_all_selects_the_typed_text_and_clear_empties_the_active_cell() {
+        let mut b = sized();
+        assert!(!b.select_all(), "nothing typed");
+        b.type_text("12");
+        assert!(!b.shown(|_| (String::new(), false))[0].selected);
+        assert!(b.select_all());
+        assert!(b.shown(|_| (String::new(), false))[0].selected);
+        assert!(!b.select_all(), "already selected");
+        b.type_text("7");
+        assert_eq!(text(&b), "7");
+        b.next(false);
+        b.type_text("45");
+        assert!(b.clear_active());
+        assert!(!b.clear_active(), "already empty");
+        assert_eq!(text(&b), "");
+        assert!(b.is_typed(), "the diameter keeps its text");
     }
 
     /// Tab goes through the cells in a circle and selects the text it finds, which the next
