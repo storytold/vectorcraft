@@ -10,6 +10,43 @@ use crate::*;
 
 include!("support/turnedkeys.rs");
 
+/// A preview's params take `drawn` when an object they name, or one of the selection when they name
+/// none, is drawn turned. A command without the param and a `drawn` already given stay as they are.
+#[test]
+fn a_preview_is_marked_drawn_by_the_objects_it_edits() {
+    let mut s = session();
+    let bar = quarter_turned_bar(&mut s);
+    let plain = rect(&mut s, (500.0, 300.0), (40.0, 40.0));
+    let doc = s.doc().unwrap().doc.clone();
+    let of = |id: NodeId| {
+        let mut selection = Selection::default();
+        selection.add(id);
+        selection
+    };
+    for (cmd, params, selected, marked) in [
+        ("object.transform", json!({}), bar, true),
+        ("object.transform", json!({}), plain, false),
+        ("object.transform", json!({"ids": [plain.0, bar.0]}), plain, true),
+        ("object.transform", json!({"ids": [plain.0]}), bar, false),
+        ("path.moveAnchor", json!({"id": bar.0}), plain, true),
+        ("path.moveHandles", json!({"handles": [{"id": plain.0}, {"id": bar.0}]}), plain, true),
+        ("path.moveAnchors", json!({"meshPoints": [{"id": plain.0}]}), bar, true),
+        ("path.reshapeSegment", json!({"id": plain.0, "with": [{"id": bar.0}]}), plain, true),
+        ("object.transform", json!({"drawn": false}), bar, false),
+        ("object.transform", json!({"drawn": null}), bar, false),
+        ("object.transform", json!([bar.0]), bar, false),
+        ("shape.rectangle", json!({}), bar, false),
+    ] {
+        let mut p = params.clone();
+        crate::cmd::oncanvas::mark_drawn(cmd, &mut p, &doc, &of(selected));
+        let mut want = params;
+        if marked {
+            want["drawn"] = json!(true);
+        }
+        assert_eq!(p, want, "{cmd}");
+    }
+}
+
 /// A command run while type is being typed first keeps the typing as its own step. The turned key it
 /// edits still keeps its placement.
 #[test]

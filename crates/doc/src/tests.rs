@@ -1341,7 +1341,7 @@ fn template_layers_in_live_objects_are_emptied() {
                 "blend" => NodeKind::Blend { children, spec: Box::default() },
                 "envelope" => NodeKind::Envelope {
                     content: children,
-                    kind: Box::new(EnvelopeKind::TopObject { path: shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), corners: None }),
+                    kind: Box::new(EnvelopeKind::TopObject { path: shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), corners: None, axes: None }),
                     fidelity: 50.0,
                     editing: false,
                     options: live::EnvelopeOptions::default(),

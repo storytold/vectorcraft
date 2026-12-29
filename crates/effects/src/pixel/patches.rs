@@ -7,6 +7,11 @@
 //! outside the object or the raster enters the result. Window sizes are in document units
 //! ([`PixelSpace::px`]) and at least a pixel; the time per pixel hardly depends on them.
 
+use std::collections::VecDeque;
+
+use craft_geom::Point;
+
+use super::pixelate::Place;
 use super::texture::{premultiply, straight};
 use super::{Channels, PixelSpace};
 
@@ -28,6 +33,11 @@ const STEPS: usize = 12;
 /// its first and last row around the pixel.
 type Window = Vec<((isize, isize), (isize, isize))>;
 
+/// How far `v` lies above `from`, as a share (0..1) of `range`.
+pub(super) fn share(v: f32, from: f32, range: f32) -> f32 {
+    ((v - from) / range).clamp(0.0, 1.0)
+}
+
 /// The object's straight colours, a plane per channel, and the pixels a window reads.
 pub(super) struct Canvas {
     pub(super) w: usize,
@@ -38,23 +48,41 @@ pub(super) struct Canvas {
     /// The pixels a window reads. The straight colour of a faint pixel, or of one an outline runs
     /// through, is rounded too much to read: it is repainted from the others.
     covered: Vec<bool>,
-    /// The mean alpha (1..255) of those pixels.
+    /// The mean alpha (1..255) of those pixels; 255 without any.
     alpha: f32,
     /// What the colours are: light, or some of a CMYK object's inks, which are painted apart.
     channels: Channels,
+    /// How many pixels of the object's bounds show the paper: it counts as white among its tones.
+    paper: u64,
 }
 
 impl Canvas {
     /// `px`, `w` × `h`, opened for painting; `None` without a usable size or pixel grid, or with
-    /// nothing in it to read.
+    /// nothing in it to paint. Art that is faint all over opens too, with no pixel for a window to
+    /// read: solid art elsewhere, which a crop may leave out, must not decide whether it is painted.
     pub(super) fn new(px: &[[u8; 4]], w: usize, h: usize, space: &PixelSpace) -> Option<Self> {
-        if !(space.px.is_finite() && space.px > 0.0) || w == 0 || h == 0 || px.len() != w * h {
+        if !(space.px.is_finite() && space.px > 0.0) || w == 0 || h == 0 || px.len() != w * h || px.iter().all(|p| p[3] == 0) {
             return None;
         }
         let colours: Vec<[u8; 3]> = px.iter().map(|p| straight(*p).map(|v| (v * 255.0).round() as u8)).collect();
         let colour = [0, 1, 2].map(|c| colours.iter().map(|p| p[c]).collect());
-        let mut art = Canvas { w, h, unit: space.px, colour, covered: vec![true; w * h], alpha: 255.0, channels: space.channels };
         let alpha: Plane = px.iter().map(|p| p[3]).collect();
+        // Count paper within the document bounds. Without finite bounds or a usable placement,
+        // count no paper.
+        let paper = Place::new(space, w, h).filter(|_| space.size.is_finite()).map_or(0, |place| {
+            let inside = (space.size.x / space.px * (space.size.y / space.px)).abs();
+            // A pixel counts as far as it lies inside the bounds, and a faint one no more than it covers.
+            let (half, reach) = (0.5 * space.size, 0.5 * space.px);
+            let overlap = |at: f64, half: f64| (((at + reach).min(half) - (at - reach).max(-half)) / space.px).clamp(0.0, 1.0);
+            let within = |k: usize| {
+                let q = place.at(k % w, k / w);
+                overlap(q.x, half.x) * overlap(q.y, half.y)
+            };
+            let part = |a: u8| if a >= FAINT { 1.0 } else { f64::from(a) / 255.0 };
+            let painted: f64 = alpha.iter().enumerate().filter(|(_, a)| **a > 0).map(|(k, a)| part(*a).min(within(k))).sum();
+            (inside - painted).clamp(0.0, 1e15) as u64
+        });
+        let mut art = Canvas { w, h, unit: space.px, colour, covered: vec![true; w * h], alpha: 255.0, channels: space.channels, paper };
         // An outline runs where the coverage falls steeply around a pixel that covers less than a
         // neighbour does.
         let next = vec![((-1, 1), (-1, 1))];
@@ -62,18 +90,30 @@ impl Canvas {
         art.covered =
             alpha.iter().zip(low.iter().zip(&high)).map(|(own, (low, high))| *own >= FAINT && (own == high || high - low < high / 4)).collect();
         let read = art.covered.iter().filter(|c| **c).count();
-        if read == 0 {
-            return None;
+        if read > 0 {
+            let sum: u64 = alpha.iter().zip(&art.covered).map(|(a, covered)| u64::from(*a) * u64::from(*covered)).sum();
+            art.alpha = sum as f32 / read as f32;
         }
-        let sum: u64 = alpha.iter().zip(&art.covered).map(|(a, covered)| u64::from(*a) * u64::from(*covered)).sum();
-        art.alpha = sum as f32 / read as f32;
         Some(art)
+    }
+
+    /// Which pixels a window reads: not clear or faint ones, nor those an outline runs through.
+    pub(super) fn covered(&self) -> &[bool] {
+        &self.covered
     }
 
     /// Whether the colours are the black ink of a CMYK object. Marks that darken go in its other
     /// inks: in both, they would darken twice.
     pub(super) fn black_ink(&self) -> bool {
         self.channels == Channels::KPlane
+    }
+
+    /// Which pixels of a CMYK object's coloured inks have none of them: paper, or black ink alone.
+    /// No pixel of other channels is.
+    pub(super) fn bare(&self) -> Vec<bool> {
+        let coloured = self.channels == Channels::CmyPlane;
+        let [c, m, y] = &self.colour;
+        c.iter().zip(m).zip(y).map(|((c, m), y)| coloured && [*c, *m, *y] == [255; 3]).collect()
     }
 
     /// The colours painted back over `px`, whose coverage stays.
@@ -96,6 +136,23 @@ impl Canvas {
     pub(super) fn square(&self, side: f64) -> Window {
         let side = span(self.pixels(side));
         vec![(side, side)]
+    }
+
+    /// A square window that reaches `radius` (document units) to every side, and at least to the
+    /// pixels next to each.
+    pub(super) fn block(&self, radius: f64) -> Window {
+        let r = self.pixels(radius) as isize;
+        vec![((-r, r), (-r, r))]
+    }
+
+    /// `plane` without the light marks that are narrower than `window`. Wider ones stay in place.
+    pub(super) fn without_light(&self, plane: &[u8], window: &Window) -> Plane {
+        self.lightest(&self.darkest(plane, window), &mirrored(window))
+    }
+
+    /// `plane` without the dark marks that are narrower than `window`. Wider ones stay in place.
+    pub(super) fn without_dark(&self, plane: &[u8], window: &Window) -> Plane {
+        self.darkest(&self.lightest(plane, window), &mirrored(window))
     }
 
     /// [`Self::disc`], with at least the pixels next to each in it.
@@ -164,6 +221,72 @@ impl Canvas {
     /// The lightest covered value of `plane` within `window` of each pixel.
     pub(super) fn lightest(&self, plane: &[u8], window: &Window) -> Plane {
         self.extreme(plane, window, 255)
+    }
+
+    /// The darkest covered value of `plane` on the line through each pixel that reaches `half`
+    /// (columns, rows) to either side; a pixel with none covered there keeps its own. The time per
+    /// pixel doesn't depend on the length.
+    pub(super) fn darkest_along(&self, plane: &[u8], half: (f64, f64), centre: Point) -> Plane {
+        let steep = half.1.abs() > half.0.abs();
+        let (far, side) = if steep { (half.1, half.0) } else { (half.0, half.1) };
+        let reach = far.abs().round().clamp(0.0, self.w.max(self.h) as f64) as usize;
+        let mut out = plane.to_vec();
+        if reach == 0 || !far.is_finite() || !side.is_finite() {
+            return out;
+        }
+        // Start the shifts at the object's centre. Read across in reverse on a negative slope
+        // so the shifts always increase.
+        let (long, wide, centre) = if steep { (self.h, self.w, centre.y) } else { (self.w, self.h, centre.x) };
+        let slope = side / far;
+        let rise = slope.abs();
+        let offset = 0.5 - centre;
+        let (offset, phase) = if offset.abs() < 1e15 {
+            (offset, 0.0)
+        } else {
+            // Only the fractional shift matters when the centre is far from the raster.
+            (0.0, if offset.is_finite() { (rise * offset).fract() } else { 0.0 })
+        };
+        let shift = |n: usize| (rise * (n as f64 + offset) + phase + 0.5).floor();
+        let shifts: Vec<isize> = (0..long).map(|n| (shift(n) - shift(0)) as isize).collect();
+        let mut line = Vec::with_capacity(long);
+        // The pixels of the line, by their place on it, that no darker one follows.
+        let mut darkest: VecDeque<usize> = VecDeque::new();
+        // As the lines move across the raster, both ends of the part inside move forward.
+        let (mut first, mut end) = (0, 0);
+        for start in (-shifts[long - 1]..wide as isize).rev() {
+            while first < long && start + shifts[first] < 0 {
+                first += 1;
+            }
+            while end < long && start + shifts[end] < wide as isize {
+                end += 1;
+            }
+            line.clear();
+            line.extend(shifts[first..end].iter().enumerate().map(|(n, shift)| {
+                let n = first + n;
+                let across = (start + shift) as usize;
+                let across = if slope < 0.0 { wide - 1 - across } else { across };
+                if steep { n * self.w + across } else { across * self.w + n }
+            }));
+            let read = |n: usize| plane[line[n]];
+            darkest.clear();
+            let reach = reach.min(line.len().saturating_sub(1));
+            for n in 0..line.len() + reach {
+                if n < line.len() && self.covered[line[n]] {
+                    while darkest.back().is_some_and(|last| read(*last) >= read(n)) {
+                        darkest.pop_back();
+                    }
+                    darkest.push_back(n);
+                }
+                let Some(at) = n.checked_sub(reach).filter(|at| *at < line.len()) else { continue };
+                while darkest.front().is_some_and(|first| first + reach < at) {
+                    darkest.pop_front();
+                }
+                if let Some(v) = darkest.front().map(|first| read(*first)) {
+                    out[line[at]] = v;
+                }
+            }
+        }
+        out
     }
 
     /// [`Self::darkest`] of the values with the bits of `flip` turned: 255 finds the lightest.
@@ -252,11 +375,11 @@ impl Canvas {
     }
 
     /// Fill `out` with what `pick` finds in the histogram of the covered values of `plane` in the
-    /// `size` window (across and down, document units) of each pixel; a window with nothing covered
+    /// `size` window (across and down, in pixels) of each pixel; a window with nothing covered
     /// in it leaves the pixel as it is.
-    fn histograms(&self, plane: &[u8], size: (f64, f64), pick: impl Fn(&Histogram) -> u8) -> Plane {
+    fn histograms(&self, plane: &[u8], size: (usize, usize), pick: impl Fn(&Histogram) -> u8) -> Plane {
         let (w, h) = (self.w, self.h);
-        let (across, down) = (span(self.pixels(size.0)), span(self.pixels(size.1)));
+        let (across, down) = (span(size.0), span(size.1));
         let mut out = plane.to_vec();
         if across == (0, 0) && down == (0, 0) {
             return out;
@@ -308,7 +431,7 @@ impl Canvas {
     /// The value of `plane` that `share` (0..1) of a window's covered values are darker than: 0.5
     /// is their median. The window is `size` (across and down, document units).
     pub(super) fn rank(&self, plane: &[u8], size: (f64, f64), share: f64) -> Plane {
-        self.histograms(plane, size, |window| window.rank(share))
+        self.histograms(plane, (self.pixels(size.0), self.pixels(size.1)), |window| window.rank(share))
     }
 
     /// The colours by their rank in a window (see [`Self::rank`]), each channel for itself.
@@ -316,9 +439,16 @@ impl Canvas {
         [0, 1, 2].map(|c| self.rank(&self.colour[c], size, share))
     }
 
+    /// The median color in a square window `side` points wide, widened by one pixel if even.
+    pub(super) fn centered_median(&self, side: f64) -> [Plane; 3] {
+        let side = self.pixels(side) | 1;
+        [0, 1, 2].map(|c| self.histograms(&self.colour[c], (side, side), |window| window.rank(0.5)))
+    }
+
     /// The commonest covered value of `plane` in a square window `side` (document units) wide, the
     /// darkest of them when several are as common.
     pub(super) fn commonest(&self, plane: &[u8], side: f64) -> Plane {
+        let side = self.pixels(side);
         self.histograms(plane, (side, side), |window| {
             let most = window.counts.iter().fold(0, |a, b| a.max(*b));
             window.counts.iter().position(|n| *n == most).unwrap_or(0) as u8
@@ -371,27 +501,28 @@ impl Canvas {
         });
     }
 
-    /// A table that spreads the object's tones over the whole range: the darkest `dark` (0..1) of
-    /// them turn black, the lightest `light` white. A tone that fills all between stays, as do those
-    /// no farther from it than rounding sets them.
-    ///
-    /// The inks of a CMYK object are painted apart, and one plate doesn't tell how light the object
-    /// is: the black ink stays, and where the others are missing, which may be paper or black ink,
-    /// they don't count as light.
-    pub(super) fn stretch(&self, tone: &[u8], dark: f64, light: f64) -> [f32; 256] {
-        if self.black_ink() {
-            return std::array::from_fn(|v| v as f32);
-        }
+    /// How far apart rounding alone sets the tones of a single colour.
+    fn rounding(&self) -> f32 {
+        2.0 * 255.0 / self.alpha
+    }
+
+    /// The tones that the shares `at` (0..1) of the object's tones `tone` are darker than. The paper
+    /// that shows inside its bounds counts as white. Where the coloured inks of a CMYK object are
+    /// missing, which may be paper or black ink, they don't count. `None` when no pixel counts: then
+    /// nothing tells how dark the object is.
+    fn shares(&self, tone: &[u8], at: [f64; 2]) -> Option<[f32; 2]> {
         let mut counts = [0u64; 256];
-        for (v, covered) in tone.iter().zip(&self.covered) {
-            counts[usize::from(*v)] += u64::from(*covered);
+        for ((v, covered), bare) in tone.iter().zip(&self.covered).zip(self.bare()) {
+            counts[usize::from(*v)] += u64::from(*covered && !bare);
         }
-        if self.channels == Channels::CmyPlane {
-            counts[255] = 0;
+        let read: u64 = counts.iter().sum();
+        if read == 0 {
+            return None;
         }
-        let all: u64 = counts.iter().sum();
-        let at = |share: f64| {
-            let mut left = ((all as f64 * share.clamp(0.0, 1.0)) as u64).min(all.saturating_sub(1));
+        counts[255] += self.paper;
+        let all = read + self.paper;
+        Some(at.map(|share| {
+            let mut left = ((all as f64 * share.clamp(0.0, 1.0)) as u64).min(all - 1);
             counts
                 .iter()
                 .position(|n| {
@@ -400,10 +531,52 @@ impl Canvas {
                     here
                 })
                 .unwrap_or(255) as f32
-        };
-        let (lo, hi) = (at(dark), at(1.0 - light));
-        // Rounding alone sets the tones of a single colour up to this far apart.
-        let rounding = 2.0 * 255.0 / self.alpha;
+        }))
+    }
+
+    /// How much light (0..255) the tones `tone` gain at Highlight Area `area` (0..20): none in the
+    /// darker part of the object, and rising to white in its lightest. A larger area starts darker
+    /// and reaches white sooner. The object's black ink gains none.
+    pub(super) fn highlights(&self, tone: &[u8], area: f64) -> impl Fn(f32) -> f32 + use<> {
+        let area = area.clamp(0.0, 20.0);
+        // Without a tone to measure, none gains any.
+        let [lo, hi] = self.shares(tone, [0.60 - 0.028 * area, 0.98 - 0.033 * area]).unwrap_or([255.0; 2]);
+        // Opaque colours are exact; rounding in a translucent one must not light up as speckles.
+        let lo = lo + (self.rounding() - 2.0).max(0.0);
+        let (range, black_ink) = ((hi - lo).max(1.0), self.black_ink());
+        move |v| if black_ink { 0.0 } else { ((v - lo) / range).clamp(0.0, 1.0) * 255.0 }
+    }
+
+    /// A table that turns the darkest `dark` (0..1) of the object's tones black and the lightest
+    /// `light` white, and spreads those between. A tone that fills all between is among the darkest,
+    /// unless one of its color's channels is at full strength, as in white and red. One plate of a CMYK object doesn't tell whether
+    /// its tone is dark beside the rest, so there it stays (see [`Self::stretch`]), and in the
+    /// object's screen colours too, which show what the plates print.
+    pub(super) fn crush(&self, tone: &[u8], dark: f64, light: f64) -> [f32; 256] {
+        if self.channels != Channels::Rgb {
+            return self.stretch(tone, dark, light);
+        }
+        let Some([lo, hi]) = self.shares(tone, [dark, 1.0 - light]) else { return unchanged() };
+        // Opaque colours are exact; a translucent one's rounding must not leave light speckles.
+        let floor = lo + (self.rounding() - 2.0).max(0.0);
+        std::array::from_fn(|v| {
+            let v = v as f32;
+            if v <= floor && v < 255.0 { 0.0 } else { ((v - lo).max(1.0) * 255.0 / (hi - lo).max(1.0)).min(255.0) }
+        })
+    }
+
+    /// A table that spreads the object's tones over the whole range: the darkest `dark` (0..1) of
+    /// them turn black, the lightest `light` white. A tone that fills all between stays, as do those
+    /// no farther from it than rounding sets them. All stay when no pixel's tone can be measured.
+    ///
+    /// The inks of a CMYK object are painted apart, and one plate doesn't tell how light the object
+    /// is: the black ink stays.
+    pub(super) fn stretch(&self, tone: &[u8], dark: f64, light: f64) -> [f32; 256] {
+        if self.black_ink() {
+            return unchanged();
+        }
+        let Some([lo, hi]) = self.shares(tone, [dark, 1.0 - light]) else { return unchanged() };
+        let rounding = self.rounding();
         let strength = |range: f32| ((range - rounding) / 32.0).clamp(0.0, 1.0);
         let between = strength(hi - lo);
         std::array::from_fn(|v| {
@@ -417,6 +590,11 @@ impl Canvas {
             }
         })
     }
+}
+
+/// The table of tones that leaves each as it is.
+fn unchanged() -> [f32; 256] {
+    std::array::from_fn(|v| v as f32)
 }
 
 /// Windows lower than this many pixels are counted pixel by pixel, higher ones column by column.
@@ -484,6 +662,11 @@ impl Histogram {
 fn span(n: usize) -> (isize, isize) {
     let lo = -((n / 2) as isize);
     (lo, lo + n as isize - 1)
+}
+
+/// `window` turned by half a turn: one an even number of pixels wide reaches farther to one side.
+fn mirrored(window: &Window) -> Window {
+    window.iter().map(|((left, right), (top, bottom))| ((-right, -left), (-bottom, -top))).collect()
 }
 
 /// A window's offsets without those that lie outside a line of `n` pixels from each of them, so that

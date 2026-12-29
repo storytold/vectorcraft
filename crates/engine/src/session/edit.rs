@@ -1835,6 +1835,7 @@ impl Session {
             it.preview_warn_on_snap = false;
             it.clear_preview_commands();
         }
+        it.keep_preview_on_canvas();
         it.copies = None;
         it.move_box = std::sync::OnceLock::new();
         // With Real-time Drawing off a queued preview waits for the commit, as it did before the command. A field's
@@ -2150,6 +2151,17 @@ impl Session {
         self.preview_count
     }
 
+    /// Whether the preview `cmd` of a handle move, all of whose handles are on paths left out of it
+    /// ([`shared_drag_handles`]), has params the command takes.
+    fn check_unmoved_handles(&self, cmd: &str, params: &Value) -> Result<()> {
+        let spec = cmd::find_command(cmd).ok_or_else(|| EngineError::UnknownCommand(cmd.into()))?;
+        if !self.replaying {
+            self.check_params(cmd, params)?;
+        }
+        let checked = crate::schemas::check(spec, params, self.replaying)?;
+        cmd::check_handle_move(self, checked.as_ref().unwrap_or(params))
+    }
+
     /// Re-apply `cmd` on top of the interaction snapshot (replacing the previous preview).
     pub fn preview(&mut self, cmd: &str, params: &Value) -> Result<Value> {
         self.preview_with_snap_warning(cmd, params, false)
@@ -2287,6 +2299,8 @@ impl Session {
         cmd::compositefonts::sync(self);
         let filtered = self.active().and_then(|st| shared_drag_handles(cmd, params, st, self.menu.guides_locked));
         let no_handles = filtered.as_ref().is_some_and(|p| p["handles"].as_array().is_some_and(Vec::is_empty));
+        // With no handle left the command does not run, so what it refuses in the params is refused here.
+        let unmoved = no_handles.then(|| self.check_unmoved_handles(cmd, params));
         let params = filtered.as_ref().unwrap_or(params);
         let (rw, rewrite_error) = if cmd == "prefs.import" {
             // The journal records a preview with the commands run inside it as one `command.batch`, which refuses this
@@ -2309,8 +2323,8 @@ impl Session {
         let rewrite_failed = rewrite_error.is_some();
         let r = if let Some(error) = rewrite_error {
             Err(error)
-        } else if no_handles {
-            cmd::ok()
+        } else if let Some(checked) = unmoved {
+            checked.and_then(|()| cmd::ok())
         } else if warn_on_snap {
             self.execute_with(cmd, params, |s, _, p| cmd::transform_with_snap_warning(s, p, true))
         } else {
