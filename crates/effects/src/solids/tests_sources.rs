@@ -2384,7 +2384,8 @@ fn a_solid_builds_from_the_effect_of_a_group_in_a_symbol_as_the_plane_draws_it()
     for (name, members) in [("Grown", vec![grown.clone()]), ("Grown beside", vec![grown, rough])] {
         let symbol = Node::group(NodeId(29), members.into_iter().map(Arc::new).collect());
         d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(symbol) });
-        let art = source::resolve(Some(&d), &instances_on_planes(name, 1), "Extrude & Bevel").unwrap();
+        let instances = instances_on_planes(name, 1);
+        let art = source::resolve(Some(&d), &instances, "Extrude & Bevel").unwrap();
         let got = art.geometric_bounds().unwrap();
         assert!(close(got, want, 1e-3), "{name}: {got:?}, not {want:?}");
     }
@@ -2422,7 +2423,8 @@ fn a_solid_builds_from_the_effects_of_objects_that_paint_apart_as_one_shape() {
     for (name, member, kept) in cases {
         let mut d = document();
         d.symbols.push(Symbol { dynamic: false, name: name.into(), art: Arc::new(group(29, member)) });
-        let art = source::resolve(Some(&d), &instances_on_planes(name, 1), "Extrude & Bevel").unwrap();
+        let instances = instances_on_planes(name, 1);
+        let art = source::resolve(Some(&d), &instances, "Extrude & Bevel").unwrap();
         let (mut offsets, mut paths, mut strokes, mut fill_effects) = (0, 0, 0, 0);
         art.walk(&mut |n| {
             offsets += n.appearance.effects.iter().filter(|e| e.id == "path.offsetPath").count();
@@ -2462,7 +2464,8 @@ fn a_solid_builds_from_a_clipping_path_reshaped_before_the_plane() {
     let symbol = Node::new(NodeId(29), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(face)], clip: true });
     d.symbols.push(Symbol { dynamic: false, name: "Clipped".into(), art: Arc::new(symbol) });
 
-    let art = source::resolve(Some(&d), &instances_on_planes("Clipped", 1), "Extrude & Bevel").unwrap();
+    let instances = instances_on_planes("Clipped", 1);
+    let art = source::resolve(Some(&d), &instances, "Extrude & Bevel").unwrap();
     let got = art.geometric_bounds().unwrap();
     let want = Rect::new(10.0 / 1.01, 10.0 / 1.09, 90.0 / 1.09, 90.0 / 1.01);
     assert!(close(got, want, 1e-3), "{got:?}, expected {want:?}");
