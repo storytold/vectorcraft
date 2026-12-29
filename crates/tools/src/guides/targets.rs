@@ -2277,9 +2277,10 @@ impl Targets {
             }
             let clipped = v.masks(art.masks);
             if (visible.is_some() || art.scope.artboard.is_some() || clipped.is_some())
-                && !v.node.geometric_bounds().is_some_and(|bounds| {
-                    shown(bounds) && art.keeps(bounds) && clipped.as_ref().is_none_or(|masks| masks.may_show(bounds))
-                })
+                && !v
+                    .node
+                    .geometric_bounds()
+                    .is_some_and(|bounds| shown(bounds) && art.keeps(bounds) && clipped.as_ref().is_none_or(|masks| masks.may_show(bounds)))
             {
                 return;
             }

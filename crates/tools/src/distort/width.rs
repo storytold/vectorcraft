@@ -777,9 +777,7 @@ impl WidthSnap {
         }
         // Width previews only change the excluded stroke. Gather from the interaction's base
         // so a command that changes the art during the drag can refresh the targets.
-        let (doc, revision) = cx.interaction_base.map_or((cx.doc, cx.revision.1), |(_, revision)| {
-            (cx.interaction_doc.unwrap_or(cx.doc), revision)
-        });
+        let (doc, revision) = cx.interaction_base.map_or((cx.doc, cx.revision.1), |(_, revision)| (cx.interaction_doc.unwrap_or(cx.doc), revision));
         let revision = (cx.revision.0, revision);
         let art = cx.snap_art();
         let mut cache = self.0.borrow_mut();
