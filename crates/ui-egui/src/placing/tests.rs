@@ -506,6 +506,40 @@ fn a_relink_stopped_while_its_file_is_read_changes_nothing() {
     assert!(app.placing.pending.is_empty() && state(&app) != before, "automation relinks at once");
 }
 
+/// An image linked to another file while the file of a Replace Image, a Relink or a Relink to Folder is
+/// read keeps that link. Of two relinks that are read one after the other, the one given last stays.
+#[test]
+fn a_relink_leaves_an_image_that_was_relinked_while_its_file_was_read() {
+    if !crate::testing::in_own_process("placing::tests::a_relink_leaves_an_image_that_was_relinked_while_its_file_was_read") {
+        return;
+    }
+    let newer = saved("relink-newer", "newer.png", &picture(Png, 5, 5));
+    let link = |app: &mut VectorcraftApp, id: u64| app.run("links.info", json!({"id": id})).unwrap()["path"].as_str().unwrap().replace('\\', "/");
+    let path_of = |path: &str| path.replace('\\', "/");
+    type Relink = fn(&mut VectorcraftApp, u64, &str);
+    let ways: [Relink; 3] = [replace_image, ok_relink, relink_to_its_folder];
+    for (n, relink) in ways.into_iter().enumerate() {
+        let (mut app, id, path) = relinking_app(true);
+        relink(&mut app, id, &path);
+        app.run("links.relink", json!({"ids": [id], "path": newer})).unwrap();
+        let after = state(&app);
+        placed(&mut app);
+        assert!(state(&app) == after, "way {n}: {}", app.ui.status);
+        assert_eq!(link(&mut app, id), path_of(&newer), "way {n}");
+        // Relink to Folder can name the file it didn't find instead.
+        assert!(n == 2 || app.ui.status.starts_with("Nothing was relinked"), "way {n}: {}", app.ui.status);
+
+        let (mut app, id, path) = relinking_app(true);
+        relink(&mut app, id, &path);
+        replace_image(&mut app, id, &newer);
+        assert_eq!(app.placing.pending.len(), 2, "way {n}");
+        while !app.placing.pending.is_empty() {
+            placed(&mut app);
+        }
+        assert_eq!(link(&mut app, id), path_of(&newer), "way {n}: the relink given last");
+    }
+}
+
 /// The document is assigned another profile after a paste of another Craft app's objects was decoded
 /// and before it runs. The document then has the profile the objects were copied with, so their colors
 /// keep the numbers they were copied with. A conversion through the document's earlier profile changes them.

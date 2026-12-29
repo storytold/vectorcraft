@@ -59,7 +59,7 @@ use super::{
 
 mod relink_files;
 
-pub use relink_files::{RelinkCall, RelinkJob, RelinkRead};
+pub use relink_files::{RelinkCall, RelinkJob, RelinkLinks, RelinkRead};
 use relink_files::{RelinkFailure, RelinkFile, RelinkTarget};
 
 pub fn specs() -> Vec<CommandSpec> {

@@ -13,8 +13,8 @@ use super::super::fileio;
 use super::super::place::{dcs, document};
 use super::super::{EngineError, Result, Session, bad};
 use super::{
-    FileRead, PlateNames, RasterImage, RelinkImageGroups, ShownInks, ids_json, is_unread, link_info, linked_image, relink_plan, rename_link_image,
-    stored, str_param, with_brush_art,
+    EmbedLinks, FileRead, LinkGiven, PlateNames, RasterImage, RelinkImageGroups, ShownInks, ids_json, is_unread, link_given, link_info, linked_image,
+    relink_plan, rename_link_image, same_link, stored, str_param, with_brush_art,
 };
 
 const CMD: &str = "links.relink";
@@ -267,9 +267,23 @@ pub struct RelinkJob {
     targets: Vec<RelinkTarget>,
     folder_files: BTreeMap<String, bool>,
     policies: fileio::ImagePolicies,
+    links: RelinkLinks,
+}
+
+/// The objects a [`RelinkJob`] relinks, and others to watch meanwhile ([`Session::watch_links`]), each with
+/// the link it had when the job was made: `None` for an embedded image.
+#[derive(Clone, Debug)]
+pub struct RelinkLinks {
+    relinked: Vec<(NodeId, Option<LinkGiven>)>,
+    watched: Vec<(NodeId, Option<LinkGiven>)>,
 }
 
 impl RelinkJob {
+    /// The objects of the calls with their links ([`Session::relinked_since`]).
+    pub fn links(&self) -> &RelinkLinks {
+        &self.links
+    }
+
     /// The calls, in order ([`Session::relink_left`]).
     pub fn calls(&self) -> &[RelinkCall] {
         &self.calls
@@ -408,7 +422,42 @@ impl Session {
         if targets.is_empty() {
             return None;
         }
-        Some(RelinkJob { calls, targets, folder_files, policies: fileio::ImagePolicies::of(&st.doc) })
+        let relinked: BTreeSet<NodeId> = calls.iter().flat_map(|call| call.files.iter().flatten()).flat_map(|(ids, _)| ids).copied().collect();
+        // The others are those a folder has no file for.
+        let watched: BTreeSet<NodeId> = calls.iter().flat_map(|call| &call.ids).copied().filter(|id| !relinked.contains(id)).collect();
+        let [relinked, watched] = [relinked, watched].map(|ids| ids.into_iter().map(|id| (id, link_given(&doc, id))).collect());
+        let links = RelinkLinks { relinked, watched };
+        Some(RelinkJob { calls, targets, folder_files, policies: fileio::ImagePolicies::of(&st.doc), links })
+    }
+
+    /// The objects of `links` that the active document links to other files since, or no longer links.
+    pub fn relinked_since(&self, links: &RelinkLinks) -> BTreeSet<u64> {
+        let Some(st) = self.active() else { return BTreeSet::new() };
+        let doc = with_brush_art(&st.doc);
+        let same = |id: NodeId, given: &Option<LinkGiven>| match (link_given(&doc, id), given) {
+            (Some(now), Some(given)) => same_link(&now, given),
+            (now, given) => now.is_none() && given.is_none(),
+        };
+        links.relinked.iter().chain(&links.watched).filter(|(id, given)| !same(*id, given)).map(|(id, _)| id.0).collect()
+    }
+
+    /// Adds the objects of `more` that the job of `links` doesn't relink to `links`, with the links they
+    /// have now in the active document.
+    pub fn watch_links(&self, links: &mut RelinkLinks, more: &EmbedLinks) {
+        let Some(st) = self.active() else { return };
+        let doc = with_brush_art(&st.doc);
+        let held: HashSet<NodeId> = links.relinked.iter().chain(&links.watched).map(|(id, _)| *id).collect();
+        links.watched.extend(more.0.iter().filter(|(id, _)| !held.contains(id)).map(|(id, _)| (*id, link_given(&doc, *id))));
+    }
+
+    /// Records the links that the objects the job of `links` relinks have now in the active document,
+    /// except those in `without`, which keep the ones recorded.
+    pub fn follow_links(&self, links: &mut RelinkLinks, without: &BTreeSet<u64>) {
+        let Some(st) = self.active() else { return };
+        let doc = with_brush_art(&st.doc);
+        for (id, given) in links.relinked.iter_mut().filter(|(id, _)| !without.contains(&id.0)) {
+            *given = link_given(&doc, *id);
+        }
     }
 
     /// The params to run `call` with after dropping deleted objects and those in `without`.
