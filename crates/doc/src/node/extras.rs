@@ -230,6 +230,11 @@ pub struct NodeExtras {
     /// strokes of the groups around it off when they are drawn. Those Crop Marks go around count along it
     /// ([`crate::StrokeLayer::measure_for_marks`]). Documents do not save this flag.
     pub measured_piece: bool,
+    /// The outline of characters without a paint beside a type path whose own effects change its shape, in
+    /// art made to measure Crop Marks: the marks leave it out unless a group around the type paints it. On a
+    /// group: the art of a symbol instance that an envelope bends, whose characters the groups around the
+    /// envelope do not paint. Documents do not save this flag.
+    pub unpainted_letters: bool,
     /// A group of type converted to outlines ([`Self::type_outlines`]) that shares its id with
     /// live type, as generated art can make it: Outline view draws it hollow while the glyph
     /// outlines that effects make of the live type draw filled. The renderer sets it on the copy
@@ -503,6 +508,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     inline_art: false,
     operand_instance: false,
     measured_piece: false,
+    unpainted_letters: false,
     converted_type: false,
     outlined_text_stroke: false,
     clip_type_paint: false,
