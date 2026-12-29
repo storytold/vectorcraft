@@ -884,6 +884,7 @@ fn group_at(
     Ok(None)
 }
 
+/// The visible, unlocked original shapes of Shaper Group `n`, topmost first.
 fn editable_sources(n: &Node) -> impl Iterator<Item = &Node> {
     source_group(n).and_then(Node::children).into_iter().flatten().rev().filter(|s| s.visible && !s.locked).map(AsRef::as_ref)
 }
@@ -916,19 +917,21 @@ fn outline_at(
             return;
         }
         let masks = around.of(n.id).unwrap_or(&all);
-        let found = || -> Result<_> {
-            if picked {
-                for source in editable_sources(n) {
-                    if masks::outline_distance(masks, source, point, tolerance)? <= tolerance {
-                        return Ok(Some((n.id, source.id)));
-                    }
-                }
-            }
-            Ok(previous.filter(|_| !(covers && masks.contains_inclusive(point))))
-        };
-        hit = found();
+        let source = if picked { source_outline_at(n, point, masks, tolerance) } else { Ok(None) };
+        hit = source.map(|source| source.map(|source| (n.id, source)).or_else(|| previous.filter(|_| !(covers && masks.contains_inclusive(point)))));
     });
     hit
+}
+
+/// The topmost visible, unlocked original shape of Shaper Group `node` whose outline shows within
+/// `tolerance` of `point` inside `masks`, the masks around the group.
+fn source_outline_at(node: &Node, point: Point, masks: &AncestorClips, tolerance: f64) -> Result<Option<NodeId>> {
+    for source in editable_sources(node) {
+        if masks::outline_distance(masks, source, point, tolerance)? <= tolerance {
+            return Ok(Some(source.id));
+        }
+    }
+    Ok(None)
 }
 
 /// The topmost editable original whose visible outline is within reach or whose area covers the point inside the masks.
