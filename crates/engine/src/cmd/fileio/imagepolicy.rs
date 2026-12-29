@@ -243,6 +243,18 @@ pub(super) fn shown_through_own_profile<'a>(
     (own, notes)
 }
 
+/// Set the images of `d`, a document that opens, for which `own` holds to show their inks through the
+/// CMYK profile their file embeds ([`vectorcraft_doc::NodeExtras::embedded_profile`]) → the notes of
+/// [`shown_through_own_profile`] for the profiles that can't convert.
+pub(super) fn show_opened_through_own_profile(d: &mut Document, own: impl Fn(&String, &ImageBlob) -> bool) -> Vec<String> {
+    let other = if d.color_profiles.cmyk.is_some() { DOCUMENT_PROFILE } else { "working CMYK profile" };
+    let (keys, notes) = shown_through_own_profile(other, d.images.iter().filter(|(key, blob)| own(key, blob)));
+    if !keys.is_empty() {
+        d.edit_nodes_where(|n| matches!(&n.kind, NodeKind::Image(im) if keys.contains(&im.key)), |n| n.extras_mut().embedded_profile = true);
+    }
+    notes
+}
+
 /// The note for image `img`, which an RGB document is to show through the CMYK profile its file
 /// embeds, when that profile can't convert and the inks show through the document's instead.
 pub(crate) fn unusable_profile_note(img: &RasterImage) -> Option<String> {
@@ -428,9 +440,20 @@ impl ImagePolicies {
     /// that Convert to Working Space could not convert, which still has the profile, shows them
     /// through it too.
     fn choose_shown_profile(&self, img: &mut RasterImage) -> Option<String> {
-        let unconverted = || self.linked_own_profiles() && img.blob.is_cmyk() && matches!(self.plan(&img.blob), Plan::ConvertCmyk(..));
-        let own = self.own_profiles() || unconverted();
+        let own = self.shows_embedded_through_own(&img.blob);
         show_through(img, own)
+    }
+
+    /// Whether the image of `blob`, as these policies took it in embedded, shows its inks through the
+    /// CMYK profile it has, if that profile can convert ([`Self::choose_shown_profile`]).
+    fn shows_embedded_through_own(&self, blob: &ImageBlob) -> bool {
+        self.own_profiles() || self.unconverted(blob)
+    }
+
+    /// Whether `blob`, an image these policies took in embedded for an RGB document, has the CMYK profile
+    /// that Convert to Working Space converts from: it could not be converted.
+    fn unconverted(&self, blob: &ImageBlob) -> bool {
+        self.linked_own_profiles() && blob.is_cmyk() && matches!(self.plan(blob), Plan::ConvertCmyk(..))
     }
 
     /// [`Self::choose_shown_profile`] for `img` as a linked image, which keeps its file's pixels: its
@@ -444,7 +467,7 @@ impl ImagePolicies {
     /// [`Self::choose_shown_profile`] for the image objects in `nodes`, opacity masks included, with
     /// the pixels `blobs` holds → its notes, each once.
     pub(crate) fn show_profiles(&self, nodes: &mut [Node], blobs: &BTreeMap<String, ImageBlob>) -> Vec<String> {
-        let blobs = self.own_profiles().then_some(blobs).into_iter().flatten();
+        let blobs = blobs.iter().filter(|(_, blob)| self.shows_embedded_through_own(blob));
         let (own, notes) = shown_through_own_profile(DOCUMENT_PROFILE, blobs);
         for n in nodes {
             vectorcraft_engine_art::each_mut(n, &mut |n| {
@@ -546,8 +569,8 @@ impl ImagePolicies {
 
     /// Take in the images of `d`, the document a raster image file opens as (`icc_left_out`:
     /// [`RasterImage::icc_left_out`] of the file's image) → what became of their colors and what the
-    /// policies warn of, and whether an image changed. An error, with `d` as it was, when the work
-    /// is canceled.
+    /// policies warn of, and whether an image changed. An image that could not be converted shows its
+    /// inks through its own profile. An error, with `d` as it was, when the work is canceled.
     pub(super) fn open(&self, d: &mut Document, icc_left_out: bool) -> Result<(Vec<String>, bool)> {
         if self.keep_all() {
             return Ok((vec![], false));
@@ -571,6 +594,7 @@ impl ImagePolicies {
         notes.extend(warned);
         // The file has one image.
         notes.extend(self.left_out_note(icc_left_out, d.images.values().any(ImageBlob::is_cmyk)));
+        notes.extend(show_opened_through_own_profile(d, |key, blob| !made.contains_key(key) && self.unconverted(blob)));
         if made.is_empty() {
             return Ok((notes, false));
         }

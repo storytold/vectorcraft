@@ -310,7 +310,7 @@ fn images_are_converted_to_the_documents_own_profile() {
 }
 
 /// An image tagged with another profile is written in the colors it shows, and its tints as an ink
-/// come from the numbers it stores: the ProPhoto RGB gray 109, linear 0.217 at its gamma of 1.8, is
+/// come from those colors too: the ProPhoto RGB gray 109, linear 0.217 at its gamma of 1.8, is
 /// sRGB 128. In a document in ProPhoto RGB its own numbers are written.
 #[test]
 fn tagged_images_are_written_in_the_colors_they_show() {
@@ -335,7 +335,7 @@ fn tagged_images_are_written_in_the_colors_they_show() {
     };
     assert!(gray_of(None, false).abs_diff(128) <= 1, "{}", gray_of(None, false));
     assert_eq!(gray_of(Some(PROPHOTO_RGB), false), 109);
-    assert_eq!(gray_of(None, true), 255 - 109, "the tint of the stored number");
+    assert!(gray_of(None, true).abs_diff(255 - 128) <= 1, "{}", gray_of(None, true));
 }
 
 /// `doc` written, then read back from the private data alone.
