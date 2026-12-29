@@ -5321,6 +5321,20 @@ mod tests {
         }
     }
 
+    /// A stroke is unlike the one on its part's text under a matrix that stretches lines the other way, though
+    /// the two are as wide in the mean.
+    #[test]
+    fn a_stroke_stretched_another_way_is_unlike_the_one_on_the_text() {
+        let [along, across] = [[2.0, 0.0, 0.0, 0.5, 0.0, 0.0], [0.5, 0.0, 0.0, 2.0, 0.0, 0.0]].map(|m| {
+            let pen = StrokeProps { line_width: 1.0, ..StrokeProps::default() };
+            GlyphRun { stroke: Some(pen), ctm: Affine::new(m), ..glyph(0, true, true) }
+        });
+        let on_text = [along];
+        assert!(!unlike(&on_text, Some(0), &on_text[0]));
+        assert!(unlike(&on_text, Some(0), &across));
+        assert!(unlike(&on_text, None, &on_text[0]), "the text of the part has no stroke");
+    }
+
     /// How many paths each element kept holds, how many objects are written, and whether the import
     /// says it left some out.
     fn state(b: &Builder<'_>) -> (Vec<usize>, usize, bool) {
