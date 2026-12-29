@@ -342,12 +342,6 @@ impl Importer {
         self.labels.get(id).map_or(id, |label| label.name.as_str())
     }
 
-    /// The name of a top-level layer, made of the element with this id: "Layer" and its number
-    /// for one that the file gives no id.
-    pub(super) fn layer_name(&self, id: &str, index: usize) -> String {
-        if id.is_empty() || made_up(id) { format!("Layer {}", index + 1) } else { self.name_of(id).to_string() }
-    }
-
     /// Store custom IDs independently of the Layers name. IDs generated from that name
     /// should continue to follow renames.
     pub(super) fn keep_imported_id(id: &str, label: Option<&Label>, node: &mut Node) {
@@ -403,7 +397,7 @@ impl Importer {
         let mut inner = g;
         let (mut filtered, mut masked) = (false, false);
         while !self.sublayers.contains(inner.id()) {
-            let [usvg::Node::Group(child)] = inner.children() else { return None };
+            let child = self.only_group(inner)?;
             if !self.layer_wrapper(inner) || self.filter_wrappers.contains(&(inner as *const usvg::Group as usize)) {
                 return None;
             }
@@ -446,7 +440,24 @@ impl Importer {
             && g.filters().is_empty()
             && g.opacity().get() == 1.0
             && !self.is_set_to_isolate(g)
-            && matches!(g.children(), [usvg::Node::Group(_)])
+            && self.only_group(g).is_some()
+    }
+
+    /// The group in `g`, when `g` holds nothing else but paths that import leaves out. Export writes
+    /// such a path beside a masked object to widen its box.
+    fn only_group<'g>(&self, g: &'g usvg::Group) -> Option<&'g usvg::Group> {
+        let mut kept = g.children().iter().filter(|c| !matches!(c, usvg::Node::Path(p) if self.leaves_out(p)));
+        match (kept.next(), kept.next()) {
+            (Some(usvg::Node::Group(only)), None) => Some(only),
+            _ => None,
+        }
+    }
+
+    /// Whether import makes no object of path `p`. usvg calls a path without fill and stroke
+    /// invisible. Files use such paths as frames and guides, so only the ones our export marked are
+    /// objects.
+    fn leaves_out(&self, p: &usvg::Path) -> bool {
+        !p.is_visible() && !(p.fill().is_none() && p.stroke().is_none() && self.unpainted.contains(p.id()))
     }
 
     /// Does the clip path or mask with this id only mark the `<a>` it is on ([`super::prepass::prepass`])?
@@ -551,7 +562,8 @@ impl Importer {
                     && g.children().iter().all(|c| self.discarded_guide_sibling(c, names))
             }
             usvg::Node::Text(_) => true,
-            _ => false,
+            usvg::Node::Path(p) => self.leaves_out(p),
+            usvg::Node::Image(_) => false,
         }
     }
 
@@ -608,11 +620,13 @@ impl Importer {
 
     /// Check filter regions on top-level layer wrappers before choosing the layer layout.
     pub(super) fn check_layer_filters(&mut self, art: &[usvg::Node], base: Affine) -> Result<(), SvgError> {
-        if !art.iter().any(|c| matches!(c, usvg::Node::Group(g) if self.wrapped_top_layer(g).is_some_and(|(_, filtered)| filtered))) {
+        let filtered = |c: &&usvg::Node| matches!(c, usvg::Node::Group(g) if self.wrapped_top_layer(g).is_some_and(|(_, filtered)| filtered));
+        let wrappers: Vec<&usvg::Node> = art.iter().filter(filtered).collect();
+        if wrappers.is_empty() {
             return Ok(());
         }
         self.observe_filters(|im| {
-            for c in art {
+            for c in wrappers {
                 drop(im.node(c, base));
             }
         })
@@ -889,8 +903,10 @@ impl Importer {
                 inner.appearance.effects = effects;
                 children = vec![Arc::new(inner)];
             }
-            let children = self.clipped(cp, ts, children, &label)?;
-            self.named(id, NodeKind::Group { children, clip: true })?
+            // A clip path with no shape shows nothing: only a reserved layer stays, empty.
+            let children = self.clipped(cp, ts, children, &label).or_else(|| self.guide_layers.contains(g.id()).then(Vec::new))?;
+            let clip = !children.is_empty();
+            self.named(id, NodeKind::Group { children, clip })?
         } else {
             if children.is_empty() && !self.guide_layers.contains(g.id()) {
                 return None;
@@ -1451,9 +1467,7 @@ impl Importer {
 
     /// The object path `p` makes under transform `acc`; `None` for one that isn't shown.
     pub(super) fn path(&mut self, p: &usvg::Path, acc: Affine) -> Option<Node> {
-        // usvg calls a path without fill and stroke invisible. Files use such paths as frames and guides,
-        // so only the ones our export marked are objects.
-        if !p.is_visible() && !(p.fill().is_none() && p.stroke().is_none() && self.unpainted.contains(p.id())) {
+        if self.leaves_out(p) {
             return None;
         }
         let ellipse = if self.ellipses.contains(p.id()) { drawn_ellipse(p.data()) } else { None };

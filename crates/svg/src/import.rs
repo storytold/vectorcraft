@@ -504,6 +504,7 @@ fn import_after(
     }
     let background_layer = if layer_mode(&im, art) {
         im.doc.layers.clear();
+        let mut names = layers::layer_names(&im, art, is_layer).into_iter();
         let mut loose = vec![];
         for c in art {
             let usvg::Node::Group(g) = c else { continue };
@@ -518,7 +519,7 @@ fn import_after(
                 }
                 continue;
             }
-            let Some(mut l) = layers::top_layer(&mut im, c, g, base) else {
+            let Some(mut l) = layers::top_layer(&mut im, c, g, base, names.next().unwrap_or_default()) else {
                 return Err(im.error.unwrap_or(SvgError::TooLarge(im.max_nodes)));
             };
             im.add_unclipped(&mut l, 0, std::mem::take(&mut loose));

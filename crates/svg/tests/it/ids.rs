@@ -183,14 +183,23 @@ fn layers_that_fade_or_blend_come_back_as_layers() {
     top.blend = BlendMode::Multiply;
     Arc::make_mut(&mut top.children_mut().unwrap()[0]).blend = BlendMode::Screen;
     d.layers.push(Arc::new(top));
+    let mut empty = Node::layer(d.alloc_id(), "Empty", LayerColor::Preset(0));
+    empty.opacity = 0.25;
+    empty.blend = BlendMode::Screen;
+    d.layers.push(Arc::new(empty));
+    let mut empty = masked_layer(&mut d, 130.0, "Empty masked");
+    empty.children_mut().unwrap().clear();
+    d.layers.push(Arc::new(empty));
 
     for (object_ids, expected_names) in [
-        (ObjectIds::LayerNames, ["Layer 1", "Half", "Multiplied", "Shadow", "Masked"]),
-        (ObjectIds::Minimal, ["Layer 1", "Layer 2", "Layer 3", "Layer 4", "Layer 5"]),
+        (ObjectIds::LayerNames, ["Layer 1", "Half", "Multiplied", "Shadow", "Masked", "Empty", "Empty masked"]),
+        (ObjectIds::Minimal, ["Layer 1", "Layer 2", "Layer 3", "Layer 4", "Layer 5", "Layer 6", "Layer 7"]),
     ] {
         let svg = export(&d, &ExportOptions { object_ids, ..Default::default() });
         let back = import(&svg).unwrap();
-        assert_eq!(outline(&back), "L[o L[o]] L[o] L[o] L[o] L[o]", "{svg}");
+        assert_eq!(outline(&back), "L[o L[o]] L[o] L[o] L[o] L[o] L[] L[]", "{svg}");
+        assert_eq!((back.layers[5].opacity, back.layers[5].blend), (0.25, BlendMode::Screen), "{svg}");
+        assert!(back.layers[6].extras().mask.is_some(), "{svg}");
         assert_eq!(back.layers.iter().map(|l| l.name.as_deref().unwrap()).collect::<Vec<_>>(), expected_names, "{svg}");
         assert_eq!(back.layers[1].opacity, 0.5);
         assert_eq!(back.layers[2].blend, BlendMode::Multiply);
@@ -203,6 +212,70 @@ fn layers_that_fade_or_blend_come_back_as_layers() {
             assert!(layer.extras().mask.is_some(), "{svg}");
         }
     }
+}
+
+/// Export writes an unpainted rectangle beside a masked object that holds a shadow. It does not keep a
+/// masked layer or sublayer from coming back.
+#[test]
+fn masked_layers_that_hold_a_shadow_come_back_as_layers() {
+    let mut d = Document::new(200.0, 200.0);
+    let shadowed = |d: &mut Document, x: f64, name: &str| {
+        let mut layer = masked_layer(d, x, name);
+        Arc::make_mut(&mut layer.children_mut().unwrap()[0]).appearance.effects.push(Effect {
+            id: "stylize.dropShadow".into(),
+            params: serde_json::json!({"x": 2, "y": 0, "blur": 2, "mode": "normal"}),
+            visible: true,
+        });
+        layer
+    };
+    let sub = shadowed(&mut d, 10.0, "Sub");
+    d.insert(Some(d.layers[0].id), usize::MAX, sub).unwrap();
+    let top = shadowed(&mut d, 60.0, "Top");
+    d.layers.push(Arc::new(top));
+
+    let svg = export(&d, &ExportOptions::default());
+    assert_eq!(svg.matches("visibility=\"hidden\"").count(), 2, "{svg}");
+    let back = import(&svg).unwrap();
+    assert_eq!(outline(&back), "L[L[o]] L[o]", "{svg}");
+    for layer in [&back.layers[0].children().unwrap()[0], &back.layers[1]] {
+        assert!(layer.extras().mask.is_some(), "{svg}");
+    }
+}
+
+/// A clip path whose shape is clipped away shows nothing of a layer. The layer stays, empty, with its
+/// opacity and blend mode.
+#[test]
+fn a_layer_clipped_to_nothing_keeps_its_opacity() {
+    let svg = r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+        <defs>
+            <clipPath id="Far"><rect x="50" width="5" height="5"/></clipPath>
+            <clipPath id="Nothing"><rect width="5" height="5" clip-path="url(#Far)"/></clipPath>
+        </defs>
+        <g id="First"><rect width="10" height="10"/></g>
+        <g id="Half" data-vc-layer="layer" opacity="0.5" clip-path="url(#Nothing)"><rect width="10" height="10"/></g>
+    </svg>"##;
+    let back = import(svg).unwrap();
+    assert_eq!(outline(&back), "L[o] L[]");
+    let half = &back.layers[1];
+    assert_eq!((half.name.as_deref(), half.opacity, half.clips()), (Some("Half"), 0.5, false));
+}
+
+/// A layer without an id takes no name that another layer has in the file, so a saved guide goes to
+/// the layer it names.
+#[test]
+fn numbered_layers_skip_the_names_in_the_file() {
+    let svg = r#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100">
+        <metadata><vc:settings xmlns:vc="urn:vectorcraft:editing">
+            <vc:guide orientation="vertical" position="12" layer="Layer 1"/>
+        </vc:settings></metadata>
+        <g data-vc-layer="layer"><rect width="10" height="10"/></g>
+        <g id="a" data-name="Layer 1"><rect x="15" width="10" height="10"/></g>
+        <g data-vc-layer="layer"><rect x="30" width="10" height="10"/></g>
+    </svg>"#;
+    let back = import(svg).unwrap();
+    let named: Vec<Option<&str>> = back.layers.iter().map(|l| l.name.as_deref()).collect();
+    assert_eq!(named, [Some("Layer 2"), Some("Layer 1"), Some("Layer 3")]);
+    assert_eq!(back.ruler_guides()[0].layer, Some(back.layers[1].id));
 }
 
 #[test]

@@ -76,32 +76,65 @@ pub(super) fn retain_top_guide_layers(
     max_depth: usize,
     is_layer: impl Fn(&Importer, &usvg::Node) -> bool,
 ) {
-    let mut index = 0;
+    let mut layer_names = layer_names(im, art, &is_layer).into_iter();
     for c in art {
         let usvg::Node::Group(g) = c else { continue };
         if !is_layer(im, c) {
             continue;
         }
         let Some(layer) = im.reads_as_layer(g) else { continue };
-        names.remove(im.layer_name(layer.id(), index).as_str());
-        index += 1;
+        if let Some(name) = layer_names.next() {
+            names.remove(name.as_str());
+        }
         im.retain_guide_layers(layer, names, 1, max_depth);
     }
 }
 
-/// The next top-level layer of the document, made of `c`, which is group `g`. One that does more than
-/// hold or clip its art is converted with its appearance before promotion. `None`
-/// past the limits of the import.
-pub(super) fn top_layer(im: &mut Importer, c: &usvg::Node, g: &usvg::Group, base: Affine) -> Option<Node> {
+/// The names of the top-level layers in `art`, in order. One that the file gives no id is "Layer" and
+/// its number, or the next number that no top-level layer has for its name.
+pub(super) fn layer_names(im: &Importer, art: &[usvg::Node], is_layer: impl Fn(&Importer, &usvg::Node) -> bool) -> Vec<String> {
+    let mut ids: Vec<&str> = vec![];
+    for c in art {
+        if let usvg::Node::Group(g) = c
+            && is_layer(im, c)
+            && let Some(layer) = im.reads_as_layer(g)
+        {
+            ids.push(layer.id());
+        }
+    }
+    let unnamed = |id: &str| id.is_empty() || made_up(id);
+    let taken: HashSet<&str> = ids.iter().filter(|id| !unnamed(id)).map(|id| im.name_of(id)).collect();
+    let mut number = 0;
+    let mut names = Vec::with_capacity(ids.len());
+    for (index, id) in ids.iter().enumerate() {
+        if !unnamed(id) {
+            names.push(im.name_of(id).to_string());
+            continue;
+        }
+        number = index.max(number) + 1;
+        while taken.contains(format!("Layer {number}").as_str()) {
+            number += 1;
+        }
+        names.push(format!("Layer {number}"));
+    }
+    names
+}
+
+/// The next top-level layer of the document, called `name` and made of `c`, which is group `g`. One
+/// that does more than hold or clip its art is converted with its appearance before promotion, also
+/// when it is empty. `None` past the limits of the import.
+pub(super) fn top_layer(im: &mut Importer, c: &usvg::Node, g: &usvg::Group, base: Affine, name: String) -> Option<Node> {
     let layer = im.reads_as_layer(g)?;
-    let name = im.layer_name(layer.id(), im.doc.layers.len());
     let color = LayerColor::Preset((im.doc.layers.len() % vectorcraft_doc::LAYER_COLORS.len()) as u8);
-    if (!std::ptr::eq(layer, g) || !im.only_clips(g))
-        && let Some(mut l) = im.node(c, base)
-        && promote(&mut l, color)
-    {
-        l.name = Some(name);
-        return Some(l);
+    if !std::ptr::eq(layer, g) || !im.only_clips(g) {
+        // Conversion drops an empty group that is not reserved.
+        im.guide_layers.insert(layer.id().to_string());
+        if let Some(mut l) = im.node(c, base)
+            && promote(&mut l, color)
+        {
+            l.name = Some(name);
+            return Some(l);
+        }
     }
     let ts = base * aff(g.transform());
     let mut art = im.children(g, ts);
