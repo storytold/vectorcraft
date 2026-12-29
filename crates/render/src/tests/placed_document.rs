@@ -859,6 +859,28 @@ fn an_export_draws_a_tile_again_once_a_file_in_it_can_be_read() {
     assert_ne!(render(&d, false).pixel(50, 30), [255; 4], "the file's art");
 }
 
+/// Canvas frames that read files at once, as in the browser, share a pattern tile that shows the
+/// preview of a file that can't be read. An export draws the tile for itself.
+#[test]
+fn canvas_frames_that_read_at_once_keep_a_tile_with_an_unread_file() {
+    let _serial = serial();
+    vectorcraft_doc::placed_document::set_file_reader(read_draft_files_again);
+    LATER_BACK.store(false, std::sync::atomic::Ordering::SeqCst);
+    let d = tiled_placed("nested-tile-at-once", "places-moved later-back-tile-at-once");
+    let frame = || {
+        let _reads = placed_document::CanvasReads::frame(true, false);
+        render(&d, false).pixel(50, 30)
+    };
+    let before = crate::pattern::tiles_drawn();
+    assert_eq!(frame(), [255; 4], "the preview");
+    let drawn = crate::pattern::tiles_drawn();
+    assert!(drawn > before, "the first frame draws the tile");
+    assert_eq!(frame(), [255; 4], "the preview again");
+    assert_eq!(crate::pattern::tiles_drawn(), drawn, "the next frame uses the tile that was kept");
+    assert_eq!(render(&d, false).pixel(50, 30), [255; 4], "the preview in an export");
+    assert!(crate::pattern::tiles_drawn() > drawn, "the export draws the tile again");
+}
+
 #[test]
 fn kept_halftone_dots_show_a_nested_file_that_can_be_read_after_the_pause() {
     let _serial = serial();

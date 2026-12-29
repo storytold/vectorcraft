@@ -6958,26 +6958,31 @@ fn linked_pages_open_with_previews_in_the_color_settings_in_force() {
 }
 
 /// A linked CMYK file shown by one object through the document's profile and by another through its
-/// own is saved with a preview for each, so that both show their colors once the file is gone.
+/// own is saved, packaged and kept for recovery with a preview for each, so that both show their colors
+/// once the file is gone.
 #[test]
 fn a_file_linked_through_two_profiles_is_saved_with_a_preview_for_each() {
+    use vectorcraft_engine::cmd::recovery::MemoryStore;
     let _g = settings();
     let _reset = ColorSettingsReset { profile: None, paths: vec![] };
     let dir = fresh_dir("linked-two-profiles");
     let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
     let magenta = [0.0, 1.0, 0.0, 0.0];
     let rgb8 = |c: [f32; 3]| c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as i32);
-    let mut s = session();
     let working = cms::working();
     let (own, plain) = (rgb8(working.with_cmyk_icc(&icc).unwrap().cmyk_to_srgb(magenta, false)), rgb8(working.cmyk_to_srgb(magenta, false)));
     assert!(!near_rgb(own, plain), "the profiles differ: {own:?}, {plain:?}");
     let path = dir.join("magenta.tif");
     std::fs::write(&path, cmyk_tiff(300, [0, 255, 0, 0], Some(&icc))).unwrap();
-    for policy in ["preserveNumbers", "preserveEmbedded"] {
-        exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": policy}));
-        exec(&mut s, "file.place", json!({"path": path.to_str().unwrap(), "link": true}));
-    }
-    assert_eq!(s.doc().unwrap().doc.images.len(), 1, "both objects show one stored file");
+    let linked_twice = || {
+        let mut s = session();
+        for policy in ["preserveNumbers", "preserveEmbedded"] {
+            exec(&mut s, "edit.colorSettings", json!({"cmykPolicy": policy}));
+            exec(&mut s, "file.place", json!({"path": path.to_str().unwrap(), "link": true}));
+        }
+        assert_eq!(s.doc().unwrap().doc.images.len(), 1, "both objects show one stored file");
+        s
+    };
     // Whether each object shows the inks through the file's profile, with the middle of its preview.
     let previews = |s: &Session| {
         let images = &s.doc().unwrap().doc.images;
@@ -6992,9 +6997,26 @@ fn a_file_linked_through_two_profiles_is_saved_with_a_preview_for_each() {
         shown.sort_unstable();
         shown
     };
+    let check = |s: &Session, case: &str| {
+        let shown = previews(s);
+        assert_eq!(shown.len(), 2, "{case}");
+        for ((through_own, color), (want_own, want)) in shown.into_iter().zip([(false, plain), (true, own)]) {
+            assert_eq!(through_own, want_own, "{case}");
+            assert!(near_rgb(color, want), "{case}, own profile: {want_own}: {color:?}, not {want:?}");
+        }
+    };
+    let store = std::sync::Arc::new(MemoryStore::default());
+    let mut lost = linked_twice();
+    lost.recovery.set_store(store.clone());
+    exec(&mut lost, "file.recovery.save", json!({}));
+    drop(lost);
+
+    let mut s = linked_twice();
     let document = dir.join("two.vectorcraft");
-    let document = document.to_str().unwrap();
     exec(&mut s, "file.saveAs", json!({"path": document}));
+    let package = json!({"folder": &*dir, "name": "packed", "copyLinks": false, "copyFonts": false, "report": false});
+    exec(&mut s, "file.package", package);
+    let packaged = dir.join("packed").join("two.vectorcraft");
     assert_eq!(s.doc().unwrap().doc.images.len(), 1, "saving leaves the open document as it is");
     let away = dir.join("away.tif");
     for gone in [true, false] {
@@ -7003,13 +7025,16 @@ fn a_file_linked_through_two_profiles_is_saved_with_a_preview_for_each() {
         } else {
             std::fs::rename(&away, &path).unwrap();
         }
-        let mut opened = session();
-        exec(&mut opened, "document.open", json!({"path": document}));
-        let shown = previews(&opened);
-        assert_eq!(shown.len(), 2, "gone: {gone}");
-        for ((through_own, color), (want_own, want)) in shown.into_iter().zip([(false, plain), (true, own)]) {
-            assert_eq!(through_own, want_own, "gone: {gone}");
-            assert!(near_rgb(color, want), "gone: {gone}, own profile: {want_own}: {color:?}, not {want:?}");
+        for (case, file) in [("saved", &document), ("packaged", &packaged)] {
+            let mut opened = session();
+            exec(&mut opened, "document.open", json!({"path": file}));
+            check(&opened, &format!("{case}, gone: {gone}"));
+        }
+        if gone {
+            let mut recovered = session();
+            recovered.recovery.set_store(store.clone());
+            exec(&mut recovered, "file.recovery.restore", json!({}));
+            check(&recovered, "recovered");
         }
     }
 }

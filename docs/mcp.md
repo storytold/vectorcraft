@@ -4998,8 +4998,11 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   `profileChoice` or the answer to its question assigns it another CMYK profile than they went through. When a file
   can't be decoded again, for example for lack of memory, or only the merged image of a PSD or PSB file opened with its
   layers can, the inks converted to RGB keep the colors they were last read with, its layers stay, and it opens with a
-  warning. A CDR, FreeHand, Affinity, SVG, EPS or PostScript drawing or a Word file with images whose inks were
-  converted to RGB when it was read is decoded again the same way. Such a drawing or Word file of more than 64 MB that
+  warning. The pages of a PDF opened with `linkPages` are read again, with new previews, when the working RGB or CMYK
+  space, the intent or the black point compensation changed before the document opens, and when `profileChoice` or the
+  answer to its question assigns the document another profile. When a preview can't be made again, the pages keep the
+  previews they had, with the same warning. A CDR, FreeHand, Affinity, SVG, EPS or PostScript drawing or a Word file
+  with images whose inks were converted to RGB when it was read is decoded again the same way. Such a drawing or Word file of more than 64 MB that
   was read from disk in parts is not kept in memory for that. If it was changed or removed by then, it keeps the
   colors it was last read with, with the same warning. A change shows in the file's length, its times or, on macOS and
   Linux, which file is at its path. An edit in place that keeps the length and puts the modification time back is not
@@ -5016,7 +5019,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   colors it was first read in. A placed document is read again too when it shows such inks, so each open
   document shows the same file in its own colors. While a file that the placed document links to can't be read,
   it keeps the colors it was read in. Once a read finds that file, the canvas draws the placed document again.
-  Changed settings don't make its stored preview again, also when its file can be read. So a document saved without
+  Except for the pages of a PDF being opened with `linkPages`, changed settings don't make its stored preview again,
+  also when its file can be read. So a document saved without
   its linked files and opened again can show a placed document on the canvas in the colors its preview was made in.
   The inks of a file that a document links to go through that document's own settings also when
   `file.recovery.restore` opens it, or when it is the New Document profile `file.new` starts with, whatever document is

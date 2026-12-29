@@ -518,8 +518,12 @@ thread_local! {
     /// The outermost placed file that this thread is drawing inside, by the key that the document
     /// drawn shows it by.
     static HOST: RefCell<Option<String>> = const { RefCell::new(None) };
-    /// Whether this thread draws or measures a canvas frame ([`CanvasReads`]).
+    /// Whether this thread draws or measures a canvas frame whose exact reads go to a worker
+    /// ([`CanvasReads`]).
     static CANVAS: Cell<bool> = const { Cell::new(false) };
+    /// Whether this thread draws or measures a canvas frame, also one that reads files at once, as in
+    /// the browser ([`CanvasReads::frame`]).
+    static CANVAS_FRAME: Cell<bool> = const { Cell::new(false) };
     /// [`stand_ins`].
     static STAND_INS: Cell<u64> = const { Cell::new(0) };
     /// How many [`CanvasReads`] are alive on this thread.
@@ -544,13 +548,23 @@ pub(crate) struct CanvasReads {
     later: bool,
     /// Whether what was drawn before was for a later canvas frame ([`Self::for_canvas`]).
     for_canvas: bool,
+    /// Whether what was drawn before was a canvas frame ([`Self::frame`]).
+    canvas_frame: bool,
 }
 
 impl CanvasReads {
     /// Defers reads for a native canvas frame ([`RenderOptions::progressive_placed`]) and
     /// inherits deferral from the enclosing frame.
     pub(crate) fn of(opts: &RenderOptions) -> Self {
-        Self::set(reads_later() || (opts.progressive_placed && !cfg!(target_arch = "wasm32")))
+        Self::frame(opts.progressive_placed, !cfg!(target_arch = "wasm32"))
+    }
+
+    /// For a canvas frame when `progressive`, whose reads go to a worker when it `defers` them. What
+    /// is drawn inside a canvas frame belongs to it.
+    pub(crate) fn frame(progressive: bool, defers: bool) -> Self {
+        let reads = Self::set(reads_later() || (progressive && defers));
+        CANVAS_FRAME.set(reads.canvas_frame || progressive);
+        reads
     }
 
     fn set(later: bool) -> Self {
@@ -560,7 +574,7 @@ impl CanvasReads {
             TRIED.with_borrow_mut(HashSet::clear);
             RENDERS.set(RENDERS.get().wrapping_add(1));
         }
-        Self { later: CANVAS.replace(later), for_canvas: FOR_CANVAS.get() }
+        Self { later: CANVAS.replace(later), for_canvas: FOR_CANVAS.get(), canvas_frame: CANVAS_FRAME.get() }
     }
 
     /// Reads files at once for a bitmap or a file that a canvas frame asked for. A file that could not
@@ -576,13 +590,18 @@ impl Drop for CanvasReads {
     fn drop(&mut self) {
         CANVAS.set(self.later);
         FOR_CANVAS.set(self.for_canvas);
+        CANVAS_FRAME.set(self.canvas_frame);
         READ_SCOPES.set(READ_SCOPES.get().saturating_sub(1));
     }
 }
 
 /// Whether the render on this thread, which reads files at once, reads `p`'s file (`blob`) again when
-/// the last read could not read it or a file placed in it: once in each render.
+/// the last read could not read it or a file placed in it: once in each render. A canvas frame that
+/// reads files at once does not, since that would read it in every frame.
 fn tries_again(p: &PlacedDocument) -> bool {
+    if CANVAS_FRAME.get() && !FOR_CANVAS.get() {
+        return false;
+    }
     let first = READ_SCOPES.get() == 0 || TRIED.with_borrow_mut(|tried| tried.insert(unread_key(p)));
     first && holds_unreadable(p)
 }
@@ -1362,8 +1381,8 @@ pub(crate) struct TileReads(bool, u64, Option<u64>);
 
 /// The [`TileReads`] of a tile whose draw begins now.
 pub(crate) fn tile_reads() -> TileReads {
-    let render = (!reads_later() && !FOR_CANVAS.get()).then(|| RENDERS.get());
-    TileReads(reads_later(), pauses_ended(), render)
+    let canvas = reads_later() || CANVAS_FRAME.get() || FOR_CANVAS.get();
+    TileReads(reads_later(), pauses_ended(), if canvas { None } else { Some(RENDERS.get()) })
 }
 
 /// A tile with unread files is out of date when a file can be shown, a pause ends, or the read mode
@@ -2369,6 +2388,32 @@ mod tests {
         assert_eq!(step(1e-9), Some(MIN_STEP));
         assert_eq!(step(f64::NAN), None);
         assert_eq!(step(0.0), None);
+    }
+
+    /// Each render outside a canvas frame reads a file that could not be read again once. A canvas
+    /// frame that reads files at once, as in the browser, does not read it again.
+    #[test]
+    fn only_a_render_outside_a_canvas_frame_tries_an_unreadable_file_again() {
+        let p = PlacedDocument {
+            link: vectorcraft_doc::LinkInfo::new("/art/tried-again.vectorcraft"),
+            key: "tried-again".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 40.0,
+            height: 20.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let tries = |canvas: bool| {
+            let _reads = CanvasReads::frame(canvas, false);
+            [tries_again(&p), tries_again(&p)]
+        };
+        assert_eq!(tries(false), [false; 2], "nothing is known of the file");
+        lock(&FILE_READS).insert(unread_key(&p), FileReads { failed: true, ..FileReads::default() });
+        for _ in 0..2 {
+            assert_eq!(tries(false), [true, false], "once in each render");
+            assert_eq!(tries(true), [false; 2], "a canvas frame");
+        }
     }
 
     /// A file placed in other files is told of under the key of the one the document holds.
