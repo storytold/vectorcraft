@@ -443,6 +443,11 @@ impl Exporter<'_> {
         self.out.device_cmyk() && self.image_left_out.is_none()
     }
 
+    /// Whether dithered Gray gradients must keep their channels equal for CMYK output.
+    fn shares_gray_noise(&self) -> bool {
+        self.grays_are_ink() || (self.image_left_out.is_none() && self.convert && self.out.blends_cmyk(false))
+    }
+
     /// `c`, as [`Self::page_color`] gives it, or its black ink when it is a gray that is written so
     /// ([`Self::grays_are_ink`]).
     pub(super) fn gray_ink(&self, c: Color) -> Color {
@@ -2286,7 +2291,7 @@ impl Exporter<'_> {
         };
         let pixels = if self.convert { self.out.pixels() } else { None };
         let grays = only_grays(&g.gradient);
-        if grays && self.grays_are_ink() {
+        if grays && self.shares_gray_noise() {
             share_noise(&mut raster.rgba);
         }
         let keeps_rgb = self.keeps_neutral_rgb() && !grays;
@@ -2485,7 +2490,7 @@ impl Exporter<'_> {
                     None => shown.pixels(bounds, area, cols, rows, fill, &|c| c.to_rgb()).flatten().collect(),
                 };
                 let grays = field.as_ref().map_or_else(|| only_grays(&shown.gradient), |(field, _)| field.model() == Some(Model::Gray));
-                if !freeform && grays && self.grays_are_ink() {
+                if !freeform && grays && self.shares_gray_noise() {
                     share_noise(&mut rgba);
                 }
                 let pixels = if self.convert { self.out.pixels() } else { None };
@@ -2503,7 +2508,7 @@ impl Exporter<'_> {
     /// profile, as that of a gray fill does.
     fn ink_image(&mut self, inks: Vec<u8>, alpha: Vec<u8>, (cols, rows): (u16, u16), (colors, grays): (&[u8], bool)) -> Option<krilla::image::Image> {
         let (out, interpolate) = (self.out.clone(), self.interpolate);
-        let black_alone = grays && inks.as_chunks::<4>().0.iter().all(|[c, m, y, _]| [*c, *m, *y] == [0; 3]);
+        let black_alone = grays && inks.as_chunks::<4>().0.iter().zip(&alpha).all(|([c, m, y, _], &a)| a == 0 || [*c, *m, *y] == [0; 3]);
         let convert = if self.convert { out.cmyk_pixels() } else { None };
         let convert = convert.filter(|pixels| !(black_alone && pixels.keeps_inks()));
         let (width, height) = (u32::from(cols), u32::from(rows));

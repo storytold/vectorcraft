@@ -29,9 +29,8 @@ pub(super) struct OverprintingTiles {
     pub(super) files: BTreeSet<String>,
 }
 
-/// `doc` with copies of the patterns that overprinting fills and strokes paint with, those in placed
-/// files and in the art of brushes included, and of the placed files in their tiles; `None` when no
-/// fill or stroke overprints with a pattern.
+/// `doc` with copies of overprinting patterns, including ones in placed files and brush art, and
+/// of the placed files in their tiles. `None` when no copy is made.
 pub(super) fn overprinting_tiles(doc: &Document) -> Option<(Document, OverprintingTiles)> {
     if doc.patterns.is_empty() {
         return None;
@@ -63,7 +62,7 @@ pub(super) fn overprinting_tiles(doc: &Document) -> Option<(Document, Overprinti
         taken,
         pending: vec![],
         left: MAX_INSTANCE_ART,
-        stamps_left: MAX_INSTANCE_ART,
+        stamp_symbols: BTreeSet::new(),
         files: BTreeMap::new(),
         pending_files: vec![],
         brushes: BrushLookup::default(),
@@ -188,8 +187,8 @@ struct Copies<'a> {
     pending: Vec<PatternDef>,
     /// Objects that the symbol instances in the tiles may still draw.
     left: usize,
-    /// Objects that may still be looked at for the symbol instances in the art of brushes.
-    stamps_left: usize,
+    /// Symbols already checked for patterns in overprinting brush art.
+    stamp_symbols: BTreeSet<&'a str>,
     /// The key of the copy of each placed file used so far.
     files: BTreeMap<String, String>,
     /// The keys of those files and copies whose art hasn't been looked at yet, and that art.
@@ -270,24 +269,33 @@ impl Copies<'_> {
         if self.stamped.insert((st.brush_placement.clone(), st.brush.clone(), all))
             && let Some(brush) = self.brushes.stroke(self.doc, st)
         {
-            std::mem::swap(&mut self.left, &mut self.stamps_left);
-            brush.art().into_iter().for_each(|art| self.stamp(art, all, 0));
-            std::mem::swap(&mut self.left, &mut self.stamps_left);
+            brush.art().into_iter().for_each(|art| self.stamp(art, all));
         }
     }
 
     /// [`Self::brush`] for the art `n` of a brush.
-    fn stamp(&mut self, n: &Node, all: bool, depth: usize) {
-        if all && let Some(art) = self.symbol(n, depth) {
-            return self.stamp(&art, all, depth + 1);
-        }
-        for (name, overprint) in patterns(n) {
-            if overprint || all {
-                self.copy(name);
+    fn stamp(&mut self, n: &Node, all: bool) {
+        let mut pending = vec![n];
+        while let Some(n) = pending.pop() {
+            if all && let NodeKind::SymbolInstance { symbol, .. } = &n.kind {
+                for paint in super::plates::override_paints(n) {
+                    if let Paint::Pattern { pattern, .. } = paint {
+                        self.copy(pattern);
+                    }
+                }
+                if let Some((&name, &(art, _))) = self.symbols.get_key_value(symbol.as_str())
+                    && self.stamp_symbols.insert(name)
+                {
+                    pending.push(art);
+                }
+                continue;
             }
-        }
-        for c in n.children().into_iter().flatten() {
-            self.stamp(c, all, depth);
+            for (name, overprint) in patterns(n) {
+                if overprint || all {
+                    self.copy(name);
+                }
+            }
+            pending.extend(n.children().into_iter().flatten().rev().map(Arc::as_ref));
         }
     }
 

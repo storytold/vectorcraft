@@ -1736,6 +1736,29 @@ fn gray_stops_are_black_ink_beside_device_cmyk_colors() {
     assert_eq!(icc_profiles(&r.bytes).iter().map(|p| p.0).collect::<Vec<_>>(), [3], "an RGB shading");
 }
 
+#[test]
+fn a_dithered_gray_contour_stays_gray_with_a_cmyk_destination() {
+    dithered_gray_image_in_cmyk_output(ColorMode::Cmyk, GradientKind::Contour);
+}
+
+#[test]
+fn a_dithered_gray_ramp_in_an_rgb_document_stays_gray_with_a_cmyk_destination() {
+    dithered_gray_image_in_cmyk_output(ColorMode::Rgb, GradientKind::Linear);
+}
+
+fn dithered_gray_image_in_cmyk_output(mode: ColorMode, kind: GradientKind) {
+    let mut d = ramp(mode, Color::gray(0.9), Color::gray(0.25));
+    d.color_profiles.cmyk = Some(cms::FOGRA52_CMYK.into());
+    let id = d.layers[0].children().unwrap()[0].id;
+    let Paint::Gradient(g) = d.node_mut(id).unwrap().appearance.items[0].paint_mut() else { panic!("a gradient") };
+    (g.gradient.kind, g.gradient.dither) = (kind, true);
+    let r = standard_pdf(&d, json!({"output": {"conversion": "destination", "destination": cms::FOGRA51_CMYK}}));
+    let t = String::from_utf8_lossy(&r.bytes);
+    let mut images = t.split("/Subtype/Image").skip(1).peekable();
+    assert!(images.peek().is_some(), "{t}");
+    assert!(images.all(|i| i.split("stream").next().unwrap().contains("/ColorSpace/DeviceGray")), "{t}");
+}
+
 /// A gray image without a profile is DeviceGray beside DeviceCMYK colors, which prints with black
 /// alone. One that carries a gray profile keeps it, and files that tag CMYK colors tag both.
 #[test]

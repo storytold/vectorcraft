@@ -20,11 +20,13 @@ use vectorcraft_doc::overprint::{
 use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
 use vectorcraft_doc::repeater_template::template_name_in;
 use vectorcraft_doc::separated::{InkPlate, PlatesStopped, Separated};
-use vectorcraft_doc::swatches::{node_paints, override_paints};
+use vectorcraft_doc::swatches::node_paints;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, CopiedArtIds, Document, ImageBlob, MeshCorner, Node, NodeKind, PatternDef, PlacedDocument,
     SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE, SYMBOL_PIXEL_ALIGNED, SYMBOL_REGISTRATION, SYMBOL_SIZES, StrokeLayer, Symbol, cancel,
 };
+
+pub(super) use vectorcraft_doc::swatches::override_paints;
 
 use super::depth::{drawn_inline_symbols, drawn_nodes};
 use super::{DEFAULT_FREQUENCY, InkSettings, OutputMode, PrintInk, PrintSettings, overprint_black_spots};
