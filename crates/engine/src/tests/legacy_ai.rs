@@ -599,6 +599,114 @@ fn expand_keeps_the_one_paint_of_a_fifth_pattern() {
     assert!(same_halves(after, before), "{after:?}, not {before:?}");
 }
 
+/// [`colorized_pattern_over_blue`] with the square filled with a pattern whose 32 pt tile holds only a
+/// green "H", as `edit` changes it.
+fn type_pattern_over_blue(edit: impl FnOnce(&mut vectorcraft_doc::Node)) -> (Session, vectorcraft_doc::NodeId) {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{CharStyle, Node, NodeKind, PatternDef, TextObject};
+
+    let mut s = colorized_pattern_over_blue();
+    let square = pattern_square(&s);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let style = CharStyle { font_style: "Bold".into(), size: 40.0, fill: Paint::solid(Color::rgb(0.0, 1.0, 0.0)), ..Default::default() };
+    let text = TextObject::point(craft_geom::Point::new(2.0, 30.0), "H", style);
+    let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+    edit(&mut text);
+    let tile = craft_geom::Rect::new(0.0, 0.0, 32.0, 32.0);
+    d.patterns.push(PatternDef { tile, ..PatternDef::new("Type", vec![std::sync::Arc::new(text)]) });
+    *d.node_mut(square).unwrap().appearance.items[0].paint_mut() = vectorcraft_doc::pattern::pattern_paint("Type");
+    (s, square)
+}
+
+/// Type at 50% opacity as the only see-through art in a pattern tile, and in the fourth of nested tiles.
+#[test]
+fn pdf13_flattens_see_through_type_in_a_pattern_tile() {
+    for around in [0, 3] {
+        let (mut s, square) = type_pattern_over_blue(|text| text.opacity = 0.5);
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        nest_square_pattern(d, square, around);
+        let tile = craft_geom::Rect::new(64.0, 64.0, 96.0, 96.0);
+        let canvas = vectorcraft_render::Renderer::new().render_region(d, tile, 1.0, true);
+        // Half green over blue, away from the edges of the letter.
+        let mixed = |p: [u8; 4]| p[0] <= 4 && p[1].abs_diff(128) <= 4 && p[2].abs_diff(128) <= 4;
+        let inside = (0..32).flat_map(|y| (1..31).map(move |x| (x, y))).find(|&(x, y)| (x - 1..=x + 1).all(|x| mixed(canvas.pixel(x, y))));
+        let (x, y) = inside.unwrap_or_else(|| panic!("{around} patterns around: the letter shows the blue square below it"));
+        assert!(crate::cmd::flatten::flatten_document(d, &crate::cmd::FlattenOptions::default()).unwrap().is_some(), "{around} patterns around");
+
+        let r = s.execute("document.exportPdf", &json!({"compatibility": "1.3"})).unwrap();
+
+        let page = vectorcraft_pdf::import(&vectorcraft_format::base64_decode(r["dataBase64"].as_str().unwrap()).unwrap()).unwrap();
+        let written = vectorcraft_render::Renderer::new().render_region(&page, tile, 1.0, true).pixel(x, y);
+        assert!(mixed(written), "{around} patterns around: {written:?}, not {:?}", canvas.pixel(x, y));
+    }
+}
+
+#[test]
+fn a_pattern_tile_counts_the_transparency_that_its_type_draws() {
+    use vectorcraft_color::{BlendMode, Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+    use vectorcraft_doc::{Appearance, Node, NodeKind, TextKind, TextObject};
+
+    fn text(n: &mut Node) -> &mut TextObject {
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t
+    }
+    fn frame(n: &mut Node, look: Appearance) {
+        let t = text(n);
+        t.runs[0].text.clear();
+        t.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, -20.0, 20.0, 0.0)) };
+        t.type_path_paint = Some(Box::new(look));
+    }
+    fn filled_frame(n: &mut Node, opacity: f32) {
+        let mut look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        look.fill_mut().unwrap().opacity = opacity;
+        frame(n, look);
+    }
+    fn weightless_frame(n: &mut Node) {
+        n.opacity = 0.5;
+        frame(n, Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 0.0));
+    }
+    fn white_frame(n: &mut Node) {
+        n.opacity = 0.5;
+        let mut look = Appearance::basic(Paint::None, Paint::None, 0.0);
+        look.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params: json!({"background": "white"}), visible: true });
+        frame(n, look);
+    }
+    fn without_ink(n: &mut Node) {
+        n.opacity = 0.5;
+        let t = text(n);
+        t.cached_bounds = Some(craft_geom::Rect::ZERO);
+        t.cached_ink = Some((craft_geom::Rect::ZERO, None));
+    }
+    fn fade(n: &mut Node) {
+        let clear = GradientStop { opacity: 0.0, ..GradientStop::new(1.0, Color::BLACK) };
+        let stops = vec![GradientStop::new(0.0, Color::BLACK), clear];
+        text(n).runs[0].style.fill = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    }
+    fn empty(n: &mut Node) {
+        n.opacity = 0.5;
+        text(n).runs[0].text.clear();
+    }
+    type Edit = fn(&mut Node);
+    let cases: [(&str, Edit, bool); _] = [
+        ("opaque type", |_| {}, false),
+        ("opacity", |n| n.opacity = 0.5, true),
+        ("a blending mode", |n| n.blend = BlendMode::Multiply, true),
+        ("a fading character fill", fade, true),
+        ("a see-through frame without characters", |n| filled_frame(n, 0.5), true),
+        ("an opaque frame without characters", |n| filled_frame(n, 1.0), false),
+        ("opacity on a frame stroke of no weight", weightless_frame, false),
+        ("opacity on the white an effect draws in an unpainted frame", white_frame, true),
+        ("opacity on empty type", empty, false),
+        ("opacity on type that measures no ink", without_ink, false),
+        ("hidden type", |n| (n.opacity, n.visible) = (0.5, false), false),
+    ];
+    for (case, edit, counts) in cases {
+        let (s, _) = type_pattern_over_blue(edit);
+        let d = &s.doc().unwrap().doc;
+        assert_eq!(crate::cmd::expand::has_transparent_image_patterns(d, &Default::default(), &|_, _| true), counts, "{case}");
+    }
+}
+
 #[test]
 fn flattening_skips_a_pattern_nested_in_hidden_tile_art() {
     let mut s = nested_colorized_pattern_over_blue();
