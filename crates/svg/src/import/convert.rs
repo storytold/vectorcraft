@@ -415,11 +415,10 @@ const MAX_CLIP_READS: usize = 1024;
 /// path.
 pub(super) type ClipText<'a> = &'a dyn Fn(&usvg::Path, Affine) -> Option<Vec<(BezPath, FillRule)>>;
 
-/// The work left for one clip, and how its shapes have been cut so far.
+/// The work of [`clip_shapes`]: the clip paths it can still read, and whether each shape was cut to
+/// the clip paths in it.
 struct ClipReads {
-    /// How many more clip paths can be read.
     left: usize,
-    /// False after a shape could not be cut to a clip path ([`intersect_shapes`]).
     cut: bool,
 }
 

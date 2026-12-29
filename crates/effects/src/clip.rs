@@ -1202,6 +1202,16 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
     // The paths of a compound path draw with the compound path's fills and strokes, and stay paths.
     let compound = matches!(n.kind, NodeKind::Compound { .. });
     let mut members = clip_members(n);
+    // The effects of a group or layer that reshape its members, below, take the members as drawn for
+    // them: an Outline Stroke effect takes the outside of letters and the strokes of paths. Effects
+    // that reshape the overlap of the members take it as one path, without the members' strokes.
+    let outlined = container.then(|| {
+        if crate::reshape::reshapes_overlap(n) {
+            crate::reshape::OutlinedMembers::suspend()
+        } else {
+            crate::reshape::OutlinedMembers::enter(&n.appearance.effects)
+        }
+    });
     while let Some((i, c)) = members.next() {
         if !take() {
             let takes = |c: &Node| clip_takes_geometry(c, items && !compound) || (reshaped && live_member_has(c, &live_source_has_effects));
@@ -1217,6 +1227,7 @@ fn effects_applied(n: &Node, items: bool, take: fn() -> bool, reshaped: bool, re
             return None;
         }
     }
+    drop(outlined);
     if items && let Some(p) = transform_art_pieces(m.as_ref().unwrap_or(n)) {
         return Some(p);
     }

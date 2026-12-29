@@ -290,8 +290,9 @@ fn outline(swatches: &[Swatch], p: &Painted, note: &mut impl FnMut(&str)) -> Opt
 }
 
 /// The color a fill or stroke is written in: Registration, a spot color at its tint with the look
-/// of its swatch among `swatches`, or the solid color in its own model (Lab as RGB); `rgb` for the
-/// one color of a gradient or pattern.
+/// of its swatch among `swatches`, or the solid color in its own model. A pattern written as one
+/// color arrives as a solid paint in the color the document shows. Use `rgb` for a Lab color and
+/// for the one color of a gradient.
 fn color(swatches: &[Swatch], rgb: [u8; 3], paint: Option<&Paint>) -> cd::Color {
     let from_rgb = |[r, g, b]: [u8; 3]| cd::Color::Rgb([r, g, b].map(|v| f32::from(v) / 255.0));
     let Some(Paint::Solid { color, swatch, tint }) = paint else { return from_rgb(rgb) };
