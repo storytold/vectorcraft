@@ -54,6 +54,8 @@ pub fn is_loss(note: &str) -> bool {
         || note.contains(SYMBOLS_LEFT_OUT)
         || note.ends_with(ai::TYPE_STYLE_UNREAD)
         || [ai::NESTED_MASK_LEFT_OUT, ai::PATHS_MASK_LEFT_OUT, ai::TYPE_MASK_LEFT_OUT, ai::PATH_EFFECTS_LEFT_OUT].iter().any(|n| note.ends_with(n))
+        || note.ends_with(ai::GROUP_FILLS_CUT)
+        || note.ends_with(ai::GROUP_CLIPS_NOT_JOINED)
         || note == PAGE_TYPE_LEFT_OUT
         || note == PAGE_TYPE_UNCHECKED
         || note.ends_with(ai::INSTANCE_CHANGES_LEFT_OUT)
