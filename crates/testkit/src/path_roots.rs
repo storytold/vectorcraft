@@ -88,10 +88,9 @@ pub const NOT_REFUSED: &[(&str, &str, &str)] = &[
     ("text.addFontFiles", "files", "is compared with the files the last search found, which checked them"),
 ];
 
-/// The engine commands that write a file at the path a param gives, each with the key of the param.
-pub fn written_files() -> impl Iterator<Item = (&'static str, &'static str)> {
-    let names_a_folder = |key: &str| key.to_ascii_lowercase().ends_with("folder");
-    WRITTEN.iter().copied().filter(move |&(id, key)| !names_a_folder(key) && is_engine_command(id))
+/// The engine commands and param keys that name write destinations, files and folders alike.
+pub fn write_destinations() -> impl Iterator<Item = (&'static str, &'static str)> {
+    WRITTEN.iter().copied().filter(|&(id, _)| is_engine_command(id))
 }
 
 fn is_engine_command(id: &str) -> bool {

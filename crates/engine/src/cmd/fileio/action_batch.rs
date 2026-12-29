@@ -762,7 +762,7 @@ const CUT_EXPORT: &str = "cut.export";
 /// same file every time when it writes one: a Save, Save As, Save a Copy, Save as Template, Export,
 /// Export Selection, Export Font, Export Font Features, Export Font Collection, Export Font Specimen, PDF, EPS, DXF, Save for Web, Save for Office
 /// Documents, Export Cut File, Export CSS, Save Color Table, Unembed or Print step that gives a `path` (Print with `maxPages: 0` only counts pages);
-/// a Compare with Image step that gives a `diffPath`;
+/// a Compare with Image step that gives a `diffPath`; a Package step that gives a `folder`;
 /// a Save step without a `path` when the document has a file of its own (saved, and not converted from an older version or restored by
 /// Data Recovery) and the step gives no `format` or
 /// the document's own; a Save step that puts the document back into the library graphic or text item it
@@ -802,6 +802,7 @@ pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
             "css.export" | COLOR_TABLE | "links.unembed" => path,
             // The picture of the differences from the image at `path`.
             "document.compare" => names(params.get("diffPath")),
+            "file.package" => names(params.get("folder")),
             "file.print" => path && params.get("maxPages").and_then(Value::as_u64) != Some(0),
             // Override Export gives a folder export a folder for each data set; otherwise its `folder` stays.
             "document.exportForScreens" => !export && super::screens::with_preset(s, &params).is_ok_and(|p| names(p.get("folder"))),
@@ -2908,6 +2909,17 @@ mod tests {
         p["destinationFolder"] = json!(dest.to_string_lossy());
         let reply = s.execute("action.batch", &p).unwrap();
         assert_eq!((&reply["failed"], &reply["errorLogPath"]), (&json!(1), &json!(print.to_string_lossy())), "{reply}");
+
+        let swatches = out.join("Swatches.act");
+        std::fs::write(&swatches, "kept").unwrap();
+        let mut p = failing_batch(&sources, &swatches, true);
+        p["commands"] = json!([at(COLOR_TABLE, "Swatches")]);
+        for source in ["folder", "datasets"] {
+            p["source"] = json!(source);
+            let e = s.execute("action.batch", &p).unwrap_err().to_string();
+            assert!(e.contains("names a file a step of the action uses"), "{source}: {e}");
+            assert_eq!(std::fs::read(&swatches).unwrap(), b"kept", "{source}");
+        }
     }
 
     /// A log is not written over a file that an export writes with a preset that a step of the batch saves

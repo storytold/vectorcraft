@@ -718,12 +718,14 @@ fn relink_embed_and_unembed_keep_a_distorted_images_corners() {
 
     // A blank path names no file, and the image stays embedded.
     for blank in ["", " "] {
+        assert!(vectorcraft_engine::cmd::links::unembed_path(&s, id.0, blank).is_none());
         let e = s.execute("links.unembed", &json!({"id": id.0, "path": blank})).unwrap_err();
         assert!(e.to_string().contains("dataBase64"), "{e}");
         assert!(image(&s, id).link.is_none(), "{e}");
         assert_eq!(undo_len(&s), undo + 2, "{e}");
     }
 
+    assert!(vectorcraft_engine::cmd::links::unembed_path(&s, id.0, &written).is_some());
     let r = s.execute("links.unembed", &json!({"id": id.0, "path": written})).unwrap();
     assert_eq!(r["id"], json!(id.0), "{r}");
     assert_eq!(undo_len(&s), undo + 3);

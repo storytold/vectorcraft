@@ -5,8 +5,6 @@ use vectorcraft_engine::{Result, Session, cmd::fileio::batch_overwrites_one_file
 
 #[cfg(not(target_arch = "wasm32"))]
 mod tests {
-    use std::collections::BTreeSet;
-
     use super::*;
     use serde_json::json;
 
@@ -3889,46 +3887,62 @@ mod tests {
         let compare = |params: Value| json!({"commands": [{"command": "document.compare", "params": params}]});
         assert!(with(compare(json!({"path": "/x/a.png", "diffPath": "/x/diff.png"}))), "each comparison replaces the picture of the last");
         assert!(!with(compare(json!({"path": "/x/a.png"}))), "the image at `path` is only read");
+        let package = |params: Value| json!({"destinationFolder": "/out", "commands": [{"command": "file.package", "params": params}]});
+        assert!(with(package(json!({"folder": "/x"}))), "each package replaces the last in its own folder");
+        assert!(!with(package(json!({}))), "without a folder the package data comes back");
     }
 
-    /// Every command that writes a file at the path a param gives is one that the batch points into the
-    /// destination folder or warns about, or is listed here because no data set changes what it writes. A
-    /// new command that writes the art goes into `redirects_export_file` or `batch_overwrites_one_file`.
+    /// For every engine command and param that name a write destination, the batch warns when the
+    /// step keeps that destination, or the pair is exempt for one of the reasons below.
     #[test]
-    fn every_command_that_writes_a_file_at_its_path_is_covered_or_is_the_same_for_each_data_set() {
-        const SAME_FOR_EACH_DATA_SET: &[&str] = &[
+    fn every_command_that_writes_files_is_covered_or_is_exempt() {
+        const EXEMPT: &[(&str, &str)] = &[
             // A batch does not run in a batch.
-            "action.batch",
+            ("action.batch", "destinationFolder"),
+            ("action.batch", "errorLogPath"),
+            // A number is added when the name is taken.
+            ("addon.document.exportAllOpen", "folder"),
+            ("addon.document.saveTimestampedCopy", "folder"),
+            ("links.unembed", "folder"),
+            // Paired PDFs refuse existing files.
+            ("cut.exportPdfs", "folder"),
+            // Batch Trace traces the files in a folder.
+            ("addon.document.batchTraceFolder", "destinationFolder"),
+            // These only set a preference.
+            ("prefs.set", "recoveryFolder"),
+            ("prefs.set", "templatesFolder"),
             // Libraries, presets, preferences and settings.
-            "brush.saveLibrary",
-            "document.exportPresets.export",
-            "file.info.saveTemplate",
-            "flattener.presets.export",
-            "graphicStyle.saveLibrary",
-            "imageTrace.presets.export",
-            "library.export",
-            "material.export",
-            "pdf.preset.export",
-            "perspective.presets.export",
-            "prefs.export",
-            "print.presets.export",
-            "swatch.library.save",
-            "symbol.saveLibrary",
-            "type.compositeFonts.export",
-            "type.mojikumiSets.export",
-            "view.proofSetup.save",
+            ("brush.saveLibrary", "path"),
+            ("document.exportPresets.export", "path"),
+            ("file.info.saveTemplate", "path"),
+            ("flattener.presets.export", "path"),
+            ("graphicStyle.saveLibrary", "path"),
+            ("imageTrace.presets.export", "path"),
+            ("library.export", "path"),
+            ("material.export", "path"),
+            ("pdf.preset.export", "path"),
+            ("perspective.presets.export", "path"),
+            ("prefs.export", "path"),
+            ("print.presets.export", "path"),
+            ("swatch.library.save", "path"),
+            ("symbol.saveLibrary", "path"),
+            ("type.compositeFonts.export", "path"),
+            ("type.mojikumiSets.export", "path"),
+            ("view.proofSetup.save", "path"),
             // Every data set in one file.
-            "dataset.export",
-            "variable.saveLibrary",
+            ("dataset.export", "path"),
+            ("variable.saveLibrary", "path"),
         ];
         let session = with_data_sets(&["A", "B"]);
         let warns = |id: &str, key: &str| {
             let step = json!({"command": id, "params": {key: "/x/a.out"}});
             batch_overwrites_one_file(&session, &json!({"source": "datasets", "commands": [step]}))
         };
-        let written = vectorcraft_testkit::path_roots::written_files();
-        let not_covered: BTreeSet<&str> = written.filter(|(id, key)| !warns(id, key)).map(|(id, _)| id).collect();
-        assert_eq!(not_covered, SAME_FOR_EACH_DATA_SET.iter().copied().collect::<BTreeSet<&str>>());
+        let mut not_covered: Vec<_> = vectorcraft_testkit::path_roots::write_destinations().filter(|(id, key)| !warns(id, key)).collect();
+        let mut exempt = EXEMPT.to_vec();
+        not_covered.sort_unstable();
+        exempt.sort_unstable();
+        assert_eq!(not_covered, exempt);
     }
 
     /// An asset export that names a folder writes every data set there unless Override Export gives
