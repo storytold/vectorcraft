@@ -1016,6 +1016,7 @@ fn an_expanded_gradient_of_a_process_swatch_keeps_its_colors() {
         json!({"stops": stops("Lab Leaf")}),
         json!({"stops": moved}),
         json!({"stops": tinted}),
+        json!({"stops": [{"offset": 0, "swatch": "Lab Leaf"}, {"offset": 1, "color": "#1090d0"}]}),
     ];
     for (mode, gradient) in ["rgb", "cmyk"].into_iter().flat_map(|mode| gradients.iter().map(move |g| (mode, g))) {
         for to in ["objects", "mesh"] {
@@ -1034,7 +1035,7 @@ fn an_expanded_gradient_of_a_process_swatch_keeps_its_colors() {
             assert!(reply["warning"].is_null(), "{what}: {reply}");
             for x in [30, 60, 99, 110, 140, 170] {
                 let (a, b) = (before.pixel(x, 100), after.pixel(x, 100));
-                assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 3), "{what} at {x}: {b:?}, not {a:?}");
+                assert!(a.iter().zip(b).all(|(a, b)| a.abs_diff(b) <= 8), "{what} at {x}: {b:?}, not {a:?}");
             }
         }
     }

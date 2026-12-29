@@ -452,11 +452,13 @@ pub fn is_flat_mix(g: &Gradient) -> bool {
 }
 
 /// Give the points of `m` that link to a swatch the color of its tint. Those that print none of it, so
-/// that a patch beside them can hold another ink, and those of another color ([`linked_paint`]) lose the link.
+/// that a patch beside them can hold another ink, and those of another color ([`linked_paint`]) lose the
+/// link. So does a process color in another model than the point's, in which its patches mix.
 pub fn settle_links(d: &Document, m: &mut GradientMesh) {
     for p in &mut m.points {
         if let Some(name) = &p.swatch {
-            let paint = linked_paint(d, name, p.tint, &p.color);
+            let same_model = |paint: &Paint| has_plate(d, name) || paint.color().is_some_and(|c| c.model() == p.color.model());
+            let paint = linked_paint(d, name, p.tint, &p.color).filter(same_model);
             p.set_paint(&paint.unwrap_or_else(|| Paint::solid(p.color)));
         }
     }
