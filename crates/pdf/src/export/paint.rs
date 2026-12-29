@@ -781,9 +781,7 @@ impl Exporter<'_> {
     /// PDF/A every color knocks out.
     fn brush_white_knocks_out(&mut self, p: &Paint) -> bool {
         let Paint::Solid { swatch, .. } = p else { return false };
-        // The pieces of a mesh set the plates of the whole mesh ([`Self::mesh_plates`]).
         self.brush_overprints
-            && self.mesh_plates.is_none()
             && self.doc.setup.discard_white_overprint
             && self.keeps_inks_below()
             && self.out.standard != Standard::PdfA2b
@@ -1191,6 +1189,22 @@ impl Exporter<'_> {
         let color = mesh.plates.as_ref().and_then(|plates| self.piece_color(if fl.opacity > 0.0 { &fl.paint } else { &white }, plates));
         self.drawn_mesh = Some(mesh);
         color.or_else(|| self.covering_piece(&fl.paint)).map(Into::into)
+    }
+
+    /// The paint of fill `fl` of an object with `bounds`. The pieces of an overprinting mesh set the plates of the
+    /// whole mesh ([`Self::mesh_piece_paint`]), so a white one is not a white of its own in brush art
+    /// ([`Self::brush_white_knocks_out`]).
+    pub(super) fn fill_paint(&mut self, s: &Surface, fl: &vectorcraft_doc::FillLayer, bounds: Rect) -> Option<krilla::paint::Paint> {
+        if let Some(paint) = self.mesh_piece_paint(s, fl) {
+            return Some(paint);
+        }
+        let cut = fl.mesh_source.as_ref().and_then(|source| source.of(&fl.paint));
+        let piece = !s.compositing().blends && cut.is_some_and(|cut| cut.mesh.is_valid());
+        let outer = self.brush_overprints;
+        self.brush_overprints &= !piece;
+        let paint = self.paint(s, &fl.paint, bounds);
+        self.brush_overprints = outer;
+        paint
     }
 
     /// The color of `piece`, the solid color of a piece of a mesh as a stop, in `shared`, the space of the

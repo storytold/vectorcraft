@@ -2556,7 +2556,7 @@ impl Exporter<'_> {
                             ex.warn_mesh_ink_loss(n);
                             return;
                         }
-                        let Some(paint) = ex.mesh_piece_paint(s, fl).or_else(|| ex.paint(s, &fl.paint, bounds)) else {
+                        let Some(paint) = ex.fill_paint(s, fl, bounds) else {
                             ex.paint_past_limits(s, &fl.paint, bounds, (fl.opacity > 0.0).then_some(page));
                             return;
                         };

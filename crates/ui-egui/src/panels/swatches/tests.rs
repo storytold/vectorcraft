@@ -2280,7 +2280,7 @@ fn a_replayed_panel_keeps_its_pattern_pictures_past_the_limit() {
     let shown = drawn_patterns(&mut panel);
     for px in 0..4 {
         // As another view asks for a pattern swatch it has no picture of.
-        let other: PatternKey = (String::new(), Vec::new(), 0, String::new(), (false, false), 0, 0, px);
+        let other: PatternKey = (String::new(), Vec::new(), 0, String::new(), (false, false), (0, 0), 0, px);
         PATTERN_IMAGES.with(|c| assert!(c.borrow_mut().get(&ctx, &other, |_| true).is_none()));
         assert_eq!(drawn_patterns(&mut panel), shown, "frame {px}");
     }
