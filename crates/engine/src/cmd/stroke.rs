@@ -173,6 +173,11 @@ impl StrokeChange {
         })
     }
 
+    /// A change of the weight, cap and join, those given.
+    pub(crate) fn weight_cap_join(weight: Option<f64>, cap: Option<LineCap>, join: Option<LineJoin>) -> Self {
+        Self { weight, cap, join, ..Default::default() }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         self.weight.is_none()
             && self.cap.is_none()

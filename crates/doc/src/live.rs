@@ -89,7 +89,7 @@ pub(crate) use expand::{
     max_outset, max_outset_enveloped, max_outset_turned, placement_counts_anchors, placement_left, placement_size, warp_image_pieces,
 };
 pub(crate) use expand::{blend_step_room, max_outset_reshaped};
-pub use expand::{charge_generated_only, fits_generation, fits_placement_work};
+pub use expand::{charge_generated_only, fits_generation, fits_placement_work, placement_unspent, set_placement_left};
 #[cfg(test)]
 use mesh::grid_eval;
 pub use mesh::{

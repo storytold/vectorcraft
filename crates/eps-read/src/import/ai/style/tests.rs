@@ -2247,7 +2247,7 @@ fn only_a_style_of_one_swatch_colour_holds_it_for_type() {
     let red = Color::cmyk(0.0, 1.0, 1.0, 0.0);
     let ink = "0 1 1 0 (Red Ink) 0.25 x";
     let linked = Paint::Solid { color: red.tinted(0.75), swatch: Some("Red Ink".into()), tint: 0.75 };
-    let named = |spot: bool| paint::Named { name: "Red Ink".into(), color: red, tint: 0.75, spot };
+    let named = |spot: bool| paint::Named { name: "Red Ink".into(), color: red, rgb: None, tint: 0.75, spot };
     assert_eq!(color(&simple(ink)), Some((linked.clone(), Some(named(true)))));
     // A global process colour is no ink of its own.
     assert_eq!(color(&simple("0 1 1 0 (Red Ink) 0.25 0 Xk")), Some((linked, Some(named(false)))));

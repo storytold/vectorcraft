@@ -19,6 +19,7 @@ use std::sync::Arc;
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, ColorSettings, Intent, Model, Policy, ProofTarget};
 use vectorcraft_color::recolor::Neutral;
+use vectorcraft_color::swatch::InkColor;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::ColorMode;
 use vectorcraft_doc::dimension::DimensionInk;
@@ -645,29 +646,21 @@ fn mode_converter(mode: ColorMode, intent: Option<Intent>, grays: Grays) -> impl
     }
 }
 
-/// The name and color of each global swatch of `d`, for [`mode_color`].
-fn global_bases(d: &vectorcraft_doc::Document) -> BTreeMap<String, Color> {
+/// The name of each global swatch of `d` and what its links show ([`vectorcraft_doc::Document::own_ink`]),
+/// for [`mode_color`].
+fn global_bases(d: &vectorcraft_doc::Document) -> BTreeMap<String, InkColor> {
     let mut first = BTreeMap::new();
     for w in d.swatches_iter() {
         // An ineligible first record still shadows a later global solid of the same name.
         first.entry(w.name.as_str()).or_insert(w);
     }
-    first
-        .into_values()
-        .filter_map(|w| {
-            if !w.global {
-                return None;
-            }
-            let Paint::Solid { color, swatch: None, .. } = &w.paint else { return None };
-            Some((w.name.clone(), d.linked_color(*color, w.spot)))
-        })
-        .collect()
+    first.into_values().filter_map(|w| Some((w.name.clone(), d.own_ink(w)?))).collect()
 }
 
 /// The color Document Color Mode gives `col` (swatch link `link`): a tint of a global swatch in
 /// `bases` (already converted) is that swatch's color at its tint; any other color goes through
 /// `conv` ([`mode_converter`]).
-fn mode_color(col: &Color, link: proof::Link, bases: &BTreeMap<String, Color>, conv: &dyn Fn(&Color) -> Color) -> Color {
+fn mode_color(col: &Color, link: proof::Link, bases: &BTreeMap<String, InkColor>, conv: &dyn Fn(&Color) -> Color) -> Color {
     match link.and_then(|(name, tint)| Some((bases.get(name)?, tint))) {
         Some((base, tint)) if tint < 1.0 => base.tinted(tint),
         _ => conv(col),
@@ -695,15 +688,26 @@ pub(crate) fn set_color_mode(d: &mut vectorcraft_doc::Document, mode: ColorMode,
         return 0;
     }
     let conv = mode_converter(mode, intent, grays);
-    let changed = convert_colors(d, &conv, initialize_dimension_inks);
+    let changed = convert_colors(d, &conv, &|c| *c, initialize_dimension_inks);
     convert_style_colors(d, &conv);
     convert_normal_character_color(d, &conv);
     changed
 }
 
-/// Every color of `d` that [`set_color_mode`] converts, converted with `conv` → how many colors of
-/// the art changed, as [`set_color_mode`] counts them.
-fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Color, initialize_dimension_inks: bool) -> usize {
+/// Convert art and resources with `conv` and their RGB tint sources with `tint_rgb`.
+/// Return the number of art colors changed.
+fn convert_colors(
+    d: &mut vectorcraft_doc::Document,
+    conv: &dyn Fn(&Color) -> Color,
+    tint_rgb: &dyn Fn(&Color) -> Color,
+    initialize_dimension_inks: bool,
+) -> usize {
+    // The inks whose tints are mixed from an RGB color, which follows their converted CMYK color.
+    let sourced: BTreeMap<String, Color> = if d.tint_sources.is_empty() {
+        BTreeMap::new()
+    } else {
+        global_bases(d).into_iter().filter_map(|(name, ink)| Some((name, ink.tints?))).collect()
+    };
     for sw in d.swatches_iter_mut() {
         match &mut sw.paint {
             Paint::Solid { color, .. } => *color = conv(color),
@@ -719,6 +723,9 @@ fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Co
             }
             _ => {}
         }
+    }
+    for (name, ink) in &sourced {
+        d.set_tint_source(name, tint_rgb(ink));
     }
     // Tints are their converted swatch's colour at their tint (exact ink percentages).
     let bases = global_bases(d);
@@ -809,7 +816,34 @@ fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Co
         }
         _ => false,
     });
+    // The gradient stops of these inks mix their tints from the same color.
+    if !sourced.is_empty() {
+        super::swatch::map_all_paints(d, &mut |p| {
+            let mut p = matches!(p, Paint::Gradient(_)).then(|| p.clone())?;
+            source_stops(&mut p, &bases).then_some(p)
+        });
+    }
     in_art
+}
+
+/// Give the gradient stops of `p` that are linked to one of `bases` the source of its tints
+/// ([`InkColor::stop_source`]) → whether one changed. A tint that had a source takes the converted ink's
+/// color at that tint, in a gradient swatch as in the art.
+fn source_stops(p: &mut Paint, bases: &BTreeMap<String, InkColor>) -> bool {
+    let Paint::Gradient(g) = p else { return false };
+    let mut changed = false;
+    for stop in &mut g.gradient.stops {
+        let Some(base) = stop.swatch.as_ref().and_then(|name| bases.get(name)) else { continue };
+        if stop.tints.is_some() && stop.tint < 1.0 {
+            let color = base.tinted(stop.tint);
+            changed |= stop.color != color;
+            stop.color = color;
+        }
+        let source = base.stop_source(stop);
+        changed |= stop.tints != source;
+        stop.tints = source;
+    }
+    changed
 }
 
 /// Apply the color management policies of Edit → Color Settings to `d`, a document being opened:
@@ -1140,7 +1174,7 @@ pub(crate) fn apply_open_policies_choosing(
             Color::Cmyk { .. } if cmyk_on => convert_profile_inks(&source, &dest, c, intent, &bpc_skipped),
             _ => *c,
         };
-        convert_colors(d, &conv, false);
+        convert_colors(d, &conv, &conv, false);
         convert_setting_colors(d, &conv);
         if bpc_skipped.get() {
             notes.push(CMYK_BPC_WARNING.into());
@@ -1157,8 +1191,13 @@ pub(crate) fn apply_open_policies_choosing(
 
 /// The colors of `d`'s art and resources ([`convert_colors`]) and of its character and paragraph
 /// styles, converted with `conv`; not its artboards' backgrounds or Document Setup's colors.
-pub(crate) fn convert_art_and_style_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Color, initialize_dimension_inks: bool) {
-    convert_colors(d, conv, initialize_dimension_inks);
+pub(crate) fn convert_art_and_style_colors(
+    d: &mut vectorcraft_doc::Document,
+    conv: &dyn Fn(&Color) -> Color,
+    tint_rgb: &dyn Fn(&Color) -> Color,
+    initialize_dimension_inks: bool,
+) {
+    convert_colors(d, conv, tint_rgb, initialize_dimension_inks);
     convert_style_colors(d, conv);
 }
 
@@ -1172,7 +1211,7 @@ pub(crate) fn place_colors(d: &vectorcraft_doc::Document, src: &mut vectorcraft_
     let conv = |c: &Color| super::paint::stored_color(Some(&store), *c);
     let original_brushes = vectorcraft_brush::library(src);
     let layers = std::mem::take(&mut src.layers);
-    convert_art_and_style_colors(src, &conv, true);
+    convert_art_and_style_colors(src, &conv, &|c| *c, true);
     src.layers = layers;
     let bases = global_bases(src);
     let brush_colors = brush_art_colors(&original_brushes);
@@ -1320,14 +1359,12 @@ pub(crate) fn paste_mismatches(clip: &super::clipboard::Clipboard, d: &vectorcra
     };
     // Which models the pasted colors use.
     let seen = std::cell::Cell::new((false, false));
-    let _ = clip.with_colors(
-        &|c: &Color| {
-            let (rgb, cmyk) = seen.get();
-            seen.set((rgb || matches!(c, Color::Rgb { .. }), cmyk || matches!(c, Color::Cmyk { .. })));
-            *c
-        },
-        false,
-    );
+    let scan = |c: &Color| {
+        let (rgb, cmyk) = seen.get();
+        seen.set((rgb || matches!(c, Color::Rgb { .. }), cmyk || matches!(c, Color::Cmyk { .. })));
+        *c
+    };
+    let _ = clip.with_colors(&scan, &scan, false);
     let (rgb, cmyk) = seen.get();
     out.retain(|m| if m.model == ColorMode::Rgb { rgb } else { cmyk });
     out
@@ -1380,15 +1417,16 @@ pub(crate) fn paste_profiles(
     let dest = doc_cms(d);
     let intent = cms::working_settings().intent;
     let bpc_skipped = Cell::new(false);
+    let tint_rgb = |c: &Color| source.as_ref().filter(|_| rgb_on).map_or(*c, |from| from.convert_into(&dest, c, intent));
     let conv = |c: &Color| {
         let c = match (c, &source) {
-            (Color::Rgb { .. }, Some(from)) if rgb_on => from.convert_into(&dest, c, intent),
+            (Color::Rgb { .. }, _) => tint_rgb(c),
             (Color::Cmyk { .. }, Some(from)) if cmyk_on => convert_profile_inks(from, &dest, c, intent, &bpc_skipped),
             _ => *c,
         };
         super::paint::stored_color(store.as_ref(), c)
     };
-    let mut converted = clip.with_colors(&conv, store.is_some());
+    let mut converted = clip.with_colors(&conv, &tint_rgb, store.is_some());
     if bpc_skipped.get()
         && let Some(line) = report.iter_mut().find(|line| line["model"] == "cmyk")
     {
@@ -1442,6 +1480,7 @@ fn convert_style_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color)
                 let Some(value) = attrs.get_mut(key) else { continue };
                 let Ok(mut paint) = serde_json::from_value::<Paint>(value.clone()) else { continue };
                 map_paint_colors(&mut paint, &mut f);
+                source_stops(&mut paint, &bases);
                 if let Ok(v) = serde_json::to_value(&paint) {
                     *value = v;
                 }

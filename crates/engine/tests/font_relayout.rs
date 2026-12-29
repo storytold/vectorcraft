@@ -1272,6 +1272,59 @@ fn refreshing_fonts_resamples_a_repeaters_placed_pattern_backdrop() {
     assert_eq!(s.doc().unwrap().history.undo.len(), undo);
 }
 
+/// A Repeater that fills type lays out its copies in the letters of a font that becomes available, without an undo
+/// step.
+#[test]
+fn a_repeater_in_type_fills_the_letters_of_an_installed_font() {
+    const FAMILY: &str = "Relayout Filled Sans";
+    let _serial = serial();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width":300,"height":200})).unwrap();
+    let title = point_type(&mut s, 60.0, FAMILY);
+    let dot = id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":2,"height":2})).unwrap());
+    let repeater = NodeId(id_of(&s.execute("object.repeater.make", &json!({"ids":[title,dot],"boundary":title})).unwrap()));
+    let filled = |s: &Session| {
+        let NodeKind::Repeat(spec) = &s.doc().unwrap().doc.node(repeater).unwrap().kind else { panic!("Repeater") };
+        spec.boundary_area().unwrap().geometric_bounds().unwrap().width()
+    };
+    let (fallback, undo) = (filled(&s), s.doc().unwrap().history.undo.len());
+    install(&mut s, FAMILY);
+    assert!(filled(&s) > fallback, "the face is wider than the fallback");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
+/// A Repeater that fills type lays out its copies in the letters where a change of the hyphenation exceptions puts
+/// them, without an undo step.
+#[test]
+fn a_repeater_in_type_follows_the_hyphenation_exceptions() {
+    let _serial = serial();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width":300,"height":200})).unwrap();
+    let break_at = |s: &mut Session, word: &str| {
+        s.execute("prefs.set", &json!({"key": "hyphenationExceptions", "value": word})).unwrap();
+        s.poll_fonts();
+    };
+    break_at(&mut s, "hip-popotamus");
+    let area = json!({"x": 10, "y": 10, "text": "a hippopotamus", "font": "Inter", "size": 12, "area": {"width": 75, "height": 60}});
+    let title = id_of(&s.execute("text.create", &area).unwrap());
+    s.execute("text.setFormat", &json!({"ids": [title], "hyphenate": true})).unwrap();
+    let dot = id_of(&s.execute("shape.rectangle", &json!({"x":0,"y":0,"width":2,"height":2})).unwrap());
+    let repeater = NodeId(id_of(&s.execute("object.repeater.make", &json!({"ids":[title,dot],"boundary":title})).unwrap()));
+    let filled = |s: &Session| {
+        let NodeKind::Repeat(spec) = &s.doc().unwrap().doc.node(repeater).unwrap().kind else { panic!("Repeater") };
+        spec.boundary_area().unwrap().path_data().unwrap().clone()
+    };
+    let (early, undo) = (filled(&s), s.doc().unwrap().history.undo.len());
+    break_at(&mut s, "hippopo-tamus");
+    let late = filled(&s);
+    break_at(&mut s, "hip-popotamus");
+    let again = filled(&s);
+    break_at(&mut s, "");
+    assert!(late != early, "the copies fill the letters of the other line break");
+    assert!(again == early, "and those of the first one again");
+    assert_eq!(s.doc().unwrap().history.undo.len(), undo);
+}
+
 #[test]
 fn font_driven_sample_refresh_reflows_wrap_before_publishing() {
     use vectorcraft_doc::RepeatKind;

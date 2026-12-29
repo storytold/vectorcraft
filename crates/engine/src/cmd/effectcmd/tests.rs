@@ -310,7 +310,7 @@ fn copies_past_the_objects_left_leave_the_object() {
 fn checked_clipping_paint_counts_its_objects_once() {
     use std::sync::Arc;
 
-    let used = |checked: bool| {
+    let used = |checked: bool, inside: bool| {
         let mut d = vectorcraft_doc::Document::new(500.0, 100.0);
         let clip = copying_square(&mut d);
         let mut art = copying_square(&mut d);
@@ -322,13 +322,19 @@ fn checked_clipping_paint_counts_its_objects_once() {
         let mut budget = super::RasterBudget { objects_left: 1_000, ..super::RasterBudget::new() };
         // A check that is running already is not repeated.
         let mut skip = super::AppearanceSkip { clip_trial: !checked, ..Default::default() };
-        super::expand_node_except(&mut d, id, &[], (None, &mut skip), &mut vec![], &mut budget);
+        let mut expand = |budget: &mut super::RasterBudget| super::expand_node_except(&mut d, id, &[], (None, &mut skip), &mut vec![], budget);
+        if inside {
+            assert_eq!(budget.within_object_limit(expand), Some(()));
+        } else {
+            expand(&mut budget);
+        }
         assert_eq!(budget.effects_left, 0);
         1_000 - budget.objects_left
     };
-    let once = used(false);
+    let once = used(false, false);
     assert!(once >= 20, "the copies are counted: {once}");
-    assert_eq!(used(true), once);
+    // Also inside another expansion, whose limit counts them.
+    assert_eq!([used(true, false), used(false, true), used(true, true)], [once; 3]);
 }
 
 /// A clip group whose clipping path has a stroke that makes copies, over a square whose fill does.
@@ -365,6 +371,41 @@ fn a_clipping_stroke_keeps_its_objects_from_the_clipped_art() {
     assert_eq!((left, live), (0, vec![]), "with room for both, both expand");
     let (_, left, live, square) = expand(both - 1);
     assert_eq!((left, live), (1, vec![square]));
+    // Inside another expansion, both take exactly that much of its limit too.
+    let (mut d, group, _) = clipped_copies();
+    let mut budget = super::RasterBudget { objects_left: both, ..super::RasterBudget::new() };
+    let made = budget.within_object_limit(|budget| super::expand_node(&mut d, group, &[], &mut vec![], budget));
+    assert_eq!((made, budget.objects_left, budget.effects_left), (Some(()), 0, 0));
+}
+
+/// Objects set aside inside another expansion come back whole after art that did not fit beside them.
+#[test]
+fn objects_set_aside_come_back_after_a_refusal() {
+    let mut budget = super::RasterBudget { objects_left: 100, ..super::RasterBudget::new() };
+    let made = budget.within_object_limit(|budget| {
+        budget.set_objects_left(60);
+        assert!(!vectorcraft_doc::live::reserve_placement_work(|| 61));
+        let left = budget.room().objects;
+        budget.set_objects_left(left + 40);
+    });
+    assert_eq!((made, budget.objects_left, budget.refusals), (None, 100, 1));
+}
+
+/// Only the object whose effects made too many objects is noted, not the group around it or the object
+/// that expanded beside it.
+#[test]
+fn an_object_past_the_objects_left_is_noted() {
+    use std::sync::Arc;
+
+    let mut d = vectorcraft_doc::Document::new(500.0, 100.0);
+    let squares = [(); 2].map(|()| copying_square(&mut d));
+    let group = d.alloc_id();
+    let children = squares.iter().cloned().map(Arc::new).collect();
+    let layer = d.default_layer().unwrap();
+    d.insert(Some(layer), 0, vectorcraft_doc::Node::new(group, NodeKind::Group { children, clip: false })).unwrap();
+    let mut budget = super::RasterBudget { objects_left: 30, ..super::RasterBudget::new() };
+    super::expand_node(&mut d, group, &[], &mut vec![], &mut budget);
+    assert_eq!(budget.refused, std::collections::HashSet::from([squares[1].id]));
 }
 
 /// An expansion inside another one that is past the object limit already leaves a clip group as it is,
