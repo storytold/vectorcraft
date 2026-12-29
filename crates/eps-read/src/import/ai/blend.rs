@@ -5213,6 +5213,34 @@ mod tests {
         }
     }
 
+    /// A page-aligned blend with concentric keys stays live when its record names them backwards.
+    #[test]
+    fn keys_named_backwards_at_one_center_stay_live_without_a_spine() {
+        let rect = |id, half_width: f64| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(-half_width, -5.0, half_width, 5.0));
+            Arc::new(Node::path(NodeId(id), path, Default::default()))
+        };
+        let keys = [rect(1, 10.0), rect(2, 30.0)];
+        let edit = Node::new(NodeId(10), NodeKind::Group { children: keys.to_vec(), clip: false });
+        let named = |id: &str| ("K".to_string(), Some(id.to_string()));
+        let roles = Roles::from([(NodeId(1), named("A")), (NodeId(2), named("B"))]);
+        let orientation = BlendOrientation::AlignToPage;
+        let record = Record { ids: ["B", "A"].map(String::from).to_vec(), spacing: None, orientation: Some(orientation) };
+        let line = straight_spine(&keys, &record.ids, &roles).expect("a line between the key centers");
+        assert_eq!(on_spine(&keys, &line), None);
+
+        let spacing = BlendSpacing::Steps(1);
+        let steps = blend_expand(&keys, &BlendSpec { spacing, orientation, ..Default::default() });
+        let [first, middle, last] = steps.as_slice() else { panic!("two keys and a step") };
+        let width = |node: &Node| node.geometric_bounds().unwrap().width();
+        assert!(width(first) < width(middle) && width(middle) < width(last));
+        let drawn = Node::group(NodeId(11), steps.into_iter().map(Arc::new).collect());
+        let mut budget = MAX_BLEND_OBJECTS;
+        let Some(NodeKind::Blend { children, spec }) = live_blend(&edit, &drawn, &record, &roles, &mut budget) else { panic!("a live blend") };
+        assert_eq!(children.iter().map(|key| key.id).collect::<Vec<_>>(), [NodeId(1), NodeId(2)]);
+        assert_eq!((spec.spacing, spec.orientation, spec.spine, spec.key_anchors), (spacing, orientation, None, vec![]));
+    }
+
     /// A backwards distance blend keeps its spine when the drawn count needs it.
     #[test]
     fn keys_named_backwards_keep_the_line_that_matches_the_drawn_count() {
