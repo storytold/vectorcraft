@@ -4506,8 +4506,9 @@ mod mask_tests {
     /// the stamp is a symbol.
     #[test]
     fn effects_in_brush_art_apply_before_the_plate() {
-        use craft_geom::{Rect, shapes};
+        use craft_geom::{Affine, Rect, shapes};
         use vectorcraft_brush::{Brush, BrushKind, Colorization, Scatter};
+        use vectorcraft_doc::NodeId;
 
         let hue =
             |degrees: f64| vectorcraft_doc::Effect { id: "adjust.hueSaturation".into(), params: serde_json::json!({"hue": degrees}), visible: true };
