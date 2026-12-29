@@ -762,8 +762,13 @@ impl Rules<'_> {
         };
         let class = self.class_name(&name);
         self.in_mask = self.doc.mask_edit.is_some_and(|edit| self.doc.ancestry(n.id).is_some_and(|ids| ids.contains(&edit.layer)));
+        let warned = self.sheet.warnings.len();
         let art = self.art(n);
         let rasterized = self.opts.rasterize && art.unsupported.is_some();
+        if rasterized {
+            // They are about properties that a rasterized object's rule does not have.
+            self.sheet.warnings.truncate(warned);
+        }
         let picture = if rasterized { (self.picture)(n) } else { None };
         let image = picture.map(|_| format!("{class}.png"));
         // The rule's box matches the bounds of the picture the caller writes. Brush art can take that
@@ -938,7 +943,13 @@ impl Rules<'_> {
                 let geom = GradientGeom { focal: geom.focal, ..cycle_geom };
                 (std::borrow::Cow::Owned(cycle), geom, "repeating-")
             }
-            None => (shown.unrolled(), geom, ""),
+            None => {
+                let (unrolled, thinned) = shown.unrolled_thinned();
+                if thinned {
+                    self.warn("a conic gradient that repeats needs too many stops: some were left out");
+                }
+                (unrolled, geom, "")
+            }
         };
         // A repeating gradient's period is the span from its first stop to its last, repeated
         // across the box (from 0% to `reach`%): its positions get at least four decimals, and more

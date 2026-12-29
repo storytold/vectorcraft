@@ -405,6 +405,34 @@ fn css_gradient_swatches_limit_added_translucent_stops() {
     assert!((usize::from(n) + 1..=MAX_SPREAD_STOPS).contains(&written), "{written} stops");
 }
 
+/// A CSS library names the gradients that the stop limit left stops out of, in and out of color
+/// groups: on a curve, between translucent stops and in repeated runs. One with as many stops of
+/// its own that needs no others is written whole.
+#[test]
+fn css_names_the_gradient_swatches_the_stop_limit_cut() {
+    let swatch =
+        |name: &str, g: Gradient| Swatch { name: name.into(), paint: Paint::Gradient(Box::new(GradientPaint::new(g))), global: false, spot: false };
+    let bands = |n: u16, opacity: f32| {
+        let stops = (0..n).map(|i| {
+            let (color, opacity) = if i.is_multiple_of(2) { (Color::rgb8(255, 0, 0), 1.0) } else { (Color::rgb8(0, 255, 255), opacity) };
+            GradientStop { opacity, ..GradientStop::new(f32::from(i) / f32::from(n - 1), color) }
+        });
+        Gradient::new(GradientKind::Linear, stops.collect())
+    };
+    let over = u16::try_from(MAX_SPREAD_STOPS + 1).unwrap();
+    let curve = Gradient { method: crate::GradientMethod::HueClockwise, ..bands(4000, 1.0) };
+    let runs = Gradient { spread: crate::GradientSpread::Repeat, repeats: 100, ..bands(200, 1.0) };
+    let lib = SwatchLibrary {
+        name: "x".into(),
+        swatches: vec![swatch("Short", bands(2, 0.0)), swatch("Curve", curve), swatch("Whole", bands(over, 1.0)), swatch("Runs", runs)],
+        groups: vec![SwatchGroup { name: "Kit".into(), swatches: vec![swatch("Fades", bands(3000, 0.0))] }],
+    };
+    let css = write_noting(&lib, PaletteFormat::Css).unwrap();
+    assert_eq!(css.limited, ["Curve", "Runs", "Fades"]);
+    let native = write_noting(&lib, PaletteFormat::Native).unwrap();
+    assert_eq!(native.limited, [""; 0], "a lossless file leaves nothing out");
+}
+
 #[test]
 fn holds_counts_the_swatches_each_format_writes() {
     // `sample()` holds the spot color Ink, the linear gradient Fade, the pattern Tiles and two solid colors in a group.

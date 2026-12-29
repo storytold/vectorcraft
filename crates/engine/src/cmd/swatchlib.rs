@@ -75,7 +75,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Save Swatch Library…",
             ["Window", "Swatches"],
             None,
-            "{path?, format?: \"vcswatches\" (lossless JSON: color models, global, spot, gradients, groups) | \"gpl\" (8-bit RGB palette; groups as `# Group:` comments) | \"ase\" (swatch exchange, binary: solid colors in their own model (RGB, CMYK, Lab, Gray) as global, spot or process colors, and color groups; gradients are left out, and a tint swatch is saved as the color it shows) | \"css\" (custom properties on :root; adds stops where neighboring stops of a Classic gradient use two spot inks, showing them printed over each other. Perceptual and hue gradients keep their own mix); gpl and css hold the colors the document shows (a Lab spot color as its CMYK equivalent when Spot Colors uses CMYK values) (default: the path's extension, else vcswatches), names?: [swatch or color group names] (default: all; None and patterns are never saved), name?: library name (default: the document's), user?: false (save into the user library folder, listed under User Defined)} save the document's swatches as a library → {path, format, count: the swatches written (gpl and ase hold solid colors only, and css leaves freeform gradients out), library?: id when saved to the user folder}; without path or user → {data: the file's text, format, count}, or {dataBase64, format, count} for ase",
+            "{path?, format?: \"vcswatches\" (lossless JSON: color models, global, spot, gradients, groups) | \"gpl\" (8-bit RGB palette; groups as `# Group:` comments) | \"ase\" (swatch exchange, binary: solid colors in their own model (RGB, CMYK, Lab, Gray) as global, spot or process colors, and color groups; gradients are left out, and a tint swatch is saved as the color it shows) | \"css\" (custom properties on :root; adds stops where neighboring stops of a Classic gradient use two spot inks, showing them printed over each other. Perceptual and hue gradients keep their own mix); gpl and css hold the colors the document shows (a Lab spot color as its CMYK equivalent when Spot Colors uses CMYK values) (default: the path's extension, else vcswatches), names?: [swatch or color group names] (default: all; None and patterns are never saved), name?: library name (default: the document's), user?: false (save into the user library folder, listed under User Defined)} save the document's swatches as a library → {path, format, count: the swatches written (gpl and ase hold solid colors only, and css leaves freeform gradients out), warnings: [text] (css: the gradients written without some of their stops, because they need more than 16384), library?: id when saved to the user folder}; without path or user → {data: the file's text, format, count, warnings}, or {dataBase64, format, count, warnings} for ase",
             has_doc,
             save
         ),
@@ -915,8 +915,10 @@ fn document_library(d: &vectorcraft_doc::Document, names: &[String], name: Strin
 /// `format` that holds only the colors on screen: a gradient with two spot inks printed over each
 /// other ([`inks::shown_gradient`]), in at most [`MAX_SPREAD_STOPS`] stops or as many as it has of
 /// its own, and a spot color as its linked art shows it
-/// ([`vectorcraft_doc::Document::linked_color`]).
-fn show_colors(d: &vectorcraft_doc::Document, lib: &mut SwatchLibrary, format: PaletteFormat) {
+/// ([`vectorcraft_doc::Document::linked_color`]). Gives the names of the gradients that needed more
+/// stops than that.
+fn show_colors(d: &vectorcraft_doc::Document, lib: &mut SwatchLibrary, format: PaletteFormat) -> Vec<String> {
+    let mut limited = Vec::new();
     let swatches = lib.swatches.iter_mut().chain(lib.groups.iter_mut().flat_map(|g| &mut g.swatches));
     for w in swatches.filter(|w| format.holds(&w.paint)) {
         match &mut w.paint {
@@ -931,12 +933,28 @@ fn show_colors(d: &vectorcraft_doc::Document, lib: &mut SwatchLibrary, format: P
                             ..GradientStop::new(offset, Color::from_display_rgb(color.to_rgb()))
                         })
                         .collect();
-                    g.gradient = shown.fitted(MAX_SPREAD_STOPS.max(g.gradient.stops.len())).into_owned();
+                    let (fitted, thinned) = shown.fitted_thinned(MAX_SPREAD_STOPS.max(g.gradient.stops.len()));
+                    g.gradient = fitted.into_owned();
+                    if thinned {
+                        limited.push(w.name.clone());
+                    }
                 }
             }
             _ => {}
         }
     }
+    limited
+}
+
+/// The warning that the gradient swatches `names` are written without some of the stops that show
+/// their colors; `None` without names. It names the first 20 and counts the rest.
+fn stop_limit_warning(names: &[String]) -> Option<String> {
+    const NAMED: usize = 20;
+    let (named, rest) = names.split_at(names.len().min(NAMED));
+    let more = if rest.is_empty() { String::new() } else { format!(" and {} more", rest.len()) };
+    let list = named.join(", ");
+    (!names.is_empty())
+        .then(|| format!("some color stops were left out of gradient swatches that need more than {MAX_SPREAD_STOPS} of them in CSS: {list}{more}"))
 }
 
 fn save(s: &mut Session, p: &Value) -> Result<Value> {
@@ -951,15 +969,18 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     let name = text_param(p, "name", C)?.map(str::trim).filter(|n| !n.is_empty()).map_or_else(|| stem(&st.title()).to_string(), str::to_string);
     let mut lib = document_library(&st.doc, &names, name, false, C)?;
     // The colors on screen are those of the document's own profiles.
-    let bytes = with_active(doc_cms(&st.doc), || {
-        if matches!(format, PaletteFormat::Gpl | PaletteFormat::Css) {
-            show_colors(&st.doc, &mut lib, format);
-        }
-        palette_io::write(&lib, format)
+    let (bytes, limited) = with_active(doc_cms(&st.doc), || {
+        let mut limited = if matches!(format, PaletteFormat::Gpl | PaletteFormat::Css) { show_colors(&st.doc, &mut lib, format) } else { vec![] };
+        let written = palette_io::write_noting(&lib, format)?;
+        // A gradient cut to fit the limit can need stops for its opacity too: it is named once.
+        let again: HashSet<String> = limited.iter().cloned().collect();
+        limited.extend(written.limited.into_iter().filter(|name| !again.contains(name)));
+        Ok((written.bytes, limited))
     })
-    .map_err(|e| bad(C, e))?;
+    .map_err(|e: String| bad(C, e))?;
     let data = if format.binary() { FileData::Binary(bytes) } else { FileData::Text(String::from_utf8_lossy(&bytes).into_owned()) };
-    let mut out = json!({"format": format.id(), "count": lib.iter().filter(|w| format.holds(&w.paint)).count()});
+    let warnings: Vec<String> = stop_limit_warning(&limited).into_iter().collect();
+    let mut out = json!({"format": format.id(), "count": lib.iter().filter(|w| format.holds(&w.paint)).count(), "warnings": warnings});
     s.swatch_libraries.write(p, &lib.name, format.id(), data, &mut out, C)?;
     Ok(out)
 }

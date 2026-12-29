@@ -198,16 +198,29 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
+/// The warning of a copy whose rules refer to the pictures of rasterized art.
+pub(crate) const PICTURES_NOT_COPIED: &str = "the copied CSS refers to pictures of rasterized art, which only an export of the CSS writes";
+
 /// `css.copy {scope?, …css.selection options}`: copy the CSS of the selection (or with scope
-/// `all` the document's) → `{css, rules}`.
+/// `all` the document's) → `{css, rules, skipped, warnings}`, the warnings of the CSS and
+/// [`PICTURES_NOT_COPIED`].
 pub(crate) fn copy(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
     let id = if p.get("scope").and_then(Value::as_str) == Some("all") { "css.generate" } else { "css.selection" };
     let r = app.session.with_layout_now(|s| s.execute(id, p)).map_err(|e| e.to_string())?;
     let css = r["css"].as_str().filter(|c| !c.is_empty()).ok_or("no CSS to copy: select objects with CSS of their own")?.to_string();
     let rules = r["rules"].as_array().map_or(0, Vec::len);
     app.clipboard_out = Some(css.clone());
-    app.status(crate::i18n::msg_n(rules as u64, "Copied the CSS of {n} object", "Copied the CSS of {n} objects", &[]));
-    Ok(json!({ "css": css, "rules": rules }))
+    // The status bar shows the warnings as a Copy on the canvas shows its notes.
+    let mut warnings = io::notes_of(&r);
+    if r["rules"].as_array().into_iter().flatten().any(|rule| rule["image"].is_string()) {
+        warnings.push(PICTURES_NOT_COPIED.to_owned());
+    }
+    let status = match warnings.first() {
+        Some(first) => crate::sysclip::copied_with_notes(false, warnings.len(), first),
+        None => crate::i18n::msg_n(rules as u64, "Copied the CSS of {n} object", "Copied the CSS of {n} objects", &[]),
+    };
+    io::show_with_notes(app, status, warnings.clone());
+    Ok(json!({ "css": css, "rules": rules, "skipped": r["skipped"], "warnings": warnings }))
 }
 
 /// `css.exportFile {path?, scope?, …css.selection options}`: `css.export` written to `path`, else

@@ -49,6 +49,34 @@ fn copy_and_export_go_through_the_ui_commands() {
     assert!(log[1].1.starts_with(b"\x89PNG"));
 }
 
+/// Copied CSS reports what `css.selection` and `css.generate` warn about and the objects they leave
+/// out: in the reply, and the warnings also in the status bar.
+#[test]
+fn copy_reports_the_warnings_of_the_css() {
+    let (mut app, _) = app();
+    let r = app.run("css.copy", json!({})).unwrap();
+    assert_eq!((&r["warnings"], &r["skipped"]), (&json!([]), &json!(0)));
+    assert_eq!(app.ui.status, "Copied the CSS of 1 object");
+    // CSS has no star: its rule is only its box.
+    let star = app.run("shape.star", json!({"cx": 100, "cy": 50, "radius1": 30, "radius2": 15})).unwrap()["id"].clone();
+    app.run("layer.setProps", json!({"id": star, "name": "Badge"})).unwrap();
+    for p in [json!({"unnamed": false}), json!({"scope": "all", "unnamed": false})] {
+        let id = if p["scope"] == "all" { "css.generate" } else { "css.selection" };
+        let made = app.session.execute(id, &p).unwrap();
+        let r = app.run("css.copy", p.clone()).unwrap();
+        assert_eq!((&r["warnings"], &r["skipped"]), (&made["warnings"], &made["skipped"]), "{p}");
+        let notes = crate::io::notes_of(&r);
+        assert_eq!(notes.len(), 1, "{r}");
+        assert_eq!(app.ui.status, format!("Copied with 1 note: {}", notes[0]));
+        assert_eq!(app.ui.status_notes, Some((app.ui.status.clone(), notes)));
+    }
+    assert_eq!(app.run("css.copy", json!({"scope": "all", "unnamed": false})).unwrap()["skipped"], json!(1), "the rectangle has no name");
+    // Rasterized, its rule refers to a picture that the clipboard doesn't hold.
+    let r = app.run("css.copy", json!({"rasterize": true})).unwrap();
+    assert!(r["css"].as_str().unwrap().contains("url(Badge.png)"), "{r}");
+    assert_eq!(r["warnings"], json!([super::css_properties::PICTURES_NOT_COPIED]));
+}
+
 /// A CSS export with several notes: the status bar names the first, counts them, and keeps every
 /// one of them for its hover.
 #[test]

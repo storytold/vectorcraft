@@ -2645,6 +2645,7 @@ fn css_libraries_print_two_spot_inks_of_a_gradient_over_each_other() {
         })
         .unwrap();
         let r = run(&mut s, "swatch.library.save", json!({"format": "css", "names": ["Blend", "Brand"]}));
+        assert_eq!(r["warnings"], json!([]), "{mode}: every stop fits");
         let css = r["data"].as_str().unwrap();
         assert!(!css.contains("-ink:"), "{mode}: the inks are not saved: {css}");
         let value = css_value(css, "--blend");
@@ -2693,6 +2694,9 @@ fn css_libraries_hold_a_long_spot_gradient_to_the_stop_limit() {
         })
         .unwrap();
         let r = run(s, "swatch.library.save", json!({"format": "css", "names": ["Long"]}));
+        let warnings = r["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].as_str().unwrap().ends_with(": Long"), "the swatch is named once: {warnings:?}");
         css_value(r["data"].as_str().unwrap(), "--long").to_string()
     };
     let value = css(&mut s, gradient.clone());

@@ -514,6 +514,7 @@ fn unrolled_many_stops_keep_every_run() {
         assert!(stop.color.to_rgb().iter().zip(want.to_rgb()).all(|(a, b)| (a - b).abs() < 1e-5), "{:?}", stop.color);
     }
     assert!(matches!(pad.fitted(500), std::borrow::Cow::Borrowed(_)));
+    assert!(pad.fitted_thinned(16).1 && !pad.fitted_thinned(500).1, "only the fit to 16 stops leaves some out");
 }
 
 /// One run of more stops than the limit (255 inside it, and a copy of each end color at 0 and 1)
