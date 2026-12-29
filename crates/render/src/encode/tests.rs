@@ -1122,20 +1122,25 @@ fn artboard_bounds_do_not_count_brushed_repeats_on_other_artboards() {
 #[test]
 fn artboard_bounds_hold_the_steps_of_a_blend_past_the_brush_art_of_its_keys() {
     let mut d = nib_doc();
-    let thin = nib_line(&mut d, Paint::solid(Color::BLACK));
+    // Round joins on both keys leave no room for miter spikes in the box that culling uses.
+    let mut thin = nib_line(&mut d, Paint::solid(Color::BLACK));
+    thin.appearance.stroke_mut().unwrap().join = vectorcraft_doc::LineJoin::Round;
     let mut thick = nib_line(&mut d, Paint::solid(Color::BLACK));
     let stroke = thick.appearance.stroke_mut().unwrap();
-    (stroke.brush, stroke.width) = (None, 101.0);
+    (stroke.brush, stroke.width, stroke.join) = (None, 301.0, vectorcraft_doc::LineJoin::Round);
     let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(9), ..Default::default() };
     let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: vec![Arc::new(thin), Arc::new(thick)], spec: Box::new(spec) });
     let symbols = d.symbol_boxes();
     assert!(!fx::brush_room_holds(&symbols, &blend), "the room for the keys does not hold the steps");
     let grid = nib_grid_of_a_line();
     assert!(fx::brush_room_holds(&grid.0.symbol_boxes(), &grid.1), "the room for a line holds its copies");
+    let board = Rect::new(800.0, 0.0, 900.0, 100.0);
+    let room = crate::brush_fx::cull_bounds(&symbols, &blend);
+    assert!(room.is_some_and(|b| b.x1 < board.x0), "the box that culling uses ends before the artboard: {room:?}");
     drop(symbols);
-    // The widest step that has the brush is at least 31 pt wide, and its 20 pt nib is as many times larger.
-    let b = art_bounds_on(&holding(d, blend), Rect::new(200.0, 0.0, 300.0, 100.0));
-    assert!(b.is_some_and(|b| b.x1 > 300.0), "the steps are on the artboard: {b:?}");
+    // The widest step that has the brush is at least 91 pt wide, and its 20 pt nib is as many times larger.
+    let b = art_bounds_on(&holding(d, blend), board);
+    assert!(b.is_some_and(|b| b.x1 > board.x1), "the steps are on the artboard: {b:?}");
 }
 
 /// A document and a 2 × 2 repeat of a brushed line in it.

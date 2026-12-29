@@ -3710,7 +3710,9 @@ and an Intertwine group, or a group or symbol instance with effects, that holds 
 its brush art takes. It gets more when the object holds a placed file, or an object with Rasterize, an SVG
 filter, Radial Blur or an inverted Vector Halftone without Clip to Art, and past the 4,096 objects that one measurement
 makes. Each copy in a repeat counts as a group and the objects in it, and each step of a blend as the objects in it.
-Each blend, envelope and repeat counts too, and so do those on other artboards. A symbol instance or
+Each blend, envelope and repeat counts too. Blends and envelopes on other artboards count as well. A repeat, group or
+symbol instance that lies off the artboard, with the most room its brushes could take, counts only when it holds one of
+the things that [Use Preview Bounds](#use-preview-bounds) lists for Fit to Artwork Bounds. A symbol instance or
 inline graphic counts only in a blend, envelope or repeat, or in an Intertwine group or object with effects that holds
 one, and an instance with effects that holds one counts itself. The objects that effects make count as well, those of a
 blend, envelope or repeat twice. The art of a 3D effect on an object that can draw brush art counts with the copies that
@@ -19381,10 +19383,10 @@ the path of type. One measurement evaluates the brush art of up to 4,096 symbol 
 files, blends, envelopes and repeats, which the layers of a document share, from the bottom layer up. It estimates the
 brush art of the rest from the farthest their brushes can draw, with room for any random values of a brush, so the crop
 can have empty space there. An envelope can still draw past that estimate. Fit to Artwork Bounds does not count repeats,
-groups and symbol instances that lie off the artboard, unless they hold an effect, a clip, a blend, an envelope, a
-Repeater, type or a placed file, or a brush whose art has an effect. The crops of HP-GL, DXF and DWG measure a
-brushed stroke by its width. In a blend, envelope or repeat, and on the path of type, DXF and DWG also leave room for
-its brush art.
+groups and symbol instances that lie off the artboard with the most room their brushes could take, unless they hold an
+effect, a clip, a blend, an envelope, a Repeater, type or a placed file, or a brush whose art has an effect, a clip, an
+image, type, a symbol or a brushed stroke. The crops of HP-GL, DXF and DWG measure a brushed stroke by its width. In a
+blend, envelope or repeat, and on the path of type, DXF and DWG also leave room for its brush art.
 When Direct Selection includes both anchors and whole objects, the selection bounds combine the anchor positions
 with the bounds of the whole objects, measured according to this preference.
 
