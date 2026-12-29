@@ -1710,6 +1710,7 @@ fn board_document(item: &Item, grown: bool) -> Document {
 /// preset or the remembered settings were laid under it) that the files the rows write don't read
 /// ([`unused_option_notes`]).
 pub(crate) fn export(s: &mut Session, p: &Value, asked: &Value) -> Result<Value> {
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     switch_or(asked, "acknowledgeLoss", false, C)?;
     if asked.get("openLocation").is_some_and(|v| !v.is_boolean() && !v.is_null()) {
         return Err(bad(C, "`openLocation` is true or false"));
@@ -2171,6 +2172,7 @@ fn zip_name(naming: &Naming) -> String {
 
 /// [`ScreenExport::write`].
 fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let ScreenExport {
         o,
         mut rows,

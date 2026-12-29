@@ -278,8 +278,8 @@ pub struct DocState {
     pub action_studio: Arc<vectorcraft_doc::ActionStudio>,
     /// The latest recorded hand-drawn stroke with Keep Selected off.
     pub(crate) pending_stroke: Option<crate::cmd::actionstudio::PendingStroke>,
-    /// View → Show Transparency Grid, per document (saved view state, not undoable).
-    pub transparency_grid: bool,
+    /// The document's explicit transparency grid choice, if set. Saved outside undo history.
+    pub(crate) transparency_grid: Option<bool>,
     /// View → Show Missing Links: transient canvas decoration, never document artwork.
     pub show_missing_links: bool,
     /// Last worker scan, tied to the exact document snapshot it inspected.
@@ -816,6 +816,11 @@ impl DocState {
         self.svg_source_targets.extract_if(NodeId(next_id)..NodeId(previous_next_id), |_, _| true).collect()
     }
 
+    /// The document's transparency grid visibility, inheriting the preference when unset.
+    pub fn transparency_grid_enabled(&self, default: bool) -> bool {
+        self.transparency_grid.unwrap_or(default)
+    }
+
     /// Cached missing links still present and visible in the current art. Geometry-only edits
     /// keep their markers moving with the objects; relinking or embedding drops them immediately.
     pub fn marked_missing_links(&self) -> Vec<NodeId> {
@@ -846,7 +851,7 @@ impl DocState {
         // Saved view state lives here while the document is open (saves write it back).
         let view = doc.last_view.take();
         let action_studio = Arc::new(vectorcraft_doc::ActionStudio::default());
-        let transparency_grid = std::mem::take(&mut doc.transparency_grid);
+        let transparency_grid = doc.transparency_grid.take();
         let saved_open = doc.layers_open.take();
         let layers_open = OpenRows::new(&doc, saved_open);
         // Type not measured yet is measured in the fonts now as the document opens: a document

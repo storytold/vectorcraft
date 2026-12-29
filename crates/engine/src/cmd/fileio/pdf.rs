@@ -614,6 +614,7 @@ pub(crate) fn encode_with_base(cmd: &str, doc: &Document, p: &Value, base: LinkB
 /// [`encode_with_base`] modified at `modified` (Unix seconds) when given, instead of the time of
 /// writing.
 pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, base: LinkBase<'_>, modified: Option<i64>) -> Result<(Vec<u8>, Vec<Note>)> {
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     // Keep the editable object tree independent of preview fallbacks used by the drawn pages.
     let (full, placed) = crate::cmd::place::document::full_documents(doc, base);
     let _reads = full.use_prepared_placed_reads();
@@ -1089,6 +1090,7 @@ fn without_left_out(nodes: &[Arc<Node>], non_printing: bool) -> Option<Vec<Arc<N
 }
 
 fn export_pdf(s: &mut Session, p: &Value) -> Result<Value> {
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     if let Some(path) = str_param(p, "path") {
         super::check_not_lossy_overwrite(s.doc()?, path, p, C)?;
     }
@@ -1182,6 +1184,7 @@ impl DocumentCheck {
     /// The warnings of a PDF of the document written in memory in the captured color context (one page
     /// of the art's bounds with `useArtboards: false`), or the settings' own warnings when no document is open.
     pub fn warnings(&self) -> Result<Vec<String>> {
+        let _output = vectorcraft_doc::placed_document::OutputReads::begin();
         cms::with_active(self.cms.clone(), || {
             let Some(doc) = &self.doc else {
                 return Ok(self.set.warnings(&ActiveProfiles::default()).into_iter().map(|w| w.message).collect());
