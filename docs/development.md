@@ -766,7 +766,9 @@ None of these rules reads code that only test builds have, and none follows a se
 A Transform effect with Random on takes its shares from the id of its object, and an object in an Intertwine group, a live object or a compound path has raised areas, text wrap options or a look from that container.
 
 - `unsettled-look` reads the code that ships in `crates/doc`, `crates/effects`, `crates/eps`, `crates/flatten`, `crates/pdf`, `crates/render` and `crates/svg`. It reports `a.appearance = b.appearance.clone()` and `a.appearance = std::mem::take(&mut b.appearance)` in a function that also calls `alloc_id` or `reid`. A call to `settle_appearance`, `settle_own` or `settle_deep` before the assignment in the same function exempts it. Settle the appearance using the source object's ID so the new object draws the same. The rule does not check which object gets the new id. It does not find an appearance taken through a local or in the fields of a new object, or an id from another function. The commands of the engine are not read, because an object that a command makes takes shares of its own.
-- `unsettled-members` reads the commands of `crates/engine`. It reports a `remove_many` whose objects the code uses, in a function that does not call `intertwine::settle_members`. The statement `d.remove_many(&ids)?;` deletes the objects and is not reported. The rule does not check the order of the calls, and it does not find objects taken with `remove`.
+- `unsettled-members` reads the commands of `crates/engine`. It reports a `remove_many` whose objects the code uses, in a function that does not call
+  `intertwine::settle_members`. The statements `d.remove_many(&ids)?;`, `let _ = d.remove_many(&ids)?;` and `_ = d.remove_many(&ids)?;` discard the
+  removed objects and are exempt. The rule does not check the order of the calls, and it does not find objects taken with `remove`.
 
 Where the object has no such effect or cannot come from such a container, write `// test-lint: allow <rule> <reason>` on the line above.
 

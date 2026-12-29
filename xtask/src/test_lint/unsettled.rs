@@ -14,15 +14,15 @@
 //! `intertwine::settle_members` settles this after a move. The rule reads the commands of the engine. It
 //! reports a `remove_many` whose objects the code uses, in a function that does not call `settle_members`.
 //! `textwrap::taken_to` is no such call: it gives an object its text wrap options and settles nothing else.
-//! `d.remove_many(&ids)?;` deletes the objects, and the rule does not report it. It does not check the order
-//! of the calls or find objects taken one at a time with `remove`.
+//! A standalone call or a call whose result goes to `let _` or `_ =` deletes the objects and is exempt.
+//! The rule does not check the order of the calls or find objects taken one at a time with `remove`.
 //!
 //! Both rules read code that ships and look at each function by itself. A closure belongs to the function
 //! around it.
 
 use super::flow::{Span, callables, receiver};
 use super::loops::shipped;
-use super::{File, Hit, Rule, calls_at, contains, is_assignment, matching, norm, skip_turbofish, skip_ws, statement_end, words};
+use super::{File, Hit, Rule, arm_end, calls_at, contains, is_assignment, matching, norm, skip_turbofish, skip_ws, words};
 
 /// The crates whose new objects have to draw the same as the objects of the document. A command of the engine
 /// makes objects of its own, and each takes shares of its own.
@@ -101,16 +101,17 @@ fn takes_a_look(m: &[u8], at: usize) -> bool {
     if !m[..at].trim_ascii_end().ends_with(b".") || !is_assignment(m, equals) {
         return false;
     }
-    let value = norm(&m[equals + 1..statement_end(m, equals)]);
+    let value = norm(&m[equals + 1..arm_end(m, equals + 1)]);
     let moved = ["std::mem::take(", "core::mem::take(", "mem::take("].iter().any(|take| value.starts_with(take));
     value.ends_with(".appearance.clone()") || moved && value.ends_with(".appearance)")
 }
 
-/// Whether the call of the method `name` at `at` is a whole statement, up to the `?` for its error, so that
-/// nothing gets its result.
+/// Whether the statement containing the method call discards its result.
 fn is_dropped(m: &[u8], at: usize, name: &str) -> bool {
     let (from, _) = receiver(m, at);
-    if !matches!(m[..from].trim_ascii_end().last(), Some(b';' | b'{' | b'}')) {
+    let before = m[..from].trim_ascii_end();
+    let start = discard_prefix(before).unwrap_or(before);
+    if !matches!(start.last(), None | Some(b';' | b'{' | b'}')) {
         return false;
     }
     let mut end = after_call(m, at + name.len());
@@ -124,6 +125,14 @@ fn is_dropped(m: &[u8], at: usize, name: &str) -> bool {
         };
     }
     false
+}
+
+/// The code before a trailing `let _ =` or `_ =`.
+fn discard_prefix(before: &[u8]) -> Option<&[u8]> {
+    let head = before.strip_suffix(b"=")?.trim_ascii_end().strip_suffix(b"_")?;
+    let trimmed = head.trim_ascii_end();
+    let start = if head.len() > trimmed.len() { trimmed.strip_suffix(b"let").unwrap_or(trimmed) } else { trimmed };
+    Some(start.trim_ascii_end())
 }
 
 /// The end of the call whose name ends at `end`.
@@ -147,7 +156,12 @@ mod tests {
         hits_in(rule, path, src).iter().map(|h| h.line).collect()
     }
 
-    const LOOK: &str = "fn grouped(d: &mut Document, n: &mut Node) -> Node {\n    let mut g = Node::group(d.alloc_id(), vec![]);\n    g.appearance = n.appearance.clone();\n    g\n}\n";
+    const LOOK: &str = concat!(
+        "fn grouped(d: &mut Document, n: &mut Node) -> Node {\n",
+        "    let mut g = Node::group(d.alloc_id(), vec![]);\n",
+        "    g.appearance = n.appearance.clone();\n",
+        "    g\n}\n",
+    );
 
     #[test]
     fn a_new_object_that_gets_the_look_of_another_one_is_reported() {
@@ -167,6 +181,18 @@ mod tests {
         assert_eq!(lines("unsettled-look", FLATTEN, &late), [3]);
         let other = format!("{LOOK}fn other(n: &mut Node) {{\n    settle_own(n);\n}}\n");
         assert_eq!(lines("unsettled-look", FLATTEN, &other), [3], "another function settles its own object");
+    }
+
+    #[test]
+    fn appearance_assignments_can_end_without_a_semicolon() {
+        for assignment in [
+            "if copy { g.appearance = layers[index(x, y)].appearance.clone() }",
+            "match source { Some(k) => g.appearance = k.appearance.clone(), None => () }",
+            "consume(g.appearance = std::mem::take(&mut n.appearance));",
+        ] {
+            let src = LOOK.replace("g.appearance = n.appearance.clone();", assignment);
+            assert_eq!(lines("unsettled-look", FLATTEN, &src), [3], "{assignment}");
+        }
     }
 
     #[test]
@@ -197,6 +223,8 @@ mod tests {
         assert_eq!(lines("unsettled-members", COMMAND, MOVE), [2]);
         for body in [
             "    let taken = if copy { copies(d) } else { d.remove_many(ids)? };\n    insert(d, taken)",
+            "    let _taken = d.remove_many(&ids)?;\n    Ok(())",
+            "    _ = d.remove_many(&ids)?.into_iter().for_each(insert);\n    Ok(())",
             "    insert(d, d.remove_many(ids)?)",
             "    d.remove_many(ids)?.into_iter().for_each(insert);\n    Ok(())",
             "    d.remove_many(ids).map(|taken| insert(taken, taken_to(d, id, to)))",
@@ -212,6 +240,8 @@ mod tests {
     fn deleted_and_settled_objects_are_not_reported() {
         for body in [
             "    d.remove_many(ids)?;\n    Ok(())",
+            "    let _ = d.remove_many(&ids)?;\n    Ok(())",
+            "    _ = d.remove_many(&ids)?;\n    Ok(())",
             "    d.children(id)?;\n    d.remove_many(ids).map_err(|e| bad(C, format!(\"remove: {e}\")))?;\n    Ok(())",
             "    if gone {\n        d.remove_many(ids)?;\n    }\n    d\n        .remove_many(&outer)?;\n    Ok(())",
             "    let taken = d.remove_many(ids)?;\n    insert(d, taken);\n    super::intertwine::settle_members(d, &placed, &left, None)",
