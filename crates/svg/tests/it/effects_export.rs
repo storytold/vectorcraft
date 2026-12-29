@@ -439,10 +439,16 @@ fn a_live_filters_region_holds_the_raster_effects_inside_the_object() {
     let art = Node { id: NodeId(1003), ..square() };
     let template = layer(1001, vec![traced], true);
     let nested = Node::group(NodeId(1004), vec![std::sync::Arc::new(template.clone())]);
-    for omitted in [template, nested] {
+    for omitted in [template.clone(), nested] {
         let found = region(layer(1000, vec![omitted, art.clone()], false), json!({}));
         assert!(largest_difference(found, [100.0, 100.0, 50.0, 50.0]) < 0.5, "a layer with a template layer: {found:?}");
     }
+    let mut d = Document::new(400.0, 400.0);
+    let symbol_art = std::sync::Arc::new(layer(1005, vec![template, art], false));
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Traced".into(), art: symbol_art });
+    let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Traced".into(), xf: Affine::IDENTITY });
+    let found = live_filter_region(d, instance, json!({}));
+    assert!(largest_difference(found, [100.0, 100.0, 50.0, 50.0]) < 0.5, "a symbol with a template layer: {found:?}");
     // A user space with units twice as large has half the numbers, the stroke's weight included.
     let once = region(outlined(shadow(30.0, 30.0)), diagonal);
     let twice = region(outlined(shadow(30.0, 30.0)), json!({ "axes": [h, h, -h, h], "scale": 2.0 }));

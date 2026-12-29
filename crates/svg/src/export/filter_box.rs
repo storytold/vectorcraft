@@ -52,7 +52,14 @@ pub(super) fn without_template_layers(n: &Node) -> Node {
 pub(super) fn raster_paint_box(symbols: &SymbolBoxes, brushes: &BrushLookup, n: &Node, to: Affine) -> Option<Rect> {
     let mut art = BrushArt { symbols, brushes, to, beyond: None, left: MAX_BOX_OBJECTS };
     let laid = art.laid(n, false);
-    craft_geom::union_opt(vectorcraft_effects::preview::raster_paint_in(symbols, &laid, to), art.beyond)
+    let raster = vectorcraft_effects::preview::raster_paint_in(symbols, &laid, to);
+    let bounds = craft_geom::union_opt(raster, art.beyond);
+    if symbols.bounds_work_limit_hit() {
+        // Use the renderer's bounds to cover raster reach skipped after the measurement limit.
+        let fallback = vectorcraft_render::effect_bounds(symbols, n).map(|b| to.transform_rect_bbox(b));
+        return craft_geom::union_opt(bounds, fallback);
+    }
+    bounds
 }
 
 /// Objects given with the art of their brushes in place of the brushed strokes, for measuring the
@@ -81,11 +88,7 @@ impl BrushArt<'_, '_> {
         }
         let inside = inside || has_raster(&n.appearance.effects);
         match &n.kind {
-            NodeKind::Path { .. } | NodeKind::Compound { .. }
-                if geometry_before_raster(&n.appearance.effects) && n.appearance.items.iter().all(|i| geometry_before_raster(i.effects())) =>
-            {
-                self.laid_rows(n)
-            }
+            NodeKind::Path { .. } | NodeKind::Compound { .. } if can_lay_rows(&n.appearance) => self.laid_rows(n),
             // The brushes in inline graphics are measured with the whole type.
             NodeKind::Text(t)
                 if !holds_reshaped(&n.appearance)
@@ -208,6 +211,14 @@ fn reshapes(effects: &[Effect]) -> bool {
 /// [`reshapes`] of the effects of `appearance` or of one of its fills and strokes.
 fn holds_reshaped(appearance: &Appearance) -> bool {
     reshapes(&appearance.effects) || appearance.items.iter().any(|i| reshapes(i.effects()))
+}
+
+/// Can the rows be laid out before measuring raster reach? Their raster effects follow Transform
+/// effects in the original appearance ([`vectorcraft_effects::item_effects_in`]).
+fn can_lay_rows(appearance: &Appearance) -> bool {
+    let mut effects = std::iter::once(appearance.effects.as_slice()).chain(appearance.items.iter().map(|i| i.effects().as_slice()));
+    let transformed = effects.clone().flatten().any(|e| e.visible && e.id == "distort.transform");
+    !(transformed && effects.clone().any(has_raster)) && effects.all(geometry_before_raster)
 }
 
 /// Are all visible reshaping effects geometry effects that precede the visible raster effects?

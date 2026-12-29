@@ -384,11 +384,16 @@ pub fn bounds_in(symbols: &SymbolBoxes, n: &Node, a: Affine) -> Option<Rect> {
 /// The box, in the frame `a` maps document coordinates to, of what the raster effects in `n` (its own,
 /// those of its fills and strokes and those of the objects in it) paint, with the paint they are made
 /// from. A shadow counts on the side where it falls, and a blur as far as the renderer draws it. Strokes
-/// count by their weights in the document, without brushes. For a frame along the document axes or
-/// with a zero or nonfinite axis length, the document box is mapped to the frame. The box can be just
-/// the original paint when the effects paint nothing past it, as with a shadow at 0% opacity.
-/// `None` when there is no raster effect to measure.
+/// count by their weights in the document, without brushes. For a frame along the document axes,
+/// the document box is mapped to the frame. An object-level effect that paints nothing past the
+/// paint gives the paint alone. Fills and strokes whose effects cannot paint past them are left out
+/// of the raster reach. Returns `None` when there is no raster effect to measure or the frame is
+/// nonfinite or has a zero or nonfinite determinant.
 pub fn raster_paint_in(symbols: &SymbolBoxes, n: &Node, a: Affine) -> Option<Rect> {
+    let det = a.determinant();
+    if !a.is_finite() || !det.is_finite() || det == 0.0 {
+        return None;
+    }
     let drawn = Drawn { blurs: BlurReach::Drawn, ..Drawn::new(symbols) };
     let measured = |frame: Affine| {
         let measure = |c: &Node| drawn.bounds_in(c, frame);
@@ -396,12 +401,12 @@ pub fn raster_paint_in(symbols: &SymbolBoxes, n: &Node, a: Affine) -> Option<Rec
     };
     let [p, q, s, t, ..] = a.as_coeffs();
     let along_axes = (q == 0.0 && s == 0.0) || (p == 0.0 && t == 0.0);
-    let (across, down) = (p.hypot(s), q.hypot(t));
-    if along_axes || across == 0.0 || down == 0.0 || !across.is_finite() || !down.is_finite() {
+    if along_axes {
         return measured(Affine::IDENTITY).map(|b| a.transform_rect_bbox(b));
     }
     // Strokes keep their weights in any frame. Along each axis of this one, a distance in the document
     // to every side spans as much as in the document ([`grown_in`]).
+    let (across, down) = (p.hypot(s), q.hypot(t));
     let frame = Affine::scale_non_uniform(1.0 / across, 1.0 / down) * a;
     measured(frame).map(|b| Affine::scale_non_uniform(across, down).transform_rect_bbox(b))
 }
@@ -1732,6 +1737,11 @@ impl<'s, 'd> Drawn<'s, 'd> {
         union_opt(r, paint.bounds.filter(|_| paint.raster))
     }
 
+    /// Whether `n` is omitted from paint measurement. Template layers still count for Preview Bounds.
+    fn skips_paint(&self, n: &Node) -> bool {
+        !n.visible || n.opacity <= 0.0 || n.is_guide() || (matches!(self.blurs, BlurReach::Drawn) && n.is_template()) || !shows_member(n)
+    }
+
     /// What `n` (its box without raster effects is `own_box`) and the raster effects in it paint
     /// ([`spread_stack`]). Container evaluation places the appearance rows and copies before their
     /// effects are measured, and an Intertwine group with geometry effects is measured by its
@@ -1739,7 +1749,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// out: the caller adds their editing boxes. An object's own raster effects paint around the
     /// whole paint, without members and appearance rows that paint nothing.
     fn paint(&self, n: &Node, a: Affine, own_box: &mut dyn FnMut() -> Option<Rect>, measure: &dyn Fn(&Node) -> Option<Rect>, whole: bool) -> Painted {
-        if !n.visible || n.opacity <= 0.0 || n.is_guide() || !shows_member(n) {
+        if self.skips_paint(n) {
             return Painted::default();
         }
         let doc = self.symbols.document();
