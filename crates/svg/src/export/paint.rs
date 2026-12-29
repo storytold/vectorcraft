@@ -20,11 +20,11 @@ use vectorcraft_doc::symbol_overrides::dynamic_art;
 use vectorcraft_doc::{NodeKind, PatternDef, StandIn, SymbolBoxes};
 
 /// The warning for embedded CMYK images.
-const CMYK_IMAGES: &str = "SVG has only RGB colors: CMYK images are written as sRGB";
+pub const CMYK_IMAGES: &str = "SVG has only RGB colors: CMYK images are written as sRGB";
 /// The warning for CMYK images the file only links to.
 const CMYK_LINKS: &str = "SVG links to CMYK images: browsers show them in other colors or not at all. Embed the images to write them as sRGB";
 /// The warning for embedded CMYK images whose inks there isn't enough memory for.
-const CMYK_NO_MEMORY: &str =
+pub const CMYK_NO_MEMORY: &str =
     "there isn't enough memory for the inks of a CMYK image: it isn't written with the colors the canvas shows, and browsers may not show it";
 
 /// CMYK image `b` in sRGB, with the colors the canvas shows ([`vectorcraft_render::cmyk_rgba`]),

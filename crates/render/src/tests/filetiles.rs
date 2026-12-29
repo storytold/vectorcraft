@@ -758,7 +758,7 @@ fn tiles_need_room_for_accumulators_and_tint_tables() {
 #[test]
 fn a_bilevel_scan_needs_room_for_a_full_width_accumulator() {
     let file = pattern(8);
-    let scan = |room| with_allowance(ALLOWANCE, || paint::with_decode_room(room, || paint::rows_bilevel(&file, &[], paint::Stencil::Coverage)));
+    let scan = |room| with_allowance(ALLOWANCE, || paint::with_decode_room(room, || paint::rows_bilevel(&file, &[], paint::Stencil::Coverage, None)));
     assert_eq!(scan(560_000), None);
     assert_eq!(scan(650_000), Some(false));
 }
@@ -774,7 +774,7 @@ fn a_recolored_bilevel_scan_charges_the_files_pixels() {
     let scan = |budget, recolor: &[Arc<_>]| {
         let allowance = Allowance { images: 0, pixels: budget, refused: false };
         let (answer, left) = render_allowance::with_allowance(allowance, || {
-            with_allowance(ALLOWANCE, || paint::rows_bilevel(&file, recolor, paint::Stencil::Coverage))
+            with_allowance(ALLOWANCE, || paint::rows_bilevel(&file, recolor, paint::Stencil::Coverage, None))
         });
         (answer, left.pixels, left.refused)
     };
@@ -795,9 +795,234 @@ fn a_binary_stencil_requires_binary_alpha() {
             image::Rgba(if (x, y) == (0, 0) { [255, 255, 255, alpha] } else { [value, value, value, 255] })
         });
         let bytes = encoded(image::DynamicImage::ImageRgba8(img), image::ImageFormat::Png);
-        with_allowance(ALLOWANCE, || paint::rows_bilevel(&bytes, &[], paint::Stencil::Binary))
+        with_allowance(ALLOWANCE, || paint::rows_bilevel(&bytes, &[], paint::Stencil::Binary, None))
     };
     assert_eq!([scan(128), scan(0)], [Some(false), Some(true)]);
+}
+
+/// The inks of a test image, each pixel's different from its neighbors'.
+fn ink_pattern(mark: u8) -> vectorcraft_doc::cmyk::Inks {
+    let data = (0..SIDE).flat_map(|y| (0..SIDE).flat_map(move |x| [(x % 7 * 30) as u8, (y % 5 * 50) as u8, mark, ((x + y) % 2 * 120) as u8]));
+    vectorcraft_doc::cmyk::Inks::new(SIDE, SIDE, data.collect()).unwrap()
+}
+
+/// Two [`document`]s of a CMYK image of `inks` in a document of colors `mode`. Their files differ, so
+/// that the store doesn't share their pixels.
+fn ink_documents(inks: &vectorcraft_doc::cmyk::Inks, mode: vectorcraft_doc::ColorMode) -> [Document; 2] {
+    [None, Some((144.0, 144.0))].map(|ppi| {
+        let mut d = document(Vec::new());
+        d.color_mode = mode;
+        d.images.insert("large".into(), ImageBlob::cmyk_tiff_at(inks, ppi).unwrap());
+        d
+    })
+}
+
+/// A CMYK image past the limit shows its own pixels, as other images do, through the display table.
+#[test]
+fn a_cmyk_image_past_the_limit_shows_its_own_pixels() {
+    let [large, whole] = ink_documents(&ink_pattern(31), vectorcraft_doc::ColorMode::Rgb);
+    let before = decode_failures();
+    for (scale, at, reads) in [(1.0, 980, 2), (0.5, 450, 1)] {
+        let decodes = image_decodes();
+        let shown = view(&large, scale, at, &hard_pixels());
+        assert_eq!(image_decodes() - decodes, reads, "the smaller copy once, and the tiles in one pass at {scale}");
+        let want = drawn_whole(&whole, scale, at, &hard_pixels());
+        assert!(want.windows(2).any(|p| p[0] != p[1]), "the image shows");
+        assert!(near(&shown, &want), "at {scale}");
+    }
+    assert_eq!(decode_failures(), before);
+}
+
+#[test]
+fn cmyk_tiles_show_through_the_embedded_profile() {
+    use vectorcraft_color::cms::{self, Cms, ColorSettings};
+
+    let icc = cms::icc_bytes(cms::FOGRA52_CMYK).unwrap();
+    let active = Arc::new(Cms::new(&ColorSettings { cmyk: cms::FOGRA51_CMYK.into(), ..Default::default() }).unwrap());
+    let inks = ink_pattern(35);
+    let [mut large, whole] = [None, Some((144.0, 144.0))].map(|ppi| {
+        let mut d = document(Vec::new());
+        d.color_mode = vectorcraft_doc::ColorMode::Rgb;
+        d.images.insert("large".into(), ImageBlob::cmyk_tiff_with_icc_at(&inks, Some(&icc), ppi).unwrap());
+        let id = image_id(&d);
+        d.node_mut(id).unwrap().extras_mut().embedded_profile = true;
+        d
+    });
+    cms::with_active(active, || {
+        let opts = RenderOptions { image_mips: false, ..hard_pixels() };
+        let shown = view(&large, 1.0, 980, &opts);
+        let key = blobs::blob_key_with(&large.images["large"], true).0;
+        let tile = images::ImageKey { tile: Some((0, 0)), own_grid: true, ..key };
+        assert!(blobs::lookup(&tile, false).is_some());
+        assert!(near(&shown, &drawn_whole(&whole, 1.0, 980, &opts)));
+        let id = image_id(&large);
+        large.node_mut(id).unwrap().extras_mut().embedded_profile = false;
+        assert!(!near(&shown, &view(&large, 1.0, 980, &opts)));
+    });
+}
+
+/// A first tile read rejects a short compressed strip even when its byte range fits in the file.
+#[test]
+fn a_first_cmyk_tile_read_without_mips_refuses_a_short_strip() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, TiffCompression, encode};
+
+    let size = (128, SIDE);
+    let samples = vec![73; (size.0 * size.1 * 4) as usize];
+    let image = Image::from_u8(size.0, size.1, ChannelLayout::Cmyk, samples).unwrap();
+    let options = EncodeOptions { tiff_compression: TiffCompression::PackBits, ..Default::default() };
+    let file = encode(&image, Format::Tiff, &options).unwrap();
+    let d = |file| {
+        let mut d = document_of(Vec::new(), size);
+        d.images.insert("large".into(), ImageBlob::new("image/tiff", file));
+        d
+    };
+    let tile_key = |d: &Document| {
+        let (key, _, size) = blobs::blob_key(&d.images["large"]);
+        assert_eq!(size, None, "first read");
+        images::ImageKey { tile: Some((0, 0)), own_grid: true, ..key }
+    };
+    let opts = RenderOptions { image_mips: false, ..hard_pixels() };
+    let intact = d(file.clone());
+    let key = tile_key(&intact);
+    let _ = view(&intact, 1.0, 0, &opts);
+    assert!(blobs::lookup(&key, false).is_some(), "the first tile was read");
+    let intact_blob = &intact.images["large"];
+    let (w, h) = with_allowance(ALLOWANCE, || reduced_size(&intact_blob.bytes)).unwrap();
+    assert_eq!(blobs::blob_key(intact_blob).2, Some((u16::try_from(w).unwrap(), u16::try_from(h).unwrap())));
+
+    let tiff = craft_tiff::Tiff::parse(&file).unwrap();
+    let ifd = &tiff.ifds[0];
+    let first = |tag| ifd.value(tag).unwrap().to_u64_vec()[0] as usize;
+    let offset = first(craft_tiff::tags::STRIP_OFFSETS);
+    let count = first(craft_tiff::tags::STRIP_BYTE_COUNTS);
+    let mut file = file;
+    file[offset..offset + count].fill(128); // PackBits no-ops.
+    let rows = vectorcraft_doc::cmyk::InkRows::open(&file).unwrap();
+    assert_eq!(
+        rows.read(|top, inks| {
+            assert_eq!((top, inks[0]), (0, [0; 4]));
+            std::ops::ControlFlow::Break(())
+        }),
+        Some(Ok(()))
+    );
+    let short = d(file);
+    let key = tile_key(&short);
+    let before = decode_failures();
+    let _ = view(&short, 1.0, 0, &opts);
+    assert!(blobs::lookup(&key, false).is_none(), "no tile with zero-filled rows");
+    assert!(decode_failures() > before);
+}
+
+/// The inks and the separation preview of a CMYK image past the limit come from its own inks, not from
+/// its displayed colors separated again: in tiles, halved tiles and the smaller copy.
+#[test]
+fn a_cmyk_image_past_the_limit_paints_its_own_inks() {
+    // Inks that separating their displayed color would not give back; the cyan varies, so that the
+    // compressed file is long enough for its pixels.
+    let data = (0..SIDE * SIDE).flat_map(|i| [(i.wrapping_mul(2_654_435_761) >> 30) as u8, 102, 255, 140]).collect();
+    let inks = vectorcraft_doc::cmyk::Inks::new(SIDE, SIDE, data).unwrap();
+    let [large, whole] = ink_documents(&inks, vectorcraft_doc::ColorMode::Cmyk);
+    let region = |scale: f64, at: f64| Rect::new(at, at, at + 100.0 / scale, at + 100.0 / scale);
+    for (scale, at) in [(1.0, 1080.0), (1.0, 980.0), (0.5, 980.0), (0.1, 980.0)] {
+        let drawn = || with_allowance(ALLOWANCE, || Renderer::new().render_region_inks(&large, region(scale, at), scale, &hard_pixels()));
+        let made = drawn();
+        assert_eq!(made.len(), 100 * 100 * 4, "four inks a pixel at {scale}");
+        let px = made.as_chunks::<4>().0.get(20 * 100 + 20).unwrap();
+        let off = px.iter().zip([1u8, 102, 255, 140]).map(|(a, b)| a.abs_diff(b)).max();
+        assert!(off.is_some_and(|off| off <= 2), "{px:?} at {scale}");
+        let decodes = image_decodes();
+        assert_eq!(drawn(), made);
+        assert_eq!(image_decodes(), decodes, "kept at {scale}");
+    }
+    let proof = proof::ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() };
+    let opts = RenderOptions { proof: Some(proof), ..hard_pixels() };
+    for (scale, at) in [(1.0, 980), (1.0, 1080), (0.5, 450)] {
+        let want = drawn_whole(&whole, scale, at, &opts);
+        assert!(near(&view(&large, scale, at, &opts), &want), "the black plate at {scale}");
+    }
+}
+
+/// The smaller copy of a CMYK image past the limit keeps its inks, and its tiles are left out while the
+/// store has none of them.
+#[test]
+fn the_inks_of_a_cmyk_image_past_the_limit_are_found_for_its_pixels() {
+    let blob = ImageBlob::cmyk_tiff(&ink_pattern(32)).unwrap();
+    with_allowance(ALLOWANCE, || {
+        let (key, pm) = blobs::blob_pixmap(&blob, false).unwrap();
+        assert!(u32::from(pm.width()) < SIDE);
+        let inks = ink::sized_key_inks(&key, Some(&blob), (pm.width(), pm.height()), &key).unwrap().unwrap();
+        assert_eq!(inks.size(), (u32::from(pm.width()), u32::from(pm.height())));
+        let yellow: Vec<u8> = inks.iter().map(|p| p[2]).collect();
+        assert_eq!(yellow, vec![32; pm.data().len()]);
+        let tile = images::ImageKey { tile: Some((0, 0)), own_grid: true, ..key };
+        let before = decode_failures();
+        assert!(ink::sized_key_inks(&tile, Some(&blob), (1024, 1024), &tile).is_err());
+        assert!(DecodeFailures::since(before).no_room_for(&blob));
+    });
+}
+
+/// Without room to read the inks of a CMYK image past the limit in parts, its pixels and its inks are
+/// reported as left out for want of memory for its inks.
+#[test]
+fn inks_past_the_limit_without_room_are_reported_as_lacking_memory() {
+    let blob = ImageBlob::cmyk_tiff(&ink_pattern(34)).unwrap();
+    let (key, _, _) = blobs::blob_key(&blob);
+    let pixels = || assert!(blobs::blob_pixmap(&blob, false).is_none());
+    let inks = || assert!(ink::sized_key_inks(&key, Some(&blob), (100, 100), &key).is_err());
+    for draw in [&pixels as &dyn Fn(), &inks] {
+        let before = decode_failures();
+        with_allowance(ALLOWANCE, || paint::with_decode_room(1_000, draw));
+        let failed = DecodeFailures::since(before);
+        assert_eq!(decode_failures() - before, 1, "counted once");
+        assert!(failed.no_room_for(&blob) && failed.no_memory_for_inks());
+    }
+}
+
+#[test]
+fn a_darkened_cmyk_copy_matches_the_darkened_whole_image() {
+    let side = 400;
+    let inks = vectorcraft_doc::cmyk::Inks::new(side, side, [59, 131, 203, 41].repeat((side * side) as usize)).unwrap();
+    let darkened = |blob: &ImageBlob| {
+        let (key, pm) = blobs::blob_pixmap(blob, false).unwrap();
+        let (_, dark) = ink::ink_image(&key, &pm, Ink::Display.darkened(0.25), Some(blob), false).unwrap();
+        assert_ne!(pm.data()[0], dark.data()[0]);
+        dark
+    };
+    let large = ImageBlob::cmyk_tiff(&inks).unwrap();
+    let whole = ImageBlob::cmyk_tiff_at(&inks, Some((144.0, 144.0))).unwrap();
+    let shown = with_allowance(ALLOWANCE, || darkened(&large));
+    let want = darkened(&whole);
+    assert_eq!(u32::from(want.width()), side);
+    assert!(shown.width() < want.width());
+    assert_eq!(shown.data(), &want.data()[..shown.data().len()]);
+}
+
+/// Finding whether a CMYK image is black and white looks at the pixels its inks show.
+#[test]
+fn a_bilevel_scan_of_inks_uses_the_pixels_they_show() {
+    let blob = ImageBlob::cmyk_tiff(&ink_pattern(33)).unwrap();
+    let lut = ink::display_lut().0;
+    let effect = vectorcraft_doc::Effect { id: "adjust.curves".into(), params: serde_json::json!({ "points": [[0, 0], [255, 0]] }), visible: true };
+    let black = [Arc::new(vectorcraft_effects::color_map(&[effect]).unwrap())];
+    let scan = |recolor: &[Arc<_>], lut| with_allowance(ALLOWANCE, || paint::rows_bilevel(&blob.bytes, recolor, paint::Stencil::Opaque, lut));
+    assert_eq!([scan(&[], Some(&*lut)), scan(&black, Some(&*lut)), scan(&black, None)], [Some(false), Some(true), None]);
+    let token = vectorcraft_doc::cancel::CancelToken::new();
+    token.cancel();
+    assert_eq!(vectorcraft_doc::cancel::scope(&token, None, || scan(&black, Some(&*lut))), None);
+}
+
+/// An opaque colorized CMYK image past the limit is colorized from the pixels its inks show.
+#[test]
+fn an_opaque_colorized_cmyk_image_past_the_limit_shows_its_own_pixels() {
+    let [mut large, mut whole] = ink_documents(&ink_pattern(34), vectorcraft_doc::ColorMode::Rgb);
+    for d in [&mut large, &mut whole] {
+        let id = image_id(d);
+        let mut extras = d.node_mut(id).unwrap().extras_mut();
+        extras.colorize = Some(Box::new(Paint::solid(Color::rgb(0.8, 0.1, 0.1))));
+        extras.colorize_opaque = true;
+    }
+    let want = drawn_whole(&whole, 1.0, 980, &hard_pixels());
+    assert!(near(&view(&large, 1.0, 980, &hard_pixels()), &want));
 }
 
 /// A block at the image's edge is the mean of the pixels it has. Tiles aren't read after a cancel, and

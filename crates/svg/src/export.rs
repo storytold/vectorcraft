@@ -44,7 +44,7 @@ pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
 pub(crate) use outlined::{FEATHER, GLOW, OUTLINED, outlined_as};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
 pub(crate) use output::{object_id_name, sanitize_id};
-pub use paint::SHARED_IMAGE_SIZE;
+pub use paint::{CMYK_IMAGES, CMYK_NO_MEMORY, SHARED_IMAGE_SIZE};
 pub(crate) use paint::{one_place, shown_gradient, smooth_offset_decimals};
 use text::{CarriedFace, FaceKey, FontPlace, FontUse};
 
