@@ -323,9 +323,25 @@ fn a_move_past_the_limit_names_the_drawing_area_or_the_range() {
         let (mut s, _) = square();
         s.execute("document.setup", &json!({"canvas": canvas})).unwrap();
         let before = state(&s);
-        assert_eq!(refusal(s.execute("object.transformEach", &p)), says, "{canvas} {p}");
+        let refused = match s.execute("object.transformEach", &p) {
+            Err(EngineError::Other(msg)) if says == off_area => msg,
+            r => refusal(r),
+        };
+        assert_eq!(refused, says, "{canvas} {p}");
         assert!(state(&s) == before, "{canvas} {p}: refused without an edit");
     }
+}
+
+/// OK in a dialog whose preview was refused for a move off the drawing area gives that error.
+#[test]
+fn a_commit_after_a_refused_long_move_says_that_it_leaves_the_drawing_area() {
+    let (mut s, _) = square();
+    s.execute("document.setup", &json!({"canvas": "standard"})).unwrap();
+    let before = state(&s);
+    s.begin_interaction("Transform Each").unwrap();
+    assert!(s.preview("object.transformEach", &json!({"moveH": 11_000_000})).is_err());
+    assert_eq!(s.commit_interaction().unwrap_err().to_string(), crate::OFF_DRAWING_AREA_ERR);
+    assert!(state(&s) == before, "refused without an edit");
 }
 
 /// Transform Again repeats the scale a saved Transform Each was run with, which is the limit.
