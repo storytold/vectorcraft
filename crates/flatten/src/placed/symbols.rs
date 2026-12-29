@@ -36,7 +36,8 @@ use weight::weight;
 /// the original and the instances get a copy under a free name. Art scaled unevenly can give a symbol with
 /// 9-slice guides, and the symbols that show it, different copies depending on how its instances
 /// are turned and sized. Art that needs too many distinct fits or too much additional symbol art is an error for `cmd`.
-/// Template Repeaters keep the art of a dynamic symbol's changed instances ([`name_changed_sources`]).
+/// Template Repeaters keep their original source label when a fitted dynamic symbol no longer
+/// supports its recorded swaps ([`name_changed_sources`]).
 pub fn fit(src: &mut Document, nodes: &mut [Node], m: Affine, cmd: &str) -> Result<()> {
     fit_all(src, nodes, &[m], &mut Spent::default(), cmd).map(|_| ())
 }
@@ -215,7 +216,7 @@ pub fn fit_all(src: &mut Document, nodes: &mut [Node], placements: &[Affine], sp
 
 /// Name the unnamed sources of Template Repeaters that draw a variant after its base symbol
 /// ([`name_template_sources`]), in `nodes` and in the symbols, patterns and brushes of their document
-/// `src`: the document the art goes to gets the variants as ordinary symbols.
+/// `src`. The label is still available if the fitted variant cannot be linked in the destination.
 pub(super) fn name_changed_sources(src: &mut Document, nodes: &mut [Node]) {
     let bases = src.variant_bases();
     if bases.is_empty() {

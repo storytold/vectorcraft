@@ -26,6 +26,7 @@ mod fitted;
 #[cfg(not(target_arch = "wasm32"))]
 mod font_folder;
 mod fontdb;
+mod glyph_needs;
 mod harakat;
 pub mod hyphen;
 mod justify;
@@ -39,6 +40,7 @@ mod shape;
 #[cfg(not(target_arch = "wasm32"))]
 mod suitcase;
 mod svg_glyph;
+mod table_order;
 #[cfg(any(test, feature = "test-fonts"))]
 pub mod test_fonts;
 pub mod thread;
@@ -59,7 +61,7 @@ pub use features::{
 };
 pub use file_font::{
     FILE_FONT_UPEM, FileFontInfo, FileGlyph, FileLigature, MAX_FILE_GLYPHS, MAX_LIGATURE_CHARS, MAX_MERGED_NAMES, build_file_font,
-    build_merged_file_font, can_write_file_glyph, separate_file_font_names,
+    build_merged_file_font, can_write_file_advance, can_write_file_glyph, separate_file_font_names,
 };
 pub use fitted::{FitAt, Side, fit_to_path, side_of};
 pub use fontdb::{
@@ -73,6 +75,7 @@ pub use fontdb::{
     set_saved_font_list_dir, set_user_font_dirs, set_user_font_dirs_confined, style_weight, system_font_dirs, take_back_user_font_dirs,
     user_font_dirs, with_deep_stack,
 };
+pub use glyph_needs::GlyphNeeds;
 pub use hyphen::{
     hyphenation_exceptions, save_hyphenation_exceptions, set_hyphenation_exceptions, set_hyphenation_exceptions_by, take_back_hyphenation_exceptions,
 };
@@ -88,8 +91,9 @@ pub use layout::{
     take_source_composer, uses_shaped_frame,
 };
 pub use shape::{
-    aki_space, cased_chars, cased_text, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, is_cjk, is_mark, kinsoku_set_from,
-    line_breaks, line_start_space, repeat_base, shaped_texts, spacing_scale, undrawn_chars, undrawn_in_runs, upright_spacing_scale,
+    aki_space, cased_chars, cased_text, drawn_chars, drawn_clusters, has_single_ligature_segment, inseparable, is_cjk, is_east_asian_character,
+    is_mark, kinsoku_set_from, line_breaks, line_start_space, repeat_base, shaped_texts, spacing_scale, undrawn_chars, undrawn_in_runs,
+    upright_spacing_scale,
 };
 pub use vectorcraft_doc::TextObject;
 

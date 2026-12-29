@@ -8,6 +8,7 @@ use super::{
     CommandSpec, DRAWS_SHAPE, DocState, EngineError, Interaction, JOURNALED_READS, NodeId, Result, SELECTS_GIVEN_IDS, Selection, Session,
     TAKES_GUIDE_IDS, Value, cmd, find_command, given_ids, guard, strip_replay_only, waits_for_tool_edit,
 };
+use crate::cmd::actionstudio::StrokeSelectionSnapshot;
 use crate::interaction::MeshPickSnapshot;
 use crate::journaled_file_query;
 
@@ -443,9 +444,22 @@ impl Session {
         r
     }
 
+    /// Whether these command-specific targets require only an open document.
+    pub(crate) fn names_its_target(&self, id: &str, params: &Value, has_given_ids: bool) -> bool {
+        let has = |key: &str| params.get(key).is_some_and(|v| !v.is_null());
+        match id {
+            "edit.clear" => params.get("ids").is_some() || has("points") || has("meshPoints"),
+            "edit.copy" | "edit.cut" => params.get("selectedArtboards").is_some(),
+            "type.changeCase" => !has_given_ids && has("selectedText"),
+            "graph.setData" | "graph.setType" | "graph.column" | "graph.marker" | "object.mockup.release" => has("id"),
+            "object.mockup.make" => has("photo"),
+            "object.mockup.replaceArtwork" => has("id") || (has("ids") && cmd::mockup::selected_mockup(self).is_some()),
+            _ => false,
+        }
+    }
+
     /// Is command `id` available with `params`, which name the objects `given`? `selects_first` tells that it
-    /// selects those objects before it runs. Clear, Cut, Copy, Change Case and the commands of a graph or a
-    /// Mockup need only a document when their params name what they act on.
+    /// selects those objects before it runs.
     fn enabled_for_params(
         &mut self,
         spec: &CommandSpec,
@@ -454,17 +468,7 @@ impl Session {
         given: Option<Vec<NodeId>>,
         selects_first: bool,
     ) -> std::result::Result<(), String> {
-        let has = |key: &str| params.get(key).is_some_and(|v| !v.is_null());
-        let names_its_target = match id {
-            "edit.clear" => params.get("ids").is_some() || has("points") || has("meshPoints"),
-            "edit.copy" | "edit.cut" => params.get("selectedArtboards").is_some(),
-            "type.changeCase" => given.is_none() && has("selectedText"),
-            "graph.setData" | "graph.setType" | "graph.column" | "graph.marker" | "object.mockup.release" => has("id"),
-            "object.mockup.make" => has("photo"),
-            "object.mockup.replaceArtwork" => has("id") || (has("ids") && cmd::mockup::selected_mockup(self).is_some()),
-            _ => false,
-        };
-        if names_its_target {
+        if self.names_its_target(id, params, given.is_some()) {
             return cmd::has_doc(self);
         }
         if selects_first {
@@ -515,8 +519,12 @@ impl Session {
         // anything runs, for the commands other commands run too. A `command.batch` or an
         // `action.batch` checks its steps before the first one runs, and each step is checked again
         // as it runs, against the document the steps before it left (the effects `effect.setParams`
-        // edits). Saved steps played with `replay` aren't checked.
-        if !self.replaying {
+        // edits). Of saved steps played with `replay`, only the files the command reads and the way a
+        // Scribble's angle turns are checked, the latter in all steps of a batch before the first one.
+        if self.replaying {
+            cmd::params::check_saved_file_values(id, spec.params, params)?;
+            cmd::params::check_saved_scribble_angles(id, params)?;
+        } else {
             self.check_params(id, params)?;
         }
         // A command with a parameter schema runs only with params that pass it, and with the
@@ -628,6 +636,8 @@ impl Session {
         // the group of the document it starts in when it ends there too.
         let (doc, mut journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
         let open = (self.depth == 0).then(|| self.docs.iter().map(|d| d.uid).collect::<Vec<_>>());
+        let (art_before, art_from) = (self.next_art_ids(), journal);
+        let stroke_before = self.action_studio_stroke_selection();
         let r = if self.depth == 0 { self.run_guarded(id, run) } else { self.run_nested(run) };
         // Colors are drawn and converted through the profiles of the document in front now, also
         // after an undone or redone Assign Profile, a failed or panicked command's documents put
@@ -715,9 +725,10 @@ impl Session {
                 self.journal_preview_output_before_save(id, &mut journal);
                 self.note_shape_drawn(id, &p);
                 self.journal.push((id.to_string(), p.clone()));
+                self.note_entry_art(&art_before, art_from);
                 // The Action Studio list records what the journal records, into the document
                 // the command leaves in front, bound to this exact journal entry slot.
-                let live = self.record_action_studio(id, &p);
+                let live = self.record_action_studio_after(id, &p, stroke_before, cmd::actionstudio::stroke_art(id, &r));
                 if let Some(slot) = self.journal.len().checked_sub(1) {
                     self.journal.set_live(slot, live);
                 }
@@ -891,6 +902,26 @@ impl Session {
     /// commands, which are not journaled anyway. Returns the take-back target bound to the
     /// journal slot.
     pub(crate) fn record_action_studio(&mut self, id: &str, params: &Value) -> Option<crate::journal::LiveTakeBack> {
+        self.record_action_studio_after(id, params, self.action_studio_stroke_selection(), None)
+    }
+
+    /// Capture the newest stroke's selection before a top-level command runs.
+    fn action_studio_stroke_selection(&self) -> Option<StrokeSelectionSnapshot> {
+        if self.depth != 0 || self.previewing || !self.action_studio_recording() {
+            return None;
+        }
+        let st = self.active()?;
+        StrokeSelectionSnapshot::capture(st, &st.doc, &st.selection)
+    }
+
+    /// Record a command with its starting stroke selection and any art it drew.
+    pub(crate) fn record_action_studio_after(
+        &mut self,
+        id: &str,
+        params: &Value,
+        stroke_before: Option<StrokeSelectionSnapshot>,
+        stroke_art: Option<NodeId>,
+    ) -> Option<crate::journal::LiveTakeBack> {
         let is_xform = matches!(id, "object.rotate" | "object.scale" | "object.reflect" | "object.shear" | "object.transform" | "command.batch");
         if !self.action_studio_recording() || id.starts_with("actionStudio.") || Self::action_studio_silent(id) {
             if is_xform {
@@ -906,6 +937,10 @@ impl Session {
             return None;
         }
         let rotate_rel = if is_xform { self.rotate_pivot_rel.take() } else { None };
+        let unselected = self.drawn_by_hand && crate::cmd::actionstudio::is_unselected_stroke(id, params);
+        let selecting = (self.drawn_by_hand && !unselected && !self.prefs.select_newly_drawn_objects)
+            .then(|| crate::cmd::actionstudio::selecting_new_art(id, params.clone()));
+        let (id, params) = selecting.as_ref().map_or((id, params), |(id, params)| (*id, params));
         let (rec_id, recorded_params) = if id == "object.transform"
             && let Some(rotated) = crate::cmd::actionstudio::rotate_params_from_transform(params, rotate_rel)
         {
@@ -1001,17 +1036,18 @@ impl Session {
             }
             Some(prev_slot)
         });
+        let mut replaced_link = None;
         if let Some(prev_slot) = coalesce_slot
             && let Some(prev_tb) = self.journal.take_live(prev_slot)
             && let Some(st) = self.docs.iter_mut().find(|st| st.uid == prev_tb.doc_uid && st.reverts == prev_tb.reverts)
         {
-            std::sync::Arc::make_mut(&mut st.action_studio).undo_tracked(&prev_tb.recorded);
+            replaced_link = prev_tb.recorded.id.and_then(|entry| st.action_studio.find_entry(entry)).and_then(|entry| entry.ran_on_stroke);
+            prev_tb.undo(st);
         }
         let label = crate::cmd::find_command(rec_id).map(|spec| spec.label)?;
         let st = self.active_mut()?;
-        let (doc_uid, reverts) = (st.uid, st.reverts);
-        let recorded = std::sync::Arc::make_mut(&mut st.action_studio).record_tracked(label.to_string(), rec_id.to_string(), recorded_params)?;
-        Some(crate::journal::LiveTakeBack { doc_uid, reverts, recorded })
+        let ran_on_stroke = replaced_link.or_else(|| stroke_before.and_then(|snapshot| snapshot.entry_for(st, rec_id, &recorded_params)));
+        st.record_live_entry(label, rec_id, recorded_params, ran_on_stroke, stroke_art.filter(|_| unselected))
     }
 
     /// Whether `params` hold a non-empty PDF password anywhere in them (`openPassword`,
@@ -1038,6 +1074,13 @@ impl Session {
     /// Whether saved steps are playing ([`Session::set_replaying`]).
     pub fn replaying(&self) -> bool {
         self.replaying
+    }
+
+    /// Whether the commands that run now draw what a person draws with a tool or in its dialog. Their
+    /// `select: false` then comes from Select Newly Drawn Objects, and the Action Studio list leaves it
+    /// out. A dialog that draws sets it around its command, and puts back the value this returns.
+    pub fn set_drawn_by_hand(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.drawn_by_hand, on)
     }
 
     /// Note that journal entry `id` with `params` drew a shape ([`DRAWS_SHAPE`], also on the active
@@ -1089,17 +1132,24 @@ impl Session {
     /// The journal from entry `start` on, as an action records it: without the params that only
     /// pin a replay to the original run ([`REPLAY_ONLY`]) or skip file output already written before a save.
     /// Omit preview entries a replay takes back from the document ([`cmd::fileio::DISCARDED_PREVIEW`]).
+    /// A step that names only art that earlier steps made while the journal was held
+    /// ([`crate::Journal::hold`]) says which steps made it, next to the ids ([`crate::action_art`]).
     pub fn journal_for_action(&self, start: usize) -> Vec<(String, Value)> {
-        self.journal
+        let first = start.max(self.journal.first_kept());
+        let mut steps: Vec<_> = self
+            .journal
             .since(start)
             .iter()
-            .filter(|(id, p)| Self::action_records(id, p))
-            .cloned()
-            .map(|(id, mut p)| {
-                strip_replay_only(&id, &mut p);
-                (id, p)
+            .enumerate()
+            .filter(|(_, (id, p))| Self::action_records(id, p))
+            .map(|(i, (id, p))| {
+                let mut p = p.clone();
+                strip_replay_only(id, &mut p);
+                (first + i, (id.clone(), p))
             })
-            .collect()
+            .collect();
+        crate::action_art::link(&self.journal, &mut steps);
+        steps.into_iter().map(|(_, step)| step).collect()
     }
 
     /// Whether an action records the journal entry `(id, params)`. The commands a canceled or replaced
@@ -1145,7 +1195,7 @@ impl Session {
         if let Some(take_back) = live
             && let Some(st) = self.docs.iter_mut().find(|st| st.uid == take_back.doc_uid && st.reverts == take_back.reverts)
         {
-            std::sync::Arc::make_mut(&mut st.action_studio).undo_tracked(&take_back.recorded);
+            take_back.undo(st);
         }
         for st in &mut self.docs {
             if let Some(g) = &mut st.undo_group {

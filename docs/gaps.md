@@ -1140,12 +1140,6 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   side by side and inserts the ticked ones beside it as one undo step (`conceptVector.*`). Providers plug in
   by id (`crates/engine/src/concept_vector.rs`), and a request to any provider makes up to 8 variations; the
   only provider is built in and makes five offline Image Trace styles.
-- **Done:** the ArtCraft account sign-in with the credit balance
-  ([#14801](https://github.com/storytold/vectorcraft/pull/14801)), and AI Enlarge in Image Trace, which uses no credits
-  ([#14928](https://github.com/storytold/vectorcraft/pull/14928)).
-- **Done:** Generate Image, which makes a picture from a description with ArtCraft credits and places or traces it
-  ([#15219](https://github.com/storytold/vectorcraft/pull/15219)), and the ArtCraft Library panel with the pictures of
-  the account ([#15243](https://github.com/storytold/vectorcraft/pull/15243)).
 - **Missing:** Turntable views ([#6319](https://github.com/storytold/vectorcraft/issues/6319)).
 - **Not counted as gaps:** Text to Vector Graphic, Generative Recolor, Generative Shape Fill (#766), Generative Expand,
   Concept to Vector's prompt-led generation and raster output, Prompt to Edit and Rewrite Text. VectorCraft does not

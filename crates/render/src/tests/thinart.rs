@@ -136,6 +136,26 @@ fn a_feathered_thin_line_shows() {
     }
 }
 
+/// Feather cuts the image that Rasterize made of a thin fill to the fill's own edges, also when an
+/// effect that shows nothing comes after it. The fill is just thinner than a pixel of the larger frame
+/// and covers half of one row of them. Drawn a pixel thick it would cover half of two.
+#[test]
+fn a_feathered_image_of_a_thin_fill_keeps_its_edges_with_a_hidden_glow() {
+    let opts = RenderOptions { supersample_by: Some(2), ..smooth() };
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let image = effect("rasterize", serde_json::json!({ "background": "transparent", "resolution": 72, "useDocumentResolution": false }));
+    let feather = effect("stylize.feather", serde_json::json!({ "radius": 0.5 }));
+    let glow = effect("stylize.innerGlow", serde_json::json!({ "opacity": 0, "blur": 5 }));
+    let drawn = |effects: Vec<Effect>| {
+        let look = Appearance { effects, ..Appearance::basic(black(), Paint::None, 0.0) };
+        exported(shapes::rectangle(Rect::new(20.0, 49.7575, 80.0, 50.2525)), look, &opts)
+    };
+    let expected = drawn(vec![image.clone(), feather.clone()]);
+    assert!(range(&expected).0 > 0.0, "the feathered image shows");
+    let actual = drawn(vec![image, feather, glow]);
+    assert!(actual.pixels == expected.pixels, "{:?} {:?}", range(&actual), range(&expected));
+}
+
 /// A dot far smaller than a pixel shows in the corner between four of them.
 #[test]
 fn a_tiny_dot_shows_between_pixels() {
@@ -239,6 +259,35 @@ fn native_text_keeps_its_hard_edges_and_cached_pixels() {
     assert_eq!(ink(&expected, 50), 0.0);
     assert!(fresh.pixels == expected.pixels);
     assert!(warm.pixels == expected.pixels && reused);
+}
+
+/// The type of a blend counts as made art when its pixels are used again, as when they are drawn.
+#[test]
+fn kept_type_pixels_count_their_live_art_again() {
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    let _fonts = crate::tests_fontchange::adding_fonts();
+    vectorcraft_text::FontDb::global().add_font(include_bytes!("../../../../assets/fonts/SourceSans3-Regular.ttf").to_vec());
+    let mut d = thin_type(TypeAntiAlias::None, black(), false);
+    let layer = d.layers[0].id;
+    let key = d.layers[0].children().unwrap()[0].clone();
+    let plain = d.clone();
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: vec![key.clone(), key], spec });
+    *d.children_mut(Some(layer)).unwrap() = vec![Arc::new(blend)];
+    let opts = RenderOptions { anti_alias: AntiAlias::None, supersample: false, ..smooth() };
+    let drawn = |renderer: &mut Renderer, d: &Document| {
+        renderer.render(d, 100, 100, Affine::IDENTITY, &opts);
+        (renderer.stats.type_edges, renderer.made_drawn)
+    };
+    let (first, second, alone, blended) = crate::tests_fontchange::with_fonts_unchanged(|| {
+        let (mut renderer, mut other) = (Renderer::new(), Renderer::new());
+        (drawn(&mut renderer, &d), drawn(&mut renderer, &d), drawn(&mut other, &plain), drawn(&mut other, &d))
+    });
+    assert!(first.0 > 0 && first.1 > 0, "{first:?}");
+    assert_eq!(second, (0, first.1));
+    // The pixels of the same type outside a blend count nothing.
+    assert_eq!((alone, blended.1), ((1, 0), first.1));
 }
 
 #[test]

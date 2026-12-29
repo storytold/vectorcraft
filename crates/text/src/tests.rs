@@ -43,6 +43,7 @@ mod similar;
 mod snap;
 pub(crate) mod svg_glyphs;
 pub(crate) mod sysfonts;
+mod table_order;
 mod tsume;
 mod typo;
 mod variable;

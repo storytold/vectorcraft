@@ -28,6 +28,57 @@ fn layered_tiff_resource_scan_respects_allocation_allowance() {
     assert!(recover(b"cut short", Some(&resources), 1 << 30).is_none());
 }
 
+/// The count of a compressed row says how far the next one is, not how much of it is read.
+#[test]
+fn a_row_count_of_many_bytes_reads_what_the_row_needs() {
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+    use vectorcraft_doc::source::{OpenFile, Source};
+    let count = 8usize << 20;
+    let dir = tempfile::tempdir().unwrap();
+    // Bytes that give no pixels may also come first, and are read then.
+    for (before, few) in [(0, true), (3 << 20, false)] {
+        let mut image = [&[0, 1][..], &(count as u32).to_be_bytes()].concat();
+        image.resize(6 + before, 0x80);
+        image.extend([3, 10, 20, 30, 40]);
+        image.resize(6 + count, 0x80);
+        let bytes = psd(2, 1, (4, 1), 8, 1, &[], &[], &[], &image);
+        let path = dir.path().join(format!("{before}.psb"));
+        std::fs::write(&path, &bytes).unwrap();
+        let open = OpenFile::open(&path).unwrap();
+        let read = std::rc::Rc::new(std::cell::Cell::new(0));
+        let seen = std::rc::Rc::clone(&read);
+        let sink: ProgressSink = std::rc::Rc::new(move |done, _, _| seen.set(done));
+        let shown = scope(&CancelToken::new(), Some(sink), || decode(Source::File(&open), 1 << 30, naive)).unwrap();
+        let pixels: Vec<_> = shown.pixels().map(|p| p.0).collect();
+        assert_eq!(pixels, [10, 20, 30, 40].map(|v| [v, v, v, 255]), "{before} bytes first");
+        assert_eq!(read.get() < 3 << 20, few, "{} bytes read, {before} bytes first", read.get());
+    }
+}
+
+/// A profile too large to use is not held whole, and the file opens as it does from memory.
+#[test]
+fn a_profile_too_large_to_use_stays_on_disk() {
+    use vectorcraft_doc::cmyk::MAX_ICC;
+    use vectorcraft_doc::source::{OpenFile, Source};
+    let dir = tempfile::tempdir().unwrap();
+    for extra in [1, 2, 3, (8 << 20) + 1] {
+        // The block after the profile is still found.
+        let resources = [icc_resource(&vec![0; MAX_ICC + extra]), resource(1077, b"", &[7; 6])].concat();
+        let bytes = red_psd(&resources);
+        let path = dir.path().join(format!("{extra}.psd"));
+        std::fs::write(&path, &bytes).unwrap();
+        let open = OpenFile::open(&path).unwrap();
+        let file = PsdSource::from(Source::File(&open));
+        let (id, _, after) = super::psdread::resources(&file.header().unwrap().resources, false).nth(1).unwrap();
+        assert_eq!((id, after), (1077, &[7; 6][..]), "{extra} bytes past the limit");
+        let small = [icc_resource(&[]), resource(1077, b"", &[7; 6])].concat().len();
+        assert_eq!(file.header().unwrap().resources.len(), small + MAX_ICC + 2, "{extra} bytes past the limit");
+
+        let shown = |file: &PsdSource<'_>| super::psdread::decode_tagged(file, 1 << 30).map(|img| img.note);
+        assert_eq!(shown(&file), shown(&PsdSource::from(&bytes)), "{extra} bytes past the limit");
+    }
+}
+
 #[test]
 fn cmyk_psd_native_budget_keeps_the_rgba_fallback_available() {
     let bytes = psd(1, 4, (2, 1), 16, 4, &[], &[], &[], &raw(&[&[0xff; 4], &[0xff; 4], &[0xff; 4], &[0; 4]]));

@@ -80,7 +80,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Other Library…",
             ["Window", "Swatch Libraries"],
             None,
-            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load a .vcswatches, .gpl, .ase (swatch exchange) or .acb (color book, read only) library, or the swatches of any document VectorCraft opens (see document.formats), such as a .ai or .eps swatch library, for the library panel (Window → Swatch Libraries lists it until the app quits; a file of the user library folder, or a file with the same extension and bytes as one there, opens as that User Defined library). A document's colors, tints, gradients and pattern swatches come in, in its order and color groups; swatch.library.add brings a pattern swatch's pattern with it. A document's graph designs are offered by Object › Graph › Column… and Marker… (graph.column, graph.marker and graph.design take the library's id) until the app quits. A document with no swatches is an error, and so is a .ai, .eps or PostScript file whose swatches are only the default ones (it has no palette of its own), unless it has graph designs, which then load with no swatches. A file larger than 256 MB is refused before it is read → {library: id, name, count, graphDesigns: the document's graph designs (0 for a library file), warnings: [the document's import notes, those of what was left out first (none for a library file); path finds the files an SVG, DXF or DWG links to]}",
+            "{path? | data?: file text | dataBase64?, name?: file name (default: the path's)} load a .vcswatches, .gpl, .ase (swatch exchange) or .acb (color book, read only) library, or the swatches of any document VectorCraft opens (see document.formats), such as a .ai or .eps swatch library, for the library panel (Window → Swatch Libraries lists it until the app quits; a file of the user library folder, or a file with the same extension and bytes as one there, opens as that User Defined library). A document's colors, tints, gradients and pattern swatches come in, in its order and color groups; swatch.library.add brings a pattern swatch's pattern with it. A document's graph designs are offered by Object › Graph › Column… and Marker… (graph.column, graph.marker and graph.design take the library's id) until the app quits. A document with no swatches is an error, and so is a .ai, .eps or PostScript file whose swatches are only the default ones (it has no palette of its own), unless it has graph designs, which then load with no swatches. A file larger than 256 MB is refused before it is read when the free memory has no room for it, and always in the web app → {library: id, name, count, graphDesigns: the document's graph designs (0 for a library file), warnings: [the document's import notes, those of what was left out first (none for a library file); path finds the files an SVG, DXF or DWG links to]}",
             always,
             load
         ),
@@ -180,6 +180,9 @@ struct Extra<L> {
     lib: Arc<L>,
 }
 
+/// Why the log says a User Defined library file is skipped that can be read but holds no library.
+const DAMAGED_LIBRARY: &str = "it is damaged or not a library of this kind";
+
 /// A kind of library that lives in files ([`Libraries`]).
 pub trait LibraryFile: Sized {
     /// The extensions of its files (lower case).
@@ -255,16 +258,25 @@ impl<L: LibraryFile> Libraries<L> {
         self.rescan();
     }
 
-    /// Re-read the library files of the user library folder (unreadable ones are skipped). The
-    /// folder is the app's own: automation roots don't apply to it ([`crate::file_access`]). Each
-    /// file is read inside [`crate::guard::catch_panic`], and a file whose reading panics is
-    /// skipped too. A file with the same bytes keeps its parsed library. A file this session saved,
-    /// whose bytes are no longer the ones written, is forgotten ([`Libraries::write`]); a missing
-    /// file is left remembered until it is back.
+    /// Re-read the library files of the user library folder (unreadable ones are skipped, and the
+    /// log names each with the reason). The folder is the app's own: automation roots don't apply to
+    /// it ([`crate::file_access`]). Each file is read inside [`crate::guard::catch_panic`], and a file
+    /// whose reading panics is skipped too. A file with the same bytes keeps its parsed library. A
+    /// file this session saved, whose bytes are no longer the ones written, is forgotten
+    /// ([`Libraries::write`]); a missing file is left remembered until it is back.
     pub fn rescan(&mut self) {
+        for (file, why) in self.rescan_files() {
+            log::warn!("Skipping library `{file}`: {why}");
+        }
+    }
+
+    /// [`Libraries::rescan`] → the name of each file that is skipped, with the reason. Neither says
+    /// where the folder is, which can have the user's name in it, or what the file holds.
+    fn rescan_files(&mut self) -> Vec<(String, String)> {
+        let mut skipped = vec![];
         let user_files = self.extra.extract_if(.., |entry| entry.info.category == "user");
         let mut previous: HashMap<_, _> = user_files.filter_map(|entry| Some((entry.path?, (entry.file_hash?, entry.lib)))).collect();
-        let Some(dir) = self.user_dir.clone() else { return };
+        let Some(dir) = self.user_dir.clone() else { return skipped };
         for path in library_files(&dir, L::EXTS) {
             let file = file_name(&path);
             let known = previous.remove(&path);
@@ -273,14 +285,21 @@ impl<L: LibraryFile> Libraries<L> {
                 crate::file_access::unconfined(|| {
                     let same = known.as_ref().map(|(hash, _)| *hash).filter(|hash| fileio::file_sha256(&path) == Some(*hash));
                     if let Some(hash) = same {
-                        return Some((hash, vec![]));
+                        return Ok((hash, vec![]));
                     }
-                    let bytes = read_file(&path).ok()?;
-                    Some((Sha256::digest(&bytes).into(), bytes))
+                    let bytes = read_file(&path).map_err(|e| e.to_string())?;
+                    Ok((Sha256::digest(&bytes).into(), bytes))
                 })
             };
-            let read: Option<([u8; 32], Vec<u8>)> = crate::guard::catch_panic(read).ok().flatten();
-            let Some((hash, bytes)) = read else { continue };
+            let read: std::result::Result<([u8; 32], Vec<u8>), String> = crate::guard::catch_panic(read).flatten();
+            let (hash, bytes) = match read {
+                Ok(read) => read,
+                Err(why) => {
+                    let why = why.replace(&path, &file);
+                    skipped.push((file, why));
+                    continue;
+                }
+            };
             let id = format!("user/{file}").to_lowercase();
             // Compared before parsing, so a file that no longer reads as a library is forgotten too.
             if self.saved_as.get(&id).is_some_and(|saved| saved.hash != hash) {
@@ -290,13 +309,18 @@ impl<L: LibraryFile> Libraries<L> {
                 Some((old_hash, lib)) if old_hash == hash => lib,
                 _ => {
                     let parsed = || L::read(&bytes, stem(&file)).ok();
-                    let Some(lib) = crate::guard::catch_panic(parsed).ok().flatten() else { continue };
+                    // The reader's own error can quote what the file holds.
+                    let Some(lib) = crate::guard::catch_panic(parsed).ok().flatten() else {
+                        skipped.push((file, DAMAGED_LIBRARY.into()));
+                        continue;
+                    };
                     Arc::new(lib)
                 }
             };
             let info = LibraryInfo { id: format!("user/{file}"), name: library_tab_name(&file, lib.name()), category: "user" };
             self.extra.push(Extra { info, path: Some(path), file_hash: Some(hash), lib });
         }
+        skipped
     }
 
     /// The User Defined and loaded libraries, in menu order.
@@ -425,10 +449,10 @@ impl<L: LibraryFile> Libraries<L> {
     }
 
     /// Load a library from `p` (`path`, `data` or `dataBase64`; `name`: the file's name) as the
-    /// load commands do, `parse(file, file name)` reading it: a VectorCraft document at `path` is left
-    /// on disk for its reader, any other file is held whole. A file of the user library folder, or a
-    /// file with the same extension and bytes as one there, is that User Defined library; others are
-    /// listed as loaded until the app quits.
+    /// load commands do, using `parse(file, file name)`. A document at `path` stays on disk if its
+    /// reader takes parts of it, so [`Source::head`] gives only its first bytes. Other files are held
+    /// whole. A file in the user library folder, or one with the same extension and bytes, opens as
+    /// that User Defined library. Other libraries are listed as loaded until the app quits.
     pub(crate) fn load(&mut self, p: &Value, cmd: &str, parse: impl FnOnce(Source<'_>, &str) -> Result<L>) -> Result<(LibraryInfo, Arc<L>)> {
         self.load_within(p, cmd, None, parse)
     }
@@ -898,26 +922,26 @@ fn too_big_message(max: usize) -> String {
     format!("the file is larger than {} MB", max >> 20)
 }
 
-/// Whether the library `p` gives (`path`, `data` or `dataBase64`) is larger than `max` bytes,
-/// checked before the file is read, copied or decoded.
-pub(crate) fn library_too_big(p: &Value, cmd: &str, max: usize) -> Result<bool> {
-    Ok(match text_param(p, "path", cmd)? {
-        Some(path) => super::fileio::file_stamp(path).is_some_and(|(len, _)| len > max as u64),
-        None => match text_param(p, "data", cmd)? {
-            Some(text) => text.len() > max,
-            // Base64 holds 3 bytes in every 4 characters (padding and white space hold none).
-            None => {
-                text_param(p, "dataBase64", cmd)?.is_some_and(|b| b.bytes().filter(|c| *c != b'=' && !c.is_ascii_whitespace()).count() * 3 / 4 > max)
-            }
-        },
-    })
+/// The bytes of the library `p` gives (`path`, `data` or `dataBase64`), counted before the file is read,
+/// copied or decoded: 0 when there is none.
+pub(crate) fn library_len(p: &Value, cmd: &str) -> Result<u64> {
+    if let Some(path) = text_param(p, "path", cmd)? {
+        return Ok(super::fileio::file_stamp(path).map_or(0, |(len, _)| len));
+    }
+    if let Some(text) = text_param(p, "data", cmd)? {
+        return Ok(text.len() as u64);
+    }
+    // Base64 holds 3 bytes in every 4 characters (padding and white space hold none).
+    let digits = |b: &str| b.bytes().filter(|c| *c != b'=' && !c.is_ascii_whitespace()).count() as u64;
+    Ok(text_param(p, "dataBase64", cmd)?.map_or(0, |b| digits(b) * 3 / 4))
 }
 
 fn load(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "swatch.library.load";
-    let max = super::place::document::MAX_FILE;
-    if library_too_big(p, C, max)? {
-        return Err(bad(C, too_big_message(max)));
+    let len = library_len(p, C)?;
+    let max = super::place::document::file_room(len);
+    if len > max as u64 {
+        return Err(bad(C, super::place::document::no_room()));
     }
     let mut designs = None;
     // The document a library with pattern swatches was read from, which holds their patterns.
@@ -927,7 +951,8 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
     // refused too.
     let (info, lib) = s.swatch_libraries.load_within(p, C, Some(max), |held, file| {
         // A library file, or a document whose swatches become the library and whose graph
-        // designs the Graph Column and Graph Marker dialogs offer. A file left on disk is a document.
+        // designs the Graph Column and Graph Marker dialogs offer. A document whose reader takes
+        // parts stays on disk, so Source::head gives only its first bytes.
         let palette = (!matches!(held, Source::File(_))).then_some(held.head()).filter(|bytes| palette_io::sniff_bytes(bytes));
         if let Some(bytes) = palette {
             return palette_io::read_bytes(bytes, stem(file)).map_err(|e| bad(C, e));
@@ -2012,6 +2037,29 @@ mod tests {
             b.push(from.to_string(), to.to_string());
         }
         b
+    }
+
+    /// A damaged file and one that can't be read are each skipped with their name and the reason, which
+    /// don't give the folder away, and the other libraries load.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_skipped_user_library_is_named_with_the_reason() {
+        use vectorcraft_doc::{StyleLibrary, style_libs};
+
+        let dir = vectorcraft_testkit::TempDir::new("swatchlib-skipped");
+        let path = |file: &str| dir.join(file).to_string_lossy().into_owned();
+        let good = style_libs::write(&StyleLibrary { name: "Warm".into(), ..StyleLibrary::default() });
+        std::fs::write(path("Good.vcstyles"), good).unwrap();
+        std::fs::write(path("Damaged.vcstyles"), b"not a style library").unwrap();
+        // A folder with a library's name can't be read as a file.
+        std::fs::create_dir(path("Folder.vcstyles")).unwrap();
+        let mut libraries = Libraries::<StyleLibrary> { user_dir: Some(path("")), ..Libraries::default() };
+        let skipped = libraries.rescan_files();
+        let [(damaged, why), (folder, unread)] = skipped.as_slice() else { panic!("two files are skipped: {skipped:?}") };
+        assert_eq!((damaged.as_str(), folder.as_str()), ("Damaged.vcstyles", "Folder.vcstyles"));
+        assert_eq!(why, DAMAGED_LIBRARY);
+        assert_eq!(unread, "Folder.vcstyles: not a file");
+        assert_eq!(libraries.infos().map(|info| info.name.as_str()).collect::<Vec<_>>(), ["Warm"]);
     }
 
     /// The first swatch of the name that fits comes out, and the last of the list takes its place

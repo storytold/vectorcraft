@@ -3,6 +3,7 @@
 
 use craft::ui::contract::{Lazy, MemoKey, MemoProps, MemoView, Props as _, Scroll, ShowContainer as _};
 use craft::ui::layout_components::Stack;
+use craft::ui::runtime::env::with_values;
 use egui::Ui;
 
 pub(crate) mod inputs;
@@ -82,8 +83,20 @@ impl DragShows {
 }
 
 /// Panel `id`'s contents in the room its group gives it; content taller than the group scrolls in
-/// the group's body.
+/// the group's body. The lines between its sections have the look of User Interface › Panel Dividers.
 pub(crate) fn panel_body(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
+    let rules = crate::theme::panel_rules(&app.session.prefs);
+    with_values(
+        ui,
+        |values| {
+            values.set(rules);
+        },
+        |ui| body_of(app, ui, id),
+    );
+}
+
+/// Panel `id`'s contents, under the values [`panel_body`] sets.
+fn body_of(app: &mut VectorcraftApp, ui: &mut Ui, id: &str) {
     match DockTab::from_id(id) {
         Some(DockTab::Properties) => memoized(app, ui, id, properties_body),
         Some(DockTab::Layers) => memoized(app, ui, id, layers_body),
@@ -272,8 +285,8 @@ pub(crate) fn version_of(key: &MemoKey) -> u64 {
 }
 
 /// The version of what panel `id`'s body shows, for a body that [`memoized`] keys on [`BodyInputs`] ([`is_memoized`]):
-/// the key of those inputs, the Character and Paragraph panels' empty state and the display-size button in the panel's
-/// header. In the passes in which the body runs whatever its key (a live preview or drag, moving Properties geometry,
+/// the key of those inputs, the Character and Paragraph panels' empty state, the display-size button in the panel's
+/// header and the look of the panel dividers. In the passes in which the body runs whatever its key (a live preview or drag, moving Properties geometry,
 /// or an Appearance popover that closes when its body stops running) it is [`every_pass`], so the dock runs the column
 /// holding it. Before a Recently Added font list is due to be read again, it asks for a pass at the time it is due.
 pub(crate) fn body_version(app: &VectorcraftApp, ctx: &egui::Context, id: &str) -> u64 {
@@ -298,6 +311,8 @@ pub(crate) fn body_version(app: &VectorcraftApp, ctx: &egui::Context, id: &str) 
     let mut key = MemoKey::new();
     inputs.key(&mut key);
     key.feed_hash(&(id, empty_state_only(app, ctx, id), crate::panel_docking::size_button(app, id)));
+    // [`panel_body`] sets this around the body, where the dock's own key does not see it.
+    key.feed_hash(&crate::theme::panel_rules(&app.session.prefs));
     // The Quick Actions the body lists come from a cache that [`panels::properties::prepare_memo`] refreshes only
     // when the body runs.
     if id == "properties" {
@@ -762,6 +777,7 @@ impl ObjectStyle {
             whole_width: t.whole_width,
             list_count: t.list_count,
             file_fonts: t.file_fonts.clone(),
+            placed_composite_fonts: t.placed_composite_fonts.clone(),
             source_lines: t.source_lines.clone(),
             cap_height_lines: t.cap_height_lines,
             source_spacing: t.source_spacing.clone(),
@@ -1577,6 +1593,51 @@ pub(crate) mod tests {
         set(&mut panel, "hidePropertiesSnapOptions", false);
         assert!(measures() > measured, "the section is measured before it comes back");
         assert_eq!(names(&panel), shown, "the section comes back");
+    }
+
+    /// Panel Dividers changes the lines between the sections of a replayed panel at once and moves nothing in it. Only
+    /// Accent Glow paints a glow.
+    #[test]
+    fn panel_dividers_change_the_lines_of_a_replayed_panel() {
+        let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
+        let mut app = properties_app();
+        app.run("select.none", json!({})).unwrap();
+        let mut panel = Panel::showing(app, |app, ui| super::panel_body(app, ui, "properties"));
+        panel.room(egui::vec2(400.0, 1400.0));
+        runs_in(&mut panel, 12);
+        let texts = panel.texts();
+        // The colors of the lines across the panel, and the glows.
+        let lines = |panel: &mut Panel| {
+            let (mut colors, mut glows) = (Vec::new(), 0);
+            for (clip, shape) in panel.clipped_shapes() {
+                let rect = shape.visual_bounding_rect();
+                if !rect.is_finite() || rect.width() < 200.0 || rect.height() > 9.0 {
+                    continue;
+                }
+                match shape {
+                    egui::Shape::LineSegment { stroke, .. } => colors.push(stroke.color),
+                    // The line alone is one point high: a taller mesh shows its glow.
+                    egui::Shape::Mesh(_) if clip.intersect(rect).height() > 3.0 => glows += 1,
+                    _ => {}
+                }
+            }
+            (colors, glows)
+        };
+        let (gray, none) = lines(&mut panel);
+        assert!(gray.len() > 2 && none == 0, "the sections have plain lines: {gray:?}, {none}");
+        for (choice, glowing) in [("tint", false), ("glow", true), ("gray", false)] {
+            assert_eq!(runs_in(&mut panel, 3), 0, "idle frames replay the panel");
+            let ctx = panel.ctx().clone();
+            let before = super::body_version(&panel.app(), &ctx, "properties");
+            panel.app().run("prefs.set", json!({"key": "panelDividers", "value": choice})).unwrap();
+            assert_ne!(super::body_version(&panel.app(), &ctx, "properties"), before, "{choice} makes the dock draw its column again");
+            assert!(runs_in(&mut panel, 3) > 0, "{choice} runs the replayed panel");
+            let (colors, glows) = lines(&mut panel);
+            assert_eq!(glows > 0, glowing, "{choice} paints {glows} glows");
+            assert_eq!(colors.len() < gray.len(), glowing, "{choice} has the plain lines {colors:?}");
+            assert_eq!(colors == gray, choice == "gray", "{choice} has a color of its own");
+            assert_eq!(panel.texts(), texts, "{choice} moves nothing");
+        }
     }
 
     /// The texts of the body shown in the last frame, in the order they are drawn.

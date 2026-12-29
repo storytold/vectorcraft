@@ -45,6 +45,16 @@ pub fn is_pxr(bytes: &[u8]) -> bool {
     bytes.starts_with(&MAGIC)
 }
 
+/// The width and height that a Pixar picture's header gives, whether or not they are ones it can have.
+pub(super) fn size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let le = |at: usize| Some(u32::from(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?)));
+    if !is_pxr(bytes) {
+        return None;
+    }
+    // The height comes first.
+    Some((le(418)?, le(416)?))
+}
+
 /// Is R the only color channel of Pixar picture `bytes`, so that it is gray? It is read as RGB.
 pub fn is_gray(bytes: &[u8]) -> bool {
     bytes.get(424..426).is_some_and(|format| only_red(u16::from_le_bytes([format[0], format[1]])))

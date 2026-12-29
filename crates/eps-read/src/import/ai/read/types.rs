@@ -3,7 +3,9 @@ use super::{
     Affine, Arc, BlendMode, ColorMode, Dash, FillRule, HAIRLINE, HashMap, HashSet, Knockout, LayerColor, LineCap, LineJoin, Named, Node, NodeId, Obj,
     PageBox, Paint, Rect, V,
 };
+use crate::import::ai::no_memory;
 use vectorcraft_color::Color;
+use vectorcraft_doc::source::{Chunks, Room};
 
 #[cfg(test)]
 thread_local! {
@@ -26,8 +28,39 @@ pub(super) const MAX_SUBREADERS: usize = 32;
 /// Most operands on the stack.
 pub(super) const MAX_STACK: usize = 1 << 20;
 
-/// Most objects read. The `.ai` editing data writer writes no more ([`crate::import::MAX_EDITING_OBJECTS`]).
+/// Most objects read for each chunk of the editing data ([`NodeRoom`]). The `.ai` editing data writer writes
+/// no more in a file ([`crate::import::MAX_EDITING_OBJECTS`]).
 pub const MAX_NODES: usize = 4_000_000;
+
+/// About the memory an object takes with its path, in bytes.
+const NODE_MEMORY: u64 = 1 << 10;
+
+/// The room for the objects of the editing data.
+#[derive(Clone, Copy, Debug)]
+pub(super) struct NodeRoom {
+    /// The chunks of the data ([`Chunks::of_art`]).
+    pub(super) chunks: Chunks,
+    /// The most objects read: [`MAX_NODES`] for each chunk.
+    pub(super) most: usize,
+    /// The memory for those past one chunk's.
+    memory: Room,
+}
+
+impl NodeRoom {
+    /// The room for `len` bytes of data.
+    pub(super) fn of(len: usize) -> Self {
+        let chunks = Chunks::of_art(len as u64);
+        Self { chunks, most: chunks.count(MAX_NODES), memory: Room::new(MAX_NODES, NODE_MEMORY) }
+    }
+
+    /// Fails when `nodes` objects are too many, or when the memory for them ran out.
+    pub(super) fn check(&mut self, nodes: usize) -> Result<(), String> {
+        if nodes > self.most {
+            return Err(format!("it has more than {} objects", self.most));
+        }
+        self.memory.check(nodes).map_err(|_| no_memory())
+    }
+}
 
 /// The most objects all the blends of one import may lay out to be checked (each twice) and made
 /// live; past it, blends keep their drawn steps. In a blend of type an object counts as more than one
@@ -167,6 +200,42 @@ impl SetFor {
     }
 }
 
+/// Consecutively created locked nodes that inherited the same directive, as inclusive ranges.
+#[derive(Default)]
+pub(super) struct LockOrigins {
+    ranges: Vec<(NodeId, NodeId, u64)>,
+    replacements: HashMap<NodeId, Option<u64>>,
+}
+
+impl LockOrigins {
+    pub(super) fn insert(&mut self, id: NodeId, origin: u64) {
+        if let Some((_, end, previous)) = self.ranges.last_mut()
+            && *previous == origin
+            && end.0.checked_add(1) == Some(id.0)
+        {
+            *end = id;
+        } else {
+            self.ranges.push((id, id, origin));
+        }
+    }
+
+    pub(super) fn origin(&self, id: NodeId) -> Option<u64> {
+        if let Some(origin) = self.replacements.get(&id) {
+            return *origin;
+        }
+        let after = self.ranges.partition_point(|(start, _, _)| *start <= id);
+        let (_, end, origin) = self.ranges.get(after.checked_sub(1)?)?;
+        (id <= *end).then_some(*origin)
+    }
+
+    pub(super) fn replace(&mut self, retained: NodeId, object: &Node) {
+        let source = object.locked.then(|| self.origin(object.id)).flatten();
+        if source != self.origin(retained) {
+            self.replacements.insert(retained, source);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct GState {
     pub(crate) fill: Paint,
@@ -191,6 +260,8 @@ pub(crate) struct GState {
     pub(crate) overprint_fill: bool,
     pub(crate) overprint_stroke: bool,
     pub(super) locked: bool,
+    /// The lock directive that set this state, shared by art that inherits that lock.
+    pub(super) lock_origin: Option<u64>,
     pub(super) hidden: bool,
     /// The note (`%AI3_Note:`) the paths that follow get, until another replaces it (`None`: no
     /// note comment yet; empty: none).
@@ -240,6 +311,7 @@ impl Default for GState {
             overprint_fill: false,
             overprint_stroke: false,
             locked: false,
+            lock_origin: None,
             hidden: false,
             note: None,
             show_center: None,

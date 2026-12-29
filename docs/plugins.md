@@ -106,14 +106,16 @@ importers that set `place`: when no built-in format reads the file, the first su
 extension reads it, and `"importer": "plugin.<id>"` names one, which must set `place` and list the file's extension,
 also one a built-in format reads. `"params"?: {…}` holds its parameters, which take their defaults when left out. The
 importer is given at most 128 MiB of the file and `_context.mode` `"place"`, and returns its objects as it does for
-File › Open. An importer that sets `readsParts` reads its ranges from the same file, and the limit stays 128 MiB. The visible layers' objects are placed in the open document as one group named after the file,
+File › Open. In the desktop app an importer that sets `readsParts` also places a file on disk of any size. Scripts keep
+the limit, and some larger files need `importer`
+([Reading a file in parts](#reading-a-file-in-parts-api-level-10)). The visible layers' objects are placed in the open document as one group named after the file,
 from the bottom layer to the top, in each layer's listed object order. Without layers, objects keep their returned
 order. The group uses the place, size or object `at`, `rect`, `replace` and `template` give, as one undo step;
 guides are left out, and the group's box is the bounds of what the
 other objects draw. The file is embedded whatever `link`
 says, as a format that can't be linked is, and the reply's `linked` is `false`. A decline, invalid output, a trap or
 Cancel places nothing and leaves the document and its undo steps as they were. An importer without `place` is not used
-by File › Place, and naming it is an error. A larger file is refused from its size. With `importer`, a `path` is refused
+by File › Place, and naming it is an error. A file over the limit is refused from its size. With `importer`, a `path` is refused
 before any of it is read and `dataBase64` before any of it is decoded. Without `importer`, the first 64 KiB of the file
 are read or decoded first to look for a built-in format. The web's File › Place reads the picked file in the browser
 before the 128 MiB limit applies. In the app, File › Place lists a placing importer's extensions under "All placeable
@@ -1351,7 +1353,7 @@ the ranges it needs with a host import from module `env`:
 - A call returns `-1` outside `vc_run` (from the start function or `vc_alloc`), `-2` for a buffer outside the module's
   memory, `-3` for an `out_cap` over 16 MiB, and `-4` for a negative offset. Such a call reads nothing.
 - A file that can't be read any further, such as one that changed on disk since it was opened, ends the run, and no
-  document opens.
+  document opens and nothing is placed.
 - A read costs an instruction for each 64 bytes it copies. The time budget and Cancel are checked with each MiB. The run
   gets instructions for the size of the file as any import does, counting at most 128 MiB of it.
 - In the desktop app, `document.open {"path", "importer"}` and Open With leave the file on disk at any size.
@@ -1359,11 +1361,15 @@ the ranges it needs with a host import from module `env`:
   The first bytes already contain the whole file. Files over 64 KiB and up to 128 MiB are held in memory so the whole
   file can be checked for a built-in format. Files over 128 MiB stay on disk when the first 64 KiB are enough to choose
   the importer. The importer reads ranges the same way in either case.
-- A file given as data (`dataBase64`), placed, or opened in the web app is held in memory, and the 128 MiB limit applies
-  to it. A script's `document.open` reads no file over 128 MiB.
+- In the desktop app, `file.place {"path", "importer"}` and File › Place with a named importer hold a file of up to
+  64 MiB in memory and leave a larger one on disk at any size. Without a named importer, a placed file of up to 128 MiB
+  is held in memory, and a larger one stays on disk by the rule for `document.open`.
+- A file given as data (`dataBase64`), or opened or placed in the web app, is held in memory, and the 128 MiB limit
+  applies to it. A script's `document.open` and `file.place` read no file over 128 MiB.
 - For a file over 128 MiB without a named importer, the first 64 KiB are checked for a built-in format. A file needs a
-  named importer if it starts as a ZIP archive, has a possible FreeHand extension or first byte (`0x1C`), or starts
-  with `WL` and could be a legacy CDR drawing.
+  named importer if it starts as a ZIP archive, has a possible FreeHand extension or first byte (`0x1C`), starts
+  with `WL` and could be a legacy CDR drawing, or starts with escape sequences and printer job lines that take up all
+  of the 64 KiB and could come before an HP-GL plot.
 
 ### Command calls
 

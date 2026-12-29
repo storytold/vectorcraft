@@ -3,6 +3,7 @@ use std::collections::VecDeque;
 
 use craft::pdf::syntax::object::ObjectIdentifier;
 use vectorcraft_doc::cancel;
+use vectorcraft_doc::source::Chunks;
 use vectorcraft_doc::stroke_geometry::stretched::STROKED_FILL;
 use vectorcraft_text::with_deep_stack;
 
@@ -50,8 +51,15 @@ pub(super) const MAX_NESTED: u32 = 8;
 /// A tiling pattern read this many times with the same art is taken to always draw it.
 pub(super) const PATTERN_REUSE: u32 = 16;
 
-/// The most objects one import makes (paths, images and their opacity masks, lines of type, and the
-/// copies of mask art each masked object takes): half of what a saved document may hold to open again
+/// About the memory an object of an import takes with its path, in bytes.
+pub(super) const OBJECT_MEMORY: u64 = 1 << 10;
+
+/// About the memory a path element of the outline of a line takes, in bytes.
+pub(super) const OUTLINE_MEMORY: u64 = 64;
+
+/// The most objects one import makes for each chunk of the file ([`Chunks::of_art`]): its paths, images
+/// and their opacity masks, lines of type, and the copies of mask art each masked object takes. It is
+/// half of what a saved document of one chunk may hold to open again
 /// ([`vectorcraft_doc::node::MAX_READ_NODES`]: 4M, 512K in the web build), leaving room for the
 /// groups, clips and layers around them. A page of a million paths still comes in whole, as an
 /// SVG or CAD drawing of two million objects does. What it stops is a small file drawing one form
@@ -819,7 +827,10 @@ fn read_pages(
 
     let mut doc = blank_document(opts);
     let taken: Vec<String> = doc.swatches_iter().map(|s| s.name.clone()).chain(doc.swatch_groups.iter().map(|g| g.name.clone())).collect();
-    let mut b = Builder::new(doc.peek_next_id(), Colors::new(original, taken), opts.text_as, route).with_embedded_fonts(opts.embedded_fonts);
+    let chunks = import_chunks(bytes, opts);
+    let mut b = Builder::new(doc.peek_next_id(), Colors::new(original, taken), opts.text_as, route)
+        .with_embedded_fonts(opts.embedded_fonts)
+        .in_chunks(chunks);
     let (fonts, line_pairs_left) = retry.unzip();
     b.carried.fonts = fonts;
     b.line_pairs_left = line_pairs_left.unwrap_or(b.line_pairs_left);
@@ -882,7 +893,7 @@ fn read_pages(
         b.pages.starts.push(vectorcraft_doc::NodeId(first_id));
         #[cfg(any(test, feature = "read-count"))]
         crate::import_scan::FORM_CONTENT_WALKED.set(0);
-        let scan = scan_page(page, &mut ocgs, all_on, &mut b.fonts, pdf.decode_limits().max_decoded_stream());
+        let scan = scan_page(page, &mut ocgs, all_on, &mut b.fonts, pdf.decode_limits().max_decoded_stream(), chunks);
         #[cfg(any(test, feature = "read-count"))]
         note_work(bytes, 0, crate::import_scan::FORM_CONTENT_WALKED.take());
         let mut scan = page_read_result(scan)?;
@@ -924,7 +935,7 @@ fn read_pages(
         // draws it shifted by its own artboard spacing), so keep it only where it belongs.
         if picked.len() > 1 {
             for (_, art) in &mut parts {
-                art.retain(|n| n.visual_bounds().is_none_or(|r| touches(r, ab)));
+                art.retain(|n| crate::import_lines::page_art_bounds(n, &b.pages.round_strokes).is_none_or(|r| touches(r, ab)));
             }
             parts.retain(|(_, art)| !b.only_unpainted_lines(art));
         }
@@ -941,13 +952,22 @@ fn read_pages(
         if !ai && clip_past_page(&mut parts, &mut b, shown, page_box) {
             b.warn(PAST_PAGE_NOTE);
         }
+        if b.out_of_memory() {
+            return page_read_result(Err(crate::import_scan::no_memory()));
+        }
         // A `.ai` page keeps its art past the artboard edge, unclipped (#646), so a page whose art
         // reaches far to the left would lay it over the page before it in the row: there it would
         // be taken for that page's art (by the check against the editing data, which then finds
         // art its layers don't have there, and by `place_pages`). Such a page moves right until its
         // art clears the art before it.
         let mut art_right = f64::NEG_INFINITY;
-        if ai && let Some(art) = parts.iter().flat_map(|(_, v)| v.iter()).filter_map(|n| n.visual_bounds()).reduce(|a, b| a.union(b)) {
+        if ai
+            && let Some(art) = parts
+                .iter()
+                .flat_map(|(_, v)| v.iter())
+                .filter_map(|n| crate::import_lines::page_art_bounds(n, &b.pages.round_strokes))
+                .reduce(|a, b| a.union(b))
+        {
             let dx = shift_ai_page(&mut parts, &mut b, first_id, clear, art);
             ab = Rect::new(ab.x0 + dx, ab.y0, ab.x1 + dx, ab.y1);
             art_right = art.x1 + dx;
@@ -1069,6 +1089,10 @@ fn read_pages(
     doc.fix_next_id();
     doc.reserve_ids(b.next);
     doc.recenter_canvas();
+    // The layers and groups made of what the pages draw need memory too.
+    if b.out_of_memory() {
+        return Err(crate::import_scan::no_memory());
+    }
 
     let mut warnings = b.warnings;
     warnings.extend(vectorcraft_text::FontDb::global().bind_document_file_fonts(&mut doc));
@@ -1184,10 +1208,11 @@ fn reopen_with_groups_on(
     let hide = route && ocgs.skips_any();
     let mut visibility_changes = false;
     if hide {
+        let chunks = import_chunks(bytes, opts);
         for page in picked.iter().filter_map(|&n| original.pages().get(n)) {
             // This walk of the pages reports no steps of its own; Cancel stops it between pages.
             cancel::check().map_err(|_| PdfError::Cancelled)?;
-            let read = reopen_changes_visibility(page, ocgs, original.decode_limits().max_decoded_stream());
+            let read = reopen_changes_visibility(page, ocgs, original.decode_limits().max_decoded_stream(), chunks);
             #[cfg(test)]
             VISIBILITY_READS.set(VISIBILITY_READS.get() + 1);
             #[cfg(test)]
@@ -1217,6 +1242,11 @@ fn reopen_with_groups_on(
     }
     let all_on = turned_on.is_some();
     Ok((turned_on, all_on, notes))
+}
+
+/// The import uses the whole file's chunk count even when it reads an excerpt.
+fn import_chunks(bytes: &[u8], opts: &ImportOptions) -> Chunks {
+    Chunks::of_art(opts.original_len.unwrap_or(0).max(bytes.len() as u64))
 }
 
 /// The interpreter's settings, its warnings noted once each in `sink` (truncated content in `incomplete`).
@@ -1308,6 +1338,9 @@ fn shift_ai_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder<
         for ink in b.lines.iter_mut().filter(|(id, _)| id.0 >= first_id).flat_map(|(_, facts)| &mut facts.ink) {
             *ink = *ink + kurbo::Vec2::new(dx, 0.0);
         }
+        for (_, ink) in b.pages.round_strokes.iter_mut().filter(|(id, _)| id.0 >= first_id) {
+            *ink = *ink + kurbo::Vec2::new(dx, 0.0);
+        }
         for (_, (along, _)) in b.outlined_lines.iter_mut().filter(|(id, _)| id.0 >= first_id) {
             along.apply_affine(shift);
         }
@@ -1320,7 +1353,10 @@ fn clip_past_page(parts: &mut [(Option<usize>, Vec<Arc<Node>>)], b: &mut Builder
     let mut clipped = false;
     for (_, art) in parts.iter_mut() {
         for n in art.iter_mut() {
-            if n.visual_bounds().is_some_and(|r| !contains(page_box, r)) {
+            if b.out_of_memory() {
+                return clipped;
+            }
+            if crate::import_lines::page_art_bounds(n, &b.pages.round_strokes).is_some_and(|r| !contains(page_box, r)) {
                 let clip = Arc::new(b.clip_node(&shown.to_path(0.1), FillRule::NonZero));
                 *n = Arc::new(Node::new(b.id(), NodeKind::Group { children: vec![clip, n.clone()], clip: true }));
                 b.pages.clips.insert(n.id);
@@ -1506,7 +1542,8 @@ mod tests {
         let token = cancel::CancelToken::new();
         cancel::scope(&token, None, || {
             let pdf = &opened.pdf;
-            let read = || scan_page(&pdf.pages()[0], &mut Ocgs::read(pdf), false, &mut HashMap::new(), pdf.decode_limits().max_decoded_stream());
+            let most = pdf.decode_limits().max_decoded_stream();
+            let read = || scan_page(&pdf.pages()[0], &mut Ocgs::read(pdf), false, &mut HashMap::new(), most, Chunks::default());
             assert!(matches!(page_read_result(read()), Err(PdfError::Parse(_))));
 
             let failed = read();

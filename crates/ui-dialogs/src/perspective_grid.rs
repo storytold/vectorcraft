@@ -769,7 +769,9 @@ pub fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
             Err(why) => dialog.refuse(Label::from(why.clone())),
         }
     });
-    if let Ok(Next::Presets(name)) = next {
-        super::perspective_presets::open(app, Some(&name));
+    if let Ok(Next::Presets(name)) = next
+        && let Err(why) = super::perspective_presets::open(app, Some(&name))
+    {
+        app.status(why);
     }
 }

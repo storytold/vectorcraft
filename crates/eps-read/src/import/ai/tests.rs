@@ -9775,17 +9775,48 @@ fn legacy_hyphenation_language_is_kept() {
 }
 
 /// The line breaking value (`TG`) and the Japanese layout rules (`Xu`, `Tu`, §22.6) are not kept:
-/// a visible text object read while the value is set, or with characters set while the rules are on,
+/// visible East Asian text read while the value is set, or characters set while the rules are on,
 /// gives a warning, once for each in a file. A copy of a text object on `%_` lines gives none, and
 /// the final-form positions (§15.4.7) give none.
 #[test]
 fn legacy_line_breaking_and_japanese_layout_rules_are_warned_once() {
     const LINE_BREAKING: &str = "the Line Breaking setting of legacy type was left out";
     const JAPANESE_LAYOUT: &str = "the Japanese layout rules of legacy type were left out";
-    let r = legacy_read(&format!("{}{}", point_type("50 TG\n0 1 120 150 Xu", "a"), point_type("60 TG", "b")));
+    let east_asian = |attributes| point_type(attributes, "\\223\\372").replace("/_Helvetica", "/_HeiseiMin-W3-90ms-RKSJ-H");
+    let r = legacy_read(&format!("{}{}", east_asian("50 TG\n0 1 120 150 Xu"), east_asian("60 TG")));
     assert_eq!(r.warnings, [LINE_BREAKING, JAPANESE_LAYOUT]);
+    assert!(legacy_read(&point_type("50 TG", "ABC")).warnings.is_empty());
+    let r = legacy_read(&format!("{}{}", point_type("50 TG", "ABC"), east_asian("")));
+    assert_eq!(r.warnings, [LINE_BREAKING]);
+    let invisible = east_asian("50 TG\n3 Tr").replace("TO\n", "0 Tr\n/_Helvetica 12 Tf\n(ABC) Tx\nTO\n");
+    let r = legacy_read(&invisible);
+    assert_eq!(art_texts(&r.doc)[0].plain_text(), "日ABC");
+    assert!(r.warnings.is_empty(), "{:?}", r.warnings);
+    let clip = east_asian("50 TG\n7 Tr");
+    let r = legacy_read(&format!("q\n{clip}{}f\nQ\n", rect_path(0.0, 0.0, 100.0, 100.0)));
+    assert!(r.warnings.iter().any(|note| note == LINE_BREAKING), "{:?}", r.warnings);
+    let jamo = point_type("50 TG", "\\021\\022\\021\\141\\021\\253").replace("/_Helvetica", "/_Test-UniAKR-UTF16-H");
+    let r = legacy_read(&jamo);
+    assert_eq!(art_texts(&r.doc)[0].plain_text(), "\u{1112}\u{1161}\u{11ab}");
+    assert_eq!(r.warnings, [LINE_BREAKING]);
+    let kana = point_type("50 TG", "\\000\\001\\260\\000").replace("/_Helvetica", "/_Test-UniJIS-UTF32-H");
+    let r = legacy_read(&kana);
+    assert_eq!(art_texts(&r.doc)[0].plain_text(), "\u{1b000}");
+    assert_eq!(r.warnings, [LINE_BREAKING]);
+    for (text, decoded) in [
+        ("\\000\\000\\000A\\000\\001\\362\\020", "A\u{1f210}"),
+        ("\\000\\000\\000A\\000\\001\\362\\140", "A\u{1f260}"),
+        ("\\000\\001\\323\\140", "\u{1d360}"),
+        ("\\000\\001\\323\\162\\000\\001\\323\\166", "\u{1d372}\u{1d376}"),
+        ("\\000\\000\\040\\073\\000\\000\\0001", "\u{203b}1"),
+    ] {
+        let art = point_type("50 TG", text).replace("/_Helvetica", "/_Test-UniJIS-UTF32-H");
+        let r = legacy_read(&art);
+        assert_eq!(art_texts(&r.doc)[0].plain_text(), decoded);
+        assert_eq!(r.warnings, [LINE_BREAKING]);
+    }
     assert_eq!(legacy_read(&point_type("0 1 120 150 Tu", "a")).warnings, [JAPANESE_LAYOUT]);
-    let hidden: String = point_type("50 TG", "a").lines().map(|l| format!("%_{l}\n")).collect();
+    let hidden: String = east_asian("50 TG").lines().map(|l| format!("%_{l}\n")).collect();
     assert_eq!(legacy_read(&hidden).warnings, Vec::<String>::new());
     let final_form = point_type("1 0 0 1 10 50 Tm\n0 0 Td\nT*\n0 Tc\n0 Tw\n1 0 0 1 0 0 TR\nTe\nTM", "Hi");
     let r = legacy_read(&final_form);
@@ -9831,7 +9862,13 @@ fn legacy_japanese_layout_rules_that_are_off_are_not_warned() {
 /// `TG`, `Xu` and `Tu` with missing or non-numeric operands set nothing, so they give no warning.
 #[test]
 fn legacy_line_breaking_and_japanese_layout_rules_with_bad_operands_are_not_warned() {
-    for attrs in ["TG", "(a) TG", "1 120 150 Xu", "0 1 (a) 150 Xu", "Tu", "0 1 120 (a) Tu"] {
+    for attrs in ["TG", "(a) TG"] {
+        let art = point_type(attrs, "\\223\\372").replace("/_Helvetica", "/_Test-90ms-RKSJ-H");
+        let r = legacy_read(&art);
+        assert!(r.warnings.is_empty(), "{attrs}: {:?}", r.warnings);
+        assert_eq!(art_texts(&r.doc)[0].plain_text(), "日");
+    }
+    for attrs in ["1 120 150 Xu", "0 1 (a) 150 Xu", "Tu", "0 1 120 (a) Tu"] {
         let r = legacy_read(&point_type(attrs, "a"));
         assert!(r.warnings.is_empty(), "{attrs}: {:?}", r.warnings);
         assert_eq!(art_texts(&r.doc)[0].plain_text(), "a", "{attrs}");
@@ -15754,6 +15791,57 @@ fn large_private_streams_keep_area_type_only_with_room_and_enough_input() {
     assert!(Codec::Zstd.decode_with_room(repeated.as_slice(), Vec::new(), 512, 1024).is_err());
 }
 
+/// Data past the ordinary allowance is read while there is free memory for it, however it is stored, and
+/// the error names the memory when that runs out. Where the free memory is known, nothing else limits it.
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn growing_editing_data_needs_free_memory() {
+    use vectorcraft_doc::source::with_free;
+
+    let body = stream(&layer(&rect_path(0.0, 0.0, 10.0, 10.0)));
+    let ordinary = body.len() as u64 / 4;
+    for (what, raw) in [
+        ("Zstandard", [&b"%AI24_ZStandard_Data"[..], &zstd(body.as_bytes())].concat()),
+        ("zlib", [&b"%AI12_CompressedData"[..], &crate::ps::deflate(body.as_bytes())].concat()),
+        ("as it is", body.clone().into_bytes()),
+    ] {
+        let read = |free| with_free(free, None, || private_from(raw.as_slice(), ordinary, growth_ceiling()));
+        assert_eq!(read(Some(1 << 40)).as_deref(), Ok(body.as_bytes()), "{what}");
+        assert_eq!(read(Some(0)), Err(no_memory()), "{what}");
+    }
+    assert_eq!(with_free(Some(0), None, growth_ceiling), u64::MAX);
+    assert_eq!(with_free(None, None, growth_ceiling), large_stream_limit(vectorcraft_render::installed_memory()));
+}
+
+/// ASCII85 can expand past the limit of one chunk while the encoded text is still held.
+#[cfg(not(target_family = "wasm"))]
+#[test]
+fn growing_eps_ascii85_needs_free_memory() {
+    use vectorcraft_doc::source::{SPARE_MEMORY, with_art_chunk, with_free};
+
+    let body = b"10 10 m\n20 20 l\nS\n";
+    let mut packed = zstd(body);
+    let limit = packed.len().next_multiple_of(4);
+    packed.resize(limit, 0);
+    let section = |packed: &[u8]| {
+        let mut section = String::from("%AI24_DataStream\n");
+        ps::push_ascii85_comments(&mut section, packed);
+        section
+    };
+    let within = section(&packed);
+    packed.resize(limit + 16, 0);
+    let expanded = section(&packed);
+    let old = TEST_MAX_ASCII85.replace(Some(limit));
+    let read = |section: &str, chunk, free| with_free(free, None, || with_art_chunk(chunk, || eps_section(section.as_bytes())));
+    let enough = SPARE_MEMORY + packed.len() as u64;
+    assert_eq!(read(&within, 4, Some(0)).as_deref(), Ok(body.as_slice()));
+    assert_eq!(read(&expanded, 4, Some(enough)).as_deref(), Ok(body.as_slice()));
+    assert_eq!(read(&expanded, 4, Some(enough - 1)), Err(no_memory()));
+    assert_eq!(read(&expanded, 1 << 20, Some(enough)), Err(damaged("its ASCII85 encoding")));
+    assert_eq!(read(&expanded, 4, None), Err(damaged("its ASCII85 encoding")));
+    TEST_MAX_ASCII85.set(old);
+}
+
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn large_streams_stay_within_the_machine_budget() {
@@ -19687,7 +19775,7 @@ fn a_scribbles_lines_rise_to_the_right_at_a_positive_angle() {
         let file = stream(&body).replacen("%%Creator: test\n", &format!("%%Creator: {creator}\n{mark}"), 1);
         let r = read(file.as_bytes()).unwrap();
         let a = art(&r.doc);
-        let want = ("stylize.scribble", Some(if rises { -30.0 } else { 30.0 }));
+        let want = ("stylize.scribble", Some(if rises { 30.0 } else { -30.0 }));
         let [e] = r.doc.symbols[0].art.appearance.effects.as_slice() else { panic!("{what}: {:#?}", r.doc.symbols[0].art) };
         assert_eq!((e.id.as_str(), e.params["angle"].as_f64()), want, "{what}, in a symbol");
         let [e] = a[0].appearance.effects.as_slice() else { panic!("{what}: {:?}", a[0].appearance) };
@@ -20097,6 +20185,24 @@ fn a_member_kept_as_its_drawn_look_in_a_live_group_is_noted() {
     assert_eq!(a.len(), 1, "{a:#?}");
     assert!(a[0].appearance.effects.iter().any(|e| e.id == "distort.zigZag"), "{a:#?}");
     assert!(r.warnings.iter().any(|w| w.contains("came in as their drawn look (1)")), "{:?}", r.warnings);
+}
+
+#[test]
+fn a_transform_reads_a_group_with_a_retained_member_only_when_the_scale_matches_its_look() {
+    let fill = |bottom, top| format!("{RED}{}f\n", rect_path(20.0, bottom, 60.0, top));
+    let own = open_path("", &[[20.0, 24.0], [60.0, 24.0]]);
+    let member = styled_with("Own", &fill(20.0, 28.0), &own);
+    let scale = "0.5 /Real (scaleV_Factor) ,\n0 /Bool (scaleLines) ,\n0 /Bool (transformPatterns) ,\n";
+    let outer = distort_styles("Adobe Transform", scale, None);
+    let inner = with_red_stroke(&distort_styles("Adobe Roughen", "", None)).replace("(Bent)", "(Own)");
+    let styles = outer.replace("%AI9_EndArtStyles\n", "") + &inner.replace("%AI9_BeginArtStyles\n", "");
+    for (bottom, top, live) in [(20.0, 28.0, false), (22.0, 26.0, true)] {
+        let group = styled_shown("Bent", &fill(bottom, top), &format!("u\n{member}U\n"));
+        let r = read_ok(&format!("{styles}{}", layer(&group)));
+        let a = art(&r.doc);
+        let [group] = a.as_slice() else { panic!("{a:#?}") };
+        assert_eq!(group.appearance.effects.iter().any(|e| e.id == "distort.transform"), live, "{group:#?}");
+    }
 }
 
 #[test]
@@ -28929,6 +29035,38 @@ fn a_hidden_objects_drawn_look_shows_what_it_draws_when_it_is_shown() {
         assert!(matches!(look.kind, NodeKind::Group { .. }) && !look.visible, "{what}: {look:#?}");
         assert_eq!(fills_when_shown(look), expected, "{what}: {look:#?}");
     }
+}
+
+#[test]
+fn a_locked_objects_drawn_look_keeps_only_its_members_own_locks() {
+    let first = rect_path(0.0, 0.0, 10.0, 10.0);
+    let second = rect_path(20.0, 0.0, 30.0, 10.0);
+    let own = commented(&format!("{first}f\n"));
+    // The first path inherits the look's lock. The second has its own lock directive.
+    let look = format!("1 A\n0 Ae\nu\n{RED}{first}f\n1 A\n{RED}{second}f\nU\n9 () XW\n{own}1 (Unlisted) XW\n0 A\n");
+    let r = read_ok(&layer(&look));
+    let objects = art(&r.doc);
+    let [group] = objects.as_slice() else { panic!("one retained drawn look") };
+    let [inherited, independent] = group.children().unwrap().as_slice() else { panic!("two paths in the look") };
+    assert!(group.locked);
+    assert!(!inherited.locked);
+    assert!(independent.locked);
+}
+
+#[test]
+fn a_nested_drawn_look_keeps_the_lock_of_its_own_object() {
+    let path = rect_path(0.0, 0.0, 10.0, 10.0);
+    let own = commented(&format!("{path}f\n"));
+    let inner_look = format!("0 Ae\nu\n{RED}{path}f\nU\n9 () XW\n1 A\n{own}1 (Unlisted inner) XW\n");
+    let outer_look = format!("1 A\n0 Ae\nu\n{inner_look}U\n9 () XW\n{own}1 (Unlisted outer) XW\n0 A\n");
+    let r = read_ok(&layer(&outer_look));
+    let objects = art(&r.doc);
+    let [outer] = objects.as_slice() else { panic!("one retained outer look") };
+    let [inner] = outer.children().unwrap().as_slice() else { panic!("one retained inner look") };
+    let [path] = inner.children().unwrap().as_slice() else { panic!("one path in the inner look") };
+    assert!(outer.locked);
+    assert!(inner.locked);
+    assert!(!path.locked);
 }
 
 /// The look of a hidden group whose Transform makes copies can hold the group and each copy in a

@@ -18,6 +18,8 @@ pub const LINE_OUTLINE: &str = "<Stroke Outline>";
 pub const STROKED_FILL: &str = "<Stroked Fill>";
 /// Import warning: lines that no stroke of one weight draws are strokes of their mean weight.
 pub const MEAN_WEIGHTS: &str = "some lines wider in one direction than in another have one weight: their outlines have too many points";
+/// The import uses mean weights when there is not enough memory for more outlines.
+pub const MEAN_WEIGHTS_MEMORY: &str = "some lines wider in one direction than in another have one weight: not enough memory for their outlines";
 /// Most path elements of the outlines an import makes of lines: past it, lines are drawn as strokes
 /// of their mean weight.
 pub const MAX_OUTLINED: usize = 1 << 22;

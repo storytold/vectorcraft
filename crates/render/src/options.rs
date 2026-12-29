@@ -293,6 +293,13 @@ pub struct RenderOptions {
     /// pattern tile painted both inside and outside a transparent Bitmap is drawn and charged for each,
     /// and a transparent Bitmap that uses the drawing's resolution draws and charges its art twice.
     pub coverage_bands: bool,
+    /// The most art that live objects and effects make that a frame draws, in path elements and with
+    /// 16 for each object. The frame leaves out such art past it, and counts what it left out
+    /// ([`crate::made_art_left_out`]). The object that reaches the limit is drawn whole, and
+    /// so are the pieces of a mesh-warped image that are drawn as one; pieces with a blend mode or
+    /// opacity of their own are left out one by one. Each pattern tile has a limit of its own, and one
+    /// kept from an earlier frame counts nothing. `None` draws all of the art.
+    pub made_art: Option<u64>,
 }
 
 impl RenderOptions {
@@ -437,6 +444,7 @@ impl Default for RenderOptions {
             rasterize_bands: false,
             coverage_opacity: false,
             coverage_bands: false,
+            made_art: None,
         }
     }
 }

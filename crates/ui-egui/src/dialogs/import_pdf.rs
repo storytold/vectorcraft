@@ -2,8 +2,8 @@
 //! asks which pages (a preview with page navigation), the box to crop to and the password.
 //!
 //! [`ImportPdfDialog`] is a host dialog. Locked, it shows the framework's password question; once
-//! the file reads, it shows the pages form. Its values, as `ui.inspect` lists them and
-//! `ui.dialog.set` takes them: `mode` (`open` | `place`), `name`, `path?`, `pageCount`, `page` (the
+//! the file reads, it shows the pages form. `ui.inspect` lists the values. Use `ui.dialog.set` to edit
+//! writable fields. The fields include `mode` (`open` | `place`), `name`, `path?`, `pageCount`, `page` (the
 //! page shown, and the one placed; 1-based), `allPages`, `range` (the pages picked, as "1-3, 5")
 //! and `linkPages` (open: Import PDF Pages as Links, for a file read from a path and opened
 //! without a password; `null` until it is checked or cleared, when it follows the pages picked: on
@@ -19,8 +19,10 @@
 //! `textAsDefault` a place gives, and OK keeps a PDF's choice there only when it was
 //! changed in the dialog or with `ui.dialog.set` (`__textAsPicked`); a linked place shows the
 //! file's own text, so placing linked leaves it as it is, and Outlines clears Import PDF Pages as
-//! Links) and
-//! `password`. `__locked` is set until the password is accepted: OK then unlocks the file, and with
+//! Links), and `password`.
+//! `previewed` and `previewError` are read-only. `previewed` says whether the preview for the page, box, text,
+//! and password in use has finished. `previewError` gives the reason that preview has no picture, or `null`.
+//! `__locked` is set until the password is accepted: OK then unlocks the file, and with
 //! `__passwordOnly` (Place with Show Import Options off) places its first page at once. `__place`
 //! keeps the other `file.place` params (Link, Template, `at`…). The dialog owns the file's bytes; with
 //! `path` set to another file, OK reads that one, inside the roots of the caller that set it, and
@@ -31,8 +33,8 @@
 //! and a refusal keeps the dialog open with the reason. An OK that only unlocked a file is accepted
 //! too, and the dialog goes on to its pages.
 
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 
 // PLAN: `IconId` / `Revision` / `dialog_id` / `HeldAnswer` paths below are assumed.
 use craft::behavior::{ColumnWidth, IconId};
@@ -40,7 +42,7 @@ use craft::pages::range::{format_pages, parse_pages};
 use craft::pages::ui::range::PageRangeField;
 use craft::ui::buttons::IconButton;
 use craft::ui::choice::{Checkbox, Radio, RadioGroup};
-use craft::ui::contract::{Bind, Entry, Props as _, Show as _, ShowContainer as _, clicked};
+use craft::ui::contract::{Bind, Entry, Politeness, Props as _, Show as _, ShowContainer as _, announce, clicked};
 use craft::ui::dialog::{DialogId, DialogResult, DialogStack, HeldAnswer, HeldOk, StackDialog, dialog_id};
 use craft::ui::display::{Picture, PictureSize, Shade, Text};
 use craft::ui::form::Field;
@@ -58,7 +60,9 @@ use vectorcraft_engine::cmd::fileio::{self, FileBytes};
 use vectorcraft_engine::file_access::{ScopeHandle, check_read};
 use vectorcraft_pdf::{Choice, CropTo, PdfError, TextAs};
 
+use super::import_opens::Held;
 use crate::VectorcraftApp;
+use crate::background::{JobReply, WORKER_STOPPED};
 use crate::io;
 use crate::placing::ReadOrigin;
 
@@ -70,7 +74,7 @@ const BESIDE: [ColumnWidth; 2] = [ColumnWidth::Content; 2];
 /// The longest side of the rendered page preview, in points; the picture shows it at its token size.
 const PREVIEW_PX: f64 = 200.0;
 
-/// The file an import dialog reads (Import PDF, DXF Import Options, PSD Import Options).
+/// The file an import dialog reads (Import PDF, PSD Import Options).
 #[derive(Debug, Default)]
 pub struct DialogFile {
     /// The file's bytes, shared with what reads them.
@@ -86,6 +90,11 @@ impl DialogFile {
     /// The file `bytes` read from `origin`, with a token of its own.
     pub(super) fn new(bytes: Arc<Vec<u8>>, origin: ReadOrigin) -> Arc<Self> {
         Arc::new(Self { bytes, token: next_token(), origin })
+    }
+
+    /// The file for the place that the dialog's OK starts.
+    pub(super) fn held(&self) -> Held {
+        Held::Bytes(Arc::clone(&self.bytes))
     }
 }
 
@@ -135,14 +144,14 @@ pub(super) fn other_place_params(p: &Value, taken: &[&str]) -> Value {
     Value::Object(rest.map(|(k, v)| (k.clone(), v.clone())).collect())
 }
 
-/// `place` naming the dialog's file again: its `path`, or its `name` and bytes.
-pub(super) fn with_file(place: &Value, path: Option<&str>, name: &str, file: &DialogFile) -> Value {
+/// `place` naming the dialog's file again: its `path`, or its `name` and `bytes`.
+pub(super) fn with_file(place: &Value, path: Option<&str>, name: &str, bytes: &[u8]) -> Value {
     let mut p = if place.is_object() { place.clone() } else { json!({}) };
     match path {
         Some(path) => p["path"] = json!(path),
         None => {
             p["name"] = json!(name);
-            p["dataBase64"] = json!(vectorcraft_format::base64_encode(&file.bytes));
+            p["dataBase64"] = json!(vectorcraft_format::base64_encode(bytes));
         }
     }
     p
@@ -382,6 +391,11 @@ impl State {
         self.ai_preference && self.place.is_some() && self.chosen_text_as().is_none()
     }
 
+    /// The revision of the preview of what is shown: the page, its crop and text, and the password it is read with.
+    fn preview_revision(&self) -> Revision {
+        Revision::of(&(self.page(), self.crop.id(), self.preview_text_as().id(), self.preview_uses_default(), &self.password))
+    }
+
     fn to_json(&self) -> Value {
         let mut fields = json!({
             "mode": if self.place.is_some() { "place" } else { "open" },
@@ -457,15 +471,20 @@ impl State {
     }
 }
 
+/// The picture of a page, or why it has none.
+type PagePreview = Result<Arc<egui::ColorImage>, String>;
+
 /// The Import PDF dialog on the host.
 pub(super) struct ImportPdfDialog {
     id: DialogId,
     s: State,
-    /// The preview shown for a (page, crop, text) revision; `None` for a page that could not be read, which is
-    /// not asked for again.
-    preview: Option<(Revision, Option<Arc<egui::ColorImage>>)>,
+    /// The preview shown for a (page, crop, text, password) revision. A page that could not be read is not asked for
+    /// again.
+    preview: Option<(Revision, PagePreview)>,
     /// One preview at a time. Page changes coalesce while the worker finishes.
-    pending_preview: Option<(Revision, std::sync::mpsc::Receiver<Option<Arc<egui::ColorImage>>>)>,
+    pending_preview: Option<(Revision, mpsc::Receiver<PagePreview>)>,
+    /// The preview whose reason the dialog shows and has announced.
+    announced: Option<Revision>,
     /// The password being edited, kept out of dialog inspection until submitted.
     password_input: String,
     /// The OK the pump has not answered.
@@ -486,6 +505,7 @@ impl ImportPdfDialog {
             s,
             preview: None,
             pending_preview: None,
+            announced: None,
             password_input,
             held: HeldAnswer::new(),
             asks_pages: false,
@@ -494,18 +514,57 @@ impl ImportPdfDialog {
         }
     }
 
-    /// The preview to render next: the revision of the shown page, crop and text, when the stored one differs.
+    /// The preview to render next: the revision of the shown page, crop and text and of the password the page is
+    /// read with, when the stored one differs.
     fn wanted_preview(&self) -> Option<Revision> {
         if self.s.locked {
             return None;
         }
-        let revision = Revision::of(&(self.s.page(), self.s.crop.id(), self.s.preview_text_as().id(), self.s.preview_uses_default()));
+        let revision = self.s.preview_revision();
         (self.preview.as_ref().map(|(shown, _)| *shown) != Some(revision)).then_some(revision)
     }
 
-    /// Stores the rendering of the preview `revision` (`None`: the page could not be read).
-    fn set_preview(&mut self, revision: Revision, image: Option<Arc<egui::ColorImage>>) {
-        self.preview = Some((revision, image));
+    /// Stores the preview of `revision`.
+    fn set_preview(&mut self, revision: Revision, preview: PagePreview) {
+        self.preview = Some((revision, preview));
+    }
+
+    /// The result of the preview job once it ended, when the dialog still shows what the job rendered. A job
+    /// that ended without a result gives a reason.
+    fn take_arrived_preview(&mut self) -> Option<(Revision, PagePreview)> {
+        let (revision, pending) = self.pending_preview.as_ref()?;
+        let preview = match pending.try_recv() {
+            Ok(preview) => preview,
+            Err(mpsc::TryRecvError::Disconnected) => Err(WORKER_STOPPED.into()),
+            Err(mpsc::TryRecvError::Empty) => return None,
+        };
+        let revision = *revision;
+        self.pending_preview = None;
+        (self.wanted_preview() == Some(revision)).then_some((revision, preview))
+    }
+
+    /// Whether the preview is that of the page, crop and text shown.
+    fn previewed(&self) -> bool {
+        !self.s.locked && self.wanted_preview().is_none()
+    }
+
+    /// Why the page shown has no picture.
+    fn preview_error(&self) -> Option<&str> {
+        let (_, preview) = self.preview.as_ref().filter(|_| self.previewed())?;
+        preview.as_ref().err().map(String::as_str)
+    }
+
+    /// Announces `why`, the preview's reason the dialog shows now, once for each time it starts to show: it
+    /// shows away from the control being used.
+    fn announce_reason(&mut self, ctx: &egui::Context, why: Option<&str>) {
+        if craft::ui::runtime::measure::active(ctx) {
+            return;
+        }
+        let shown = self.preview.as_ref().filter(|_| why.is_some()).map(|(revision, _)| *revision);
+        if let Some(why) = why.filter(|_| self.announced != shown) {
+            announce(ctx, why, Politeness::Polite);
+        }
+        self.announced = shown;
     }
 
     /// The OK the pump has to judge, once.
@@ -577,7 +636,17 @@ impl ImportPdfDialog {
     fn show_pages(&mut self, ui: &mut egui::Ui) -> Option<DialogResult<()>> {
         let title = if self.s.place.is_some() { tl!("Place PDF") } else { tl!("Import PDF") };
         let refusal = self.held.refusal().map(|(reason, _)| reason.clone());
-        let preview = self.preview.as_ref().and_then(|(revision, image)| Some((*revision, image.clone()?)));
+        let refused = refusal.is_some();
+        let failed = self.preview.as_ref().and_then(|(revision, preview)| {
+            let why = preview.as_ref().err()?;
+            Some((*revision, Label::from(crate::i18n::msg(why))))
+        });
+        // The answer to an OK takes the place of the preview's reason, which holds only for what it was made of.
+        let reason = |s: &State| {
+            let why = || failed.as_ref().filter(|(revision, _)| *revision == s.preview_revision()).map(|(_, why)| why.clone());
+            refusal.clone().or_else(why)
+        };
+        let preview = self.preview.as_ref().and_then(|(revision, preview)| Some((*revision, preview.clone().ok()?)));
         let token = self.s.file.token;
         let waiting = self.held.is_waiting();
         let extra = self.cancel_batch_available.then(|| FooterButton::new(tl!("Cancel Opening"), DialogRole::Other).stays_open(true));
@@ -587,9 +656,12 @@ impl ImportPdfDialog {
             .alt_resets(false)
             .extra_buttons(extra)
             .show(ui, |ui, _, s| {
-                pages_body(ui, s, preview.as_ref(), token, refusal.as_ref());
+                pages_body(ui, s, preview.as_ref(), token, reason);
                 true
             });
+        // A page picked in this frame has no reason yet.
+        let why = self.preview_error().filter(|_| !refused).map(crate::i18n::msg);
+        self.announce_reason(ui.ctx(), why.as_deref());
         if self.held.refusal().is_some_and(|(_, refused)| *refused != self.s) {
             self.held.clear_refusal();
         }
@@ -642,7 +714,10 @@ impl StackDialog for ImportPdfDialog {
     }
 
     fn json_fields(&self) -> Option<Value> {
-        Some(self.s.to_json())
+        let mut fields = self.s.to_json();
+        fields["previewed"] = json!(self.previewed());
+        fields["previewError"] = json!(self.preview_error());
+        Some(fields)
     }
 
     super::batch::sets_all_or_none!(s, password_input);
@@ -661,8 +736,15 @@ impl StackDialog for ImportPdfDialog {
 }
 
 /// The pages form: the preview and page navigation, and the choices beside them, or under them where the window is too
-/// narrow for both.
-fn pages_body(ui: &mut egui::Ui, s: &mut State, preview: Option<&(Revision, Arc<egui::ColorImage>)>, token: u64, refusal: Option<&Label>) {
+/// narrow for both. `reason`, why OK was refused or the page has no picture, shows under the choices. It is asked for
+/// after the controls, so that it is that of the page they picked.
+fn pages_body(
+    ui: &mut egui::Ui,
+    s: &mut State,
+    preview: Option<&(Revision, Arc<egui::ColorImage>)>,
+    token: u64,
+    reason: impl Fn(&State) -> Option<Label>,
+) {
     let count = s.page_count;
     let current = s.page();
     Grid::new(&BESIDE).cells(CellAlign::Top).show(ui, |ui, _| {
@@ -703,8 +785,8 @@ fn pages_body(ui: &mut egui::Ui, s: &mut State, preview: Option<&(Revision, Arc<
             if open {
                 pick_pages(ui, s, count, current);
             }
-            if let Some(reason) = refusal {
-                Text::new(reason.clone()).show(ui);
+            if let Some(reason) = reason(s) {
+                Text::new(reason).show(ui);
             }
         });
     });
@@ -865,10 +947,20 @@ fn is_pdf_place_extension(ext: &str) -> bool {
     matches!(ext, "pdf" | "ai" | "ait")
 }
 
+/// Returns the page count of an unencrypted PDF on disk when its page tree can be read.
+fn place_page_count(app: &VectorcraftApp, p: &Value) -> Option<usize> {
+    p.get("path").and_then(Value::as_str).filter(|path| is_pdf_place_extension(&fileio::extension(path)))?;
+    let (_, file, _) = crate::placing::on_disk_to_ask(app, p, |_, head| head.starts_with(b"%PDF-"))?;
+    let source = file.source();
+    let pages = vectorcraft_pdf::page_count(source).ok()?;
+    source.finish().ok()?;
+    pages
+}
+
 /// `file.place` with params `p` asks first (true) when they name a PDF (`.pdf`, `.ai`, `.ait`)
 /// with several pages or a password and no `page`.
 pub fn offer_place(app: &mut VectorcraftApp, p: &Value) -> bool {
-    if p.get("page").is_some() {
+    if p.get("page").is_some() || place_page_count(app, p) == Some(1) {
         return false;
     }
     let Some(PlaceSource { name, bytes, path, origin }) = place_source(app, p, is_pdf_place_extension) else { return false };
@@ -888,6 +980,9 @@ fn gives_password(p: &Value) -> bool {
 pub fn offer_place_password(app: &mut VectorcraftApp, p: &Value) -> bool {
     // A `page` that isn't a page number is left for `file.place` to refuse.
     if gives_password(p) || p.get("page").is_some_and(|v| v.as_u64().is_none_or(|n| n == 0)) {
+        return false;
+    }
+    if place_page_count(app, p).is_some() {
         return false;
     }
     let Some(PlaceSource { name, bytes, path, origin }) = place_source(app, p, is_pdf_place_extension) else { return false };
@@ -1117,7 +1212,7 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
     // Another file that opens is told apart by [`check_other`].
     let mut keeps = keepable && s.pdf;
     let r = if let Some(place) = &s.place {
-        let mut p = with_file(place, s.path.as_deref(), &s.name, &s.file);
+        let mut p = with_file(place, s.path.as_deref(), &s.name, &s.file.bytes);
         // Asked only for the password: a `page` and `crop` given with the file stand.
         let [page_given, crop_given] = ["page", "crop"].map(|k| s.password_only && p.get(k).is_some());
         if !page_given {
@@ -1142,7 +1237,8 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
             }
             p["textAsDefaultForAi"] = json!(true);
         }
-        crate::place::run_from_dialog(app, &p, s.path.as_deref().filter(|_| s.other_path().is_none()), &s.file)
+        let path = s.path.as_deref().filter(|_| s.other_path().is_none());
+        crate::place::run_from_dialog(app, &p, path, s.file.held(), &s.file.origin)
     } else {
         let other_path = s.other_path();
         let mut p = json!({});
@@ -1213,8 +1309,8 @@ fn confirm(app: &mut VectorcraftApp, s: &State) -> Result<(), String> {
     r
 }
 
-/// The preview of the page and boxes `s` shows; `None` for a page that can't be read.
-fn preview_image(renderer: &mut vectorcraft_render::Renderer, pixels_per_point: f32, s: &State) -> Option<Arc<egui::ColorImage>> {
+/// The preview of the page and boxes `s` shows, or why the page can't be read.
+fn preview_image(renderer: &mut vectorcraft_render::Renderer, pixels_per_point: f32, s: &State) -> PagePreview {
     let use_default = s.preview_uses_default();
     let text_as = s.preview_text_as();
     let opts = fileio::LoadOptions {
@@ -1227,12 +1323,13 @@ fn preview_image(renderer: &mut vectorcraft_render::Renderer, pixels_per_point: 
     };
     let page = s.page().saturating_sub(1);
     let doc = if s.place.is_some() {
-        vectorcraft_engine::cmd::place::pdf_preview_document(&s.name, &s.file.bytes, s.path.as_deref(), page, &opts)?
+        vectorcraft_engine::cmd::place::pdf_preview_document(&s.name, &s.file.bytes, s.path.as_deref(), page, &opts)
     } else {
-        fileio::shared_page_document(&s.file.bytes, page, &opts).ok()?.0
-    };
+        fileio::shared_page_document(&s.file.bytes, page, &opts).map(|(doc, _)| doc)
+    }
+    .map_err(|e| e.to_string())?;
     let illustrator_place = s.place.is_some() && fileio::detect(&s.name, &s.file.bytes).is_some_and(|format| matches!(format.id, "ai" | "ait"));
-    render_page_preview(renderer, pixels_per_point, &doc, !illustrator_place)
+    render_page_preview(renderer, pixels_per_point, &doc, !illustrator_place).ok_or_else(|| "the document has no artboards".into())
 }
 
 /// Goes on to the pages of a PDF whose OK was accepted for unlocking it ([`Next::Pages`]). Called once the accepted OK is
@@ -1277,48 +1374,52 @@ pub(crate) fn pump(app: &mut VectorcraftApp, ctx: &egui::Context) {
         ctx.request_repaint();
         return;
     }
+    if let Some((revision, preview)) = dialogs.with(|host| host.get_mut::<ImportPdfDialog>().and_then(ImportPdfDialog::take_arrived_preview)) {
+        show_preview(app, ctx, revision, preview);
+    }
     let wanted = dialogs.with(|host| {
-        let dialog = host.get_mut::<ImportPdfDialog>()?;
-        if let Some((revision, pending)) = &dialog.pending_preview {
-            let image = match pending.try_recv() {
-                Ok(image) => image,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => None,
-                Err(std::sync::mpsc::TryRecvError::Empty) => return None,
-            };
-            if dialog.wanted_preview() == Some(*revision) {
-                dialog.set_preview(*revision, image);
-            }
-            dialog.pending_preview = None;
-        }
+        let dialog = host.get_mut::<ImportPdfDialog>().filter(|dialog| dialog.pending_preview.is_none())?;
         Some((dialog.wanted_preview()?, dialog.s.clone()))
     });
     let Some((revision, state)) = wanted else { return };
     let pixels_per_point = ctx.pixels_per_point();
     let scope = state.shown_scope(app);
     if crate::opening::available() {
-        let (sender, pending) = std::sync::mpsc::channel();
+        let (sender, pending) = mpsc::channel();
         dialogs.with(|host| {
             if let Some(dialog) = host.get_mut::<ImportPdfDialog>() {
                 dialog.pending_preview = Some((revision, pending));
             }
         });
-        let wake = ctx.clone();
+        let reply = JobReply::new(sender, Some(ctx.clone()));
         app.jobs().spawn(
             "vectorcraft-pdf-preview",
-            Box::new(move || {
-                let image = scope.run(|| preview_image(&mut vectorcraft_render::Renderer::new(), pixels_per_point, &state));
-                let _ = sender.send(image);
-                wake.request_repaint();
-            }),
+            Box::new(move || reply.send(scope.run(|| guarded_preview(&state, |renderer| preview_image(renderer, pixels_per_point, &state))))),
         );
     } else {
-        let image = scope.run(|| preview_image(&mut app.canvas.renderer, pixels_per_point, &state));
-        dialogs.with(|host| {
-            if let Some(dialog) = host.get_mut::<ImportPdfDialog>() {
-                dialog.set_preview(revision, image);
-            }
-        });
+        let preview = scope.run(|| guarded_preview(&state, |renderer| preview_image(renderer, pixels_per_point, &state)));
+        show_preview(app, ctx, revision, preview);
     }
+}
+
+/// The preview `render` makes for `s` with a renderer of its own. A panic gives the reason Open or Place
+/// reports for one.
+fn guarded_preview(s: &State, render: impl FnOnce(&mut vectorcraft_render::Renderer) -> PagePreview) -> PagePreview {
+    vectorcraft_engine::guard::catch_panic(|| render(&mut vectorcraft_render::Renderer::new())).unwrap_or_else(|msg| {
+        let cmd = if s.place.is_some() { "file.place" } else { "document.open" };
+        Err(vectorcraft_engine::EngineError::Internal { cmd: cmd.into(), msg }.to_string())
+    })
+}
+
+/// Hands the dialog the preview of `revision`, which the next frame shows.
+fn show_preview(app: &VectorcraftApp, ctx: &egui::Context, revision: Revision, preview: PagePreview) {
+    let Some(dialogs) = app.dialogs() else { return };
+    dialogs.with(|host| {
+        if let Some(dialog) = host.get_mut::<ImportPdfDialog>() {
+            dialog.set_preview(revision, preview);
+        }
+    });
+    ctx.request_repaint();
 }
 
 #[cfg(test)]
@@ -1331,11 +1432,63 @@ mod tests {
         let state = State { place: Some(json!({"link": false})), text_as: TextAs::Outlines, ai_preference: true, ..Default::default() };
         let mut dialog = ImportPdfDialog::new(state, false);
         let implicit = dialog.wanted_preview().unwrap();
-        dialog.set_preview(implicit, None);
+        dialog.set_preview(implicit, Err("the page is damaged".into()));
         assert!(dialog.wanted_preview().is_none());
         dialog.s.text_as_picked = true;
         assert_ne!(dialog.wanted_preview(), Some(implicit));
         assert!(dialog.wanted_preview().is_some());
+    }
+
+    /// The fields of a locked dialog, which has no page to preview, give no preview.
+    #[test]
+    fn a_locked_dialog_has_no_preview() {
+        let mut dialog = ImportPdfDialog::new(State { locked: true, ..Default::default() }, false);
+        let previewed = |dialog: &ImportPdfDialog| dialog.json_fields().unwrap()["previewed"].clone();
+        assert_eq!(previewed(&dialog), json!(false));
+        dialog.s.locked = false;
+        let wanted = dialog.wanted_preview().unwrap();
+        assert_eq!(previewed(&dialog), json!(false));
+        dialog.set_preview(wanted, Err("the page is damaged".into()));
+        assert_eq!(previewed(&dialog), json!(true));
+    }
+
+    /// The result of a preview job for a page no longer shown is dropped, and a job that ended without a
+    /// result gives a reason.
+    #[test]
+    fn a_preview_that_arrives_counts_only_for_the_page_shown() {
+        let mut dialog = ImportPdfDialog::new(State { page: 1, page_count: 2, ..Default::default() }, false);
+        let first = dialog.wanted_preview().unwrap();
+        let (sender, pending) = mpsc::channel();
+        dialog.pending_preview = Some((first, pending));
+        assert!(dialog.take_arrived_preview().is_none() && dialog.pending_preview.is_some(), "the job is still running");
+        dialog.s.page = 2;
+        sender.send(Err("the page is damaged".into())).unwrap();
+        assert!(dialog.take_arrived_preview().is_none() && dialog.pending_preview.is_none(), "page 1 is no longer shown");
+        let second = dialog.wanted_preview().unwrap();
+        let (sender, pending) = mpsc::channel();
+        dialog.pending_preview = Some((second, pending));
+        drop(sender);
+        assert_eq!(dialog.take_arrived_preview(), Some((second, Err(WORKER_STOPPED.to_string()))));
+    }
+
+    /// A password set after the preview failed asks for the page again.
+    #[test]
+    fn another_password_asks_for_the_preview_again() {
+        let mut dialog = ImportPdfDialog::new(State { page_count: 2, password: "wrong".into(), ..Default::default() }, false);
+        let wanted = dialog.wanted_preview().unwrap();
+        dialog.set_preview(wanted, Err("the password is wrong".into()));
+        assert_eq!(dialog.preview_error(), Some("the password is wrong"));
+        dialog.set_json_field(&egui::Context::default(), "password", json!("right")).unwrap();
+        assert!(!dialog.previewed());
+        assert_eq!(dialog.preview_error(), None);
+    }
+
+    #[test]
+    fn a_preview_that_panics_gives_the_error_of_the_command() {
+        for (place, cmd) in [(None, "document.open"), (Some(json!({})), "file.place")] {
+            let why = guarded_preview(&State { place, ..Default::default() }, |_| panic!("the page failed")).unwrap_err();
+            assert!(why.contains(cmd) && why.contains("the page failed"), "{why}");
+        }
     }
 
     /// A refused batch does not count as picking what the text becomes.

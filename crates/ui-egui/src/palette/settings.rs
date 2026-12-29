@@ -114,7 +114,6 @@ const PANELS: &[(&str, &[&str])] = &[
         &[
             "Preset",
             "Enhanced",
-            "AI Enlarge",
             "View",
             "Divider",
             "Mode:",
@@ -730,6 +729,7 @@ const DIALOGS: &[Dialog] = &[
             "Export to:",
             "Include Bleed",
             "Include Artboard Fill",
+            "Export to the Document's Folder",
             "Open Location after Export",
             "Create Sub-folders",
             "Folders:",
@@ -1400,10 +1400,9 @@ fn setting_shown(app: &VectorcraftApp, target: &str, label: &str) -> bool {
         ) => prefs.show_east_asian_options,
         ("panel:character", "Kashidas" | "Character Direction" | "Horizontal Diacritic Position" | "Vertical Diacritic Position")
         | ("panel:paragraph", "Insert Kashidas" | "Direction") => prefs.show_indic_options,
-        ("panel:imageTrace", "AI Enlarge") => crate::ai_enlarge::offered(app),
         ("file.print", "PPD:") => !cfg!(target_arch = "wasm32"),
         ("file.print", "Send PDF directly (bypass driver)") => cfg!(windows) && app.services.print.is_some(),
-        ("file.exportForScreens", "Export to:" | "Open Location after Export") => !crate::io::is_web(app),
+        ("file.exportForScreens", "Export to:" | "Export to the Document's Folder" | "Open Location after Export") => !crate::io::is_web(app),
         ("file.exportForScreens", "Create Sub-folders") => !prefs.export_for_screens_extended,
         ("file.exportForScreens", "Folders:" | "Export Preset:" | "Start at:" | "Preset:") => prefs.export_for_screens_extended,
         ("ui.packageDialog", "Location") => !crate::io::is_web(app),

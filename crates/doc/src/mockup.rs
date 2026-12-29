@@ -34,11 +34,13 @@ const MAX_REACH: f64 = 100.0;
 /// Where artwork lies on its surface. The surface runs from 0 to 1 on both axes.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Placement {
-    /// The artwork's center.
+    /// The artwork's center, across the surface from its left edge.
     pub x: f64,
+    /// The artwork's center, down the surface from its upper edge.
     pub y: f64,
-    /// The artwork's size before it is turned.
+    /// The artwork's width before it is turned, as a share of the surface's.
     pub width: f64,
+    /// The artwork's height before it is turned, as a share of the surface's.
     pub height: f64,
     /// Degrees clockwise about the center.
     #[serde(default)]
@@ -59,28 +61,29 @@ impl Placement {
     }
 
     /// This placement for artwork of the proportions `art` (width over height) on a surface of
-    /// `surface` (width over height). The longer side keeps its length, and artwork no larger than
-    /// the surface stays so. Artwork so long and thin that a side leaves the sizes a mockup takes
-    /// keeps its proportions, and [`MockupSpec::check`] refuses it.
+    /// `surface` (width over height). The greater of the width and the height, as shares of the
+    /// surface, stays the greater one's share, so artwork no larger than the surface stays so. If
+    /// the placement already fits the first artwork's proportions, returning to those proportions
+    /// restores its first size. Artwork that is too long and thin for a mockup keeps its
+    /// proportions, and [`MockupSpec::check`] refuses it. Returns the placement unchanged if either
+    /// `art` or `surface` is zero, negative, or non-finite.
     #[must_use]
     pub fn fitting(self, art: f64, surface: f64) -> Self {
         if [art, surface].iter().any(|v| !v.is_finite() || *v <= 0.0) {
             return self;
         }
-        // Lengths in heights of the surface.
-        let long = (self.width * surface).max(self.height);
-        let (mut width, mut height) = (long * art.min(1.0) / surface, long / art.max(1.0));
-        if self.width <= 1.0 && self.height <= 1.0 {
-            let shrink = (1.0 / width).min(1.0 / height).min(1.0);
-            (width, height) = (width * shrink, height * shrink);
-        }
-        Self { width, height, ..self }
+        let share = self.width.max(self.height);
+        // The width over the height, both as shares of the surface.
+        let shape = art / surface;
+        Self { width: share * shape.min(1.0), height: share / shape.max(1.0), ..self }
     }
 }
 
 /// The relief of the photographed surface, which the artwork follows.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Relief {
+    /// How far the artwork moves, on a grid over the Mockup's photo as it was when the relief was
+    /// read. After a crop, `uncropped` maps the cropped photo to that grid.
     pub offsets: SurfaceOffsets,
     /// How far the artwork follows it, 0 to 100.
     pub strength: f64,
@@ -179,8 +182,10 @@ pub struct MockupSpec {
     /// as a label around an upright bottle does, and across it. 1 is half the surface's size.
     #[serde(default)]
     pub bend: [f64; 2],
+    /// The folds or the depth that the artwork follows. `None` for a smooth surface.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub relief: Option<Relief>,
+    /// Where the artwork lies on the surface.
     pub placement: Placement,
 }
 
@@ -188,12 +193,53 @@ pub struct MockupSpec {
 /// is, and room for the settings beside them.
 const FILE_VALUES: usize = 2 * MAX_GRID_SIDE * MAX_GRID_SIDE + 100;
 
+std::thread_local! {
+    /// How many surfaces the objects read on this thread lost since [`counting_unusable`] began.
+    /// `None` outside it.
+    static UNUSABLE: std::cell::Cell<Option<usize>> = const { std::cell::Cell::new(None) };
+}
+
+/// Run `read`, which reads objects with serde, and count the mockups among them whose surface could
+/// not be used, which it left as plain art. See [`unusable_note`].
+pub fn counting_unusable<T>(read: impl FnOnce() -> T) -> (T, usize) {
+    struct Restore(Option<usize>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            UNUSABLE.set(self.0);
+        }
+    }
+    let _restore = Restore(UNUSABLE.replace(Some(0)));
+    let out = read();
+    (out, UNUSABLE.get().unwrap_or_default())
+}
+
+/// The warning for a file in which [`counting_unusable`] counted `count` mockups. `None` for none.
+pub fn unusable_note(count: usize) -> Option<String> {
+    match count {
+        0 => None,
+        1 => Some("the settings of a Mockup can't be used; its photo and artwork open as a plain group".into()),
+        _ => Some(format!("the settings of {count} Mockups can't be used; their photos and artwork open as plain groups")),
+    }
+}
+
+fn count_unusable() {
+    UNUSABLE.set(UNUSABLE.get().map(|n| n + 1));
+}
+
 /// The surface a file holds for a group, and `None` for one that cannot be used, so that the group
-/// opens as plain art. One of more than [`FILE_VALUES`] values is not kept in memory to look at it.
+/// opens as plain art ([`counting_unusable`] counts it). One of more than [`FILE_VALUES`] values is
+/// not kept in memory to look at it.
 pub(crate) fn from_file<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<Box<MockupSpec>>, D::Error> {
     let value = crate::skip::value_of_at_most(d, FILE_VALUES)?;
-    let spec = value.and_then(|v| serde_json::from_value::<MockupSpec>(v).ok());
-    Ok(spec.filter(|m| m.check().is_ok()).map(Box::new))
+    // A null is a group without a surface.
+    if value.as_ref().is_some_and(serde_json::Value::is_null) {
+        return Ok(None);
+    }
+    let spec = value.and_then(|v| serde_json::from_value::<MockupSpec>(v).ok()).filter(|m| m.check().is_ok());
+    if spec.is_none() {
+        count_unusable();
+    }
+    Ok(spec.map(Box::new))
 }
 
 /// Makes a mockup read from a file plain art when its surface gives no mesh on its photo, as one past
@@ -201,6 +247,7 @@ pub(crate) fn from_file<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option
 pub(crate) fn drop_unusable(node: &mut Node) {
     if parts(node).is_some_and(|(image, _, spec)| spec.envelope(image).is_err()) {
         node.extras_mut().mockup = None;
+        count_unusable();
     }
 }
 
@@ -384,9 +431,10 @@ impl MockupSpec {
     }
 }
 
-/// The handles of a grid of `cells` × `cells` whose smooth curves would turn back between two points,
-/// as they do where one cell is much shorter than the next: those of the smooth mesh, each at most
-/// half as long as its side of the cell. Empty, which is the smooth mesh, when no curve turns back.
+/// The handles of a grid of `cells` × `cells` whose smooth curves would run past the next point, as
+/// they do where one cell is much shorter than the next: those of the smooth mesh, each at most half as
+/// long as its side of the cell. Empty, which is the smooth mesh, when no handle is longer. They keep
+/// their directions: [`patches_fold`] finds a mesh that they turn over.
 fn short_handles(cells: u32, points: &[Point]) -> Vec<[Vec2; 4]> {
     let mut handles = smooth_handles(cells, cells, points);
     let width = cells as usize + 1;
@@ -722,6 +770,27 @@ mod tests {
         assert_eq!(bent.envelope(&photo()).err(), Some(FOLDED));
     }
 
+    /// Of three strong bends whose points do not turn over, two fold between their points. On the third
+    /// some edges only leave a point at more than a right angle to the next one, so it is drawn.
+    #[test]
+    fn a_strong_bend_is_refused_only_when_its_patches_fold() {
+        let corners = [Point::new(0.0, 0.0), Point::new(1.0, 0.0), Point::new(1.0, 1.0), Point::new(0.0, 1.0)];
+        let at = |x: f64, y: f64, width: f64, height: f64, rotation: f64| Placement { x, y, width, height, rotation };
+        let square = node(image(400, 400, Affine::IDENTITY));
+        for (bend, placement, folded) in [
+            ([0.8, -0.3], at(0.5, 0.2, 2.6, 2.6, 260.0), Some(FOLDED)),
+            ([0.9, -0.5], at(0.25, -0.75, 1.0, 0.5, 225.0), Some(FOLDED)),
+            (
+                [0.9462315279587412, -0.24293124558329304],
+                at(1.5424830990423795, 0.8111780941006732, 2.6386684226116173, 1.54594970266976, 13.0421),
+                None,
+            ),
+        ] {
+            let spec = MockupSpec { corners, aspect: 1.0, bend, relief: None, placement };
+            assert_eq!(spec.envelope(&square).err(), folded, "{bend:?}");
+        }
+    }
+
     /// A file's surface that passes the checks of its values and still has no mesh on its photo.
     #[test]
     fn a_surface_without_a_mesh_opens_as_plain_art() {
@@ -739,13 +808,14 @@ mod tests {
             group.extras_mut().mockup = Some(Box::new(surface));
             Node::from_value(serde_json::to_value(&group).unwrap()).unwrap()
         };
-        assert_eq!(opened(spec()).extras().mockup.as_deref(), Some(&spec()));
+        let (group, unusable) = counting_unusable(|| opened(spec()));
+        assert_eq!((group.extras().mockup.as_deref(), unusable), (Some(&spec()), 0));
         // The middle row of the mesh is on the surface's vanishing line.
         let corners = [Point::new(0.0, 0.0), Point::new(1.0, 0.0), Point::new(0.5, 1.0), Point::new(0.0, 1.0)];
         let vanished = MockupSpec { corners, aspect: 1.0, bend: [0.0; 2], relief: None, placement: Placement { y: -1.0, ..Placement::FULL } };
         assert_eq!((vanished.check(), vanished.envelope(&photo()).err()), (Ok(()), Some(VANISHED)));
-        let group = opened(vanished);
-        assert_eq!(group.extras().mockup, None);
+        let (group, unusable) = counting_unusable(|| opened(vanished));
+        assert_eq!((&group.extras().mockup, unusable), (&None, 1));
         assert_eq!(group.children().map(|c| c.iter().map(|n| n.id).collect()), Some(vec![NodeId(1), NodeId(3)]));
     }
 
@@ -758,8 +828,18 @@ mod tests {
         }
         // Artwork of one shape after another does not shrink.
         let small = Placement { width: 0.4, height: 0.4, ..Placement::FULL };
+        for invalid in [0.0, -1.0, f64::NAN] {
+            assert_eq!(small.fitting(invalid, 2.0), small);
+            assert_eq!(small.fitting(2.0, invalid), small);
+        }
         let back = small.fitting(2.0, 1.0).fitting(0.5, 1.0).fitting(1.0, 1.0);
         assert!((back.width - 0.4).abs() < 1e-9 && (back.height - 0.4).abs() < 1e-9, "{back:?}");
+        // Nor on a surface that is not square, where a side is another share across it than down it.
+        for (art, surface) in [(3.0, 3.0), (0.5, 3.0), (2.0, 0.25)] {
+            let first = Placement { width: 2.0, height: 2.0, ..Placement::FULL }.fitting(art, surface);
+            let back = first.fitting(1.0, surface).fitting(0.2, surface).fitting(art, surface);
+            assert!((back.width - first.width).abs() < 1e-9 && (back.height - first.height).abs() < 1e-9, "{first:?} {back:?}");
+        }
         // Too thin for the surface: refused, not made thicker.
         for (art, surface) in [(2000.0, 1.0), (1.0 / 2000.0, 1.0)] {
             let placement = Placement::FULL.fitting(art, surface);
@@ -792,11 +872,14 @@ mod tests {
             mockup: Option<Box<MockupSpec>>,
             next: u32,
         }
+        // Each surface left out is counted.
         let read = |mockup: &serde_json::Value| -> (Option<MockupSpec>, u32) {
             let text = serde_json::json!({"mockup": mockup, "next": 7}).to_string();
-            let file: File = serde_json::from_str(&text).unwrap();
+            let (file, unusable) = counting_unusable(|| serde_json::from_str::<File>(&text).unwrap());
+            assert_eq!(unusable, usize::from(file.mockup.is_none() && !mockup.is_null()));
             (file.mockup.map(|m| *m), file.next)
         };
+        assert_eq!(read(&serde_json::Value::Null), (None, 7));
         let offsets = SurfaceOffsets::new(MAX_GRID_SIDE, MAX_GRID_SIDE, vec![[0.25, -0.125]; MAX_GRID_SIDE * MAX_GRID_SIDE]).unwrap();
         let spec = MockupSpec { relief: Some(Relief { offsets, strength: 40.0, uncropped: None }), ..spec() };
         let mut json = serde_json::to_value(&spec).unwrap();

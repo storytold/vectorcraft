@@ -101,7 +101,7 @@ pub(super) fn batch_with(s: &mut Session, p: &Value, hook: impl FnMut(Step<'_>))
 }
 
 /// Whether the command `id` can open a document or make another open one active.
-pub(super) fn opens_or_activates(id: &str) -> bool {
+fn opens_or_activates(id: &str) -> bool {
     matches!(
         id,
         "document.activate"
@@ -116,6 +116,11 @@ pub(super) fn opens_or_activates(id: &str) -> bool {
             | "threeD.bevels.edit"
             | "addon.document.batchTraceFolder"
     )
+}
+
+/// Whether the command can open, activate, or close a document.
+pub(crate) fn can_switch_document(id: &str) -> bool {
+    opens_or_activates(id) || matches!(id, "file.close" | "file.closeAll" | "document.close")
 }
 
 /// A trail is only the basic shape steps the Backtick gesture sends (copies plus the last shape).
@@ -436,12 +441,17 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         }
         s.note_shape_drawn("command.batch", &entry);
         s.journal.push(("command.batch".into(), entry.clone()));
+        s.note_entry_art(&crate::action_art::next_ids(&start), s.journal.len() - 1);
         let live = if let Some(live_cmds) = live_cmds {
             let mut e = entry;
             if let Some(o) = e.as_object_mut() {
                 o.insert("commands".into(), Value::Array(live_cmds));
             }
-            s.record_action_studio("command.batch", &e)
+            let stroke_before = s
+                .active()
+                .and_then(|st| start.iter().find(|before| before.uid == st.uid))
+                .and_then(|before| crate::cmd::actionstudio::StrokeSelectionSnapshot::capture(before, &before.doc, &before.selection));
+            s.record_action_studio_after("command.batch", &e, stroke_before, None)
         } else {
             None
         };
@@ -503,6 +513,9 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad("command.batch", format!("`{id}` is not a step of a batch with `discard: true`")));
         }
         check_known(id)?;
+        if step.get("params").and_then(crate::action_art::without_references).is_some() {
+            return Err(bad("command.batch", "`madeArt` and `pickedArt` are not accepted with `discard: true`"));
+        }
         parsed.push((id, step.get("params").filter(|v| !v.is_null()).cloned().unwrap_or_else(|| json!({}))));
     }
     if p.get("artboard").is_some_and(|v| !v.is_null()) {
@@ -563,6 +576,9 @@ fn discard_batch(s: &mut Session, p: &Value) -> Result<Value> {
     });
     let (results, entry) = match r {
         Ok((results, preview, commands)) => {
+            if let Some(trail) = style_trail {
+                s.script_style_trail.discard_document(uid, trail);
+            }
             if let (Some(before), Some(st)) = (active.and_then(|i| start.get(i)), s.active_mut()) {
                 st.document_fonts.clone_from(&before.document_fonts);
                 st.looked_for_document_fonts.clone_from(&before.looked_for_document_fonts);
@@ -813,6 +829,9 @@ fn run_steps(
     } else {
         None
     };
+    // An action that plays in several batches gives each one the art of the steps before it.
+    let (mut art, paced) = s.begin_action_batch();
+    s.begin_step_art();
     let mut results = Vec::with_capacity(cmds.len());
     let mut resolved: Vec<(Value, BatchStepGroups)> = Vec::with_capacity(cmds.len());
     for mut c in std::mem::take(cmds) {
@@ -841,6 +860,8 @@ fn run_steps(
             Vec::new()
         };
         let step_error = |reason: &str| EngineError::Other(format!("batch step {} (`{id}`) failed: {reason}", results.len()));
+        let step_art = art.prepare(s, &id, &mut params).map_err(|reason| step_error(&reason))?;
+        let requested = step_note_request(s, c.get("params"), &params, &step_art);
         let (no_files, step_require_save_path) = execution_options(&c)?;
         let standalone_paints = c.get("standalonePaints").and_then(Value::as_bool) == Some(true);
         let restored = restores && c[RESTORED_SELECTION] == true;
@@ -887,7 +908,7 @@ fn run_steps(
         if !step_succeeded && let Some(stash) = &mut s.batch_stash {
             stash.characters_edited = kept;
         }
-        let (v, noted) = match step {
+        let (v, mut noted) = match step {
             Ok(done) => {
                 s.follow_bookmarks();
                 crate::script::note_selecting_step(s, &id, &params, &done.0);
@@ -903,8 +924,12 @@ fn run_steps(
         if let Some(kept) = &mut s.batch_input_notes
             && kept.depth == s.depth
         {
-            super::action_batch::keep_step_note(kept, c.get("params"), &noted).map_err(|e| step_error(&e.to_string()))?;
+            super::action_batch::keep_step_note(kept, requested.as_ref().or_else(|| c.get("params")), &noted)
+                .map_err(|e| step_error(&e.to_string()))?;
         }
+        art.ran(s, &id, &step_art);
+        art.keep_references(&mut noted, &step_art);
+        s.note_step_art(&step_art, results.len(), &id, &mut noted);
         hook(Step::Completed(&v));
         if !step_succeeded && let Some((guard, weight, chosen)) = previous_guards {
             s.defaults_only_ran = guard;
@@ -993,7 +1018,14 @@ fn run_steps(
         s.restore_selection(uid, selection)?;
         s.active_appearance_item = appearance_item;
     }
+    s.end_action_batch(art, paced);
     Ok(results)
+}
+
+/// Uses this run's referenced ids when comparing a step's notes with its request.
+fn step_note_request(s: &Session, requested: Option<&Value>, prepared: &Value, art: &crate::action_art::StepArt) -> Option<Value> {
+    s.batch_input_notes.as_ref().filter(|kept| kept.depth == s.depth)?;
+    art.resolved_request(requested?, prepared)
 }
 
 /// Normalize a recorded batch step for Action Studio playback (relativizing transform origins and
@@ -1109,5 +1141,29 @@ fn roll_back(s: &mut Session, start: Vec<DocState>, stash: &[DocState], graphic_
         // An object the steps made can lose its node ID to a new one.
         st.rollbacks = rollbacks.saturating_add(u64::from(replaced));
         crate::deselect_hidden(&s.menu, &st.doc, &mut st.selection);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action_art::{MADE_ART, PICKED_ART};
+
+    #[test]
+    fn batch_input_notes_keep_resolved_options_without_repeating_referenced_ids() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        let recorded_id = s.doc().unwrap().doc.peek_next_id() + 100;
+        // A command that plays the steps of an action keeps the notes, and runs the batch inside it.
+        s.depth = 1;
+        s.batch_input_notes = Some(crate::BatchInputNotes { depth: 2, notes: Vec::new(), remaining: Some(4096) });
+        let params = json!({"commands": [
+            {"command": "shape.rectangle", "params": {"x": 100, "y": 100, "width": 20, "height": 20, (MADE_ART): ["rectangle"]}},
+            {"command": "object.scale", "params": {"ids": [recorded_id], "sx": 120, (PICKED_ART): {"/ids/0": "rectangle:0/1"}}}
+        ]});
+        s.execute("command.batch", &params).unwrap();
+        let notes = s.batch_input_notes.unwrap().notes;
+        assert!(notes[1].get("ids").is_none(), "{notes:?}");
+        assert_eq!(notes[1]["basis"], "page");
     }
 }

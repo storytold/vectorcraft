@@ -444,11 +444,10 @@ pub fn slice_reach(doc: &Document) -> Option<Rect> {
     measured_for_slices(doc, output_bounds)
 }
 
-/// [`slice_layout`] of `doc` as web output cuts it: the placed files its art shows are read before
-/// the art is measured, as drawing the output reads them, so the slices are the same before and
-/// after the document is drawn.
+/// [`slice_layout`] as web output cuts it, without the temporary opacity-mask or symbol editing
+/// layer. The placed files its art shows are read before measurement so the slices match the output.
 pub fn output_slice_layout(doc: &Document) -> Vec<SliceArea> {
-    doc.slice_layout(|d| measured_for_slices(d, read_output_bounds))
+    doc.without_edit_modes().slice_layout(|d| measured_for_slices(d, read_output_bounds))
 }
 
 /// `measure` of `doc` without its opacity-mask or symbol editing layer. Strokes met while measuring
@@ -472,13 +471,15 @@ pub fn output_bounds_of(symbols: &SymbolBoxes, objects: &[Arc<Node>]) -> Option<
 
 /// The first artboard (else the art, [`read_output_bounds`]) rendered with a transparent background, its
 /// longer side `max_side` pixels: the picture of a native file's embedded preview, and of the
-/// thumbnail `vectorcraft-cli thumbnail` writes for file managers. `None` when the document has
+/// thumbnail `vectorcraft-cli thumbnail` writes for file managers. It shows at most
+/// [`crate::PICTURE_ART`] of the art that live objects and effects make. `None` when the document has
 /// no artboard and no art, or the region can't be rendered at that size ([`crate::raster_size`]).
 pub fn first_artboard(doc: &Document, max_side: u32) -> Option<Rendered> {
     let r = doc.artboards.first().map(|a| a.rect).or_else(|| read_output_bounds(doc))?;
     let scale = f64::from(max_side) / r.width().max(r.height());
     crate::raster_size(r, scale).ok()?;
-    Some(Renderer::new().render_region(&doc.without_template_sublayers(), r, scale, false))
+    let opts = RenderOptions { made_art: Some(crate::PICTURE_ART), ..crate::renderer::region_options(false) };
+    Some(Renderer::new().render_region_with(&doc.without_template_sublayers(), r, scale, &opts))
 }
 
 /// [`first_artboard`] as a PNG.

@@ -453,7 +453,7 @@ other `sv-*` locale resolve to it), Georgian (`ka`, complete; `ka-GE` and `ka_GE
 
 ### Adding a cursor
 
-The app decides which cursors exist; whoever draws them works from the list. For a new tool state with a cursor of its own: add the `Cursor` variant (`crates/tools/src/cursor.rs`, with a doc comment), return it from the tool's `cursor()` with a tool test, map it in `cursors::tool_cursor` (`crates/ui-egui/src/cursors.rs`), using an SVG in `assets/cursors/` (with its `ASSETS.md` row and `CURSOR_ICONS` entry) whose point is the hotspot, or `marked(Crosshair, ...)` with the tool's icon or a simpler mark for a tool that aims at an exact spot, and add its `[[cursor]]` entry to `crates/tools/src/cursors.toml` (when it shows, in plain behaviour terms, and its hotspot). A missing entry only warns (`cargo xtask cursors`): the cursor still works.
+The app decides which cursors exist; whoever draws them works from the list. For a new tool state with a cursor of its own: add the `Cursor` variant (`crates/tools/src/cursor.rs`, with a doc comment), return it from the tool's `cursor()` with a tool test, map it in `cursors::tool_cursor` (`crates/ui-egui/src/cursors.rs`), using an SVG in `assets/cursors/` (with its `ASSETS.md` row and `CURSOR_ICONS` entry) whose point is the hotspot (`drawn`: a 48-unit box, one unit per point, the white edge and the black shape as the file has them), or `beside(Crosshair, ...)` with an SVG of the mark alone for a tool that aims at an exact spot, and add its `[[cursor]]` entry to `crates/tools/src/cursors.toml` (when it shows, in plain behaviour terms, and its hotspot). A missing entry only warns (`cargo xtask cursors`): the cursor still works.
 
 ## Vendor names gate
 
@@ -559,7 +559,7 @@ The test runner decides the stack of a test's thread, and the machine decides wh
 - `fitted-bounds`: a test compares the `geometric_bounds()` of art that a projection or a curve fit made (`project_leaves`, `map_smooth_within` and the others in `xtask/src/test_lint/fitted_bounds.rs`) exactly with a `Rect::new` of numbers. The edges round in the last bits, so they can differ between processors. Assert that each edge is within `1e-9` of its number. The rule does not report a comparison with the bounds of other art.
 - `exact-rounding`: a test leaves no room for rounding between two results that are calculated in different ways. It reports an assertion on `a.contains_rect(b)`, or an `assert_eq!` of `a.union(b)` with `a`, when both boxes are measured from art (`geometric_bounds()`, `visual_bounds()`, `cull_bounds(…)` and the others in `xtask/src/test_lint/exact_rounding.rs`), and an `assert_eq!` of a value that the test reads with a `lerp` between two others. Write `a.inflate(1e-9, 1e-9).contains_rect(b)`, or assert that the difference is small. The rule does not report boxes on the screen, a box made of numbers, `!a.contains_rect(b)`, a `lerp` at 0 or 1, or a `lerp` compared with numbers. When the two results are exact, write `// test-lint: allow exact-rounding <reason>` above the assertion.
 - `session-fonts`: a test about composite fonts lays out type of two sessions with `vectorcraft_text::layout(FontDb::global(), …)`. The font database holds the composite fonts of one session at a time, so the type of one session can take its glyphs from the fonts of the other. Hold `FontDb::global().lend_document_composite_fonts(&doc.composite_fonts)` while the type of a document is laid out. The rule does not report a test that lends the fonts of a document anywhere.
-- `font-version`: a test expects two reads of `dock::body_version`, `layout_inputs` or `shared_layout_inputs` to be equal. The app scans the system's fonts in the background, and the end of the scan changes these values, so the test fails when the scan ends between the reads. Hold `vectorcraft_text::test_fonts::steady_fonts(FontDb::global())` from before the app is made. An `assert_ne!` of two reads of `body_version` passes for the same reason and is reported too. The rule does not report a test that holds the fonts or waits for them before the first read, or an `assert_ne!` of the other two values. The lint fails on a hit of it.
+- `font-version`: a test expects two reads of `dock::body_version`, `control_version`, `layout_inputs` or `shared_layout_inputs` to be equal. The app scans the system's fonts in the background, and the end of the scan changes these values, so the test fails when the scan ends between the reads. Hold `vectorcraft_text::test_fonts::steady_fonts(FontDb::global())` from before the app is made. An `assert_ne!` of two reads of `body_version` or `control_version` passes for the same reason and is reported too. The rule does not report a test that holds the fonts or waits for them before the first read, or an `assert_ne!` of the other two values. The lint fails on a hit of it.
 
 ### Moves a test does not see
 
@@ -961,8 +961,9 @@ in the code:
 | `todo!`, `unimplemented!` | don't merge unfinished paths; return an error that says what isn't supported |
 | `while x < end { x += step }` on floats (`while_float`, a nursery lint) | count the passes first and loop over the count, or `#[allow(clippy::while_float, reason = "…")]` on the loop with what limits its passes |
 | `std::env::args()` (`disallowed-methods` in `clippy.toml`) | `std::env::args_os()`: `args` panics on an argument that is not Unicode |
+| `TcpStream::try_clone()` (`disallowed-methods` in `clippy.toml`) | read and write through one handle: `&TcpStream` implements `Read` and `Write`, and `BufReader::get_ref` returns the stream it reads. On Windows, child processes inherit the copy and hold the connection open after it is closed |
 
-The last two also apply to tests and examples.
+The last three also apply to tests and examples.
 
 `clippy.toml` allows `unwrap`, `expect` and `panic` inside `#[test]` and `#[cfg(test)]` code.
 Integration tests (`tests/it/main.rs` and the test files that are binaries of their own), examples
@@ -1053,6 +1054,23 @@ When the reader refuses larger files at a limit of its own, the row names words 
 `.refused(…)`; the command fails on any other refusal. A file some of whose parts a command skips, by
 its own result, counts as refused. So does a file that opens with a warning that parts are missing, or
 that gives less than half of what files of two and six parts let expect.
+
+### Exports stay within the limit on generated objects
+
+`crates/engine/tests/reader_growth/writers.rs` holds small documents whose effects, symbols, blends,
+repeats, patterns and brushes multiply each other. The test writes each of them with every exporter
+that keeps art as vectors, except the ones for SVGZ files and templates, which write their art as SVG
+and native files do. It also runs Save to a native file, Expand, Expand Appearance and Flatten
+Transparency. It lowers the limit on generated objects (`vectorcraft_doc::live::with_max_generated`)
+and compares two documents that are past it, one with four times the copies of the other. It fails
+when the larger one makes more objects than the limit and more than twice as many as the smaller one,
+or when it holds more memory than that many objects take and more than twice as much as the smaller one.
+
+- Each document names the writers that still pass the limit. When you fix one, remove its name: the
+  test fails while a writer that stays within the limit is named.
+- Read the limit from `vectorcraft_doc::live::max_generated()` rather than `MAX_GENERATED`, so that the
+  test can lower it.
+- For a new kind of object that repeats other art, add a function that builds a document with it.
 
 ## Bidirectional type
 

@@ -334,6 +334,58 @@ pub(crate) fn check_exclusive_keys(id: &str, params: &Value) -> Result<()> {
     Ok(())
 }
 
+/// The type command `id`, described by `doc`, reads its top-level param `key` as when `key` says
+/// which file to use: a list under `paths` and `files`, and a string under every other key that
+/// names a file or a folder ([`super::key_location`]) and under `dataBase64`, the bytes given in
+/// place of a file, with its text (`data`, `csv`, `svg` or `xml`) and `name` beside it. `None` for
+/// any other key.
+fn file_value_type(id: &str, doc: &'static str, key: &str) -> Option<&'static str> {
+    let text = match key {
+        "dataBase64" => true,
+        "data" | "csv" | "svg" | "xml" | "name" => takes_key(doc, "dataBase64"),
+        _ => {
+            super::key_location(key)?;
+            // A key that names part of the document in this command is the command's to read.
+            super::ParamsPlace::of(id).member(key, None).1?;
+            !matches!(key, "paths" | "files")
+        }
+    };
+    text.then_some("a string").or((key == "paths" || key == "files").then_some("a list"))
+}
+
+/// Checks top-level file parameter types for command `id` using `doc` ([`file_value_type`]).
+/// Reports the first value of the wrong type. Commands handle explicit nulls, and plug-in
+/// manifests define parameter types for `plugin.run` and the plug-in's own commands.
+pub fn check_file_values(id: &str, doc: &'static str, params: &Value) -> Result<()> {
+    check_file_values_of(id, doc, params, |_| true)
+}
+
+/// [`check_file_values`] for a saved step that is played: a key `doc` doesn't name is one the
+/// command no longer reads, and passes.
+pub fn check_saved_file_values(id: &str, doc: &'static str, params: &Value) -> Result<()> {
+    check_file_values_of(id, doc, params, |key| takes_key(doc, key))
+}
+
+/// [`check_file_values`] for the keys `checked` picks.
+fn check_file_values_of(id: &str, doc: &'static str, params: &Value, checked: impl Fn(&str) -> bool) -> Result<()> {
+    let Value::Object(given) = params else { return Ok(()) };
+    if id == "plugin.run" || super::plugin::is_command_id(id) {
+        return Ok(());
+    }
+    for (key, v) in given.iter().filter(|(key, _)| checked(key)) {
+        let wrong = match file_value_type(id, doc, key) {
+            _ if v.is_null() => None,
+            Some("a list") if v.is_array() => None,
+            Some("a string") if v.is_string() => None,
+            what => what,
+        };
+        if let Some(what) = wrong {
+            return Err(bad(id, format!("`{key}` must be {what}")));
+        }
+    }
+    Ok(())
+}
+
 /// The parameter error of command `id` for `key`, which isn't one of `keys`: with the nearest of
 /// them, or all of them.
 pub(crate) fn unknown(id: &str, key: &str, keys: &[&str]) -> crate::EngineError {
@@ -403,7 +455,8 @@ fn check_member_keys(id: &str, params: &Value) -> Result<()> {
 /// for a filter that keeps one must have four finite coefficients and a finite inverse, a
 /// Transform effect's stored `moveMap` and `referenceMap` four finite coefficients, a stored
 /// `_scaled` for Mosaic Tiles or Patchwork must hold only their sizes, as numbers, and a stored
-/// `_rasterEffects` for Transform must be a list of raster and Transform effects.
+/// `_rasterEffects` for Transform must be a list of raster and Transform effects. A `textureImage` must be
+/// a texture's text or name a file with text ([`super::effectcmd::check_texture_type`]).
 /// Except for Halftone's `minDot`, `spread` and `seed`, numbers out of range pass: the effect clamps
 /// them when it draws. An installed effect plug-in's parameters are checked against its manifest,
 /// and an unknown effect is the command's to report.
@@ -444,6 +497,9 @@ pub fn check_effect_params(id: &str, effect: &str, params: &Value) -> Result<()>
         && !vectorcraft_render::effects::valid_stored_raster_effects(stored)
     {
         return Err(bad(id, "`_rasterEffects` must be a list of raster effects and Transform effects {id, params, visible}"));
+    }
+    if let Some(texture) = given.get(vectorcraft_render::effects::pixel::TEXTURE_IMAGE) {
+        super::effectcmd::check_texture_type(id, texture)?;
     }
     check_effect_blend(id, effect, params)?;
     check_effect_types(id, effect, params)?;
@@ -933,12 +989,12 @@ const NO_FORMAT: &str = "no format takes it (see document.formats)";
 /// Why a save option that no save format reads is refused.
 const NO_SAVE_FORMAT: &str = "no save format takes it (see file.formatOptions)";
 
-/// The format ids Export for Screens writes: the writable formats, those exporter plug-ins add
-/// included, but those it doesn't write.
+/// The format ids Export for Screens writes in this build: the writable formats, those exporter
+/// plug-ins add included, but those it doesn't write.
 pub fn screen_formats() -> Vec<&'static str> {
-    use super::fileio::{FORMATS, SCREEN_UNWRITTEN_FORMATS, plugin_formats};
+    use super::fileio::{FORMATS, plugin_formats, writes_for_screens};
     let added = plugin_formats();
-    FORMATS.iter().chain(added.iter().copied()).filter(|f| f.write && !SCREEN_UNWRITTEN_FORMATS.contains(&f.id)).map(|f| f.id).collect()
+    FORMATS.iter().chain(added.iter().copied()).filter(|f| writes_for_screens(f)).map(|f| f.id).collect()
 }
 
 /// The keys a format row of Export for Screens, and the settings of a format, take: the row's own
@@ -976,11 +1032,11 @@ pub fn drop_unread_row_options(row: &mut serde_json::Map<String, Value>) {
     }
 }
 
-/// The settings of a format in Export for Screens without the keys the export refuses in them
+/// The settings of format `format` in Export for Screens without the keys the export refuses in them
 /// ([`drop_unread_row_options`]) and without a row's own keys (`ppi`, `scale`, `suffix`…), which
-/// only a row of `formats` sets.
-pub fn drop_unread_format_settings(settings: &mut serde_json::Map<String, Value>) {
-    settings.retain(|k, _| !super::fileio::SCREEN_ROW_KEYS.contains(&k.as_str()));
+/// only a row of `formats` sets. DXF and DWG settings keep `scale`, an option of the drawing.
+pub fn drop_unread_format_settings(format: &str, settings: &mut serde_json::Map<String, Value>) {
+    settings.retain(|k, _| !super::fileio::is_screen_row_key(format, k));
     drop_unread_row_options(settings);
 }
 
@@ -1124,12 +1180,47 @@ fn check_export_options(id: &str, params: &Value) -> Result<()> {
     check_option_keys(id, "", given, &keys, why_not, &trees)
 }
 
-/// [`check_object`], [`check_keys`], [`check_exclusive_keys`] and [`check_member_keys`] for an engine command, the steps of a `command.batch` or an
+/// [`check_object`], [`check_keys`], [`check_file_values`], [`check_exclusive_keys`] and [`check_member_keys`] for an engine command, the steps of a `command.batch` or an
 /// `action.batch` included, [`check_effect_params`] for the effect `effect.apply` adds and
 /// [`check_export_options`] for an export. A command the engine doesn't have passes: running it reports that.
 /// A batch step with a plug-in command's id gets [`check_object`] even so: an earlier step may install its plug-in.
 pub fn check_params(id: &str, params: &Value) -> Result<()> {
     check_params_in(id, params, false)
+}
+
+/// Whether the `effect.setParams` angle is clockwise. A missing or null word uses the default.
+pub(crate) fn scribble_angle_is_clockwise(id: &str, params: &Value) -> Result<bool> {
+    match params.get("scribbleAngle") {
+        None | Some(Value::Null) => Ok(false),
+        Some(way) => match way.as_str() {
+            Some("clockwise") => Ok(true),
+            Some("counterclockwise") => Ok(false),
+            _ => Err(bad(id, "`scribbleAngle` must be counterclockwise or clockwise")),
+        },
+    }
+}
+
+/// Refuses an unknown `scribbleAngle` word in the saved step `(id, params)`, or in a step or the
+/// preview of a saved batch, before the first step runs: a batch that stops later leaves the files it
+/// wrote. Keys that a command no longer reads still pass, as in [`check_saved_file_values`].
+pub(crate) fn check_saved_scribble_angles(id: &str, params: &Value) -> Result<()> {
+    if id == "effect.setParams" {
+        return scribble_angle_is_clockwise(id, params).map(drop);
+    }
+    if !matches!(id, "command.batch" | "action.batch") {
+        return Ok(());
+    }
+    if let Some(preview) = params.get("preview") {
+        check_saved_scribble_angles(preview["command"].as_str().unwrap_or_default(), &preview["params"])?;
+    }
+    for (i, step) in params.get("commands").and_then(Value::as_array).into_iter().flatten().enumerate() {
+        let step_id = step["command"].as_str().unwrap_or_default();
+        check_saved_scribble_angles(step_id, &step["params"]).map_err(|e| match id {
+            "action.batch" => bad(id, super::fileio::action_step(i, step_id, &e.to_string())),
+            _ => e,
+        })?;
+    }
+    Ok(())
 }
 
 /// Check each step of a top-level batch and each basic shape in a bounded drawing trail.
@@ -1144,6 +1235,15 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
         if let (Some(effect), Some(given)) = (super::effectcmd::requested_effect(params), params.get("params")) {
             check_effect_params(id, effect, given)?;
         }
+    } else if id == "effect.setParams" {
+        scribble_angle_is_clockwise(id, params)?;
+    }
+    // Which effect a step of a batch edits is known only when it runs, but no effect takes a file named by anything but text.
+    if id == "effect.setParams"
+        && let Some(texture) = params.get("params").and_then(|given| given.get(vectorcraft_render::effects::pixel::TEXTURE_IMAGE))
+        && texture.is_object()
+    {
+        super::effectcmd::check_texture_type(id, texture)?;
     }
     check_export_options(id, params)?;
     // Ungroup's switch is checked before `ids` selects anything and before a batch's first step.
@@ -1159,9 +1259,10 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
         super::switch_or(params, "selectShapesOnly", false, id)?;
     }
     if UNCHECKED.contains(&id) {
-        return Ok(());
+        return check_file_values(id, spec.params, params);
     }
     check_keys(id, spec.params, params)?;
+    check_file_values(id, spec.params, params)?;
     check_exclusive_keys(id, params)?;
     check_member_keys(id, params)?;
     if in_batch {
@@ -1194,6 +1295,9 @@ fn check_params_in(id: &str, params: &Value, in_batch: bool) -> Result<()> {
     for (i, step) in steps.into_iter().flatten().enumerate() {
         if let Some(step_id) = step.get("command").and_then(Value::as_str) {
             let step_params = step.get("params").filter(|p| !p.is_null()).unwrap_or(&empty);
+            // The batch reads an action's references to art itself.
+            let without_references = crate::action_art::without_references(step_params);
+            let step_params = without_references.as_ref().unwrap_or(step_params);
             let checked = check_params_in(step_id, step_params, true).and_then(|()| match step_id {
                 "document.exportFont" | "document.exportFontFeatures" | "document.exportFontCollection" | crate::font_specimen::COMMAND
                     if id == "action.batch" =>

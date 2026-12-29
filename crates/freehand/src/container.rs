@@ -15,11 +15,16 @@ use crate::Error;
 use crate::cursor::{Cur, Phase};
 use crate::macbinary;
 use crate::records::{self, RawFile};
+use crate::room::Room;
 
-/// Caps on untrusted sizes. Past one of these the file is refused instead of allocating.
+/// How much of a file is one chunk. [`Limits`] holds for each chunk ([`Limits::for_chunks`]).
+pub const CHUNK_BYTES: u64 = 8_000_000;
+
+/// Caps on untrusted sizes, for a file of one chunk ([`CHUNK_BYTES`]) or, after
+/// [`Self::for_chunks`], of several. Past one of these the file is refused instead of allocating.
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
-    /// Whole-file bytes, including any wrapper, AGD block, dictionary and record list.
+    /// Bytes of the file, including any wrapper, AGD block, dictionary and record list.
     pub max_input: usize,
     /// Decompressed record stream of any file, however small. Also the budget for expanded
     /// paragraph text, run metadata and the storage needed to resolve UTF-16 offsets. A separate
@@ -32,6 +37,7 @@ pub struct Limits {
     /// bytes compared to find pictures that are stored twice.
     pub max_stream: usize,
     pub max_records: usize,
+    /// Names in the dictionary, which is one table however long the file is.
     pub max_dict: usize,
     /// List entries and property entries together. Each takes at least two bytes of the stream.
     pub max_entries: usize,
@@ -48,8 +54,16 @@ pub struct Limits {
     /// shows each path once needs at most one for each of its nodes, so a small file may have
     /// fewer in the same way.
     pub max_geometry: usize,
+    /// Steps of the blends together.
+    pub max_blend_steps: usize,
     pub max_depth: usize,
     pub max_string: usize,
+    /// Bytes that the record stream, the records and the drawing may each take before
+    /// `more_memory` is asked.
+    pub unasked: u64,
+    /// Whether this many bytes more may be taken. It is also asked for 0 bytes at times, and can
+    /// then end the read. After `false` the read ends with an error that says the memory is full.
+    pub more_memory: fn(u64) -> bool,
 }
 
 impl Default for Limits {
@@ -64,8 +78,11 @@ impl Default for Limits {
             max_nodes: if SMALL_MEMORY { ANY_FILE_NODES } else { 8_000_000 },
             max_items: 2_000_000,
             max_geometry: if SMALL_MEMORY { ANY_FILE_NODES } else { 8_000_000 },
+            max_blend_steps: 100_000,
             max_depth: 64,
             max_string: 1_048_576,
+            unasked: 2 << 30,
+            more_memory: |_| true,
         }
     }
 }
@@ -83,6 +100,25 @@ const ANY_FILE_NODES: usize = 2_000_000;
 const MAX_EXPANSION: usize = 32;
 
 impl Limits {
+    /// These limits for a file of `chunks` chunks: each total is that many times as large. The limits
+    /// of one table, one string and the nesting stay.
+    #[must_use]
+    pub fn for_chunks(self, chunks: usize) -> Self {
+        let all = |limit: usize| limit.saturating_mul(chunks);
+        Self {
+            max_input: all(self.max_input),
+            max_decompressed: all(self.max_decompressed),
+            max_stream: all(self.max_stream),
+            max_records: all(self.max_records),
+            max_entries: all(self.max_entries),
+            max_nodes: all(self.max_nodes),
+            max_items: all(self.max_items),
+            max_geometry: all(self.max_geometry),
+            max_blend_steps: all(self.max_blend_steps),
+            ..self
+        }
+    }
+
     /// The longest record stream read from `stored` bytes.
     fn stream_limit(&self, stored: usize) -> usize {
         self.max_stream.min(stored.saturating_mul(MAX_EXPANSION)).max(self.max_decompressed)
@@ -208,7 +244,13 @@ fn unsupported(n: &str) -> Error {
     format!("unsupported FreeHand version {n}: VectorCraft opens FreeHand 8 to MX (11); open it in a newer FreeHand and save, or export it as EPS, PDF or AI").into()
 }
 
-fn inflate(data: impl Read, max: usize) -> Result<Vec<u8>, Error> {
+/// How many bytes a buffer that holds `held` grows by to take `n` more: it doubles, and from 256 MiB
+/// on it grows by a quarter.
+fn growth(held: usize, n: usize) -> usize {
+    if held < 256 << 20 { held.max(n) } else { (held / 4).max(n) }
+}
+
+fn inflate(data: impl Read, max: usize, room: &mut Room) -> Result<Vec<u8>, Error> {
     let mut dec = ZlibDecoder::new(data);
     let mut out = Vec::new();
     let mut buf = [0u8; 8192];
@@ -232,13 +274,24 @@ fn inflate(data: impl Read, max: usize) -> Result<Vec<u8>, Error> {
             return Err("the FreeHand file decompresses past the safety limit".into());
         }
         let chunk = buf.get(..n).ok_or_else(|| Error::new("the FreeHand file's compressed data is damaged"))?;
-        out.try_reserve(n).map_err(|_| Error::new("the FreeHand file is larger than can be read"))?;
+        if out.capacity() - out.len() < n {
+            let more = growth(out.len(), n).min(max - out.len());
+            room.grow(out.len(), more)?;
+            out.try_reserve_exact(more).map_err(|_| crate::no_memory())?;
+        }
         out.extend_from_slice(chunk);
     }
     Ok(out)
 }
 
-fn visit_dict(c: &mut Cur<'_>, count: usize, version: u16, limits: &Limits, mut visit: impl FnMut(u16, &[u8])) -> Result<(), Error> {
+/// Visits the type names in the dictionary.
+fn visit_dict(
+    c: &mut Cur<'_>,
+    count: usize,
+    version: u16,
+    limits: &Limits,
+    mut visit: impl FnMut(u16, &[u8]) -> Result<(), Error>,
+) -> Result<(), Error> {
     let _gap = c.u16()?;
     for _ in 0..count {
         let id = c.u16()?;
@@ -251,7 +304,7 @@ fn visit_dict(c: &mut Cur<'_>, count: usize, version: u16, limits: &Limits, mut 
             let _ = c.cstr(limits.max_string)?;
             let _ = c.cstr(limits.max_string)?;
         }
-        visit(id, name);
+        visit(id, name)?;
     }
     Ok(())
 }
@@ -288,8 +341,9 @@ enum Structure {
 /// Check the container without inflating records or building a document.
 fn drawing_structure(bytes: &[u8]) -> Structure {
     let limits = Limits::default();
-    // Hosts can also supply a whole buffer. Keep the probe's work bounded there too.
-    let bytes = without_macbinary(bytes.get(..=limits.max_input).unwrap_or(bytes));
+    // Hosts can also supply a whole buffer, which is one chunk where memory is small.
+    let probed = if SMALL_MEMORY { bytes.get(..=limits.max_input).unwrap_or(bytes) } else { bytes };
+    let bytes = without_macbinary(probed);
     let Some((start, len)) = locate(bytes) else { return Structure::Invalid };
     let Some(file) = bytes.get(start..) else { return Structure::Invalid };
     let Some(Class::Supported(version)) = classify(file) else { return Structure::Invalid };
@@ -314,15 +368,18 @@ fn drawing_structure(bytes: &[u8]) -> Structure {
             let (word, mask) = bit(id);
             named[word] |= mask;
         }
+        Ok(())
     };
     if visit_dict(&mut tail, count, version, &limits, remember).is_err() {
         // A missing NUL after a full string allowance cannot be repaired by more input.
         return if tail.remaining() >= limits.max_string { Structure::Invalid } else { Structure::Incomplete };
     }
     let Ok(count) = tail.u32() else { return Structure::Incomplete };
-    if !(1..=limits.max_records).contains(&(count as usize)) {
+    if count == 0 {
         return Structure::Invalid;
     }
+    // How many records the file may have follows from its length, which a prefix doesn't tell. The loop
+    // ends where the bytes do.
     for _ in 0..count {
         let Ok(id) = tail.u16() else { return Structure::Incomplete };
         let (word, mask) = bit(id);
@@ -405,17 +462,17 @@ pub(crate) fn open(bytes: &[u8], limits: &Limits) -> Result<RawFile, Error> {
     // Version 9 and later store zlib here. Older files store the records raw, so the
     // payload slice is the stream: nothing is copied before the records are parsed.
     let max_stream = limits.stream_limit(payload.len());
-    let inflated = if version >= 9 { Some(Rc::new(inflate(payload, max_stream)?)) } else { None };
+    let inflated = if version >= 9 { Some(Rc::new(inflate(payload, max_stream, &mut Room::new(limits))?)) } else { None };
     if inflated.is_none() && payload.len() > max_stream {
         return Err("the FreeHand file decompresses past the safety limit".into());
     }
     let tail = bytes.get(stored.end..end).ok_or_else(|| Error::new("the FreeHand file is cut off in the dictionary"))?;
-    let types = record_types(tail, version, limits)?;
+    let (types, room) = record_types(tail, version, limits)?;
     let body = match &inflated {
         Some(stream) => Cur::shared(stream),
         None => Cur::new(payload),
     };
-    parse(body, types, version, limits)
+    parse(body, types, version, limits, room)
 }
 
 /// [`open`] of a file of `len` bytes that starts with `head`, whose bytes from an offset on `from`
@@ -429,29 +486,33 @@ pub(crate) fn open_parts<R: Read>(head: &[u8], len: usize, from: impl Fn(u64) ->
         return open(head, limits);
     }
     if !holds_header(head) {
-        return open(&read_part(from(0), len)?, limits);
+        return open(&read_part(from(0), len, &mut Room::new(limits))?, limits);
     }
+    let room = &mut Room::new(limits);
     let Header { version, stored, end } = header(head, len, limits)?;
     let max_stream = limits.stream_limit(stored.len());
     let part = from(stored.start as u64);
     let stream = if version >= 9 {
-        inflate(Plain(part.take(stored.len() as u64)), max_stream)?
+        inflate(Plain(part.take(stored.len() as u64)), max_stream, room)?
     } else if stored.len() > max_stream {
         return Err("the FreeHand file decompresses past the safety limit".into());
     } else {
-        read_part(part, stored.len())?
+        read_part(part, stored.len(), room)?
     };
     let rest = end - stored.end;
     let mut len = rest.min(TAIL);
-    let types = loop {
-        let tail = read_part(from(stored.end as u64), len)?;
+    let (types, room) = loop {
+        let tail = read_part(from(stored.end as u64), len, room)?;
         match record_types(&tail, version, limits) {
             // The dictionary or the list goes on past this part.
-            Err(e) if len < rest && ends_early(&e) => len = rest.min(len.saturating_mul(2)),
+            Err(e) if len < rest && ends_early(&e) => {
+                room.give(len as u64);
+                len = rest.min(len.saturating_mul(2));
+            }
             types => break types?,
         }
     };
-    parse(Cur::shared(&Rc::new(stream)), types, version, limits)
+    parse(Cur::shared(&Rc::new(stream)), types, version, limits, room)
 }
 
 /// Whether `error` is that of [`record_types`] for bytes that end inside the dictionary or the list.
@@ -473,10 +534,11 @@ impl<R: Read> Read for Plain<R> {
 /// record list take in most files, and leaves out a long trailer after them.
 const TAIL: usize = 4 << 20;
 
-/// The next `len` bytes of `file`, all of which it has.
-fn read_part(file: impl Read, len: usize) -> Result<Vec<u8>, Error> {
+/// The next `len` bytes of `file`, all of which it has, charged to `room`.
+fn read_part(file: impl Read, len: usize, room: &mut Room) -> Result<Vec<u8>, Error> {
     let mut out = Vec::new();
-    out.try_reserve_exact(len).map_err(|_| Error::new("the FreeHand file is larger than can be read"))?;
+    room.take(len as u64)?;
+    out.try_reserve_exact(len).map_err(|_| crate::no_memory())?;
     file.take(len as u64).read_to_end(&mut out).map_err(|e| Error::new(e.to_string()))?;
     if out.len() < len {
         return Err("the FreeHand file's data block runs past the end of the file".into());
@@ -484,16 +546,23 @@ fn read_part(file: impl Read, len: usize) -> Result<Vec<u8>, Error> {
     Ok(out)
 }
 
-/// The type of each record, from the dictionary and the record list that `tail` starts with.
-fn record_types(tail: &[u8], version: u16, limits: &Limits) -> Result<Vec<Rc<str>>, Error> {
+/// The type of each record and the remaining memory budget for parsing the records.
+fn record_types(tail: &[u8], version: u16, limits: &Limits) -> Result<(Vec<Rc<str>>, Room), Error> {
     let mut tail = Cur::phased(tail, Phase::Dict);
     let count = usize::from(tail.u16()?);
     if count > limits.max_dict {
         return Err("the FreeHand file claims a dictionary larger than can be read".into());
     }
-    let mut dict: HashMap<u16, Rc<str>> = HashMap::new();
+    let mut room = Room::new(limits);
+    let mut dict = HashMap::new();
     visit_dict(&mut tail, count, version, limits, |id, name| {
-        dict.entry(id).or_insert_with(|| Rc::from(String::from_utf8_lossy(name).into_owned()));
+        if let std::collections::hash_map::Entry::Vacant(entry) = dict.entry(id) {
+            // Each invalid UTF-8 chunk becomes a three-byte replacement character.
+            let bytes = name.utf8_chunks().map(|part| part.valid().len() + 3 * usize::from(!part.invalid().is_empty())).sum::<usize>();
+            room.take(bytes as u64)?;
+            entry.insert(Rc::<str>::from(String::from_utf8_lossy(name).as_ref()));
+        }
+        Ok(())
     })?;
     tail.set_phase(Phase::List);
     let rec_count = usize::try_from(tail.u32()?).map_err(|_| Error::new("the FreeHand file claims more records than can be read"))?;
@@ -501,19 +570,22 @@ fn record_types(tail: &[u8], version: u16, limits: &Limits) -> Result<Vec<Rc<str
         return Err("the FreeHand file claims more records than can be read".into());
     }
     let mut types = Vec::new();
-    types.try_reserve(rec_count).map_err(|_| Error::new("the FreeHand file claims more records than can be read"))?;
+    // Each record takes two bytes of the list, so a damaged count takes no memory for more than those.
+    let slots = rec_count.min(tail.remaining() / 2);
+    room.take_all::<Rc<str>>(slots)?;
+    types.try_reserve_exact(slots).map_err(|_| crate::no_memory())?;
     for _ in 0..rec_count {
         let id = tail.u16()?;
         let name = dict.get(&id).cloned().ok_or_else(crate::unknown_size)?;
         types.push(name);
     }
     // Anything after the list (a `FlateDecode` trailer, when present) is not the drawing.
-    Ok(types)
+    Ok((types, room))
 }
 
 /// The records of `types` in `body`, the decompressed stream, and the references after them.
-fn parse(mut body: Cur<'_>, types: Vec<Rc<str>>, version: u16, limits: &Limits) -> Result<RawFile, Error> {
-    let recs = records::parse(&mut body, &types, version, limits)?;
+fn parse(mut body: Cur<'_>, types: Vec<Rc<str>>, version: u16, limits: &Limits, room: Room) -> Result<RawFile, Error> {
+    let recs = records::parse(&mut body, &types, version, limits, room)?;
     let (block_id, props_id, fallback) = read_tail(body.rest(), types.len())?;
     Ok(RawFile { version, recs, names: types, block_id, props_id, fallback })
 }
@@ -565,6 +637,68 @@ mod tests {
         assert_eq!(of(usize::MAX), (8_000_000, 6_000_000));
         let tight = Limits { max_nodes: 5, max_geometry: 7, ..limits }.for_file(100);
         assert_eq!((tight.max_nodes, tight.max_geometry), (5, 7), "a lower limit stays");
+    }
+
+    #[test]
+    fn every_total_grows_with_the_chunks_of_a_file() {
+        let one = Limits::default();
+        let three = one.for_chunks(3).for_file(3 * CHUNK_BYTES as usize);
+        let totals = |l: &Limits| {
+            let bytes = [l.max_input, l.max_decompressed, l.max_stream];
+            let counts = [l.max_records, l.max_entries, l.max_items, l.max_blend_steps];
+            (bytes, counts)
+        };
+        let (bytes, counts) = totals(&one);
+        assert_eq!(totals(&three), (bytes.map(|n| n.saturating_mul(3)), counts.map(|n| n * 3)));
+        if !SMALL_MEMORY {
+            assert_eq!((three.max_nodes, three.max_geometry), (24_000_000, 24_000_000), "one for each byte of the file");
+        }
+        assert_eq!((three.max_dict, three.max_string, three.max_depth), (one.max_dict, one.max_string, one.max_depth));
+        // The stream of a large file is held only to how far it expands.
+        let small = Limits { max_decompressed: 1_000, max_stream: 10_000, ..one };
+        assert_eq!(small.for_chunks(8).stream_limit(2_000), 64_000);
+        assert_eq!(small.for_chunks(usize::MAX).stream_limit(2_000), usize::MAX, "no total overflows");
+    }
+
+    #[test]
+    fn a_stream_that_grows_past_the_memory_is_not_held() {
+        use std::io::Write as _;
+        let refuse = Limits { unasked: 100_000, more_memory: |_| false, ..Limits::default() };
+        for (len, fits) in [(50_000, true), (300_000, false)] {
+            let mut zip = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            zip.write_all(&vec![7; len]).unwrap();
+            let read = inflate(zip.finish().unwrap().as_slice(), usize::MAX, &mut Room::new(&refuse));
+            assert_eq!(read, if fits { Ok(vec![7; len]) } else { Err(crate::no_memory()) }, "{len} bytes");
+        }
+        let mut zip = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        zip.write_all(&[7; 24_576]).unwrap();
+        let tight = inflate(zip.finish().unwrap().as_slice(), 24_576, &mut Room::new(&refuse)).unwrap();
+        assert_eq!(tight.capacity(), 24_576, "the buffer does not grow past the limit");
+        assert_eq!([growth(0, 9), growth(100, 9), growth(400 << 20, 9)], [9, 100, 100 << 20]);
+    }
+
+    #[test]
+    fn the_records_and_the_bytes_of_a_file_ask_for_memory() {
+        let refuse = Limits { unasked: 0, more_memory: |_| false, ..Limits::default() };
+        let file = crate::synth::demo_at(8);
+        assert_eq!(open(&file, &refuse).err(), Some(crate::no_memory()), "the records of a stream that is not compressed");
+        assert_eq!(read_part(file.as_slice(), 4, &mut Room::new(&refuse)), Err(crate::no_memory()));
+        assert_eq!(read_part(file.as_slice(), 4, &mut Room::new(&Limits::default())), Ok(b"AGD3".to_vec()));
+    }
+
+    #[test]
+    fn the_record_types_are_charged_once_before_parsing() {
+        let tail = b"\0\x02\0\0\0\x01MName\0\0\x01Ignored\0\0\0\0\x01\0\x01";
+        let name = b"MName".len() as u64;
+        let slot = size_of::<Rc<str>>() as u64;
+        let limits = |unasked| Limits { unasked, more_memory: |_| false, ..Limits::default() };
+        assert_eq!(record_types(&tail[..tail.len() - 6], 9, &limits(name - 1)).err(), Some(crate::no_memory()));
+        assert_eq!(record_types(tail, 9, &limits(name + slot - 1)).err(), Some(crate::no_memory()));
+
+        let limits = limits(name + slot + size_of::<records::Rec>() as u64);
+        let (types, room) = record_types(tail, 9, &limits).unwrap();
+        let raw = parse(Cur::new(&[0; 4]), types, 9, &limits, room).unwrap();
+        assert_eq!(raw.recs.len(), 1);
     }
 
     #[test]

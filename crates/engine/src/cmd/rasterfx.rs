@@ -21,8 +21,8 @@
 //! SVG export prepares these images with [`flatten_pixel_effects`].
 
 use std::borrow::Cow;
-use std::collections::BTreeSet;
-use std::sync::Arc;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::{Arc, Weak};
 
 use craft_geom::{Affine, FillRule, PathData, Rect};
 use craft_image_codecs::PngCompression;
@@ -31,8 +31,8 @@ use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::rastersettings::MAX_ADD_AROUND;
 use vectorcraft_doc::symbol_overrides::root_shown;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, ImageObject, Knockout, Node, NodeId, NodeKind, OpacityMask, RasterColorModel,
-    StrokeLayer,
+    Appearance, AppearanceItem, ColorMode, Document, Effect, ImageBlob, ImageObject, Knockout, MaskId, Node, NodeId, NodeKind, OpacityMask,
+    RasterColorModel, StrokeLayer,
 };
 pub(crate) use vectorcraft_engine_art::clip_group;
 use vectorcraft_render::addons::halftone::{UNCUT_STROKES_WARNING, uncut_strokes};
@@ -350,7 +350,7 @@ impl LeftOut {
 /// the distortion of their Repeaters, which no writer sees, or else
 /// [`effects::GROUP_EFFECTS_LEFT_OUT`] when the effects of a group or layer were left out. And
 /// [`effects::BLEND_STEPS_LEFT_OUT`] when a blend was left to be blended from its baked keys, and
-/// [`effects::ART_LEFT_OUT`] when the art of other live objects or of symbol instances did not fit.
+/// [`effects::ART_LEFT_OUT`] when what the effects in other objects make did not fit.
 pub(crate) fn left_out_warnings<'a>(before: LeftOut, given: impl Iterator<Item = &'a str>) -> Vec<&'static str> {
     let now = LeftOut::so_far();
     let (mut undistorted, mut group_effects) = (now.files != before.files, now.group_effects != before.group_effects);
@@ -1409,6 +1409,9 @@ fn inner_glow_blends(n: &Node) -> bool {
         if (characters || rows.peek().is_some()) && !rows.any(covers_glow) {
             return true;
         }
+    } else if effects::inner_glow_over_soft_paint(&own) {
+        // An image, a group or a layer, whose glow falls on what the effects before it painted.
+        return true;
     }
     draws_rows_directly(n)
         && n.appearance.items.iter().any(|i| {
@@ -1777,9 +1780,9 @@ fn walk_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) {
     }
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
         && !m.disabled
-        && let Some(art) = report.in_mask(|report| walk_baked(out, &m.drawn_art(), report))
+        && let Some(art) = report.prepare_mask(m, |report| walk_baked(out, &m.drawn_art(), report))
     {
-        m.art = Arc::new(Node { visible: m.art.visible, ..art });
+        m.art = art;
     }
 }
 
@@ -1793,7 +1796,7 @@ fn walk_baked(out: &mut Document, art: &Node, report: &mut FlattenReport) -> Opt
         return None;
     }
     // Type whose rows blend with its painted frame is one image already ([`staged`]).
-    let baked = if report.keeps_live { None } else { effects::bake_art_within(out, art, &mut report.repeaters_left) };
+    let baked = if report.keeps_live { None } else { effects::bake_art_within(out, art, &mut report.art_left) };
     let Some(baked) = baked else { return walk(out, art, report) };
     Some(walk(out, &baked, report).unwrap_or(baked))
 }
@@ -1822,7 +1825,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         let mut prepared = walk(out, &group, report).unwrap_or(group);
         // A retained vector part can still carry ID-seeded geometry for its writer.
         if !effects::needs_bake(&prepared) {
-            effects::fresh_ids(out, &mut prepared, &mut Default::default());
+            effects::preserving_shared_mask_ids(|| effects::fresh_ids(out, &mut prepared, &mut Default::default()));
         }
         return Some(prepared);
     }
@@ -1834,7 +1837,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         let mut prepared = walk(out, &group, report).unwrap_or(group);
         // A retained vector part can still carry ID-seeded geometry for its writer.
         if !effects::needs_bake(&prepared) {
-            effects::fresh_ids(out, &mut prepared, &mut Default::default());
+            effects::preserving_shared_mask_ids(|| effects::fresh_ids(out, &mut prepared, &mut Default::default()));
         }
         return Some(prepared);
     }
@@ -2014,7 +2017,7 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Opt
         let mut prepared = staged(out, &group, report).unwrap_or(group);
         // Ordinary geometry may still be pending here, including ID-seeded effects.
         if !effects::needs_bake(&prepared) {
-            effects::fresh_ids(out, &mut prepared, &mut Default::default());
+            effects::preserving_shared_mask_ids(|| effects::fresh_ids(out, &mut prepared, &mut Default::default()));
         }
         return Some(prepared);
     }
@@ -2030,7 +2033,7 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Opt
         let mut prepared = staged(out, &group, report).unwrap_or(group);
         // Ordinary geometry may still be pending here, including ID-seeded effects.
         if !effects::needs_bake(&prepared) {
-            effects::fresh_ids(out, &mut prepared, &mut Default::default());
+            effects::preserving_shared_mask_ids(|| effects::fresh_ids(out, &mut prepared, &mut Default::default()));
         }
         return Some(prepared);
     }
@@ -2157,9 +2160,9 @@ fn staged_mask(out: &mut Document, n: &mut Node, report: &mut FlattenReport) -> 
     }
     if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_mut())
         && !m.disabled
-        && let Some(art) = report.in_mask(|report| staged(out, &m.drawn_art(), report))
+        && let Some(art) = report.prepare_mask(m, |report| staged(out, &m.drawn_art(), report))
     {
-        m.art = Arc::new(Node { visible: m.art.visible, ..art });
+        m.art = art;
         return true;
     }
     false
@@ -2408,6 +2411,7 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     // Rasterize images that Transform effects after them move, before those effects are baked.
     let pre = effects::evaluating_before_raster(|| staged_document(doc, report));
     report.placed_rasters.clear();
+    report.clear_prepared_masks();
     let doc = pre.as_ref().unwrap_or(doc);
     // Geometry effects first, so the vector objects kept above shadows are final.
     let baked = effects::bake_document(doc);
@@ -2427,44 +2431,56 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     // SVG Tiny has no masks.
     let masks = !matches!(which, Which::Pixel { filters: false, .. });
     replace_definitions(&mut out, report, walk, (walk_baked, Some(masks)));
+    report.clear_prepared_masks();
     // Staging keeps shared source IDs while geometry is pending. Repair those duplicates
     // only after baking and raster rendering have consumed the original seeds.
-    let mut layers = std::mem::take(&mut out.layers);
-    for layer in &mut layers {
-        finish_raster_ids(&mut out, Arc::make_mut(layer));
-    }
-    out.layers = layers;
-    let mut symbols = std::mem::take(&mut out.symbols);
-    for symbol in &mut symbols {
-        finish_raster_ids(&mut out, Arc::make_mut(&mut symbol.art));
-    }
-    out.symbols = symbols;
-    let mut patterns = std::mem::take(&mut out.patterns);
-    for pattern in &mut patterns {
-        for art in &mut pattern.art {
-            finish_raster_ids(&mut out, Arc::make_mut(art));
+    effects::preserving_shared_mask_ids(|| {
+        let mut masks = HashMap::new();
+        let mut layers = std::mem::take(&mut out.layers);
+        for layer in &mut layers {
+            finish_raster_ids(&mut out, Arc::make_mut(layer), &mut masks, false);
         }
-    }
-    out.patterns = patterns;
+        out.layers = layers;
+        let mut symbols = std::mem::take(&mut out.symbols);
+        for symbol in &mut symbols {
+            finish_raster_ids(&mut out, Arc::make_mut(&mut symbol.art), &mut masks, false);
+        }
+        out.symbols = symbols;
+        let mut patterns = std::mem::take(&mut out.patterns);
+        for pattern in &mut patterns {
+            for art in &mut pattern.art {
+                finish_raster_ids(&mut out, Arc::make_mut(art), &mut masks, false);
+            }
+        }
+        out.patterns = patterns;
+    });
     Some(out)
 }
 
 /// Finish separated subtrees whose geometry has been evaluated. Resource art can still carry
 /// live geometry for its writer, so keep its seeds until that writer evaluates it.
-fn finish_raster_ids(out: &mut Document, n: &mut Node) {
-    fn finish(out: &mut Document, n: &mut Node, ids_done: bool) {
-        let done = ids_done || !effects::needs_bake(n);
-        if done && !ids_done {
-            effects::fresh_ids(out, n, &mut Default::default());
-        }
-        for child in n.children_mut().into_iter().flatten() {
-            finish(out, Arc::make_mut(child), done);
-        }
-        if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-            finish(out, Arc::make_mut(&mut mask.art), false);
+fn finish_raster_ids(out: &mut Document, n: &mut Node, masks: &mut HashMap<MaskId, (Weak<Node>, Arc<Node>)>, ids_done: bool) {
+    let done = ids_done || !effects::needs_bake(n);
+    if done && !ids_done {
+        effects::fresh_ids(out, n, &mut Default::default());
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        finish_raster_ids(out, Arc::make_mut(child), masks, done);
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
+        let id = mask.id();
+        if let Some((_, finished)) = masks.get(&id) {
+            mask.art = finished.clone();
+        } else {
+            // The result already belongs to the output graph. The map only keeps it reachable
+            // by the original mask address until every reference has been assigned.
+            let source = (Arc::strong_count(&mask.art) > 1).then(|| Arc::downgrade(&mask.art));
+            finish_raster_ids(out, Arc::make_mut(&mut mask.art), masks, false);
+            if let Some(source) = source {
+                masks.insert(id, (source, mask.art.clone()));
+            }
         }
     }
-    finish(out, n, false);
 }
 
 /// PDF bytes for `doc`, with raster effects rendered as images.
@@ -2507,6 +2523,47 @@ pub(super) fn export_pdf_noting(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn finishing_clipping_parts_keeps_nested_masks_shared() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Document, Node, NodeId, OpacityMask};
+
+        let make_pair = |id, mask: Arc<Node>| {
+            let masked = |id| {
+                let mut node = Node::group(NodeId(id), vec![]);
+                node.extras_mut().mask = Some(Box::new(OpacityMask { art: mask.clone(), clip: true, invert: false, disabled: false, linked: true }));
+                Arc::new(node)
+            };
+            Node::group(NodeId(id), vec![masked(id + 1), masked(id + 2)])
+        };
+        let mut marked = Node::group(NodeId(30), vec![Arc::new(Node::group(NodeId(30), vec![]))]);
+        marked.extras_mut().drawn_object = true;
+        let inner = Arc::new(make_pair(20, Arc::new(marked)));
+        let mut parts: Vec<_> = (0..257)
+            .map(|i| {
+                let id = 100 + i * 4;
+                Arc::new(make_pair(id, Arc::new(Node::group(NodeId(id + 3), vec![]))))
+            })
+            .collect();
+        parts.push(Arc::new(make_pair(10, inner)));
+        let mut layer = Node::group(NodeId(1), parts);
+        let mut doc = Document::new(100.0, 100.0);
+        super::effects::preserving_shared_mask_ids(|| super::finish_raster_ids(&mut doc, &mut layer, &mut Default::default(), false));
+
+        fn shared_children(node: &Node) -> &Arc<Node> {
+            let [a, b] = node.children().expect("two painted parts").as_slice() else { panic!("fixture must have two parts") };
+            let a = &a.extras().mask.as_ref().unwrap().art;
+            let b = &b.extras().mask.as_ref().unwrap().art;
+            assert!(Arc::ptr_eq(a, b));
+            a
+        }
+        let last_pair = layer.children().unwrap().last().unwrap();
+        let inner = shared_children(last_pair);
+        let marked = shared_children(inner);
+        assert_eq!(marked.id, NodeId(30));
+        assert_ne!(marked.children().unwrap()[0].id, marked.id);
+    }
+
     use serde_json::json;
     use vectorcraft_doc::NodeKind;
 

@@ -6,6 +6,8 @@ use super::{
     css, css_string, fmt_num,
 };
 
+use std::borrow::Cow;
+
 use crate::import::FACE;
 use vectorcraft_text::DecorationMetrics;
 
@@ -271,7 +273,7 @@ impl Writer<'_> {
         let to_user = self.xf * t.xf;
         let own = (!outlined && !self.tiny()).then(|| own_paint::own_paint(n, t, &lay, to_user, self.opts.fewer_tspans)).flatten().filter(|_| {
             if self.opts.embed_fonts {
-                self.left_out_font(db, &lay, |_| true).is_none() && embedded_fonts_draw(t, &lay) && own_paint::settings_suit_other_fonts(t, &lay)
+                self.left_out_font(db, &lay).is_none() && embedded_fonts_draw(t, &lay) && own_paint::settings_suit_other_fonts(t, &lay)
             } else {
                 own_paint::named_fonts_draw(t, &lay)
             }
@@ -369,25 +371,20 @@ impl Writer<'_> {
     /// The warning for type `t`, laid out as `lay`, that must be written as outlines because it is
     /// drawn in a font only the document carries ([`vectorcraft_doc::FileFonts`]), which a reader
     /// can't find by its name. `None` when no glyph comes from such a font, or when the file embeds
-    /// it with every one of those glyphs: the font's license allows embedding, its whole file may go
-    /// into the SVG where it has to ([`Self::whole_font_refused`]), no glyph has color art, and none
-    /// stands for several characters in a font embedded as a subset (subsets hold no ligatures or
-    /// other layout features; a font embedded whole keeps them).
-    fn carried_font_outlines(&self, db: &FontDb, t: &TextObject, lay: &vectorcraft_text::TextLayout) -> Option<&'static str> {
+    /// it with every one of those glyphs: the font's license allows embedding it as a subset (such a
+    /// font is one: [`FontFace::embedding`]), no glyph has color art, and none stands for several
+    /// characters (subsets hold no ligatures or other layout features). A warning about the license
+    /// names the font.
+    fn carried_font_outlines(&self, db: &FontDb, t: &TextObject, lay: &vectorcraft_text::TextLayout) -> Option<Cow<'static, str>> {
         use vectorcraft_text::embed::Embedding;
         t.file_fonts.as_ref()?;
         let mut glyphs = lay.glyphs.iter().filter(|g| db.is_file_font(g.font_id)).peekable();
         glyphs.peek()?;
         if !self.opts.embed_fonts {
-            return Some("type in a font only the document carries is exported as outlines, which can't be edited as text");
+            return Some("type in a font only the document carries is exported as outlines, which can't be edited as text".into());
         }
         if self.tiny() {
-            return Some("type in a font only the document carries is exported as outlines: SVG Tiny 1.2 has no web fonts");
-        }
-        if self.left_out_font(db, lay, |g| db.is_file_font(g.font_id)) == Some(LeftOut::Refused) {
-            return Some(
-                "type in a font only the document carries is exported as outlines: the font can only be embedded whole, and its file is outside the allowed read scope",
-            );
+            return Some("type in a font only the document carries is exported as outlines: SVG Tiny 1.2 has no web fonts".into());
         }
         let plain = t.plain_text();
         // The license of each font once: neighboring glyphs mostly share one.
@@ -399,14 +396,17 @@ impl Writer<'_> {
             };
             license = Some((g.font_id, embedding));
             if embedding == Embedding::Forbidden {
-                return Some("type in a font only the document carries is exported as outlines: the font's license doesn't allow embedding");
+                let font = db.face_by_id(g.font_id).map_or_else(|| "a font".to_string(), |f| format!("the font {} {} that", f.family, f.style));
+                return Some(
+                    format!("type in {font} only the document carries is exported as outlines: the font's license doesn't allow embedding").into(),
+                );
             }
             if g.image.is_some() || g.colour.is_some() {
-                return Some("type in a font only the document carries is exported as outlines: color glyphs are not embedded");
+                return Some("type in a font only the document carries is exported as outlines: color glyphs are not embedded".into());
             }
-            if embedding == Embedding::Subset && plain.get(g.byte..g.byte + g.len).is_some_and(|s| s.chars().nth(1).is_some()) {
+            if plain.get(g.byte..g.byte + g.len).is_some_and(|s| s.chars().nth(1).is_some()) {
                 return Some(
-                    "type in a font only the document carries is exported as outlines: its ligatures and combined characters are not embedded",
+                    "type in a font only the document carries is exported as outlines: its ligatures and combined characters are not embedded".into(),
                 );
             }
         }
@@ -418,17 +418,11 @@ impl Writer<'_> {
         self.opts.may_embed_whole.is_some_and(|check| !(check.0)(face))
     }
 
-    /// Why [`Self::font_faces`] leaves the font of a glyph of `lay` that `of` picks out of the file,
-    /// by the font's license. Color glyphs are never drawn from an embedded font, so theirs don't
-    /// count.
-    fn left_out_font(
-        &self,
-        db: &FontDb,
-        lay: &vectorcraft_text::TextLayout,
-        of: impl Fn(&vectorcraft_text::PositionedGlyph) -> bool,
-    ) -> Option<LeftOut> {
+    /// Why [`Self::font_faces`] leaves the font of a glyph of `lay` out of the file, by the font's
+    /// license. Color glyphs are never drawn from an embedded font, so theirs don't count.
+    fn left_out_font(&self, db: &FontDb, lay: &vectorcraft_text::TextLayout) -> Option<LeftOut> {
         use vectorcraft_text::embed::Embedding;
-        let drawn = lay.glyphs.iter().filter(|g| g.image.is_none() && g.colour.is_none() && of(g));
+        let drawn = lay.glyphs.iter().filter(|g| g.image.is_none() && g.colour.is_none());
         let ids: BTreeSet<u32> = drawn.map(|g| g.font_id).collect();
         ids.into_iter().filter_map(|id| db.face_by_id(id)).find_map(|face| match face.embedding() {
             Embedding::Forbidden => Some(LeftOut::License),
@@ -557,10 +551,10 @@ impl Writer<'_> {
                 return self.text_outlines(n, t, lay);
             };
             if let Some(why) = self.carried_font_outlines(FontDb::global(), t, lay) {
-                self.warn(why);
+                self.warn(&why);
                 return self.text_outlines(n, t, lay);
             }
-            if let Some(why) = embedded.then(|| self.left_out_font(FontDb::global(), lay, |_| true)).flatten() {
+            if let Some(why) = embedded.then(|| self.left_out_font(FontDb::global(), lay)).flatten() {
                 self.warn(match why {
                     LeftOut::License => "bidirectional text is exported as outlines: its font's license doesn't allow embedding",
                     LeftOut::Refused => {
@@ -683,7 +677,7 @@ impl Writer<'_> {
         };
         // Last, so type outlined for a reason above names that reason alone.
         if let Some(why) = self.carried_font_outlines(FontDb::global(), t, lay) {
-            self.warn(why);
+            self.warn(&why);
             return self.text_outlines(n, t, lay);
         }
         if let Some((path, start)) = on_path {
@@ -1134,6 +1128,10 @@ impl Writer<'_> {
             self.decimals = decimals;
             return;
         };
+        let outer_xf = self.outer_xf;
+        if !moved {
+            self.outer_xf = outer_xf * m;
+        }
         // The canvas draws no underline or strikethrough on a path, so there are no lines to measure.
         let separate = t.source_spacing_in_use().is_some_and(|spacing| spacing.separate);
         let mut base = self.char_props(&first_run.style, space, None, separate);
@@ -1207,7 +1205,7 @@ impl Writer<'_> {
             s.push_str(&format!("<tspan{a}>{text}</tspan>"));
         }
         s.push_str("</textPath></text>");
-        self.decimals = decimals;
+        (self.outer_xf, self.decimals) = (outer_xf, decimals);
         self.line(&s);
         self.aligned_char_strokes(t, lay);
     }

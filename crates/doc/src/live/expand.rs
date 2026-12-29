@@ -1443,7 +1443,7 @@ pub(crate) fn warp_image_pieces(
         e.image_quad = None;
         e.embedded_profile = false;
     }
-    if mesh_warp_cost(k) > MAX_GENERATED {
+    if mesh_warp_cost(k) > max_generated() {
         PlacementBudget::refuse();
         return g;
     }
@@ -1807,7 +1807,7 @@ pub fn expand_live_hooks(n: &Node, hooks: Hooks) -> Vec<Node> {
 /// The most objects that may be evaluated to count the anchors of the copies of one live object
 /// ([`copy_anchors`]): what the running budgets have left, as they would refuse copies of more.
 fn countable() -> usize {
-    let left = GENERATED_LEFT.get().unwrap_or(MAX_GENERATED);
+    let left = GENERATED_LEFT.get().unwrap_or_else(max_generated);
     if PlacementBudget::active() { left.min(PlacementBudget::left()) } else { left }
 }
 
@@ -1933,11 +1933,57 @@ pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usiz
     (used <= limit).then_some((art, used))
 }
 
+/// The copies that effects make in paths hold at most this many times the objects that a
+/// [`with_placement_work_limiting_copies`] may make. An evaluation can make a copy more than once: to
+/// measure it, to draw it, and for an effect after it.
+const COPY_WORK: usize = 4;
+
+/// What the copies that effects make in paths may hold ([`with_placement_work_limiting_copies`]).
+#[derive(Clone, Copy)]
+struct CopyWork {
+    /// The most subpaths that one path with its copies has.
+    path: usize,
+    /// The subpaths that all copies may still have.
+    left: usize,
+}
+
+std::thread_local! {
+    /// The limit on copies in paths, `None` when none runs. Placement limits inside the one that it
+    /// belongs to share it.
+    static COPY_WORK_LEFT: std::cell::Cell<Option<CopyWork>> = const { std::cell::Cell::new(None) };
+}
+
+/// Puts [`COPY_WORK_LEFT`] back when it is dropped.
+struct RestoreCopyWork(Option<CopyWork>);
+
+impl RestoreCopyWork {
+    /// Run `work` in place of the limit running here until this is dropped.
+    fn replacing(work: Option<CopyWork>) -> Self {
+        Self(COPY_WORK_LEFT.replace(work))
+    }
+}
+
+impl Drop for RestoreCopyWork {
+    fn drop(&mut self) {
+        COPY_WORK_LEFT.set(self.0);
+    }
+}
+
+/// [`with_placement_work`] that also limits the copies that effects make in paths, before they are
+/// made. They take nothing from `left`, which counts the objects of the result. The art is refused when
+/// a path with its copies has more subpaths than `left`, also when a later effect or the outline of a
+/// stroke would join them, and when all copies have more than [`COPY_WORK`] times as many.
+pub fn with_placement_work_limiting_copies<T>(left: &mut usize, build: impl FnOnce() -> (T, usize)) -> Option<(T, usize)> {
+    let _outer = RestoreCopyWork::replacing(Some(CopyWork { path: *left, left: left.saturating_mul(COPY_WORK) }));
+    with_placement_work(left, build)
+}
+
 /// `n` with every live object in it replaced by plain geometry ([`expand_deep`]), to measure it.
 /// `None` when that makes more than `limit` objects and anchors. An evaluation running on this
 /// thread keeps its own budgets and its count of refusals, and its room for copies
 /// ([`super::with_copy_room`]) neither limits the measured art nor is taken by it.
 pub(crate) fn expanded_for_measuring(n: &Node, outline: Outliner, limit: usize) -> Option<Node> {
+    let _copies = RestoreCopyWork::replacing(None);
     let (left, refusals, left_out) = (GENERATED_LEFT.replace(None), GENERATION_REFUSALS.get(), LEFT_OUT.get());
     let budget = PlacementBudget::enter(limit, true);
     let art = super::without_copy_room(|| expand_deep(n, outline));
@@ -2267,6 +2313,34 @@ fn geometry_children(n: &Node) -> impl Fn(usize) -> bool + use<> {
 /// Most objects one evaluation of live art (an expansion, an envelope's mapping and everything
 /// inside them) may make.
 pub const MAX_GENERATED: usize = 4_000_000;
+
+/// The limit in place of [`MAX_GENERATED`] while [`with_max_generated`] runs, in every thread.
+#[cfg(feature = "generated-limit")]
+static GENERATED_LIMIT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(MAX_GENERATED);
+
+/// [`MAX_GENERATED`], or the lower limit that a test runs with (the `generated-limit` feature,
+/// dev-dependencies only).
+pub fn max_generated() -> usize {
+    #[cfg(feature = "generated-limit")]
+    return GENERATED_LIMIT.load(std::sync::atomic::Ordering::Relaxed);
+    #[cfg(not(feature = "generated-limit"))]
+    MAX_GENERATED
+}
+
+/// What `run` gives when [`max_generated`] is `limit`, or [`MAX_GENERATED`] when that is less. The
+/// limit holds for the whole process, as an export can use more threads than this one, so only one
+/// test at a time can run with it (the `generated-limit` feature, dev-dependencies only).
+#[cfg(feature = "generated-limit")]
+pub fn with_max_generated<T>(limit: usize, run: impl FnOnce() -> T) -> T {
+    struct Restore(usize);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            GENERATED_LIMIT.store(self.0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+    let _restore = Restore(GENERATED_LIMIT.swap(limit.min(MAX_GENERATED), std::sync::atomic::Ordering::Relaxed));
+    run()
+}
 
 /// Share one budget across a drawn expansion and the live objects it draws later.
 pub fn with_generation_budget<T>(limit: usize, run: impl FnOnce() -> T) -> T {
@@ -2934,9 +3008,34 @@ pub fn work_left() -> Option<usize> {
 }
 
 /// Reserve `subpaths` for one more copy that an effect makes of a path in the path itself, when the
-/// placement limit running here limits the work ([`counts_work`]).
+/// placement limit running here limits the work ([`counts_work`]) or the copies
+/// ([`with_placement_work_limiting_copies`]).
 pub fn reserve_copy_work(subpaths: usize) -> bool {
-    !counts_work() || PlacementBudget::reserve(subpaths)
+    if counts_work() {
+        return PlacementBudget::reserve(subpaths);
+    }
+    let Some(work) = running_copy_work() else { return true };
+    let left = work.left.checked_sub(subpaths).filter(|_| !PlacementBudget::refused());
+    match left {
+        Some(left) => COPY_WORK_LEFT.set(Some(CopyWork { left, ..work })),
+        None => PlacementBudget::refuse(),
+    }
+    left.is_some()
+}
+
+/// The limit on copies in paths of the placement limit running here.
+fn running_copy_work() -> Option<CopyWork> {
+    COPY_WORK_LEFT.get().filter(|_| PlacementBudget::active() && !counts_work())
+}
+
+/// May an effect make copies in a path until it has `subpaths` in all? More than a
+/// [`with_placement_work_limiting_copies`] allows refuses the art.
+pub fn fits_copied_path(subpaths: usize) -> bool {
+    let fits = running_copy_work().is_none_or(|work| subpaths <= work.path);
+    if !fits {
+        PlacementBudget::refuse();
+    }
+    fits
 }
 
 /// Does the placement limit running here have room for `count` more objects, when it limits the work
@@ -2980,13 +3079,13 @@ struct Generating(Option<BudgetNumber>);
 
 impl Generating {
     fn enter() -> Self {
-        Self::with_limit(MAX_GENERATED)
+        Self::with_limit(max_generated())
     }
 
     fn with_limit(limit: usize) -> Self {
         let outermost = GENERATED_LEFT.get().is_none();
         if outermost {
-            GENERATED_LEFT.set(Some(limit.min(MAX_GENERATED)));
+            GENERATED_LEFT.set(Some(limit.min(max_generated())));
         }
         Self(outermost.then(BudgetNumber::start))
     }
@@ -3338,6 +3437,35 @@ mod placement_tests {
         assert_eq!(left, 10, "a limit on the objects of the result");
         assert!(with_inner_placement_work(&mut left, || (reserve_copy_work(4), 0)).is_some());
         assert_eq!(left, 6, "a limit on the work");
+    }
+
+    #[test]
+    fn a_limit_on_copies_takes_nothing_from_the_objects_of_the_result() {
+        let mut left = 10;
+        let copies = |times: usize, subpaths: usize| (0..times).filter(|_| reserve_copy_work(subpaths)).count();
+        assert_eq!(with_placement_work_limiting_copies(&mut left, || (copies(4, 10), 0)), Some((4, 0)), "four times the objects");
+        let mut made = 0;
+        let nested = with_placement_work_limiting_copies(&mut left, || {
+            // A placement limit inside shares the limit on copies.
+            let inner = with_placement_work(&mut 100, || {
+                made = copies(6, 10);
+                ((), 0)
+            });
+            (assert!(inner.is_none()), 0)
+        });
+        assert_eq!((nested.is_some(), made), (true, 4), "the inner limit refuses");
+        assert!(with_placement_work_limiting_copies(&mut left, || (copies(5, 10), 0)).is_none(), "past four times the objects");
+        assert_eq!(left, 10, "nothing is taken, by refused art either");
+        assert!(reserve_copy_work(usize::MAX), "no limit runs any more");
+    }
+
+    #[test]
+    fn a_path_with_more_copies_than_the_objects_of_the_result_is_refused() {
+        let mut left = 10;
+        assert_eq!(with_placement_work_limiting_copies(&mut left, || (fits_copied_path(10), 0)), Some((true, 0)));
+        assert!(with_placement_work_limiting_copies(&mut left, || (assert!(!fits_copied_path(11)), 0)).is_none());
+        assert_eq!(left, 10, "nothing is taken");
+        assert_eq!(with_placement_work(&mut left, || (fits_copied_path(11), 0)), Some((true, 0)), "another limit");
     }
 
     #[test]

@@ -11,7 +11,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use vectorcraft_doc::cmyk::{TooLarge, copied, zeroed};
-use vectorcraft_doc::source::{Source, SourceError};
+use vectorcraft_doc::source::{Chunks, Source, SourceError};
 
 use super::psdread::{Header, TRUNCATED, header};
 
@@ -59,8 +59,19 @@ impl<'a> PsdSource<'a> {
 
     /// [`vectorcraft_doc::raster_allowance`] of the file: the most memory decoding it may take.
     pub fn raster_allowance(&self) -> u64 {
+        vectorcraft_doc::allowance_for_len(usize::try_from(self.bytes_of_pixels()).unwrap_or(usize::MAX))
+    }
+
+    /// The chunks of at most `limit` bytes of decoded pixels that data of the file's size can stand for:
+    /// at least one, and one in the web app.
+    pub(super) fn chunks(&self, limit: u64) -> Chunks {
+        Chunks::of(vectorcraft_doc::most_decoded(self.bytes_of_pixels()), limit)
+    }
+
+    /// The size of the file, times the pixels that each byte of its samples holds.
+    fn bytes_of_pixels(&self) -> u64 {
         let pixels_per_byte = if self.header().is_ok_and(|h| h.depth == 1) { 8 } else { 1 };
-        vectorcraft_doc::allowance_for_len(usize::try_from(self.read.len.saturating_mul(pixels_per_byte)).unwrap_or(usize::MAX))
+        self.read.len.saturating_mul(pixels_per_byte)
     }
 }
 
@@ -258,13 +269,23 @@ impl<'a> Scan<'a> {
     }
 
     pub(super) fn take(&mut self, n: usize) -> Result<&[u8], String> {
+        self.take_start(n, n, |_| true)
+    }
+
+    /// Moves past the next `n` bytes, and gives and reads only the first of them: `most`, or as many as
+    /// are read at a time when that is more. While these are not `enough`, twice as many are read.
+    pub(super) fn take_start(&mut self, n: usize, most: usize, enough: impl Fn(&[u8]) -> bool) -> Result<&[u8], String> {
         if n as u64 > self.left() {
             return Err(TRUNCATED.into());
         }
-        self.peek(n)?;
+        let mut given = n.min(most.max(self.step as usize));
+        while given < n && !enough(self.peek(given)?) {
+            given = n.min(given.saturating_mul(2));
+        }
+        self.peek(given)?;
         let from = (self.at - self.start) as usize;
         self.at += n as u64;
-        Ok(self.window.get(from..from + n).ok_or(TRUNCATED)?)
+        Ok(self.window.get(from..from + given).ok_or(TRUNCATED)?)
     }
 
     /// Moves past `n` bytes, or to the end.

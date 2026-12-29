@@ -614,7 +614,12 @@ pub(super) fn encode_at(cmd: &str, doc: &Document, p: &Value, base: LinkBase<'_>
     let _reads = full.use_prepared_placed_reads();
     let carries_copy = std::cell::Cell::new(false);
     // The editing data leaves out an Export for Screens folder outside the read roots.
-    let native = || Ok(vectorcraft_format::save(&super::access::with_readable_settings_folder(doc), false));
+    let native = |notes: &mut Vec<Note>| {
+        let doc = super::access::with_readable_settings_folder(doc);
+        let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(&doc), ..Default::default() };
+        let saved = vectorcraft_format::save_with(&doc, &options);
+        Ok(super::encode::editing_attachment(saved, |warning| notes.push(Note::loss(warning))))
+    };
     let private = |art: &Document| {
         let art = art.without_edit_modes();
         if !has_pasteboard_art(&art) {
@@ -675,7 +680,8 @@ pub(super) fn has_pasteboard_art(doc: &Document) -> bool {
         let bounds = if hidden && !container {
             node.geometric_bounds_with(&symbols)
         } else if !hidden && measure_drawn && !plain_layer {
-            vectorcraft_render::drawn_bounds_with(&symbols, node).or_else(|| node.geometric_bounds_with(&symbols))
+            vectorcraft_render::bounds_within_limit(&symbols, node, vectorcraft_render::drawn_bounds_with)
+                .or_else(|| node.geometric_bounds_with(&symbols))
         } else {
             None
         };
@@ -737,7 +743,7 @@ pub(super) fn encode_carrying(
     native: impl FnOnce() -> Result<Vec<u8>>,
     private: impl FnOnce() -> Result<Option<(vectorcraft_pdf::PrivateData, Vec<String>)>>,
 ) -> Result<(Vec<u8>, Vec<Note>)> {
-    encode_carrying_at(cmd, doc, p, None, false, native, |_| private())
+    encode_carrying_at(cmd, doc, p, None, false, |_| native().map(Some), |_| private())
 }
 
 /// The editing copy for compatible editors in the form of `version`, with any losses reported by
@@ -768,7 +774,7 @@ fn encode_carrying_at(
     p: &Value,
     modified: Option<i64>,
     bleed_check: bool,
-    native: impl FnOnce() -> Result<Vec<u8>>,
+    native: impl FnOnce(&mut Vec<Note>) -> Result<Option<Vec<u8>>>,
     private: impl FnOnce(&Document) -> Result<Option<(vectorcraft_pdf::PrivateData, Vec<String>)>>,
 ) -> Result<(Vec<u8>, Vec<Note>)> {
     // The pages and the editing copy draw no fill in an open path when Document Setup says so; the
@@ -814,10 +820,14 @@ fn encode_carrying_at(
     if opts.settings.preserve_editing {
         if opts.artboards.as_ref().is_none_or(|v| v.iter().copied().eq(0..doc.artboards.len())) {
             vectorcraft_doc::cancel::check()?;
-            opts.native = Some(native()?.into());
-            if let Some((data, lost)) = private(doc)? {
-                opts.private_data = Some(data);
-                notes.extend(lost.into_iter().map(Note::loss));
+            if let Some(bytes) = native(&mut notes)? {
+                opts.native = Some(bytes.into());
+                if let Some((data, lost)) = private(doc)? {
+                    opts.private_data = Some(data);
+                    notes.extend(lost.into_iter().map(Note::loss));
+                }
+            } else {
+                opts.settings.preserve_editing = false;
             }
         } else {
             opts.settings.preserve_editing = false;
@@ -1008,7 +1018,13 @@ pub(super) fn thumbnails(doc: &Document, opts: &PdfOptions) -> std::result::Resu
     let art = pdf_art(doc, &opts.settings);
     let doc = &*art;
     let mut r = vectorcraft_render::Renderer::new();
-    let render_opts = RenderOptions { background: Some([255; 4]), skip_templates: true, rasterize_bands: true, ..Default::default() };
+    let render_opts = RenderOptions {
+        background: Some([255; 4]),
+        skip_templates: true,
+        rasterize_bands: true,
+        made_art: Some(vectorcraft_render::PICTURE_ART),
+        ..Default::default()
+    };
     let doc = &*doc.without_template_sublayers();
     areas
         .into_iter()

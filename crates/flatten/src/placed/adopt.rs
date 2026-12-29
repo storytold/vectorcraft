@@ -15,7 +15,7 @@ use vectorcraft_color::{Paint, Swatch};
 use vectorcraft_doc::placed_document::RESOURCE_PREFIX;
 use vectorcraft_doc::{
     AppearanceItem, CompositeFont, Document, GraphDesign, GraphSpec, ImageBlob, Node, NodeKind, PatternDef, PlacedDocument, StrokeLayer, Symbol,
-    name_template_sources,
+    SymbolVariant, VariantLookup, name_template_sources,
 };
 pub use vectorcraft_engine_art::each_mut;
 use vectorcraft_tools::distort::perspective::{attachment, release};
@@ -193,6 +193,7 @@ struct Used {
     original_images: BTreeSet<String>,
     linked_plates: BTreeSet<String>,
     symbols: Vec<String>,
+    variants: BTreeMap<String, Arc<SymbolVariant>>,
     patterns: Vec<String>,
     brushes: Vec<String>,
     swatches: Vec<String>,
@@ -232,6 +233,21 @@ impl Used {
 /// What each resource the art uses is called in the document (`None`: a swatch link or a graph
 /// design to drop) and whether its definition is copied in.
 type Renames = BTreeMap<String, (Option<String>, bool)>;
+
+/// The base and nested replacement symbols that must follow an imported variant.
+fn variant_symbols(variant: &SymbolVariant) -> impl Iterator<Item = &String> {
+    std::iter::once(&variant.of).chain(variant.swaps.iter().map(|swap| &swap.symbol))
+}
+
+fn remap_variant(variant: &SymbolVariant, symbols: &Renames) -> Option<SymbolVariant> {
+    let name = |old: &str| symbols.get(old)?.0.clone();
+    let mut variant = variant.clone();
+    variant.of = name(&variant.of)?;
+    for swap in &mut variant.swaps {
+        swap.symbol = name(&swap.symbol)?;
+    }
+    Some(variant)
+}
 
 // Images, symbols, patterns, brushes, swatches, rewritten embedded rasters, and graph designs.
 type ResourceNames<'a> = [&'a Renames; 7];
@@ -396,6 +412,25 @@ fn same_symbol(dst: &Document, ours: &Symbol, theirs: &Symbol) -> bool {
     *name == theirs.name && *dynamic == theirs.dynamic && same_art(dst, std::slice::from_ref(art), std::slice::from_ref(&theirs.art))
 }
 
+/// The variant has to rebuild the fitted art and retain its symbol options. Structural validity
+/// alone does not check paints and effects on the parts that were not replaced, or a natural size
+/// that placement fitted for 9-slice scaling.
+fn variant_rebuilds_symbol(doc: &Document, variants: &VariantLookup, symbol: &Symbol, variant: &SymbolVariant) -> bool {
+    let Some(base) = variants.symbol(doc, &variant.of) else { return false };
+    if base.dynamic != symbol.dynamic
+        || SymbolOptions::of(doc, &base.name) != SymbolOptions::of(doc, &symbol.name)
+        || !variants.holds(doc, &symbol.art, variant)
+    {
+        return false;
+    }
+    let rebuilt = variants.art_with_swaps(doc, &base.art, &variant.swaps);
+    canon_linked(doc, std::slice::from_ref(&symbol.art)) == canon_linked(doc, std::slice::from_ref(&rebuilt))
+}
+
+fn adopted_variant(doc: &Document, variants: &VariantLookup, symbol: &Symbol) -> Option<Arc<SymbolVariant>> {
+    variants.variant(doc, &symbol.name).filter(|v| variant_rebuilds_symbol(doc, variants, symbol, v))
+}
+
 /// Do pattern `ours` of `dst` and pattern `theirs` to place draw the same, with their connectors
 /// attached to the same objects of the art, whatever ids it has ([`same_art`])?
 fn same_pattern(dst: &Document, ours: &PatternDef, theirs: &PatternDef) -> bool {
@@ -508,7 +543,7 @@ enum ResourceKind {
 type ResourceKey = (ResourceKind, String);
 
 /// A source definition's dependencies whose planned names have not been finalized yet.
-fn pending_dependencies(key: &ResourceKey, src: &Document, brushes: &[Brush], pending: &BTreeSet<ResourceKey>) -> BTreeSet<ResourceKey> {
+fn pending_dependencies(key: &ResourceKey, src: &Document, brushes: &[Brush], used: &Used, pending: &BTreeSet<ResourceKey>) -> BTreeSet<ResourceKey> {
     let mut dependencies = BTreeSet::new();
     let mut note = |r: Ref<'_>| {
         let key = match r {
@@ -547,6 +582,11 @@ fn pending_dependencies(key: &ResourceKey, src: &Document, brushes: &[Brush], pe
                 refs(&mut (*design.art).clone(), &mut note);
             }
         }
+    }
+    if key.0 == ResourceKind::Symbol
+        && let Some(variant) = used.variants.get(&key.1)
+    {
+        dependencies.extend(variant_symbols(variant).map(|name| (ResourceKind::Symbol, name.clone())).filter(|key| pending.contains(key)));
     }
     dependencies
 }
@@ -595,16 +635,62 @@ impl<'a, T> Held<'a, T> {
 
 /// Prefer the original name, then only canonical numbered variants from `unique_name`, which
 /// start with `stem`. Another incoming name is never stolen.
-fn matching_name<T>(base: &str, stem: &str, held: &Held<'_, T>, same: impl Fn(&T) -> bool) -> Option<String> {
-    if held.definitions.get(base).is_some_and(&same) {
+fn matching_name<T>(base: &str, stem: &str, held: &Held<'_, T>, mut same: impl FnMut(&T) -> bool) -> Option<String> {
+    if held.definitions.get(base).is_some_and(&mut same) {
         return Some(base.to_string());
     }
     held.numbered.get(stem)?.values().find(|(_, definition)| same(definition)).map(|(name, _)| name.to_string())
 }
 
+/// Reuse an already-imported variant and base when the base draws the variant, which in turn
+/// refers to the base only for editing. Compare both definitions with both proposed names in force.
+fn reuse_variant_pair(
+    name: &str,
+    base: &str,
+    [dst, src]: [&Document; 2],
+    held: &HeldResources<'_>,
+    symbols: &mut Renames,
+    [images, patterns, brushes, swatches, rasters, designs]: [&Renames; 6],
+) -> bool {
+    // A resource the plan can copy under its original name keeps that name.
+    let proposed = |key: &str| symbols.get(key).filter(|(name, copy)| *copy && name.as_deref() != Some(key)).cloned();
+    let (Some(variant_plan), Some(base_plan)) = (proposed(name), proposed(base)) else { return false };
+    let Some((source, source_base)) = src.symbols.iter().find(|s| s.name == name).zip(src.symbols.iter().find(|s| s.name == base)) else {
+        return false;
+    };
+    matching_name(name, name, &held.symbols, |target| {
+        let Some(variant) = adopted_variant(dst, held.destination_variants, target) else { return false };
+        let base_name = &variant.of;
+        if matching_name(base, base, &held.symbols, |s| s.name == *base_name).is_none() {
+            return false;
+        }
+        let Some(target_base) = held.symbols.definitions.get(base_name) else { return false };
+        symbols.insert(name.to_owned(), (Some(target.name.clone()), false));
+        symbols.insert(base.to_owned(), (Some(base_name.clone()), false));
+        let maps = [images, &*symbols, patterns, brushes, swatches, rasters, designs];
+        let matches = |source: &Symbol, target: &Symbol| {
+            let mut incoming = Symbol { name: target.name.clone(), ..source.clone() };
+            refs(Arc::make_mut(&mut incoming.art), &mut |r| rename_ref(r, maps));
+            same_symbol(dst, target, &incoming) && SymbolOptions::of(dst, &target.name) == SymbolOptions::of(src, &source.name)
+        };
+        if held.incoming_variants.get(name).and_then(|v| remap_variant(v, symbols)).as_ref() == Some(variant.as_ref())
+            && matches(source, target)
+            && matches(source_base, target_base)
+        {
+            return true;
+        }
+        symbols.insert(name.to_owned(), variant_plan.clone());
+        symbols.insert(base.to_owned(), base_plan.clone());
+        false
+    })
+    .is_some()
+}
+
 /// The symbols, patterns, brushes and graph designs that a document holds.
 struct HeldResources<'a> {
     symbols: Held<'a, Symbol>,
+    incoming_variants: &'a BTreeMap<String, Arc<SymbolVariant>>,
+    destination_variants: &'a VariantLookup,
     patterns: Held<'a, PatternDef>,
     brushes: Held<'a, Brush>,
     designs: Held<'a, GraphDesign>,
@@ -647,10 +733,16 @@ fn reusable_name(
             let source = src.symbols.iter().find(|symbol| symbol.name == key.1)?;
             let mut incoming = source.clone();
             refs(Arc::make_mut(&mut incoming.art), &mut |r| rename_ref(r, maps));
+            let variant = match held.incoming_variants.get(&key.1) {
+                Some(v) => Some(remap_variant(v, maps[1])?),
+                None => None,
+            };
             matching_name(&key.1, &key.1, &held.symbols, |candidate| {
                 let mut normalized = candidate.clone();
                 normalized.name = incoming.name.clone();
-                same_symbol(dst, &normalized, &incoming) && SymbolOptions::of(dst, &candidate.name) == SymbolOptions::of(src, &source.name)
+                adopted_variant(dst, held.destination_variants, candidate).as_deref() == variant.as_ref()
+                    && same_symbol(dst, &normalized, &incoming)
+                    && SymbolOptions::of(dst, &candidate.name) == SymbolOptions::of(src, &source.name)
             })
         }
         ResourceKind::Pattern => {
@@ -712,7 +804,7 @@ fn reuse_remapped_resources(
     let mut parents: BTreeMap<ResourceKey, Vec<ResourceKey>> = BTreeMap::new();
     let mut ready = BTreeSet::new();
     for key in &pending {
-        let dependencies = pending_dependencies(key, src, src_brushes, &pending);
+        let dependencies = pending_dependencies(key, src, src_brushes, used, &pending);
         if dependencies.is_empty() {
             ready.insert(key.clone());
         }
@@ -721,15 +813,40 @@ fn reuse_remapped_resources(
             parents.entry(dependency).or_default().push(key.clone());
         }
     }
+    let destination_variants = VariantLookup::default();
     let mut held = HeldResources {
         symbols: Held::new(dst_definitions.symbols, listed(&used.symbols)),
+        incoming_variants: &used.variants,
+        destination_variants: &destination_variants,
         patterns: Held::new(dst_definitions.patterns, listed(&used.patterns)),
         brushes: Held::new(dst_definitions.brushes, listed(&used.brushes)),
         designs: Held::new(dst_definitions.designs, listed(&used.graph_designs)),
     };
-    while let Some(key) = ready.pop_first() {
+    loop {
+        let Some(key) = ready.pop_first() else {
+            for key in &pending {
+                let Some(variant) = (key.0 == ResourceKind::Symbol).then(|| used.variants.get(&key.1)).flatten() else { continue };
+                let base = (ResourceKind::Symbol, variant.of.clone());
+                if waiting.get(key) == Some(&1)
+                    && waiting.get(&base) == Some(&1)
+                    && parents.get(key).is_some_and(|parents| parents.contains(&base))
+                    && parents.get(&base).is_some_and(|parents| parents.contains(key))
+                    && reuse_variant_pair(&key.1, &base.1, [dst, src], &held, symbols, [fixed[0], patterns, brushes, fixed[1], fixed[2], designs])
+                {
+                    ready.extend([key.clone(), base]);
+                }
+            }
+            if ready.is_empty() {
+                break;
+            }
+            continue;
+        };
+        if !pending.remove(&key) {
+            continue;
+        }
         let maps = [fixed[0], &*symbols, &*patterns, &*brushes, fixed[1], fixed[2], &*designs];
-        if let Some(name) = reusable_name(&key, dst, src, src_brushes, &held, maps) {
+        let reused_pair = key.0 == ResourceKind::Symbol && symbols.get(&key.1).is_some_and(|(_, copy)| !copy);
+        if !reused_pair && let Some(name) = reusable_name(&key, dst, src, src_brushes, &held, maps) {
             let map = match key.0 {
                 ResourceKind::Symbol => &mut *symbols,
                 ResourceKind::Pattern => &mut *patterns,
@@ -792,7 +909,13 @@ fn remap_composite_families(src: &Document, used: &Used, brushes: &mut [Brush], 
 /// Discover the incoming resource frontier and its composite-font users before planning
 /// names or changing either document. Resource order and the no-composite fast path stay shared.
 /// What the art of graph designs uses counts with `designs`.
-fn collect_resources(src: &Document, nodes: &mut [Node], composites: bool, designs: bool) -> (Used, Vec<Brush>, BTreeSet<String>, BTreeSet<String>) {
+fn collect_resources(
+    src: &Document,
+    nodes: &mut [Node],
+    composites: bool,
+    designs: bool,
+    variants: Option<&VariantLookup>,
+) -> (Used, Vec<Brush>, BTreeSet<String>, BTreeSet<String>) {
     let mut used = Used::default();
     let mut families = BTreeSet::new();
     let mut dimension_families = BTreeSet::new();
@@ -827,7 +950,18 @@ fn collect_resources(src: &Document, nodes: &mut [Node], composites: bool, desig
             }
         } else if let Some(name) = used.symbols.get(si) {
             si += 1;
-            art.extend(src.symbols.iter().find(|s| s.name == *name).map(|s| (*s.art).clone()));
+            if let Some(symbol) = src.symbols.iter().find(|s| s.name == *name) {
+                if let Some(variant) = variants.and_then(|variants| adopted_variant(src, variants, symbol)) {
+                    let name = name.clone();
+                    for dependency in variant_symbols(&variant) {
+                        if !used.symbols.contains(dependency) {
+                            used.symbols.push(dependency.clone());
+                        }
+                    }
+                    used.variants.insert(name, variant);
+                }
+                art.push((*symbol.art).clone());
+            }
         } else if let Some(name) = used.patterns.get(pi) {
             pi += 1;
             art.extend(src.pattern(name).into_iter().flat_map(|p| p.art.iter().map(|a| (**a).clone())));
@@ -860,7 +994,7 @@ fn collect_resources(src: &Document, nodes: &mut [Node], composites: bool, desig
 /// The names of the symbols of `src` that `nodes` use, directly or through other resources, graph
 /// designs included.
 pub(super) fn used_symbols(src: &Document, nodes: &mut [Node]) -> BTreeSet<String> {
-    collect_resources(src, nodes, false, true).0.symbols.into_iter().collect()
+    collect_resources(src, nodes, false, true, Some(&VariantLookup::default())).0.symbols.into_iter().collect()
 }
 
 struct RasterInks<'a> {
@@ -1353,7 +1487,7 @@ fn share_file_font(target: &mut ImageBlob, blob: &ImageBlob) {
 pub(super) fn placed_documents(d: &Document, nodes: &[Node]) -> Vec<PlacedDocument> {
     let mut nodes = nodes.to_vec();
     // A graph shows its own copies of its designs, not the art stored in the document.
-    let (used, brushes, ..) = collect_resources(d, &mut nodes, false, false);
+    let (used, brushes, ..) = collect_resources(d, &mut nodes, false, false, None);
     let mut placed = BTreeMap::new();
     let mut visit = |n: &Node| {
         vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
@@ -1373,7 +1507,7 @@ pub(super) fn placed_documents(d: &Document, nodes: &[Node]) -> Vec<PlacedDocume
 /// added to, under the names they have there.
 pub(crate) fn copy_added(dst: &mut Document, src: &Document, n: &mut Node) {
     let composites = src.composite_fonts.len() > dst.composite_fonts.len();
-    let (used, src_brushes, families, dimension_families) = collect_resources(src, std::slice::from_mut(n), composites, true);
+    let (used, src_brushes, families, dimension_families) = collect_resources(src, std::slice::from_mut(n), composites, true, None);
     // The ids of the art added to `src` stay out of those `dst` gives out.
     dst.raise_next_id(src.peek_next_id());
     for name in &used.images {
@@ -1455,7 +1589,8 @@ pub fn adopt(dst: &mut Document, src: &Document, nodes: &mut [Node], cmd: &str) 
 /// stored in it.
 pub(super) fn adopt_beside(dst: &mut Document, src: &Document, nodes: &mut [Node], beside: &[&Node], cmd: &str) -> Result<BTreeMap<String, String>> {
     let composites = !src.composite_fonts.is_empty() || !dst.composite_fonts.is_empty();
-    let (used, mut src_brushes, families, dimension_families) = collect_resources(src, nodes, composites, true);
+    let source_variants = VariantLookup::default();
+    let (used, mut src_brushes, families, dimension_families) = collect_resources(src, nodes, composites, true, Some(&source_variants));
     // The source's type was measured without its composite fonts that fail their checks (the font
     // database does not lend them), so they don't come in.
     let fonts =
@@ -1487,8 +1622,11 @@ pub(super) fn adopt_beside(dst: &mut Document, src: &Document, nodes: &mut [Node
     // Symbol and pattern art copied in takes ids of `dst`, so their art is compared by what it
     // draws: placing the same file again shares what the first placement brought.
     let [src_symbols, dst_symbols] = [src, &*dst].map(|d| Definitions::new(d.symbols.iter().map(|s| (s.name.as_str(), s))));
+    let destination_variants = VariantLookup::default();
     let mut symbols = names(listed(&used.symbols), &src_symbols, &dst_symbols, |a, b| {
-        same_symbol(dst, a, b) && SymbolOptions::of(dst, &a.name) == SymbolOptions::of(src, &b.name)
+        adopted_variant(dst, &destination_variants, a).as_deref() == used.variants.get(&b.name).map(Arc::as_ref)
+            && same_symbol(dst, a, b)
+            && SymbolOptions::of(dst, &a.name) == SymbolOptions::of(src, &b.name)
     });
     let [src_patterns, dst_patterns] = [src, &*dst].map(|d| Definitions::new(d.patterns.iter().map(|p| (p.name.as_str(), p))));
     let mut patterns = names(listed(&used.patterns), &src_patterns, &dst_patterns, |a, b| same_pattern(dst, a, b));
@@ -1541,8 +1679,13 @@ pub(super) fn adopt_beside(dst: &mut Document, src: &Document, nodes: &mut [Node
     loop {
         let maps = [&images, &symbols, &patterns, &brushes, &swatches, &rasters, &designs];
         let shared = |map: &Renames| map.iter().filter(|(_, (_, copy))| !*copy).map(|(k, _)| k.clone()).collect::<Vec<_>>();
-        let sym: Vec<String> =
-            shared(&symbols).into_iter().filter(|n| src.symbols.iter().any(|s| s.name == *n && uses_moved(&s.art, maps))).collect();
+        let sym: Vec<String> = shared(&symbols)
+            .into_iter()
+            .filter(|n| {
+                src.symbols.iter().any(|s| s.name == *n && uses_moved(&s.art, maps))
+                    || used.variants.get(n).is_some_and(|v| variant_symbols(v).any(|name| moved(&symbols, name)))
+            })
+            .collect();
         let pat: Vec<String> =
             shared(&patterns).into_iter().filter(|n| src.pattern(n).is_some_and(|p| p.art.iter().any(|a| uses_moved(a, maps)))).collect();
         let bru: Vec<String> = shared(&brushes)
@@ -1605,7 +1748,8 @@ pub(super) fn adopt_beside(dst: &mut Document, src: &Document, nodes: &mut [Node
             share_file_font(target, blob);
         }
     }
-    for (old, new) in copies(&symbols) {
+    let new_symbols = copies(&symbols);
+    for &(old, new) in &new_symbols {
         if let Some(mut def) = src.symbols.iter().find(|s| s.name == old).cloned() {
             def.name = new.to_string();
             refs(Arc::make_mut(&mut def.art), &mut rename);
@@ -1613,6 +1757,17 @@ pub(super) fn adopt_beside(dst: &mut Document, src: &Document, nodes: &mut [Node
             def.art = Arc::new(dst.reid_with_connectors(&def.art));
             dst.symbols.push(def);
             SymbolOptions::of(src, old).give(dst, new);
+        }
+    }
+    // Validate links after all copied definitions are in place. If a fit or a remapping cannot
+    // represent the original swap, the destination still has the exact art that was placed.
+    let mut destination_variants = VariantLookup::default();
+    for (old, new) in new_symbols {
+        if let Some(variant) = used.variants.get(old).and_then(|v| remap_variant(v, &symbols))
+            && let Some(symbol) = destination_variants.symbol(dst, new)
+            && variant_rebuilds_symbol(dst, &destination_variants, symbol, &variant)
+        {
+            destination_variants.set(dst, new, Some(&variant));
         }
     }
     for (old, new) in copies(&patterns) {
@@ -1723,7 +1878,7 @@ fn mount_placed_brushes(dst: &Document, src: &mut Document, nodes: &mut [Node]) 
     // Each pass finds the brushes that the art of those the pass before it added uses.
     while found.len() > mounted.len() {
         let mut added = vec![];
-        for name in collect_resources(src, nodes, false, false).0.brushes {
+        for name in collect_resources(src, nodes, false, false, None).0.brushes {
             let Some((key, own)) = found.get(&name).cloned() else { continue };
             if !mounted.insert(name.clone()) {
                 continue;
@@ -1754,7 +1909,7 @@ fn mount_placed_brushes(dst: &Document, src: &mut Document, nodes: &mut [Node]) 
 pub fn take_file_names(dst: &Document, src: &mut Document, nodes: &mut [Node]) {
     let placed_brushes = mount_placed_brushes(dst, src, nodes);
     super::symbols::name_changed_sources(src, nodes);
-    let (used, mut library, ..) = collect_resources(src, nodes, false, false);
+    let (used, mut library, ..) = collect_resources(src, nodes, false, false, None);
     let of_file = |name: &str, held: bool| if held { None } else { name_in_file(name).map(str::to_owned) };
     let images = file_names(&used.images, |k| of_file(k, dst.images.contains_key(k)), |a, b| src.images.get(a) == src.images.get(b));
     let symbol = |name: &str| src.symbols.iter().find(|s| s.name == name);
@@ -3079,7 +3234,7 @@ mod naming_tests {
     use super::*;
     use craft_geom::{Affine, Rect, shapes};
     use vectorcraft_color::Color;
-    use vectorcraft_doc::{Appearance, NodeId};
+    use vectorcraft_doc::{Appearance, NodeId, SymbolSwap};
 
     const COUNT: usize = 300;
 
@@ -3089,6 +3244,112 @@ mod naming_tests {
 
     fn instance(symbol: &str) -> Node {
         Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY })
+    }
+
+    #[test]
+    fn editable_placement_reuses_the_variant_and_its_renamed_dependencies() {
+        let square =
+            |color| Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(Paint::solid(color), Paint::None, 0.0));
+        let symbol = |name: &str, art, dynamic| Symbol { name: name.into(), art: Arc::new(art), dynamic };
+        let mut source = Document::new(20.0, 20.0);
+        source.symbols.extend([
+            symbol("Dot", square(Color::BLACK), false),
+            symbol("Star", square(Color::WHITE), false),
+            symbol("Card", instance("Dot"), true),
+            symbol("Card changed", instance("Star"), true),
+        ]);
+        let variant = SymbolVariant { of: "Card".into(), swaps: vec![SymbolSwap { path: vec![], symbol: "Star".into(), scale: [1.0; 2] }] };
+        source.set_symbol_variant("Card changed", Some(&variant));
+        assert!(source.variant_holds(&source.symbols[3].art, &variant));
+
+        let mut target = Document::new(20.0, 20.0);
+        target.symbols.extend([
+            symbol("Card", square(Color::BLACK), true),
+            symbol("Star", square(Color::BLACK), false),
+            symbol("Card changed", instance("Star"), true),
+        ]);
+        for translation in [(10.0, 12.0), (20.0, 25.0)] {
+            let mut source = source.clone();
+            let mut art = [instance("Card changed")];
+            crate::placed::symbols::fit(&mut source, &mut art, Affine::translate(translation), "file.place").unwrap();
+            adopt(&mut target, &source, &mut art, "file.place").unwrap();
+            let NodeKind::SymbolInstance { symbol, .. } = &art[0].kind else { panic!("an instance") };
+            assert_eq!(symbol, "Card changed 2");
+            let variant = target.symbol_variant(symbol).expect("the placed instance still uses a dynamic variant");
+            assert_eq!(variant.of, "Card 2");
+            assert_eq!(variant.swaps[0].symbol, "Star 2");
+            let derived = target.symbols.iter().find(|s| s.name == *symbol).unwrap();
+            assert!(target.variant_holds(&derived.art, &variant));
+            assert!(target.symbol_variant("Card changed").is_none());
+            assert_eq!(target.symbols.len(), 7, "repeated placement shares the original adopted definitions");
+        }
+
+        // A fitting pass can change the natural size without changing the symbol's stored art.
+        let mut fitted = SymbolOptions::of(&source, "Card changed");
+        fitted.size = Some((8.0, 5.0));
+        fitted.give(&mut source, "Card changed");
+        let mut target = Document::new(20.0, 20.0);
+        adopt(&mut target, &source, &mut [instance("Card changed")], "file.place").unwrap();
+        assert_eq!(SymbolOptions::of(&target, "Card changed"), fitted);
+        assert!(target.symbol_variant("Card changed").is_none(), "the base cannot restore this natural size");
+    }
+
+    #[test]
+    fn a_fitted_symbol_keeps_its_effect_when_the_original_variant_cannot_rebuild_it() {
+        let square =
+            Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let mut blurred = square.clone();
+        blurred.appearance.effects.push(vectorcraft_doc::Effect {
+            id: "blur.gaussian".into(),
+            params: serde_json::json!({"radius": 2}),
+            visible: true,
+        });
+        let base = Arc::new(Node::group(NodeId(5), vec![Arc::new(instance("Dot")), Arc::new(blurred)]));
+        let variant = SymbolVariant { of: "Card".into(), swaps: vec![SymbolSwap { path: vec![0], symbol: "Star".into(), scale: [1.0; 2] }] };
+        let mut source = Document::new(20.0, 20.0);
+        source.symbols.extend([
+            Symbol { name: "Dot".into(), art: Arc::new(square.clone()), dynamic: false },
+            Symbol { name: "Star".into(), art: Arc::new(square), dynamic: false },
+            Symbol { name: "Card".into(), art: base.clone(), dynamic: true },
+        ]);
+        let changed = source.art_with_swaps(&base, &variant.swaps);
+        source.symbols.push(Symbol { name: "Card changed".into(), art: changed, dynamic: true });
+        source.set_symbol_variant("Card changed", Some(&variant));
+
+        let mut art = [instance("Card changed")];
+        crate::placed::symbols::fit(&mut source, &mut art, Affine::scale(2.0), "file.place").unwrap();
+        let mut target = Document::new(40.0, 40.0);
+        adopt(&mut target, &source, &mut art, "file.place").unwrap();
+        let NodeKind::SymbolInstance { symbol, .. } = &art[0].kind else { panic!("an instance") };
+        let copy = target.symbols.iter().find(|s| s.name == *symbol).unwrap();
+        assert_eq!(copy.art.children().unwrap()[1].appearance.effects[0].params["radius"].as_f64(), Some(4.0));
+        assert!(target.symbol_variant(symbol).is_none(), "the base with the smaller blur cannot rebuild this art");
+    }
+
+    #[test]
+    fn repeated_placement_reuses_a_base_that_draws_its_own_changed_variant() {
+        let square =
+            Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let mut source = Document::new(20.0, 20.0);
+        source.symbols.extend([
+            Symbol { name: "Star".into(), art: Arc::new(square.clone()), dynamic: false },
+            Symbol { name: "Card".into(), art: Arc::new(instance("Changed")), dynamic: true },
+            Symbol { name: "Changed".into(), art: Arc::new(instance("Star")), dynamic: true },
+        ]);
+        let variant = SymbolVariant { of: "Card".into(), swaps: vec![SymbolSwap { path: vec![], symbol: "Star".into(), scale: [1.0; 2] }] };
+        source.set_symbol_variant("Changed", Some(&variant));
+        assert!(source.variant_holds(&source.symbols[2].art, &variant));
+
+        let mut target = Document::new(20.0, 20.0);
+        target.symbols.extend(["Card", "Changed"].into_iter().map(|name| Symbol { name: name.into(), art: Arc::new(square.clone()), dynamic: true }));
+        for _ in 0..2 {
+            let mut art = [instance("Card")];
+            adopt(&mut target, &source, &mut art, "file.place").unwrap();
+            let NodeKind::SymbolInstance { symbol, .. } = &art[0].kind else { panic!("an instance") };
+            assert_eq!(symbol, "Card 2");
+            assert_eq!(target.symbol_variant("Changed 2").unwrap().of, "Card 2");
+            assert_eq!(target.symbols.len(), 5, "both definitions are reused together");
+        }
     }
 
     /// A file with symbols `Star`, `Star 2`… of a square in `color`, or, `nested`, of an instance of

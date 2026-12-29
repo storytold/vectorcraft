@@ -98,27 +98,65 @@ fn only_a_native_file_is_placed_from_disk_as_one() {
     let (_dir, text) = native_file("art.txt", 1 << 10);
     let (_dir_2, native) = native_file("art.vectorcraft", 1 << 10);
     let (_dir_3, drawing) = native_file("drawing.vectorcraft", 1 << 10);
-    std::fs::write(&drawing, zipped_drawing()).unwrap();
+    let zipped = synth::zip(&[synth::Member { name: "content/riffData.cdr".into(), data: synth::sample(1500, true), deflate: true }], b"");
+    assert!(zipped.len() as u64 <= MAX_HELD_DRAWING, "a larger one stays on disk as a drawing");
+    std::fs::write(&drawing, zipped).unwrap();
     for (path, in_parts) in [(text, false), (native, true), (drawing, false)] {
-        let file = super::importer::place_in_parts(&json!({"path": path, "link": false}), "file.place").unwrap();
+        let file = super::importer::place_in_parts(&json!({"path": path, "link": false}), "file.place", true).unwrap();
         assert_eq!(file.is_some(), in_parts, "{path}");
     }
 }
 
+/// A placed native file longer than one chunk is read when the free memory has room for it. Otherwise
+/// it is refused before it is read, and the error names what ran out.
 #[test]
-fn an_oversized_native_file_is_refused_without_being_read_whole() {
+fn a_native_file_longer_than_a_chunk_needs_the_free_memory_for_it() {
+    use crate::cmd::place::document::{MAX_FILE, file_room};
+    use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
     let (_dir, path) = native_file("art.vectorcraft", 1 << 10);
-    let max = crate::cmd::place::document::MAX_FILE as u64;
+    let max = MAX_FILE as u64;
+    let room = |len, free| with_free(Some(free), None, || file_room(len));
+    assert_eq!(room(max, 0), MAX_FILE);
+    assert_eq!(room(max + 1, SPARE_MEMORY + max), MAX_FILE);
+    assert_eq!(room(max + 1, SPARE_MEMORY + max + 1), MAX_FILE + 1);
+
     std::fs::File::options().write(true).open(&path).unwrap().set_len(max + 1).unwrap();
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
     let nodes = s.doc().unwrap().doc.node_count();
 
-    FILES_READ.with(|r| r.borrow_mut().clear());
-    let error = s.execute("file.place", &json!({"path": path, "link": false})).unwrap_err().to_string();
-    assert!(error.contains("is over 256 MB"), "{error}");
-    assert_eq!(FILES_READ.with(|r| r.take()), [""; 0]);
-    assert_eq!(s.doc().unwrap().doc.node_count(), nodes);
+    for link in [false, true] {
+        FILES_READ.with(|r| r.borrow_mut().clear());
+        let place = || s.execute("file.place", &json!({"path": path, "link": link}));
+        let error = with_free(Some(SPARE_MEMORY + max), None, place).unwrap_err().to_string();
+        assert!(error.contains(&SourceError::Memory.to_string()), "link {link}: {error}");
+        assert_eq!(FILES_READ.with(|r| r.take()), [""; 0], "link {link}");
+        assert_eq!(s.doc().unwrap().doc.node_count(), nodes);
+    }
+}
+
+/// An embedded PDF page and a DCS file on disk whose reader takes the whole file need the free memory for it
+/// when it is longer than a chunk.
+#[test]
+fn a_file_on_disk_longer_than_a_chunk_is_held_whole_only_in_the_free_memory() {
+    use crate::cmd::place::document::MAX_FILE;
+    use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+    let dir = TempDir::new("place-room");
+    let max = MAX_FILE as u64;
+    // A PDF whose cross-reference table isn't at its end has no parts to take.
+    let plates = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 9 9\n%%CyanPlate: art.C\n%%EndComments\n0 0 9 9 rectfill\n".to_vec();
+    for (name, bytes, id, p) in
+        [("art.pdf", pdf_with_images(100), "file.place", json!({"link": false, "page": 1})), ("art.eps", plates, "file.place.info", json!({}))]
+    {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        std::fs::File::options().write(true).open(&path).unwrap().set_len(max + 1).unwrap();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let p = merged(json!({"path": path.to_string_lossy()}), &p);
+        let refused = with_free(Some(SPARE_MEMORY + max), None, || s.execute(id, &p)).unwrap_err().to_string();
+        assert!(refused.contains(&SourceError::Memory.to_string()), "{name}: {refused}");
+    }
 }
 
 /// `p` with the keys of `more`.
@@ -315,7 +353,8 @@ fn a_file_for_an_importer_or_linked_pages_is_read_whole() {
     assert!(opens_in_parts("art.vectorcraft", &head, &Value::Null));
     assert!(opens_in_parts("renamed.svg", &head, &Value::Null), "the content tells the format");
     assert!(opens_in_parts("art.txt", &head, &Value::Null), "a text file");
-    assert!(!opens_in_parts("art.txt", &head, &json!({"text": {"removeLineReturns": true}})));
+    assert!(opens_in_parts("art.txt", &head, &json!({"text": {"removeLineReturns": true}})));
+    assert!(!opens_in_parts("art.txt", &head, &json!({"text": {"removeLineReturns": true}, "params": {"a": 1}})));
     assert!(!opens_in_parts("art.vectorcraft", &head, &json!({"importer": "plugin.any"})));
     assert!(opens_in_parts("art.vectorcraft", &head, &json!({"importer": null, "colorMode": "cmyk"})));
     assert!(!opens_in_parts("art.vectorcraft", &head, &json!({"linkPages": true})));
@@ -840,12 +879,25 @@ fn noisy_bmp(side: u32) -> Vec<u8> {
     for n in [54 + pixels, 0, 54, 40, side, side, 1 | (24 << 16), 0, pixels, 0, 0, 0, 0] {
         bmp.extend(n.to_le_bytes());
     }
+    bmp.extend(noise(pixels));
+    bmp
+}
+
+/// A lossless JPEG XL codestream of `side` by `side` pixels that do not compress.
+fn noisy_jxl(side: u32) -> Vec<u8> {
+    use craft_jxl::{EncodeOptions, ImageRef, Layout, Metadata, Samples};
+    let pixels: Vec<u8> = noise(side * side * 3).collect();
+    let image = ImageRef { width: side, height: side, layout: Layout::Rgb, samples: Samples::U8(&pixels) };
+    craft_jxl::encode(&image, EncodeOptions { lossless: true, ..EncodeOptions::default() }, &Metadata::default()).unwrap()
+}
+
+/// `len` bytes that do not compress, the same ones each time.
+fn noise(len: u32) -> impl Iterator<Item = u8> {
     let mut x = 1u32;
-    bmp.extend((0..pixels).map(|_| {
+    (0..len).map(move |_| {
         x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
         (x >> 24) as u8
-    }));
-    bmp
+    })
 }
 
 /// FreeHand 8 stores its records raw and later versions compress them.
@@ -892,6 +944,15 @@ fn a_cancel_while_the_records_of_a_freehand_drawing_are_read_stops_the_read() {
         assert!(matches!(read, Err(EngineError::Cancelled)), "v{version}: {:?}", read.err());
         assert_eq!(steps.get(), 1, "v{version}");
     }
+}
+
+/// A drawing that needs more memory than is free is not opened as the picture beside it.
+#[test]
+fn only_an_error_of_the_file_lets_it_be_another_format() {
+    let blames = |error: EngineError| super::load::blames_the_file(&error);
+    assert!(blames(EngineError::Other("the FreeHand file is cut off in a record".into())));
+    assert!(!blames(SourceError::Memory.into()));
+    assert!(!blames(EngineError::Cancelled));
 }
 
 /// A file on disk that looks like a FreeHand drawing and can't be read as one opens as the picture it is.
@@ -1009,11 +1070,16 @@ fn a_plot_file_opens_from_disk_without_being_held_whole() {
     assert_eq!(serde_json::to_value(&read.doc).unwrap(), serde_json::to_value(&memory.doc).unwrap());
 }
 
+/// Printer commands with a comment of `len` bytes, which end where a plot's instructions start.
+fn plot_prolog(len: usize) -> String {
+    format!("\x1b%-12345X@PJL COMMENT {}\n@PJL ENTER LANGUAGE=HPGL2\n", "x".repeat(len))
+}
+
 /// A plot has no signature. When the first bytes of a file end within the instructions that tell one,
-/// after a long prolog, the whole file tells its format.
+/// after a long prolog, the bytes after them tell its format.
 #[test]
-fn a_plot_that_starts_at_the_end_of_the_first_bytes_is_told_by_the_whole_file() {
-    let prolog = |len: usize| format!("\x1b%-12345X@PJL COMMENT {}\n@PJL ENTER LANGUAGE=HPGL2\nIN;", "x".repeat(len));
+fn a_plot_that_starts_at_the_end_of_the_first_bytes_is_told_by_the_bytes_after_them() {
+    let prolog = |len: usize| plot_prolog(len) + "IN;";
     let frame = prolog(0).len();
     let head = |text: String| text.into_bytes().into_iter().chain(b"SP1;PD1016,0;".repeat(HEAD)).take(HEAD).collect::<Vec<u8>>();
     let (short, long) = (head(prolog(100)), head(prolog(HEAD - frame)));
@@ -1036,12 +1102,81 @@ fn a_plot_that_starts_at_the_end_of_the_first_bytes_is_told_by_the_whole_file() 
     assert!(!opens_in_parts("art.vectorcraft", b"IN;SP1;PD1016,0;", &Value::Null));
     assert!(!opens_in_parts("graph.plt", b"set terminal png\n", &Value::Null));
     let dir = TempDir::new("reader-prolog");
-    for (rest, opens) in [("SP1;PD1016,0;", true), ("Hello, world;", false)] {
-        let path = dir.join("part.prn");
-        std::fs::write(&path, [&long, rest.as_bytes()].concat()).unwrap();
-        let opened = Session::new().execute("document.open", &json!({"path": path.to_string_lossy()}));
-        assert_eq!(opened.is_ok(), opens, "{rest}: {opened:?}");
+    let past = plot_prolog(HEAD) + "SI0.2,0.3;";
+    // The prolog spans more than four 256 KiB reads.
+    let multi_read = prolog(16 * HEAD);
+    for (start, rest, names) in [
+        (&long[..], "SP1;PD1016,0;", &["part.plt", "part.prn"][..]),
+        (&long[..], "Hello, world;", &[][..]),
+        (past.as_bytes(), "SP1;PD1016,0;", &["part.plt"][..]),
+        (multi_read.as_bytes(), "SP1;PD1016,0;", &["part.plt", "part.prn"][..]),
+    ] {
+        for name in ["part.plt", "part.prn"] {
+            let path = dir.join(name);
+            std::fs::write(&path, [start, rest.as_bytes()].concat()).unwrap();
+            let opens = names.contains(&name);
+            let path = path.to_string_lossy();
+            let file = OpenFile::open(std::path::Path::new(&*path)).unwrap();
+            assert_eq!(file_opens_in_parts(&path, &file, &Value::Null).unwrap(), opens, "{name}: {rest}");
+            assert!(!file.is_held_whole(), "{name}: {rest}");
+            let on_disk = |held: Source<'_>| Ok(matches!(held, Source::File(_)));
+            assert_eq!(read_library_file(&path, None, on_disk).unwrap(), opens, "{name}: {rest}");
+            FILES_READ.with(|r| r.borrow_mut().clear());
+            let mut s = Session::new();
+            let opened = s.execute("document.open", &json!({"path": path}));
+            assert_eq!(opened.is_ok(), opens, "{name}: {rest}: {opened:?}");
+            // Only a file that isn't a plot is read whole.
+            assert_eq!(FILES_READ.with(|r| r.take()).is_empty(), opens, "{name}: {rest}");
+            // The layer and the line.
+            assert_eq!(s.doc().map_or(0, |d| d.doc.node_count()), if opens { 2 } else { 0 }, "{name}: {rest}");
+        }
     }
+}
+
+/// A plot whose format check is canceled, or whose file is cut short by then, is not taken for another file.
+/// The plot check skips files with headers or extensions that identify other formats.
+#[test]
+fn a_plot_that_changes_or_is_canceled_during_its_format_check_is_an_error() {
+    let dir = TempDir::new("reader-prolog-changed");
+    let token = CancelToken::new();
+    token.cancel();
+    let pdf = dir.join("art.plt");
+    std::fs::write(&pdf, [&b"%PDF-1.7\n"[..], &[b' '; HEAD]].concat()).unwrap();
+    let file = OpenFile::open(&pdf).unwrap();
+    let opens = scope(&token, None, || file_opens_in_parts(&pdf.to_string_lossy(), &file, &Value::Null));
+    assert!(matches!(opens, Ok(false)), "{opens:?}");
+
+    let plot = plot_prolog(HEAD) + "IN;SP1;PD1016,0;";
+    for (name, in_parts) in [("part.txt", true), ("part.pmd", false)] {
+        let path = dir.join(name);
+        std::fs::write(&path, &plot).unwrap();
+        let file = OpenFile::open(&path).unwrap();
+        let opens = scope(&token, None, || file_opens_in_parts(name, &file, &Value::Null));
+        assert_eq!(opens.unwrap(), in_parts, "{name}");
+    }
+
+    let path = dir.join("part.prn");
+    std::fs::write(&path, plot).unwrap();
+    let name = path.to_string_lossy();
+    let file = OpenFile::open(&path).unwrap();
+    let opens = scope(&token, None, || file_opens_in_parts(&name, &file, &Value::Null));
+    assert!(matches!(opens, Err(EngineError::Cancelled)), "{opens:?}");
+    std::fs::File::options().write(true).open(&path).unwrap().set_len(HEAD as u64).unwrap();
+    let error = file_opens_in_parts(&name, &file, &Value::Null).unwrap_err();
+    assert_eq!(error.to_string(), SourceError::Changed.to_string());
+}
+
+#[test]
+fn a_plot_check_reports_cancellation_from_its_last_read() {
+    let dir = TempDir::new("reader-prolog-last-read");
+    let path = dir.join("part.prn");
+    std::fs::write(&path, plot_prolog(HEAD) + "IN;SP1;PD1016,0;").unwrap();
+    let file = OpenFile::open(&path).unwrap();
+    let token = CancelToken::new();
+    let raised = token.clone();
+    // The plot fits in one read of the check.
+    let check = scope(&token, Some(at_first_read(move || raised.cancel())), || vectorcraft_cad::hpgl::file_is_hpgl(Source::File(&file), false));
+    assert!(matches!(check, Err(SourceError::Cancelled)), "{check:?}");
 }
 
 #[test]
@@ -1231,6 +1366,20 @@ fn a_picture_that_may_belong_to_a_drawing_is_read_whole() {
     }
 }
 
+/// The read of a picture that looks like a drawing passes on why it stopped, and only a file that is no
+/// picture gives none.
+#[test]
+fn a_picture_that_looks_like_a_drawing_says_why_its_read_stopped() {
+    let picture = metafiles().into_iter().find_map(|(id, bytes)| (id == "pict").then_some(bytes)).unwrap();
+    let read = |bytes: &[u8]| load::picture_in(reader::Source::Borrowed(bytes)).map(|read| read.map(|(format, _)| format.id));
+    assert_eq!(read(&picture).unwrap(), Some("pict"));
+    assert_eq!(read(b"no picture").unwrap(), None);
+    let token = CancelToken::new();
+    token.cancel();
+    let canceled = scope(&token, None, || read(&picture));
+    assert!(matches!(canceled, Err(EngineError::Cancelled)), "{canceled:?}");
+}
+
 /// A file that changes or goes while it is read opens nothing, and says why.
 #[test]
 fn a_file_that_changes_while_it_opens_opens_no_document() {
@@ -1286,10 +1435,11 @@ fn an_image_file_that_changes_after_its_pixels_are_read_opens_no_document() {
 fn an_image_that_changes_during_its_partial_read_opens_no_document() {
     let dir = TempDir::new("reader-changed-image");
     let path = dir.join("art.jxl");
-    // Exif is read before decoding. The free box is skipped.
-    let mut exif = jxl_exif();
-    exif.resize(2 << 20, 0);
-    let file = [JXL_HEADER, &boxed(b"jxlc", &jxl_codestream()), &boxed(b"Exif", &exif), &boxed(b"free", &vec![0; 2 * HEAD])].concat();
+    // Of the Exif box only the resolution is read, and the free box is skipped, so the pixels are more
+    // than the 1 MiB after which a read reports its progress. They do not compress.
+    let codestream = noisy_jxl(700);
+    assert!(codestream.len() > (1 << 20) + HEAD, "{} bytes", codestream.len());
+    let file = [JXL_HEADER, &boxed(b"jxlc", &codestream), &boxed(b"Exif", &jxl_exif()), &boxed(b"free", &vec![0; 2 * HEAD])].concat();
     std::fs::write(&path, &file).unwrap();
     let changed = std::rc::Rc::new(std::cell::Cell::new(false));
     let seen = changed.clone();
@@ -1399,6 +1549,351 @@ fn a_drawing_opens_from_disk_as_from_memory_without_being_read_whole() {
         assert_eq!(read_whole(&mut s, "document.dxfInfo", json!({"path": path})), [""; 0]);
         assert_eq!(read_whole(&mut s, "document.open", json!({"path": path, "dxf": {"fit": true}})), [""; 0]);
     }
+}
+
+/// A drawing larger than Place holds stays on disk, and comes in as the same drawing does from memory. One left
+/// on disk by import options that changes before it is placed is an error.
+#[test]
+fn a_large_drawing_is_placed_from_disk_as_from_memory() {
+    let small = super::tests_dxfimport::plan();
+    let mut large = small.clone();
+    // The reader stops at the end-of-file marker, before these lines.
+    large.resize(MAX_HELD_DRAWING as usize + 1, b'\n');
+    let dir = TempDir::new("reader-large-drawing");
+    let path = dir.join("plan.dxf");
+    std::fs::write(&path, &large).unwrap();
+    let name = path.to_string_lossy().into_owned();
+    let placed = |p: Value| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let read = read_whole(&mut s, "file.place", p);
+        (read, serde_json::to_value(&s.doc().unwrap().doc.layers).unwrap())
+    };
+    for dxf in [json!({}), json!({"fit": true})] {
+        let (read, disk) = placed(json!({"path": name, "dxf": dxf}));
+        assert_eq!(read, [""; 0]);
+        let (_, memory) = placed(json!({"name": "plan.dxf", "dataBase64": vectorcraft_format::base64_encode(&small), "dxf": dxf}));
+        assert_eq!(disk, memory);
+    }
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let comp = s.execute("file.place", &json!({"path": name, "layerComp": 1})).unwrap_err().to_string();
+    assert!(comp.contains(crate::cmd::place::LAYER_COMP_ONLY), "{comp}");
+    let job = || s.prepare_place(&json!({"path": name})).unwrap().with_file(std::sync::Arc::new(OpenFile::open(&path).unwrap()));
+    assert!(job().read().is_ok());
+    let kept = job();
+    std::fs::write(&path, &small).unwrap();
+    assert_eq!(kept.read().err().map(|e| e.to_string()), Some(SourceError::Changed.to_string()));
+}
+
+/// A large drawing that is gone when the changed artboard has it laid out again comes in as it was first read,
+/// as a small one does.
+#[test]
+fn a_large_drawing_that_is_gone_is_laid_out_again_as_it_was_read() {
+    let mut large = super::tests_dxfimport::plan();
+    large.resize(MAX_HELD_DRAWING as usize + 1, b'\n');
+    let dir = TempDir::new("reader-large-drawing-gone");
+    let path = dir.join("plan.dxf");
+    let params = json!({"path": path.to_string_lossy(), "dxf": {"fit": true}});
+    let placed = |gone: bool, given: bool| {
+        std::fs::write(&path, &large).unwrap();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let job = s.prepare_place(&params).unwrap();
+        // The import options give the file they read, and any other place opens it by its path.
+        let job = if given { job.with_file(std::sync::Arc::new(OpenFile::open(&path).unwrap())) } else { job };
+        let read = job.read().unwrap();
+        s.execute("artboard.setProps", &json!({"index": 0, "width": 1200, "height": 800})).unwrap();
+        if gone {
+            std::fs::remove_file(&path).unwrap();
+        }
+        let r = s.place_read(read).unwrap();
+        let notes = r["warnings"].as_array().map_or(0, |w| w.iter().filter(|w| *w == crate::cmd::place::KEPT_FILES).count());
+        (notes, serde_json::to_value(&s.doc().unwrap().doc.layers).unwrap())
+    };
+    let (none, there) = placed(false, false);
+    let (one, gone) = placed(true, false);
+    assert_eq!((none, one), (0, 1));
+    assert_eq!(gone, there);
+    // The file that was given is still the one that is open.
+    assert_eq!(placed(true, true), (0, there));
+}
+
+/// A plot and a metafile larger than Place holds stay on disk, and come in as from memory, a plot that is
+/// read again for the object it replaces and one whose first bytes are all prolog too.
+#[test]
+fn a_large_plot_or_metafile_is_placed_from_disk_as_from_memory() {
+    let (dir, plot) = plot_file(1 << 20);
+    let plot = std::fs::read(plot).unwrap();
+    let after_prolog = [plot_prolog(HEAD).as_bytes(), &plot].concat();
+    for (id, bytes) in metafiles().into_iter().chain([("plt", plot), ("prn", after_prolog)]) {
+        assert!(bytes.len() as u64 > MAX_HELD_DRAWING, "{id}: {} bytes", bytes.len());
+        let name = format!("art.{id}");
+        let path = dir.join(&name);
+        std::fs::write(&path, &bytes).unwrap();
+        for replace in [false, true] {
+            let placed = |mut p: Value| {
+                let mut s = Session::new();
+                s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+                if replace {
+                    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+                    p["replace"] = json!(true);
+                }
+                let read = read_whole(&mut s, "file.place", p);
+                let doc = &s.doc().unwrap().doc;
+                (read, doc.node_count(), serde_json::to_value(&doc.layers).unwrap())
+            };
+            let (read, objects, disk) = placed(json!({"path": path.to_string_lossy()}));
+            assert_eq!(read, [""; 0], "{id}, replace {replace}");
+            // The layer, the group and at least the two lines of the plot.
+            assert!(objects > 3, "{id}: {objects}");
+            let (_, _, memory) = placed(json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&bytes)}));
+            assert_eq!(disk, memory, "{id}, replace {replace}");
+        }
+    }
+}
+
+/// A plot with a long prolog that no longer fits where the artboard moved is refused, not placed as it was
+/// first read.
+#[test]
+fn a_plot_with_a_long_prolog_that_does_not_fit_when_read_again_is_refused() {
+    let dir = TempDir::new("reader-prolog-again");
+    let path = dir.join("part.prn");
+    let write = |plot: &str| std::fs::write(&path, plot_prolog(HEAD) + plot).unwrap();
+    write("IN;SP1;PD1016,0;");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let read = s.prepare_place(&json!({"path": path.to_string_lossy()})).unwrap().read().unwrap();
+    // About 708,661 pt square, which extends past the canvas at the moved artboard.
+    write("IN;SP1;PA0,0;PD10000000,10000000;PU;");
+    s.execute("artboard.setProps", &json!({"index": 0, "x": 3899850, "y": -100})).unwrap();
+    let nodes = s.doc().unwrap().doc.node_count();
+    let refused = s.place_read(read).unwrap_err().to_string();
+    assert!(refused.contains("no art to place"), "{refused}");
+    assert_eq!(s.doc().unwrap().doc.node_count(), nodes);
+}
+
+/// A file larger than Place holds for each reader that takes parts of one: its name, and the file.
+fn large_files() -> Vec<(&'static str, Vec<u8>)> {
+    let long = "x".repeat(MAX_HELD_DRAWING as usize);
+    let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="90" height="70"><path d="M0 0H9V9Z"/><desc>{long}</desc></svg>"#);
+    let eps = format!(
+        "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n10 10 30 30 rectfill\nshowpage\n{}%%EOF\n",
+        "%x\n".repeat(30_000)
+    );
+    let samples = [90u8, 20, 200].repeat(300 * 300);
+    let picture = craft_image_codecs::Image::from_u8(300, 300, craft_image_codecs::ChannelLayout::Rgb, samples).unwrap();
+    let tiff = craft_image_codecs::encode(&picture, craft_image_codecs::Format::Tiff, &Default::default()).unwrap();
+    let mut files = vec![
+        ("art.bmp", noisy_bmp(200)),
+        ("art.pcx", pcx_with_palette(|i| [i, 0, 255 - i])),
+        ("art.pxr", pixar_picture()),
+        ("art.tif", tiff),
+        ("art.pdf", pdf_with_images(1200)),
+        ("art.eps", eps.into_bytes()),
+        ("art.svg", svg.into_bytes()),
+        ("art.fh8", vectorcraft_freehand::synth::placed_image(&noisy_bmp(200), 8)),
+        ("art.cdr", zipped_drawing()),
+        ("art.txt", b"some words\n".repeat(6000)),
+    ];
+    files.extend(images_with_other_data().into_iter().map(|(_, name, file)| (name, file)));
+    files
+}
+
+/// A file of any format larger than Place holds stays on disk, for the reader that File › Open uses to take
+/// parts of it, and comes in as from memory.
+#[test]
+fn a_large_file_of_each_format_is_placed_from_disk_as_from_memory() {
+    let dir = TempDir::new("place-large");
+    for (name, bytes) in large_files() {
+        assert!(bytes.len() as u64 > MAX_HELD_DRAWING, "{name}: {} bytes", bytes.len());
+        let path = dir.join(name);
+        std::fs::write(&path, &bytes).unwrap();
+        // The last page that each file has.
+        let page = if name == "art.pdf" { json!({"link": false, "page": 2}) } else { json!({"link": false}) };
+        let from_disk = merged(json!({"path": path.to_string_lossy()}), &page);
+        let placed = |p: Value| {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+            let read = read_whole(&mut s, "file.place", p);
+            let doc = &s.doc().unwrap().doc;
+            assert_eq!(s.doc().unwrap().selection.objects.len(), 1, "{name}: one object is placed");
+            let images: Vec<_> = doc.images.iter().map(|(key, blob)| (key.clone(), blob.bytes.to_vec())).collect();
+            (read, serde_json::to_value(&doc.layers).unwrap(), images)
+        };
+        let (read, objects, images) = placed(from_disk.clone());
+        assert_eq!(read, [""; 0], "{name}");
+        let data = vectorcraft_format::base64_encode(&bytes);
+        let (_, held, held_images) = placed(merged(json!({"name": name, "dataBase64": data}), &page));
+        assert_eq!(objects, held, "{name}");
+        assert!(images == held_images, "{name}: the images differ");
+
+        let file = std::sync::Arc::new(OpenFile::open(&path).unwrap());
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        assert!(s.prepare_place(&from_disk).unwrap().with_file(file.clone()).read().is_ok(), "{name}");
+        // The text file and the TIFF with one image are decoded as whole files.
+        assert_eq!(file.is_held_whole(), matches!(name, "art.txt" | "art.tif"), "{name}");
+        assert_eq!(read_whole(&mut Session::new(), "file.place.info", from_disk), [""; 0], "{name}");
+    }
+}
+
+/// An image placed from disk is linked to its file as one placed from memory is. A linked document holds its
+/// whole file, however large.
+#[test]
+fn large_images_and_documents_placed_from_disk_keep_their_links() {
+    let dir = TempDir::new("place-linked");
+    let (_dir, native) = native_file("art.vectorcraft", MAX_HELD_DRAWING as usize);
+    let mut files = large_files();
+    files.retain(|(name, _)| matches!(*name, "art.bmp" | "art.tif" | "art.pdf" | "art.eps"));
+    files.push(("art.png", image_file(image::ImageFormat::Png, HEAD + 1000)));
+    files.push(("art.vectorcraft", std::fs::read(native).unwrap()));
+    for (name, bytes) in files {
+        assert!(bytes.len() as u64 > MAX_HELD_DRAWING, "{name}: {} bytes", bytes.len());
+        let path = dir.join(name).to_string_lossy().into_owned();
+        std::fs::write(&path, &bytes).unwrap();
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let completed = std::rc::Rc::new(std::cell::Cell::new(0));
+        let reported = completed.clone();
+        let sink: ProgressSink = std::rc::Rc::new(move |read, total, what| {
+            if what == READ_STEP && read == total {
+                reported.set(reported.get() + 1);
+            }
+        });
+        let read = scope(&CancelToken::new(), Some(sink), || read_whole(&mut s, "file.place", json!({"path": path})));
+        if name == "art.tif" {
+            // One read and the final file checks report completion. Hashing from disk would report it for each chunk read.
+            assert!((1..=4).contains(&completed.get()), "{} completion reports for {name}", completed.get());
+        }
+        let st = s.doc().unwrap();
+        let [id] = st.selection.objects[..] else { panic!("{name}: one object is placed") };
+        let link = match &st.doc.node(id).unwrap().kind {
+            NodeKind::Image(image) => {
+                assert_eq!(read, [""; 0], "{name}");
+                image.link.clone().unwrap()
+            }
+            NodeKind::PlacedDocument(placed) => {
+                assert_eq!(read, [path.as_str()], "{name}");
+                placed.link.clone()
+            }
+            _ => panic!("{name}: not linked"),
+        };
+        let whole = crate::cmd::links::link_info(&path, &bytes);
+        assert_eq!((link.path, link.size, link.hash), (whole.path, whole.size, whole.hash), "{name}");
+    }
+}
+
+#[test]
+fn linked_image_place_info_reads_less_than_half_the_file() {
+    let dir = TempDir::new("place-info-linked");
+    let path = dir.join("art.jp2");
+    let bytes = [JP2, &boxed(b"free", &vec![0; OTHER_DATA])].concat();
+    std::fs::write(&path, &bytes).unwrap();
+    let reported = std::rc::Rc::new(std::cell::RefCell::new(vec![]));
+    let seen = reported.clone();
+    let sink: ProgressSink = std::rc::Rc::new(move |read, _, what| {
+        if what == READ_STEP {
+            seen.borrow_mut().push(read);
+        }
+    });
+    let p = json!({"path": path.to_string_lossy(), "link": true});
+    let files = scope(&CancelToken::new(), Some(sink), || read_whole(&mut Session::new(), "file.place.info", p));
+    assert!(files.is_empty());
+    let reported = reported.take();
+    let end = bytes.len() as u64;
+    assert_eq!(reported.last(), Some(&end));
+    assert!(reported.iter().copied().filter(|&read| read < end).all(|read| read < end / 2), "{reported:?}");
+}
+
+/// A large DCS file is an error without its link, as a small one is.
+#[test]
+fn a_large_dcs_file_is_not_placed_without_its_link() {
+    let dir = TempDir::new("place-dcs");
+    let head = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 9 9\n%%CyanPlate: art.C\n%%EndComments\n0 0 9 9 rectfill\n";
+    let path = dir.join("art.eps").to_string_lossy().into_owned();
+    std::fs::write(&path, format!("{head}{}", "%x\n".repeat(30_000))).unwrap();
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let nodes = s.doc().unwrap().doc.node_count();
+    let refused = s.execute("file.place", &json!({"path": path, "link": false})).unwrap_err().to_string();
+    assert!(refused.contains(crate::cmd::place::dcs::LINK_ONLY), "{refused}");
+    assert_eq!(s.doc().unwrap().doc.node_count(), nodes);
+}
+
+/// An image, a picked page and an image linked to its file place nothing when the file changes during their
+/// read.
+#[test]
+fn a_large_file_that_changes_while_it_is_placed_places_nothing() {
+    let dir = TempDir::new("place-changed");
+    let files = [
+        ("art.bmp", noisy_bmp(1100), json!({"link": false})),
+        ("art.pdf", pdf_with_images(1200), json!({"link": false, "page": 1})),
+        ("linked.bmp", noisy_bmp(1100), json!({})),
+    ];
+    for (name, bytes, options) in files {
+        let path = dir.join(name);
+        std::fs::write(&path, bytes).unwrap();
+        let place = merged(json!({"path": path.to_string_lossy()}), &options);
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let nodes = s.doc().unwrap().doc.node_count();
+        let change = move || std::fs::File::options().write(true).open(&path).unwrap().set_len(1 << 10).unwrap();
+        let placed = scope(&CancelToken::new(), Some(at_first_read(change)), || s.execute("file.place", &place));
+        assert_eq!(placed.unwrap_err().to_string(), SourceError::Changed.to_string(), "{name}");
+        assert_eq!(s.doc().unwrap().doc.node_count(), nodes, "{name}");
+    }
+}
+
+/// A plot that changes while Place reads it from disk places nothing.
+#[test]
+fn a_large_plot_that_changes_while_it_is_placed_places_nothing() {
+    let (_dir, path) = plot_file(3 << 20);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let nodes = s.doc().unwrap().doc.node_count();
+    let changed = path.clone();
+    let change = move || std::fs::File::options().write(true).open(&changed).unwrap().set_len(1 << 20).unwrap();
+    let placed = scope(&CancelToken::new(), Some(at_first_read(change)), || s.execute("file.place", &json!({"path": path})));
+    assert_eq!(placed.unwrap_err().to_string(), SourceError::Changed.to_string());
+    assert_eq!(s.doc().unwrap().doc.node_count(), nodes);
+}
+
+/// A plot on disk that is gone when it has to be read again comes in as it was first read, with a note.
+#[test]
+fn a_large_plot_that_is_gone_when_it_is_read_again_is_placed_as_it_was_read() {
+    let (_dir, path) = plot_file(1 << 20);
+    let placed = |gone: bool| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        let read = s.prepare_place(&json!({"path": path, "replace": true})).unwrap().read().unwrap();
+        if gone {
+            std::fs::remove_file(&path).unwrap();
+        }
+        let r = s.place_read(read).unwrap();
+        let notes = r["warnings"].as_array().map_or(0, |w| w.iter().filter(|w| *w == crate::cmd::place::KEPT_FILES).count());
+        (notes, serde_json::to_value(&s.doc().unwrap().doc.layers).unwrap())
+    };
+    let (none, there) = placed(false);
+    let (one, gone) = placed(true);
+    assert_eq!((none, one), (0, 1));
+    assert_eq!(gone, there);
+}
+
+#[test]
+fn a_large_plot_that_changes_during_the_replacement_read_is_an_error() {
+    let (_dir, path) = plot_file(3 << 20);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+    let nodes = s.doc().unwrap().doc.node_count();
+    let read = s.prepare_place(&json!({"path": path, "replace": true})).unwrap().read().unwrap();
+    let change = move || std::fs::File::options().write(true).open(&path).unwrap().set_len(1 << 20).unwrap();
+    let placed = scope(&CancelToken::new(), Some(at_first_read(change)), || s.place_read(read));
+    assert_eq!(placed.unwrap_err().to_string(), SourceError::Changed.to_string());
+    assert_eq!(s.doc().unwrap().doc.node_count(), nodes);
 }
 
 #[test]
@@ -1546,8 +2041,7 @@ fn an_image_file_that_changes_or_is_canceled_while_it_is_read_opens_no_document(
     }
 }
 
-/// An RGB or gray TIFF on disk isn't read whole, and a CMYK one, whose image keeps the file, is read into
-/// one buffer. All of them open as they do from memory, with the same question about their profile.
+/// Single-image TIFFs are read whole and open as they do from memory, with the same profile information.
 #[test]
 fn a_tiff_opens_from_disk_as_from_memory() {
     use craft_image_codecs::ChannelLayout as L;
@@ -1578,7 +2072,7 @@ fn a_tiff_opens_from_disk_as_from_memory() {
             };
             assert_eq!(asked, expected, "{layout:?}");
         }
-        assert_eq!(file.is_held_whole(), layout.is_cmyk(), "{layout:?}");
+        assert!(file.is_held_whole(), "{layout:?}");
         if layout == L::Cmyk {
             let image = read.doc.images.values().next().unwrap();
             assert!(std::ptr::eq(image.bytes.as_slice(), source.whole().unwrap().head()), "one buffer");
@@ -1604,7 +2098,7 @@ fn an_rgb_tiff_reports_a_cmyk_profile_left_out_from_disk_and_memory() {
     let file = OpenFile::open(&path).unwrap();
     let disk = load_source_with(&name, reader::Source::File(&file), &LoadOptions::default()).unwrap();
     let memory = load_with(&name, &bytes, &LoadOptions::default()).unwrap();
-    assert!(!file.is_held_whole());
+    assert!(file.is_held_whole());
     assert_eq!((disk.icc_left_out, memory.icc_left_out), (true, true));
 }
 

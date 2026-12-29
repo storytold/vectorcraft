@@ -1048,11 +1048,14 @@ impl Session {
         });
         let new_type_attrs = crate::cmd::newtype::in_setup(st, &st.new_type_attrs);
         let fit_bounds = |id| st.clicked_art_bounds(doc, id);
+        let step_undone = |step| st.history.undone(step);
         let cx = ToolContext {
             doc,
             ruler_origin: doc.ruler_origin_for(view.artboard),
             ruler_ticks: view.ruler_ticks,
             revision: (st.uid, shown.map_or(st.revision, |shown| shown.revision)),
+            undo_step: st.history.undo.last().map_or(0, crate::HistoryEntry::origin),
+            step_undone: Some(&step_undone),
             deferred_text_preview: st.interaction.as_ref().is_some_and(|it| {
                 it.label == "Typing"
                     && std::sync::Arc::ptr_eq(&it.doc, &st.doc)
@@ -1078,6 +1081,7 @@ impl Session {
             snap_to_slices: self.prefs.snap_to_slices && !self.menu.slices_hidden,
             guides: view.guides && !self.menu.guides_locked,
             guides_visible: view.guides,
+            allow_snapping,
             hide_templates: view.hide_templates,
             snap_to_grid: allow_snapping && view.snap_to_grid,
             show_bbox: view.show_bbox,
@@ -1116,6 +1120,7 @@ impl Session {
             slices_hidden: self.menu.slices_hidden,
             slices_locked: self.menu.slices_locked,
             auto_add_delete: !self.prefs.disable_auto_add_delete,
+            ease_arc_ends: self.prefs.ease_arc_ends,
             select_new_art: self.prefs.select_newly_drawn_objects,
             select_width_edited_paths: self.prefs.select_width_edited_paths,
             width_start_arrow: self.prefs.width_tool_start_arrow,
@@ -1137,8 +1142,10 @@ impl Session {
             snap_tolerance: self.prefs.snap_to_point_tolerance,
             handles_multiple: self.prefs.show_handles_multiple_anchors,
             cmd_drag_scales_handles: self.prefs.cmd_drag_scales_handles,
+            arrow_keys_move_handles: self.prefs.arrow_keys_move_handles,
             alt_drag_keeps_copy: self.prefs.alt_drag_keeps_copy,
             copy_shown: st.interaction.as_ref().is_some_and(|it| it.copy_shown),
+            reflect_drag_draws_axis: self.prefs.reflect_drag_draws_axis,
             corner_widget_max_angle: self.prefs.hide_corner_widget_above,
             move_locked_with_artboard: self.prefs.move_locked_with_artboard,
             pen_rubber_band: self.prefs.pen_rubber_band,
@@ -2558,6 +2565,7 @@ impl Session {
     /// Has the active tool started something that Escape ends while no button is pressed (see
     /// `Tool::ends_on_escape`)?
     pub fn tool_ends_on_escape(&mut self, view: ViewInfo) -> bool {
+        self.tell_tool_history_moved();
         self.with_tool_cx(view, |t, cx| t.ends_on_escape(cx))
     }
 
@@ -2582,6 +2590,33 @@ impl Session {
         vectorcraft_tools::distort::perspective::grid_overlays_in(&d.doc, 1.0 / view.zoom.max(1e-9), place)
     }
 
+    /// The outlines of the art a drag of the active tool transforms, where the canvas drew it before
+    /// the drag, while the tool asks for them ([`Tool::shows_original`]): the objects selected whole
+    /// and the paths with selected anchors. None while no preview has moved the art, as with Real-time
+    /// Drawing off, where it stays in place until the release, or with an object selected in a symbol
+    /// instance's art, which stays where it is. They are kept for as long as the previews start from
+    /// the same document.
+    fn original_outlines(&mut self) -> Option<Overlay> {
+        let kept = self.original_outlines.take();
+        let st = self.active().filter(|_| self.tool.shows_original())?;
+        let it = st.interaction.as_ref().filter(|it| it.preview.is_some() && !it.preview_queued && !std::sync::Arc::ptr_eq(&it.doc, &st.doc))?;
+        let snapshot = (st.uid, it.revision);
+        let outlines = kept.filter(|o| o.snapshot == snapshot).unwrap_or_else(|| {
+            let mut ids = it.selection.whole();
+            ids.extend(it.selection.anchors.keys());
+            let paths = outlines_of(&it.doc, &ids).into();
+            let revision = crate::cmd::globaledit::next_outlines_revision();
+            OriginalOutlines { snapshot, overlay: Overlay::Outlines { paths, color: FEEDBACK, revision } }
+        });
+        let overlay = outlines.overlay.clone();
+        self.original_outlines = Some(outlines);
+        Some(overlay)
+    }
+
+    /// What the canvas draws over the document in `view`: the active tool's own marks, the perspective
+    /// grid, guides and Global Edit highlights, the outlines of a preview that Real-time Drawing off
+    /// holds back, and the outlines of the art as it was, for a drag that asks for them
+    /// ([`Tool::shows_original`]).
     pub fn overlays(&mut self, view: ViewInfo) -> Vec<Overlay> {
         // The Blend tool's first pick is not marked after an edit that dropped it.
         self.tell_tool_history_moved();
@@ -2590,7 +2625,8 @@ impl Session {
             .as_ref()
             .filter(|(cmd, _)| self.measures_free_transform_box(cmd))
             .and_then(|(cmd, p)| self.deferred_feedback(cmd, p)?.transform_box.map(|(bx, _)| bx));
-        let mut v = self.with_tool_cx(view, |t, cx| t.overlays(&ToolContext { deferred_box, ..*cx }));
+        let mut v: Vec<Overlay> = self.original_outlines().into_iter().collect();
+        v.extend(self.with_tool_cx(view, |t, cx| t.overlays(&ToolContext { deferred_box, ..*cx })));
         if let Some(hover) = self.borrowed_handle_hover
             && self.prefs.allow_snapping
             && hover.key == self.hover_key(&hover.key.mods)
@@ -2638,6 +2674,7 @@ impl Session {
     /// The pointer the active tool shows at `p`. With Cmd held, the pointer of the selection tool a
     /// press would borrow ([`Self::lend_selection_tool`]).
     pub fn cursor(&mut self, p: Point, mods: Mods, view: ViewInfo) -> Cursor {
+        self.tell_tool_history_moved();
         if self.borrowed_handle_hover.is_some_and(|hover| {
             hover.key != self.hover_key(&mods) || hover.pointer != p || hover.view != view || hover.widget != self.prefs.perspective_widget
         }) {
@@ -3528,7 +3565,10 @@ impl Session {
                     if cmd == "text.paste" {
                         self.with_tool_cx(self.last_view, |t, cx| t.notify(cx, "text.pasteStarts"));
                     }
-                    let result = self.execute(&cmd, &p)?;
+                    let outer = self.set_drawn_by_hand(true);
+                    let result = self.execute(&cmd, &p);
+                    self.set_drawn_by_hand(outer);
+                    let result = result?;
                     ui.extend(warnings_of(&result));
                     let caret = result["caret"].as_u64().and_then(|caret| usize::try_from(caret).ok());
                     pasted = place.zip(caret).map(|((id, before), caret)| (id, before + caret)).or(pasted);
@@ -3824,6 +3864,22 @@ pub(crate) fn keep_selection_on_shape_draw(cmd: &str, params: &mut Value) -> boo
     }
 }
 
+/// Take the `select: false` of [`keep_selection_on_shape_draw`] out of the params of a drawing
+/// command, flat or in perspective: it selects what it draws again.
+pub(crate) fn select_on_shape_draw(cmd: &str, params: &mut Value) {
+    let in_perspective = cmd == "perspective.draw";
+    let draw = if in_perspective { params["command"].as_str().unwrap_or_default() } else { cmd };
+    if !draws_selectable_art(draw) {
+        return;
+    }
+    let fields = if in_perspective { params.get_mut("params") } else { Some(params) };
+    if let Some(Value::Object(fields)) = fields
+        && fields.get("select") == Some(&Value::Bool(false))
+    {
+        fields.remove("select");
+    }
+}
+
 /// What the canvas shows for a deferred preview: see [`Session::deferred_transform_box`].
 pub(crate) struct DeferredFeedback {
     cmd: String,
@@ -3850,8 +3906,23 @@ fn outlines_for_selection(doc: &vectorcraft_doc::Document, selection: &Selection
         vec![]
     };
     let objects = if named.is_empty() { &selection.objects } else { &named };
+    outlines_of(doc, objects).into_iter().map(|path| Overlay::Path { path, color: FEEDBACK, width: 1.0, dashed: false }).collect()
+}
+
+/// The outlines of the outermost listed objects where the canvas draws them, a group's members each
+/// with their own, or the bounds of them all past [`FEEDBACK_MAX_POINTS`].
+fn outlines_of(doc: &vectorcraft_doc::Document, objects: &[NodeId]) -> Vec<craft_geom::BezPath> {
+    let objects = vectorcraft_doc::hit::outermost(doc, objects);
+    let doc = vectorcraft_doc::hit::drawn_document(doc, objects.iter().copied());
     let nodes = objects.iter().filter_map(|&id| doc.node(id));
-    let outlines = vectorcraft_render::drawn_outlines(doc, nodes, FEEDBACK_MAX_POINTS)
-        .unwrap_or_else(|| doc.bounds_of(objects, true).map(|b| craft_geom::shapes::rectangle(b).to_bezpath()).into_iter().collect());
-    outlines.into_iter().map(|path| Overlay::Path { path, color: FEEDBACK, width: 1.0, dashed: false }).collect()
+    vectorcraft_render::drawn_outlines(&doc, nodes, FEEDBACK_MAX_POINTS)
+        .unwrap_or_else(|| doc.bounds_of(&objects, true).map(|b| craft_geom::shapes::rectangle(b).to_bezpath()).into_iter().collect())
+}
+
+/// The outlines of what the active tool's drag transforms, as it was before the drag
+/// ([`Session::original_outlines`]).
+pub(crate) struct OriginalOutlines {
+    /// The document, and the revision of the snapshot the previews start from.
+    snapshot: (u64, u64),
+    overlay: Overlay,
 }

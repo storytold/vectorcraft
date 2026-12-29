@@ -32,7 +32,7 @@ use super::compose::{
 };
 use super::files::{Files, Holds, unread_warning};
 use super::options::FlattenOptions;
-use super::replaced::{FlattenedArt, ReplacedArt};
+use super::replaced::{ClipArea, FlattenedArt, ReplacedArt};
 use super::report::{LayerGroup, flattenable};
 use super::underlap::{SharedEdges, alphas, image_underlap, underlap};
 use super::{
@@ -705,6 +705,7 @@ fn plan_keeping(
     note_regions: Option<&[Rect]>,
     preserve_source_order: bool,
 ) -> Result<(Plan, Vec<(NodeId, Rect)>)> {
+    let _source_fonts = vectorcraft_doc::placed_document::PlacedCompositeFonts::enter(!src.composite_fonts.is_empty());
     let tmp = isolated_doc(src, roots.iter().filter_map(|id| src.node(*id).cloned()).collect());
     let tmp = tmp.with_open_fills_hidden();
     let mut tmp = crate::plates::with_brush_art(&tmp).into_owned();
@@ -1142,12 +1143,11 @@ fn changed_parts(erased: Vec<ReplacedArt>, regions: &Regions, image: Option<(&mu
     let changed = regions.iter().filter(|(_, fill)| fill.changes);
     parts.extend(changed.filter_map(|(path, _)| ReplacedArt::filling(path.clone(), FillRule::NonZero)));
     if let Some((area, raster)) = image {
-        let painted = raster.painted.clone().map(Arc::new);
-        let art = std::mem::take(&mut area.replaced).into_iter();
-        parts.extend(art.filter_map(|art| match &painted {
-            Some(painted) => art.inside(painted, FillRule::NonZero),
-            None => Some(art),
-        }));
+        let art = std::mem::take(&mut area.replaced);
+        parts.extend(match raster.painted.clone() {
+            Some(painted) => ClipArea::new(painted, FillRule::NonZero).cut(art),
+            None => art,
+        });
     }
     parts
 }
@@ -2896,7 +2896,8 @@ fn split<const N: usize>(
 /// objects that meet there ([`SharedPixels::mend`](super::underlap::SharedPixels::mend)). An opaque image in a CMYK document holds the art's ink
 /// amounts (a CMYK TIFF), so its CMYK colours keep their numbers (#2160). So does one
 /// of [`FlattenOptions::ink_images`], clipped to the pixels the art covers; other images are PNGs.
-/// Fails on cancellation or when the image can't be encoded. The image holds the Rasterize band
+/// Fails on cancellation, when the image can't be encoded, or when live objects and effects make more
+/// of the art than [`RASTER_ART`]. The image holds the Rasterize band
 /// fallbacks drawn while it was made ([`vectorcraft_render::give_band_fallbacks`]).
 pub fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Option<Around>, o: &FlattenOptions) -> Result<Raster> {
     let around = around.unwrap_or_default();
@@ -2916,7 +2917,11 @@ pub fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around:
 /// [`render_raster`] without noting its Rasterize band fallbacks.
 fn draw_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around, o: &FlattenOptions) -> Result<Raster> {
     let gapped = around.gapped;
+    let left_out = vectorcraft_render::made_art_left_out();
     let (mut raster, coverage_bands) = draw_image(doc, art, rect, ppi, around, o)?;
+    if vectorcraft_render::made_art_left_out() != left_out {
+        return Err(EngineError::Other(TOO_MANY_LIVE_OBJECTS.into()));
+    }
     if gapped {
         raster.painted = painted_pixels(doc, art, rect, ppi, coverage_bands, o)?;
     }
@@ -2973,6 +2978,7 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
         background: (!o.preserve_alpha).then_some([255; 4]),
         skip_templates: true,
         rasterize_bands: true,
+        made_art: Some(raster_art()),
         ..Default::default()
     };
     // The pixels on edges shared with regions.
@@ -3208,7 +3214,13 @@ fn prints_spots(doc: &Document, art: &Node, spots: &FlattenedSpots, region: Rect
     };
     let scale = scale.min(2.0);
     let draw = |d: &Document, art: Node, region: Rect, scale: f64, anti_alias: vectorcraft_render::AntiAlias| {
-        let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), skip_templates: true, anti_alias, ..Default::default() };
+        let opts = vectorcraft_render::RenderOptions {
+            background: Some([255; 4]),
+            skip_templates: true,
+            anti_alias,
+            made_art: Some(raster_art()),
+            ..Default::default()
+        };
         let drawn = vectorcraft_render::Renderer::new().render_region_with(&isolated_doc(d, vec![art]), region, scale, &opts);
         vectorcraft_doc::cancel::check().map(|()| (spots::coverage(&drawn.pixels), drawn.width.max(1) as usize))
     };
@@ -3276,8 +3288,29 @@ fn undecoded_options(o: &FlattenOptions) -> vectorcraft_render::RenderOptions {
         background: (!o.preserve_alpha).then_some([255; 4]),
         skip_templates: true,
         rasterize_bands: true,
+        made_art: Some(raster_art()),
         ..Default::default()
     }
+}
+
+/// How much of the art that live objects and effects make a flattened image shows
+/// ([`vectorcraft_render::RenderOptions::made_art`]). Art that makes more is refused.
+const RASTER_ART: u64 = 1 << 25;
+
+#[cfg(not(test))]
+fn raster_art() -> u64 {
+    RASTER_ART
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`raster_art`] gives on this thread.
+    static RASTER_ART_LIMIT: Cell<u64> = const { Cell::new(RASTER_ART) };
+}
+
+#[cfg(test)]
+fn raster_art() -> u64 {
+    RASTER_ART_LIMIT.get()
 }
 
 /// Pixels per point of an image of `rect` at `ppi`: lower when the image would be larger than
@@ -3706,7 +3739,7 @@ pub fn expand_tiles_noting(doc: &Document, o: &FlattenOptions) -> Result<Option<
     let shown = d.layers.iter().filter(|l| draws(l) && !matches!(l.kind, NodeKind::Layer { template: true, .. }));
     let layers: Vec<NodeId> = shown.map(|l| l.id).collect();
     let (mut changed, mut tiles) = (0, HashSet::new());
-    let budget = vectorcraft_doc::live::MAX_GENERATED;
+    let budget = vectorcraft_doc::live::max_generated();
     for id in layers {
         changed += on_copy(|| crate::expand::expand_transparent_image_patterns_noting(&mut d, id, keys, &colorize, budget, &mut tiles))?;
     }
@@ -8134,6 +8167,50 @@ mod tests {
             }
         }
         assert!(render_raster(&d, &[n], Rect::new(0.0, 0.0, 10.0, 10.0), 72.0, None, &Default::default()).is_ok());
+    }
+
+    /// An image of live art that makes more than [`RASTER_ART`] is refused, whichever way the image is
+    /// drawn. The same limit leaves the document's own art alone.
+    #[test]
+    fn an_image_of_live_art_past_the_limit_is_refused() {
+        use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+        use vectorcraft_doc::{Appearance, Effect};
+
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                RASTER_ART_LIMIT.set(RASTER_ART);
+            }
+        }
+
+        let d = Document::new(100.0, 100.0);
+        let region = Rect::new(0.0, 0.0, 100.0, 40.0);
+        let square = |id: u64, x: f64| {
+            Node::path(
+                NodeId(id),
+                shapes::rectangle(Rect::new(x, 10.0, x + 10.0, 20.0)),
+                Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+            )
+        };
+        let keys = [(1, 0.0), (2, 80.0)].map(|(id, x)| {
+            let mut key = square(id, x);
+            let copies = Effect { id: "distort.transform".into(), params: json!({"moveV": 1, "copies": 8}), visible: true };
+            key.appearance.effects.push(copies);
+            Arc::new(key)
+        });
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(10), ..Default::default() });
+        let live = Node { opacity: 0.5, ..Node::new(NodeId(3), NodeKind::Blend { children: keys.to_vec(), spec }) };
+        let plain = Node { opacity: 0.5, ..square(4, 40.0) };
+        let _restore = Restore;
+        for preserve_alpha in [false, true] {
+            let o = FlattenOptions { preserve_alpha, ..Default::default() };
+            let draw = |n: &Node| render_raster(&d, std::slice::from_ref(n), region, 72.0, None, &o).map(|_| ());
+            RASTER_ART_LIMIT.set(RASTER_ART);
+            draw(&live).unwrap();
+            RASTER_ART_LIMIT.set(100);
+            assert_eq!(draw(&live).unwrap_err().to_string(), TOO_MANY_LIVE_OBJECTS, "preserve alpha: {preserve_alpha}");
+            draw(&plain).unwrap();
+        }
     }
 
     /// Raster coverage and plain art keep the region of a clipping path that holds a placed document

@@ -9478,6 +9478,53 @@ fn image_trace_refuses_an_unknown_setting() {
     }
 }
 
+/// The `enlarge` setting of a recorded trace, a saved preset, a preset file or an object is left out without a warning,
+/// and a setting that never existed beside it is still an error.
+#[test]
+fn image_trace_leaves_out_the_removed_enlarge_setting() {
+    let clean = |s: &Session, r: &Value| {
+        assert_eq!((&r["warnings"], r.get("enlarge")), (&json!([]), None), "{r}");
+        let stored = node(s, NodeId(r["id"].as_u64().unwrap())).extras().trace.clone().unwrap();
+        assert_eq!((stored["params"].get("enlarge"), &stored["params"]["noise"]), (None, &json!(40)), "{stored}");
+    };
+    let mut s = session();
+    let img = image_doc(&mut s);
+    // A step an action or the journal recorded: its params, and the settings its saved preset had.
+    let recorded = json!({"id": img.0, "params": {"enlarge": true, "noise": 40}});
+    let r = s.execute("imageTrace.make", &recorded).unwrap();
+    clean(&s, &r);
+    s.execute("edit.undo", &json!({})).unwrap();
+    let recorded = json!({"id": img.0, "preset": "Gone", "savedPreset": {"enlarge": true, "noise": 40}});
+    let r = s.execute("imageTrace.make", &recorded).unwrap();
+    clean(&s, &r);
+    // An object that holds the setting is traced again.
+    let id = NodeId(r["id"].as_u64().unwrap());
+    let st = s.active_mut().unwrap();
+    let object = Arc::make_mut(&mut st.doc).node_mut(id).unwrap();
+    object.extras_mut().trace.as_mut().unwrap()["params"]["enlarge"] = json!(true);
+    let r = s.execute("imageTrace.make", &json!({"id": id.0, "params": {"enlarge": true, "noise": 40}})).unwrap();
+    clean(&s, &r);
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("imageTrace.makeAndExpand", &json!({"id": img.0, "params": {"enlarge": false}})).unwrap();
+
+    // A saved preset, in a command, in the preferences and in a preset file.
+    let mut s = session();
+    s.execute("imageTrace.presets.save", &json!({"name": "Saved", "params": {"enlarge": true, "noise": 40}})).unwrap();
+    let mut prefs = s.prefs.to_json();
+    prefs["tracePresets"][0]["params"]["enlarge"] = json!(true);
+    let prefs: Prefs = serde_json::from_value(prefs).unwrap();
+    assert_eq!(prefs.trace_presets, s.prefs.trace_presets);
+    let file = json!({"format": "vctracepresets", "version": 1, "presets": [{"name": "File", "params": {"enlarge": true, "noise": 40}}]});
+    let r = s.execute("imageTrace.presets.import", &json!({"data": file.to_string()})).unwrap();
+    assert_eq!(r, json!({"imported": ["File"], "replaced": [], "skipped": []}));
+    assert_eq!(s.trace_preset("File").unwrap().params, s.trace_preset("Saved").unwrap().params);
+
+    let img = image_doc(&mut s);
+    let e = s.execute("imageTrace.make", &json!({"id": img.0, "params": {"enlarge": true, "enlarged": true}})).unwrap_err().to_string();
+    assert!(e.contains("unknown parameter `enlarged`") && !e.contains("`enlarge`"), "{e}");
+}
+
 /// A preset's settings, as imageTrace.presets lists them, trace when passed back whole, and the
 /// trace keeps them: a preset with an enhanced version, both ways, and a preset without one.
 #[test]

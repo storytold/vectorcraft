@@ -5,7 +5,7 @@
 use std::collections::HashSet;
 
 use serde_json::{Value, json};
-use vectorcraft_doc::live::MAX_GENERATED;
+use vectorcraft_doc::live::max_generated;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind};
 use vectorcraft_flatten::own_paint::{PaintScope, collect_reaching_paint, is_replaced_live, kept_under, painted_roots, put_painted, repeats_sampled};
 pub(super) use vectorcraft_flatten::own_paint::{before_placed, is_placed};
@@ -108,7 +108,7 @@ impl Kept {
             // The placed documents left are those that stay, in copies too.
             Step::LiveObjects => is_placed(n) || repeats_sampled(n),
         };
-        let painted = painted_roots(d, &roots, MAX_GENERATED, &replaced);
+        let painted = painted_roots(d, &roots, max_generated(), &replaced);
         if !painted.is_empty() {
             s.edit("Expand", |d, _| put_painted(d, painted))?;
             // The art has strokes and fills to expand.

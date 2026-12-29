@@ -5,8 +5,10 @@ use super::document::{drawn_as, slot_of};
 use super::legacy_object::{LEGACY_TEXT, is_legacy_text, last_kept, legacy_data_end};
 use super::masks::weight_with_looks;
 use super::member_looks::{MemberLooks, Moves, PutBack};
+#[cfg(test)]
+use super::types::MAX_NODES;
 use super::types::{
-    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, MAX_DEPTH, MAX_NODES, MAX_TAG_TEXT, MAX_TAGS, ObjectState, Place, PluginEnded, SetFor,
+    BLENDS, FLIP, Frame, GRAPH_UNENDED, IGNORED, Kind, LockOrigins, MAX_DEPTH, MAX_TAG_TEXT, MAX_TAGS, ObjectState, Place, PluginEnded, SetFor,
     URL_TAG, default_black, line_width,
 };
 use super::{
@@ -215,7 +217,7 @@ impl<'a> Reader<'a> {
     /// its drawn look if a Calligraphic setting varies with the pen or an Art brush has two different
     /// pen widths and follows no width profile ([`Self::style_marker`]).
     fn pen_samples_op(&mut self) {
-        if !self.after_object || self.pen_samples.len() >= MAX_NODES {
+        if !self.after_object || self.pen_samples.len() >= self.node_room.most {
             return;
         }
         if let Some(n) = self.frames.last().and_then(|f| f.children.last()) {
@@ -462,7 +464,11 @@ impl<'a> Reader<'a> {
                 self.gs.hidden = Self::nums(&vals).last() == Some(&1.0);
                 self.says_hidden = true;
             }
-            "A" => self.gs.locked = Self::nums(&vals).last().is_some_and(|&v| v != 0.0),
+            "A" => {
+                self.gs.locked = Self::nums(&vals).last().is_some_and(|&v| v != 0.0);
+                self.lock_serial += 1;
+                self.gs.lock_origin = self.gs.locked.then_some(self.lock_serial);
+            }
             "XW" => self.state_marker(&vals, hidden, look_ended),
             // Gradients.
             "Bd" => self.gradient_def = GradientDef::begin(&vals, &mut self.names),
@@ -600,6 +606,9 @@ impl<'a> Reader<'a> {
         let ended = id.is_some() && look_ended == id;
         if name == crate::import::ai::envelope::PLUGIN {
             self.end_envelope();
+        } else if name == super::live_paint::PLUGIN && self.end_live_paint() {
+            // Its faces and edges are read, but the group's own style can't paint them.
+            self.partly_read.extend(id.filter(|_| ended));
         } else {
             // What the plug-in draws from its group isn't read.
             self.skip_if(shows);
@@ -781,6 +790,10 @@ impl<'a> Reader<'a> {
         let code = Self::nums(vals).last().copied();
         // An object's own state block ends `6 () XW`: an `Xy` after a mesh's end was the mesh's.
         if code == Some(6.0) && self.mesh_undo.take().is_some() {
+            self.layer_state = None;
+        }
+        // So was one after an object that is left out, whatever ends its block: only the layer's ends `7 () XW`.
+        if self.after_unread_object && code != Some(7.0) {
             self.layer_state = None;
         }
         match code {
@@ -1059,8 +1072,15 @@ impl<'a> Reader<'a> {
         // An object whose effects aren't all as its style has them isn't linked to that style.
         if left_out {
             self.warn(super::types::APPEARANCE_LEFT_OUT);
-        } else if !hidden && self.style_links.len() < MAX_NODES {
+        } else if !hidden && self.style_links.len() < self.node_room.most {
             self.style_links.push((id, style.to_string()));
+        }
+    }
+
+    /// An object's own state block ends `6 () XW` (a layer's `7 () XW`): an `Xy` before it isn't the layer's.
+    fn end_object_state(&mut self, code: f64) {
+        if code == 6.0 {
+            self.layer_state = None;
         }
     }
 
@@ -1081,10 +1101,7 @@ impl<'a> Reader<'a> {
         let after = art.map_or(object_read || ended.is_some(), |art| art.is_some());
         let art = art.flatten();
         let (slots, unsure) = art.unwrap_or_default();
-        // An object's own state block ends `6 () XW` (a layer's `7 () XW`): an `Xy` before it isn't the layer's.
-        if code == 6.0 {
-            self.layer_state = None;
-        }
+        self.end_object_state(code);
         self.put_compound_back(after && code == 1.0);
         let (type_copies, drawn_type) = if after { self.take_look_type(code, hidden) } else { (0, None) };
         // That look draws the frame too, where it shows ([`Reader::text_frame`]): the frame is painted
@@ -1194,7 +1211,10 @@ impl<'a> Reader<'a> {
         // its drawn look, which the brush may bend: it bends no art with a mask or effects
         // ([`super::super::brush::art_bends`]). A group that draws unlike its look is read with the
         // drawn looks of its members where it draws as its look with them.
-        let more = put_back.is_none() && appearance.as_ref().is_some_and(|ap| !is_reshaped_image(object, ap) && moves_more(object, ap));
+        let more = put_back.is_none()
+            && appearance.as_ref().is_some_and(|ap| {
+                !is_reshaped_image(object, ap) && (moves_more(object, ap) || scales_retained_members(object, ap, &self.inner_looks))
+            });
         if more {
             let layer = self.doc.alloc_id();
             let shared = Shared { patterns: &self.doc.patterns, images: &self.doc.images, brushes: &[], ppi: self.styles_ppi };
@@ -1296,7 +1316,7 @@ impl<'a> Reader<'a> {
                 let compared = compared_art(object, &ap, look, self.alpha_masked.contains(&object.id));
                 let fitted = shows_aligned_dashes(&ap);
                 let compared = compared.filter(|(_, needed)| self.envelope_checks >= *needed && (!fitted || self.dash_checks > 0));
-                let compared = compared.filter(|_| !crate::import::ai::envelope::copies_rows(&ap) || self.copy_checks.take(object, &ap));
+                let compared = compared.filter(|_| !crate::import::ai::envelope::draws_copies_of_rows(&ap) || self.copy_checks.take(object, &ap));
                 let compared = compared.filter(|_| holds_row_copies(object, &ap, (look, hidden), (ids, states)));
                 let alike = compared.is_some_and(|(bare, needed)| {
                     self.envelope_checks -= needed;
@@ -1379,7 +1399,10 @@ impl<'a> Reader<'a> {
             // Warped type is checked against its look once it is laid out. The look stands in for
             // the type only when it holds all that the object draws: not when it draws nothing or
             // draws type of its own, in its opacity masks too.
-            if slot_of(object.name.as_deref()).is_some() && crate::import::ai::envelope::warps(&appearance) && self.warped_type.len() < MAX_NODES {
+            if slot_of(object.name.as_deref()).is_some()
+                && crate::import::ai::envelope::warps(&appearance)
+                && self.warped_type.len() < self.node_room.most
+            {
                 let mut saved = with_looks_in_room(look.clone(), &self.masked_looks, &mut self.looks_room);
                 // When the object itself is on `%_` lines, every child of its look is too, so the
                 // look's own copies can't be told apart from the rest.
@@ -1422,7 +1445,7 @@ impl<'a> Reader<'a> {
                 self.member_looks.keep(&object, look);
             }
             // Linked to the style when the style list has its name ([`Reader::finish`]).
-            if self.style_links.len() < MAX_NODES {
+            if self.style_links.len() < self.node_room.most {
                 self.style_links.push((object.id, style.clone()));
             }
             let id = object.id;
@@ -1505,7 +1528,11 @@ impl<'a> Reader<'a> {
             hide_copies(look, &object, &st.effects, &self.own_states, &self.joined_hidden);
         }
         show_look_members(look, &self.own_states, &self.joined_hidden);
+        if object.locked && look.locked {
+            remove_inherited_look_locks(look, &self.lock_origins);
+        }
         let name = super::trace::look_name(&object, &mut self.trace_name).or(look.name.take());
+        self.lock_origins.replace(look.id, &object);
         stand_for(look, &object);
         look.name = name;
         super::perspective::take_plane(look, &object);
@@ -1750,6 +1777,24 @@ pub(super) fn stand_for(look: &mut Node, object: &Node) {
     look.visible = object.visible;
     look.locked = object.locked;
     take_attributes(look, object);
+}
+
+/// A locked fallback group takes the original object's lock. Its members keep only the locks
+/// they acquired independently within the look.
+fn remove_inherited_look_locks(look: &mut Node, origins: &LockOrigins) {
+    let Some(origin) = origins.origin(look.id) else { return };
+    clear_child_locks(look, origins, origin);
+}
+
+fn clear_child_locks(parent: &mut Node, origins: &LockOrigins, origin: u64) {
+    for child in parent.children_mut().into_iter().flatten() {
+        if child.locked && origins.origin(child.id) != Some(origin) {
+            continue;
+        }
+        let child = Arc::make_mut(child);
+        child.locked = false;
+        clear_child_locks(child, origins, origin);
+    }
 }
 
 /// The note, Show Center, URL and data (object tags) of `object` stay with the `look` that stands
@@ -2256,9 +2301,20 @@ fn item_shows(item: &AppearanceItem) -> bool {
 /// same ellipse by different points of it. Linear ones must also run the same way, to a few degrees,
 /// however short they are: past its ends, a ramp paints everything on either side of it.
 fn same_place(a: &vectorcraft_color::gradient::GradientPaint, b: &vectorcraft_color::gradient::GradientPaint) -> bool {
+    let length = |g: &vectorcraft_color::gradient::GradientPaint| g.geom.map_or(0.0, |geom| geom.length());
+    same_place_within(a, b, 1e-2 + 1e-4 * length(a).max(length(b)))
+}
+
+/// Compare against a fitted gradient before dropping an explicit placement. The tolerance covers
+/// the file matrix's coordinate rounding, including large-canvas scaling, without growing with
+/// the length of the gradient.
+pub(super) fn same_fitted_place(a: &vectorcraft_color::gradient::GradientPaint, b: &vectorcraft_color::gradient::GradientPaint) -> bool {
+    same_place_within(a, b, 1e-3)
+}
+
+fn same_place_within(a: &vectorcraft_color::gradient::GradientPaint, b: &vectorcraft_color::gradient::GradientPaint, within: f64) -> bool {
     let radial = a.gradient.kind != vectorcraft_color::gradient::GradientKind::Linear;
     let (Some(a), Some(b)) = (a.geom, b.geom) else { return a.geom.is_none() && b.geom.is_none() && a.angle == b.angle };
-    let within = 1e-2 + 1e-4 * a.length().max(b.length());
     let near = |p: craft_geom::Point, q: craft_geom::Point| (p - q).hypot() <= within;
     let focal = match (a.focal, b.focal) {
         (Some(p), Some(q)) => near(p, q),
@@ -2349,6 +2405,22 @@ fn moves_more(object: &Node, appearance: &Appearance) -> bool {
     slot_of(object.name.as_deref()).is_none()
         && appearance.effects.iter().any(crate::import::ai::style::moves_outline)
         && (twisted_stroke() || !moves_plainly(object, appearance.items.iter().any(|i| placed_paint(i.paint()))))
+}
+
+/// A retained member can be a filled stroke outline. An uneven scale, or one with Scale Strokes
+/// off, may move that outline differently from the stroke the file draws.
+fn scales_retained_members(object: &Node, appearance: &Appearance, looks: &HashSet<NodeId>) -> bool {
+    if looks.is_empty() || !matches!(object.kind, NodeKind::Group { .. }) {
+        return false;
+    }
+    appearance.effects.iter().any(|effect| {
+        if !effect.visible || effect.id != "distort.transform" || effect.params["objects"].as_bool() == Some(false) {
+            return false;
+        }
+        let scale = |axis| effect.params[axis].as_f64().unwrap_or(100.0).abs();
+        let (h, v) = (scale("scaleH"), scale("scaleV"));
+        h != v || (h != 100.0 && effect.params["strokes"].as_bool() != Some(true))
+    }) && looks_inside(object, looks) > 0
 }
 
 /// Does `appearance` have a stroke that shows?
@@ -3035,8 +3107,8 @@ pub(super) fn holds_row_copies(
     (look, hidden): (&Node, bool),
     (ids, states): (LookIds<'_>, LookStates<'_>),
 ) -> bool {
-    use crate::import::ai::envelope::{copies_rows, draws_row_copies};
-    !copies_rows(appearance) || draws_row_copies(appearance, &to_compare(object, appearance, look, ids, states, hidden).1)
+    use crate::import::ai::envelope::{draws_copies_of_rows, draws_row_copies};
+    !draws_copies_of_rows(appearance) || draws_row_copies(appearance, &to_compare(object, appearance, look, ids, states, hidden).1)
 }
 
 /// Does `n`, or an object in it, have an opacity mask?
@@ -3076,8 +3148,8 @@ fn makes_copies(object: &Node, appearance: &Appearance) -> bool {
 
 /// Take the checks that comparing `object` with `appearance` with its drawn look needs: one of
 /// `dash_checks` when `stroked` (it has a stroke with aligned dashes or one centered width array),
-/// and one of `copy_checks` when its Transform, or one of a fill or stroke, makes copies. Returns
-/// whether they were left; when they weren't, none is taken.
+/// and one of `copy_checks` when its Transform, or one of a fill or stroke that isn't at 0% opacity,
+/// makes copies. Returns whether they were left; when they weren't, none is taken.
 pub(super) fn take_checks(
     object: &Node,
     appearance: &Appearance,
@@ -3085,7 +3157,7 @@ pub(super) fn take_checks(
     dash_checks: &mut usize,
     copy_checks: &mut crate::import::ai::CopyChecks,
 ) -> bool {
-    let copied = makes_copies(object, appearance) || crate::import::ai::envelope::copies_rows(appearance);
+    let copied = makes_copies(object, appearance) || crate::import::ai::envelope::draws_copies_of_rows(appearance);
     if stroked && *dash_checks == 0 || copied && !copy_checks.take(object, appearance) {
         return false;
     }
@@ -5727,11 +5799,19 @@ pub fn read_panel_style(
     if st.scribbled_pattern() {
         return None;
     }
-    let named = |item: &StyleItem| match item {
-        StyleItem::Gradient { name: Some(name), .. } => Some((name.clone(), gradient(name)?)),
-        _ => None,
+    let style_items = match &st.one_paint {
+        Some(one) => one.as_ref().ok()?,
+        None => &st.items,
     };
-    let gradients: HashMap<String, Gradient> = st.items.iter().filter_map(named).collect();
+    let named = |item: &StyleItem| {
+        let name = match item {
+            StyleItem::Gradient { name, .. } => name.as_ref()?,
+            StyleItem::Stroke { paint: Paint::Gradient(g), .. } => g.swatch.as_ref()?,
+            _ => return None,
+        };
+        Some((name.clone(), gradient(name)?))
+    };
+    let gradients: HashMap<String, Gradient> = style_items.iter().filter_map(named).collect();
     let (v7, names) = (HashSet::new(), ShownNames::default());
     let pattern = |name: &str, matrix, controls: &[f64]| style_pattern(name, matrix, controls, tiles, &v7, &names, space);
     Some((appearance_from_art_style(st, &gradients, &HashMap::new(), pattern)?, st.transparency))
@@ -6022,6 +6102,24 @@ mod tests {
     use craft_geom::shapes;
     use vectorcraft_doc::ImageObject;
 
+    /// The copies of a fill take a check, but not those of one at 0% opacity, which draws none.
+    #[test]
+    fn copies_of_a_fill_at_no_opacity_take_no_check() {
+        use crate::import::ai::CopyChecks;
+
+        let object = Node::group(NodeId(1), vec![]);
+        for (opacity, takes) in [(1.0, true), (0.5, true), (0.0, false)] {
+            let mut fill = FillLayer::new(Paint::solid(default_black(ColorMode::Rgb)));
+            fill.opacity = opacity;
+            fill.effects.push(Effect { id: "distort.transform".into(), params: serde_json::json!({"copies": 2}), visible: true });
+            let appearance = Appearance { items: vec![AppearanceItem::Fill(fill)], ..Default::default() };
+            let mut left = CopyChecks::ALL;
+            assert!(take_checks(&object, &appearance, false, &mut 0, &mut left), "{opacity}");
+            assert_eq!(left != CopyChecks::ALL, takes, "{opacity}");
+            assert_eq!(take_checks(&object, &appearance, false, &mut 0, &mut CopyChecks::default()), !takes, "{opacity}: none left");
+        }
+    }
+
     #[test]
     fn shown_row_effect_lengths_stay_within_the_scaled_limits() {
         use serde_json::json;
@@ -6114,6 +6212,42 @@ mod tests {
 
     fn square(id: u64, fill: Paint) -> Arc<Node> {
         Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill, Paint::None, 0.0)))
+    }
+
+    #[test]
+    fn derived_paint_unlocks_with_its_retained_group() {
+        use super::super::containers::TypePaint;
+        use crate::import::ai::read::types::GState;
+
+        let mut reader = Reader::new(&[]);
+        let inherited = GState { locked: true, lock_origin: Some(1), ..GState::default() };
+        let own = GState { lock_origin: Some(2), ..inherited.clone() };
+        let kind = square(2, Paint::None).kind.clone();
+        let fill = Paint::solid(vectorcraft_color::Color::BLACK);
+        let painted = |reader: &mut Reader<'_>, gs: &GState| {
+            let mut node = reader.new_node(kind.clone(), gs);
+            node.appearance = Appearance::basic(fill.clone(), Paint::None, 0.0).into();
+            node
+        };
+        let mut clipping_path = painted(&mut reader, &inherited);
+        clipping_path.set_clipping_path(true);
+        let detached = reader.fill_apart(&mut clipping_path).unwrap().expect("the detached fill");
+
+        let text = vectorcraft_doc::TextObject::point(kurbo::Point::ORIGIN, "A", Default::default());
+        let mut text = reader.new_node(NodeKind::Text(Box::new(text)), &inherited);
+        text.appearance = Appearance::basic(fill.clone(), Paint::None, 0.0).into();
+        let mut paint = TypePaint::default();
+        reader.take_type_paint(Some(&mut text), None, &mut paint, &inherited, false).unwrap();
+        let [text_paint] = paint.under.as_slice() else { panic!("{paint:?}") };
+        assert!(detached.locked && text_paint.locked);
+
+        let independent = painted(&mut reader, &own);
+        let children = vec![Arc::new(detached), Arc::new(text_paint.clone()), Arc::new(independent)];
+        let mut group = reader.new_node(NodeKind::Group { children, clip: false }, &inherited);
+        remove_inherited_look_locks(&mut group, &reader.lock_origins);
+
+        assert!(group.locked);
+        assert_eq!(group.children().unwrap().iter().map(|c| c.locked).collect::<Vec<_>>(), [false, false, true]);
     }
 
     /// Refused outline-dependent effects leave the path and drawing budgets for later comparisons.

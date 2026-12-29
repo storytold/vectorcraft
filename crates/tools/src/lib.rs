@@ -79,6 +79,7 @@ pub mod connector;
 mod context;
 mod cursor;
 mod input;
+mod join_ends;
 mod kept_patterns;
 mod readout;
 mod swatch_place;
@@ -213,6 +214,11 @@ pub trait Tool: Send {
     }
     /// Does the tool draw the measured page bounds during a deferred transform?
     fn draws_deferred_square_box(&self) -> bool {
+        false
+    }
+    /// Does the drag in progress ask the host to show the outlines of the art as it was before the
+    /// drag, beside the tool's own overlays?
+    fn shows_original(&self) -> bool {
         false
     }
     /// Did the last [`Tool::overlays`] leave part of its overlays for later calls (the outline of a
@@ -1086,6 +1092,8 @@ pub(crate) mod testutil {
             ruler_origin: d.ruler_origin_for(0),
             ruler_ticks: None,
             revision: (0, 0),
+            undo_step: 0,
+            step_undone: None,
             deferred_text_preview: false,
             selection: s,
             cancel_selection: None,
@@ -1104,6 +1112,7 @@ pub(crate) mod testutil {
             snap_to_slices: false,
             guides: true,
             guides_visible: true,
+            allow_snapping: true,
             hide_templates: false,
             snap_to_grid: false,
             force_snap_to_grid: true,
@@ -1142,6 +1151,7 @@ pub(crate) mod testutil {
             slices_hidden: false,
             slices_locked: false,
             auto_add_delete: true,
+            ease_arc_ends: false,
             select_new_art: true,
             select_width_edited_paths: false,
             width_start_arrow: false,
@@ -1162,9 +1172,11 @@ pub(crate) mod testutil {
             snap_tolerance: 2.0,
             handles_multiple: true,
             cmd_drag_scales_handles: false,
+            arrow_keys_move_handles: false,
             alt_drag_keeps_copy: false,
             // The engine has shown each preview a tool asked for, copies included.
             copy_shown: true,
+            reflect_drag_draws_axis: false,
             corner_widget_max_angle: 177.0,
             move_locked_with_artboard: false,
             pen_rubber_band: true,
