@@ -30,6 +30,7 @@ use vectorcraft_flatten::repeats::holds_repeat;
 use super::brushsym::frame_marker;
 use super::clipboard::resources::SwatchChoices;
 use super::edit::{editable_roots, outermost_once, roots_in_paint_order, selected_roots};
+use super::expand::{LEFT_AS_THEY_ARE, before_expanding, report_left_because};
 use super::object::{check_shared_masks, transform_character_tiles};
 use super::pathops::Beside;
 use super::textwrap_results::{warn_dropped, with_dropped};
@@ -201,7 +202,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Repeat",
             [],
             None,
-            "{ids?: Repeat ids (default: selection)} replace the repeats by groups of their instances, keeping each repeat's effects, transparency and object attributes, with Knockout Group off with a visible 3D effect and where the repeat's setting would make the instances knock each other out; sampled symbol colors become editable artwork, with copies in perspective, with visible fill or stroke effects, or in a clipping path (where a symbol instance adds nothing to the region) kept linked → {ids, linkedSampledSymbols?, warning?: copies stayed linked, or editable artwork lost text wrap options because wrapping text around it would take too much work, joined by \"; \", warningDetails?: the same warnings as separate strings in order}",
+            "{ids?: Repeat ids (default: selection)} replace the repeats by groups of their instances, keeping each repeat's effects, transparency and object attributes, with Knockout Group off with a visible 3D effect and where the repeat's setting would make the instances knock each other out; sampled symbol colors become editable artwork, with copies in perspective, with visible fill or stroke effects, in a clipping path (where a symbol instance adds nothing to the region), or in a group whose own fill or stroke would paint their art and can't become paths, kept linked. Where the own fills and strokes of a group around a repeat would paint other shapes, they become paths among its members first; where they can't (such as under an effect that reshapes the members), the repeat stays, and the command fails when all of them do → {ids, linkedSampledSymbols?, leftLive?: [the repeats that stay], warning?: copies stayed linked, repeats stayed, or editable artwork lost text wrap options because wrapping text around it would take too much work, joined by \"; \", warningDetails?: the same warnings as separate strings in order}",
             has_repeat,
             repeat_expand
         ),
@@ -1435,25 +1436,30 @@ pub(super) fn editable_repeats(s: &Session, mut ids: Vec<NodeId>, command: &str)
 }
 
 fn repeat_expand(s: &mut Session, p: &Value) -> Result<Value> {
+    /// The Repeats expanded, those left as they are, and the sampled instances that stay linked.
+    type Expanded = (Vec<NodeId>, Vec<NodeId>, Vec<NodeId>);
     let reps = repeat_targets(s, p, "object.repeat.expand")?;
-    let expand = |d: &mut Document, sel: &mut Selection, placed: &mut HashSet<NodeId>| -> Result<Vec<NodeId>> {
+    let expand = |d: &mut Document, sel: &mut Selection, placed: &mut HashSet<NodeId>| -> Result<Expanded> {
+        let (reps, left) = before_expanding(d, &reps)?;
         let mut work = RepeatExpansion::new(placed);
         for r in &reps {
             work.replace(d, *r, false)?;
         }
         sel.set(reps.iter().copied());
-        Ok(work.into_linked())
+        Ok((reps, left, work.into_linked()))
     };
-    let (linked, wrap_dropped) = with_dropped(|| s.edit_with_placed_backdrops("Expand Repeat", expand))?;
+    let ((reps, left, linked), wrap_dropped) = with_dropped(|| s.edit_with_placed_backdrops("Expand Repeat", expand))?;
     let mut reply = ids_json(&reps);
     report_linked_sampled_symbols(&mut reply, &linked);
+    report_left_because(&mut reply, &left, LEFT_AS_THEY_ARE);
     warn_dropped(&mut reply, wrap_dropped);
     Ok(reply)
 }
 
 pub(super) fn report_linked_sampled_symbols(reply: &mut Value, ids: &[NodeId]) {
     if !ids.is_empty() {
-        let warning = "Sampled symbol copies in perspective, in a clipping path, or with visible fill or stroke effects remain linked.";
+        let warning = "Sampled symbol copies in perspective, in a clipping path, in a group whose fill or stroke would paint them, or with visible \
+                       fill or stroke effects remain linked.";
         reply["linkedSampledSymbols"] = json!(ids.iter().map(|id| id.0).collect::<Vec<_>>());
         reply["warning"] = json!(warning);
         reply["warningDetails"] = json!([warning]);
@@ -1486,8 +1492,8 @@ pub(super) fn expand_repeats(
     work.painting = kept.is_none();
     if let Some(kept) = &kept {
         reps.retain(|id| !kept.contains(id));
-        work.kept = Some(HashSet::clone(kept));
     }
+    work.kept = kept.as_deref().cloned();
     for id in reps {
         work.replace(d, id, true)?;
     }
