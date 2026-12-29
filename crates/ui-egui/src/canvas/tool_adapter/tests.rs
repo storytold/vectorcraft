@@ -580,7 +580,7 @@ fn rotate_tool_mid_drag_b_toggles_box_only_handles_repeat_and_alt_and_resets() {
     app_step(&mut app, tap_b(egui::Key::B, egui::Modifiers::NONE));
     assert_eq!(node_geom(&app), rotated_bounds, "toggling back restores exact object rotation with zero drift");
 
-    // 3b. Pointer-up followed by B in the same frame commits normal rotation and lets B switch to Paintbrush.
+    // 3b. Pointer-up followed by B in the same frame commits normal rotation and replays B through normal key routing.
     app_step(
         &mut app,
         vec![
@@ -589,6 +589,8 @@ fn rotate_tool_mid_drag_b_toggles_box_only_handles_repeat_and_alt_and_resets() {
             key_b(false, false, egui::Key::B, egui::Modifiers::NONE),
         ],
     );
+    app_step(&mut app, vec![]);
+    app_step(&mut app, vec![]);
     assert_eq!(app.session.tool_id(), "paintbrush", "pointer-up then B in one frame switches to Paintbrush");
     assert_eq!(node_geom(&app), rotated_bounds, "release committed normal rotation before B ran");
     app.run("edit.undo", json!({})).unwrap();
@@ -682,11 +684,11 @@ fn rotate_tool_mid_drag_b_toggles_box_only_handles_repeat_and_alt_and_resets() {
         "click outside canvas must leave B in raw events instead of swallowing it"
     );
     assert!(
-        ctx.data(|d| d.get_temp::<craft::keymap::Mods>(egui::Id::unique("vectorcraft.rotate.box_toggle_after_release"))).is_none(),
+        ctx.data(|d| d.get_temp::<Option<super::ReplayRotateB>>(egui::Id::unique("vectorcraft.rotate.box_toggle_after_release"))).flatten().is_none(),
         "click outside canvas must not arm after_release"
     );
     assert!(
-        ctx.data(|d| d.get_temp::<vectorcraft_tools::Mods>(egui::Id::unique("vectorcraft.rotate.box_toggle_pending"))).is_none(),
+        ctx.data(|d| d.get_temp::<Option<super::PendingRotateB>>(egui::Id::unique("vectorcraft.rotate.box_toggle_pending"))).flatten().is_none(),
         "click outside canvas must not arm pending"
     );
     // Feed the same batch through a full frame and flush the next frame so the key stage dispatches Paintbrush.
@@ -694,6 +696,35 @@ fn rotate_tool_mid_drag_b_toggles_box_only_handles_repeat_and_alt_and_resets() {
     app_step(&mut app, vec![]);
     assert_eq!(app.session.tool_id(), "paintbrush", "click outside canvas then B must run Paintbrush");
     app.select_tool("rotate");
+
+    // 3h. Down -> Up -> B in one frame keeps B across the deferred release and replays it to Paintbrush.
+    app_step(
+        &mut app,
+        vec![
+            egui::Event::PointerMoved(start),
+            btn(start, true, egui::Modifiers::NONE),
+            btn(start, false, egui::Modifiers::NONE),
+            key_b(true, false, egui::Key::B, egui::Modifiers::NONE),
+            key_b(false, false, egui::Key::B, egui::Modifiers::NONE),
+        ],
+    );
+    app_step(&mut app, vec![]);
+    app_step(&mut app, vec![]);
+    app_step(&mut app, vec![]);
+    assert_eq!(app.session.tool_id(), "paintbrush", "Down -> Up -> B in one frame must run Paintbrush");
+    app.select_tool("rotate");
+    app.run("tool.setOption", json!({"tool": "rotate", "values": {"origin": null}})).unwrap();
+
+    // 3i. Ctrl+B down followed by a plain B press (repeat: false) must not toggle mode when Ctrl is released.
+    app_step(&mut app, vec![egui::Event::PointerMoved(start), btn(start, true, egui::Modifiers::NONE)]);
+    app_step(&mut app, vec![egui::Event::PointerMoved(moved)]);
+    assert_eq!(node_geom(&app), rotated_bounds);
+    app_step(&mut app, vec![key_b(true, false, egui::Key::B, egui::Modifiers::CTRL)]);
+    app_step(&mut app, vec![key_b(true, false, egui::Key::B, egui::Modifiers::NONE)]);
+    assert_eq!(node_geom(&app), rotated_bounds, "releasing Ctrl after Ctrl+B must not toggle box-only mode");
+    app_step(&mut app, vec![key_b(false, false, egui::Key::B, egui::Modifiers::NONE)]);
+    app_step(&mut app, vec![esc.clone(), esc_up.clone()]);
+    app_step(&mut app, vec![btn(moved, false, egui::Modifiers::NONE)]);
 
     // Restore a fresh active normal drag for the Esc and Alt+B checks below.
     app_step(&mut app, vec![egui::Event::PointerMoved(start), btn(start, true, egui::Modifiers::NONE)]);

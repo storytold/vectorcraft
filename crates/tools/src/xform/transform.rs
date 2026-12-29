@@ -891,7 +891,26 @@ impl Tool for TransformTool {
                 } else if d.began {
                     if d.box_only && self.kind == TransformKind::Rotate {
                         // Never duplicate on release in box-only mode, even if Alt is held.
-                        let deg = d.box_only_deg;
+                        // Re-solve if Shift or the step preference changed since the last drag/B sample.
+                        let deg = if ev.mods.shift != d.shift || cx.rotation_shift_step != d.shift_step {
+                            self.solve(
+                                0.0,
+                                d.origin,
+                                SolveDrag {
+                                    start: d.pick,
+                                    p: d.pointer,
+                                    moved: d.moved,
+                                    shift: ev.mods.shift,
+                                    shift_step: cx.rotation_shift_step,
+                                    bounds: d.bounds,
+                                    ticks: d.ticks,
+                                    level: None,
+                                },
+                            )
+                            .1
+                        } else {
+                            d.box_only_deg
+                        };
                         self.use_up_axis(&d);
                         if deg.abs() > 1e-6 {
                             return vec![preview_box(deg), Action::Commit];
@@ -1025,7 +1044,7 @@ impl Tool for TransformTool {
             // dragging the reference point so it never leaks to the Paintbrush shortcut.
             ToolKey::Letter('b') if self.kind == TransformKind::Rotate && self.drag.is_some() => {
                 let Some(mut d) = self.drag else { return vec![] };
-                if d.pivot {
+                if d.pivot || cx.selection.objects.is_empty() {
                     return vec![];
                 }
                 d.box_only = !d.box_only;
@@ -3406,6 +3425,29 @@ mod tests {
         assert_eq!(cmd, "object.rotateBoundingBox");
         let deg_b = val["angle"].as_f64().unwrap();
         assert!((deg_b / 45.0 - (deg_b / 45.0).round()).abs() < 1e-6, "expected 45° multiple on stationary Shift+B, got {deg_b}");
+        // Releasing Shift before pointer-up without moving must re-solve to the unsnapped angle.
+        let up = t2.pointer(&cx, &ev(PointerKind::Up, 235.0, 205.0));
+        let Action::Preview(cmd, val) = &up[0] else { panic!("expected preview on up: {up:?}") };
+        assert_eq!(cmd, "object.rotateBoundingBox");
+        let deg_up = val["angle"].as_f64().unwrap();
+        assert!((deg_up / 45.0 - (deg_up / 45.0).round()).abs() > 1e-3, "expected unsnapped angle on release after Shift up, got {deg_up}");
+    }
+
+    #[test]
+    fn rotate_b_leaves_selected_ruler_guide_on_object_transform() {
+        let mut d = vectorcraft_doc::Document::new(500.0, 500.0);
+        let g = d.add_ruler_guide(&vectorcraft_doc::Guide::new(true, 100.0));
+        let mut s = Selection::default();
+        s.guides.push(g);
+        let p = paint();
+        let cx = cx(&d, &s, &p);
+        let mut t = TransformTool::new(TransformKind::Rotate);
+        t.pointer(&cx, &ev(PointerKind::Down, 200.0, 250.0));
+        t.pointer(&cx, &ev(PointerKind::Drag, 100.0, 350.0));
+        // Pressing B with only a ruler guide selected consumes the key without entering box-only mode.
+        assert!(t.key(&cx, ToolKey::Letter('b'), Mods::default()).is_empty());
+        let up = t.pointer(&cx, &ev(PointerKind::Up, 100.0, 350.0));
+        assert!(matches!(up.as_slice(), [Action::Preview(c, _), Action::Commit] if c == "object.transform"), "{up:?}");
     }
 
     #[test]
