@@ -1898,6 +1898,67 @@ fn pdf_warns_once_of_blend_modes_an_image_loses() {
     }
 }
 
+/// The export says that images lose a blend mode only when the exported artboard shows one of them. The
+/// image of a blurred symbol instance shows the symbol's live art, and the images in it that Transform
+/// effects move, which are made first.
+#[test]
+fn pdf_warns_of_lost_blend_modes_only_on_the_artboards_that_show_them() {
+    use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report};
+    use vectorcraft_doc::{Artboard, PatternDef};
+
+    let multiply = Effect { params: json!({"mode": "multiply", "x": 6, "y": 6, "blur": 0, "opacity": 75}), ..shadow() };
+    let rasterize = Effect { id: effects::RASTERIZE.into(), params: json!({"useDocumentResolution": false, "resolution": 72}), visible: true };
+    let moved = |by: f64| Effect { id: "distort.transform".into(), params: json!({"moveH": by}), visible: true };
+    let image = vec![blur(), multiply.clone()];
+    let moved_image = vec![rasterize, multiply.clone(), moved(5.0)];
+    let to_second = Affine::translate((300.0, 0.0));
+    for (what, own, shown) in [
+        ("on the first artboard", image.clone(), [true, false]),
+        ("moved to the second artboard", vec![moved(300.0), blur(), multiply], [false, true]),
+        ("in an unused symbol", image.clone(), [false, false]),
+        ("in a symbol on the second artboard", image.clone(), [false, true]),
+        ("in a pattern on the second artboard", image.clone(), [false, true]),
+        ("in a blurred symbol", image, [false, false]),
+        ("in a blurred symbol", moved_image.clone(), [true, false]),
+        ("in a blurred group", moved_image, [true, false]),
+    ] {
+        let mut d = Document::new(200.0, 200.0);
+        let second = Artboard { id: 2, rect: Rect::new(300.0, 0.0, 500.0, 200.0), ..d.artboards[0].clone() };
+        d.artboards.push(second);
+        let mut n = rect(&mut d, Rect::new(20.0, 20.0, 50.0, 50.0), Color::rgb(0.2, 0.4, 0.9));
+        n.appearance.effects = own.clone();
+        if what.contains("symbol") {
+            d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(n), dynamic: false });
+            let xf = if what.ends_with("second artboard") { to_second } else { Affine::IDENTITY };
+            n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf });
+        } else if what.contains("pattern") {
+            let tile = Rect::new(0.0, 0.0, 70.0, 70.0);
+            d.patterns.push(PatternDef { tile, ..PatternDef::new("Art", vec![Arc::new(n)]) });
+            n = rect(&mut d, Rect::new(310.0, 10.0, 450.0, 150.0), Color::BLACK);
+            let paint = Paint::Pattern { pattern: "Art".into(), xf: Affine::IDENTITY };
+            n.appearance = Appearance::basic(paint, Paint::None, 0.0).into();
+        } else if what.contains("group") {
+            n = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+        }
+        if what.contains("blurred") {
+            n = with(n, blur());
+        }
+        if !what.contains("unused") {
+            add(&mut d, n);
+        }
+        // Each artboard shows an object of its own.
+        for x in [160.0, 460.0] {
+            let beside = rect(&mut d, Rect::new(x, 160.0, x + 20.0, 180.0), Color::BLACK);
+            add(&mut d, beside);
+        }
+        let warned = [0, 1].map(|artboard| {
+            let opts = vectorcraft_pdf::PdfOptions { artboards: Some(vec![artboard]), ..Default::default() };
+            export_pdf_with_report(&d, &opts).unwrap().warnings.iter().any(|w| w == BLENDS_LOST)
+        });
+        assert_eq!(warned, shown, "{what}: {own:?}");
+    }
+}
+
 /// How often the PDF export of `d` warns that an image loses a blend mode.
 fn blend_warnings(d: &Document) -> usize {
     let r = crate::cmd::rasterfx::export_pdf_with_report(d, &Default::default()).unwrap();
