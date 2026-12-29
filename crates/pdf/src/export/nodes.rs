@@ -2286,7 +2286,9 @@ impl Exporter<'_> {
             let page: Vec<vectorcraft_color::Color> = m.points.iter().map(|p| self.page_color(&p.color)).collect();
             let mixed = page.windows(2).any(|w| w[0].model() != w[1].model());
             let rgb = page.iter().any(|c| matches!(c, vectorcraft_color::Color::Rgb { .. } | vectorcraft_color::Color::Lab { .. }));
-            page.iter().map(|c| if mixed && rgb { color(&self.out.in_rgb(c, self.convert)) } else { color(c) }).collect()
+            page.iter()
+                .map(|c| if mixed && rgb { color(&self.out.in_rgb(c, self.convert)) } else { color(&if rgb { *c } else { self.gray_ink(*c) }) })
+                .collect()
         });
         if colors.is_empty() {
             let Some(cover) = self.inkless_cover() else { return true };
