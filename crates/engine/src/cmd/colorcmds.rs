@@ -2213,12 +2213,9 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row:
         return Err("the selected objects' colors differ: give `color`".into());
     }
     let (fill, stroke_paint) = s.proxy_paints();
-    let freeform = s
-        .proxy_text_selection()
-        .filter(|_| !targets_layer_row && !s.tool_paints(stroke))
-        .and_then(|scope| super::freeform::characters_freeform(&s.active()?.doc, scope, stroke))
-        .map(|(f, _)| f);
-    let proxy = linked_paint_color(s, if stroke { &stroke_paint } else { &fill }, freeform);
+    let paint = if stroke { &stroke_paint } else { &fill };
+    let freeform = fitted_freeform(paint, || s.proxy_freeform(stroke));
+    let proxy = linked_paint_color(s, paint, freeform);
     // The Fill proxy shows a gradient mesh's picked points, each drawn at its own opacity.
     let points = if stroke { vec![] } else { s.fill_mesh_points() };
     let source = || {
@@ -2263,14 +2260,12 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row:
                     super::paint::character_styles(&text.runs, *start, *end)
                         .map(|(_, style)| {
                             let paint = if stroke { &style.stroke } else { &style.fill };
-                            let freeform = super::freeform::character_freeform(text, style, stroke).map(|(f, _)| f);
+                            let freeform = fitted_freeform(paint, || super::freeform::character_freeform(text, style, stroke));
                             linked_paint_color(s, paint, freeform)
                         })
                         .collect()
-                } else if item.is_none() {
-                    super::paint::compared_paints(n, stroke).map(|paint| linked_paint_color(s, &paint, None)).collect()
                 } else {
-                    vec![linked_paint_color(s, &super::paint::proxy_paint(n, stroke, item), None)]
+                    shown_paint_colors(s, n, item, stroke)
                 };
                 if measured.is_none() {
                     measured = colors.iter().flatten().next().cloned();
@@ -2317,6 +2312,37 @@ fn proxy_color(s: &Session, given_opacity: bool, below: bool, targets_layer_row:
         Some((color, opacity)) => (Some(color), at(&drawing, opacity)),
         None => (None, drawing),
     })
+}
+
+/// Fit points only when the paint to measure is freeform. A solid proxy can still have a
+/// freeform source, for example when it reports the color of one selected gradient mesh point.
+fn fitted_freeform(paint: &Paint, fit: impl FnOnce() -> Option<(vectorcraft_color::Freeform, f64)>) -> Option<vectorcraft_color::Freeform> {
+    match paint {
+        Paint::Gradient(g) if g.gradient.kind == vectorcraft_color::GradientKind::Freeform => fit().map(|(f, _)| f),
+        _ => None,
+    }
+}
+
+/// Colors of the active row, or the paints compared without an active row.
+fn shown_paint_colors(s: &Session, node: &Node, item: Option<usize>, stroke: bool) -> Vec<Option<(LinkedColor, f32)>> {
+    if item.is_none()
+        && let NodeKind::Text(text) = &node.kind
+        && (stroke || node.extras().colorize.is_none())
+    {
+        let mut styles = text.proxy_styles().peekable();
+        if styles.peek().is_some() {
+            return styles
+                .map(|style| {
+                    let paint = if stroke { &style.stroke } else { &style.fill };
+                    let freeform = fitted_freeform(paint, || super::freeform::character_freeform(text, style, stroke));
+                    linked_paint_color(s, paint, freeform)
+                })
+                .collect();
+        }
+    }
+    let paint = super::paint::proxy_paint(node, stroke, item);
+    let freeform = fitted_freeform(&paint, || node.proxy_freeform(stroke, item));
+    vec![linked_paint_color(s, &paint, freeform)]
 }
 
 /// The proxy's color, swatch link and opacity in `paint`, at its selected stop or freeform point.
