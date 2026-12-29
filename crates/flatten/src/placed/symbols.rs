@@ -1550,7 +1550,7 @@ mod tests {
             let mut placed = vec![];
             for i in 0..6 {
                 let mut card = rounded_card(&mut d, (80.0, 60.0), 10.0, Affine::IDENTITY);
-                card.appearance = Appearance::basic(paint.clone(), Paint::None, 0.0);
+                card.appearance = Appearance::basic(paint.clone(), Paint::None, 0.0).into();
                 let name = format!("Card {i}");
                 symbol(&mut d, &name, card);
                 if nested {
