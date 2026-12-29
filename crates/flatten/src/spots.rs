@@ -1004,7 +1004,13 @@ fn leave_knockouts_out(n: &mut Node, prints: &dyn Fn(&str) -> bool, overprinting
     let unlink = |swatch: &mut Option<String>| swatch.take_if(|name| prints(name)).is_some();
     let unlink_paint = |p: &mut Paint| match p {
         Paint::Solid { swatch, .. } => unlink(swatch),
-        Paint::Gradient(g) => g.gradient.stops.iter_mut().fold(false, |found, s| unlink(&mut s.swatch) || found),
+        Paint::Gradient(g) => {
+            let mut found = false;
+            for s in &mut g.gradient.stops {
+                found |= unlink(&mut s.swatch);
+            }
+            found
+        }
         _ => false,
     };
     let shows_overprints = matches!(&n.kind, NodeKind::SymbolInstance { symbol, .. } if overprinting.contains(symbol.as_str()));
