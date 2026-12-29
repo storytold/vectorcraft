@@ -17,8 +17,9 @@
 //! error. It also skips a key that the same function gives to another call with the same params object,
 //! such as `check_numbers(p, &["size"], C)`, also when a loop or an iterator over a list of keys makes the
 //! call. These do not count as such a call: `p.get("size").is_some()`, a call in a function declared inside
-//! that function or in a closure that is not called, and another `bool_or`, `str_param` or
-//! `and_then(Value::as_…)` read that does not lead to an error.
+//! that function or in a closure that is not called, a call whose error the code drops
+//! (`let _ = switch_or(…);`), and another `bool_or`, `str_param` or `and_then(Value::as_…)` read that does
+//! not lead to an error.
 
 use std::collections::BTreeSet;
 
@@ -195,20 +196,16 @@ fn takes_none(m: &[u8], (from, to): Span) -> bool {
 /// Whether the guard between a pattern and its arrow holds only when `param` was left out:
 /// `p.get("axis").is_none()`, alone or joined to other conditions by `&&`.
 fn needs_left_out(file: &File, m: &[u8], (from, arrow): Span, param: &Param) -> bool {
-    let Some(mut part) = guard(m, (from, arrow)) else { return false };
-    let test = format!(".get({}).is_none()", file.src_norm(param.key));
-    let is_test = |from: usize, to: usize| {
-        let part = file.src_norm(ungrouped(m, (from, to)));
-        let Some(mut object) = part.strip_suffix(&test) else { return false };
-        while object != param.object {
-            let Some(inner) = object.strip_prefix('(').and_then(|inner| inner.strip_suffix(')')) else { return false };
-            object = inner;
-        }
-        true
-    };
+    guard(m, (from, arrow)).is_some_and(|condition| only_left_out(file, m, (condition, arrow), param))
+}
+
+/// Whether `condition` holds only when `param` was left out: the test for it, alone or joined to other
+/// conditions by `&&`, also in parentheses.
+fn only_left_out(file: &File, m: &[u8], condition: Span, param: &Param) -> bool {
+    let (from, to) = ungrouped(m, condition);
     let mut found = false;
-    let mut at = part;
-    while at < arrow {
+    let (mut part, mut at) = (from, from);
+    while at < to {
         if matches!(m[at], b'(' | b'[' | b'{')
             && let Some(close) = matching(m, at)
         {
@@ -216,13 +213,23 @@ fn needs_left_out(file: &File, m: &[u8], (from, arrow): Span, param: &Param) -> 
         } else if m[at..].starts_with(b"||") {
             return false;
         } else if m[at..].starts_with(b"&&") {
-            found |= is_test(part, at);
+            found |= only_left_out(file, m, (part, at), param);
             at += 1;
             part = at + 1;
         }
         at += 1;
     }
-    found || is_test(part, arrow)
+    if part > from {
+        return found || only_left_out(file, m, (part, to), param);
+    }
+    let text = file.src_norm((from, to));
+    let test = format!(".get({}).is_none()", file.src_norm(param.key));
+    let Some(mut object) = text.strip_suffix(&test) else { return false };
+    while object != param.object {
+        let Some(inner) = object.strip_prefix('(').and_then(|inner| inner.strip_suffix(')')) else { return false };
+        object = inner;
+    }
+    true
 }
 
 /// The end of an `if` outside brackets between a pattern of a `match` arm and its arrow.
@@ -359,8 +366,9 @@ fn refusing(file: &File, m: &[u8], at: usize, object: &str, runs: &dyn Fn(usize)
 }
 
 /// Whether the call whose name starts at `at` gets the object and the key of `param` and can refuse a value of
-/// another type. A call that only tells whether the param was given (`given(p, "size").is_some()`) cannot, and
-/// neither can a read that takes such a value for a param that was left out.
+/// another type. A call that only tells whether the param was given (`given(p, "size").is_some()`) cannot, except
+/// a `str_param` whose `is_none()` leads straight to an error. Neither can a read that takes such a value for a
+/// param that was left out, or a call whose error is dropped ([`drops_error`]).
 fn refuses(file: &File, m: &[u8], at: usize, param: &Param) -> bool {
     let name = &m[at..at + m[at..].iter().take_while(|&&c| is_ident(c)).count()];
     let open = skip_turbofish(m, skip_ws(m, at + name.len()));
@@ -373,12 +381,37 @@ fn refuses(file: &File, m: &[u8], at: usize, param: &Param) -> bool {
     let after = &m[skip_ws(m, close + 1)..];
     match name {
         b"bool_or" => false,
-        // An `is_none()` can lead to an error here ([`none_returns_error`]).
+        // It gives a `None` for another type too, so an error for the `None` refuses the value ([`none_returns_error`]).
         b"str_param" => outcome(file, m, (at, close + 1), param, true) == Outcome::Kept,
         _ if after.starts_with(b".is_some()") || after.starts_with(b".is_none()") => false,
         b"get" if from_object => outcome(file, m, (skip_ws(m, receiver(m, at).0), close + 1), param, false) == Outcome::Kept,
-        _ => true,
+        // `given(p, "size")` gives the value itself, which the code after a fallback can still refuse.
+        b"given" if arguments(m, at).len() == 2 => true,
+        _ => !drops_error(m, at, close),
     }
+}
+
+/// Whether the code drops an error of the call whose name starts at `at` and whose `)` is at `close`:
+/// `let _ = switch_or(…);`, `switch_or(…).ok();` or `switch_or(…).unwrap_or(false)`. A `?` before that keeps it.
+fn drops_error(m: &[u8], at: usize, close: usize) -> bool {
+    let path = m[..at].iter().rposition(|&c| !is_ident(c) && c != b':').map_or(0, |i| i + 1);
+    let before = m[..path].trim_ascii_end();
+    let is_statement = before.last().is_none_or(|c| matches!(c, b';' | b'{' | b'}'));
+    let mut next = skip_ws(m, close + 1);
+    while m.get(next) == Some(&b'.') {
+        let name = skip_ws(m, next + 1);
+        let to = name + m[name..].iter().take_while(|&&c| is_ident(c)).count();
+        let open = skip_turbofish(m, skip_ws(m, to));
+        let Some(end) = matching(m, open).filter(|_| m[open] == b'(') else { return false };
+        next = skip_ws(m, end + 1);
+        match &m[name..to] {
+            b"unwrap_or" | b"unwrap_or_default" | b"unwrap_or_else" if m.get(next) != Some(&b'?') => return true,
+            b"ok" if is_statement && m.get(next) == Some(&b';') => return true,
+            _ => {}
+        }
+    }
+    let unnamed = before.strip_suffix(b"=").and_then(|before| before.trim_ascii_end().strip_suffix(b"_"));
+    m.get(next) == Some(&b';') && unnamed.is_some_and(|before| follows_keyword(before, before.len(), b"let"))
 }
 
 /// Whether the loop or the iterator that goes through the list at `list` gives each key to a call that
@@ -525,6 +558,7 @@ mod tests {
             // Asking whether the param was given does not refuse another type.
             "    let given = p.get(\"axis\").is_some();\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
             "    let given = given(p, \"axis\").is_some();\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
+            "    if p.get(\"axis\").is_none() { return Err(bad(C, \"axis\")); }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",
             // A key that the function writes to its answer, or names in a message.
             "    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");\n    reply.insert(\"axis\", json!(axis));",
             "    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");\n    note(\"axis\");",
@@ -538,6 +572,16 @@ mod tests {
             "    for key in [\"copy\"] {\n        if p.get(key).is_some() { note(key); }\n    }\n    let copy = bool_or(p, \"copy\", false);",
             "    for key in [\"copy\"] {\n        note(bool_or(p, key, true));\n    }\n    let copy = bool_or(p, \"copy\", false);",
             "    for key in [\"copy\"] {\n        switch_or(params, key, false, C)?;\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            // A check whose error is dropped.
+            "    let _ = switch_or(p, \"copy\", false, C);\n    let copy = bool_or(p, \"copy\", false);",
+            "    let _ = super::switch_or(p, \"copy\", false, C).map_err(note);\n    let copy = bool_or(p, \"copy\", false);",
+            "    switch_or(p, \"copy\", false, C).ok();\n    let copy = bool_or(p, \"copy\", false);",
+            "    let first = switch_or(p, \"copy\", false, C).unwrap_or(false);\n    let copy = bool_or(p, \"copy\", false);",
+            "    for key in [\"copy\"] {\n        let _ = switch_or(p, key, false, C);\n    }\n    let copy = bool_or(p, \"copy\", false);",
+            "    let _ = given(p, \"size\", None, C);\n    let size = p.get(\"size\").and_then(Value::as_f64).unwrap_or(12.0);",
+            // Parentheses around a condition that also holds for another type.
+            "    match str_param(p, \"axis\") { None if (p.get(\"axis\").is_none() || a) && b => Ok(y), Some(_) => Ok(x), _ => Err(bad(C, \"axis\")) }",
+            "    match str_param(p, \"axis\") { None if !(p.get(\"axis\").is_none() && a) => Ok(y), Some(_) => Ok(x), _ => Err(bad(C, \"axis\")) }",
             // A closure that is not called.
             "    let check = || check_switches(p, &[\"copy\"], C);\n    let copy = bool_or(p, \"copy\", false);",
             // A check of another object.
@@ -576,6 +620,14 @@ mod tests {
             "    match str_param(p, \"axis\") { None if p.get(\"axis\").is_none() => Ok(y), Some(_) => Ok(x), _ => Err(bad(C, \"axis\")) }",
             "    match str_param(p, \"axis\") { None if (a || b) && p.get(\"axis\").is_none() => Ok(y), Some(_) => Ok(x), _ => Err(bad(C, \"axis\")) }",
             "    match str_param(params, \"axis\") { None if params.get(\"axis\").is_none() && a => Ok(y), Some(_) => Ok(x), _ => Err(bad(C, \"axis\")) }",
+            // Parentheses around the conditions.
+            "    match str_param(p, \"axis\") { None if (p.get(\"axis\").is_none() && a) => Ok(y), Some(_) => Ok(x), _ => Err(bad(C, \"axis\")) }",
+            "    match str_param(p, \"axis\") { None if a && (b && (p.get(\"axis\").is_none())) => Ok(y), Some(_) => Ok(x), _ => Err(bad(C, \"axis\")) }",
+            // A check whose value is not used, but whose error is returned.
+            "    let _ = switch_or(p, \"copy\", false, C)?;\n    let copy = bool_or(p, \"copy\", false);",
+            "    let _ = switch_or(p, \"copy\", false, C).map_err(note)?;\n    let copy = bool_or(p, \"copy\", false);",
+            "    let first = switch_or(p, \"copy\", false, C).map(Ok).unwrap_or_else(Err)?;\n    let copy = bool_or(p, \"copy\", false);",
+            "    let size = given(p, \"size\").unwrap_or(&Value::Null);\n    size_of(size)?;\n    let size = p.get(\"size\").and_then(Value::as_f64).unwrap_or(12.0);",
             // A comment in the guard.
             "    match str_param(p, \"axis\") {\n        None if p.get(\"axis\").is_none() /* omitted */ => \"both\",\n        Some(axis) => axis,\n        _ => return Err(bad(C, \"axis\")),\n    }",
             "    match str_param(p, \"axis\") {\n        None if p.get(\"axis\") // omitted\n            .is_none() => \"both\",\n        Some(axis) => axis,\n        _ => return Err(bad(C, \"axis\")),\n    }",
@@ -667,4 +719,3 @@ mod tests {
         assert!(!touches(&found[0], Some(&[6].into())));
     }
 }
-            "    if p.get(\"axis\").is_none() { return Err(bad(C, \"axis\")); }\n    let axis = str_param(p, \"axis\").unwrap_or(\"vertical\");",

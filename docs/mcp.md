@@ -5823,7 +5823,8 @@ Omit an optional key to use its default. Some commands also treat null as omitte
 take a name or a list of names. A saved step that was recorded before these params were checked plays with the default
 when one of them is null or of another type. Of a list of names, `graphicStyle.delete`, `graphicStyle.merge` and the commands
 that add to or save a brush or symbol library leave out the entries that are not strings in such a step; the preset
-exports refuse them.
+exports refuse them. A saved `prefs.set` step whose `values` is not an object sets only the preference in `key`; without a
+`key` there is nothing to set, and the step is refused.
 A command with a parameter schema, such as `view.saved.edit`, follows its schema in a new call and in a saved step alike: a
 null that the schema allows counts as left out, and a value of another type is refused (see
 [Parameter schemas](#parameter-schemas)).
