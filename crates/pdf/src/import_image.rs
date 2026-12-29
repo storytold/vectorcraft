@@ -32,9 +32,9 @@ use craft::pdf::interpret::{InkImage, RasterImage};
 use craft::pdf::syntax::object::stream::{ImageColorSpace, ImageDecodeParams};
 use craft::pdf::syntax::object::{Array, Dict, Name, Number, Object, Stream};
 use craft::pdf::syntax::{Filter, Pdf};
-use vectorcraft_color::cms::PROCESS_PLATES;
+use vectorcraft_color::cms::{self, PROCESS_PLATES};
 use vectorcraft_doc::ImageBlob;
-use vectorcraft_doc::cmyk::{Inks, MAX_CMYK_PIXELS, jpeg_components, jpeg_with_icc, reserved};
+use vectorcraft_doc::cmyk::{Inks, MAX_CMYK_PIXELS, jpeg_components, jpeg_with_icc, max_cmyk_pixels, reserved};
 use vectorcraft_doc::separated::Separated;
 
 use crate::images::{MAX_ICC, valid_icc};
@@ -49,20 +49,38 @@ pub(crate) const INCOMPLETE_INDEXED: &str = "an Indexed image has an incomplete 
 /// The Decode array of a JPEG kept as it is.
 const INVERTED: [(f32, f32); 4] = [(1.0, 0.0); 4];
 
-/// Do the decoded samples of an image of `n` pixels, `components` a pixel at `bpc` bits, fit in
-/// [`vectorcraft_doc::MAX_RASTER_ALLOC`]? Checked before the samples are decoded.
-fn samples_fit(n: u64, components: usize, bpc: u8) -> bool {
-    let per_pixel = components as u64 * u64::from(bpc).div_ceil(8);
-    n.checked_mul(per_pixel).is_some_and(|bytes| bytes <= vectorcraft_doc::MAX_RASTER_ALLOC)
+/// The length of the stored data of `st`. Decrypts the data of an encrypted file.
+fn stored_len(st: &Stream<'_>) -> usize {
+    st.raw_data().len()
 }
 
-/// Can a separated image hold `inks` plates of `width` × `height` pixels, and does all that making
-/// it takes fit in [`vectorcraft_doc::MAX_RASTER_ALLOC`] at once? That is up to 4 bytes an ink a
-/// pixel (the decoded samples, their ink amounts, the plates) and 8 more a pixel (the composite and
-/// the file).
-fn plates_fit(width: u32, height: u32, inks: usize) -> bool {
+/// Do `bytes` bytes fit in [`vectorcraft_doc::allowance_for_len`] of the stored data's length? `len`
+/// is asked only when they fit no usual allowance and one image may take that much here.
+fn within_allowance(bytes: u64, len: impl FnOnce() -> usize) -> bool {
+    bytes <= vectorcraft_doc::max_raster_alloc() && (bytes <= vectorcraft_doc::MAX_RASTER_ALLOC || bytes <= vectorcraft_doc::allowance_for_len(len()))
+}
+
+/// Check the allocation before decoding `n` pixels with `components` samples per pixel at `bpc`
+/// bits per sample. If the pixel count and decoded samples fit the usual limits and the samples
+/// fit the current allocation limit, accept without calling `len`. Otherwise, check the decoded
+/// samples plus `made` bytes per pixel for data produced from them while the samples are still in
+/// memory. [`within_allowance`] uses the stored length from `len` when needed.
+fn samples_fit(n: u64, components: usize, bpc: u8, made: u64, len: impl FnOnce() -> usize) -> bool {
+    let Some(per_pixel) = (components as u64).checked_mul(u64::from(bpc).div_ceil(8)) else { return false };
+    let Some(samples) = n.checked_mul(per_pixel) else { return false };
+    if n <= MAX_CMYK_PIXELS && samples <= vectorcraft_doc::MAX_RASTER_ALLOC && samples <= vectorcraft_doc::max_raster_alloc() {
+        return true;
+    }
+    per_pixel.checked_add(made).and_then(|bytes| n.checked_mul(bytes)).is_some_and(|bytes| within_allowance(bytes, len))
+}
+
+/// Can a separated image hold `inks` plates of `width` × `height` pixels, stored in `len` bytes, and
+/// does all that making it takes fit in the memory one image may take ([`within_allowance`]) at
+/// once? That is up to 4 bytes an ink a pixel (the decoded samples, their ink amounts, the plates)
+/// and 8 more a pixel (the composite and the file).
+fn plates_fit(width: u32, height: u32, inks: usize, len: impl FnOnce() -> usize) -> bool {
     let bytes = (u64::from(width) * u64::from(height)).checked_mul(4 * inks as u64 + 8);
-    Separated::fits(width, height, inks) && bytes.is_some_and(|bytes| bytes <= vectorcraft_doc::MAX_RASTER_ALLOC)
+    Separated::fits(width, height, inks) && bytes.is_some_and(|bytes| within_allowance(bytes, len))
 }
 
 /// `key`, or its inline-image abbreviation `short` when `d` doesn't have it.
@@ -172,7 +190,7 @@ fn palette_indices(st: &Stream<'_>, width: u32, height: u32, hival: u8) -> Optio
         return None;
     }
     let n = u64::from(width) * u64::from(height);
-    if n == 0 || n > MAX_CMYK_PIXELS {
+    if n == 0 || n > max_cmyk_pixels() || !samples_fit(n, 1, bpc, 5, || stored_len(st)) {
         return None;
     }
     let bits = usize::from(bpc);
@@ -260,15 +278,25 @@ pub(crate) fn cmyk_profile(s: &Stream<'_>) -> Option<Vec<u8>> {
     profile_of(s, 4, *b"CMYK")
 }
 
+/// The three-component RGB profile stream `s` holds, when an image can be tagged with it at the size
+/// its header gives ([`cms::icc::sized`]): one with bytes past that size is the profile it pads.
+pub(crate) fn rgb_profile(s: &Stream<'_>) -> Option<Vec<u8>> {
+    let icc = profile_stream(s, 3)?;
+    let icc = cms::icc::sized(&icc);
+    valid_icc(&icc, *b"RGB ").then(|| icc.into_owned())
+}
+
 /// The profile of `n` components and color space `space` that stream `s` holds, when an image
 /// can be tagged with it ([`valid_icc`], at most [`MAX_ICC`] bytes).
 fn profile_of(s: &Stream<'_>, n: u8, space: [u8; 4]) -> Option<Vec<u8>> {
-    if s.dict().get::<u8>(b"N") != Some(n) {
-        return None;
-    }
-    // One byte over the limit, so a longer profile reads as too long rather than cut short.
-    let icc = s.decoded_within(MAX_ICC + 1).ok()?;
+    let icc = profile_stream(s, n)?;
     valid_icc(&icc, space).then(|| icc.into_owned())
+}
+
+/// The data of stream `s`, when it is a profile of `n` components: one byte over [`MAX_ICC`] at most,
+/// so a longer profile reads as too long rather than cut short.
+fn profile_stream<'a>(s: &'a Stream<'_>, n: u8) -> Option<Cow<'a, [u8]>> {
+    (s.dict().get::<u8>(b"N") == Some(n)).then(|| s.decoded_within(MAX_ICC + 1).ok())?
 }
 
 #[cfg(test)]
@@ -428,7 +456,7 @@ pub(crate) fn cmyk(
         return Err(UNREAD);
     }
     let n = width as u64 * height as u64;
-    if n == 0 || n > MAX_CMYK_PIXELS || !samples_fit(n, 4, bpc) {
+    if n == 0 || n > max_cmyk_pixels() || !samples_fit(n, 4, bpc, 4, || stored_len(st)) {
         return Err(UNREAD);
     }
     let size = usize::from(bpc / 8);
@@ -446,6 +474,7 @@ pub(crate) fn cmyk(
             px.chunks_exact(size).zip(ranges).map(|(s, (lo, hi))| ((lo + value(s) * (hi - lo)).clamp(0.0, 1.0) * 255.0).round() as u8)
         }),
     );
+    drop(decoded);
     Inks::new(width, height, inks).and_then(|i| i.into_cmyk_tiff(icc.as_deref(), None)).map(Some).ok_or(UNREAD)
 }
 
@@ -613,6 +642,7 @@ fn process_devicen(st: &Stream<'_>, width: u32, height: u32) -> Result<Option<Im
     for tints in samples.tints() {
         inks.extend(plate_inks(tints, &plates));
     }
+    drop(samples);
     Inks::new(width, height, inks).and_then(|i| i.into_cmyk_tiff(None, None)).map(Some).ok_or(UNREAD)
 }
 
@@ -621,7 +651,7 @@ fn process_devicen(st: &Stream<'_>, width: u32, height: u32) -> Result<Option<Im
 /// Returns `None` on cancellation, if the samples can't be read or fit ([`plates_fit`]),
 /// or if the soft mask declares a Matte color ([`has_matte`]).
 pub(crate) fn ink_amounts<'a>(st: &Stream<'a>, comps: usize, width: u32, height: u32) -> Option<(DeviceNSamples<'a>, Vec<u8>)> {
-    if has_matte(st) || !plates_fit(width, height, comps) {
+    if has_matte(st) || !plates_fit(width, height, comps, || stored_len(st)) {
         return None;
     }
     let samples = devicen_samples(st, comps, width, height)?;
@@ -667,13 +697,13 @@ impl DeviceNSamples<'_> {
 }
 
 /// The samples of DeviceN image `st` of `comps` colorants, of 8 or 16 bits. `None` when they are
-/// of another depth, are too many ([`MAX_CMYK_PIXELS`], [`samples_fit`]), can't be decoded or end
+/// of another depth, are too many ([`max_cmyk_pixels`], [`samples_fit`]), can't be decoded or end
 /// before the image does.
 fn devicen_samples<'a>(st: &Stream<'a>, comps: usize, width: u32, height: u32) -> Option<DeviceNSamples<'a>> {
     let d = st.dict();
     let bpc = d.get::<u8>(key(d, b"BitsPerComponent", b"BPC")).unwrap_or(8);
     let n = u64::from(width) * u64::from(height);
-    if !matches!(bpc, 8 | 16) || n == 0 || n > MAX_CMYK_PIXELS || !samples_fit(n, comps, bpc) {
+    if !matches!(bpc, 8 | 16) || n == 0 || n > max_cmyk_pixels() || !samples_fit(n, comps, bpc, 4, || stored_len(st)) {
         return None;
     }
     let ranges: Vec<(f32, f32)> = match d.get::<Array<'_>>(key(d, b"Decode", b"D")).map(|a| a.iter::<f32>().collect::<Vec<_>>()) {
@@ -688,7 +718,7 @@ fn devicen_samples<'a>(st: &Stream<'a>, comps: usize, width: u32, height: u32) -
     if decoded.image_data.is_some() {
         return None;
     }
-    // Within `MAX_CMYK_PIXELS` and 32 colorants of 2 bytes this fits a 64-bit `usize`, not always a
+    // Within `max_cmyk_pixels` and 32 colorants of 2 bytes this fits a 64-bit `usize`, not always a
     // 32-bit one (the web build): checked.
     let pixels = usize::try_from(n).ok()?;
     let len = pixels.checked_mul(comps)?.checked_mul(size)?;
@@ -728,7 +758,7 @@ pub(crate) fn tint_gray(st: &Stream<'_>, cs: Option<&Object<'_>>, width: u32, he
     }
     // The same cap as CMYK images'.
     let n = u64::from(width) * u64::from(height);
-    if n == 0 || n > MAX_CMYK_PIXELS {
+    if n == 0 || n > max_cmyk_pixels() || !samples_fit(n, 1, bpc, 1, || stored_len(st)) {
         return Err(UNREAD_TINTS);
     }
     let (lo, hi) = match d.get::<Array<'_>>(key(d, b"Decode", b"D")).map(|a| a.iter::<f32>().collect::<Vec<_>>()).as_deref() {
@@ -776,6 +806,20 @@ pub(crate) fn has_mask(st: &Stream<'_>) -> bool {
     d.contains_key(b"SMask") || d.contains_key(b"Mask") || d.get::<u8>(b"SMaskInData").is_some_and(|v| v != 0)
 }
 
+/// Is the transparency of the image ([`has_mask`]) an explicit mask or a color key? The interpreter reads a
+/// soft mask in their place when there is one.
+pub(crate) fn has_explicit_mask(st: &Stream<'_>) -> bool {
+    let d = st.dict();
+    d.contains_key(b"Mask") && d.get::<Stream<'_>>(b"SMask").is_none() && d.get::<u8>(b"SMaskInData") != Some(1)
+}
+
+/// Does the transparency of the image ([`has_mask`]), as `r` draws it, bound its shape? An explicit mask or a
+/// color key does (ISO 32000-1, 11.6.4.2). A soft mask does when the graphics state sets `/AIS`, and is an
+/// opacity otherwise (11.6.4.3).
+pub(crate) fn mask_is_shape(r: &RasterImage<'_>) -> bool {
+    r.alpha_is_shape() || has_explicit_mask(r.stream())
+}
+
 #[cfg(test)]
 mod tests {
     use super::{neutral_levels, plates_fit, samples_fit};
@@ -783,26 +827,47 @@ mod tests {
     use vectorcraft_doc::cmyk::MAX_CMYK_PIXELS;
     use vectorcraft_doc::separated::Separated;
 
-    /// Every 8-bit CMYK image within the CMYK pixel limit is decoded; 16-bit samples and DeviceN
-    /// colorants past the allocation allowance are not.
+    /// At the usual allocation limit, images whose decoded samples fit are accepted without
+    /// reading the stored length. Images whose samples exceed the limit are rejected.
     #[test]
     fn samples_past_the_allocation_allowance_are_not_decoded() {
-        assert!(samples_fit(MAX_CMYK_PIXELS, 4, 8));
-        assert!(!samples_fit(MAX_CMYK_PIXELS, 4, 16), "16-bit samples take twice as much");
-        assert!(samples_fit(MAX_RASTER_ALLOC / 64, 32, 16), "32 colorants of 2 bytes");
-        assert!(!samples_fit(MAX_RASTER_ALLOC / 64 + 1, 32, 16));
-        assert!(!samples_fit(u64::MAX, 4, 8), "an overflowing size");
+        // Reading the stored length can decrypt the image data.
+        let unasked = || -> usize { panic!("the length isn't needed") };
+        vectorcraft_doc::with_max_raster_alloc(MAX_RASTER_ALLOC, || {
+            assert!(samples_fit(MAX_CMYK_PIXELS, 4, 8, 4, unasked));
+            assert!(!samples_fit(MAX_CMYK_PIXELS, 4, 16, 4, unasked), "16-bit samples take twice as much");
+            assert!(samples_fit(MAX_RASTER_ALLOC / 64, 32, 16, 4, unasked), "32 colorants of 2 bytes");
+            assert!(!samples_fit(MAX_RASTER_ALLOC / 64 + 1, 32, 16, 4, unasked));
+            assert!(!samples_fit(u64::MAX, 4, 8, 4, unasked), "an overflowing size");
+        });
+    }
+
+    /// A raised limit allows larger images when their combined allocations fit and the stored data
+    /// is long enough to qualify for the larger allowance.
+    #[test]
+    fn larger_images_are_read_when_one_image_may_take_more() {
+        let rows = u32::try_from(MAX_RASTER_ALLOC / 64 / 4096).unwrap();
+        let limit = 2 * MAX_RASTER_ALLOC;
+        let pixels = limit / 12;
+        vectorcraft_doc::with_max_raster_alloc(limit, || {
+            assert!(samples_fit(pixels, 4, 16, 4, || 1 << 20));
+            assert!(!samples_fit(pixels + 1, 4, 16, 4, || 1 << 20), "samples and inks exceed the raised limit");
+            assert!(!samples_fit(pixels, 4, 16, 4, || 1 << 10), "stored data is too short for the larger allowance");
+            assert!(!samples_fit(limit / 6 + 1, 1, 8, 5, || 1 << 20), "only the pixel count exceeds its usual limit");
+            assert!(plates_fit(4096, rows + 1, 14, || 1 << 20));
+            assert!(!plates_fit(4096, rows + 1, 14, || 1 << 10), "too short for its size");
+        });
     }
 
     /// A page at 300 ppi keeps the plates of six inks. An image whose plates a separated image could
     /// hold doesn't keep them when making it would take more than the allocation allowance.
     #[test]
     fn plates_past_the_allocation_allowance_are_not_kept() {
-        assert!(plates_fit(2550, 3300, 6));
+        assert!(plates_fit(2550, 3300, 6, || 1));
         let rows = u32::try_from(MAX_RASTER_ALLOC / 64 / 4096).unwrap();
-        assert!(plates_fit(4096, rows, 14), "64 bytes a pixel for 14 inks");
-        assert!(Separated::fits(4096, rows + 1, 14) && !plates_fit(4096, rows + 1, 14));
-        assert!(!plates_fit(0, 10, 2), "an empty image");
+        assert!(plates_fit(4096, rows, 14, || 1), "64 bytes a pixel for 14 inks");
+        assert!(Separated::fits(4096, rows + 1, 14) && !plates_fit(4096, rows + 1, 14, || 1 << 30));
+        assert!(!plates_fit(0, 10, 2, || 1), "an empty image");
     }
 
     #[test]

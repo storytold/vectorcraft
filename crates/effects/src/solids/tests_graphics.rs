@@ -558,6 +558,24 @@ fn a_stroked_graphic_draws_its_stroke_as_an_outline() {
 }
 
 #[test]
+fn a_mapped_graphic_keeps_the_fill_contours_of_overlapping_type() {
+    let style = vectorcraft_doc::CharStyle {
+        size: 100.0,
+        fill: Paint::solid(Color::BLACK),
+        stroke: Paint::solid(red()),
+        stroke_width: 4.0,
+        stroke_join: vectorcraft_doc::LineJoin::Round,
+        ..Default::default()
+    };
+    let t = vectorcraft_text::test_fonts::crossed_type(Point::ZERO, false, style).unwrap();
+    let mut d = document();
+    d.symbols[0].art = Arc::new(Node::new(NodeId(7), NodeKind::Text(Box::new(t))));
+    let pieces = pieces_of(&d, &d.symbols[0], &mut 0).unwrap();
+    let fill = pieces.iter().find(|p| p.paint == Paint::solid(Color::BLACK)).unwrap();
+    assert_eq!(fill.path.subpaths.len(), 4);
+}
+
+#[test]
 fn graphics_are_checked() {
     let n = object(EXTRUDE, json!({}));
     let check = |id: &str, graphics: Value| validate_three_d_in(None, &n, id, &json!({"graphics": graphics}));
@@ -1637,7 +1655,7 @@ fn a_line_that_reaches_farther_than_any_surface_is_not_cut() {
 }
 
 #[test]
-fn only_an_opaque_part_on_revolve_takes_a_seam_stroke() {
+fn only_an_opaque_part_reaches_over_the_faces_beside_its_own() {
     let piece = |paint: Paint, opacity: f32, blend: BlendMode| Unrolled {
         polygons: vec![],
         boxes: vec![],
@@ -1648,11 +1666,11 @@ fn only_an_opaque_part_on_revolve_takes_a_seam_stroke() {
         blend,
         place: Affine::IDENTITY,
     };
-    assert!(takes_seam(&piece(Paint::solid(red()), 1.0, BlendMode::Normal)));
-    assert!(!takes_seam(&piece(Paint::solid(red()), 0.5, BlendMode::Normal)));
-    assert!(!takes_seam(&piece(Paint::solid(red()), 1.0, BlendMode::Multiply)));
+    assert!(takes_lap(&piece(Paint::solid(red()), 1.0, BlendMode::Normal)));
+    assert!(!takes_lap(&piece(Paint::solid(red()), 0.5, BlendMode::Normal)));
+    assert!(!takes_lap(&piece(Paint::solid(red()), 1.0, BlendMode::Multiply)));
     // A pattern's tile may hold transparent art, which the overlap would show.
-    assert!(!takes_seam(&piece(Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY }, 1.0, BlendMode::Normal)));
+    assert!(!takes_lap(&piece(Paint::Pattern { pattern: "Dots".into(), xf: Affine::IDENTITY }, 1.0, BlendMode::Normal)));
 }
 
 /// The paths in `art` filled in a shade of red: the parts of the "Mark" graphic.

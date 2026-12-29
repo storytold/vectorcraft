@@ -18,7 +18,7 @@ fn select(s: &mut Session, ids: &[NodeId]) {
 /// A blend whose last key, a group drawn a quarter turn round (250, 250), holds a 100 pt square,
 /// which keeps the key's center in place, and a bar stored at (255, 245)–(285, 255) and drawn at
 /// (245, 255)–(255, 285). Returns the group, the square and the bar.
-fn quarter_turned_group(s: &mut Session) -> (NodeId, NodeId, NodeId) {
+pub(super) fn quarter_turned_group(s: &mut Session) -> (NodeId, NodeId, NodeId) {
     let a = rect(s, (50.0, 50.0), (20.0, 20.0));
     let square = rect(s, (250.0, 250.0), (100.0, 100.0));
     let bar = rect(s, (270.0, 250.0), (30.0, 10.0));
@@ -553,6 +553,77 @@ fn a_distort_of_a_blend_of_instances_is_about_the_art_its_turned_keys_draw() {
     let map = place(&s) * before.inverse();
     let want = corner + craft_geom::Vec2::new(3160.0 / 31.0, 1580.0 / 31.0);
     assert!((map * drawn_center).distance(want) < 1e-6, "{:?}, not {want:?}", map * drawn_center);
+}
+
+/// A Reflect drag that draws its axis outlines a turned key where the canvas draws it: the key as it
+/// was while the drag moves it, and with Real-time Drawing off the key as the release leaves it.
+#[test]
+fn a_reflect_drag_outlines_a_turned_key_where_it_is_drawn() {
+    use vectorcraft_tools::{Overlay, PointerEvent, PointerKind};
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    let around = |at: &[Point]| at.iter().fold(Rect::from_points(at[0], at[0]), |b, p| b.union_pt(*p));
+    for live in [true, false] {
+        let mut s = session();
+        let bar = quarter_turned_bar(&mut s);
+        select(&mut s, &[bar]);
+        let before = around(&drawn(&s, bar));
+        s.execute("prefs.set", &json!({"values": {"reflectDragDrawsAxis": true, "realTimeDrawing": live}})).unwrap();
+        s.select_tool("reflect", v).unwrap();
+        for (kind, y) in [(PointerKind::Down, 50.0), (PointerKind::Drag, 20.0)] {
+            s.pointer(&PointerEvent::new(kind, 400.0, y), v).unwrap();
+        }
+        // The other solid paths are the ring of the target on the pressed point.
+        let boxes: Vec<Rect> = s
+            .overlays(v)
+            .iter()
+            .flat_map(|o| match o {
+                Overlay::Outlines { paths, .. } => paths.iter().map(craft_geom::Shape::bounding_box).collect(),
+                Overlay::Path { path, color, .. } if *color == vectorcraft_tools::draw2::FEEDBACK => vec![craft_geom::Shape::bounding_box(path)],
+                _ => vec![],
+            })
+            .collect();
+        assert_eq!(boxes.len(), 1, "live: {live}, {boxes:?}");
+        s.pointer(&PointerEvent::new(PointerKind::Up, 400.0, 20.0), v).unwrap();
+        let after = around(&drawn(&s, bar));
+        assert!(after.x0 > 400.0, "the key is on the other side: {after:?}");
+        assert_rect(boxes[0], if live { before } else { after }, &format!("live: {live}"));
+    }
+}
+
+#[test]
+fn a_reflect_drag_outlines_a_selected_blend_once_when_its_turned_key_is_also_selected() {
+    use vectorcraft_tools::{Overlay, PointerEvent, PointerKind};
+
+    let v = ViewInfo { smart_guides: false, ..ViewInfo::default() };
+    for live in [true, false] {
+        let outlines = |with_key| {
+            let mut s = session();
+            let bar = quarter_turned_bar(&mut s);
+            let blend = s.doc().unwrap().doc.parent_of(bar).unwrap();
+            let ids = [blend, bar];
+            let ids = if with_key { &ids[..] } else { &ids[..1] };
+            select(&mut s, ids);
+            assert_eq!(s.doc().unwrap().selection.objects.as_slice(), ids);
+            s.prefs.reflect_drag_draws_axis = true;
+            s.prefs.real_time_drawing = live;
+            s.select_tool("reflect", v).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Down, 400.0, 50.0), v).unwrap();
+            s.pointer(&PointerEvent::new(PointerKind::Drag, 400.0, 20.0), v).unwrap();
+            s.overlays(v)
+                .into_iter()
+                .flat_map(|o| match o {
+                    Overlay::Outlines { paths, .. } if live => paths.iter().map(craft_geom::Shape::bounding_box).collect(),
+                    Overlay::Path { path, color, .. } if !live && color == vectorcraft_tools::draw2::FEEDBACK => {
+                        vec![craft_geom::Shape::bounding_box(&path)]
+                    }
+                    _ => vec![],
+                })
+                .collect::<Vec<_>>()
+        };
+        let blend_only = outlines(false);
+        assert!(!blend_only.is_empty(), "live: {live}");
+        assert_eq!(outlines(true), blend_only, "live: {live}");
+    }
 }
 
 #[test]

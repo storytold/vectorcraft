@@ -43,14 +43,56 @@ pub(crate) use hints::{hint_version, tool_hint};
 pub use status_bar::{StatusBarShow, deserialize_status_bar_show, set_status_bar_show, status_bar, status_readouts};
 #[cfg(test)]
 use status_bar::{color_profile_name, date_time_label};
-pub(crate) use status_bar::{status_message, status_version};
+pub(crate) use status_bar::{note_status_before_work, status_message, status_version};
 #[cfg(test)]
 use tabs::tab_title;
-pub(crate) use tabs::{TabClose, TabCommand, canvas_bars, document_window_title, show_document, window_tab};
+pub(crate) use tabs::{TabClose, TabCommand, canvas_bars, document_window_title, drop_unshown_dim, show_document, window_tab};
 pub use tabs::{doc_tabs, isolation_bar, step_document};
 
 /// The application bar's height, in points (compact).
 pub const APP_BAR_HEIGHT: f32 = 32.0;
+
+/// Context menu on empty space of a bottom bar (Document Bar, Help Bar) with a single
+/// hide item. Secondary releases over any rect in `occupied` leave the menu closed; keyboard
+/// context requests on the bar still open it. Returns `true` when the hide item was chosen.
+pub(crate) fn bar_hide_menu(
+    ui: &mut Ui,
+    bar_response: &egui::Response,
+    menu_label: &'static str,
+    item_label: &'static str,
+    occupied: &[egui::Rect],
+) -> bool {
+    use craft::ui::menu::MenuItem;
+
+    bar_menu(ui, bar_response, menu_label, occupied, |ui| MenuItem::new(item_label).show(ui).ran) == Some(true)
+}
+
+/// The context menu of [`bar_hide_menu`] with the items `rows` shows. Returns what `rows` returned while the menu is
+/// open.
+fn bar_menu<R>(
+    ui: &mut Ui,
+    bar_response: &egui::Response,
+    menu_label: &'static str,
+    occupied: &[egui::Rect],
+    mut rows: impl FnMut(&mut Ui) -> R,
+) -> Option<R> {
+    use craft::ui::contract::overlay::Opener;
+    use craft::ui::menu::Menu;
+
+    let on_member = Opener::context_release_at(bar_response).is_some_and(|pos| occupied.iter().any(|r| r.contains(pos)));
+    if on_member {
+        return None;
+    }
+    Menu::context(menu_label, bar_response).show(ui, |ui, _| rows(ui)).inner
+}
+
+/// Runs `command` to hide a bottom bar and posts an info toast telling the user where to show it again.
+pub(crate) fn hide_bar(app: &mut VectorcraftApp, command: &'static str, toast_message: &'static str) {
+    use vectorcraft_engine::cmd::toast::{Level, Toast};
+
+    menus::invoke(app, command, json!({}));
+    app.session.toast(Toast::new(toast_message, Level::Info));
+}
 
 /// The command the search button runs and shows the chord of.
 const PALETTE: &str = "help.commandPalette";
@@ -106,13 +148,9 @@ impl Trailing {
     }
 }
 
-/// The start of the bar: the brand mark (the OS draws its own icon in a native frame), the ArtCraft mark, Home and the
-/// menus.
+/// The start of the bar in every window frame: the brand mark, the ArtCraft mark, Home and the menus.
 fn leading(ui: &mut Ui, app: &mut VectorcraftApp) {
-    if !matches!(WindowHost::of(ui.ctx()).frame(), Frame::Native) {
-        let image = || (*brand::image()).clone();
-        Picture::new(tl!("VectorCraft"), brand::BRAND_KEY, image).show(ui);
-    }
+    Picture::sized(tl!("VectorCraft"), brand::BRAND_KEY, brand::image_at).show(ui);
     // A `Picture` takes no click, so the mark is the icon of a button.
     let about = tl!("About VectorCraft");
     let mark = IconButton::new(IconSpec::glyph(&brand::ARTCRAFT_MARK)).label(about).tooltip(about).glyphs(GlyphRole::ToolRail).show(ui);
@@ -381,6 +419,56 @@ mod slot_tests {
             SlotChange::Selection => {
                 app.select_tool("selection");
             }
+        }
+    }
+
+    /// Each preference of the Selection Options menu, and the Tool Icons style of its button, changes the Control slot's
+    /// version, so the bar is drawn again.
+    #[test]
+    fn the_control_slot_reads_the_selection_options() {
+        let _steady = crate::testing::steady_inputs();
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.select_tool("selection");
+        let mut panel = Panel::new(app, draw);
+        panel.frame();
+        let version = |panel: &Panel| control_version(&panel.app(), panel.ctx()).expect("the Selection tool's bar has a version");
+        for (key, value) in [
+            ("marqueeSelection", json!("enclosed")),
+            ("objectSelectionByPathOnly", json!(true)),
+            ("typeSelectionByPathOnly", json!(true)),
+            ("selectInsideUnfilledShapes", json!(true)),
+            ("selectBlendsAndEnvelopesByArt", json!(true)),
+            ("doubleClickToIsolate", json!(false)),
+            ("uiToolIcons", json!("current")),
+        ] {
+            let before = version(&panel);
+            assert_eq!(version(&panel), before, "nothing changed before {key}");
+            panel.app().run("prefs.set", json!({"key": key, "value": value})).unwrap();
+            assert_ne!(version(&panel), before, "{key}");
+        }
+    }
+
+    /// The interface language changes the Control slot's version, with a document open and with none, so the bar's
+    /// labels are drawn again.
+    #[test]
+    fn the_control_slot_reads_the_interface_language() {
+        use crate::i18n::{Lang, LangExt as _, in_language};
+
+        let _steady = crate::testing::steady_inputs();
+        let german = Lang::from_code("de").expect("German is bundled");
+        for document in [false, true] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            if document {
+                app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            }
+            app.select_tool("selection");
+            let mut panel = Panel::new(app, draw);
+            panel.frame();
+            let version = |lang| in_language(lang, || control_version(&panel.app(), panel.ctx()).expect("the bar has a version"));
+            let english = version(Lang::EN);
+            assert_eq!(version(Lang::EN), english, "document open: {document}, nothing changed");
+            assert_ne!(version(german), english, "document open: {document}");
         }
     }
 

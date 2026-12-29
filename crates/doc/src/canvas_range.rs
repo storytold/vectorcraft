@@ -22,12 +22,15 @@ pub struct BeyondCanvas {
     pub guides: usize,
     /// The ruler origin was beyond the canvas and is back at the origin.
     pub ruler_origin: bool,
+    /// The center of the drawing area ([`Document::canvas_center`]) was beyond the canvas and is back
+    /// at the artboards' center.
+    pub canvas_center: bool,
     /// The canvas whose limit was applied, which the warning names.
     pub canvas: CanvasKind,
 }
 
 impl BeyondCanvas {
-    /// The warning for what was removed, or `None` when nothing was.
+    /// The warning for what was removed or reset, or `None` when nothing was.
     pub fn note(&self) -> Option<String> {
         let count = |n: usize, one: &str, many: &str| match n {
             0 => None,
@@ -40,16 +43,21 @@ impl BeyondCanvas {
                 .flatten()
                 .collect();
         let limit = format!("more than {} pt from the origin", self.canvas.coord_limit());
-        match (parts.is_empty(), self.ruler_origin) {
-            (true, false) => None,
-            (true, true) => Some(format!("the ruler origin lay beyond the canvas ({limit}) and was reset")),
-            (false, origin) => Some(format!(
-                "{} beyond the canvas ({limit}) {} removed{}",
-                parts.join(", "),
-                if self.objects + self.artboards + self.guides == 1 { "was" } else { "were" },
-                if origin { "; the ruler origin, beyond it too, was reset" } else { "" }
-            )),
+        let reset = match (self.ruler_origin, self.canvas_center) {
+            (false, false) => None,
+            (true, false) => Some(("the ruler origin", "was")),
+            (false, true) => Some(("the center of the drawing area", "was")),
+            (true, true) => Some(("the ruler origin and the center of the drawing area", "were")),
+        };
+        if parts.is_empty() {
+            return reset.map(|(what, were)| format!("{what} lay beyond the canvas ({limit}) and {were} reset"));
         }
+        Some(format!(
+            "{} beyond the canvas ({limit}) {} removed{}",
+            parts.join(", "),
+            if self.objects + self.artboards + self.guides == 1 { "was" } else { "were" },
+            reset.map(|(what, were)| format!("; {what}, beyond it too, {were} reset")).unwrap_or_default()
+        ))
     }
 }
 
@@ -214,7 +222,7 @@ fn drop_guides(layer: &mut Arc<Node>, out: &impl Fn(&Node) -> bool, dropped: &mu
 
 impl Document {
     /// Whether reading this document on `canvas` would remove objects, artboards or guides,
-    /// or reset the ruler origin.
+    /// or reset the ruler origin or the center of the drawing area.
     pub fn has_beyond_canvas(&self, canvas: CanvasKind) -> bool {
         let limit = canvas.coord_limit();
         let far = |n: &Node| beyond(n, limit);
@@ -224,6 +232,7 @@ impl Document {
             || self.ruler_guides().iter().any(|g| !in_range(g.pos, limit))
             || !in_range(self.ruler_origin.x, limit)
             || !in_range(self.ruler_origin.y, limit)
+            || self.canvas_center.is_some_and(|c| !(in_range(c.x, limit) && in_range(c.y, limit)))
     }
 
     /// The objects of `ids`, and in the layers and groups of `ids`, that reach beyond the canvas
@@ -248,7 +257,8 @@ impl Document {
     /// (see [`BeyondCanvas::objects`]; a top-level layer clipping by a path beyond it is emptied
     /// and stops clipping), artboards with their ruler origins and artboard guides (their ids
     /// are retired, as deleting them does), guides with the layer guides of the layers removed,
-    /// and put a ruler origin beyond it back at the origin. Saved selections, assets and variable
+    /// and put a ruler origin beyond it back at the origin and a center of the drawing area beyond
+    /// it back at the artboards' center. Saved selections, assets and variable
     /// bindings then forget the objects removed. Run after [`Document::limit_depth`]. A document
     /// whose artboards were all removed has none left.
     pub fn drop_beyond_canvas(&mut self) -> BeyondCanvas {
@@ -299,6 +309,12 @@ impl Document {
         if !(in_range(self.ruler_origin.x, limit) && in_range(self.ruler_origin.y, limit)) {
             self.ruler_origin = Point::ZERO;
             gone.ruler_origin = true;
+        }
+        if let Some(c) = self.canvas_center
+            && !(in_range(c.x, limit) && in_range(c.y, limit))
+        {
+            self.recenter_canvas();
+            gone.canvas_center = true;
         }
         gone
     }
@@ -394,7 +410,10 @@ mod tests {
         let mut nodes = d.clone();
         assert_eq!(nodes.guides_into_nodes(), 4);
         let gone = d.drop_beyond_canvas();
-        assert_eq!(gone, BeyondCanvas { objects: 0, artboards: 1, guides: 3, ruler_origin: true, canvas: CanvasKind::Standard });
+        assert_eq!(
+            gone,
+            BeyondCanvas { objects: 0, artboards: 1, guides: 3, ruler_origin: true, canvas_center: false, canvas: CanvasKind::Standard }
+        );
         assert_eq!(d.artboards.len(), 1);
         assert_eq!(d.saved_guides, [guide(50.0, None)], "the far artboard's own guide goes with it");
         assert_eq!(nodes.drop_beyond_canvas(), gone);
@@ -537,7 +556,10 @@ mod tests {
         let mut nodes = d.clone();
         assert_eq!(nodes.guides_into_nodes(), 9);
         let gone = d.drop_beyond_canvas();
-        assert_eq!(gone, BeyondCanvas { objects: 4, artboards: 4, guides: 5, ruler_origin: false, canvas: CanvasKind::Standard });
+        assert_eq!(
+            gone,
+            BeyondCanvas { objects: 4, artboards: 4, guides: 5, ruler_origin: false, canvas_center: false, canvas: CanvasKind::Standard }
+        );
         assert_eq!(d.artboards.iter().map(|a| a.id).collect::<Vec<_>>(), [kept]);
         let left: Vec<f64> = d.saved_guides.iter().map(|g| g.pos).collect();
         assert_eq!(left, [2.0, 4.0, 6.0, 9.0], "the guides that stay keep their order");
@@ -656,5 +678,24 @@ mod tests {
         let left = d.ruler_guides();
         assert_eq!(left.len(), 33);
         assert!(left.iter().all(|g| g.pos == 5.0));
+    }
+
+    #[test]
+    fn drop_beyond_canvas_resets_invalid_canvas_center() {
+        for bad in [Point::new(f64::NAN, 0.0), Point::new(f64::INFINITY, 10.0), Point::new(MAX_COORD + 1.0, 0.0)] {
+            let mut d = Document::new(200.0, 100.0);
+            d.canvas_center = Some(bad);
+            assert!(d.has_beyond_canvas(CanvasKind::Standard), "{bad:?}");
+            let gone = d.drop_beyond_canvas();
+            assert_eq!(d.canvas_center, Some(Point::new(100.0, 50.0)), "bad center {bad:?} should reset to artboard center");
+            assert_eq!(gone, BeyondCanvas { canvas_center: true, ..Default::default() });
+            let limit = format!("beyond the canvas (more than {MAX_COORD} pt from the origin)");
+            assert_eq!(gone.note().unwrap(), format!("the center of the drawing area lay {limit} and was reset"));
+            let both = BeyondCanvas { ruler_origin: true, ..gone };
+            assert_eq!(both.note().unwrap(), format!("the ruler origin and the center of the drawing area lay {limit} and were reset"));
+            let removed = BeyondCanvas { guides: 2, ..gone };
+            assert_eq!(removed.note().unwrap(), format!("2 guides {limit} were removed; the center of the drawing area, beyond it too, was reset"));
+            assert!(!d.has_beyond_canvas(CanvasKind::Standard), "nothing is left to reset");
+        }
     }
 }

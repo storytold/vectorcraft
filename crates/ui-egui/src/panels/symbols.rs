@@ -5,15 +5,17 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
-use std::sync::{Arc, Weak};
+use std::sync::Arc;
+use vectorcraft_ui_dialogs::panels::symbols::symbol_size;
+pub(crate) use vectorcraft_ui_dialogs::panels::symbols::{SymbolKey, Thumbs, document_symbols, paint_symbol};
 
 use craft::behavior::{IconId, Selection, SelectionModel as _};
 use craft::keymap::Mods;
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{
-    Bind, DropAt, DropPlace, Entry, ListDrag, MemoProps, PopupKind, Props as _, SelectMode, Show as _, ShowContainer as _, Trigger,
+    Bind, DropAt, DropPlace, Entry, ListDrag, MemoProps, PopupKind, Props as _, SelectMode, Show as _, ShowContainer as _, Sizing, Trigger,
 };
 use craft::ui::display::Divider;
 use craft::ui::form::Field;
@@ -22,16 +24,13 @@ use craft::ui::patterns::presets::{
     PresetBrowser, PresetDrop, PresetEvent, PresetFns, PresetRow, PresetRowMenu, PresetSource, PresetState, PresetView,
 };
 use craft::ui::pickers::Select;
-use craft::ui::primitives::textures::{Priority, Revision, ThumbPaint, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails};
 use craft::ui::primitives::{ContentPainterCx, IconSpec};
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::sections::{DropAction, FooterAction, FooterBar, FooterOutput, Panel};
-use craft::ui::style::DataColor;
-use egui::{Color32, Rect, Ui};
+use egui::{Rect, Ui};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, NodeId, NodeKind};
 use vectorcraft_engine::DocState;
-use vectorcraft_engine::cmd::clipboard::{ArtResources, art_resources};
 use vectorcraft_engine::cmd::swatchlib::LibraryInfo;
 use vectorcraft_engine::cmd::symbollib::{self, SymbolLibrary};
 
@@ -46,146 +45,6 @@ use crate::panel_drag::PanelDrag;
 /// The icon of the panel's tab and of its empty state.
 pub(crate) const ICON: &str = "dc-symbols-panel";
 
-/// The largest side of a symbol thumbnail, in pixels. A larger chip draws its thumbnail scaled up.
-const MAX_THUMB_PX: f32 = 1024.0;
-
-/// The pixels on a side of the thumbnail for a chip `size` points wide at `pixels_per_point`: 8
-/// to [`MAX_THUMB_PX`].
-fn thumb_px(size: f32, pixels_per_point: f32) -> u32 {
-    let px = (size * pixels_per_point).round();
-    if px.is_nan() { 8 } else { px.clamp(8.0, MAX_THUMB_PX) as u32 }
-}
-
-/// A symbol in the Symbols panel: the uid of the document it belongs to and its name. It keys the
-/// panel's rows and is what a symbol dragged out of the panel carries (`ListDrag<SymbolKey>`), so a
-/// drop knows the document the symbol came from.
-#[derive(Clone, Debug, PartialEq, Eq, Hash, MemoProps)]
-pub(crate) struct SymbolKey {
-    /// The uid of the document whose Symbols panel showed the symbol.
-    pub doc: u64,
-    /// The document's revert count: a drag held across File › Revert names a symbol of contents that are gone.
-    pub reverts: u64,
-    /// The symbol's name.
-    pub name: String,
-}
-
-/// Which picture of a symbol a thumbnail is, keyed by the symbol's [`Thumbs`] key, which changes
-/// with anything the picture shows.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-enum SymbolThumb {
-    /// An instance at its natural size ([`render_thumb`]).
-    Symbol { key: u64 },
-    /// The art's bounds (`art`, as `f64` bits) stretched to `w` × `h` pixels ([`render_art`]).
-    Art { key: u64, w: u32, h: u32, art: [u64; 4] },
-}
-
-/// Makes the pictures of symbol `name` of `doc`.
-struct SymbolPictures<'a> {
-    doc: &'a Document,
-    name: &'a str,
-}
-
-impl ThumbSource<SymbolThumb> for SymbolPictures<'_> {
-    /// The key names the symbol's content. Stroke trimming can change how it is drawn.
-    fn revision(&self, key: &SymbolThumb, _: &ThumbRequest) -> Revision {
-        Revision::of(&(key, vectorcraft_render::effects::stroke::trim_generation()))
-    }
-
-    /// Rendered on the UI thread, which the store limits to a few renders a pass. An art picture is
-    /// `w` × `h`, which never exceeds the request's side: both come from the same cell, the side
-    /// rounded up ([`paint_symbol_art`]).
-    fn render(&self, key: &SymbolThumb, request: &ThumbRequest) -> ThumbRender {
-        #[cfg(test)]
-        counters::RENDERED.with(|c| c.set(c.get() + 1));
-        let mut renderer = vectorcraft_render::Renderer::new();
-        let img = match key {
-            SymbolThumb::Symbol { .. } => render_thumb(&mut renderer, self.doc, self.name, request.side),
-            SymbolThumb::Art { w, h, art, .. } => {
-                let [x0, y0, x1, y1] = art.map(f64::from_bits);
-                render_art(&mut renderer, self.doc, self.name, craft_geom::Rect::new(x0, y0, x1, y1), (*w, *h))
-            }
-        };
-        img.map_or(ThumbRender::Blank, |img| ThumbRender::Ready(crate::canvas::color_image_owned(img)))
-    }
-}
-
-/// Paints the picture `key` of symbol `name` of `doc` into `rect`, on white paper, from the one
-/// store of symbol thumbnails (the panel, library panels and dialogs share it).
-fn paint_picture(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Document, name: &str, key: &SymbolThumb) {
-    let ctx = cx.painter.ctx();
-    let thumbs = Thumbnails::<SymbolThumb>::in_context(ctx, "symbols", ThumbnailOptions::new().max_side(MAX_THUMB_PX as u32));
-    let request = ThumbRequest::for_cell(rect.width().max(rect.height()), cx.pixels_per_point());
-    let pictures = SymbolPictures { doc, name };
-    let state = thumbs.state(ctx, &crate::ink_retry::InkRetry::new(ctx, "symbols", &pictures), key, &request, Priority::VISIBLE);
-    thumbs.paint(cx, rect, &state, &ThumbPaint::default().paper(DataColor::new(Color32::WHITE)));
-}
-
-/// Symbol `name`'s thumbnail (keyed by `keys`, [`document_symbols`] or [`library_symbols`] of
-/// `doc`) on white in `rect`: the panel's tiles and rows, a library panel's, and the 3D dialogs'
-/// graphics.
-// PLAN: ap.AS10 gives `doc: &Arc<Document>`, but a symbol library's document is a plain
-// `Document` (`SymbolLibrary::doc`); `&Document` takes both, as an `&Arc<Document>` coerces.
-pub(crate) fn paint_symbol(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Document, keys: &Thumbs, name: &str) {
-    let Some(&key) = keys.keys.get(name) else { return };
-    paint_picture(cx, rect, doc, name, &SymbolThumb::Symbol { key });
-}
-
-/// Symbol `name`'s art on white in `rect`, its bounds `art` (at its own size, as a mapped graphic
-/// measures them) stretched to fill `rect`, as a box the art is scaled into shows it. The art is
-/// rendered at most [`MAX_THUMB_PX`] pixels on a side, keyed by its key in `keys`.
-pub(crate) fn paint_symbol_art(cx: &ContentPainterCx<'_>, rect: Rect, doc: &Document, keys: &Thumbs, name: &str, art: craft_geom::Rect) {
-    let Some(&key) = keys.keys.get(name) else { return };
-    let ppp = cx.pixels_per_point();
-    let (w, h) = (thumb_px(rect.width(), ppp), thumb_px(rect.height(), ppp));
-    let art = [art.x0, art.y0, art.x1, art.y1].map(f64::to_bits);
-    paint_picture(cx, rect, doc, name, &SymbolThumb::Art { key, w, h, art });
-}
-
-/// The thumbnail keys of a document version's or a library's symbols, worked out once for it
-/// ([`document_symbols`], [`library_symbols`]): a symbol's key is its name, its art and every
-/// resource the art uses ([`art_resources`]: the symbols it nests, patterns with their options,
-/// swatches and colour groups, gradients, images, styles…), and whether the document is CMYK (drawn
-/// through ink planes), plus the active color settings and profiles, so a thumbnail renders again when one of those changes and stays cached when
-/// anything else does.
-pub(crate) struct Thumbs {
-    keys: HashMap<String, u64>,
-    /// Keeps the addresses the keys count from being reused.
-    _kept: Vec<(Weak<Node>, ArtResources)>,
-}
-
-impl Thumbs {
-    fn of(doc: &Document) -> Self {
-        use std::hash::{Hash, Hasher};
-        let mut keys = HashMap::new();
-        let mut kept = vec![];
-        // The variants too, which a 3D object's mapped graphic can draw.
-        for s in &doc.symbols {
-            #[cfg(test)]
-            counters::KEYED.with(|c| c.set(c.get() + 1));
-            let deps = art_resources(doc, [&*s.art]);
-            let mut h = std::collections::hash_map::DefaultHasher::new();
-            (&s.name, Arc::as_ptr(&s.art) as usize, deps.key, doc.color_mode == vectorcraft_doc::ColorMode::Cmyk, super::color_key()).hash(&mut h);
-            keys.entry(s.name.clone()).or_insert(h.finish());
-            kept.push((Arc::downgrade(&s.art), deps));
-        }
-        Self { keys, _kept: kept }
-    }
-
-    /// The thumbnail key of symbol `name` (none when there is no such symbol).
-    #[cfg(test)]
-    pub(crate) fn key(&self, name: &str) -> Option<u64> {
-        self.keys.get(name).copied()
-    }
-}
-
-/// [`Thumbs`] of document `doc` at `revision` and the current color context.
-pub(crate) fn document_symbols(doc: &Arc<Document>, revision: u64) -> Rc<Thumbs> {
-    thread_local! {
-        static MEMO: RefCell<Memo<Document, Thumbs>> = RefCell::new(Memo::default());
-    }
-    MEMO.with(|m| m.borrow_mut().get(doc, revision.wrapping_add(super::color_key()), || Thumbs::of(doc)))
-}
-
 /// [`Thumbs`] of symbol library `lib` and the current color context.
 pub(crate) fn library_symbols(lib: &Arc<SymbolLibrary>) -> Rc<Thumbs> {
     thread_local! {
@@ -194,56 +53,8 @@ pub(crate) fn library_symbols(lib: &Arc<SymbolLibrary>) -> Rc<Thumbs> {
     MEMO.with(|m| m.borrow_mut().get(lib, super::color_key(), || Thumbs::of(&lib.doc)))
 }
 
-/// Symbol thumbnails' keys worked out and thumbnails rendered on this test thread.
 #[cfg(test)]
-pub(crate) mod counters {
-    thread_local! {
-        pub(crate) static KEYED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-        pub(crate) static RENDERED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-    }
-}
-
-/// Symbol `name` of `doc` rendered `px` pixels wide: an instance at its natural size, alone on a
-/// copy of `doc` that keeps its resources (the symbols it nests, patterns, images, swatches,
-/// brushes, graphic styles) but none of its art. White paper goes beneath each ink plane.
-fn render_thumb(r: &mut vectorcraft_render::Renderer, doc: &Document, name: &str, px: u32) -> Option<vectorcraft_render::Rendered<Vec<u32>>> {
-    let (w, h) = symbol_size(doc, name);
-    let mut d = doc.clone();
-    let layer = d.alloc_id();
-    d.layers = vec![Arc::new(Node::layer(layer, "Preview", vectorcraft_doc::LayerColor::Preset(0)))];
-    let id = d.alloc_id();
-    let xf = craft_geom::Affine::scale_non_uniform(w / 20.0, h / 20.0);
-    d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf })).ok()?;
-    r.render_node_thumbnail_words(&d, d.node(id)?, px, Some([255; 4]))
-}
-
-/// Symbol `name` of `doc` (an instance at its natural size, as [`render_thumb`] places it) drawn
-/// into `w` × `h` pixels with its bounds `art` stretched to fill them. `None` for bounds with no
-/// area. White paper goes beneath each ink plane, as in [`render_thumb`].
-fn render_art(
-    r: &mut vectorcraft_render::Renderer,
-    doc: &Document,
-    name: &str,
-    art: craft_geom::Rect,
-    (w, h): (u32, u32),
-) -> Option<vectorcraft_render::Rendered<Vec<u32>>> {
-    let (aw, ah) = (art.width(), art.height());
-    if !(aw.is_finite() && ah.is_finite() && aw > 0.0 && ah > 0.0) {
-        return None;
-    }
-    let (sw, sh) = symbol_size(doc, name);
-    let mut d = doc.clone();
-    let layer = d.alloc_id();
-    d.layers = vec![Arc::new(Node::layer(layer, "Preview", vectorcraft_doc::LayerColor::Preset(0)))];
-    let id = d.alloc_id();
-    let xf = craft_geom::Affine::scale_non_uniform(sw / 20.0, sh / 20.0);
-    let n = Node::new(id, NodeKind::SymbolInstance { symbol: name.into(), xf });
-    let view = craft_geom::Affine::scale_non_uniform(f64::from(w) / aw, f64::from(h) / ah) * craft_geom::Affine::translate((-art.x0, -art.y0));
-    let (w, h) = (u16::try_from(w).ok()?, u16::try_from(h).ok()?);
-    d.insert(Some(layer), 0, n).ok()?;
-    let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), ..Default::default() };
-    Some(r.render_words(&d, u32::from(w), u32::from(h), view, &opts))
-}
+pub(crate) use vectorcraft_ui_dialogs::panels::symbols::counters;
 
 /// The active document's current symbol (`symbol.list`'s `current`), read without running a
 /// command; `None` without a document or symbols.
@@ -577,8 +388,8 @@ const AT_START: usize = 4;
 /// The panel: the document's symbols in a preset browser, over the footer's actions.
 ///
 /// A click makes a symbol current and a double click edits it; a symbol drags out to the canvas,
-/// onto New Symbol (duplicated) or onto Delete Symbol. Art dragged off the canvas and dropped on the
-/// list becomes a symbol (Shift at the release keeps the art as ordinary art); dropped on a symbol
+/// onto New Symbol (duplicated) or onto Delete Symbol. Art dragged off the canvas and dropped on
+/// the panel's body becomes a symbol (Shift at the release keeps the art as ordinary art); dropped on a symbol
 /// with Alt it redefines that symbol in one undo step, and Alt+Shift also keeps the art.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let Some((doc, revision, uid, reverts, has_sel)) =
@@ -629,9 +440,10 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         .collection_body()
         .footer(|ui, _| *footer.borrow_mut() = Some(FooterBar::actions(actions.clone()).at_start(AT_START).show_footer(ui)))
         .show(ui, |ui, _| {
-            // Art dropped anywhere on the list becomes a symbol; dropped on a symbol, the browser's
-            // own target takes it.
-            DropAction::<PanelDrag>::new(move |drag| art_of(drag, uid, reverts).is_some()).show(ui, |ui, _| {
+            // Art dropped anywhere in the panel's body becomes a symbol, in the blank space beside and below the
+            // symbols or the empty message too; dropped on a symbol, the browser's own target takes it.
+            let art = DropAction::<PanelDrag>::new(move |drag| art_of(drag, uid, reverts).is_some()).sizing(Sizing::Fill);
+            art.show(ui, |ui, _| {
                 // With no symbols the body says how to make one, as the other panels' empty states do.
                 if doc.symbols.is_empty() {
                     super::empty_state(ui, ICON, tl!("No symbols in this document"), tl!("Select art and click New Symbol to make one."));
@@ -1149,13 +961,6 @@ fn add(app: &mut VectorcraftApp, p: Value) {
     if let Err(e) = app.run("symbol.addFromLibrary", p) {
         app.status(e);
     }
-}
-
-/// Symbol `name`'s natural size in `doc`.
-fn symbol_size(doc: &Document, name: &str) -> (f64, f64) {
-    let size = doc.unknown.get(vectorcraft_doc::SYMBOL_SIZES).and_then(|m| m.get(name));
-    size.and_then(|v| Some((v.get(0)?.as_f64()?, v.get(1)?.as_f64()?)))
-        .unwrap_or((2.0 * vectorcraft_doc::SYMBOL_HALF, 2.0 * vectorcraft_doc::SYMBOL_HALF))
 }
 
 /// `window.symbolLibrary {library}`: open a symbol library in its own panel (`library` null closes

@@ -270,6 +270,18 @@ pub(crate) fn text_geom(t: &TextObject) -> TextGeom {
     text_geom_snapped(t, None)
 }
 
+/// The glyph outlines of `t` in document space with the glyphs on whole pixels, as
+/// [`text_geom_snapped`] puts them for `snap`. `None` when no glyph moves.
+pub(crate) fn snapped_outline(t: &TextObject, snap: Affine) -> Option<BezPath> {
+    let mut layout = vectorcraft_text::shared_layout(t).unwrap_or_else(|| Arc::new(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t)));
+    if !Arc::make_mut(&mut layout).snap_to_pixels(snap) {
+        return None;
+    }
+    let mut outline = layout.to_bezpath();
+    outline.apply_affine(t.xf);
+    Some(outline)
+}
+
 /// Glyph geometry of `t`; `snap` (text space → device pixels) puts the glyphs on whole pixels.
 pub(crate) fn text_geom_snapped(t: &TextObject, snap: Option<Affine>) -> TextGeom {
     let db = vectorcraft_text::FontDb::global();
@@ -279,6 +291,12 @@ pub(crate) fn text_geom_snapped(t: &TextObject, snap: Option<Affine>) -> TextGeo
         // A shared layout is copied first: the Type tool reads it unsnapped.
         Arc::make_mut(&mut layout).snap_to_pixels(xf);
     }
+    laid_out_geom(t, &layout)
+}
+
+/// Glyph geometry of `t` as `layout`, made of `t` with the global font database, places its glyphs.
+pub(crate) fn laid_out_geom(t: &TextObject, layout: &vectorcraft_text::TextLayout) -> TextGeom {
+    let db = vectorcraft_text::FontDb::global();
     let mut all = BezPath::new();
     let mut spans: Vec<(usize, Range<usize>)> = vec![];
     let mut stroke_candidates = Vec::new();
@@ -361,7 +379,7 @@ pub(crate) fn text_geom_snapped(t: &TextObject, snap: Option<Affine>) -> TextGeo
         push(&mut all, g.run, &g.outline);
     }
     // Underline and strikethrough bars, painted as their run's type is (#847).
-    for (run, bar) in vectorcraft_text::decorations(&layout, db, t) {
+    for (run, bar) in vectorcraft_text::decorations(layout, db, t) {
         push(&mut all, run, &bar);
     }
     TextGeom {
@@ -428,5 +446,31 @@ mod tests {
         assert_eq!(PathData::from_bezpath(&boundary).subpaths.len(), 2);
         assert_eq!(boundary.winding(kurbo::Point::new(4.0, 8.0)), 0, "the counter stays open");
         assert_ne!(boundary.winding(kurbo::Point::new(15.0, 8.0)), 0, "the overlap stays filled");
+    }
+
+    #[test]
+    fn stroke_boundary_keeps_contours_that_enclose_nothing() {
+        let mut original =
+            glyph([(Rect::new(0.0, 0.0, 20.0, 20.0), false), (Rect::new(10.0, 0.0, 30.0, 20.0), false), (Rect::new(40.0, 0.0, 50.0, 20.0), false)]);
+        let (dot, inner) = ((15.0, 30.0), (15.0, 10.0));
+        let segment = [(0.0, 40.0), (30.0, 40.0)];
+        let horizontal = [(40.0, 40.0), (50.0, 40.0), (60.0, 40.0)];
+        let diagonal = [(40.0, 50.0), (40.0, 50.0), (50.0, 55.0), (60.0, 60.0)];
+        for point in [dot, inner] {
+            original.move_to(point);
+            original.close_path();
+        }
+        for line in [segment.as_slice(), horizontal.as_slice(), diagonal.as_slice()] {
+            original.move_to(line[0]);
+            for &point in &line[1..] {
+                original.line_to(point);
+            }
+            original.close_path();
+        }
+        let boundary = PathData::from_bezpath(&stroke_boundary(&original).expect("the first two contours overlap"));
+        let points: Vec<Vec<_>> = boundary.subpaths.iter().map(|part| part.anchors.iter().map(|a| (a.p.x, a.p.y)).collect()).collect();
+        assert_eq!(points.len(), 7, "the outside of two contours, the third contour, two points and three lines: {points:?}");
+        assert_eq!(points[2..], [vec![dot], vec![inner], segment.to_vec(), horizontal.to_vec(), diagonal.to_vec()]);
+        assert_eq!(boundary.subpaths.iter().filter(|part| part.closed).count(), 7, "every contour is closed");
     }
 }

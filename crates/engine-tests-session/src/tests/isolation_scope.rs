@@ -372,8 +372,8 @@ fn knife_refuses_a_cut_that_changes_the_fill_of_a_compound_path() {
 fn knife_refuses_a_member_whose_holes_cannot_be_told() {
     let mut s = session();
     let a = rect(&mut s, 100.0, 100.0, 100.0, 100.0);
-    // 1,500 squares on the same spot: more pairs of overlapping segments than a boolean takes.
-    let b = id_of(&run(&mut s, "path.create", json!({"d": "M300 100H400V200H300Z".repeat(1500)})));
+    // 1,500 squares on the same spot in that square: more pairs of overlapping segments than a boolean takes.
+    let b = id_of(&run(&mut s, "path.create", json!({"d": "M130 130H170V170H130Z".repeat(1500)})));
     let g = compound(&mut s, a, b);
     run(&mut s, "object.isolate", json!({"id": a.0}));
     let (before, undo) = (node(&s, g), s.doc().unwrap().history.undo.len());

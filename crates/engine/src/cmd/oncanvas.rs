@@ -3,12 +3,13 @@
 //! or away from where it is stored ([`vectorcraft_doc::hit::drawn_transform`]).
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 
 use craft_geom::{Affine, PathData, Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::hit::{HeldKeys, drawn_document, drawn_transform};
+use vectorcraft_doc::hit::{HeldKeys, drawn_document, drawn_transform, drawn_transforms};
 use vectorcraft_doc::live::{envelope_grid, warp_grid};
-use vectorcraft_doc::{Document, EnvelopeKind, GradientMesh, Node, NodeId, NodeKind};
+use vectorcraft_doc::{Document, EnvelopeKind, GradientMesh, Node, NodeId, NodeKind, Selection};
 
 use super::{finite_numbers, object_param, switch_or};
 use crate::{DocState, Result, Session};
@@ -57,6 +58,55 @@ pub(crate) fn is_drawn(p: &Value) -> bool {
     super::bool_or(p, "drawn", false)
 }
 
+/// Sets `drawn` in `p`, the params of a tool's preview `cmd` in the canvas's coordinates, when `cmd`
+/// takes it and a blend of `doc` draws one of the objects it edits ([`edited_on_canvas`]) away from
+/// where it is stored.
+pub(crate) fn mark_drawn(cmd: &str, p: &mut Value, doc: &Document, selection: &Selection) {
+    let edited = edited_on_canvas(cmd, p, selection);
+    let Some(params) = p.as_object_mut().filter(|params| !params.contains_key("drawn")) else { return };
+    if !drawn_transforms(doc, edited).is_empty() {
+        params.insert("drawn".into(), Value::Bool(true));
+    }
+}
+
+/// Whether a blend of `doc` places one of the objects `ids` in another way than a blend of `began` did.
+/// An object that `doc` does not hold is left out.
+pub(crate) fn placed_anew(mut ids: Vec<NodeId>, began: &Document, doc: &Document) -> bool {
+    ids.retain(|id| doc.node(*id).is_some());
+    let placements = |doc: &Document| -> HashMap<NodeId, Affine> { drawn_transforms(doc, ids.iter().copied()).into_iter().collect() };
+    placements(began) != placements(doc)
+}
+
+/// Returns the objects that `cmd` edits ([`edited_objects`]). Returns an empty list for a command that does not take
+/// `drawn`.
+pub(crate) fn edited_on_canvas(cmd: &str, p: &Value, selection: &Selection) -> Vec<NodeId> {
+    if !super::find_command(cmd).is_some_and(|spec| super::plugin_call::takes_param(spec, "drawn")) {
+        return vec![];
+    }
+    edited_objects(cmd, p, selection)
+}
+
+/// Scalar parameters that name required objects for a drag.
+pub(crate) fn drag_object_keys(cmd: &str) -> &'static [&'static str] {
+    match cmd {
+        "object.objectsOnPath.moveMember" => &["id", "group", "member", "target"],
+        _ => &["id"],
+    }
+}
+
+/// Returns the named objects and any selection the command also uses.
+pub(crate) fn edited_objects(cmd: &str, p: &Value, selection: &Selection) -> Vec<NodeId> {
+    let Some(params) = p.as_object() else { return vec![] };
+    let ids = params.get("ids").and_then(Value::as_array).into_iter().flatten();
+    let keys = drag_object_keys(cmd).iter().filter_map(|key| params.get(*key));
+    let items = params.values().filter_map(Value::as_array).flatten().filter_map(|item| item.get("id"));
+    let mut edited: Vec<NodeId> = keys.chain(ids).chain(items).filter_map(Value::as_u64).map(NodeId).collect();
+    if edited.is_empty() || cmd == "path.moveAnchors" {
+        edited.extend(selection.objects.iter().chain(selection.anchors.keys()).copied());
+    }
+    edited
+}
+
 /// The active document for measuring the objects `ids` of a command with the params `p`: with
 /// [`is_drawn`], with those objects where the canvas shows them ([`drawn_document`]), and the
 /// selection too unless `p` names its objects.
@@ -91,6 +141,11 @@ fn settled(n: &Node, q: Point) -> Point {
         _ => None,
     };
     on_path().or_else(on_mesh).unwrap_or(q)
+}
+
+/// Convert a drawn point to stored coordinates and preserve exact existing points.
+pub(super) fn stored_point(n: &Node, transform: Affine, point: Point) -> Point {
+    if transform == Affine::IDENTITY { point } else { settled(n, transform.inverse() * point) }
 }
 
 /// The points of `n` that the pieces of `path.quickPen`'s params `p` can end on, each where `m` draws
@@ -142,7 +197,7 @@ pub(crate) fn on_canvas(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&m
     let mut q = p.clone();
     let number = |key: &str| p.get(key).and_then(Value::as_f64);
     if let (Some(x), Some(y)) = (number("x"), number("y")) {
-        let at = settled(n, back * Point::new(x, y));
+        let at = stored_point(n, m, Point::new(x, y));
         (q["x"], q["y"]) = (json!(at.x), json!(at.y));
     }
     for key in ["in", "out", "at"] {

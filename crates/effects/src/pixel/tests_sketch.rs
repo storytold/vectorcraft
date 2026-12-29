@@ -69,6 +69,9 @@ fn survives(id: &str, params: &[serde_json::Value]) {
             if s.px == 1.0 {
                 assert_eq!(alphas(&out), alphas(&src), "{id}: coverage kept");
             }
+            if s.px.is_nan() {
+                assert_eq!(out, src, "{id}: nothing drawn at an invalid place");
+            }
         }
     }
     // A size that doesn't match, and an empty raster, do nothing.
@@ -98,6 +101,15 @@ fn photocopy_copies_the_edges_of_dark_areas() {
 }
 
 #[test]
+fn stamp_keeps_a_faint_mark_black_at_any_smoothness() {
+    let (w, h) = (192, 192);
+    let src = image(w, h, |x, y| if (x, y) == (96, 96) { [0, 0, 0, 40] } else { [0; 4] });
+    for smoothness in [1, 50] {
+        assert!(run("sketch.stamp", json!({ "smoothness": smoothness }), &src, w, h) == src, "{smoothness}");
+    }
+}
+
+#[test]
 fn stamp_prints_solid_black_and_white() {
     assert_eq!(fx("sketch.stamp", json!({})), PixelFx::Stamp { balance: 25.0, smoothness: 5.0 });
     assert_eq!(fx("sketch.stamp", json!({"lightDarkBalance": 1e308, "smoothness": -1})), PixelFx::Stamp { balance: 50.0, smoothness: 1.0 });
@@ -106,7 +118,7 @@ fn stamp_prints_solid_black_and_white() {
     let few = run("sketch.stamp", json!({"lightDarkBalance": 0}), &src, w, h);
     let many = run("sketch.stamp", json!({"lightDarkBalance": 50}), &src, w, h);
     assert!(black(&many) > black(&few), "{} vs {}", black(&many), black(&few));
-    // Pure black and white, but for the one pixel wide edges.
+    // Pure black and white, but for the edges about a pixel wide.
     let mixed = many.as_chunks::<4>().0.iter().filter(|p| p[0] != 0 && p[0] != 255).count();
     assert!(mixed * 10 < many.len() / 4, "{mixed} grey pixels");
     assert_eq!(at(&many, w, 0, 4), 0);
@@ -131,7 +143,7 @@ fn charcoal_smears_dark_detail_and_leaves_flat_areas_paper() {
     assert!((28..36).any(|x| at(&out, w, x, 24) < 64), "edge");
     assert!((8..16).chain(48..64).all(|x| at(&out, w, x, 24) == 255), "flat areas stay paper");
     // Detail in a midtone takes charcoal, the more the balance reaches into the lights.
-    let mid = image(w, h, |x, y| grey(if (x / 2 + y / 2) % 2 == 0 { 80 } else { 150 }));
+    let mid = image(w, h, |x, y| grey(if super::pixelate::rand(1, x as i64, y as i64, 0) < 0.5 { 80 } else { 150 }));
     let darker = run("sketch.charcoal", json!({"lightDarkBalance": 100}), &mid, w, h);
     let lighter = run("sketch.charcoal", json!({"lightDarkBalance": 0}), &mid, w, h);
     assert!(black(&darker) > black(&lighter) + w * h / 4, "{} vs {}", black(&darker), black(&lighter));
@@ -169,11 +181,74 @@ fn sketch_filters_reach_beyond_nothing_they_do_not_paint() {
     for id in ["sketch.charcoal", "sketch.conteCrayon", "sketch.photocopy", "sketch.stamp"] {
         assert_eq!(fx(id, json!({})).outset(Rect::new(0.0, 0.0, 50.0, 50.0)), 0.0, "{id} keeps the object's coverage");
     }
-    assert!(fx("sketch.stamp", json!({})).reach(1.0).is_some_and(|r| r.is_finite() && r > 0.0));
     // These look for the object's edges in all of it.
     for id in ["sketch.charcoal", "sketch.conteCrayon", "sketch.photocopy"] {
         assert_eq!(fx(id, json!({})).reach(1.0), None, "{id}");
     }
+}
+
+/// Stamp draws a part of an object from the pixels within its reach as it draws the whole.
+#[test]
+fn stamp_draws_a_part_as_it_draws_the_whole() {
+    let (w, h, from) = (160, 48, 60);
+    let art = |x: usize, y: usize| {
+        let v = ((x * 7 + y * 3) % 160) as u8;
+        // A slanted side, so that a part has other bounds than the whole.
+        if x + y < 190 { [v, v, v, 255] } else { [0; 4] }
+    };
+    // At 72 and at 96 ppi.
+    for (smoothness, px) in [(1, 1.0), (3, 0.75)] {
+        let stamp = fx("sketch.stamp", json!({ "smoothness": smoothness }));
+        let reach = (stamp.reach(1.0).expect("Stamp has a reach") / px).ceil() as usize;
+        let mut whole = image(w, h, art);
+        let place = PixelSpace { px, to_doc: Affine::scale(px), ..space(w, h) };
+        stamp.apply(&mut whole, w, h, &place);
+        let mut part = image(w - from, h, |x, y| art(x + from, y));
+        let moved = Affine::translate((from as f64 * px, 0.0)) * Affine::scale(px);
+        stamp.apply(&mut part, w - from, h, &PixelSpace { to_doc: moved, ..place });
+        for (x, y) in (from + reach..w).flat_map(|x| (0..h).map(move |y| (x, y))) {
+            assert!(at(&whole, w, x, y).abs_diff(at(&part, w - from, x - from, y)) <= 1, "({x}, {y}) at {px}");
+        }
+    }
+    let [near, far] = [1, 50].map(|smoothness| fx("sketch.stamp", json!({ "smoothness": smoothness })).reach(1.0).unwrap());
+    // The surroundings read 15 pixels and the ink 9 at Smoothness 3 and 96 ppi.
+    let fine = fx("sketch.stamp", json!({"smoothness": 3})).reach(1.0).unwrap();
+    assert!(near < fine && fine >= 24.0 * 0.75 && fine < far, "{near} {fine} {far}");
+}
+
+#[test]
+fn stamp_outlines_lighter_areas_and_fills_the_darkest() {
+    let (w, h) = (96, 96);
+    let square = |v: u8| {
+        let src = image(w, h, |x, y| grey(if (24..72).contains(&x) && (24..72).contains(&y) { v } else { 255 }));
+        let out = run("sketch.stamp", json!({}), &src, w, h);
+        [48, 26, 12].map(|x| at(&out, w, x, 48))
+    };
+    assert_eq!(square(100), [255, 0, 255], "a gray square prints as an outline");
+    assert_eq!(square(20), [0, 0, 255], "a nearly black one prints whole");
+    let faint = image(w, h, |_, _| [0, 0, 0, 128]);
+    assert_eq!(run("sketch.stamp", json!({}), &faint, w, h), faint, "half covering black stays black");
+    for alpha in [128, 40] {
+        let black = [0, 0, 0, alpha];
+        let mixed = image(w, h, |x, _| if x < w / 2 { black } else { [255; 4] });
+        let out = run("sketch.stamp", json!({}), &mixed, w, h);
+        assert_eq!(out.as_chunks::<4>().0[(h / 2) * w + w / 4], black);
+    }
+}
+
+#[test]
+fn charcoal_outlines_edges_that_rise_to_the_right_first() {
+    let (w, h) = (72, 72);
+    let darkest = |thickness: i32, rising: bool| {
+        let dark = |x: usize, y: usize| if rising { x + y < 72 } else { x < y };
+        let src = image(w, h, |x, y| grey(if dark(x, y) { 80 } else { 128 }));
+        let out = run("sketch.charcoal", json!({"thickness": thickness}), &src, w, h);
+        (20..52).map(|x| at(&out, w, x, 36)).min().unwrap()
+    };
+    assert!(darkest(1, true) < 180, "{}", darkest(1, true));
+    assert_eq!(darkest(1, false), 255);
+    // Bold charcoal draws both.
+    assert!(darkest(5, true) < 180 && darkest(5, false) < 180, "{} {}", darkest(5, true), darkest(5, false));
 }
 
 /// The mean of channel 0 over columns `x0..x1` of every row.

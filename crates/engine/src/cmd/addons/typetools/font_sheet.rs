@@ -172,7 +172,12 @@ fn font_sheet_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
     // The entries whose font lacks a glyph needed by the sample.
     let mut fallback: Vec<String> = vec![];
     for (family, style) in fonts {
-        let sample_style = new_type_style(s, &json!({ "size": largest_size, "font": family, "style": style }), C)?;
+        let mut face = json!({ "size": largest_size, "font": family });
+        // Without `style`, the family's default one.
+        if let Some(style) = &style {
+            face["style"] = json!(style);
+        }
+        let sample_style = new_type_style(s, &face, C)?;
         let name = match &style {
             Some(st) => format!("{family} {st}"),
             None => family.clone(),
@@ -190,7 +195,7 @@ fn font_sheet_in(s: &mut Session, p: &Value, db: &FontDb) -> Result<Value> {
             let wanted = db.canonical(&family, "").0;
             match db.face(&sample_style.font_family, &sample_style.font_style) {
                 Some(face) if face.family.eq_ignore_ascii_case(&wanted) && style.as_ref().is_none_or(|st| face.style.eq_ignore_ascii_case(st)) => {
-                    (true, vectorcraft_text::cased_chars(&text, &sample_style).all(|c| face.covers(c)))
+                    (true, vectorcraft_text::undrawn_chars(Some(&face), &text, &sample_style).is_empty())
                 }
                 _ => (false, true),
             }

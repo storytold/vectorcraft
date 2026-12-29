@@ -138,9 +138,13 @@ The three platform-specific scripts share `packaging/nightly-common.sh` (input c
 compile, the notice copier, the exclusive publish) and `packaging/nightly_paths.py` (the private
 build root every helper stays inside). `packaging/nightly-tests.py` runs the synthetic suites
 (`nightly-archive-tests.py`, `linux/nightly-launch-tests.py`, `macos/nightly_plist_tests.py`,
-`macos/nightly_sign_tests.py`, `nightly-release-tests.py`); `.github/workflows/nightly-check.yml`
+`macos/nightly_sign_tests.py`, `nightly-release-tests.py`, `build-stage-tests.py`); `.github/workflows/nightly-check.yml`
 runs them with the Windows PowerShell suites, and `.github/workflows/nightly-macos.yml` builds and
 verifies the unsigned bundle behind the `full-ci` label.
+
+The compile steps take the [build stages](releasing.md#build-stages) of the stable packaging scripts:
+`--stage` for the shell scripts and `-BuildStage` for `package.ps1`, beside the arguments in the table
+(`package.ps1 -Arch x64 -Nightly -BuildOnly -BuildStage libraries`).
 
 Every packaged Linux Nightly format starts the GUI the same way, through one launcher
 (`packaging/linux/nightly-launch.sh`): the deb/rpm's `/usr/bin/vectorcraft-nightly`, the AppImage's
@@ -179,7 +183,7 @@ craft-update records, downloads and logs otherwise live in the stable app's fold
 profile fence refuses.
 
 All user state of a nightly launch lives in the profile root the Launcher passes: `config.toml`,
-`logs`, `Data Recovery`, `Plug-ins`, `Fonts`, the user's libraries and script data, the
+`logs`, `Data Recovery`, `Plug-ins`, `Fonts`, `Font List`, the user's libraries and script data, the
 single-instance record, the session record and the framework's `window.json` (the window's size
 and position). eframe's own persistence is off in this build (its `persistence` feature is not
 enabled, so no `app.ron` is written anywhere); if it is ever turned on, its state goes to

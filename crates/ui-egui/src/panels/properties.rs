@@ -5,6 +5,7 @@ use std::sync::Arc;
 use craft::behavior::{ColumnWidth, IconId, Proposal};
 use craft::ui::buttons::{Button, IconButton};
 use craft::ui::contract::{BodyCx, LabelScheme, Pad, Props as _, Show as _, ShowContainer as _};
+use craft::ui::form::FieldGroup;
 use craft::ui::layout_components::{Grid, Row, Stack};
 use craft::ui::patterns::panels::Inspector;
 
@@ -12,7 +13,7 @@ use craft::ui::runtime::commands::CommandRef;
 use craft::ui::sections::{HeaderStrength, Panel};
 use egui::Ui;
 use serde_json::{Value, json};
-use vectorcraft_doc::{LiveShape, Node, NodeKind};
+use vectorcraft_doc::{LiveShape, Node, NodeId, NodeKind};
 
 use super::{first_selected, section};
 use crate::VectorcraftApp;
@@ -46,6 +47,12 @@ pub struct PropertiesUi {
     pub(super) stroke_popover_open: bool,
     /// The Tool Options value being typed or scrubbed, not committed yet.
     tool_draft: Option<tool_section::ToolDraft>,
+    /// The values of the tool's option rows during an edit that has not ended.
+    rows_draft: Option<tool_rows::RowsDraft>,
+    /// The row edit saved on a canvas press while the field may still commit it.
+    rows_saved_on_press: Option<tool_rows::RowsSavedOnPress>,
+    /// What the tool's option rows remember beside the saved options.
+    remembered: tool_rows::Remembered,
 }
 
 impl PropertiesUi {
@@ -53,6 +60,8 @@ impl PropertiesUi {
     pub(crate) fn memo_pending(&self) -> bool {
         self.focus_selection.is_some()
             || self.tool_draft.is_some()
+            || self.rows_draft.is_some()
+            || self.rows_saved_on_press.is_some()
             || self.global_edit_open
             || self.more_options_open
             || self.grid_options_open
@@ -191,7 +200,6 @@ pub(crate) fn show_quick_actions(app: &mut VectorcraftApp, ui: &mut Ui) {
     } else if let Some(first) = first_selected(app) {
         if n_sel == 1 && matches!(&first.kind, NodeKind::Image(_)) {
             super::image_trace::trace_button(app, ui);
-            super::image_trace::enlarge::show_for_selection(app, ui);
         }
         quick_action_buttons(app, ui);
         let mut open = app.ui.properties_panel.quick_actions_global_edit_open;
@@ -362,8 +370,10 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, first: Option<&Node>, n_sel: usiz
     // The Gradient tool: the gradient's type and, for a freeform one, how clicks add points (#921).
     if app.session.tool_id() == "gradient" {
         section(tl!("Gradient")).show(ui, |ui, _| {
-            super::gradient::type_row(app, ui);
-            super::gradient::draw_radios(app, ui);
+            FieldGroup::new(tl!("Gradient")).show(ui, |ui, _| {
+                super::gradient::type_row(app, ui);
+                super::gradient::draw_radios(app, ui);
+            });
         });
     }
     let is_image = n_sel == 1 && matches!(kind, Some(NodeKind::Image(_)));
@@ -441,8 +451,8 @@ fn quick_action_buttons(app: &mut VectorcraftApp, ui: &mut Ui) {
 }
 
 /// Refresh inputs for the action definitions. The dock compares what's shown after this refresh.
-/// The default actions read the selection and never lay type out, so the fonts are left out: they change while the
-/// installed ones are scanned and when one is loaded.
+/// The fonts are left out: they change while the installed ones are scanned and when one is loaded, and the default
+/// actions lay type out only where it masks art selected with a Live Paint group.
 fn quick_actions_key(app: &VectorcraftApp) -> u64 {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -457,6 +467,8 @@ fn quick_actions_key(app: &VectorcraftApp) -> u64 {
     crate::i18n::current().code().hash(&mut h);
     app.any_dialog_open().hash(&mut h);
     if app.ui.quick_actions.is_empty() {
+        // Merge Live Paint reads the art that masks show, which a plug-in's effect on a mask can change.
+        vectorcraft_render::effects::plugin_revision().hash(&mut h);
         // These checks can change whether a default is listed. Their published values
         // avoid reclassifying the selected artwork after unrelated shell commands.
         for id in [
@@ -651,12 +663,26 @@ pub(crate) fn default_actions(app: &mut VectorcraftApp) -> Vec<(QuickAction, boo
 /// Whether Merge Live Paint can take the selection: a Live Paint group and something more among the selected objects
 /// it acts on, an outline to merge, and nothing Live Paint refuses.
 fn can_merge_live_paint(app: &VectorcraftApp) -> bool {
-    use vectorcraft_tools::builder::{has_live_paint_outline, is_live_paint, live_paint_takes};
+    use vectorcraft_tools::builder::{is_live_paint, live_paint_takes};
     let roots = vectorcraft_engine::cmd::selected_root_ids(&app.session);
     app.session.active().is_some_and(|st| {
         let nodes = || roots.iter().filter_map(|id| st.doc.node(*id));
-        roots.len() > 1 && nodes().any(is_live_paint) && nodes().all(live_paint_takes) && nodes().any(has_live_paint_outline)
-    })
+        roots.len() > 1 && nodes().any(is_live_paint) && nodes().all(live_paint_takes)
+    }) && shows_live_paint_outline(app, &roots)
+}
+
+/// Whether one of `roots`, the outermost selected objects, has an outline for Live Paint that its own clipping masks
+/// do not hide; memoised per document revision, which a change of the selection raises too, and per state of the
+/// plug-ins and of type layout, which an effect on a mask and a mask made of type read.
+fn shows_live_paint_outline(app: &VectorcraftApp, roots: &[NodeId]) -> bool {
+    let Some(st) = app.session.active() else { return false };
+    let key = (st.uid, st.revision, vectorcraft_render::effects::plugin_revision(), vectorcraft_text::layout_inputs());
+    if let Some((_, shows)) = app.canvas.live_paint_outline.get().filter(|(k, _)| *k == key) {
+        return shows;
+    }
+    let shows = roots.iter().filter_map(|id| st.doc.node(*id)).any(vectorcraft_tools::builder::has_live_paint_outline);
+    app.canvas.live_paint_outline.set(Some((key, shows)));
+    shows
 }
 
 /// Whether the selection uses more than one colour (`recolor.colors` lists more than one,
@@ -675,6 +701,11 @@ pub(crate) fn multi_color(app: &mut VectorcraftApp) -> bool {
     multi
 }
 
+/// How many objects are selected (`n`), as the panel's heading and the status bar's Selected Objects readout show it.
+pub(crate) fn object_count(n: usize) -> String {
+    crate::i18n::tn(n as u64, "{n} Object", "{n} Objects")
+}
+
 /// The panel's heading: what the sections are for (the artboards with the Artboard tool, the
 /// selected ruler guides), No Selection with nothing selected (the Document section follows it), else the
 /// selection's kind.
@@ -683,7 +714,7 @@ fn heading(first: Option<&vectorcraft_doc::Node>, n_sel: usize, editing_artboard
         _ if editing_artboards => tl!("Artboard").to_string(),
         (None, _) if guides => tl!("Guides").to_string(),
         (None, _) => tl!("No Selection").to_string(),
-        (_, n) if n > 1 => crate::i18n::tn(n as u64, "{n} Object", "{n} Objects"),
+        (_, n) if n > 1 => object_count(n),
         (Some(n), _) if crate::panels::image_trace::is_trace(n) => tl!("Image Tracing").to_string(),
         (Some(n), _) => tl!(n.kind_label()).to_string(),
     }
@@ -701,6 +732,7 @@ mod document_sections;
 mod grid_options;
 mod object_sections;
 mod selection_sections;
+mod tool_rows;
 mod tool_section;
 mod transform_section;
 mod type_sections;
@@ -708,18 +740,26 @@ mod type_sections;
 pub(crate) use appearance_section::{GlobalEditKey, global_edit_popover};
 pub(crate) use artboard_sections::{ArtboardSizeChoice, artboard_presets, artboard_size_controls, artboard_size_row};
 pub(crate) use object_sections::objects_on_path_detachable;
+pub(crate) use tool_rows::{RowEdits, range_message};
+#[cfg(any(test, feature = "testing"))]
+pub(crate) use tool_section::commit_tool_draft;
 pub use tool_section::install_tool_draft_input;
 #[cfg(any(test, feature = "testing"))]
 pub(crate) use tool_section::note_routed_text_input;
-pub(crate) use tool_section::{commit_tool_draft, drop_unshown_tool_draft};
+pub(crate) use tool_section::{commit_tool_draft_on_press, drop_unshown_tool_draft};
 pub use transform_section::transform_section;
 pub(crate) use type_sections::focus_off_canvas;
 pub use type_sections::type_sections;
 
 pub(crate) mod dynamic_text;
-pub(crate) mod graph;
+pub(crate) use vectorcraft_ui_dialogs::panels::properties::graph;
 pub(crate) mod quick_actions;
-pub(crate) mod vertical_align;
+pub(crate) mod vertical_align {
+    pub use vectorcraft_ui_dialogs::panels::properties::vertical_align::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 
 #[cfg(test)]
 mod tests;

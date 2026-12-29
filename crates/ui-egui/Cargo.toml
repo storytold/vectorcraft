@@ -20,12 +20,13 @@ bundled-fonts = ["vectorcraft-engine/bundled-fonts"]
 interface-fonts = []
 # The harness of the interface's tests (`src/testing.rs`), for the `vectorcraft-ui-egui-tests` crates.
 # Only dev-dependencies turn it on (enforced by `cargo xtask layers`), so no shipped app has it.
-testing = ["craft/ui-testing", "vectorcraft-text/test-fonts", "vectorcraft-plugins/test-steady"]
+testing = ["craft/ui-testing", "vectorcraft-text/test-fonts", "vectorcraft-plugins/test-steady", "vectorcraft-ui-dialogs/testing"]
 
 [dependencies]
 craft = { workspace = true, features = [
     "ui",
-    "artcraft-ui",
+    # The framework's stack uses egui's own default faces, which egui's `default_fonts` below embeds already.
+    "ui-egui_fonts",
     "automation",
     "cms",
     "color-ui",
@@ -41,6 +42,7 @@ craft = { workspace = true, features = [
     "pdf",
     "platform",
     "platform-clipboard",
+    "platform-drag-out",
     "print",
     "quit",
     "settings",
@@ -105,22 +107,13 @@ tempfile = "3"
 # server and the Agents page of Preferences (`automation-agents`), and the default agent folder (`control-agents`).
 # The Craft apps' shared font store with its built-in font list (`src/font_downloads.rs`).
 # The user's font library, read only (`font-marks`, `src/font_library.rs`).
-# The ArtCraft account service and the Craft apps' shared sign-in (`src/artcraft_account/desktop.rs`).
-craft = { workspace = true, features = [
-    "dialogs",
-    "update",
-    "artcraft-account",
-    "automation-agents",
-    "control-agents",
-    "font-store-bundled-index",
-    "font-marks",
-    "suite-account",
-] }
+craft = { workspace = true, features = ["dialogs", "update", "automation-agents", "control-agents", "font-store-bundled-index", "font-marks"] }
 # The local date and time the status bar's Date and Time readout shows (`chrono::Local`). Already in
 # Cargo.lock with the time-zone crates `clock` uses.
 chrono = { workspace = true, features = ["clock"] }
 # The USB, serial, network and file ports the Cut dialog's Send sends a job through.
 vectorcraft-cut = { workspace = true, features = ["device"] }
+vectorcraft-quicklook = { workspace = true }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 # The status bar's Date and Time readout reads the page's clock with this crate in the web build. It
@@ -163,11 +156,16 @@ vectorcraft-tools = { workspace = true, features = ["testing"] }
 # A variable font built in code (no font file is committed).
 vectorcraft-text = { workspace = true, features = ["test-fonts"] }
 vectorcraft-plugins = { workspace = true, features = ["test-steady"] }
+# The counters and readers of the dialogs that moved there.
+vectorcraft-ui-dialogs = { workspace = true, features = ["testing"] }
 wat = { workspace = true }
 # Compresses bad catalogs for the i18n unpacking tests.
 brotli = { version = "9", default-features = false, features = ["std"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# The stand-in window of the tests that drag art into another app. MIT OR Apache-2.0 OR Zlib, already in the build
+# through craft-platform.
+raw-window-handle = "0.6"
 toml = "1"
 
 [build-dependencies]

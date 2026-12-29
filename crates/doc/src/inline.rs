@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 
 use craft_geom::{Affine, Rect};
 
@@ -114,18 +114,77 @@ impl Document {
     /// The art bounds an inline graphic of the symbol named `name` takes: [`Self::symbol_art_bounds`],
     /// or `None` (an empty slot) when the symbol's art shows the symbol itself inline, directly or
     /// through the inline graphics and symbol instances in other symbols' art, so that its size
-    /// would depend on itself.
+    /// would depend on itself. A copy of a document prepared for output gives the bounds that the
+    /// document gives ([`Self::keep_inline_sizes_of`]).
     pub fn inline_art_bounds(&self, name: &str) -> Option<Rect> {
-        let (cyclic, names) = self.inline_cycles();
-        if cyclic.contains(name) { None } else { self.symbol_art_bounds_in(name, &self.symbol_boxes().with_names(&names)) }
+        if let Some(kept) = self.kept_inline_sizes.get(name) {
+            return kept.bounds();
+        }
+        self.inline_art_bounds_in(name, &self.inline_cycles())
+    }
+
+    /// [`Self::inline_art_bounds`] by the art of the symbol in this document, with what
+    /// [`Self::inline_cycles`] gives.
+    fn inline_art_bounds_in(&self, name: &str, (cyclic, names): &Cycles) -> Option<Rect> {
+        // Each name gets the placement budget of a query of its own.
+        if cyclic.contains(name) { None } else { self.symbol_art_bounds_in(name, &self.symbol_boxes().with_names(names)) }
+    }
+
+    /// Give the inline graphics of the symbols of `source` the bounds that `source` gives them, also
+    /// after this document, a copy of it for output, gets other art for those symbols (images of
+    /// their effects, or art without its template layers). The type then keeps the layout it has in
+    /// `source`, and each graphic is drawn at the size it has there. Symbols that keep the bounds of an
+    /// earlier document are left as they are. Not saved.
+    pub fn keep_inline_sizes_of(&mut self, source: &Document) {
+        let mut missing = source.symbols.iter().filter(|s| self.kept_inline_sizes.get(&s.name).is_none()).peekable();
+        if missing.peek().is_none() {
+            return;
+        }
+        let source = Arc::new(KeptSource { doc: source.clone(), cycles: OnceLock::new() });
+        let kept: Vec<(String, Arc<KeptInlineSize>)> = missing
+            .map(|s| (s.name.clone(), Arc::new(KeptInlineSize { source: source.clone(), symbol: s.name.clone(), bounds: OnceLock::new() })))
+            .collect();
+        Arc::make_mut(&mut self.kept_inline_sizes.0).extend(kept);
+    }
+
+    /// Give the inline graphics of symbol `to` the bounds that those of symbol `from` keep in `source`
+    /// ([`Self::keep_inline_sizes_of`]), if they keep any.
+    pub(crate) fn copy_kept_inline_size(&mut self, source: &Document, from: &str, to: &str) {
+        if let Some(kept) = source.kept_inline_sizes.get(from) {
+            Arc::make_mut(&mut self.kept_inline_sizes.0).insert(to.to_owned(), kept.clone());
+        }
+    }
+
+    /// Give the inline graphics of symbol `to`, whose art is a changed copy of symbol `from` of the
+    /// document of `sizes`, the bounds that document gives those of `from`.
+    pub(crate) fn keep_inline_size(&mut self, sizes: &InlineSizes, from: &str, to: &str) {
+        Arc::make_mut(&mut self.kept_inline_sizes.0).insert(to.to_owned(), sizes.of(from));
+    }
+
+    /// Measure the inline graphics of the symbols whose names `dropped` picks as this document has them,
+    /// without a size kept for them ([`Self::keep_inline_sizes_of`]).
+    pub(crate) fn drop_kept_inline_sizes(&mut self, dropped: impl Fn(&str) -> bool) {
+        if self.kept_inline_sizes.0.keys().any(|name| dropped(name)) {
+            Arc::make_mut(&mut self.kept_inline_sizes.0).retain(|name, _| !dropped(name));
+        }
     }
 
     /// Measure the requested inline graphics with one cycle check and a shared symbol context.
-    /// Bounds are returned in the order of the names, including empty slots.
+    /// Bounds are returned in the order of the names, including empty slots. A kept size
+    /// ([`Self::keep_inline_sizes_of`]) is the one that [`Self::inline_art_bounds`] gives.
     pub fn inline_art_bounds_for<'a>(&self, names: impl IntoIterator<Item = &'a str>) -> Vec<Option<Rect>> {
-        let (cyclic, symbol_names) = self.inline_cycles();
-        let boxes = self.symbol_boxes().with_names(&symbol_names);
-        names.into_iter().map(|name| if cyclic.contains(name) { None } else { self.symbol_art_bounds_in(name, &boxes) }).collect()
+        let current = OnceCell::new();
+        let measure = |name: &'a str| {
+            if let Some(kept) = self.kept_inline_sizes.get(name) {
+                return kept.bounds();
+            }
+            let (cyclic, boxes) = current.get_or_init(|| {
+                let (cyclic, symbol_names) = self.inline_cycles();
+                (cyclic, self.symbol_boxes().with_names(&symbol_names))
+            });
+            if cyclic.contains(name) { None } else { self.symbol_art_bounds_in(name, boxes) }
+        };
+        names.into_iter().map(measure).collect()
     }
 
     /// The names of the symbols that reach themselves through the inline graphics in symbol art
@@ -146,7 +205,13 @@ impl Document {
     /// Resolve inline bounds repeatedly against this immutable document, sharing symbol validation
     /// and measurements across text objects.
     pub fn inline_bounds(&self) -> InlineBounds<'_> {
-        InlineBounds { doc: self, cycles: OnceCell::new(), measured: Measured::default(), shared: RefCell::default() }
+        InlineBounds {
+            doc: self,
+            cycles: OnceCell::new(),
+            measured: Measured::default(),
+            shared: RefCell::default(),
+            kept_shared: RefCell::default(),
+        }
     }
 
     /// `t` with its inline graphics' art bounds resolved from this document's symbols (borrowed
@@ -154,6 +219,14 @@ impl Document {
     /// depend on the cached bounds being current.
     pub fn inline_resolved<'a>(&self, t: &'a TextObject) -> Cow<'a, TextObject> {
         self.inline_bounds().resolve(t)
+    }
+
+    /// Tree `art` with the inline graphics of the type in it resolved as [`Self::inline_resolved`]
+    /// does. `None` when their bounds are current.
+    pub fn inline_resolved_art(&self, art: &Arc<Node>) -> Option<Arc<Node>> {
+        let bounds = self.inline_bounds();
+        let mut art = art.clone();
+        resolve_tree(&mut art, &|name| bounds.bounds(name), &mut |_| {}, &mut vec![]).then_some(art)
     }
 
     /// Fill in the art bounds of `t`'s inline graphics ([`Self::inline_art_bounds`]); returns
@@ -196,8 +269,10 @@ impl Document {
     /// still measures the same, the type in the layer trees that are the same nodes as `last`'s
     /// already has these bounds: only the other layer trees are checked, in the same order, and
     /// the document and the ids returned are those of the full pass. Otherwise, or without `last`,
-    /// the full pass runs.
+    /// the full pass runs. The bounds come from the symbols as they are, and sizes kept from another
+    /// document ([`Self::keep_inline_sizes_of`]) are dropped.
     pub fn resolve_inline_art_since(&mut self, last: Option<(&Document, &InlineMeasured)>, layout: &mut dyn FnMut(&mut TextObject)) -> InlinePass {
+        self.kept_inline_sizes = KeptInlineSizes::default();
         if let Some((last, kept)) = last
             && self.same_inline_inputs(last, kept)
         {
@@ -252,7 +327,7 @@ impl Document {
     pub fn resolve_trees_inline_art_with(&self, art: &mut [Arc<Node>], layout: &mut dyn FnMut(&mut TextObject)) {
         let bounds = self.inline_bounds();
         for n in art {
-            resolve_tree(n, &|name| bounds.bounds(name), layout, &mut vec![]);
+            bounds.resolve_tree_with(n, layout);
         }
     }
 
@@ -293,17 +368,24 @@ pub struct InlineBounds<'a> {
     measured: Measured,
     /// What [`Self::measure_within`] has measured of the art that the inline graphics show.
     shared: RefCell<SharedArt>,
+    /// The same for the documents whose sizes the inline graphics keep.
+    kept_shared: RefCell<SharedOfSources>,
 }
 
 impl InlineBounds<'_> {
-    fn bounds(&self, name: &str) -> Option<Rect> {
+    /// Resolve inline graphics in one tree, sharing this pass's symbol measurements.
+    pub fn resolve_tree_with(&self, art: &mut Arc<Node>, layout: &mut dyn FnMut(&mut TextObject)) {
+        resolve_tree(art, &|name| self.bounds(name), layout, &mut vec![]);
+    }
+
+    /// Measure the named symbol for inline placement using its own placement budget.
+    /// Return `None` if the symbol is cyclic or has no usable bounds.
+    pub fn bounds(&self, name: &str) -> Option<Rect> {
         self.measured.get(name, || {
-            let (cyclic, names) = self.cycles.get_or_init(|| self.doc.inline_cycles());
-            if cyclic.contains(name) {
-                return None;
+            if let Some(kept) = self.doc.kept_inline_sizes.get(name) {
+                return kept.bounds();
             }
-            // Give each name the same placement budget as a standalone bounds query.
-            self.doc.symbol_art_bounds_in(name, &self.doc.symbol_boxes().with_names(names))
+            self.doc.inline_art_bounds_in(name, self.cycles.get_or_init(|| self.doc.inline_cycles()))
         })
     }
 
@@ -320,11 +402,15 @@ impl InlineBounds<'_> {
             if self.measured.0.borrow().contains_key(name) {
                 continue;
             }
+            let left = room - spent;
+            if let Some(kept) = self.doc.kept_inline_sizes.get(name) {
+                spent += kept.measure_within(left, &self.kept_shared)?;
+                continue;
+            }
             let (cyclic, names) = self.cycles.get_or_init(|| self.doc.inline_cycles());
             if cyclic.contains(name) {
                 continue;
             }
-            let left = room - spent;
             let boxes = self.doc.symbol_boxes().with_names(names).with_shared(self.shared.take()).copying_at_most(left);
             let bounds = self.doc.symbol_art_bounds_in(name, &boxes);
             // Boxes that needed more hold estimates, which are not shared.
@@ -576,6 +662,113 @@ impl InlineGraph {
     }
 }
 
+/// The inline graphics of a copy of a document that keep the bounds the document gives them
+/// ([`Document::keep_inline_sizes_of`]), by the name of the symbol they show in the copy.
+#[derive(Clone, Default)]
+pub(crate) struct KeptInlineSizes(Arc<HashMap<String, Arc<KeptInlineSize>>>);
+
+impl KeptInlineSizes {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    fn get(&self, name: &str) -> Option<&Arc<KeptInlineSize>> {
+        self.0.get(name)
+    }
+}
+
+/// How output lays type out, not document content: two documents are equal whatever sizes they keep.
+impl PartialEq for KeptInlineSizes {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl std::fmt::Debug for KeptInlineSizes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("KeptInlineSizes")
+    }
+}
+
+/// The document that inline graphics keep their bounds from, with what [`Document::inline_cycles`]
+/// gives for it, found once for all its symbols.
+struct KeptSource {
+    doc: Document,
+    cycles: OnceLock<Cycles>,
+}
+
+/// The art measured of each [`KeptSource`], by its address, which stays the same while a document
+/// that keeps sizes of it is borrowed.
+type SharedOfSources = HashMap<usize, SharedArt>;
+
+/// The bounds that inline graphics of symbol `symbol` take in the document of `source`, measured when
+/// first asked for.
+struct KeptInlineSize {
+    source: Arc<KeptSource>,
+    symbol: String,
+    bounds: OnceLock<Option<Rect>>,
+}
+
+impl KeptInlineSize {
+    fn bounds(&self) -> Option<Rect> {
+        *self.bounds.get_or_init(|| {
+            let KeptSource { doc, cycles } = &*self.source;
+            match doc.kept_inline_sizes.get(&self.symbol) {
+                Some(kept) => kept.bounds(),
+                None => doc.inline_art_bounds_in(&self.symbol, cycles.get_or_init(|| doc.inline_cycles())),
+            }
+        })
+    }
+
+    /// Measure [`Self::bounds`], copying at most `room` objects of symbol art to do it. Returns how
+    /// many that took, 0 once they are measured, or `None` when it takes more. The art that several
+    /// sizes of a document need is measured once and kept in `shared`.
+    fn measure_within(&self, room: u64, shared: &RefCell<SharedOfSources>) -> Option<u64> {
+        if self.bounds.get().is_some() {
+            return Some(0);
+        }
+        let KeptSource { doc, cycles } = &*self.source;
+        if let Some(kept) = doc.kept_inline_sizes.get(&self.symbol) {
+            return kept.measure_within(room, shared);
+        }
+        let (cyclic, names) = cycles.get_or_init(|| doc.inline_cycles());
+        if cyclic.contains(&self.symbol) {
+            return Some(0);
+        }
+        let source = Arc::as_ptr(&self.source).addr();
+        let known = shared.borrow_mut().remove(&source).unwrap_or_default();
+        let boxes = doc.symbol_boxes().with_names(names).with_shared(known).copying_at_most(room);
+        let bounds = doc.symbol_art_bounds_in(&self.symbol, &boxes);
+        // Boxes that needed more hold estimates, which are not shared.
+        let spent = boxes.spent_of(room)?;
+        shared.borrow_mut().insert(source, boxes.into_shared());
+        self.bounds.get_or_init(|| bounds);
+        Some(spent)
+    }
+}
+
+/// The bounds that a document gives its inline graphics, for the copies of its symbols
+/// ([`Document::keep_inline_size`]). The document is copied for the first symbol.
+pub(crate) struct InlineSizes<'a> {
+    doc: &'a Document,
+    source: OnceCell<Arc<KeptSource>>,
+}
+
+impl<'a> InlineSizes<'a> {
+    pub(crate) fn new(doc: &'a Document) -> Self {
+        InlineSizes { doc, source: OnceCell::new() }
+    }
+
+    /// The bounds of the inline graphics of `symbol`.
+    fn of(&self, symbol: &str) -> Arc<KeptInlineSize> {
+        if let Some(kept) = self.doc.kept_inline_sizes.get(symbol) {
+            return kept.clone();
+        }
+        let source = self.source.get_or_init(|| Arc::new(KeptSource { doc: self.doc.clone(), cycles: OnceLock::new() }));
+        Arc::new(KeptInlineSize { source: source.clone(), symbol: symbol.to_owned(), bounds: OnceLock::new() })
+    }
+}
+
 /// The symbols [`Document::inline_cycles`] last found, with the name of each symbol and a weak
 /// pointer to its art. While a weak pointer to an art's allocation is held, nothing else can be at
 /// that address, and the art can't be changed in place (`Arc::get_mut` refuses it and
@@ -732,6 +925,9 @@ mod tests {
         assert!(strokes >= moved + 202, "the art is copied to scale its strokes and again to place it: {strokes}");
         assert_eq!(spent(&doc, &["Scaled", "Scaled"]), scaled);
         assert_eq!(spent(&doc, &["Moved", "Moved again"]), moved, "the art that both show is counted once");
+        let mut kept = doc.clone();
+        kept.keep_inline_sizes_of(&doc);
+        assert_eq!(spent(&kept, &["Moved", "Moved again"]), moved, "also for the sizes that a copy keeps");
         let boxes_for = |symbols: &[&str]| {
             let before = crate::art_boxes_measured();
             spent(&doc, symbols);
@@ -765,6 +961,27 @@ mod tests {
         doc.symbol_art_bounds_in("Many", &boxes);
         assert_eq!(boxes.spent_of(room), None);
         assert!(boxes.art_measured() < 20, "{} measures of symbol art", boxes.art_measured());
+    }
+
+    /// The kept sizes of all the symbols of a document take one cycle check, also when the sizes are
+    /// kept through a copy that keeps them itself.
+    #[test]
+    fn kept_inline_sizes_check_cycles_once() {
+        let mut doc = Document::new(100.0, 100.0);
+        for name in ["A", "B"] {
+            let art = stroked(&mut doc, Rect::new(0.0, 0.0, 10.0, 20.0));
+            symbol(&mut doc, name, vec![art]);
+        }
+        let mut source = doc.clone();
+        source.keep_inline_sizes_of(&doc);
+        let mut out = Document::new(100.0, 100.0);
+        out.keep_inline_sizes_of(&source);
+
+        CYCLE_CHECKS.set(0);
+        let bounds = Some(Rect::new(-1.0, -1.0, 11.0, 21.0));
+        assert_eq!(out.inline_art_bounds_for(["A", "B"]), [bounds, bounds]);
+        assert_eq!(out.inline_art_bounds("A"), bounds);
+        assert_eq!(CYCLE_CHECKS.get(), 1);
     }
 
     /// The nodes visited since the last call.
@@ -1035,6 +1252,71 @@ mod tests {
         t.runs.push(crate::TextRun::new("", style));
         t.runs[1].inline = Some(crate::InlineArt { symbol: symbol.into(), scale: 1.0, baseline_shift: 0.0, bounds: None });
         Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))))
+    }
+
+    /// A copy for output keeps the size of each inline graphic when its symbols get other art, and so
+    /// does a symbol copied under another name. Resolving the type measures the symbols as they are.
+    #[test]
+    fn output_copies_keep_the_sizes_of_inline_graphics() {
+        let mut doc = Document::new(100.0, 100.0);
+        let art = stroked(&mut doc, Rect::new(0.0, 0.0, 10.0, 20.0));
+        symbol(&mut doc, "S", vec![art]);
+        let text = showing(&mut doc, "S");
+        let id = text.id;
+        let layer = doc.layers[0].id;
+        doc.insert(Some(layer), 0, (*text).clone()).unwrap();
+        doc.resolve_inline_art();
+        let room = Some(Rect::new(-1.0, -1.0, 11.0, 21.0));
+
+        let mut out = doc.clone();
+        out.keep_inline_sizes_of(&doc);
+        out.symbols[0].art = stroked(&mut out, Rect::new(-50.0, 0.0, 50.0, 20.0));
+        let source = out.clone();
+        out.copy_symbol_placement(&source, "S", "S copy");
+        out.symbols.push(Symbol { name: "S copy".into(), ..source.symbols[0].clone() });
+        let wide = Some(Rect::new(-51.0, -1.0, 51.0, 21.0));
+        assert_eq!(out.symbol_art_bounds("S"), wide);
+        assert_eq!(out.inline_art_bounds_for(["S", "S copy", "Missing"]), [room, room, None]);
+        assert_eq!(out.inline_art_bounds("S copy"), room);
+        let NodeKind::Text(t) = &out.node(id).unwrap().kind else { panic!("the type is in the copy") };
+        assert!(matches!(out.inline_resolved(t), Cow::Borrowed(_)), "the type keeps its layout");
+
+        assert_eq!(out.resolve_inline_art(), [id]);
+        assert_eq!(out.inline_art_bounds_for(["S", "S copy"]), [wide, wide]);
+    }
+
+    /// Measuring the inline graphics of type within a limit gives them the sizes they keep, in a copy
+    /// of a copy too, counts the art of the document whose sizes they are, and counts it once.
+    #[test]
+    fn measuring_within_a_limit_gives_inline_graphics_the_sizes_they_keep() {
+        let mut doc = Document::new(100.0, 100.0);
+        let art = stroked(&mut doc, Rect::new(0.0, 0.0, 10.0, 20.0));
+        symbol(&mut doc, "Mark", vec![art]);
+        let scaled = instance(&mut doc, "Mark", Affine::scale(2.0));
+        symbol(&mut doc, "S", vec![scaled]);
+        let text = showing(&mut doc, "S");
+        let NodeKind::Text(t) = &text.kind else { panic!("type") };
+        let own = doc.inline_art_bounds("S").unwrap();
+        let taken = doc.inline_bounds().measure_within(t, 100_000).unwrap();
+        assert!(taken > 0, "a scaled instance copies its art");
+
+        for copied_again in [false, true] {
+            let mut out = doc.clone();
+            out.keep_inline_sizes_of(&doc);
+            out.symbols[1].art = stroked(&mut out, Rect::new(-50.0, 0.0, 50.0, 20.0));
+            if copied_again {
+                let mut again = Document::new(100.0, 100.0);
+                again.keep_inline_sizes_of(&out);
+                again.symbols = out.symbols.clone();
+                out = again;
+            }
+            let bounds = out.inline_bounds();
+            assert_eq!(bounds.measure_within(t, taken - 1), None);
+            assert_eq!(bounds.measure_within(t, taken), Some(taken));
+            assert_eq!(bounds.measure_within(t, 0), Some(0));
+            assert_eq!(bounds.resolve(t).runs.iter().find_map(|r| r.inline.as_ref()).unwrap().bounds, Some(own));
+            assert_ne!(out.symbol_art_bounds("S"), Some(own));
+        }
     }
 
     #[test]

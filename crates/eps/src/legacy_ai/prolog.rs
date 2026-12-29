@@ -39,8 +39,9 @@ pub(super) fn fonts(s: &mut String, fonts: &[Font]) {
 /// compound paths painted as one path, clipping groups, guides that don't print, layers that are
 /// hidden or don't print marking nothing, and images drawn from the samples on the comment lines
 /// that follow `XI` (an image mask's 0 bits in the fill color). Gradients fill with the colour set before them (the writer sets the first
-/// stop's), and type marks nothing: apps that read the format draw both. Pattern definitions, a graph's
-/// designs, are skipped. The page trailer's
+/// stop's), pattern fills and strokes with the color set before them (one of the pattern's), and type marks nothing:
+/// apps that read the format draw them. Pattern definitions, a graph's designs and the patterns of its series, are
+/// skipped. The page trailer's
 /// `annotatepage` (§3, Script Setup: `gsave annotatepage grestore showpage`) marks nothing.
 pub(super) const PROLOG: &str = "%%BeginResource: procset VectorCraft_Legacy 1 0
 /VCLegacy 128 dict def
@@ -97,6 +98,7 @@ VCLegacy begin
  {dup 2 eq {closepath} if 0 gt _on and {_stroke} if newpath} ifelse} bd
 % Patterns (3.4): a definition, whose layers are strings, is skipped.
 /@ {pop} bd /& {pop} bd /E {6 {pop} repeat} bd
+/p {11 {pop} repeat} bd /P {11 {pop} repeat} bd
 % Layers (9): a layer that is hidden or doesn't print marks nothing.
 /Lb {6 {pop} repeat exch pop exch pop 1 eq exch 1 eq and /_on exch def} bd
 /Ln {pop} bd /LB {/_on true def} bd
@@ -114,7 +116,7 @@ VCLegacy begin
 /TE {cleartomark} bd /TZ {cleartomark} bd
 /To {pop} bd /Tp {7 {pop} repeat} bd /TP {} bd /TO {} bd
 /Tr {pop} bd /Tf {pop pop pop pop} bd /Ts {pop} bd /Tz {pop pop} bd /Tt {pop} bd /TA {pop} bd
-/Tl {pop pop} bd /Ta {pop} bd /Ti {pop pop pop} bd /Tx {pop} bd /Tv {pop} bd /TY {pop} bd
+/Tl {pop pop} bd /Ta {pop} bd /Ti {pop pop pop} bd /Tx {pop} bd /TV {pop} bd /TY {pop} bd
 /Tk {pop pop} bd /T+ {} bd /Tg {pop} bd
 /TC {pop pop pop} bd /TW {pop pop pop} bd /Tq {pop} bd /Th {5 {pop} repeat} bd
 /Xb {pop pop} bd /Xe {pop pop pop pop} bd /XB {} bd

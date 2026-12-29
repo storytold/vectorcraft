@@ -21,7 +21,7 @@ pub mod value;
 pub mod wcag;
 
 pub use blend::BlendMode;
-pub use contour::{ContourDirection, ContourGradient};
+pub use contour::{ContourCorners, ContourDirection, ContourGradient};
 pub use freeform::{Freeform, FreeformMode, FreeformPoint};
 pub use gradient::{Gradient, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, MidpointCurve};
 pub use libraries::SwatchLibrary;
@@ -368,15 +368,18 @@ impl Color {
             gray.lerp_keep_model(&colored(), tinted)
         }
     }
-    /// Two colors of black ink alone ([`Color::black_ink`]) mixed at `t` in that ink: a gray
-    /// between two grays, else a CMYK color. `None` when either color has another ink.
-    pub(crate) fn lerp_black(&self, other: &Color, t: f32) -> Option<Color> {
-        let (from, to) = (self.black_ink()?, other.black_ink()?);
-        let k = from + (to - from) * t;
-        Some(match (self, other) {
-            (Color::Gray { .. }, Color::Gray { .. }) => Color::gray(k),
-            _ => Color::cmyk(0.0, 0.0, 0.0, k),
-        })
+    /// Two colors given in inks, CMYK or gray, mixed at `t` in their inks: a gray between two grays, else a
+    /// CMYK color, a gray as black ink alone. `None` when either is in another model.
+    pub(crate) fn lerp_inks(&self, other: &Color, t: f32) -> Option<Color> {
+        let inks = |color: &Color| match *color {
+            Color::Gray { k } => Some(Color::cmyk(0.0, 0.0, 0.0, k)),
+            Color::Cmyk { .. } => Some(*color),
+            Color::Rgb { .. } | Color::Lab { .. } => None,
+        };
+        match (self, other) {
+            (Color::Gray { .. }, Color::Gray { .. }) => Some(self.lerp_keep_model(other, t)),
+            _ => Some(inks(self)?.lerp_keep_model(&inks(other)?, t)),
+        }
     }
     /// The colour model this colour is authored in.
     pub fn model(&self) -> cms::Model {
@@ -576,12 +579,17 @@ impl Paint {
     pub fn is_none(&self) -> bool {
         matches!(self, Paint::None)
     }
-    /// The growth around the painted geometry from an outward contour gradient.
-    pub fn contour_outset(&self) -> f64 {
+    /// The settings of a contour gradient paint.
+    pub fn contour(&self) -> Option<ContourGradient> {
         match self {
-            Paint::Gradient(g) => g.contour().filter(|c| c.direction == ContourDirection::Outward && c.valid()).map_or(0.0, |c| c.distance),
-            _ => 0.0,
+            Paint::Gradient(g) => g.contour(),
+            _ => None,
         }
+    }
+    /// The most an outward contour gradient can grow past the painted geometry
+    /// ([`ContourGradient::outset`]).
+    pub fn contour_outset(&self) -> f64 {
+        self.contour().map_or(0.0, ContourGradient::outset)
     }
     pub fn color(&self) -> Option<Color> {
         match self {
@@ -621,10 +629,10 @@ impl Paint {
     }
     /// Apply `f` to the colours of this paint that can link to a swatch (a solid colour, each
     /// gradient stop) with their link and tint; `f` returns true when it changed them. A colour
-    /// left without a link gets tint 1, and a stop left without one also loses its process plates
-    /// ([`GradientStop::plates`], which print with a linked spot tint). A freeform gradient's
-    /// points, which it draws from, go through `f` too, as unlinked colours (a link `f` gives them
-    /// is dropped). Returns whether anything changed.
+    /// left without a link gets tint 1, and a stop left without one also loses its process plates and
+    /// tint source. A linked stop keeps its source while its color is a tint of that source or, at 100%,
+    /// the color it had. A freeform gradient's points, which it draws from, go through `f` too, as
+    /// unlinked colours (a link `f` gives them is dropped). Returns whether anything changed.
     pub fn map_links(&mut self, f: &mut dyn FnMut(&mut Color, &mut Option<String>, &mut f32) -> bool) -> bool {
         let mut one = |c: &mut Color, link: &mut Option<String>, tint: &mut f32| {
             let changed = f(c, link, tint);
@@ -637,7 +645,17 @@ impl Paint {
             Paint::Solid { color, swatch, tint } => one(color, swatch, tint),
             Paint::Gradient(g) => {
                 let stops = g.gradient.stops.iter_mut().fold(false, |ch, s| {
+                    let source = s.tint_source().map(|ink| (ink, s.swatch.clone(), s.tint, s.color));
                     let changed = one(&mut s.color, &mut s.swatch, &mut s.tint);
+                    // At the full ink, the CMYK color doesn't tell whether the source is still the ink's.
+                    // It is when a tint of the same swatch is raised, or only the swatch's name changes.
+                    let full = |link: &Option<String>, tint: f32, color: Color| {
+                        (tint < 1.0 && s.swatch == *link && matches!(s.color, Color::Cmyk { .. })) || (tint >= 1.0 && s.color == color)
+                    };
+                    s.tints = source.filter(|_| s.swatch.is_some()).and_then(|(ink, link, tint, color)| {
+                        let kept = if s.tint < 1.0 { s.color == ink.tinted(s.tint) } else { full(&link, tint, color) };
+                        kept.then_some(gradient::TintSource { shown: s.color, ink })
+                    });
                     let unplated = s.swatch.is_none() && s.plates.take().is_some();
                     changed | unplated | ch
                 });
@@ -1023,6 +1041,33 @@ mod tests {
         let Paint::Gradient(pp) = &p else { panic!("a gradient") };
         assert_eq!(pp.gradient.stops.len(), 2);
         assert!(pp.gradient.stops.iter().all(|s| s.plates.is_none()));
+    }
+
+    #[test]
+    fn a_stop_loses_its_tint_source_when_unlinked_or_given_an_unrelated_ink() {
+        let ink = Color::rgb(0.7, 0.2, 0.3);
+        let shown = ink.tinted(0.5);
+        let mut gradient = Gradient::default();
+        let stop = &mut gradient.stops[0];
+        stop.set_color(shown, Some(("Ink".into(), 0.5)));
+        stop.tints = Some(gradient::TintSource { shown, ink });
+        let original = Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+        for (link, color, tint, source) in
+            [(None, shown, 0.5, None), (Some("Other"), ink.tinted(0.3), 0.3, Some(ink)), (Some("Other"), Color::BLACK, 0.5, None)]
+        {
+            let mut p = original.clone();
+            assert!(p.map_links(&mut |c, l, t| {
+                if l.is_none() {
+                    return false;
+                }
+                (*c, *l, *t) = (color, link.map(str::to_string), tint);
+                true
+            }));
+            let Paint::Gradient(g) = p else { panic!("a gradient") };
+            let stop = &g.gradient.stops[0];
+            assert_eq!(stop.swatch.as_deref(), link);
+            assert_eq!(stop.tints, source.map(|ink| gradient::TintSource { shown: color, ink }));
+        }
     }
 
     #[test]

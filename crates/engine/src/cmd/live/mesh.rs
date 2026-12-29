@@ -12,6 +12,7 @@ use vectorcraft_render::effects::stroke::{Dot, aligned_width, dash, dash_kept, i
 use vectorcraft_render::effects::{MAX_THREE_D_MEMBERS, exports_three_d, takes_three_d_art, three_d_document};
 
 use super::super::colormgmt::{CMYK_BPC_WARNING, doc_cms};
+use super::super::edit::check_named_editable;
 use super::super::effectcmd::draws_solids;
 use super::super::oncanvas::{holding, stored_offset};
 use super::common::{fix_ids, ids_json, in_knockout_group, is_mesh, keep_own_look, replace_with, roots_param, selected_of};
@@ -26,7 +27,7 @@ use super::{
 pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.mesh.create";
     let (rows, cols) = rows_cols(p, C, (4, 4))?;
-    let app = match str_param(p, "appearance") {
+    let app = match crate::cmd::recorded_text(p, "appearance", C)? {
         Some(a) => MeshAppearance::parse(a).ok_or_else(|| bad(C, "appearance must be flat|center|edge"))?,
         None => MeshAppearance::Flat,
     };
@@ -40,6 +41,7 @@ pub(super) fn mesh_create(s: &mut Session, p: &Value) -> Result<Value> {
     let (rows, cols) = if at.is_some() { (1, 1) } else { (rows, cols) };
     let settings = MeshCreate { rows, cols, app, highlight, at, tol };
     let roots = roots_param(s, p)?;
+    check_named_editable(s, p, &roots, C)?;
     let global_edit = s.doc()?.global_edit.is_some();
     // Keep each object's refusal with its cause, which may be shared by other objects.
     let mut skipped = BTreeMap::new();
@@ -1171,8 +1173,8 @@ pub(in crate::cmd) fn is_top_object(n: &Node) -> bool {
     matches!(&n.kind, NodeKind::Envelope { kind, .. } if matches!(**kind, EnvelopeKind::TopObject { .. }))
 }
 
-/// A top object envelope's outline and the anchors its corners lie on.
-type Outline<'a> = (&'a mut PathData, &'a mut Option<[u32; 4]>);
+/// A top object envelope's outline, the anchors its corners lie on and the axes they are found in.
+type Outline<'a> = (&'a mut PathData, &'a mut Option<[u32; 4]>, Option<Affine>);
 
 /// The error of an edit of an envelope's points while its contents are edited.
 pub(super) fn contents_edited(cmd: &str) -> EngineError {
@@ -1182,11 +1184,11 @@ pub(super) fn contents_edited(cmd: &str) -> EngineError {
 /// The outline of top object envelope `n`, to edit; refused while its contents are edited.
 fn outline_mut<'a>(n: &'a mut Node, cmd: &str) -> Result<Outline<'a>> {
     let NodeKind::Envelope { kind, editing, .. } = &mut n.kind else { return Err(bad(cmd, "not a top object envelope")) };
-    let EnvelopeKind::TopObject { path, corners } = &mut **kind else { return Err(bad(cmd, "not a top object envelope")) };
+    let EnvelopeKind::TopObject { path, corners, axes } = &mut **kind else { return Err(bad(cmd, "not a top object envelope")) };
     if *editing {
         return Err(contents_edited(cmd));
     }
-    Ok((path, corners))
+    Ok((path, corners, axes.and_then(live::CornerAxes::frame)))
 }
 
 /// An edit of one anchor of a top object's outline, given its envelope's id.
@@ -1197,9 +1199,9 @@ type AnchorEdit<'a> = &'a dyn Fn(NodeId, &mut Anchor) -> Result<()>;
 /// outside the coordinate range).
 fn edit_anchors(n: &mut Node, points: &BTreeSet<usize>, cmd: &str, f: AnchorEdit) -> Result<()> {
     let id = n.id;
-    let (path, corners) = outline_mut(n, cmd)?;
+    let (path, corners, frame) = outline_mut(n, cmd)?;
     let far = far_outline_points(path);
-    live::reshape_outline(path, corners, |path| {
+    live::reshape_outline(path, corners, frame, |path| {
         let pairs = live::outline_anchor_pairs(path, points);
         if pairs.len() != points.len() {
             return Err(bad(cmd, "index out of range"));
@@ -1217,7 +1219,7 @@ fn remove_anchors(d: &mut Document, id: NodeId, points: &BTreeSet<usize>, cmd: &
     if !d.is_editable(id) {
         return Err(bad(cmd, "the object is hidden or locked"));
     }
-    let (path, corners) = outline_mut(d.node_mut(id).ok_or(EngineError::NoNode(id))?, cmd)?;
+    let (path, corners, frame) = outline_mut(d.node_mut(id).ok_or(EngineError::NoNode(id))?, cmd)?;
     if points.last().is_some_and(|i| *i >= path.anchor_count()) {
         return Err(bad(cmd, "index out of range"));
     }
@@ -1232,7 +1234,7 @@ fn remove_anchors(d: &mut Document, id: NodeId, points: &BTreeSet<usize>, cmd: &
         }
         start = end;
     }
-    if live::remove_outline_anchors(path, corners, points) {
+    if live::remove_outline_anchors(path, corners, frame, points) {
         let stayed = |(number, handle): &(usize, Option<usize>), p: &Point| kept.get(*number).and_then(|was| far.get(&(*was, *handle))) == Some(p);
         if !far_outline_points(path).iter().all(|(of, p)| stayed(of, p)) {
             return Err(out_of_range(cmd));
@@ -1273,9 +1275,9 @@ pub(super) fn place_outline_point(
 ) -> Result<()> {
     let independent = switch_or(p, "independent", false, cmd)?;
     let place = |n: &mut Node| {
-        let (path, corners) = outline_mut(n, cmd)?;
+        let (path, corners, frame) = outline_mut(n, cmd)?;
         let far = far_outline_points(path);
-        live::reshape_outline(path, corners, |path| {
+        live::reshape_outline(path, corners, frame, |path| {
             let past = || bad(cmd, "index out of range");
             let (si, ai) = live::outline_anchor(path, index).ok_or_else(past)?;
             let sp = path.subpaths.get_mut(si).ok_or_else(past)?;
@@ -1313,10 +1315,13 @@ pub(super) fn place_outline_point(
 /// Most mesh points one command names, over all its meshes.
 const MAX_POINTS: usize = 1 << 20;
 
+/// A mesh or envelope with the indexes of points of it.
+pub(in crate::cmd) type PointItem = (NodeId, BTreeSet<usize>);
+
 /// The mesh points `p` names: `{id, index}`, `{id, points: [index…]}` or `{items: [{id, index |
 /// points}…]}`. Each mesh comes once, with its points in order and without repeats.
-pub(in crate::cmd) fn point_items(p: &Value, cmd: &str) -> Result<Vec<(NodeId, BTreeSet<usize>)>> {
-    let one = |q: &Value| -> Result<(NodeId, BTreeSet<usize>)> {
+pub(in crate::cmd) fn point_items(p: &Value, cmd: &str) -> Result<Vec<PointItem>> {
+    let one = |q: &Value| -> Result<PointItem> {
         let id = object_param(q, "id", cmd)?.ok_or_else(|| bad(cmd, "missing `id`"))?;
         let points = match q.get("points") {
             None | Some(Value::Null) => BTreeSet::from([index_param(q, "index", cmd)?]),
@@ -1328,7 +1333,7 @@ pub(in crate::cmd) fn point_items(p: &Value, cmd: &str) -> Result<Vec<(NodeId, B
         };
         Ok((id, points))
     };
-    let items: Vec<(NodeId, BTreeSet<usize>)> = match p.get("items") {
+    let items: Vec<PointItem> = match p.get("items") {
         None | Some(Value::Null) => vec![one(p)?],
         Some(Value::Array(v)) if v.len() <= MAX_POINTS => v.iter().map(one).collect::<Result<_>>()?,
         Some(_) => return Err(bad(cmd, "`items` must be a list of {id, points}")),
@@ -1343,13 +1348,91 @@ pub(in crate::cmd) fn point_items(p: &Value, cmd: &str) -> Result<Vec<(NodeId, B
     Ok(merged.into_iter().collect())
 }
 
+/// The mesh and envelope points the `meshPoints` of `p` lists, as [`point_items`] reads `items`. An index out of range
+/// and an object without points, locked, hidden or outside the isolated object are refused. During a drag, which a
+/// command can lock or hide an object in, that object is left out instead, there and in the journal.
+pub(in crate::cmd) fn listed_points(s: &mut Session, p: &Value, cmd: &str) -> Result<Vec<PointItem>> {
+    let Some(list) = super::super::given(p, "meshPoints") else { return Ok(vec![]) };
+    if !list.is_array() {
+        return Err(bad(cmd, "`meshPoints` must be a list of {id, points}"));
+    }
+    let mut items = point_items(&json!({ "items": list }), cmd)?;
+    let count = items.len();
+    let previewing = s.previewing;
+    {
+        let st = s.doc()?;
+        let in_scope = st.editable_in_isolation();
+        if previewing {
+            items.retain(|(id, _)| in_scope(*id));
+        }
+        for (id, points) in &items {
+            let n = st.doc.node(*id).ok_or(EngineError::NoNode(*id))?;
+            if !in_scope(*id) {
+                return Err(bad(cmd, format!("meshPoints: object {id} is locked, hidden or outside the isolated object")));
+            }
+            if is_top_object(n) {
+                edit_anchors(&mut n.clone(), points, cmd, &|_, _| Ok(()))?;
+                continue;
+            }
+            let grid = grid_to_edit(&st.doc, *id, cmd, true)?;
+            if points.last().is_some_and(|i| *i >= grid.points.len()) {
+                return Err(bad(cmd, "index out of range"));
+            }
+        }
+    }
+    if items.len() < count {
+        let kept: Vec<Value> = items.iter().map(|(id, points)| json!({"id": id.0, "points": points})).collect();
+        s.note_journal("meshPoints", Value::Array(kept));
+    }
+    Ok(items)
+}
+
+/// Move the points `items` names of meshes and envelopes of `d`, their handles with them, by the offset `by` gives
+/// their object. A move past the canvas's coordinate range is an error.
+pub(in crate::cmd) fn move_points(d: &mut Document, items: &[PointItem], by: impl Fn(NodeId) -> Vec2, cmd: &str) -> Result<()> {
+    let anchors = |id: NodeId, a: &mut Anchor| {
+        a.translate(by(id));
+        Ok(())
+    };
+    edit_points(d, items, cmd, Some(&anchors), |id, pt| {
+        pt.p += by(id);
+        Ok(())
+    })
+}
+
+/// [`with_points`]'s edit of `d`.
+fn edit_points(
+    d: &mut Document,
+    items: &[PointItem],
+    cmd: &str,
+    anchors: Option<AnchorEdit>,
+    mut f: impl FnMut(NodeId, &mut live::MeshPoint) -> Result<()>,
+) -> Result<()> {
+    for (id, points) in items {
+        if let Some(anchors) = anchors
+            && let Some(n) = d.node_mut(*id).filter(|n| is_top_object(n))
+        {
+            edit_anchors(n, points, cmd, anchors)?;
+            continue;
+        }
+        edit_grid(d, *id, cmd, anchors.is_some(), |m| {
+            for i in points {
+                f(*id, m.points.get_mut(*i).ok_or_else(|| bad(cmd, "index out of range"))?)?;
+            }
+            Ok(())
+        })?;
+    }
+    let ids: Vec<_> = items.iter().map(|(id, _)| *id).collect();
+    check_edited_mesh_bounds(d, &ids, cmd)
+}
+
 /// Run `f` on each mesh point `items` names, with its mesh's id, as one undo step `label` (an
 /// index out of range fails it, changing nothing); with `anchors`, on warp and mesh envelopes'
 /// points too, and `anchors` on each anchor `items` names of a top object envelope's outline. When
 /// they change no point, nothing changes and no undo step is recorded.
 fn with_points(
     s: &mut Session,
-    items: &[(NodeId, BTreeSet<usize>)],
+    items: &[PointItem],
     cmd: &str,
     label: &str,
     anchors: Option<AnchorEdit>,
@@ -1381,24 +1464,7 @@ fn with_points(
     if !changes {
         return Ok(());
     }
-    s.edit(label, |d, _| {
-        for (id, points) in items {
-            if let Some(anchors) = anchors
-                && let Some(n) = d.node_mut(*id).filter(|n| is_top_object(n))
-            {
-                edit_anchors(n, points, cmd, anchors)?;
-                continue;
-            }
-            edit_grid(d, *id, cmd, envelopes, |m| {
-                for i in points {
-                    f(*id, m.points.get_mut(*i).ok_or_else(|| bad(cmd, "index out of range"))?)?;
-                }
-                Ok(())
-            })?;
-        }
-        let ids: Vec<_> = items.iter().map(|(id, _)| *id).collect();
-        check_edited_mesh_bounds(d, &ids, cmd)
-    })
+    s.edit(label, |d, _| edit_points(d, items, cmd, anchors, f))
 }
 
 /// The `handle` parameter (0 right, 1 left, 2 down, 3 up), if any.
@@ -1663,90 +1729,54 @@ impl MeshExpansion {
     }
 }
 
-/// Counts the saved art and path anchors that mesh expansion can grow.
+/// The objects and path anchors that `d` is read back with after a save, with the outlines that text in
+/// its layers will wrap around once the wraps are made again.
 fn saved_size(d: &Document) -> (usize, usize) {
-    fn anchors(path: &craft_geom::PathData) -> usize {
-        path.subpaths.iter().map(|sp| sp.anchors.len()).sum()
-    }
-
-    fn appearance_anchors(appearance: &vectorcraft_doc::Appearance) -> usize {
-        appearance
-            .items
-            .iter()
-            .filter_map(|item| match item {
-                vectorcraft_doc::AppearanceItem::Stroke(stroke) => Some([&stroke.start_arrow, &stroke.end_arrow]),
-                _ => None,
-            })
-            .flatten()
-            .map(|arrow| match arrow {
-                Some(vectorcraft_doc::Arrowhead::Custom(head)) => anchors(&head.path),
-                _ => 0,
-            })
-            .sum()
-    }
-
-    let mut size = (0, d.graphic_styles.iter().map(|style| appearance_anchors(&style.appearance)).sum::<usize>());
+    let (objects, anchors) = d.native_read_size();
     let mut layer_wrap_anchors = 0;
     d.visit_stored(|node, place| {
-        // Mounted art is stored in an untyped field and does not use the reader's typed budgets.
-        if matches!(place.root, vectorcraft_doc::StoredRoot::Mounted(_)) {
-            return;
+        if let NodeKind::Text(text) = &node.kind
+            && place.in_layers()
+        {
+            layer_wrap_anchors += text.wrap.iter().map(|shape| shape.path.anchor_count()).sum::<usize>();
         }
-        let extras = node.extras();
-        size.0 += 1 + extras.intertwine_tiers.len() + extras.symbol_overrides.len();
-        size.1 += appearance_anchors(&node.appearance);
-        size.1 += extras.intertwine.as_deref().map_or(0, anchors) + extras.intertwine_tiers.iter().map(anchors).sum::<usize>();
-        size.1 += match &node.kind {
-            NodeKind::Path { path, live, .. } => {
-                let base = match live.as_deref() {
-                    Some(vectorcraft_doc::LiveShape::Path { base, .. }) => anchors(base),
-                    _ => 0,
-                };
-                anchors(path) + base
-            }
-            NodeKind::Text(text) => {
-                let frame = match &text.kind {
-                    vectorcraft_doc::text::TextKind::Area { frame } => anchors(frame),
-                    vectorcraft_doc::text::TextKind::OnPath { path, .. } => anchors(path),
-                    vectorcraft_doc::text::TextKind::Point => 0,
-                };
-                let wrap = text.wrap.iter().map(|shape| anchors(&shape.path)).sum::<usize>();
-                let stored_wrap = if place.in_layers() {
-                    layer_wrap_anchors += wrap;
-                    0
-                } else {
-                    wrap
-                };
-                frame + stored_wrap + text.type_path_paint.as_deref().map_or(0, appearance_anchors)
-            }
-            NodeKind::Blend { spec, .. } => spec.spine.as_ref().map_or(0, anchors),
-            NodeKind::Envelope { kind, .. } => match kind.as_ref() {
-                EnvelopeKind::TopObject { path, .. } => anchors(path),
-                _ => 0,
-            },
-            _ => 0,
-        };
     });
-    let wrap_anchors = layer_wrap_anchors.max(vectorcraft_doc::text::wrap_work(d));
-    (size.0, size.1.saturating_add(wrap_anchors))
+    (objects, anchors.saturating_add(vectorcraft_doc::text::wrap_work(d).saturating_sub(layer_wrap_anchors)))
 }
 
-/// What expanding gradient meshes in `d` may make: at most [`live::MAX_GENERATED`] objects, and no
-/// more objects and anchor points than keep `d` ([`saved_size`]) within what a document is read
-/// back with ([`vectorcraft_doc::node::MAX_READ_NODES`], [`craft_geom::path::MAX_READ_ANCHORS`]).
+#[cfg(test)]
+std::thread_local! {
+    /// The limits that [`save_limits`] gives on this thread.
+    static TEST_SAVE_LIMITS: Cell<Option<(usize, usize)>> = const { Cell::new(vectorcraft_doc::node::SAVE_LIMITS) };
+}
+
+/// The most objects and anchor points a document may have to be saved
+/// ([`vectorcraft_doc::node::SAVE_LIMITS`]), or the limits a test runs with.
+fn save_limits() -> Option<(usize, usize)> {
+    #[cfg(test)]
+    return TEST_SAVE_LIMITS.get();
+    #[cfg(not(test))]
+    vectorcraft_doc::node::SAVE_LIMITS
+}
+
+/// What one command may make by expanding gradient meshes in `d`: at most [`live::MAX_GENERATED`]
+/// objects and [`craft_geom::path::MAX_READ_ANCHORS`] anchor points, and where a document has limits to be
+/// saved ([`save_limits`]), no more than keep `d` ([`saved_size`]) within them.
 pub(crate) fn mesh_budget(d: &Document) -> MeshBudget {
-    let (objects, anchors) = saved_size(d);
-    MeshBudget {
-        objects: live::MAX_GENERATED.min(vectorcraft_doc::node::MAX_READ_NODES.saturating_sub(objects)),
-        anchors: craft_geom::path::MAX_READ_ANCHORS.saturating_sub(anchors),
-    }
+    let (objects, anchors) = save_limits().map_or((usize::MAX, usize::MAX), |(max_objects, max_anchors)| {
+        let (objects, anchors) = saved_size(d);
+        (max_objects.saturating_sub(objects), max_anchors.saturating_sub(anchors))
+    });
+    MeshBudget { objects: live::max_generated().min(objects), anchors: craft_geom::path::MAX_READ_ANCHORS.min(anchors) }
 }
 
-/// Checks the result after expansion and any other edits in the same undo step.
+/// Checks the result after expansion and any other edits in the same undo step, where a document has
+/// limits to be saved ([`save_limits`]).
 pub(crate) fn check_mesh_document_budget(d: &Document) -> Result<()> {
-    check_saved_size(d, vectorcraft_doc::node::MAX_READ_NODES, craft_geom::path::MAX_READ_ANCHORS)
+    save_limits().map_or(Ok(()), |(max_objects, max_anchors)| check_saved_size(d, max_objects, max_anchors))
 }
 
+/// Fails with [`TOO_MANY_MESH_PIECES`] when `d` has more objects or anchor points than given.
 fn check_saved_size(d: &Document, max_objects: usize, max_anchors: usize) -> Result<()> {
     let (objects, anchors) = saved_size(d);
     if objects > max_objects || anchors > max_anchors {
@@ -1791,7 +1821,7 @@ fn mesh_group(d: &mut Document, n: &Node, expansion: &MeshExpansion) -> Result<N
     left.take(&pieces)?;
     expansion.left.set(left);
     let mut g = live::expanded_group_with_children(n, live::mesh_piece_nodes(m, pieces));
-    keep_own_look(n, &mut g, enclosing);
+    keep_own_look(d, n, &mut g, enclosing);
     fix_ids(d, &mut g);
     Ok(g)
 }
@@ -2375,6 +2405,77 @@ mod tests {
         assert!(d.node(a).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. })));
     }
 
+    /// Keeps the limits that [`save_limits`] gives in place until it is dropped.
+    struct SaveLimits(Option<(usize, usize)>);
+
+    impl SaveLimits {
+        fn set(limits: Option<(usize, usize)>) -> Self {
+            Self(TEST_SAVE_LIMITS.replace(limits))
+        }
+    }
+
+    impl Drop for SaveLimits {
+        fn drop(&mut self) {
+            TEST_SAVE_LIMITS.set(self.0);
+        }
+    }
+
+    /// The document holds more anchor points than one chunk of a file, which only the web app refuses to save.
+    #[test]
+    fn meshes_expand_in_a_document_longer_than_one_chunk_of_a_file() {
+        use std::sync::Arc;
+
+        let most = craft_geom::path::MAX_READ_ANCHORS;
+        for command in ["object.mesh.expand", "object.expand"] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+            let a = mesh(&mut s, 10.0);
+            // The graph designs share one path, so the test holds few anchor points in memory.
+            let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let block = 1 << 16;
+            let path = PathData::single(craft_geom::SubPath::polyline(&vec![Point::ORIGIN; block], false));
+            let art = Arc::new(Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance::default_art()));
+            for k in 0..=most / block {
+                d.graph_designs.push(vectorcraft_doc::GraphDesign { name: format!("Marker {k}"), art: art.clone() });
+            }
+            assert!(saved_size(d).1 > most);
+
+            let web = SaveLimits::set(Some((vectorcraft_doc::node::MAX_READ_NODES, most)));
+            let error = s.execute(command, &json!({})).unwrap_err();
+            assert!(error.to_string().contains(TOO_MANY_MESH_PIECES), "{command}: {error}");
+            assert!(s.doc().unwrap().doc.node(a).is_some_and(is_mesh), "{command}: the mesh stays");
+            drop(web);
+
+            let _desktop = SaveLimits::set(None);
+            let budget = mesh_budget(&s.doc().unwrap().doc);
+            assert_eq!((budget.objects, budget.anchors), (live::MAX_GENERATED, most), "{command}: what one command may make");
+            run(&mut s, command, json!({}));
+            let expanded = s.doc().unwrap().doc.node(a).is_some_and(|n| matches!(n.kind, NodeKind::Group { .. }));
+            assert!(expanded, "{command}: the mesh is a group of pieces");
+        }
+    }
+
+    /// The pieces fit, but the outlines that the text then wraps around take the document past the limit.
+    #[test]
+    fn expansion_is_undone_when_text_wraps_take_the_document_past_the_save_limits() {
+        for command in ["object.mesh.expand", "object.expand"] {
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+            run(&mut s, "text.create", json!({"x": 10, "y": 10, "text": "Area type", "area": {"width": 180, "height": 180}}));
+            let a = mesh(&mut s, 20.0);
+            let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            d.node_mut(a).unwrap().extras_mut().wrap = Some(vectorcraft_doc::TextWrap::default());
+            let NodeKind::Mesh(m) = &d.node(a).unwrap().kind else { panic!("a mesh") };
+            let pieces = m.pieces(8).iter().map(|p| p.pts.len()).sum::<usize>();
+            let _limits = SaveLimits::set(Some((usize::MAX, saved_size(d).1 + pieces)));
+            assert_eq!(mesh_budget(d).anchors, pieces, "{command}: the pieces fit");
+
+            let error = s.execute(command, &json!({})).unwrap_err();
+            assert!(error.to_string().contains(TOO_MANY_MESH_PIECES), "{command}: {error}");
+            assert!(s.doc().unwrap().doc.node(a).is_some_and(is_mesh), "{command}: the mesh stays");
+        }
+    }
+
     #[test]
     fn mesh_global_edit_expansion_rolls_back_when_peers_exceed_the_budget() {
         use std::sync::Arc;
@@ -2388,27 +2489,15 @@ mod tests {
         run(&mut s, "object.mesh.create", json!({"rows": 1, "cols": 1}));
         let (a, b) = (NodeId(a), NodeId(b));
 
-        // Stored graph designs count toward the document's anchor limit. Reuse their art
-        // in memory so the test only allocates two paths to fill the unused budget.
-        let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
-        let model = need(d, &[a]);
-        let peer = need(d, &[b]);
+        let before = s.doc().unwrap();
+        let model = need(&before.doc, &[a]);
+        let peer = need(&before.doc, &[b]);
         assert!(model.anchors > 0 && peer.anchors > 0);
-        let fill = mesh_budget(d).anchors - model.anchors;
-        let block = 1 << 16;
-        for (anchors, copies) in [(block, fill / block), (fill % block, 1)] {
-            let path = PathData::single(craft_geom::SubPath::polyline(&vec![Point::ORIGIN; anchors], false));
-            let art = Arc::new(Node::path(d.alloc_id(), path, vectorcraft_doc::Appearance::default_art()));
-            for _ in 0..copies {
-                let name = format!("Marker {}", d.graph_designs.len());
-                d.graph_designs.push(vectorcraft_doc::GraphDesign { name, art: art.clone() });
-            }
-        }
-        let budget = mesh_budget(d);
+        let _limits = SaveLimits::set(Some((usize::MAX, saved_size(&before.doc).1 + model.anchors)));
+        let budget = mesh_budget(&before.doc);
         assert_eq!(budget.anchors, model.anchors, "the selected mesh fits on its own");
         assert!(budget.objects >= model.objects + peer.objects);
 
-        let before = s.doc().unwrap();
         let doc = before.doc.clone();
         let selection = before.selection.clone();
         let (undo, redo) = (before.history.undo.len(), before.history.redo.len());

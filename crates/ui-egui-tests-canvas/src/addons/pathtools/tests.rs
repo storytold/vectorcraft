@@ -12,7 +12,8 @@ use crate::{VectorcraftApp, menus};
 
 include!("../../../../ui-egui/src/tests/support/addons/pathtools/tests.rs");
 
-/// In a wide panel as in a narrow one, the full-width buttons end inside the panel, at the edge the fields above them end at.
+/// In a wide panel as in a narrow one, every button is inside the panel, and the full-width buttons end at the edge the
+/// fields above them end at. The buttons of the anchor edits are as wide as their labels.
 #[test]
 fn the_anchor_inspectors_buttons_end_at_the_panels_edge() {
     let mut panel = Panel::new(app_with_smooth_anchor(), super::show);
@@ -20,9 +21,14 @@ fn the_anchor_inspectors_buttons_end_at_the_panels_edge() {
         panel.room(egui::vec2(width, 1600.0)).frame();
         panel.frame();
         let field = panel.rect("Angle: Outgoing handle");
-        for name in ["Make Smooth", "Remove Points, Keep Shape", "Apply to Selected Anchors", "Set Corners…"] {
+        let (own_width, full_width) = (["Make Smooth", "Remove Points, Keep Shape"], ["Apply to Selected Anchors", "Set Corners…"]);
+        for name in own_width.into_iter().chain(full_width) {
             let button = panel.rect(name);
             assert!(button.left() >= -0.5 && button.right() <= width + 0.5, "{name} is inside the {width} pt panel: {button:?}");
+        }
+        panel.assert_whole(&own_width, width);
+        for name in full_width {
+            let button = panel.rect(name);
             assert!((button.right() - field.right()).abs() <= 0.5, "{name} ends where the fields end at {width} pt: {button:?}, {field:?}");
         }
     }
@@ -277,6 +283,38 @@ fn common_tangents_on_a_point_gives_the_same_lines_for_every_choice() {
     host::frame(&mut app);
     assert_eq!((steps(&app), count(&app)), (n, nodes));
     assert!(app.ui.status.contains("The point lies inside the path"), "{}", app.ui.status);
+}
+
+/// Measure Closest Distance's menu item, with two paths selected, chooses the Measure & Inspect
+/// tool showing the gap between them, without a dialog or an undo step.
+#[test]
+fn measure_closest_distance_shows_the_gap_in_measure_and_inspect() {
+    let mut app = app_with_window();
+    let find = |app: &VectorcraftApp| {
+        let entries = menus::menu_entries(app);
+        entries
+            .into_iter()
+            .find(|e| e.path == ["Object", "Plug-ins", "Path Precision Tools"] && e.label == "Measure Closest Distance")
+            .expect("Measure Closest Distance")
+    };
+    let item = find(&app);
+    assert_eq!((item.command.as_deref(), &item.params), (Some(super::CLOSEST_DISTANCE), &json!({})));
+    assert!(!item.enabled, "with nothing selected");
+    let a = app.run("shape.rectangle", json!({"x": 10, "y": 20, "width": 30, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    let b = app.run("shape.rectangle", json!({"x": 10, "y": 85, "width": 20, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [a, b]})).unwrap();
+    let steps = app.session.doc().unwrap().history.undo.len();
+    let item = find(&app);
+    assert!(item.enabled);
+    let (cmd, p) = menus::click_target(&item.label, item.command.as_deref().unwrap(), &item.params);
+    menus::invoke(&mut app, &cmd, p);
+    assert!(held(&app, |d| d.is_none()), "no dialog opens");
+    assert_eq!(app.session.doc().unwrap().history.undo.len(), steps, "no undo step");
+    assert_eq!(app.session.tool_id(), vectorcraft_tools::addons::measure_inspect::ID);
+    let shown = app.session.tool_options();
+    assert!((shown["distance"].as_f64().unwrap() - 25.0).abs() < 1e-9 && (shown["y"].as_f64().unwrap() - 85.0).abs() < 1e-9, "{shown}");
+    let length = app.session.general_unit().readout(25.0);
+    assert!(app.ui.status.contains(&length), "the status bar gives the gap: {}", app.ui.status);
 }
 
 #[test]

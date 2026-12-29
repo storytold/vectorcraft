@@ -18,7 +18,7 @@ use std::sync::{Arc, Weak};
 
 use craft_geom::{BezPath, PathEl, Point, Rect};
 use vectorcraft_brush::{Brush, BrushKind};
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer, SymbolBoxes, brush_room};
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, StrokeLayer, SymbolBoxes, brush_room::Reshaping};
 use vello_cpu::RenderContext;
 
 use crate::lru::{self, FrameCache};
@@ -153,7 +153,7 @@ impl Default for BrushCache {
             plugins: false,
             placed: false,
             definitions: Default::default(),
-            entries: FrameCache::new(lru::BRUSH_BUDGET, 512),
+            entries: FrameCache::new(lru::made_budget(lru::BRUSH_BUDGET), 512),
             bounds: FrameCache::new(lru::BRUSH_BOUNDS_BUDGET, 0),
             #[cfg(test)]
             made: 0,
@@ -295,11 +295,18 @@ impl BrushCache {
 /// members, as the renderer measures a group by its members (`Renderer::bounds_of`). Hidden art is
 /// measured as [`crate::fx::measuring_left_out`] measures it.
 pub(crate) fn cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    crate::fx::measuring_left_out(n, || measured_cull_bounds(symbols, n))
+    cull_bounds_leaving(symbols, n, 0.0)
 }
 
-/// [`cull_bounds`] of `n`, measured as its visibility asks.
-fn measured_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+/// [`cull_bounds`] of `n`, a symbol instance or live object, with at least `room` left past it for
+/// brush art. The room for the members of a live object is part of its box
+/// ([`crate::fx::brushed_cull_bounds`]), so `room` comes on top of that room.
+pub(crate) fn cull_bounds_leaving(symbols: &SymbolBoxes, n: &Node, room: f64) -> Option<Rect> {
+    crate::fx::measuring_left_out(n, || measured_cull_bounds(symbols, n, room))
+}
+
+/// [`cull_bounds_leaving`] of `n`, measured as its visibility asks.
+fn measured_cull_bounds(symbols: &SymbolBoxes, n: &Node, room: f64) -> Option<Rect> {
     // In Outline view an object is drawn, so measured, without its effects.
     let plain = {
         let _mode = crate::placed_document::enter_layer(n);
@@ -310,7 +317,7 @@ fn measured_cull_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
         return b;
     }
     let b = crate::fx::brushed_cull_bounds(symbols, n)?;
-    let pad = pad(symbols, n);
+    let pad = pad(symbols, n).max(room);
     Some(b.inflate(pad, pad))
 }
 
@@ -324,16 +331,14 @@ pub(crate) fn path_cull_bounds(symbols: &SymbolBoxes, n: &Node, visual: impl FnO
     }))
 }
 
-/// How far brush art can paint past `n`'s brushed strokes, or past the brushed strokes in the art
-/// of symbol instance `n`: the [`brush_room::room`] of the widest stroke of `n` when it
-/// has a visible brushed stroke with a paint and of the objects in that art that have one
-/// ([`SymbolBoxes::instance_brush_width`]) or the pieces live-effect plug-ins paint for them
-/// ([`crate::fx::painted_brush_width`]), at the corners those strokes turn at, and 0 when neither
-/// has one. An instance that scales the
-/// strokes in its art ([`Node::art_stroke_scale`]) scales that width too. The room for `n`'s own strokes
-/// is [`vectorcraft_brush::reach`], which the exports leave too. 0 while [`without_brush_art`] measures.
+/// How far brush art can paint past `n`'s brushed strokes ([`vectorcraft_brush::reach`]), or past
+/// the brushed strokes in the art of symbol instance `n` ([`vectorcraft_brush::instance_reach`])
+/// and in the pieces live-effect plug-ins paint for that art
+/// ([`crate::fx::instance_painted_brush`]), at the corners those strokes turn at, and 0 when none has
+/// one. The exports leave the room for `n`'s own strokes and for its symbol's art too. 0 while
+/// [`without_brush_art`] measures.
 pub(crate) fn pad(symbols: &SymbolBoxes, n: &Node) -> f64 {
-    pad_inside(symbols, n, brush_room::Reshaping::Keeps)
+    pad_inside(symbols, n, Reshaping::Keeps)
 }
 
 /// [`pad`] without the room for the points brush art runs to at corners: how far the art's edges can
@@ -343,30 +348,26 @@ pub(crate) fn edge_pad(symbols: &SymbolBoxes, n: &Node) -> f64 {
     if BRUSH_ART_LEFT_OUT.get() {
         return 0.0;
     }
-    let art = widest_in_art(symbols, n).map(|w| brush_room::room(w, 1.0));
-    vectorcraft_brush::edge_reach(n).max(art.unwrap_or(0.0))
-}
-
-/// The widest brushed stroke in the art of symbol instance `n`. `None` for any other object and when
-/// that art has none.
-fn widest_in_art(symbols: &SymbolBoxes, n: &Node) -> Option<f64> {
-    let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
-    let pieces = crate::fx::painted_brush_width(symbols, symbol).map(|w| w * n.art_stroke_scale());
-    symbols.instance_brush_width(n, symbol).into_iter().chain(pieces).reduce(f64::max)
+    let own = vectorcraft_brush::edge_reach(symbols, n);
+    let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return own };
+    let pieces = crate::fx::instance_painted_brush(symbols, n).map_or(0.0, |(width, room)| room.reach(width, 1.0));
+    own.max(vectorcraft_brush::instance_edge_reach(symbols, n, symbol, *xf)).max(pieces)
 }
 
 /// [`pad`] of `n` in objects that do `around` to the corners of the art in them.
-pub(crate) fn pad_inside(symbols: &SymbolBoxes, n: &Node, around: brush_room::Reshaping) -> f64 {
+pub(crate) fn pad_inside(symbols: &SymbolBoxes, n: &Node, around: Reshaping) -> f64 {
     if BRUSH_ART_LEFT_OUT.get() || POINTS_LEFT_OUT.get() {
         return edge_pad(symbols, n);
     }
-    let own = vectorcraft_brush::reach_inside(n, around);
-    let art = widest_in_art(symbols, n).map(|w| {
-        let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return brush_room::room(w, 1.0) };
-        let tip = symbols.instance_brush_tip(n, symbol).max(crate::fx::painted_brush_tip(symbols, symbol));
-        brush_room::room(w, around.tip(symbols.placed_brush_tip(n, symbol, tip, *xf)))
+    let own = vectorcraft_brush::reach_inside(symbols, n, around);
+    let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return own };
+    let pieces = crate::fx::instance_painted_brush(symbols, n).map_or(0.0, |(width, room)| {
+        // A plug-in can give its pieces any corner, as the tip of the art's own brushed strokes says.
+        let tip = crate::fx::painted_brush_tip(symbols, symbol).max(symbols.instance_brush_tip(n, symbol));
+        let tip = symbols.placed_brush_tip(n, symbol, tip, *xf);
+        room.inside(around).reach(width, around.tip(tip))
     });
-    art.map_or(own, |room| own.max(room))
+    own.max(vectorcraft_brush::instance_reach(symbols, n, symbol, *xf, around)).max(pieces)
 }
 
 /// Does `n`, an object in it or the art of a symbol they show draw a brushed stroke?
@@ -436,6 +437,21 @@ pub(crate) fn art_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     vectorcraft_brush::expand(symbols.document(), n)?.visual_bounds_with(symbols)
 }
 
+/// Do the cull bounds of `n` depend on brush definitions: does it, or an object in it, have a
+/// brushed stroke, show a symbol whose art draws one, or have a live-effect plug-in that paints
+/// pieces, which can have one?
+pub(crate) fn measures_brushes(symbols: &SymbolBoxes, n: &Node) -> bool {
+    let mut measures = crate::node_checks::holds_brush(n);
+    if !measures {
+        n.walk(&mut |c| {
+            measures = measures
+                || matches!(&c.kind, NodeKind::SymbolInstance { symbol, .. }
+                    if symbols.instance_brush_width(c, symbol).is_some() || crate::fx::instance_painted_brush(symbols, c).is_some())
+        });
+    }
+    measures
+}
+
 pub use vectorcraft_brush::instance_art;
 
 /// A hash of the kinds and points of `bp`'s elements. With the node id and the stroke item, it
@@ -473,6 +489,19 @@ impl Renderer {
         st.brush.as_ref()?;
         self.brushes.library(f.doc, self.stamp);
         self.brushes.stroke(f.doc, st)
+    }
+
+    /// Does a visible stroke of `n` draw with a brush whose art can be several shapes? The object's
+    /// opacity then has to fade that art as a whole: folded into the paints, it would show the shapes
+    /// through each other where they overlap, and those in groups would not take it. A Calligraphic
+    /// brush draws one filled path.
+    pub(crate) fn draws_brush_shapes(&mut self, f: &Frame, n: &Node) -> bool {
+        n.appearance.items.iter().any(|i| match i {
+            AppearanceItem::Stroke(st) if st.visible && !st.paint.is_none() && st.width > 0.0 => {
+                self.stroke_brush(f, st).is_some_and(|(brush, _)| !matches!(brush.kind, BrushKind::Calligraphic(_)))
+            }
+            _ => false,
+        })
     }
 
     /// Where the brush art of stroke `st` of `n` along `bp` paints, with its outline when `outlined`
@@ -595,6 +624,7 @@ impl Renderer {
         };
         let mut draw = |r: &mut Self, c: &mut RenderContext, fr: &Frame| r.draw_brush_pieces(c, fr, &pieces, kept);
         if st.opacity < 1.0 || blend != vectorcraft_color::BlendMode::Normal {
+            self.render_queued(ctx);
             // On a drawn PostScript plate, brush art that overprints by itself shows the ink below too.
             let overprints = |plate: &vectorcraft_doc::BrushPlate| {
                 st.overprint || plate.is_drawn() && pieces.iter().any(|p| vectorcraft_doc::overprint::any_overprints(p))
@@ -623,7 +653,11 @@ impl Renderer {
     fn draw_brush_pieces(&mut self, ctx: &mut RenderContext, f: &Frame, pieces: &[Arc<Node>], kept: bool) {
         let outer = (std::mem::replace(&mut self.made_again, !kept), self.cur.take());
         for p in pieces {
-            self.cur = (matches!(p.kind, NodeKind::Path { guide: false, .. }) && !crate::fx::has_fx(p)).then(|| p.clone());
+            if self.layer_is_full() {
+                break;
+            }
+            self.render_queued(ctx);
+            self.cur = (matches!(p.kind, NodeKind::Path { guide: false, .. }) && !crate::fx::has_fx(p)).then_some(p).cloned();
             if kept {
                 let owner = self.fx_owner.replace(p.clone());
                 self.draw_kept_node(ctx, f, p);
@@ -661,6 +695,39 @@ mod tests {
 
     fn dark(p: [u8; 4]) -> bool {
         (p[0] as u32 + p[1] as u32 + p[2] as u32) < 200
+    }
+
+    /// A path at 50% draws its brush art as a group at 50% holding the path does, whatever the kind of
+    /// the brush (#16207). The path crosses itself, so the shapes of the art overlap.
+    #[test]
+    fn object_opacity_fades_brush_art_as_a_whole() {
+        let doc = |brush: &str, object: f32, group: f32| {
+            let mut d = Document::new(200.0, 100.0);
+            let (id, around) = (d.alloc_id(), d.alloc_id());
+            let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0);
+            ap.stroke_mut().unwrap().brush = Some(brush.into());
+            let mut line = craft_geom::BezPath::new();
+            line.move_to((20.0, 50.0));
+            line.curve_to((240.0, -40.0), (-40.0, 140.0), (180.0, 50.0));
+            line.line_to((40.0, 60.0));
+            let mut n = Node::path(id, craft_geom::PathData::from_bezpath(&line), ap);
+            n.opacity = object;
+            let mut g = Node::group(around, vec![super::Arc::new(n)]);
+            g.opacity = group;
+            let l = d.layers[0].id;
+            d.insert(Some(l), 0, g).unwrap();
+            d
+        };
+        for brush in vectorcraft_brush::defaults() {
+            let name = brush.name.as_str();
+            let mut r = Renderer::new();
+            let solid = render(&mut r, &doc(name, 1.0, 1.0)).pixels;
+            let object = render(&mut r, &doc(name, 0.5, 1.0)).pixels;
+            let group = render(&mut r, &doc(name, 1.0, 0.5)).pixels;
+            assert_ne!(object, solid, "{name}: the path at 50% is as solid as at 100%");
+            let off = object.iter().zip(&group).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+            assert!(off <= 2, "{name}: the path at 50% is up to {off} levels off the group at 50%");
+        }
     }
 
     #[test]

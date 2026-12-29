@@ -495,6 +495,22 @@ fn a_stale_sampler_and_canvas_press_in_one_frame_do_not_reselect_the_source() {
     assert_eq!(app.session.active().unwrap().selection.objects, vec![target]);
 }
 
+/// A paint pick armed during the Ignore Color pick replaces it and takes the first press, also one in the next frame.
+#[test]
+fn a_paint_pick_replaces_the_sampler_and_takes_the_next_press() {
+    let (mut app, ctx) = fixture(true, [37, 83, 149], false);
+    let point = source_point(&app, 0.25);
+    click_control(&mut app, &ctx, SAMPLE_TIP);
+    assert!(app.ui.trace_ignore_sampler.is_some());
+    app.run("tool.setOption", json!({"tool": "eyedropper", "values": {"paint": "rectangle"}})).unwrap();
+    let at = app.canvas_view().unwrap().to_screen(point);
+    let press = |pressed| Event::PointerButton { pos: at, button: PointerButton::Primary, pressed, modifiers: Default::default() };
+    frame(&mut app, &ctx, vec![Event::PointerMoved(at), press(true)]).textures_delta.clear();
+    assert!(app.ui.trace_ignore_sampler.is_none());
+    assert_eq!(app.session.tool_id(), "rectangle", "the paint pick sampled and switched to its tool");
+    frame(&mut app, &ctx, vec![press(false)]).textures_delta.clear();
+}
+
 /// A stale sampler consumes its second press, including the release's double-click action.
 #[test]
 fn a_consumed_stale_sampler_press_does_not_complete_a_double_click() {

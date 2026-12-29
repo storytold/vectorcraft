@@ -11,7 +11,7 @@ use super::artboards::names_an_artboard;
 use super::cursor::still_wait;
 use super::fill::{fill_view, polygon_area};
 use super::marks::{HiddenMarks, thread_overlays};
-use super::outline::{ViewHides, node_outline, walk_drawn};
+use super::outline::{ViewHides, node_outline, node_outline_with_baselines, walk_drawn};
 use super::raster::{follow_key, frame_view, pixel_region, placed_changes, placed_key_at, placed_since, poll_worker};
 use super::*;
 use crate::CacheKey;
@@ -474,6 +474,46 @@ fn type_in_perspective_is_outlined_by_its_projected_box() {
     let drawn = [(b.x0, b.y0), (b.x1, b.y0), (b.x1, b.y1), (b.x0, b.y1)].map(|(x, y)| h.apply(Point::new(x, y)).unwrap());
     let got = outline_points(&node_outline(&n, &st.doc.symbol_boxes(), ViewHides::default()));
     assert!(same_points(&got, &drawn), "{got:?} is not the projected box {drawn:?}");
+    // With its baselines, the line the letters stand on follows, through the projection too. The type stands at y = 150.
+    let got = outline_points(&node_outline_with_baselines(&n, &st.doc.symbol_boxes(), ViewHides::default()));
+    let (outline, baseline) = got.split_at(4);
+    assert!(same_points(outline, &drawn), "{outline:?} is not the projected box {drawn:?}");
+    assert_eq!(baseline.len(), 2, "one line: {baseline:?}");
+    for at in baseline.iter().map(|q| h.inverse().unwrap().apply(*q).unwrap()) {
+        assert!((at.y - 150.0).abs() < 0.5 && at.x > b.x0 - 1.0 && at.x < b.x1 + 1.0, "{at:?} is not on the baseline");
+    }
+}
+
+#[test]
+fn baselines_past_the_horizon_or_the_point_limit_are_left_out() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({})).unwrap();
+    let r = s.execute("text.create", &json!({"x": 100, "y": 150, "text": "Hello", "size": 24, "area": {"width": 100, "height": 60}})).unwrap();
+    let id = vectorcraft_doc::NodeId(r["id"].as_u64().unwrap());
+    let st = s.active().unwrap();
+    let with_baselines = |baselines: Vec<(Point, Point)>| {
+        let mut n = st.doc.node(id).unwrap().clone();
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t.cached_baselines = baselines;
+        n
+    };
+    let points = |n: &Node| outline_points(&node_outline_with_baselines(n, &st.doc.symbol_boxes(), ViewHides::default())).len();
+    let frame = points(&with_baselines(vec![]));
+    let line = |length: f64| (Point::ZERO, Point::new(length, 0.0));
+    assert_eq!(points(&with_baselines(vec![line(50.0), line(900.0)])), frame + 4, "both lines");
+    // The horizon is at x = 500: the second line runs past it.
+    let seen_from_the_side = |baselines| {
+        let mut n = with_baselines(baselines);
+        in_perspective(&mut n, craft_geom::Homography([[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [-0.002, 0.0, 1.0]]));
+        points(&n)
+    };
+    assert_eq!(seen_from_the_side(vec![line(50.0), line(900.0)]), 4 + 2, "the box and the first line");
+    // A line left out takes no room from the lines after it.
+    let mut baselines = vec![line(50.0); super::outline::OVERLAY_MAX_ANCHORS];
+    baselines[0] = line(900.0);
+    assert_eq!(seen_from_the_side(baselines), super::outline::OVERLAY_MAX_ANCHORS);
+    let long = points(&with_baselines(vec![line(50.0); super::outline::OVERLAY_MAX_ANCHORS]));
+    assert!(long > frame && long <= super::outline::OVERLAY_MAX_ANCHORS, "{long} points");
 }
 
 /// Type turned before it went into perspective is outlined along its own box, turned with it.
@@ -1118,6 +1158,29 @@ fn preview_picker_samples_one_raster_pixel_for_paper() {
             assert_eq!(sample(&mut app, edge + 0.125), color, "paper on the far side of edge {edge}");
         }
         assert_eq!(sample(&mut app, -1.0), Color32::from_gray(90), "the neighboring pasteboard pixel");
+    });
+    output.textures_delta.clear();
+}
+
+#[test]
+fn preview_picker_samples_paper_at_a_clipping_path_outline() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 40, "height": 40})).unwrap();
+    let art = app.run("shape.rectangle", json!({"x": 5, "y": 20, "width": 30, "height": 15, "align": false})).unwrap()["id"].clone();
+    let mask = app.run("shape.rectangle", json!({"x": 10.5, "y": 10, "width": 20, "height": 20, "align": false})).unwrap()["id"].clone();
+    let group = app.run("object.clippingMask.make", json!({"ids": [art, mask]})).unwrap()["id"].clone();
+    app.run("object.isolate", json!({"id": group})).unwrap();
+    let origin = app.session.active().unwrap().doc.artboards[0].rect.origin();
+    let rect = egui::Rect::from_min_size(Pos2::ZERO, vec2(64.0, 64.0));
+    let view = CanvasView::new(rect, origin + craft_geom::Vec2::new(20.0, 20.0), 1.0);
+    let edge = origin + craft_geom::Vec2::new(10.5, 15.0);
+    let ctx = crate::testing::ui_context();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        let sample = |app: &mut VectorcraftApp| raster::sample_color(app, ui, &view, edge).unwrap().to_rgba().0;
+        let paper = sample(&mut app);
+        assert_eq!(paper, [255; 4]);
+        app.run("prefs.set", json!({"key": "showClippedArtInIsolation", "value": true})).unwrap();
+        assert_eq!(sample(&mut app), paper);
     });
     output.textures_delta.clear();
 }
@@ -1876,6 +1939,7 @@ fn cached_frames_keep_their_scale() {
                 deferred: false,
                 no_inks: false,
                 contour_fallback: false,
+                contour_reduced: false,
             })
             .unwrap();
         frame(&mut app, size, new_ppp);
@@ -2030,6 +2094,7 @@ fn a_pan_fills_the_area() {
             deferred: false,
             no_inks: false,
             contour_fallback: false,
+            contour_reduced: false,
         })
         .unwrap();
     let (meshes, pixels) = frame(&mut app);
@@ -2089,6 +2154,7 @@ fn a_pan_fills_the_area() {
             deferred: false,
             no_inks: false,
             contour_fallback: false,
+            contour_reduced: false,
         })
         .unwrap();
     // The worker's frame arrives: it covers the canvas, and the fill is no longer drawn or kept.
@@ -2107,6 +2173,7 @@ fn a_pan_fills_the_area() {
             deferred: false,
             no_inks: false,
             contour_fallback: false,
+            contour_reduced: false,
         })
         .unwrap();
     let (meshes, _) = frame(&mut app);
@@ -2437,9 +2504,9 @@ fn a_frame_drawn_again_at_a_new_placed_value_draws_where_the_bitmaps_since_the_l
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Appearance of Black › On Screen (#394): Display All Blacks Accurately (the default) shows
-/// pure CMYK black through the CMYK profile, a dark grey; Display All Blacks as Rich Black
-/// shows it as RGB black. A rich black shows the same either way.
+/// Appearance of Black › On Screen (#394): Display All Blacks as Rich Black (the default) shows
+/// pure CMYK black as RGB black; Display All Blacks Accurately shows it through the CMYK profile,
+/// a dark grey. A rich black shows the same either way.
 #[test]
 fn appearance_of_black_on_screen_shows_pure_black_as_rgb_black() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());
@@ -2468,7 +2535,9 @@ fn appearance_of_black_on_screen_shows_pure_black_as_rgb_black() {
     let near = |a: [u8; 4], b: [u8; 4]| a.iter().zip(b).all(|(x, y)| x.abs_diff(y) <= 1);
 
     fill(&mut app, [0, 0, 0, 100]);
-    let accurate = middle(&mut app).expect("the first frame renders the art");
+    assert_eq!(middle(&mut app).expect("the first frame renders the art"), [0, 0, 0, 255], "RGB black by default");
+    app.run("prefs.set", json!({"key": "blackOnScreen", "value": "accurate"})).unwrap();
+    let accurate = middle(&mut app).expect("the preference change re-renders");
     assert!(near(accurate, shown([0.0, 0.0, 0.0, 1.0])), "accurate: through the CMYK profile, {accurate:?}");
     // test-lint: allow all-unguarded a pixel always has three color channels
     assert!(accurate[..3].iter().all(|v| *v > 10), "accurate: a dark grey, {accurate:?}");
@@ -2741,7 +2810,9 @@ fn view_actual_size_follows_display_print_size() {
         app.run("view.actualSize", json!({})).unwrap();
         frame(app, &ctx, vec![]);
         let view = app.canvas_view().unwrap();
-        let scheme = crate::app::view::zoom_scheme(app.print_ppi(), ctx.pixels_per_point() / ctx.zoom_factor(), app.canvas_of(None));
+        let canvas = app.canvas_of(None);
+        let is_large = !canvas.is_infinite() && app.session.active().is_some_and(|d| d.doc.is_large_canvas());
+        let scheme = crate::app::view::zoom_scheme(app.print_ppi(), ctx.pixels_per_point() / ctx.zoom_factor(), canvas, is_large);
         (view.zoom, scheme.percent(craft::behavior::canvas::zoom::device(&view, ctx.pixels_per_point())))
     };
     let (off, off_percent) = actual(&mut app);
@@ -2782,7 +2853,7 @@ fn canvas_keeps_print_size_zoom_within_the_window_range() {
     assert!((shown - print_max).abs() < 1e-9, "switching to standard brings the zoom to the window's largest: {shown}");
 
     assert!(app.set_screen_ppi(Some(40.0)));
-    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), native_ppp, canvas);
+    let scheme = crate::app::view::zoom_scheme(app.print_ppi_of(Some(win)), native_ppp, canvas, false);
     app.run("view.setZoom", json!({"zoom": 100_000})).unwrap();
     let zoom = app.view().unwrap().zoom;
     assert!(zoom < standard_max && zoom * f64::from(native_ppp) > scheme.max_device());
@@ -2861,11 +2932,9 @@ fn space_types_a_space_while_editing_text_and_does_not_pan() {
     assert_ne!(shown(&mut app), editing, "Cmd+Space shows the magnifier");
     typing_frame(&mut app, &ctx, vec![button(at, true, Modifiers::COMMAND)]);
     typing_frame(&mut app, &ctx, vec![button(at, false, Modifiers::COMMAND)]);
-    assert_eq!(
-        app.view().unwrap().zoom,
-        crate::state::next_zoom(before.zoom, true, app.print_ppi(), app.canvas_of(None)),
-        "Cmd+Space click zooms in"
-    );
+    let canvas = app.canvas_of(None);
+    let is_large = !canvas.is_infinite() && app.session.active().is_some_and(|d| d.doc.is_large_canvas());
+    assert_eq!(app.view().unwrap().zoom, crate::state::next_zoom(before.zoom, true, app.print_ppi(), canvas, is_large), "Cmd+Space click zooms in");
     typing_frame(&mut app, &ctx, vec![space(false, Modifiers::COMMAND), Event::ModifiersChanged(Modifiers::NONE)]);
     assert_eq!(plain(&app, id), "a ", "the text is as typed");
 }
@@ -3821,6 +3890,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             deferred: false,
             no_inks: false,
             contour_fallback: false,
+            contour_reduced: false,
         })
         .unwrap();
 
@@ -3848,6 +3918,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             deferred: false,
             no_inks: false,
             contour_fallback: false,
+            contour_reduced: false,
         })
         .unwrap();
 
@@ -3874,6 +3945,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             deferred: false,
             no_inks: false,
             contour_fallback: false,
+            contour_reduced: false,
         })
         .unwrap();
 
@@ -3900,6 +3972,7 @@ fn poll_worker_accepts_frames_not_older_than_displayed_and_discards_obsolete_fra
             deferred: false,
             no_inks: false,
             contour_fallback: false,
+            contour_reduced: false,
         })
         .unwrap();
 
@@ -3972,6 +4045,7 @@ fn finished(job: &crate::render_worker::Job) -> crate::render_worker::Done {
         deferred: false,
         no_inks: false,
         contour_fallback: false,
+        contour_reduced: false,
     }
 }
 
@@ -4077,6 +4151,7 @@ fn wheel_steps_of_part_of_a_pixel(rulers: bool, scaling: f64) {
                 deferred,
                 no_inks: frame.no_inks,
                 contour_fallback: frame.contour_fallback,
+                contour_reduced: frame.contour_reduced,
             })
             .unwrap();
         }
@@ -4675,6 +4750,151 @@ fn drag_job(doc: &std::sync::Arc<vectorcraft_doc::Document>, key: &CacheKey, rev
     job
 }
 
+/// A frame of a drag that draws a draft of a contour gradient says so, so an edit does not put a part
+/// with finer cells over it. The still frame after it holds no draft.
+#[test]
+fn a_frame_with_a_draft_of_a_contour_gradient_is_not_patched() {
+    use vectorcraft_doc::color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let (_, key) = pan_doc();
+    let mut doc = vectorcraft_doc::Document::new(2000.0, 2000.0);
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Contour, stops))));
+    let (id, layer) = (doc.alloc_id(), doc.layers[0].id);
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 2000.0, 2000.0));
+    doc.insert(Some(layer), 0, Node::path(id, shape, vectorcraft_doc::Appearance::basic(paint, Paint::None, 0.0))).unwrap();
+    let doc = std::sync::Arc::new(doc);
+    let view_sized = |mut job: crate::render_worker::Job| {
+        (job.w, job.h) = (2000, 2000);
+        render_job(&mut vectorcraft_render::Renderer::new(), &mut None, &job).view_sized
+    };
+    assert!(view_sized(drag_job(&doc, &key, 1, (0.0, 0.0))), "a draft");
+    assert!(!view_sized(pan_job(&doc, &key, (0.0, 0.0))), "the still frame");
+}
+
+/// A frame says that a contour gradient in it is drawn at a lower resolution, also one in a kept
+/// effect raster, and is not kept for a pan to copy from, which could not say so.
+#[test]
+fn a_frame_with_a_reduced_contour_gradient_is_not_copied() {
+    keeping_color_settings(a_frame_with_a_reduced_contour_gradient);
+}
+
+fn a_frame_with_a_reduced_contour_gradient() {
+    use vectorcraft_doc::color::{Color, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let (_, key) = pan_doc();
+    let mut doc = vectorcraft_doc::Document::new(256.0, 128.0);
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    // The ramp reaches the middle of the shape, so every cell measures its distance.
+    let contour = ContourGradient { distance: 60.0, ..Default::default() };
+    let paint = GradientPaint { contour: Some(contour), ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops)) };
+    let (id, layer) = (doc.alloc_id(), doc.layers[0].id);
+    let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(16.0, 16.0, 176.0, 112.0));
+    let mut node = Node::path(id, shape, vectorcraft_doc::Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0));
+    node.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: json!({"radius": 2.0}), visible: true });
+    doc.insert(Some(layer), 0, node).unwrap();
+    let doc = std::sync::Arc::new(doc);
+    let frames = || {
+        let (mut r, mut kept) = (vectorcraft_render::Renderer::new(), None);
+        [(0.0, 0.0), (10.0, 0.0), (20.0, 0.0)].map(|pan| {
+            let frame = render_job(&mut r, &mut kept, &pan_job(&doc, &key, pan));
+            (frame.contour_reduced, frame.reused)
+        })
+    };
+    assert_eq!(vectorcraft_render::with_contour_work_limit(1 << 12, frames), [(true, false); 3], "sampling it takes too much work");
+    let [first, .., last] = frames();
+    assert_eq!((first, last), ((false, false), (false, true)), "the pans copy a gradient at the view's resolution");
+}
+
+/// The frames of a drag that are made from its layers say so too, when art that stays holds a contour
+/// gradient drawn at a lower resolution.
+#[test]
+fn a_drag_over_a_reduced_contour_gradient_says_so() {
+    keeping_fonts_and_color_settings(a_drag_over_a_reduced_contour_gradient);
+}
+
+fn a_drag_over_a_reduced_contour_gradient() {
+    use vectorcraft_doc::color::{Color, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let (_, key) = pan_doc();
+    let (mut doc, [red, _, green]) = drag_doc();
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    let contour = ContourGradient { distance: 40.0, ..Default::default() };
+    let paint = GradientPaint { contour: Some(contour), ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops)) };
+    let node = doc.node_mut(red).unwrap();
+    node.appearance = vectorcraft_doc::Appearance::basic(Paint::Gradient(Box::new(paint)), Paint::None, 0.0).into();
+    node.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: json!({"radius": 2.0}), visible: true });
+    let drag = || {
+        let (mut r, mut kept) = (vectorcraft_render::Renderer::new(), None);
+        render_job(&mut r, &mut kept, &pan_job(&std::sync::Arc::new(doc.clone()), &key, (0.0, 0.0)));
+        [(1, (0.0, 2.0)), (2, (0.0, 4.0))].map(|(step, by)| {
+            let job = drag_job(&moved_in(&doc, &[green], by), &key, key.revision + step, (0.0, 0.0));
+            let frame = render_job(&mut r, &mut kept, &job);
+            (frame.reused, frame.contour_reduced)
+        })
+    };
+    // The still frame before the drag is not kept, so the first frame of the drag has none to find what moved.
+    assert_eq!(vectorcraft_render::with_contour_work_limit(1 << 11, drag), [(false, true), (true, true)], "sampling it takes too much work");
+    assert_eq!(drag(), [(true, false); 2], "a gradient at the view's resolution");
+}
+
+/// What the status says of a frame with a contour gradient drawn at a lower resolution.
+const REDUCED: &str = "A contour gradient is drawn at a lower resolution, and thin parts of it may be missing.";
+/// What the status says of a frame with a contour gradient drawn with its first stop.
+const FALLBACK: &str = "A contour gradient could not be rasterized. The canvas displays its first color stop.";
+/// What the status says of a frame with one of each.
+const BOTH: &str = "A contour gradient could not be rasterized, and the canvas displays its first color stop. \
+                    Another is drawn at a lower resolution, and thin parts of it may be missing.";
+
+/// The status says once that a contour gradient is drawn at a lower resolution, and `ui.inspect`
+/// says so for as long as the canvas shows it. A drag's frames, with drafts in it, leave that as it is.
+#[test]
+fn the_canvas_reports_a_contour_gradient_drawn_at_a_lower_resolution() {
+    keeping_color_settings(the_canvas_reports_a_reduced_contour_gradient);
+}
+
+fn the_canvas_reports_a_reduced_contour_gradient() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    app.canvas.worker_started = true;
+    let (worker, jobs, _done) = crate::render_worker::Worker::test_channel();
+    app.canvas.worker = Some(worker);
+    let ctx = crate::testing::ui_context();
+    let raw = egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0))), ..Default::default() };
+    ctx.run_ui(raw, |ui| show(&mut app, ui)).textures_delta.clear();
+    let job = jobs.try_recv().expect("the first frame");
+    let done = |interacting: bool, fallback: bool, reduced: bool| {
+        let mut done = finished(&job);
+        done.key.interacting = interacting;
+        (done.contour_fallback, done.contour_reduced) = (fallback, reduced);
+        done
+    };
+    // Whether the frame that shows says something new, and what `ui.inspect` tells after it.
+    let mut shown = |done: crate::render_worker::Done| {
+        app.ui.status.clear();
+        let doc = done.key.doc;
+        super::raster::show_worker_frame(&mut app, &ctx, done, doc);
+        let told = crate::control::inspect(&app, &ctx);
+        (app.ui.status.clone(), told["contourGradientReduced"].as_bool(), told["contourGradientFallback"].as_bool())
+    };
+    let quiet = |reduced: bool| (String::new(), Some(reduced), Some(false));
+    assert_eq!(shown(done(false, false, false)), quiet(false), "a gradient at the view's resolution");
+    assert_eq!(shown(done(false, false, true)), (REDUCED.into(), Some(true), Some(false)), "a reduced one");
+    assert_eq!(shown(done(false, false, true)), quiet(true), "told once");
+    assert_eq!(shown(done(true, false, false)), quiet(true), "a drag's frame");
+    assert_eq!(shown(done(false, false, true)), quiet(true), "the still frame after the drag");
+    assert_eq!(shown(done(false, false, false)), quiet(false), "a still frame without one");
+    assert_eq!(shown(done(true, false, false)), quiet(false), "a drag's frame after it");
+    assert_eq!(shown(done(false, false, true)).0, REDUCED, "told again");
+    assert_eq!(shown(done(false, true, true)), (FALLBACK.into(), Some(true), Some(true)), "only the fallback is new");
+    assert_eq!(shown(done(false, false, false)), quiet(false), "a frame without either");
+    assert_eq!(shown(done(false, true, true)), (BOTH.into(), Some(true), Some(true)), "both are new");
+    app.session.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+    let told = crate::control::inspect(&app, &ctx);
+    let flags = [told["contourGradientReduced"].as_bool(), told["contourGradientFallback"].as_bool()];
+    assert_eq!(flags, [Some(false), Some(false)], "a document without a frame yet");
+}
+
 /// The whole frames and the layers of moved objects [`render_job`] renders for `job`, a frame of a
 /// drag of `ids`, whether the frame counts as copied, and how far its pixels are from a fresh
 /// render of the job, at most: first those the moved objects leave clear or cover with opaque art,
@@ -5218,6 +5438,7 @@ fn a_pan_after_the_settling_frame() {
             deferred: f.deferred,
             no_inks: f.no_inks,
             contour_fallback: f.contour_fallback,
+            contour_reduced: f.contour_reduced,
         };
         done_tx.send(done).unwrap();
     };
@@ -5538,6 +5759,45 @@ fn a_brightness_change_in_isolation_drops_the_frame_from_before_it() {
     assert_ne!(app.canvas.texture.as_ref().map(egui::TextureHandle::id), before, "the frame from before isolation mode is not shown");
 }
 
+/// General › Show Clipped Art in Isolation Mode is off by default. Turning it on draws the isolated
+/// canvas again, and an edit then draws the whole frame, since the clipped art shows past the bounds
+/// of its clip group. Outside isolation mode the preference does not change the frame.
+#[test]
+fn showing_clipped_art_redraws_the_isolated_canvas() {
+    let ctx = crate::testing::ui_context();
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    app.canvas.worker_started = true; // render on this thread
+    let art = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 400, "height": 300})).unwrap()["id"].clone();
+    let mask = app.run("shape.rectangle", json!({"x": 100, "y": 100, "width": 40, "height": 40})).unwrap()["id"].clone();
+    let group = app.run("object.clippingMask.make", json!({"ids": [art, mask]})).unwrap()["id"].clone();
+    let shows = |app: &VectorcraftApp| app.canvas.shown.as_ref().map(|(_, opts)| opts.clipped_art_in_isolation);
+    let set = |app: &mut VectorcraftApp, on: bool| app.run("prefs.set", json!({"key": "showClippedArtInIsolation", "value": on})).unwrap();
+    shapes(&mut app, &ctx); // the first frame fits the view to the artboard
+    shapes(&mut app, &ctx);
+    let before = app.canvas.key.clone();
+    set(&mut app, true);
+    shapes(&mut app, &ctx);
+    assert_eq!(app.canvas.key, before, "nothing is isolated");
+    set(&mut app, false);
+
+    app.run("object.isolate", json!({"id": group})).unwrap();
+    shapes(&mut app, &ctx);
+    assert_eq!(shows(&app), Some(false), "off");
+    set(&mut app, true);
+    shapes(&mut app, &ctx);
+    assert_eq!(shows(&app), Some(true), "on");
+    assert!(app.canvas.shown.as_ref().is_some_and(|(_, opts)| opts.clipped_art_outlines));
+
+    app.run("paint.setFill", json!({"color": "#ff0000", "ids": [art]})).unwrap();
+    let shown = app.canvas.texture.as_ref().map(egui::TextureHandle::id);
+    let (_, mut delta) = frame_output(&mut app, &ctx);
+    let in_part = delta.set.iter().any(|(id, d)| Some(*id) == shown && d.iter().any(|d| d.pos.is_some()));
+    delta.clear();
+    assert!(!in_part, "the whole frame is drawn, not the part inside the mask");
+    assert_eq!(app.canvas.key.as_ref().map(|k| k.revision), app.session.active().map(|st| st.revision), "the edit is drawn");
+}
+
 /// The frame kept from before isolation mode is dropped when the canvas shows another document,
 /// and when the UI moves to a new graphics context, whose textures the kept frame does not belong to.
 #[test]
@@ -5639,6 +5899,41 @@ fn a_worker_frame_in_isolation() {
     shapes(&mut app, &ctx);
     assert_eq!(tex(&app), Some(before), "leaving isolation mode shows the frame from before it again");
     assert!(jobs.try_recv().is_err(), "leaving isolation mode asks the worker for nothing");
+}
+
+/// Leaving isolation mode shows the frame from before it again, and the status says which contour
+/// gradients in that frame are drawn at a lower resolution or with their first stop when the dimmed
+/// frame had none.
+#[test]
+fn leaving_isolation_reports_the_contours_of_the_frame_from_before_it() {
+    keeping_color_settings(leaving_isolation_reports_contours);
+}
+
+fn leaving_isolation_reports_contours() {
+    let ctx = crate::testing::ui_context();
+    // Whether each frame has a gradient drawn with its first stop, and one at a lower resolution.
+    let left = |before: (bool, bool), dimmed: (bool, bool)| {
+        let WorkerCanvas { mut app, group: g, jobs, done, .. } = isolation_worker_canvas(&ctx, false);
+        let tex = |app: &VectorcraftApp| app.canvas.texture.as_ref().map(egui::TextureHandle::id);
+        let kept = tex(&app);
+        (app.canvas.contour_fallback, app.canvas.contour_reduced) = before;
+        app.run("object.isolate", json!({"id": g})).unwrap();
+        finish_worker_frames(&mut app, &ctx, &jobs, &done);
+        assert_ne!(tex(&app), kept, "the dimmed frame is shown");
+        (app.canvas.contour_fallback, app.canvas.contour_reduced) = dimmed;
+        app.run("object.exitIsolation", json!({})).unwrap();
+        app.ui.status.clear();
+        shapes(&mut app, &ctx);
+        assert_eq!(tex(&app), kept, "the frame from before isolation mode is shown again");
+        (app.ui.status.clone(), (app.canvas.contour_fallback, app.canvas.contour_reduced))
+    };
+    let (none, reduced, fallback, both) = ((false, false), (false, true), (true, false), (true, true));
+    assert_eq!(left(reduced, none), (REDUCED.into(), reduced), "a reduced one");
+    assert_eq!(left(fallback, none), (FALLBACK.into(), fallback), "one with its first stop");
+    assert_eq!(left(both, none), (BOTH.into(), both), "both");
+    assert_eq!(left(both, reduced), (FALLBACK.into(), both), "only the fallback is new");
+    assert_eq!(left(reduced, reduced), (String::new(), reduced), "the dimmed frame had it too");
+    assert_eq!(left(none, reduced), (String::new(), none), "only the dimmed frame had one");
 }
 
 /// An edit drawn into the frame shown after leaving isolation mode, before the worker finished the
@@ -5794,7 +6089,7 @@ fn the_canvas_measures_the_document_once_per_drawing_snapshot() {
 
     app.run("view.setZoom", json!({"zoom": 200, "center": [30, 40]})).unwrap();
     app_step(&mut app, &ctx, vec![]);
-    let scheme = crate::app::view::zoom_scheme(None, 1.0, vectorcraft_doc::CanvasKind::Standard);
+    let scheme = crate::app::view::zoom_scheme(None, 1.0, vectorcraft_doc::CanvasKind::Standard, false);
     let size = |app: &mut VectorcraftApp| {
         let win = crate::doc_windows::current(app).unwrap();
         super::view_target(app, win, &scheme).document
@@ -6050,6 +6345,7 @@ fn a_frame_that_left_stacks_renders_again() {
         deferred: f.deferred,
         no_inks: f.no_inks,
         contour_fallback: f.contour_fallback,
+        contour_reduced: f.contour_reduced,
     };
     done_tx.send(done).unwrap();
     frame(&mut app, 1.0);
@@ -6466,4 +6762,303 @@ fn the_worker_discards_a_frame_when_stroke_trimming_changes() {
             assert!(worker.pending.is_none());
         });
     });
+}
+
+/// The worker thread draws on after a render that panics, with a new renderer and no kept frame. It
+/// takes the same frame once more, and not a third time until it has finished another one.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn the_worker_draws_on_after_a_render_that_panics() {
+    let (doc, key) = pan_doc();
+    let (held, holds) = std::sync::mpsc::channel();
+    let mut worker = crate::render_worker::Worker::spawn_with_render(
+        crate::testing::ui_context(),
+        || 0,
+        move |renderer, kept, job| {
+            held.send(kept.is_some()).unwrap();
+            assert!(job.key.cx != 120.0, "a render that fails");
+            crate::render_worker::render(renderer, kept, job)
+        },
+    )
+    .unwrap();
+    let (good, bad) = (|| pan_job(&doc, &key, (0.0, 0.0)), || pan_job(&doc, &key, (8.0, 0.0)));
+    assert!(worker.submit(good()));
+    assert!(worker.wait_for_completion().is_some());
+    assert!(!holds.recv().unwrap());
+
+    assert!(worker.submit(bad()));
+    assert!(worker.wait_for_completion().is_none(), "the render failed");
+    assert!(holds.recv().unwrap(), "the frame before was kept");
+    assert!(worker.pending.is_none() && !worker.disconnected());
+    assert!(worker.failed_in(key.doc) && !worker.gave_up(&bad().key) && !worker.take_gave_up(&bad().key), "it is tried again");
+
+    assert!(worker.submit(bad()));
+    assert!(worker.wait_for_completion().is_none(), "the render failed again");
+    assert!(!holds.recv().unwrap(), "what the failed render left is dropped");
+    assert!(worker.gave_up(&bad().key) && !worker.gave_up(&good().key));
+    assert!(!worker.take_gave_up(&good().key), "another frame");
+    assert!(worker.take_gave_up(&bad().key));
+    assert!(!worker.take_gave_up(&bad().key), "told once");
+    assert!(!worker.submit(bad()), "not taken a third time");
+
+    assert!(worker.submit(good()));
+    assert_eq!(worker.wait_for_completion().unwrap().key, good().key);
+    assert!(!worker.gave_up(&bad().key), "another frame was finished since");
+    assert!(worker.failed_in(key.doc) && !worker.failed_in(key.doc + 1), "the document's failure is kept");
+}
+
+/// A frame that leaves stacks for later does not end the count of its view's failed renders: the
+/// render that makes those stacks may fail each time.
+#[test]
+fn a_frame_with_stacks_left_for_later_keeps_the_count_of_failed_renders() {
+    let (doc, key) = pan_doc();
+    let (mut worker, _jobs, done) = crate::render_worker::Worker::test_channel();
+    for deferred in [true, false] {
+        let job = pan_job(&doc, &key, (0.0, 0.0));
+        done.fail(job.key.clone()).unwrap();
+        done.send(crate::render_worker::Done { deferred, ..finished(&job) }).unwrap();
+        done.fail(job.key.clone()).unwrap();
+        assert!(worker.poll().is_some());
+        assert_eq!(worker.gave_up(&job.key), deferred);
+        // Another view finished: the next pass counts from none.
+        done.send(finished(&pan_job(&doc, &key, (8.0, 0.0)))).unwrap();
+        assert!(worker.poll().is_some() && !worker.gave_up(&job.key));
+    }
+}
+
+/// A finished frame shows also when the worker sends a failure after it, before the canvas looks.
+#[test]
+fn a_failed_render_leaves_the_frame_finished_before_it() {
+    let (doc, key) = pan_doc();
+    let (mut worker, jobs, done) = crate::render_worker::Worker::test_channel();
+    let (first, next) = (|| pan_job(&doc, &key, (0.0, 0.0)), || pan_job(&doc, &key, (8.0, 0.0)));
+    done.send(finished(&first())).unwrap();
+    assert!(worker.submit(next()));
+    done.fail(jobs.try_recv().unwrap().key).unwrap();
+    worker.look();
+    assert!(worker.failed_in(key.doc));
+    assert_eq!(worker.poll().unwrap().key, first().key);
+    assert!(worker.poll().is_none(), "the frame is returned once");
+    assert!(worker.pending.is_none(), "the failed frame can be asked for again");
+
+    assert!(worker.submit(first()));
+    done.send(finished(&jobs.try_recv().unwrap())).unwrap();
+    assert!(worker.submit(next()));
+    done.send(finished(&jobs.try_recv().unwrap())).unwrap();
+    assert!(worker.submit(first()));
+    assert_eq!(worker.poll().unwrap().key, next().key);
+    assert!(worker.pending.as_ref() == Some(&first().key), "the first view was queued again");
+}
+
+#[test]
+fn fit_all_bounds_to_drawing_area_and_does_not_strand_in_void() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+
+    // 1. Normal fitAll fits the 800x600 artboard:
+    app.run("view.fitAll", json!({})).unwrap();
+    app_step(&mut app, &ctx, vec![]);
+    let v = app.canvas_view().unwrap();
+    assert_eq!(v.center, Point::new(400.0, 300.0));
+    assert!(v.zoom > 0.5, "zoom was {}", v.zoom);
+
+    // 2. Off-artboard art within the drawing area (e.g. at x=2000) is included:
+    app.session.execute("shape.rectangle", &json!({"x": 2000.0, "y": 0.0, "width": 100.0, "height": 100.0})).unwrap();
+    app.run("view.fitAll", json!({})).unwrap();
+    app_step(&mut app, &ctx, vec![]);
+    let v_near = app.canvas_view().unwrap();
+    assert!(v_near.center.x > 500.0, "center moved to include off-artboard art: {:?}", v_near.center);
+
+    // 2b. Off-area art that can still fit in the window at minimum zoom (e.g. x=9000, past da.x1=8591.5) is included:
+    app.session.execute("shape.rectangle", &json!({"x": 9000.0, "y": 0.0, "width": 100.0, "height": 100.0})).unwrap();
+    app.run("view.fitAll", json!({})).unwrap();
+    app_step(&mut app, &ctx, vec![]);
+    let v_off_fit = app.canvas_view().unwrap();
+    assert!(v_off_fit.visible().x1 >= 9100.0, "fitAll must include off-area art at x=9000 when it fits: {:?}", v_off_fit.visible());
+    assert!(v_off_fit.visible().x0 <= 0.0, "fitAll must still show the artboard at x=0: {:?}", v_off_fit.visible());
+
+    // 3. An object placed far away (e.g. 1.4 million pt):
+    // Previously this would expand fitAll to 1.4M pt and clamp zoom to 0.0313 at center 700k pt (blank canvas).
+    app.session.execute("shape.rectangle", &json!({"x": 1_400_000.0, "y": 0.0, "width": 100.0, "height": 100.0})).unwrap();
+    app.run("view.fitAll", json!({})).unwrap();
+    app_step(&mut app, &ctx, vec![]);
+    let v2 = app.canvas_view().unwrap();
+    let da = app.session.active().unwrap().doc.drawing_area();
+    assert!(da.contains(v2.center), "center {:?} must be within drawing area {:?}", v2.center, da);
+    assert!(v2.zoom > 0.05, "zoom was {}, not collapsed to min zoom", v2.zoom);
+
+    // 4. An object partially inside the drawing area and extending beyond its edge:
+    // Fit All must include the entire object (not clip it to the drawing area edge).
+    let partial_x0 = da.x1 - 500.0;
+    let partial_w = 2500.0;
+    let partial_x1 = partial_x0 + partial_w;
+    app.session.execute("shape.rectangle", &json!({"x": partial_x0, "y": 0.0, "width": partial_w, "height": 500.0})).unwrap();
+    app.run("view.fitAll", json!({})).unwrap();
+    app_step(&mut app, &ctx, vec![]);
+    let v3 = app.canvas_view().unwrap();
+    let vis = v3.visible();
+    assert!(vis.x1 >= partial_x1, "visible right {} must show the full partially-outside object up to {}", vis.x1, partial_x1);
+    assert!(v3.center.x > da.x1 / 2.0, "center {:?} must reflect the full object extent past da.x1", v3.center);
+
+    // 5. An artboard far outside the drawing area is left out as the art there is:
+    app.session.execute("artboard.new", &json!({"x": -1_400_000.0, "y": 0.0, "width": 100.0, "height": 100.0})).unwrap();
+    app.run("view.fitAll", json!({})).unwrap();
+    app_step(&mut app, &ctx, vec![]);
+    let v4 = app.canvas_view().unwrap();
+    assert!((v4.center - v3.center).hypot() < 1.0 / v3.zoom, "a far artboard moved the view from {:?} to {:?}", v3.center, v4.center);
+    assert!((v4.zoom / v3.zoom - 1.0).abs() < 1e-6, "a far artboard changed the zoom from {} to {}", v3.zoom, v4.zoom);
+}
+
+/// Fit All that waits for the canvas's next pass fits the document in the part inside the rulers, as Fit All run at
+/// once on the canvas laid out does.
+#[test]
+fn queued_fit_all_fits_inside_the_rulers() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    app.ui.view.rulers = true;
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    app.run("view.fitAll", json!({})).unwrap();
+    app_step(&mut app, &ctx, vec![]);
+    let queued = app.canvas_view().unwrap();
+    app.view_now(craft::ui::canvas::ViewCommands::FitOnScreen, None);
+    let at_once = app.canvas_view().unwrap();
+    assert!((queued.zoom / at_once.zoom - 1.0).abs() < 1e-6, "{} against {}", queued.zoom, at_once.zoom);
+}
+
+/// With every artboard far outside the drawing area and no art, Fit All shows the first artboard.
+#[test]
+fn fit_all_shows_the_first_artboard_when_the_drawing_area_is_empty() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("file.new", &json!({"width": 800, "height": 600, "artboards": 2})).unwrap();
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+
+    let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+    let da = doc.drawing_area();
+    let first = Rect::new(1_400_000.0, 0.0, 1_400_800.0, 600.0);
+    let second = Rect::new(-1_400_000.0, 0.0, -1_399_200.0, 600.0);
+    doc.artboards[0].rect = first;
+    doc.artboards[1].rect = second;
+    assert_eq!(doc.drawing_area(), da);
+    assert!(doc.artboards.iter().all(|a| doc.falls_off_drawing_area(a.rect)));
+
+    app.run("view.fitAll", json!({})).unwrap();
+    app_step(&mut app, &ctx, vec![]);
+    let visible = app.canvas_view().unwrap().visible();
+    assert!(visible.contains(Point::new(first.x0, first.y0)));
+    assert!(visible.contains(Point::new(first.x1, first.y1)));
+    assert!(!visible.contains(second.center()));
+}
+
+#[test]
+fn large_canvas_zoom_floor_and_artboard_limits() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    app.session.prefs.display_print_size = false;
+
+    // 1. Standard document zoom floor is 3.13%:
+    app.run("file.new", json!({"width": 800, "height": 600})).unwrap();
+    app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
+    app.run("view.setZoom", json!({"zoom": 0.1})).unwrap();
+    let z_std = app.view().unwrap().zoom;
+    let pct_std = crate::state::zoom_display_percent(z_std, app.print_ppi());
+    assert!((pct_std - 3.13).abs() < 0.01, "standard document clamps to 3.13%: {pct_std}%");
+
+    // 2. Large canvas document zoom floor is 0.31% (0.00313):
+    app.run("file.new", json!({"width": 30_000, "height": 20_000})).unwrap();
+    assert!(app.session.active().unwrap().doc.is_large_canvas());
+    app.view_mut().unwrap().rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 800.0));
+    app.run("view.setZoom", json!({"zoom": 0.31})).unwrap();
+    let z_large = app.view().unwrap().zoom;
+    let pct_large = crate::state::zoom_display_percent(z_large, app.print_ppi());
+    assert!((pct_large - 0.31).abs() < 0.01, "large canvas sets zoom to 0.31%: {pct_large}%");
+
+    // Even smaller zoom clamps to floor (0.31%):
+    app.run("view.setZoom", json!({"zoom": 0.05})).unwrap();
+    let z_min = app.view().unwrap().zoom;
+    let pct_min = crate::state::zoom_display_percent(z_min, app.print_ppi());
+    assert!((pct_min - 0.31).abs() < 0.01, "large canvas clamps to floor 0.31%: {pct_min}%");
+
+    // Zoom In steps up to next rung (0.42%):
+    app.run("view.zoomIn", json!({})).unwrap();
+    let z_step_up = app.view().unwrap().zoom;
+    let pct_up = crate::state::zoom_display_percent(z_step_up, app.print_ppi());
+    assert!((pct_up - 0.42).abs() < 0.01, "zoom in steps to next rung 0.42%: {pct_up}%");
+
+    // Zoom Out steps back down (0.31%):
+    app.run("view.zoomOut", json!({})).unwrap();
+    let z_step_down = app.view().unwrap().zoom;
+    let pct_down = crate::state::zoom_display_percent(z_step_down, app.print_ppi());
+    assert!((pct_down - 0.31).abs() < 0.01, "zoom out steps down to 0.31%: {pct_down}%");
+}
+
+#[test]
+fn fit_on_screen_respects_queue_order_and_unconsumed_fallback() {
+    use craft::ui::canvas::{ViewCommands, ViewRequest, ViewTarget};
+    let scheme = crate::app::view::zoom_scheme(None, 1.0, vectorcraft_doc::CanvasKind::Standard, false);
+    let mut cv = craft::behavior::CanvasView::new(egui::Rect::from_min_size(Pos2::ZERO, vec2(800.0, 600.0)), Point::new(0.0, 0.0), 1.0);
+    let target = ViewTarget::new(craft_geom::Size::new(2000.0, 1000.0)).artboard(craft_geom::Rect::new(0.0, 0.0, 400.0, 300.0));
+    let layers = || None;
+
+    // 1. [FitArtboard, FitOnScreen]: FitArtboard runs first, then FitOnScreen runs last and wins.
+    let mut queued = vec![ViewRequest::Command(ViewCommands::FitArtboard), ViewRequest::Command(ViewCommands::FitOnScreen)];
+    let mut seen_center_before_fit_all = None;
+    let (handled, ease) = apply_queued_fit_on_screen(&mut queued, &mut cv, &target, &layers, 1.0, &scheme, |cv| {
+        seen_center_before_fit_all = Some(cv.center);
+        cv.center = Point::new(1000.0, 500.0);
+        true
+    });
+    assert!(handled && ease);
+    assert!(queued.is_empty(), "both earlier FitArtboard and handled FitOnScreen are consumed");
+    assert_eq!(seen_center_before_fit_all, Some(Point::new(200.0, 150.0)), "FitArtboard ran before FitOnScreen");
+    assert_eq!(cv.center, Point::new(1000.0, 500.0), "later FitOnScreen won over earlier FitArtboard");
+
+    // 2. [FitOnScreen, FitArtboard]: FitOnScreen runs first; FitArtboard stays queued after it.
+    let mut queued = vec![ViewRequest::Command(ViewCommands::FitOnScreen), ViewRequest::Command(ViewCommands::FitArtboard)];
+    let (handled, ease) = apply_queued_fit_on_screen(&mut queued, &mut cv, &target, &layers, 1.0, &scheme, |cv| {
+        cv.center = Point::new(1000.0, 500.0);
+        true
+    });
+    assert!(handled && ease);
+    assert_eq!(queued, vec![ViewRequest::Command(ViewCommands::FitArtboard)], "later FitArtboard stays queued to run after FitOnScreen");
+
+    // 3. When fit_all returns false, FitOnScreen is NOT consumed.
+    let mut queued = vec![ViewRequest::Command(ViewCommands::FitOnScreen)];
+    let (handled, ease) = apply_queued_fit_on_screen(&mut queued, &mut cv, &target, &layers, 1.0, &scheme, |_| false);
+    assert!(!handled && !ease);
+    assert_eq!(queued, vec![ViewRequest::Command(ViewCommands::FitOnScreen)], "unhandled FitOnScreen stays in the queue");
+}
+
+#[test]
+fn wheel_zooms_a_large_document_below_standard_floor() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.session.execute("prefs.set", &json!({"key": "zoomWithMouseWheel", "value": true})).unwrap();
+    app.session.execute("prefs.set", &json!({"key": "displayPrintSize", "value": false})).unwrap();
+    app.session.execute("file.new", &json!({"width": 30_000, "height": 20_000})).unwrap();
+    assert!(app.session.active().unwrap().doc.is_large_canvas());
+    let ctx = crate::testing::ui_context();
+    for _ in 0..3 {
+        app_step(&mut app, &ctx, vec![]);
+    }
+    app.run("view.setZoom", json!({"zoom": 3.13})).unwrap();
+    app_step(&mut app, &ctx, vec![]);
+    let center = app.canvas_view().unwrap().rect.center();
+    let wheel = egui::Event::MouseWheel {
+        unit: egui::MouseWheelUnit::Line,
+        delta: vec2(0.0, -5.0),
+        phase: egui::TouchPhase::Move,
+        modifiers: egui::Modifiers::default(),
+        source: egui::MouseWheelSource::Unknown,
+    };
+    app_step(&mut app, &ctx, vec![egui::Event::PointerMoved(center), wheel]);
+    let pct = crate::state::zoom_display_percent(app.view().unwrap().zoom, app.print_ppi());
+    assert!((0.31..3.13).contains(&pct), "wheel zoom on large canvas must go below 3.13%: {pct}%");
 }

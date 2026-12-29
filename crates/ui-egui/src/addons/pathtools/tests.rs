@@ -38,6 +38,23 @@ fn the_inspector_shows_the_selected_anchor_and_its_buttons_edit() {
     assert!(a.lengths.iter().all(|l| *l > 0.0) && a.angles.iter().all(|d| d.is_some()), "{:?} {:?}", a.lengths, a.angles);
 }
 
+/// The inspector shows X and Y on one line, and in a narrow panel one under the other, each beside its label.
+#[test]
+fn the_inspectors_coordinates_stand_one_under_the_other_in_a_narrow_panel() {
+    let mut panel = Panel::new(app(), super::show);
+    for (width, one_line) in [(super::NARROW_PANEL + 20.0, true), (super::NARROW_PANEL - 20.0, false)] {
+        panel.room(egui::vec2(width, 1600.0)).frame();
+        panel.frame();
+        let [x, y] = ["X", "Y"].map(|name| {
+            let (label, field) = (panel.rect_role(name, Role::LABEL), panel.rect_role(name, Role::SPIN_BUTTON));
+            assert!(label.right() <= field.left() && label.y_range().intersects(field.y_range()), "{name} at {width}: {label:?} {field:?}");
+            assert!(field.right() <= width, "{name} stays in the panel at {width}: {field:?}");
+            field
+        });
+        assert_eq!(x.y_range().intersects(y.y_range()), one_line, "at {width}: {x:?} {y:?}");
+    }
+}
+
 #[test]
 fn a_short_anchor_inspector_scrolls_to_the_selected_anchors_actions() {
     let mut app = app();
@@ -50,7 +67,7 @@ fn a_short_anchor_inspector_scrolls_to_the_selected_anchors_actions() {
         })
         .unwrap();
     let mut panel = Panel::new(app, super::show);
-    let room = egui::vec2(220.0, 215.0);
+    let room = egui::vec2(220.0, 180.0);
     panel.room(room).frame();
     panel.frame();
     let action = "Remove Points, Keep Shape";
@@ -405,7 +422,7 @@ fn the_effect_choices_offer_the_effects_default_and_only_values_its_params_name(
         ("addon.path.split", "anchors"),
     ] {
         let doc = vectorcraft_effects::effect_info(effect).unwrap();
-        let options = super::effect_choices(effect, key).expect(key);
+        let options = vectorcraft_ui_dialogs::addons::pathtools::testing::effect_choices(effect, key).expect(key);
         let default = doc.defaults[key].as_str().unwrap();
         assert!(options.iter().any(|(_, value)| *value == default), "{effect} {key}");
         assert!(options.iter().all(|(_, value)| doc.params.contains(&format!("\"{value}\""))), "{effect} {key}");

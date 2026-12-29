@@ -14,9 +14,10 @@ use std::sync::Arc;
 use craft::behavior::CanvasTransform;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Entry, Politeness, Props as _, Show as _, ShowContainer as _, Sizing};
+use craft::ui::contract::{Bind, Entry, FieldLayout, LabelScheme, Politeness, Props as _, Show as _, ShowContainer as _, Sizing};
 use craft::ui::display::{Divider, Shade, Text};
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::form::{Field, FieldGroup};
+use craft::ui::layout_components::Row;
 use craft::ui::menu::PanelRow;
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::form_dialogs::{DialogFields, ParamRows, PreviewPane, PreviewView, PreviewZoom};
@@ -35,6 +36,7 @@ use vectorcraft_engine::cmd::flatten::{FlattenReport, Highlight, Overprints};
 use vectorcraft_render::RenderOptions;
 use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
 
+use super::attributes::side_name;
 use crate::VectorcraftApp;
 use crate::dialogs::{flatten, form};
 
@@ -246,6 +248,31 @@ fn custom(app: &VectorcraftApp) -> bool {
     !app.session.flattener_presets().iter().any(|p| p.name == set.preset && p.options == set.options)
 }
 
+/// The Overprints and Preset fields, whose selects start and end at the same edges: beside their labels, or under them in
+/// a `compact` panel, where the names of the presets need the whole width.
+fn flattening_fields(app: &VectorcraftApp, ui: &mut Ui, set: &mut Settings, compact: bool) {
+    let layout = if compact { FieldLayout::Above } else { FieldLayout::Beside };
+    FieldGroup::new(tl!("Flattener options")).labels(LabelScheme::Inspector).show(ui, |ui, _| {
+        Field::new(side_name(tl!("Overprints:"))).layout(layout).show(ui, |ui, _| {
+            let entries = Overprints::ALL.map(|o| Entry::new(o, tl!(o.label())));
+            Select::new(tl!("Overprints"), Bind::bound(&mut set.overprints), &entries).sizing(Sizing::FillWidth).show(ui);
+        });
+        Field::new(side_name(tl!("Preset:"))).layout(layout).show(ui, |ui, _| {
+            let names = flatten::preset_names(app);
+            let is_custom = custom(app);
+            let current = if is_custom { String::new() } else { set.preset.clone() };
+            let mut fields = DialogFields::from_pairs([("preset", current.clone())]);
+            flatten::preset_picker(ui, &mut fields, "preset", &names, is_custom);
+            if !ui.is_sizing_pass()
+                && let Some(name) = fields.text("preset").filter(|name| *name != current)
+                && let Some(p) = app.session.flattener_preset(name)
+            {
+                (set.preset, set.options) = (p.name, p.options);
+            }
+        });
+    });
+}
+
 /// The panel body.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.session.active().is_none() {
@@ -268,38 +295,12 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut refresh_now = false;
     Row::new().fill_width().wrap(true).show(ui, |ui, _| {
         refresh_now = Button::new(tl!("Refresh")).tooltip(tl!("Preview the document as it is now")).show(ui).clicked();
-        let entries = Highlight::ALL.map(|h| Entry::new(h, h.label()));
+        let entries = Highlight::ALL.map(|h| Entry::new(h, tl!(h.label())));
         let picker = Select::new(tl!("Highlight"), Bind::bound(&mut set.highlight), &entries);
         let picker = if compact { picker.sizing(Sizing::FillWidth) } else { picker };
         picker.show(ui);
     });
-    Row::new().fill_width().wrap(true).show(ui, |ui, _| {
-        Text::new(tl!("Overprints:")).shade(Shade::Muted).show(ui);
-        let entries = Overprints::ALL.map(|o| Entry::new(o, o.label()));
-        let picker = Select::new(tl!("Overprints"), Bind::bound(&mut set.overprints), &entries);
-        let picker = if compact { picker.sizing(Sizing::FillWidth) } else { picker };
-        picker.show(ui);
-    });
-    let preset_id = ui.scope_id().with("flattener-preset-row");
-    let mut preset = |ui: &mut Ui| {
-        Text::new(tl!("Preset:")).shade(Shade::Muted).show(ui);
-        let names = flatten::preset_names(app);
-        let is_custom = custom(app);
-        let current = if is_custom { String::new() } else { set.preset.clone() };
-        let mut fields = DialogFields::from_pairs([("preset", current.clone())]);
-        flatten::preset_picker(ui, &mut fields, "preset", &names, is_custom);
-        if !ui.is_sizing_pass()
-            && let Some(name) = fields.text("preset").filter(|name| *name != current)
-            && let Some(p) = app.session.flattener_preset(name)
-        {
-            (set.preset, set.options) = (p.name, p.options);
-        }
-    };
-    if compact {
-        Stack::new().id(preset_id).fill_width().show(ui, |ui, _| preset(ui));
-    } else {
-        Row::new().id(preset_id).fill_width().wrap(true).show(ui, |ui, _| preset(ui));
-    }
+    flattening_fields(app, ui, &mut set, compact);
     if set.show_options {
         Divider::horizontal().show(ui);
         let params = flatten::option_params(&[], "");
@@ -498,7 +499,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
             app.run("flattener.presets.save", json!({ "options": app.ui.flattener_preview.options })).map(|r| {
                 let name = r["name"].as_str().unwrap_or_default().to_string();
                 app.ui.flattener_preview.preset = name.clone();
-                let _ = app.run("ui.flattenerPresetsDialog", json!({ "selected": name }));
+                super::run_or_report(app, "ui.flattenerPresetsDialog", json!({ "selected": name }));
                 Value::Null
             })
         }
@@ -514,6 +515,31 @@ mod tests {
     use vectorcraft_engine::Session;
 
     include!("../tests/support/panels/flattener_preview/tests.rs");
+
+    /// The Highlight menu shows its choices in the interface language, both the chosen one and those it lists.
+    #[test]
+    fn highlights_show_in_the_interface_language() {
+        use crate::i18n::{Lang, LangExt, tr};
+        use craft::ui::contract::Role;
+
+        let cs = Lang::from_code("cs").unwrap();
+        let english = [Highlight::None, Highlight::TransparentObjects].map(|h| h.label());
+        let [none, transparent] = english.map(|name| tr(cs, name));
+        assert!(![none, transparent].iter().any(|name| english.contains(name)), "Czech has rows for the names");
+        let mut app = app();
+        app.session.prefs.interface_language = "cs".into();
+        crate::i18n::set_current(cs);
+        let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+        panel.frame();
+        let name = tl!("Highlight");
+        let chosen = panel.value_role(name, Role::COMBO_BOX);
+        panel.click_role(name, Role::COMBO_BOX);
+        let listed = panel.shows(transparent);
+        crate::i18n::set_current(Lang::EN);
+
+        assert_eq!(chosen.as_deref(), Some(none));
+        assert!(listed, "the menu lists Transparent Objects in Czech");
+    }
 
     /// Two headless frames of the panel (the texture uploads in the first).
     fn frame(app: &mut VectorcraftApp) -> egui::Context {

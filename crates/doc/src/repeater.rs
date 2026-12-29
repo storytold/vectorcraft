@@ -2,8 +2,8 @@
 //! shape, clipped to it.
 //!
 //! A Repeater is a Repeat ([`crate::RepeatSpec`]) whose kind is [`crate::RepeatKind::Repeater`].
-//! Its last source node is the boundary (a path or compound path); the nodes before it are the
-//! shapes each cell shows. The grid is centered on the boundary's bounds and turned by
+//! Its last source node is the boundary (a path, compound path, type or image, [`can_bound`]); the
+//! nodes before it are the shapes each cell shows. The grid is centered on the boundary's bounds and turned by
 //! [`RepeaterGrid::angle`]. Each cell is [`RepeaterGrid::extent_w`] by
 //! [`RepeaterGrid::extent_h`], cells are [`RepeaterGrid::space_x`] and [`RepeaterGrid::space_y`]
 //! apart, and the source shapes are scaled to fit [`RepeaterGrid::content`] percent of a cell,
@@ -138,6 +138,11 @@ pub struct RepeaterGrid {
     /// Evaluated by the effects layer and saved for layout and export.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub boundary_distortion: Option<Box<BoundaryDistortion>>,
+    /// The area, in document coordinates, of a boundary whose shape this crate cannot measure: the letters of
+    /// type, or what art made from a type or image boundary covers. The engine sets it when the boundary
+    /// changes. `None` for a path, a compound path and an image.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub boundary_region: Option<Box<(craft_geom::PathData, FillRule)>>,
     /// The width of a cell.
     pub extent_w: f64,
     /// The height of a cell.
@@ -226,6 +231,7 @@ impl RepeaterGrid {
             source_seed: 0,
             distorted: false,
             boundary_distortion: None,
+            boundary_region: None,
             extent_w: w,
             extent_h: h,
             space_x: w / 4.0,
@@ -357,9 +363,7 @@ impl RepeaterGrid {
     /// give the copies the transformed Repeater's copies would have had transformed; a skew is
     /// followed only along the grid's axes.
     pub fn transform(&mut self, a: Affine) {
-        if let Some((outline, _)) = self.boundary_distortion.as_deref_mut().and_then(|distortion| distortion.outline.as_mut()) {
-            outline.transform(a);
-        }
+        self.transform_boundary_outlines(a);
         let axes = a.with_translation(Vec2::ZERO) * rotate_deg(self.angle);
         let across = (axes * Point::new(1.0, 0.0)).to_vec2();
         let down = (axes * Point::new(0.0, 1.0)).to_vec2();
@@ -420,18 +424,42 @@ impl RepeaterGrid {
         }
     }
 
-    /// Follow a transform `a` of the boundary alone: the saved distorted outline and the backdrop
-    /// sample move with it, and the cells, their spacing and the angle stay as they are.
-    pub fn transform_boundary_data(&mut self, a: Affine) {
-        if let Some((outline, _)) = self.boundary_distortion.as_deref_mut().and_then(|distortion| distortion.outline.as_mut()) {
+    /// Move the saved outlines of the boundary, its distorted outline and its region, by `a`.
+    fn transform_boundary_outlines(&mut self, a: Affine) {
+        let distorted = self.boundary_distortion.as_deref_mut().and_then(|distortion| distortion.outline.as_mut());
+        for (outline, _) in distorted.into_iter().chain(self.boundary_region.as_deref_mut()) {
             outline.transform(a);
         }
+    }
+
+    /// The saved outlines of the boundary, its distorted outline and its region.
+    pub(crate) fn boundary_outlines(&self) -> impl Iterator<Item = &craft_geom::PathData> {
+        let distorted = self.boundary_distortion.as_deref().and_then(|distortion| distortion.outline.as_ref());
+        distorted.into_iter().chain(self.boundary_region.as_deref()).map(|(outline, _)| outline)
+    }
+
+    /// The anchors of the saved outlines of the boundary ([`Self::boundary_outlines`]).
+    pub(crate) fn boundary_outline_anchors(&self) -> usize {
+        self.boundary_outlines().map(craft_geom::PathData::anchor_count).fold(0, usize::saturating_add)
+    }
+
+    /// Follow a transform `a` of the boundary alone: the saved outlines and the backdrop
+    /// sample move with it, and the cells, their spacing and the angle stay as they are.
+    pub fn transform_boundary_data(&mut self, a: Affine) {
+        self.transform_boundary_outlines(a);
         if let Some(sample) = &mut self.backdrop.sample
             && !Arc::make_mut(sample).transform(a)
         {
             self.backdrop.sample = None;
         }
     }
+}
+
+/// Whether a Repeater's copies can fill `n`: a path that is not a guide, a compound path, type (its letters) or
+/// an image (its frame).
+pub fn can_bound(n: &crate::Node) -> bool {
+    use crate::NodeKind;
+    matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Text(_) | NodeKind::Image(_))
 }
 
 /// A boundary's outline after its live shape effects, and the effects of the containing object.

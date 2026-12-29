@@ -1,7 +1,7 @@
 //! File → Export → Export As…: the format and Use Artboards (All or a range: one file per
 //! artboard, after a central file of the whole document for EPS with two or more when art shows,
 //! or one page each in a PDF); without artboards the export covers the visible art. OK
-//! picks the file, then the format's options dialog follows (PNG/JPEG/WebP/PNG-8/GIF Options, SVG
+//! picks the file, then the format's options dialog follows (PNG/JPEG/WebP/JPEG XL/PNG-8/GIF Options, SVG
 //! Options, Text Export Options, DXF Options, DWG Options, EPS Options, HP-GL Options, and Save
 //! PDF), else the file is written. The formats are listed by name, those of
 //! installed exporter plug-ins among them. A plug-in's format writes the whole document (from
@@ -10,6 +10,7 @@
 //! save panel, and every format then writes the selection alone, cropped to it.
 
 use std::sync::LazyLock;
+pub(crate) use vectorcraft_ui_dialogs::export_as::Scope;
 
 use craft::ui::contract::{Bind, Show as _};
 use craft::ui::dialog::DialogHost;
@@ -33,21 +34,6 @@ pub(crate) struct LastExport {
     pub(crate) use_artboards: bool,
     #[serde(skip)]
     pub(crate) written: u64,
-}
-
-/// An Export As run: what the export remembers once its file is written.
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Scope {
-    pub(crate) use_artboards: bool,
-    /// `UiState::svg_options_generation` when the choices were confirmed, kept through every question the export asks:
-    /// SVG Options confirmed directly since then stay the default.
-    pub(crate) svg_generation: u64,
-}
-
-impl Scope {
-    pub(crate) fn new(app: &VectorcraftApp, use_artboards: bool) -> Self {
-        Self { use_artboards, svg_generation: app.ui.svg_options_generation }
-    }
 }
 
 /// Attach the Export As origin to this call only. Async work copies the scope when scheduled.
@@ -366,7 +352,7 @@ pub(super) fn confirm(app: &mut VectorcraftApp, document: Option<(u64, u64)>, fi
         require_source(app, document)?;
         io::export_path(app, None, f, suggested_artboard, move |app, path| {
             require_source(app, document)?;
-            let scope = Scope::new(app, use_artboards);
+            let scope = Scope::new(&*app, use_artboards);
             scoped(app, Some(scope), |app| {
                 if let Some(params) = raster {
                     io::export(app, Some(f.id), Some(path), &params)

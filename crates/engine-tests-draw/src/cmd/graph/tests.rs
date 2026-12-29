@@ -2817,7 +2817,7 @@ fn a_stroke_is_kept_on_a_scatter_series_of_one_repeated_point() {
 }
 
 /// A radar series whose values all fall below `axisMin` is plotted at the center and draws no band, so a stroke set on its
-/// marks is kept. A radar series with a value above `axisMin` draws a band and stores no stroke.
+/// marks is kept. A radar series with a value above `axisMin` draws a band, whose stroke is not stored.
 #[test]
 fn a_radar_series_draws_a_band_only_for_values_away_from_the_center() {
     for (csv, kept) in [(",a\nQ1,1\nQ2,2\nQ3,3", true), (",a\nQ1,1\nQ2,15\nQ3,3", false)] {
@@ -6610,6 +6610,7 @@ fn a_library_copied_to_user_defined_keeps_its_graph_designs_under_the_loaded_id(
     assert!(s.execute("graph.design", &json!({"library": copy})).is_err());
 }
 
+/// A library over 256 MB needs free memory for it, which isn't known here.
 #[test]
 fn a_swatch_library_file_over_the_size_limit_is_refused_before_it_is_read() {
     let dir = vectorcraft_testkit::TempDir::new("graph-design-library-size");
@@ -6617,8 +6618,9 @@ fn a_swatch_library_file_over_the_size_limit_is_refused_before_it_is_read() {
     let f = std::fs::File::create(&path).unwrap();
     f.set_len(((256 << 20) + 1) as u64).unwrap();
     let mut s = Session::new();
-    let e = s.execute("swatch.library.load", &json!({"path": path})).unwrap_err().to_string();
-    assert!(e.contains("larger than 256 MB"), "{e}");
+    let load = || s.execute("swatch.library.load", &json!({"path": path}));
+    let e = vectorcraft_doc::source::with_free(None, None, load).unwrap_err().to_string();
+    assert!(e.contains(&vectorcraft_doc::source::SourceError::Memory.to_string()), "{e}");
 }
 
 #[test]
@@ -7034,7 +7036,7 @@ fn totals_inside_a_group_with_a_look_of_its_own_show_the_value_where_they_are() 
         let mut out = vec![];
         n.walk(&mut |c| {
             if let NodeKind::Group { clip: true, children } = &c.kind {
-                out.push(children.first().map(|m| texts_in(m)).unwrap_or_default());
+                out.push(vectorcraft_doc::split_clipping_path(children).map(|(m, _)| texts_in(m)).unwrap_or_default());
             }
         });
         out
@@ -10933,6 +10935,55 @@ fn a_drawn_graph_with_filled_lines_saved_as_ai_opens_with_them() {
                         .any(|p| p.appearance.fill_paint().is_none() && !p.appearance.stroke_paint().is_none() && p.appearance.stroke_width() == 1.0);
                     assert!(line, "{width:?} {name}: series {series} draws no thin line");
                 }
+            }
+        }
+    }
+}
+
+/// A series with a radial gradient placed relative to its marks, or fitted to them, keeps the placement when its graph is
+/// saved as `.ai` in either form and opened again and a stop of one mark's gradient then gets another color.
+#[test]
+fn a_recolored_radial_gradient_keeps_its_place_in_a_graph_opened_from_ai() {
+    let dir = vectorcraft_testkit::temp_dir("graph-ai-radial");
+    for placed in [true, false] {
+        let (mut s, id, _, marks) = column_marks();
+        s.execute("paint.setFill", &json!({"ids": [marks[0].0], "gradient": {"kind": "radial"}})).unwrap();
+        if placed {
+            // A circle whose radius follows the height of the mark.
+            let on = paint_box_of(s.doc().unwrap().doc.node(marks[0]).unwrap(), false);
+            let (c, down) = (on.center(), on.center().y + 0.2 * on.height());
+            s.execute("paint.setGradientGeom", &json!({"ids": [marks[0].0], "start": [c.x, c.y], "end": [c.x, down]})).unwrap();
+        }
+        // An axis from 0 to 3 on a plot 200 pt high: the columns are 66.6…, 200 and 133.3… pt high, so the file rounds
+        // the center and the radius of the gradient on the third one.
+        s.execute("graph.setData", &json!({"id": id.0, "rows": [[1, 2], [3, 3], [2, 1]]})).unwrap();
+        for (name, version) in [("v7.ai", Some("7")), ("pdf.ai", None)] {
+            let what = format!("{name}, placed: {placed}");
+            let path = dir.join(format!("{placed}-{name}"));
+            let mut p = json!({"path": path, "format": "ai"});
+            if let Some(v) = version {
+                p["aiVersion"] = json!(v);
+            }
+            s.execute("file.saveAs", &p).unwrap();
+            let mut again = Session::new();
+            again.execute("document.open", &json!({"path": path})).unwrap();
+            let mut graphs = vec![];
+            again.doc().unwrap().doc.walk(|n| graphs.extend(n.extras().graph.is_some().then_some(n.id)));
+            assert_eq!(graphs.len(), 1, "{what}");
+            let kept = |s: &Session| {
+                let slot = spec(s, graphs[0]).series_paints[0].clone();
+                let Some(Paint::Gradient(g)) = slot.fill else { panic!("{what}: {:?}", slot.fill) };
+                (g.geom, g.gradient.stops[0].color)
+            };
+            let (was, color) = kept(&again);
+            assert_eq!(was.is_some(), placed, "{what}");
+            let mark = series_parts(&again, graphs[0], 0)[2].id;
+            again.execute("paint.editGradient", &json!({"ids": [mark.0], "stop": {"index": 0, "color": "#ff0000"}})).unwrap();
+            let (now, recolored) = kept(&again);
+            assert_ne!(color, recolored, "{what}");
+            assert_eq!(now.is_some(), placed, "{what}");
+            if let (Some(was), Some(now)) = (was, now) {
+                assert!(was.start.distance(now.start) < 1e-9 && was.end.distance(now.end) < 1e-9, "{what}: kept at {was:?}, now at {now:?}");
             }
         }
     }

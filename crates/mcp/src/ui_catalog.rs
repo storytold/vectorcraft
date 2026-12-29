@@ -12,6 +12,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} choose the Shared Edge Merge Tool and show the Anchor Inspector panel with its brush, coincidence and Keep Shared Points Together",
     ),
     (
+        "addon.pathtools.parallelOffsetTool",
+        "Parallel Offset Tool",
+        "",
+        "{} choose the Parallel Offset Tool and show the Parallel Offset panel with its distance, copies, corners, miter limit and Delete Original Curve",
+    ),
+    (
         "addon.arrange.zoomSelection",
         "Zoom to Selection",
         "",
@@ -127,7 +133,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.reopenClosed",
         "Reopen Closed Document",
         "",
-        "{position?: 1-5} undo close, restore tab, reopen tab: bring back the document closed last, or the one at `position` in File › Reopen Closed Document (1 is the newest), in its old tab place with its view, undo steps and unsaved changes, and take it off the list → {index, title}; document.activate's result when its file is open already, and a version with unsaved changes or whose file has changed then stays on the list; {pending: \"reopenClosed\"} while a dialog asks whether to reopen the closed version or the file, which has changed on disk since; document.open's result when memory ran short and the file is read again. The list holds the 5 documents a person closed last. Closes by control requests, scripts, actions and plug-ins are not on it, except a control request's close while a person's Close All or Quit waits for a file to be written, and a document that a person asks to close while a request's own close waits for one",
+        "{position?: 1-5} undo close, restore tab, reopen tab: bring back the document closed last, or the one at `position` in File › Reopen Closed Document (1 is the newest), in its old tab place with its view, undo steps and unsaved changes, and take it off the list → {index, title}; document.activate's result when its file is open already, and a version with unsaved changes or whose file has changed then stays on the list; {pending: \"reopenClosed\"} while a dialog asks whether to reopen the closed version or the file, which has changed on disk since; document.open's result when memory ran short and the file is read again. A document opened from a library item no longer saves to it when the item was deleted since the close or another document has it open for editing or saved to it since, and `warnings` says so. The list holds the 5 documents a person closed last. Closes by control requests, scripts, actions and plug-ins are not on it, except a control request's close while a person's Close All or Quit waits for a file to be written, and a document that a person asks to close while a request's own close waits for one",
     ),
     ("file.reopenClosed1", "Reopen Closed Document 1", "", "{} bring back the document closed last (file.reopenClosed)"),
     ("file.reopenClosed2", "Reopen Closed Document 2", "", "{} bring back the document closed second to last (file.reopenClosed)"),
@@ -138,7 +144,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "type.createFont",
         "Create Font…",
         "",
-        "{} opens Create Font. Import outlines from TTF, OTF, WOFF or WOFF2 into a new drawing. With a drawing open, preview text or export character artboards as TTF, OTF, WOFF, WOFF2, SVG or UFOZ.",
+        "{} opens Create Font. Import outlines from TTF, OTF, WOFF, WOFF2 or UFO into a new drawing. With a drawing open, preview text or export character artboards as TTF, OTF, WOFF, WOFF2, SVG or UFOZ.",
     ),
     (
         "type.addSelectionAsCharacters",
@@ -153,7 +159,18 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{} opens the Compare Fonts dialog for the selected text object. {fonts, id?} starts a comparison with 2 to 6 {font, style?} entries and shows copies beside the text on the canvas until one is clicked or the comparison is canceled. If id is omitted, the comparison uses the selected text object. Passing id alone is an error. See text.compareFonts and text.keepFont.",
     ),
-    ("type.addSessionFonts", "Add Font Files…", "", "{} choose document font files for this browser session"),
+    (
+        "type.addSessionFonts",
+        "Add Font Files…",
+        "",
+        "{} choose document font files (TTF, OTF, TTC or OTC) in the web app. They are kept in this browser for the next visit and are not sent anywhere; the status line says when the browser could not keep one, which then lasts until the page reloads",
+    ),
+    (
+        "type.addedFonts",
+        "Added Fonts…",
+        "",
+        "{remove?: string} open the list of the font files the browser keeps from Type → Add Font Files and return null. With `remove`, a font's `id` or `all`, start removal without the dialog and return `{background: true, status}`. The status line reports success or failure. In the web app's `addedFonts` dialog, `selected` is a font's `id` or null. Read-only fields are `fonts` (`[{id, name, size}]`), `state` (`reading`, `ready` or `failed`), and `error`. Use Remove for the selected font or Remove All. A removed font stays in use until the page reloads",
+    ),
     (
         "ui.missingFontsDialog",
         "Missing Fonts Dialog",
@@ -194,7 +211,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.exportForScreens",
         "Export for Screens…",
         "Cmd+Alt+E",
-        "{} opens the dialog (on the document's last settings; while the Artboard tool is in use, with the artboards it has selected chosen); with params = document.exportForScreens (name?: filename pattern, blank restores the default item names and omitted uses any preset pattern; no folder on the web: downloads the files or the zip; openLocation: shows the first file in the file manager; a folder on the desktop with Background Export on and no action recording: the files are written in the background → {background: true, status}; when a file to write is there, it asks before it writes → {pending: \"replaceFiles\"})",
+        "{} opens the dialog (on the document's last settings, and for one it doesn't have on the one the dialog was last accepted with; while the Artboard tool is in use, with the artboards it has selected chosen); with params = document.exportForScreens (name?: filename pattern, blank restores the default item names and omitted uses any preset pattern; no folder on the web: downloads the files or the zip; openLocation: shows the first file in the file manager, except for a control or MCP request; a folder on the desktop with Background Export on and no action recording: the files are written in the background → {background: true, status}; when a file to write is there, it asks before it writes → {pending: \"replaceFiles\"})",
     ),
     ("file.documentSetup", "Document Setup…", "Cmd+Alt+P", "{}"),
     ("file.newDialog", "New…", "Cmd+N", "{} opens the New Document dialog"),
@@ -241,6 +258,18 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "Set Keyboard Shortcut",
         "",
         "{id: command id or tool:<id>, shortcut?: \"Cmd+Shift+K\" | \"\" (none) | null (default), hold?: a character key alone or with Alt, Shift or both (\"X\", \"Shift+X\", \"Alt+X\", \".\") | \"\" | null (none), force?} → {id, shortcut, hold, removedFrom}; `hold` alone leaves the shortcut as it is; a command listed only with a shortcut takes a hold only with one and loses it with the shortcut; a hold shortcut acts while the holdShortcuts preference is on",
+    ),
+    (
+        "ui.preferences.toggle",
+        "Toggle Preference",
+        "",
+        "{key: an on/off preference} toggle and save a preference from Keyboard Shortcuts › Preferences → whether it is on",
+    ),
+    (
+        "ui.whileHeld",
+        "Invert While Held",
+        "",
+        "{command: a view command | preference: an on/off preference} invert a setting until the shortcut key is released. Requires a key press",
     ),
     ("shortcuts.list", "List Keyboard Shortcuts", "", "{query?} → [{id, label, group, shortcut, hold, default, overridden}]"),
     ("shortcuts.conflicts", "Keyboard Shortcut Conflicts", "", "{} → [{shortcut, ids}]"),
@@ -306,6 +335,78 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{} toggle General › Keep Bounding Box Square to the Page (the preference `boundingBoxStaysSquare`): the bounding box, its handles and the tools that follow it go by the bounds on the page after a rotation, and objects keep their angle; not an undo step → true when on",
     ),
     (
+        "selectionOptions.boxTouching",
+        "Selection Box: Touching",
+        "",
+        "{} set Selection & Anchor Display › Marquee Selection to Touching: the Selection tool's box selects every object it touches → \"touching\"",
+    ),
+    (
+        "selectionOptions.boxEnclosed",
+        "Selection Box: Fully Enclosed",
+        "",
+        "{} set Selection & Anchor Display › Marquee Selection to Fully Enclosed: the Selection tool's box selects only the objects fully inside it → \"enclosed\"",
+    ),
+    (
+        "selectionOptions.boxDirectional",
+        "Selection Box: Drag Direction",
+        "",
+        "{} set Selection & Anchor Display › Marquee Selection to Drag Direction: a box dragged to the right selects only the objects fully inside it, and one dragged to the left every object it touches → \"directional\"",
+    ),
+    (
+        "selectionOptions.objectByPathOnly",
+        "Object Selection by Path Only",
+        "",
+        "{} toggle Selection & Anchor Display › Object Selection by Path Only: a click selects a filled object only on its path → true when on",
+    ),
+    (
+        "selectionOptions.typeByPathOnly",
+        "Type Object Selection by Path Only",
+        "",
+        "{} toggle Type › Type Object Selection by Path Only: a click selects type only on its baseline, its area's frame or its path → true when on",
+    ),
+    (
+        "selectionOptions.insideUnfilledShapes",
+        "Select Inside Unfilled Shapes",
+        "",
+        "{} toggle Selection & Anchor Display › Select Inside Unfilled Shapes: a click inside a closed shape with no fill selects it when nothing else is there, except while Object Selection by Path Only is on or in Outline view → true when on",
+    ),
+    (
+        "selectionOptions.blendsAndEnvelopesByArt",
+        "Select Blends and Envelopes by Artwork",
+        "",
+        "{} toggle Selection & Anchor Display › Select Blends and Envelopes by Artwork: a click selects a blend or an envelope only on the artwork it draws → true when on",
+    ),
+    (
+        "selectionOptions.doubleClickToIsolate",
+        "Double-Click to Isolate",
+        "",
+        "{} toggle General › Double-Click to Isolate: a double-click on a group, path or image with the Selection tool opens it in isolation mode → true when on",
+    ),
+    (
+        "newTypeOptions.placeholderText",
+        "Fill New Type Objects With Placeholder Text",
+        "",
+        "{} toggle Type › Fill New Type Objects With Placeholder Text: type made with a Type tool starts with placeholder text, selected → true when on",
+    ),
+    (
+        "newTypeOptions.autoSizeAreaType",
+        "Auto Size New Area Type",
+        "",
+        "{} toggle Type › Auto Size New Area Type: new area type starts with Auto Size on, so a rectangular frame of horizontal type fits its height to its text → true when on",
+    ),
+    (
+        "newTypeOptions.typedLists",
+        "Start Lists From Typed Markers",
+        "",
+        "{} toggle Type › Start Lists From Typed Markers: a list marker and a space typed at the start of a paragraph make it a list → true when on",
+    ),
+    (
+        "newTypeOptions.characterAlternates",
+        "Show Character Alternates",
+        "",
+        "{} toggle Type › Show Character Alternates: the canvas shows the alternate glyphs of the one character selected with a Type tool beside it → true when on",
+    ),
+    (
         "ui.gradient.contourType",
         "Show Contour Gradient Type",
         "",
@@ -363,7 +464,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "pointOptions.showHandles",
         "Show Handles When Multiple Anchors Are Selected",
         "",
-        "{} toggle Selection & Anchor Display › Show Handles When Multiple Anchors Are Selected: off, Direct Selection, the Anchor Point tool and the Pen with Alt show direction handles only while a single anchor is selected → true when on",
+        "{} toggle Selection & Anchor Display › Show Handles When Multiple Anchors Are Selected (showHandlesMultipleAnchors, false by default): off, Direct Selection, the Anchor Point tool and the Pen with Alt show only the direction handles of selected segments, and those of an anchor selected on its own with the ones that face it → true when on",
     ),
     (
         "pointOptions.deleteKeepsPathsJoined",
@@ -437,7 +538,13 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "view.curvatureComb",
         "Show Curvature Comb",
         "",
-        "{} toggle drawing the curvature comb of the selected paths and compound paths while edges show: 16 teeth per segment along the normal, on the outer side of the bend, each as long as the curvature there (a radius of 100 screen points gives a 20-point tooth at any zoom), with a line through their tips in the layer color that starts again where the path turns back on itself at a cusp, a straight segment included; about 20,000 teeth at most, fewer per segment on a large selection; a view setting, not saved in the document and not an undo step → true when on",
+        "{} toggle drawing the curvature comb of the selected paths and compound paths while edges show: 16 teeth per segment along the normal, on the outer side of the bend, longer where the curvature is greater (on a large path a radius of 100 screen points gives a 20-point tooth; no tooth is longer than 60 screen points or 15% of the longer side of the box round its subpath's anchors and handles at the current zoom), with a line through their tips in the layer color that starts again where the path turns back on itself at a cusp, a straight segment included; about 20,000 teeth at most, so on a large selection a subpath can have 2 teeth per segment, teeth on some of its segments only, or no comb; a view setting, not saved in the document and not an undo step → true when on",
+    ),
+    (
+        "view.fontMetricGuides",
+        "Show Font Metric Guides",
+        "",
+        "{} toggle drawing the font metrics of Create Font on every glyph artboard while artboards show: the baseline, the ascender, the descender, and the cap height and x-height that are set, with their names on the active artboard; from the settings in the open Create Font window, else the saved font settings, else the defaults; none in Trim View or Presentation Mode or when the settings or glyph artboard names have an error; a view setting, not saved in the document and not an undo step → true when on",
     ),
     (
         "type.hiddenCharacters",
@@ -730,7 +837,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "view.statusBarShow",
         "Status Bar Show",
         "",
-        "{show: \"artboardName\" | \"currentTool\" | \"dateTime\" | \"undos\" | \"colorProfile\"} the status bar's Show menu (a click on its info field): the field shows the name of the artboard the navigator shows, the tool in use (the default), the date and time (local on the desktop, UTC on the web), the active document's undo and redo step counts, or the profile its colors use (the one assigned for its color mode, else, or when that one is not available, that mode's working space); kept with the UI state; any other value is an error → show",
+        "{show: \"artboardName\" | \"currentTool\" | \"dateTime\" | \"undos\" | \"colorProfile\" | \"selectedObjects\" | \"selectionPathMetrics\"} the status bar's Show menu (a click on its info field): the field shows the name of the artboard the navigator shows, the tool in use (the default), the date and time (local on the desktop, UTC on the web), the active document's undo and redo step counts, the profile its colors use (the one assigned for its color mode, else, or when that one is not available, that mode's working space), how many objects are selected, or the selected paths' total length and area in the document's units; kept with the UI state; any other value is an error → show",
     ),
     ("view.edges", "Hide Edges", "Cmd+H", "{}"),
     ("view.artboards", "Hide Artboards", "Cmd+Shift+H", "{}"),
@@ -815,6 +922,18 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "Angle Ticks While Rotating",
         "",
         "{} toggle Smart Guides › Angle Ticks While Rotating (the rotationAngleTicks preference); it has no effect while view.smartGuides is off → true when on",
+    ),
+    (
+        "view.smartGuides.rotationTickStep",
+        "Other Angle Tick Step…",
+        "",
+        "{angle?: 1–180} set the degrees between two ticks of Smart Guides › Angle Ticks While Rotating (the rotationTickStep preference, 5 by default); it has no effect while Angle Ticks While Rotating or view.smartGuides is off; omitted reads the step in use → {angle}",
+    ),
+    (
+        "view.smartGuides.rotationShiftStep",
+        "Other Shift Step While Rotating…",
+        "",
+        "{angle?: 1–180} set the degrees a rotation drag with Shift held turns in (the rotationShiftStep preference, 45 by default), with view.smartGuides on or off; omitted reads the step in use → {angle}",
     ),
     (
         "view.smartGuides.rotationLevelGuides",
@@ -902,6 +1021,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{on?: bool} macOS desktop app: shows or hides the bar at the top of the screen while the Application Frame is off, and is an error while it is on; a full screen mode does not use the setting until it ends; without `on` it toggles; saved with the preferences; returns the saved setting",
     ),
     ("window.control", "Control", "", "{}"),
+    ("window.statusBar", "Status Bar", "", "{} toggle the status bar at the bottom of the window; returns the new visibility"),
     ("window.helpBar", "Help Bar", "", "{} toggle the tool-help strip independently of the status bar; returns the new visibility"),
     (
         "window.documentBar",
@@ -920,6 +1040,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "Control Bar Options",
         "",
         "{group: \"snapping\"|\"anchors\"|\"toolOptions\"|\"objectOptions\"|\"imageOptions\"|\"fillStroke\"|\"opacity\"|\"graphicStyle\"|\"character\"|\"paragraph\"|\"verticalAlignment\"|\"alignDistribute\"|\"transform\"|\"artboardOptions\"|\"documentOptions\", visible?: bool} turn a group of the Control bar's options on (true), off (false) or toggle it (omitted), as the bar's panel menu does; a group that is off stays out of the bar even while its tool or object is selected, and one that is on shows only while the selection or the tool calls for it; every group starts on; kept with the workspace; another group or a `visible` that is not true or false is an error and changes nothing; returns {group, visible}",
+    ),
+    (
+        "window.panelsInOneList",
+        "Show All Panels in One List",
+        "",
+        "{} toggle User Interface › Menus › Show All Panels in One List to move items from Color Tools, Object Tools, Images, Output, Web and Scripting, and Artwork Libraries to the top level of Window, along with the bars in Toolbars and Fonts and Retype in Type → true when on",
     ),
     (
         "window.toolbar",
@@ -1083,7 +1209,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "window.quickPenToolbar",
         "Quick Pen Toolbar",
         "",
-        "{} show or hide the toolbar the Quick Pen tool shows on the canvas (toggles; returns whether it shows), as Window › Quick Pen Toolbar and the toolbar's More Options › Hide Toolbar do; selecting the Quick Pen tool shows it again",
+        "{} show or hide the toolbar the Quick Pen tool shows on the canvas (toggles; returns whether it shows), as Quick Pen Toolbar in the Window menu and the toolbar's More Options › Hide Toolbar do; selecting the Quick Pen tool shows it again",
     ),
     (
         "window.quickPenToolbar.pin",
@@ -1266,7 +1392,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "retype.find",
         "Find Matching Fonts",
         "",
-        "{more?: bool, installed?: bool} show the Retype panel and list the fonts whose glyphs match the selected outlined text or lettering in readable placed images, compared and ranked as type.retypeFonts does, in the script retype.setScript set (up to 96 loaded fonts, those of the document's live type first, then, for outlines unless installed is false, the installed fonts not loaded yet, which the app reads in the background, with retype.cancelSearch to stop it, when the panel's button, a menu or the command palette runs it): ten for the group of words in one font that has the largest border, ranked by all of its words, opening the scan mode that retype.scan describes, as Find Matching Fonts does (more false, omitted or null: a new search), or with more: true the next five fonts the last search found (whatever is selected now; before any search, a first search), as Find more font matches does; the document does not change; a search with no searchable outline or readable placed image selected, or a more or installed other than true, false or null, is an error and leaves the list as it was; returns what retype.list returns",
+        "{more?: bool, installed?: bool} show the Retype panel and list the fonts whose glyphs match the selected outlined text or lettering in readable placed images, compared and ranked as type.retypeFonts does, in the script retype.setScript set (up to 96 loaded fonts, those of the document's live type first, then, unless installed is false, the installed fonts not loaded yet, which the app reads in the background, with retype.cancelSearch to stop it, when the panel's button, a menu or the command palette runs it): ten for the group of words in one font that has the largest border, ranked by all of its words, opening the scan mode that retype.scan describes, as Find Matching Fonts does (more false, omitted or null: a new search), or with more: true the next five fonts the last search found (whatever is selected now; before any search, a first search), as Find more font matches does; the document does not change; a search with no searchable outline or readable placed image selected, or a more or installed other than true, false or null, is an error and leaves the list as it was; returns what retype.list returns",
     ),
     (
         "retype.scan",
@@ -1278,7 +1404,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "retype.pick",
         "Pick Word in Retype Scan",
         "",
-        "{at: [x, y]} | {area: [x0, y0, x1, y1], installed?: bool} (document points) in the scan mode (retype.scan), at picks the word whose border is around the point, the smallest of several, as a click on the canvas does: every word in its font is marked and the panel lists that font's matches; area searches the shapes of the selection whose middle lies in a marquee by themselves, and the part of a placed image in it, as a drag on the canvas does, and reads the installed fonts too for outlines unless installed is false, where a drag does as the search that opened the mode did; an error, with the list as it was, outside the scan mode, for both or neither, for a point no border is around, for an area that is not x0 < x1 and y0 < y1 and for installed with at; an area without a shape in it lists no fonts; the document does not change; returns what retype.list returns",
+        "{at: [x, y]} | {area: [x0, y0, x1, y1], installed?: bool} (document points) in the scan mode (retype.scan), at picks the word whose border is around the point, the smallest of several, as a click on the canvas does: every word in its font is marked and the panel lists that font's matches; area searches the shapes of the selection whose middle lies in a marquee by themselves, and the part of a placed image in it, as a drag on the canvas does, and reads the installed fonts too unless installed is false, where a drag does as the search that opened the mode did; an error, with the list as it was, outside the scan mode, for both or neither, for a point no border is around, for an area that is not x0 < x1 and y0 < y1 and for installed with at; an area without a shape in it lists no fonts; the document does not change; returns what retype.list returns",
     ),
     (
         "retype.exitScan",
@@ -1290,7 +1416,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "retype.list",
         "List Matching Fonts",
         "",
-        "{} what the Retype panel shows: {searched (a search ran since the last reset), fonts: [{family, style, matched (shapes it matches)}], shapes (the shapes its fonts were compared with: those of the words or the marquee picked in the scan mode, or all the last search compared when it found no word), more (more fonts match than the list holds), truncated (the last search left out shapes past type.retype's limits), script: all|roman|japanese (what the next search compares), size: small|medium|large, text (the samples' text; empty for a generic sample), similar (when no font matches every one of those shapes and the last search was not limited to Japanese: up to ten fonts that look like them and can be downloaded, found by type.retypeSimilar in the background; similar, not identified; empty on the web): {searching (finding fonts or waiting for the font list), truncated (the similar search left out shapes past its limits), fonts: [{family, style, likeness (0 to 1), source, license, size (the file's bytes), state: offered|installed|failed, error (why its last download failed, or null)}], downloadAccess: on|notChosen|off (empty before a search, after a reset, when a font matches every shape and where fonts can't be downloaded), downloading, downloadProgress: {done, total} in bytes or null, error (why the search failed, the last download did not start or the font list can't be read, or null; an error retype.downloadFont itself returned is not repeated here)}}",
+        "{} what the Retype panel shows: {searched (a search ran since the last reset), fonts: [{family, style, matched (shapes it matches)}], shapes (the shapes its fonts were compared with: those of the words or the marquee picked in the scan mode, or all the last search compared when it found no word), more (more fonts match than the list holds), truncated (the last search left out shapes past type.retype's limits), installedSkipped (how many installed fonts the search this list comes from, of the selection or of the marquee, did not fully compare, being past its limits), script: all|roman|japanese (what the next search compares), size: small|medium|large, text (the samples' text; empty for a generic sample), similar (when no font matches every one of those shapes and the last search was not limited to Japanese: up to ten fonts that look like them and can be downloaded, found by type.retypeSimilar in the background; similar, not identified; empty on the web): {searching (finding fonts or waiting for the font list), truncated (the similar search left out shapes past its limits), fonts: [{family, style, likeness (0 to 1), source, license, size (the file's bytes), state: offered|installed|failed, error (why its last download failed, or null)}], downloadAccess: on|notChosen|off (empty before a search, after a reset, when a font matches every shape and where fonts can't be downloaded), downloading, downloadProgress: {done, total} in bytes or null, error (why the search failed, the last download did not start or the font list can't be read, or null; an error retype.downloadFont itself returned is not repeated here)}}",
     ),
     (
         "retype.downloadFont",
@@ -1605,7 +1731,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.colorPicker",
         "Color Picker…",
         "",
-        "{stroke?: bool (default: the active proxy), artboard?: index (the picker is for that artboard's background color instead), color?: \"#rrggbb\"|[r,g,b]|{c,m,y,k}|{gray} (default: the proxy's color, or the artboard's color, white when it has none)} open the Color Picker (fields: color, mode, webColors, swatches, library); RGB, HSB and hex values use the working RGB space; OK runs paint.setFill / paint.setStroke, or artboard.setProps {index, color} for an artboard; with no `color` given and the color left as it opened, OK keeps the paint with its swatch link, tint and color model. When the proxy shows a gradient, OK changes the active stop (or freeform point), updating only the default when the proxy shows the default for new art. In CMYK drawings, out-of-gamut RGB and Lab swatch tiles preview through the opening drawing's CMYK profile. Picking a tile uses the swatch's display RGB value before CMYK preview adjustments. Artboard preview and OK require the opening document to be active; an error with no document open",
+        "{stroke?: bool (default: the active proxy), artboard?: index (the picker is for that artboard's background color instead), color?: \"#rrggbb\"|[r,g,b]|{c,m,y,k}|{gray} (default: the proxy's color, or the artboard's color, white when it has none)} open the Color Picker (fields: color, mode, webColors, swatches, library); RGB, HSB and hex values use the working RGB space; OK runs paint.setFill / paint.setStroke, or artboard.setProps {index, color} for an artboard; with no `color` given and the color left as it opened, OK keeps the paint with its swatch link, tint and color model. When the proxy shows a gradient, OK changes the active stop (or freeform point), updating only the default when the proxy shows the default for new art. In CMYK drawings, out-of-gamut RGB and Lab swatch tiles preview through the opening drawing's CMYK profile. Picking a tile takes the swatch's color in its own values (CMYK, gray, Lab or RGB), without a link to the swatch; an RGB color becomes CMYK in a CMYK drawing.Artboard preview and OK require the opening document to be active; an error with no document open",
     ),
     (
         "ui.sampleScreenColor",
@@ -1623,7 +1749,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.brushOptions",
         "Brush Options…",
         "",
-        "{name?} (default: the selected path's brush, else the current brush) open its Brush Options, what double-clicking a brush in the Brushes panel opens (dialog `brushOptions`): Calligraphic (fields name, angle −180..180, roundness 0..100, size 0..1296 pt, angleMode/roundnessMode/sizeMode: fixed|random|pressure, angleVariation/roundnessVariation/sizeVariation), Bristle (fields name, shape, size, length, density, thickness, opacity, stiffness), Scatter (fields sizeMin/sizeMax/sizeMode, spacingMin/spacingMax/spacingMode, scatterMin/scatterMax/scatterMode, rotationMin/rotationMax/rotationMode with modes fixed|random|pressure, rotationRelativeTo: page|path, hueJitter 0..180°, saturationJitter 0..100%, brightnessJitter 0..100%), Art (fields width %, scaleMode: proportional|stretch|betweenGuides, guideStart/guideEnd % of the art length, direction: leftToRight|rightToLeft|topToBottom|bottomToTop, flipAlong, flipAcross) or Pattern (fields scale %, scaleMax %, scaleMode: fixed|pressure|tilt|bearing|rotation|stylusWheel, spacing %, fit: stretch|addSpace|approximate, flipAlong, flipAcross); Scatter, Art and Pattern also colorization: none|tints|tintsAndShades|hueShift, keyColor, an eyedropper that samples the preview artwork in Hue Shift mode, and tips: true opens Colorization Tips (what each method does, beside a sample of the brush painted with it), as the Tips button beside Method does; OK runs brush.options only when its name or options changed; unchanged approval preserves the brush and adds no Undo",
+        "{name?} (default: the selected path's brush, else the current brush) open its Brush Options, what double-clicking a brush in the Brushes panel opens (dialog `brushOptions`): Calligraphic (fields name, angle −180..180, roundness 0..100, size 0..1296 pt, angleMode/roundnessMode/sizeMode: fixed|random|pressure, angleVariation/roundnessVariation/sizeVariation), Bristle (fields name, shape, size, length, density, thickness, opacity, stiffness), Scatter (fields sizeMin/sizeMax/sizeMode, spacingMin/spacingMax/spacingMode, scatterMin/scatterMax/scatterMode, rotationMin/rotationMax/rotationMode with modes fixed|random|pressure, rotationRelativeTo: page|path, hueJitter 0..180°, saturationJitter 0..100%, brightnessJitter 0..100%), Art (fields width %, scaleMode: proportional|stretch|betweenGuides, guideStart/guideEnd % of the art length, direction: leftToRight|rightToLeft|topToBottom|bottomToTop, flipAlong, flipAcross) or Pattern (fields scale %, scaleMax %, scaleMode: fixed|pressure|tilt|bearing|rotation|stylusWheel, spacing %, fit: stretch|addSpace|approximate, flipAlong, flipAcross); Scatter, Art and Pattern also colorization: none|tints|tintsAndShades|hueShift, keyColor in Hue Shift mode: a color such as \"#446688\" (a value that is not a color is an error), an eyedropper that samples the preview artwork in that mode (keyColorPick: true), and tips: true opens Colorization Tips (what each method does, beside a sample of the brush painted with it), as the Tips button beside Method does; OK runs brush.options only when its name or options changed; unchanged approval preserves the brush and adds no Undo",
     ),
     (
         "ui.brushObjectOptions",
@@ -1683,7 +1809,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "tool.options",
         "Tool Options…",
         "",
-        "{tool: id} what double-clicking a tool button opens (a missing or null tool is an error, and so is one that is not a string). While the Home screen covers the active document, the tools whose options act on the document or its view (hand, zoom, rotateView, printTiling, width, the transform, selection, graph and Type on a Path tools, and the blend, flare and symbolism tools while their objects are selected) return the error `the Home screen covers the document`. The transform, selection, graph and Type on a Path tools return it before their selection check; the blend, flare and symbolism tools check the selection first, and with none of their objects selected they open their options as they do without the Home screen. For transform, selection and Type on a Path tools, the dialog names below are their `key` in `ui.inspect`. The returned `dialog` field holds rotate|scale|reflect|shear for the corresponding transform tool, move for selection|directSelection|groupSelection|sharedPoints, and command for typeOnPath|verticalTypeOnPath. Tool behavior: hand → fits the artboard in the window (view.fitArtboard), zoom → 100% (view.actualSize), rotateView → resets the view's rotation (view.rotateReset), rotate|scale|reflect|shear → that Object › Transform dialog (dialog `object.rotate`, `object.scale`, `object.reflect` or `object.shear`; error `nothing selected` without a selection), selection|directSelection|groupSelection|sharedPoints → the Move dialog (dialog `object.move`; the same error), selectByPath → Select by Path Tool Options (dialog `selectByPathOptions`, field ignoreFillAreas (off); OK runs tool.setOption {tool: \"selectByPath\", values}), gradient|magicWand → the Gradient or Magic Wand panel (window.panel), width → selects the Width tool and shows its Start Arrow switch (the preference widthToolStartArrow) in the Control bar, turning the bar and its Tool Options group on and showing the bars that Tab or Full Screen Mode hides, and returns {controlBar: true} (an error without a document in view or in Presentation Mode), cornerTool|sharedEdge → the Anchor Inspector panel, parametricShape → the Parametric Shape panel, smartPen → the Smart Pen panel (each then scrolls its first option into view and gives it the keyboard focus: Radius, Diameter, Shape or Next Segment; without an open document or in Presentation Mode, where the panel draws no options, the focus stays where it is), artboard → Artboard Options of the active artboard (dialog `artboardOptions`, fields index, name, x, y, width, height, showCenterMark, showCrossHairs; OK runs artboard.setProps, and with other artboards selected with the Artboard tool a new width or height goes to each of them too, in its `artboards` list, each resized about the reference point the form used for that size, or about its top-left corner when the size was set in the fields directly), flare → Flare Tool Options (dialog `flareOptions`, fields diameter and pathLength (pt), opacity, brightness, growth, fuzziness, longest, rayFuzziness, largest (%), rays, rings, direction (°), raysOn, ringsOn; OK runs tool.setOption {tool: \"flare\", values}: the next flare dragged out uses them, and a Flare click's dialog, which also has x, y and preview (on initially), previews one there and accepts it as one Undo step; Cancel rolls back the preview; with flares selected, the fields show the first one's settings, `flares` lists them and OK runs shape.editFlare with the settings changed instead, leaving the tool's options), lineSegment|arc|rectangularGrid|polarGrid|ellipse → that tool's Tool Options, its click dialog without x and y (dialog kind = the tool id; ellipse: anchors (2–1000), live (the keepEllipseAnchorsLive preference, which OK stores with prefs.set when it changed), and no width or height; lineSegment: length (pt), angle (°), fillLine; arc: lengthX, lengthY (pt), reference (0–8), arcType: open|closed, baseAlong: x|y, slope (−100…100), fillArc, easeEnds (the easeArcEnds preference, which OK stores with prefs.set when it changed); rectangularGrid: width, height (pt, the Default Size), reference (0–8), rows, columns, rowSkew, columnSkew (%), frame, fill; polarGrid: the same with concentric, radial, concentricSkew, radialSkew and compound for rows, columns, the skews and frame; OK runs tool.setOption {tool, values} with the options changed in the dialog, if any, and draws nothing: the next drag uses them (Fill Line, the arc's type, base, slope and fill, the grids' dividers, skews and switches) and a click's dialog opens at them), circle → Circle Tool Options (dialog `circleOptions`, fields center, radii, diameter (all on), color (red|blue|magenta|green|black|gray; blue), standardAnchors (on) and dragThird (on); OK runs tool.setOption {tool: \"circle\", values}), curvatureCircle → Curvature Circle Tool Options (dialog `curvatureCircleOptions`, fields snapTolerance (screen points, 1–40; 5), snapWithoutGuides, annotateRadius, standardAnchors and constantRadius (all on); OK runs tool.setOption {tool: \"curvatureCircle\", values}), columnGraph|stackedColumnGraph|barGraph|stackedBarGraph|lineGraph|areaGraph|scatterGraph|pieGraph|radarGraph → Graph Type for the selected graph, or for the series picked in it with Group Selection (dialog `graphType`, fields the options graph.setType {} returns under their names, with legend, pieLegend, piePosition, pieSort, firstRowInFront, firstColumnInFront, filledLines and lineWidth held for every type; overrideValues and rightOverrideValues, Override Calculated Values of the left or only value axis and of the right one: while one is on OK sends axisMin, axisMax and ticks, or rightAxisMin, rightAxisMax and rightTicks, filled with the calculated values where the graph has none, and one turned off sends null, null and 0; __page: options|valueAxis|rightAxis|categoryAxis, the page shown, options when the type picked has no such page; OK runs graph.setType, and with nothing changed closes without a step of history; an overridden value axis whose maximum is not more than its minimum is an error and the dialog stays open; an error without a selected graph), typeOnPath|verticalTypeOnPath → Type on a Path Options for the selected type on a path (dialog `type.pathOptions`, which runs that command; error `nothing selected` without a selection, and the command's error when no type on a path is selected),symbolSprayer|symbolShifter|symbolScruncher|symbolSizer|symbolSpinner|symbolStainer|symbolScreener|symbolStyler → Symbolism Tools Options (dialog `symbolismOptions`, fields tool (the tool whose options show; the Tool row changes it), diameter (pt), intensity and density (1–10), usePressure, method: userDefined|average|random (not used by the Sprayer and the Shifter), showBrush, sprayScrunch, spraySize, spraySpin, sprayScreen, sprayStain and sprayStyle: average|userDefined (the Symbol Sprayer's), proportional and affectsDensity (the Symbol Sizer's), shared by the eight tools; OK runs tool.setOption {tool, values}, after symbol.setDensity from the density the dialog opened with to the new one when symbol sets are selected and it changed), blend → Blend Options, perspectiveGrid → Perspective Grid Options, eyedropper → Eyedropper Options (dialog `eyedropperOptions`, fields sampleSize, pickUp, apply; OK runs eyedropper.setOptions), printTiling → resets the print tiling (print.tiling.set {reset: true}), warp|twirl|pucker|bloat|scallop|crystallize|wrinkle → that tool's Tool Options (dialog `liquifyOptions`, fields tool, width, height, angle, intensity %, usePressure, detail, simplify, simplifyOn, rate, complexity, horizontal %, vertical %, affectAnchors, affectIn, affectOut, showBrush; OK runs tool.setOption {tool, values}), pencil|paintbrush|smooth|blobBrush|eraser → that tool's Tool Options (dialog `freehandOptions`, fields tool and the options the tool keeps: fidelity (px for pencil, paintbrush and smooth, the same at any zoom; pt for blobBrush), fill, keepSelected (on for pencil and paintbrush, off for blobBrush), mergeOnlySelection (off), clickDrawsDot (paintbrush: the paintbrushClickDrawsDot preference, which OK stores with prefs.set when it changed), closeWithin and editWithin (px, 0 is off), livePreview (pencil, on: off draws a thin line while the stroke is drawn, and the path's fill and stroke on release), size (pt), angle (°, −180–180; 0) and roundness (%, 1–100; 100) of the eraser's tip; OK runs tool.setOption {tool, values} with the options changed in the dialog, if any), livePaintSelection → Live Paint Selection Tool Options (dialog `livePaintSelectionOptions`, fields selectFills and selectStrokes (both on), color (the highlight color, #rrggbb or a layer color's name; #ff2a2a), width (the highlight's width, 1–20 px; 4); OK runs tool.setOption {tool: \"livePaintSelection\", values}; a color with an alpha part (#rrggbbaa or #rgba) is an error and OK changes nothing), livePaintBucket → Live Paint Bucket Options (dialog `livePaintBucketOptions`, fields paintFills (on) and paintStrokes (off), cursorSwatchPreview (on: the active fill or stroke shows above the pointer between the color swatches before and after it; Left and Right without modifiers step it through the color swatches whether it is on or off), highlight (on), color (the highlight color, #rrggbb or a layer color's name; #ff2a2a), width (the face highlight's width, 1–20 px; 4; an edge's highlight is half as wide); OK runs tool.setOption {tool: \"livePaintBucket\", values}; a color with an alpha part (#rrggbbaa or #rgba) is an error and OK changes nothing), shapeBuilder → Shape Builder Tool Options (dialog `shapeBuilderOptions`, fields gapDetection (off), gapLength (pt, 0–72; 3), openFilledAsClosed (on), clickStrokeSplitsPath (off), pickColorFrom: artwork|swatches (swatches; a saved artwork is kept, except that preferences saved by an earlier version read it as swatches once), cursorSwatchPreview (off), selection: freeform|straightLine (freeform), highlightFill (on), highlightStroke (on), highlightColor (#rrggbb or a layer color's name; #ff4f4f); OK runs tool.setOption {tool: \"shapeBuilder\", values}; a highlightColor with an alpha part (#rrggbbaa or #rgba) is an error and OK changes nothing), fillArea → the same Shape Builder Tool Options (Fill Area uses their gapDetection, gapLength and openFilledAsClosed), objectsOnPath → Objects on Path Tool Options (dialog `objectsOnPathOptions`, fields pivot (0–8, row by row from the top left; 4, the center) and rotate (°, −360–360; 0); Reset puts 4 and 0 back; Save runs tool.setOption {tool: \"objectsOnPath\", values}: the objects attached next use them, groups attached before keep theirs), measureInspect → Measure & Inspect Tool Options (dialog `pathToolOptions`, field measureCurveNormalDivisions (2–1000; 20), the normals' divisions of a curve while Shift is held; OK runs prefs.set {key: \"measureCurveNormalDivisions\", value}, or nothing when the number is unchanged)",
+        "{tool: id} what double-clicking a tool button opens (a missing or null tool is an error, and so is one that is not a string). While the Home screen covers the active document, the tools whose options act on the document or its view (hand, zoom, rotateView, printTiling, width, the transform, selection, graph and Type on a Path tools, and the blend, flare and symbolism tools while their objects are selected) return the error `the Home screen covers the document`. The transform, selection, graph and Type on a Path tools return it before their selection check; the blend, flare and symbolism tools check the selection first, and with none of their objects selected they open their options as they do without the Home screen. For transform, selection and Type on a Path tools, the dialog names below are their `key` in `ui.inspect`. The returned `dialog` field holds rotate|scale|reflect|shear for the corresponding transform tool, move for selection|directSelection|groupSelection|sharedPoints, and command for typeOnPath|verticalTypeOnPath. Tool behavior: hand → fits the artboard in the window (view.fitArtboard), zoom → 100% (view.actualSize), rotateView → resets the view's rotation (view.rotateReset), rotate|scale|reflect|shear → that Object › Transform dialog (dialog `object.rotate`, `object.scale`, `object.reflect` or `object.shear`; error `nothing selected` without a selection), selection|directSelection|groupSelection|sharedPoints → the Move dialog (dialog `object.move`; the same error), selectByPath → Select by Path Tool Options (dialog `selectByPathOptions`, field ignoreFillAreas (off); OK runs tool.setOption {tool: \"selectByPath\", values}), gradient|magicWand → the Gradient or Magic Wand panel (window.panel), width → selects the Width tool and shows its Start Arrow switch (the preference widthToolStartArrow) in the Control bar, turning the bar and its Tool Options group on and showing the bars that Tab or Full Screen Mode hides, and returns {controlBar: true} (an error without a document in view or in Presentation Mode), cornerTool|sharedEdge → the Anchor Inspector panel, parametricShape → the Parametric Shape panel, smartPen → the Smart Pen panel (each then scrolls its first option into view and gives it the keyboard focus: Radius, Diameter, Shape or Next Segment; without an open document or in Presentation Mode, where the panel draws no options, the focus stays where it is), artboard → Artboard Options of the active artboard (dialog `artboardOptions`, fields index, name, x, y, width, height, showCenterMark, showCrossHairs; OK runs artboard.setProps, and with other artboards selected with the Artboard tool a new width or height goes to each of them too, in its `artboards` list, each resized about the reference point the form used for that size, or about its top-left corner when the size was set in the fields directly), flare → Flare Tool Options (dialog `flareOptions`, fields diameter and pathLength (pt), opacity, brightness, growth, fuzziness, longest, rayFuzziness, largest (%), rays, rings, direction (°), raysOn, ringsOn; OK runs tool.setOption {tool: \"flare\", values}: the next flare dragged out uses them, and a Flare click's dialog, which also has x, y and preview (on initially), previews one there and accepts it as one Undo step; Cancel rolls back the preview; with flares selected, the fields show the first one's settings, `flares` lists them and OK runs shape.editFlare with the settings changed instead, leaving the tool's options), lineSegment|arc|rectangularGrid|polarGrid|ellipse → that tool's Tool Options, its click dialog without x and y (dialog kind = the tool id; ellipse: anchors (2–1000), live (the keepEllipseAnchorsLive preference, which OK stores with prefs.set when it changed), and no width or height; lineSegment: length (pt), angle (°), fillLine, join; arc: lengthX, lengthY (pt), reference (0–8), arcType: open|closed, baseAlong: x|y, slope (−100…100), fillArc, easeEnds (the easeArcEnds preference, which OK stores with prefs.set when it changed), join; rectangularGrid: width, height (pt, the Default Size), reference (0–8), rows, columns, rowSkew, columnSkew (%), frame, fill; polarGrid: the same with concentric, radial, concentricSkew, radialSkew and compound for rows, columns, the skews and frame; OK runs tool.setOption {tool, values} with the options changed in the dialog, if any, and draws nothing: the next drag uses them (Fill Line, the arc's type, base, slope and fill, the grids' dividers, skews and switches) and a click's dialog opens at them), circle → Circle Tool Options (dialog `circleOptions`, fields center, radii, diameter (all on), color (red|blue|magenta|green|black|gray; blue), standardAnchors (on) and dragThird (on); OK runs tool.setOption {tool: \"circle\", values}), curvatureCircle → Curvature Circle Tool Options (dialog `curvatureCircleOptions`, fields snapTolerance (screen points, 1–40; 5), snapWithoutGuides, annotateRadius, standardAnchors and constantRadius (all on); OK runs tool.setOption {tool: \"curvatureCircle\", values}), columnGraph|stackedColumnGraph|barGraph|stackedBarGraph|lineGraph|areaGraph|scatterGraph|pieGraph|radarGraph → Graph Type for the selected graph, or for the series picked in it with Group Selection (dialog `graphType`, fields the options graph.setType {} returns under their names, with legend, pieLegend, piePosition, pieSort, firstRowInFront, firstColumnInFront, filledLines and lineWidth held for every type; overrideValues and rightOverrideValues, Override Calculated Values of the left or only value axis and of the right one: while one is on OK sends axisMin, axisMax and ticks, or rightAxisMin, rightAxisMax and rightTicks, filled with the calculated values where the graph has none, and one turned off sends null, null and 0; __page: options|valueAxis|rightAxis|categoryAxis, the page shown, options when the type picked has no such page; OK runs graph.setType, and with nothing changed closes without a step of history; an overridden value axis whose maximum is not more than its minimum is an error and the dialog stays open; an error without a selected graph), typeOnPath|verticalTypeOnPath → Type on a Path Options for the selected type on a path (dialog `type.pathOptions`, which runs that command; error `nothing selected` without a selection, and the command's error when no type on a path is selected),symbolSprayer|symbolShifter|symbolScruncher|symbolSizer|symbolSpinner|symbolStainer|symbolScreener|symbolStyler → Symbolism Tools Options (dialog `symbolismOptions`, fields tool (the tool whose options show; the Tool row changes it), diameter (pt), intensity and density (1–10), usePressure, method: userDefined|average|random (not used by the Sprayer and the Shifter), showBrush, sprayScrunch, spraySize, spraySpin, sprayScreen, sprayStain and sprayStyle: average|userDefined (the Symbol Sprayer's), proportional and affectsDensity (the Symbol Sizer's), shared by the eight tools; OK runs tool.setOption {tool, values}, after symbol.setDensity from the density the dialog opened with to the new one when symbol sets are selected and it changed), blend → Blend Options, perspectiveGrid → Perspective Grid Options, eyedropper → Eyedropper Options (dialog `eyedropperOptions`, fields sampleSize, pickUp, apply; OK runs eyedropper.setOptions), printTiling → resets the print tiling (print.tiling.set {reset: true}), warp|twirl|pucker|bloat|scallop|crystallize|wrinkle → that tool's Tool Options (dialog `liquifyOptions`, fields tool, width, height, angle, intensity %, usePressure, detail, simplify, simplifyOn, rate, complexity, horizontal %, vertical %, affectAnchors, affectIn, affectOut, showBrush; OK runs tool.setOption {tool, values}), pencil|paintbrush|smooth|blobBrush|eraser → that tool's Tool Options (dialog `freehandOptions`, fields tool and the options the tool keeps: fidelity (px for pencil, paintbrush and smooth, the same at any zoom; pt for blobBrush), fill, keepSelected (on for pencil and paintbrush, off for blobBrush), mergeOnlySelection (off), clickDrawsDot (paintbrush: the paintbrushClickDrawsDot preference, which OK stores with prefs.set when it changed), closeWithin and editWithin (px, 0 is off), join (pencil and paintbrush, off), livePreview (pencil, on: off draws a thin line while the stroke is drawn, and the path's fill and stroke on release), size (pt), angle (°, −180–180; 0) and roundness (%, 1–100; 100) of the eraser's tip; OK runs tool.setOption {tool, values} with the options changed in the dialog, if any), livePaintSelection → Live Paint Selection Tool Options (dialog `livePaintSelectionOptions`, fields selectFills and selectStrokes (both on), color (the highlight color, #rrggbb or a layer color's name; #ff2a2a), width (the highlight's width, 1–20 px; 4); OK runs tool.setOption {tool: \"livePaintSelection\", values}; a color with an alpha part (#rrggbbaa or #rgba) is an error and OK changes nothing), livePaintBucket → Live Paint Bucket Options (dialog `livePaintBucketOptions`, fields paintFills (on) and paintStrokes (off), cursorSwatchPreview (on: the active fill or stroke shows above the pointer between the color swatches before and after it; Left and Right without modifiers step it through the color swatches whether it is on or off), highlight (on), color (the highlight color, #rrggbb or a layer color's name; #ff2a2a), width (the face highlight's width, 1–20 px; 4; an edge's highlight is half as wide); OK runs tool.setOption {tool: \"livePaintBucket\", values}; a color with an alpha part (#rrggbbaa or #rgba) is an error and OK changes nothing), shapeBuilder → Shape Builder Tool Options (dialog `shapeBuilderOptions`, fields gapDetection (off), gapLength (pt, 0–72; 3), openFilledAsClosed (on), clickStrokeSplitsPath (off), pickColorFrom: artwork|swatches (swatches; a saved artwork is kept, except that preferences saved by an earlier version read it as swatches once), cursorSwatchPreview (off), selection: freeform|straightLine (freeform), highlightFill (on), highlightStroke (on), highlightColor (#rrggbb or a layer color's name; #ff4f4f); OK runs tool.setOption {tool: \"shapeBuilder\", values}; a highlightColor with an alpha part (#rrggbbaa or #rgba) is an error and OK changes nothing), fillArea → the same Shape Builder Tool Options (Fill Area uses their gapDetection, gapLength and openFilledAsClosed), objectsOnPath → Objects on Path Tool Options (dialog `objectsOnPathOptions`, fields pivot (0–8, row by row from the top left; 4, the center) and rotate (°, −360–360; 0); Reset puts 4 and 0 back; Save runs tool.setOption {tool: \"objectsOnPath\", values}: the objects attached next use them, groups attached before keep theirs), measureInspect → Measure & Inspect Tool Options (dialog `pathToolOptions`, field measureCurveNormalDivisions (2–1000; 20), the normals' divisions of a curve while Shift is held; OK runs prefs.set {key: \"measureCurveNormalDivisions\", value}, or nothing when the number is unchanged)",
     ),
     (
         "ui.colorGuideOptions",
@@ -1816,6 +1942,30 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "{color?: #rrggbb or a preset name (Light Red, the default, then the layer colors such as \"Light Blue\"), solidDashes?: bool (Draw Dashed Lines as Solid Lines, off by default: the Navigator's thumbnail draws dashed strokes without their dashes; the canvas, printing and exports keep them), viewArtboardContentsOnly?: bool (View Artboard Contents Only in the panel menu, on by default and for UI state saved without it: the thumbnail fits the artboards and draws only the art inside them, cut at each artboard's edges; off, it also shows the art on the pasteboard)} set the Navigator panel's options, the color its view box is drawn in, solid dashes and artboard contents only (kept with the UI state) → {color, solidDashes, viewArtboardContentsOnly}; with none, open its Panel Options (dialog `ui.navigatorPanelOptions`, fields color, solidDashes; OK sets them); an error for a value that is not a color or not true or false, which changes nothing",
     ),
     (
+        "ui.actionStudio.replay",
+        "Replay Recorded Operation",
+        "",
+        "{} play an entry or group of the active document's Action Studio list on the selection, as playing it in the panel does: the one selected in the panel while the panel shows, else the entry recorded last; one undo step with Accelerated playback, never recorded; off while the list is empty, while the first step needs a selection there is not and while a playback that runs the entries one by one goes on → the reply of actionStudio.play, or null when Playback Options runs the entries one by one",
+    ),
+    (
+        "ui.actionStudio.toggleRecording",
+        "Resume Recording",
+        "",
+        "{} resume recording commands in the active document's Action Studio list, or pause it while it records → {recordingPaused}",
+    ),
+    (
+        "ui.actionStudio.limit",
+        "History Limit…",
+        "",
+        "{} open the dialog that sets how many entries the active document's Action Studio list keeps, which Edit › Recorded Operations lists too",
+    ),
+    (
+        "ui.actionStudio.openPanel",
+        "Open Action Studio",
+        "",
+        "{} show the Action Studio panel, expanded when its group is minimized; a panel that shows already stays as it is",
+    ),
+    (
         "ui.attributesPanelOptions",
         "Panel Options…",
         "",
@@ -1855,13 +2005,13 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.flattenerPresetsDialog",
         "Transparency Flattener Presets…",
         "",
-        "{selected?: preset name} open the presets manager (dialog `flattenerPresets`, fields `selected`, then the selected preset's `name` and option keys: setting them on a saved preset saves it, a new `name` renames it; built-in presets don't change). New, Delete, Import… and Export… run flattener.presets.save / delete / import / export",
+        "{selected?: preset name, or high|medium|low (default high)} open the presets manager (dialog `flattenerPresets`, fields `selected`, where a name that no preset has is an error, here and in the field, then the selected preset's `name` and option keys: setting them on a saved preset saves it, a new `name` renames it; built-in presets don't change). New, Delete, Import… and Export… run flattener.presets.save / delete / import / export",
     ),
     (
         "ui.tracingPresetsDialog",
         "Tracing Presets…",
         "",
-        "{selected?: preset name (default Default)} open Edit → Tracing Presets (dialog `tracingPresets`, field `selected`): the built-in presets (in brackets, read-only) and the saved ones, with the selected one's settings. New… (from the selected preset) and Edit… (a saved one) open the preset editor (dialog `tracingPreset`, fields `name` and `params`, the tracing settings): OK runs imageTrace.presets.save and returns to Tracing Presets, and a name of a built-in preset, Custom or another saved preset keeps the editor open; Cancel returns with nothing saved. Delete runs imageTrace.presets.delete; Import… runs imageTrace.presets.import, and when saved presets have names in the file, asks (dialog `tracingPresetsReplace`) whether to replace them (OK) or keep them (Cancel); Export… runs imageTrace.presets.export on every saved preset",
+        "{selected?: preset name (default Default)} open Edit → Tracing Presets (dialog `tracingPresets`, field `selected`; a name that no preset has is an error, here and in the field): the built-in presets (in brackets, read-only) and the saved ones, with the selected one's settings. New… (from the selected preset) and Edit… (a saved one) open the preset editor (dialog `tracingPreset`, fields `name` and `params`, the tracing settings): OK runs imageTrace.presets.save and returns to Tracing Presets, and a name of a built-in preset, Custom or another saved preset keeps the editor open; Cancel returns with nothing saved. Delete runs imageTrace.presets.delete; Import… runs imageTrace.presets.import, and when saved presets have names in the file, asks (dialog `tracingPresetsReplace`) whether to replace them (OK) or keep them (Cancel); Export… runs imageTrace.presets.export on every saved preset",
     ),
     (
         "ui.flattenerPreview",
@@ -2028,7 +2178,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.menuDialog",
         "Menu Dialog",
         "",
-        "{command: object.move|object.rotate|object.scale|object.reflect|object.shear|object.transformEach|path.average|path.averageJoin|object.path.offsetPath|object.path.simplify|object.path.smooth|object.path.splitIntoGrid|object.vectorHalftone|object.stepAndRepeat|artboard.rearrange|artboard.rename|object.envelope.makeWithWarp|object.envelope.resetWithWarp|object.envelope.makeWithMesh|object.envelope.resetWithMesh|object.envelope.options|addon.arrange.grid|addon.arrange.offset|addon.arrange.replace|addon.arrange.size|addon.arrange.match|addon.arrange.groupRows|addon.packaging.setFoldAngle|addon.pathtools.cornerSet|addon.pathtools.divideDashes|addon.pathtools.bridge|addon.pathtools.commonTangents|addon.pathtools.tangentCircle|addon.type.textTweaker|addon.type.fontSheet|addon.type.numbers|addon.color.swatchLegend|addon.color.screenMarks|addon.arrange.randomizeOpacity|addon.arrange.sort|addon.arrange.artboardGuides|addon.arrange.markBounds|addon.color.applyNearestSwatch|addon.color.randomFill|addon.select.byArtboards|addon.select.editPointsOnly|addon.cleanup.releaseAll|addon.document.floodFillArtboards|type.smartPunctuation|variable.define|variable.rename|variable.bind|dataset.new|dataset.set|dataset.rename|dataset.select} open the dialog that command's menu item opens (its `key` in ui.inspect is the command id, except `transformEach` for object.transformEach, `envelopeWarp` for object.envelope.makeWithWarp and object.envelope.resetWithWarp, `envelopeMesh` for object.envelope.makeWithMesh and object.envelope.resetWithMesh, `variables` for variable.define and variable.rename and variable.bind and dataset.new and dataset.set and dataset.rename and dataset.select, `envelopeOptions` for object.envelope.options, `addon.pathtools.commonTangents` for addon.pathtools.bridge, `smoothSlider` for object.path.smooth, and `simplifySlider` for object.path.simplify; the dialogs of addon.color.applyNearestSwatch and addon.select.byArtboards have no `key`; smoothSlider and simplifySlider are the sliders over the canvas, with field `level`, and object.path.simplify opens its dialog `object.path.simplify` instead once OK in that dialog keeps the settings (`retain`); addon.arrange.artboardGuides fails when the document has no artboards; Set Fold Angle's `angle` is the selected fold lines' angle, and it is refused while the selection has no fold line it can change; addon.document.floodFillArtboards is refused, with the command's reason, while that command is disabled (for example with no document open); Scale and Transform Each have `corners` and `strokes`, from the preferences, which OK updates; Transform Each opens on the values it was last confirmed with (not `copy`), and its Copy button confirms with `copy: true`; the envelope dialogs start from the selected envelope, Make opens as Reset (`reset: true`) while one is selected; variable.rename opens only while the document has a variable, and dataset.set and dataset.rename only while it has a data set, and otherwise the status bar says why; ui.dialog.set, ui.dialog.confirm and ui.dialog.cancel take the dialog's `id` from ui.inspect, or `top`, not its `key`)",
+        "{command: object.move|object.rotate|object.scale|object.reflect|object.shear|object.transformEach|path.average|path.averageJoin|object.path.offsetPath|object.path.simplify|object.path.smooth|object.path.splitIntoGrid|object.vectorHalftone|object.stepAndRepeat|artboard.rearrange|artboard.rename|object.envelope.makeWithWarp|object.envelope.resetWithWarp|object.envelope.makeWithMesh|object.envelope.resetWithMesh|object.envelope.options|addon.arrange.grid|addon.arrange.offset|addon.arrange.replace|addon.arrange.size|addon.arrange.match|addon.arrange.groupRows|addon.packaging.setFoldAngle|addon.pathtools.cornerSet|addon.pathtools.divideDashes|addon.pathtools.bridge|addon.pathtools.commonTangents|addon.pathtools.tangentCircle|addon.type.textTweaker|addon.type.fontSheet|addon.type.numbers|addon.color.swatchLegend|addon.color.screenMarks|addon.arrange.randomizeOpacity|addon.arrange.sort|addon.arrange.artboardGuides|addon.arrange.markBounds|addon.color.applyNearestSwatch|addon.color.randomFill|addon.select.byArtboards|addon.select.editPointsOnly|addon.cleanup.releaseAll|addon.document.floodFillArtboards|type.smartPunctuation|type.compositeFonts.set|type.kinsokuSets.set|type.mojikumiSets.set|variable.define|variable.rename|variable.bind|dataset.new|dataset.set|dataset.rename|dataset.select} open the dialog that command's menu item opens (its `key` in ui.inspect is the command id, except `transformEach` for object.transformEach, `envelopeWarp` for object.envelope.makeWithWarp and object.envelope.resetWithWarp, `envelopeMesh` for object.envelope.makeWithMesh and object.envelope.resetWithMesh, `variables` for variable.define and variable.rename and variable.bind and dataset.new and dataset.set and dataset.rename and dataset.select, `envelopeOptions` for object.envelope.options, `compositeFonts` for type.compositeFonts.set, `addon.pathtools.commonTangents` for addon.pathtools.bridge, `smoothSlider` for object.path.smooth, and `simplifySlider` for object.path.simplify; the dialogs of addon.color.applyNearestSwatch and addon.select.byArtboards have no `key`; smoothSlider and simplifySlider are the sliders over the canvas, with field `level`, and object.path.simplify opens its dialog `object.path.simplify` instead once OK in that dialog keeps the settings (`retain`); addon.arrange.artboardGuides fails when the document has no artboards; Set Fold Angle's `angle` is the selected fold lines' angle, and it is refused while the selection has no fold line it can change; addon.document.floodFillArtboards is refused, with the command's reason, while that command is disabled (for example with no document open); Scale and Transform Each have `corners` and `strokes`, from the preferences, which OK updates; Transform Each opens on the values it was last confirmed with (not `copy`), and its Copy button confirms with `copy: true`; the envelope dialogs start from the selected envelope, Make opens as Reset (`reset: true`) while one is selected; variable.rename opens only while the document has a variable, and dataset.set and dataset.rename only while it has a data set, and otherwise the status bar says why; ui.dialog.set, ui.dialog.confirm and ui.dialog.cancel take the dialog's `id` from ui.inspect, or `top`, not its `key`)",
     ),
     (
         "ui.widthPointEdit",
@@ -2052,7 +2202,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.smoothAuto",
         "Auto-Smooth",
         "",
-        "{} the open Smooth slider (Object › Path › Smooth, the canvas context menu's Smooth… and the Contextual Task Bar's Smooth open it: a canvas popover with slider `level` 0..100, object.path.smooth's level, opening at the level object.path.smooth {auto: true} picks, previewed on the canvas until Enter or a click outside the popover keeps the result, recording one undo step if the paths changed and none otherwise; Escape restores the paths; ui.inspect lists the popover as dialog `smoothSlider` with field `level`, ui.dialog.set moves the slider (refusing a level outside 0..100), ui.dialog.confirm keeps the result as Enter does, and ui.dialog.cancel restores the paths as Escape does) moves to the level object.path.smooth {auto: true} picks and previews it → {level}; an error when the slider isn't open",
+        "{} the open Smooth slider (Object › Path › Smooth, the canvas context menu's Smooth… and the Contextual Task Bar's Smooth open it: a canvas popover with slider `level` 0..100, object.path.smooth's level, opening at 0 (untouched), previewed on the canvas until Enter, Close, or a click outside the popover keeps the result, recording one undo step if the paths changed and none otherwise; Escape restores the paths; ui.inspect lists the popover as dialog `smoothSlider` with field `level`, ui.dialog.set moves the slider (refusing a level outside 0..100), ui.dialog.confirm keeps the result as Enter does, and ui.dialog.cancel restores the paths as Escape does) moves to the adaptive level object.path.smooth {auto: true} picks and previews it → {level}; an error when the slider isn't open",
     ),
     (
         "ui.simplifyMoreOptions",
@@ -2155,7 +2305,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.pdfPresetsDialog",
         "PDF Presets…",
         "",
-        "{selected?: preset name} open Edit → PDF Presets (dialog `pdfPresets`, field `selected`): the built-in presets (read-only) and the saved ones, with the selected one's description and settings. New… and Edit… open the preset editor (ui.pdfPresetDialog); Delete, Import… and Export… run pdf.preset.delete / import / export",
+        "{selected?: preset name, or default (left out: the app's default preset)} open Edit → PDF Presets (dialog `pdfPresets`, field `selected`; a name that no preset has is an error, here and in the field): the built-in presets (read-only) and the saved ones, with the selected one's description and settings. New… and Edit… open the preset editor (ui.pdfPresetDialog); Delete, Import… and Export… run pdf.preset.delete / import / export",
     ),
     (
         "ui.pdfPresetDialog",
@@ -2183,7 +2333,12 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
     ("file.openRecent28", "Open Recent File 28", "", "{}"),
     ("file.openRecent29", "Open Recent File 29", "", "{}"),
     ("file.openRecent30", "Open Recent File 30", "", "{}"),
-    ("file.reveal", "Show in Folder", "", "{} show the document's file in the system file manager (desktop) → {path}"),
+    (
+        "file.reveal",
+        "Show in Folder",
+        "",
+        "{} show the document's file in the system file manager (desktop; not over the control channel or MCP) → {path}",
+    ),
     (
         "file.cancelExport",
         "Cancel Export",
@@ -2200,7 +2355,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "file.cancelSave",
         "Cancel Save",
         "",
-        "{} stop every save running in the background (Background Save) before it replaces its file: the file stays as it was and the document keeps its file and stays modified; a save whose file was already being replaced finishes and is reported as saved → {cancelled: n}",
+        "{} stop every save running in the background (Background Save) before it replaces its file, and any that still compares its file meanwhile: the file stays as it was and the document keeps its file and stays modified; a save whose file was already being replaced finishes and is reported as saved → {cancelled: n}",
     ),
     (
         "file.saveInBackground",
@@ -2236,13 +2391,13 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "links.editOriginal",
         "Edit Original",
         "",
-        "{id?} open the file of linked image `id` (default: the selected linked image) in the system's default app for its type (Links panel, Edit › Edit Original; only a regular file with the extension of a format document.open reads, and not over the control channel or MCP); a placed document's file opens here in a new tab, and saving it updates the documents placing it → {path}; edits saved elsewhere show after links.update",
+        "{id?} open the file of linked image `id` (default: the selected linked image) in the system's default app for its type (Links panel, Edit › Edit Original; only a regular file with the extension of a format document.open reads, and not over the control channel or MCP); a placed document's file opens here in a new tab, and saving it updates the documents placing it → {path} (where the file was found); edits saved elsewhere show after links.update",
     ),
     (
         "links.reveal",
         "Show in Folder",
         "",
-        "{id?} show the file of linked image `id` (default: the selected linked image) in the system's file manager → {path}",
+        "{id?} show the file of linked image or placed document `id` (default: the selected linked image or placed document) in the system's file manager (not over the control channel or MCP) → {path} (where the file was found)",
     ),
     (
         "links.copyInfo",
@@ -2284,7 +2439,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.packageDialog",
         "Package…",
         "Cmd+Alt+Shift+P",
-        "{} open Package for the saved document (dialog `package`: folder, name, copyLinks, linksFolder, relink, copyFonts, report; a document never saved asks to Save As first); OK saves unsaved changes, runs file.package (the web downloads the zip), asking first whether to replace files of the package that are there (dialog `replaceFiles`), and offers file.showPackage",
+        "{} open Package for the saved document (dialog `package`: folder, name, copyLinks, linksFolder, relink, copyFonts, report; a document never saved asks to Save As first); OK saves unsaved changes, asking first when another app changed the document's file, when the save would replace files beside the document or when replacing the document's file loses what opening it left out (the package follows the save that the answer goes on with, and Cancel makes none), runs file.package (the web downloads the zip), asking first whether to replace files of the package that are there (dialog `replaceFiles`), and offers file.showPackage",
     ),
     (
         "ui.action.rename",
@@ -2531,7 +2686,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.printPresetsDialog",
         "Print Presets…",
         "",
-        "{selected?: preset name} open Edit → Print Presets (dialog `printPresets`, field `selected`): [Default] (protected) and the saved presets, with how the selected one differs from [Default]. New… and Edit… open the preset editor (ui.printPresetDialog); Delete, Import… and Export… run print.presets.delete / import / export",
+        "{selected?: preset name, or default (left out: [Default])} open Edit → Print Presets (dialog `printPresets`, field `selected`; a name that no preset has is an error, here and in the field): [Default] (protected) and the saved presets, with how the selected one differs from [Default]. New… and Edit… open the preset editor (ui.printPresetDialog); Delete, Import… and Export… run print.presets.delete / import / export",
     ),
     (
         "ui.printPresetDialog",
@@ -2591,7 +2746,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "imageTrace.cancelRuns",
         "Cancel Image Trace",
         "",
-        "{} stop every Image Trace running in the background (its progress window's Cancel): it stops at its next colour and changes nothing, but one that downloads AI Enlarge's file stops the download only and traces the image at its own size → {cancelled: n}",
+        "{} stop every Image Trace running in the background (its progress window's Cancel): it stops at its next colour and changes nothing → {cancelled: n}",
     ),
     (
         "imageTrace.hideRuns",
@@ -2615,7 +2770,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.runInstalledScript",
         "Run Script",
         "",
-        "{path: a script's path as script.listInstalled gives it} run a script of the Scripts folder, as its File › Scripts item does (script.run with installed reads the file once, checks it again and runs that text, so its #include lines and $.evalFile read in the folder that read found), without the warning Other Script… shows; a file that is no longer a .js, .mjs or .jsx file in the folder or a subfolder at most 4 levels below it, or that is or lies behind a link or is hidden, is not run, and the menu's listing is read again; with Preferences › General › Run Startup Scripts on, the startup scripts run first (script.startup.run) and script.run's reply also holds `startup`, script.startup.run's reply; while a startup script runs before it the reply is {running: true, queued: true}, and a later failure to start shows in the status bar",
+        "{path: a script's path as script.listInstalled gives it | script: its path below the Scripts folder with / between the folders, as its menu item, its shortcut and its toolbar button give it} run a script of the Scripts folder, as its File › Scripts item does (script.run with installed reads the file once, checks it again and runs that text, so its #include lines and $.evalFile read in the folder that read found), without the warning Other Script… shows; a file that is no longer a .js, .mjs or .jsx file in the folder or a subfolder at most 4 levels below it, or that is or lies behind a link or is hidden, is not run, and the menu's listing is read again; with Preferences › General › Run Startup Scripts on, the startup scripts run first (script.startup.run) and script.run's reply also holds `startup`, script.startup.run's reply; while a startup script runs before it the reply is {running: true, queued: true}, and a later failure to start shows in the status bar",
     ),
     (
         "ui.checkScript",
@@ -2633,7 +2788,7 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "ui.perspectivePresetsDialog",
         "Perspective Grid Presets…",
         "",
-        "{selected?} open Edit › Perspective Grid Presets (dialog `perspectiveGridPresets`, field `selected`): New… and Edit… open the preset editor (dialog `perspectiveGrid`, `name` the preset's name), whose OK runs perspective.presets.save and comes back; Delete, Import… and Export… run perspective.presets.*",
+        "{selected?: preset name (default the first built-in view)} open Edit › Perspective Grid Presets (dialog `perspectiveGridPresets`, field `selected`; a name that no preset has is an error, here and in the field): New… and Edit… open the preset editor (dialog `perspectiveGrid`, `name` the preset's name), whose OK runs perspective.presets.save and comes back; Delete, Import… and Export… run perspective.presets.*",
     ),
     (
         "ui.savePerspectivePreset",
@@ -2755,5 +2910,5 @@ pub const UI_COMMANDS: &[(&str, &str, &str, &str)] = &[
         "",
         "{} open the Find and Replace dialog (Edit › Find and Replace…; listed last in ui.inspect's `dialogs`, with key null; fields and buttons as ui.paramDialog with edit.findReplace)",
     ),
-    ("ui.retype", "Retype", "", "{} open the Retype panel (Window › Retype) or start Retype"),
+    ("ui.retype", "Retype", "", "{} open the Retype panel (Retype in the Window menu) or start Retype"),
 ];

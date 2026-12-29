@@ -40,6 +40,9 @@ fn damaged_files_are_refused_with_a_message() {
     let mut far = rgb.clone();
     far[512..516].copy_from_slice(&u32::MAX.to_le_bytes());
     assert_eq!(message(&far), short, "a pointer past the end of the file");
+    let mut inside = rgb.clone();
+    inside[512..516].copy_from_slice(&512u32.to_le_bytes());
+    assert_eq!(message(&inside), data, "a pointer into the table of pointers");
     // A refused open leaves the active document as it was.
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 100, "height": 50})).unwrap();

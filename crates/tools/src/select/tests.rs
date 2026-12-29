@@ -37,6 +37,44 @@ fn double_click_isolates_a_live_blend_when_enabled() {
     }
 }
 
+/// A press of the Selection tool on empty canvas starts no selection of the clipping path of a layer
+/// whose Exclude and Transform effects draw the art elsewhere, also where the clipping path is
+/// stored. A press on the drawn result selects the object it is drawn from. A selected object is not
+/// held by the part of it that the clipping path would hide without the effects.
+#[test]
+fn a_press_on_empty_canvas_leaves_the_clipping_path_of_a_moved_layer_alone() {
+    use vectorcraft_doc::{Appearance, Effect, Node};
+    vectorcraft_doc::hit::set_drawn_art(vectorcraft_effects::preview::drawn_art);
+    let mut d = Document::new(500.0, 500.0);
+    let layer = d.layers[0].id;
+    let (mask, art) = (d.alloc_id(), d.alloc_id());
+    let square = |x0: f64, x1: f64| craft_geom::shapes::rectangle(Rect::new(x0, 100.0, x1, 200.0));
+    d.insert(Some(layer), 0, Node::path(mask, square(100.0, 160.0), Appearance::default())).unwrap();
+    d.insert(Some(layer), 1, Node::path(art, square(100.0, 200.0), Appearance::default_art())).unwrap();
+    let n = d.node_mut(layer).unwrap();
+    n.set_clips(true);
+    let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+    n.appearance.effects.extend([effect("pathfinder.exclude", json!({})), effect("distort.transform", json!({"moveH": 200}))]);
+    let (mut s, p) = (Selection::default(), paint());
+    // The ids of the `select.set` that a press at `x` runs.
+    let pressed = |d: &Document, s: &Selection, x: f64| {
+        let actions = SelectionTool::default().pointer(&cx(d, s, &p), &ev(PointerKind::Down, x, 150.0));
+        actions.iter().find_map(|a| match a {
+            Action::Exec(c, v) if c == "select.set" => Some(v["ids"].clone()),
+            _ => None,
+        })
+    };
+    // Exclude leaves the art from 160 to 200, which the Transform effect draws from 360 to 400.
+    let ids = |id: NodeId| Some(json!([id.0]));
+    assert_eq!([100.0, 160.0].map(|x| pressed(&d, &s, x)), [None, None], "the stored outline");
+    assert_eq!(pressed(&d, &s, 380.0), ids(art), "the drawn result");
+    s.set([art]);
+    assert_eq!(selected_hidden_at(&d, Point::new(180.0, 150.0), cx(&d, &s, &p).selection_hit_options(), &s.objects), None);
+    s.clear();
+    d.node_mut(layer).unwrap().appearance.effects.iter_mut().for_each(|e| e.visible = false);
+    assert_eq!(pressed(&d, &s, 160.0), ids(mask), "the plain clipping layer");
+}
+
 /// While an opacity mask is edited, a press on a selected Shaper original shape moves it, over the
 /// art the group shows and over a part of the shape the group does not show. A press on an original
 /// shape that is not selected selects the Shaper Group or starts a marquee, as before.
@@ -3894,6 +3932,13 @@ fn marquee_selects_only_guide() {
         a,
         vec![Action::Exec("select.set".into(), json!({"ids": []})), Action::Exec("guide.select".into(), json!({"indexes": [0], "toggle": true})),]
     );
+    // Past the drawing area edge, a marquee over the guide's extended line does not select it.
+    let da = d.drawing_area();
+    let mut t2 = SelectionTool::default();
+    t2.pointer(&cx, &ev(PointerKind::Down, 10.0, da.y1 + 50.0));
+    t2.pointer(&cx, &ev(PointerKind::Drag, 30.0, da.y1 + 100.0));
+    let outside = t2.pointer(&cx, &ev(PointerKind::Up, 30.0, da.y1 + 100.0));
+    assert_eq!(outside, vec![Action::Exec("select.set".into(), json!({"ids": []}))]);
 }
 
 #[test]
@@ -4175,6 +4220,33 @@ fn a_bounding_box_rotation_snaps_to_angle_ticks_with_the_preference_on() {
     }
 }
 
+/// #973: a bounding-box rotation takes Shift's step from Smart Guides › Shift Step While Rotating, with Smart Guides off
+/// too, and its ticks from Angle Tick Step. A step that does not divide a full turn stops at the same turn either way
+/// round, however the pointer got there.
+#[test]
+fn a_bounding_box_rotation_turns_in_the_steps_of_the_preferences() {
+    let (d, id) = doc_with_rect();
+    let mut s = Selection::default();
+    s.add(id);
+    let p = paint();
+    let shift = Mods { shift: true, ..Mods::default() };
+    for (step, deg, want) in [(45.0, 31.0, 45.0), (15.0, 31.0, 30.0), (15.0, -98.0, -105.0), (50.0, 179.0, 150.0), (50.0, -179.0, -150.0)] {
+        for smart_guides in [true, false] {
+            let c = ToolContext { rotation_shift_step: step, smart_guides, ..cx(&d, &s, &p) };
+            let (turn, ticks, _) = box_turn(&c, deg, shift);
+            assert!((turn - want).abs() < 1e-9, "{step}° steps, {deg}°: {turn}");
+            assert_eq!(ticks, 0);
+        }
+    }
+    // 21° is near a tick at 5° steps, and at 15° steps between two.
+    for (step, deg, want, count) in [(5.0, 21.0, 20.0, 72), (15.0, 31.0, 30.0, 24), (15.0, 21.0, 21.0, 24), (50.0, 151.0, 150.0, 7)] {
+        let c = ToolContext { rotation_angle_ticks: true, rotation_tick_step: step, ..cx(&d, &s, &p) };
+        let (turn, ticks, _) = box_turn(&c, deg, Mods::default());
+        assert!((turn - want).abs() < 1e-9, "ticks every {step}°, {deg}°: {turn}");
+        assert_eq!(ticks, count, "ticks every {step}°");
+    }
+}
+
 /// Cmd/Ctrl pressed during a bounding-box rotation suspends snapping to the angle ticks.
 #[test]
 fn cmd_pressed_during_a_bounding_box_rotation_suspends_angle_snapping() {
@@ -4352,6 +4424,82 @@ fn move_follows_the_while_moving_option() {
     assert!(Targets::for_move(&pixels, &pixels.selection.objects).snap_back(None, Vec2::new(1.0, 1.0), pixels.snap_tol()).is_none());
 }
 
+#[test]
+fn a_move_snaps_to_its_neighbors_only_when_copying() {
+    use vectorcraft_doc::{Appearance, Node};
+
+    let (mut d, id) = doc_with_rect();
+    // The center of the default page, (250, 250), is 1 pt from where the move puts the center of the selection.
+    d.artboards[0].rect = Rect::new(0.0, 0.0, 1000.0, 1000.0);
+    let neighbor = d.alloc_id();
+    let path = craft_geom::shapes::rectangle(Rect::new(200.0, 200.0, 300.0, 300.0));
+    d.insert(Some(d.layers[0].id), 1, Node::path(neighbor, path, Appearance::default_art())).unwrap();
+    let mut s = Selection::default();
+    s.set([id]);
+    let p = paint();
+    let smart = ToolContext { snap_moved_nearest: false, snap_moved_tangent: false, ..cx(&d, &s, &p) };
+    let point = ToolContext { smart_guides: false, ..smart };
+    let held = Point::new(200.0, 200.0);
+    let by = Vec2::new(99.0, 99.0);
+    for context in [&smart, &point] {
+        let mut snap = MoveSnap::with_neighbors(context, false, vec![neighbor]);
+        assert_eq!(snap.snap(context, held, by, false), (by, vec![]));
+        assert_eq!(snap.snap(context, held, by, true).0, Vec2::new(100.0, 100.0));
+    }
+}
+
+/// A neighbor that a command locks during the move no longer moves, so the move snaps to it, until it is unlocked.
+#[test]
+fn a_move_snaps_to_a_neighbor_locked_on_the_way() {
+    use vectorcraft_doc::{Appearance, Node};
+
+    let (mut d, id) = doc_with_rect();
+    // The center of the default page, (250, 250), is 1 pt from where the move puts the center of the selection.
+    d.artboards[0].rect = Rect::new(0.0, 0.0, 1000.0, 1000.0);
+    let neighbor = d.alloc_id();
+    let path = craft_geom::shapes::rectangle(Rect::new(200.0, 200.0, 300.0, 300.0));
+    d.insert(Some(d.layers[0].id), 1, Node::path(neighbor, path, Appearance::default_art())).unwrap();
+    let mut locked = d.clone();
+    locked.node_mut(neighbor).unwrap().locked = true;
+    let mut s = Selection::default();
+    s.set([id]);
+    let p = paint();
+    let smart = ToolContext { snap_moved_nearest: false, snap_moved_tangent: false, ..cx(&d, &s, &p) };
+    let point = ToolContext { smart_guides: false, ..smart };
+    let (held, by) = (Point::new(200.0, 200.0), Vec2::new(99.0, 99.0));
+    for context in [&smart, &point] {
+        let mut snap = MoveSnap::with_neighbors(context, false, vec![neighbor]);
+        for (revision, doc, to) in [(1, &d, by), (2, &locked, Vec2::new(100.0, 100.0)), (3, &d, by)] {
+            let now = ToolContext { doc, interaction_doc: Some(doc), interaction_base: Some((&s, revision)), ..*context };
+            assert_eq!(snap.snap(&now, held, by, false).0, to, "revision {revision}");
+        }
+    }
+}
+
+/// A shape that changes with the move is no object to space the selection evenly with either: 21 pt after a square
+/// that stands 20 pt after another, the selection goes to 20 pt only when that square stays.
+#[test]
+fn a_move_is_not_spaced_evenly_with_a_neighbor_that_moves_too() {
+    use vectorcraft_doc::{Appearance, Document, Node};
+
+    let mut d = Document::new(500.0, 500.0);
+    let [_, neighbor, id] = [(20.0, 300.0), (80.0, 300.0), (271.0, 311.0)].map(|(x, y)| {
+        let id = d.alloc_id();
+        let path = craft_geom::shapes::rectangle(Rect::new(x, y, x + 40.0, y + 40.0));
+        d.insert(Some(d.layers[0].id), 0, Node::path(id, path, Appearance::default_art())).unwrap();
+        id
+    });
+    let mut s = Selection::default();
+    s.set([id]);
+    let p = paint();
+    let c = ToolContext { spacing_guides: true, snap_moved_nearest: false, snap_moved_tangent: false, ..cx(&d, &s, &p) };
+    let (held, by, even) = (Point::new(285.0, 325.0), Vec2::new(-130.0, 0.0), Vec2::new(-131.0, 0.0));
+    assert_eq!(MoveSnap::new(&c).snap(&c, held, by, false).0, even, "the square stays");
+    let mut snap = MoveSnap::with_neighbors(&c, false, vec![neighbor]);
+    assert_eq!(snap.snap(&c, held, by, false), (by, vec![]), "the square moves too");
+    assert_eq!(snap.snap(&c, held, by, true).0, even, "a copy leaves the square");
+}
+
 /// A moved selection lines up with a guide object, and the point it is held by lands on its anchors
 /// and edges, until the guides are hidden, before the move or during it: with Smart Guides or Snap
 /// to Point, moved or copied, freely or along Shift's line.
@@ -4391,12 +4539,16 @@ fn a_move_leaves_hidden_guide_objects_alone() {
     assert_eq!(snap.snap_along(&smart, held, level, false).0, Vec2::new(210.0, 0.0));
     assert_eq!(snap.snap_along(&guides_hidden(&smart), held, level, false), (level, vec![]));
     assert_eq!(snap.snap_along(&smart, held, level, false).0, Vec2::new(210.0, 0.0));
+    // A ruler guide pulls while it shows, locked or not, freely and along Shift's line.
     let towards_ruler = Vec2::new(449.0, 0.0);
     for shown in [&smart, &points] {
+        let locked = ToolContext { guides: false, ..*shown };
         let mut snap = MoveSnap::new(shown);
-        assert_eq!(snap.snap(shown, held, towards_ruler, false).0.x, 450.0);
-        assert_eq!(snap.snap(&guides_hidden(shown), held, towards_ruler, false).0.x, towards_ruler.x);
-        assert_eq!(snap.snap(shown, held, towards_ruler, false).0.x, 450.0);
+        for (c, x) in [(shown, 450.0), (&guides_hidden(shown), towards_ruler.x), (&locked, 450.0)] {
+            assert_eq!(snap.snap(c, held, towards_ruler, false).0.x, x);
+            assert_eq!(snap.snap_along(c, held, towards_ruler, false).0.x, x);
+        }
+        assert_eq!(MoveSnap::new(&locked).snap(&locked, held, towards_ruler, false).0.x, 450.0, "locked before the move");
     }
 }
 
@@ -4434,6 +4586,11 @@ fn handle_drag_snaps_to_anchors_and_ruler_guides_with_snap_to_point() {
     // Smart Guides on: the ruler guide, 2.5 px away, pulls the side too.
     let r = drag(&cx(&d, &s, &p), (200.0, 150.0), (233.0, 150.0));
     assert!(near(r, Rect::new(100.0, 100.0, 230.5, 200.0)), "{r:?}");
+    // Lock Guides leaves it pulling, and hiding the guides does not.
+    let r = drag(&ToolContext { guides: false, ..off }, (200.0, 150.0), (231.5, 150.0));
+    assert!(near(r, Rect::new(100.0, 100.0, 230.5, 200.0)), "locked: {r:?}");
+    let r = drag(&guides_hidden(&off), (200.0, 150.0), (231.5, 150.0));
+    assert!(near(r, Rect::new(100.0, 100.0, 231.5, 200.0)), "hidden: {r:?}");
 }
 
 /// #1745: Cmd/Ctrl pressed during a handle drag suspends its snapping while it is down, as for a
@@ -5826,6 +5983,117 @@ fn a_clipped_shadow_is_hit_inside_the_clipping_path_wherever_it_lies() {
         assert_eq!(node.clipping_path_index(), Some(index));
         assert!(raster_coverage(&c, node, Point::new(280.0, 150.0), &mut 100, &mut |_| None), "the shadow inside, {at:?}");
         assert!(!raster_coverage(&c, node, Point::new(330.0, 150.0), &mut 100, &mut |_| None), "the shadow outside, {at:?}");
+    }
+}
+
+/// The margin of a Rasterize image that a Transform effect turns is where the image is drawn, for an
+/// object alone and in a group whose Transform effect moves it by 10 pt: the corners of the turned square
+/// of an unclipped image on white. Clipping to the circle clears those corners. An image without a
+/// background paints only the art, its wide stroke included, which is no margin.
+#[test]
+fn selection_edge_raster_margin_follows_a_placed_image() {
+    use vectorcraft_doc::{Appearance, Effect, Node};
+    let effect = |id: &str, params: Value| Effect { id: id.into(), params, visible: true };
+    for (background, clipping_mask, grouped) in
+        [("white", false, false), ("white", false, true), ("white", true, false), ("transparent", false, false), ("transparent", false, true)]
+    {
+        let mut d = Document::new(400.0, 400.0);
+        let mut id = d.alloc_id();
+        let mut n = Node::path(id, craft_geom::shapes::ellipse(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art());
+        let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": background, "clippingMask": clipping_mask});
+        n.appearance.effects = vec![effect("rasterize", raster), effect("distort.transform", json!({"rotate": 45}))];
+        if background == "transparent" {
+            n.appearance.stroke_mut().unwrap().width = 20.0;
+        }
+        if grouped {
+            id = d.alloc_id();
+            n = Node::group(id, vec![std::sync::Arc::new(n)]);
+            n.appearance.effects.push(effect("distort.transform", json!({"moveH": 10})));
+        }
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let (mut s, paint) = (Selection::default(), paint());
+        s.set([id]);
+        let c = cx(&d, &s, &paint);
+        let center = Point::new(if grouped { 160.0 } else { 150.0 }, 150.0);
+        // The unclipped white image reaches 51 pt from the center on each side and 72 pt to each corner. The circle
+        // with the wide stroke reaches 60 pt.
+        let cases = match background {
+            "white" => [((65.0, 0.0), !clipping_mask, "a corner of the image"), ((55.0, 30.0), false, "beside a side of the image")],
+            _ => [((58.0, 10.0), false, "the stroke"), ((65.0, 0.0), false, "beside the stroke")],
+        };
+        for (at, over, what) in cases {
+            assert_eq!(over_raster_margin(&c, center + Vec2::from(at)), over, "{background}, clipped {clipping_mask}, grouped {grouped}: {what}");
+        }
+        if !grouped {
+            // In the strip that shears, right of the object's own box.
+            let b = OrientedBox::aligned(Rect::new(100.0, 100.0, 200.0, 200.0));
+            let shears = |y: f64| shear_edge(&c, &b, Point::new(208.0, y), Mods::default()).is_some();
+            assert_eq!(shears(160.0), background == "transparent" || clipping_mask, "{background}, clipped {clipping_mask}: on the image");
+            assert!(shears(180.0), "{background}: beside the image");
+        }
+    }
+}
+
+/// The Drop Shadow of an object falls from the moved image of one fill and from the other fill where it
+/// is, and the space between them and between their shadows is no margin.
+#[test]
+fn selection_edge_raster_margin_keeps_the_parts_around_a_placed_image() {
+    use vectorcraft_doc::{Appearance, Effect, Node};
+    let effect = |id: &str, params: Value| Effect { id: id.into(), params, visible: true };
+    let mut d = Document::new(400.0, 400.0);
+    let id = d.alloc_id();
+    let mut n = Node::path(id, craft_geom::shapes::rectangle(Rect::new(100.0, 100.0, 120.0, 120.0)), Appearance::default_art());
+    let fill = n.appearance.items[0].clone();
+    let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "white"});
+    let mut image = fill.clone();
+    image.effects_mut().extend([effect("rasterize", raster), effect("distort.transform", json!({"moveH": 60}))]);
+    n.appearance.items = vec![fill, image];
+    n.appearance.effects = vec![effect("stylize.dropShadow", json!({"x": 0, "y": 50, "blur": 0}))];
+    d.insert(Some(d.layers[0].id), 0, n).unwrap();
+    let (mut s, paint) = (Selection::default(), paint());
+    s.set([id]);
+    let c = cx(&d, &s, &paint);
+    for (at, over, what) in [
+        ((170.0, 110.0), false, "the image, in the box of the art"),
+        ((170.0, 160.0), true, "the shadow of the image"),
+        ((110.0, 160.0), true, "the shadow of the fill"),
+        ((140.0, 110.0), false, "between them"),
+        ((140.0, 160.0), false, "between the shadows"),
+    ] {
+        assert_eq!(over_raster_margin(&c, Point::from(at)), over, "{what}");
+    }
+}
+
+/// The Drop Shadow of a turned image without a background falls from its wide stroke, and with Create
+/// Clipping Mask only from what the image keeps inside the path.
+#[test]
+fn selection_edge_raster_margin_clips_the_shadow_of_a_placed_image() {
+    use vectorcraft_doc::{Appearance, Effect, Node};
+    let effect = |id: &str, params: Value| Effect { id: id.into(), params, visible: true };
+    for clipping_mask in [false, true] {
+        let mut d = Document::new(400.0, 400.0);
+        let id = d.alloc_id();
+        let mut n = Node::path(id, craft_geom::shapes::ellipse(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art());
+        n.appearance.stroke_mut().unwrap().width = 40.0;
+        let raster = json!({"useDocumentResolution": false, "resolution": 72, "background": "transparent", "clippingMask": clipping_mask});
+        n.appearance.effects = vec![
+            effect("rasterize", raster),
+            effect("distort.transform", json!({"rotate": 45})),
+            effect("stylize.dropShadow", json!({"x": 0, "y": 100, "blur": 0})),
+        ];
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        let (mut s, paint) = (Selection::default(), paint());
+        s.set([id]);
+        let c = cx(&d, &s, &paint);
+        // The shadow is around (150, 250). The path reaches 50 pt from there, and its stroke 70 pt.
+        for (at, over, what) in [
+            ((190.0, 250.0), true, "the shadow of the fill"),
+            ((210.0, 250.0), !clipping_mask, "the shadow of the stroke, beside the path"),
+            ((190.0, 290.0), !clipping_mask, "the shadow of the stroke, in the corner of the path's box"),
+            ((205.0, 305.0), false, "outside the shadow"),
+        ] {
+            assert_eq!(over_raster_margin(&c, Point::from(at)), over, "clipped {clipping_mask}: {what}");
+        }
     }
 }
 

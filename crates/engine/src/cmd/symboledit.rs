@@ -11,7 +11,7 @@
 //! Symbol editing is not entered while a pattern or an opacity mask is edited, and neither of those
 //! is entered while a symbol is edited.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use craft_geom::{Affine, Point};
@@ -20,7 +20,7 @@ use vectorcraft_doc::symbol_overrides::SymbolOverride;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection, SymbolEdit, SymbolRegistration, TextKind, TextObject, TypeFragment};
 
 use super::brushsym::{fit_parts, natural_size, place_xf};
-use super::{EngineError, Result, Session, bad, number_or, object_param, ok, str_param};
+use super::{EngineError, Result, Session, bad, number_or, object_param, ok};
 
 /// The name of the undo step that enters symbol editing mode.
 const ENTER: &str = "Edit Symbol";
@@ -32,10 +32,11 @@ pub(crate) const MAX_RETURNS: usize = 32;
 /// The symbol instances among the selected objects, members of selected groups included.
 fn selected_instances(st: &crate::DocState) -> Vec<NodeId> {
     let mut out = vec![];
+    let mut seen = HashSet::new();
     for id in &st.selection.objects {
         if let Some(n) = st.doc.node(*id) {
             n.walk(&mut |c| {
-                if matches!(c.kind, NodeKind::SymbolInstance { .. }) && !out.contains(&c.id) {
+                if matches!(c.kind, NodeKind::SymbolInstance { .. }) && seen.insert(c.id) {
                     out.push(c.id);
                 }
             });
@@ -63,6 +64,7 @@ fn editing_xf(d: &Document, name: &str, xf: Affine) -> Affine {
 /// Enter symbol editing mode (`symbol.edit`).
 pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.edit";
+    let (named, artboard) = (super::recorded_text(p, "name", C)?, super::recorded_index(p, "artboard", C)?.unwrap_or(0));
     let st = s.doc()?;
     if st.doc.mask_edit.is_some() {
         return Err(bad(C, "stop editing the opacity mask first"));
@@ -70,6 +72,7 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
     if st.doc.pattern_edit.is_some() {
         return Err(bad(C, "finish editing the pattern first"));
     }
+    let view_center = super::optional_point(p, "viewCenter", C)?;
     let ids = super::ids_param(p, "ids", C)?;
     let given = object_param(p, "id", C)?.map(|i| vec![i]).or_else(|| ids.filter(|v| !v.is_empty()));
     let (name, xf, instance) = match given {
@@ -85,10 +88,10 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => {
             // Refused while an object of a dynamic instance's art is selected, unless `name` is given.
-            if str_param(p, "name").is_none() && st.selection.symbol_part.is_some() {
+            if named.is_none() && st.selection.symbol_part.is_some() {
                 return Err(super::brushsym::part_only());
             }
-            let picked = if str_param(p, "name").is_some() { vec![] } else { selected_instances(st) };
+            let picked = if named.is_some() { vec![] } else { selected_instances(st) };
             let symbols: Vec<(String, Affine)> = picked.iter().filter_map(|id| instance_of(&st.doc, *id)).collect();
             match symbols.first() {
                 Some((first, xf)) => {
@@ -99,15 +102,14 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 None => {
                     let d = &st.doc;
-                    let name = match str_param(p, "name") {
+                    let name = match named {
                         Some(n) if d.symbols.iter().any(|x| x.name == n) => d.base_symbol(n).to_string(),
                         Some(n) => return Err(bad(C, format!("no symbol named `{n}`"))),
                         None => super::brushsym::current_symbol(d).ok_or_else(|| EngineError::Other("the document has no symbols".into()))?,
                     };
-                    let artboard = p.get("artboard").and_then(Value::as_u64).map_or(0, super::index);
                     let center = match d.artboards.get(artboard).or(d.artboards.first()) {
                         Some(a) => a.rect.center(),
-                        None => super::point_param(p, "viewCenter").unwrap_or(Point::ZERO),
+                        None => view_center.unwrap_or(Point::ZERO),
                     };
                     let at = Point::new(number_or(p, "x", center.x, C)?, number_or(p, "y", center.y, C)?);
                     (name.clone(), place_xf(at, natural_size(d, &name), SymbolRegistration::CENTER), None)
@@ -502,6 +504,44 @@ fn follow_paths(overrides: &mut Vec<SymbolOverride>, old: (&[Arc<Node>], bool), 
     });
 }
 
+/// The symbol instances of a symbol's art whose own art took their place, under their ids, in an edit
+/// of that art, each with its path in the art before it. `old`, `new` and `root_kept` are those of
+/// [`follow_paths`].
+fn expanded_instances(old: (&[Arc<Node>], bool), new: &[Arc<Node>], root_kept: bool) -> Vec<(Vec<u32>, Arc<Node>)> {
+    fn collect(nodes: &[Arc<Node>], at: &mut Vec<u32>, out: &mut Vec<(Vec<u32>, Arc<Node>)>) {
+        for (i, n) in (0_u32..).zip(nodes) {
+            at.push(i);
+            match &n.kind {
+                NodeKind::SymbolInstance { .. } => out.push((at.clone(), n.clone())),
+                NodeKind::Group { .. } | NodeKind::Layer { .. } => collect(n.children().map_or(&[], Vec::as_slice), at, out),
+                _ => {}
+            }
+            at.pop();
+        }
+    }
+    let mut found = vec![];
+    collect(old.0, &mut vec![], &mut found);
+    if found.is_empty() {
+        return found;
+    }
+    let mut art = HashSet::new();
+    for n in new {
+        n.walk(&mut |m| {
+            if !matches!(m.kind, NodeKind::SymbolInstance { .. }) {
+                art.insert(m.id);
+            }
+        });
+    }
+    found.retain(|(_, n)| root_kept || art.contains(&n.id));
+    if !old.1 {
+        // The one object is the art's root.
+        for (path, _) in &mut found {
+            path.remove(0);
+        }
+    }
+    found
+}
+
 /// Whether `n` or its subtree (opacity masks included) holds an instance of one of the symbols
 /// `names` with appearance changes.
 fn holds_changed_instance(n: &Node, names: &[String]) -> bool {
@@ -547,11 +587,12 @@ pub(crate) fn follow_art_change(d: &mut Document, name: &str, old: &Arc<Node>) {
 
 /// Each instance's appearance changes to objects of symbol `name`'s art follow those objects
 /// through an edit of the editing layer (see [`follow_paths`]), and keep only the changes the art
-/// still draws ([`fit_parts`]). That covers the instances on the layers and in the art of the
-/// document's other symbols, graph designs, pattern tiles (the tiles pattern editing's Cancel puts
-/// back included) and brushes, opacity-mask art included. The editing layer holds no instance of
-/// the symbol, since [`sync`] refuses one. The instances of the symbol's variants and the variants'
-/// replaced nested instances follow the objects too.
+/// still draws ([`fit_parts`]). A fill on a nested instance that the edit expanded becomes a tint of
+/// its art ([`vectorcraft_doc::symbol_overrides::follow_expanded`]). That covers the instances on the
+/// layers and in the art of the document's other symbols, graph designs, pattern tiles (the tiles
+/// pattern editing's Cancel puts back included) and brushes, opacity-mask art included.
+/// The editing layer holds no instance of the symbol, since [`sync`] refuses one. The instances of the
+/// symbol's variants and the variants' replaced nested instances follow the objects too.
 fn follow_objects(d: &mut Document, name: &str, old: (&[Arc<Node>], bool), new: (&[Arc<Node>], bool), root_kept: bool) {
     for (variant, mut v) in d.symbol_variants().into_iter().filter(|(_, v)| v.of == name) {
         let before = v.swaps.clone();
@@ -567,7 +608,11 @@ fn follow_objects(d: &mut Document, name: &str, old: (&[Arc<Node>], bool), new: 
     }
     let names = d.symbol_family(name);
     let art = d.symbols.iter().find(|s| s.name == name).filter(|s| s.dynamic).map(|s| s.art.clone());
+    let expanded = expanded_instances(old, new.0, root_kept);
     let mut follow = |o: &mut Vec<SymbolOverride>| {
+        for (path, inst) in &expanded {
+            vectorcraft_doc::symbol_overrides::follow_expanded(o, path, inst);
+        }
         follow_paths(o, old, new, root_kept);
         match &art {
             Some(art) => fit_parts(o, art),

@@ -480,6 +480,37 @@ pub fn t(s: &str) -> &str {
     tr(current(), s)
 }
 
+/// The name of a tool in the UI. A plug-in's name is verbatim, with a localized marker when
+/// its catalog label has one or when it matches a localized built-in label.
+pub fn tool_name(lang: Lang, t: &vectorcraft_tools::ToolInfo) -> Cow<'static, str> {
+    tool_name_in(i18n(), lang, t)
+}
+
+fn tool_name_in<'a>(catalog: &'a I18n, lang: Lang, t: &vectorcraft_tools::ToolInfo) -> Cow<'a, str> {
+    use vectorcraft_tools::plugin_tool::{SUFFIX, plugin_id};
+    if plugin_id(t.id).is_none() {
+        return Cow::Borrowed(catalog.t(lang, t.label));
+    }
+    if t.label == t.id {
+        return Cow::Borrowed(t.id);
+    }
+    let marked = |name| Cow::Owned(fmt(catalog.t(lang, tl_later!("{name} (Plug-in)")), &[("name", name)]));
+    if let Some(name) = t.label.strip_suffix(SUFFIX) {
+        return marked(name);
+    }
+    let name = t.label.to_lowercase();
+    let taken = vectorcraft_tools::catalog::all_tools().any(|b| catalog.t(lang, b.label).to_lowercase() == name);
+    if taken { marked(t.label) } else { Cow::Borrowed(t.label) }
+}
+
+/// The status bar shortens English built-in tool names.
+pub(crate) fn status_tool_name(lang: Lang, t: &vectorcraft_tools::ToolInfo) -> Cow<'static, str> {
+    if lang == Lang::EN && vectorcraft_tools::plugin_tool::plugin_id(t.id).is_none() {
+        return Cow::Borrowed(t.label.trim_end_matches(" Tool"));
+    }
+    tool_name(lang, t)
+}
+
 /// The words of the native Replace question that a Save panel asks over an existing file, in the
 /// current language.
 #[cfg(not(target_arch = "wasm32"))]
@@ -670,6 +701,16 @@ fn message_whole(catalog: &I18n, lang: Lang, s: &str) -> String {
     })
 }
 
+/// The text a queued message shows in `lang`: VectorCraft's own is a [`message`], and the text of `app.toast` shows
+/// as it was given.
+pub(crate) fn toast_text(lang: Lang, toast: vectorcraft_engine::cmd::toast::Toast) -> String {
+    toast_text_in(i18n(), lang, toast)
+}
+
+fn toast_text_in(catalog: &I18n, lang: Lang, toast: vectorcraft_engine::cmd::toast::Toast) -> String {
+    if toast.translated { message_in(catalog, lang, &toast.message) } else { toast.message }
+}
+
 /// A note the status bar lists: a [`message`], or a UI label on its own, such as a feature a paste
 /// dropped. A label shows by its exact message row, else by its plain row. The name in
 /// [`crate::sysclip::UNKNOWN_FEATURE`] stays as it is, even when it reads like a message.
@@ -820,6 +861,20 @@ fn text_item_losses(catalog: &I18n, lang: Lang, value: &str) -> Option<String> {
     localized_list(catalog, lang, &entries?, "{0} and {1}")
 }
 
+/// The catalog context of the page box names in a Crop To menu. The plain rows of "Crop", "Trim" and
+/// "Art" name the Pathfinder operations and artwork.
+const PAGE_BOX_CONTEXT: &str = "page-box";
+
+/// The name of a PDF page box in the current language: its `page-box` row, or English without one.
+pub(crate) fn page_box_name(page_box: vectorcraft_pdf::CropTo) -> &'static str {
+    page_box_name_in(i18n(), current(), page_box)
+}
+
+fn page_box_name_in(catalog: &I18n, lang: Lang, page_box: vectorcraft_pdf::CropTo) -> &str {
+    let name = page_box.label();
+    catalog.get(lang, PAGE_BOX_CONTEXT, name).unwrap_or(name)
+}
+
 /// `entries`, already in `lang`, joined with the catalog's list rows. A missing row joins with a comma, and
 /// before the last entry with `end`.
 fn localized_list(catalog: &I18n, lang: Lang, entries: &[String], end: &str) -> Option<String> {
@@ -931,6 +986,12 @@ pub(crate) fn msg_print_parts(parts: &[String]) -> String {
 /// Translate an export status and its file-manager error with one status-bar cache entry.
 pub(crate) fn msg_with_reveal_error(status: &str, error: &str) -> String {
     remembered(&[status, error], |lang| format!("{} ({})", message(lang, status), message(lang, error)))
+}
+
+/// Translate a Create Font error for the status bar as the window does, on one line.
+pub(crate) fn msg_font_error(error: &str) -> String {
+    static LAST: LastMessage = Mutex::new(None);
+    remembered_in(&LAST, &[error], |lang| crate::font_studio::error_text(lang, error).replace('\n', " "))
 }
 
 /// The message `before`, `kept` and `after` make, with `before` and `after` translated as

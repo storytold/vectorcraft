@@ -36,12 +36,10 @@ pub mod addons;
 /// the ArtCraft Launcher's switch (desktop).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod agents;
-pub mod ai_enlarge;
 /// Apple events from other programs, for the macOS app (AppleScript).
 #[cfg(not(target_arch = "wasm32"))]
 pub mod apple_events;
 pub mod application_frame;
-pub mod artcraft_account;
 pub mod autosave;
 pub mod background;
 mod brand;
@@ -49,6 +47,7 @@ pub mod canvas;
 mod caught;
 pub mod chrome;
 mod closed_docs;
+pub(crate) mod color_fields;
 pub mod community;
 pub mod control;
 pub mod credits;
@@ -61,7 +60,12 @@ pub mod dock;
 mod edit_toolbar;
 mod edits;
 pub mod export_progress;
-mod fields;
+mod field_grid;
+mod fields {
+    pub use vectorcraft_ui_dialogs::fields::*;
+
+    mod pastes;
+}
 mod file_asks;
 pub mod find_font;
 /// Downloads into the Craft apps' shared font store (desktop: the web has no store).
@@ -79,6 +83,7 @@ pub mod icon_data;
 pub mod icons;
 mod ink_retry;
 pub mod io;
+pub mod kept_fonts;
 pub mod keymap;
 pub mod language_packs;
 pub mod layout_migration;
@@ -90,16 +95,26 @@ pub mod session_fonts;
 #[doc(hidden)]
 pub use original_editor::Choice as OriginalEditorChoice;
 mod page_glyphs;
-mod paint_preview;
+mod paint_preview {
+    #[cfg(test)]
+    pub(crate) use vectorcraft_ui_dialogs::paint_preview::testing::*;
+    pub use vectorcraft_ui_dialogs::paint_preview::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub mod palette;
 mod panel_docking;
 mod panel_drag;
 pub mod panels;
 pub mod place;
 pub mod placing;
+mod plugin_icons;
 pub mod plugin_runs;
 pub mod prefs_dialog;
-mod preset_keys;
+mod preset_keys {
+    pub use vectorcraft_ui_dialogs::preset_keys::*;
+}
 pub mod print;
 pub mod recovery;
 pub mod render_worker;
@@ -112,10 +127,16 @@ mod settings;
 pub mod shortcut_editor;
 pub mod shortcut_sheet;
 pub mod shortcuts;
+pub mod start_notices;
 pub mod state;
 pub mod stylus;
 pub mod sysclip;
-mod tab_picks;
+mod tab_picks {
+    pub use vectorcraft_ui_dialogs::tab_picks::*;
+
+    #[cfg(test)]
+    mod tests;
+}
 pub mod theme;
 pub mod thumb_worker;
 pub mod toolbar;
@@ -182,11 +203,13 @@ mod caches;
 mod services;
 
 pub use app::MAX_RECENT_FONTS;
-pub use caches::{CacheKey, CanvasCache, LivePaintGapsCache, Perf, PlacedKey, PrintTilingCache, SliceCache, SliceKey, SliceReach};
+pub use caches::{CacheKey, CanvasCache, LivePaintGapsCache, MetricGuidesCache, Perf, PlacedKey, PrintTilingCache, SliceCache, SliceKey, SliceReach};
 pub use canvas::InvertTriangles;
 #[cfg(test)]
 pub(crate) use services::browsable_url;
-pub use services::{DownloadFn, ExistsFn, Inbox, ReadFn, SaveStreamFn, SaveWriteFn, ScreenDensity, ScreenPpi, Services, WriteFn};
+pub use services::{
+    DownloadFn, DragOutFn, ExistsFn, Inbox, OpenedFile, ReadFn, SaveStreamFn, SaveWriteFn, ScreenDensity, ScreenPpi, Services, WriteFn,
+};
 pub use ui_fonts::{configure_ui_fonts, ui_fonts};
 
 pub struct VectorcraftApp {
@@ -263,6 +286,9 @@ pub struct VectorcraftApp {
     /// The current context (set by [`Self::adopt_context`]): the dialogs, the overlays and the
     /// window host are read through it.
     ui_ctx: Option<egui::Context>,
+    /// The native Home screen's previews, kept across paints and rebuilt for a new context.
+    #[cfg(not(target_arch = "wasm32"))]
+    home_previews: Option<canvas::RecentPreviews>,
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) updates_rt: updates_ui::Runtime,
     /// The What's New list.
@@ -320,6 +346,12 @@ pub struct VectorcraftApp {
     /// Set by [`Self::font_watch`] when it found fonts installed or removed, until the documents' fonts are scanned
     /// again for them.
     pub(crate) fonts_changed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// [`session_fonts::changes`] when the documents last took up the fonts added in the browser.
+    pub(crate) session_fonts_seen: u64,
+    /// Web: the fonts the browser keeps between visits.
+    pub(crate) kept_fonts: kept_fonts::KeptFonts,
+    /// Web: the line about missing fonts in the status bar, while it is up to date.
+    pub(crate) missing_fonts_notice: Option<dialogs::missing_fonts::Notice>,
     /// When to scan the installed fonts again after a first scan that failed.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) scan_retry: app::fonts::ScanRetry,
@@ -335,22 +367,19 @@ pub struct VectorcraftApp {
     pub placing: placing::Placing,
     /// Image Traces running off the UI thread ([`trace_runs`]).
     pub trace_runs: trace_runs::TraceRuns,
-    /// What Image Trace enlarges small pictures with ([`ai_enlarge`]).
-    pub(crate) ai_enlarge: ai_enlarge::Runtime,
     /// The Concept to Vector panel's settings and its run off the UI thread ([`panels::concept_vector`]).
     pub concept_runs: panels::concept_vector::ConceptRuns,
     /// Retype's search of the installed fonts, off the UI thread ([`retype_runs`]).
     pub retype_runs: retype_runs::RetypeRuns,
     /// The fonts next to documents being read off the UI thread ([`dialogs::missing_fonts`]).
     pub(crate) document_fonts: Vec<dialogs::missing_fonts::Reading>,
+    /// The placed files being read off the UI thread for Separations Preview ([`panels::separations::reads`]).
+    pub(crate) plate_reads: panels::separations::reads::PlateReads,
     /// The Retype panel's scan mode on the canvas ([`panels::retype::scan`]).
     pub(crate) retype_scan: panels::retype::scan::Scan,
     /// Language packs: the Preferences page's and the missing-pack bar's state ([`language_packs`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) language_packs: language_packs::Runtime,
-    /// The ArtCraft account's page in Preferences ([`artcraft_account`]). The web has none.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) artcraft_account: artcraft_account::Runtime,
     /// The font list and the font download running ([`font_downloads`]). The web has none.
     #[cfg(not(target_arch = "wasm32"))]
     pub(crate) font_downloads: font_downloads::Runtime,
@@ -379,7 +408,7 @@ pub struct VectorcraftApp {
     /// The menu bar's model and the command states the frame publishes.
     pub(crate) menus: menus::model::Menus,
     /// The Keyboard Shortcuts dialog, while it is open.
-    pub(crate) shortcuts_dialog: Option<shortcut_editor::ShortcutsDialogState>,
+    pub(crate) shortcuts_dialog: Option<Box<shortcut_editor::ShortcutsDialogState>>,
     /// The bindings the active shortcut set changes, as the key stage takes them: rebuilt from
     /// [`UiState::shortcut_sets`] when the set changes.
     pub(crate) shortcut_overrides: Arc<craft::keymap::Overrides>,
@@ -527,6 +556,8 @@ pub struct VectorcraftApp {
     /// The single-key tool shortcuts held down, the last held last, and the tool each goes back to
     /// when it is let go ([`shortcuts::HeldTool`]).
     pub(crate) held_tool: Vec<shortcuts::HeldTool>,
+    /// The settings that held keys invert, with the value each goes back to ([`shortcuts::switches`]).
+    pub(crate) held_switches: shortcuts::switches::HeldSwitches,
 }
 
 impl VectorcraftApp {

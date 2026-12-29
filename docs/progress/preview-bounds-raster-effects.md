@@ -32,8 +32,8 @@ and for each object that one makes, and 32 for each symbol instance whose art is
 others are measured without the raster effects in them, and `object.setBounds` with a width or height returns an error.
 With only `x` or `y` it moves the object by the box measured without those effects.
 Type measured by its glyphs with Measure Type by Glyph Bounds or Align to Glyph Bounds keeps the ink of its glyphs
-without the reach of its raster effects. Shadows and glows are cast by the art and the ones before them. Blurs and filters
-change the art separately. A 100 pt square with a Drop Shadow at X and Y
+without the reach of its raster effects. Each effect is measured around what the effects listed before it paint: a shadow
+after a blur falls from the blurred art. A 100 pt square with a Drop Shadow at X and Y
 Offset 7 pt and Blur 5 pt measures 112 pt. [Create drop shadows](https://helpx.adobe.com/illustrator/using/drop-shadows-glows-feathering.html)
 describes the Blur distance. Tests: `crates/engine/src/tests/previewbounds.rs`, `crates/engine-tests-files/src/tests/typeglyphbounds.rs`
 and, against the painted pixels, `crates/render/src/tests/previewbounds.rs`.

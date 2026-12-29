@@ -529,6 +529,7 @@ impl Tool for MeshTool {
                             dragged.push(g.id);
                         }
                         if dragged.len() != cx.selection.objects.len() || dragged.iter().any(|id| !cx.selection.contains(*id)) {
+                            self.edit.set_joins_selection(false);
                             let ids: Vec<_> = dragged.into_iter().map(|id| id.0).collect();
                             out.push(Action::Exec("select.set".into(), json!({"ids": ids})));
                         }
@@ -575,7 +576,7 @@ impl Tool for MeshTool {
                 if let Some(slide) = self.slide.take() {
                     // A refused press may have come during an earlier slide, which the release commits.
                     if slide.refused {
-                        return self.edit.release(cx).unwrap_or_default();
+                        return self.edit.release().unwrap_or_default();
                     }
                     if slide.started && slide.renumbered(cx) {
                         return self.edit.cancel().unwrap_or_default();
@@ -584,14 +585,14 @@ impl Tool for MeshTool {
                         let id = slide.grab.id;
                         let had_picks = self.edit.picks(id);
                         let mut out = self.edit.press(cx, &Self::meshes(cx), slide.grab, slide.start, true);
-                        out.extend(self.edit.release(cx).unwrap_or_default());
+                        out.extend(self.edit.release().unwrap_or_default());
                         if had_picks && !self.edit.picks(id) && cx.selection.contains(id) {
                             out.push(Action::Exec("select.toggle".into(), json!({"id": id.0})));
                         }
                         return out;
                     }
                 }
-                self.edit.release(cx).unwrap_or_default()
+                self.edit.release().unwrap_or_default()
             }
             _ => vec![],
         }
@@ -627,6 +628,12 @@ impl Tool for MeshTool {
     }
     fn keep_mesh_points(&mut self, picked: crate::meshedit::MeshPointSelection) {
         self.edit.keep(picked);
+    }
+    fn mesh_points_join_selection(&self) -> bool {
+        self.edit.joins_selection()
+    }
+    fn set_mesh_points_join_selection(&mut self, join: bool) {
+        self.edit.set_joins_selection(join);
     }
     /// Pick the gradient mesh points the tool chosen before held (`meshPoints`).
     fn set_option(&mut self, key: &str, value: &serde_json::Value) {
@@ -665,10 +672,10 @@ impl Tool for MeshTool {
     fn claims_key(&self, cx: &ToolContext, key: ToolKey) -> bool {
         self.nudge(cx, key, Mods::default()).is_some()
     }
-    fn deactivate(&mut self, cx: &ToolContext) -> Vec<Action> {
+    fn deactivate(&mut self, _cx: &ToolContext) -> Vec<Action> {
         self.slide = None;
         self.edit.unfocus();
-        self.edit.release(cx).unwrap_or_default()
+        self.edit.release().unwrap_or_default()
     }
 }
 

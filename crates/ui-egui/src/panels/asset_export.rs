@@ -23,9 +23,10 @@
 //! Everything runs through the `assets.*` commands (the canvas selection through `select.set`);
 //! the menu rows are the `ui.assetExport.*` commands ([`menu_rows`], [`menu_states`], [`run`]).
 
-use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, LazyLock};
+use vectorcraft_ui_dialogs::panels::asset_export::open_location;
+pub(crate) use vectorcraft_ui_dialogs::panels::asset_export::{badge_3d, mesh_params, only_3d, only_3d_reason, paint_thumb, split_3d};
 
 use craft::behavior::{DisplayOrder, GesturePhase, IconId, ItemSource, Mixed, Selection};
 use craft::host::{PickKind, PickRequest};
@@ -48,12 +49,12 @@ use craft::ui::pickers::Select;
 use craft::ui::primitives::IconSpec;
 use craft::ui::runtime::commands::{CommandState, CommandStates};
 use craft::ui::sections::{DropAction, FooterAction, FooterBar};
-use craft::ui::tile_grid::{BadgeKind, BadgeSlot, Tile, TileBadge, TileGrid};
-use egui::{Color32, Rect, Ui};
+use craft::ui::tile_grid::{Tile, TileGrid};
+use egui::Ui;
 use serde_json::{Map, Value, json};
-use vectorcraft_doc::{ColorMode, Document, ExportAsset, Node, NodeId};
-use vectorcraft_engine::DocState;
+use vectorcraft_doc::{ExportAsset, NodeId};
 use vectorcraft_engine::cmd::fileio::{FORMATS_3D, SCREEN_SETTINGS_KEYS, format_3d_label, screen_export_builtin_presets, screen_export_preset_list};
+use vectorcraft_engine::{DocState, Session};
 
 use crate::dialogs::screen_formats::{self, PresetPick};
 use crate::dialogs::{
@@ -123,84 +124,6 @@ fn select(app: &mut VectorcraftApp, ids: Vec<u64>) {
     }
 }
 
-/// The addresses of an asset's objects, back to front: the identity of its look.
-type Look = Vec<usize>;
-/// A document (uid) at one revision.
-type Revision = (u64, u64);
-
-/// The key of an asset thumbnail: its objects' look, the size, a CMYK document with Document Setup ›
-/// Don't Fill Open Paths, the color settings and the stroke trimming generation.
-type ThumbKey = (Look, u32, (bool, bool), u64, u64);
-/// The asset thumbnails kept, each with which making of it this is
-/// ([`crate::ink_retry::KeptPicture::tries`]): one made again takes the place of the one before.
-type Thumbs = HashMap<ThumbKey, (u64, egui::TextureHandle)>;
-
-/// Asset `a` of `doc` (document uid and revision `revision`) fitted into `r` on white. Rendered once
-/// per size and look of its objects (an edited object is a new allocation, so its address is a free change
-/// detector, as in the Layers panel) and of the document's color mode (a CMYK document's objects
-/// are drawn through ink planes), the active color settings and profile generation, and stroke trimming,
-/// and again while it lacks a CMYK image for want of memory ([`crate::ink_retry`]). The panel and Export
-/// for Screens share these pictures, so both show the image once there is memory.
-pub(crate) fn paint_thumb(painter: &egui::Painter, revision: Revision, doc: &Document, a: &ExportAsset, r: Rect) {
-    thread_local! {
-        static RENDERER: RefCell<vectorcraft_render::Renderer> = RefCell::new(vectorcraft_render::Renderer::new());
-        /// The addresses of each asset's objects in one document revision (no tree walks per frame).
-        static KEYS: RefCell<(Revision, HashMap<u64, Look>)> = RefCell::new(Default::default());
-        static CACHE: crate::graphics::TexCache<Thumbs> = crate::graphics::TexCache::default();
-    }
-    painter.rect_filled(r, 0.0, Color32::WHITE);
-    if !painter.clip_rect().intersects(r) {
-        return;
-    }
-    let ids = || doc.paint_order(a.nodes.iter().copied());
-    let nodes = KEYS.with(|k| {
-        let mut k = k.borrow_mut();
-        if k.0 != revision {
-            *k = (revision, HashMap::new());
-        }
-        k.1.entry(a.id).or_insert_with(|| ids().iter().filter_map(|id| doc.node(*id)).map(|n| std::ptr::from_ref(n) as usize).collect()).clone()
-    });
-    let px = (r.width() * painter.ctx().pixels_per_point()).round().max(8.0) as u32;
-    let drawn = (doc.color_mode == ColorMode::Cmyk, doc.setup.dont_fill_open_paths);
-    let key = (nodes, px, drawn, super::color_key(), vectorcraft_render::effects::stroke::trim_generation());
-    let kept = crate::ink_retry::KeptPicture::new(painter.ctx(), "asset-thumbs", &key);
-    let tries = kept.tries();
-    let tex = CACHE.with(|c| c.borrow().get(&key).filter(|(made, _)| *made == tries).map(|(_, tex)| tex.clone())).or_else(|| {
-        let art: Vec<&Node> = ids().iter().filter_map(|id| doc.node(*id)).collect();
-        let color = kept.draw(|| RENDERER.with(|rr| thumb_image(&mut rr.borrow_mut(), doc, &art, px)))?;
-        let tex = painter.ctx().load_texture(format!("asset-thumb-{}", a.id), color, egui::TextureOptions::LINEAR);
-        CACHE.with(|c| {
-            let mut c = c.borrow_mut();
-            if c.len() > 512 {
-                c.clear();
-            }
-            c.insert(key, (tries, tex.clone()));
-        });
-        Some(tex)
-    });
-    if let Some(t) = tex {
-        painter.image(t.id(), r, Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)), Color32::WHITE);
-    }
-}
-
-/// The objects `art` of `doc` (back to front) fitted into `px` pixels square, on the white paper
-/// the tile shows them on (in a CMYK document the paper goes under the art on each ink plane, as on
-/// the page): the image of an asset's tile. `None` when they have no bounds.
-pub(super) fn thumb_image(r: &mut vectorcraft_render::Renderer, doc: &Document, art: &[&Node], px: u32) -> Option<egui::ColorImage> {
-    // Same Art Optimized supersample as assets.export (#983): abutting fills leave no seam in
-    // the tile (Layers row thumbs stay cheap without it).
-    let opts = vectorcraft_render::RenderOptions { image_mips: true, precise: true, supersample: true, ..Default::default() };
-    const PAPER: Option<[u8; 4]> = Some([255, 255, 255, 255]);
-    let img = match art {
-        [one] => r.render_node_thumbnail_words_with(doc, one, px, PAPER, &opts),
-        many => {
-            let group = Node::group(NodeId(0), many.iter().map(|n| Arc::new((*n).clone())).collect());
-            r.render_node_thumbnail_words_with(doc, &group, px, PAPER, &opts)
-        }
-    }?;
-    Some(crate::canvas::color_image_owned(img))
-}
-
 /// The document's assets as the tile grid's items.
 struct Assets<'a>(&'a [ExportAsset]);
 
@@ -230,11 +153,6 @@ fn tile(st: &DocState, id: u64, at: usize) -> Tile<'_> {
         tile = tile.badge(badge_3d());
     }
     tile
-}
-
-/// The badge that marks a 3D asset's tile.
-pub(crate) fn badge_3d() -> TileBadge {
-    TileBadge::new(BadgeSlot::StartTop, BadgeKind::Text("3D".into()), Tone::Neutral, None)
 }
 
 /// Run `cmd`, reporting a failure in the status bar.
@@ -280,65 +198,8 @@ pub(crate) fn collect_and_show(app: &mut VectorcraftApp, p: &Value) -> Result<Va
     Ok(answer)
 }
 
-/// Does the USDA export of 3D asset `asset` write pictures, for its gradients and patterns, the
-/// graphics mapped onto its faces or its library material's maps
-/// ([`vectorcraft_engine::cmd::fileio::draws_textures`])? The object is built to find out.
-fn writes_textures(doc: &Document, asset: &ExportAsset) -> bool {
-    let nodes = || asset.nodes.iter().filter_map(|id| doc.node(*id));
-    let doc = &*vectorcraft_render::effects::three_d_document(doc, nodes());
-    vectorcraft_render::effects::three_d_meshes_of_in(Some(doc), nodes())
-        .is_ok_and(|parts| vectorcraft_engine::cmd::fileio::draws_textures(doc, &parts))
-}
-
-/// Assets `ids` of `doc` as (the 3D assets, which `assets.export3D` writes as mesh files; the others, exported as
-/// pictures), each in the order given.
-pub(crate) fn split_3d(doc: &Document, ids: Vec<u64>) -> (Vec<u64>, Vec<u64>) {
-    let solids = ids_3d(doc);
-    ids.into_iter().partition(|id| solids.contains(id))
-}
-
-/// The ids of `doc`'s 3D assets.
-fn ids_3d(doc: &Document) -> HashSet<u64> {
-    doc.assets.iter().filter(|a| a.format_3d.is_some()).map(|a| a.id).collect()
-}
-
-/// Whether assets `ids` of `doc` (all its assets when `ids` is empty) are 3D assets alone: the picture format rows then
-/// apply to none of them. False without assets.
-pub(crate) fn only_3d(doc: &Document, ids: &[u64]) -> bool {
-    let solids = ids_3d(doc);
-    if ids.is_empty() { !solids.is_empty() && solids.len() == doc.assets.len() } else { ids.iter().all(|id| solids.contains(id)) }
-}
-
-/// Why the picture format rows are off for 3D assets alone.
-pub(crate) fn only_3d_reason() -> &'static str {
-    tl!("3D assets are written in the 3D Format set in the Asset Export panel.")
-}
-
-/// Why the settings that name and sort the pictures' files are off for 3D assets alone.
-pub(crate) fn only_3d_names_reason() -> &'static str {
-    tl!("3D assets keep their own names and go into the export folder itself.")
-}
-
-/// The `assets.export3D` params that write 3D assets `ids` of `doc` beside pictures: into `folder` with Open Location
-/// as given or, without one, as the web's downloads (several files as one ZIP).
-pub(crate) fn mesh_params(doc: &Document, ids: &[u64], folder: Option<(&str, bool)>) -> Value {
-    let Some((folder, open_location)) = folder else {
-        // An OBJ is at least two files, and a USDA with gradients, patterns, graphics or material maps writes
-        // pictures beside it. At the texture size used here an export's first picture always fits its limits,
-        // so a USDA alone keeps one.
-        let several = |a: &ExportAsset| match a.format_3d.as_deref() {
-            Some("obj") => true,
-            Some("usda") => writes_textures(doc, a),
-            _ => false,
-        };
-        let zip = ids.len() > 1 || ids.iter().filter_map(|id| doc.asset(*id)).any(several);
-        return json!({ "assets": ids, "zip": zip });
-    };
-    json!({ "assets": ids, "folder": folder, "openLocation": open_location })
-}
-
-/// Export assets `ids` into a picked folder (without a folder picker: the last folder Export for
-/// Screens used, else the Desktop); the web downloads them, several as one zip.
+/// Export assets `ids` to the picked folder or the folder from the export settings. The web downloads them,
+/// several as one zip.
 pub(crate) fn export(app: &mut VectorcraftApp, ids: Vec<u64>) {
     if io::is_web(app) || !file_asks::can(app, PickKind::Folder) {
         return export_now(app, ids, None);
@@ -352,7 +213,7 @@ pub(crate) fn export(app: &mut VectorcraftApp, ids: Vec<u64>) {
     });
 }
 
-/// Writes assets `ids` into `folder`, else the remembered folder or the Desktop (the web needs none).
+/// Writes assets `ids` to the resolved desktop folder or downloads them on the web.
 fn export_now(app: &mut VectorcraftApp, ids: Vec<u64>, folder: Option<String>) {
     // 3D assets are written as mesh files (`assets.export3D`), the others as pictures.
     let web = io::is_web(app);
@@ -362,21 +223,29 @@ fn export_now(app: &mut VectorcraftApp, ids: Vec<u64>, folder: Option<String>) {
     // Create Sub-folders as the panel menu checks it: on by default, and remembered folders (per
     // row, format or item) are used as Export for Screens uses them (a remembered `subfolders`
     // false beside them would alone put every file in the folder itself).
-    let saved = &st.doc.export_settings;
-    let mut p = keep_subfolders(saved, json!({ "assets": ids }));
+    let saved = app.session.screen_export_settings();
+    let mut p = keep_subfolders(&saved, json!({ "assets": ids }));
     if let Some(f) = saved.get("folders").and_then(Value::as_str).filter(|f| !matches!(*f, "none" | "")) {
         p["folders"] = json!(f);
     }
+    // The settings the panel shows from the last Export for Screens: `assets.export` reads the document's own alone.
+    let mut shown: Map<String, Value> = SCREEN_SETTINGS_KEYS
+        .iter()
+        .filter(|k| doc.export_settings.get(**k).is_none_or(Value::is_null))
+        .filter_map(|k| Some((k.to_string(), saved.get(*k)?.clone())))
+        .collect();
+    drop_unread_screen_settings(&mut shown);
+    for (key, value) in shown {
+        p[key] = value;
+    }
     // Match the shared dialog's TIFF defaults, retaining saved choices and other formats.
-    if let Some(st) = app.session.active()
-        && screen_saved_rows(&st.doc.export_settings)
-            .0
-            .iter()
-            .any(|row| row["format"].as_str().and_then(vectorcraft_engine::cmd::fileio::format).is_some_and(|f| f.id == "tiff"))
+    if screen_saved_rows(&saved)
+        .0
+        .iter()
+        .any(|row| row["format"].as_str().and_then(vectorcraft_engine::cmd::fileio::format).is_some_and(|f| f.id == "tiff"))
     {
-        let saved = &st.doc.export_settings;
         let mut settings = saved.get("settings").and_then(Value::as_object).cloned().unwrap_or_default();
-        settings.insert("tiff".into(), Value::Object(screen_saved_options(app, saved, "tiff")));
+        settings.insert("tiff".into(), Value::Object(screen_saved_options(app, &saved, "tiff")));
         // Without the keys the export no longer reads, which it would refuse.
         let mut given = Map::from_iter([("settings".to_string(), Value::Object(settings))]);
         drop_unread_screen_settings(&mut given);
@@ -387,9 +256,7 @@ fn export_now(app: &mut VectorcraftApp, ids: Vec<u64>, folder: Option<String>) {
         let files = vectorcraft_engine::cmd::asset_export_file_names(&app.session, &p).map_or(0, |files| files.len());
         p["zip"] = json!(files > 1);
     } else {
-        let saved = app.session.active().map(|st| st.doc.export_settings.clone()).unwrap_or_default();
-        let remembered = || saved.get("folder").and_then(Value::as_str).filter(|f| !f.is_empty()).map(str::to_string);
-        let Some(folder) = folder.or_else(remembered).or_else(vectorcraft_engine::cmd::fileio::export_folder) else {
+        let Some(folder) = resolve_export_folder(&app.session, &saved, folder) else {
             return app.status("choose a folder to export to".to_string());
         };
         p["folder"] = json!(folder);
@@ -400,6 +267,19 @@ fn export_now(app: &mut VectorcraftApp, ids: Vec<u64>, folder: Option<String>) {
     if let Err(e) = write_assets(app, meshes, (!ids.is_empty()).then_some((EXPORT, p))) {
         app.status(e);
     }
+}
+
+/// The picked folder, then the document's folder when the last export asked for it, then the remembered or default folder.
+pub(super) fn resolve_export_folder(session: &Session, saved: &Map<String, Value>, picked: Option<String>) -> Option<String> {
+    let document = || {
+        if session.prefs.last_screen_export.get("documentFolder").and_then(Value::as_bool) == Some(true) {
+            session.document_export_folder()
+        } else {
+            None
+        }
+    };
+    let remembered = || saved.get("folder").and_then(Value::as_str).filter(|f| !f.is_empty()).map(str::to_string);
+    picked.or_else(document).or_else(remembered).or_else(vectorcraft_engine::cmd::fileio::export_folder)
 }
 
 /// Runs `assets.export3D` with `meshes`, then the `pictures` command with its params. With both, they
@@ -439,11 +319,6 @@ fn keep_subfolders(saved: &Map<String, Value>, mut p: Value) -> Value {
         p["subfolders"] = json!(true);
     }
     p
-}
-
-/// Open Location after Export for the remembered settings `saved` (on until it is turned off).
-fn open_location(saved: &Map<String, Value>) -> bool {
-    saved.get("openLocation").and_then(Value::as_bool).unwrap_or(true)
 }
 
 /// Open Export for Screens on the Assets tab with assets `ids` checked, showing the Format Settings
@@ -496,10 +371,10 @@ fn text_of(fields: &Map<String, Value>, key: &str) -> String {
     fields.get(key).and_then(Value::as_str).unwrap_or_default().to_string()
 }
 
-/// The document's shared export format rows, off when the panel would export 3D assets alone (`ids`, the selected
-/// assets, else all of them). Returns the change asked for.
-fn settings(ui: &mut Ui, st: &DocState, ids: &[u64]) -> Option<Settings> {
-    let (rows, preset) = screen_saved_rows(&st.doc.export_settings);
+/// The shared export format rows of `saved` (the settings Export for Screens opens on), off when the panel would export
+/// 3D assets alone (`ids`, the selected assets, else all of them). Returns the change asked for.
+fn settings(ui: &mut Ui, st: &DocState, saved: &Map<String, Value>, ids: &[u64]) -> Option<Settings> {
+    let (rows, preset) = screen_saved_rows(saved);
     let preset = preset.unwrap_or_default().to_string();
     let mut fields =
         Map::from_iter([("formats".to_string(), json!(&rows)), ("preset".to_string(), json!(preset)), ("__settings".to_string(), json!(""))]);
@@ -512,7 +387,7 @@ fn settings(ui: &mut Ui, st: &DocState, ids: &[u64]) -> Option<Settings> {
         Some(Settings::Set(json!({ "preset": picked, "subfolders": true })))
     } else if picked != preset || formats.as_array() != Some(&rows) {
         // Rows edited, or Custom picked: the rows as they are, without the preset.
-        Some(Settings::Set(keep_subfolders(&st.doc.export_settings, json!({ "formats": formats, "preset": "" }))))
+        Some(Settings::Set(keep_subfolders(saved, json!({ "formats": formats, "preset": "" }))))
     } else {
         None
     }
@@ -624,7 +499,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             ui,
             |ui, _| {
                 crate::panels::section(tl!("Export Settings")).show(ui, |ui, _| {
-                    seen.change = settings(ui, st, &shown_sel);
+                    seen.change = settings(ui, st, &app.session.screen_export_settings(), &shown_sel);
                     seen.format_3d = format_3d(ui, st, &shown_sel);
                 });
             },
@@ -834,7 +709,7 @@ pub(crate) fn preset(app: &mut VectorcraftApp, doc: u64, pick: PresetPick) {
 }
 
 /// Reports a failed preset action in the status bar; a cancelled file ask says nothing.
-fn report<T>(app: &mut VectorcraftApp, done: Result<T, String>) {
+fn report<T>(app: &mut vectorcraft_ui_dialogs::VectorcraftApp, done: Result<T, String>) {
     if let Err(e) = done
         && e != "cancelled"
     {
@@ -873,11 +748,13 @@ fn preset_settings(app: &VectorcraftApp, doc: u64) -> Value {
 /// The settings the panel shows, as a preset keeps them: the shared settings and effective folder
 /// choice, with the row shown when the document has no rows or mobile/density preset of its own.
 fn shared_settings(app: &VectorcraftApp) -> Value {
-    let Some(st) = app.session.active() else { return json!({}) };
-    let saved = &st.doc.export_settings;
+    if app.session.active().is_none() {
+        return json!({});
+    }
+    let saved = app.session.screen_export_settings();
     let mut settings: Map<String, Value> =
         SCREEN_SETTINGS_KEYS.iter().filter_map(|k| Some((k.to_string(), saved.get(*k).filter(|v| !v.is_null())?.clone()))).collect();
-    let (rows, preset) = screen_saved_rows(saved);
+    let (rows, preset) = screen_saved_rows(&saved);
     if let Some(folders) = saved.get("folders").filter(|v| !v.is_null()) {
         settings.insert("folders".into(), folders.clone());
     } else if preset.is_some() && settings.get("subfolders").and_then(Value::as_bool) == Some(false) {
@@ -927,7 +804,7 @@ struct Facts {
 impl Facts {
     fn of(app: &VectorcraftApp) -> Option<Facts> {
         let st = app.session.active()?;
-        let saved = &st.doc.export_settings;
+        let saved = &app.session.screen_export_settings();
         let applied = app.ui.asset_export_panel.docs.get(&st.uid).and_then(|d| d.applied.clone()).unwrap_or_default();
         let list = screen_export_preset_list(&app.session.prefs.screen_export_presets);
         let rows = list.as_array().map(Vec::as_slice).unwrap_or_default();

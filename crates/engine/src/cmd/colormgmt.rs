@@ -13,12 +13,13 @@
 //! ([`doc_cms`]).
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_color::cms::{self, ColorSettings, Intent, Model, Policy, ProofTarget};
 use vectorcraft_color::recolor::Neutral;
+use vectorcraft_color::swatch::InkColor;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::ColorMode;
 use vectorcraft_doc::dimension::DimensionInk;
@@ -188,12 +189,18 @@ pub fn specs() -> Vec<CommandSpec> {
             "Separations Preview",
             [],
             None,
-            "{on?: bool, plates?: [names], toggle?: plate, only?: plate, \
-             soloToggle?: plate (only that plate, or every plate when it is the only one shown), \
-             colorSinglePlate?: bool (one visible plate uses its ink color instead of grayscale)} \
-             Separations Preview: show the chosen plates → {on, colorSinglePlate, plates: [{name, spot, visible, rgb}], \
+            "{on?: bool (true shows every plate when the preview was off), \
+             allPlates?: true (show every plate, those of inks found later included), \
+             plates?: [names] (only these, whatever is found later), \
+             toggle?: plate (hides it, or shows it when it is hidden; showing the last hidden plate is the same as allPlates), only?: plate, \
+             soloToggle?: plate (only that plate, or every plate, as with allPlates, when it is the only one shown), \
+             colorSinglePlate?: bool (one visible plate uses its ink color instead of grayscale), \
+             readFiles?: bool (default true: the call reads every placed file and waits for it while the preview is on; \
+             false: it reads none and knows only the plates of the document and of the placed files read already; \
+             a plate name it does not know is an error)} \
+             Separations Preview: show the chosen plates → {on, allPlates, colorSinglePlate, plates: [{name, spot, visible, rgb}], \
              incomplete?: true (when scanning every placed file, a file could not be read, exceeded nesting limits, \
-             or had only its preview available after the scan)}",
+             or had only its preview available after the scan; with readFiles false, also when a placed file has not been read yet)}",
             always,
             separations
         ),
@@ -213,7 +220,8 @@ pub fn specs() -> Vec<CommandSpec> {
             "Plates",
             [],
             None,
-            "{} → {on, plates: [{name, spot, visible, rgb}], incomplete?: true (a placed file could not be read, exceeded nesting limits, \
+            "{} → {on, allPlates, colorSinglePlate, plates: [{name, spot, visible, rgb}], \
+             incomplete?: true (a placed file could not be read, exceeded nesting limits, \
              or had only its preview available after the scan)}",
             always,
             |s, _| {
@@ -638,29 +646,21 @@ fn mode_converter(mode: ColorMode, intent: Option<Intent>, grays: Grays) -> impl
     }
 }
 
-/// The name and color of each global swatch of `d`, for [`mode_color`].
-fn global_bases(d: &vectorcraft_doc::Document) -> BTreeMap<String, Color> {
+/// The name of each global swatch of `d` and what its links show ([`vectorcraft_doc::Document::own_ink`]),
+/// for [`mode_color`].
+fn global_bases(d: &vectorcraft_doc::Document) -> BTreeMap<String, InkColor> {
     let mut first = BTreeMap::new();
     for w in d.swatches_iter() {
         // An ineligible first record still shadows a later global solid of the same name.
         first.entry(w.name.as_str()).or_insert(w);
     }
-    first
-        .into_values()
-        .filter_map(|w| {
-            if !w.global {
-                return None;
-            }
-            let Paint::Solid { color, swatch: None, .. } = &w.paint else { return None };
-            Some((w.name.clone(), d.linked_color(*color, w.spot)))
-        })
-        .collect()
+    first.into_values().filter_map(|w| Some((w.name.clone(), d.own_ink(w)?))).collect()
 }
 
 /// The color Document Color Mode gives `col` (swatch link `link`): a tint of a global swatch in
 /// `bases` (already converted) is that swatch's color at its tint; any other color goes through
 /// `conv` ([`mode_converter`]).
-fn mode_color(col: &Color, link: proof::Link, bases: &BTreeMap<String, Color>, conv: &dyn Fn(&Color) -> Color) -> Color {
+fn mode_color(col: &Color, link: proof::Link, bases: &BTreeMap<String, InkColor>, conv: &dyn Fn(&Color) -> Color) -> Color {
     match link.and_then(|(name, tint)| Some((bases.get(name)?, tint))) {
         Some((base, tint)) if tint < 1.0 => base.tinted(tint),
         _ => conv(col),
@@ -688,15 +688,26 @@ pub(crate) fn set_color_mode(d: &mut vectorcraft_doc::Document, mode: ColorMode,
         return 0;
     }
     let conv = mode_converter(mode, intent, grays);
-    let changed = convert_colors(d, &conv, initialize_dimension_inks);
+    let changed = convert_colors(d, &conv, &|c| *c, initialize_dimension_inks);
     convert_style_colors(d, &conv);
     convert_normal_character_color(d, &conv);
     changed
 }
 
-/// Every color of `d` that [`set_color_mode`] converts, converted with `conv` → how many colors of
-/// the art changed, as [`set_color_mode`] counts them.
-fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Color, initialize_dimension_inks: bool) -> usize {
+/// Convert art and resources with `conv` and their RGB tint sources with `tint_rgb`.
+/// Return the number of art colors changed.
+fn convert_colors(
+    d: &mut vectorcraft_doc::Document,
+    conv: &dyn Fn(&Color) -> Color,
+    tint_rgb: &dyn Fn(&Color) -> Color,
+    initialize_dimension_inks: bool,
+) -> usize {
+    // The inks whose tints are mixed from an RGB color, which follows their converted CMYK color.
+    let sourced: BTreeMap<String, Color> = if d.tint_sources.is_empty() {
+        BTreeMap::new()
+    } else {
+        global_bases(d).into_iter().filter_map(|(name, ink)| Some((name, ink.tints?))).collect()
+    };
     for sw in d.swatches_iter_mut() {
         match &mut sw.paint {
             Paint::Solid { color, .. } => *color = conv(color),
@@ -712,6 +723,9 @@ fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Co
             }
             _ => {}
         }
+    }
+    for (name, ink) in &sourced {
+        d.set_tint_source(name, tint_rgb(ink));
     }
     // Tints are their converted swatch's colour at their tint (exact ink percentages).
     let bases = global_bases(d);
@@ -802,7 +816,34 @@ fn convert_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Co
         }
         _ => false,
     });
+    // The gradient stops of these inks mix their tints from the same color.
+    if !sourced.is_empty() {
+        super::swatch::map_all_paints(d, &mut |p| {
+            let mut p = matches!(p, Paint::Gradient(_)).then(|| p.clone())?;
+            source_stops(&mut p, &bases).then_some(p)
+        });
+    }
     in_art
+}
+
+/// Give the gradient stops of `p` that are linked to one of `bases` the source of its tints
+/// ([`InkColor::stop_source`]) → whether one changed. A tint that had a source takes the converted ink's
+/// color at that tint, in a gradient swatch as in the art.
+fn source_stops(p: &mut Paint, bases: &BTreeMap<String, InkColor>) -> bool {
+    let Paint::Gradient(g) = p else { return false };
+    let mut changed = false;
+    for stop in &mut g.gradient.stops {
+        let Some(base) = stop.swatch.as_ref().and_then(|name| bases.get(name)) else { continue };
+        if stop.tints.is_some() && stop.tint < 1.0 {
+            let color = base.tinted(stop.tint);
+            changed |= stop.color != color;
+            stop.color = color;
+        }
+        let source = base.stop_source(stop);
+        changed |= stop.tints != source;
+        stop.tints = source;
+    }
+    changed
 }
 
 /// Apply the color management policies of Edit → Color Settings to `d`, a document being opened:
@@ -1133,7 +1174,7 @@ pub(crate) fn apply_open_policies_choosing(
             Color::Cmyk { .. } if cmyk_on => convert_profile_inks(&source, &dest, c, intent, &bpc_skipped),
             _ => *c,
         };
-        convert_colors(d, &conv, false);
+        convert_colors(d, &conv, &conv, false);
         convert_setting_colors(d, &conv);
         if bpc_skipped.get() {
             notes.push(CMYK_BPC_WARNING.into());
@@ -1150,8 +1191,13 @@ pub(crate) fn apply_open_policies_choosing(
 
 /// The colors of `d`'s art and resources ([`convert_colors`]) and of its character and paragraph
 /// styles, converted with `conv`; not its artboards' backgrounds or Document Setup's colors.
-pub(crate) fn convert_art_and_style_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color) -> Color, initialize_dimension_inks: bool) {
-    convert_colors(d, conv, initialize_dimension_inks);
+pub(crate) fn convert_art_and_style_colors(
+    d: &mut vectorcraft_doc::Document,
+    conv: &dyn Fn(&Color) -> Color,
+    tint_rgb: &dyn Fn(&Color) -> Color,
+    initialize_dimension_inks: bool,
+) {
+    convert_colors(d, conv, tint_rgb, initialize_dimension_inks);
     convert_style_colors(d, conv);
 }
 
@@ -1165,7 +1211,7 @@ pub(crate) fn place_colors(d: &vectorcraft_doc::Document, src: &mut vectorcraft_
     let conv = |c: &Color| super::paint::stored_color(Some(&store), *c);
     let original_brushes = vectorcraft_brush::library(src);
     let layers = std::mem::take(&mut src.layers);
-    convert_art_and_style_colors(src, &conv, true);
+    convert_art_and_style_colors(src, &conv, &|c| *c, true);
     src.layers = layers;
     let bases = global_bases(src);
     let brush_colors = brush_art_colors(&original_brushes);
@@ -1313,14 +1359,12 @@ pub(crate) fn paste_mismatches(clip: &super::clipboard::Clipboard, d: &vectorcra
     };
     // Which models the pasted colors use.
     let seen = std::cell::Cell::new((false, false));
-    let _ = clip.with_colors(
-        &|c: &Color| {
-            let (rgb, cmyk) = seen.get();
-            seen.set((rgb || matches!(c, Color::Rgb { .. }), cmyk || matches!(c, Color::Cmyk { .. })));
-            *c
-        },
-        false,
-    );
+    let scan = |c: &Color| {
+        let (rgb, cmyk) = seen.get();
+        seen.set((rgb || matches!(c, Color::Rgb { .. }), cmyk || matches!(c, Color::Cmyk { .. })));
+        *c
+    };
+    let _ = clip.with_colors(&scan, &scan, false);
     let (rgb, cmyk) = seen.get();
     out.retain(|m| if m.model == ColorMode::Rgb { rgb } else { cmyk });
     out
@@ -1373,15 +1417,16 @@ pub(crate) fn paste_profiles(
     let dest = doc_cms(d);
     let intent = cms::working_settings().intent;
     let bpc_skipped = Cell::new(false);
+    let tint_rgb = |c: &Color| source.as_ref().filter(|_| rgb_on).map_or(*c, |from| from.convert_into(&dest, c, intent));
     let conv = |c: &Color| {
         let c = match (c, &source) {
-            (Color::Rgb { .. }, Some(from)) if rgb_on => from.convert_into(&dest, c, intent),
+            (Color::Rgb { .. }, _) => tint_rgb(c),
             (Color::Cmyk { .. }, Some(from)) if cmyk_on => convert_profile_inks(from, &dest, c, intent, &bpc_skipped),
             _ => *c,
         };
         super::paint::stored_color(store.as_ref(), c)
     };
-    let mut converted = clip.with_colors(&conv, store.is_some());
+    let mut converted = clip.with_colors(&conv, &tint_rgb, store.is_some());
     if bpc_skipped.get()
         && let Some(line) = report.iter_mut().find(|line| line["model"] == "cmyk")
     {
@@ -1435,6 +1480,7 @@ fn convert_style_colors(d: &mut vectorcraft_doc::Document, conv: &dyn Fn(&Color)
                 let Some(value) = attrs.get_mut(key) else { continue };
                 let Ok(mut paint) = serde_json::from_value::<Paint>(value.clone()) else { continue };
                 map_paint_colors(&mut paint, &mut f);
+                source_stops(&mut paint, &bases);
                 if let Ok(v) = serde_json::to_value(&paint) {
                     *value = v;
                 }
@@ -1697,7 +1743,14 @@ fn gamut_check(s: &mut Session, p: &Value) -> Result<Value> {
     }))
 }
 
-fn view_json(v: &proof::ProofView) -> Value {
+/// The proof state in replies. While every plate shows, `separations` lists the active document's
+/// plates, those of the placed files read already included.
+fn view_json(s: &Session, v: &proof::ProofView) -> Value {
+    let separations = if v.every_plate && s.active().is_some() {
+        Some(separation_plates(s, proof::PlacedFiles::Held).0.into_iter().map(|plate| plate.name).collect())
+    } else {
+        v.separations.clone()
+    };
     json!({
         "target": v.setup.target.id(),
         "intent": v.setup.intent.id(),
@@ -1706,7 +1759,8 @@ fn view_json(v: &proof::ProofView) -> Value {
         "simulateBlack": v.setup.simulate_black,
         "proofColors": v.proof_colors,
         "overprintPreview": v.overprint,
-        "separations": v.separations,
+        "separations": separations,
+        "allPlates": v.every_plate,
     })
 }
 
@@ -1718,7 +1772,7 @@ fn proof_setup(s: &mut Session, p: &Value) -> Result<Value> {
         v.proof_colors = on;
     }
     store_view(s, v.clone());
-    Ok(view_json(&v))
+    Ok(view_json(s, &v))
 }
 
 /// Take the proof setup settings `p` gives (`target`, `intent`, `simulatePaper`, `preserveNumbers`
@@ -1761,10 +1815,14 @@ fn carried_target(t: &ProofTarget) -> Option<&str> {
 }
 
 /// Make `v` the proof view and redraw every document. When `v` equals the current view, the view
-/// and the revisions stay as they are; Separations Preview's visible plates are compared as a set.
+/// and the revisions stay as they are; Separations Preview's visible plates are compared as a set, and
+/// not at all while both views show every plate.
 fn store_view(s: &mut Session, v: proof::ProofView) {
     let shown = |v: &proof::ProofView| proof::ProofView {
         separations: v.separations.as_ref().map(|vis| {
+            if v.every_plate {
+                return Vec::new();
+            }
             let mut vis = vis.clone();
             vis.sort();
             vis.dedup();
@@ -1790,7 +1848,7 @@ fn toggle_view(s: &mut Session, p: &Value, cmd: &str, f: impl FnOnce(&mut proof:
     let mut v = proof::view();
     f(&mut v, on);
     store_view(s, v.clone());
-    Ok(view_json(&v))
+    Ok(view_json(s, &v))
 }
 
 fn placed_plates_complete(found: &proof::PlacedPlates) -> bool {
@@ -1813,11 +1871,12 @@ fn plates_json(plates: &[proof::Plate], incomplete: bool) -> Value {
     let v = proof::view();
     let mut reply = json!({
         "on": v.separations.is_some(),
+        "allPlates": v.every_plate,
         "colorSinglePlate": v.color_single_plate,
         "plates": plates.iter().map(|pl| json!({
             "name": pl.name,
             "spot": pl.spot,
-            "visible": v.separations.as_ref().is_none_or(|vis| vis.contains(&pl.name)),
+            "visible": v.shows_plate(&pl.name),
             "rgb": pl.rgb,
         })).collect::<Vec<_>>(),
     });
@@ -1860,65 +1919,105 @@ fn separations(s: &mut Session, p: &Value) -> Result<Value> {
         v.color_single_plate = in_color;
     }
     let on = on_param(p, "on", C)?;
-    // Showing plates needs the inks of every placed file; leaving the preview, or an option of it
-    // changed while it is off, reads no file.
-    let named = ["plates", "only", "soloToggle", "toggle"].iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null()));
+    let every = match p.get("allPlates") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(true)) => true,
+        Some(_) => return Err(bad(C, "`allPlates` must be true; `toggle`, `only` or `plates` hides plates")),
+    };
+    let read_files = on_param(p, "readFiles", C)?.unwrap_or(true);
+    // Showing plates needs the inks of every placed file, unless the caller takes those of the files
+    // read already; leaving the preview, or an option of it changed while it is off, reads no file.
+    let named = every || ["plates", "only", "soloToggle", "toggle"].iter().any(|key| p.get(*key).is_some_and(|v| !v.is_null()));
     let shows = named || on.unwrap_or(v.separations.is_some());
-    let (plates, complete, scan_complete) = separation_plates(s, if shows { proof::PlacedFiles::Every } else { proof::PlacedFiles::Read });
+    let files = match (shows, read_files) {
+        (true, true) => proof::PlacedFiles::Every,
+        (true, false) => proof::PlacedFiles::Held,
+        (false, _) => proof::PlacedFiles::Read,
+    };
+    let (plates, complete, scan_complete) = separation_plates(s, files);
     let all: Vec<String> = match s.active() {
         Some(_) => plates.iter().map(|p| p.name.clone()).collect(),
         None => cms::PROCESS_PLATES.iter().map(|s| s.to_string()).collect(),
     };
-    let check = |n: &str| {
+    let check = |n: &str| -> Result<String> {
         if all.iter().any(|a| a == n) {
-            Ok(n.to_string())
-        } else {
-            let note = if scan_complete { "" } else { " (a placed file could not be read)" };
-            Err(bad(C, format!("unknown plate `{n}`{note}")))
+            return Ok(n.to_string());
         }
+        let note = match (scan_complete, read_files) {
+            (true, _) => "",
+            (false, true) => " (a placed file could not be read)",
+            (false, false) => " (a placed file has not been read, and `readFiles` is false)",
+        };
+        Err(bad(C, format!("unknown plate `{n}`{note}")))
     };
-    if let Some(on) = on {
-        v.separations = if on { Some(v.separations.take().unwrap_or_else(|| all.clone())) } else { None };
+    if v.every_plate {
+        v.show_every_plate(&all);
     }
-    match p.get("plates") {
-        None | Some(Value::Null) => {}
-        Some(Value::Array(a)) if a.iter().all(Value::is_string) => {
-            let mut vis: Vec<String> = Vec::new();
-            for n in a.iter().filter_map(Value::as_str) {
-                let n = check(n)?;
-                // A plate named twice is shown once.
-                if !vis.contains(&n) {
-                    vis.push(n);
-                }
-            }
-            v.separations = Some(vis);
-        }
-        Some(_) => {
-            let key = "plates";
-            return Err(bad(C, format!("`{key}` must be an array of these names: {}", all.join(", "))));
-        }
+    match on {
+        Some(true) if v.separations.is_none() => v.show_every_plate(&all),
+        Some(false) => (v.separations, v.every_plate) = (None, false),
+        _ => {}
+    }
+    if every {
+        v.show_every_plate(&all);
+    }
+    if let Some(names) = p.get("plates").filter(|names| !names.is_null()) {
+        v.show_plates(listed_plates(names, &all, &check, C)?);
     }
     if let Some(n) = text_param(p, "only", C)? {
-        v.separations = Some(vec![check(n)?]);
+        v.show_plates(vec![check(n)?]);
     }
     // The panel's Alt-click on a plate's eye: that plate alone, or every plate when it already
     // shows alone among the active document's plates.
     if let Some(n) = text_param(p, "soloToggle", C)? {
         let n = check(n)?;
         let alone = v.separations.as_ref().is_some_and(|vis| all.iter().filter(|a| vis.contains(a)).eq([&n]));
-        v.separations = Some(if alone { all.clone() } else { vec![n] });
+        if alone { v.show_every_plate(&all) } else { v.show_plates(vec![n]) }
     }
     if let Some(n) = text_param(p, "toggle", C)? {
-        let n = check(n)?;
-        let vis = v.separations.get_or_insert_with(|| all.clone());
-        if let Some(i) = vis.iter().position(|x| *x == n) {
-            vis.remove(i);
-        } else {
-            vis.push(n);
-        }
+        toggle_plate(&mut v, check(n)?, &all);
     }
     store_view(s, v);
     Ok(plates_json(&plates, shows && !complete))
+}
+
+/// The plates that the `plates` param `names` lists, each once and passed by `check`; `all` are the
+/// active document's plates.
+fn listed_plates(names: &Value, all: &[String], check: &dyn Fn(&str) -> Result<String>, cmd: &str) -> Result<Vec<String>> {
+    let Some(names) = names.as_array().filter(|names| names.iter().all(Value::is_string)) else {
+        let key = "plates";
+        return Err(bad(cmd, format!("`{key}` must be an array of these names: {}", all.join(", "))));
+    };
+    let mut listed: Vec<String> = Vec::new();
+    for name in names.iter().filter_map(Value::as_str) {
+        let name = check(name)?;
+        if !listed.contains(&name) {
+            listed.push(name);
+        }
+    }
+    Ok(listed)
+}
+
+/// Hide the plate `name`, or show it when it is hidden; `all` are the active document's plates.
+/// Hiding one leaves a list of the others, so a plate found later is hidden. Showing the last hidden
+/// one shows every plate, those found later included.
+fn toggle_plate(v: &mut proof::ProofView, name: String, all: &[String]) {
+    let mut shown = v.separations.take().unwrap_or_else(|| all.to_vec());
+    if let Some(i) = shown.iter().position(|x| *x == name) {
+        shown.remove(i);
+        v.show_plates(shown);
+        return;
+    }
+    shown.push(name);
+    let every = {
+        let shown: HashSet<&str> = shown.iter().map(String::as_str).collect();
+        all.iter().all(|name| shown.contains(name.as_str()))
+    };
+    if every {
+        v.show_every_plate(all);
+    } else {
+        v.show_plates(shown);
+    }
 }
 
 fn set_spot(s: &mut Session, p: &Value) -> Result<Value> {

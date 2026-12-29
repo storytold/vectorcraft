@@ -1,14 +1,12 @@
 //! The cut, crease and other roles of a blank's lines, and their swatches.
 
-use std::collections::HashMap;
-
 use serde_json::{Map, Value, json};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Paint, Swatch};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind};
 use vectorcraft_engine_base::Result;
 use vectorcraft_engine_base::params::bad;
-use vectorcraft_graph::kept_graph_stroke;
+use vectorcraft_graph::{SeriesBands, SeriesCounts, kept_graph_stroke};
 
 /// Document unknown key: the role table, `{role id: swatch name}`.
 pub const ROLES_KEY: &str = "packagingRoles";
@@ -118,6 +116,12 @@ impl RoleTable {
             Paint::Solid { swatch: Some(name), .. } => self.role_of_swatch(name),
             _ => None,
         }
+    }
+
+    /// The role of the top stroke when it is visible and has positive width and opacity.
+    pub fn drawn_role_of(&self, n: &Node) -> Option<Role> {
+        n.appearance.stroke().filter(|s| s.visible && s.width > 0.0 && s.opacity > 0.0)?;
+        self.role_of(n)
     }
 
     pub fn to_value(&self) -> Value {
@@ -292,11 +296,12 @@ pub fn give_role(
     id: NodeId,
     paint: Option<&Paint>,
     overprint: bool,
-    bands: &mut HashMap<(NodeId, usize), bool>,
+    bands: &mut SeriesBands,
+    counts: &mut SeriesCounts,
 ) -> Option<usize> {
     let had = table.role_of(d.node(id)?);
     if paint.is_none() && had.is_none() {
-        let kept_role = match kept_graph_stroke(d, id, bands) {
+        let kept_role = match kept_graph_stroke(d, id, bands, counts) {
             Some(Paint::Solid { swatch: Some(name), .. }) => table.role_of_swatch(name),
             _ => None,
         };

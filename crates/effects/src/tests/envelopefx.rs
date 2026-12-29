@@ -311,6 +311,11 @@ fn nested_envelopes_cut_art_past_a_symbols_square_into_a_bounded_number_of_piece
     assert!(most > 4 && most <= 200_000, "{most} anchors");
 }
 
+/// What a document stores for a file that [`placed`] read: its bytes, of which there are none.
+fn empty_file() -> vectorcraft_doc::ImageBlob {
+    vectorcraft_doc::ImageBlob::new("application/json", vec![])
+}
+
 /// A placed document of 400 by 400 pt that shows `art` with the symbols of `file`, read already.
 fn placed(key: &str, file: Document, art: Node) -> Node {
     let p = vectorcraft_doc::PlacedDocument {
@@ -342,6 +347,8 @@ fn an_effect_on_a_group_bends_the_stroke_of_stored_outlines_in_a_placed_document
         outlines
     };
     let placed = placed("envelope-stored-outlines", doc.clone(), outlines(130));
+    let mut doc = doc;
+    doc.images.insert("envelope-stored-outlines".into(), empty_file());
     let text = vectorcraft_doc::TextObject::point(craft_geom::Point::new(200.0, 100.0), "I", Default::default());
     let text = Node::new(NodeId(130), NodeKind::Text(Box::new(text)));
     let mut key = Node { id: NodeId(121), ..placed.clone() };
@@ -468,6 +475,7 @@ fn an_effect_on_a_group_keeps_pattern_origins_in_mounted_art() {
     let options = EnvelopeOptions { distort_appearance: true, ..Default::default() };
     let bent = |n| effected_group(103, vec![squeezed(n, options)]);
     let file = placed("envelope-mounted-patterns", doc.clone(), effected_group(131, vec![squeezed(bent(instance()), options)]));
+    doc.images.insert("envelope-mounted-patterns".into(), empty_file());
     let origin = Vec2::new(30.0, 7.0);
     let starts = |art: &Node| {
         let mut starts = vec![];
@@ -1167,15 +1175,33 @@ fn in_moved_group(doc: &Document, art: Node) -> Node {
     evaluate_container(Some(doc), &group).unwrap()
 }
 
-/// A Pathfinder effect on type, a symbol instance or a path does nothing, in an envelope as outside
+/// A Pathfinder effect on type in an envelope combines the letters before the envelope bends them, with
+/// a geometry effect beside it and without: Add makes one shape of the two runs.
+#[test]
+fn a_pathfinder_effect_on_type_in_an_envelope_combines_its_letters() {
+    let doc = Document::new(400.0, 400.0);
+    for options in [EnvelopeOptions::default(), bending()] {
+        for geometry in [vec![], vec![fx("path.offsetPath", json!({ "offset": 1 }))]] {
+            let what = format!("Distort Appearance {}, {} geometry effects", options.distort_appearance, geometry.len());
+            let without = with_effects(&two_run_type(102), &geometry);
+            let with = with_effects(&without, &[fx("pathfinder.add", json!({}))]);
+            let drawn = |n: Node| in_moved_group(&doc, expand_live_deep(Some(&doc), &squeezed(n, options)));
+            let (united, apart) = (painted(&drawn(with)), painted(&drawn(without)));
+            assert_eq!((united.len(), apart.len()), (1, 2), "{what}: {united:?} and {apart:?}");
+            let around = apart[0].0.union(apart[1].0);
+            let edges = [united[0].0.x0 - around.x0, united[0].0.x1 - around.x1, united[0].0.y0 - around.y0, united[0].0.y1 - around.y1];
+            assert!(edges.iter().all(|e| e.abs() < 0.2), "{what}: {united:?} and {around:?}");
+        }
+    }
+}
+
+/// A Pathfinder effect on a symbol instance or a path does nothing, in an envelope as outside
 /// one: the pieces of the object's art stay apart, with a geometry effect beside it and without.
 #[test]
 fn a_pathfinder_effect_on_one_object_in_an_envelope_combines_nothing() {
     let (doc, instance) = with_instance();
     let plain_options = EnvelopeOptions::default();
     for (what, object, options, pieces) in [
-        ("type", two_run_type(102), plain_options, 2),
-        ("type, Distort Appearance", two_run_type(102), bending(), 2),
         ("a symbol instance", instance.clone(), plain_options, 2),
         ("a symbol instance, Distort Appearance", instance, bending(), 2),
         ("a path, Distort Appearance", stroked(), bending(), 2),
@@ -1267,21 +1293,16 @@ fn a_pathfinder_effect_on_a_group_in_an_envelope_combines_its_members() {
     }
 }
 
-/// Outside an envelope too, the art that geometry effects make of one object is not combined by its
-/// Pathfinder effect: in a group with an effect, and in an export. A hidden Pathfinder effect stays
-/// listed on that art.
+/// Outside an envelope too, the art that geometry effects make of an object other than type is not
+/// combined by its Pathfinder effect: in a group with an effect, and in an export. A hidden Pathfinder
+/// effect stays listed on the art of type.
 #[test]
 fn a_pathfinder_effect_on_one_object_with_a_geometry_effect_combines_nothing() {
     let (doc, instance) = with_instance();
     let offset = || fx("path.offsetPath", json!({ "offset": 1 }));
     let mut own_row = stroked();
     own_row.appearance.items[0].effects_mut().push(offset());
-    for (what, object, geometry) in [
-        ("type", two_run_type(102), vec![offset()]),
-        ("moved type", two_run_type(102), vec![moved(30.0)]),
-        ("a symbol instance", instance, vec![offset()]),
-        ("a path whose fill has an effect", own_row, vec![]),
-    ] {
+    for (what, object, geometry) in [("a symbol instance", instance, vec![offset()]), ("a path whose fill has an effect", own_row, vec![])] {
         let without = with_effects(&object, &geometry);
         let with = with_effects(&without, &[fx("pathfinder.add", json!({}))]);
         assert_moved(&in_moved_group(&doc, with.clone()), &in_moved_group(&doc, without.clone()), 0.0, &format!("{what}, in a group"));
@@ -1335,7 +1356,8 @@ fn painted_faces(doc: &Document, art: &Node) -> Vec<(Rect, bool)> {
 /// that Outline mode shows for it draws flat.
 #[test]
 fn a_placed_document_in_an_envelope_builds_the_solid_of_its_3d_effect() {
-    let doc = Document::new(400.0, 400.0);
+    let mut doc = Document::new(400.0, 400.0);
+    doc.images.insert("envelope-solid".into(), empty_file());
     let square = Node::path(NodeId(1), shapes::rectangle(Rect::new(100.0, 100.0, 200.0, 200.0)), Appearance::default_art());
     let object = extruded(&placed("envelope-solid", Document::new(400.0, 400.0), square), false);
     let faces = || painted_faces(&doc, &expand_live_deep(Some(&doc), &squeezed(object.clone(), EnvelopeOptions::default())));
@@ -1558,10 +1580,10 @@ fn a_pathfinder_effect_combines_the_faces_of_exported_area_type() {
     doc.raise_next_id(10_000);
     let layer = doc.layers[0].id;
 
-    assert!(crate::separate_type_path(&doc, &area, false).is_some());
+    assert!(crate::separate_type_path(&doc, &area).is_some());
     let mut hidden = extruded(&area, false);
     hidden.appearance.effects[0].visible = false;
-    assert!(crate::separate_type_path(&doc, &hidden, false).is_some());
+    assert!(crate::separate_type_path(&doc, &hidden).is_some());
 
     // Revolve builds nothing from as many points as Roughen gives the outlines: the frame and the
     // characters stay flat, and no Pathfinder effect joins them.
@@ -1570,14 +1592,14 @@ fn a_pathfinder_effect_combines_the_faces_of_exported_area_type() {
     let NodeKind::Text(t) = &mut tall.kind else { panic!("type") };
     t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 300.0)) };
     let flat = with_effects(&tall, &[roughen.clone(), revolve.clone(), fx("pathfinder.add", json!({}))]);
-    let group = crate::separate_type_path(&doc, &flat, false).expect("no faces are built");
+    let group = crate::separate_type_path(&doc, &flat).expect("no faces are built");
     assert_eq!(group.appearance.effects, [roughen, revolve]);
     assert!(!group.extras().object_pieces);
 
     for (what, on_fill) in [("on the type", false), ("on its fill", true)] {
         let without = extruded(&area, on_fill);
         let with = with_effects(&without, &[fx("pathfinder.add", json!({}))]);
-        assert!(crate::separate_type_path(&doc, &with, false).is_none(), "{what}");
+        assert!(crate::separate_type_path(&doc, &with).is_none(), "{what}");
         let (canvas, apart) = (painted_faces(&doc, &with), painted_faces(&doc, &without));
         assert!(!canvas.is_empty() && canvas.len() < apart.len(), "{what}: {} and {}", canvas.len(), apart.len());
 
@@ -1931,6 +1953,26 @@ fn bent_type_marks_its_frame_and_its_own_fill() {
         expected[own] = Some(BentType::OwnPaint);
         assert_eq!(marks, expected, "{below} below the characters");
     }
+}
+
+/// The type's own fill and stroke stay on the one marked path where the letters of two fonts run
+/// against each other, so a 3D effect takes the type as one object.
+#[test]
+fn bent_type_marks_its_own_fill_and_stroke_together() {
+    use vectorcraft_doc::BentType;
+    let doc = Document::new(400.0, 400.0);
+    let style = vectorcraft_doc::CharStyle { size: 100.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let t = vectorcraft_text::test_fonts::crossed_type(Point::new(5.0, 100.0), true, style).unwrap();
+    let mut n = Node::new(NodeId(102), NodeKind::Text(Box::new(t)));
+    n.appearance = Appearance::basic(red(), red(), 4.0).into();
+    let art = expand_live_deep(Some(&doc), &squeezed(n, EnvelopeOptions::default()));
+    let mut marks = vec![];
+    art.walk(&mut |g| {
+        if matches!(g.extras().bent_type, Some(BentType::Outlines { own_paint: 1 })) {
+            marks.extend(g.children().into_iter().flatten().map(|c| (c.extras().bent_type, c.appearance.items.len())));
+        }
+    });
+    assert_eq!(marks, [(None, 1), (None, 1), (Some(BentType::OwnPaint), 2)]);
 }
 
 /// Without a 3D effect, the outlines of expanded type stay apart: the blue and green ones of its

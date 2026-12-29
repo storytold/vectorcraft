@@ -246,12 +246,12 @@ fn unknown_keys_inside_a_paint_are_refused_by_field() {
 #[test]
 fn a_gradient_the_effect_was_given_is_taken_back_unchanged() {
     use craft_geom::Point;
-    use vectorcraft_color::{ContourDirection, Gradient, GradientGeom, GradientPaint};
+    use vectorcraft_color::{ContourCorners, ContourDirection, Gradient, GradientGeom, GradientPaint};
     let of = |kind, spread, repeats| GradientPaint::new(Gradient { kind, spread, repeats, ..Gradient::default() });
     let mut mirrored = of(GradientKind::Conic, GradientSpread::Reflect, MAX_REPEATS);
     mirrored.geom = Some(GradientGeom { start: Point::new(5.0, 5.0), end: Point::new(10.0, 5.0), aspect: -0.5, focal: None });
     let mut contour = of(GradientKind::Contour, GradientSpread::Pad, 1);
-    contour.contour = Some(ContourGradient { distance: 18.0, direction: ContourDirection::Outward });
+    contour.contour = Some(ContourGradient { distance: 18.0, direction: ContourDirection::Outward, corners: ContourCorners::Sharp });
     let fills = [mirrored, contour].map(|g| Paint::Gradient(Box::new(g))).to_vec();
     let banded = Paint::Gradient(Box::new(of(GradientKind::Linear, GradientSpread::Repeat, 3)));
     let mut items: Vec<_> = fills.iter().map(|f| AppearanceItem::Fill(FillLayer::new(f.clone()))).collect();
@@ -290,6 +290,7 @@ fn gradient_spread_aspect_and_contour_faults_are_refused_by_field() {
         (contour(json!({"distance": 5, "direction": "inward", "width": 2})), "contour.width"),
         (contour(json!({"distance": "5", "direction": "inward"})), "contour.distance"),
         (contour(json!({"distance": 5, "direction": "up"})), "contour.direction"),
+        (contour(json!({"distance": 5, "direction": "outward", "corners": "beveled"})), "contour.corners"),
         (fill("Radial", json!({}), json!({"geom": {"start": {"x": 0, "y": 0}, "end": {"x": 1, "y": 0}, "aspect": "1"}})), "geom.aspect"),
     ] {
         let e = read(&fill).unwrap_err().to_string();
@@ -320,7 +321,7 @@ fn gradient_settings_out_of_range_are_taken_as_given() {
     };
     let contour = |distance: f64| {
         let mut g = GradientPaint::new(Gradient { kind: GradientKind::Contour, ..Gradient::default() });
-        g.contour = Some(ContourGradient { distance, direction: ContourDirection::Outward });
+        g.contour = Some(ContourGradient { distance, direction: ContourDirection::Outward, ..Default::default() });
         Paint::Gradient(Box::new(g))
     };
     // The last two are the same `f32`, and each comes back as itself.
@@ -481,6 +482,22 @@ fn linked_spot_stop_plates_are_kept() {
     };
     assert_eq!(plates(&pieces[0].fills.as_ref().unwrap()[0]), [Some([0.0; 4]), Some([0.1, 0.2, 0.3, 0.4])]);
     assert_eq!(plates(&pieces[0].strokes.as_ref().unwrap()[0].paint), [None, Some([0.1, 0.2, 0.3, 0.4])]);
+}
+
+/// A stop in the full ink of a swatch whose tints are mixed from an RGB color takes that source, also
+/// when every color the plug-in gave is the swatch's own already.
+#[test]
+fn stops_in_their_swatchs_color_take_the_source_of_its_tints() {
+    let (ink, rgb) = (Color::cmyk(1.0, 0.7, 0.0, 0.1), Color::rgb(0.0, 0.25, 0.75));
+    let mut doc = Document::new_with_mode(100.0, 100.0, vectorcraft_doc::ColorMode::Cmyk);
+    doc.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(ink), global: true, spot: true });
+    assert!(doc.set_tint_source("Ink", rgb));
+    let stops = json!([{"offset": 0, "color": ink, "swatch": "Ink"}, {"offset": 1, "color": Color::cmyk(0.0, 0.0, 0.0, 0.0)}]);
+    let fill = json!({"type": "gradient", "gradient": {"kind": "Linear", "stops": stops}});
+    let pieces = decode(&out(json!([{"path": square(), "fills": [fill]}])), Scope::Object, FillRule::NonZero).unwrap();
+    let pieces = with_swatch_colors(std::sync::Arc::new(pieces), &doc);
+    let Paint::Gradient(g) = &pieces[0].fills.as_ref().unwrap()[0] else { panic!("a gradient") };
+    assert_eq!(g.gradient.stops.iter().map(GradientStop::tint_source).collect::<Vec<_>>(), [Some(rgb), None]);
 }
 
 /// A host check for these tests: Drop Shadow anywhere, Roughen on a piece only, nothing else.

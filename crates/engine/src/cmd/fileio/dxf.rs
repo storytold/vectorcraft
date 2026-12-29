@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use craft_geom::Rect;
 use serde::Deserialize;
-use serde_json::{Value, json};
+use serde_json::{Map, Value, json};
 use vectorcraft_cad::{ColorDepth, DxfOptions, DxfPreset, DxfVersion, Preserve, RasterFormat};
 use vectorcraft_doc::{Document, Unit};
 
@@ -193,6 +193,38 @@ pub(crate) fn text(v: &Value) -> String {
     }
 }
 
+/// The options `preset` sets, as params (Custom: the export's defaults).
+pub fn preset_options(preset: DxfPreset) -> Map<String, Value> {
+    let o = preset.options();
+    Map::from_iter(
+        [
+            ("version", json!(o.version.id())),
+            ("unit", json!(o.unit.label())),
+            ("scale", json!(o.scale)),
+            ("scaleLineweights", json!(o.scale_lineweights)),
+            ("colors", json!(o.colors.id())),
+            ("rasterFormat", json!(o.raster.id())),
+            ("includeImages", json!(o.include_images)),
+            ("includeHatches", json!(o.include_hatches)),
+            ("preserve", json!(o.preserve.id())),
+            ("alterPaths", json!(o.alter_paths)),
+            ("outlineText", json!(o.outline_text)),
+        ]
+        .map(|(k, v)| (k.to_string(), v)),
+    )
+}
+
+/// Merge the given settings over existing settings for one format. For DXF and DWG, apply a
+/// recognized preset from the given settings before applying the explicit options.
+pub fn merge_format_settings(format: &str, options: &mut Map<String, Value>, given: &Map<String, Value>) {
+    if matches!(format, "dxf" | "dwg")
+        && let Some(preset) = given.get("dxfPreset").and_then(Value::as_str).and_then(DxfPreset::from_id)
+    {
+        options.extend(preset_options(preset));
+    }
+    options.extend(given.iter().map(|(key, value)| (key.clone(), value.clone())));
+}
+
 /// `field` of a `kind` (DXF or DWG) export read by `read`, or an error listing what it may be.
 fn choice<T>(kind: &str, field: &str, v: Option<String>, read: impl Fn(&str) -> Option<T>, default: T, allowed: &str) -> Result<T> {
     match v {
@@ -250,6 +282,11 @@ pub fn check(p: &Value) -> std::result::Result<(), String> {
     parse(p, is_dwg(p)).map(|_| ()).map_err(|e| e.to_string())
 }
 
+/// [`check`] for a caller that knows the format: DWG options with `dwg`.
+pub(super) fn check_options(p: &Value, dwg: bool) -> Result<()> {
+    parse(p, dwg).map(drop)
+}
+
 /// The DXF options in `p` (the region and crop left at their defaults).
 pub fn options(p: &Value) -> std::result::Result<DxfOptions, String> {
     parse(p, false).map(|(o, _)| o).map_err(|e| e.to_string())
@@ -279,7 +316,9 @@ pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>, dwg
     };
     let regions: Vec<(Rect, bool)> = drawings.iter().map(|&(_, region, crop)| (region, crop)).collect();
     let outs = vectorcraft_cad::export_drawings(doc, &opts, &regions).map_err(|e| bad(C, e))?;
-    let mut enc = Encoded::default();
+    // A drawing that isn't cropped holds all the art.
+    let areas = regions.iter().map(|&(region, crop)| crop.then_some(region)).collect();
+    let mut enc = Encoded { areas, ..Encoded::default() };
     let mut left_out = vectorcraft_cad::dwg::Unwritten::new();
     for ((board, _, _), out) in drawings.into_iter().zip(outs) {
         let mut warnings = out.warnings;

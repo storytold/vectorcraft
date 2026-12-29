@@ -384,9 +384,9 @@ fn an_automatic_host_save_checks_companions_of_other_open_documents() {
 #[test]
 fn automatic_host_saves_share_identical_linked_images() {
     let (mut app, written, page) = hosted(true);
-    // Reuse the one-pixel PNG from the SVG import tests.
+    // A one-pixel PNG that reads whole: Save asks before it replaces an SVG that lost art as it was read.
     let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="80">
-        <image width="20" height="20" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAwS2OUAAAAABJRU5ErkJggg=="/>
+        <image width="20" height="20" href="data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg=="/>
     </svg>"#;
     let params = json!({"options": {"images": "link"}});
     host_opens(&mut app, &page, "first.svg", svg);

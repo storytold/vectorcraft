@@ -30,10 +30,11 @@
 //! - Notes: the text of the footnotes and then of the endnotes is placed after the text boxes, each
 //!   note from a new paragraph, in the order of their references ([`notes`]). The references of
 //!   automatically numbered notes, and the places of the numbers in the notes' own text, are placed
-//!   as numbers in their own formatting: 1, 2, 3 for footnotes and i, ii, iii for endnotes. A note
+//!   as numbers in their own formatting, with the number format, the starting number and the
+//!   restarts the document gives the notes of each section ([`numbers`]). A note
 //!   referred to in hidden or deleted text or in a field's instructions, or at the start of a field
 //!   without a result, is left out with that reference. When the notes of one kind can't be read,
-//!   the rest is placed without them. This order and numbering are VectorCraft's own.
+//!   the rest is placed without them. This order is VectorCraft's own.
 //! - Headers and footers: the text of each header and footer the document's sections use is placed
 //!   once after the notes, each from a new paragraph ([`headers`]): section after section, first the
 //!   headers and then the footers, of the first page, of odd pages (every page, when even pages have
@@ -77,38 +78,43 @@
 //!
 //! - Pictures ([`pictures`]): an inline picture (U+0001 with `sprmCFSpec` and `sprmCPicLocation`) is
 //!   an inline graphic where it is in the text, and so is the picture an embedded object shows. A
-//!   floating picture ([`floating`]) is one where its anchor (U+0008) is.
+//!   floating picture ([`floating`]) is one where its anchor (U+0008) is, and so are the pictures of a
+//!   group of shapes and one that fills a shape.
 //!
-//! Hidden text, deleted revisions, field instructions, drawn shapes, pictures in a group of shapes
-//! or filling a shape, symbols that can't be read, comment references and the comments are left out.
-//! The reply's warnings name the kinds of content that were left out or changed: drawn shapes,
+//! Hidden text, deleted revisions, field instructions, drawn shapes, symbols that can't be read,
+//! comment references and the comments are left out. The reply's warnings name the kinds of content that were left out or changed: drawn shapes,
 //! floating shapes that can't be read, symbols that can't be read, text that names a symbol but isn't
-//! marked as one, fields, fields left out (no result, or nested too deep), text boxes, notes, headers
-//! and footers, comments, tracked changes and tables, and the pictures left out for each reason. Each
-//! warning comes once; content of one kind that was partly placed and partly left
-//! out has a warning for each. The headers and footers of more than 100,000 sections are left out as
-//! ones that can't be read are. A stream larger than [`MAX_STREAM`] bytes (the `Data` stream, which
-//! holds the inline pictures, has the limits of the pictures instead), a main text, text boxes,
-//! notes, headers and footers that together are longer than [`text::MAX_TEXT`] characters, more than
-//! [`MAX_PIECES`] pieces or
-//! [`MAX_PAGES`] property pages, more than [`MAX_RUNS`] runs of character or of paragraph
-//! properties, more than [`MAX_PRL_BYTES`] bytes of properties in the styles, the sections, the
-//! property runs and the pieces' lists (some of which count each time they are applied),
-//! more than [`MAX_PARAGRAPHS`] paragraphs (hidden and deleted ones and those in field
-//! instructions included), and placed type of more than [`MAX_RUNS`] runs are refused, and so are
-//! a structure that lies outside its stream, property pages whose runs are listed twice or
-//! overlap, and styles based on each other in a loop. Text boxes or notes of one kind, or headers
-//! and footers, whose own structures or text are damaged are left out instead, and ones whose lists
-//! are missing or damaged don't count toward the characters. A header or footer that no section uses
-//! does.
+//! marked as one, fields, fields left out (no result, or nested too deep), text boxes, notes, note
+//! numbers that differ from the document's, headers and footers, comments, tracked changes and
+//! tables, and the pictures left out for each reason. Each warning comes once; content of one kind
+//! that was partly placed and partly left out has a warning for each. The headers and footers of more
+//! than 100,000 sections are left out as ones that can't be read are. A stream larger than
+//! [`MAX_STREAM`] bytes (the `Data` stream, which holds the inline pictures, has the limits of the
+//! pictures instead), a main text, text boxes, notes, headers and footers that together are longer
+//! than [`text::MAX_TEXT`] characters, more than [`MAX_PIECES`] pieces or [`MAX_PAGES`] property
+//! pages, more than [`MAX_RUNS`] runs of character or of paragraph properties, more than
+//! [`MAX_PRL_BYTES`] bytes of properties in the styles, the sections, the property runs and the
+//! pieces' lists (some of which count each time they are applied), more than [`MAX_PARAGRAPHS`]
+//! paragraphs (hidden and deleted ones and those in field instructions included), and placed type of
+//! more than [`MAX_RUNS`] runs are refused, and so are a structure that lies outside its
+//! stream, property pages whose runs are listed twice or overlap, and styles based on each other in a
+//! loop. Text boxes or notes of one kind, or headers and footers, whose own structures or text are
+//! damaged are left out instead, and ones whose lists are missing or damaged don't count toward the
+//! characters. A header or footer that no section uses does. These limits, that of the sections and
+//! those of the pictures hold for each chunk of the file ([`limits`]). Without the memory for more than one
+//! chunk's, sections and drawing records are left out as those past the limit are, so are the properties of
+//! the sections when they go past the limit, and covered table cells keep their text.
 
 use std::borrow::Cow;
 
 use craft_cfb::CompoundFile;
+use vectorcraft_doc::source::{Source as FileSource, SourceError};
 use vectorcraft_doc::text::{INLINE_CHAR, Kashida};
 use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TextRun};
 
 use super::docx::pictures::Limits;
+use super::files::{self, Failed};
+use super::limits::{self, past};
 use super::pictures::Readers;
 use super::stories::{NOTE_NAMES, story_end};
 use super::text::{self, Story};
@@ -119,7 +125,9 @@ mod floating;
 mod headers;
 mod merged;
 mod notes;
+mod numbers;
 mod pictures;
+mod sections;
 
 /// Word 97-2003 documents as `file.place` reports them.
 pub const FORMAT: Format = Format {
@@ -131,13 +139,14 @@ pub const FORMAT: Format = Format {
     write: false,
     raster: false,
     options: &[],
+    reader: (),
 };
 
-/// The most bytes a stream read from the compound file may hold.
-const MAX_STREAM: u64 = 64 << 20;
-/// The most pieces the document's text may be made of.
+/// The most bytes a stream read from the compound file may hold, for each chunk of the file.
+pub(super) const MAX_STREAM: usize = 64 << 20;
+/// The most pieces the document's text may be made of, for each chunk of the file.
 const MAX_PIECES: usize = 100_000;
-/// The most 512-byte pages of character or of paragraph properties read.
+/// The most 512-byte pages of character or of paragraph properties read for each chunk of the file.
 const MAX_PAGES: usize = 16_384;
 /// The style count `Stshif.cstd` must be below.
 const MAX_STYLES: usize = 0x0FFE;
@@ -145,12 +154,12 @@ const MAX_STYLES: usize = 0x0FFE;
 const MAX_FONTS: usize = 0x7FF0;
 /// The most bytes of a font name kept.
 const MAX_NAME: usize = 256;
-/// The most paragraphs placed type takes from one Word document.
+/// The most paragraphs placed type takes from one chunk of a Word document.
 const MAX_PARAGRAPHS: usize = 100_000;
-/// The most runs of one character formatting placed type takes from one Word document, and the
-/// most runs of character or of paragraph properties read from its property pages.
+/// The most runs of one character formatting placed type takes from one chunk of a Word document, and
+/// the most runs of character or of paragraph properties read from its property pages.
 const MAX_RUNS: usize = 100_000;
-/// The most bytes of properties (Prls) read from the style sheet's styles, the sections, the
+/// The most bytes of properties (Prls) read, for each chunk of the file, from the style sheet's styles, the sections, the
 /// property runs and the piece table's lists; each is read once, and a list's paragraph properties,
 /// and a list whose character properties depend on the text's formatting, count again each time they
 /// are applied.
@@ -173,25 +182,51 @@ const CLX: usize = 33;
 /// The number of pairs FibRgFcLcb97 holds.
 const FC_LCB_97: u16 = 0x005D;
 
-/// Is the file `name` with `bytes` a Word 97-2003 document: a compound file named `.doc`, or one
-/// that holds a `WordDocument` stream?
-pub fn is_doc(name: &str, bytes: &[u8]) -> bool {
-    craft_cfb::sniff(bytes)
-        && (DOC_EXTS.contains(&extension(name).as_str()) || CompoundFile::open(bytes).is_ok_and(|f| f.has_stream("/WordDocument")))
+/// Do the bytes `head` show the start of a compound file, as a Word 97-2003 document is?
+pub fn is_compound_file(head: &[u8]) -> bool {
+    craft_cfb::sniff(head)
 }
 
-/// The main text of a Word 97-2003 document's `bytes` (a compound file), then the text of its text
+/// Is `file`, named `name`, a Word 97-2003 document: a compound file named `.doc`, or one that holds
+/// a `WordDocument` stream? An error when the list of its streams can't be read from the disk.
+pub fn is_doc(name: &str, file: FileSource<'_>) -> std::result::Result<bool, SourceError> {
+    if !is_compound_file(file.head()) {
+        return Ok(false);
+    }
+    if DOC_EXTS.contains(&extension(name).as_str()) {
+        return Ok(true);
+    }
+    let failed = Failed::default();
+    let found = files::compound_file(file, &failed).is_ok_and(|f| f.has_stream("/WordDocument"));
+    failed.check()?;
+    Ok(found)
+}
+
+/// The main text of the Word 97-2003 document `file` (a compound file), then the text of its text
 /// boxes, footnotes and endnotes, then its headers and footers and the text of their text boxes, with
 /// their character and paragraph formatting and pictures, and a warning for each kind of content left
-/// out or changed.
-pub fn import(bytes: &[u8], readers: Readers, cmd: &str) -> Result<(Story, Vec<String>)> {
-    let file = CompoundFile::open(bytes).map_err(|_| damaged(cmd, "its compound file structure is damaged"))?;
+/// out or changed. Of a file on disk, only the lists of its sectors and streams and the streams that
+/// hold these are read, unless it is damaged.
+pub fn import(file: FileSource<'_>, readers: Readers, cmd: &str) -> Result<(Story, Vec<String>)> {
+    let failed = Failed::default();
+    let pictures = Limits::of(files::chunks(file));
+    let read = limits::reading(file.len(), || {
+        files::compound_file(file, &failed)
+            .map_err(|_| damaged(cmd, "its compound file structure is damaged"))
+            .and_then(|file| import_streams(file, pictures, readers, cmd))
+    });
+    failed.check()?;
+    read
+}
+
+/// [`import`] of the compound file `file`, with its pictures within `allowed`.
+fn import_streams(file: CompoundFile<'_>, allowed: Limits, readers: Readers, cmd: &str) -> Result<(Story, Vec<String>)> {
     let wd = stream(&file, "WordDocument", cmd)?.ok_or_else(|| bad(cmd, "not a Word document: its compound file has no WordDocument stream"))?;
     let fib = Fib::read(&wd, cmd)?;
     let table_name = if fib.table_one { "1Table" } else { "0Table" };
     let table = stream(&file, table_name, cmd)?.ok_or_else(|| damaged(cmd, format!("it has no {table_name} stream")))?;
     let clx = fib.part(&table, CLX, cmd)?.ok_or_else(|| damaged(cmd, "it has no piece table"))?;
-    let mut prl_left = MAX_PRL_BYTES;
+    let mut prl_left = limits::count(MAX_PRL_BYTES);
     let (pieces, modifiers) = pieces(clx, &mut prl_left, cmd)?;
     let mut text = main_text(&wd, &pieces, fib.ccp_text, cmd)?;
     let main = text.len();
@@ -200,8 +235,15 @@ pub fn import(bytes: &[u8], readers: Readers, cmd: &str) -> Result<(Story, Vec<S
     // or are not placed.
     let mut stored = fib.ccp_text as usize;
     let boxes = boxes::append(&mut text, (boxes::Owner::MainText, &anchors), (&wd, &table), &pieces, &fib, &mut stored, cmd)?;
-    let notes = notes::append(&mut text, main, (&wd, &table), &pieces, &fib, &mut stored, cmd)?;
-    let headers = headers::append(&mut text, (&wd, &table), &pieces, &fib, &mut prl_left, &mut stored, cmd)?;
+    // Only notes that are numbered automatically, and headers and footers whose own list can be read,
+    // need the sections.
+    let mut notes = notes::append(&mut text, main, (&wd, &table), &pieces, &fib, &mut stored, cmd)?;
+    let numbered = notes::any_automatic(&notes);
+    let [_, headers, ..] = fib.stories;
+    let needed = sections::Needed { notes: numbered && numbers::by_section(&fib), headers: headers > 0 && headers::has_list(&table, &fib, cmd) };
+    let sections = if numbered || needed.headers { sections::read((&wd, &table), &fib, needed, &mut prl_left, cmd)? } else { None };
+    notes::set_rules(&mut notes, &numbers::Numbering::of(&table, &fib, sections.as_ref(), cmd));
+    let headers = headers::append(&mut text, (&wd, &table), &pieces, &fib, sections.as_ref(), &mut stored, cmd)?;
     // Without the headers and footers, their text boxes are left out with them.
     let header_boxes = match &headers {
         Some(h) => boxes::append(&mut text, (boxes::Owner::Headers, &h.anchors), (&wd, &table), &pieces, &fib, &mut stored, cmd)?,
@@ -235,7 +277,7 @@ pub fn import(bytes: &[u8], readers: Readers, cmd: &str) -> Result<(Story, Vec<S
     let headers = headers.unwrap_or_default();
     r.seen.unused_headers = headers.unused;
     r.headers = headers.starts;
-    r.pictures = pictures::Inline::new(&file, Limits::default(), readers);
+    r.pictures = pictures::Inline::new(&file, allowed, readers);
     r.floating = floating;
     r.read(&text, &chpx, &papx, &mut prl_left, cmd)?;
     // Pictures aren't read after Cancel.
@@ -249,28 +291,48 @@ fn damaged(cmd: &str, why: impl std::fmt::Display) -> EngineError {
     bad(cmd, format!("can't read this Word document: {why}"))
 }
 
-/// The error for a Word document with more than [`text::MAX_TEXT`] characters.
+/// The error for a Word document with more than [`text::MAX_TEXT`] characters for each chunk.
 fn too_long(cmd: &str) -> EngineError {
-    bad(cmd, format!("the Word document has too much text to place as type (at most {} MB)", text::MAX_TEXT >> 20))
+    bad(cmd, format!("the Word document has too much text to place as type (at most {} MB)", limits::count(text::MAX_TEXT) >> 20))
 }
 
-/// Takes `bytes` of properties from `left`, the bytes of the [`MAX_PRL_BYTES`] not yet read; an
-/// error when fewer are left.
+/// Takes `bytes` of properties from `left`, the bytes not yet read of the [`MAX_PRL_BYTES`] for each
+/// chunk; an error when fewer are left, or when there isn't the memory for the chunks that are read then.
 fn spend(left: &mut usize, bytes: usize, cmd: &str) -> Result<()> {
-    *left = left
-        .checked_sub(bytes)
-        .ok_or_else(|| bad(cmd, format!("the Word document has more than {} MB of formatting properties, too many to place", MAX_PRL_BYTES >> 20)))?;
+    let most = limits::count(MAX_PRL_BYTES);
+    let after = left.checked_sub(bytes).filter(|after| !past(most.saturating_sub(*after), MAX_PRL_BYTES));
+    *left = after.ok_or_else(|| {
+        let most = most >> 20;
+        bad(cmd, format!("the Word document has more than {most} MB of formatting properties, too many to place"))
+    })?;
     Ok(())
 }
 
-/// The stream `name` of the compound file; None when it has no such stream.
+/// [`spend`] for properties that the document can go without: false, with nothing taken, when there isn't the
+/// memory for the chunks that are read then.
+fn spend_spare(left: &mut usize, bytes: usize, cmd: &str) -> Result<bool> {
+    let used = left.checked_sub(bytes).map(|after| limits::count(MAX_PRL_BYTES).saturating_sub(after));
+    if used.is_some_and(|used| limits::left_out(used, MAX_PRL_BYTES)) {
+        return Ok(false);
+    }
+    spend(left, bytes, cmd)?;
+    Ok(true)
+}
+
+/// The stream `name` of the compound file; None when it has no such stream. One of more than
+/// [`MAX_STREAM`] bytes needs free memory for them.
 fn stream(file: &CompoundFile<'_>, name: &str, cmd: &str) -> Result<Option<Vec<u8>>> {
     if !file.has_stream(name) {
         return Ok(None);
     }
-    file.read_path_capped(name, MAX_STREAM).map(Some).map_err(|error| match error {
+    let most = limits::count(MAX_STREAM) as u64;
+    let size = file.find(name).ok().and_then(|id| file.entry(id)).map_or(0, |entry| entry.size);
+    if size > MAX_STREAM as u64 && size <= most {
+        limits::room(size)?;
+    }
+    file.read_path_capped(name, most).map(Some).map_err(|error| match error {
         craft_cfb::Error::LimitExceeded(_) => {
-            bad(cmd, format!("the Word document is too large to place (its {name} stream holds more than {} MB)", MAX_STREAM >> 20))
+            bad(cmd, format!("the Word document is too large to place (its {name} stream holds more than {} MB)", most >> 20))
         }
         _ => damaged(cmd, format!("its {name} stream is damaged")),
     })
@@ -293,6 +355,8 @@ fn bytes_at(b: &[u8], at: usize, len: usize) -> Option<&[u8]> {
 
 /// What the reader takes from the file information block.
 struct Fib {
+    /// The version of the file format (§2.5.14).
+    nfib: u16,
     /// The table stream is `1Table` (else `0Table`).
     table_one: bool,
     /// The main document's length in characters.
@@ -333,9 +397,12 @@ impl Fib {
         let pair = |i: usize| Some((u32_at(wd, 154 + 8 * i)?, u32_at(wd, 158 + 8 * i)?));
         let fc_lcb =
             (0..usize::from(count)).map(pair).collect::<Option<Vec<_>>>().ok_or_else(|| damaged(cmd, "its file information block is cut short"))?;
+        // The pairs are followed by cswNew and, when that isn't 0, nFibNew, which replaces nFib.
+        let new = 154 + 8 * usize::from(count);
+        let nfib = u16_at(wd, new).filter(|csw| *csw != 0).and_then(|_| u16_at(wd, new + 2)).unwrap_or(field(2)?);
         // FibRgLw97 starts at 64: ccpText is its fourth value.
         let lw = |i: usize| u32_at(wd, 64 + 4 * i).unwrap_or_default();
-        Ok(Self { table_one: flags & 0x0200 != 0, ccp_text: lw(3), stories: [lw(4), lw(5), lw(7), lw(8), lw(9), lw(10)], fc_lcb })
+        Ok(Self { nfib, table_one: flags & 0x0200 != 0, ccp_text: lw(3), stories: [lw(4), lw(5), lw(7), lw(8), lw(9), lw(10)], fc_lcb })
     }
 
     /// The structure FibRgFcLcb's pair `index` locates in the table stream `table`; None when it
@@ -382,8 +449,9 @@ fn pieces(clx: &[u8], prl_left: &mut usize, cmd: &str) -> Result<(Vec<Piece>, Ve
         return Err(broken());
     }
     let n = (lcb - 4) / 12;
-    if n > MAX_PIECES {
-        return Err(bad(cmd, format!("the Word document's text is made of more than {MAX_PIECES} pieces, too many to place")));
+    if past(n, MAX_PIECES) {
+        let most = limits::count(MAX_PIECES);
+        return Err(bad(cmd, format!("the Word document's text is made of more than {most} pieces, too many to place")));
     }
     let mut out = Vec::with_capacity(n);
     for i in 0..n {
@@ -491,7 +559,7 @@ type Char = (char, u32, u8, u16);
 
 /// The first `ccp` characters of the pieces, read from the WordDocument stream `wd`.
 fn main_text(wd: &[u8], pieces: &[Piece], ccp: u32, cmd: &str) -> Result<Vec<Char>> {
-    if ccp as usize > text::MAX_TEXT {
+    if past(ccp as usize, text::MAX_TEXT) {
         return Err(too_long(cmd));
     }
     if pieces.last().is_none_or(|p| p.end < ccp) {
@@ -582,7 +650,7 @@ struct Run<'a> {
 /// the WordDocument stream `wd`, ordered by file position. The bin table's file positions rise
 /// ("MUST be sorted in ascending order", and a PlcBteChpx "MUST NOT contain duplicate stream
 /// offsets"), and so do the runs of its pages one after another: a page listed twice, or pages
-/// whose runs overlap, are damaged. More than [`MAX_RUNS`] runs are refused, and each run's
+/// whose runs overlap, are damaged. More than [`MAX_RUNS`] runs for each chunk are refused, and each run's
 /// properties are taken from `prl_left`.
 fn runs<'a>(wd: &'a [u8], plc: &[u8], kind: Fkp, prl_left: &mut usize, cmd: &str) -> Result<Vec<Run<'a>>> {
     let broken = || damaged(cmd, "its character or paragraph properties are damaged");
@@ -590,8 +658,9 @@ fn runs<'a>(wd: &'a [u8], plc: &[u8], kind: Fkp, prl_left: &mut usize, cmd: &str
         return Err(broken());
     }
     let n = (plc.len() - 4) / 8;
-    if n > MAX_PAGES {
-        return Err(bad(cmd, format!("the Word document has more than {MAX_PAGES} pages of properties, too many to place")));
+    if past(n, MAX_PAGES) {
+        let most = limits::count(MAX_PAGES);
+        return Err(bad(cmd, format!("the Word document has more than {most} pages of properties, too many to place")));
     }
     let fcs = (0..=n).map(|i| u32_at(plc, 4 * i)).collect::<Option<Vec<_>>>().ok_or_else(broken)?;
     if fcs.windows(2).any(|w| w.first() >= w.get(1)) {
@@ -609,8 +678,9 @@ fn runs<'a>(wd: &'a [u8], plc: &[u8], kind: Fkp, prl_left: &mut usize, cmd: &str
         if before.zip(out.get(first)).is_some_and(|(end, r)| r.start < end) {
             return Err(broken());
         }
-        if out.len() > MAX_RUNS {
-            return Err(bad(cmd, format!("the Word document has more than {MAX_RUNS} runs of character or paragraph properties, too many to place")));
+        if past(out.len(), MAX_RUNS) {
+            let most = limits::count(MAX_RUNS);
+            return Err(bad(cmd, format!("the Word document has more than {most} runs of character or paragraph properties, too many to place")));
         }
         spend(prl_left, out.get(first..).unwrap_or_default().iter().map(|r| r.grpprl.len()).sum(), cmd)?;
     }
@@ -1484,6 +1554,9 @@ struct Reader<'a> {
     spans: Vec<(String, Chars)>,
     /// The bytes of text in `spans`.
     len: usize,
+    /// The bytes of text before the blank text that [`Reader::end_story`] drops if the story ends
+    /// here; None: it drops none. The blank text counts towards the limit once text follows it.
+    blank_from: Option<usize>,
     /// The formatting of each paragraph that has ended.
     paras: Vec<Para>,
     /// Past [`MAX_PARAGRAPHS`], [`MAX_RUNS`] or [`text::MAX_TEXT`].
@@ -1524,6 +1597,7 @@ impl<'a> Reader<'a> {
             field_overflow: 0,
             spans: vec![],
             len: 0,
+            blank_from: Some(0),
             paras: vec![],
             full: false,
             seen: Seen::default(),
@@ -1583,7 +1657,7 @@ impl<'a> Reader<'a> {
                 continue;
             }
             paragraphs_read += 1 + segment.iter().filter(|&&(c, ..)| c == '\u{B}').count();
-            if paragraphs_read > MAX_PARAGRAPHS {
+            if past(paragraphs_read, MAX_PARAGRAPHS) {
                 self.full = true;
                 return Ok(());
             }
@@ -1741,16 +1815,22 @@ impl<'a> Reader<'a> {
             self.pending = Some(last);
         }
         match self.part {
-            Part::TextBox { kind, index } if !blank => {
-                self.seen.text_boxes = true;
-                self.seen.unread_anchors |= self.boxes.get(kind).and_then(|b| b.get(index)).is_some_and(|b| b.unread_anchor);
+            Part::TextBox { kind, index } => {
+                let textbox = self.boxes.get(kind).and_then(|boxes| boxes.get(index));
+                if blank {
+                    self.pictures.shapes |= textbox.is_some_and(|b| b.shown && !b.covered && self.floating.omits_box_shape(b.anchor, b.shape));
+                } else {
+                    self.seen.text_boxes = true;
+                    self.seen.unread_anchors |= textbox.is_some_and(|b| b.unread_anchor);
+                }
             }
             Part::Note { kind, .. } if !blank => set(&mut self.seen.notes, kind),
             Part::Header if !blank => self.seen.headers = true,
             _ => {}
         }
         // The stories read so far, without the blank paragraphs dropped at their ends.
-        self.full |= self.len > text::MAX_TEXT || self.spans.len() > MAX_RUNS;
+        self.full |= past(self.len, text::MAX_TEXT) || past(self.spans.len(), MAX_RUNS);
+        self.blank_from = Some(self.len);
         self.story = StoryStart {
             spans: self.spans.len(),
             last: self.spans.last().map_or(0, |(s, _)| s.len()),
@@ -1811,6 +1891,10 @@ impl<'a> Reader<'a> {
     /// Character `c` of the text in formatting `chars`; `mark`: it ends its paragraph's
     /// properties (a page or section break that does is a paragraph's end).
     fn character(&mut self, c: char, chars: Chars, mark: bool) {
+        // Text past a limit is refused, and the rest of its paragraph isn't read.
+        if self.full {
+            return;
+        }
         let symbol = chars.symbol;
         // The runs of other characters aren't split where it changes.
         let chars = Chars { symbol: None, ..chars };
@@ -1893,7 +1977,6 @@ impl<'a> Reader<'a> {
                 self.seen.unmarked_symbols |= symbol.is_some();
                 self.end_paragraph(para, chars);
             }
-            '\u{8}' if self.boxes.iter_mut().any(|b| boxes::show(b, self.at)) => {}
             // The data of a form field or a hyperlink, which shows nothing.
             '\u{1}' if data => {}
             '\u{1}' => {
@@ -1901,17 +1984,10 @@ impl<'a> Reader<'a> {
                 self.put_picture(picture, chars);
             }
             '\u{8}' => {
-                let picture = self.floating.show(self.at, &mut self.pictures);
-                self.put_picture(picture, chars);
-            }
-            '\u{1E}' | '\u{1F}' | '\t' => {
-                self.seen.unmarked_symbols |= symbol.is_some();
-                let placed = match c {
-                    '\u{1E}' => '\u{2011}',
-                    '\u{1F}' => '\u{AD}',
-                    c => c,
-                };
-                self.put(placed, chars);
+                let boxed = self.boxes.iter_mut().any(|b| boxes::show(b, self.at));
+                for picture in self.floating.show(self.at, boxed, &mut self.pictures) {
+                    self.put_picture(Some(picture), chars);
+                }
             }
             // A symbol (`sprmCSymbol`).
             '(' if chars.special => match symbol.and_then(|s| self.symbol(s)) {
@@ -1919,9 +1995,14 @@ impl<'a> Reader<'a> {
                 Some((font, c)) => self.put(c, Chars { font: Some(font), special: false, caps: false, small_caps: false, ..chars }),
                 None => self.seen.symbols = true,
             },
-            c if c.is_control() => {}
+            c if c.is_control() && !matches!(c, '\u{1E}' | '\u{1F}' | '\t') => {}
             c => {
                 self.seen.unmarked_symbols |= symbol.is_some();
+                let c = match c {
+                    '\u{1E}' => '\u{2011}',
+                    '\u{1F}' => '\u{AD}',
+                    c => c,
+                };
                 self.put(c, chars);
             }
         }
@@ -1982,7 +2063,7 @@ impl<'a> Reader<'a> {
     /// Writes the break of the paragraph that has ended.
     fn flush(&mut self) {
         let Some((para, mark)) = self.pending.take() else { return };
-        if self.paras.len() >= MAX_PARAGRAPHS {
+        if past(self.paras.len() + 1, MAX_PARAGRAPHS) {
             self.full = true;
             return;
         }
@@ -1996,21 +2077,27 @@ impl<'a> Reader<'a> {
 
     /// Adds `c` to the text in formatting `chars`; each picture is a run of its own. The limits hold
     /// for the story being read alone: [`Self::end_story`] checks it with the ones before it, once the
-    /// blank paragraphs at its end are dropped.
+    /// blank paragraphs at its end are dropped. The blank paragraphs the text ends with so far may be
+    /// dropped, so they don't count toward [`text::MAX_TEXT`] until text follows them.
     fn push(&mut self, c: char, mut chars: Chars) {
         // A tab or a break written in the formatting of a picture shows none.
         if c != INLINE_CHAR {
             chars.picture = None;
         }
+        if !c.is_whitespace() {
+            self.blank_from = None;
+        } else if c == '\n' {
+            self.blank_from.get_or_insert(self.len);
+        }
         self.len += c.len_utf8();
-        if self.len.saturating_sub(self.story.len) > text::MAX_TEXT {
+        if past(self.blank_from.unwrap_or(self.len).saturating_sub(self.story.len), text::MAX_TEXT) {
             self.full = true;
             return;
         }
         let runs = self.spans.len().saturating_sub(self.story.spans);
         match self.spans.last_mut() {
             Some((s, f)) if *f == chars && chars.picture.is_none() => s.push(c),
-            _ if runs >= MAX_RUNS => self.full = true,
+            _ if past(runs + 1, MAX_RUNS) => self.full = true,
             _ => self.spans.push((c.to_string(), chars)),
         }
     }
@@ -2020,7 +2107,7 @@ impl<'a> Reader<'a> {
     fn warnings(&self, fib: &Fib) -> Vec<String> {
         let mut out = vec![];
         if self.pictures.shapes {
-            out.push("the Word document's drawn shapes, and floating pictures in a group or filling a shape, were left out".to_string());
+            out.push("the Word document's drawn shapes were left out".to_string());
         }
         if self.floating.unread {
             out.push("the Word document's floating pictures and shapes that can't be read were left out".to_string());
@@ -2053,10 +2140,12 @@ impl<'a> Reader<'a> {
         if self.seen.unread_anchors {
             out.push("the Word document's text boxes whose anchors can't be read were placed, hidden or deleted ones included".to_string());
         }
-        for ((name, notes), _) in NOTE_NAMES.iter().zip(&self.notes).zip(self.seen.notes).filter(|(_, placed)| *placed) {
-            // The document may number them in another way.
-            let numbered = notes.numbered_from().map(|n| format!(", numbered from {n}")).unwrap_or_default();
-            out.push(format!("the Word document's {name} were placed after its text{numbered}"));
+        for (kind, ((name, notes), placed)) in NOTE_NAMES.iter().zip(&self.notes).zip(self.seen.notes).enumerate() {
+            if placed {
+                let numbered = notes.numbered_from().map(|n| format!(", numbered from {n}")).unwrap_or_default();
+                out.push(format!("the Word document's {name} were placed after its text{numbered}"));
+            }
+            out.extend(notes.number_warnings(kind));
         }
         for (name, _) in NOTE_NAMES.iter().zip(self.seen.hidden_notes).filter(|(_, hidden)| *hidden) {
             out.push(format!("the Word document's {name} referred to in hidden or deleted text or in a field's instructions were left out"));
@@ -2114,14 +2203,19 @@ impl<'a> Reader<'a> {
 
     /// The text read, without blank paragraphs at its end, and each paragraph's attributes.
     fn finish(mut self, cmd: &str) -> Result<Story> {
-        if self.full {
-            return Err(bad(
+        let refused = || {
+            bad(
                 cmd,
                 format!(
-                    "the Word document has too much text or formatting to place as type (at most {MAX_PARAGRAPHS} paragraphs, {MAX_RUNS} runs and {} MB of text)",
-                    text::MAX_TEXT >> 20
+                    "the Word document has too much text or formatting to place as type (at most {} paragraphs, {} runs and {} MB of text)",
+                    limits::count(MAX_PARAGRAPHS),
+                    limits::count(MAX_RUNS),
+                    limits::count(text::MAX_TEXT) >> 20
                 ),
-            ));
+            )
+        };
+        if self.full {
+            return Err(refused());
         }
         let last = self.pending.take().map_or(self.para, |(para, _)| para);
         self.paras.push(last);
@@ -2132,6 +2226,10 @@ impl<'a> Reader<'a> {
         {
             all.truncate(at);
             self.paras.pop();
+        }
+        // The blank first paragraph of a document without text is kept.
+        if past(all.len(), text::MAX_TEXT) {
+            return Err(refused());
         }
         let mut pictures = self.pictures.take();
         let mut keep = all.len();
@@ -2154,12 +2252,15 @@ impl<'a> Reader<'a> {
             }
         }
         let paras = self.paras.iter().map(Para::style).collect();
-        Ok(Story { runs, paras, right_markers: vec![], pictures })
+        Ok(Story { runs, paras, right_markers: vec![], pictures, one_chunk: false })
     }
 }
 
 #[cfg(test)]
 mod tests {
+    #[cfg(not(target_family = "wasm"))]
+    use vectorcraft_doc::source::with_free;
+
     use super::*;
 
     #[test]
@@ -2173,8 +2274,12 @@ mod tests {
         let mut seen = vec![];
         // sprmCFBold 1, sprmCHps 24, sprmCCv, a variable operand of 2 bytes, then a cut-off Prl.
         let grpprl = [0x35, 0x08, 0x01, 0x43, 0x4A, 24, 0, 0x70, 0x68, 1, 2, 3, 0, 0x2A, 0xC6, 2, 9, 9, 0x43, 0x4A, 1];
-        each_prl(&grpprl, |sprm, op| seen.push((sprm, op.to_vec())));
+        assert!(!each_prl(&grpprl, |sprm, op| seen.push((sprm, op.to_vec()))));
         assert_eq!(seen, [(0x0835, vec![1]), (0x4A43, vec![24, 0]), (0x6870, vec![1, 2, 3, 0]), (0xC62A, vec![9, 9])]);
+        // Whole ones, alone and with a byte of 0 after them, and half of a sprm.
+        for (end, whole) in [(&[][..], true), (&[0][..], true), (&[0x43][..], false)] {
+            assert_eq!(each_prl(&[&grpprl[..18], end].concat(), |_, _| {}), whole, "{end:?}");
+        }
     }
 
     #[test]
@@ -2192,6 +2297,78 @@ mod tests {
             sizes.push((r.spans.iter().map(|(s, _)| s.as_str()).collect::<String>(), r.len));
         }
         assert_eq!(sizes, [("a".to_string(), 1), ("a".to_string(), 1), ("a\né".to_string(), 4)]);
+    }
+
+    /// A file of two chunks may have twice the text of one, when there is the memory for it.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn a_longer_document_may_have_more_text() {
+        let sheet = Sheet::default();
+        let long = ["\u{3000}".repeat(text::MAX_TEXT / 3 + 1), "b\r".to_string()].concat();
+        let read = |bytes: usize, free: u64| {
+            with_free(Some(free), None, || {
+                limits::reading(bytes as u64, || {
+                    let mut r = Reader::new(&sheet, &[], &[]);
+                    long.chars().for_each(|c| r.character(c, Chars::default(), false));
+                    r.end_story();
+                    r.finish("test").map(|story| story.runs.iter().map(|run| run.text.len()).sum::<usize>())
+                })
+            })
+            .map_err(|e| e.to_string())
+        };
+        let refused = read(text::MAX_TEXT, 1 << 40).unwrap_err();
+        assert!(refused.contains("4 MB of text"), "{refused}");
+        assert_eq!(read(text::MAX_TEXT + 1, 1 << 40), Ok(long.len() - 1));
+        assert_eq!(read(text::MAX_TEXT + 1, 0), Err(SourceError::Memory.to_string()));
+    }
+
+    /// The properties of a second chunk need its memory, those of the first one none.
+    #[cfg(not(target_family = "wasm"))]
+    #[test]
+    fn more_formatting_properties_than_one_chunk_has_need_free_memory() {
+        let read = |free: u64, lists: &[usize]| {
+            let spent = with_free(Some(free), None, || {
+                limits::reading(text::MAX_TEXT as u64 + 1, || {
+                    let mut left = limits::count(MAX_PRL_BYTES);
+                    lists.iter().try_for_each(|bytes| spend(&mut left, *bytes, "test"))?;
+                    Ok(left)
+                })
+            });
+            spent.map_err(|e| e.to_string())
+        };
+        assert_eq!(read(0, &[MAX_PRL_BYTES]), Ok(MAX_PRL_BYTES));
+        assert_eq!(read(0, &[MAX_PRL_BYTES, 1]), Err(SourceError::Memory.to_string()));
+        assert_eq!(read(1 << 40, &[MAX_PRL_BYTES, 1]), Ok(MAX_PRL_BYTES - 1));
+        let refused = read(1 << 40, &[MAX_PRL_BYTES, MAX_PRL_BYTES, 1]).unwrap_err();
+        assert!(refused.contains("more than 32 MB of formatting properties"), "{refused}");
+    }
+
+    /// Blank text longer than the limit is dropped at the end of a story, and refused when text
+    /// follows it in the story or when it is kept.
+    #[test]
+    fn blank_text_past_the_limit_is_refused_only_when_it_is_kept() {
+        let sheet = Sheet::default();
+        let spaces = "\u{3000}".repeat(text::MAX_TEXT / 3 + 1);
+        let read = |stories: &[&str]| {
+            let mut r = Reader::new(&sheet, &[], &[]);
+            for story in stories {
+                story.chars().for_each(|c| r.character(c, Chars::default(), false));
+                r.end_story();
+            }
+            r.finish("test").map(|story| story.runs.iter().map(|run| run.text.as_str()).collect::<String>()).map_err(|e| e.to_string())
+        };
+        assert_eq!(read(&["a\r", &spaces, "b\r"]).as_deref(), Ok("a\nb"));
+        assert_eq!(read(&[&format!("a\r{spaces}\r"), "b\r"]).as_deref(), Ok("a\nb"));
+        let [between, before, after] = [format!("a\r{spaces}b\r"), format!("{spaces}b\r"), format!("a{spaces}\r")];
+        for kept in [&[between.as_str()][..], &["a\r", before.as_str()], &[after.as_str(), "b\r"]] {
+            let refused = read(kept);
+            assert!(refused.as_ref().is_err_and(|e| e.contains("4 MB of text")), "{refused:?}");
+        }
+        // Without a story after it, the main text's own end isn't one: its first paragraph is kept.
+        let mut r = Reader::new(&sheet, &[], &[]);
+        spaces.chars().for_each(|c| r.character(c, Chars::default(), false));
+        assert!(!r.full);
+        assert!(r.finish("test").is_err_and(|e| e.to_string().contains("4 MB of text")));
     }
 
     #[test]

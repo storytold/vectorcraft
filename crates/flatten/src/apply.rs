@@ -2,37 +2,48 @@ use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
+use craft_geom::{CubicBez, ParamCurve, Point, Vec2};
 use vectorcraft_brush::{Brush, BrushKind, BrushLookup};
 use vectorcraft_color::cms::PROCESS_PLATES;
 use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
-use vectorcraft_doc::TextWrap;
 use vectorcraft_doc::coverage;
 use vectorcraft_doc::inks::{spot_color, swatch_ink};
-use vectorcraft_doc::open_fills::OpenFill;
-use vectorcraft_doc::pattern::MaskScope;
+use vectorcraft_doc::open_fills::{OpenFill, fills_only_closed, is_part_effect};
+use vectorcraft_doc::overprint::{image_row_draws, refuses_colorize};
+use vectorcraft_doc::pattern::{MaskScope, row_has_shape};
+use vectorcraft_doc::random_transform::settle_appearance;
 use vectorcraft_doc::separated::{InkPlate, MAX_NAME, Separated};
+use vectorcraft_doc::{LineJoin, StrokeLayer, TextRun, TextWrap};
 use vectorcraft_engine_art::clip_group;
+use vectorcraft_engine_art::type_layout::drawn_runs;
 use vectorcraft_render::draws_transparent_bitmap;
+pub use vectorcraft_tools::builder::is_live_group;
 
 use super::analysis::{
-    Faces, LiveClipWork, OutlineOutput, Scratch, TOO_MANY_GRAPHICS, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clip_outline_path,
-    clips_nothing_shown, clips_unpainted_art, effects_bounds, effects_grid, effects_source, enclosing_transparency, finite, flatten_groups,
-    has_effects, holds_graphics, holds_live_type, masked, outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn, overlapping,
-    painted, painted_clips, reach, shows_nothing, shows_see_through_pixels, shows_transparent_tiles,
+    Clips, Faces, LiveClipWork, OutlineOutput, OutlinedInPlace, Scratch, TOO_MANY_GRAPHICS, TOO_MANY_LIVE_OBJECTS, TooManyLiveObjects, clear_shape,
+    clip_outline_path, clips_by, clips_nothing_shown, clips_unpainted_art, drop_hidden_art, effects_bounds, effects_grid, effects_source,
+    enclosing_transparency, finite, flatten_groups, fully_transparent, has_effects, holds_graphics, holds_live_type, masked, members_beside_clip,
+    outline_text_in_place, outlined_clipping_text, outlined_text_as_drawn, overlapping, painted, painted_clipping_piece, painted_clips, reach,
+    region_unpainted, shows_nothing, shows_see_through_pixels, shows_transparent_tiles,
 };
 use super::compose::{
-    Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PROCESS_PLANE, PlacedRamp, Px, RegionSpots, SPOT_PLANE, SpotInks, WHITE, grown_clip,
-    painted_outline, smooth_region,
+    Builder, CLEAR, Composer, Elem, Fill, Kind, OUTLINE_CORNERS, PROCESS_PLANE, PlacedRamp, Px, RegionSpots, SPOT_PLANE, SpotInks, WHITE, clipped,
+    grown_clip, painted_outline, smooth_region,
 };
+use super::fades::Fades;
 use super::files::{Files, Holds, unread_warning};
 use super::options::FlattenOptions;
+use super::place::{Fit, Places};
+use super::reach::{ClipReach, MAX_LINES, beside};
+use super::replaced::{ClipArea, FlattenedArt, ReplacedArt};
 use super::report::{LayerGroup, flattenable};
 use super::underlap::{SharedEdges, alphas, image_underlap, underlap};
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BTreeSet, BlendMode, Color, ColorMode, Document, Effect, EngineError, FillLayer, FillRule, ImageBlob,
     ImageObject, Inks, Knockout, MAX_PIXELS, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Swatch, composite, effects, isolated_doc, leaves,
-    planes_cmyk, po, separate, shape_node, shapes, try_outline_strokes_with_retry, unique_key,
+    node_path, planes_cmyk, po, separate, shape_node, shapes, try_outline_strokes_with_retry, unique_key,
 };
+use crate::own_paint::{PAINTED_OVER, PaintScope, before_targets, changes_shapes};
 use crate::spots::{self, FlattenedSpots};
 use crate::wraps::{carry_wrap, holds_objects, is_wrap_object, on_copy, pieces_keep, shared_by_wrap_objects, wrapped_units};
 
@@ -101,9 +112,10 @@ impl Plan {
 
     /// Puts the objects of each of `groups` of `d` that flattening keeps in the place of the group, as
     /// [`Self::with_art_of_kept_layers`] does the art of a layer. A group stays one object when `o` can
-    /// change more than those objects: its clipping path, or overprints of its own fills and strokes.
+    /// change more than those objects: its clipping path, or overprints of its own fills and strokes
+    /// that show.
     pub(super) fn with_objects_of_kept_groups(mut self, d: &Document, o: &FlattenOptions, groups: &HashMap<NodeId, LayerGroup>) -> Result<Self> {
-        let whole = |id: &NodeId| d.node(*id).is_some_and(|g| g.clips() || (!o.preserve_overprints && overprints(g)));
+        let whole = |id: &NodeId| d.node(*id).is_some_and(|g| g.clips() || drops_shown_overprint(d, g, o));
         let gone: HashSet<NodeId> = self.kept.iter().copied().filter(|id| groups.contains_key(id) && !whole(id)).collect();
         let (shown, mut transparent): (Vec<_>, Vec<_>) = self.transparent.iter().copied().partition(|id| gone.contains(id));
         // A group with one child shows transparency through that child, so only the other groups need another planning pass.
@@ -147,12 +159,18 @@ impl Plan {
 
 /// One group of overlapping objects with transparency and what replaces it.
 pub struct Flat {
-    /// Its objects in paint order; the result takes the place of the last.
+    /// Its objects in paint order.
     pub roots: Vec<NodeId>,
+    /// The one whose place the result takes ([`Places::fit`]).
+    place: NodeId,
     pub(super) regions: Regions,
     /// Where its image goes, and the image (once rendered).
     pub(super) area: Option<Area>,
-    raster: Option<Raster>,
+    pub(super) raster: Option<Raster>,
+    /// The parts of its art that change: regions where transparency or blending shows, those that lose
+    /// a spot ink, those that a knockout erases and what the image takes in. Left empty by a plan that
+    /// renders nothing.
+    replaced: Vec<ReplacedArt>,
     /// When the group is one block of type over several lines: its lines, to group the regions by.
     lines: Option<Lines>,
     /// The open paths in it that Document Setup › Don't Fill Open Paths leaves unpainted: they stay
@@ -167,6 +185,10 @@ pub struct Flat {
     wrap: Option<TextWrap>,
     /// Where art in a spot ink is composited in process inks.
     mixed_spots: Vec<PathData>,
+    /// Whether art underneath shows through the replacement as it does through its objects.
+    /// The replacement keeps alpha, and its objects neither read the backdrop nor composite
+    /// in a knockout context.
+    shows_art_under: bool,
 }
 
 /// The visible open paths in `n` (as plain art) that only paint nothing because Don't Fill Open Paths
@@ -271,6 +293,8 @@ pub struct Area {
     undecoded: Vec<PathData>,
     /// Rendering the raster counted an image decode failure.
     undecoded_anywhere: bool,
+    /// Where the art that the image takes in paints.
+    replaced: Vec<ReplacedArt>,
     /// Whether it takes in part of a wrap object whose text wrap options the result keeps
     /// ([`Flat::wrap`]).
     wraps: bool,
@@ -295,6 +319,9 @@ pub struct RegionFill {
     pub(super) line: usize,
     /// Whether it is part of a wrap object whose text wrap options the result keeps ([`Flat::wrap`]).
     pub(super) wraps: bool,
+    /// Whether the art of the region shows transparency or blending, or loses a spot ink. The region
+    /// of opaque art that keeps its look does not.
+    pub(super) changes: bool,
 }
 
 /// A rendered image of complex regions, clipped to them or not.
@@ -491,6 +518,194 @@ fn darkened_plate(plate: &Document) -> Document {
     out
 }
 
+/// Why an object with a geometry effect that could not be applied in full is not flattened.
+pub const EFFECT_INCOMPLETE: &str = "Flatten Transparency: a geometry effect could not be applied in full";
+
+/// What `evaluate` gives, and whether a geometry effect in it could not be applied in full, which
+/// only counts with [`FlattenOptions::whole_effects`].
+fn noting_incomplete<T>(o: &FlattenOptions, evaluate: impl FnOnce() -> T) -> (T, bool) {
+    if o.whole_effects { effects::noting_incomplete_effects(evaluate) } else { (evaluate(), false) }
+}
+
+/// Which of the objects in the layer of `d`, copies of objects `ids` of `src`, show a geometry effect
+/// that [`effects::bake_isolated_document`], given `faces`, could not apply in full, when it left one of
+/// them incomplete. Each is baked on its own, and again without its art that does not show
+/// ([`drop_hidden_art`]) when that fails. Those that then bake in full lose that art in `d`, whose effects
+/// could otherwise take the limits that the rest needs. Those that bake in full alone can still reach a
+/// limit that they share: the ones past it count ([`note_past_shared_limit`]).
+fn incomplete_roots(d: &mut Document, src: &Document, ids: &[NodeId], faces: &[bool], o: &FlattenOptions) -> Vec<bool> {
+    let mut probe = isolated_doc(d, vec![]);
+    let mut fails = |n: &Arc<Node>, faces: bool| {
+        if let Some(children) = probe.layers.first_mut().and_then(|l| Arc::make_mut(l).children_mut()) {
+            *children = vec![n.clone()];
+        }
+        effects::noting_incomplete_effects(|| effects::bake_isolated_document(&probe, &[faces])).1
+    };
+    let mut roots: Vec<Arc<Node>> = d.layers.first().and_then(|l| l.children()).cloned().unwrap_or_default();
+    let mut incomplete: Vec<bool> = roots
+        .iter_mut()
+        .zip(ids.iter().zip(faces))
+        .map(|(root, (&id, &faces))| {
+            // This bake visits clipping children but does not place symbols or bake mask art separately.
+            if !effects::needs_bake(root) || !fails(root, faces) {
+                return false;
+            }
+            let mut shown = (**root).clone();
+            drop_hidden_art(&mut shown, clear_shape(src, id));
+            let shown = Arc::new(shown);
+            if fails(&shown, faces) {
+                return true;
+            }
+            *root = shown;
+            false
+        })
+        .collect();
+    // A distorted Repeater that does not show takes nothing from the shared limits, and one past them does
+    // not count.
+    let written = effects::WrittenArt { hidden: true, ..Default::default() };
+    for ((root, &id), _) in roots.iter_mut().zip(ids).zip(&incomplete).filter(|(_, incomplete)| !**incomplete) {
+        if effects::holds_distorted_repeater(d, root, written) {
+            drop_hidden_art(Arc::make_mut(root), clear_shape(src, id));
+        }
+    }
+    let clip_bounds = |id: NodeId| {
+        let (region, _) = effects::clip_outline(src.node(id)?.clipping_path()?)?;
+        PathData::from_bezpath(&region).bounds()
+    };
+    let mut known: HashMap<NodeId, Option<Rect>> = HashMap::new();
+    let mut clip_bounds = |id: NodeId| *known.entry(id).or_insert_with(|| clip_bounds(id));
+    let symbols = d.symbol_boxes();
+    let reaches = roots.iter().zip(ids).map(|(root, &id)| {
+        let shows = !shows_nothing(src, id, root) || (src.is_visible(id) && clear_shape(src, id).shows());
+        let own = craft_geom::union_opt(reach(root), placed_bounds(root, &symbols)).filter(|_| shows)?;
+        let clipped = clip_ancestors(src, id).into_iter().try_fold(own, |r, clip| clip_bounds(clip).map(|b| r.intersect(b)))?;
+        (clipped.area() > 0.0).then_some(clipped)
+    });
+    let reaches: Vec<Option<Rect>> = reaches.collect();
+    drop(symbols);
+    note_past_shared_limit(d, &roots, &reaches, faces, &mut incomplete, o);
+    if let Some(children) = d.layers.first_mut().and_then(|l| Arc::make_mut(l).children_mut()) {
+        *children = roots;
+    }
+    incomplete
+}
+
+/// The visual bounds of the visible art of `n`, its symbol instances measured by their art in `symbols`.
+fn placed_bounds(n: &Node, symbols: &vectorcraft_doc::SymbolBoxes) -> Option<Rect> {
+    if !n.visible || n.is_guide() {
+        return None;
+    }
+    match &n.kind {
+        NodeKind::Group { children, clip: false } | NodeKind::Layer { children, clip: false, .. } => {
+            children.iter().fold(None, |acc, c| craft_geom::union_opt(acc, placed_bounds(c, symbols)))
+        }
+        _ => n.visual_bounds_with(symbols),
+    }
+}
+
+/// Add to `incomplete` those of `roots`, objects of `d` whose effects apply in full on their own, that are
+/// past a limit that the objects of one bake share. Objects that show transparency take the limit first,
+/// then those that flatten with them ([`flatten_groups`]), since other opaque objects stay, and last those
+/// that do not show: `reaches` gives where each shows. Geometry effects are no transparency: baking
+/// replaces them with their art.
+fn note_past_shared_limit(d: &Document, roots: &[Arc<Node>], reaches: &[Option<Rect>], faces: &[bool], incomplete: &mut [bool], o: &FlattenOptions) {
+    fn keep_raster_effects(n: &mut Node) {
+        n.appearance.effects.retain(|e| effects::is_raster(&e.id));
+        n.appearance.items.iter_mut().for_each(|row| row.effects_mut().retain(|e| effects::is_raster(&e.id)));
+        n.children_mut().into_iter().flatten().for_each(|c| keep_raster_effects(Arc::make_mut(c)));
+    }
+    // An object with an opacity mask shows transparency whatever its mask holds.
+    fn symbols_in(n: &Node) -> HashSet<&str> {
+        if !n.visible {
+            return HashSet::new();
+        }
+        match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => HashSet::from([symbol.as_str()]),
+            NodeKind::Text(t) => t.runs.iter().filter_map(|run| run.inline.as_ref()).map(|inline| inline.symbol.as_str()).collect(),
+            _ => n.children().into_iter().flatten().flat_map(|c| symbols_in(c)).collect(),
+        }
+    }
+    let shows_transparency = |n: &Node| {
+        let mut n = n.clone();
+        keep_raster_effects(&mut n);
+        o.shows_transparency(d, &n) || o.draws_see_through_image(&n) || shows_transparent_tiles(d, &n, o)
+    };
+    if incomplete.iter().filter(|incomplete| !**incomplete).count() < 2 {
+        return;
+    }
+    // The symbols whose art shows transparency, that of the symbols in it included. Instances draw the art
+    // also when its root is hidden.
+    let symbols: Vec<_> = d.symbols.iter().map(|s| (s.name.as_str(), vectorcraft_doc::symbol_overrides::root_shown(&s.art))).collect();
+    let holds: Vec<_> = symbols.iter().map(|(name, art)| (*name, symbols_in(art))).collect();
+    let mut clear: HashSet<&str> = symbols.iter().filter(|(_, art)| shows_transparency(art)).map(|(name, _)| *name).collect();
+    loop {
+        let before = clear.len();
+        for (name, inner) in &holds {
+            if !inner.is_disjoint(&clear) {
+                clear.insert(*name);
+            }
+        }
+        if clear.len() == before {
+            break;
+        }
+    }
+    let see_through = |(n, reach): (&Arc<Node>, &Option<Rect>)| reach.is_some() && (shows_transparency(n) || !symbols_in(n).is_disjoint(&clear));
+    let see_through: Vec<bool> = roots.iter().zip(reaches).map(see_through).collect();
+    let mut flattened = see_through.clone();
+    // A cancelled sweep leaves the order as it is: the plan stops before it is used.
+    for g in flatten_groups(reaches, reaches, &see_through, 0.0).unwrap_or_default() {
+        if g.iter().any(|&i| see_through[i]) {
+            g.into_iter().for_each(|i| flattened[i] = true);
+        }
+    }
+    let mut whole: Vec<usize> = (0..roots.len()).filter(|&i| !incomplete[i]).collect();
+    whole.sort_by_key(|&i| (reaches[i].is_none(), !see_through[i], !flattened[i]));
+    let faces: Vec<bool> = whole.iter().map(|&i| faces[i]).collect();
+    let probe = isolated_doc(d, whole.iter().map(|&i| (*roots[i]).clone()).collect());
+    for (i, past_limit) in whole.into_iter().zip(effects::incomplete_in_isolated_document(&probe, &faces)) {
+        incomplete[i] = past_limit;
+    }
+}
+
+/// Bake whole roots first to preserve their share of the bake budget, then restore paint order.
+fn bake_whole_roots_first(mut d: Document, faces: &[bool], incomplete: &[bool]) -> Document {
+    let Some(children) = d.layers.first_mut().and_then(|l| Arc::make_mut(l).children_mut()) else { return d };
+    let mut order: Vec<_> = (0..children.len()).collect();
+    order.sort_by_key(|&i| incomplete[i]);
+    let faces: Vec<_> = order.iter().map(|&i| faces[i]).collect();
+    *children = order.iter().map(|&i| children[i].clone()).collect();
+    let mut d = effects::bake_isolated_document(&d, &faces).unwrap_or(d);
+    if let Some(children) = d.layers.first_mut().and_then(|l| Arc::make_mut(l).children_mut()) {
+        let mut restored: Vec<_> = order.into_iter().zip(std::mem::take(children)).collect();
+        restored.sort_unstable_by_key(|&(i, _)| i);
+        children.extend(restored.into_iter().map(|(_, child)| child));
+    }
+    d
+}
+
+/// Whether the clipping path of a clip group or clipping layer around object `id` of `src`, which cuts
+/// the flat art of the object, has a geometry effect that could not be applied in full. `known` keeps
+/// what each path gave, and `paths` which path each clip has.
+fn clip_incomplete(src: &Document, id: NodeId, paths: &mut vectorcraft_doc::ClippingPathCache, known: &mut HashMap<NodeId, bool>) -> bool {
+    clips_count()
+        && src.ancestry(id).unwrap_or_default().windows(2).any(|pair| {
+            let Some(clip) = paths.get(src, pair[0]) else { return false };
+            // The clipping path itself is not clipped art.
+            clip != pair[1]
+                && *known.entry(clip).or_insert_with(|| {
+                    let Some(clip) = src.node(clip) else { return false };
+                    let mut left = vectorcraft_doc::MAX_SYMBOL_NODES;
+                    effects::noting_incomplete_effects(|| clip_outline_path(clip, &mut left)).1
+                })
+        })
+}
+
+/// `src` without the fills of open paths that it hides, in the amounts of one ink when `plate`.
+fn drawn_document(src: &Document, plate: bool) -> Cow<'_, Document> {
+    let drawn = src.with_open_fills_hidden();
+    if plate { Cow::Owned(darkened_plate(&drawn)) } else { drawn }
+}
+
 /// [`plan_noting`] with `o`'s [`FlattenOptions::overprinting_colorize`] as it is. → the plan, and
 /// the objects flattened groups are composited over, each with the area the group's output covers.
 fn plan_keeping(
@@ -502,6 +717,7 @@ fn plan_keeping(
     note_regions: Option<&[Rect]>,
     preserve_source_order: bool,
 ) -> Result<(Plan, Vec<(NodeId, Rect)>)> {
+    let _source_fonts = vectorcraft_doc::placed_document::PlacedCompositeFonts::enter(!src.composite_fonts.is_empty());
     let tmp = isolated_doc(src, roots.iter().filter_map(|id| src.node(*id).cloned()).collect());
     let tmp = tmp.with_open_fills_hidden();
     let mut tmp = crate::plates::with_brush_art(&tmp).into_owned();
@@ -515,7 +731,16 @@ fn plan_keeping(
     // the placed documents that stay and bakes their art itself. The groups and layers around
     // each root, which `tmp` leaves out, choose between the image and the faces of rendered 3D effects.
     let faces: Vec<bool> = roots.iter().filter_map(|id| src.node(*id)).map(|n| effects::has_paths_only_effects_around(src, n)).collect();
-    let baked = effects::bake_isolated_document(&tmp, &faces).unwrap_or(tmp);
+    let (baked, failed) = noting_incomplete(o, || effects::bake_isolated_document(&tmp, &faces));
+    // Stop here when canceled: a bake that stopped early is not an effect that failed.
+    vectorcraft_doc::cancel::check()?;
+    let mut incomplete = vec![false; roots.len()];
+    let baked = if failed {
+        incomplete = incomplete_roots(&mut tmp, src, roots, &faces, o);
+        bake_whole_roots_first(tmp, &faces, &incomplete)
+    } else {
+        baked.unwrap_or(tmp)
+    };
     let placed_swatches = baked.private_placed_swatches().clone();
     // The art of placed files names a converted ink by the private name of its swatch.
     let mut own = o.clone();
@@ -534,8 +759,11 @@ fn plan_keeping(
     let (plain, diagnostics): (Vec<_>, Vec<_>) = art
         .iter()
         .zip(roots)
-        .map(|(n, &id)| {
-            let mut plain = sc.plain_root(n, src, id, Some(OutlineOutput::new(regions, src, id)));
+        .zip(&mut incomplete)
+        .map(|((n, &id), incomplete)| {
+            // This bakes the effects in the art of symbols, live objects and placed documents.
+            let (mut plain, failed) = noting_incomplete(o, || sc.plain_root(n, src, id, Some(OutlineOutput::new(regions, src, id))));
+            *incomplete |= failed;
             // What is made of the objects in a group has their options already.
             if let Some(source) = src.node(id).filter(|s| is_wrap_object(s) || !holds_objects(s)) {
                 carry_wrap(source, &mut plain);
@@ -553,7 +781,7 @@ fn plan_keeping(
     let o = &sc.o;
     // Each object as its clip groups and clipping layers show it, and whether one of those has a
     // clipping path that makes too many objects to know its region.
-    let mut clip_outlines = ClipOutlines::new();
+    let mut clip_outlines = ClipOutlines::default();
     let budgets = (&mut sc.symbol_nodes_left, &mut sc.unshown_nodes_left);
     let (clipped, clip_refused) = clipped_roots(src, roots, &plain, regions, &mut clip_outlines, budgets);
     let reaches: Vec<Option<Rect>> = plain.iter().zip(&clipped).map(|(n, c)| reach(n).zip(reach(c)).map(|(a, b)| a.intersect(b))).collect();
@@ -562,6 +790,15 @@ fn plan_keeping(
         let on_pages = |r: Rect| regions.map_or_else(|| shows(r), |rs| rs.iter().any(|page| shows(r.intersect(*page))));
         if error.is_none() && !shows_nothing(src, roots[i], &plain[i]) && reaches[i].is_some_and(on_pages) {
             *error = Some(EngineError::Other(TOO_MANY_LIVE_OBJECTS.into()));
+        }
+    }
+    let mut clips = HashMap::new();
+    for (i, (error, incomplete)) in outline_errors.iter_mut().zip(&mut incomplete).enumerate() {
+        let id = roots[i];
+        let shows = || !shows_nothing(src, id, &plain[i]) || (src.is_visible(id) && clear_shape(src, id).shows());
+        *incomplete = o.whole_effects && shows() && (*incomplete || clip_incomplete(src, id, &mut clip_outlines.paths, &mut clips));
+        if *incomplete && error.is_none() {
+            *error = Some(EngineError::Other(EFFECT_INCOMPLETE.into()));
         }
     }
     // Baking the art placed documents show can have added images. Unexpanded live art has unknown transparency.
@@ -611,11 +848,11 @@ fn plan_keeping(
     let groups = groups(src, roots, &plain, &reaches, &joining, o)?;
     let tops: Vec<Vec<usize>> = groups.iter().filter(|g| o.in_layers && g.len() > 1).cloned().collect();
     // The fills of clipping paths go behind the art as the canvas shows them.
-    let as_drawn = src.with_open_fills_hidden();
-    let as_drawn = if o.plate { std::borrow::Cow::Owned(darkened_plate(&as_drawn)) } else { as_drawn };
+    let as_drawn = drawn_document(src, o.plate);
+    let reads: Vec<bool> = plain.iter().map(reads_backdrop).collect();
+    let places = groups.iter().any(|g| g.len() > 1).then(|| Places::new(src, roots, &reaches, &reads, o)).transpose()?;
     let mut queue = if preserve_source_order {
-        let blending: Vec<bool> = plain.iter().map(reads_backdrop).collect();
-        split_placed_source_groups(src, roots, &reaches, &blending, groups)?
+        split_placed_source_groups(src, roots, &reaches, &reads, groups, &o.target_clip_layers)?
     } else {
         groups.into_iter().map(|group| (group, false)).collect()
     };
@@ -627,13 +864,19 @@ fn plan_keeping(
     // An export puts no art back in layers.
     let opaque_apart = o.in_layers.then_some(see_through.as_slice());
     // Would parts of group `g` that stay at their own places lie under another group that they
-    // touch? Its place is that of its topmost object, between two objects of `g`.
+    // touch? The topmost object of that group is between two objects of `g`.
     let crossed = |g: &[usize]| {
         let touch = |i: usize, k: usize| reaches[i].zip(reaches[k]).is_some_and(|(a, b)| a.intersect(b).area() > 0.0);
         let between = |t: usize| g.first().is_some_and(|&first| first < t) && g.last().is_some_and(|&top| t < top);
         tops.iter().filter(|h| h.last().is_some_and(|&t| between(t))).flatten().any(|&k| g.iter().any(|&i| touch(i, k)))
     };
+    let spot_swatches = spot_names(src, &sc.placed_swatches, &o.converted_spots);
     let mut backdrops = vec![];
+    // What [`colored_cells`] found for the images looked at, by their bytes.
+    let file_colors = std::cell::RefCell::new(HashMap::new());
+    // The outlines of the clipping paths around those images, and how many lines the others can have.
+    let image_clips = std::cell::RefCell::new((HashMap::new(), MAX_LINES));
+    let fading_art = Fades::new(o.ink_images || o.plate);
     while let Some((g, keep_layer_alpha)) = queue.pop() {
         vectorcraft_doc::cancel::check()?;
         let layer_options;
@@ -645,10 +888,11 @@ fn plan_keeping(
         };
         // A plate of PostScript separations holds the amounts of one ink, as an ink image does of four.
         let inks = o.ink_images || o.plate;
-        let tiles = o.over_white.is_some() && g.iter().any(|&i| shows_transparent_tiles(&sc.doc, &plain[i], o));
-        let fading = tiles
-            || (o.over_white.is_some() && g.iter().any(|&i| o.draws_see_through_image(&plain[i])))
-            || (inks && g.iter().any(|&i| fades_by_image(&plain[i])));
+        let tiled = |i: usize| o.over_white.is_some() && shows_transparent_tiles(&sc.doc, &plain[i], o);
+        let see_through_image = |i: usize| o.over_white.is_some() && o.draws_see_through_image(&plain[i]);
+        let fades_out = |i: usize| see_through_image(i) || (inks && fades_by_image(&plain[i])) || tiled(i);
+        let tiles = g.iter().any(|&i| tiled(i));
+        let fading = tiles || g.iter().any(|&i| fades_out(i));
         // Over bare paper the file writes the images as they look.
         let mut painted_under = vec![];
         if fading
@@ -667,29 +911,13 @@ fn plan_keeping(
             out.kept.extend(g.iter().map(|&i| roots[i]));
             continue;
         }
-        // An image that fades out past the art under it keeps its fade with Anti-alias off too, and
-        // so does the raster effect that print makes such an image of.
-        let fading_options;
-        let o = if !o.anti_alias && (fading || (inks && g.iter().any(|&i| fades_by_effect(&plain[i])))) {
-            fading_options = FlattenOptions { anti_alias: true, ..o.clone() };
-            &fading_options
-        } else {
-            o
-        };
         // Where the file writes clear pixels white, the raster is clipped to its art, so that it
         // hides nothing beside that art.
         let clip_art = fading && o.whitens_clear_pixels();
-        // A group that stays inside the clip groups and clipping layers of its topmost object
-        // replaces only the objects inside them, over the others, which are flattened on their own.
-        // What is left of the group can still hold art that keeps apart, so it is split until it does not.
-        let (mut g, mut under) = (g, vec![]);
-        while let Some((inside, below)) = inside_and_under(src, roots, &g)
-            .or_else(|| opaque_and_under(src, roots, &g, &layered, opaque_apart?).filter(|_| !crossed(&g)))
-            .or_else(|| in_layer_and_under(src, roots, &g, &layered))
-        {
-            under.extend(below);
-            g = inside;
-        }
+        // A group without a place that keeps the look of all its objects replaces only those that have
+        // one, over the others, which are flattened on their own.
+        let fit = |g: &[usize]| places.as_ref().map_or(Ok(None), |places| places.fit(g, o.preserve_alpha, &layered));
+        let (mut g, mut under, place) = split_by_place(src, roots, g, &layered, opaque_apart, &crossed, &fit)?;
         if !under.is_empty() {
             queue.push((under.clone(), keep_layer_alpha));
         }
@@ -697,6 +925,21 @@ fn plan_keeping(
         // the fills of the clipping paths around it and the objects under it in the same kind of
         // layer. Composited over nothing, it keeps its alpha and they show through.
         let backdrop = !o.preserve_alpha;
+        let in_knockout = |i: usize| own_layers(src, roots[i], None).into_iter().fold(src.page_knockout, |knockout, a| a.knocks_out(knockout));
+        let composites_plainly = || !g.iter().any(|&i| reads[i] || in_knockout(i));
+        // The backdrop does not have all that is between the objects, nor every look around them. Flat
+        // art that keeps its opacity shows those.
+        let hides_look = || match &places {
+            Some(places) if o.in_layers && backdrop && !under.is_empty() && g.iter().any(|&i| see_through[i]) && composites_plainly() => {
+                places.hides_look_of(&g, &under)
+            }
+            _ => Ok(false),
+        };
+        if hides_look()? {
+            queue.push((g, true));
+            continue;
+        }
+        let shows_art_under = !backdrop && composites_plainly();
         let state = g.last().map(|&i| layer_state(src, roots[i]));
         let top = g.last().map(|&i| roots[i]);
         // A blend mode of a layer or group around the group alone would blend the art under it
@@ -707,12 +950,69 @@ fn plan_keeping(
         let drawn_plainly = |i: usize| {
             own_layers(src, roots[i], top).iter().all(|a| !masked(a) && !has_effects(a) && !matches!(a.knockout, vectorcraft_doc::Knockout::On))
         };
-        let under_shown = under.iter().copied().filter(|&i| backdrop && Some(layer_state(src, roots[i])) == state && !blends(i) && drawn_plainly(i));
+        let drawn_under = |i: usize| backdrop && Some(layer_state(src, roots[i])) == state && !blends(i) && drawn_plainly(i);
+        // The opaque images at the bottom stay as they are, with an image of the see-through art over
+        // them, in a file that can hold both.
+        let images = || {
+            let opaque = |i: usize| {
+                let around = || clip_ancestors(src, roots[i]).into_iter().filter_map(|c| src.node(c));
+                !see_through[i] && drawn_under(i) && !in_knockout(i) && !reads_backdrop(&plain[i]) && !around().any(clip_paints)
+            };
+            let image = |i: usize, over: Rect| {
+                let [line_art, gradients] = [o.line_art_ppi, o.gradient_ppi].map(|ppi| raster_scale(over, ppi));
+                let sharper = o.downsamples_images.filter(|&limits| stays_sharper(line_art * 72.0, limits));
+                let takes = |im: &ImageObject, blob: &ImageBlob, area: [Point; 4]| {
+                    let pixels = || blob.pixel_size().unwrap_or((im.width, im.height));
+                    if sharper.is_some_and(|limits| downsamples_image(im, pixels(), limits)) {
+                        return false;
+                    }
+                    let mut found = file_colors.borrow_mut();
+                    let cells = found.entry(Arc::as_ptr(&blob.bytes)).or_insert_with(|| colored_cells(blob, cmyk, o));
+                    cells.as_ref().is_some_and(|cells| mostly_colored(cells, area))
+                };
+                // The image made of the flat art reaches a pixel further, in the largest it can have.
+                let px = 1.0 / line_art.min(gradients);
+                let r = over.inflate(2.0 * px, 2.0 * px);
+                let shows = |clip: &Arc<Node>| {
+                    let (known, most_lines) = &mut *image_clips.borrow_mut();
+                    let outline = known.entry(clip.id).or_insert_with(|| clip_reach(clip, most_lines));
+                    outline.as_ref().is_some_and(|(outline, rule)| outline.surrounds(r, *rule))
+                };
+                let shown = clip_ancestors(src, roots[i]).into_iter().filter_map(|c| src.node(c)?.clipping_path()).all(shows);
+                shown && draws_image_under(&sc.doc, &plain[i], r, &takes)
+            };
+            images_below(&g, &reaches, opaque, image)
+        };
+        let stays = (o.keeps_images && under.is_empty() && !preserve_source_order).then(images).unwrap_or_default();
+        let (stays, place) = place_after_images(&g, stays, place, &fit)?;
+        under.extend(g.drain(..stays));
+        out.kept.extend(under.iter().take(stays).map(|&i| roots[i]));
+        // The objects under the group show in the document, and art that is not flattened can lie over
+        // them there. The flat art covers only what replaces the group.
+        let stays = if o.in_layers { under.len() } else { stays };
+        let under_shown = under.iter().copied().filter(|&i| drawn_under(i));
         let composited: Vec<usize> = under_shown.chain(g.iter().copied()).collect();
         let below = composited.len() - g.len();
+        // Anti-alias off gives hard edges to paths and type. An image that fades out past the art under
+        // it keeps its fade, and so does a raster effect, live or as the image it was expanded to, also
+        // in the tiles of a pattern. The option is for the whole image, so only the objects and the
+        // fills of clipping paths drawn into it count. A group without transparency stays as it is, so
+        // its images aren't read.
+        let fading_options;
+        let mut fades = || {
+            let fills = |paths| clip_fills_around(&as_drawn, composited.iter().map(|&i| roots[i]), paths);
+            composited.iter().any(|&i| see_through_image(i) || tiled(i) || fading_art.drawn_by(&sc.doc, &plain[i], in_knockout(i)))
+                || (backdrop && fills(&mut clip_outlines.paths).iter().any(|fill| fading_art.drawn_by(&sc.doc, fill, false)))
+        };
+        let o = if !o.anti_alias && g.iter().any(|&i| see_through[i]) && fades() {
+            fading_options = FlattenOptions { anti_alias: true, ..o.clone() };
+            &fading_options
+        } else {
+            o
+        };
         let extent = composited.iter().filter_map(|&i| reaches[i]).reduce(|a, b| a.union(b)).unwrap_or_default();
         let mut shown = |nodes: &[Node]| -> Vec<Node> {
-            let mut seen = vec![];
+            let mut seen = HashSet::new();
             let (mut under, mut out) = (vec![], vec![]);
             for (k, &i) in composited.iter().enumerate() {
                 let own = if k < below { own_layers(src, roots[i], top) } else { vec![] };
@@ -762,10 +1062,13 @@ fn plan_keeping(
                 images: cmyk && !o.process_images && (o.makes_ink_images(src) || o.clips_opaque_images()),
                 names: vec![],
             });
-            flatten_group(&plain.iter().collect::<Vec<_>>(), wraps_from, spots, o, cmyk, grid, clip_art)
+            let stays = usize::from(stays > 0) * (plain.len() - g.len());
+            let overprints = o.composited_overprints(&baked);
+            let (plain, named) = (plain.iter().collect::<Vec<_>>(), (clip_art, &spot_swatches, overprints));
+            flatten_group((&plain, stays), wraps_from, spots, o, cmyk, grid, named)
         });
         vectorcraft_doc::cancel::check()?;
-        let Some((flat_regions, mut area, under_opaque, mixed_spots)) = group.flatten() else {
+        let Some((flat_regions, mut area, under_opaque, mixed_spots, erased)) = group.flatten() else {
             // Transparent art that its clip groups or clipping layers hide entirely draws nothing:
             // it is removed. A symbol instance left as it is has no bounds of its own to tell that by.
             let hides = |i: usize| see_through[i] && !symbols_refused[i] && reach(&plain[i]).is_some() && reach(&clipped[i]).is_none();
@@ -773,11 +1076,27 @@ fn plan_keeping(
             if let Some(error) = left.iter().copied().filter(|&i| see_through[i]).find_map(|i| outline_errors[i].take()) {
                 return Err(error);
             }
-            if !hidden.is_empty() {
+            // The effect could have drawn the art, or the clipping path, where it shows.
+            if hidden.iter().any(|&i| incomplete[i]) {
+                return Err(EngineError::Other(EFFECT_INCOMPLETE.into()));
+            }
+            if let Some(&top) = hidden.last() {
                 let (outlines, wrap) = (outlines(&hidden), shared_wrap(&hidden));
-                let roots = hidden.iter().map(|&i| roots[i]).collect();
-                let (covered, mixed_spots) = (vec![], vec![]);
-                out.flat.push(Flat { roots, regions: vec![], area: None, raster: None, lines: None, outlines, covered, wrap, mixed_spots });
+                let place = hidden.iter().copied().find(|&i| i == place).unwrap_or(top);
+                out.flat.push(Flat {
+                    roots: hidden.iter().map(|&i| roots[i]).collect(),
+                    place: roots[place],
+                    regions: vec![],
+                    area: None,
+                    raster: None,
+                    replaced: vec![],
+                    lines: None,
+                    outlines,
+                    covered: vec![],
+                    wrap,
+                    mixed_spots: vec![],
+                    shows_art_under,
+                });
             }
             out.kept.extend(left.iter().map(|&i| roots[i]));
             continue;
@@ -804,7 +1123,12 @@ fn plan_keeping(
                 let (rect, clip) = image_underlap(a.rect, a.clip.clone(), &flat_regions, 1.0 / raster_scale(a.rect, a.ppi));
                 let gapped = clip.is_some() && !a.gapped.is_empty();
                 let around = Around { clip, gapped, edges };
-                let raster = render_raster(&baked, &drawn, rect, a.ppi, Some(around), o)?;
+                // Pattern tiles and opacity masks are drawn from their live art.
+                let (raster, incomplete) = noting_incomplete(o, || render_raster(&baked, &drawn, rect, a.ppi, Some(around), o));
+                let raster = raster?;
+                if incomplete {
+                    return Err(EngineError::Other(EFFECT_INCOMPLETE.into()));
+                }
                 if vectorcraft_render::decode_failures() > failed {
                     a.undecoded_anywhere = true;
                     let outline = a.outline();
@@ -824,7 +1148,7 @@ fn plan_keeping(
                             let op = po::BoolOp::Intersect;
                             let hit = po::try_boolean(&outline, FillRule::NonZero, &part_outline, FillRule::NonZero, op, po::DEFAULT_PRECISION)
                                 .unwrap_or(part_outline);
-                            if po::area(&hit, FillRule::NonZero) > 1e-6 {
+                            if po::try_area(&hit, FillRule::NonZero).map_or(true, |area| area > 1e-6) {
                                 a.undecoded.push(hit);
                                 break;
                             }
@@ -849,6 +1173,8 @@ fn plan_keeping(
             None => None,
         };
         flat_regions.extend(beside);
+        // Measured before the regions reach under each other.
+        let replaced = if render { changed_parts(erased, &flat_regions, area.as_mut().zip(raster.as_ref())) } else { vec![] };
         let lines = match g.as_slice() {
             [i] => Lines::of(&art[*i]),
             _ => None,
@@ -865,8 +1191,9 @@ fn plan_keeping(
         }
         // Text wrap is for the document, not for a file made from it.
         let covered = if o.in_layers { under_opaque } else { vec![] };
-        let outlines = outlines(&g);
-        out.flat.push(Flat { roots: ids, regions: flat_regions, area, raster, lines, outlines, covered, wrap, mixed_spots });
+        let (place, outlines) = (roots[place], outlines(&g));
+        let regions = flat_regions;
+        out.flat.push(Flat { roots: ids, place, regions, area, raster, replaced, lines, outlines, covered, wrap, mixed_spots, shows_art_under });
     }
     out.link_placed_swatches(src, &sc.placed_swatches, o)?;
     let mut files = Files::new();
@@ -874,18 +1201,45 @@ fn plan_keeping(
     Ok((out, backdrops))
 }
 
-struct LayerBounds {
+/// The names of the swatches of `src` and of the files `placed` in it that print a spot ink. Those in
+/// `converted` print as process colors.
+fn spot_names(src: &Document, placed: &std::collections::BTreeMap<String, Swatch>, converted: &BTreeSet<String>) -> HashSet<String> {
+    let prints_ink = |w: &Swatch| w.spot && !converted.contains(&w.name);
+    let own = src.swatches_iter().filter(|w| prints_ink(w)).map(|w| w.name.clone());
+    let files = placed.iter().filter(|(_, w)| prints_ink(w)).map(|(key, _)| key.clone());
+    own.chain(files).chain([vectorcraft_color::swatch::REGISTRATION.to_owned()]).collect()
+}
+
+/// The `erased` parts of a group's art, and those that its `regions` and its `image` change
+/// ([`Flat::replaced`]).
+fn changed_parts(erased: Vec<ReplacedArt>, regions: &Regions, image: Option<(&mut Area, &Raster)>) -> Vec<ReplacedArt> {
+    let mut parts = erased;
+    let changed = regions.iter().filter(|(_, fill)| fill.changes);
+    parts.extend(changed.filter_map(|(path, _)| ReplacedArt::filling(path.clone(), FillRule::NonZero)));
+    if let Some((area, raster)) = image {
+        let art = std::mem::take(&mut area.replaced);
+        parts.extend(match raster.painted.clone() {
+            Some(painted) => ClipArea::new(painted, FillRule::NonZero).cut(art),
+            None => art,
+        });
+    }
+    parts
+}
+
+/// A tree of boxes, each with the number of its run in paint order.
+pub(super) struct LayerBounds {
     bounds: Rect,
     first_run: usize,
+    last_run: usize,
     children: Option<Box<[Self; 2]>>,
 }
 
 impl LayerBounds {
-    fn build(entries: &mut [(usize, Rect)]) -> Result<Option<Self>> {
+    pub(super) fn build(entries: &mut [(usize, Rect)]) -> Result<Option<Self>> {
         vectorcraft_doc::cancel::check()?;
         let Some(&(first_run, bounds)) = entries.first() else { return Ok(None) };
         if entries.len() == 1 {
-            return Ok(Some(Self { bounds, first_run, children: None }));
+            return Ok(Some(Self { bounds, first_run, last_run: first_run, children: None }));
         }
 
         let bounds = entries.iter().fold(bounds, |bounds, (_, next)| bounds.union(*next));
@@ -895,8 +1249,8 @@ impl LayerBounds {
         entries.select_nth_unstable_by(middle, |a, b| coordinate(a.1).total_cmp(&coordinate(b.1)));
         let (left, right) = entries.split_at_mut(middle);
         let (Some(left), Some(right)) = (Self::build(left)?, Self::build(right)?) else { return Ok(None) };
-        let first_run = left.first_run.min(right.first_run);
-        Ok(Some(Self { bounds, first_run, children: Some(Box::new([left, right])) }))
+        let (first_run, last_run) = (left.first_run.min(right.first_run), left.last_run.max(right.last_run));
+        Ok(Some(Self { bounds, first_run, last_run, children: Some(Box::new([left, right])) }))
     }
 
     fn overlaps_earlier(&self, run: usize, extent: Rect) -> Result<bool> {
@@ -908,29 +1262,45 @@ impl LayerBounds {
         Ok(children[0].overlaps_earlier(run, extent)? || children[1].overlaps_earlier(run, extent)?)
     }
 
-    /// The first run before `run` that overlaps `extent`, or `run`.
-    fn first_overlap(&self, run: usize, extent: Rect) -> Result<usize> {
+    /// The first run in `from..to` that overlaps `extent` and that `stops` holds for, or `to`.
+    pub(super) fn first_between(&self, from: usize, to: usize, extent: Rect, stops: &dyn Fn(usize) -> bool) -> Result<usize> {
         run_bounds_seen();
-        if self.first_run >= run || self.bounds.intersect(extent).area() <= 0.0 {
-            return Ok(run);
+        if self.last_run < from || self.first_run >= to || self.bounds.intersect(extent).area() <= 0.0 {
+            return Ok(to);
         }
-        let Some(children) = &self.children else { return Ok(self.first_run) };
+        let Some(children) = &self.children else { return Ok(if stops(self.first_run) { self.first_run } else { to }) };
         vectorcraft_doc::cancel::check()?;
-        // An overlap found in the half with the earliest run leaves out the later runs of the other.
+        // A run found in the half with the earliest one leaves out the later runs of the other.
         let [a, b] = &**children;
         let (early, late) = if a.first_run <= b.first_run { (a, b) } else { (b, a) };
-        let run = early.first_overlap(run, extent)?;
-        late.first_overlap(run, extent)
+        let to = early.first_between(from, to, extent, stops)?;
+        late.first_between(from, to, extent, stops)
+    }
+
+    /// The run after the last one in `from..to` that overlaps `extent` and that `stops` holds for, or
+    /// `from`.
+    pub(super) fn last_between(&self, from: usize, to: usize, extent: Rect, stops: &dyn Fn(usize) -> bool) -> Result<usize> {
+        run_bounds_seen();
+        if self.last_run < from || self.first_run >= to || self.bounds.intersect(extent).area() <= 0.0 {
+            return Ok(from);
+        }
+        let Some(children) = &self.children else { return Ok(if stops(self.last_run) { self.last_run + 1 } else { from }) };
+        vectorcraft_doc::cancel::check()?;
+        let [a, b] = &**children;
+        let (early, late) = if a.last_run <= b.last_run { (a, b) } else { (b, a) };
+        let from = late.last_between(from, to, extent, stops)?;
+        early.last_between(from, to, extent, stops)
     }
 }
 
 #[cfg(test)]
 thread_local! {
-    /// How many times [`LayerBounds::first_overlap`] has looked at bounds on this thread.
+    /// How many times [`LayerBounds::first_between`] and [`LayerBounds::last_between`] have looked at
+    /// bounds on this thread.
     static RUN_BOUNDS_SEEN: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// Note that [`LayerBounds::first_overlap`] looked at the bounds of some runs.
+/// Notes a look at the bounds of some runs.
 #[cfg(test)]
 fn run_bounds_seen() {
     RUN_BOUNDS_SEEN.with(|s| s.set(s.get() + 1));
@@ -945,7 +1315,7 @@ fn run_bounds_seen() {}
 /// A stroke without width counts if it has a visible effect or gains width in the steps to the next or
 /// previous key of a blend. The steps that a blend makes from hidden keys and guide paths count with
 /// the blend modes they draw with. True too when the steps hold more than [`MAX_STEP_NODES`] objects.
-fn reads_backdrop(n: &Node) -> bool {
+pub(super) fn reads_backdrop(n: &Node) -> bool {
     reads_backdrop_within(n, &Cell::new(MAX_STEP_NODES))
 }
 
@@ -954,7 +1324,11 @@ fn reads_backdrop_within(n: &Node, left: &Cell<usize>) -> bool {
     if !n.visible || n.is_guide() {
         return false;
     }
-    let blends = |fx: &[Effect]| effects::raster_effects(fx).iter().any(|fx| fx.is_below() && fx.mode().is_some_and(|m| m != BlendMode::Normal));
+    let blends = |fx: &[Effect]| {
+        let fx = effects::raster_effects(fx);
+        let blends = |fx: &effects::RasterFx| fx.is_below() && fx.mode().is_some_and(|m| m != BlendMode::Normal);
+        effects::beside_pixels(&fx).iter().any(blends) || effects::inner_glow_over_soft_paint(&fx)
+    };
     // The pieces of a compound path don't paint.
     let walks_members = n.children().is_some() && !matches!(n.kind, NodeKind::Compound { .. });
     let paint_blends = || {
@@ -972,27 +1346,126 @@ fn reads_backdrop_within(n: &Node, left: &Cell<usize>) -> bool {
     (blends_here && holds_visible_objects(n)) || (!n.isolate && walks_members && any_drawn_member(n, |c| reads_backdrop_within(c, left), left))
 }
 
+/// Whether art inside and outside group or layer `n` can flatten together. A clipping path that
+/// paints keeps the art separate unless it belongs to a clipping layer in `target_clip_layers`.
+fn composites_through(n: &Node, target_clip_layers: &HashSet<NodeId>) -> bool {
+    if !n.clips() {
+        return n.passes_knockout_through();
+    }
+    if n.is_template() || !n.has_default_transparency() || !n.appearance.items.is_empty() || !n.appearance.effects.is_empty() {
+        return false;
+    }
+    !clip_paints(n) || (n.is_layer() && target_clip_layers.contains(&n.id))
+}
+
+/// Whether art over group or layer `n`, which keeps what it holds separate ([`composites_through`]),
+/// can be flattened over a copy of the art in it: `n` has only an opacity or isolation, or a clipping
+/// path that paints only a fill.
+fn shows_under_flat_art(n: &Node) -> bool {
+    let plain = !n.is_template()
+        && n.blend == BlendMode::Normal
+        && !masked(n)
+        && !has_effects(n)
+        && !matches!(n.knockout, Knockout::On)
+        && n.appearance.items.is_empty();
+    let paint = n.clipping_path().map(|clip| clip.clip_paint()).unwrap_or_default();
+    plain && (!n.clips() || (n.has_default_transparency() && paint.background.is_none() && paint.stroke.is_none()))
+}
+
+/// Selected objects next to each other in paint order, in one layer, group or part of one.
+struct PlacedRun<'a> {
+    objects: &'a [usize],
+    /// The kind of its layers, `None` in a knockout group.
+    state: Option<LayerState>,
+    /// The first of the runs that can flatten together with this one.
+    stretch: usize,
+    /// The group or layer around it that [`shows_under_flat_art`], 0 without one.
+    within: usize,
+}
+
+/// The ranges of `runs` that flatten together: those from the first one that a run blends with to it.
+/// `by_stretch`: where the runs of each stretch paint. Art in a group or layer that
+/// [`shows_under_flat_art`] blends only with art in it, and art above one that holds such art only with
+/// art above it.
+fn blended_ranges(
+    runs: &[PlacedRun<'_>],
+    mut by_stretch: HashMap<usize, Vec<(usize, Rect)>>,
+    reaches: &[Option<Rect>],
+    blending: &[bool],
+) -> Result<Vec<std::ops::Range<usize>>> {
+    let mut merged: Vec<std::ops::Range<usize>> = vec![];
+    // The bounds of the current stretch, once one of its runs blends.
+    let mut bounds: Option<(usize, Option<LayerBounds>)> = None;
+    // The current group or layer with its first run, whether art in it blends, and the first run above
+    // the last one where it does.
+    let (mut within, mut opened, mut blends, mut above) = (0, 0, false, 0);
+    for (index, run) in runs.iter().enumerate() {
+        if run.within != within {
+            if std::mem::take(&mut blends) {
+                above = index;
+            }
+            (within, opened) = (run.within, index);
+        }
+        let floor = if within == 0 { above } else { opened };
+        let (mut first, mut start) = (index, index);
+        for extent in run.objects.iter().filter(|i| blending[**i]).filter_map(|&i| reaches[i].filter(finite)) {
+            blends |= within != 0;
+            if bounds.as_ref().is_none_or(|(of, _)| *of != run.stretch) {
+                bounds = Some((run.stretch, LayerBounds::build(by_stretch.entry(run.stretch).or_default())?));
+            }
+            if let Some((_, Some(bounds))) = &bounds {
+                first = bounds.first_between(floor, first, extent, &|_| true)?;
+            }
+        }
+        while let Some(last) = merged.pop_if(|last| last.end > first) {
+            start = last.start;
+        }
+        merged.push(start..index + 1);
+    }
+    Ok(merged)
+}
+
 /// Consecutive selected roots can be combined across containers. Unselected artwork in
 /// between them must retain its paint order. Art in several layers stays in its layers, but for art
-/// that blends with art under it (`blending`): that is flattened with it, in the upper layer, when
-/// the layers of both and of the art in between print, show and are templates alike.
+/// that blends with art under it (`blending`): that is flattened with it when the layers of both and
+/// of the art in between print, show and are templates alike and no container in between has a look
+/// of its own or keeps its clipping path paint separate ([`composites_through`]), except those that art
+/// above can be flattened over ([`shows_under_flat_art`]). Each group
+/// indicates whether its flat art keeps its opacity over selected art that flattens separately.
 pub fn split_placed_source_groups(
     src: &Document,
     roots: &[NodeId],
     reaches: &[Option<Rect>],
     blending: &[bool],
     groups: Vec<Vec<usize>>,
+    target_clip_layers: &[NodeId],
 ) -> Result<Vec<(Vec<usize>, bool)>> {
+    // Counts of what comes before a root in paint order. Roots with the same `replacement` flatten
+    // together, those with the same `compositing` when one blends with the other, and those with
+    // the same `unselected` have no unselected art between them. `entered` counts the outermost groups
+    // and layers that show under flat art, and `within` is the number of the one around a root.
     #[derive(Clone, Copy, Default)]
     struct Run {
         replacement: usize,
         compositing: usize,
+        unselected: usize,
+        entered: usize,
+        within: usize,
     }
 
     let selected: HashMap<_, _> = roots.iter().enumerate().map(|(i, id)| (*id, i)).collect();
     let ancestors: HashSet<_> = roots.iter().filter_map(|id| src.ancestry(*id)).flatten().collect();
     let mut runs = vec![Run::default(); roots.len()];
-    fn visit(n: &Node, selected: &HashMap<NodeId, usize>, ancestors: &HashSet<NodeId>, runs: &mut [Run], run: &mut Run) {
+    // `knockout`: whether the group, layer or page around `n` knocks out.
+    fn visit(
+        n: &Node,
+        knockout: bool,
+        selected: &HashMap<NodeId, usize>,
+        ancestors: &HashSet<NodeId>,
+        runs: &mut [Run],
+        run: &mut Run,
+        target_clip_layers: &HashSet<NodeId>,
+    ) {
         if let Some(&index) = selected.get(&n.id) {
             // A layer that flattens as one object keeps its flat art.
             run.replacement += usize::from(n.is_layer());
@@ -1000,49 +1473,63 @@ pub fn split_placed_source_groups(
             run.replacement += usize::from(n.is_layer());
         } else if ancestors.contains(&n.id) {
             // Layers have independent printability even if their compositing is neutral.
-            let scope = usize::from(!n.passes_knockout_through());
-            let replacement = usize::from(n.is_layer() || scope != 0);
+            // In a knockout group, a clip group is one element that art over it knocks out.
+            let apart = !if knockout { n.passes_knockout_through() } else { composites_through(n, target_clip_layers) };
+            let shown = apart && !knockout && run.within == 0 && shows_under_flat_art(n);
+            let scope = usize::from(apart && !shown);
+            let replacement = usize::from(n.is_layer() || apart);
             run.replacement += replacement;
             run.compositing += scope;
-            for child in n.children().into_iter().flatten() {
-                visit(child, selected, ancestors, runs, run);
+            if shown {
+                run.entered += 1;
+                run.within = run.entered;
+            }
+            // The clipping path counts with the group or layer that it clips.
+            let path = n.clipping_path().map(|clip| clip.id);
+            for child in n.children().into_iter().flatten().filter(|c| path != Some(c.id) || ancestors.contains(&c.id)) {
+                visit(child, n.knocks_out(knockout), selected, ancestors, runs, run, target_clip_layers);
             }
             run.replacement += replacement;
             run.compositing += scope;
+            if shown {
+                run.within = 0;
+            }
         } else if n.visible && !n.is_ruler_guide() {
             let empty_neutral = n.passes_knockout_through() && n.children().is_some_and(Vec::is_empty);
             run.replacement += usize::from(n.is_layer() || !empty_neutral);
-            run.compositing += usize::from(!empty_neutral);
+            run.unselected += usize::from(!empty_neutral);
         }
     }
+    let target_clip_layers: HashSet<NodeId> = target_clip_layers.iter().copied().collect();
     let mut run = Run::default();
     for layer in &src.layers {
-        visit(layer, &selected, &ancestors, &mut runs, &mut run);
+        visit(layer, src.page_knockout, &selected, &ancestors, &mut runs, &mut run, &target_clip_layers);
     }
     let mut split = vec![];
     for group in groups {
-        for compatible in group.chunk_by(|a, b| runs[*a].compositing == runs[*b].compositing) {
+        for compatible in group.chunk_by(|a, b| runs[*a].unselected == runs[*b].unselected) {
             if runs[compatible[0]].replacement == runs[compatible[compatible.len() - 1]].replacement {
                 split.push((compatible.to_vec(), false));
                 continue;
             }
             let mut by_state = HashMap::<_, Vec<_>>::new();
-            // The extents of the consecutive runs in layers of the same kind, by the first of them.
+            // The extents of the consecutive runs that can flatten together, by the first of them.
             let mut by_stretch = HashMap::<usize, Vec<_>>::new();
-            // Each run with the kind of its layers and the first run of its stretch.
-            let mut replacements: Vec<(&[usize], Option<_>, usize)> = vec![];
+            let mut replacements: Vec<PlacedRun<'_>> = vec![];
             for (index, run) in compatible.chunk_by(|a, b| runs[*a].replacement == runs[*b].replacement).enumerate() {
                 vectorcraft_doc::cancel::check()?;
                 let top = roots[run[run.len() - 1]];
-                let knockout = own_layers(src, top, None).iter().fold(false, |knockout, n| n.knocks_out(knockout));
+                let knockout = own_layers(src, top, None).iter().fold(src.page_knockout, |knockout, n| n.knocks_out(knockout));
                 let state = (!knockout).then(|| layer_state(src, top));
-                let stretch = replacements.last().filter(|(_, last, _)| *last == state).map_or(index, |(.., stretch)| *stretch);
+                let Run { compositing, within, .. } = runs[run[0]];
+                let joins = |last: &&PlacedRun<'_>| last.state == state && runs[last.objects[0]].compositing == compositing;
+                let stretch = replacements.last().filter(joins).map_or(index, |last| last.stretch);
                 if let Some(state) = state {
                     let extents = run.iter().filter_map(|&i| reaches[i].filter(finite).map(|extent| (index, extent)));
                     by_stretch.entry(stretch).or_default().extend(extents.clone());
                     by_state.entry(state).or_default().extend(extents);
                 }
-                replacements.push((run, state, stretch));
+                replacements.push(PlacedRun { objects: run, state, stretch, within });
             }
             let mut indexes = HashMap::with_capacity(by_state.len());
             for (state, mut entries) in by_state {
@@ -1050,29 +1537,10 @@ pub fn split_placed_source_groups(
                     indexes.insert(state, index);
                 }
             }
-            // The runs that flatten together: those from the first one that a run blends with to it.
-            let mut merged: Vec<std::ops::Range<usize>> = vec![];
-            // The bounds of the current stretch, once one of its runs blends.
-            let mut bounds: Option<(usize, Option<LayerBounds>)> = None;
-            for (index, (run, _, stretch)) in replacements.iter().enumerate() {
-                let (mut first, mut start) = (index, index);
-                for extent in run.iter().filter(|i| blending[**i]).filter_map(|&i| reaches[i].filter(finite)) {
-                    if bounds.as_ref().is_none_or(|(of, _)| of != stretch) {
-                        bounds = Some((*stretch, LayerBounds::build(by_stretch.entry(*stretch).or_default())?));
-                    }
-                    if let Some((_, Some(bounds))) = &bounds {
-                        first = bounds.first_overlap(first, extent)?;
-                    }
-                }
-                while let Some(last) = merged.pop_if(|last| last.end > first) {
-                    start = last.start;
-                }
-                merged.push(start..index + 1);
-            }
-            for range in merged {
+            for range in blended_ranges(&replacements, by_stretch, reaches, blending)? {
                 let start = range.start;
-                let state = replacements[start].1;
-                let run: Vec<usize> = replacements[range].iter().flat_map(|(run, ..)| run.iter().copied()).collect();
+                let state = replacements[start].state;
+                let run: Vec<usize> = replacements[range].iter().flat_map(|run| run.objects.iter().copied()).collect();
                 let mut keep_alpha = false;
                 if let Some(bounds) = state.and_then(|state| indexes.get(&state)) {
                     for extent in run.iter().filter_map(|&i| reaches[i].filter(finite)) {
@@ -1096,6 +1564,8 @@ pub struct Kept {
     pub(super) id: NodeId,
     /// Whether the options change it.
     pub changes: bool,
+    /// Whether dropping overprints is all that the options do to it.
+    only_overprints: bool,
     /// The type the text option outlines and the stroked paths the stroke option outlines, those
     /// that show and are not pieces of a compound path: what the Flattener Preview highlights. A
     /// placed document whose file holds some is listed for it.
@@ -1143,6 +1613,15 @@ enum Step {
     Leaf(NodeId),
 }
 
+impl Step {
+    fn text_id(&self) -> Option<NodeId> {
+        match *self {
+            Self::Text { id, .. } => Some(id),
+            Self::Leaf(_) => None,
+        }
+    }
+}
+
 /// Where [`Kept::visit`] is in the object it walks.
 #[derive(Clone, Copy)]
 struct At {
@@ -1166,6 +1645,7 @@ impl Kept {
         let mut k = Kept {
             id: root,
             changes: false,
+            only_overprints: false,
             shown_text: vec![],
             shown_strokes: vec![],
             steps: vec![],
@@ -1180,26 +1660,93 @@ impl Kept {
         if let Some(n) = d.node(root) {
             k.visit(d, n, o, At { shown: true, leaf: true, holder: None, repeat: None, clipping: false, file: None }, files);
         }
+        k.only_overprints = !k.changes && !k.overprinted.is_empty();
+        k.changes |= k.only_overprints;
         k
+    }
+
+    /// Whether what the options change in this object shows: an object that only loses
+    /// overprints looks different where one of them shows ([`shows_overprint`]).
+    pub(super) fn changes_look(&self, report: &mut OverprintReport<'_>) -> bool {
+        if !self.changes || !self.only_overprints {
+            return self.changes;
+        }
+        let d = report.symbols.document();
+        let Some(n) = d.node(self.id) else { return false };
+        let ancestry = d.ancestry(self.id).unwrap_or_default();
+        let mut around = OverprintAround::UNBOUNDED;
+        let mut clip = None;
+        let (mut opacity, mut knockout) = (1.0_f32, false);
+        for pair in ancestry.windows(2) {
+            let Some(parent) = d.node(pair[0]) else { continue };
+            // The boundary of a Repeater is not drawn.
+            if matches!(&parent.kind, NodeKind::Repeat(spec) if spec.boundary().is_some_and(|boundary| boundary.id == pair[1])) {
+                return false;
+            }
+            if !knockout {
+                opacity *= parent.opacity;
+            }
+            knockout = parent.knocks_out(knockout);
+            let children = report.children.entry(parent.id).or_insert_with(|| {
+                if finite(&around.clip) && reshapes_clip_bounds(parent) && !around.reaches_clip(&report.symbols, &d.with_open_fills_hidden_in(parent))
+                {
+                    return None;
+                }
+                Some(around.for_children(parent))
+            });
+            let Some(children) = children else { return false };
+            if clip.is_none() && children.path == Some(pair[1]) {
+                clip = d.node(pair[1]);
+            }
+            around = children.for_child(pair[1]);
+        }
+        if opacity <= 0.0 {
+            return false;
+        }
+        let left = Cell::new(MAX_STEP_NODES);
+        let shows = |n: &Node| shows_overprint(&report.symbols, &d.with_open_fills_hidden_in(n), around, &left);
+        if let Some(clip) = clip {
+            let paint = clip.clip_paint();
+            return paint.fill.iter().chain(paint.stroke.iter()).any(|part| {
+                let mut target = None;
+                part.walk(&mut |node| {
+                    if node.id == self.id {
+                        target = Some(node);
+                    }
+                });
+                target.is_some_and(shows)
+            });
+        }
+        shows(n)
     }
 
     /// Place geometry-dependent repetitions before outlining their source type, and replace the
     /// placed documents that hold what the options outline by their files' art. Nested repeats
     /// receive new IDs when the outer copies are placed, and a file's art can hold repeats, symbol
     /// instances and placed documents of its own, so find the affected IDs again after each round,
-    /// using the same bounded expansion for the whole edit.
+    /// using the same bounded expansion for the whole edit. The own fills and strokes of a group around
+    /// what is replaced here or outlined later become paths first ([`before_targets`]), so that they do
+    /// not paint the new shapes. Where they can't, the outlines the options ask for are made all the same,
+    /// and `applied` notes it.
     fn place_outline_sources(
         mut self,
         d: &mut Document,
         o: &FlattenOptions,
         expansion: &mut crate::repeats::RepeatExpansion<'_>,
         files: &mut Files,
+        applied: &mut Applied,
     ) -> Result<Self> {
         // Only the original planner knows which images can become opaque without hiding ink.
         // Rediscover the text steps after placing copies, retaining that earlier decision.
         let opaque = std::mem::take(&mut self.opaque);
         while !self.outline_repeats.is_empty() || !self.linked.is_empty() {
             let _fonts = lend_opened_fonts(d, files);
+            let next: Vec<NodeId> = if self.outline_repeats.is_empty() {
+                self.linked.iter().map(|(id, _)| *id).collect()
+            } else {
+                self.outline_repeats.iter().copied().filter(|id| d.node(*id).is_some_and(changes_shapes)).collect()
+            };
+            applied.painted_over |= !before_targets(d, &next, vectorcraft_doc::live::max_generated())?.is_empty();
             for repeat in &self.outline_repeats {
                 // Keep nested repeats live until their own placement is needed. In particular a
                 // clipping Repeat must remain a clipping holder for the outline step.
@@ -1210,15 +1757,41 @@ impl Kept {
                 for (id, file) in std::mem::take(&mut self.linked) {
                     match d.node(id).map(|n| &n.kind) {
                         Some(NodeKind::PlacedDocument(_)) => files.open(d, id, file)?,
-                        Some(NodeKind::SymbolInstance { .. }) => files.open_symbol(d, id)?,
+                        Some(NodeKind::SymbolInstance { .. }) => files.open_symbol(d, id, o)?,
                         _ => {}
                     }
                 }
             }
             self = Self::of(d, self.id, o, files);
         }
+        let painted = self.painted_outlines(d, o);
+        if !painted.is_empty() {
+            let _fonts = lend_opened_fonts(d, files);
+            applied.painted_over |= !before_targets(d, &painted, vectorcraft_doc::live::max_generated())?.is_empty();
+            // The strokes of the groups are paths to outline now.
+            self = Self::of(d, self.id, o, files);
+        }
         self.opaque = opaque;
         Ok(self)
+    }
+
+    /// The shapes and type that the options give other shapes, in a group or layer that paints those with its
+    /// own fills or strokes: the ones whose strokes become outlines, and type with inline graphics, which
+    /// become art.
+    fn painted_outlines(&self, d: &Document, o: &FlattenOptions) -> Vec<NodeId> {
+        let strokes = o.strokes_to_outlines;
+        let changes = |step: &Step| match *step {
+            Step::Text { id, leaf } => d.node(id).is_some_and(|n| {
+                let NodeKind::Text(t) = &n.kind else { return false };
+                t.runs.iter().any(|r| r.inline.is_some() || (strokes && leaf && r.style.has_stroke()))
+                    || (strokes && leaf && (paints_stroke(&n.appearance) || t.type_path_appearance().is_some_and(paints_stroke)))
+            }),
+            Step::Leaf(id) => strokes && d.node(id).is_some_and(stroked),
+        };
+        let ids = self.steps.iter().filter(|step| changes(step)).map(|step| match *step {
+            Step::Text { id, .. } | Step::Leaf(id) => id,
+        });
+        ids.filter(|id| PaintScope::of(d, *id).is_painted()).collect()
     }
 
     /// Note placed document `n`, or symbol instance `n` in the art of an opened file, when what it
@@ -1307,7 +1880,6 @@ impl Kept {
             }
         }
         if !o.preserve_overprints && overprints(n) {
-            self.changes = true;
             self.overprinted.push((n.id, holder));
         }
         if shown && o.is_overprinting_colorize(n) {
@@ -1395,6 +1967,8 @@ pub fn place_selected_repeat_sources(
                 remaining.push(id);
             }
         }
+        let changed: Vec<_> = by_repeat.keys().copied().filter(|id| d.node(*id).is_some_and(changes_shapes)).collect();
+        expansion.painted_over |= !before_targets(d, &changed, vectorcraft_doc::live::max_generated())?.is_empty();
         for (repeat, group) in by_repeat {
             let mut tracked: HashMap<NodeId, Vec<NodeId>> = group.iter().map(|id| (*id, vec![])).collect();
             expansion.replace_tracking(d, repeat, false, &mut tracked)?;
@@ -1409,8 +1983,7 @@ pub fn place_selected_repeat_sources(
 /// `roots` of `src` (`plain`: as plain art; `reaches`: where each can paint, clipped) in the
 /// groups that flatten together ([`flatten_groups`]), each in paint order, by their first object.
 /// Objects that overlap (as [`overlapping`] groups them) stay in one group when one of them is
-/// inside a clip group or clipping layer: [`inside_and_under`] and [`place_of`] then decide where
-/// they go.
+/// inside a clip group or clipping layer: [`Places::fit`] then decides where they go.
 pub fn groups(
     src: &Document,
     roots: &[NodeId],
@@ -1447,8 +2020,13 @@ pub fn groups(
     Ok(out)
 }
 
-/// The clipping paths around the objects of one plan, each evaluated once ([`clip_outline_path`]).
-type ClipOutlines = HashMap<NodeId, std::result::Result<Option<Arc<Node>>, TooManyLiveObjects>>;
+/// The clipping paths around the objects of one plan, each looked for once among the members of its
+/// clip and evaluated once ([`clip_outline_path`]).
+#[derive(Default)]
+struct ClipOutlines {
+    paths: vectorcraft_doc::ClippingPathCache,
+    outlines: HashMap<NodeId, std::result::Result<Option<Arc<Node>>, TooManyLiveObjects>>,
+}
 
 /// `plain` (object `id` of `src` as plain art) inside a clip group for each clip group and
 /// clipping layer around `id`, innermost first, each clipped by that group's or layer's clipping
@@ -1459,7 +2037,7 @@ fn clipped_by_ancestors(
     src: &Document,
     id: NodeId,
     plain: &Node,
-    mut fills: Option<(&mut Vec<NodeId>, Rect)>,
+    mut fills: Option<(&mut HashSet<NodeId>, Rect)>,
     outlines: &mut ClipOutlines,
     left: &mut u64,
 ) -> (Node, bool) {
@@ -1471,14 +2049,14 @@ fn clipped_by_ancestors(
     let ancestry = src.ancestry(id).unwrap_or_default();
     for pair in ancestry.windows(2).rev() {
         let Some(above) = src.node(pair[0]).filter(|n| n.clips()) else { continue };
-        let Some(clip) = above.children().and_then(|c| c.first()) else { continue };
+        let Some(clip) = outlines.paths.get(src, above.id).and_then(|id| src.node(id)) else { continue };
         // The clipping path itself is not clipped art.
         if clip.id == pair[1] {
             continue;
         }
         // Its outline, unpainted: the group or layer around the object still paints the path.
         // Nothing to clip by hides the clipped art, as in the compositor.
-        let outline = outlines.entry(clip.id).or_insert_with(|| clip_outline_path(clip, left));
+        let outline = outlines.outlines.entry(clip.id).or_insert_with(|| clip_outline_path(clip, left));
         let path = match outline {
             Ok(Some(path)) => path,
             Ok(None) => {
@@ -1491,6 +2069,8 @@ fn clipped_by_ancestors(
                 continue;
             }
         };
+        // Each clip group made here marks its clipping path: the fill copied from the clipping
+        // path keeps that path's mark, and would clip in its place.
         let mut children = vec![path.clone()];
         // The renderer paints the fill behind the clipped art.
         if let Some((seen, r)) = fills.as_mut()
@@ -1498,8 +2078,10 @@ fn clipped_by_ancestors(
             && let Some(fill) = clip.clip_paint().fill
         {
             let r = *r;
-            seen.push(clip.id);
-            let mut at = Node::group(above.id, vec![Arc::new(Node::path(clip.id, shapes::rectangle(r), Appearance::default())), Arc::new(fill)]);
+            seen.insert(clip.id);
+            let mut area = Node::path(clip.id, shapes::rectangle(r), Appearance::default());
+            area.set_clipping_path(true);
+            let mut at = Node::group(above.id, vec![Arc::new(area), Arc::new(fill)]);
             at.set_clips(true);
             children.push(Arc::new(at));
         }
@@ -1546,9 +2128,9 @@ fn shows_in_known_clips(src: &Document, id: NodeId, area: Rect, outlines: &ClipO
     let moved = around.iter().filter_map(|a| src.node(*a)).any(|n| vectorcraft_doc::live::is_live(n) || has_effects(n));
     let mut page = if moved { ClippedPage::under_effects(area) } else { ClippedPage::new(area) };
     for pair in ancestry.windows(2) {
-        let Some(clip) = src.node(pair[0]).filter(|n| n.clips()).and_then(|n| n.children()?.first()) else { continue };
+        let Some(clip) = src.node(pair[0]).and_then(Node::clipping_path) else { continue };
         if clip.id != pair[1]
-            && let Some(Ok(Some(region))) = outlines.get(&clip.id)
+            && let Some(Ok(Some(region))) = outlines.outlines.get(&clip.id)
             && let NodeKind::Path { path, rule, .. } = &region.kind
         {
             page = page.clipped_by(path, *rule);
@@ -1606,18 +2188,28 @@ fn clip_ancestors(d: &Document, id: NodeId) -> Vec<NodeId> {
 /// of a group around it. The images of raster effects do when they hold ink amounts or keep spot
 /// inks: they have no alpha of their own.
 fn fades_by_image(n: &Node) -> bool {
-    let masked = || n.extras().mask.as_ref().is_some_and(|m| !m.disabled && matches!(m.art.kind, NodeKind::Image(_)));
-    n.visible && ((masked() && shows_image(n)) || n.children().is_some_and(|children| children.iter().any(|c| fades_by_image(c))))
+    n.visible && ((masked_by_image(n) && shows_image(n)) || n.children().is_some_and(|children| children.iter().any(|c| fades_by_image(c))))
 }
 
-/// Whether `n` shows art, itself or inside, with a raster effect that is still live, as EPS export
-/// flattens it. Print turns those effects into images first, which fade ([`fades_by_image`]).
-fn fades_by_effect(n: &Node) -> bool {
-    let raster = |fx: &[Effect]| fx.iter().any(|e| e.visible && effects::is_raster(&e.id));
-    n.visible
-        && (raster(&n.appearance.effects)
-            || n.appearance.items.iter().any(|i| effects::draws_effects(n, i) && raster(i.effects()))
-            || n.children().is_some_and(|children| children.iter().any(|c| fades_by_effect(c))))
+/// Whether `n` has an image as its opacity mask.
+pub(super) fn masked_by_image(n: &Node) -> bool {
+    n.extras().mask.as_ref().is_some_and(|m| !m.disabled && matches!(m.art.kind, NodeKind::Image(_)))
+}
+
+/// The fills of the clipping paths around the objects `ids` of `d`, which go behind the clipped art. Each
+/// path counts once, and one that is or holds the object does not clip it. `paths` keeps the clipping paths
+/// found.
+fn clip_fills_around(d: &Document, ids: impl Iterator<Item = NodeId>, paths: &mut vectorcraft_doc::ClippingPathCache) -> Vec<Node> {
+    let (mut seen, mut fills) = (HashSet::new(), vec![]);
+    for id in ids {
+        let around = d.ancestry(id).unwrap_or_default();
+        for clip in clip_ancestors(d, id).into_iter().filter_map(|c| paths.get(d, c)) {
+            if !around.contains(&clip) && seen.insert(clip) {
+                fills.extend(d.node(clip).and_then(|n| n.clip_paint().fill));
+            }
+        }
+    }
+    fills
 }
 
 /// Whether `n` shows an image, itself or inside.
@@ -1627,19 +2219,29 @@ fn shows_image(n: &Node) -> bool {
 
 /// Whether `n` is a clip group or clipping layer whose clipping path has fills or strokes.
 fn clip_paints(n: &Node) -> bool {
-    n.clips()
-        && n.children().and_then(|children| children.first()).is_some_and(|c| {
-            let p = c.clip_paint();
-            p.background.is_some() || p.fill.is_some() || p.stroke.is_some()
-        })
+    n.clipping_path().is_some_and(|c| {
+        let p = c.clip_paint();
+        p.background.is_some() || p.fill.is_some() || p.stroke.is_some()
+    })
 }
 
 /// The part of `shown` inside the bounds of the clipping path of clip group or clipping layer `n`;
 /// all of `shown` for other art. `None` when the clipping path has no outline, which hides the art
 /// it clips.
-fn bounds_in_clip(n: &Node, shown: Rect) -> Option<Rect> {
-    let Some(path) = n.children().and_then(|children| children.first()).filter(|_| n.clips()) else { return Some(shown) };
+pub(super) fn bounds_in_clip(n: &Node, shown: Rect) -> Option<Rect> {
+    let Some(path) = n.clipping_path() else { return Some(shown) };
     effects::clip_outline(path).map(|(outline, _)| craft_geom::Shape::bounding_box(&outline).intersect(shown))
+}
+
+/// The bounds of the area inside clipping path `clip`. `None` when it encloses no area, which hides the
+/// art it clips. A path too complex to measure counts as one with an area.
+fn clip_area_bounds(clip: &Node) -> Option<Rect> {
+    let (outline, rule) = effects::clip_outline(clip)?;
+    let has_area = match po::try_area(&PathData::from_bezpath(&outline), rule) {
+        Ok(area) => area > 1e-6,
+        Err(e) => e == po::PathOpsError::TooComplex,
+    };
+    has_area.then(|| craft_geom::Shape::bounding_box(&outline))
 }
 
 /// Whether no image in `n` (plain art of `src`) that [`FlattenOptions::draws_see_through_image`]
@@ -1652,14 +2254,13 @@ fn images_over_paper(n: &Node, src: &Document, o: &FlattenOptions, shown: Rect, 
         return true;
     }
     match &n.kind {
-        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => {
             !clip_paints(n)
-                && !n.appearance.items.iter().any(effects::paints)
-                && bounds_in_clip(n, shown)
-                    .is_none_or(|shown| children.iter().skip(usize::from(n.clips())).all(|c| images_over_paper(c, src, o, shown, under)))
+                && !n.appearance.items.iter().any(effects::draws)
+                && bounds_in_clip(n, shown).is_none_or(|shown| members_beside_clip(n).all(|c| images_over_paper(c, src, o, shown, under)))
         }
         NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Mesh(_) => {
-            if matches!(n.kind, NodeKind::Mesh(_)) || n.appearance.items.iter().any(effects::paints) {
+            if matches!(n.kind, NodeKind::Mesh(_)) || n.appearance.items.iter().any(effects::draws) {
                 under.extend(painted(n).map(|b| b.intersect(shown)));
             }
             true
@@ -1678,36 +2279,74 @@ fn images_over_paper(n: &Node, src: &Document, o: &FlattenOptions, shown: Rect, 
 
 /// Whether the layers around object `id` of `d`, itself included when it is a layer, all print, all
 /// show, and whether one is a template.
-fn layer_state(d: &Document, id: NodeId) -> (bool, bool, bool) {
+fn layer_state(d: &Document, id: NodeId) -> LayerState {
     let a = d.ancestry(id).unwrap_or_default();
-    a.iter().filter_map(|a| d.node(*a)).fold((true, true, false), |(print, show, template), n| match &n.kind {
-        NodeKind::Layer { printable, template: t, .. } => (print && *printable, show && n.visible, template || *t),
-        _ => (print, show, template),
-    })
+    a.iter().filter_map(|a| d.node(*a)).fold((true, true, false), state_in)
 }
 
-/// For group `g` (indices of `roots` of `src`, in paint order) whose flattened group can't leave
-/// the clip groups and clipping layers of its topmost object ([`place_of`]): the objects inside
-/// them and the objects under them. `None` when the group can leave them, or every object is
-/// inside them.
-fn inside_and_under(src: &Document, roots: &[NodeId], g: &[usize]) -> Option<(Vec<usize>, Vec<usize>)> {
-    if !clips_count() || g.len() < 2 {
-        return None;
+/// Whether the layers around an object all print, all show, and whether one is a template.
+pub(super) type LayerState = (bool, bool, bool);
+
+/// The state of the layers around an object in `n`, itself included, inside layers of the given state.
+pub(super) fn state_in((print, show, template): LayerState, n: &Node) -> LayerState {
+    match &n.kind {
+        NodeKind::Layer { printable, template: t, .. } => (print && *printable, show && n.visible, template || *t),
+        _ => (print, show, template),
     }
-    let ids: Vec<NodeId> = g.iter().map(|&i| roots[i]).collect();
-    let top = clip_ancestors(src, *ids.last()?);
-    if top.is_empty() {
-        return None;
+}
+
+/// Splits group `g` (indices of `roots` of `src`, in paint order) until the rest of it has a place that
+/// keeps the look of all its objects (`fit`, [`Places::fit`]), and until no object is left in it that
+/// keeps apart from one of `layered` ([`opaque_and_under`], [`in_layer_and_under`]). → the rest, the
+/// objects split off, in paint order, and the object whose place the rest takes. A group that lies
+/// around the place of another one (`crossed`) stays whole in the place of its topmost object.
+fn split_by_place(
+    src: &Document,
+    roots: &[NodeId],
+    mut g: Vec<usize>,
+    layered: &[NodeId],
+    see_through: Option<&[bool]>,
+    crossed: &dyn Fn(&[usize]) -> bool,
+    fit: &dyn Fn(&[usize]) -> Result<Option<Fit>>,
+) -> Result<(Vec<usize>, Vec<usize>, usize)> {
+    let mut under = vec![];
+    loop {
+        let mut place = g.last().copied().unwrap_or_default();
+        let split = match fit(&g)? {
+            Some(Fit::At(at)) => {
+                place = at;
+                None
+            }
+            Some(Fit::Apart(inside, below)) => (!crossed(&g)).then_some((inside, below)),
+            None => None,
+        };
+        let split = split
+            .or_else(|| opaque_and_under(src, roots, &g, layered, see_through?).filter(|_| !crossed(&g)))
+            .or_else(|| in_layer_and_under(src, roots, &g, layered));
+        let Some((inside, below)) = split else {
+            under.sort_unstable();
+            return Ok((g, under, place));
+        };
+        under.extend(below);
+        g = inside;
     }
-    let inside = |id: NodeId| {
-        let mine = clip_ancestors(src, id);
-        top.iter().all(|c| mine.contains(c))
-    };
-    if !inside(place_of(src, &ids)?) {
-        return None;
+}
+
+/// How many of the `stays` images at the bottom of group `g` stay as they are, and the object whose
+/// place the flat art of the others takes: `place`, or one that `fit` finds when `place` is an image that
+/// stays. None stay when the others have no place in common.
+fn place_after_images(g: &[usize], stays: usize, place: usize, fit: &dyn Fn(&[usize]) -> Result<Option<Fit>>) -> Result<(usize, usize)> {
+    let (images, rest) = g.split_at(stays);
+    if rest.is_empty() {
+        return Ok((0, place));
     }
-    let (inside, under): (Vec<usize>, Vec<usize>) = g.iter().partition(|&&i| inside(roots[i]));
-    (!under.is_empty()).then_some((inside, under))
+    if !images.contains(&place) {
+        return Ok((stays, place));
+    }
+    match fit(rest)? {
+        Some(Fit::At(at)) if rest.contains(&at) => Ok((stays, at)),
+        _ => Ok((0, place)),
+    }
 }
 
 /// For group `g` (indices of `roots` of `src`, in paint order) that holds one of `groups`, the clip
@@ -1730,8 +2369,8 @@ fn in_layer_and_under(src: &Document, roots: &[NodeId], g: &[usize], groups: &[N
 /// Whether a layer or group with opacity, a blend mode, isolation, an opacity mask or effects holds
 /// one of objects `a` and `b` of `src` without the other.
 fn changed_apart(src: &Document, a: NodeId, b: NodeId) -> bool {
-    let changes = |n: &&Node| !draws_as_is(n) || masked(n) || has_effects(n);
-    own_layers(src, a, Some(b)).iter().any(changes) || own_layers(src, b, Some(a)).iter().any(changes)
+    let changes = |n: &Node| !draws_as_is(n) || masked(n) || has_effects(n);
+    own_layers(src, a, Some(b)).into_iter().any(changes) || own_layers(src, b, Some(a)).into_iter().any(changes)
 }
 
 /// For group `g` (indices of `roots` of `src`, in paint order) that holds one of `groups`
@@ -1759,37 +2398,192 @@ fn opaque_and_under(src: &Document, roots: &[NodeId], g: &[usize], groups: &[Nod
     Some((inside.to_vec(), under.to_vec()))
 }
 
-/// What [`flatten_group`] returns: the regions, the image area, the outlines of covered wrap objects
-/// and the regions with a spot ink in process inks.
-type FlatGroup = (Regions, Option<Area>, Vec<PathData>, Vec<PathData>);
+/// The outline and the fill rule of clipping path `clip`, whose lines are taken from `most_lines`.
+/// `None` when it takes more or has none.
+fn clip_reach(clip: &Node, most_lines: &mut usize) -> Option<(ClipReach, FillRule)> {
+    let (outline, rule) = effects::clip_outline(clip)?;
+    Some((ClipReach::new(&PathData::from_bezpath(&outline), most_lines)?, rule))
+}
+
+/// Whether `n` shows one accepted image across `r`, including through clips.
+/// Passes the covered area to `takes` in normalized image coordinates.
+fn draws_image_under(doc: &Document, n: &Node, r: Rect, takes: &dyn Fn(&ImageObject, &ImageBlob, [Point; 4]) -> bool) -> bool {
+    if !n.visible || masked(n) || has_effects(n) || clip_paints(n) {
+        return false;
+    }
+    let NodeKind::Image(im) = &n.kind else {
+        let mut drawn = n.children().into_iter().flatten().filter(|c| c.visible && !c.is_clipping_path());
+        let (Some(only), None) = (drawn.next(), drawn.next()) else { return false };
+        let holds = |clip: &Arc<Node>| clip_reach(clip, &mut MAX_LINES.clone()).is_some_and(|(outline, rule)| outline.surrounds(r, rule));
+        return n.clipping_path().is_none_or(holds) && draws_image_under(doc, only, r, takes);
+    };
+    if Document::color_mask_of(n).is_some() || vectorcraft_doc::overprint::is_colorized_image(n) || im.xf.determinant() == 0.0 {
+        return false;
+    }
+    let (pixels, to_pixels) = (Rect::new(0.0, 0.0, f64::from(im.width), f64::from(im.height)), im.xf.inverse());
+    let corners = rect_quad(r).map(|p| to_pixels * p);
+    let units = corners.map(|p| Point::new(p.x / pixels.width(), p.y / pixels.height()));
+    corners.iter().all(|p| pixels.contains(*p)) && doc.image_blob(im).is_some_and(|blob| takes(im, blob, units))
+}
+
+/// The corners of `r` in perimeter order.
+fn rect_quad(r: Rect) -> [Point; 4] {
+    [(r.x0, r.y0), (r.x1, r.y0), (r.x1, r.y1), (r.x0, r.y1)].map(Point::from)
+}
+
+/// Whether a file that writes images with more than `above` pixels per inch at `to` has fewer pixels
+/// of image `im`, which has `pixels`, at its placed size.
+fn downsamples_image(im: &ImageObject, pixels: (u32, u32), (to, above): (f64, f64)) -> bool {
+    let [a, b, c, d, ..] = im.xf.as_coeffs();
+    let placed = [f64::from(im.width) * a.hypot(b), f64::from(im.height) * c.hypot(d)];
+    let sides = [(f64::from(pixels.0), placed[0]), (f64::from(pixels.1), placed[1])].map(|(px, size)| (px, px * 72.0 / size));
+    sides.iter().any(|&(_, ppi)| ppi.is_finite() && ppi > above)
+        && sides.iter().any(|&(px, ppi)| ppi.is_finite() && ppi > to && (px * to / ppi).round().max(1.0) < px)
+}
+
+/// Whether a file that writes images with more than `above` pixels per inch at `to` leaves one with
+/// `ppi` as it is, sharper than one beside it that it writes at `to`.
+fn stays_sharper(ppi: f64, (to, above): (f64, f64)) -> bool {
+    ppi > to && ppi <= above
+}
+
+/// The number of grid cells along each axis.
+const COLOR_CELLS: u32 = 64;
+/// The number of grid crossings per row.
+const COLOR_STRIDE: usize = COLOR_CELLS as usize + 1;
+
+/// Whether at least half the samples inside the normalized quadrilateral have color.
+/// Uses the nearest samples when the quadrilateral contains none.
+fn mostly_colored(cells: &[bool], area: [Point; 4]) -> bool {
+    let bounds = Rect::from_points(area[0], area[2]).union(Rect::from_points(area[1], area[3]));
+    let side = f64::from(COLOR_CELLS);
+    let span = |a: f64, b: f64| (a * side).floor() as u32..=((b * side).ceil() as u32).min(COLOR_CELLS);
+    let cols = span(bounds.x0, bounds.x1);
+    let samples = span(bounds.y0, bounds.y1)
+        .flat_map(|y| cols.clone().map(move |x| (Point::new(f64::from(x) / side, f64::from(y) / side), y as usize * COLOR_STRIDE + x as usize)));
+    let edges = std::array::from_fn::<_, 4, _>(|i| (area[i], area[(i + 1) % 4]));
+    let sign = (area[1] - area[0]).cross(area[2] - area[1]).signum();
+    let inside = |p| edges.iter().all(|&(a, b)| sign * (b - a).cross(p - a) >= 0.0);
+    let colored = |i| cells.get(i) == Some(&true);
+    let (met, colors) = samples.clone().filter(|&(p, _)| inside(p)).fold((0, 0), |(met, colors), (_, i)| (met + 1, colors + usize::from(colored(i))));
+    if met > 0 {
+        return 2 * colors >= met;
+    }
+    let mut nearest = f64::INFINITY;
+    let (mut met, mut colors) = (0, 0);
+    for (p, i) in samples {
+        let distance = edges.iter().map(|&(a, b)| beside(p, a, b)).fold(f64::INFINITY, f64::min);
+        if distance < nearest {
+            nearest = distance;
+            (met, colors) = (0, 0);
+        }
+        if distance == nearest {
+            met += 1;
+            colors += usize::from(colored(i));
+        }
+    }
+    met > 0 && 2 * colors >= met
+}
+
+/// Whether the file writes `blob` in the same colors as an image made of flat art that shows it, in a
+/// document in CMYK with `cmyk`. The image has no spot plates and no profile of its own but the
+/// document's CMYK profile, unless the file converts the images that carry it
+/// ([`FlattenOptions::converts_profiled_images`]), or sRGB where the file has no RGB images
+/// ([`FlattenOptions::separates_images`]). Returns row-major color flags at the grid crossings for
+/// compatible images. The PDF writer can write gray RGB images with black ink alone.
+fn colored_cells(blob: &ImageBlob, cmyk: bool, o: &FlattenOptions) -> Option<Vec<bool>> {
+    /// How far apart the channels of a cell with a color are.
+    const COLORED: u8 = 4;
+    if blob.is_separated() || blob.is_psd_separated() {
+        return None;
+    }
+    let space = vectorcraft_color::cms::active();
+    if blob.is_cmyk() {
+        let own = |icc: Vec<u8>| {
+            !o.converts_profiled_images && space.cmyk_icc_bytes().is_ok_and(|working| vectorcraft_color::cms::same_cmyk_profile(&icc, &working))
+        };
+        // Ink amounts are written as they are, in gray too.
+        let inks = || vec![true; COLOR_STRIDE * COLOR_STRIDE];
+        return (cmyk && blob.icc_of_cmyk_image().is_none_or(own)).then(inks);
+    }
+    if cmyk && !o.separates_images {
+        return None;
+    }
+    let (cells, icc, _) = blob.grid_samples_rgb8_with_profile(COLOR_CELLS, COLOR_CELLS)?;
+    let srgb = |icc: &[u8]| space.rgb_is_srgb() && !vectorcraft_doc::source_icc::SampleProfile::resolve(Some(icc), true).needs_conversion();
+    let colored = |&[r, g, b, _]: &[u8; 4]| r.max(g).max(b) - r.min(g).min(b) >= COLORED;
+    icc.is_none_or(|icc| o.separates_images && srgb(&icc)).then(|| cells.iter().map(colored).collect())
+}
+
+/// How many objects of group `g` (indices of `reaches`, in paint order) can stay as they are under the
+/// flat art of the others: those up to an image that the others reach half of at most, with only
+/// `opaque` ones among them. `image` tells whether an object is an image to keep under art in an area.
+/// Zero when there is none.
+fn images_below(g: &[usize], reaches: &[Option<Rect>], opaque: impl Fn(usize) -> bool, image: impl Fn(usize, Rect) -> bool) -> usize {
+    let opaque = g.iter().take_while(|&&i| opaque(i)).count();
+    // Where the objects from each one on reach.
+    let mut over = vec![None; g.len() + 1];
+    for (k, &i) in g.iter().enumerate().rev() {
+        over[k] = craft_geom::union_opt(over[k + 1], reaches[i]);
+    }
+    let shows = |k: usize| {
+        let (Some(shown), Some(over)) = (reaches[g[k]], over[k + 1]) else { return false };
+        over.area() <= shown.area() / 2.0 && image(g[k], over)
+    };
+    (0..opaque).rev().find(|&k| shows(k)).map_or(0, |k| k + 1)
+}
+
+/// What [`flatten_group`] returns: the regions, the image area, the outlines of covered wrap objects,
+/// the regions with a spot ink in process inks and the areas where a knockout erases art.
+type FlatGroup = (Regions, Option<Area>, Vec<PathData>, Vec<PathData>, Vec<ReplacedArt>);
 
 /// The regions and the image area replacing one group of overlapping objects (`plain`: the art as
-/// composited; `cmyk`: in a CMYK document; `grid`: the pixels it is drawn in; `clip_art`: the image
-/// is clipped to the art with Clip Complex Regions off too); `None` when it paints nothing. What
-/// the wrap objects among `plain[wraps_from..]` become is marked as theirs, nothing with `None`. With
-/// `spots`, its spot inks composite on plates of their own. Third come the outlines of the parts of
-/// the wrap objects that opaque art covers ([`Builder::leave_out_hidden`]), and last the regions where
-/// art in a spot ink is in process inks all the same.
+/// composited, of which the first `stays` objects stay in the output under what replaces the others;
+/// `cmyk`: in a CMYK document; `grid`: the pixels it is drawn in; `clip_art`: the image
+/// is clipped to the art with Clip Complex Regions off too; `spot_swatches`: the names of the swatches
+/// that print a spot ink); `None` when it paints nothing. What the wrap objects among
+/// `plain[wraps_from..]` become is marked as theirs, nothing with `None`. With `spots`, its spot inks
+/// composite on plates of their own. Third come the outlines of the parts of the wrap objects that
+/// opaque art covers ([`Builder::leave_out_hidden`]), then the regions where art in a spot ink is in
+/// process inks all the same, and last the areas where a knockout erases art.
 fn flatten_group(
-    plain: &[&Node],
+    (plain, stays): (&[&Node], usize),
     wraps_from: Option<usize>,
     spots: Option<SpotInks>,
     o: &FlattenOptions,
     cmyk: bool,
     grid: effects::PixelGrid,
-    clip_art: bool,
+    (clip_art, spot_swatches, overprints): (bool, &HashSet<String>, Option<vectorcraft_doc::overprint::DiscardWhite>),
 ) -> Option<FlatGroup> {
-    let mut b = Builder { cmyk, grid, see_through_images: o.no_transparency.as_ref(), spots, ..Default::default() };
+    let see_through_images = o.no_transparency.as_ref();
+    let mut b = Builder { cmyk, grid, see_through_images, spots, spot_swatches: Some(spot_swatches), overprints, ..Default::default() };
+    // The shapes of the art that stays come first.
+    let mut staying = 0;
     let elems = plain.iter().enumerate().filter_map(|(k, n)| {
         b.counts_wraps = wraps_from.is_some_and(|first| k >= first);
-        b.elem(n)
+        let elem = b.elem(n);
+        if k < stays {
+            staying = b.shapes.len();
+        }
+        elem
     });
     let elems: Vec<Elem> = elems.collect();
     if b.shapes.is_empty() {
         return None;
     }
+    // Art outside its clipping paths shows nowhere either.
+    if clips_count() {
+        b.leave_out_clipped();
+    }
     // Art that opaque art covers shows nowhere: its outline would only cut what covers it.
     let covered = b.leave_out_hidden(&elems);
+    // Art without opacity paints nothing, but knocks out art that does where the two overlap. In the
+    // document type still runs around its image.
+    let paints = b.painting(&elems);
+    let leaves: Vec<bool> = paints.iter().zip(&b.wraps).map(|(paints, wraps)| *paints || (o.in_layers && *wraps)).collect();
+    if !leaves.contains(&true) {
+        return Some((vec![], None, covered, vec![], vec![]));
+    }
     // An unclipped full raster needs no regions.
     let whole = o.balance <= 0.0 && !o.clip_complex_regions;
     // Nor does one that splits into more regions than the balance allows: the build stops at the
@@ -1801,39 +2595,42 @@ fn flatten_group(
     };
     // An arrangement that failed (degenerate or too complex geometry) leaves only rasterizing. An
     // opaque image, or one `clip_art` clips, is then clipped to the art's outlines, and art without
-    // an area paints nothing.
-    let (silhouette, loose) = (regions.is_empty() && (clip_art || o.clips_opaque_images())).then(|| b.silhouette(&elems)).unzip();
+    // an area paints nothing. The art that stays is not in the image.
+    let (silhouette, loose) = (regions.is_empty() && (clip_art || o.clips_opaque_images())).then(|| b.silhouette(&elems, staying)).unzip();
     if silhouette.as_ref().is_some_and(PathData::is_empty) {
-        return Some((vec![], None, covered, vec![]));
+        return Some((vec![], None, covered, vec![], vec![]));
     }
     let all = over || regions.is_empty() || o.rasterize_all(regions.len());
     let mut vector: Vec<(usize, RegionFill)> = vec![];
     let mut complex: Vec<usize> = vec![];
     let mut mixed: Vec<usize> = vec![];
-    let spots = b.spots.as_ref();
+    // An image has no pixels where a knockout erases its art, so these areas count apart from it.
+    let erasing = b.erasing(&elems);
+    let mut erased = if regions.is_empty() { b.erased_areas(&elems, &erasing, silhouette.as_ref()) } else { vec![] };
     let mut gradients_only = !all;
-    for (k, r) in regions.iter().enumerate() {
-        // Art outside the clipping path of its clip group draws nothing there.
-        let shown = |i: &&usize| b.kinds[**i] == Kind::Vector || !(clips_count() && b.hidden(**i, &r.sources));
-        let unflat: Vec<usize> = r.sources.iter().filter(shown).copied().filter(|&i| b.kinds[i] != Kind::Vector).collect();
-        let fill = match unflat.as_slice() {
-            _ if all => Filled::Complex,
-            [] => region_fill(&elems, &r.sources, spots, o, cmyk),
-            // The one gradient there composites with constant art: its colors make a gradient.
-            [i] if smooth_region(&elems, &r.sources) => {
-                b.ramps[*i].as_deref().map_or(Filled::Complex, |g| ramp_fill(&elems, &r.sources, &r.path, g, spots, o, cmyk))
-            }
-            _ => Filled::Complex,
+    // Where only art that stays shows, nothing replaces it.
+    let replaced = |sources: &[usize]| staying == 0 || sources.iter().any(|&i| i >= staying && leaves[i] && !(clips_count() && b.hidden(i, sources)));
+    for (k, r) in regions.iter().enumerate().filter(|(_, r)| replaced(&r.sources)) {
+        let fill = if !r.sources.iter().any(|&i| leaves[i]) {
+            Filled::Nothing
+        } else if all {
+            Filled::Complex
+        } else {
+            region_filled(&b, &elems, &leaves, &r.sources, &r.path, o)
         };
         match fill {
-            Filled::Paint(f) => vector.push((k, RegionFill { wraps: b.region_wraps(&r.sources), ..f })),
+            Filled::Paint(f) => {
+                let changes = changes_look(&b, &elems, &r.sources, &f.paint);
+                vector.push((k, RegionFill { wraps: b.region_wraps(&r.sources), changes, ..f }));
+            }
             Filled::Mixed(f) => {
                 mixed.push(k);
-                vector.push((k, RegionFill { wraps: b.region_wraps(&r.sources), ..f }));
+                vector.push((k, RegionFill { wraps: b.region_wraps(&r.sources), changes: true, ..f }));
             }
-            Filled::Nothing => {}
+            Filled::Nothing => erased.extend(b.erased_region(&erasing, &paints, &r.sources, &r.path)),
             Filled::Complex => {
-                gradients_only &= r.sources.iter().filter(shown).all(|&i| b.kinds[i].is_gradient());
+                erased.extend(b.erased_region(&erasing, &paints, &r.sources, &r.path));
+                gradients_only &= r.sources.iter().filter(|&&i| shown_in(&b, i, &r.sources)).all(|&i| b.kinds[i].is_gradient());
                 complex.push(k);
             }
         }
@@ -1843,11 +2640,9 @@ fn flatten_group(
         // A rectangle of raster takes in every region it overlaps.
         while let Some(r) = bounds(&complex) {
             let before = complex.len();
-            let rect = shapes::rectangle(r);
             vector.retain(|(k, _)| {
                 let path = &regions[*k].path;
-                let hit = path.bounds().is_some_and(|b| b.intersect(r).area() > 0.0)
-                    && po::area(&po::boolean(path, FillRule::NonZero, &rect, FillRule::NonZero, po::BoolOp::Intersect), FillRule::NonZero) > 1e-6;
+                let hit = path.bounds().is_some_and(|b| b.intersect(r).area() > 0.0) && covers_part_of(path, FillRule::NonZero, r);
                 if hit {
                     complex.push(*k);
                 }
@@ -1859,26 +2654,21 @@ fn flatten_group(
             gradients_only = false;
         }
     }
-    let raster_rect = if all { plain.iter().filter_map(|n| reach(n)).reduce(|a, b| a.union(b)) } else { bounds(&complex) };
+    // Without an arrangement, or with regions to rasterize, a full raster takes in all of the art but
+    // what stays.
+    let full = all && (regions.is_empty() || !complex.is_empty());
+    let raster_rect = if full { plain.iter().skip(stays).filter_map(|n| reach(n)).reduce(|a, b| a.union(b)) } else { bounds(&complex) };
     let paths: Vec<Vec<PathData>> = if silhouette.is_some() { vec![] } else { (0..b.shapes.len()).map(|i| b.gradients(i)).collect() };
     let gradients = if silhouette.is_some() {
         b.gradient_extents()
     } else if all {
-        paths.into_iter().flatten().filter(|p| po::area(p, FillRule::NonZero) > 1e-6).collect()
+        paths.into_iter().flatten().filter(fills_area).collect()
     } else {
         complex
             .iter()
             .flat_map(|&k| {
                 let region = &regions[k];
-                region
-                    .sources
-                    .iter()
-                    .flat_map(|&i| &paths[i])
-                    .filter_map(|p| {
-                        let hit = po::boolean(p, FillRule::NonZero, &region.path, FillRule::NonZero, po::BoolOp::Intersect);
-                        (po::area(&hit, FillRule::NonZero) > 1e-6).then_some(hit)
-                    })
-                    .collect::<Vec<_>>()
+                region.sources.iter().flat_map(|&i| &paths[i]).filter_map(|p| part_in(p, &region.path)).collect::<Vec<_>>()
             })
             .collect()
     };
@@ -1888,7 +2678,6 @@ fn flatten_group(
     } else if silhouette.is_some() {
         b.gapped_bounds(&elems)
     } else {
-        let paints = b.painting(&elems);
         let leaves_open = b.leaves_open(&elems);
         let covers = |i: usize, sources: &[usize]| paints[i] && !leaves_open[i] && !(clips_count() && b.hidden(i, sources));
         let open = complex.iter().map(|&k| &regions[k]).filter(|r| !r.sources.iter().any(|&i| covers(i, &r.sources)));
@@ -1897,6 +2686,14 @@ fn flatten_group(
     // Type runs around an image that part of a wrap object lies in, as it does around such a region.
     let wraps = complex.iter().any(|&k| b.region_wraps(&regions[k].sources)) || (regions.is_empty() && b.wraps.contains(&true));
     let area = raster_rect.map(|rect| {
+        let filling = |path: &PathData| ReplacedArt::filling(path.clone(), FillRule::NonZero);
+        let replaced = if let Some(outline) = &silhouette {
+            filling(outline).into_iter().collect()
+        } else if regions.is_empty() {
+            b.replaced(&leaves.iter().enumerate().map(|(i, leaves)| *leaves && i >= staying).collect::<Vec<_>>())
+        } else {
+            complex.iter().filter_map(|&k| filling(&regions[k].path)).collect()
+        };
         let of_regions = || PathData::new(complex.iter().flat_map(|&k| regions[k].path.subpaths.iter().cloned()).collect());
         let clip = silhouette.or_else(|| (clip_art || o.clip_complex_regions).then(of_regions));
         let ppi = if gradients_only { o.gradient_ppi } else { o.line_art_ppi };
@@ -1910,6 +2707,7 @@ fn flatten_group(
             loose: loose.unwrap_or_default(),
             undecoded: vec![],
             undecoded_anywhere: false,
+            replaced,
             wraps,
         }
     });
@@ -1917,7 +2715,21 @@ fn flatten_group(
     let in_image: HashSet<usize> = complex.iter().copied().collect();
     let mixed = mixed.into_iter().filter(|k| !in_image.contains(k)).map(|k| regions[k].path.clone()).collect();
     let vector = vector.into_iter().map(|(k, f)| (regions[k].path.clone(), f)).collect();
-    Some((vector, area, covered, mixed))
+    Some((vector, area, covered, mixed, erased))
+}
+
+/// Whether `path` covers an area. A path too complex to resolve counts as covering one.
+fn fills_area(path: &PathData) -> bool {
+    po::try_area(path, FillRule::NonZero).map_or(true, |area| area > 1e-6)
+}
+
+/// The part of `path` inside `region`, or `None` when it covers nothing there. If the intersection
+/// is refused, clips contour by contour. If that is also refused, uses the overlap of the bounds.
+fn part_in(path: &PathData, region: &PathData) -> Option<PathData> {
+    if path.bounds()?.intersect(region.bounds()?).area() <= 0.0 {
+        return None;
+    }
+    Some(clipped(path, FillRule::NonZero, region, FillRule::NonZero)).filter(fills_area)
 }
 
 #[cfg(any(test, feature = "test-access"))]
@@ -1956,12 +2768,12 @@ thread_local! {
 /// Whether a region outside the clipping path of a clip group or clipping layer leaves out the
 /// art it hides there.
 #[cfg(any(test, feature = "test-access"))]
-fn clips_count() -> bool {
+pub(super) fn clips_count() -> bool {
     !CLIPS_IGNORED.with(std::cell::Cell::get)
 }
 
 #[cfg(not(any(test, feature = "test-access")))]
-fn clips_count() -> bool {
+pub(super) fn clips_count() -> bool {
     true
 }
 
@@ -1975,6 +2787,13 @@ pub fn with_clips_ignored<T>(f: impl FnOnce() -> T) -> T {
     out
 }
 
+/// Whether painting the region that `sources` cover with `paint` changes more than its objects: its
+/// art shows transparency or blending, a knockout erases some of it, or `paint` loses a spot ink of the
+/// fills that show.
+fn changes_look(b: &Builder<'_>, elems: &[Elem], sources: &[usize], paint: &Paint) -> bool {
+    b.shown_fills(elems, sources).is_none_or(|fills| fills.blended || fills.erased || fills.spots > usize::from(b.is_spot(paint)))
+}
+
 /// What a region becomes.
 enum Filled {
     /// A region of this paint.
@@ -1985,6 +2804,28 @@ enum Filled {
     Nothing,
     /// It is rasterized.
     Complex,
+}
+
+/// Whether shape `i` of `b` counts in the region covered by `sources`: art outside the clipping path
+/// of its clip group draws nothing there. The compositor leaves out clipped solid fills itself.
+fn shown_in(b: &Builder<'_>, i: usize, sources: &[usize]) -> bool {
+    b.kinds[i] == Kind::Vector || !(clips_count() && b.hidden(i, sources))
+}
+
+/// What the region `path` of the art `elems` of `b`, covered by `sources`, becomes. `leaves`: per
+/// shape, whether its art leaves something in the output.
+fn region_filled(b: &Builder<'_>, elems: &[Elem], leaves: &[bool], sources: &[usize], path: &PathData, o: &FlattenOptions) -> Filled {
+    let unflat: Vec<usize> = sources.iter().copied().filter(|&i| b.kinds[i] != Kind::Vector && shown_in(b, i, sources)).collect();
+    match unflat.as_slice() {
+        [] => region_fill(elems, sources, b.spots.as_ref(), o, b.cmyk),
+        // Only art without opacity is there, beside art that its clip group hides.
+        _ if !sources.iter().any(|&i| leaves[i] && !(clips_count() && b.hidden(i, sources))) => Filled::Nothing,
+        // The one gradient there composites with constant art: its colors make a gradient.
+        [i] if smooth_region(elems, sources) => {
+            b.ramps[*i].as_deref().map_or(Filled::Complex, |g| ramp_fill(elems, sources, path, g, b.spots.as_ref(), o, b.cmyk))
+        }
+        _ => Filled::Complex,
+    }
 }
 
 /// What the region `c` composites.
@@ -2084,7 +2925,7 @@ fn region_fill(elems: &[Elem], sources: &[usize], spots: Option<&SpotInks>, o: &
 fn flat_fill<'a>(c: &mut Composer<'a>, elems: &'a [Elem], got: &Composited, spots: Option<&SpotInks>, o: &FlattenOptions, cmyk: bool) -> Filled {
     let px = got.px;
     let rgb = [px[0], px[1], px[2]];
-    let fill = |paint, overprint| RegionFill { paint, alpha: px[3], overprint, line: 0, wraps: false };
+    let fill = |paint, overprint| RegionFill { paint, alpha: px[3], overprint, line: 0, wraps: false, changes: false };
     let used = spots.and_then(|spots| Some((spots, RegionSpots::of(elems, c.sources)?)));
     let printed = used.as_ref().filter(|(_, used)| used.by_plate).map(|(_, used)| Printed::of(c, elems, used, o, cmyk));
     // A paint showing as it is keeps its colour (spot, process, swatch) and overprint.
@@ -2108,11 +2949,21 @@ fn flat_fill<'a>(c: &mut Composer<'a>, elems: &'a [Elem], got: &Composited, spot
     let process = fill(Paint::solid(color), false);
     let Some((spots, _)) = used else { return Filled::Paint(process) };
     let Some(Printed { process: under, spots: amounts }) = printed else { return Filled::Mixed(process) };
-    let mut inked = amounts.into_iter().filter(|(_, amount)| *amount >= NO_INK);
+    let mut inked = amounts.iter().copied().filter(|(_, amount)| *amount >= NO_INK);
     let Some((ink, amount)) = inked.next() else { return Filled::Paint(process) };
     if inked.next().is_some() {
-        // Only an image can hold more than one spot ink.
-        return if spots.images { Filled::Complex } else { Filled::Mixed(process) };
+        // Whether `f` prints a spot ink and the region shows all of it: a see-through object prints less.
+        let whole = |f: &Fill| {
+            let mut own = amounts.iter().map(|&(ink, amount)| (f.solid_tint(ink), amount)).filter(|(tint, _)| *tint >= NO_INK).peekable();
+            own.peek().is_some() && own.all(|(tint, amount)| near(&[tint], &[amount]))
+        };
+        return match c.top {
+            // Only an image can hold more than one spot ink.
+            _ if spots.images => Filled::Complex,
+            // An overprinting spot paint stays in its own ink where the inks can't print together.
+            Some(f) if f.keeps_its_ink() && whole(f) => Filled::Paint(fill(f.paint.clone(), f.overprint)),
+            _ => Filled::Mixed(process),
+        };
     }
     let name = &spots.names[ink];
     let Some(solid) = spots.color(name) else { return Filled::Mixed(process) };
@@ -2269,7 +3120,7 @@ fn ramp_fill(
     if paint.gradient.is_spread() && !path.bounds().is_some_and(|b| spread_fits(&paint, b)) {
         return Filled::Complex;
     }
-    let fill = RegionFill { paint: Paint::Gradient(Box::new(paint)), alpha: 1.0, overprint, line: 0, wraps: false };
+    let fill = RegionFill { paint: Paint::Gradient(Box::new(paint)), alpha: 1.0, overprint, line: 0, wraps: false, changes: false };
     if mixed { Filled::Mixed(fill) } else { Filled::Paint(fill) }
 }
 
@@ -2363,7 +3214,8 @@ fn split<const N: usize>(
 /// objects that meet there ([`SharedPixels::mend`](super::underlap::SharedPixels::mend)). An opaque image in a CMYK document holds the art's ink
 /// amounts (a CMYK TIFF), so its CMYK colours keep their numbers (#2160). So does one
 /// of [`FlattenOptions::ink_images`], clipped to the pixels the art covers; other images are PNGs.
-/// Fails on cancellation or when the image can't be encoded. The image holds the Rasterize band
+/// Fails on cancellation, when the image can't be encoded, or when live objects and effects make more
+/// of the art than [`RASTER_ART`]. The image holds the Rasterize band
 /// fallbacks drawn while it was made ([`vectorcraft_render::give_band_fallbacks`]).
 pub fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Option<Around>, o: &FlattenOptions) -> Result<Raster> {
     let around = around.unwrap_or_default();
@@ -2383,7 +3235,11 @@ pub fn render_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around:
 /// [`render_raster`] without noting its Rasterize band fallbacks.
 fn draw_raster(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around, o: &FlattenOptions) -> Result<Raster> {
     let gapped = around.gapped;
+    let left_out = vectorcraft_render::made_art_left_out();
     let (mut raster, coverage_bands) = draw_image(doc, art, rect, ppi, around, o)?;
+    if vectorcraft_render::made_art_left_out() != left_out {
+        return Err(EngineError::Other(TOO_MANY_LIVE_OBJECTS.into()));
+    }
     if gapped {
         raster.painted = painted_pixels(doc, art, rect, ppi, coverage_bands, o)?;
     }
@@ -2436,10 +3292,14 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
     let mut r = vectorcraft_render::Renderer::new();
     let no_alpha = o.no_transparency.is_some() && clip.is_some() && !o.preserve_alpha;
     let ink_amounts = o.makes_ink_images(doc);
+    let overprints = o.composited_overprints(doc);
     let opts = vectorcraft_render::RenderOptions {
         background: (!o.preserve_alpha).then_some([255; 4]),
         skip_templates: true,
         rasterize_bands: true,
+        // An image that leaves the inks below its art holds them.
+        overprint_preview: overprints.is_some(),
+        made_art: Some(raster_art()),
         ..Default::default()
     };
     // The pixels on edges shared with regions.
@@ -2466,7 +3326,7 @@ fn draw_image(doc: &Document, art: &[Node], rect: Rect, ppi: f64, around: Around
     // The spot inks the art keeps, and the art with its process inks alone, for an ink image that
     // can hold their plates.
     let whole = Node::group(NodeId(0), art.iter().cloned().map(Arc::new).collect());
-    let spots = if o.keeps_spots() { FlattenedSpots::of(doc, &whole, &o.converted_spots) } else { FlattenedSpots::None };
+    let spots = if o.keeps_spots() { FlattenedSpots::of(doc, &whole, &o.converted_spots).overprinting(overprints) } else { FlattenedSpots::None };
     // A canceled job leaves plates of images unread.
     vectorcraft_doc::cancel::check()?;
     let kept = match &spots {
@@ -2675,7 +3535,15 @@ fn prints_spots(doc: &Document, art: &Node, spots: &FlattenedSpots, region: Rect
     };
     let scale = scale.min(2.0);
     let draw = |d: &Document, art: Node, region: Rect, scale: f64, anti_alias: vectorcraft_render::AntiAlias| {
-        let opts = vectorcraft_render::RenderOptions { background: Some([255; 4]), skip_templates: true, anti_alias, ..Default::default() };
+        let opts = vectorcraft_render::RenderOptions {
+            background: Some([255; 4]),
+            skip_templates: true,
+            anti_alias,
+            // As the image is drawn, where an ink under an overprint stays.
+            overprint_preview: spots.overprints(),
+            made_art: Some(raster_art()),
+            ..Default::default()
+        };
         let drawn = vectorcraft_render::Renderer::new().render_region_with(&isolated_doc(d, vec![art]), region, scale, &opts);
         vectorcraft_doc::cancel::check().map(|()| (spots::coverage(&drawn.pixels), drawn.width.max(1) as usize))
     };
@@ -2743,8 +3611,29 @@ fn undecoded_options(o: &FlattenOptions) -> vectorcraft_render::RenderOptions {
         background: (!o.preserve_alpha).then_some([255; 4]),
         skip_templates: true,
         rasterize_bands: true,
+        made_art: Some(raster_art()),
         ..Default::default()
     }
+}
+
+/// How much of the art that live objects and effects make a flattened image shows
+/// ([`vectorcraft_render::RenderOptions::made_art`]). Art that makes more is refused.
+const RASTER_ART: u64 = 1 << 25;
+
+#[cfg(not(test))]
+fn raster_art() -> u64 {
+    RASTER_ART
+}
+
+#[cfg(test)]
+thread_local! {
+    /// What [`raster_art`] gives on this thread.
+    static RASTER_ART_LIMIT: Cell<u64> = const { Cell::new(RASTER_ART) };
+}
+
+#[cfg(test)]
+fn raster_art() -> u64 {
+    RASTER_ART_LIMIT.get()
 }
 
 /// Pixels per point of an image of `rect` at `ppi`: lower when the image would be larger than
@@ -2809,11 +3698,15 @@ fn expand_coverage(doc: &Document, scratch: &mut Option<Scratch>, n: &mut Node, 
         }
         _ => {
             let preserve_strokes = preserve_strokes || vectorcraft_doc::live::is_drawn_live(n);
-            let clips = n.clips();
-            // Only the first child of a clip group in a clipping path gives its region.
-            let members = if clipping && matches!(n.kind, NodeKind::Group { clip: true, .. }) { 1 } else { usize::MAX };
-            for (i, c) in n.children_mut().into_iter().flatten().enumerate().take(members) {
-                let clip = clips && i == 0;
+            let _shapes = effects::TypeOnOnePath::in_members_of(n);
+            let clip_at = n.clipping_path_index();
+            // Only the clipping path of a clip group in a clipping path gives its region.
+            let region_only = clipping && matches!(n.kind, NodeKind::Group { clip: true, .. });
+            for (i, c) in n.children_mut().into_iter().flatten().enumerate() {
+                let clip = clip_at == Some(i);
+                if region_only && !clip {
+                    continue;
+                }
                 expand_coverage(doc, scratch, Arc::make_mut(c), (preserve_strokes || clip, clipping || clip, faces));
             }
             return;
@@ -3038,7 +3931,7 @@ fn reaches_transparent_bitmap<'a>(
     // A placed document draws from its own file: its art uses that file's resources.
     for placement in placements {
         let Some(source) = top.mounted_placement(&placement) else { continue };
-        let namespace = format!("{}{}/", vectorcraft_doc::placed_document::RESOURCE_PREFIX, placement.key);
+        let namespace = top.placed_prefix(&placement.key);
         let mut inner = BitmapReach { placements: std::mem::take(&mut seen.placements), ..Default::default() };
         let found =
             reaches_transparent_bitmap(top, &source.doc, &namespace, std::iter::once(source.art.as_ref()), &mut inner, &BrushLookup::default());
@@ -3142,8 +4035,20 @@ pub fn has_transparent_tile_images(doc: &Document, o: &FlattenOptions) -> bool {
     !doc.patterns.is_empty() && crate::expand::has_transparent_image_patterns(doc, keys, &colorize)
 }
 
+/// A document whose pattern fills with image tiles that need transparency flattening are expanded.
+pub struct ExpandedTiles {
+    pub doc: Document,
+    /// The groups that hold the tiles, each in the place of a filled shape.
+    tiles: HashSet<NodeId>,
+}
+
 /// Expand pattern fills whose image tiles need transparency flattening.
-pub fn expand_transparent_tile_images(doc: &Document, o: &FlattenOptions) -> Result<Option<Document>> {
+pub(super) fn expand_transparent_tile_images(doc: &Document, o: &FlattenOptions) -> Result<Option<Document>> {
+    Ok(expand_tiles_noting(doc, o)?.map(|expanded| expanded.doc))
+}
+
+/// [`expand_transparent_tile_images`], with the groups that hold the tiles.
+pub fn expand_tiles_noting(doc: &Document, o: &FlattenOptions) -> Result<Option<ExpandedTiles>> {
     if !has_transparent_tile_images(doc, o) {
         return Ok(None);
     }
@@ -3151,13 +4056,17 @@ pub fn expand_transparent_tile_images(doc: &Document, o: &FlattenOptions) -> Res
     let keys = o.see_through_keys().unwrap_or(&empty);
     let colorize = |d: &Document, n: &Node| o.counts_colorize(d, n);
     let mut d = doc.clone();
-    let layers: Vec<NodeId> =
-        d.layers.iter().filter(|l| l.visible && !matches!(l.kind, NodeKind::Layer { template: true, .. })).map(|l| l.id).collect();
-    let mut changed = 0;
+    // A layer at 0% opacity draws nothing. Only a flattening for a file without transparency changes
+    // it (`normalize_layer_transparency`).
+    let draws = |l: &Node| l.visible && (l.opacity > 0.0 || o.no_transparency.is_some());
+    let shown = d.layers.iter().filter(|l| draws(l) && !matches!(l.kind, NodeKind::Layer { template: true, .. }));
+    let layers: Vec<NodeId> = shown.map(|l| l.id).collect();
+    let (mut changed, mut tiles) = (0, HashSet::new());
+    let budget = vectorcraft_doc::live::max_generated();
     for id in layers {
-        changed += on_copy(|| crate::expand::expand_transparent_image_patterns(&mut d, id, keys, &colorize))?;
+        changed += on_copy(|| crate::expand::expand_transparent_image_patterns_noting(&mut d, id, keys, &colorize, budget, &mut tiles))?;
     }
-    Ok((changed > 0).then_some(d))
+    Ok((changed > 0).then_some(ExpandedTiles { doc: d, tiles }))
 }
 
 /// `doc` with everything it draws flattened with `o`, as formats without transparency (EPS)
@@ -3166,12 +4075,20 @@ pub fn expand_transparent_tile_images(doc: &Document, o: &FlattenOptions) -> Res
 /// `o` counts ([`FlattenOptions::counts_colorize`]) are expanded; see-through tile pixels are
 /// expanded when `o.no_transparency` or `o.over_white` counts them. `None` when nothing changes.
 /// Also returns notes on rasterized gradients and decode failures across the whole document, and
-/// decode failures and art left live on `pages` (anywhere when `pages` is `None`).
-pub fn flatten_document_noting_undecoded(doc: &Document, o: &FlattenOptions, pages: Option<&[Rect]>) -> Result<(Option<Document>, OutputNotes)> {
-    let expanded = expand_transparent_tile_images(doc, o)?;
-    let mut notes = OutputNotes { expanded: expanded.is_some(), ..OutputNotes::default() };
-    let flat = flatten_expanded_with(expanded.as_ref().unwrap_or(doc), o, &mut notes, None, pages)?;
-    Ok((flat.or(expanded), notes))
+/// decode failures, flattened art and art left live on `pages` (anywhere when `pages` is `None`).
+/// When supplied, `art` records the geometry behind the flattening note for later sheet layouts.
+pub fn flatten_document_noting_undecoded(
+    doc: &Document,
+    o: &FlattenOptions,
+    pages: Option<&[Rect]>,
+    art: Option<&mut FlattenedArt>,
+) -> Result<(Option<Document>, OutputNotes)> {
+    let expanded = expand_tiles_noting(doc, o)?;
+    let mut notes = OutputNotes::default();
+    let none = HashSet::new();
+    let (source, tiles) = expanded.as_ref().map_or((doc, &none), |e| (&e.doc, &e.tiles));
+    let flat = flatten_expanded_with(source, tiles, o, &mut notes, None, pages, art)?;
+    Ok((flat.or(expanded.map(|e| e.doc)), notes))
 }
 
 /// The document of [`flatten_document_noting_undecoded`].
@@ -3192,11 +4109,13 @@ pub(crate) fn flatten_document_noting(doc: &Document, o: &FlattenOptions) -> Res
 /// on the art the outline options leave as it is.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct OutputNotes {
-    /// Transparent art was flattened, not only type, strokes or overprints changed.
+    /// Art that shows transparency was flattened, on the output pages or off them. Type, strokes and
+    /// overprints that changed do not count, and neither do opaque parts of the art that keep their
+    /// look and art that draws nothing. A pattern fill that is expanded for the images in its tile
+    /// counts.
     pub flattened: bool,
-    /// Pattern fills were expanded for the images in their tiles, which
-    /// [`flatten_document_noting_undecoded`] does.
-    pub expanded: bool,
+    /// Some of the art that [`Self::flattened`] counts is on the output pages.
+    pub flattened_on_pages: bool,
     /// A gradient or mesh went into an image.
     pub gradients: bool,
     /// The outline of an opaque image can cover gaps in its art.
@@ -3218,6 +4137,8 @@ pub struct OutputNotes {
     pub live_strokes: bool,
     /// Such type or strokes are left, wherever the instance is.
     pub live_anywhere: bool,
+    /// Clipping type that shows on the output pages stays type.
+    unoutlined_clipping_text: bool,
     /// Where the images are that were to hold ink amounts ([`FlattenOptions::ink_images`]) and are
     /// in RGB, on and off the output pages: their painted pixels have too many corners to clip to,
     /// or they are past the size of a CMYK image.
@@ -3230,6 +4151,11 @@ impl OutputNotes {
         // By its bounds: an outline this detailed can be too complex to intersect with a page.
         let shows = |r: &Rect| pages.is_none_or(|ps| ps.iter().any(|p| r.intersect(*p).area() > 0.0));
         self.lost_inks.iter().any(shows).then_some(super::INKS_IN_RGB)
+    }
+
+    /// The warning when clipping type that shows on the output stays type.
+    pub fn clipping_text_warning(&self) -> Option<&'static str> {
+        self.unoutlined_clipping_text.then_some(UNOUTLINED_CLIPPING_TEXT)
     }
 
     /// Note the objects `live` of `d` that show on one of `regions` (anywhere when `None`).
@@ -3258,7 +4184,7 @@ fn live_art_shows(d: &Document, id: NodeId, regions: Option<&[Rect]>) -> bool {
 
 /// The part of a page that the clipping around an object leaves visible.
 #[derive(Clone)]
-struct ClippedPage {
+pub(super) struct ClippedPage {
     bounds: Rect,
     /// The outline of that part within `bounds`; `None` when it fills them.
     outline: Option<Arc<PathData>>,
@@ -3267,11 +4193,11 @@ struct ClippedPage {
 }
 
 impl ClippedPage {
-    fn new(bounds: Rect) -> Self {
+    pub(super) fn new(bounds: Rect) -> Self {
         Self { bounds, outline: None, effects: false }
     }
 
-    fn is_empty(&self) -> bool {
+    pub(super) fn is_empty(&self) -> bool {
         self.bounds.area() <= 0.0
     }
 
@@ -3287,8 +4213,8 @@ impl ClippedPage {
     }
 
     /// Clipped by `path`: by its bounding box when effects can paint outside it, or when the
-    /// outlines can't be intersected.
-    fn clipped_by(&self, path: &PathData, rule: FillRule) -> Self {
+    /// outlines can't be intersected and `path` can cover part of what is visible.
+    pub(super) fn clipped_by(&self, path: &PathData, rule: FillRule) -> Self {
         let mut clip = self.within(path.bounds().unwrap_or(Rect::ZERO));
         if self.effects || clip.is_empty() {
             return clip;
@@ -3296,9 +4222,13 @@ impl ClippedPage {
         let whole = shapes::rectangle(clip.bounds);
         let visible = clip.outline.as_deref().unwrap_or(&whole);
         let Ok(hit) = po::try_boolean(visible, FillRule::NonZero, path, rule, po::BoolOp::Intersect, po::DEFAULT_PRECISION) else {
+            if !complex_covers_part_of(path, rule, clip.bounds) {
+                clip.bounds = Rect::ZERO;
+            }
             return clip;
         };
-        let area = po::area(&hit, FillRule::NonZero);
+        // A part whose area cannot be told counts as visible.
+        let area = po::try_area(&hit, FillRule::NonZero).unwrap_or(f64::INFINITY);
         if area <= 1e-6 {
             clip.bounds = Rect::ZERO;
         } else if clip.outline.is_some() || area < clip.bounds.area() - 1e-6 {
@@ -3310,12 +4240,7 @@ impl ClippedPage {
     /// Whether part of `bounds` is visible.
     fn shows(&self, bounds: Rect) -> bool {
         let part = self.bounds.intersect(bounds);
-        part.area() > 0.0
-            && self.outline.as_deref().is_none_or(|outline| {
-                let part = shapes::rectangle(part);
-                po::try_boolean(outline, FillRule::NonZero, &part, FillRule::NonZero, po::BoolOp::Intersect, po::DEFAULT_PRECISION)
-                    .map_or(true, |hit| po::area(&hit, FillRule::NonZero) > 1e-6)
-            })
+        part.area() > 0.0 && self.outline.as_deref().is_none_or(|outline| covers_part_of(outline, FillRule::NonZero, part))
     }
 }
 
@@ -3390,9 +4315,11 @@ pub fn mask_drops_on<'a>(
         if evaluates_children(n) || matches!(n.kind, NodeKind::Compound { .. }) {
             return Continue(());
         }
-        let mut children = n.children().into_iter().flatten();
+        let members = n.children().map_or(&[][..], Vec::as_slice);
+        let mut children = members.iter().chain(&[]);
         if n.clips() {
-            let Some(path) = children.next() else { return Continue(()) };
+            let Some((path, clipped)) = vectorcraft_doc::split_clipping_path(members) else { return Continue(()) };
+            children = clipped;
             // The clipping path can paint outside its own outline.
             walk_visible(path, &clip, (symbols, font_doc, placed_xf), (skip_templates, grid), f, expand, (depth + 1, placed_depth, inline_depth))?;
             let Some((outline, rule)) = effects::clip_outline(path) else { return Continue(()) };
@@ -3776,9 +4703,9 @@ pub fn mask_drops_on<'a>(
 /// Whole-document flattening with outline failures and the gradient and page-specific undecoded-image notes
 /// restricted to output pages.
 pub fn flatten_document_noting_in(doc: &Document, o: &FlattenOptions, regions: &[Rect]) -> Result<(Option<Document>, OutputNotes)> {
-    let expanded = expand_transparent_tile_images(doc, o)?;
-    let (flat, notes) = flatten_expanded_noting_in(expanded.as_ref().unwrap_or(doc), o, regions)?;
-    Ok((flat.or(expanded), notes))
+    let expanded = expand_tiles_noting(doc, o)?;
+    let (flat, notes) = flatten_source_noting_in(doc, expanded.as_ref(), o, regions)?;
+    Ok((flat.or(expanded.map(|e| e.doc)), notes))
 }
 
 fn has_layer_container_transparency(n: &Node) -> bool {
@@ -3791,6 +4718,8 @@ pub fn placed_art_shows_transparency(doc: &Document, o: &FlattenOptions) -> bool
     if !doc.has_placed() {
         return false;
     }
+    // The files are looked up by their key alone below: in what this document mounts here.
+    let _reads = doc.nest_placed_reads();
     inspected_art_shows_transparency(doc.with_placed_art().into_owned(), o)
 }
 
@@ -3843,7 +4772,7 @@ fn names_see_through_brush(doc: &Document, o: &FlattenOptions) -> bool {
 }
 
 /// The fills and strokes of `n`, and those of the frame or path of type.
-fn stored_items(n: &Node) -> impl Iterator<Item = &AppearanceItem> {
+pub(super) fn stored_items(n: &Node) -> impl Iterator<Item = &AppearanceItem> {
     let type_path = match &n.kind {
         NodeKind::Text(t) => t.type_path_paint.as_deref(),
         _ => None,
@@ -4162,9 +5091,10 @@ impl<'a> SymbolScan<'a> {
             return true;
         }
         let NodeKind::SymbolInstance { symbol: name, xf } = &n.kind else {
+            let clip_at = n.clipping_path_index();
             // The pieces of a clipping path are painted like the path.
             return n.children().into_iter().flatten().enumerate().any(|(i, c)| {
-                if i == 0 && n.clips() { self.clip_draws_transparent_symbol(c) } else { self.draws_transparent_symbol_at(c, painted_clip) }
+                if clip_at == Some(i) { self.clip_draws_transparent_symbol(c) } else { self.draws_transparent_symbol_at(c, painted_clip) }
             });
         };
         let Some(s) = self.symbols.symbol(name) else { return false };
@@ -4227,44 +5157,151 @@ pub fn flatten_expanded(doc: &Document, o: &FlattenOptions) -> Result<Option<Doc
 #[cfg(any(test, feature = "test-access"))]
 pub(crate) fn flatten_expanded_noting(doc: &Document, o: &FlattenOptions) -> Result<(Option<Document>, bool)> {
     let mut notes = OutputNotes::default();
-    let flat = flatten_expanded_with(doc, o, &mut notes, None, None)?;
+    let flat = flatten_expanded_with(doc, &HashSet::new(), o, &mut notes, None, None, None)?;
     Ok((flat, notes.gradients))
 }
 
-/// Whole-document flattening with outline failures and the gradient, live-art and page-specific
-/// undecoded-image notes limited to output pages.
+/// Whole-document flattening with outline failures and the flattened-art, gradient, live-art and
+/// page-specific undecoded-image notes limited to output pages.
 pub fn flatten_expanded_noting_in(doc: &Document, o: &FlattenOptions, regions: &[Rect]) -> Result<(Option<Document>, OutputNotes)> {
+    flatten_source_noting_in(doc, None, o, regions)
+}
+
+/// [`flatten_expanded_noting_in`] of `doc`, or of the document its pattern tiles were `expanded`
+/// into.
+pub fn flatten_source_noting_in(
+    doc: &Document,
+    expanded: Option<&ExpandedTiles>,
+    o: &FlattenOptions,
+    regions: &[Rect],
+) -> Result<(Option<Document>, OutputNotes)> {
     let mut notes = OutputNotes::default();
-    let flat = flatten_expanded_with(doc, o, &mut notes, Some(regions), Some(regions))?;
+    let none = HashSet::new();
+    let (doc, tiles) = expanded.map_or((doc, &none), |e| (&e.doc, &e.tiles));
+    let flat = flatten_expanded_with(doc, tiles, o, &mut notes, Some(regions), Some(regions), None)?;
     Ok((flat, notes))
 }
 
 /// Whether `path` covers part of one of `regions` (`None`: anywhere).
 fn shows_on(path: &PathData, regions: Option<&[Rect]>) -> bool {
-    regions.is_none_or(|rs| {
-        rs.iter().any(|r| {
-            path.bounds().is_some_and(|b| b.intersect(*r).area() > 0.0)
-                && po::area(
-                    &po::boolean(path, FillRule::NonZero, &shapes::rectangle(*r), FillRule::NonZero, po::BoolOp::Intersect),
-                    FillRule::NonZero,
-                ) > 1e-6
+    let meets = |r: &Rect| path.bounds().is_some_and(|b| b.intersect(*r).area() > 0.0);
+    regions.is_none_or(|rs| rs.iter().any(|r| meets(r) && covers_part_of(path, FillRule::NonZero, *r)))
+}
+
+/// Whether `path` covers part of `rect`, which its bounds meet. An outline whose contours there are
+/// too complex to intersect counts as covering it when one of its edges enters the rectangle.
+fn covers_part_of(path: &PathData, rule: FillRule, rect: Rect) -> bool {
+    let region = shapes::rectangle(rect);
+    let Ok(hit) = po::try_boolean(path, rule, &region, FillRule::NonZero, po::BoolOp::Intersect, po::DEFAULT_PRECISION) else {
+        return complex_covers_part_of(path, rule, rect);
+    };
+    po::try_area(&hit, FillRule::NonZero).map_or(true, |area| area > 1e-6)
+}
+
+/// [`covers_part_of`] for a path that is too complex to intersect with `rect`.
+fn complex_covers_part_of(path: &PathData, rule: FillRule, rect: Rect) -> bool {
+    if let Some(covers) = fills_evenly(path, rule, rect) {
+        return covers;
+    }
+    // Contours outside the rectangle do not affect winding inside it.
+    let subpaths: Vec<_> = path
+        .subpaths
+        .iter()
+        .cloned()
+        .filter_map(|subpath| {
+            let mut contour = PathData::single(subpath);
+            contour.bounds().filter(|bounds| bounds.intersect(rect).area() > 0.0)?;
+            contour.subpaths.pop()
         })
-    })
+        .collect();
+    if subpaths.is_empty() {
+        return false;
+    }
+    if subpaths.len() == path.subpaths.len() {
+        return true;
+    }
+    let region = shapes::rectangle(rect);
+    po::try_boolean(&PathData::new(subpaths), rule, &region, FillRule::NonZero, po::BoolOp::Intersect, po::DEFAULT_PRECISION)
+        .and_then(|hit| po::try_area(&hit, FillRule::NonZero))
+        .map_or(true, |area| area > 1e-6)
+}
+
+/// How many times a curve is halved to tell whether it enters a rectangle.
+const ENTRY_HALVINGS: u32 = 8;
+
+/// Whether `path` fills all of `rect` (true) or none of it (false), as it does when no edge of it
+/// enters the rectangle. `None` when an edge does, or runs too close to one side to tell.
+fn fills_evenly(path: &PathData, rule: FillRule, rect: Rect) -> Option<bool> {
+    let inner = rect.inflate(-1e-6, -1e-6);
+    if inner.width() <= 0.0 || inner.height() <= 0.0 {
+        return None;
+    }
+    for subpath in &path.subpaths {
+        let edges = (0..subpath.segment_count()).map(|i| subpath.segment(i));
+        // A fill closes an open contour with a straight line.
+        let ends = subpath.anchors.last().zip(subpath.anchors.first()).filter(|_| !subpath.closed);
+        let closing = ends.map(|(last, first)| CubicBez::new(last.p, last.p, first.p, first.p));
+        if edges.chain(closing).any(|edge| enters(edge, inner, ENTRY_HALVINGS)) {
+            return None;
+        }
+    }
+    Some(craft_geom::hit::fill_contains(&path.to_bezpath(), rule, inner.center()))
+}
+
+/// Whether `curve` can enter `rect`, halving it up to `halvings` times to tell. A curve with a
+/// coordinate that isn't finite counts.
+fn enters(curve: CubicBez, rect: Rect, halvings: u32) -> bool {
+    let points = [curve.p0, curve.p1, curve.p2, curve.p3];
+    if points.iter().any(|p| !p.is_finite()) || rect.contains(curve.p0) || rect.contains(curve.p3) {
+        return true;
+    }
+    let corners = [(rect.x0, rect.y0), (rect.x1, rect.y0), (rect.x1, rect.y1), (rect.x0, rect.y1)].map(Point::from);
+    // The curve stays inside the hull of its points: a direction in which the hull and the rectangle
+    // do not overlap keeps the two apart.
+    let apart = |normal: Vec2| {
+        let span = |points: [Point; 4]| {
+            let at = points.map(|p| p.to_vec2().dot(normal));
+            (at.into_iter().fold(f64::INFINITY, f64::min), at.into_iter().fold(f64::NEG_INFINITY, f64::max))
+        };
+        let ((lo, hi), (from, to)) = (span(points), span(corners));
+        normal != Vec2::ZERO && (hi <= from || to <= lo)
+    };
+    let along = curve.p3 - curve.p0;
+    let normals = [Vec2::new(1.0, 0.0), Vec2::new(0.0, 1.0), Vec2::new(-along.y, along.x)];
+    if normals.into_iter().any(apart) {
+        return false;
+    }
+    let Some(halvings) = halvings.checked_sub(1) else { return true };
+    let (first, second) = curve.subdivide();
+    enters(first, rect, halvings) || enters(second, rect, halvings)
 }
 
 /// The flattening of `doc`, with outline failures and the gradient and gap notes limited to `regions`
-/// and the page-specific notes on undecoded images, on live art and on art nested too deep limited to
-/// `note_regions` (each anywhere when `None`).
+/// and the page-specific notes on flattened art, on undecoded images, on live art and on art nested too
+/// deep limited to `note_regions` (each anywhere when `None`). The groups `tiles` of `doc` hold the
+/// pattern tiles that replaced the filled shapes of the source ([`ExpandedTiles`]) and count as
+/// flattened art. `art` takes all of that art.
 fn flatten_expanded_with(
     doc: &Document,
+    tiles: &HashSet<NodeId>,
     o: &FlattenOptions,
     notes: &mut OutputNotes,
     regions: Option<&[Rect]>,
     note_regions: Option<&[Rect]>,
+    art: Option<&mut FlattenedArt>,
 ) -> Result<Option<Document>> {
     // Template layers are not written, but regions made from one and the objects around it would be.
     // The symbol boxes that place other art stay, since the flattened document is written.
     let doc = &*doc.without_template_layers_for_output();
+    let mut changed_art = FlattenedArt::default();
+    changed_art.add_objects(doc, tiles, o);
+    let note_flattened = |notes: &mut OutputNotes, changed: FlattenedArt| {
+        notes.flattened_on_pages = changed.shows_on(note_regions);
+        notes.flattened = notes.flattened_on_pages || changed.shows_on(None);
+        if let Some(art) = art {
+            *art = changed;
+        }
+    };
     let outlining = o.text_to_outlines || o.strokes_to_outlines || !o.preserve_overprints;
     let needs_flatten = outlining
         || doc.layers.iter().any(|l| {
@@ -4274,6 +5311,7 @@ fn flatten_expanded_with(
         || symbol_art_shows_transparency(doc, o)
         || brush_art_shows_transparency(doc, o);
     if !needs_flatten {
+        note_flattened(notes, changed_art);
         return Ok(None);
     }
     let mut d = doc.clone();
@@ -4284,9 +5322,19 @@ fn flatten_expanded_with(
         let members = l.children_over_clipping_path().skip(usize::from(l.clipping_path().is_some()));
         roots.extend(members.filter(|c| c.visible && !c.is_ruler_guide()).map(|c| c.id));
     }
-    let plan = plan_noting(&d, &roots, o, true, regions, note_regions, false)?;
+    // The clipping path of a layer is not among those objects, and flat art in a layer above can cover
+    // what it paints, so that paint moves into a group with the art it clips.
+    let clip_layers: Vec<NodeId> = d.layers.iter().filter(|l| l.clips() && l.opacity > 0.0).map(|l| l.id).collect();
+    let covered: Vec<NodeId> = covered_clip_layers(&d, &clip_layers, &roots, o, false)?.into_iter().flat_map(|c| c.layers).map(|l| l.id).collect();
+    if !covered.is_empty() {
+        (roots, _) = group_clip_layers(&mut d, roots, &covered);
+    }
+    let mut plan = plan_noting(&d, &roots, o, true, regions, note_regions, false)?;
+    changed_art.extend(plan.flat.iter_mut().flat_map(|f| std::mem::take(&mut f.replaced)));
+    let recolored = plan.work.iter().flat_map(|k| &k.opaque).copied().collect();
+    changed_art.add_objects(&d, &recolored, o);
+    note_flattened(notes, changed_art);
     let areas = || plan.flat.iter().filter_map(|f| f.area.as_ref());
-    notes.flattened = !plan.flat.is_empty();
     notes.gradients = areas().flat_map(|a| &a.gradients).any(|path| shows_on(path, regions));
     notes.covers_gaps = areas().flat_map(|a| &a.loose).any(|path| shows_on(path, regions));
     notes.spots = plan.mixes_spots(regions);
@@ -4309,6 +5357,8 @@ fn flatten_expanded_with(
     let mut applied = Applied { pages: note_regions.map(<[Rect]>::to_vec), ..Applied::default() };
     apply(&mut d, &mut vectorcraft_doc::Selection::default(), plan, o, &mut HashSet::new(), &mut applied)?;
     notes.note_live(&d, &applied.live, note_regions);
+    notes.live_anywhere |= !applied.unoutlined_clipping_text.is_empty();
+    notes.unoutlined_clipping_text = applied.unoutlined_clipping_text.iter().any(|id| live_art_shows(&d, *id, note_regions));
     notes.nested = applied.nested;
     notes.nested_anywhere = applied.nested_anywhere;
     if o.no_transparency.is_some() {
@@ -4404,8 +5454,9 @@ pub(super) fn hidden_keys_draw(n: &Node, counts: &dyn Fn(&Node) -> bool) -> bool
         {
             return true;
         }
+        let clip_at = n.clipping_path_index();
         n.children().into_iter().flatten().enumerate().any(|(i, c)| {
-            if i != 0 || !n.clips() {
+            if clip_at != Some(i) {
                 return draws(c, counts, left);
             }
             // Only a group of clipping path pieces can paint a blend as part of the clip paint.
@@ -4420,9 +5471,9 @@ pub(super) fn hidden_keys_draw(n: &Node, counts: &dyn Fn(&Node) -> bool) -> bool
     draws(n, counts, &mut left)
 }
 
-/// Most objects that [`hidden_keys_draw`], [`reads_backdrop`] and [`setting_changes_art`] look at in the
-/// steps of blends.
-const MAX_STEP_NODES: usize = 1_000_000;
+/// Most objects that [`hidden_keys_draw`], [`reads_backdrop`], [`setting_changes_art`] and
+/// [`shows_overprint`] look at in the steps of blends.
+pub(super) const MAX_STEP_NODES: usize = 1_000_000;
 
 /// Whether `counts` holds for `n` or an object it draws. The walk skips compound path members and
 /// skips hidden objects and guides except where a step of a blend draws them. True too when the steps
@@ -4433,101 +5484,38 @@ fn any_shown(n: &Node, counts: &dyn Fn(&Node) -> bool, left: &Cell<usize>) -> bo
         && (counts(n) || (!matches!(n.kind, NodeKind::Compound { .. }) && any_drawn_member(n, |c| any_shown(c, counts, left), left)))
 }
 
-/// Whether `counts` holds for a member of `n`. The keys of a blend count with the stroke widths that they
-/// gain in the steps to the next or previous key ([`key_with_gained_widths`]), and the hidden objects
-/// and guides in them as the steps draw them. True too when the steps hold more than `left` objects.
-fn any_drawn_member(n: &Node, counts: impl Fn(&Node) -> bool, left: &Cell<usize>) -> bool {
+/// Whether `counts` holds for a member of `n`. The hidden objects and guides in the keys of a blend, and
+/// the painted strokes without width in them, count as the steps draw them: a step can give such a stroke
+/// a width, and can take its other settings from the other key. True too when the steps hold more than
+/// `left` objects.
+pub(super) fn any_drawn_member(n: &Node, counts: impl Fn(&Node) -> bool, left: &Cell<usize>) -> bool {
+    /// Whether `holds` accepts a stroke of `key` or of a member of a group. A step copies the blends in its
+    /// keys as they are, and those look at their own keys.
+    fn has_stroke(key: &Node, holds: fn(&vectorcraft_doc::StrokeLayer) -> bool) -> bool {
+        key.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if holds(s)))
+            || matches!(&key.kind, NodeKind::Group { children, .. } if children.iter().any(|child| has_stroke(child, holds)))
+    }
+
     let NodeKind::Blend { children: keys, spec } = &n.kind else {
         return n.children().into_iter().flatten().any(|member| counts(member));
     };
-    keys.iter().enumerate().any(|(i, key)| {
-        let next_to = [i.checked_sub(1), i.checked_add(1)].into_iter().flatten().filter_map(|k| keys.get(k)).map(Arc::as_ref);
-        match key_with_gained_widths(key, &next_to.collect::<Vec<&Node>>()) {
-            Some(wider) => counts(&wider),
-            None => counts(key),
-        }
-    }) || vectorcraft_doc::blend::any_blend_step_from_undrawn(
-        keys,
-        spec,
-        |m| !m.visible || m.is_guide(),
-        |_| false,
-        |step| {
-            let count = step.count_with_masks();
-            let fits = count <= left.get();
-            left.set(left.get().saturating_sub(count));
-            !fits || counts(&step)
-        },
-    )
-}
-
-/// What the steps blend a key with: the objects whose fills and strokes pair with the key's own, and,
-/// by address, those that each member of the key pairs with.
-#[derive(Default)]
-struct StepPairs<'n> {
-    own: Vec<&'n Node>,
-    members: HashMap<*const Node, Vec<&'n Node>>,
-}
-
-impl<'n> StepPairs<'n> {
-    fn of(key: &'n Node, others: &[&'n Node]) -> Self {
-        let mut found = Self::default();
-        for &other in others {
-            found.add(key, other);
-        }
-        found
-    }
-
-    fn add(&mut self, key: &'n Node, other: &'n Node) {
-        let is_group = |n: &Node| matches!(n.kind, NodeKind::Group { .. });
-        let pairs = vectorcraft_doc::blend::member_pairs_of(key, other);
-        match pairs {
-            // A path stands in for a group of one: its strokes blend with those of the group's members.
-            Some(pairs) if !is_group(key) => {
-                for with in pairs.into_iter().filter_map(|(_, with)| with) {
-                    self.add(key, with);
-                }
-            }
-            Some(pairs) => {
-                for (member, with) in pairs.into_iter().filter_map(|(member, with)| member.zip(with)) {
-                    self.members.entry(std::ptr::from_ref(member)).or_default().push(with);
-                }
-                // The strokes of a group have none to blend with in a path that stands in for one.
-                if is_group(other) {
-                    self.own.push(other);
-                }
-            }
-            None => self.own.push(other),
-        }
-    }
-}
-
-/// A copy of a key of a blend in which each painted stroke without width that gains one in the steps to
-/// `others`, the objects that the steps blend the key with, has a width, also in the members of a
-/// group. `None` when the key has no such stroke.
-fn key_with_gained_widths(key: &Node, others: &[&Node]) -> Option<Node> {
-    let pairs = StepPairs::of(key, others);
-    let mut copy = None;
-    let empty = |s: &vectorcraft_doc::StrokeLayer| s.width <= 0.0 && s.visible && !s.paint.is_none();
-    if key.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if empty(s))) {
-        for row in pairs.own.iter().flat_map(|other| vectorcraft_doc::blend::rows_taking_width(&key.appearance, &other.appearance)) {
-            if key.appearance.stroke_at(Some(row)).is_some_and(empty)
-                && let Some(s) = copy.get_or_insert_with(|| key.clone()).appearance.stroke_at_mut(Some(row))
-            {
-                s.width = 1.0;
-            }
-        }
-    }
-    if let NodeKind::Group { children, .. } = &key.kind {
-        for (index, child) in children.iter().enumerate() {
-            let with = pairs.members.get(&Arc::as_ptr(child)).map_or(&[][..], Vec::as_slice);
-            if let Some(wider) = key_with_gained_widths(child, with)
-                && let NodeKind::Group { children, .. } = &mut copy.get_or_insert_with(|| key.clone()).kind
-            {
-                children[index] = Arc::new(wider);
-            }
-        }
-    }
-    copy
+    // Matched rows can borrow width from a hidden stroke or, for a pattern, an unpainted stroke.
+    let gives_width = keys.iter().any(|key| has_stroke(key, |s| s.width > 0.0));
+    let gains_width = |key: &&Arc<Node>| has_stroke(key, |s| s.width <= 0.0 && s.visible && !s.paint.is_none());
+    let gaining: HashSet<*const Node> = keys.iter().filter(|_| gives_width).filter(gains_width).map(Arc::as_ptr).collect();
+    keys.iter().any(|key| counts(key))
+        || vectorcraft_doc::blend::any_blend_step_from_undrawn(
+            keys,
+            spec,
+            |m| !m.visible || m.is_guide() || gaining.contains(&std::ptr::from_ref(m)),
+            |_| false,
+            |step| {
+                let count = step.count_with_masks();
+                let fits = count <= left.get();
+                left.set(left.get().saturating_sub(count));
+                !fits || counts(&step)
+            },
+        )
 }
 
 /// Whether object `n` draws art kept elsewhere: that of a symbol (in type too, as an inline graphic), a
@@ -4697,26 +5685,24 @@ fn normalize_node_transparency(d: &mut Document, n: &mut Node, o: &FlattenOption
 pub(super) fn normalize_own_transparency(d: &mut Document, n: &mut Node, o: &FlattenOptions, brushes: &BrushLookup, top: bool) -> bool {
     let mut changed = false;
     let is_layer = n.is_layer();
-    let clips = n.clips();
+    let clip_at = n.clipping_path_index();
 
     // The clipping path of a layer is not among the objects flattened, so paint of it that can need
     // flattening, such as a pattern or a see-through stroke, moves into a group with the art it clips.
-    let clips_with_paint = clips
-        && n.visible
-        && !n.is_template()
-        && n.children().and_then(|children| children.first()).is_some_and(|clip| clip.visible && clip_paint_may_flatten(d, clip, o, brushes));
+    let clips_with_paint =
+        n.visible && !n.is_template() && n.clipping_path().is_some_and(|clip| clip.visible && clip_paint_may_flatten(d, clip, o, brushes));
     let has_transparency = flattens_own_look(n, o, top);
 
     // So do the fills and strokes of a layer: art that only they paint can lie under a see-through
     // object of the layer or of one above it, and flat regions hold only what is flattened.
-    let paints_its_art = n.visible && !n.is_template() && n.appearance.items.iter().any(effects::paints);
+    let paints_its_art = n.visible && !n.is_template() && n.appearance.items.iter().any(effects::draws);
 
     if is_layer && (has_transparency || clips_with_paint || paints_its_art) {
         let children = n.children().map_or(&[][..], Vec::as_slice);
         // The box of a layer leaves out hidden objects and that of a group does not, so they stay beside
         // the groups: gradients and effects then keep the box they had.
         let (art, beside): (Vec<_>, Vec<_>) =
-            children.iter().enumerate().partition(|(i, c)| !c.is_ruler_guide() && (c.visible || (clips && *i == 0)));
+            children.iter().enumerate().partition(|(i, c)| !c.is_ruler_guide() && (c.visible || clip_at == Some(*i)));
         let owned = |members: Vec<(usize, &Arc<Node>)>| members.into_iter().map(|(_, c)| c.clone()).collect::<Vec<_>>();
         let (art, beside) = (owned(art), owned(beside));
 
@@ -4727,14 +5713,12 @@ pub(super) fn normalize_own_transparency(d: &mut Document, n: &mut Node, o: &Fla
         } else {
             let sets = painted_apart(d, n, o, art);
             let mask = n.extras_mut().mask.take();
-            // A random effect takes its seed from the id of what it is on. Art with effects is one set.
-            let seeded = n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects())).any(effects::is_id_seeded);
+            // The random effects of the layer take their shares from its id, which the groups do not have.
+            settle_appearance(&mut n.appearance, n.id.0);
             let mut new_children = Vec::with_capacity(sets.len() + beside.len());
             for art in sets {
-                let fresh = d.alloc_id();
-                let id = if seeded { std::mem::replace(&mut n.id, fresh) } else { fresh };
-                let mut g = Node::group(id, art);
-                if clips {
+                let mut g = Node::group(d.alloc_id(), art);
+                if clip_at.is_some() {
                     g.set_clips(true);
                 }
                 g.opacity = n.opacity;
@@ -4783,9 +5767,15 @@ fn group_with_look_of(n: &mut Node, id: NodeId, art: Vec<Arc<Node>>) -> Node {
 /// ([`group_layer_art`]), for the flat art to take the group's place. It takes the place of a
 /// sublayer that holds the art of a clipping layer ([`FlattenOptions::clip_layer_groups`]) itself.
 pub fn group_flattened_layers(d: &mut Document, plan: &mut Plan, o: &FlattenOptions) -> Result<()> {
-    for root in plan.flat.iter_mut().flat_map(|f| &mut f.roots).filter(|root| !o.clip_layer_groups.contains(root)) {
-        if d.node(*root).is_some_and(Node::is_layer) {
-            *root = group_layer_art(d, *root)?;
+    for f in &mut plan.flat {
+        for root in f.roots.iter_mut().filter(|root| !o.clip_layer_groups.contains(root)) {
+            if d.node(*root).is_some_and(Node::is_layer) {
+                let group = group_layer_art(d, *root)?;
+                if f.place == *root {
+                    f.place = group;
+                }
+                *root = group;
+            }
         }
     }
     Ok(())
@@ -4823,15 +5813,16 @@ fn group_layer_art(d: &mut Document, id: NodeId) -> Result<NodeId> {
 /// has none, and the clip groups in a layer that has some, or that is in one that has some
 /// (`painted`), go in a second copy without them.
 fn take_hidden(d: &mut Document, layer: &mut Node, painted: bool, guides: &mut Vec<Arc<Node>>) -> Vec<Node> {
-    let clips = layer.clips();
+    let clip_at = layer.clipping_path_index();
+    let clips = clip_at.is_some();
     let painted = !clips && (painted || !layer.appearance.items.is_empty());
-    let children = layer.children_mut().map(std::mem::take).unwrap_or_default();
     // The clipping path with its hidden objects and guides: a guide in a group that clips to where
     // its members overlap leaves nothing to clip by.
-    let clipping_path = children.first().filter(|_| clips).cloned();
+    let clipping_path = layer.clipping_path().cloned();
+    let children = layer.children_mut().map(std::mem::take).unwrap_or_default();
     let (mut shown, mut hidden, mut clipped) = (vec![], vec![], vec![]);
     for (i, mut c) in children.into_iter().enumerate() {
-        let clipping = i == 0 && clips;
+        let clipping = clip_at == Some(i);
         if !clipping && c.is_guide() {
             guides.push(c);
         } else if !clipping && !c.visible {
@@ -4857,6 +5848,7 @@ fn take_hidden(d: &mut Document, layer: &mut Node, painted: bool, guides: &mut V
         }
         // The layer holds nothing here.
         let mut copy = d.reid(layer);
+        settle_appearance(&mut copy.appearance, layer.id.0);
         if let Some(clip) = &clipping_path {
             // Nothing to clip by hides the clipped art, as in the compositor.
             let (path, fill_rule) =
@@ -4866,7 +5858,7 @@ fn take_hidden(d: &mut Document, layer: &mut Node, painted: bool, guides: &mut V
                 *rule = fill_rule;
             }
             clip.set_clipping_path(true);
-            members.insert(0, Arc::new(clip));
+            members.push(Arc::new(clip));
         }
         if !paints {
             copy.appearance.items.clear();
@@ -4890,7 +5882,7 @@ pub fn see_through_clip_layers(d: &Document, layers: &[NodeId], o: &FlattenOptio
     let brushes = BrushLookup::default();
     let mut out = vec![];
     for &id in layers {
-        let Some(clip) = d.node(id).and_then(|l| l.children()?.first()) else { continue };
+        let Some(clip) = d.node(id).and_then(Node::clipping_path) else { continue };
         // A layer in one of `out` is flattened with it.
         if d.ancestry(id).is_some_and(|a| a.iter().any(|a| out.contains(a))) || !clip_paint_may_flatten(d, clip, o, &brushes) {
             continue;
@@ -4913,18 +5905,407 @@ pub fn see_through_clip_layers(d: &Document, layers: &[NodeId], o: &FlattenOptio
     Ok(out)
 }
 
+/// Those of `layers`, clipping layers of `d`, that flatten with the paint of their clipping path when
+/// `roots` flatten: the ones [`see_through_clip_layers`] finds, and those whose paint the flat art of
+/// see-through objects above them would cover, or would cover flat art of objects drawn over it
+/// ([`CoveredClips::changed_by_flat_art`]), less those inside another one. `layers` and `roots` are in
+/// paint order. Copies of a Repeat whose selected sources are placed before they flatten
+/// ([`place_selected_repeat_sources`]) count where they go. Fails as [`plan`] does.
+pub fn flattened_clip_layers(d: &Document, layers: &[NodeId], roots: &[NodeId], o: &FlattenOptions) -> Result<Vec<NodeId>> {
+    if layers.is_empty() {
+        return Ok(vec![]);
+    }
+    let painted: Vec<_> = layers.iter().copied().filter(|id| d.node(*id).is_some_and(clip_paints)).collect();
+    let mut found: HashSet<NodeId> = see_through_clip_layers(d, layers, o)?.into_iter().collect();
+    let inside = |d: &Document, id: NodeId, found: &HashSet<NodeId>| d.ancestry(id).is_some_and(|a| a.iter().any(|a| *a != id && found.contains(a)));
+    let mut placed = None;
+    const MAX_ROUNDS: usize = 4;
+    for round in 1..=MAX_ROUNDS {
+        let others: Vec<_> = painted.iter().copied().filter(|id| !found.contains(id) && !inside(d, *id, &found)).collect();
+        if others.is_empty() {
+            break;
+        }
+        // The Repeats in a found layer become part of its flat art and are not placed.
+        let outside: Vec<_> = roots.iter().copied().filter(|id| !inside(d, *id, &found)).collect();
+        // A Repeat is placed where it is in the paint order, so only layers under a root count.
+        let top = outside.last().and_then(|id| d.index_path(*id)).unwrap_or_default();
+        let under = others.iter().filter_map(|id| d.index_path(*id)).any(|layer| is_above(&top, &layer));
+        let places = under && needs_selected_repeat_placement(d, &outside, o);
+        if places && placed.is_none() {
+            placed = with_placed_sources(d, &outside, o)?;
+        }
+        let (art, mut objects, sources_placed) = match placed.as_ref().filter(|_| places) {
+            Some((art, copies)) => (art, copies.iter().copied().filter(|id| !inside(art, *id, &found)).collect(), true),
+            None => (d, outside, false),
+        };
+        // Each found layer counts as one object, including the paint of its clipping path.
+        objects.extend(found.iter().copied().filter(|id| !inside(d, *id, &found)));
+        objects.sort_by_cached_key(|id| art.index_path(*id));
+        let covered = covered_clip_layers(art, &others, &objects, o, sources_placed)?;
+        if covered.is_empty() {
+            break;
+        }
+        // Selected art between placed copies and the art under them does not keep the two apart, so the
+        // plan of placed sources needs all the objects.
+        if !sources_placed {
+            let joined: HashSet<_> = covered.iter().flat_map(|c| c.objects.iter().map(|&(id, _)| id)).collect();
+            objects.retain(|id| joined.contains(id));
+        }
+        let plan = effects::stroke::without_lobe_fallback(|| {
+            if sources_placed { plan_placed_sources(art, &objects, o, false) } else { plan(art, &objects, o, false, None) }
+        })?;
+        if !add_clip_layers_under_flat_art(art, &plan.flat, &covered, round == MAX_ROUNDS, &mut found)? {
+            break;
+        }
+    }
+    Ok(layers.iter().copied().filter(|id| found.contains(id) && !inside(d, *id, &found)).collect())
+}
+
+/// A copy of `d` with the Repeats that hold selected sources in `roots` placed, and the objects that
+/// `roots` become there. `None` when a Repeat can't be placed: flattening reports the error if it
+/// still has to place it. Fails only when canceled.
+fn with_placed_sources(d: &Document, roots: &[NodeId], o: &FlattenOptions) -> Result<Option<(Document, Vec<NodeId>)>> {
+    let mut art = d.clone();
+    let mut linked = HashSet::new();
+    let mut expansion = crate::repeats::RepeatExpansion::new(&mut linked);
+    let copies = effects::stroke::without_lobe_fallback(|| place_selected_repeat_sources(&mut art, roots.to_vec(), o, &mut expansion));
+    vectorcraft_doc::cancel::check()?;
+    Ok(copies.ok().map(|copies| (art, copies)))
+}
+
+/// Adds clipping layers whose paint `flat` covers and reports whether any join.
+fn add_clip_layers_under_flat_art(
+    d: &Document,
+    flat: &[Flat],
+    covered: &[CoveredClips],
+    whole_components: bool,
+    found: &mut HashSet<NodeId>,
+) -> Result<bool> {
+    let before = found.len();
+    let layers = covered.iter().flat_map(|c| c.layers.iter().map(|l| l.id));
+    let paths = d.index_paths(flat.iter().flat_map(|f| f.roots.iter().copied()).chain(layers));
+    let mut by_root: HashMap<NodeId, Vec<usize>> = HashMap::new();
+    for (i, f) in flat.iter().enumerate() {
+        for &root in &f.roots {
+            by_root.entry(root).or_default().push(i);
+        }
+    }
+    let mut clips = EnclosingClips { outlines: ClipOutlines::default(), left: vectorcraft_doc::MAX_SYMBOL_NODES };
+    for c in covered {
+        let mut seen = HashSet::new();
+        let local = c.objects.iter().filter_map(|(id, _)| by_root.get(id)).flatten().filter(|&&i| seen.insert(i)).map(|&i| &flat[i]);
+        let hits = effects::stroke::without_lobe_fallback(|| c.changed_by_flat_art(d, local, &paths, &mut clips))?;
+        // The last round takes the remaining layers in each component with a hit.
+        if whole_components && !hits.is_empty() {
+            found.extend(c.layers.iter().map(|l| l.id));
+        } else {
+            found.extend(hits);
+        }
+        vectorcraft_doc::cancel::check()?;
+    }
+    Ok(found.len() > before)
+}
+
+/// Clipping layers and the objects in their overlapping component, in paint order, each with where it
+/// can paint.
+struct CoveredClips {
+    layers: Vec<CoveredClip>,
+    objects: Vec<(NodeId, Option<Rect>)>,
+}
+
+/// A clipping layer whose clipping path paints under other objects.
+struct CoveredClip {
+    id: NodeId,
+    shown: Rect,
+    /// Flat art above the layer has the paint of the clipping path in it.
+    drawn_above: bool,
+}
+
+/// Areas that an object paints, each with its fill rule.
+type PaintPaths = Vec<(PathData, FillRule)>;
+
+/// The clipping paths around the objects of one plan, which its checks share.
+struct EnclosingClips {
+    outlines: ClipOutlines,
+    /// How many live objects the clipping paths may still make.
+    left: u64,
+}
+
+impl CoveredClips {
+    /// The layers whose clipping path looks different once `flat` takes the place of its objects
+    /// ([`Flat::place`]): the paint of the path is under flat art above the layer that does not show it as
+    /// before ([`Flat::shows_art_under`]) or that holds art from under it, or the paint goes over objects
+    /// that flat art below the layer holds and that were drawn over that paint. `paths` has the index
+    /// path of each layer and of each root of `flat`. Fails when canceled.
+    fn changed_by_flat_art<'a>(
+        &self,
+        d: &Document,
+        flat: impl Iterator<Item = &'a Flat>,
+        paths: &HashMap<NodeId, Vec<usize>>,
+        clips: &mut EnclosingClips,
+    ) -> Result<Vec<NodeId>> {
+        let flat: Vec<_> = flat.filter_map(|f| Some((f, paths.get(&f.place)?))).collect();
+        let boxes: HashMap<NodeId, Option<Rect>> = self.objects.iter().copied().collect();
+        let mut hit = vec![];
+        for l in &self.layers {
+            let Some(layer) = paths.get(&l.id) else { continue };
+            let paint = d.node(l.id).and_then(Node::clipping_path).map(|c| c.clip_paint()).unwrap_or_default();
+            let paints_behind = paint.background.is_some() || paint.fill.is_some();
+            // The strokes of the path are over the art in the layer, its fills and type frame under it.
+            let over_paint = |id: NodeId| paths.get(&id).is_some_and(|p| if p.starts_with(layer) { paints_behind } else { p > layer });
+            let flat = flat.iter().filter_map(|&(f, place)| {
+                if is_above(place, layer) {
+                    let all_above = || f.roots.iter().all(|id| paths.get(id).is_some_and(|p| is_above(p, layer)));
+                    return (!l.drawn_above && !(f.shows_art_under && all_above())).then_some((f, None));
+                }
+                if place.starts_with(layer) {
+                    return None;
+                }
+                let over = f.roots.iter().filter(|id| over_paint(**id));
+                Some((f, Some(over.filter_map(|id| Some((*id, boxes.get(id).copied()??))).collect())))
+            });
+            if clip_paint_meets_flat_art(d, l, flat, clips)? {
+                hit.push(l.id);
+            }
+        }
+        Ok(hit)
+    }
+}
+
+/// Objects, each with where it can paint.
+type Placed = Vec<(NodeId, Rect)>;
+
+/// Whether flat art overlaps the paint of a layer's clipping path, and with objects, whether one of them
+/// does too. Fails when canceled.
+fn clip_paint_meets_flat_art<'a>(
+    d: &Document,
+    layer: &CoveredClip,
+    flat: impl Iterator<Item = (&'a Flat, Option<Placed>)>,
+    clips: &mut EnclosingClips,
+) -> Result<bool> {
+    let shown = layer.shown;
+    let mut paint = None;
+    let mut hits = |path: &PathData, rule: FillRule, margin: f64| {
+        path.bounds().is_some_and(|b| b.inflate(margin, margin).intersect(shown).area() > 0.0)
+            && paint
+                .get_or_insert_with(|| clip_paint_paths(d, layer.id))
+                .as_ref()
+                .is_none_or(|painted| filled_path_overlaps(path, rule, margin, painted))
+    };
+    for (f, objects) in flat {
+        // An image paints up to a pixel past its art.
+        let image_margin = 1.0 + f.area.as_ref().map_or(0.0, |a| 1.0 / raster_scale(a.rect, a.ppi));
+        let mut meets = objects.is_none();
+        for (id, b) in objects.into_iter().flatten() {
+            vectorcraft_doc::cancel::check()?;
+            if hits(&shapes::rectangle(b.intersect(shown)), FillRule::NonZero, image_margin)
+                && object_paint_paths(d, id, clips).is_none_or(|paint| paint.iter().any(|(path, rule)| hits(path, *rule, image_margin)))
+            {
+                meets = true;
+                break;
+            }
+        }
+        if !meets {
+            continue;
+        }
+        for (path, _) in &f.regions {
+            vectorcraft_doc::cancel::check()?;
+            if hits(path, FillRule::NonZero, 1.0) {
+                return Ok(true);
+            }
+        }
+        vectorcraft_doc::cancel::check()?;
+        if f.area.as_ref().is_some_and(|a| hits(&a.outline(), FillRule::NonZero, image_margin)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// The fill and stroke areas of a clipping path, or no estimate when its paint needs baking.
+fn clip_paint_paths(d: &Document, layer: NodeId) -> Option<Vec<(PathData, FillRule)>> {
+    if d.ancestry(layer)?.into_iter().filter_map(|id| d.node(id)).any(|n| vectorcraft_doc::live::is_live(n) || has_effects(n)) {
+        return None;
+    }
+    let clip = d.node(layer)?.clipping_path()?;
+    path_paint(clip, clip.clip_paint().fill.is_some())
+}
+
+/// The fill and stroke areas of object `id` inside its enclosing clips. `None` for objects other
+/// than paths, and for paint that needs baking. A refused clip or failed intersection keeps the area.
+fn object_paint_paths(d: &Document, id: NodeId, clips: &mut EnclosingClips) -> Option<PaintPaths> {
+    if d.ancestry(id)?.into_iter().filter_map(|id| d.node(id)).any(|n| vectorcraft_doc::live::is_live(n) || has_effects(n)) {
+        return None;
+    }
+    let n = d.node(id)?;
+    let mut paint = path_paint(n, n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(_)) && i.visible() && !i.paint().is_none()))?;
+    for ancestor in clip_ancestors(d, id) {
+        let Some(clip) = clips.outlines.paths.get(d, ancestor).and_then(|id| d.node(id)) else { return Some(vec![]) };
+        let outline = clips.outlines.outlines.entry(clip.id).or_insert_with(|| clip_outline_path(clip, &mut clips.left));
+        let (outline, clip_rule) = match outline {
+            Ok(Some(outline)) => node_path(outline)?,
+            Ok(None) => return Some(vec![]),
+            Err(_) => continue,
+        };
+        paint.retain_mut(|(path, rule)| {
+            if let Ok(hit) = po::try_boolean_checked(path, *rule, &outline, clip_rule, po::BoolOp::Intersect, po::DEFAULT_PRECISION) {
+                *path = hit;
+                *rule = FillRule::NonZero;
+            }
+            !path.is_empty()
+        });
+    }
+    Some(paint)
+}
+
+/// The areas of the strokes of path `n`, and with `filled` of its fill. `None` for other objects, and
+/// for paint that needs baking.
+fn path_paint(n: &Node, filled: bool) -> Option<Vec<(PathData, FillRule)>> {
+    if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+        || has_effects(n)
+        || n.children().is_some_and(|children| children.iter().any(|c| !matches!(c.kind, NodeKind::Path { .. }) || has_effects(c)))
+        || n.appearance.items.iter().any(|i| {
+            i.visible()
+                && (matches!(i.paint(), Paint::Pattern { .. })
+                    || i.paint().contour_outset() > 0.0
+                    || matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()))
+        })
+    {
+        return None;
+    }
+    let (path, rule) = node_path(n)?;
+    let mut paint = Vec::new();
+    for stroke in n.appearance.painted_strokes().filter(|s| s.width > 0.0) {
+        paint.push((effects::stroke::written_region(&path, rule, stroke)?, FillRule::NonZero));
+    }
+    if filled {
+        paint.push((path, rule));
+    }
+    Some(paint)
+}
+
+/// Tests a filled path and a band around its boundary for overlap with the clip paint.
+fn filled_path_overlaps(path: &PathData, rule: FillRule, margin: f64, paint: &[(PathData, FillRule)]) -> bool {
+    let overlaps = |p: &PathData, rule: FillRule| {
+        paint.iter().any(|(clip, clip_rule)| {
+            !po::try_boolean_checked(p, rule, clip, *clip_rule, po::BoolOp::Intersect, po::DEFAULT_PRECISION).is_ok_and(|hit| hit.is_empty())
+        })
+    };
+    if overlaps(path, rule) {
+        return true;
+    }
+    // Close the contours as a fill does, and allow for antialiasing and outline precision.
+    let mut boundary = path.clone();
+    boundary.subpaths.iter_mut().for_each(|s| s.closed = true);
+    let mut band = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0 * (margin + 0.01));
+    band.join = LineJoin::Round;
+    effects::stroke::written_region(&boundary, FillRule::NonZero, &band).is_none_or(|band| overlaps(&band, FillRule::NonZero))
+}
+
+/// Whether the object at index path `object` is above everything in the layer at `layer`.
+fn is_above(object: &[usize], layer: &[usize]) -> bool {
+    object > layer && !object.starts_with(layer)
+}
+
+/// Those of `layers`, clipping layers of `d`, whose clipping path paints something that flat art of
+/// `roots`, objects of `d` in paint order, could cover, or that could cover that flat art. Flat art takes
+/// the place of one of the objects that overlap ([`Flat::place`]), so a layer counts when one of the
+/// objects that overlap it, or that overlap those, is above it. When `sources_placed` is false, a layer
+/// whose clipping path paints only fills is skipped if all such objects overlap art in the layer and
+/// none are below it. The plan draws the fills behind that art ([`clipped_by_ancestors`]), without the
+/// layer's own fills, strokes and effects, so a layer that has some is not skipped. When
+/// `sources_placed` is true, art above can flatten apart from art in the layer
+/// ([`split_placed_source_groups`]) and then has no fill in it. Fails only when canceled.
+fn covered_clip_layers(d: &Document, layers: &[NodeId], roots: &[NodeId], o: &FlattenOptions, sources_placed: bool) -> Result<Vec<CoveredClips>> {
+    let clip = |l: &Node| l.clipping_path().cloned();
+    let top = roots.last().and_then(|id| d.index_path(*id));
+    let painted_layers: Vec<&Node> = layers
+        .iter()
+        .filter(|id| top.as_deref().zip(d.index_path(**id)).is_some_and(|(top, l)| is_above(top, &l)))
+        .filter_map(|id| d.node(*id))
+        .filter(|l| l.visible && !l.is_template() && clip(l).is_some_and(|c| c.visible && crate::placed::clip_paints(&c)))
+        .collect();
+    if painted_layers.is_empty() {
+        return Ok(vec![]);
+    }
+    let paths = d.index_paths(roots.iter().copied().chain(painted_layers.iter().map(|l| l.id)));
+    let path = |id: NodeId| paths.get(&id).map_or(&[][..], Vec::as_slice);
+    let symbols = d.symbol_boxes();
+    let drawn = |n: &Node| vectorcraft_render::painted_bounds_with(&symbols, n);
+    // Art shows only inside the clip groups and clipping layers around it.
+    let mut clip_boxes: HashMap<NodeId, Option<Rect>> = HashMap::new();
+    let mut in_clips = |id: NodeId, bounds: Option<Rect>| {
+        clip_ancestors(d, id).into_iter().fold(bounds, |bounds, c| {
+            let shown = *clip_boxes.entry(c).or_insert_with(|| d.node(c).and_then(drawn));
+            bounds.zip(shown).map(|(a, b)| a.intersect(b))
+        })
+    };
+    let mut boxes: Vec<Option<Rect>> = roots.iter().map(|id| in_clips(*id, d.node(*id).and_then(drawn))).collect();
+    boxes.extend(painted_layers.iter().map(|l| in_clips(l.id, drawn(l))));
+    // The margins of [`groups`]: 1 pt for antialiasing, and half of the largest pixel by which an
+    // image can reach past its art.
+    let extent = boxes.iter().flatten().copied().filter(finite).reduce(|a, b| a.union(b)).unwrap_or_default();
+    let ppi = o.line_art_ppi.min(o.gradient_ppi).max(1.0);
+    let margin = 1.0 + if o.clips_opaque_images() { 0.5 / raster_scale(extent, ppi) } else { 0.0 };
+    boxes.iter_mut().flatten().for_each(|b| *b = b.inflate(margin, margin));
+    // Which roots overlap each other, without the paint of the clipping paths between them.
+    let art: Vec<Option<Rect>> = roots.iter().map(|id| in_clips(*id, d.node(*id).and_then(painted))).collect();
+    let mut set_of: Vec<usize> = (0..roots.len()).map(|i| roots.len() + i).collect();
+    for (k, set) in overlapping(&art)?.iter().enumerate() {
+        set.iter().for_each(|&i| set_of[i] = k);
+    }
+    // Art that blends or knocks out above the layer composites with its fills on their own when the flat
+    // art keeps its opacity.
+    let composites = |id: &NodeId| {
+        let knocks_out = || own_layers(d, *id, None).into_iter().fold(d.page_knockout, |knockout, a| a.knocks_out(knockout));
+        o.preserve_alpha && (d.node(*id).is_some_and(reads_backdrop) || knocks_out())
+    };
+    let composites: Vec<bool> = roots.iter().map(composites).collect();
+    let fills_drawn = |l: &Node, members: &[usize]| {
+        if sources_placed || has_effects(l) || l.appearance.items.iter().any(effects::paints) {
+            return false;
+        }
+        if members.iter().any(|&i| composites[i] && is_above(path(roots[i]), path(l.id))) {
+            return false;
+        }
+        let paint = clip(l).map(|c| c.clip_paint()).unwrap_or_default();
+        let held: HashSet<usize> = members.iter().filter(|&&i| path(roots[i]).starts_with(path(l.id))).map(|&i| set_of[i]).collect();
+        paint.background.is_none()
+            && paint.stroke.is_none()
+            && members.iter().all(|&i| !is_above(path(roots[i]), path(l.id)) || held.contains(&set_of[i]))
+    };
+    let mut out = vec![];
+    for set in overlapping(&boxes)? {
+        // The layers come after the roots.
+        let (members, under) = set.split_at(set.partition_point(|&i| i < roots.len()));
+        let Some(&top) = members.last() else { continue };
+        let under = under.iter().filter_map(|&i| Some((painted_layers.get(i - roots.len())?, boxes[i]?)));
+        // Flat art can go below the layer only when one of its objects is there.
+        let object_below = |l: &CoveredClip| members.first().is_some_and(|&i| path(roots[i]) < path(l.id));
+        let covered = under.filter(|(l, _)| is_above(path(roots[top]), path(l.id)));
+        let covered = covered.map(|(l, shown)| CoveredClip { id: l.id, shown, drawn_above: fills_drawn(l, members) });
+        let layers: Vec<CoveredClip> = covered.filter(|l| !l.drawn_above || object_below(l)).collect();
+        if !layers.is_empty() {
+            out.push(CoveredClips { layers, objects: members.iter().map(|&i| (roots[i], boxes[i])).collect() });
+        }
+    }
+    Ok(out)
+}
+
 /// Move the visible art of each of `layers`, clipping layers of `d`, into a clip group with the
 /// clipping path of the layer, so that what the path paints is flattened with that art. The fills,
-/// strokes and effects of the layer move to that group, which they paint as they did the layer.
-/// Hidden objects and paths made into guides, which are not flattened, go into a clip group of their
-/// own above it ([`take_unflattened`]), with the layer's effects. A clipping sublayer stands in for
-/// a clip group that would hold layers. Ruler guides stay in the layer. → `roots` with each clip
-/// group in place of the objects of its layer, in paint order, and each clip group with its layer.
-/// The ids of the new objects depend on `d` and `layers` alone.
+/// strokes and effects of the layer move to that group, which they paint as they did the layer: random
+/// effects have the shares that the layer takes by its id ([`settle_appearance`]). Hidden objects and
+/// paths made into guides, which are not flattened, go into a clip group of their own above it
+/// ([`take_unflattened`]), with the layer's effects. A clipping sublayer stands in for a clip group
+/// that would hold layers. Ruler guides stay in the layer. → `roots` with each clip group in place of
+/// the objects of its layer, in paint order, and each clip group with its layer. The ids of the new
+/// objects depend on `d` and `layers` alone.
 pub fn group_clip_layers(d: &mut Document, roots: Vec<NodeId>, layers: &[NodeId]) -> (Vec<NodeId>, Vec<(NodeId, NodeId)>) {
     let mut groups = vec![];
     for &id in layers {
         let Some(mut layer) = d.node(id).cloned() else { continue };
+        settle_appearance(&mut layer.appearance, id.0);
         let unflattened = take_unflattened(d, &mut layer, false);
         let (guides, art): (Vec<_>, Vec<_>) =
             layer.children_mut().map(std::mem::take).unwrap_or_default().into_iter().partition(|c| c.is_ruler_guide());
@@ -4969,24 +6350,6 @@ pub fn group_clip_layers(d: &mut Document, roots: Vec<NodeId>, layers: &[NodeId]
     (roots, groups)
 }
 
-/// Whether the members of group `n` are parts of one live object, which can keep hidden parts such
-/// as the source image of an Image Trace object.
-fn is_live_group(n: &Node) -> bool {
-    let x = n.extras();
-    n.is_compound_shape()
-        || x.trace.is_some()
-        || crate::art::is_trace_group(n)
-        || x.shaper.is_some()
-        || x.graph.is_some()
-        || x.dimension.is_some()
-        || x.flare.is_some()
-        || x.objects_on_path.is_some()
-        || x.generated.is_some()
-        || x.live_paint_gaps.is_some()
-        || x.clip_pieces
-        || vectorcraft_tools::builder::is_live_paint(n)
-}
-
 /// Whether `n`, a member of what [`take_unflattened`] takes, clips or shows a sublayer or group that
 /// does. A hidden object draws nothing, so what it holds does not count.
 fn shows_clip(n: &Node) -> bool {
@@ -4996,8 +6359,8 @@ fn shows_clip(n: &Node) -> bool {
 /// Take the hidden objects and the paths made into guides, which would leave no flat art, out of
 /// `layer`, a layer or group of `d`, and out of its visible sublayers and groups → them, those of a
 /// sublayer or group in a copy of it. Live objects ([`is_live_group`]) keep all their parts. What
-/// clips the objects taken comes first: the unpainted outline of the clipping path of a clipping
-/// layer or clip group. Clipping paths and ruler guides stay.
+/// clips the objects taken goes on top of them: the unpainted outline of the clipping path of a
+/// clipping layer or clip group. Clipping paths and ruler guides stay.
 ///
 /// Where fills or strokes of a sublayer or group paint its members, or those of one around it do
 /// (`painted` for the members of `layer`), the members whose clipping paths show ([`shows_clip`]) go
@@ -5009,7 +6372,7 @@ fn shows_clip(n: &Node) -> bool {
 /// around it paints them too, when it has effects, or when the runs would nest too deep.
 fn take_unflattened(d: &mut Document, layer: &mut Node, painted: bool) -> Vec<Arc<Node>> {
     let painted = painted && !layer.clips();
-    let clip = layer.children().filter(|_| layer.clips()).and_then(|c| c.first().cloned());
+    let clip = layer.clipping_path().cloned();
     let (mut kept, mut unflattened) = (vec![], vec![]);
     for mut c in layer.children_mut().map(std::mem::take).unwrap_or_default() {
         if (!c.visible || c.is_guide()) && !c.is_ruler_guide() && clip.as_ref().is_none_or(|clip| clip.id != c.id) {
@@ -5018,9 +6381,11 @@ fn take_unflattened(d: &mut Document, layer: &mut Node, painted: bool) -> Vec<Ar
         }
         if c.visible && (c.is_layer() || (matches!(c.kind, NodeKind::Group { .. }) && !is_live_group(&c))) {
             let inner = Arc::make_mut(&mut c);
-            // Its gradients keep the place they have on all of its art.
-            let look = effects::pinned_container_appearance(d, inner).map_or_else(|| inner.appearance.clone(), Into::into);
-            let paints = painted || look.items.iter().any(effects::paints);
+            // Its gradients keep the place they have on all of its art, and its random effects the shares
+            // they take from its id.
+            let mut look = effects::pinned_container_appearance(d, inner).map_or_else(|| inner.appearance.clone(), Into::into);
+            settle_appearance(&mut look, inner.id.0);
+            let paints = painted || look.items.iter().any(effects::draws);
             let members = take_unflattened(d, inner, paints);
             if !members.is_empty() {
                 let shown = inner.children_mut().map(std::mem::take).unwrap_or_default();
@@ -5063,6 +6428,8 @@ fn take_unflattened(d: &mut Document, layer: &mut Node, painted: bool) -> Vec<Ar
                 }
                 for members in runs {
                     let mut copy = d.reid(inner);
+                    // A copy of the clipping path of `layer` does not clip: the outline added last does.
+                    copy.set_clipping_path(false);
                     if let Some(children) = copy.children_mut() {
                         *children = members;
                     }
@@ -5092,7 +6459,7 @@ fn take_unflattened(d: &mut Document, layer: &mut Node, painted: bool) -> Vec<Ar
             *r = rule;
         }
         path.set_clipping_path(true);
-        unflattened.insert(0, Arc::new(path));
+        unflattened.push(Arc::new(path));
     }
     unflattened
 }
@@ -5127,8 +6494,13 @@ pub struct Applied {
     pub unread: usize,
     /// The objects with symbol instances that stay once the files are opened ([`Kept::live`]).
     pub live: Vec<LiveArt>,
+    /// Targeted clipping type that keeps its paint as live type.
+    pub unoutlined_clipping_text: Vec<NodeId>,
     /// The paths made of [`Flat::covered`], which are there only for type to run around.
     pub covered: HashSet<NodeId>,
+    /// Whether the own fill or stroke of a group paints shapes made for the outline options, as it can't
+    /// become paths.
+    pub painted_over: bool,
     /// Whether a limit on work or outlines removes text wrap options from the new art.
     pub wrap_dropped: bool,
     /// What was done to art of the opened files that nested too deep, each once.
@@ -5140,9 +6512,12 @@ pub struct Applied {
 }
 
 impl Applied {
-    /// The warnings for the files that an outline option looks into.
-    pub fn file_warnings(self) -> Vec<String> {
-        self.nested.into_iter().chain(unread_warning(self.unread)).collect()
+    /// The warnings for the files that an outline option looks into, for the clipping type that it leaves as
+    /// type, and for the paint of a group around the outlines.
+    pub fn left_warnings(self) -> Vec<String> {
+        let clipping_text = (!self.unoutlined_clipping_text.is_empty()).then(|| UNOUTLINED_CLIPPING_TEXT.to_owned());
+        let painted_over = self.painted_over.then(|| PAINTED_OVER.to_owned());
+        self.nested.into_iter().chain(unread_warning(self.unread)).chain(clipping_text).chain(painted_over).collect()
     }
 }
 
@@ -5206,6 +6581,7 @@ pub fn apply_with_repeat_placement(
     expansion: &mut crate::repeats::RepeatExpansion<'_>,
     applied: &mut Applied,
 ) -> Result<(Vec<NodeId>, usize, usize)> {
+    applied.painted_over |= expansion.painted_over;
     let (mut vector, mut rasterized) = (0, 0);
     let (mut ids, mut flat) = (vec![], vec![]);
     // The groups replace their objects in one pass at the end. When an object is listed twice or
@@ -5215,8 +6591,6 @@ pub fn apply_with_repeat_placement(
     let guides = held_guides(d, plan.flat.iter().flat_map(|f| f.roots.iter().copied()));
     lend_swatches(d, &plan);
     for f in plan.flat {
-        // A group always has objects.
-        let Some(top) = place_of(d, &f.roots) else { continue };
         // Art that is hidden entirely or paints nothing is removed.
         if f.regions.is_empty() && f.raster.is_none() && f.outlines.is_empty() {
             if one_pass {
@@ -5242,6 +6616,8 @@ pub fn apply_with_repeat_placement(
             pieces[usize::from(wraps)].nodes.push(Arc::new(raster_node(d, r)));
             rasterized += 1;
         }
+        // Such objects knock out the art below them only as far as their opacity goes.
+        let shaped = f.roots.iter().all(|r| d.node(*r).is_some_and(|n| n.knockout_shape));
         for (path, fill) in f.regions {
             let (line, wraps) = (fill.line, fill.wraps);
             let mut n = shape_node(d, path, None);
@@ -5251,17 +6627,18 @@ pub fn apply_with_repeat_placement(
             }
             .into();
             n.opacity = fill.alpha.min(1.0);
+            n.knockout_shape = shaped && n.opacity < 1.0;
             pieces[usize::from(wraps)].push_region(line, n);
             vector += 1;
         }
         let g = joined(d, pieces, f.covered, f.wrap, &f.roots, applied);
         ids.push(g.id);
         if one_pass {
-            // The group replaces the topmost object, and the other objects are removed.
-            flat.extend(f.roots.iter().filter(|r| **r != top).map(|r| (*r, vec![])));
-            flat.push((top, vec![g]));
+            // The group replaces the object whose place it takes, and the other objects are removed.
+            flat.extend(f.roots.iter().filter(|r| **r != f.place).map(|r| (*r, vec![])));
+            flat.push((f.place, vec![g]));
         } else {
-            let (par, idx, _) = d.position(top).ok_or(EngineError::NoNode(top))?;
+            let (par, idx, _) = d.position(f.place).ok_or(EngineError::NoNode(f.place))?;
             d.insert(par, idx + 1, g)?;
             for r in &f.roots {
                 d.remove(*r)?;
@@ -5282,10 +6659,12 @@ pub fn apply_with_repeat_placement(
     files.pages.clone_from(&applied.pages);
     applied.unread = 0;
     applied.live.clear();
+    applied.unoutlined_clipping_text.clear();
     let mut live_clips = LiveClipWork::for_output(plan.output_regions.clone());
+    let mut outlined_text: HashSet<_> = plan.work.iter().flat_map(|k| k.steps.iter().filter_map(Step::text_id)).collect();
     for k in plan.work {
         let opened = files.opened();
-        let mut k = k.place_outline_sources(d, o, expansion, &mut files)?;
+        let mut k = k.place_outline_sources(d, o, expansion, &mut files, applied)?;
         applied.unread = applied.unread.saturating_add(k.unread);
         applied.live.append(&mut k.live);
         if o.strokes_to_outlines && files.opened() > opened {
@@ -5293,7 +6672,8 @@ pub fn apply_with_repeat_placement(
             brushes = vectorcraft_brush::library(d);
         }
         let _fonts = lend_opened_fonts(d, &files);
-        ids.push(outline_kept(d, &brushes, k, o, plan.output_regions.as_deref(), &mut live_clips, applied)?);
+        outlined_text.extend(k.steps.iter().filter_map(Step::text_id));
+        ids.push(outline_kept(d, &brushes, k, (o, plan.output_regions.as_deref()), &mut live_clips, &outlined_text, applied)?);
     }
     applied.nested_anywhere = files.nested_anywhere;
     applied.nested = files.into_nested();
@@ -5396,30 +6776,6 @@ fn lend_swatches(d: &mut Document, plan: &Plan) {
     d.swatches.extend(plan.swatches.iter().filter(|w| linked.contains(&w.name)).cloned());
 }
 
-/// The object of `roots` (in paint order) whose place their flattened group takes: the topmost one
-/// that no clip group or clipping layer clips unless it clips every object of `roots`, else the
-/// topmost one. The group stays with the topmost object rather than move to a layer that prints,
-/// shows or is a template where the topmost object's layer differs, out from a clip group or
-/// clipping layer whose clipping path has a fill, which would then cover it, or out from a layer
-/// or group with opacity, a blend mode or isolation.
-fn place_of(d: &Document, roots: &[NodeId]) -> Option<NodeId> {
-    let top = roots.last().copied()?;
-    if !clips_count() || roots.len() < 2 {
-        return Some(top);
-    }
-    let fills = |clip: &NodeId| d.node(*clip).and_then(|n| n.children()?.first().map(|c| c.clip_paint().fill.is_some())).unwrap_or(false);
-    let all: Vec<Vec<NodeId>> = roots.iter().map(|r| clip_ancestors(d, *r)).collect();
-    let above = all.last().map_or(&[][..], Vec::as_slice);
-    let shared = |mine: &Vec<NodeId>| mine.iter().all(|c| all.iter().all(|theirs| theirs.contains(c)));
-    let leaves_fill = |mine: &Vec<NodeId>| above.iter().any(|c| !mine.contains(c) && fills(c));
-    // Out of a layer or group with opacity, a blend mode or isolation, the group would lose it.
-    let leaves_compositing = |r: NodeId| own_layers(d, top, Some(r)).iter().any(|a| !draws_as_is(a));
-    let state = layer_state(d, top);
-    let place =
-        roots.iter().zip(&all).rev().find(|(r, mine)| shared(mine) && !leaves_fill(mine) && layer_state(d, **r) == state && !leaves_compositing(**r));
-    Some(place.map_or(top, |(r, _)| *r))
-}
-
 /// The ruler guides of each of `roots` that is a sublayer (in its sublayers too), with the layer
 /// that holds it, in order. Other objects hold none. Each root, and each child of it and of its
 /// sublayers, is looked at once.
@@ -5505,18 +6861,20 @@ fn raster_node(d: &mut Document, r: Raster) -> Node {
 /// stroke option): its type outlined, then the strokes of its leaf shapes, the outlines of its
 /// type included, then its overprints dropped and the colorized images Preserve Overprints keeps
 /// made opaque. Type that is a clipping path clips as it did, its fills and strokes art of its group
-/// ([`outline_text_in_place`], with the work `live_clips` left by the objects before it). → the id
-/// now standing for the object.
+/// ([`outline_text_in_place`], with the work `live_clips` left by the objects before it). Returns the
+/// id now standing for the object. `outlined_text` is all the type that the option outlines, and
+/// `applied` takes the clipping type that stays editable.
 fn outline_kept(
     d: &mut Document,
     brushes: &[vectorcraft_brush::Brush],
     k: Kept,
-    o: &FlattenOptions,
-    regions: Option<&[Rect]>,
+    (o, regions): (&FlattenOptions, Option<&[Rect]>),
     live_clips: &mut LiveClipWork,
+    outlined_text: &HashSet<NodeId>,
     applied: &mut Applied,
 ) -> Result<NodeId> {
     let mut root = k.id;
+    let mut reported = HashSet::new();
     let mut replaced = HashSet::new();
     // Groups and layers whose own fills and strokes a clip group in them took, by id.
     let mut moved = HashMap::new();
@@ -5532,30 +6890,17 @@ fn outline_kept(
     for step in &k.steps {
         let mut lv = vec![];
         if let Step::Text { id, leaf } = *step {
-            let shows = regions.is_none() && d.node(id).is_some_and(holds_graphics) && live_clips.shows(d, id);
-            let out = match outline_text_in_place(d, id, live_clips, &finish) {
-                // Output draws such type live.
-                Ok(out) if shows && live_clips.graphics_stay(d, id, out.as_ref()) => {
-                    return Err(EngineError::Other(TOO_MANY_GRAPHICS.into()));
-                }
-                Ok(out) => out,
-                // For output, the plan has reported each of these objects that shows on a page. As
-                // there, one that clips for a group or layer at 0% opacity counts when strokes become
-                // outlines.
-                Err(TooManyLiveObjects)
-                    if regions.is_none()
-                        && d.is_visible(id)
-                        && !clips_nothing_shown(d, id)
-                        && (o.strokes_to_outlines || !clips_unpainted_art(d, id)) =>
-                {
-                    return Err(EngineError::Other(TOO_MANY_LIVE_OBJECTS.into()));
-                }
-                // One that is hidden, clips nothing that shows or is outside the output stays live, its
-                // type included.
-                Err(TooManyLiveObjects) => None,
-            };
+            let out = outline_kept_text(d, id, (o, regions), live_clips, &|id| outlined_text.contains(&id), &finish)?;
+            if out.is_none() && d.is_visible(id) && painted_clipping_piece(d, id) && reported.insert(id) {
+                applied.unoutlined_clipping_text.push(id);
+            }
             if let Some(out) = out {
                 applied.wrap_dropped |= out.wrap_dropped;
+                applied.unoutlined_clipping_text.extend(
+                    out.painted
+                        .iter()
+                        .filter_map(|n| (matches!(n.kind, NodeKind::Text(_)) && d.is_visible(n.id) && reported.insert(n.id)).then_some(n.id)),
+                );
                 if leaf && o.strokes_to_outlines {
                     out.painted.iter().for_each(|n| leaves(n, &mut lv));
                 }
@@ -5572,6 +6917,7 @@ fn outline_kept(
     let mut put = |d: &mut Document, old: NodeId, mut new: Node, root: &mut NodeId| -> Result<()> {
         finish(&mut new);
         let nid = new.id;
+        d.mark_clipping_replacement(&[old], &mut new);
         *d.node_mut(old).ok_or(EngineError::NoNode(old))? = new;
         replaced.insert(old);
         if old == *root {
@@ -5586,7 +6932,14 @@ fn outline_kept(
                 Step::Text { .. } => lv,
             };
             for l in shapes.iter().filter(|l| !matches!(l.kind, NodeKind::Text(_))) {
-                match try_outline_strokes_with_retry(d, brushes, l) {
+                let (outlined, incomplete) = noting_incomplete(o, || try_outline_strokes_with_retry(d, brushes, l));
+                let outlined = match outlined {
+                    // The outlines take the place of the shape and its geometry effects.
+                    Ok((Some(_), _)) if incomplete && region_unpainted(d, l.id) => continue,
+                    Ok((Some(_), _)) if incomplete => Err(EngineError::Other(EFFECT_INCOMPLETE.into())),
+                    outlined => outlined,
+                };
+                match outlined {
                     Ok((Some(mut new), _)) => {
                         applied.wrap_dropped |= new.take_text_wrap(l);
                         put(d, l.id, new, &mut root)?;
@@ -5618,6 +6971,85 @@ fn outline_kept(
     Ok(root)
 }
 
+/// Whether an effect of type `id` of `d`, which clips as `clips` tells, that could not be applied in full
+/// counts when the type becomes outlines. `used`: it shows, or clips what does.
+fn kept_effects_count(d: &Document, id: NodeId, clips: Clips, o: &FlattenOptions, used: bool) -> bool {
+    // A hidden clipping path still clips, but not the hidden objects in one, so its effects count
+    // where the group or layer it clips shows.
+    let clips_shown = |holder: NodeId| {
+        let clips_or_shows = |pair: &[NodeId]| {
+            let clip = d.node(pair[0]).and_then(Node::clipping_path);
+            clip.is_some_and(|clip| clip.id == pair[1]) || d.node(pair[1]).is_some_and(|n| n.visible)
+        };
+        d.is_visible(holder)
+            && (o.strokes_to_outlines || !region_unpainted(d, holder))
+            && d.ancestry(id).unwrap_or_default().windows(2).all(clips_or_shows)
+    };
+    let paints = || d.is_visible(id) && !fully_transparent(d, id) && d.node(id).is_some_and(effects::clip_paints);
+    match clips {
+        Clips::Holder(holder) => (used || paints()) && clips_shown(holder),
+        Clips::Part { holder, .. } => (used || (painted_clipping_piece(d, id) && paints())) && clips_shown(holder),
+        Clips::Nothing => used && d.is_visible(id) && !region_unpainted(d, id),
+    }
+}
+
+/// Outline one kept text object and report live art that exceeds the limits for conversion, and effects
+/// that could not be applied in full.
+fn outline_kept_text(
+    d: &mut Document,
+    id: NodeId,
+    (o, regions): (&FlattenOptions, Option<&[Rect]>),
+    live_clips: &mut LiveClipWork,
+    outlined: &dyn Fn(NodeId) -> bool,
+    finish: &dyn Fn(&mut Node),
+) -> Result<Option<OutlinedInPlace>> {
+    let clips = clips_by(d, id);
+    // Type on a perspective plane, and type or a live object that holds it that becomes the region
+    // it clips to, lose their effects.
+    let bakes = d.node(id).is_some_and(|n| {
+        n.projection().is_some()
+            || match clips {
+                Clips::Part { live: Some(_), .. } => true,
+                Clips::Part { live: None, .. } | Clips::Holder(_) => effects::needs_bake(n),
+                Clips::Nothing => false,
+            }
+    });
+    // The inline graphics of other type stay instances of their symbols, which keep an effect that
+    // could not be applied in full.
+    let keeps_effects = !bakes && d.node(id).is_some_and(holds_graphics);
+    // One that clips for a group or layer at 0% opacity counts when strokes become outlines.
+    let used = !clips_nothing_shown(d, id) && (o.strokes_to_outlines || !clips_unpainted_art(d, id));
+    let shows = used && d.is_visible(id);
+    let counts = kept_effects_count(d, id, clips, o, used);
+    let before = (o.whole_effects && bakes && !counts).then(|| d.clone());
+    let graphics_show = regions.is_none() && d.node(id).is_some_and(holds_graphics) && live_clips.shows(d, id);
+    let (out, incomplete) = noting_incomplete(o, || outline_text_in_place(d, id, live_clips, outlined, finish));
+    // Output draws such type live.
+    if regions.is_none() && out.as_ref().is_ok_and(|out| live_clips.graphics_stay(d, id, graphics_show, out.as_ref())) {
+        return Err(EngineError::Other(TOO_MANY_GRAPHICS.into()));
+    }
+    if incomplete && !keeps_effects {
+        if counts {
+            return Err(EngineError::Other(EFFECT_INCOMPLETE.into()));
+        }
+        // Type that does not show stays type, with its effects.
+        if let Some(before) = before {
+            *d = before;
+            return Ok(None);
+        }
+    }
+    match out {
+        Ok(out) => Ok(out),
+        // For output, the plan has reported each of these objects that shows on a page.
+        Err(TooManyLiveObjects) if regions.is_none() && shows => Err(EngineError::Other(TOO_MANY_LIVE_OBJECTS.into())),
+        // One that is hidden, clips nothing that shows or is outside the output stays live, its
+        // type included.
+        Err(TooManyLiveObjects) => Ok(None),
+    }
+}
+
+pub(super) const UNOUTLINED_CLIPPING_TEXT: &str = "Some clipping type could not be converted to outlines.";
+
 /// Whether `n` is a path with a visible stroke (outlining turns it into a fill).
 pub fn stroked(n: &Node) -> bool {
     matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. }) && paints_stroke(&n.appearance)
@@ -5646,10 +7078,237 @@ fn drop_own_overprints(n: &mut Node) {
     }
 }
 
-pub(super) fn overprints(n: &Node) -> bool {
+/// Whether `n` itself has an overprint, one that shows or not.
+fn overprints(n: &Node) -> bool {
     n.appearance.items.iter().any(AppearanceItem::overprint)
         || n.extras().colorize_overprint
         || matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke))
+}
+
+/// Whether `o` drops an overprint of `n` itself that shows ([`shows_own_overprint`]).
+pub(super) fn drops_shown_overprint(d: &Document, n: &Node, o: &FlattenOptions) -> bool {
+    !o.preserve_overprints && shows_own_overprint(d, n, false)
+}
+
+/// A fill needs an area in the subpaths it paints, unless a shape-changing effect can give it one.
+fn overprint_row_has_shape(n: &Node, row: &AppearanceItem, reshaped: bool) -> bool {
+    if !row.is_fill() {
+        return row_has_shape(n, row, reshaped, &|_| true);
+    }
+    let has_open = |path: &PathData| path.subpaths.iter().any(|sp| !sp.closed);
+    let omit_open =
+        fills_only_closed(row) && n.path_data().into_iter().chain(n.children().into_iter().flatten().filter_map(|c| c.path_data())).any(has_open);
+    let keeps_shape = |e: &Effect| e.visible && !changes_shape(e);
+    let mut shape = Cow::Borrowed(n);
+    let mut item = Cow::Borrowed(row);
+    if omit_open {
+        let close = |path: &mut PathData| path.subpaths.retain(|sp| sp.closed);
+        match &mut shape.to_mut().kind {
+            NodeKind::Path { path, .. } => close(path),
+            NodeKind::Compound { children, .. } => {
+                for child in children.iter_mut().filter(|c| c.path_data().is_some_and(has_open)) {
+                    if let NodeKind::Path { path, .. } = &mut Arc::make_mut(child).kind {
+                        close(path);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if n.appearance.effects.iter().any(keeps_shape) {
+        shape.to_mut().appearance.effects.retain(|e| !keeps_shape(e));
+    }
+    if row.effects().iter().any(keeps_shape) {
+        item.to_mut().effects_mut().retain(|e| !keeps_shape(e));
+    }
+    row_has_shape(&shape, &item, reshaped, &|_| true)
+}
+
+/// Whether an overprint of `n` itself ([`overprints`]) can change how `n` looks: the fill or stroke is
+/// visible, has a paint and an opacity above 0, and reaches art. The own fills and strokes of a group or
+/// layer paint its member shapes after Pathfinder and geometry effects, and those of a live compound shape
+/// paint its Boolean result when available. The fills and strokes of an image need a shape of their own
+/// ([`image_row_draws`]). Those of symbol instances and of other live objects are not drawn. A fill needs a
+/// shape with an area ([`row_has_shape`]), but a straight line can gain one where something around `n`
+/// draws it in another shape (`reshaped`).
+fn shows_own_overprint(d: &Document, n: &Node, reshaped: bool) -> bool {
+    let shows = |i: &AppearanceItem| i.overprint() && effects::paints(i) && i.opacity() > 0.0;
+    let mut rows = n.appearance.items.iter().filter(|i| shows(i));
+    match &n.kind {
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => rows.any(|i| overprint_row_has_shape(n, i, reshaped)),
+        NodeKind::Text(t) => {
+            let own = rows.next().is_some();
+            let characters = |r: &TextRun| {
+                let s = &r.style;
+                (s.overprint_fill && !s.fill.is_none()) || (s.overprint_stroke && s.has_stroke())
+            };
+            // Spaces and the characters that do not fit draw nothing.
+            (own || t.runs.iter().any(characters)) && drawn_runs(d, t).into_iter().any(|run| own || t.runs.get(run).is_some_and(characters))
+        }
+        NodeKind::Image(_) => (n.colorize_overprints() && !refuses_colorize(n, &d.images)) || rows.any(image_row_draws),
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => {
+            if rows.clone().next().is_none() {
+                return false;
+            }
+            let solid = effects::has_solid(n) || effects::has_revolve(n);
+            let geometry = !solid && (effects::has_pathfinder(n) || effects::has_geometry(&n.appearance.effects));
+            let art = geometry.then(|| effects::evaluate_container(Some(d), n)).flatten();
+            let art = art.as_ref().unwrap_or(n);
+            // The clipping path hides the container's own paint too.
+            if art.clips() && art.clipping_path().and_then(|clip| clip_area_bounds(clip)).is_none() {
+                return false;
+            }
+            if solid {
+                return true;
+            }
+            let outlined = |c: &Node| effects::outline_object(Some(d), c);
+            if n.is_compound_shape()
+                && let Some(path) = effects::compound_shape_area(Some(d), n, Some(&outlined))
+            {
+                let shape = Node::path(n.id, path, Appearance::default());
+                return rows.any(|i| overprint_row_has_shape(&shape, i, reshaped));
+            }
+            effects::member_shapes(Some(d), art).into_iter().any(|(path, rule)| {
+                let kind = NodeKind::Path { path, rule, live: None, clipping: false, guide: false };
+                let shape = Node::new(n.id, kind);
+                rows.clone().any(|i| overprint_row_has_shape(&shape, i, reshaped))
+            })
+        }
+        _ => false,
+    }
+}
+
+fn changes_shape(e: &Effect) -> bool {
+    effects::is_three_d(&e.id) || effects::is_geometry(&e.id) && e.id != "distort.transform" && !is_part_effect(&e.id)
+}
+
+/// Whether what `n` holds is drawn in another shape: by an effect of `n`, or because `n` is a blend, an
+/// envelope or another shape-changing live object. Repeats and Transform preserve their members' shapes.
+fn reshapes_members(n: &Node) -> bool {
+    !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Repeat(_))
+        || effects::has_pathfinder(n)
+        || n.appearance.effects.iter().any(|e| e.visible && changes_shape(e))
+}
+
+/// Whether `n` draws what it holds in another shape or place, so that only the bounds of all of `n` tell
+/// what a clipping path around it hides. This includes repeats, which move copies of their members.
+fn reshapes_clip_bounds(n: &Node) -> bool {
+    n.children().is_some() && (matches!(n.kind, NodeKind::Repeat(_)) || reshapes_members(n) || effects::has_geometry(&n.appearance.effects))
+}
+
+/// Symbol bounds and the clipping state of each ancestor container encountered in one report.
+pub(super) struct OverprintReport<'a> {
+    symbols: vectorcraft_doc::SymbolBoxes<'a>,
+    /// `None` when the container's painted bounds miss its enclosing clip.
+    children: HashMap<NodeId, Option<OverprintChildren>>,
+}
+
+impl<'a> OverprintReport<'a> {
+    pub(super) fn new(d: &'a Document) -> Self {
+        Self { symbols: d.symbol_boxes(), children: HashMap::new() }
+    }
+}
+
+struct OverprintChildren {
+    path: Option<NodeId>,
+    on_path: OverprintAround,
+    members: OverprintAround,
+}
+
+impl OverprintChildren {
+    fn for_child(&self, child: NodeId) -> OverprintAround {
+        if self.path == Some(child) { self.on_path } else { self.members }
+    }
+}
+
+/// What the groups, layers and live objects around an object do to its art ([`shows_overprint`]).
+#[derive(Clone, Copy)]
+struct OverprintAround {
+    /// One of them draws it in another shape ([`reshapes_members`]).
+    reshaped: bool,
+    /// The bounds of the clipping paths in the object's space ([`clip_area_bounds`]), unbounded when none
+    /// apply and empty when one encloses no area.
+    clip: Rect,
+}
+
+impl OverprintAround {
+    const UNBOUNDED: Self = Self { reshaped: false, clip: Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY) };
+
+    /// Whether the painted bounds reach the clip within one point, or the bounds are unknown.
+    fn reaches_clip(self, symbols: &vectorcraft_doc::SymbolBoxes<'_>, n: &Node) -> bool {
+        !finite(&self.clip)
+            || self.clip.area() > 0.0
+                && vectorcraft_render::painted_bounds_with(symbols, n)
+                    .is_none_or(|b| !finite(&b) || b.inflate(1.0, 1.0).intersect(self.clip).area() > 0.0)
+    }
+
+    /// What is around each member of `n`. Repeats and geometry effects discard enclosing clip bounds.
+    /// The container's own clipping path clips its other members unless their shapes change.
+    fn for_children(self, n: &Node) -> OverprintChildren {
+        let reshaped = self.reshaped || reshapes_members(n);
+        let clip = if reshaped || matches!(n.kind, NodeKind::Repeat(_)) || effects::has_geometry(&n.appearance.effects) {
+            Self::UNBOUNDED.clip
+        } else {
+            self.clip
+        };
+        let on_path = Self { reshaped, clip };
+        let path = n.clipping_path();
+        let inside = |path: &Arc<Node>| clip_area_bounds(path).map_or(Rect::ZERO, |b| b.intersect(clip));
+        let members = Self { clip: path.filter(|_| !reshaped).map_or(clip, inside), ..on_path };
+        OverprintChildren { path: path.map(|c| c.id), on_path, members }
+    }
+}
+
+/// Whether an overprint of `n`, with `around` around it, or of an object it draws shows
+/// ([`shows_own_overprint`]). Clipping compares the clipping path's bounds with the object's bounds,
+/// or with the whole container's bounds when it reshapes or moves its members. A hidden key of a blend
+/// counts where a step draws it. True too when the steps of blends that hold an overprint hold more than
+/// `left` objects ([`any_drawn_member`]).
+fn shows_overprint(symbols: &vectorcraft_doc::SymbolBoxes<'_>, n: &Node, around: OverprintAround, left: &Cell<usize>) -> bool {
+    if !n.visible || n.is_guide() || n.opacity <= 0.0 {
+        return false;
+    }
+    let pathfinder = effects::has_pathfinder(n);
+    if pathfinder || matches!(n.kind, NodeKind::Blend { .. }) {
+        let mut found = false;
+        n.walk(&mut |m| found |= overprints(m));
+        if !found {
+            return false;
+        }
+    }
+    let d = symbols.document();
+    let own = shows_own_overprint(d, n, around.reshaped);
+    let reshapes = reshapes_clip_bounds(n);
+    let reaches = (own || reshapes) && around.reaches_clip(symbols, n);
+    if reshapes && !reaches {
+        return false;
+    }
+    if own && reaches {
+        return true;
+    }
+    // A Pathfinder effect paints with the paint its result keeps.
+    let art = pathfinder.then(|| effects::evaluate_container(Some(d), n)).flatten();
+    let n = art.as_ref().unwrap_or(n);
+    let children = around.for_children(n);
+    if let NodeKind::Repeat(spec) = &n.kind {
+        return spec.repeated().iter().any(|c| shows_overprint(symbols, c, children.for_child(c.id), left));
+    }
+    let outlined = |c: &Node| effects::outline_object(Some(d), c);
+    !matches!(n.kind, NodeKind::Compound { .. })
+        && any_drawn_member(
+            n,
+            |c| {
+                let around = children.for_child(c.id);
+                if children.path == Some(c.id) {
+                    let paint = c.clip_paint();
+                    paint.fill.iter().chain(paint.stroke.iter()).any(|part| shows_overprint(symbols, part, around, left))
+                } else {
+                    shows_overprint(symbols, c, around, left)
+                }
+            },
+            left,
+        )
+        && (!n.is_compound_shape() || effects::compound_shape_area(Some(d), n, Some(&outlined)).is_none())
 }
 
 /// Drop the overprints of `n` and of everything under it.
@@ -5680,6 +7339,130 @@ mod tests {
     use vectorcraft_doc::{PatternDef, Symbol};
 
     use super::*;
+
+    /// The flat art does not take the place of an image that stays. When the other objects have no place
+    /// in common, the image flattens with them.
+    #[test]
+    fn kept_images_leave_a_place_for_the_flat_art() {
+        let g = [2, 4, 6];
+        let at = |rest: &[usize]| {
+            assert_eq!(rest, &[4, 6]);
+            Ok(Some(Fit::At(6)))
+        };
+        let apart = |rest: &[usize]| Ok(Some(Fit::Apart(vec![rest[1]], vec![rest[0]])));
+        let unused = |_: &[usize]| -> Result<Option<Fit>> { panic!("the place needs no fit") };
+        assert_eq!(place_after_images(&g, 1, 2, &at).unwrap(), (1, 6));
+        assert_eq!(place_after_images(&g, 1, 2, &apart).unwrap(), (0, 2));
+        assert_eq!(place_after_images(&g, 1, 4, &unused).unwrap(), (1, 4));
+        assert_eq!(place_after_images(&g, g.len(), 2, &unused).unwrap(), (0, 2));
+    }
+
+    /// Two equal distorted Repeaters of `d`, and the number of generated objects that one of them takes.
+    fn distorted_repeaters(d: &mut Document) -> ([Node; 2], usize) {
+        use vectorcraft_doc::{RepeatKind, RepeatSpec, repeater::BoundaryDistortion};
+
+        let mut square = |side| Arc::new(Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::default_art()));
+        let mut spec = RepeatSpec::repeater(vec![square(10.0)], square(30.0));
+        let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.clipped = false;
+        grid.distorted = true;
+        let effect = Effect { id: "distort.transform".into(), params: json!({"moveH": 20}), visible: true };
+        grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects: vec![effect] }));
+        let mut first = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+        // A geometry effect of its own, which is no transparency.
+        first.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 1}), visible: true });
+        let second = d.reid(&first);
+        // The least room in which one of them applies in full. It holds the baked art, and what making it
+        // takes besides.
+        let alone = isolated_doc(d, vec![second.clone()]);
+        let fits = |limit: &usize| effects::with_repeater_allowance(*limit, || effects::incomplete_in_isolated_document(&alone, &[false])) == [false];
+        let art = effects::bake_art(d, &second).unwrap().count_with_masks();
+        let cost = (art..4 * art).find(fits).expect("room for one of them");
+        ([first, second], cost)
+    }
+
+    /// Of objects that share the room for one distorted Repeater, only the Repeater past it is incomplete.
+    /// One that shows transparency takes the room before an opaque one under it.
+    #[test]
+    fn only_the_objects_past_a_shared_limit_are_incomplete() {
+        for (see_through, expected) in [(false, [false, true, false]), (true, [true, false, false])] {
+            let mut d = Document::new(100.0, 100.0);
+            let ([first, mut second], cost) = distorted_repeaters(&mut d);
+            second.opacity = if see_through { 0.5 } else { 1.0 };
+            let mut path = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(60.0, 60.0, 80.0, 80.0)), Appearance::default_art());
+            path.opacity = 0.5;
+            path.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5, "copies": 1}), visible: true });
+            let roots = [first, second, path].map(Arc::new);
+
+            let mut incomplete = [false; 3];
+            let reaches = roots.each_ref().map(|n| reach(n));
+            let note = || note_past_shared_limit(&d, &roots, &reaches, &[false; 3], &mut incomplete, &FlattenOptions::default());
+            effects::with_repeater_allowance(cost, note);
+            assert_eq!(incomplete, expected, "see-through: {see_through}");
+        }
+    }
+
+    /// An object that shows transparency only in a symbol whose art has a hidden root, which instances draw,
+    /// takes the room for one distorted Repeater before an opaque object under it. So does one that shows it
+    /// in a symbol inside such art.
+    #[test]
+    fn see_through_symbols_with_a_hidden_root_take_the_shared_limit_first() {
+        let instance = |d: &mut Document, symbol: &str| {
+            Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY }))
+        };
+        for (opacity, nested, expected) in [(1.0, false, [false, true]), (0.5, false, [true, false]), (0.5, true, [true, false])] {
+            let mut d = Document::new(100.0, 100.0);
+            let ([first, second], cost) = distorted_repeaters(&mut d);
+            let mut art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(60.0, 60.0, 80.0, 80.0)), Appearance::default_art());
+            (art.visible, art.opacity) = (nested, opacity);
+            d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: false });
+            if nested {
+                let member = instance(&mut d, "Art");
+                let mut outer = Node::group(d.alloc_id(), vec![member]);
+                outer.visible = false;
+                d.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(outer), dynamic: false });
+            }
+            let shown = instance(&mut d, if nested { "Outer" } else { "Art" });
+            let group = Node::group(d.alloc_id(), vec![Arc::new(second), shown]);
+            let roots = [first, group].map(Arc::new);
+
+            let mut incomplete = [false; 2];
+            let reaches = roots.each_ref().map(|n| reach(n));
+            let note = || note_past_shared_limit(&d, &roots, &reaches, &[false; 2], &mut incomplete, &FlattenOptions::default());
+            effects::with_repeater_allowance(cost, note);
+            assert_eq!(incomplete, expected, "opacity: {opacity}, nested: {nested}");
+        }
+    }
+
+    /// A symbol instance is measured by its placed art, and a hidden member of a group is left out.
+    #[test]
+    fn placed_bounds_hold_the_visible_art_of_symbols() {
+        let mut d = Document::new(100.0, 100.0);
+        let mut square = |x: f64| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 40.0)), Appearance::default());
+        let (art, mut hidden) = (square(0.0), square(500.0));
+        hidden.visible = false;
+        d.symbols.push(Symbol { name: "S".into(), art: Arc::new(art), dynamic: false });
+        let xf = Affine::translate((100.0, 0.0));
+        let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "S".into(), xf });
+        let group = Node::group(d.alloc_id(), vec![Arc::new(instance), Arc::new(hidden)]);
+        assert_eq!(placed_bounds(&group, &d.symbol_boxes()), Some(Rect::new(100.0, 0.0, 140.0, 40.0)));
+    }
+
+    /// Of two distorted Repeaters with room for one, the one whose effects apply in full is baked, also
+    /// when it is above the other. The objects keep their order.
+    #[test]
+    fn whole_roots_get_the_repeater_budget_before_incomplete_roots() {
+        let mut d = Document::new(100.0, 100.0);
+        let ([first, second], cost) = distorted_repeaters(&mut d);
+        let (first_id, second_id) = (first.id, second.id);
+        let tmp = isolated_doc(&d, vec![first, second]);
+
+        let baked = effects::with_repeater_allowance(cost, || bake_whole_roots_first(tmp, &[false, false], &[true, false]));
+        let children = baked.layers[0].children().unwrap();
+        assert_eq!(children.iter().map(|c| c.id).collect::<Vec<_>>(), [first_id, second_id]);
+        assert!(matches!(children[0].kind, NodeKind::Repeat(_)));
+        assert!(matches!(children[1].kind, NodeKind::Group { .. }));
+    }
 
     /// A brush counts as able to paint see-through art when type in its art has a brush on its frame or
     /// type path, as when the brush is on the type itself.
@@ -5765,13 +7548,17 @@ mod tests {
         with_effect.stroke_mut().unwrap().effects.push(Effect { id: "rasterize".into(), params: json!({"background": "white"}), visible: true });
         let mut thin_brush = brushed.clone();
         thin_brush.stroke_mut().unwrap().width = 0.0;
+        // The one step takes the blend mode and the brush of the second key.
+        let one_step = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
         let blend = |left, right| {
             let children = vec![Arc::new(left), Arc::new(right)];
-            Node::new(NodeId(12), NodeKind::Blend { children, spec: Default::default() })
+            Node::new(NodeId(12), NodeKind::Blend { children, spec: Box::new(one_step.clone()) })
         };
+        // The steps nearest to a key take its blend mode.
+        let three_steps = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(3), ..Default::default() };
         let three_keys = |looks: [Appearance; 3]| {
             let children = looks.map(|look| Arc::new(square(look))).to_vec();
-            Node::new(NodeId(12), NodeKind::Blend { children, spec: Default::default() })
+            Node::new(NodeId(12), NodeKind::Blend { children, spec: Box::new(three_steps.clone()) })
         };
         let two_members = |a, b| Node::group(NodeId(13), vec![Arc::new(square(a)), Arc::new(square(b))]);
         let mut unpainted = stroke(1.0);
@@ -5849,9 +7636,6 @@ mod tests {
             ("a zero-width Multiply stroke with a visible effect", square(with_effect), (true, true)),
             ("a blend with two zero-width Multiply strokes", blend(square(multiply(0.0)), square(multiply(0.0))), (false, false)),
             ("a blend with two zero-width brush strokes", blend(square(thin_brush.clone()), square(thin_brush.clone())), (false, false)),
-            ("a blend with a zero-width Multiply stroke on a key", blend(square(multiply(0.0)), square(stroke(1.0))), (true, true)),
-            ("a blend with a zero-width brush stroke on a key", blend(square(thin_brush.clone()), square(stroke(1.0))), (true, true)),
-            ("a blend with a zero-width brush stroke in a group key", blend(group_key(thin_brush.clone()), group_key(stroke(1.0))), (true, true)),
             (
                 "a wide stroke two keys from a zero-width Multiply stroke",
                 three_keys([multiply(0.0), Appearance::default(), stroke(10.0)]),
@@ -5895,9 +7679,15 @@ mod tests {
             ),
             (
                 "a zero-width brush stroke on a path that blends with a group with a wide stroke",
-                blend(square(thin_brush), group_key(stroke(10.0))),
+                blend(group_key(stroke(10.0)), square(thin_brush.clone())),
                 (true, true),
             ),
+            ("a zero-width Multiply stroke that a step draws", blend(square(stroke(1.0)), square(multiply(0.0))), (true, true)),
+            ("a zero-width Multiply stroke that no step draws", blend(square(multiply(0.0)), square(stroke(1.0))), (false, false)),
+            ("a zero-width brush stroke that a step draws", blend(square(stroke(1.0)), square(thin_brush.clone())), (true, true)),
+            ("a zero-width brush stroke that no step draws", blend(square(thin_brush.clone()), square(stroke(1.0))), (false, false)),
+            ("a zero-width brush stroke in a group that a step draws", blend(group_key(stroke(1.0)), group_key(thin_brush.clone())), (true, true)),
+            ("a zero-width brush stroke in a group that no step draws", blend(group_key(thin_brush), group_key(stroke(1.0))), (false, false)),
             ("a compound path with a patterned member", compound_path(square(Appearance::basic(pattern(), Paint::None, 0.0))), (false, false)),
             ("a compound path with a member at half opacity", compound_path(faint_member), (false, false)),
             ("a compound path with its own pattern", patterned_compound, (true, true)),
@@ -6016,6 +7806,78 @@ mod tests {
                 assert_eq!(setting_changes_art(&layer), want, "{what} with Knockout Group");
             }
         }
+    }
+
+    /// The overprint of a hidden key shows when the step of a blend draws that key, and counts too when the
+    /// steps hold more objects than the walk looks at. A blend without an overprint never counts.
+    #[test]
+    fn an_overprint_of_a_hidden_blend_key_shows_where_a_step_draws_it() {
+        let d = Document::new(10.0, 10.0);
+        let symbols = d.symbol_boxes();
+        let square = |id, overprint| {
+            let mut look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            look.fill_mut().unwrap().overprint = overprint;
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look))
+        };
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+        for overprint in [true, false] {
+            let mut hidden = Node::group(NodeId(1), vec![square(2, overprint)]);
+            hidden.visible = false;
+            let mut clip = Node::group(NodeId(3), vec![square(4, false), square(5, false)]);
+            clip.set_clips(true);
+            let (hidden, clip) = (Arc::new(hidden), Arc::new(clip));
+            // The one step copies the second key.
+            for (children, drawn) in [(vec![hidden.clone(), clip.clone()], false), (vec![clip, hidden], true)] {
+                let blend = Node::new(NodeId(6), NodeKind::Blend { children, spec: Box::new(spec.clone()) });
+                let shows = |left| shows_overprint(&symbols, &blend, OverprintAround::UNBOUNDED, &Cell::new(left));
+                assert_eq!(shows(MAX_STEP_NODES), overprint && drawn, "overprint {overprint}, drawn {drawn}");
+                assert_eq!(shows(0), overprint, "past the limit: overprint {overprint}, drawn {drawn}");
+            }
+        }
+    }
+
+    /// The overprint of a stroke without width shows when a step of a blend gives that stroke a width, and
+    /// not when the step takes the overprint setting of the other key.
+    #[test]
+    fn an_overprint_of_a_blend_key_without_stroke_width_shows_where_a_step_draws_it() {
+        let d = Document::new(10.0, 10.0);
+        let symbols = d.symbol_boxes();
+        let square = |id, width, overprint| {
+            let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width);
+            look.stroke_mut().unwrap().overprint = overprint;
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look))
+        };
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+        let (thin, wide) = (square(1, 0.0, true), square(2, 4.0, false));
+        // The one step takes the overprint setting of the second key.
+        for (children, drawn) in [
+            (vec![thin.clone(), wide.clone()], false),
+            (vec![wide.clone(), thin.clone()], true),
+            (vec![thin.clone(), thin.clone()], false),
+            (vec![square(3, 4.0, true), wide], true),
+        ] {
+            let keys: Vec<u64> = children.iter().map(|key| key.id.0).collect();
+            let blend = Node::new(NodeId(6), NodeKind::Blend { children, spec: Box::new(spec.clone()) });
+            let shows = shows_overprint(&symbols, &blend, OverprintAround::UNBOUNDED, &Cell::new(MAX_STEP_NODES));
+            assert_eq!(shows, drawn, "keys {keys:?}");
+        }
+    }
+
+    /// A blend whose keys are blends looks at steps of its own only for strokes that its steps can change:
+    /// a stroke without width in a key of an inner blend counts in the steps of that blend.
+    #[test]
+    fn a_blend_of_blends_looks_at_the_strokes_without_width_once() {
+        let square = |id, width| {
+            let look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), width);
+            Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look))
+        };
+        let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(1), ..Default::default() };
+        let blend = |id, children| Arc::new(Node::new(NodeId(id), NodeKind::Blend { children, spec: Box::new(spec.clone()) }));
+        let inner = |id| blend(id, vec![square(id + 1, 0.0), square(id + 2, 4.0)]);
+        let outer = blend(1, vec![inner(10), inner(20)]);
+        let left = Cell::new(2);
+        assert!(!reads_backdrop_within(&outer, &left), "nothing in it blends");
+        assert_eq!(left.get(), 0, "one step of each inner blend");
     }
 
     /// A see-through member of a hidden key counts when the step of a blend copies that key, and not when
@@ -6644,6 +8506,50 @@ mod tests {
         assert!(render_raster(&d, &[n], Rect::new(0.0, 0.0, 10.0, 10.0), 72.0, None, &Default::default()).is_ok());
     }
 
+    /// An image of live art that makes more than [`RASTER_ART`] is refused, whichever way the image is
+    /// drawn. The same limit leaves the document's own art alone.
+    #[test]
+    fn an_image_of_live_art_past_the_limit_is_refused() {
+        use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+        use vectorcraft_doc::{Appearance, Effect};
+
+        struct Restore;
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                RASTER_ART_LIMIT.set(RASTER_ART);
+            }
+        }
+
+        let d = Document::new(100.0, 100.0);
+        let region = Rect::new(0.0, 0.0, 100.0, 40.0);
+        let square = |id: u64, x: f64| {
+            Node::path(
+                NodeId(id),
+                shapes::rectangle(Rect::new(x, 10.0, x + 10.0, 20.0)),
+                Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+            )
+        };
+        let keys = [(1, 0.0), (2, 80.0)].map(|(id, x)| {
+            let mut key = square(id, x);
+            let copies = Effect { id: "distort.transform".into(), params: json!({"moveV": 1, "copies": 8}), visible: true };
+            key.appearance.effects.push(copies);
+            Arc::new(key)
+        });
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(10), ..Default::default() });
+        let live = Node { opacity: 0.5, ..Node::new(NodeId(3), NodeKind::Blend { children: keys.to_vec(), spec }) };
+        let plain = Node { opacity: 0.5, ..square(4, 40.0) };
+        let _restore = Restore;
+        for preserve_alpha in [false, true] {
+            let o = FlattenOptions { preserve_alpha, ..Default::default() };
+            let draw = |n: &Node| render_raster(&d, std::slice::from_ref(n), region, 72.0, None, &o).map(|_| ());
+            RASTER_ART_LIMIT.set(RASTER_ART);
+            draw(&live).unwrap();
+            RASTER_ART_LIMIT.set(100);
+            assert_eq!(draw(&live).unwrap_err().to_string(), TOO_MANY_LIVE_OBJECTS, "preserve alpha: {preserve_alpha}");
+            draw(&plain).unwrap();
+        }
+    }
+
     /// Raster coverage and plain art keep the region of a clipping path that holds a placed document
     /// and a symbol instance, both with see-through art: the placed document clips by its frame,
     /// not by its smaller art, and the instance adds nothing. The clipped placed document becomes
@@ -6670,6 +8576,7 @@ mod tests {
             Arc::new(Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(p))))
         };
         let mut doc = Document::new(300.0, 300.0);
+        doc.images.insert("flatten-clip-frame-small-art".into(), vectorcraft_doc::ImageBlob::new("application/json", vec![]));
         doc.symbols.push(Symbol { name: "Far".into(), art: Arc::new(square(20, Rect::new(200.0, 200.0, 250.0, 250.0))), dynamic: false });
         let instance = Node::new(NodeId(904), NodeKind::SymbolInstance { symbol: "Far".into(), xf: Affine::IDENTITY });
         let clip = Node::group(NodeId(901), vec![Arc::new(square(902, Rect::new(0.0, 0.0, 10.0, 10.0))), placed(903), Arc::new(instance)]);
@@ -6721,6 +8628,87 @@ mod tests {
         assert_eq!(count(&sc.plain(&text)), (0, 1), "plain art");
         sc.symbol_nodes_left = 0;
         assert_eq!(count(&sc.plain(&text)), (1, 0), "past the limit");
+    }
+
+    #[test]
+    fn flatten_reports_painted_clipping_type_copies_that_stay_live() {
+        use vectorcraft_doc::{CharStyle, InlineArt, PerspectiveAttachment, TextObject, TextRun};
+
+        let mut d = Document::new(100.0, 100.0);
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0));
+        let art = Arc::new(Node::path(d.alloc_id(), square, Appearance::default_art()));
+        d.symbols.push(Symbol { name: "Square".into(), art: art.clone(), dynamic: false });
+        let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 1.0, ..Default::default() };
+        let mut text = TextObject::point((10.0, 30.0).into(), "A", style);
+        text.runs.push(TextRun::inline(InlineArt::new("Square"), Default::default()));
+        let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+        let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.002, 0.0, 1.0]);
+        text.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection, ..Default::default() }));
+        text.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"rotate": 30}), visible: true });
+        let text_id = text.id;
+        let mut mask = Node::group(d.alloc_id(), vec![Arc::new(text)]);
+        mask.extras_mut().clip_pieces = true;
+        let clipped = Arc::new(d.reid(&art));
+        let mut holder = Node::group(d.alloc_id(), vec![Arc::new(mask), clipped]);
+        holder.set_clips(true);
+        let holder_id = holder.id;
+        d.insert(Some(d.layers[0].id), usize::MAX, holder).unwrap();
+
+        let options = FlattenOptions { text_to_outlines: true, ..Default::default() };
+        let kept = Kept::of(&d, holder_id, &options, &mut Files::new());
+        let mut work = LiveClipWork::default();
+        work.set_graphics_budget([0, 0]);
+        let mut applied = Applied::default();
+        outline_kept(&mut d, &[], kept, (&options, Some(&[])), &mut work, &HashSet::from([text_id]), &mut applied).unwrap();
+        let reported = applied.unoutlined_clipping_text;
+
+        assert!(d.node(text_id).is_none());
+        let mut live = HashSet::new();
+        d.walk(|n| {
+            if matches!(n.kind, NodeKind::Text(_)) {
+                live.insert(n.id);
+            }
+        });
+        assert_eq!(live.len(), 2);
+        assert_eq!(reported.len(), live.len());
+        assert_eq!(reported.into_iter().collect::<HashSet<_>>(), live);
+    }
+
+    #[test]
+    fn flatten_refuses_when_a_later_clipping_frame_exceeds_the_graphics_budget() {
+        use vectorcraft_doc::{CharStyle, InlineArt, PerspectiveAttachment, TextObject, TextRun};
+
+        let mut d = Document::new(100.0, 100.0);
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 80.0, 80.0));
+        let art = Arc::new(Node::path(d.alloc_id(), square, Appearance::default_art()));
+        d.symbols.push(Symbol { name: "Square".into(), art: art.clone(), dynamic: false });
+        let style = CharStyle { stroke: Paint::solid(Color::BLACK), stroke_width: 1.0, ..Default::default() };
+        let first = TextObject::point((10.0, 30.0).into(), "A", style.clone());
+        let first = Node::new(d.alloc_id(), NodeKind::Text(Box::new(first)));
+        let mut second = TextObject::point((10.0, 60.0).into(), "B", style);
+        second.runs.push(TextRun::inline(InlineArt::new("Square"), Default::default()));
+        let mut second = Node::new(d.alloc_id(), NodeKind::Text(Box::new(second)));
+        let projection = Some([1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.002, 0.0, 1.0]);
+        second.extras_mut().perspective = Some(Box::new(PerspectiveAttachment { projection, ..Default::default() }));
+        second.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"rotate": 30}), visible: true });
+        let frames = [first.id, second.id];
+        let targeted = HashSet::from(frames);
+        let mut mask = Node::group(d.alloc_id(), vec![Arc::new(first), Arc::new(second)]);
+        mask.extras_mut().clip_pieces = true;
+        let clipped = Arc::new(d.reid(&art));
+        let mut holder = Node::group(d.alloc_id(), vec![Arc::new(mask), clipped]);
+        holder.set_clips(true);
+        let holder_id = holder.id;
+        d.insert(Some(d.layers[0].id), usize::MAX, holder).unwrap();
+
+        let options = FlattenOptions { text_to_outlines: true, ..Default::default() };
+        let kept = Kept::of(&d, holder_id, &options, &mut Files::new());
+        assert!(kept.steps.iter().filter_map(Step::text_id).eq(frames));
+        let mut work = LiveClipWork::default();
+        work.set_graphics_budget([0, 0]);
+        let error = outline_kept(&mut d, &[], kept, (&options, None), &mut work, &targeted, &mut Applied::default()).unwrap_err();
+
+        assert!(matches!(error, EngineError::Other(message) if message == TOO_MANY_GRAPHICS));
     }
 
     #[test]
@@ -7688,19 +9676,19 @@ mod tests {
         assert_eq!(plan(&d, &roots, &o, false, None).unwrap().flat.len(), 1);
 
         let mut left = vectorcraft_doc::MAX_SYMBOL_NODES;
-        let mut outlines = ClipOutlines::new();
+        let mut outlines = ClipOutlines::default();
         let (_, refused) = clipped_by_ancestors(&d, id, d.node(id).unwrap(), None, &mut outlines, &mut left);
         assert!(!refused && left < vectorcraft_doc::MAX_SYMBOL_NODES);
-        assert!(outlines[&clip_id].as_ref().unwrap().is_some());
+        assert!(outlines.outlines[&clip_id].as_ref().unwrap().is_some());
         // Even with no work left, every root uses the first root's evaluated outline.
         left = 0;
         for root in roots {
             let (_, refused) = clipped_by_ancestors(&d, root, d.node(root).unwrap(), None, &mut outlines, &mut left);
             assert!(!refused);
         }
-        assert_eq!(outlines.len(), 1);
+        assert_eq!(outlines.outlines.len(), 1);
 
-        outlines.clear();
+        outlines.outlines.clear();
         let (_, refused) = clipped_by_ancestors(&d, id, d.node(id).unwrap(), None, &mut outlines, &mut left);
         assert!(refused);
         left = vectorcraft_doc::MAX_SYMBOL_NODES;
@@ -7804,20 +9792,20 @@ mod tests {
         let plain = roots.map(|id| d.node(id).unwrap().clone());
 
         let mut left = vectorcraft_doc::MAX_SYMBOL_NODES;
-        let (clipped, refused) = clipped_by_ancestors(&d, roots[2], &plain[2], None, &mut ClipOutlines::new(), &mut left);
+        let (clipped, refused) = clipped_by_ancestors(&d, roots[2], &plain[2], None, &mut ClipOutlines::default(), &mut left);
         assert!(!refused);
         let one = vectorcraft_doc::MAX_SYMBOL_NODES - left;
         assert!(one > 0, "a live clipping path spends the budget");
 
         let page = [Rect::new(0.0, 0.0, 40.0, 40.0)];
         let (mut left, mut unshown_left) = (one, 0);
-        let (all, refused) = clipped_roots(&d, &roots, &plain, Some(&page), &mut ClipOutlines::new(), (&mut left, &mut unshown_left));
+        let (all, refused) = clipped_roots(&d, &roots, &plain, Some(&page), &mut ClipOutlines::default(), (&mut left, &mut unshown_left));
         assert_eq!(refused, [true, true, false], "the budget for one clipping path goes to the painted art");
         assert_eq!(all[2], clipped);
         assert_eq!(all[..2], plain[..2], "the results keep the order of the roots");
 
         let (mut left, mut unshown_left) = (one, vectorcraft_doc::MAX_SYMBOL_NODES);
-        let (_, refused) = clipped_roots(&d, &roots, &plain, Some(&page), &mut ClipOutlines::new(), (&mut left, &mut unshown_left));
+        let (_, refused) = clipped_roots(&d, &roots, &plain, Some(&page), &mut ClipOutlines::default(), (&mut left, &mut unshown_left));
         assert_eq!(refused, [false; 3], "the others have a budget of their own");
 
         // An effect around the art can bring it onto the page.
@@ -7827,13 +9815,13 @@ mod tests {
         moved.node_mut(group).unwrap().appearance.effects.push(effect);
         let (mut left, mut unshown_left) = (vectorcraft_doc::MAX_SYMBOL_NODES, 0);
         let budgets = (&mut left, &mut unshown_left);
-        let (_, refused) = clipped_roots(&moved, &roots[1..2], &plain[1..2], Some(&page), &mut ClipOutlines::new(), budgets);
+        let (_, refused) = clipped_roots(&moved, &roots[1..2], &plain[1..2], Some(&page), &mut ClipOutlines::default(), budgets);
         assert_eq!(refused, [false], "it takes from the budget of the art that shows");
 
         let hidden = Node { visible: false, ..plain[2].clone() };
         let (mut left, mut unshown_left) = (one, one);
         let budgets = (&mut left, &mut unshown_left);
-        let (_, refused) = clipped_roots(&d, &roots[2..], &[hidden], None, &mut ClipOutlines::new(), budgets);
+        let (_, refused) = clipped_roots(&d, &roots[2..], &[hidden], None, &mut ClipOutlines::default(), budgets);
         assert_eq!((refused, left, unshown_left), (vec![false], one, one), "a hidden object needs no region");
 
         // An opaque group shows nothing when all its art is at 0% opacity.
@@ -7841,7 +9829,7 @@ mod tests {
         let group = Node::group(roots[2], vec![Arc::new(art)]);
         let (mut left, mut unshown_left) = (one, one);
         let budgets = (&mut left, &mut unshown_left);
-        let (_, refused) = clipped_roots(&d, &roots[2..], &[group], None, &mut ClipOutlines::new(), budgets);
+        let (_, refused) = clipped_roots(&d, &roots[2..], &[group], None, &mut ClipOutlines::default(), budgets);
         assert_eq!((refused, left, unshown_left), (vec![false], one, 0), "it takes from the budget of the art that cannot show");
     }
 
@@ -7904,6 +9892,186 @@ mod tests {
         doc.node_mut(source).unwrap().opacity = 0.0;
         let hidden = plan_placed_sources(&doc, &roots, &FlattenOptions::default(), false).unwrap();
         assert!(!hidden.flat.iter().any(|flat| !flat.regions.is_empty() || flat.area.is_some()));
+    }
+
+    /// Art over selected art that a clip group or a see-through group in the same layer holds flattens
+    /// with it only when the group draws that art as it is, but for a clipping path without paint. It
+    /// keeps its opacity over the art of the other groups, and is opaque over art that is not selected
+    /// and where it knocks out the art under it.
+    #[test]
+    fn placed_source_flattening_keeps_alpha_over_art_in_a_group() {
+        for (case, together, alpha) in [
+            ("clip group", true, 1.0),
+            ("clip group with a fill", false, 0.5),
+            ("clip group with a stroke", false, 0.5),
+            ("clip group in a knockout layer", false, 1.0),
+            ("clip group on a knockout page", false, 1.0),
+            ("see-through group", false, 0.5),
+            ("art between", false, 1.0),
+        ] {
+            let mut doc = Document::new(100.0, 100.0);
+            let layer = doc.default_layer().unwrap();
+            doc.page_knockout = case == "clip group on a knockout page";
+            if case == "clip group in a knockout layer" {
+                doc.node_mut(layer).unwrap().knockout = Knockout::On;
+            }
+            let look = |rgb: [f32; 3]| Appearance::basic(Paint::solid(Color::rgb(rgb[0], rgb[1], rgb[2])), Paint::None, 0.0);
+            let make_rect = |id, x: f64, look| Node::path(id, shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 40.0)), look);
+            let (clip, below, between, above) = (doc.alloc_id(), doc.alloc_id(), doc.alloc_id(), doc.alloc_id());
+            let mut members = vec![Arc::new(make_rect(below, 0.0, look([0.0, 0.0, 1.0])))];
+            if case.starts_with("clip") {
+                let paint = match case {
+                    "clip group with a fill" => look([0.0, 1.0, 0.0]),
+                    "clip group with a stroke" => Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 2.0),
+                    _ => Appearance::default(),
+                };
+                members.insert(0, Arc::new(make_rect(clip, 0.0, paint)));
+            }
+            let mut group = Node::group(doc.alloc_id(), members);
+            group.set_clips(case.starts_with("clip"));
+            if case == "see-through group" {
+                group.opacity = 0.5;
+            }
+            let mut art = vec![group];
+            if case == "art between" {
+                art.push(make_rect(between, 10.0, look([0.0, 1.0, 0.0])));
+            }
+            let mut top = make_rect(above, 20.0, look([1.0, 0.0, 0.0]));
+            top.opacity = 0.5;
+            art.push(top);
+            for (i, n) in art.into_iter().enumerate() {
+                doc.insert(Some(layer), i, n).unwrap();
+            }
+
+            let planned = plan_placed_sources(&doc, &[below, above], &FlattenOptions::default(), false).unwrap();
+            let roots: Vec<_> = planned.flat.iter().map(|f| f.roots.clone()).collect();
+            assert_eq!(roots, [if together { vec![below, above] } else { vec![above] }], "{case}");
+            let alphas: Vec<f32> = planned.flat[0].regions.iter().map(|(_, fill)| fill.alpha).collect();
+            assert!(!alphas.is_empty(), "{case}");
+            for a in alphas {
+                assert!((a - alpha).abs() < 1e-5, "{case}: {a}");
+            }
+        }
+    }
+
+    /// Art that multiplies over selected art in a group with opacity, or in a clip group whose path has a
+    /// fill, is opaque and has the color that the two give. The art in the group with opacity stays
+    /// there, and the art in the clip group flattens with the art above. Art that multiplies in the group
+    /// itself flattens apart from art below the group.
+    #[test]
+    fn placed_source_flattening_blends_over_art_in_a_group() {
+        for (case, inside, colors) in [
+            ("see-through group", false, vec![[128, 0, 0], [255, 0, 0]]),
+            ("clip group with a fill", false, vec![[0, 0, 0], [255, 0, 0]]),
+            ("see-through group", true, vec![]),
+        ] {
+            let mut doc = Document::new(100.0, 100.0);
+            let layer = doc.default_layer().unwrap();
+            let look = |rgb: [f32; 3]| Appearance::basic(Paint::solid(Color::rgb(rgb[0], rgb[1], rgb[2])), Paint::None, 0.0);
+            let make_rect = |id, x: f64, look| Node::path(id, shapes::rectangle(Rect::new(x, 0.0, x + 40.0, 40.0)), look);
+            let (clip, below, above) = (doc.alloc_id(), doc.alloc_id(), doc.alloc_id());
+            let below_art = make_rect(below, 0.0, look([0.0, 0.0, 1.0]));
+            let mut above_art = make_rect(above, 20.0, look([1.0, 0.0, 0.0]));
+            above_art.blend = BlendMode::Multiply;
+            let (held, beside) = if inside { (above_art, below_art) } else { (below_art, above_art) };
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(held)]);
+            if case == "see-through group" {
+                group.opacity = 0.5;
+            } else {
+                group.children_mut().unwrap().insert(0, Arc::new(make_rect(clip, 0.0, look([0.0, 1.0, 0.0]))));
+                group.set_clips(true);
+            }
+            let art = if inside { [beside, group] } else { [group, beside] };
+            for (i, n) in art.into_iter().enumerate() {
+                doc.insert(Some(layer), i, n).unwrap();
+            }
+
+            let planned = plan_placed_sources(&doc, &[below, above], &FlattenOptions::default(), false).unwrap();
+            assert_eq!(planned.flat.len(), 1, "{case}, inside {inside}");
+            let flat = &planned.flat[0];
+            let (together, kept) = if case == "see-through group" { (vec![above], vec![below]) } else { (vec![below, above], vec![]) };
+            assert_eq!(flat.roots, together, "{case}, inside {inside}");
+            assert_eq!(planned.kept, kept, "{case}, inside {inside}");
+            let mut seen = vec![];
+            for (_, fill) in &flat.regions {
+                let Paint::Solid { color, .. } = &fill.paint else { panic!("{case}: a solid fill") };
+                assert!(inside || (fill.alpha - 1.0).abs() < 1e-5, "{case}: {}", fill.alpha);
+                let [r, g, b, _] = color.to_rgba8(1.0);
+                seen.push([r, g, b]);
+            }
+            for color in colors {
+                let near = |c: &[u8; 3]| c.iter().zip(color).all(|(a, b)| a.abs_diff(b) <= 1);
+                assert!(seen.iter().any(near), "{case}: {color:?} in {seen:?}");
+            }
+        }
+    }
+
+    /// The place of a group of many objects takes a few looks at bounds for each of them, with other art
+    /// between them.
+    #[test]
+    fn the_place_of_many_objects_takes_few_looks_at_bounds() {
+        const OBJECTS: usize = 128;
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.default_layer().unwrap();
+        let mut roots = vec![];
+        for i in 0..OBJECTS {
+            for x in [0.0, 60.0] {
+                let id = doc.alloc_id();
+                let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+                let at = doc.node(layer).unwrap().children().unwrap().len();
+                doc.insert(Some(layer), at, Node::path(id, shapes::rectangle(Rect::new(x, 0.0, x + 30.0, 30.0)), look)).unwrap();
+                if x == 0.0 {
+                    roots.push(id);
+                }
+            }
+            assert_eq!(roots.len(), i + 1);
+        }
+        let reaches = [Some(Rect::new(0.0, 0.0, 30.0, 30.0)); OBJECTS];
+        let o = FlattenOptions { in_layers: true, ..FlattenOptions::default() };
+        let places = Places::new(&doc, &roots, &reaches, &[false; OBJECTS], &o).unwrap();
+        RUN_BOUNDS_SEEN.with(|s| s.set(0));
+        let all: Vec<usize> = (0..OBJECTS).collect();
+        let fit = places.fit(&all, false, &[]).unwrap();
+        let seen = RUN_BOUNDS_SEEN.with(std::cell::Cell::take);
+        assert!(matches!(fit, Some(Fit::At(place)) if place == OBJECTS - 1), "all go in the place of the topmost object");
+        assert!((1..=OBJECTS * 4).contains(&seen), "looked at bounds {seen} times");
+    }
+
+    /// Overlapping objects in groups with opacity split off one at a time, also with art in a filled clip
+    /// group below them all. Each split takes a look at bounds or two, not one for each object left.
+    #[test]
+    fn splitting_objects_off_one_at_a_time_takes_few_looks_at_bounds() {
+        const OBJECTS: usize = 128;
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.default_layer().unwrap();
+        let (left, right) = (Rect::new(0.0, 0.0, 30.0, 30.0), Rect::new(60.0, 0.0, 90.0, 30.0));
+        let look = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut roots = vec![];
+        for i in 0..OBJECTS {
+            let bounds = if i == 0 { right } else { left };
+            let art = Node::path(doc.alloc_id(), shapes::rectangle(bounds), look());
+            roots.push(art.id);
+            let mut group = Node::group(doc.alloc_id(), vec![Arc::new(art)]);
+            if i == 0 {
+                let clip = Node::path(doc.alloc_id(), shapes::rectangle(bounds), look());
+                group.children_mut().unwrap().insert(0, Arc::new(clip));
+                group.set_clips(true);
+            } else {
+                group.opacity = 0.5;
+            }
+            doc.insert(Some(layer), i, group).unwrap();
+        }
+        let mut reaches = [Some(left); OBJECTS];
+        reaches[0] = Some(right);
+        let places = Places::new(&doc, &roots, &reaches, &[false; OBJECTS], &FlattenOptions::default()).unwrap();
+        let all: Vec<usize> = (0..OBJECTS).collect();
+        RUN_BOUNDS_SEEN.with(|s| s.set(0));
+        for top in (1..OBJECTS).rev() {
+            let Some(Fit::Apart(inside, below)) = places.fit(&all[..=top], false, &[]).unwrap() else { panic!("object {top} splits off") };
+            assert_eq!((inside, below), (vec![top], all[..top].to_vec()));
+        }
+        let seen = RUN_BOUNDS_SEEN.with(std::cell::Cell::take);
+        assert!((1..=OBJECTS * 2).contains(&seen), "looked at bounds {seen} times");
     }
 
     #[test]
@@ -7969,8 +10137,19 @@ mod tests {
         let (mut doc, ids) = layers(&[0.0, 20.0]);
         let [(_, below), (_, above)] = ids[..] else { panic!("two layers") };
         let shadow = Effect { id: "stylize.dropShadow".into(), params: json!({"mode": "multiply"}), visible: true };
-        doc.node_mut(above).unwrap().appearance.effects.push(shadow);
+        doc.node_mut(above).unwrap().appearance.effects.push(shadow.clone());
         assert_eq!(flat(&doc, &[below, above]), [vec![below, above]], "the blend mode of a shadow");
+
+        let blur = Effect { id: "blur.gaussian".into(), params: json!({"radius": 4}), visible: true };
+        let glow = Effect { id: "stylize.innerGlow".into(), params: json!({"mode": "multiply", "opacity": 75}), visible: true };
+        for (case, stack, want) in [
+            ("blur then glow", vec![blur.clone(), glow], vec![below, above]),
+            ("shadow then blur", vec![shadow.clone(), blur.clone()], vec![above]),
+            ("blur then shadow", vec![blur, shadow], vec![below, above]),
+        ] {
+            doc.node_mut(above).unwrap().appearance.effects = stack;
+            assert_eq!(flat(&doc, &[below, above]), [want], "{case}");
+        }
 
         // The top square overlaps the bottom one alone, under a layer that doesn't print.
         let (mut doc, ids) = layers(&[0.0, 10.0, 45.0, -20.0]);
@@ -8013,7 +10192,7 @@ mod tests {
             let reaches = [Some(Rect::new(0.0, 0.0, 40.0, 40.0)); LAYERS];
             let all: Vec<usize> = (0..LAYERS).collect();
             RUN_BOUNDS_SEEN.with(|s| s.set(0));
-            let split = split_placed_source_groups(&doc, &roots, &reaches, &[true; LAYERS], vec![all.clone()]).unwrap();
+            let split = split_placed_source_groups(&doc, &roots, &reaches, &[true; LAYERS], vec![all.clone()], &[]).unwrap();
             let seen = RUN_BOUNDS_SEEN.with(std::cell::Cell::take);
             let groups: Vec<Vec<usize>> = split.into_iter().map(|(group, _)| group).collect();
             assert_eq!(groups, if alike { vec![all] } else { all.into_iter().map(|i| vec![i]).collect() }, "alike: {alike}");
@@ -8048,7 +10227,7 @@ mod tests {
                     n
                 })
                 .collect();
-            let fill = RegionFill { paint: Paint::solid(Color::BLACK), alpha: 1.0, overprint: false, line: 0, wraps: false };
+            let fill = RegionFill { paint: Paint::solid(Color::BLACK), alpha: 1.0, overprint: false, line: 0, wraps: false, changes: false };
             let regions = vec![(right.clone(), fill)];
             // The pixels from x 48 to 51 in the middle row: the image reaches a pixel past its area.
             let row = |edges: Option<SharedEdges>| -> Vec<[u8; 4]> {
@@ -8069,6 +10248,56 @@ mod tests {
             let drawn = row(None);
             assert_eq!(drawn[..2], mended[..2], "{what}");
             assert!(differ(drawn[2], drawn[0]) > 4, "{what}: {drawn:?}");
+        }
+    }
+
+    /// 1,100 bars across and 1,100 down in one path, half a point apart: 4,840,000 pairs of their edges
+    /// can cross, more than a boolean takes. A small square lies to the right of them.
+    fn bars_too_complex_to_intersect() -> PathData {
+        let bar = |i: u32| {
+            let at = f64::from(i) * 0.5;
+            let across = shapes::rectangle(Rect::new(0.0, at, 550.0, at + 0.25));
+            across.subpaths.into_iter().chain(shapes::rectangle(Rect::new(at, 0.0, at + 0.25, 550.0)).subpaths)
+        };
+        let mut bars = PathData::new((0..1100).flat_map(bar).collect());
+        bars.subpaths.extend(shapes::rectangle(Rect::new(740.0, 300.0, 750.0, 310.0)).subpaths);
+        bars
+    }
+
+    /// Art too complex to intersect covers the parts of the region that its contours reach.
+    #[test]
+    fn art_too_complex_to_intersect_covers_what_its_contours_reach() {
+        let bars = bars_too_complex_to_intersect();
+        let page = Rect::new(0.0, 0.0, 600.0, 600.0);
+        let between = Rect::new(600.0, 100.0, 700.0, 200.0);
+        for (area, covered) in [(page, true), (Rect::new(10.0, 10.0, 30.0, 30.0), true), (between, false)] {
+            assert_eq!(covers_part_of(&bars, FillRule::NonZero, area), covered, "{area:?}");
+            assert_eq!(shows_on(&bars, Some(&[area])), covered, "{area:?}");
+        }
+        assert!(fills_area(&bars));
+        let region = shapes::rectangle(page);
+        let part = part_in(&bars, &region).unwrap();
+        assert!(shows_on(&part, Some(&[Rect::new(10.0, 10.0, 10.2, 10.2)])));
+        assert!(!shows_on(&part, Some(&[Rect::new(10.3, 10.3, 10.45, 10.45)])));
+        assert!(!shows_on(&part, Some(&[Rect::new(740.0, 300.0, 750.0, 310.0)])));
+        assert_eq!(part_in(&bars, &shapes::rectangle(Rect::new(0.0, 560.0, 550.0, 600.0))), None);
+    }
+
+    /// See-through gradient art too complex to divide becomes an image, and the flattening notes that a
+    /// gradient went into one on the pages it reaches.
+    #[test]
+    fn an_image_of_gradient_art_too_complex_to_intersect_is_noted() {
+        let mut d = Document::new(800.0, 600.0);
+        let gradient = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(Default::default())));
+        let mut bars = Node::path(d.alloc_id(), bars_too_complex_to_intersect(), Appearance::basic(gradient, Paint::None, 0.0));
+        bars.opacity = 0.5;
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, bars).unwrap();
+        let o = FlattenOptions { line_art_ppi: 72.0, gradient_ppi: 72.0, ..Default::default() };
+        for (page, noted) in [(Rect::new(0.0, 0.0, 600.0, 600.0), true), (Rect::new(600.0, 100.0, 700.0, 200.0), false)] {
+            let (flat, notes) = flatten_expanded_noting_in(&d, &o, &[page]).unwrap();
+            assert!(flat.is_some(), "{page:?}");
+            assert_eq!(notes.gradients, noted, "{page:?}");
         }
     }
 
@@ -8167,11 +10396,250 @@ mod tests {
         }
     }
 
+    /// A PDF export keeps an image that see-through art covers a small part of, in a clip group too, and
+    /// draws only that part again. It looks the same. An image that is mostly covered, one that the art
+    /// reaches past the edge or the clipping path of, one with opacity and one for other output become
+    /// part of the flat art.
+    #[test]
+    fn an_export_keeps_the_image_beside_the_see_through_art() {
+        const PAGE: Rect = Rect::new(0.0, 0.0, 100.0, 100.0);
+        let small = Rect::new(20.0, 60.0, 70.0, 80.0);
+        let most = Rect::new(5.0, 5.0, 95.0, 95.0);
+        let near = Rect::new(20.0, 60.0, 95.0, 80.0);
+        // `ppi`: the resolution of a file that keeps images.
+        for (what, over, opacity, clip, ppi, kept) in [
+            ("an image", small, 1.0, None, Some(72.0), true),
+            ("a clipped image", small, 1.0, Some(PAGE), Some(72.0), true),
+            ("a mostly covered image", most, 1.0, None, Some(72.0), false),
+            ("an image with art past its edge", Rect::new(70.0, 60.0, 110.0, 80.0), 1.0, None, Some(72.0), false),
+            ("an image with art past its clipping path", small, 1.0, Some(Rect::new(0.0, 0.0, 60.0, 100.0)), Some(72.0), false),
+            ("an image with large pixels over it that reach past its edge", near, 1.0, None, Some(18.0), false),
+            ("a see-through image", small, 0.5, None, Some(72.0), false),
+            ("an image for other output", small, 1.0, None, None, false),
+        ] {
+            for balance in [0.0, FlattenOptions::default().balance] {
+                let mut d = Document::new(100.0, 100.0);
+                let pixels = image::RgbaImage::from_fn(10, 10, |x, y| image::Rgba([20 * x as u8, 20 * y as u8, 90, 255]));
+                let mut png = std::io::Cursor::new(vec![]);
+                pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
+                d.images.insert("photo".into(), ImageBlob::png(png.into_inner()));
+                let photo = ImageObject {
+                    key: "photo".into(),
+                    width: 10,
+                    height: 10,
+                    xf: Affine::scale(10.0),
+                    link: None,
+                    placement: Default::default(),
+                    pixels: None,
+                };
+                let mut photo = Node::new(d.alloc_id(), NodeKind::Image(Box::new(photo)));
+                photo.opacity = opacity;
+                if let Some(clip) = clip {
+                    photo = clip_group(&mut d, shapes::rectangle(clip), FillRule::NonZero, photo);
+                }
+                let look = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+                let mut panel = Node::path(d.alloc_id(), shapes::rectangle(over), look);
+                panel.opacity = 0.5;
+                let layer = d.layers[0].id;
+                let ids = [photo, panel].map(|n| d.insert(Some(layer), usize::MAX, n).unwrap());
+                let (keeps_images, ppi) = (ppi.is_some(), ppi.unwrap_or(72.0));
+                let o = FlattenOptions { balance, keeps_images, line_art_ppi: ppi, gradient_ppi: ppi, ..Default::default() };
+
+                let planned = plan(&d, &ids, &o, true, None).unwrap();
+
+                let what = format!("{what}, balance {balance}");
+                assert_eq!(planned.kept.contains(&ids[0]), kept, "{what}");
+                let [flat] = planned.flat.as_slice() else { panic!("{what}: {} flat groups", planned.flat.len()) };
+                assert_eq!(flat.roots.contains(&ids[0]), !kept, "{what}");
+                if !kept {
+                    continue;
+                }
+                let raster = flat.raster.as_ref().unwrap();
+                let size = (f64::from(raster.width), f64::from(raster.height));
+                assert!((50.0..=54.0).contains(&size.0) && (20.0..=24.0).contains(&size.1), "{what}: {size:?} pixels");
+                assert!(flat.regions.is_empty(), "{what}: nothing is drawn beside the panel");
+                let shown = flatten_document(&d, &o).unwrap().unwrap();
+                let mut renderer = vectorcraft_render::Renderer::new();
+                let (before, after) = (renderer.render_region(&d, PAGE, 1.0, false), renderer.render_region(&shown, PAGE, 1.0, false));
+                for (x, y) in [(3, 3), (45, 70), (22, 62), (68, 78), (45, 55), (85, 70)] {
+                    let (a, b) = (before.pixel(x, y), after.pixel(x, y));
+                    assert!(a.iter().zip(&b).all(|(a, b)| a.abs_diff(*b) <= 2), "{what} at {x}, {y}: {a:?} became {b:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn an_export_flattens_a_downsampled_image_when_the_flat_art_stays_sharper() {
+        let mut d = Document::new(100.0, 100.0);
+        let pixels = image::RgbaImage::from_pixel(400, 100, image::Rgba([200, 40, 90, 255]));
+        let mut png = std::io::Cursor::new(vec![]);
+        pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        d.images.insert("photo".into(), ImageBlob::png(png.into_inner()));
+        // The rotated image has 288 ppi along its first axis and 72 ppi along its second.
+        let photo = ImageObject {
+            key: "photo".into(),
+            width: 400,
+            height: 100,
+            xf: Affine::new([0.0, 0.25, -1.0, 0.0, 100.0, 0.0]),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let photo = Node::new(d.alloc_id(), NodeKind::Image(Box::new(photo)));
+        let look = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+        let mut panel = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 60.0, 70.0, 80.0)), look);
+        panel.opacity = 0.5;
+        let layer = d.layers[0].id;
+        let ids = [photo, panel].map(|n| d.insert(Some(layer), usize::MAX, n).unwrap());
+
+        for (above, line_art_ppi, gradient_ppi, kept) in
+            [(288.0, 144.0, 144.0, true), (200.0, 144.0, 72.0, false), (200.0, 72.0, 144.0, true), (120.0, 144.0, 144.0, true)]
+        {
+            let o = FlattenOptions { keeps_images: true, line_art_ppi, gradient_ppi, downsamples_images: Some((72.0, above)), ..Default::default() };
+            let planned = plan(&d, &ids, &o, true, None).unwrap();
+            let [flat] = planned.flat.as_slice() else { panic!("{} flat groups", planned.flat.len()) };
+            assert_eq!(planned.kept.contains(&ids[0]), kept, "above {above} ppi, line art {line_art_ppi} ppi, gradients {gradient_ppi} ppi");
+            assert_eq!(flat.roots.contains(&ids[0]), !kept, "above {above} ppi, line art {line_art_ppi} ppi, gradients {gradient_ppi} ppi");
+        }
+    }
+
+    #[test]
+    fn a_rotated_photo_stays_when_its_covered_area_has_color() {
+        let xf = Affine::translate((100.0, 100.0)) * Affine::rotate(std::f64::consts::FRAC_PI_4) * Affine::translate((-64.0, -64.0));
+        for colored_inside in [false, true] {
+            let mut d = Document::new(200.0, 200.0);
+            let pixels = image::RgbaImage::from_fn(128, 128, |x, y| {
+                let p = xf * Point::new(f64::from(x) + 0.5, f64::from(y) + 0.5);
+                let in_band = (91.0..=109.0).contains(&p.y);
+                image::Rgba(if in_band == colored_inside { [200, 40, 90, 255] } else { [90, 90, 90, 255] })
+            });
+            let mut png = std::io::Cursor::new(vec![]);
+            pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
+            d.images.insert("photo".into(), ImageBlob::png(png.into_inner()));
+            let photo = ImageObject { key: "photo".into(), width: 128, height: 128, xf, link: None, placement: Default::default(), pixels: None };
+            let photo = Node::new(d.alloc_id(), NodeKind::Image(Box::new(photo)));
+            let look = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+            let mut panel = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(65.0, 95.0, 135.0, 105.0)), look);
+            panel.opacity = 0.5;
+            let layer = d.layers[0].id;
+            let ids = [photo, panel].map(|n| d.insert(Some(layer), usize::MAX, n).unwrap());
+            let o = FlattenOptions { keeps_images: true, line_art_ppi: 72.0, gradient_ppi: 72.0, ..Default::default() };
+
+            let planned = plan(&d, &ids, &o, true, None).unwrap();
+
+            assert_eq!(planned.kept.contains(&ids[0]), colored_inside);
+        }
+    }
+
+    /// Dots outside the clipping path around them do not cut the art under them into regions.
+    #[test]
+    fn clipped_away_art_does_not_cut_the_art_under_it() {
+        let mut d = Document::new(100.0, 100.0);
+        let fill = |color| Appearance::basic(Paint::solid(color), Paint::None, 0.0);
+        let back = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), fill(Color::BLACK));
+        let dots = (0..25).map(|i| {
+            let (x, y) = (20.0 * f64::from(i % 5) + 5.0, 20.0 * f64::from(i / 5) + 5.0);
+            let mut dot = Node::path(d.alloc_id(), shapes::ellipse(Rect::new(x, y, x + 10.0, y + 10.0)), fill(Color::WHITE));
+            dot.opacity = 0.5;
+            Arc::new(dot)
+        });
+        let dots = dots.collect();
+        let dots = Node::group(d.alloc_id(), dots);
+        // One dot shows.
+        let dots = clip_group(&mut d, shapes::rectangle(Rect::new(0.0, 0.0, 18.0, 18.0)), FillRule::NonZero, dots);
+        let layer = d.layers[0].id;
+        let ids = [back, dots].map(|n| d.insert(Some(layer), usize::MAX, n).unwrap());
+
+        let planned = plan(&d, &ids, &FlattenOptions::default(), true, None).unwrap();
+
+        let [flat] = planned.flat.as_slice() else { panic!("{} flat groups", planned.flat.len()) };
+        let subpaths: usize = flat.regions.iter().map(|(path, _)| path.subpaths.len()).sum();
+        // The background outside the clipping path and inside it, and the dot that shows.
+        assert_eq!((flat.regions.len(), flat.area.is_none()), (3, true));
+        assert_eq!(subpaths, 4, "the hole around the dot is an outline too");
+    }
+
+    #[test]
+    fn an_image_stays_sharper_between_the_two_resolutions() {
+        let sharper = [60.0, 72.0, 300.0, 450.0, 1200.0].map(|ppi| stays_sharper(ppi, (72.0, 450.0)));
+        assert_eq!(sharper, [false, false, true, true, false]);
+    }
+
+    /// An area is colored when at least half its samples have color.
+    #[test]
+    fn an_area_of_an_image_is_colored_by_the_cells_it_meets() {
+        // The left half has a color.
+        let cells: Vec<bool> = (0..COLOR_STRIDE * COLOR_STRIDE).map(|i| i % COLOR_STRIDE < COLOR_STRIDE / 2).collect();
+        let colored = |x0: f64, x1: f64| mostly_colored(&cells, rect_quad(Rect::new(x0, 0.3, x1, 0.9)));
+        assert!(colored(0.1, 0.2) && colored(0.25, 0.74) && colored(0.002, 0.003));
+        assert!(!colored(0.6, 0.7) && !colored(0.4, 0.9) && !colored(0.997, 0.998));
+        assert!(!mostly_colored(&[], rect_quad(Rect::new(0.0, 0.0, 1.0, 1.0))));
+    }
+
+    #[test]
+    fn image_color_samples_align_near_the_right_and_bottom_edges() {
+        let pixels =
+            image::RgbaImage::from_fn(128, 128, |x, y| image::Rgba(if x >= 112 && y >= 96 { [200, 40, 90, 255] } else { [90, 90, 90, 255] }));
+        let mut png = std::io::Cursor::new(vec![]);
+        pixels.write_to(&mut png, image::ImageFormat::Png).unwrap();
+        let cells = colored_cells(&ImageBlob::png(png.into_inner()), false, &FlattenOptions::default()).unwrap();
+
+        assert!(mostly_colored(&cells, rect_quad(Rect::new(0.95, 0.95, 1.0, 1.0))));
+        assert!(!mostly_colored(&cells, rect_quad(Rect::new(0.80, 0.95, 0.85, 1.0))));
+    }
+
+    /// An image can stay beside an image made of the art over it only where the file writes both in the
+    /// same colors: not with another color model, with a profile of its own that is converted, or as
+    /// gray in black ink.
+    #[test]
+    fn an_image_stays_only_in_the_colors_of_the_flat_art() {
+        use image::ImageEncoder;
+        use vectorcraft_color::cms::{DISPLAY_P3, FOGRA52_CMYK, SRGB, icc_bytes};
+
+        let rgb = |pixel: [u8; 3], profile: Option<&str>| {
+            let mut png = vec![];
+            let mut encoder = image::codecs::png::PngEncoder::new(&mut png);
+            if let Some(name) = profile {
+                encoder.set_icc_profile(icc_bytes(name).unwrap().to_vec()).unwrap();
+            }
+            encoder.write_image(&pixel.repeat(16), 4, 4, image::ExtendedColorType::Rgb8).unwrap();
+            ImageBlob::png(png)
+        };
+        let inks = Inks::new(1, 1, vec![200, 30, 0, 10]).unwrap();
+        let own = vectorcraft_color::cms::active().cmyk_icc_bytes().unwrap();
+        let other = icc_bytes(FOGRA52_CMYK).unwrap();
+        let cmyk = |icc: Option<&[u8]>| ImageBlob::cmyk_tiff_with_icc(&inks, icc).unwrap();
+        let color = [200, 40, 90];
+        // Whether each stays in an RGB file, in a file in CMYK of an RGB document, in a CMYK document
+        // whose file has RGB images, in one whose file has none and in one whose file converts the
+        // images with the document's CMYK profile.
+        for (what, blob, stays) in [
+            ("RGB", rgb(color, None), [true, true, false, true, false]),
+            ("tagged sRGB", rgb(color, Some(SRGB)), [false, true, false, true, false]),
+            ("another RGB profile", rgb(color, Some(DISPLAY_P3)), [false; 5]),
+            ("gray in RGB", rgb([90; 3], None), [false; 5]),
+            ("nearly gray in RGB", rgb([90, 91, 90], None), [false; 5]),
+            ("CMYK", cmyk(None), [false, false, true, true, true]),
+            ("the document's CMYK profile", cmyk(Some(&own)), [false, false, true, true, false]),
+            ("another CMYK profile", cmyk(Some(&other)), [false; 5]),
+        ] {
+            let files = [(false, false, false), (false, true, false), (true, false, false), (true, true, false), (true, false, true)];
+            let found = files.map(|(cmyk, separates_images, converts_profiled_images)| {
+                let o = FlattenOptions { separates_images, converts_profiled_images, ..Default::default() };
+                let cells = colored_cells(&blob, cmyk, &o);
+                cells.is_some_and(|cells| mostly_colored(&cells, rect_quad(Rect::new(0.2, 0.2, 0.3, 0.3))))
+            });
+            assert_eq!(found, stays, "{what}");
+        }
+    }
+
     /// With Anti-alias off, an image that fades by an image as its opacity mask still fades, as one
     /// with its own alpha does. A path with such a mask gets hard edges.
     #[test]
     fn only_an_image_fades_by_an_image_mask_without_anti_aliasing() {
-        for (mode, fades) in [(ColorMode::Cmyk, true), (ColorMode::Cmyk, false), (ColorMode::Rgb, true), (ColorMode::Rgb, false)] {
+        let modes = [(ColorMode::Cmyk, true), (ColorMode::Rgb, true), (ColorMode::Cmyk, false), (ColorMode::Rgb, false)];
+        for ((mode, ink_images), fades) in modes.into_iter().flat_map(|m| [(m, true), (m, false)]) {
             let mut d = Document::new(100.0, 20.0);
             d.color_mode = mode;
             // An image over the whole page.
@@ -8195,26 +10663,57 @@ mod tests {
             art.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
             let layer = d.layers[0].id;
             let id = d.insert(Some(layer), 0, art).unwrap();
-            let o = FlattenOptions { ink_images: true, anti_alias: false, ..Default::default() };
+            let o = FlattenOptions { ink_images, anti_alias: false, ..Default::default() };
             let p = plan(&d, &[id], &o, true, None).unwrap();
             let blob = &p.flat[0].raster.as_ref().unwrap().blob;
+            let what = format!("{mode:?}, print {ink_images}, image {fades}");
             // How much of each pixel the art covers.
             let pixels = match blob.cmyk() {
                 Some(inks) => inks.data,
                 None => image::load_from_memory_with_format(&blob.bytes, image::ImageFormat::Png).unwrap().to_rgba8().into_raw(),
             };
             let covers: Vec<u8> = pixels.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
-            assert_eq!(blob.is_cmyk(), mode == ColorMode::Cmyk, "{mode:?}, image {fades}");
-            assert!(covers.iter().any(|k| *k >= 250) && covers.iter().any(|k| *k <= 5), "{mode:?}, image {fades}: art and paper");
-            assert_eq!(covers.iter().any(|k| (30..=225).contains(k)), fades, "{mode:?}, image {fades}");
+            assert_eq!(blob.is_cmyk(), ink_images && mode == ColorMode::Cmyk, "{what}");
+            assert!(covers.iter().any(|k| *k >= 250) && covers.iter().any(|k| *k <= 5), "{what}: art and paper");
+            assert_eq!(covers.iter().any(|k| (30..=225).contains(k)), fades, "{what}");
         }
     }
 
-    /// EPS flattens raster effects while they are live. A feathered edge fades there with Anti-alias
-    /// off too, on an object, on its fill and in a group. A hidden Feather and a color adjustment
-    /// leave the hard edges that the setting asks for, and so does flattening for other output.
+    /// With Anti-alias off, an opaque image whose Color Mask fades some of its pixels keeps that fade
+    /// where Flatten Transparency makes an image of it.
     #[test]
-    fn a_live_raster_effect_fades_without_anti_aliasing_for_eps() {
+    fn a_soft_color_mask_fades_without_anti_aliasing() {
+        for masked in [true, false] {
+            let mut d = Document::new(100.0, 20.0);
+            for (key, alpha) in [("art", [255; 4]), ("masked", [255, 170, 85, 0])] {
+                let mut png = std::io::Cursor::new(vec![]);
+                let pixels = alpha.into_iter().flat_map(|a| [40, 40, 40, a]).collect();
+                image::RgbaImage::from_raw(4, 1, pixels).unwrap().write_to(&mut png, image::ImageFormat::Png).unwrap();
+                d.images.insert(key.into(), ImageBlob::png(png.into_inner()));
+            }
+            let xf = Affine::scale_non_uniform(20.0, 10.0);
+            let object = ImageObject { key: "art".into(), width: 4, height: 1, xf, link: None, placement: Default::default(), pixels: None };
+            let mut art = Node::new(d.alloc_id(), NodeKind::Image(Box::new(object)));
+            if masked {
+                let mask = json!({"key": "masked", "from": "art", "softness": 50});
+                art.extras_mut().color_mask = Some(Box::new(serde_json::from_value(mask).unwrap()));
+            }
+            art.opacity = 0.5;
+            let layer = d.layers[0].id;
+            let id = d.insert(Some(layer), 0, art).unwrap();
+            let o = FlattenOptions { anti_alias: false, ..Default::default() };
+            let p = plan(&d, &[id], &o, true, None).unwrap();
+            let (.., pixels) = p.flat[0].raster.as_ref().unwrap().blob.rgba().unwrap();
+            let fades = pixels.as_chunks::<4>().0.iter().any(|p| (30..=225).contains(&p[3]));
+            assert_eq!(fades, masked);
+        }
+    }
+
+    /// EPS export and Flatten Transparency flatten raster effects while they are live. A feathered edge
+    /// fades there with Anti-alias off too, on an object, on its fill and in a group. A hidden Feather
+    /// and a color adjustment leave the hard edges that the setting asks for.
+    #[test]
+    fn a_live_raster_effect_fades_without_anti_aliasing() {
         let (feather, adjust) = ("stylize.feather", "adjust.brightnessContrast");
         for (at, effect, visible, ink_images, fades) in [
             ("object", feather, true, true, true),
@@ -8222,7 +10721,9 @@ mod tests {
             ("group", feather, true, true, true),
             ("object", feather, false, true, false),
             ("object", adjust, true, true, false),
-            ("object", feather, true, false, false),
+            ("object", feather, true, false, true),
+            ("object", feather, false, false, false),
+            ("object", adjust, true, false, false),
         ] {
             let what = format!("{effect} on {at}, visible {visible}, print {ink_images}");
             let mut d = Document::new(60.0, 50.0);

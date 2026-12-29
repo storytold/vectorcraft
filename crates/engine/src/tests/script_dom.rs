@@ -25,6 +25,31 @@ fn control_bounds_count_the_anchors_they_visit() {
     assert!(e.contains("passed more data"), "{e}");
 }
 
+/// Finding the clipping path of a wide clip group counts toward the data a run passes, so reading
+/// its `controlBounds` again and again ends the run where reading its `visibleBounds` does not.
+#[test]
+fn control_bounds_charge_mask_searches() {
+    let (mut s, art, mask) = doc();
+    s.execute("select.set", &json!({"ids": [art.0, mask.0]})).unwrap();
+    let group = NodeId(s.execute("object.clippingMask.make", &json!({})).unwrap()["id"].as_u64().unwrap());
+    s.edit("Wide clip", |d, _| {
+        for _ in 0..2000 {
+            let n = d.reid(&d.node(art).unwrap().clone());
+            d.insert(Some(group), 0, n)?;
+        }
+        Ok(())
+    })
+    .unwrap();
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 16)));
+    let read = |s: &mut Session, what: &str| run(s, &format!("var g = app.activeDocument.groupItems[0]; for(var n=0;n<100;n++) g.{what};"));
+    let visible = read(&mut s, "visibleBounds");
+    let control = read(&mut s, "controlBounds");
+    crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+    visible.unwrap();
+    let e = control.unwrap_err().to_string();
+    assert!(e.contains("passed more data"), "{e}");
+}
+
 /// The getters measure type in a document in the back as the setters do, so assigning an item's
 /// own width, height, left, top or position back to it changes nothing and makes no undo step,
 /// and for an object without type the document is not switched to.
@@ -475,6 +500,81 @@ fn has_selected_artwork_charges_the_walk_when_nothing_is_added() {
     deselect(1).unwrap();
     let error = deselect(200).unwrap_err().to_string();
     assert!(error.contains("passed more data"), "{error}");
+}
+
+/// Assigning `true` to a selected group's `selected` is charged for the partly selected paths it
+/// looks through.
+#[test]
+fn selecting_a_group_again_charges_the_picked_paths_it_checks() {
+    let repeated = |mode: &str| {
+        let (mut s, a, b) = doc();
+        let ids: Vec<u64> = (0..200).map(|i| rect(&mut s, f64::from(i), 200.0, 1.0, 1.0).0).collect();
+        let group = s.execute("object.group", &json!({"ids": [a.0, b.0]})).unwrap()["id"].as_u64().unwrap();
+        s.execute("select.set", &json!({"ids": [group]})).unwrap();
+        let anchors = if mode == "picked" { json!([[0, 0]]) } else { json!([[0, 0], [0, 1], [0, 2], [0, 3]]) };
+        let items: Vec<Value> = ids.iter().map(|id| json!({"id": id, "anchors": anchors})).collect();
+        s.execute("select.anchorsMany", &json!({"items": items, "mode": "add"})).unwrap();
+        let picks = s.active().unwrap().selection.anchors.len();
+        assert_eq!(picks, if mode == "picked" { 200 } else { 0 });
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 15)));
+        let r = run(&mut s, "var g = app.activeDocument.groupItems[0]; for (var i = 0; i < 150; i++) g.selected = true;");
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+        assert_eq!(s.active().unwrap().selection.anchors.len(), picks);
+        r
+    };
+    repeated("whole").unwrap();
+    let error = repeated("picked").unwrap_err().to_string();
+    assert!(error.contains("passed more data"), "{error}");
+}
+
+/// Type on an open path of `points` points.
+fn path_type(s: &mut Session, points: usize) -> u64 {
+    let anchors: Vec<Value> = (0..points).map(|i| json!({"x": 10 + i, "y": 50 + i % 2})).collect();
+    let path = s.execute("path.create", &json!({"anchors": anchors, "closed": false})).unwrap()["id"].as_u64().unwrap();
+    let made = s.execute("text.createInPath", &json!({"path": path, "mode": "onPath", "text": "Path"})).unwrap();
+    made["id"].as_u64().unwrap()
+}
+
+/// A run keeps the four type paths it read last, so reading five of them in turn measures each again
+/// and is charged for its points. Reading four measures each once.
+#[test]
+fn type_paths_read_in_turn_are_charged_by_their_points() {
+    let read = |paths: usize, points: usize| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+        for _ in 0..paths {
+            path_type(&mut s, points);
+        }
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 15)));
+        let source = "var f = app.activeDocument.textFrames, p = [];\
+            for (var i = 0; i < f.length; i++) p.push(f[i].textPath);\
+            for (var i = 0; i < 100; i++) p[i % p.length].closed;";
+        let r = run(&mut s, source);
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+        r
+    };
+    read(5, 2).unwrap();
+    read(4, 100).unwrap();
+    let e = read(5, 100).unwrap_err().to_string();
+    assert!(e.contains("passed more data"), "{e}");
+}
+
+/// `selectedPathPoints` of a type path counts each point it gives toward the data a run may read.
+#[test]
+fn selected_path_points_are_charged_by_their_number() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 600, "height": 400})).unwrap();
+    let id = path_type(&mut s, 400);
+    let mut read = |command: &str, params: Value| {
+        s.execute(command, &params).unwrap();
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(1 << 14)));
+        let r = run(&mut s, "var p = app.activeDocument.textFrames[0].textPath; for (var i = 0; i < 50; i++) p.selectedPathPoints;");
+        crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+        r
+    };
+    read("select.none", json!({})).unwrap();
+    let e = read("select.typePath", json!({"ids": [id]})).unwrap_err().to_string();
+    assert!(e.contains("passed more data"), "{e}");
 }
 
 /// Reading `hasSelectedArtwork` is charged for every selected object it looks at.

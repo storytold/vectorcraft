@@ -120,9 +120,9 @@ fn more_options(app: &mut VectorcraftApp, ui: &mut Ui, square_box: bool) {
     if clicked(&more.response) {
         open = !open;
     }
-    let prefs = &app.session.prefs;
-    let rows = [(tl!("Scale Corners"), "scaleCorners", prefs.scale_corners), (tl!("Scale Strokes & Effects"), "scaleStrokes", prefs.scale_strokes)];
-    let square = square_box.then(|| (tl!("Keep Bounding Box Square to the Page"), "boundingBoxStaysSquare", prefs.bounding_box_stays_square));
+    let rows = transform::OPTION_CHECKS.each_ref().map(|check| (check.text(), check.key, check.is_on(app)));
+    let on = app.session.prefs.bounding_box_stays_square;
+    let square = square_box.then(|| (tl!("Keep Bounding Box Square to the Page"), "boundingBoxStaysSquare", on));
     Popover::new(tl!("More Options"), Bind::bound(&mut open)).opened_by(&more.response).show(ui, |ui, _| {
         for (label, key, on) in rows.into_iter().chain(square) {
             if let Some(on) = Checkbox::new(Bind::given(on)).label(label).show(ui).events.committed().copied() {

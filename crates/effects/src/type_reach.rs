@@ -44,8 +44,7 @@ struct Counting {
     /// Of a clip group, only the clipping path, and of a compound shape, what its area shows
     /// ([`united_type`]).
     clips: bool,
-    /// In an envelope, which bends clipping type as its glyphs and bars together
-    /// ([`clipping_type_in`]).
+    /// In an envelope, which can make shapes of the paint in a compound shape ([`united_type`]).
     bent: bool,
     /// In an object that can place type unevenly ([`stretches_type`]), or in more than one envelope,
     /// where the character strokes of type in a compound shape count.
@@ -243,20 +242,14 @@ pub fn clipping_type(n: &Node) -> Cow<'_, Node> {
     }
 }
 
-/// [`clipping_type`] of a clipping path that is `bent` or `joined` by the objects around it. An
-/// envelope bends the glyphs and bars of clipping type together ([`crate::clipping_text_runs`]), so
-/// all of the bars count. A compound shape and a group or layer with a Pathfinder effect
-/// ([`crate::has_pathfinder`]) join the members of a clip group to their area, where the strokes of
-/// type placed unevenly are shapes, so all strokes and symbol instances in a group that clips count.
-pub fn clipping_type_in(n: &Node, bent: bool, joined: bool) -> Cow<'_, Node> {
-    match &n.kind {
-        NodeKind::Text(_) if bent => Cow::Borrowed(n),
-        NodeKind::Text(_) => clipping_type(n),
-        _ if joined && bent => Cow::Borrowed(n),
-        _ if joined => without_bars(n),
-        _ if bent => Kept { bars: |_| true, paint: false }.of(n),
-        _ => clipping_type(n),
-    }
+/// [`clipping_type`] of a clipping path that the objects around it can have `joined`: a compound
+/// shape and a group or layer with a Pathfinder effect ([`crate::has_pathfinder`]) join the members
+/// of a clip group to their area, where the strokes of type placed unevenly are shapes, so all
+/// strokes and symbol instances in a group that clips count. An envelope around the clip bends the
+/// glyphs of clipping type without its bars ([`crate::clipping_text_runs`]), so the same bars count
+/// there.
+pub fn clipping_type_in(n: &Node, joined: bool) -> Cow<'_, Node> {
+    if joined && !matches!(n.kind, NodeKind::Text(_)) { without_bars(n) } else { clipping_type(n) }
 }
 
 /// `n` without the underline and strikethrough bars of its type, that in groups, layers, blends,
@@ -288,7 +281,7 @@ impl Kept {
 
     /// What is kept in `n` and its members.
     fn within(self, n: &Node) -> Self {
-        let paint = self.paint || crate::reshape::outlines_stroke(&n.appearance.effects);
+        let paint = self.paint || crate::reshape::keeps_strokes(&n.appearance.effects);
         match n.kind {
             // Its shape is placed by the box of its contents with their bars.
             NodeKind::Envelope { .. } => Self { bars: |_| true, paint },
@@ -446,7 +439,7 @@ fn walk_counted(n: &Node, clips: bool, joined: bool, clipping: bool, f: &mut imp
     let clip = clips && n.clips();
     let clipping = if clip { !joined } else { clipping };
     for c in counted_children(n, clips) {
-        let c = if clip { clipping_type_in(c, false, joined) } else { Cow::Borrowed(&**c) };
+        let c = if clip { clipping_type_in(c, joined) } else { Cow::Borrowed(&**c) };
         walk_counted(&c, clips, joined, clipping, f);
     }
 }
@@ -713,7 +706,7 @@ fn placed_type_reach_inner(symbols: &SymbolBoxes, n: &Node, counting: Counting) 
         }
         NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } if clips => n.clipping_path().map_or(0.0, |c| {
             let counting = Counting { clipping: !joined, ..counting };
-            member_type_reach(symbols, &clipping_type_in(c, bent, joined), counting)
+            member_type_reach(symbols, &clipping_type_in(c, joined), counting)
         }),
         _ if clips && !stretched && n.is_compound_shape() => members(counted_children(&united_type(symbols.document(), n, bent), clips)),
         _ => members(counted_children(n, clips)),
@@ -769,7 +762,7 @@ fn reach_within(symbols: &SymbolBoxes, n: &Node, counting: Counting) -> f64 {
         }
         _ if live::is_live(n) => return member_type_reach(symbols, n, counting),
         NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } if counting.clips => {
-            let clip = united.clipping_path().map(|c| clipping_type_in(c, false, counting.joined));
+            let clip = united.clipping_path().map(|c| clipping_type_in(c, counting.joined));
             let counting = Counting { clipping: !counting.joined, ..counting };
             return clip.map_or(0.0, |c| reach_within(symbols, &c, counting));
         }

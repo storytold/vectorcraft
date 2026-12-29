@@ -376,7 +376,7 @@ impl DocSettings {
         if !side_in_range(self.width) || !side_in_range(self.height) {
             return Err(side_error(cmd, self.units));
         }
-        match p.get("orientation").and_then(Value::as_str) {
+        match super::recorded_text(p, "orientation", cmd)? {
             None => {}
             Some(o) if o.eq_ignore_ascii_case("portrait") => (self.width, self.height) = (self.width.min(self.height), self.width.max(self.height)),
             Some(o) if o.eq_ignore_ascii_case("landscape") => (self.width, self.height) = (self.width.max(self.height), self.width.min(self.height)),
@@ -395,7 +395,7 @@ impl DocSettings {
         if let Some(b) = p.get("backgroundContents").filter(|v| !v.is_null()) {
             self.background = super::docsetup::background_param(b, cmd)?;
         }
-        if let Some(m) = str_param(p, "colorMode") {
+        if let Some(m) = super::recorded_text(p, "colorMode", cmd)? {
             self.color_mode = match m.to_ascii_lowercase().as_str() {
                 "rgb" | "rgb color" => ColorMode::Rgb,
                 "cmyk" | "cmyk color" => ColorMode::Cmyk,
@@ -495,7 +495,7 @@ impl DocSettings {
     }
 
     /// The new document (title and swatches set by `file.new`). The transparency grid is shown in a
-    /// document of the Film & Video profile and hidden in the others.
+    /// document of the Film & Video profile. Other documents inherit the preference.
     pub fn document(&self) -> Document {
         let mut d = Document::new_with_mode(self.width, self.height, self.color_mode);
         if self.color_mode == ColorMode::Cmyk {
@@ -507,7 +507,7 @@ impl DocSettings {
         d.setup.background = self.background;
         d.setup.align_new_objects_to_pixel_grid = self.align_new_objects_to_pixel_grid;
         d.canvas = self.canvas;
-        d.transparency_grid = self.profile.as_deref() == Some(TRANSPARENCY_GRID_PROFILE);
+        d.transparency_grid = (self.profile.as_deref() == Some(TRANSPARENCY_GRID_PROFILE)).then_some(true);
         d.artboards = self
             .boards()
             .into_iter()
@@ -525,6 +525,7 @@ impl DocSettings {
                 guide_label: None,
             })
             .collect();
+        d.recenter_canvas();
         d
     }
 
@@ -1026,6 +1027,8 @@ const RECENT: usize = 12;
 /// `file.new`: a new document from a preset and/or explicit settings.
 pub(crate) fn file_new(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "file.new";
+    let (name, title) = (super::recorded_text(p, "name", C)?, super::recorded_text(p, "title", C)?);
+    let title = name.or(title).map(str::trim).filter(|t| !t.is_empty());
     let base = preset_param(s, p, C)?;
     // A preset keeps its name in Recent unless its size changed (turning it doesn't count).
     let sorted = |d: &DocSettings| (d.width.min(d.height), d.width.max(d.height), d.units);
@@ -1048,7 +1051,7 @@ pub(crate) fn file_new(s: &mut Session, p: &Value) -> Result<Value> {
         None => (settings.document(), None, vec![]),
     };
     d.grid = s.prefs.grid();
-    d.title = match str_param(p, "name").or(str_param(p, "title")).map(str::trim).filter(|t| !t.is_empty()) {
+    d.title = match title {
         // New Document offers the next untitled name: taking it uses it up.
         Some(t) if t == s.peek_untitled() => s.next_untitled(),
         Some(t) => t.to_string(),
@@ -1093,7 +1096,7 @@ fn remember(s: &mut Session, settings: &DocSettings) {
 }
 
 fn list(s: &mut Session, p: &Value) -> Result<Value> {
-    let names: Vec<&str> = match str_param(p, "category") {
+    let names: Vec<&str> = match super::recorded_text(p, "category", "file.newPresets")? {
         Some(c) => vec![
             category_names()
                 .find(|n| n.eq_ignore_ascii_case(c))
@@ -1151,7 +1154,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "file.newPresets.delete";
-    let name = str_param(p, "name").unwrap_or("").trim();
+    let name = str_param(p, "name").ok_or_else(|| bad(C, "missing `name`"))?.trim();
     let saved = &mut s.prefs.new_doc_presets;
     let i = saved.iter().position(|q| q.name.eq_ignore_ascii_case(name)).ok_or_else(|| bad(C, format!("no saved preset called `{name}`")))?;
     Ok(json!({ "deleted": saved.remove(i).name }))
@@ -1365,7 +1368,9 @@ fn edit_profile(s: &mut Session, p: &Value) -> Result<Value> {
         ProfileFile::NotPlain | ProfileFile::Folder => return Err(profile_error(format!("{path}: {}", crate::store::NOT_PLAIN), &path)),
         // Made new, so a dangling link put there since is not written through.
         ProfileFile::None => {
-            let bytes = vectorcraft_format::save(&shipped_profile(s, name), false);
+            let doc = shipped_profile(s, name);
+            let options = vectorcraft_format::SaveOptions { version: vectorcraft_format::version_for(&doc), ..Default::default() };
+            let bytes = vectorcraft_format::save_with(&doc, &options).map_err(|e| profile_error(format!("{path}: {e}"), &path))?;
             file.parent()
                 .map_or(Ok(()), std::fs::create_dir_all)
                 .and_then(|()| std::fs::OpenOptions::new().write(true).create_new(true).open(&file))
@@ -1400,7 +1405,7 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "file.newProfiles.applyDefaults";
     let name = profile_name(p.get("name").unwrap_or(&Value::Null), C)?;
     let mode = s.doc()?.doc.color_mode;
-    let (mut src, warnings) = match s.read_profile(name, true) {
+    let (mut src, mut warnings) = match s.read_profile(name, true) {
         Ok(Some(p)) => (p.doc, p.warnings),
         // The shipped profile: the defaults of a new document in this color mode.
         Ok(None) => (Document::new_with_mode(1.0, 1.0, mode), vec![]),
@@ -1419,7 +1424,11 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
     let fonts_before = s.doc()?.doc.composite_fonts.to_vec();
     let fonts = family
         .and_then(|f| CompositeFont::named(&src.composite_fonts, f))
-        .map(|f| super::compositefonts::with_font(&fonts_before, f))
+        .map(|f| {
+            let mut after = fonts_before.clone();
+            super::compositefonts::put_font(&mut after, f);
+            after
+        })
         .filter(|after| *after != fonts_before);
     if let Some(after) = &fonts {
         super::compositefonts::check_set(after, &fonts_before, C)?;
@@ -1428,12 +1437,12 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
         Some(after) => super::compositefonts::register(s, &fonts_before, after),
         None => vec![],
     };
-    let apply = |d: &mut Document| -> Result<()> {
+    let apply = |d: &mut Document| -> Result<Vec<String>> {
         if let Some(after) = &fonts {
             super::compositefonts::set_fonts(d, after, &fonts_changed)?;
         }
         let before = d.clone();
-        let (appearance, attrs) = super::clipboard::resources::import_looks(&src, d, &look.appearance, &normal)?;
+        let (appearance, attrs, warnings) = super::clipboard::resources::import_looks(&src, d, &look.appearance, &normal)?;
         let attrs = if attrs.is_empty() {
             attrs
         } else {
@@ -1451,24 +1460,31 @@ fn apply_defaults(s: &mut Session, p: &Value) -> Result<Value> {
                 d.graphic_styles.insert(0, GraphicStyle { name: DEFAULT_GRAPHIC_STYLE.to_string(), id, ..new });
             }
         }
-        super::textstyles::redefine_normal_char(d, &attrs)
+        super::textstyles::redefine_normal_char(d, &attrs)?;
+        Ok(warnings)
     };
     // An undo step only when the document changes; Undo puts the new-art paints back too.
     let paint_before = super::colormgmt::new_art_colors_before(s)?;
-    let mut run = || -> Result<bool> {
+    let mut run = || -> Result<(bool, Vec<String>)> {
         let mut trial = (*s.doc()?.doc).clone();
-        apply(&mut trial)?;
+        let mut warnings = apply(&mut trial)?;
         let changed = trial != *s.doc()?.doc;
         if changed {
-            s.edit("Use Profile Defaults", |d, _| apply(d))?;
+            warnings = s.edit("Use Profile Defaults", |d, _| apply(d))?;
         }
-        Ok(changed)
+        Ok((changed, warnings))
     };
-    let changed = run();
+    let applied = run();
     if fonts.is_some() {
         super::compositefonts::sync(s);
     }
-    let changed = changed?;
+    let (changed, imported_warnings) = applied?;
+    // Reading the profile and adding its art both bind the fonts the file carries, and warn alike.
+    for warning in imported_warnings {
+        if !warnings.contains(&warning) {
+            warnings.push(warning);
+        }
+    }
     super::newart::reset(s);
     // The selection's appearance does not replace the defaults just set.
     s.note_defaults_only();

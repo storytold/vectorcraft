@@ -419,11 +419,11 @@ struct Trap(String);
 
 impl cmd::swatchlib::LibraryFile for Trap {
     const EXTS: &'static [&'static str] = &["trap"];
-    fn read(bytes: &[u8], stem: &str) -> std::result::Result<Self, String> {
+    fn read(bytes: &[u8], stem: &str) -> std::result::Result<(Self, Vec<String>), String> {
         if bytes == b"trap" {
             panic!("a parser bug");
         }
-        Ok(Self(stem.to_string()))
+        Ok((Self(stem.to_string()), vec![]))
     }
     fn name(&self) -> &str {
         &self.0
@@ -1037,6 +1037,40 @@ fn a_numbered_tint_whose_color_the_document_deleted_brings_the_color_back() {
     assert_eq!((&r["added"], &r["existing"]), (&json!(["Ink"]), &json!(["Ink half 2"])), "{r}");
     assert!(is_global(&s, "Ink", "#0000ff"), "{r}");
     assert_eq!(tint_base(&s, "Ink half 2").as_deref(), Some("Ink"), "{r}");
+}
+
+/// A swatch brought back for a tint that links to it can paint a pattern. A swatch of that pattern
+/// picked in the same call is then the one brought back, not a second one.
+#[test]
+fn a_pattern_swatch_brought_back_for_a_tint_stands_for_the_picked_one() {
+    use vectorcraft_color::Swatch;
+    use vectorcraft_doc::pattern::pattern_paint;
+    let mut s = session();
+    s.edit("Pattern", |d, _| {
+        let black = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 6.0, 6.0));
+        let square = std::sync::Arc::new(vectorcraft_doc::Node::path(d.alloc_id(), square, black));
+        let tile = craft_geom::Rect::new(0.0, 0.0, 8.0, 8.0);
+        d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Squares", vec![square]) });
+        let half = Paint::Solid { color: Color::rgb8(0x80, 0x34, 0x56), swatch: Some("Weave".into()), tint: 0.5 };
+        d.swatches.push(Swatch { name: "Weave".into(), paint: pattern_paint("Squares"), global: true, spot: false });
+        d.swatches.push(Swatch { name: "Half".into(), paint: half, global: false, spot: false });
+        d.swatches.push(Swatch { name: "Squares".into(), paint: pattern_paint("Squares"), global: false, spot: false });
+        Ok(())
+    })
+    .unwrap();
+    let b64 = run(&mut s, "document.serialize", json!({}))["dataBase64"].as_str().unwrap().to_string();
+    let id = run(&mut s, "swatch.library.load", json!({"dataBase64": b64, "name": "Weave.vectorcraft"}))["library"].clone();
+    s.edit("Delete Swatches", |d, _| {
+        d.swatches.retain(|w| w.name != "Weave" && w.name != "Squares");
+        Ok(())
+    })
+    .unwrap();
+    let r = run(&mut s, "swatch.library.add", json!({"library": id, "names": ["Half", "Squares"]}));
+    assert_eq!((&r["added"], &r["existing"]), (&json!(["Weave"]), &json!(["Half", "Weave"])), "{r}");
+    let d = doc(&s);
+    let painted: Vec<&str> = d.swatches_iter().filter(|w| w.paint == pattern_paint("Squares")).map(|w| w.name.as_str()).collect();
+    assert_eq!(painted, ["Weave"], "{r}");
 }
 
 /// A deleted color that a document tint found here links to keeps its name when the call also
@@ -2564,6 +2598,132 @@ fn save_counts_the_swatches_the_file_holds() {
         counts.push((format, r["count"].as_u64().unwrap(), held));
     }
     assert_eq!(counts, [("vcswatches", 51, 51), ("gpl", 46, 46), ("ase", 46, 46), ("css", 50, 50)]);
+}
+
+/// The color at `percent` along the CSS gradient `value` (`…(90deg, #rrggbb 0%, …)`), mixed evenly
+/// between the two stops around it, in levels of 0..255.
+fn css_gradient_at(value: &str, percent: f32) -> [f32; 3] {
+    let (_, stops) = value.split_once(", ").unwrap();
+    let stops: Vec<(f32, [f32; 3])> = stops
+        .trim_end_matches(')')
+        .split(", ")
+        .map(|stop| {
+            let (hex, at) = stop.split_once(' ').unwrap();
+            let level = |i: usize| f32::from(u8::from_str_radix(&hex[i..i + 2], 16).unwrap());
+            (at.trim_end_matches('%').parse().unwrap(), [level(1), level(3), level(5)])
+        })
+        .collect();
+    let next = stops.iter().position(|(at, _)| *at >= percent).unwrap().max(1);
+    let ((from, a), (to, b)) = (stops[next - 1], stops[next]);
+    let way = (percent - from) / (to - from);
+    std::array::from_fn(|i| a[i] + (b[i] - a[i]) * way)
+}
+
+/// The value of the custom property `name` in the CSS library `css`.
+fn css_value<'a>(css: &'a str, name: &str) -> &'a str {
+    let value = css.lines().find_map(|line| line.trim_start().strip_prefix(name)?.strip_prefix(": "));
+    value.and_then(|v| v.split_once(';')).unwrap_or_else(|| panic!("no {name} in {css}")).0
+}
+
+/// Saved as CSS, a gradient swatch between two spot inks has the colors the canvas shows, the inks
+/// printed over each other, on its own and in a color group, also when the inks are not saved.
+#[test]
+fn css_libraries_print_two_spot_inks_of_a_gradient_over_each_other() {
+    for mode in ["rgb", "cmyk"] {
+        let mut s = Session::new();
+        run(&mut s, "file.new", json!({"width": 100, "height": 100, "colorMode": mode}));
+        run(&mut s, "swatch.new", json!({"name": "Red Ink", "color": "#ff0000", "spot": true}));
+        run(&mut s, "swatch.new", json!({"name": "Blue Ink", "color": "#0000ff", "spot": true}));
+        run(&mut s, "swatch.newGroup", json!({"name": "Brand", "colors": ["#123456"]}));
+        let blend = json!({"stops": [{"offset": 0, "swatch": "Red Ink"}, {"offset": 1, "swatch": "Blue Ink"}]});
+        run(&mut s, "swatch.new", json!({"name": "Blend", "gradient": blend}));
+        // A color group of an opened file can hold a gradient.
+        s.edit("Group", |d, _| {
+            let grouped = vectorcraft_color::Swatch { name: "Grouped".into(), ..d.swatch("Blend").unwrap().clone() };
+            d.swatch_groups.iter_mut().find(|g| g.name == "Brand").unwrap().swatches.push(grouped);
+            Ok(())
+        })
+        .unwrap();
+        let r = run(&mut s, "swatch.library.save", json!({"format": "css", "names": ["Blend", "Brand"]}));
+        let css = r["data"].as_str().unwrap();
+        assert!(!css.contains("-ink:"), "{mode}: the inks are not saved: {css}");
+        let value = css_value(css, "--blend");
+        assert_eq!(css_value(css, "--grouped"), value, "{mode}");
+
+        let d = doc(&s);
+        let Paint::Gradient(g) = &d.swatch("Blend").unwrap().paint else { panic!("{mode}: a gradient") };
+        let shown = vectorcraft_doc::inks::shown_gradient(d, &g.gradient).unwrap_or_else(|| panic!("{mode}: the inks mix"));
+        for percent in [0.0, 25.0, 50.0, 75.0, 100.0] {
+            let want = shown.sample_keep_model(percent / 100.0).0.to_rgb().map(|v| v * 255.0);
+            let got = css_gradient_at(value, percent);
+            let apart = [got[0] - want[0], got[1] - want[1], got[2] - want[2]].map(f32::abs).into_iter().fold(0.0, f32::max);
+            assert!(apart < 3.0, "{mode} at {percent}%: {got:?} against {want:?}");
+        }
+        if mode == "rgb" {
+            // Half of each ink lets through [1, 0.5, 0.5] and [0.5, 0.5, 1]; an even mix has no green.
+            let middle = css_gradient_at(value, 50.0);
+            assert!((middle[1] - 63.75).abs() < 3.0, "{middle:?}");
+        }
+    }
+}
+
+/// A gradient of so many spot inks side by side that their mixes would take more stops than a
+/// gradient is written with keeps its own stops and as many of the added ones as fit.
+#[test]
+fn css_libraries_hold_a_long_spot_gradient_to_the_stop_limit() {
+    use vectorcraft_color::gradient::{Gradient, GradientSpread, GradientStop, MAX_SPREAD_STOPS};
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name": "Red Ink", "color": "#ff0000", "spot": true}));
+    run(&mut s, "swatch.new", json!({"name": "Blue Ink", "color": "#0000ff", "spot": true}));
+    let inks = [("Red Ink", Color::rgb(1.0, 0.0, 0.0)), ("Blue Ink", Color::rgb(0.0, 0.0, 1.0))];
+    let spans = 2048_u16;
+    let stops = (0..=spans).map(|i| {
+        let (name, color) = inks[usize::from(i % 2)];
+        GradientStop { swatch: Some(name.into()), ..GradientStop::new(f32::from(i) / f32::from(spans), color) }
+    });
+    let gradient = Gradient::new(vectorcraft_color::GradientKind::Linear, stops.collect());
+    let mixed = vectorcraft_doc::inks::shown_gradient(doc(&s), &gradient).unwrap().stops.len();
+    assert!(mixed > MAX_SPREAD_STOPS, "{mixed} stops are over the limit");
+    let css = |s: &mut Session, gradient: Gradient| {
+        s.edit("Swatch", |d, _| {
+            let paint = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint::new(gradient)));
+            d.swatches.retain(|w| w.name != "Long");
+            d.swatches.push(vectorcraft_color::Swatch { name: "Long".into(), paint, global: false, spot: false });
+            Ok(())
+        })
+        .unwrap();
+        let r = run(s, "swatch.library.save", json!({"format": "css", "names": ["Long"]}));
+        css_value(r["data"].as_str().unwrap(), "--long").to_string()
+    };
+    let value = css(&mut s, gradient.clone());
+    assert_eq!(value.matches('%').count(), MAX_SPREAD_STOPS);
+    for i in [0, 1, spans / 2, spans - 1, spans] {
+        let percent = 100.0 * f32::from(i) / f32::from(spans);
+        let want = inks[usize::from(i % 2)].1.to_rgb().map(|v| v * 255.0);
+        assert_eq!(css_gradient_at(&value, percent), want, "the gradient's own stop at {percent}%");
+    }
+
+    // Black and white mix half and half nine tenths of the way between their stops.
+    let mut moved = gradient.clone();
+    for (i, color) in [(0, Color::BLACK), (1, Color::rgb(1.0, 1.0, 1.0))] {
+        moved.stops[i] = GradientStop { midpoint: if i == 0 { 0.9 } else { 0.5 }, ..GradientStop::new(moved.stops[i].offset, color) };
+    }
+    for (spread, repeats) in [(GradientSpread::Pad, 1_u16), (GradientSpread::Repeat, 2)] {
+        let value = css(&mut s, Gradient { spread, repeats: u32::from(repeats), ..moved.clone() });
+        assert_eq!(value.matches('%').count(), MAX_SPREAD_STOPS, "{spread:?}");
+        for run in 0..repeats {
+            let percent = (100.0 * f32::from(run) + 90.0 / f32::from(spans)) / f32::from(repeats);
+            let middle = css_gradient_at(&value, percent);
+            assert!(middle.iter().all(|v| (v - 127.5).abs() < 5.0), "{spread:?} at {percent}%: {middle:?}");
+        }
+    }
+
+    // A gradient with more stops of its own than the limit gets no more than those.
+    let own = MAX_SPREAD_STOPS + 1;
+    let mut longer = gradient;
+    let last = (own - 1) as f32;
+    longer.stops = (0..own).map(|i| GradientStop { offset: i as f32 / last, ..longer.stops[i % 2].clone() }).collect();
+    assert_eq!(css(&mut s, longer).matches('%').count(), own);
 }
 
 #[test]

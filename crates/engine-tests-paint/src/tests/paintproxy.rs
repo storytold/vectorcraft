@@ -1071,6 +1071,33 @@ fn a_batch_keeps_the_chosen_fill_when_a_character_edit_leaves_inheritance_unchan
     }
 }
 
+/// The step after a batch that ran as a step of its own takes the paints as after the same steps in one batch.
+#[test]
+fn a_nested_batch_hands_its_paint_choices_to_the_batch_around_it() {
+    for (start, end, expected) in [(2, 4, "#ff0000"), (0, 2, "#0000ff")] {
+        let mut s = session();
+        let t = gradient_text(&mut s);
+        s.execute("dataset.new", &json!({"name": "A"})).unwrap();
+        select_characters(&mut s, t, start, end);
+        s.execute("appearance.setNewArtBasic", &json!({"on": false})).unwrap();
+        let nested = json!([
+            {"command": "paint.setFill", "params": {"defaultsOnly": true, "color": "#ff0000"}},
+            {"command": "paint.setFill", "params": {"color": "#0000ff"}},
+        ]);
+        let steps = json!([
+            {"command": "action.batch", "params": {"source": "datasets", "commands": nested}},
+            {"command": "artboard.rename", "params": {"index": 0, "name": "Renamed"}},
+        ]);
+        let result = s.execute("command.batch", &json!({"commands": steps})).unwrap();
+        assert_eq!(result["results"][0]["failed"], 0, "{result}");
+        assert_eq!(result["results"][1]["renamed"], json!([0]));
+        let runs = run_paints(&s, t, false);
+        let edited = runs.iter().find(|(text, _)| text == &"ABCDEF"[start..end]).unwrap();
+        assert_eq!(edited.1.color(), Color::from_hex("#0000ff"));
+        assert_eq!(s.paint.fill.color(), Color::from_hex(expected), "edited bytes {start}..{end}");
+    }
+}
+
 #[test]
 fn a_discarded_character_paint_batch_restores_art_and_new_art_paints() {
     let mut s = session();

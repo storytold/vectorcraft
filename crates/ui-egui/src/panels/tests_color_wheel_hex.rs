@@ -29,6 +29,25 @@ fn the_field_shows_the_alpha_only_under_full_opacity() {
     assert_eq!(hex_text(Some(&Color::rgb8(0x33, 0x66, 0x99)), None), "336699");
 }
 
+/// A pick after a typed text sets its own components, also where they stay as they were drawn.
+#[test]
+fn a_pick_after_typing_sets_the_components_of_the_part_clicked() {
+    use super::color_wheel::rebased_hsb;
+    let (drawn, typed) = ([0.0, 1.0, 1.0], [210.0, 0.5, 0.4]);
+    // The picked HSB, whether the pointer is in the square, and the color left.
+    for (picked, in_square, expected) in [
+        ([0.0, 1.0, 1.0], true, [210.0, 1.0, 1.0]),
+        ([0.0, 1.0, 1.0], false, [0.0, 0.5, 0.4]),
+        ([0.0, 0.3, 1.0], true, [210.0, 0.3, 1.0]),
+        ([0.0, 0.3, 1.0], false, [210.0, 0.3, 1.0]),
+        ([90.0, 1.0, 1.0], false, [90.0, 0.5, 0.4]),
+    ] {
+        let left = rebased_hsb(picked, in_square, drawn, typed);
+        let off = [0, 1, 2].map(|i: usize| (left[i] - expected[i]).abs());
+        assert!(off.iter().sum::<f32>() < 1e-3, "{picked:?} {in_square}: {left:?}");
+    }
+}
+
 /// A selected freeform point takes the color and the alpha.
 #[test]
 fn a_freeform_point_takes_the_color_and_the_alpha() {

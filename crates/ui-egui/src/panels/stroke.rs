@@ -6,8 +6,8 @@
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::LazyLock;
 
-mod profile_picker;
 use profile_picker::{ProfileAction, ProfileActions, ProfileOption, ProfileSample, ProfileSelect};
+use vectorcraft_ui_dialogs::panels::stroke::profile_picker;
 
 use craft::behavior::{CancelReason, Codec, ColumnWidth, EditEvent, GestureId, IconId, Mixed, NumberCodec};
 use craft::draw::ui::stroke::{self as draw, StrokeEditor, StrokeField, StrokeSections};
@@ -150,8 +150,8 @@ fn silhouette(points: &[(f64, f64, f64)]) -> Option<&[(f64, f64, f64)]> {
 
 /// The Arrowheads Align buttons: (alignment, `stroke.set` value, icon, tooltip).
 const ARROW_ALIGN: [(ArrowAlign, &str, &str, &str); 2] = [
-    (ArrowAlign::Extend, "extend", "dc-arrow-extend", "Tip extends past the end point"),
-    (ArrowAlign::Tip, "tip", "dc-arrow-tip", "Tip on the end point"),
+    (ArrowAlign::Extend, "extend", "dc-arrow-extend", tl_later!("Tip extends past the end point")),
+    (ArrowAlign::Tip, "tip", "dc-arrow-tip", tl_later!("Tip on the end point")),
 ];
 
 /// Which Align button is on, and whether they are usable (only a stroke with a head can be aligned).
@@ -249,7 +249,7 @@ fn template_stroke_mut(p: &mut PaintDefaults) -> Option<&mut StrokeLayer> {
 /// Whether `a` and `b` differ in nothing but their fill, stroke and stroke weight, which a template of new art's own
 /// holds too.
 fn same_template(a: &PaintDefaults, b: &PaintDefaults) -> bool {
-    let mut a = PaintDefaults { fill: b.fill.clone(), stroke: b.stroke.clone(), stroke_width: b.stroke_width, ..a.clone() };
+    let mut a = PaintDefaults { fill: b.fill.clone(), stroke: b.stroke.clone(), places: b.places, stroke_width: b.stroke_width, ..a.clone() };
     if let (Some(st), Some(other)) = (template_stroke_mut(&mut a), b.appearance.as_ref().and_then(Appearance::stroke)) {
         st.width = other.width;
     }
@@ -273,6 +273,7 @@ fn restore_defaults(paint: &mut PaintDefaults, gesture: &SelectGesture) {
         *paint = PaintDefaults {
             fill: paint.fill.clone(),
             stroke: paint.stroke.clone(),
+            places: paint.places,
             stroke_width: paint.stroke_width,
             patterns: std::mem::take(&mut paint.patterns),
             ..before.clone()
@@ -904,7 +905,7 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, t
     } else {
         app.ui.stroke_panel.scale_gesture.held = None;
     }
-    let aligns: Vec<Entry<ArrowAlign>> = ARROW_ALIGN.iter().map(|(v, _, icon, tip)| Entry::new(*v, *tip).icon(IconId::new(icon))).collect();
+    let aligns: Vec<Entry<ArrowAlign>> = ARROW_ALIGN.iter().map(|(v, _, icon, tip)| Entry::new(*v, tl!(*tip)).icon(IconId::new(icon))).collect();
     let out = Field::new(tl!("Align"))
         .enabled(has_head)
         .show(ui, |ui, _| Segmented::new(tl!("Align"), Bind::given(arrow_align), &aligns).enabled(has_head).show(ui))

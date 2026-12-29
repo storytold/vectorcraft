@@ -117,7 +117,7 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, Node, Nod
 use vectorcraft_tools::addons::box3d::CustomShape;
 
 use super::wand::{fill_of, stroke_of};
-use super::{CommandSpec, Result, Session, bad, bool_or, checked_id, cmd, has_doc};
+use super::{CommandSpec, Result, Session, bad, checked_id, cmd, has_doc, recorded_switch_or};
 
 const C: &str = "select.globalEdit";
 const OPTIONS: &str = "select.globalEditOptions";
@@ -183,9 +183,9 @@ impl Options {
     /// These options with the ones `p` gives, checked against `d`'s artboards.
     fn with(&self, p: &Value, d: &Document, cmd: &str) -> Result<Self> {
         let mut o = self.clone();
-        o.appearance = bool_or(p, "appearance", o.appearance);
-        o.size = bool_or(p, "size", o.size);
-        o.include_canvas = bool_or(p, "includeCanvas", o.include_canvas);
+        o.appearance = recorded_switch_or(p, "appearance", o.appearance, cmd)?;
+        o.size = recorded_switch_or(p, "size", o.size, cmd)?;
+        o.include_canvas = recorded_switch_or(p, "includeCanvas", o.include_canvas, cmd)?;
         match p.get("artboards") {
             None | Some(Value::Null) => {}
             Some(Value::String(s)) if s.trim().is_empty() || s.trim().eq_ignore_ascii_case("all") => o.artboards = None,
@@ -227,6 +227,11 @@ pub struct Highlights {
 static NEXT_HIGHLIGHTS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 static NEXT_SESSION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// The revision of a new set of outlines the canvas shows, never given to another set.
+pub(crate) fn next_outlines_revision() -> u64 {
+    NEXT_HIGHLIGHTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// [`Highlights`] with no outline, shared so the frames that show none allocate nothing.
 static NO_HIGHLIGHTS: std::sync::LazyLock<std::sync::Arc<Highlights>> = std::sync::LazyLock::new(Default::default);
 
@@ -243,7 +248,7 @@ impl Highlights {
                 None => groups.push((color, vec![path])),
             }
         }
-        let revision = NEXT_HIGHLIGHTS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let revision = next_outlines_revision();
         std::sync::Arc::new(Highlights { revision, groups: groups.into_iter().map(|(c, paths)| (c, paths.into())).collect() })
     }
 
@@ -810,6 +815,17 @@ fn editable(d: &Document, id: NodeId) -> bool {
     d.ancestry(id).is_some_and(|a| a.iter().all(|i| d.node(*i).is_some_and(|n| n.visible && !n.locked && !n.is_template())))
 }
 
+/// Whether Global Edit gives the paints that an edit of object `id` changes to the matching objects,
+/// as [`propagate`] does: `id` is one of them or is in one, which holds a selected object now or
+/// holds `id` selected after the edit (`selects`).
+pub(crate) fn shares_paints(st: &crate::DocState, id: NodeId, selects: bool) -> bool {
+    st.global_edit.as_ref().is_some_and(|ge| {
+        let holders = st.doc.ancestry(id).unwrap_or_default();
+        let selected = |m: NodeId| selects || st.doc.node(m).is_some_and(|n| holds(n, &st.selection.objects));
+        ge.members.iter().any(|(m, _)| holders.contains(m) && selected(*m))
+    })
+}
+
 /// After the document of `st` was put back to an earlier one (Undo, Redo, a cancelled interaction
 /// or undo group, a failed or panicked command, a preview starting again, Discard Empty Type): the
 /// members it lacks (or no longer supports) leave the Global Edit, so that an object made later
@@ -873,6 +889,7 @@ impl Changed {
             check_outline(n, &model)?;
             // The stored shape goes with the outline it draws.
             CustomShape::copy_stored(&model, n);
+            vectorcraft_doc::shape_data::copy_stored(&model, n);
             n.kind = model.kind;
             n.bbox_angle = model.bbox_angle;
         }
@@ -990,7 +1007,21 @@ fn give_item(a: &AppearanceItem, b: &AppearanceItem, m: &AppearanceItem, n: &mut
     use AppearanceItem::{Fill, Stroke};
     match (a, b, m, n) {
         (Fill(a), Fill(b), Fill(m), Fill(n)) => {
-            let FillLayer { paint, opacity, blend, visible, effects, overprint, source_inks: _, plate_source: _, darkened: _, open: _ } = m;
+            let FillLayer {
+                paint,
+                opacity,
+                blend,
+                visible,
+                effects,
+                overprint,
+                source_inks: _,
+                mesh_inks: _,
+                mesh_source: _,
+                plate_source: _,
+                darkened: _,
+                open: _,
+                part: _,
+            } = m;
             give_fields!(a, b, n: paint, opacity, blend, visible, effects, overprint);
         }
         (Stroke(a), Stroke(b), Stroke(m), Stroke(n)) => give_stroke(a, b, m, n),
@@ -1003,6 +1034,7 @@ fn give_stroke(a: &StrokeLayer, b: &StrokeLayer, m: &StrokeLayer, n: &mut Stroke
         source_inks: _,
         plate_source: _,
         brush_placement: _,
+        measure_in_clip_fill: _,
         darkened: _,
         paint,
         width,
@@ -1309,8 +1341,9 @@ impl GiveContext<'_> {
         }
     }
 
+    /// The transform the command recorded for object `id`, scaled as an edit of a peer repeats it.
     fn recorded_transform(&self, id: NodeId) -> Option<(Affine, Scaling)> {
-        self.mesh_effect.transform(self.before, id)
+        self.mesh_effect.transform(self.before, id).map(|(xf, scaling)| (xf, scaling.for_edit()))
     }
 
     fn transform_in_peer_frame(&self, xf: Affine) -> Affine {
@@ -1726,9 +1759,9 @@ fn same_holder(a: &Node, b: &Node) -> bool {
     let Node { id, name, visible, locked, opacity, blend, isolate, knockout, knockout_shape, appearance, kind, bbox_angle, extras } = a;
     let kinds = match (kind, &b.kind) {
         (
-            NodeKind::Layer { color, template, printable, children: _, clip, preview, dim_images },
-            NodeKind::Layer { color: c, template: t, printable: p, children: _, clip: cl, preview: pv, dim_images: di },
-        ) => color == c && template == t && printable == p && clip == cl && preview == pv && dim_images == di,
+            NodeKind::Layer { color, template, printable, children: _, clip, preview, dim_images, dim_all_art },
+            NodeKind::Layer { color: c, template: t, printable: p, children: _, clip: cl, preview: pv, dim_images: di, dim_all_art: da },
+        ) => color == c && template == t && printable == p && clip == cl && preview == pv && dim_images == di && dim_all_art == da,
         (NodeKind::Group { children: _, clip }, NodeKind::Group { children: _, clip: c }) => clip == c,
         _ => false,
     };

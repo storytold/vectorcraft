@@ -59,7 +59,7 @@ pub(super) struct Bounds {
 
 impl Bounds {
     /// `None` when no pixel is covered.
-    fn new(px: &[[u8; 4]], w: usize, place: &Place) -> Option<Self> {
+    pub(super) fn new(px: &[[u8; 4]], w: usize, place: &Place) -> Option<Self> {
         let mut covered: Option<Rect> = None;
         for (y, row) in px.chunks_exact(w).enumerate() {
             let shown = |p: &[u8; 4]| p[3] > 0;
@@ -74,9 +74,22 @@ impl Bounds {
     }
 
     /// Does `q` lie in the bounds, beyond the pixels that their sides cut across?
-    fn holds(&self, q: Point) -> bool {
+    pub(super) fn holds(&self, q: Point) -> bool {
         let (d, inner) = (q - self.center, self.half - 0.9 * self.pixel);
         d.x.abs() <= inner.x && d.y.abs() <= inner.y
+    }
+
+    /// [`Self::holds`], but all of an object that is at most two pixels thick lies in them.
+    pub(super) fn encloses(&self, q: Point) -> bool {
+        let within = |d: f64, half: f64, pixel: f64| d.abs() <= if half < 0.9 * pixel { half + 0.1 * pixel } else { half - 0.9 * pixel };
+        let d = q - self.center;
+        within(d.x, self.half.x, self.pixel.x) && within(d.y, self.half.y, self.pixel.y)
+    }
+
+    /// Does `q` lie in the bounds, the outermost pixels included?
+    pub(super) fn reaches(&self, q: Point) -> bool {
+        let (d, outer) = (q - self.center, self.half + 0.1 * self.pixel);
+        d.x.abs() <= outer.x && d.y.abs() <= outer.y
     }
 
     /// The point nearest `q` in the bounds, `inset` pixels in from the outermost ones.
@@ -134,6 +147,18 @@ impl Field {
             })
             .collect();
         Self { v, w, h }
+    }
+
+    /// The tones that faint art would have if it covered fully: as if the coverage of its most opaque
+    /// pixel were all of it.
+    pub(super) fn covered_fully(mut self, px: &[[u8; 4]]) -> Self {
+        let cover = f32::from(px.iter().map(|p| p[3]).max().unwrap_or(255).max(1)) / 255.0;
+        if cover < 1.0 {
+            for v in &mut self.v {
+                *v = (1.0 - (1.0 - *v) / cover).max(0.0);
+            }
+        }
+        self
     }
 
     /// 1 where the value reaches `level`, else 0.

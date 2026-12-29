@@ -10,6 +10,7 @@ use vectorcraft_engine_base::{EngineError, Result};
 
 pub mod adopt;
 mod art;
+pub(crate) mod live_art;
 pub mod symbols;
 
 pub use art::{box_nodes, expand_read, group};

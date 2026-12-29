@@ -6,6 +6,7 @@ use craft::automation::{ControlRequest, Reply};
 
 use super::handle;
 use crate::{Services, VectorcraftApp};
+use vectorcraft_ui_dialogs::control::testing::{leave_out_unreadable_params, unreadable_absolute};
 
 include!("../tests/support/control/tests.rs");
 
@@ -294,19 +295,19 @@ fn an_absolute_path_outside_the_read_root_is_unreadable() {
     let roots = vectorcraft_engine::file_access::AutomationRoots::new(&[&base.join("in")], &[]).unwrap();
     let inside = base.join("in").join("a.svg").to_string_lossy().into_owned();
     vectorcraft_engine::file_access::confine(roots.as_ref(), || {
-        assert!(super::unreadable_absolute("/outside/root/x"));
-        assert!(super::unreadable_absolute("file:///outside/root/x"));
-        assert!(super::unreadable_absolute("FILE:///outside/root/x"));
-        assert!(super::unreadable_absolute("file://other-host/share/x"));
+        assert!(unreadable_absolute("/outside/root/x"));
+        assert!(unreadable_absolute("file:///outside/root/x"));
+        assert!(unreadable_absolute("FILE:///outside/root/x"));
+        assert!(unreadable_absolute("file://other-host/share/x"));
         let url = if inside.starts_with('/') { format!("File://{inside}") } else { format!("File:///{}", inside.replace('\\', "/")) };
-        assert!(!super::unreadable_absolute(&url), "{url}");
+        assert!(!unreadable_absolute(&url), "{url}");
         assert!(super::readable_value(&url), "{url}");
         let escaped = url.replacen("/in/a.svg", "/%69n/a.svg", 1);
-        assert!(!super::unreadable_absolute(&escaped) && super::readable_value(&escaped), "{escaped}");
-        assert!(super::unreadable_absolute("file:///outside%2Froot/x"));
-        assert!(!super::unreadable_absolute(""));
-        assert!(!super::unreadable_absolute("keep"));
-        assert!(!super::unreadable_absolute(&inside));
+        assert!(!unreadable_absolute(&escaped) && super::readable_value(&escaped), "{escaped}");
+        assert!(unreadable_absolute("file:///outside%2Froot/x"));
+        assert!(!unreadable_absolute(""));
+        assert!(!unreadable_absolute("keep"));
+        assert!(!unreadable_absolute(&inside));
     });
 }
 
@@ -323,7 +324,7 @@ fn a_spaced_absolute_path_outside_the_read_root_is_left_out() {
         assert!(super::unreadable_path_like(" /outside/root/x"));
         assert!(super::unreadable_path_like("\tfile:///outside/root/x "));
         assert!(!super::unreadable_path_like(&inside), "{inside}");
-        super::leave_out_unreadable_params(params.as_object_mut().unwrap(), vectorcraft_engine::cmd::ParamsPlace::top(None));
+        leave_out_unreadable_params(params.as_object_mut().unwrap(), vectorcraft_engine::cmd::ParamsPlace::top(None));
     });
     assert_eq!(params, json!({"keep": inside, "list": []}));
 }
@@ -350,11 +351,11 @@ fn an_empty_path_param_stays_under_a_read_root() {
 /// it.
 #[test]
 fn a_url_naming_another_host_stays_without_a_read_root() {
-    assert!(!super::unreadable_absolute("file://host/share/a.svg"));
+    assert!(!unreadable_absolute("file://host/share/a.svg"));
     assert!(super::readable_value("file://host/share/a.svg"));
     let mut params = json!({"path": "file://host/share/a.svg", "list": ["file://host/share/b.svg"]});
     let fields = params.as_object_mut().unwrap();
-    super::leave_out_unreadable_params(fields, vectorcraft_engine::cmd::ParamsPlace::top(None));
+    leave_out_unreadable_params(fields, vectorcraft_engine::cmd::ParamsPlace::top(None));
     assert_eq!(params, json!({"path": "file://host/share/a.svg", "list": ["file://host/share/b.svg"]}));
 }
 
@@ -384,7 +385,7 @@ fn recorded_steps_filter_only_unreadable_locations() {
             .iter()
             .map(|(id, params)| {
                 let mut params = params.clone();
-                super::leave_out_unreadable_params(params.as_object_mut().unwrap(), ParamsPlace::of(id));
+                leave_out_unreadable_params(params.as_object_mut().unwrap(), ParamsPlace::of(id));
                 params
             })
             .collect()
@@ -744,7 +745,7 @@ fn another_platforms_absolute_path_is_unreadable() {
     let path = r"C:\Users\someone\private.svg";
     let mut sent = Vec::new();
     vectorcraft_engine::file_access::confine(roots.as_ref(), || {
-        assert!(!super::readable(path) && super::unreadable_absolute(path));
+        assert!(!super::readable(path) && unreadable_absolute(path));
         super::sent_paths(&json!({"list": [path]}), &mut sent);
     });
     assert_eq!(sent, [(format!("loaded/{path}"), "loaded/private.svg".to_string())]);
@@ -1238,6 +1239,68 @@ fn invoking_construction_guide_angles_refuses_a_set_while_guides_are_off() {
     let r = input_request(&mut app, "ui.menu.invoke", json!({"command": id, "params": {"angles": "45° Angles"}}));
     assert_eq!(r["ok"], true, "{r}");
     assert_eq!(app.session.prefs.construction_angles, "45° Angles", "with Construction Guides on, the row sets the angles");
+}
+
+/// `ui.menu.invoke` of the row that asks for a rotation step opens its dialog, as a click on it does, and
+/// `engine.execute` reads the step. While the angle ticks are off, the row of their step is refused and Shift's opens.
+#[test]
+fn invoking_a_rotation_step_row_opens_its_dialog() {
+    use crate::menus::smart_guides::{SHIFT_STEP, TICK_STEP};
+    for (id, ticks, opens) in [(TICK_STEP, true, true), (TICK_STEP, false, false), (SHIFT_STEP, false, true)] {
+        let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+        app.run("prefs.set", json!({"key": "rotationAngleTicks", "value": ticks})).unwrap();
+        app.run(id, json!({"angle": 30})).unwrap();
+        let r = crate::testing::control_reply(&mut app, "engine.execute", json!({"command": id, "params": {}}));
+        assert_eq!(r["result"], json!({"angle": 30.0}), "{id}: {r}");
+        assert!(!dialog_open(&app), "{id}");
+        let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", json!({"command": id}));
+        assert_eq!(r["ok"], opens, "{id} with the ticks {ticks}: {r}");
+        assert_eq!(dialog_open(&app), opens, "{id} with the ticks {ticks}");
+        if !opens {
+            assert_eq!(r["error"], "turn on Angle Ticks While Rotating first");
+        }
+    }
+}
+
+/// The rotation step dialog rejects out-of-range angle values from automation and keeps its current value.
+#[test]
+fn setting_a_rotation_step_dialog_angle_out_of_range_is_refused() {
+    use crate::menus::smart_guides::SHIFT_STEP;
+    use crate::testing::control_reply;
+
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    app.run(SHIFT_STEP, json!({"angle": 22.5})).unwrap();
+    let r = control_reply(&mut app, "ui.menu.invoke", json!({"command": SHIFT_STEP}));
+    assert_eq!(r["ok"], true, "{r}");
+    for angle in [0, 181] {
+        let r = control_reply(&mut app, "ui.dialog.set", json!({"dialog": "top", "field": "angle", "value": angle}));
+        assert_eq!(r["ok"], false, "{r}");
+        assert!(r["error"].as_str().is_some_and(|error| error.starts_with(&format!("`angle` can't take {angle}"))), "{r}");
+        let dialog = crate::tests::picks::open_dialogs(&app).pop().expect("the rotation step dialog");
+        assert_eq!(dialog.fields.unwrap()["angle"], json!(22.5));
+    }
+}
+
+#[test]
+fn invoking_the_angle_tick_step_with_a_value_requires_angle_ticks() {
+    use crate::menus::smart_guides::TICK_STEP;
+
+    let mut app = crate::testing::windowed(VectorcraftApp::new(Session::new(), Services::default()));
+    app.session.prefs.rotation_angle_ticks = false;
+    app.session.prefs.rotation_tick_step = 15.0;
+    let params = json!({"command": TICK_STEP, "params": {"angle": 30}});
+
+    let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", params.clone());
+    assert_eq!(r["ok"], false, "{r}");
+    assert_eq!(r["error"], "turn on Angle Ticks While Rotating first");
+    assert_eq!(app.session.prefs.rotation_tick_step, 15.0);
+    assert!(!dialog_open(&app));
+
+    app.session.prefs.rotation_angle_ticks = true;
+    let r = crate::testing::control_reply(&mut app, "ui.menu.invoke", params);
+    assert_eq!(r["ok"], true, "{r}");
+    assert_eq!(app.session.prefs.rotation_tick_step, 30.0);
+    assert!(!dialog_open(&app));
 }
 
 #[test]

@@ -27,7 +27,8 @@ pub fn set_natural_size(d: &mut Document, name: &str, size: Option<(f64, f64)>) 
 /// appearance changes, stain and generated color, placed through its symbol's 9-slice
 /// guides when it has them. The art's bounding boxes turn with the instance's own box, so after
 /// Reset Bounding Box they stand as the instance's box does. The instance's opacity mask goes on
-/// the art or on a wrapper when the art already has a mask. The wrapper carries the instance's
+/// the art or on a wrapper when the art already has a mask, and so do its attributes. The art or the
+/// wrapper has the instance's mode in a compound shape ([`Node::stand_in_for`]). The wrapper carries the instance's
 /// compositing, object effects ([`vectorcraft_doc::symbol_overrides::art_effects`]) and box angle, and
 /// the text wrap options that the art has in the symbol.
 pub fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
@@ -45,6 +46,7 @@ pub fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
         || inst.blend != vectorcraft_color::BlendMode::Normal
         || !effects.is_empty()
         || (mask.is_some() && art.extras().mask.is_some())
+        || (inst.extras().attrs.is_some() && art.extras().attrs.is_some())
     {
         let wrap = art.extras_mut().wrap.take();
         let mut group = Node::group(d.alloc_id(), vec![Arc::new(art)]);
@@ -57,11 +59,15 @@ pub fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
         group.knockout = vectorcraft_doc::Knockout::Off;
         group.knockout_shape = inst.knockout_shape;
         group.extras_mut().mask = mask.clone();
+        group.stand_in_for(inst);
+        d.mark_clipping_replacement(&[inst.id], &mut group);
         return Some(group);
     }
     if let Some(mask) = mask {
         art.extras_mut().mask = Some(mask.clone());
     }
+    art.stand_in_for(inst);
+    d.mark_clipping_replacement(&[inst.id], &mut art);
     Some(art)
 }
 
@@ -88,7 +94,7 @@ pub fn take_instance_wrap(art: &mut Node, inst: &Node) {
 /// The placement estimate for instance `inst` in `d`: its
 /// symbol's object count with the art of its opacity masks, or
 /// [`vectorcraft_doc::NineSliceMap::most_placed`] when it is placed through 9-slice guides, plus
-/// a possible wrapper for instance compositing, effects or a mask, plus the
+/// a possible wrapper for instance compositing, effects, attributes or a mask, plus the
 /// art of the instance's opacity mask. 0 for any other object.
 pub fn expanded_bound(d: &Document, inst: &Node) -> u64 {
     let NodeKind::SymbolInstance { symbol, xf } = &inst.kind else { return 0 };
@@ -113,6 +119,12 @@ pub fn sampled_instance_stays_linked(n: &Node) -> bool {
 /// Is `n` in perspective, or does a fill or stroke of it have effects? Its art alone loses those.
 pub fn needs_live_instance(n: &Node) -> bool {
     n.projection().is_some() || n.appearance.items.iter().any(|item| item.visible() && item.effects().iter().any(|e| e.visible))
+}
+
+/// Does expanding a Repeat make art of the copies of symbol instance `n`? Those whose paints are
+/// sampled become art; `recolored` says that the Repeat samples them.
+pub fn sampling_makes_art(n: &Node, recolored: bool) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. }) && (recolored || n.extras().repeater_color.is_some()) && !needs_live_instance(n)
 }
 
 /// Bake sampled symbol paints into editable art at this node. Leave its children to
@@ -162,9 +174,10 @@ pub fn expands_as_drawn(inst: &Node) -> bool {
 /// ([`crate::analysis::instance_group_as_drawn`]). The estimate of what it makes
 /// ([`expanded_bound`]) comes off `left`, and so do the objects drawn art has past it: the copies of
 /// a Repeat and the outlines of type. The copies of raised members in drawn art keep their marks inside
-/// a compound shape or a Pathfinder effect ([`crate::intertwine::marks_around`]). → whether it was
-/// replaced; `None` when it does not fit.
-pub fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64) -> Result<Option<bool>> {
+/// a compound shape or a Pathfinder effect ([`crate::intertwine::marks_around`]). With `incomplete`, an
+/// instance stays when a geometry effect in the art drawn for it could not be applied in full, which
+/// `incomplete` is set for. → whether it was replaced; `None` when it does not fit.
+pub fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64, incomplete: Option<&mut bool>) -> Result<Option<bool>> {
     let Some(inst) = d.node(id).cloned() else { return Ok(Some(false)) };
     let bound = expanded_bound(d, &inst);
     let Some(rest) = left.checked_sub(bound) else { return Ok(None) };
@@ -174,7 +187,15 @@ pub fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64) -> Re
     }
     let faces = crate::analysis::shows_faces(d, &inst);
     let _marks = crate::intertwine::marks_around(d, id);
-    let Some((mut art, wrap_dropped)) = crate::instance_group_as_drawn(d, &inst, faces) else { return Ok(Some(false)) };
+    let draw = || crate::instance_group_as_drawn(d, &inst, faces);
+    let drawn = if let Some(incomplete) = incomplete {
+        let (drawn, failed) = vectorcraft_render::effects::noting_incomplete_effects(draw);
+        *incomplete = failed;
+        drawn.filter(|_| !failed)
+    } else {
+        draw()
+    };
+    let Some((mut art, wrap_dropped)) = drawn else { return Ok(Some(false)) };
     vectorcraft_render::effects::settle_object_pieces(d, &mut art, crate::in_clipping_path(d, id));
     let Some(rest) = left.checked_sub((art.count_with_masks() as u64).saturating_sub(bound)) else { return Ok(None) };
     *left = rest;
@@ -188,7 +209,7 @@ pub fn expand_drawn_instance(d: &mut Document, id: NodeId, left: &mut u64) -> Re
 /// ([`Node::clip_shapes`]). The art that a clip group in a clipping path clips is not in the
 /// clipping path, except in an envelope, which bends everything in a clipping path as part of the
 /// region ([`vectorcraft_doc::live::Hooks::clipping`]).
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, Eq, Hash, PartialEq)]
 pub struct InstanceClip {
     pub adds_nothing: bool,
     in_envelope: bool,
@@ -211,13 +232,25 @@ impl InstanceClip {
 
     /// The place of child `index` of `n`, which is at this place.
     pub fn child(self, n: &Node, index: usize) -> Self {
+        self.member(n, n.clipping_path_index() == Some(index))
+    }
+
+    /// The place of a member of `n`, which is at this place: of its clipping path (`is_clip`), or of
+    /// another one. For a loop over the members, which looks for the clipping path once.
+    pub fn member(self, n: &Node, is_clip: bool) -> Self {
         if matches!(n.kind, NodeKind::Envelope { .. }) {
             Self { in_envelope: true, ..self }
         } else if n.clips() {
-            Self { adds_nothing: index == 0 || (self.in_envelope && self.adds_nothing), ..self }
+            self.clipped_child(is_clip)
         } else {
             self
         }
+    }
+
+    /// The place of a member of a clip group at this place: of its clipping path (`is_clip`), or of
+    /// the art it clips.
+    pub fn clipped_child(self, is_clip: bool) -> Self {
+        Self { adds_nothing: is_clip || (self.in_envelope && self.adds_nothing), ..self }
     }
 }
 

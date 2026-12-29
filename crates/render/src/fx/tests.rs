@@ -7,7 +7,7 @@ use vectorcraft_doc::{Appearance, Document, Effect, Node};
 
 use super::{DRAG_PIXEL_BUDGET, Drawn, PIXEL_BUDGET, drag_scale, filter_region, filter_region_within, pan_margin};
 use crate::tests_fontchange::{fonts_steady, with_fonts_unchanged};
-use crate::{RenderOptions, Rendered, Renderer};
+use crate::{RenderOptions, Rendered, Renderer, effects};
 
 #[test]
 fn reusing_placed_document_inputs_keeps_the_host_inputs() {
@@ -401,6 +401,41 @@ fn the_tiles_of_a_picture_draw_an_effect_on_one_grid() {
     }
 }
 
+/// What earlier effects paint is kept only as far as the view needs it when all of it is over the
+/// budget. An Inner Glow around it doesn't take the edge of that part for an edge of the art, and
+/// shadows in it still fall from one another. Panning matches a fresh render of the new view.
+#[test]
+fn effects_after_others_draw_the_same_from_a_part_of_what_those_painted() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+
+    let blur = || ("blur.gaussian", json!({"radius": 1}));
+    let shadow = |x: f64| ("stylize.dropShadow", json!({"x": x, "y": 0, "blur": 0, "opacity": 100, "color": "#000000", "mode": "normal"}));
+    let glow = ("stylize.innerGlow", json!({"blur": 1, "opacity": 100, "color": "#ff0000", "mode": "normal"}));
+    let opts = RenderOptions { background: Some([255; 4]), ..Default::default() };
+    // The effects, the corner of the 10 pt square in view, and the pixels of the budget: more than the
+    // view's part of the raster takes, and less than all of it.
+    for (name, effects, corner, budget) in [
+        ("an inner glow on blurred art", vec![blur(), glow], (18.0, 45.0), 40_000.0),
+        ("a shadow of stacked shadows", vec![shadow(3.0), shadow(3.0), blur(), shadow(8.0)], (39.0, 45.0), 60_000.0),
+    ] {
+        let d = doc_with(Rect::new(14.0, 40.0, 34.0, 60.0), Color::BLACK, effects);
+        let view = Affine::scale(10.0) * Affine::translate((-corner.0, -corner.1));
+        let draw = |r: &mut Renderer, view| r.render(&d, 100, 100, view, &opts);
+        let whole = draw(&mut Renderer::new(), view);
+        let kept = PIXEL_CONTENT_BUDGET.replace(budget);
+        let mut renderer = Renderer::new();
+        let part = draw(&mut renderer, view);
+        let panned = view * Affine::translate((-2.0, 0.0));
+        let second = draw(&mut renderer, panned);
+        let fresh = draw(&mut Renderer::new(), panned);
+        PIXEL_CONTENT_BUDGET.set(kept);
+        assert!(whole.pixel(50, 50)[0] < 20, "{name}: the view shows ink");
+        let apart = whole.pixels.iter().zip(&part.pixels).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(apart <= Some(6), "{name}: {apart:?}");
+        assert!(second.pixels == fresh.pixels, "{name}: the panned view matches a fresh render");
+    }
+}
+
 /// A Brush Strokes filter looks across some of its raster's pixels whatever their size, and they are
 /// as wide in a small tile at the picture's edge as in a whole one: both draw at the same scale.
 #[test]
@@ -723,6 +758,69 @@ fn a_rasterize_image_drawn_in_bands_keeps_a_childs_shadow_continuous() {
             }
         }
     }
+}
+
+/// The bands of a Rasterize image each draw the group's blend, which counts once against the limit on
+/// the art that live objects make: a limit that the whole image fits in leaves out nothing.
+#[test]
+fn a_rasterize_image_drawn_in_bands_counts_its_live_art_once() {
+    use super::pixels::BAND_STACK_WORK;
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED, RASTERIZED_FROM_FRAME};
+    use vectorcraft_doc::NodeKind;
+    use vectorcraft_doc::live::{BlendSpacing, BlendSpec};
+
+    let mut d = Document::new(12.0, 12.0);
+    let keys = [1.0, 10.0].map(|x| {
+        let rect = Rect::new(x, 1.0, x + 1.0, 11.0);
+        Arc::new(Node::path(d.alloc_id(), shapes::rectangle(rect), Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+    });
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(6), ..Default::default() });
+    let blend = Arc::new(Node::new(d.alloc_id(), NodeKind::Blend { children: keys.to_vec(), spec }));
+    let mut group = Node::group(d.alloc_id(), vec![blend]);
+    let params = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 2400});
+    group.appearance.effects.push(Effect { id: "rasterize".into(), params, visible: true });
+    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+    let render = |made_art, rasterize_bands| {
+        let opts = RenderOptions { rasterize_bands, background: None, artboards: false, made_art, ..Default::default() };
+        let mut r = Renderer::new();
+        r.threads = 0;
+        r.set_stack_budget(10);
+        let image = r.render(&d, 400, 400, Affine::scale(400.0 / 12.0), &opts);
+        (image, r.made_drawn)
+    };
+    let (_, made) = render(None, true);
+    assert!(made > 0);
+    let left_out = crate::made_art_left_out();
+    let (before, budget) = (RASTERIZED.get(), RASTERIZE_BUDGET.replace(55_000.0));
+    let (all, _) = render(None, true);
+    let bands = RASTERIZED.get() - before;
+    let (limited, _) = render(Some(made), true);
+    RASTERIZE_BUDGET.set(budget);
+    assert!(bands > 2, "{bands} bands");
+    assert_eq!(crate::made_art_left_out(), left_out);
+    assert!(limited.pixels == all.pixels);
+
+    // The discarded bands draw the same limited art as the retry. Only the retry is counted.
+    let budget = RASTERIZE_BUDGET.replace(55_000.0);
+    let before = crate::made_art_left_out();
+    let (without_bands, _) = render(Some(made / 2), false);
+    let omitted = crate::made_art_left_out() - before;
+    // Bands that are kept leave out the same art, which counts once for all of them.
+    let before = crate::made_art_left_out();
+    render(Some(made / 2), true);
+    assert_eq!(crate::made_art_left_out() - before, omitted, "bands that are kept");
+    let before = crate::made_art_left_out();
+    let (draws, from_frame) = (RASTERIZED.get(), RASTERIZED_FROM_FRAME.get());
+    let band_work = BAND_STACK_WORK.replace(6);
+    let (rejected, _) = render(Some(made / 2), true);
+    BAND_STACK_WORK.set(band_work);
+    RASTERIZE_BUDGET.set(budget);
+    assert_eq!(RASTERIZED_FROM_FRAME.get() - from_frame, 1);
+    assert!(RASTERIZED.get() - draws > 1, "bands are drawn before the retry");
+    assert!(omitted > 0);
+    assert_eq!(crate::made_art_left_out() - before, omitted);
+    assert!(rejected.pixels == without_bands.pixels);
 }
 
 /// A drop shadow that reaches past its caster into Rasterize bands holding none of the caster
@@ -1747,6 +1845,26 @@ fn blur_glow_and_feather_soften() {
     assert_eq!(lum(feather.pixel(26, 50)), WHITE, "feather stays inside");
 }
 
+/// A blur of 1 pt shows at one pixel to the point, on the object and on its shadow: the pixels just
+/// outside the outline take some of the color and those just inside lose some.
+#[test]
+fn a_blur_of_one_point_shows_at_actual_size() {
+    let r = Rect::new(30.0, 30.0, 60.0, 60.0);
+    let shadow = |blur: f64| json!({"x": 20, "y": 0, "blur": blur, "opacity": 100, "mode": "normal", "color": "#000000"});
+    for (hard, soft, edge) in [
+        (vec![], vec![("blur.gaussian", json!({"radius": 1}))], 60),
+        (vec![("stylize.dropShadow", shadow(0.0))], vec![("stylize.dropShadow", shadow(1.0))], 80),
+    ] {
+        let what = soft[0].0;
+        let (hard, soft) = (render(&doc_with(r, Color::BLACK, hard)), render(&doc_with(r, Color::BLACK, soft)));
+        let beside = |img: &Rendered| (lum(img.pixel(edge - 1, 45)), lum(img.pixel(edge, 45)));
+        let (black, white) = beside(&hard);
+        assert!(black < 30 && white == WHITE, "{what}: a hard edge, {black} beside {white}");
+        let (inside, outside) = beside(&soft);
+        assert!(inside > black + 30 && outside < white - 30 && inside < outside, "{what}: {inside} inside and {outside} outside");
+    }
+}
+
 /// Feather fades the object out to nothing at its outline, with no hard edge left there, and in to
 /// the full object a radius inside it, darkening all the way in (#9761).
 #[test]
@@ -1775,6 +1893,129 @@ fn feather_fades_to_nothing_at_the_outline_on_a_coarse_grid() {
     assert!(row.windows(2).all(|w| w[1] <= w[0]), "it darkens all the way in: {row:?}");
 }
 
+/// In a supersampled export, the inner glow of a fill thinner than a pixel starts from the outline that
+/// clips it, also when it is drawn on a coarser grid: the fill is no wider there, so a glow from the
+/// center is no darker and one from the edge no lighter.
+#[test]
+fn the_inner_glow_of_a_thin_fill_is_cast_by_no_wider_a_shape_on_a_coarse_grid() {
+    use super::raster::FILTER_PIXEL_BUDGET;
+    let opts = RenderOptions { background: Some([255; 4]), precise: true, supersample: true, supersample_by: Some(2), ..Default::default() };
+    // How dark the glow makes the red fill, which lies evenly across two rows of the larger drawing.
+    let glow = |source: &str, budget: f64| {
+        let params = json!({"mode": "normal", "opacity": 100, "blur": 1, "color": "#000000", "source": source});
+        let d = doc_with(Rect::new(20.0, 49.9, 80.0, 50.1), Color::rgb(1.0, 0.0, 0.0), vec![("stylize.innerGlow", params)]);
+        let kept = FILTER_PIXEL_BUDGET.replace(budget);
+        let r = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+        FILTER_PIXEL_BUDGET.set(kept);
+        (45..55).map(|y| 255 - i32::from(r.pixel(50, y)[0])).sum::<i32>()
+    };
+    let (full, coarse) = (glow("center", PIXEL_BUDGET), glow("center", 100.0));
+    assert!(coarse > 0 && coarse <= full, "from the center: {coarse} on the coarse grid, {full} at full size");
+    let (full, coarse) = (glow("edge", PIXEL_BUDGET), glow("edge", 100.0));
+    assert!(full > 0 && coarse >= full, "from the edge: {coarse} on the coarse grid, {full} at full size");
+}
+
+/// The clipping mask of a Rasterize that draws on the pixels of a supersampled export, its image being too
+/// large for pixels of its own, keeps a fill thinner than one of them.
+#[test]
+fn the_clipping_mask_of_rasterize_keeps_a_thin_fill_on_the_pixels_of_an_export() {
+    use super::raster::RASTERIZE_BUDGET;
+    let opts = RenderOptions {
+        background: Some([255; 4]),
+        precise: true,
+        supersample: true,
+        supersample_by: Some(2),
+        rasterize_bands: false,
+        ..Default::default()
+    };
+    let params = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 144, "clippingMask": true});
+    let d = doc_with(Rect::new(20.0, 49.9, 80.0, 50.1), Color::BLACK, vec![("rasterize", params)]);
+    let kept = RASTERIZE_BUDGET.replace(1.0);
+    let r = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+    RASTERIZE_BUDGET.set(kept);
+    let ink: u32 = (45..55).map(|y| WHITE - lum(r.pixel(50, y))).sum();
+    assert!(ink > 0 && ink <= WHITE, "a line no thicker than a pixel: {ink}");
+}
+
+/// Feather's wide fade is clear at the outline and full past its radius, keeps less in a corner than
+/// beside a straight side, and is the same in a raster cropped to the view.
+#[test]
+fn a_wide_feather_fades_corners_more_than_sides_in_and_out_of_a_crop() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+    let doc =
+        |radius: f64| doc_with(Rect::new(20.0, 20.0, 80.0, 80.0), Color::BLACK, vec![("stylize.feather", json!({"radius": radius, "wide": true}))]);
+    let feather = render(&doc(10.0));
+    let row: Vec<u32> = (20..=50).map(|x| lum(feather.pixel(x, 50))).collect();
+    assert!(row[0] > WHITE * 9 / 10, "the pixel on the outline is nearly clear: {row:?}");
+    assert!(row[15] < WHITE / 20, "one and a half radii in, the object is solid: {row:?}");
+    assert!(row.windows(2).all(|w| w[1] <= w[0]), "it darkens all the way in: {row:?}");
+    let (side, corner) = (lum(feather.pixel(30, 50)), lum(feather.pixel(30, 30)));
+    assert!(corner > side + WHITE / 10, "a radius in from a side {side}, from both sides of a corner {corner}");
+
+    let (d, opts) = (doc(4.0), RenderOptions { background: None, artboards: false, ..Default::default() });
+    let whole = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts);
+    // The raster of the whole square takes more pixels than this, and that of the view less.
+    let budget = PIXEL_CONTENT_BUDGET.replace(3000.0);
+    let cropped = Renderer::new().render(&d, 20, 20, Affine::translate((-20.0, -40.0)), &opts);
+    PIXEL_CONTENT_BUDGET.set(budget);
+    for (x, y) in (0..20).flat_map(|x| (0..20).map(move |y| (x, y))) {
+        let (seen, all) = (cropped.pixel(x, y)[3], whole.pixel(x + 20, y + 40)[3]);
+        assert!(seen.abs_diff(all) <= 1, "({x}, {y}): {seen} in the crop and {all} in the whole raster");
+    }
+}
+
+/// Feather's wide fade keeps the edge between a fill and its stroke sharp past the fade, where the
+/// other fade blurs the two together.
+#[test]
+fn a_wide_feather_leaves_the_art_inside_it_sharp() {
+    let beside = |effects: Vec<(&str, serde_json::Value)>| {
+        let mut d = doc_with(Rect::new(20.0, 20.0, 80.0, 80.0), Color::BLACK, effects);
+        let id = d.layers[0].children().unwrap()[0].id;
+        // The stroke reaches from 10 to 30, and the fill shows from there.
+        d.node_mut(id)
+            .unwrap()
+            .appearance
+            .items
+            .push(vectorcraft_doc::AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)), 20.0)));
+        let img = render(&d);
+        [img.pixel(29, 50), img.pixel(30, 50)]
+    };
+    let plain = beside(vec![]);
+    assert_eq!(plain, [[255, 0, 0, 255], [0, 0, 0, 255]]);
+    assert_eq!(beside(vec![("stylize.feather", json!({"radius": 4, "wide": true}))]), plain);
+    assert_ne!(beside(vec![("stylize.feather", json!({"radius": 4}))]), plain);
+}
+
+/// A group of a symbol instance has no outline to fade from, so both fades blur its art alike.
+#[test]
+fn a_wide_feather_blurs_art_without_an_outline() {
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    let mut d = Document::new(100.0, 100.0);
+    let art = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(30.0, 30.0, 70.0, 70.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    d.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: Arc::new(art) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+    // The group draws its symbol instance, which contributes no path to the group's outline.
+    let group = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+    let id = group.id;
+    d.insert(Some(d.layers[0].id), 0, group).unwrap();
+    let sharp = render(&d);
+    let mut feather = |wide| {
+        d.node_mut(id).unwrap().appearance.effects =
+            vec![Effect { id: "stylize.feather".into(), params: json!({"radius": 8, "wide": wide}), visible: true }];
+        render(&d)
+    };
+    let plain = feather(false);
+    let wide = feather(true);
+    let edge = lum(plain.pixel(30, 50));
+    assert!(lum(sharp.pixel(30, 50)) < edge && edge < WHITE, "Feather softens the square's edge: {edge}");
+    assert_eq!(wide.pixels, plain.pixels);
+}
+
 /// Feather on a stroke that scatters a clip group fades a faint patch of the art as it fades an
 /// opaque one, also where the raster is cropped to a view that leaves the opaque patch out.
 #[test]
@@ -1799,29 +2040,31 @@ fn feather_fades_faint_brush_art_like_opaque_art_in_and_out_of_a_crop() {
     lib.push(vectorcraft_brush::Brush { name: "Patches".into(), kind: vectorcraft_brush::BrushKind::Scatter(scatter) });
     vectorcraft_brush::store(&mut d, &lib);
     let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
-    let st = ap.stroke_mut().unwrap();
-    st.brush = Some("Patches".into());
-    st.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 4}), visible: true });
-    // As long as the art is wide, so one copy lies at the middle of the line: the opaque patch is at
-    // x 60 to 90 pt and the faint one at 110 to 140 pt, both at y 30 to 70 pt.
+    ap.stroke_mut().unwrap().brush = Some("Patches".into());
+    // The line is as long as the art is wide, so one copy lies at the middle. The opaque patch is
+    // at x 60 to 90 pt and the faint one at 110 to 140 pt, both at y 30 to 70 pt.
     let line = Node::path(d.alloc_id(), shapes::line(Point::new(60.0, 50.0), Point::new(140.0, 50.0)), ap);
+    let id = line.id;
     d.insert(Some(d.layers[0].id), 0, line).unwrap();
     let opts = RenderOptions { background: None, artboards: false, ..Default::default() };
 
-    let whole = Renderer::new().render(&d, 200, 100, Affine::IDENTITY, &opts);
-    assert!(whole.pixel(75, 50)[3] > 250, "the opaque patch is solid in the middle: {:?}", whole.pixel(75, 50));
-    for x in 60..90 {
-        let (opaque, faint) = (whole.pixel(x, 50)[3], whole.pixel(x + 50, 50)[3]);
-        assert!((f64::from(opaque) / 4.0 - f64::from(faint)).abs() <= 2.0, "x {x}: {opaque} and {faint}");
-    }
+    for (fade, params) in [("plain", json!({"radius": 4})), ("wide", json!({"radius": 4, "wide": true}))] {
+        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().effects = vec![Effect { id: "stylize.feather".into(), params, visible: true }];
+        let whole = Renderer::new().render(&d, 200, 100, Affine::IDENTITY, &opts);
+        assert!(whole.pixel(75, 50)[3] > 250, "{fade}: the opaque patch is solid in the middle: {:?}", whole.pixel(75, 50));
+        for x in 60..90 {
+            let (opaque, faint) = (whole.pixel(x, 50)[3], whole.pixel(x + 50, 50)[3]);
+            assert!((f64::from(opaque) / 4.0 - f64::from(faint)).abs() <= 2.0, "{fade}, x {x}: {opaque} and {faint}");
+        }
 
-    // The raster of all of the art takes more pixels than this, and that of the view less.
-    let budget = PIXEL_CONTENT_BUDGET.replace(3000.0);
-    let cropped = Renderer::new().render(&d, 40, 50, Affine::translate((-105.0, -25.0)), &opts);
-    PIXEL_CONTENT_BUDGET.set(budget);
-    for (x, y) in (0..40).flat_map(|x| (0..50).map(move |y| (x, y))) {
-        let (seen, all) = (cropped.pixel(x, y)[3], whole.pixel(x + 105, y + 25)[3]);
-        assert!(seen.abs_diff(all) <= 1, "({x}, {y}): {seen} in the crop and {all} in the whole raster");
+        // The pixel budget fits the cropped raster at full resolution.
+        let budget = PIXEL_CONTENT_BUDGET.replace(3000.0);
+        let cropped = Renderer::new().render(&d, 40, 50, Affine::translate((-105.0, -25.0)), &opts);
+        PIXEL_CONTENT_BUDGET.set(budget);
+        for (x, y) in (0..40).flat_map(|x| (0..50).map(move |y| (x, y))) {
+            let (seen, all) = (cropped.pixel(x, y)[3], whole.pixel(x + 105, y + 25)[3]);
+            assert!(seen.abs_diff(all) <= 1, "{fade}, ({x}, {y}): {seen} in the crop and {all} in the whole raster");
+        }
     }
 }
 
@@ -1869,6 +2112,27 @@ fn stroke_row_filters_build_only_the_outlines_their_effects_need() {
         expected.push((effect, usize::from(needs_outline), usize::from(needs_outline)));
     }
     assert_eq!(actual, expected);
+}
+
+/// The copies of a stroke's clipped image are cut to one outline of the stroke, made once.
+#[test]
+fn the_copies_of_a_strokes_clipped_image_share_its_outline() {
+    let outlines = |copies: u32| {
+        let mut doc = doc_with(Rect::new(10.0, 10.0, 30.0, 30.0), Color::BLACK, vec![]);
+        let id = doc.layers[0].children().unwrap()[0].id;
+        let appearance = &mut doc.node_mut(id).unwrap().appearance;
+        *appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 7.0).into();
+        let raster = json!({"useDocumentResolution": true, "background": "transparent", "clippingMask": true});
+        for (id, params) in [("rasterize", raster), ("distort.transform", json!({"moveH": 8, "copies": copies}))] {
+            appearance.stroke_mut().unwrap().effects.push(Effect { id: id.into(), params, visible: true });
+        }
+        let mut renderer = Renderer::new();
+        renderer.threads = 1;
+        let before = super::pixels::stroke_row_outlines();
+        renderer.render(&doc, 100, 100, Affine::IDENTITY, &RenderOptions::default());
+        super::pixels::stroke_row_outlines() - before
+    };
+    assert_eq!([1, 5].map(outlines), [1, 1]);
 }
 
 #[test]
@@ -2607,10 +2871,10 @@ fn the_boxes_of_objects_with_hidden_guides_are_swept_as_they_double() {
     assert_eq!((r.shown_bounds.len(), r.shown_kept), (100, 100));
 }
 
-/// A renderer checks the brush library between frames only once it has measured 3D art, and again
-/// only after measuring 3D art since the library last changed.
+/// A renderer checks the brush library between frames only once it has measured 3D art or a brushed
+/// stroke, and again only after measuring one since the library last changed.
 #[test]
-fn the_brush_library_is_checked_only_after_3d_art_is_measured() {
+fn the_brush_library_is_checked_only_after_3d_art_or_a_brushed_stroke_is_measured() {
     let mut d = doc_with(Rect::new(30.0, 30.0, 60.0, 60.0), Color::BLACK, vec![]);
     let mut r = Renderer::new();
     r.render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default());
@@ -2625,6 +2889,45 @@ fn the_brush_library_is_checked_only_after_3d_art_is_measured() {
     vectorcraft_brush::store(&mut d, &lib);
     r.check_symbols(&d);
     assert_eq!(r.brush_library, None);
+    // A brushed stroke is measured by its brush.
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    d.node_mut(id).unwrap().appearance = look.clone().into();
+    r.render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default());
+    assert_eq!(r.brush_library, None);
+    look.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+    d.node_mut(id).unwrap().appearance = look.into();
+    r.render(&d, 100, 100, Affine::IDENTITY, &RenderOptions::default());
+    assert!(r.brush_library.is_some());
+}
+
+/// A path whose art brush shows a symbol is measured again when the symbol's art changes: the bounds
+/// a renderer keeps leave the room of the symbol's new art.
+#[test]
+fn a_brush_that_shows_a_symbol_is_measured_again_when_the_symbol_changes() {
+    let dot = |half: f64| {
+        let square = shapes::rectangle(Rect::new(-5.0, -half, 5.0, half));
+        Arc::new(Node::path(vectorcraft_doc::NodeId(0), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+    };
+    let mut d = Document::new(100.0, 100.0);
+    d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Dot".into(), art: dot(5.0) });
+    let art = Node::new(vectorcraft_doc::NodeId(0), vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+    let kind = vectorcraft_brush::BrushKind::Art(vectorcraft_brush::ArtBrush { art, ..Default::default() });
+    vectorcraft_brush::store(&mut d, &[vectorcraft_brush::Brush { name: "Dots".into(), kind }]);
+    let mut n = Node::path(
+        d.alloc_id(),
+        shapes::line((140.0, 20.0).into(), (140.0, 80.0).into()),
+        Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0),
+    );
+    n.appearance.stroke_mut().unwrap().brush = Some("Dots".into());
+    let n = Arc::new(n);
+    let mut r = Renderer::new();
+    r.check_symbols(&d);
+    let before = r.bounds_of(&d.symbol_boxes(), &n).unwrap();
+    d.symbols[0].art = dot(100.0);
+    r.check_symbols(&d);
+    let fresh = Renderer::new().bounds_of(&d.symbol_boxes(), &n).unwrap();
+    assert!(fresh.x0 < before.x0, "the room of the taller art: {before:?}, then {fresh:?}");
+    assert_eq!(r.bounds_of(&d.symbol_boxes(), &n), Some(fresh));
 }
 
 /// An object whose 3D effect builds nothing (Revolve on a group's fill) is measured by the renderer
@@ -2758,7 +3061,7 @@ fn a_pass_measures_brushed_art_as_exports_do() {
     let n = d.layers[0].children().unwrap()[0].clone();
     let rect = Rect::new(0.0, 0.0, 100.0, 100.0);
     assert_eq!(Renderer::new().art_bounds_on(&d, rect), crate::encode::art_bounds_on(&d, rect));
-    let symbols = d.symbol_boxes().with_brush_art();
+    let symbols = d.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach);
     assert_eq!(Renderer::new().effect_bounds(&symbols, &n), crate::effect_bounds(&symbols, &n));
 }
 
@@ -2786,6 +3089,39 @@ fn a_3d_objects_wider_brush_is_drawn_where_it_reaches() {
     let fresh = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixels;
     assert!(fresh.iter().any(|c| *c < 128), "the wider brush reaches into the view");
     assert!(drawn == fresh, "as a new renderer draws it");
+}
+
+/// A line 40 pt right of the view with a 1 pt stroke that a 100 pt nib paints is drawn where the nib
+/// reaches into the view, on its own and as a symbol's art: by a new renderer, and by one that
+/// measured it with a 3 pt nib before.
+#[test]
+fn a_line_off_the_view_is_drawn_where_its_wide_brush_reaches() {
+    for instanced in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let mut ap = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        ap.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        let mut n = Node::path(d.alloc_id(), shapes::line((140.0, 20.0).into(), (140.0, 80.0).into()), ap);
+        if instanced {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Nib".into(), art: Arc::new(n) });
+            n = Node::new(d.alloc_id(), vectorcraft_doc::NodeKind::SymbolInstance { symbol: "Nib".into(), xf: Affine::IDENTITY });
+        }
+        let l = d.layers[0].id;
+        d.insert(Some(l), 0, n).unwrap();
+        let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+        let mut r = Renderer::new();
+        let before = r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixels;
+        assert!(!before.iter().any(|c| *c < 128), "the 3 pt nib stays off the view");
+        let mut lib = vectorcraft_brush::library(&d);
+        let round = lib.iter_mut().find(|b| b.name == "3 pt. Round").unwrap();
+        if let vectorcraft_brush::BrushKind::Calligraphic(c) = &mut round.kind {
+            c.size = 100.0;
+        }
+        vectorcraft_brush::store(&mut d, &lib);
+        let drawn = r.render(&d, 100, 100, Affine::IDENTITY, &opts).pixels;
+        let fresh = Renderer::new().render(&d, 100, 100, Affine::IDENTITY, &opts).pixels;
+        assert!(fresh.iter().any(|c| *c < 128), "instance {instanced}: the 100 pt nib reaches into the view");
+        assert!(drawn == fresh, "instance {instanced}: as a new renderer draws it");
+    }
 }
 
 /// A 20 pt square at `x` with a fill-level 3D effect, a brushed stroke and Rasterize, in a 100 pt
@@ -2871,6 +3207,128 @@ fn a_group_with_a_hidden_member_is_measured_once_a_pass() {
     }
 }
 
+/// A geometry effect that can't be applied on the art of an opacity mask fails a render that requires
+/// whole effects, also when that art is hidden, which the mask still draws, but not at 0% opacity.
+#[test]
+fn mask_art_at_no_opacity_does_not_fail_a_render_that_requires_whole_effects() {
+    for (visible, opacity, fails) in [(true, 1.0, true), (false, 1.0, true), (true, 0.0, false), (false, 0.0, false)] {
+        let mut d = doc_with(Rect::new(10.0, 10.0, 40.0, 40.0), Color::BLACK, vec![]);
+        let n = d.layers[0].children().unwrap()[0].clone();
+        let mut art = Node { id: d.alloc_id(), visible, opacity, ..(*n).clone() };
+        art.appearance.effects.push(Effect { id: "plugin.test.render.absent".into(), params: json!({}), visible: true });
+        let mut mask = vectorcraft_doc::OpacityMask::new(art, false);
+        mask.invert = true;
+        d.node_mut(n.id).unwrap().extras_mut().mask = Some(Box::new(mask));
+        let drawn = crate::effects::try_whole_effects(|| Renderer::new().render_region(&d, Rect::new(0.0, 0.0, 50.0, 50.0), 1.0, false).pixels.len());
+        assert_eq!(drawn.is_err(), fails, "visible: {visible}, opacity: {opacity}");
+    }
+}
+
+/// A geometry effect that can't be applied on a clipping path fails a render that requires whole
+/// effects when the path clips art that draws, paints something itself or is in a knockout group.
+#[test]
+fn an_unused_clipping_path_does_not_fail_a_render_that_requires_whole_effects() {
+    use vectorcraft_doc::Knockout;
+
+    let region = Rect::new(0.0, 0.0, 50.0, 50.0);
+    let bounds = Rect::new(10.0, 10.0, 40.0, 40.0);
+    let cases = [
+        ("shown", true, 1.0, false, Knockout::Off, true),
+        ("hidden", false, 1.0, false, Knockout::Off, false),
+        ("transparent", true, 0.0, false, Knockout::Off, false),
+        ("nested shown", true, 1.0, false, Knockout::Off, true),
+        ("nested hidden", false, 1.0, false, Knockout::Off, false),
+        ("nested transparent", true, 0.0, false, Knockout::Off, false),
+        ("nested knockout", true, 0.0, false, Knockout::Off, true),
+        ("nested knockout by opacity", true, 0.0, false, Knockout::Off, false),
+        ("nested group paint", true, 0.0, false, Knockout::Off, true),
+        ("unpainted", true, 1.0, false, Knockout::Off, false),
+        ("nested unpainted", true, 1.0, false, Knockout::Off, false),
+        ("clear fill", true, 1.0, false, Knockout::Off, false),
+        ("nested clear fill", true, 1.0, false, Knockout::Off, false),
+        ("blurred clear fill", true, 1.0, false, Knockout::Off, false),
+        ("blurred path with a clear fill", true, 1.0, false, Knockout::Off, false),
+        ("clear fill on white", true, 1.0, false, Knockout::Off, true),
+        ("knockout of a clear fill", true, 1.0, false, Knockout::On, true),
+        ("unpainted in a painted clip", true, 1.0, true, Knockout::Off, true),
+        ("painted clip", false, 1.0, true, Knockout::Off, true),
+        ("hidden painted clip", false, 1.0, true, Knockout::Off, false),
+        ("stroked clip at 0% opacity", false, 1.0, true, Knockout::Off, false),
+        ("knockout", true, 0.0, false, Knockout::On, true),
+    ];
+    for (case, visible, opacity, painted, knockout, fails) in cases {
+        let mut d = doc_with(bounds, Color::BLACK, vec![]);
+        let member = d.layers[0].children().unwrap()[0].id;
+        let mut art = Arc::unwrap_or_clone(d.remove(member).unwrap());
+        (art.visible, art.opacity) = (visible, opacity);
+        if case.contains("unpainted") {
+            art.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+        }
+        if case.contains("clear fill") {
+            let blur = Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true };
+            if case.starts_with("blurred path") {
+                art.appearance.effects.push(blur.clone());
+            }
+            let fill = art.appearance.fill_mut().unwrap();
+            fill.opacity = 0.0;
+            if case == "blurred clear fill" {
+                fill.effects.push(blur);
+            } else if case.ends_with("on white") {
+                fill.effects.push(Effect { id: crate::effects::RASTERIZE.into(), params: json!({"background": "white"}), visible: true });
+            }
+        }
+        art.knockout_shape = case.ends_with("knockout by opacity");
+        if case.starts_with("nested") {
+            art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+            if case.starts_with("nested knockout") {
+                art.knockout = Knockout::On;
+            } else if case == "nested group paint" {
+                art.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+            }
+        }
+        let paint = if painted { Paint::solid(Color::BLACK) } else { Paint::None };
+        let looks = if case.starts_with("stroked") { Appearance::basic(Paint::None, paint, 2.0) } else { Appearance::basic(paint, Paint::None, 0.0) };
+        let mut clip = Node::path(d.alloc_id(), shapes::rectangle(bounds), looks);
+        clip.set_clipping_path(true);
+        clip.visible = !case.starts_with("hidden painted");
+        clip.opacity = if case.ends_with("0% opacity") { 0.0 } else { 1.0 };
+        clip.appearance.effects.push(Effect { id: "plugin.test.render.absent".into(), params: json!({}), visible: true });
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(art)]);
+        group.set_clips(true);
+        group.knockout = knockout;
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+        let drawn = crate::effects::try_whole_effects(|| Renderer::new().render_region(&d, region, 1.0, false));
+        assert_eq!(drawn.is_err(), fails, "{case}");
+    }
+}
+
+/// A geometry effect that can't be applied on a member at 0% opacity counts in a knockout group, where
+/// its shape removes the art below it, and in no other group, for the bounds of the group as well.
+#[test]
+fn a_transparent_member_only_requires_whole_effects_in_a_knockout_group() {
+    use vectorcraft_doc::Knockout;
+
+    let region = Rect::new(0.0, 0.0, 50.0, 50.0);
+    for (knockout, fails) in [(Knockout::Off, false), (Knockout::On, true)] {
+        let mut d = doc_with(Rect::new(10.0, 10.0, 40.0, 40.0), Color::BLACK, vec![]);
+        let member = d.layers[0].children().unwrap()[0].id;
+        let shown = d.remove(member).unwrap();
+        let mut clear = Node { id: d.alloc_id(), opacity: 0.0, ..(*shown).clone() };
+        clear.appearance.effects.push(Effect { id: "plugin.test.render.absent".into(), params: json!({}), visible: true });
+        let mut group = Node::group(d.alloc_id(), vec![shown, Arc::new(clear)]);
+        group.knockout = knockout;
+        let measured = crate::effects::try_whole_effects(|| Renderer::new().bounds_of(&d.symbol_boxes(), &Arc::new(group.clone())));
+        assert_eq!(measured.is_err(), fails, "bounds with {knockout:?}");
+        let measured = crate::effects::try_whole_effects(|| super::cull_bounds(&d.symbol_boxes(), &group));
+        assert_eq!(measured.is_err(), fails, "direct cull bounds with {knockout:?}");
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+        let drawn = crate::effects::try_whole_effects(|| Renderer::new().render_region(&d, region, 1.0, false));
+        assert_eq!(drawn.is_err(), fails, "{knockout:?}");
+    }
+}
+
 /// Art made again for an object, after what it read from outside it changed, takes the place of
 /// the art held for it, and of its bytes.
 #[test]
@@ -2942,10 +3400,11 @@ fn photoshop_filters_draw_and_follow_a_pan_from_the_cache() {
     let a = r.render(&d, 100, 100, Affine::IDENTITY, &opts);
     assert!(lum(a.pixel(31, 31)) > 60, "the spin softens the corners: {:?}", a.pixel(31, 31));
     assert_eq!(lum(a.pixel(50, 50)), 0, "the centre stays");
-    assert!(lum(a.pixel(50, 28)) < WHITE, "turned corners reach past the sides");
+    // The corners pass here for a third of the spin, so at least one of Draft's four samples meets them.
+    assert!(lum(a.pixel(62, 28)) < WHITE, "turned corners reach past the sides");
     // Panned: the cached raster moves with the view.
     let b = r.render(&d, 100, 100, Affine::translate((10.0, 3.0)), &opts);
-    for (x, y) in [(31, 31), (50, 28), (69, 50), (40, 66)] {
+    for (x, y) in [(31, 31), (62, 28), (69, 50), (40, 66)] {
         assert_eq!(a.pixel(x, y), b.pixel(x + 10, y + 3), "({x}, {y})");
     }
     // A fresh renderer draws the panned view the same.
@@ -3226,7 +3685,7 @@ fn moved_rasters_name_the_image_there_was_no_room_to_decode_now() {
     let shadow = ("stylize.dropShadow", json!({"x": 4, "y": 3, "blur": 2}));
     let blur = ("blur.gaussian", json!({"radius": 2.0}));
     let _fonts = fonts_steady();
-    for effects in [vec![shadow.clone()], vec![blur.clone()], vec![shadow, blur]] {
+    for effects in [vec![shadow.clone()], vec![blur.clone()], vec![blur, shadow]] {
         let mut before = base.clone();
         before.node_mut(group_id).unwrap().appearance.effects =
             effects.iter().map(|(id, params)| Effect { id: (*id).into(), params: params.clone(), visible: true }).collect();
@@ -3244,9 +3703,12 @@ fn moved_rasters_name_the_image_there_was_no_room_to_decode_now() {
                 })
             })
         });
-        let (count, names) = (effects.len(), effects.iter().map(|(id, _)| *id).collect::<Vec<_>>());
+        let count = effects.len();
+        // A shadow after the blur falls from an image of the blurred content, made when it moves.
+        let making = if count == 1 { 1 } else { 3 };
+        let names = effects.iter().map(|(id, _)| *id).collect::<Vec<_>>();
         assert_eq!(frames[0], (0, true, false), "{names:?}: the first frame names its image");
-        assert_eq!(frames[1], (count, false, true), "{names:?}: the frame that moves the rasters names the new image only");
+        assert_eq!(frames[1], (making, false, true), "{names:?}: the frame that moves the rasters names the new image only");
         assert_eq!(frames[2], (count, false, true), "{names:?}: and so does the next frame");
     }
 }
@@ -3615,14 +4077,18 @@ fn a_rasterize_band_with_a_reduced_filter_falls_back_to_the_frame() {
         let content = Content {
             node: &node,
             owner: None,
+            instance: None,
             cache: None,
             reach: rect,
             object: rect,
             outline: None,
+            letters: None,
             loose: false,
             bounds: None,
             kept: None,
             split: None,
+            blend: Default::default(),
+            part: Default::default(),
         };
         let chain = [RasterFx::Rasterize(effect)];
         let mut r = Renderer::new();
@@ -3669,14 +4135,18 @@ fn a_rasterize_band_with_reduced_pixel_content_falls_back_to_the_frame() {
         let content = Content {
             node: &node,
             owner: None,
+            instance: None,
             cache: Some(0),
             reach: rect,
             object: rect,
             outline: None,
+            letters: None,
             loose: false,
             bounds: None,
             kept: None,
             split: None,
+            blend: Default::default(),
+            part: Default::default(),
         };
         let child = Content { cache: None, ..content };
         let outer = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(144.0), ..effect })];
@@ -3731,14 +4201,18 @@ fn a_rasterize_band_with_reduced_croppable_pixel_content_falls_back_to_the_frame
         let content = Content {
             node: &node,
             owner: None,
+            instance: None,
             cache: None,
             reach: rect,
             object: rect,
             outline: None,
+            letters: None,
             loose: false,
             bounds: None,
             kept: None,
             split: None,
+            blend: Default::default(),
+            part: Default::default(),
         };
         let blur_rect = Rect::new(3.0, 3.0, 9.0, 5.5);
         let child = Content { reach: blur_rect, object: blur_rect, ..content };
@@ -3773,14 +4247,18 @@ fn a_rasterize_band_with_a_reduced_cropped_shadow_falls_back_to_the_frame() {
         let content = Content {
             node: &node,
             owner: None,
+            instance: None,
             cache: None,
             reach: rect,
             object: rect,
             outline: None,
+            letters: None,
             loose: false,
             bounds: None,
             kept: None,
             split: None,
+            blend: Default::default(),
+            part: Default::default(),
         };
         let child = Content { cache: Some(0), ..content };
         let outer = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(144.0), ..effect })];
@@ -3829,14 +4307,18 @@ fn a_rasterize_band_that_exceeds_the_group_offscreen_budget_falls_back_to_the_fr
         let content = Content {
             node: &art,
             owner: None,
+            instance: None,
             cache: Some(0),
             reach: rect,
             object: rect,
             outline: None,
+            letters: None,
             loose: false,
             bounds: None,
             kept: None,
             split: None,
+            blend: Default::default(),
+            part: Default::default(),
         };
         let chain = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(144.0), ..effect })];
         let before = crate::rasterize_band_fallbacks();
@@ -3875,14 +4357,18 @@ fn a_rasterize_band_with_reduced_whole_object_pixel_content_keeps_the_bands() {
         let content = Content {
             node: &node,
             owner: None,
+            instance: None,
             cache: None,
             reach: rect,
             object: rect,
             outline: None,
+            letters: None,
             loose: false,
             bounds: None,
             kept: None,
             split: None,
+            blend: Default::default(),
+            part: Default::default(),
         };
         let outer = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(144.0), ..effect })];
         let blur = [RasterFx::Pixel(PixelFx::RadialBlur { amount: 10.0, zoom: false, passes: 6, center: [0.5, 0.5] })];
@@ -3921,14 +4407,18 @@ fn a_reduced_filter_on_a_nested_rasterize_grid_keeps_the_outer_bands() {
         let content = Content {
             node: &node,
             owner: None,
+            instance: None,
             cache: None,
             reach: rect,
             object: rect,
             outline: None,
+            letters: None,
             loose: false,
             bounds: None,
             kept: None,
             split: None,
+            blend: Default::default(),
+            part: Default::default(),
         };
         let outer = [RasterFx::Rasterize(effect)];
         let nested = [RasterFx::Rasterize(vectorcraft_effects::Rasterize { ppi: Some(36.0), ..effect })];
@@ -4037,14 +4527,18 @@ fn only_kept_rasterize_bands_report_stroke_lobe_fallbacks() {
         let content = Content {
             node: &node,
             owner: None,
+            instance: None,
             cache: None,
             reach: rect,
             object: rect,
             outline: None,
+            letters: None,
             loose: false,
             bounds: None,
             kept: None,
             split: None,
+            blend: Default::default(),
+            part: Default::default(),
         };
         let chain = [RasterFx::Rasterize(effect)];
         for reject in [false, true] {
@@ -4258,14 +4752,18 @@ fn a_nested_rasterize_reports_a_fallback_when_it_uses_the_band_resolution() {
         let content = Content {
             node: &node,
             owner: None,
+            instance: None,
             cache: None,
             reach: rect,
             object: rect,
             outline: None,
+            letters: None,
             loose: false,
             bounds: None,
             kept: None,
             split: None,
+            blend: Default::default(),
+            part: Default::default(),
         };
         let cached_child = Content { cache: Some(0), ..content };
         let outer = [RasterFx::Rasterize(effect)];
@@ -4403,7 +4901,7 @@ fn a_rasterize_image_retries_bands_when_the_symbol_allowance_is_available() {
     assert!(retried.pixels == fresh.pixels, "the retried bands match a fresh renderer");
 }
 
-fn with_small_banded_rasterize(test: impl FnOnce(&crate::Frame<'_>, vectorcraft_effects::Rasterize)) {
+pub(super) fn with_small_banded_rasterize(test: impl FnOnce(&crate::Frame<'_>, vectorcraft_effects::Rasterize)) {
     use crate::{Frame, ink::Ink};
     use vectorcraft_effects::Rasterize;
 
@@ -4500,14 +4998,18 @@ fn extra_rasterize_band_work_skips_later_attempts_in_the_same_frame() {
         let content = Content {
             node: &node,
             owner: None,
+            instance: None,
             cache: None,
             reach: rect,
             object: rect,
             outline: None,
+            letters: None,
             loose: false,
             bounds: None,
             kept: None,
             split: None,
+            blend: Default::default(),
+            part: Default::default(),
         };
         let chain = [RasterFx::Rasterize(effect)];
         let mut r = Renderer::new();
@@ -5791,7 +6293,14 @@ fn cmyk_black_coverage_starts_with_the_same_rasterize_band_allowance_as_the_ink_
     use crate::renderer::{BAND_EXTRA_SYMBOL_START, SYMBOL_START};
     use vectorcraft_doc::MAX_SYMBOL_NODES;
 
-    let d = cmyk_rasterized_symbol_group();
+    let mut d = cmyk_rasterized_symbol_group();
+    // A frame draws the coverage pass only when a pixel shows black ink alone.
+    let black = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
+        Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0)), Paint::None, 0.0),
+    );
+    d.insert(Some(d.layers[0].id), usize::MAX, black).unwrap();
     let opts = RenderOptions { rasterize_bands: true, rich_black: true, background: None, artboards: false, ..Default::default() };
     let budget = RASTERIZE_BUDGET.replace(20_000.0);
     let start = SYMBOL_START.replace(MAX_SYMBOL_NODES - 1);
@@ -5969,7 +6478,8 @@ fn a_plain_patch_does_not_build_unrelated_3d_art_to_cull_it() {
 
 #[test]
 fn a_drag_renders_raster_effects_within_the_drag_budget() {
-    let effects = vec![("stylize.dropShadow", json!({"x": 4, "y": 3, "blur": 7, "opacity": 80})), ("texture.texturizer", json!({}))];
+    // Listed after the filter, the shadow is a raster of its own beside the filtered content.
+    let effects = vec![("texture.texturizer", json!({})), ("stylize.dropShadow", json!({"x": 4, "y": 3, "blur": 7, "opacity": 80}))];
     let base = doc_with(Rect::new(20.0, 20.0, 80.0, 76.0), Color::rgb(0.9, 0.4, 0.1), effects);
     let id = base.layers[0].children().unwrap()[0].id;
     let mut d = base.clone();
@@ -5992,8 +6502,9 @@ fn a_drag_renders_raster_effects_within_the_drag_budget() {
     let _ = r.render(&base, 1600, 1000, view, &still);
     assert_eq!(r.stats.previewed, 0);
     let dragged = r.render(&d, 1600, 1000, view, &drag).pixels;
-    assert_eq!(r.stats.previewed, 2, "the shadow and the filtered content");
-    assert_eq!(r.stats.moved, 2, "counted as moved: the frame after the drag renders them again");
+    // The shadow falls from an image of the filtered content, whose filter runs once more for it.
+    assert_eq!(r.stats.previewed, 4, "the filtered content, the shadow, and its image of the content with the filter in it");
+    assert_eq!(r.stats.moved, 4, "counted as moved: the frame after the drag renders them again");
     assert!(r.pixel_fx.values().all(|e| e.moved) && r.shadows.values().all(|e| e.stamp < r.stamp), "only rasters marked moved kept");
     assert!(dragged != fresh, "at the drag's lower resolution");
     let after = r.render(&d, 1600, 1000, view, &still).pixels;
@@ -7868,6 +8379,1457 @@ fn a_lower_resolution_whole_raster_keeps_its_view_copy_under_the_cache_budget() 
     assert!(pixels == Renderer::new().render(&d, 1280, 800, view, &opts).pixels, "the copy draws the same pixels as a new renderer");
 }
 
+/// A 60 × 60 pt page with `word` in black 33 pt type from `at`, with `effects` on the type object,
+/// or when `grouped`, on a group of the type and a square in each of two opposite page corners: an
+/// image that Rasterize makes of the group covers the page from its corner.
+fn type_page(at: Point, word: &str, grouped: bool, effects: &[(&str, serde_json::Value)]) -> Document {
+    use vectorcraft_doc::NodeKind;
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+
+    let mut d = Document::new(60.0, 60.0);
+    let style = CharStyle { font_family: "Source Sans 3".into(), size: 33.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let mut art = Node::new(d.alloc_id(), NodeKind::Text(Box::new(TextObject::point(at, word, style))));
+    if grouped {
+        let mut members = vec![Arc::new(art)];
+        for corner in [0.0, 59.0] {
+            let square = shapes::rectangle(Rect::new(corner, corner, corner + 1.0, corner + 1.0));
+            members.push(Arc::new(Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0))));
+        }
+        art = Node::group(d.alloc_id(), members);
+    }
+    art.appearance.effects = effects.iter().map(|(id, p)| Effect { id: (*id).into(), params: p.clone(), visible: true }).collect();
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, art).unwrap();
+    d
+}
+
+/// The options of a transparent page drawn once per pixel, with `anti_alias`.
+fn page_options(anti_alias: crate::AntiAlias) -> RenderOptions {
+    RenderOptions { background: None, artboards: false, supersample: false, anti_alias, ..Default::default() }
+}
+
+/// The most that a channel of `a` is off the same one of `b`.
+fn most_off(a: &[u8], b: &[u8]) -> u8 {
+    assert_eq!(a.len(), b.len());
+    a.iter().zip(b).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0)
+}
+
+/// A Rasterize effect of one pixel per point with the edge smoothing `anti_alias`.
+fn point_pixels(anti_alias: &str, clipping_mask: bool) -> (&'static str, serde_json::Value) {
+    ("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "antiAlias": anti_alias, "clippingMask": clipping_mask}))
+}
+
+/// Feather, Inner Glow and Create Clipping Mask clip type that is drawn on whole pixels to the
+/// letters as drawn: a letter between pixels gives the pixels of the same letter at the whole pixel
+/// it is drawn on. That holds for type on the frame's pixels and on those of a Rasterize image.
+#[test]
+fn effects_clip_type_on_whole_pixels_to_the_letters_as_drawn() {
+    let _fonts = fonts_steady();
+    let glow = ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3}));
+    let feather = ("stylize.feather", json!({"radius": 2}));
+    let cases = [
+        ("Feather on type", false, 1.0, vec![feather.clone()]),
+        ("Feather on a group", true, 1.0, vec![feather.clone()]),
+        ("Inner Glow on type", false, 1.0, vec![glow.clone()]),
+        ("Inner Glow on a group", true, 1.0, vec![glow.clone()]),
+        ("Create Clipping Mask", true, 8.0, vec![point_pixels("type", true)]),
+        ("Feather after Rasterize", true, 8.0, vec![point_pixels("type", false), feather]),
+        ("Inner Glow after Rasterize", true, 8.0, vec![point_pixels("type", false), glow]),
+    ];
+    for (name, grouped, scale, effects) in cases {
+        let side = (60.0 * scale) as u32;
+        // The image has its own edge smoothing, whatever the frame draws with.
+        let anti_alias = if scale > 1.0 { crate::AntiAlias::Art } else { crate::AntiAlias::Type };
+        let draw = |x: f64, y: f64| {
+            let d = type_page(Point::new(x, y), "H", grouped, &effects);
+            Renderer::new().render(&d, side, side, Affine::scale(scale), &page_options(anti_alias)).pixels
+        };
+        let (between, whole, next) = with_fonts_unchanged(|| (draw(10.37, 40.61), draw(10.0, 41.0), draw(11.0, 41.0)));
+        assert!(most_off(&whole, &next) > 100, "{name}: the letter shows");
+        let off = most_off(&between, &whole);
+        assert!(off <= 4, "{name}: a pixel is {off} levels off that of the letter as drawn");
+    }
+}
+
+/// An inline symbol that widens moves the letter after it, and Feather clips to the moved letter in
+/// a renderer that drew the narrow one: the art it clips to is made again with the symbol.
+#[test]
+fn feather_follows_type_on_whole_pixels_when_an_inline_symbol_widens() {
+    use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    let _fonts = fonts_steady();
+    let mut d = Document::new(120.0, 80.0);
+    let bar = |id, width| {
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, width, 8.0));
+        Arc::new(Node::path(id, path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+    };
+    let id = d.alloc_id();
+    d.symbols.push(Symbol { dynamic: false, name: "Bar".into(), art: bar(id, 6.0) });
+
+    let style = CharStyle { font_family: "Source Sans 3".into(), size: 33.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let mut t = TextObject::point(Point::new(15.37, 50.61), "H", style.clone());
+    t.runs.push(TextRun::inline(InlineArt::new("Bar"), style.clone()));
+    t.runs.push(TextRun::new("H", style));
+    let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    text.appearance.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 2}), visible: true });
+    d.insert(Some(d.layers[0].id), 0, text).unwrap();
+
+    let mut wider = d.clone();
+    wider.symbols[0].art = bar(id, 38.0);
+    let opts = page_options(crate::AntiAlias::Type);
+    let draw = |r: &mut Renderer, doc: &Document| r.render(doc, 120, 80, Affine::IDENTITY, &opts).pixels;
+    let (before, after, fresh) = with_fonts_unchanged(|| {
+        let mut r = Renderer::new();
+        (draw(&mut r, &d), draw(&mut r, &wider), draw(&mut Renderer::new(), &wider))
+    });
+    assert!(before.iter().any(|v| *v > 0), "the original type shows");
+    assert!(before != fresh, "the wider symbol moves the letter after it");
+    assert!(after == fresh, "the kept renderer clips Feather to the same letters as a new renderer");
+}
+
+/// A Rasterize image that draws type where it lies clips it there, also in a frame that puts type
+/// on whole pixels.
+#[test]
+fn a_rasterize_image_with_type_between_pixels_clips_it_there() {
+    let _fonts = fonts_steady();
+    let d = type_page(Point::new(10.37, 40.61), "H", true, &[point_pixels("art", true)]);
+    let draw = |anti_alias| Renderer::new().render(&d, 480, 480, Affine::scale(8.0), &page_options(anti_alias)).pixels;
+    let (art, snapped) = with_fonts_unchanged(|| (draw(crate::AntiAlias::Art), draw(crate::AntiAlias::Type)));
+    let row_bytes = 480 * 4;
+    assert!(art[160 * row_bytes..320 * row_bytes].iter().any(|v| *v > 0), "the letter shows");
+    let off = most_off(&art, &snapped);
+    assert!(off <= 1, "a pixel is {off} levels off");
+}
+
+/// Effects after a Rasterize image over its limits clip type where the frame's resolution draws it,
+/// both without bands and when the image takes too many bands: the image's own grid draws nothing.
+#[test]
+fn effects_after_a_rasterize_image_over_its_limits_clip_type_as_the_frame_draws_it() {
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED_FROM_FRAME};
+
+    let _fonts = fonts_steady();
+    let glow = ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3}));
+    for effect in [glow, ("stylize.feather", json!({"radius": 2}))] {
+        for rasterize_bands in [false, true] {
+            let opts = RenderOptions { rasterize_bands, ..page_options(crate::AntiAlias::Art) };
+            let draw = |smoothing: &str| {
+                let d = type_page(Point::new(10.37, 40.61), "H", true, &[point_pixels(smoothing, false), effect.clone()]);
+                let from_frame = RASTERIZED_FROM_FRAME.get();
+                let pixels = Renderer::new().render(&d, 480, 480, Affine::scale(8.0), &opts).pixels;
+                (pixels, RASTERIZED_FROM_FRAME.get() - from_frame)
+            };
+            let ((native, on_grid), (snapped, over), (plain, _)) = with_fonts_unchanged(|| {
+                let on_grid = draw("type");
+                let budget = RASTERIZE_BUDGET.replace(50.0);
+                let over = (draw("type"), draw("art"));
+                RASTERIZE_BUDGET.set(budget);
+                (on_grid, over.0, over.1)
+            });
+            assert_eq!(on_grid, 0, "{}: an image within its limits has its own grid", effect.0);
+            assert!(over > 0, "{} with bands {rasterize_bands}: the image falls back to the frame's resolution", effect.0);
+            assert!(most_off(&native, &snapped) > 40, "{}: the image's own grid gives different pixels than the frame's resolution", effect.0);
+            let row_bytes = 480 * 4;
+            assert!(snapped[160 * row_bytes..320 * row_bytes].iter().any(|v| *v > 0), "{}: the letter shows", effect.0);
+            let off = most_off(&snapped, &plain);
+            assert!(off <= 1, "{} with bands {rasterize_bands}: a pixel is {off} levels off", effect.0);
+        }
+    }
+}
+
+/// Inner Glow over filtered type whose raster is made at a lower resolution to fit its budget ends
+/// at the baseline that the raster's pixels put the letter on, also when the kept raster draws.
+#[test]
+fn inner_glow_clips_filtered_type_to_the_reduced_grid() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+
+    let _fonts = fonts_steady();
+    let effects =
+        [("sharpen.unsharpMask", json!({})), ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3}))];
+    let baseline = 40.61_f64;
+    let d = type_page(Point::new(10.37, baseline), "H", false, &effects);
+    let opts = page_options(crate::AntiAlias::Type);
+    let mut apart = 0;
+    for step in 0..12 {
+        let budget = 14.0 + 4.0 * f64::from(step);
+        let (first, second, source) = with_fonts_unchanged(|| {
+            let mut r = Renderer::new();
+            let whole = PIXEL_CONTENT_BUDGET.replace(budget);
+            let first = r.render(&d, 60, 60, Affine::IDENTITY, &opts).pixels;
+            let source = r.pixel_fx.values().find_map(|e| e.drawn);
+            let second = r.render(&d, 60, 60, Affine::IDENTITY, &opts).pixels;
+            PIXEL_CONTENT_BUDGET.set(whole);
+            (first, second, source)
+        });
+        let (view, _) = source.unwrap();
+        let drawn = (view.inverse() * Point::new(0.0, (view * Point::new(0.0, baseline)).y.round())).y;
+        let red = |row: &[u8; 240]| row.as_chunks::<4>().0.iter().any(|p| p[0] > p[1].saturating_add(8));
+        let end = first.as_chunks::<240>().0.iter().rposition(red).unwrap() + 1;
+        assert!((end as f64 - drawn).abs() < 1.3, "with {budget} pixels the glow ends at {end}, the letter at {drawn}");
+        assert!(first == second, "with {budget} pixels the kept raster gives the same glow");
+        apart += usize::from((drawn - baseline.round()).abs() > 1.5);
+    }
+    assert!(apart > 0, "a raster puts the letter on another baseline than the frame's pixels do");
+}
+
+/// Create Clipping Mask of a Rasterize after Feather clips to the letter where the raster that
+/// Feather made at a lower resolution put it, not where the pixels of the image would.
+#[test]
+fn a_clipping_mask_after_feather_clips_to_the_letter_that_feather_drew() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+
+    let _fonts = fonts_steady();
+    let baseline = 40.61_f64;
+    let d = type_page(Point::new(10.37, baseline), "H", false, &[("stylize.feather", json!({"radius": 2})), point_pixels("type", true)]);
+    let opts = page_options(crate::AntiAlias::Art);
+    let budget = PIXEL_CONTENT_BUDGET.replace(30.0);
+    let (first, second, source) = with_fonts_unchanged(|| {
+        let mut r = Renderer::new();
+        let first = r.render(&d, 60, 60, Affine::IDENTITY, &opts).pixels;
+        let source = r.pixel_fx.values().find_map(|e| e.drawn);
+        (first, r.render(&d, 60, 60, Affine::IDENTITY, &opts).pixels, source)
+    });
+    PIXEL_CONTENT_BUDGET.set(budget);
+    let (view, anti_alias) = source.unwrap();
+    assert_eq!(anti_alias, crate::AntiAlias::Type, "the image puts its type on whole pixels");
+    assert!(view.as_coeffs()[0] < 0.9, "Feather draws the letter on larger pixels than the image's");
+    assert!(first.iter().any(|v| *v > 0), "the letter shows");
+    assert!(first == second, "the kept raster gives the same pixels");
+}
+
+/// Create Clipping Mask after Feather leaves the letters down to the baseline that Feather's
+/// lower-resolution raster put them on. The image's own pixels move the baseline by half a pixel at
+/// most, so a mask that followed them, or the letters between pixels, would clear the rows below.
+/// The view shows a few rows around the baseline, which fit the budget at full resolution.
+#[test]
+fn a_clipping_mask_after_feather_leaves_the_letters_down_to_the_baseline_that_feather_drew() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+
+    let _fonts = fonts_steady();
+    let effects = [("stylize.feather", json!({"radius": 2})), point_pixels("type", true)];
+    let d = type_page(Point::new(10.37, 40.45), &"H".repeat(24), false, &effects);
+    let opts = page_options(crate::AntiAlias::Art);
+    let mut below = 0;
+    for step in 0..24 {
+        let budget = 400.0 + 15.0 * f64::from(step);
+        let (pixels, regions) = with_fonts_unchanged(|| {
+            let mut r = Renderer::new();
+            let whole = PIXEL_CONTENT_BUDGET.replace(budget);
+            let pixels = r.render(&d, 24, 4, Affine::translate((-20.0, -40.0)), &opts).pixels;
+            PIXEL_CONTENT_BUDGET.set(whole);
+            let made = r.snapped_clips.used_in(r.stamp);
+            let regions: Vec<Rect> = made.filter_map(|(_, region, ..)| Some(craft_geom::Shape::bounding_box(&region.as_ref()?.0))).collect();
+            (pixels, regions)
+        });
+        // An H stands on its baseline, so the region ends there.
+        let [region] = regions[..] else { panic!("with {budget} pixels both effects clip to one region: {regions:?}") };
+        if region.y1 < 42.05 {
+            continue;
+        }
+        below += 1;
+        // The row from 41 to 42 lies below 40.95, the lowest baseline on the image's own pixels.
+        let row = &pixels.as_chunks::<96>().0[1];
+        assert!(row.iter().any(|v| *v > 0), "with {budget} pixels the mask clears letters that end at {}", region.y1);
+    }
+    assert!(below > 0, "a raster of Feather puts the letters more than a pixel lower");
+}
+
+/// A Drop Shadow after the clipping mask draws the Rasterize image first, and the art then draws the
+/// image kept for it, without Feather. The mask still leaves the letters down to the baseline that
+/// Feather's lower-resolution raster put them on.
+#[test]
+fn a_clipping_mask_after_feather_clips_the_kept_image_under_a_shadow_as_the_first_draw() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+
+    let _fonts = fonts_steady();
+    // The shadow is above the baseline, and its blue tells it from the black letters.
+    let shadow = ("stylize.dropShadow", json!({"x": 0, "y": -2, "blur": 0, "opacity": 100, "mode": "normal", "color": "#0000ff"}));
+    let effects = [("stylize.feather", json!({"radius": 2})), point_pixels("type", true), shadow];
+    let d = type_page(Point::new(10.37, 40.45), &"H".repeat(24), false, &effects);
+    let opts = page_options(crate::AntiAlias::Art);
+    let mut below = 0;
+    for step in 0..24 {
+        let budget = 400.0 + 15.0 * f64::from(step);
+        let (pixels, ends) = with_fonts_unchanged(|| {
+            let mut r = Renderer::new();
+            let whole = PIXEL_CONTENT_BUDGET.replace(budget);
+            let pixels = r.render(&d, 24, 4, Affine::translate((-20.0, -40.0)), &opts).pixels;
+            PIXEL_CONTENT_BUDGET.set(whole);
+            let made = r.snapped_clips.used_in(r.stamp);
+            let ends: Vec<f64> = made.filter_map(|(_, region, ..)| Some(craft_geom::Shape::bounding_box(&region.as_ref()?.0).y1)).collect();
+            (pixels, ends)
+        });
+        // An H stands on its baseline, so the lowest region ends where Feather put the letters.
+        let end = ends.iter().copied().reduce(f64::max).expect("Feather clips to the letters");
+        if end < 42.05 {
+            continue;
+        }
+        below += 1;
+        // The row from 41 to 42 lies below 40.95, the lowest baseline on the image's own pixels.
+        let row = &pixels.as_chunks::<96>().0[1];
+        assert!(row.as_chunks::<4>().0.iter().any(|p| p[3] > p[2]), "with {budget} pixels the mask clears letters that end at {end}");
+    }
+    assert!(below > 0, "a raster of Feather puts the letters more than a pixel lower");
+}
+
+/// Type that is drawn on whole pixels moves against its letters and its anchor as the view pans by
+/// part of a pixel: its shadow and its filtered content are made again there, as a new renderer
+/// makes them. A pan by whole pixels draws the kept ones.
+#[test]
+fn effects_on_type_on_whole_pixels_follow_a_pan_by_part_of_a_pixel() {
+    let _fonts = fonts_steady();
+    let opts = page_options(crate::AntiAlias::Type);
+    let effects = [
+        ("stylize.dropShadow", json!({"x": 3, "y": 3, "blur": 1, "opacity": 100})),
+        ("stylize.feather", json!({"radius": 2})),
+        ("blur.gaussian", json!({"radius": 1})),
+    ];
+    let dragged = RenderOptions { interacting: true, ..opts.clone() };
+    let view = |dx: f64, dy: f64| Affine::translate((dx, dy));
+    for effect in effects {
+        let name = effect.0;
+        let d = type_page(Point::new(4.2, 40.3), "HI", false, &[effect]);
+        for step in 1..10 {
+            let part = f64::from(step) / 10.0;
+            let (still, moving) = with_fonts_unchanged(|| {
+                let mut kept = Renderer::new();
+                let _ = kept.render(&d, 60, 60, view(0.0, 0.0), &opts);
+                let still = kept.render(&d, 60, 60, view(part, part), &opts).pixels;
+                let _ = kept.render(&d, 60, 60, view(0.0, 0.0), &dragged);
+                let moving = kept.render(&d, 60, 60, view(part, part), &dragged).pixels;
+                let fresh = Renderer::new().render(&d, 60, 60, view(part, part), &opts).pixels;
+                (most_off(&still, &fresh), most_off(&moving, &fresh))
+            });
+            assert!(still <= 1, "{name}: a pixel is {still} levels off after a pan by {part}");
+            assert!(moving <= 1, "{name}: a pixel is {moving} levels off after a pan by {part} while the view moves");
+        }
+        let (made, before, after, off) = with_fonts_unchanged(|| {
+            let images = |r: &Renderer| r.pixel_fx.values().map(|e| e.image.clone()).collect::<Vec<_>>();
+            let mut kept = Renderer::new();
+            let _ = kept.render(&d, 60, 60, view(0.4, 0.4), &opts);
+            let (before, silhouettes) = (images(&kept), super::renderer::silhouettes());
+            let panned = kept.render(&d, 60, 60, view(3.4, 2.4), &opts).pixels;
+            let made = super::renderer::silhouettes() - silhouettes;
+            let fresh = Renderer::new().render(&d, 60, 60, view(3.4, 2.4), &opts).pixels;
+            (made, before, images(&kept), most_off(&panned, &fresh))
+        });
+        assert_eq!(made, 0, "{name}: a pan by whole pixels makes no silhouette");
+        assert_eq!(after.len(), before.len(), "{name}: a pan by whole pixels adds no raster");
+        for image in &after {
+            assert!(before.iter().any(|kept| Arc::ptr_eq(kept, image)), "{name}: a pan by whole pixels filters nothing again");
+        }
+        assert!(off <= 1, "{name}: a pixel is {off} levels off after a pan by whole pixels");
+    }
+}
+
+/// Type that is not put on whole pixels keeps its shadow through a pan by part of a pixel.
+#[test]
+fn a_shadow_of_type_between_pixels_is_kept_through_a_pan_by_part_of_a_pixel() {
+    let _fonts = fonts_steady();
+    let d = type_page(Point::new(4.2, 40.3), "HI", false, &[("stylize.dropShadow", json!({"x": 3, "y": 3, "blur": 1}))]);
+    let opts = page_options(crate::AntiAlias::Art);
+    let made = with_fonts_unchanged(|| {
+        let mut r = Renderer::new();
+        let _ = r.render(&d, 60, 60, Affine::IDENTITY, &opts);
+        let before = super::renderer::silhouettes();
+        let _ = r.render(&d, 60, 60, Affine::translate((0.4, 0.4)), &opts);
+        super::renderer::silhouettes() - before
+    });
+    assert_eq!(made, 0, "the kept shadow draws again");
+}
+
+/// A page `size` large with a black square of side 200 from `from`, clipped by type `clip` in a clip
+/// group. With `effects`, the clip group is in a group that has them.
+fn type_clip_page(size: (f64, f64), clip: vectorcraft_doc::text::TextObject, from: Point, effects: &[(&str, serde_json::Value)]) -> Document {
+    use vectorcraft_doc::NodeKind;
+
+    let mut d = Document::new(size.0, size.1);
+    let clip = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(clip))));
+    let square = shapes::rectangle(Rect::from_origin_size(from, (200.0, 200.0)));
+    let shown = Arc::new(Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+    let mut art = Node::new(d.alloc_id(), NodeKind::Group { children: vec![clip, shown], clip: true });
+    if !effects.is_empty() {
+        art = Node::group(d.alloc_id(), vec![Arc::new(art)]);
+        art.appearance.effects = effects.iter().map(|(id, p)| Effect { id: (*id).into(), params: p.clone(), visible: true }).collect();
+    }
+    d.insert(Some(d.layers[0].id), 0, art).unwrap();
+    d
+}
+
+/// A clip group whose clipping path is type drawn on whole pixels clips to the letters as drawn: a
+/// letter between pixels gives the pixels of the same letter at the whole pixel it is drawn on. So
+/// do the effects of a group around the clip group.
+#[test]
+fn a_clipping_path_of_type_on_whole_pixels_clips_to_the_letters_as_drawn() {
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+
+    let _fonts = fonts_steady();
+    let glow = ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3}));
+    let cases = [
+        ("no fill", Paint::None, vec![]),
+        ("a fill", Paint::solid(Color::rgb(1.0, 0.0, 0.0)), vec![]),
+        ("Feather around it", Paint::None, vec![("stylize.feather", json!({"radius": 2}))]),
+        ("Inner Glow around it", Paint::None, vec![glow]),
+    ];
+    let opts = page_options(crate::AntiAlias::Type);
+    for (name, fill, effects) in cases {
+        let draw = |x: f64, y: f64| {
+            let style = CharStyle { font_family: "Source Sans 3".into(), size: 33.0, fill: fill.clone(), ..Default::default() };
+            let d = type_clip_page((60.0, 60.0), TextObject::point(Point::new(x, y), "H", style), Point::new(20.0, 0.0), &effects);
+            Renderer::new().render(&d, 60, 60, Affine::IDENTITY, &opts).pixels
+        };
+        let (between, whole, next) = with_fonts_unchanged(|| (draw(10.37, 40.61), draw(10.0, 41.0), draw(11.0, 41.0)));
+        assert!(most_off(&whole, &next) > 40, "{name}: the letter shows");
+        let off = most_off(&between, &whole);
+        assert!(off <= 4, "{name}: a pixel is {off} levels off that of the letter as drawn");
+    }
+}
+
+/// A clipping path of type on whole pixels keeps its region at the same view and follows both
+/// whole-pixel and fractional-pixel pans.
+#[test]
+fn a_clipping_path_of_type_on_whole_pixels_follows_a_pan() {
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+
+    let _fonts = fonts_steady();
+    let style = CharStyle { font_family: "Source Sans 3".into(), size: 33.0, fill: Paint::None, ..Default::default() };
+    let clip = TextObject::point(Point::new(10.5, 40.61), "H", style);
+    let d = type_clip_page((60.0, 60.0), clip, Point::ZERO, &[]);
+    let opts = page_options(crate::AntiAlias::Type);
+    let draw = |r: &mut Renderer, offset| r.render(&d, 60, 60, Affine::translate(offset), &opts).pixels;
+    let region = |r: &Renderer| r.snapped_clips.used_in(r.stamp).find_map(|(_, region, ..)| region.clone()).unwrap();
+    with_fonts_unchanged(|| {
+        let mut r = Renderer::new();
+        let start = (0.0, 0.0);
+        let _ = draw(&mut r, start);
+        let first = region(&r);
+        let _ = draw(&mut r, start);
+        assert!(Arc::ptr_eq(&first, &region(&r)), "the same view keeps the clipping region");
+
+        // The whole-pixel pan takes the glyph origin from x = 10.5 to x = -0.5.
+        let whole = (-11.0, -2.0);
+        let panned = draw(&mut r, whole);
+        assert!(panned == draw(&mut Renderer::new(), whole), "a whole-pixel pan matches a fresh renderer");
+
+        let part = (-10.75, -1.75);
+        assert!(draw(&mut r, part) == draw(&mut Renderer::new(), part), "a fractional-pixel pan matches a fresh renderer");
+    });
+}
+
+/// Type with an inline symbol that is wider than when the type was last laid out clips to the
+/// letters where they are drawn, after the wide symbol: as a clipping path and under Feather, level
+/// and turned, with each edge smoothing, and in a renderer that drew the narrow symbol.
+#[test]
+fn type_clips_to_the_letters_after_an_inline_symbol_that_widened() {
+    use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    let _fonts = fonts_steady();
+    let bar = |id, width| {
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, width, 8.0));
+        Arc::new(Node::path(id, path, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)))
+    };
+    let style = CharStyle { font_family: "Source Sans 3".into(), size: 33.0, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    for (clips, turn) in [(true, 0.0), (true, 0.1), (false, 0.0), (false, 0.1)] {
+        let mut t = TextObject::point(Point::new(15.37, 50.61), "H", style.clone());
+        t.runs.push(TextRun::inline(InlineArt::new("Bar"), style.clone()));
+        t.runs.push(TextRun::new("H", style.clone()));
+        t.xf *= Affine::rotate(turn);
+        let mut narrow = if clips {
+            type_clip_page((120.0, 80.0), t, Point::ZERO, &[])
+        } else {
+            let mut d = Document::new(120.0, 80.0);
+            let mut text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+            text.appearance.effects.push(Effect { id: "stylize.feather".into(), params: json!({"radius": 2}), visible: true });
+            d.insert(Some(d.layers[0].id), 0, text).unwrap();
+            d
+        };
+        let id = narrow.alloc_id();
+        narrow.symbols.push(Symbol { dynamic: false, name: "Bar".into(), art: bar(id, 6.0) });
+        assert_eq!(narrow.resolve_inline_art().len(), 1, "the type is laid out around the narrow symbol");
+        let mut wide = narrow.clone();
+        wide.symbols[0].art = bar(id, 38.0);
+        let mut laid_out = wide.clone();
+        assert_eq!(laid_out.resolve_inline_art().len(), 1, "the wide symbol changes the layout");
+
+        for anti_alias in [crate::AntiAlias::Art, crate::AntiAlias::Type] {
+            let opts = page_options(anti_alias);
+            let draw = |r: &mut Renderer, d: &Document| r.render(d, 120, 80, Affine::IDENTITY, &opts).pixels;
+            let (before, kept, fresh, expected) = with_fonts_unchanged(|| {
+                let mut r = Renderer::new();
+                let before = draw(&mut r, &narrow);
+                (before, draw(&mut r, &wide), draw(&mut Renderer::new(), &wide), draw(&mut Renderer::new(), &laid_out))
+            });
+            let case = format!("clipping path {clips}, turned {turn}, {anti_alias:?}");
+            assert!(most_off(&before, &expected) > 40, "{case}: the letter after the symbol moves");
+            let (fresh, kept) = (most_off(&fresh, &expected), most_off(&kept, &expected));
+            assert!(fresh <= 1, "{case}: a pixel is {fresh} levels off");
+            assert!(kept <= 1, "{case}: a pixel is {kept} levels off in a renderer that drew the narrow symbol");
+        }
+    }
+}
+
+/// Inner Glow after a Rasterize clips to the letters where a filter drew them at a lower resolution
+/// before it. The drop shadow is drawn first and makes the image that Inner Glow is then drawn over.
+#[test]
+fn inner_glow_over_a_kept_image_clips_to_the_letters_that_a_filter_drew() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+
+    let _fonts = fonts_steady();
+    let effects = [
+        ("sharpen.unsharpMask", json!({})),
+        point_pixels("type", false),
+        ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3})),
+        ("stylize.dropShadow", json!({"x": 3, "y": 3, "blur": 1, "opacity": 100})),
+    ];
+    let d = type_page(Point::new(10.37, 40.61), "H", false, &effects);
+    let (pixels, regions) = with_fonts_unchanged(|| {
+        let mut r = Renderer::new();
+        let budget = PIXEL_CONTENT_BUDGET.replace(30.0);
+        let pixels = r.render(&d, 60, 60, Affine::IDENTITY, &page_options(crate::AntiAlias::Art)).pixels;
+        PIXEL_CONTENT_BUDGET.set(budget);
+        let regions: Vec<Rect> =
+            r.snapped_clips.used_in(r.stamp).filter_map(|(_, region, ..)| Some(craft_geom::Shape::bounding_box(&region.as_ref()?.0))).collect();
+        (pixels, regions)
+    });
+    let [region] = regions[..] else { panic!("Inner Glow clips to the letters on one grid, under the shadow and over it: {regions:?}") };
+    // An H stands on its baseline, so the region and the glow end there.
+    let red = |row: &[u8; 240]| row.as_chunks::<4>().0.iter().any(|p| p[0] > p[1].saturating_add(8));
+    let end = pixels.as_chunks::<240>().0.iter().rposition(red).unwrap() + 1;
+    assert!((end as f64 - region.y1).abs() < 1.3, "the glow ends at {end}, the letter at {}", region.y1);
+}
+
+/// The right edge of the bar at `x` in [`barred_group`].
+fn bar_end(x: f64) -> f64 {
+    x + 9.0 + 1.0 / 6.0
+}
+
+/// A 60 × 60 pt page with a group that Rasterize makes an image of with one pixel per point and type
+/// on whole pixels. It holds a square of 1 pt in the page corner, where the image starts, and at `x`
+/// on the baseline 40 the character "▬", a bar as wide as its advance of 0.304 em ([`bar_end`]).
+fn barred_group(x: f64) -> Document {
+    use vectorcraft_doc::NodeKind;
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+
+    let mut d = Document::new(60.0, 60.0);
+    let size = bar_end(0.0) / 0.304;
+    let style = CharStyle { font_family: "Source Sans 3".into(), size, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let mut t = TextObject::point(Point::new(x, 40.0), "\u{25ac}", style);
+    t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
+    let bar = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 1.0, 1.0));
+    let square = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(bar), Arc::new(square)]);
+    let (id, params) = point_pixels("type", false);
+    group.appearance.effects = vec![Effect { id: id.into(), params, visible: true }];
+    let l = d.layers[0].id;
+    d.insert(Some(l), 0, group).unwrap();
+    d
+}
+
+/// A Rasterize image takes one more column of pixels when a letter that ends a third of a pixel
+/// before its edge moves out by half a pixel, and the page shows that column. An image whose letter
+/// stays inside keeps its size.
+#[test]
+fn a_rasterize_image_has_room_for_the_letters_it_moves_to_whole_pixels() {
+    let _fonts = fonts_steady();
+    // At 10.5 the bar ends at 19 2/3. It is drawn at 11, up to 20 1/6. At 10.25 and at 10 it is drawn
+    // at 10, up to 19 1/6.
+    for (x, right) in [(10.5, bar_end(10.5) + 1.0), (10.25, bar_end(10.25)), (10.0, bar_end(10.0))] {
+        let d = barred_group(x);
+        let (image, pixels) = with_fonts_unchanged(|| {
+            let image = super::predicates::rasterize_bounds(&d.symbol_boxes(), &d.layers[0].children().unwrap()[0]).unwrap();
+            (image, Renderer::new().render(&d, 60, 60, Affine::IDENTITY, &page_options(crate::AntiAlias::Art)).pixels)
+        });
+        assert_eq!(image.origin(), Point::ZERO, "at {x} the image starts at the page corner");
+        assert!((image.x1 - right).abs() < 1e-3, "at {x} the image reaches {}, not {right}", image.x1);
+        // Row 32 lies inside the bar, which covers 5.9 to 9.3 pt above the baseline.
+        let row = &pixels.as_chunks::<4>().0[32 * 60..33 * 60];
+        let end = if x < 10.5 { 19 } else { 20 };
+        assert_eq!(row[end - 1][3], 255, "at {x} the bar covers the last whole column");
+        assert!(row[end][3].abs_diff(43) <= 4, "at {x} the bar covers a sixth of column {end}: {}", row[end][3]);
+        assert_eq!(row[end + 1][3], 0, "at {x} nothing is drawn past the bar");
+    }
+}
+
+/// The image has the room for a letter in the art of a symbol, and none for one in a template layer
+/// that the frame leaves out.
+#[test]
+fn a_rasterize_image_has_room_for_letters_in_symbols_and_not_for_hidden_templates() {
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    let _fonts = fonts_steady();
+    let mut d = barred_group(10.5);
+    let group = Arc::clone(&d.layers[0].children().unwrap()[0]);
+    let members = group.children().unwrap();
+    let (bar, square) = (Arc::clone(&members[0]), Arc::clone(&members[1]));
+    d.symbols.push(Symbol { dynamic: false, name: "Bar".into(), art: Arc::clone(&bar) });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Bar".into(), xf: Affine::IDENTITY });
+    let mut placed = (*group).clone();
+    placed.children_mut().unwrap()[0] = Arc::new(instance);
+    // A layer with the same effect holds the square and a template layer with the bar.
+    let mut template = Node::new(d.alloc_id(), d.layers[0].kind.clone());
+    if let NodeKind::Layer { children, template: is_template, .. } = &mut template.kind {
+        (*children, *is_template) = (vec![bar], true);
+    }
+    let mut layer = Node::new(d.alloc_id(), d.layers[0].kind.clone());
+    *layer.children_mut().unwrap() = vec![square, Arc::new(template)];
+    layer.appearance.effects = group.appearance.effects.clone();
+
+    let boxes = d.symbol_boxes();
+    let b = Rect::new(0.0, 0.0, bar_end(10.5), 50.0);
+    let ends = with_fonts_unchanged(|| {
+        let in_symbol = super::predicates::rasterize_bounds(&boxes, &placed).unwrap().x1;
+        let room = |hidden: bool| super::effects::with_letters_room(&boxes, &layer, b, &|n| hidden && n.is_template()).x1;
+        [("a symbol", in_symbol, 1.0), ("a template layer", room(false), 1.0), ("a hidden template layer", room(true), 0.0)]
+    });
+    for (place, end, room) in ends {
+        let right = bar_end(10.5) + room;
+        assert!((end - right).abs() < 1e-3, "with the bar in {place} the image reaches {end}, not {right}");
+    }
+}
+
+#[test]
+fn the_output_image_grid_omits_guides_and_template_layers() {
+    use vectorcraft_doc::NodeKind;
+
+    let _fonts = fonts_steady();
+    let mut d = barred_group(10.5);
+    let group = Arc::clone(&d.layers[0].children().unwrap()[0]);
+    let mut guide = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(-5.25, -6.75, -2.0, -2.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    if let NodeKind::Path { guide, .. } = &mut guide.kind {
+        *guide = true;
+    }
+    let square = Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(-2.75, -3.25, -1.0, -1.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    );
+    let mut template = Node::new(d.alloc_id(), d.layers[0].kind.clone());
+    if let NodeKind::Layer { children, template, .. } = &mut template.kind {
+        *children = vec![Arc::new(square)];
+        *template = true;
+    }
+
+    with_fonts_unchanged(|| {
+        let symbols = d.symbol_boxes();
+        let expected = super::own_image_grid(&symbols, &group).unwrap();
+        for item in [&guide, &template] {
+            let mut with_item = (*group).clone();
+            with_item.children_mut().unwrap().push(Arc::new(item.clone()));
+            assert_eq!(super::own_image_grid(&symbols, &with_item), Some(expected));
+        }
+    });
+}
+
+/// A repeat of `source` that draws it and one copy, `pitch` to the right.
+fn repeated(d: &mut Document, source: Arc<Node>, pitch: f64) -> Arc<Node> {
+    use vectorcraft_doc::{NodeKind, RepeatKind, RepeatSpec};
+
+    let source = vec![source];
+    let width = vectorcraft_doc::live::nodes_bounds(&source).unwrap().width();
+    let mut spec = RepeatSpec::grid(source, pitch - width, 0.0);
+    if let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind {
+        (*rows, *cols) = (1, 2);
+    }
+    Arc::new(Node::new(d.alloc_id(), NodeKind::Repeat(spec)))
+}
+
+/// `n` moved by (`x`, `y`).
+fn moved_by(n: &Node, x: f64, y: f64) -> Arc<Node> {
+    let mut n = n.clone();
+    n.transform(Affine::translate((x, y)), false);
+    Arc::new(n)
+}
+
+/// A blend from `first` to `last` with one step between them.
+fn blended(d: &mut Document, first: Arc<Node>, last: Arc<Node>) -> Arc<Node> {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, NodeKind};
+
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+    Arc::new(Node::new(d.alloc_id(), NodeKind::Blend { children: vec![first, last], spec }))
+}
+
+/// A Rasterize image has room for the letters at the edge of a repeat's copy and of a blend's step,
+/// and for a letter that moves in the art of an inline symbol that stays in its place: it draws them
+/// as an image that covers the whole page does.
+#[test]
+fn a_rasterize_image_has_room_for_letters_in_copies_and_inline_symbols() {
+    use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    let _fonts = fonts_steady();
+    // The bar at 10.6 ends at 19 23/30. It is drawn at 11, up to 20 1/6.
+    let mut d = barred_group(10.6);
+    let members = d.layers[0].children().unwrap()[0].children().unwrap().clone();
+    let (bar, square) = (Arc::clone(&members[0]), Arc::clone(&members[1]));
+    let copies = repeated(&mut d, Arc::clone(&bar), 20.0);
+    // The step has the baseline 40, between those of the two keys. The type box of the upper key starts
+    // 30.15 pt above its baseline, on the page, so the image starts at the page corner and its pixels are
+    // those of the page.
+    let steps = blended(&mut d, moved_by(&bar, 0.0, -9.0), moved_by(&bar, 0.0, 9.0));
+    // The symbol's art starts at 0, 2.6 pt before the bar in it. The type puts the art at 10, at the
+    // art's own size: the characters are as large as the art is high. The bar at 12.6 ends at
+    // 21 23/30. It is drawn at 13, up to 22 1/6.
+    let art = Node::group(d.alloc_id(), vec![Arc::clone(&square), moved_by(&bar, -8.0, -20.0)]);
+    d.symbols.push(Symbol { dynamic: false, name: "Bar".into(), art: Arc::new(art) });
+    let size = d.symbol_art_bounds("Bar").unwrap().height();
+    let style = CharStyle { font_family: "Source Sans 3".into(), size, fill: Paint::solid(Color::BLACK), ..Default::default() };
+    let mut t = TextObject::point(Point::new(10.0, 40.0), "", style.clone());
+    t.runs = vec![TextRun::inline(InlineArt::new("Bar"), style)];
+    let inline = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))));
+
+    let page = |members: Vec<Arc<Node>>| {
+        let mut d = d.clone();
+        let group = &mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0];
+        *Arc::make_mut(group).children_mut().unwrap() = members;
+        d.resolve_inline_art_with(&mut |t| t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).bounds));
+        d
+    };
+    let corner = moved_by(&square, 59.0, 59.0);
+    // The column that each last letter covers a sixth of.
+    for (name, member, column) in [("a repeat", copies, 40), ("a blend", steps, 20), ("an inline symbol", inline, 22)] {
+        let own = page(vec![Arc::clone(&member), Arc::clone(&square)]);
+        let whole = page(vec![member, Arc::clone(&square), Arc::clone(&corner)]);
+        let draw = |d: &Document| Renderer::new().render(d, 60, 60, Affine::IDENTITY, &page_options(crate::AntiAlias::Art)).pixels;
+        let (own, whole) = with_fonts_unchanged(|| (draw(&own), draw(&whole)));
+        // The rows above the square in the lower corner of the page.
+        let (own, whole) = (&own[..59 * 240], &whole[..59 * 240]);
+        let most = |column: usize| whole.as_chunks::<240>().0.iter().map(|row| row[column * 4 + 3]).max().unwrap();
+        assert!(most(column).abs_diff(43) <= 4, "{name}: a letter covers a sixth of column {column}: {}", most(column));
+        assert_eq!(most(column + 1), 0, "{name}: nothing is drawn past the letter");
+        let off = most_off(own, whole);
+        assert!(off <= 1, "{name}: a pixel is {off} levels off in an image as large as the art");
+    }
+}
+
+/// The output image leaves room for a letter moved by two inline placements and its own snap.
+#[test]
+fn a_rasterize_image_has_room_for_letters_moved_by_nested_inline_symbols() {
+    use vectorcraft_doc::text::{CharStyle, InlineArt, TextObject, TextRun};
+    use vectorcraft_doc::{NodeKind, Symbol};
+
+    let _fonts = fonts_steady();
+    let mut d = barred_group(0.51);
+    let group = &d.layers[0].children().unwrap()[0];
+    let bar = Arc::clone(&group.children().unwrap()[0]);
+    let raster = effects::raster_effects_of(&group.appearance.effects, group.id.0);
+    let [effects::RasterFx::Rasterize(raster)] = raster.as_slice() else { panic!("expected one Rasterize effect") };
+    let square = Arc::new(Node::path(
+        d.alloc_id(),
+        shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 50.0)),
+        Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+    ));
+    let inline = |d: &mut Document, name: &str, members: Vec<Arc<Node>>| {
+        let art = Arc::new(Node::group(d.alloc_id(), members));
+        d.symbols.push(Symbol { dynamic: false, name: name.into(), art });
+        let size = d.symbol_art_bounds(name).unwrap().height();
+        let style = CharStyle { font_family: "Source Sans 3".into(), size, ..Default::default() };
+        let mut t = TextObject::point(Point::new(0.51, 40.0), "", style.clone());
+        t.runs = vec![TextRun::inline(InlineArt::new(name), style)];
+        d.resolve_text_inline(&mut t);
+        t.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t).bounds);
+        Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(t))))
+    };
+    let inner = inline(&mut d, "Bar", vec![Arc::clone(&square), bar]);
+    let outer = inline(&mut d, "Inner", vec![square, inner]);
+    let room = Rect::new(0.0, 0.0, 11.0, 80.0);
+    // The bar starts at 1.53 and ends inside the room. Its three snaps put it at 3, past column 12.
+    let grown =
+        with_fonts_unchanged(|| effects::with_letters_room_of(&d.symbol_boxes(), std::slice::from_ref(outer.as_ref()), raster, room, Some(room)));
+    let right = grown.x1;
+    assert!(right >= bar_end(3.0), "the image ends at {right}, inside the snapped bar");
+    assert!(right < bar_end(3.0) + 1.0, "the image ends at {right}, more than a pixel past the snapped bar");
+}
+
+/// Inner Glow and Feather on a group clip type in a repeat, a blend and an intertwine to the letters as
+/// drawn on whole pixels: letters between pixels give the pixels of the same letters at the whole pixels
+/// they are drawn on.
+#[test]
+fn effects_on_a_group_clip_letters_in_copies_to_where_they_are_drawn() {
+    use vectorcraft_doc::NodeKind;
+
+    let _fonts = fonts_steady();
+    let glow = ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3}));
+    let feather = ("stylize.feather", json!({"radius": 2}));
+    for (effect, copied) in [&glow, &feather].into_iter().flat_map(|effect| ["repeat", "blend", "intertwine"].map(|copied| (effect, copied))) {
+        let name = format!("{} on a group with a {copied}", effect.0);
+        let draw = |x: f64, y: f64| {
+            let mut d = type_page(Point::new(x, y), "H", false, &[]);
+            let letter = Arc::clone(&d.layers[0].children().unwrap()[0]);
+            let last = moved_by(&letter, 24.0, 0.0);
+            let copies = match copied {
+                "repeat" => repeated(&mut d, letter, 24.0),
+                "blend" => blended(&mut d, letter, last),
+                _ => Arc::new(Node::new(d.alloc_id(), NodeKind::Intertwine { children: vec![letter, last] })),
+            };
+            Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0] = copies;
+            let d = in_group(d, effect.clone());
+            Renderer::new().render(&d, 60, 60, Affine::IDENTITY, &page_options(crate::AntiAlias::Type)).pixels
+        };
+        let (between, whole, next) = with_fonts_unchanged(|| (draw(10.37, 40.61), draw(10.0, 41.0), draw(11.0, 41.0)));
+        assert!(most_off(&whole, &next) > 100, "{name}: the letters show");
+        let off = most_off(&between, &whole);
+        assert!(off <= 4, "{name}: a pixel is {off} levels off that of the letters as drawn");
+    }
+}
+
+/// Inner Glow and Feather on type with a raster effect on a fill of its own clip to the letters and the
+/// underline as drawn on whole pixels.
+#[test]
+fn effects_on_type_with_a_raster_effect_on_its_fill_clip_to_the_type_as_drawn() {
+    use vectorcraft_doc::{AppearanceItem, NodeKind};
+
+    let _fonts = fonts_steady();
+    let glow = ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3}));
+    let feather = ("stylize.feather", json!({"radius": 2}));
+    for (effect, underline) in [(&glow, false), (&glow, true), (&feather, false), (&feather, true)] {
+        let name = format!("{}, underline {underline}", effect.0);
+        let draw = |x: f64, y: f64, anti_alias| {
+            let mut d = type_page(Point::new(x, y), "H", false, std::slice::from_ref(effect));
+            let letter = Arc::make_mut(&mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0]);
+            let NodeKind::Text(t) = &mut letter.kind else { panic!("the letter is type") };
+            t.runs[0].style.underline = underline;
+            letter.appearance.items = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).items;
+            let AppearanceItem::Fill(fill) = &mut letter.appearance.items[0] else { panic!("the first item is a fill") };
+            // The fill keeps its sharp edges.
+            fill.effects = vec![Effect { id: "blur.gaussian".into(), params: json!({"radius": 0}), visible: true }];
+            assert!(super::draws_type_rows(letter));
+            Renderer::new().render(&d, 60, 60, Affine::IDENTITY, &page_options(anti_alias)).pixels
+        };
+        let snapped = |x, y| draw(x, y, crate::AntiAlias::Type);
+        let (between, whole, next) = with_fonts_unchanged(|| (snapped(10.37, 40.61), snapped(10.0, 41.0), snapped(11.0, 41.0)));
+        assert!(most_off(&whole, &next) > 100, "{name}: the letters show");
+        let off = most_off(&between, &whole);
+        assert!(off <= 4, "{name}: a pixel is {off} levels off that of the letters as drawn");
+        // Type on whole pixels looks the same when nothing moves it there.
+        let still = with_fonts_unchanged(|| draw(10.0, 41.0, crate::AntiAlias::Art));
+        let off = most_off(&whole, &still);
+        assert!(off <= 4, "{name}: a pixel is {off} levels off that of the type without Type anti-aliasing");
+    }
+}
+
+/// One past the last row of `pixels`, 480 wide, with a pixel that `shows`.
+fn last_row(pixels: &[u8], shows: &dyn Fn(&[u8; 4]) -> bool) -> usize {
+    pixels.as_chunks::<1920>().0.iter().rposition(|row| row.as_chunks::<4>().0.iter().any(shows)).unwrap() + 1
+}
+
+/// Inner Glow on a group ends at the letters of a repeat in it where a Rasterize effect of the type
+/// draws them, on the pixels of the image of each copy, in a second frame too.
+#[test]
+fn inner_glow_on_a_group_follows_the_images_of_letters_in_a_repeat() {
+    let _fonts = fonts_steady();
+    let baseline = 40.61_f64;
+    let mut apart = 0;
+    for resolution in [72, 54, 48, 40] {
+        let image = ("rasterize", json!({"useDocumentResolution": false, "resolution": resolution, "antiAlias": "type"}));
+        let mut d = type_page(Point::new(10.37, baseline), "H", false, &[image]);
+        let alone = d.clone();
+        let letter = Arc::clone(&d.layers[0].children().unwrap()[0]);
+        let copies = repeated(&mut d, letter, 24.0);
+        Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0] = copies;
+        let d = in_group(d, ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3})));
+        let (alone, first, second) = with_fonts_unchanged(|| {
+            let mut kept = Renderer::new();
+            let draw = |r: &mut Renderer, d: &Document| r.render(d, 480, 480, Affine::scale(8.0), &page_options(crate::AntiAlias::Art)).pixels;
+            (draw(&mut Renderer::new(), &alone), draw(&mut kept, &d), draw(&mut kept, &d))
+        });
+        let drawn = last_row(&alone, &|p| p[3] >= 128);
+        let red = last_row(&first, &|p| p[0] > p[1].saturating_add(32));
+        assert!(red.abs_diff(drawn) <= 1, "{resolution} ppi: the glow ends at {red}, the letters at {drawn}");
+        assert!(first == second, "{resolution} ppi: the second frame draws the same glow");
+        apart += usize::from((drawn as f64 - 8.0 * baseline).abs() > 2.6);
+    }
+    assert!(apart > 0, "an image puts the letters on another baseline than the type has");
+}
+
+/// Inner Glow on a group follows the letters in a Repeater whose cells fit the symbol art beside them:
+/// a renderer that drew the small art draws the page of the large art as a new renderer does, with each
+/// edge smoothing.
+#[test]
+fn inner_glow_on_a_group_follows_letters_that_symbol_art_moves_in_a_repeater() {
+    use vectorcraft_doc::{NodeKind, RepeatKind, RepeatSpec, Symbol};
+
+    let _fonts = fonts_steady();
+    let mut small = type_page(Point::new(10.37, 40.61), "H", false, &[]);
+    let letter = Arc::clone(&small.layers[0].children().unwrap()[0]);
+    let square = |id, side: f64| {
+        let path = shapes::rectangle(Rect::new(0.0, 0.0, side, side));
+        Arc::new(Node::path(id, path, Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0)))
+    };
+    let id = small.alloc_id();
+    small.symbols.push(Symbol { dynamic: false, name: "Square".into(), art: square(id, 2.0) });
+    let xf = Affine::translate((10.0, 15.0));
+    let instance = Node::new(small.alloc_id(), NodeKind::SymbolInstance { symbol: "Square".into(), xf });
+    // The letter is above the square, which covers it in the large art otherwise.
+    let source = Node::group(small.alloc_id(), vec![Arc::new(instance), letter]);
+    let boundary = Node::path(small.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)), Appearance::default());
+    let mut spec = RepeatSpec::repeater(vec![Arc::new(source)], Arc::new(boundary));
+    if let RepeatKind::Repeater(grid) = &mut spec.kind {
+        (grid.symbol_art, grid.clipped) = (true, false);
+    }
+    let repeater = Node::new(small.alloc_id(), NodeKind::Repeat(spec));
+    Arc::make_mut(&mut small.layers[0]).children_mut().unwrap()[0] = Arc::new(repeater);
+    let small = in_group(small, ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3})));
+    let mut large = small.clone();
+    large.symbols[0].art = square(id, 60.0);
+    for anti_alias in [crate::AntiAlias::Type, crate::AntiAlias::Art] {
+        let draw = |r: &mut Renderer, d: &Document| r.render(d, 60, 60, Affine::IDENTITY, &page_options(anti_alias)).pixels;
+        let (before, kept, fresh) = with_fonts_unchanged(|| {
+            let mut r = Renderer::new();
+            (draw(&mut r, &small), draw(&mut r, &large), draw(&mut Renderer::new(), &large))
+        });
+        assert!(most_off(&before, &fresh) > 100, "{anti_alias:?}: the letters change with the symbol");
+        let off = most_off(&kept, &fresh);
+        assert!(off <= 1, "{anti_alias:?}: a pixel is {off} levels off in a renderer that drew the small symbol");
+    }
+}
+
+/// A Rasterize effect with Type anti-aliasing puts the letters on its own pixel grid, even when a
+/// Transform effect moves the image or the outer image uses a different anti-aliasing mode.
+#[test]
+fn an_outline_on_pixels_has_rasterized_letters_on_the_pixels_of_their_image() {
+    let _fonts = fonts_steady();
+    let mut apart = 0;
+    for resolution in [72, 54, 48, 40] {
+        let mut group = Arc::clone(&barred_group(10.5).layers[0].children().unwrap()[0]);
+        let params = json!({"useDocumentResolution": false, "resolution": resolution, "antiAlias": "type"});
+        let members = Arc::make_mut(&mut group);
+        members.appearance.effects.clear();
+        let bar = Arc::make_mut(&mut members.children_mut().unwrap()[0]);
+        bar.appearance.effects = vec![Effect { id: "rasterize".into(), params, visible: true }];
+        let bar = bar.clone();
+        let mut placed = bar.clone();
+        placed.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveV": 7}), visible: true });
+        let mut placed_group = group.as_ref().clone();
+        placed_group.children_mut().unwrap()[0] = Arc::new(placed.clone());
+        let d = Document::new(60.0, 60.0);
+        let moved = with_fonts_unchanged(|| {
+            let end = |outline: Option<(craft_geom::BezPath, _)>| craft_geom::Shape::bounding_box(&outline.unwrap().0).y1;
+            let top = super::predicates::rasterize_bounds(&d.symbol_boxes(), &bar).unwrap().y0;
+            // The baseline at 40 snaps to whole pixels of the image, which starts at the top of the type.
+            let pixel = 72.0 / f64::from(resolution);
+            let moved = top + ((40.0 - top) / pixel + 0.5).floor() * pixel - 40.0;
+            for (name, art) in [("in a group", group.as_ref()), ("transformed", &placed), ("transformed in a group", &placed_group)] {
+                let before = end(crate::drawn_outline(&d, art));
+                for anti_alias in crate::AntiAlias::ALL {
+                    let off = end(crate::drawn_outline_on_pixels(&d, art, Affine::IDENTITY, anti_alias)) - before;
+                    assert!((off - moved).abs() < 1e-3, "{resolution} ppi, {anti_alias:?}, {name}: the outline moves by {off}, the bar by {moved}");
+                }
+            }
+            moved
+        });
+        apart += usize::from(moved.abs() > 0.05);
+    }
+    assert!(apart > 0, "an image puts the bar on another baseline than the type has");
+}
+
+/// Type with a raster effect on a fill of its own has its letters on the whole pixels of the image, as
+/// the same type without that effect has.
+#[test]
+fn an_outline_on_pixels_moves_type_with_a_raster_effect_on_its_fill() {
+    use vectorcraft_doc::AppearanceItem;
+
+    let _fonts = fonts_steady();
+    let d = Document::new(60.0, 60.0);
+    let mut plain = barred_group(10.5).layers[0].children().unwrap()[0].children().unwrap()[0].as_ref().clone();
+    plain.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    let mut blurred = plain.clone();
+    let AppearanceItem::Fill(fill) = &mut blurred.appearance.items[0] else { panic!("the first item is a fill") };
+    fill.effects = vec![Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true }];
+    assert!(effects::has_type_row_raster(&blurred));
+    with_fonts_unchanged(|| {
+        let end = |n: &Node, anti_alias| {
+            let (outline, _) = crate::drawn_outline_on_pixels(&d, n, Affine::IDENTITY, anti_alias).unwrap();
+            craft_geom::Shape::bounding_box(&outline).x1
+        };
+        let (still, moved) = (end(&blurred, crate::AntiAlias::Art), end(&blurred, crate::AntiAlias::Type));
+        assert!((still - bar_end(10.5)).abs() < 1e-3, "without Type anti-aliasing the outline ends at {still}");
+        assert!((moved - bar_end(11.0)).abs() < 1e-3, "on whole pixels the outline ends at {moved}");
+        assert!((moved - end(&plain, crate::AntiAlias::Type)).abs() < 1e-3);
+    });
+}
+
+/// The mask of type with a raster effect on a fill of its own has the underline too, in the place where
+/// the image draws it. A clipping path uses the glyphs alone.
+#[test]
+fn an_outline_on_pixels_keeps_the_underline_of_type_with_a_raster_effect_on_its_fill() {
+    use craft_geom::Shape;
+    use vectorcraft_doc::{AppearanceItem, NodeKind};
+
+    let _fonts = fonts_steady();
+    let d = Document::new(60.0, 60.0);
+    let mut bar = barred_group(10.5).layers[0].children().unwrap()[0].children().unwrap()[0].as_ref().clone();
+    bar.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+    let AppearanceItem::Fill(fill) = &mut bar.appearance.items[0] else { panic!("the first item is a fill") };
+    fill.effects = vec![Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true }];
+    let mut underlined = bar.clone();
+    let NodeKind::Text(t) = &mut underlined.kind else { panic!("the bar is type") };
+    t.runs[0].style.underline = true;
+    for anti_alias in ["art", "type"] {
+        let grid = (Affine::IDENTITY, if anti_alias == "type" { crate::AntiAlias::Type } else { crate::AntiAlias::Art });
+        let start = if anti_alias == "type" { 11.0 } else { 10.5 };
+        let mask = |n: &Node| crate::drawn_outline_on_pixels(&d, n, grid.0, grid.1).unwrap().0.bounding_box();
+        let (alone, both) = with_fonts_unchanged(|| (mask(&bar), mask(&underlined)));
+        assert!(both.y1 > alone.y1 + 0.5, "{anti_alias}: the mask ends at {}, without the underline at {}", both.y1, alone.y1);
+        assert!((both.x1 - bar_end(start)).abs() < 1e-3, "{anti_alias}: the underline ends at {}", both.x1);
+
+        let moved = |n: &Node| {
+            let mut n = n.clone();
+            let (id, params) = point_pixels(anti_alias, false);
+            n.appearance.effects = vec![
+                Effect { id: id.into(), params, visible: true },
+                Effect { id: "distort.transform".into(), params: json!({"moveV": 7}), visible: true },
+            ];
+            let (outline, _) = crate::fx::placed_type_outline_on_pixels(&d.symbol_boxes(), &n, grid, true).unwrap();
+            outline.bounding_box()
+        };
+        let (alone, both) = with_fonts_unchanged(|| (moved(&bar), moved(&underlined)));
+        assert!((both.y1 - alone.y1).abs() < 1e-3, "{anti_alias}: a clipping path ends at {}, its glyphs at {}", both.y1, alone.y1);
+    }
+}
+
+/// Outer Glow follows the moved letters on their image grid. A later white Rasterize clips to its box.
+#[test]
+fn an_outline_on_pixels_follows_a_single_transformed_type_image_under_raster_effects() {
+    use craft_geom::Shape;
+
+    let _fonts = fonts_steady();
+    let d = Document::new(60.0, 60.0);
+    let end = |art: &Node| {
+        let (outline, _) = crate::drawn_outline_on_pixels(&d, art, Affine::IDENTITY, crate::AntiAlias::Art).unwrap();
+        outline.bounding_box()
+    };
+    let mut moved = false;
+    for resolution in [72, 54, 48, 40] {
+        let mut image = barred_group(10.5).layers[0].children().unwrap()[0].children().unwrap()[0].as_ref().clone();
+        let raster = json!({"useDocumentResolution": false, "resolution": resolution, "antiAlias": "type"});
+        image.appearance.effects = vec![
+            Effect { id: "rasterize".into(), params: raster, visible: true },
+            Effect { id: "distort.transform".into(), params: json!({"moveV": 7}), visible: true },
+        ];
+        with_fonts_unchanged(|| {
+            let expected = end(&image);
+            let original = crate::drawn_outline(&d, &image).unwrap().0.bounding_box();
+            moved |= (expected.y1 - original.y1).abs() > 0.05;
+            let mut image = image.clone();
+            image.appearance.effects.push(Effect { id: "stylize.outerGlow".into(), params: json!({"blur": 3}), visible: true });
+            assert!(effects::placed_image_group(&image).is_some());
+            assert!((end(&image).y1 - expected.y1).abs() < 1e-3, "{resolution} ppi");
+            image.appearance.effects.push(Effect { id: "rasterize".into(), params: json!({"background": "white"}), visible: true });
+            let white = crate::drawn_outline(&d, &image).unwrap().0.bounding_box();
+            assert!(white.width() > expected.width());
+            assert_eq!(end(&image), white);
+        });
+    }
+    assert!(moved, "an image moves the baseline");
+}
+
+/// Type that is a clipping path and has a Rasterize effect clips to the letters where the image of its
+/// fill draws them, and so does Inner Glow on a group around the clip group.
+#[test]
+fn a_clipping_path_of_rasterized_type_clips_to_the_letters_of_its_image() {
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+
+    let _fonts = fonts_steady();
+    let baseline = 40.61_f64;
+    let glow = ("stylize.innerGlow", json!({"color": "#0000ff", "mode": "normal", "opacity": 100, "blur": 3}));
+    let mut apart = 0;
+    for (resolution, anti_alias) in [72, 54, 48, 40].into_iter().flat_map(|ppi| [(ppi, crate::AntiAlias::Type), (ppi, crate::AntiAlias::Art)]) {
+        let image = ("rasterize", json!({"useDocumentResolution": false, "resolution": resolution, "antiAlias": "type"}));
+        let draw = |d: &Document| Renderer::new().render(d, 480, 480, Affine::scale(8.0), &page_options(anti_alias)).pixels;
+        let clipped = |effects: &[(&str, serde_json::Value)]| {
+            let style = CharStyle { font_family: "Source Sans 3".into(), size: 33.0, fill: Paint::solid(Color::WHITE), ..Default::default() };
+            let mut d = type_clip_page((60.0, 60.0), TextObject::point(Point::new(10.37, baseline), "H", style), Point::ZERO, effects);
+            let mut group = &mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0];
+            if !effects.is_empty() {
+                group = &mut Arc::make_mut(group).children_mut().unwrap()[0];
+            }
+            let clip = &mut Arc::make_mut(group).children_mut().unwrap()[0];
+            let (id, params) = image.clone();
+            Arc::make_mut(clip).appearance.effects = vec![Effect { id: id.into(), params, visible: true }];
+            d
+        };
+        let (alone, shown, glowing) = with_fonts_unchanged(|| {
+            let alone = draw(&type_page(Point::new(10.37, baseline), "H", false, std::slice::from_ref(&image)));
+            (alone, draw(&clipped(&[])), draw(&clipped(std::slice::from_ref(&glow))))
+        });
+        let drawn = last_row(&alone, &|p| p[3] >= 128);
+        // The black square shows in the letter, and the glow is blue over it.
+        let black = last_row(&shown, &|p| p[3] >= 128 && p[0] < 128);
+        let blue = last_row(&glowing, &|p| p[2] > p[0].saturating_add(32));
+        let case = format!("{resolution} ppi in a frame with {anti_alias:?}");
+        assert!(black.abs_diff(drawn) <= 1, "{case}: the clipped art ends at {black}, the letter at {drawn}");
+        assert!(blue.abs_diff(drawn) <= 1, "{case}: the glow ends at {blue}, the letter at {drawn}");
+        apart += usize::from((drawn as f64 - 8.0 * baseline).abs() > 2.6);
+    }
+    assert!(apart > 0, "an image puts the letter on another baseline than the type has");
+}
+
+/// Type that is a clipping path clips to the letters of its Rasterize image where a Transform effect
+/// moves that image, also with Outer Glow after it, on the page and in the outline for output.
+#[test]
+fn a_clipping_path_of_rasterized_type_clips_to_the_letters_where_a_transform_moves_them() {
+    use craft_geom::Shape;
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+
+    let _fonts = fonts_steady();
+    let mut apart = 0;
+    for (resolution, glows) in [72, 54, 48, 40].into_iter().flat_map(|ppi| [(ppi, false), (ppi, true)]) {
+        let image = ("rasterize", json!({"useDocumentResolution": false, "resolution": resolution, "antiAlias": "type"}));
+        let moved = ("distort.transform", json!({"moveV": 7}));
+        let alone = type_page(Point::new(10.37, 40.61), "H", false, &[image.clone(), moved.clone()]);
+        let style = CharStyle { font_family: "Source Sans 3".into(), size: 33.0, fill: Paint::solid(Color::WHITE), ..Default::default() };
+        let mut d = type_clip_page((60.0, 60.0), TextObject::point(Point::new(10.37, 40.61), "H", style), Point::ZERO, &[]);
+        let group = &mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0];
+        let clip = Arc::make_mut(&mut Arc::make_mut(group).children_mut().unwrap()[0]);
+        clip.appearance.effects = [image, moved].into_iter().map(|(id, params)| Effect { id: id.into(), params, visible: true }).collect();
+        if glows {
+            clip.appearance.effects.push(Effect { id: "stylize.outerGlow".into(), params: json!({"blur": 3}), visible: true });
+        }
+        let group = &d.layers[0].children().unwrap()[0];
+        for anti_alias in [crate::AntiAlias::Type, crate::AntiAlias::Art] {
+            let case = format!("{resolution} ppi in a frame with {anti_alias:?}, Outer Glow {glows}");
+            let draw = |r: &mut Renderer, d: &Document| r.render(d, 480, 480, Affine::scale(8.0), &page_options(anti_alias)).pixels;
+            let (letter, first, second, output, before) = with_fonts_unchanged(|| {
+                let mut kept = Renderer::new();
+                let end = |outline: Option<(craft_geom::BezPath, _)>| 8.0 * outline.unwrap().0.bounding_box().y1;
+                let output = end(crate::drawn_outline_on_pixels(&d, group, Affine::IDENTITY, anti_alias));
+                let letter = draw(&mut Renderer::new(), &alone);
+                (letter, draw(&mut kept, &d), draw(&mut kept, &d), output, end(crate::drawn_outline(&d, group)))
+            });
+            let drawn = last_row(&letter, &|p| p[3] >= 128);
+            // The black square shows in the letter.
+            let black = last_row(&first, &|p| p[3] >= 128 && p[0] < 128);
+            assert!(black.abs_diff(drawn) <= 1, "{case}: the clipped art ends at {black}, the letter at {drawn}");
+            assert!((output - black as f64).abs() < 1.3, "{case}: the outline for output ends at {output}, the clipped art at {black}");
+            assert!(first == second, "{case}: the second frame draws the same pixels");
+            apart += usize::from((drawn as f64 - before).abs() > 2.6);
+        }
+    }
+    assert!(apart > 0, "an image puts the letter on another baseline than the type has");
+}
+
+/// A clipping path of type whose Rasterize image is over its limits clips to the letters on the frame's
+/// pixels in one place of the image and in places a whole number of pixels apart. In places on different
+/// parts of a pixel it clips to the letters before they move.
+#[test]
+fn a_clipping_path_of_type_with_an_image_over_its_limits_clips_to_the_letters_in_each_place() {
+    use super::raster::{RASTERIZE_BUDGET, RASTERIZED_FROM_FRAME};
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+
+    let _fonts = fonts_steady();
+    let opts = page_options(crate::AntiAlias::Type);
+    let cases = [
+        ("one place", json!({"moveV": 7}), true),
+        ("places whole pixels apart", json!({"moveH": 26, "copies": 1}), true),
+        ("places half a pixel apart", json!({"moveH": 26.5, "copies": 1}), false),
+    ];
+    for (name, transform, follows) in cases {
+        let draw = |x: f64, y: f64| {
+            let style = CharStyle { font_family: "Source Sans 3".into(), size: 33.0, fill: Paint::solid(Color::WHITE), ..Default::default() };
+            let mut d = type_clip_page((60.0, 60.0), TextObject::point(Point::new(x, y), "H", style), Point::ZERO, &[]);
+            let group = &mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0];
+            let clip = Arc::make_mut(&mut Arc::make_mut(group).children_mut().unwrap()[0]);
+            clip.appearance.effects = [point_pixels("type", false), ("distort.transform", transform.clone())]
+                .into_iter()
+                .map(|(id, params)| Effect { id: id.into(), params, visible: true })
+                .collect();
+            let pixels = Renderer::new().render(&d, 60, 60, Affine::IDENTITY, &opts).pixels;
+            // How much of each pixel the black square covers: the letter below it is white.
+            pixels.as_chunks::<4>().0.iter().map(|p| p[3].saturating_sub(p[0])).collect::<Vec<u8>>()
+        };
+        let from_frame = RASTERIZED_FROM_FRAME.get();
+        let (between, whole, next) = with_fonts_unchanged(|| {
+            let budget = RASTERIZE_BUDGET.replace(50.0);
+            let drawn = (draw(10.37, 40.61), draw(10.0, 41.0), draw(11.0, 41.0));
+            RASTERIZE_BUDGET.set(budget);
+            drawn
+        });
+        assert!(RASTERIZED_FROM_FRAME.get() > from_frame, "{name}: the image is drawn at the frame's resolution");
+        assert!(most_off(&whole, &next) > 40, "{name}: the clipped art shows in the letter");
+        let off = most_off(&between, &whole);
+        assert_eq!(off <= 4, follows, "{name}: the clipped art in a pixel is {off} levels off that of the letter on whole pixels");
+    }
+}
+
+/// Output clips to the fill's image grid when the text paints a fill, and to the stroke's grid
+/// otherwise, also where a Transform effect moves the image.
+#[test]
+fn an_output_clip_of_rasterized_type_uses_the_grid_of_its_clip_paint() {
+    use craft_geom::Shape;
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+
+    let _fonts = fonts_steady();
+    let mut distinct = [false; 2];
+    let cases = [(true, 0.8), (true, 1.4), (false, 1.4)];
+    for (moves, (fill, width)) in [false, true].into_iter().flat_map(|moves| cases.map(|case| (moves, case))) {
+        let style = CharStyle {
+            font_family: "Source Sans 3".into(),
+            size: 33.0,
+            fill: if fill { Paint::solid(Color::WHITE) } else { Paint::None },
+            stroke: Paint::solid(Color::BLACK),
+            stroke_width: width,
+            ..Default::default()
+        };
+        let mut d = type_clip_page((60.0, 60.0), TextObject::point(Point::new(10.37, 40.61), "H", style), Point::ZERO, &[]);
+        let group = &mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0];
+        let clip = Arc::make_mut(&mut Arc::make_mut(group).children_mut().unwrap()[0]);
+        let (id, params) = point_pixels("type", false);
+        clip.appearance.effects = vec![
+            Effect { id: id.into(), params, visible: true },
+            Effect { id: "distort.transform".into(), params: json!({"moveV": 7}), visible: moves },
+        ];
+        let group = &d.layers[0].children().unwrap()[0];
+        let clip = &group.children().unwrap()[0];
+        let paint = clip.clip_paint();
+        let paint = paint.fill.or(paint.stroke).unwrap();
+        with_fonts_unchanged(|| {
+            let end = |art: &Node| {
+                let (outline, _) = crate::drawn_outline_on_pixels(&d, art, Affine::IDENTITY, crate::AntiAlias::Art).unwrap();
+                outline.bounding_box().y1
+            };
+            let expected = end(&paint);
+            distinct[usize::from(moves)] |= (expected - end(clip)).abs() > 0.05;
+            assert!((end(group) - expected).abs() < 1e-3, "fill {fill}, stroke width {width}, moved {moves}");
+        });
+    }
+    assert_eq!(distinct, [true; 2], "the whole text and its clip paint can put the letters on different grids");
+}
+
+/// A clip group whose clipping path is marked and lies above another member clips to the letters of that
+/// path on whole pixels, for live type, for type with a Rasterize image that a Transform effect moves, and
+/// for type in a repeat.
+#[test]
+fn an_outline_on_pixels_clips_to_the_marked_type_above_another_member() {
+    use craft_geom::Shape;
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    use vectorcraft_doc::{NodeKind, RepeatKind, RepeatSpec};
+
+    let _fonts = fonts_steady();
+    for case in ["live", "placed image", "repeat"] {
+        let style = CharStyle { font_family: "Source Sans 3".into(), size: 33.0, fill: Paint::solid(Color::WHITE), ..Default::default() };
+        let mut d = type_clip_page((60.0, 60.0), TextObject::point(Point::new(10.37, 40.61), "H", style), Point::ZERO, &[]);
+        let mut group = d.layers[0].children().unwrap()[0].as_ref().clone();
+        let mut clip = group.children().unwrap()[0].as_ref().clone();
+        if case == "placed image" {
+            let (id, params) = point_pixels("type", false);
+            clip.appearance.effects = vec![
+                Effect { id: id.into(), params, visible: true },
+                Effect { id: "distort.transform".into(), params: json!({"moveV": 7}), visible: true },
+            ];
+        } else if case == "repeat" {
+            let mut spec = RepeatSpec::grid(vec![Arc::new(clip)], 4.0, 0.0);
+            if let RepeatKind::Grid { rows, cols, .. } = &mut spec.kind {
+                (*rows, *cols) = (1, 2);
+            }
+            clip = Node::new(d.alloc_id(), NodeKind::Repeat(spec));
+        }
+        clip.set_clipping_path(true);
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0));
+        let square = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        let members = group.children_mut().unwrap();
+        members[0] = Arc::new(clip);
+        members.insert(0, Arc::new(square));
+        with_fonts_unchanged(|| {
+            let area = |art: &Node| {
+                let outline = crate::drawn_outline_on_pixels(&d, art, Affine::IDENTITY, crate::AntiAlias::Type);
+                outline.unwrap_or_else(|| panic!("{case}: there is an outline")).0.bounding_box()
+            };
+            // The same clip group with its clipping path at the bottom.
+            let mut alone = group.clone();
+            alone.children_mut().unwrap().remove(0);
+            let (clipped, letters) = (area(&group), area(&alone));
+            assert!(letters.x0 > 6.0, "{case}: the letters are beside the small square, at {letters:?}");
+            let off = (clipped.origin() - letters.origin()).hypot() + (clipped.x1 - letters.x1).hypot(clipped.y1 - letters.y1);
+            assert!(off < 1e-6, "{case}: the group clips to {clipped:?}, the letters are at {letters:?}");
+        });
+    }
+}
+
+#[test]
+fn an_output_clip_uses_the_glyphs_in_a_transformed_white_rasterize_image() {
+    use craft_geom::Shape;
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+
+    let _fonts = fonts_steady();
+    let style = CharStyle { font_family: "Source Sans 3".into(), size: 33.0, fill: Paint::solid(Color::WHITE), ..Default::default() };
+    let t = TextObject::point(Point::new(10.37, 40.61), "H", style);
+    let mut d = type_clip_page((60.0, 60.0), t, Point::ZERO, &[]);
+    let group = &mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0];
+    let clip = Arc::make_mut(&mut Arc::make_mut(group).children_mut().unwrap()[0]);
+    let (id, mut params) = point_pixels("type", false);
+    params["addAround"] = json!(3);
+    params["background"] = json!("transparent");
+    clip.appearance.effects =
+        vec![Effect { id: id.into(), params, visible: true }, Effect { id: "distort.transform".into(), params: json!({"moveV": 7}), visible: true }];
+    let transparent = Arc::clone(group);
+    let clip = Arc::make_mut(&mut Arc::make_mut(group).children_mut().unwrap()[0]);
+    clip.appearance.effects[0].params["background"] = json!("white");
+
+    with_fonts_unchanged(|| {
+        let outline = |n: &Node| crate::drawn_outline_on_pixels(&d, n, Affine::IDENTITY, crate::AntiAlias::Art).unwrap();
+        let group = &d.layers[0].children().unwrap()[0];
+        let glyphs = outline(&transparent);
+        assert_eq!(outline(group), glyphs);
+        let painted = outline(&group.children().unwrap()[0]).0.bounding_box();
+        assert!(painted.width() > glyphs.0.bounding_box().width(), "the painted white image includes the space around the glyphs");
+    });
+}
+
+/// `d`, a page with one object, with that object in a group with `effect`.
+fn in_group(mut d: Document, (id, params): (&str, serde_json::Value)) -> Document {
+    let member = Arc::clone(&d.layers[0].children().unwrap()[0]);
+    let mut group = Node::group(d.alloc_id(), vec![member]);
+    group.appearance.effects = vec![Effect { id: id.into(), params, visible: true }];
+    Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0] = Arc::new(group);
+    d
+}
+
+/// Inner Glow on a group ends at the baseline of a letter in it as drawn, when an effect of the
+/// letter draws it on the larger pixels of a raster over the budget. A second frame at the same view
+/// keeps the region that the glow clips to.
+#[test]
+fn inner_glow_on_a_group_clips_a_member_where_its_own_raster_drew_it() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+
+    let _fonts = fonts_steady();
+    let baseline = 40.61_f64;
+    let opts = page_options(crate::AntiAlias::Type);
+    let mut apart = 0;
+    for effect in [("stylize.feather", json!({"radius": 2})), ("blur.gaussian", json!({"radius": 1}))] {
+        let name = effect.0;
+        let glow = ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3}));
+        let d = in_group(type_page(Point::new(10.37, baseline), "H", false, &[effect]), glow);
+        let group = d.layers[0].children().unwrap()[0].id;
+        for step in 0..12 {
+            let budget = 14.0 + 4.0 * f64::from(step);
+            let (first, second, source, regions) = with_fonts_unchanged(|| {
+                let mut r = Renderer::new();
+                let region = |r: &Renderer| {
+                    let mut kept = r.snapped_clips.used_in(r.stamp);
+                    kept.find_map(|(node, region, ..)| region.clone().filter(|_| node.upgrade().is_some_and(|n| n.id == group))).unwrap()
+                };
+                let whole = PIXEL_CONTENT_BUDGET.replace(budget);
+                let first = r.render(&d, 60, 60, Affine::IDENTITY, &opts).pixels;
+                let made = region(&r);
+                let source = r.pixel_fx.values().find_map(|e| e.drawn);
+                let second = r.render(&d, 60, 60, Affine::IDENTITY, &opts).pixels;
+                PIXEL_CONTENT_BUDGET.set(whole);
+                (first, second, source, (made, region(&r)))
+            });
+            let (view, _) = source.unwrap();
+            let drawn = (view.inverse() * Point::new(0.0, (view * Point::new(0.0, baseline)).y.round())).y;
+            let red = |row: &[u8; 240]| row.as_chunks::<4>().0.iter().any(|p| p[0] > p[1].saturating_add(8));
+            let end = first.as_chunks::<240>().0.iter().rposition(red).unwrap() + 1;
+            let case = format!("{name} with {budget} pixels");
+            assert!((end as f64 - drawn).abs() < 1.3, "{case}: the glow ends at {end}, the letter at {drawn}");
+            assert!(first == second, "{case}: the second frame draws the same glow");
+            assert!(Arc::ptr_eq(&regions.0, &regions.1), "{case}: the second frame keeps the region");
+            apart += usize::from((drawn - baseline.round()).abs() > 1.5);
+        }
+    }
+    assert!(apart > 0, "a raster puts the letter on another baseline than the frame's pixels do");
+}
+
+/// Inner Glow on a group ends at the baseline of a letter in it as drawn, when a Rasterize effect of
+/// the letter, or of a group around it, draws it on whole pixels of its image, whatever edge smoothing
+/// the frame has. A masked letter draws into a crop away from the page origin. A second frame at the
+/// same view keeps the region that the glow clips to.
+#[test]
+fn inner_glow_on_a_group_clips_a_member_where_its_rasterize_image_drew_it() {
+    let _fonts = fonts_steady();
+    let baseline = 40.61_f64;
+    let frames = [crate::AntiAlias::Type, crate::AntiAlias::Art];
+    let cases = [
+        ("type", false, false, vec![72, 54, 48, 40]),
+        ("masked type", false, true, vec![72, 54, 48, 40]),
+        ("a group of type", true, false, vec![72]),
+    ];
+    for (name, grouped, masked, resolutions) in cases {
+        let mut apart = 0;
+        for (resolution, anti_alias) in resolutions.iter().flat_map(|ppi| frames.map(|anti_alias| (ppi, anti_alias))) {
+            let image = ("rasterize", json!({"useDocumentResolution": false, "resolution": resolution, "antiAlias": "type"}));
+            let glow = ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3}));
+            let mut d = type_page(Point::new(10.37, baseline), "H", grouped, &[image]);
+            if masked {
+                let white = Node::path(
+                    d.alloc_id(),
+                    shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)),
+                    Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
+                );
+                let letter = &mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0];
+                Arc::make_mut(letter).extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(white, true)));
+            }
+            let d = in_group(d, glow);
+            let group = Arc::clone(&d.layers[0].children().unwrap()[0]);
+            let member = group.children().unwrap()[0].id;
+            let case = format!("{name} at {resolution} ppi in a frame with {anti_alias:?}");
+            let draw = |r: &mut Renderer| {
+                let pixels = r.render(&d, 480, 480, Affine::scale(8.0), &page_options(anti_alias)).pixels;
+                let made = r.snapped_clips.used_in(r.stamp).find(|(node, ..)| node.upgrade().is_some_and(|n| n.id == group.id));
+                let grid = r.letters_grids.used_in(r.stamp).find(|(node, _)| node.upgrade().is_some_and(|n| n.id == member));
+                if masked {
+                    assert!(
+                        made.zip(grid).is_some_and(|((.., members), (_, grid))| members.values().any(|found| found == grid)),
+                        "{case}: the group uses the grid from the masked member"
+                    );
+                }
+                (pixels, made.and_then(|(_, region, ..)| region.clone()), grid.map(|(_, grid)| *grid))
+            };
+            let ((first, made, grid), (second, kept, _)) = with_fonts_unchanged(|| {
+                let mut r = Renderer::new();
+                (draw(&mut r), draw(&mut r))
+            });
+            let (view, _) = grid.unwrap_or_else(|| panic!("{case}: the pixels that drew the letter are known"));
+            let drawn = 8.0 * (view.inverse() * Point::new(0.0, (view * Point::new(0.0, baseline)).y.round())).y;
+            // The rows above the square in the lower corner of the page.
+            let red = |row: &[u8; 1920]| row.as_chunks::<4>().0.iter().any(|p| p[0] > p[1].saturating_add(8));
+            let end = first.as_chunks::<1920>().0[..440].iter().rposition(red).unwrap() + 1;
+            assert!((end as f64 - drawn).abs() < 1.3, "{case}: the glow ends at {end}, the letter at {drawn}");
+            assert!(first == second, "{case}: the second frame draws the same glow");
+            assert!(Arc::ptr_eq(&made.unwrap(), &kept.unwrap()), "{case}: the second frame keeps the region");
+            apart += usize::from((drawn - 8.0 * baseline).abs() > 2.6);
+        }
+        assert!(apart > 0, "{name}: an image puts the letter on another baseline than the type has");
+    }
+}
+
+/// A blurred group that frames draw from its kept raster keeps the grid of a letter in it, also while
+/// the renderer has so many grids that it drops the unused ones. An Inner Glow around the group added
+/// after those frames then ends where a new renderer ends it.
+#[test]
+fn a_kept_raster_keeps_the_letter_grids_of_its_members() {
+    let _fonts = fonts_steady();
+    let image = ("rasterize", json!({"useDocumentResolution": false, "resolution": 72, "antiAlias": "type"}));
+    let glow = ("stylize.innerGlow", json!({"color": "#ff0000", "mode": "normal", "opacity": 100, "blur": 3}));
+    let d = in_group(type_page(Point::new(10.37, 40.61), "H", false, &[image]), ("blur.gaussian", json!({"radius": 1.0})));
+    let member = d.layers[0].children().unwrap()[0].children().unwrap()[0].id;
+    let glowing = in_group(d.clone(), glow);
+    let opts = page_options(crate::AntiAlias::Art);
+    let draw = |r: &mut Renderer, d: &Document| r.render(d, 480, 480, Affine::scale(8.0), &opts).pixels;
+    let (kept, unused, again, new) = with_fonts_unchanged(|| {
+        let mut r = Renderer::new();
+        let _ = draw(&mut r, &d);
+        for i in 0..1100 {
+            r.letters_grids.insert((i, [0; 4], [0; 2]), (std::sync::Weak::new(), (Affine::IDENTITY, crate::AntiAlias::Type)), 1, r.stamp);
+        }
+        for _ in 0..6 {
+            let _ = draw(&mut r, &d);
+        }
+        let kept = r.letters_grids.used_in(r.stamp).filter(|(node, _)| node.upgrade().is_some_and(|n| n.id == member)).count();
+        let unused = r.letters_grids.len();
+        (kept, unused, draw(&mut r, &glowing), draw(&mut Renderer::new(), &glowing))
+    });
+    assert!(unused < 1100, "the grids that no frame used are dropped: {unused} are left");
+    assert_eq!(kept, 1, "the grid of the letter counts as used");
+    assert!(again == new, "the glow ends where a new renderer ends it");
+}
+
 /// Exact-pan frames and screen frames share a filtered source raster on whole-pixel-aligned grids,
 /// in either draw order and after whole-pixel pans.
 #[test]
@@ -8605,7 +10567,6 @@ fn photoshop_filters_on_content_larger_than_the_budget() {
         let img = Renderer::new().render(&d, 200, 200, view, &opts);
         // The view shows the square's right side half way down: inside left, outside right.
         assert!(lum(img.pixel(40, 100)) < 600, "{id}: inside {:?}", img.pixel(40, 100));
-        // (Smart Blur's wide samples read a blurred copy: a faint fringe under its threshold.)
         assert!(lum(img.pixel(190, 100)) >= WHITE - 3 * 25, "{id}: outside {:?}", img.pixel(190, 100));
     }
 }
@@ -8667,6 +10628,40 @@ fn a_view_keeps_the_content_that_glass_after_it_shifts_in() {
     let edges = fx("stylize.glowingEdges", json!({"edgeWidth": 1, "smoothness": 1}));
     let far = 4.0 + 7.5 * std::f64::consts::SQRT_2;
     assert!((window(&edges, 3.0).x1 - view.x1 - far).abs() < 1e-9, "{:?}", window(&edges, 3.0));
+}
+
+#[test]
+fn the_window_before_a_narrow_step_reaches_the_adjacent_pixel() {
+    let view = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let whole = view.inflate(100.0, 100.0);
+    let fx = |id: &str, params: serde_json::Value| vectorcraft_effects::raster_effects(&[Effect { id: id.into(), params, visible: true }]);
+    let window = |fx: &[_], px: f64| super::raster::carried_window(view, whole, fx, 1.0, px);
+    for (id, params) in [
+        ("blur.gaussian", json!({"radius": 0.5})),
+        ("stylize.dropShadow", json!({"x": 0, "y": 0, "blur": 0.5})),
+        ("sharpen.unsharpMask", json!({"radius": 0.1})),
+        // Mosaic Tiles blurs nothing, but lights each pixel by the ones above and below it.
+        ("texture.mosaicTiles", json!({})),
+    ] {
+        let after = fx(id, params);
+        for px in [1.0, 4.0] {
+            let needed = view.inflate(px, px);
+            let drawn = window(&after, px);
+            assert_eq!(drawn.intersect(needed), needed, "{id} with {px} pt pixels: {drawn:?}");
+        }
+    }
+    let wide = fx("blur.gaussian", json!({"radius": 10.0}));
+    assert_eq!(window(&wide, 1.0), window(&wide, 4.0));
+    // Diffuse Glow blurs tones that the coverage around each pixel decides: past its 30 pt reach, the
+    // adjacent pixel, and the pixels around that one.
+    let glow = fx("distort.diffuseGlow", json!({"glowAmount": 10}));
+    let around = glow[0].pixels_around();
+    assert!(around > 0.0);
+    let past = window(&glow, 40.0).x1 - view.x1;
+    assert!((past - 40.0 * (1.0 + around)).abs() < 1e-9, "{past} pt around the view, for {around} pixels 40 pt wide");
+    // Craquelure softens tones that it has softened, and reads its surface a pixel farther.
+    let past = window(&fx("texture.craquelure", json!({"crackSpacing": 5})), 12.0).x1 - view.x1;
+    assert!(past >= 3.0 * 12.0 - 1e-9, "{past} pt around the view, for pixels 12 pt wide");
 }
 
 /// Zoomed out to an eighth, Crosshatch's hatching reaches as many pixels as at full size, so a view
@@ -8750,6 +10745,172 @@ fn a_raster_cropped_to_the_view_holds_the_pixels_its_effects_look_across() {
     }
     let many = vectorcraft_effects::raster_effects(&vec![crosshatch; 110]);
     assert_eq!(view_margin(&many, 1.0, 8.0, (w, h), crop_budget(false)), None, "their pixels alone take up the budget");
+}
+
+#[test]
+fn a_raster_cropped_to_the_view_holds_the_neighbor_of_a_narrow_step() {
+    use super::pixels::crop_budget;
+    use super::raster::{split_window, view_margin, widest_pixel};
+
+    let blur = vectorcraft_effects::RasterFx::GaussianBlur { radius: 0.5, linear: false };
+    let budget = crop_budget(true);
+    let side = 4.0 * budget.sqrt();
+    // The width of the pixels of a raster `margin` around the view.
+    let drawn = |side: f64, margin: f64, budget: f64| widest_pixel((side + 2.0 * margin, side + 2.0 * margin), 0.0, budget).unwrap();
+    let (margin, widest) = view_margin([&blur], 1.0, 1.0, (side, side), budget).unwrap();
+    let wide = drawn(side, margin, budget);
+    assert!(wide > 4.0 && margin >= wide, "{margin} px around the view for a pixel {wide} px wide");
+    assert!((widest - wide).abs() < 1e-6, "{widest} px at most for a pixel {wide} px wide");
+    // The content kept before a split holds that pixel too.
+    let (view, whole) = (Rect::new(0.0, 0.0, side, side), Rect::new(-1e6, -1e6, 1e6, 1e6));
+    let past = split_window(view, whole, std::slice::from_ref(&blur), 1.0, 1.0, (side, side), budget).x1 - view.x1;
+    assert!(past >= wide - 1e-6, "{past} px kept around the view for a pixel {wide} px wide");
+
+    // Craquelure blurs what it has blurred, and reads its surface a pixel farther.
+    let cracks = Effect { id: "texture.craquelure".into(), params: json!({"crackSpacing": 2}), visible: true };
+    let (margin, _) = view_margin(&vectorcraft_effects::raster_effects(&[cracks]), 1.0, 1.0, (side, side), budget).unwrap();
+    let wide = drawn(side, margin, budget);
+    assert!(wide > 4.0 && margin >= 3.0 * wide, "{margin} px around the view for pixels {wide} px wide");
+
+    // Mosaic Tiles lights each pixel by the ones above and below it, without a blur.
+    let tiles = Effect { id: "texture.mosaicTiles".into(), params: json!({}), visible: true };
+    let tiles = vectorcraft_effects::raster_effects(&vec![tiles; 3]);
+    let (margin, _) = view_margin(&tiles[..1], 1.0, 1.0, (2.0 * side, 2.0 * side), budget).unwrap();
+    let wide = drawn(2.0 * side, margin, budget);
+    assert!(wide > 8.0 && margin >= wide, "{margin} px around the view for a pixel {wide} px wide");
+
+    // The pixels that Crosshatch looks across make the raster's wider than the reach of the blur.
+    let crosshatch = Effect { id: "brushStrokes.crosshatch".into(), params: json!({"strength": 3}), visible: true };
+    let mut chain = vectorcraft_effects::raster_effects(&vec![crosshatch; 7]);
+    let (hatching, _) = view_margin(&chain, 1.0, 1.0, (4000.0, 4000.0), 500_000.0).unwrap();
+    chain.push(vectorcraft_effects::RasterFx::GaussianBlur { radius: 3.0, linear: false });
+    let (margin, widest) = view_margin(&chain, 1.0, 1.0, (4000.0, 4000.0), 500_000.0).unwrap();
+    let wide = drawn(4000.0, margin, 500_000.0);
+    assert!(wide > 4.5 && (widest - wide).abs() < 1e-6, "{widest} px at most for a pixel {wide} px wide");
+    assert!(margin - hatching >= wide - 1e-6, "{margin} px with the blur and {hatching} px without, for a pixel {wide} px wide");
+
+    let side = budget.sqrt() / 2.0;
+    // At full size too, a whole pixel for each step narrower than one, past the two spare ones.
+    let (margin, widest) = view_margin([&blur], 1.0, 1.0, (side, side), budget).unwrap();
+    assert_eq!((margin, widest), (3.0, 1.0));
+    let (margin, widest) = view_margin(&tiles, 1.0, 12.0, (side, side), budget).unwrap();
+    assert!((margin - 5.0).abs() < 1e-9 && widest == 1.0, "{margin} px around the view for three effects");
+    // Steps wider than a pixel add nothing.
+    let wide_blur = vectorcraft_effects::RasterFx::GaussianBlur { radius: 10.0, linear: false };
+    assert_eq!(view_margin([&wide_blur], 1.0, 1.0, (side, side), budget), Some((17.0, 1.0)));
+    // Shadows and glows blur what lies around the view too. An Outer Glow first grows its silhouette by
+    // a quarter of a grid pixel.
+    for (id, margin) in [("stylize.dropShadow", 17.0), ("stylize.innerGlow", 17.0), ("stylize.outerGlow", 17.25)] {
+        let fx = vectorcraft_effects::raster_effects(&[Effect { id: id.into(), params: json!({"blur": 10}), visible: true }]);
+        assert_eq!(view_margin(&fx, 1.0, 1.0, (side, side), budget), Some((margin, 1.0)), "{id}");
+    }
+
+    // At one raster pixel to the device pixel, each blur in a row reads one pixel farther too.
+    let faint = vectorcraft_effects::RasterFx::GaussianBlur { radius: 0.1, linear: false };
+    let (margin, widest) = view_margin(&vec![faint; 10], 1.0, 1.0, (100.0, 100.0), 500_000.0).unwrap();
+    assert!((margin - 12.0).abs() < 1e-6 && widest == 1.0, "{margin} px around the view for ten blurs, in pixels {widest} px wide");
+    let cracks = Effect { id: "texture.craquelure".into(), params: json!({"crackSpacing": 2}), visible: true };
+    let chain = vectorcraft_effects::raster_effects(&vec![cracks; 2]);
+    let steps: usize = chain.iter().map(|fx| fx.neighbor_steps(12.0).len()).sum();
+    let (margin, _) = view_margin(&chain, 1.0, 12.0, (100.0, 100.0), 500_000.0).unwrap();
+    assert!(steps >= 4 && margin >= 2.0 + steps as f64 - 1e-6, "{margin} px around the view for {steps} steps");
+
+    // A blur that reaches past the pixel beside it keeps its own reach.
+    let blur = vectorcraft_effects::RasterFx::GaussianBlur { radius: 2.0, linear: false };
+    assert_eq!(view_margin([&blur], 1.0, 1.0, (100.0, 100.0), 500_000.0), Some((5.0, 1.0)));
+}
+
+/// A Rasterize image over the limits is drawn only as far around the view as the effects after it
+/// need. Shadows and glows of it look the same in a view of part of the object as in the whole: also
+/// where the edge that casts them lies outside the view, and without an edge at the view's own border.
+#[test]
+fn shadows_and_glows_of_a_cropped_rasterize_image_match_the_whole_object() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+    use super::raster::RASTERIZE_BUDGET;
+    use vectorcraft_doc::{ImageBlob, ImageObject, NodeKind};
+    // The left third of the image is transparent.
+    let rgba: Vec<u8> = (0..120 * 120).flat_map(|i| if i % 120 < 40 { [0, 0, 0, 0] } else { [0, 0, 0, 255] }).collect();
+    let png = crate::encode::png::encode(&rgba, 120, 120, &Default::default()).unwrap();
+    let opts = RenderOptions { background: Some([128, 128, 128, 255]), ..Default::default() };
+    for (id, params, at) in [
+        // The view starts 4 px inside the visible pixels, or ends 4 px before them.
+        ("stylize.innerGlow", json!({"color": "#ffffff", "mode": "normal", "opacity": 100, "blur": 8}), 64),
+        ("stylize.outerGlow", json!({"color": "#ffffff", "mode": "normal", "opacity": 100, "blur": 8}), 26),
+        ("stylize.dropShadow", json!({"x": -20, "y": 0, "color": "#ffffff", "mode": "normal", "opacity": 100, "blur": 8}), 10),
+    ] {
+        let mut d = Document::new(200.0, 200.0);
+        d.images.insert("part".into(), ImageBlob::new("image/png", png.clone()));
+        let im = ImageObject {
+            key: "part".into(),
+            width: 120,
+            height: 120,
+            xf: Affine::translate((20.0, 20.0)),
+            link: None,
+            placement: Default::default(),
+            pixels: None,
+        };
+        let mut n = Node::new(d.alloc_id(), NodeKind::Image(Box::new(im)));
+        let rasterize = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 72});
+        n.appearance.effects = [("rasterize", rasterize), (id, params)].map(|(id, params)| Effect { id: id.into(), params, visible: true }).to_vec();
+        d.insert(Some(d.layers[0].id), 0, n).unwrap();
+        for threads in [0, 3] {
+            let draw = |w: u32, h: u32, view: Affine| {
+                let mut r = Renderer::new();
+                r.threads = threads;
+                let img = r.render(&d, w as _, h as _, view, &opts);
+                (img, r.stats.view_sized)
+            };
+            let (whole, _) = draw(200, 200, Affine::IDENTITY);
+            let budgets = (RASTERIZE_BUDGET.replace(5_000.0), PIXEL_CONTENT_BUDGET.replace(5_000.0));
+            let (part, view_sized) = draw(30, 30, Affine::translate((-f64::from(at), -70.0)));
+            RASTERIZE_BUDGET.set(budgets.0);
+            PIXEL_CONTENT_BUDGET.set(budgets.1);
+            assert!(view_sized > 0, "{id}, threads {threads}: the view draws part of the object");
+            let shown: Vec<_> = (0..30).map(|x| lum(whole.pixel(x + at, 85))).collect();
+            assert!(shown.iter().max().unwrap() - shown.iter().min().unwrap() > 20, "{id}, threads {threads}: it shows in the view: {shown:?}");
+            for (x, y) in (0..30).flat_map(|x| (0..30).map(move |y| (x, y))) {
+                let (a, b) = (lum(part.pixel(x, y)), lum(whole.pixel(x + at, y + 70)));
+                assert!(a.abs_diff(b) <= 6, "{id}, threads {threads}, at {x}, {y}: {a} in the view and {b} in the whole object");
+            }
+        }
+    }
+}
+
+/// The outline of a path casts its Inner Glow, and a shadow or glow at zero opacity does not show. A
+/// wide one takes no room around the view from a Rasterize image over the limits, which stays sharp
+/// where the view alone fits the budget.
+#[test]
+fn a_wide_glow_that_shows_no_pixels_keeps_a_cropped_rasterize_image_sharp() {
+    use super::pixels::PIXEL_CONTENT_BUDGET;
+    use super::raster::{RASTERIZE_BUDGET, shows_pixels};
+    let opts = RenderOptions { background: Some([255, 255, 255, 255]), ..Default::default() };
+    for (id, opacity) in [("stylize.innerGlow", 5), ("stylize.dropShadow", 0), ("stylize.outerGlow", 0)] {
+        let rasterize = json!({"background": "transparent", "useDocumentResolution": false, "resolution": 72});
+        let glow = json!({"x": 0, "y": 0, "color": "#ffffff", "mode": "normal", "opacity": opacity, "blur": 60});
+        let d = doc_with(Rect::new(20.0, 20.0, 140.0, 140.0), Color::BLACK, vec![("rasterize", rasterize), (id, glow)]);
+        let budgets = (RASTERIZE_BUDGET.replace(5_000.0), PIXEL_CONTENT_BUDGET.replace(5_000.0));
+        let mut r = Renderer::new();
+        // The right edge of the path lies in the middle of the view.
+        let part = r.render(&d, 30, 30, Affine::translate((-125.0, -70.0)), &opts);
+        RASTERIZE_BUDGET.set(budgets.0);
+        PIXEL_CONTENT_BUDGET.set(budgets.1);
+        assert!(r.stats.view_sized > 0, "{id}: the view draws part of the object");
+        let (inside, outside) = (lum(part.pixel(14, 15)), lum(part.pixel(15, 15)));
+        assert!(inside < 60 && outside == WHITE, "{id}: {inside} inside the edge and {outside} outside");
+    }
+    // The pixels of an image cast its Inner Glow, when that shows.
+    for (id, opacity, pixels, outline) in [
+        ("stylize.innerGlow", 5, true, false),
+        ("stylize.innerGlow", 0, false, false),
+        ("stylize.dropShadow", 5, true, true),
+        ("stylize.dropShadow", 0, false, false),
+        ("stylize.outerGlow", 5, true, true),
+        ("stylize.outerGlow", 0, false, false),
+    ] {
+        let fx = vectorcraft_effects::raster_effects(&[Effect { id: id.into(), params: json!({"opacity": opacity}), visible: true }]);
+        assert_eq!(fx.len(), 1, "{id}");
+        assert_eq!((shows_pixels(&fx[0], false), shows_pixels(&fx[0], true)), (pixels, outline), "{id} at {opacity}%");
+    }
 }
 
 /// The content drawn for a Brush Strokes filter after it reaches as far as the pixels of the

@@ -305,7 +305,7 @@ fn put_off(app: &mut VectorcraftApp, subject: Subject, by: &By) -> Option<Value>
         }
         // A close before it that still waits for its Save answer is not replaced by this one.
         let saving = app.closing.as_ref().is_some_and(|closing| closing.saving.is_some());
-        let follows = |doc: &u64| saving || subject.1.is_none_or(|uid| uid == *doc);
+        let follows = |(doc, _): &(u64, u64)| saving || subject.1.is_none_or(|uid| uid == *doc);
         if asked.is_none() && app.saves.replace_unanswered.iter().any(follows) {
             return Some(json!({ "pending": crate::dialogs::confirm::REPLACE_FILES }));
         }
@@ -569,7 +569,7 @@ fn quit_unseen(app: &mut VectorcraftApp) {
         background::wait_awaited_within(app, copy_wait());
     }
     app.close_waits.quit_now = true;
-    app.ui.status = "quit".into();
+    app.status("quit");
 }
 
 /// Writes recovery copies of the changes made since the last ones, before the app closes without a
@@ -670,7 +670,7 @@ fn close_all_then(app: &mut VectorcraftApp, then: Then, by: By) -> Result<Value,
         background::wait_awaited_within(app, copy_wait());
         // What is still being written may not end up saved: its recovery copies stay.
         app.close_waits.quit_now = true;
-        app.ui.status = "quit".into();
+        app.status("quit");
         return Ok(Value::Null);
     }
     if then == Then::Quit {
@@ -678,7 +678,7 @@ fn close_all_then(app: &mut VectorcraftApp, then: Then, by: By) -> Result<Value,
         vectorcraft_engine::cmd::recovery::forget_all(&mut app.session);
         // The host closes the window.
         app.close_waits.finished = true;
-        app.ui.status = "quit".into();
+        app.status("quit");
         return Ok(Value::Null);
     }
     if app.session.documents().is_empty() {

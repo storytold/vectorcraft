@@ -16,7 +16,9 @@ use craft::theme::variant::Tone;
 use craft::theme::{ModelValues, Rgba, Srgba};
 use craft::ui::buttons::IconButton;
 use craft::ui::choice::{SwatchSpacing, SwatchTable};
-use craft::ui::contract::{Bind, CollectionEvent, Entry, Gap, LabelScheme, Props as _, Scroll, Show as _, ShowCollection as _, ShowContainer as _};
+use craft::ui::contract::{
+    Bind, CollectionEvent, Entry, Gap, LabelScheme, Props as _, Scroll, Show as _, ShowCollection as _, ShowContainer as _, Sizing,
+};
 use craft::ui::form::FieldGroup;
 use craft::ui::layout_components::{Row, Stack};
 use craft::ui::list::{List, ListRow, ThumbSize};
@@ -51,7 +53,7 @@ const TRACK_STOPS: usize = 7;
 
 /// The tabs, by their index in `ThemesUi::tab`.
 const CREATE: usize = 0;
-const MY_THEMES: usize = 1;
+pub(super) const MY_THEMES: usize = 1;
 
 /// The panel menu's and footers' commands.
 const SAVE: &str = "ui.colorThemes.save";
@@ -279,7 +281,7 @@ impl ItemSource<usize> for Names<'_> {}
 /// The index of a committed choice over `labels`.
 fn select(ui: &mut Ui, label: &'static str, current: usize, labels: &[&'static str]) -> Option<usize> {
     let entries: Vec<Entry<usize>> = labels.iter().enumerate().map(|(i, l)| Entry::new(i, Label::from(*l))).collect();
-    Select::new(label, Bind::given(current), &entries).show(ui).events.committed().copied()
+    Select::new(label, Bind::given(current), &entries).sizing(Sizing::FillWidth).show(ui).events.committed().copied()
 }
 
 /// The color mode menu (CMYK, RGB, Lab and HSB) and its rows, each a rail and a number field, for the
@@ -415,8 +417,13 @@ pub(crate) fn menu_states(app: &VectorcraftApp, states: &mut CommandStates) {
     for id in [SAVE, ADD_TO_SWATCHES, EDIT, DELETE] {
         states.set(CommandRef::new(id), CommandState::new().enabled(enabled(app, id)));
     }
-    super::name_rows(states, [(CommandRef::new(SAVE), "Save Theme"), (CommandRef::new(ADD_TO_SWATCHES), "Add to Swatches")]);
-    states.set(CommandRef::new(SHOW_FIND), CommandState::new().checked(app.ui.color_themes_panel.show_find));
+    // The menu has the row on My Themes only.
+    if app.ui.color_themes_panel.tab == MY_THEMES {
+        states.set(CommandRef::new(SHOW_FIND), CommandState::new().checked(app.ui.color_themes_panel.show_find));
+    }
+    let names =
+        [(SAVE, "Save Theme"), (ADD_TO_SWATCHES, "Add to Swatches"), (EDIT, "Edit Theme"), (DELETE, "Delete Theme"), (SHOW_FIND, "Show Find Field")];
+    super::name_rows(states, names.map(|(id, label)| (CommandRef::new(id), label)));
 }
 
 /// Run panel command `id`; `None` when it is not this panel's. A command that is off does nothing.
@@ -547,10 +554,10 @@ fn create_controls(app: &mut VectorcraftApp, ui: &mut Ui, d: &mut Draft) {
         d.sel = i;
     }
     sliders(ui, d, &mut mode, &mut held);
-    Row::new().show(ui, |ui, _| {
+    Row::new().fill_width().show(ui, |ui, _| {
         let hex = d.colors.get(d.sel).map(hex_rgba).unwrap_or(Rgba::rgb(0, 0, 0));
         let mut edited = hex;
-        HexField::hex(tl!("Color"), Bind::bound(&mut edited)).show(ui);
+        HexField::hex(tl!("Color"), Bind::bound(&mut edited)).sizing(Sizing::FillWidth).show(ui);
         // PLAN: assumed `Rgba::to_hex() -> String` ("#rrggbb"), as `Srgba::to_hex`.
         if edited != hex
             && let Some(c) = Color::from_hex(&edited.to_hex())
@@ -570,7 +577,7 @@ fn create_controls(app: &mut VectorcraftApp, ui: &mut Ui, d: &mut Draft) {
             d.set_selected(c);
         }
     });
-    TextField::new(tl!("Name:"), Bind::bound(&mut d.name)).show(ui);
+    TextField::new(tl!("Name:"), Bind::bound(&mut d.name)).sizing(Sizing::FillWidth).show(ui);
     let st = &mut app.ui.color_themes_panel;
     st.mode = mode;
     st.held = held;

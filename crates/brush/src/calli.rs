@@ -160,6 +160,15 @@ fn randomized(c: &Calligraphic, rng: &mut Rng) -> [f64; 3] {
     [angle, round.clamp(1.0, 100.0), size.max(0.05)]
 }
 
+/// The farthest the nib can paint past the path with any random values: half its largest size, as
+/// it can be turned any way. `None` when no value is random.
+pub(crate) fn random_reach(c: &Calligraphic, weight: f64) -> Option<f64> {
+    let modes = c.modes();
+    let ([.., varied], [.., mode]) = (c.variation, modes);
+    let size = if mode == Variation::Fixed { c.size } else { c.size + varied.abs() };
+    modes.contains(&Variation::Random).then_some(size.max(0.05) * weight / 2.0)
+}
+
 /// The nib's angle, roundness and size where the pen recorded `pen`: each value on a mode that
 /// follows the pen goes from the brush's value less its variation (where the pen reads 0 for it)
 /// to the value plus the variation (where it reads 1), the angle turning round past ±180° and the
@@ -175,45 +184,24 @@ fn pressured(c: &Calligraphic, base: [f64; 3], pen: PenAt) -> [f64; 3] {
     [angle, round.clamp(1.0, 100.0), size.max(0.05)]
 }
 
-/// The nib of a stroke with a width profile where the pen recorded `pen`, before the profile's factors:
-/// it has the size the stroke has without the pen (`base`'s), and its angle and roundness follow the pen.
-fn profiled_nib(c: &Calligraphic, base: [f64; 3], weight: f64, pen: PenAt) -> Nib {
+/// The nib where the pen recorded `pen` on a stroke that takes its size from a width profile, before
+/// the profile's factors: the size the stroke has without the pen (`base`'s), and the angle and
+/// roundness the pen gives.
+fn unprofiled(c: &Calligraphic, base: [f64; 3], weight: f64, pen: PenAt) -> Nib {
     let [_, _, size] = base;
     let [angle, round, _] = pressured(c, base, pen);
     Nib::new(angle, round / 100.0, size * weight)
 }
 
-/// The tolerance [`profiled`] flattens its path to, for the narrowest nib the pen and `profile` give.
-fn profiled_to(c: &Calligraphic, base: [f64; 3], weight: f64, profile: &WidthProfile) -> f64 {
-    let [light, full] = [0.0, 1.0].map(|p| profiled_nib(c, base, weight, PenAt::uniform(p)).b * 2.0);
-    let least = profile.points.iter().map(|(_, left, right)| (left + right) / 2.0).fold(1.0, f64::min);
-    tolerance(light.min(full) * least)
-}
-
-/// The outlines of a stroke that takes its size from `profile`: the nib has the size the stroke has
-/// without the pen (`base`'s), times the profile's factors, and its angle and roundness follow the
-/// pen as they do without a profile.
-fn profiled(c: &Calligraphic, base: [f64; 3], bp: &BezPath, weight: f64, stroke: &StrokeLayer, profile: &WidthProfile) -> Vec<SubPath> {
-    let nib = |pen: PenAt| profiled_nib(c, base, weight, pen);
-    let varies = c.uses_pen() || !profile.is_even();
-    let mut subs = vec![];
-    for t in tracks(bp, profiled_to(c, base, weight, profile)) {
-        let support = |f: f64, tangent: Vec2, d: Vec2| {
-            let nib = nib(PenAt::of(stroke, f));
-            let (left, right) = profile_sides(stroke, t.closed, profile, f);
-            let across = normal(tangent);
-            nib.support(d) * ((left + right) / 2.0) + across * (nib.support(across).dot(across) * (right - left) / 2.0)
-        };
-        let marks = profile_marks(stroke, (t.len(), t.closed), profile);
-        subs.extend(outline(&t, &support, varies.then_some((t.len() / MAX_STEPS).max(0.25)), &marks));
-    }
-    subs
-}
-
 /// The tolerance a stroke of `c` flattens its path to, for its narrowest width: the nib's minor axis,
-/// or that of the narrowest nib the pen gives. `base`: its angle, roundness and size ([`randomized`]).
-fn flattened_to(c: &Calligraphic, base: [f64; 3], weight: f64) -> f64 {
-    if c.uses_pen() {
+/// or that of the narrowest nib the pen and the width profile it takes its size from give. `base`:
+/// its angle, roundness and size ([`randomized`]).
+fn flattened_to(c: &Calligraphic, base: [f64; 3], weight: f64, profile: Option<&WidthProfile>) -> f64 {
+    if let Some(profile) = profile {
+        let [light, full] = [0.0, 1.0].map(|p| unprofiled(c, base, weight, PenAt::uniform(p)).b * 2.0);
+        let least = profile.points.iter().map(|(_, left, right)| (left + right) / 2.0).fold(1.0, f64::min);
+        tolerance(light.min(full) * least)
+    } else if c.uses_pen() {
         let [light, full] = [0.0, 1.0].map(|p| {
             let [_, round, size] = pressured(c, base, PenAt::uniform(p));
             size * round / 100.0
@@ -227,29 +215,50 @@ fn flattened_to(c: &Calligraphic, base: [f64; 3], weight: f64) -> f64 {
 
 /// The tolerance [`calligraphic`] flattens its path to.
 pub(crate) fn path_tolerance(c: &Calligraphic, weight: f64, stroke: &StrokeLayer, seed: u64) -> f64 {
-    let base = randomized(c, &mut Rng::new(seed));
-    match active_profile(stroke) {
-        Some(profile) => profiled_to(c, base, weight, profile),
-        None => flattened_to(c, base, weight),
+    flattened_to(c, randomized(c, &mut Rng::new(seed)), weight, active_profile(stroke))
+}
+
+/// Does the nib change along `stroke`, with the pen or with the width profile it takes its size from?
+pub(crate) fn nib_varies(c: &Calligraphic, stroke: &StrokeLayer) -> bool {
+    c.uses_pen() || active_profile(stroke).is_some_and(|p| !p.is_even())
+}
+
+/// The outlines along `along` of a stroke that takes its size from `profile`: the nib has the size the
+/// stroke has without the pen (`base`'s), times the profile's factors, and its angle and roundness
+/// follow the pen as they do without a profile.
+fn profiled(c: &Calligraphic, base: [f64; 3], along: &[Track], weight: f64, stroke: &StrokeLayer, profile: &WidthProfile) -> Vec<SubPath> {
+    let varies = nib_varies(c, stroke);
+    let mut subs = vec![];
+    for t in along {
+        let support = |f: f64, tangent: Vec2, d: Vec2| {
+            let nib = unprofiled(c, base, weight, PenAt::of(stroke, f));
+            let (left, right) = profile_sides(stroke, t.closed, profile, f);
+            let across = normal(tangent);
+            nib.support(d) * ((left + right) / 2.0) + across * (nib.support(across).dot(across) * (right - left) / 2.0)
+        };
+        let marks = profile_marks(stroke, (t.len(), t.closed), profile);
+        subs.extend(outline(t, &support, varies.then_some((t.len() / MAX_STEPS).max(0.25)), &marks));
     }
+    subs
 }
 
 pub(crate) fn calligraphic(c: &Calligraphic, bp: &BezPath, weight: f64, stroke: &StrokeLayer, seed: u64) -> Vec<Node> {
     let mut rng = Rng::new(seed);
     let base = randomized(c, &mut rng);
-    let along = || tracks(bp, flattened_to(c, base, weight));
-    let subs: Vec<SubPath> = if let Some(profile) = active_profile(stroke) {
-        profiled(c, base, bp, weight, stroke, profile)
+    let profile = active_profile(stroke);
+    let along = tracks(bp, flattened_to(c, base, weight, profile));
+    let subs: Vec<SubPath> = if let Some(profile) = profile {
+        profiled(c, base, &along, weight, stroke, profile)
     } else if c.uses_pen() {
         let nib = |f: f64| {
             let [angle, round, size] = pressured(c, base, PenAt::of(stroke, f));
             Nib::new(angle, round / 100.0, size * weight)
         };
-        along().iter().flat_map(|t| sweep(t, &nib, Some((t.len() / MAX_STEPS).max(0.25)))).collect()
+        along.iter().flat_map(|t| sweep(t, &nib, Some((t.len() / MAX_STEPS).max(0.25)))).collect()
     } else {
         let [angle, round, size] = base;
         let nib = Nib::new(angle, round / 100.0, size * weight);
-        along().iter().flat_map(|t| sweep(t, &|_| nib, None)).collect()
+        along.iter().flat_map(|t| sweep(t, &|_| nib, None)).collect()
     };
     if subs.is_empty() {
         return vec![];
@@ -350,8 +359,19 @@ fn source_fraction(source: &[(f64, f64)], distance: f64) -> f64 {
     if d1 - d0 < 1e-9 { f1 } else { f0 + (f1 - f0) * ((distance - d0) / (d1 - d0)) }
 }
 
-pub(crate) fn bristle(b: &Bristle, bp: &BezPath, weight: f64, stroke: &StrokeLayer, seed: u64) -> Vec<Node> {
-    let mut rng = Rng::new(seed);
+/// The farthest the strands of [`bristle`] can paint past the path with any random values: the
+/// outermost strand at its largest wobble, half its largest width, and with a recorded pen pose the
+/// most that pose spreads and widens it.
+pub(crate) fn bristle_reach(b: &Bristle, weight: f64, stroke: &StrokeLayer) -> f64 {
+    let size = b.size.max(0.1) * weight;
+    let thick = (size * b.thickness.clamp(1.0, 100.0) / 100.0 * 0.45).max(0.15);
+    let wobble = (100.0 - b.stiffness.clamp(1.0, 100.0)) / 100.0;
+    let posed = stroke.pressure.is_some() || stroke.tilt.is_some() || stroke.bearing.is_some() || stroke.rotation.is_some();
+    let (spread, wide) = if posed { (1.5 * 1.25, 1.5) } else { (1.0, 1.0) };
+    size * (0.5 + wobble * 0.08) * spread + thick * 1.2 / 2.0 * wide
+}
+
+pub(crate) fn bristle(b: &Bristle, bp: &BezPath, weight: f64, stroke: &StrokeLayer, rng: &mut Rng) -> Vec<Node> {
     let size = b.size.max(0.1) * weight;
     let strands = (3.0 + b.density.clamp(1.0, 100.0) / 100.0 * 13.0).round() as usize;
     let thick = (size * b.thickness.clamp(1.0, 100.0) / 100.0 * 0.45).max(0.15);
@@ -378,7 +398,7 @@ pub(crate) fn bristle(b: &Bristle, bp: &BezPath, weight: f64, stroke: &StrokeLay
             let off = if flat { lane } else { lane.signum() * lane.abs().powf(1.4) } * size / 2.0 + rng.range(-wobble, wobble) * size * 0.08;
             let edge = 1.0 - lane.abs();
             let trim = |r: &mut Rng| r.unit() * ragged * size * (1.2 - edge) * 0.8;
-            let (t0, t1) = (trim(&mut rng), trim(&mut rng));
+            let (t0, t1) = (trim(rng), trim(rng));
             let (t0, t1) = (t0.min(l * 0.3), t1.min(l * 0.3));
             let sp = if posed {
                 posed_bristle_track(&t, off, t0, t1, size, stroke, pose_varies)

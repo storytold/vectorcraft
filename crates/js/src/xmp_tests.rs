@@ -6,6 +6,7 @@ use crate::{JsValue, LimitKind, Limits, Realm, RunErrorKind};
 mod date;
 mod layout;
 mod parts;
+mod utils;
 mod values;
 
 fn realm() -> Realm {
@@ -125,6 +126,36 @@ fn packet_padding_requires_an_actual_wrapper_trailer() {
     assert_eq!(xmp::pad_size(&format!("<!-- {PACKET} -->{PACKET}")), xmp::pad_size(PACKET));
     let comment = "<!--   <?xpacket end='w'?> <?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d'?> -->";
     assert_eq!(xmp::pad_size(&PACKET.replace("<dc:format>", &format!("{comment}<dc:format>"))), xmp::pad_size(PACKET));
+}
+
+#[test]
+fn only_the_wrapper_of_the_packet_makes_it_read_only() {
+    let read_only = PACKET.replace("end=\"w\"", "end=\"r\"");
+    let bare = PACKET.lines().filter(|line| !line.starts_with("<?xpacket")).collect::<Vec<_>>().join("\n");
+    let marks = "<!-- <?xpacket begin='' id='W5M0MpCehiHzreSzNTczkc9d'?><?xpacket end='r'?> -->";
+    assert!(xmp::is_packet_writeable(PACKET));
+    assert!(xmp::is_packet_writeable(&bare));
+    assert!(xmp::is_packet_writeable(&format!("{marks}{bare}")));
+    assert!(xmp::is_packet_writeable(&format!("{marks}{PACKET}")));
+    assert!(!xmp::is_packet_writeable(&read_only));
+    assert!(!xmp::is_packet_writeable(&format!("<doc>{read_only}</doc>")));
+    let inner = marks.trim_start_matches("<!-- ").trim_end_matches(" -->").replace("?><?", "?><a/><?");
+    for text in [PACKET, bare.as_str()] {
+        assert!(xmp::is_packet_writeable(&text.replace("<dc:format>", &format!("<dc:format>{inner}"))));
+    }
+    assert!(xmp::is_packet_writeable(&format!("<doc>{inner}{bare}</doc>")));
+    assert!(!xmp::is_packet_writeable(&format!("<doc>{}{read_only}</doc>", inner.replace("'r'", "'w'"))));
+    // An element of another namespace is not the metadata, whatever its name, and the metadata can have any prefix.
+    assert!(!xmp::is_packet_writeable(&format!("<doc><other:RDF xmlns:other=\"urn:other\"/>{read_only}</doc>")));
+    assert!(!xmp::is_packet_writeable(&read_only.replace("rdf:", "r:").replace("xmlns:rdf", "xmlns:r")));
+    // The mark counts also when the metadata cannot be read.
+    for namespace in ["", " xmlns:rdf=\"urn:other\""] {
+        let unread = read_only.replace(" xmlns:rdf=\"http://www.w3.org/1999/02/22-rdf-syntax-ns#\"", namespace);
+        assert!(!xmp::is_packet_writeable(&unread), "{namespace}");
+    }
+    assert!(!xmp::is_packet_writeable(&read_only.replace("Bonjour", "A & B")));
+    assert!(!xmp::is_packet_writeable(&read_only.replace("</dc:format>", "")));
+    assert!(!xmp::is_packet_writeable(&format!("<?xml version=\"1.0\"?>\n{}{read_only}", marks.replace("'r'", "'w'"))));
 }
 
 #[test]

@@ -72,6 +72,8 @@ fn a_graphic_goes_into_a_library_and_comes_out_in_another_document() {
     assert_eq!(run(&mut s, "library.add", json!({"kind": "graphic"}))["existing"], true);
     // Placed in another document, centred where asked, selected, one undo step.
     run(&mut s, "file.new", json!({"width": 300, "height": 300}));
+    let refused = s.execute("library.use", &json!({"library": lib, "kind": "graphic", "item": item, "center": [150, 100, 0]}));
+    assert!(refused.unwrap_err().to_string().contains("`center` must be [x, y]"));
     let placed = run(&mut s, "library.use", json!({"library": lib, "kind": "graphic", "item": item, "center": [150, 100]}));
     let new_id = placed["ids"][0].clone();
     let st = s.doc().unwrap();
@@ -1973,6 +1975,25 @@ fn a_library_graphic_is_edited_and_saved_back() {
     assert_eq!((s.documents().len(), objects(&s)), (2, 2));
 }
 
+/// The document of a graphic that moves to another library saves to the graphic there.
+#[test]
+fn a_moved_library_graphic_is_saved_back_where_it_is_now() {
+    let (mut s, g, ..) = brand();
+    let from = s.libraries.current().unwrap().to_string();
+    let to = run(&mut s, "library.create", json!({"name": "Other"}))["id"].as_str().unwrap().to_string();
+    run(&mut s, "library.editGraphic", json!({"library": from, "item": g}));
+    run(&mut s, "library.moveItems", json!({"library": from, "items": [{"kind": "graphic", "item": g}], "to": to}));
+    let before = graphic(&s, "Other");
+    assert!(!s.doc().unwrap().is_dirty(), "the library still holds the art");
+    run(&mut s, "shape.ellipse", json!({"x": 100, "y": 0, "width": 40, "height": 30}));
+    let r = run(&mut s, "document.save", json!({}));
+    assert_eq!((r["library"].as_str(), r["item"].as_str()), (Some(to.as_str()), Some(before.id.as_str())));
+    assert_eq!(stored(&graphic(&s, "Other")).layers[0].children().unwrap().len(), 2);
+    // Asked for in its library now, the document that is open comes to the front.
+    s.set_active(0);
+    assert_eq!(run(&mut s, "library.editGraphic", json!({"library": to, "item": before.id}))["index"], 1);
+}
+
 /// A graphic opens in the color mode of the document its art came from, and keeps the mode its
 /// document has when it is saved.
 #[test]
@@ -2161,6 +2182,31 @@ fn saving_an_edited_graphic_names_the_settings_and_data_left_out() {
     assert_eq!(run(&mut s, "document.save", json!({}))["warnings"], json!(notes));
 }
 
+#[test]
+fn saving_an_edited_graphic_names_units_artboards_and_unused_swatches() {
+    let (mut s, g, ..) = brand();
+    run(&mut s, "library.editGraphic", json!({"item": g}));
+    run(&mut s, "document.setUnits", json!({"units": "pixels"}));
+    run(&mut s, "swatch.new", json!({"name": "Unused ink", "color": "#123456"}));
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let mut extra = doc.artboards[0].clone();
+    extra.id += 1;
+    extra.name = "Extra".into();
+    doc.artboards.push(extra);
+    let unused = doc.swatches.iter().find(|swatch| swatch.name == "Unused ink").unwrap().clone();
+    doc.swatches.retain(|swatch| swatch.name != "Unused ink");
+    doc.swatch_groups.push(vectorcraft_color::SwatchGroup { name: "Extra inks".into(), swatches: vec![unused] });
+    let saved = run(&mut s, "document.save", json!({}));
+    assert_eq!(
+        saved["warnings"],
+        json!([
+            "the graphic does not keep the document's ruler units",
+            "the graphic does not keep extra artboards",
+            "the graphic does not keep unused swatches"
+        ])
+    );
+}
+
 /// A layer with a look of its own goes back into the library as a group that keeps it, a plain one
 /// as its objects, and a template layer is left out. A layer's lock is not kept. The reply names
 /// what the graphic doesn't keep.
@@ -2195,6 +2241,305 @@ fn an_edited_graphic_keeps_what_its_layers_draw() {
     let got: Vec<_> =
         art.iter().map(|n| (matches!(n.kind, NodeKind::Group { .. }), n.visible, n.opacity, n.children().map_or(0, |c| c.len()), n.locked)).collect();
     assert_eq!(got, [(false, true, 1.0, 0, false), (true, true, 0.5, 1, false), (true, false, 1.0, 1, false)]);
+}
+
+/// Area type of `words` words in a frame 200 points square at `x`, on the current layer.
+fn square_of_type(s: &mut Session, x: f64, words: usize) -> Value {
+    run(s, "text.create", json!({"x": x, "y": 0, "text": "word ".repeat(words), "size": 12, "area": {"width": 200, "height": 200}}))["id"].clone()
+}
+
+/// A square wrap object over the type [`square_of_type`] makes at 0, on the current layer.
+fn wrap_square(s: &mut Session) -> Value {
+    let art = run(s, "shape.rectangle", json!({"x": 50, "y": 60, "width": 60, "height": 60}))["id"].clone();
+    run(s, "object.textWrap.make", json!({"ids": [art]}));
+    art
+}
+
+/// Where the lines of type object `id` start and end in its text.
+fn line_ends(s: &Session, id: &Value) -> Vec<(usize, usize)> {
+    let d = &s.doc().unwrap().doc;
+    let vectorcraft_doc::NodeKind::Text(t) = &d.node(NodeId(id.as_u64().unwrap())).unwrap().kind else { panic!("{id} is not type") };
+    vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t).lines.iter().map(|l| (l.start, l.end)).collect()
+}
+
+fn has_wrap(s: &Session, id: &Value) -> bool {
+    s.doc().unwrap().doc.node(NodeId(id.as_u64().unwrap())).unwrap().extras().wrap.is_some()
+}
+
+/// The id of the first object of layer `layer`.
+fn first_on(s: &Session, layer: usize) -> Value {
+    json!(s.doc().unwrap().doc.layers[layer].children().unwrap()[0].id.0)
+}
+
+/// Area type and a wrap object of the layer above it keep their layers in the graphic, where the type
+/// keeps its lines, also once the graphic is edited. They are placed on one layer with those lines.
+#[test]
+fn a_graphic_keeps_the_lines_of_type_under_a_wrap_object_of_another_layer() {
+    for with_ids in [false, true] {
+        let mut s = session();
+        let text = square_of_type(&mut s, 0.0, 100);
+        let plain = line_ends(&s, &text);
+        run(&mut s, "layer.new", json!({"name": "Art"}));
+        let art = wrap_square(&mut s);
+        assert_eq!(line_ends(&s, &text), plain, "setup: the type does not flow around art of another layer");
+        run(&mut s, "library.create", json!({"name": "Brand"}));
+        let mut add = json!({"kind": "graphic"});
+        if with_ids {
+            run(&mut s, "select.none", json!({}));
+            add["ids"] = json!([text, art]);
+        } else {
+            run(&mut s, "select.set", json!({"ids": [text, art]}));
+        }
+        let item = run(&mut s, "library.add", add)["id"].clone();
+        let counts = |s: &Session| stored(&graphic(s, "Brand")).layers.iter().map(|l| l.children().unwrap().len()).collect::<Vec<_>>();
+        assert_eq!(counts(&s), [1, 1], "with ids: {with_ids}");
+
+        run(&mut s, "library.editGraphic", json!({"item": item}));
+        assert_eq!(line_ends(&s, &first_on(&s, 0)), plain, "with ids: {with_ids}");
+        assert!(has_wrap(&s, &first_on(&s, 1)), "the graphic keeps the text wrap options");
+        run(&mut s, "shape.ellipse", json!({"x": 150, "y": 150, "width": 20, "height": 20}));
+        run(&mut s, "document.save", json!({}));
+        assert_eq!(counts(&s).iter().sum::<usize>(), 3);
+        assert_eq!(counts(&s).len(), 2, "a saved graphic keeps the layers apart too");
+
+        run(&mut s, "file.new", json!({"width": 400, "height": 400}));
+        let r = run(&mut s, "library.use", json!({"kind": "graphic", "item": item}));
+        assert_eq!((s.doc().unwrap().doc.layers.len(), objects(&s)), (1, 3));
+        assert_eq!(line_ends(&s, &r["ids"][0]), plain, "with ids: {with_ids}");
+        assert!(!has_wrap(&s, &r["ids"][1]));
+        assert!(r["warning"].is_null(), "{r}");
+    }
+}
+
+/// Type and a wrap object of one layer are stored on one layer, and the type flows around the object
+/// where the graphic is placed.
+#[test]
+fn a_graphic_of_one_layer_keeps_type_flowing_around_its_wrap_object() {
+    let mut s = session();
+    let text = square_of_type(&mut s, 0.0, 100);
+    let plain = line_ends(&s, &text);
+    let art = wrap_square(&mut s);
+    let wrapped = line_ends(&s, &text);
+    assert_ne!(wrapped, plain, "setup: the type flows around the art");
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let item = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [text, art]}))["id"].clone();
+    assert_eq!(stored(&graphic(&s, "Brand")).layers.len(), 1);
+    run(&mut s, "file.new", json!({"width": 400, "height": 400}));
+    let r = run(&mut s, "library.use", json!({"kind": "graphic", "item": item}));
+    assert_eq!(line_ends(&s, &r["ids"][0]), wrapped);
+    assert!(has_wrap(&s, &r["ids"][1]));
+    assert!(r["warning"].is_null(), "{r}");
+}
+
+/// A wrap object that changes the lines of its own layer's type too keeps its text wrap options where
+/// the graphic is placed, and the reply tells that type of the other layer can flow around it. Type
+/// of its own layer in a frame that it does not reach, or that ends above it, is no reason to keep
+/// them.
+#[test]
+fn a_graphic_warns_of_a_wrap_object_that_type_of_two_layers_would_flow_around() {
+    for (x, words, reached) in [(0.0, 100, true), (1000.0, 100, false), (0.0, 1, false)] {
+        let mut s = session();
+        let below = square_of_type(&mut s, 0.0, 100);
+        let plain = line_ends(&s, &below);
+        run(&mut s, "layer.new", json!({"name": "Art"}));
+        let own = square_of_type(&mut s, x, words);
+        let alone = line_ends(&s, &own);
+        let art = wrap_square(&mut s);
+        let flowing = line_ends(&s, &own);
+        assert_eq!(flowing != alone, reached, "setup: type at {x}");
+        run(&mut s, "library.create", json!({"name": "Brand"}));
+        let item = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [below, own, art]}))["id"].clone();
+        run(&mut s, "file.new", json!({"width": 400, "height": 400}));
+        let r = run(&mut s, "library.use", json!({"kind": "graphic", "item": item}));
+        assert_eq!(line_ends(&s, &r["ids"][1]), flowing, "type at {x}");
+        assert_eq!(line_ends(&s, &r["ids"][0]) == plain, !reached, "type at {x}");
+        assert_eq!(has_wrap(&s, &r["ids"][2]), reached, "type at {x}");
+        assert_eq!(r["warning"].as_str().is_some_and(|w| w.contains("on another layer")), reached, "{r}");
+    }
+}
+
+#[test]
+fn a_graphic_places_a_mockups_photo_and_artwork_when_its_settings_cannot_be_used() {
+    let mut s = session();
+    let png = vectorcraft_trace::Raster::from_fn(100, 100, |_, _| [128, 128, 128, 255]).encode_png();
+    run(&mut s, "file.place", json!({"name": "photo.png", "dataBase64": vectorcraft_format::base64_encode(&png), "link": false}));
+    let photo = s.doc().unwrap().selection.objects[0];
+    run(&mut s, "object.setBounds", json!({"x": 0, "y": 0, "width": 100, "height": 100, "reference": 0}));
+    let art = run(&mut s, "shape.rectangle", json!({"x": 20, "y": 20, "width": 40, "height": 40}))["id"].clone();
+    run(&mut s, "object.mockup.make", json!({"ids": [photo.0, art]}));
+    let bytes = vectorcraft_format::save(&s.doc().unwrap().doc, false);
+    let mut file: Value = serde_json::from_slice(&bytes).unwrap();
+    file["document"]["layers"][0]["kind"]["children"][0]["mockup"] = json!({});
+    let data = vectorcraft_format::base64_encode(&serde_json::to_vec(&file).unwrap());
+    let lib = import(&mut s, "Brand", json!({"graphics": [{"id": "g", "name": "Mockup", "width": 100, "height": 100, "data": data}]}));
+
+    run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+    let r = run(&mut s, "library.use", json!({"library": lib, "kind": "graphic", "item": "g"}));
+    assert_eq!(r["warning"], lost_mockup_note());
+    let id = NodeId(r["ids"][0].as_u64().unwrap());
+    let group = s.doc().unwrap().doc.node(id).unwrap();
+    assert!(group.extras().mockup.is_none());
+    let [photo, artwork] = group.children().unwrap().as_slice() else { panic!("expected the photo and artwork") };
+    assert!(matches!(photo.kind, NodeKind::Image(_)));
+    assert!(matches!(artwork.kind, NodeKind::Envelope { .. }));
+}
+
+/// The warning for one Mockup whose settings can't be used.
+fn lost_mockup_note() -> String {
+    vectorcraft_doc::lost::Lost { mockups: 1, ..Default::default() }.notes().concat()
+}
+
+/// A pattern, a text style and a text item warn when art of the pattern in their data lost settings
+/// that could not be used, as a graphic does.
+#[test]
+fn an_item_whose_pattern_art_lost_settings_warns_when_it_is_used() {
+    let mut s = session();
+    let lib = run(&mut s, "library.create", json!({}))["id"].as_str().unwrap().to_string();
+    let sq = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 10, "height": 10}))["id"].clone();
+    make_pattern(&mut s, &sq, "Dots");
+    let t = run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "Dotted"}))["id"].clone();
+    run(&mut s, "paint.setFill", json!({"swatch": "Dots", "ids": [t]}));
+    run(&mut s, "select.set", json!({"ids": [t]}));
+    run(&mut s, "library.add", json!({"library": lib, "kind": "fillPattern", "swatch": "Dots"}));
+    for kind in ["charStyle", "text"] {
+        run(&mut s, "library.add", json!({"library": lib, "kind": kind, "name": "Dotted"}));
+    }
+    let whole = run(&mut s, "library.export", json!({"library": lib}))["data"].as_str().unwrap().to_string();
+    let mut damaged: Value = serde_json::from_str(&whole).unwrap();
+    for list in ["patterns", "charStyles", "texts"] {
+        let data = &mut damaged[list][0]["data"];
+        let doc = vectorcraft_format::load(&vectorcraft_format::base64_decode(data.as_str().unwrap()).unwrap()).unwrap();
+        assert!(doc.pattern("Dots").is_some(), "{list}");
+        let mut file: Value = serde_json::from_slice(&vectorcraft_format::save(&doc, false)).unwrap();
+        for pattern in file["document"]["patterns"].as_array_mut().unwrap().iter_mut().filter(|p| p["name"] == "Dots") {
+            pattern["art"][0]["mockup"] = json!({});
+        }
+        *data = json!(vectorcraft_format::base64_encode(&serde_json::to_vec(&file).unwrap()));
+    }
+
+    let note = lost_mockup_note();
+    for (library, warns) in [(whole, false), (damaged.to_string(), true)] {
+        let lib = run(&mut s, "library.import", json!({"data": library}))["id"].as_str().unwrap().to_string();
+        for (kind, item) in [("fillPattern", "Dots"), ("charStyle", "Dotted"), ("text", "Dotted")] {
+            run(&mut s, "file.new", json!({"width": 200, "height": 200}));
+            let t = run(&mut s, "text.create", json!({"x": 10, "y": 50, "text": "Type"}))["id"].clone();
+            run(&mut s, "select.set", json!({"ids": [t]}));
+            let r = run(&mut s, "library.use", json!({"library": lib, "kind": kind, "item": item}));
+            assert!(s.doc().unwrap().doc.pattern("Dots").is_some(), "{kind}");
+            assert_eq!(r.to_string().contains(&note), warns, "{kind}: {r}");
+        }
+    }
+}
+
+/// A wrap object that reaches a frame of threaded type of its own layer keeps its text wrap options
+/// where the graphic is placed, also when it lies over a part of the frame without lines. A thread
+/// whose frames it does not reach is no reason to keep them.
+#[test]
+fn a_graphic_warns_of_a_wrap_object_that_reaches_threaded_type_of_its_own_layer() {
+    for (x, reached) in [(0.0, true), (1000.0, false)] {
+        let mut s = session();
+        let below = square_of_type(&mut s, 0.0, 100);
+        let plain = line_ends(&s, &below);
+        run(&mut s, "layer.new", json!({"name": "Art"}));
+        let own = square_of_type(&mut s, x, 1);
+        let next = run(&mut s, "shape.rectangle", json!({"x": x + 300.0, "y": 0, "width": 200, "height": 200}))["id"].clone();
+        run(&mut s, "select.set", json!({"ids": [own, next]}));
+        run(&mut s, "text.thread.create", json!({}));
+        let alone = line_ends(&s, &own);
+        let art = wrap_square(&mut s);
+        assert_eq!(line_ends(&s, &own), alone, "setup: the art is below the only line of type at {x}");
+        run(&mut s, "library.create", json!({"name": "Brand"}));
+        let item = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [below, own, next, art]}))["id"].clone();
+        run(&mut s, "file.new", json!({"width": 400, "height": 400}));
+        let r = run(&mut s, "library.use", json!({"kind": "graphic", "item": item}));
+        assert_eq!(s.doc().unwrap().doc.text_threads.len(), 1, "the placed type is threaded");
+        assert_eq!(line_ends(&s, &r["ids"][0]) == plain, !reached, "type at {x}");
+        assert_eq!(has_wrap(&s, &r["ids"][3]), reached, "type at {x}");
+        assert_eq!(r["warning"].as_str().is_some_and(|w| w.contains("on another layer")), reached, "{r}");
+    }
+}
+
+/// A wrap object that holds area type keeps its text wrap options where the graphic is placed, and the
+/// reply tells that type of the other layer can flow around it.
+#[test]
+fn a_graphic_warns_of_a_wrap_object_that_holds_area_type() {
+    let mut s = session();
+    let below = square_of_type(&mut s, 0.0, 100);
+    let plain = line_ends(&s, &below);
+    run(&mut s, "layer.new", json!({"name": "Art"}));
+    let square = run(&mut s, "shape.rectangle", json!({"x": 50, "y": 60, "width": 60, "height": 60}))["id"].clone();
+    let label = run(&mut s, "text.create", json!({"x": 55, "y": 65, "text": "Label", "size": 12, "area": {"width": 50, "height": 50}}))["id"].clone();
+    let group = run(&mut s, "object.group", json!({"ids": [square, label]}))["id"].clone();
+    run(&mut s, "object.textWrap.make", json!({"ids": [group]}));
+    assert_eq!(line_ends(&s, &below), plain, "setup: the type does not flow around art of another layer");
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let item = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [below, group]}))["id"].clone();
+    run(&mut s, "file.new", json!({"width": 400, "height": 400}));
+    let r = run(&mut s, "library.use", json!({"kind": "graphic", "item": item}));
+    assert!(has_wrap(&s, &r["ids"][1]));
+    assert_ne!(line_ends(&s, &r["ids"][0]), plain);
+    assert!(r["warning"].as_str().is_some_and(|w| w.contains("on another layer")), "{r}");
+}
+
+/// A wrapped group of another layer that changes the lines of type loses its text wrap options where
+/// the graphic is placed. So does an object in it that would change them on its own, and one that is
+/// far from the type keeps its options.
+#[test]
+fn a_placed_graphic_releases_only_the_objects_in_a_group_that_change_the_lines() {
+    let mut s = session();
+    let text = square_of_type(&mut s, 0.0, 100);
+    let plain = line_ends(&s, &text);
+    run(&mut s, "layer.new", json!({"name": "Art"}));
+    let near = run(&mut s, "shape.rectangle", json!({"x": 50, "y": 60, "width": 60, "height": 60}))["id"].clone();
+    let far = run(&mut s, "shape.rectangle", json!({"x": 1000, "y": 60, "width": 60, "height": 60}))["id"].clone();
+    let group = run(&mut s, "object.group", json!({"ids": [near, far]}))["id"].clone();
+    for id in [&near, &far, &group] {
+        run(&mut s, "object.textWrap.make", json!({"ids": [id]}));
+    }
+    for id in [&near, &far, &group] {
+        assert!(has_wrap(&s, id), "setup: {id} is a wrap object");
+    }
+    run(&mut s, "library.create", json!({"name": "Brand"}));
+    let item = run(&mut s, "library.add", json!({"kind": "graphic", "ids": [text, group]}))["id"].clone();
+    run(&mut s, "file.new", json!({"width": 400, "height": 400}));
+    let r = run(&mut s, "library.use", json!({"kind": "graphic", "item": item}));
+    assert_eq!(line_ends(&s, &r["ids"][0]), plain);
+    assert!(!has_wrap(&s, &r["ids"][1]));
+    let placed = NodeId(r["ids"][1].as_u64().unwrap());
+    let children = s.doc().unwrap().doc.node(placed).unwrap().children().unwrap();
+    let wraps: Vec<bool> = children.iter().map(|c| c.extras().wrap.is_some()).collect();
+    assert_eq!(wraps, [false, true], "only the object far from the type keeps its options");
+    assert!(r["warning"].is_null(), "{r}");
+}
+
+/// Of up to eight wrap objects over the frame of another layer's type, only the one that changes its
+/// lines loses its text wrap options. The others are below the last line. Of more objects, all lose
+/// them.
+#[test]
+fn a_placed_graphic_releases_only_the_wrap_object_that_changes_the_lines() {
+    for (below_lines, kept) in [(1, true), (7, true), (8, false)] {
+        let mut s = session();
+        let text = square_of_type(&mut s, 0.0, 10);
+        let plain = line_ends(&s, &text);
+        run(&mut s, "layer.new", json!({"name": "Art"}));
+        let mut ids = vec![text, run(&mut s, "shape.rectangle", json!({"x": 50, "y": 10, "width": 60, "height": 20}))["id"].clone()];
+        for i in 0..below_lines {
+            ids.push(run(&mut s, "shape.rectangle", json!({"x": 5 + 20 * i, "y": 170, "width": 10, "height": 20}))["id"].clone());
+        }
+        for art in &ids[1..] {
+            run(&mut s, "object.textWrap.make", json!({"ids": [art]}));
+        }
+        run(&mut s, "library.create", json!({"name": "Brand"}));
+        let item = run(&mut s, "library.add", json!({"kind": "graphic", "ids": ids}))["id"].clone();
+        run(&mut s, "file.new", json!({"width": 400, "height": 400}));
+        let r = run(&mut s, "library.use", json!({"kind": "graphic", "item": item}));
+        assert_eq!(line_ends(&s, &r["ids"][0]), plain, "{below_lines} objects below the lines");
+        let mut wraps = vec![kept; below_lines + 1];
+        wraps[0] = false;
+        let placed: Vec<bool> = r["ids"].as_array().unwrap()[1..].iter().map(|id| has_wrap(&s, id)).collect();
+        assert_eq!(placed, wraps, "{below_lines} objects below the lines");
+        assert!(r["warning"].is_null(), "{r}");
+    }
 }
 
 /// A save that would leave the graphic without art, and one after the graphic or its library is
@@ -2594,8 +2939,9 @@ fn a_moved_text_style_keeps_its_pattern() {
     assert_eq!(s.libraries.get(&to).unwrap().char_styles[1].data, moved);
 }
 
-/// A graphic open for editing that moves to another library leaves its document as one that was never
-/// saved: Save there changes neither library. A copied one stays open for editing where it was.
+/// A graphic open for editing that moves to a library that has it already leaves its document as one
+/// that was never saved: Save there changes neither library. A copied one stays open for editing where
+/// it was.
 #[test]
 fn a_moved_graphic_leaves_the_document_it_is_edited_in() {
     let (mut s, g, ..) = brand();
@@ -2752,6 +3098,8 @@ fn a_failed_copy_or_move_changes_nothing() {
         (json!({"library": from, "items": a, "to": "from"}), "`to` is the library the items are in"),
         (json!({"library": 42, "items": a, "to": to}), "`library` must be a string"),
         (json!({"library": from, "items": a, "to": 42}), "`to` must be a string"),
+        // The current library, `To`, has the item.
+        (json!({"library": 5, "items": [{"kind": "charStyle", "item": "B"}], "to": from}), "`library` must be a string"),
         (json!({"library": from, "to": to}), "missing `items`"),
         (json!({"library": from, "items": [], "to": to}), "missing `items`"),
         (json!({"library": from, "items": "A", "to": to}), "`items` is a list of {kind, item}"),
@@ -2913,6 +3261,39 @@ fn deleting_a_library_leaves_the_link_of_another_listed_one() {
     assert!(std::fs::symlink_metadata(&file).is_err(), "the deleted library's file is gone");
 }
 
+/// Another program can make one library's file a link to another's after both were read. Neither
+/// command writes then: each library would write over the other's items.
+#[cfg(unix)]
+#[test]
+fn items_do_not_go_to_a_library_that_shares_the_file() {
+    let dir = vectorcraft_testkit::TempDir::new("library-one-file");
+    let mut s = session();
+    s.libraries.set_dir(Some(dir.to_string_lossy().to_string()));
+    let from = import(&mut s, "From", json!({"charStyles": styles(&[("A", 1.0), ("B", 2.0)])}));
+    let to = import(&mut s, "To", json!({"charStyles": styles(&[("C", 3.0)])}));
+    let file = |id: &str| dir.join(format!("{id}.vclibrary"));
+    std::fs::remove_file(file(&to)).unwrap();
+    std::os::unix::fs::symlink(file(&from), file(&to)).unwrap();
+    let before = std::fs::read(file(&from)).unwrap();
+    let item = |name: &str| json!([{"kind": "charStyle", "item": name}]);
+    for (from, name, to) in [(&from, "A", &to), (&to, "C", &from)] {
+        for command in ["library.copyItems", "library.moveItems"] {
+            let e = s.execute(command, &json!({"library": from, "items": item(name), "to": to})).unwrap_err().to_string();
+            assert!(e.contains("are kept in one file"), "{command} {from}: {e}");
+        }
+    }
+    assert_eq!(names_in(&mut s, &from, "charStyles"), ["A", "B"]);
+    assert_eq!(names_in(&mut s, &to, "charStyles"), ["C"]);
+    assert_eq!(std::fs::read(file(&from)).unwrap(), before);
+    // A link to a file of its own is another library.
+    let own = vectorcraft_testkit::TempDir::new("library-own-file");
+    std::fs::remove_file(file(&to)).unwrap();
+    std::os::unix::fs::symlink(own.join("Shared.vclibrary"), file(&to)).unwrap();
+    std::fs::write(own.join("Shared.vclibrary"), &before).unwrap();
+    run(&mut s, "library.moveItems", json!({"library": from, "items": item("A"), "to": to}));
+    assert_eq!(names_in(&mut s, &to, "charStyles"), ["C", "A"]);
+}
+
 /// `library.moveItem` and `library.removeItem` take several items: they go into a group, or next
 /// to an item one after another, or out of the library, all or none.
 #[test]
@@ -2941,6 +3322,10 @@ fn several_items_are_placed_or_deleted_at_once() {
         ("library.moveItem", json!({"items": []})),
         ("library.moveItem", json!({"items": [c("A"), p], "group": false})),
         ("library.moveItem", json!({"items": [c("A")], "before": 1})),
+        // Left out, `group` takes `A` out of its group, and `before` leaves it where it is.
+        ("library.moveItem", json!({"items": [c("A")], "group": 5})),
+        ("library.moveItem", json!({"items": [c("A")], "group": "G", "before": 5})),
+        ("library.moveItem", json!({"items": [c("A")], "group": "G", "after": ["D"]})),
         ("library.moveItem", json!({"items": [c("A")], "kind": "charStyle", "item": "A"})),
         ("library.removeItem", json!({"items": [c("A"), c("Nope")]})),
         ("library.removeItem", json!({"items": []})),
@@ -3631,12 +4016,13 @@ fn a_library_is_exported_to_a_file_and_imported_from_it() {
     assert_eq!(groups(&mut v), [("Logos".into(), refs(&[("graphic", &g)]))]);
 }
 
-/// A library file over 512 MB is refused from its size before it is opened: the file here cannot
-/// be opened at all, so only the size check gives this error.
+/// A library file over 512 MB that the free memory has no room for is refused from its size before it is
+/// opened: the file here cannot be opened at all, so only the size check gives this error.
 #[cfg(unix)]
 #[test]
-fn a_library_file_over_the_size_limit_is_refused_before_it_is_read() {
+fn a_library_file_without_the_memory_for_it_is_refused_before_it_is_read() {
     use std::os::unix::fs::PermissionsExt;
+    use vectorcraft_doc::source::{SPARE_MEMORY, SourceError, with_free};
     let dir = std::env::temp_dir().join(format!("vc-library-too-big-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
@@ -3646,10 +4032,11 @@ fn a_library_file_over_the_size_limit_is_refused_before_it_is_read() {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o000)).unwrap();
     // A process that may read any file (root) opens it: nothing to check.
     let opened = std::fs::File::open(&path).is_ok();
-    let r = (!opened).then(|| session().execute("library.import", &json!({"path": path.to_string_lossy()})));
+    let import = || session().execute("library.import", &json!({"path": path.to_string_lossy()}));
+    let r = (!opened).then(|| with_free(Some(SPARE_MEMORY), None, import));
     let _ = std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600));
     let _ = std::fs::remove_dir_all(&dir);
     let Some(r) = r else { return }; // root opened the file: the size check is not what refuses it
     let e = r.err().unwrap_or_else(|| panic!("the file was imported")).to_string();
-    assert!(e.contains("the file is larger than 512 MB"), "{e}");
+    assert!(e.contains(&SourceError::Memory.to_string()), "{e}");
 }

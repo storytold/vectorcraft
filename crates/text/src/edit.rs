@@ -89,8 +89,8 @@ pub fn insertion_style(runs: &[TextRun], start: usize, end: usize) -> CharStyle 
     style
 }
 
-/// Set the font for inserted text and clear its glyph choice. Keep the version and variable font
-/// settings when the requested family and style name the same font.
+/// Sets the font for inserted text and clears its glyph choice. Keeps the retained face, version
+/// and variable font settings when the requested family and style name the same font.
 pub fn with_insert_font(mut style: CharStyle, family: String, face_style: String) -> CharStyle {
     style.glyph_alternate = None;
     let named = family.eq_ignore_ascii_case(&style.font_family) && face_style.eq_ignore_ascii_case(&style.font_style);
@@ -106,6 +106,7 @@ pub fn with_insert_font(mut style: CharStyle, family: String, face_style: String
     if !face(&family, &face_style).is_some_and(|id| face(&style.font_family, &style.font_style) == Some(id)) {
         style.font_family = family;
         style.font_style = face_style;
+        style.file_font_id = None;
         style.font_version = None;
         style.font_postscript = None;
         style.font_axes.clear();
@@ -235,6 +236,15 @@ pub fn restyle_range(runs: &mut Vec<TextRun>, start: usize, end: usize, mut f: i
     if !changed {
         *runs = before;
     }
+}
+
+/// Take Insert Aki, Tsume, tracking and manual kerning off the hyphen at `at`, written where layout drew
+/// one: the drawn one has none of them. Automatic kerning stays automatic.
+pub fn clear_hyphen_spacing(runs: &mut Vec<TextRun>, at: usize) {
+    restyle_range(runs, at, at + 1, |s| {
+        (s.aki_left, s.aki_right, s.tsume, s.tracking) = (0.0, 0.0, 0.0, 0.0);
+        s.kerning = s.kerning.map(|_| 0.0);
+    });
 }
 
 /// Styled copy of `start..end` (for copy/cut with formatting).

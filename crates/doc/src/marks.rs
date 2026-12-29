@@ -10,6 +10,41 @@ use vectorcraft_color::{Color, Paint};
 
 use crate::{Appearance, CharStyle, Node, NodeId, NodeKind, TextObject};
 
+/// The id of the Crop Marks effect.
+pub const CROP_MARKS: &str = "cropMarks";
+
+std::thread_local! {
+    /// Do type frames that only Crop Marks draw count as undrawn ([`MarkedFramesLeftOut`])?
+    static MARKED_FRAMES_LEFT_OUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Until it is dropped, a type frame that only its Crop Marks draw counts as undrawn on this thread
+/// ([`TextObject::type_path_appearance`]): in an envelope, which bends the characters alone, and
+/// where the shapes of the art are taken.
+#[must_use]
+pub struct MarkedFramesLeftOut(bool);
+
+impl MarkedFramesLeftOut {
+    pub fn enter() -> Self {
+        Self(MARKED_FRAMES_LEFT_OUT.replace(true))
+    }
+
+    /// [`Self::enter`] for the members of `n` when it is an envelope.
+    pub fn for_members_of(n: &Node) -> Option<Self> {
+        matches!(n.kind, NodeKind::Envelope { .. }).then(Self::enter)
+    }
+
+    pub(crate) fn on() -> bool {
+        MARKED_FRAMES_LEFT_OUT.get()
+    }
+}
+
+impl Drop for MarkedFramesLeftOut {
+    fn drop(&mut self) {
+        MARKED_FRAMES_LEFT_OUT.set(self.0);
+    }
+}
+
 /// Trim mark style (the preference `japaneseCropMarks` picks Japanese).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]

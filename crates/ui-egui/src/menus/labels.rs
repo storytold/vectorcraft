@@ -3,7 +3,7 @@ use super::state::{command_shortcuts, hidden_when_disabled};
 use super::tree::menu_tree;
 use super::ui_commands::UI_COMMANDS;
 use super::{Node, Value, VectorcraftApp, unbound};
-use crate::panels::option_rows;
+use crate::panels::{action_studio, option_rows};
 use craft::keymap::{Chord, CommandRef};
 use vectorcraft_engine::cmd::prefscmds::PREF_CATEGORIES;
 
@@ -33,6 +33,7 @@ const FLIPS: &[Flip] = &[
     ("view.gradientAnnotator", "Hide Gradient Annotator", "Show Gradient Annotator", |app| app.ui.view.gradient_annotator),
     ("view.livePaintGaps", "Hide Live Paint Gaps", "Show Live Paint Gaps", |app| app.ui.view.live_paint_gaps),
     ("view.curvatureComb", "Hide Curvature Comb", "Show Curvature Comb", |app| app.ui.view.curvature_comb),
+    ("view.fontMetricGuides", "Hide Font Metric Guides", "Show Font Metric Guides", |app| app.ui.view.font_metric_guides),
     ("view.artboards", "Hide Artboards", "Show Artboards", |app| app.ui.view.artboards),
     ("view.rulers", "Hide Rulers", "Show Rulers", |app| app.ui.view.rulers),
     ("view.videoRulers", "Hide Video Rulers", "Show Video Rulers", |app| app.ui.view.video_rulers && app.ui.view.rulers),
@@ -40,7 +41,10 @@ const FLIPS: &[Flip] = &[
         app.session.active().is_some_and(|d| d.doc.rulers == vectorcraft_doc::RulerMode::Global)
     }),
     ("view.boundingBox", "Hide Bounding Box", "Show Bounding Box", |app| app.ui.view.bounding_box),
-    ("view.transparencyGrid", "Hide Transparency Grid", "Show Transparency Grid", |app| app.session.active().is_some_and(|d| d.transparency_grid)),
+    ("view.transparencyGrid", "Hide Transparency Grid", "Show Transparency Grid", |app| {
+        let session = &app.session;
+        session.active().is_some_and(|d| d.transparency_grid_enabled(session.prefs.transparency_grid_by_default))
+    }),
     ("view.showMissingLinks", "Hide Missing Links", "Show Missing Links", |app| app.session.active().is_some_and(|d| d.show_missing_links)),
     ("view.guides", "Hide Guides", "Show Guides", |app| app.ui.view.guides),
     ("view.grid", "Hide Grid", "Show Grid", |app| app.ui.view.grid),
@@ -61,6 +65,9 @@ const FLIPS: &[Flip] = &[
 /// checkmark mode too.
 const SWITCHES: &[Flip] = &[
     ("select.globalEdit", "Stop Global Edit", "Start Global Edit", |app| app.session.active().is_some_and(|d| d.global_edit.is_some())),
+    (action_studio::TOGGLE_RECORDING, "Pause Recording", "Resume Recording", |app| {
+        app.session.active().is_some_and(|d| !d.action_studio.recording_paused)
+    }),
     // Edit Contents reads Edit Envelope while the contents of the first selected envelope are being edited, which the
     // command goes by.
     ("object.envelope.editContents", "Edit Envelope", "Edit Contents", |app| {
@@ -186,6 +193,11 @@ fn command_label(app: &VectorcraftApp, id: &str, label: &str) -> Option<String> 
         "edit.redo" => {
             app.session.active().and_then(|d| d.history.redo.last()).map(|h| format!("Redo {}", h.described())).unwrap_or_else(|| "Redo".into())
         }
+        // Replay is named after the entry it plays.
+        action_studio::REPLAY => match action_studio::replayed_name(app) {
+            Some(name) => format!("Replay {name}"),
+            None => label.into(),
+        },
         _ => {
             let &(_, on, off, state) = SWITCHES.iter().find(|f| f.0 == id)?;
             if state(app) { on } else { off }.into()
@@ -226,6 +238,7 @@ pub(crate) fn shows_a_name(id: &str, label: &str) -> bool {
                 | "svgFilter.apply"
                 | crate::scripts_menu::COMMAND
                 | crate::dialogs::proof_setup::LOAD
+                | action_studio::PLAY_ENTRY
         )
         || vectorcraft_engine::cmd::plugin::is_command_id(id)
         || (id == "window.workspace" && !crate::workspaces::builtins().iter().any(|w| w.name.eq_ignore_ascii_case(label.trim())))
@@ -262,6 +275,10 @@ pub fn display_label(app: &VectorcraftApp, id: &str, label: &str) -> String {
                 None => tl!(if id == "edit.undo" { "Undo" } else { "Redo" }).to_string(),
             }
         }
+        action_studio::REPLAY => match action_studio::replayed_name(app) {
+            Some(name) => fmt(tl!("Replay {name}"), &[("name", &name)]),
+            None => crate::i18n::tr_id(lang, id, label).to_string(),
+        },
         "window.workspace.reset" => {
             let name: &str = crate::workspaces::current_name(&app.ui);
             fmt(tl!("Reset {name}"), &[("name", if crate::workspaces::is_builtin(&app.ui, name) { tl!(name) } else { name })])
@@ -428,6 +445,8 @@ pub const DYNAMIC_LABELS: &[&str] = &[
     "Show Live Paint Gaps",
     "Hide Curvature Comb",
     "Show Curvature Comb",
+    "Hide Font Metric Guides",
+    "Show Font Metric Guides",
     "Hide Artboards",
     "Show Artboards",
     "Hide Rulers",
@@ -459,6 +478,8 @@ pub const DYNAMIC_LABELS: &[&str] = &[
     "Edit Contents",
     "Start Global Edit",
     "Stop Global Edit",
+    "Resume Recording",
+    "Pause Recording",
     "Undo",
     "Redo",
     "Unlock Grid",

@@ -2,11 +2,12 @@
 //! closed path of that area with the current fill and stroke (`shapeBuilder.copyRegion`). The
 //! paths around the area stay as they are, and nothing needs to be selected.
 
-use craft_geom::kurbo::{CubicBez, ParamCurveDeriv, ParamCurveNearest};
+use craft_geom::kurbo::{CubicBez, ParamCurveDeriv};
 use craft_geom::path::segment_bounds;
 use craft_geom::{ParamCurve, PathSeg};
 
-use super::lookup::path_contains;
+use super::lookup::{area_shapes, path_contains};
+use super::mask::Area;
 use super::*;
 
 /// The area [`AreaFinder::find`] finds under a point.
@@ -73,7 +74,8 @@ pub struct AreaFinder {
     full: Option<(BuilderMap, Vec<usize>)>,
     /// The last maps of the paths in a window, each with the index of each of its shapes in
     /// `inputs`: a search near the last one maps the same paths. At most [`WINDOW_MAPS`], or one
-    /// with `one_shot`.
+    /// with `one_shot`. Of these maps and `full`, only the one built last can hold its sweep
+    /// ([`BuilderMap::filled_sweep`]), wherever it is in the list.
     windows: Vec<(BuilderMap, Vec<usize>)>,
     /// Only one search is made, so a window's map goes before the next map is made.
     one_shot: bool,
@@ -114,7 +116,7 @@ fn holds(r: &Rect, p: Point) -> bool {
 }
 
 /// Do `a` and `b` overlap or touch?
-fn meet(a: &Rect, b: &Rect) -> bool {
+pub(super) fn meet(a: &Rect, b: &Rect) -> bool {
     a.x0 <= b.x1 && b.x0 <= a.x1 && a.y0 <= b.y1 && b.y0 <= a.y1
 }
 
@@ -200,13 +202,19 @@ fn within(inner: &Rect, outer: &Rect) -> bool {
 /// The clipping masks [`unmasked`] has read, by the object each clips, so the mask of a clip is
 /// looked for among its members once, however many paths it clips. None for an object that does not
 /// clip.
-type Masks = std::collections::HashMap<NodeId, Option<Mask>>;
+pub(super) type Masks = std::collections::HashMap<NodeId, Option<Mask>>;
 
 /// A clipping mask's id and outline: None for a mask that clips to nothing, which hides all it clips.
-type Mask = (NodeId, Option<(PathData, FillRule)>);
+pub(super) type Mask = (NodeId, Option<Area>);
 
-/// The clipping mask of `clip`.
-fn mask_of(clip: &Node) -> Option<Mask> {
+/// The clipping mask of `clip`, for cutting paths to it.
+pub(super) fn mask_of(clip: &Node) -> Option<Mask> {
+    let (id, outline) = mask_outline(clip)?;
+    Some((id, outline.map(|(path, rule)| Area::new(path, rule))))
+}
+
+/// The id of the clipping mask of `clip`, with its outline and fill rule as [`mask_of`] takes them.
+pub(super) fn mask_outline(clip: &Node) -> Option<(NodeId, Option<(PathData, FillRule)>)> {
     #[cfg(test)]
     MASK_LOOKUPS.with(|n| n.set(n.get() + 1));
     let mask = clip.clipping_path()?;
@@ -221,7 +229,7 @@ fn mask_of(clip: &Node) -> Option<Mask> {
 
 #[cfg(test)]
 thread_local! {
-    /// How many times this thread has looked for a clip's mask ([`mask_of`]).
+    /// How many times this thread has looked for a clip's mask ([`mask_outline`]).
     static MASK_LOOKUPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
@@ -243,7 +251,7 @@ fn unmasked(doc: &Document, leaf: &Node, shape: po::Shape, masks: &mut Masks, un
         let Some((mask, outline)) = masks.entry(*a).or_insert_with(|| doc.node(*a).and_then(mask_of)) else { continue };
         // A mask that clips to nothing hides the subpaths no mask could cut, and its own paths, as
         // well.
-        let (m, rule) = outline.as_ref()?;
+        let m = outline.as_ref()?;
         if line.contains(mask) {
             // A mask's own stroke draws over what it clips ([`Node::clip_paint`]), all along its
             // outline.
@@ -251,17 +259,18 @@ fn unmasked(doc: &Document, leaf: &Node, shape: po::Shape, masks: &mut Masks, un
                 continue;
             }
             if let Some(s) = out.take() {
-                out = in_own_mask(s, m, *rule);
+                out = in_own_mask(s, m);
             }
             continue;
         }
         around.push(*a);
         if let Some(s) = out.take() {
-            out = clip_to(s, filled, m, *rule, &mut cut);
+            out = clip_to(s, filled, m, &mut cut);
         }
     }
     if !cut.is_empty() {
-        let around: Vec<(PathData, FillRule)> = around.iter().filter_map(|a| masks.get(a)?.as_ref()?.1.clone()).collect();
+        let around: Vec<(PathData, FillRule)> =
+            around.iter().filter_map(|a| masks.get(a)?.as_ref()?.1.as_ref()).map(|m| (m.path.clone(), m.rule)).collect();
         unresolved.extend(cut.into_iter().filter_map(|path| path.bounds().map(|b| (path, b, around.clone()))));
     }
     out
@@ -283,13 +292,13 @@ fn mask_coincidence(p: Point) -> f64 {
 }
 
 /// Does the piece of an outline whose middle is `p`, running in direction `dir` there, show
-/// through `mask` filled with `rule`? A piece off the mask's outline shows when the filled area
+/// through `mask`? A piece off the mask's outline shows when the filled area
 /// holds `p`. A piece on the outline ([`ON_MASK`]) shows when the filled area lies on one side of
 /// it (at most [`MASK_SIDE`] away), so every side of a square clipped by the same square shows.
 /// An outline with no filled area beside it (two copies under even-odd) stays hidden.
-fn shows_through(mask: &PathData, rule: FillRule, p: Point, dir: craft_geom::Vec2) -> bool {
-    let Some((subpath, segment, _, edge, _)) = mask.nearest(p).filter(|(.., d)| *d <= ON_MASK) else {
-        return path_contains(mask, rule, p);
+pub(super) fn shows_through(mask: &Area, p: Point, dir: craft_geom::Vec2) -> bool {
+    let Some((on, edge)) = mask.nearest_within(p, ON_MASK) else {
+        return mask.contains(p);
     };
     let len = dir.hypot();
     if !(len > 0.0 && len.is_finite()) {
@@ -301,67 +310,71 @@ fn shows_through(mask: &PathData, rule: FillRule, p: Point, dir: craft_geom::Vec
     let rounding = mask_coincidence(edge);
     // The containing curve and exact copies have zero clearance. A nearest-point residue on
     // that same curve must not shrink the sample down to floating-point noise.
-    let on = mask.subpaths[subpath].segment(segment);
     let back = CubicBez::new(on.p3, on.p2, on.p1, on.p0);
-    let distance = mask
-        .subpaths
-        .iter()
-        .flat_map(|sp| (0..sp.segment_count()).map(move |i| sp.segment(i)))
-        .filter(|seg| *seg != on && *seg != back)
-        .filter(|seg| {
-            // A curve stays in its control-point box. Farther segments cannot reduce the sample
-            // distance, so avoid an accurate nearest-point search for them.
-            let b = Rect::from_points(seg.p0, seg.p1).union_pt(seg.p2).union_pt(seg.p3);
-            let dx = (b.x0 - edge.x).max(edge.x - b.x1).max(0.0);
-            let dy = (b.y0 - edge.y).max(edge.y - b.y1).max(0.0);
-            dx.hypot(dy) <= 4.0 * MASK_SIDE
-        })
-        .map(|seg| seg.nearest(edge, 1e-12).distance_sq.sqrt())
-        .filter(|d| *d > rounding)
-        .fold(MASK_SIDE, |side, d| side.min(d * 0.25));
+    let distance = mask.clearance(edge, MASK_SIDE, rounding, |seg| *seg != on && *seg != back);
     let side = dir.turn_90() * (distance / len);
-    path_contains(mask, rule, edge + side) || path_contains(mask, rule, edge - side)
+    mask.contains(edge + side) || mask.contains(edge - side)
 }
 
-/// `shape` cut to `mask` (filled with `rule`). With `filled` (the path's fill draws), its closed
+/// `shape` cut to `mask`. With `filled` (the path's fill draws), its closed
 /// subpaths are cut to their overlap with the mask, whose edge then bounds the fill. Its other
 /// subpaths, and every subpath of a path without a fill, are cut to their pieces inside the mask or
 /// on its edge ([`shows_through`]), so a hidden part of an outline does not close an area. A
 /// subpath with more segments or crossings than [`po::addons::pathtools::crossings_on`] takes is
 /// left out of the shape and goes whole to `unresolved`, since the part of it that shows is not
 /// known. None when nothing of the rest is inside.
-pub(super) fn clip_to(shape: po::Shape, filled: bool, mask: &PathData, rule: FillRule, unresolved: &mut Vec<PathData>) -> Option<po::Shape> {
-    let (b, mb) = (shape.path.bounds()?, mask.bounds()?);
+pub(super) fn clip_to(shape: po::Shape, filled: bool, mask: &Area, unresolved: &mut Vec<PathData>) -> Option<po::Shape> {
+    clip_to_with(shape, filled, mask, unresolved, |path, own, around| Ok(po::boolean(path, own, around, mask.rule, po::BoolOp::Intersect)))
+        .ok()
+        .flatten()
+}
+
+/// Cut to the mask using the caller's closed-contour intersection of a path, filled with its rule,
+/// with the mask around it ([`Area::around`]).
+pub(super) fn clip_to_with(
+    shape: po::Shape,
+    filled: bool,
+    mask: &Area,
+    unresolved: &mut Vec<PathData>,
+    intersect: impl FnOnce(&PathData, FillRule, &PathData) -> Result<PathData, po::PathOpsError>,
+) -> Result<Option<po::Shape>, po::PathOpsError> {
+    let Some((b, mb)) = shape.path.bounds().zip(mask.bounds) else { return Ok(None) };
     if !meet(&b, &mb) {
-        return None;
+        return Ok(None);
     }
     let (closed, lines): (Vec<SubPath>, Vec<SubPath>) = shape.path.subpaths.into_iter().partition(|sp| filled && sp.closed);
     let had_closed = !closed.is_empty();
-    let mut subs = if had_closed { po::boolean(&PathData::new(closed), shape.rule, mask, rule, po::BoolOp::Intersect).subpaths } else { vec![] };
+    let mut subs = if had_closed { intersect(&PathData::new(closed), shape.rule, &mask.around(&b))?.subpaths } else { vec![] };
     for sp in lines {
         // A subpath whose crossings with the mask are past what can be found is left out of the
         // shape, so no part of it the mask hides bounds an area, and an area it can cut is not
         // filled ([`AreaFinder::find`]).
-        let Some(cut) = split(&sp, mask) else {
-            unresolved.push(PathData::new(vec![sp]));
-            continue;
-        };
-        subs.extend(cut.into_iter().filter(|piece| middle(piece).is_some_and(|(p, dir)| shows_through(mask, rule, p, dir))));
+        match shown_pieces(&sp, mask) {
+            Some(pieces) => subs.extend(pieces),
+            None => unresolved.push(PathData::new(vec![sp])),
+        }
     }
     if subs.is_empty() {
-        return None;
+        return Ok(None);
     }
     let rule = if had_closed { FillRule::NonZero } else { shape.rule };
-    Some(po::Shape::new(PathData::new(subs), rule, shape.key))
+    Ok(Some(po::Shape::new(PathData::new(subs), rule, shape.key)))
 }
 
-/// `shape`, the outline of a path in the clipping mask `mask` (filled with `rule`), without the
+/// The pieces of `sp` that show through `mask`. None when it cannot be cut there ([`split`]).
+pub(super) fn shown_pieces(sp: &SubPath, mask: &Area) -> Option<Vec<SubPath>> {
+    let mut pieces = split(sp, mask)?;
+    pieces.retain(|piece| middle(piece).is_some_and(|(p, dir)| shows_through(mask, p, dir)));
+    Some(pieces)
+}
+
+/// `shape`, the outline of a path in the clipping mask `mask`, without the
 /// pieces that lie on the mask's outline ([`ON_MASK`]) where no filled area of the mask borders
 /// them ([`shows_through`]): two copies of one outline under even-odd show nothing and bound no
 /// area. A subpath with every piece kept stays as it is, and so does a subpath whose crossings
 /// with the mask are past what can be found. None when nothing stays.
-fn in_own_mask(shape: po::Shape, mask: &PathData, rule: FillRule) -> Option<po::Shape> {
-    let on_edge = |p: Point| mask.nearest(p).is_some_and(|(.., d)| d <= ON_MASK);
+fn in_own_mask(shape: po::Shape, mask: &Area) -> Option<po::Shape> {
+    let on_edge = |p: Point| mask.nearest_within(p, ON_MASK).is_some();
     let mut subs = vec![];
     for sp in shape.path.subpaths {
         let Some(cut) = split(&sp, mask) else {
@@ -371,7 +384,7 @@ fn in_own_mask(shape: po::Shape, mask: &PathData, rule: FillRule) -> Option<po::
         let cut: Vec<SubPath> = cut.into_iter().filter(|piece| piece.segment_count() > 0).collect();
         let count = cut.len();
         let kept: Vec<SubPath> =
-            cut.into_iter().filter(|piece| middle(piece).is_some_and(|(p, dir)| !on_edge(p) || shows_through(mask, rule, p, dir))).collect();
+            cut.into_iter().filter(|piece| middle(piece).is_some_and(|(p, dir)| !on_edge(p) || shows_through(mask, p, dir))).collect();
         if kept.len() == count {
             subs.push(sp);
         } else {
@@ -383,9 +396,9 @@ fn in_own_mask(shape: po::Shape, mask: &PathData, rule: FillRule) -> Option<po::
 
 /// `sp` cut where it crosses `mask`. None when its crossings are past what
 /// [`po::addons::pathtools::crossings_on`] finds.
-fn split(sp: &SubPath, mask: &PathData) -> Option<Vec<SubPath>> {
+pub(super) fn split(sp: &SubPath, mask: &Area) -> Option<Vec<SubPath>> {
     let one = PathData::new(vec![sp.clone()]);
-    let crossed = po::addons::pathtools::crossings_on(&one, &[mask])?;
+    let crossed = po::addons::pathtools::crossings_on(&one, &[&*mask.near(sp)])?;
     let places: Vec<(usize, f64)> = crossed.into_iter().map(|(_, s, t)| (s, t)).collect();
     let (cut, at) = po::addons::pathtools::insert_at(sp, &places);
     Some(cut.cut_at(&at))
@@ -393,7 +406,7 @@ fn split(sp: &SubPath, mask: &PathData) -> Option<Vec<SubPath>> {
 
 /// The point at the middle of `piece`'s middle segment and the direction the piece runs there. None
 /// for a piece without segments.
-fn middle(piece: &SubPath) -> Option<(Point, craft_geom::Vec2)> {
+pub(super) fn middle(piece: &SubPath) -> Option<(Point, craft_geom::Vec2)> {
     let n = piece.segment_count();
     if n == 0 {
         return None;
@@ -483,8 +496,10 @@ impl AreaFinder {
     /// isolation mode), an area's new path goes directly above the object in `scope` that holds the
     /// front-most path along it, so it stays inside the isolated object.
     pub fn new(doc: &Document, roots: &[NodeId], scope: Option<NodeId>, gap: f64, open_filled_as_closed: bool) -> Self {
+        #[cfg(test)]
+        source::READS.with(|n| n.set(n.get() + 1));
         let roots = sorted_roots(doc, roots);
-        let (shapes, leaves) = shape_builder_shapes(doc, &roots, open_filled_as_closed);
+        let (shapes, leaves) = area_shapes(doc, &roots, open_filled_as_closed);
         let editable = doc.editable();
         let mut masks = Masks::new();
         let mut unresolved = vec![];
@@ -650,7 +665,7 @@ impl AreaFinder {
                 if self.windows.len() >= most {
                     self.windows.remove(0);
                 }
-                let map = self.map_of(&picked);
+                let map = self.make_map(&picked);
                 self.windows.push((map, picked));
             }
             let (map, picked) = self.windows.last()?;
@@ -704,7 +719,7 @@ impl AreaFinder {
             if self.one_shot {
                 self.windows.clear();
             }
-            let map = self.map_of(&picked);
+            let map = self.make_map(&picked);
             if !map.gaps_limited() {
                 self.windows.clear();
             }
@@ -732,8 +747,12 @@ impl AreaFinder {
         if every { self.full.is_some() } else { self.windows.iter().any(|(_, of)| of == picked) }
     }
 
-    /// The map of the inputs `picked`.
-    fn map_of(&self, picked: &[usize]) -> BuilderMap {
+    /// Makes the map of the inputs `picked`. The maps made before it let go of their sweeps, which
+    /// are large.
+    fn make_map(&mut self, picked: &[usize]) -> BuilderMap {
+        for (older, _) in self.windows.iter_mut().chain(&mut self.full) {
+            older.release_sweep();
+        }
         let shapes: Vec<po::Shape> = picked.iter().filter_map(|&i| self.inputs.get(i).map(|(s, ..)| s.clone())).collect();
         BuilderMap::of_shapes(shapes, false, self.gap)
     }
@@ -888,33 +907,73 @@ pub(super) fn hover_searches_started() -> usize {
     HOVER_SEARCHES.with(std::cell::Cell::get)
 }
 
-/// Runs `finder.find(p)` on another thread; gives the finder back when no thread starts.
+/// The paths to make a finder over, not read yet: a copy of the document, which shares its objects,
+/// and the rest of what [`AreaFinder::new`] takes.
+struct UnreadArt {
+    doc: Document,
+    roots: Vec<NodeId>,
+    scope: Option<NodeId>,
+    gap: f64,
+    open_filled_as_closed: bool,
+}
+
+/// What a hover search looks through.
+enum Search {
+    /// A finder made before, or over few paths.
+    Made(Box<AreaFinder>),
+    /// So many paths, or paths clipped by so much, that another thread should make the finder too
+    /// ([`source::is_heavy`]).
+    Unread(Box<UnreadArt>),
+}
+
+impl Search {
+    /// The finder, made here when it is not made yet.
+    fn finder(self) -> AreaFinder {
+        match self {
+            Self::Made(finder) => *finder,
+            Self::Unread(art) => AreaFinder::new(&art.doc, &art.roots, art.scope, art.gap, art.open_filled_as_closed),
+        }
+    }
+}
+
+/// Makes the finder of `search` when it is not made yet and runs its [`AreaFinder::find`] for `p` on
+/// another thread; gives `search` back when no thread starts.
 #[cfg(not(target_arch = "wasm32"))]
-fn spawn_find(finder: AreaFinder, p: Point) -> Result<std::sync::mpsc::Receiver<(AreaFinder, Option<EnclosedArea>)>, Box<AreaFinder>> {
+fn spawn_find(search: Search, p: Point) -> Result<std::sync::mpsc::Receiver<(AreaFinder, Option<EnclosedArea>)>, Search> {
     HOVER_SEARCHES.with(|n| n.set(n.get() + 1));
     let (tx, done) = std::sync::mpsc::channel();
-    let (back_tx, back) = std::sync::mpsc::channel();
+    let (back_tx, back) = std::sync::mpsc::channel::<Search>();
+    let settings = source::ReadSettings::here();
+    #[cfg(feature = "testing")]
+    let gate = testing::take(testing::Work::Search);
     let spawned = std::thread::Builder::new().name("vectorcraft-fill-area".into()).spawn(move || {
-        // The finder comes in through a channel, so a thread that does not start leaves it here.
-        if let Ok(mut f) = back.recv() {
-            let area = AreaFinder::find(&mut f, p);
-            // The tool may have dropped the receiver meanwhile (another tool, a new revision).
-            let _ = tx.send((f, area));
+        // The search comes in through a channel, so a thread that does not start leaves it here.
+        let Ok(search) = back.recv() else { return };
+        #[cfg(feature = "testing")]
+        if let Some(gate) = gate {
+            gate.wait();
         }
+        let mut finder = match search {
+            Search::Made(finder) => *finder,
+            Search::Unread(art) => {
+                let doc = art.doc.clone();
+                settings.run(&doc, || Search::Unread(art).finder())
+            }
+        };
+        let area = finder.find(p);
+        // The tool may have dropped the receiver meanwhile (another tool, a new revision).
+        let _ = tx.send((finder, area));
     });
     match spawned {
-        Ok(_) => match back_tx.send(finder) {
-            Ok(()) => Ok(done),
-            Err(e) => Err(Box::new(e.0)),
-        },
-        Err(_) => Err(Box::new(finder)),
+        Ok(_) => back_tx.send(search).map(|()| done).map_err(|e| e.0),
+        Err(_) => Err(search),
     }
 }
 
 /// The web build has no threads.
 #[cfg(target_arch = "wasm32")]
-fn spawn_find(finder: AreaFinder, _p: Point) -> Result<std::sync::mpsc::Receiver<(AreaFinder, Option<EnclosedArea>)>, Box<AreaFinder>> {
-    Err(Box::new(finder))
+fn spawn_find(search: Search, _p: Point) -> Result<std::sync::mpsc::Receiver<(AreaFinder, Option<EnclosedArea>)>, Search> {
+    Err(search)
 }
 
 impl FillAreaTool {
@@ -938,15 +997,20 @@ impl FillAreaTool {
     /// The finder for the document as `cx` has it, made again when the key changed. In isolation
     /// mode it takes only the isolated object's paths, as the command does.
     fn take_finder(&mut self, cx: &ToolContext) -> AreaFinder {
+        self.take_search(cx).finder()
+    }
+
+    /// [`Self::take_finder`], but the paths are left unread when there is much to read in them.
+    fn take_search(&mut self, cx: &ToolContext) -> Search {
         let key = self.finder_key(cx);
-        match self.finder.take() {
-            Some((k, f)) if k == key => f,
-            _ => {
-                // An isolated object Fill Area does not work in gives a finder of no paths.
-                let (roots, scope) = fill_area_roots(cx.doc, key.3, None).unwrap_or_default();
-                AreaFinder::new(cx.doc, &roots, scope, key.1, key.2)
-            }
+        if let Some((_, finder)) = self.finder.take().filter(|(k, _)| *k == key) {
+            return Search::Made(Box::new(finder));
         }
+        // An isolated object Fill Area does not work in gives a finder of no paths.
+        let (roots, scope) = fill_area_roots(cx.doc, key.3, None).unwrap_or_default();
+        let heavy = source::is_heavy(cx.doc, &roots);
+        let unread = Search::Unread(Box::new(UnreadArt { doc: cx.doc.clone(), roots, scope, gap: key.1, open_filled_as_closed: key.2 }));
+        if heavy { unread } else { Search::Made(Box::new(unread.finder())) }
     }
 
     /// The hover area when it is current and holds `p`.
@@ -979,7 +1043,8 @@ impl FillAreaTool {
     }
 
     /// Looks for the area under `p` for the hover. A search of more than [`BACKGROUND_SEGMENTS`]
-    /// segments runs on another thread, and [`Tool::poll`] takes its result; while one runs, a new
+    /// segments runs on another thread, which also reads the paths when there are that many or their
+    /// clipping paths take work, and [`Tool::poll`] takes its result; while one runs, a new
     /// position waits for it. With Gap Detection on, a position that the maps of the last searches
     /// answer ([`AreaFinder::find_made`]) needs no thread.
     fn hover_at(&mut self, cx: &ToolContext, p: Point) {
@@ -997,29 +1062,40 @@ impl FillAreaTool {
         if self.failed == Some(key) {
             return;
         }
-        let mut finder = self.take_finder(cx);
-        if finder.workload() > BACKGROUND_SEGMENTS {
-            // Each point has its own answer then, and the outline stays while the pointer moves in
-            // the area.
-            if self.gap() > 0.0
-                && let Some(area) = finder.find_made(p)
-            {
-                self.hover = area.map(|a| (key, a));
-                self.searched = Some(p);
-                self.finder = Some((key, finder));
-                return;
-            }
-            match spawn_find(finder, p) {
-                Ok(done) => {
-                    self.job = Some(HoverJob { key, p, done });
-                    return;
-                }
-                Err(f) => finder = *f,
-            }
-        }
+        let search = self.take_search(cx);
+        let Some(mut finder) = self.search_elsewhere(key, search, p) else { return };
         self.hover = finder.find(p).map(|a| (key, a));
         self.searched = Some(p);
         self.finder = Some((key, finder));
+    }
+
+    /// Answers the hover at `p` from the maps made before, or starts its search on another thread.
+    /// Gives the finder back when neither is so: `p` is searched here.
+    fn search_elsewhere(&mut self, key: FinderKey, search: Search, p: Point) -> Option<AreaFinder> {
+        let search = match search {
+            Search::Made(finder) if finder.workload() <= BACKGROUND_SEGMENTS => return Some(*finder),
+            Search::Made(mut finder) => {
+                // Each point has its own answer then, and the outline stays while the pointer moves in
+                // the area.
+                if self.gap() > 0.0
+                    && let Some(area) = finder.find_made(p)
+                {
+                    self.hover = area.map(|a| (key, a));
+                    self.searched = Some(p);
+                    self.finder = Some((key, *finder));
+                    return None;
+                }
+                Search::Made(finder)
+            }
+            unread @ Search::Unread(_) => unread,
+        };
+        match spawn_find(search, p) {
+            Ok(done) => {
+                self.job = Some(HoverJob { key, p, done });
+                None
+            }
+            Err(search) => Some(search.finder()),
+        }
     }
 
     /// Takes the result of the hover search on another thread when it is done (`wait`: waits for
@@ -1220,6 +1296,14 @@ mod mask_boundary_tests {
     use crate::testutil::{cx, doc_with_stroke_lobe_clip, paint};
     use craft_geom::shapes;
 
+    fn shows_through(mask: &PathData, rule: FillRule, p: Point, dir: craft_geom::Vec2) -> bool {
+        super::shows_through(&Area::new(mask.clone(), rule), p, dir)
+    }
+
+    fn in_own_mask(shape: po::Shape, mask: &PathData, rule: FillRule) -> Option<po::Shape> {
+        super::in_own_mask(shape, &Area::new(mask.clone(), rule))
+    }
+
     /// The mask of a clip is looked for among its members once, not once for each path in it, with
     /// the mask on top as well as at the bottom.
     #[test]
@@ -1326,6 +1410,40 @@ mod mask_boundary_tests {
             }
             assert_eq!((once.windows.len(), once.full.is_some()), if found { (1, false) } else { (0, true) }, "{p:?}");
         }
+    }
+
+    /// Of the maps a finder keeps, only the one made last holds its sweep. A map that let go of its
+    /// sweep gives the same area as before.
+    #[test]
+    fn fill_area_keeps_the_sweep_of_the_newest_map_only() {
+        let mut d = Document::new(2000.0, 2000.0);
+        let l = d.layers[0].id;
+        // Two pairs of overlapping squares, far apart: each pair is a window of its own.
+        let roots = [0.0, 50.0, 1000.0, 1050.0].map(|x| {
+            let id = d.alloc_id();
+            let square = shapes::rectangle(Rect::new(x, 0.0, x + 100.0, 100.0));
+            d.insert(Some(l), 0, Node::path(id, square, vectorcraft_doc::Appearance::default_art())).unwrap();
+            id
+        });
+        let mut finder = AreaFinder::new(&d, &roots, None, 0.0, false);
+        let [near, far] = [75.0, 1075.0].map(|x| Point::new(x, 50.0));
+        let held = |finder: &AreaFinder| finder.windows.iter().map(|(map, _)| map.holds_sweep()).collect::<Vec<_>>();
+        let area = finder.find(near).expect("the first pair overlaps here");
+        assert_eq!(held(&finder), [true]);
+        assert!(finder.find(far).is_some());
+        assert_eq!(held(&finder), [false, true]);
+        // The first pair's map answers again and goes last.
+        assert_eq!(finder.find(near), Some(area));
+        assert_eq!(held(&finder), [true, false]);
+        // Between the pairs no window has an area, and the map of every path is made.
+        assert_eq!(finder.find(Point::new(500.0, 50.0)), None);
+        assert!(finder.windows.is_empty());
+        let full_holds = |finder: &AreaFinder| finder.full.as_ref().map(|(map, _)| map.holds_sweep());
+        assert_eq!(full_holds(&finder), Some(true));
+        // Past its gap search's work limit that map stays, and windows are searched first.
+        finder.full.as_mut().unwrap().0.gaps_limited = std::sync::OnceLock::from(true);
+        assert!(finder.find(far).is_some());
+        assert_eq!((held(&finder), full_holds(&finder)), (vec![true], Some(false)));
     }
 
     /// A path with too many segments for a window's map, checked against the area of the last
@@ -1437,7 +1555,7 @@ mod mask_boundary_tests {
 
         let anchors = square.subpaths[0].anchors.iter().cloned().cycle().take(po::addons::pathtools::MAX_CROSSING_SEGMENTS + 1).collect();
         let large = SubPath::new(anchors, true);
-        assert!(split(&large, &mask).is_none(), "the crossing limit was reached");
+        assert!(split(&large, &Area::new(mask.clone(), FillRule::EvenOdd)).is_none(), "the crossing limit was reached");
         let path = PathData::single(large);
         let kept = in_own_mask(po::Shape::new(path.clone(), FillRule::NonZero, 1), &mask, FillRule::EvenOdd).unwrap();
         assert_eq!(kept.path, path, "a mask's own outline is retained when it cannot be split");

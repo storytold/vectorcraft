@@ -1,7 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
 use craft::behavior::{CanvasView, Mixed};
-use craft::ui::canvas::Canvas;
+use craft::ui::canvas::{Canvas, LABEL_STEP_MIN};
 use craft::ui::contract::ShowContainer;
 use craft::ui::runtime::env::Env;
 use craft::ui::testing::{Fixture, pointer};
@@ -12,7 +12,7 @@ use std::rc::Rc;
 use vectorcraft_doc::Unit;
 use vectorcraft_engine::Session;
 
-use super::{BodyKind, apply, scales, unit_of, units, zero_begin, zero_cancel, zero_commit, zero_update};
+use super::{BodyKind, apply, scales, snap_zero, unit_of, units, zero_begin, zero_cancel, zero_commit, zero_update};
 use crate::VectorcraftApp;
 
 include!("../../tests/support/canvas/rulers/tests.rs");
@@ -43,7 +43,7 @@ fn the_ruler_menu_distinguishes_feet_and_inches_from_feet() {
         let (x, y, zero) = scales(&app);
         let shown = Canvas::new("Document").view(view).rulers(x, y).with_rulers(Some(super::strips(zero, BodyKind::Live))).show(ui, |_, _| {});
         if let Some(out) = shown.output.rulers {
-            apply(&mut app, ui, &out);
+            apply(&mut app, ui, &out, false);
         }
     });
     fixture.room(egui::vec2(500.0, 400.0)).settle();
@@ -84,6 +84,86 @@ fn video_rulers_count_the_artboard_in_pixels_of_its_aspect_ratio() {
     assert!((x.units.distance(110.0, zero.x) - 100.0).abs() < 1e-9, "points from the ruler origin");
 }
 
+/// A guide dragged out of either strip with Shift is made on a tick the strip draws with Video Rulers on, for an artboard
+/// away from the document's origin with pixels that are not square, and on the General unit's ticks from the ruler origin
+/// with them off.
+#[test]
+fn shift_drags_a_new_guide_onto_the_ticks_the_video_rulers_draw() {
+    for (video, zoom) in [(true, 1.0), (true, 2.6), (false, 2.6)] {
+        let mut app = app();
+        app.run("artboard.setProps", json!({"index": 0, "x": 37, "y": 53, "videoRulerPixelAspectRatio": 0.9})).unwrap();
+        app.run("document.setUnits", json!({"units": "Millimeters"})).unwrap();
+        app.run("document.setRulerOrigin", json!({"x": 10, "y": 20, "artboard": 0})).unwrap();
+        app.ui.view.video_rulers = video;
+        app.view_mut().unwrap().zoom = zoom * f64::from(app.ui_scaling());
+        let (x, y, zero) = scales(&app);
+        assert_eq!(zero, if video { Point::new(37.0, 53.0) } else { Point::new(10.0, 20.0) });
+        let app = Rc::new(RefCell::new(app));
+        let (shown_app, area) = (Rc::clone(&app), Rc::new(Cell::new(egui::Rect::NOTHING)));
+        let shown_area = Rc::clone(&area);
+        let canvas = move |rect: egui::Rect| CanvasView::new(rect, Point::new(150.0, 150.0), zoom);
+        let mut fixture = Fixture::new(move |ui| {
+            let mut app = shown_app.borrow_mut();
+            let rect = ui.available_rect_before_wrap();
+            shown_area.set(rect);
+            let shown =
+                Canvas::new("Document").view(canvas(rect)).rulers(x, y).with_rulers(Some(super::strips(zero, BodyKind::Live))).show(ui, |_, _| {});
+            if let Some(out) = shown.output.rulers {
+                apply(&mut app, ui, &out, false);
+            }
+        });
+        fixture.room(egui::vec2(500.0, 400.0)).settle();
+        fixture.hold(egui::Modifiers::SHIFT);
+        let rect = area.get();
+        let to = rect.min + egui::vec2(263.0, 217.0);
+        for from in [egui::pos2(rect.min.x + 4.0, to.y), egui::pos2(to.x, rect.min.y + 4.0)] {
+            fixture.drag_at(from, to - from);
+        }
+        let released = canvas(rect).to_doc(to);
+        let guides = app.borrow().session.active().unwrap().doc.ruler_guides();
+        assert_eq!(guides.iter().map(|g| g.vertical).collect::<Vec<_>>(), [true, false]);
+        for (guide, text, near, zero) in [(&guides[0], x, released.x, zero.x), (&guides[1], y, released.y, zero.y)] {
+            let tick = if video {
+                text.units.snap_to_tick(guide.pos, zero, zoom, LABEL_STEP_MIN)
+            } else {
+                zero + Unit::Millimeters.snap_to_ruler_tick(guide.pos - zero, zoom)
+            };
+            assert!((guide.pos - tick).abs() < 1e-6, "video {video} at {zoom}: {} is not on a tick, {tick} is", guide.pos);
+            assert!((guide.pos - near).abs() * zoom < f64::from(LABEL_STEP_MIN), "video {video} at {zoom}: {} by {near}", guide.pos);
+        }
+    }
+}
+
+/// A canvas at 100% that shows the artboard and 900 points to the right of it.
+fn wide_view() -> CanvasView {
+    CanvasView::new(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(2000.0, 800.0)), Point::new(300.0, 150.0), 1.0)
+}
+
+/// The dragged zero point snaps to the art the canvas shows in this pass, also where the app's view, which takes the
+/// canvas's after the pass, does not show it yet. Art that comes into view during the drag is a target from then on,
+/// and art that leaves it no longer is.
+#[test]
+fn a_ruler_origin_drag_snaps_to_art_the_canvas_shows_for_the_first_time() {
+    let (mut app, ctx) = (app(), crate::testing::ui_context());
+    app.ui.view.smart_guides = true;
+    app.session.execute("shape.rectangle", &json!({"x": 700, "y": 110, "width": 100, "height": 100})).unwrap();
+    app.session.execute("select.none", &json!({})).unwrap();
+    let narrow = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+    let view = app.view_mut().unwrap();
+    view.rect = narrow;
+    (view.zoom, view.center) = (1.0, Point::new(200.0, 150.0));
+    let narrow = CanvasView::new(narrow, Point::new(200.0, 150.0), 1.0);
+    // Near the line of the rectangle's top edge, away from every edge and center of the artboard.
+    let (at, line) = (Point::new(300.0, 111.5), Point::new(300.0, 110.0));
+    zero(&mut app, &ctx, zero_begin);
+    for (view, want) in [(narrow, at), (wide_view(), line), (narrow, at)] {
+        zero(&mut app, &ctx, |app, ui| {
+            let to = snap_zero(app, ui.ctx(), at, &view);
+            assert!(to.distance(want) < 1e-4, "{to:?} {want:?}");
+        });
+    }
+}
+
 /// A zero-point drag edits nothing until the release, which is one history step.
 #[test]
 fn ruler_guide_shift_origin_preview_release_and_history() {
@@ -92,7 +172,8 @@ fn ruler_guide_shift_origin_preview_release_and_history() {
     let to = Point::new(125.25, 90.5);
     zero(&mut app, &ctx, zero_begin);
     zero(&mut app, &ctx, |app, ui| {
-        zero_update(app, ui, to);
+        assert!(snap_zero(app, ui.ctx(), to, &wide_view()).distance(to) < 1e-4, "nothing to snap to");
+        zero_update(app, ui);
     });
     assert_eq!(&*app.session.active().unwrap().doc, &*before, "the preview does not edit");
     zero(&mut app, &ctx, |app, ui| zero_commit(app, ui, to));
@@ -108,7 +189,8 @@ fn ruler_guide_shift_origin_cancel_preserves_redo() {
     let before = app.session.active().unwrap().doc.clone();
     zero(&mut app, &ctx, zero_begin);
     zero(&mut app, &ctx, |app, ui| {
-        zero_update(app, ui, Point::new(50.0, 60.0));
+        snap_zero(app, ui.ctx(), Point::new(50.0, 60.0), &wide_view());
+        zero_update(app, ui);
     });
     zero(&mut app, &ctx, zero_cancel);
     assert_eq!(&*app.session.active().unwrap().doc, &*before);
@@ -122,8 +204,10 @@ fn trim_view_toggled_during_a_ruler_origin_drag_cancels_it() {
     zero(&mut app, &ctx, zero_begin);
     app.ui.view.trim_view = true;
     zero(&mut app, &ctx, |app, ui| {
-        zero_update(app, ui, Point::new(50.0, 60.0));
+        assert_eq!(snap_zero(app, ui.ctx(), Point::new(50.0, 60.0), &wide_view()), Point::new(50.0, 60.0));
     });
+    // Turned off again before the release, the drag stays cancelled.
+    app.ui.view.trim_view = false;
     zero(&mut app, &ctx, |app, ui| zero_commit(app, ui, Point::new(50.0, 60.0)));
     assert_eq!(&*app.session.active().unwrap().doc, &*before);
     assert_eq!(undo_len(&app), undo);

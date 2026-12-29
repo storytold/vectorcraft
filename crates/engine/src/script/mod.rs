@@ -372,7 +372,7 @@ impl Choices {
 
     fn put(self, s: &mut Session) {
         if self.prefs.trim_inner_stroke_lobes != s.prefs.trim_inner_stroke_lobes {
-            vectorcraft_render::effects::stroke::set_trim_inner_lobes(self.prefs.trim_inner_stroke_lobes);
+            vectorcraft_render::effects::stroke::set_trim_inner_lobes_by(self.prefs.trim_inner_stroke_lobes, s.setter);
         }
         s.prefs = self.prefs;
         s.caps_lock = self.caps_lock;
@@ -473,7 +473,7 @@ impl World {
             recent_colors: s.recent_colors.clone(),
             pending_paint: s.pending_paint.clone(),
             choices: Choices::of(s),
-            journal: Journal::default(),
+            journal: s.journal.of_run(),
             concept_jobs: s.concept_jobs_snapshot(),
             concept_from: s.next_concept_job(),
             start_prefs: s.prefs.clone(),
@@ -1049,6 +1049,19 @@ impl StyleTrail {
         let lists = s.docs.iter().map(|st| (st.uid, st.reverts, st.doc.char_styles.clone(), st.doc.para_styles.clone())).collect();
         let docs = if watch_resources { s.docs.iter().map(|st| (st.uid, st.doc.clone())).collect() } else { Vec::new() };
         StyleTrail { lists, docs, watch_resources, ..Default::default() }
+    }
+
+    /// Restore the style and resource identities of the document whose preview was canceled.
+    /// Keep the work charged to the script and changes that other documents retained.
+    pub(crate) fn discard_document(&mut self, uid: u64, before: Self) {
+        self.lists.retain(|(id, ..)| *id != uid);
+        self.lists.extend(before.lists.into_iter().filter(|(id, ..)| *id == uid));
+        self.gone.retain(|(id, ..)| *id != uid);
+        self.gone.extend(before.gone.into_iter().filter(|(id, ..)| *id == uid));
+        self.docs.retain(|(id, _)| *id != uid);
+        self.docs.extend(before.docs.into_iter().filter(|(id, _)| *id == uid));
+        self.resources_gone.retain(|(id, ..)| *id != uid);
+        self.resources_gone.extend(before.resources_gone.into_iter().filter(|(id, ..)| *id == uid));
     }
 }
 
@@ -2211,11 +2224,8 @@ impl Session {
         }
         // A document the script saved has nothing left to recover.
         cmd::recovery::forget_clean(self);
-        let entries: Vec<_> = self.journal.iter().cloned().collect();
-        self.journal = std::mem::take(&mut job.world.journal);
-        for (id, p) in entries {
-            self.journal.push((id, p));
-        }
+        let run = std::mem::replace(&mut self.journal, std::mem::take(&mut job.world.journal));
+        self.journal.append_run(run);
         self.script_stop.clear();
         self.restart_tool();
         cmd::compositefonts::sync(self);
@@ -2408,6 +2418,8 @@ fn close_run(s: &mut Session, host: &Host, report: &mut Value, ending: console::
 /// interpreter is the `Err`.
 fn lend<R>(s: &mut Session, job: &mut Job, f: impl FnOnce(&mut Realm, &Host) -> R) -> std::result::Result<R, String> {
     let depth = std::mem::replace(&mut s.depth, 0);
+    // The run's commands start as top-level ones, which drop what an enclosing batch keeps.
+    let batch = (s.batch_stash.take(), s.batch_input_notes.take());
     job.world.swap(s);
     // The interface's documents are the host's to read during the slice, and the job's again after.
     std::mem::swap(&mut job.world.docs, &mut *job.host.interface_docs.borrow_mut());
@@ -2432,6 +2444,7 @@ fn lend<R>(s: &mut Session, job: &mut Job, f: impl FnOnce(&mut Realm, &Host) -> 
     std::mem::swap(&mut job.world.docs, &mut *job.host.interface_docs.borrow_mut());
     job.world.swap(s);
     s.depth = depth;
+    (s.batch_stash, s.batch_input_notes) = batch;
     s.sync_front_profiles();
     r
 }

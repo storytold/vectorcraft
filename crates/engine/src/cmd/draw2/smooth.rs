@@ -1458,17 +1458,22 @@ pub(super) fn smooth_region(s: &mut Session, p: &Value) -> Result<Value> {
         return Ok(json!({ "ids": [], "before": 0, "after": 0 }));
     }
     let ids: Vec<NodeId> = plan.iter().map(|(id, _, _)| *id).collect();
-    s.edit("Smooth", |d, sel| {
-        for (id, np, key) in plan {
-            *path_mut(d, id)? = np;
-            // The smoothed path has new anchors, so the old anchor and segment indices are
-            // dropped and the path stays selected whole.
-            sel.anchors.remove(&id);
-            sel.segments.remove(&id);
-            sel.renumber_key_anchor(id, |_| key);
-        }
-        Ok(())
-    })?;
+    // A selected clipping group measures as its mask, so the paths smoothed in it are checked by name.
+    s.edit_with_unselected_geometry(
+        "Smooth",
+        |d, sel| {
+            for (id, np, key) in plan {
+                *path_mut(d, id)? = np;
+                // The smoothed path has new anchors, so the old anchor and segment indices are
+                // dropped and the object selection stays as it was.
+                sel.anchors.remove(&id);
+                sel.segments.remove(&id);
+                sel.renumber_key_anchor(id, |_| key);
+            }
+            Ok(())
+        },
+        |()| ids.clone(),
+    )?;
     let mut v = ids_json(&ids);
     v["before"] = json!(before);
     v["after"] = json!(after);
@@ -1527,7 +1532,8 @@ struct TrimJoin {
 
 /// #5844: two open subpaths among `ids` that cross, where the scrub runs over the part of each
 /// that overhangs the crossing, trimmed at the crossing and joined there with a corner. When
-/// several pairs or ends qualify, the one trimming the least wins.
+/// several pairs or ends qualify, the one trimming the least wins. A clipping path is trimmed with
+/// no path outside it, whichever of the two is above the other.
 fn trim_join(d: &vectorcraft_doc::Document, ids: &[NodeId], pts: &[Point], tol: f64) -> Result<Option<TrimJoin>> {
     let mut open = vec![];
     for &id in ids {
@@ -1539,8 +1545,9 @@ fn trim_join(d: &vectorcraft_doc::Document, ids: &[NodeId], pts: &[Point], tol: 
     }
     let scrub = PathData::single(SubPath::polyline(pts, false));
     let mut best: Option<(f64, TrimJoin)> = None;
+    let apart = |a, b| d.join_takes_clipping_path(a, b) || d.join_takes_clipping_path(b, a);
     for (i, (ida, sa, a)) in open.iter().enumerate() {
-        for (idb, sb, b) in open.iter().skip(i + 1) {
+        for (idb, sb, b) in open.iter().skip(i + 1).filter(|(idb, ..)| !apart(*ida, *idb)) {
             let (pa, pb) = (PathData::single(a.clone()), PathData::single(b.clone()));
             let Some(places) = pt::crossings(&[&pa, &pb], false) else { continue };
             let (Some(on_a), Some(on_b)) = (places.first(), places.get(1)) else { continue };
@@ -1634,11 +1641,11 @@ pub(super) fn join_scrub(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     ends.sort_by(|a, b| a.0.total_cmp(&b.0));
-    if ends.len() < 2 {
+    // The first end is joined to the next one along the scrub whose path the join may remove.
+    let second = |ida| ends.iter().skip(1).find(|(_, idb, ..)| !st.doc.join_takes_clipping_path(ida, *idb));
+    let Some((&(_, ida, sa, starta, pa), &(_, idb, sb, startb, pb))) = ends.first().and_then(|first| Some((first, second(first.1)?))) else {
         return Ok(json!({ "id": null }));
-    }
-    let (_, ida, sa, starta, pa) = ends[0];
-    let (_, idb, sb, startb, pb) = ends[1];
+    };
     let mid = pa.midpoint(pb);
     let merge = pa.distance(pb) <= tol;
     s.edit("Join", |d, sel| {

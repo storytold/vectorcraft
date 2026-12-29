@@ -214,8 +214,10 @@ impl Node {
     /// Returns whether this is an unclipped container with no members that add selection bounds.
     /// `painted` indicates that an enclosing container paints along its members.
     pub fn all_group_members_hidden(&self, painted: bool) -> bool {
-        matches!(self.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. })
-            && self.drawn_children().all(|child| child.adds_no_selection_bounds(painted || self.appearance.paints_members()))
+        matches!(self.kind, NodeKind::Group { clip: false, .. } | NodeKind::Layer { clip: false, .. }) && {
+            let painted = painted || self.appearance.paints_members();
+            self.drawn_children().all(|child| child.adds_no_selection_bounds(painted))
+        }
     }
 
     /// Returns whether this member contributes no selection bounds. A clip group or clip layer
@@ -267,7 +269,7 @@ impl Node {
             }
             NodeKind::Group { children, clip: true } | NodeKind::Layer { children, clip: true, .. } => {
                 let Some((clip, mut members)) = crate::split_clipping_path(children) else { return false };
-                if members.any(|child| child.shows_art()) || self.appearance.has_drawn_fill() || self.appearance.has_drawn_stroke() {
+                if members.any(|child| child.shows_art()) || self.appearance.paints_members() {
                     return true;
                 }
                 let paint = clip.clip_paint();
@@ -364,7 +366,7 @@ impl Node {
                 children.iter().fold(None, |acc, c| union_opt(acc, c.bounds_after_transform(symbols, a, visual, frame)))
             }
             NodeKind::Blend { children, spec } if frame => {
-                let keys = children.iter().fold(None, |acc, key| union_opt(acc, key.bounds_after_transform(symbols, a, visual, frame)));
+                let keys: Vec<Option<Rect>> = children.iter().map(|key| key.bounds_after_transform(symbols, a, visual, frame)).collect();
                 let spine = spec.spine.as_ref().and_then(|path| {
                     let mut path = path.clone();
                     path.transform(a);
@@ -373,11 +375,11 @@ impl Node {
                 if visual {
                     let turned = spec.turns_steps() || !crate::pattern::keeps_axes(a);
                     let outset = crate::live::max_outset_turned(children, Some(symbols), turned);
-                    crate::blend::visual_bounds(children, spine, keys, outset, Some(symbols), |key| {
-                        key.bounds_after_transform(symbols, a, false, frame)
+                    crate::blend::visual_bounds((children, spec), spine, &keys, outset, Some(symbols), |key, visual| {
+                        key.bounds_after_transform(symbols, a, visual, frame)
                     })
                 } else {
-                    union_opt(keys, spine)
+                    keys.into_iter().fold(spine, union_opt)
                 }
             }
             NodeKind::Repeat(repeat) if frame => repeat.bounds_in_frame(symbols, a, visual),
@@ -752,7 +754,7 @@ mod tests {
         let mut group = Node::group(d.alloc_id(), vec![bar]);
         let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
         let contour = GradientPaint {
-            contour: Some(ContourGradient { distance: 20.0, direction: ContourDirection::Outward }),
+            contour: Some(ContourGradient { distance: 20.0, direction: ContourDirection::Outward, ..Default::default() }),
             ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops))
         };
         group.appearance = Appearance::basic(Paint::Gradient(Box::new(contour)), Paint::None, 0.0).into();

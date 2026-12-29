@@ -118,7 +118,7 @@ fn set_length(app: &mut VectorcraftApp, value: f64) {
     let origin = transform::reference_origin(app);
     let params = transform::on_canvas(app, json!({"length": value, "origin": origin}));
     if let Err(error) = app.run("object.setLength", params) {
-        app.ui.status = error;
+        app.status(error);
     }
 }
 
@@ -416,7 +416,10 @@ mod tests {
         assert_the_press_takes_what_it_shows(&Drag {
             what: "a direction handle",
             tool: "directSelection",
-            build: |app| type_on(app, "M140 200 C140 120 260 120 260 200"),
+            build: |app| {
+                app.run("prefs.set", json!({"values": {"showHandlesMultipleAnchors": true}})).unwrap();
+                type_on(app, "M140 200 C140 120 260 120 260 200")
+            },
             click: None,
             at: |app, id| text(app, id).type_path().unwrap().subpaths[0].anchors[0].h_out,
             by: Vec2::new(20.0, 10.0),

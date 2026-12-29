@@ -12,10 +12,11 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, OnceLock};
 
 use kurbo::Affine;
-use vectorcraft_color::Paint;
 use vectorcraft_color::gradient::{Gradient, GradientPaint, GradientStop};
+use vectorcraft_color::{Color, Paint};
 
 use super::paint::{Instance, ShownNames};
+use crate::ai_ops::keep_read_flat;
 use crate::import::ate::pattern_places;
 
 /// The most bytes the paints that art styles give the characters of one file take, each run's copy
@@ -50,13 +51,31 @@ pub fn with_type_paint_limit<T>(limit: usize, f: impl FnOnce() -> T) -> T {
 pub const TYPE_PAINTS_LEFT_OUT: &str =
     "gradients, patterns and swatch links of type past VectorCraft's limits were left out: that type came in with plain colors";
 
+/// The names that colors took because a swatch has theirs (`Reader::file_swatches`).
+#[derive(Debug, Default)]
+pub(super) struct NewNames {
+    /// The new name of each.
+    pub(super) renamed: HashMap<String, String>,
+    /// The process colors that keep a name whose spot ink took a new one.
+    pub(super) process: HashMap<String, Color>,
+}
+
+impl NewNames {
+    /// The name that a link to `name` takes, of an object in `color` at `tint` of the swatch, if it changes.
+    pub(super) fn of(&self, name: &str, color: &Color, tint: f32) -> Option<&String> {
+        // Every color is alike at no tint.
+        let keeps = tint > 0.0 && self.process.get(name).is_some_and(|process| process.tinted(tint) == *color);
+        self.renamed.get(name).filter(|_| !keeps)
+    }
+}
+
 /// What the art styles that paint a file's type are read with, and the room left for their copies.
 #[derive(Debug)]
 pub(crate) struct FilePaints {
     gradients: HashMap<String, Gradient>,
     shown: ShownNames,
     /// The new names of the swatches that took a free name, by the names the file has.
-    renamed: HashMap<String, String>,
+    new_names: NewNames,
     /// Where art space goes in the space the paints are kept in, which is art space itself: each run
     /// takes its copy from there to its type ([`TypePaint::copy`]).
     to_doc: Affine,
@@ -69,8 +88,8 @@ pub(crate) struct FilePaints {
 impl FilePaints {
     /// The gradients a file defines, with the names they are shown by, the swatches renamed on
     /// import, and the map of art space to the space the paints are kept in.
-    pub(super) fn new(gradients: HashMap<String, Gradient>, shown: ShownNames, renamed: HashMap<String, String>, to_doc: Affine) -> Self {
-        Self { gradients, shown, renamed, to_doc, room: type_paint_limit().into(), left_out: false.into() }
+    pub(super) fn new(gradients: HashMap<String, Gradient>, shown: ShownNames, new_names: NewNames, to_doc: Affine) -> Self {
+        Self { gradients, shown, new_names, to_doc, room: type_paint_limit().into(), left_out: false.into() }
     }
 
     /// Gives back `size` bytes that [`Self::take`] spent.
@@ -139,7 +158,7 @@ impl TypePaint {
     /// A named character style, which has no place of its own, can't hold one.
     pub(crate) fn is_placed(&self, to_page: Affine) -> bool {
         match &self.kind {
-            Kind::Read(Paint::Pattern { xf, .. }) => pattern_places(&(to_page * *xf)),
+            Kind::Read(Paint::Pattern { xf, .. }) => pattern_places(&keep_read_flat(*xf, to_page * *xf)),
             _ => self.is_gradient() && self.size().is_some(),
         }
     }
@@ -157,8 +176,8 @@ impl TypePaint {
             Kind::Gradient(instance) => instance,
         };
         let mut paint = instance.paint(&self.file.gradients, &self.file.shown, self.file.to_doc)?;
-        paint.map_links(&mut |_, link, _| {
-            let Some(new) = link.as_ref().and_then(|l| self.file.renamed.get(l)) else { return false };
+        paint.map_links(&mut |color, link, tint| {
+            let Some(new) = link.as_ref().and_then(|l| self.file.new_names.of(l, color, *tint)) else { return false };
             *link = Some(new.clone());
             true
         });
@@ -167,8 +186,9 @@ impl TypePaint {
 
     /// A run's own copy of the paint, a pattern or gradient taken into the type's text space by
     /// `to_text`, charged to the file's room. `None` when the style gives no paint, when it can't be
-    /// placed there (a text space out of range, or a pattern whose matrix can't be inverted at the
-    /// type's size on the page), which takes no room, and past the room: the run keeps its color.
+    /// placed there (a text space out of range, or a pattern whose matrix is nearly flat at the type's
+    /// size on the page), which takes no room, and past the room: the run keeps its color. A pattern
+    /// whose matrix is flat is kept, and paints nothing.
     pub(crate) fn copy(&self, to_text: Affine) -> Option<Paint> {
         let size = self.size()?;
         if !self.file.take(size) {
@@ -187,7 +207,7 @@ impl TypePaint {
         let mut paint = self.in_art()?.into_owned();
         let placed = match &mut paint {
             Paint::Pattern { xf, .. } => {
-                *xf = to_text * *xf;
+                *xf = keep_read_flat(*xf, to_text * *xf);
                 pattern_places(xf)
             }
             Paint::Gradient(g) => {
@@ -205,7 +225,7 @@ impl TypePaint {
     /// `paint` as the one paint of a file with `room` bytes left for copies.
     #[cfg(test)]
     pub(crate) fn of(paint: Paint, room: usize) -> Arc<Self> {
-        let file = FilePaints::new(HashMap::new(), ShownNames::default(), HashMap::new(), Affine::IDENTITY);
+        let file = FilePaints::new(HashMap::new(), ShownNames::default(), NewNames::default(), Affine::IDENTITY);
         Self::read(paint, &Arc::new(FilePaints { room: room.into(), ..file }))
     }
 
@@ -238,7 +258,6 @@ pub fn gradient_size(g: &GradientPaint) -> usize {
 mod tests {
     use super::super::obj::{Names, V};
     use super::*;
-    use vectorcraft_color::Color;
     use vectorcraft_color::gradient::GradientKind;
 
     /// A gradient "Ramp" of `stops` stops, the first linked to the swatch "Ink", in a file that
@@ -248,8 +267,8 @@ mod tests {
             (0..stops).map(|i| GradientStop::new(f32::from(i) / f32::from(stops - 1), Color::gray(f32::from(i % 2)))).collect();
         list[0].swatch = Some("Ink".into());
         let defs = HashMap::from([("Ramp".to_string(), Gradient::new(GradientKind::Linear, list))]);
-        let renamed = HashMap::from([("Ink".to_string(), "Ink 2".to_string())]);
-        Arc::new(FilePaints { room: room.into(), ..FilePaints::new(defs, ShownNames::default(), renamed, Affine::IDENTITY) })
+        let new_names = NewNames { renamed: HashMap::from([("Ink".to_string(), "Ink 2".to_string())]), process: HashMap::new() };
+        Arc::new(FilePaints { room: room.into(), ..FilePaints::new(defs, ShownNames::default(), new_names, Affine::IDENTITY) })
     }
 
     /// Gradient `name` placed by a matrix 100 points long.
@@ -319,7 +338,7 @@ mod tests {
     fn a_narrow_radial_gradient_keeps_its_shape_in_type() {
         let stops = vec![GradientStop::new(0.0, Color::WHITE), GradientStop::new(1.0, Color::BLACK)];
         let defs = HashMap::from([("Glow".to_string(), Gradient::new(GradientKind::Radial, stops))]);
-        let file = Arc::new(FilePaints::new(defs, ShownNames::default(), HashMap::new(), Affine::IDENTITY));
+        let file = Arc::new(FilePaints::new(defs, ShownNames::default(), NewNames::default(), Affine::IDENTITY));
         for (high, aspect) in [(1.0, 0.001), (1000.0, 1.0)] {
             let mut i = placed("Glow");
             i.xm(&[1000.0, 0.0, 0.0, high, 0.0, 0.0].map(V::Num));

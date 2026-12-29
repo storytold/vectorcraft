@@ -121,6 +121,44 @@ fn assert_looks_like(s: &Session, before: &[u8], case: &str) {
 }
 
 #[test]
+fn flattening_placed_effects_uses_the_files_composite_font() {
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-placed-composite-font");
+    let family = vectorcraft_text::FALLBACK_FAMILY;
+    let font = |size| json!({"name": "Source Mix", "parts": {"kanji": {"font": family}, "roman": {"font": family, "size": size}}});
+    let mut draft = session();
+    draft.execute("type.compositeFonts.set", &json!({"fonts": [font(160)]})).unwrap();
+    draft.execute("text.create", &json!({"x": 20, "y": 90, "text": "Waffle", "size": 24, "font": "Source Mix"})).unwrap();
+    let live = dir.file("composite-live.vectorcraft");
+    let outlined = dir.file("composite-outlined.vectorcraft");
+    write(&live, &vectorcraft_format::save_file(doc(&draft)));
+    draft.execute("type.createOutlines", &json!({})).unwrap();
+    write(&outlined, &vectorcraft_format::save_file(doc(&draft)));
+
+    for (transform, envelope) in [(false, false), (true, false), (false, true), (true, true)] {
+        let flattened = |source| {
+            let mut s = session();
+            s.execute("type.compositeFonts.set", &json!({"fonts": [font(80)]})).unwrap();
+            place(&mut s, source);
+            if transform {
+                s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"rotate": 15, "moveH": 6}})).unwrap();
+            }
+            if envelope {
+                s.execute("object.envelope.makeWithWarp", &json!({"style": "arc", "bend": 25})).unwrap();
+            }
+            s.execute("object.setProps", &json!({"opacity": 60})).unwrap();
+            let result = s.execute(FLATTEN, &json!({"textToOutlines": true})).unwrap();
+            assert!(result["vector"].as_u64().is_some_and(|count| count > 0), "{result}");
+            assert_eq!(tally(doc(&s)).placed, 0, "the linked file was flattened");
+            picture(&s)
+        };
+        let expected = flattened(outlined.as_str());
+        assert!(expected.as_chunks::<4>().0.iter().any(|px| px[..3] != [255; 3]));
+        assert!(flattened(live.as_str()) == expected, "Transform {transform}, envelope {envelope}");
+    }
+}
+
+#[test]
 fn flattening_outlines_the_type_of_a_linked_file_without_transparency() {
     let _g = settings_lock();
     let dir = Folder::new("flatten-type");
@@ -170,6 +208,104 @@ fn flattening_outlines_the_strokes_of_a_linked_file_without_transparency() {
     s.execute(FLATTEN, &json!({"ids": [id.0], "strokesToOutlines": true})).unwrap();
     assert_eq!(tally(doc(&s)), Tally::default());
     assert_looks_like(&s, &before, "strokes");
+}
+
+/// The stroke of a group around a placed document goes around the other members alone, also when the art
+/// of the file takes its place.
+#[test]
+fn a_painted_group_keeps_its_look_when_a_placed_document_in_it_becomes_art() {
+    let _g = settings_lock();
+    let dir = Folder::new("placed-in-painted-group");
+    let src = dir.file("frame.vectorcraft");
+    source(&src, "placed-in-painted-group", |d| vec![frame(d)]);
+    for (command, params) in [("links.embed", json!({})), (FLATTEN, json!({"strokesToOutlines": true}))] {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        s.edit("Paint a group", |d, _| {
+            let layer = d.layers[0].id;
+            let beside = filled(d, Rect::new(20.0, 20.0, 60.0, 60.0), solid(BLUE));
+            let placed = d.remove(id).expect("the placed document");
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(beside), placed]);
+            // Wider than the stroke of the file's frame.
+            group.appearance = Appearance::basic(Paint::None, solid(BLUE), 16.0).into();
+            d.insert(Some(layer), 0, group).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        let (before, start) = (picture(&s), steps(&s));
+        let mut p = params.clone();
+        p["ids"] = json!([id.0]);
+        s.execute(command, &p).unwrap();
+        assert_eq!((tally(doc(&s)).placed, steps(&s)), (0, start + 1), "{command}");
+        assert_looks_like(&s, &before, command);
+    }
+}
+
+/// A symbol whose art holds a placed document in a painted group looks the same after Embed. Instances of a
+/// dynamic symbol can change the group's stroke, so there it stays, and a warning tells of it.
+#[test]
+fn embedding_a_placed_document_in_a_symbol_keeps_the_look_of_a_painted_group() {
+    let _g = settings_lock();
+    let dir = Folder::new("placed-in-painted-symbol");
+    let src = dir.file("frame.vectorcraft");
+    source(&src, "placed-in-painted-symbol", |d| vec![frame(d)]);
+    for dynamic in [false, true] {
+        let mut s = session();
+        let id = place(&mut s, &src);
+        s.edit("Make a symbol", |d, _| {
+            let layer = d.layers[0].id;
+            let beside = filled(d, Rect::new(20.0, 20.0, 60.0, 60.0), solid(BLUE));
+            let placed = d.remove(id).unwrap();
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(beside), placed]);
+            group.appearance = Appearance::basic(Paint::None, solid(BLUE), 16.0).into();
+            d.symbols.push(Symbol { dynamic, name: "Card".into(), art: Arc::new(group) });
+            let shown = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::IDENTITY });
+            d.insert(Some(layer), 0, shown)?;
+            Ok(())
+        })
+        .unwrap();
+        let before = picture(&s);
+        let reply = s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+        assert_eq!(reply["embedded"], json!([id.0]), "{reply}");
+        let warned = reply["warnings"].as_array().is_some_and(|all| all.contains(&json!(vectorcraft_flatten::own_paint::PAINTED_OVER)));
+        assert_eq!(warned, dynamic, "{reply}");
+        if !dynamic {
+            assert_looks_like(&s, &before, "symbol");
+        }
+    }
+}
+
+/// The region of a clipping path is the placed document's frame before and after Embed.
+#[test]
+fn embedding_a_placed_clipping_path_keeps_the_group_paint() {
+    let _g = settings_lock();
+    let dir = Folder::new("placed-clipping-path");
+    let src = dir.file("frame.vectorcraft");
+    source(&src, "placed-clipping-path", |d| vec![frame(d)]);
+    let mut s = session();
+    let id = place(&mut s, &src);
+    let group = s
+        .edit("Paint a clipping group", |d, _| {
+            let layer = d.layers[0].id;
+            let art = filled(d, Rect::new(180.0, 130.0, 240.0, 190.0), solid(RED));
+            let mut placed = d.remove(id).unwrap();
+            Arc::make_mut(&mut placed).set_clipping_path(true);
+            let mut group = Node::group(d.alloc_id(), vec![placed, Arc::new(art)]);
+            group.set_clips(true);
+            group.appearance = Appearance::basic(Paint::None, solid(BLUE), 16.0).into();
+            group.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": 4}), visible: true });
+            let id = group.id;
+            d.insert(Some(layer), 0, group)?;
+            Ok(id)
+        })
+        .unwrap();
+
+    let reply = s.execute("links.embed", &json!({"ids": [id.0]})).unwrap();
+    assert_eq!(reply["embedded"], json!([id.0]));
+    assert_eq!(tally(doc(&s)).placed, 0);
+    let group = doc(&s).node(group).unwrap();
+    assert!(group.appearance.stroke().is_some());
+    assert!(group.clipping_path().is_some());
 }
 
 /// The file's own brush draws the stroke that is outlined, not a brush of the document's with its
@@ -587,6 +723,67 @@ fn flattening_the_strokes_of_a_linked_file_in_a_repeat_keeps_its_copies_in_place
     doc(&s).walk(|n| repeats += usize::from(matches!(n.kind, NodeKind::Repeat(_))));
     assert_eq!(repeats, 0, "the copies are placed");
     assert_looks_like(&s, &before, "repeated strokes");
+}
+
+/// The stroke of a clipping layer's clipping path shows under the copy of a see-through linked file in
+/// a layer above after its strokes become outlines. The link itself lies beside the clipping layer.
+#[test]
+fn flattening_the_strokes_of_a_repeated_linked_file_keeps_the_stroke_of_a_clipping_path_under_a_copy() {
+    let _g = settings_lock();
+    let dir = Folder::new("flatten-repeat-over-clip");
+    let src = dir.file("bar.vectorcraft");
+    source(&src, "flatten-repeat-over-clip", |d| {
+        let line = shapes::line(Point::new(20.0, 50.0), Point::new(80.0, 50.0));
+        vec![Node::path(d.alloc_id(), line, Appearance::basic(Paint::None, solid(RED), 30.0))]
+    });
+    let mut s = session();
+    let id = place_with(&mut s, &src, &json!({"at": [70, 70], "crop": "bounding"}));
+    s.execute("transparency.set", &json!({"ids": [id.0], "opacity": 50})).unwrap();
+    let link = doc(&s).node(id).unwrap().geometric_bounds().unwrap();
+    s.execute("object.repeat.grid", &json!({"ids": [id.0], "rows": 1, "cols": 2, "hSpacing": 20})).unwrap();
+    // The left side of the clipping path runs down through the middle of the copy.
+    let left = (link.center().x + link.width() + 20.0).round();
+    assert!(link.x1 < left - 10.0, "the link is beside the stroke: {link:?}");
+    let layer = s
+        .edit("Clipping layer below", |d, _| {
+            let stroke = Appearance::basic(Paint::None, solid(BLUE), 20.0);
+            let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(left, 20.0, left + 120.0, 200.0)), stroke);
+            clip.set_clipping_path(true);
+            let art = filled(d, Rect::new(left + 60.0, 120.0, left + 100.0, 160.0), solid(RED));
+            let mut layer = Node::layer(d.alloc_id(), "Clipped", vectorcraft_doc::LayerColor::Preset(1));
+            layer.set_clips(true);
+            *layer.children_mut().unwrap() = vec![Arc::new(clip), Arc::new(art)];
+            let id = layer.id;
+            d.layers.insert(0, Arc::new(layer));
+            Ok(id)
+        })
+        .unwrap();
+
+    let color = |pixels: &[u8], x: usize, y: usize| std::array::from_fn::<u8, 4, _>(|k| pixels[(y * 400 + x) * 4 + k]);
+    let before = picture(&s);
+    let column = left as usize;
+    let stroke = color(&before, column, 35);
+    let even = |x: usize, y: usize| (x - 1..=x + 1).all(|i| (y - 1..=y + 1).all(|k| color(&before, i, k) == color(&before, x, y)));
+    let covered: Vec<(usize, usize)> = (column - 7..column + 7)
+        .flat_map(|x| (40..120).map(move |y| (x, y)))
+        .filter(|&(x, y)| color(&before, x, y) != stroke && even(x, y))
+        .collect();
+    assert!(covered.len() > 100, "the copy is over the stroke at {covered:?}");
+
+    let ids = json!([layer.0, id.0]);
+    let preview = json!({"ids": ids, "strokesToOutlines": true, "highlight": "allAffected"});
+    let affected = s.execute("flattener.preview", &preview).unwrap()["regions"].clone();
+    assert!(affected.as_array().unwrap().iter().any(|r| r["id"] == layer.0), "{affected}");
+
+    s.execute(FLATTEN, &json!({"ids": ids, "strokesToOutlines": true})).unwrap();
+    assert!(!doc(&s).node(layer).unwrap().clips(), "the clipping path is with the art of the layer");
+    let after = picture(&s);
+    for (x, y) in covered {
+        let (was, is) = (color(&before, x, y), color(&after, x, y));
+        for (a, b) in was.into_iter().zip(is) {
+            assert!(a.abs_diff(b) <= 8, "at {x}, {y}: {was:?} became {is:?}");
+        }
+    }
 }
 
 /// Area type that wraps around a link keeps wrapping around its box, not into the art that takes

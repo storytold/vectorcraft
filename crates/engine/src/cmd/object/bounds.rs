@@ -231,6 +231,24 @@ pub(crate) fn bounds_rewrite(s: &Session, cmd: &str, params: &Value) -> Result<O
     Ok(Some(("object.transform".into(), Value::Object(p), warns_on_snap(params), warning)))
 }
 
+impl Session {
+    /// Checks whether the patched baseline needs a different resize matrix.
+    pub(crate) fn resize_bounds_changed(&mut self) -> bool {
+        let Some(st) = self.active_mut() else { return false };
+        let Some(it) = &st.interaction else { return false };
+        let (Some((cmd, request)), Some((_, preview))) = (&it.preview_request, &it.preview) else { return false };
+        let (cmd, request, matrix) = (cmd.clone(), request.clone(), preview["matrix"].clone());
+        let doc = std::mem::replace(&mut st.doc, it.doc.clone());
+        let selection = std::mem::replace(&mut st.selection, (*it.selection).clone());
+        let fit = bounds_rewrite(self, &cmd, &request);
+        if let Some(st) = self.active_mut() {
+            st.doc = doc;
+            st.selection = selection;
+        }
+        !matches!(fit, Ok(Some((_, params, _, _))) if params["matrix"] == matrix)
+    }
+}
+
 /// The transform that gives object `id` on its own the place and size `p` asks for, as
 /// `object.setBounds` measures them (Use Preview Bounds, `strokes`, `reference`, `proportional`, `basis`),
 /// whatever anchors are direct-selected. The art keeps at least 1e-4 of its width and height.
@@ -865,6 +883,7 @@ fn fitted_size(
         Some((xf, Scaling { repeater_extent: if can_resize_repeater_extent(xf) { extent } else { RepeaterExtent::Whole }, ..sc }))
     };
     let transform_root = |root: &vectorcraft_doc::Node, xf, sc: Scaling| {
+        let sc = sc.for_edit();
         // Evaluate direction-dependent boundary effects in the stored frame.
         // When the resize reflows area text, measure the reflowed text because a Repeater
         // in its linked mask does not affect the measured box.
@@ -1230,7 +1249,7 @@ fn finite_bounds_transform(xf: Affine) -> Result<Affine> {
 }
 
 /// The area text that a direct transform can reshape.
-fn area_text(node: &vectorcraft_doc::Node) -> Option<&vectorcraft_doc::TextObject> {
+pub(super) fn area_text(node: &vectorcraft_doc::Node) -> Option<&vectorcraft_doc::TextObject> {
     if node.extras().perspective.is_some() {
         return None;
     }

@@ -1,17 +1,20 @@
-use super::actual_text::SpanGlyph;
+use super::actual_text::Waiting;
 use super::cid::{CidText, FontInfo};
 use super::entry::max_kept_length;
+use super::layer_clips::SharedClip;
+use super::reshaped::CarriedType;
 use super::stretched::same_ctm;
 use super::{
     Affine, Arc, BezPath, BlendMode, CellBlends, Colors, Dash, Families, FillRule, FontNames, FunctionBudget, HashMap, HashSet, ImageBlob, LineCap,
     LineFacts, LineJoin, LumaData, MaskSpec, Node, NodeId, Paint, PathData, PathEl, PatternDef, Rect, Scan, StrokeLayer, StrokeProps, TextAs,
     TextLine, TextShow, TypeStroke,
 };
-use crate::import_fonts::FileFontGlyphs;
+use crate::import_fonts::{FileFontGlyphs, FileProgram};
 use crate::import_reach::GlyphInk;
 use crate::import_scan::{ImageScope, hash128};
 use kurbo::{Point, Vec2};
 use vectorcraft_doc::miter_limit_in_range;
+use vectorcraft_doc::source::Room;
 use vectorcraft_doc::stroke_geometry::stretched::{HAIRLINE, stretch};
 
 /// Decoded RGBA pixels, width, height and hayro's scale factors.
@@ -19,8 +22,9 @@ pub(super) type Decoded = (Vec<u8>, u32, u32, (f32, f32));
 
 pub(super) enum FrameKind {
     Root,
-    /// A clip group whose clip path node is stored here.
-    Clip(Box<Node>),
+    /// A clip group whose clip path node is stored here, with the innermost optional content group open
+    /// where the clip starts.
+    Clip(Box<Node>, Option<usize>),
     /// A clip that was redundant (covers the page); children go straight to the parent.
     Skip,
     /// A clip of a `.ai` page that covers the artboard. Art past the artboard opens there, so the
@@ -91,6 +95,9 @@ pub(super) struct MaskCopy {
     /// gradients, stops that color an image, one for each subpath and one for each 256 anchors of a path.
     /// The anchors, and the stops of the fills and strokes of an object, are shared until a copy changes.
     pub(super) unshared: usize,
+    /// How deep its objects nest, 1 for art that is one object. The art of a mask is one deeper than the
+    /// object it masks.
+    pub(super) depth: usize,
 }
 
 /// The text object that an object drawn through a soft mask is of.
@@ -202,7 +209,7 @@ fn sides(corners: &[Point]) -> impl Iterator<Item = (Point, Point)> {
 }
 
 /// The transparency groups open now, as far as knockout goes.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(super) struct OpenGroups {
     /// For each group, outermost first: whether it is a knockout group, and whether it is in one.
     groups: Vec<(bool, bool)>,
@@ -211,6 +218,9 @@ pub(super) struct OpenGroups {
     /// The groups drawn without a layer that have a frame of their own: how many clips were open round
     /// each.
     pub(super) layerless: Vec<usize>,
+    /// How many groups are open up to the outermost one that composites its art together
+    /// ([`Self::set_whole`]). `None`: none of them does.
+    whole: Option<usize>,
 }
 
 impl OpenGroups {
@@ -228,12 +238,24 @@ impl OpenGroups {
 
     pub(super) fn pop(&mut self) {
         self.groups.pop();
+        self.whole = self.whole.filter(|open| *open <= self.groups.len());
+    }
+
+    /// The innermost group composites its art together, so it stays one object, on one layer.
+    pub(super) fn set_whole(&mut self) {
+        self.whole = self.whole.or(Some(self.groups.len()));
+    }
+
+    /// Is one of the groups a knockout group or one that [`Self::set_whole`] was told of?
+    pub(super) fn is_whole(&self) -> bool {
+        self.whole.is_some()
     }
 
     /// The innermost group is a knockout group.
     pub(super) fn set_knockout(&mut self) {
         if let Some((knockout, _)) = self.groups.last_mut() {
             *knockout = true;
+            self.set_whole();
         }
     }
 
@@ -267,6 +289,28 @@ impl OpenGroups {
     pub(super) fn begins_layerless(&mut self) -> bool {
         std::mem::take(&mut self.asked)
     }
+}
+
+/// A clip group, or a group of [`Builder::plain_groups`], whose art is on layers that don't all show
+/// alike ([`Builder::note_mixed`]).
+pub(super) struct MixedClip {
+    /// The group each object in it was drawn in.
+    pub(super) drawn: Vec<Option<usize>>,
+    /// How many such clip groups are nested in it.
+    pub(super) depth: usize,
+    /// Every way its art shows, also inside the groups nested in it, each once.
+    pub(super) ways: Vec<Shows>,
+}
+
+/// Where the art of a layer shows, the most first.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum Shows {
+    /// On screen and in prints.
+    Printed,
+    /// On screen: the layer doesn't print.
+    OnScreen,
+    /// The layer is hidden.
+    Nowhere,
 }
 
 /// A dissolving frame's `children`, each with the group it was drawn in (`groups`, else the
@@ -311,6 +355,11 @@ pub(super) struct GlyphText {
     pub(super) stroke_alone: bool,
     /// It both fills and strokes its glyphs.
     pub(super) fill_stroke: bool,
+    /// The glyph is of a span with replacement text.
+    pub(super) spanned: bool,
+    /// The glyph is of a span with replacement text, which drew another one of the same text object at its
+    /// place before: this one replaces that one (ISO 32000-1, 9.3.8).
+    pub(super) replaces: bool,
 }
 
 impl GlyphText {
@@ -409,12 +458,22 @@ pub(super) struct TextElement {
     /// other text objects before it: nothing shows below any of them, so they are one path until a glyph
     /// of that text object needs another ([`KeptGlyphs::part`]).
     mixed: Option<usize>,
+    /// Its paths may have glyphs of several text objects.
+    multiple_objects: bool,
     /// The contours of the last glyph have a positive area.
     turns: bool,
     /// They are of a line of type: under a soft mask each path is masked on its own.
     pub(super) line: bool,
     /// What filled the outline of this one's first glyph before it.
     below: Option<Fill>,
+}
+
+impl TextElement {
+    /// The text object that all its glyphs are of, if they are of one with text knockout on.
+    pub(super) fn object(&self) -> Option<usize> {
+        let object = self.runs.first()?.text.object?;
+        (!self.multiple_objects && self.runs.iter().all(|r| r.text.object == Some(object))).then_some(object)
+    }
 }
 
 /// A glyph filled, kept as an outline.
@@ -468,7 +527,7 @@ impl KeptGlyphs {
 
     /// Glyph `g` starts an element, of a `line` of type or not.
     pub(super) fn start(&mut self, g: GlyphRun, line: bool) {
-        self.elements.push(TextElement { id: self.started, runs: vec![], mixed: None, turns: false, line, below: None });
+        self.elements.push(TextElement { id: self.started, runs: vec![], mixed: None, multiple_objects: false, turns: false, line, below: None });
         self.started += 2;
         self.join(g, false);
     }
@@ -482,7 +541,7 @@ impl KeptGlyphs {
         run.path.truncate(from);
         let (paint, stroke) = (run.paint.clone(), run.stroke.clone());
         let own = GlyphRun { path, paint, opacity: run.opacity, stroke, ctm: run.ctm, overprint: run.overprint, text: run.text };
-        let part = TextElement { id: e.id + 1, runs: vec![own], mixed: None, turns: e.turns, line: e.line, below: None };
+        let part = TextElement { id: e.id + 1, runs: vec![own], mixed: None, multiple_objects: false, turns: e.turns, line: e.line, below: None };
         self.started = self.started.max(part.id + 2);
         self.paths += 1;
         self.elements.insert(at + 1, part);
@@ -515,8 +574,9 @@ impl KeptGlyphs {
             Some(r) if shares => {
                 if r.text.object != g.text.object {
                     e.mixed = Some(r.path.elements().len());
+                    e.multiple_objects = true;
                 }
-                r.text = g.text;
+                r.text = GlyphText { spanned: r.text.spanned || g.text.spanned, replaces: r.text.replaces || g.text.replaces, ..g.text };
                 r.path.extend(g.path.iter());
             }
             _ => {
@@ -596,6 +656,7 @@ impl KeptGlyphs {
             for l in &mut later {
                 e.runs.append(&mut l.runs);
                 (e.turns, e.mixed) = (l.turns, l.mixed);
+                e.multiple_objects |= l.multiple_objects;
             }
         }
     }
@@ -634,8 +695,9 @@ pub(super) fn may_overlap(runs: &[GlyphRun]) -> bool {
 /// it is part of ([`Builder::hold_stroke`]): the glyph's font, placement, opacity and text, the
 /// stroke, whether it overprints, the glyph's outline as drawn (kept as for a line of type kept
 /// as outlines; none for a glyph that shows nothing), which glyph it is if it is one of an ActualText
-/// span, and the first glyph filled so it may go over, as its line's place among the parked lines and the open
-/// one and its index in the line's filled glyphs.
+/// span, whether no type of that span shows it ([`TextLine::strokes_apart`]), and the first glyph filled so
+/// it may go over, as its line's place among the parked lines and the open one and its index in the line's
+/// filled glyphs.
 pub(super) struct HeldStroke {
     pub(super) font: u128,
     pub(super) at: super::Placement,
@@ -645,6 +707,7 @@ pub(super) struct HeldStroke {
     pub(super) overprint: bool,
     pub(super) glyph: Option<GlyphRun>,
     pub(super) actual: Option<crate::import_text::SpanGlyphId>,
+    pub(super) apart: bool,
     pub(super) first: (usize, usize),
 }
 
@@ -690,8 +753,8 @@ pub(super) struct OpenType {
     held: Vec<HeldStroke>,
     lost: Option<crate::import_text::LostFills>,
     fill_pass: crate::import_text::FillPass,
-    /// The glyphs of a span that wait for its end.
-    waiting: Vec<SpanGlyph>,
+    /// The glyphs of a span that wait for its end, and the changes among them.
+    waiting: Waiting,
     /// How many of the import's objects are set aside for all of it.
     objects: usize,
 }
@@ -757,9 +820,25 @@ pub(super) struct Saved {
 pub(super) struct Builder<'p> {
     pub(super) colors: Colors<'p>,
     pub(super) next: u64,
+    /// The first id of the import.
+    pub(super) first: u64,
+    /// The memory for objects past those of one chunk of the file; `None` for a file of one chunk.
+    pub(super) room: Option<Room>,
+    /// The most path elements of the outlines made of lines ([`Self::outlined`]).
+    pub(super) most_outlined: usize,
+    /// The memory for those past one chunk's.
+    pub(super) outline_room: Room,
+    /// What [`Self::objects_left`] and [`Self::split_objects_left`] started with, together.
+    pub(super) most_objects: usize,
     pub(super) stack: Vec<Frame>,
     /// The optional content group of each child of the root frame.
     pub(super) root_groups: Vec<Option<usize>>,
+    /// The objects of the page read last and their groups, in painting order, when it paints in more
+    /// than one group ([`Builder::end_page`]).
+    pub(super) drawn: Vec<(Option<usize>, NodeId)>,
+    /// The clips of the pages read round art of another optional content group than the one they start
+    /// in, in the order they end.
+    pub(super) shared_clips: Vec<SharedClip>,
     pub(super) blend: BlendMode,
     pub(super) page: Rect,
     /// The boxes of a `.ai` page: a clip to one that covers the artboard states the page, not art.
@@ -831,6 +910,8 @@ pub(super) struct Builder<'p> {
     pub(super) intent_cmyk: Option<Vec<u8>>,
     /// Whether this app wrote the file ([`crate::file_info::written_here`]).
     pub(super) written_here: bool,
+    /// The clip to the box of a layer's form comes next ([`Scan::layer_forms`]).
+    pub(super) layer_begins: bool,
     /// Images in a Separation space, by key: the paint of their ink, or `None` when they open in
     /// RGB (an ink that can't be told, tints that can't be read).
     pub(super) separation_paints: HashMap<u128, Option<Paint>>,
@@ -839,6 +920,8 @@ pub(super) struct Builder<'p> {
     /// The fill overprint (`/op`) and overprint mode (`/OPM`) the interpreter reported last. It
     /// reports them before each image it draws, and an image paints with the fill's overprint.
     pub(super) fill_overprint: (bool, u8),
+    /// The blend mode before each open group of a path that is filled and stroked.
+    pub(super) fill_stroke_blends: Vec<BlendMode>,
     /// These mask keys identify images whose decoded alpha is opaque.
     pub(super) opaque: HashSet<u128>,
     pub(super) warnings: Vec<String>,
@@ -853,8 +936,11 @@ pub(super) struct Builder<'p> {
     /// The glyphs drawn in fonts the file carries for families that aren't available, for the
     /// fonts kept with the document ([`crate::import_fonts`]).
     pub(super) file_glyphs: FileFontGlyphs,
-    /// Font (cache key) → its font among `file_glyphs`; `None`: its type takes the font it names.
-    pub(super) file_fonts: HashMap<u128, Option<usize>>,
+    /// The lines of type in those fonts whose letters reorder and join, and the fonts to set them in.
+    pub(super) carried: CarriedType,
+    /// Font (cache key) → its program, with its font among `file_glyphs`; `None`: its type takes the
+    /// font it names.
+    pub(super) file_fonts: HashMap<u128, Option<FileProgram>>,
     /// Font (cache key) → its characters by glyph, for CID-keyed fonts embedded without a
     /// ToUnicode map.
     pub(super) cid_text: HashMap<u128, Option<Arc<CidText>>>,
@@ -892,7 +978,8 @@ pub(super) struct Builder<'p> {
     pub(super) function_budget: FunctionBudget,
     /// What is left of the import's objects ([`super::entry::max_objects`]).
     pub(super) objects_left: usize,
-    /// How many more anchors the copies of clipping paths may hold ([`Builder::clip_elements`]).
+    /// How many more anchors the copies of clipping paths may hold ([`Builder::clip_elements`],
+    /// [`Builder::pop_clip`], [`Builder::split_mixed`]).
     pub(super) clip_anchors_left: usize,
     /// How many more points the copies of soft masks may hold ([`Builder::fresh_mask`]).
     pub(super) mask_points_left: usize,
@@ -908,19 +995,26 @@ pub(super) struct Builder<'p> {
     pub(super) overlap_work_left: usize,
     /// How many more pairs of lines of glyphs may be compared ([`Builder::under_strokes`]).
     pub(super) line_pairs_left: usize,
+    /// Remaining work for measuring earlier art and comparing runs when a redraw replaces a glyph.
+    pub(super) replaced_looks_left: usize,
+    /// The text object of each outline or knockout group from a span with replacement text, and
+    /// whether it contains type or a glyph drawn for the first time at its position in that object.
+    pub(super) span_art: HashMap<NodeId, (usize, bool)>,
     pub(super) open_groups: OpenGroups,
     /// The groups with nothing of their own that are among the art of the open knockout groups because
     /// their objects may show through each other, and the optional content group of each object
     /// ([`Builder::knockout_elements`]).
     pub(super) plain_groups: HashMap<NodeId, Vec<Option<usize>>>,
-    /// The art of the opacity masks that belong to an image: its soft mask, stencil or color key, and
-    /// not a soft mask of the graphics state.
-    pub(super) image_masks: HashSet<NodeId>,
-    /// Those of the masks of `image_masks` that are the image mask of an area filled with a pattern
-    /// ([`Builder::fill_stencil`]).
+    /// The art of the opacity masks that bound the shape of what is painted: the image mask of an area
+    /// filled with a pattern ([`Builder::fill_stencil`]), and the color key, the explicit mask or, under
+    /// `/AIS`, the soft mask of an image ([`Builder::placed_image_mask`]). Any other soft mask is an opacity.
     pub(super) stencil_masks: HashSet<NodeId>,
+    /// The knockout groups that stay one element of the knockout group round them for their blend mode
+    /// ([`Builder::keep_mixed_blends`]).
+    pub(super) whole_blends: HashSet<NodeId>,
     /// The page as walked by [`scan_page`], and how far the interpreter is through it.
     pub(super) scan: Scan<'p>,
+    pub(super) scans_repeatable: bool,
     pub(super) tag_at: usize,
     /// The fills and strokes of paths drawn so far ([`Scan::paints`]).
     pub(super) paint_at: usize,
@@ -930,9 +1024,13 @@ pub(super) struct Builder<'p> {
     /// Some groups are hidden or don't print: art in marked content whose group can't be told
     /// (once the scan and the interpreter part) is [`UNSORTED`] rather than the page's.
     pub(super) unsure: bool,
-    /// The marked-content sequences open: the group each marks, and the innermost group marked
-    /// at or around it (kept per level, so art drawn deep in sequences finds its group at once).
+    /// The marked-content sequences open, and the forms and images with a group of their own: the
+    /// group each marks, and the innermost group marked at or around it (kept per level, so art
+    /// drawn deep in sequences finds its group at once).
     pub(super) marked: Vec<(Option<usize>, Option<usize>)>,
+    /// The clip groups, and those of [`Self::plain_groups`], with art on layers that don't all show
+    /// alike ([`Shows`]), until they reach the page ([`Builder::split_mixed`]).
+    pub(super) mixed: HashMap<NodeId, MixedClip>,
     pub(super) nested: u32,
     /// The active resource scope for diagnostics while importing nested artwork.
     pub(super) image_scope: Option<ImageScope>,
@@ -1187,26 +1285,36 @@ pub(super) fn bounds(nodes: &[Arc<Node>]) -> Option<Rect> {
     nodes.iter().try_fold(None, |acc, n| n.visual_bounds().map(|b| Some(acc.map_or(b, |a: Rect| a.union(b)))))?
 }
 
-/// `img` as a PNG with fast compression, which keeps opening a file with large images quick.
-pub(super) fn png(img: &craft_image_codecs::Image) -> Option<Vec<u8>> {
+/// `img`, 8 bits of gray or RGB with or without alpha, as a PNG with fast compression, which keeps
+/// opening a file with large images quick. A large one is written a band of rows at a time, so its
+/// compressed pixels are held once.
+pub(super) fn png(img: craft_image_codecs::Image) -> Option<Vec<u8>> {
+    use vectorcraft_doc::png_rows::{LARGE_IMAGE_BYTES, Samples, png_by_rows};
+    if img.data().len() >= LARGE_IMAGE_BYTES {
+        let samples = Samples { width: img.width(), height: img.height(), layout: img.layout(), sample: img.sample_type(), data: img.data() };
+        let png = png_by_rows(samples, None).ok()?;
+        // The samples go before the PNG is put together.
+        drop(img);
+        return png.into_file(None).ok();
+    }
     let opts = craft_image_codecs::EncodeOptions { png_compression: craft_image_codecs::PngCompression::Fast, ..Default::default() };
-    craft_image_codecs::encode(img, craft_image_codecs::Format::Png, &opts).ok()
+    craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &opts).ok()
 }
 
 pub(super) fn rgba_png(rgba: Vec<u8>, w: u32, h: u32) -> Option<Vec<u8>> {
     let img = craft_image_codecs::Image::from_raw(w, h, craft_image_codecs::ChannelLayout::Rgba, craft_image_codecs::SampleType::U8, rgba).ok()?;
-    png(&img)
+    png(img)
 }
 
 /// 8-bit samples `px` of `w` × `h` pixels in channel layout `layout` as a PNG.
 pub(super) fn samples_png(px: Vec<u8>, w: u32, h: u32, layout: craft_image_codecs::ChannelLayout) -> Option<Vec<u8>> {
     let img = craft_image_codecs::Image::from_raw(w, h, layout, craft_image_codecs::SampleType::U8, px).ok()?;
-    png(&img)
+    png(img)
 }
 
 pub(super) fn gray_png(gray: Vec<u8>, w: u32, h: u32) -> Option<Vec<u8>> {
     let img = craft_image_codecs::Image::from_raw(w, h, craft_image_codecs::ChannelLayout::Gray, craft_image_codecs::SampleType::U8, gray).ok()?;
-    png(&img)
+    png(img)
 }
 
 pub(super) fn resize_alpha(a: &LumaData, w: u32, h: u32) -> Vec<u8> {
@@ -1215,7 +1323,7 @@ pub(super) fn resize_alpha(a: &LumaData, w: u32, h: u32) -> Vec<u8> {
     }
     match image::GrayImage::from_raw(a.width, a.height, a.data.clone()) {
         Some(g) => image::imageops::resize(&g, w, h, image::imageops::FilterType::Triangle).into_raw(),
-        None => vec![255; (w * h) as usize],
+        None => vec![255; w as usize * h as usize],
     }
 }
 

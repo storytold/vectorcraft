@@ -82,12 +82,13 @@ use usvg::roxmltree;
 use super::budget::{Cost, ELEMENT_BYTES, MAX_WALKED, Measure, Shows, XLINK_NS, is_part, link_of, rule_matches, shown_id, svg_name};
 use super::scan::Names;
 use super::{MAX_NODES, SVG_NS, XNode};
-use crate::MAX_ELEMENT_DEPTH;
+use crate::{MAX_ELEMENT_DEPTH, chunks};
 use curves::Curves;
 use searches::Held;
 use values::Reads;
 
 mod curves;
+pub(super) mod outside;
 mod searches;
 mod values;
 
@@ -186,16 +187,20 @@ struct Own<'a> {
     /// Its last value other than `inherit`.
     value: Option<&'a str>,
     important: bool,
-    /// `inherit` was given: the value may be the one around it instead of, or besides, `value`.
+    /// At least one declaration gives `inherit`.
     inherits: bool,
+    /// The winning declaration gives `inherit`.
+    takes_inherited: bool,
 }
 
 impl<'a> Own<'a> {
     fn give(&mut self, value: &'a str, important: bool) {
-        self.inherits |= value == "inherit";
+        let inherits = value == "inherit";
+        self.inherits |= inherits;
         // An `!important` value is replaced by no later one.
         if !self.important {
-            (self.value, self.important) = if value == "inherit" { (None, false) } else { (Some(value), important) };
+            (self.value, self.important) = if inherits { (None, false) } else { (Some(value), important) };
+            self.takes_inherited = inherits;
         }
     }
 }
@@ -318,6 +323,8 @@ pub(super) struct Reuse {
     /// What usvg does with an image inside them, by its `href`, besides what it does with it each
     /// time it asks for it.
     images: HashMap<String, Usage>,
+    /// The `<use>`s it reads that show nothing because they link to art outside the SVG.
+    pub(super) outside: usize,
 }
 
 impl Reuse {
@@ -695,6 +702,9 @@ pub(super) fn measure(xml: &roxmltree::Document) -> Result<Reuse, Vec<roxmltree:
     // Past the limit the SVG wasn't all read, so this alone has to refuse it.
     let looked = if reader.may_look() { reader.looked.get() / searches::LOOKS } else { u64::MAX };
     reuse.searched = reuse.searched.saturating_add(looked).saturating_add(searches::count(&mut reader, &held));
+    if reader.may_look() {
+        reuse.outside = outside::count(&mut reader, xml.root_element());
+    }
     Ok(reuse)
 }
 
@@ -829,6 +839,11 @@ fn elements_of(bytes: u64) -> u64 {
 /// Is `n` a text or a span in one? An `<a>` elsewhere is a group.
 fn is_in_text(n: XNode) -> bool {
     n.ancestors().map_while(svg_name).take_while(|name| is_text(name)).any(|name| name == "text")
+}
+
+/// Is `n` a span in a text?
+pub(super) fn is_span(n: XNode) -> bool {
+    svg_name(n) != Some("text") && is_in_text(n)
 }
 
 /// The runs of text directly in `n`: a comment or an element ends one.
@@ -1186,7 +1201,7 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
 
     /// Has the way along the `href`s so far few enough elements to go on?
     fn may_look(&self) -> bool {
-        self.looked.get() <= MAX_WALKED
+        self.looked.get() <= chunks::most(MAX_WALKED)
     }
 
     /// Notes one more element looked at along an `href`.
@@ -1722,9 +1737,8 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
 
     /// Links filter `node` to the elements its `feImage`s show. usvg makes nothing of a span one names.
     fn link_images(&mut self, at: usize, node: XNode<'a, 'i>) {
-        let is_span = |n: &XNode| svg_name(*n) != Some("text") && is_in_text(*n);
         for image in node.children().filter(|c| svg_name(*c) == Some("feImage")) {
-            if let Some(target) = self.shown_by(image).filter(|n| !is_span(n)) {
+            if let Some(target) = self.shown_by(image).filter(|n| !is_span(*n)) {
                 let to = self.part(target, true);
                 self.add_link(Link { from: at, to, own: None, kind: Kind::Other }, Times::used(1, 1));
             }
@@ -1952,7 +1966,7 @@ impl<'a, 'i> Reader<'a, 'i, '_> {
         }
         // The links followed in the circles of markers: usvg converts a marker for about each of them,
         // so an SVG with more is past the limit on conversions.
-        let mut left = MAX_NODES;
+        let mut left = chunks::count(MAX_NODES);
         // How many shapes take the fill, and the stroke, of what they are shown for.
         let mut borrowed = [0u64; PAINTS];
         // How many times usvg copies both of those besides.
@@ -2228,7 +2242,7 @@ impl Listed {
     /// pointers half as many times.
     const COMPARED: u128 = 4096;
 
-    /// More than any SVG has.
+    /// An unlimited count. Comparisons count toward the drawing's traversal limit.
     pub(super) const MOST: Listed = Listed([(u64::MAX, u64::MAX); Listed::KINDS.len()]);
 
     fn add(&mut self, kind: &str, read: u64, made: u64) {
@@ -4027,7 +4041,7 @@ mod tests {
         let mut listed = Listed::default();
         listed.add("mask", 60_000, 50_000);
         let images = [("a.svg".into(), Usage { copies: 2, reads: 3 })].into();
-        let reuse = Reuse { converted: 10, walked: 15, reread: 0, searched: 5, listed, images };
+        let reuse = Reuse { converted: 10, walked: 15, reread: 0, searched: 5, listed, images, outside: 0 };
         let shown = Usage { copies: 4, reads: 5 };
         let cost = reuse.cost(100, shown);
         assert_eq!((cost.elements, cost.converted, cost.walked, cost.searched), (0, 4 * 10 + 3 * 100, 5 * 15 + 4 * 100, 5));

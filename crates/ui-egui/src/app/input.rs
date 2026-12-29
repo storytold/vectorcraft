@@ -5,10 +5,15 @@ use super::{VectorcraftApp, menus, shortcuts};
 
 /// Whether the pass that ran `fired` runs again to show what it did ([`VectorcraftApp::run_key_fired_in_pass`]), with
 /// `tool_changed` telling whether the active tool changed while it ran. A press runs a command. A tool key's release or
-/// repeat shows again only when it chose another tool (the release that ends a hold). Any other release runs nothing,
-/// and a repeat often runs nothing, so what a repeat did shows in the next frame, as before.
+/// repeat shows again only when it chose another tool (the release that ends a hold). The release of a key that inverted
+/// a setting puts the setting back. Any other release runs nothing, and a repeat often runs nothing, so what a repeat did
+/// shows in the next frame, as before.
 fn shows_again(fired: &Fired, tool_changed: bool) -> bool {
-    fired.phase == FirePhase::Press || (fired.command.id.starts_with("tool:") && tool_changed)
+    match fired.phase {
+        FirePhase::Press => true,
+        FirePhase::Release if fired.command.id == shortcuts::switches::WHILE_HELD => true,
+        _ => fired.command.id.starts_with("tool:") && tool_changed,
+    }
 }
 
 impl VectorcraftApp {

@@ -30,7 +30,8 @@ use vectorcraft_flatten::repeats::holds_repeat;
 
 use super::brushsym::frame_marker;
 use super::clipboard::resources::SwatchChoices;
-use super::edit::{outermost, outermost_once, selected_roots};
+use super::edit::{editable_roots, outermost_once, roots_in_paint_order, selected_roots};
+use super::expand::{LEFT_AS_THEY_ARE, before_expanding, report_left_because};
 use super::object::transform_character_tiles;
 use super::pathops::Beside;
 use super::textwrap_results::{warn_dropped, with_dropped};
@@ -157,7 +158,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Radial",
             ["Object", "Repeat"],
             None,
-            "{ids?, instances?: n (8), radius?: pt, nest?: bool (default false)} radial repeat of the selection (or switch the selected repeat to radial; nest: true wraps it in a new live repeat) → {id}",
+            "{ids?, instances?: n (8), radius?: pt, nest?: bool (default false)} radial repeat of the selection (or switch the selected repeat to radial; nest: true wraps it in a new live repeat; an object in `ids` that is hidden, locked or on a locked artboard is refused) → {id}",
             has_selection,
             repeat_radial
         ),
@@ -166,7 +167,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Grid",
             ["Object", "Repeat"],
             None,
-            "{ids?, hSpacing?: pt, vSpacing?: pt (¼ of the art size), rows?: n (3), cols?: n (3), nest?: bool (default false)} grid repeat of the selection (nest: true wraps it in a new live repeat) → {id}",
+            "{ids?, hSpacing?: pt, vSpacing?: pt (¼ of the art size), rows?: n (3), cols?: n (3), nest?: bool (default false)} grid repeat of the selection (nest: true wraps it in a new live repeat; an object in `ids` that is hidden, locked or on a locked artboard is refused) → {id}",
             has_selection,
             repeat_grid
         ),
@@ -175,7 +176,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Mirror",
             ["Object", "Repeat"],
             None,
-            "{ids?, angle?: deg clockwise from level (the mirror axis; 90 = vertical), offset?: pt (10), nest?: bool (default false)} mirror repeat of the selection (nest: true wraps it in a new live repeat) → {id}",
+            "{ids?, angle?: deg clockwise from level (the mirror axis; 90 = vertical), offset?: pt (10), nest?: bool (default false)} mirror repeat of the selection (nest: true wraps it in a new live repeat; an object in `ids` that is hidden, locked or on a locked artboard is refused) → {id}",
             has_selection,
             repeat_mirror
         ),
@@ -202,7 +203,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Repeat",
             [],
             None,
-            "{ids?: Repeat ids (default: selection)} replace the repeats by groups of their instances, keeping each repeat's effects, transparency and object attributes, with Knockout Group off with a visible 3D effect and where the repeat's setting would make the instances knock each other out; sampled symbol colors become editable artwork, with copies in perspective, with visible fill or stroke effects, or in a clipping path (where a symbol instance adds nothing to the region) kept linked → {ids, linkedSampledSymbols?, warning?: copies stayed linked, or editable artwork lost text wrap options because wrapping text around it would take too much work, joined by \"; \", warningDetails?: the same warnings as separate strings in order}",
+            "{ids?: Repeat ids (default: selection)} replace the repeats by groups of their instances, keeping each repeat's effects, transparency and object attributes, with Knockout Group off with a visible 3D effect and where the repeat's setting would make the instances knock each other out; sampled symbol colors become editable artwork, with copies in perspective, with visible fill or stroke effects, in a clipping path (where a symbol instance adds nothing to the region), or in a group whose own fill or stroke would paint their art and can't become paths, kept linked. Where the own fills and strokes of a group around a repeat would paint other shapes, they become paths among its members first; where they can't (such as under an effect that reshapes the members), the repeat stays, and the command fails when all of them do → {ids, linkedSampledSymbols?, leftLive?: [the repeats that stay], warning?: copies stayed linked, repeats stayed, or editable artwork lost text wrap options because wrapping text around it would take too much work, joined by \"; \", warningDetails?: the same warnings as separate strings in order}",
             has_repeat,
             repeat_expand
         ),
@@ -259,10 +260,11 @@ fn can_replace_pattern_art(s: &Session) -> std::result::Result<(), String> {
 pub fn selected_repeats(s: &Session) -> Vec<NodeId> {
     let Some(st) = s.active().filter(|st| st.selection.symbol_part.is_none()) else { return vec![] };
     let mut out = vec![];
+    let mut seen = HashSet::new();
     for id in &st.selection.objects {
         for a in st.doc.ancestry(*id).unwrap_or_default().into_iter().rev() {
             if st.doc.node(a).is_some_and(pattern::is_repeat) {
-                if !out.contains(&a) {
+                if seen.insert(a) {
                     out.push(a);
                 }
                 break;
@@ -291,19 +293,32 @@ fn ids_json(ids: &[NodeId]) -> Value {
     json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() })
 }
 
-/// The outermost objects among `ids` (layers left out), else the selected ones. An id that names
-/// no object is an error, so the command never acts on the other ids alone.
-pub(super) fn roots(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
-    match ids_param(p, "ids", cmd)? {
-        Some(ids) => {
-            let st = s.doc()?;
-            if let Some(id) = ids.iter().find(|id| st.doc.node(**id).is_none()) {
-                return Err(bad(cmd, format!("no such object id {}", id.0)));
-            }
-            let mut sel = Selection::default();
-            sel.set(ids.iter().copied().filter(|id| st.doc.node(*id).is_some_and(|n| !n.is_layer())));
-            Ok(outermost(&st.doc, sel.in_paint_order(&st.doc)))
-        }
+/// The objects `p`'s `ids` name, without layers; `None` when `p` gives no `ids`. An id that names no
+/// object is an error, so the command never acts on the other ids alone.
+fn named_objects(s: &Session, p: &Value, cmd: &str) -> Result<Option<Vec<NodeId>>> {
+    let Some(ids) = ids_param(p, "ids", cmd)? else { return Ok(None) };
+    let d = &s.doc()?.doc;
+    if let Some(id) = ids.iter().find(|id| d.node(**id).is_none()) {
+        return Err(bad(cmd, format!("no such object id {}", id.0)));
+    }
+    Ok(Some(ids.into_iter().filter(|id| d.node(*id).is_some_and(|n| !n.is_layer())).collect()))
+}
+
+/// The outermost objects among `ids` (layers left out, and a compound path in place of a path of it),
+/// else the selected ones, for a command that moves them into a new object. A named object that is
+/// hidden or locked, or on a locked artboard, is an error ([`editable_roots`]).
+fn roots(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
+    match named_objects(s, p, cmd)? {
+        Some(objects) => editable_roots(&s.doc()?.doc, &objects, cmd),
+        None => selected_roots(s),
+    }
+}
+
+/// [`roots`] with hidden and locked objects too, for a command that only copies the objects, or that
+/// checks them itself.
+pub(super) fn readable_roots(s: &Session, p: &Value, cmd: &str) -> Result<Vec<NodeId>> {
+    match named_objects(s, p, cmd)? {
+        Some(objects) => Ok(roots_in_paint_order(&s.doc()?.doc, &objects)),
         None => selected_roots(s),
     }
 }
@@ -484,7 +499,7 @@ fn pattern_make(s: &mut Session, p: &Value) -> Result<Value> {
     if editing(s).is_some() {
         return Err(bad(C, "already in pattern editing mode"));
     }
-    let roots = roots(s, p, C)?;
+    let roots = readable_roots(s, p, C)?;
     if roots.is_empty() {
         return Err(bad(C, "select the art for the pattern tile"));
     }
@@ -605,7 +620,7 @@ pub(crate) fn finish_edit(d: &mut Document, sel: &mut Selection) -> Result<Strin
 fn pattern_replace_art(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.pattern.replaceArt";
     let name = text_param(p, "name", C)?.ok_or_else(|| bad(C, "missing name"))?.to_string();
-    let roots = roots(s, p, C)?;
+    let roots = readable_roots(s, p, C)?;
     let d = &s.doc()?.doc;
     let def = d.pattern(&name).ok_or_else(|| bad(C, format!("no pattern `{name}`")))?;
     let (src, marked) = tile_and_art(roots.iter().filter_map(|id| d.node(*id).cloned()).map(Arc::new).collect());
@@ -737,8 +752,9 @@ fn pattern_add_from_document(s: &mut Session, p: &Value) -> Result<Value> {
     let paint = Paint::Pattern { pattern: target.clone(), xf: *xf };
     // The import makes an unplaced swatch with its name for a pattern it adds; one with a placement or a name of its
     // own takes its place.
-    if (paint != pattern_paint(&target) || wanted.name != *name) && patternlib::pattern_swatch(&st.doc, &target).is_none() {
-        d.swatches.retain(|w| w.paint != pattern_paint(&target));
+    let own = pattern_paint(&target);
+    if (paint != own || wanted.name != *name) && !st.doc.swatches_iter().any(|w| w.paint == own) {
+        d.swatches.retain(|w| w.paint != own);
     }
     let swatch = match super::swatchlib::library_pattern_swatch(&d, &wanted, &target) {
         Some(swatch) => swatch,
@@ -1408,34 +1424,45 @@ pub(super) fn editable_repeats(s: &Session, mut ids: Vec<NodeId>, command: &str)
 }
 
 fn repeat_expand(s: &mut Session, p: &Value) -> Result<Value> {
+    /// The Repeats expanded, those left as they are, and the sampled instances that stay linked.
+    type Expanded = (Vec<NodeId>, Vec<NodeId>, Vec<NodeId>);
     let reps = repeat_targets(s, p, "object.repeat.expand")?;
-    let expand = |d: &mut Document, sel: &mut Selection, placed: &mut HashSet<NodeId>| -> Result<Vec<NodeId>> {
+    let expand = |d: &mut Document, sel: &mut Selection, placed: &mut HashSet<NodeId>| -> Result<Expanded> {
+        let (reps, left) = before_expanding(d, &reps)?;
         let mut work = RepeatExpansion::new(placed);
         for r in &reps {
             work.replace(d, *r, false)?;
         }
         sel.set(reps.iter().copied());
-        Ok(work.into_linked())
+        Ok((reps, left, work.into_linked()))
     };
-    let (linked, wrap_dropped) = with_dropped(|| s.edit_with_placed_backdrops("Expand Repeat", expand))?;
+    let ((reps, left, linked), wrap_dropped) = with_dropped(|| s.edit_with_placed_backdrops("Expand Repeat", expand))?;
     let mut reply = ids_json(&reps);
     report_linked_sampled_symbols(&mut reply, &linked);
+    report_left_because(&mut reply, &left, LEFT_AS_THEY_ARE);
     warn_dropped(&mut reply, wrap_dropped);
     Ok(reply)
 }
 
 pub(super) fn report_linked_sampled_symbols(reply: &mut Value, ids: &[NodeId]) {
     if !ids.is_empty() {
-        let warning = "Sampled symbol copies in perspective, in a clipping path, or with visible fill or stroke effects remain linked.";
+        let warning = "Sampled symbol copies in perspective, in a clipping path, in a group whose fill or stroke would paint them, or with visible \
+                       fill or stroke effects remain linked.";
         reply["linkedSampledSymbols"] = json!(ids.iter().map(|id| id.0).collect::<Vec<_>>());
         reply["warning"] = json!(warning);
         reply["warningDetails"] = json!([warning]);
     }
 }
 
-/// Object › Expand: replace all Repeats below the selected roots with their placed copies.
-/// Return the sampled instances that stay linked.
-pub(super) fn expand_repeats(d: &mut Document, roots: &[NodeId], placed: &mut HashSet<NodeId>) -> Result<Vec<NodeId>> {
+/// Object › Expand: replace all Repeats below the selected roots with their placed copies, but those in
+/// `kept`, which gets the objects in the copies that stay as they are too. Without `kept`, Expand
+/// refuses such objects. Return the sampled instances that stay linked.
+pub(super) fn expand_repeats(
+    d: &mut Document,
+    roots: &[NodeId],
+    placed: &mut HashSet<NodeId>,
+    kept: Option<&mut HashSet<NodeId>>,
+) -> Result<Vec<NodeId>> {
     fn gather(n: &Node, out: &mut Vec<NodeId>) {
         if pattern::is_repeat(n) {
             out.push(n.id);
@@ -1450,8 +1477,16 @@ pub(super) fn expand_repeats(d: &mut Document, roots: &[NodeId], placed: &mut Ha
         gather(n, &mut reps);
     }
     let mut work = RepeatExpansion::new(placed);
+    work.painting = kept.is_none();
+    if let Some(kept) = &kept {
+        reps.retain(|id| !kept.contains(id));
+    }
+    work.kept = kept.as_deref().cloned();
     for id in reps {
         work.replace(d, id, true)?;
+    }
+    if let (Some(kept), Some(all)) = (kept, work.kept.take()) {
+        *kept = all;
     }
     Ok(work.into_linked())
 }
@@ -1663,7 +1698,7 @@ mod expansion_tests {
         let mut holder = Node::group(doc.alloc_id(), vec![Arc::new(clipping_envelope), Arc::new(art)]);
         holder.set_clips(true);
         let holder = doc.insert(doc.default_layer(), 0, holder).unwrap();
-        expand_repeats(&mut doc, &[holder], &mut HashSet::new()).unwrap();
+        expand_repeats(&mut doc, &[holder], &mut HashSet::new(), Some(&mut HashSet::new())).unwrap();
         let mut instances = 0;
         doc.node(envelope_id).unwrap().walk(&mut |node| {
             assert!(!matches!(node.kind, NodeKind::Path { .. }));
