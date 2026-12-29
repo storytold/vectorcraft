@@ -2149,8 +2149,11 @@ fn clipping_type_gives_an_outline_stroke_the_outside_of_its_letters() {
 
 /// An Outline Stroke effect on a clip group takes the 6 pt stroke of a path in a group that clips by
 /// the overlap of its members, also around the path's fill, which an effect of its own makes larger.
+/// The members overlap only once the effect has outlined the line, which encloses nothing.
 #[test]
 fn a_clip_groups_outline_stroke_takes_the_strokes_of_paths_in_an_overlap_group() {
+    // The overlap is then measured by its region, as in the app, and not by the boxes of the members.
+    vectorcraft_doc::hit::set_clip_region(crate::reshaped_clip_outline);
     let mut square = clipping_path(3, vec![]);
     square.set_clipping_path(false);
     square.appearance = Appearance::basic(blue(), green(), 6.0).into();
