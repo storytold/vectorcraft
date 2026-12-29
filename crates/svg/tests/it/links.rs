@@ -461,7 +461,7 @@ fn a_link_that_cannot_be_marked_is_left_out_with_a_warning() {
     let nested = format!(r##"<defs><g id="nested">{both}</g></defs><use href="#nested"/>"##);
     let (d, warnings) = import_with_report(&shown_twice("", &nested)).unwrap();
     assert_eq!(urls(&d), Vec::<String>::new());
-    assert_eq!(warnings.iter().filter(|w| w.starts_with("links were left out")).count(), 1, "{warnings:?}");
+    assert_eq!(warnings.iter().filter(|w| w.contains("<a> elements")).count(), 1, "{warnings:?}");
     assert_eq!(clips_and_masks(&d), (2, 2));
 }
 
