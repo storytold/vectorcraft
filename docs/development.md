@@ -856,6 +856,14 @@ It also fails on a hit of `dropped-range` in the same code. A `NumberField` that
 
 A hit of either rule on an unchanged line also fails the lint when the base did not have it, for example after a change to a later statement that reads the field's events.
 
+### Params read inside an edit
+
+`Session::edit` ends typing in progress before it runs its closure. When `number_or(p, "rows", 1.0, C)?` inside the closure refuses the command, the typing has already become an undo step of its own. Read and check the params before the edit, and use the values inside it.
+
+`param-in-edit` reads the code of `crates/engine` that ships. It reports calls and method chains that use the JSON params when their errors leave the edit closure through a `?`, a `return` or the end of the closure. A chain such as `p.get("rows").map(parse_rows).transpose()?` can pass on a parser error. The rule follows a local that borrows or clones the JSON, and a local called `params` or like the parameter that a function makes from it. The local can be inside the closure or before the edit. It takes the result of a function whose name ends in `_param` or `_or`, or starts with `parse` or `checked`, as a checked value.
+
+The rule checks methods named `edit` or `edit_…` except those in `NO_EDIT` in `xtask/src/test_lint/param_in_edit.rs`. Add functions that run their closure after ending typing to `EDITS` in that file. `edit_counted`, `gradient::edit_characters` and their callers, including the freeform commands, can check the closure before ending typing. When an edit needs the JSON params inside its closure, write `// test-lint: allow param-in-edit <reason>` on the line above.
+
 ## Tests
 
 Use `craft::keymap::Mods::to_egui(platform)` when synthesizing shortcut modifiers. `Mods::CMD` is the platform command key, and `Mods::CTRL` is physical Control. Use the fixture context's platform when simulating another operating system. Test both macOS and Windows when a shortcut distinguishes the two keys.
