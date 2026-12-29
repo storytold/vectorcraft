@@ -4040,7 +4040,9 @@ mod tests {
             crate::i18n::in_language(de, || [losing_question("/art/a.pdf", &losses).1, losing_note("/art/a.pdf", &losses)])
         };
         let three = [shown.as_str(); 3].join("; ");
-        let two_more = crate::i18n::fmt(crate::i18n::tr(de, "{list} and {n} more"), &[("list", &three), ("n", "2")]);
+        let more = "{list} and {n} more";
+        assert!(crate::i18n::has(de, more), "the German catalog has the row for the rest");
+        let two_more = crate::i18n::fmt(crate::i18n::tr(de, more), &[("list", &three), ("n", "2")]);
         for (losses, what) in [(1, shown), (3, three), (5, two_more)] {
             for question in questions(losses) {
                 assert!(question.contains(&format!("({what})")), "{question}");
