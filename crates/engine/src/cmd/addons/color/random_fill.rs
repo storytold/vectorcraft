@@ -70,12 +70,12 @@ fn scheme(s: &Session, p: &Value) -> Result<Scheme> {
     }
     let swatch = text_param(p, "swatch", C)?.ok_or_else(|| bad(C, "scheme tint needs a `swatch`: a global or spot color swatch"))?;
     let d = &s.doc()?.doc;
-    swatch_solid(d, swatch, Some(1.0)).map_err(|e| bad(C, e))?;
     if let Some((base, _)) = d.swatch_link(swatch)
         && d.tint_paint(&base, 1.0).is_none()
     {
         return Err(bad(C, format!("`{swatch}` needs a global or spot base swatch `{base}`")));
     }
+    swatch_solid(d, swatch, Some(1.0)).map_err(|e| bad(C, e))?;
     Ok(Scheme::Tint(swatch.to_string(), min, max))
 }
 

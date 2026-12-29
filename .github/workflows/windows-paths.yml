@@ -39,12 +39,14 @@ on:
       - "crates/engine-tests-session/Cargo.toml"
       - "crates/engine-tests-session/src/cmd/findfiles/**"
       - "crates/engine-tests-session/src/file_access.rs"
+      - "crates/engine-tests-session/src/tests/path_roots.rs"
       - "crates/engine-tests-session/src/tests/plugins.rs"
       - "crates/engine-tests-session/src/tests/script_*.rs"
       - "crates/engine-tests-session/src/tests/store.rs"
       - "crates/plugins/Cargo.toml"
       - "crates/plugins/src/registry.rs"
       - "crates/script/**"
+      - "crates/testkit/src/path_roots.rs"
       - ".github/workflows/windows-paths.yml"
 permissions:
   contents: read
@@ -54,34 +56,89 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
   # The library tests of vectorcraft-engine, vectorcraft-engine-base, vectorcraft-script, the
-  # vectorcraft-engine-tests crates and vectorcraft-plugins on Windows, through the suite's shared gate, for pull requests that change
-  # how the engine reads, compares or grants file paths (script file access, links, the Links
-  # folder, folder search) or how the plug-in registry and the plug-in store check the files they
-  # open. ci.yml's Linux jobs do not exercise how Windows handles paths: the `\\?\` paths it
-  # returns for a resolved path or an open file, letter case in drive letters and names, `\` as a
-  # separator, and junctions. Some of these tests build only on Windows.
+  # vectorcraft-engine-tests crates and vectorcraft-plugins on Windows, through the suite's shared
+  # gate, for pull requests that change how the engine reads, compares or grants file paths (script
+  # file access, links, the Links folder, folder search) or how the plug-in registry and the plug-in
+  # store check the files they open. ci.yml's Linux jobs do not exercise how Windows handles paths:
+  # the `\\?\` paths it returns for a resolved path or an open file, letter case in drive letters and
+  # names, `\` as a separator, and junctions. Some of these tests build only on Windows.
   #
-  # Pull requests can restore shared dependency caches. The gate saves no cache entry for a
-  # pull request, so this workflow adds no cache entry of its own.
-  windows:
+  # The groups build and run side by side. In one job they took 105 to 150 minutes.
+  #
+  # Each build restores the Windows entry that print.yml saves on main. The gate saves no cache entry
+  # for a pull request, so this workflow adds none of its own.
+
+  # The library tests of vectorcraft-engine. In the single job their build took 36 minutes and their
+  # run 25, so one job builds them into an archive and two jobs run half of them each.
+  engine:
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:
       os: '["windows-2022"]'
-      timeout-minutes: 150
+      # The limit of each job. It leaves room for a build that finds no cache entry.
+      timeout-minutes: 110
       # As in ci.yml: test binaries without debug info or symbols, and workspace crates without
       # line tables. A panic still names its file and line.
       dev-strip: true
       dev-debug: "0"
       # Same craft-fonts commit as ci.yml.
       craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
-      tools: ""
       targets: ""
-      command: |
-        status=0
-        cargo test --locked -p vectorcraft-plugins --lib --no-fail-fast || status=$?
-        cargo test --locked -p vectorcraft-engine-base -p vectorcraft-script --lib --no-fail-fast || status=$?
-        cargo test --locked -p vectorcraft-engine --lib --no-fail-fast || status=$?
-        cargo test --locked -p vectorcraft-engine-tests-draw -p vectorcraft-engine-tests-paint \
-          -p vectorcraft-engine-tests-files -p vectorcraft-engine-tests-session --lib --no-fail-fast || status=$?
-        exit "$status"
+      test-shards: 2
+      # The jobs that run the archive do not have the build's font folder, so the fonts are compiled in.
+      archive-command: >-
+        VECTORCRAFT_EMBED_FONTS=1 cargo nextest archive --locked -p vectorcraft-engine --lib
+        --archive-file "$NEXTEST_ARCHIVE_FILE"
+      shard-command: >-
+        cargo nextest run --archive-file "$NEXTEST_ARCHIVE_FILE" --workspace-remap .
+        --partition "count:$GATE_SHARD/$GATE_SHARDS" --no-fail-fast
+
+  # The other crates. Each group also builds the engine's library, so the two crates whose tests run
+  # longest (12 and 9 minutes) have a job each.
+  tests:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - group: files
+            packages: -p vectorcraft-engine-tests-files
+          - group: paint
+            packages: -p vectorcraft-engine-tests-paint
+          - group: other
+            packages: >-
+              -p vectorcraft-engine-tests-draw -p vectorcraft-engine-tests-session
+              -p vectorcraft-engine-base -p vectorcraft-script -p vectorcraft-plugins
+    name: ${{ matrix.group }}
+    # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
+    uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
+    with:
+      os: '["windows-2022"]'
+      # As in the `engine` job, for these five inputs.
+      timeout-minutes: 110
+      dev-strip: true
+      dev-debug: "0"
+      craft-fonts-ref: 16bbfc3d451fad51971ca3f2a28c1e69e279b67c
+      targets: ""
+      tools: ""
+      command: cargo test --locked ${{ matrix.packages }} --lib --no-fail-fast
+
+  # Passes when every group passed, under the name of the job that ran them all.
+  gate:
+    name: windows / gate (windows-2022)
+    needs: [engine, tests]
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
+        with:
+          egress-policy: audit
+      - name: Every group passed
+        shell: bash
+        env:
+          ENGINE: ${{ needs.engine.result }}
+          TESTS: ${{ needs.tests.result }}
+        run: |
+          echo "engine: $ENGINE, files, paint and other: $TESTS"
+          [ "$ENGINE" = success ] && [ "$TESTS" = success ]

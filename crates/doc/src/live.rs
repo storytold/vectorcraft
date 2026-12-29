@@ -66,9 +66,10 @@ pub use blend_spec::{
 use blend_spec::{blend_color_shift, blend_ramp};
 pub(crate) use envelope::type_ink_inputs;
 pub use envelope::{
-    EnvelopeKind, EnvelopeMap, EnvelopeOptions, H_DOWN, H_LEFT, H_RIGHT, H_UP, PreserveShape, TypeInk, envelope_bounds, envelope_content_bounds,
-    envelope_content_boxes, envelope_content_boxes_with, envelope_expand, envelope_frame, envelope_grid, envelope_mapper, envelope_margin_lengths,
-    envelope_of, envelope_overlay, envelope_stroke_margin, set_type_ink, smooth_handles, valid_envelope_grid_size, warp_grid,
+    CornerAxes, EnvelopeKind, EnvelopeMap, EnvelopeOptions, H_DOWN, H_LEFT, H_RIGHT, H_UP, PreserveShape, TypeInk, envelope_bounds,
+    envelope_content_bounds, envelope_content_boxes, envelope_content_boxes_with, envelope_expand, envelope_frame, envelope_grid, envelope_mapper,
+    envelope_margin_lengths, envelope_of, envelope_overlay, envelope_stroke_margin, set_type_ink, smooth_handles, valid_envelope_grid_size,
+    warp_grid,
 };
 pub use expand::max_generated;
 #[cfg(feature = "generated-limit")]
@@ -482,7 +483,7 @@ mod tests {
     #[test]
     fn a_top_object_side_of_straight_segments_spreads_by_length() {
         // The top side runs (0,0) → (30,0) → (100,0): each straight piece takes its length's share.
-        let kind = EnvelopeKind::TopObject { path: top_split_at_30(), corners: None };
+        let kind = EnvelopeKind::TopObject { path: top_split_at_30(), corners: None, axes: None };
         let map = envelope_mapper(&kind, Rect::new(0.0, 0.0, 100.0, 50.0));
         for (q, want) in [((50.0, 0.0), (50.0, 0.0)), ((15.0, 0.0), (15.0, 0.0)), ((80.0, 0.0), (80.0, 0.0)), ((50.0, 25.0), (50.0, 25.0))] {
             let p = map(Point::new(q.0, q.1));
@@ -848,7 +849,7 @@ mod tests {
         top[0].h_out = Point::new(60.0, 0.0);
         top[1].h_in = Point::new(80.0, 0.0);
         top.extend([Anchor::corner(Point::new(90.0, 40.0)), Anchor::corner(Point::new(0.0, 40.0))]);
-        let kind = EnvelopeKind::TopObject { path: PathData::single(SubPath::new(top, true)), corners: None };
+        let kind = EnvelopeKind::TopObject { path: PathData::single(SubPath::new(top, true)), corners: None, axes: None };
         let map = envelope_mapper(&kind, Rect::new(0.0, 0.0, 10.0, 10.0));
         let p = map(Point::new(5.0, 0.0));
         assert!(p.distance(Point::new(63.75, 0.0)) < 1e-6, "{p:?}");
