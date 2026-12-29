@@ -910,13 +910,17 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     };
     // The envelope charges what the split returns, so the split charges only the outlines it checks.
     // It leaves out the contents of a glyph clip that reveals nothing. Other clipping type stays
-    // type, so its effects reshape the bent region and the bent paint alike.
+    // type, so its effects reshape the bent region and the bent paint alike. The paint is marked, so
+    // that it takes none of the instance's effects.
     let separate_type_clip = |node: &Node| {
         let first = node.clipping_path()?;
         if type_reveals_clip(first, &|t| outline(t, 0, true))? || first.clip_shapes(None).iter().any(|(path, _)| !path.elements().is_empty()) {
-            return separate_clipping_text_paint(node, true);
+            return separate_type_paint(node);
         }
-        let paint = first.clip_paint();
+        let mut paint = first.clip_paint();
+        for part in paint.background.iter_mut().chain(&mut paint.stroke) {
+            mark_clip_paint(part);
+        }
         Some(without_clip_region(node.clone(), paint.background.map(Arc::new), paint.stroke.map(Arc::new)))
     };
     // Tiles are copies of the swatch's art, charged before they are made, as placed symbols are. The
@@ -5077,13 +5081,16 @@ fn art_of(
         return None;
     }
     let past_depth = INSTANCES_PAST_DEPTH.get();
+    let transfers = !nodes.drawn_instances && !nodes.in_envelope();
+    let marks = if transfers { MarkedCharacterStrokes::for_instance(n) } else { None };
     let mut art = nodes.in_region(false, || outline(n))?;
-    if !nodes.drawn_instances && !nodes.in_envelope() {
+    if transfers {
         let rows = add_instance_row_effects(paint_doc, n, &mut art);
         if matches!(effects, InstanceEffects::Draw(_)) && has_instance_row_raster(n) {
             // The art around the instance is outlined without these effects.
             outline_type_with_rows(paint_doc, &mut art, rows);
         }
+        MarkedCharacterStrokes::finish(marks, &mut art);
     }
     if !nodes.charge_with_masks(&art) {
         return None;
@@ -5785,7 +5792,7 @@ pub(crate) fn paint_type_clip(doc: Option<&Document>, n: &mut Node) {
     let grouped = matches!(text.kind, NodeKind::Group { .. });
     let own = |p: Node| if grouped { pieces_art(p, &|p| own_effects_art(doc, p)) } else { own_effects_art(doc, &p).unwrap_or(p) };
     let mark = |mut part: Node| {
-        if MARKED_CHARACTER_STROKES.get() {
+        if marks_character_strokes() {
             mark_clip_paint(&mut part);
         }
         Arc::new(part)

@@ -3329,11 +3329,11 @@ pub fn shown_graphic_symbols(doc: &Document, n: &Node) -> Vec<String> {
 /// Does a visible 3D effect of `n`, of its type path or of one of their fills and strokes draw the art
 /// of a symbol of `doc` on a face the viewer sees? As in [`shown_graphic_symbols`], but an effect whose
 /// shapes can't be worked out, whose shapes have only clear paint, or whose symbol has nothing to draw
-/// draws none. The document crate
-/// asks while it places symbol art, and the answer decides how many pieces the placement makes, so it
-/// does not depend on what the limits of that placement have left. Each evaluation keeps its own limits.
-/// A call made while another one resolves the art of `n` looks only at the names, so a symbol that holds
-/// itself ends.
+/// draws none. A graphic or map on a curved surface, a wall or a bevel counts wherever its offset puts it.
+/// The document crate asks while it places symbol art, and the answer decides how many pieces the
+/// placement makes, so it does not depend on what the limits of that placement have left. Each evaluation
+/// keeps its own limits. A call made while another one resolves the art of `n` looks only at the names, so
+/// a symbol that holds itself ends.
 pub fn draws_mapped_symbols(doc: &Document, n: &Node) -> bool {
     thread_local! {
         static RUNNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };

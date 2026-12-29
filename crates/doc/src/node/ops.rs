@@ -10,7 +10,7 @@ use crate::brush_room::Reshaping;
 use craft_geom::Vec2;
 
 /// Do `effects` hold a visible 3D effect?
-fn three_d(effects: &[crate::Effect]) -> bool {
+pub(crate) fn three_d(effects: &[crate::Effect]) -> bool {
     effects.iter().any(|e| e.visible && e.id.starts_with("threeD."))
 }
 

@@ -683,6 +683,18 @@ fn an_object_draws_mapped_symbols_only_where_its_effect_draws_them() {
             assert_eq!(crate::shown_graphic_symbols(&d, &n), ["Mark"]);
         }
     }
+    // On a curved surface or a wall, a graphic or map counts wherever its offset puts it.
+    let off = json!([{"symbol": "Mark", "x": 1000}]);
+    let cases = [
+        (CLASSIC_REVOLVE, json!({"mapArt": [{"surface": 1, "symbol": "Mark", "x": 1000}]})),
+        (crate::REVOLVE, json!({"graphics": off})),
+        (crate::INFLATE, json!({"volume": 50, "graphics": off})),
+        (crate::EXTRUDE, json!({"rotationX": -30, "rotationY": -40, "graphics": [{"symbol": "Mark", "x": 1000, "face": "side"}]})),
+    ];
+    for (id, params) in cases {
+        let n = object(id, params);
+        assert!(crate::draws_mapped_symbols(&d, &n), "{id} {}", n.appearance.effects[0].params);
+    }
     let mut hidden = front();
     hidden.appearance.effects[0].visible = false;
     assert!(!crate::draws_mapped_symbols(&d, &hidden), "a hidden effect");
