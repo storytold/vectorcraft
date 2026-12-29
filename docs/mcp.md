@@ -13266,7 +13266,7 @@ clips, it reads only what shows inside the clipping path or the mask art, and a 
 marquee touches is read whole. The symbol instances read place at most 16,000,000 objects in all, as on the canvas,
 and an instance whose art would pass that is left out. Clipping visibility checks share a limit of 4,000,000 path
 elements, including bounding-box rejection and filled geometry. Artwork whose visibility cannot be checked within
-that limit is left out; `clipWorkLimited` is true and the dialog reports that the theme is incomplete.
+that limit, or whose clipping paths cross too often to combine, is left out; `clipWorkLimited` is true and the dialog reports that the theme is incomplete.
 The pixels read inside clip groups are tested against at most
 4,000,000 clipping-path elements in all; the picks of an image inside clip groups that would pass that are left out. Hidden or fully transparent objects and fill or stroke items are left out, and locked
 objects are read. Template layers are read unless `hideTemplates` is true (default false), which leaves them out, in
@@ -21178,7 +21178,7 @@ be placed linked" and change nothing. The plates are read from the file (`%%Plat
 from the plate files it names (`%%PlateFile: (name) EPS Local file`, and the `%%CyanPlate:`, `%%MagentaPlate:`,
 `%%YellowPlate:` and `%%BlackPlate:` comments of DCS 1.0), which are looked for by file name in the DCS file's folder.
 Each plate is the one image its program draws, and a dark pixel is ink; a plate program that draws more than one
-image, art besides its image, or its image through a clipping path is an error naming the plate. Each spot plate adds a spot swatch (when
+image, art besides its image, or its image through a clipping path is an error naming the plate. Clipping paths around the composite that cross too often to combine are an error too. Each spot plate adds a spot swatch (when
 the file is placed, and when `links.update` or `links.relink` reads it) in the
 CMYK values of the file's `%%CMYKCustomColor:` comment (else `%%RGBCustomColor:`; black, with a warning, when the file
 gives neither). A swatch of the same name that the document already has is kept, with a warning (in `warnings` of

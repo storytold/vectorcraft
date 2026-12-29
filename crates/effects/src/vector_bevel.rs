@@ -372,8 +372,11 @@ fn build_bevel_nodes(source: &Node, path: &PathData, rule: FillRule, flat_paint:
     // same-winding nested contours survive `offset_path` (which treats closed subpaths as NonZero).
     let region = if rule == FillRule::EvenOdd {
         let empty = PathData::new(vec![]);
-        let r = craft_pathops::boolean(path, FillRule::EvenOdd, &empty, FillRule::NonZero, BoolOp::Union);
-        if r.subpaths.is_empty() { path.clone() } else { r }
+        // A path that crosses itself too often to resolve is beveled as it is.
+        match craft_pathops::try_boolean(path, FillRule::EvenOdd, &empty, FillRule::NonZero, BoolOp::Union, craft_pathops::DEFAULT_PRECISION) {
+            Ok(r) if !r.subpaths.is_empty() => r,
+            _ => path.clone(),
+        }
     } else {
         path.clone()
     };

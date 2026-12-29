@@ -390,6 +390,42 @@ const ROWS: &[Row] = &[
         ],
         older: &[],
     },
+    Row {
+        calls: &[
+            "vectorcraft_engine::cmd::links::LinkBase::default",
+            "vectorcraft_engine::cmd::fileio::encode",
+            "vectorcraft_engine::cmd::fileio::encode::encode",
+            "vectorcraft_engine::cmd::fileio::encode_all",
+            "vectorcraft_engine::cmd::fileio::encode::encode_all",
+            "vectorcraft_engine::cmd::fileio::encode_with_notes",
+            "vectorcraft_engine::cmd::fileio::encode::encode_with_notes",
+            "vectorcraft_engine::cmd::fileio::encode_with_warnings",
+            "vectorcraft_engine::cmd::fileio::encode::encode_with_warnings",
+            "vectorcraft_engine::cmd::fileio::pdf::encode",
+        ],
+        within: &["crates/engine/src/", "crates/ui-egui/src/", "crates/ui-dialogs/src/", "apps/"],
+        tests: false,
+        instead: "`LinkBase::of(st)`, or `LinkBase::file(path)` for a file that is not open, with an encoder that takes a base, such as `encode_all_with_base`",
+        reason: "a linked file is then not looked for beside the document, and the output gets its preview",
+        keeps: &[
+            Keep { file: "crates/engine/src/cmd/fileio/encode.rs", function: "encode", why: "it is for a document with no file" },
+            Keep { file: "crates/engine/src/cmd/fileio/encode.rs", function: "encode_all", why: "it is for a document with no file" },
+            Keep { file: "crates/engine/src/cmd/fileio/encode.rs", function: "encode_with_notes", why: "it is for a document with no file" },
+            Keep { file: "crates/engine/src/cmd/fileio/encode.rs", function: "encode_with_warnings", why: "it is for a document with no file" },
+            Keep { file: "crates/engine/src/cmd/fileio/pdf.rs", function: "encode", why: "it is for a document with no file" },
+            Keep {
+                file: "crates/engine/src/cmd/fileio/pdfimport.rs",
+                function: "thumbnail",
+                why: "the art of an imported file holds no link to a file beside it",
+            },
+            Keep {
+                file: "crates/engine/src/cmd/links.rs",
+                function: "files_linked",
+                why: "it lists the files found from the document and those found without it",
+            },
+        ],
+        older: &[Older { file: "crates/engine/src/cmd/place/document.rs", function: "with_placed_files_of", places: 1 }],
+    },
 ];
 
 /// The captions that were placed by hand before their row.
@@ -1169,6 +1205,37 @@ mod tests {
         assert_eq!(told(FILE, crops), [(5, "vectorcraft_engine::cmd::fileio::export::all_crops")]);
         let shared = "fn cut_out(doc: &Document) -> Document {\n    with_single_artboard(cut_to_layers(doc, enclosed(doc)))\n}\n";
         assert_eq!(told(FILE, shared), [(0, ""); 0]);
+    }
+
+    /// An encoder without a base looks for a linked file by its own path only, and not beside the document.
+    #[test]
+    fn an_encoder_without_the_place_of_the_document_is_reported() {
+        const FILE: &str = "crates/engine/src/cmd/fileio/export.rs";
+        const DIALOG: &str = "crates/ui-egui/src/dialogs/save.rs";
+        const OF_FILEIO: &str = "vectorcraft_engine::cmd::fileio::encode_all";
+        const BASE: &str = "vectorcraft_engine::cmd::links::LinkBase::default";
+        let told = |path: &str, src: &str| -> Vec<(usize, &str)> {
+            let found = direct_calls(super::ROWS, path, src, &[]);
+            found.iter().filter(|direct| !direct.is_kept(super::ROWS)).map(|direct| (direct.line, direct.call)).collect()
+        };
+        for (path, src, call) in [
+            (FILE, "fn export(doc: &Document) {\n    super::encode_all(doc, ID, P);\n}\n", OF_FILEIO),
+            (DIALOG, "fn export(doc: &Document) {\n    vectorcraft_engine::cmd::fileio::encode_all(doc, ID, P);\n}\n", OF_FILEIO),
+            (DIALOG, "use vectorcraft_engine::cmd::fileio;\nfn export(doc: &Document) { fileio::encode_all(doc, ID, P); }\n", OF_FILEIO),
+            (FILE, "fn export(doc: &Document) {\n    super::pdf::encode(C, doc, P);\n}\n", "vectorcraft_engine::cmd::fileio::pdf::encode"),
+            (FILE, "use super::super::links::LinkBase;\nfn export(doc: &Document) { with_base(doc, LinkBase::default()); }\n", BASE),
+        ] {
+            assert_eq!(told(path, src), [(2, call)], "{src}");
+        }
+        let with_base =
+            "use super::super::links::LinkBase;\nfn export(st: &DocState) {\n    super::encode_all_with_base(&st.doc, ID, P, LinkBase::of(st));\n}\n";
+        let own = "fn encode(doc: &Document) {}\nfn export(doc: &Document) {\n    encode(doc);\n    super::encode::anti_alias(P);\n    super::dxf::encode(doc);\n}\n";
+        let kept =
+            "use super::super::links::LinkBase;\nfn encode_all(doc: &Document) {\n    encode_all_with_base(doc, ID, P, LinkBase::default());\n}\n";
+        assert_eq!(told(FILE, with_base), [(0, ""); 0]);
+        assert_eq!(told(FILE, own), [(0, ""); 0], "the encoders of single formats take no base or need one");
+        assert_eq!(told("crates/engine/src/cmd/fileio/encode.rs", kept), [(0, ""); 0]);
+        assert_eq!(told(FILE, kept), [(3, BASE)], "only the encoder of that name in its own file is kept");
     }
 
     #[test]

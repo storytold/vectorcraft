@@ -572,6 +572,7 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
             (id, layer_insert_index)
         };
         let new = d.keep_template_sources(&[id], |d| -> Result<Vec<NodeId>> {
+            // test-lint: allow unsettled-members the objects leave a layer, or a group whose text wrap `group_members` gives them
             let removed = d.remove_many(&ids)?;
             let originals = if group {
                 d.remove(id)?;
