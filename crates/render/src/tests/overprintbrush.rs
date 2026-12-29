@@ -175,7 +175,7 @@ fn a_fill_of_the_group_in_overprinting_brush_art_leaves_the_inks_below_it() {
     };
     let in_half = |n: Node| half(Node::group(NodeId(908), vec![Arc::new(half(n))]));
     type Change<'a> = &'a dyn Fn(Node) -> Node;
-    let cases: [(&str, Change, f64); 3] = [("see-through", &half, 50.0), ("masked", &masked, 100.0), ("in a see-through group", &in_half, 25.0)];
+    let cases: [(&str, Change, f64); _] = [("see-through", &half, 50.0), ("masked", &masked, 100.0), ("in a see-through group", &in_half, 25.0)];
     for (what, change, yellow) in cases {
         let only_fill = |mut n: Node| {
             for member in n.children_mut().unwrap() {
@@ -241,7 +241,7 @@ fn art_drawn_apart_in_overprinting_brush_art_leaves_the_inks_below_it() {
     let offset = || Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 1}), visible: true };
     // What draws an object, or a group around it, apart from what is below.
     type Change<'a> = &'a dyn Fn(&mut Node);
-    let apart: [(&str, Change); 8] = [
+    let apart: [(&str, Change); _] = [
         ("as it is", &|_| {}),
         ("see-through", &|n| n.opacity = 0.5),
         ("masked", &|n| n.extras_mut().mask = Some(Box::new(OpacityMask::new(wide(910, Paint::solid(Color::WHITE)), true)))),
