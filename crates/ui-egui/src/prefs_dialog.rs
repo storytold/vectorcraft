@@ -919,11 +919,7 @@ pub(crate) fn save_switch(app: &mut VectorcraftApp, key: &str, on: bool) -> Resu
 fn default_ui_fields(ui: &crate::UiState) -> [(&'static str, bool); 3] {
     let first = crate::UiState::default();
     let task_bar = crate::workspaces::saved_task_bar(ui);
-    [
-        ("__smartGuides", first.view.smart_guides),
-        ("__snapToGrid", first.view.snap_to_grid),
-        ("__taskBar", task_bar),
-    ]
+    [("__smartGuides", first.view.smart_guides), ("__snapToGrid", first.view.snap_to_grid), ("__taskBar", task_bar)]
 }
 
 /// After `prefs.reset`, alone or as a batch step, of every category or of one: the UI-only rows ([`UI_FIELDS`]) and
