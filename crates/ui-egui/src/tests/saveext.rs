@@ -256,6 +256,37 @@ fn assert_asks_about_a_file_created_meanwhile(tag: &str, cmd: &str, typed: &str,
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The save panel closed while no file was at the name it answered, and one is there when the app takes the
+/// answer: a question asks before it is replaced. Cancel leaves the file, and OK replaces it. A panel that found
+/// the file asked about it itself.
+#[test]
+fn a_file_created_after_the_save_panel_closed_is_asked_about() {
+    let cases = [
+        ("file.saveCopy", json!({"format": "svg", "svg": {}}), "Late.svg"),
+        ("document.exportForOffice", json!({"ppi": 72}), "Late.png"),
+        ("shortcuts.exportText", json!({"format": "text"}), "Late.txt"),
+    ];
+    for (cmd, params, name) in cases {
+        for (unasked, proceed) in [(true, false), (true, true), (false, true)] {
+            let (mut app, held, dir) = on_disk("after-panel");
+            let picker = if unasked { picks::scripted_unasked(&mut app) } else { held };
+            let path = in_dir(&dir, name);
+            std::fs::write(&path, b"another program's file").unwrap();
+            save_with(&mut app, &picker, cmd, params.clone(), (&path, None));
+            crate::background::wait_all(&mut app);
+            assert_eq!(replace_asked(&app).as_deref(), unasked.then_some(name), "{cmd}: {}", app.ui.status);
+            if unasked {
+                assert_eq!(std::fs::read(&path).unwrap(), b"another program's file", "{cmd}: nothing replaces it while it asks");
+                answer_replace(&mut app, proceed);
+                crate::background::wait_all(&mut app);
+            }
+            assert!(!app.any_dialog_open(), "{cmd}: the answer asks nothing more");
+            assert_eq!(std::fs::read(&path).unwrap() == b"another program's file", !proceed, "{cmd}");
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+}
+
 #[test]
 fn an_export_asks_about_a_file_created_while_its_options_are_open() {
     assert_asks_about_a_file_created_meanwhile("meanwhile-export", "document.exportSelection", "card.png", false);

@@ -969,7 +969,10 @@ fn ask_path(app: &mut VectorcraftApp, host: &craft::ui::shell::WindowDialogs, id
 
 /// Gives the dialog `id` the path its request `key` asked for.
 fn answer_path(app: &mut VectorcraftApp, id: DialogId, key: &str, path: PathBuf) {
-    let approved = !io::is_web(app) && path.to_str().is_some_and(|path| app.services.exists.as_ref().is_some_and(|exists| exists(path)));
+    // The panel asked about a file that was there when it closed.
+    let approved = !io::is_web(app)
+        && !app.file_asks.unasked()
+        && path.to_str().is_some_and(|path| app.services.exists.as_ref().is_some_and(|exists| exists(path)));
     app.web_export.panel = Some((path.clone(), approved));
     if let Some(host) = app.dialogs() {
         app.web_export.answered = host.with(|h| h.get_mut_by_id::<HostedSaveForWeb>(id).map(|d| d.answer_path(key, path))).is_some();

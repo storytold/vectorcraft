@@ -5461,9 +5461,9 @@ and `assets.settings.set` check the rows and settings they are given.
 In the desktop app, `file.exportForScreens` and the Asset Export panel's Export ask before they replace files that are in
 the folder, and `file.saveForWeb` before it replaces output files other than the file confirmed by the save panel.
 The reply is `{"pending": "replaceFiles"}`. A collision found before writing leaves every output untouched; a collision during the final writes preserves the colliding file and explains that Cancel skips only the remaining files (`replaceFiles` in
-[control-protocol.md](control-protocol.md)). Save As, Save a Copy and Export ask the same question when another program
-has created the file named in the save panel since the panel closed, and a save or `file.exportAs` that writes several
-files when one of them appears while it writes. A save that stopped at such a file writes every file again on OK, and asks
+[control-protocol.md](control-protocol.md)). Every save and export through a save panel asks before it replaces a file
+that another program has created at the picked name since the panel closed, and a save or `file.exportAs` that writes several
+files asks when one of them appears while it writes. A save that stopped at such a file writes every file again on OK, and asks
 once more about a finished one that has changed meanwhile. A file that appears after the last check, right before it would
 be written, is kept, and the save or export fails with an error instead of asking; files written before it stay. On a
 volume without hard links the save first creates an empty file at the name; what another program puts there in the moment
@@ -16396,7 +16396,9 @@ stop needing it once they have replaced the file, and `file.revert` decides it a
 the file the document was opened from and the file a revert reads each need it, until a save has replaced that one. A
 document keeps 100 such files besides the first. With more, every other file that is there needs it until a save replaces it.
 For these three commands, `acknowledgeLoss` can also be a list of up to 2,000 paths, which accepts the loss of those files
-alone, for a save that writes a file per artboard. Give the real path of each refused file, absolute and without links or
+alone, for a save that writes a file per artboard. When such a save would replace a file the document was read from beside
+the saved path, the desktop app asks (`{"pending": "replaceFiles"}`) and says what replacing it loses; OK accepts that
+loss, and Cancel writes nothing. Give the real path of each refused file, absolute and without links or
 `..` (on Windows in its extended form, such as `\\?\C:\art.svg`). The refusal can name the file by another path. The
 real path of another hard link to the file counts too, and any other spelling does not.
 

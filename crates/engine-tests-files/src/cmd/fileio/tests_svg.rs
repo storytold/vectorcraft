@@ -198,6 +198,40 @@ fn several_artboards_write_one_file_each() {
 }
 
 #[test]
+fn save_check_identifies_generated_images_left_untouched() {
+    let mut s = image_session();
+    let dir = tmp_dir("save-linked-check");
+    let path = dir.join("pic.svg").to_string_lossy().into_owned();
+    let params = json!({"path": path, "images": "link"});
+    let saved = s.execute("file.saveCopy", &params).unwrap();
+    let linked = saved["linked"][0].as_str().unwrap();
+    let plan = save_plan(&s, SaveMode::Copy, &params).unwrap();
+    let job = save_job(&mut s, plan).unwrap();
+
+    let check = |expected_untouched: &[usize]| {
+        let reply = job
+            .write_unless_with_content_names(
+                |paths, content_named, untouched| {
+                    assert_eq!(paths, &[path.as_str(), linked]);
+                    assert_eq!(&paths[content_named], &[linked]);
+                    assert_eq!(untouched, expected_untouched);
+                    Some(json!("checked"))
+                },
+                |_, _| panic!("the check stops the save"),
+            )
+            .unwrap();
+        assert_eq!(reply, json!("checked"));
+    };
+
+    check(&[1]);
+    let mut changed = std::fs::read(linked).unwrap();
+    changed[0] ^= 1;
+    std::fs::write(linked, changed).unwrap();
+    check(&[]);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
 fn linked_images_are_written_next_to_the_svg() {
     let mut s = image_session();
     let dir = tmp_dir("linked");

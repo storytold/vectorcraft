@@ -1610,23 +1610,23 @@ impl SaveJob {
     /// linked?: [{name, dataBase64}]}`; with one → `{path, format, bytes, warnings, files?:
     /// [path…], linked?: [path…]}`.
     pub fn write(&self, write: impl FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
-        self.write_unless(|_| None, write)
+        self.write_unless(|_, _| None, write)
     }
 
-    /// [`SaveJob::write`], once `stop` has seen the paths of every file it writes to a path, in
-    /// order: when `stop` returns a value, nothing is written and that value is returned. When a
-    /// save writes several files and the file access in force refuses one, none is written. Work
-    /// canceled ([`crate::cancel`]) before the first file is written returns
-    /// [`crate::EngineError::Cancelled`] and writes nothing; once the first file is written, the
-    /// others are written too.
-    pub fn write_unless(&self, stop: impl FnOnce(&[&str]) -> Option<Value>, write: impl FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
-        self.write_unless_with_content_names(|paths, _| stop(paths), write)
+    /// [`SaveJob::write`], once `stop` has seen the planned paths in order and the ascending
+    /// indices of files left untouched. When `stop` returns a value, no files are written and
+    /// that value is returned. If file access refuses any write in a multi-file save, none is
+    /// written. Canceling ([`crate::cancel`]) before the first write returns
+    /// [`crate::EngineError::Cancelled`] without writing any files. Once the first file is written,
+    /// the save writes the rest.
+    pub fn write_unless(&self, stop: impl FnOnce(&[&str], &[usize]) -> Option<Value>, write: impl FnMut(&str, &[u8]) -> Result<()>) -> Result<Value> {
+        self.write_unless_with_content_names(|paths, _, untouched| stop(paths, untouched), write)
     }
 
-    /// [`Self::write_unless`] with the range of paths whose names come from their content.
+    /// [`Self::write_unless`] with the range of content-named paths as the second callback argument.
     pub fn write_unless_with_content_names(
         &self,
-        stop: impl FnOnce(&[&str], Range<usize>) -> Option<Value>,
+        stop: impl FnOnce(&[&str], Range<usize>, &[usize]) -> Option<Value>,
         mut write: impl FnMut(&str, &[u8]) -> Result<()>,
     ) -> Result<Value> {
         self.written.lock().unwrap_or_else(PoisonError::into_inner).clear();
@@ -1650,16 +1650,23 @@ impl SaveJob {
         let content_named = enc.files.len()..enc.files.len() + generated;
         // A generated image is named after its bytes: a file by its name that holds them already is
         // left as it is.
-        let writes: Vec<_> =
-            files.iter().enumerate().filter(|(i, (p, bytes))| !(content_named.contains(i) && super::export_names::holds_bytes(p, bytes))).collect();
+        let mut writes = Vec::new();
+        let mut untouched = Vec::new();
+        for (i, file @ (p, bytes)) in files.iter().enumerate() {
+            if content_named.contains(&i) && super::export_names::holds_bytes(p, bytes) {
+                untouched.push(i);
+            } else {
+                writes.push((i, file));
+            }
+        }
+        if let Some(stopped) = stop(&files.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), content_named.clone(), &untouched) {
+            return Ok(stopped);
+        }
         if let Some(source) = &plan.lossy_source {
             for (_, (p, _)) in &writes {
                 super::check_files_not_lossy_overwrite(source, [p.as_str()], plan.mode.command())
                     .map_err(|e| if self.redact_paths { super::access::naming_in_error(e, p) } else { e })?;
             }
-        }
-        if let Some(stopped) = stop(&files.iter().map(|(p, _)| p.as_str()).collect::<Vec<_>>(), content_named.clone()) {
-            return Ok(stopped);
         }
         // Every path is checked against the file access in force, and as a write target, before
         // the first file is written. A refused file, or a folder at a file's path, is not handed to
@@ -1731,19 +1738,17 @@ impl SaveJob {
     /// [`crate::EngineError::Cancelled`]: the filler fails, so `stream` keeps the file as it was
     /// (the atomic writer checks once more before it puts the file in place).
     pub fn write_streamed(&self, stream: StreamWrite) -> Result<Value> {
-        self.write_streamed_unless(|_, _| None, stream)
+        self.write_streamed_unless(|_, _, _| None, stream)
     }
 
-    /// [`SaveJob::write_streamed`], once `stop` has seen the paths of every file it writes to a path
-    /// and the range of those named after their content: when `stop` returns a value, nothing is
-    /// written and that value is returned.
-    fn write_streamed_unless(&self, stop: impl FnOnce(&[&str], Range<usize>) -> Option<Value>, stream: StreamWrite) -> Result<Value> {
+    /// [`SaveJob::write_streamed`] with the same check as [`Self::write_unless_with_content_names`].
+    fn write_streamed_unless(&self, stop: impl FnOnce(&[&str], Range<usize>, &[usize]) -> Option<Value>, stream: StreamWrite) -> Result<Value> {
         let (Some(path), true) = (&self.plan.path, self.streams()) else {
             return self.write_unless_with_content_names(stop, |p, b| stream(p, &mut |w| w.write_all(b)));
         };
         self.written.lock().unwrap_or_else(PoisonError::into_inner).clear();
         crate::cancel::check()?;
-        if let Some(stopped) = stop(&[path.as_str()], Range::default()) {
+        if let Some(stopped) = stop(&[path.as_str()], Range::default(), &[]) {
             return Ok(stopped);
         }
         let (cmd, f) = (self.plan.mode.command(), self.plan.format);
@@ -1943,7 +1948,7 @@ fn save(s: &mut Session, mode: SaveMode, p: &Value) -> Result<Value> {
     if saves_library_graphic(s, mode, p) {
         return save_to_library(s);
     }
-    save_unless(s, mode, p, |_, _| None, &mut |_| ())
+    save_unless(s, mode, p, |_, _, _| None, &mut |_| ())
 }
 
 /// What [`save_to_new_names`] fails with when it wrote some of a copy's files before it found the
@@ -1970,7 +1975,7 @@ fn save_to_new_names_after(
 ) -> Result<Option<Value>> {
     let names = super::NewNames::default();
     let (mut noted, mut stopped) = (0, false);
-    let stop = |paths: &[&str], content_named: Range<usize>| {
+    let stop = |paths: &[&str], content_named: Range<usize>, _: &[usize]| {
         let own: Vec<&str> = paths.iter().enumerate().filter(|(i, _)| !content_named.contains(i)).map(|(_, path)| *path).collect();
         if own.iter().any(|path| taken(path)) {
             stopped = true;
@@ -2016,7 +2021,7 @@ fn save_unless(
     s: &mut Session,
     mode: SaveMode,
     p: &Value,
-    stop: impl FnOnce(&[&str], Range<usize>) -> Option<Value>,
+    stop: impl FnOnce(&[&str], Range<usize>, &[usize]) -> Option<Value>,
     before_write: &mut dyn FnMut(&str),
 ) -> Result<Value> {
     let plan = save_plan(s, mode, p)?;
@@ -2042,7 +2047,7 @@ fn save_unless(
         Ok(())
     };
     let mut stopped = false;
-    let stop = |paths: &[&str], content_named: Range<usize>| stop(paths, content_named).inspect(|_| stopped = true);
+    let stop = |paths: &[&str], content_named: Range<usize>, untouched: &[usize]| stop(paths, content_named, untouched).inspect(|_| stopped = true);
     let mut out = job.write_streamed_unless(stop, &mut write)?;
     if stopped {
         return Ok(out);
