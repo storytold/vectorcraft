@@ -249,8 +249,8 @@ fn read_shared_type(st: &DocState) -> Option<SharedType> {
 /// What the panel shows for the document, the tool in use and the selection.
 pub(crate) fn lines(app: &mut VectorcraftApp, ctx: &egui::Context) -> InfoLines {
     let options = !app.ui.info_hide_options;
-    // W and H match Transform. With Show Options, D and A are measured from the turned box's center.
-    let size = app.selection_box().zip(app.selection_page_box()).map(|(turned, page)| (page.rect.width(), page.rect.height(), turned.center()));
+    // W and H match Transform. With Show Options, D and A are measured from the center of the bounding box as shown.
+    let size = app.selection_box().zip(app.selection_page_box()).map(|(shown, page)| (page.rect.width(), page.rect.height(), shown.center()));
     let readout = app.session.tool_readout();
     let rows = Rows::of(&Shown {
         units: app.session.general_unit(),

@@ -16,7 +16,9 @@ use vectorcraft_doc::{AppearanceItem, Document, GraphDesign, Node, NodeId, NodeK
 use vectorcraft_render::effects;
 
 use crate::cmd::effectcmd::has_seeded_frame;
-use crate::cmd::flatten::{Clips, LayersShow, LiveClipWork, clips_by, holds_graphics, in_clipping_path, needs_graphics_art, outline_text_in_place};
+use crate::cmd::flatten::{
+    Clips, LayersShow, LiveClipWork, clips_by, holds_graphics, in_clipping_path, needs_graphics_art, outline_text_in_place, painted_clipping_piece,
+};
 use crate::cmd::graph::holds_total;
 
 /// The paths, in a symbol's art, of the objects that an instance changes, each with whether one
@@ -104,7 +106,10 @@ struct Type {
     reshaped: Option<NodeId>,
     /// It has shape effects or is on a perspective plane, which its region in a clipping path holds.
     shaped: bool,
-    /// It would draw another way as outlines, wherever it stands.
+    /// Its character strokes, pattern paints or inline graphics would draw another way as outlines.
+    repaints: bool,
+    /// It would draw another way as outlines, wherever it stands: it [`Self::repaints`], or for another
+    /// reason.
     differs: bool,
     /// It holds the total of a column design.
     total: bool,
@@ -312,12 +317,17 @@ impl TypeOutliner {
     /// among them that stayed type, as past the limit on their art.
     fn outline(&mut self, doc: &mut Document, texts: &[NodeId]) -> HashSet<NodeId> {
         let mut stayed = HashSet::new();
+        let outlined: HashSet<_> = texts.iter().copied().collect();
         for text in texts {
-            let stays = match outline_text_in_place(doc, *text, &mut self.work, &|_| {}) {
+            let stays = match outline_text_in_place(doc, *text, &mut self.work, &|id| outlined.contains(&id), &|_| {}) {
                 // Type with inline graphics past the limit on their art, which draws another way with
                 // instances of them: what clipping type paints, or the type itself.
                 Ok(Some(out)) => out.painted.iter().any(holds_graphics),
-                Ok(None) => doc.node(*text).is_some_and(holds_graphics),
+                Ok(None) => {
+                    let left = doc.node(*text);
+                    self.held |= left.is_some_and(is_type) && painted_clipping_piece(doc, *text);
+                    left.is_some_and(holds_graphics)
+                }
                 Err(_) => {
                     self.too_many = true;
                     false
@@ -365,8 +375,9 @@ impl TypeOutliner {
                 || match clips {
                     // Type in a clipping path, other than the path itself, becomes the region that it or
                     // the live object there clips to, which paints nothing. What fits the box of the type
-                    // inside that object is in the region.
-                    Clips::Part { .. } => outside(t.fitted),
+                    // inside that object is in the region. Type that paints there also becomes outlines
+                    // beside the region, which draw as those of other type do.
+                    Clips::Part { .. } => outside(t.fitted) || (t.repaints && paints_beside_region(doc, t.id)),
                     _ => t.differs || t.fitted.is_some(),
                 };
             !(differs || t.total || painted.contains(&t.id) || moves_parts || spaces_copies)
@@ -583,9 +594,10 @@ impl Regions {
 /// [`clips_by`] gives that object as its `live`, found without a lookup by id. `clips` tells that `nodes`
 /// are the members of a clip group or clipping layer, and `part` that they are in a clipping path.
 fn clipping_lives(nodes: &[Arc<Node>], clips: bool, part: bool, out: &mut Vec<Vec<NodeId>>) {
+    let clip_at = if clips { vectorcraft_doc::clipping_path_in(nodes) } else { None };
     for (i, n) in nodes.iter().enumerate() {
         // A clip group clips by its clipping path alone, also in another clipping path.
-        let part = if clips { i == 0 } else { part };
+        let part = clip_at.map_or(part, |at| at == i);
         if part && is_live(n) {
             let mut types = vec![];
             n.walk(&mut |c| types.extend(is_type(c).then_some(c.id)));
@@ -615,7 +627,8 @@ struct Wraps {
     /// The area type that can go around objects with a text wrap, that of layers and groups, bottom
     /// first.
     flows: Vec<NodeId>,
-    /// The type that shapes a text wrap, each with the part of `flows` below the wrap in its layer.
+    /// The type that shapes a text wrap, each with the part of `flows` below the wrap in its layer or
+    /// in the innermost group around it that has a text wrap.
     /// Objects of a file can share an id, so an id can be here more than once.
     shaping: Vec<(NodeId, Range<usize>)>,
 }
@@ -636,10 +649,16 @@ impl Wraps {
         wraps
     }
 
-    /// Add those of `n`, in a layer whose area type starts at `first`.
+    /// Add those of `n`, in a layer or a group with a text wrap whose area type starts at `first`.
     fn add(&mut self, n: &Node, first: usize) {
         if n.extras().wrap.is_some() && !n.is_layer() {
             self.shape(n, first);
+            // Area type in a group with a text wrap goes around the objects of the group, and the type
+            // below the group goes around the group alone.
+            if let NodeKind::Group { children, .. } = &n.kind {
+                let inside = self.flows.len();
+                children.iter().for_each(|c| self.add(c, inside));
+            }
             return;
         }
         match &n.kind {
@@ -654,7 +673,7 @@ impl Wraps {
     fn shape(&mut self, n: &Node, first: usize) {
         match &n.kind {
             NodeKind::Group { children, clip: false } => children.iter().for_each(|c| self.shape(c, first)),
-            NodeKind::Group { children, clip: true } => children.first().into_iter().for_each(|c| self.shape(c, first)),
+            NodeKind::Group { clip: true, .. } => n.clipping_path().into_iter().for_each(|c| self.shape(c, first)),
             _ => {
                 let below = first..self.flows.len();
                 n.walk(&mut |c| {
@@ -692,6 +711,49 @@ fn holds(doc: &Document, holder: NodeId, id: NodeId) -> bool {
     doc.ancestry(id).is_some_and(|around| around.contains(&holder))
 }
 
+/// Whether type `id` of `doc` is in a clipping path that paints as its type does, and paints there, shown
+/// or hidden. What it paints then becomes outlines of its own beside the region. Type in a clip group or
+/// layer within the clipping path gives only its shape, unless that object has fills or strokes of its
+/// own for which the clipping path paints it whole, with the type in it that paints ([`paints_in`]).
+fn paints_beside_region(doc: &Document, id: NodeId) -> bool {
+    let Clips::Part { holder, live: None } = clips_by(doc, id) else { return false };
+    if !painted_clipping_piece(doc, id) || !doc.node(id).is_some_and(Node::paints_as_clip) {
+        return false;
+    }
+    let around = doc.ancestry(id).unwrap_or_default();
+    let within = around.iter().skip_while(|a| **a != holder).skip(1).filter(|a| **a != id);
+    let plain = |n: &Node| matches!(n.kind, NodeKind::Group { clip: false, .. });
+    let Some(whole) = within.filter_map(|a| doc.node(*a)).find(|n| !plain(n)) else { return true };
+    if whole.appearance.items.is_empty() {
+        return false;
+    }
+    let Some(paint) = doc.node(holder).and_then(Node::clipping_path).map(|clip| clip.clip_paint()) else { return false };
+    let mut searched = HashSet::new();
+    paint.fill.iter().chain(&paint.stroke).any(|piece| paints_in(piece, id, &mut searched))
+}
+
+/// Whether `n`, art that is drawn, draws object `id` as `n` or in it. Of the clipping path of a clip
+/// group or layer it draws only what that paints ([`Node::clip_paint`]): the rest gives only a region.
+/// The fills and the strokes of a clipping path hold the same clip groups and layers, so each is searched
+/// once: `searched` names those without `id`.
+pub(super) fn paints_in(n: &Node, id: NodeId, searched: &mut HashSet<NodeId>) -> bool {
+    if n.id == id {
+        return true;
+    }
+    let clip = n.clipping_path_index();
+    if clip.is_some() && !searched.insert(n.id) {
+        return false;
+    }
+    n.children().into_iter().flatten().enumerate().any(|(i, c)| {
+        if Some(i) == clip {
+            let paint = c.clip_paint();
+            paint.fill.iter().chain(&paint.stroke).any(|piece| paints_in(piece, id, searched))
+        } else {
+            paints_in(c, id, searched)
+        }
+    })
+}
+
 /// Add the type of `n` and the objects in it to `out`, opacity masks left out. `around` tells what
 /// `n` is in, and `random` names the symbols with random effects ([`random_symbols`]).
 fn types(n: &Node, around: Around, used: Use, random: &HashSet<String>, out: &mut Vec<Type>) {
@@ -724,13 +786,14 @@ fn types(n: &Node, around: Around, used: Use, random: &HashSet<String>, out: &mu
             fitted: around.fitted,
             reshaped: around.reshaped,
             shaped: on_plane || reshapes,
+            repaints,
             differs: repaints || frame || baked || solid || has_seeded_frame(n) || effects::has_crop_marks(n),
             total: used.totals && holds_total(n),
         });
     }
     // The effects of a fill or stroke work on type as one shape, and on each piece of its outlines
     // (such as those of a run of another color) by itself.
-    let painted_with_effects = |item: &AppearanceItem| effects::paints(item) && item.effects().iter().any(|e| e.visible);
+    let painted_with_effects = |item: &AppearanceItem| effects::draws(item) && item.effects().iter().any(|e| e.visible);
     let fits = n.appearance.has_unplaced_gradient()
         || effects::has_geometry(&n.appearance.effects)
         || effects::has_crop_marks(n)

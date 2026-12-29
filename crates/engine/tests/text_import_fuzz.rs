@@ -713,9 +713,13 @@ fn arb_notes() -> impl Strategy<Value = Notes> {
 struct Headers {
     /// How many characters are left to the main text, and then to the headers and footers.
     split: [prop::sample::Index; 2],
-    /// Each section's properties: whether its first page has its own headers and footers, or None
-    /// for the default ones.
-    sections: Vec<Option<bool>>,
+    /// Each section's properties: whether its first page has its own headers and footers, and the
+    /// Prls of the numbers of its notes; or None for the default ones.
+    sections: Vec<Option<(bool, Vec<u8>)>>,
+    /// `nFibNew`, or 0 for none, and the values the Dop has at 2, 52, 492 and 494: the numbers of the
+    /// document's notes.
+    nfib_new: u16,
+    numbers: [u16; 4],
     /// The CPs the stories start at.
     cps: Vec<u32>,
     /// A CP starts each story of every section, and the last one ends where the stories do.
@@ -737,12 +741,14 @@ impl Headers {
         let headers = self.split[1].index(main - left + 1);
         let boxes = main - left - headers;
         let dwords = |v: &[u32]| v.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>();
-        // The sections, and their properties: a Sepx with sprmSFTitlePage.
+        // The sections, and their properties: a Sepx with sprmSFTitlePage and the notes' numbers.
         let mut sections = dwords(&(0..=self.sections.len() as u32).collect::<Vec<_>>());
-        for title_page in &self.sections {
-            let at = title_page.map_or(u32::MAX, |_| wd.len() as u32);
-            if let Some(on) = title_page {
-                wd.extend([3, 0, 0x0A, 0x30, u8::from(*on)]);
+        for properties in &self.sections {
+            let at = properties.as_ref().map_or(u32::MAX, |_| wd.len() as u32);
+            if let Some((title_page, numbers)) = properties {
+                wd.extend((3 + numbers.len() as u16).to_le_bytes());
+                wd.extend([0x0A, 0x30, u8::from(*title_page)]);
+                wd.extend(numbers);
             }
             sections.extend([&[0; 2][..], &at.to_le_bytes(), &[0; 6]].concat());
         }
@@ -771,7 +777,14 @@ impl Headers {
         put(80, 0);
         put(84, headers as u32);
         put(104, boxes as u32);
-        for (index, part) in [(6, sections), (11, dwords(&cps)), (31, vec![u8::from(self.facing); 4]), (41, anchors), (58, texts)] {
+        // cswNew and nFibNew.
+        put(898, if self.nfib_new == 0 { 0 } else { 2 | (u32::from(self.nfib_new) << 16) });
+        let mut dop = vec![0; 500];
+        dop[0] = u8::from(self.facing);
+        for (at, value) in [2, 52, 492, 494].into_iter().zip(self.numbers) {
+            dop[at..at + 2].copy_from_slice(&value.to_le_bytes());
+        }
+        for (index, part) in [(6, sections), (11, dwords(&cps)), (31, dop), (41, anchors), (58, texts)] {
             put(154 + 8 * index, table.len() as u32);
             put(158 + 8 * index, part.len() as u32);
             table.extend(part);
@@ -781,7 +794,17 @@ impl Headers {
 
 /// Headers and footers of up to three sections, with CPs mostly in order.
 fn arb_headers() -> impl Strategy<Value = Headers> {
-    let sections = prop::collection::vec(prop::option::of(any::<bool>()), 1..4);
+    // Numbers in the formats of the MSONFC or in any, from any number.
+    let format = || prop_oneof![3 => 0u16..0x3C, 1 => any::<u16>()];
+    let prl = prop_oneof![
+        (prop::sample::select(vec![0x303Cu16, 0x303E]), 0u8..4).prop_map(|(sprm, rnc)| [&sprm.to_le_bytes()[..], &[rnc]].concat()),
+        (prop::sample::select(vec![0x503Fu16, 0x5041]), any::<u16>()).prop_map(|(sprm, n)| [sprm.to_le_bytes(), n.to_le_bytes()].concat()),
+        (prop::sample::select(vec![0x5040u16, 0x5042]), format()).prop_map(|(sprm, nfc)| [sprm.to_le_bytes(), nfc.to_le_bytes()].concat()),
+    ];
+    let numbers = prop::collection::vec(prl, 0..5).prop_map(|prls| prls.concat());
+    let sections = prop::collection::vec(prop::option::of((any::<bool>(), numbers)), 1..4);
+    let document = (prop::sample::select(vec![0u16, 0x00D9, 0x0101]), (any::<[u16; 2]>(), [format(), format()]));
+    let document = document.prop_map(|(nfib_new, ([footnotes, endnotes], [f, e]))| (nfib_new, [footnotes, endnotes, f, e]));
     let stories = (prop::collection::vec(0u32..60, 1..26), prop::bool::weighted(0.8), any::<bool>());
     let box_cps = prop::collection::vec(0u32..30, 1..6).prop_map(|mut cps| {
         cps.sort_unstable();
@@ -791,9 +814,20 @@ fn arb_headers() -> impl Strategy<Value = Headers> {
         cps
     });
     let boxes = (box_cps, prop::collection::vec(0u32..4, 6), prop::collection::vec((0u32..30, 0u32..4), 0..4));
-    (any::<[prop::sample::Index; 2]>(), sections, stories, boxes).prop_map(|(split, sections, (cps, whole, facing), (box_cps, shapes, anchors))| {
-        Headers { split, sections, cps, whole, facing, box_cps, shapes, anchors }
-    })
+    (any::<[prop::sample::Index; 2]>(), (sections, document), stories, boxes).prop_map(
+        |(split, (sections, (nfib_new, numbers)), (cps, whole, facing), (box_cps, shapes, anchors))| Headers {
+            split,
+            sections,
+            nfib_new,
+            numbers,
+            cps,
+            whole,
+            facing,
+            box_cps,
+            shapes,
+            anchors,
+        },
+    )
 }
 
 /// A well-formed paragraph, or a table row of two such paragraphs.
@@ -833,10 +867,28 @@ fn arb_docx_para() -> impl Strategy<Value = String> {
         2 => arb_docx_note_mark(),
         2 => arb_docx_symbol(),
     ];
-    (leaves(), prop::collection::vec((leaves(), inside), 0..6)).prop_map(|(ppr, runs)| {
-        let runs: String = runs.iter().map(|(rpr, inside)| format!("<w:r><w:rPr>{}</w:rPr>{inside}</w:r>", rpr.concat())).collect();
-        format!("<w:p><w:pPr>{}</w:pPr>{runs}</w:p>", ppr.concat())
-    })
+    let inside = inside.prop_recursive(3, 8, 3, arb_docx_forms);
+    let run = prop_oneof![
+        6 => (leaves(), inside).prop_map(|(rpr, inside)| format!("<w:r><w:rPr>{}</w:rPr>{inside}</w:r>", rpr.concat())),
+        1 => arb_docx_forms(arb_docx_leaf().prop_map(|t| format!("<w:r><w:t>{t}</w:t></w:r>"))),
+    ];
+    (leaves(), prop::collection::vec(run, 0..6)).prop_map(|(ppr, runs)| format!("<w:p><w:pPr>{}</w:pPr>{}</w:p>", ppr.concat(), runs.concat()))
+}
+
+/// Alternate content of up to three forms of up to two pieces of `inside`, whose namespaces are read,
+/// aren't read or aren't declared.
+fn arb_docx_forms(inside: impl Strategy<Value = String>) -> impl Strategy<Value = String> {
+    let tag = prop::sample::select(vec![
+        ("Choice", " Requires=\"w16se\""),
+        ("Choice", " Requires=\"wps w16se\""),
+        ("Choice", " Requires=\"none\""),
+        ("Choice", " xmlns:new=\"urn:new\" Requires=\"new\""),
+        ("Choice", ""),
+        ("Fallback", ""),
+    ]);
+    let form =
+        (tag, prop::collection::vec(inside, 0..3)).prop_map(|((tag, attrs), inside)| format!("<mc:{tag}{attrs}>{}</mc:{tag}>", inside.concat()));
+    prop::collection::vec(form, 0..4).prop_map(|forms| format!("<mc:AlternateContent>{}</mc:AlternateContent>", forms.concat()))
 }
 
 /// A reference to a footnote or an endnote that there may be, with or without a mark of its own, or
@@ -851,11 +903,17 @@ fn arb_docx_note_mark() -> impl Strategy<Value = String> {
 }
 
 /// A symbol of a font that is known, in the font table, in neither or without a name, with any code
-/// or one that can't be read.
+/// or one that can't be read, or an extended symbol.
 fn arb_docx_symbol() -> impl Strategy<Value = String> {
     let font = prop::sample::select(vec!["Wingdings", "Marks", "Arial", ""]);
-    let code = prop_oneof![6 => any::<u16>().prop_map(|c| format!("{c:04X}")), 2 => (0x20u8..).prop_map(|c| format!("{c:X}")), 1 => "[0-9G+]{0,6}"];
-    (font, code).prop_map(|(font, code)| format!("<w:sym w:font=\"{font}\" w:char=\"{code}\"/>"))
+    let code = prop_oneof![
+        6 => any::<u16>().prop_map(|c| format!("{c:04X}")),
+        2 => (0x20u8..).prop_map(|c| format!("{c:X}")),
+        1 => "[0-9G+]{0,6}",
+        2 => (0x10000u32..0x120000).prop_map(|c| format!("{c:X}")),
+    ];
+    let name = prop::sample::select(vec![("w", "sym"), ("w16se", "symEx")]);
+    (font, code, name).prop_map(|(font, code, (ns, name))| format!("<{ns}:{name} {ns}:font=\"{font}\" {ns}:char=\"{code}\"/>"))
 }
 
 /// The id of a note, in or out of range.
@@ -952,8 +1010,9 @@ fn arb_docx_bullets() -> impl Strategy<Value = (String, String, String)> {
 /// The relationships of the parts that [`arb_docx_headers`] refers to.
 const DOCX_HEADER_RELS: &str = r#"<Relationship Id="rIdH" Type="header" Target="header1.xml"/><Relationship Id="rIdF" Type="footer" Target="footer1.xml"/><Relationship Id="rIdGone" Type="header" Target="header2.xml"/><Relationship Id="rIdMain" Type="header" Target="document.xml"/>"#;
 
-/// The namespaces of the drawings [`arb_docx_picture`] and [`arb_docx_group`] make.
-const DOCX_PICTURE_NS: &str = r#"xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:wpg="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape""#;
+/// The namespaces of the drawings [`arb_docx_picture`] and [`arb_docx_group`] make, and of extended
+/// symbols.
+const DOCX_PICTURE_NS: &str = r#"xmlns:w16se="http://schemas.microsoft.com/office/word/2015/wordml/symex" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006" xmlns:v="urn:schemas-microsoft-com:vml" xmlns:wpg="http://schemas.microsoft.com/office/word/2010/wordprocessingGroup" xmlns:wps="http://schemas.microsoft.com/office/word/2010/wordprocessingShape""#;
 
 /// The relationships those pictures name: an image, a metafile, a file outside the package and a
 /// compressed metafile.
@@ -977,8 +1036,10 @@ fn drawing_record(instance: u16, kind: u16, body: &[u8]) -> Vec<u8> {
 /// A property of a shape and its value, in or out of range.
 fn arb_doc_property() -> impl Strategy<Value = (u16, i32)> {
     (
-        prop::sample::select(vec![0x4104u16, 0x4104, 0x4104, 0x0004, 0x0100, 0x0101, 0x0102, 0x0103, 0x0106, 0x03BF, 0x4186, 0x410F]),
-        prop::sample::select(vec![0, 1, 0x4000, 0x1_0000, 0x5A_0000, -0x8000, 0x2_0002, i32::MAX, i32::MIN]),
+        prop::sample::select(vec![
+            0x4104u16, 0x4104, 0x4104, 0x0004, 0x0100, 0x0101, 0x0102, 0x0103, 0x0106, 0x03BF, 0x4186, 0x410F, 0x0180, 0x0182, 0x0195, 0x01BF,
+        ]),
+        prop::sample::select(vec![0, 1, 3, 0x4000, 0x1_0000, 0x5A_0000, -0x8000, 0x2_0002, 0x30_0030, i32::MAX, i32::MIN]),
     )
 }
 
@@ -1005,13 +1066,16 @@ fn arb_doc_file() -> impl Strategy<Value = Vec<u8>> {
 }
 
 /// The shape with the identifier `id`, the flags `flags` and `properties`, and a file it holds itself.
+/// Its flags are also the width of its rectangle in a group and of the group it stands for.
 fn doc_shape(id: u32, flags: u8, properties: &[(u16, i32)], held: Option<&[u8]>) -> Vec<u8> {
     let held_property = held.map(|file| (0xC104u16, file.len() as i32));
     let all = properties.iter().copied().chain(held_property);
     let entries: Vec<u8> = all.flat_map(|(id, op)| [&id.to_le_bytes()[..], &op.to_le_bytes()].concat()).collect();
     let table = [&entries[..], held.unwrap_or_default()].concat();
     let shape = drawing_record(75, 0xF00A, &[id, u32::from(flags)].map(u32::to_le_bytes).concat());
-    drawing_record(0, 0xF004, &[shape, drawing_record((entries.len() / 6) as u16, 0xF00B, &table)].concat())
+    let rect = [0, 0, i32::from(flags), 2].map(i32::to_le_bytes).concat();
+    let (units, anchor) = (drawing_record(0, 0xF009, &rect), drawing_record(0, 0xF00F, &rect));
+    drawing_record(0, 0xF004, &[units, shape, drawing_record((entries.len() / 6) as u16, 0xF00B, &table), anchor].concat())
 }
 
 /// The drawing of a [`word97`] document's main text.
@@ -1065,7 +1129,9 @@ fn arb_doc_drawing() -> impl Strategy<Value = DocDrawing> {
     let held = prop::option::weighted(0.2, arb_doc_file());
     let shape = (0u32..4, any::<u8>(), properties, held, prop::bool::weighted(0.2)).prop_map(|(id, flags, properties, held, group)| {
         let shape = doc_shape(id, flags, &properties, held.as_deref());
-        if group { drawing_record(0, 0xF003, &shape) } else { shape }
+        // A group of the shape and a group, both of whose own shapes are the same one.
+        let of = |members: &[u8]| drawing_record(0, 0xF003, &[&shape[..], &shape, members].concat());
+        if group { of(&of(&[])) } else { shape }
     });
     (
         prop::collection::vec(arb_doc_file(), 0..3),

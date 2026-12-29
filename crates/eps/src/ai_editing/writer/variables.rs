@@ -318,7 +318,7 @@ pub(in crate::ai_editing) fn marked_objects(source: &Document, baked: &Document)
     source.walk(|n| {
         let grouped = match &n.kind {
             NodeKind::Text(_) => !threaded.contains(&n.id),
-            _ => vectorcraft_effects::has_crop_marks(n),
+            _ => vectorcraft_effects::has_outer_crop_marks(n),
         };
         if grouped && bindings.contains_key(&n.id) {
             marked.insert(n.id, n);
@@ -366,27 +366,35 @@ impl Writer<'_> {
     /// variables when `n` was written as type (`typed`, see [`Self::typed`]), and graph
     /// variables when `n` was written as a graph (`graphed`, see [`Self::graphed`]). Only layers and
     /// objects of the document's own tree are bound, not copies of them (symbol art, live objects'
-    /// art, opacity masks' art, pattern tiles). In a live envelope's contents only type directly in
+    /// art, opacity masks' art, pattern tiles), and the widened pieces of a bent image written in
+    /// place of them ([`Self::warp_pieces`]). In a live envelope's contents only type directly in
     /// them is, to text variables (not type in a group inside them): the reader binds them to the
     /// type it makes the envelope's contents of again.
     /// An object with Crop Marks is written in a group with its marks: the group has its visibility
     /// variables, and the object in it the others ([`Self::bound_id`]). So is type in a group of its
     /// copies, each of which has the text variables, unless one of them is written as outlines
-    /// ([`Self::note_outlined_copy`]). Type written with an art style is bound on the `%_` lines that
-    /// hold it ([`Self::bound_type`]). An object at the top level is written as a copy in a layer of
-    /// its own: the layer has its visibility variables, and the copy the others ([`Self::layered`]).
+    /// ([`Self::note_outlined_copy`]). An object written with an art style, and a group's members with
+    /// it, are bound on the `%_` lines that hold it ([`Self::own_level`]), not in its drawn look. An
+    /// object at the top level is written as a copy in a layer of its own: the layer has its
+    /// visibility variables, and the copy the others ([`Self::layered`]).
     /// The bindings left out are reported by [`Self::variable_library`].
     pub(super) fn bound_variables(&self, n: &Node, placed: bool, typed: bool, graphed: bool) -> Vec<String> {
         let doc = self.doc;
         let id = self.bound_id(n);
         let in_group = id != n.id;
         let Some(names) = doc.variables.bindings.get(&id) else { return vec![] };
-        let contents = self.contents_level.filter(|contents| contents.level == (self.hidden, self.nest));
+        // An object written as it was before baking, with an art style, has members that baking may
+        // have taken out of `doc` (a Pathfinder effect's).
+        let styled = self.own_level == Some((self.hidden, self.nest));
+        // Type with an art style is on `%_` lines of its own, one level deeper than the contents it is in.
+        let hidden = if styled && matches!(n.kind, NodeKind::Text(_)) { self.hidden.saturating_sub(1) } else { self.hidden };
+        let contents = self.contents_level.filter(|contents| contents.level == (hidden, self.nest));
         let in_contents = contents.is_some();
-        let in_doc = doc.node(n.id).is_some_and(|d| std::ptr::eq(d, n));
+        let written_for = self.widened.get(&std::ptr::from_ref(n)).copied().unwrap_or(std::ptr::from_ref(n));
+        let in_doc = doc.node(n.id).is_some_and(|d| std::ptr::eq(d, written_for));
         let layered = !in_doc && !self.in_look && self.layered == Some(n.id);
         let own = (in_contents || (self.nest == 0 && self.hidden == 0)) && (in_doc || layered);
-        if !own && self.bound_type != Some(n.id) {
+        if self.in_look || !(own || styled) {
             return vec![];
         }
         let image = |n: &Node| matches!(n.kind, NodeKind::Image(_));
@@ -449,7 +457,7 @@ impl Writer<'_> {
         let written = |id: &NodeId, name: &String| pairs.contains(&(*id, name.as_str()));
         let kind = |name: &str| vars.variable(name).map(|v| v.kind);
         let missing = vars.bindings.iter().any(|(id, names)| {
-            doc.node(*id).is_some() && names.iter().any(|name| kind(name).is_some_and(|k| k != VariableKind::Unknown) && !written(id, name))
+            self.in_document(*id) && names.iter().any(|name| kind(name).is_some_and(|k| k != VariableKind::Unknown) && !written(id, name))
         });
         if missing {
             self.warn(BINDINGS);

@@ -1,3 +1,5 @@
+use craft_geom::Rect;
+
 use super::{Document, NodeId, Paint, Point, Selection, Unit, Vec2, distort, guides, select, xform};
 
 /// Which objects a Selection-tool marquee reaches before E reverses its rule for this drag.
@@ -15,6 +17,9 @@ pub enum MarqueeMode {
 pub struct PaintDefaults {
     pub fill: Paint,
     pub stroke: Paint,
+    /// The shape that the swatches chosen as `fill` and `stroke` give their gradients, and whether
+    /// they are pattern swatches ([`PaintDefaults::swatch_place`]).
+    pub places: super::SwatchPlaces,
     pub stroke_width: f64,
     /// The appearance new art takes (stroke options, more fills and strokes, effects), its top
     /// fill and stroke repainted with `fill`, `stroke` and `stroke_width`; `None`: one plain fill
@@ -221,16 +226,41 @@ pub fn box_handle_side(theme_side: f64, anchor_size: u32) -> f64 {
     (theme_side + anchor_size_delta(anchor_size)).max(MIN_BOX_HANDLE_SIDE)
 }
 
+/// Evenly spaced ruler ticks, in document coordinates.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RulerTicks {
+    /// The point both rulers count from.
+    pub zero: Point,
+    /// The distance between neighboring ticks along x and along y.
+    pub spacing: Vec2,
+}
+
+impl RulerTicks {
+    /// `v` (an x with `along_x`, else a y) on the nearest tick; `v` itself where the spacing is unusable.
+    pub fn snap(&self, along_x: bool, v: f64) -> f64 {
+        let (zero, spacing) = if along_x { (self.zero.x, self.spacing.x) } else { (self.zero.y, self.spacing.y) };
+        if spacing.is_finite() && spacing > 0.0 { zero + ((v - zero) / spacing).round() * spacing } else { v }
+    }
+}
+
 /// Read-only context a tool sees.
 pub struct ToolContext<'a> {
     pub doc: &'a Document,
     /// The rulers' zero point with the view's active artboard (see
     /// [`Document::ruler_origin_for`]): where ruler ticks and measured positions count from.
     pub ruler_origin: Point,
+    /// The ticks the rulers show when they do not count `unit` from `ruler_origin` (video rulers).
+    pub ruler_ticks: Option<RulerTicks>,
     /// Which open document `doc` is (its process-unique id) and its revision, which moves with
     /// every change of the document or the selection: what a tool keeps between pointer events
     /// for the document as it is (the snap targets of hovering) is keyed on it.
     pub revision: (u64, u64),
+    /// The newest step in the current undo history, even when `doc` is an older snapshot on
+    /// screen. The number is unique to the step and survives Undo and Redo. It is 0 with no step.
+    pub undo_step: u64,
+    /// Whether Undo took back the step with this number (see [`Self::undo_step`]). A step that the
+    /// history no longer keeps but that is still in effect was not undone.
+    pub step_undone: Option<&'a dyn Fn(u64) -> bool>,
     /// The document is still the snapshot of an unapplied typing preview. The Type tool's
     /// pending runs are current text, rather than an edit from outside the tool.
     pub deferred_text_preview: bool,
@@ -238,6 +268,10 @@ pub struct ToolContext<'a> {
     /// Works out the selection [`crate::Action::Cancel`] brings back: the one the open interaction
     /// began with, without the guides and slices locked or hidden since. None while none is open.
     pub cancel_selection: Option<&'a dyn Fn() -> Selection>,
+    /// The bounds Fit to Selected Art fits an artboard to for one object, with its brush art and
+    /// effects: what a click of the Artboard tool on it fits. Without it the tool goes by the
+    /// object's visual bounds.
+    pub fit_bounds: Option<&'a dyn Fn(NodeId) -> Option<Rect>>,
     /// Screen pixels per document point.
     pub zoom: f64,
     /// Selection-tool marquee rule; other selection tools keep their own rules.
@@ -263,6 +297,9 @@ pub struct ToolContext<'a> {
     pub guides: bool,
     /// Whether guide paths are drawn, including locked guides.
     pub guides_visible: bool,
+    /// The Allow Snapping preference. When off, the session clears `smart_guides`, `snap_to_grid`, `snap_to_pixel` and `snap_to_point`.
+    /// The slice tools read this field for their own ruler-guide pass.
+    pub allow_snapping: bool,
     /// View → Hide Template: omit template layers when checking what covers an anchor, and from what
     /// a transform tool's reference point snaps to.
     pub hide_templates: bool,
@@ -340,6 +377,12 @@ pub struct ToolContext<'a> {
     /// selected as an object (not inside a selected group) by the ink of its glyphs
     /// ([`vectorcraft_effects::preview::Measure`]).
     pub glyph_bounds: bool,
+    /// General → Keep Bounding Box Square to the Page: the bounding box, its handles and the axes
+    /// of the tools that follow it are square to the page, also for objects that keep an angle
+    /// after a rotation ([`vectorcraft_doc::Node::bbox_angle`]).
+    pub square_box: bool,
+    /// The selection box measured from the pending preview for the tool's overlays.
+    pub deferred_box: Option<vectorcraft_doc::OrientedBox>,
     /// The session's memo of the selection tools' measurements for the document as it is
     /// ([`select::PreviewMemo`]); without one they measure on every call.
     pub preview_memo: Option<&'a select::PreviewMemo>,
@@ -366,6 +409,9 @@ pub struct ToolContext<'a> {
     /// General → Disable Auto Add/Delete is off: the Pen adds an anchor on a selected path's
     /// segment and deletes one of its anchors.
     pub auto_add_delete: bool,
+    /// Ease Arc Ends Toward the Chord, the preference `shape.arc` draws with
+    /// ([`crate::draw2::ease_arc_ends`]).
+    pub ease_arc_ends: bool,
     /// Selection & Anchor Display → Select Newly Drawn Objects: off, the Pen, the Curvature tool
     /// and the type tools select again what was selected before a new path or type object once it
     /// is finished.
@@ -373,7 +419,7 @@ pub struct ToolContext<'a> {
     /// Selection & Anchor Display → Select Paths Edited with Width Tool (off by default): on,
     /// modifying an unselected path's variable-width stroke with the Width tool selects it.
     pub select_width_edited_paths: bool,
-    /// Selection & Anchor Display → Show a Start Arrow with the Width Tool (off by default): on, the
+    /// Control bar with the Width tool → Start Arrow (off by default): on, the
     /// Width tool shows a triangle beside each closed subpath of a selected or hovered stroke with a
     /// width profile, which drags where the profile starts.
     pub width_start_arrow: bool,
@@ -403,7 +449,7 @@ pub struct ToolContext<'a> {
     /// General → Double-Click Adds Anchor Points: a plain double-click on a path segment with Direct
     /// Selection adds an anchor there.
     pub double_click_adds_anchor: bool,
-    /// General → Paintbrush Click Draws a Dot: a Paintbrush click that does not drag, with no named
+    /// Paintbrush Tool Options → Paintbrush Click Draws a Dot: a Paintbrush click that does not drag, with no named
     /// brush, draws a dot at the click (`path.freehand` with `dot: true`).
     pub paintbrush_click_dot: bool,
     /// Selection & Anchor Display → Command Click to Select Objects Behind: once a Cmd/Ctrl press
@@ -425,12 +471,16 @@ pub struct ToolContext<'a> {
     /// guide pulls the pointer while View → Snap to Point is on.
     pub snap_tolerance: f64,
     /// Selection & Anchor Display → Show handles when multiple anchors are selected: off, Direct
-    /// Selection shows and drags handles only while a single anchor is selected.
+    /// Selection shows and drags the handles of selected segments, and an anchor's only while no
+    /// other point is selected.
     pub handles_multiple: bool,
     /// Selection & Anchor Display → Cmd/Ctrl-Drag Scales Both Handles in Proportion (off by
     /// default): on, a Direct Selection Cmd/Ctrl-drag of a direction handle scales both of its
     /// anchor's handles by one factor, each on its own line, instead of mirroring the opposite one.
     pub cmd_drag_scales_handles: bool,
+    /// Selection & Anchor Display → Arrow Keys Move Selected Handles (off by default): on, the
+    /// arrow keys nudge the direction handles picked with Direct Selection or Shared Points.
+    pub arrow_keys_move_handles: bool,
     /// Selection & Anchor Display → Alt-Drag Keeps the Copy When Alt Is Released First (off by
     /// default): on, a drag that has shown a copy goes on copying once Alt is let go
     /// ([`Self::drag_copies`]).
@@ -439,6 +489,9 @@ pub struct ToolContext<'a> {
     /// one failed (a perspective move whose pointer is past the plane's horizon, for one), made no copy,
     /// or came in the batch of samples being handled now.
     pub copy_shown: bool,
+    /// Selection & Anchor Display → Draw the Reflect Axis with One Drag (off by default): on, a drag
+    /// with the Reflect tool draws the axis from the point it starts on, not from the reference point.
+    pub reflect_drag_draws_axis: bool,
     /// Selection & Anchor Display → Hide Corner Widget for angles greater than (degrees): corners
     /// wider than this show no Live Corners widget.
     pub corner_widget_max_angle: f64,

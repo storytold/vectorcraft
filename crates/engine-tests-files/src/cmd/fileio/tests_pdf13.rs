@@ -54,6 +54,37 @@ fn pdf_1_3_flattens_all_transparency_and_looks_the_same() {
     assert!(transparency(&vectorcraft_pdf::export(&flat, &opts).unwrap()).is_empty());
 }
 
+/// Flattening divides a linked see-through square and the art under it into pieces. The file has one
+/// link, over the square.
+#[test]
+fn a_flattened_object_keeps_one_link_in_pdf_1_3() {
+    let mut s = Session::new();
+    let run = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id} {p}: {e}"));
+    run(&mut s, "file.new", json!({"width": 200, "height": 160}));
+    run(&mut s, "shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 60}));
+    run(&mut s, "paint.setFill", json!({"color": "#2060e0"}));
+    run(&mut s, "shape.rectangle", json!({"x": 40, "y": 30, "width": 60, "height": 50}));
+    run(&mut s, "paint.setFill", json!({"color": "#f02010"}));
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    run(&mut s, "transparency.set", json!({"opacity": 50}));
+    run(&mut s, "attributes.set", json!({"url": "https://example.com/button"}));
+
+    let (pdf, warnings) = export(&mut s, json!({"compatibility": "1.3", "compression": {"compressText": false}, "preserveEditing": false}));
+
+    assert!(warnings.iter().any(|w| w.contains("flattened")), "{warnings:?}");
+    assert_eq!(transparency(&pdf), Vec::<&str>::new());
+    let text = String::from_utf8_lossy(&pdf);
+    assert_eq!(text.split_whitespace().collect::<String>().matches("/Subtype/Link").count(), 1);
+    let (_, rect) = text.split_once("/Rect").unwrap();
+    let rect = rect.trim_start().strip_prefix('[').unwrap().split_once(']').unwrap().0;
+    let rect: Vec<f64> = rect.split_whitespace().map(|v| v.parse().unwrap()).collect();
+    // The square's left, bottom, right and top, from the bottom of the page: 160 − 80 to 160 − 30.
+    assert_eq!(rect.len(), 4);
+    for (side, expected) in rect.iter().zip([40.0, 80.0, 100.0, 130.0]) {
+        assert!((side - expected).abs() < 0.01, "{rect:?}");
+    }
+}
+
 #[test]
 fn a_selected_pdf13_page_keeps_the_flattener_raster_fringe() {
     use vectorcraft_render::effects::stroke::with_trim_inner_lobes;

@@ -2,11 +2,15 @@
 
 use craft::ui::primitives::{AppIcons, icon_names};
 
-use crate::icon_data::{DC_ARROW_FILL, ICONS, LUCIDE_ICONS};
+use crate::icon_data::{DC_ARROW_FILL, DC_SHARED_POINTS_FILL, ICONS, LUCIDE_ICONS};
 
-/// The fills of the Selection and Direct Selection arrows: black and white whatever the theme, as users
-/// know them, under an outline in the theme's colour.
-const FILLS: &[(&str, &[u8], [u8; 4])] = &[("dc-selection", DC_ARROW_FILL, [0, 0, 0, 255]), ("dc-direct", DC_ARROW_FILL, [255, 255, 255, 255])];
+/// The fills of the Selection arrow, black, and of the Direct Selection and Shared Points arrows, white, whatever the
+/// theme, as users know them, under an outline in the theme's colour.
+const FILLS: &[(&str, &[u8], [u8; 4])] = &[
+    ("dc-selection", DC_ARROW_FILL, [0, 0, 0, 255]),
+    ("dc-direct", DC_ARROW_FILL, [255, 255, 255, 255]),
+    ("dc-shared-points", DC_SHARED_POINTS_FILL, [255, 255, 255, 255]),
+];
 
 /// The app's own icons, for `register_app_icons`. The stroke width is the documents' own, so the framework redraws
 /// their strokes at the width it draws the catalog's.
@@ -71,6 +75,11 @@ impl ToolIcons {
             ToolIcons::Classic => classic_tool_icon(name).unwrap_or_else(|| tool_icon(name)),
         }
     }
+
+    /// The icon this set shows for the tool with the id `tool`.
+    pub fn of_tool(self, tool: &str) -> &'static str {
+        vectorcraft_tools::tool_info(tool).map_or("square-dashed", |info| self.tool_icon(info.icon))
+    }
 }
 
 /// The icon 0.24 showed for the tool-catalogue icon name `name`, where it differs from [`tool_icon`]'s or the
@@ -130,6 +139,7 @@ pub fn tool_icon(name: &str) -> &'static str {
         "tool-select-by-path" => "dc-select-by-path",
         "tool-direct" => "dc-direct",
         "tool-group-select" => "dc-group-select",
+        "tool-shared-points" => "dc-shared-points",
         "tool-magic-wand" => "wand_sparkles",
         "tool-lasso" => "dc-lasso",
         "tool-lasso-enclosing" => "dc-lasso-enclosing",
@@ -227,6 +237,8 @@ pub fn tool_icon(name: &str) -> &'static str {
         "tool-rotate-view" => "dc-rotate-view",
         "tool-print-tiling" => "dc-print-tiling",
         "tool-zoom" => "zoom_in",
+        // The icon a plug-in's tool draws itself goes by the tool's id (`crate::plugin_icons`).
+        own if vectorcraft_tools::plugin_tool::plugin_id(own).is_some() => vectorcraft_plugins::registry::intern(own),
         // A name that is already an icon maps to itself, as the `'static` name of the set that has it.
         other => icon_names()
             .iter()
@@ -357,10 +369,12 @@ mod tests {
 
     /// An id that no set has draws nothing and raises no error at build time. Every icon id the code of this crate and
     /// of the dialogs' crate writes as a literal or a `const`, and every icon panel's and dock tab's icon, resolves in the catalog or the
-    /// app's set. Other ids built in match arms and tuple tables are not scanned.
+    /// app's set. The ids in `cursors.rs` can also name the pointers of `CURSOR_ICONS`. Other ids built in match arms and
+    /// tuple tables are not scanned.
     #[test]
     fn every_icon_id_literal_and_panel_icon_resolves() {
         register();
+        let cursors: std::collections::HashSet<&str> = crate::cursors::CURSOR_ICONS.icons.iter().map(|(name, _)| *name).collect();
         let resolves = |id: &str| has_icon(&IconId::from(std::borrow::Cow::Owned(id.to_owned())));
         let (mut seen, mut unknown) = (0, Vec::new());
         let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -388,7 +402,8 @@ mod tests {
                     };
                     for id in FORMS.iter().flat_map(literal).chain(const_icon(line, code)) {
                         seen += 1;
-                        if !resolves(id) {
+                        let cursor = path == here.join("src/cursors.rs") && cursors.contains(id);
+                        if !cursor && !resolves(id) {
                             unknown.push(format!("{}:{}: {id:?}", path.display(), number + 1));
                         }
                     }
@@ -477,6 +492,7 @@ mod tests {
             "measureInspect",
             "parametricShape",
             "tangentCircle",
+            "parallelOffset",
         ];
         for id in tools {
             let name = tool_icon(vectorcraft_tools::tool_info(id).unwrap_or_else(|| panic!("{id} is a tool")).icon);

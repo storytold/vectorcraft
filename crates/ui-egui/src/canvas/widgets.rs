@@ -20,7 +20,7 @@ use craft_geom::shapes::CornerKind as DocCornerKind;
 use egui::{Color32, Pos2, Response, vec2};
 use vectorcraft_doc::{Document, LiveShape, NodeId, NodeKind, OrientedBox};
 use vectorcraft_tools::corners::CornerWidgetGeometry;
-use vectorcraft_tools::{blendwidget, objects_on_path, pie, sidewidget, typewidget};
+use vectorcraft_tools::{blendwidget, mockupwidget, objects_on_path, pie, sidewidget, typewidget};
 
 use super::BodyKind;
 use crate::VectorcraftApp;
@@ -120,11 +120,11 @@ fn corner_target(doc: &Document, id: NodeId, mut geometry: impl Iterator<Item = 
 }
 
 /// The tool's Live Corners widgets `tool` shows at `zoom`: Selection and the shape tools on a live rectangle or polygon
-/// while Show Shape Widgets is on, Direct Selection on any path, within the Hide Corner Widget angle. `tool` is the
-/// tool whose widgets the canvas shows ([`super::shown_tool`]).
+/// while Show Shape Widgets is on, Direct Selection and Shared Points on any path, within the Hide Corner Widget angle.
+/// `tool` is the tool whose widgets the canvas shows ([`super::shown_tool`]).
 fn shown_corners(app: &VectorcraftApp, tool: &str, zoom: f64) -> Option<vectorcraft_tools::corners::CornerWidgets> {
-    let direct = tool == "directSelection";
-    if !(matches!(tool, "selection" | "directSelection") || shape_tool_idle(app, tool)) {
+    let direct = matches!(tool, "directSelection" | vectorcraft_tools::shared::ID);
+    if !(tool == "selection" || direct || shape_tool_idle(app, tool)) {
         return None;
     }
     let st = app.session.active()?;
@@ -351,6 +351,14 @@ impl ShapeWidgets {
             for w in blendwidget::BlendWidget::of(&st.doc, &st.selection, zoom, up) {
                 let filling = if w.control == blendwidget::BlendControl::Easing { Filling::Layer } else { Filling::Hollow };
                 marks.push(Mark::new(Form::Disc, filling, w.at, blendwidget::RADIUS_PX, layer(w.id)).joined(w.on));
+            }
+        }
+        if tool == "selection"
+            && let Some(w) = mockupwidget::MockupWidget::of(&st.doc, &st.selection)
+        {
+            for (handle, at) in w.handles.iter().rev() {
+                let form = if *handle == mockupwidget::MockupHandle::Artwork { Form::Diamond } else { Form::Square };
+                marks.push(Mark::new(form, Filling::Hollow, *at, mockupwidget::RADIUS_PX, layer(w.id)));
             }
         }
         if matches!(tool, "selection" | "objectsOnPath") {

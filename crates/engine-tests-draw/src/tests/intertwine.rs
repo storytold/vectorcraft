@@ -405,6 +405,31 @@ fn expand_turns_the_group_into_plain_art_that_ungroups() {
     assert!(matches!(s.doc().unwrap().doc.node(g).unwrap().kind, NodeKind::Intertwine { .. }));
 }
 
+/// The objects of an Intertwine group never knock each other out, so translucent rings show through
+/// each other after Object › Expand too, with Knockout Group On or neutral in a knockout group.
+#[test]
+fn expand_keeps_translucent_objects_showing_through_each_other() {
+    for grouped in [false, true] {
+        let mut s = session();
+        let (g, a, b) = intertwined(&mut s);
+        s.execute("transparency.set", &json!({"ids": [a.0, b.0], "opacity": 50})).unwrap();
+        select(&mut s, &[g]);
+        if grouped {
+            s.execute("object.group", &json!({})).unwrap();
+        }
+        s.execute("transparency.set", &json!({"knockout": "on"})).unwrap();
+        select(&mut s, &[g]);
+        let before = render(&s);
+        assert!(before.pixel(50, 30)[3] > before.pixel(35, 26)[3] + 30, "grouped {grouped}: the crossing shows both rings");
+        s.execute("object.expand", &json!({"fill": false, "stroke": false})).unwrap();
+        let group = s.doc().unwrap().doc.node(g).unwrap();
+        assert!(matches!(group.kind, NodeKind::Group { .. }), "grouped {grouped}");
+        assert_eq!(group.knockout, vectorcraft_doc::Knockout::Off, "grouped {grouped}");
+        let off = before.pixels.iter().zip(&render(&s).pixels).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+        assert!(off <= 2, "grouped {grouped}: the drawing changes by {off}");
+    }
+}
+
 /// Expand reaches an Intertwine group inside a selected group, and with every option on also
 /// outlines the strokes of the rings and of the part drawn over the other one.
 #[test]
@@ -1461,6 +1486,25 @@ fn collecting_a_member_in_a_new_layer_settles_the_intertwine_it_leaves() {
     assert_eq!(undo_len(&s), undo + 1, "one undo step");
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(kids(&s, g), [a, b]);
+    assert!(has_areas(&s, a));
+}
+
+/// Merge Selected takes a member out of its Intertwine group as a row drag does: the member drops its
+/// areas, and the group left with one member is replaced by it.
+#[test]
+fn merging_a_member_into_a_layer_settles_the_intertwine_it_leaves() {
+    let mut s = session();
+    let (g, a, b) = intertwined(&mut s);
+    arrange(&mut s, json!({"at": [50, 30]}));
+    assert!(has_areas(&s, a));
+    let layer = parent(&s, g).unwrap();
+    let undo = undo_len(&s);
+    s.execute("layer.merge", &json!({"ids": [a.0, layer.0]})).unwrap();
+    assert_eq!(kids(&s, layer), [b, a]);
+    assert!(!has_areas(&s, a), "ordinary art again");
+    assert_eq!(undo_len(&s), undo + 1, "one undo step");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!((kids(&s, layer), kids(&s, g)), (vec![g], vec![a, b]));
     assert!(has_areas(&s, a));
 }
 

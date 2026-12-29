@@ -14,7 +14,6 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::Document;
-use vectorcraft_doc::placed_document::reads_revision;
 use vectorcraft_engine::cmd::fileio;
 use vectorcraft_engine::cmd::webexport::{self, Optimized, PageView, WebOutput, WebRender, WebSettings};
 use vectorcraft_engine::file_access::{ScopeHandle, check_write};
@@ -22,7 +21,7 @@ use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 use vectorcraft_render::encode::quantize::Reduction;
 
 use craft::behavior::PixelSize;
-use craft::host::PickRequest;
+use craft::host::{PickKind, PickRequest, Picked};
 use craft::theme::Srgba;
 use craft::ui::dialog::{DialogHost, DialogId, DialogResult, HeldOk, StackDialog, dialog_id};
 use craft::ui::patterns::form_dialogs::{
@@ -38,7 +37,7 @@ use super::preview_folders;
 use crate::file_asks::{self, Owner};
 use crate::{VectorcraftApp, io};
 
-pub(super) mod color_table;
+pub(super) use vectorcraft_ui_dialogs::save_for_web::color_table;
 pub(crate) mod output_settings;
 
 pub const KIND: &str = "saveForWeb";
@@ -51,8 +50,8 @@ const WRONG_DOCUMENT: &str = "Save for Web belongs to the document that opened t
 pub(crate) struct WebExport {
     document: Option<(u64, u64)>,
     opening: Arc<()>,
-    /// The exact destination whose replacement the native save panel approved.
-    approved: Option<PathBuf>,
+    /// The save panel's answer, and whether the panel approved replacing the file there.
+    panel: Option<(PathBuf, bool)>,
     /// The file access scope of what asked for the save in progress: the dialog closes at a later pass, which may have
     /// another one.
     scope: Option<ScopeHandle>,
@@ -150,11 +149,11 @@ pub(super) fn options_of(s: &WebSettings, natural: Option<PixelSize>) -> SaveFor
         if s.metadata == webexport::WebMetadata::Contact {
             o.insert("metadata".into(), json!("copyrightAndContact"));
         }
-        // The dialog's whole image is the engine's no slices, and its user slices the engine's every slice.
+        // The dialog has no choice for one image, so No Slices opens on All Slices.
         // shortcut: the selected slices are the document's in the engine; the dialog starts with none picked.
         let slices = match s.slices {
-            webexport::SliceScope::None => json!("all"),
-            webexport::SliceScope::All => json!("user"),
+            webexport::SliceScope::All | webexport::SliceScope::None => json!("all"),
+            webexport::SliceScope::User => json!("user"),
             webexport::SliceScope::Selected => json!({"selected": []}),
         };
         o.insert("slices".into(), slices);
@@ -189,8 +188,8 @@ fn settings_of(options: &SaveForWebOptions, table: &Value, path: Option<&str>) -
             o.insert("metadata".into(), json!("contact"));
         }
         let slices = match &options.slices {
-            WebSlices::All => "none",
-            WebSlices::User => "all",
+            WebSlices::All => "all",
+            WebSlices::User => "user",
             _ => "selected",
         };
         o.insert("slices".into(), json!(slices));
@@ -215,6 +214,11 @@ fn export_of(app: &VectorcraftApp, options: &SaveForWebOptions, table: &Value) -
     v
 }
 
+/// Uses forward slashes for Windows path separators.
+fn export_path(path: &str) -> String {
+    if cfg!(windows) { path.replace('\\', "/") } else { path.to_string() }
+}
+
 /// Refuses an automation confirm that saves to a path the request may not write, or a page with a background image it may
 /// not see. The app answers Save for Web and Output Settings at a later pass, within the request's file access scope,
 /// which this keeps ([`WebExport::scope`]).
@@ -231,7 +235,7 @@ pub(crate) fn check_confirm(app: &mut VectorcraftApp, host: &mut DialogHost, par
     let fields = dialog.json_fields().unwrap_or_default();
     let choice = params.get("choice").unwrap_or(&fields["choice"]);
     if choice != "done" {
-        let path = fields["path"].as_str().map(|path| path.replace('\\', "/"));
+        let path = fields["path"].as_str().map(export_path);
         if let Some(path) = &path {
             check_write(path)?;
         }
@@ -264,10 +268,10 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
         let st = app.session.active().ok_or("no document")?;
         (st.doc.title.clone(), st.doc.artboards.iter().map(|a| a.name.clone()).collect::<Vec<_>>())
     };
+    let slices = web_slices(app);
     // The dialog sizes the output against the image at 100%.
     let natural = WebSettings { width: None, height: None, percent: None, ..s.clone() };
-    let (render, slices) = opening(app, &natural);
-    let (size, original) = match render {
+    let (size, original) = match render_for(app, &natural) {
         Ok((key, r)) => {
             let texture = original_texture(&ctx, &key, &r);
             app.web_export.original = Some(texture);
@@ -305,22 +309,20 @@ pub fn open(app: &mut VectorcraftApp) -> Result<Value, String> {
     Ok(Value::Null)
 }
 
-/// The image for `natural` and the document's slices, as the dialog opens with them. The slices are
-/// laid out after the image is drawn: drawing reads the placed files not read yet, whose brush art
-/// can move the slices that Save cuts. Like the image, they are those of the document laid out in the
-/// fonts now ([`vectorcraft_engine::Session::with_layout_now`]).
-fn opening(app: &mut VectorcraftApp, natural: &WebSettings) -> (Rendered, Vec<WebSlice>) {
-    let render = render_for(app, natural);
-    let areas =
-        app.session.with_layout_now(|session| session.active().map(|st| vectorcraft_render::encode::slice_layout(&st.doc)).unwrap_or_default());
-    let slices = areas
+/// The active document's slices as Save cuts them ([`vectorcraft_render::encode::output_slice_layout`]).
+/// Like the image, they are those of the document laid out in the fonts now
+/// ([`vectorcraft_engine::Session::with_layout_now`]).
+fn web_slices(app: &mut VectorcraftApp) -> Vec<WebSlice> {
+    let areas = app
+        .session
+        .with_layout_now(|session| session.active().map(|st| vectorcraft_render::encode::output_slice_layout(&st.doc)).unwrap_or_default());
+    areas
         .iter()
         .map(|a| {
             let rect = egui::Rect::from_min_max(egui::pos2(a.rect.x0 as f32, a.rect.y0 as f32), egui::pos2(a.rect.x1 as f32, a.rect.y1 as f32));
             WebSlice::new(a.number as u32, rect)
         })
-        .collect();
-    (render, slices)
+        .collect()
 }
 
 /// The remembered settings (the defaults when none are remembered) on the document's active
@@ -375,21 +377,40 @@ pub(crate) fn save(app: &mut VectorcraftApp, p: Value) -> Result<Value, String> 
         if let Some(o) = p.as_object_mut() {
             o.insert("path".into(), json!(path));
         }
-        let approved = picked && app.services.exists.as_ref().is_some_and(|exists| exists(&path));
-        write(app, p, path, approved)
+        // Nobody was asked about a file at a name that was free when it was picked.
+        let approved = picked && !fileio::expects_new(&path) && app.services.exists.as_ref().is_some_and(|exists| exists(&path));
+        write(app, p, path, if picked { Destination::Panel { approved } } else { Destination::Given })
     })
 }
 
+/// Where the path of an export comes from.
+#[derive(Clone, Copy)]
+enum Destination {
+    /// The request named it, or it is in a folder picked for it: nobody was asked about a file there.
+    Given,
+    /// The save panel's answer; `approved` when the panel asked about replacing the file there.
+    Panel { approved: bool },
+}
+
 /// Writes the export `p` to its `path` and beside it, asking first whether to replace existing output files
-/// except the file confirmed by the save panel ([`io::ReplaceAsk`]).
-fn write(app: &mut VectorcraftApp, p: Value, path: String, approved: bool) -> Result<Value, String> {
+/// except the file confirmed by the save panel ([`io::ReplaceAsk`]). When the save panel answered in the document
+/// portal, which takes only the name it answered, and the export writes another file, a folder is asked for first
+/// ([`ask_folder`]).
+fn write(app: &mut VectorcraftApp, p: Value, path: String, destination: Destination) -> Result<Value, String> {
     let p = fileio::with_black_output(&app.session, "document.exportForWeb", &p).map_err(|e| e.to_string())?;
+    let approved = matches!(destination, Destination::Panel { approved: true });
     let asking = io::ReplaceAsk::for_params(app, if approved { &path } else { "" }, &p);
     let at = app.session.journal.len();
     let snapshot = crate::panels::actions::WriteSnapshot::capture(app);
     let prepared = app.session.prepare_web_export(&p);
     app.session.take_back_journaled(at, "document.exportForWeb");
     let prepared = prepared.map_err(|e| e.to_string())?;
+    if let Err(refused) = fileio::portal_grants_only(&path, prepared.files.iter().map(|(target, _)| target.as_str())) {
+        return match destination {
+            Destination::Panel { .. } if file_asks::can(app, PickKind::Folder) => Ok(ask_folder(app, p, &path)),
+            _ => Err(refused.to_string()),
+        };
+    }
     let step = crate::panels::actions::WrittenStep::new(app, "document.exportForWeb", p, snapshot)?;
     let mut batch = io::export::OutputBatch::engine_files();
     for (target, bytes) in prepared.files {
@@ -411,12 +432,31 @@ fn write(app: &mut VectorcraftApp, p: Value, path: String, approved: bool) -> Re
             if n > 1 && !has_warnings(&r) {
                 app.status(format!("Saved {n} files beside {path}"));
             } else {
-                io::report_saved(app, &path, &r);
+                // One slice's image is in the images folder, not at the picked path.
+                io::report_saved(app, r["path"].as_str().unwrap_or(&path), &r);
             }
             step.journal(app);
             Ok(r)
         }),
     )
+}
+
+/// Asks for a folder and writes the export there using the file name from the save panel.
+/// Cancel writes nothing. Picker failures appear in the status bar.
+fn ask_folder(app: &mut VectorcraftApp, mut p: Value, path: &str) -> Value {
+    let name = fileio::file_name(path);
+    app.status(format!("The file chooser can only save “{name}”: choose a folder for all the files of this export"));
+    let request = PickRequest::folder("export").title(crate::i18n::t("Choose a folder"));
+    file_asks::ask(app, request, Owner::Document, move |app, picked| {
+        if let Picked::Failed(error) = picked {
+            return Err(error);
+        }
+        let folder = picked.first_path().ok_or("cancelled")?;
+        let path = folder.join(&name);
+        let path = export_path(path.to_str().ok_or("The folder's path is not Unicode text: choose another folder")?);
+        p["path"] = json!(path);
+        write(app, p, path, Destination::Given)
+    })
 }
 
 /// Whether an export's reply `r` has warnings (an image that couldn't be decoded):
@@ -496,23 +536,15 @@ pub(super) fn art_key(app: &VectorcraftApp) -> String {
     })
 }
 
-/// A rendering with its [`render_key`], or why there is none.
-type Rendered = Result<(String, Arc<WebRender>), String>;
-
 /// The rendering for `s`, made again only when [`render_key`] differs from the kept one. A new
 /// rendering makes the Original pane's picture stale ([`WebExport::original`]).
-fn render_for(app: &mut VectorcraftApp, s: &WebSettings) -> Rendered {
+fn render_for(app: &mut VectorcraftApp, s: &WebSettings) -> Result<(String, Arc<WebRender>), String> {
     let look = Look::of(app);
     let key = render_key(app, s, look).ok_or("no document")?;
     if app.web_export.render.as_ref().is_none_or(|(k, _)| *k != key) {
         let render = app.session.with_layout_now(|session| {
             let st = session.active().ok_or("no document")?;
-            let draw = || with_trim_inner_lobes(look.trim & 1 != 0, || webexport::render(&st.doc, s, look.rich_black));
-            let reads = reads_revision();
-            let render = draw();
-            // Drawing reads the placed files not read yet, and their brush art can widen an image of the
-            // art's size: it is drawn again at the size Save gives it.
-            if !s.clip_to_artboard && reads_revision() != reads { draw() } else { render }
+            with_trim_inner_lobes(look.trim & 1 != 0, || webexport::render(&st.doc, s, look.rich_black))
         });
         app.web_export.render = Some((key.clone(), render.map(Arc::new)));
         app.web_export.original = None;
@@ -822,7 +854,7 @@ fn rename_preset(app: &mut VectorcraftApp, from: &str, to: &str) -> Result<Value
 
 /// Whether the active document has slices.
 fn has_slices(app: &VectorcraftApp) -> bool {
-    app.session.active().is_some_and(|st| !st.doc.slice_layout().is_empty())
+    app.session.active().is_some_and(|st| !st.doc.slice_ids().is_empty())
 }
 
 /// The `webExport.optimizeToFileSize` params: `options`, the desired size and, with slices, what it covers.
@@ -937,8 +969,8 @@ fn ask_path(app: &mut VectorcraftApp, host: &craft::ui::shell::WindowDialogs, id
 
 /// Gives the dialog `id` the path its request `key` asked for.
 fn answer_path(app: &mut VectorcraftApp, id: DialogId, key: &str, path: PathBuf) {
-    app.web_export.approved =
-        (!io::is_web(app) && app.services.exists.as_ref().is_some_and(|exists| exists(&path.to_string_lossy()))).then(|| path.clone());
+    let approved = !io::is_web(app) && path.to_str().is_some_and(|path| app.services.exists.as_ref().is_some_and(|exists| exists(path)));
+    app.web_export.panel = Some((path.clone(), approved));
     if let Some(host) = app.dialogs() {
         app.web_export.answered = host.with(|h| h.get_mut_by_id::<HostedSaveForWeb>(id).map(|d| d.answer_path(key, path))).is_some();
     }
@@ -957,7 +989,7 @@ fn finish(app: &mut VectorcraftApp, result: SaveForWebResult) {
 fn finish_in_scope(app: &mut VectorcraftApp, result: SaveForWebResult) {
     let problem = document_problem(app).filter(|_| result.path.is_some());
     let table = std::mem::take(&mut app.web_export.table);
-    let approved = app.web_export.approved.take();
+    let panel = app.web_export.panel.take();
     app.web_export = WebExport::default();
     if let Some(reason) = problem {
         return app.status(reason);
@@ -968,16 +1000,15 @@ fn finish_in_scope(app: &mut VectorcraftApp, result: SaveForWebResult) {
     }
     let Some(path) = result.path else { return };
     let mut p = export_of(app, &result.options, &table);
-    // The web downloads, so the name the panel stood in for is no path.
-    if !io::is_web(app) {
-        p["path"] = json!(path.to_string_lossy().replace('\\', "/"));
-    }
     let result = if io::is_web(app) {
+        // The web downloads, so the name the panel stood in for is no path.
         save(app, p)
     } else {
-        let approved = approved.as_ref() == Some(&path);
-        let path = path.to_string_lossy().replace('\\', "/");
-        write(app, p, path, approved)
+        let destination = panel.filter(|(answer, _)| *answer == path).map_or(Destination::Given, |(_, approved)| Destination::Panel { approved });
+        let Some(path) = path.to_str() else { return app.status("Choose a Unicode file name.") };
+        let path = export_path(path);
+        p["path"] = json!(path);
+        write(app, p, path, destination)
     };
     if let Err(e) = result {
         app.status(e);

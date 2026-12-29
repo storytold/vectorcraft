@@ -53,6 +53,44 @@ fn multichannel_files_open_and_place_as_their_merged_image() {
 }
 
 #[test]
+fn named_multichannel_printing_channels_survive_open_place_and_pdf_export() {
+    let dir = vectorcraft_testkit::TempDir::new("psd-multichannel-spots");
+    let names = ["Cyan", "Selection", "Blue Ink"];
+    let display = display_info(&[(2, [0, FULL, FULL, FULL], 0, 2), (0, [0; 4], 0, 1), (0, [0, 0, FULL, 0], 0, 2)]);
+    let legacy = resource(1006, b"", b"\x04Cyan\x09Selection\x08Blue Ink");
+    let mut unicode = Vec::new();
+    for name in names {
+        let units: Vec<u16> = name.encode_utf16().collect();
+        unicode.extend((units.len() as u32).to_be_bytes());
+        unicode.extend(units.into_iter().flat_map(u16::to_be_bytes));
+    }
+    for (label, names) in [("pascal", legacy), ("unicode", resource(1045, b"", &unicode))] {
+        let f = multichannel(&[display.clone(), names].concat(), &[&[0, 255], &[0, 0], &[255, 64]]);
+        let path = write_file(&dir, &format!("{label}.psd"), &f);
+        let mut s = Session::new();
+        let note = s.execute("document.open", &json!({"path": path, "layers": false})).unwrap();
+        assert_eq!(note["warnings"], json!([]));
+        let check = |s: &Session| {
+            let d = &s.doc().unwrap().doc;
+            let image = d.images.values().find_map(|im| im.separated()).unwrap();
+            assert_eq!(image.coverage("Cyan", &|_| true), [255, 0]);
+            assert_eq!(image.coverage("Blue Ink", &|_| true), [0, 191]);
+            assert_eq!(image.spots().map(|ink| ink.name.as_str()).collect::<Vec<_>>(), ["Blue Ink"]);
+        };
+        check(&s);
+        let pdf = exported(&mut s, json!({"format":"pdf", "preserveEditing":false}));
+        let imported = vectorcraft_pdf::import(&pdf).unwrap();
+        let spots: Vec<_> = imported.swatches_iter().filter(|s| s.spot).map(|s| s.name.as_str()).collect();
+        assert_eq!(spots, ["Blue Ink"]);
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        let placed = s.execute("file.place", &json!({"path": path, "link": true})).unwrap();
+        assert_eq!(placed["linked"], true);
+        assert_eq!(placed["warnings"], json!([]));
+        check(&s);
+    }
+}
+
+#[test]
 fn cmyk_psd_links_keep_inks_profile_resolution_and_clipping() {
     let profile = vectorcraft_color::cms::icc_bytes(vectorcraft_color::cms::GENERIC_CMYK).unwrap();
     let mut res = Vec::new();
@@ -418,6 +456,119 @@ fn a_tagged_psd_exports_its_own_colors_and_saves_its_profile() {
     assert!(near(after, [40, 200, 90, 255], 1), "{after:?}");
 }
 
+/// Opaque CMYK files, `width` × 1 pixels large, whose profile can't be used, each with a name and the
+/// one warning it gives: a damaged profile, one of RGB colors, one that lists a tag twice, and a
+/// well-formed one too large for the color engine, which the image keeps.
+fn unusable_ink_files(width: u32) -> [(&'static str, Vec<u8>, String); 4] {
+    let row = vec![128; width as usize];
+    let inks = black_ink_only_profile();
+    let not = "it is damaged or isn't a profile of CMYK colors";
+    let cases = [
+        ("cut.psd", inks[..inks.len() - 1].to_vec(), not),
+        ("rgb.psd", swapped_rgb_profile(), not),
+        ("twice.psd", repeated_tag_ink_profile(), "invalid ICC profile: its tag table lists the `A2B0` tag more than once"),
+        ("large.psd", large_ink_profile(), "invalid ICC profile: it takes 10 MB or more"),
+    ];
+    cases.map(|(name, icc, why)| {
+        let file = psd(1, 4, (width, 1), 8, 4, &[], &icc_resource(&icc), &[], &raw(&[row.as_slice(); 4]));
+        let warning = format!("the profile the file embeds can't be used for its CMYK colors ({why}), so they show as those of a file without one");
+        (name, file, warning)
+    })
+}
+
+/// The default color settings with `policy` for RGB and CMYK images.
+fn under_policy(policy: vectorcraft_color::cms::Policy) -> std::sync::Arc<vectorcraft_color::cms::Cms> {
+    let settings = vectorcraft_color::cms::ColorSettings { rgb_policy: policy, cmyk_policy: policy, ..Default::default() };
+    std::sync::Arc::new(vectorcraft_color::cms::Cms::new(&settings).unwrap())
+}
+
+/// Under Convert to Working Space, a merged image that keeps its inks gives one warning for a profile
+/// that can't be used: opened, placed, put in the place of another image and read for the clipboard,
+/// and also pasted or opened when it was read under Preserve Embedded Profiles.
+#[test]
+fn a_merged_image_that_keeps_its_inks_warns_once_of_an_unusable_profile() {
+    use vectorcraft_color::cms::{Policy, with_active};
+
+    let session = || {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
+        s
+    };
+    for (name, file, warning) in unusable_ink_files(1) {
+        assert!(raster_image(&file).unwrap().blob.is_cmyk(), "{name}: the image keeps its inks");
+        let want = json!([warning]);
+        let data = json!({"name": name, "dataBase64": vectorcraft_format::base64_encode(&file), "layers": false});
+        let image = json!({"dataBase64": data["dataBase64"]});
+        with_active(under_policy(Policy::Convert), || {
+            let mut s = session();
+            let r = s.execute("file.place", &data).unwrap();
+            assert_eq!(r["warnings"], want, "{name}: placed");
+            let r = s.execute("links.replaceEmbedded", &merge(image.clone(), json!({"ids": r["ids"]}))).unwrap();
+            assert_eq!(r["warnings"], want, "{name}: put in the place of another image");
+            assert_eq!(s.execute("clipboard.importImage", &image).unwrap()["warnings"], want, "{name}: read for the clipboard");
+            assert_eq!(s.execute("document.open", &data).unwrap()["warnings"], want, "{name}: opened");
+        });
+
+        let mut s = session();
+        let read = with_active(under_policy(Policy::PreserveEmbedded), || {
+            assert_eq!(s.execute("clipboard.importImage", &image).unwrap()["warnings"], want, "{name}: read before the policy changed");
+            let mut read = read_for_open(name, &file, None, &json!({}), false, false).unwrap();
+            read.finish_read().unwrap();
+            read
+        });
+        with_active(under_policy(Policy::Convert), || {
+            assert_eq!(s.execute("edit.paste", &json!({})).unwrap()["warnings"], want, "{name}: pasted after the policy changed");
+            assert_eq!(open_read(&mut s, read).unwrap()["warnings"], want, "{name}: opened after the policy changed");
+        });
+    }
+}
+
+/// Embed Image reads the file of a linked image that shows its saved preview, and warns once of what
+/// the image leaves out of that file, also when the file was read ahead of the command. Convert to
+/// Working Space adds no warning of its own for a CMYK profile the reader named.
+#[test]
+fn embedding_an_image_that_shows_its_preview_warns_once_of_what_its_file_loses() {
+    use vectorcraft_color::cms::{Policy, with_active};
+
+    let dir = vectorcraft_testkit::TempDir::new("psd-embed-preview");
+    let document = dir.join("linked.vectorcraft").to_string_lossy().into_owned();
+    // Larger than a preview, so that the document saves one.
+    let row = [128_u8; 300];
+    let mut cases = unusable_ink_files(300).to_vec();
+    cases.push(("plates.psd", multichannel(&[], &[&row, &row]), psdread::MULTICHANNEL_NOTE.to_owned()));
+    with_active(under_policy(Policy::Convert), || {
+        for (name, file, warning) in cases {
+            // Embed Image takes several files, so it names the one each warning is about.
+            let want = json!([format!("{name}: {warning}")]);
+            let path = write_file(&dir, name, &file);
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+            let r = s.execute("file.place", &json!({"path": path, "link": true})).unwrap();
+            assert_eq!(r["warnings"], json!([warning]), "{name}: placed");
+            s.execute("file.saveAs", &json!({"path": document})).unwrap();
+            for ahead in [false, true] {
+                std::fs::remove_file(&path).unwrap();
+                let mut s = Session::new();
+                s.execute("document.open", &json!({"path": document})).unwrap();
+                let doc = &s.doc().unwrap().doc;
+                assert!(doc.images.values().any(ImageBlob::is_proxy), "{name}: the preview shows");
+                let mut linked = vec![];
+                doc.visit_images(|n, _| linked.push(n.id.0));
+                assert_eq!(linked.len(), 1, "{name}");
+                let ids = json!({"ids": linked});
+                write_file(&dir, name, &file);
+                if ahead {
+                    let read = s.prepare_embed(&ids).unwrap().read().unwrap();
+                    s.hand_in_embed(Some(read));
+                }
+                let r = s.execute("links.embed", &ids).unwrap();
+                assert_eq!(r["embedded"], ids["ids"], "{name}, read ahead: {ahead}");
+                assert_eq!(r["warnings"], want, "{name}, read ahead: {ahead}");
+            }
+        }
+    });
+}
+
 /// Synthetic RGB PSD with two spot inks and a saved selection between them.
 fn spot_psd(blue: [u8; 2]) -> Vec<u8> {
     let resources = spot_resources(b"\x0dTestUnderbase\x09Selection\x08TestBlue");
@@ -432,6 +583,30 @@ fn spot_resources(names: &[u8]) -> Vec<u8> {
         display.extend([0, 0, 0, 100, kind]);
     }
     [resource(1077, b"", &display), resource(1006, b"", names)].concat()
+}
+
+/// Canceling a read of the spot planes stops a flattened open.
+#[test]
+fn canceling_the_spot_planes_stops_a_flattened_open() {
+    use vectorcraft_doc::cancel::{CancelToken, ProgressSink, scope};
+    use vectorcraft_doc::source::READ_STEP;
+
+    let plane = vec![255; 1024 * 1024];
+    let resources = spot_resources(b"\x0dTestUnderbase\x09Selection\x08TestBlue");
+    let f = psd(1, 6, (1024, 1024), 8, 3, &[], &resources, &[], &raw(&[plane.as_slice(); 6]));
+    let dir = vectorcraft_testkit::TempDir::new("psd-cancel-spot-planes");
+    let path = write_file(&dir, "spots.psd", &f);
+    let token = CancelToken::new();
+    let stop = token.clone();
+    let sink: ProgressSink = std::rc::Rc::new(move |done, total, what| {
+        if what == READ_STEP && done < total {
+            stop.cancel();
+        }
+    });
+    let mut s = Session::new();
+    let opened = scope(&token, Some(sink), || s.execute("document.open", &json!({"path": path, "layers": false})));
+    assert_eq!(opened.unwrap_err().to_string(), crate::EngineError::Cancelled.to_string());
+    assert_eq!(s.documents().len(), 0);
 }
 
 #[test]

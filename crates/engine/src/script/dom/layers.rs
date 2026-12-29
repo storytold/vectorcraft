@@ -417,9 +417,12 @@ fn collect_editable_art(n: &crate::doc::Node, out: &mut Vec<NodeId>) -> u64 {
 }
 
 /// `hasSelectedArtwork = false` deselects the layer's art with `select.toggle`; `true` adds its
-/// visible, unlocked art with `select.add`. The rest of the selection, ruler guides included, stays,
-/// and no command runs when there is nothing to deselect or add. `true` on a layer whose art is
-/// selected already still ends the selection of text, as `selected = true` on one object does.
+/// visible, unlocked art with `select.add`, each object whole: a path with only some anchors or
+/// segments selected and type selected by its type path alone are added too. The rest of the
+/// selection, ruler guides included, stays, and no command runs when there is nothing to deselect or
+/// add. After `select.add`, other type selected by its type path is selected itself. `true` on a
+/// layer whose art is selected already still ends the selection of text, as `selected = true` on one
+/// object does.
 fn layer_set_has_selected(h: &Host, a: &[Data]) -> Answer {
     let on = boolean(arg(a, 1), "hasSelectedArtwork")?;
     let (doc, id) = this_layer(h, a)?;
@@ -455,8 +458,14 @@ fn layer_set_has_selected(h: &Host, a: &[Data]) -> Answer {
                 _ => candidates.push(o),
             }
         }
-        let mut have: std::collections::HashSet<NodeId> = selected.iter().copied().collect();
+        // An object selected only in part, itself or by a path inside it, is added too, which selects
+        // it whole.
+        let picked = st.selection.with_picked_paths(&st.doc);
+        let held: std::collections::HashSet<NodeId> = selected.iter().copied().collect();
+        let mut have = held.clone();
+        have.retain(|o| !picked.contains(o) && !st.selection.is_part_selected(*o));
         let mut ids = Vec::new();
+        let mut added = 0;
         for o in candidates {
             if have.contains(&o) {
                 had = true;
@@ -465,9 +474,12 @@ fn layer_set_has_selected(h: &Host, a: &[Data]) -> Answer {
             if !crate::cmd::select::is_selectable(&st.doc, st.isolation, &locks, o) || (s.guides_locked() && crate::is_guide_path(&st.doc, o)) {
                 continue;
             }
-            // Only art that would be added counts toward the limit.
-            if selected.len() + ids.len() >= MAX_LISTED {
-                return Ok((ids, true));
+            // Only art that is not selected yet counts toward the limit.
+            if !held.contains(&o) {
+                if selected.len() + added >= MAX_LISTED {
+                    return Ok((ids, true));
+                }
+                added += 1;
             }
             have.insert(o);
             ids.push(o);
@@ -483,8 +495,8 @@ fn layer_set_has_selected(h: &Host, a: &[Data]) -> Answer {
         }
         return Ok(Data::Undefined);
     }
-    let command_id = if on { "select.add" } else { "select.toggle" };
-    on_doc(h, doc.uid, false, |h| command(h, command_id, &json!({"ids": ids.iter().map(|i| i.0).collect::<Vec<_>>()})))?;
+    let (command_id, params) = super::selected_command(&ids, on);
+    on_doc(h, doc.uid, false, |h| command(h, command_id, &params))?;
     super::text::selection::end_in(h, doc.uid);
     Ok(Data::Undefined)
 }
@@ -530,7 +542,6 @@ fn layer_z_order(h: &Host, a: &[Data]) -> Answer {
     let (parent, index) = with_doc(h, doc, |_, st| {
         let d = &st.doc;
         let (parent, i, _) = d.position(id).ok_or_else(|| HostError::Error(STALE_LAYER.into()))?;
-        let floor = usize::from(parent.and_then(|p| d.node(p)).is_some_and(crate::doc::Node::clips));
         let count = art_count(d, parent);
         let last = count.saturating_sub(1);
         // One step passes the next layer beside it, and the art between them.
@@ -538,8 +549,8 @@ fn layer_z_order(h: &Host, a: &[Data]) -> Answer {
         let to = match method {
             "ZOrderMethod.BRINGTOFRONT" => last,
             "ZOrderMethod.BRINGFORWARD" => (i + 1..count).find(layer_at).unwrap_or(i),
-            "ZOrderMethod.SENDBACKWARD" => (floor.min(i)..i).rev().find(layer_at).unwrap_or(i),
-            "ZOrderMethod.SENDTOBACK" => floor.min(i),
+            "ZOrderMethod.SENDBACKWARD" => (0..i).rev().find(layer_at).unwrap_or(i),
+            "ZOrderMethod.SENDTOBACK" => 0,
             _ => return Err(HostError::Type("zOrder needs a ZOrderMethod value".into())),
         };
         Ok((parent, to))
@@ -594,7 +605,6 @@ fn layer_move(h: &Host, a: &[Data]) -> Answer {
         let from = d.position(id);
         let here = |p: Option<NodeId>| from.is_some_and(|(q, ..)| q == p);
         let count = art_count(d, into) - usize::from(here(into));
-        let floor = usize::from(into.and_then(|p| d.node(p)).is_some_and(crate::doc::Node::clips) && count > 0);
         let index = match (how, beside) {
             (Placement::Above | Placement::Below, Some(b)) => {
                 if b == id {
@@ -612,7 +622,7 @@ fn layer_move(h: &Host, a: &[Data]) -> Answer {
             (Placement::Bottom, _) => 0,
             _ => count,
         };
-        Ok((into, index.max(floor)))
+        Ok((into, index))
     })?;
     put_layer(h, doc, id, into, index)?;
     Ok(arg(a, 0).clone())
@@ -954,12 +964,13 @@ fn art_remove_all(h: &Host, a: &[Data], kind: Kind) -> Answer {
 }
 
 /// The ids (at most 20) among `ids` that are the clipping path of a group or layer that keeps other
-/// objects once `ids` are deleted. Deleting one would leave the next object clipping the rest.
+/// objects once `ids` are deleted. Deleting one would release the clip and show the rest whole.
 /// Deleting every path of a compound path would leave it empty, so a compound path that clips
 /// counts as deleted too.
 pub(super) fn kept_clipping_paths(d: &Document, ids: &[NodeId]) -> Vec<u64> {
     let mut going: std::collections::HashSet<NodeId> = ids.iter().copied().collect();
     let mut seen = std::collections::HashSet::new();
+    let mut clips = vectorcraft_doc::ClippingPathCache::default();
     let mut emptied: Vec<NodeId> = Vec::new();
     for p in ids.iter().filter_map(|i| d.parent_of(*i)) {
         if going.contains(&p) || !seen.insert(p) {
@@ -977,8 +988,7 @@ pub(super) fn kept_clipping_paths(d: &Document, ids: &[NodeId]) -> Vec<u64> {
         .filter(|(i, removes_mask)| {
             d.parent_of(**i).and_then(|p| d.node(p)).is_some_and(|p| {
                 let kids = p.children().map_or(&[][..], Vec::as_slice);
-                p.clips()
-                    && kids.first().is_some_and(|f| f.id == **i)
+                clips.get(d, p.id) == Some(**i)
                     && kids.iter().any(|k| {
                         if *removes_mask {
                             crate::cmd::has_remaining_clip_art(k, &|id| going.contains(&id))

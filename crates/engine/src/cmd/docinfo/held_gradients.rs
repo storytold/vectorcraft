@@ -95,14 +95,11 @@ fn drawn_members<'a>(d: &Document, n: &'a Node, changes: Option<&Changes>) -> Ve
         let drawn: HashSet<_> = spec.drawn_art(Some(d)).iter().map(Arc::as_ptr).collect();
         return spec.repeated().iter().filter(|c| drawn.contains(&Arc::as_ptr(c))).map(|c| &**c).collect();
     }
-    let members = n.children().map_or(&[][..], |c| c.as_slice());
-    let skipped = members.first().is_some_and(|clip| {
-        n.clips() && {
-            let paint = changes.and_then(|c| c.get(&Arc::as_ptr(clip))).unwrap_or(clip).clip_paint();
-            paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none()
-        }
+    let skipped = n.clipping_path().is_some_and(|clip| {
+        let paint = changes.and_then(|c| c.get(&Arc::as_ptr(clip))).unwrap_or(clip).clip_paint();
+        paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none()
     });
-    members.iter().skip(usize::from(skipped)).map(|c| &**c).collect()
+    n.children_over_clipping_path().skip(usize::from(skipped)).map(|c| &**c).collect()
 }
 
 /// Whether `n` is a Repeater that paints its copies in the solid colors it samples.

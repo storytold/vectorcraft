@@ -419,6 +419,68 @@ fn a_button_saved_before_its_item_was_built_is_the_items() {
     assert_eq!(left, json!(["object.lock"]));
 }
 
+/// The menu path of a Window menu item names the item's button by its place in either layout of the menu, whichever
+/// one is on.
+#[test]
+fn a_window_menu_path_of_either_layout_names_the_items_button() {
+    let mut app = app();
+    for one_list in [false, true] {
+        app.session.prefs.window_panels_in_one_list = one_list;
+        for path in ["menu:Window › Document Bar", "menu:Window › Toolbars › Document Bar"] {
+            let added = app.run("toolbar.addCommand", json!({"command": path, "toolbar": "Mine"})).unwrap();
+            assert_eq!(added, json!(["window.documentBar"]), "{path} {one_list}");
+            app.run("toolbar.removeCommand", json!({"command": path, "toolbar": "Mine"})).unwrap();
+        }
+    }
+}
+
+/// Add Command's results and a button's name give the place of a panel and of a bar in the layout of the Window menu that
+/// is on. The label stays, and so does the name of a command of another menu.
+#[test]
+fn panels_and_bars_are_named_by_their_place_in_the_current_layout() {
+    crate::i18n::set_current(Lang::EN);
+    let mut app = app();
+    let ctx = crate::testing::ui_context();
+    for (one_list, guide, bar) in
+        [(false, "Window › Color Tools › Color Guide", "Window › Toolbars › Document Bar"), (true, "Window › Color Guide", "Window › Document Bar")]
+    {
+        app.session.prefs.window_panels_in_one_list = one_list;
+        for (id, query, name) in
+            [("panel:colorGuide", "color guide", guide), ("window.documentBar", "document bar", bar), ("object.group", "group", "Object › Group")]
+        {
+            let mut found = vec![];
+            let mut out = ctx.run_ui(egui::RawInput::default(), |ui| found = palette::command_matches(&mut app, ui, query, 40));
+            out.textures_delta.clear();
+            let shown = found.iter().find(|(key, _)| key == id).map(|(_, name)| name.as_str());
+            assert_eq!(shown, Some(name), "{id}, one list: {one_list}");
+        }
+        let listed = |name: &str| ButtonText { label: "Color Guide".into(), name: name.into(), command: CommandRef::new("window.panel") };
+        let text = button_text("panel:colorGuide", Some(listed("Window › Show Panel › Color Guide")), one_list).unwrap();
+        let toggles = CommandRef::with_params("window.panel", json!({"panel": "colorGuide", "toggle": true}));
+        assert_eq!(text, ButtonText { command: toggles, ..listed(guide) });
+    }
+}
+
+#[test]
+fn a_brush_library_item_keeps_its_id_and_search_shows_its_current_path() {
+    crate::i18n::set_current(Lang::EN);
+    let grouped = menu_bar_items_with_panels(false);
+    let one_list = menu_bar_items_with_panels(true);
+    let command = CommandRef::with_params("window.brushLibrary", json!({"library": "arrows"}));
+    let grouped_item = grouped.items.iter().find(|item| item.command == command).expect("Arrows in the grouped menu");
+    let one_list_item = one_list.items.iter().find(|item| item.command == command).expect("Arrows in the one-list menu");
+    assert_eq!(grouped_item.id, one_list_item.id);
+
+    for (one_list, item, path) in
+        [(false, grouped_item, &["Window", "Artwork Libraries", "Brush Libraries"][..]), (true, one_list_item, &["Window", "Brush Libraries"][..])]
+    {
+        assert_eq!(item.path.as_slice(), path);
+        let entries = search_entries(Lang::EN, one_list);
+        let entry = entries.iter().find(|entry| entry.ids().contains(&item.id)).expect("Arrows in Add Command search");
+        assert_eq!(entry.path().iter().map(|part| part.as_str()).collect::<Vec<_>>(), path);
+    }
+}
+
 /// A saved button for an export or a library save that writes no file without a path loads as the
 /// button that opens its dialog, with its label, and once when the toolbar holds both. A click on
 /// the one for Export Cut File opens the Cut dialog.
@@ -635,7 +697,6 @@ fn rows_that_list_the_users_own_things_are_left_out() {
         "app.language",
         "text.setStyle",
         menus::PLACEHOLDER,
-        crate::scripts_menu::COMMAND,
         crate::dialogs::perspective_presets::SLOT,
     ];
     let custom = CommandRef::with_params("view.snappingPreset", json!({"preset": "custom"}));
@@ -706,6 +767,43 @@ fn the_icons_are_the_apps() {
             assert_ne!(icon(&item.id, tools), Some("rect_dashed"), "{}: the icon of a tool with none", item.id);
         }
     }
+}
+
+/// Each button a toolbar can hold that shows its label is an entry of `text_buttons.txt`, which
+/// `cargo xtask icons` checks from the source, and each entry is such a button. An installed plug-in's
+/// commands, panels and effects bring no icon.
+#[test]
+fn a_button_without_an_icon_is_listed_as_text() {
+    fn matches(pattern: &str, id: &str) -> bool {
+        let Some((start, rest)) = pattern.split_once('*') else { return pattern == id };
+        let Some(mut left) = id.strip_prefix(start) else { return false };
+        let Some((middle, end)) = rest.rsplit_once('*') else { return left.ends_with(rest) };
+        for part in middle.split('*') {
+            let Some(at) = left.find(part) else { return false };
+            left = &left[at + part.len()..];
+        }
+        left.ends_with(end)
+    }
+    let of_plugin = |id: &str| {
+        let panel = id.strip_prefix("panel:").and_then(crate::panels::plugin_panel::parse);
+        let effect = id.strip_prefix("effect:").and_then(vectorcraft_plugins::effect::plugin_id);
+        vectorcraft_engine::cmd::plugin::is_command_id(id) || panel.is_some() || effect.is_some()
+    };
+    let listed: Vec<&str> = include_str!("../text_buttons.txt")
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#') && !line.starts_with("reason:"))
+        .collect();
+    let of_menus = menu_bar_items();
+    let of_menus = of_menus.items.iter().filter(|item| item.built()).map(|item| item.id.clone());
+    let results = palette::items().into_iter().map(|(_, id)| id).filter(|id| palette::is_command(id));
+    let ids: Vec<String> = results.chain(of_menus).filter(|id| !of_plugin(id)).collect();
+    assert!(ids.iter().any(|id| id == CMYK) && ids.iter().any(|id| id == "object.group"), "{} buttons", ids.len());
+    let text: Vec<&String> = ids.iter().filter(|id| icon(id, ToolIcons::Current).is_none()).collect();
+    let missing: Vec<_> = text.iter().filter(|id| !listed.iter().any(|entry| matches(entry, id))).collect();
+    assert!(missing.is_empty(), "no icon and no entry in text_buttons.txt: {missing:#?}");
+    let stale: Vec<_> = listed.iter().filter(|entry| !text.iter().any(|id| matches(entry, id))).collect();
+    assert!(stale.is_empty(), "entries of text_buttons.txt that no button needs: {stale:#?}");
 }
 
 /// A click on a button gives its command no params, so the table holds no command that is named for

@@ -8,7 +8,7 @@ impl VectorcraftApp {
     /// Open a link in the browser (Help → Discord, website, GitHub…).
     pub fn open_url(&mut self, url: &str) {
         self.pending_url = Some(url.to_string());
-        self.ui.status = format!("Opened {url}");
+        self.status(format!("Opened {url}"));
         // The next frame's tick opens it: one asked for in a frame needs another.
         if let Some(ctx) = &self.ui_ctx {
             ctx.request_repaint();

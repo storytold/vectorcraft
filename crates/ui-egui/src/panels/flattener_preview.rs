@@ -14,9 +14,10 @@ use std::sync::Arc;
 use craft::behavior::CanvasTransform;
 use craft::theme::variant::Tone;
 use craft::ui::buttons::Button;
-use craft::ui::contract::{Bind, Entry, Politeness, Props as _, Show as _, ShowContainer as _, Sizing};
+use craft::ui::contract::{Bind, Entry, FieldLayout, LabelScheme, Politeness, Props as _, Show as _, ShowContainer as _, Sizing};
 use craft::ui::display::{Divider, Shade, Text};
-use craft::ui::layout_components::{Row, Stack};
+use craft::ui::form::{Field, FieldGroup};
+use craft::ui::layout_components::Row;
 use craft::ui::menu::PanelRow;
 use craft::ui::notices::{Notice, NoticeLayout};
 use craft::ui::patterns::form_dialogs::{DialogFields, ParamRows, PreviewPane, PreviewView, PreviewZoom};
@@ -35,6 +36,7 @@ use vectorcraft_engine::cmd::flatten::{FlattenReport, Highlight, Overprints};
 use vectorcraft_render::RenderOptions;
 use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_trim_inner_lobes};
 
+use super::attributes::side_name;
 use crate::VectorcraftApp;
 use crate::dialogs::{flatten, form};
 
@@ -145,7 +147,8 @@ type Key = (u64, Highlight, bool, u32, egui::Color32, u64, u64);
 /// The preview as drawn: for what, and its texture.
 #[derive(Default)]
 struct Drawn {
-    key: Option<Key>,
+    /// Also which making of the picture this is ([`crate::ink_retry::KeptPicture::tries`]).
+    key: Option<(Key, u64)>,
     tex: Option<egui::TextureHandle>,
 }
 
@@ -245,6 +248,31 @@ fn custom(app: &VectorcraftApp) -> bool {
     !app.session.flattener_presets().iter().any(|p| p.name == set.preset && p.options == set.options)
 }
 
+/// The Overprints and Preset fields, whose selects start and end at the same edges: beside their labels, or under them in
+/// a `compact` panel, where the names of the presets need the whole width.
+fn flattening_fields(app: &VectorcraftApp, ui: &mut Ui, set: &mut Settings, compact: bool) {
+    let layout = if compact { FieldLayout::Above } else { FieldLayout::Beside };
+    FieldGroup::new(tl!("Flattener options")).labels(LabelScheme::Inspector).show(ui, |ui, _| {
+        Field::new(side_name(tl!("Overprints:"))).layout(layout).show(ui, |ui, _| {
+            let entries = Overprints::ALL.map(|o| Entry::new(o, o.label()));
+            Select::new(tl!("Overprints"), Bind::bound(&mut set.overprints), &entries).sizing(Sizing::FillWidth).show(ui);
+        });
+        Field::new(side_name(tl!("Preset:"))).layout(layout).show(ui, |ui, _| {
+            let names = flatten::preset_names(app);
+            let is_custom = custom(app);
+            let current = if is_custom { String::new() } else { set.preset.clone() };
+            let mut fields = DialogFields::from_pairs([("preset", current.clone())]);
+            flatten::preset_picker(ui, &mut fields, "preset", &names, is_custom);
+            if !ui.is_sizing_pass()
+                && let Some(name) = fields.text("preset").filter(|name| *name != current)
+                && let Some(p) = app.session.flattener_preset(name)
+            {
+                (set.preset, set.options) = (p.name, p.options);
+            }
+        });
+    });
+}
+
 /// The panel body.
 pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     if app.session.active().is_none() {
@@ -272,33 +300,7 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
         let picker = if compact { picker.sizing(Sizing::FillWidth) } else { picker };
         picker.show(ui);
     });
-    Row::new().fill_width().wrap(true).show(ui, |ui, _| {
-        Text::new(tl!("Overprints:")).shade(Shade::Muted).show(ui);
-        let entries = Overprints::ALL.map(|o| Entry::new(o, o.label()));
-        let picker = Select::new(tl!("Overprints"), Bind::bound(&mut set.overprints), &entries);
-        let picker = if compact { picker.sizing(Sizing::FillWidth) } else { picker };
-        picker.show(ui);
-    });
-    let preset_id = ui.scope_id().with("flattener-preset-row");
-    let mut preset = |ui: &mut Ui| {
-        Text::new(tl!("Preset:")).shade(Shade::Muted).show(ui);
-        let names = flatten::preset_names(app);
-        let is_custom = custom(app);
-        let current = if is_custom { String::new() } else { set.preset.clone() };
-        let mut fields = DialogFields::from_pairs([("preset", current.clone())]);
-        flatten::preset_picker(ui, &mut fields, "preset", &names, is_custom);
-        if !ui.is_sizing_pass()
-            && let Some(name) = fields.text("preset").filter(|name| *name != current)
-            && let Some(p) = app.session.flattener_preset(name)
-        {
-            (set.preset, set.options) = (p.name, p.options);
-        }
-    };
-    if compact {
-        Stack::new().id(preset_id).fill_width().show(ui, |ui, _| preset(ui));
-    } else {
-        Row::new().id(preset_id).fill_width().wrap(true).show(ui, |ui, _| preset(ui));
-    }
+    flattening_fields(app, ui, &mut set, compact);
     if set.show_options {
         Divider::horizontal().show(ui);
         let params = flatten::option_params(&[], "");
@@ -341,7 +343,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
     }
 }
 
-/// The preview: the whole snapshot rendered once per [`Key`], grey under a highlight with the
+/// The preview: the whole snapshot rendered once per [`Key`], and again while it lacks a CMYK image
+/// for want of memory ([`crate::ink_retry`]), grey under a highlight with the
 /// highlighted art in the theme's error colour, in a pane that zooms and pans it.
 /// A click zooms in 2× about the point clicked and an Alt-click zooms out 2×, within [`fitting_view`]'s range.
 fn preview_area(app: &mut VectorcraftApp, ui: &mut Ui, highlight: egui::Color32, h: Highlight, overprints: Overprints) {
@@ -354,10 +357,12 @@ fn preview_area(app: &mut VectorcraftApp, ui: &mut Ui, highlight: egui::Color32,
     let px = ((w * ui.ctx().pixels_per_point() * 4.0).ceil().max(1.0) as u32).next_power_of_two().min(most);
     let mut drawn = drawn.borrow_mut();
     let Drawn { key, tex } = &mut *drawn;
-    let k = (shot.generation, h, overprints == Overprints::Simulate, px, highlight, super::color_key(), vectorcraft_text::layout_inputs());
+    let k: Key = (shot.generation, h, overprints == Overprints::Simulate, px, highlight, super::color_key(), vectorcraft_text::layout_inputs());
+    let kept = crate::ink_retry::KeptPicture::new(ui.ctx(), "flattener-preview", (k.0, h.label(), k.2, k.3, k.4, k.5, k.6));
+    let k = (k, kept.tries());
     if *key != Some(k) || tex.is_none() {
         let r = renderer.get_or_insert_with(Default::default);
-        let img = render(r, shot, shot.fit, [px, px], h, overprints, highlight);
+        let img = kept.draw(|| render(r, shot, shot.fit, [px, px], h, overprints, highlight));
         match tex {
             Some(tx) => tx.set(img, egui::TextureOptions::LINEAR),
             None => *tex = Some(ui.ctx().load_texture("flattener-preview", img, egui::TextureOptions::LINEAR)),
@@ -494,7 +499,7 @@ pub(crate) fn run(app: &mut VectorcraftApp, id: &str, _params: &Value) -> Option
             app.run("flattener.presets.save", json!({ "options": app.ui.flattener_preview.options })).map(|r| {
                 let name = r["name"].as_str().unwrap_or_default().to_string();
                 app.ui.flattener_preview.preset = name.clone();
-                let _ = app.run("ui.flattenerPresetsDialog", json!({ "selected": name }));
+                super::run_or_report(app, "ui.flattenerPresetsDialog", json!({ "selected": name }));
                 Value::Null
             })
         }

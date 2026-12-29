@@ -5,11 +5,12 @@ use std::sync::Arc;
 
 use craft::behavior::Selection;
 use craft::theme::TypeRole;
+use craft::ui::buttons::FILLED;
 use craft::ui::contract::{CollectionEvent, Gap};
 use craft::ui::display::{Elide, EmptyFace, Picture, PictureSize, Shade, Text};
+use craft::ui::layout::RowAlign;
 use craft::ui::layout_components::Grid;
 use craft::ui::list::{ThumbAspect, ThumbPoints, ThumbSize};
-use craft::ui::notices::NoticeAction;
 use craft::ui::primitives::{
     ContentPainterCx, HAlign, LoadFailure, LoadedPicture, PaintShape, Priority, Revision, StrokeWidth, TextRun, ThumbPaint, ThumbRender,
     ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails,
@@ -25,7 +26,7 @@ use super::window::{Contents, Tab, painted};
 use super::*;
 
 /// The height of an artboard in its tile, in points.
-const LETTER: f32 = 28.;
+pub(super) const LETTER: f32 = 28.;
 
 /// The most letters the tab shows at once. A longer list scrolls in the grid, which then builds only the rows in view.
 const MOST_WHOLE: usize = 400;
@@ -252,17 +253,17 @@ impl Contents<'_> {
             (None, None) if waits => tr("Press Preview to read the letters.").to_owned(),
             (None, None) => tr("Reading letters…").to_owned(),
         };
-        let choosing = self.choosing();
+        let folders = self.picks_folders;
         let import = Grid::new(&HEADER).fill_width().show(ui, |ui, _| {
             Stack::new().fill_width().gap(Gap::Tight).show(ui, |ui, _| {
                 Text::new(family.to_owned()).role(TypeRole::BodyStrong).elide(Elide::End).show(ui);
                 let note = Text::new(note.clone()).role(TypeRole::Caption);
                 if error.is_some() { note.tone(Tone::Bad) } else { note.shade(Shade::Muted) }.show(ui);
             });
-            Button::new(tr("Import Letters…")).enabled(!choosing).show(ui).clicked()
+            import_fonts::pick_button(ui, lang, tl_later!("Import Fonts…"), folders, FILLED)
         });
-        if import.inner == Some(true) {
-            self.asked.action = Some("browse");
+        if let Some(Some(action)) = import.inner {
+            self.asked.action = Some(action);
         }
     }
 
@@ -337,14 +338,14 @@ impl Contents<'_> {
         let picture = Picture::painter(tr("Letters A, B and C"), ThumbAspect::of_size(ui.available_width(), SAMPLE), sample_letters);
         picture.extent(PictureSize::Fill).show(ui);
         let text = tr("Draw one letter on each artboard. Name the artboards A, B, C and so on, and they appear here.");
-        let notice = Notice::new(Tone::Neutral, text).title(tr("Draw your first letter")).layout(NoticeLayout::Centred);
-        let notice = notice.action(NoticeAction::new(tr("Open Drawing…")));
-        let taken = notice.action(NoticeAction::new(tr("Import from a Font…")).enabled(!self.choosing())).show(ui).action;
-        match taken {
-            Some(0) => self.asked.action = Some("open"),
-            Some(_) => self.asked.action = Some("browse"),
-            None => {}
-        }
+        Notice::new(Tone::Neutral, text).title(tr("Draw your first letter")).layout(NoticeLayout::Centred).show(ui);
+        let (folders, action) = (self.picks_folders, &mut self.asked.action);
+        Row::new().fill_width().align(RowAlign::Center).wrap(true).show(ui, |ui, _| {
+            if Button::new(tr("Open Drawing…")).show(ui).clicked() {
+                *action = Some("open");
+            }
+            *action = action.or(import_fonts::pick_button(ui, lang, tl_later!("Import Fonts…"), folders, FILLED));
+        });
     }
 }
 
@@ -372,7 +373,7 @@ enum Read {
 fn tile(lang: crate::i18n::Lang, uid: u64, side: f32, entry: &Entry, read: Read) -> Tile<'_> {
     let text = entry.character.to_string();
     let missing = read == Read::Done && !entry.drawn();
-    let name = if missing { "Letter {letter}, not drawn" } else { "Letter {letter}" };
+    let name = if missing { tl_later!("Letter {letter}, not drawn") } else { tl_later!("Letter {letter}") };
     let tile = Tile::new(text.clone()).accessible_name(crate::i18n::fmt(crate::i18n::tr(lang, name), &[("letter", &text)]));
     if read == Read::Waiting {
         return tile.empty_face(EmptyFace::Waiting);
@@ -434,7 +435,7 @@ fn paint_letter(cx: &ContentPainterCx<'_>, rect: egui::Rect, side: f32, (uid, ch
 }
 
 /// `art` in `ink` on a transparent picture of `size` pixels with `density` pixels per point.
-fn draw(art: &LetterArt, size: [u32; 2], density: f32, ink: egui::Color32) -> Result<egui::ColorImage, String> {
+pub(super) fn draw(art: &LetterArt, size: [u32; 2], density: f32, ink: egui::Color32) -> Result<egui::ColorImage, String> {
     let [r, g, b, _] = ink.to_normalized_gamma_f32();
     let side = f64::from(size[0].min(size[1])) / f64::from(density);
     let doc = art.fit(side, f64::from(LETTER), Color::from_display_rgb([r, g, b]))?;
@@ -587,7 +588,7 @@ mod tests {
         assert!((after.0 - before.0).abs() < 0.5 && (after.1 - before.1).abs() < 0.5, "{before:?} became {after:?}");
 
         let (texts, place) = (panel.texts(), dialog(&panel));
-        let bar = egui::pos2(panel.rect("Import Letters…").right() + 9., place.center().y);
+        let bar = egui::pos2(panel.rect("Letters").right() + 9., place.center().y);
         panel.drag_hold_between(bar, bar + egui::vec2(0., 60.));
         panel.release();
         assert_eq!(dialog(&panel), place, "the window stays");
@@ -608,7 +609,7 @@ mod tests {
         for width in [380., 560.] {
             panel.exact_window(egui::vec2(width, 1600.)).frame();
             panel.frame();
-            panel.assert_whole(&["Import Letters…"], width);
+            panel.assert_whole(&["Import Fonts…"], width);
             assert!(panel.elided(name.trim()), "{width}: {:?}", panel.cut_texts());
         }
     }
@@ -896,7 +897,8 @@ mod tests {
         settle(&mut panel);
         assert!(panel.selected("Letter A") && panel.in_view("Letter A") && !panel.in_view(last));
 
-        panel.focus("Import Letters…");
+        // Shift+Tab from the grid goes to the control before it.
+        panel.key(egui::Key::Tab, egui::Modifiers::SHIFT);
         if let Some(studio) = panel.app().ui.font_studio.as_mut() {
             (studio.letters.selected, studio.letters.start) = (Some('9'), Some('9'));
         }
@@ -1096,8 +1098,7 @@ mod tests {
         assert!(find(&entries, '?').is_none());
     }
 
-    /// Without a drawing the window says how to start. The import opens the font picker, and is off while a font waits for
-    /// a choice.
+    /// Without a drawing the window says how to start: with a drawing, or with fonts.
     #[test]
     fn without_a_drawing_the_window_says_how_to_start() {
         crate::i18n::set_current(crate::i18n::Lang::EN);
@@ -1106,10 +1107,9 @@ mod tests {
         let mut panel = Panel::showing(app, show);
         panel.room(egui::vec2(800., 1000.)).frame();
         assert!(panel.shows("Draw your first letter") && panel.shows_role("Letters A, B and C", Role::IMAGE));
-        for action in ["Open Drawing…", "Import from a Font…"] {
+        for action in ["Open Drawing…", "Import Fonts…"] {
             assert!(panel.enabled_role(action, Role::BUTTON), "{action}");
         }
         assert!(!panel.shows_role("Glyphs", Role::TAB) && !panel.shows("Sample") && !panel.shows("Export TTF"));
-        assert!(panel.shows("Import font outlines") && !panel.shows("Browse font characters"), "the import by characters is closed");
     }
 }

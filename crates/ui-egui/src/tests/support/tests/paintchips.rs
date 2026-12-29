@@ -4,6 +4,14 @@ fn app() -> VectorcraftApp {
     app
 }
 
+/// The Red swatch's name in the swatch popover.
+const RED: &str = "Red, #ed1c24";
+
+/// A point of the panel's room that holds no control.
+fn outside() -> Pos2 {
+    Pos2::new(ROOM.x - 5.0, ROOM.y - 5.0)
+}
+
 /// Shift-clicks the chip named `chip`, which opens its Color Mixer. The chips come before the Color panel's wells of
 /// the same names.
 fn open_mixer(panel: &mut Panel, chip: &str) {

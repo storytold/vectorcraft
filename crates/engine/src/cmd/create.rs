@@ -1,11 +1,17 @@
 //! Creating art: shapes, paths, text.
 
+use std::borrow::Cow;
+
 use craft_geom::curvature::{self, NoCircle};
 use craft_geom::{Affine, Anchor, AnchorKind, FillRule, PathData, Point, Rect, SubPath, shapes};
 use serde_json::{Value, json};
+use vectorcraft_doc::hit::{drawn_object, drawn_transform};
 use vectorcraft_doc::{Appearance, CharStyle, Document, LiveShape, Node, NodeKind, Selection, TextObject};
+use vectorcraft_tools::addons::box3d::CustomShape;
+pub use vectorcraft_tools::draw2::ease_arc_ends;
 
 use super::newart::NewArt;
+use super::oncanvas::{CanvasArt, drawing_into};
 use super::{
     CommandSpec, NodeId, Result, Session, bad, bool_or, check_numbers, check_switches, cmd, color_value, f64_or, f64_req, finite_numbers, has_doc,
     index_opt, number_or, object_param, str_param, switch_or,
@@ -182,7 +188,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Curvature Circle",
             [],
             None,
-            "{id, subpath?=0, segment, t: 0..1, convex?=false, constantRadius?=true, anchors?: \"standard\"|\"touch\" (default standard: a live ellipse with four anchors at 0°, 90°, 180° and 270°; touch: a path with an anchor where the circle touches the path and one every 90° from there), select?: bool = true (false keeps the prior selection)} → {id, cx, cy, radius, nominal}: a circle with the current paint that touches path `id` at `t` on the segment and bends as the path bends there (its circle of curvature), on the side the path bends toward, or on the other side with convex; with constantRadius, a segment that is the usual cubic of a circular arc of 90° or less gives a circle of that arc's own radius (nominal: true), on the concave side the arc's own circle, and with constantRadius false the cubic's own curvature at `t`; not pixel-aligned even while Align New Objects to Pixel Grid is on; a straight stretch, a cusp, a corner anchor (t 0 or 1 where two segments meet at an angle of more than half a degree and the anchor is not marked smooth with both handles pulled out, or where they turn by 90° or more; segments of no length between them are passed over, and an anchor reached past one is treated as not marked smooth), a guide, or a circle reaching past the canvas is an error, and nothing is drawn",
+            "{id, subpath?=0, segment, t: 0..1, convex?=false, constantRadius?=true, anchors?: \"standard\"|\"touch\" (default standard: a live ellipse with four anchors at 0°, 90°, 180° and 270°; touch: a path with an anchor where the circle touches the path and one every 90° from there), drawn?: bool (false; true: the path is where the blends that hold it place it, which differs from where it is stored inside a blend key that the blend moves or turns along its spine; with either value the circle follows the path itself, not the outline that a live effect such as Offset Path gives it), select?: bool = true (false keeps the prior selection)} → {id, cx, cy, radius, nominal}: a circle with the current paint that touches path `id` at `t` on the segment and bends as the path bends there (its circle of curvature), on the side the path bends toward, or on the other side with convex; with constantRadius, a segment that is the usual cubic of a circular arc of 90° or less gives a circle of that arc's own radius (nominal: true), on the concave side the arc's own circle, and with constantRadius false the cubic's own curvature at `t`; not pixel-aligned even while Align New Objects to Pixel Grid is on; a straight stretch, a cusp, a corner anchor (t 0 or 1 where two segments meet at an angle of more than half a degree and the anchor is not marked smooth with both handles pulled out, or where they turn by 90° or more; segments of no length between them are passed over, and an anchor reached past one is treated as not marked smooth), a guide, or a circle reaching past the canvas is an error, and nothing is drawn",
             has_doc,
             curvature_circle
         ),
@@ -191,7 +197,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Line Segment",
             [],
             None,
-            "{x1, y1, x2, y2, fill?: bool (Fill Line: the current fill, else none), select?: bool = true (false keeps the prior selection)} → {id}",
+            "{x1, y1, x2, y2, fill?: bool (Fill Line: the current fill, else none), join?: bool (default false), joinStart?: {id, end: \"start\"|\"end\", subpath?: index (default: the last open subpath)}, joinEnd?: {id, end, subpath?}, select?: bool = true (false keeps the prior selection)} → {id, joined?}. With `join`, an end of the line on an end of an editable open path (inside the isolated group in isolation mode, and not one that a blend draws turned or elsewhere) joins the line to that path, which keeps its look and, when one end joins, its direction (a path in the selection comes first); with both ends on open path ends the second path joins too, or the path closes when both are its own ends. The result then has `joined: true` and `id` is the joined path (or its compound path). `joinStart` and `joinEnd` (only with `join`) name the path ends that (x1, y1) and (x2, y2) are on, and then only the ends named join; one that is not an end of an editable open path at that point is an error. With `join`, a line whose ends are the same point is an error, and nothing is drawn",
             has_doc,
             line
         ),
@@ -209,7 +215,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Arc",
             [],
             None,
-            "{x1, y1, x2, y2, baseAlong?: x|y (default x; at a positive slope an x arc leaves (x1, y1) along x and a y arc along y, a negative slope swaps them and 0 is a straight chord), closed?, fillArc?, slope?: −100…100 (default 100), rotation?: deg clockwise about (x1, y1), easeEnds?: bool (default: prefs easeArcEnds), select?: bool = true (false keeps the prior selection)} or {x, y, lengthX, lengthY, reference?: 0–8 (default 0), baseAlong?: x|y (either case; default x), slope?: −100…100 (default 50), closed?, fillArc?, rotation?: deg clockwise about the reference point (x, y), easeEnds?: bool (default: prefs easeArcEnds), select?: bool = true (false keeps the prior selection)} (0: upright); easeEnds true draws an open arc whose slope is between 0 and ±100 as the quarter ellipse of slope ±100 blended with its straight chord, the chord weighted by 1 − |slope|/100, so each end leaves partly along the chord; a reference or baseAlong given as anything else (null included) or a slope outside its range is an error and draws nothing → {id}",
+            "{x1, y1, x2, y2, baseAlong?: x|y (default x; at a positive slope an x arc leaves (x1, y1) along x and a y arc along y, a negative slope swaps them and 0 is a straight chord), closed?, fillArc?, slope?: −100…100 (default 100), rotation?: deg clockwise about (x1, y1), easeEnds?: bool (default: prefs easeArcEnds), join?: bool (default false), joinStart?: {id, end: \"start\"|\"end\", subpath?: index}, joinEnd?: {id, end, subpath?}, select?: bool = true (false keeps the prior selection)} or {x, y, lengthX, lengthY, reference?: 0–8 (default 0), baseAlong?: x|y (either case; default x), slope?: −100…100 (default 50), closed?, fillArc?, rotation?: deg clockwise about the reference point (x, y), easeEnds?: bool (default: prefs easeArcEnds), join?: bool (default false), joinStart?, joinEnd?, select?: bool = true (false keeps the prior selection)} (0: upright); easeEnds true draws an open arc whose slope is between 0 and ±100 as the quarter ellipse of slope ±100 blended with its straight chord, the chord weighted by 1 − |slope|/100, so each end leaves partly along the chord; a reference or baseAlong given as anything else (null included) or a slope outside its range is an error and draws nothing; `join` joins an open arc to the open paths whose ends its ends are on, and `joinStart` and `joinEnd` name the path ends that its first and last points are on, as in shape.line (the result then has `joined: true`), and with a closed arc, or one whose ends are the same point, is an error → {id, joined?}",
             has_doc,
             arc
         ),
@@ -218,7 +224,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Three-Point Arc",
             [],
             None,
-            "{start: [x, y], end: [x, y], through?: [x, y], toward?: [x, y], at?: \"start\"|\"end\" (default \"start\"; only with `toward`), join?: bool (default false), select?: bool = true (false keeps the prior selection)} → {id, cx, cy, radius, sweep, joined?}: an open circular arc from `start` to `end` in the current stroke (black when it is none) with no fill, its ends exactly at the two points (not pixel-aligned). With `through`, the arc passes through that point, an anchor of the path; with `toward`, it leaves the end `at` names heading toward that point (its tangent there). Give exactly one of `through` and `toward`; `at` with `through` is an error. `sweep` is the arc's turn in degrees, positive clockwise on the page. With `join`, an end of the arc on an end of an editable open path (inside the isolated group in isolation mode) joins the arc to that path, which keeps its look and, when one end joins, its direction (a path in the selection comes first); with both ends on open path ends the second path joins too, or the path closes when both are its own ends. The result then has `joined: true` and `id` is the joined path (or its compound path). A `join` that is not true or false is an error. Two points that are the same, three on one line, or an arc reaching past the canvas are an error, and nothing is drawn",
+            "{start: [x, y], end: [x, y], through?: [x, y], toward?: [x, y], at?: \"start\"|\"end\" (default \"start\"; only with `toward`), join?: bool (default false), select?: bool = true (false keeps the prior selection)} → {id, cx, cy, radius, sweep, joined?}: an open circular arc from `start` to `end` in the current stroke (black when it is none) with no fill, its ends exactly at the two points (not pixel-aligned). With `through`, the arc passes through that point, an anchor of the path; with `toward`, it leaves the end `at` names heading toward that point (its tangent there). Give exactly one of `through` and `toward`; `at` with `through` is an error. `sweep` is the arc's turn in degrees, positive clockwise on the page. With `join`, an end of the arc on an end of an editable open path (inside the isolated group in isolation mode, and not one that a blend draws turned or elsewhere) joins the arc to that path, which keeps its look and, when one end joins, its direction (a path in the selection comes first); with both ends on open path ends the second path joins too, or the path closes when both are its own ends. The result then has `joined: true` and `id` is the joined path (or its compound path). A `join` that is not true or false is an error. Two points that are the same, three on one line, or an arc reaching past the canvas are an error, and nothing is drawn",
             has_doc,
             three_point_arc
         ),
@@ -263,7 +269,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Create Text",
             [],
             None,
-            "{x, y, text, parent?: id (a shown, unlocked layer or group: the type goes on top of its contents, whatever the drawing mode; default: where the Type tools put new type; refused: a Shaper or Live Paint group, a compound shape, an Image Trace object, a dimension, a flare, an Objects on Path group and a plug-in's generated art, and a group inside one or inside a graph), rotation?: deg clockwise about x, y (0: level), vertical?: bool = false, size?: pt 0.1..1296 (outside it: an error, and no type is made), font?: family, style? (default Regular, or the family's closest style when it has no Regular), color? (#rrggbbaa and #rgba are refused; size, font, style and color left out come from `attrs`, else from [Normal Character Style] with the charAttrs of [Normal Paragraph Style] over it, the defaults unless the document redefined them), attrs?: {name: value} (character attributes the new type starts with, as charStyle.new takes them; the Type tools give the settings chosen with no type selected, text.newTypeStyle; default none), keepModel?: bool (as paint.setFill), area?: {width, height, fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (as text.areaOptions)}, placeholder?: bool (fill it with placeholder text instead, as the Type tools do with prefs placeholderText), justify?: \"auto\" (default: the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyAll\" (point type: aligned on x, so \"center\" centres each line on the point and \"right\" ends it there; text.setStyle changes it later), leadingModel?: \"romanBaseline\"|\"emBoxTop\", charAlign?: \"romanBaseline\"|\"emBoxTop\"|\"emBoxCenter\"|\"emBoxBottom\"|\"icfTop\"|\"icfBottom\" (default: emBoxTop and emBoxCenter while the interface is in Japanese, else romanBaseline)} → {id, bounds: {x, y, width, height} (the new type's box as document.inspect reports it, after justify), overflow?: [id] (area type whose text doesn't fit its frame: the lines past it aren't drawn; left out when it fits), warning?: text (the font or style given isn't available: the type is drawn in the fallback font or the family's closest style)}; new area type gets Auto Size (fit autoHeight) when the autoSizeAreaType preference is on. When new art's template is more than one plain fill and stroke (New Art Has Basic Appearance off) or comes from a graphic style picked with nothing selected, the type takes its fills, strokes and effects, and with Override Character Color on its characters lose the fill and stroke those paint (a `color` given keeps the fill); type with a style's look also takes the style's opacity and blend mode and is linked to it (in the document the style was picked in; elsewhere it is not linked), and its placed gradients fit the frame text wrap gives it",
+            "{x, y, text, parent?: id (a shown, unlocked layer or group: the type goes on top of its contents, whatever the drawing mode; default: where the Type tools put new type; refused: a Shaper or Live Paint group, a compound shape, an Image Trace object, a dimension, a flare, an Objects on Path group and a plug-in's generated art, and a group inside one or inside a graph), rotation?: deg clockwise about x, y (0: level), vertical?: bool = false, size?: pt 0.1..1296 (outside it: an error, and no type is made), font?: family, style? (default Regular, or the family's closest style when it has no Regular), color? (#rrggbbaa and #rgba are refused; size, font, style and color left out come from `attrs`, else from [Normal Character Style] with the charAttrs of [Normal Paragraph Style] over it, the defaults unless the document redefined them), attrs?: {name: value} (character attributes the new type starts with, as charStyle.new takes them; the Type tools give the settings chosen with no type selected, text.newTypeStyle; default none), keepModel?: bool (as paint.setFill), area?: {width, height, fit?: none|autoHeight|shrinkText|block, fitMinPercent?, wordGap?, lineGap? (as text.areaOptions)}, placeholder?: bool (fill it with placeholder text instead, as the Type tools do with prefs placeholderText), justify?: \"auto\" (default: the start of each paragraph's direction)|\"left\"|\"center\"|\"right\"|\"justifyAll\" (point type: aligned on x, so \"center\" centres each line on the point and \"right\" ends it there; text.setStyle changes it later), leadingModel?: \"romanBaseline\"|\"emBoxTop\", charAlign?: \"romanBaseline\"|\"emBoxTop\"|\"emBoxCenter\"|\"emBoxBottom\"|\"icfTop\"|\"icfBottom\" (default: emBoxTop and emBoxCenter while the interface is in Japanese, else romanBaseline), charAlignFromInterface?: bool (the charAlign is the interface's default, not a choice: the charAlign of a style applied or changed later replaces it, as it replaces romanBaseline, the default, where the type's styles set no charAlign; default: false with a charAlign given, else true)} → {id, bounds: {x, y, width, height} (the new type's box as document.inspect reports it, after justify), overflow?: [id] (area type whose text doesn't fit its frame: the lines past it aren't drawn; left out when it fits), warning?: text (the font or style given isn't available: the type is drawn in the fallback font or the family's closest style)}; new area type gets Auto Size (fit autoHeight) when the autoSizeAreaType preference is on. When new art's template is more than one plain fill and stroke (New Art Has Basic Appearance off) or comes from a graphic style picked with nothing selected, the type takes its fills, strokes and effects, and with Override Character Color on its characters lose the fill and stroke those paint (a `color` given keeps the fill); type with a style's look also takes the style's opacity and blend mode and is linked to it (in the document the style was picked in; elsewhere it is not linked), and its placed gradients fit the frame text wrap gives it",
             has_doc,
             text_create
         ),
@@ -291,16 +297,22 @@ struct Placing {
     /// Put the new path on top of the contents of this compound path or group, with the paint and
     /// pixel alignment `node.move` gives a path there ([`super::layer::NodeMove`]).
     member_of: Option<NodeId>,
+    /// The coordinates are where the canvas shows the new object, which a blend can draw away from
+    /// where the container stores it ([`drawing_into`]); else they are the stored ones.
+    drawn: bool,
 }
 
 impl Placing {
-    const ALIGNED: Self = Self { align: true, reversed: false, member_of: None };
+    const ALIGNED: Self = Self { align: true, reversed: false, member_of: None, drawn: true };
     const UNALIGNED: Self = Self { align: false, ..Self::ALIGNED };
 
     /// The placing the `reversed` and `memberOf` of command `cmd` ask for ([`on_layer`] checks the
-    /// container).
+    /// container). In a container that `parent` or `memberOf` names, the coordinates are those of its
+    /// stored contents.
     fn given(p: &Value, align: bool, cmd: &str) -> Result<Self> {
-        Ok(Self { align, reversed: switch_or(p, "reversed", false, cmd)?, member_of: object_param(p, "memberOf", cmd)? })
+        let member_of = object_param(p, "memberOf", cmd)?;
+        let drawn = member_of.is_none() && object_param(p, "parent", cmd)?.is_none();
+        Ok(Self { align, reversed: switch_or(p, "reversed", false, cmd)?, member_of, drawn })
     }
 }
 
@@ -312,7 +324,7 @@ fn add_art_turned(s: &mut Session, label: &str, kind: NodeKind, rotation: f64, p
     insert_look_turned(s, label, kind, look, None, select, bbox_turn(rotation), placing)
 }
 
-/// [`add_art`] for an object whose geometry must stay where it was computed: it is not
+/// [`add_art_turned`] for an object whose geometry must stay where it was computed: it is not
 /// pixel-aligned, even while the document's Align New Objects to Pixel Grid is on.
 fn add_art_unaligned(s: &mut Session, label: &str, kind: NodeKind) -> Result<Value> {
     add_art_turned(s, label, kind, 0.0, Placing::UNALIGNED, true)
@@ -351,21 +363,55 @@ fn insert_look_turned(
     name: Option<String>,
     select: bool,
     bbox_angle: f64,
-    Placing { align, reversed, member_of }: Placing,
+    placing: Placing,
+) -> Result<Value> {
+    insert_finished(s, label, kind, look, name, select, bbox_angle, placing, |_| ())
+}
+
+/// [`insert_look`] of a path that takes the numbers of the shape `cs` in the same edit.
+pub(crate) fn insert_shape(s: &mut Session, label: &str, kind: NodeKind, look: NewArt, name: Option<String>, cs: &CustomShape) -> Result<Value> {
+    insert_finished(s, label, kind, look, name, true, 0.0, Placing::ALIGNED, |n| cs.write_to_node(n))
+}
+
+/// [`insert_look_turned`] with `finish` run on the new object where it is drawn, before it goes in.
+#[allow(clippy::too_many_arguments)]
+fn insert_finished(
+    s: &mut Session,
+    label: &str,
+    kind: NodeKind,
+    look: NewArt,
+    name: Option<String>,
+    select: bool,
+    bbox_angle: f64,
+    Placing { align, reversed, member_of, drawn }: Placing,
+    finish: impl FnOnce(&mut Node),
 ) -> Result<Value> {
     let parent = s.doc()?.target_parent()?;
     let mode = s.draw_mode;
     let inside = s.draw_inside;
     let behind_of = s.doc()?.selection.in_paint_order(&s.doc()?.doc).first().copied();
-    let insert = |d: &mut vectorcraft_doc::Document, sel: &mut vectorcraft_doc::Selection| {
+    // What holds the new object. Draw Inside's clip group is drawn as the object it is made for.
+    let container = {
+        let d = &s.doc()?.doc;
+        match (mode, inside) {
+            (crate::DrawMode::Inside, Some(target)) if d.node(target).is_some() => Some(target),
+            (crate::DrawMode::Behind, _) => behind_of.and_then(|b| d.position(b)).map_or(parent, |(par, ..)| par),
+            _ => parent,
+        }
+    };
+    let insert = |d: &mut vectorcraft_doc::Document, sel: &mut vectorcraft_doc::Selection, art: CanvasArt| {
         let id = d.alloc_id();
         let mut n = Node::new(id, kind);
         look.apply(d, &mut n);
         if align {
-            super::object::align_new_object(d, &mut n);
+            look.align(d, &mut n);
         }
-        // A shape snaps to the pixel grid as the live shape it is drawn as: a reversed path and a
-        // compound path's member are plain paths, whose curves do not snap.
+        n.name = name;
+        n.bbox_angle = bbox_angle;
+        finish(&mut n);
+        art.store(&mut n);
+        // A shape snaps to the pixel grid where it is stored, as the live shape it is drawn as: a
+        // reversed path and a compound path's member are plain paths, whose curves do not snap.
         if reversed || member_of.is_some() {
             super::object::snap_if_aligned(&mut n);
         }
@@ -373,14 +419,12 @@ fn insert_look_turned(
             let flip = vec![true; n.path_data().map_or(0, |path| path.subpaths.len())];
             super::path::reverse_subpaths(&mut n, &flip);
         }
-        n.name = name;
-        n.bbox_angle = bbox_angle;
         let pre = wrap_snapshot(d, &n, &look);
         let mut into = None;
         match (mode, inside) {
             (crate::DrawMode::Inside, Some(target)) if d.node(target).is_some() => {
                 let group = draw_inside_group(d, target)?;
-                d.insert(Some(group), usize::MAX, n)?;
+                d.insert(Some(group), draw_inside_index(d, group), n)?;
                 into = Some((target, group));
             }
             (crate::DrawMode::Behind, _) => match behind_of.and_then(|b| d.position(b)) {
@@ -404,7 +448,9 @@ fn insert_look_turned(
         }
         Ok((id, into))
     };
-    let (id, into) = s.edit_with_unselected_geometry(label, insert, |result| (!select).then_some(result.0))?;
+    let (id, into) = drawing_into(s, container.filter(|_| drawn), |s, art| {
+        s.edit_with_unselected_geometry(label, |d, sel| insert(d, sel, art), |result| (!select).then_some(result.0))
+    })?;
     if let Some((target, group)) = into {
         isolate_draw_inside_group(s, target, group)?;
     }
@@ -415,26 +461,34 @@ fn insert_look_turned(
 /// already is the clipping path of, else one made where `target` was, with `target` as its
 /// clipping path. `target` keeps its appearance, so its fills paint behind the art drawn inside it
 /// and its strokes over that art, unclipped ([`Node::clip_paint`], #8753). New art and pastes go
-/// on top of the group's children.
+/// in at [`draw_inside_index`].
 pub(crate) fn draw_inside_group(d: &mut vectorcraft_doc::Document, target: NodeId) -> Result<NodeId> {
     if let Some(p) = d.parent_of(target)
-        && d.node(p)
-            .is_some_and(|pn| matches!(&pn.kind, NodeKind::Group { clip: true, children } if children.first().is_some_and(|c| c.id == target)))
+        && d.node(p).is_some_and(|pn| matches!(&pn.kind, NodeKind::Group { clip: true, .. } if pn.clipping_path().is_some_and(|c| c.id == target)))
     {
         return Ok(p);
     }
     let (par, idx, _) = d.position(target).ok_or(crate::EngineError::NoNode(target))?;
     let gid = d.alloc_id();
+    let mut group = Node::new(gid, NodeKind::Group { children: vec![], clip: true });
+    // The clipping path of a clipping layer goes on clipping it from inside the group.
+    super::object::mark_replacement(d, &[target], &mut group);
     d.keep_template_sources(&[target], |d| {
-        d.insert(par, idx + 1, Node::new(gid, NodeKind::Group { children: vec![], clip: true }))?;
+        d.insert(par, idx + 1, group)?;
         d.move_node(target, Some(gid), 0)
     })?;
-    // A compound path or type is the clipping path by being the group's first child; a path is
-    // marked as well, as Make Clipping Mask marks it.
-    if let Some(NodeKind::Path { clipping, .. }) = d.node_mut(target).map(|n| &mut n.kind) {
-        *clipping = true;
+    if let Some(path) = d.node_mut(target) {
+        path.set_clipping_path(true);
     }
     Ok(gid)
+}
+
+/// Where art drawn or pasted inside clip group `group` goes among its members: on top of the art in
+/// it, right under a clipping path that is on top, so the clipping path stays there. A clipping
+/// path moved under some of the art stays where it is, and new art goes on top of everything.
+pub(crate) fn draw_inside_index(d: &vectorcraft_doc::Document, group: NodeId) -> usize {
+    let Some((children, clip)) = d.node(group).and_then(|g| Some((g.children()?, g.clipping_path_index()?))) else { return usize::MAX };
+    if children.iter().skip(clip + 1).all(|c| c.is_ruler_guide()) { clip } else { usize::MAX }
 }
 
 /// Draw Inside into the isolated object (#3705): isolation mode moves to the clip group the art
@@ -709,7 +763,7 @@ fn two_or_three_points(v: &Value) -> Option<Vec<Point>> {
     }
 }
 
-/// The positions of the selected anchor points, when there are two or three. They are counted as
+/// Where the canvas shows the selected anchor points, when there are two or three. They are counted as
 /// the other anchor commands count them ([`super::path::anchor_targets`]): a selected path with
 /// anchors picked by Direct Selection gives those, and a path selected whole gives all of its own.
 /// A selected segment's ends are not selected anchor points, so a selection with segments gives
@@ -721,7 +775,8 @@ fn selected_anchor_points(s: &Session) -> Result<Option<Vec<Point>>> {
     }
     let mut points = Vec::with_capacity(4);
     for id in &st.selection.objects {
-        let Some(pd) = st.doc.node(*id).and_then(|n| n.path_data()) else { return Ok(None) };
+        let Some(n) = drawn_object(&st.doc, *id) else { return Ok(None) };
+        let Some(pd) = n.path_data() else { return Ok(None) };
         match st.selection.anchors.get(id) {
             Some(set) => {
                 for &(si, ai) in set.iter().take(4) {
@@ -740,7 +795,9 @@ fn selected_anchor_points(s: &Session) -> Result<Option<Vec<Point>>> {
 
 /// A live ellipse that touches a path at a point with the path's curvature there
 /// ([`curvature::curvature_circle_on_with`]); with `anchors: "touch"`, a plain path with an anchor
-/// at the point it touches and one every 90° from there ([`shapes::circle_with_anchors_at`]). One undo step, named as an Ellipse tool drag is.
+/// at the point it touches and one every 90° from there ([`shapes::circle_with_anchors_at`]). With
+/// `drawn: true`, the path is where the blends that hold it place it ([`drawn_object`]); its live
+/// effects do not count. One undo step, named as an Ellipse tool drag is.
 fn curvature_circle(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "shape.curvatureCircle";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
@@ -752,15 +809,19 @@ fn curvature_circle(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let convex = switch_or(p, "convex", false, C)?;
     let arcs = switch_or(p, "constantRadius", true, C)?;
+    let on_canvas = switch_or(p, "drawn", false, C)?;
     let key = "anchors";
     let at_touch = match p.get(key).map(Value::as_str) {
         None | Some(Some("standard")) => false,
         Some(Some("touch")) => true,
         Some(_) => return Err(bad(C, format!("`{key}` must be one of {}", "standard, touch"))),
     };
+    // Whether the path measured is where the canvas shows it, so that its circle is too.
+    let shown = on_canvas || drawn_transform(&s.doc()?.doc, id) == Affine::IDENTITY;
     let found = {
-        let st = s.doc()?;
-        let node = st.doc.node(id).ok_or(EngineError::NoNode(id))?;
+        let doc = &s.doc()?.doc;
+        let node = if on_canvas { drawn_object(doc, id) } else { doc.node(id).map(Cow::Borrowed) };
+        let node = node.ok_or(EngineError::NoNode(id))?;
         if node.is_guide() {
             return Err(bad(C, "a guide has no curvature circle"));
         }
@@ -791,7 +852,8 @@ fn curvature_circle(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "the circle that matches the path there would reach past the canvas"));
     }
     // Not pixel-aligned: the circle stays on the path.
-    let mut out = add_art_unaligned(s, "Ellipse", path_kind(path, live))?;
+    let placing = Placing { drawn: shown, ..Placing::UNALIGNED };
+    let mut out = add_art_turned(s, "Ellipse", path_kind(path, live), 0.0, placing, true)?;
     out["cx"] = json!(center.x);
     out["cy"] = json!(center.y);
     out["radius"] = json!(radius);
@@ -878,6 +940,10 @@ fn star(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn line(s: &mut Session, p: &Value) -> Result<Value> {
+    line_with_join(s, p, false)
+}
+
+fn line_with_join(s: &mut Session, p: &Value, on_plane: bool) -> Result<Value> {
     let a = Point::new(f64_req(p, "x1", "shape.line")?, f64_req(p, "y1", "shape.line")?);
     let b = Point::new(f64_req(p, "x2", "shape.line")?, f64_req(p, "y2", "shape.line")?);
     let live = LiveShape::Line { a, b };
@@ -889,7 +955,125 @@ fn line(s: &mut Session, p: &Value) -> Result<Value> {
         s.paint.stroke_width.max(0.1),
     );
     let select = switch_or(p, "select", true, "shape.line")?;
+    if join_asked(p, "shape.line")? {
+        if a.distance(b) < SAME_POINT {
+            return Err(bad("shape.line", "`join` needs a line with a length"));
+        }
+        let ends = join_ends(s, p, a, b, "shape.line")?;
+        if ends.0.is_some() || ends.1.is_some() {
+            return unselected_if_asked(s, p, "shape.line", |s| joined(s, "Line", &live.to_path(), ends, on_plane));
+        }
+    }
     insert_look(s, "Line", path_kind(live.to_path(), Some(live)), look, None, select)
+}
+
+/// How near (document units) the two ends of a line or arc count as one point, and an end of a path as
+/// on one of them ([`super::path::open_end_at`]).
+const SAME_POINT: f64 = 1e-6;
+
+/// An end of an open subpath, as [`super::path::open_end_at`] gives it.
+type OpenEnd = (NodeId, usize, bool);
+
+/// Finds open path ends at `a` and `b`. Skips the second if it repeats the first or would remove a clipping path.
+fn open_ends_at(s: &Session, a: Point, b: Point) -> Result<(Option<OpenEnd>, Option<OpenEnd>)> {
+    let st = s.doc()?;
+    let find = |at| super::path::open_end_at(&st.doc, st.isolation, &st.selection.objects, at);
+    let (start, end) = (find(a), find(b));
+    Ok((start, end.filter(|end| Some(*end) != start && !takes_clipping_path(&st.doc, start, *end))))
+}
+
+/// Whether joining `end` into `start` takes away a clipping path ([`Document::join_takes_clipping_path`]).
+fn takes_clipping_path(d: &Document, start: Option<OpenEnd>, end: OpenEnd) -> bool {
+    start.is_some_and(|start| d.join_takes_clipping_path(start.0, end.0))
+}
+
+/// The `join` of `p`, off by default. `joinStart` or `joinEnd` without it is an error.
+fn join_asked(p: &Value, cmd: &str) -> Result<bool> {
+    let join = switch_or(p, "join", false, cmd)?;
+    match ["joinStart", "joinEnd"].into_iter().find(|key| !join && p.get(*key).is_some()) {
+        Some(key) => Err(bad(cmd, format!("{key} needs `join`"))),
+        None => Ok(join),
+    }
+}
+
+/// The path ends that the `join` of the line or arc from `a` to `b` joins: those that `joinStart` and
+/// `joinEnd` of `p` name, and with neither given the ones [`open_ends_at`] finds.
+fn join_ends(s: &Session, p: &Value, a: Point, b: Point, cmd: &str) -> Result<(Option<OpenEnd>, Option<OpenEnd>)> {
+    let named = (named_end(s, p, "joinStart", a, cmd)?, named_end(s, p, "joinEnd", b, cmd)?);
+    if named.0.is_none() && named.1.is_none() {
+        return open_ends_at(s, a, b);
+    }
+    let doc = &s.doc()?.doc;
+    // Both ends of a subpath of one anchor are that anchor.
+    let anchor = |(id, si, at_first): OpenEnd| {
+        let count = doc.node(id).and_then(|n| n.path_data()?.subpaths.get(si)).map_or(0, |sp| sp.anchors.len());
+        (id, si, if at_first { 0 } else { count.saturating_sub(1) })
+    };
+    if named.0.map(anchor) == named.1.map(anchor) {
+        return Err(bad(cmd, "joinStart and joinEnd must name different path ends"));
+    }
+    if named.1.is_some_and(|end| takes_clipping_path(doc, named.0, end)) {
+        return Err(bad(cmd, "joinEnd is an end of a clipping path, which is not joined on to another path"));
+    }
+    Ok(named)
+}
+
+/// The path end that `key` of `p` names, `{id, end, subpath?}` with the last open subpath by default. One
+/// that is not an end of an editable open path at `at` is an error.
+fn named_end(s: &Session, p: &Value, key: &str, at: Point, cmd: &str) -> Result<Option<OpenEnd>> {
+    let Some(v) = p.get(key) else { return Ok(None) };
+    let id = object_param(v, "id", cmd)?.ok_or_else(|| bad(cmd, format!("{key} needs id")))?;
+    let at_first = match str_param(v, "end") {
+        Some("start") => true,
+        Some("end") => false,
+        _ => return Err(bad(cmd, format!("{key} end must be \"start\" or \"end\""))),
+    };
+    let st = s.doc()?;
+    let last_open = || st.doc.node(id)?.path_data()?.subpaths.iter().rposition(|sp| !sp.closed && !sp.anchors.is_empty());
+    index_opt(v, "subpath", cmd)?
+        .or_else(last_open)
+        .map(|si| (id, si, at_first))
+        .filter(|end| super::path::is_open_end_at(&st.doc, st.isolation, *end, at))
+        .map(Some)
+        .ok_or_else(|| bad(cmd, format!("{key} is not an end of an editable open path at that end")))
+}
+
+/// Joins the open path to at least one of the given ends and selects the result in one undo step.
+/// A perspective preflight refuses the join before editing.
+fn joined(s: &mut Session, label: &str, path: &PathData, ends: (Option<OpenEnd>, Option<OpenEnd>), on_plane: bool) -> Result<Value> {
+    if on_plane {
+        refuse_perspective_join(s)?;
+    }
+    let sub = path.subpaths.first().ok_or_else(|| EngineError::Other("nothing to join".into()))?;
+    let id = s.edit(label, |d, sel| {
+        let id = super::path::join_arc(d, sub, ends.0, ends.1)?;
+        sel.set([id]);
+        Ok(id)
+    })?;
+    Ok(json!({ "id": id.0, "joined": true }))
+}
+
+/// Refuses to project a joined path onto a perspective plane, except when replaying a saved step.
+pub(super) fn refuse_perspective_join(s: &Session) -> Result<()> {
+    if s.replaying() {
+        return Ok(());
+    }
+    Err(bad("perspective.draw", "a line or arc that joins a path is not drawn on a perspective plane"))
+}
+
+/// Runs a shape up to its first edit and refuses any join that would project the existing path.
+pub(super) fn check_perspective_shape(s: &mut Session, spec: &CommandSpec, p: &Value) -> Result<()> {
+    s.check_before_edit(|s| {
+        if p.get("join").and_then(Value::as_bool) == Some(true) {
+            match spec.id {
+                "shape.line" => return line_with_join(s, p, true),
+                "shape.arc" => return arc_with_join(s, p, true),
+                "shape.threePointArc" => return three_point_arc_with_join(s, p, true),
+                _ => {}
+            }
+        }
+        super::run_spec(s, spec, p)
+    })
 }
 
 fn spiral(s: &mut Session, p: &Value) -> Result<Value> {
@@ -918,11 +1102,19 @@ fn spiral(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 fn arc(s: &mut Session, p: &Value) -> Result<Value> {
+    arc_with_join(s, p, false)
+}
+
+fn arc_with_join(s: &mut Session, p: &Value, on_plane: bool) -> Result<Value> {
     let rotation = if p.get("rotation").is_some() { f64_req(p, "rotation", "shape.arc")? } else { 0.0 };
     if !rotation.is_finite() {
         return Err(bad("shape.arc", "rotation must be finite"));
     }
     let closed = switch_or(p, "closed", false, "shape.arc")?;
+    let join = join_asked(p, "shape.arc")?;
+    if join && closed {
+        return Err(bad("shape.arc", "`join` needs an open arc"));
+    }
     let fill_arc = switch_or(p, "fillArc", false, "shape.arc")?;
     // A saved step without `easeEnds` was recorded before the preference existed and draws as then.
     let ease_ends = switch_or(p, "easeEnds", s.prefs.ease_arc_ends && !s.replaying(), "shape.arc")?;
@@ -977,6 +1169,19 @@ fn arc(s: &mut Session, p: &Value) -> Result<Value> {
         let c = pivot.to_vec2();
         path.transformed(Affine::translate(c) * craft_geom::rotate_deg(rotation) * Affine::translate(-c))
     };
+    if join {
+        let sub = path.subpaths.first();
+        let (Some(a), Some(b)) = (sub.and_then(|sp| sp.anchors.first()).map(|a| a.p), sub.and_then(|sp| sp.anchors.last()).map(|a| a.p)) else {
+            return Err(bad("shape.arc", "`join` needs an open arc"));
+        };
+        if a.distance(b) < SAME_POINT {
+            return Err(bad("shape.arc", "`join` needs an arc with two ends"));
+        }
+        let ends = join_ends(s, p, a, b, "shape.arc")?;
+        if ends.0.is_some() || ends.1.is_some() {
+            return joined(s, "Arc", &path, ends, on_plane);
+        }
+    }
     let fill = if fill_arc { s.paint.fill.clone() } else { vectorcraft_color::Paint::None };
     let look = s.new_art_look(
         fill,
@@ -984,28 +1189,6 @@ fn arc(s: &mut Session, p: &Value) -> Result<Value> {
         s.paint.stroke_width.max(0.1),
     );
     insert_look_turned(s, "Arc", path_kind(path, None), look, None, true, bbox_angle, Placing::ALIGNED)
-}
-
-/// General › Ease Arc Ends Toward the Chord: turns the arc segment of `path` (its first subpath's
-/// first segment, as [`shapes::arc`] and [`arc_between`] build it) into its quarter ellipse (the arc
-/// at a slope of ±100) blended with the straight chord between its ends, the chord weighted by
-/// `1 − |slope| / 100`. `path` already holds the quarter ellipse's share, so each handle moves along the
-/// chord by the chord's weight times a third of the chord, so an end leaves between its base axis and the
-/// chord. At a slope of ±100 (a quarter ellipse) and at 0 (the straight chord) the path is left
-/// as it is, and so is a closed arc: its ends are corners where the arc meets its straight sides,
-/// and easing them could narrow those corners into miter spikes. Arc Segment Tool
-/// Options' picture calls it too, so it shows the arc `shape.arc` draws.
-pub fn ease_arc_ends(path: &mut PathData, slope: f64) {
-    let chord_share = 1.0 - slope.abs() / 100.0;
-    if !(chord_share > 0.0 && chord_share < 1.0) {
-        return;
-    }
-    let Some(anchors) = path.subpaths.first_mut().filter(|sp| !sp.closed).map(|sp| &mut sp.anchors).filter(|a| a.len() >= 2) else {
-        return;
-    };
-    let third = (anchors[1].p - anchors[0].p) / 3.0 * chord_share;
-    anchors[0].h_out += third;
-    anchors[1].h_in -= third;
 }
 
 /// The arc of `shape.arc`'s `x1`, `y1`, `x2`, `y2` form, from `a` to `b`. With its base along x
@@ -1033,6 +1216,10 @@ fn arc_between(a: Point, b: Point, slope: f64, closed: bool, base_x: bool) -> Pa
 /// leaving the end `at` names toward `toward`. With `join`, joined to the open paths whose ends
 /// its ends lie on ([`super::path::join_arc`]). One undo step, named as an Arc tool drag is.
 fn three_point_arc(s: &mut Session, p: &Value) -> Result<Value> {
+    three_point_arc_with_join(s, p, false)
+}
+
+fn three_point_arc_with_join(s: &mut Session, p: &Value, on_plane: bool) -> Result<Value> {
     const C: &str = "shape.threePointArc";
     let point = |key: &str| finite_numbers::<2>(&p[key]).map(|[x, y]| Point::new(x, y)).ok_or_else(|| bad(C, format!("`{key}` must be [x, y]")));
     let (start, end) = (point("start")?, point("end")?);
@@ -1065,24 +1252,11 @@ fn three_point_arc(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let arc = arc.ok_or_else(|| bad(C, "no arc fits these points: two are the same or all three lie on one line"))?;
     let path = via.map_or_else(|| arc.to_path(), |v| arc.to_path_via(v));
-    let ends = if join {
-        let st = s.doc()?;
-        let selected = st.selection.objects.clone();
-        let find = |at| super::path::open_end_at(&st.doc, st.isolation, &selected, at);
-        (find(start), find(end))
-    } else {
-        (None, None)
-    };
+    let ends = if join { open_ends_at(s, start, end)? } else { (None, None) };
     if ends.0.is_some() || ends.1.is_some() {
-        let sub = path.subpaths.first().cloned().ok_or_else(|| bad(C, "no arc fits these points"))?;
-        let id = s.edit("Arc", |d, sel| {
-            let id = super::path::join_arc(d, &sub, ends.0, ends.1)?;
-            sel.set([id]);
-            Ok(id)
-        })?;
-        return Ok(
-            json!({ "id": id.0, "joined": true, "cx": arc.center.x, "cy": arc.center.y, "radius": arc.radius, "sweep": arc.sweep.to_degrees() }),
-        );
+        let mut out = joined(s, "Arc", &path, ends, on_plane)?;
+        measure_arc(&mut out, &arc);
+        return Ok(out);
     }
     let look = s.new_art_look(
         vectorcraft_color::Paint::None,
@@ -1091,11 +1265,16 @@ fn three_point_arc(s: &mut Session, p: &Value) -> Result<Value> {
     );
     // Not pixel-aligned: the ends stay on the given points.
     let mut out = insert_look_turned(s, "Arc", path_kind(path, None), look, None, true, 0.0, Placing::UNALIGNED)?;
+    measure_arc(&mut out, &arc);
+    Ok(out)
+}
+
+/// Adds the center, radius and sweep of `arc` to the result `out` of a `shape.threePointArc`.
+fn measure_arc(out: &mut Value, arc: &shapes::CircularArc) {
     out["cx"] = json!(arc.center.x);
     out["cy"] = json!(arc.center.y);
     out["radius"] = json!(arc.radius);
     out["sweep"] = json!(arc.sweep.to_degrees());
-    Ok(out)
 }
 
 /// The grid `paths` (bottom first) as one selected group in the new-art stroke, filled with the
@@ -1105,30 +1284,35 @@ fn grid_group(s: &mut Session, label: &str, (paths, bbox_angle): (Vec<PathData>,
     let parent = s.doc()?.target_parent()?;
     let fill = if fill { s.paint.fill.clone() } else { vectorcraft_color::Paint::None };
     let look = s.new_art_look(fill, s.paint.stroke.clone(), s.paint.stroke_width);
-    let id = s.edit(label, |d, sel| {
-        let children = paths
-            .into_iter()
-            .map(|pd| {
-                let mut n = if pd.subpaths.len() > 1 {
-                    let members =
-                        pd.subpaths.into_iter().map(|sp| std::sync::Arc::new(Node::path(d.alloc_id(), PathData::single(sp), Appearance::default())));
-                    let children = members.collect();
-                    Node::new(d.alloc_id(), NodeKind::Compound { children, rule: FillRule::NonZero })
-                } else {
-                    Node::path(d.alloc_id(), pd, Appearance::default())
-                };
-                look.apply(d, &mut n);
-                super::object::align_new_object(d, &mut n);
-                n.bbox_angle = bbox_angle;
-                std::sync::Arc::new(n)
-            })
-            .collect();
-        let gid = d.alloc_id();
-        let mut g = Node::group(gid, children);
-        g.bbox_angle = bbox_angle;
-        d.insert(parent, usize::MAX, g)?;
-        sel.set([gid]);
-        Ok(gid)
+    let id = drawing_into(s, parent, |s, art| {
+        s.edit(label, |d, sel| {
+            let children = paths
+                .into_iter()
+                .map(|pd| {
+                    let mut n = if pd.subpaths.len() > 1 {
+                        let members = pd
+                            .subpaths
+                            .into_iter()
+                            .map(|sp| std::sync::Arc::new(Node::path(d.alloc_id(), PathData::single(sp), Appearance::default())));
+                        let children = members.collect();
+                        Node::new(d.alloc_id(), NodeKind::Compound { children, rule: FillRule::NonZero })
+                    } else {
+                        Node::path(d.alloc_id(), pd, Appearance::default())
+                    };
+                    look.apply(d, &mut n);
+                    look.align(d, &mut n);
+                    n.bbox_angle = bbox_angle;
+                    std::sync::Arc::new(n)
+                })
+                .collect();
+            let gid = d.alloc_id();
+            let mut g = Node::group(gid, children);
+            g.bbox_angle = bbox_angle;
+            art.store(&mut g);
+            d.insert(parent, usize::MAX, g)?;
+            sel.set([gid]);
+            Ok(gid)
+        })
     })?;
     Ok(json!({ "id": id.0 }))
 }
@@ -1315,7 +1499,8 @@ pub(crate) fn refuses_art(d: &Document, parent: NodeId, member_path: bool) -> Op
     None
 }
 
-/// New type `kind` on top of the contents of `parent`, whatever the drawing mode; selected.
+/// New type `kind` on top of the contents of `parent`, whatever the drawing mode, at coordinates of
+/// its stored contents; selected.
 fn insert_text_into(s: &mut Session, parent: NodeId, kind: NodeKind, look: NewArt, bbox_angle: f64) -> Result<Value> {
     let id = s.edit("Type", |d, sel| {
         let id = d.alloc_id();
@@ -1340,7 +1525,8 @@ fn wrap_snapshot(d: &vectorcraft_doc::Document, n: &Node, look: &NewArt) -> Opti
 
 /// New type `id` just inserted into `d` (`pre`: `d` before, from [`wrap_snapshot`]): text wrap
 /// reflows it now, and when that changes its bounds (an Auto Size frame below a wrap object grows),
-/// `look`'s gradients are placed on the bounds it ends with.
+/// `look`'s gradients are placed on the bounds it ends with. Type inside a blend takes no text wrap,
+/// so type that changes is drawn where it is stored.
 fn place_after_wrap(d: &mut vectorcraft_doc::Document, pre: Option<vectorcraft_doc::Document>, id: NodeId, look: &NewArt) {
     let Some(pre) = pre else { return };
     let placed_on = d.node(id).and_then(Node::geometric_bounds);
@@ -1380,7 +1566,7 @@ fn text_create(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(a) = p.get("area") {
         let w = f64_or(a, "width", 200.0);
         let h = f64_or(a, "height", 100.0);
-        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, w, h)) };
+        t.set_new_frame(shapes::rectangle(Rect::new(0.0, 0.0, w, h)));
         new_area_fit(s, a, "text.create", &mut t)?;
     }
     t.system_layout = s.doc()?.doc.setup.system_layout;
@@ -1443,9 +1629,17 @@ pub(crate) fn interface_char_align(s: &Session) -> vectorcraft_doc::CharAlign {
 /// The language new type starts in where no Normal style sets one: the document's, else that of
 /// Preferences › Hyphenation › Default Language; none for the default.
 pub(crate) fn new_type_language(s: &Session) -> Option<String> {
-    let chosen = |name: &str| vectorcraft_doc::setup::char_language(name).ok().flatten();
-    let document = s.doc().ok().and_then(|d| chosen(&d.doc.setup.language));
-    document.or_else(|| chosen(&s.prefs.hyphenation_language)).map(str::to_string)
+    document_language(s).or_else(|| preferred_language(s)).map(str::to_string)
+}
+
+/// The document's language as a character stores it; none for the default.
+fn document_language(s: &Session) -> Option<&'static str> {
+    s.doc().ok().and_then(|d| vectorcraft_doc::setup::char_language(&d.doc.setup.language).ok().flatten())
+}
+
+/// Preferences › Hyphenation › Default Language as a character stores it; none for the default.
+fn preferred_language(s: &Session) -> Option<&'static str> {
+    vectorcraft_doc::setup::char_language(&s.prefs.hyphenation_language).ok().flatten()
 }
 
 /// The paragraph alignment, leading model and character alignment new type starts with (`t`'s
@@ -1453,7 +1647,10 @@ pub(crate) fn new_type_language(s: &Session) -> Option<String> {
 /// and `charAlign` from `p` (`charAlign` else from its `attrs` or a redefined Normal style that
 /// sets it), else em box top to top and em box centre while the interface is in Japanese (#432),
 /// else the Roman baseline for both. Noted in the journal, so a
-/// replay sets the same whatever the interface.
+/// replay sets the same whatever the interface; `charAlignFromInterface` of `p` marks a `charAlign`
+/// noted that way, which follows a style applied later ([`CharStyle::new_type`]). When it is false,
+/// the interface's alignment is the type's own, unless it is the Roman baseline: like any attribute
+/// at its default, that follows a style whoever set it.
 pub(crate) fn new_type_alignment(s: &mut Session, p: &Value, cmd: &str, t: &mut TextObject) -> Result<()> {
     use vectorcraft_doc::LeadingModel;
     if let Some(j) = str_param(p, "justify") {
@@ -1475,17 +1672,24 @@ pub(crate) fn new_type_alignment(s: &mut Session, p: &Value, cmd: &str, t: &mut 
     // `attrs`, or a redefined Normal style, that sets Character Alignment gives it to new type.
     let set = new_type_attrs(p, cmd)?.is_some_and(|a| a.contains_key("charAlign")) || normal_sets_char_align(s);
     let style_align = t.runs.first().map(|r| r.style.char_align).filter(|_| set);
-    let align = match super::textedit::char_align_param(p, cmd)?.or(style_align) {
-        Some(a) => a,
+    let given = super::textedit::char_align_param(p, cmd)?;
+    let from_interface = switch_or(p, "charAlignFromInterface", given.is_none(), cmd)?;
+    let (align, from_interface) = match given.or(style_align) {
+        Some(a) => (a, from_interface && given.is_some()),
         None => {
             let a = interface_char_align(s);
             s.note_journal("charAlign", json!(a));
-            a
+            if japanese {
+                s.note_journal("charAlignFromInterface", json!(from_interface));
+            }
+            (a, from_interface)
         }
     };
     t.para.leading_model = leading;
     for r in &mut t.runs {
         r.style.char_align = align;
+        // The Roman baseline is the default, which needs no note.
+        r.style.new_type.char_align = Some(align).filter(|a| from_interface && *a != vectorcraft_doc::CharAlign::RomanBaseline);
     }
     Ok(())
 }
@@ -1561,10 +1765,11 @@ pub(crate) fn new_type_style(s: &Session, p: &Value, cmd: &str) -> Result<CharSt
     };
     // In the language `attrs` or a redefined Normal style gives, the default one (a null `language`)
     // too when it is that of `attrs` or the paragraph style, else in [`new_type_language`]. Type
-    // already in a document keeps its own.
+    // already in a document keeps its own. The preference's language follows a style applied later.
     let given = attrs.is_some_and(|a| a.contains_key("language")) || s.doc().is_ok_and(|d| super::textstyles::normal_para_sets(&d.doc, "language"));
     if style.language.is_none() && !given {
         style.language = new_type_language(s);
+        style.new_type.language = preferred_language(s).filter(|_| document_language(s).is_none());
     }
     Ok(style)
 }

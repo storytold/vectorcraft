@@ -92,7 +92,9 @@ fn convert(s: &mut Session, p: &Value) -> Result<Value> {
 /// are added to `symbols`.
 fn symbol_set(d: &mut Document, id: NodeId, work: &mut RepeatExpansion, symbols: &mut SymbolNames) -> Result<(NodeId, Node, Option<Node>)> {
     let spec = read(d, id, CONVERT)?;
-    let repeater = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
+    let mut repeater = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
+    repeater.knockout = vectorcraft_doc::live::group_knockout(&repeater, crate::cmd::live::in_knockout_group(d, id));
+    let _marks = super::super::intertwine::marks_around(d, id);
     // The copies of an inner Repeater keep the colors it samples, but an instance colors all its art.
     if spec.samples_colors() && spec.drawn_art(Some(d)).iter().any(|source| holds_sampling(source)) {
         return Err(EngineError::Other(format!(
@@ -113,11 +115,12 @@ fn symbol_set(d: &mut Document, id: NodeId, work: &mut RepeatExpansion, symbols:
         }
         drawn.push(instance);
     }
-    // Expand's copies: a group of the instances for each copy, after the clipping path when the
+    // Expand's copies: a group of the instances for each copy, with the clipping path when the
     // Repeater is clipped.
     let mut group = work.copies_drawing(d, &repeater, drawn, LABEL)?;
+    let clip_at = group.clipping_path_index();
     let mut copies = group.children_mut().map(std::mem::take).unwrap_or_default();
-    let clip = (group.clips() && !copies.is_empty()).then(|| copies.remove(0));
+    let clip = clip_at.map(|at| copies.remove(at));
     let mut instances: Vec<Arc<Node>> = copies.iter().filter_map(|copy| copy.children()).flatten().filter(|n| is_instance(n)).cloned().collect();
     if instances.is_empty() {
         return Err(EngineError::Other(format!("{LABEL}: the Repeater draws no copies")));
@@ -146,7 +149,8 @@ fn symbol_set(d: &mut Document, id: NodeId, work: &mut RepeatExpansion, symbols:
         set.name = Some(SYMBOL_SET.into());
         let set_id = set.id;
         if let Some(children) = group.children_mut() {
-            *children = vec![clip, Arc::new(set)];
+            let set = Arc::new(set);
+            *children = if clip_at == Some(0) { vec![clip, set] } else { vec![set, clip] };
         }
         return Ok((set_id, group, None));
     }
@@ -187,7 +191,10 @@ fn symbol_source(d: &mut Document, source: &Arc<Node>, work: &mut RepeatExpansio
     }
     let mut art = (**source).clone();
     threads::keep_shown_text(d, &mut art);
+    let had = d.symbols.len();
     work.expand_nested(d, &mut art, LABEL)?;
+    // An envelope brings in the symbols that its placed documents show.
+    symbols.taken.extend(d.symbols.iter().skip(had).map(|s| s.name.clone()));
     if art.geometric_bounds().is_none() {
         return Ok(Arc::new(Node::group(NodeId(0), vec![])));
     }

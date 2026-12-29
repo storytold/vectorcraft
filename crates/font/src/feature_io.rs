@@ -5,13 +5,13 @@
 //! in the exported font; a single ASCII letter may also identify that character.
 
 use crate::opentype::{Features, rules, script_tag};
-use craft_font_features::{Feature, Name, Rule, Statement, Tag};
+use craft_font_features::{Feature, Location, Name, Rule, Statement, Tag};
 use std::collections::{BTreeMap, BTreeSet};
 use write_fonts::types::Tag as FontTag;
 
 /// The settings of a font after a feature file was read into them.
 pub struct LayoutFields {
-    /// The settings before, with the feature blocks that the file has replaced.
+    /// The settings before, with the feature blocks that the file has replaced. A kerning block clears the kerning classes.
     pub features: Features,
     /// The kerning pairs: those of the file, or the ones before when it has no kerning block.
     pub pairs: String,
@@ -95,7 +95,7 @@ fn read_rule(tag: &str, rule: &Rule, names: &BTreeMap<String, char>) -> Result<(
             }
             Ok(([before, input, after].into_iter().collect(), output.to_string()))
         }
-        (tag, Rule::Substitute { input, output }) if tag == "smcp" || stylistic_set(tag).is_some() => {
+        (tag, Rule::Substitute { input, output }) if matches!(tag, "smcp" | "vert") || stylistic_set(tag).is_some() => {
             let [input] = input.as_slice() else { return Err(rule_error(tag)) };
             let (input, output) = (ch(input)?, ch(output)?);
             if input == output {
@@ -116,9 +116,15 @@ fn read_rule(tag: &str, rule: &Rule, names: &BTreeMap<String, char>) -> Result<(
 
 /// Imports supported feature blocks into a copy of the current settings. The caller
 /// validates the returned draft against the actual outlines before committing it.
+/// Importing `vert` rules turns on vertical writing.
 pub fn import(source: &str, current: &Features, pairs: &str, mapped: &BTreeSet<char>) -> Result<LayoutFields, String> {
-    let blocks = craft_font_features::read(source).map_err(|error| error.to_string())?;
+    let blocks = craft_font_features::read(source).map_err(|error| error_at(error.message, error.location))?;
     apply_blocks(&blocks, current, pairs, mapped)
+}
+
+/// `error` with its place in the feature file on the second line, as `line:column`.
+fn error_at(error: &str, place: Option<Location>) -> String {
+    place.map_or_else(|| error.to_owned(), |at| format!("{error}\n{}:{}", at.line, at.column))
 }
 
 fn apply_blocks(blocks: &[Feature], current: &Features, pairs: &str, mapped: &BTreeSet<char>) -> Result<LayoutFields, String> {
@@ -127,7 +133,7 @@ fn apply_blocks(blocks: &[Feature], current: &Features, pairs: &str, mapped: &BT
     let mut tags = BTreeSet::new();
     for feature in blocks {
         let tag = feature.tag.to_string();
-        if !matches!(tag.as_str(), "liga" | "salt" | "smcp" | "calt" | "kern") && stylistic_set(&tag).is_none() {
+        if !matches!(tag.as_str(), "liga" | "salt" | "smcp" | "calt" | "kern" | "vert") && stylistic_set(&tag).is_none() {
             return Err(format!("Feature {tag} is not supported by the editable feature-file exchange."));
         }
         if !tags.insert(tag.clone()) {
@@ -136,8 +142,7 @@ fn apply_blocks(blocks: &[Feature], current: &Features, pairs: &str, mapped: &BT
         let mut inputs = BTreeSet::new();
         let mut rows = Vec::new();
         for statement in &feature.statements {
-            let (input, output) = read_rule(&tag, &statement.rule, &names)
-                .map_err(|error| statement.location.map_or_else(|| error.clone(), |at| format!("{}:{} {error}", at.line, at.column)))?;
+            let (input, output) = read_rule(&tag, &statement.rule, &names).map_err(|error| error_at(&error, statement.location))?;
             if !inputs.insert(input.clone()) {
                 return Err(format!("Duplicate {tag} rule for {input}."));
             }
@@ -147,6 +152,8 @@ fn apply_blocks(blocks: &[Feature], current: &Features, pairs: &str, mapped: &BT
         if tag == "kern" {
             crate::design::parse_pairs(&text)?;
             result.pairs = text;
+            // The block is all the kerning of the file, so class adjustments do not add to it.
+            result.features.kerning_classes = Default::default();
             continue;
         }
         rules(&text)?;
@@ -155,6 +162,10 @@ fn apply_blocks(blocks: &[Feature], current: &Features, pairs: &str, mapped: &BT
             "salt" => result.features.alternates = text,
             "smcp" => result.features.small_caps = text,
             "calt" => result.features.contextual = text,
+            "vert" => {
+                result.features.vertical_writing.enabled |= !text.is_empty();
+                result.features.vertical_writing.substitutes = text;
+            }
             _ => {
                 let number = stylistic_set(&tag).ok_or_else(|| rule_error(&tag))?;
                 if text.is_empty() {
@@ -187,7 +198,9 @@ fn export_field(tag: &str, text: &str, mapped: &BTreeSet<char>) -> Result<Option
             ("calt", [before, input, after], [output]) => {
                 Rule::Reverse { before: before.clone(), input: input.clone(), after: after.clone(), output: output.clone() }
             }
-            (tag, [_], [output]) if tag == "smcp" || stylistic_set(tag).is_some() => Rule::Substitute { input: input_names, output: output.clone() },
+            (tag, [_], [output]) if matches!(tag, "smcp" | "vert") || stylistic_set(tag).is_some() => {
+                Rule::Substitute { input: input_names, output: output.clone() }
+            }
             _ => return Err(rule_error(tag)),
         };
         statements.push(Statement { rule, location: None });
@@ -197,6 +210,7 @@ fn export_field(tag: &str, text: &str, mapped: &BTreeSet<char>) -> Result<Option
 
 /// Exports the supported authored layout rules, rejecting settings the codec cannot
 /// express so a successful export never silently drops a layout rule.
+/// Export writes `vert` rules only while vertical writing is on.
 pub fn export(features: &Features, pairs: &str, mapped: &BTreeSet<char>) -> Result<String, String> {
     if !features.fractions.trim().is_empty()
         || !features.base_anchors.trim().is_empty()
@@ -204,6 +218,9 @@ pub fn export(features: &Features, pairs: &str, mapped: &BTreeSet<char>) -> Resu
         || !features.ligature_carets.trim().is_empty()
     {
         return Err("Feature-file export does not yet support fraction contexts, mark anchors or ligature carets.".into());
+    }
+    if !features.kerning_classes.is_empty() {
+        return Err("Feature-file export does not yet support kerning classes.".into());
     }
     let mut blocks = Vec::new();
     for (tag, text) in [("liga", &features.ligatures), ("salt", &features.alternates), ("smcp", &features.small_caps), ("calt", &features.contextual)]
@@ -216,6 +233,9 @@ pub fn export(features: &Features, pairs: &str, mapped: &BTreeSet<char>) -> Resu
             return Err(rule_error(&tag));
         }
         blocks.extend(export_field(&tag, text, mapped)?);
+    }
+    if features.vertical_writing.enabled {
+        blocks.extend(export_field("vert", &features.vertical_writing.substitutes, mapped)?);
     }
     let pairs = crate::design::parse_pairs(pairs)?;
     if !pairs.is_empty() {

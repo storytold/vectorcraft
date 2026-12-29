@@ -33,6 +33,9 @@ pub struct SummaryOpts {
     /// The node is a member of a compound path, which paints it: it has no paint of its own
     /// to report.
     pub compound_member: bool,
+    /// The node is the clipping path of the clip group or clipping layer that holds it
+    /// ([`Node::clipping_path`]): it says so, as the Layers panel underlines its name.
+    pub clipping_path: bool,
 }
 
 /// Compact tree summary of a node (for `document.inspect`): the whole subtree, symbol instances
@@ -65,6 +68,13 @@ pub fn node_summary_opts(n: &Node, opts: SummaryOpts, symbols: &SymbolBoxes) -> 
     if n.bbox_angle != 0.0 {
         v["rotation"] = json!(n.bbox_angle);
     }
+    if opts.clipping_path {
+        v["clippingPath"] = json!(true);
+    }
+    // A clip group or clipping layer names its clipping path, wherever that is among its members.
+    if let Some(c) = n.clipping_path() {
+        v["clippingPathId"] = json!(c.id.0);
+    }
     if let NodeKind::Text(t) = &n.kind {
         // Type shows its characters' paint: the first run's, as paint.proxies and the Stroke
         // options read it. Fills and strokes of the type object itself, above or below its
@@ -91,13 +101,14 @@ pub fn node_summary_opts(n: &Node, opts: SummaryOpts, symbols: &SymbolBoxes) -> 
         v["strokeOptions"] = stroke_options(&st);
     }
     match &n.kind {
-        NodeKind::Layer { color, template, printable, preview, dim_images, clip, .. } => {
+        NodeKind::Layer { color, template, printable, preview, dim_images, dim_all_art, clip, .. } => {
             let [r, g, b] = color.rgb();
             v["color"] = json!(format!("#{r:02x}{g:02x}{b:02x}"));
             v["template"] = json!(template);
             v["printable"] = json!(printable);
             v["preview"] = json!(preview);
             v["dimImages"] = json!(dim_images);
+            v["dimAllArt"] = json!(dim_all_art);
             v["clip"] = json!(clip);
         }
         NodeKind::Path { path, .. } => {
@@ -140,8 +151,16 @@ pub fn node_summary_opts(n: &Node, opts: SummaryOpts, symbols: &SymbolBoxes) -> 
                 depth: opts.depth.map(|d| d.saturating_sub(1)),
                 child_limit: opts.child_limit,
                 compound_member: matches!(n.kind, NodeKind::Compound { .. }),
+                clipping_path: false,
             };
-            v["children"] = Value::Array(ch.iter().rev().take(take_n).map(|c| node_summary_opts(c, next, symbols)).collect());
+            let clip = n.clipping_path().map(|c| c.id);
+            v["children"] = Value::Array(
+                ch.iter()
+                    .rev()
+                    .take(take_n)
+                    .map(|c| node_summary_opts(c, SummaryOpts { clipping_path: Some(c.id) == clip, ..next }, symbols))
+                    .collect(),
+            );
         }
         if take_n < total || v.get("children").is_none() {
             v["childCount"] = json!(total);
@@ -269,13 +288,16 @@ pub fn document_scoped(s: &Session, opts: SummaryOpts, scope: &Scope) -> Value {
     let skip = usize::try_from(scope.offset).unwrap_or(usize::MAX);
     let take = scope.limit.map_or(usize::MAX, |l| usize::try_from(l).unwrap_or(usize::MAX));
     let by_kind = scope.kind.as_deref().is_some_and(|k| !k.is_empty());
+    let mut clips = vectorcraft_doc::ClippingPathCache::default();
     let nodes: Vec<Value> = hits
         .into_iter()
         .skip(skip)
         .take(take)
         .map(|(n, path)| {
-            let member = d.parent_of(n.id).and_then(|p| d.node(p)).is_some_and(|p| matches!(p.kind, NodeKind::Compound { .. }));
-            let mut v = node_summary_opts(n, SummaryOpts { compound_member: member, ..opts }, &symbols);
+            let parent = d.parent_of(n.id).and_then(|p| d.node(p));
+            let member = parent.is_some_and(|p| matches!(p.kind, NodeKind::Compound { .. }));
+            let clipping_path = parent.and_then(|p| clips.get(d, p.id)) == Some(n.id);
+            let mut v = node_summary_opts(n, SummaryOpts { compound_member: member, clipping_path, ..opts }, &symbols);
             if by_kind {
                 v["path"] = json!(path);
             }
@@ -305,7 +327,7 @@ fn document_base(s: &Session) -> Value {
         "path": st.path.as_deref().filter(|p| crate::file_access::check_read(p).is_ok()),
         "dirty": st.is_dirty(),
         "revision": st.revision,
-        // With `uid` and `revision`, the base a `document.patch` names.
+        // A patch names this identity with the UID and revision. The identity is null without random numbers.
         "identity": st.svg_source_draft_identity(),
         "units": d.units.label(),
         "colorMode": format!("{:?}", d.color_mode),

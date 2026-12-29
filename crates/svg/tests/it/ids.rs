@@ -41,6 +41,29 @@ fn names(d: &Document) -> Vec<String> {
     v
 }
 
+/// A clip group with a named, unpainted clipping path above the art it clips is written as the one
+/// with the clipping path below that art, whatever ids it gives objects.
+#[test]
+fn a_named_clipping_path_above_its_art_is_written_the_same() {
+    let mut above = Document::new(200.0, 200.0);
+    let mut clip =
+        Node::path(above.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), Appearance::basic(Paint::None, Paint::None, 0.0));
+    clip.name = Some("Window".into());
+    let art = Node::path(above.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 90.0, 90.0)), Appearance::default_art());
+    let mut group = Node::group(above.alloc_id(), vec![clip.into(), art.into()]);
+    group.set_clips(true);
+    above.insert(above.default_layer(), usize::MAX, group).unwrap();
+    above.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+    assert_eq!(above.layers[0].children().unwrap()[0].clipping_path_index(), Some(1));
+    let mut below = above.clone();
+    below.put_clipping_paths(vectorcraft_doc::ClippingPathAt::First);
+    for object_ids in [ObjectIds::LayerNames, ObjectIds::Minimal, ObjectIds::Unique] {
+        let opts = ExportOptions { object_ids, ..Default::default() };
+        assert!(export(&below, &opts).contains("<clipPath"));
+        assert_eq!(export(&above, &opts), export(&below, &opts), "{object_ids:?}");
+    }
+}
+
 #[test]
 fn layer_names_round_trip_exactly() {
     let d = doc("a", 0.0);

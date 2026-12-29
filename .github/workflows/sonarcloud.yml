@@ -49,6 +49,9 @@ jobs:
     # archive stays within hosted-runner memory (craft-common-actions#333).
     uses: storytold/craft-common-actions/.github/workflows/sonarcloud.yml@main
     with:
+      # The instrumented build has taken 66-133 min and twice hit the 150-min default
+      # (runs 52070004221, 52242495459), which left the nightly's commit without an analysis.
+      timeout-minutes: 240
       python-coverage-source: .github/scripts
       python-coverage-script: .github/scripts/tests/test_release_rpm_smoke.py
     secrets: inherit
