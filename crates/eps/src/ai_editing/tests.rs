@@ -1540,6 +1540,27 @@ fn rgb_tints_of_a_cmyk_spot_ink_are_read_back_in_rgb() {
     }
 }
 
+/// The stop written for a moved midpoint between such an ink and white is read back in the ink's RGB tint.
+#[test]
+fn a_moved_midpoint_of_an_rgb_ink_is_read_back_in_rgb() {
+    let (ink, rgb) = (Color::cmyk(1.0, 0.7, 0.0, 0.1), Color::rgb(0.0, 0.25, 0.75));
+    let mut doc = Document::new(200.0, 100.0);
+    doc.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+    doc.swatches.push(Swatch { name: "Harbor".into(), paint: solid(ink), global: true, spot: true });
+    doc.set_tint_source("Harbor", rgb);
+    let harbor = GradientStop { swatch: Some("Harbor".into()), midpoint: 0.25, ..GradientStop::new(0.0, ink) };
+    let mut ramp = Gradient::new(GradientKind::Linear, vec![harbor, GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.0, 0.0))]);
+    assert!(doc.source_stops(&mut ramp));
+    let look = Appearance::basic(Paint::Gradient(Box::new(GradientPaint::new(ramp))), Paint::None, 0.0);
+    let n = Node::path(doc.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), look);
+    let layer = doc.layers[0].id;
+    doc.insert(Some(layer), usize::MAX, n).unwrap();
+    let back = read_back(&doc);
+    let Paint::Gradient(g) = back.layers[0].children().unwrap()[0].appearance.fill_paint() else { panic!("a gradient") };
+    let middle = g.gradient.stops.iter().find(|s| (s.offset - 0.25).abs() < 1e-3).unwrap_or_else(|| panic!("no stop at the midpoint: {g:?}"));
+    assert_eq!((middle.tint, middle.color, middle.tint_source()), (0.5, rgb.tinted(0.5), Some(rgb)));
+}
+
 /// A graphic style in a full CMYK spot ink is written when art has a tint of the ink mixed in RGB, and
 /// is read back in CMYK.
 #[test]

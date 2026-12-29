@@ -66,7 +66,7 @@ use craft_geom::shapes::CornerKind;
 use craft_geom::{Affine, Anchor, BezPath, FillRule, PathData, Point, Rect, SubPath, Vec2};
 use vectorcraft_color::{
     Color, Freeform, FreeformPoint, Gradient, GradientGeom, GradientKind, GradientMethod, GradientPaint, GradientSpread, GradientStop, MidpointCurve,
-    Paint,
+    Paint, gradient::TintSource,
 };
 
 use crate::ShapeMode;
@@ -126,21 +126,33 @@ fn solid_gradient(c: Color, swatch: Option<&str>, tint: f32, like: &Gradient) ->
         s.swatch = swatch.map(str::to_string);
         s.tint = tint;
         s.plates = None;
+        s.tints = None;
     }
     g
 }
 
-/// The swatch, tint and process plates `g` paints at `t`: a stop's own link, or the shared swatch
-/// of the two stops around `t` at the tint and plates between theirs (unlinked when they differ),
-/// as [`Gradient::sample_with`] walks.
-fn link_at(g: &Gradient, t: f32) -> (Option<String>, f32, Option<[f32; 4]>) {
+/// What a gradient's stop is linked to: its swatch, tint, process plates and tint source
+/// ([`GradientStop::tints`]).
+type Link = (Option<String>, f32, Option<[f32; 4]>, Option<TintSource>);
+
+/// The stop at `offset` of `color` and `opacity` with a link. A tint with a source shows the color
+/// that gives it.
+fn linked_stop(offset: f32, color: Color, opacity: f32, (swatch, tint, plates, tints): Link) -> GradientStop {
+    let color = tints.map_or(color, |source| source.shown);
+    GradientStop { opacity, swatch, tint, plates, tints, ..GradientStop::new(offset, color) }
+}
+
+/// The link `g` paints with at `t`: a stop's own, or the shared swatch of the two stops around `t` at
+/// the tint and plates between theirs (unlinked when they differ), as [`Gradient::sample_with`] walks.
+/// Between a stop with a tint source and paper white, it is the ink's too.
+fn link_at(g: &Gradient, t: f32) -> Link {
     link_in(&g.stops, g.painted_midpoints(), t)
 }
 
 /// [`link_at`] of a gradient's `stops`, with their midpoints on `curve`.
-fn link_in(stops: &[GradientStop], curve: MidpointCurve, t: f32) -> (Option<String>, f32, Option<[f32; 4]>) {
-    let link = |s: &GradientStop| (s.swatch.clone(), s.tint, s.plates);
-    let Some(first) = stops.first() else { return (None, 1.0, None) };
+fn link_in(stops: &[GradientStop], curve: MidpointCurve, t: f32) -> Link {
+    let link = |s: &GradientStop| (s.swatch.clone(), s.tint, s.plates, s.tints.filter(|_| s.tint_source().is_some()));
+    let Some(first) = stops.first() else { return (None, 1.0, None, None) };
     if t <= first.offset {
         return link(first);
     }
@@ -151,12 +163,20 @@ fn link_in(stops: &[GradientStop], curve: MidpointCurve, t: f32) -> (Option<Stri
             return match (&a.swatch, &b.swatch) {
                 _ if v <= 0.0 => link(a),
                 _ if v >= 1.0 => link(b),
-                (Some(x), Some(y)) if x == y => (Some(x.clone()), lerp_f32(a.tint, b.tint, v), lerp_plates(a.plates, b.plates, v)),
-                _ => (None, 1.0, None),
+                (Some(x), Some(y)) if x == y => {
+                    let tint = lerp_f32(a.tint, b.tint, v);
+                    (Some(x.clone()), tint, lerp_plates(a.plates, b.plates, v), a.source_between(b, tint))
+                }
+                (Some(x), None) | (None, Some(x)) => {
+                    let tint_of = |s: &GradientStop| if s.swatch.is_some() { s.tint } else { 0.0 };
+                    let tint = lerp_f32(tint_of(a), tint_of(b), v);
+                    a.source_between(b, tint).map_or((None, 1.0, None, None), |source| (Some(x.clone()), tint, None, Some(source)))
+                }
+                _ => (None, 1.0, None, None),
             };
         }
     }
-    stops.last().map_or((None, 1.0, None), link)
+    stops.last().map_or((None, 1.0, None, None), link)
 }
 
 /// How close two places a gradient changes are for [`common_stops`] to give them one stop (two
@@ -176,13 +196,10 @@ fn resample_stops(g: &Gradient, offsets: &[f32]) -> Gradient {
             let stepped =
                 if after { g.stops.windows(2).rfind(|w| w[0].offset == w[1].offset && (w[0].offset - o).abs() < STEP).map(|w| &w[1]) } else { None };
             match stepped {
-                Some(s) => {
-                    GradientStop { opacity: s.opacity, swatch: s.swatch.clone(), tint: s.tint, plates: s.plates, ..GradientStop::new(o, s.color) }
-                }
+                Some(s) => GradientStop { offset: o, midpoint: 0.5, ..s.clone() },
                 None => {
                     let (color, opacity) = g.sample_keep_model(o);
-                    let (swatch, tint, plates) = link_at(g, o);
-                    GradientStop { opacity, swatch, tint, plates, ..GradientStop::new(o, color) }
+                    linked_stop(o, color, opacity, link_at(g, o))
                 }
             }
         })
@@ -423,17 +440,17 @@ fn lerp_placed_gradient(a: &GradientPaint, b: &GradientPaint, t: f32, place: f64
         .map(|(sa, sb)| {
             // Stops on two tints of one swatch stay linked to it, as solids do (#3234), and keep
             // the process plates printed with it.
-            let (swatch, tint, plates) = match (&sa.swatch, &sb.swatch) {
-                (Some(x), Some(y)) if x == y => (Some(x.clone()), lerp_f32(sa.tint, sb.tint, t), lerp_plates(sa.plates, sb.plates, t)),
-                _ => (None, 1.0, None),
+            let link = match (&sa.swatch, &sb.swatch) {
+                (Some(x), Some(y)) if x == y => {
+                    let tint = lerp_f32(sa.tint, sb.tint, t);
+                    (Some(x.clone()), tint, lerp_plates(sa.plates, sb.plates, t), sa.source_between(sb, tint))
+                }
+                _ => (None, 1.0, None, None),
             };
+            let (offset, opacity) = (lerp_f32(sa.offset, sb.offset, t), lerp_f32(sa.opacity, sb.opacity, t));
             GradientStop {
-                opacity: lerp_f32(sa.opacity, sb.opacity, t),
                 midpoint: lerp_f32(sa.midpoint, sb.midpoint, t),
-                swatch,
-                tint,
-                plates,
-                ..GradientStop::new(lerp_f32(sa.offset, sb.offset, t), lerp_color(&sa.color, &sb.color, t))
+                ..linked_stop(offset, lerp_color(&sa.color, &sb.color, t), opacity, link)
             }
         })
         .collect();
@@ -2622,14 +2639,14 @@ fn gradient_from(g: &Gradient, s: f32) -> Gradient {
             {
                 hit = near.filter(|&i| own.get(i).is_some_and(|o| o.offset == at) && same(i)).last().or(hit);
             }
-            let (swatch, tint, plates) = match hit.and_then(|i| own.get(i).map(|o| (i, o))) {
+            let link = match hit.and_then(|i| own.get(i).map(|o| (i, o))) {
                 Some((i, o)) => {
                     j = i + 1;
-                    (o.swatch.clone(), o.tint, o.plates)
+                    (o.swatch.clone(), o.tint, o.plates, o.tints.filter(|_| o.tint_source().is_some()))
                 }
                 None => link_in(own.get(j.saturating_sub(1)..(j + 1).min(own.len())).unwrap_or_default(), curve, p),
             };
-            stops.push(GradientStop { offset: at + (to - from) * st.offset, swatch, tint, plates, ..st });
+            stops.push(linked_stop(at + (to - from) * st.offset, st.color, st.opacity, link));
         }
     }
     Gradient { stops, method: GradientMethod::Classic, spread: GradientSpread::Pad, repeats: 1, ..g.into_owned() }
@@ -14944,6 +14961,31 @@ mod tests {
         let Paint::Gradient(m) = lerp_paint(&Paint::solid(Color::BLACK), &spot_gradient(1.0), 0.5) else { panic!() };
         assert_eq!(m.gradient.stops.len(), 2);
         assert!(m.gradient.stops.iter().all(|s| s.swatch.is_none()), "{:?}", m.gradient.stops);
+    }
+
+    /// A step between two gradients in an ink whose tints are mixed from an RGB color goes through those
+    /// tints too, also where one of them has more stops than the other.
+    #[test]
+    fn blend_steps_mix_the_tints_of_an_rgb_ink_in_rgb() {
+        let (ink, rgb) = (Color::cmyk(0.85, 0.55, 0.0, 0.0), Color::rgb(0.08, 0.43, 0.82));
+        let stop = |offset: f32, tint: f32| {
+            let color = if tint < 1.0 { rgb.tinted(tint) } else { ink };
+            let mut s = GradientStop { swatch: Some("Quay Ink".into()), tint, ..GradientStop::new(offset, color) };
+            s.tints = Some(TintSource { shown: color, ink: rgb });
+            s
+        };
+        let white = GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.0, 0.0));
+        let two = gradient_paint(vec![stop(0.0, 1.0), white.clone()]);
+        let Paint::Gradient(m) = lerp_paint(&two, &gradient_paint(vec![stop(0.0, 0.6), white.clone()]), 0.5) else { panic!() };
+        let first = &m.gradient.stops[0];
+        assert!((first.tint - 0.8).abs() < 1e-6, "{first:?}");
+        assert_eq!((first.color, first.tint_source()), (rgb.tinted(first.tint), Some(rgb)));
+        let three = gradient_paint(vec![stop(0.0, 1.0), stop(0.5, 0.5), white]);
+        let Paint::Gradient(m) = lerp_paint(&two, &three, 0.25) else { panic!() };
+        let middle = m.gradient.stops.iter().find(|s| s.offset == 0.5).unwrap();
+        assert!((middle.tint - 0.5).abs() < 1e-6, "{middle:?}");
+        assert_eq!((middle.swatch.as_deref(), middle.color, middle.tint_source()), (Some("Quay Ink"), rgb.tinted(middle.tint), Some(rgb)));
+        assert_eq!(m.gradient.stops[0].color, ink, "the full ink stays in CMYK");
     }
 
     #[test]

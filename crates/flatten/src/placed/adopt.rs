@@ -1508,8 +1508,16 @@ pub(super) fn placed_documents(d: &Document, nodes: &[Node]) -> Vec<PlacedDocume
 fn add_swatch(dst: &mut Document, src: &Document, name: &str, w: Swatch) {
     let new = w.name.clone();
     dst.swatches.push(w);
-    if let Some(rgb) = src.ink_color(name).and_then(|ink| ink.tints) {
-        dst.set_tint_source(&new, rgb);
+    share_source(dst, src, name, &new);
+}
+
+/// Give the swatch `held` of `dst`, which the swatch `name` of `src` is there, the RGB color that the
+/// tints of `name` are mixed from. One of its own stays.
+fn share_source(dst: &mut Document, src: &Document, name: &str, held: &str) {
+    if let Some(rgb) = src.ink_color(name).and_then(|ink| ink.tints)
+        && dst.ink_color(held).is_some_and(|ink| ink.tints.is_none())
+    {
+        dst.set_tint_source(held, rgb);
     }
 }
 
@@ -1553,10 +1561,11 @@ pub(crate) fn copy_added(dst: &mut Document, src: &Document, n: &mut Node) {
         }
     }
     for name in &used.swatches {
-        if dst.swatch(name).is_none()
-            && let Some(swatch) = src.swatch(name)
-        {
-            add_swatch(dst, src, name, swatch.clone());
+        let Some(swatch) = src.swatch(name) else { continue };
+        match dst.swatch(name).map(|held| held == swatch) {
+            None => add_swatch(dst, src, name, swatch.clone()),
+            Some(true) => share_source(dst, src, name, name),
+            Some(false) => {}
         }
     }
     let held = vectorcraft_brush::library(dst);
@@ -1815,6 +1824,9 @@ pub(super) fn adopt_beside(dst: &mut Document, src: &Document, nodes: &mut [Node
             paint_refs(&mut w.paint, &mut rename);
             add_swatch(dst, src, old, w);
         }
+    }
+    for (old, new) in swatches.iter().filter(|(_, (_, copy))| !copy).filter_map(|(old, (new, _))| Some((old, new.as_deref()?))) {
+        share_source(dst, src, old, new);
     }
     leave_planes(nodes);
     Ok(images.iter().filter_map(|(old, (new, _))| new.as_ref().filter(|new| *new != old).map(|new| (old.clone(), new.clone()))).collect())
@@ -2139,6 +2151,30 @@ mod linked_swatch_tests {
         copy_added(&mut copied, &file, &mut art.clone());
         for (d, what) in [(placed, "placed"), (copied, "copied")] {
             assert_eq!(d.tint_paint("Ink", 0.5).and_then(|p| p.color()), Some(rgb.tinted(0.5)), "{what}");
+        }
+    }
+
+    /// An ink that the document holds in the same CMYK color takes the RGB color of the file's, unless it
+    /// has one of its own.
+    #[test]
+    fn a_shared_ink_takes_the_rgb_color_of_its_tints() {
+        let (ink, rgb, own) = (Color::cmyk(0.85, 0.55, 0.0, 0.0), Color::rgb(0.08, 0.43, 0.82), Color::rgb(0.2, 0.4, 0.7));
+        let holding = |source: Option<Color>| {
+            let mut d = Document::new_with_mode(10.0, 10.0, vectorcraft_doc::ColorMode::Cmyk);
+            d.swatches.push(Swatch { name: "Quay Ink".into(), paint: Paint::solid(ink), global: true, spot: true });
+            assert!(source.is_none_or(|rgb| d.set_tint_source("Quay Ink", rgb)));
+            d
+        };
+        let file = holding(Some(rgb));
+        let art = filled(1, file.tint_paint("Quay Ink", 1.0).unwrap());
+        for (source, want) in [(None, rgb), (Some(own), own)] {
+            let (mut placed, mut copied) = (holding(source), holding(source));
+            adopt(&mut placed, &file, &mut [art.clone()], "file.place").unwrap();
+            copy_added(&mut copied, &file, &mut art.clone());
+            for (d, what) in [(placed, "placed"), (copied, "copied")] {
+                assert_eq!(d.swatches_iter().filter(|w| w.name.starts_with("Quay Ink")).count(), 1, "{what}");
+                assert_eq!(d.tint_paint("Quay Ink", 0.5).and_then(|p| p.color()), Some(want.tinted(0.5)), "{what}, with {source:?}");
+            }
         }
     }
 

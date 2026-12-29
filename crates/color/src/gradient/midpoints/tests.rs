@@ -255,3 +255,19 @@ fn repeated_runs_show_the_colors_between_two_inks() {
     assert!(kept.stops.len() > 2 * 130, "{} stops", kept.stops.len());
     assert!(kept.stops.iter().all(|s| matches!(s.color, Color::Cmyk { .. })), "a stop lost its inks");
 }
+
+/// A stop at the midpoint between an ink whose tints are mixed from an RGB color and white is a tint of
+/// that color. Beside another ink's stop it isn't.
+#[test]
+fn a_midpoint_stop_of_an_rgb_ink_is_mixed_from_its_rgb_color() {
+    let (ink, rgb) = (Color::cmyk(0.85, 0.55, 0.0, 0.0), Color::rgb(0.08, 0.43, 0.82));
+    let mut from = GradientStop { midpoint: 0.25, swatch: Some("Quay Ink".into()), ..GradientStop::new(0.0, ink) };
+    from.tints = Some(TintSource { shown: ink, ink: rgb });
+    let g = Gradient::new(GradientKind::Linear, vec![from.clone(), GradientStop::new(1.0, Color::cmyk(0.0, 0.0, 0.0, 0.0))]);
+    let written = g.with_midpoint_stops(|_, _| false);
+    let middle = &written.stops[1];
+    assert_eq!((written.stops.len(), middle.offset, middle.tint), (3, 0.25, 0.5));
+    assert_eq!((middle.color, middle.tint_source()), (rgb.tinted(0.5), Some(rgb)));
+    let other = GradientStop { swatch: Some("Dune Ink".into()), ..GradientStop::new(1.0, Color::BLACK) };
+    assert_eq!(from.source_between(&other, 0.5), None);
+}

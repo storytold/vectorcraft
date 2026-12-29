@@ -1091,8 +1091,8 @@ fn a_color_model_after_the_art_sets_the_inks_of_images_and_meshes() {
 }
 
 /// The document keeps the RGB color of a spot ink of a CMYK document that the file defines in both,
-/// whether art or only the palette holds it, so that its new tints are mixed from it. A global process
-/// color, an ink without CMYK values and an RGB document have none.
+/// whether art or only the palette holds it, or the palette in CMYK and the art in tints, so that its new
+/// tints are mixed from it. A global process color, an ink without CMYK values and an RGB document have none.
 #[test]
 fn an_ink_defined_in_rgb_gives_new_tints_of_its_rgb_color() {
     let square = rect_path(0.0, 0.0, 10.0, 10.0);
@@ -1101,10 +1101,12 @@ fn an_ink_defined_in_rgb_gives_new_tints_of_its_rgb_color() {
     let process = art_.replace(" Xx\n", " Xk\n");
     // Only a tint: the CMYK values beside it are not the ink's.
     let tint = layer(&format!("{RGB_INK} 0.5 1 Xx\n{square}f\n"));
+    let in_cmyk = format!("%AI5_BeginPalette\n0 0 Pb\n0.18 1 1 0.1 (Ink Red) 0 x\n(Ink Red)\nPc\nPB\n%AI5_EndPalette\n{tint}");
     let (scaled, mixed) = (INK_CMYK.tinted(0.3), INK_RGB.tinted(0.3));
     for (what, model, body, kept, half) in [
         ("art", CMYK_MODEL, &art_, true, mixed),
         ("the palette", CMYK_MODEL, &palette, true, mixed),
+        ("a CMYK palette and a tint", CMYK_MODEL, &in_cmyk, true, mixed),
         ("a process color", CMYK_MODEL, &process, false, scaled),
         ("a tint alone", CMYK_MODEL, &tint, false, mixed),
         ("an RGB document", "", &art_, false, mixed),
