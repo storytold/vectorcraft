@@ -533,6 +533,111 @@ fn pdf_resolution_cap_names_only_the_objects_on_the_exported_artboards() {
     }
 }
 
+/// The art of one opacity mask can reach more than one artboard. The warnings name what the exported
+/// artboards show of it, of an object and of a clip group.
+#[test]
+fn pdf_resolution_cap_names_only_the_mask_art_on_the_exported_artboards() {
+    // A clip group is masked inside its clipping path only, here on the first artboard.
+    let first_only = [(vec![0], [true, false]), (vec![1], [false, false]), (vec![0, 1], [true, false])];
+    let each = [(vec![0], [true, false]), (vec![1], [false, true]), (vec![0, 1], [true, true])];
+    for (clip_bottom, cases) in [(None, &each), (Some(300.0), &each), (Some(100.0), &first_only)] {
+        let mut d = two_wide_artboards();
+        let strips = [20.0, 220.0].map(|y| with(rect(&mut d, Rect::new(20.0, y, 1220.0, y + 2.0), Color::BLACK), hard_blur()));
+        let ids = strips.each_ref().map(|n| n.id);
+        let mask = Node::group(d.alloc_id(), strips.into_iter().map(Arc::new).collect());
+        let mut masked = rect(&mut d, Rect::new(0.0, 0.0, 1300.0, 300.0), Color::BLACK);
+        if let Some(bottom) = clip_bottom {
+            let mut clip = rect(&mut d, Rect::new(0.0, 0.0, 1300.0, bottom), Color::BLACK);
+            clip.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+            masked = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(masked)], clip: true });
+        }
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+        // The second artboard shows this object also when the clip group does not reach it.
+        let beside = rect(&mut d, Rect::new(20.0, 260.0, 40.0, 280.0), Color::BLACK);
+        add(&mut d, masked);
+        add(&mut d, beside);
+        for (artboards, named) in cases {
+            assert_eq!(capped_objects(&d, artboards, ids), *named, "clipped above {clip_bottom:?}, artboards {artboards:?}");
+        }
+    }
+}
+
+/// An instance of a dynamic symbol draws the symbol's art as the instance changes it. A pattern that
+/// each instance replaces is not in the file, and one that an instance paints with instead is.
+#[test]
+fn pdf_resolution_cap_names_only_the_patterns_that_changed_instances_draw() {
+    use vectorcraft_doc::{PatternDef, Symbol, SymbolOverride};
+
+    let black = || Paint::solid(Color::BLACK);
+    let strips = || Paint::Pattern { pattern: "Strip".into(), xf: Affine::IDENTITY };
+    // The fill of the symbol's art, those that its instances give it, whether another symbol holds them
+    // and whether they are visible.
+    for (own, changes, nested, visible, named) in [
+        (strips(), vec![Some(black())], false, true, false),
+        (strips(), vec![Some(black()), Some(black())], false, true, false),
+        (strips(), vec![Some(black()), None], false, true, true),
+        (black(), vec![Some(strips())], false, true, true),
+        (strips(), vec![Some(black())], true, true, false),
+        (black(), vec![Some(strips())], true, true, true),
+        (black(), vec![Some(strips())], false, false, false),
+    ] {
+        let mut d = two_wide_artboards();
+        let tile = Rect::new(0.0, 0.0, 1300.0, 100.0);
+        let strip = with(rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::BLACK), hard_blur());
+        let id = strip.id;
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Strip", vec![Arc::new(strip)]) });
+        let what = format!("{own:?}, changed to {changes:?}, nested {nested}, visible {visible}");
+        let art = Node::path(d.alloc_id(), shapes::rectangle(tile), Appearance::basic(own, Paint::None, 0.0));
+        d.symbols.push(Symbol { name: "Tiled".into(), art: Arc::new(art), dynamic: true });
+        for change in changes {
+            let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Tiled".into(), xf: Affine::IDENTITY });
+            if change.is_some() {
+                instance.extras_mut().symbol_overrides = vec![SymbolOverride { fill: change, ..Default::default() }];
+            }
+            if nested {
+                d.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(instance), dynamic: true });
+                instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: Affine::IDENTITY });
+                // The instance fades the whole art of its symbol, which holds the changed instance.
+                instance.extras_mut().symbol_overrides = vec![SymbolOverride { opacity: Some(0.5), ..Default::default() }];
+            }
+            instance.visible = visible;
+            add(&mut d, instance);
+        }
+        assert_eq!(capped_objects(&d, &[0], [id]), [named], "{what}");
+    }
+}
+
+/// Two symbols or two patterns can have one name. The first of them is the one drawn.
+#[test]
+fn pdf_resolution_cap_names_the_first_definition_of_a_name() {
+    use vectorcraft_doc::{PatternDef, Symbol};
+
+    for pattern in [false, true] {
+        for strip_first in [false, true] {
+            let mut d = two_wide_artboards();
+            let strip = with(rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::BLACK), hard_blur());
+            let id = strip.id;
+            let small = rect(&mut d, Rect::new(20.0, 20.0, 40.0, 40.0), Color::BLACK);
+            let tile = Rect::new(0.0, 0.0, 1300.0, 100.0);
+            for art in if strip_first { [strip, small] } else { [small, strip] } {
+                if pattern {
+                    d.patterns.push(PatternDef { tile, ..PatternDef::new("Art", vec![Arc::new(art)]) });
+                } else {
+                    d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: false });
+                }
+            }
+            let user = if pattern {
+                let paint = Paint::Pattern { pattern: "Art".into(), xf: Affine::IDENTITY };
+                Node::path(d.alloc_id(), shapes::rectangle(tile), Appearance::basic(paint, Paint::None, 0.0))
+            } else {
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY })
+            };
+            add(&mut d, user);
+            assert_eq!(capped_objects(&d, &[0], [id]), [strip_first], "pattern {pattern}");
+        }
+    }
+}
+
 /// The image of a blurred symbol instance shows the symbol's live art, so the file does not hold the
 /// image of the symbol's own blur. It does show the image that a Transform effect in the symbol moves,
 /// which is made before the instance's.

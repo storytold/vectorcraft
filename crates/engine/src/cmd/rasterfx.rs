@@ -22,7 +22,7 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 use craft_geom::{Affine, FillRule, PathData, Rect};
@@ -1485,7 +1485,8 @@ fn inner_glow_blends(n: &Node) -> bool {
         let mut rows = n.appearance.items.iter().filter(|i| effects::paints(i)).peekable();
         // Type without fills and strokes of its own has those of its characters.
         let shows = |fill: &Paint| !fill.is_none() && (soft || see_through(fill));
-        let characters = matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| shows(&r.style.fill)));
+        // Characters with a stroke and no fill leave their outline clear, where the glow paints.
+        let characters = matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| shows(&r.style.fill) || members::stroked_only(r)));
         if (characters || rows.peek().is_some()) && !rows.any(covers_glow) {
             return true;
         }
@@ -1592,7 +1593,8 @@ fn note_split_losses(n: &Node, split: &Node, report: &mut FlattenReport) {
 
 /// Can one image hold the shadows and outer glows of `n` itself, cast from its fills and strokes with
 /// their raster effects, without the shadows of those ([`casting_group`])? Geometry effects of the
-/// object change its shadows too, and the group has none.
+/// object change its shadows too, and the group has none, so an object with such effects casts from
+/// itself when its lowest fill or stroke that paints has a shadow of its own ([`shadows_hold_row`]).
 fn casts_apart(n: &Node) -> bool {
     let own = &n.appearance.effects;
     effects::raster_effects(own).is_empty() || (vectorcraft_render::casts_alone(n, 0) && !(shadows_hold_row(n, 0) && effects::has_geometry(own)))
@@ -2368,10 +2370,28 @@ fn replace_definitions(out: &mut Document, report: &mut FlattenReport, symbol: P
         }
     }
 
-    let symbols: Vec<(String, Arc<Node>)> = out.symbols.iter().map(|s| (s.name.clone(), s.art.clone())).collect();
-    let tiles: Vec<(String, Arc<Node>)> = out.patterns.iter().flat_map(|p| p.art.iter().map(|art| (p.name.clone(), art.clone()))).collect();
-    let symbols: Vec<Option<Arc<Node>>> =
-        symbols.iter().map(|(name, art)| report.in_definition(false, name, |report| symbol(&mut *out, art, report)).map(Arc::new)).collect();
+    /// The art `art` of the definition `name`, prepared by `make`. Only the `first` definition of a name
+    /// is drawn, so the others report no resolution reductions.
+    fn prepared(
+        out: &mut Document,
+        report: &mut FlattenReport,
+        pattern: bool,
+        (name, art, first): &(String, Arc<Node>, bool),
+        make: Prepare,
+    ) -> Option<Node> {
+        let mut made = |report: &mut FlattenReport| report.in_definition(pattern, name, |report| make(out, art, report));
+        if *first { made(report) } else { report.without_reductions(made) }
+    }
+
+    let (mut symbol_names, mut pattern_names) = (HashSet::new(), HashSet::new());
+    let symbols: Vec<(String, Arc<Node>, bool)> =
+        out.symbols.iter().map(|s| (s.name.clone(), s.art.clone(), symbol_names.insert(s.name.clone()))).collect();
+    let mut tiles: Vec<(String, Arc<Node>, bool)> = vec![];
+    for pattern in &out.patterns {
+        let first = pattern_names.insert(pattern.name.clone());
+        tiles.extend(pattern.art.iter().map(|art| (pattern.name.clone(), art.clone(), first)));
+    }
+    let symbols: Vec<Option<Arc<Node>>> = symbols.iter().map(|definition| prepared(out, report, false, definition, symbol).map(Arc::new)).collect();
     let painted = masks.map(|masks| {
         let held = out.symbols.clone();
         put(&mut out.symbols, &symbols);
@@ -2381,11 +2401,11 @@ fn replace_definitions(out: &mut Document, report: &mut FlattenReport, symbol: P
     });
     let tiles: Vec<Option<Node>> = tiles
         .iter()
-        .map(|(name, art)| {
+        .map(|definition| {
             if let Some(painted) = &painted {
-                report.keeps_live = !painted.contains(name);
+                report.keeps_live = !painted.contains(&definition.0);
             }
-            report.in_definition(true, name, |report| tile(&mut *out, art, report))
+            prepared(out, report, true, definition, tile)
         })
         .collect();
     let mut changed = symbols.iter().any(Option::is_some);

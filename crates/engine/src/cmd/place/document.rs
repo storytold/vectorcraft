@@ -842,17 +842,17 @@ fn full_documents_for<'a>(d: &'a Document, base: LinkBase<'_>, art: super::super
 
 /// `d` for measuring its output: the placed documents that count in its size
 /// ([`vectorcraft_render::encode::measured_placed_keys`]) get their files back as
-/// [`full_documents`] gives them, and the files that only hidden art shows are not opened. A linked
-/// image has the same box with its preview.
-fn full_placed_documents(d: &Document) -> Cow<'_, Document> {
-    with_placed_files_of(d, d, &vectorcraft_render::encode::measured_placed_keys(d))
+/// [`full_documents`] gives them, looked for from `base`, and the files that only hidden art shows are
+/// not opened. A linked image has the same box with its preview.
+fn full_placed_documents<'a>(d: &'a Document, base: LinkBase<'_>) -> Cow<'a, Document> {
+    with_placed_files_of(d, d, &vectorcraft_render::encode::measured_placed_keys(d), base)
 }
 
 /// `d` with the files of `links` back, some of those that the objects of `part` hold
 /// ([`placed_links`]); `part` has some of the objects of `d`. Only the links in `part` are looked
-/// through, as when `part` is exported.
-pub(crate) fn with_placed_files<'a>(d: &'a Document, part: &Document, links: &PlacedLinks) -> Cow<'a, Document> {
-    with_placed_files_of(d, part, &links.keys().cloned().collect())
+/// through, from `base`, as when `part` is exported.
+pub(crate) fn with_placed_files<'a>(d: &'a Document, part: &Document, links: &PlacedLinks, base: LinkBase<'_>) -> Cow<'a, Document> {
+    with_placed_files_of(d, part, &links.keys().cloned().collect(), base)
 }
 
 /// The path, relative path and hash of the links to each placed document, by its key. Each link is
@@ -881,20 +881,21 @@ pub(crate) fn placed_links(part: &Document) -> PlacedLinks {
     links
 }
 
-/// `d` with the files of its placed documents of `keys` back, found through the links in `part`.
-fn with_placed_files_of<'a>(d: &'a Document, part: &Document, keys: &HashSet<String>) -> Cow<'a, Document> {
+/// `d` with the files of its placed documents of `keys` back, found through the links in `part`,
+/// which are looked for from `base`.
+fn with_placed_files_of<'a>(d: &'a Document, part: &Document, keys: &HashSet<String>, base: LinkBase<'_>) -> Cow<'a, Document> {
     let mut out = Cow::Borrowed(d);
     if !keys.is_empty() {
         let art = super::super::links::OutputArt::Placed(keys);
-        recover_placed(&mut out, part, part, LinkBase::default(), &mut vec![], (None, PlacementPass::All), art);
+        recover_placed(&mut out, part, part, base, &mut vec![], (None, PlacementPass::All), art);
     }
     out
 }
 
-/// What `measure` finds of `d` as output draws it, with its placed files back
+/// What `measure` finds of `d` as output draws it, with its placed files back, looked for from `base`
 /// ([`full_placed_documents`]): the size of a page chosen before the encoder prepares the document.
-pub(crate) fn measured_full<T>(d: &Document, measure: impl FnOnce(&Document) -> T) -> T {
-    let full = full_placed_documents(d);
+pub(crate) fn measured_full<T>(d: &Document, base: LinkBase<'_>, measure: impl FnOnce(&Document) -> T) -> T {
+    let full = full_placed_documents(d, base);
     let _reads = full.use_prepared_placed_reads();
     measure(&full)
 }

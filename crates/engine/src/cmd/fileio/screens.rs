@@ -2297,7 +2297,7 @@ fn items(
         (None, Some(ids)) => Some(ids.iter().flat_map(|id| layer_art(*id)).collect()),
         (None, None) => selection.map(|_| selected.to_vec()),
     };
-    let crops = cut_out.map(|ids| OutputCrops::of(doc, &ids));
+    let crops = art.zip(cut_out).map(|(base, ids)| OutputCrops::of(doc, &ids, base));
     // The art of `ids` alone, as an item named `name`, cut once for each crop the rows need in
     // which it shows something.
     let kinds = crop_kinds(rows);
@@ -2327,7 +2327,7 @@ fn items(
         let measured = |kind: CropKind, base| match kind {
             CropKind::Plot => full_art_bounds(doc, "hpgl", base),
             CropKind::Drawing => full_art_bounds(doc, "dxf", base),
-            CropKind::Art | CropKind::Whole => crate::cmd::place::document::measured_full(doc, vectorcraft_render::encode::read_output_bounds),
+            CropKind::Art | CropKind::Whole => crate::cmd::place::document::measured_full(doc, base, vectorcraft_render::encode::read_output_bounds),
         };
         let mut cuts = vec![];
         for kind in crop_kinds(rows) {

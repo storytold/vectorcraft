@@ -49,7 +49,8 @@ fn options(p: &Value, cmd: &str) -> Result<CssOptions> {
 /// measured its pictures, which cuts them out.
 fn sheet(s: &Session, p: &Value, ids: Vec<NodeId>, cmd: &str) -> Result<(CssSheet, Option<OutputCrops>)> {
     let opts = options(p, cmd)?;
-    let d = &s.doc()?.doc;
+    let st = s.doc()?;
+    let d = &st.doc;
     let ids = d.paint_order(ids);
     // Only pictures are measured, and only the files they show are opened.
     let pictures = std::cell::RefCell::new(vec![]);
@@ -61,7 +62,7 @@ fn sheet(s: &Session, p: &Value, ids: Vec<NodeId>, cmd: &str) -> Result<(CssShee
     if pictures.is_empty() {
         return Ok((sheet, None));
     }
-    let output = OutputCrops::of(d, &pictures);
+    let output = OutputCrops::of(d, &pictures, super::links::LinkBase::of(st));
     let sheet = output.measure(&pictures, |full| {
         with_crops(full, |crops| {
             css_rules_with(d, &ids, &opts, &|n| match output.own(&[n.id]) {

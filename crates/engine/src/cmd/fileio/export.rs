@@ -7,7 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, SymbolBoxes};
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeId, NodeKind, Symbol, SymbolBoxes};
 use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, trims_inner_lobes, with_lobe_fallback, without_lobe_fallback};
 
 use crate::DocState;
@@ -465,23 +465,152 @@ fn walk_drawn(n: &Node, root: bool, in_blend: bool, visit: &mut impl FnMut(&Node
     }
 }
 
+/// Symbols made of the art that each symbol instance with appearance changes of its own draws, for
+/// [`drawn_definitions`] to look at in place of the art of the instance's symbol.
+struct OverriddenArt {
+    /// The art of the document's symbols by name, and how many objects it holds.
+    symbols: HashMap<String, (Arc<Node>, usize)>,
+    /// The symbols ready to add to the drawing.
+    pending: Vec<Symbol>,
+    /// The document's symbol name for each symbol made.
+    original_names: HashMap<String, String>,
+    /// The symbols (`false`) and patterns (`true`) whose own art has been looked at.
+    done: HashSet<(bool, String)>,
+    /// How many more objects the symbols made may hold together.
+    room: usize,
+}
+
+impl OverriddenArt {
+    /// How many objects the symbols made hold at most.
+    const MOST_NODES: usize = 200_000;
+
+    fn new(doc: &Document) -> Self {
+        let mut symbols = HashMap::new();
+        for symbol in &doc.symbols {
+            symbols.entry(symbol.name.clone()).or_insert_with(|| (symbol.art.clone(), symbol.art.count_with_masks()));
+        }
+        Self { symbols, pending: vec![], original_names: HashMap::new(), done: HashSet::new(), room: Self::MOST_NODES }
+    }
+
+    /// `n` with each drawn instance that changes its symbol's art as an instance of a symbol made of
+    /// the changed art. An instance past the limit stays as it is. `None` when nothing in `n` changes.
+    fn apart(&mut self, n: &Node, root: bool, in_blend: bool) -> Option<Node> {
+        if n.is_ruler_guide() || (!root && !in_blend && (!n.visible || n.opacity <= 0.0)) {
+            return None;
+        }
+        let members = vectorcraft_doc::live::shows_hidden_members(n, in_blend);
+        let mut out = self.instance_apart(n);
+        if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled)
+            && let Some(art) = self.apart(&mask.art, true, false)
+            && let Some(mask) = out.get_or_insert_with(|| n.clone()).extras_mut().mask.as_mut()
+        {
+            mask.art = Arc::new(art);
+        }
+        for (i, child) in n.children().into_iter().flatten().enumerate() {
+            if let Some(changed) = self.apart(child, false, members)
+                && let Some(child) = out.get_or_insert_with(|| n.clone()).children_mut().and_then(|c| c.get_mut(i))
+            {
+                *child = Arc::new(changed);
+            }
+        }
+        out
+    }
+
+    fn instance_apart(&mut self, n: &Node) -> Option<Node> {
+        let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return None };
+        if n.extras().symbol_overrides.is_empty() {
+            return None;
+        }
+        let (art, count) = self.symbols.get(symbol)?;
+        self.room = self.room.checked_sub(count + 1)?;
+        let art = Arc::new(vectorcraft_render::instance_art(art, n));
+        let mut name = format!("\0{}", self.original_names.len());
+        while self.symbols.contains_key(&name) {
+            name.insert(0, '\0');
+        }
+        let mut out = n.clone();
+        out.extras_mut().symbol_overrides.clear();
+        if let NodeKind::SymbolInstance { symbol, .. } = &mut out.kind {
+            symbol.clone_from(&name);
+        }
+        self.original_names.insert(name.clone(), symbol.clone());
+        self.pending.push(Symbol { name, art, dynamic: false });
+        Some(out)
+    }
+
+    /// [`Self::apart`] of each of `art`, in place.
+    fn all_apart<'a>(&mut self, art: impl IntoIterator<Item = &'a mut Arc<Node>>, root: bool) {
+        for n in art {
+            if let Some(changed) = self.apart(n, root, false) {
+                *n = Arc::new(changed);
+            }
+        }
+    }
+
+    /// [`Self::apart`] of the art of the symbols and patterns of `drawn` in `found`, each of them once.
+    /// Were symbols made for it?
+    fn found_apart(&mut self, drawn: &mut Document, found: &HashSet<(bool, String)>) -> bool {
+        for symbol in &mut drawn.symbols {
+            let key = (false, symbol.name.clone());
+            if found.contains(&key) && self.done.insert(key) {
+                self.all_apart([&mut symbol.art], true);
+            }
+        }
+        for pattern in &mut drawn.patterns {
+            let key = (true, pattern.name.clone());
+            if found.contains(&key) && self.done.insert(key) {
+                self.all_apart(&mut pattern.art, false);
+            }
+        }
+        !self.pending.is_empty()
+    }
+
+    /// The symbols made since this was last called.
+    fn take_made(&mut self) -> Vec<Symbol> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// `used` with the document's symbols in place of the ones made of them.
+    fn names(&self, used: HashSet<(bool, String)>) -> HashSet<(bool, String)> {
+        used.into_iter()
+            .map(|(pattern, name)| match self.original_names.get(&name) {
+                Some(original) if !pattern => (false, original.clone()),
+                _ => (pattern, name),
+            })
+            .collect()
+    }
+}
+
 /// The symbols (`false`) and patterns (`true`), by name, that the layers of `art` draw
 /// ([`vectorcraft_render::effects::drawn_definitions`]): also through one another, in the art of the
 /// files placed there and of the brushes that strokes there draw with, and on the surfaces that 3D
-/// effects map symbols onto.
+/// effects map symbols onto. A symbol instance with appearance changes of its own draws the changed
+/// art, so a pattern that each instance of a symbol replaces does not count ([`OverriddenArt`]).
 pub(crate) fn drawn_definitions(art: &Document) -> HashSet<(bool, String)> {
-    use vectorcraft_render::effects;
+    /// The art of the symbols and patterns of `drawn` in `found` and not in `used`, and whether it is the
+    /// root of a symbol. The first of a name is the one drawn.
+    fn art_added(drawn: &Document, found: &HashSet<(bool, String)>, used: &HashSet<(bool, String)>) -> Vec<(Arc<Node>, bool)> {
+        let mut seen = HashSet::new();
+        let mut added = |key: (bool, String)| found.contains(&key) && !used.contains(&key) && seen.insert(key);
+        let mut art = vec![];
+        for symbol in &drawn.symbols {
+            if added((false, symbol.name.clone())) {
+                art.push((symbol.art.clone(), true));
+            }
+        }
+        for pattern in &drawn.patterns {
+            if added((true, pattern.name.clone())) {
+                art.extend(pattern.art.iter().map(|n| (n.clone(), false)));
+            }
+        }
+        art
+    }
 
-    let mut definitions: HashMap<(bool, String), Vec<Arc<Node>>> = HashMap::new();
-    for symbol in &art.symbols {
-        definitions.entry((false, symbol.name.clone())).or_insert_with(|| vec![symbol.art.clone()]);
-    }
-    for pattern in &art.patterns {
-        definitions.entry((true, pattern.name.clone())).or_insert_with(|| pattern.art.clone());
-    }
     let instance = |symbol| Arc::new(Node::new(NodeId(0), NodeKind::SymbolInstance { symbol, xf: craft_geom::Affine::IDENTITY }));
     let brushes = vectorcraft_brush::BrushLookup::default();
+    let mut overridden = OverriddenArt::new(art);
     let mut drawn = art.clone();
+    overridden.all_apart(&mut drawn.layers, false);
     // Every name in the stored brush library would count.
     drawn.unknown.remove(vectorcraft_brush::DOC_KEY);
     // Each brush tile counts once across all strokes.
@@ -517,13 +646,20 @@ pub(crate) fn drawn_definitions(art: &Document) -> HashSet<(bool, String)> {
                 }
             });
         }
+        overridden.all_apart(&mut held, false);
         drawn.layers.extend(held.iter().cloned());
-        let found = effects::drawn_definitions(&drawn, true);
+        let found = loop {
+            drawn.symbols.extend(overridden.take_made());
+            let found = vectorcraft_render::effects::drawn_definitions(&drawn, true);
+            if !overridden.found_apart(&mut drawn, &found) {
+                break found;
+            }
+        };
         look = held.into_iter().map(|n| (n, false)).collect();
-        look.extend(found.difference(&used).flat_map(|key| definitions.get(key).into_iter().flatten().map(move |n| (n.clone(), !key.0))));
+        look.extend(art_added(&drawn, &found, &used));
         used = found;
     }
-    used
+    overridden.names(used)
 }
 
 /// `doc` without the symbols and patterns whose names nothing else in it holds: not its written artwork,
@@ -1214,15 +1350,47 @@ fn art_over_regions(doc: &Document, regions: &[craft_geom::Rect], renderer: &mut
             let children = container.children_mut()?;
             // A clip group shows its members inside its clipping path only.
             let inside = clip.and_then(|at| clipped_regions(children.get(at)?, symbols, regions));
+            // The paint of a clipping path can reach past it, as a brush stroke does, and is masked too.
+            let painted =
+                clip.and_then(|at| children.get(at)).is_some_and(|path| path.appearance.items.iter().any(vectorcraft_render::effects::paints));
+            let masked = if painted { regions } else { inside.as_deref().unwrap_or(regions) };
             let regions = inside.as_deref().unwrap_or(regions);
             *children = children
                 .iter()
                 .enumerate()
                 .filter_map(|(i, c)| if i < skipped || clip == Some(i) { Some(c.clone()) } else { kept(c, symbols, regions, renderer, crop) })
                 .collect();
-            return (plain_layer || children.len() > skipped).then(|| Arc::new(container));
+            let shows = plain_layer || children.len() > skipped;
+            return shows.then(|| mask_kept(Arc::new(container), symbols, masked, renderer, crop));
         }
-        reaches(n, symbols, regions, renderer, crop).then(|| n.clone())
+        reaches(n, symbols, regions, renderer, crop).then(|| mask_kept(n.clone(), symbols, regions, renderer, crop))
+    }
+    /// `n`, which shows in `regions` only, with the art of its opacity mask there, for
+    /// [`ArtboardCrop::Shown`]. The mask of an object whose effects move or reshape it, which move its
+    /// mask too, stays whole.
+    fn mask_kept(
+        mut n: Arc<Node>,
+        symbols: &SymbolBoxes,
+        regions: &[craft_geom::Rect],
+        renderer: &mut vectorcraft_render::Renderer,
+        crop: ArtboardCrop,
+    ) -> Arc<Node> {
+        if !matches!(crop, ArtboardCrop::Shown) || vectorcraft_render::effects::has_geometry(&n.appearance.effects) {
+            return n;
+        }
+        let Some(art) = n.extras().mask.as_ref().map(|m| vectorcraft_doc::symbol_overrides::root_shown(&m.art)) else { return n };
+        let left = kept(&art, symbols, regions, renderer, crop);
+        let mut extras = Arc::make_mut(&mut n).extras_mut();
+        match left {
+            Some(art) => {
+                if let Some(mask) = extras.mask.as_mut() {
+                    mask.art = art;
+                }
+            }
+            None => extras.mask = None,
+        }
+        drop(extras);
+        n
     }
     let symbols = doc.symbol_boxes().with_brush_art(vectorcraft_brush::instance_reach);
     let mut d = doc.clone();
@@ -1324,8 +1492,8 @@ pub fn selection_doc(st: &DocState, cmd: &str, format: &str) -> Result<(Document
     let kind = CropKind::of(format);
     let isolated = match kind {
         CropKind::Plot | CropKind::Drawing => crop_by(doc, &ids, kind).map(|b| (cut_out(doc, &ids, b, "Selection"), b)),
-        CropKind::Art => isolated(doc, &ids, "Selection"),
-        CropKind::Whole => OutputCrops::of(doc, &ids).isolated_as(&ids, "Selection", kind),
+        CropKind::Art => isolated(doc, &ids, "Selection", LinkBase::of(st)),
+        CropKind::Whole => OutputCrops::of(doc, &ids, LinkBase::of(st)).isolated_as(&ids, "Selection", kind),
     };
     let (mut d, bounds) = isolated
         .or_else(|| {
@@ -1578,6 +1746,8 @@ impl<'a> ObjectCrops<'a> {
 /// files back ([`with_placed_files`]), once for every object measured, and read.
 pub(crate) struct OutputCrops {
     doc: Document,
+    /// Where the files are looked for from.
+    base: LinkPaths,
     /// `doc` with those placed files of the objects measured back that they all link to in one way.
     shared: Document,
     /// `shared` with the files in `links` back too.
@@ -1597,18 +1767,18 @@ pub(crate) struct OutputCrops {
 
 impl OutputCrops {
     /// For the crops of objects `ids` of `doc`, each alone or some together: the files that just
-    /// other objects show are not opened ([`all_crops`]).
-    pub(crate) fn of(doc: &Document, ids: &[NodeId]) -> Self {
+    /// other objects show are not opened ([`all_crops`]). The files are looked for from `base`.
+    pub(crate) fn of(doc: &Document, ids: &[NodeId], base: LinkBase<'_>) -> Self {
         let part = all_crops(doc, ids);
         let (relinked, once): (PlacedLinks, PlacedLinks) = placed_links(&part).into_iter().partition(|(_, links)| links.len() > 1);
-        let shared = with_placed_files(doc, &part, &once).into_owned();
-        Self::over(doc.clone(), shared, &part, relinked)
+        let shared = with_placed_files(doc, &part, &once, base).into_owned();
+        Self::over(doc.clone(), shared, &part, relinked, LinkPaths::in_base(base))
     }
 
     /// The crops of the objects in `part` of `doc`, with the files in `links` put back in `shared`.
-    fn over(doc: Document, shared: Document, part: &Document, links: PlacedLinks) -> Self {
-        let full = with_placed_files(&shared, part, &links).into_owned();
-        Self { doc, shared, full, links, apart: Default::default(), holders: Default::default(), resources_agree: OnceCell::new() }
+    fn over(doc: Document, shared: Document, part: &Document, links: PlacedLinks, base: LinkPaths) -> Self {
+        let full = with_placed_files(&shared, part, &links, base.base()).into_owned();
+        Self { doc, base, shared, full, links, apart: Default::default(), holders: Default::default(), resources_agree: OnceCell::new() }
     }
 
     /// Does `n`, with everything in it and the art of its brushes, show a placed file that the
@@ -1659,7 +1829,8 @@ impl OutputCrops {
             return None;
         }
         let mut apart = self.apart.borrow_mut();
-        let own = apart.entry(links.clone()).or_insert_with(|| Rc::new(Self::over(self.doc.clone(), self.shared.clone(), &part, links)));
+        let over = |links| Self::over(self.doc.clone(), self.shared.clone(), &part, links, self.base.clone());
+        let own = apart.entry(links.clone()).or_insert_with(|| Rc::new(over(links)));
         Some(own.clone())
     }
 
@@ -1734,9 +1905,10 @@ impl OutputCrops {
     }
 }
 
-/// [`OutputCrops::isolated`] of objects `ids` of `doc`, for one export.
-pub(crate) fn isolated(doc: &Document, ids: &[NodeId], name: &str) -> Option<(Document, craft_geom::Rect)> {
-    OutputCrops::of(doc, ids).isolated(ids, name)
+/// [`OutputCrops::isolated`] of objects `ids` of `doc`, whose links are looked for from `base`, for one
+/// export.
+pub(crate) fn isolated(doc: &Document, ids: &[NodeId], name: &str, base: LinkBase<'_>) -> Option<(Document, craft_geom::Rect)> {
+    OutputCrops::of(doc, ids, base).isolated(ids, name)
 }
 
 /// `doc`, objects alone ([`isolated`]), without the template sublayers that the crop leaves out, when

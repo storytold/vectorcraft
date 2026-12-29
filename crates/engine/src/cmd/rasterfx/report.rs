@@ -204,15 +204,16 @@ impl FlattenReport {
         self.clear_prepared_masks();
         let definition = Definition { staged: self.staging, key: (pattern, name.to_owned()) };
         let around = self.definition.replace(definition);
-        let made = if self.mask_definitions.contains(name) {
-            let reductions = self.reductions.len();
-            let made = self.in_mask(make);
-            self.reductions.truncate(reductions);
-            made
-        } else {
-            make(self)
-        };
+        let made = if self.mask_definitions.contains(name) { self.without_reductions(|report| report.in_mask(make)) } else { make(self) };
         self.definition = around;
+        made
+    }
+
+    /// Run `make` without recording the resolution reductions it finds.
+    pub fn without_reductions<T>(&mut self, make: impl FnOnce(&mut Self) -> T) -> T {
+        let reductions = self.reductions.len();
+        let made = make(self);
+        self.reductions.truncate(reductions);
         made
     }
 

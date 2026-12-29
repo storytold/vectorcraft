@@ -19,7 +19,9 @@ use craft::ui::patterns::form_dialogs::{DialogFields, FieldValue, HostedParamDia
 use craft::ui::runtime::env::Label;
 use craft::ui::style::TypeRole;
 use serde_json::{Value, json};
+use vectorcraft_engine::DocState;
 use vectorcraft_engine::cmd::fileio::{self, ArtboardPick, Format};
+use vectorcraft_engine::cmd::links::LinkBase;
 
 use super::export_host::{self, After, Export};
 use super::{dxf_options, eps_options, form, hpgl_options, plugin, png_options, save_pdf, svg_options, text_export};
@@ -167,7 +169,7 @@ fn open_dialog(app: &mut VectorcraftApp, format: Option<&str>, p: &Value) -> Res
             .collect();
         fields.set("__rasterDefaults", FieldValue::Json(Value::Object(defaults)));
         reset_raster_fields(&mut fields);
-        source.map(|source| RasterSizes::for_document(&source.doc))
+        source.map(RasterSizes::for_document)
     } else {
         None
     };
@@ -190,11 +192,11 @@ struct RasterSizes {
 }
 
 impl RasterSizes {
-    fn for_document(doc: &vectorcraft_doc::Document) -> Self {
+    fn for_document(st: &DocState) -> Self {
         let size = |rect: craft_geom::Rect| [rect.width(), rect.height()];
         Self {
-            artwork: fileio::output_art_bounds(doc, "png").map(size),
-            artboards: doc.artboards.iter().map(|artboard| size(artboard.rect)).collect(),
+            artwork: fileio::output_art_bounds(&st.doc, "png", LinkBase::of(st)).map(size),
+            artboards: st.doc.artboards.iter().map(|artboard| size(artboard.rect)).collect(),
         }
     }
 

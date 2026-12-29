@@ -64,7 +64,7 @@ fn a_page_of_the_arts_bounds_leaves_out_non_printing_layers_in_symbols() {
 
     let bounds = |doc: &Document, include: bool| {
         let p = json!({"useArtboards": false, "includeNonPrinting": include, "createLayers": false});
-        super::pdf::art_page("document.exportPdf", doc, &p).unwrap().unwrap().0.artboards[0].rect
+        super::pdf::art_page("document.exportPdf", doc, &p, Default::default()).unwrap().unwrap().0.artboards[0].rect
     };
     let printed = bounds(&doc, false);
     assert!(printed.width() < 50.0 && printed.height() < 50.0, "{printed:?}");
@@ -137,7 +137,7 @@ fn a_page_of_the_arts_bounds_leaves_out_non_printing_layers_in_repeated_symbols(
 
     for (include, art) in [(false, Rect::new(0.0, 0.0, 10.0, 10.0)), (true, Rect::new(0.0, 0.0, 100.0, 100.0))] {
         let p = json!({"useArtboards": false, "includeNonPrinting": include, "createLayers": false});
-        let b = super::pdf::art_page("document.exportPdf", &doc, &p).unwrap().unwrap().0.artboards[0].rect;
+        let b = super::pdf::art_page("document.exportPdf", &doc, &p, Default::default()).unwrap().unwrap().0.artboards[0].rect;
         let e = placed.transform_rect_bbox(art);
         let exact = [(b.x0, e.x0), (b.y0, e.y0), (b.x1, e.x1), (b.y1, e.y1)].iter().all(|(a, e)| (a - e).abs() < 1e-6);
         assert!(exact, "includeNonPrinting: {include}: {b:?}, {e:?}");
@@ -172,7 +172,7 @@ fn the_arts_bounds_leave_out_a_non_printing_symbol_in_a_group_with_an_effect() {
     Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(group));
 
     let p = json!({"useArtboards": false, "includeNonPrinting": false, "createLayers": false});
-    let page = super::pdf::art_page("document.exportPdf", &doc, &p).unwrap().unwrap().0.artboards[0].rect;
+    let page = super::pdf::art_page("document.exportPdf", &doc, &p, Default::default()).unwrap().unwrap().0.artboards[0].rect;
     let plot = super::export_art_bounds(&doc, "hpgl").unwrap();
     for (format, b) in [("pdf", page), ("hpgl", plot)] {
         assert!(b.x1 < 50.0 && b.y1 < 50.0, "{format}: {b:?}");
