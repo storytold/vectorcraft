@@ -180,15 +180,13 @@ pub fn grid_params(kind: &str, fields: &Map<String, Value>, units: LengthUnits) 
     paired(rows, pairs(kind))
 }
 
-/// A color as a JSON value holds it: `#rrggbb` is display sRGB as typed, a color object is a color of the working
-/// RGB space ([`vectorcraft_plugins::manifest::color_value`]). Any other form is read as the commands read it, `[r, g, b]`
-/// among them ([`color_value`]).
+/// Read strings as display sRGB hex first, then use the command color reader.
+/// Read other values with the command color reader first, then use the plugin manifest color reader.
 fn color_in(value: &Value) -> Option<[f32; 3]> {
     let color = match value {
-        Value::String(hex) => vectorcraft_color::Color::from_hex(hex),
-        _ => vectorcraft_plugins::manifest::color_value(value),
-    }
-    .or_else(|| color_value(value))?;
+        Value::String(hex) => vectorcraft_color::Color::from_hex(hex).or_else(|| color_value(value)),
+        _ => color_value(value).or_else(|| vectorcraft_plugins::manifest::color_value(value)),
+    }?;
     let [r, g, b, _] = color.to_rgba8(1.0);
     Some([r, g, b].map(|v| f32::from(v) / 255.0))
 }
@@ -717,6 +715,10 @@ mod plugin_field_tests {
         }
         assert_eq!(read(json!({"gray": 0})), read(json!({"model": "gray", "k": 0.0})));
         assert_eq!(read(json!({"c": 0, "m": 100, "y": 100, "k": 0})), read(json!({"model": "cmyk", "c": 0.0, "m": 1.0, "y": 1.0, "k": 0.0})));
+        assert_eq!(
+            read(json!({"model": "cmyk", "c": 10, "m": 90, "y": 20, "k": 0})),
+            read(json!({"model": "cmyk", "c": 0.1, "m": 0.9, "y": 0.2, "k": 0.0}))
+        );
         for bad in [json!([1, 0]), json!([1, "0", 0]), json!("red-ish")] {
             assert_eq!(read(bad.clone()), None, "{bad}");
         }

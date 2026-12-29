@@ -2605,7 +2605,7 @@ mod tests {
 
     #[test]
     fn vector_halftone_settings_apply_a_picked_style_and_keep_recorded_overrides() {
-        let (mut app, entry) = recorded_halftone(json!({ "frequency": 15.0, "style": "grid", "shape": "line", "angle": 30.0 }));
+        let (mut app, entry) = recorded_halftone(json!({ "frequency": 15.0, "style": "GRID", "shape": "line", "angle": 30.0 }));
         let dialog = open_halftone(&mut app, entry);
         let previewed = previewed_with(&mut app, dialog, "frequency", json!(24.0));
         assert_eq!((&previewed["shape"], previewed["angle"].as_f64()), (&json!("line"), Some(30.0)), "the preview draws the recorded dots");
@@ -2613,6 +2613,9 @@ mod tests {
         assert_eq!((&updated["shape"], updated["angle"].as_f64()), (&json!("line"), Some(30.0)));
 
         let dialog = open_halftone(&mut app, entry);
+        let previewed = previewed_with(&mut app, dialog, "style", json!("gridDots"));
+        assert_eq!(previewed["style"], "gridDots");
+        assert_eq!((previewed.get("shape"), previewed.get("angle")), (None, None), "the preview applies the picked style's shape and angle");
         let updated = confirm_with(&mut app, dialog, entry, "style", json!("gridDots"));
         assert_eq!(updated["style"], "gridDots");
         assert_eq!((updated.get("shape"), updated.get("angle")), (None, None), "a picked style applies its own shape and angle");

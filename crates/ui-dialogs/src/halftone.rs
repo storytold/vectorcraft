@@ -363,13 +363,13 @@ impl Open {
         }
     }
 
-    /// The params `entry` of an Action Studio entry with the values of the dialog's `fields`. The Shape and Angle that
-    /// the entry gives beside a named style stay until another style is picked, which applies its own.
+    /// Merge the dialog fields into the current Action Studio entry. Keep its Shape and Angle overrides unless
+    /// the dialog selects a named style different from the one it opened with, ignoring case.
     fn merged(&self, mut entry: serde_json::Map<String, Value>, fields: &DialogFields) -> serde_json::Map<String, Value> {
         let mut params = command_params(fields);
         self.recorded.restore(&mut params);
         let style = |params: &serde_json::Map<String, Value>| params.get("style").and_then(Value::as_str).map(str::to_ascii_lowercase);
-        if named_style(fields) && style(&entry) != style(&params) {
+        if named_style(fields) && self.entry_params.as_ref().and_then(style) != style(&params) {
             entry.remove("shape");
             entry.remove("angle");
         }
