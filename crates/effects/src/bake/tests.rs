@@ -6539,7 +6539,8 @@ fn the_repeater_in_a_mask_that_an_effect_moves_stops_at_the_limit() {
     let nested = |id| moved(instance(id, "Shows", craft_geom::Affine::IDENTITY));
     let around_two = |id| moved(instance(id, "Shows two", craft_geom::Affine::IDENTITY));
     // With how many instances the first object holds that stay in its place.
-    let cases: [(&str, &dyn Fn(u64) -> Node, u64); 4] = [
+    type Case<'a> = (&'a str, &'a dyn Fn(u64) -> Node, u64);
+    let cases: [Case; 4] = [
         ("a group", &group, 0),
         ("an instance", &shown, 0),
         ("an instance around another", &nested, 1),
