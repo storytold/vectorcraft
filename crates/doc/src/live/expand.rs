@@ -608,6 +608,9 @@ fn carry_look(from: &Node, mut to: Node) -> Node {
     to.knockout_shape = from.knockout_shape;
     to.extras_mut().mask = from.extras().mask.clone();
     to.extras_mut().design_mask_link = from.extras().design_mask_link;
+    if from.extras().clip_type_paint {
+        to.extras_mut().clip_type_paint = true;
+    }
     if from.extras().graph_design_art {
         to.extras_mut().graph_design_art = true;
     }
@@ -961,6 +964,9 @@ pub(super) fn map_node(n: &Node, w: &Warper) -> Option<Node> {
         });
         if let Some(mut o) = bake(flat.as_ref().unwrap_or(n)) {
             o.appearance.effects.append(&mut after);
+            if n.extras().clip_type_paint {
+                o.extras_mut().clip_type_paint = true;
+            }
             if is_live(n) {
                 o.stand_in_for(n);
             }
