@@ -2331,7 +2331,7 @@ fn drawn_files(d: &Document, masks: bool) -> BTreeSet<String> {
         if let NodeKind::PlacedDocument(p) = &n.kind {
             keys.push(p.key.clone());
         }
-        if let Some(m) = n.extras_if_any().and_then(|e| e.mask.as_ref())
+        if let Some(m) = n.extras().mask.as_ref()
             && masks
             && !m.disabled
         {
