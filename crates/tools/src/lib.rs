@@ -47,6 +47,7 @@ pub mod quickpen;
 pub mod repeat_grid;
 pub mod repeat_radial;
 pub mod repeater;
+pub mod rotation_step;
 pub mod rulerguide;
 pub mod select;
 pub mod select_by_path;
@@ -1205,6 +1206,8 @@ pub(crate) mod testutil {
             drawing_spacing_guides: false,
             distance_guides: true,
             rotation_angle_ticks: false,
+            rotation_tick_step: rotation_step::DEFAULT_TICK,
+            rotation_shift_step: rotation_step::DEFAULT_SHIFT,
             rotation_level_guides: false,
             snap_to_last_location: false,
             snap_moved_nearest: true,

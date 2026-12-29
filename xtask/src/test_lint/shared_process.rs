@@ -313,7 +313,7 @@ fn names(file: &File, (from, to): Span) -> BTreeSet<String> {
 }
 
 /// The `{` of the innermost block that holds `at`.
-fn enclosing_brace(m: &[u8], mut at: usize) -> Option<usize> {
+pub(super) fn enclosing_brace(m: &[u8], mut at: usize) -> Option<usize> {
     loop {
         at = enclosing_open(m, at)?;
         if m[at] == b'{' {
