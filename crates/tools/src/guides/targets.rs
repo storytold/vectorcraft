@@ -1804,8 +1804,8 @@ impl Targets {
         self
     }
 
-    /// The nearer painted-edge move can also line up on a ruler along the contour's free axis.
-    /// Keep the geometric box for stroke contact and the preview-aware box for ruler alignment.
+    /// The nearer painted-edge move can also line up along the contour's free axis.
+    /// Use geometric bounds for the stroke and object guides, and preview-aware bounds for rulers.
     pub(crate) fn snap_stroke_move(
         &self,
         held: Point,
@@ -1830,14 +1830,28 @@ impl Targets {
         if ordinary_wins {
             return None;
         }
+        let keeps_contact = |slide: Vec2| slide == Vec2::ZERO || segment.nearest(contact + slide, 1e-6).distance_sq <= 1e-12;
+        let mut slide = Vec2::ZERO;
+        let mut guides = vec![];
+        let mut occupied = taken;
         if let Some(rulers) = rulers {
-            let (adj, mut guides, ..) = rulers.snap_move_rulers(held + shift, ruler_bounds.map(|r| r + shift), tol, taken, taken);
-            if adj == Vec2::ZERO || segment.nearest(contact + adj, 1e-6).distance_sq <= 1e-12 {
-                guides.extend(self.label(contact + adj, "stroke edge"));
-                return Some((shift + adj, guides));
+            let (adj, ov, _, axes, _) = rulers.snap_move_rulers(held + shift, ruler_bounds.map(|r| r + shift), tol, taken, taken);
+            if keeps_contact(adj) {
+                slide = adj;
+                guides = ov;
+                occupied = [taken[0] || axes[0], taken[1] || axes[1]];
             }
         }
-        Some((shift, self.label(contact, "stroke edge").into_iter().collect()))
+        if matches!(ordinary, OrdinaryMoveContact::Alignment { .. }) && occupied[0] != occupied[1] {
+            // Measure on the painted edge so the alignment and gap marks reach the landed box.
+            let (adj, ov, _) = self.snap_rects_on(&[edges + shift + slide], tol, occupied);
+            if keeps_contact(slide + adj) {
+                slide += adj;
+                guides.extend(ov);
+            }
+        }
+        guides.extend(self.label(contact + slide, "stroke edge"));
+        Some((shift + slide, guides))
     }
 
     /// The same snap, with the axes it holds. Point and path hits hold both axes, while
@@ -2390,7 +2404,7 @@ impl Targets {
             return self.snap_point(p, tol);
         }
         let rects: Vec<Rect> = std::iter::once(Vec2::ZERO).chain(offsets.iter().copied()).map(|o| Rect::from_points(p + o, p + o)).collect();
-        let (adj, mut ov, aligned) = self.align_rects(&rects, tol);
+        let (adj, mut ov, aligned) = self.align_rects(&rects, tol, [false; 2]);
         let out = p + adj;
         if aligned.contains(&true) {
             ov.extend(self.label(out, "align"));
@@ -2523,15 +2537,21 @@ impl Targets {
 
     /// [`Self::snap_rects`], also saying which axes (x, y) lined up or were spaced evenly.
     pub(crate) fn snap_rects_axes(&self, rects: &[Rect], tol: f64) -> (Vec2, Vec<Overlay>, [bool; 2]) {
-        let (mut d, mut ov, aligned) = self.align_rects(rects, tol);
+        self.snap_rects_on(rects, tol, [false; 2])
+    }
+
+    /// Align or space the rectangles only along axes that are still free.
+    fn snap_rects_on(&self, rects: &[Rect], tol: f64, occupied: [bool; 2]) -> (Vec2, Vec<Overlay>, [bool; 2]) {
+        let (mut d, mut ov, aligned) = self.align_rects(rects, tol, occupied);
         let mut taken = aligned;
         if let [r] = rects
             && !self.boxes.is_empty()
         {
             let moved = *r + d;
+            let blocked = [aligned[0] || occupied[0], aligned[1] || occupied[1]];
             let mut spaced = false;
-            for (x, lined_up) in [true, false].into_iter().zip(aligned) {
-                if !lined_up && let Some((shift, _)) = self.even_spacing(moved, x, tol) {
+            for (x, blocked) in [true, false].into_iter().zip(blocked) {
+                if !blocked && let Some((shift, _)) = self.even_spacing(moved, x, tol) {
                     *(if x { &mut d.x } else { &mut d.y }) += shift;
                     taken[usize::from(!x)] = true;
                     spaced = true;
@@ -2540,8 +2560,8 @@ impl Targets {
             // The equal gaps, marked where the rectangle ends up.
             if spaced {
                 let done = *r + d;
-                for (x, lined_up) in [true, false].into_iter().zip(aligned) {
-                    let gaps = if lined_up { None } else { self.even_spacing(done, x, tol) };
+                for (x, blocked) in [true, false].into_iter().zip(blocked) {
+                    let gaps = if blocked { None } else { self.even_spacing(done, x, tol) };
                     ov.extend(gaps.into_iter().flat_map(|(_, gaps)| gaps).flat_map(|g| self.gap_marks(g, x, tol)));
                 }
             }
@@ -2734,8 +2754,8 @@ impl Targets {
 
     /// [`Self::snap_rects`] before Spacing Guides, also saying whether each axis (x, y) lined up
     /// (even with Alignment Guides off, or already in line, when there is no line or shift to
-    /// tell).
-    fn align_rects(&self, rects: &[Rect], tol: f64) -> (Vec2, Vec<Overlay>, [bool; 2]) {
+    /// tell). An occupied axis is neither measured nor illustrated.
+    fn align_rects(&self, rects: &[Rect], tol: f64, occupied: [bool; 2]) -> (Vec2, Vec<Overlay>, [bool; 2]) {
         let nearest = |targets: &[(f64, Point, Kind)], along: fn(&Rect) -> [f64; 3]| {
             rects
                 .iter()
@@ -2744,8 +2764,8 @@ impl Targets {
                 .filter(|(d, ..)| d.abs() <= tol)
                 .min_by(|a, b| a.0.abs().total_cmp(&b.0.abs()))
         };
-        let best_x = nearest(&self.xs, |r| [r.x0, r.center().x, r.x1]);
-        let best_y = nearest(&self.ys, |r| [r.y0, r.center().y, r.y1]);
+        let best_x = (!occupied[0]).then(|| nearest(&self.xs, |r| [r.x0, r.center().x, r.x1])).flatten();
+        let best_y = (!occupied[1]).then(|| nearest(&self.ys, |r| [r.y0, r.center().y, r.y1])).flatten();
         let mut d = Vec2::ZERO;
         let mut ov = vec![];
         if let Some((dx, from, x, r)) = best_x {

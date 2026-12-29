@@ -6727,6 +6727,61 @@ fn a_stroke_entering_the_view_can_snap_a_move_already_in_progress() {
 }
 
 #[test]
+fn a_painted_edge_move_keeps_orthogonal_object_alignment_and_spacing() {
+    use vectorcraft_doc::{Appearance, Node};
+
+    let (mut doc, target) = doc_with_rect();
+    doc.node_mut(target).unwrap().appearance.stroke_mut().unwrap().width = 10.0;
+    let layer = doc.layers[0].id;
+    let moving = doc.alloc_id();
+    let bounds = Rect::new(260.0, 130.0, 280.0, 150.0);
+    doc.insert(Some(layer), 1, Node::path(moving, craft_geom::shapes::rectangle(bounds), Appearance::default_art())).unwrap();
+
+    let (mut selection, paint) = (Selection::default(), paint());
+    selection.add(moving);
+    let cx = ToolContext {
+        snap_to_stroke_edges: true,
+        snap_to_point: false,
+        snap_moved_nearest: false,
+        snap_tangent: false,
+        spacing_guides: false,
+        snapping_tolerance: 4.0,
+        ..cx(&doc, &selection, &paint)
+    };
+    let start = bounds.center();
+    let stroke_label = |g: &Overlay| matches!(g, Overlay::Label { p, text, .. } if (p.x - 205.0).abs() < 1e-6 && text == "stroke edge");
+    let proposed = Vec2::new(205.4 - bounds.x0, 101.5 - bounds.y0);
+    for stroke in [false, true] {
+        let cx = ToolContext { snap_to_stroke_edges: stroke, ..cx };
+        let (by, guides) = MoveSnap::new(&cx).snap(&cx, start, proposed, false);
+        let left = if stroke { 205.0 } else { 205.4 };
+        assert!(moved_by(by, (left - bounds.x0, 100.0 - bounds.y0)), "{stroke}: {by:?}");
+        assert_eq!(guides.iter().any(stroke_label), stroke);
+        assert!(guides.iter().any(|g| matches!(g, Overlay::Line { a, b, .. } if a.y == 100.0 && b.y == 100.0)));
+    }
+
+    let mut spaced = doc.clone();
+    for (index, y) in [89.0, 151.0].into_iter().enumerate() {
+        let id = spaced.alloc_id();
+        let path = craft_geom::shapes::rectangle(Rect::new(210.0, y, 230.0, y + 20.0));
+        spaced.insert(Some(layer), 2 + index, Node::path(id, path, Appearance::default_art())).unwrap();
+    }
+    // No Y alignment is in reach. Spacing gives two 11-point gaps in the column.
+    let proposed = Vec2::new(205.4 - bounds.x0, 120.5 - bounds.y0);
+    for spacing in [false, true] {
+        let cx = ToolContext { doc: &spaced, spacing_guides: spacing, ..cx };
+        let (by, guides) = MoveSnap::new(&cx).snap(&cx, start, proposed, false);
+        let top = if spacing { 120.0 } else { 120.5 };
+        assert!(moved_by(by, (205.0 - bounds.x0, top - bounds.y0)), "{spacing}: {by:?}");
+        assert!(guides.iter().any(stroke_label));
+        for (y0, y1) in [(109.0, 120.0), (140.0, 151.0)] {
+            let gap = |g: &Overlay| matches!(g, Overlay::Line { a, b, .. } if a.x == b.x && a.y == y0 && b.y == y1);
+            assert_eq!(guides.iter().any(gap), spacing);
+        }
+    }
+}
+
+#[test]
 fn a_painted_edge_move_keeps_the_orthogonal_ruler_even_at_zero_stroke_travel() {
     let (mut doc, target) = doc_with_rect();
     doc.node_mut(target).unwrap().appearance.stroke_mut().unwrap().width = 10.0;

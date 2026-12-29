@@ -217,16 +217,24 @@ impl PointSnap {
 
     /// Snapping for a moved point (an anchor, or the selection held by one).
     pub fn moving(cx: &ToolContext, targets: impl FnOnce() -> Targets) -> Self {
-        Self::moving_without_stroke_edges(cx, targets).with_stroke_edges(cx, &cx.selection.objects)
+        Self::moving_without_stroke_edges(cx, targets).with_drag_stroke_edges(cx, &cx.selection.objects)
     }
 
     pub(crate) fn moving_without_stroke_edges(cx: &ToolContext, targets: impl FnOnce() -> Targets) -> Self {
         Self::for_op(cx, PixelOp::Moving, targets)
     }
 
-    pub(crate) fn with_stroke_edges(mut self, cx: &ToolContext, exclude: &[NodeId]) -> Self {
+    pub(crate) fn with_stroke_edges(self, cx: &ToolContext, exclude: &[NodeId]) -> Self {
+        self.with_stroke_targets(cx, |targets| targets.with_stroke_edges(cx, exclude))
+    }
+
+    pub(crate) fn with_drag_stroke_edges(self, cx: &ToolContext, exclude: &[NodeId]) -> Self {
+        self.with_stroke_targets(cx, |targets| targets.with_drag_stroke_edges(cx, exclude))
+    }
+
+    fn with_stroke_targets(mut self, cx: &ToolContext, gather: impl FnOnce(Targets) -> Targets) -> Self {
         if cx.snaps_to_stroke_edges() {
-            self.targets = self.targets.map(|(targets, tol)| (ShownTargets::new(targets.all.with_stroke_edges(cx, exclude)), tol));
+            self.targets = self.targets.map(|(targets, tol)| (ShownTargets::new(gather(targets.all)), tol));
         }
         self
     }

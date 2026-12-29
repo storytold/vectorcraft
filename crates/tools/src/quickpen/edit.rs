@@ -186,7 +186,7 @@ impl Edit {
             if matches!(self.grab, Grab::Anchor { .. }) {
                 self.snap = Some(
                     PointSnap::moving_without_stroke_edges(cx, || Targets::for_anchor_drag(cx.snap_art(), &moving))
-                        .with_stroke_edges(cx, &moving.objects),
+                        .with_drag_stroke_edges(cx, &moving.objects),
                 );
             }
             self.began = true;

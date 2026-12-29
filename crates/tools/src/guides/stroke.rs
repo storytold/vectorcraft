@@ -2,7 +2,9 @@
 
 use super::targets::SnapArt;
 use super::{Arc, HashSet, Node, NodeId, NodeKind, ParamCurve, ParamCurveNearest, PathSeg, Point, Rect, Shape, Vec2};
+use craft_geom::kurbo::ParamCurveExtrema;
 use craft_geom::{BezPath, FillRule, PathData, PathEl};
+use vectorcraft_color::Paint;
 use vectorcraft_doc::{AppearanceItem, LineCap, StrokeAlign, StrokeLayer};
 use vectorcraft_effects::stroke::{OUTLINE_TOL, aligned_width, is_closed, line_outline};
 
@@ -310,7 +312,7 @@ impl StrokeOutlines {
     }
 
     /// Points on the dragged box and the grabbed point can touch the painted contour. Also check
-    /// contour ends against the box's sides, for a short stroke opposite a longer dragged edge.
+    /// contour ends and axis extrema against the box's sides, including contacts between sample points.
     pub(super) fn move_contact(&self, held: Point, r: Rect, tol: f64) -> Option<(Vec2, Point, PathSeg)> {
         let c = r.center();
         let points = [
@@ -325,14 +327,16 @@ impl StrokeOutlines {
             Point::new(r.x1, c.y),
         ];
         let points = points.into_iter().filter_map(|p| self.nearest_on_segment(p, tol).map(|(q, seg)| (q - p, q, seg)));
-        let ends = self.segments.iter().filter(|(bounds, _)| overlaps(*bounds, r.inflate(tol, tol))).flat_map(|(_, seg)| {
-            [seg.start(), seg.end()].into_iter().flat_map(move |q| {
+        let bounds = r.inflate(tol, tol);
+        let sides = self.segments.iter().filter(|(reach, _)| overlaps(*reach, bounds)).flat_map(|(_, seg)| {
+            let extrema = seg.extrema().into_iter().map(move |t| seg.eval(t));
+            [seg.start(), seg.end()].into_iter().chain(extrema).flat_map(move |q| {
                 let x = q.x.clamp(r.x0, r.x1);
                 let y = q.y.clamp(r.y0, r.y1);
                 [Point::new(x, r.y0), Point::new(x, r.y1), Point::new(r.x0, y), Point::new(r.x1, y)].map(|p| (q - p, q, *seg))
             })
         });
-        points.chain(ends).filter(|(d, ..)| d.hypot2() <= tol * tol).min_by(|a, b| a.0.hypot2().total_cmp(&b.0.hypot2()))
+        points.chain(sides).filter(|(d, ..)| d.hypot2() <= tol * tol).min_by(|a, b| a.0.hypot2().total_cmp(&b.0.hypot2()))
     }
 }
 
@@ -355,6 +359,7 @@ fn eligible(s: &StrokeLayer) -> bool {
         && s.opacity > 0.0
         && !s.paint.is_none()
         && s.paint.contour_outset() == 0.0
+        && !matches!(&s.paint, Paint::Gradient(gradient) if gradient.has_only_transparent_stops())
         && s.width > 0.0
         && s.width <= 4096.0
         && s.miter_limit.is_finite()
@@ -428,7 +433,7 @@ fn boundary(path: &PathData, rule: FillRule, line: &BezPath, band: &BezPath, str
 mod tests {
     use super::*;
     use crate::ToolContext;
-    use crate::guides::{DrawSnap, Targets};
+    use crate::guides::{DrawSnap, PointSnap, Targets};
     use crate::testutil::{cx, doc_with_rect, paint};
     use vectorcraft_doc::{Appearance, Document, Selection, WidthProfile};
 
@@ -497,25 +502,82 @@ mod tests {
 
         let (mut doc, rect) = doc_with_rect();
         let probe = Point::new(95.5, 137.0);
-        for direction in [ContourDirection::Inward, ContourDirection::Outward] {
-            let mut gradient = GradientPaint::new(Gradient::new(
-                GradientKind::Contour,
-                vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)],
-            ));
+        for (direction, opacity, can_snap) in
+            [(ContourDirection::Inward, 1.0, true), (ContourDirection::Outward, 1.0, false), (ContourDirection::Inward, 0.0, false)]
+        {
+            let stops = [GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+            let stops = stops.into_iter().map(|stop| GradientStop { opacity, ..stop }).collect();
+            let mut gradient = GradientPaint::new(Gradient::new(GradientKind::Contour, stops));
             gradient.contour = Some(ContourGradient { direction, ..ContourGradient::default() });
             let stroke = doc.node_mut(rect).unwrap().appearance.stroke_mut().unwrap();
             stroke.width = 10.0;
             stroke.paint = Paint::Gradient(Box::new(gradient));
             let targets = StrokeTargets::gather((&doc).into(), &[], None);
             let outlines = targets.outlines_near(probe, 1.0);
-            if direction == ContourDirection::Outward {
-                assert_eq!(outlines.visits, 0, "outward paint must be refused before spending the budget");
+            if !can_snap {
+                assert_eq!(outlines.visits, 0, "invisible or outlying paint must be refused before spending the budget");
                 assert!(outlines.nearest_on_segment(probe, 1.0).is_none());
             } else {
                 let (snapped, _) = outlines.nearest_on_segment(probe, 1.0).expect("inward contour paint keeps its outline");
                 assert!(snapped.distance(Point::new(95.0, 137.0)) < OUTLINE_TOL, "{snapped:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_box_side_can_contact_a_curved_outline_between_the_sample_points() {
+        let curve = PathSeg::Cubic(craft_geom::kurbo::CubicBez::new((0.0, 0.0), (100.0, 0.0), (100.0, 60.0), (0.0, 60.0)));
+        let outlines = StrokeOutlines { segments: vec![(curve.bounding_box(), curve)], ..Default::default() };
+        // The outline reaches x=75 at y=30. The left side spans that point, but neither
+        // corner nor its midpoint is at y=30, so those samples cannot give the true contact.
+        let moved = Rect::new(76.5, 10.0, 96.5, 42.0);
+        let (shift, contact, _) = outlines.move_contact(moved.center(), moved, 4.0).expect("a side contacts the curved outline");
+        assert!((shift - Vec2::new(-1.5, 0.0)).hypot() < 1e-9, "{shift:?}");
+        assert!(contact.distance(Point::new(75.0, 30.0)) < 1e-9, "{contact:?}");
+    }
+
+    #[test]
+    fn a_stroke_can_enter_the_view_after_an_anchor_drag_starts() {
+        let mut doc = Document::new(1200.0, 400.0);
+        let layer = doc.layers[0].id;
+        let (moving, target) = (doc.alloc_id(), doc.alloc_id());
+        let path = craft_geom::shapes::line(Point::new(100.0, 155.0), Point::new(150.0, 175.0));
+        doc.insert(Some(layer), 0, Node::path(moving, path, Appearance::default_art())).unwrap();
+        let path = craft_geom::shapes::line(Point::new(800.0, 100.0), Point::new(800.0, 220.0));
+        let mut stroke = Appearance::default_art();
+        stroke.stroke_mut().unwrap().width = 10.0;
+        doc.insert(Some(layer), 1, Node::path(target, path, stroke)).unwrap();
+
+        let (mut selection, paint) = (Selection::default(), paint());
+        selection.add(moving);
+        selection.anchors.entry(moving).or_default().insert((0, 0));
+        let screen =
+            crate::ScreenFrame { origin: Point::ZERO, right: Vec2::new(1.0, 0.0), down: Vec2::new(0.0, 1.0), size: (400.0, 400.0), bars: (0.0, 0.0) };
+        let cx = ToolContext {
+            screen: Some(screen),
+            snap_to_stroke_edges: true,
+            snap_to_point: false,
+            snap_to_grid: false,
+            smart_guides: true,
+            anchor_path_labels: true,
+            snapping_tolerance: 4.0,
+            ..cx(&doc, &selection, &paint)
+        };
+        let drag = PointSnap::moving(&cx, || Targets::for_anchor_drag(cx.snap_art(), &selection));
+        let has_stroke_label =
+            |guides: &[crate::Overlay]| guides.iter().any(|g| matches!(g, crate::Overlay::Label { text, .. } if text == "stroke edge"));
+        let (_, guides) = drag.snap(&cx, Point::new(350.0, 155.0));
+        assert!(!has_stroke_label(&guides));
+
+        let shown = ToolContext { screen: Some(crate::ScreenFrame { origin: Point::new(650.0, 0.0), ..screen }), ..cx };
+        let probe = Point::new(794.6, 155.0);
+        let (moved, guides) = drag.snap(&shown, probe);
+        assert!(moved.distance(Point::new(795.0, 155.0)) < OUTLINE_TOL, "{moved:?}");
+        assert!(has_stroke_label(&guides));
+
+        let ordinary = PointSnap::moving_without_stroke_edges(&cx, || Targets::for_anchor_drag(cx.snap_art(), &selection));
+        let (_, guides) = ordinary.snap(&shown, probe);
+        assert!(!has_stroke_label(&guides));
     }
 
     #[test]
