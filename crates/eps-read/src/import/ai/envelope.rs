@@ -92,12 +92,12 @@ pub(crate) const MAX_DASH_CHECKS: usize = 256;
 /// more keep their drawn looks.
 pub const MAX_COPY_CHECKS: usize = 256;
 /// The most arrowheads those objects may have in all, each counted once for all the copies: an object
-/// is drawn once more to check each ([`heads_alike`]). An object that would pass it keeps its drawn
+/// is drawn twice more to check each ([`heads_alike`]). An object that would pass it keeps its drawn
 /// look.
 const MAX_HEAD_CHECKS: usize = 2 * MAX_COPY_CHECKS;
 /// The most that those objects and their copies may hold in all, in anchors of the outlines they
 /// paint and of their arrowheads and entries of the dash patterns along them ([`painted_parts`]),
-/// counted once more for each arrowhead. An object that would pass it keeps its drawn look.
+/// counted twice more for each arrowhead. An object that would pass it keeps its drawn look.
 pub(crate) const MAX_COPIED_PARTS: usize = 1_000_000;
 /// How many times the parts of a plain stroke one drawn through an outline of its own counts for
 /// ([`painted_parts`]).
@@ -117,8 +117,8 @@ impl CopyChecks {
     /// All that one reading may draw.
     pub const ALL: Self = Self { objects: MAX_COPY_CHECKS, heads: MAX_HEAD_CHECKS, parts: MAX_COPIED_PARTS };
 
-    /// Take what drawing `object` with `appearance` needs, its Transform's copies included, and again
-    /// for each of its arrowheads. Returns whether that was left; when it wasn't, nothing is taken.
+    /// Take what drawing `object` with `appearance` needs, its Transform's copies included, and twice
+    /// more for each of its arrowheads. Returns whether that was left; when it wasn't, nothing is taken.
     pub(crate) fn take(&mut self, object: &Node, appearance: &Appearance) -> bool {
         let Some(left) = self.after(object, appearance, |pattern| pattern) else { return false };
         *self = left;
@@ -137,7 +137,7 @@ impl CopyChecks {
         let objects = self.objects.checked_sub(1)?;
         let heads = arrowheads(object, appearance);
         let left = self.heads.checked_sub(heads)?;
-        let times = copies(appearance).saturating_add(1).saturating_mul(heads.saturating_add(1));
+        let times = copies(appearance).saturating_add(1).saturating_mul(heads.saturating_mul(2).saturating_add(1));
         let parts = painted_parts(object, appearance, list).saturating_mul(times);
         Some(Self { objects, heads: left, parts: self.parts.checked_sub(parts)? })
     }
@@ -1932,18 +1932,19 @@ pub(super) fn copied_alike(live: &Node, drawn: &Node, copies: usize, weighed: Op
 const SEEN_HEAD: f64 = 16.0;
 
 /// Do `live`, an object and its `copies` copies, and `drawn` draw each of the object's arrowheads
-/// alike over `region`, on every copy? For each arrowhead ([`head_alike`]), the object is drawn once
-/// more without it: [`CopyChecks::take`] limits how often. The members of an object read with a
+/// alike over `region`, on every copy? For each arrowhead ([`head_alike`]), the object is drawn twice
+/// more without it, as a look without it can have the stroke end where it ends under the arrowhead or
+/// at the path's end: [`CopyChecks::take`] limits how often. The members of an object read with a
 /// Transform have no effects, and its Transform only moves it when it has strokes, so an arrowhead is
 /// at the same place on each copy.
 fn heads_alike(live: &Node, drawn: &Node, copies: usize, region: Rect, layer: NodeId, shared: &Shared<'_>) -> bool {
     let scale = compare_scale(region);
     let draw = |n: &Node| rendered(&alone(n, layer, shared), region, scale);
     let (mut both, mut step) = (None, None);
-    for at in 0..arrowheads(live, &live.appearance) {
+    for (at, short) in (0..arrowheads(live, &live.appearance)).flat_map(|at| [(at, true), (at, false)]) {
         let mut bare = live.clone();
         // Fewer than counted draw: a hidden member's don't.
-        let Some(outline) = take_head(&mut bare, &mut { at }) else { break };
+        let Some(outline) = take_head(&mut bare, &mut { at }, short) else { break };
         // Nor does one on a closed path.
         if outline.elements().is_empty() {
             continue;
@@ -2040,9 +2041,9 @@ fn arrowheads(n: &Node, appearance: &Appearance) -> usize {
 /// Take off the arrowhead that comes after `at` others among those [`arrowheads`] counts in `n`,
 /// without those of hidden members and strokes. Returns what it draws, an empty outline at the end of a
 /// closed path, or `None` when there is none; `at` is left less those passed. An arrowhead that draws
-/// nothing takes its place: the stroke then reaches the path's end, and copies of a path whose stroke
-/// has arrowheads stay objects of their own.
-fn take_head(n: &mut Node, at: &mut usize) -> Option<BezPath> {
+/// nothing takes its place, so copies of a path whose stroke has arrowheads stay objects of their own.
+/// The stroke ends where it ended under the arrowhead when `short`, else it reaches the path's end.
+fn take_head(n: &mut Node, at: &mut usize, short: bool) -> Option<BezPath> {
     if !n.visible {
         return None;
     }
@@ -2057,7 +2058,6 @@ fn take_head(n: &mut Node, at: &mut usize) -> Option<BezPath> {
         if !s.visible || s.paint.is_none() {
             continue;
         }
-        let empty = || Some(Arrowhead::Custom(Arc::new(CustomArrowhead::new(String::new(), PathData::default()))));
         for start in [true, false] {
             if (if start { &s.start_arrow } else { &s.end_arrow }).is_none() {
                 continue;
@@ -2067,19 +2067,19 @@ fn take_head(n: &mut Node, at: &mut usize) -> Option<BezPath> {
                 continue;
             }
             let mut alone = s.clone();
-            if start {
-                (alone.end_arrow, s.start_arrow) = (None, empty());
-            } else {
-                (alone.start_arrow, s.end_arrow) = (None, empty());
-            }
+            *(if start { &mut alone.end_arrow } else { &mut alone.start_arrow }) = None;
             let head = vectorcraft_doc::arrow::stroke_pieces(&line(), &alone).heads.into_iter().next();
+            // A stop is in units of the arrowhead's weight.
+            let stop = head.as_ref().filter(|_| short).map_or(0.0, |h| h.inset / s.arrow_weight(!start));
+            let empty = CustomArrowhead { name: String::new(), path: PathData::default(), stop: Some(stop) };
+            *(if start { &mut s.start_arrow } else { &mut s.end_arrow }) = Some(Arrowhead::Custom(Arc::new(empty)));
             return Some(head.map(|h| h.outline).unwrap_or_default());
         }
     }
     if matches!(n.kind, NodeKind::Compound { .. }) {
         return None;
     }
-    n.children_mut().into_iter().flatten().find_map(|c| take_head(Arc::make_mut(c), at))
+    n.children_mut().into_iter().flatten().find_map(|c| take_head(Arc::make_mut(c), at, short))
 }
 
 /// Does the last copy that the Transform of `object`, an object of `doc`, makes show where an import
@@ -2380,7 +2380,7 @@ mod tests {
         }
         let light = copying(1, None);
         assert!(!CopyChecks::default().take(&light, &light.appearance));
-        // An arrowhead takes one more drawing of the object, however many copies there are.
+        // An arrowhead is taken once, however many copies there are.
         let headed = copying(3, Some(StrokeLayer { start_arrow: Some(Arrowhead::Triangle), ..headed(10) }));
         for (heads, left) in [(2, Some(0)), (1, None)] {
             let mut checks = CopyChecks { heads, ..CopyChecks::ALL };
@@ -2416,14 +2416,64 @@ mod tests {
             (1, [[true, false], [true, false], [false, true]]),
             (2, [[true, true], [true, false], [false, false]]),
         ] {
-            let mut bare = group.clone();
-            let outline = take_head(&mut bare, &mut { at }).unwrap();
-            // Its tip is on the end it is taken off.
-            let off = if at == 0 { outline.bounding_box().x0 } else { outline.bounding_box().x1 - 10.0 };
-            assert!(off.abs() < 1e-6, "{at}: {outline:?}");
-            assert_eq!(drawn(&bare), left, "{at}");
+            for short in [false, true] {
+                let mut bare = group.clone();
+                let outline = take_head(&mut bare, &mut { at }, short).unwrap();
+                // Its tip is on the end it is taken off.
+                let off = if at == 0 { outline.bounding_box().x0 } else { outline.bounding_box().x1 - 10.0 };
+                assert!(off.abs() < 1e-6, "{at} {short}: {outline:?}");
+                assert_eq!(drawn(&bare), left, "{at} {short}");
+            }
         }
-        assert_eq!(take_head(&mut group.clone(), &mut 3), None, "three show");
+        assert_eq!(take_head(&mut group.clone(), &mut 3, false), None, "three show");
+        // The end of the second member's stroke, whose head is 4 long: at the path's start or halfway
+        // along the head.
+        for (short, from) in [(false, 0.0), (true, 2.0)] {
+            let mut bare = group.clone();
+            take_head(&mut bare, &mut 2, short).unwrap();
+            let second = &bare.children().unwrap()[1];
+            let path = second.path_data().unwrap().to_bezpath();
+            let line = vectorcraft_doc::arrow::stroke_pieces(&path, second.appearance.stroke().unwrap()).line.bounding_box();
+            assert!((line.x0 - from).abs() < 1e-6 && (line.x1 - 10.0).abs() < 1e-6, "{short}: {line:?}");
+        }
+    }
+
+    /// A copy drawn without its arrowhead is seen where the look's line ends where the arrowhead has it
+    /// end, however much longer than the arrowhead's area the line would be without it.
+    #[test]
+    fn a_copy_without_a_thin_arrowhead_on_a_shortened_line_is_not_alike() {
+        // An 8 pt line, 400 long, whose head is 64 long and 3.2 wide and has the line end at its back.
+        let line = |id: u64, y: f64, length: f64, head: bool| {
+            let mut shape = BezPath::new();
+            shape.move_to((0.0, 0.0));
+            shape.line_to((8.0, 0.2));
+            shape.line_to((8.0, -0.2));
+            shape.close_path();
+            let thin = CustomArrowhead::new("Thin".into(), PathData::from_bezpath(&shape)).with_stop(8.0);
+            let stroke = StrokeLayer {
+                end_arrow: head.then(|| Arrowhead::Custom(Arc::new(thin))),
+                arrow_align: ArrowAlign::Tip,
+                ..StrokeLayer::new(Paint::solid(Color::BLACK), 8.0)
+            };
+            let mut bp = BezPath::new();
+            bp.move_to((0.0, y));
+            bp.line_to((length, y));
+            let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() };
+            Node::path(NodeId(id), PathData::from_bezpath(&bp), appearance)
+        };
+        let mut live = line(1, 0.0, 400.0, true);
+        let params = serde_json::json!({"moveV": 50.0, "copies": 1});
+        live.appearance.effects = vec![Effect { id: "distort.transform".into(), params, visible: true }];
+        let (patterns, images) = (vec![], BTreeMap::new());
+        let shared = Shared { patterns: &patterns, images: &images };
+        for (what, copy, alike) in [
+            ("with its head", line(2, 50.0, 400.0, true), true),
+            ("a shortened line", line(2, 50.0, 336.0, false), false),
+            ("a whole line", line(2, 50.0, 400.0, false), false),
+        ] {
+            let look = Node::group(NodeId(3), vec![Arc::new(copy), Arc::new(line(4, 0.0, 400.0, true))]);
+            assert_eq!(copied_alike(&live, &look, 1, None, NodeId(999), &shared), alike, "{what}");
+        }
     }
 
     /// An arrowhead is alike when each copy's is, whatever share of all their pixels one's is.
