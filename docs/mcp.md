@@ -14382,8 +14382,8 @@ or more with `createMode` `all`.
 filled by its letters, without strokes or inline graphics, and the copies follow edits of the text, its fonts and the
 hyphenation exceptions. An
 image is filled by its frame. Create Outlines turns the type into one path of its letters, which keeps the copies and
-has the paint of the first character. In a clipping path it turns the whole Repeater into the region it clips to
-instead, without copies. `warning` reports omitted paint or parts, such as a painted frame or an
+has the paint of the first character that has an outline, which a space has not. In a clipping path it turns the whole
+Repeater into the region it clips to instead, without copies. `warning` reports omitted paint or parts, such as a painted frame or an
 object-level fill. If the type has visible geometry effects, expand them before creating outlines when the type is
 in perspective or the conversion would omit paint or parts. Release gives the type or image back. With Clipped Content
 on, Expand clips the copies by a path with the shape of the letters or of the frame; with it off, it gives whole copies.

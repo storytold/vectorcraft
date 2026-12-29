@@ -749,13 +749,21 @@ fn outlining_the_boundary_text_in_a_clipping_path_replaces_its_repeater() {
     let (text, _) = letters_and_dot(&mut s);
     let id = id_of(&s.execute(MAKE, &json!({})).unwrap());
     select(&mut s, &[art, id]);
-    s.execute("object.clippingMask.make", &json!({})).unwrap();
+    let mask = id_of(&s.execute("object.group", &json!({})).unwrap());
+    // Make Clipping Mask takes no Repeater, which a file can hold as a clipping path.
+    s.edit("Clip by the Repeater", |d, _| {
+        d.node_mut(mask).unwrap().set_clips(true);
+        d.node_mut(id).unwrap().set_clipping_path(true);
+        Ok(())
+    })
+    .unwrap();
     select(&mut s, &[text]);
     let reply = s.execute("type.createOutlines", &json!({})).unwrap();
     let doc = &s.doc().unwrap().doc;
     assert!(doc.node(id).is_none_or(|n| !matches!(n.kind, NodeKind::Repeat(_))), "the clip is no longer live");
-    let ids = reply["ids"].as_array().unwrap();
-    assert!(!ids.is_empty() && ids.iter().all(|id| doc.node(NodeId(id.as_u64().unwrap())).is_some()), "{reply}");
+    let group = doc.node(mask).unwrap();
+    let region = group.children().unwrap()[group.clipping_path_index().unwrap()].id;
+    assert_eq!(reply["ids"], json!([region.0]), "the region takes the Repeater's place as the clipping path");
 }
 
 #[test]
@@ -843,6 +851,23 @@ fn outlining_the_boundary_text_keeps_the_paint_of_its_first_character() {
         let vectorcraft_doc::color::Paint::Solid { color, .. } = outlines else { panic!("a solid fill") };
         assert_eq!(color.to_rgba8(1.0), [255, 0, 0, 255]);
     }
+}
+
+/// A space before the letters has no outline, so its paint is neither used nor reported as left out.
+#[test]
+fn outlining_the_boundary_text_passes_over_the_paint_of_a_leading_space() {
+    let mut s = session();
+    let text = id_of(&s.execute("text.create", &json!({"x": 5, "y": 60, "text": " A", "size": 60, "font": "Inter"})).unwrap());
+    s.execute("text.setStyle", &json!({"id": text.0, "start": 0, "end": 1, "fill": "#ff0000"})).unwrap();
+    s.execute("text.setStyle", &json!({"id": text.0, "start": 1, "end": 2, "fill": "#0000ff"})).unwrap();
+    let dot = rect(&mut s, 0.0, 0.0, 2.0, 2.0);
+    s.execute(MAKE, &json!({"ids": [text.0, dot.0], "boundary": text.0})).unwrap();
+    select(&mut s, &[text]);
+    let reply = s.execute("type.createOutlines", &json!({})).unwrap();
+    assert!(reply.get("warning").is_none(), "{reply}");
+    let outlines = s.doc().unwrap().doc.node(text).unwrap().appearance.fill_paint();
+    let vectorcraft_doc::color::Paint::Solid { color, .. } = outlines else { panic!("a solid fill") };
+    assert_eq!(color.to_rgba8(1.0), [0, 0, 255, 255]);
 }
 
 #[test]
