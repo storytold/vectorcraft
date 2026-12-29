@@ -603,7 +603,7 @@ fn copies_of_a_line_with_an_arrowhead_each_have_it() {
     assert!(!has_transform_art(&mixed));
     let mut brushed = n;
     brushed.appearance.stroke_mut().unwrap().brush = Some("Charcoal".into());
-    assert!(!has_transform_art(&brushed), "brush art has no arrowheads");
+    assert!(has_transform_art(&brushed), "brush strokes paint copies apart so overlapping copies respect stacking order");
 }
 
 /// A group of two squares side by side, each with a black fill and a white stroke, with the
@@ -897,5 +897,27 @@ fn a_groups_copies_above_are_whole_groups_on_top_of_the_original() {
     assert_eq!(guides, 1, "guide is not duplicated");
     for c in &copies[1..] {
         assert_eq!(c.children().map(Vec::len), Some(2), "each copy holds both squares without the guide");
+    }
+}
+
+#[test]
+fn art_brush_stroke_copies_match_expand_for_both_stack_orders() {
+    for (order, want_first_x, want_last_x) in [("below", 50.0, 0.0), ("above", 0.0, 50.0)] {
+        let mut n = Node::path(
+            NodeId(31),
+            shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)),
+            Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0),
+        );
+        n.appearance.stroke_mut().unwrap().brush = Some("Charcoal".into());
+        n.appearance.effects.push(transform(json!({"moveH": 25, "copies": 2, "stackOrder": order})));
+        assert!(has_transform_art(&n), "art brush stroke paints copies apart for {order}");
+        let live = reshape(None, &n, None).expect("live copies");
+        let expanded = expand_outlined(None, &n, None).expect("expanded copies");
+        let xs = |root: &Node| leaves(root).iter().map(|p| p.geometric_bounds().unwrap().x0).collect::<Vec<_>>();
+        let live_xs = xs(&live);
+        let exp_xs = xs(&expanded);
+        assert_eq!(live_xs.len(), 3, "{order}: {live_xs:?}");
+        assert_eq!(live_xs, exp_xs, "{order}: live matches expand");
+        assert_eq!((live_xs[0], live_xs[2]), (want_first_x, want_last_x), "{order}: {live_xs:?}");
     }
 }

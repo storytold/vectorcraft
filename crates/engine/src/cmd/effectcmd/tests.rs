@@ -1396,3 +1396,26 @@ fn nested_clipping_paint_over_budget_stays_live() {
     assert!(out.contains(&art_id));
     assert!(d.images.is_empty());
 }
+
+#[test]
+fn transform_stack_order_rejects_unknown_values() {
+    let mut s = crate::Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+
+    // Unknown or wrongly-cased values are rejected on effect.apply.
+    assert!(s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"copies": 2, "stackOrder": "Above"}})).is_err());
+    assert!(s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"copies": 2, "stackOrder": "sideways"}})).is_err());
+    assert!(s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"copies": 2, "stackOrder": null}})).is_err());
+
+    // Omitted stackOrder succeeds (defaults to below).
+    let applied = s.execute("effect.apply", &json!({"effect": "distort.transform", "params": {"copies": 2}})).unwrap();
+    let index = applied["index"].as_u64().unwrap();
+
+    // Valid values succeed and invalid values are rejected on effect.setParams.
+    assert!(s.execute("effect.setParams", &json!({"index": index, "params": {"stackOrder": "Above"}})).is_err());
+    assert!(s.execute("effect.setParams", &json!({"index": index, "params": {"stackOrder": "other"}})).is_err());
+    assert!(s.execute("effect.setParams", &json!({"index": index, "params": {"stackOrder": "above"}})).is_ok());
+    assert!(s.execute("effect.setParams", &json!({"index": index, "params": {"stackOrder": "below"}})).is_ok());
+}

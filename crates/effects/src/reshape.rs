@@ -100,7 +100,7 @@ fn paints_copies_apart(a: &Appearance, path: &PathData, rule: FillRule) -> bool 
         || one.blend() != Default::default()
         || match one {
             AppearanceItem::Fill(_) => rule != FillRule::NonZero,
-            AppearanceItem::Stroke(s) => arrows(s),
+            AppearanceItem::Stroke(s) => s.brush.is_some() || arrows(s),
         }
 }
 
@@ -11957,12 +11957,6 @@ fn follow_piece(leaf: &mut Node, was: &[Effect], from: usize, t: &Effect, seed: 
     }
 }
 
-/// Make the raster effects that follow a Transform effect ([`crate::raster::follows`]) on the fills
-/// and strokes of each copy [`copy_leaf`] made of `leaf` with map `m` follow that copy's map: the
-/// copy `k` places below the original takes the linear part of `m` `k` times
-/// ([`crate::raster::follow_contents`]), and the original, on top, keeps its effects. `range`, when
-/// given, is which of each fill's or stroke's effects follow; the others keep their values. A path
-/// or compound path that [`copy_leaf`] left as it is has no copies.
 fn for_each_copy_order(children: &mut [Arc<Node>], copies_above: bool, mut f: impl FnMut(usize, &mut Arc<Node>)) {
     if copies_above {
         for (k, c) in children.iter_mut().enumerate() {
@@ -11975,6 +11969,13 @@ fn for_each_copy_order(children: &mut [Arc<Node>], copies_above: bool, mut f: im
     }
 }
 
+/// Make the raster effects that follow a Transform effect ([`crate::raster::follows`]) on the fills
+/// and strokes of each copy [`copy_leaf`] made of `leaf` with map `m` follow that copy's map: the
+/// copy `k` places away from the original takes the linear part of `m` `k` times
+/// ([`crate::raster::follow_contents`]), and the original (on top by default, or at the bottom with
+/// `copies_above`) keeps its effects. `range`, when given, is which of each fill's or stroke's
+/// effects follow; the others keep their values. A path or compound path that [`copy_leaf`] left as
+/// it is has no copies.
 fn follow_copies(leaf: &mut Node, m: Affine, range: Option<std::ops::Range<usize>>, copies_above: bool) {
     let step = m.with_translation(craft_geom::Vec2::ZERO);
     let seed = leaf.id.0;

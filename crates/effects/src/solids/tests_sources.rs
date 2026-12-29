@@ -3800,3 +3800,15 @@ fn a_shaper_groups_original_shapes_do_not_refuse_a_three_d_effect() {
         assert!(three_d_meshes_in(Some(&d), &n).is_err(), "{id}");
     }
 }
+
+#[test]
+fn solid_shapes_respects_transform_stack_order() {
+    let path = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    for (order, want_xs) in [("below", [40.0, 20.0, 0.0]), ("above", [0.0, 20.0, 40.0])] {
+        let mut n = Node::path(NodeId(91), path.clone(), Appearance::basic(red_to_blue(), Paint::None, 0.0));
+        n.appearance.effects.push(crate::new_effect("distort.transform", &json!({"moveH": 20, "copies": 2, "stackOrder": order})).unwrap());
+        let shapes = solid_shapes(&n, (path.clone(), FillRule::NonZero), solid_paints(&n), &n.appearance.effects, (EXTRUDE, &json!({})));
+        let xs: Vec<f64> = shapes.iter().map(|s| s.path.bounds().unwrap().x0).collect();
+        assert_eq!(xs, want_xs, "{order}: {xs:?}");
+    }
+}

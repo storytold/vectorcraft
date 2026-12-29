@@ -671,6 +671,13 @@ fn check_effect_types(id: &str, effect: &str, params: &Value) -> Result<()> {
     {
         return Err(bad(id, "`style` must be roman or japanese"));
     }
+    // Transform's stacking order is below or above.
+    if effect == "distort.transform"
+        && let Some(order) = given.get("stackOrder")
+        && !matches!(order.as_str(), Some("below" | "above"))
+    {
+        return Err(bad(id, "`stackOrder` must be below or above"));
+    }
     Ok(())
 }
 

@@ -138,6 +138,8 @@ struct Move {
     strokes: f64,
     /// None with Transform Objects off.
     copies: usize,
+    /// True when `"stackOrder": "above"` stacks copies above the original instead of below.
+    copies_above: bool,
 }
 
 impl Move {
@@ -151,7 +153,13 @@ impl Move {
         let (_, copies) = transform_map(b, p, seed);
         let options = TransformOptions::of(p);
         let strokes = stroke_scale(map, options);
-        (map != Affine::IDENTITY && map.is_finite()).then_some(Self { map, patterns: options.patterns, strokes, copies })
+        (map != Affine::IDENTITY && map.is_finite()).then_some(Self {
+            map,
+            patterns: options.patterns,
+            strokes,
+            copies,
+            copies_above: options.copies_above,
+        })
     }
 }
 
@@ -662,7 +670,9 @@ fn copies_apart(shapes: &[Profile], step: Move, room: Room) -> Option<Vec<Profil
         if !vectorcraft_doc::live::reserve_placement_work(|| count) {
             return None;
         }
-        layers.reverse();
+        if !step.copies_above {
+            layers.reverse();
+        }
         Some(layers.into_iter().flatten().collect())
     });
     if refused {
