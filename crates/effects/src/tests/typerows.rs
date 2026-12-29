@@ -32,15 +32,12 @@ fn a_fill_and_a_stroke_of_type_are_measured_from_the_letters_and_a_brushed_strok
     let symbols = doc.symbol_boxes();
     let art = Rect::new(0.0, 0.0, 340.0, 340.0);
     let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::BLACK)));
-    for brush in [None, Some("Bar")] {
-        let (mut n, letters) = framed("HI");
-        let stroke = StrokeLayer { brush: brush.map(Into::into), ..round_stroke(6.0) };
-        n.appearance.items = vec![fill.clone(), AppearanceItem::Stroke(stroke)];
-        let rows = TypeRows::of(&symbols, &n).expect("the type is not reshaped");
-        let painted: Vec<_> = n.appearance.items.iter().map(|i| rows.painted(i, art)).collect();
-        let stroked = if brush.is_some() { art } else { letters.inflate(3.0, 3.0) };
-        assert_eq!(painted, [Some(letters), Some(stroked)], "with the brush {brush:?}");
-    }
+    let (mut n, letters) = framed("HI");
+    let brushed = StrokeLayer { brush: Some("Bar".into()), ..round_stroke(6.0) };
+    n.appearance.items = vec![fill, AppearanceItem::Stroke(round_stroke(6.0)), AppearanceItem::Stroke(brushed)];
+    let rows = TypeRows::of(&symbols, &n).expect("the type is not reshaped");
+    let painted: Vec<_> = n.appearance.items.iter().map(|i| rows.painted(i, art)).collect();
+    assert_eq!(painted, [Some(letters), Some(letters.inflate(3.0, 3.0)), Some(art)], "a fill, a stroke, a brushed stroke");
 }
 
 /// The fills of type whose layout draws nothing give an effect nothing to start from.

@@ -3326,7 +3326,7 @@ fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: 
         let (art, turns) = match &c.kind {
             NodeKind::Repeat(r) => (r.repeated(), r.turns_copies()),
             NodeKind::Blend { children, spec } => (children.as_slice(), spec.turns_steps()),
-            _ if c.clips() => (painted_past_clip(c), false),
+            _ if cuts_off_members(c) => (painted_past_clip(c), false),
             _ => (c.children().map_or(&[][..], |children| children.as_slice()), false),
         };
         let art_turned = turned.map(|turned| turned || turns);
@@ -3350,6 +3350,12 @@ fn outset_of(nodes: &[Arc<Node>], symbols: Option<&crate::SymbolBoxes>, turned: 
         });
     }
     o
+}
+
+/// Returns true when a group or layer clips its members to the clipping path. Pathfinder effects that
+/// replace the members bypass the clip. Trap keeps the clip in place.
+fn cuts_off_members(n: &Node) -> bool {
+    n.clips() && !crate::open_fills::replaces_members(n)
 }
 
 /// The member of clip group or clipping layer `n` whose strokes can paint past the clip: its clipping
@@ -3407,7 +3413,7 @@ pub(crate) fn blend_step_room(keys: &[Arc<Node>], symbols: Option<&crate::Symbol
                 return (pad(Reshaping::Makes) - pad(Reshaping::Keeps)).max(0.0);
             }
             NodeKind::Repeat(r) => r.repeated(),
-            _ if n.clips() => painted_past_clip(n),
+            _ if cuts_off_members(n) => painted_past_clip(n),
             _ => n.children().map_or(&[][..], |children| children.as_slice()),
         };
         art.iter().map(|c| room(c, s)).fold(0.0, f64::max)
@@ -3429,7 +3435,7 @@ pub(crate) fn max_char_reach(art: &Node, symbols: &crate::SymbolBoxes) -> f64 {
             own.char_reach.max(shown) * symbols.placed_stretch(symbol, *xf)
         }),
         NodeKind::Repeat(r) => r.reach_of_copies(symbols, |n| max_char_reach(n, symbols)),
-        _ if art.clips() => painted_past_clip(art).iter().map(|n| max_char_reach(n, symbols)).fold(0.0, f64::max),
+        _ if cuts_off_members(art) => painted_past_clip(art).iter().map(|n| max_char_reach(n, symbols)).fold(0.0, f64::max),
         _ => art.children().into_iter().flatten().map(|n| max_char_reach(n, symbols)).fold(0.0, f64::max),
     }
 }

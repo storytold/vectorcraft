@@ -28,8 +28,6 @@ pub struct TypeRows<'a> {
     text: Cow<'a, TextObject>,
     /// The box of the laid-out glyphs, bars and lines, `None` when nothing in the type draws.
     letters: Option<Rect>,
-    /// Whether one of the type's own strokes that show has a brush.
-    brushed: bool,
     outline: OnceCell<BezPath>,
 }
 
@@ -43,18 +41,16 @@ impl<'a> TypeRows<'a> {
         }
         let text = symbols.document().inline_resolved(t);
         let letters = (text.ink() != Some(None)).then(|| text.xf.transform_rect_bbox(laid_box(&text)));
-        let brush = |i: &AppearanceItem| matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some() && s.visible);
-        let brushed = n.appearance.items.iter().any(brush);
-        Some(Self { n, text, letters, brushed, outline: OnceCell::new() })
+        Some(Self { n, text, letters, outline: OnceCell::new() })
     }
 
     /// The box of what `item`, a fill or stroke of the type, paints without its raster effects. The
-    /// outlines are made only for a stroke or a contour fill that is measured by them. With a brush on
-    /// one of the type's strokes, a stroke is measured by `art`, the box of the type's art, which holds
-    /// that of the brush. `None` when nothing in the type draws.
+    /// outlines are made only for a stroke or a contour fill that is measured by them. A brushed
+    /// stroke is measured by `art`, the box of the type's art, which holds that of the brush. `None` when
+    /// nothing in the type draws.
     pub fn painted(&self, item: &AppearanceItem, art: Rect) -> Option<Rect> {
         let letters = self.letters?;
-        if !item.is_fill() && self.brushed {
+        if matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some()) {
             return Some(art.union(letters));
         }
         let row = Appearance { items: vec![item.clone()], ..Default::default() };

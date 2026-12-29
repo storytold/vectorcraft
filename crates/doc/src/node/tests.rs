@@ -1145,9 +1145,16 @@ fn live_objects_leave_no_room_for_strokes_that_a_clip_cuts_off() {
         let mut layer = Node::layer(NodeId(3), "Layer", LayerColor::Preset(0));
         let NodeKind::Layer { children, clip: clips, .. } = &mut layer.kind else { panic!("a layer") };
         (*children, *clips) = (members.clone(), true);
-        for (what, n) in [("group", clip_group(members)), ("layer", Arc::new(layer))] {
+        // Divide draws every piece of the layer's members, without the clip.
+        let mut divided = layer.clone();
+        divided.appearance.effects = vec![crate::Effect { id: "pathfinder.divide".into(), params: serde_json::json!({}), visible: true }];
+        let mut trapped = layer.clone();
+        trapped.appearance.effects = vec![crate::Effect { id: "pathfinder.trap".into(), params: serde_json::json!({}), visible: true }];
+        for (what, n) in [("group", clip_group(members)), ("layer", Arc::new(layer)), ("layer with Trap", Arc::new(trapped))] {
             assert_eq!(outsets(n), [want; 2], "a {what}: a clipping path with a stroke of {clip} pt over art with one of {member} pt");
         }
+        let widest = outsets(square(2, clip.max(member)));
+        assert_eq!(outsets(Arc::new(divided)), widest, "a layer with Divide: strokes of {clip} pt and {member} pt");
     }
     // Between an inside stroke and a centered one, the steps of a blend can paint past both keys, but not
     // past the clipping paths.
