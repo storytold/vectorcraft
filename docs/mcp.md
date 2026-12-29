@@ -17907,14 +17907,18 @@ it, and those listed after that effect once around all the copies. Marks do not 
 later effects or other marks are placed about, and of the later geometry effects only a Transform effect changes them. A
 raster effect listed before the Transform effect does not apply to the marks, and one listed after it applies to the
 copies together with the marks they carry. The object's color adjustments recolor it once and leave its marks in
-Registration. An object with a linked opacity mask, Vector Halftone, a perspective, a live-effect plug-in that paints what
+Registration. An object with a linked opacity mask, Vector Halftone, a live-effect plug-in that paints what
 it returns, a fill or stroke with geometry effects of its own, or a Rasterize effect before its copies has
 one set of marks: around the object without its copies when Crop Marks is listed before the Transform effect, and around
-all the copies when it is listed after it. An object with a 3D effect has one set of marks too, which goes around the
-art that the 3D effect draws, on whichever side of that effect Crop Marks is listed.
+all the copies when it is listed after it. The marks of an object with a 3D effect go around the art that the 3D effect
+draws, on whichever side of that effect Crop Marks is listed: around each copy that a Transform effect after both makes,
+and around all the copies that one listed before the 3D effect makes. The marks around each copy of type or a symbol
+instance in perspective are on the plane with the copy. Both are drawn above all the copies. When a copy or its marks
+reach past the horizon, or the copies with their marks go past the limits on what effects make, one set goes around
+the object without its copies.
 One set of marks goes around what the geometry effects listed before Crop Marks draw, those of the object's fills, strokes
 and members, and those in the art of its symbol instances, included. Marks leave out characters without a paint beside a
-type path whose own effects change its shape, except those in a symbol whose instance has a geometry effect of its own.
+type path whose own effects change its shape, those in the art of a symbol instance included.
 A Transform effect without copies listed after Crop Marks moves the marks with the object. The
 geometry effects listed between the two, such as Offset Path or Pathfinder, then count too. The marks
 of type whose letters keep their shapes go around the type's own box, such as its area frame, where Transform effects put it.

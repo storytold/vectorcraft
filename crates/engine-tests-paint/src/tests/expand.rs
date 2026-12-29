@@ -2569,3 +2569,54 @@ fn object_expand_bakes_a_compound_clipping_fill_effect() {
     assert_same_region("fill effect", region(&n), want);
     assert!(!vectorcraft_render::effects::clip_has_effects(n.clipping_path().unwrap()));
 }
+
+/// Expand Appearance of an object with two 3D effects gives the art of the first one alone, and the crop
+/// marks listed before a Transform effect that makes a copy go around both copies of it.
+#[test]
+fn expanding_two_3d_effects_draws_the_first_and_marks_each_copy() {
+    let expanded = |depths: &[f64]| {
+        let mut s = session();
+        let id = square(&mut s);
+        let solid = |depth: &f64| {
+            let params = json!({"depth": depth, "rotationX": 0, "rotationY": 30, "rotationZ": 0, "render": {"mode": "shaded"}});
+            ("threeD.extrude", params)
+        };
+        let mut effects = vec![("cropMarks", json!({}))];
+        effects.extend(depths.iter().map(solid));
+        effects.push(("distort.transform", json!({"moveV": 300, "copies": 1})));
+        s.edit("Add the effects", |d, _| {
+            for (effect, params) in &effects {
+                d.node_mut(id).unwrap().appearance.effects.push(vectorcraft_render::effects::new_effect(effect, params).unwrap());
+            }
+            Ok(())
+        })
+        .unwrap();
+        run(&mut s, "effect.expandAppearance", json!({"ids": [id.0]}));
+        let (mut marks, mut faces, mut live) = (vec![], vec![], 0);
+        for l in &s.doc().unwrap().doc.layers {
+            l.walk(&mut |n| {
+                live += n.appearance.effects.len();
+                if n.name.as_deref() == Some(vectorcraft_doc::marks::TrimMarks::GROUP_NAME) {
+                    marks.extend(n.children().into_iter().flatten().filter_map(|line| line.geometric_bounds()));
+                }
+                if matches!(n.kind, NodeKind::Path { .. }) {
+                    faces.extend(n.geometric_bounds());
+                }
+            });
+        }
+        assert_eq!(live, 0, "{depths:?}: no effect is left");
+        (marks, faces)
+    };
+    let (marks, faces) = expanded(&[60.0, 200.0]);
+    assert_eq!(marks.len(), 16, "8 lines around each of the two copies: {marks:?}");
+    // The last 8 lines are around the original, and the others are 300 pt below them.
+    let (copy, original) = marks.split_at(8);
+    let apart = copy.iter().zip(original).map(|(c, o)| c.origin() - o.origin() - craft_geom::Vec2::new(0.0, 300.0));
+    assert_eq!(apart.filter(|by| by.hypot() > 1e-6).count(), 0, "{copy:?} {original:?}");
+    let (_, first) = expanded(&[60.0]);
+    assert_eq!(faces.len(), first.len(), "as many paths as with the first effect alone");
+    let corners = |r: &craft_geom::Rect| [craft_geom::Point::new(r.x0, r.y0), craft_geom::Point::new(r.x1, r.y1)];
+    let far = |a: &craft_geom::Rect, b: &craft_geom::Rect| corners(a).iter().zip(corners(b)).any(|(p, q)| (*p - q).hypot() > 1e-6);
+    let differ = faces.iter().zip(&first).filter(|(a, b)| far(a, b));
+    assert_eq!(differ.count(), 0, "{faces:?}, not {first:?}");
+}
