@@ -4678,6 +4678,26 @@ fn object_mosaic_refuses_a_size_or_spacing_given_as_text() {
     assert_eq!(r["tiles"], json!(2));
 }
 
+#[test]
+fn object_mosaic_uses_zero_for_negative_spacing_in_a_saved_step() {
+    let setup = || {
+        let mut s = session();
+        rect(&mut s, 0.0, 0.0, 100.0, 50.0);
+        s.execute("object.rasterize", &json!({"ppi": 72})).unwrap();
+        s
+    };
+    let mut replayed = setup();
+    let mut run = setup();
+    let params = |spacing: i32| json!({"columns": 2, "rows": 2, "spacingX": spacing, "spacingY": spacing});
+    let cmd = "object.createObjectMosaic";
+    let made = replayed.replay(cmd, &params(-4)).unwrap();
+    assert_eq!(made, run.execute(cmd, &params(0)).unwrap());
+    let id = NodeId(made["id"].as_u64().unwrap());
+    let saved_node = replayed.doc().unwrap().doc.node(id).unwrap();
+    let live_node = run.doc().unwrap().doc.node(id).unwrap();
+    assert!(saved_node == live_node);
+}
+
 /// Gray or Delete Raster given as text or as another value that is not true or false is an error naming the key. No
 /// mosaic is made and the image stays; so is a null. True still works.
 #[test]

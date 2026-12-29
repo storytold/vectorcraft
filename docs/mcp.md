@@ -5663,9 +5663,10 @@ records. `graph.setType` with options that leave the graph as it is records no u
 the data; any other value is refused with `` `axisMin` must be a number or null, not "10" ``. `graph.setData` and
 `graph.create` refuse a `csv` that is not a string, `series` or `categories` that are not lists, and `rows` that are not
 lists of numbers and nulls; `graph.setData` also refuses a `transpose` or `switchXY` that is not true or false, and
-`graph.create` a `type` that is not a string or a `width` or `height` that is not a number of at least 1. A null is read
-as a key left out. `graph.setData`, `graph.setType`, `graph.column` and `graph.marker` given the `id` of a graph need no
-selection.
+`graph.create` a `type` that is not a string or a `width` or `height` that is not a number of at least 1. A live call
+reads null as a key left out for `series`, `categories` and `rows`. It refuses null for `csv`, `transpose`, `switchXY`,
+`type`, `width` and `height`. `graph.setData`, `graph.setType`, `graph.column` and `graph.marker` given the `id` of a
+graph need no selection.
 
 What a graph draws in its default colors (series, axis lines, tick marks, rings, labels, the outlines of Filled Lines
 bands, drop shadows and the white lines and labels of pies and stacked series) follows the document's color mode when

@@ -1610,6 +1610,11 @@ fn a_number_past_its_limit_is_refused() {
         ("object.transformEach", json!({"rotate": 90, "reference": 9}), "`reference` must be from 0 to 8, not 9"),
         ("object.transformEach", json!({"rotate": 90, "reference": 1e20}), "`reference` must be from 0 to 8, not 100000000000000000000"),
         ("object.transformEach", json!({"moveH": 50, "random": true, "seed": 0}), "`seed` must be 1 or more, not 0"),
+        (
+            "object.transformEach",
+            json!({"moveH": 50, "random": true, "seed": 1e20}),
+            "`seed` must be at most 18446744073709551615, not 100000000000000000000",
+        ),
         ("graph.create", json!({"x": 0, "y": 0, "width": 0.5}), "`width` must be 1 or more, not 0.5"),
         ("graph.create", json!({"x": 0, "y": 0, "height": -100}), "`height` must be 1 or more, not -100"),
         ("text.setStyle", json!({"ids": [text], "leading": 0}), "`leading` must be from 0.1 to 5000, not 0"),
@@ -1774,8 +1779,45 @@ fn a_saved_step_with_a_number_outside_its_range_still_plays() {
     let rectangle = |radius: i32| json!({"x": 0, "y": 0, "width": 40, "height": 40, "radius": radius});
     after("shape.rectangle", rectangle(-5), rectangle(0));
     after("object.transformEach", json!({"rotate": 30, "reference": 9}), json!({"rotate": 30, "reference": 8}));
+    let transform = |seed: Value| json!({"rotate": 30, "random": true, "seed": seed});
+    after("object.transformEach", transform(json!(1e20)), transform(json!(u64::MAX)));
+    after("object.mesh.create", json!({"tolerance": -1}), json!({"tolerance": 0}));
+    let trim_marks = |offset: f64, length: f64, weight: f64| json!({"offset": offset, "length": length, "weight": weight});
+    after("object.createTrimMarks", trim_marks(-1.0, 0.0, 0.0), trim_marks(0.0, 0.1, 0.01));
     let graph = |width: f64, height: f64| json!({"x": 10, "y": 10, "width": width, "height": height});
     after("graph.create", graph(-200.0, 0.5), graph(200.0, 1.0));
+}
+
+#[test]
+fn a_saved_edit_uses_the_limit_for_an_existing_object() {
+    let setup = || {
+        let (mut s, path) = square();
+        let flare = s.execute("shape.flare", &json!({"cx": 50, "cy": 50})).unwrap()["id"].as_u64().unwrap();
+        let text = s.execute("text.create", &json!({"x": 20, "y": 200, "text": "abc"})).unwrap()["id"].as_u64().unwrap();
+        (s, [path, flare, text])
+    };
+    let (mut replayed, ids) = setup();
+    let (mut run, live_ids) = setup();
+    assert_eq!(ids, live_ids);
+    let [path, flare, text] = ids;
+    let reshape = |tol: i32| json!({"id": path, "x": 1, "y": 0, "dx": 5, "dy": 5, "tol": tol});
+    let edit_flare = |rays: u32| json!({"ids": [flare], "rays": rays});
+    let style = |leading: f64, stroke_width: u32| json!({"ids": [text], "leading": leading, "strokeWidth": stroke_width});
+    let range_style = |leading: u32| json!({"id": text, "start": 0, "end": 2, "leading": leading});
+    type PlaybackCase = (&'static str, u64, Value, Value);
+    let cases: [PlaybackCase; 4] = [
+        ("path.reshape", path, reshape(-1), reshape(0)),
+        ("shape.editFlare", flare, edit_flare(60), edit_flare(50)),
+        ("text.setStyle", text, style(0.0, 1001), style(0.1, 1000)),
+        ("text.setRangeStyle", text, range_style(5001), range_style(5000)),
+    ];
+    for (cmd, id, saved, live) in cases {
+        assert_eq!(replayed.replay(cmd, &saved).unwrap(), run.execute(cmd, &live).unwrap(), "{cmd}");
+        let id = crate::NodeId(id);
+        let saved_node = replayed.doc().unwrap().doc.node(id).unwrap();
+        let live_node = run.doc().unwrap().doc.node(id).unwrap();
+        assert!(saved_node == live_node, "{cmd}");
+    }
 }
 
 /// Local readers share the live-null contract, including mixed requests that could otherwise edit.

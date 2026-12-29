@@ -106,7 +106,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Transform Each…",
             ["Object", "Transform"],
             Some("Cmd+Alt+Shift+D"),
-            "{scaleH?: % (100), scaleV?: % (100), relative?: bool (true: scaleH and scaleV are percentages of each object's size, as the dialog's Relative; false: Absolute, scaleH and scaleV are the width and height in pt each object becomes, measured on its own bounds, and a side left out keeps its size), moveH?: pt, moveV?: pt (down = +), rotate?: deg (counter-clockwise), reflectX?: bool (flip left-right, as Reflect X in the Transform Each dialog), reflectY?: bool (flip top-bottom, as Reflect Y), random?: bool, seed?: n (1 or more), reference?: 0..8 (9-point grid, 4 = centre), copy?: bool, strokes?: bool (Scale Strokes & Effects), symbolArtStrokes?: bool (as object.scale), repeaterExtent?, repeaterExtentDefault?: bool (as object.transform's), corners?: bool (Scale Corners; both default to the preferences), objects?: bool (Transform Objects, default true; false: the art stays and, with patterns, only its pattern tiles transform), patterns?: bool (Transform Patterns; default: prefs transformPatternTiles)} transform every selected object about the reference point of its own box, along its own axes; moving an on-canvas object completely outside the drawing area is an error → {ids}",
+            "{scaleH?: % (100), scaleV?: % (100), relative?: bool (true: scaleH and scaleV are percentages of each object's size, as the dialog's Relative; false: Absolute, scaleH and scaleV are the width and height in pt each object becomes, measured on its own bounds, and a side left out keeps its size), moveH?: pt, moveV?: pt (down = +), rotate?: deg (counter-clockwise), reflectX?: bool (flip left-right, as Reflect X in the Transform Each dialog), reflectY?: bool (flip top-bottom, as Reflect Y), random?: bool, seed?: whole number (1 to 18446744073709551615), reference?: 0..8 (9-point grid, 4 = centre), copy?: bool, strokes?: bool (Scale Strokes & Effects), symbolArtStrokes?: bool (as object.scale), repeaterExtent?, repeaterExtentDefault?: bool (as object.transform's), corners?: bool (Scale Corners; both default to the preferences), objects?: bool (Transform Objects, default true; false: the art stays and, with patterns, only its pattern tiles transform), patterns?: bool (Transform Patterns; default: prefs transformPatternTiles)} transform every selected object about the reference point of its own box, along its own axes; moving an on-canvas object completely outside the drawing area is an error → {ids}",
             has_selection,
             transform_each
         ),
@@ -664,6 +664,8 @@ pub(crate) fn repeated_each_params(p: &Value) -> Value {
     }
     if number("seed") == Some(0.0) {
         params["seed"] = json!(1);
+    } else if seed_overflow(p).is_some() {
+        params["seed"] = json!(u64::MAX);
     }
     params
 }
@@ -681,9 +683,23 @@ fn each_reference(p: &Value) -> Result<usize> {
     in_range(reference, "reference", (0.0, LAST_REFERENCE), C).map(|n| n as usize)
 }
 
+fn seed_overflow(p: &Value) -> Option<f64> {
+    let seed = p.get("seed")?;
+    if seed.as_u64().is_some() {
+        return None;
+    }
+    // Converting u64::MAX to f64 rounds up to 2^64.
+    seed.as_f64().filter(|&n| n >= u64::MAX as f64)
+}
+
 /// Transform Each's `seed`, which [`Rng`] needs to be 1 or more.
 fn each_seed(p: &Value) -> Result<u64> {
     const C: &str = "object.transformEach";
+    if !super::is_reading_saved_step()
+        && let Some(n) = seed_overflow(p)
+    {
+        return Err(bad(C, format!("`seed` must be at most {}, not {n}", u64::MAX)));
+    }
     match whole_or(p, "seed", 0x9E37_79B9_7F4A_7C15, C)? {
         0 => at_least(0.0, "seed", 1.0, C).map(|n| n as u64),
         seed => Ok(seed),

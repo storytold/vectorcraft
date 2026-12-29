@@ -71,14 +71,15 @@ pub fn in_range(v: f64, key: &str, (lo, hi): (f64, f64), cmd: &str) -> Result<f6
 }
 
 /// The number `p` gives for `key`, as [`number_or`] reads it, or `default` when `p` leaves it out. A
-/// number below `lo` is an error, as [`at_least`] words it. While a saved step plays, `lo` is used.
+/// number below `lo` is an error, as [`at_least`] words it. While a saved step plays, only a number
+/// below `lo` reads as `lo`.
 pub fn number_at_least(p: &Value, key: &str, default: f64, lo: f64, cmd: &str) -> Result<f64> {
     if given(p, key).is_none() { Ok(default) } else { at_least(number_or(p, key, default, cmd)?, key, lo, cmd) }
 }
 
 /// `v`, which a command was given for `key`, or an error when it is below `lo`: "`{key}` must be {lo}
-/// or more, not {v}". While a saved step plays, `lo` is used, as when the step was recorded. NaN is
-/// refused even while a saved step plays.
+/// or more, not {v}". While a saved step plays, only a number below `lo` reads as `lo`. NaN is always
+/// refused.
 pub fn at_least(v: f64, key: &str, lo: f64, cmd: &str) -> Result<f64> {
     if v >= lo {
         Ok(v)
@@ -123,4 +124,17 @@ pub fn finite_numbers<const N: usize>(v: &Value) -> Option<[f64; N]> {
         *o = n.as_f64().filter(|n| n.is_finite())?;
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{at_least, reading_saved_step};
+
+    #[test]
+    fn a_saved_step_uses_the_lower_limit_and_refuses_nan() {
+        reading_saved_step(true, || {
+            assert!(at_least(f64::NAN, "offset", 0.0, "test").is_err());
+            assert_eq!(at_least(-1.0, "offset", 0.0, "test").unwrap(), 0.0);
+        });
+    }
 }

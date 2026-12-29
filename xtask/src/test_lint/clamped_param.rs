@@ -108,7 +108,7 @@ fn clamped(m: &[u8], (mut start, mut end): Span) -> Option<usize> {
                 let close = matching(m, open).filter(|_| m[open] == b'(')?;
                 let method = std::str::from_utf8(&m[name..to]).ok()?;
                 if LIMITS.contains(&method) {
-                    return Some(close);
+                    return (!compared(m, (start, close + 1))).then_some(close);
                 }
                 if !KEEPS_VALUE.contains(&method) {
                     return None;
@@ -270,6 +270,7 @@ mod tests {
             "    let t = number_in(p, \"t\", 0.5, (0.0, 1.0), C)?.clamp(0.05, 0.95);",
             "    let r = number_at_least(p, \"radius\", 40.0, 0.0, C)?;",
             "    let r = number_at_least(p, \"radius\", 40.0, 0.0, C)?.min(half);",
+            "    if number_or(p, \"radius\", 0.0, C)?.max(0.0) != radius { return Ok(()); }",
             "    let n = p.get(\"ids\").and_then(Value::as_array).map(|list| list.len().min(9));",
             "    let area = p.get(\"points\").map(|points| polygon_area(points).min(MAX_AREA));",
             "    let last = p.get(\"ids\").and_then(Value::as_array).and_then(|list| list.iter().filter_map(Value::as_u64).max());",
