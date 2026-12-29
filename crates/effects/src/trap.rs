@@ -64,6 +64,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::color::gradient::MAX_SPREAD_STOPS;
 use vectorcraft_doc::color::swatch::REGISTRATION;
 use vectorcraft_doc::color::{BlendMode, Color, GradientGeom, GradientKind, GradientMethod, GradientSpread, GradientStop, Paint};
+use vectorcraft_doc::inks::{ink_amount, process_plate};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, FillLayer, Node, NodeId};
 use vectorcraft_three_d::spend_boolean_work;
 
@@ -161,7 +162,8 @@ pub struct TrapSource {
     pub fill: Paint,
     /// Whether the fill overprints what is below it.
     pub overprint: bool,
-    /// Whether the fill's swatch is a spot colour, an ink of its own.
+    /// Whether the fill's swatch is a spot colour, which prints in its own ink or on the process plate it is
+    /// named for.
     pub spot: bool,
     /// What the fill shows of the art below it: more than [`Cover::Opaque`] also for a gradient with transparent
     /// stops and a pattern.
@@ -244,7 +246,7 @@ impl TrapSource {
         };
         let item = top.map(|i| Cover::blended(i.opacity(), i.blend()).max(Cover::of_effects(i.effects())));
         let cover = Cover::of(n).max(item.unwrap_or_default()).max(if whole { Cover::Opaque } else { Cover::Clear });
-        let spot = |name: &String| doc.is_none_or(|d| d.swatch(name).is_some_and(|s| s.spot));
+        let spot = |name: &String| doc.is_none_or(|d| d.swatch(name).is_some_and(|s| s.spot && s.paint.color().is_some()));
         let spot = matches!(&fill, Paint::Solid { swatch: Some(name), .. } if spot(name));
         TrapSource { path, rule, fill, overprint: top.is_some_and(AppearanceItem::overprint), spot, cover }
     }
@@ -580,11 +582,15 @@ fn same_color(a: (&Paint, &[Point]), b: (&Paint, &[Point])) -> bool {
         && (!plates || same(&plates_of(a.0), &plates_of(b.0)))
 }
 
-/// The inks a solid fill prints: cyan, magenta, yellow and black, or a spot ink by its name.
+/// The inks a solid fill prints: cyan, magenta, yellow and black, or a spot ink by its name. A spot ink
+/// named like a process plate prints its tint on that plate ([`vectorcraft_doc::inks::inks`]).
 #[derive(Clone, Copy, Debug)]
 struct Inks<'a> {
     process: [f32; 4],
     spot: Option<(&'a str, f32)>,
+    /// Whether these are the amounts that print. The plates of an RGB or Lab color are only known once it
+    /// is converted.
+    exact: bool,
 }
 
 /// Amounts of an ink this near are the same.
@@ -593,8 +599,18 @@ const SAME_INK: f32 = 1e-4;
 impl<'a> Inks<'a> {
     fn of(fill: &'a Paint, spot: bool) -> Self {
         match fill {
-            Paint::Solid { swatch: Some(name), tint, .. } if spot => Inks { process: [0.0; 4], spot: Some((name, *tint)) },
-            _ => Inks { process: fill.color().map_or([0.0; 4], |c| c.to_cmyk()), spot: None },
+            Paint::Solid { swatch: Some(name), tint, .. } if spot => {
+                let tint = ink_amount(*tint);
+                match process_plate(name) {
+                    Some(plate) => Inks { process: std::array::from_fn(|i| if i == plate { tint } else { 0.0 }), spot: None, exact: true },
+                    None => Inks { process: [0.0; 4], spot: Some((name, tint)), exact: true },
+                }
+            }
+            _ => {
+                let color = fill.color();
+                let exact = matches!(color, Some(Color::Cmyk { .. } | Color::Gray { .. }));
+                Inks { process: color.map_or([0.0; 4], |c| c.to_cmyk()), spot: None, exact }
+            }
         }
     }
 
@@ -612,7 +628,7 @@ impl<'a> Inks<'a> {
             }
         }
         let has = |(name, tint): &(&str, f32)| below.spot.is_some_and(|(there, amount)| there == *name && *tint <= amount + SAME_INK);
-        Inks { process, spot: self.spot.filter(|ink| !has(ink)) }
+        Inks { process, spot: self.spot.filter(|ink| !has(ink)), exact: self.exact }
     }
 }
 
@@ -623,7 +639,12 @@ impl<'a> Inks<'a> {
 /// `None` when it adds no ink, or when how much `into` has is not known for a raster effect.
 fn added_paint(from: &TrapSource, into: &TrapSource, cover: Cover, o: &TrapOptions) -> Option<Paint> {
     let below = Inks::of(&into.fill, into.spot);
-    if cover == Cover::Changed || below.none() || Inks::of(&from.fill, from.spot).over(&below).none() {
+    if cover == Cover::Changed || below.none() {
+        return None;
+    }
+    // The process color of a spot swatch can have inks that the plate the swatch prints on does not.
+    let converted = o.process && from.spot && links(&from.fill) != links(&into.fill);
+    if !converted && Inks::of(&from.fill, from.spot).over(&below).none() {
         return None;
     }
     let paint = trap_paint(&from.fill, o).0;
@@ -632,14 +653,13 @@ fn added_paint(from: &TrapSource, into: &TrapSource, cover: Cover, o: &TrapOptio
     if added.none() {
         return None;
     }
-    // The plates of an RGB or Lab colour are only known once it is converted, so a trap of one stays as it is.
-    let exact = |c: Option<Color>| matches!(c, Some(Color::Cmyk { .. } | Color::Gray { .. }));
-    if added.process == whole.process || !exact(paint.color()) {
+    // A trap of a color whose plates are not known, or one that only has inks to add, stays as it is.
+    if added.process == whole.process || !whole.exact {
         return Some(paint);
     }
     // A shared ink that is left out stays in a file with overprint mode 1. Others, such as PDF/A-2, replace
     // it by 0%, so the trap has it itself where its amount is known.
-    let known = cover == Cover::Opaque && exact(into.fill.color());
+    let known = cover == Cover::Opaque && below.exact;
     let [c, m, y, k] = std::array::from_fn(|i| if known { whole.process[i].max(below.process[i]) } else { added.process[i] });
     Some(Paint::solid(Color::cmyk(c, m, y, k)))
 }
@@ -728,7 +748,7 @@ fn trap_paint(p: &Paint, o: &TrapOptions) -> (Paint, f32) {
             let [c, m, y, k] = color.to_cmyk();
             (*color, *swatch, changed) = (Color::cmyk(c, m, y, k), None, true);
         } else if swatch.is_some() {
-            *tint *= o.tint;
+            *tint = ink_amount(*tint) * o.tint;
         }
         true
     });
@@ -1137,6 +1157,13 @@ mod tests {
             ..one(Color::BLACK)
         };
         let global = TrapSource { spot: false, ..spot("Global red", 1.0) };
+        // It prints on the process plate of its name, at its tint whatever its color is.
+        let plate = |tint| TrapSource {
+            fill: Paint::Solid { color: Color::rgb(1.0, 1.0, 0.0).tinted(tint), swatch: Some("Yellow".into()), tint },
+            ..spot("", 1.0)
+        };
+        let cyan_plate =
+            TrapSource { fill: Paint::Solid { color: Color::cmyk(0.5, 0.0, 0.0, 0.0), swatch: Some("Yellow".into()), tint: 1.0 }, ..plate(1.0) };
         let white_ink =
             TrapSource { fill: Paint::Solid { color: Color::cmyk(0.0, 0.0, 0.0, 0.0), swatch: Some("White".into()), tint: 1.0 }, ..spot("", 1.0) };
         let o = TrapOptions::default();
@@ -1163,11 +1190,42 @@ mod tests {
             ),
             ("a spot and red, in process inks", spot("Red", 1.0), cmyk(0.0, 1.0, 1.0, 0.5), process, None),
             ("a global swatch and red", global, cmyk(0.0, 1.0, 1.0, 0.5), o, None),
+            ("the spot Yellow and red", plate(1.0), cmyk(0.0, 1.0, 1.0, 0.0), o, None),
+            ("the spot Yellow and RGB red", plate(1.0), one(Color::rgb(1.0, 0.0, 0.0)), o, None),
+            ("a tint of the spot Yellow above 1 and a red with half the yellow", plate(2.0), cmyk(0.0, 1.0, 0.5, 0.0), o, None),
+            ("the spot Yellow and a red with less yellow", plate(1.0), cmyk(0.0, 1.0, 0.1, 0.0), o, Some(plate(0.4).fill)),
+            ("two tints of the spot Yellow, in process inks", plate(0.4), plate(1.0), process, None),
+            ("a pale cyan spot Yellow and red, in process inks", cyan_plate, cmyk(0.0, 1.0, 1.0, 0.0), process, solid(0.2, 0.0, 0.0, 0.0)),
+            ("green and the spot Yellow, reversed", cmyk(0.5, 0.0, 1.0, 0.0), plate(1.0), reverse, solid(0.2, 0.0, 1.0, 0.0)),
         ] {
             assert_eq!(trap_between(&a, &b, &o), want, "{what}");
         }
         let white = trap_between(&white_ink, &cmyk(1.0, 0.0, 0.0, 0.0), &o);
         assert!(matches!(white, Some(Paint::Solid { swatch: Some(name), .. }) if name == "White"), "a white spot ink is an ink");
+    }
+
+    /// Only a spot swatch of a solid color is an ink, and its tint is an amount from 0 to 1, as in the
+    /// separations of the document.
+    #[test]
+    fn a_swatch_named_for_a_process_plate_has_the_inks_of_its_separation() {
+        let fill = |tint| Paint::Solid { color: Color::cmyk(0.0, 1.0, 0.0, 0.0), swatch: Some("Yellow".into()), tint };
+        let stops = vec![GradientStop::new(0.0, yellow()), GradientStop::new(1.0, blue())];
+        let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+        for (what, swatch, spot, tint, want) in [
+            ("a solid spot swatch", Paint::solid(yellow()), true, 0.5, [0.0, 0.0, 0.5, 0.0]),
+            ("a tint above 1", Paint::solid(yellow()), true, 2.0, [0.0, 0.0, 1.0, 0.0]),
+            ("a tint that is no number", Paint::solid(yellow()), true, f32::NAN, [0.0; 4]),
+            ("a gradient swatch", gradient, true, 1.0, [0.0, 1.0, 0.0, 0.0]),
+            ("a global process swatch", Paint::solid(yellow()), false, 1.0, [0.0, 1.0, 0.0, 0.0]),
+        ] {
+            let mut d = Document::new(100.0, 100.0);
+            d.swatches.clear();
+            d.swatches.push(vectorcraft_doc::color::Swatch { name: "Yellow".into(), paint: swatch, global: true, spot });
+            let n = Node::path(NodeId(1), rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::basic(fill(tint), Paint::None, 0.0));
+            let source = TrapSource::of(PathData::default(), FillRule::NonZero, &n, &n.appearance, Some(&d));
+            let inks = Inks::of(&source.fill, source.spot);
+            assert_eq!((inks.process, inks.spot), (want, None), "{what}");
+        }
     }
 
     /// Where the art below shows through an object, the trap leaves out the inks they share, as the amount
@@ -1298,10 +1356,15 @@ mod tests {
         assert_eq!(t.iter().map(|t| (t.from, t.into)).collect::<Vec<_>>(), [(2, 3)], "the pale yellow has replaced the full one");
         // The yellow beside it traps, but not where another yellow lies under it.
         let half = src(Rect::new(40.0, 20.0, 100.0, 40.0), yellow());
-        let t = traps(&[half, src(Rect::new(0.0, 0.0, 40.0, 40.0), yellow()), over], &o);
-        assert_eq!(t.len(), 1);
-        let b = t[0].path.bounds().unwrap();
-        assert!(near(b.x0, 40.0) && near(b.x1, 43.0) && near(b.y0, 0.0) && near(b.y1, 20.0), "{b:?}");
+        let beside = src(left, yellow());
+        // Nor where the yellow beside it is a spot swatch that prints on the Yellow plate.
+        let plate = TrapSource { fill: Paint::Solid { color: yellow(), swatch: Some("Yellow".into()), tint: 1.0 }, spot: true, ..beside.clone() };
+        for beside in [beside, plate] {
+            let t = traps(&[half.clone(), beside, over.clone()], &o);
+            assert_eq!(t.len(), 1);
+            let b = t[0].path.bounds().unwrap();
+            assert!(near(b.x0, 40.0) && near(b.x1, 43.0) && near(b.y0, 0.0) && near(b.y1, 20.0), "{b:?}");
+        }
     }
 
     #[test]

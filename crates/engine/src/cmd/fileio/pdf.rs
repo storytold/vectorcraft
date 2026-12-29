@@ -21,7 +21,7 @@ use super::super::flatten::{
     see_through_images,
 };
 use super::super::links::{LinkBase, LinkPaths};
-use super::super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, str_param, switch_or, text_param};
+use super::super::{CommandSpec, Result, Session, always, bad, bool_or, cmd, has_doc, recorded_switch_or, str_param, switch_or, text_param};
 use super::{ArtboardPick, FormatOption, Note, note_texts, write_or_return};
 use crate::EngineError;
 
@@ -1140,7 +1140,7 @@ fn pdf_settings(s: &mut Session, p: &Value) -> Result<Value> {
     if tagged {
         diff.push(json!({ "option": "tagged", "value": true }));
     }
-    let warnings = if bool_or(p, "includeDocument", false) {
+    let warnings = if recorded_switch_or(p, "includeDocument", false, Q)? {
         snapshot_document_check(s, Q, p)?.warnings()?
     } else {
         set.warnings(&ActiveProfiles::default()).into_iter().map(|w| w.message).collect()
