@@ -472,6 +472,7 @@ pub fn document_inks(s: &Session, p: &Value, cache: &mut PreviewArtCache) -> Res
 }
 
 fn preview_layout(s: &Session, p: &Value, cache: Option<&mut PreviewArtCache>) -> Result<PreviewArtwork> {
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let (result, fallback) = with_lobe_fallback(|| preview_job(s, p, cache));
     let (mut preview, art) = result?;
     add_print_lobe_warning(&mut preview, fallback);
@@ -1058,6 +1059,7 @@ fn pages_by_artboards(doc: &Document, set: &PrintSettings) -> Result<Option<usiz
 
 /// Prepare the document of `request` and make its PDF or PostScript job.
 fn compose(request: PrintRequest) -> Result<ComposedPrint> {
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let PrintRequest {
         source,
         link_paths,
