@@ -8676,7 +8676,8 @@ fn clipping_paths_in_patterns_and_the_copies_of_each_fill_count() {
 
     let mut twice = clipped_by_copies(15);
     let clip = Arc::make_mut(&mut twice.children_mut().unwrap()[0]);
-    clip.appearance.items.push(clip.appearance.items[0].clone());
+    let fill = clip.appearance.items[0].clone();
+    clip.appearance.items.push(fill);
     let twice = doc_with(twice);
     // The square and 15 copies for each fill.
     assert!(!clip_copies_over(&twice, 31));
