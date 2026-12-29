@@ -1182,7 +1182,7 @@ struct How<'a> {
 }
 
 /// What an overprint in a node meets below it.
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
 struct Around {
     /// The node, or a group around it, has a blend mode of its own.
     blends: bool,
@@ -1221,15 +1221,14 @@ static NO_SYMBOLS: BTreeMap<String, Around> = BTreeMap::new();
 /// keys that the steps of a blend show.
 fn drawn_symbols(doc: &Document, hidden: &HashSet<NodeId>) -> BTreeMap<String, Around> {
     /// The art of each symbol by name, with what is around the instances of it found so far.
-    type Drawn<'a> = HashMap<&'a str, (&'a Node, Vec<Around>)>;
+    type Drawn<'a> = HashMap<&'a str, (&'a Node, HashSet<Around>)>;
     fn walk<'a>(n: &'a Node, around: Around, in_blend: bool, hidden: &HashSet<NodeId>, drawn: &mut Drawn<'a>) {
         let around = around.with(n);
         let in_blend = shows_hidden_members(n, in_blend);
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
             && let Some((art, known)) = drawn.get_mut(symbol.as_str())
-            && !known.contains(&around)
+            && known.insert(around)
         {
-            known.push(around);
             let art = *art;
             walk(art, around, in_blend, hidden, drawn);
         }
@@ -1237,9 +1236,8 @@ fn drawn_symbols(doc: &Document, hidden: &HashSet<NodeId>) -> BTreeMap<String, A
             let isolated = Around { isolated: true, ..Around::default() };
             for graphic in t.runs.iter().filter_map(|r| r.inline.as_ref()) {
                 if let Some((art, known)) = drawn.get_mut(graphic.symbol.as_str())
-                    && !known.contains(&isolated)
+                    && known.insert(isolated)
                 {
-                    known.push(isolated);
                     let art = *art;
                     walk(art, isolated, false, hidden, drawn);
                 }
@@ -1254,12 +1252,12 @@ fn drawn_symbols(doc: &Document, hidden: &HashSet<NodeId>) -> BTreeMap<String, A
     }
     let mut drawn = Drawn::new();
     for symbol in &doc.symbols {
-        drawn.entry(&symbol.name).or_insert_with(|| (symbol.art.as_ref(), Vec::new()));
+        drawn.entry(&symbol.name).or_insert_with(|| (symbol.art.as_ref(), HashSet::new()));
     }
     for layer in doc.layers.iter().filter(|l| l.visible && !hidden.contains(&l.id)) {
         walk(layer, Around::default(), false, hidden, &mut drawn);
     }
-    let all = |known: &[Around]| {
+    let all = |known: &HashSet<Around>| {
         let any = |of: fn(&Around) -> bool| known.iter().any(of);
         Around { blends: any(|a| a.blends), isolated: any(|a| a.isolated), needs_paints: any(|a| a.needs_paints) }
     };
