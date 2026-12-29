@@ -35,6 +35,7 @@ use crate::{CropTo, ImportOptions, ImportReport, PdfError, TextAs};
 
 mod actual_text;
 mod actual_text_parts;
+mod apart;
 mod builder;
 mod cid;
 mod cover;
@@ -48,6 +49,8 @@ mod stretched;
 mod turns;
 mod type3_size;
 
+#[cfg(test)]
+pub(crate) use apart::TEST_MAX_WORK;
 pub(crate) use cid::replacement;
 #[cfg(test)]
 pub(crate) use cid::{CidText, font_chars, identify_glyph, unify_radical};

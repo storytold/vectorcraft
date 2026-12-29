@@ -41,13 +41,13 @@ const MAX_EDGES: usize = 1 << 21;
 const MAX_CROSSINGS: usize = 1 << 20;
 
 /// A straight edge of a shape, in the direction that it is drawn.
-type Edge = (Point, Point);
+pub(super) type Edge = (Point, Point);
 
 /// Where a shape paints along a row, left to right.
 type Row = Vec<(f64, f64)>;
 
 /// Takes `steps` from `work`. `None`: there are not so many left, and none are from here on.
-fn spend(work: &mut usize, steps: usize) -> Option<()> {
+pub(super) fn spend(work: &mut usize, steps: usize) -> Option<()> {
     let left = work.checked_sub(steps);
     *work = left.unwrap_or(0);
     left.map(|_| ())
@@ -376,7 +376,7 @@ fn chord_count(c: CubicBez, error: f64) -> Option<usize> {
 
 /// The chords of the contours of `path`, each closed as a fill closes it, up to `limit` edges and at most
 /// `error` from the path. Those of its curves are taken from `work` before they are made.
-fn chords(path: &BezPath, error: f64, work: &mut usize, limit: usize) -> Option<Vec<Edge>> {
+pub(super) fn chords(path: &BezPath, error: f64, work: &mut usize, limit: usize) -> Option<Vec<Edge>> {
     let mut out = vec![];
     let (mut start, mut at) = (Point::ZERO, Point::ZERO);
     let mut curve = |out: &mut Vec<Edge>, c: CubicBez| -> Option<()> {

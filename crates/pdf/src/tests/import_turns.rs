@@ -239,6 +239,67 @@ fn a_sublayer_goes_between_the_art_of_its_layer() {
     }
 }
 
+/// Where the boxes of whole turns allow no order, objects are compared one by one, and paths by the areas
+/// they paint: art in the hole of a ring or in a frame doesn't overlap it, and art on its side does.
+#[test]
+fn art_in_the_hole_of_another_layers_ring_does_not_overlap_it() {
+    let below = square("MC1", 'b', 100);
+    // A ring from 0 to 80 around a hole from 10 to 70, which the red square is in.
+    let ring = in_group("MC1", "0 0 1 rg 0 0 80 80 re 10 5 60 70 re f*");
+    let frame = in_group("MC1", "0 0 1 RG 4 w 5 3 70 75 re S");
+    let (kept, stacked) = (["A r", "A g", "B b", "B b"], ["B b", "B b", "A r", "A g"]);
+    for (over, red, order, warnings) in [(&ring, 20, stacked, 0), (&frame, 20, stacked, 0), (&ring, 5, kept, 1), (&frame, 5, kept, 1)] {
+        // B has to be below A for the green square, and by the boxes of the red one above it.
+        let content = [below.as_str(), &square("MC0", 'r', red), over, &square("MC0", 'g', 110)].concat();
+        let r = open(&file(&[&content], "", ""));
+        let (art, notes) = drawn(&r);
+        assert_eq!(art, order, "{content}");
+        assert_eq!(notes.len(), warnings, "{content}: {notes:?}");
+    }
+}
+
+/// The art of a hidden layer is compared after that of the shown ones, which keep their order where no steps
+/// are left for it.
+#[test]
+fn a_hidden_layer_past_the_limit_on_areas_keeps_the_order_of_the_shown_ones() {
+    let ring = in_group("MC1", "0 0 1 rg 0 0 80 80 re 10 5 60 70 re f*");
+    let shown = [square("MC1", 'b', 100), square("MC0", 'r', 20), ring, square("MC0", 'g', 110)].concat();
+    let hidden = [shown.as_str(), &square("MC2", 'b', 160)].concat();
+    let [shown, hidden] = [shown, hidden].map(|content| file(&[&content], "/OFF [{2}]", ""));
+    let read = |bytes: &[u8], limit: usize| {
+        let old = crate::import::TEST_MAX_WORK.replace(limit);
+        let r = crate::import::read(bytes, &ImportOptions::default());
+        crate::import::TEST_MAX_WORK.set(old);
+        r.unwrap()
+    };
+    // The fewest steps that tell the red square from the ring round it.
+    let limits: Vec<usize> = (0..10_000).collect();
+    let fewest = limits.partition_point(|limit| !drawn(&read(&shown, *limit)).1.is_empty());
+    assert!((1..limits.len()).contains(&fewest), "{fewest}");
+    let r = read(&hidden, fewest);
+    let (mut art, notes) = drawn(&r);
+    assert_eq!(art.len(), 5, "the hidden square is read: {art:?}");
+    art.retain(|object| object != "C b");
+    assert_eq!(art, ["B b", "B b", "A r", "A g"]);
+    assert_eq!(notes.len(), 0, "{notes:?}");
+}
+
+/// The art that a layer paints in one turn is split around its sublayer where its objects need that.
+#[test]
+fn a_sublayer_goes_between_objects_painted_in_one_turn() {
+    // The green square is over the first blue one, and the second blue one over the red square.
+    let split = [square("MC1", 'b', 100), square("MC0", 'r', 10), square("MC0", 'g', 110), square("MC1", 'b', 20)].concat();
+    // The red square is over the first blue one too.
+    let stuck = [square("MC1", 'b', 25), square("MC0", 'r', 10), square("MC0", 'g', 110), square("MC1", 'b', 20)].concat();
+    for (content, art, warnings) in [(&split, ["A r", "B b", "B b", "A g"], 0), (&stuck, ["A r", "A g", "B b", "B b"], 1)] {
+        let r = open(&file(&[content], "/Order [{0} [{1}]]", ""));
+        assert_eq!(r.document.layers.len(), 1, "{content}: one layer holds the art");
+        let (drawn, notes) = drawn(&r);
+        assert_eq!(drawn, art, "{content}");
+        assert_eq!(notes.len(), warnings, "{content}: {notes:?}");
+    }
+}
+
 /// The layers of several pages stack so that the overlapping art of each page is right, or warn when
 /// the pages need different orders.
 #[test]
