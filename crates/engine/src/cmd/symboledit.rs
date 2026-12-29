@@ -345,6 +345,11 @@ impl Return {
         std::iter::successors(Some(self), |r| r.outer.as_deref())
     }
 
+    /// Returns the documents held by the redo steps and the starting state of each return in the chain.
+    pub(crate) fn documents(&self) -> impl Iterator<Item = &Arc<Document>> {
+        self.chain().flat_map(|back| back.redo.iter().map(|e| &e.doc).chain(&back.before))
+    }
+
     /// Lets the redo steps of the outermost return of the chain go, from link `first` on (0 is this
     /// one) → whether any did. The return keeps the state its entry started from, so leaving that
     /// entry again without an edit still takes its step back, and drops the returns it holds, whose

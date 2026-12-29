@@ -9,7 +9,8 @@
 //!
 //! The store holds at most [`ImageStore::budget`] bytes, dropping the least recently used entries
 //! beyond that, except ones still held elsewhere (a render context drawing them): dropping those
-//! would free nothing and decode them again on the next request.
+//! would free nothing and decode them again on the next request. [`forget_closed_images`] drops the
+//! images of closed documents within the budget too.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
@@ -439,6 +440,28 @@ impl ImageStore {
         }
     }
 
+    /// Drop the pixels of images whose files nothing holds any more besides `closed`, however much of the budget is
+    /// free → whether some of them stay because a draw still holds them.
+    fn forget_closed(&mut self, closed: &[Arc<Vec<u8>>]) -> bool {
+        let closed: HashSet<*const Vec<u8>> = closed.iter().map(Arc::as_ptr).collect();
+        self.ids.retain(|_, (file, _)| file.strong_count() > 0);
+        let shown: HashSet<&str> = self.ids.values().filter(|(file, _)| !closed.contains(&file.as_ptr())).map(|(_, id)| &*id.content).collect();
+        let (mut freed, mut held) = (0, false);
+        self.entries.retain(|key, e| {
+            if shown.contains(&*key.content) {
+                return true;
+            }
+            if Arc::strong_count(&e.pm) > 1 {
+                held = true;
+                return true;
+            }
+            freed += pixmap_bytes(&e.pm);
+            false
+        });
+        self.bytes = self.bytes.saturating_sub(freed);
+        held
+    }
+
     /// Bytes of the entries someone besides the store holds (images being painted) and of the windows
     /// of tiles that frames hold: eviction can't free them.
     pub(crate) fn pinned_bytes(&self) -> usize {
@@ -622,6 +645,14 @@ pub fn set_image_cache_budget(bytes: usize) {
 /// Bytes of decoded images the renderers share now.
 pub fn image_cache_bytes() -> usize {
     store().bytes()
+}
+
+/// Drops decoded pixels for files that nothing holds and for the files in `closed` ([`ImageBlob::bytes`]) that closed
+/// documents keep. Another live copy of a file keeps the pixels once the store knows about it, for example after a draw
+/// or a call to [`image_cached`]. Dropped pixels are decoded again when drawn. Returns whether a draw still holds pixels
+/// that a later call can drop.
+pub fn forget_closed_images(closed: &[Arc<Vec<u8>>]) -> bool {
+    store().forget_closed(closed)
 }
 
 /// Keep `img`, the decoded pixels of `blob` in sRGB (as [`ImageBlob::checked_with_pixels`] gives
@@ -1146,6 +1177,38 @@ mod tests {
         s.set_budget(400);
         assert!(s.peek(&key("b")).is_none() && s.peek(&key("c")).is_some(), "now b goes first");
         assert_eq!(s.bytes(), 400);
+    }
+
+    /// The pixels of files that nothing holds, or that only closed documents hold, go although there is room for them.
+    /// Another copy of a file keeps its pixels, and pixels that a draw holds go once it is done.
+    #[test]
+    fn images_of_closed_documents_are_dropped_within_the_budget() {
+        let mut s = ImageStore::new(1 << 20);
+        let mut kept = |content: &str| {
+            let file = Arc::new(content.as_bytes().to_vec());
+            s.remember_id(&file, BlobId { content: content.into(), cmyk: false, size: None });
+            drop(s.insert(key(content), Arc::new(Pixmap::new(10, 10))));
+            file
+        };
+        let (open, closed, twice) = (kept("open"), kept("closed"), kept("twice"));
+        drop(kept("gone"));
+        let _other_copy = kept("twice");
+        let drawn = s.get(&key("closed")).unwrap();
+        let half = ImageKey { mip: 1, ..key("closed") };
+        drop(s.insert(half.clone(), Arc::new(Pixmap::new(5, 5))));
+
+        let files = [closed, twice];
+        assert!(s.forget_closed(&files), "a draw holds an image of a closed document");
+        assert!(s.peek(&key("gone")).is_none() && s.peek(&half).is_none());
+        assert!(s.peek(&key("closed")).is_some());
+        assert_eq!(s.bytes(), 1200);
+
+        drop(drawn);
+        assert!(!s.forget_closed(&files));
+        assert!(s.peek(&key("closed")).is_none());
+        assert!(s.peek(&key("open")).is_some() && s.peek(&key("twice")).is_some());
+        assert_eq!(s.bytes(), 800);
+        drop(open);
     }
 
     /// An image that [`image_decodable`] has no room to decode is taken to decode, and is neither

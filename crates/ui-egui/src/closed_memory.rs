@@ -1,5 +1,5 @@
-//! What the interface drops when documents close: the pictures drawn from them, what the renderers keep of them and their
-//! save records. The documents File › Reopen Closed Document lists stay as the session keeps them.
+//! What the interface drops when documents close: the pictures drawn from them, their decoded images, what the renderers
+//! keep of them and their save records. The documents File › Reopen Closed Document lists stay as the session keeps them.
 
 use std::collections::HashSet;
 
@@ -8,7 +8,7 @@ use vectorcraft_ui_dialogs::panels::{asset_export, symbols};
 use crate::{VectorcraftApp, io, panels};
 
 /// How many frames pass between two looks for pictures of dropped art ([`forget_dropped_art`]).
-const FRAMES_BETWEEN_SWEEPS: u32 = 64;
+pub(crate) const FRAMES_BETWEEN_SWEEPS: u32 = 64;
 
 /// What [`release`] has left to do.
 #[derive(Default)]
@@ -19,6 +19,8 @@ pub(crate) struct ClosedMemory {
     records: HashSet<u64>,
     /// The frames since [`forget_dropped_art`] last ran.
     frames: u32,
+    /// Decoded images of closed documents may be left: a render thread can decode or hold some after the close.
+    images: bool,
 }
 
 impl ClosedMemory {
@@ -48,9 +50,15 @@ pub(crate) fn release(app: &mut VectorcraftApp, ctx: &egui::Context) {
         for worker in [&mut app.canvas.worker, &mut app.canvas.fill_worker].into_iter().flatten() {
             released |= worker.forget_closed(open);
         }
-        if released || app.closed_memory.frames >= FRAMES_BETWEEN_SWEEPS {
+        let waited = app.closed_memory.frames >= FRAMES_BETWEEN_SWEEPS;
+        if released || waited {
             app.closed_memory.frames = 0;
             forget_dropped_art(ctx);
+            if released || app.closed_memory.images {
+                // Another render thread can still be drawing a closed document when one has released its caches.
+                let held = forget_images(app);
+                app.closed_memory.images = held || !waited;
+            }
         }
         return;
     }
@@ -65,6 +73,15 @@ pub(crate) fn release(app: &mut VectorcraftApp, ctx: &egui::Context) {
     panels::transparency::retain_open(ctx, open);
     forget_dropped_art(ctx);
     asset_export::forget_thumbs();
+    // The render threads release what they keep later, so the images are looked at again after this.
+    forget_images(app);
+    app.closed_memory.images = true;
+}
+
+/// Drops the decoded images that no open document, undo step of one or the clipboard can show. A closed document that
+/// reopens decodes its images again. Returns whether a draw still holds some of them.
+fn forget_images(app: &VectorcraftApp) -> bool {
+    vectorcraft_render::forget_closed_images(&app.session.images_only_closed())
 }
 
 /// Drops the pictures of patterns and symbols that no document holds any more: they name the art they show and no
