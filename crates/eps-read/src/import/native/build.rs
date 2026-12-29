@@ -2771,8 +2771,8 @@ fn page_art_bounds_in<'a>(area: Rect, art: &'a [PageArt], by_x: &'a [usize]) -> 
     })
 }
 
-/// A group's `bounds`, then the other box of each of its placed files ([`member_boxes`]) that has no page
-/// art in its own box and has some in the other outside `bounds`, which isn't that of an object in `live`.
+/// The other box of each placed file of a group ([`member_boxes`]) that has no page art in its own box and
+/// has some in the other outside the group's `bounds`, which isn't that of an object in `live`.
 /// `by_x`: the places of `art` in the order of their left edges, which `live` is in too.
 fn with_member_art(bounds: Rect, members: &[[Rect; 2]], art: &[PageArt], by_x: &[usize], live: &[Rect]) -> Vec<Rect> {
     let is_live = |r: Rect| {
@@ -2784,7 +2784,40 @@ fn with_member_art(bounds: Rect, members: &[[Rect; 2]], art: &[PageArt], by_x: &
             && page_art_bounds_in(*own, art, by_x).next().is_none()
             && page_art_bounds_in(*other, art, by_x).any(|r| !inside(r, bounds) && !is_live(r))
     };
-    std::iter::once(bounds).chain(members.iter().filter(missed).map(|[_, other]| *other)).collect()
+    members.iter().filter(missed).map(|[_, other]| *other).collect()
+}
+
+/// The boxes that the `unread` objects take page art in, with their ids: their own `bounds`, and their other
+/// boxes in `elsewhere` when they have no page art in their own.
+fn art_owners(
+    unread: &[(NodeId, Vec<String>)],
+    bounds: &[Option<Rect>],
+    elsewhere: &[(NodeId, Rect)],
+    art: &[PageArt],
+    by_x: &[usize],
+) -> Vec<(NodeId, Rect)> {
+    let mut owners = vec![];
+    let mut moved = BTreeSet::new();
+    for ((id, _), own) in unread.iter().zip(bounds) {
+        let Some(own) = *own else { continue };
+        owners.push((*id, own));
+        if page_art_bounds_in(own, art, by_x).next().is_none() {
+            moved.insert(*id);
+        }
+    }
+    owners.extend(elsewhere.iter().filter(|(id, _)| moved.contains(id)));
+    owners
+}
+
+/// Is no page art in `area` inside a box that `owners` gives an object other than `id`? Also false when the
+/// comparisons take more than `checks_left`.
+fn is_free(area: Rect, id: NodeId, owners: &[(NodeId, Rect)], art: &[PageArt], by_x: &[usize], checks_left: &mut usize) -> bool {
+    let near: Vec<Rect> = owners.iter().filter(|(other, b)| *other != id && b.intersect(area).area() > 0.0).map(|(_, b)| *b).collect();
+    page_art_bounds_in(area, art, by_x).all(|r| {
+        let left = checks_left.checked_sub(near.len());
+        *checks_left = left.unwrap_or(0);
+        left.is_some() && !near.iter().any(|b| inside(r, *b))
+    })
 }
 
 /// The one of the `pages` that art in the boxes `areas` is on, or why the page's art can't stand in for it.
@@ -2858,7 +2891,8 @@ fn replace_objects(
     let mut counts = std::collections::BTreeMap::<String, usize>::new();
     let mut resources = PageResources::new(frame.page);
     let mut lost_wraps = LostWraps::default();
-    let checks_left = std::cell::Cell::new(MAX_OWNER_CHECKS);
+    let mut checks_left = MAX_OWNER_CHECKS;
+    let owners = if members.is_empty() { vec![] } else { art_owners(unread, &unread_bounds, elsewhere, &art, &by_x) };
     for ((id, kinds), bounds) in unread.iter().zip(&unread_bounds) {
         let Some((bounds, editing)) = (*bounds).zip(doc.node(*id).cloned()) else {
             return Err("an unread object has no readable bounds".into());
@@ -2870,31 +2904,11 @@ fn replace_objects(
         let mut page = 0;
         let mut moved = false;
         let mut first_rejection = None;
-        // Other unread objects can take the page art inside their own bounds or their other box.
-        let take_checks = |n: usize| {
-            let left = checks_left.get().checked_sub(n);
-            checks_left.set(left.unwrap_or(0));
-            left.is_some()
-        };
-        let free = |area: Rect| {
-            if !take_checks(unread.len().saturating_add(elsewhere.len())) {
-                return false;
-            }
-            let others = unread.iter().zip(&unread_bounds).filter_map(|((other, _), b)| Some((other, (*b)?)));
-            let other_boxes = elsewhere.iter().filter(|(other, _)| unread_ids.contains(other)).map(|(other, b)| (other, *b));
-            let near: Vec<Rect> =
-                others.chain(other_boxes).filter(|(other, b)| *other != id && b.intersect(area).area() > 0.0).map(|(_, b)| b).collect();
-            page_art_bounds_in(area, &art, &by_x).all(|r| take_checks(near.len()) && !near.iter().any(|b| inside(r, *b)))
-        };
-        let own = members.get(id).map_or_else(
-            || vec![bounds],
-            |boxes| {
-                let mut areas = with_member_art(bounds, boxes, &art, &by_x, &live);
-                let mut is_own = true;
-                areas.retain(|area| std::mem::take(&mut is_own) || free(*area));
-                areas
-            },
-        );
+        let mut own = vec![bounds];
+        if let Some(boxes) = members.get(id) {
+            let others = with_member_art(bounds, boxes, &art, &by_x, &live);
+            own.extend(others.into_iter().filter(|area| is_free(*area, *id, &owners, &art, &by_x, &mut checks_left)));
+        }
         'candidate: for candidate in std::iter::once(own).chain(elsewhere.iter().filter(|(other, _)| *other == *id).map(|(_, b)| vec![*b])) {
             let holds_live = |area: &Rect| {
                 let start = live.partition_point(|b| b.x0 < area.x0 - ART_MARGIN);
