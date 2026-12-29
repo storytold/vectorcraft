@@ -1041,6 +1041,11 @@ fn show_in_file_manager(app: &mut VectorcraftApp, path: &str) -> Result<(), Stri
 /// command or the name of a button. Refused when automation asked for it.
 pub(crate) fn open_in_app(app: &mut VectorcraftApp, id: &str, path: &str) -> Result<(), String> {
     app.refuse_automation(id)?;
+    open_in_app_for_person(app, path)
+}
+
+/// [`open_in_app`] for a caller that already knows a person asked for it.
+pub(super) fn open_in_app_for_person(app: &mut VectorcraftApp, path: &str) -> Result<(), String> {
     app.services.open_file.as_mut().ok_or("no app to open files here")?(path)
 }
 

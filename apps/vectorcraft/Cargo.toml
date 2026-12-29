@@ -50,7 +50,7 @@ getrandom = "0.4"
 image = { workspace = true }
 # The window's monitors, size and position (the same winit eframe runs on).
 winit = { version = "0.30", default-features = false }
-# Opens the files View PDF after Saving and Show in Browser wrote in the default web browser
+# Opens the files Show in Browser wrote in the default web browser
 # (src/host_services.rs). MIT OR Apache-2.0.
 webbrowser = "1.2"
 
