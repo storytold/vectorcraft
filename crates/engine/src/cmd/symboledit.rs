@@ -188,10 +188,12 @@ fn spreads(art: &Node) -> bool {
 }
 
 /// Enter symbol editing for `name` inside an edit: copy its art, placed by `xf`, onto a new
-/// editing layer and select it. Returns the layer.
+/// editing layer and select it. Returns the layer. An error when the copy would hold too many copies of
+/// the opacity masks the art shares.
 fn begin(d: &mut Document, sel: &mut Selection, name: &str, xf: Affine, instance: Option<NodeId>) -> Result<NodeId> {
     let art =
         d.symbols.iter().find(|x| x.name == name).map(|x| x.art.clone()).ok_or_else(|| EngineError::Other(format!("no symbol named `{name}`")))?;
+    super::object::check_shared_masks([&*art])?;
     let group = spreads(&art);
     let parts = match art.children() {
         Some(ch) if group => ch.clone(),

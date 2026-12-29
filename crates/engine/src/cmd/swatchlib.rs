@@ -1020,7 +1020,7 @@ fn load(s: &mut Session, p: &Value) -> Result<Value> {
         // A `.ai`, EPS or PostScript file without a palette of its own opens with the default swatches.
         let defaults = matches!(loaded.format.id, "ai" | "ait" | "eps" | "ps") && has_only_default_swatches(&loaded.doc);
         let mut lib = document_library(&loaded.doc, &[], stem(file).to_string(), true, C)?;
-        let doc_designs = super::clipboard::resources::graph_design_library(&loaded.doc);
+        let doc_designs = super::clipboard::resources::graph_design_library(&loaded.doc).map_err(|e| bad(C, e.to_string()))?;
         if defaults || lib.is_empty() {
             // A document with graph designs loads for them, with no swatches.
             if doc_designs.is_none() {

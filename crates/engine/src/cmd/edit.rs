@@ -1528,12 +1528,12 @@ fn clipboard_node_on_artboard(node: &Node, doc: &Document, symbols: &SymbolBoxes
 
 /// Pasteboard art of `doc` in `clip` keeps its document coordinates in an in-place paste. A plain group's combined
 /// bounds can straddle an artboard even when all of its members are on the pasteboard. Objects that share too large an
-/// opacity mask ([`Clipboard::check_mask_copies`]) are measured with the fonts of `doc`.
+/// opacity mask ([`Clipboard::check_document_masks`]) are measured with the fonts of `doc`.
 fn keep_pasteboard_place(clip: &mut Clipboard, doc: &Document) {
     if clip.nodes.is_empty() || clip.source_artboard.is_none() {
         return;
     }
-    let copied = (!doc.unresolved_fonts.is_empty() && clip.check_mask_copies(1).is_ok()).then(|| clip.measuring_document());
+    let copied = (!doc.unresolved_fonts.is_empty() && clip.check_document_masks().is_ok()).then(|| clip.measuring_document());
     let symbols = copied.as_ref().unwrap_or(doc).symbol_boxes();
     if !clip.nodes.iter().any(|node| clipboard_node_on_artboard(node, doc, &symbols)) {
         clip.source_artboard = None;
@@ -1915,7 +1915,7 @@ fn drop_selection(s: &mut Session, p: &Value) -> Result<Value> {
     let at = point("at")?;
     let profile = super::colormgmt::PasteProfile::param(p, CMD)?;
     let clip = drop_clip(s, p, CMD)?;
-    clip.check_mask_copies(1)?;
+    clip.check_paste_masks(s.doc()?, 1)?;
     let bounds = clip.bounds().ok_or_else(|| bad(CMD, "the art has no bounds"))?;
     let center = bounds.center() + Vec2::new(at[0] - grab[0], at[1] - grab[1]);
     if !center.x.is_finite() || !center.y.is_finite() {
@@ -2013,7 +2013,10 @@ fn paste(s: &mut Session, p: &Value, mode: PasteMode) -> Result<Value> {
     let profile = super::colormgmt::PasteProfile::param(p, mode.label())?;
     // Before the colors are converted, which copies each object's mask. `paste_clip` counts every
     // artboard it pastes on.
-    s.clipboard.check_mask_copies(1)?;
+    match s.doc() {
+        Ok(st) => s.clipboard.check_paste_masks(st, 1)?,
+        Err(_) => s.clipboard.check_mask_copies(1)?,
+    }
     // Taken out of the session for the edit (and put back whatever happens).
     let clip = std::mem::take(&mut s.clipboard);
     // A bitmap another app copied follows Color Settings' policies in the document it goes into.
@@ -2070,6 +2073,7 @@ pub(crate) fn report_paste_profiles(reply: &mut Value, report: Vec<Value>) {
 pub(crate) fn place_clip(s: &mut Session, clip: &Clipboard, center: craft_geom::Point) -> Result<Value> {
     let choices = SwatchChoices::parse(PasteMode::Library.label(), &json!({}))?;
     let st = s.doc()?;
+    clip.check_paste_masks(st, 1)?;
     let (converted, _) = super::colormgmt::paste_profiles(clip, &st.doc, None, true, clip.source_doc == Some(st.uid));
     let mut reply = paste_clip(s, &json!({ "center": [center.x, center.y] }), PasteMode::Library, converted.as_ref().unwrap_or(clip), &choices)?;
     append_read_warnings(&mut reply, clip.read_warnings.clone());
@@ -2273,7 +2277,7 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
     } else {
         vec![Affine::IDENTITY]
     };
-    clip.check_mask_copies(placements.len())?;
+    clip.check_paste_masks(s.doc()?, placements.len())?;
     let (ids, imported, artboards, into) = s.edit(mode.label(), |d, sel| {
         // Converted colors are compared with the document's resources, as another document's are
         // (`Clipboard::import_into`); its images are still the document's own.
