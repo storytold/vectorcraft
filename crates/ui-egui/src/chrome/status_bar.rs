@@ -1812,7 +1812,13 @@ mod tests {
         assert!(!panel.menu_item_enabled("15°"));
         assert!(!panel.menu_item_enabled("Other Angle Tick Step…"));
 
+        // The submenu of a dimmed row closes, so it is opened again.
+        panel.frame();
         panel.app().session.prefs.rotation_angle_ticks = true;
+        panel.frame();
+        panel.frame();
+        panel.click_menu_item("Angle Tick Step");
+        panel.frame();
         panel.frame();
         panel.click_menu_item("Other Angle Tick Step…");
         let dialog = crate::tests::picks::open_dialogs(&panel.app()).pop().expect("the angle tick step dialog");
