@@ -564,10 +564,6 @@ fn clamp_move_delta(bounds: Rect, mut d: Vec2, da: Rect, preserve_direction: boo
     d
 }
 
-fn clamp_create_point(start: Point, p: Point, da: Rect) -> Point {
-    if rect_contains_inclusive(da, start) { clamp_point_from(start, p, da) } else { p }
-}
-
 /// Clamp `cur` to `da` along the segment from `start` to `cur` so diagonal snapping keeps its
 /// angle instead of collapsing onto an edge.
 fn clamp_point_from(start: Point, cur: Point, da: Rect) -> Point {
@@ -806,13 +802,34 @@ impl ArtboardTool {
         self.drag = Some(Drag::Move { index: i, many, start: p, rect, bounds, began: false, copy: false });
     }
 
-    /// Starts creating a new artboard when the snapped press lands inside the document's drawing area.
+    /// Snap a press on the drawing area and keep the snapped point on it.
+    fn create_start(&mut self, cx: &ToolContext, p: Point) -> Option<Point> {
+        if cx.doc.canvas.is_infinite() {
+            return Some(self.draw.press(cx, p, &[], None));
+        }
+        let da = cx.doc.drawing_area();
+        rect_contains_inclusive(da, p).then(|| clamp_point_from(p, self.draw.press(cx, p, &[], None), da))
+    }
+
     fn start_create_drag(&mut self, cx: &ToolContext, p: Point) {
         self.others.clear();
-        let snapped = self.draw.press(cx, p, &[], None);
-        if cx.doc.canvas.is_infinite() || rect_contains_inclusive(cx.doc.drawing_area(), snapped) {
-            self.drag = Some(Drag::Create { start: snapped, cur: snapped, raw: p, toggle: None });
+        if let Some(start) = self.create_start(cx, p) {
+            self.drag = Some(Drag::Create { start, cur: start, raw: p, toggle: None });
         }
+    }
+
+    /// Keep the dragged corner on the drawing area. A press outside leaves the drag at its start.
+    fn create_corner(&mut self, cx: &ToolContext, start: Point, p: Point) -> Point {
+        let leave = Leave::diagonal(start, false);
+        if cx.doc.canvas.is_infinite() {
+            return self.draw.drag(cx, p, Some(&leave));
+        }
+        let da = cx.doc.drawing_area();
+        if !rect_contains_inclusive(da, start) {
+            return start;
+        }
+        let cur = self.draw.drag(cx, clamp_point_from(start, p, da), Some(&leave));
+        clamp_point_from(start, cur, da)
     }
 
     fn pointer_down(&mut self, cx: &ToolContext, p: Point, m: Mods) -> Vec<Action> {
@@ -827,11 +844,12 @@ impl ArtboardTool {
         let art_board = self.press_on_art(cx, p, m);
         if m.shift {
             // Shift-drag inside an artboard draws a new one there, and a Shift-click
-            // toggles the artboard on release. Shift-drag outside every artboard is a
-            // marquee: the artboards it touches toggle on release.
+            // toggles the artboard on release. Outside the drawing area the drag draws
+            // nothing. Shift-drag outside every artboard is a marquee: the artboards it
+            // touches toggle on release.
             match cx.doc.artboard_at(p) {
                 Some(i) => {
-                    let start = self.draw.press(cx, p, &[], None);
+                    let start = self.create_start(cx, p).unwrap_or(p);
                     self.drag = Some(Drag::Create { start, cur: start, raw: p, toggle: Some((i, p)) });
                 }
                 None => self.drag = Some(Drag::Marquee { start: p, cur: p }),
@@ -974,14 +992,7 @@ impl Tool for ArtboardTool {
                 out
             }
             (PointerKind::Drag, Some(Drag::Create { start, toggle, .. })) => {
-                let (target, clamp) = if cx.doc.canvas.is_infinite() {
-                    (p, None)
-                } else {
-                    let da = cx.doc.drawing_area();
-                    (clamp_create_point(start, p, da), Some(da))
-                };
-                let cur = self.draw.drag(cx, target, Some(&Leave::diagonal(start, false)));
-                let cur = clamp.map_or(cur, |da| clamp_create_point(start, cur, da));
+                let cur = self.create_corner(cx, start, p);
                 self.drag = Some(Drag::Create { start, cur, raw: p, toggle });
                 vec![]
             }

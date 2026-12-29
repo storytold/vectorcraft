@@ -6,8 +6,9 @@ use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_trim_inner_lob
 
 use super::{
     Document, FlattenOptions, FlattenReport, Highlight, Node, NodeId, Overprints, Result, Session, Value, bad, named_ids, outermost, roots_of,
-    str_param, switch_or, targets,
+    switch_or, targets,
 };
+use crate::cmd::text_param;
 
 /// The top-level objects among `ids` (or the selection), in paint order: a layer with transparency
 /// of its own is one object ([`flattens_whole`]), other layers stand for their contents, those of
@@ -69,7 +70,7 @@ impl Session {
         const C: &str = "flattener.preview";
         let trim = switch_or(p, "trimInnerStrokeLobes", trims_inner_lobes(), C)?;
         let mut o = self.flatten_options(p).map_err(|m| bad(C, m))?;
-        if let Some(v) = str_param(p, "overprints") {
+        if let Some(v) = text_param(p, "overprints", C)? {
             let ov = Overprints::parse(v).ok_or_else(|| bad(C, format!("unknown overprints `{v}` (preserve, simulate or discard)")))?;
             o.discards_overprints = o.preserve_overprints && ov == Overprints::Discard;
             o.preserve_overprints = ov == Overprints::Preserve;
@@ -96,7 +97,7 @@ impl Session {
 
 pub(super) fn preview(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "flattener.preview";
-    let h = match str_param(p, "highlight") {
+    let h = match text_param(p, "highlight", C)? {
         Some(v) => Highlight::parse(v).ok_or_else(|| bad(C, format!("unknown highlight `{v}`")))?,
         None => Highlight::None,
     };
