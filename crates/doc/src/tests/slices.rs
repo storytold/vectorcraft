@@ -246,6 +246,43 @@ fn a_slice_in_an_envelope_covers_the_part_where_the_envelope_draws_it() {
     }
 }
 
+/// Point type `id` with a slice and a character stroke 4 points wide.
+fn sliced_type(id: u64) -> Arc<Node> {
+    let style = crate::CharStyle { stroke: crate::color::Paint::solid(crate::color::Color::BLACK), stroke_width: 4.0, ..Default::default() };
+    let mut n = Node::new(NodeId(id), NodeKind::Text(Box::new(crate::TextObject::point(Point::new(0.0, 0.0), "Ab", style))));
+    n.extras_mut().slice = Some(Box::default());
+    Arc::new(n)
+}
+
+/// An envelope that makes its contents twice as wide widens only the strokes that bend with the art:
+/// those of a compound in it, and not those of type, of an envelope that keeps the stroke weight or
+/// of a compound shape around it. The strokes reach up to the miter limit.
+#[test]
+fn a_slice_in_an_envelope_bends_only_the_strokes_that_the_envelope_bends() {
+    let square = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let bending = crate::live::EnvelopeOptions::NEW;
+    let envelope = |content: Arc<Node>, chosen: crate::live::EnvelopeOptions| {
+        let mut envelope = envelope_onto(110, vec![content], Rect::new(200.0, 0.0, 400.0, 100.0));
+        let NodeKind::Envelope { options, .. } = &mut envelope.kind else { panic!("an envelope") };
+        *options = chosen;
+        envelope
+    };
+    let mut compound = Node::new(NodeId(100), NodeKind::Compound { children: vec![sliced(101, square, 0.0)], rule: craft_geom::FillRule::default() });
+    compound.appearance = stroked(2.0).into();
+    let mut shape = Node::group(NodeId(100), vec![Arc::new(envelope(sliced(101, square, 0.0), bending))]);
+    shape.extras_mut().compound_shape = true;
+    shape.appearance = stroked(2.0).into();
+    let keeps = crate::live::EnvelopeOptions { keep_stroke_weight: true, ..bending };
+    for (what, art, want) in [
+        ("a compound in it", envelope(Arc::new(compound), bending), [180.0, -10.0, 420.0, 110.0]),
+        ("type", envelope(sliced_type(101), bending), [198.0, -2.0, 402.0, 102.0]),
+        ("a kept weight", envelope(sliced(101, square, 2.0), keeps), [190.0, -10.0, 410.0, 110.0]),
+        ("a compound shape around it", shape, [190.0, -10.0, 410.0, 110.0]),
+    ] {
+        assert_slices(what, &slices_in(art), &[(101, want)]);
+    }
+}
+
 /// The slice of a source of a Repeat holds all the copies of that source, and none of it lies past the
 /// outline that clips them.
 #[test]
@@ -255,6 +292,14 @@ fn a_slice_in_a_repeat_covers_the_copies() {
     // Three rows 20 points apart and three columns 50 points apart.
     let grid = slices_in(repeat(RepeatSpec::grid(two.clone(), 10.0, 10.0)));
     assert_slices("grid", &grid, &[(101, [0.0, 0.0, 110.0, 50.0]), (102, [30.0, 0.0, 140.0, 50.0])]);
+    // Copies that only move have the strokes as drawn: 2 points past three rows and columns 20 points apart.
+    let square = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let mut compound = Node::new(NodeId(110), NodeKind::Compound { children: vec![sliced(101, square, 0.0)], rule: craft_geom::FillRule::default() });
+    compound.appearance = stroked(4.0).into();
+    for (what, source) in [("a stroked path", sliced(101, square, 4.0)), ("a stroked compound", Arc::new(compound))] {
+        let got = slices_in(repeat(RepeatSpec::grid(vec![source], 10.0, 10.0)));
+        assert_slices(what, &got, &[(101, [-2.0, -2.0, 52.0, 52.0])]);
+    }
     // The mirror image across x = 40.
     let mirror = slices_in(repeat(RepeatSpec::mirror(two.clone(), 90.0, 0.0)));
     assert_slices("mirror", &mirror, &[(101, [0.0, 0.0, 80.0, 10.0]), (102, [30.0, 0.0, 50.0, 10.0])]);
@@ -273,30 +318,64 @@ fn a_slice_in_a_repeat_covers_the_copies() {
     assert!(r.width() > 20.0 && r.height() > 20.0, "{r:?} holds one copy only");
 }
 
-#[test]
-fn a_slice_keeps_the_bent_stroke_in_smaller_repeater_copies() {
-    let square = Rect::new(0.0, 0.0, 10.0, 10.0);
-    let mut envelope = envelope_onto(110, vec![sliced(101, square, 4.0)], square);
-    let NodeKind::Envelope { options, .. } = &mut envelope.kind else { panic!("an envelope") };
-    *options = crate::live::EnvelopeOptions::NEW;
-    let boundary = Arc::new(Node::path(NodeId(103), shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 30.0)), stroked(0.0)));
-    let mut spec = RepeatSpec::repeater(vec![Arc::new(envelope.clone())], boundary);
+/// The slice of 101 in `source`, in an unclipped Repeater that scales its copies to `content` percent,
+/// and the box round the slices that each copy has by itself.
+fn slices_of_scaled_copies(source: &Node, content: f64) -> (Vec<(u64, Rect)>, Rect) {
+    let boundary = Arc::new(Node::path(NodeId(103), shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 30.0)), stroked(0.0)));
+    let mut spec = RepeatSpec::repeater(vec![Arc::new(source.clone())], boundary);
     let crate::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
-    grid.content = 50.0;
+    grid.content = content;
     grid.clipped = false;
-    let want = spec
+    let alone = spec
         .transforms(None)
         .into_iter()
         .map(|transform| {
-            assert!(transform.as_coeffs()[0] < 1.0);
-            let mut copy = envelope.clone();
+            assert!((transform.as_coeffs()[0] - content / 100.0).abs() < 1e-3, "{transform:?}");
+            let mut copy = source.clone();
             copy.transform(transform, false);
             slices_in(copy)[0].1
         })
         .reduce(|a, b| a.union(b))
         .unwrap();
-    let got = slices_in(Node::new(NodeId(100), NodeKind::Repeat(spec)));
-    assert_slices("smaller copies", &got, &[(101, [want.x0, want.y0, want.x1, want.y1])]);
+    (slices_in(Node::new(NodeId(100), NodeKind::Repeat(spec))), alone)
+}
+
+/// A zigzag of more anchors than the copies measured for one slice may have, as wide and high as `r`.
+fn dense_path(id: u64, r: Rect) -> Arc<Node> {
+    let last = 1 << 14;
+    let mut path = BezPath::new();
+    path.move_to(r.origin());
+    for i in 1..=last {
+        path.line_to((r.x0 + r.width() * f64::from(i) / f64::from(last), if i % 2 == 0 { r.y0 } else { r.y1 }));
+    }
+    let n = Node::path(NodeId(id), PathData::from_bezpath(&path), stroked(0.0));
+    assert!(n.own_anchors() > 1 << 14);
+    Arc::new(n)
+}
+
+/// A bent stroke keeps its width in a smaller copy, however much the envelope enlarges it, also when
+/// there is too much art to measure each copy.
+#[test]
+fn a_slice_keeps_the_bent_stroke_in_smaller_repeater_copies() {
+    let square = Rect::new(0.0, 0.0, 10.0, 10.0);
+    for (what, content, to) in [
+        ("measured copies", vec![sliced(101, square, 4.0)], square),
+        ("dense copies", vec![sliced(101, square, 4.0), dense_path(102, square)], Rect::new(0.0, 0.0, 20.0, 10.0)),
+    ] {
+        let mut envelope = envelope_onto(110, content, to);
+        let NodeKind::Envelope { options, .. } = &mut envelope.kind else { panic!("an envelope") };
+        *options = crate::live::EnvelopeOptions::NEW;
+        let (got, alone) = slices_of_scaled_copies(&envelope, 50.0);
+        assert_slices(what, &got, &[(101, [alone.x0, alone.y0, alone.x1, alone.y1])]);
+    }
+}
+
+/// A larger copy of type has a wider character stroke.
+#[test]
+fn a_slice_of_type_holds_the_wider_stroke_of_larger_repeater_copies() {
+    let (got, alone) = slices_of_scaled_copies(&sliced_type(101), 200.0);
+    let [(101, r)] = got[..] else { panic!("one slice: {got:?}") };
+    assert!(r.inflate(1e-3, 1e-3).contains_rect(alone), "{r:?} leaves out some of the copies in {alone:?}");
 }
 
 #[test]

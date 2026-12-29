@@ -3,19 +3,22 @@
 use std::cell::{Cell, OnceCell};
 use std::sync::Arc;
 
-use craft_geom::{Affine, Rect};
+use craft_geom::{Affine, Rect, Vec2};
 
 use crate::brush_room::Reshaping;
 use crate::image_quad::max_stretch;
-use crate::live::{EnvelopeMap, envelope_part_box, max_outset_enveloped, max_outset_reshaped};
+use crate::live::{EnvelopeMap, envelope_part_box, geometric_with_drawn_envelopes, max_outset_enveloped, max_outset_reshaped};
 use crate::pattern::{CopySpan, art_size, keeps_axes, most_turned_excess};
-use crate::{Node, NodeKind, SymbolBoxes, owns_members_appearance};
+use crate::{Node, NodeKind, RepeatSpec, SymbolBoxes, owns_members_appearance};
 
 /// The most size ([`art_size`]) of the copies that are made to measure one slice. Copies past it are
 /// measured by the turned box of their art, grown to cover any new layout.
 const MAX_COPIED_SIZE: usize = 1 << 14;
 /// The least size a copy counts as, for the layout of the Repeats in it.
 const MIN_COPY_SIZE: usize = 1 << 8;
+/// The least scale that the bent strokes of a copy are measured at, so that a copy scaled to nothing
+/// still has a finite box.
+const MIN_SCALE: f64 = 1e-6;
 
 /// An object that holds the measured one, with what measuring the objects in it shares.
 pub(super) struct Around<'a> {
@@ -38,6 +41,23 @@ impl<'a> Around<'a> {
     /// Can the node draw its children somewhere else than where they are?
     fn moves_children(&self) -> bool {
         matches!(self.node.kind, NodeKind::Envelope { .. } | NodeKind::Repeat(_))
+    }
+
+    /// The copies of Repeat `r`, which is the node's.
+    fn spans(&self, r: &RepeatSpec, symbols: &SymbolBoxes) -> &[CopySpan] {
+        self.copies.get_or_init(|| r.copy_spans(symbols))
+    }
+
+    /// Does the node draw the measured child as it is, in one place or several?
+    fn only_moves(&self, symbols: &SymbolBoxes) -> bool {
+        match &self.node.kind {
+            NodeKind::Envelope { .. } => false,
+            NodeKind::Repeat(r) => {
+                let mut spans = self.spans(r, symbols).iter().filter(|span| span.draws(self.child));
+                !r.distorted() && spans.all(|span| span.linear() == Affine::IDENTITY)
+            }
+            _ => true,
+        }
     }
 }
 
@@ -68,9 +88,27 @@ struct Drawn {
     clip: Option<Rect>,
     /// How far the strokes that are not in `art` reach past it.
     reach: f64,
+    /// How far across and down the strokes that bend with the art widen `art` on a side, at most.
+    bent: Vec2,
 }
 
 impl Drawn {
+    /// Art with the box `art`, whose strokes reach `reach` past it.
+    fn new(art: Rect, reach: f64) -> Self {
+        Self { art, clip: None, reach, bent: Vec2::ZERO }
+    }
+
+    /// This as a copy that is turned, scaled and flipped by `linear` draws it. The copy's strokes keep
+    /// their width, so those in `art` get back what `linear` takes from them; `least` is how much of
+    /// its length the direction that `linear` shrinks most keeps.
+    fn turned(self, linear: Affine, least: f64) -> Self {
+        let bent = spread(linear, self.bent);
+        let kept = bent / least.clamp(MIN_SCALE, 1.0);
+        let turned = self.placed(|b| linear.transform_rect_bbox(b));
+        let lost = kept - bent;
+        Self { art: turned.art.inflate(lost.x, lost.y), bent: kept, ..turned }
+    }
+
     /// The box of the art and its strokes. `None` when nothing of it is in the clip.
     fn bounds(&self) -> Option<Rect> {
         let art = self.art.inflate(self.reach, self.reach);
@@ -85,7 +123,8 @@ impl Drawn {
     /// The box that holds this and `other`, which draw the same object.
     fn union(self, other: Self) -> Self {
         let clip = self.clip.zip(other.clip).map(|(a, b)| a.union(b));
-        Self { art: self.art.union(other.art), clip, reach: self.reach.max(other.reach) }
+        let bent = Vec2::new(self.bent.x.max(other.bent.x), self.bent.y.max(other.bent.y));
+        Self { art: self.art.union(other.art), clip, reach: self.reach.max(other.reach), bent }
     }
 
     /// This in the clip `outline` too. `None` when the shared box has no area.
@@ -100,6 +139,22 @@ impl Drawn {
 fn shared(a: Rect, b: Rect) -> Option<Rect> {
     let r = Rect::new(a.x0.max(b.x0), a.y0.max(b.y0), a.x1.min(b.x1), a.y1.min(b.y1));
     (r.x0 <= r.x1 && r.y0 <= r.y1).then_some(r)
+}
+
+/// Half the size of the box round a box of half size `by` that `m` maps.
+fn spread(m: Affine, by: Vec2) -> Vec2 {
+    let [xx, yx, xy, yy, ..] = m.as_coeffs();
+    Vec2::new(xx.abs() * by.x + xy.abs() * by.y, yx.abs() * by.x + yy.abs() * by.y)
+}
+
+/// `r` with each side moved in by `by`, at most to the middle.
+fn narrowed(r: Rect, by: Vec2) -> Rect {
+    r.inflate(-by.x.min(r.width() / 2.0), -by.y.min(r.height() / 2.0))
+}
+
+/// How far across and down `outer` reaches past `inner`, on the side where it reaches farthest.
+fn growth(outer: Rect, inner: Rect) -> Vec2 {
+    Vec2::new((inner.x0 - outer.x0).max(outer.x1 - inner.x1).max(0.0), (inner.y0 - outer.y0).max(outer.y1 - inner.y1).max(0.0))
 }
 
 /// Does `n` hold type or, if `with_symbols` is set, an instance whose art can hold type?
@@ -117,9 +172,10 @@ fn holds_type(n: &Node, with_symbols: bool) -> bool {
 
 /// Where the objects `around` object `n`, outermost first, draw it. Its strokes reach `reach` past it,
 /// and are those of the object at place `painter` in `around`, or its own when that is the length of
-/// `around`. `None` when `n` is not drawn.
-fn drawn_in(n: &Arc<Node>, around: &[Around], painter: usize, reach: f64, measure: &Measure) -> Option<Drawn> {
-    let mut drawn = None;
+/// `around`. `alone` is where `n` is drawn without them: `None` measures it by its geometric box.
+/// `None` when `n` is not drawn.
+fn drawn_in(n: &Arc<Node>, around: &[Around], painter: usize, reach: f64, alone: Option<Drawn>, measure: &Measure) -> Option<Drawn> {
+    let mut drawn = alone;
     for (i, a) in around.iter().enumerate().rev().filter(|(_, a)| a.moves_children()) {
         drawn = Some(match &a.node.kind {
             // The strokes of an object around the envelope go along the bent paths.
@@ -129,7 +185,7 @@ fn drawn_in(n: &Arc<Node>, around: &[Around], painter: usize, reach: f64, measur
     }
     match drawn {
         Some(drawn) => Some(drawn),
-        None => Some(Drawn { art: n.geometric_bounds_with(measure.symbols)?, clip: None, reach }),
+        None => Some(Drawn::new(n.geometric_bounds_with(measure.symbols)?, reach)),
     }
 }
 
@@ -142,20 +198,30 @@ fn enveloped(n: &Arc<Node>, a: &Around, drawn: Option<Drawn>, inside: bool, reac
     // The strokes of type keep their weight in every envelope.
     let bends = inside && options.distort_appearance && !options.keep_stroke_weight && !matches!(n.kind, NodeKind::Text(_));
     let grow = if bends { reach } else { 0.0 };
+    // The part's box with the strokes that bend, and without them.
     let part = |to: Affine| {
-        let b = match drawn {
-            Some(d) => to.transform_rect_bbox(d.art),
-            None => envelope_part_box(n, to, symbols)?,
+        let (b, bent) = match drawn {
+            Some(d) => (to.transform_rect_bbox(d.art), spread(to, d.bent)),
+            None => (envelope_part_box(n, to, symbols)?, Vec2::ZERO),
         };
         let [xx, yx, xy, yy, ..] = to.as_coeffs();
-        Some(b.inflate(grow * xx.hypot(xy), grow * yx.hypot(yy)))
+        Some((b.inflate(grow * xx.hypot(xy), grow * yx.hypot(yy)), narrowed(b, bent)))
     };
     let reach = if bends && !holds_type(n, false) { 0.0 } else { reach };
     let Some(map) = a.map.get_or_init(|| EnvelopeMap::of(a.node)) else {
-        return Some(Drawn { art: part(Affine::IDENTITY)?, clip, reach });
+        let (art, bare) = part(Affine::IDENTITY)?;
+        return Some(Drawn { art, clip, reach, bent: growth(art, bare) });
     };
     let clip = clip.and_then(|clip| map.part_bounds(kind, |to| Some(to.transform_rect_bbox(clip))));
-    Some(Drawn { art: map.part_bounds(kind, part)?, clip, reach })
+    let mut bare = None;
+    let art = map.part_bounds(kind, |to| {
+        let (art, without) = part(to)?;
+        bare = Some(without);
+        Some(art)
+    })?;
+    let strokes_bend = grow > 0.0 || drawn.is_some_and(|d| d.bent != Vec2::ZERO);
+    let bent = if strokes_bend { growth(art, map.part_bounds(kind, |_| bare)?) } else { Vec2::ZERO };
+    Some(Drawn { art, clip, reach, bent })
 }
 
 /// Where Repeat `a` draws `n`, which the objects between them, `inner`, draw as `drawn`. `painter` is a
@@ -164,13 +230,14 @@ fn repeated(n: &Arc<Node>, a: &Around, inner: &[Around], drawn: Option<Drawn>, p
     let NodeKind::Repeat(r) = &a.node.kind else { return drawn };
     let drawn = match drawn {
         Some(drawn) => drawn,
-        None => Drawn { art: n.geometric_bounds_with(measure.symbols)?, clip: None, reach },
+        None => Drawn::new(n.geometric_bounds_with(measure.symbols)?, reach),
     };
     // A Repeater's boundary stays where it is.
     let Some(source) = r.repeated().get(a.child) else { return Some(drawn) };
     if r.distorted() {
         let art = (*a.distorted_box.get_or_init(|| distorted_box(a.node, measure.symbols)))?;
-        return Some(Drawn { art, clip: None, reach: drawn.reach });
+        // The box can leave out the strokes that an envelope bends.
+        return Some(Drawn::new(art, drawn.reach.max(drawn.bent.x).max(drawn.bent.y)));
     }
     // The copies scale the strokes of type, including type in symbols.
     let scales = drawn.reach > 0.0 && holds_type(n, true);
@@ -181,6 +248,7 @@ fn repeated(n: &Arc<Node>, a: &Around, inner: &[Around], drawn: Option<Drawn>, p
             .take(painter)
             .any(|a| matches!(&a.node.kind, NodeKind::Envelope { options, .. } if options.distort_appearance && !options.keep_stroke_weight));
     let outline = r.clip_bounds();
+    let mut rebuilds = None;
     let mut excess = None;
     let mut all: Option<Drawn> = None;
     let mut add = |copy: Drawn| {
@@ -189,9 +257,11 @@ fn repeated(n: &Arc<Node>, a: &Around, inner: &[Around], drawn: Option<Drawn>, p
             None => copy,
         });
     };
-    for span in a.copies.get_or_init(|| r.copy_spans(measure.symbols)).iter().filter(|span| span.draws(a.child)) {
+    for span in a.spans(r, measure.symbols).iter().filter(|span| span.draws(a.child)) {
         let linear = span.linear();
-        let lays_out_again = measure.symbols.lays_out_repeats_again(source, linear);
+        let lays_out_again = linear != Affine::IDENTITY
+            && *rebuilds.get_or_insert_with(|| measure.symbols.rebuilds_when_scaled(source))
+            && measure.symbols.lays_out_repeats_again(source, linear);
         let stretch = if bends_strokes || lays_out_again { max_stretch(linear) } else { 1.0 };
         let least = if bends_strokes { linear.determinant().abs() / stretch.max(f64::MIN_POSITIVE) } else { 1.0 };
         let rescales_strokes = bends_strokes && ((stretch - 1.0).abs() > 1e-9 || (least - 1.0).abs() > 1e-9);
@@ -199,20 +269,14 @@ fn repeated(n: &Arc<Node>, a: &Around, inner: &[Around], drawn: Option<Drawn>, p
             let Some(copy) = copied(source, inner, painter, reach, linear, measure) else { continue };
             copy
         } else {
-            let (x, y) = if lays_out_again {
+            let turned = drawn.turned(linear, least);
+            if lays_out_again {
                 // The new layout can reach past the turned boxes of both the art and its clip.
                 let (x, y) = *excess.get_or_insert_with(|| most_turned_excess(std::slice::from_ref(source), measure.symbols));
-                (x * stretch, y * stretch)
+                turned.placed(|b| b.inflate(x * stretch, y * stretch))
             } else {
-                (0.0, 0.0)
-            };
-            let mut copy = drawn.placed(|b| linear.transform_rect_bbox(b).inflate(x, y));
-            // Allow for the stroke reach the transform removes from the art box.
-            if rescales_strokes {
-                let lost = reach * (1.0 - least).max(0.0);
-                copy.art = copy.art.inflate(lost, lost);
+                turned
             }
-            copy
         };
         if scales {
             let [xx, yx, xy, yy, ..] = linear.as_coeffs();
@@ -228,7 +292,7 @@ fn repeated(n: &Arc<Node>, a: &Around, inner: &[Around], drawn: Option<Drawn>, p
 }
 
 /// The box of the placed copies as reshaped by the boundary's effects. When the reshaped region
-/// is unavailable, the Repeat's visual box measures the layout.
+/// is unavailable, the box of the Repeat without its strokes measures the layout.
 fn distorted_box(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
     if crate::hit::clip_region_inputs().1 {
         let mut left = crate::live::MAX_GENERATED;
@@ -238,7 +302,7 @@ fn distorted_box(n: &Node, symbols: &SymbolBoxes) -> Option<Rect> {
             return Some(bounds);
         }
     }
-    n.visual_bounds_with(symbols)
+    geometric_with_drawn_envelopes(n, symbols)
 }
 
 /// Where a copy of `source` that `linear` turns, scales or flips draws the object that the places in
@@ -252,7 +316,7 @@ fn copied(source: &Arc<Node>, inner: &[Around], painter: usize, reach: f64, line
         around.push(Around::new(n, a.child));
         n = n.children()?.get(a.child)?;
     }
-    drawn_in(n, &around, painter, reach, measure)
+    drawn_in(n, &around, painter, reach, None, measure)
 }
 
 /// The farthest the strokes of `n` itself can reach past it as the objects `around` it draw it.
@@ -272,22 +336,24 @@ fn own_reach(n: &Arc<Node>, around: &[Around], symbols: &SymbolBoxes) -> f64 {
 /// The visual box of `n` as the objects `around` it, outermost first, draw it: painted by the
 /// outermost compound path or compound shape it is in, where the envelopes it is in put it, and in
 /// every copy of the Repeats it is in. A clipped Repeater is measured against the box of its clip
-/// outline. When the boundary's effects reshape the copies after placement, the whole distorted
-/// Repeat's box conservatively measures each source, with its stroke reach unchanged. Inside an
-/// envelope or a Repeat the strokes reach as far on every side as they can on any
-/// ([`crate::Appearance::outset`]). `None` when nothing of `n` is drawn.
+/// outline, which takes the copies of a Repeat in it as one box. When the boundary's effects reshape
+/// the copies after placement, the whole distorted Repeat's box conservatively measures each source,
+/// with its stroke reach unchanged. In an envelope, and in a Repeat that turns, scales or flips it,
+/// the strokes reach as far on every side as they can on any ([`crate::Appearance::outset`]). `None`
+/// when nothing of `n` is drawn.
 pub(super) fn drawn_box(n: &Arc<Node>, around: &[Around], symbols: &SymbolBoxes) -> Option<Rect> {
     let owner = around.iter().enumerate().find(|(_, a)| owns_members_appearance(a.node)).map(|(at, a)| (at, a.node));
-    if around.iter().any(Around::moves_children) {
-        let (painter, reach) = match owner {
-            Some((at, owner)) => (at, owner.appearance.outset()),
-            None => (around.len(), own_reach(n, around, symbols)),
+    let measure = Measure { symbols, left: Cell::new(MAX_COPIED_SIZE) };
+    if around.iter().all(|a| a.only_moves(symbols)) {
+        let art = match owner {
+            Some((_, owner)) => n.visual_bounds_painted_by(&owner.appearance, symbols),
+            None => n.visual_bounds_with(symbols),
         };
-        let measure = Measure { symbols, left: Cell::new(MAX_COPIED_SIZE) };
-        return drawn_in(n, around, painter, reach, &measure)?.bounds();
+        return drawn_in(n, around, around.len(), 0.0, Some(Drawn::new(art?, 0.0)), &measure)?.bounds();
     }
-    match owner {
-        Some((_, owner)) => n.visual_bounds_painted_by(&owner.appearance, symbols),
-        None => n.visual_bounds_with(symbols),
-    }
+    let (painter, reach) = match owner {
+        Some((at, owner)) => (at, owner.appearance.outset()),
+        None => (around.len(), own_reach(n, around, symbols)),
+    };
+    drawn_in(n, around, painter, reach, None, &measure)?.bounds()
 }
