@@ -19380,7 +19380,9 @@ also hold the brush art of a brushed stroke, except in HP-GL, and in DXF and DWG
 the path of type. One measurement evaluates the brush art of up to 4,096 symbol instances, inline graphics, placed
 files, blends, envelopes and repeats, which the layers of a document share, from the bottom layer up. It estimates the
 brush art of the rest from the farthest their brushes can draw, with room for any random values of a brush, so the crop
-can have empty space there. An envelope can still draw past that estimate. The crops of HP-GL, DXF and DWG measure a
+can have empty space there. An envelope can still draw past that estimate. Fit to Artwork Bounds does not count repeats,
+groups and symbol instances that lie off the artboard, unless they hold an effect, a clip, a blend, an envelope, a
+Repeater, type or a placed file, or a brush whose art has an effect. The crops of HP-GL, DXF and DWG measure a
 brushed stroke by its width. In a blend, envelope or repeat, and on the path of type, DXF and DWG also leave room for
 its brush art.
 When Direct Selection includes both anchors and whole objects, the selection bounds combine the anchor positions

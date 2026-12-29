@@ -85,19 +85,20 @@ pub use placement::pinned_appearance_for_geometry_edit;
 pub use predicates::casts_alone;
 
 pub(crate) use bounds::{
-    LiveBrushes, SideBudget, brush_art_bounds_without, brush_art_meets_without, brushed_cull_bounds, cull_bounds, drawn_bounds, drawn_outline,
-    drawn_outline_on_pixels, drawn_outlines, drawn_raster_effects, effect_cull_bounds, export_clip_bounds, export_cull_bounds, export_measures_paint,
-    instance_painted_brush, measuring_left_out, painted_brush_tip, painted_cull_bounds, painted_reach, painted_reach_without, paints_in_without,
-    paints_near_each_object, path_cull_bounds, placed_type_outline_on_pixels, plain_cull_bounds, rasterize_stage, reach_on_sides,
-    sharing_live_brushes, three_d_art_bounds, with_reach_around,
+    LiveBrushes, SideBudget, brush_art_bounds_without, brush_art_meets_without, brush_room_holds, brushed_cull_bounds, cull_bounds, drawn_bounds,
+    drawn_outline, drawn_outline_on_pixels, drawn_outlines, drawn_raster_effects, effect_cull_bounds, export_clip_bounds, export_cull_bounds,
+    export_measures_paint, instance_painted_brush, made_live_brush_art, made_live_brush_art_within, made_live_brush_art_without, measuring_left_out,
+    painted_brush_tip, painted_cull_bounds, painted_reach, painted_reach_without, paints_in_without, paints_near_each_object, path_cull_bounds,
+    placed_type_outline_on_pixels, plain_cull_bounds, rasterize_stage, reach_on_sides, sharing_live_brushes, symbol_art_is, three_d_art_bounds,
+    with_reach_around,
 };
 #[cfg(test)]
 pub(crate) use bounds::{effect_cull_bounds_with_budget, visual_bounds};
 #[cfg(test)]
 pub(crate) use brush_reach::made_brush_art_bounds;
 pub(crate) use brush_reach::{
-    brush_art_bounds, brush_art_bounds_each, clip_brush_art_bounds, object_brush_bounds, object_brush_cull_bounds, pieces_bounds, pieces_outline,
-    with_brush_art_bounds,
+    BrushWork, brush_art_bounds, brush_art_bounds_each, clip_brush_art_bounds, object_brush_bounds, object_brush_cull_bounds, pieces_bounds,
+    pieces_outline, with_brush_art_bounds,
 };
 #[cfg(test)]
 pub(crate) use entries::Drawn;

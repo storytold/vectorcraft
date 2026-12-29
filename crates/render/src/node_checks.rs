@@ -168,6 +168,12 @@ pub(crate) fn holds_instance(n: &Node) -> bool {
     holds
 }
 
+/// Does `n` hold art that effect and export measurements measure otherwise than viewport bounds do: a
+/// Pathfinder operation ([`holds_pathfinder`]), a symbol instance or a placed document?
+pub(crate) fn holds_output_art(n: &Node) -> bool {
+    holds_pathfinder(n) || holds_instance(n) || holds_placed_document(n)
+}
+
 /// Does `n` hold a brushed stroke, on an object or on the type path of type, or an object whose
 /// live-effect plug-ins paint pieces, which can have one? Its viewport bounds leave the room the brush
 /// definition asks for, and its hairlines ([`crate::Renderer`]) follow the strokes in the brush.
