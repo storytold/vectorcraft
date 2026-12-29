@@ -166,6 +166,16 @@ enum Art {
     },
 }
 
+impl Art {
+    /// Settles the vector nodes' random effects and returns whether a blend's random keys stayed live.
+    fn settle_random(&mut self) -> bool {
+        match self {
+            Self::Vector { nodes, .. } => settle_random(nodes),
+            _ => false,
+        }
+    }
+}
+
 struct Loaded {
     /// The file name (the placed object's name).
     name: String,
@@ -1207,26 +1217,27 @@ pub(crate) struct DocumentGroup {
 
 /// Add `group` to the active document at the top of the layer new art goes to, centered on the first
 /// artboard as File › Place centers art without `at`, as an undo step named `label`. The group and
-/// the objects `placed_before` are selected.
+/// the objects `placed_before` are selected. Returns the group's id and whether a blend's random
+/// keys stayed live.
 #[cfg(not(target_arch = "wasm32"))]
-pub(crate) fn add_group(s: &mut Session, label: &str, group: DocumentGroup, placed_before: &[NodeId], cmd: &str) -> Result<NodeId> {
+pub(crate) fn add_group(s: &mut Session, label: &str, group: DocumentGroup, placed_before: &[NodeId], cmd: &str) -> Result<(NodeId, bool)> {
     let DocumentGroup { name, mut src, mut nodes, natural } = group;
     let st = s.doc()?;
     let parent = st.target_parent()?;
     let center = st.doc.artboards.first().map(|a| a.rect.center()).unwrap_or_default();
     let m = Affine::translate(center - natural.center());
     let _limit = vectorcraft_doc::canvas::CoordLimit::set(st.doc.coord_limit());
+    let random_blend_refused = settle_random(&mut nodes);
     if !crate::sanity::rect_in_range(m.transform_rect_bbox(retained_bounds(&src, &nodes, natural))) {
         return Err(bad(cmd, "placed art lies outside the canvas"));
     }
-    settle_random(&mut nodes);
     symbols::fit(&mut src, &mut nodes, m, cmd)?;
     s.edit(label, |d, sel| {
-        let (group, _) = vector_group(d, *src, nodes, None, name, cmd)?;
+        let (group, definition_blend_refused) = vector_group(d, *src, nodes, None, name, cmd)?;
         let node = placed(group, m);
         let id = d.insert(parent, usize::MAX, node)?;
         sel.set(placed_before.iter().copied().filter(|id| d.node(*id).is_some()).chain([id]));
-        Ok(id)
+        Ok((id, random_blend_refused || definition_blend_refused))
     })
 }
 
@@ -1718,7 +1729,8 @@ fn without_left_out(n: &Node, keep_guides: bool) -> Option<Node> {
 }
 
 /// The art as one object of `d` (its resources added), at its natural size and position, and whether a
-/// blend's random keys stayed live. Fits vector symbols to the placement when given.
+/// blend's random keys stayed live in a copied definition. The caller settles the vector nodes'
+/// random effects before building. Fits vector symbols to the placement when given.
 fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>, placement: Option<Affine>) -> Result<(Node, bool)> {
     let mut node = match l.art {
         Art::Image(img, clip) => {
@@ -1759,14 +1771,13 @@ fn build(d: &mut Document, l: Loaded, link: Option<LinkInfo>, placement: Option<
         Art::Text(t) => story_node(d, t, l.natural)?,
         Art::Document(s, link, bounding) => document::node(d, &s, link, bounding),
         Art::Vector { mut src, mut nodes, clip } => {
-            let random_blend_refused = settle_random(&mut nodes);
             if let Some(m) = placement {
                 symbols::fit(&mut src, &mut nodes, m, PLACE)?;
             }
             let (mut node, definition_blend_refused) = vector_group(d, *src, nodes, clip, l.name, PLACE)?;
             // The transfer modes of a QuickDraw picture mix its own drawings, not the art it is placed over.
             node.isolate = l.format.id == "pict" && blends(&node);
-            return Ok((node, random_blend_refused || definition_blend_refused));
+            return Ok((node, definition_blend_refused));
         }
     };
     // Clipping paths go on top of the art they clip, as in an opened document.
@@ -2654,6 +2665,7 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
         (None, None) if let (Some(src), Some(to)) = (&loaded.board, target) => Affine::translate((to.x0 - src.rect.x0, to.y1 - src.rect.y1)),
         (None, None) => Affine::translate(place_center(&st.doc, at) - natural.center()),
     };
+    let random_blend_refused = loaded.art.settle_random();
     let mut retained = natural;
     match &loaded.art {
         Art::Vector { src, nodes, .. } => retained = retained_bounds(src, nodes, natural),
@@ -2727,8 +2739,8 @@ fn apply(s: &mut Session, read: PlaceRead) -> Result<Value> {
             }
             None => None,
         };
-        let (node, random_blend_refused) = build(d, loaded, link, Some(m))?;
-        vectorcraft_flatten::placed::note_random_blend_refused(&mut warnings, random_blend_refused);
+        let (node, definition_blend_refused) = build(d, loaded, link, Some(m))?;
+        vectorcraft_flatten::placed::note_random_blend_refused(&mut warnings, random_blend_refused || definition_blend_refused);
         let mut node = placed(node, m);
         if let Some((old_image, (_, q, _))) = distorted {
             node = with_corners(node, q).ok_or_else(|| super::xform::distorted_image_error(PLACE, old_image))?;
@@ -3067,15 +3079,17 @@ pub(crate) fn plate_names(blob: &vectorcraft_doc::ImageBlob, warnings: &mut Vec<
 
 /// `l` rendered as a PNG at most `px` (≤ [`MAX_THUMBNAIL`]) pixels on its longer side, base64; an
 /// image that can't be decoded is missing from it, with the note added to `warnings`.
-fn thumbnail_png(l: Loaded, px: f64, warnings: &mut Vec<String>) -> Result<String> {
+fn thumbnail_png(mut l: Loaded, px: f64, warnings: &mut Vec<String>) -> Result<String> {
     let natural = l.natural;
     let mut d = Document::new(natural.width().max(1.0), natural.height().max(1.0));
     let layer = d.layers.first().map(|l| l.id);
-    let (node, _) = build(&mut d, l, None, None)?;
+    let random_blend_refused = l.art.settle_random();
+    let (node, definition_blend_refused) = build(&mut d, l, None, None)?;
     d.insert(layer, 0, node)?;
     let k = px.clamp(1.0, MAX_THUMBNAIL) / natural.width().max(natural.height()).max(1e-9);
     let failed = vectorcraft_render::decode_failures();
     let png = vectorcraft_render::Renderer::new().render_region(&d, natural, k, false).to_png().map_err(EngineError::Other)?;
+    vectorcraft_flatten::placed::note_random_blend_refused(warnings, random_blend_refused || definition_blend_refused);
     warnings.extend(super::rasterfx::undecoded_warning(failed).map(String::from));
     Ok(vectorcraft_format::base64_encode(&png))
 }

@@ -76,7 +76,9 @@ pub(super) fn place(pictures: Pictures, d: &mut Document, runs: &mut [TextRun], 
     let mut art = vec![];
     for Source { loaded, stored, .. } in pictures.art {
         let natural = stored.transform_rect_bbox(loaded.natural);
-        let (node, _) = build(d, placeable(loaded)?, None, None)?;
+        let mut loaded = placeable(loaded)?;
+        loaded.art.settle_random();
+        let (node, _) = build(d, loaded, None, None)?;
         let node = placed(node, stored);
         let (boxes, mut extent) = (d.symbol_boxes(), natural);
         node.walk(&mut |n| {

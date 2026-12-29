@@ -22292,8 +22292,8 @@ one with the values that it takes in the file and `random` off. A blend whose ke
 group of its key objects and steps when they fit the object limit and the blend has no color adjustment of its own.
 Blends in dynamic symbols stay live. Copied definitions share one object limit per resource adoption. Making a placed
 document editable warns once if a blend in the placed art or a copied non-dynamic definition stays live because of the
-limit or a color adjustment. `file.place` without `link` does the same. Expanding an envelope around a placed
-document gives no such warning.
+limit or a color adjustment. `file.place` without `link` does the same, and `action.batch` adds the warning to
+the row of a file that it places. Expanding an envelope around a placed document gives no such warning.
 
 `object.expand` fits the symbols of a file to all the copies it makes of that file together, the steps of blends
 included, and copies for which a symbol draws the same share its definition. The strokes in a symbol's art scale with

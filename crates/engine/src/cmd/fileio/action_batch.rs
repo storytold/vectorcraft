@@ -918,8 +918,8 @@ impl SameDocument {
     /// When the steps played on the document opened for the source file at `path` (`played`: the
     /// file's row), adds its art to the document as a group named after the file. The row then gives
     /// the group's id as `placed`. The file's document is closed without saving it either way.
-    /// `warnings` are those of opening the file.
-    fn place(&self, s: &mut Session, label: &str, path: &str, warnings: &[String], played: Result<Value>) -> Result<Value> {
+    /// `warnings` starts with the file's opening warnings and also collects placement warnings.
+    fn place(&self, s: &mut Session, label: &str, path: &str, warnings: &mut Vec<String>, played: Result<Value>) -> Result<Value> {
         const C: &str = "action.batch";
         let art = played.and_then(|row| {
             let file = s.documents().iter().find(|d| Some(d.uid) == self.source.get());
@@ -935,7 +935,8 @@ impl SameDocument {
         let placed = art.and_then(|(mut row, group)| {
             active?;
             let before = self.still_placed(s.doc()?);
-            let id = crate::cmd::place::add_group(s, label, group, &before, C)?;
+            let (id, random_blend_refused) = crate::cmd::place::add_group(s, label, group, &before, C)?;
+            vectorcraft_flatten::placed::note_random_blend_refused(warnings, random_blend_refused);
             self.placed.borrow_mut().push((id, super::file_name(path)));
             row["placed"] = json!(id.0);
             Ok(row)
@@ -1067,9 +1068,9 @@ fn play_folder(
         let (open, result) = process_one_file(s, &run, &places, path, (&mut picker, pick), guard, &mut written);
         picker.written.extend(written.iter().cloned());
         // A file that stays open shows its own missing links; a placed one is closed, failed or not.
-        let warnings = same.map(|_| open_warnings(&open)).unwrap_or_default();
+        let mut warnings = same.map(|_| open_warnings(&open)).unwrap_or_default();
         let result = match same {
-            Some(same) => same.place(s, run.label, path, &warnings, result),
+            Some(same) => same.place(s, run.label, path, &mut warnings, result),
             None => result,
         };
         let with_warnings = |mut row: Value| {
@@ -3107,7 +3108,7 @@ mod tests {
         let path = path.to_string_lossy();
         s.execute("document.open", &json!({"path": path})).unwrap();
         same.source.set(Some(s.active().unwrap().uid));
-        let row = same.place(s, "Icons", &path, &[], Ok(json!({}))).unwrap();
+        let row = same.place(s, "Icons", &path, &mut vec![], Ok(json!({}))).unwrap();
         vectorcraft_doc::NodeId(row["placed"].as_u64().unwrap())
     }
 
