@@ -5618,6 +5618,9 @@ fn effects_in_a_symbol_keep_a_stroke_of_no_weight_that_draws_with_the_rasterize_
     let mut beside_a_fill = square_at_100();
     beside_a_fill.appearance = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), 0.0).into();
     beside_a_fill.appearance.fill_mut().unwrap().effects.push(offset_10());
+    // An empty group in front is no shape, so the shape that Add makes has the paint of the square.
+    let with_empty_group = Node::group(NodeId(14), vec![Arc::new(beside_a_fill.clone()), Arc::new(Node::group(NodeId(15), vec![]))]);
+    let added = with_effect(with_empty_group, effect("pathfinder.add", serde_json::json!({})));
     let grown = || with_effect(stroked_group(), offset_10());
     let moved_in = |member: Node| Node::group(NodeId(21), vec![Arc::new(member)]);
     let inner = Node::group(NodeId(22), vec![Arc::new(with_effect(instance_of(7, "s"), offset_10()))]);
@@ -5628,6 +5631,7 @@ fn effects_in_a_symbol_keep_a_stroke_of_no_weight_that_draws_with_the_rasterize_
         ("a group's effect", moved_in(grown()), None, on_plane(bare()), on_plane_box(square(90.0, 210.0))),
         ("the stroke's effect", moved_in(own_effect), None, on_plane(bare()), on_plane_box(square(90.0, 210.0))),
         ("the effect of the fill beside it", moved_in(beside_a_fill), None, on_plane(bare()), on_plane_box(square(100.0, 200.0))),
+        ("Add with an empty group", moved_in(added), None, on_plane(bare()), on_plane_box(square(100.0, 200.0))),
         ("the instance's effect", moved_in(grown()), None, with_effect(bare(), offset_10()), square(80.0, 220.0)),
         ("a nested instance", moved_in(grown()), Some(inner), on_plane(instance_of(6, "o")), on_plane_box(square(80.0, 220.0))),
     ];
@@ -5682,34 +5686,62 @@ fn the_opacity_of_a_groups_paint_stays_under_the_rasterize_that_an_instance_adds
     }
 }
 
-/// Trim removes strokes, so a stroke of no weight that the Rasterize of the instance would draw does not
-/// change the shapes it cuts with: the front rectangle, 10 pt larger by the effect of its fill, leaves the
-/// back square 40 pt wide.
+/// The same for the pieces that a Pathfinder effect around that group leaves: Trim keeps its fill, which takes
+/// the Rasterize of the instance's fill, and Outline makes a stroke of it, which takes that of its stroke.
 #[test]
-fn trim_in_a_symbol_cuts_the_same_shapes_with_the_rasterize_of_the_instance() {
+fn the_opacity_of_a_groups_fill_stays_under_the_rasterize_on_the_pieces_of_a_pathfinder_effect() {
+    let second = Node::path(NodeId(2), shapes::rectangle(Rect::new(300.0, 100.0, 400.0, 200.0)), black());
+    let mut group = Node::group(NodeId(13), vec![Arc::new(square_at_100()), Arc::new(second)]);
+    group.appearance = black().into();
+    group.appearance.fill_mut().unwrap().opacity = 0.5;
+    let grown = with_effect(group, offset_10());
+    for (operation, on_fill) in [("pathfinder.trim", true), ("pathfinder.outline", false)] {
+        let cut = Node::group(NodeId(14), vec![Arc::new(grown.clone())]);
+        let symbol = Node::group(NodeId(21), vec![Arc::new(with_effect(cut, effect(operation, serde_json::json!({}))))]);
+        let doc = doc_with_symbols(vec![("s", symbol.clone())]);
+        let mut instance = on_plane(instance_of(6, "s"));
+        instance.appearance = Appearance::basic(Paint::None, Paint::None, 1.0).into();
+        for item in instance.appearance.items.iter_mut().filter(|i| i.is_fill() == on_fill) {
+            item.effects_mut().push(effect("rasterize", serde_json::json!({"background": "white"})));
+        }
+        let art = crate::reshape::as_art(Some(&doc), &instance, Some(&symbol)).unwrap();
+        let (mut faded_rows, mut faded_nodes) = (0, 0);
+        art.walk(&mut |n| {
+            faded_rows += n.appearance.items.iter().filter(|i| draws(i) && i.opacity() < 1.0).count();
+            faded_nodes += usize::from(n.opacity < 1.0);
+        });
+        assert!(faded_rows > 0 && faded_nodes == 0, "{operation}: {faded_rows} fills and strokes, {faded_nodes} objects");
+    }
+}
+
+/// These operations remove the stroke of the front object, so a stroke of no weight that the Rasterize of the
+/// instance would draw does not change the shape it cuts with: the front rectangle, 10 pt larger by the effect
+/// of its fill, leaves a piece of the back square that is 40 pt wide.
+#[test]
+fn operations_in_a_symbol_that_remove_strokes_cut_the_same_shapes_with_the_rasterize_of_the_instance() {
     let mut paint = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 0.0);
     paint.fill_mut().unwrap().effects.push(offset_10());
     let front = Node::path(NodeId(2), shapes::rectangle(Rect::new(150.0, 50.0, 300.0, 250.0)), paint);
     let group = Node::group(NodeId(13), vec![Arc::new(square_at_100()), Arc::new(front)]);
-    let symbol = Node::group(NodeId(21), vec![Arc::new(with_effect(group, effect("pathfinder.trim", serde_json::json!({}))))]);
-    let doc = doc_with_symbols(vec![("s", symbol.clone())]);
     let want = on_plane_box(Rect::new(100.0, 100.0, 140.0, 200.0));
-    for background in ["transparent", "white"] {
-        let mut instance = on_plane(instance_of(6, "s"));
-        instance.appearance = Appearance::basic(Paint::None, Paint::None, 1.0).into();
-        instance.appearance.stroke_mut().unwrap().effects.push(effect("rasterize", serde_json::json!({"background": background})));
-        let art = crate::reshape::as_art(Some(&doc), &instance, Some(&symbol)).unwrap();
-        let mut sides = vec![];
-        art.walk(&mut |n| {
-            if matches!(n.kind, NodeKind::Path { .. }) {
-                sides.extend(n.geometric_bounds().map(|b| (b.x0, b.x1)));
-            }
-        });
-        sides.sort_by(|a, b| a.0.total_cmp(&b.0));
-        assert!(
-            matches!(sides[..], [(left, right), _] if (left - want.x0).abs() < 0.05 && (right - want.x1).abs() < 0.05),
-            "{background}: {sides:?}, not {want:?}"
-        );
+    for operation in ["trim", "hardMix", "softMix", "outline", "subtract"] {
+        let cut = with_effect(group.clone(), effect(&format!("pathfinder.{operation}"), serde_json::json!({})));
+        let symbol = Node::group(NodeId(21), vec![Arc::new(cut)]);
+        let doc = doc_with_symbols(vec![("s", symbol.clone())]);
+        for background in ["transparent", "white"] {
+            let mut instance = on_plane(instance_of(6, "s"));
+            instance.appearance = Appearance::basic(Paint::None, Paint::None, 1.0).into();
+            instance.appearance.stroke_mut().unwrap().effects.push(effect("rasterize", serde_json::json!({"background": background})));
+            let art = crate::reshape::as_art(Some(&doc), &instance, Some(&symbol)).unwrap();
+            let mut sides = vec![];
+            art.walk(&mut |n| {
+                if matches!(n.kind, NodeKind::Path { .. }) {
+                    sides.extend(n.geometric_bounds().map(|b| (b.x0, b.x1)));
+                }
+            });
+            let cut_there = |&(left, right): &(f64, f64)| (left - want.x0).abs() < 0.05 && (right - want.x1).abs() < 0.05;
+            assert!(sides.iter().any(cut_there), "{operation}, {background}: {sides:?}, not {want:?}");
+        }
     }
 }
 

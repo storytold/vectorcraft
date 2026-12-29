@@ -1574,6 +1574,17 @@ fn shaped_leaves(doc: Option<&Document>, lv: Vec<Node>, segments: &mut usize) ->
     lv.into_iter().map(|l| shaped_leaf(doc, l, segments)).collect()
 }
 
+/// [`shaped_leaves`] of one member. A shape mode (`shape_mode`) makes one shape of them with the paint of
+/// the last that has points, which removes the strokes of the others.
+fn shaped_operand(doc: Option<&Document>, lv: Vec<Node>, shape_mode: bool, segments: &mut usize) -> Vec<Node> {
+    let last = lv.iter().rposition(|l| !has_no_points(l)).unwrap_or_default();
+    let shaped = |(i, l): (usize, Node)| {
+        let _removed = (shape_mode && i < last).then(crate::PendingRowEffects::strokes_removed);
+        shaped_leaf(doc, l, segments)
+    };
+    lv.into_iter().enumerate().map(shaped).collect()
+}
+
 /// `l`, one of [`leaves`], as the shape its paint draws ([`shaped_by_paint`]), with its segments
 /// added to `segments`. Once those pass [`PATHFINDER_MAX_SEGMENTS`], the operation does not run and
 /// `l` stays as it is.
@@ -1945,6 +1956,8 @@ fn combined_members(
         return Err(None);
     }
     let (counted, charges) = (CountedArt::now(nodes), RepeaterCharges::now());
+    // The area has the paint of the compound shape and none of the members' strokes.
+    let _removed = crate::PendingRowEffects::strokes_removed();
     let mut all: Vec<Node> = vec![];
     // Each member that has a shape: its operation and how many of the leaves are its.
     let mut members: Vec<(po::BoolOp, usize)> = vec![];
@@ -2528,6 +2541,45 @@ fn in_normal_mode(item: &mut AppearanceItem) {
 /// Does `op` remove the strokes of its members?
 fn removes_strokes(op: PathfinderOp) -> bool {
     matches!(op, PathfinderOp::Trim | PathfinderOp::Merge | PathfinderOp::Crop)
+}
+
+/// How the members of `group` take the effects that a symbol instance around it adds later, when one of its
+/// Pathfinder effects does not keep their strokes: Trim, Merge, Crop, Hard Mix and Soft Mix remove them,
+/// and Outline makes its own ([`crate::PendingRowEffects`]).
+fn pending_in_operations(group: &Node) -> Option<crate::PendingRowEffects> {
+    let ops = || group.appearance.effects.iter().filter(|e| e.visible).filter_map(|e| op_of(&e.id));
+    if ops().any(|op| op == PathfinderOp::Outline) {
+        return Some(crate::PendingRowEffects::outlined());
+    }
+    if ops().any(|op| removes_strokes(op) || matches!(op, PathfinderOp::HardMix | PathfinderOp::SoftMix)) {
+        return crate::PendingRowEffects::strokes_removed();
+    }
+    None
+}
+
+/// The place in `stack`, back to front, of the member whose paint the result of shape mode `op` has: the
+/// back one for Minus Front, and the front one for the others. The strokes of the other members are
+/// removed. Members that hold no shape, such as an image or an empty group, do not count. `None` for an
+/// operation that is no shape mode.
+fn painting_member(op: PathfinderOp, stack: &[Arc<Node>]) -> Option<usize> {
+    match op {
+        PathfinderOp::MinusFront => stack.iter().position(|c| holds_shape(c)),
+        _ if is_shape_mode(op) => stack.iter().rposition(|c| holds_shape(c)),
+        _ => None,
+    }
+}
+
+/// Can `n` give an operation a shape, by what it holds before its effects run?
+fn holds_shape(n: &Node) -> bool {
+    if adds_no_shape(n) {
+        return false;
+    }
+    match &n.kind {
+        NodeKind::Path { guide: true, .. } | NodeKind::Image(_) => false,
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => !has_no_points(n),
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().any(|c| holds_shape(c)),
+        _ => true,
+    }
 }
 
 /// `leaves`, the shapes Trim, Merge or Crop takes from one member, without their strokes: these three
@@ -3138,8 +3190,7 @@ fn pathfinder_pieces(
     let effects = || group.appearance.effects.iter().filter(|e| e.visible);
     // The operations that keep a clipping path only for its fills tell its strokes apart as well.
     let _marked = effects().any(|e| op_of(&e.id).is_some_and(|op| !is_shape_mode(op))).then(crate::reshape::ShapeSources::mark);
-    // A stroke that an operation removes takes no effects of an instance around it.
-    let _pending = effects().any(|e| op_of(&e.id).is_some_and(removes_strokes)).then(crate::PendingRowEffects::leave);
+    let _pending = pending_in_operations(group);
     for (at, e) in effects().enumerate() {
         let mixes = |e: &Effect| matches!(op_of(&e.id), Some(PathfinderOp::HardMix | PathfinderOp::SoftMix));
         let _mixing = Mixing::enter(effects().skip(at).any(mixes));
@@ -3194,10 +3245,13 @@ fn pathfinder_pieces(
         // What Crop crops to when the object in front is a clip group: the region of its clipping path, so
         // that the art the clip group shows stays.
         let mut crop_region: Option<Node> = None;
+        let painted_as = painting_member(op, &stack);
         // The leaves of each member, and their places in the order of the objects.
         let (mut all, mut orders): (Vec<Vec<Node>>, Vec<Vec<usize>>) = stack
             .iter()
-            .map(|c| {
+            .enumerate()
+            .map(|(k, c)| {
+                let _removed = painted_as.filter(|&at| at != k).and_then(|_| crate::PendingRowEffects::strokes_removed());
                 let mut lv = vec![];
                 operand_leaves(doc, c, hook, nodes, Some(&paint), &mut lv);
                 clipped::drop_unfilled(&paint, &mut lv);
@@ -3206,7 +3260,7 @@ fn pathfinder_pieces(
                 if region.is_some() || order.iter().zip(&lv).any(|(&at, l)| at > 0 && shows_shape(l)) {
                     crop_region = region;
                 }
-                (shaped_leaves(doc, lv, &mut segments), order)
+                (shaped_operand(doc, lv, shape_mode, &mut segments), order)
             })
             .unzip();
         let raised = if depends_on_order(op, all.iter().flatten().filter(|l| !has_no_points(l))) {
