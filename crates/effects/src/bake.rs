@@ -203,6 +203,11 @@ thread_local! {
     /// Inside [`keeping_failed_outlines`]: a live object with a stroke too complex to outline
     /// completely stays live.
     static KEEP_FAILED_OUTLINES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether [`bake_blend_steps`] has made the steps of a blend in the bake that [`copies::counted`] runs.
+    static STEPS_BAKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether [`bake_blend_steps`] refuses every blend it would make the steps of, because the copies in
+    /// the object that is baked don't fit with those steps ([`copies::counted`]).
+    static KEYS_ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Inside [`keeping_spot_blends`]: blends between different spot colors stay live.
     static KEEP_SPOT_BLENDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// While the outermost [`bake_document`] or [`bake_art`] runs: the objects that the distorted
@@ -576,7 +581,8 @@ pub fn art_left_out() -> u64 {
 }
 
 /// How many blends with a key that baking changes this thread has baked key by key because
-/// generating their steps would exceed the object or depth limit. An export compares the count
+/// generating their steps would exceed the object limit, the depth limit or the limit on the anchors of
+/// copies ([`with_copied_anchor_limit`]). An export compares the count
 /// before and after it bakes ([`BLEND_STEPS_LEFT_OUT`]). Hidden ones are not counted.
 pub fn blend_steps_left_out() -> u64 {
     BLEND_STEPS_LOST.with_borrow(|lost| lost.count)
@@ -1086,7 +1092,8 @@ fn refund_discarded_steps(symbol_objects: usize, shared: Option<usize>, hidden: 
 /// objects, a blend whose steps stay as they are or that a caller keeps live
 /// ([`keeping_spot_blends`]), a blend at 0% opacity or in an object that is, unless a blend around it
 /// can show it, and inside an object the export leaves out ([`UNWRITTEN`]). `Err` when the generation,
-/// symbol art or depth limits refuse the attempt, or it has a stroke too complex to outline that a
+/// symbol art, copied anchor or depth limits refuse the attempt, when the copies of the object around it
+/// don't fit with its steps ([`KEYS_ALONE`]), or when it has a stroke too complex to outline that a
 /// caller reports ([`keeping_failed_outlines`]). An outer attempt stops when its baked members
 /// or a nested blend's steps exceed its generation room. The writer then blends the keys baked
 /// one by one, and a blend that shows and does not fit is counted ([`blend_steps_left_out`]). A
@@ -1116,6 +1123,11 @@ fn bake_blend_steps(d: &mut Document, n: &Node, place: Place, faces: bool) -> Re
             BLEND_STEPS_LOST.with_borrow_mut(|lost| lost.add(id));
         }
     };
+    if KEYS_ALONE.get() {
+        crate::note_incomplete_effect();
+        count_lost();
+        return Err(RepeaterRefused);
+    }
     let images = copies::ImageAdditions::start(d);
     // The mask art of a discarded attempt can use the images that it takes back.
     let _masks = FreshMasks::enter();
@@ -1155,6 +1167,7 @@ fn bake_blend_steps(d: &mut Document, n: &Node, place: Place, faces: bool) -> Re
             count_lost();
         }
         blend_losses.keep = true;
+        STEPS_BAKED.set(STEPS_BAKED.get() || baked.is_some());
         return Ok(baked);
     }
     let placed_objects = PLACED_NODES.get().saturating_sub(placed).saturating_add(DROPPED_NODES.get().saturating_sub(dropped));
@@ -4410,7 +4423,11 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
                                 crate::reshape::drop_attributes(&mut copy);
                                 Arc::new(copy)
                             });
-                            Some(crate::reshape::with_attributes(Node::group(c.id, copies.collect()), c))
+                            let mut group = Node::group(c.id, copies.collect());
+                            // One element: inside a knockout group the copies never knock each other out, and
+                            // the group is written with the attributes of the type.
+                            group.knockout = Knockout::Off;
+                            Some(crate::reshape::with_attributes(group, c))
                         }
                     }
                 }

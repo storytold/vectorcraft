@@ -156,6 +156,7 @@ pub use reshape::FittedGradients;
 pub use reshape::builds_solid;
 pub use reshape::clear_clipping_text_paint;
 pub use reshape::inline_graphics_held;
+pub use reshape::type_path_draws;
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, TypeRowLayout, add_instance_row_effects, add_instance_row_effects_to_parts,
     art_stage_maps, canvas_art, clip_region_path, clipping_text_outline, clipping_text_runs, clipping_type_art, container_outer_effects,
