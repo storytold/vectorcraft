@@ -62,6 +62,13 @@ fn a_filter_blurs_when_a_blur_reaches_its_result() {
         (r#"<feGaussianBlur stdDeviation="4" result="b"/><feFlood/><feComposite in2="b" operator="in"/>"#, true),
         (r#"<feGaussianBlur stdDeviation="4" result="b"/><feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="b"/></feMerge>"#, true),
         (r#"<feGaussianBlur stdDeviation="4" result="b"/><feMerge><feMergeNode in="SourceGraphic"/></feMerge>"#, false),
+        // usvg stops at an element whose subregion has no size, so the one before it gives the result.
+        (r#"<feFlood/><feOffset width="0"/><feGaussianBlur stdDeviation="4"/>"#, false),
+        (r#"<feFlood/><feMergeNode height="0%"/><feGaussianBlur stdDeviation="4"/>"#, false),
+        (r#"<feFlood/><feGaussianBlur x="1" width="-2" stdDeviation="4"/>"#, false),
+        (r#"<feGaussianBlur stdDeviation="4"/><feFlood width="0"/>"#, true),
+        (r#"<feFlood/><feOffset width="50%"/><feGaussianBlur stdDeviation="4"/>"#, true),
+        (r#"<feFlood/><feOffset x="1000" width="0.001%"/><feGaussianBlur stdDeviation="4"/>"#, true),
     ] {
         let f = filter(json!({ "xml": format!(r#"<filter id="f">{primitives}</filter>"#) }));
         assert_eq!(f.blurs(), blurs, "{primitives}");
@@ -1060,6 +1067,7 @@ fn input_only_primitives_keep_clear_input_clear() {
         r#"<feDropShadow flood-color="red"/>"#,
         r#"<feBlend in="SourceGraphic" in2="SourceGraphic" mode="multiply"/>"#,
         r#"<feDisplacementMap in="SourceGraphic" in2="SourceGraphic" scale="2"/>"#,
+        r#"<feOffset dx="1"/><feOffset width="0"/><feFlood/>"#,
     ] {
         let f = filter(json!({"xml": format!(r#"<filter id="f">{primitives}</filter>"#)}));
         assert!(f.needs_input(), "{primitives}");

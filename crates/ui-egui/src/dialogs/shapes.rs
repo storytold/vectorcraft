@@ -27,7 +27,9 @@ use vectorcraft_color::Paint;
 
 use super::form;
 use super::host::{HeldOk, open_held};
-use super::tool_options::{KeptSwitch, length_of, reference_index, reference_param, set_changed_options, set_length, set_options};
+use super::tool_options::{
+    KeptSwitch, ToolRows, kept_value, length_of, reference_index, reference_param, set_length, set_options, set_options_and_kept,
+};
 use crate::VectorcraftApp;
 use crate::canvas::rulers::general_lengths;
 
@@ -158,11 +160,71 @@ fn build(
     (dialog, Box::new(ok))
 }
 
-/// The values the `kind` dialog opens with: the tool's options (and General › Corner Radius for the Rounded
-/// Rectangle, and the preference of its [`KeptSwitch`]), as numbers in points. A key with no value is left out, so its
-/// row opens on its default. `tool_options` for the tool's Tool Options: the Ellipse's have no size.
+/// The option rows of `tool`, one of [`OPTION_TOOLS`], for a panel section, with their current values. They are the rows
+/// of its Tool Options without the arc's picture. A count outside the range the tool takes is set to the nearest limit.
+pub(crate) fn rows(app: &vectorcraft_ui_dialogs::VectorcraftApp, tool: &str) -> ToolRows {
+    let mut values = saved_values(app, tool, true);
+    if let Some((field, on)) = kept_value(app, tool) {
+        values.insert(field.into(), json!(on));
+    }
+    let mut params = shape_params(tool, &values, general_lengths(app), true);
+    params.retain(|row| row.key != "preview");
+    // Short captions, so that the arc's two lengths fit on one line of a panel.
+    let axis = |text| Label::from(crate::i18n::tr_ctx(crate::i18n::current(), "axis", text));
+    for row in &mut params {
+        match row.key.as_str() {
+            "lengthX" => row.label = axis("X Axis"),
+            "lengthY" => row.label = axis("Y Axis"),
+            _ => {}
+        }
+        if let ParamKind::Int { default, .. } = row.kind {
+            let (least, most) = if row.key == "anchors" { (2, 1000) } else { (0, 999) };
+            row.kind = ParamKind::int(Some(least), Some(most), default);
+        }
+    }
+    let fields = form::fields_of(&params, &values);
+    ToolRows::new(params, fields, save_rows)
+}
+
+/// Sets the options of `tool` that the `changed` values of its [`rows`] stand for, and its switch that is a preference.
+fn save_rows(app: &mut vectorcraft_ui_dialogs::VectorcraftApp, tool: &str, changed: Map<String, Value>) -> Result<(), String> {
+    let ToolRows { params, mut fields, .. } = rows(app, tool);
+    let opened = option_values(tool, &fields).unwrap_or_default();
+    for (key, value) in form::fields_of(&params, &changed).iter() {
+        fields.set(key, value.clone());
+    }
+    let options = option_values(tool, &fields).unwrap_or_default();
+    let mut values = changed_options(tool, &opened, &fields, options);
+    if let Some((field, _)) = kept_value(app, tool)
+        && let Some(on) = changed.get(field)
+    {
+        values.insert(field.into(), on.clone());
+    }
+    set_options_and_kept(app, tool, values)
+}
+
+/// The `options` that `fields` give for `tool`, without the ones that are the same in `opened`. A negative line length
+/// turns the angle too ([`line_length_angle`]), so the length and the angle are both kept then.
+fn changed_options(tool: &str, opened: &Map<String, Value>, fields: &DialogFields, mut options: Map<String, Value>) -> Map<String, Value> {
+    let turned = tool == "lineSegment" && length_of(fields, "length", 100.0) < 0.0;
+    options.retain(|key, value| (turned && matches!(key.as_str(), "length" | "angle")) || opened.get(key) != Some(value));
+    options
+}
+
+/// The values the `kind` dialog opens with: the [`saved_values`] and the preference of its [`KeptSwitch`].
 fn start_values(app: &VectorcraftApp, kind: &str, tool_options: bool) -> Map<String, Value> {
-    let o = app.session.tool_options_of(kind);
+    let mut values = saved_values(app, kind, tool_options);
+    if let Some(switch) = KeptSwitch::of(app, kind) {
+        switch.start(&mut values);
+    }
+    values
+}
+
+/// The tool's options (and General › Corner Radius for the Rounded Rectangle) as the rows of the `kind` dialog hold them,
+/// as numbers in points. A key with no value is left out, so its row opens on its default. `tool_options` for the tool's
+/// Tool Options: the Ellipse's have no size.
+fn saved_values(app: &vectorcraft_ui_dialogs::VectorcraftApp, kind: &str, tool_options: bool) -> Map<String, Value> {
+    let o = app.session().tool_options_of(kind);
     let kept = |key: &str, default: Value| o.get(key).cloned().unwrap_or(default);
     let size = |key: &str, default: f64| json!(o.get(key).and_then(Value::as_f64).filter(|n| n.is_finite()).unwrap_or(default));
     let flag = |key: &str, default: bool| o.get(key).and_then(Value::as_bool).unwrap_or(default);
@@ -171,7 +233,7 @@ fn start_values(app: &VectorcraftApp, kind: &str, tool_options: bool) -> Map<Str
         "ellipse" if tool_options => json!({"anchors": kept("anchors", Value::Null)}),
         "ellipse" => json!({"width": 100.0, "height": 100.0, "anchors": kept("anchors", Value::Null)}),
         // The radius starts at General › Corner Radius, which OK sets to the radius typed.
-        "roundedRectangle" => json!({"width": 100.0, "height": 100.0, "radius": app.session.prefs.corner_radius}),
+        "roundedRectangle" => json!({"width": 100.0, "height": 100.0, "radius": app.session().prefs.corner_radius}),
         "polygon" => json!({"radius": 50.0, "sides": kept("sides", Value::Null), "sizeByEdge": false, "edgeLength": 50.0}),
         "star" => json!({"radius1": 50.0, "radius2": 25.0, "points": kept("points", Value::Null), "sizeByEdge": false, "edgeLength": 50.0}),
         "lineSegment" => json!({
@@ -209,9 +271,6 @@ fn start_values(app: &VectorcraftApp, kind: &str, tool_options: bool) -> Map<Str
     // A click's dialog has no row for the switch, and OK would set the tool's back to the value kept here.
     if tool_options && matches!(kind, "lineSegment" | "arc") {
         values.insert("join".into(), json!(flag("join", false)));
-    }
-    if let Some(switch) = KeptSwitch::of(app, kind) {
-        switch.start(&mut values);
     }
     values
 }
@@ -682,12 +741,8 @@ fn confirm(
     let Some(document) = fields.text(CLICK_DOCUMENT) else {
         return match options {
             Some(options) if OPTION_TOOLS.contains(&kind) => {
-                let mut opened = opened.clone();
-                // A negative length turns the angle too ([`line_length_angle`]): the two are set together.
-                if kind == "lineSegment" && length_of(fields, "length", 100.0) < 0.0 {
-                    opened.retain(|key, _| !matches!(key.as_str(), "length" | "angle"));
-                }
-                set_changed_options(app, kind, &opened, options)
+                let changed = changed_options(kind, opened, fields, options);
+                if changed.is_empty() { Ok(()) } else { set_options(app, kind, changed) }
             }
             _ => Err(format!("the {kind} tool has no options")),
         };

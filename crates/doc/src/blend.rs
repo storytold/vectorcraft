@@ -165,6 +165,18 @@ fn link_in(stops: &[GradientStop], curve: MidpointCurve, t: f32) -> (Option<Stri
 /// where either gradient steps there: two of its stops at the same offset).
 const STEP: f32 = 1e-4;
 
+/// [`Gradient::sample_keep_model`], with the colors of the stops as they are at the stops and between two
+/// of one color, as in [`Gradient::expanded_stops`]. A mix through OKLab rounds their numbers, and a plate
+/// without ink would no longer be exactly blank there.
+fn sample_exactly(g: &Gradient, t: f32) -> (Color, f32) {
+    g.sample_with(t, |a, b, v| match g.method {
+        _ if v <= 0.0 || a == b => *a,
+        _ if v >= 1.0 => *b,
+        GradientMethod::Classic => a.lerp_keep_model(b, v),
+        method => method.mix(a, b, v),
+    })
+}
+
 /// `g` with its stops at `offsets`, each painting what `g` paints there (midpoints centred). An
 /// offset given twice is a step: the second stop paints what `g` steps to there (the last of its
 /// stops at one offset within [`STEP`] of it), or what it paints there when it does not step.
@@ -182,7 +194,7 @@ fn resample_stops(g: &Gradient, offsets: &[f32]) -> Gradient {
                     GradientStop { opacity: s.opacity, swatch: s.swatch.clone(), tint: s.tint, plates: s.plates, ..GradientStop::new(o, s.color) }
                 }
                 None => {
-                    let (color, opacity) = g.sample_keep_model(o);
+                    let (color, opacity) = sample_exactly(g, o);
                     let (swatch, tint, plates) = link_at(g, o);
                     GradientStop { opacity, swatch, tint, plates, ..GradientStop::new(o, color) }
                 }
@@ -297,15 +309,19 @@ fn needs_boxes(p: &Paint) -> bool {
 
 /// `free`, a freeform gradient on box `from`, as a gradient `of` another kind on box `on` paints:
 /// its points at the same places relative to `on`, each in the color `of` has there. `None` when
-/// `of` has no color at a place ([`GradientPaint::colors_at`]).
+/// `of` has no color at a place (as [`GradientPaint::colors_at`]).
 fn freeform_like(of: &GradientPaint, on: Rect, free: &GradientPaint, from: Rect) -> Option<GradientPaint> {
     let mut out = free.clone();
     out.refit(from, on);
     out.swatch = None;
     let mut points = out.freeform.take()?;
-    let places: Vec<Point> = points.points.iter().map(|p| p.at).collect();
-    for (p, (color, opacity)) in points.points.iter_mut().zip(of.colors_at(on, &places)?) {
-        (p.color, p.opacity) = (color, opacity);
+    let g = &of.gradient;
+    if matches!(g.kind, GradientKind::Freeform | GradientKind::Contour) || g.stops.is_empty() {
+        return None;
+    }
+    let (geom, spread) = (of.resolve(on), g.spreader());
+    for p in &mut points.points {
+        (p.color, p.opacity) = sample_exactly(g, spread(geom.param_at(g.kind, p.at)) as f32);
     }
     out.set_freeform(points);
     Some(out)
@@ -505,6 +521,50 @@ fn lerp_paint_on(a: &Paint, b: &Paint, t: f32, boxes: Option<&StepBoxes>) -> Pai
         (Paint::Gradient(g), Paint::Solid { color, swatch, tint }) => against_solid(color, swatch, *tint, g, Side::A),
         _ => nearer_paint(a, b, t, boxes),
     }
+}
+
+/// `paint` without ink: its colors, stops and freeform points paper white.
+fn paper_like(paint: &Paint) -> Paint {
+    let paper = Color::Gray { k: 0.0 };
+    match paint {
+        Paint::Gradient(g) => {
+            let mut g = g.clone();
+            g.swatch = None;
+            for s in &mut g.gradient.stops {
+                (s.color, s.swatch, s.tint, s.plates) = (paper, None, 1.0, None);
+            }
+            g.freeform.iter_mut().flat_map(|f| &mut f.points).for_each(|p| p.color = paper);
+            Paint::Gradient(g)
+        }
+        Paint::None => Paint::None,
+        Paint::Solid { .. } | Paint::Pattern { .. } => Paint::solid(paper),
+    }
+}
+
+/// Whether `paint` is paper white all over, as [`paper_like`] makes one.
+fn is_paper(paint: &Paint) -> bool {
+    let paper = |c: &Color| matches!(c, Color::Gray { k } if *k <= 0.0);
+    match paint {
+        Paint::Solid { color, .. } => paper(color),
+        Paint::Gradient(g) => g.gradient.stops.iter().all(|s| paper(&s.color)) && g.freeform.iter().flat_map(|f| &f.points).all(|p| paper(&p.color)),
+        Paint::None | Paint::Pattern { .. } => false,
+    }
+}
+
+/// The paint of a step between two rows of the keys, each given by its paint and its plate source,
+/// as `mix` mixes the paints. A separation plate clears an overprinting paint without any of its ink,
+/// which would leave the other key's ink at full strength on half of the steps. Such a paint counts as 0%
+/// of the ink against one that prints. Against one that prints none either, the steps switch halfway
+/// between clearing and knocking out, and a step without ink next to a cleared key is cleared too.
+fn mix_on_plate(a: (&Paint, Option<&Paint>), b: (&Paint, Option<&Paint>), mix: impl FnOnce(&Paint, &Paint) -> Paint) -> Paint {
+    let cleared = |(paint, source): (&Paint, Option<&Paint>)| source.filter(|_| paint.is_none()).map(paper_like);
+    let prints = |paint: &Paint| !paint.is_none() && !is_paper(paint);
+    let mixed = match (cleared(a), cleared(b)) {
+        (Some(paper), None) if prints(b.0) => mix(&paper, b.0),
+        (None, Some(paper)) if prints(a.0) => mix(a.0, &paper),
+        _ => return mix(a.0, b.0),
+    };
+    if is_paper(&mixed) { Paint::None } else { mixed }
 }
 
 /// For a step at `t` strictly between the keys, the side of a pair of paints that draws a color or
@@ -1046,7 +1106,9 @@ fn lerp_stroke(
     let in_box = |s: &StrokeLayer| s.gradient_mode == StrokeGradientMode::Within;
     let boxes = boxes.map(|boxes| StepBoxes { in_box: (in_box(x), in_box(y)), ..*boxes });
     let widths = (x.width, y.width);
-    o.paint = lerp_stroke_paint(&x.paint, &y.paint, tf, boxes.as_ref(), widths, o.width);
+    let sources = (x.plate_source.as_deref(), y.plate_source.as_deref());
+    let mix = |a: &Paint, b: &Paint| lerp_stroke_paint(a, b, tf, boxes.as_ref(), widths, o.width);
+    o.paint = mix_on_plate((&x.paint, sources.0), (&y.paint, sources.1), mix);
     o.plate_source = if x.plate_source.is_some() || y.plate_source.is_some() {
         let a = x.plate_source.as_deref().unwrap_or(&x.paint);
         let b = y.plate_source.as_deref().unwrap_or(&y.paint);
@@ -1518,7 +1580,7 @@ fn ring_appearance(a: &Appearance, b: &Appearance, fill_side: Side, full: f64, t
             paint
         };
         o.width = width;
-        o.paint = paint_on_ring(&fill.paint, &own.paint);
+        o.paint = mix_on_plate((&fill.paint, fill.plate_source.as_deref()), (&own.paint, own.plate_source.as_deref()), paint_on_ring);
         o.plate_source =
             (fill.plate_source.is_some() || own.plate_source.is_some()).then(|| Box::new(paint_on_ring(fill_source(fill), source_paint(&own))));
         o.opacity = opacity;
@@ -1785,7 +1847,8 @@ fn lerp_matching_fill(o: &mut crate::FillLayer, x: &crate::FillLayer, y: &crate:
             }
         }
         None => {
-            o.paint = lerp_paint_on(&x.paint, &y.paint, tf, boxes);
+            let (a, b) = ((&x.paint, x.plate_source.as_deref()), (&y.paint, y.plate_source.as_deref()));
+            o.paint = mix_on_plate(a, b, |a, b| lerp_paint_on(a, b, tf, boxes));
             o.opacity = lerp_f32(x.opacity, y.opacity, tf);
             if let Some(source) = lerp_fill_source(x, y, tf, boxes) {
                 o.plate_source = Some(source);
@@ -1801,7 +1864,9 @@ fn lerp_unmatched_fill(out: &mut Appearance, a: &Appearance, b: &Appearance, t: 
     let (fa, fb) = (a.fill_paint(), b.fill_paint());
     let drawn = !(fa.is_none() && fb.is_none());
     if drawn {
-        out.set_fill(lerp_paint_on(&fa, &fb, t, boxes));
+        let source = |ap: &Appearance| ap.fill().and_then(|f| f.plate_source.as_deref().cloned());
+        let (ga, gb) = (source(a), source(b));
+        out.set_fill(mix_on_plate((&fa, ga.as_ref()), (&fb, gb.as_ref()), |a, b| lerp_paint_on(a, b, t, boxes)));
     }
     if let (Some(f), Some(x), Some(y)) = (out.fill_mut(), a.fill(), b.fill()) {
         if drawn {
@@ -1855,14 +1920,18 @@ fn lerp_unmatched_stroke(
         None => {}
     }
     if !(sa.is_none() && sb.is_none()) {
-        let widths = (a.stroke_width(), b.stroke_width());
+        // A stroke that a separation plate cleared keeps its width, as on the other plates.
+        let width = |ap: &Appearance| ap.stroke().filter(|s| !source_paint(s).is_none()).map_or(0.0, |s| s.width);
+        let widths = (width(a), width(b));
         let w = lerp_f64(widths.0, widths.1, t);
         if let (Some(s), Some(x), Some(y)) = (out.stroke_mut(), a.stroke(), b.stroke()) {
             s.width = w;
             lerp_stroke(s, x, y, t, closure, (profile, fractions), boxes);
             return true;
         } else {
-            out.set_stroke(lerp_stroke_paint(&sa, &sb, tf, boxes, widths, w));
+            let source = |ap: &Appearance| ap.stroke().and_then(|s| s.plate_source.as_deref().cloned());
+            let (ga, gb) = (source(a), source(b));
+            out.set_stroke(mix_on_plate((&sa, ga.as_ref()), (&sb, gb.as_ref()), |a, b| lerp_stroke_paint(a, b, tf, boxes, widths, w)));
             if let Some(s) = out.stroke_mut() {
                 s.width = w;
             }
@@ -6472,7 +6541,8 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
                 r.style.fill_source_inks = from.fill_source_inks.clone();
             }
             None => {
-                r.style.fill = lerp_paint_on(&sx.fill, &sy.fill, tf, boxes.as_ref());
+                let (a, b) = ((&sx.fill, sx.fill_plate_source.as_deref()), (&sy.fill, sy.fill_plate_source.as_deref()));
+                r.style.fill = mix_on_plate(a, b, |a, b| lerp_paint_on(a, b, tf, boxes.as_ref()));
                 lerp_run_source(
                     &mut r.style.fill_plate_source,
                     sx.fill_plate_source.as_deref(),
@@ -6513,7 +6583,8 @@ fn lerp_text(o: &mut TextObject, x: &TextObject, y: &TextObject, t: f64, tc: f64
             None => {
                 r.style.stroke_width = lerp_f64(sx.stroke_width, sy.stroke_width, t);
                 let boxes = boxes.map(|boxes| boxes.strokes(sx.stroke_width, sy.stroke_width, r.style.stroke_width));
-                r.style.stroke = lerp_paint_on(&sx.stroke, &sy.stroke, tf, boxes.as_ref());
+                let (a, b) = ((&sx.stroke, sx.stroke_plate_source.as_deref()), (&sy.stroke, sy.stroke_plate_source.as_deref()));
+                r.style.stroke = mix_on_plate(a, b, |a, b| lerp_paint_on(a, b, tf, boxes.as_ref()));
                 lerp_run_source(
                     &mut r.style.stroke_plate_source,
                     sx.stroke_plate_source.as_deref(),
@@ -6836,15 +6907,24 @@ fn color_steps(d: f64, ba: Rect, bb: Rect, scale: f64) -> usize {
 /// The length Specified Distance divides into steps between keys `i` and `i + 1`, `a` and `b`: the
 /// arc length between them along a spine the blend stores, and otherwise the distance between their
 /// corresponding edges ([`edges_apart`]), which is also taken where a stored spine has no length
-/// between them. With `turned`, the most it can be once the blend is turned by any angle.
-fn spaced_length(a: &Node, b: &Node, i: usize, spec: &BlendSpec, rail: Option<&Rail>, turned: bool) -> f64 {
-    let edges = if turned { edges_apart_turned } else { edges_apart };
-    spacing_spine_length(i, spec, rail).unwrap_or_else(|| edges(a, b))
+/// between them. With `placed`, the scale the blend is placed at, it is the most the length can be once the
+/// blend is turned by any angle and scaled by `placed` or less; it is not scaled.
+fn spaced_length(a: &Node, b: &Node, i: usize, spec: &BlendSpec, rail: Option<&Rail>, placed: Option<f64>) -> f64 {
+    let along = length_along(i, spec, rail);
+    match placed {
+        Some(scale) => along.unwrap_or(0.0).max(edges_apart_turned(a, b) * edges_share(along, scale)),
+        None => along.filter(|l| *l > NO_SPAN).unwrap_or_else(|| edges_apart(a, b)),
+    }
 }
 
-/// The stored spine length used for spacing, if the span has length.
-fn spacing_spine_length(i: usize, spec: &BlendSpec, rail: Option<&Rail>) -> Option<f64> {
-    length_along(i, spec, rail).filter(|l| *l > 1e-9)
+/// The longest arc length between two keys along a stored spine, in points, that counts as none.
+const NO_SPAN: f64 = 1e-9;
+
+/// How much of the distance between the edges of two keys, `along` apart on a stored spine, can space a blend
+/// scaled by `scale` or less: all of it where the spine has no length at `scale`, and otherwise the part that
+/// is left at the largest scale at which it has none.
+fn edges_share(along: Option<f64>, scale: f64) -> f64 {
+    along.map(|l| l * scale).filter(|l| *l > NO_SPAN).map_or(1.0, |l| NO_SPAN / l)
 }
 
 /// The arc length between keys `i` and `i + 1` along the spine the blend stores, 0 when that has no
@@ -8019,7 +8099,7 @@ fn requested_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>, pl
                 }
                 _ => {
                     let by_length = matches!(spec.spacing, BlendSpacing::Distance(_));
-                    let len = if by_length { spaced_length(a, b, i, spec, rail, placed.is_some()) } else { 0.0 };
+                    let len = if by_length { spaced_length(a, b, i, spec, rail, placed) } else { 0.0 };
                     blend_step_count_with_rings(a, b, spec.spacing, len, spec.rings, scale)
                 }
             },
@@ -8535,27 +8615,34 @@ pub fn blend_steps(keys: &[Arc<Node>], spec: &BlendSpec) -> Vec<usize> {
 }
 
 /// [`blend_steps`] of the blend scaled by `scale`, a positive number, with as many steps of a
-/// Specified Distance as it can make at any rotation. The scale changes the lengths used for spacing
-/// without resizing the keys. Where the blend or one in its keys has steps that turning changes, the
+/// Specified Distance as it can make at any rotation and at that scale or a smaller one, where a stored
+/// spine can be left without length. The scale changes the lengths used for spacing without resizing the
+/// keys. Where the blend or one in its keys has steps that turning or a smaller scale changes so, the
 /// counts are not lowered to [`MAX_BLEND_STEPS`] in all: a pair estimated too high would lower the
 /// others below what they make.
 pub fn blend_steps_at(keys: &[Arc<Node>], spec: &BlendSpec, scale: f64) -> Vec<usize> {
     let rail = Rail::new(keys, spec);
-    if turning_changes_steps(keys, spec, rail.as_ref()) {
+    if placing_changes_steps(keys, spec, rail.as_ref(), scale) {
         return requested_steps(keys, spec, rail.as_ref(), Some(scale));
     }
     StepCount { placed: Some(scale), ..StepCount::default() }.blend(keys, spec, rail.as_ref(), |_, _| ()).0
 }
 
-/// Whether turning a blend can change how far apart the edges are that Specified Distance measures,
-/// in the blend itself or in one in its keys.
-fn turning_changes_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>) -> bool {
+/// Whether [`spaced_length`] can ask for more steps than a blend scaled by `scale` makes, in the blend
+/// itself or in one in its keys: where the distance between the edges of two keys counts, and turning
+/// changes it or it counts only at a smaller scale.
+fn placing_changes_steps(keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>, scale: f64) -> bool {
+    // Members whose boxes share nothing as they are can share a box when they turn.
+    let turning_changes =
+        |a: &Node, b: &Node| TurnedKeys::new(a, b).is_some_and(|turned| turned.residual != Some(0.0) || compared_bounds(a, b).is_none());
     let changes = |keys: &[Arc<Node>], spec: &BlendSpec, rail: Option<&Rail>| {
         matches!(spec.spacing, BlendSpacing::Distance(_))
             && keys.iter().zip(keys.iter().skip(1)).enumerate().any(|(i, (a, b))| {
-                spacing_spine_length(i, spec, rail).is_none()
-                    // Members whose boxes share nothing as they are can share a box when they turn.
-                    && TurnedKeys::new(a, b).is_some_and(|turned| turned.residual != Some(0.0) || compared_bounds(a, b).is_none())
+                let Some(along) = length_along(i, spec, rail).filter(|l| edges_share(Some(*l), scale) < 1.0) else {
+                    return turning_changes(a, b);
+                };
+                let steps = |len: f64| blend_step_count_with_rings(a, b, spec.spacing, len, spec.rings, scale);
+                steps(along) < steps(spaced_length(a, b, i, spec, rail, Some(scale)))
             })
     };
     changes(keys, spec, rail)
@@ -10624,7 +10711,8 @@ mod tests {
         let plate = plate.appearance.stroke().expect("the plate has a ring");
         assert_eq!((plate.width, plate.align), (composite.width, composite.align));
         assert_eq!(plate.align, StrokeAlign::Inside);
-        assert_eq!(plate.paint, blue);
+        let paper = Paint::solid(Color::gray(0.0));
+        assert_eq!(plate.paint, lerp_paint(&paper, &blue, 0.75), "the fill's plate has none of its ink");
         assert_eq!(plate.plate_source.as_deref(), Some(&composite.paint));
         assert!(composite.paint != red && composite.paint != blue);
     }
@@ -15841,6 +15929,39 @@ mod tests {
         assert_eq!(blend_steps_at(&keys, &spec, 2.0), [19]);
     }
 
+    /// A stored spine that has no length left once the blend is scaled gives way to the distance between
+    /// the edges of the keys, as it does in a blend that was scaled. A larger scale, which the size of a copy
+    /// is rounded up to, counts no fewer steps.
+    #[test]
+    fn a_placed_blend_ignores_a_spine_that_its_scale_leaves_without_length() {
+        let [square, _] = square_and_diamond_keys();
+        let mut smaller = square.clone();
+        smaller.transform(Affine::scale(0.6), false);
+        let keys = [square, smaller];
+        // Both keys are centered on the spine, so its layout leaves it as short as it is.
+        let spined = |length: f64| BlendSpec {
+            spacing: BlendSpacing::Distance(0.5),
+            spine: Some(PathData::single(SubPath::polyline(&[Point::ZERO, Point::new(length, 0.0)], false))),
+            ..Default::default()
+        };
+        let scaled = |scale: f64| {
+            let keys = keys.clone().map(|mut key| {
+                key.transform(Affine::scale(scale), false);
+                Arc::new(key)
+            });
+            blend_steps(&keys, &spined(2e-9 * scale))
+        };
+        // At full size the spine has a length, which is shorter than one step.
+        assert_eq!(scaled(1.0), [0]);
+        // The edges are 20 pt apart each way, and at most 100 pt when the squares turn.
+        assert_eq!([scaled(0.125), scaled(0.45)], [[6], [24]]);
+        let keys = keys.clone().map(Arc::new);
+        let placed = |scale: f64| blend_steps_at(&keys, &spined(2e-9), scale);
+        assert_eq!([placed(0.125), placed(0.45)], [[24], [89]]);
+        // The spine has no length up to half the size.
+        assert_eq!([placed(0.6), placed(1.0), placed(8.0)], [[99], [99], [99]]);
+    }
+
     #[test]
     fn different_clipping_member_visibility_changes_the_steps_when_turned() {
         let clip_key = |show_square: bool| {
@@ -15921,7 +16042,7 @@ mod tests {
         assert_eq!(blend_steps(&keys, &outer), [99]);
         let mut placed = StepCount { placed: Some(1.0), ..Default::default() };
         assert!(placed.blend(&keys, &outer, None, |_, _| ()).0[0] < 99);
-        assert!(turning_changes_steps(&keys, &outer, None));
+        assert!(placing_changes_steps(&keys, &outer, None, 1.0));
         assert_eq!(blend_steps_at(&keys, &outer, 1.0), [99]);
     }
 

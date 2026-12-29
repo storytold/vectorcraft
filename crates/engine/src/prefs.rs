@@ -563,6 +563,8 @@ pub struct Prefs {
     pub window_panels_in_one_list: bool,
     pub ui_scaling: f64,
     pub scale_cursor_with_ui: bool,
+    /// Opacity percentage (`0.0..=100.0`) for non-isolated artwork in isolation mode (default `50.0`).
+    pub isolation_dim_opacity: f64,
     /// UI language: `auto` (follow the system locale) or a language code such as `en`, `zh-hant`.
     /// The list of languages belongs to the shell (`ui-egui` i18n); an unknown code reads as `auto`.
     pub interface_language: String,
@@ -1418,6 +1420,7 @@ impl Default for Prefs {
             window_panels_in_one_list: false,
             ui_scaling: 1.0,
             scale_cursor_with_ui: false,
+            isolation_dim_opacity: 50.0,
             interface_language: s("auto"),
             ui_direction: s("language"),
             system_title_bar: false,

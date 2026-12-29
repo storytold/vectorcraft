@@ -1170,6 +1170,7 @@ impl Renderer {
             && path.contains(&n.id)
         {
             isolated.hash(&mut h);
+            f.opts.isolation_dim.to_bits().hash(&mut h);
         }
         if hashed.patterns {
             doc.patterns.hash(&mut h);
