@@ -144,6 +144,15 @@ impl<K: Hash + Eq + Clone, V, S: BuildHasher + Default> FrameCache<K, V, S> {
         Some(&s.value)
     }
 
+    /// Read an entry without changing when it was last used.
+    pub(crate) fn peek<Q>(&self, k: &Q) -> Option<&V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        self.map.get(k).map(|s| &s.value)
+    }
+
     /// Mutate an entry without changing when it was last used.
     pub(crate) fn peek_mut<Q>(&mut self, k: &Q) -> Option<&mut V>
     where

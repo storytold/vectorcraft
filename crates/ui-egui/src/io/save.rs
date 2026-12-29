@@ -1160,11 +1160,11 @@ fn version_of(_: &str) -> Version {
 }
 
 /// Drops what is recorded of the saves of closed document `uid`: its flow, its file's version and the files written beside
-/// it. False while a save of it is under way, and then nothing is dropped.
+/// it. Returns false and keeps the records while a save flow or background write for the document is pending.
 pub(crate) fn forget_closed(app: &mut VectorcraftApp, uid: u64) -> bool {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        if app.saves.done.contains_key(&uid) || app.saves.flows.get(&uid).is_some_and(SaveFlow::is_busy) {
+        if app.background.writes_for(uid) || app.saves.done.contains_key(&uid) || app.saves.flows.get(&uid).is_some_and(SaveFlow::is_busy) {
             return false;
         }
         app.saves.flows.remove(&uid);

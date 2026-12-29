@@ -391,9 +391,9 @@ impl Worker {
         sent
     }
 
-    /// Drop what the worker keeps of documents that are not in `open`, by uid: the job that waits, and on the thread its
-    /// renderer's caches and last frame, once it has finished the frame it is rendering. The next frame of an open
-    /// document renders whole.
+    /// Drop the queued job and finished frames of documents whose uids are absent from `open`. Once the thread finishes
+    /// rendering, it drops its renderer's caches and last frame regardless of their document. The next frame renders
+    /// whole.
     pub(crate) fn release_closed(&mut self, open: &[u64]) {
         if let Some(job) = self.tx.release(open)
             && self.pending.as_ref() == Some(&job.key)
@@ -513,7 +513,7 @@ impl Worker {
         loop {
             match self.rx.try_recv() {
                 Ok(c) => {
-                    if let Some(previous) = last.replace(c).filter(&accepts) {
+                    if let Some(previous) = last.replace(c).filter(accepts) {
                         finished = self.settle(previous).or(finished);
                     }
                 }

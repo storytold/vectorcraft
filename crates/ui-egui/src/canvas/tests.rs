@@ -5620,6 +5620,60 @@ fn the_worker_thread_lets_go_of_a_closed_document() {
     assert!(!worker.forget_closed(&[other_key.doc as u64]), "the release was already reported");
 }
 
+/// A release wakes the worker when no render waits and frees the document held by its last frame.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_release_wakes_an_idle_worker() {
+    let (doc, key) = pan_doc();
+    let doc = std::sync::Arc::new((*doc).clone());
+    let snapshot = std::sync::Arc::downgrade(&doc);
+    let ctx = egui::Context::default();
+    let (repaint, repaints) = std::sync::mpsc::channel();
+    ctx.set_request_repaint_callback(move |_| {
+        let _ = repaint.send(());
+    });
+    let mut worker = crate::render_worker::Worker::spawn_with_render(ctx.clone(), || 0, crate::render_worker::render).unwrap();
+    assert!(worker.submit(pan_job(&doc, &key, (0.0, 0.0))));
+    drop(worker.wait_for_completion().expect("the frame"));
+    repaints.recv().unwrap();
+    drop(doc);
+    assert!(snapshot.upgrade().is_some(), "the last frame holds the document");
+
+    for _ in 0..2 {
+        let _ = ctx.run_ui(egui::RawInput::default(), |_| {});
+    }
+    assert!(!ctx.has_requested_repaint(), "the render's repaint request has been serviced");
+    let (repaint, repaints) = std::sync::mpsc::channel();
+    ctx.set_request_repaint_callback(move |_| {
+        let _ = repaint.send(());
+    });
+    worker.release_closed(&[]);
+    repaints.recv().unwrap();
+    assert!(snapshot.upgrade().is_none(), "the release freed the document");
+}
+
+/// A stopped worker drops a buffered frame of a closed document and clears its pending job.
+#[test]
+fn a_release_drops_a_closed_documents_frame_after_the_worker_stops() {
+    let (doc, key) = pan_doc();
+    let doc = std::sync::Arc::new((*doc).clone());
+    let snapshot = std::sync::Arc::downgrade(&doc);
+    let (mut worker, jobs, done) = crate::render_worker::Worker::test_channel();
+    assert!(worker.submit(pan_job(&doc, &key, (0.0, 0.0))));
+    done.send(finished(&jobs.try_recv().unwrap())).unwrap();
+    let next = CacheKey { revision: key.revision + 1, ..key };
+    assert!(worker.submit(pan_job(&doc, &next, (0.0, 0.0))));
+    drop(doc);
+    drop(jobs);
+    drop(done);
+    assert_eq!(worker.pending.as_ref(), Some(&next));
+    assert!(snapshot.upgrade().is_some(), "the buffered frame holds the document");
+
+    worker.release_closed(&[]);
+    assert!(worker.disconnected() && worker.pending.is_none());
+    assert!(snapshot.upgrade().is_none() && worker.poll().is_none());
+}
+
 /// Closing a document drops the canvas's frame of it, and closing another one leaves the frame shown.
 #[test]
 fn a_close_drops_the_frame_of_the_closed_document_only() {

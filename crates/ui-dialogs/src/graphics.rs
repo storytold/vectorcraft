@@ -69,7 +69,9 @@ impl<K: Eq + Hash, V, const MOST: usize> ShownPictures<K, V, MOST> {
     /// The picture of `key`, which this frame shows.
     pub fn get(&mut self, key: &K) -> Option<&V> {
         let now = FRAME.with(Cell::get);
-        self.pictures.get_mut(key)?.0 = now;
+        if let Some((shown, _)) = self.pictures.get_mut(key) {
+            *shown = now;
+        }
         self.sweep(now);
         self.pictures.get(key).map(|(_, picture)| picture)
     }
@@ -164,5 +166,11 @@ mod tests {
         assert_eq!(c.get(&0), Some(&0));
         c.retain(|picture| *picture == 5);
         assert_eq!((c.len(), c.get(&5)), (1, Some(&5)));
+        c.insert(6, 6);
+        c.insert(7, 7);
+        begin_frame();
+        begin_frame();
+        assert_eq!(c.get(&8), None);
+        assert!(c.is_empty(), "a miss drops pictures no longer shown");
     }
 }

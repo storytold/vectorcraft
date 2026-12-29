@@ -1379,10 +1379,12 @@ impl Renderer {
             if unused.remove(&at) {
                 on_page.insert(at);
             }
-            if let Some(children) = node.children()
-                && walked.insert(at)
-            {
-                left.extend(children);
+            if walked.insert(at) {
+                left.extend(node.children().into_iter().flatten());
+                left.extend(node.extras().mask.iter().map(|mask| &mask.art));
+                if let Some((_, background, fill, stroke)) = self.clip_paints.peek(&(at as usize)) {
+                    left.extend([background, fill, stroke].into_iter().flatten());
+                }
             }
         }
         self.shadows.retain(|_, e| recent(e.stamp) || address(e).is_some_and(|at| on_page.contains(&at)));

@@ -67,7 +67,7 @@ mod tests {
 
     use craft_geom::{Affine, Rect, shapes};
     use vectorcraft_color::{Color, Paint};
-    use vectorcraft_doc::{Appearance, Document, Effect, Node};
+    use vectorcraft_doc::{Appearance, Document, Effect, Node, OpacityMask};
 
     use super::*;
     use crate::RenderOptions;
@@ -166,6 +166,39 @@ mod tests {
             let _ = r.render(&doc, 200, 200, away, &opts);
         }
         assert_eq!(r.shadows_kept, 1, "the sweep kept the shadow");
+        assert!(shadow.upgrade().is_some_and(|image| r.shadows.get(&key).is_some_and(|entry| Arc::ptr_eq(&entry.image, &image))));
+    }
+
+    /// An opacity mask's shadow stays while the group containing its object is scrolled out of view.
+    #[test]
+    fn shadows_of_scrolled_out_opacity_masks_survive_a_periodic_sweep() {
+        let mut doc = Document::new(200.0, 200.0);
+        let mut art = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0)),
+            Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0),
+        );
+        art.appearance.effects.push(Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({"blur": 2}), visible: true });
+        let mask_art = Node::group(doc.alloc_id(), vec![Arc::new(art)]);
+        let masked = Node::path(
+            doc.alloc_id(),
+            shapes::rectangle(Rect::new(10.0, 10.0, 70.0, 70.0)),
+            Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
+        )
+        .with_mask(Some(Box::new(OpacityMask::new(mask_art, true))));
+        let group = Node::group(doc.alloc_id(), vec![Arc::new(masked)]);
+        doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+
+        let mut r = Renderer::new();
+        let opts = RenderOptions::default();
+        let _ = r.render(&doc, 200, 200, Affine::IDENTITY, &opts);
+        let (&key, entry) = r.shadows.iter().next().expect("the mask art casts a shadow");
+        let shadow = Arc::downgrade(&entry.image);
+        let away = Affine::translate((-5000.0, 0.0));
+        for _ in 0..65 {
+            let _ = r.render(&doc, 200, 200, away, &opts);
+        }
+        assert_eq!(r.shadows_kept, 1, "the sweep kept the mask's shadow");
         assert!(shadow.upgrade().is_some_and(|image| r.shadows.get(&key).is_some_and(|entry| Arc::ptr_eq(&entry.image, &image))));
     }
 

@@ -175,6 +175,11 @@ pub(crate) fn write_assets(
 pub mod testing {
     use super::{Document, Node};
 
+    /// How many asset thumbnails this thread keeps.
+    pub fn thumb_count() -> usize {
+        super::THUMBS.with(|c| c.borrow().len())
+    }
+
     /// `thumb_image` of this module.
     pub fn thumb_image(r: &mut vectorcraft_render::Renderer, doc: &Document, art: &[&Node], px: u32) -> Option<egui::ColorImage> {
         super::thumb_image(r, doc, art, px)
