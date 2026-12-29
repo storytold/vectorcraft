@@ -71,6 +71,8 @@ vectorcraft-text = { workspace = true, features = ["bundled-fonts", "test-fonts"
 # The archive reader of the `.pcraft` tests.
 vectorcraft-zip = { workspace = true, features = ["test-access"] }
 craft-cdr = { workspace = true, features = ["synth"] }
+# The names of the blobs in the `.pcraft` tests, hashed as craft-doc hashes them.
+blake3 = { version = "1.8", default-features = false, features = ["pure"] }
 # The PNG files of the FreeHand tests.
 crc32fast = { workspace = true }
 # Files on disk for the tests of the readers that take parts of them.

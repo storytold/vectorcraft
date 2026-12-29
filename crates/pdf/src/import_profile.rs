@@ -5,6 +5,7 @@
 //! ([`vectorcraft_doc::Document::profile_owners`]), so a native save carries them.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use sha2::{Digest, Sha256};
 
@@ -19,7 +20,7 @@ use craft::pdf::syntax::object::{Array, Name, Object, ObjectIdentifier, Stream};
 use kurbo::{Affine, BezPath};
 use vectorcraft_color::cms::{self, ProfileKind};
 use vectorcraft_doc::cmyk::valid_icc;
-use vectorcraft_doc::source_icc::source_profile;
+use vectorcraft_doc::source_icc::{cmyk_source, source_profile};
 use vectorcraft_doc::{ColorMode, Document};
 
 use crate::import_color::{direct, is_icc_cmyk, items, paints_icc_cmyk, values};
@@ -366,6 +367,19 @@ pub(crate) fn adopt_cmyk(pdf: &Pdf, painted: impl FnOnce() -> bool, doc: &mut Do
     if let Some(w) = warning.filter(|w| !warnings.contains(w)) {
         warnings.push(w);
     }
+}
+
+/// The color settings in force with the profile that [`adopt_cmyk`] tags a document with as their CMYK
+/// space, noted as settings that inks went through ([`cmyk_source`]). `None` when the `ICCBased` CMYK
+/// spaces of `pdf` hold no profile, different ones or one that can't be used, and when the pages paint no
+/// color in them. `painted`: they are known to.
+pub(crate) fn cmyk_settings(pdf: &Pdf, painted: bool) -> Option<Arc<cms::Cms>> {
+    let Profiles::One(bytes) = profiles(pdf, 4, crate::import_image::cmyk_profile) else { return None };
+    if !painted && !vectorcraft_doc::depth::with_deep_stack(|| paints_in_icc_cmyk(pdf)) {
+        return None;
+    }
+    let through = cmyk_source(Some(&bytes));
+    (!Arc::ptr_eq(&through, &cms::active())).then_some(through)
 }
 
 /// Tag `doc` with the profile `bytes` a file holds for its colours of `model` (registered as the

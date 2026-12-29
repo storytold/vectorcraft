@@ -100,6 +100,8 @@ pub fn decode_tiff_with_photoshop_layers(bytes: &[u8], allowance: u64) -> Result
     Ok(DecodedTiff { image: decoded_image(image)?, photoshop, cut_short })
 }
 
+/// Image `bytes` as the codec decodes them, with floating-point gray samples made 16-bit, so that they
+/// stay gray and their gray ICC profile applies to them.
 fn decode_source(
     format: craft_image_codecs::Format,
     bytes: &[u8],
@@ -111,7 +113,15 @@ fn decode_source(
         limits: craft_image_codecs::Limits { max_width: u32::MAX, max_height: u32::MAX, max_pixels: u64::MAX, max_alloc: allowance },
         keep_orientation: true,
     };
-    craft_image_codecs::decode_as_with(format, bytes, &opts)
+    let mut img = craft_image_codecs::decode_as_with(format, bytes, &opts)?;
+    let layout = img.layout();
+    if layout.is_gray() && img.sample_type().is_float() {
+        // The metadata can hold a file's layers, which the conversion would copy.
+        let meta = std::mem::take(&mut img.meta);
+        img = img.convert(layout, craft_image_codecs::SampleType::U16);
+        img.meta = meta;
+    }
+    Ok(img)
 }
 
 fn decoded_image(mut img: craft_image_codecs::Image) -> Result<DecodedImage, craft_image_codecs::CodecError> {
@@ -144,7 +154,7 @@ pub(crate) fn exceeds_decode_limit(bytes: &[u8], format: craft_image_codecs::For
 }
 
 /// Keeps 8- and 16-bit integer gray, gray with alpha, RGB and RGBA. Converts all other samples,
-/// including floats, to 8-bit RGBA.
+/// including floating-point RGB, to 8-bit RGBA.
 fn dynamic(img: craft_image_codecs::Image) -> Option<image::DynamicImage> {
     use craft_image_codecs::{ChannelLayout as L, SampleType as S};
     use image::{DynamicImage as D, ImageBuffer as B};
@@ -316,6 +326,39 @@ mod tests {
             assert_eq!(got.as_bytes().len(), samples.len(), "{layout:?}: a byte a sample");
             assert!(got.to_rgba8() == want, "{layout:?}");
             assert_eq!(want != stored, icc.is_some(), "{layout:?}: the profile changes the colors");
+        }
+    }
+
+    /// Floating-point gray samples, with and without alpha, decode to 16-bit gray with the file's
+    /// gray profile and are drawn through it, as the 16-bit image of the same values is.
+    #[test]
+    fn floating_point_gray_keeps_its_gray_profile() {
+        // The gray profile with a gamma of 1, in unsigned 8.8 fixed point.
+        let mut linear = cms::icc_bytes(cms::GRAY).unwrap().to_vec();
+        let be = |icc: &[u8], at: usize| u32::from_be_bytes(icc[at..at + 4].try_into().unwrap()) as usize;
+        let entry = (0..be(&linear, 128)).map(|i| 132 + i * 12).find(|&i| &linear[i..i + 4] == b"kTRC").unwrap();
+        let start = be(&linear, entry + 4);
+        linear[entry + 8..entry + 12].copy_from_slice(&14u32.to_be_bytes());
+        linear[start..start + 14].copy_from_slice(b"curv\0\0\0\0\0\0\0\x01\x01\0");
+        for (layout, sample, pixel) in [
+            (ChannelLayout::Gray, SampleType::F32, &[0.35][..]),
+            (ChannelLayout::GrayA, SampleType::F32, &[0.35, 0.5]),
+            (ChannelLayout::Gray, SampleType::F16, &[0.35]),
+        ] {
+            let float = Image::from_normalized(3, 2, layout, sample, &pixel.repeat(6)).unwrap();
+            let tiff = |image: &Image, icc: Option<&[u8]>| {
+                let image = image.clone().with_icc(icc.map(<[u8]>::to_vec));
+                encode(&image, Format::Tiff, &EncodeOptions::default()).unwrap()
+            };
+            let file = tiff(&float, Some(&linear));
+            let (stored, icc) = decode_image(Format::Tiff, &file, u64::MAX).unwrap();
+            let color = if layout == ChannelLayout::Gray { image::ColorType::L16 } else { image::ColorType::La16 };
+            assert_eq!(stored.color(), color, "{layout:?} {sample:?}");
+            assert_eq!(icc.as_deref(), Some(&linear[..]), "{layout:?} {sample:?}");
+            let drawn = |file: &[u8]| decode_drawn(Format::Tiff, file, u64::MAX).unwrap().to_rgba8();
+            let integer = float.convert(layout, SampleType::U16);
+            assert_eq!(drawn(&file), drawn(&tiff(&integer, Some(&linear))), "{layout:?} {sample:?}");
+            assert_ne!(drawn(&file), drawn(&tiff(&float, None)), "{layout:?} {sample:?}: the profile changes the gray");
         }
     }
 

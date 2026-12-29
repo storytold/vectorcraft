@@ -80,8 +80,8 @@ pub struct Loaded {
     pub(crate) image_profile: Option<ImageProfile>,
     /// The color settings that turned inks of a raster image file, or of the images of a drawing or a
     /// Word file, into RGB as it was decoded, which happens to an image whose inks can't be kept, such as
-    /// one with transparency. Those of a drawing or a Word file are noted only when it opens as a
-    /// document of its own.
+    /// one with transparency, and to the inks of a PDF's soft mask that become grays. Those of a drawing,
+    /// a Word file or a PDF are noted only when it opens as a document of its own.
     pub(crate) inks: Option<InkSource>,
     /// A PSD or PSB file read as its merged image because its layers couldn't be read.
     pub(crate) layers_unread: bool,
@@ -1967,9 +1967,9 @@ fn excerpt_errors_are_returned_without_a_whole_file_read() {
     assert!(!file.is_held_whole());
 }
 
-/// [`load_with`], the inks of a raster image file or of a drawing's images turned into RGB with the
-/// color settings `through` where they can't be kept. Without them, a raster image file's go through
-/// the working settings and a drawing's through the active ones.
+/// [`load_with`], the inks of a raster image file, of a drawing's images or of a PDF's art turned into
+/// RGB with the color settings `through` where they can't be kept. Without them, a raster image file's
+/// go through the working settings and those of the others through the active ones.
 fn load_through(
     name: &str,
     source: FileSource<'_>,
@@ -2000,7 +2000,13 @@ fn load_through(
         }
         _ => None,
     };
-    loaded(format, source, &reading, read, &raster_inks, fonts_generation, original_len)
+    let load = |read| loaded(format, source, &reading, read, &raster_inks, fonts_generation, original_len);
+    if read.is_some() || !matches!(format.id, "pdf" | "ai" | "ait") {
+        return load(read);
+    }
+    let mut noted = None;
+    let loaded = importing_drawing(&mut noted, through, || load(None))?;
+    Ok(Loaded { inks: noted, ..loaded })
 }
 
 /// What a [`Reader::Source`] made of a file, with the file's format when it is another one.

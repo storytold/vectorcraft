@@ -4392,10 +4392,12 @@ placed. `clipboard.importPdf` takes every object of its editing data.
 
 What a PDF holds comes in as editable art: soft masks become opacity masks (an alpha mask as a white copy of its art;
 the backdrop colour gives Clip, an inverting transfer function Invert, and another one changes the colours of the mask's
-art, with a warning where that isn't exact), transparency groups keep isolation and knockout,
-tiling patterns become pattern swatches, patch and triangle mesh shadings become gradient meshes, and gradients keep
-their stop opacity; one on a path stops where the shading doesn't extend (over the background color of a shading
-pattern) and at its box.
+art, with a warning where that isn't exact. The inks of a mask's art weigh as they show when they are turned into grays or
+stop opacity: through the file's CMYK profile when its pages paint with one, whatever the color management policies
+are, else through the working CMYK space for a file that is opened, or the color settings of the document that takes in
+a file that is placed), transparency groups keep isolation and knockout, tiling patterns become pattern swatches, patch
+and triangle mesh shadings become gradient meshes, and gradients keep their stop opacity; one on a path stops where the
+shading doesn't extend (over the background color of a shading pattern) and at its box.
 Text becomes point type, one object per run of a line in
 the file's font (by name; fonts that aren't available are listed in `warnings` and show in the fallback font, a style
 that an available family lacks is listed there with its family and shows in the closest style of the family, an
@@ -25911,11 +25913,12 @@ The image is the file's full-size composite when it has one. Without one, the la
 when the document is RGB at 8 or 16 bits and every visible layer is a raster layer that blends Normal, with no
 clipping, layer effects, vector mask, frame, advanced blending options or feathered layer mask; hidden layers are not
 read, and an RGB ICC profile the document names is kept. Otherwise the composite preview comes in at the canvas's
-size (at 1 ppi when that would take less). When it has fewer pixels than the canvas, the reply's `warnings` name both
-sizes and why the layers were not combined. A full-size composite or preview the file names but doesn't hold or
-can't be decoded is an error. The limits on combining layers and on the file's list of layers (256 MB and 1,048,576
-values) hold for each 64 MB of the file. The work limit equals the pixel work of 64 plain layers at the largest
-canvas size that can be combined. Reading the file's lists and processing each enabled layer mask also count toward
+size (at 1 ppi when that would take less). The composite and the preview of an RGB document carry the RGB ICC
+profile the document names, unless the PNG itself says what its colors are in. When the preview has fewer
+pixels than the canvas, the reply's `warnings` name both sizes and why the layers were not combined. A full-size
+composite or preview the file names but doesn't hold or can't be decoded is an error. The limits on combining
+layers and on the file's list of layers (256 MB and 1,048,576 values) hold for each 64 MB of the file. The work limit
+equals the pixel work of 64 plain layers at the largest canvas size that can be combined. Reading the file's lists and processing each enabled layer mask also count toward
 the limit. The list can't exceed 2 GB or 4,194,304 values. A list of more than 256 MB needs free memory of four
 times its size plus 512 MB. The import refuses it with an error if there is less free memory or if free memory
 can't be read. In the web app the limits hold for the whole file. The limits on the canvas and on one image are

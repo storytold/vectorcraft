@@ -1763,6 +1763,53 @@ fn a_soft_mask_goes_through_its_transfer_function() {
     }
 }
 
+/// The inks of a mask weigh as they show when a transfer function turns them into grays: through the
+/// CMYK profile the file's `ICCBased` spaces hold, which the document takes, also those of DeviceCMYK
+/// art beside it and before it, and else through the color settings in force. Either is noted.
+#[test]
+fn a_transfer_function_weighs_inks_through_the_profile_of_the_file() {
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::source_icc::watch_inks;
+
+    let icc = made_up_cmyk_profile("Mask Test");
+    let square = "<< /FunctionType 2 /Domain [0 1] /N 2 >>";
+    let spaces = "/ColorSpace << /P [/ICCBased {0}] >>";
+    let read = |art: &str, resources: &str, profile: &[&str]| {
+        let front = cms::for_document(None, Some(cms::DEVICE_CMYK));
+        let (r, noted) = watch_inks(|| cms::with_active(front, || transferred("Luminosity", square, art, resources, profile)));
+        (mask_fills(&the_mask(&r.document).1.art).iter().map(|f| f.1).collect::<Vec<_>>(), r.document, noted.expect("inks became grays"))
+    };
+    let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+    let squared = |cms: Arc<cms::Cms>| cms::with_active(cms, || crate::import_mask::luminance(&cyan)).powi(2);
+    let front = cms::for_document(None, Some(cms::DEVICE_CMYK));
+    let through_file = squared(Arc::new(front.with_cmyk_icc(&icc).unwrap()));
+    let through_front = squared(front.clone());
+    assert!((through_file - through_front).abs() > 0.02, "{through_file} {through_front}");
+
+    let profile = cmyk_profile_object(&icc);
+    let art = "/P cs 1 0 0 0 scn 0 0 50 50 re f 1 0 0 0 k 50 0 50 50 re f";
+    let (grays, d, noted) = read(art, spaces, &[&profile]);
+    assert!(d.color_profiles.cmyk.as_deref().is_some_and(|name| name.contains("Mask Test")), "{:?}", d.color_profiles);
+    assert!(grays.len() == 2 && grays.iter().all(|v| (v - through_file).abs() < 0.01), "{grays:?}, not {through_file}");
+    assert!(noted.settings().is_none(), "the settings' own CMYK space colors none of the mask");
+
+    // The mask is read before the page paints with the profile.
+    let g = first_extra(1);
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency /CS /DeviceRGB >>";
+    let group = stream(form, "1 0 0 0 k 0 0 50 50 re f");
+    let mask = format!("/ExtGState << /GS0 << /SMask << /Type /Mask /S /Luminosity /TR {square} /G {g} 0 R >> >> >>");
+    let resources = format!("{mask} /ColorSpace << /P [/ICCBased {} 0 R] >>", g + 1);
+    let content = "q /GS0 gs 1 0 0 rg 0 0 100 100 re f Q /P cs 1 0 0 0 scn 0 0 10 10 re f";
+    let file = one_page(content, &resources, &[&group, &profile]);
+    let d = cms::with_active(front, || open(&file));
+    let grays = mask_fills(&the_mask(&d).1.art);
+    assert!(grays.len() == 1 && (grays[0].1 - through_file).abs() < 0.01, "{grays:?}, not {through_file}");
+
+    let (grays, _, noted) = read("1 0 0 0 k 0 0 50 50 re f", "", &[]);
+    assert!(grays.len() == 1 && (grays[0] - through_front).abs() < 0.01, "{grays:?}, not {through_front}");
+    assert_eq!(noted.settings().map(|through| through.settings().cmyk.as_str()), Some(cms::DEVICE_CMYK));
+}
+
 /// Gradients and images of a mask follow its transfer function between their stops and in each
 /// pixel; blended and patterned art can't, which is noted.
 #[test]
