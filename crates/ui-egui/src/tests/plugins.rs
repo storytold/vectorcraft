@@ -821,19 +821,67 @@ fn plugin_menus_show_the_plugins_names_in_the_ui_language() {
 
 /// Keyboard Shortcuts shows a plug-in command's label and its plug-in's name as the plug-in gives
 /// them, even where they match text the app translates: in German, a command labeled "Open" of a
-/// plug-in named "Close" keeps both, as in its menu.
+/// plug-in named "Close" keeps both, as in its menu. The dialog's rows mark these parts of the menu
+/// path, and only them, as names to leave as they are. A command placed in the Object menu, a live
+/// effect and a tool have their label marked.
 #[test]
 fn keyboard_shortcuts_leave_a_plugin_commands_text_as_the_plugin_gives_it() {
+    use vectorcraft_plugins::permissions::{Grant, GrantToken};
     let mut app = app();
-    let id = "test.ui.untranslated.command";
-    let manifest = format!(r#"{{"id":"{id}","name":"Close","kind":"filter","commands":[{{"id":"go","label":"Open"}}]}}"#);
-    let module = wat::parse_str(tpl::returning(&manifest, r#"{"objects":[]}"#)).unwrap();
-    app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&module)})).unwrap();
-    crate::i18n::set_current(crate::i18n::Lang::from_code("de").unwrap());
+    let [id, effect, tool, pen, german_pen] = ["command", "effect", "tool", "pen", "german-pen"].map(|kind| format!("test.ui.untranslated.{kind}"));
+    let de = crate::i18n::Lang::from_code("de").unwrap();
+    let german_pen_name = crate::i18n::tr(de, "Pen Tool");
+    let filter_manifest = format!(
+        r#"{{"id":"{id}","name":"Close","api":2,"kind":"filter","commands":[{{"id":"go","label":"Open"}},
+        {{"id":"put","label":"Open","menu":{{"path":["Object"]}}}}]}}"#
+    );
+    let effect_manifest = format!(r#"{{"id":"{effect}","name":"Open","kind":"effect"}}"#);
+    for manifest in [filter_manifest, effect_manifest] {
+        let module = wat::parse_str(tpl::returning(&manifest, r#"{"objects":[]}"#)).unwrap();
+        app.run("plugin.install", json!({"dataBase64": vectorcraft_format::base64_encode(&module)})).unwrap();
+    }
+    // The last two tools share a name with the built-in Pen Tool in English or German.
+    for (id, name) in [(&tool, "Open"), (&pen, "Pen"), (&german_pen, german_pen_name)] {
+        let manifest =
+            format!(r#"{{"id":"{id}","name":"{name}","version":"1","api":8,"kind":"tool","toolGroup":"rectangle","permissions":["ui.tool"]}}"#);
+        let module = wat::parse_str(tpl::tool(&manifest, &[("down", "{}")])).unwrap();
+        let plugin = vectorcraft_plugins::Plugin::load(&module, Default::default()).unwrap();
+        let grant = Grant { id: plugin.id().into(), hash: plugin.hash().into(), permissions: plugin.manifest().permissions() };
+        vectorcraft_plugins::registry::grant(GrantToken::after_engine_approval(grant));
+        vectorcraft_plugins::registry::install(plugin).unwrap();
+    }
+    crate::i18n::set_current(de);
+    let defs = crate::keymap::catalog_defs(crate::keymap::platform(), &crate::shortcut_editor::snapshot());
+    let row = |key: &str| defs.iter().find(|d| d.command == crate::keymap::command_of(key)).unwrap();
+    // The menu path of the row of `key`, each part with whether it is marked.
+    let marked = |key: &str| {
+        let def = row(key);
+        def.paths[0].iter().enumerate().map(|(i, part)| (part.clone(), def.is_own_name(0, i))).collect::<Vec<_>>()
+    };
+    let own_item = marked(&format!("plugin:{id}"));
+    let go = marked(&format!("plugin.{id}.go"));
+    let put = marked(&format!("plugin.{id}.put"));
+    let live = marked(&format!("effect:plugin.{effect}"));
+    let drawn = marked(&format!("tool:plugin.{tool}"));
+    let shared = marked(&format!("tool:plugin.{pen}"));
+    let german_pen_row = row(&format!("tool:plugin.{german_pen}"));
+    let marker = crate::i18n::t("{name} (Plug-in)").replace("{name}", "Pen");
+    let german_pen_label = crate::i18n::t("{name} (Plug-in)").replace("{name}", german_pen_name);
     let shown = crate::shortcut_editor::entry(&format!("plugin.{id}.go")).map(|e| crate::shortcut_editor::shown_name(&e));
     let expected = format!("{} › {} › Close › Open", crate::i18n::t("Object"), crate::i18n::t("Plug-ins"));
     assert_ne!((crate::i18n::t("Open"), crate::i18n::t("Close")), ("Open", "Close"), "German translates both as app text");
     crate::i18n::set_current(crate::i18n::Lang::EN);
-    app.run("plugin.remove", json!({"id": id})).unwrap();
+    for id in [id, effect, tool, pen, german_pen] {
+        app.run("plugin.remove", json!({"id": id})).unwrap();
+    }
     assert_eq!(shown, Some(expected));
+    let parts = |parts: &[(&str, bool)]| parts.iter().map(|(part, own)| (part.to_string(), *own)).collect::<Vec<_>>();
+    assert_eq!(own_item, parts(&[("Object", false), ("Plug-ins", false), ("Close", true), ("Close", true)]));
+    assert_eq!(go, parts(&[("Object", false), ("Plug-ins", false), ("Close", true), ("Open", true)]));
+    assert_eq!(put, parts(&[("Object", false), ("Open (Close)", true)]));
+    assert_eq!(live, parts(&[("Effect", false), ("Plug-ins", false), ("Open", true)]));
+    assert_eq!(drawn, parts(&[("Tools", false), ("Open", true)]));
+    assert_eq!(shared, parts(&[("Tools", false), (marker.as_str(), true)]));
+    assert_eq!(german_pen_row.label, german_pen_label);
+    assert!(german_pen_row.aliases.iter().any(|alias| alias == german_pen_name));
 }

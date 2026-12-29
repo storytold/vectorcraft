@@ -659,6 +659,30 @@ impl Used {
     }
 }
 
+/// Keep the symbols and patterns that `doc`'s layers use directly or through the definitions they
+/// reach.
+pub(in crate::cmd) fn retain_art_symbols_and_patterns(doc: &mut Document) {
+    if doc.symbols.is_empty() && doc.patterns.is_empty() {
+        return;
+    }
+    let used = {
+        let brushes = OnceCell::new();
+        let defs = Defs::of(doc, &brushes);
+        let layers = doc.layers.iter().map(|n| &**n);
+        Used::of(&defs, layers)
+    };
+    doc.symbols.retain(|s| used.has(Res::Symbol, &s.name));
+    doc.patterns.retain(|p| used.has(Res::Pattern, &p.name));
+}
+
+/// Whether the art of `n` itself names a symbol, a pattern or a brush, whose art can hold images.
+pub(in crate::cmd) fn names_art_resources(n: &Node) -> bool {
+    let mut names = false;
+    let mut found = |r: Ref<'_>| names |= matches!(r, Ref::Name(Res::Symbol | Res::Pattern | Res::Brush, _) | Ref::PlacedBrush(..));
+    node_refs(n, &mut found);
+    names
+}
+
 /// What a preview of some art shows besides the art itself ([`art_resources`]).
 pub struct ArtResources {
     /// Changes when any resource the art uses changes, and only then.
