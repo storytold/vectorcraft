@@ -2097,7 +2097,8 @@ impl<'a> Printed<'a> {
 
     /// Adds region-shaping fonts from template layers and zero-opacity art in the visible clipping
     /// path `n`. `template` tracks whether an ancestor is a template layer or has zero opacity.
-    /// Counts objects that meet `areas` and visits clipped art inside Pathfinder operations.
+    /// Checks each object as a whole against `areas`. `areas` does not apply inside a container
+    /// whose effects move its members. Visits clipped art inside Pathfinder operations.
     fn template_clip_fonts(&mut self, n: &Node, template: bool, areas: Option<&PrintAreas<'_>>) {
         if self.brushes_only.is_some() {
             return;

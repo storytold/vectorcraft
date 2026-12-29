@@ -2082,11 +2082,17 @@ fn repeated_type(s: &mut Session, kind: &str) -> NodeId {
     let size = if text_boundary { 2 } else { 80 };
     let rect = made(s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": size, "height": size})).unwrap());
     let art = match kind {
-        "clipped Repeater" | "open Repeater" | "boundary" | "open boundary" => {
+        "clipped Repeater" | "clipped Repeater in an operation" | "open Repeater" | "boundary" | "open boundary" => {
             let boundary = if text_boundary { text } else { rect };
             let clipped = !matches!(kind, "open Repeater" | "open boundary");
             let options = json!({"ids": [text.0, rect.0], "boundary": boundary.0, "clipped": clipped});
-            return made(s.execute("object.repeater.make", &options).unwrap());
+            let repeater = made(s.execute("object.repeater.make", &options).unwrap());
+            if kind == "clipped Repeater in an operation" {
+                let group = made(s.execute("object.group", &json!({"ids": [repeater.0]})).unwrap());
+                add_pathfinder_union(s, group);
+                return group;
+            }
+            return repeater;
         }
         "symbol" => {
             let instance = made(s.execute("symbol.new", &json!({"name": "Word", "ids": [text.0]})).unwrap());
@@ -2136,6 +2142,7 @@ fn a_live_clipping_path_names_only_the_type_that_shapes_its_region() {
         ("clipping path", 1, 1),
         ("hidden clipping path", 1, 1),
         ("clipped Repeater", 1, 0),
+        ("clipped Repeater in an operation", 1, 1),
         ("open Repeater", 1, 1),
         ("boundary", 1, 1),
         ("open boundary", 1, 0),
@@ -2181,6 +2188,43 @@ fn a_visible_clipping_path_names_transparent_clipped_type_inside_an_operation() 
     let warnings = preview_fallback(&mut s, json!({}));
     assert_eq!(warnings.len(), 1, "{warnings:?}");
     assert!(warnings[0].contains("Nonexistent Sans Probe"), "{warnings:?}");
+}
+
+#[test]
+fn a_clipping_layer_names_hidden_clipping_type_inside_an_operation() {
+    for visible in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+        let text = NodeId(type_in(&mut s, 20.0, 50.0, "Nonexistent Sans Probe"));
+        let rect = s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 80, "height": 80})).unwrap();
+        let rect = NodeId(rect["id"].as_u64().unwrap());
+        let path = s
+            .edit("Wrap Clipping Layer", |d, _| {
+                d.node_mut(text).unwrap().visible = false;
+                let id = d.alloc_id();
+                let layer = d.wrap(&[text, rect], |children| {
+                    let mut layer = vectorcraft_doc::Node::layer(id, "Clip", vectorcraft_doc::LayerColor::Preset(1));
+                    layer.set_clips(true);
+                    *layer.children_mut().unwrap() = children;
+                    layer
+                })?;
+                let id = d.alloc_id();
+                Ok(d.wrap(&[layer], |children| {
+                    let mut group = vectorcraft_doc::Node::group(id, children);
+                    group.opacity = 0.0;
+                    group
+                })?)
+            })
+            .unwrap();
+        let art = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 300, "height": 200})).unwrap();
+        clip_group(&mut s, [path, NodeId(art["id"].as_u64().unwrap())], visible);
+
+        let warnings = preview_fallback(&mut s, json!({}));
+        assert!(warnings.is_empty(), "hidden clipping type in the plain group (visible: {visible}): {warnings:?}");
+        add_pathfinder_union(&mut s, path);
+        let warnings = preview_fallback(&mut s, json!({}));
+        assert_eq!(warnings.len(), 1, "hidden clipping type in the union (visible: {visible}): {warnings:?}");
+    }
 }
 
 /// A 3D face draws the fills and strokes of its symbol's art and none of its images, so a damaged
