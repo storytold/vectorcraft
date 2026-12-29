@@ -16975,6 +16975,35 @@ fn a_strokes_arrowhead_symbols_are_its_arrowheads() {
     assert!(matches!(&style.end_arrow, Some(Arrowhead::Custom(h)) if h == head), "{:?}", style.end_arrow);
 }
 
+/// An arrowhead symbol whose wedge is in a group with a live Transform, or in one that also has an
+/// opacity mask, is the head its art draws.
+#[test]
+fn an_arrowhead_symbol_with_a_live_transform_is_its_strokes_arrowhead() {
+    use vectorcraft_doc::Arrowhead;
+    let line = "0 G\n1 w\n-9 0 m\n4 0 l\nS\n";
+    let wedge = |x: f64, mask: &str| format!("0 g\n{} 3 m\n{} 0 l\n{} -3 l\nf\n{mask}", x + 2.0, x + 8.0, x + 2.0);
+    let whole = |x: f64| mask_of([x, -10.0, 10.0, 20.0]);
+    for (what, drawn, own) in
+        [("a wedge", wedge(0.0, ""), wedge(-20.0, "")), ("a masked wedge", wedge(0.0, &whole(0.0)), wedge(-20.0, &whole(-20.0)))]
+    {
+        let styles = format!("{}%AI9_EndArtStyles\n", arrow_style("Arrowed", END_WEDGE, 2.0));
+        let styles = moved_style().replace("%AI9_EndArtStyles\n", &styles);
+        let symbol_art = format!("{line}{}", bent_group(&drawn, &own));
+        let r = read_ok(&format!("{styles}{}{}", symbols(&symbol("Wedge", &symbol_art, 5)), layer(&arrowed_line("Arrowed", END_WEDGE_LOOK))));
+        let mut live = 0;
+        for s in &r.doc.symbols {
+            s.art.walk(&mut |n| live += n.appearance.effects.iter().filter(|e| e.id == "distort.transform").count());
+        }
+        assert_eq!(live, 1, "{what}: the symbol's Transform");
+        let (_, s) = arrowed(&r);
+        let Some(Arrowhead::Custom(head)) = &s.end_arrow else { panic!("{what}: {:?}", s.end_arrow) };
+        let b = head.path.bounds().expect("an outline");
+        for (got, want) in [(b.x0, 0.0), (b.x1, 6.0), (b.y0, -3.0), (b.y1, 3.0), (head.stop(), 4.0)] {
+            assert!((got - want).abs() < 0.02, "{what}: {b:?}, stop {}", head.stop());
+        }
+    }
+}
+
 /// A level stroke with a width profile in an arrowhead symbol's art is part of the head, whatever
 /// its weight: the sample of the line is the plain one.
 #[test]
