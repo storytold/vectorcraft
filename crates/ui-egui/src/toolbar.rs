@@ -1419,18 +1419,21 @@ fn crop_resolution(app: &mut VectorcraftApp, ui: &mut Ui, chosen: Option<f64>, o
             set = Some(json!(v));
         }
         // An image's own resolution above the limit (a linked image's, or one past 2400 ppi) still
-        // shows as it is; an edit there sets at most the limit.
-        let field = NumberField::new(tl!("Resolution"), Bind::given(Some(ppi))).range(1.0..=limit.max(ppi)).fixed_decimals(2);
+        // shows as it is; an edit there sets at most the limit. The field holds it to the limit itself: a value
+        // lowered here, after the field gave it, would end the edit as one changed from outside.
+        let field = NumberField::new(tl!("Resolution"), Bind::given(Some(ppi))).range(1.0..=limit).fixed_decimals(2);
         let out = field.show(ui);
         if out.events.began() {
             ui.data_mut(|data| data.insert_temp(began, chosen));
         }
-        if let Some(EditEvent::Cancel { .. }) = out.events.last() {
-            put_back = ui.data_mut(|data| data.remove_temp::<Option<f64>>(began));
+        if let Some(EditEvent::Cancel { reason, .. }) = out.events.last() {
+            let before = ui.data_mut(|data| data.remove_temp::<Option<f64>>(began));
+            // A resolution set from outside during the edit stays.
+            put_back = before.filter(|_| !reason.document_moved());
         } else if let Some(v) = out.value().copied().flatten() {
             set = Some(json!(v.min(limit)));
         }
-        let typed = out.out_of_range.as_ref().map(|alert| alert.typed).or_else(|| out.events.committed().copied().flatten());
+        let typed = out.out_of_range.as_ref().map(|alert| alert.typed);
         // The field shows two decimals, so the limit typed as it is shown can be a little past it.
         let shown = (limit * 100.0).round() / 100.0;
         if let Some(v) = typed.filter(|v| *v < 1.0 || (*v > limit + 1e-6 && (*v - shown).abs() > 1e-9)) {
