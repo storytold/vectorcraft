@@ -85,7 +85,7 @@ fn alternate_glyph() -> u32 {
     let mapped: std::collections::HashSet<u32> = f.charmap().mappings().map(|(_, g)| g.to_u32()).collect();
     let names = f.glyph_names();
     (1..f.glyph_names().num_glyphs())
-        .find(|g| !mapped.contains(g) && super::text::glyph_char(names.get(skrifa::GlyphId::new(*g)).unwrap().as_str()) == '\u{2022}')
+        .find(|g| !mapped.contains(g) && super::text::glyph_char(names.get(skrifa::GlyphId::new(*g)).unwrap().as_str()).is_none())
         .and_then(|g| {
             // One with an outline.
             let (o, _) = super::type42::glyph(FONT, g)?;
@@ -529,7 +529,7 @@ fn private_use_glyph_names_stand_for_no_character() {
     assert_eq!(post_name_char("uniF100"), Some('\u{F100}'));
     assert_eq!(post_name_char("uni20AC"), Some('€'));
     assert_eq!(post_name_char("A"), Some('A'));
-    assert_eq!(post_name_char("bullet"), Some('\u{2022}'));
+    assert_eq!(["bullet", "uni2022", "u2022"].map(post_name_char), [Some('\u{2022}'); 3]);
     assert_eq!(post_name_char("g12"), None);
 }
 

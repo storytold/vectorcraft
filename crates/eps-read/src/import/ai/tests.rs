@@ -10662,6 +10662,9 @@ fn legacy_wraparound_type_used_as_a_mask_clips_from_its_groups() {
         assert!(matches!(children[0].kind, NodeKind::Text(_)) && children.len() == 3, "{children:?}");
         assert_eq!(clip_and_art(&children[1]).1.len(), 1, "{:?}", children[1]);
         assert_eq!(r.warnings.iter().any(|w| w.contains(read::WRAPAROUND_PAINT_CLIP)), painted, "{:?}", r.warnings);
+        // Hidden type has no paint for the path to leave out.
+        let r = legacy_read(&wrapped.replace(&area, &format!("1 Xw\n{area}0 Xw\n")));
+        assert!(!r.warnings.iter().any(|w| w.contains(read::WRAPAROUND_PAINT_CLIP)), "{:?}", r.warnings);
     }
     // A group with its own art keeps the mask and clips that art.
     let r = legacy_read(&format!("q\n*w\nu\nu\n{area}U\n{object}U\n*W\n{square}Q\n"));
@@ -10717,7 +10720,7 @@ fn a_clipping_path_in_legacy_wraparound_text_clips_the_clipping_group_around_it(
 
 /// The copy of a `W` path in wraparound text goes out of the groups and the other wraparound text around that text too, and
 /// clips what follows them in the clipping group (§5.6.2). It stays in a hidden group, and in one whose own clipping path
-/// before it paints.
+/// before it paints, but not in one where that path is hidden.
 #[test]
 fn a_clipping_path_in_nested_legacy_wraparound_text_clips_the_clipping_group_around_it() {
     let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
@@ -10754,6 +10757,11 @@ fn a_clipping_path_in_nested_legacy_wraparound_text_clips_the_clipping_group_aro
         let [group, _] = children.as_slice() else { panic!("{nested}: {children:?}") };
         assert!(matches!(group.kind, NodeKind::Group { clip: true, .. }), "{nested}: {group:?}");
     }
+    let r = legacy_read(&format!("q\nu\n1 Xw\n{painted}0 Xw\n{text}U\n{square}Q\n"));
+    let a = art(&r.doc);
+    let (copy, clipped) = clip_and_art(&a[0]);
+    assert_eq!(copy.geometric_bounds(), Some(craft_geom::Rect::new(20.0, 60.0, 40.0, 80.0)), "{copy:?}");
+    assert_eq!(clipped.len(), 2, "{clipped:?}");
     // Of two copies with the painted path between them, the first goes out and the second stays.
     let r = legacy_read(&format!("q\nu\n{text}{painted}{}U\n{square}Q\n", text.replace("20 ", "30 ")));
     let a = art(&r.doc);

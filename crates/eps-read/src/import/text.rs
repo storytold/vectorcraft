@@ -2619,10 +2619,8 @@ impl Interp<'_> {
                 continue;
             }
             // A CID stands for no character (its code is only the CID's low byte).
-            let by_code = || code_char(&g.font.borrow(), g.code).unwrap_or('\u{2022}');
-            let c = if g.cid.is_some() { '\u{2022}' } else { g.name.as_deref().map_or_else(by_code, glyph_char) };
-            if c != '\u{2022}' {
-                text.push(c);
+            if g.cid.is_none() {
+                text.extend(g.name.as_deref().map_or_else(|| code_char(&g.font.borrow(), g.code), any_char));
             }
         }
         if text.trim().is_empty()
@@ -3378,7 +3376,7 @@ fn encoding_name(encoding: Option<&Obj>, code: u8) -> Rc<str> {
 /// Decode a glyph name directly or look it up in the printable ASCII range of the standard
 /// encoding (PLRM 3rd ed., Appendix E.6) or among the Windows-1252 names at code `code`.
 pub(super) fn named_char(code: u8, name: &str) -> Option<char> {
-    if let Some(c) = decode_glyph_char(name) {
+    if let Some(c) = glyph_char(name) {
         return Some(c);
     }
     use skrifa::raw::ps::encoding::PredefinedEncoding;
@@ -3418,13 +3416,9 @@ fn font_bytes(font: &DictRef) -> usize {
     (entries + (entries / 7).max(1)).next_power_of_two().max(4).saturating_mul(std::mem::size_of::<(Key, Obj)>())
 }
 
-/// The character a glyph name stands for (`A`, `space`, `uni20AC`), else a bullet.
-pub(super) fn glyph_char(name: &str) -> char {
-    decode_glyph_char(name).unwrap_or('\u{2022}')
-}
-
-/// [`glyph_char`], or `None` for a name that says no character this way.
-fn decode_glyph_char(name: &str) -> Option<char> {
+/// The character a glyph name stands for (`A`, `space`, `uni20AC`), or `None` for a name that says no
+/// character this way.
+pub(super) fn glyph_char(name: &str) -> Option<char> {
     let mut chars = name.chars();
     if let (Some(c), None) = (chars.next(), chars.next()) {
         return Some(c);
@@ -3473,9 +3467,9 @@ mod tests {
 
     #[test]
     fn glyph_char_rejects_plus_in_hex() {
-        assert_eq!(glyph_char("uni20AC"), '€');
-        assert_eq!(glyph_char("u1F600"), '\u{1F600}');
-        assert_eq!(glyph_char("uni+041"), '\u{2022}');
-        assert_eq!(glyph_char("u+41"), '\u{2022}');
+        assert_eq!(glyph_char("uni20AC"), Some('€'));
+        assert_eq!(glyph_char("u1F600"), Some('\u{1F600}'));
+        assert_eq!(glyph_char("uni+041"), None);
+        assert_eq!(glyph_char("u+41"), None);
     }
 }

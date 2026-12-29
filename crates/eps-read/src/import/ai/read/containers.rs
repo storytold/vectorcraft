@@ -544,11 +544,11 @@ impl<'a> Reader<'a> {
             return Ok(vec![]);
         }
         let clip_indices: HashSet<usize> = clips.iter().copied().collect();
-        // The first clipping path of the group that paints, or the paint beside it.
+        // The first clipping path of the group that paints, or the paint beside it. A hidden one paints nothing.
         let paints_here = |(i, n): (usize, &Node)| {
             // A copy paints nothing, also when the parts of a compound path in it have paint.
             let clip = clip_indices.contains(&i) && !self.wrap_clips.contains(&n.id) && (paints(n) || is_painted(n));
-            clip || self.clip_fills.contains(&n.id) || self.type_paints.contains_key(&n.id)
+            n.visible && (clip || self.clip_fills.contains(&n.id) || self.type_paints.contains_key(&n.id))
         };
         let end = kids.iter().enumerate().position(paints_here).unwrap_or(kids.len());
         if !kids.iter().take(end).any(|n| self.wrap_clips.contains(&n.id)) {
@@ -1193,7 +1193,8 @@ impl<'a> Reader<'a> {
         let copies = self.clips_out_of_wraparound(kids, &paths)?;
         let (mut masks, rest): (Vec<Indexed>, Vec<Indexed>) = std::mem::take(kids).into_iter().enumerate().partition(|(i, _)| type_masks.contains(i));
         let rest_clips: Vec<usize> = rest.iter().enumerate().filter(|(_, (i, _))| clip_indices.contains(i)).map(|(at, _)| at).collect();
-        if rest_clips.len() > paths.len() && masks.iter().any(|(_, n)| paints_wraparound_mask(n) || self.type_paints.contains_key(&n.id)) {
+        let painted = |n: &Node| n.visible && (paints_wraparound_mask(n) || self.type_paints.contains_key(&n.id));
+        if rest_clips.len() > paths.len() && masks.iter().any(|(_, n)| painted(n)) {
             self.warn(WRAPAROUND_PAINT_CLIP);
         }
         let alone = rest.is_empty();

@@ -1886,6 +1886,9 @@ fn named_base_fonts_set_the_characters_of_a_cmaps_glyph_names() {
     let shown = |hex: &str| super::tests::read(&format!("{set} 0 0 5 5 rectfill 10 20 moveto <{hex}> show"));
     let r = shown("0010001100120013");
     assert_eq!(plain_texts(&r).concat(), "Šαé•", "{:?}", r.warnings);
+    // The group of the glyphs is named by the same characters.
+    let names: Vec<_> = all(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Group { .. })).map(|n| n.name.clone()).collect();
+    assert_eq!(names, [Some("Šαé•".to_string())]);
     assert_eq!(super::tests::program_warnings(&r.warnings), [""; 0]);
     let r = shown("0014");
     assert!(texts(&r).is_empty(), "{:?}", plain_texts(&r));
