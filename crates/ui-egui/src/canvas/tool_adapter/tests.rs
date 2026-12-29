@@ -533,6 +533,16 @@ fn rotate_view_drag_shows_angle_guide_without_compass_or_cursor_readout() {
     assert_eq!(format_rotate_degrees(&en, -12.5), "-12.5°");
     assert_eq!(format_rotate_degrees(&de, -12.5), "-12,5°");
 
+    // Signed sweep stays on the drag side at 165° and 180° in both directions, with and without flip_x.
+    assert!((rotate_guide_sweep(165.0, 1.0, false).to_degrees() - 165.0).abs() < 1e-6);
+    assert!((rotate_guide_sweep(180.0, 1.0, false).to_degrees() - 180.0).abs() < 1e-6);
+    assert!((rotate_guide_sweep(-165.0, -1.0, false).to_degrees() + 165.0).abs() < 1e-6);
+    assert!((rotate_guide_sweep(-180.0, -1.0, false).to_degrees() + 180.0).abs() < 1e-6);
+    assert!((rotate_guide_sweep(165.0, 1.0, true).to_degrees() + 165.0).abs() < 1e-6);
+    assert!((rotate_guide_sweep(180.0, 1.0, true).to_degrees() + 180.0).abs() < 1e-6);
+    assert!((rotate_guide_sweep(-165.0, -1.0, true).to_degrees() - 165.0).abs() < 1e-6);
+    assert!((rotate_guide_sweep(-180.0, -1.0, true).to_degrees() - 180.0).abs() < 1e-6);
+
     // Plain Rotate View drag queues arrow keys; momentary Space+Shift refuses them.
     let mut plain = RotateViewCanvasTool::default();
     let mut cx = context(view());
@@ -661,6 +671,39 @@ fn shift_before_space_latches_across_frames_and_two_drags() {
     run_canvas(&mut app, &ctx, vec![button(end, false), key(egui::Key::Space, false, shift)]);
     run_canvas(&mut app, &ctx, vec![egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
     assert_eq!(app.canvas_view().unwrap().center, before.center, "must not pan");
+}
+
+#[test]
+fn finger_after_pen_with_shift_space_pans_instead_of_rotating() {
+    struct TouchReset;
+    impl Drop for TouchReset {
+        fn drop(&mut self) {
+            crate::touch::set_source(crate::touch::Source::Mouse);
+            crate::touch::set_pen_seen(false);
+        }
+    }
+
+    let _guard = TouchReset;
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("selection");
+    let ctx = crate::testing::ui_context();
+    run_canvas(&mut app, &ctx, vec![]);
+
+    crate::touch::set_pen_seen(true);
+    crate::touch::set_source(crate::touch::Source::Finger);
+    let shift = egui::Modifiers::SHIFT;
+    let key = |k, pressed, modifiers| egui::Event::Key { key: k, physical_key: Some(k), pressed, repeat: false, modifiers };
+    let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: shift };
+    let before = app.canvas_view().unwrap();
+    let start = before.rect.center() + egui::vec2(0.0, -80.0);
+    let end = before.rect.center() + egui::vec2(80.0, 0.0);
+
+    run_canvas(&mut app, &ctx, vec![key(egui::Key::Space, true, shift), egui::Event::PointerMoved(start), button(start, true)]);
+    let during = run_canvas(&mut app, &ctx, vec![egui::Event::PointerMoved(end)]);
+    assert_eq!(app.canvas_view().unwrap().rotation, before.rotation, "finger after pen must not rotate");
+    assert!(degree_readouts(&during).is_empty(), "finger after pen must not show angle guide");
+    run_canvas(&mut app, &ctx, vec![button(end, false), key(egui::Key::Space, false, egui::Modifiers::NONE)]);
 }
 
 #[test]

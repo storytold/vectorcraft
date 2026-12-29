@@ -1090,7 +1090,7 @@ pub(crate) struct RotateViewCanvasTool(
     craft::ui::canvas::RotateViewTool,
     Vec<(egui::Vec2, craft::keymap::Mods, Key, bool)>,
     bool,
-    Option<(ViewTurn, CanvasView, f64)>,
+    Option<(ViewTurn, CanvasView, f64, f64)>,
     bool,
     bool,
 );
@@ -1101,16 +1101,26 @@ impl CanvasTool for RotateViewCanvasTool {
     }
 
     fn press(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) -> ToolAction {
-        self.3 = cx.space().map(|space| (ViewTurn::begin(&space.view, pointer.pos), space.view, space.view.rotation));
+        self.3 = cx.space().map(|space| {
+            let rot = space.view.rotation;
+            (ViewTurn::begin(&space.view, pointer.pos), space.view, rot, if rot < 0.0 { -1.0 } else { 1.0 })
+        });
         self.4 = false;
         ToolAction::Claimed
     }
 
     fn drag(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
-        let Some((turn, start, current)) = &mut self.3 else { return };
+        let Some((turn, start, current, last_sign)) = &mut self.3 else { return };
         self.4 = true;
         let mut view = *start;
         view.rotation = turn.drag(pointer.pos, pointer.mods.shift, start.flip_x);
+        let mut norm = view.rotation.rem_euclid(360.0);
+        if norm > 180.0 {
+            norm -= 360.0;
+        }
+        if norm.abs() > 0.05 && (norm.abs() - 180.0).abs() > 0.05 {
+            *last_sign = norm.signum();
+        }
         *current = view.rotation;
         // A second press resets only this view on release, so its interim turns stay local too.
         if pointer.clicks >= 2 {
@@ -1122,7 +1132,7 @@ impl CanvasTool for RotateViewCanvasTool {
 
     fn release(&mut self, pointer: &ToolPointer, cx: &mut ToolContext<'_>) {
         self.5 = false;
-        let Some((turn, start, _)) = self.3.take() else { return };
+        let Some((turn, start, _, _)) = self.3.take() else { return };
         let mut view = start;
         view.rotation = if pointer.clicks >= 2 { 0.0 } else { turn.drag(pointer.pos, pointer.mods.shift, start.flip_x) };
         if std::mem::take(&mut self.4) && pointer.clicks < 2 {
@@ -1139,7 +1149,7 @@ impl CanvasTool for RotateViewCanvasTool {
     fn cancel(&mut self, _reason: CancelReason, cx: &mut ToolContext<'_>) {
         self.5 = false;
         self.4 = false;
-        if let Some((_, view, _)) = self.3.take() {
+        if let Some((_, view, _, _)) = self.3.take() {
             cx.set_view(view);
         }
     }
@@ -1166,8 +1176,8 @@ impl CanvasTool for RotateViewCanvasTool {
     }
 
     fn paint(&self, draw: &craft::ui::primitives::Draw<'_>, cx: &ToolContext<'_>) {
-        if let Some((_, _, angle)) = self.3 {
-            paint_rotate_angle_guide(draw, cx, angle);
+        if let Some((_, _, angle, last_sign)) = self.3 {
+            paint_rotate_angle_guide(draw, cx, angle, last_sign);
         }
     }
 
@@ -1188,15 +1198,27 @@ impl CanvasTool for RotateViewCanvasTool {
     }
 }
 
+/// Returns the signed sweep angle in radians (`[-π, π]`) for the Rotate View angle guide,
+/// preserving `last_sign` at an exact half-turn so the arc and label never jump sides at 180°.
+fn rotate_guide_sweep(rotation: f64, last_sign: f64, flip_x: bool) -> f64 {
+    let mut deg = rotation.rem_euclid(360.0);
+    if deg > 180.0 {
+        deg -= 360.0;
+    } else if (deg - 180.0).abs() < 1e-6 && last_sign < 0.0 {
+        deg = -180.0;
+    }
+    (if flip_x { -deg } else { deg }).to_radians()
+}
+
 /// Draws an Illustrator-style angle guide while dragging with the Rotate View tool: a straight-up
 /// reference line, a line showing the newly rotated angle, an arc between them, a small pivot dot,
 /// and a pill showing the current rotation angle in degrees.
-fn paint_rotate_angle_guide(draw: &craft::ui::primitives::Draw<'_>, cx: &ToolContext<'_>, rotation: f64) {
+fn paint_rotate_angle_guide(draw: &craft::ui::primitives::Draw<'_>, cx: &ToolContext<'_>, rotation: f64, last_sign: f64) {
     let (Some(space), Some(style)) = (cx.space(), cx.style()) else { return };
     let view = &space.view;
     let center = view.rect.center();
-    let rad = rotation.to_radians() as f32;
-    let up = egui::Vec2::new(if view.flip_x { -rad.sin() } else { rad.sin() }, -rad.cos());
+    let swept = rotate_guide_sweep(rotation, last_sign, view.flip_x);
+    let up = egui::Vec2::new(swept.sin() as f32, -swept.cos() as f32);
     if !up.is_finite() || up.length_sq() < f32::EPSILON || !center.is_finite() {
         return;
     }
@@ -1212,13 +1234,12 @@ fn paint_rotate_angle_guide(draw: &craft::ui::primitives::Draw<'_>, cx: &ToolCon
     let rotated_color = style.color(style.tokens.color.data.red);
 
     // Connecting arc from straight-up (0°) to the rotated up direction.
-    let swept = f64::from(up.x).atan2(f64::from(-up.y)) as f32;
-    if swept.abs() > 0.5_f32.to_radians() {
-        let steps = ((swept.abs() / std::f32::consts::PI) * ARC_STEPS as f32).ceil().max(6.0) as usize;
+    if swept.abs() > 0.5_f64.to_radians() {
+        let steps = ((swept.abs() / std::f64::consts::PI) * ARC_STEPS as f64).ceil().max(6.0) as usize;
         let arc: Vec<egui::Pos2> = (0..=steps)
             .map(|i| {
-                let a = swept * (i as f32 / steps as f32);
-                center + egui::Vec2::new(a.sin(), -a.cos()) * ARC_RADIUS
+                let a = swept * (i as f64 / steps as f64);
+                center + egui::Vec2::new(a.sin() as f32, -a.cos() as f32) * ARC_RADIUS
             })
             .collect();
         let shape = PaintShape::Path(arc);
@@ -1243,12 +1264,12 @@ fn paint_rotate_angle_guide(draw: &craft::ui::primitives::Draw<'_>, cx: &ToolCon
     draw.fill(&pivot, white);
     draw.stroke(&pivot, StrokeWidth::Thin, halo);
 
-    // Rotation angle label placed opposite the rotated line so neither line crosses it.
+    // Rotation angle label placed opposite the swept side so neither line crosses it.
     let text = format_rotate_degrees(&cx.units(), rotation);
     let layout = draw.layout(&TextRun::new(text.as_str()).role(TypeRole::Caption).data_color(DataColor::new(egui::Color32::WHITE)), f32::INFINITY);
     let pad = egui::Vec2::new(6.0, 2.5);
     let size = layout.size() + 2.0 * pad;
-    let label_pos = if up.x >= 0.0 {
+    let label_pos = if swept >= 0.0 {
         egui::pos2(center.x - 12.0 - size.x, center.y - size.y * 0.5)
     } else {
         egui::pos2(center.x + 12.0, center.y - size.y * 0.5)
@@ -1266,12 +1287,25 @@ fn format_rotate_degrees(units: &craft::ui::runtime::env::Units, deg: f64) -> St
     format!("{}°", units.number_ungrouped(clean, 0..=1))
 }
 
+/// Whether plain `Space` is currently bound to `MomentaryCommands::Hand`.
+fn space_binds_hand(ctx: &egui::Context) -> bool {
+    let Some(keymap) = craft::ui::runtime::commands::keymap(ctx) else {
+        return true;
+    };
+    let hand = craft::keymap::CommandRef::from(MomentaryCommands::Hand);
+    let chord = Chord::new(craft::keymap::Mods::NONE, Key::Space);
+    matches!(keymap.lookup_where(&chord, false, &craft::keymap::Active::NONE, &[], &|c| c == &hand), craft::keymap::Lookup::Run(_))
+}
+
 /// Whether momentary Rotate View (`Space+Shift` or dedicated `MomentaryCommands::RotateView`)
 /// should run through [`RotateViewCanvasTool`] so every way of turning the view uses the same
 /// angle guide. Latches the `Shift`-before-`Space` hold across frames until `Space` is released.
 fn want_momentary_rotate(ui: &Ui, pass: &ToolPass, momentary: &Momentary, momentary_drag_active: bool) -> bool {
     if ToolHost::in_gesture(ui.ctx(), pass.id) {
         return momentary_drag_active;
+    }
+    if crate::touch::finger_navigates_only() {
+        return false;
     }
     if momentary.held() == Some(MomentaryCommands::RotateView) {
         return true;
@@ -1283,7 +1317,7 @@ fn want_momentary_rotate(ui: &Ui, pass: &ToolPass, momentary: &Momentary, moment
     let shift = ui_mods.shift || pass_mods.shift;
     let other = ui_mods.alt || ui_mods.command || ui_mods.ctrl || ui_mods.mac_cmd || pass_mods.alt || pass_mods.cmd || pass_mods.ctrl;
     let held = momentary.held() == Some(MomentaryCommands::Hand)
-        || (has_canvas_keys(ui.ctx(), pass.id) && (ui.input(|i| i.key_pressed(egui::Key::Space)) || was_held));
+        || (has_canvas_keys(ui.ctx(), pass.id) && space_binds_hand(ui.ctx()) && (ui.input(|i| i.key_pressed(egui::Key::Space)) || was_held));
     ui.data_mut(|d| {
         if space_down && held {
             d.insert_temp(hold_id, true);
@@ -1924,6 +1958,11 @@ pub(crate) fn in_gesture(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
 /// Whether a momentary view tool (Space, Cmd+Space, ...) is in effect.
 pub(crate) fn view_tool_held(app: &VectorcraftApp) -> bool {
     app.canvas.momentary.as_ref().is_some_and(|m| m.held().is_some())
+        || app
+            .ui_ctx
+            .as_ref()
+            .zip(crate::doc_windows::current(app))
+            .is_some_and(|(ctx, win)| ctx.data(|d| d.get_temp::<bool>(super::canvas_id(win).with("shift-space-rotate-hold"))).unwrap_or(false))
 }
 
 /// Send a pointer event to the active tool and act on UI requests (dialogs, tool switches).
