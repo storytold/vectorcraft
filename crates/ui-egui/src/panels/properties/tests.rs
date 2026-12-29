@@ -2083,28 +2083,14 @@ fn a_pending_liquify_draft_requires_a_visible_tool_options_section() {
     }
 }
 
-/// A tool with an options dialog shows its options in the section too, unless it is listed here with the reason.
+/// A tool with an options dialog shows its options in the section too.
 #[test]
 fn each_tool_with_an_options_dialog_shows_its_options_in_the_section() {
-    const DIALOG_ONLY: &[(&str, &str)] = &[
-        ("rectangularGrid", "the section has no rows for the grid's dividers and skew"),
-        ("polarGrid", "the section has no rows for the grid's dividers and skew"),
-        ("arc", "the section has no rows for the arc's lengths, type and slope"),
-        ("lineSegment", "the section has no rows for the line's length and angle"),
-        ("ellipse", "the section has no rows for the ellipse's size"),
-        ("flare", "the section has no rows for the flare's rays and rings"),
-        ("blend", "the section has no rows for the blend's spacing"),
-        ("dimension", "the section has no rows for the dimension's style"),
-        ("perspectiveGrid", "the section has no rows for the grid's widgets"),
-    ];
     let with_dialog: Vec<&str> =
         vectorcraft_tools::catalog::all_tools().map(|tool| tool.id).filter(|tool| crate::toolbar::has_options_dialog(tool)).collect();
-    let without_rows: Vec<&str> = with_dialog.iter().copied().filter(|tool| !tool_section::shows_options(tool)).collect();
-    let mut listed: Vec<&str> = DIALOG_ONLY.iter().map(|(tool, _)| *tool).collect();
-    let mut unlisted = without_rows.clone();
-    listed.sort_unstable();
-    unlisted.sort_unstable();
-    assert_eq!(unlisted, listed, "a tool with an options dialog needs rows in OPTIONS (tool_section.rs), or a reason here");
+    assert!(with_dialog.contains(&"dimension"));
+    let without_rows: Vec<&str> = with_dialog.into_iter().filter(|tool| !tool_section::shows_options(tool)).collect();
+    assert_eq!(without_rows, Vec::<&str>::new(), "a tool with an options dialog needs rows in OPTIONS (tool_section.rs)");
 }
 
 /// A panel with `tool` active and nothing selected.
@@ -2278,6 +2264,13 @@ fn a_switch_in_the_section_saves_only_its_own_option() {
         ("pencil", "Keep selected", "keepSelected"),
         ("warp", "Show Brush Size", "showBrush"),
         ("wrinkle", "Out Tangent Handles", "affectOut"),
+        ("rectangularGrid", "Fill Grid", "fill"),
+        ("polarGrid", "Create Compound Path From Ellipses", "compound"),
+        ("arc", "Fill Arc", "fillArc"),
+        ("lineSegment", "Fill Line", "fillLine"),
+        ("arc", "Join to Open Path Ends", "join"),
+        ("lineSegment", "Join to Open Path Ends", "join"),
+        ("flare", "Rays", "raysOn"),
         (vectorcraft_tools::addons::anchor_eraser::ID, "Pressure", "pressure"),
         (vectorcraft_tools::addons::tangent_circle::ID, "Ask For Circle Radius", "askRadius"),
     ] {
@@ -2550,9 +2543,358 @@ fn a_zero_typed_for_a_distance_leaves_the_field_open_until_the_typing_ends() {
     assert!(!panel.enabled_role(name, Role::SPIN_BUTTON), "0 switches the row off");
 }
 
-/// Two rows show a preference in place of an option of the tool, and set that preference.
+/// The active document as it is and its number of undo steps, which no option changes.
+fn artwork(panel: &Panel) -> (vectorcraft_doc::Document, usize) {
+    let app = panel.app();
+    let state = app.session.active().unwrap();
+    ((*state.doc).clone(), state.history.undo.len())
+}
+
+#[test]
+fn a_number_typed_for_a_drawing_tool_is_saved_before_the_canvas_takes_the_press() {
+    for (tool, field, key) in [
+        ("rectangularGrid", "Width", "width"),
+        ("rectangularGrid", "Horizontal Dividers", "rows"),
+        ("polarGrid", "Radial Dividers", "radial"),
+        ("arc", "X Axis", "lengthX"),
+        ("lineSegment", "Length", "length"),
+        ("lineSegment", "Angle", "angle"),
+        ("ellipse", "Anchors", "anchors"),
+        ("flare", "Diameter", "diameter"),
+        ("flare", "Path", "pathLength"),
+    ] {
+        let mut panel = tool_panel(tool);
+        let drawn = artwork(&panel);
+        let mut expected = panel.app().session.tool_options_of(tool);
+        type_over(&mut panel, field, "37");
+        assert_eq!(panel.app().session.tool_options_of(tool), expected, "{tool}: typing {field} saves nothing");
+        commit_tool_draft(&mut panel.app());
+        assert_eq!(tool_option(&panel, tool, key).as_f64(), Some(37.0), "{tool}: {field}");
+        expected[key] = tool_option(&panel, tool, key);
+        assert_eq!(panel.app().session.tool_options_of(tool), expected, "{tool}: {field} is the only option saved");
+        assert!(artwork(&panel) == drawn, "{tool}: {field} draws nothing");
+    }
+}
+
+/// A line drawn with a negative length points the other way, so its length and its angle are saved together.
+#[test]
+fn a_negative_line_length_turns_the_angle() {
+    for (text, length) in [("-80", 80.0), ("-50", 50.0)] {
+        let mut panel = tool_panel("lineSegment");
+        panel.app().run("tool.setOption", json!({"values": {"length": 80, "angle": 30}})).unwrap();
+        type_over(&mut panel, "Length", text);
+        panel.key(Key::Enter, Modifiers::NONE);
+        assert_eq!(tool_option(&panel, "lineSegment", "length").as_f64(), Some(length), "{text}");
+        assert_eq!(tool_option(&panel, "lineSegment", "angle").as_f64(), Some(210.0), "{text}");
+    }
+
+    // Enter after a press on the canvas ends the edit the press saved, and does not turn the angle again.
+    let mut panel = tool_panel("lineSegment");
+    panel.app().run("tool.setOption", json!({"values": {"length": 80, "angle": 30}})).unwrap();
+    type_over(&mut panel, "Length", "-80");
+    commit_tool_draft(&mut panel.app());
+    assert!(panel.app().ui.properties_panel.rows_saved_on_press.is_some());
+    panel.frame();
+    assert!(panel.focused_role("Length", Role::SPIN_BUTTON));
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(tool_option(&panel, "lineSegment", "length").as_f64(), Some(80.0));
+    assert_eq!(tool_option(&panel, "lineSegment", "angle").as_f64(), Some(210.0));
+
+    // Another option that changes in between keeps its new value.
+    let mut panel = tool_panel("lineSegment");
+    panel.app().run("tool.setOption", json!({"values": {"length": 80, "angle": 30}})).unwrap();
+    type_over(&mut panel, "Length", "-80");
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(tool_option(&panel, "lineSegment", "angle").as_f64(), Some(210.0));
+    panel.app().run("tool.setOption", json!({"key": "fillLine", "value": true})).unwrap();
+    panel.frame();
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(tool_option(&panel, "lineSegment", "length").as_f64(), Some(80.0));
+    assert_eq!(tool_option(&panel, "lineSegment", "angle").as_f64(), Some(210.0));
+    assert_eq!(tool_option(&panel, "lineSegment", "fillLine"), json!(true));
+
+    type_over(&mut panel, "Length", "-80");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(tool_option(&panel, "lineSegment", "angle").as_f64(), Some(30.0));
+
+    type_over(&mut panel, "Length", "-80");
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(tool_option(&panel, "lineSegment", "angle").as_f64(), Some(210.0));
+    drop_unshown_tool_draft(&mut panel.app());
+    panel.app().select_tool("selection");
+    panel.frame();
+    drop_unshown_tool_draft(&mut panel.app());
+    assert!(panel.app().ui.properties_panel.rows_saved_on_press.is_none());
+    panel.app().select_tool("lineSegment");
+    panel.frame();
+    type_over(&mut panel, "Length", "-80");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(tool_option(&panel, "lineSegment", "angle").as_f64(), Some(30.0));
+}
+
+#[test]
+fn a_count_outside_the_range_of_a_drawing_tool_reports_the_range() {
+    use craft::ui::text::TextWords;
+
+    for (tool, field, key, low, high) in
+        [("rectangularGrid", "Vertical Dividers", "columns", "0", "999"), ("polarGrid", "Concentric Dividers", "concentric", "0", "999")]
+    {
+        let mut panel = tool_panel(tool);
+        type_over(&mut panel, field, "5000");
+        panel.key(Key::Enter, Modifiers::NONE);
+        let expected = Env::of_root(panel.ctx()).words::<TextWords>().range_integer.fill(&[("low", low), ("high", high)]);
+        assert_eq!(tool_option(&panel, tool, key).as_f64(), Some(999.0), "{tool}");
+        assert_eq!(panel.app().ui.status, expected, "{tool}");
+    }
+    let mut panel = tool_panel("ellipse");
+    type_over(&mut panel, "Anchors", "1");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(tool_option(&panel, "ellipse", "anchors").as_f64(), Some(2.0));
+}
+
+/// The number of rays is whole: a press on the canvas never leaves a fraction that the tool refuses.
+#[test]
+fn a_fraction_typed_for_the_flares_rays_is_saved_whole() {
+    let mut panel = tool_panel("flare");
+    panel.click_role_nth("Number", Role::SPIN_BUTTON, 0);
+    panel.key(Key::A, Modifiers::COMMAND);
+    panel.type_text("12.4");
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(tool_option(&panel, "flare", "rays"), json!(12), "{}", panel.app().ui.status);
+}
+
+/// Groups and fields that belong together share a line in a panel of the default width.
+#[test]
+fn paired_tool_options_stand_side_by_side() {
+    for (tool, pairs) in [
+        ("flare", vec![("Center", "Halo"), ("Rays", "Rings")]),
+        ("arc", vec![("X Axis", "Y Axis")]),
+        ("rectangularGrid", vec![("Width", "Height")]),
+        ("polarGrid", vec![("Width", "Height")]),
+    ] {
+        let mut app = new_app();
+        app.select_tool(tool);
+        let mut panel = Panel::new(app, |app, ui| {
+            ui.set_max_width(290.0);
+            show(app, ui);
+        });
+        panel.frame();
+        let at = |name: &str| *panel.painted(name).first().unwrap_or_else(|| panic!("{tool} shows {name}"));
+        for (first, second) in pairs {
+            assert!(at(second).left() > at(first).right(), "{tool}: {second} is to the right of {first}");
+            assert!((at(second).center().y - at(first).center().y).abs() < 2.0, "{tool}: {second} is on the line of {first}");
+        }
+    }
+}
+
+#[test]
+fn switching_the_flares_rays_off_dims_their_rows() {
+    let mut panel = tool_panel("flare");
+    assert!(panel.enabled_role("Longest", Role::SPIN_BUTTON));
+    panel.click("Rays");
+    panel.frame();
+    assert!(!panel.enabled_role("Longest", Role::SPIN_BUTTON));
+    assert!(panel.enabled_role("Largest", Role::SPIN_BUTTON), "the rings keep their rows");
+}
+
+#[test]
+fn blend_options_in_the_section_change_new_blends_only() {
+    use vectorcraft_doc::live::{BlendDefaults, BlendOrientation, BlendSpacing};
+
+    let mut app = new_app();
+    let ids: Vec<Value> =
+        [10, 200].map(|x| app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].clone()).into();
+    app.run("object.blend.make", json!({"ids": ids, "spacing": "steps", "steps": 3})).unwrap();
+    app.run("select.none", json!({})).unwrap();
+    app.session.prefs.blend_options =
+        Some(BlendDefaults { spacing: BlendSpacing::Steps(1200), rings: true, stroke_edges: true, ..BlendDefaults::default() });
+    app.select_tool("blend");
+    let mut panel = Panel::new(app, show);
+    let drawn = artwork(&panel);
+    let saved = |panel: &Panel| panel.app().session.prefs.blend_options.unwrap();
+
+    panel.click("Align to Path");
+    assert_eq!(saved(&panel).orientation, BlendOrientation::AlignToPath);
+    assert_eq!(saved(&panel).spacing, BlendSpacing::Steps(1200));
+
+    type_over(&mut panel, "Steps", "8");
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(saved(&panel).spacing, BlendSpacing::Steps(8));
+    panel.frame();
+    let expected = BlendDefaults {
+        spacing: BlendSpacing::Steps(8),
+        orientation: BlendOrientation::AlignToPath,
+        rings: true,
+        stroke_edges: true,
+        ..BlendDefaults::default()
+    };
+    assert_eq!(saved(&panel), expected, "the options that have no row stay");
+
+    panel.click_role("Spacing", Role::COMBO_BOX);
+    panel.click_menu_item("Specified Distance");
+    panel.frame();
+    type_over(&mut panel, "Distance", "25");
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(saved(&panel), BlendDefaults { spacing: BlendSpacing::Distance(25.0), ..expected });
+    assert!(artwork(&panel) == drawn, "no blend changes");
+}
+
+#[test]
+fn perspective_grid_options_in_the_section_set_the_preference() {
+    use vectorcraft_tools::distort::perspective::widget::{WidgetCorner, WidgetOptions};
+
+    let mut panel = tool_panel("perspectiveGrid");
+    let drawn = artwork(&panel);
+    panel.click_role("Widget Position", Role::COMBO_BOX);
+    panel.click_menu_item(WidgetCorner::BottomRight.label());
+    panel.frame();
+    panel.click("Intersection of Gridlines");
+    let expected = WidgetOptions { position: WidgetCorner::BottomRight, gridline_intersection: false, ..WidgetOptions::default() };
+    assert_eq!(panel.app().session.prefs.perspective_widget, expected);
+    panel.click("Show Active Plane Widget");
+    panel.frame();
+    assert!(!panel.enabled_role("Widget Position", Role::COMBO_BOX));
+    assert!(artwork(&panel) == drawn);
+}
+
+/// The style of new dimensions.
+fn dimension_style(panel: &Panel) -> vectorcraft_doc::dimension::DimensionOptions {
+    serde_json::from_value(tool_option(panel, "dimension", "style")).unwrap()
+}
+
+#[test]
+fn a_dimension_style_edit_in_the_section_changes_only_its_own_option() {
+    let mut panel = tool_panel("dimension");
+    panel.app().run("prefs.set", json!({"key":"dimensionOptionsPerDocument","value":true})).unwrap();
+    let drawn = artwork(&panel);
+    assert!(drawn.0.dimension_measurement.is_none());
+    let mut expected = dimension_style(&panel);
+
+    type_over(&mut panel, "Font Size", "17");
+    assert_eq!(dimension_style(&panel), expected, "typing alone saves nothing");
+    panel.key(Key::Escape, Modifiers::NONE);
+    commit_tool_draft(&mut panel.app());
+    assert_eq!(dimension_style(&panel), expected, "Escape saves nothing");
+    type_over(&mut panel, "Font Size", "17");
+    commit_tool_draft(&mut panel.app());
+    expected.font_size = 17.0;
+    assert_eq!(dimension_style(&panel), expected);
+    assert!(artwork(&panel) == drawn);
+
+    panel.click_role("Units", Role::COMBO_BOX);
+    panel.click_menu_item("Millimeters");
+    panel.frame();
+    expected.units = serde_json::from_value(json!("mm")).unwrap();
+    let (doc, undo) = artwork(&panel);
+    assert_eq!(doc.dimension_measurement.unwrap().units, expected.units);
+    assert_eq!(undo, drawn.1 + 1);
+
+    panel.click("Hide Units");
+    expected.hide_units = !expected.hide_units;
+    assert_eq!(dimension_style(&panel), expected);
+
+    panel.type_into("Scale", "1:10");
+    expected.scale = "1:10".into();
+    assert_eq!(dimension_style(&panel), expected);
+
+    let before_mode = artwork(&panel);
+    panel.click("Radial");
+    assert_eq!(tool_option(&panel, "dimension", "mode"), json!("radial"));
+    assert_eq!(dimension_style(&panel), expected, "the kind of dimension keeps the style");
+    assert!(artwork(&panel) == before_mode);
+}
+
+#[test]
+fn changing_where_dimension_measurements_are_saved_ends_the_edit() {
+    let mut panel = tool_panel("dimension");
+    let before = dimension_style(&panel);
+    type_over(&mut panel, "Font Size", "17");
+    assert!(panel.app().ui.properties_panel.rows_draft.is_some());
+    panel.app().run("prefs.set", json!({"key":"dimensionOptionsPerDocument","value":true})).unwrap();
+    commit_tool_draft(&mut panel.app());
+    panel.frame();
+    panel.key(Key::Enter, Modifiers::NONE);
+    assert_eq!(dimension_style(&panel), before);
+}
+
+#[test]
+fn a_dimension_entry_that_is_no_value_is_refused_with_the_reason() {
+    use craft::ui::text::TextWords;
+
+    let mut panel = tool_panel("dimension");
+    let before = dimension_style(&panel);
+    panel.type_into("Scale", "ten");
+    let reason = vectorcraft_doc::dimension::DimensionOptions { scale: "ten".into(), ..before.clone() }.validate().unwrap_err();
+    assert!(panel.app().ui.status.contains(&reason), "{}", panel.app().ui.status);
+    assert_eq!(dimension_style(&panel), before);
+
+    type_over(&mut panel, "Arrow Scale", "9000");
+    panel.key(Key::Enter, Modifiers::NONE);
+    let env = Env::of_root(panel.ctx());
+    let words = env.words::<TextWords>();
+    let end = |value| words.range_end.fill(&[("n", env.units().number(value, 2..=2).as_str()), ("unit", "%")]);
+    let expected = words.range_value.fill(&[("low", end(1.0).as_str()), ("high", end(1000.0).as_str())]);
+    assert_eq!(dimension_style(&panel).arrow_scale, 1000.0);
+    assert_eq!(panel.app().ui.status, expected);
+}
+
+#[test]
+fn a_dimension_color_picked_in_the_section_goes_to_new_dimensions() {
+    use craft::color_ui::ui::ColorPickerDialog;
+    use craft::ui::dialog::StackDialog as _;
+
+    for action in ["accept", "cancel", "switch document", "revert"] {
+        let mut app = new_app();
+        let made = app.run("dimension.create", json!({"a": [0, 0], "b": [72, 0]})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.none", json!({})).unwrap();
+        app.select_tool("dimension");
+        let mut panel = Panel::new(app, |app, ui| {
+            show(app, ui);
+            crate::tests::picks::dialogs(app, ui);
+            crate::dialogs::dimension::pump(app, ui.ctx());
+        });
+        let drawn = artwork(&panel);
+        let mut expected = dimension_style(&panel);
+        panel.click("Line Color");
+        panel.frame();
+        let (dialogs, ctx) = (panel.app().dialogs().unwrap(), panel.ctx().clone());
+        let id = dialogs.with(|host| host.get::<ColorPickerDialog>().map(|picker| picker.id())).unwrap();
+        dialogs.with(|host| host.set_json_field(&ctx, id, "color", json!("#123456"))).unwrap();
+        // An option set while the picker is open stays.
+        expected.precision = 5;
+        panel.app().run("tool.setOption", json!({"values": {"style": expected}})).unwrap();
+        match action {
+            "accept" => expected.line_color = [0x12, 0x34, 0x56],
+            "switch document" => drop(panel.app().run("file.new", json!({"width": 400, "height": 300})).unwrap()),
+            "revert" => panel.app().session.active_mut().unwrap().reverts += 1,
+            _ => {}
+        }
+        let closed = dialogs.with(|host| if action == "cancel" { host.cancel_by_id(&ctx, id) } else { host.confirm_by_id(&ctx, id) });
+        assert!(closed, "{action}");
+        panel.frame();
+        panel.frame();
+        assert_eq!(dimension_style(&panel), expected, "{action}");
+        if action != "switch document" {
+            assert!(artwork(&panel) == drawn, "{action}: dimension {made} keeps its color");
+        }
+    }
+}
+
+/// Some rows show a preference in place of an option of the tool, and set that preference.
 #[test]
 fn the_rows_of_a_preference_set_the_preference() {
+    for (tool, label, read) in [
+        ("arc", "Ease Arc Ends Toward the Chord", (|prefs| prefs.ease_arc_ends) as fn(&vectorcraft_engine::Prefs) -> bool),
+        ("ellipse", "Keep Ellipses with Other Anchor Counts Live", |prefs| prefs.keep_ellipse_anchors_live),
+    ] {
+        let mut panel = tool_panel(tool);
+        let before = read(&panel.app().session.prefs);
+        let options = panel.app().session.tool_options_of(tool);
+        panel.click(label);
+        assert_eq!(read(&panel.app().session.prefs), !before, "{tool}");
+        assert_eq!(panel.app().session.tool_options_of(tool), options, "{tool}");
+    }
+
     let mut panel = tool_panel("paintbrush");
     let before = panel.app().session.prefs.paintbrush_click_draws_dot;
     panel.click("Paintbrush Click Draws a Dot");

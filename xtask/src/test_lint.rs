@@ -255,15 +255,19 @@
 //!   quarter turn a little off ([`inexact_turn`]).
 //! - `silent-cut`: a reader of files that stops at a limit and does not say so ([`silent_cut`]).
 //!
-//! Two rules read code that ships, for work that grows with the square of what a file holds:
+//! Three rules read code that ships, for work that grows with the square of what a file holds:
 //! - `name-scan-in-loop`: a loop that searches a list by name and adds to the same list
 //!   ([`name_scan`]).
+//! - `repeat-scan-in-loop`: a loop that searches a list for an equal entry and adds to the same list
+//!   ([`repeat_scan`]).
 //! - `paired-search`: a loop that searches the rest of a text twice on each pass and uses the nearer
 //!   result ([`paired_search`]).
 //!
-//! One reads code that ships for a wrong answer:
+//! Two read code that ships for a wrong answer:
 //! - `refused-boolean`: the area of a boolean operation that gives an empty path when it refuses its
 //!   input, so shapes too complex to combine count as shapes that do not overlap ([`refused_boolean`]).
+//! - `uncut-outline`: a tool or a command that takes the outline of a path without the clipping masks
+//!   around it ([`uncut_outline`]).
 //!
 //! `clamped-param` also reads code that ships: a command param outside its range that is moved into it,
 //! so the command does something other than it was asked and gives no error ([`clamped_param`]).
@@ -290,6 +294,9 @@
 //!   ([`lost_setting`]).
 //! - `dropped-notes`: a command that loads a native file without the notes about what the file lost
 //!   ([`dropped_notes`]).
+//!
+//! `param-in-edit` also reads code that ships: a param that can refuse a command after its edit has ended
+//! the typing in progress ([`param_in_edit`]).
 //!
 //! One rule reads all the code at every run, and fails on every hit:
 //! - `shared-method`: code that does by itself what a shared method does, from a table of the methods, the
@@ -381,6 +388,7 @@ mod os_paths;
 mod paired_search;
 mod panel_dialog;
 mod parallel;
+mod param_in_edit;
 mod path_slash;
 mod path_word;
 mod plugin_time;
@@ -389,6 +397,7 @@ mod random_source;
 mod reach;
 mod refused_boolean;
 mod render_origin;
+mod repeat_scan;
 mod section_name;
 mod session_fonts;
 mod set_compare;
@@ -403,6 +412,7 @@ mod thread_limit;
 mod thread_spawn;
 mod timed_gate;
 mod unbounded_wait;
+mod uncut_outline;
 mod unheld_answer;
 mod unknown_command;
 mod unpainted_bounds;
@@ -534,8 +544,10 @@ pub enum Rule {
     SharedTest,
     PluginTime,
     NameScanInLoop,
+    RepeatScanInLoop,
     PairedSearch,
     RefusedBoolean,
+    UncutOutline,
     UnseededRandom,
     CopiedFile,
     ThreadSpawn,
@@ -543,6 +555,7 @@ pub enum Rule {
     RandomSource,
     PathSlash,
     LostSetting,
+    ParamInEdit,
     DroppedNotes,
     IdleFrame,
 }
@@ -624,8 +637,10 @@ impl Rule {
         Rule::SharedTest,
         Rule::PluginTime,
         Rule::NameScanInLoop,
+        Rule::RepeatScanInLoop,
         Rule::PairedSearch,
         Rule::RefusedBoolean,
+        Rule::UncutOutline,
         Rule::UnseededRandom,
         Rule::CopiedFile,
         Rule::ThreadSpawn,
@@ -633,6 +648,7 @@ impl Rule {
         Rule::RandomSource,
         Rule::PathSlash,
         Rule::LostSetting,
+        Rule::ParamInEdit,
         Rule::DroppedNotes,
         Rule::IdleFrame,
     ];
@@ -714,8 +730,10 @@ impl Rule {
             Rule::SharedTest => "shared-test",
             Rule::PluginTime => "plugin-time",
             Rule::NameScanInLoop => "name-scan-in-loop",
+            Rule::RepeatScanInLoop => "repeat-scan-in-loop",
             Rule::PairedSearch => "paired-search",
             Rule::RefusedBoolean => "refused-boolean",
+            Rule::UncutOutline => "uncut-outline",
             Rule::UnseededRandom => "unseeded-random",
             Rule::CopiedFile => "copied-file",
             Rule::ThreadSpawn => "thread-spawn",
@@ -723,6 +741,7 @@ impl Rule {
             Rule::RandomSource => "random-source",
             Rule::PathSlash => "path-slash",
             Rule::LostSetting => "lost-setting",
+            Rule::ParamInEdit => "param-in-edit",
             Rule::DroppedNotes => "dropped-notes",
             Rule::IdleFrame => "idle-frame",
         }
@@ -909,6 +928,12 @@ impl Rule {
             Rule::NameScanInLoop => {
                 "keep the names in a `HashSet` next to the list, or their places in a `HashMap`, filled before the loop: a file with many names makes the loop take the square of their number. If the list stays short, say what limits it in an allow comment"
             }
+            Rule::RepeatScanInLoop => {
+                "keep the entries in a `HashSet` next to the list and add one when `seen.insert(…)` is true: each pass reads all earlier entries, so the loop takes the square of their number. If the list stays short, say what limits it in an allow comment"
+            }
+            Rule::UncutOutline => {
+                "take the path from `shape_builder_shapes` in crates/tools/src/builder, which cuts it to every clipping mask around it, or give the outermost clip group to `shown_paths`, which cuts to the masks inside that group: a click must not find a part that a clip group hides. If no mask can be around the path, or the tool changes hidden parts on purpose, say so in an allow comment"
+            }
             Rule::PairedSearch => {
                 "search once for whichever comes first, with `rest.find(['{', ';'])` or a helper like `find_any` in crates/svg/src/import/scan.rs: a text that holds one of them many times makes each pass read all of the rest for the other"
             }
@@ -929,6 +954,9 @@ impl Rule {
             }
             Rule::RandomSource => {
                 "take the value from `getrandom::fill` or `getrandom::u64`, and give the caller the error when the system has no random numbers"
+            }
+            Rule::ParamInEdit => {
+                "read and check the param before the edit, and use the value inside it: the edit ends typing in progress first, so a param refused inside it leaves the typing as an undo step of its own"
             }
             Rule::PathSlash => "replace the `\\` only where `cfg!(windows)`: on other systems it is a character of a file's name",
             Rule::LostSetting => {
@@ -1038,19 +1066,23 @@ fn route_gate_changed(
 /// when the lint did not report it at the base: only test builds had the code, in a module file or in an
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
-/// `random-source`, `path-slash`, `lost-setting` and `dropped-notes`, which read the code that ships too.
+/// `uncut-outline`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit` and `dropped-notes`, which read the
+/// code that ships too.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
         hit.rule,
         Rule::NameScanInLoop
+            | Rule::RepeatScanInLoop
             | Rule::PairedSearch
             | Rule::RefusedBoolean
+            | Rule::UncutOutline
             | Rule::CopiedFile
             | Rule::ThreadSpawn
             | Rule::RandomSource
             | Rule::PathSlash
             | Rule::LostSetting
+            | Rule::ParamInEdit
             | Rule::DroppedNotes
             | Rule::IdleFrame
     )
@@ -3732,7 +3764,9 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(plugin_time::hits(&file, inherited_cfgs, &ctx.short_crates));
     hits.extend(name_scan::hits(&file, inherited_cfgs));
     hits.extend(paired_search::hits(&file, inherited_cfgs));
+    hits.extend(repeat_scan::hits(&file, inherited_cfgs));
     hits.extend(refused_boolean::hits(&file, inherited_cfgs));
+    hits.extend(uncut_outline::hits(&file, inherited_cfgs));
     hits.extend(unseeded_random::hits(&file, inherited_cfgs));
     hits.extend(copied_file::hits(&file, inherited_cfgs));
     hits.extend(thread_spawn::hits(&file, inherited_cfgs));
@@ -3741,6 +3775,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(path_slash::hits(&file, inherited_cfgs));
     hits.extend(lost_setting::hits(&file, inherited_cfgs));
     hits.extend(dropped_notes::hits(&file, inherited_cfgs));
+    hits.extend(param_in_edit::hits(&file, inherited_cfgs));
     hits.extend(idle_frame::hits(&file));
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };

@@ -238,6 +238,82 @@ fn a_changed_file_that_went_away_since_the_look_is_tried_again() {
     assert_eq!(colour(&s), BLUE);
 }
 
+/// A file that comes back to a link's stored path between the look and its end is not read for the
+/// change of the file found beside the document before it. It is remembered, and its next change counts.
+#[test]
+fn a_file_that_came_back_since_the_look_is_not_read_for_the_change_of_another() {
+    let dir = Folder::new("watch-came-back");
+    let (stored, moved) = (dir.file("links/art.png"), dir.file("art.png"));
+    write(&stored, &png(40, 40, RED));
+    let mut s = session();
+    s.prefs.update_links = "automatically".into();
+    s.doc_mut().unwrap().path = Some(dir.file("doc.vectorcraft"));
+    let id = place(&mut s, &stored);
+    std::fs::rename(&stored, &moved).unwrap();
+    look(&mut s);
+    save(&moved, &png(40, 40, BLUE));
+    s.start_link_scan();
+    s.wait_link_scan();
+    write(&stored, &png(20, 20, RED));
+    assert_eq!(s.poll_link_scan().expect("a look ran").unwrap()["updated"], json!([]));
+    assert_eq!(look(&mut s)["updated"], json!([]), "the file that came back is remembered");
+    save(&stored, &png(40, 40, BLUE));
+    assert_eq!(look(&mut s)["updated"], json!([id.0]));
+    assert_eq!(colour(&s), BLUE);
+}
+
+/// Two objects find one file, and the file of one of them comes back to its path before the look ends. A
+/// change of the found file still counts for that object when its own file goes away again.
+#[test]
+fn a_change_skipped_for_one_of_two_objects_is_kept_for_it() {
+    let dir = Folder::new("watch-skipped-one");
+    let (first_path, second_path, beside) = (dir.file("one/art.png"), dir.file("two/art.png"), dir.file("art.png"));
+    let mut s = session();
+    s.prefs.update_links = "automatically".into();
+    s.doc_mut().unwrap().path = Some(dir.file("doc.vectorcraft"));
+    let [first, second] = [&first_path, &second_path].map(|path| {
+        write(path, &png(40, 40, RED));
+        place(&mut s, path)
+    });
+    std::fs::rename(&first_path, &beside).unwrap();
+    std::fs::remove_file(&second_path).unwrap();
+    look(&mut s);
+    save(&beside, &png(40, 40, BLUE));
+    s.start_link_scan();
+    s.wait_link_scan();
+    write(&first_path, &png(20, 20, RED));
+    assert_eq!(s.poll_link_scan().expect("a look ran").unwrap()["updated"], json!([second.0]));
+    std::fs::remove_file(&first_path).unwrap();
+    assert_eq!(look(&mut s)["updated"], json!([first.0]));
+}
+
+/// An object that finds another object's file while that file can't be read yet follows it from then on.
+/// The file as it was found is no change for that object, and the next one is.
+#[test]
+fn an_object_that_found_a_file_still_being_written_follows_it() {
+    let dir = Folder::new("watch-found-partial");
+    let (stored, beside) = (dir.file("links/art.png"), dir.file("art.png"));
+    write(&stored, &png(40, 40, RED));
+    write(&beside, &png(40, 40, RED));
+    let mut s = session();
+    s.prefs.update_links = "automatically".into();
+    s.doc_mut().unwrap().path = Some(dir.file("doc.vectorcraft"));
+    let (first, second) = (place(&mut s, &stored), place(&mut s, &beside));
+    look(&mut s);
+    std::fs::remove_file(&stored).unwrap();
+    let full = png(40, 40, BLUE);
+    save(&beside, &full[..16]);
+    for _ in 0..2 {
+        assert_eq!(look(&mut s)["updated"], json!([]));
+        assert_eq!(image(&s, first).link.unwrap().path, stored);
+    }
+    save(&beside, &full);
+    let mut updated: Vec<u64> = serde_json::from_value(look(&mut s)["updated"].clone()).unwrap();
+    updated.sort_unstable();
+    assert_eq!(updated, [first.0, second.0]);
+    assert_eq!(look(&mut s)["updated"], json!([]));
+}
+
 #[test]
 fn a_file_still_being_written_is_tried_again() {
     let dir = Folder::new("watch-partial");
