@@ -3006,9 +3006,9 @@ impl MemberArt<'_> {
     }
 
     /// Returns the bounds of page art that depends on an ancestor or lacks the group's state.
-    /// Returns `None` if the boxes don't share a usable page or the scan exceeds `unfit_checks_left`.
+    /// The boxes are on one page ([`page_of_boxes`]). Returns `None` if the scan exceeds `unfit_checks_left`.
     fn unfit(&self, editing: &Node, areas: &[Rect], unfit_checks_left: &mut usize) -> Option<Vec<Rect>> {
-        let page = page_of_boxes(areas, self.pages, &self.doc.artboards).ok()?;
+        let page = page_for(*areas.first()?, self.pages);
         let near = areas.iter().map(|area| starting_in(*area, self.art, self.by_x).len()).sum();
         let left = unfit_checks_left.checked_sub(near);
         *unfit_checks_left = left.unwrap_or(0);
