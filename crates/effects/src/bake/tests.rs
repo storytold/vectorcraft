@@ -6241,6 +6241,10 @@ fn blends_of_several_spot_colors_are_kept_live() {
         (["Ink A", "Ink B", ""], ["", "Ink A", "Ink B"], true),
         (["Ink A", "black", ""], ["", "Ink A", "black"], true),
         (["Ink A", "Ink A", ""], ["", "Ink A", "Ink A"], false),
+        // Each member pairs with one of the same ink.
+        (["Ink A", "Ink B", ""], ["Ink A", "Ink B", ""], false),
+        (["Ink A", "black", ""], ["Ink A", "black", ""], false),
+        (["Ink A", "Ink B", ""], ["Ink B", "Ink A", ""], true),
         (["black", "", ""], ["black", "", ""], false),
     ] {
         let key = |id: u64, names: [&str; 3]| {
@@ -6258,12 +6262,44 @@ fn blends_of_several_spot_colors_are_kept_live() {
         d.fix_next_id();
         let out = keeping_spot_blends(|| bake_document(&d)).unwrap();
         assert_eq!(matches!(out.node(NodeId(810)).unwrap().kind, NodeKind::Blend { .. }), live, "{from:?} to {to:?}");
+        if !live {
+            assert_eq!(out.layers, bake_document(&d).unwrap().layers, "{from:?} to {to:?}: the steps of composite output");
+        }
         if live {
             d.node_mut(NodeId(820)).unwrap().children_mut().unwrap().push(Arc::new(distorted_repeater(860)));
             d.fix_next_id();
             let out = keeping_spot_blends(|| bake_document(&d)).unwrap();
             assert!(!found(&out, out.node(NodeId(810)).unwrap()), "a writer would leave the distortion out");
         }
+    }
+}
+
+/// The steps of a nested blend that becomes its art in a key of a kept blend knock each other out when the
+/// kept blend, the key or a group around them is a Knockout Group.
+#[test]
+fn a_nested_blend_in_a_kept_spot_blend_keeps_the_knockout_around_it() {
+    let black = Color::cmyk(0.0, 0.0, 0.0, 1.0);
+    let square = |id: u64, swatch: Option<String>| {
+        let mut n = widened_square(id);
+        n.appearance.set_fill(Paint::Solid { color: black, swatch, tint: 1.0 });
+        n
+    };
+    for (knockout, want) in [(None, Knockout::Neutral), (Some(800), Knockout::On), (Some(810), Knockout::On), (Some(820), Knockout::On)] {
+        let nested = Node { id: NodeId(830), ..blend(square(831, None)) };
+        let key = Node::group(NodeId(820), vec![Arc::new(square(821, Some("Ink A".into()))), Arc::new(nested)]);
+        let mut n = blend(key.clone());
+        *n.children_mut().unwrap() = vec![Arc::new(key), Arc::new(square(840, None))];
+        let mut d = Document::new(400.0, 400.0);
+        d.swatches.push(vectorcraft_color::Swatch { name: "Ink A".into(), paint: Paint::solid(black), global: true, spot: true });
+        d.insert(Some(d.layers[0].id), 0, Node::group(NodeId(800), vec![Arc::new(n)])).unwrap();
+        if let Some(id) = knockout {
+            d.node_mut(NodeId(id)).unwrap().knockout = Knockout::On;
+        }
+        d.fix_next_id();
+        let out = keeping_spot_blends(|| bake_document(&d)).unwrap();
+        assert!(is_live(&out, 810), "{knockout:?}");
+        let NodeKind::Repeat(once) = &out.node(NodeId(830)).unwrap().kind else { panic!("{knockout:?}") };
+        assert_eq!(once.source[0].knockout, want, "{knockout:?}");
     }
 }
 

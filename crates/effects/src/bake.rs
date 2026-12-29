@@ -1350,9 +1350,34 @@ fn bake_live_contents(d: &mut Document, n: &Node, place: Place, faces: bool) -> 
     Some(baked)
 }
 
-/// Is `n` a blend with a spot color in its keys, unless all their paints link to that one, or does it
-/// hold such a blend, in the art of its symbol instances too? The steps between paints with different
-/// links are mixed colors without a link to a spot color, and which paints pair is not told here.
+/// Do two keys of a blend have the same members in the same places, each with the same fills and strokes,
+/// the unpainted ones included, in the same links to `spots`? A blend then pairs each paint with one of the
+/// same link. What a live object or type holds is not looked into.
+fn same_places(a: &Node, b: &Node, spots: &[String]) -> bool {
+    let link = |swatch: &Option<String>| swatch.clone().filter(|name| spots.contains(name));
+    let paint = |p: &Paint| match p {
+        Paint::Solid { swatch, .. } => vec![link(swatch)],
+        Paint::Gradient(g) => g.gradient.stops.iter().map(|s| link(&s.swatch)).collect(),
+        Paint::None | Paint::Pattern { .. } => vec![],
+    };
+    let rows =
+        |n: &Node| -> Vec<_> { n.appearance.items.iter().map(|i| (i.is_fill(), i.visible(), i.paint().is_none(), paint(i.paint()))).collect() };
+    let made_again = |n: &Node| (n.is_compound_shape(), n.extras().shaper.is_some(), n.extras().trace.is_some());
+    if std::mem::discriminant(&a.kind) != std::mem::discriminant(&b.kind) || rows(a) != rows(b) || made_again(a) != made_again(b) {
+        return false;
+    }
+    match (&a.kind, &b.kind) {
+        (NodeKind::Group { children: from, clip }, NodeKind::Group { children: to, clip: clips }) => {
+            clip == clips && from.len() == to.len() && from.iter().zip(to).all(|(a, b)| same_places(a, b, spots))
+        }
+        (NodeKind::Mesh(from), NodeKind::Mesh(to)) => from.points.iter().map(|p| link(&p.swatch)).eq(to.points.iter().map(|p| link(&p.swatch))),
+        _ => true,
+    }
+}
+
+/// Is `n` a blend with a spot color and another paint in its keys, unless each paint pairs with one of the
+/// same link ([`same_places`]), or does it hold such a blend, in the art of its symbol instances too? The
+/// steps between paints with different links are mixed colors without a link to a spot color.
 /// Registration counts as a spot color, as it prints on the plates of spot colors.
 fn blends_spots(d: &Document, n: &Node) -> bool {
     /// The art of the symbols that `n` shows, each symbol once.
@@ -1399,9 +1424,11 @@ fn blends_spots(d: &Document, n: &Node) -> bool {
                 && !found
                 && children.len() > 1
             {
-                // Two different links are a spot color and another paint.
+                // Two different links are a spot color and another paint. Keys that pair each paint with
+                // one of the same link don't mix them.
                 let mut all = children.iter().flat_map(|key| links(key));
-                found = all.next().is_some_and(|first| all.any(|link| link != first));
+                found = all.next().is_some_and(|first| all.any(|link| link != first))
+                    && children.windows(2).any(|keys| links(&keys[0]) != links(&keys[1]) || !same_places(&keys[0], &keys[1], &spots));
             }
         });
     }
@@ -3818,11 +3845,11 @@ pub fn keep_knockout_element(n: &Node, knocked_out: bool, apart: &mut Node) {
     }
 }
 
-/// Do the groups and layers around `n` in `d`, or the page, make it an element of a knockout group?
+/// Do the groups, layers and blends around `n` in `d`, or the page, make it an element of a knockout group?
 /// `false` for an object that is not in the layers of `d`.
 fn knocked_out_in(d: &Document, n: &Node) -> bool {
     let Some(around) = d.ancestry(n.id) else { return false };
-    around.iter().filter(|id| **id != n.id).filter_map(|id| d.node(*id)).fold(d.page_knockout, |on, a| a.knocks_out(on))
+    around.iter().filter(|id| **id != n.id).filter_map(|id| d.node(*id)).fold(d.page_knockout, |on, a| a.members_knock_out(on))
 }
 
 /// Does the canvas draw the fills or strokes of `clip`, the clipping path of a clip group, through
