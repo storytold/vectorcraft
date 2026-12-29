@@ -11320,11 +11320,14 @@ already walks Image Trace. Short agent entry points:
   `variable.makeTextDynamic`, `variable.makeVisibilityDynamic`, `variable.makeImageDynamic`, `variable.makeGraphDynamic`
   (`variable.bind` and `variable.makeTextDynamic` refuse type that already has another text variable and name it),
   `variable.unbind`, `variable.rename`, `variable.delete`, `variable.highlight` (image values are file paths, graph
-  values CSV as `graph.setData`). An image variable binds linked images and placed documents. A data set's image file
-  shows as a linked image, and its EPS, PDF, `.ai` or VectorCraft file as a placed document of its first page, in the
-  bounds of the bound object; the page that a placed document of the same file shows stays. A data set skips a placed
-  document file for an image changed by Perspective Distort or Free Distort and reports why in `warnings` once per file,
-  even when every binding is skipped. The chosen row becomes active even when nothing applies, so Next and Previous
+  values CSV as `graph.setData`). An image variable binds linked images and placed documents.
+  `variable.bind` also binds an embedded image so a data set can give it a file, while `variable.setBinding` refuses
+  embedded images. A data set's image file shows as a linked image, and its EPS, PDF, `.ai` or VectorCraft file as a
+  placed document of its first page, in the bounds of the bound object; the page that a placed document of the same file
+  shows stays. A data set skips a placed
+  document file for an image with a color mask or one changed by Perspective Distort or Free Distort. It reports why
+  a document file could not be read or shown in `warnings` once per file, even when every binding is skipped.
+  The chosen row becomes active even when nothing applies, so Next and Previous
   can move past it. `variable.rename {name, newName?, kind?}` is
   Variable Options: it renames a variable, changes its kind, or both, in one undo step, and adds none when the name
   and kind are the ones it has.
@@ -22485,10 +22488,11 @@ GIF or WebP file whose pixels can't be read is not shown: `links.relink` fails w
 read", and `links.update`, or `document.open` when it reads the file, lists it as missing, its images keeping what they
 showed. When `document.open` or `links.update` reads an ordinary EPS file (PostScript other than DCS, `.ai` or `.ait`)
 for a linked image, the image becomes a placed document. The image's Placement Options determine how it is placed,
-keeping its bounds by default. An image changed by Perspective Distort or Free Distort stays as it is, and its file
-is listed as missing. A placed document whose file is now a DCS
-file or another image file becomes a linked image in the same way. `links.relink` does the same with the
-file it is given, except that it refuses an ordinary EPS file for a distorted image and with `copy`. Without a file system (the web),
+keeping its bounds by default. An image with a color mask or one changed by Perspective Distort or Free Distort stays
+as it is, and its file is listed as missing. A placed document whose file is now a DCS file or another image file
+becomes a linked image in the same way. `links.relink` does the same with the
+file it is given. It refuses an ordinary EPS file with `copy` or for an image with a color mask or one changed by
+Perspective Distort or Free Distort. Without a file system (the web),
 linked images show their previews. A link whose path has a colon and no `/`
 or `\` is read as a classic Mac OS path (`Disk:Folder:file.tif`), a form that older `.ai` files can hold. The link
 keeps that path and is named by its last part. `links.info` gives that part as `fileName` and the rest as `location`,

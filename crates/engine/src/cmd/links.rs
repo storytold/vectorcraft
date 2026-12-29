@@ -199,9 +199,8 @@ struct Group {
     /// The copies of those objects in the art of symbol variants ([`Document::is_variant_art`]),
     /// which that art draws and no command lists or changes.
     copies: Vec<NodeId>,
-    /// Those of `ids` that are images changed by Perspective Distort or Free Distort, which can't become
-    /// placed documents.
-    distorted: Vec<NodeId>,
+    /// Those of `ids` that can show image files only ([`stays_image`]).
+    images_only: Vec<NodeId>,
     /// Placed documents: what they show.
     document: Option<Shown>,
     /// Images: whether the first object showing it shows its inks through the CMYK profile the file
@@ -495,7 +494,7 @@ fn groups_where(
                 key: key.to_string(),
                 ids: vec![],
                 copies: vec![],
-                distorted: vec![],
+                images_only: vec![],
                 document,
                 own_profile: n.extras().embedded_profile,
                 plate_files,
@@ -518,8 +517,8 @@ fn groups_where(
             } else {
                 g.ids.push(id)
             }
-            if !copy && n.is_distorted_image() {
-                g.distorted.push(id);
+            if !copy && stays_image(n) {
+                g.images_only.push(id);
             }
         }
     };
@@ -2537,24 +2536,27 @@ fn is_eps_postscript(path: &str, head: &[u8]) -> bool {
     vectorcraft_pdf::is_postscript(head) && fileio::detect(path, head).is_none_or(|format| !matches!(format.id, "ai" | "ait"))
 }
 
-/// The groups that the file at `f` is read for in place of `g`: when it is an EPS file
-/// ([`is_eps_document`]) and only some of the images of `g` are distorted, the others, which can show
-/// it, and then those.
+/// Images with a color mask or a Perspective Distort or Free Distort transformation stay images.
+fn stays_image(n: &Node) -> bool {
+    n.is_distorted_image() || Document::color_mask_of(n).is_some()
+}
+
+/// The groups that the file at `f` is read for in place of `g`: for an EPS file with mixed images,
+/// read first for the images that can show it, then for those that stay images.
 fn groups_to_read(f: &mut Found, g: Group) -> Vec<Group> {
-    if g.distorted.is_empty() || g.distorted.len() == g.ids.len() || !is_eps_document(f) {
+    if g.images_only.is_empty() || g.images_only.len() == g.ids.len() || !is_eps_document(f) {
         return vec![g];
     }
-    let distorted: BTreeSet<NodeId> = g.distorted.iter().copied().collect();
-    let others = g.ids.iter().copied().filter(|id| !distorted.contains(id)).collect();
-    vec![Group { ids: others, distorted: vec![], ..g.clone() }, Group { ids: g.distorted.clone(), copies: vec![], ..g }]
+    let images_only: BTreeSet<NodeId> = g.images_only.iter().copied().collect();
+    let others = g.ids.iter().copied().filter(|id| !images_only.contains(id)).collect();
+    vec![Group { ids: others, images_only: vec![], ..g.clone() }, Group { ids: g.images_only.clone(), copies: vec![], ..g }]
 }
 
 /// The file at `f` read for group `g` of `d`: its image, or the artboard or page `g` shows. Linked
-/// images whose file is an EPS file show it as placed documents ([`is_eps_document`]), unless one of them
-/// is distorted ([`groups_to_read`]), and placed documents whose file is now a DCS file or another image
-/// file show its image.
+/// images that can become placed documents show an EPS file as a placed document ([`groups_to_read`]).
+/// Placed documents whose file is now a DCS file or another image file show its image.
 fn read_for(d: &Document, f: &mut Found, g: &Group, cmd: &str, reads: &mut ImageReads) -> Result<Read> {
-    let shown = g.document.or_else(|| (is_eps_document(f) && g.distorted.is_empty()).then_some((false, PageBox::Crop)));
+    let shown = g.document.or_else(|| (is_eps_document(f) && g.images_only.is_empty()).then_some((false, PageBox::Crop)));
     if let Some((bounding, page_box)) = shown {
         if !f.has_room() {
             return Err(bad(cmd, format!("`{}`: {}", fileio::file_name(&f.path), super::place::document::no_room())));
@@ -3202,7 +3204,8 @@ fn new_clip_group(d: &mut Document, id: NodeId, (path, rule): FileClip) -> Resul
 /// unreadable path is an error so the dataset application can skip that binding. `notes` gets the
 /// file whose embedded CMYK profile can't be used ([`fileio::ImagePolicies::choose_shown_profile`]),
 /// which leaves off the image's color or see-through white ([`LinkColors::loss`]), or whose document
-/// doesn't show as it is. `refused` gets the document files that distorted images can't show.
+/// doesn't show as it is. `refused` records why a document file could not be read or shown,
+/// including when the object can show only image files ([`stays_image`]).
 pub(crate) fn set_image_from_path(
     d: &mut Document,
     id: NodeId,
@@ -3217,16 +3220,35 @@ pub(crate) fn set_image_from_path(
     // the app connect to another computer.
     let path = fileio::document_path(path, doc_path).map_err(|r| EngineError::Other(format!("the image `{path}` isn't followed: {r}")))?;
     let (page, bounding, page_box) = placed_page_of(d, id, &path, doc_path)?;
+    let refuse_document = |refused: &mut ProfileNotes, err: &EngineError| {
+        let msg = match err {
+            EngineError::Cancelled => return,
+            EngineError::BadParams { msg, .. } | EngineError::Other(msg) => Cow::Borrowed(msg.as_str()),
+            _ => Cow::Owned(err.to_string()),
+        };
+        let name = fileio::file_name(&path);
+        let reason = msg
+            .strip_prefix(format!("`{name}`: ").as_str())
+            .or_else(|| msg.strip_prefix(format!("can't open `{name}`: ").as_str()))
+            .unwrap_or(msg.as_ref());
+        refused.add(&path, reason.to_owned());
+    };
     #[cfg(not(target_arch = "wasm32"))]
-    super::place::document::check_placed_file(&path, C)?;
+    super::place::document::check_placed_file(&path, C).inspect_err(|err| {
+        // Only a size refusal confirms the file is a placed document.
+        if matches!(err, EngineError::BadParams { .. }) {
+            refuse_document(refused, err);
+        }
+    })?;
     let bytes = fileio::share_file(read_file(&path)?);
     if super::place::document::is_document(&path, &bytes) {
-        if d.node(id).is_some_and(Node::is_distorted_image) {
-            let reason = "an image changed by Perspective Distort or Free Distort shows image files only";
+        if d.node(id).is_some_and(stays_image) {
+            let reason = "an image with a color mask, or changed by Perspective Distort or Free Distort, shows image files only";
             refused.add(&path, reason.to_owned());
             return Err(bad(C, reason));
         }
-        let src = super::place::document::source(&path, &bytes, Some(&path), page, bounding, page_box, C)?;
+        let src = super::place::document::source(&path, &bytes, Some(&path), page, bounding, page_box, C)
+            .inspect_err(|err| refuse_document(refused, err))?;
         let note = src.warnings.join("; ");
         let link = LinkInfo { page: Some(page), ..link_info(&path, &bytes) };
         install_read(d, &[id], Read::Document(link, src), Some(Preserve::Bounds), None)?;
@@ -4228,8 +4250,8 @@ fn show_as_images(d: &mut Document, ids: &[NodeId], also: Option<&Showing>, matc
 }
 
 /// Turns images into placed documents of their size at 100% that fill the same boxes, and show the box
-/// `page_box` of a page: `ids`, and those outside the layer tree that show `also`. Placed documents stay
-/// as they are, and so does an image changed by Perspective Distort or Free Distort. An image that its
+/// `page_box` of a page: `ids`, and those outside the layer tree that show `also`. Placed documents and
+/// images that can show only image files ([`stays_image`]) stay as they are. An image that its
 /// old file's clipping path clips isn't clipped any more ([`ClipTo::Off`]).
 fn show_as_documents(d: &mut Document, ids: &[NodeId], also: Option<&Showing>, page_box: PageBox) -> Result<()> {
     // The clipping path that each image content draws its image through, and its points per pixel.
@@ -4245,14 +4267,14 @@ fn show_as_documents(d: &mut Document, ids: &[NodeId], also: Option<&Showing>, p
         return Ok(());
     }
     let clip_now = |n: &Node, held: Option<(&PathData, FillRule)>| match &n.kind {
-        NodeKind::Image(im) if !n.is_distorted_image() => {
+        NodeKind::Image(im) if !stays_image(n) => {
             let old = old.get(&im.key).and_then(|(clip, _)| clip.as_ref()).map(|(path, rule)| (path.transformed(im.xf), *rule));
             placed_clip_to(old.as_ref(), None, None, held)
         }
         _ => ClipTo::Keep,
     };
     let convert = |n: &mut Node| {
-        if n.is_distorted_image() {
+        if stays_image(n) {
             return;
         }
         if let NodeKind::Image(im) = &n.kind {
@@ -5492,6 +5514,8 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
     let mut profile_notes = ProfileNotes::default();
     let mut checked = vec![];
     for (ids, path) in files {
+        #[cfg(not(target_arch = "wasm32"))]
+        super::place::document::check_placed_file(&path, C)?;
         let bytes = fileio::share_file(read_file(&path)?);
         let dcs = super::place::dcs::is_dcs(&bytes);
         let pixels = dcs || (fileio::is_raster_image(&bytes) && !super::place::document::is_document(&path, &bytes));
@@ -5504,7 +5528,7 @@ fn relink(s: &mut Session, p: &Value) -> Result<Value> {
             let Some(n) = stored(&doc, id) else { continue };
             let page = match &n.kind {
                 NodeKind::PlacedDocument(pl) if !pixels => Some((pl.page(), pl.bounding, pl.page_box)),
-                NodeKind::Image(_) if eps && !n.is_distorted_image() => Some((1, false, PageBox::Crop)),
+                NodeKind::Image(_) if eps && !stays_image(n) => Some((1, false, PageBox::Crop)),
                 _ => None,
             };
             if let Some(page) = page {

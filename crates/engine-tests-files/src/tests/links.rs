@@ -2466,6 +2466,12 @@ fn image_data_sets_swap_between_image_and_eps_files() {
     for (name, applied, want) in [("Eps", 1, (true, &art)), ("Broken", 0, (true, &art)), ("Png", 1, (false, &photo)), ("Eps", 1, (true, &art))] {
         let r = s.execute("dataset.select", &json!({"name": name})).unwrap();
         assert_eq!((r["applied"].as_u64(), r["skipped"].as_u64()), (Some(applied), Some(1 - applied)), "{name}: {r}");
+        if name == "Broken" {
+            let warnings = r["warnings"].as_array().unwrap();
+            assert_eq!(warnings.len(), 1, "{r}");
+            let reason = warnings[0].as_str().unwrap().strip_prefix("broken.eps: ").unwrap();
+            assert!(reason.contains("nosuchoperator") && !reason.contains("broken.eps"), "{r}");
+        }
         assert_eq!(shown(&s), (want.0, want.1.clone()), "{name}");
         let after = bounds(&s, id);
         assert!((after.origin() - before.origin()).hypot() < 1e-6 && (after.size() - before.size()).to_vec2().hypot() < 1e-6, "{name}: {after:?}");
@@ -2489,40 +2495,42 @@ fn image_data_sets_swap_between_image_and_eps_files() {
     assert!(e.contains("is not an image or a linked file"), "{e}");
 }
 
-/// A data set warns once for an EPS file that distorted images can't show, even when the row applies nothing.
+/// A data set warns once for an EPS file that masked or distorted images can't show, even when the row applies nothing.
 #[test]
-fn image_data_sets_warn_when_distorted_images_cannot_show_an_eps() {
-    let dir = Folder::new("distorted-eps-data-sets");
+fn image_data_sets_warn_when_masked_or_distorted_images_cannot_show_an_eps() {
+    let dir = Folder::new("image-only-eps-data-sets");
     let (photo, art, other) = (dir.file("photo.png"), dir.file("art.eps"), dir.file("other.png"));
     write(&photo, &png(60, 30, RED));
     write(&art, RED_EPS.as_bytes());
     write(&other, &png(60, 30, BLUE));
     let mut s = session();
-    let distorted = [place(&mut s, &photo), place(&mut s, &photo)];
-    for id in distorted {
-        s.execute("object.distort", &json!({"ids": [id.0], "corners": [[240, 300], [260, 300], [300, 400], [200, 400]]})).unwrap();
-    }
+    let (distorted, masked) = (place(&mut s, &photo), place(&mut s, &photo));
+    s.execute("object.distort", &json!({"ids": [distorted.0], "corners": [[240, 300], [260, 300], [300, 400], [200, 400]]})).unwrap();
+    let mask = json!({"ids": [masked.0], "background": "colors", "colors": "#ffffff", "contiguous": false, "tolerance": 0, "softness": 0});
+    s.execute("addon.image.colorMask", &mask).unwrap();
+    let images = [distorted, masked];
     s.execute("variable.define", &json!({"name": "Photo", "kind": "image"})).unwrap();
-    s.execute("variable.bind", &json!({"variable": "Photo", "ids": distorted.map(|id| id.0)})).unwrap();
+    s.execute("variable.bind", &json!({"variable": "Photo", "ids": images.map(|id| id.0)})).unwrap();
     for (name, path) in [("First", &photo), ("Eps", &art), ("Last", &other)] {
         s.execute("dataset.new", &json!({"name": name, "values": {"Photo": path}})).unwrap();
     }
 
-    let warning = json!(["art.eps: an image changed by Perspective Distort or Free Distort shows image files only"]);
+    let warning = json!(["art.eps: an image with a color mask, or changed by Perspective Distort or Free Distort, shows image files only"]);
     s.execute("dataset.select", &json!({"name": "First"})).unwrap();
-    let before = distorted.map(|id| image(&s, id));
+    assert!(s.doc().unwrap().doc.node(masked).and_then(Document::color_mask_of).is_some());
+    let before = images.map(|id| image(&s, id));
     let r = s.execute("dataset.next", &json!({})).unwrap();
     assert_eq!((&r["name"], &r["applied"], &r["skipped"], &r["warnings"]), (&json!("Eps"), &json!(0), &json!(2), &warning), "{r}");
-    assert_eq!(distorted.map(|id| image(&s, id)), before);
+    assert_eq!(images.map(|id| image(&s, id)), before);
     let r = s.execute("dataset.next", &json!({})).unwrap();
     assert_eq!((&r["name"], &r["applied"]), (&json!("Last"), &json!(2)), "{r}");
 
     let plain = place(&mut s, &photo);
     s.execute("variable.bind", &json!({"variable": "Photo", "ids": [plain.0]})).unwrap();
-    let before = distorted.map(|id| image(&s, id));
+    let before = images.map(|id| image(&s, id));
     let r = s.execute("dataset.select", &json!({"name": "Eps"})).unwrap();
     assert_eq!((&r["applied"], &r["skipped"], &r["warnings"]), (&json!(1), &json!(2), &warning), "{r}");
-    assert_eq!(distorted.map(|id| image(&s, id)), before);
+    assert_eq!(images.map(|id| image(&s, id)), before);
     assert!(matches!(s.doc().unwrap().doc.node(plain).unwrap().kind, NodeKind::PlacedDocument(_)));
 }
 
