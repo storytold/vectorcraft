@@ -1474,6 +1474,12 @@ fn has_effects(ap: &Appearance) -> bool {
     !ap.effects.is_empty() || ap.items.iter().any(|item| item.effects().iter().any(reads))
 }
 
+/// Whether the steps between two paths drawn as `a` and `b`, whose strokes run as `closure` says, can blend
+/// the edges of strokes of different alignments ([`Lerp::with_stroke_edges`]).
+fn can_blend_edges(a: &Appearance, b: &Appearance, closure: (StrokeClosure, StrokeClosure)) -> bool {
+    closure == (StrokeClosure::Closed, StrokeClosure::Closed) && !has_effects(a) && !has_effects(b)
+}
+
 /// How far stroke `s` of a closed path reaches inside and outside the path, before its width
 /// profile.
 fn stroke_reaches(s: &StrokeLayer) -> (f64, f64) {
@@ -5521,10 +5527,12 @@ struct Excess {
     strokes: (f64, f64),
     /// How much farther the strokes of the other object reach with the join, cap, alignment, arrowheads
     /// and visibility of this one, which the steps nearer to it in color have, and with the larger miter
-    /// limit of the two.
+    /// limit of the two. The strokes of open contours run out and back where the steps close them
+    /// ([`StepKey::folds`]).
     switched: (f64, f64),
-    /// How much farther the strokes of this object reach with the larger miter limit of the two. Any step
-    /// nearer to it in color can have a miter where this object has a bevel.
+    /// How much farther the strokes of this object reach with the larger miter limit of the two, and
+    /// where the steps close its open contours. Any step nearer to it in color can have a miter where this
+    /// object has a bevel.
     raised: (f64, f64),
     /// How much farther copies of this object paint than the other object. The steps nearer to it are
     /// such copies.
@@ -5593,6 +5601,29 @@ struct Around<'a> {
     edges: bool,
 }
 
+/// One object of a pair, for [`ExcessWalk::strokes`].
+#[derive(Clone, Copy)]
+struct StepKey<'a> {
+    node: &'a Node,
+    /// Whether the steps close an open contour of the object, which then runs out and back
+    /// ([`out_and_back`]) and has the strokes of a closed path.
+    folds: bool,
+}
+
+impl<'a> StepKey<'a> {
+    /// Objects `a` and `b`, whose contours pair in order ([`PathPair`]).
+    fn pair(a: &'a Node, b: &'a Node) -> (Self, Self) {
+        let (mut first, mut second) = (Self { node: a, folds: false }, Self { node: b, folds: false });
+        for (x, y) in contours(a).into_iter().zip(contours(b)) {
+            if x.closed != y.closed && point_of(x).is_none() && point_of(y).is_none() {
+                first.folds |= !x.closed;
+                second.folds |= !y.closed;
+            }
+        }
+        (first, second)
+    }
+}
+
 /// Measures the [`Excess`] of pairs of objects.
 struct ExcessWalk<'a, F, M> {
     /// How far the paint in an object reaches from its paths, as in [`point_pair_reach_with`].
@@ -5647,9 +5678,22 @@ impl<F: Fn(&Arc<Node>) -> f64, M: Fn(&Node, bool) -> Option<Rect>> ExcessWalk<'_
         if around.in_shape {
             return around.round.plus(groups);
         }
-        let closed = |n: &Node| StrokeClosure::of(n) == StrokeClosure::Closed && !has_effects(&n.appearance);
-        let own = if around.edges && paths && closed(a) && closed(b) { Along::PathEdges } else { along };
-        let own = self.stacks((a, &a.appearance), (b, &b.appearance), own);
+        let (first, second) = StepKey::pair(a, b);
+        let own_strokes = |along: Along| self.stacks((first, &a.appearance), (second, &b.appearance), along);
+        let own = if around.edges && paths {
+            let closure = (StrokeClosure::own_strokes(a), StrokeClosure::own_strokes(b));
+            let profiled = |n: &Node| n.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Stroke(s) if s.profile.is_some()));
+            if !can_blend_edges(&a.appearance, &b.appearance, closure) {
+                own_strokes(along)
+            } else if (profiled(a) || profiled(b)) && scaled_profile_weight(a, b, (true, true)) > 0 {
+                // Where the contours start decides whether the profiles count toward the step limit.
+                own_strokes(along).widest(own_strokes(Along::PathEdges))
+            } else {
+                own_strokes(Along::PathEdges)
+            }
+        } else {
+            own_strokes(along)
+        };
         if paths {
             return around.round.plus(groups.widest(own));
         }
@@ -5660,14 +5704,15 @@ impl<F: Fn(&Arc<Node>) -> f64, M: Fn(&Node, bool) -> Option<Rect>> ExcessWalk<'_
     /// The excess of the paint of the groups `around` the pair `a` and `b`: along the shapes of the two,
     /// or round them.
     fn groups(&self, a: &Node, b: &Node, around: Around<'_>, along: Along) -> Excess {
+        let (first, second) = StepKey::pair(a, b);
         std::iter::successors(around.along, |layer| layer.outer)
-            .map(|layer| self.stacks((a, layer.first), (b, layer.second), along))
+            .map(|layer| self.stacks((first, layer.first), (second, layer.second), along))
             .fold(Excess::default(), Excess::widest)
     }
 
     /// The excess of the strokes that the steps have between two appearances, which paint objects `a` and
     /// `b`: row by row for stacks of the same structure, else of the top strokes ([`lerp_appearance`]).
-    fn stacks(&self, (a, x): (&Node, &Appearance), (b, y): (&Node, &Appearance), along: Along) -> Excess {
+    fn stacks(&self, (a, x): (StepKey<'_>, &Appearance), (b, y): (StepKey<'_>, &Appearance), along: Along) -> Excess {
         if !appearance_stacks_match(x, y) {
             return self.strokes((a, x.stroke()), (b, y.stroke()), along);
         }
@@ -5679,7 +5724,7 @@ impl<F: Fn(&Arc<Node>) -> f64, M: Fn(&Node, bool) -> Option<Rect>> ExcessWalk<'_
     }
 
     /// The excess of the strokes between `x` on object `a` and `y` on object `b`.
-    fn strokes(&self, (a, x): (&Node, Option<&StrokeLayer>), (b, y): (&Node, Option<&StrokeLayer>), along: Along) -> Excess {
+    fn strokes(&self, (a, x): (StepKey<'_>, Option<&StrokeLayer>), (b, y): (StepKey<'_>, Option<&StrokeLayer>), along: Along) -> Excess {
         let against = painted_against_none(x.map_or(&Paint::None, source_paint), y.map_or(&Paint::None, source_paint), 0.5);
         if against == Some(Side::A) {
             // The steps do not draw this stroke.
@@ -5692,17 +5737,40 @@ impl<F: Fn(&Arc<Node>) -> f64, M: Fn(&Node, bool) -> Option<Rect>> ExcessWalk<'_
             }
             excess.switched = (self.switched(b, y, x, along), self.switched(a, x, y, along));
             excess.raised = (self.raised(a, x, y.miter_limit, along), self.raised(b, y, x.miter_limit, along));
-        } else if self.uneven {
-            excess.strokes = self.heavier((a, x), (b, y), along);
+        } else {
+            if self.uneven {
+                excess.strokes = self.heavier((a, x), (b, y), along);
+            }
+            // All the steps can draw the only stroke that shows, with its own outline.
+            let folded = |key: StepKey<'_>, s: Option<&StrokeLayer>| s.map_or(0.0, |s| self.raised(key, s, s.miter_limit, along));
+            let (first, second) = (folded(a, x), folded(b, y));
+            excess.switched = (second, first);
+            excess.raised = (first, second);
         }
         excess
     }
 
-    /// How much farther stroke `own` paints object `n` as the steps nearer to `near` draw it, with the
+    /// How far stroke `s` paints past the shape of `key` in the steps next to it. A contour that runs out
+    /// and back has the whole outside weight beside it, turns at its ends like a round cap, and has no
+    /// arrowheads.
+    fn step_margins(&self, key: StepKey<'_>, s: &StrokeLayer) -> Option<[f64; 4]> {
+        let own = stroke_margins(key.node, s, self.measure)?;
+        let side = s.side_reach(true);
+        if !key.folds || side <= 0.0 {
+            return Some(own);
+        }
+        // A centered stroke reaches as far past an open contour and its miters as `s` past a closed one.
+        let width = 2.0 * s.body(true).0;
+        let spread = StrokeLayer { width, align: StrokeAlign::Center, start_arrow: None, end_arrow: None, ..s.clone() };
+        let spread = stroke_margins(key.node, &spread, self.measure)?;
+        Some([0, 1, 2, 3].map(|i| own[i].max(spread[i]).max(side)))
+    }
+
+    /// How much farther stroke `own` paints object `key` as the steps nearer to `near` draw it, with the
     /// larger miter limit of the two.
-    fn switched(&self, n: &Node, own: &StrokeLayer, near: &StrokeLayer, along: Along) -> f64 {
+    fn switched(&self, key: StepKey<'_>, own: &StrokeLayer, near: &StrokeLayer, along: Along) -> f64 {
         let shown = stroke_shows(own);
-        if !stroke_shows(near) || (shown && same_outline(own, near)) {
+        if !stroke_shows(near) || (shown && !key.folds && same_outline(own, near)) {
             return 0.0;
         }
         let drawn = switched_to(own, near, along);
@@ -5710,22 +5778,23 @@ impl<F: Fn(&Arc<Node>) -> f64, M: Fn(&Node, bool) -> Option<Rect>> ExcessWalk<'_
         if along == Along::Outside {
             return farther();
         }
-        let before = if shown { stroke_margins(n, own, self.measure) } else { Some([0.0; 4]) };
-        let Some((after, before)) = stroke_margins(n, &drawn, self.measure).zip(before) else { return farther() };
+        let before = if shown { stroke_margins(key.node, own, self.measure) } else { Some([0.0; 4]) };
+        let Some((after, before)) = self.step_margins(key, &drawn).zip(before) else { return farther() };
         // The margins show the miters. The whole reach would count miters that the object does not have.
         let more = (plain_reach(&drawn) - if shown { plain_reach(own) } else { 0.0 }).max(0.0) * painted_share(&drawn, after);
         // Two joins can reach as far and paint other corners.
         after.iter().zip(before).map(|(after, before)| after - before).fold(more, f64::max)
     }
 
-    /// How much farther stroke `own` paints object `n` with miter limit `limit`, when that is larger than
-    /// its own.
-    fn raised(&self, n: &Node, own: &StrokeLayer, limit: f64, along: Along) -> f64 {
-        if !stroke_shows(own) || own.join != LineJoin::Miter || own.miter_limit >= limit {
+    /// How much farther stroke `own` paints object `key` in the steps next to it, with miter limit `limit`
+    /// when that is larger than its own.
+    fn raised(&self, key: StepKey<'_>, own: &StrokeLayer, limit: f64, along: Along) -> f64 {
+        let miters = own.join == LineJoin::Miter && own.miter_limit < limit;
+        if !stroke_shows(own) || !(miters || key.folds) {
             return 0.0;
         }
-        let drawn = StrokeLayer { miter_limit: limit, ..own.clone() };
-        let margins = || stroke_margins(n, &drawn, self.measure).zip(stroke_margins(n, own, self.measure));
+        let drawn = StrokeLayer { miter_limit: own.miter_limit.max(limit), ..own.clone() };
+        let margins = || self.step_margins(key, &drawn).zip(stroke_margins(key.node, own, self.measure));
         match (along != Along::Outside).then(margins).flatten() {
             Some((after, before)) => after.iter().zip(before).map(|(after, before)| after - before).fold(0.0, f64::max),
             None => drawn.reach() - own.reach(),
@@ -5735,7 +5804,7 @@ impl<F: Fn(&Arc<Node>) -> f64, M: Fn(&Node, bool) -> Option<Rect>> ExcessWalk<'_
     /// How much farther either stroke paints than the other when colors and shapes change at different
     /// rates. The two have the same outline in every step, that of `x` or that of `y`, and the larger miter
     /// limit. [`Self::switched`] and [`Self::raised`] count what the outline and the limit add.
-    fn uneven_strokes(&self, (a, x): (&Node, &StrokeLayer), (b, y): (&Node, &StrokeLayer), along: Along) -> (f64, f64) {
+    fn uneven_strokes(&self, (a, x): (StepKey<'_>, &StrokeLayer), (b, y): (StepKey<'_>, &StrokeLayer), along: Along) -> (f64, f64) {
         if same_outline(x, y) && stroke_shows(x) == stroke_shows(y) {
             return self.heavier((a, Some(x)), (b, Some(y)), along);
         }
@@ -5747,7 +5816,7 @@ impl<F: Fn(&Arc<Node>) -> f64, M: Fn(&Node, bool) -> Option<Rect>> ExcessWalk<'_
 
     /// How much farther stroke `y` paints on object `b` than stroke `x` on object `a`, and the other way
     /// round. A stroke that is not shown paints nothing.
-    fn heavier(&self, (a, x): (&Node, Option<&StrokeLayer>), (b, y): (&Node, Option<&StrokeLayer>), along: Along) -> (f64, f64) {
+    fn heavier(&self, (a, x): (StepKey<'_>, Option<&StrokeLayer>), (b, y): (StepKey<'_>, Option<&StrokeLayer>), along: Along) -> (f64, f64) {
         let (x, y) = (x.filter(|s| stroke_shows(s)), y.filter(|s| stroke_shows(s)));
         let either = |x: f64, y: f64| ((y - x).max(0.0), (x - y).max(0.0));
         if along == Along::Outside {
@@ -5757,7 +5826,7 @@ impl<F: Fn(&Arc<Node>) -> f64, M: Fn(&Node, bool) -> Option<Rect>> ExcessWalk<'_
         if rx == ry && x.zip(y).is_none_or(|(x, y)| (x.width, x.align) == (y.width, y.align)) {
             return (0.0, 0.0);
         }
-        let margins = |n: &Node, s: Option<&StrokeLayer>| s.map_or(Some([0.0; 4]), |s| stroke_margins(n, s, self.measure));
+        let margins = |key: StepKey<'_>, s: Option<&StrokeLayer>| s.map_or(Some([0.0; 4]), |s| self.step_margins(key, s));
         let Some((ma, mb)) = margins(a, x).zip(margins(b, y)) else {
             return either(x.map_or(0.0, StrokeLayer::reach), y.map_or(0.0, StrokeLayer::reach));
         };
@@ -5918,11 +5987,12 @@ enum Along {
 
 /// The box of the steps between `keys` that paint past the boxes of the keys, although neither key's paint
 /// is outgrown ([`point_pair_reach`]): the easing gives a step near one key the stroke weight of the other
-/// ([`BlendSpec::color_position`]), or the steps change halfway from one key's copies, joins, caps,
-/// alignments and arrowheads to the other's. `painted` are the visual boxes of the keys, and `measure` gives
-/// the geometric box of an object, or with `true` its visual box, in the same frame. When a key holds
-/// a blend, the box allows for steps anywhere between the keys. Otherwise it uses the counted step
-/// positions. Pairs whose spine moves the steps off the straight line contribute no box.
+/// ([`BlendSpec::color_position`]), the steps change halfway from one key's copies, joins, caps,
+/// alignments and arrowheads to the other's, or they close a contour that is open in one key. `painted`
+/// are the visual boxes of the keys, and `measure` gives the geometric box of an object, or with `true`
+/// its visual box, in the same frame. When a key holds a blend, the box allows for steps anywhere between
+/// the keys. Otherwise it uses the counted step positions. Pairs whose spine moves the steps off the
+/// straight line contribute no box.
 pub(crate) fn uneven_reach(
     (keys, spec): (&[Arc<Node>], &BlendSpec),
     painted: &[Option<Rect>],
@@ -6353,7 +6423,7 @@ impl Lerp {
         // The step limits charge for one copy of a long width profile, and a split stroke has two.
         self.stroke_edges = on
             && matches!(self.shape, Shape::Path { .. } | Shape::LiveRect(_))
-            && self.closure == (StrokeClosure::Closed, StrokeClosure::Closed)
+            && can_blend_edges(&self.a.appearance, &self.b.appearance, self.closure)
             && profile_weight(&self.a.appearance, &self.b.appearance, self.closure, false, &self.profiles) == 0;
     }
 
@@ -21323,6 +21393,23 @@ mod tests {
         let spec = BlendSpec { spacing: BlendSpacing::Steps(19), stroke_edges: true, ..Default::default() };
         let [bounds, _, keys] = blend_boxes(&outside, &round_square(6.0, 10.0), spec);
         assert_boxes_match(bounds, keys, "blended edges");
+        // The strokes of these pairs keep the alignment of the nearer key with it.
+        let width = |i: u32| if i.is_multiple_of(2) { 1.0 } else { 0.5 };
+        let detailed = WidthProfile { points: (0..4000).map(|i| (f64::from(i) / 3999.0, width(i), width(i))).collect() };
+        let along = |s: &mut StrokeLayer| {
+            s.paint = gradient_fill(red_to_blue(GradientKind::Linear));
+            s.gradient_mode = StrokeGradientMode::Along;
+        };
+        let rows = [
+            ("a width profile of 4,000 points", restroked(outside.clone(), |s| s.profile = Some(detailed))),
+            ("a gradient along the path", restroked(outside.clone(), along)),
+        ];
+        for (what, first) in rows {
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(19), stroke_edges: true, ..Default::default() };
+            let [bounds, painted, keys] = blend_boxes(&first, &round_square(6.0, 10.0), spec);
+            assert!(painted.x1 > keys.x1 + 1.0, "{what}: steps paint past the keys, {painted:?} and {keys:?}");
+            assert!(bounds.inflate(1e-9, 1e-9).contains_rect(painted), "{what}: {bounds:?} holds {painted:?}");
+        }
         // A round join and a bevel join reach as far, and the round one paints farther past sharp corners.
         let diamond = |x: f64, join: LineJoin| {
             let mut n = polygon(&[(x, 0.0), (x + 10.0, 10.0), (x, 20.0), (x - 10.0, 10.0)], Color::BLACK);
@@ -21374,6 +21461,56 @@ mod tests {
             let painted = turned(step);
             assert!(bounds.inflate(1e-6, 1e-6).contains_rect(painted), "{bounds:?} holds {painted:?}");
         }
+    }
+
+    /// The steps between a closed path and an open one are closed, so they have the whole weight of an
+    /// outside stroke beside them and joins where the open path has its caps.
+    #[test]
+    fn a_blends_box_holds_the_closed_steps_near_an_open_key() {
+        let outside = |mut n: Node| {
+            n.appearance.stroke_mut().expect("the key has a stroke").align = StrokeAlign::Outside;
+            n
+        };
+        let line = |x0: f64, x1: f64, y: f64| {
+            let mut n = segment((x0, y), (x1, y));
+            n.appearance = round_square(0.0, 10.0).appearance;
+            n
+        };
+        let mut square = filled_square(0.0, -5.0, 10.0);
+        square.appearance = round_square(0.0, 10.0).appearance;
+        let (closed, open) = (outside(square.clone()), outside(line(0.0, 10.0, 10.0)));
+        for (a, b) in [(&closed, &open), (&open, &closed)] {
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(19), ..Default::default() };
+            let [bounds, painted, keys] = blend_boxes(a, b, spec);
+            assert!(painted.y1 > keys.y1 + 1.0, "steps paint past the keys, {painted:?} and {keys:?}");
+            assert_boxes_match(bounds, painted, "outside strokes");
+        }
+        // The groups stroke the paths in them.
+        let framed = |n: &Node| {
+            let mut plain = n.clone();
+            plain.appearance = filled_square(0.0, 0.0, 10.0).appearance;
+            let mut group = group_of(vec![plain]);
+            group.appearance = n.appearance.clone();
+            group
+        };
+        // The caps end where the line does, and the joins of the steps paint past it.
+        let butt = restroked(line(-20.0, 30.0, 0.0), |s| s.cap = LineCap::Butt);
+        for (what, a, b) in [
+            ("group strokes", framed(&closed), framed(&open)),
+            ("butt caps", butt.clone(), square.clone()),
+            ("a hidden stroke", butt.clone(), restroked(square.clone(), |s| s.visible = false)),
+            ("a stroke with no paint", restroked(square, |s| s.paint = Paint::None), butt),
+        ] {
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(19), ..Default::default() };
+            let [bounds, painted, keys] = blend_boxes(&a, &b, spec);
+            let past = (painted.y1 - keys.y1).max(painted.x1 - keys.x1);
+            assert!(past > 1.0, "{what}: steps paint past the keys, {painted:?} and {keys:?}");
+            assert!(bounds.inflate(1e-9, 1e-9).contains_rect(painted), "{what}: {bounds:?} holds {painted:?}");
+        }
+        // Between two open lines, the steps stay open.
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(19), ..Default::default() };
+        let [bounds, _, keys] = blend_boxes(&open, &outside(line(0.0, 10.0, 30.0)), spec);
+        assert_boxes_match(bounds, keys, "two open lines");
     }
 
     /// The steps nearer to a key have its caps and arrowheads, and show their stroke when the key does.
