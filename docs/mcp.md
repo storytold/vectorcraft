@@ -30511,11 +30511,11 @@ a flare into a plain group of its parts. The document saves a flare's settings. 
 ```
 
 The Shape Builder tool's options are its Shape Builder Tool Options (dialog `shapeBuilderOptions`):
-`openFilledAsClosed` (on: an open subpath is closed by an invisible straight edge if that subpath by itself encloses an area,
-any fill row is shown, painted and above 0% opacity, and Don't Fill Open Paths does not hide the fill. The area check
-ignores the object's fill rule. If the option is off or any condition fails, the subpath stays open and cuts the
-regions it crosses), `pickColorFrom` (`swatches`, the default:
-a merged shape fills with the current fill, and the Left and Right arrow keys without Shift, Alt or Cmd/Ctrl step the
+`openFilledAsClosed` (on: an open subpath is closed by an invisible straight edge if that subpath by itself encloses a
+measurable area, any fill row is shown, painted and above 0% opacity, and Don't Fill Open Paths does not hide the fill.
+The area check ignores the object's fill rule. A tiny area for the subpath's size, or a subpath too complex to measure,
+does not count. If the option is off or any condition fails, the subpath stays open and cuts the regions it crosses),
+`pickColorFrom` (`swatches`, the default: a merged shape fills with the current fill, and the Left and Right arrow keys without Shift, Alt or Cmd/Ctrl step the
 current fill through the document's color swatches; `artwork`: a merged shape takes the appearance, opacity and blending mode of the front-most selected object
 under the drag's first point, else of the one under its last point, else of the front-most selected object; a
 `pickColorFrom` saved with the preferences is kept, except that preferences saved by an earlier version, without

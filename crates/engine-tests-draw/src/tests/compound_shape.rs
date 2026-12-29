@@ -697,6 +697,17 @@ fn lines_that_add_no_area_are_reported() {
     fn two_open_squares_of(s: &mut Session) -> NodeId {
         evenodd_of(s, "M20 20 L80 20 L80 80 L20 80 M20 20 L80 20 L80 80 L20 80")
     }
+    fn two_open_squares_one_with_end_handles_of(s: &mut Session) -> NodeId {
+        let id = two_open_squares_of(s);
+        s.edit("Set end handles", |d, _| {
+            let square = &mut d.node_mut(id).unwrap().path_data_mut().unwrap().subpaths[1];
+            square.anchors[0].h_in = craft_geom::Point::new(50.0, 40.0);
+            square.anchors[3].h_out = craft_geom::Point::new(50.0, 60.0);
+            Ok(())
+        })
+        .unwrap();
+        id
+    }
     fn open_over_closed_of(s: &mut Session) -> NodeId {
         evenodd_of(s, "M20 20 L80 20 L80 80 L20 80 Z M20 20 L80 20 L80 80 L20 80")
     }
@@ -711,6 +722,7 @@ fn lines_that_add_no_area_are_reported() {
         ("a line with handles past its ends", "add", line_with_end_handles_of, false, true, Some(10_000.0)),
         ("an open evenodd square traced twice", "add", twice_around_of, false, true, Some(10_000.0)),
         ("two open evenodd squares on one another", "add", two_open_squares_of, false, true, Some(10_000.0)),
+        ("two open evenodd squares, one with handles past its ends", "add", two_open_squares_one_with_end_handles_of, false, true, Some(10_000.0)),
         ("an open evenodd square on the same closed square", "add", open_over_closed_of, false, true, Some(10_000.0)),
         ("a line", "add", line_of, false, true, Some(10_000.0)),
         ("a line, subtracting", "subtract", line_of, false, true, Some(10_000.0)),

@@ -965,11 +965,10 @@ fn clip_region(first: &Node, outer: Option<&Clip>, precision: f64) -> Result<Cli
 
 /// `path`, filled by `rule`, where `clip` shows it: its area intersected with the region, filled
 /// non-zero, and with `lines` (Divide, whose open contours cut) its open contours' parts inside the
-/// region, so their hidden parts cut nothing.
+/// region, so their hidden parts cut nothing. Coordinates of its outline that are not finite are an error.
 fn clipped(path: PathData, rule: FillRule, clip: &Clip, lines: bool, precision: f64) -> Result<(PathData, FillRule)> {
     if has_invalid_coordinates(&path) {
-        // Left as it is for the operation to refuse ("paths contain invalid coordinates").
-        return Ok((path, rule));
+        return Err(EngineError::Other("paths contain invalid coordinates".into()));
     }
     let (Some(within), Some(bounds)) = (path_outline::control_bounds(&clip.path), path_outline::control_bounds(&path)) else {
         return Ok((PathData::default(), rule));
@@ -3779,9 +3778,8 @@ mod unite_tests {
         used.anchors[0].h_out = invalid;
         unused.closed = true;
         for sub in [used, unused] {
-            let path = PathData::single(sub);
-            let (shown, _) = clipped(path.clone(), rule, &clip, false, UNITE_RUN_PRECISION).unwrap();
-            assert_eq!(shown, path);
+            let e = clipped(PathData::single(sub), rule, &clip, false, UNITE_RUN_PRECISION).map(|_| ()).unwrap_err();
+            assert_eq!(e.to_string(), "paths contain invalid coordinates");
         }
     }
 
