@@ -11135,7 +11135,8 @@ already walks Image Trace. Short agent entry points:
   read the instance rather than the selected object; `select.save` saves the instance, and `select.recall` then selects it
   whole. Direct Selection passes over hidden, locked and template objects of the art, and
   `symbol.instance.selectPart` refuses a path to one or to an object inside one, and an instance that is hidden or
-  locked or sits in a hidden or locked group or layer. Choosing another selection tool selects the instance whole again.
+  locked or sits in a hidden or locked group or layer. An instance draws the root of its art even when that root is
+  hidden, so both pick the objects in it. Choosing another selection tool selects the instance whole again.
   `symbol.replace {name, path, ids?|id?}` replaces the symbol instance nested at `path` in the art by symbol `name`, for
   the given instances only; without `ids`, `id` and `path` it replaces the nested instance selected with Direct
   Selection, and so do Replace on the Control bar and Replace Symbol in the Symbols panel menu
@@ -15877,7 +15878,7 @@ and `layerRows`, the rows highlighted in the panel.
   `layer.newSublayer {parent?, bottom?, name?, …options}` (on top of the parent's contents; `bottom`, under them,
   with Ctrl/Cmd+Alt; both refused while an opacity mask is edited),
   `layer.delete {ids?}` (rows with what they hold; the
-  last layer stays; it does not ask; when an object among them is on a locked artboard it is an error that lists up to 20
+  last layer stays; it does not ask; when an object among them, shown or hidden, is on a locked artboard it is an error that lists up to 20
   such objects, and nothing is deleted), `ui.layerDelete {ids?|id?}` (the panel's trash, rows dropped on it, Delete
   Selection, and Delete or Backspace on highlighted rows: when a layer or sublayer among the rows holds art, hidden,
   locked or nested art included, dialog `confirm` asks "Delete this layer and its artwork?" for one layer, else "Delete
@@ -15914,7 +15915,7 @@ and `layerRows`, the rows highlighted in the panel.
   rows are refused. The clipping masks of the emptied layers are released, and so is that of the layer merged into when
   an object or sublayer from outside it moves in: their clipping paths become ordinary objects in their places),
   `layer.flatten {id?}` (every other visible layer's art into one layer; hidden layers are deleted, templates stay;
-  refused, as `layer.delete` is, when a hidden layer has an object on a locked artboard; clipping masks are released as by `layer.merge`),
+  refused, as `layer.delete` is, when a hidden layer has an object, shown or hidden, on a locked artboard; clipping masks are released as by `layer.merge`),
   `layer.collectInNew {ids?}` (also in the row menu, for its rows; refused for a clipping path, for art that would
   leave a clipping path or go into one, as by `layer.merge`, for art of a clipping path that a Pathfinder effect other
   than Trap combines, for the sources group of a Live Paint group or a Shaper Group, for the last path such a group

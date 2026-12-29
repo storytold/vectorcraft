@@ -197,11 +197,11 @@ impl ArtboardSide {
 
 #[cfg(any(test, feature = "locked-artboard-count"))]
 thread_local! {
-    /// How many objects [`LockedArtboards::overlaps`] has measured on this thread.
+    /// How many objects [`LockedArtboards`] has measured on this thread.
     static LOCKED_ARTBOARD_MEASURES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// How many objects [`LockedArtboards::overlaps`] has measured on this thread, for other crates'
+/// How many objects [`LockedArtboards`] has measured on this thread, for other crates'
 /// tests that count how often art is measured to find what a locked artboard holds (the
 /// `locked-artboard-count` feature, dev-dependencies only).
 #[cfg(any(test, feature = "locked-artboard-count"))]
@@ -240,7 +240,12 @@ impl LockedArtboards<'_> {
     /// [`LockedArtboards::holds`] for new art too: is `n` on a locked artboard, whether or not it
     /// is new art?
     pub fn overlaps(&self, n: &Node) -> bool {
-        if self.rects.is_empty() || !n.visible || n.is_layer() || n.is_guide() || self.pattern_art.contains(&n.id) {
+        n.visible && self.covers(n)
+    }
+    /// [`LockedArtboards::overlaps`] whether `n` is shown or hidden: a hidden object is measured as
+    /// it is when shown.
+    fn covers(&self, n: &Node) -> bool {
+        if self.rects.is_empty() || n.is_layer() || n.is_guide() || self.pattern_art.contains(&n.id) {
             return false;
         }
         if let Some(held) = self.held.borrow().get(&n.id) {
@@ -259,8 +264,10 @@ impl LockedArtboards<'_> {
         !self.rects.is_empty() && self.symbols.document().layer_object(id).is_some_and(|n| self.holds(n))
     }
     /// The first `most` objects on a locked artboard among `rows` and, at any depth, in the layers
-    /// and sublayers among them ([`LockedArtboards::holds_id`]).
+    /// and sublayers among them, as [`LockedArtboards::holds_id`] finds them. Hidden objects count
+    /// too, where they are when shown.
     pub fn held_in(&self, rows: &[NodeId], most: usize) -> Vec<NodeId> {
+        let on = |n: &Node| !self.new_art.contains(&n.id) && self.covers(n);
         let mut held = vec![];
         if self.is_empty() {
             return held;
@@ -277,8 +284,8 @@ impl LockedArtboards<'_> {
                     continue;
                 }
                 // A row inside a group is on the artboards its group is on.
-                let on = if n.id == *id { self.holds_id(*id) } else { self.holds(n) };
-                if on {
+                let object = if n.id == *id { self.symbols.document().layer_object(*id) } else { Some(n) };
+                if object.is_some_and(on) {
                     held.push(n.id);
                 }
             }

@@ -312,6 +312,14 @@ pub fn part<'a>(art: &'a Node, path: &[u32]) -> Option<&'a Node> {
     path.iter().try_fold(art, |n, &i| groups_children(n)?.get(i as usize).map(|c| &**c))
 }
 
+/// Is the object at `path` in symbol art `art` one that Direct Selection reaches: neither it nor a
+/// group or layer around it is hidden, locked or a template? The root's own visibility does not
+/// count, since an instance draws the root of its art even when that is hidden ([`root_shown`]).
+pub fn reachable_part(art: &Node, path: &[u32]) -> bool {
+    let reached = |k: usize| part(art, &path[..k]).is_some_and(|n| (k == 0 || n.visible) && !n.locked && !n.is_template());
+    (0..=path.len()).all(reached)
+}
+
 /// [`part`], to change (the nodes on the way are copied when shared).
 pub(crate) fn part_mut<'a>(art: &'a mut Node, path: &[u32]) -> Option<&'a mut Node> {
     let Some((&i, rest)) = path.split_first() else { return Some(art) };

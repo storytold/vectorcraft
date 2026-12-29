@@ -1328,6 +1328,28 @@ fn select_part_refuses_hidden_and_locked_objects_of_the_art() {
     s.execute("symbol.instance.selectPart", &json!({"id": inst.0, "path": [1, 1]})).unwrap();
 }
 
+/// An instance draws the root of its art even when that is hidden, so a Direct Selection click picks
+/// an object in it, and its fill changes for that instance.
+#[test]
+fn a_click_picks_an_object_of_art_whose_root_is_hidden() {
+    let mut s = session();
+    let inst = pair(&mut s, "dynamic");
+    let mut art = (*s.doc().unwrap().doc.symbols[0].art).clone();
+    art.visible = false;
+    std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc).symbols[0].art = std::sync::Arc::new(art);
+    let v = ViewInfo { smart_guides: false, ..Default::default() };
+    s.select_tool("directSelection", v).unwrap();
+    s.execute("select.none", &json!({})).unwrap();
+    for kind in [PointerKind::Down, PointerKind::Up] {
+        s.pointer(&PointerEvent::new(kind, 80.0, 30.0), v).unwrap();
+    }
+    let picked = s.doc().unwrap().selection.symbol_part.clone().expect("the click picks the object");
+    assert_eq!((picked.instance, picked.path), (inst, vec![1]));
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    assert_eq!([pixel(&s, 30, 30), pixel(&s, 80, 30)], [[0, 0, 255, 255], RED]);
+    assert!(s.doc().unwrap().selection.symbol_part.is_some(), "the object stays picked after the edit");
+}
+
 #[test]
 fn a_cmd_click_with_the_selection_tool_keeps_the_instance_selected_whole() {
     // Cmd lends Direct Selection the Selection tool: the press picks one object of a dynamic
