@@ -41,9 +41,9 @@ use std::cell::OnceCell;
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
-    CI_TARGETS, File, Hit, Rule, Target, TestFn, WINDOWS_TARGET, angle_end, block_close, calls_at, cfg_spans_of, cfg_value, cfgs_at, enclosing_open,
-    find, in_regions, inline_module_name, is_ident, item_at, let_binding, let_pattern_end, matching, norm, norm_words, skip_ws, split_args,
-    statement_end, unescape, words,
+    CI_TARGETS, File, Hit, Rule, Target, TestFn, WINDOWS_TARGET, angle_end, block_close, bound_at, calls_at, cfg_spans_of, cfg_value, cfgs_at,
+    enclosing_open, find, in_regions, inline_module_name, is_ident, item_at, let_binding, let_pattern_end, matching, name_at, norm, norm_words,
+    pattern_binds, skip_ws, split_args, statement_end, unescape, words,
 };
 
 type Span = (usize, usize);
@@ -1046,10 +1046,9 @@ fn shared_colors(file: &File) -> Vec<Hit> {
     let mut hits = vec![];
     for t in file.tests.iter().filter(|t| !ignored(file, t)) {
         let direct = color_changes(file, (t.open, t.close)).into_iter().filter(|&at| !runs_alone(file, t, t, at)).min();
-        let mut below = Below { file, helpers: &helpers, t, known: vec![None; helpers.len()], changers: vec![] };
-        let called = below.first_call(t);
-        let Some(at) = direct.or(called) else { continue };
-        let other = below.changers.iter().find(|h| guarded_tests(file, &h.run, h.run.close).iter().any(|path| !names_test(file, path, t)));
+        let below = changes_below(file, &helpers, t);
+        let Some(at) = direct.or(below.call) else { continue };
+        let other = below.path.iter().find(|h| guarded_tests(file, &h.run, h.run.close).iter().any(|path| !names_test(file, path, t)));
         let note = if isolated(file, t, at) {
             "starts another test in a process of its own, and nothing after that runs for this one".to_owned()
         } else if direct.is_some() {
@@ -1057,7 +1056,7 @@ fn shared_colors(file: &File) -> Vec<Hit> {
         } else if let Some(helper) = other {
             format!("`{}` starts another test in a process of its own, and nothing after that runs for this one", helper.run.name)
         } else {
-            let name = below.changers.first().map_or("", |h| h.run.name.as_str());
+            let name = below.path.last().map_or("", |h| h.run.name.as_str());
             format!("`{name}` changes the color settings that the tests beside this one read")
         };
         let mut hit = anywhere_in(file, t, file.hit(at, Rule::SharedColor, &t.name, note));
@@ -1097,17 +1096,21 @@ struct Helper {
 /// The helpers of `file`, or none when none of them changes the color settings itself.
 fn color_helpers(file: &File) -> Vec<Helper> {
     let m = &file.m;
-    let mut found: Vec<Helper> = vec![];
+    let mut found: Vec<(TestFn, Vec<usize>)> = vec![];
     let mut end = 0;
     for at in words(m, b"fn", 0, m.len()) {
         let Some((name, _, open, close)) = item_at(m, at).filter(|_| at >= end) else { continue };
         end = close;
         if in_regions(&file.regions, at) && !file.tests.iter().any(|t| t.open == open) {
             let run = TestFn { name: String::from_utf8_lossy(name).into_owned(), attr: at, fn_at: at, open, close };
-            found.push(Helper { owner: owner(m, at), modules: modules(m, at), run, changes: color_changes(file, (open, close)) });
+            found.push((run, color_changes(file, (open, close))));
         }
     }
-    if found.iter().all(|h| h.changes.is_empty()) { vec![] } else { found }
+    if found.iter().all(|(_, changes)| changes.is_empty()) {
+        return vec![];
+    }
+    // The type and the modules of a function are read from the start of the file on.
+    found.into_iter().map(|(run, changes)| Helper { owner: owner(m, run.fn_at), modules: modules(m, run.fn_at), run, changes }).collect()
 }
 
 /// The names of the inline modules around `at`, the outermost first.
@@ -1115,53 +1118,75 @@ fn modules(m: &[u8], at: usize) -> Vec<String> {
     scope_at(m, at).into_iter().filter(|part| !part.starts_with('{')).collect()
 }
 
-/// The helpers of a file that change the color settings for one test.
+/// Changes to the color settings through helpers in the process the test shares.
+#[derive(Default)]
 struct Below<'a> {
-    file: &'a File<'a>,
-    helpers: &'a [Helper],
-    t: &'a TestFn,
-    /// For each helper that was followed, whether it leads to a change.
-    known: Vec<Option<bool>>,
-    /// The helpers that lead to a change, each one after those that it calls.
+    /// The first call in the test that leads to a change.
+    call: Option<usize>,
+    /// The helpers from that call through the helper that makes a change.
+    path: Vec<&'a Helper>,
+    /// All helpers that make or lead to a change from any call in the test.
     changers: Vec<&'a Helper>,
 }
 
-impl Below<'_> {
-    /// The first call in `caller` that leads to a change of the color settings in the process that
-    /// the test shares. Every call is followed, so that `changers` holds all of them.
-    fn first_call(&mut self, caller: &TestFn) -> Option<usize> {
-        let (file, helpers, t) = (self.file, self.helpers, self.t);
-        if helpers.is_empty() {
-            return None;
-        }
-        let within = modules(&file.m, caller.fn_at);
-        let mut first = None;
-        for (at, name, _) in calls_at(&file.m, caller.open, caller.close) {
-            // A helper is in the module of the call or in one around it. The nearest one counts, and
-            // two in one module cannot be told apart.
-            let named = |h: &Helper| h.run.name == name && within.starts_with(&h.modules) && calls(&file.m, at, h.owner.as_deref());
-            let mut called: Vec<(usize, &Helper)> = helpers.iter().enumerate().filter(|(_, h)| named(h)).collect();
-            let nearest = called.iter().map(|(_, h)| h.modules.len()).max();
-            let depth = written_depth(&file.m, at, within.len()).unwrap_or(nearest);
-            called.retain(|(_, h)| Some(h.modules.len()) == depth);
-            let [(i, helper)] = called[..] else { continue };
-            if declares(&file.m, caller, &name) || runs_alone(file, caller, t, at) {
-                continue;
-            }
-            if self.known[i].is_none() {
-                self.known[i] = Some(false);
-                let calls_one = self.first_call(&helper.run).is_some();
-                if calls_one || helper.changes.iter().any(|&at| !runs_alone(file, &helper.run, t, at)) {
-                    self.known[i] = Some(true);
-                    self.changers.push(helper);
-                }
-            }
-            if self.known[i] == Some(true) {
-                first = first.or(Some(at));
-            }
-        }
-        first
+fn changes_below<'a>(file: &File, helpers: &'a [Helper], t: &TestFn) -> Below<'a> {
+    if helpers.is_empty() {
+        return Below::default();
     }
+    let from_test = helper_calls(file, helpers, t, t);
+    let mut reached = vec![false; helpers.len()];
+    let mut callers: Vec<Vec<usize>> = vec![vec![]; helpers.len()];
+    let mut to_read: Vec<usize> = from_test.iter().map(|&(_, i)| i).collect();
+    while let Some(i) = to_read.pop() {
+        if std::mem::replace(&mut reached[i], true) {
+            continue;
+        }
+        for (_, called) in helper_calls(file, helpers, t, &helpers[i].run) {
+            callers[called].push(i);
+            to_read.push(called);
+        }
+    }
+    let makes_one = |h: &Helper| h.changes.iter().any(|&at| !runs_alone(file, &h.run, t, at));
+    let mut leads: Vec<bool> = helpers.iter().zip(&reached).map(|(h, &reached)| reached && makes_one(h)).collect();
+    let mut changers: Vec<usize> = (0..helpers.len()).filter(|&i| leads[i]).collect();
+    // Each new caller points to a helper already known to lead to a change.
+    let mut toward_change = vec![None; helpers.len()];
+    let mut next = 0;
+    while let Some(&changer) = changers.get(next) {
+        next += 1;
+        for &caller in &callers[changer] {
+            if !std::mem::replace(&mut leads[caller], true) {
+                changers.push(caller);
+                toward_change[caller] = Some(changer);
+            }
+        }
+    }
+    let Some((at, first)) = from_test.into_iter().find(|&(_, i)| leads[i]) else { return Below::default() };
+    let path = std::iter::successors(Some(first), |&i| toward_change[i]).map(|i| &helpers[i]).collect();
+    Below { call: Some(at), path, changers: changers.into_iter().map(|i| &helpers[i]).collect() }
+}
+
+/// Where `caller`, the test `t` or a helper, calls a helper in the process that `t` shares, and the
+/// index of that helper.
+fn helper_calls(file: &File, helpers: &[Helper], t: &TestFn, caller: &TestFn) -> Vec<(usize, usize)> {
+    let m = &file.m;
+    let within = modules(m, caller.fn_at);
+    let mut found = vec![];
+    for (at, name, _) in calls_at(m, caller.open, caller.close) {
+        // A helper is in the module of the call or in one around it. The nearest one counts, and
+        // two in one module cannot be told apart.
+        let named = |h: &Helper| h.run.name == name && within.starts_with(&h.modules) && calls(m, at, h.owner.as_deref());
+        let mut called: Vec<(usize, &Helper)> = helpers.iter().enumerate().filter(|(_, h)| named(h)).collect();
+        let nearest = called.iter().map(|(_, h)| h.modules.len()).max();
+        let depth = written_depth(m, at, within.len()).unwrap_or(nearest);
+        called.retain(|(_, h)| Some(h.modules.len()) == depth);
+        let [(i, _)] = called[..] else { continue };
+        let qualified = m[..at].trim_ascii_end().ends_with(b"::");
+        if (qualified || !declares(m, caller, &name, at)) && !runs_alone(file, caller, t, at) {
+            found.push((at, i));
+        }
+    }
+    found
 }
 
 /// How many inline modules are around the function that `self::name` or `super::name` calls at `at`,
@@ -1177,17 +1202,29 @@ fn written_depth(m: &[u8], at: usize, depth: usize) -> Option<Option<usize>> {
     (up > 0 || path.ends_with(b"self::")).then(|| depth.checked_sub(up))
 }
 
-/// Whether `caller` declares a function or a closure called `name`, which hides the helper of that
-/// name.
-fn declares(m: &[u8], caller: &TestFn, name: &str) -> bool {
-    words(m, name.as_bytes(), caller.open, caller.close).into_iter().any(|at| {
-        let (before, after) = (m[..at].trim_ascii_end(), m[at + name.len()..].trim_ascii_start());
-        let closure = || {
-            let value = after.strip_prefix(b"=").map(<[u8]>::trim_ascii_start);
-            value.is_some_and(|value| value.starts_with(b"|") || value.starts_with(b"move "))
-        };
-        before.ends_with(b"fn") || ([&b"let"[..], b"mut"].iter().any(|word| before.ends_with(word)) && closure())
-    })
+/// Whether a local name hides the helper at this call.
+fn declares(m: &[u8], caller: &TestFn, name: &str, call: usize) -> bool {
+    let name = name.as_bytes();
+    parameter_binding(m, caller, name)
+        || bound_at(&m[caller.open..caller.close], name, call - caller.open)
+        || words(m, b"fn", caller.open, caller.close).into_iter().any(|at| {
+            item_at(m, at).is_some_and(|(found, _, _, _)| found == name)
+                && enclosing_brace(m, at).is_some_and(|open| open < call && matching(m, open).is_some_and(|close| call < close))
+        })
+}
+
+/// Whether the caller's own parameter list binds the name.
+fn parameter_binding(m: &[u8], caller: &TestFn, name: &[u8]) -> bool {
+    let start = skip_ws(m, caller.fn_at + 2);
+    let start = start + usize::from(m[start..].starts_with(b"r#")) * 2;
+    let mut list = skip_ws(m, name_at(m, start).1);
+    if m.get(list) == Some(&b'<') {
+        list = skip_ws(m, angle_end(m, list));
+    }
+    m.get(list) == Some(&b'(')
+        && matching(m, list)
+            .filter(|&close| close < caller.open)
+            .is_some_and(|close| super::reach::param_spans(m, (list + 1, close)).into_iter().any(|(from, to)| pattern_binds(m, name, from, to)))
 }
 
 /// Whether `run`, the test `t` or a helper that it calls, is in a process of its own when it comes
@@ -1725,6 +1762,9 @@ mod tests {
 
         for (passes, why) in [
             (test("one", "    let tagged = |_: &str| ();\n    tagged(cms::DISPLAY_P3);\n") + helper, "a closure of the test's own"),
+            (test("one", &format!("    let tagged: &dyn Fn(&str) = &|_| ();\n{call}")) + helper, "a closure with a written type"),
+            (test("one", &format!("    let tagged: fn(&str) = printed;\n{call}")) + helper, "a function under another name"),
+            (test("one", "    run(|_| ());\n") + "fn run(tagged: impl Fn(&str)) {\n" + call + "}\n" + helper, "a parameter of a helper"),
             (test("one", "    s.tagged(cms::DISPLAY_P3);\n") + helper, "a method of another type"),
             (test("one", call) + &helper.replace("working}", "cms::SRGB}"), "the profile in use already"),
             (test("one", call) + &helper.replace(".unwrap();\n    assert", ".unwrap_err();\n    assert"), "a refused change"),
@@ -1737,6 +1777,83 @@ mod tests {
         // Outside test code, the function is the app's own.
         let app = helper.to_owned() + "#[cfg(test)]\nmod tests {\nuse super::*;\n" + &test("one", call) + "}\n";
         assert!(found("crates/x/src/lib.rs", &app, "shared-color").is_empty());
+    }
+
+    #[test]
+    fn qualified_color_helpers_are_visible_beside_local_bindings() {
+        for (prefix, helper) in
+            [("self", "fn tagged() { cms::set_active(profile()); }"), ("Type", "impl Type { fn tagged() { cms::set_active(profile()); } }")]
+        {
+            let src = format!("#[test]\nfn one() {{\n    let tagged = || ();\n    {prefix}::tagged();\n}}\n{helper}");
+            assert_eq!(colors(&src), [(4, "one".to_owned())], "{prefix}");
+        }
+        let src =
+            "fn tagged() { cms::set_active(profile()); }\nmod tests {\n#[test]\nfn one() {\n    let tagged = || ();\n    super::tagged();\n}\n}";
+        assert_eq!(colors(src), [(6, "one".to_owned())]);
+    }
+
+    #[test]
+    fn local_color_helper_names_follow_block_scope() {
+        for (before, after, expected) in [
+            ("", "let tagged = || ();", 1),
+            ("{ let tagged: fn() = other; }", "", 1),
+            ("{ fn tagged() {} }", "", 1),
+            ("", "fn tagged() {}", 0),
+            ("let tagged = other;", "", 0),
+        ] {
+            let src = format!("#[test]\nfn one() {{\n    {before}\n    tagged();\n    {after}\n}}\nfn tagged() {{ cms::set_active(profile()); }}");
+            assert_eq!(colors(&src).len(), expected, "{before} / {after}");
+        }
+        let src = "#[test]\nfn one() {\n    (|tagged: fn()| tagged())(noop);\n    tagged();\n}\nfn tagged() { cms::set_active(profile()); }";
+        assert_eq!(colors(src), [(4, "one".to_owned())]);
+    }
+
+    #[test]
+    fn only_the_callers_parameter_bindings_hide_color_helpers() {
+        for params in ["Config { tagged: _ }: Config", "f: fn(tagged: u8)"] {
+            let src =
+                format!("#[test]\nfn one() {{\n    run(arg);\n}}\nfn run({params}) {{ tagged(); }}\nfn tagged() {{ cms::set_active(profile()); }}");
+            assert_eq!(colors(&src), [(3, "one".to_owned())], "{params}");
+        }
+    }
+
+    #[test]
+    fn color_helper_notes_follow_the_reported_call() {
+        let change = "cms::set_active(profile());";
+        let guard = "if !in_own_process(\"tests::other\") { return; }";
+        let src = |earlier, bridge| {
+            format!(
+                "fn earlier() {{ {earlier} {change} }}\nfn tagged() {{ {change} }}\nfn bridge() {{ {bridge} tagged(); }}\n\
+                 #[test]\nfn one() {{\n    bridge();\n    earlier();\n}}"
+            )
+        };
+        for (earlier, bridge, expected) in [
+            (guard, "", "`tagged` changes the color settings that the tests beside this one read"),
+            ("", guard, "`bridge` starts another test in a process of its own, and nothing after that runs for this one"),
+        ] {
+            let hits = lint_file("crates/x/src/tests.rs", &src(earlier, bridge), &Ctx::default());
+            let color: Vec<_> = hits.iter().filter(|h| h.rule.id() == "shared-color").collect();
+            assert_eq!(color.len(), 1);
+            assert_eq!(color[0].note, expected);
+            let reported: Vec<_> = (1..=9).filter(|&line| touches(color[0], Some(&[line].into()))).collect();
+            assert_eq!(reported, [1, 2, 3, 4, 5, 6, 7, 8]);
+        }
+    }
+
+    /// The lines of two functions that call each other are both part of the hit, whichever of them
+    /// the test calls.
+    #[test]
+    fn a_profile_assigned_in_helpers_that_call_each_other_is_found() {
+        let helpers = "fn both() {\n    tagged();\n}\nfn tagged() {\n    cms::use_document_profiles(None, Some(name));\n    both();\n}\n";
+        for called in ["both", "tagged"] {
+            let text = format!("#[test]\nfn one() {{\n    {called}();\n}}\n{helpers}");
+            let hits = lint_file("crates/x/src/tests.rs", &text, &Ctx::default());
+            let color: Vec<_> = hits.iter().filter(|h| h.rule.id() == "shared-color").collect();
+            assert_eq!(color.len(), 1, "{called}");
+            assert!(color[0].note.contains("`tagged` changes the color settings"), "{}", color[0].note);
+            let reported: Vec<usize> = (1..=20).filter(|&line| touches(color[0], Some(&[line].into()))).collect();
+            assert_eq!(reported, (1..=11).collect::<Vec<_>>(), "{called}");
+        }
     }
 
     /// The condition reads the variable or argument that the child is given, by the same name.
