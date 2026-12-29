@@ -1188,8 +1188,17 @@ impl Renderer {
     fn draw_arc_body(&mut self, ctx: &mut RenderContext, f: &Frame, a: &Arc<Node>) {
         let outer = self.isolation_settled;
         self.isolation_settled = outer || f.opts.isolated == Some(a.id);
-        self.draw_arc_now(ctx, f, a);
+        self.in_blend_of(a, |r| r.draw_arc_now(ctx, f, a));
         self.isolation_settled = outer;
+    }
+
+    /// `draw`s `n`. In the art of a brush that blends as one picture, the inline graphics of type cover what is
+    /// below them in it, so [`Self::brush_overprints`] is off there.
+    fn in_blend_of(&mut self, n: &Node, draw: impl FnOnce(&mut Self)) {
+        let outer = self.brush_overprints;
+        self.brush_overprints &= n.blend == vectorcraft_color::BlendMode::Normal;
+        draw(self);
+        self.brush_overprints = outer;
     }
 
     /// [`Self::draw_arc_body`] with isolation mode's dimming settled for the isolated object.
@@ -1363,11 +1372,7 @@ impl Renderer {
 
     /// [`Self::draw_node`] after culling and Layer Options.
     fn draw_layer_node(&mut self, ctx: &mut RenderContext, f: &Frame, n: &Node) {
-        // In art that blends as one picture, the inline graphics of type cover what is below them in it.
-        let brush = self.brush_overprints;
-        self.brush_overprints &= n.blend == vectorcraft_color::BlendMode::Normal;
-        self.draw_layer_node_in_brush(ctx, f, n);
-        self.brush_overprints = brush;
+        self.in_blend_of(n, |r| r.draw_layer_node_in_brush(ctx, f, n));
     }
 
     /// [`Self::draw_layer_node`] with [`Self::brush_overprints`] as `n` has it.

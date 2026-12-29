@@ -282,6 +282,38 @@ fn art_drawn_apart_in_overprinting_brush_art_leaves_the_inks_below_it() {
     assert_eq!(covers, Vec::<String>::new(), "the least magenta and Red Ink below");
 }
 
+/// An isolated group of a brush darkens as one picture, with an effect of its own too: an inline symbol of type in
+/// it covers the group's black, and leaves the inks below the brush.
+#[test]
+fn an_inline_symbol_in_an_isolated_group_of_overprinting_brush_art_covers_the_group_below_it() {
+    let yellow = || cmyk(0.0, 0.0, 1.0, 0.0);
+    let style = CharStyle { font_family: "Source Sans 3".into(), size: 60.0, fill: yellow(), ..Default::default() };
+    let mut text = TextObject::point(Point::new(0.0, 60.0), "", style.clone());
+    text.runs = vec![TextRun::inline(InlineArt::new("Dot"), style)];
+    text.cached_bounds = Some(vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &text).bounds);
+    let members =
+        [filled(906, Rect::new(-10.0, -10.0, 70.0, 70.0), cmyk(0.0, 0.0, 0.0, 0.5)), Node::new(NodeId(905), NodeKind::Text(Box::new(text)))];
+    let mut group = Node::group(NodeId(908), members.map(Arc::new).to_vec());
+    group.isolate = true;
+    let shadow = serde_json::json!({"x": 5, "y": 5, "blur": 0, "opacity": 75, "color": "#0000ff"});
+    let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+    let effects = [None, Some(effect("stylize.dropShadow", shadow)), Some(effect("blur.gaussian", serde_json::json!({"radius": 1})))];
+    // Alone, the group is a copy of the brush, and in another group it is a member of one. They are drawn on two paths.
+    for (effect, in_group) in effects.iter().flat_map(|effect| [(effect, false), (effect, true)]) {
+        let mut art = group.clone();
+        art.appearance.effects.extend(effect.clone());
+        if in_group {
+            art = Node::group(NodeId(909), vec![Arc::new(art)]);
+        }
+        let mut d = under_brush(|_| BrushKind::Scatter(Scatter { art: art.clone(), spacing: (100.0, 100.0), ..Default::default() }), Paint::None);
+        d.symbols.push(Symbol { dynamic: false, name: "Dot".into(), art: Arc::new(filled(907, Rect::new(0.0, 0.0, 60.0, 60.0), yellow())) });
+        let [_, on_magenta, on_spot] = inks(&mut Renderer::new(), &d);
+        let wanted = [[100.0, 100.0, 0.0, 0.0], [0.0, 100.0, 0.0, 100.0]];
+        let off = [on_magenta, on_spot].as_flattened().iter().zip(wanted.as_flattened()).any(|(ink, want)| (ink - want).abs() > 1.0);
+        assert!(!off, "{effect:?}, in a group {in_group}: {on_magenta:?}, {on_spot:?}");
+    }
+}
+
 /// The knockout setting has no effect on a path, whose paints overprint each other all the same.
 #[test]
 fn a_path_with_the_knockout_setting_in_overprinting_brush_art_overprints_paint_by_paint() {
