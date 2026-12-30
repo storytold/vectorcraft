@@ -1167,6 +1167,17 @@ fn non_enumerable_names_retained_from_proxy_prototypes_count_against_the_heap_li
     assert_eq!(limit(&src, walk_limits()), LimitKind::Heap);
 }
 
+/// A proxy the prototype chain comes back to is one entry of the list, however often it is met.
+#[test]
+fn a_proxy_met_again_on_the_prototype_chain_is_charged_once() {
+    let src = "var hops = 0, p = new Proxy({}, {
+            ownKeys: function () { return []; },
+            getPrototypeOf: function () { hops++; return hops < 60000 ? p : null; }
+        });
+        for (var k in p) {} hops";
+    assert_eq!(Realm::with_options(es_options(), walk_limits()).run(src), Ok(JsValue::Number(60000.0)));
+}
+
 #[test]
 fn transparent_builtin_constructors_read_the_proxy_new_target_prototype() {
     truth(

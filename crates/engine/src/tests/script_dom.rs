@@ -398,6 +398,43 @@ fn group_path_items_remove_all_walks_only_the_group() {
     assert!(visits <= 3, "{visits} objects walked to empty a group of two paths");
 }
 
+/// The walk of a group's `pathItems.removeAll()` is charged by the objects it looks at.
+#[test]
+fn group_path_items_remove_all_is_charged_for_its_walk() {
+    // The least a run may pass for the call to finish on a group of one path and a group of `n` others.
+    let needed = |n: i32| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
+        let ids: Vec<u64> = (0..n).map(|i| rect(&mut s, f64::from(i % 40) * 10.0, 10.0, 5.0, 5.0).0).collect();
+        s.execute("select.set", &json!({"ids": ids})).unwrap();
+        let inner = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+        let path = rect(&mut s, 10.0, 60.0, 5.0, 5.0);
+        s.execute("select.set", &json!({"ids": [inner, path.0]})).unwrap();
+        s.execute("object.group", &json!({})).unwrap();
+        s.execute("select.none", &json!({})).unwrap();
+        let (mut refused, mut enough) = (0_u64, 1 << 16);
+        while enough - refused > 1 {
+            let limit = refused.midpoint(enough);
+            crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(limit)));
+            let r = run(&mut s, "app.activeDocument.groupItems[0].pathItems.removeAll();");
+            crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
+            match r {
+                Ok(_) => {
+                    enough = limit;
+                    s.execute("edit.undo", &json!({})).unwrap();
+                }
+                Err(e) => {
+                    assert!(e.to_string().ends_with("(limit)"), "{e}");
+                    refused = limit;
+                }
+            }
+        }
+        enough
+    };
+    let (few, many) = (needed(10), needed(500));
+    assert!((490..600).contains(&(many - few)), "{few} for 10 objects, {many} for 500");
+}
+
 #[test]
 fn a_loop_over_groups_and_their_items_lists_each_collection_once() {
     let mut s = Session::new();

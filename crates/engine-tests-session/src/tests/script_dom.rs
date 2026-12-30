@@ -5433,6 +5433,23 @@ fn has_selected_artwork_selects_inside_an_isolated_group() {
     assert!(sel.contains(&a) && sel.contains(&b), "{sel:?}");
 }
 
+/// In isolation too, art on a locked artboard is not counted as art to add, so a selection at the
+/// limit does not refuse the layer.
+#[test]
+fn has_selected_artwork_skips_a_locked_artboard_inside_an_isolated_group() {
+    let (mut s, a, b) = doc();
+    let other = rect(&mut s, 600.0, 30.0, 10.0, 10.0);
+    s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+    let g = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.isolate", &json!({"id": g})).unwrap();
+    s.execute("artboard.setProps", &json!({"index": 0, "locked": true})).unwrap();
+    assert_eq!(s.active().unwrap().isolation, Some(NodeId(g)));
+    s.active_mut().unwrap().selection.objects = vec![other; 10_000];
+    run(&mut s, "app.activeDocument.layers[0].hasSelectedArtwork = true;").unwrap_or_else(|e| panic!("{e}"));
+    let objects = &s.active().unwrap().selection.objects;
+    assert!(!objects.contains(&a) && !objects.contains(&b), "{} objects", objects.len());
+}
+
 /// While Lock Guides is on, a path made into a guide is not counted as art to add, so a selection
 /// at the limit does not refuse a layer that holds only such a path.
 #[test]
