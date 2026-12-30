@@ -19,7 +19,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Rect, shapes};
 use serde_json::json;
 use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, Scatter};
-use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientSpread, GradientStop, Paint};
 use vectorcraft_doc::live::{MAX_GENERATED, max_generated, with_max_generated};
 use vectorcraft_doc::repeater::BoundaryDistortion;
 use vectorcraft_doc::{
@@ -27,6 +27,7 @@ use vectorcraft_doc::{
     StrokeLayer, Symbol,
 };
 use vectorcraft_engine::Session;
+use vectorcraft_engine::cmd::expand::FILLS_INCOMPLETE;
 use vectorcraft_engine::cmd::{APPEARANCE_INCOMPLETE, fileio};
 use vectorcraft_flatten::testing::EFFECT_INCOMPLETE;
 use vectorcraft_render::effects::TILES_TOO_DETAILED;
@@ -300,7 +301,7 @@ fn expand_keeps_the_fills_and_strokes_of_art_that_exceeds_the_object_limit() {
             let mut s = Session::new();
             s.add_document(d, None);
             s.execute("select.all", &json!({})).unwrap();
-            let result = with_max_generated(300, || s.execute("object.expand", &json!({"object": object})));
+            let result = with_max_generated(300, || s.execute("object.expand", &json!({"object": object, "steps": 20})));
             let d = &s.doc().unwrap().doc;
             let stays: Vec<bool> = squares.iter().map(|n| d.node(n.id) == Some(n)).collect();
             (result, stays)
@@ -312,6 +313,153 @@ fn expand_keeps_the_fills_and_strokes_of_art_that_exceeds_the_object_limit() {
         let (result, stays) = expand(&[400, 2]);
         assert!(result.unwrap()["warning"].is_string(), "{case}");
         assert_eq!(stays, [true, false], "{case}");
+    }
+}
+
+/// Expand counts the bands or tiles of every copy that a Transform effect makes. A path stays when
+/// those objects pass the limit together, even if one copy fits.
+#[test]
+fn expand_keeps_fills_whose_bands_or_tiles_in_all_copies_exceed_the_object_limit() {
+    let _one = measuring();
+    set_up();
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(1.0, 0.0, 0.0))];
+    let gradient = Gradient::new(GradientKind::Linear, stops);
+    let repeating = |repeats| Gradient { spread: GradientSpread::Repeat, repeats, ..gradient.clone() };
+    let paint = |gradient| Paint::Gradient(Box::new(GradientPaint::new(gradient)));
+    let pattern = Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY };
+    // A repeating fill needs at least one band per run. The pattern lays about 100 tiles per copy.
+    let cases = [
+        ("pad, 200 steps", paint(gradient.clone()), 200, true),
+        ("pad, 20 steps", paint(gradient.clone()), 20, false),
+        ("repeat, 100 runs", paint(repeating(100)), 20, true),
+        ("repeat, two runs", paint(repeating(2)), 20, false),
+        ("pattern", pattern, 20, true),
+    ];
+    for (case, paint, steps, stays) in cases {
+        for (copies, stays) in [(0, false), (2, stays)] {
+            let mut d = Document::new(200.0, 200.0);
+            if matches!(paint, Paint::Pattern { .. }) {
+                let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+                let tile = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), look);
+                d.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+            }
+            let mut look = Appearance::basic(paint.clone(), Paint::None, 0.0);
+            // Partly transparent copies are painted one by one, those of a pattern fill too.
+            look.fill_mut().unwrap().opacity = 0.5;
+            let mut n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), look);
+            n.appearance.effects = vec![Effect { id: "distort.transform".into(), params: json!({"moveH": 50, "copies": copies}), visible: true }];
+            let layer = d.default_layer().unwrap();
+            d.insert(Some(layer), usize::MAX, n.clone()).unwrap();
+            let mut s = Session::new();
+            s.add_document(d, None);
+            s.execute("select.all", &json!({})).unwrap();
+            let result = with_max_generated(250, || s.execute("object.expand", &json!({"object": false, "steps": steps})));
+            assert_eq!((result.is_err(), s.doc().unwrap().doc.node(n.id) == Some(&n)), (stays, stays), "{case}, {copies} copies: {result:?}");
+        }
+    }
+}
+
+/// Expand counts the bands or tiles of every object that a live-effect plug-in paints. A path stays when they
+/// pass the limit together, even if the fill of each object fits, and Expand reports the fills it left: as an
+/// error, or as a warning when another path expands.
+#[test]
+fn expand_keeps_a_path_whose_plugin_objects_exceed_the_object_limit_together() {
+    const PLUGIN: &str = "test.engine.expandpieces";
+    let _one = measuring();
+    set_up();
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(1.0, 0.0, 0.0))];
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let pattern = Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY };
+    let manifest = format!(r#"{{"id":"{PLUGIN}","name":"Pieces","version":"1","kind":"effect","api":2,"paintOutput":true,"params":{{}}}}"#);
+    let square = |x: f64, y: f64| shapes::rectangle(Rect::new(x, y, x + 40.0, y + 40.0));
+    // Whether Expand gives a warning, or its error, and whether the path with the plug-in stays.
+    let expand = |paint: &Paint, steps: u32, objects: u32, beside: bool| {
+        let painted: Vec<_> = (0..objects).map(|i| json!({"path": square(20.0 + 50.0 * f64::from(i), 20.0), "fills": [paint]})).collect();
+        let output = json!({"objects": painted}).to_string();
+        let module = wat::parse_str(vectorcraft_plugins::wat::returning(&manifest, &output)).unwrap();
+        vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+
+        let mut d = Document::new(200.0, 200.0);
+        let black = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let tile = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), black());
+        d.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+        let layer = d.default_layer().unwrap();
+        // The path has no gradient or pattern of its own.
+        let mut n = Node::path(d.alloc_id(), square(20.0, 20.0), black());
+        n.appearance.effects = vec![Effect { id: format!("plugin.{PLUGIN}"), params: json!({}), visible: true }];
+        d.insert(Some(layer), usize::MAX, n.clone()).unwrap();
+        if beside {
+            let other = Node::path(d.alloc_id(), square(20.0, 100.0), Appearance::basic(gradient.clone(), Paint::None, 0.0));
+            d.insert(Some(layer), usize::MAX, other).unwrap();
+        }
+        let mut s = Session::new();
+        s.add_document(d, None);
+        s.execute("select.all", &json!({})).unwrap();
+        let result = with_max_generated(250, || s.execute("object.expand", &json!({"object": false, "steps": steps})));
+        let stays = s.doc().unwrap().doc.node(n.id) == Some(&n);
+        (result.map(|reply| reply["warning"].is_string()).map_err(|e| e.to_string()), stays)
+    };
+    // The pattern lays about 100 tiles in each object.
+    let cases = [
+        ("a gradient in 200 steps", &gradient, 200, 1, false),
+        ("three gradients in 20 steps", &gradient, 20, 3, false),
+        ("three gradients in 200 steps", &gradient, 200, 3, true),
+        ("a pattern", &pattern, 20, 1, false),
+        ("three patterns", &pattern, 20, 3, true),
+    ];
+    for (case, paint, steps, objects, stays) in cases {
+        let alone = expand(paint, steps, objects, false);
+        if stays {
+            assert!(alone.0.as_ref().is_err_and(|e| e.contains(FILLS_INCOMPLETE)), "{case}: {alone:?}");
+            assert!(alone.1, "{case}: the path stays");
+        } else {
+            assert_eq!(alone, (Ok(false), false), "{case}");
+        }
+        assert_eq!(expand(paint, steps, objects, true), (Ok(stays), stays), "{case}, beside another path");
+    }
+    vectorcraft_plugins::registry::remove(PLUGIN);
+}
+
+/// Expand counts the bands of a gradient in every place of its Rasterize image: a path with two such fills
+/// stays when they pass the limit together, even if each fits.
+#[test]
+fn expand_keeps_two_rasterized_fills_whose_placed_bands_exceed_the_object_limit() {
+    use vectorcraft_flatten::expand::draws_pieces;
+    use vectorcraft_render::effects::PlacedImage;
+
+    let _one = measuring();
+    set_up();
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(1.0, 0.0, 0.0))];
+    let paint = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let rasterize = Effect { id: "rasterize".into(), params: json!({"useDocumentResolution": false, "resolution": 72}), visible: true };
+    let transform = Effect { id: "distort.transform".into(), params: json!({"moveH": 50, "copies": 2, "patterns": true}), visible: true };
+    let fill = AppearanceItem::Fill(FillLayer { effects: vec![rasterize, transform], ..FillLayer::new(paint) });
+    let limit = 100;
+    for (fills, cap, stays) in [(1, limit, false), (2, 2 * limit, false), (2, limit, true)] {
+        let mut d = Document::new(200.0, 200.0);
+        let look = Appearance { items: vec![fill.clone(); fills], ..Default::default() };
+        let n = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 60.0, 60.0)), look);
+        let layer = d.default_layer().unwrap();
+        d.insert(Some(layer), usize::MAX, n.clone()).unwrap();
+        let mut s = Session::new();
+        s.add_document(d, None);
+        s.execute("select.all", &json!({})).unwrap();
+        let result = with_max_generated(cap, || {
+            assert!(draws_pieces(&n));
+            assert_eq!(PlacedImage::item_indices(&n), (0..fills).collect::<Vec<_>>());
+            s.execute("object.expand", &json!({"object": false, "steps": 20}))
+        });
+        let state = s.doc().unwrap();
+        if stays {
+            let err = result.unwrap_err();
+            assert!(err.to_string().contains(FILLS_INCOMPLETE), "{err}");
+            assert_eq!(state.doc.node(n.id), Some(&n));
+        } else {
+            assert!(!result.unwrap()["warning"].is_string());
+            assert_ne!(state.doc.node(n.id), Some(&n));
+            let count: usize = state.selection.objects.iter().map(|&id| state.doc.node(id).unwrap().count_with_masks()).sum();
+            assert_eq!(count > limit, fills == 2, "{fills} fills expand into {count} objects");
+        }
     }
 }
 

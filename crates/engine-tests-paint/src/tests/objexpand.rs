@@ -3445,10 +3445,221 @@ fn an_outlined_stroke_keeps_the_scaled_image_of_copies_with_shadows() {
     assert_eq!(strokes, 0);
 }
 
-/// Expand of a gradient fill keeps the look of an image of copies that each carry a Drop Shadow and paint
-/// the whole gradient, with the effects on the object or on the fill.
+/// How many gradient and pattern fills the selected art has.
+fn live_fills(s: &Session) -> usize {
+    let mut fills = 0;
+    let live = |i: &&AppearanceItem| i.is_fill() && matches!(i.paint(), Paint::Gradient(_) | Paint::Pattern { .. });
+    selected(s).walk(&mut |n| fills += n.appearance.items.iter().filter(live).count());
+    fills
+}
+
+/// Expand of the fills alone makes art of each copy that a Transform effect makes, as the canvas paints
+/// them: every copy has the whole gradient, copies that are partly transparent show through one another,
+/// and each copy carries the shadow listed before the Transform. One undo step brings the object back.
 #[test]
-fn an_expanded_gradient_keeps_the_scaled_image_of_copies_with_shadows() {
+fn copies_of_a_gradient_or_pattern_fill_expand_one_by_one() {
+    use vectorcraft_render::effects::new_effect;
+    let shadow = json!({"x": 0, "y": 10, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+    let copies = |dx: i32| new_effect("distort.transform", &json!({"moveH": dx, "copies": 1})).unwrap();
+    let shaded = || vec![new_effect("stylize.dropShadow", &shadow).unwrap(), copies(20)];
+    let cases = [
+        (Painted::Gradient, vec![copies(50)], 1.0),
+        (Painted::Gradient, vec![copies(20)], 0.5),
+        (Painted::Gradient, shaded(), 1.0),
+        (Painted::Pattern, vec![copies(20)], 0.5),
+        (Painted::Pattern, shaded(), 1.0),
+    ];
+    for (painted, object, opacity) in cases {
+        let what = format!("{painted:?}, opacity {opacity}, {object:?}");
+        let (mut s, id) = image_object(painted, &[], &object);
+        s.edit("Opacity", |d, _| {
+            d.node_mut(id).unwrap().appearance.items.iter_mut().for_each(|i| {
+                if let AppearanceItem::Fill(fill) = i {
+                    fill.opacity = opacity;
+                }
+            });
+            Ok(())
+        })
+        .unwrap();
+        let before = render(&s);
+        run(&mut s, "object.expand", json!({"object": false, "stroke": false, "steps": 64}));
+        let off = differing(&before, &render(&s), 64);
+        assert!(off < 100, "{what}: {off} pixels off the canvas");
+        assert_eq!(live_fills(&s), 0, "{what}");
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.doc().unwrap().doc.node(id).is_some(), "{what}: one undo step");
+        assert_eq!(differing(&before, &render(&s), 0), 0, "{what}: the object is back");
+    }
+}
+
+/// A gradient fill that its own Transform effect copies with a shadow on each copy expands copy by copy
+/// beside a stroke whose Rasterize image a Transform effect scales: the stroke stays with its effects.
+#[test]
+fn copies_of_a_gradient_fill_expand_beside_the_placed_image_of_a_stroke() {
+    use vectorcraft_render::effects::new_effect;
+    let shadow = json!({"x": 0, "y": 10, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
+    let own = [new_effect("stylize.dropShadow", &shadow).unwrap(), new_effect("distort.transform", &json!({"moveH": 50, "copies": 1})).unwrap()];
+    let (mut s, id) = image_object(Painted::Gradient, &own, &[]);
+    s.edit("Stroke", |d, _| {
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 8.0);
+        stroke.effects = vec![white_image(), new_effect("distort.transform", &json!({"scaleH": 50, "scaleV": 50})).unwrap()];
+        d.node_mut(id).unwrap().appearance.items.push(AppearanceItem::Stroke(stroke));
+        Ok(())
+    })
+    .unwrap();
+    let before = render(&s);
+    run(&mut s, "object.expand", json!({"object": false, "stroke": false, "steps": 64}));
+    let off = differing(&before, &render(&s), 64);
+    assert!(off < 100, "{off} pixels off the canvas");
+    assert_eq!(live_fills(&s), 0);
+    let mut kept = vec![];
+    selected(&s).walk(&mut |n| {
+        let strokes = n.appearance.items.iter().filter(|i| !i.is_fill());
+        kept.extend(strokes.map(|i| i.effects().iter().map(|e| e.id.clone()).collect::<Vec<_>>()));
+    });
+    assert_eq!(kept, [["rasterize", "distort.transform"]]);
+}
+
+/// A solid fill with a random Transform effect of its own stays where the canvas drew it in each copy
+/// beside the expanded gradient, with the values it had as its own and Random off. The art of an opacity
+/// mask with such an effect stays in its place too.
+#[test]
+fn a_random_fill_stays_put_in_each_copy_beside_an_expanded_gradient() {
+    use vectorcraft_render::effects::{is_id_seeded, new_effect};
+    for masked in [false, true] {
+        let copies = new_effect("distort.transform", &json!({"moveH": 60, "copies": 1})).unwrap();
+        let (mut s, id) = image_object(Painted::Gradient, &[], &[copies]);
+        s.edit("Fill", |d, _| {
+            let mut below = vectorcraft_doc::appearance::FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0)));
+            below.effects = vec![new_effect("distort.transform", &json!({"scaleV": 300, "rotate": 60, "random": true})).unwrap()];
+            let white = vectorcraft_doc::Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0);
+            let mut art = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(60.0, 60.0, 200.0, 85.0)), white);
+            art.appearance.effects = vec![new_effect("distort.transform", &json!({"moveV": 60, "random": true})).unwrap()];
+            let n = d.node_mut(id).unwrap();
+            n.appearance.items.insert(0, AppearanceItem::Fill(below));
+            if masked {
+                let mask = vectorcraft_doc::OpacityMask { linked: false, ..vectorcraft_doc::OpacityMask::new(art, true) };
+                n.extras_mut().mask = Some(Box::new(mask));
+            }
+            Ok(())
+        })
+        .unwrap();
+        let before = render(&s);
+        run(&mut s, "object.expand", json!({"object": false, "stroke": false, "steps": 64}));
+        let off = differing(&before, &render(&s), 64);
+        assert!(off < 100, "masked {masked}: {off} pixels off the canvas");
+        let mut seeded = vec![];
+        selected(&s).walk(&mut |n| {
+            let effects = n.appearance.items.iter().flat_map(|i| i.effects());
+            seeded.extend(effects.filter(|e| e.id == "distort.transform").map(is_id_seeded));
+        });
+        assert_eq!(seeded, [false, false], "masked {masked}");
+    }
+}
+
+/// The art of an opacity mask that moves by a random Transform effect.
+#[derive(Clone, Copy, Debug)]
+enum RandomMask {
+    RepeaterBoundary,
+    RepeatSource,
+    BlendKeys,
+}
+
+/// White mask art of `kind` over the squares of [`image_object`] and their copies 60 pt to the right.
+fn random_mask_art(d: &mut vectorcraft_doc::Document, kind: RandomMask) -> Node {
+    use std::sync::Arc;
+    use vectorcraft_doc::repeater::BoundaryDistortion;
+    use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, RepeatKind, RepeatSpec};
+
+    let random = vectorcraft_render::effects::new_effect("distort.transform", &json!({"moveV": 24, "random": true})).unwrap();
+    let mut white_path = |rect, effects| {
+        let mut n = Node::path(d.alloc_id(), craft_geom::shapes::rectangle(rect), Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0));
+        n.appearance.effects = effects;
+        Arc::new(n)
+    };
+    let art = match kind {
+        RandomMask::RepeaterBoundary => {
+            let tile = white_path(Rect::new(65.0, 68.0, 89.0, 92.0), vec![]);
+            let boundary = white_path(Rect::new(65.0, 68.0, 190.0, 105.0), vec![]);
+            let mut spec = RepeatSpec::repeater(vec![tile], boundary);
+            let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("expected a Repeater") };
+            grid.distorted = true;
+            grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects: vec![random] }));
+            NodeKind::Repeat(spec)
+        }
+        RandomMask::RepeatSource => {
+            let source = white_path(Rect::new(85.0, 75.0, 110.0, 95.0), vec![random]);
+            NodeKind::Repeat(RepeatSpec::mirror(vec![source], 90.0, 20.0))
+        }
+        RandomMask::BlendKeys => {
+            let keys = [70.0, 150.0].map(|x| white_path(Rect::new(x, 75.0, x + 25.0, 95.0), vec![random.clone()]));
+            let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+            NodeKind::Blend { children: keys.to_vec(), spec: Box::new(spec) }
+        }
+    };
+    Node::new(d.alloc_id(), art)
+}
+
+/// The opacity mask of a path stays as it is, with the ids and the random Transform effects of its art,
+/// when the copies that another Transform effect makes of the path become art: the canvas goes on
+/// drawing the same mask.
+#[test]
+fn a_mask_with_random_effects_stays_when_the_copies_under_it_become_art() {
+    let expand = json!({"object": false, "stroke": false, "steps": 64});
+    for (painted, command, params) in [(Painted::Gradient, "object.expand", expand), (Painted::Stroke, "object.path.outlineStroke", json!({}))] {
+        for kind in [RandomMask::RepeaterBoundary, RandomMask::RepeatSource, RandomMask::BlendKeys] {
+            let copies = vectorcraft_render::effects::new_effect("distort.transform", &json!({"moveH": 60, "copies": 1})).unwrap();
+            let (mut s, id) = image_object(painted, &[], &[copies]);
+            s.edit("Opacity Mask", |d, _| {
+                let art = random_mask_art(d, kind);
+                let n = d.node_mut(id).unwrap();
+                // The canvas paints partly transparent copies one by one.
+                if let Some(AppearanceItem::Stroke(stroke)) = n.appearance.items.first_mut() {
+                    stroke.opacity = 0.5;
+                }
+                let mask = vectorcraft_doc::OpacityMask { linked: false, ..vectorcraft_doc::OpacityMask::new(art, true) };
+                n.extras_mut().mask = Some(Box::new(mask));
+                Ok(())
+            })
+            .unwrap();
+            let mask = node(&s, id).extras().mask.clone();
+            let before = render(&s);
+            run(&mut s, command, params.clone());
+            let art = selected(&s);
+            assert_ne!(art.id, id, "{command}, {kind:?}");
+            assert_eq!(art.extras().mask, mask, "{command}, {kind:?}");
+            let off = differing(&before, &render(&s), 64);
+            assert!(off < 100, "{command}, {kind:?}: {off} pixels differ");
+        }
+    }
+}
+
+/// A path in a knockout group is one element of it also after its gradient fill expands: a partly
+/// transparent stroke above the fill still shows the fill under it.
+#[test]
+fn an_expanded_gradient_shows_through_its_stroke_in_a_knockout_group() {
+    let (mut s, id) = image_object(Painted::Gradient, &[], &[]);
+    s.edit("Stroke", |d, _| {
+        let stroke =
+            vectorcraft_doc::StrokeLayer { opacity: 0.5, ..vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), 20.0) };
+        d.node_mut(id).unwrap().appearance.items.push(AppearanceItem::Stroke(stroke));
+        Ok(())
+    })
+    .unwrap();
+    let group = run(&mut s, "object.group", json!({}))["id"].clone();
+    run(&mut s, "object.setProps", json!({"id": group, "knockout": "on"}));
+    run(&mut s, "select.set", json!({"ids": [id.0]}));
+    let before = render(&s);
+    run(&mut s, "object.expand", json!({"object": false, "stroke": false, "steps": 64}));
+    let off = differing(&before, &render(&s), 64);
+    assert!(off < 100, "{off} pixels off the canvas");
+    assert_eq!(live_fills(&s), 0);
+}
+
+/// Expand of a gradient or pattern fill keeps the look of an image of copies that each carry a Drop Shadow
+/// and paint the whole fill, with the effects on the object or on the fill.
+#[test]
+fn an_expanded_fill_keeps_the_scaled_image_of_copies_with_shadows() {
     use vectorcraft_render::effects::new_effect;
     let shadow = json!({"x": 0, "y": 10, "blur": 0, "opacity": 100, "mode": "normal", "color": "#00ff00"});
     let effects = [
@@ -3457,16 +3668,14 @@ fn an_expanded_gradient_keeps_the_scaled_image_of_copies_with_shadows() {
         white_image(),
         new_effect("distort.transform", &json!({"scaleH": 50, "scaleV": 50})).unwrap(),
     ];
-    for on_fill in [false, true] {
+    for (painted, on_fill) in [(Painted::Gradient, false), (Painted::Gradient, true), (Painted::Pattern, false), (Painted::Pattern, true)] {
         let (own, object) = if on_fill { (&effects[..], &[][..]) } else { (&[][..], &effects[..]) };
-        let (mut s, _) = image_object(Painted::Gradient, own, object);
+        let (mut s, _) = image_object(painted, own, object);
         let before = render(&s);
         run(&mut s, "object.expand", json!({"object": false, "stroke": false, "steps": 64}));
         let off = differing(&before, &render(&s), 64);
-        assert!(off < 100, "on the fill: {on_fill}: {off} pixels off the canvas");
-        let mut gradients = 0;
-        selected(&s).walk(&mut |n| gradients += n.appearance.items.iter().filter(|i| matches!(i.paint(), Paint::Gradient(_))).count());
-        assert_eq!(gradients, 0, "on the fill: {on_fill}");
+        assert!(off < 100, "{painted:?}, on the fill: {on_fill}: {off} pixels off the canvas");
+        assert_eq!(live_fills(&s), 0, "{painted:?}, on the fill: {on_fill}");
     }
 }
 

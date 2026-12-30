@@ -818,6 +818,27 @@ fn outlining_the_stroke_of_a_compound_shape_keeps_its_size() {
     }
 }
 
+/// Outline Stroke leaves the fill of a compound shape where the fill's own random Transform effect moved it
+/// on the canvas, also with an effect on the shape itself.
+#[test]
+fn outlining_the_stroke_of_a_compound_shape_keeps_its_random_fill_in_place() {
+    let (mut s, _, _) = two_squares();
+    let id = make(&mut s, "add");
+    run(&mut s, "paint.setFill", json!({"color": "#33aa55"}));
+    run(&mut s, "paint.setStroke", json!({"color": "#0000ff"}));
+    run(&mut s, "stroke.set", json!({"weight": 10}));
+    run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": 8}}));
+    let shape = node(&s, id);
+    let fill = shape.appearance.items.iter().position(|i| i.is_fill()).unwrap();
+    let random = json!({"moveH": 150, "moveV": 150, "random": true});
+    run(&mut s, "effect.apply", json!({"effect": "distort.transform", "params": random, "item": fill}));
+    let before = picture(&s);
+    run(&mut s, "object.path.outlineStroke", json!({}));
+    let after = picture(&s);
+    let off = before.pixels.iter().zip(after.pixels.iter()).filter(|(a, b)| a.abs_diff(**b) > 40).count();
+    assert!(off < 40, "{off} values differ");
+}
+
 /// A compound shape without a stroke has nothing to outline, whatever its members keep.
 #[test]
 fn a_compound_shape_without_a_stroke_keeps_its_members() {

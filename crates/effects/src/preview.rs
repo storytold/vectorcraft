@@ -123,7 +123,6 @@ use crate::{
     without_carried_marks,
     without_clipped_raster,
     without_outer_crop_marks,
-    has_transform_options,
     images_copies,
     images_transform_art,
 };
@@ -3345,13 +3344,13 @@ impl<'s, 'd> Drawn<'s, 'd> {
     /// The shape of `n`, a path, compound path, type, image or symbol instance, where Transform effects
     /// make the image of its Rasterize effect smaller ([`Self::raster_stage`]), with or without raster
     /// effects after them: the art in the image in each place, its strokes as wide as in the image. Where
-    /// a place scales the image unevenly, a stroke is as wide as its widest part there, so that the shape
-    /// covers all that is drawn. Without the image those effects leave the strokes as wide as they are.
-    /// `None` when `n` paints no stroke ([`can_paint_stroke`]), when no place is smaller in every direction
-    /// or one is flattened, for art drawn in 3D, past [`Budget::EFFECTS`], and when those effects have
-    /// Transform Patterns or Scale Strokes & Effects on and nothing in the image has. For type, images and
-    /// symbol instances, also `None` when the art shows symbols with 9-slice guides, and when a place
-    /// changes the layout of a Repeat in it or the live corners in a symbol that it shows.
+    /// a place scales the image unevenly, a stroke is as wide as its widest part there. In an enlarged
+    /// image a stroke grows at most as much as the placing Transform effects with Scale Strokes & Effects
+    /// on enlarge it, and else keeps its width. `None` when `n` paints no stroke ([`can_paint_stroke`]),
+    /// when no place is smaller in every direction or one is flattened, for art drawn in 3D, and past
+    /// [`Budget::EFFECTS`]. For type, images and symbol instances, also `None` when the art shows symbols
+    /// with 9-slice guides, and when a place changes the layout of a Repeat in it or the live corners in a
+    /// symbol that it shows.
     fn shrunk_image_art(&self, n: &Node) -> Option<Node> {
         if !can_paint_stroke(n)
             || !n.appearance.effects.iter().any(|e| e.visible && e.id == crate::RASTERIZE)
@@ -3364,16 +3363,12 @@ impl<'s, 'd> Drawn<'s, 'd> {
             [image] => self.raster_stage(image),
             _ => None,
         })?;
-        // The Transform effects that place the image scale the strokes themselves.
-        if has_transform_options(n) && !has_transform_options(&stage.node) {
-            return None;
-        }
-        // Strokes in a larger image keep their width, as without the image.
-        let scales: Vec<f64> = stage.maps.iter().map(|m| vectorcraft_doc::image_quad::max_stretch(*m).min(1.0)).collect();
+        let scales: Vec<f64> = stage.maps.iter().map(|m| vectorcraft_doc::image_quad::max_stretch(*m)).collect();
         let flat = |m: &Affine| !m.determinant().is_finite() || m.determinant().abs() < 1e-12;
         if stage.maps.iter().any(flat) || !scales.iter().any(|k| *k < 1.0 - 1e-9) {
             return None;
         }
+        let most = placed_stroke_growth(n, &stage.node);
         let path = matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
         let mut art = self.art_in_image(&stage.node)?;
         if !path {
@@ -3398,7 +3393,7 @@ impl<'s, 'd> Drawn<'s, 'd> {
         }
         let place = |(m, k): (&Affine, &f64)| {
             let mut placed = art.clone();
-            placed.transform(*m, Scaling { strokes: true, stroke_scale: Some(*k), symbol_art_strokes: true, ..Default::default() });
+            placed.transform(*m, Scaling { strokes: true, stroke_scale: Some(k.min(most)), symbol_art_strokes: true, ..Default::default() });
             Arc::new(placed)
         };
         Some(Node::group(n.id, stage.maps.iter().zip(&scales).map(place).collect()))
@@ -3483,6 +3478,27 @@ impl<'s, 'd> Drawn<'s, 'd> {
         let strokes = strokes.or(paint.stroke).map(Arc::new);
         Some(Node::group(n.id, background.into_iter().chain(std::iter::once(Arc::new(clip.only_fills()))).chain(strokes).collect()))
     }
+}
+
+/// The most that the Transform effects with Scale Strokes & Effects on that place the image of `n` enlarge
+/// its strokes, at least 1. `stage` is the art in the image: it hides the placing effects and keeps those
+/// that shape that art.
+fn placed_stroke_growth(n: &Node, stage: &Node) -> f64 {
+    let scales_strokes = |e: &Effect| e.visible && e.id == "distort.transform" && crate::distort::TransformOptions::of(&e.params).strokes;
+    // The most that effect `e` enlarges strokes: with its scale once, or once more for each copy. Random
+    // takes a share of the scale.
+    let enlarges = |e: &Effect| {
+        let p = crate::merged_params(&e.id, &e.params);
+        let scale = |key| crate::util::num(&p, key, 100.0).abs() / 100.0;
+        let (_, copies) = crate::distort::transform_map(Rect::ZERO, &p, 0);
+        scale("scaleH").max(scale("scaleV")).max(1.0).powi(i32::try_from(copies.max(1)).unwrap_or(i32::MAX))
+    };
+    let enlarged = |n: &Node| -> f64 {
+        let ap = &n.appearance;
+        let effects = ap.effects.iter().chain(ap.items.iter().filter(|i| draws(i)).flat_map(|i| i.effects()));
+        effects.filter(|e| scales_strokes(e)).map(enlarges).product()
+    };
+    (enlarged(n) / enlarged(stage)).max(1.0)
 }
 
 /// Whether `n` is a path, compound path, type or an image that paints a stroke, on its characters, their

@@ -3180,7 +3180,9 @@ fn a_fills_or_strokes_own_transform_moves_its_image_of_copies() {
 }
 
 /// The plain art that selection and clicks use has the strokes of copies as wide as they are in the image
-/// that a Transform effect after Rasterize makes smaller, with and without a shadow on each copy.
+/// that a Transform effect after Rasterize makes smaller, with and without a shadow on each copy, and
+/// also when that effect has Transform Patterns or Scale Strokes & Effects on. A larger copy's
+/// strokes grow only when Scale Strokes & Effects is on in a Transform effect that enlarges the image.
 #[test]
 fn the_plain_art_of_a_smaller_image_of_copies_has_its_narrower_strokes() {
     let shadow = ("stylize.dropShadow", json!({"x": 0, "y": 5, "blur": 0}));
@@ -3189,7 +3191,30 @@ fn the_plain_art_of_a_smaller_image_of_copies_has_its_narrower_strokes() {
     let shrink = |strokes: bool| ("distort.transform", json!({"scaleH": 50, "scaleV": 50, "strokes": strokes}));
     let shaded = |strokes| vec![shadow.clone(), copies.clone(), raster.clone(), shrink(strokes)];
     let plain = vec![copies.clone(), raster.clone(), shrink(false)];
-    for (what, fx) in [("a shadow", shaded(false)), ("no shadow", plain), ("Scale Strokes & Effects", shaded(true))] {
+    let patterns = ("distort.transform", json!({"scaleH": 50, "scaleV": 50, "patterns": true}));
+    let patterns = vec![shadow.clone(), copies.clone(), raster.clone(), patterns];
+    let mixed = |strokes| {
+        vec![
+            raster.clone(),
+            ("distort.transform", json!({"scaleH": 200, "scaleV": 200, "moveH": 50, "copies": 1, "strokes": strokes})),
+            ("distort.transform", json!({"scaleH": 75, "scaleV": 75, "strokes": strokes})),
+        ]
+    };
+    let mut scales_before_rasterize = mixed(false);
+    scales_before_rasterize.insert(0, ("distort.transform", json!({"moveH": 5, "strokes": true})));
+    let mut moves_with_scaling = mixed(false);
+    moves_with_scaling.push(("distort.transform", json!({"moveH": 5, "strokes": true})));
+    let cases = [
+        ("75% and 150%, with stroke scaling in a move alone", moves_with_scaling, [1.5, 2.0]),
+        ("a shadow", shaded(false), [1.0, 1.0]),
+        ("no shadow", plain, [1.0, 1.0]),
+        ("Scale Strokes & Effects", shaded(true), [1.0, 1.0]),
+        ("Transform Patterns alone", patterns, [1.0, 1.0]),
+        ("75% and 150%, with stroke scaling", mixed(true), [1.5, 3.0]),
+        ("75% and 150%, without stroke scaling", mixed(false), [1.5, 2.0]),
+        ("75% and 150%, with stroke scaling before Rasterize", scales_before_rasterize, [1.5, 2.0]),
+    ];
+    for (what, fx, expected) in cases {
         let mut d = stroked(&fx);
         let l = d.layers[0].id;
         // A fill beside the stroke makes each copy an object of its own.
@@ -3203,9 +3228,9 @@ fn the_plain_art_of_a_smaller_image_of_copies_has_its_narrower_strokes() {
                 AppearanceItem::Fill(_) => None,
             }));
         });
-        // The 2 pt strokes of the original and its copy are 1 pt wide.
-        let narrow = widths.iter().filter(|w| (**w - 1.0).abs() < 1e-9).count();
-        assert_eq!((narrow, widths.len()), (2, 2), "{what}: {widths:?}");
+        widths.sort_by(f64::total_cmp);
+        assert_eq!(widths.len(), expected.len(), "{what}: {widths:?}");
+        assert!(widths.iter().zip(expected).all(|(w, want)| (w - want).abs() < 1e-9), "{what}: {widths:?}");
     }
 }
 
