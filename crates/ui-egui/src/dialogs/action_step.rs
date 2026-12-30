@@ -102,6 +102,7 @@ impl Rows {
                 if let Some(style) = effect::take_warp_style(&cx.id, fields, &mut changed) {
                     params.insert("effect".into(), Value::String(format!("warp.{style}")));
                 }
+                effect::keep_chosen_stack_order(&cx.id, fields, &mut changed, None);
                 let mut values = params.get("params").and_then(Value::as_object).cloned().unwrap_or_default();
                 values.extend(changed);
                 params.insert("params".into(), Value::Object(values));

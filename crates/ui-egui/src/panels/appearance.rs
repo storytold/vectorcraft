@@ -1198,6 +1198,7 @@ fn effect_editor<'r>(
     // A plug-in effect's editor is named as its row is, by the plug-in's name in the UI language.
     let name = crate::dialogs::plugin::effect_name(&e.id).unwrap_or_else(|| effect_label(&e.id));
     let id = e.id.clone();
+    let stored_stack_order = e.params.get("stackOrder").and_then(Value::as_str).map(str::to_owned);
     move |ui| {
         if free_distort {
             // The button keeps its own name: the label says what it edits.
@@ -1217,7 +1218,7 @@ fn effect_editor<'r>(
         let out = crate::panels::color::printed_rows(ParamRows::new(name, &params, Bind::given(fields.clone())), cmyk).show(ui);
         for event in out.events.iter() {
             let (EditEvent::Set { after, .. } | EditEvent::Commit { after, .. }) = event else { continue };
-            let (changed, style) = editor_edit(&id, &params, &fields, after);
+            let (changed, style) = editor_edit(&id, &params, &fields, after, stored_stack_order.as_deref());
             if !changed.is_empty() || style.is_some() {
                 pass.borrow_mut().acts.push(Act::Params(item, k, changed, style));
             }
@@ -1263,14 +1264,20 @@ fn editor_rows(app: &VectorcraftApp, e: &Effect, values: &serde_json::Map<String
 /// Rasterize's resolution preset as its resolution ([`params_of_rows`]), where a preset and the
 /// Resolution field write one resolution as different numbers, which is no change; a Warp's Style as
 /// `warpStyle` ([`take_warp_style`]).
-fn editor_edit(id: &str, rows: &[Param], before: &DialogFields, after: &DialogFields) -> (serde_json::Map<String, Value>, Option<String>) {
+fn editor_edit(
+    id: &str,
+    rows: &[Param],
+    before: &DialogFields,
+    after: &DialogFields,
+    stored_stack_order: Option<&str>,
+) -> (serde_json::Map<String, Value>, Option<String>) {
     let rasterize = id == vectorcraft_effects::RASTERIZE;
     let same = |a: &Value, b: &Value| a == b || (rasterize && a.as_f64().zip(b.as_f64()).is_some_and(|(x, y)| x == y));
     let held = params_of_rows(id, rows, before);
     let mut changed: serde_json::Map<String, Value> =
         params_of_rows(id, rows, after).into_iter().filter(|(key, v)| !held.get(key).is_some_and(|h| same(h, v))).collect();
     let style = take_warp_style(id, after, &mut changed);
-    keep_chosen_stack_order(id, after, &mut changed);
+    keep_chosen_stack_order(id, after, &mut changed, stored_stack_order);
     (changed, style)
 }
 
