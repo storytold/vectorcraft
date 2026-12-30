@@ -551,7 +551,16 @@ fn stains_of_instances_that_keep_their_symbol_mix_the_amounts_of_two_inks() {
         let mut changed = instance(102, "Mark", None);
         changed.extras_mut().symbol_overrides = changes;
         let mark = Node::group(NodeId(108), vec![Arc::new(member)]);
-        assert_eq!(mixes(mark, None, changed, &BTreeSet::new()), (mixed, false), "{what}");
+        assert_eq!(mixes(mark, None, changed.clone(), &BTreeSet::new()), (mixed, false), "{what}");
+        // A full stain covers the tint, and a faint one leaves it.
+        for (opacity, mixed) in [(1.0, false), (0.01, true)] {
+            let mut stained = changed.clone();
+            stained.appearance.items.push(AppearanceItem::Fill(FillLayer { opacity, ..FillLayer::new(ink()) }));
+            let mark = Node::group(NodeId(108), vec![Arc::new(square(black.clone()))]);
+            if what == "a tint alone" {
+                assert_eq!(mixes(mark, None, stained, &BTreeSet::new()), (mixed, false), "{what} under a stain of {opacity}");
+            }
+        }
     }
 
     // The color that each copy samples replaces the stain.

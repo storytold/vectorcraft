@@ -23,8 +23,8 @@ mod copies;
 mod graphics;
 mod left_clips;
 mod made;
-pub(crate) use copies::Spent;
 pub use copies::{BakedCopies, bake_copies_again, with_copied_anchor_limit, written_anchors};
+pub(crate) use copies::{Mark as CopiesMark, Spent};
 pub use graphics::{inline_placement_key, inline_symbols, reserved_symbol_names, with_own_inline_symbols};
 pub use left_clips::{
     ClipRoom, HiddenClips, MeasuredClips, OpenedClip, clip_copies, clip_copies_pass_limit, clip_region, clip_without_copies, clips_by_copies,
@@ -2529,7 +2529,8 @@ impl Placing {
 /// each part again. Art baked with an instance left out for its size or depth is not kept, and neither
 /// is art that the limit on the instance or object around it refused ([`made::instance_refused`]) or whose copies
 /// count for each object that has the mask ([`copies::counts_alone`]). A hidden root is baked as the
-/// shown one that a mask draws, and stays hidden.
+/// shown one that a mask draws, and stays hidden. An effect left incomplete in the art is reported
+/// only by an export that writes masks.
 fn baked_mask_art(d: &mut Document, art: &Arc<Node>) -> Option<Arc<Node>> {
     let placing = PLACING.with(|p| p.borrow().clone())?;
     let alone = copies::counts_alone(art);
@@ -2538,7 +2539,10 @@ fn baked_mask_art(d: &mut Document, art: &Arc<Node>) -> Option<Arc<Node>> {
         return baked;
     }
     let before = Before::now();
-    let baked = with_blend(false, || bake_node(d, &symbol_overrides::root_shown(art))).map(|baked| Arc::new(Node { visible: art.visible, ..baked }));
+    let mut bake = || with_blend(false, || bake_node(d, &symbol_overrides::root_shown(art)));
+    // An export that leaves masks out loses nothing when an effect in one is incomplete.
+    let baked = if placing.layers.get().masks { bake() } else { crate::geometry::measuring_effects(bake) };
+    let baked = baked.map(|baked| Arc::new(Node { visible: art.visible, ..baked }));
     if !alone && let Some(kept) = before.baked(art, baked.clone()) {
         placing.masks.borrow_mut().insert(key, kept);
     }
@@ -3630,7 +3634,9 @@ fn bake_shown_or_hidden(d: &mut Document, n: &Node) -> Option<Node> {
         }
     }
     // Whether the color adjustments of `n` recolor the art its effects make, rather than `n` itself.
-    let recolors = adjusts_evaluated_art(Some(d), n);
+    // Shaded faces that take the place of a rendered image take them as shaded faces do.
+    let forced_faces = faces && own_three_d && has_adjustment(n) && !crate::addons::halftone::has_halftone(n);
+    let recolors = forced_faces || adjusts_evaluated_art(Some(d), n);
     if let ControlFlow::Break(baked) = bake_generated_art(d, n, place.0, (faces, own_three_d), blend_steps_refused, recolors) {
         return baked;
     }
@@ -3733,7 +3739,7 @@ fn recolored_art(d: &mut Document, n: &Node, m: Node) -> Node {
 fn bake_evaluated(d: &mut Document, n: &Node, place: Place, faces: bool, steps_refused: bool, recolors: bool) -> Option<Node> {
     let recolored_type = if recolors { with_moved_type_recolored(d, n) } else { None };
     let source = recolored_type.as_ref().unwrap_or(n);
-    let placing = recolors && moves_placed_instances(n);
+    let placing = recolors && moves_placed_instances(Some(d), n);
     let mut repeaters_refused = false;
     let evaluated = made::made(d, n, || {
         evaluated_container(d, source, placing).unwrap_or_else(|RepeaterRefused| {

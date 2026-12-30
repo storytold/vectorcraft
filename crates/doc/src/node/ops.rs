@@ -1319,6 +1319,21 @@ impl Node {
         extras.port_segment_delta = delta;
     }
 
+    /// Give a live shape that `a` turns into a plain path ([`transform_live_path`]) the port frame of the shape,
+    /// moved by `a`, so the ports stay on its sides. A transform that flattens the shape leaves no such frame.
+    fn keep_live_port_frame(&mut self, a: Affine) {
+        let Some(LiveShape::Rectangle { xf, .. } | LiveShape::Ellipse { xf, .. } | LiveShape::Polygon { xf, .. } | LiveShape::Star { xf, .. }) =
+            self.live_shape()
+        else {
+            return;
+        };
+        let [xx, yx, xy, yy, _, _] = (a * *xf).as_coeffs();
+        let next = Affine::new([xx, yx, xy, yy, 0.0, 0.0]);
+        if !flattens(next) {
+            self.extras_mut().port_frame = Some(next);
+        }
+    }
+
     /// Whether the node has a port frame that is, within rounding, the frame of its bounding box. The node has the same
     /// ports without it until its box turns: ports without a frame turn with the box, and a frame holds them.
     pub(crate) fn has_plain_port_frame(&self) -> bool {
@@ -1430,6 +1445,9 @@ impl Node {
         }
         if sc.patterns {
             crate::pattern::transform_pattern_paints(self, sc.pattern_motion(a));
+        }
+        if sc.stretch_corners && self.live_shape().is_some_and(|l| l.stretches_corners(a)) {
+            self.keep_live_port_frame(a);
         }
         match &mut self.kind {
             NodeKind::Path { path, live, .. } => transform_live_path(path, live, a, sc),

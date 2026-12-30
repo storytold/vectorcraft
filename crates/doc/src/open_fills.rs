@@ -1905,6 +1905,50 @@ mod tests {
         }
     }
 
+    /// The paints that an instance gives a compound shape in its symbol decide whether that shape is built from
+    /// the area of its members, which leaves an image out, or as a group.
+    #[test]
+    fn the_paints_of_an_instance_decide_whether_an_image_leaves_no_faces() {
+        let shape = |look: Appearance| {
+            let mut shape = Node::group(NodeId(30), vec![Arc::new(path(31, &[true], filled())), Arc::new(picture(32))]);
+            shape.extras_mut().compound_shape = true;
+            shape.appearance = look.into();
+            shape
+        };
+        let d = with_symbols(doc(vec![]), vec![("Bare", shape(Appearance::default())), ("Painted", shape(filled()))]);
+        let painted_by = |symbol: &str, fill: Paint| {
+            let mut n = instance(20, symbol, Affine::IDENTITY);
+            n.extras_mut().symbol_overrides = vec![crate::SymbolOverride { fill: Some(fill), ..Default::default() }];
+            n
+        };
+        for (what, member, joined) in [
+            ("no paint", instance(20, "Bare", Affine::IDENTITY), false),
+            ("a paint of the instance", painted_by("Bare", red()), true),
+            ("a paint", instance(20, "Painted", Affine::IDENTITY), true),
+            ("a paint that the instance takes away", painted_by("Painted", Paint::None), false),
+        ] {
+            assert_eq!(open_member_keeps(&d, &solid_blend(member)), joined, "{what}");
+        }
+    }
+
+    /// The boundary of a Repeater only clips the copies, so an image there leaves the faces of the copies to
+    /// join. One that is repeated does not.
+    #[test]
+    fn an_image_as_the_boundary_of_a_repeater_is_not_drawn() {
+        let repeat = |member: Node, boundary: Node| {
+            Node::new(NodeId(20), NodeKind::Repeat(crate::RepeatSpec::repeater(vec![Arc::new(member)], Arc::new(boundary))))
+        };
+        let square = || path(21, &[true], filled());
+        let d = doc(vec![]);
+        for (what, member, joined) in [
+            ("an image as the boundary", repeat(square(), picture(22)), true),
+            ("an image that is repeated", repeat(picture(21), path(22, &[true], filled())), false),
+            ("no image", repeat(square(), path(22, &[true], filled())), true),
+        ] {
+            assert_eq!(open_member_keeps(&d, &solid_blend(member)), joined, "{what}");
+        }
+    }
+
     /// The 3D effect refuses art with an instance of a symbol that the document does not have, so the open
     /// path loses its fill. A hidden instance is no part of that art. A painted compound shape is built from
     /// the area of its members, for which only the symbols of its own instances have to be there. One

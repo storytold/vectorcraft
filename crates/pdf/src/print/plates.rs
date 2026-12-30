@@ -621,7 +621,8 @@ impl KnockoutShapes<'_, '_> {
             }
             if knockout
                 && clip != Some(i)
-                && knocks_out_as_painted(&whole)
+                // The job has dropped the layers that it does not print (`keep_layers`), and draws the others.
+                && knocks_out_as_painted(&whole, true)
                 && let Some(drawn) = self.without_lost_paint(&whole, isolated, 0, 0, false)
             {
                 let mut made = [Arc::new(knockout_shape_of(&whole, &drawn)), Arc::new(Node::group(whole.id, vec![]))];

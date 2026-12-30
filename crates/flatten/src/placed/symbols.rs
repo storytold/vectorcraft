@@ -725,11 +725,17 @@ impl<'a> Fitter<'a> {
         corners
     }
 
+    /// Whether the turns and sizes and the work are within half of their limits, so that a copy for cut corners
+    /// can be looked for, among the ones there are when there is no room for another.
+    fn may_look_for_cuts(&self) -> bool {
+        self.known.len() < self.src.symbols.len() + MAX_MET / 2 && self.work <= self.work_limit / 2
+    }
+
     /// Whether another copy of symbol `index` for its cut corners keeps the additional copies, the turns and
     /// sizes and the work within half of each limit, which leaves the rest to the copies that the file
     /// cannot be placed without.
     fn has_room_for(&mut self, index: usize) -> bool {
-        if self.known.len() >= self.src.symbols.len() + MAX_MET / 2 || self.work > self.work_limit / 2 {
+        if !self.may_look_for_cuts() {
             return false;
         }
         if !self.copied.contains(&(index, true)) {
@@ -857,6 +863,15 @@ impl<'a> Fitter<'a> {
         !self.too_many
     }
 
+    /// [`Self::resolve`] without cut corners: the symbol and the ones it shows get only the copies that they
+    /// need for something else.
+    fn resolve_live(&mut self, index: usize, xf: Affine, depth: usize) -> Option<usize> {
+        self.keep_live = true;
+        let copy = self.resolve(index, xf, depth);
+        self.keep_live = false;
+        copy
+    }
+
     /// The copy for an instance of symbol `index` that the file draws by `xf`; `None` when the
     /// symbol draws the same as it is, or shows itself.
     fn resolve(&mut self, index: usize, xf: Affine, depth: usize) -> Option<usize> {
@@ -900,12 +915,8 @@ impl<'a> Fitter<'a> {
         if let Some(copy) = cut.as_ref().and_then(|cut| self.cell_copies.get(cut)) {
             return *copy;
         }
-        if cuts && !self.has_room_for(index) {
-            // The symbol and the ones it shows need only the copies they need without cut corners.
-            self.keep_live = true;
-            let copy = self.resolve(index, xf, depth);
-            self.keep_live = false;
-            return copy;
+        if cuts && !self.may_look_for_cuts() {
+            return self.resolve_live(index, xf, depth);
         }
         if self.known.len() >= self.src.symbols.len() + MAX_MET {
             self.too_many = true;
@@ -946,6 +957,13 @@ impl<'a> Fitter<'a> {
             let look = (index, [rounded(size.0), rounded(size.1)], shown.clone(), takes, corners.as_deref().map(cut_key));
             if let Some(&copy) = self.same.get(&look) {
                 Some(copy)
+            } else if cuts && !self.has_room_for(index) {
+                // No earlier copy has these corners, and the symbols in this one can have taken the room.
+                let copy = self.resolve_live(index, xf, depth);
+                if self.may_look_for_cuts() {
+                    self.known.insert(key, copy);
+                }
+                return copy;
             } else {
                 if self.copied.contains(&(index, cuts)) && self.copied_again >= self.copy_limit {
                     self.too_many = true;
@@ -1919,6 +1937,16 @@ mod tests {
         assert_eq!(fitter.resolve(0, Affine::scale(-1.0) * stretch, 0), Some(first), "turned by half");
         let other = fitter.resolve(0, Affine::scale_non_uniform(5.0, 1.0), 0).unwrap();
         assert_eq!(fitter.copies[other].corners, Some(vec![]), "a new stretch without room");
+
+        // A panel whose card, own corners or both need a copy finds the ones there are at any size of the
+        // panel that cuts the corners in the same way.
+        let mut fitter = Fitter::new(&d, &placement);
+        let first = fitter.resolve(0, stretch, 0).unwrap();
+        fitter.known.clear();
+        fitter.cell_copies.clear();
+        fitter.copied_again = fitter.copy_limit / 2;
+        assert_eq!(fitter.resolve(0, stretch, 0), Some(first), "an earlier copy with the same corners");
+        assert_eq!((fitter.copies.len(), fitter.copied_again), (1, fitter.copy_limit / 2));
 
         let mut fitter = Fitter::new(&d, &placement);
         fitter.work_limit = 4;

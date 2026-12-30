@@ -1750,6 +1750,16 @@ fn green() -> Paint {
     Paint::solid(Color::rgb(0.0, 1.0, 0.0))
 }
 
+/// A contour gradient that reaches `distance` past its object.
+fn contour_fill(distance: f64) -> Paint {
+    use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop};
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)];
+    Paint::Gradient(Box::new(GradientPaint {
+        contour: Some(ContourGradient { distance, direction: ContourDirection::Outward, ..Default::default() }),
+        ..GradientPaint::new(Gradient::new(GradientKind::Contour, stops))
+    }))
+}
+
 /// "IIII" at 40 pt from (5, 60) in a test font built from the bundled Source Sans 3
 /// ([`vectorcraft_text::test_fonts::height_font`]), its characters filled blue when `fill` and
 /// stroked green 2 pt wide when `stroke`.
@@ -3609,6 +3619,19 @@ fn crop_marks_of_clipping_pieces_go_around_reshaped_fills_and_group_strokes() {
             cases.push((format!("a stroke of a group of {what}, turned: {}", before.is_some()), marked(group, before)));
         }
     }
+    // A contour fill reaches past its object without an effect.
+    let contour = |stroke: Paint| Appearance::basic(contour_fill(20.0), stroke, 4.0);
+    for (what, stroke) in [("beside a stroke", green()), ("alone", Paint::None)] {
+        for before in [None, Some(turned(0))] {
+            let piece = square(4, 0.0, contour(stroke.clone()));
+            let group = Node::group(NodeId(3), vec![Arc::new(piece.clone())]);
+            let mut own = Node::group(NodeId(3), vec![Arc::new(square(5, 0.0, Appearance::basic(Paint::None, stroke.clone(), 4.0)))]);
+            own.appearance = contour(Paint::None).into();
+            for (kind, n) in [("a piece", piece), ("a piece of a group", group), ("a group", own)] {
+                cases.push((format!("a contour fill of {kind} {what}, turned: {}", before.is_some()), marked(n, before.clone())));
+            }
+        }
+    }
     for (what, plain) in cases {
         let mut clip = plain.clone();
         let mut less = plain.clone();
@@ -3625,6 +3648,36 @@ fn crop_marks_of_clipping_pieces_go_around_reshaped_fills_and_group_strokes() {
         assert!(near_rect(alone, want), "{what}, alone: {alone:?}, not {want:?}");
         assert_eq!(items, 0, "{what}: the marks alone have no paint beside them");
     }
+}
+
+/// Type with stroked characters keeps a fill that an effect of its own moves past them for the Crop Marks of
+/// the group it is in, as it does for its own.
+#[test]
+fn crop_marks_around_stroked_type_measure_its_moved_fill() {
+    use vectorcraft_doc::text::{CharStyle, TextObject};
+    let style = CharStyle { fill: Paint::None, stroke: green(), stroke_width: 2.0, size: 60.0, ..CharStyle::default() };
+    let mut text = Node::new(NodeId(4), NodeKind::Text(Box::new(TextObject::point(craft_geom::Point::new(100.0, 200.0), "Ab", style))));
+    text.appearance = Appearance::basic(blue(), Paint::None, 0.0).into();
+    let moved = fx("distort.transform", json!({"moveH": 150}));
+    text.appearance.items.iter_mut().filter(|i| i.is_fill()).for_each(|i| i.effects_mut().push(moved.clone()));
+    let marks = fx(crate::CROP_MARKS, json!({}));
+    let measured = |piece: Node, on_group: bool| {
+        let mut group = Node::group(NodeId(3), vec![Arc::new(piece)]);
+        group.extras_mut().clip_pieces = true;
+        group.appearance.effects.extend(on_group.then(|| marks.clone()));
+        let mut fills = vec![];
+        group.clip_paint().stroke.expect("the characters have strokes").walk(&mut |n| {
+            let items = n.appearance.items.iter().filter(|i| i.is_fill() && i.measure_for_marks());
+            fills.extend(items.map(|i| (n.id, i.effects().to_vec())));
+        });
+        fills
+    };
+    let mut marked = text.clone();
+    marked.appearance.effects.push(marks.clone());
+    let kept = vec![(NodeId(4), vec![moved])];
+    assert_eq!(measured(marked, false), kept, "its own marks");
+    assert_eq!(measured(text.clone(), true), kept, "the marks of the group");
+    assert_eq!(measured(text, false), [], "no marks");
 }
 
 /// The effects of a group of clipping pieces have one reference box, the bounds of all the pieces, for

@@ -536,9 +536,10 @@ fn lerp_paint_on(a: &Paint, b: &Paint, t: f32, boxes: Option<&StepBoxes>) -> Pai
         }
         (Paint::Solid { color: x, .. }, Paint::Solid { color: y, .. }) => Paint::solid(lerp_color(x, y, t)),
         // Two keys with one gradient (a point key that took the other key's) keep it, swatch link included.
-        // Placed gradients and automatic freeform points still move with the step.
+        // Placed gradients and automatic freeform points still move with the step, and two conic gradients that
+        // sweep opposite ways are not one.
         (Paint::Gradient(ga), Paint::Gradient(gb))
-            if ga == gb && (boxes.is_none() || (!ga.is_positioned() && ga.gradient.kind != GradientKind::Freeform)) =>
+            if ga == gb && same_sweep(ga, gb) && (boxes.is_none() || (!ga.is_positioned() && ga.gradient.kind != GradientKind::Freeform)) =>
         {
             a.clone()
         }
@@ -550,6 +551,13 @@ fn lerp_paint_on(a: &Paint, b: &Paint, t: f32, boxes: Option<&StepBoxes>) -> Pai
         (Paint::Gradient(g), Paint::Solid { color, swatch, tint }) => against_solid(color, swatch, *tint, g, Side::A),
         _ => nearer_paint(a, b, t, boxes),
     }
+}
+
+/// Whether two equal gradients also turn the same way when they are conic: the sign of the aspect ratio tells,
+/// that of a zero too, which equality does not compare.
+fn same_sweep(a: &GradientPaint, b: &GradientPaint) -> bool {
+    let mirrored = |g: &GradientPaint| [g.geom, g.shape].map(|geom| geom.is_some_and(|geom| geom.aspect.is_sign_negative()));
+    a.gradient.kind != GradientKind::Conic || mirrored(a) == mirrored(b)
 }
 
 /// `paint` without ink: its colors, stops and freeform points paper white.
@@ -20035,6 +20043,28 @@ mod tests {
         let step = Lerp::new(&square, &point, (None, None)).at(0.75);
         let Paint::Gradient(g) = step.appearance.fill_paint() else { panic!("an inherited gradient fill") };
         assert_eq!(g.swatch.as_deref(), Some("Shading"));
+    }
+
+    /// Two conic gradients that only differ in the sign of a zero aspect ratio sweep opposite ways, so a step
+    /// takes the sweep of the nearer key. Equality does not tell the two apart.
+    #[test]
+    fn flat_conic_gradients_turn_their_sweep_over_halfway() {
+        let conic = |aspect: f64| {
+            let shape = GradientGeom { start: Point::ORIGIN, end: Point::new(1.0, 0.0), aspect, focal: None };
+            let gradient = Gradient { kind: GradientKind::Conic, ..Gradient::default() };
+            Paint::Gradient(Box::new(GradientPaint { shape: Some(shape), ..GradientPaint::new(gradient) }))
+        };
+        let mirrored = |paint: &Paint| {
+            let Paint::Gradient(g) = paint else { panic!("a gradient") };
+            g.shape.or(g.geom).expect("the fit of the gradient").aspect.is_sign_negative()
+        };
+        let (one, other) = (conic(0.0), conic(-0.0));
+        assert_eq!(one, other);
+        assert_eq!([0.25, 0.75].map(|t| mirrored(&lerp_paint(&one, &other, t))), [false, true]);
+        assert_eq!([0.25, 0.75].map(|t| mirrored(&lerp_paint(&other, &one, t))), [true, false]);
+        let key = |x: f64, paint: &Paint| smooth_key((x, 0.0), (40.0, 40.0), paint.clone(), Paint::None, 0.0);
+        let lerp = Lerp::new(&key(0.0, &one), &key(200.0, &other), (None, None));
+        assert_eq!([0.25, 0.75].map(|t| mirrored(&lerp.at(t).appearance.fill_paint())), [false, true]);
     }
 
     #[test]

@@ -2363,7 +2363,7 @@ pub fn random_reach(brush: &Brush, bp: &BezPath, stroke: &StrokeLayer, art_box: 
     let w = stroke_weight(stroke);
     let drawn = || !track::tracks(bp, tolerance(w)).is_empty();
     match &brush.kind {
-        BrushKind::Calligraphic(c) => calli::random_reach(c, w).filter(|_| drawn()),
+        BrushKind::Calligraphic(c) => calli::random_reach(c, w, stroke).filter(|_| drawn()),
         BrushKind::Bristle(b) => drawn().then(|| calli::bristle_reach(b, w, stroke)),
         BrushKind::Scatter(s) => warp::random_reach(s, bp, w, stroke, art_box),
         BrushKind::Art(_) | BrushKind::Pattern(_) => None,
