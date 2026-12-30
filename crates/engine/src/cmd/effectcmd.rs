@@ -27,7 +27,7 @@ use super::expand::has_seeded;
 use super::intertwine::fit_freed_wraps;
 use super::pathops::with_trim_param;
 use super::rasterfx;
-use super::textwrap_results::{WRAPS_DROPPED, stops_joining, with_dropped};
+use super::textwrap_results::{WRAPS_DROPPED, edit_reporting_peer_losses, stops_joining, with_dropped};
 use super::{CommandSpec, EngineError, NodeId, Result, Session, always, bad, check_switches, cmd, fileio, has_doc, str_param, switch_or};
 
 /// The name of the `svg.filter` effect drawing `xml`: its `<filter>` id. An effect names the
@@ -4265,7 +4265,7 @@ fn expand_appearance_of(
     let colorized_ok = super::paint::check_colorized(&s.doc()?.doc).is_ok();
     let held = held_by_faces(&s.doc()?.doc, &roots);
     let mut raster = RasterBudget { objects_left: objects.left, ..RasterBudget::new() };
-    let expanded = s.edit("Expand Appearance", |d, sel| {
+    let expanded = edit_reporting_peer_losses(s, "Expand Appearance", |d, sel| {
         let before = d.clone();
         // The art of graph designs in the graphs and series among the roots stays as the graph draws it. A group whose
         // own effect turns it into other art as a whole (a blur, feather or inner glow makes it an image) takes its
@@ -4328,7 +4328,8 @@ fn expand_appearance_of(
             objects.held.insert(c.id);
         });
     }
-    let (ids, copies) = expanded?;
+    let ((ids, copies), peers_dropped) = expanded?;
+    raster.wrap_dropped |= peers_dropped;
     linked.extend(copies);
     let mut out = json!({ "ids": ids_json(&ids) });
     // Raster effects become images rendered from the art.

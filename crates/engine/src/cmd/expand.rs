@@ -46,7 +46,7 @@ use super::effectcmd::{
     STROKES_LEFT,
 };
 use super::faces::{KeptFaces, Unexpanded};
-use super::intertwine::{Arrivals, fit_expanded_wraps, fit_freed_wraps};
+use super::intertwine::{Arrivals, fit_expanded_wraps};
 use super::menucmds::squash;
 use super::object::as_clipping_path;
 use super::pathops::{assemble, node_path, outlinable, outline_stroke_except, replace_leaves, styled_copy, with_transparency, with_trim_param};
@@ -1222,7 +1222,7 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
     // Gradient meshes, those in the art the steps above made included. The meshes Fill's Gradient
     // Mesh choice makes below stay meshes. More pieces than `mesh_budget` allows fail Expand as a
     // whole, so the artwork stays as it was.
-    let expanded_meshes = object && expand_selected_meshes(s, &fill_effects.objects.held)?;
+    let expanded_meshes = if object { super::live::ExpandedMeshes::of_selected(s, &fill_effects.objects.held)? } else { None };
     if object && e.text {
         outline_selected_type(s, &mut e, &mut fill_effects, &left_envelopes, &mut left_type)?;
     }
@@ -1273,8 +1273,8 @@ fn expand_steps(s: &mut Session, p: &Value, mut paint: Option<&mut PaintGroups<'
             return Err(own_paint::no_change_error(appearance.no_change_error(nothing), &left_live));
         }
     }
-    if expanded_meshes {
-        super::live::check_mesh_document_budget(&s.doc()?.doc)?;
+    if let Some(expanded) = expanded_meshes {
+        expanded.settle(s)?;
     }
     // Checked last: the Repeats and Intertwine groups in the art of placed documents and instances are
     // plain groups by now, and a graph that a raster effect made an image of is a graph no more.
@@ -1381,22 +1381,6 @@ fn restore_left(s: &mut Session, before: &Document, left: &[NodeId], held: &Hash
             }
         }
         Ok(true)
-    })
-}
-
-/// Expand the gradient meshes in the selection, except those in `held`, and return whether there were any.
-fn expand_selected_meshes(s: &mut Session, held: &HashSet<NodeId>) -> Result<bool> {
-    let mut meshes = super::live::meshes_under(&s.doc()?.doc, &selected_roots(s)?);
-    meshes.retain(|id| !held.contains(id));
-    if meshes.is_empty() {
-        return Ok(false);
-    }
-    s.edit("Expand", |d, _| {
-        let before = d.clone();
-        let limit = super::live::mesh_budget(d);
-        let count = super::live::expand_meshes(d, &meshes, limit)?;
-        fit_freed_wraps(&before, d, meshes.iter().copied())?;
-        Ok(count != 0)
     })
 }
 

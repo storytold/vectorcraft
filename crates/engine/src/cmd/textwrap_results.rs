@@ -4,15 +4,70 @@ use std::collections::HashSet;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, TextWrap};
-use vectorcraft_flatten::wraps::holds_wrap;
+use vectorcraft_doc::text::wrap_outline_units;
+use vectorcraft_doc::{Document, Node, NodeId, Selection, TextWrap};
 pub(super) use vectorcraft_flatten::wraps::{
     WRAPS_DROPPED, append_warning, holds_objects, is_wrap_object, note_dropped, pieces_keep, set_wrap_alone, shared_by_wrap_objects, stops_joining,
     warn_dropped, with_dropped, wrapped_units, wraps_clip_region,
 };
+use vectorcraft_flatten::wraps::{holds_wrap, on_copy, reports_losses};
 
-use super::intertwine::fit_expanded_wraps;
+use super::intertwine::{fit_expanded_wraps, fit_freed_wraps};
 use super::textwrap::WrapRefreshBudget;
+use crate::{Result, Session};
+
+/// [`Session::edit`] for an `f` that reports the text wrap options its own art loses. Also returns whether
+/// other Global Edit members lost theirs ([`fit_spread_wraps`]).
+pub(super) fn edit_reporting_peer_losses<T>(
+    s: &mut Session,
+    label: &str,
+    f: impl FnOnce(&mut Document, &mut Selection) -> Result<T>,
+) -> Result<(T, bool)> {
+    let edit = |d: &mut Document, sel: &mut Selection| on_copy(|| with_dropped(|| f(d, sel)));
+    let ((out, own), peers) = with_dropped(|| s.edit(label, edit))?;
+    note_dropped(own);
+    Ok((out, peers))
+}
+
+/// After Global Edit gave the members `spread` the art that the edit from `before` to `d` made of another
+/// member: each object that is now of another kind, or has a larger outline, takes its own text wrap options
+/// again as that member does ([`Node::take_text_wrap`], [`stops_joining`]). Then the largest outlines among `selected` and `spread`
+/// lose theirs as far as the edit needs it to fit the work limit ([`fit_freed_wraps`]). Only for a command
+/// that reports such losses ([`reports_losses`]).
+pub(super) fn fit_spread_wraps(before: &Document, d: &mut Document, selected: &[NodeId], spread: &[NodeId]) -> Result<()> {
+    if !reports_losses() {
+        return Ok(());
+    }
+    let mut remade = vec![];
+    for n in spread.iter().filter_map(|id| d.node(*id)).filter(|n| holds_wrap(n)) {
+        n.walk(&mut |c| {
+            let replaced = |from: &Node| {
+                if from.extras().wrap != c.extras().wrap {
+                    return false;
+                }
+                if std::mem::discriminant(&from.kind) != std::mem::discriminant(&c.kind) {
+                    return true;
+                }
+                from.kind != c.kind && wrap_outline_units(c) > wrap_outline_units(from)
+            };
+            if is_wrap_object(c) && before.node(c.id).is_some_and(replaced) {
+                remade.push(c.id);
+            }
+        });
+    }
+    for id in remade {
+        let Some(from) = before.node(id) else { continue };
+        let Some(n) = d.node_mut(id).filter(|n| is_wrap_object(n)) else { continue };
+        n.extras_mut().wrap = None;
+        let mut dropped = n.take_text_wrap(from);
+        if stops_joining(from, n) {
+            n.extras_mut().wrap = None;
+            dropped = true;
+        }
+        note_dropped(dropped);
+    }
+    fit_freed_wraps(before, d, selected.iter().chain(spread).copied())
+}
 
 /// Puts `warning` in `reply`, and [`WRAPS_DROPPED`] after it when `dropped`. `warningDetails` lists them
 /// when `dropped`.
@@ -123,7 +178,8 @@ mod tests {
     use std::collections::HashSet;
 
     use serde_json::{Value, json};
-    use vectorcraft_doc::text::{MAX_TAKEN_WRAP, MAX_WRAP_WORK, wrap_outline_units};
+    use vectorcraft_doc::live::mesh_piece_nodes;
+    use vectorcraft_doc::text::{MAX_TAKEN_WRAP, MAX_WRAP_WORK, changed_wrap_copy_units, wrap_outline_units};
     use vectorcraft_doc::{Document, Node, NodeKind, TextWrap};
     use vectorcraft_flatten::wraps::on_copy;
 
@@ -884,6 +940,141 @@ mod tests {
                 assert_eq!(children.iter().filter(|child| child.holds_text_wrap()).count(), 0, "{case}");
                 assert_warns(&made, !kept, &case);
             }
+        }
+    }
+
+    /// Expand Appearance with Global Edit on gives the art to the other members too. When wrapping the type
+    /// below around all of it is too much work, it finishes, members lose their options and the command warns.
+    #[test]
+    fn global_edit_peers_of_expanded_brush_art_drop_a_text_wrap_past_the_work_limit() {
+        for (limit, expected) in [(MAX_WRAP_WORK, Some(2)), (320, None), (160, None), (80, None), (40, None), (20, Some(0))] {
+            let (mut s, t) = page();
+            let ids = [0, 200].map(|x| rectangle(&mut s, [x, 100, 100, 100], "#336699", false, None));
+            run(&mut s, "brush.apply", json!({"name": "10 pt. Oval", "ids": ids}));
+            run(&mut s, "object.textWrap.make", json!({"ids": ids, "offset": NEAR.offset}));
+            run(&mut s, "select.set", json!({"ids": [ids[0]]}));
+            assert_eq!(run(&mut s, "select.globalEdit", json!({}))["count"], 2, "{limit}");
+            let made = {
+                let _limit = FitLimit::set(limit);
+                run(&mut s, "effect.expandAppearance", json!({"ids": [ids[0]]}))
+            };
+            let groups = ids.map(|id| node(&s, id));
+            let pieces = groups.each_ref().map(|g| g.children().map_or(0, Vec::len));
+            assert!(pieces[0] > 1, "{limit}: the filled shape and its brush art");
+            assert_eq!(pieces[1], pieces[0], "{limit}: the other member has the same art");
+            let kept = groups.iter().filter(|g| g.extras().wrap == Some(NEAR)).count();
+            if let Some(expected) = expected {
+                assert_eq!(kept, expected, "{limit}");
+                assert_eq!(starts(&s, t).is_empty(), expected == 0, "{limit}");
+            }
+            assert_warns(&made, kept < 2, &format!("{limit}"));
+        }
+    }
+
+    /// Expand Appearance finishes when wrapping the type below around the art of both Global Edit members is
+    /// one unit past what an edit has room for: one member loses its options.
+    #[test]
+    fn expand_appearance_finishes_when_the_art_of_both_global_edit_members_is_too_much_work() {
+        let expand = |limit: usize| {
+            let (mut s, _) = page();
+            let ids = [0, 200].map(|x| rectangle(&mut s, [x, 100, 100, 100], "#336699", false, None));
+            run(&mut s, "brush.apply", json!({"name": "10 pt. Oval", "ids": ids}));
+            run(&mut s, "object.textWrap.make", json!({"ids": ids, "offset": NEAR.offset}));
+            run(&mut s, "select.set", json!({"ids": [ids[0]]}));
+            assert_eq!(run(&mut s, "select.globalEdit", json!({}))["count"], 2, "{limit}");
+            let before = s.doc().unwrap().doc.clone();
+            let made = {
+                let _limit = FitLimit::for_edits(limit);
+                run(&mut s, "effect.expandAppearance", json!({"ids": [ids[0]]}))
+            };
+            let kept = ids.into_iter().filter(|id| node(&s, *id).extras().wrap == Some(NEAR)).count();
+            assert_warns(&made, kept < 2, &format!("{limit}"));
+            (kept, changed_wrap_copy_units(&before, &s.doc().unwrap().doc))
+        };
+        let (kept, both) = expand(MAX_WRAP_WORK);
+        assert_eq!(kept, 2);
+        assert_eq!([expand(both).0, expand(both - 1).0], [2, 1]);
+    }
+
+    /// Object > Expand takes the options off a group when a step after the one that expands its gradient mesh
+    /// makes its outline too much work to wrap type around. The pieces of the mesh then overlap, and they meet
+    /// while the group has the options. The other Global Edit member keeps its options, and its mesh or, when it
+    /// is expanded too, the pieces that meet.
+    #[test]
+    fn mesh_pieces_overlap_when_a_later_step_of_expand_takes_off_the_text_wrap() {
+        let expand = |both: bool, stroke: bool, limit: usize| {
+            let (mut s, _) = page();
+            let members = [0, 200].map(|x| {
+                let filled = rectangle(&mut s, [x, 100, 80, 80], "#336699", false, None);
+                let stroked = rectangle(&mut s, [x + 90, 100, 20, 80], "#336699", false, None);
+                run(&mut s, "paint.setFill", json!({"none": true}));
+                run(&mut s, "paint.setStroke", json!({"color": "#000000"}));
+                run(&mut s, "select.set", json!({"ids": [filled, stroked]}));
+                let group = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+                run(&mut s, "object.textWrap.make", json!({"ids": [group], "offset": NEAR.offset}));
+                (group, filled)
+            });
+            let [(group, mesh), (peer, _)] = members;
+            run(&mut s, "select.set", json!({"ids": [group]}));
+            assert_eq!(run(&mut s, "select.globalEdit", json!({}))["count"], 2);
+            run(&mut s, "select.set", json!({"ids": [mesh]}));
+            run(&mut s, "object.mesh.create", json!({"rows": 2, "cols": 2, "appearance": "center"}));
+            let cuts = members.map(|(_, mesh)| {
+                let NodeKind::Mesh(m) = node(&s, mesh).kind else { panic!("a gradient mesh") };
+                let [meeting, overlapping] = [m.pieces(8), m.overlapping_pieces(8)].map(|pieces| outlines(&mesh_piece_nodes(&m, pieces)));
+                assert_ne!(meeting, overlapping);
+                [meeting, overlapping]
+            });
+            run(&mut s, "select.set", json!({"ids": if both { vec![group, peer] } else { vec![group] }}));
+            let before = s.doc().unwrap().doc.clone();
+            let made = {
+                let _limit = FitLimit::for_edits(limit);
+                run(&mut s, "object.expand", json!({"fill": false, "stroke": stroke}))
+            };
+            let kept = members.map(|(group, _)| node(&s, group).extras().wrap == Some(NEAR));
+            let case = format!("both {both}, stroke {stroke}, {limit}");
+            assert_warns(&made, kept.contains(&false), &case);
+            assert!(both || kept[1], "{case}: the member that is not expanded");
+            for (at, ((_, mesh), [meeting, overlapping])) in members.into_iter().zip(cuts).enumerate() {
+                let n = node(&s, mesh);
+                assert_eq!(n.children().is_some(), both || at == 0, "{case}: member {at} is expanded");
+                if let Some(children) = n.children() {
+                    let pieces: Vec<Node> = children.iter().map(|c| (**c).clone()).collect();
+                    assert_eq!(outlines(&pieces), if kept[at] { meeting } else { overlapping }, "{case}: member {at}");
+                }
+            }
+            let units = changed_wrap_copy_units(&before, &s.doc().unwrap().doc);
+            run(&mut s, "edit.undo", json!({}));
+            assert!(matches!(node(&s, mesh).kind, NodeKind::Mesh(_)), "{case}: undone in one step");
+            (kept.into_iter().filter(|kept| *kept).count(), units)
+        };
+        for both in [false, true] {
+            let (kept, limit) = expand(both, false, MAX_WRAP_WORK);
+            assert_eq!(kept, 2, "both {both}");
+            let kept = [(false, limit), (true, MAX_WRAP_WORK), (true, limit)].map(|(stroke, limit)| expand(both, stroke, limit).0);
+            assert_eq!(kept, [2, 2, 1], "both {both}");
+        }
+    }
+
+    /// The outline of each of `pieces`.
+    fn outlines(pieces: &[Node]) -> Vec<craft_geom::PathData> {
+        pieces.iter().filter_map(|n| n.path_data().cloned()).collect()
+    }
+
+    /// A Global Edit member loses a negative offset with the art it gets when that art has too many pieces to
+    /// join, as the expanded member does.
+    #[test]
+    fn global_edit_peers_drop_a_negative_offset_when_the_pieces_are_too_many_to_join() {
+        let wrap = TextWrap { offset: -2.0, invert: false };
+        for (count, kept) in [(1, true), (100, false)] {
+            let (mut s, ids) = wrapped(|d| vec![filled(d, count), filled(d, count)]);
+            run(&mut s, "brush.apply", json!({"name": "10 pt. Oval", "ids": ids}));
+            run(&mut s, "object.textWrap.options", json!({"ids": ids, "offset": wrap.offset, "invert": wrap.invert}));
+            run(&mut s, "select.set", json!({"ids": [ids[0]]}));
+            assert_eq!(run(&mut s, "select.globalEdit", json!({}))["count"], 2, "{count}");
+            let made = run(&mut s, "effect.expandAppearance", json!({"ids": [ids[0]]}));
+            assert_eq!(top_wraps(&s), [kept.then_some(wrap); 2], "{count}");
+            assert_warns(&made, !kept, &format!("{count}"));
         }
     }
 

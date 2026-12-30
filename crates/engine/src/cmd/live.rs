@@ -38,5 +38,5 @@ pub(super) use common::{fix_ids, in_knockout_group};
 pub(super) use envelope::{
     ENVELOPE_EFFECT_INCOMPLETE, ENVELOPE_STROKE_TOO_COMPLEX, carry_look, envelopes_under, expand_envelopes, reshaped_envelopes_under,
 };
-pub(crate) use mesh::{MeshCreate, MeshExpansion, check_mesh_document_budget, expand_mesh, expand_meshes, mesh_budget, meshes_under, set_mesh};
+pub(crate) use mesh::{ExpandedMeshes, MeshCreate, MeshExpansion, check_mesh_document_budget, expand_mesh, overlap_unwrapped_pieces, set_mesh};
 pub(super) use mesh::{is_top_object, listed_points, move_points, point_items as mesh_point_items, remove_points as remove_mesh_points};

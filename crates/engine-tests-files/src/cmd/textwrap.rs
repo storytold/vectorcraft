@@ -2474,12 +2474,13 @@ mod tests {
 
     /// The type below wraps around the bounds of a gradient mesh, and around each piece of the group it
     /// expands into. A small mesh keeps its options. When the pieces are too much work for all the area type
-    /// below, the group loses them, and the mesh is expanded with a warning.
+    /// below, the group loses them, and the mesh is expanded with a warning. The pieces overlap in a group
+    /// without the options, and meet in one with them.
     #[test]
     fn an_expanded_gradient_mesh_drops_a_text_wrap_past_the_work_limit() {
         use craft_geom::{Rect, shapes};
         use vectorcraft_color::Color;
-        use vectorcraft_doc::{GradientMesh, Node};
+        use vectorcraft_doc::{GradientMesh, Node, live::mesh_piece_nodes};
 
         for (command, p) in [("object.mesh.expand", json!({})), ("object.expand", json!({"fill": false, "stroke": false}))] {
             for (patches, kept) in [(1, true), (9, false)] {
@@ -2499,12 +2500,19 @@ mod tests {
                 if !kept {
                     crowd(&mut s, t);
                 }
+                let Some(NodeKind::Mesh(mesh)) = s.doc().unwrap().doc.node(NodeId(made)).map(|n| n.kind.clone()) else { panic!("{name}") };
+                let pieces = mesh_piece_nodes(&mesh, if kept { mesh.pieces(8) } else { mesh.overlapping_pieces(8) });
                 run(&mut s, "select.set", json!({"ids": [made]}));
                 let reply = run(&mut s, command, p.clone());
                 assert_eq!(reply["warning"].as_str().is_some_and(|warning| warning.contains("Text Wrap")), !kept, "{name}: {reply}");
                 let group = s.doc().unwrap().doc.node(NodeId(made)).unwrap();
                 assert!(matches!(group.kind, NodeKind::Group { clip: false, .. }), "{name}");
                 assert_eq!(group.extras().wrap, kept.then_some(WRAP), "{name}");
+                let children = group.children().unwrap();
+                assert_eq!(children.len(), pieces.len(), "{name}");
+                for (child, piece) in children.iter().zip(&pieces) {
+                    assert_eq!(child.path_data(), piece.path_data(), "{name}");
+                }
                 run(&mut s, "edit.undo", json!({}));
                 assert_eq!(wrap_of(&s, made), Some(WRAP), "{name}: undone");
             }
