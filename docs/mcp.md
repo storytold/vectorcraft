@@ -16300,7 +16300,10 @@ applied in full: the result passes VectorCraft's own limits (2 million anchors o
 Pathfinder, Trap, Dashes and Simplify), a Transform effect can't make all the copies it asks for, a live-effect plug-in
 fails, is missing or is turned off, or a linked opacity mask can't take the effect. Effects that space their points
 further apart to stay within the limits, such as Roughen and Zig Zag, count as applied in full. A group with such an
-effect of its own stays whole. If other objects expand, the
+effect of its own stays whole. An object also stays as it is, for the same reported reason, when it has a blend or a repeat, or
+shows a symbol's or placed document's art, and the document has too few IDs left for the objects of its expanded art, or
+when expanding the art of a symbol or placed document that it shows would make more objects than are left of the number that all the objects of one command share (VectorCraft's own rule). If
+other objects expand, the
 result includes "Expand Appearance left some objects as they were because a geometry effect could not be applied in
 full". If nothing expands and no other reason above applies except the raster limit, the command fails with
 "Expand Appearance: a geometry effect could not be applied in full".
@@ -33720,6 +33723,8 @@ recoloring and placing that art, and bringing it in from a library, keep the att
 Pasting, duplicating rows, Step and Repeat, Replace with Top Object, Release to Layers (Build) and graph designs attach
 a copied connector to the shapes copied with it, and so do Expand and Expand Appearance in each pattern tile, brush
 copy, repeat copy and symbol instance. An end whose shape was not copied stays where it is, attached to nothing.
+Expand and Expand Appearance also detach an end when the port of its shape is no longer there in the expanded art, for
+example because an effect moved the shape.
 A connector whose stroke is expanded to an outline is no connector anymore.
 
 `connector.create` takes `start` and `end`, each either `{object, port}` or `[x, y]` in document points. `route` defaults
