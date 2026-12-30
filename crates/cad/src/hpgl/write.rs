@@ -1153,7 +1153,8 @@ impl<'a> Walk<'a> {
                 let past = vectorcraft_effects::type_reach_within(&self.symbols, n);
                 let region = self.reach(n).map(|b| b.inflate(past, past));
                 // The fill of the clipping path is clipped too, and the rest of what it paints is not.
-                let ClipPaint { background, fill, stroke } = shown(first).next().map(|c| c.clip_paint()).unwrap_or_default();
+                let ClipPaint { background, fill, stroke } =
+                    shown(first).next().map(|c| vectorcraft_effects::shown_clip_paint(c)).unwrap_or_default();
                 let inside = rest.map(|c| &**c).chain(&fill).filter_map(|c| self.painted_box(c, true)).reduce(|a, b| a.union(b));
                 let inside = region.zip(inside).and_then(|(r, a)| common(r, a));
                 let outside = [background, stroke].into_iter().flatten().filter_map(|c| self.painted_box(&c, true));
@@ -1304,7 +1305,7 @@ impl<'a> Walk<'a> {
             NodeKind::Text(_) => n.type_path_shape().map_or(0.0, |frame| with_own(&frame, nest, steps)),
             NodeKind::Layer { clip: true, .. } | NodeKind::Group { clip: true, .. } => {
                 let clip = n.clipping_path().map_or(&[][..], std::slice::from_ref);
-                let ClipPaint { background, stroke, .. } = shown(clip).next().map(|c| c.clip_paint()).unwrap_or_default();
+                let ClipPaint { background, stroke, .. } = shown(clip).next().map(|c| vectorcraft_effects::shown_clip_paint(c)).unwrap_or_default();
                 [background, stroke].iter().flatten().map(|c| with_own(c, nest, steps)).fold(0.0, f64::max)
             }
             _ => shown(n.editing_children()).map(|c| with_own(c, nest, steps)).fold(0.0, f64::max),
@@ -1620,6 +1621,10 @@ impl<'a> Walk<'a> {
         if let Some(background) = &paint.background {
             self.node(background, false);
         }
+        // Its fill paints inside the clip, so nothing to clip by hides that too.
+        let outline = vectorcraft_effects::clip_outline(clip_path);
+        paint.fill = paint.fill.filter(|_| outline.is_some());
+        paint.stroke = clip_path.strokes_over_clip(paint.stroke, || outline.is_some());
         // A stroke at 0% opacity isn't drawn, so the clipping path is drawn in its fill.
         // The strokes of a clipping path whose stroke effects were applied are a group of pieces,
         // which effects around it may have put in groups of their own.
@@ -1628,7 +1633,6 @@ impl<'a> Walk<'a> {
         let clips_as_type = clip_path.clips_as_type();
         let grouped_type = clips_as_type && matches!(clip_path.kind, NodeKind::Group { .. });
         let stroked_members = if clips_as_type && paint.stroke.is_some() { stroked_clip_members(doc, brushes, clip_path) } else { HashSet::new() };
-        let outline = vectorcraft_effects::clip_outline(clip_path);
         let mut spread_asked = false;
         if let Some(fill) = &mut paint.fill {
             // The canvas clips the fill, with its effects, to the clipping path as well.

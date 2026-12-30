@@ -184,6 +184,10 @@ pub struct StrokeLayer {
     /// used for stroke bounds.
     #[serde(skip)]
     pub measure_in_clip_fill: bool,
+    /// Hidden on a piece of a clipping path that is there for its Crop Marks alone, but still used for
+    /// visual bounds, so that the marks go around what the stroke paints.
+    #[serde(skip)]
+    pub measure_for_marks: bool,
     /// Weight in points.
     pub width: f64,
     #[serde(default, deserialize_with = "read_buffered", skip_serializing_if = "crate::skip::is_default")]
@@ -336,6 +340,7 @@ impl StrokeLayer {
             plate_source: None,
             brush_placement: None,
             measure_in_clip_fill: false,
+            measure_for_marks: false,
             width,
             cap: LineCap::Butt,
             join: LineJoin::Miter,

@@ -123,6 +123,25 @@ impl Writer<'_> {
         self.fresh_id("clip-path")
     }
 
+    /// Writes the `<clipPath>` of the clipping path `clip`: its id, and whether it has a region to clip to.
+    /// The region is the one every output clips to. With nothing to clip by, an empty clip path hides the
+    /// clipped art.
+    pub(super) fn clip_path_def(&mut self, clip: &Arc<Node>) -> (String, bool) {
+        let cid = self.clip_path_id();
+        self.def(1, &format!("<clipPath id=\"{cid}\">"));
+        let region = vectorcraft_effects::clip_outline_for_output(clip);
+        if matches!(clip.kind, NodeKind::Group { .. }) {
+            self.clip_regions.note(clip, region.is_some());
+        }
+        if let Some((bp, rule)) = &region {
+            let d = self.path_d(&PathData::from_bezpath(bp), self.xf);
+            let r = if *rule == FillRule::EvenOdd { " clip-rule=\"evenodd\"" } else { "" };
+            self.def(2, &format!("<path d=\"{d}\"{r}/>"));
+        }
+        self.def(1, "</clipPath>");
+        (cid, region.is_some())
+    }
+
     pub(super) fn num(&self, v: f64) -> String {
         fmt_num(v, self.decimals)
     }
@@ -194,11 +213,10 @@ impl Writer<'_> {
         // Track the node itself: combined documents can reuse a numeric id for a layer.
         let mut unpainted_clips = HashSet::new();
         self.doc.walk(|n| {
-            if let Some(clip) = n.clipping_path().filter(|clip| clip.name.is_some()) {
-                let paint = clip.clip_paint();
-                if paint.background.is_none() && paint.fill.is_none() && paint.stroke.is_none() {
-                    unpainted_clips.insert(std::ptr::from_ref(clip.as_ref()));
-                }
+            if let Some(clip) = n.clipping_path().filter(|clip| clip.name.is_some())
+                && !self.clip_regions.paints(clip)
+            {
+                unpainted_clips.insert(std::ptr::from_ref(clip.as_ref()));
             }
         });
         let mut named: Vec<(NodeId, String)> = Vec::new();

@@ -6906,6 +6906,29 @@ fn paint_left_out_of_a_clipping_group_with_a_template_layer_is_reported() {
     }
 }
 
+/// A clipping path of two stroked squares paints over a template layer that it clips while the squares
+/// overlap. Apart they show no stroke, and the template layer is all that the group draws.
+#[test]
+fn strokes_of_clipping_pieces_apart_do_not_cover_a_template_layer() {
+    for (second, parts) in [(30.0, vec![false, true, false]), (120.0, vec![true])] {
+        let mut doc = Document::new(200.0, 100.0);
+        let square = |x: f64| shapes::rectangle(Rect::new(x, 10.0, x + 40.0, 50.0));
+        let pieces = [10.0, second].map(|x| Arc::new(shape(&mut doc, square(x), Paint::None, red())));
+        let mut clip = Node::group(doc.alloc_id(), pieces.to_vec());
+        clip.extras_mut().clip_pieces = true;
+        clip.extras_mut().clip_intersect = true;
+        let member = shape(&mut doc, square(20.0), red(), Paint::None);
+        let mut sketch = Node::layer(doc.alloc_id(), "Sketch", vectorcraft_doc::LayerColor::Preset(2));
+        if let NodeKind::Layer { template, children, .. } = &mut sketch.kind {
+            (*template, *children) = (true, vec![Arc::new(member)]);
+        }
+        let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(sketch)], clip: true });
+        let mut runs = vec![];
+        add_runs(&group, &Sketched::default(), LeftOut::default(), &mut runs);
+        assert_eq!(runs, parts, "second square from {second}");
+    }
+}
+
 /// A template inside the clipping path can cause the clipping group's own appearance to be lost, also when
 /// hidden objects are left out.
 #[test]

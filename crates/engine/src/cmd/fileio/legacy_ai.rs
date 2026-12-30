@@ -655,7 +655,7 @@ fn put_back_templates(d: &mut Document, held: &Document, templates: &[NodeId], h
             // The stroke of the clipping path that is above the clipping group is not in that group.
             let apart = i == at && clipped.is_some();
             let clip = n.clipping_path();
-            let stroke = || clip.filter(|_| !apart).and_then(|c| c.clip_paint().stroke);
+            let stroke = || clip.filter(|_| !apart).and_then(|c| vectorcraft_render::effects::shown_clip_paint(c).stroke);
             // The clipping path paints its fill under the art, wherever it is among the members.
             let above = n.children().into_iter().flatten().skip_while(|c| c.id != *inside).skip(1);
             let mut members = above.filter(|c| clip.is_none_or(|clip| clip.id != c.id));
@@ -829,8 +829,10 @@ fn separate_changed_clip(d: &mut Document, id: NodeId, places: &HashSet<NodeId>)
     let Some(children) = container.children_mut() else { return };
     let clip = children.remove(clip_at);
     // An empty region hides the art it clips.
-    let region = vectorcraft_render::effects::clip_region_path(&clip).filter(|p| p.path_data().is_some_and(|p| !p.is_empty()));
-    let paint = clip.clip_paint();
+    let region = vectorcraft_render::effects::clip_region_path(&clip);
+    let mut paint = clip.clip_paint();
+    paint.stroke = clip.strokes_over_clip(paint.stroke.take(), || region.is_some());
+    let region = region.filter(|p| p.path_data().is_some_and(|p| !p.is_empty()));
     let mut piece = |part: Node| {
         let mut part = d.reid(&part);
         part.set_clipping_path(false);

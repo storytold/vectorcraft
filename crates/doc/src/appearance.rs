@@ -433,6 +433,14 @@ impl Appearance {
             _ => None,
         })
     }
+    /// The strokes that count in visual bounds: [`Self::painted_strokes`], and the hidden ones that
+    /// Crop Marks go around ([`StrokeLayer::measure_for_marks`]).
+    pub(crate) fn measured_strokes(&self) -> impl Iterator<Item = &StrokeLayer> {
+        self.items.iter().filter_map(|i| match i {
+            AppearanceItem::Stroke(s) if (s.visible || s.measure_for_marks) && !s.paint.is_none() => Some(s),
+            _ => None,
+        })
+    }
     /// Does any fill draw: one that is shown, has paint and has an opacity above 0, wherever it
     /// sits in the stack?
     pub fn has_drawn_fill(&self) -> bool {

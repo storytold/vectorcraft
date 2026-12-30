@@ -39,7 +39,7 @@ mod variables;
 pub(crate) use glow::GLOW_OVER_ART;
 pub(crate) use images::SHARED_IMAGE;
 use images::{ImageLog, ImageTag};
-use nodes::{BlendSearch, BlendsInside, DrawnRuns, Links, MaskLog, PaintReach, SharedMasks, ShownArt, SymbolDef, SymbolKey};
+use nodes::{BlendSearch, BlendsInside, ClipRegions, DrawnRuns, Links, MaskLog, PaintReach, SharedMasks, ShownArt, SymbolDef, SymbolKey};
 pub(crate) use nodes::{MASK_FLAGS, MIXES, Reuse, UNPAINTED};
 pub(crate) use outlined::{FEATHER, GLOW, OUTLINED, outlined_as};
 use output::{entity_value, latin1_refs, valid_xml_value, xml_attr_escape, xml_text};
@@ -266,6 +266,7 @@ fn write(
         definition_blends: None,
         shared_blends: HashMap::new(),
         blends_inside: Default::default(),
+        clip_regions: Default::default(),
         changed_paths: Default::default(),
         symbol_blends: Default::default(),
         blend_search: Default::default(),
@@ -812,6 +813,8 @@ struct Writer<'a> {
     /// What [`Writer::blends_of`] found in each container, by address and whether all brush tiles
     /// count. The container is kept with the result to preserve its address.
     blends_inside: std::cell::RefCell<HashMap<(usize, bool), ContainerBlends>>,
+    /// Which groups of clipping pieces have a region to clip to.
+    clip_regions: ClipRegions,
     /// Whether blend detection is visiting members whose stroke paths can differ when drawn.
     changed_paths: std::cell::Cell<bool>,
     /// What [`Writer::art_blends`] found in the art of each symbol it looked at, with the overrides on

@@ -432,6 +432,63 @@ pub(crate) fn marks_apart(d: &Document, n: &Node, t: usize, art: impl FnOnce() -
     Some(if draws_copies() { marks } else { marks.pop().into_iter().collect() })
 }
 
+/// Is `item` a hidden stroke that is there for Crop Marks to go around
+/// ([`vectorcraft_doc::StrokeLayer::measure_for_marks`])?
+fn is_measured_stroke(item: &AppearanceItem) -> bool {
+    matches!(item, AppearanceItem::Stroke(s) if s.measure_for_marks)
+}
+
+/// `n` with the hidden strokes that are in it for Crop Marks to go around
+/// ([`vectorcraft_doc::StrokeLayer::measure_for_marks`]) shown, so that it is measured as an object that
+/// paints them: with their own effects, and with the arrowheads of each copy.
+fn with_measured_strokes(n: &Node) -> Cow<'_, Node> {
+    fn holds(n: &Node) -> bool {
+        n.appearance.items.iter().any(is_measured_stroke) || n.children().into_iter().flatten().any(|c| holds(c))
+    }
+    fn show(n: &mut Node) {
+        if n.appearance.items.iter().any(is_measured_stroke) {
+            for item in &mut n.appearance.items {
+                if let AppearanceItem::Stroke(s) = item
+                    && s.measure_for_marks
+                {
+                    (s.visible, s.measure_for_marks, s.measure_in_clip_fill) = (true, false, false);
+                }
+            }
+        }
+        for child in n.children_mut().into_iter().flatten() {
+            if holds(child) {
+                show(Arc::make_mut(child));
+            }
+        }
+    }
+    if !holds(n) {
+        return Cow::Borrowed(n);
+    }
+    let mut shown = n.clone();
+    show(&mut shown);
+    Cow::Owned(shown)
+}
+
+/// Remove from `n` the hidden strokes that are in it for Crop Marks to go around
+/// ([`vectorcraft_doc::StrokeLayer::measure_for_marks`]). An object in it with visible Crop Marks of its
+/// own keeps them, for its marks.
+fn remove_measured_strokes(n: &mut Node) {
+    fn holds(n: &Node) -> bool {
+        !has_crop_marks(n) && (n.appearance.items.iter().any(is_measured_stroke) || n.children().into_iter().flatten().any(|c| holds(c)))
+    }
+    if !holds(n) {
+        return;
+    }
+    if n.appearance.items.iter().any(is_measured_stroke) {
+        n.appearance.items.retain(|i| !is_measured_stroke(i));
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        if holds(child) {
+            remove_measured_strokes(Arc::make_mut(child));
+        }
+    }
+}
+
 /// The art of an object with Crop Marks: a group (with the object's id, name and transparency) of
 /// the object itself, without the effect, and the marks around its visual bounds (the last Crop
 /// Marks effect's style). Marks listed after a Transform effect that makes copies go around all the
@@ -452,13 +509,15 @@ pub fn crop_marks_art(doc: Option<&Document>, n: &Node) -> Option<Node> {
     let copies = crate::geometry_makes_copies(before) && !crate::has_solid(n) && !crate::has_revolve(n);
     let drawn = doc.filter(|_| copies).and_then(|d| {
         let symbols = d.symbol_boxes();
-        let art = || crate::preview::drawn_art(&symbols, &object);
+        let measured = with_measured_strokes(&object);
+        let art = || crate::preview::drawn_art(&symbols, &measured);
         // Outlines of type that is drawn as type take no room for copies.
         let outlines = crate::bake::holds_type(&object) && draws_copies();
         let art = uncounted(|| if outlines { vectorcraft_doc::live::without_copy_room(art) } else { art() });
         art?.visual_bounds_with(&symbols)
     });
     let marks = marks_around(n, at, drawn.or_else(|| art_bounds(doc, &resolved))?);
+    remove_measured_strokes(&mut object);
     let mut g = Node::group(n.id, vec![]);
     (g.visible, g.locked) = (n.visible, n.locked);
     g.name = object.name.take();

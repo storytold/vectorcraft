@@ -911,8 +911,7 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
             return separate_clipping_text_paint(node, true);
         }
         let paint = first.clip_paint();
-        // Without a region, a group of clipping pieces draws only its Crop Marks over the art.
-        let stroke = if matches!(first.kind, NodeKind::Group { .. }) { first.clip_crop_marks() } else { paint.stroke };
+        let stroke = first.strokes_over_clip(paint.stroke, || false);
         Some(without_clip_region(node.clone(), paint.background.map(Arc::new), stroke.map(Arc::new)))
     };
     // Tiles are copies of the swatch's art, charged before they are made, as placed symbols are. The
@@ -5963,10 +5962,7 @@ fn separate_clip_with<E>(
     reserve(1)?;
     let empty = |clip: &Node| charge.is_some() && clip.path_data().is_some_and(|path| path.subpaths.is_empty());
     let region = clip_region_path(first);
-    // The canvas draws only the Crop Marks of pieces that have no region.
-    if region.is_none() && matches!(first.kind, NodeKind::Group { .. }) {
-        paint.stroke = first.clip_crop_marks();
-    }
+    paint.stroke = first.strokes_over_clip(paint.stroke.take(), || region.is_some());
     let Some(clip) = region.filter(|clip| !empty(clip)) else {
         let mut stroke = paint.stroke.map(Arc::new);
         if let Some(stroke) = &mut stroke {
@@ -6143,9 +6139,7 @@ fn separate_clipping_text_paint_with_marks(n: &Node, paints: bool, mark: bool) -
     if !paints || !first.visible {
         paint = Default::default();
     }
-    if paint.stroke.is_some() && matches!(first.kind, NodeKind::Group { .. }) && clip_region_path(first).is_none() {
-        paint.stroke = first.clip_crop_marks();
-    }
+    paint.stroke = first.strokes_over_clip(paint.stroke.take(), || clip_region_path(first).is_some());
     *first = clipping_type_region(first.clone());
     for part in paint.fill.iter_mut().chain(paint.stroke.iter_mut()) {
         part.set_clipping_path(false);
@@ -15975,6 +15969,55 @@ mod row_effect_transfer_tests {
         let mut kept = false;
         result.walk(&mut |n| kept |= n.clips() && n.children().unwrap().iter().skip(1).any(|c| c.id == clipped.id));
         assert!(kept);
+    }
+
+    /// In an envelope, the letters of a clipping path that reveal nothing hide the clipped art. The
+    /// strokes of one type object still draw, and those of a group of clipping pieces do not.
+    #[test]
+    fn print_row_art_leaves_out_the_strokes_of_type_pieces_that_reveal_nothing() {
+        use vectorcraft_doc::EnvelopeKind;
+
+        let doc = Document::new(100.0, 100.0);
+        let symbols = doc.symbol_boxes().quick();
+        let green = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb(0.0, 1.0, 0.0));
+        let text = |id| {
+            let style =
+                vectorcraft_doc::CharStyle { fill: vectorcraft_color::Paint::None, stroke: green.clone(), stroke_width: 1.0, ..Default::default() };
+            Node::new(NodeId(id), NodeKind::Text(Box::new(TextObject::point(Point::ZERO, "A", style))))
+        };
+        let mut pieces = Node::group(NodeId(3), vec![Arc::new(text(1)), Arc::new(text(2))]);
+        pieces.extras_mut().clip_pieces = true;
+        for (clip, strokes) in [(pieces, 0), (text(1), 1)] {
+            let square = Node::path(NodeId(4), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+            let mut art = Node::group(NodeId(5), vec![Arc::new(clip), Arc::new(square)]);
+            art.set_clips(true);
+            let kind = EnvelopeKind::Warp { style: "arc".into(), bend: 5.0, h: 0.0, v: 0.0, horizontal: true, version: 0 };
+            let envelope = Node::new(
+                NodeId(6),
+                NodeKind::Envelope {
+                    content: vec![Arc::new(art)],
+                    kind: Box::new(kind),
+                    fidelity: 50.0,
+                    editing: false,
+                    options: Default::default(),
+                    frame: Box::new(Affine::IDENTITY),
+                },
+            );
+            // Letters clip to nothing, and what they paint is a green square.
+            let outline = |n: &Node, _, _, clipping: bool| {
+                let look = Appearance::basic(green.clone(), vectorcraft_color::Paint::None, 0.0);
+                let letter = Arc::new(Node::path(n.id, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look));
+                Some(Node::group(n.id, if clipping { vec![] } else { vec![letter] }))
+            };
+            let transfer = InstanceEffectTransfer::new(&symbols);
+            let result = evaluate_row_art(&envelope, transfer.print_transfer(&|_| true, &outline)).unwrap();
+            let (mut drawn, mut clipped) = (0, 0);
+            result.walk(&mut |n| {
+                drawn += usize::from(n.path_data().is_some() && n.appearance.fill().is_some_and(|f| f.paint == green));
+                clipped += usize::from(n.id == NodeId(4));
+            });
+            assert_eq!((drawn, clipped), (strokes, 0));
+        }
     }
 
     #[test]

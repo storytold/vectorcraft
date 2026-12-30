@@ -520,9 +520,11 @@ impl Node {
     /// The `stroke` part of [`Self::clip_paint`] of a path, compound path or type with visible Crop
     /// Marks and no stroke that paints: an object that draws only the marks, where an object that does
     /// not clip has them. It keeps the effects that change the shape of this one, as marks listed after
-    /// a Transform effect that makes copies go around the copies. Type uses its visual box, including
-    /// the reach of its type path's paint, and so does a path or compound path with a stroke that paints,
-    /// which [`Self::clip_crop_marks`] leaves out. With `as_art`, it is ordinary art without the mark of a
+    /// a Transform effect that makes copies go around the copies. The strokes that paint of a path or
+    /// compound path, which [`Self::clip_crop_marks`] leaves out, stay as hidden strokes that count in
+    /// its visual bounds ([`crate::StrokeLayer::measure_for_marks`]). Such an object in perspective or
+    /// with a contour fill that reaches past it uses its visual box, and so does type, including the
+    /// reach of its type path's paint. With `as_art`, it is ordinary art without the mark of a
     /// clipping path. With `boxed`, for the marks of a group around this object to go around, it is there
     /// without visible Crop Marks too, and of an image or another object that clips by its frame or its
     /// art, the visual box. `None` for a guide or symbol instance, which clip nothing, for another object
@@ -537,7 +539,10 @@ impl Node {
             return None;
         }
         let mut n = self.only_strokes();
-        if !shape || self.strokes_as_clip() {
+        let stroked = shape && self.strokes_as_clip();
+        if stroked && self.extras().perspective.is_none() && self.appearance.fill_outset() == 0.0 {
+            hide_measured_strokes(&mut n);
+        } else if !shape || stroked {
             if is_type && crate::marks::MarkedFramesLeftOut::on() {
                 return None;
             }
@@ -569,6 +574,15 @@ impl Node {
             return self.extras().clip_pieces.then(|| marks_of(self, false, true)).flatten().map(pieces_as_art);
         }
         self.clip_marks(false, false)
+    }
+
+    /// What this clipping path draws over the clipped art, of `strokes`, the [`ClipPaint::stroke`] of its
+    /// paint. `has_region` tells whether it has a region to clip to and is called only for a group of a
+    /// clipping path's pieces with strokes: without a region, such a group draws its Crop Marks alone
+    /// ([`Self::clip_crop_marks`]).
+    pub fn strokes_over_clip(&self, strokes: Option<Node>, has_region: impl FnOnce() -> bool) -> Option<Node> {
+        let pieces = matches!(self.kind, NodeKind::Group { .. });
+        if strokes.is_some() && pieces && !has_region() { self.clip_crop_marks() } else { strokes }
     }
 
     /// Whether this object paints a fill or a stroke as the clipping path of a clip group: whether
@@ -822,6 +836,26 @@ fn holds_marks_alone(n: &Node, plate: bool) -> bool {
         }
 }
 
+/// Hide the strokes of `n` that paint, with only those of their own effects that change their shape, for
+/// Crop Marks to go around ([`crate::StrokeLayer::measure_for_marks`]). Its other fills and strokes are
+/// removed.
+fn hide_measured_strokes(n: &mut Node) {
+    use crate::appearance::AppearanceItem;
+    n.appearance.contents_index = None;
+    n.appearance.items.retain_mut(|item| match item {
+        AppearanceItem::Stroke(s) if s.visible && !s.paint.is_none() => {
+            s.visible = false;
+            s.measure_for_marks = true;
+            // Warps and Twists that use stroke bounds measure it too.
+            s.measure_in_clip_fill = true;
+            s.plate_source = None;
+            s.effects.retain(|e| reshapes_path(&e.id));
+            true
+        }
+        _ => false,
+    });
+}
+
 /// Leave object `n` only its Crop Marks and the effects that change its shape.
 fn keep_marks_and_shape(n: &mut Node) {
     n.appearance.effects.retain(|e| e.id == crate::marks::CROP_MARKS || reshapes_path(&e.id));
@@ -876,9 +910,27 @@ fn split_marks_member(n: Arc<Node>, plate: bool, painted: &mut Vec<Arc<Node>>, b
             boxes.push(Arc::new(group));
         }
     } else if pieces_paint(&n, false, plate) {
+        let mut n = n;
+        if matches!(n.kind, NodeKind::Group { .. }) {
+            keep_group_paint_off_boxes(Arc::make_mut(&mut n), plate);
+        }
         painted.push(n);
     } else {
         boxes.push(n);
+    }
+}
+
+/// Mark the members of group `n`, at any depth, that do not paint in the stroke pass and are there for
+/// Crop Marks, so that the fills and strokes of the groups around them do not paint them
+/// ([`crate::NodeExtras::operand_instance`]).
+fn keep_group_paint_off_boxes(n: &mut Node, plate: bool) {
+    let NodeKind::Group { children, clip: false } = &mut n.kind else { return };
+    for c in children {
+        if !pieces_paint(c, false, plate) {
+            Arc::make_mut(c).extras_mut().operand_instance = true;
+        } else if matches!(c.kind, NodeKind::Group { .. }) {
+            keep_group_paint_off_boxes(Arc::make_mut(c), plate);
+        }
     }
 }
 
