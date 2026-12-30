@@ -37,8 +37,10 @@ jobs:
   tests:
     name: changed crates (ubuntu-24.04)
     runs-on: ubuntu-24.04
-    # `cargo xtask ci changed` leaves a change that needs longer to the full tests.
-    timeout-minutes: 60
+    # `cargo xtask ci changed` leaves a change that needs longer to the full tests, and ends a build or
+    # a test run at LIGHT_TESTS_MINUTES with a result. The limits of the step and of the job are for a
+    # command that does not end then.
+    timeout-minutes: 65
     permissions:
       contents: read
     outputs:
@@ -53,6 +55,7 @@ jobs:
       # git ends a transfer that stays under 10,000 bytes a second for 60 s, and the step tries again.
       GIT_HTTP_LOW_SPEED_LIMIT: 10000
       GIT_HTTP_LOW_SPEED_TIME: 60
+      LIGHT_TESTS_MINUTES: 50
     steps:
       - name: Harden runner
         uses: step-security/harden-runner@a0aec960f8e7f7f2a0335a089fb53d28a4bedeab # v2.24.0
@@ -154,7 +157,7 @@ jobs:
         uses: storytold/craft-common-actions/actions/gate-run@main
         with:
           command: cargo xtask ci changed "$LIGHT_TESTS_BASE"
-          timeout-minutes: 52
+          timeout-minutes: 55
 
       - name: Lockfile unchanged
         id: lockfile
