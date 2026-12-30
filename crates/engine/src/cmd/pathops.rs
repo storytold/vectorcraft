@@ -3856,6 +3856,26 @@ mod unite_tests {
         }
     }
 
+    /// A Transform effect on the clip group makes Trap take its shapes as the canvas shows them, cut to the
+    /// region of the clipping path. Without that region the command stops.
+    #[test]
+    fn trap_refuses_a_transformed_clip_group_whose_clipping_path_is_too_complex_to_combine() {
+        for compound in [false, true] {
+            let (mut s, [group, _, black]) = session_with_bars_too_complex_to_combine();
+            let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let n = doc.node_mut(group).unwrap();
+            let params = json!({"moveH": 5.0});
+            n.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+            let clip = Arc::make_mut(&mut n.children_mut().unwrap()[0]);
+            (clip.extras_mut().compound_shape, clip.extras_mut().clip_intersect) = (compound, !compound);
+            s.execute("select.set", &json!({"ids": [group, black]})).unwrap();
+            let before = s.doc().unwrap().doc.clone();
+            let error = s.execute("object.pathfinder.trap", &json!({"thickness": 2})).unwrap_err();
+            assert_eq!(error.to_string(), format!("Trap: {}", po::PathOpsError::TooComplex), "compound shape: {compound}");
+            assert!(Arc::ptr_eq(&before, &s.doc().unwrap().doc), "compound shape: {compound}");
+        }
+    }
+
     /// 200 squares in one place overlap in 19,900 pairs, past the budget that the area of a compound
     /// shape is kept in while it is live. Unite takes them as its members.
     #[test]

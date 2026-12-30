@@ -217,6 +217,10 @@ impl TrapArt {
             }
             let Some(n) = self.steps.get(step).and_then(|s| d.node(s.id)) else { continue };
             let inside = self.shapes.get(first..=last).unwrap_or_default();
+            let around = (first..=last).flat_map(|i| self.place(i).get(depth..).unwrap_or_default());
+            if around.copied().collect::<BTreeSet<usize>>().into_iter().any(|s| self.clips_uncombined(d, s)) {
+                return Err(too_complex(effects::trap::TRAP_LABEL));
+            }
             // The pieces of letters that a Pathfinder effect combines have the id of the type.
             let own = |s: &Shape| Some((self.steps.get(*self.objects.get(s.object)?.place.last()?)?.id, s.object));
             let mut objects: HashMap<NodeId, usize> = inside.iter().filter_map(own).collect();
@@ -342,6 +346,13 @@ impl TrapArt {
         self.steps.get(step).is_some_and(|s| s.clip.is_some())
     }
 
+    /// Does `step` clip its members by a path that is too complex to combine, or that clips by only some of
+    /// its own members ([`holds_uncombined`])?
+    fn clips_uncombined(&self, d: &Document, step: usize) -> bool {
+        let clip = self.steps.get(step).and_then(|s| s.clip.as_ref());
+        clip.is_some_and(|first| effects::clips_partly(first) || holds_uncombined(d, first, true))
+    }
+
     /// Does the step at `i` in `place` shift its members, and is it not the top-level layer?
     fn shifts_at(&self, place: &[usize], i: usize) -> bool {
         i > 0 && self.step_at(place, i).is_some_and(|s| s.shifts)
@@ -430,7 +441,7 @@ impl TrapArt {
             let Some(first) = self.steps.get(s).and_then(|s| s.clip.as_ref()) else { continue };
             let inner = match regions.get(&(s, outermost)) {
                 Some(known) => known.clone(),
-                None if effects::clips_partly(first) || holds_uncombined(d, first, true) => return Err(too_complex(effects::trap::TRAP_LABEL)),
+                None if self.clips_uncombined(d, s) => return Err(too_complex(effects::trap::TRAP_LABEL)),
                 None => Arc::new(clip_region(first, region.as_deref(), UNITE_RUN_PRECISION)?),
             };
             regions.insert((s, outermost), inner.clone());
