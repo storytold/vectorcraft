@@ -528,6 +528,7 @@ impl FlattenReport {
         self.clear_prepared_masks();
         let symbol = definition.as_ref().is_some_and(|made| !made.key.0);
         let enclosing = (self.defining, self.keeps_parts);
+        // A pattern can have the name of a symbol.
         (self.defining, self.keeps_parts) = (true, symbol && self.overridden_symbols.contains(name));
         let around = std::mem::replace(&mut self.definition, definition);
         let made = if self.mask_definitions.contains(name) { self.without_reductions(|report| report.in_mask(make)) } else { make(self) };

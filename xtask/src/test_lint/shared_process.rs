@@ -1058,13 +1058,15 @@ fn shared_colors(file: &File) -> Vec<Hit> {
     if !file.path.contains("/src/") {
         return vec![];
     }
-    let helpers = color_helpers(file);
+    // Without the nested functions and the closures that nothing calls.
+    let code = super::reach::run_code(&file.m);
+    let helpers = color_helpers(file, &code);
     let mut hits = vec![];
     for t in file.tests.iter().filter(|t| !ignored(file, t)) {
-        let direct = color_changes(file, (t.open, t.close)).into_iter().filter(|&at| !runs_alone(file, t, t, at)).min();
-        let below = changes_below(file, &helpers, t);
+        let direct = color_changes(file, &code, (t.open, t.close)).into_iter().filter(|&at| !runs_alone(file, t, t, at)).min();
+        let below = changes_below(file, &code, &helpers, t);
         let Some(at) = direct.or(below.call) else { continue };
-        let other = below.path.iter().find(|h| guarded_tests(file, &h.run, h.run.close).iter().any(|path| !names_test(file, path, t)));
+        let other = below.path.iter().find(|h| first_guarded(file, &h.run).is_some_and(|path| !names_test(file, &path, t)));
         let note = if isolated(file, t, at) {
             STARTS_ANOTHER.to_owned()
         } else if direct.is_some() {
@@ -1084,9 +1086,9 @@ fn shared_colors(file: &File) -> Vec<Hit> {
     hits
 }
 
-/// Where the code in `from..to` changes the color settings in use.
-fn color_changes(file: &File, (from, to): Span) -> Vec<usize> {
-    let m = &file.m;
+/// Where the `code` of the file changes the color settings in use, in `from..to`.
+fn color_changes(file: &File, code: &[u8], (from, to): Span) -> Vec<usize> {
+    let m = code;
     let direct = [&b"use_document_profiles"[..], b"set_active"].into_iter().flat_map(|name| {
         words(m, name, from, to).into_iter().filter(move |&at| {
             let open = skip_ws(m, at + name.len());
@@ -1109,8 +1111,9 @@ struct Helper {
     changes: Vec<usize>,
 }
 
-/// The helpers of `file`, or none when none of them changes the color settings itself.
-fn color_helpers(file: &File) -> Vec<Helper> {
+/// The helpers of `file`, or none when none of them changes the color settings itself. `code` is what runs of the
+/// file.
+fn color_helpers(file: &File, code: &[u8]) -> Vec<Helper> {
     let m = &file.m;
     let mut found: Vec<(TestFn, Vec<usize>)> = vec![];
     let mut end = 0;
@@ -1119,7 +1122,7 @@ fn color_helpers(file: &File) -> Vec<Helper> {
         end = close;
         if in_regions(&file.regions, at) && !file.tests.iter().any(|t| t.open == open) {
             let run = TestFn { name: String::from_utf8_lossy(name).into_owned(), attr: at, fn_at: at, open, close };
-            found.push((run, color_changes(file, (open, close))));
+            found.push((run, color_changes(file, code, (open, close))));
         }
     }
     if found.iter().all(|(_, changes)| changes.is_empty()) {
@@ -1145,11 +1148,11 @@ struct Below<'a> {
     changers: Vec<&'a Helper>,
 }
 
-fn changes_below<'a>(file: &File, helpers: &'a [Helper], t: &TestFn) -> Below<'a> {
+fn changes_below<'a>(file: &File, code: &[u8], helpers: &'a [Helper], t: &TestFn) -> Below<'a> {
     if helpers.is_empty() {
         return Below::default();
     }
-    let from_test = helper_calls(file, helpers, t, t);
+    let from_test = helper_calls(file, code, helpers, t, t);
     let mut reached = vec![false; helpers.len()];
     let mut callers: Vec<Vec<usize>> = vec![vec![]; helpers.len()];
     let mut to_read: Vec<usize> = from_test.iter().map(|&(_, i)| i).collect();
@@ -1157,7 +1160,7 @@ fn changes_below<'a>(file: &File, helpers: &'a [Helper], t: &TestFn) -> Below<'a
         if std::mem::replace(&mut reached[i], true) {
             continue;
         }
-        for (_, called) in helper_calls(file, helpers, t, &helpers[i].run) {
+        for (_, called) in helper_calls(file, code, helpers, t, &helpers[i].run) {
             callers[called].push(i);
             to_read.push(called);
         }
@@ -1183,12 +1186,12 @@ fn changes_below<'a>(file: &File, helpers: &'a [Helper], t: &TestFn) -> Below<'a
 }
 
 /// Where `caller`, the test `t` or a helper, calls a helper in the process that `t` shares, and the
-/// index of that helper.
-fn helper_calls(file: &File, helpers: &[Helper], t: &TestFn, caller: &TestFn) -> Vec<(usize, usize)> {
+/// index of that helper. `code` is what runs of the file.
+fn helper_calls(file: &File, code: &[u8], helpers: &[Helper], t: &TestFn, caller: &TestFn) -> Vec<(usize, usize)> {
     let m = &file.m;
     let within = modules(m, caller.fn_at);
     let mut found = vec![];
-    for (at, name, _) in calls_at(m, caller.open, caller.close) {
+    for (at, name, _) in calls_at(code, caller.open, caller.close) {
         // A helper is in the module of the call or in one around it. The nearest one counts, and
         // two in one module cannot be told apart.
         let named = |h: &Helper| h.run.name == name && within.starts_with(&h.modules) && calls(m, at, h.owner.as_deref());
@@ -1196,13 +1199,27 @@ fn helper_calls(file: &File, helpers: &[Helper], t: &TestFn, caller: &TestFn) ->
         let nearest = called.iter().map(|(_, h)| h.modules.len()).max();
         let depth = written_depth(m, at, within.len()).unwrap_or(nearest);
         called.retain(|(_, h)| Some(h.modules.len()) == depth);
-        let [(i, _)] = called[..] else { continue };
+        let [(i, helper)] = called[..] else { continue };
         let qualified = m[..at].trim_ascii_end().ends_with(b"::");
-        if (qualified || !declares(m, caller, &name, at)) && !runs_alone(file, caller, t, at) {
+        let hidden = || declares(m, caller, &name, at) || imports_another(file, &name, at, helper.run.fn_at);
+        if (qualified || !hidden()) && !runs_alone(file, caller, t, at) {
             found.push((at, i));
         }
     }
     found
+}
+
+/// Whether an import gives `name` at `at` to another function than the one declared at `declared`:
+/// `use self::noop as tagged;`.
+fn imports_another(file: &File, name: &str, at: usize, declared: usize) -> bool {
+    let scope = Scope::of_functions(file, name);
+    if !scope.imports(file, name, at) {
+        return false;
+    }
+    let own = scope.declared(file, name, declared);
+    // `use crate::tagged;` can be a `pub use` of the module that holds the function.
+    let shared = |led: &[String]| led.split_last().is_some_and(|(last, module)| last == name && own.starts_with(module));
+    scope.leads_to(file, name, at).is_some_and(|led| !shared(&led))
 }
 
 /// How many inline modules are around the function that `self::name` or `super::name` calls at `at`,
@@ -1255,10 +1272,11 @@ pub(super) fn starts_another(file: &File, t: &TestFn, at: usize) -> bool {
 }
 
 /// Whether the guards between the start of a body and a use start `t`. Returns `None` if the
-/// shared process reaches the use.
+/// shared process reaches the use. The shared process returns at the first guard, and in a process
+/// that a guard started, every other one lets the code go on. So the first one decides.
 pub(super) fn starts_itself(file: &File, t: &TestFn, span: Span) -> Option<bool> {
-    let guards = isolating(file, span)?;
-    Some(guards.into_iter().filter_map(|guard| guarded_test(file, guard)).all(|path| names_test(file, &path, t)))
+    let first = isolating(file, span)?.into_iter().min();
+    Some(first.and_then(|guard| guarded_test(file, guard)).is_none_or(|path| names_test(file, &path, t)))
 }
 
 /// What a guard for another test does.
@@ -1280,10 +1298,6 @@ fn names_test(file: &File, path: &str, t: &TestFn) -> bool {
         parts.map(|(part, own)| part == own).try_fold(0, |count, same| same.then_some(count + 1))
     };
     let Some(named) = shared(t) else { return false };
-    // A test of the same name in an inner module can be the one that a longer path names.
-    if file.tests.iter().any(|other| other.fn_at != t.fn_at && other.name == t.name && shared(other).is_some_and(|count| count > named)) {
-        return false;
-    }
     // The modules are compared in full only where the place of the file gives its module.
     let below = file.path.split_once("/src/").filter(|(root, _)| !root.split('/').any(|part| matches!(part, "tests" | "benches" | "examples")));
     let below = below.map(|(_, below)| below);
@@ -1300,16 +1314,18 @@ fn names_test(file: &File, path: &str, t: &TestFn) -> bool {
                 })
         })
     {
-        return true;
+        // A test of the same name in an inner module can be the one that a longer path names.
+        let inner = |other: &TestFn| other.fn_at != t.fn_at && other.name == t.name && shared(other).is_some_and(|count| count > named);
+        return !file.tests.iter().any(inner);
     }
     let own = super::counted_rows::file_modules(file.path, &modules(&file.m, t.fn_at));
     path.rsplit_once("::").is_none_or(|(of_test, _)| of_test.split("::").eq(own))
 }
 
-/// The paths of the tests that the `in_own_process` calls of `run` before `to` name with a literal.
-fn guarded_tests(file: &File, run: &TestFn, to: usize) -> Vec<String> {
-    let calls = GUARDS.iter().flat_map(|name| words(&file.m, name, run.open, to));
-    calls.filter_map(|guard| guarded_test(file, guard)).collect()
+/// The path of the test that the first `in_own_process` call of `run` names with a literal.
+fn first_guarded(file: &File, run: &TestFn) -> Option<String> {
+    let calls = GUARDS.iter().flat_map(|name| words(&file.m, name, run.open, run.close));
+    calls.min().and_then(|guard| guarded_test(file, guard))
 }
 
 /// The path of the test that the call of one of [`GUARDS`] at `guard` names with a literal.
@@ -1759,6 +1775,20 @@ mod tests {
         };
         assert_eq!([nested("tests::one", "inner"), nested("tests::one", "tests")], [0, 0], "each guard names its own test");
         assert_eq!([nested("tests::inner::one", "inner"), nested("tests::tests::one", "tests")], [1, 1], "the outer guard names the inner test");
+        // `tests.rs` gives its own test the path `tests::one`, and the one in its module `tests` `tests::tests::one`.
+        for (path, count) in [("tests::one", 0), ("tests::tests::one", 1)] {
+            let src = format!("{}mod tests {{\n{}}}\n", guard(path), guard("tests::tests::one"));
+            assert_eq!(folders(&src).len(), count, "{path}");
+        }
+        // The shared process returns at the first guard.
+        for (first, second, reported) in [("tests::one", "tests::two", 0), ("tests::two", "tests::one", 1)] {
+            let both = [first, second].map(|path| format!("    if !in_own_process(\"{path}\") {{ return; }}\n")).concat();
+            let own = |path: &str| format!("    if !in_own_process(\"{path}\") {{ return; }}\n");
+            let src = shared.replacen("    let dir", &format!("{both}    let dir"), 1);
+            let (one, two) = src.split_once("#[test]\nfn two").unwrap();
+            let src = format!("{one}#[test]\nfn two{}", two.replacen("    let dir", &format!("{}    let dir", own("tests::two")), 1));
+            assert_eq!(folders(&src).len(), reported, "{first} first");
+        }
         // Only the guard that the folder is behind names the test that runs.
         let both = "    if !in_own_process(\"tests::one\") { return; }\n    #[cfg(any())]\n    in_own_process(\"tests::two\");\n    let dir";
         assert!(folders(&shared.replacen("    let dir", both, 1)).is_empty(), "a call that guards nothing");
@@ -1929,6 +1959,36 @@ mod tests {
     }
 
     #[test]
+    fn a_nested_function_changes_the_color_only_when_it_is_called() {
+        for (nested, count) in [
+            ("fn unused() { tagged(); }\n    assert_eq!(value(), expected());", 0),
+            ("fn unused() { cms::set_active(profile()); }\n    assert_eq!(value(), expected());", 0),
+            ("fn used() { tagged(); }\n    used();", 1),
+            ("fn used() { cms::set_active(profile()); }\n    used();", 1),
+        ] {
+            let src = format!("#[test]\nfn one() {{\n    {nested}\n}}\nfn tagged() {{ cms::set_active(profile()); }}");
+            assert_eq!(colors(&src).len(), count, "{nested}");
+        }
+    }
+
+    #[test]
+    fn an_import_decides_which_color_helper_a_call_names() {
+        for (import, count) in [
+            ("use self::noop as tagged;", 0),
+            ("use self::noop::tagged;", 0),
+            ("use super::tagged;", 1),
+            ("use super::*;", 1),
+            ("use super::tagged as other;", 1),
+        ] {
+            let src = format!(
+                "fn tagged() {{ cms::set_active(profile()); }}\nmod inner {{\n    {import}\n    fn noop() {{}}\n    mod noop {{\n        pub fn tagged() {{}}\n    }}\n    \
+                 #[test]\n    fn one() {{ tagged(); }}\n}}\n"
+            );
+            assert_eq!(colors(&src).len(), count, "{import}");
+        }
+    }
+
+    #[test]
     fn only_the_callers_parameter_bindings_hide_color_helpers() {
         for params in ["Config { tagged: _ }: Config", "f: fn(tagged: u8)"] {
             let src =
@@ -1950,6 +2010,11 @@ mod tests {
         for (earlier, bridge, expected) in [
             (guard, "", "`tagged` changes the color settings that the tests beside this one read"),
             ("", guard, "`bridge` starts another test in a process of its own, and nothing after that runs for this one"),
+            (
+                "",
+                "if !in_own_process(\"tests::other\") { return; } if !in_own_process(\"tests::one\") { return; }",
+                "`bridge` starts another test in a process of its own, and nothing after that runs for this one",
+            ),
         ] {
             let hits = lint_file("crates/x/src/tests.rs", &src(earlier, bridge), &Ctx::default());
             let color: Vec<_> = hits.iter().filter(|h| h.rule.id() == "shared-color").collect();

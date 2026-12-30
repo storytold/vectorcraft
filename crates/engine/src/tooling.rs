@@ -1408,8 +1408,14 @@ impl Session {
         }
         let n = self.next_input();
         if ev.kind != PointerKind::Move && (!self.held_input.is_empty() || self.tool_edit_pending()) {
+            if ev.kind == PointerKind::Down {
+                self.hover_left_held = false;
+            }
             self.held_input.push_back((n, HeldInput::Pointer(*ev), view));
             return Ok(vec![]);
+        }
+        if ev.kind == PointerKind::Move {
+            self.hover_left_held = false;
         }
         let r = self.pointer_now(ev, view);
         self.note_edit_start(n);
@@ -1568,8 +1574,8 @@ impl Session {
         self.tool.editing() || self.lender.as_ref().is_some_and(|t| t.editing())
     }
 
-    /// Makes the input held while the tool computed an edit, in order, until a held gesture starts
-    /// another such edit.
+    /// Replays held input in order until another edit starts. If the pointer left, clears the
+    /// hover after each event with the button up.
     fn replay_held_input(&mut self) -> Result<Vec<UiRequest>> {
         let mut ui = vec![];
         let mut failed = None;
@@ -1586,11 +1592,17 @@ impl Session {
                 HeldInput::Key(key, mods) => self.tool_key_now(key, mods, view),
             };
             self.note_edit_start(n);
+            if self.hover_left_held && !self.pointer_held {
+                self.tool_hover_ended(view);
+            }
             match r {
                 Ok(r) => ui.extend(r),
                 // The input after it is still made, as it was when each event came on its own.
                 Err(e) => failed = failed.or(Some(e)),
             }
+        }
+        if self.held_input.is_empty() {
+            self.hover_left_held = false;
         }
         failed.map_or(Ok(ui), Err)
     }
@@ -1708,6 +1720,9 @@ impl Session {
             .collect();
         let mut keep = keep.into_iter();
         self.held_input.retain(|_| keep.next().unwrap_or(true));
+        if self.held_input.is_empty() {
+            self.hover_left_held = false;
+        }
         if held {
             return Ok(());
         }
@@ -2255,20 +2270,25 @@ impl Session {
         r
     }
 
+    /// Reports whether the last queued press or release is a press.
+    fn queued_pointer_held(&self) -> bool {
+        self.held_input.iter().rev().find_map(|(_, input, _)| match input {
+            HeldInput::Pointer(ev) if matches!(ev.kind, PointerKind::Down | PointerKind::Up) => Some(ev.kind),
+            _ => None,
+        }) == Some(PointerKind::Down)
+    }
+
     /// Drops the edit the active tool, or the tool Cmd lent the selection tool's drag away from,
     /// computes on another thread, with the input held for it. False when there is none, and while
     /// a press held for the edit is not released: Escape cancels that gesture once it is made.
     fn cancel_pending_edit(&mut self) -> bool {
-        let button = |input: &HeldInput| match input {
-            HeldInput::Pointer(ev) if matches!(ev.kind, PointerKind::Down | PointerKind::Up) => Some(ev.kind),
-            _ => None,
-        };
-        if self.held_input.iter().rev().find_map(|(_, input, _)| button(input)) == Some(PointerKind::Down) {
+        if self.queued_pointer_held() {
             return false;
         }
         let canceled = self.tool.cancel_edit() || self.lender.as_mut().is_some_and(|t| t.cancel_edit());
         if canceled {
             self.held_input.clear();
+            self.hover_left_held = false;
             self.edit_started_by = None;
         }
         canceled
@@ -2497,10 +2517,20 @@ impl Session {
         self.with_tool_cx(view, |t, cx| t.ime_caret(cx))
     }
 
-    /// The pointer stopped hovering for the active tool ([`vectorcraft_tools::Tool::hover_ended`]).
+    /// Ends the active tool's hover. Keeps it cleared on replay when held input has no unreleased press.
     pub fn tool_hover_ended(&mut self, view: ViewInfo) {
+        if !self.hover_left_held && !self.held_input.is_empty() && !self.queued_pointer_held() {
+            self.hover_left_held = true;
+        }
         self.borrowed_handle_hover = None;
         self.with_tool_cx(view, |t, cx| t.hover_ended(cx));
+    }
+
+    /// Ends the hover on an automation `leave` when the button is up and no queued press is unreleased.
+    pub fn pointer_left(&mut self, view: ViewInfo) {
+        if !self.pointer_held && !self.queued_pointer_held() {
+            self.tool_hover_ended(view);
+        }
     }
 
     /// A press on the canvas went elsewhere ([`vectorcraft_tools::Tool::press_elsewhere`]).

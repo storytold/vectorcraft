@@ -182,6 +182,8 @@ pub struct Session {
     /// Pointer and key input that came while the tool computed an edit on another thread, each with
     /// its number and view, made in order once the edit is applied.
     held_input: std::collections::VecDeque<(u64, tooling::HeldInput, ViewInfo)>,
+    /// The pointer left after the held input, so replay ends each event's hover when the button is up.
+    hover_left_held: bool,
     /// The number the next pointer or key event handed to the session gets.
     input_count: u64,
     /// The number of the event whose handling started the edit the tool is computing.
@@ -296,7 +298,7 @@ pub struct Session {
     pub(crate) appearance_item_writes: u64,
     /// What the Eyedropper picked up last (`appearance.copyFrom`): an Alt-click with nothing
     /// selected puts it on the object clicked (#4382). Not saved.
-    pub(crate) eyedropper_sample: Option<Arc<vectorcraft_doc::Node>>,
+    pub(crate) eyedropper_sample: Option<cmd::appearance::Sample>,
     /// The last solid colour applied (the toolbar's Color button; `,` applies it again).
     pub last_solid: Color,
     /// The last gradient applied (the toolbar's Gradient button; `.` applies it again).
