@@ -110,8 +110,12 @@ elif name == "codesign":
                          "Authority=Developer ID Application: Generated Fixture (%s)\n"
                          "Timestamp=23 Nov 2026 at 17:00:00\nTeamIdentifier=%s\n" % (target, team, team))
 elif name == "xcrun":
-    if args[:2] == ["notarytool", "submit"]:
-        print(json.dumps({"id": "generated-id", "status": os.environ.get("SHIM_NOTARY", "Accepted")}))
+    if args[:2] in (["notarytool", "submit"], ["notarytool", "wait"]):
+        status = os.environ.get("SHIM_NOTARY_WAIT" if args[1] == "wait" else "SHIM_NOTARY", "Accepted")
+        answer = {"id": "generated-id"} if status != "no-response" else {}
+        if status not in ("no-response", "no-status"):
+            answer["status"] = status
+        print(json.dumps(answer) if status != "no-response" else "")
     elif args[:2] == ["stapler", "staple"]:
         (Path(args[2]) / "Contents/CodeResources").write_bytes(b"ticket")
     elif args[:2] == ["stapler", "validate"]:
@@ -416,10 +420,28 @@ class Sign(unittest.TestCase):
                 self.assert_refused_untouched(result)
                 self.assertNotIn("ditto", [call[0] for call in self.f.calls()], "refused before unpacking")
 
+    def test_an_id_without_a_verdict_waits_for_the_same_submission(self):
+        result = self.f.sign(SHIM_NOTARY="no-status")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertTrue(self.f.output.is_file())
+        calls = [call for call in self.f.calls() if call[:2] == ["xcrun", "notarytool"]]
+        self.assertEqual([call[2] for call in calls], ["submit", "wait"])
+        self.assertEqual(calls[1][3], "generated-id")
+
+    def test_no_verdict_or_id_publishes_nothing(self):
+        result = self.f.sign(SHIM_NOTARY="no-response")
+        self.assert_refused_untouched(result, signed=True)
+        calls = [call[:3] for call in self.f.calls()]
+        self.assertEqual(calls.count(["xcrun", "notarytool", "submit"]), 3)
+        self.assertNotIn(["xcrun", "stapler", "staple"], calls)
+
     def test_a_rejected_notarization_publishes_nothing_and_removes_the_keychain(self):
         result = self.f.sign(SHIM_NOTARY="Invalid")
         self.assert_refused_untouched(result, signed=True)
-        self.assertIn(["xcrun", "notarytool", "log"], [call[:3] for call in self.f.calls()])
+        calls = [call[:3] for call in self.f.calls()]
+        self.assertEqual(calls.count(["xcrun", "notarytool", "submit"]), 1)
+        self.assertNotIn(["xcrun", "notarytool", "wait"], calls)
+        self.assertIn(["xcrun", "notarytool", "log"], calls)
         self.assertNotIn(["xcrun", "stapler", "staple"], [call[:3] for call in self.f.calls()])
 
 
