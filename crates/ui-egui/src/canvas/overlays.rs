@@ -128,7 +128,8 @@ fn announce_grid_snap(ui: &egui::Ui, overlays: &[Overlay], in_gesture: bool) {
 
 /// Announces when a Rotate drag toggles between bounding-box-only mode and normal object rotation.
 fn announce_rotate_box_only(app: &VectorcraftApp, ui: &egui::Ui) {
-    let state = (app.session.tool_id() == "rotate" && tool_adapter::press_held(app)).then(|| app.session.tool_rotating_box_only());
+    let state =
+        (app.session.tool_id() == "rotate" && tool_adapter::press_held(app) && app.session.tool_busy()).then(|| app.session.tool_rotating_box_only());
     let id = ui.scope_id().with("rotate-box-only-feedback");
     let previous = ui.ctx().data_mut(|data| {
         let previous = data.get_temp::<Option<bool>>(id).flatten();

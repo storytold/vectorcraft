@@ -797,8 +797,16 @@ impl CanvasTool for SessionTool<'_> {
             _ if claim(&mut app, EngineKey::Home) => HOME_END,
             // The Extend Path tool's E cycles its shape with no drag running too.
             _ if claim(&mut app, EngineKey::Letter('e')) => LETTER_E,
-            // Rotate tool's mid-drag B toggles bounding-box-only rotation (including pre-threshold).
-            _ if claim(&mut app, EngineKey::Letter('b')) => LETTER_B,
+            // Rotate tool's mid-drag B toggles bounding-box-only rotation (including pre-threshold),
+            // and stays claimed in floating windows while B is held past mouse release.
+            _ if claim(&mut app, EngineKey::Letter('b'))
+                || (app.session.tool_id() == "rotate"
+                    && self.ctx.viewport_id() != egui::ViewportId::ROOT
+                    && rotate_b_from_drag(&self.ctx)
+                    && !floating_b_ended(&self.ctx)) =>
+            {
+                LETTER_B
+            }
             _ => &[],
         };
         let mut claims = ToolClaims::NONE.keys(keys);
@@ -891,7 +899,10 @@ impl CanvasTool for SessionTool<'_> {
                     // Rotate's mid-drag logical `Key::B` toggle (with repeat filtering) is handled in
                     // `note_rotate_box_toggle` for the main window and `note_floating_rotate_box_toggle`
                     // for floating document windows.
-                    if k == EngineKey::Letter('b') && self.app().session.tool_id() == "rotate" && press_held(&self.app()) {
+                    if k == EngineKey::Letter('b')
+                        && self.app().session.tool_id() == "rotate"
+                        && (press_held(&self.app()) || (self.ctx.viewport_id() != egui::ViewportId::ROOT && rotate_b_from_drag(&self.ctx)))
+                    {
                         return true;
                     }
                     // The canvas keeps a number key only plain, or for a gesture. With no gesture to constrain, or none
@@ -1628,6 +1639,18 @@ fn rotate_b_ids() -> (egui::Id, egui::Id, egui::Id, egui::Id, egui::Id) {
         egui::Id::unique("vectorcraft.rotate.box_toggle_after_release"),
         egui::Id::unique("vectorcraft.rotate.box_toggle_replay"),
     )
+}
+
+fn rotate_b_from_drag(ctx: &egui::Context) -> bool {
+    let (_, b_from_drag_id, ..) = rotate_b_ids();
+    ctx.data(|d| d.get_temp::<bool>(b_from_drag_id).unwrap_or(false))
+}
+
+fn floating_b_ended(ctx: &egui::Context) -> bool {
+    ctx.input(|i| i.events.iter().any(|e| matches!(e, egui::Event::WindowFocused(false))))
+        || craft::ui::runtime::keys::pass_events(ctx)
+            .iter()
+            .any(|(_, event)| matches!(event, egui::Event::Key { key: egui::Key::B, pressed: false, .. }))
 }
 
 /// Validates same-batch Rotate `B` state inside the canvas viewport's own pass so overlapping

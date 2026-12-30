@@ -807,10 +807,12 @@ fn rotate_tool_mid_drag_b_toggles_box_only_handles_repeat_and_alt_and_resets() {
     app_step(&mut app, vec![egui::Event::PointerMoved(moved)]);
     assert_eq!(node_geom(&app), rotated_bounds);
 
-    // 5. Canceling (Esc) restores both artwork and bounding-box snapshots with zero undo entry.
+    // 5. Canceling (Esc) restores both artwork and bounding-box snapshots with zero undo entry,
+    // and must not announce "Rotating object".
     app_step(&mut app, tap_b(egui::Key::B, egui::Modifiers::NONE));
     assert!((box_angle(&app) - orig_angle).abs() > 1.0);
-    app_step(&mut app, vec![esc.clone(), esc_up.clone()]);
+    let esc_out = app_step(&mut app, vec![esc.clone(), esc_up.clone()]);
+    assert!(!announced(&esc_out, "Rotating object"), "Esc canceling a box-only drag must not announce Rotating object");
     assert_eq!(node_geom(&app), orig_bounds);
     assert!((box_angle(&app) - orig_angle).abs() < 1e-6);
     assert_eq!(undo_len(&app), base_undo, "Esc adds no undo step");
@@ -896,4 +898,21 @@ fn rotate_tool_mid_drag_b_works_in_floating_document_window() {
     h.events_in(window, vec![key_b(true, false), key_b(false, false)]);
     assert_eq!(node_geom(&h.app), rotated_bounds, "second B press restores exact object rotation in floating window");
     h.events_in(window, vec![btn(moved, false)]);
+
+    // With hold_tool_keys off, holding B past mouse release in a floating window must keep Rotate
+    // active on repeated B presses, then allow idle B to choose Paintbrush once B is released.
+    h.app.run("edit.undo", json!({})).unwrap();
+    h.app.session.prefs.hold_tool_keys = false;
+    h.events_in(window, vec![egui::Event::PointerMoved(start), btn(start, true)]);
+    h.events_in(window, vec![egui::Event::PointerMoved(moved)]);
+    h.events_in(window, vec![key_b(true, false)]);
+    assert_eq!(node_geom(&h.app), orig_bounds, "box-only active before release");
+    h.events_in(window, vec![btn(moved, false)]);
+    h.events_in(window, vec![key_b(true, false)]);
+    h.events_in(window, vec![]);
+    assert_eq!(h.app.session.tool_id(), "rotate", "holding B past mouse release in floating window must stay on Rotate");
+    h.events_in(window, vec![key_b(false, false)]);
+    h.events_in(window, vec![key_b(true, false), key_b(false, false)]);
+    h.events_in(window, vec![]);
+    assert_eq!(h.app.session.tool_id(), "paintbrush", "idle B after releasing held B in floating window switches to Paintbrush");
 }
