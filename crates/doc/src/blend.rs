@@ -7,13 +7,14 @@
 //!   has an anchor at the same position round it ([`contours`]). An open subpath paired with a closed one is closed with a straight segment
 //!   between its ends and matched as a closed one; one that lies on a straight line runs along itself and
 //!   back, and so does one whose saved match did. A key that is a single point takes the other key's
-//!   open or closed state. Each
-//!   step is the canonical blend in normalised arc length, `F_t(u) = (1 - t)·A(u) + t·B(u)`, and
-//!   every cubic is the Hermite interpolant of `F` between two stations, so the steps follow the
-//!   curves rather than the way they were cut into anchors. Open contours of different counts take
-//!   the union of their anchor fractions, refined until the canonical handles follow the keys so a
-//!   step reaches them at `t -> 0`/`t -> 1`; equal-count open pairs keep index pairing, and closed
-//!   position matches and folds keep the plain Hermite limit. The
+//!   open or closed state. Only two open contours of different anchor counts that align by station
+//!   take the canonical blend in normalised arc length, `F_t(u) = (1 - t)·A(u) + t·B(u)`, every cubic
+//!   the Hermite interpolant of `F` between two stations, so the steps follow the curves rather than
+//!   the way they were cut into anchors; they take the union of the anchor fractions, refined until
+//!   the canonical handles follow the keys so a step reaches them at `t -> 0`/`t -> 1`. Every other
+//!   pair — a true corner, a point key, the same curve shifted, an equal-count open pair, a closed
+//!   position match or a fold — takes the plain control-point blend, which is exact at the keys and
+//!   rounds a corner. The
 //!   sharp corners an open subpath's ends open into are beveled where their miters would be long,
 //!   and width profiles and pen recordings follow the anchors between an open key and a closed
 //!   key with one subpath each.
