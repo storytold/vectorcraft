@@ -1017,10 +1017,11 @@ fn encode_carrying_at(
         &shown,
         hidden,
         || write_pages(cmd, &art, opts, p, &regions, hidden),
-        // On a knockout page the layers at 0% opacity are flattened too: they remove the art below them.
+        // In a knockout page the layers at 0% opacity are flattened too: they remove the art below them.
         |written| {
             let (_, options, ..) = written.as_ref().ok()?;
-            options.as_ref().map(|o| (o.line_art_ppi.min(o.gradient_ppi), !art.page_knockout))
+            let knocks = art.layers_in_knockout_page();
+            options.as_ref().map(|o| (o.line_art_ppi.min(o.gradient_ppi), !art.layers.iter().any(|l| knocks(l.id))))
         },
         |art| {
             let moved = moved_images(art, &set);

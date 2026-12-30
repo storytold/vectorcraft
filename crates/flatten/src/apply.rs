@@ -4769,8 +4769,9 @@ pub fn expand_tiles_noting(doc: &Document, o: &FlattenOptions) -> Result<Option<
     let colorize = |d: &Document, n: &Node| o.counts_colorize(d, n);
     let mut d = doc.clone();
     // A layer at 0% opacity draws nothing. Only a flattening for a file without transparency flattens its
-    // art, on a knockout page (`draws_unseen`).
-    let draws = |l: &Node| l.visible && (l.opacity > 0.0 || (o.no_transparency.is_some() && d.page_knockout));
+    // art, in a knockout page (`draws_unseen`).
+    let knocks = d.layers_in_knockout_page();
+    let draws = |l: &Node| l.visible && (l.opacity > 0.0 || (o.no_transparency.is_some() && knocks(l.id)));
     let shown = d.layers.iter().filter(|l| draws(l) && !matches!(l.kind, NodeKind::Layer { template: true, .. }));
     let layers: Vec<NodeId> = shown.map(|l| l.id).collect();
     let (mut changed, mut tiles) = (0, HashSet::new());
@@ -6101,10 +6102,11 @@ fn flatten_expanded_with(
 fn normalize_layer_transparency(d: &mut Document, o: &FlattenOptions) -> bool {
     let brushes = BrushLookup::default();
     let mut changed = false;
+    let knocks = d.layers_in_knockout_page();
     let mut layers = std::mem::take(&mut d.layers);
     for l in &mut layers {
         if o.no_transparency.is_some() {
-            if draws_unseen(l, d.page_knockout) {
+            if draws_unseen(l, knocks(l.id)) {
                 leave_out_unseen_art(Arc::make_mut(l));
                 changed = true;
                 continue;
@@ -6125,9 +6127,9 @@ fn normalize_layer_transparency(d: &mut Document, o: &FlattenOptions) -> bool {
 }
 
 /// Whether `l`, a layer at the top of the document, is visible at 0% opacity and its art changes nothing:
-/// on a knockout page (`page_knockout`) that art still removes what is below it.
-fn draws_unseen(l: &Node, page_knockout: bool) -> bool {
-    l.visible && !l.is_template() && l.opacity <= 0.0 && !page_knockout
+/// in a knockout page (`in_knockout_page`) that art still removes what is below it.
+fn draws_unseen(l: &Node, in_knockout_page: bool) -> bool {
+    l.visible && !l.is_template() && l.opacity <= 0.0 && !in_knockout_page
 }
 
 /// Take the art of `l`, a layer that [`draws_unseen`], out of it, with its transparency, fills, strokes and
@@ -8148,6 +8150,32 @@ mod tests {
             let found: Vec<Knockout> = copy.layers[0].children().unwrap().iter().map(|n| n.knockout).collect();
             assert_eq!((copy.page_knockout, found), (page_knockout, groups), "{mask_knockout:?}, {roots:?}");
         }
+    }
+
+    /// For a file without transparency, a layer at 0% opacity in a knockout page keeps its art, which
+    /// removes what is below it. The layer of an opacity mask that is being edited is not in that page and
+    /// loses its art.
+    #[test]
+    fn an_unseen_edited_mask_layer_loses_its_art_on_a_knockout_page() {
+        let mut d = Document::new(100.0, 100.0);
+        d.page_knockout = true;
+        let page = d.layers[0].id;
+        let mask = d.add_layer(Some("Mask"));
+        let [object, _] = [page, mask].map(|layer| {
+            let path = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(10.0, 10.0, 60.0, 60.0)), Appearance::default_art());
+            let id = d.insert(Some(layer), 0, path).unwrap();
+            d.node_mut(layer).unwrap().opacity = 0.0;
+            id
+        });
+        d.mask_edit = Some(vectorcraft_doc::MaskEdit { object, layer: mask });
+        let o = FlattenOptions { no_transparency: Some(BTreeSet::new()), ..Default::default() };
+        assert!(normalize_layer_transparency(&mut d, &o));
+        let paths = |layer: NodeId| {
+            let mut found = 0;
+            d.node(layer).unwrap().walk(&mut |n| found += usize::from(n.path_data().is_some()));
+            found
+        };
+        assert_eq!((paths(page), paths(mask)), (1, 0));
     }
 
     /// Two equal distorted Repeaters of `d`, and the number of generated objects that one of them takes.
