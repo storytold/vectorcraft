@@ -1558,6 +1558,13 @@ pub(super) fn legend_labels(n: &Node) -> Vec<&Node> {
     legend_in(n.children().map_or(&[], |c| c.as_slice()))
 }
 
+/// The value and category labels of graph `n`: the type in its Axes group, as [`own_labels`] finds them.
+pub(super) fn axis_labels(n: &Node) -> Vec<&Node> {
+    let axes = n.children().into_iter().flatten().filter(|c| is_axes_group(c));
+    let labels = axes.flat_map(|c| c.children().into_iter().flatten()).map(|t| t.as_ref());
+    labels.filter(|t| matches!(t.kind, NodeKind::Text(_))).collect()
+}
+
 /// The type in the Legend group among a graph's `children`.
 fn legend_in(children: &[Arc<Node>]) -> Vec<&Node> {
     children

@@ -32980,6 +32980,27 @@ fn a_thin_line_beside_filled_lines_keeps_its_own_color() {
     }
 }
 
+/// The overprint that the art shows on the outline of the bands alone stays, whatever the customizations say about the
+/// outline or the marks.
+#[test]
+fn bands_keep_the_drawn_overprint_of_their_outline_beside_a_thin_line() {
+    let style = LIVE_STYLE.replace("%_5 0 0 14 0 1 0", "%_7 0 0 14 1 1 1");
+    let line = "0 0 0 1 K\n1 w\n0 R\n110 120 m\n150 150 L\nS\n";
+    let whole = |color: &str| format!("%_{color} k\n%_0 0 0 1 K\n%_0 R\n%_0.25 w\n%_1 1 1 0 0 Gf\n%_1 Gp\n%_2 0 Gx\n%_GX\n");
+    let marks = |stroke: &str, on: u8| format!("%_0 0 0 1 k\n{stroke}%_1 {on} 1 0 0 Gf\n%_1 Gp\n%_6 0 Gx\n%_GX\n");
+    for (what, color, marks) in [
+        ("default bands", "0 0 0 1", marks("", 0)),
+        ("red bands", "0 1 1 0", marks("", 0)),
+        ("red bands beside a recorded stroke of the marks", "0 1 1 0", marks("%_1 0 0 0 K\n%_0 R\n%_3 w\n", 1)),
+    ] {
+        let band = format!("{color} k\n0 0 0 1 K\n0.25 w\n1 R\n{}B\n", rect_path(110.0, 120.0, 150.0, 128.0));
+        let art = [format!("{band}{line}%_5 1 0 0 Go\n"), format!("0 R\n{}", band_series(140.0))];
+        let text = customized(&(whole(color) + &marks), art).replace(LIVE_STYLE, &style);
+        let slot = one_live_graph_with_header(&text, "").series_paints[0].clone();
+        assert_eq!((slot.stroke_overprint, slot.band_overprint), (false, Some(true)), "{what}");
+    }
+}
+
 #[test]
 fn a_line_series_keeps_stroke_settings_without_a_recorded_color() {
     let line = "0 0 0 1 K\n1 w\n110 120 m\n150 150 L\nS\n%_5 1 0 0 Go\n";

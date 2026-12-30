@@ -11,7 +11,7 @@ use super::columns::{painted_box, without_guides};
 use super::designs::series_drawn_designs;
 use super::edit::{own_frame, put_plot, regenerate_detached};
 use super::generate::has_swatch;
-use super::series::legend_labels;
+use super::series::{axis_labels, legend_labels};
 use super::{Affine, Arc, Document, GraphDesign, GraphKind, Node, NodeKind, PathData, Point, Rect, draws_with, holds, placed, shapes};
 
 /// The most two coordinates of the same art differ after the graph that holds it was moved.
@@ -177,7 +177,7 @@ impl Refit {
         }
         let across = was.extras().graph.as_deref().is_some_and(|g| matches!(g.kind, GraphKind::Bar | GraphKind::StackedBar));
         let to_frame = own_frame(was);
-        let scale = legend_scale(was, &redrawn);
+        let scale = label_scale(was, &redrawn);
         let moves: Vec<Option<Affine>> = stored
             .iter()
             .zip(&drawn)
@@ -322,16 +322,17 @@ fn swatch_move(stored: &Mark, drawn: &Mark) -> Affine {
     }
 }
 
-/// The scale of graph `was`, whose art `redrawn` has as a redraw makes it, read from its first legend label. `None` when
-/// the graph is not scaled or has no legend.
-fn legend_scale(was: &Node, redrawn: &Node) -> Option<Affine> {
-    let linear = |n: &Node| {
-        legend_labels(n).into_iter().find_map(|label| match &label.kind {
+/// The scale of graph `was`, whose art `redrawn` has as a redraw makes it, read from its first legend label, or from the
+/// first label of its axes without a legend. `None` when the graph is not scaled or has no labels.
+fn label_scale(was: &Node, redrawn: &Node) -> Option<Affine> {
+    let linear = |labels: Vec<&Node>| {
+        labels.into_iter().find_map(|label| match &label.kind {
             NodeKind::Text(t) => Some(t.xf.with_translation(Vec2::ZERO)),
             _ => None,
         })
     };
-    let (stored, drawn) = linear(was).zip(linear(redrawn))?;
+    let of_legend = linear(legend_labels(was)).zip(linear(legend_labels(redrawn)));
+    let (stored, drawn) = of_legend.or_else(|| linear(axis_labels(was)).zip(linear(axis_labels(redrawn))))?;
     if drawn.determinant() == 0.0 {
         return None;
     }

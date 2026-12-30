@@ -15754,9 +15754,9 @@ fn let_init(body: &[u8], name: &str, before: usize) -> Option<(Option<(String, u
         let n0 = if is_mut { skip_ws(body, start + 3) } else { start };
         let n1 = n0 + body[n0..].iter().take_while(|&&c| is_ident(c) || c >= 0x80).count();
         if conditional_let(body, at) {
-            // `if let` and `while let` bind the pattern's names inside their body only, and a `let` in
-            // the guard of a match arm inside the body of the arm.
-            if binders.condition_scope(at).is_some_and(|(open, close)| open < before && before < close)
+            // `if let` and `while let` bind the pattern's names in the conditions after them and inside their
+            // body only, and a `let` in the guard of a match arm inside the body of the arm.
+            if binders.condition_names(at).is_some_and(|(open, close)| open < before && before < close)
                 && !words(body, name.as_bytes(), n0, let_pattern_end(body, n0)).is_empty()
             {
                 found = Some((None, at));

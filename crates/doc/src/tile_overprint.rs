@@ -4,6 +4,7 @@
 //! objects of a tile keep covering one another. Art has one overprint setting for each paint, so a
 //! paint is marked to overprint only where that leaves the tile's own colors as they are.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use craft_geom::Rect;
@@ -189,20 +190,23 @@ fn overprint_art(n: &mut Node, under: &mut Vec<ComparedPaint>) {
             if let Some(frame) = t.type_path_paint.as_deref_mut() {
                 overprint_items(&mut frame.items, b, under, false);
             }
-            // The paints of the runs, without those that the run before has too.
+            // The different paints of the runs. The run before often has the same.
             let mut own: Vec<(Paint, bool)> = vec![];
+            let mut seen = HashSet::new();
             let (mut last_fill, mut last_stroke) = (None, None);
             for style in t.runs.iter_mut().map(|r| &mut r.style) {
                 let (fills, strokes) = (!style.fill.is_none(), style.has_stroke());
-                style.overprint_fill |= fills && overprints_over(&style.fill, b, under);
-                style.overprint_stroke |= strokes && overprints_over(&style.stroke, b, under) && (!fills || hides(&style.stroke, &style.fill));
-                if fills && last_fill.as_ref() != Some(&style.fill) {
-                    own.push((style.fill.clone(), false));
-                    last_fill = Some(style.fill.clone());
-                }
-                if strokes && last_stroke.as_ref() != Some(&style.stroke) {
-                    own.push((style.stroke.clone(), true));
-                    last_stroke = Some(style.stroke.clone());
+                // Letters can reach over those of an earlier run, and the runs have one box together.
+                let overprints = |paint: &Paint| overprints_over(paint, b, under) && own.iter().all(|(earlier, _)| hides(paint, earlier));
+                style.overprint_fill |= fills && overprints(&style.fill);
+                style.overprint_stroke |= strokes && overprints(&style.stroke) && (!fills || hides(&style.stroke, &style.fill));
+                for (drawn, paint, stroke, last) in [(fills, &style.fill, false, &mut last_fill), (strokes, &style.stroke, true, &mut last_stroke)] {
+                    if drawn && last.as_ref() != Some(paint) {
+                        if seen.insert((stroke, format!("{paint:?}"))) {
+                            own.push((paint.clone(), stroke));
+                        }
+                        *last = Some(paint.clone());
+                    }
                 }
             }
             under.extend(own.into_iter().map(|(paint, stroke)| ComparedPaint { bounds: b, color: flat_color(&paint), stroke }));
@@ -424,6 +428,34 @@ mod tests {
         let NodeKind::Text(text) = &children[0].kind else { panic!("expected clipping text") };
         assert!(text.type_path_paint.as_ref().unwrap().stroke().unwrap().overprint);
         assert!(!children[1].appearance.fill().unwrap().overprint);
+    }
+
+    /// Letters in another color than those of an earlier run of one type object knock out, since they can overlap. Letters
+    /// that look the same over them overprint.
+    #[test]
+    fn letters_over_another_color_of_their_type_object_knock_out() {
+        let [cyan, magenta, blue] = [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0]].map(|[c, m]| Paint::solid(Color::cmyk(c, m, 0.0, 0.0)));
+        let filled = |paint: &Paint| CharStyle { size: 5.0, fill: paint.clone(), ..CharStyle::default() };
+        let stroked = |paint: &Paint| CharStyle { stroke: paint.clone(), stroke_width: 0.5, ..filled(&Paint::None) };
+        for (second, overprints) in [
+            (filled(&magenta), [false, false]),
+            (filled(&cyan), [true, false]),
+            (filled(&blue), [true, false]),
+            (stroked(&magenta), [false, false]),
+            (stroked(&blue), [false, true]),
+        ] {
+            let what = format!("{:?} and {:?}", second.fill, second.stroke);
+            let mut text = TextObject::point(craft_geom::Point::new(10.0, 20.0), "A", filled(&cyan));
+            text.runs.push(crate::TextRun::new("B", CharStyle { tracking: -900.0, ..second }));
+            let art = Node::new(NodeId(0), NodeKind::Text(Box::new(text)));
+            let def = PatternDef { tile: Rect::new(0.0, 0.0, 40.0, 40.0), ..PatternDef::new("Tile", vec![Arc::new(art.clone())]) };
+            let f = FillLayer { overprint: true, ..FillLayer::new(crate::pattern::pattern_paint("Tile")) };
+            let (tile, knocks_out) = printed_tile(&f, &def, vec![art]);
+            let NodeKind::Text(text) = &tile[0].kind else { panic!("expected type") };
+            let marked: Vec<[bool; 2]> = text.runs.iter().map(|r| [r.style.overprint_fill, r.style.overprint_stroke]).collect();
+            assert_eq!(marked, [[true, false], overprints], "{what}");
+            assert_eq!(knocks_out, overprints == [false, false], "{what}");
+        }
     }
 
     /// Tile art keeps its own overprint settings past the paint limit.
