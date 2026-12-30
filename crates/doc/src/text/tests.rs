@@ -2626,6 +2626,27 @@ fn taking_an_even_scale_keeps_the_turn_and_the_measured_box() {
     }
 }
 
+/// Area type that takes a scale keeps the lines its file laid it out in, with and without tab stops
+/// in its story, and type edited since it was read doesn't get them back.
+#[test]
+fn area_type_that_takes_a_scale_keeps_the_lines_of_its_file() {
+    let frame = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 40.0));
+    let mut text = TextObject::point(Point::ZERO, "Some words", CharStyle { size: 1.2, ..Default::default() });
+    text.kind = TextKind::Area { frame };
+    text.para.space_after = 0.5;
+    text.xf = Affine::scale(10.0);
+    text.keep_source_lines(vec![5, 10], vec![]);
+    for (tabbed, interval) in [(false, None), (true, Some(10.0 * DEFAULT_TAB_INTERVAL))] {
+        let mut large = text.clone();
+        assert!(large.take_scale(10.0, tabbed));
+        assert_eq!((large.para.space_after, large.para.default_tab_interval), (5.0, interval));
+        assert_eq!(large.source_lines_in_use().map(|lines| lines.ends.as_slice()), Some([5, 10].as_slice()), "tabbed: {tabbed}");
+    }
+    text.runs[0].text.push('s');
+    assert!(text.take_scale(10.0, false));
+    assert_eq!(text.source_lines_in_use(), None);
+}
+
 /// Type whose size or tab stop would be past the range of a document keeps its scale in the matrix.
 #[test]
 fn type_that_cannot_take_a_scale_stays_as_it_is() {

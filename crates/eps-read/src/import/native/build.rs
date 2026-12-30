@@ -1121,12 +1121,7 @@ pub(super) fn build_weighing(
         // A style's swatch link takes the room that the type left.
         texts.note_paints_left_out(&mut notes);
         doc.para_styles = texts.paragraph_style_defs(scale, &own_scales, unlinked, symbols_own_size).into();
-        if unlinked != 1.0 {
-            for style in doc.char_styles.iter_mut().chain(doc.para_styles.iter_mut()) {
-                tidy_style_lengths(&mut style.attrs);
-                tidy_style_lengths(&mut style.char_attrs);
-            }
-        }
+        tidy_scaled_styles(&mut doc, unlinked);
     }
     // Once the page has had its say (an envelope may get its drawn art and hidden type back), the
     // assets follow the live envelopes left, and their type. Other steps take objects out (a blank
@@ -1141,6 +1136,19 @@ pub(super) fn build_weighing(
     // The page may have given the artboard after the reader centered the drawing area.
     doc.recenter_canvas();
     Ok((doc, notes))
+}
+
+/// The text styles of `doc`, defined at `scale` ([`unlinked_scale`]), without the noise of the
+/// multiplication in their lengths ([`tidy_style_lengths`]). Styles at the data's own size stay as
+/// they were read.
+fn tidy_scaled_styles(doc: &mut Document, scale: f64) {
+    if scale == 1.0 {
+        return;
+    }
+    for style in doc.char_styles.iter_mut().chain(doc.para_styles.iter_mut()) {
+        tidy_style_lengths(&mut style.attrs);
+        tidy_style_lengths(&mut style.char_attrs);
+    }
 }
 
 /// What the reader keeps beside the document that the steps of its blends need.
@@ -7035,6 +7043,48 @@ mod candidate_tests {
         ] {
             assert!((points - want.0).abs() < 1e-9 && (scale - want.1).abs() < 1e-9, "type {what}: {points} at {scale}");
         }
+    }
+
+    /// Character and paragraph styles that a scale enlarged lose the noise of the multiplication, the
+    /// character attributes of a paragraph style too. Styles at the data's own size stay as read.
+    #[test]
+    fn enlarged_text_styles_have_no_noise_in_their_lengths() {
+        let noisy = 1.1 * 3.0;
+        for (scale, want) in [(3.0, 3.3), (1.0, noisy)] {
+            let attrs = |key: &str| serde_json::Map::from_iter([(key.to_string(), serde_json::json!(noisy))]);
+            let mut body = vectorcraft_doc::TextStyleDef::new("Body", attrs("left_indent"));
+            body.char_attrs = attrs("size");
+            let mut doc = Document::new(100.0, 100.0);
+            doc.char_styles = vec![vectorcraft_doc::TextStyleDef::new("Large", attrs("size"))].into();
+            doc.para_styles = vec![body].into();
+            tidy_scaled_styles(&mut doc, scale);
+            let (large, body) = (&doc.char_styles[0], &doc.para_styles[0]);
+            let lengths = [&large.attrs["size"], &body.attrs["left_indent"], &body.char_attrs["size"]].map(|v| v.as_f64());
+            assert_eq!(lengths, [Some(want); 3], "{scale}");
+        }
+    }
+
+    /// All type of a thread gets the same distance between its implicit tab stops when one of its
+    /// frames has a tab. Type in no thread that has one keeps the standard distance.
+    #[test]
+    fn a_tab_in_one_frame_scales_the_tab_distance_of_its_whole_thread() {
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.layers[0].id;
+        let [with_tab, threaded, single] = ["A\ttab", "without", "alone"].map(|words| {
+            let id = doc.alloc_id();
+            let style = vectorcraft_doc::CharStyle { size: 3.0, ..Default::default() };
+            let mut text = TextObject::point(craft_geom::Point::ZERO, words, style);
+            text.xf = Affine::scale(10.0);
+            doc.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+            id
+        });
+        doc.text_threads.push(vec![with_tab, threaded]);
+        // Before the scale the matrices enlarged no area.
+        let areas = HashMap::from([with_tab, threaded, single].map(|id| (id, 1.0)));
+        let enlarged = enlarged_type(&doc, 10.0, &areas);
+        let interval = |id: NodeId| enlarged.get(&id).map(|t| (t.runs[0].style.size, t.para.default_tab_interval));
+        let wider = Some(10.0 * vectorcraft_doc::text::DEFAULT_TAB_INTERVAL);
+        assert_eq!([with_tab, threaded, single].map(interval), [Some((30.0, wider)), Some((30.0, wider)), Some((30.0, None))]);
     }
 
     /// Layers, opacity masks, graphic styles and symbols read in the units of a page scaled up to

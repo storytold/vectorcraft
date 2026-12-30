@@ -121,6 +121,10 @@ impl TextObject {
             }
         }
         grown.set_paragraph_styles(paragraphs);
+        // The hash that keeps the file's lines in use covers the paragraphs, which were just replaced.
+        if self.source_lines_in_use().is_some() {
+            grown.renew_source_lines();
+        }
         let mut kept = grown.clone();
         kept.keep_type_values_in_range();
         if kept != grown {
@@ -239,8 +243,8 @@ impl TextObject {
             TextKind::Point => {}
         }
         // The type and its frame grew together: its lines are the same.
-        if breaks_as_in_file && let Some(inputs) = self.line_break_inputs() {
-            self.source_lines.iter_mut().for_each(|lines| lines.inputs = inputs);
+        if breaks_as_in_file {
+            self.renew_source_lines();
         }
         if spaced_as_in_file {
             self.renew_source_spacing();

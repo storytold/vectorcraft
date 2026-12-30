@@ -3884,6 +3884,27 @@ mod tests {
         }
     }
 
+    /// The lengths of a text style lose the noise of a multiplication, those of its hyphenation zone and
+    /// tab stops too, and its other numbers stay as they are.
+    #[test]
+    fn the_lengths_of_a_scaled_text_style_have_no_noise() {
+        let noisy = 1.1 * 3.0;
+        assert_ne!(noisy, 3.3);
+        let style = |length: f64| {
+            serde_json::json!({
+                "size": length, "leading": length, "baseline_shift": length, "stroke_width": length,
+                "left_indent": length, "right_indent": length, "first_line_indent": length,
+                "space_before": length, "space_after": length,
+                "hyphenation": {"zone": length, "hyphen_limit": 3},
+                "tabs": [{"position": length, "align_on": "."}, {"position": 36.0}],
+                "tracking": noisy, "font_family": "Any"
+            })
+        };
+        let mut attrs = style(noisy);
+        tidy_style_lengths(attrs.as_object_mut().unwrap());
+        assert_eq!(attrs, style(3.3));
+    }
+
     /// The records of a text document's font list that name one font share the widths the file's
     /// page gives it and the face they resolve to, however many there are: 20,000 records of a font
     /// whose page gives 4,096 characters hold one copy of those widths, and resolve once. A record
