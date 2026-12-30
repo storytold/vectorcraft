@@ -1063,6 +1063,60 @@ fn expand_info_measures_the_gradient_on_each_painted_piece() {
     }
 }
 
+/// `object.expand.info` goes by the fills of the pieces a painted effect returns, whatever fill the
+/// object has of its own: a gradient or a pattern that only a piece has is reported, and a gradient of
+/// the object that no piece keeps is not, nor one that stays because the effect fails. Expand with only
+/// Fill on changes the object in the same cases. An effect on the fill leaves Object nothing to expand,
+/// so the menu item is on when a piece has such a fill.
+#[test]
+fn expand_info_goes_by_the_fills_of_the_painted_pieces() {
+    use vectorcraft_color::{Gradient, GradientPaint};
+    let gradient = serde_json::to_value(Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())))).unwrap();
+    let pattern = serde_json::to_value(Paint::Pattern { pattern: "Tiles".into(), xf: craft_geom::Affine::IDENTITY }).unwrap();
+    let mut gone = solid("#00ff00");
+    gone["swatch"] = json!("Not a swatch");
+    // Whether the object has a gradient fill, the fills of the second piece, and the `fill` and `gradient` reported.
+    let cases = [
+        ("solid", false, solid("#0000ff"), (false, false)),
+        ("pattern", false, pattern, (true, false)),
+        ("gradient", false, gradient, (true, true)),
+        ("replaced", true, solid("#0000ff"), (false, false)),
+        ("failed", true, gone, (false, false)),
+    ];
+    for (name, own_gradient, second, (fill, gradient)) in cases {
+        for on_fill in [false, true] {
+            let what = format!("{name}, on_fill {on_fill}");
+            let mut s = session();
+            let id = rect(&mut s, 10.0, "#ff0000");
+            // A plain path, as Object expands a live rectangle.
+            s.edit("Set up", |d, _| {
+                if let vectorcraft_doc::NodeKind::Path { live, .. } = &mut d.node_mut(id).unwrap().kind {
+                    *live = None;
+                }
+                Ok(())
+            })
+            .unwrap();
+            let tile = rect(&mut s, 300.0, "#00ff00");
+            run(&mut s, "object.pattern.make", json!({"ids": [tile.0], "name": "Tiles", "edit": false}));
+            if own_gradient {
+                run(&mut s, "paint.setFill", json!({"ids": [id.0], "gradient": {"kind": "linear"}}));
+            }
+            let out = json!({"objects": [{"path": square_at(40.0), "fills": [solid("#00ff00")]}, {"path": square_at(100.0), "fills": [second]}]});
+            let plugin = format!("test.engine.infofills.{name}");
+            install_wat(&mut s, &tpl::returning(&painting(&plugin, true), &out.to_string()));
+            let item = if on_fill { json!(node(&s, id).appearance.items.iter().position(|i| i.is_fill()).unwrap()) } else { Value::Null };
+            run(&mut s, "effect.apply", json!({"ids": [id.0], "effect": format!("plugin.{plugin}"), "item": item}));
+            run(&mut s, "select.set", json!({"ids": [id.0]}));
+            let info = run(&mut s, "object.expand.info", json!({}));
+            assert_eq!((&info["fill"], &info["gradient"]), (&json!(fill), &json!(gradient)), "{what}");
+            assert_eq!(info["object"], json!(!on_fill), "{what}");
+            assert_eq!(crate::cmd::expand::has_expandable(&s), fill || !on_fill, "{what}");
+            let only_fill = s.execute("object.expand", &json!({"object": false, "fill": true, "stroke": false}));
+            assert_eq!(only_fill.is_ok(), fill, "{what}: {only_fill:?}");
+        }
+    }
+}
+
 /// Object › Expand of a pattern fill works piece by piece: a piece that keeps the pattern has its
 /// tiles expanded, and a piece with a paint of its own keeps that paint.
 #[test]
