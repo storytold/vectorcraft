@@ -2491,9 +2491,10 @@ const ANCHOR_STATION_TOL: f64 = 1e-5;
 /// and lose that anchor.
 const STATION_MERGE: f64 = 2.0 * ANCHOR_STATION_TOL * (1.0 - 1e-12);
 
-/// Refined stations dedup at the FULL merge width, not [`STATION_MERGE`]: two stations closer
-/// than twice the snap tolerance can both land within the snap radius of one anchor, which would
-/// make `align_anchors` emit a duplicate. Clustering keeps the inward margin; refinement must not.
+/// A refined midpoint is dropped when it sits within this of a station already kept: two stations
+/// closer than twice the snap tolerance can both land within the snap radius of one anchor, which
+/// would make `align_anchors` emit a duplicate. The pair's own stations are never dropped;
+/// clustering keeps the inward margin.
 const REFINE_DEDUP: f64 = 2.0 * ANCHOR_STATION_TOL;
 
 /// The fractions along two open contours where both need an anchor: the union of their own, clustered
@@ -2655,13 +2656,24 @@ fn refine_stations(a: &SubPath, b: &SubPath, mut stations: Vec<f64>) -> Vec<f64>
         }
         added.retain(|&m| m > ANCHOR_STATION_TOL && m < 1.0 - ANCHOR_STATION_TOL);
         added.sort_by(f64::total_cmp);
-        added.dedup_by(|x, y| (*x - *y).abs() <= REFINE_DEDUP);
-        if added.is_empty() || stations.len() + added.len() > limit {
+        // Never drop one of the pair's own stations: each may be the only station that lands on a
+        // key's anchor, and `align_anchors` keeps an original anchor only through its station. Drop
+        // a new midpoint that sits within the snap width of one already kept instead, which is what
+        // would make `align_anchors` emit the same anchor twice.
+        let mut kept = stations.clone();
+        for &m in &added {
+            let after = kept.partition_point(|&x| x < m);
+            let near = kept.get(after).is_some_and(|&n| n - m <= REFINE_DEDUP)
+                || after.checked_sub(1).and_then(|i| kept.get(i)).is_some_and(|&p| m - p <= REFINE_DEDUP);
+            if !near {
+                kept.push(m);
+            }
+        }
+        if kept.len() == stations.len() || kept.len() > limit {
             break;
         }
-        stations.extend(added);
-        stations.sort_by(f64::total_cmp);
-        stations.dedup_by(|x, y| (*x - *y).abs() <= REFINE_DEDUP);
+        kept.sort_by(f64::total_cmp);
+        stations = kept;
     }
     stations
 }
@@ -9836,6 +9848,25 @@ mod tests {
         assert!(paired.stations.is_some(), "the counts differ, so the pair still aligns");
         assert_eq!(sa.anchors.len(), sb.anchors.len());
         assert!(sa.anchors.len() <= 7, "refinement grew the pair to {} anchors", sa.anchors.len());
+    }
+
+    /// Refinement drops a new midpoint that would collide with a station already kept, but never one
+    /// of the pair's own stations: each may be the only station that lands on a key's anchor
+    /// (#12166 review).
+    #[test]
+    fn refinement_keeps_the_pairs_own_stations() {
+        let at = |p: (f64, f64)| Point::new(p.0, p.1);
+        let anc = |p: (f64, f64), i: (f64, f64), o: (f64, f64)| Anchor { p: at(p), h_in: at(i), h_out: at(o), kind: AnchorKind::Smooth };
+        let cubic =
+            PathData::single(SubPath::new(vec![anc((0.0, 0.0), (0.0, 0.0), (0.0, 100.0)), anc((100.0, 0.0), (100.0, 100.0), (100.0, 0.0))], false));
+        let line = PathData::single(SubPath::polyline(&[at((0.0, 0.0)), at((50.0, 0.0)), at((100.0, 0.0))], false));
+        // Two own stations inside the dedup band: close enough to merge, far enough apart for
+        // `common_stations` to keep both.
+        let gap = 2.0 * ANCHOR_STATION_TOL * (1.0 - 1e-13);
+        let own = [0.0, 0.5 - gap / 2.0, 0.5 + gap / 2.0, 1.0];
+        let got = refine_stations(&cubic.subpaths[0], &line.subpaths[0], own.to_vec());
+        assert!(got.iter().any(|&s| s == own[1]), "the first own station survived: {got:?}");
+        assert!(got.iter().any(|&s| s == own[2]), "the second own station survived: {got:?}");
     }
 
     /// A step next to a key approaches that key at both ends (#12166 review): refining the stations
