@@ -2184,7 +2184,14 @@ pub(crate) fn recent_colors(app: &VectorcraftApp, ui: &mut Ui, per_row: Option<u
                 _ => {}
             }
         }
-        ui.ctx().data_mut(|d| d.insert_temp(press_id, pressed_on));
+        // The id can change with the document, so a pass without a press leaves nothing under it.
+        ui.ctx().data_mut(|d| {
+            if pressed_on.is_some() {
+                d.insert_temp(press_id, pressed_on);
+            } else {
+                d.remove::<Option<(Option<u64>, usize, Color)>>(press_id);
+            }
+        });
     }
     // The stored color of the cell clicked, in its own model: colors in two models can draw alike.
     picked.and_then(|i| stored.get(i).copied())

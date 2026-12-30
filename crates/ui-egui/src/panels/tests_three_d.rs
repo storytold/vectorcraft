@@ -1801,6 +1801,12 @@ fn the_lighting_widget_drags_a_light_in_one_undo_step() {
     fixture.click(&at);
     assert_eq!(merged_light(&app.borrow()), start);
     assert_eq!(undo_len(&app.borrow()), history, "the undone step stays undone");
+    // A press held past the longest click follows a movement smaller than the click's slop. It is not the second press
+    // of a double click.
+    fixture.advance(1.0).idle(1);
+    let (_, at) = light(&fixture, 1);
+    fixture.drag_slowly_at(at.center(), egui::vec2(2.0, 0.0));
+    assert_ne!(merged_light(&app.borrow()), start);
 }
 
 /// A press on a light selects it in the list without an undo step, and the button beside Add Light and Delete Light

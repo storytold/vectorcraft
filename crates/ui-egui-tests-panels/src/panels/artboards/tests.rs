@@ -183,6 +183,18 @@ fn a_row_click_counts_by_where_the_pointer_went_before_the_release() {
     assert_eq!(tool_and_row(&panel), ("selection", 1), "the pointer moved away and back before the release");
 }
 
+/// With the preference on, a slow click on a row chooses the Artboard tool as a short one does.
+#[test]
+fn the_click_preference_takes_a_slow_click() {
+    let mut panel = click_panel(3, true);
+    panel.press("Artboard 2");
+    panel.advance(MAX_CLICK_TIME * 2.0);
+    panel.frame();
+    panel.release();
+    assert_eq!(tool_and_row(&panel), ("artboard", 1));
+    assert_eq!(board_names(&panel.app()), ["Artboard 1", "Artboard 2", "Artboard 3"], "the row was not dragged");
+}
+
 /// With the preference on, what is not a plain click on an unlocked artboard's row keeps the tool: a locked artboard's
 /// row, a row's lock and options icons, a right-click, an arrow key, a drag of a row, a click with Alt held and a press
 /// that Escape cancels.
@@ -232,12 +244,6 @@ fn the_click_preference_leaves_other_row_gestures_alone() {
         panel.frame();
         assert_eq!(tool_and_row(&panel), ("selection", 1), "{cancel:?} cancels the press");
     }
-
-    let mut panel = click_panel(3, true);
-    panel.press("Artboard 2");
-    panel.advance(MAX_CLICK_TIME * 2.0);
-    panel.release();
-    assert_eq!(tool_and_row(&panel), ("selection", 1), "a row held until the list drags it is no click");
 
     let mut panel = click_panel(3, true);
     panel.secondary_click("Artboard 2");

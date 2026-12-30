@@ -85,6 +85,34 @@ pub(crate) struct StrokePanel {
     editor_gesture: FieldGesture,
     /// The arrow scale gesture's starting target and targeting state.
     scale_gesture: FieldGesture,
+    /// The starting target and targeting state of the panel's weight field.
+    weight_gesture: FieldGesture,
+    /// The same of the weight field in the Control bar.
+    bar_weight_gesture: FieldGesture,
+    /// The same of the weight field in the Properties panel.
+    properties_weight_gesture: FieldGesture,
+}
+
+impl StrokePanel {
+    /// The gesture of the weight field at `place`.
+    fn weight_gesture(&mut self, place: WeightPlace) -> &mut FieldGesture {
+        match place {
+            WeightPlace::Panel => &mut self.weight_gesture,
+            WeightPlace::Bar => &mut self.bar_weight_gesture,
+            WeightPlace::Properties => &mut self.properties_weight_gesture,
+        }
+    }
+}
+
+/// Where a weight field shows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum WeightPlace {
+    /// The Stroke panel, or its body in a pop-up, whose gestures [`PopupView`] holds.
+    Panel,
+    /// The Control bar.
+    Bar,
+    /// The Properties panel.
+    Properties,
 }
 
 /// The Stroke panel's settings in a pop-up ([`super::popup_view`]), with the gestures of the fields drawn there: the
@@ -94,6 +122,7 @@ pub(crate) struct PopupView {
     hide_options: bool,
     editor_gesture: FieldGesture,
     scale_gesture: FieldGesture,
+    weight_gesture: FieldGesture,
 }
 
 impl PopupView {
@@ -102,6 +131,7 @@ impl PopupView {
         std::mem::swap(&mut self.hide_options, &mut panel.hide_options);
         std::mem::swap(&mut self.editor_gesture, &mut panel.editor_gesture);
         std::mem::swap(&mut self.scale_gesture, &mut panel.scale_gesture);
+        std::mem::swap(&mut self.weight_gesture, &mut panel.weight_gesture);
     }
 }
 
@@ -661,10 +691,16 @@ pub(crate) fn apply_weight(app: &mut VectorcraftApp, out: &NumberOutput, target:
 }
 
 /// The weight field in a row labelled `label` with the side label `side`: the field response and the output of
-/// the number field when the row's body ran.
-fn weight_row(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, side: SideLabel, weight: Option<f64>) -> Inner<Response, NumberOutput> {
-    let key = ui.scope_id().with(("stroke-weight-target", label));
-    let mut gesture = ui.data(|data| data.get_temp::<FieldGesture>(key)).unwrap_or_default();
+/// the number field when the row's body ran. The field's gesture is the one kept for `place`.
+fn weight_row(
+    app: &mut VectorcraftApp,
+    ui: &mut Ui,
+    label: &'static str,
+    side: SideLabel,
+    weight: Option<f64>,
+    place: WeightPlace,
+) -> Inner<Response, NumberOutput> {
+    let mut gesture = app.ui.stroke_panel.weight_gesture(place).clone();
     let target = gesture_target(&mut gesture, edit_target(app, ui.ctx()));
     let field = Field::new(label).side(side).id_salt("weight").sizing(Sizing::Content).show(ui, |ui, _| weight_number(app, weight, &target).show(ui));
     if let Some(out) = &field.inner
@@ -674,7 +710,7 @@ fn weight_row(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, side: 
         remember_weight_target(&mut gesture, &target, &out.edit.events, edit_target(app, ui.ctx()));
     }
     if !ui.is_sizing_pass() && !craft::ui::runtime::measure::active(ui.ctx()) {
-        ui.data_mut(|data| data.insert_temp(key, gesture));
+        *app.ui.stroke_panel.weight_gesture(place) = gesture;
     }
     field
 }
@@ -709,7 +745,8 @@ pub(super) fn properties_link_field(app: &mut VectorcraftApp, ui: &mut Ui, label
 
 fn link_field_for(app: &mut VectorcraftApp, ui: &mut Ui, label: &'static str, weight: Option<f64>, properties: bool) -> bool {
     let side = SideLabel::new().scrub(true).link().role(FieldLabelRole::Describes).tooltip(TooltipSpec::new(tl!("Stroke options")));
-    let field = weight_row(app, ui, label, side, weight);
+    let place = if properties { WeightPlace::Properties } else { WeightPlace::Bar };
+    let field = weight_row(app, ui, label, side, weight, place);
     let mut open = if properties { app.ui.properties_panel.stroke_popover_open } else { app.ui.bar_popovers.stroke };
     if let Some(out) = field.inner {
         open ^= out.link;
@@ -791,7 +828,7 @@ fn rows(app: &mut VectorcraftApp, ui: &mut Ui) {
     let st = current_stroke(app);
     let mixed = stroke_mixed(app, ui.ctx());
     let weight = shown_weight(app, st.as_ref(), &mixed);
-    dimmed(ui, on, |ui| weight_row(app, ui, tl!("Weight"), SideLabel::new().scrub(true), weight));
+    dimmed(ui, on, |ui| weight_row(app, ui, tl!("Weight"), SideLabel::new().scrub(true), weight, WeightPlace::Panel));
     let mut target = edit_target(app, ui.ctx());
     if app.ui.stroke_panel.hide_options {
         app.ui.stroke_panel.editor_gesture.held = None;
@@ -1461,6 +1498,23 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The gesture of a weight field stays with the panel that shows it. Its ids can change with the document, so
+    /// nothing is kept under them.
+    #[test]
+    fn a_weight_field_keeps_its_gesture_out_of_the_memory_by_id() {
+        let (app, _) = profiled_line(None);
+        let mut panel = crate::tests::panel_harness::Panel::new(app, |app, ui| {
+            let stroke = current_stroke(app);
+            let weight = shown_weight(app, stroke.as_ref(), &stroke_mixed(app, ui.ctx()));
+            properties_link_field(app, ui, "Stroke", weight);
+        });
+        panel.wheel_field("Weight", 1);
+        assert_eq!(panel.ctx().data(|data| data.count::<FieldGesture>()), 0);
+        let app = panel.app();
+        assert!(app.ui.stroke_panel.properties_weight_gesture.held.is_some(), "the wheel run's target is kept");
+        assert!(app.ui.stroke_panel.weight_gesture.held.is_none() && app.ui.stroke_panel.bar_weight_gesture.held.is_none());
     }
 
     #[test]

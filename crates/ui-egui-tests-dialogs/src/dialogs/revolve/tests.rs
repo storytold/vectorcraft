@@ -540,6 +540,22 @@ fn the_track_cube_turns_the_classic_effects_live_in_one_undo_step() {
     assert_eq!(doc(&h), before);
 }
 
+/// A press on the cube held past the longest click turns the object by a movement smaller than the click's slop. One
+/// that stays still turns nothing.
+#[test]
+fn a_slow_small_drag_turns_the_track_cube() {
+    for (by, turns) in [(egui::Vec2::ZERO, false), (vec2(2.0, 0.0), true)] {
+        let mut h = drawn(SQUARE, CLASSIC_ROTATE);
+        h.set("__page", json!("rotation"));
+        let angles = |h: &ThreeD| ["rotationX", "rotationY", "rotationZ"].map(|k| number(h, k));
+        let start = angles(&h);
+        let at = h.target("Track cube").center();
+        h.fixture.drag_slowly_at(at, by);
+        h.settle();
+        assert_eq!(angles(&h) != start, turns, "moved by {by:?}");
+    }
+}
+
 #[test]
 fn an_automated_bevel_choice_enables_its_controls() {
     for effect in [EXTRUDE, CLASSIC_EXTRUDE] {
