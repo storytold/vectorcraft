@@ -50,8 +50,9 @@ impl Default for Options {
     }
 }
 
-/// Document identity, revision, output, artboard scope, resolution threshold, and stroke trimming for output warnings.
-type ReportKey = (u64, u64, usize, Option<usize>, bool, u64, Option<u64>);
+/// Document identity, revision, output, artboard scope, resolution threshold, stroke trimming for output warnings, and
+/// the paper of a document never set up for the print output.
+type ReportKey = (u64, u64, usize, Option<usize>, bool, u64, Option<u64>, Option<crate::caches::FirstPaper>);
 
 /// The last report and what it was made for.
 #[derive(Clone, Debug, Default)]
@@ -73,7 +74,8 @@ fn cached(app: &mut VectorcraftApp, ui: &Ui, force: bool) -> Cache {
     let board = (o.active_only && !saved_print).then(|| app.view().map_or(0, |v| v.artboard));
     let trim =
         (o.output == 1 || o.output == 0 && st.doc.color_mode == vectorcraft_doc::ColorMode::Cmyk).then(vectorcraft_render::effects::stroke::trim_key);
-    let key = Some((uid, revision, o.output, board, saved_print, o.min_ppi.to_bits(), trim));
+    let paper = if o.output == 1 { crate::caches::first_paper(&app.session, &st.doc) } else { None };
+    let key = Some((uid, revision, o.output, board, saved_print, o.min_ppi.to_bits(), trim, paper));
     let now = clock(ui.ctx());
     let c = &app.ui.preflight_panel.cache;
     let due = force || c.key != key || now - c.at >= RECHECK;

@@ -37,7 +37,7 @@ use super::artboards;
 use super::grid::pref_color;
 use super::outline::OVERLAY_MAX_ANCHORS;
 use crate::VectorcraftApp;
-use crate::caches::PrintTilingInputs;
+use crate::caches::{PrintTilingInputs, first_paper};
 use crate::doc_windows::Win;
 
 #[cfg(test)]
@@ -367,11 +367,7 @@ pub(crate) fn marks_in(app: &mut VectorcraftApp, view: &CanvasView, win: Win) ->
             vectorcraft_text::shared_layout_inputs(),
         ];
         let key = (key, stamp, inputs);
-        // Printing another document can change the paper without a revision of this one.
-        let first_paper = st.doc.print_setup.is_none().then(|| {
-            let set = app.session.first_print_settings();
-            (set.media, set.width, set.height)
-        });
+        let first_paper = first_paper(&app.session, &st.doc);
         let same_inputs = |kept: &PrintTilingInputs| kept.key == key && kept.first_paper == first_paper;
         let kept = app.canvas.print_tiling.as_mut().filter(|(kept, _)| same_inputs(kept)).and_then(|(kept, pages)| {
             let reads = reads_revision();

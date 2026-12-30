@@ -65,4 +65,9 @@ fn the_canvas_tiles_follow_the_paper_of_a_first_print() {
     assert_eq!(page_width(&mut app), 842.0, "A4");
     app.session.prefs.last_print_paper = [("media".to_string(), json!("legal"))].into_iter().collect();
     assert_eq!(page_width(&mut app), 1008.0, "Legal");
+    for height in [500.0, 700.0] {
+        let custom = json!({"media": "custom", "width": 300.0, "height": height});
+        app.session.prefs.last_print_paper = custom.as_object().unwrap().clone();
+        assert_eq!(page_width(&mut app), height, "a custom paper of another size");
+    }
 }

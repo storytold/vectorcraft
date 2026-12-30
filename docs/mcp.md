@@ -24672,7 +24672,7 @@ and `layout.imageable` records the unprintable edges (`[left, top, right, bottom
 or null when the margin applies). Preview artwork and marks use this same paper. `print.setup {settings?}` saves the
 settings with the document (one undo step, kept in the native file as `print_setup`) and keeps their paper (`media`,
 `width`, `height`) in the preferences. A document never set up is on that paper, in the Print dialog, in these commands
-and in Print Tiling; with none kept it is on A4 where the system's region is metric and on Letter elsewhere. Both other
+and in Print Tiling; with no valid paper kept it is on A4 where the system's region is metric and on Letter elsewhere. Both other
 commands start from the saved settings, or from a print preset's with `preset` (see Print presets), with `settings`
 over them (`null` keeps a value). `list_commands` with filter `print.setup` documents every field:
 

@@ -569,8 +569,9 @@ fn a_saved_setup_and_the_paper_kept_last_win_over_the_regions() {
         assert_eq!(s.first_print_settings().media, vectorcraft_pdf::Media::A4, "{kept}");
     }
     // The settings saved with a document stay, whatever is kept.
-    s.prefs.last_print_paper.clear();
+    s.execute("print.setup", &json!({"settings": {"media": "tabloid"}})).unwrap();
     s.execute("document.activate", &json!({"index": 0})).unwrap();
+    assert_eq!(s.first_print_settings().media, vectorcraft_pdf::Media::Tabloid);
     assert_eq!(s.execute("print.setup", &json!({})).unwrap()["settings"]["media"], "legal");
 }
 
