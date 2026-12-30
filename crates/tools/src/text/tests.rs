@@ -895,6 +895,69 @@ fn an_overset_caret_hides_at_the_offset_after_a_soft_return() {
     assert!(shows_text_caret(&tool, &c), "Left restores visibility");
 }
 
+/// #16833: a soft-return boundary remains visible when the story has another frame.
+#[test]
+fn the_caret_after_a_soft_return_stays_visible_before_the_next_frame() {
+    let text = "Visible\u{2028}";
+    let (mut d, id, mut tool) = one_line_area(text);
+    let laid = vectorcraft_text::layout(FontDb::global(), text_mut(&mut d, id));
+    let after = text.len();
+    assert!(laid.overflow, "setup: the soft-return continuation does not fit");
+    assert_eq!(laid.lines.len(), 1);
+    assert_eq!(laid.lines[0].end, after);
+
+    let (sel, p) = (Selection::default(), paint());
+    {
+        let c = cx(&d, &sel, &p);
+        tool.start_editing(id, after);
+        assert!(!shows_text_caret(&tool, &c), "the last frame has no visible continuation");
+    }
+
+    let layer = d.layers[0].id;
+    let next = d.alloc_id();
+    let mut t = TextObject::point(Point::new(300.0, 100.0), "Overset", CharStyle { size: 20.0, ..Default::default() });
+    t.kind = area_kind(200.0, 500.0);
+    d.insert(Some(layer), 0, Node::new(next, NodeKind::Text(Box::new(t)))).unwrap();
+    d.text_threads.push(vec![id, next]);
+    assert_eq!(d.story_of(id), vec![id, next]);
+    let c = cx(&d, &sel, &p);
+    tool.start_editing(id, "Visible".len());
+    tool.key(&c, ToolKey::Right, Mods::default());
+    assert_eq!(tool.sel(), (after, after));
+    assert!(shows_text_caret(&tool, &c), "the boundary before a following frame remains visible");
+}
+
+/// #16833: a visible empty continuation line has a caret, even if a later paragraph is overset.
+#[test]
+fn a_placed_empty_soft_return_continuation_keeps_its_caret() {
+    let text = "Visible\u{2028}\nOverset";
+    let (mut d, id, mut tool) = editing(text);
+    let t = text_mut(&mut d, id);
+    t.xf = craft_geom::Affine::IDENTITY;
+    t.kind = area_kind(200.0, 500.0);
+    let full = vectorcraft_text::layout(FontDb::global(), t);
+    assert_eq!(full.lines.len(), 3, "setup: all three lines fit");
+    let bottom = |i: usize| full.lines[i].baseline + full.lines[i].descent;
+    t.kind = area_kind(200.0, (bottom(1) + bottom(2)) * 0.5);
+    let visible = vectorcraft_text::layout(FontDb::global(), t);
+    let at = "Visible\u{2028}".len();
+    assert!(visible.overflow, "setup: the third line is overset");
+    assert_eq!(visible.lines.len(), 2);
+    assert_eq!((visible.lines[1].start, visible.lines[1].end), (at, at));
+    assert_eq!(visible.line_of(at), 1);
+
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    tool.start_editing(id, at);
+    assert!(shows_text_caret(&tool, &c), "the empty line is still visible");
+    tool.key(&c, ToolKey::Right, Mods::default());
+    assert_eq!(tool.sel(), (at + 1, at + 1));
+    assert!(!shows_text_caret(&tool, &c), "the next paragraph is overset");
+    tool.key(&c, ToolKey::Left, Mods::default());
+    assert_eq!(tool.sel(), (at, at));
+    assert!(shows_text_caret(&tool, &c), "Left restores the caret on the empty line");
+}
+
 /// #16833: a missing empty last paragraph is beyond the frame even without the overflow flag.
 #[test]
 fn a_return_at_the_end_of_a_full_unthreaded_frame_hides_the_caret() {

@@ -802,7 +802,11 @@ impl Tool for TypeTool {
             let Some(line) = lay.lines.last() else { return lay.overflow };
             if lay.overflow {
                 // A soft return is part of its line; the caret just after it belongs to the next line.
-                return at > line.end || (at == line.end && text.get(..line.end).is_some_and(|before| before.ends_with('\u{2028}')));
+                return at > line.end
+                    || (line.start < line.end
+                        && at == line.end
+                        && text.get(..line.end).is_some_and(|before| before.ends_with('\u{2028}'))
+                        && cx.doc.story_of(id).last() == Some(&id));
             }
             // The empty paragraph after a final return can have no line without setting overflow.
             // Only the last frame of a story can have this terminal overset caret.
