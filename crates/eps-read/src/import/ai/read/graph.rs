@@ -51,8 +51,8 @@ use super::{Affine, AppearanceItem, BlendMode, Global, Node, NodeId, NodeKind, P
 use crate::ai_graph::{
     BandForm, CATEGORIES, DrawnPaint, Edges, LEGEND, Line, MAX_CUSTOMIZATIONS, NEAR_DEFAULT, Overprints, PerKind, Plot, SeriesForm, SeriesInks,
     SeriesMarks, SeriesStroke, UNCLIPPED, VALUES, axis_edges, axis_rows, axis_stroke, cmyk_default, columns_per_series, copies_in_own_paint,
-    design_of, drawn_styles, draws_any, draws_design, draws_lines, edges_drawn, edges_without_axis, framed_by, keep_band_fill, masked, members,
-    pie_layout, place_as_kept, stroke_shows,
+    default_series_fill, design_of, drawn_styles, draws_any, draws_design, draws_lines, edges_drawn, edges_without_axis, framed_by, keep_band_fill,
+    masked, members, pie_layout, place_as_kept, stroke_shows,
 };
 use crate::ai_ops::in_mode;
 
@@ -1030,8 +1030,42 @@ struct Parts {
     thin_line: bool,
 }
 
-/// Each series' paint and which of its parts show it, read from its group (`tags`), which holds paths only, one at
-/// least, that a graph draws again in the paint it keeps for the series ([`SeriesMarks::add`], [`SeriesMarks::paint`]).
+/// The paint a CMYK document's file shows for a series taken for its default one ([`cmyk_default`]) without being equal
+/// to it: another CMYK profile gives such inks, and so does a mix set by hand.
+#[derive(Clone, Debug, Default)]
+struct NearDefault {
+    /// Of the marks and bands.
+    fill: Option<Paint>,
+    /// Of the stroke of the lines.
+    line: Option<Paint>,
+}
+
+impl NearDefault {
+    /// Of series `series`, whose marks and bands are filled with `fill` and whose lines are stroked with `line`.
+    fn of(series: usize, fill: Option<Paint>, line: Option<Paint>) -> Self {
+        let near = |paint: &Paint| !default_series_fill(series, paint, Some(0.0));
+        Self { fill: fill.filter(near), line: line.filter(near) }
+    }
+
+    /// Keep these inks in `slot` where the customizations gave the series no paint. The line keeps the width it has by
+    /// default. A thin line beside bands (`bands`) stays the default one: the records can't tell its stroke from one of
+    /// the marks, and bands without a fill of their own take its color.
+    fn keep(self, slot: &mut SeriesPaint, bands: bool) {
+        if slot.stroke.is_some() {
+            return;
+        }
+        if slot.fill.is_none() && slot.band_fill.is_none() {
+            slot.fill = self.fill;
+        }
+        if !bands {
+            slot.stroke = self.line;
+        }
+    }
+}
+
+/// Each series' paint, which of its parts show it and the inks near its default ones, read from its group (`tags`),
+/// which holds paths only, one at least, that a graph draws again in the paint it keeps for the series
+/// ([`SeriesMarks::add`], [`SeriesMarks::paint`]).
 /// Gradients placed alike on each path are one ([`SeriesInks`]).
 /// `drawn` tells how each series is drawn. The outline of its bands gives no stroke. A series drawn as lines whose lines,
 /// if any, and marks have the strokes the graph draws by default, and a
@@ -1040,7 +1074,7 @@ struct Parts {
 /// line of a series of marks alone empty. Bands in a fill of their own keep it ([`keep_band_fill`]). In a CMYK
 /// document's file the marks of a series in the default strokes keep no fill
 /// either when it is the CMYK equivalent of the default color, or shows near it beside a line or a band
-/// ([`cmyk_default`]).
+/// ([`cmyk_default`]): [`NearDefault`] has it then.
 /// A series drawn with a graph design (`design`) has a group for
 /// each copy of it, which gives no paint, beside its lines and bands or its flat columns; with copies
 /// alone it keeps no paint but such an empty line. `None` when the graph would draw the paths otherwise, the group, its own appearance or a member is
@@ -1053,11 +1087,11 @@ fn series_paints<'a>(
     drawn: &dyn Fn(usize) -> Drawn<'a>,
     cmyk: bool,
     file_unit: f64,
-) -> Option<Vec<(SeriesPaint, Parts)>> {
-    let mut paints = vec![(SeriesPaint::default(), Parts::default()); tags.len()];
+) -> Option<Vec<(SeriesPaint, (Parts, NearDefault))>> {
+    let mut paints = vec![(SeriesPaint::default(), (Parts::default(), NearDefault::default())); tags.len()];
     for group in art.children().into_iter().flatten() {
         let Some(series) = tags.get(&group.id).and_then(|i| usize::try_from(*i).ok()) else { continue };
-        let Some((slot, parts)) = paints.get_mut(series) else { continue };
+        let Some((slot, (parts, near))) = paints.get_mut(series) else { continue };
         (as_drawn(group) && *group.appearance == Appearance::default()).then_some(())?;
         let Drawn { line, bands, design, painted, under } = drawn(series);
         let members = group.children().map_or(&[][..], |c| c.as_slice());
@@ -1081,17 +1115,19 @@ fn series_paints<'a>(
             marks.add(p, filled, outline)?;
         }
         *parts = Parts { band: marks.has_bands(), mark: marks.has_marks(), line: false, thin_line: bands.is_some() && marks.has_lines() };
-        *slot = drawn_slot(series, &marks, &inks, cmyk)?;
+        (*slot, *near) = drawn_slot(series, &marks, &inks, cmyk)?;
     }
     Some(paints)
 }
 
-/// What a series keeps from the art drawn as `marks` with the gradients `inks` ([`series_paints`]).
-fn drawn_slot(series: usize, marks: &SeriesMarks, inks: &SeriesInks, cmyk: bool) -> Option<SeriesPaint> {
+/// What a series keeps from the art drawn as `marks` with the gradients `inks` ([`series_paints`]), and its inks taken for
+/// the default ones.
+fn drawn_slot(series: usize, marks: &SeriesMarks, inks: &SeriesInks, cmyk: bool) -> Option<(SeriesPaint, NearDefault)> {
     let Overprints { fill: fill_overprint, stroke: stroke_overprint, band: band_overprint } = marks.overprints()?;
     let DrawnPaint { fill, band_fill, stroke } = marks.paint(series)?;
     let fill_unit_box = inks.fill_unit_box() && matches!(fill, Some(Paint::Gradient(_)));
     let mut slot = SeriesPaint { fill, fill_unit_box, fill_overprint, stroke_overprint, band_overprint, ..SeriesPaint::default() };
+    let mut near = NearDefault::default();
     (slot.stroke, slot.stroke_width, slot.stroke_style) = match stroke {
         // Marks alone without a stroke have the graph's own strokes too.
         SeriesStroke::Default => {
@@ -1102,7 +1138,10 @@ fn drawn_slot(series: usize, marks: &SeriesMarks, inks: &SeriesInks, cmyk: bool)
             let own = |fill: &Paint| {
                 if marks.has_lines() || marks.has_bands() { cmyk_default(series, fill, NEAR_DEFAULT) } else { *fill == default() }
             };
-            slot.fill = slot.fill.filter(|fill| !(cmyk && own(fill)));
+            if cmyk {
+                let fill = slot.fill.take_if(|fill| own(fill));
+                near = NearDefault::of(series, fill, marks.line_paint());
+            }
             (None, None, None)
         }
         SeriesStroke::All((paint, width, style)) => (Some(paint), Some(width), style),
@@ -1115,7 +1154,7 @@ fn drawn_slot(series: usize, marks: &SeriesMarks, inks: &SeriesInks, cmyk: bool)
     if let Some(band) = band_fill {
         keep_band_fill(&mut slot, (band, false), !marks.has_lines());
     }
-    Some(slot)
+    Some((slot, near))
 }
 
 /// Keep an empty stroke for each series of graph `spec` drawn as lines whose group in `art` (`tags`) shows only marks
@@ -1323,7 +1362,8 @@ impl<'a> Reader<'a> {
                 Drawn { line, bands, design: name.is_some(), painted, under: under.map(|d| d.art.as_ref()) }
             };
             let Some(paints) = series_paints(art, &tags, &drawn, self.cmyk_header, file_unit) else { return false };
-            let (paints, mut parts): (Vec<SeriesPaint>, Vec<Parts>) = paints.into_iter().unzip();
+            let (paints, shown): (Vec<SeriesPaint>, Vec<(Parts, NearDefault)>) = paints.into_iter().unzip();
+            let (mut parts, near): (Vec<Parts>, Vec<NearDefault>) = shown.into_iter().unzip();
             spec.series_paints = paints;
             keep_empty_lines(&mut spec, art, &tags, &mut parts);
             spec.placed = Some(placed);
@@ -1345,6 +1385,9 @@ impl<'a> Reader<'a> {
                 let mut inks = FileInks { names: &mut self.names, spots: &mut self.spots, patterns, painted_patterns, pattern_unread: false };
                 r.paints.keep(&mut spec, &parts, self.cmyk_header, &mut inks);
                 pattern_unread = inks.pattern_unread;
+            }
+            for ((slot, near), parts) in spec.series_paints.iter_mut().zip(near).zip(&parts) {
+                near.keep(slot, parts.band);
             }
             place_series_gradients(art, &tags, &spec.series_paints);
             tag_series(art, &tags, &|s| draws_design(&spec, s));
@@ -1850,6 +1893,29 @@ mod tests {
             ("a miter limit of 4", StrokeLayer { miter_limit: 4.0, ..outline }, true),
         ] {
             assert_eq!(series_paints(&stroked_marks(&[Some(style)]), &tags, true, true).is_some(), held, "{what}");
+        }
+    }
+
+    /// Inks near the default color go into what the records leave without paint: nothing beside a stroke that they give,
+    /// no fill beside a fill of the bands, and no stroke for a thin line beside bands.
+    #[test]
+    fn inks_near_the_default_color_are_kept_where_the_records_give_no_paint() {
+        let [fill, line, red] = [[0.5, 0.0, 0.0], [0.0, 0.5, 0.0], [1.0, 0.0, 0.0]].map(|[r, g, b]| Paint::solid(Color::rgb(r, g, b)));
+        let none = SeriesPaint::default;
+        let both = SeriesPaint { fill: Some(fill.clone()), stroke: Some(line.clone()), ..none() };
+        let stroked = SeriesPaint { stroke: Some(red.clone()), ..none() };
+        let filled = SeriesPaint { fill: Some(red.clone()), ..none() };
+        let band_filled = SeriesPaint { band_fill: Some(red.clone()), ..none() };
+        for (what, records, bands, want) in [
+            ("no paint", none(), false, both),
+            ("no paint, beside bands", none(), true, SeriesPaint { fill: Some(fill.clone()), ..none() }),
+            ("a stroke", stroked.clone(), false, stroked),
+            ("a fill", filled.clone(), false, SeriesPaint { stroke: Some(line.clone()), ..filled }),
+            ("a fill of the bands", band_filled.clone(), true, band_filled),
+        ] {
+            let mut slot = records;
+            NearDefault { fill: Some(fill.clone()), line: Some(line.clone()) }.keep(&mut slot, bands);
+            assert_eq!(slot, want, "{what}");
         }
     }
 

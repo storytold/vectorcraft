@@ -1929,7 +1929,7 @@ pub(crate) struct Imported {
     /// had before.
     pub redrawn_symbols: BTreeMap<String, Arc<Node>>,
     /// The names of the patterns added to the document.
-    added_patterns: BTreeSet<String>,
+    pub added_patterns: BTreeSet<String>,
     /// The names of the graph designs added to the document.
     pub added_designs: BTreeSet<String>,
     /// The global and spot colors that took the document's color (merged).
@@ -2114,24 +2114,10 @@ impl Imported {
         names
     }
 
-    /// Redraw graphs in added tiles with the designs whose wrap or retained art changed.
+    /// Redraw graphs in added tiles with the designs whose wrap or retained art changed. The tiles keep the
+    /// rectangles they were copied with.
     fn redraw_added_patterns(&self, d: &mut Document) {
-        if self.kept_designs.is_empty() {
-            return;
-        }
-        for i in 0..d.patterns.len() {
-            if self.added_patterns.contains(&d.patterns[i].name) {
-                let mut art = d.patterns[i].art.clone();
-                for node in &mut art {
-                    if !crate::cmd::graph::drawn_designs(node).is_disjoint(&self.kept_designs) {
-                        crate::cmd::graph::redraw_detached(d, Arc::make_mut(node), &self.kept_designs);
-                    }
-                }
-                if art != d.patterns[i].art {
-                    d.patterns[i].art = art;
-                }
-            }
-        }
+        crate::cmd::graph::redraw_patterns_with_designs(d, &self.kept_designs, |p| self.added_patterns.contains(&p.name));
     }
 
     /// Give the reply `out` of a command that adds resources from a library the warnings of the import.
@@ -3199,7 +3185,9 @@ impl Clipboard {
 
     /// Compare candidates with one incoming tile, drawing each comparison form only once. A tile with the incoming art
     /// as it was copied is the same only when its graphs draw with the same designs here
-    /// ([`Self::draws_alike`]).
+    /// ([`Self::draws_alike`]). With Size Tile to Art on, a tile whose graphs are drawn again with this document's
+    /// designs is found by its art when the document has fitted it to that art. One that still has another
+    /// rectangle than the incoming tile, as a pasted tile does, isn't the same.
     fn pattern_matcher<'a>(
         &'a self,
         d: &'a Document,
@@ -3211,12 +3199,17 @@ impl Clipboard {
         let alike = OnceCell::new();
         let redrawn = [OnceCell::new(), OnceCell::new()];
         move |ours| {
-            let bare = |p: &PatternDef| PatternDef { name: String::new(), art: vec![], ..p.clone() };
+            let bare = |p: &PatternDef| {
+                let tile = if p.size_tile_to_art { theirs.tile } else { p.tile };
+                PatternDef { name: String::new(), tile, art: vec![], ..p.clone() }
+            };
             if bare(ours) != bare(theirs) {
                 return false;
             }
-            let ours = all_as_copied(d, &ours.art);
-            if same_art(&out.relink, &ours, &theirs.art) && *alike.get_or_init(|| self.draws_alike(d, &incoming, same_doc, out)) {
+            let def = ours;
+            let same_tile = def.tile == theirs.tile;
+            let ours = all_as_copied(d, &def.art);
+            if same_tile && same_art(&out.relink, &ours, &theirs.art) && *alike.get_or_init(|| self.draws_alike(d, &incoming, same_doc, out)) {
                 return true;
             }
             let ours = Arc::new(Node::group(vectorcraft_doc::NodeId(0), ours));
@@ -3225,7 +3218,7 @@ impl Clipboard {
                     .get_or_init(|| self.redrawn_art(d, &incoming, same_doc, out, as_drawn))
                     .as_ref()
                     .is_some_and(|art| same_symbol_art(&out.relink, &ours, &incoming, Some(art)))
-            })
+            }) && (same_tile || crate::cmd::graph::tile_fits_art(d, def))
         }
     }
 
