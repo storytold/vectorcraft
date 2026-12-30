@@ -15,6 +15,35 @@ fn session() -> (Session, u64) {
     (s, id)
 }
 
+/// While an opacity mask is edited, the editing layer neither prints nor counts as art that prints: a
+/// mask shape far left of the masked object moves no page, and the job has the same objects as after the
+/// edit.
+#[test]
+fn the_layer_of_an_edited_mask_does_not_print() {
+    let (mut s, masked) = session();
+    let mask = s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 50, "height": 50})).unwrap()["id"].clone();
+    s.execute("paint.setFill", &json!({"color": "#ffffff", "ids": [mask]})).unwrap();
+    s.execute("print.setup", &json!({"settings": {"artboards": "ignore", "scaling": "tileFull", "autoRotate": false}})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [masked, mask]})).unwrap();
+    s.execute("transparency.editOpacityMask", &json!({"id": masked})).unwrap();
+    s.execute("shape.ellipse", &json!({"x": -300, "y": 20, "width": 40, "height": 40})).unwrap();
+    assert!(s.doc().unwrap().doc.mask_edit.is_some());
+
+    // The object starts at 10, with half of its stroke left of that.
+    let near = |at: &Value| (at.as_f64().unwrap() - 10.0).abs() < 2.0;
+    let preview = s.execute("print.preview", &json!({})).unwrap();
+    assert!(near(&preview["sheets"][0]["area"][0]), "the preview: {}", preview["sheets"][0]);
+    let tiling = s.execute("print.tiling", &json!({})).unwrap();
+    assert!(near(&tiling["pages"][0]["page"][0]), "the pages on the canvas: {}", tiling["pages"][0]);
+    let placed = s.execute("print.tiling.set", &json!({"origin": [20, 20]})).unwrap();
+    assert!(near(&placed["tileOrigin"]["x"]), "10 pt from the printed area: {placed}");
+
+    let objects = |s: &mut Session| vectorcraft_pdf::import(&print(s, json!({})).0).unwrap().node_count();
+    let while_edited = objects(&mut s);
+    s.execute("transparency.stopEditingOpacityMask", &json!({})).unwrap();
+    assert_eq!(objects(&mut s), while_edited);
+}
+
 #[test]
 fn a_hidden_symbol_root_recovers_its_printed_link_and_warns_until_it_can() {
     use crate::tests_links::{Folder, RED, open, place, png, save, session, write};

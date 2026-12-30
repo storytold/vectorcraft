@@ -24327,6 +24327,7 @@ Screens doesn't write EPS.
 checks the active document without editing it or writing an export. Defaults: PDF, 300 ppi
 (96 ppi for Screen), all artboards. Indices are zero based. Print uses the saved Print settings
 with the requested artboards, including page scaling. PDF and Screen check visible art on those artboards.
+The temporary layer of symbol or opacity mask editing is not checked, since no output has it.
 For Print, set `savedPrintScope: true` and omit `artboards` to use the saved Print Artboards mode, including Ignore Artboards.
 That explicit scope reports `savedPrintScope: true` and the printed artboard indices in `artboards`, or `null` when artboards are ignored.
 
@@ -26517,7 +26518,8 @@ settings of its own, such as a new document or an opened PDF or SVG. `print.prev
 scale, the `transform` from the document onto the page (pt, y down), the document `area` it prints, its `trim` box on the page
 and, with copies per sheet, each copy's artboard on the page (`copies`) and its offset from the first copy in page
 points (`copyOffsets`), plus `tiles`, the `inks` of a separation and `warnings`. The option notes use `format`, which
-defaults to `pdf` and also accepts `postscript`.
+defaults to `pdf` and also accepts `postscript`. The preview, the job and the pages of `print.tiling` leave out the
+temporary layer of symbol or opacity mask editing, as an export does.
 `file.print {settings?, path?, format?}` writes the job as PDF or PostScript (one page per sheet, tile, ink and copy).
 An explicit format overrides the default, which is PostScript for a `.ps` path and PDF otherwise. Without a path,
 headless output returns `dataBase64`. With `maxPages`, the job is composed only when it

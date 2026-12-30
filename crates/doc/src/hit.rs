@@ -1799,12 +1799,16 @@ impl AroundHidden {
         };
         let nodes = lineage(doc, hidden).unwrap_or_default();
         let holders = nodes.split_last().map_or(&[][..], |(_, holders)| holders);
-        // A pattern being edited is drawn without the page, and the art of an opacity mask being
-        // edited apart from it.
-        let in_mask = doc.mask_edit.is_some_and(|m| holders.first().is_some_and(|n| n.id == m.layer));
-        let mut knockout = doc.page_knockout && doc.pattern_edit.is_none() && !in_mask;
+        let mut knockout = doc.in_knockout_page(hidden);
+        // Art that is edited apart from the page erases nothing on it.
         if knockout {
-            knock_out(&doc.layers, 0);
+            let edited = doc.layers_edited_apart();
+            let apart = |l: &Node| edited.contains(&Some(l.id));
+            match only {
+                Some(chain) if !chain.first().is_some_and(|l| apart(l)) => knock_out(&[], 0),
+                Some(_) => {}
+                None => doc.layers.split(|l| apart(l)).for_each(|layers| knock_out(layers, 0)),
+            }
         }
         for (i, n) in holders.iter().enumerate() {
             if only.is_some_and(|chain| chain.get(i).is_none_or(|c| c.id != n.id)) {

@@ -152,9 +152,11 @@ impl TypeOutliner {
         let page = Use { on_page: true, ..Use::default() };
         let threads = doc.text_threads.clone();
         self.layers(doc, &threads, page);
+        // Read while the document still has its layers, which tell the one that is edited apart from the page.
+        let knocks_out: Vec<bool> = doc.layers.iter().map(|layer| doc.in_knockout_page(layer.id)).collect();
         let mut layers = std::mem::take(&mut doc.layers);
-        for layer in &mut layers {
-            let used = Use { hidden: !layer.visible, knocks_out: doc.page_knockout, ..page };
+        for (layer, knocks_out) in layers.iter_mut().zip(knocks_out) {
+            let used = Use { hidden: !layer.visible, knocks_out, ..page };
             self.masks(doc, layer, used);
         }
         doc.layers = layers;

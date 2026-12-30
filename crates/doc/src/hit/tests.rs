@@ -4172,6 +4172,28 @@ fn art_that_shows_what_is_below_it_hides_nothing() {
     }
 }
 
+/// The art of an opacity mask that is being edited is drawn apart from a knockout page, so a translucent
+/// object of it does not erase the page's art below it. On the page it does.
+#[test]
+fn the_art_of_an_edited_mask_erases_nothing_on_a_knockout_page() {
+    let mut d = Document::new(200.0, 200.0);
+    let page = d.layers[0].id;
+    let [under, over, mask] = std::array::from_fn(|_| d.alloc_id());
+    let square = |id| Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default_art());
+    d.insert(Some(page), 0, square(under)).unwrap();
+    d.insert(None, 1, Node::layer(mask, "Mask", crate::LayerColor::Preset(1))).unwrap();
+    d.insert(Some(mask), 0, Node { opacity: 0.5, ..square(over) }).unwrap();
+    d.page_knockout = true;
+    let p = Point::new(50.0, 50.0);
+    let hides = |d: &Document| {
+        let found = hit_test_hiding_art(d, under, p, SELECTING, &|id| id == under).map(|h| h.leaf);
+        (found, still_hides(d, over, under, p, SELECTING))
+    };
+    assert_eq!(hides(&d), (Some(over), true), "a layer of the page");
+    d.mask_edit = Some(crate::MaskEdit { object: under, layer: mask });
+    assert_eq!(hides(&d), (None, false), "the layer of the mask");
+}
+
 /// In a knockout group each element erases what the elements below it drew, so it hides them whatever
 /// its own opacity and blend mode. Its fill's opacity counts, and so does its own where its opacity and
 /// mask define its knockout shape. An object below the group still shows through a translucent element.
@@ -4214,6 +4236,8 @@ fn an_element_of_a_knockout_group_hides_the_elements_below_it() {
     d.page_knockout = true;
     assert!(hides(&d, inner) && hides(&d, under), "a knockout page");
     d.pattern_edit = Some(crate::PatternEdit { pattern: "Dots".into(), layer, original: None });
+    assert!(hides(&d, inner), "without its definition, the layer of a pattern is one of the page");
+    d.patterns.push(crate::PatternDef::new("Dots", vec![]));
     assert!(!hides(&d, inner), "a pattern being edited is drawn without the page");
     d.pattern_edit = None;
     d.mask_edit = Some(crate::MaskEdit { object: under, layer });
