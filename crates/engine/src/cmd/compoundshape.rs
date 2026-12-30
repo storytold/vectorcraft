@@ -370,7 +370,8 @@ fn expand_shapes(s: &mut Session) -> Result<Value> {
             made.push(n.id);
             items.push((*id, vec![n]));
         }
-        d.insert_beside(items, true)?;
+        // The box of a compound shape holds all its members, also what they cut away.
+        d.keep_envelope_sources(&shapes, |d| d.insert_beside(items, true))?;
         sel.set(made.iter().copied());
         Ok(made)
     })?;

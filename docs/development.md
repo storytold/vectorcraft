@@ -813,6 +813,12 @@ A document opens without a value that this version cannot read, and a warning sa
 
 When nothing the user can see is lost, or another command warned already, write `// test-lint: allow <rule> <reason>` on the line above.
 
+### Art that replaces an object in an envelope
+
+An envelope maps its contents from their box, so art with other bounds than the object it replaces gets another place and size, and so does the other art in the envelope. `Document::keep_envelope_sources` runs an edit and gives the envelopes around the replaced objects the box they had.
+
+`kept-box` reads the commands of `crates/engine`. It reports `s.edit(…)`, `s.edit_keeping_template_sources(…)` and `s.edit_with_placed_backdrops(…)` in a function whose name has the word `expand`, `outline`, `outlines`, `rasterize` or `flatten`, when neither the function nor a function of the same file that the edit calls uses `keep_envelope_sources`, `keep_envelope_sources_each` or `keep_envelope_source`. The rule does not check which objects are given, and it does not find a command with another kind of name. When the edit leaves the bounds of the object as they are, or a function in another file keeps the box, write `// test-lint: allow kept-box <reason>` on the line above.
+
 ### Methods that code has to go through
 
 `shared-method` reports code that does by itself what a shared method does. `ROWS` in `xtask/src/test_lint/shared_method.rs` lists the methods:

@@ -1425,18 +1425,21 @@ fn expand_brush_art(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let out = s.edit("Expand", |d, sel| {
         let mut out = vec![];
-        for id in &ids {
-            let Some(n) = d.node(*id).cloned() else { continue };
-            let expanded = if n.is_compound_shape() { expand_compound_brush(d, &n)? } else { brush::expand(d, &n) };
-            let Some(g) = expanded else { continue };
-            let mut g = d.reid(&g);
-            let (par, idx, _) = d.position(*id).ok_or(EngineError::NoNode(*id))?;
-            crate::cmd::object::mark_replacement(d, &[*id], &mut g);
-            let gid = g.id;
-            d.remove(*id)?;
-            d.insert(par, idx, g)?;
-            out.push(gid);
-        }
+        d.keep_envelope_sources(&ids, |d| -> Result<()> {
+            for id in &ids {
+                let Some(n) = d.node(*id).cloned() else { continue };
+                let expanded = if n.is_compound_shape() { expand_compound_brush(d, &n)? } else { brush::expand(d, &n) };
+                let Some(g) = expanded else { continue };
+                let mut g = d.reid(&g);
+                let (par, idx, _) = d.position(*id).ok_or(EngineError::NoNode(*id))?;
+                crate::cmd::object::mark_replacement(d, &[*id], &mut g);
+                let gid = g.id;
+                d.remove(*id)?;
+                d.insert(par, idx, g)?;
+                out.push(gid);
+            }
+            Ok(())
+        })?;
         sel.set(out.iter().copied());
         Ok(out)
     })?;

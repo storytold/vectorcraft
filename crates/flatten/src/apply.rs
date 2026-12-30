@@ -6701,7 +6701,9 @@ fn put_plan(
         }
         let _fonts = lend_opened_fonts(d, &files);
         outlined_text.extend(k.steps.iter().filter_map(Step::text_id));
-        ids.push(outline_kept(d, &brushes, k, (o, plan.output_regions.as_deref()), &mut live_clips, &outlined_text, applied)?);
+        let enveloped = type_in_held_envelopes(d, &k);
+        let options = (o, plan.output_regions.as_deref());
+        ids.push(d.keep_envelope_sources(&enveloped, |d| outline_kept(d, &brushes, k, options, &mut live_clips, &outlined_text, applied))?);
     }
     applied.nested_anywhere = files.nested_anywhere;
     applied.nested = files.into_nested();
@@ -6710,6 +6712,17 @@ fn put_plan(
     ids.sort_by_key(|id| d.index_path(*id));
     sel.set(ids.iter().copied());
     Ok((ids, vector, rasterized))
+}
+
+/// The type that [`outline_kept`] outlines in the object of `k`, when an envelope in that object can hold it: the
+/// outlines can have other bounds than the glyphs, as those of area type with a painted frame do. Leaf shapes are
+/// in groups and layers alone.
+fn type_in_held_envelopes(d: &Document, k: &Kept) -> Vec<NodeId> {
+    let mut held = false;
+    if let Some(n) = d.node(k.id) {
+        n.walk(&mut |c| held |= matches!(c.kind, NodeKind::Envelope { .. }));
+    }
+    if held { k.steps.iter().filter_map(Step::text_id).collect() } else { vec![] }
 }
 
 /// Resolve dependencies before comparing definitions with the destination. An explicit work
