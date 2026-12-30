@@ -2328,11 +2328,11 @@ fn simulated_character_outlines_add_the_effects_of_an_instance_to_the_bent_strok
     assert_eq!(taken, [["stylize.outerGlow"]]);
 }
 
-/// The Outline Stroke of an instance runs before the plane of the instance around it takes the art. The
-/// filled path that it makes of a stroke takes the glow on the stroke of the outer instance and not the
-/// shadow on its fill, also when the inner instance is in perspective.
+/// The Offset Path of an instance runs before the plane of the instance around it takes the art. The filled
+/// path that its envelope makes of a stroke first takes the glow on the stroke of the outer instance and not
+/// the shadow on its fill, also when the inner instance is in perspective.
 #[test]
-fn simulated_character_outlines_add_the_effects_of_an_instance_to_the_strokes_that_a_nested_one_outlines() {
+fn simulated_character_outlines_add_the_effects_of_an_instance_to_the_bent_strokes_of_one_with_an_effect() {
     use vectorcraft_render::effects::new_effect;
 
     let magenta = Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0));
@@ -2340,9 +2340,10 @@ fn simulated_character_outlines_add_the_effects_of_an_instance_to_the_strokes_th
         let mut doc = Document::new(300.0, 100.0);
         let mut line = patch(&mut doc, "Line", Color::BLACK, Rect::new(20.0, 20.0, 60.0, 60.0));
         line.appearance = Appearance::basic(Paint::None, magenta.clone(), 4.0).into();
-        define(&mut doc, "Line", line);
-        let mut inner = instance(&mut doc, "Inner", "Line", Affine::IDENTITY);
-        inner.appearance.effects.push(new_effect("path.outlineStroke", &json!({})).unwrap());
+        let bent = print_envelope(&mut doc, vec![Arc::new(line)], 30.0);
+        define(&mut doc, "Bent", bent);
+        let mut inner = instance(&mut doc, "Inner", "Bent", Affine::IDENTITY);
+        inner.appearance.effects.push(new_effect("path.offsetPath", &json!({"offset": 1})).unwrap());
         if projected {
             attach_projection(&mut inner, PRINT_PLANE.to_array());
         }
