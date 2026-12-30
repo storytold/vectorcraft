@@ -35,6 +35,9 @@ pub enum PointerKind {
     TripleClick,
 }
 
+/// The names the `kind` of a JSON pointer event takes, as an error lists them.
+const JSON_KINDS: &str = "down, drag, up, move, leave, doubleclick, tripleclick";
+
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PointerEvent {
     pub kind: PointerKind,
@@ -158,6 +161,29 @@ impl PointerEvent {
         let at = |k: &str| e.get(k).and_then(Value::as_f64).ok_or_else(|| format!("pointer event needs numeric `{k}`"));
         Ok(Point::new(at("x")?, at("y")?))
     }
+    /// Reads and checks the `kind`, the position and the optional keys ([`Self::json_check`]) of a JSON pointer event
+    /// (control channel, MCP). Returns `None` for `leave`, where coordinates are optional, null
+    /// counts as omitted, and supplied coordinates must be numbers.
+    pub fn json_step(e: &Value) -> Result<Option<(PointerKind, Point)>, String> {
+        let kind = match e.get("kind").and_then(Value::as_str).unwrap_or("") {
+            "down" => Some(PointerKind::Down),
+            "drag" => Some(PointerKind::Drag),
+            "up" => Some(PointerKind::Up),
+            "move" => Some(PointerKind::Move),
+            "doubleclick" | "dblclick" => Some(PointerKind::DoubleClick),
+            "tripleclick" => Some(PointerKind::TripleClick),
+            "leave" => None,
+            other => return Err(format!("unknown pointer kind `{other}` ({JSON_KINDS})")),
+        };
+        Self::json_check(e)?;
+        if let Some(kind) = kind {
+            return Ok(Some((kind, Self::json_position(e)?)));
+        }
+        match ["x", "y"].into_iter().find(|k| e.get(k).is_some_and(|v| !v.is_null() && !v.is_number())) {
+            Some(k) => Err(format!("`{k}` must be a number")),
+            None => Ok(None),
+        }
+    }
     /// Checks the optional keys of a JSON pointer event (control channel, MCP): `pressure`,
     /// `holdMs`, `tiltX`, `tiltY`, `rotation` and `wheel` must be numbers, and `space` must be
     /// `doc` or `screen`. A key that is absent or null keeps its default.
@@ -270,6 +296,24 @@ mod tests {
         assert_eq!(PointerEvent::json_position(&json!({"x": 12, "y": -3.5})), Ok(Point::new(12.0, -3.5)));
         for (bad, key) in [(json!({"y": 5}), "x"), (json!({"x": 5}), "y"), (json!({"x": null, "y": 5}), "x"), (json!({"x": 5, "y": "5"}), "y")] {
             assert_eq!(PointerEvent::json_position(&bad), Err(format!("pointer event needs numeric `{key}`")), "{bad}");
+        }
+    }
+
+    #[test]
+    fn json_step_reads_a_leave_without_a_position() {
+        use serde_json::json;
+        assert_eq!(PointerEvent::json_step(&json!({"kind": "move", "x": 1, "y": 2})), Ok(Some((PointerKind::Move, Point::new(1.0, 2.0)))));
+        for leave in [json!({"kind": "leave"}), json!({"kind": "leave", "x": null}), json!({"kind": "leave", "x": 1, "y": 2})] {
+            assert_eq!(PointerEvent::json_step(&leave), Ok(None), "{leave}");
+        }
+        for (bad, error) in [
+            (json!({"kind": "leave", "y": "2"}), "`y` must be a number".to_owned()),
+            (json!({"kind": "leave", "space": "window"}), "`space` must be doc or screen".to_owned()),
+            (json!({"kind": "move", "y": 2}), "pointer event needs numeric `x`".to_owned()),
+            (json!({"kind": "wiggle"}), format!("unknown pointer kind `wiggle` ({JSON_KINDS})")),
+            (json!({"x": 1, "y": 2}), format!("unknown pointer kind `` ({JSON_KINDS})")),
+        ] {
+            assert_eq!(PointerEvent::json_step(&bad), Err(error), "{bad}");
         }
     }
 

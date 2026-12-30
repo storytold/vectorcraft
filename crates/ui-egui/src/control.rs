@@ -9,9 +9,9 @@
 //! - `ui.menu.list`: flattened menu tree
 //! - `ui.contextMenu.list`: the canvas context menu for the current selection, flattened
 //! - `ui.tool.select {tool}`, `ui.tool.list`
-//! - `ui.pointer {events:[{kind: down|drag|up|move|doubleclick|tripleclick, x, y, backquote?, space?: "doc"|"screen"}], mods?, backquote?}`:
-//!   drive the active tool through the same path as the mouse; the reply waits for an edit the
-//!   gesture started on another thread
+//! - `ui.pointer {events:[{kind: down|drag|up|move|leave|doubleclick|tripleclick, x, y, backquote?, space?: "doc"|"screen"}], mods?, backquote?}`:
+//!   drive the active tool through the same path as the mouse (`leave`, which needs no `x` and `y`, is the pointer
+//!   leaving the canvas); the reply waits for an edit the gesture started on another thread
 //! - `ui.key`, `ui.type` (`ui.text`), `ui.move`, `ui.click`, `ui.wheel`, `ui.release`, `ui.ime`,
 //!   `ui.capsLock`: real input queued on the window host ([`synthetic::input_method`]), answered
 //!   once it was processed; `ui.drag {x, y, toX, toY, steps?}` is a held click, moves and a release
@@ -2028,7 +2028,9 @@ fn validate_rotate_view_mods(value: Option<&Value>) -> Result<(), String> {
 fn validate_rotate_view_events(params: &Value, events: &[Value]) -> Result<(), String> {
     validate_rotate_view_mods(params.get("mods"))?;
     for event in events {
-        for axis in ["x", "y"] {
+        // A `leave` needs no position.
+        let axes = if event.get("kind").and_then(Value::as_str) == Some("leave") { [].as_slice() } else { ["x", "y"].as_slice() };
+        for axis in axes {
             if event.get(axis).and_then(Value::as_f64).filter(|value| value.is_finite()).is_none() {
                 return Err(format!("Rotate View `{axis}` must be a finite number"));
             }
@@ -2057,6 +2059,16 @@ fn pointer_events(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value) -> R
     outcome
 }
 
+/// Refuses a pointer event whose screen position is beyond [`synthetic::MAX_SCREEN_POINT`], as the real input methods
+/// do: a screen point has 32-bit coordinates, which a larger number can overflow to infinity.
+fn check_screen_position(event: &Value) -> Result<(), String> {
+    let limit = synthetic::MAX_SCREEN_POINT;
+    match ["x", "y"].into_iter().find(|axis| event.get(axis).and_then(Value::as_f64).is_some_and(|v| !(-limit..=limit).contains(&v))) {
+        Some(axis) => Err(format!("`{axis}` must be from -{limit} to {limit} on the screen")),
+        None => Ok(()),
+    }
+}
+
 /// Apply a pointer packet after Rotate View validation; other tools retain their existing routing.
 fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value) -> Reply {
     let Some(events) = p.get("events").and_then(Value::as_array) else { return err("missing `events`") };
@@ -2064,23 +2076,18 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
     if rotating && let Err(error) = validate_rotate_view_events(p, events) {
         return err(error);
     }
+    let screen = |e: &Value| e.get("space").and_then(Value::as_str) == Some("screen");
     // Every event is read before any is sent, so a malformed packet sends none of them.
     let read = packet_mods(p.get("mods")).and_then(|base| {
         let base = base.unwrap_or_default();
         events
             .iter()
             .map(|e| {
-                let kind = match e.get("kind").and_then(Value::as_str).unwrap_or("") {
-                    "down" => PointerKind::Down,
-                    "drag" => PointerKind::Drag,
-                    "up" => PointerKind::Up,
-                    "move" => PointerKind::Move,
-                    "doubleclick" | "dblclick" => PointerKind::DoubleClick,
-                    "tripleclick" => PointerKind::TripleClick,
-                    other => return Err(format!("unknown pointer kind `{other}`")),
-                };
-                PointerEvent::json_check(e)?;
-                Ok((kind, PointerEvent::json_position(e)?, packet_mods(e.get("mods"))?.unwrap_or(base)))
+                let step = PointerEvent::json_step(e)?;
+                if screen(e) {
+                    check_screen_position(e)?;
+                }
+                Ok((step, packet_mods(e.get("mods"))?.unwrap_or(base)))
             })
             .collect::<Result<Vec<_>, String>>()
     });
@@ -2090,8 +2097,7 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
     };
     let view = app.view_info();
     let canvas = app.canvas_view();
-    let screen = |e: &Value| e.get("space").and_then(Value::as_str) == Some("screen");
-    if !rotating && canvas.is_none() && events.iter().any(screen) {
+    if !rotating && canvas.is_none() && events.iter().zip(&read).any(|(e, (step, _))| step.is_some() && screen(e)) {
         return err("no canvas yet");
     }
     let from = app.session.input_count();
@@ -2101,8 +2107,12 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
         Ok(held) => held,
         Err(e) => return err(e),
     };
-    for ((e, backquote), (kind, at, mods)) in events.iter().zip(held).zip(read) {
+    for ((e, backquote), (step, mods)) in events.iter().zip(held).zip(read) {
         let screen = screen(e);
+        let Some((kind, at)) = step else {
+            app.session.pointer_left(view);
+            continue;
+        };
         if rotating {
             if let Err(e) = rotate_view_pointer(app, kind, at, screen, mods.shift) {
                 return err(e);
