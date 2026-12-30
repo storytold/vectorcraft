@@ -1102,7 +1102,7 @@ impl Texts {
     /// sheets it is based on set ([`set_by`]), at the values type in the style has and the scales
     /// [`Self::paragraph_style_defs`] takes, in data that VectorCraft wrote or not (`own_data`).
     pub(super) fn character_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64, own_data: bool) -> Vec<TextStyleDef> {
-        let inherits_weight = self.styles_inherit_weights(own_data) && (own_data || !self.paragraphs_turn_strokes_off());
+        let inherits_weight = self.styles_inherit_weights(own_data, self.para_sheets.iter().any(turns_stroke_off));
         self.char_sheets
             .iter()
             .zip(&self.char_style_names)
@@ -1119,20 +1119,20 @@ impl Texts {
     }
 
     /// Does a style whose sheet gives a stroke without a weight leave the weight to the styles under it? In
-    /// other apps' files Normal's sheet gives such type a weight that the Normal style has only with a stroke
-    /// ([`set_char_attrs`]): without one, the style gets the weight itself.
-    fn styles_inherit_weights(&self, own_data: bool) -> bool {
-        own_data || self.style(None).stroke.is_some()
+    /// other apps' files Normal's sheet gives such type a weight that the Normal style may lack
+    /// ([`Self::normal_style_has_weight`]): the style then gets the weight itself. So it does over a paragraph
+    /// style that takes the weight of the Normal style away (`turned_off`: [`turns_stroke_off`] of one that can
+    /// be under it).
+    fn styles_inherit_weights(&self, own_data: bool, turned_off: bool) -> bool {
+        let normal = self.normal_style_has_weight();
+        if turned_off { own_data && !normal } else { own_data || normal }
     }
 
-    /// Does a paragraph sheet turn the stroke of its type off without the weight 0? The style then sets that
-    /// weight ([`set_char_attrs`]), but stroked type over it has the one that the sheets give, so a character
-    /// style with a stroke has to set it.
-    fn paragraphs_turn_strokes_off(&self) -> bool {
-        self.para_sheets
-            .iter()
-            .filter_map(|sheet| sheet.get("5")?.get("32"))
-            .any(|characters| matches!(characters.get("57"), Some(Val::Bool(false))) && characters.get("63").and_then(Val::num) != Some(0.0))
+    /// Does the Normal character style set the stroke weight ([`set_char_attrs`])? It does with a stroke, when its
+    /// sheet gives the stroke or the weight: one that only the document's defaults give isn't in the style.
+    fn normal_style_has_weight(&self) -> bool {
+        let given = self.char_sheets.first().and_then(|sheet| sheet.get("6"));
+        given.is_some_and(|set| ["54", "57", "63"].iter().any(|key| set.get(key).is_some())) && self.style(None).stroke.is_some()
     }
 
     /// The unique named paragraph styles with the attributes ([`PARA_STYLE_ATTRS`]) that each and
@@ -1144,7 +1144,8 @@ impl Texts {
     /// ([`set_char_attrs`]), at the values type in the paragraph style alone has.
     pub(super) fn paragraph_style_defs(&self, scale: f64, own_scales: &HashMap<String, f64>, unlinked: f64, own_data: bool) -> Vec<TextStyleDef> {
         let normal = self.para(None);
-        let inherits_weight = self.styles_inherit_weights(own_data);
+        // A paragraph style is over the Normal one alone.
+        let inherits_weight = self.styles_inherit_weights(own_data, self.para_sheets.first().is_some_and(turns_stroke_off));
         let single_word = |para: &Para| para_style(para, 1.0).justification.single_word;
         self.para_sheets
             .iter()
@@ -3729,6 +3730,14 @@ fn set_by<'a>(sheet: &'a Val, sheets: &'a [Val], max: usize, attributes: &str, b
     set
 }
 
+/// Does the paragraph sheet `sheet` turn the stroke of its type off without the weight 0? The style then sets
+/// that weight ([`set_char_attrs`]), but stroked type over it has the one that the sheets give, so a style with
+/// a stroke over it has to set the weight.
+fn turns_stroke_off(sheet: &Val) -> bool {
+    let characters = sheet.get("5").and_then(|features| features.get("32"));
+    characters.is_some_and(|c| matches!(c.get("57"), Some(Val::Bool(false))) && c.get("63").and_then(Val::num) != Some(0.0))
+}
+
 /// The attributes ([`CHAR_STYLE_ATTRS`]) that a style sets whose sheets hold the character attributes
 /// `set`, at the values of `style`, type in the style, with its lengths scaled by `scale` on a page of
 /// scale `page`. `normal`: the style is `[Normal Character Style]`. `inherits_weight`: a stroke that they
@@ -4767,6 +4776,29 @@ mod tests {
             texts.char_style_names.push(Some("Own".to_string()));
             let read_defs = texts.character_style_defs(2.0, &HashMap::new(), 1.0, false);
             assert_eq!(read_defs.last().map(|def| json!(def.attrs)), Some(attrs), "{off}");
+        }
+        // So does a paragraph style over a Normal paragraph style that does that. Both set the weight where only the
+        // document's defaults give Normal's stroke and weight, which the Normal style then lacks.
+        let (set, left) = (json!({"stroke": red, "stroke_width": 6.0}), json!({"stroke": red}));
+        for (defaults, normal, normal_paragraph, attrs) in [
+            ("", weighed, "/57 false", &set),
+            ("", weighed, "/57 false /63 0", &left),
+            ("", weighed, "/8 20", &left),
+            (weighed, "", "/8 20", &set),
+            (weighed, "/63 3", "/8 20", &left),
+            (weighed, "/57 true", "/8 20", &left),
+        ] {
+            let under = format!("/5 << /32 << {normal_paragraph} >> >>");
+            let own = format!("/5 << /32 << {stroke} >> >> /6 0");
+            let mut texts = with_para_sheets(normal, &[("Normal", under.as_str()), ("Own", own.as_str())], "/32 << /38 0 >>");
+            texts.defaults = read(format!("/1 12 {defaults}").as_bytes()).unwrap();
+            texts.char_sheets.push(read(format!("/0 (Own) /5 0 /6 << {stroke} >>").as_bytes()).unwrap());
+            texts.char_style_names.push(Some("Own".to_string()));
+            let characters = texts.character_style_defs(2.0, &HashMap::new(), 1.0, false);
+            let paragraphs = texts.paragraph_style_defs(2.0, &HashMap::new(), 1.0, false);
+            let what = format!("{defaults}, {normal}, {normal_paragraph}");
+            assert_eq!(characters.last().map(|def| json!(def.attrs)).as_ref(), Some(attrs), "{what}");
+            assert_eq!(paragraphs.last().map(|def| json!(def.char_attrs)).as_ref(), Some(attrs), "{what}");
         }
 
         // Normal's own Tate-chu-yoko and rotated baseline direction are the document's.

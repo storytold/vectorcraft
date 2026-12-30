@@ -269,6 +269,9 @@ pub use assets::{MAX_ARTS as MAX_ASSET_ARTS, MAX_ASSETS, MAX_MEMBERS as MAX_ASSE
 // And Objects on Path groups under this name, within these.
 pub use on_path::{MAX_IDS as MAX_ON_PATH_IDS, MAX_RECORDS as MAX_ON_PATH_RECORDS, MAX_TAGGED as MAX_ON_PATH_TAGGED, NAME as ON_PATH_NAME};
 
+/// Paths of parts in a symbol's art, by the id of the symbol's instance.
+pub type TypeFills = HashMap<NodeId, HashSet<Vec<u32>>>;
+
 /// What the editing data holds: the document of its art, and where its art space is.
 #[derive(Debug)]
 pub struct Structure {
@@ -293,9 +296,9 @@ pub struct Structure {
     pub unread: Vec<(NodeId, Vec<String>)>,
     /// Other bounds for previewless placed files whose page art uses the file box's corner.
     pub unread_elsewhere: Vec<(NodeId, Rect)>,
-    /// The symbol instances that another app gave a fill for hidden type, with the path of that type's slot
+    /// The symbol instances that another app gave a fill for hidden type, with the paths of that type's slots
     /// in the symbol's art. The fill doesn't overprint, which the type may.
-    pub type_fills: Vec<(NodeId, Vec<u32>)>,
+    pub type_fills: TypeFills,
     /// The names of text objects, by their slot's id.
     pub slot_names: HashMap<NodeId, String>,
     /// The frames of area type and the paths of type on a path that text objects carry
@@ -1405,7 +1408,7 @@ struct Reader<'a> {
     placed_eps: Vec<PlacedEps>,
     unread_elsewhere: Vec<(NodeId, Rect)>,
     /// See [`Structure::type_fills`].
-    type_fills: Vec<(NodeId, Vec<u32>)>,
+    type_fills: TypeFills,
     /// A `/ForeignObject`'s `/Data`: its PDF as ASCII85 in comment lines, until the object closes.
     foreign_data: Option<Vec<u8>>,
     /// The page ended: what follows isn't art.
@@ -1906,7 +1909,7 @@ impl<'a> Reader<'a> {
             placed_eps: vec![],
             placed_tails: vec![],
             unread_elsewhere: vec![],
-            type_fills: vec![],
+            type_fills: TypeFills::new(),
             mesh: None,
             mesh_link_bytes: 0,
             mixed_inks: false,

@@ -14571,6 +14571,33 @@ fn a_character_style_with_a_stroke_alone_leaves_the_weight_to_the_styles_under_i
     assert_eq!(character_style_number(&read_back(&doc), NORMAL_CHARACTER, "stroke_width"), r3(0.0));
 }
 
+/// Over a paragraph style that turns the stroke off without a weight, a style with a stroke alone comes back
+/// with the weight of the Normal character style, which the type in it has. Where the paragraph style gives
+/// the weight 0, it comes back without one.
+#[test]
+fn a_style_with_a_stroke_alone_has_normals_weight_over_a_stroke_turned_off() {
+    use serde_json::json;
+    let [blue, red] = [Color::rgb(0.0, 0.0, 1.0), Color::rgb(1.0, 0.0, 0.0)].map(solid);
+    let (normal, set) = (json!({"stroke": blue, "stroke_width": 3.0}), json!({"stroke": red}));
+    let widths = |doc: &Document| first_type(doc).runs.iter().map(|r| r3(r.style.stroke_width)).collect::<Vec<_>>();
+    for (off, own, given) in
+        [(json!({"stroke": Paint::None}), [3.0, 3.0], Some(json!(r3(3.0)))), (json!({"stroke": Paint::None, "stroke_width": 0.0}), [0.0, 1.5], None)]
+    {
+        let styles = [(Some("Off"), Some("Red")), (Some("Off"), Some("Red")), (None, Some("Red"))];
+        let doc = stroked_by_styles(&[("Off", off.clone())], &[(NORMAL_CHARACTER, normal.clone()), ("Red", set.clone())], styles);
+        assert_eq!(widths(&doc), [own[0], own[1], 3.0].map(r3), "{off}");
+        let back = strokes_read_back(&doc, styles, &off);
+        assert_eq!(set_attributes(&back.char_styles, "Red").get("stroke_width"), given.as_ref(), "{off}");
+
+        let styles = [(Some("Body"), None); 3];
+        let paras = [(NORMAL_PARAGRAPH, off.clone()), ("Body", set.clone())];
+        let doc = stroked_by_styles(&paras, &[(NORMAL_CHARACTER, normal.clone())], styles);
+        assert_eq!(widths(&doc), [own[0], own[1], own[0]].map(r3), "{off}");
+        let back = strokes_read_back(&doc, styles, &off);
+        assert_eq!(type_attributes(&back, "Body").get("stroke_width"), given.as_ref(), "{off}");
+    }
+}
+
 /// The line end that closes a story whose type ends in one is in the empty last paragraph: it keeps the
 /// attributes of the last run there, over those that paragraph's style gives.
 #[test]

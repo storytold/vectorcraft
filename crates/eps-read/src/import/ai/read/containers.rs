@@ -4526,6 +4526,9 @@ impl<'a> Reader<'a> {
         if let Some(colors) = self.foreign_groups.get(&was).cloned() {
             self.foreign_groups.insert(n.id, colors);
         }
+        if let Some(filled) = self.type_fills.get(&was).cloned() {
+            self.type_fills.insert(n.id, filled);
+        }
         let parts = self.placed_parts.as_ref();
         for p in vectorcraft_doc::swatches::node_paints_mut(n) {
             if let Paint::Gradient(g) = p {
@@ -4550,13 +4553,13 @@ impl<'a> Reader<'a> {
     }
 
     /// [`Self::reid`] for `art` read as a document of its own. Its ids can be those of objects read here, which are other
-    /// ones: it takes nothing that is known of those ([`Reader::foreign_groups`]).
+    /// ones: it takes nothing that is known of those ([`Reader::foreign_groups`], [`Reader::type_fills`]).
     pub(super) fn reid_imported(&mut self, art: &mut [Node]) {
-        let known = std::mem::take(&mut self.foreign_groups);
+        let known = (std::mem::take(&mut self.foreign_groups), std::mem::take(&mut self.type_fills));
         for n in art {
             self.reid(n);
         }
-        self.foreign_groups = known;
+        (self.foreign_groups, self.type_fills) = known;
     }
 
     /// Mark omitted art in a definition that needs complete artwork.
@@ -5918,16 +5921,19 @@ fn paints_wraparound_mask(n: &Node) -> bool {
 }
 
 /// Does `n`, or an object in it, show paint? Hidden objects and fills and those at 0% opacity don't. Those on `%_` lines do:
-/// they stay in the document. A text object's slot does too: its type is filled in later.
+/// they stay in the document. A text object's slot does too: its type is filled in later. Visible Crop Marks are paint
+/// without a fill or stroke, around what is visible in the object.
 fn shows_paint(n: &Node) -> bool {
     if n.draws_nothing() {
         return false;
     }
-    let paints = n.appearance.items.iter().any(|i| item_shows(i) && !i.paint().is_none());
+    let marked = n.appearance.has_crop_marks();
+    let paints = marked || n.appearance.items.iter().any(|i| item_shows(i) && !i.paint().is_none());
     match &n.kind {
         NodeKind::Group { children, .. } => slot_of(n.name.as_deref()).is_some() || children.iter().any(|c| (paints && c.visible) || shows_paint(c)),
         NodeKind::Text(_) => paints || is_painted(n),
-        _ => draws_opaque(n, &HashSet::new(), false),
+        NodeKind::Compound { children, .. } if marked => children.iter().any(|c| c.visible),
+        _ => marked || draws_opaque(n, &HashSet::new(), false),
     }
 }
 
@@ -7115,6 +7121,34 @@ mod tests {
             let mut on_group = Node::group(NodeId(4), vec![Arc::new(bare)]);
             on_group.appearance = path.appearance.clone();
             assert_eq!([&path, &in_group, &on_group].map(shows_paint), [paints; 3], "{shown} {opacity}");
+        }
+    }
+
+    /// Visible Crop Marks show paint around an object without a fill or stroke: a path, and a compound path and a group
+    /// with something visible in them. Hidden marks and those of a hidden object don't.
+    #[test]
+    fn crop_marks_show_paint_without_a_fill_or_stroke() {
+        let square = |id, visible| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+            let mut n = Node::path(NodeId(id), path, Default::default());
+            n.visible = visible;
+            n
+        };
+        let compound = |id, child: Node| Node::new(NodeId(id), NodeKind::Compound { children: vec![Arc::new(child)], rule: FillRule::NonZero });
+        let group = |id, child: Node| Node::group(NodeId(id), vec![Arc::new(child)]);
+        for (marks_shown, shown, paints) in [(true, true, true), (false, true, false), (true, false, false)] {
+            let objects = [square(1, true), compound(2, square(3, true)), group(4, square(5, true))].map(|mut n| {
+                n.visible = shown;
+                let params = serde_json::json!({});
+                n.appearance.effects.push(Effect { id: vectorcraft_doc::marks::CROP_MARKS.into(), params, visible: marks_shown });
+                n
+            });
+            assert_eq!(objects.each_ref().map(shows_paint), [paints; 3], "{marks_shown} {shown}");
+            assert_eq!(shows_paint(&group(6, objects[0].clone())), paints, "in a group, {marks_shown} {shown}");
+        }
+        for mut empty in [compound(7, square(8, false)), group(9, square(10, false))] {
+            empty.appearance.effects.push(Effect { id: vectorcraft_doc::marks::CROP_MARKS.into(), params: serde_json::json!({}), visible: true });
+            assert!(!shows_paint(&empty), "{empty:?}");
         }
     }
 

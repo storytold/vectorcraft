@@ -14862,7 +14862,8 @@ fn an_instance_keeps_its_changes_to_type_and_to_an_object_after_it() {
         };
         assert!(r.unread.is_empty() && r.warnings.is_empty(), "{what}: {:?} {:?}", r.unread, r.warnings);
         let id = art(&r.doc)[0].id;
-        let fills: Vec<(vectorcraft_doc::NodeId, Vec<u32>)> = (what == "a fill for the characters").then(|| (id, vec![1])).into_iter().collect();
+        let filled = || (id, [vec![1]].into_iter().collect());
+        let fills: TypeFills = (what == "a fill for the characters").then(filled).into_iter().collect();
         assert_eq!(r.type_fills, fills, "{what}");
         assert_eq!(art(&r.doc)[0].extras().symbol_overrides, kept, "{what}");
     }
@@ -14875,6 +14876,21 @@ fn an_instance_keeps_its_changes_to_type_and_to_an_object_after_it() {
     assert!(r.unread.is_empty() && r.warnings.is_empty(), "{:?} {:?}", r.unread, r.warnings);
     assert!(r.type_fills.is_empty());
     assert_eq!(art(&r.doc)[0].extras().symbol_overrides, change(1, none(), none(), None, None));
+
+    // The later change takes the place of the first one also when an instance in an opacity mask, which has the
+    // fill, is read between them.
+    let label_at = |changes: &str| instance("Label", [1.0, 0.0, 0.0, -1.0, 100.0, 50.0]) + changes;
+    let green_type = instance_changes(&[("T", 1)]);
+    let in_mask = label_at(&green_type).replace("%_", "");
+    let mask = art_dictionary(&format!("/Mask :\nX=\n{in_mask}X+\n(Art) ,\n1 /Bool (Clipping) ,\n; (AI9_Mask) ,"));
+    let placed = label_at(&green_type) + &mask + &instance_changes(&[("T", 2)]);
+    let r = read_ok(&format!("{template}{}{filled}{unfilled}{}", symbols(&label), layer(&placed)));
+    let object = art(&r.doc)[0].clone();
+    assert_eq!(object.extras().symbol_overrides, change(1, none(), none(), None, None));
+    let mut masked = vec![];
+    object.extras().mask.as_ref().unwrap().art.walk(&mut |n| masked.extend(matches!(n.kind, NodeKind::SymbolInstance { .. }).then_some(n.id)));
+    assert_eq!(masked.len(), 1);
+    assert_eq!(r.type_fills, TypeFills::from([(masked[0], [vec![1]].into_iter().collect())]));
 }
 
 /// The note that a change was left out, which saving over the file asks about, comes after any

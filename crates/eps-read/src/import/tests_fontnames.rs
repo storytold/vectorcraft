@@ -385,7 +385,8 @@ fn glyphshow_leaves_out_a_name_that_says_no_character() {
             assert_eq!(left_out, warnings, "{set} {device} {glyph}: {:?}", r.warnings);
         }
         for shown in ["/NoSuchGlyph glyphshow", "{pop pop pop /NoSuchGlyph glyphshow} <93fa> cshow"] {
-            super::tests::check(&format!("gsave {set} 10 60 moveto {shown} currentpoint grestore 60 sub abs 0.01 lt exch 10 sub abs 0.01 lt and"));
+            let stays = format!("gsave {set} 10 60 moveto {shown} currentpoint grestore 60 sub abs 0.01 lt exch 10 sub abs 0.01 lt and");
+            super::tests::check_warned(&stays, &[super::text::NO_NOTDEF]);
         }
     }
 }
