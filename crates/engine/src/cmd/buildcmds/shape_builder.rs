@@ -289,8 +289,25 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(sb_gaps_too_many());
         }
         let mut touched = map.merge_touched(&pts, marquee, piece_tol);
-        // A click that touches nothing may still split a stroke below.
-        if touched.is_empty() && pts.first().copied().zip(split_tol).is_none() {
+        // A click on a stroke splits it before any Blend it touches is expanded, so the Blend
+        // stays live; a refused split falls through to the merge below.
+        if let Some(tol) = split_tol {
+            let outlines = b::drawn_outlines(d, &leaves.iter().collect::<Vec<_>>());
+            if let Some((ids, split, touched)) = split_stroke(
+                d,
+                &roots,
+                (&leaves, &outlines),
+                &map,
+                pts.first().copied().zip(Some(tol)),
+                open_filled_as_closed,
+                (fill.as_ref(), shaped),
+            )? {
+                fit_freed_wraps(&before, d, ids.iter().copied())?;
+                sel.set(ids.iter().copied());
+                return Ok((ids, None, touched, Some(split), false));
+            }
+        }
+        if touched.is_empty() {
             return Err(EngineError::Other("Shape Builder: no region under the pointer".into()));
         }
         // A live Blend touched by the merge is expanded, only that Blend, in this same edit, so the
@@ -298,12 +315,13 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
         let mut expanded = false;
         let blend_ids: Vec<NodeId> = {
             let mut ids: Vec<NodeId> = vec![];
+            let mut seen: HashSet<NodeId> = HashSet::new();
             for &r in &touched.regions {
                 if let Some((region, ..)) = map.regions.get(r) {
                     for &src in &region.sources {
                         if let Some(leaf) = leaves.get(src)
                             && matches!(leaf.kind, NodeKind::Blend { .. })
-                            && !ids.contains(&leaf.id)
+                            && seen.insert(leaf.id)
                         {
                             ids.push(leaf.id);
                         }
@@ -315,15 +333,26 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
                     if let Some(key) = pieces.get(k).map(|(l, _)| l.key)
                         && let Some(leaf) = leaves.get(key as usize)
                         && matches!(leaf.kind, NodeKind::Blend { .. })
-                        && !ids.contains(&leaf.id)
+                        && seen.insert(leaf.id)
                     {
                         ids.push(leaf.id);
                     }
                 }
             }
+            // A line piece between two touched regions is removed by the merge even when no
+            // piece was touched, so a Blend owning one is expanded as well.
+            for (k, (l, _)) in map.lines.iter().enumerate() {
+                if map.line_between(k, &touched.regions)
+                    && let Some(leaf) = leaves.get(l.key as usize)
+                    && matches!(leaf.kind, NodeKind::Blend { .. })
+                    && seen.insert(leaf.id)
+                {
+                    ids.push(leaf.id);
+                }
+            }
             ids
         };
-        if !touched.is_empty() && !blend_ids.is_empty() {
+        if !blend_ids.is_empty() {
             let mut left = vectorcraft_doc::live::max_generated();
             super::super::live::expand_blends(d, &roots, &mut left, None, |n| blend_ids.contains(&n.id))?;
             (map, leaves) = merge_map(d, &roots, &how, erase || split_tol.is_some(), None);
@@ -337,20 +366,6 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
             expanded = true;
         }
         let map = &*map;
-        let outlines = if split_tol.is_some() && !expanded { b::drawn_outlines(d, &leaves.iter().collect::<Vec<_>>()) } else { vec![] };
-        let click = pts.first().copied().zip(split_tol).filter(|_| !expanded);
-        if let Some((ids, split, touched)) =
-            split_stroke(d, &roots, (&leaves, &outlines), map, click, open_filled_as_closed, (fill.as_ref(), shaped))?
-        {
-            fit_freed_wraps(&before, d, ids.iter().copied())?;
-            sel.set(ids.iter().copied());
-            return Ok((ids, None, touched, Some(split), false));
-        }
-        // A split that was refused (whole path, or all but a speck) leaves nothing touched:
-        // refuse as outside every region, as before the Blend expansion check above.
-        if touched.is_empty() {
-            return Err(EngineError::Other("Shape Builder: no region under the pointer".into()));
-        }
         // The tool computed this merge on another thread when it would come out the same.
         let ready = prepared.as_ref().filter(|m| {
             std::ptr::eq(m.map.as_ref(), map)
