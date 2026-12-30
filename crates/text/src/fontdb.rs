@@ -269,6 +269,28 @@ mod alias_tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// The coverage kept for a file holds U+10FFFF when the file maps it: read-fonts' format 12
+    /// iteration stops short of it, though its lookup answers for it.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn the_file_search_remembers_the_last_code_point() {
+        use crate::{FileFontInfo, FileGlyph, build_file_font};
+        use kurbo::Shape;
+        let info = FileFontInfo { family: "Fallback Last Code Point Regression".into(), style: "Regular".into(), ..Default::default() };
+        let glyph = FileGlyph { ch: '\u{10FFFF}', outline: kurbo::Rect::new(0.0, 0.0, 500.0, 700.0).to_path(0.1), advance: 600.0 };
+        let font = build_file_font(&info, &[glyph]).unwrap();
+        let dir = std::env::temp_dir().join(format!("vc-fallback-last-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("Last.ttf"), &font).unwrap();
+        let db = FontDb::with_font_dirs(vec![dir.clone()]);
+        // An uncovered character reads the file and keeps its coverage; the next search goes by it.
+        assert!(!db.system_fallback('\u{E200}'));
+        let found = db.system_fallback('\u{10FFFF}');
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(found, "U+10FFFF is in the coverage kept");
+    }
+
     #[test]
     fn code_ranges_merge_neighbours_and_find_members() {
         let r = names::code_ranges(vec![9, 1, 2, 2, 3, 5]);

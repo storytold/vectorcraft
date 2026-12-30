@@ -51,6 +51,12 @@ pub(super) fn code_ranges(mut codes: Vec<u32>) -> Vec<(u32, u32)> {
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) const MAX_FILE_SEARCHES: u32 = 1024;
 
+/// The most code points read from one font file for its coverage: a face maps at most all of
+/// Unicode (1.1 million), and a collection of a few such faces is remembered. One whose 256 faces
+/// each map everything is not, and is read again for each character, as every file was before.
+#[cfg(not(target_arch = "wasm32"))]
+pub(super) const MAX_COVERAGE_CODES: usize = 1 << 22;
+
 /// Fonts made for Thai, tried first (when installed) for Thai the font in use lacks: Windows
 /// (Leelawadee UI; Tahoma before Windows 8), macOS (Thonburi, Sukhumvit Set) and Linux (Noto,
 /// TLWG).

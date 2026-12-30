@@ -741,6 +741,9 @@ impl FontDb {
                 continue;
             }
             let mut codes: Vec<u32> = vec![];
+            // The file's coverage is kept unless a collection's faces list more code points than
+            // are worth remembering ([`MAX_COVERAGE_CODES`]): such a file is read again, as before.
+            let mut keep = known.is_none();
             #[cfg(test)]
             {
                 self.sys.lock().unwrap().coverage_reads += 1;
@@ -762,17 +765,19 @@ impl FontDb {
                     let Ok(f) = skrifa::FontRef::from_index(&data, i) else { continue };
                     let charmap = f.charmap();
                     hit |= charmap.map(c).is_some();
-                    if known.is_none() {
-                        // Symbol fonts can answer a low-byte alias absent from mappings().
-                        codes.extend((0..=255u32).filter(|&code| charmap.map(code).is_some()));
+                    if keep {
+                        // Symbol fonts can answer a low-byte alias absent from mappings(), and
+                        // read-fonts' format 12 and 13 iteration stops short of U+10FFFF.
+                        codes.extend((0..=255u32).chain([char::MAX as u32]).filter(|&code| charmap.map(code).is_some()));
                         codes.extend(charmap.mappings().map(|(code, _)| code));
+                        keep = codes.len() <= super::names::MAX_COVERAGE_CODES;
                     }
                 }
                 if hit && self.add_font_from(data, Some(&p), stamp) > 0 && covered(self) {
                     return true;
                 }
             }
-            if known.is_none() {
+            if keep {
                 let ranges = Arc::new(super::names::code_ranges(codes));
                 self.sys.lock().unwrap_or_else(|e| e.into_inner()).coverage.insert(p, (stamp, ranges));
             }
