@@ -809,8 +809,8 @@ pub struct Prefs {
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub repeater_presets: std::collections::BTreeMap<String, vectorcraft_doc::repeater::RepeaterGrid>,
     /// The paper (`media`, `width`, `height`) that `print.setup` kept last, from the Print dialog's
-    /// Print or Done or a script: a document with no print settings of its own opens Print on it.
-    /// Not a Preferences dialog field.
+    /// Print or Done or a script: a document with no print settings of its own prints on it
+    /// ([`crate::Session::first_print_settings`]). Not a Preferences dialog field.
     #[serde(skip_serializing_if = "serde_json::Map::is_empty")]
     pub last_print_paper: serde_json::Map<String, serde_json::Value>,
     /// The choices the Export for Screens window was last accepted with

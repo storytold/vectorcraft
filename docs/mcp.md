@@ -25013,10 +25013,11 @@ The preview's `layout.settings` records the resolved paper settings,
 and `layout.imageable` records the unprintable edges (`[left, top, right, bottom]` in points on the upright paper,
 or null when the margin applies). Preview artwork and marks use this same paper. `print.setup {settings?}` saves the
 settings with the document (one undo step, kept in the native file as `print_setup`) and keeps their paper (`media`,
-`width`, `height`) in the preferences, where the Print dialog reads it for a document never set up; both other commands start from
-the saved settings, or from a print preset's with `preset` (see Print presets), with `settings` over them (`null` keeps
-a value). `list_commands` with filter `print.setup`
-documents every field:
+`width`, `height`) in the preferences. A document never set up is on that paper, in the Print dialog, in these commands
+and in Print Tiling; with no valid paper kept it is on the paper of the system's region: Letter in such regions as the
+United States, Canada and Mexico, and A4 elsewhere. Both other
+commands start from the saved settings, or from a print preset's with `preset` (see Print presets), with `settings`
+over them (`null` keeps a value). `list_commands` with filter `print.setup` documents every field:
 
 - General: `copies` (1–999), `collate`, `reverse`; `artboards: all|range|ignore` with `range: "1-3, 5"` (ignore: all
   the art as one page), `skipBlank`, `sendAsPostscript` (a printer whose driver reads PostScript gets the job as RAW PostScript, so named inks such as CutContour reach its RIP by name; off: the job goes through the driver as a PDF); `media: letter|legal|tabloid|a3|a4|a5|a6|b4|b5|b4 (jis)|b5 (jis)|b6 (jis)|japanese postcard|japanese double postcard|japanese envelope #3|japanese envelope #4|kaku #2|kaku #3|yonroku-ban|custom` (`width`, `height` in pt; a paper is named by its id or its dialog label, any case and spacing, so `B5 (JIS)` works; `b4` and `b5` stay ISO 216 and the JIS sizes are `b4 (jis)`, `b5 (jis)` and `b6 (jis)`),
@@ -27192,8 +27193,9 @@ partial-opening warning. A page side that rounds to 0 units is refused with a me
 `print.setup {settings?}` keeps print settings with the document (one undo step; without `settings` it answers the
 current ones): the copies, artboards, paper, orientation, placement, scaling and tiling, copies per sheet, marks and
 bleed, composite, separations or In-RIP Separations output, graphics and colour management options of File › Print. The paper it keeps
-(`media`, `width`, `height`) is also kept in the preferences: File › Print opens on it for a document with no print
-settings of its own, such as a new document or an opened PDF or SVG. `print.preview
+(`media`, `width`, `height`) is also kept in the preferences: File › Print opens and the print commands start on it for a document with no print
+settings of its own, such as a new document or an opened PDF or SVG. With none kept, that document is on the
+paper of the system's region: Letter in such regions as the United States, Canada and Mexico, and A4 elsewhere. A headless server keeps the paper only until it ends. `print.preview
 {settings?, format?}` lays the job out without printing. It reports `pages` and one copy's `sheets`, each with its page size,
 scale, the `transform` from the document onto the page (pt, y down), the document `area` it prints, its `trim` box on the page
 and, with copies per sheet, each copy's artboard on the page (`copies`) and its offset from the first copy in page
@@ -27293,7 +27295,8 @@ its Width and Height.
 
 ## Print presets
 
-`print.presets.list` lists `[Default]` (the default print settings, `builtIn: true`, protected) and the saved presets,
+`print.presets.list` lists `[Default]` (the default print settings, on the paper of the system's region: Letter in such
+regions as the United States, Canada and Mexico, and A4 elsewhere; `builtIn: true`, protected) and the saved presets,
 each with its `settings` and how they differ from `[Default]` (`changed`). `print.presets.save {name?, newName?,
 preset?, settings?}` creates or changes a saved preset (starting from its own settings, or from `preset`, with
 `settings` over them) and `print.presets.delete {name}` deletes one; `[Default]` can be neither changed nor deleted.

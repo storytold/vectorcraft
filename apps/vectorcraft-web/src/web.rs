@@ -208,7 +208,9 @@ async fn run(host: Host, canvas: web_sys::HtmlCanvasElement, moving: Option<Movi
                         if let Err(e) = crate::api::install() {
                             log::error!("vectorcraft-web: couldn't install window.vectorcraft: {}", js_err(e));
                         }
-                        VectorcraftApp::new(Session::new(), services).with_control(control_rx)
+                        let mut session = Session::new();
+                        session.use_print_region(&craft::i18n::Region::system());
+                        VectorcraftApp::new(session, services).with_control(control_rx)
                     }
                 };
                 app.adopt_context(ctx);
