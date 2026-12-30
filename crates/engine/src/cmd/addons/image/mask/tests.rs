@@ -772,6 +772,36 @@ fn unembed_to_bmp_converts_the_key_color_with_the_image() {
     assert_eq!((drawn(d, id, 1, 1)[3], drawn(d, id, 4, 4)[3]), (0, 255));
 }
 
+/// Dark 16-bit grays with the same 8-bit number, which their profile spreads apart, are all hidden by a
+/// mask of that number, also in the BMP file that Unembed writes.
+#[test]
+fn unembed_to_bmp_keeps_every_16_bit_gray_of_the_key_color_hidden() {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image};
+    use vectorcraft_color::cms;
+    // The built-in gray profile with a tone curve of one entry, a gamma of 1 in 8.8 fixed point.
+    let mut linear = cms::icc_bytes(cms::GRAY).unwrap().to_vec();
+    let be = |icc: &[u8], at: usize| u32::from_be_bytes(icc[at..at + 4].try_into().unwrap()) as usize;
+    let entry = (0..be(&linear, 128)).map(|i| 132 + i * 12).find(|&i| &linear[i..i + 4] == b"kTRC").unwrap();
+    let start = be(&linear, entry + 4);
+    linear[entry + 8..entry + 12].copy_from_slice(&14u32.to_be_bytes());
+    linear[start..start + 14].copy_from_slice(b"curv\0\0\0\0\0\0\0\x01\x01\0");
+
+    // Columns of two grays that are 1 at 8 bits, and of a light one.
+    let row = [131u16, 200, 40_000].map(|gray| [gray; 4]).concat();
+    let img = Image::from_u16(12, 10, ChannelLayout::Gray, &row.repeat(10)).unwrap().with_icc(Some(linear));
+    let shown = vectorcraft_doc::source_icc::shown_rgba8(&img);
+    assert_ne!(shown[..4], shown[16..20], "the two grays show apart");
+    let (mut s, id) = open(&craft_image_codecs::encode(&img, Format::Png, &EncodeOptions::default()).unwrap());
+    s.execute(COLOR_MASK, &json!({"background": "colors", "colors": "#010101", "contiguous": false, "tolerance": 0, "softness": 0})).unwrap();
+    let dir = crate::tests::links::Folder::new("unembed-mask-grays");
+    s.execute("links.unembed", &json!({"id": id.0, "path": dir.file("gray.bmp")})).unwrap();
+    let d = doc(&s);
+    let [r, g, b, _] = own_pixel(d, id, 1, 1);
+    assert_ne!([r, g, b], [1; 3], "converted to sRGB");
+    assert_eq!(mask_of(d, id).unwrap().colors, [[r, g, b]]);
+    assert_eq!([2, 6, 10].map(|x| drawn(d, id, x, 5)[3]), [0, 0, 255]);
+}
+
 /// A mask made from sRGB pixels, tagged or not, hides the same shown color in new pixels that carry
 /// a wide-gamut profile and in the sRGB pixels that replace those. Its colors stay as they are
 /// when the profile does.

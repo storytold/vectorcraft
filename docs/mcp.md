@@ -4393,7 +4393,7 @@ placed. `clipboard.importPdf` takes every object of its editing data.
 What a PDF holds comes in as editable art: soft masks become opacity masks (an alpha mask as a white copy of its art;
 the backdrop colour gives Clip, an inverting transfer function Invert, and another one changes the colours of the mask's
 art, with a warning where that isn't exact. The inks of a mask's art weigh as they show when they are turned into grays or
-stop opacity: through the file's CMYK profile when its pages paint with one, whatever the color management policies
+stop opacity: through the file's CMYK profile when an imported page paints with it, whatever the color management policies
 are, else through the working CMYK space for a file that is opened, or the color settings of the document that takes in
 a file that is placed), transparency groups keep isolation and knockout, tiling patterns become pattern swatches, patch
 and triangle mesh shadings become gradient meshes, and gradients keep their stop opacity; one on a path stops where the

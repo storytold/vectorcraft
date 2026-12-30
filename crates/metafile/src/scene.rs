@@ -1140,16 +1140,16 @@ impl ImageColor {
     /// darkness is that of the pixels in sRGB, converted from the gray or RGB ICC profile the image
     /// embeds. `None` when the image can't be decoded.
     fn pixels(self, doc: &Document, blob: &ImageBlob) -> Option<image::RgbaImage> {
-        use vectorcraft_doc::source_icc::{Scratch, rgba_in_srgb, rgba16_in_srgb, source_profile};
+        use vectorcraft_doc::source_icc::{Scratch, converts_deep, rgba_in_srgb, rgba16_in_srgb, source_profile};
         // Not turned upright, as the canvas reads the pixels.
         let opts = craft_image_codecs::DecodeOptions { keep_orientation: true, ..Default::default() };
         let img = vectorcraft_doc::decode::decode_stored(&blob.bytes, &opts).ok()?;
         let (w, h, gray) = (img.width(), img.height(), img.layout().is_gray());
         // Pixels that can't be converted stay as they are, as on the canvas.
         let mut rgba = match source_profile(img.icc.as_deref(), !gray) {
-            // 16-bit samples are converted before they lose their low byte, which keeps the steps of
-            // dark tones that a profile spreads apart.
-            Some(profile) if img.sample_type() == craft_image_codecs::SampleType::U16 => {
+            // 16-bit samples, and floating-point gray ones, are converted before they lose their low
+            // byte, which keeps the steps of dark tones that a profile spreads apart.
+            Some(profile) if converts_deep(&img) => {
                 let mut deep = img.to_rgba16();
                 let _converted = rgba16_in_srgb(deep.as_chunks_mut::<4>().0, &profile, gray, &mut Scratch::default());
                 deep.into_iter().map(|v| (v >> 8) as u8).collect()

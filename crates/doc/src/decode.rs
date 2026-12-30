@@ -325,6 +325,7 @@ mod tests {
             let got = decode_drawn(Format::Png, &png, u64::MAX).unwrap();
             assert_eq!(got.as_bytes().len(), samples.len(), "{layout:?}: a byte a sample");
             assert!(got.to_rgba8() == want, "{layout:?}");
+            assert!(crate::source_icc::shown_rgba8(&image) == *want.as_raw(), "{layout:?}: exports write what is drawn");
             assert_eq!(want != stored, icc.is_some(), "{layout:?}: the profile changes the colors");
         }
     }
@@ -340,17 +341,24 @@ mod tests {
         let start = be(&linear, entry + 4);
         linear[entry + 8..entry + 12].copy_from_slice(&14u32.to_be_bytes());
         linear[start..start + 14].copy_from_slice(b"curv\0\0\0\0\0\0\0\x01\x01\0");
+        // A gray so dark that converting it from 8 bits gives another one.
         for (layout, sample, pixel) in [
-            (ChannelLayout::Gray, SampleType::F32, &[0.35][..]),
-            (ChannelLayout::GrayA, SampleType::F32, &[0.35, 0.5]),
-            (ChannelLayout::Gray, SampleType::F16, &[0.35]),
+            (ChannelLayout::Gray, SampleType::F32, &[0.002][..]),
+            (ChannelLayout::GrayA, SampleType::F32, &[0.002, 0.5]),
+            (ChannelLayout::Gray, SampleType::F16, &[0.002]),
         ] {
             let float = Image::from_normalized(3, 2, layout, sample, &pixel.repeat(6)).unwrap();
             let tiff = |image: &Image, icc: Option<&[u8]>| {
                 let image = image.clone().with_icc(icc.map(<[u8]>::to_vec));
-                encode(&image, Format::Tiff, &EncodeOptions::default()).unwrap()
+                if image.sample_type() == SampleType::F16 {
+                    half_float_tiff(&image)
+                } else {
+                    encode(&image, Format::Tiff, &EncodeOptions::default()).unwrap()
+                }
             };
             let file = tiff(&float, Some(&linear));
+            let source = decode_stored(&file, &craft_image_codecs::DecodeOptions::default()).unwrap();
+            assert_eq!((source.layout(), source.sample_type()), (layout, sample));
             let (stored, icc) = decode_image(Format::Tiff, &file, u64::MAX).unwrap();
             let color = if layout == ChannelLayout::Gray { image::ColorType::L16 } else { image::ColorType::La16 };
             assert_eq!(stored.color(), color, "{layout:?} {sample:?}");
@@ -359,7 +367,25 @@ mod tests {
             let integer = float.convert(layout, SampleType::U16);
             assert_eq!(drawn(&file), drawn(&tiff(&integer, Some(&linear))), "{layout:?} {sample:?}");
             assert_ne!(drawn(&file), drawn(&tiff(&float, None)), "{layout:?} {sample:?}: the profile changes the gray");
+            assert_eq!(crate::source_icc::shown_rgba8(&source), drawn(&file).into_raw(), "{layout:?} {sample:?}: exports write what is drawn");
         }
+    }
+
+    /// An uncompressed TIFF of the 16-bit floating-point gray samples of `image`, with its ICC profile.
+    /// The encoder writes such samples as 32-bit ones, so their bits are encoded as integers and the
+    /// SampleFormat tag (339) of the file is set to floating point (3).
+    fn half_float_tiff(image: &Image) -> Vec<u8> {
+        let (w, h) = image.dimensions();
+        let bits = Image::from_raw(w, h, ChannelLayout::Gray, SampleType::U16, image.data().to_vec()).unwrap();
+        let mut file = encode(&bits.with_icc(image.icc.clone()), Format::Tiff, &EncodeOptions::default()).unwrap();
+        // The encoder writes the byte order of this computer.
+        let short = |file: &[u8], at: usize| u16::from_ne_bytes([file[at], file[at + 1]]);
+        let directory = u32::from_ne_bytes(file[4..8].try_into().unwrap()) as usize;
+        let entries = usize::from(short(&file, directory));
+        let entry = (0..entries).map(|i| directory + 2 + i * 12).find(|&at| short(&file, at) == 339).unwrap();
+        assert_eq!(short(&file, entry + 8), 1, "integer samples");
+        file[entry + 8..entry + 10].copy_from_slice(&3u16.to_ne_bytes());
+        file
     }
 
     /// A 3 × 2 image of one value, encoded as `format`.

@@ -6596,15 +6596,17 @@ fn convert_image(blob: &vectorcraft_doc::ImageBlob, ext: &str, colorized: bool, 
     let (width, height) = img.dimensions();
     let own = matches!(img.layout(), ChannelLayout::Rgb | ChannelLayout::Rgba);
     let converts = || !colorized && vectorcraft_doc::source_icc::source_profile(img.icc.as_deref(), own).is_some();
+    // The pixels are converted from their 8-bit numbers, as [`converted_colors`] converts the colors of
+    // the image's mask, so that each of those still matches every pixel it names.
     let raw = match format {
         Format::Jpeg => {
             let icc = img.icc.clone().filter(|icc| own && vectorcraft_doc::cmyk::valid_icc(icc, *b"RGB "));
-            let rgba = if icc.is_some() || colorized { img.to_rgba8() } else { vectorcraft_doc::source_icc::shown_rgba8(&img) };
+            let rgba = if icc.is_some() || colorized { img.to_rgba8() } else { vectorcraft_doc::source_icc::shown_rgba8_by_number(&img) };
             let rgb: Vec<u8> = rgba.as_chunks::<4>().0.iter().flat_map(|p| [p[0], p[1], p[2]]).collect();
             Image::from_raw(width, height, ChannelLayout::Rgb, SampleType::U8, rgb).map_err(|e| e.to_string())?.with_icc(icc)
         }
         Format::Gif | Format::Bmp if converts() => {
-            let rgba = vectorcraft_doc::source_icc::shown_rgba8(&img);
+            let rgba = vectorcraft_doc::source_icc::shown_rgba8_by_number(&img);
             let px = rgba.as_chunks::<4>().0.iter();
             let (layout, samples) = match img.layout() {
                 ChannelLayout::Gray => (ChannelLayout::Gray, px.map(|p| p[0]).collect()),

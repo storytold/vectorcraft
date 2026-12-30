@@ -154,11 +154,11 @@ impl Walk {
     }
 }
 
-/// Whether the pages of `pdf` paint any colour in an `ICCBased` CMYK space, on layers that are off
-/// too: what an import of them notes in [`crate::import_color::Colors::icc_cmyk`], without
-/// importing them. Images don't count: they keep their own profile. `false` when the read is
-/// cancelled.
-pub(crate) fn paints_in_icc_cmyk(pdf: &Pdf) -> bool {
+/// Whether the 0-based `pages` of `pdf` (`None`: all of them) paint any colour in an `ICCBased` CMYK
+/// space, on layers that are off too: what an import of them notes in
+/// [`crate::import_color::Colors::icc_cmyk`], without importing them. Images don't count: they keep
+/// their own profile. `false` when the read is cancelled.
+pub(crate) fn paints_in_icc_cmyk(pdf: &Pdf, pages: Option<&[usize]>) -> bool {
     let mut settings = InterpreterSettings {
         warning_sink: std::sync::Arc::new(|_| {}),
         extended_warning_sink: std::sync::Arc::new(|_| {}),
@@ -167,7 +167,7 @@ pub(crate) fn paints_in_icc_cmyk(pdf: &Pdf) -> bool {
     };
     let ocgs = Ocgs::read(pdf);
     ocgs.show_all(&mut settings);
-    if pages_paint_in_icc_cmyk(pdf, &settings) {
+    if pages_paint_in_icc_cmyk(pdf, pages, &settings) {
         return true;
     }
     // Every group on hides the art shown while a group is off (an `AnyOff` or `AllOff`
@@ -176,14 +176,16 @@ pub(crate) fn paints_in_icc_cmyk(pdf: &Pdf) -> bool {
         return false;
     }
     ocgs.set_interpreter_visibility(&mut settings, false);
-    pages_paint_in_icc_cmyk(pdf, &settings)
+    pages_paint_in_icc_cmyk(pdf, pages, &settings)
 }
 
 /// [`paints_in_icc_cmyk`] of the art the interpreter draws with `settings`.
-fn pages_paint_in_icc_cmyk(pdf: &Pdf, settings: &InterpreterSettings) -> bool {
+fn pages_paint_in_icc_cmyk(pdf: &Pdf, pages: Option<&[usize]>, settings: &InterpreterSettings) -> bool {
     let cache = InterpreterCache::new();
     let mut probe = Probe::default();
-    for page in pdf.pages().iter() {
+    let all = pdf.pages();
+    let picked: Vec<usize> = pages.map_or_else(|| (0..all.len()).collect(), <[usize]>::to_vec);
+    for page in picked.into_iter().filter_map(|n| all.get(n)) {
         if vectorcraft_doc::cancel::is_cancelled() {
             return false;
         }
@@ -371,11 +373,11 @@ pub(crate) fn adopt_cmyk(pdf: &Pdf, painted: impl FnOnce() -> bool, doc: &mut Do
 
 /// The color settings in force with the profile that [`adopt_cmyk`] tags a document with as their CMYK
 /// space, noted as settings that inks went through ([`cmyk_source`]). `None` when the `ICCBased` CMYK
-/// spaces of `pdf` hold no profile, different ones or one that can't be used, and when the pages paint no
-/// color in them. `painted`: they are known to.
-pub(crate) fn cmyk_settings(pdf: &Pdf, painted: bool) -> Option<Arc<cms::Cms>> {
+/// spaces of `pdf` hold no profile, different ones or one that can't be used, and when the 0-based
+/// `pages` that are imported (`None`: all of them) paint no color in them. `painted`: they are known to.
+pub(crate) fn cmyk_settings(pdf: &Pdf, pages: Option<&[usize]>, painted: bool) -> Option<Arc<cms::Cms>> {
     let Profiles::One(bytes) = profiles(pdf, 4, crate::import_image::cmyk_profile) else { return None };
-    if !painted && !vectorcraft_doc::depth::with_deep_stack(|| paints_in_icc_cmyk(pdf)) {
+    if !painted && !vectorcraft_doc::depth::with_deep_stack(|| paints_in_icc_cmyk(pdf, pages)) {
         return None;
     }
     let through = cmyk_source(Some(&bytes));

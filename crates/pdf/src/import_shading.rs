@@ -1360,11 +1360,6 @@ fn same_geom(a: &GradientGeom, b: &GradientGeom) -> bool {
     near(a.start, b.start) && near(a.end, b.end) && near(a.focal_point(), b.focal_point()) && (a.aspect - b.aspect).abs() < 0.01
 }
 
-/// Do `content` and the art of `mask` each paint one gradient, as [`fold_stop_opacity`] takes them?
-pub(crate) fn may_fold(content: &Node, mask: &OpacityMask) -> bool {
-    only_gradient(content).is_some() && only_leaf(&mask.art).and_then(only_gradient).is_some()
-}
-
 /// `content` (a path painting one gradient) drawn through `mask` (clipped, not inverted, the same
 /// gradient in shades of grey: how gradient stop opacity is written) as one gradient with the
 /// mask's luminance as stop opacity. `None` too when the mask needs a stop where a gradient in
