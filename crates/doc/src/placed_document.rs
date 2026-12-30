@@ -531,6 +531,16 @@ fn prefix(key: &str) -> String {
     format!("{RESOURCE_PREFIX}{key}/")
 }
 
+/// The name in a document of resource `name` of a file placed in it, whose names start with `namespace`
+/// there ([`Document::placed_prefix`]). `name` can be that of a file placed further inside: the names of
+/// nested files have all their [`RESOURCE_PREFIX`]es in front. A resource that the file stores itself
+/// ([`Document::stores_image`]) has `namespace` before its whole name instead.
+pub fn name_within(namespace: &str, name: &str) -> String {
+    let local = name.trim_start_matches(RESOURCE_PREFIX);
+    let nested = &name[..name.len() - local.len()];
+    format!("{nested}{namespace}{local}")
+}
+
 /// `key` without the number that the names of a file's resources can end it with
 /// (`placed:<key>~2/`, [`Document::free_prefix`]). `None` when it does not end with one.
 pub fn unnumbered(key: &str) -> Option<&str> {
@@ -1734,7 +1744,9 @@ impl ReadDocument {
         self.preview
     }
 
-    /// Whether this read shows earlier art in place of a read that misses a linked file.
+    /// Whether this read shows earlier art, with its inks as they were, in place of a read that misses a
+    /// linked file. Earlier art without inks is right in all color settings: its own read is given for
+    /// it, which is not a stand-in.
     pub fn is_stand_in(&self) -> bool {
         self.inks.stand_in
     }
@@ -5438,6 +5450,12 @@ impl Document {
         self.placed_reads.mounted.patterns.contains(name)
     }
 
+    /// Whether the document stores the image or placed file `key` itself, and did not get it from a file
+    /// placed in it ([`Self::with_placed_art`]). The keys of both can start with [`RESOURCE_PREFIX`].
+    pub fn stores_image(&self, key: &str) -> bool {
+        self.images.contains_key(key) && !self.placed_reads.mounted.images.contains(key)
+    }
+
     /// Drop the resources [`Self::with_placed_art`] added under its names (what a save leaves out).
     /// The document's own resources stay, those under such names included.
     pub fn drop_placed_resources(&mut self) {
@@ -7093,6 +7111,19 @@ pub(crate) mod tests {
         ];
         for (key, plain) in cases {
             assert_eq!(unnumbered_nested(key).as_deref(), plain, "{key}");
+        }
+    }
+
+    /// The prefixes of the files around a resource all come first in its name, however deep it is.
+    #[test]
+    fn the_name_of_a_resource_within_a_file_keeps_all_prefixes_in_front() {
+        let cases = [
+            ("placed:a/", "x", "placed:a/x"),
+            ("placed:a/", "placed:b/x", "placed:placed:a/b/x"),
+            ("placed:placed:a~2/b/", "placed:placed:c/d~3/x", "placed:placed:placed:placed:a~2/b/c/d~3/x"),
+        ];
+        for (namespace, name, within) in cases {
+            assert_eq!(name_within(namespace, name), within, "{name} in {namespace}");
         }
     }
 

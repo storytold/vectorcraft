@@ -909,18 +909,20 @@ impl OutputSearch {
 }
 
 fn primary_places<'a>(link: &'a LinkInfo, base: LinkBase<'a>) -> impl Iterator<Item = String> + 'a {
-    let (relative, other) = (link.relative.as_deref(), base.doc != base.relative);
-    let stored = [
-        (Some(link.path.as_str()), base.doc),
-        (relative, base.relative),
-        (relative.filter(|_| other), base.doc),
-        (Some(link.name()), base.doc),
-        (other.then_some(link.name()), base.relative),
-    ];
+    let other = base.doc != base.relative;
+    let named = [(Some(link.name()), base.doc), (other.then_some(link.name()), base.relative)];
+    let named = named.into_iter().filter_map(move |(p, from)| follow_from(p?, from, base.doc, fileio::document_path));
     // A file moved with its folders kept (a package's `Links` folder, written by another computer as
     // an absolute path): the last folders of the stored path, from the document's folder.
     let tails = path_tails(link).into_iter().filter_map(move |t| follow_from(&t, base.doc, base.doc, fileio::document_path));
-    stored.into_iter().filter_map(move |(p, from)| follow_from(p?, from, base.doc, fileio::document_path)).chain(tails)
+    stored_places(link, base).chain(named).chain(tails)
+}
+
+/// The places that the paths stored in `link` name, the absolute path first, whether or not a file is there.
+pub(super) fn stored_places<'a>(link: &'a LinkInfo, base: LinkBase<'a>) -> impl Iterator<Item = String> + 'a {
+    let (relative, other) = (link.relative.as_deref(), base.doc != base.relative);
+    let stored = [(Some(link.path.as_str()), base.doc), (relative, base.relative), (relative.filter(|_| other), base.doc)];
+    stored.into_iter().filter_map(move |(p, from)| follow_from(p?, from, base.doc, fileio::document_path))
 }
 
 fn copy_places<'a>(link: &'a LinkInfo, base: LinkBase<'a>) -> impl Iterator<Item = String> + 'a {

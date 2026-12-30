@@ -600,9 +600,11 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     let created = vectorcraft_doc::metadata::output_time();
     let mut renderer = vectorcraft_render::Renderer::new();
     let mut carries_editing = false;
+    let mut carries_native = false;
     for (board, region, origin) in pages {
         let saved = native(&editing, if whole { None } else { board }, set.include_linked);
         let native = super::encode::editing_attachment(saved, |warning| enc.add_warnings([warning.as_str()]));
+        carries_native |= native.is_some();
         let editable = if set.editable && native.is_some() {
             let options = vectorcraft_eps::AiEditingOptions {
                 title: doc.info_title().to_owned(),
@@ -669,7 +671,8 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     enc.warnings.splice(..0, warnings);
     // The file's type is always outlines or pixels, for Save as for Export.
     enc.warnings.extend(crate::cmd::fonts::export_font_warnings(doc, &doc.layers, Some(&shown), super::export::HiddenArtwork::Omitted));
-    enc.warnings.extend(not_included);
+    // Without the native document, the file holds no placed document.
+    enc.warnings.extend(not_included.into_iter().filter(|_| carries_native));
     enc.areas = Some(regions);
     Ok(enc)
 }

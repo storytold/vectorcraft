@@ -237,12 +237,11 @@ fn print_fallback_warnings_follow_the_selected_sheets() {
     }
 }
 
-#[test]
-fn bitmap_preflight_matches_print_preview_past_the_vector_placement_limit() {
+/// A session whose document places a file that holds `count` placed files without art, each read already.
+fn session_placing(count: usize) -> Session {
     use std::sync::Arc;
 
     use craft_geom::{Affine, Rect};
-    use vectorcraft_doc::placed_document::MAX_PLACED_READS;
     use vectorcraft_doc::{Document, ImageBlob, LinkInfo, Node, NodeId, NodeKind, PlacedDocument};
 
     let (mut s, _) = session();
@@ -261,7 +260,7 @@ fn bitmap_preflight_matches_print_preview_past_the_vector_placement_limit() {
     let data = ImageBlob::new("application/json", b"verified-test-placement".to_vec());
     let mut parent = Document::new(40.0, 40.0);
     let mut children = Vec::new();
-    for i in 0..=MAX_PLACED_READS {
+    for i in 0..count {
         let child = placement(format!("preflight-policy-child-{i}"));
         let id = NodeId(1000 + i as u64);
         parent.images.insert(child.key.clone(), ImageBlob { proxy: Some(preview.clone()), ..data.clone() });
@@ -278,6 +277,31 @@ fn bitmap_preflight_matches_print_preview_past_the_vector_placement_limit() {
     let id = doc.alloc_id();
     let layer = doc.layers[0].id;
     doc.insert(Some(layer), 0, Node::new(id, NodeKind::PlacedDocument(Box::new(root)))).unwrap();
+    s
+}
+
+/// The warnings of previews in output drawn in pixels say that they count only part of the art when a
+/// placed file that the output shows holds more placed files than are inspected. So does the check of a
+/// document that prints as a bitmap.
+#[test]
+fn pixel_output_warns_when_it_inspects_only_part_of_the_placed_files() {
+    for (count, shown, partial) in [(4096, true, false), (4097, true, true), (4097, false, false)] {
+        let mut s = session_placing(count);
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
+        std::sync::Arc::make_mut(&mut layer.children_mut().unwrap()[0]).visible = shown;
+        let png = s.execute("document.serialize", &json!({"format": "png", "ppi": 72})).unwrap();
+        let told = png["warnings"].to_string();
+        assert_eq!(told.contains("count only part of the placed artwork"), partial, "{count}, shown: {shown}: {told}");
+        s.execute("print.setup", &json!({"settings": {"advanced": {"printAsBitmap": true}}})).unwrap();
+        let told = s.execute("document.preflight", &json!({"output": "print"})).unwrap()["outputWarnings"].to_string();
+        assert_eq!(told.contains("checked only part of the placed artwork"), partial, "print, {count}, shown: {shown}: {told}");
+    }
+}
+
+#[test]
+fn bitmap_preflight_matches_print_preview_past_the_vector_placement_limit() {
+    let mut s = session_placing(vectorcraft_doc::placed_document::MAX_PLACED_READS + 1);
     for bitmap in [false, true] {
         let settings = json!({"advanced": {"printAsBitmap": bitmap}});
         s.execute("print.setup", &json!({"settings": settings})).unwrap();
