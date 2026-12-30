@@ -20,12 +20,14 @@
 //!
 //! These are not reported:
 //!
-//! - A test that expects the limit to end the work: `unwrap_err()`, `is_err()`, `let _ = …`.
+//! - A test that expects the limit to end the work: `unwrap_err()`, `is_err()`, `let _ = …`, or a panic for the
+//!   other errors only.
 //! - A function that mentions a clock (`with_clock(…)`, `Clock::Fixed(…)`), because the test decides how much
 //!   time passes.
 //! - A function where nothing takes real time: no socket, pipe, thread, program, file lock or wait for another
 //!   thread, in it or in the functions of the file that it calls, or in the one that takes the limit.
-//! - A pace (`poll`, `debounce`, `after`). A late runner does no harm to one.
+//! - A pace (`poll`, `debounce`, `after`), also from a local named `timeout`. A late runner does no harm to one. A
+//!   parameter of the function that has the name of a limit is one all the same.
 //! - A value that a function of another file unwraps, and a client that a field of `self` holds.
 //! - What `timed-gate` reports.
 //! - A test in a file that did not change, when a constant in another file gets a shorter time. `--all` reports it.
@@ -113,15 +115,32 @@ struct Taker {
 impl Declared {
     fn of(m: &[u8], functions: &Functions) -> Self {
         let mut declared = Self::default();
+        let mut unread: Vec<(&str, Span)> = vec![];
         for at in words(m, b"const", 0, m.len()).into_iter().chain(words(m, b"static", 0, m.len())) {
             let from = skip_ws(m, at + m[at..].iter().take_while(|&&c| is_ident(c)).count());
             let name = word_at(m, from);
             let equals = let_pattern_end(m, from);
-            if name.is_empty() || m.get(equals) != Some(&b'=') || words(m, b"Duration", from, equals).is_empty() {
-                continue;
+            if !name.is_empty() && m.get(equals) == Some(&b'=') && !words(m, b"Duration", from, equals).is_empty() {
+                unread.push((name, (equals + 1, statement_end(m, equals))));
             }
-            let value = Lengths { m, all: &[], own: &declared, others: None }.of((equals + 1, statement_end(m, equals)), at);
-            declared.add_duration(name, value);
+        }
+        // A constant can be made from one that comes after it.
+        loop {
+            let lengths = Lengths { m, all: &[], own: &declared, others: None };
+            let read: Vec<Option<f64>> = unread.iter().map(|&(_, value)| lengths.of(value, value.0)).collect();
+            let done = read.iter().all(Option::is_none);
+            let mut left = vec![];
+            for (constant, value) in unread.into_iter().zip(read) {
+                if value.is_some() || done {
+                    declared.add_duration(constant.0, value);
+                } else {
+                    left.push(constant);
+                }
+            }
+            if done {
+                break;
+            }
+            unread = left;
         }
         for at in words(m, b"fn", 0, m.len()) {
             let name = word_at(m, skip_ws(m, at + "fn".len()));
@@ -403,7 +422,8 @@ impl Lengths<'_> {
                 // `timeout`, `Some(timeout)`.
                 let end = if m[from..to].starts_with(b"Some(") { to - 1 } else { to };
                 let local = word_at(m, word_start(m, m[..end].trim_ascii_end().len()));
-                let limit = parameter || names_a_limit(&name) || names_a_limit(local);
+                // In `poll_every(timeout)` the function says that it is a pace.
+                let limit = parameter || names_a_limit(&name) || names_a_limit(local) && !has_word(&name, PACES);
                 if limit && self.is_short(argument) {
                     found.push(Limit { at: from, call: at, taker: By::Call(open), does: limited_by(&name), works: false });
                 }
@@ -433,7 +453,8 @@ impl Lengths<'_> {
                 }
                 let whole = whole_number(m, field, value);
                 if whole || self.is_short(value) {
-                    found.push(Limit { at: value.0, call: start, taker: By::Struct(open), does: limited_by(field), works: whole });
+                    let works = whole && is_of_a_plug_in(field);
+                    found.push(Limit { at: value.0, call: start, taker: By::Struct(open), does: limited_by(field), works });
                 }
             }
         }
@@ -453,11 +474,18 @@ impl Lengths<'_> {
             let value = (skip_ws(m, equals + 1), statement_end(m, equals));
             let whole = whole_number(m, name, value);
             if whole || self.is_short(value) {
-                found.push(Limit { at: value.0, call: field, taker: By::Assignment, does: limited_by(name), works: whole });
+                let works = whole && is_of_a_plug_in(name);
+                found.push(Limit { at: value.0, call: field, taker: By::Assignment, does: limited_by(name), works });
             }
         }
         found
     }
+}
+
+/// Whether the field, such as `wall_time_ms`, limits the run of a plug-in. Another number of milliseconds can be a
+/// setting that the test only reads back.
+fn is_of_a_plug_in(field: &str) -> bool {
+    has_word(field, &["wall"])
 }
 
 /// Whether the field `name` gets a short length of time as a whole number.
@@ -644,7 +672,7 @@ impl Flow<'_> {
             "is_ok" | "is_ok_and" | "is_some" | "is_some_and" => return Err(outcome && self.asserted(start, false)),
             "timed_out" => return Err(self.asserted(start, true)),
             "unwrap" | "expect" => return if outcome { Err(true) } else { Ok(kind) },
-            "unwrap_or_else" => return if outcome { Err(panics(&self.m[open..close])) } else { Ok(kind) },
+            "unwrap_or_else" => return if outcome { Err(fails_in_time(self.m, (open + 1, close))) } else { Ok(kind) },
             _ if QUIET.contains(&name) || name.starts_with("set_") => return Err(false),
             _ => {}
         }
@@ -720,7 +748,8 @@ impl Flow<'_> {
         if condition {
             // `if let Err(e) = read(&mut stream) { panic!("{e}") }`
             let fails = !words(m, b"Err", pattern.0, pattern.1).is_empty() && m.get(next) == Some(&b'{');
-            return kind == Kind::Outcome && fails && matching(m, next).is_some_and(|close| panics(&m[next..close]));
+            let other = || names_one_error(&m[pattern.0..pattern.1]) && !says_ended(&m[pattern.0..pattern.1]);
+            return kind == Kind::Outcome && fails && !other() && matching(m, next).is_some_and(|close| fails_in_time(m, (next + 1, close)));
         }
         if word_at(m, next) == "else" {
             // `let Err(Timeout) = … else { panic!() }` expects the time to run out.
@@ -789,24 +818,106 @@ fn panics(text: &[u8]) -> bool {
     [&b"panic"[..], b"unreachable"].iter().any(|word| !words(text, word, 0, text.len()).is_empty())
 }
 
-/// Whether an arm for `Err` or `None` of the `match` whose block opens at `open` fails the test.
-fn fails_in_an_arm(m: &[u8], open: usize) -> bool {
-    let Some(close) = matching(m, open) else { return false };
+/// Whether the code names an error that says that the time ran out. The type of `RecvTimeoutError::Disconnected` alone
+/// does not.
+fn says_ended(text: &[u8]) -> bool {
+    let mut at = 0;
+    while at < text.len() {
+        let name = word_at(text, at);
+        let end = at + name.len();
+        if ENDED.iter().any(|ended| *ended != "Cancel" && name.contains(ended)) && !text[skip_ws(text, end).min(text.len())..].starts_with(b"::") {
+            return true;
+        }
+        at = end.max(at + 1);
+    }
+    false
+}
+
+/// Whether the pattern is one error by its name, as `Err(RecvTimeoutError::Disconnected)`, and binds nothing. The time
+/// can have run out in `Err(e)` and in `Err(Error::Io(e))`.
+fn names_one_error(pattern: &[u8]) -> bool {
+    let names: Vec<&[u8]> = pattern.split(|&c| !is_ident(c)).filter(|name| !name.is_empty() && !matches!(*name, b"Err" | b"None")).collect();
+    // The modules of a path are in small letters too.
+    let path = |name: &[u8]| words(pattern, name, 0, pattern.len()).into_iter().any(|at| pattern[at + name.len()..].starts_with(b"::"));
+    !names.is_empty() && names.iter().all(|name| name[0].is_ascii_uppercase() || path(name))
+}
+
+/// The arms of the `match` whose block opens at `open`: the pattern of each with its guard, and its body.
+fn arms(m: &[u8], open: usize) -> Vec<(Span, Span)> {
+    let Some(close) = matching(m, open) else { return vec![] };
+    let mut found = vec![];
     let (mut at, mut from) = (open + 1, open + 1);
     while at < close {
         if m[at..].starts_with(b"=>") {
-            let fails = [&b"Err"[..], b"None"].iter().any(|word| !words(m, word, from, at).is_empty());
             let body = skip_ws(m, at + 2);
             let end = if m[body] == b'{' { matching(m, body).unwrap_or(close) } else { arm_end(m, body, close) };
-            if fails && panics(&m[body..end]) {
-                return true;
-            }
+            found.push(((from, at), (body, end)));
             (at, from) = (end + 1, end + 1);
         } else {
             at = matching(m, at).unwrap_or(at) + 1;
         }
     }
-    false
+    found
+}
+
+/// Whether the `match` whose block opens at `open` fails the test when the time runs out.
+fn fails_in_an_arm(m: &[u8], open: usize) -> bool {
+    let arms = arms(m, open);
+    let text = |span: Span| &m[span.0..span.1];
+    let is_error = |pattern: Span| [&b"Err"[..], b"None"].iter().any(|word| !words(m, word, pattern.0, pattern.1).is_empty());
+    let failed: Vec<_> = arms.iter().filter(|&&(pattern, _)| is_error(pattern)).copied().collect();
+    decided(m, &failed).unwrap_or_else(|| {
+        // An arm for another error says nothing of the time when a later arm takes the rest.
+        let rest = |pattern: Span| !names_one_error(text(pattern)) && (is_error(pattern) || text(pattern).trim_ascii() == b"_");
+        let has_rest = arms.iter().any(|&(pattern, _)| rest(pattern));
+        failed.iter().any(|&(pattern, body)| !(has_rest && names_one_error(text(pattern))) && fails_in_time(m, body))
+    })
+}
+
+/// Whether the condition holds for the other errors than the one it names.
+fn is_negated(condition: &[u8]) -> bool {
+    [&b"!="[..], b"!matches", b"!("].iter().any(|not| {
+        let mut found = condition.windows(not.len()).enumerate().filter(|(_, part)| part == not);
+        // Not the `!(` of `matches!(…)`.
+        found.any(|(at, _)| at == 0 || !is_ident(condition[at - 1]))
+    })
+}
+
+/// What the first arm for the error that says that the time ran out does: whether it fails the test. `None` without
+/// such an arm. A guard with `!=` is for the other errors.
+fn decided(m: &[u8], arms: &[(Span, Span)]) -> Option<bool> {
+    let of_time = arms.iter().find(|&&((from, to), _)| says_ended(&m[from..to]) && !is_negated(&m[from..to]));
+    if of_time.is_none() && arms.iter().any(|&((from, to), _)| says_ended(&m[from..to])) {
+        let rest: Vec<_> = arms.iter().filter(|&&((from, to), _)| !says_ended(&m[from..to])).collect();
+        return Some(rest.iter().any(|&&(_, body)| fails_in_time(m, body)));
+    }
+    of_time.map(|&(_, body)| fails_in_time(m, body))
+}
+
+/// Whether the code that an error runs fails the test when that error says that the time ran out. It can tell the
+/// errors apart in a `match` or an `if` of its own.
+fn fails_in_time(m: &[u8], (from, to): Span) -> bool {
+    if !panics(&m[from..to]) {
+        return false;
+    }
+    let block = |at: usize| (at..to).find(|&open| m[open] == b'{' && enclosing_open(m, open) == enclosing_open(m, at));
+    for at in words(m, b"match", from, to) {
+        if let Some(fails) = block(at).and_then(|open| decided(m, &arms(m, open))) {
+            return fails;
+        }
+    }
+    let condition = words(m, b"if", from, to).into_iter().find_map(|at| Some((at, block(at)?)).filter(|&(at, open)| says_ended(&m[at..open])));
+    let Some((at, open)) = condition else { return true };
+    let Some(close) = matching(m, open).filter(|&close| close < to) else { return true };
+    if is_negated(&m[at..open]) {
+        // The time runs what comes after the block, also its `else`.
+        return fails_in_time(m, (close + 1, to));
+    }
+    let other = skip_ws(m, close + 1);
+    let other = if word_at(m, other) == "else" { block(other).and_then(|open| matching(m, open)).unwrap_or(close) } else { close };
+    let body = &m[open..close];
+    let leaves = [&b"return"[..], b"break", b"continue"].iter().any(|word| !words(body, word, 0, body.len()).is_empty());
+    panics(body) || !leaves && fails_in_time(m, (other + 1, to))
 }
 
 /// The comma that ends the arm whose body starts at `from`, or `close`.
@@ -917,6 +1028,11 @@ fn confirmed_by_the_final_status_read(images: u32) {
             "let Ok(reply) = replies.recv_timeout(Duration::from_millis(500)) else { panic!(\"no reply\") };",
             "match replies.recv_timeout(Duration::from_secs(2)) {\n    Ok(reply) => check(reply),\n    Err(e) => panic!(\"no reply: {e}\"),\n}",
             "if let Err(e) = replies.recv_timeout(Duration::from_secs(2)) {\n    panic!(\"no reply: {e}\");\n}",
+            "match replies.recv_timeout(Duration::from_secs(2)) {\n    Ok(reply) => check(reply),\n    Err(RecvTimeoutError::Timeout) => panic!(\"no reply\"),\n    Err(RecvTimeoutError::Disconnected) => {}\n}",
+            "match fetch_within(url, Duration::from_secs(2)) {\n    Ok(reply) => check(reply),\n    Err(Error::Io(e)) => panic!(\"no reply: {e}\"),\n    Err(_) => {}\n}",
+            "let reply = replies.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|e| match e {\n    RecvTimeoutError::Timeout => panic!(\"no reply\"),\n    RecvTimeoutError::Disconnected => 0,\n});",
+            "let reply = replies.recv_timeout(Duration::from_secs(2)).unwrap_or_else(|e| {\n    if e == RecvTimeoutError::Timeout { panic!(\"no reply\") }\n    0\n});",
+            "assert_eq!(fetch(url, Some(TIMEOUT)), Ok(7));\nconst TIMEOUT: Duration = BASE;\nconst BASE: Duration = Duration::from_millis(100);",
             "let (guard, out) = ready.wait_timeout(guard, Duration::from_secs(1)).unwrap();\nassert!(!out.timed_out());",
             "assert!(watcher.wait(Duration::from_secs(1)), \"the change is seen\");",
             "assert!(matches!(fetch_within(url, 2 * Duration::from_secs(1)), Ok(7)));",
@@ -977,6 +1093,17 @@ fn confirmed_by_the_final_status_read(images: u32) {
             // No limit.
             "let store = Store::open(StoreOptions { debounce: Duration::from_millis(100) }).unwrap();\nstore.save(1).unwrap();",
             "poll_every(Duration::from_millis(5), &listener).unwrap();",
+            "let timeout = Duration::from_millis(50);\npoll_every(timeout, &listener).unwrap();",
+            // Only another error than the one of the time fails the test.
+            "match replies.recv_timeout(Duration::from_millis(5)) {\n    Ok(reply) => check(reply),\n    Err(RecvTimeoutError::Timeout) => {}\n    Err(RecvTimeoutError::Disconnected) => panic!(\"gone\"),\n}",
+            "match replies.recv_timeout(Duration::from_millis(5)) {\n    Ok(reply) => check(reply),\n    Err(mpsc::RecvTimeoutError::Disconnected) => panic!(\"gone\"),\n    _ => {}\n}",
+            "match replies.recv_timeout(Duration::from_millis(5)) {\n    Ok(reply) => check(reply),\n    Err(e) if e != RecvTimeoutError::Timeout => panic!(\"{e}\"),\n    Err(_) => {}\n}",
+            "match stream.read_within(Duration::from_millis(5)) {\n    Ok(n) => check(n),\n    Err(e) if matches!(e.kind(), ErrorKind::TimedOut) => {}\n    Err(e) => panic!(\"{e}\"),\n}",
+            "replies.recv_timeout(Duration::from_millis(5)).unwrap_or_else(|e| match e {\n    RecvTimeoutError::Timeout => 0,\n    RecvTimeoutError::Disconnected => panic!(\"gone\"),\n});",
+            "replies.recv_timeout(Duration::from_millis(5)).unwrap_or_else(|e| {\n    if e == RecvTimeoutError::Timeout { return 0; }\n    panic!(\"{e}\");\n});",
+            "replies.recv_timeout(Duration::from_millis(5)).unwrap_or_else(|e| if e != RecvTimeoutError::Timeout { panic!(\"{e}\") } else { 0 });",
+            "if let Err(RecvTimeoutError::Disconnected) = replies.recv_timeout(Duration::from_millis(5)) {\n    panic!(\"gone\");\n}",
+            "if let Err(e) = replies.recv_timeout(Duration::from_millis(5)) {\n    if !matches!(e, RecvTimeoutError::Timeout) { panic!(\"{e}\"); }\n}",
             "server.busy_after(Duration::from_millis(50)).run().unwrap();",
             "file.set_modified(stamp + Duration::from_secs(2)).unwrap();",
             // The time for a read does not end a write, and it takes no time to ask for an address.
@@ -1004,6 +1131,11 @@ fn confirmed_by_the_final_status_read(images: u32) {
         let assigned =
             "#[test]\nfn runs() {\n    let mut limits = Limits::default();\n    limits.wall_time_ms = 50;\n    run(&limits).unwrap();\n}\n";
         assert_eq!(hits(assigned).len(), 1);
+        // Another whole number is a limit only where something takes real time.
+        for other in [run("timeout_ms: 50", ".unwrap()"), hits(&assigned.replace("wall_time_ms", "timeout_ms")).len()] {
+            assert_eq!(other, 0);
+        }
+        assert_eq!(in_test("fetch(url, Limits { timeout_ms: 50 }).unwrap();"), 1);
     }
 
     #[test]
@@ -1024,6 +1156,12 @@ fn confirmed_by_the_final_status_read(images: u32) {
         let runs = "#[test]\nfn runs() {\n    assert_eq!(bounded(Duration::from_millis(1), || {}).unwrap(), 7);\n}\n";
         assert_eq!(hits_with("crates/x/src/device/tests.rs", runs, &ctx).len(), 1, "the function starts a thread");
         assert_eq!(hits_with("crates/x/src/device/tests.rs", &runs.replace("bounded", "planned"), &ctx).len(), 0, "it takes no real time");
+        let ready = "pub fn poll_until_ready(socket: &TcpStream, timeout: Duration) -> io::Result<u8> {\n    socket.peek(&mut [0])\n}\n";
+        let ready = with(&[("crates/x/src/device.rs", ready)]);
+        let polls = "#[test]\nfn polls() {\n    poll_until_ready(&socket, Duration::from_millis(1)).unwrap();\n}\n";
+        assert_eq!(hits_with("crates/x/src/device/tests.rs", polls, &ready).len(), 0, "CONTROL: nothing in the function starts work");
+        let connects = polls.replace("    poll", "    let socket = TcpStream::connect(ADDRESS).unwrap();\n    poll");
+        assert_eq!(hits_with("crates/x/src/device/tests.rs", &connects, &ready).len(), 1, "the parameter is a limit");
         let client = "pub fn fetch(timeouts: &Timeouts) -> io::Result<u8> {\n    TcpStream::connect(ADDRESS)?;\n    Ok(1)\n}\n";
         let with_client = with(&[("crates/x/src/client.rs", client)]);
         let fetches = "#[test]\nfn fetches() {\n    let timeouts = Timeouts { read: Duration::from_millis(500) };\n    assert_eq!(fetch(&timeouts).unwrap(), 1);\n}\n";
