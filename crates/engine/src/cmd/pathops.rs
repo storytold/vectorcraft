@@ -27,7 +27,9 @@ pub(crate) use vectorcraft_flatten::outline::{
 use vectorcraft_flatten::own_paint::{PaintScope, before_leaving};
 use vectorcraft_render::effects::open_operands::{close_filled, fills_nothing, subpath_without_area};
 use vectorcraft_render::effects::stroke::{trims_inner_lobes, with_lobe_fallback, with_trim_inner_lobes};
-use vectorcraft_render::effects::{SymbolArtBudget, offset_filled};
+use vectorcraft_render::effects::{
+    SymbolArtBudget, close_gaps, close_shape_gaps, joining_precision, note_incomplete_effect, noting_incomplete_effects, offset_filled,
+};
 
 use super::edit::{selected_roots, selected_roots_for_pathfinder, selection_roots};
 use super::expand::{LEFT_AS_THEY_ARE, report_left_because};
@@ -152,7 +154,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Pathfinder Options…",
             ["Window", "Pathfinder"],
             None,
-            "{precision?: pt 0.001..10 (0.01; how closely the Pathfinder operations follow the paths: results are refit to within it and pieces thinner than it are dropped; Outline treats crossings closer together than precision / 10000 as one point, or than the tolerance for the art's size when that is larger), removeRedundantPoints?: bool (false; the results lose the anchors that don't change their shape), removeUnpainted?: bool (false; Divide and Outline leave out the pieces of objects with no fill)} Pathfinder Options, kept in the preferences and used by every later Shape Mode and Pathfinder operation (not Trap); {} reads them → the options",
+            "{precision?: pt 0.001..10 (0.01; how closely the Pathfinder operations follow the paths: results are refit to within it and pieces thinner than it are dropped; Unite, Exclude and Merge join edges with a gap of at most it, and at most 10 µm, between them; Outline treats crossings closer together than precision / 10000 as one point, or than the tolerance for the art's size when that is larger), removeRedundantPoints?: bool (false; the results lose the anchors that don't change their shape), removeUnpainted?: bool (false; Divide and Outline leave out the pieces of objects with no fill)} Pathfinder Options, kept in the preferences and used by every later Shape Mode and Pathfinder operation (not Trap); {} reads them → the options",
             always,
             pathfinder_options
         ),
@@ -1180,7 +1182,8 @@ pub(crate) fn remove_each(d: &mut Document, ids: &[NodeId]) -> Result<()> {
 #[serde(default, rename_all = "camelCase")]
 pub struct PathfinderOptions {
     /// How closely results follow the paths (pt): they are refit to within it and pieces thinner
-    /// than it are dropped ([`po::pathfinder_with`]).
+    /// than it are dropped ([`po::pathfinder_with`]). Unite, Exclude and Merge join edges with a gap
+    /// of at most this between them ([`close_gaps`]).
     pub precision: f64,
     /// Results lose the anchors that don't change their shape (to within `precision`).
     pub remove_redundant_points: bool,
@@ -1883,6 +1886,29 @@ fn no_shapes_error<'a>(label: &str, leaves: impl Iterator<Item = &'a ClippedLeaf
     EngineError::Other(format!("{label}: select paths, compound paths, groups or text"))
 }
 
+/// The warning of Unite, Exclude and Merge when the search for thin gaps between the shapes ([`close_gaps`])
+/// stops at its limit.
+const THIN_GAPS_LEFT_WARNING: &str = "the shapes have too many edges to close thin gaps between them; select fewer objects to close the gaps";
+
+/// Take the shapes of `n` and report whether an effect was left incomplete.
+fn take_pf_operand(operands: &mut Operands<'_>, n: &Node) -> Result<bool> {
+    let (taken, incomplete) = noting_incomplete_effects(|| operands.take(n, None));
+    if incomplete {
+        note_incomplete_effect();
+    }
+    taken.map(|()| incomplete)
+}
+
+/// `paths` with those that `moved` has by their index in place of the drawn ones.
+fn with_moved<'a>(mut paths: Vec<(&'a PathData, FillRule)>, moved: &'a [(usize, PathData)]) -> Vec<(&'a PathData, FillRule)> {
+    for (i, path) in moved {
+        if let Some(slot) = paths.get_mut(*i) {
+            slot.0 = path;
+        }
+    }
+    paths
+}
+
 fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
     let shape_mode =
         matches!(op, PathfinderOp::Unite | PathfinderOp::MinusFront | PathfinderOp::Intersect | PathfinderOp::Exclude | PathfinderOp::MinusBack);
@@ -1901,16 +1927,17 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
     let options = pf_options(s, p, &format!("object.pathfinder.{}", pf_id(op)))?;
     // Preserve thin pieces through clipping and group unions so they can join before Unite's final refit.
     let operand_precision = if op == PathfinderOp::Unite { UNITE_RUN_PRECISION } else { options.precision };
-    let (ids, warning) = s.edit(label, |d, sel| {
+    let (ids, warnings) = s.edit(label, |d, sel| {
         let into_compound = shape_mode && shape_mode_into_compound(d, &roots, label)?;
         let mut operands = Operands::new(d, op, operand_precision, shape_mode);
         let mut prepared = Vec::new();
+        let mut incomplete_effects = false;
         for id in &roots {
             let n = d.node(*id).ok_or(EngineError::NoNode(*id))?;
             if holds_uncombined(d, n, true) {
                 return Err(too_complex(label));
             }
-            operands.take(n, None)?;
+            incomplete_effects |= take_pf_operand(&mut operands, n)?;
             let mut leaves = std::mem::take(&mut operands.leaves);
             use_boundary_rule(d, *id, shape_mode, &mut leaves);
             prepared.push((n, leaves));
@@ -1921,6 +1948,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
         }
         // Build the stack (back → front); names are separate from paint/style identity.
         let mut no_area = false;
+        let mut gaps_left = false;
         let mut styles: Vec<Style> = vec![];
         let mut shapes: Vec<po::Shape> = vec![];
         let mut names = vec![];
@@ -2013,6 +2041,10 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
                 if grouped {
                     no_area = no_area || parts.iter().any(|(_, p, r)| has_open_subpath_without_area(p, *r));
                     let refs: Vec<(&PathData, FillRule)> = parts.iter().map(|(_, p, r)| (p, *r)).collect();
+                    // Members that touch are one shape to the final precision, whatever the group is united at.
+                    let closed = close_gaps(&refs, joining_precision(op, options.precision));
+                    gaps_left = gaps_left || closed.is_err();
+                    let refs = with_moved(refs, closed.as_deref().unwrap_or_default());
                     let united = unite_in_runs(&refs, operand_precision).map_err(|e| EngineError::Other(format!("{label}: {e}")))?;
                     let keep_empty = united.is_empty();
                     if keep_empty {
@@ -2044,6 +2076,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
         if shapes.iter().any(|s| s.path.subpaths.iter().any(|sp| sp.anchors.iter().any(|a| !(a.p.x.is_finite() && a.p.y.is_finite())))) {
             return Err(EngineError::Other("paths contain invalid coordinates".into()));
         }
+        gaps_left = close_shape_gaps(op, &mut shapes, options.precision).is_err() || gaps_left;
         let (mut results, warning) = if op == PathfinderOp::Unite {
             let refs: Vec<(&PathData, FillRule)> = shapes.iter().map(|s| (&s.path, s.rule)).collect();
             let united = unite_in_runs(&refs, options.precision).map_err(|e| EngineError::Other(format!("{label}: {e}")))?;
@@ -2157,11 +2190,20 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
         super::textwrap::share_wrap(d, &mut new_node, &roots);
         let nid = d.wrap(&roots, |_| new_node)?;
         sel.set([nid]);
-        Ok((vec![nid], warning.or(no_area.then_some(SHAPE_MODE_OPEN_PATH_NO_AREA))))
+        let warnings = [
+            warning.or(no_area.then_some(SHAPE_MODE_OPEN_PATH_NO_AREA)),
+            gaps_left.then_some(THIN_GAPS_LEFT_WARNING),
+            incomplete_effects.then_some("a geometry effect could not be applied in full"),
+        ];
+        Ok((vec![nid], warnings))
     })?;
     let mut out = ids_json(&ids);
-    if let Some(warning) = warning {
-        out["warning"] = json!(warning);
+    let warnings: Vec<&str> = warnings.into_iter().flatten().collect();
+    if !warnings.is_empty() {
+        out["warning"] = json!(warnings.join("; "));
+    }
+    if warnings.len() > 1 {
+        out["warningDetails"] = json!(warnings);
     }
     Ok(out)
 }

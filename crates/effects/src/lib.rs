@@ -68,6 +68,7 @@ pub mod stroke;
 mod stylize;
 pub mod svg_filter;
 mod tile_work;
+mod touching;
 pub mod trap;
 mod type_combine;
 mod type_overlap;
@@ -219,6 +220,7 @@ pub use tile_work::{
     DashPen, FREE_PERIOD_COPIES, MIN_GRADIENT_BAND, PeriodCopies, TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWork, TileWriter, TypeArt,
     TypePieces, TypeStrokes, type_as_outlines, type_beside_text,
 };
+pub use touching::{TooManyEdges, WIDEST_CLOSED_GAP, close_gaps, close_shape_gaps, joining_precision};
 pub use trap::TRAP;
 pub use type_combine::{combined_type_outline, combined_type_pieces, has_letters};
 pub use type_overlap::glyphs_overlap;

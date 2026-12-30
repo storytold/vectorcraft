@@ -299,6 +299,37 @@ fn trim_and_merge() {
     assert_eq!(g.children().unwrap().len(), 1);
 }
 
+/// Shapes whose edges touch but for a gap within the Precision become one path in Unite, Exclude and Merge, in
+/// one undo step, also when they are members of a group. A wider gap stays.
+#[test]
+fn operations_that_join_shapes_close_a_thin_gap_between_them() {
+    for (gap, precision, contours) in [(0.004, 0.01, 1), (0.02, 0.01, 2), (0.02, 0.1, 1)] {
+        for (op, grouped) in [("unite", false), ("unite", true), ("exclude", false), ("merge", false)] {
+            let mut s = session();
+            let mut selected = vec![rect(&mut s, 0.0, 0.0, 50.0, 50.0).0, rect(&mut s, 50.0 + gap, 0.0, 50.0, 50.0).0];
+            s.execute("select.set", &json!({"ids": selected})).unwrap();
+            if grouped {
+                selected = vec![s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap()];
+                selected.push(rect(&mut s, 200.0, 0.0, 50.0, 50.0).0);
+                s.execute("select.set", &json!({"ids": selected})).unwrap();
+            }
+            let before = s.doc().unwrap().doc.clone();
+            let steps = s.doc().unwrap().history.undo.len();
+            let made = ids(&s.execute(&format!("object.pathfinder.{op}"), &json!({"precision": precision})).unwrap());
+            assert_eq!(s.doc().unwrap().history.undo.len(), steps + 1);
+            let mut paths = vec![];
+            for id in made {
+                let result = node(&s, id);
+                let parts: Vec<NodeId> = if op == "merge" { result.children().unwrap().iter().map(|c| c.id).collect() } else { vec![id] };
+                paths.extend(parts.into_iter().flat_map(|part| path_of(&s, part).0.subpaths));
+            }
+            assert_eq!(paths.len(), contours + usize::from(grouped), "{op}, gap {gap}, precision {precision}, grouped {grouped}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(*s.doc().unwrap().doc, *before);
+        }
+    }
+}
+
 #[test]
 fn crop_and_outline() {
     let mut s = session();

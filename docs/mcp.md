@@ -15713,7 +15713,16 @@ than `precision / 10000` as one point, or than the tolerance for the art's size 
 within ten times that distance of each other along their whole length as one edge; 0.01 keeps the earlier output, and
 scaling the art and the precision together gives the same pieces at the new size), `removeRedundantPoints` takes the
 anchors that don't change a result's shape off it, and `removeUnpainted` makes Divide and Outline leave out the pieces
-of objects with no fill (or only hidden fills). Both default to false; `{}` reads the options. Each Shape Mode and
+of objects with no fill (or only hidden fills). Both default to false; `{}` reads the options. Where an edge of one
+shape runs beside an edge of another with a gap of at most `precision`, and at most 10 µm (about 0.028 pt), Unite,
+Exclude and Merge (between shapes of one fill) put the edge in front on the one behind it, so the shapes become one
+path. The Unite, Exclude and Merge effects do the same, and the members that a compound shape adds or excludes close
+gaps up to 0.01 pt. Gaps inside one path stay. If the search stops at its work limit, shapes are combined with their
+original gaps, and direct Pathfinder commands include a `warning`. If a selected shape's live effect or compound shape
+could not be evaluated in full, the command uses the shapes that evaluation produced and warns that a geometry effect
+could not be applied in full. When there are multiple warnings, `warning` joins them with `; ` and `warningDetails`
+lists them as separate strings. Expand Appearance reports an incomplete effect as a warning if other objects expand or
+an error if nothing expands and no higher-priority error applies. Each Shape Mode and
 Pathfinder command (`object.pathfinder.unite` … `minusBack`) also takes `precision`, `removeRedundantPoints` and
 `removeUnpainted` for one run; the values it used join its journal entry, so a replay or an action gives the same art
 whatever the options are then. Unite, Minus Front, Intersect, Exclude and Minus Back close open paths, so a straight
