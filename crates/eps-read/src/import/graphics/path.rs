@@ -250,7 +250,8 @@ impl Interp<'_> {
     // ---------- painting ----------
 
     pub(in super::super) fn fill_path(&mut self, bp: BezPath, rule: FillRule) -> Res {
-        if bp.elements().is_empty() || self.g.null {
+        // Points alone enclose nothing, such as the `moveto` before a `charpath` of codes that draw no glyph.
+        if self.g.null || bp.elements().iter().all(|e| matches!(e, PathEl::MoveTo(_))) {
             return Ok(());
         }
         // A mesh pattern paints its shading inside the path.

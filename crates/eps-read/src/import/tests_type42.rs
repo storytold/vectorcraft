@@ -144,7 +144,8 @@ fn a_missing_glyph_name_shows_the_glyph_for_missing_characters() {
         ("(\\001\\002\\003) show", 2),
         ("(\\002) false charpath fill", 1),
         ("(\\002\\003) false charpath fill", 1),
-        ("(\\003) false charpath fill", 0),
+        // The square alone: the path of the code is the point it starts from.
+        ("(\\003) false charpath fill 50 50 5 5 rectfill", 1),
     ] {
         let r = read(&format!("{program}/Plain42 findfont 40 scalefont setfont 10 20 moveto {used}"));
         let paths = all(&r.document).iter().filter(|n| matches!(n.kind, NodeKind::Path { .. })).count();
