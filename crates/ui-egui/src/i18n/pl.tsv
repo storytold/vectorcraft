@@ -2578,7 +2578,7 @@ digits	Malayalam	Malajalam
 	The key color becomes the stroke color. The other colors shift their hue by the same amount and keep their saturation and brightness.	Kolor kluczowy staje się kolorem obrysu. Pozostałe kolory przesuwają się po kole barw o tyle samo co kolor kluczowy i zachowują nasycenie oraz jasność.
 	Size:	Rozmiar:
 	Calligraphic Brush Options	Opcje pędzla kaligraficznego
-	Bristle Brush Options	Opcje pędzla włosiankowego
+	Bristle Brush Options	Opcje pędzla z włosia
 	Roundness	Okrągłość
 	Roundness:	Okrągłość:
 	Shape:	Kształt:
@@ -3667,7 +3667,7 @@ theme	Appearance	Wygląd
 	Calligraphic Brush	Pędzel kaligraficzny
 	Scatter Brush	Pędzel rozproszony
 	Art Brush	Pędzel artystyczny
-	Bristle Brush	Pędzel włosiankowy
+	Bristle Brush	Pędzel z włosia
 	Pattern Brush	Pędzel wzorka
 	missing from the Brushes panel	brak w panelu Pędzle
 	built in	wbudowany
@@ -11102,3 +11102,11 @@ breakText	Glyphs	Glify
 # #5804 native-picked raster editor (draft translations; native review welcome).
 	Edit Original with:	Edytuj oryginał w:
 file-filter	Applications	Aplikacje
+
+# AI-assisted clean-room interface additions; native-language review pending.
+	The document was reverted. Reopen this dialog to continue.	Przywrócono dokument. Otwórz ponownie to okno dialogowe, aby kontynuować.
+	Finish the active edit first.	Najpierw zakończ bieżącą edycję.
+	This dialog was opened in a different document.	To okno dialogowe zostało otwarte w innym dokumencie.
+	Select a Repeater.	Zaznacz powielacz.
+	Remove master	Usuń wzorzec
+	Remove instance	Usuń instancję
