@@ -454,8 +454,8 @@ struct OutlineDepth<'a> {
     in_live: bool,
     // What becomes of type frames that only Crop Marks draw.
     frames: MarkedFrames,
-    // The characters carry no marks: the copies of a repeat have no ids to tell them by, and
-    // [`Surroundings::no_marks`] has other cases.
+    // The characters carry no marks: the copies of a repeat and the steps of a blend have no ids to tell
+    // them by.
     no_marks: bool,
 }
 
@@ -487,9 +487,6 @@ struct Surroundings {
     in_envelope: bool,
     /// The object is in a repeat, whose copies have no ids to tell the marks that characters carry by.
     in_repeat: bool,
-    /// Characters carry no marks here: a geometry effect around them that applies once the outlines have
-    /// ids of their own would reshape them.
-    no_marks: bool,
     /// What becomes of type frames that only Crop Marks draw.
     frames: MarkedFrames,
     /// A group or layer around the object has a fill or stroke of its own. The pieces of the outlines keep
@@ -512,27 +509,16 @@ fn paints_own(node: &Node, around: Surroundings) -> bool {
 
 impl Surroundings {
     /// Those of an artwork root of the document.
-    const ROOT: Self = Self {
-        in_envelope: false,
-        in_repeat: false,
-        no_marks: false,
-        frames: MarkedFrames::Members,
-        shared_ids: false,
-        painted_around: false,
-        clip_id: None,
-    };
+    const ROOT: Self =
+        Self { in_envelope: false, in_repeat: false, frames: MarkedFrames::Members, shared_ids: false, painted_around: false, clip_id: None };
 
     /// Those of the members of `node`, which has these itself. The guard is that of
     /// [`MarkedFrames::in_members_of`].
     fn in_members_of(self, node: &Node) -> (Self, Option<MarkedFramesLeftOut>) {
         let (frames, left_out) = self.frames.in_members_of(node, false);
-        // The effects of a group with a fill or stroke of its own apply with that paint. Clipping type that
-        // is separated leaves them on a group around the painted clip group.
-        let painted = effects::has_own_paint(node) && clipping_text(node).is_none();
         let members = Self {
             in_envelope: self.in_envelope || matches!(node.kind, NodeKind::Envelope { .. }),
             in_repeat: self.in_repeat || matches!(node.kind, NodeKind::Repeat(_)),
-            no_marks: self.no_marks || (effects::has_geometry(&node.appearance.effects) && !painted),
             frames,
             painted_around: self.painted_around && matches!(node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }),
             clip_id: clipping_text(node).map(|clip| clip.id),
@@ -778,8 +764,8 @@ impl<'a> CharacterOutlines<'a> {
             && self.reaches_characters(node, depth, 0, CharacterScan::Ink)?
         {
             // The envelope maps from the bounds of the art that replaces its contents, so that art is on its plane.
-            let Surroundings { in_envelope, in_repeat, no_marks, frames, .. } = around;
-            let no_marks = no_marks || in_repeat || (matches!(node.kind, NodeKind::Text(_)) && node.extras().untold_marks);
+            let Surroundings { in_envelope, in_repeat, frames, .. } = around;
+            let no_marks = in_repeat || (matches!(node.kind, NodeKind::Text(_)) && node.extras().untold_marks);
             let depth = OutlineDepth { remaining: depth, slice_levels: 0, clip_groups: None, in_envelope, in_live: in_envelope, frames, no_marks };
             self.outline(node, depth, 0, &effects::InstanceRowEffects::default())?;
             darken_overprints(node, &self.white, &placed.images);
@@ -792,6 +778,7 @@ impl<'a> CharacterOutlines<'a> {
                 self.ids_shared.set(true);
             } else {
                 let mut settled = self.settled(node, None, true)?.unwrap_or_else(|| Node::clone(node));
+                effects::keep_pieces_told(&mut settled);
                 keep_marks_untold(&mut settled);
                 *node = Arc::new(placed.reid(&settled));
             }
@@ -867,6 +854,7 @@ impl<'a> CharacterOutlines<'a> {
         if let Some(settled) = self.settled(outlined, Some(&renewed), true)? {
             *outlined = Arc::new(settled);
         }
+        effects::keep_pieces_told(Arc::make_mut(outlined));
         keep_marks_untold(Arc::make_mut(outlined));
         effects::fresh_ids_with(placed, Arc::make_mut(outlined), &mut made.clone(), Some(&made), &mut |_, _| {});
         Ok(())

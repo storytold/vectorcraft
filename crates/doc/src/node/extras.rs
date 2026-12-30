@@ -178,6 +178,11 @@ pub struct NodeExtras {
     /// an id of its own. As without an id, the crop marks that its copies carry are not told apart from
     /// its shapes, and its type carries no frame. Copies keep it. Documents do not save it.
     pub untold_marks: bool,
+    /// While print outlines characters: the pieces that this group holds are told by the ids they shared
+    /// before print gave them ids of their own. They are a copy and the crop marks it carries, or a clip
+    /// group and what its clipping type paints beside it. That clip group has the flag too. Copies keep
+    /// it. Documents do not save it.
+    pub told_pieces: bool,
     /// While a Pathfinder operation makes the art of symbols: the names of the symbols, outermost
     /// first, whose art this symbol instance is in, for an instance drawn after the effects around it.
     /// Copies keep them. Documents do not save them.
@@ -500,6 +505,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     carries_marks: false,
     marks_around: None,
     untold_marks: false,
+    told_pieces: false,
     inside_symbols: None,
     kept_shape: false,
     flat_of: None,

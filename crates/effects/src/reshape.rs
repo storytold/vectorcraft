@@ -6108,7 +6108,12 @@ fn separate_clip_with<E>(
         return Ok(Some(m));
     }
     reserve(1)?;
+    let inner_at = usize::from(background.is_some());
     let mut m = wrap_clip(n, m, members, background, stroke);
+    if charge.is_some() {
+        // Print can give the visited pieces ids of their own.
+        tell_clip_pieces(&mut m, inner_at);
+    }
     drop_clip_group_pathfinder(&mut m);
     Ok(Some(m))
 }
@@ -6311,8 +6316,8 @@ pub(crate) fn restore_clip_appearance(n: &mut Node) {
     if !n.appearance.items.is_empty() || painted_clip_inner(n).is_none_or(|inner| inner.appearance.items.is_empty()) {
         return;
     }
-    let id = n.id;
-    let Some(inner) = n.children_mut().and_then(|children| children.iter_mut().find(|c| c.clips() && c.id == id)) else { return };
+    let Some(at) = painted_clip_inner_at(n) else { return };
+    let Some(inner) = n.children_mut().and_then(|children| children.get_mut(at)) else { return };
     let inner = Arc::make_mut(inner);
     let (items, contents_index) = (std::mem::take(&mut inner.appearance.items), inner.appearance.contents_index.take());
     n.appearance.items = items;
@@ -6330,16 +6335,32 @@ pub(crate) fn knockout_inside(m: &mut Node, inner: &mut Node) {
     }
 }
 
-/// The inner glyph clip in a temporary wrapper whose pieces share IDs with their source.
+/// The inner glyph clip in a temporary wrapper whose pieces share IDs with their source, or did before
+/// print gave them IDs of their own ([`vectorcraft_doc::NodeExtras::told_pieces`]).
 pub(crate) fn painted_clip_inner(n: &Node) -> Option<&Node> {
+    n.children()?.get(painted_clip_inner_at(n)?).map(|inner| &**inner)
+}
+
+/// The place of [`painted_clip_inner`] among the members of `n`.
+fn painted_clip_inner_at(n: &Node) -> Option<usize> {
     if n.clips() || !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
         return None;
     }
     let children = n.children()?;
-    children.iter().find_map(|inner| {
-        let clip = inner.clipping_path()?;
-        (inner.id == n.id && children.iter().any(|part| part.id == clip.id && !part.clips())).then_some(&**inner)
+    children.iter().position(|inner| {
+        let Some(clip) = inner.clipping_path() else { return false };
+        let told = n.extras().told_pieces && inner.extras().told_pieces;
+        told || (inner.id == n.id && children.iter().any(|part| part.id == clip.id && !part.clips()))
     })
+}
+
+/// Is `part`, a member of the group around `inner` ([`painted_clip_inner`]), what the clipping path of
+/// `inner` paints beside it?
+pub(crate) fn paints_beside(inner: &Node, part: &Node) -> bool {
+    if inner.extras().told_pieces {
+        return !std::ptr::eq(inner, part) && !part.is_ruler_guide();
+    }
+    inner.clipping_path().is_some_and(|clip| clip.id == part.id)
 }
 
 /// The geometric bounds of `n`, its symbol instances measured by their art in `doc`
@@ -6560,6 +6581,34 @@ pub fn remove_marked_type_frame(n: &mut Node) {
 /// ([`painted_clip_inner`])?
 pub fn shares_ids(n: &Node) -> bool {
     crate::is_marked_copy(n) || painted_clip_inner(n).is_some() || n.children().into_iter().flatten().any(|c| shares_ids(c))
+}
+
+/// Mark `n`, a group around the clip group at `inner_at` and what its clipping type paints beside it, and
+/// that clip group ([`vectorcraft_doc::NodeExtras::told_pieces`]).
+fn tell_clip_pieces(n: &mut Node, inner_at: usize) {
+    n.extras_mut().told_pieces = true;
+    if let Some(inner) = n.children_mut().and_then(|children| children.get_mut(inner_at)) {
+        Arc::make_mut(inner).extras_mut().told_pieces = true;
+    }
+}
+
+/// Keep the pieces in evaluated art `n` and its opacity masks that are told by the ids they share
+/// ([`shares_ids`]) told apart once they get ids of their own
+/// ([`vectorcraft_doc::NodeExtras::told_pieces`]). The id 0 tells nothing, as unrelated objects that live
+/// objects made have it too, but for a copy that is marked as carrying its marks
+/// ([`vectorcraft_doc::NodeExtras::carries_marks`]).
+pub fn keep_pieces_told(n: &mut Node) {
+    if let Some(at) = painted_clip_inner_at(n).filter(|_| n.id != NodeId(0)) {
+        tell_clip_pieces(n, at);
+    } else if crate::is_marked_copy(n) {
+        n.extras_mut().told_pieces = true;
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
+        keep_pieces_told(Arc::make_mut(&mut mask.art));
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        keep_pieces_told(Arc::make_mut(child));
+    }
 }
 
 /// Turn the fills and strokes of the groups and layers in `n` into art ([`crate::evaluate_container`])
@@ -11518,6 +11567,9 @@ fn copy_art_counting(
     if let Some(bounds) = art.clip_paint_bounds() {
         original.extras_mut().clip_paint_bounds = Some(Box::new(bounds.clone()));
     }
+    if art.extras().told_pieces {
+        original.extras_mut().told_pieces = true;
+    }
     let freed = without_empty_subpaths(&mut original);
     let mut made = copy_cost(&original).plus(live_effects_cost(&original));
     let mut taken = vectorcraft_doc::live::EffectCopies::default();
@@ -11581,6 +11633,7 @@ fn copy_art_counting(
     }
     if let Some(extras) = art.extras_if_any() {
         extras.clip_paint_bounds = None;
+        extras.told_pieces = false;
     }
     (made, true)
 }

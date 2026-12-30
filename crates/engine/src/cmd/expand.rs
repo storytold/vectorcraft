@@ -1419,6 +1419,8 @@ impl FillEffects {
     /// or because it is in a compound shape ([`only_shapes`])? `own_fill` tells whether it has a fill to expand.
     fn stays(&self, d: &Document, l: &Node, own_fill: bool) -> bool {
         self.objects.held.contains(&l.id) || ((own_fill || vectorcraft_render::effects::has_painted_effects(l)) && only_shapes(d, l))
+    }
+
     fn new() -> Self {
         Self { objects: EffectObjects::new(), left: false, patterns: PatternsKept::default() }
     }

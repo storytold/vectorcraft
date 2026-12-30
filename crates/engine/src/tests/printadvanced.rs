@@ -2394,22 +2394,23 @@ fn crop_marked_text(doc: &mut Document, overprints: bool) -> Node {
     framed
 }
 
+/// `n` with the fills and effects of the groups in it as art.
+fn painted_groups(doc: &Document, n: &Node) -> Node {
+    let mut art = vectorcraft_render::effects::evaluate_container(Some(doc), n).unwrap_or_else(|| n.clone());
+    for c in art.children_mut().into_iter().flatten() {
+        *c = Arc::new(painted_groups(doc, c));
+    }
+    art
+}
+
 /// The number of marked frames in what `doc` prints, and the bounds of the paths that `fill` paints, with
 /// the fills and effects of the groups in it as art.
 fn printed_marks_and_fills(doc: &mut Document, fill: &Paint) -> (usize, Vec<Rect>) {
     use vectorcraft_render::effects;
 
-    fn painted(doc: &Document, n: &Node) -> Node {
-        let mut art = effects::evaluate_container(Some(doc), n).unwrap_or_else(|| n.clone());
-        for c in art.children_mut().into_iter().flatten() {
-            *c = Arc::new(painted(doc, c));
-        }
-        art
-    }
-
     outline_simulated_characters("file.print", doc, 100_000).unwrap();
     let (mut marked, mut fills) = (0, vec![]);
-    painted(doc, &doc.layers[0]).walk(&mut |n| {
+    painted_groups(doc, &doc.layers[0]).walk(&mut |n| {
         let Some(path) = n.path_data() else { return };
         marked += usize::from(effects::has_crop_marks(n));
         if n.appearance.fill().is_some_and(|own| own.paint == *fill) {
@@ -2539,7 +2540,7 @@ fn simulated_character_outlines_keep_marked_type_frames_beside_the_letters() {
 }
 
 /// In a filled group in the document, the type of a blend's keys keeps its marked frame and the steps have
-/// none. A geometry effect of a group around the filled group leaves the frames out.
+/// none, also with a geometry effect of a group around the filled group.
 #[test]
 fn simulated_character_outlines_keep_marks_of_blend_keys_in_filled_groups() {
     use vectorcraft_doc::{BlendSpacing, BlendSpec, Effect};
@@ -2547,11 +2548,11 @@ fn simulated_character_outlines_keep_marks_of_blend_keys_in_filled_groups() {
     let blue = Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0));
     let moved = Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true };
     let cases = [
-        ("a plain group", vec![], false, 2),
-        ("a group with a Transform effect", vec![moved.clone()], false, 0),
-        ("a group with a Transform effect in a filled group", vec![moved], true, 0),
+        ("a plain group", vec![], false),
+        ("a group with a Transform effect", vec![moved.clone()], false),
+        ("a group with a Transform effect in a filled group", vec![moved], true),
     ];
-    for (what, effects, in_filled, marks) in cases {
+    for (what, effects, in_filled) in cases {
         let mut doc = Document::new(300.0, 100.0);
         let keys = [(); 2].map(|()| Arc::new(crop_marked_text(&mut doc, true)));
         let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
@@ -2567,7 +2568,7 @@ fn simulated_character_outlines_keep_marks_of_blend_keys_in_filled_groups() {
         insert(&mut doc, around);
 
         let (marked, fills) = printed_marks_and_fills(&mut doc, &blue);
-        assert_eq!(marked, marks, "the marked frames in {what}");
+        assert_eq!(marked, 2, "the marked frames in {what}");
         assert!(!fills.is_empty(), "the fill paints the letters in {what}");
         for fill in fills {
             assert!(fill.width() < CROP_MARKED_FRAME.width() / 2.0, "the fill does not paint the frame in {what}: {fill:?}");
@@ -2774,7 +2775,7 @@ fn simulated_character_outlines_give_inline_graphics_in_clipping_type_their_own_
 /// ids of their own.
 #[test]
 fn simulated_character_outlines_leave_the_paint_of_clipping_type_out_of_group_fills() {
-    use vectorcraft_doc::RepeatSpec;
+    use vectorcraft_doc::{Effect, RepeatSpec};
 
     fn blue() -> Paint {
         Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0))
@@ -2812,6 +2813,15 @@ fn simulated_character_outlines_leave_the_paint_of_clipping_type_out_of_group_fi
         let group = in_group(doc);
         repeat(doc, group)
     }
+    fn in_repeated_moved_group(doc: &mut Document) -> Node {
+        let mut group = in_group(doc);
+        group.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true });
+        repeat(doc, group)
+    }
+    fn in_envelope(doc: &mut Document) -> Node {
+        let group = in_group(doc);
+        print_envelope(doc, vec![Arc::new(group)], 55.0)
+    }
     fn in_repeat(doc: &mut Document) -> Node {
         let clip = stroked_clip(doc);
         let copies = repeat(doc, clip);
@@ -2825,6 +2835,8 @@ fn simulated_character_outlines_leave_the_paint_of_clipping_type_out_of_group_fi
         ("a filled layer", in_layer, 1),
         ("symbol instances in a filled group", in_instances, 2),
         ("a filled group in a repeat", in_repeated_group, 1),
+        ("a filled group with a Transform effect in a repeat", in_repeated_moved_group, 1),
+        ("a filled group in an envelope", in_envelope, 1),
         ("a repeat in a filled group", in_repeat, 9),
     ];
     for (what, art, regions) in cases {
@@ -2843,6 +2855,90 @@ fn simulated_character_outlines_leave_the_paint_of_clipping_type_out_of_group_fi
             pieces += 1;
         });
         assert_eq!(ids.len(), pieces, "{what}: each piece has an id of its own");
+    }
+}
+
+/// A Transform effect that scales a group about the middle of its art.
+fn halved_width() -> vectorcraft_doc::Effect {
+    vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"scaleH": 50}), visible: true }
+}
+
+/// Are the sides of `a` and `b` at the same places?
+fn same_sides(a: Rect, b: Rect) -> bool {
+    (a.x0 - b.x0).abs() < 0.01 && (a.x1 - b.x1).abs() < 0.01
+}
+
+/// An effect of a group around a filled group with area type measures the letters and not the frame that only
+/// Crop Marks draw: the letters print where they do without that frame, which keeps its marks.
+#[test]
+fn simulated_character_outlines_keep_marked_type_frames_out_of_effect_bounds() {
+    let blue = Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0));
+    for in_symbol in [false, true] {
+        let [(marked, with), (_, without)] = [true, false].map(|framed| {
+            let mut doc = Document::new(300.0, 100.0);
+            let mut letters = crop_marked_text(&mut doc, true);
+            if !framed {
+                let NodeKind::Text(t) = &mut letters.kind else { panic!("expected text") };
+                t.type_path_paint = None;
+            }
+            let mut filled = Node::group(doc.alloc_id(), vec![Arc::new(letters)]);
+            filled.appearance = Appearance::basic(blue.clone(), Paint::None, 0.0).into();
+            let mut around = Node::group(doc.alloc_id(), vec![Arc::new(filled)]);
+            around.appearance.effects.push(halved_width());
+            if in_symbol {
+                define(&mut doc, "Artwork", around);
+                around = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+            }
+            insert(&mut doc, around);
+            printed_marks_and_fills(&mut doc, &blue)
+        });
+        assert_eq!(marked, 1, "in a symbol: {in_symbol}: the frame keeps its marks");
+        assert!(!with.is_empty(), "in a symbol: {in_symbol}: the fill paints the letters");
+        assert_eq!(with.len(), without.len(), "in a symbol: {in_symbol}");
+        for (with, without) in with.into_iter().zip(without) {
+            assert!(same_sides(with, without), "in a symbol: {in_symbol}: {with:?}, want {without:?}");
+        }
+    }
+}
+
+/// An effect on a clip group whose clipping type paints its frame, or on a group around it, measures the
+/// region that the type clips to, also after an effect that copies it: that region prints where it does when
+/// the frame has no paint.
+#[test]
+fn simulated_character_outlines_keep_the_frame_of_clipping_type_out_of_effect_bounds() {
+    fn region(n: &Node) -> Option<Rect> {
+        match n.clipping_path() {
+            Some(clip) => clip.geometric_bounds(),
+            None => n.children().into_iter().flatten().find_map(|c| region(c)),
+        }
+    }
+
+    let copying = vectorcraft_doc::Effect { id: "distort.transform".into(), params: json!({"copies": 1, "moveV": 40}), visible: true };
+    // Is the effect on the clip group, is that in a symbol, and does another effect copy it first?
+    let cases = [(false, false, false), (false, true, false), (true, false, false), (true, true, false), (true, false, true), (true, true, true)];
+    for (on_clip, in_symbol, copied) in cases {
+        let what = format!("the effect on the clip group: {on_clip}, in a symbol: {in_symbol}, after a copy: {copied}");
+        let [with, without] = [true, false].map(|framed| {
+            let mut doc = Document::new(300.0, 100.0);
+            let mut art = stroked_type_clip(&mut doc, &Paint::solid(Color::cmyk(0.0, 0.0, 1.0, 0.0)));
+            if framed {
+                let NodeKind::Text(t) = &mut Arc::make_mut(&mut art.children_mut().unwrap()[0]).kind else { panic!("expected text") };
+                t.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)));
+            }
+            if !on_clip {
+                art = Node::group(doc.alloc_id(), vec![Arc::new(art)]);
+            }
+            art.appearance.effects.extend(copied.then(|| copying.clone()));
+            art.appearance.effects.push(halved_width());
+            if in_symbol {
+                define(&mut doc, "Artwork", art);
+                art = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+            }
+            insert(&mut doc, art);
+            outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+            region(&painted_groups(&doc, &doc.layers[0])).expect("the type clips")
+        });
+        assert!(same_sides(with, without), "{what}: {with:?}, want {without:?}");
     }
 }
 
