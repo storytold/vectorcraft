@@ -2021,8 +2021,8 @@ fn warp_numbers_are_the_dialogs_order() {
 }
 
 /// A stroke filter's gradient instance on the stroke (`1 Bb`) is its paint, naming its swatch at its
-/// angle; the stroke's last paint counts. Only type and graphic styles are read with one: the style
-/// is plain, and neither a simple style nor a path's stack.
+/// angle; the stroke's last paint counts. Type, graphic styles and a path's stack are read with one:
+/// the style is plain and stacked, and no simple one.
 #[test]
 fn a_stroke_filter_paints_with_its_gradient() {
     let ramp = "1 Bb\n2 (Ramp) 0 0 30 1 1 0 0 1 0 0 1 Bg\n0 BB";
@@ -2039,11 +2039,12 @@ fn a_stroke_filter_paints_with_its_gradient() {
         let Some(StyleItem::Stroke { paint: Paint::Gradient(g), pattern: None, width, .. }) = st.items.last() else { panic!("{paint}: {st:?}") };
         assert_eq!((g.swatch.as_deref(), g.angle, g.geom, *width), (Some("Ramp"), 30.0, None, 2.0), "{paint}");
         assert_eq!(st.items.len(), 1 + under.len(), "{paint}");
-        assert!(st.plain && !st.simple && !st.stacked, "{paint}: {st:?}");
+        assert!(st.plain && !st.simple && st.stacked, "{paint}: {st:?}");
     }
-    // A color or a pattern after the gradient, one without a name that is read included, is the paint.
     let unnamed = "1 Bb\n2 0 0 30 1 1 0 0 1 0 0 1 Bg\n0 BB";
-    for gradient in [ramp, unnamed] {
+    let no_angle = "1 Bb\n2 (Ramp) 0 0 Bg\n0 BB";
+    // A color or a pattern after the gradient, one without a name or an angle included, is the paint.
+    for gradient in [ramp, unnamed, no_angle] {
         let solid = read(&format!("{gradient}\n{color}"), &[]);
         let [StyleItem::Stroke { paint: Paint::Solid { color: got, .. }, pattern: None, width, .. }] = solid.items.as_slice() else {
             panic!("{gradient}: {solid:?}")
@@ -2055,12 +2056,51 @@ fn a_stroke_filter_paints_with_its_gradient() {
         };
         assert_eq!((pattern.as_str(), *width, patterned.plain), ("Dots", 2.0, true), "{gradient}");
     }
-    // Without a paint after it, a gradient without a name isn't read. Neither is a stroke filter that
-    // has a gradient on its fill, or one whose last color isn't read, whatever paints come before it.
+    // Without a paint after it, a gradient without a name or an angle isn't read. Neither is a stroke filter
+    // that has a gradient on its fill, or one whose last color isn't read, whatever paints come before it.
     let on_fill = format!("Bb\n{}\n{color}", ramp.trim_start_matches("1 Bb\n"));
-    for paint in [unnamed.to_string(), on_fill, format!("{ramp}\nXA"), format!("{ramp}\n{color}\nXA"), format!("{dots}\nXA")] {
+    let unread = [unnamed.to_string(), no_angle.to_string(), on_fill, format!("{ramp}\nXA"), format!("{ramp}\n{color}\nXA"), format!("{dots}\nXA")];
+    for paint in unread {
         let st = read(&paint, &[]);
         assert!(!st.plain, "{paint}: {st:?}");
+    }
+}
+
+/// The layout of a stroke's gradient is a number of the stroke's dictionary, which counts for a gradient
+/// alone. Under an effect that reshapes the object, a path isn't read with the stroke.
+#[test]
+fn a_stroke_filter_says_how_its_gradient_is_laid_out() {
+    let ramp = "1 Bb\n2 (Ramp) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB";
+    let laid = |paint: &str, entry: &str| {
+        let dictionary = format!("(StrokeStyle) ,\n/Dictionary : /NotRecorded ,\n{entry}; (kAIBeautifulStrokesParamsDictKey) ,\n");
+        stroke(paint).replace("(StrokeStyle) ,\n", &dictionary)
+    };
+    let read = |stroke: String, effects: &[String]| chain_style(&[effects.concat(), compound("Stack Style Filter", &[stroke])]);
+    let modes =
+        [("", StrokeGradientMode::Within), ("0", StrokeGradientMode::Within), ("1", StrokeGradientMode::Along), ("2", StrokeGradientMode::Across)];
+    for (value, mode) in modes {
+        let entry = if value.is_empty() { String::new() } else { format!("{value} /Int (BSGradStrokeType) ,\n") };
+        let st = read(laid(ramp, &entry), &[]);
+        let [StyleItem::Stroke { gradient_mode, .. }] = st.items.as_slice() else { panic!("{value}: {st:?}") };
+        assert_eq!((*gradient_mode, st.plain, st.stacked), (mode, true, true), "{value}");
+    }
+    // Beside a fill with the gradient, the look can't tell the place of one within the stroke alone.
+    for (value, unplaced) in [(0, true), (1, false), (2, false)] {
+        let rows = [laid(ramp, &format!("{value} /Int (BSGradStrokeType) ,\n")), fill("Bb\n2 (Ramp) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB")];
+        let st = read(rows.concat(), &[]);
+        assert_eq!((st.items.len(), st.unplaced_gradient_stroke()), (2, unplaced), "{value}: {st:?}");
+    }
+    let array = "/Array :\n1 /Int ,\n; (BSGradStrokeType) ,\n";
+    for entry in ["3 /Int (BSGradStrokeType) ,\n", "-1 /Int (BSGradStrokeType) ,\n", "1 /Real (BSGradStrokeType) ,\n", array] {
+        assert!(!read(laid(ramp, entry), &[]).plain, "{entry}");
+        let solid = read(laid("0 0 0 0 1 0 0 XA", entry), &[]);
+        let [StyleItem::Stroke { gradient_mode: StrokeGradientMode::Within, .. }] = solid.items.as_slice() else { panic!("{entry}: {solid:?}") };
+        assert!(solid.plain, "{entry}: {solid:?}");
+    }
+    let round = basic("Adobe Round Corners", "5 /Real (radius) ,\n"); // brand-ok: the filter's name in the files
+    for (effect, stacked) in [(round.replacen("1 /Visible", "0 /Visible", 1), true), (round, false)] {
+        let st = read(laid(ramp, "1 /Int (BSGradStrokeType) ,\n"), &[effect]);
+        assert_eq!((st.plain, st.stacked, st.effects.len()), (true, stacked, 1), "{st:?}");
     }
 }
 
@@ -2337,7 +2377,20 @@ fn a_style_of_one_paint_reads_as_the_fill_and_stroke_its_xd_turns_on() {
     let Some(Ok(items)) = one(&format!("0 O\n0 0 1 0 k\n{stroke}1 1 Xd\n")) else { panic!("{:?}", one(stroke)) };
     let [
         StyleItem::Fill(fill),
-        StyleItem::Stroke { paint, width, cap, join, miter, dash, profile: None, align: StrokeAlign::Center, brush: None, arrows: _, pattern: None },
+        StyleItem::Stroke {
+            paint,
+            width,
+            cap,
+            join,
+            miter,
+            dash,
+            profile: None,
+            align: StrokeAlign::Center,
+            gradient_mode: StrokeGradientMode::Within,
+            brush: None,
+            arrows: _,
+            pattern: None,
+        },
     ] = items.as_slice()
     else {
         panic!("{items:?}")

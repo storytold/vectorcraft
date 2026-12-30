@@ -57,10 +57,10 @@
 //! A style is *plain* when every filter in it is one read here: fills and strokes (in a colour, a
 //! gradient or a pattern; fills with a freeform gradient too; strokes with a Calligraphic or Art brush or aligned inside or outside too), each with its own
 //! transparency and effects, and the effects of
-//! [`effect`]. A gradient on a stroke is read on type and in graphic styles; other objects with one
-//! keep their drawn look. Such objects are read as themselves with an appearance of those fills, strokes and
+//! [`effect`]. Such objects are read as themselves with an appearance of those fills, strokes and
 //! effects (a path's stack of several fills and strokes when its drawn look places each of its
-//! gradients); others keep their drawn look. Effect › Pathfinder effects (`(Adobe Pathfinder)` in the
+//! gradients, those along or across a stroke aside, which the path places); others keep their drawn
+//! look. A gradient on a stroke is read on type, in graphic styles and in a path's stack. Effect › Pathfinder effects (`(Adobe Pathfinder)` in the
 //! object's chain) are read on a group with no fills or strokes of its own, which keeps its members.
 //! One listed before the chain's stack applies to the members, and one after it to what the stack paints
 //! ([`after_paint`]).
@@ -69,7 +69,7 @@ use std::collections::HashMap;
 
 use serde_json::{Map, Value, json};
 use vectorcraft_color::{BlendMode, Color, Paint};
-use vectorcraft_doc::{Dash, Effect, Knockout, LineCap, LineJoin, StrokeAlign, WidthProfile};
+use vectorcraft_doc::{Dash, Effect, Knockout, LineCap, LineJoin, StrokeAlign, StrokeGradientMode, WidthProfile};
 use vectorcraft_effects::{PATHFINDER_AFTER_PAINT, PATHFINDER_EFFECT_PRECISION, PathfinderEffectOptions, is_pathfinder};
 
 use super::brush::PathBrush;
@@ -243,11 +243,13 @@ pub(super) struct ArtStyle {
     /// It would be [`Self::simple`] but for being [`Self::centered`].
     pub uneven: bool,
     /// It is several fills and strokes in solid colours, gradients or patterns (strokes without a
-    /// brush, a gradient or a pattern), each with its own visibility, opacity and blend mode, under
-    /// only the effects any object takes that don't move the outline, and under none when a pattern
+    /// brush or a pattern), or one of them, each with its own visibility, opacity and blend mode, under
+    /// only the effects any object takes that don't move the outline, under none that shows and
+    /// reshapes it when a stroke has a gradient ([`gradient_strokes_unread`]), and under none when a pattern
     /// paints. A fill or stroke has no effects of its own, or [`RASTER_EFFECTS`] in any order where no
     /// pattern paints and no effect shows on the object. It is what a path or compound path is read with when each gradient and pattern is
-    /// placed as its drawn look has it (`read::ops`' `styled`).
+    /// placed as its drawn look has it (`read::ops`' `styled`), but a gradient along or across a stroke,
+    /// which the path places (`read::ops`' `stroke_gradient`).
     pub stacked: bool,
     /// It has a Warp on the whole object or an effect on a fill or stroke, [`MAX_PATH_WARPS`] of them at
     /// most, over fills and strokes in solid colors or gradients, but no freeform one (strokes without a
@@ -347,7 +349,8 @@ impl ArtStyle {
     /// Does it paint a stroke with a gradient whose place its drawn look can't tell? Type isn't read
     /// with such a style. A Free Distort or a Warp, on the object or on one fill or stroke, bends it, so
     /// the look has it where the effect left it. [`super::type_places`] finds the place of one that a
-    /// Transform moves or that paints another fill or stroke too.
+    /// Transform moves or that paints another fill or stroke too. The path places a gradient along or across
+    /// a stroke, so another fill or stroke may have that one too.
     pub fn unplaced_gradient_stroke(&self) -> bool {
         let bends = |e: &Effect| e.visible && (e.id == "distort.freeDistort" || e.id.starts_with("warp."));
         self.items.iter().any(gradient_stroke) && self.effects.iter().chain(self.looks.iter().flat_map(|l| &l.effects)).any(bends)
@@ -389,6 +392,8 @@ pub(super) enum StyleItem {
         profile: Option<WidthProfile>,
         /// Which side of the path it paints (centred, or inside or outside a closed path).
         align: StrokeAlign,
+        /// How the gradient it paints with is laid out (`Within` for another paint).
+        gradient_mode: StrokeGradientMode,
         /// A brush: its name, and its settings for this object.
         brush: Option<(String, PathBrush)>,
         /// Its arrowheads, as symbols of the file (`None`: it has none).
@@ -1141,9 +1146,11 @@ fn paint_op(f: &mut Filter, op: &str, vals: &[V], names: &mut Names) -> Option<O
             let at = vals.iter().rposition(|v| matches!(v, V::Str(_)));
             let name = at.and_then(|i| vals.get(i)).and_then(|v| names.paint(v, obj::ReadAs::GRADIENT));
             let n: Vec<f64> = at.map_or(&[][..], |i| vals.get(i + 1..).unwrap_or_default()).iter().filter_map(V::num).collect();
-            let angle = n.get(2).copied().filter(|a| a.is_finite()).unwrap_or(0.0);
+            let read = n.get(2).copied().filter(|a| a.is_finite());
+            let angle = read.unwrap_or(0.0);
             if f.in_stroke_instance {
-                (f.stroke_gradient, f.stroke_pattern) = (Some((name.clone(), angle)), None);
+                // One without an angle isn't read, as one without a name.
+                (f.stroke_gradient, f.stroke_pattern) = (Some((name.clone().filter(|_| read.is_some()), angle)), None);
             } else {
                 f.fill_gradient = true;
             }
@@ -1301,6 +1308,7 @@ impl OnePaint {
                     dash: f.dash.clone(),
                     profile: None,
                     align: StrokeAlign::Center,
+                    gradient_mode: StrokeGradientMode::Within,
                     brush: None,
                     arrows: None,
                     pattern,
@@ -2041,16 +2049,44 @@ fn named_gradient_paint(name: &str, angle: f64) -> Paint {
     Paint::Gradient(Box::new(GradientPaint { angle, swatch: Some(name.to_string()), ..GradientPaint::new(Gradient::default()) }))
 }
 
-/// Is `item` a stroke painted with a gradient? Only type and graphic styles are read with one: the
-/// drawn look of another object draws it.
+/// Is `item` a stroke painted with a gradient? Type, graphic styles, and paths and compound paths with
+/// a stack ([`gradient_strokes_unread`]) are read with one: the drawn look of another object draws it.
 fn gradient_stroke(item: &StyleItem) -> bool {
     stroke_gradient(item).is_some()
 }
 
 impl StyleItem {
-    /// The name of the gradient that it fills or strokes with.
-    pub fn gradient_name(&self) -> Option<&str> {
-        if let StyleItem::Gradient { name, .. } = self { name.as_deref() } else { stroke_gradient(self) }
+    /// The name of the gradient that it fills with or that lies within its stroke. The path places one
+    /// along or across a stroke, so that has no place to look for.
+    pub fn placed_gradient(&self) -> Option<&str> {
+        match self {
+            StyleItem::Gradient { name, .. } => name.as_deref(),
+            StyleItem::Stroke { gradient_mode: StrokeGradientMode::Within, .. } => stroke_gradient(self),
+            _ => None,
+        }
+    }
+}
+
+/// Does `st` have a gradient on a stroke under an effect on the object that shows and reshapes its
+/// outline? A path or compound path isn't read with it as a stack ([`ArtStyle::stacked`]).
+fn gradient_strokes_unread(st: &ArtStyle) -> bool {
+    st.items.iter().any(gradient_stroke) && vectorcraft_effects::has_geometry(&st.effects)
+}
+
+/// How stroke filter `f` lays out its gradient, the entry `BSGradStrokeType` of the stroke's
+/// dictionary (the SDK's
+/// [`GradientStrokeApplication`](https://ai-sdk-2020.84.nz/html/_a_i_beautiful_strokes_8h.html)):
+/// within the stroke when it is 0 or missing, along it when it is 1 and across it when it is 2. `Err`
+/// for another value or kind.
+fn gradient_mode(f: &Filter) -> Result<StrokeGradientMode, ()> {
+    if f.arrays.contains_key("BSGradStrokeType") {
+        return Err(());
+    }
+    match entry(f, "BSGradStrokeType", Kind::Int)? {
+        None | Some(0.0) => Ok(StrokeGradientMode::Within),
+        Some(1.0) => Ok(StrokeGradientMode::Along),
+        Some(2.0) => Ok(StrokeGradientMode::Across),
+        Some(_) => Err(()),
     }
 }
 
@@ -2089,6 +2125,8 @@ fn stroke_item(f: &Filter, align: StrokeAlign) -> Result<Option<StyleItem>, ()> 
             dash: f.dash.clone().map(|d| Dash { align_corners: aligned, ..d }),
             profile: width_profile(&f.arrays),
             align,
+            // On a stroke in a color or a pattern the entry changes nothing.
+            gradient_mode: if f.stroke_gradient.is_some() { gradient_mode(f)? } else { StrokeGradientMode::Within },
             brush: None,
             arrows: stroke_arrows(f)?,
             pattern: f.stroke_pattern.clone(),
@@ -2222,6 +2260,7 @@ fn calligraphic_stroke(f: &Filter) -> Option<StyleItem> {
         dash: None,
         profile: None,
         align: StrokeAlign::Center,
+        gradient_mode: StrokeGradientMode::Within,
         brush: Some((name.clone(), PathBrush::Calligraphic(super::brush::calligraphic(values, variation, codes)))),
         pattern: None,
         arrows: None,
@@ -2361,6 +2400,7 @@ fn art_stroke(f: &Filter) -> Option<StyleItem> {
         dash: None,
         profile: brush_profile(f).ok()?,
         align: StrokeAlign::Center,
+        gradient_mode: StrokeGradientMode::Within,
         brush: Some((name.clone(), PathBrush::Art(settings))),
         arrows: None,
         pattern: None,
@@ -2753,7 +2793,7 @@ fn style_of(filters: &[Filter], own: bool, leave_out: bool) -> (ArtStyle, bool) 
         && st.items.iter().all(|i| {
             matches!(i, StyleItem::Fill(_) | StyleItem::Freeform(_) | StyleItem::Gradient { .. } | StyleItem::Pattern { .. } | StyleItem::Stroke { brush: None, pattern: None, .. })
         })
-        && !st.items.iter().any(gradient_stroke)
+        && !gradient_strokes_unread(&st)
         && !row_effects_unread(&st)
         && st.effects.iter().all(any_object_takes)
         // A pattern fill under the object's effects keeps the drawn look, a conservative rule: in
