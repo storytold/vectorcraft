@@ -359,6 +359,67 @@ fn expand_keeps_fills_whose_bands_or_tiles_in_all_copies_exceed_the_object_limit
     }
 }
 
+/// Expand counts the bands or tiles of every object that a live-effect plug-in paints. A path stays when they
+/// pass the limit together, even if the fill of each object fits, and Expand reports the fills it left: as an
+/// error, or as a warning when another path expands.
+#[test]
+fn expand_keeps_a_path_whose_plugin_objects_exceed_the_object_limit_together() {
+    const PLUGIN: &str = "test.engine.expandpieces";
+    let _one = measuring();
+    set_up();
+    let stops = vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::rgb(1.0, 0.0, 0.0))];
+    let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let pattern = Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY };
+    let manifest = format!(r#"{{"id":"{PLUGIN}","name":"Pieces","version":"1","kind":"effect","api":2,"paintOutput":true,"params":{{}}}}"#);
+    let square = |x: f64, y: f64| shapes::rectangle(Rect::new(x, y, x + 40.0, y + 40.0));
+    // Whether Expand gives a warning, or its error, and whether the path with the plug-in stays.
+    let expand = |paint: &Paint, steps: u32, objects: u32, beside: bool| {
+        let painted: Vec<_> = (0..objects).map(|i| json!({"path": square(20.0 + 50.0 * f64::from(i), 20.0), "fills": [paint]})).collect();
+        let output = json!({"objects": painted}).to_string();
+        let module = wat::parse_str(vectorcraft_plugins::wat::returning(&manifest, &output)).unwrap();
+        vectorcraft_plugins::registry::install_bytes(&module).unwrap();
+
+        let mut d = Document::new(200.0, 200.0);
+        let black = || Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let tile = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 4.0, 4.0)), black());
+        d.patterns.push(PatternDef::new("Tile", vec![Arc::new(tile)]));
+        let layer = d.default_layer().unwrap();
+        // The path has no gradient or pattern of its own.
+        let mut n = Node::path(d.alloc_id(), square(20.0, 20.0), black());
+        n.appearance.effects = vec![Effect { id: format!("plugin.{PLUGIN}"), params: json!({}), visible: true }];
+        d.insert(Some(layer), usize::MAX, n.clone()).unwrap();
+        if beside {
+            let other = Node::path(d.alloc_id(), square(20.0, 100.0), Appearance::basic(gradient.clone(), Paint::None, 0.0));
+            d.insert(Some(layer), usize::MAX, other).unwrap();
+        }
+        let mut s = Session::new();
+        s.add_document(d, None);
+        s.execute("select.all", &json!({})).unwrap();
+        let result = with_max_generated(250, || s.execute("object.expand", &json!({"object": false, "steps": steps})));
+        let stays = s.doc().unwrap().doc.node(n.id) == Some(&n);
+        (result.map(|reply| reply["warning"].is_string()).map_err(|e| e.to_string()), stays)
+    };
+    // The pattern lays about 100 tiles in each object.
+    let cases = [
+        ("a gradient in 200 steps", &gradient, 200, 1, false),
+        ("three gradients in 20 steps", &gradient, 20, 3, false),
+        ("three gradients in 200 steps", &gradient, 200, 3, true),
+        ("a pattern", &pattern, 20, 1, false),
+        ("three patterns", &pattern, 20, 3, true),
+    ];
+    for (case, paint, steps, objects, stays) in cases {
+        let alone = expand(paint, steps, objects, false);
+        if stays {
+            assert!(alone.0.as_ref().is_err_and(|e| e.contains(FILLS_INCOMPLETE)), "{case}: {alone:?}");
+            assert!(alone.1, "{case}: the path stays");
+        } else {
+            assert_eq!(alone, (Ok(false), false), "{case}");
+        }
+        assert_eq!(expand(paint, steps, objects, true), (Ok(stays), stays), "{case}, beside another path");
+    }
+    vectorcraft_plugins::registry::remove(PLUGIN);
+}
+
 /// Expand counts the bands of a gradient in every place of its Rasterize image: a path with two such fills
 /// stays when they pass the limit together, even if each fits.
 #[test]
