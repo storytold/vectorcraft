@@ -81,6 +81,8 @@ pub(super) struct OnLayers {
     pub(super) left_empty: bool,
     /// The art of some pages isn't on those layers, but on a layer for each of those pages.
     pub(super) pages_apart: bool,
+    /// The index of the page that drew each piece on those layers, by the piece's id. Empty for one page.
+    pub(super) page_of: HashMap<NodeId, usize>,
 }
 
 /// Put the art of `visible`, the PDF part of a `.ai`, on the layers of `data`, its editing data as read.
@@ -99,7 +101,7 @@ pub(super) fn put_on_layers(visible: &mut Document, data: &Structure, texts: Opt
         return None;
     }
     let to_page = to_page(visible, &data.doc, unit)?;
-    put_art_on_layers(visible, data, texts, to_page, false).map(|left_empty| OnLayers { left_empty, pages_apart: false })
+    put_art_on_layers(visible, data, texts, to_page, false).map(|left_empty| OnLayers { left_empty, pages_apart: false, page_of: HashMap::new() })
 }
 
 /// Put the art of `visible`, an EPS or a `.ai` in the legacy format read as its page, on the layers of
