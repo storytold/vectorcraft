@@ -266,11 +266,13 @@
 //! - `paired-search`: a loop that searches the rest of a text twice on each pass and uses the nearer
 //!   result ([`paired_search`]).
 //!
-//! Two read code that ships for a wrong answer:
+//! Three read code that ships for a wrong answer:
 //! - `refused-boolean`: the area of a boolean operation that gives an empty path when it refuses its
 //!   input, so shapes too complex to combine count as shapes that do not overlap ([`refused_boolean`]).
 //! - `uncut-outline`: a tool or a command that takes the outline of a path without the clipping masks
 //!   around it ([`uncut_outline`]).
+//! - `empty-clip-box`: the box of the outline of a clipping path that an effect can empty, which is a
+//!   point at the origin of the page ([`empty_clip_box`]).
 //!
 //! `clamped-param` also reads code that ships: a command param outside its range that is moved into it,
 //! so the command does something other than it was asked and gives no error ([`clamped_param`]).
@@ -398,6 +400,7 @@ mod dropped_parse;
 mod dropped_range;
 mod dropped_refusal;
 mod effect_params;
+mod empty_clip_box;
 mod empty_maximum;
 mod english_label;
 mod exact_rounding;
@@ -599,6 +602,7 @@ pub enum Rule {
     PairedSearch,
     RefusedBoolean,
     UncutOutline,
+    EmptyClipBox,
     UnseededRandom,
     CopiedFile,
     KeptRenderer,
@@ -706,6 +710,7 @@ impl Rule {
         Rule::PairedSearch,
         Rule::RefusedBoolean,
         Rule::UncutOutline,
+        Rule::EmptyClipBox,
         Rule::UnseededRandom,
         Rule::CopiedFile,
         Rule::KeptRenderer,
@@ -813,6 +818,7 @@ impl Rule {
             Rule::PairedSearch => "paired-search",
             Rule::RefusedBoolean => "refused-boolean",
             Rule::UncutOutline => "uncut-outline",
+            Rule::EmptyClipBox => "empty-clip-box",
             Rule::UnseededRandom => "unseeded-random",
             Rule::CopiedFile => "copied-file",
             Rule::KeptRenderer => "kept-renderer",
@@ -1029,6 +1035,9 @@ impl Rule {
             Rule::UncutOutline => {
                 "take the path from `shape_builder_shapes` in crates/tools/src/builder, which cuts it to every clipping mask around it, or give the outermost clip group to `shown_paths`, which cuts to the masks inside that group: a click must not find a part that a clip group hides. If no mask can be around the path, or the tool changes hidden parts on purpose, say so in an allow comment"
             }
+            Rule::EmptyClipBox => {
+                "use `clip_region_box` in crates/effects/src/preview.rs, or `craft_geom::path::drawn_curve_bounds(&outline, false)` for an outline you already have: both give `None` for a clipping path that an effect shrinks to nothing, and the clip group then shows nothing. If the outline cannot be empty, say why in an allow comment"
+            }
             Rule::PairedSearch => {
                 "search once for whichever comes first, with `rest.find(['{', ';'])` or a helper like `find_any` in crates/svg/src/import/scan.rs: a text that holds one of them many times makes each pass read all of the rest for the other"
             }
@@ -1200,10 +1209,10 @@ fn route_gate_changed(
 /// when the lint did not report it at the base: only test builds had the code, in a module file or in an
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
-/// `uncut-outline`, `kept-renderer`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit`,
-/// `dropped-notes`, `foreign-href` and `english-label`, and of `cleared-cache` when the function starts to
-/// make textures, which read the code that ships too, and of `unchecked-row` and `dropped-range`, whose
-/// hit is on the row or the field while a later call or statement can lead to it.
+/// `uncut-outline`, `empty-clip-box`, `kept-renderer`, `random-source`, `path-slash`, `lost-setting`,
+/// `param-in-edit`, `dropped-notes`, `foreign-href` and `english-label`, and of `cleared-cache` when the
+/// function starts to make textures, which read the code that ships too, and of `unchecked-row` and
+/// `dropped-range`, whose hit is on the row or the field while a later call or statement can lead to it.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
@@ -1213,6 +1222,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::PairedSearch
             | Rule::RefusedBoolean
             | Rule::UncutOutline
+            | Rule::EmptyClipBox
             | Rule::CopiedFile
             | Rule::KeptRenderer
             | Rule::ThreadSpawn
@@ -3968,6 +3978,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(repeat_scan::hits(&file, inherited_cfgs));
     hits.extend(refused_boolean::hits(&file, inherited_cfgs));
     hits.extend(uncut_outline::hits(&file, inherited_cfgs));
+    hits.extend(empty_clip_box::hits(&file, inherited_cfgs));
     hits.extend(unseeded_random::hits(&file, inherited_cfgs));
     hits.extend(copied_file::hits(&file, inherited_cfgs));
     hits.extend(kept_renderer::hits(&file, inherited_cfgs));

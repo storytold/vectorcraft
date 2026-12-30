@@ -4437,9 +4437,10 @@ fn shape_art(c: &Node) -> Option<Node> {
 
 /// The box of the knockout shape of element `c` ([`shape_art`]), which paints in the box of `measured`:
 /// that box, or for a piece of a mesh-warped image the box of its triangle, which its image may not fill.
+/// `None` when it paints nothing, or when that triangle is empty.
 fn shape_box(c: &Node, measured: &Measured) -> Option<Rect> {
     match c.knockout_outline() {
-        Some(outline) if !c.knockout_shape => vectorcraft_effects::clip_outline(outline).map(|(outline, _)| outline.bounding_box()),
+        Some(outline) if !c.knockout_shape => vectorcraft_effects::preview::clip_region_box(outline),
         _ => measured.bounds,
     }
 }
@@ -5553,6 +5554,26 @@ mod tests {
 
         group.children_mut().unwrap().push(Arc::new(instance()));
         assert_eq!(masks(&group), Err(KNOCKOUT_BRUSHES), "an otherwise identical unsampled copy still draws the brushed paint");
+    }
+
+    /// A piece of a warped image whose triangle is empty knocks nothing out, also of art that covers the
+    /// origin of the page.
+    #[test]
+    fn a_warped_piece_without_an_outline_knocks_out_no_art_at_the_origin() {
+        let d = Document::new(20.0, 20.0);
+        let square = |half: f64| shapes::rectangle(Rect::new(-half, -half, half, half));
+        let look = || Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+        let path = |outline| Arc::new(Node::path(NodeId(0), outline, look()));
+        let below = path(square(5.0));
+        let (symbols, brushes) = (d.symbol_boxes(), vectorcraft_brush::BrushLookup::default());
+        let measured = || Measured { bounds: Some(Rect::new(-5.0, -5.0, 5.0, 5.0)), members: vec![] };
+        for (outline, above) in [(square(3.0), vec![vec![1], vec![]]), (craft_geom::PathData::default(), vec![vec![], vec![]])] {
+            let mut piece = Node::new(NodeId(0), NodeKind::Group { children: vec![path(outline), path(square(4.0))], clip: true });
+            piece.extras_mut().warp_piece = true;
+            let elements = [(&*below, measured()), (&piece, measured())];
+            let masks = knockout_masks(BrushSearch::new(&symbols, &brushes), &elements, None, false);
+            assert_eq!(masks.map(|m| m.above), Ok(above));
+        }
     }
 
     /// A placed file read as one square with a 3 pt brushed stroke.

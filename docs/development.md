@@ -768,6 +768,12 @@ None of these rules reads code that only test builds have, and none follows a se
 
 - `uncut-outline` reports `node_outline` in the code of `crates/tools/src` and `crates/engine/src/cmd` that ships, unless the function also uses `shape_builder_shapes`, `shown_paths`, `clip_area` or `is_masked`. `shape_builder_shapes` cuts a path to every mask around it. `shown_paths` cuts the paths inside the object it gets to the masks inside that object. Give it the outermost clip group to include all the masks. `clip_area` gives the outline that one clip group clips to. It leaves the group's members uncut. The rule does not follow an import under another name or check which object a helper gets. It does not find a function that reads the path of an object without `node_outline`, and it does not read `builder/clipped.rs`, which holds the helpers. When no mask can be around the path, or the tool changes hidden parts on purpose, write `// test-lint: allow uncut-outline <reason>` on the line above.
 
+### The box of a clipping path that an effect empties
+
+An effect such as Offset Path can shrink a clipping path to nothing. `clip_outline` then gives an outline without segments, and `bounding_box` gives a point at the origin of the page for it. Code that takes that box for the region counts art over the origin as shown, though the clip group hides all of it.
+
+- `empty-clip-box` reports `bounding_box` or `curve_bounds` in the code that ships when the outline comes from a call of `clip_outline` or one of its variants in the same chain of calls, as in `clip_outline(path).map(|(outline, _)| outline.bounding_box())`. A chain that asks `elements().is_empty()` of that outline before the box is not reported, whatever it does with the answer. Use `clip_region_box` in `crates/effects/src/preview.rs`, or `craft_geom::path::drawn_curve_bounds(&outline, false)` for an outline you already have: both give `None` when the clip group shows nothing. The rule does not follow an outline through a `let`, a `match` arm, another function or a closure that changes it. When the outline cannot be empty, write `// test-lint: allow empty-clip-box <reason>` on the line above.
+
 ### Shapes a boolean operation refuses
 
 `craft_pathops::boolean` gives an empty path for shapes that cross too often to combine, and `area` gives 0 for a path it cannot resolve. A check such as `po::area(&po::boolean(&art, rule, &region, rule, BoolOp::Intersect), rule) > 1e-6` then takes art that covers the region for art away from it.

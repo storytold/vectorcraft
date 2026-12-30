@@ -659,10 +659,10 @@ fn is_effected_intertwine(n: &Node) -> bool {
 }
 
 /// The box of the region that clipping path `clip` clips to ([`crate::clip_outline`]), `None` when it
-/// clips to nothing, as when Offset Path shrinks it away.
+/// clips to nothing, as when Offset Path shrinks it away or when it is a lone anchor.
 pub fn clip_region_box(clip: &Node) -> Option<Rect> {
     let (region, _) = crate::clip_outline(clip)?;
-    (!region.elements().is_empty()).then(|| region.bounding_box())
+    craft_geom::path::drawn_curve_bounds(&region, false)
 }
 
 /// Whether `n` is a blend with a stored spine or Align to Path, which can turn or move its keys and
@@ -3760,6 +3760,18 @@ mod tests {
     use vectorcraft_doc::color::Paint;
 
     use super::*;
+
+    /// A clipping path without a segment, empty or a lone anchor, has no region, and a line has its own box.
+    #[test]
+    fn a_clipping_path_without_a_segment_has_no_region_box() {
+        use craft_geom::{Anchor, SubPath};
+
+        let corners = |points: &[(f64, f64)]| points.iter().map(|&(x, y)| Anchor::corner(Point::new(x, y))).collect::<Vec<_>>();
+        let region = |path: PathData| clip_region_box(&Node::path(vectorcraft_doc::NodeId(1), path, Appearance::default()));
+        assert_eq!(region(PathData::default()), None);
+        assert_eq!(region(PathData::single(SubPath::new(corners(&[(40.0, 40.0)]), false))), None);
+        assert_eq!(region(PathData::single(SubPath::new(corners(&[(40.0, 40.0), (60.0, 40.0)]), false))), Some(Rect::new(40.0, 40.0, 60.0, 40.0)));
+    }
 
     /// The bounds of a 50 pt square with `effects`, given as ids with their params, with Use Preview
     /// Bounds: the box, the placements measured for it, and the subpaths of the outline of its images.

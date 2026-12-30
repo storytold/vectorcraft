@@ -662,8 +662,8 @@ impl<'a> Painters<'a> {
                 let clip_at = n.clipping_path_index().filter(|_| !own_effects);
                 let inner = match clip_at.and_then(|at| n.children()?.get(at)) {
                     Some(path) => {
-                        let bounds = effects::clip_outline(path).map(|(p, _)| craft_geom::kurbo::Shape::bounding_box(&p).inflate(1.0, 1.0));
-                        // A clipping path without an outline shows nothing.
+                        let bounds = effects::preview::clip_region_box(path).map(|b| b.inflate(1.0, 1.0));
+                        // A clipping path without an outline, or with an empty one, shows nothing.
                         Some(match (bounds, clip) {
                             (Some(b), Some(c)) => b.intersect(c),
                             (Some(b), None) => b,
@@ -933,6 +933,29 @@ mod tests {
         assert!(near <= 4, "{near} candidates");
         let found: Vec<NodeId> = painters.near(Rect::new(-9_000.0, 0.0, -8_990.0, 5.0)).map(|p| p.0).collect();
         assert_eq!(found.len(), 1, "the wide box reaches far left");
+    }
+
+    /// Art over the origin in a clip group paints there while Offset Path leaves part of the clipping
+    /// path, and nowhere once the effect shrinks the path to nothing.
+    #[test]
+    fn art_in_a_clipping_path_shrunk_to_nothing_paints_nowhere() {
+        use std::sync::Arc;
+
+        for (inset, paints) in [(2.0, true), (20.0, false)] {
+            let mut d = Document::new(200.0, 200.0);
+            let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0)), Appearance::default());
+            clip.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params: json!({"offset": -inset}), visible: true });
+            let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+            let art = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-5.0, -5.0, 5.0, 5.0)), look);
+            let id = art.id;
+            let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, group).unwrap();
+            let none = BTreeSet::new();
+            let painters = Painters::of(&d, false, &none, &|_| false);
+            let found: Vec<NodeId> = painters.near(Rect::new(-1.0, -1.0, 1.0, 1.0)).map(|p| p.0).collect();
+            assert_eq!(found.contains(&id), paints, "inset by {inset}: {found:?}");
+        }
     }
 
     #[test]

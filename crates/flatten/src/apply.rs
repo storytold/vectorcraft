@@ -2423,11 +2423,11 @@ fn clip_paints(n: &Node) -> bool {
 }
 
 /// The part of `shown` inside the bounds of the clipping path of clip group or clipping layer `n`;
-/// all of `shown` for other art. `None` when the clipping path has no outline, which hides the art
-/// it clips.
+/// all of `shown` for other art. `None` when the clipping path has no outline or an empty one, which
+/// hides the art it clips.
 pub(super) fn bounds_in_clip(n: &Node, shown: Rect) -> Option<Rect> {
     let Some(path) = n.clipping_path() else { return Some(shown) };
-    effects::clip_outline(path).map(|(outline, _)| craft_geom::Shape::bounding_box(&outline).intersect(shown))
+    effects::preview::clip_region_box(path).map(|region| region.intersect(shown))
 }
 
 /// The bounds of the area inside clipping path `clip`. `None` when it encloses no area, which hides the
@@ -11302,6 +11302,24 @@ mod tests {
             let covers: Vec<u8> = pixels.as_chunks::<4>().0.iter().map(|p| p[3]).collect();
             assert!(covers.iter().any(|k| *k >= 250) && covers.iter().any(|k| *k <= 5), "{what}: art and paper");
             assert_eq!(covers.iter().any(|k| (30..=225).contains(k)), fades, "{what}");
+        }
+    }
+
+    /// A clipping path that Offset Path shrinks to nothing hides its art, also where that art covers the
+    /// origin of the page.
+    #[test]
+    fn a_clipping_path_shrunk_to_nothing_shows_no_art_at_the_origin() {
+        let mut d = Document::new(100.0, 100.0);
+        let page = Rect::new(-50.0, -50.0, 50.0, 50.0);
+        for (inset, shows) in [(2.0, true), (20.0, false)] {
+            // Art whose paint is not followed counts as over paper only when nothing of it shows.
+            let art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Any".into(), xf: Affine::IDENTITY });
+            // A 20 pt square around the origin that Offset Path moves in.
+            let mut clip = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(-10.0, -10.0, 10.0, 10.0)), Appearance::default());
+            clip.appearance.effects.push(Effect { id: "path.offsetPath".into(), params: json!({"offset": -inset}), visible: true });
+            let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(art)], clip: true });
+            assert_eq!(bounds_in_clip(&group, page).is_some(), shows, "inset by {inset}");
+            assert_eq!(images_over_paper(&group, &d, &FlattenOptions::default(), page, &mut vec![]), !shows, "inset by {inset}");
         }
     }
 }
