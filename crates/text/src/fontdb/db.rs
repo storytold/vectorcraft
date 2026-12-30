@@ -78,6 +78,7 @@ impl FontDb {
             faces: RwLock::new(Vec::new()),
             bundled: std::sync::OnceLock::new(),
             outlines: Mutex::new(HashMap::new()),
+            kept_glyphs: Default::default(),
             images: Mutex::new(GlyphCache::default()),
             colours: Mutex::new(GlyphCache::default()),
             catalog: Arc::new(catalog),
