@@ -5542,8 +5542,9 @@ type and change nothing: `view.setZoom` (`zoom`, `center`), `view.screenMode` (`
 `ui.batchDialog` (`set`, `action`) and `file.exportSelection` (`multiple`). So do the
 control channel's `ui.key`, `ui.move`, `ui.wheel`, `ui.click`, `ui.drag`, `ui.pointer`, `ui.resize`, `ui.screenshot`,
 `ui.render` and `ui.set` for their numbers, switches and `mods`, and the headless session's key, pointer and screenshot
-calls. Omitting a param or giving null keeps its default, with two exceptions: `ui.click`'s `count` and `ui.drag`'s
-`count` and `steps` refuse null, and a pointer event needs its `x` and `y`. A pointer event's `pressure`,
+calls. Omitting a param or giving null keeps its default, with these exceptions: `ui.click`'s `count`, `ui.drag`'s
+`count` and `steps` and a pointer packet's or event's `backquote` refuse null, and a pointer event other than `leave`
+needs its `x` and `y`. A pointer event's `pressure`,
 `holdMs`, `tiltX`, `tiltY`, `rotation` and `wheel` must be numbers and its `space` must be `doc` or `screen`. The `mods`
 of a pointer packet or event take only `shift`, `alt`, `cmd`, `ctrl` and `space`, and those of `press_key` only the first
 four; any other name is an error. Headless `ui.key` takes only `key`, `shift`, `alt`, `cmd` (or `command`) and `ctrl`.

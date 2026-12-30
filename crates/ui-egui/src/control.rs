@@ -2015,9 +2015,6 @@ fn validate_rotate_view_events(events: &[Value]) -> Result<(), String> {
                 return Err(format!("Rotate View `{axis}` must be a finite number"));
             }
         }
-        if event.get("space").is_some_and(|space| !matches!(space.as_str(), Some("doc" | "screen"))) {
-            return Err("Rotate View `space` must be doc or screen".into());
-        }
     }
     Ok(())
 }

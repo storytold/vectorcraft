@@ -1128,7 +1128,13 @@ fn shape_builder_swatches_stay_at_a_move_made_after_a_held_drag() {
     let ringed = |s: &mut Session| {
         s.overlays(v).iter().find_map(|o| if let vectorcraft_tools::Overlay::Swatch { p, selected: true, .. } = o { Some(p.x) } else { None })
     };
-    let cases: [(&[(PointerKind, f64)], f64); 3] = [(&[], 135.0), (&[(Down, 175.0), (Up, 175.0)], 175.0), (&[(Down, 175.0)], 135.0)];
+    let cases: [(&[(PointerKind, f64)], f64); 4] = [
+        (&[], 135.0),
+        (&[(Down, 175.0), (Up, 175.0)], 175.0),
+        (&[(Down, 175.0)], 135.0),
+        // A double-click event does not move the hover.
+        (&[(PointerKind::DoubleClick, 175.0)], 135.0),
+    ];
     for (after, last) in cases {
         let mut s = session();
         s.select_tool("shapeBuilder", v).unwrap();

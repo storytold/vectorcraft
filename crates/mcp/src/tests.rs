@@ -1985,6 +1985,7 @@ fn headless_methods_refuse_params_of_the_wrong_type() {
         ("ui.key", json!({"key": "Delete", "shfit": true}), "shfit"),
         ("ui.key", json!({"key": "Delete", "commnad": true}), "commnad"),
         ("ui.key", json!({"key": "Delete", "cmd": "true", "command": false}), "cmd"),
+        ("ui.key", json!({"key": "Delete", "command": "true"}), "command"),
         ("ui.pointer", drag(json!({"shift": "yes"})), "mods"),
         ("ui.pointer", json!({"mods": 1, "events": []}), "mods"),
         ("ui.pointer", drag(json!([true])), "mods"),
