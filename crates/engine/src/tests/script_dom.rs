@@ -401,8 +401,8 @@ fn group_path_items_remove_all_walks_only_the_group() {
 /// The walk of a group's `pathItems.removeAll()` is charged by the objects it looks at.
 #[test]
 fn group_path_items_remove_all_is_charged_for_its_walk() {
-    // The least a run may pass for the call to finish on a group of one path and a group of `n` others.
-    let needed = |n: i32| {
+    // The least a run may pass for `src` to finish on a group of one path and a group of `n` others.
+    let needed = |n: i32, src: &str| {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 400, "height": 300})).unwrap();
         let ids: Vec<u64> = (0..n).map(|i| rect(&mut s, f64::from(i % 40) * 10.0, 10.0, 5.0, 5.0).0).collect();
@@ -416,12 +416,14 @@ fn group_path_items_remove_all_is_charged_for_its_walk() {
         while enough - refused > 1 {
             let limit = refused.midpoint(enough);
             crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(Some(limit)));
-            let r = run(&mut s, "app.activeDocument.groupItems[0].pathItems.removeAll();");
+            let r = run(&mut s, src);
             crate::script::TEST_BRIDGE_BYTES.with(|b| b.set(None));
             match r {
                 Ok(_) => {
                     enough = limit;
-                    s.execute("edit.undo", &json!({})).unwrap();
+                    if s.doc().unwrap().doc.node(path).is_none() {
+                        s.execute("edit.undo", &json!({})).unwrap();
+                    }
                 }
                 Err(e) => {
                     assert!(e.to_string().ends_with("(limit)"), "{e}");
@@ -431,8 +433,10 @@ fn group_path_items_remove_all_is_charged_for_its_walk() {
         }
         enough
     };
-    let (few, many) = (needed(10), needed(500));
-    assert!((490..600).contains(&(many - few)), "{few} for 10 objects, {many} for 500");
+    // Finding the group lists the document's objects, which is charged for each object too.
+    let more = |src: &str| needed(500, src) - needed(10, src);
+    let listing = more("app.activeDocument.groupItems[0].pathItems.length;");
+    assert_eq!(more("app.activeDocument.groupItems[0].pathItems.removeAll();") - listing, 490);
 }
 
 #[test]

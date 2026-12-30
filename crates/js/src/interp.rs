@@ -3586,7 +3586,10 @@ impl Interp {
                 if let Some(root) = self.temp_roots.get_mut(slot) {
                     *root = Value::Object(o);
                 }
-                self.temp_roots.push(Value::Object(o));
+                // One root for each proxy: a proxy met again has the root of its first visit.
+                if !listed.contains_key(&o) {
+                    self.temp_roots.push(Value::Object(o));
+                }
                 let keys = self.own_keys(o)?;
                 let mut positions = Vec::new();
                 for k in keys {
