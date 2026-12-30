@@ -490,8 +490,9 @@ fn rotate_tool_mid_drag_b_toggles_box_only_handles_repeat_and_alt_and_resets() {
     let node_id = vectorcraft_doc::NodeId(id);
     app.select_tool("rotate");
     let ctx = crate::testing::ui_context();
+    ctx.enable_accesskit();
     let time = std::cell::Cell::new(0.0);
-    let app_step = |app: &mut VectorcraftApp, events: Vec<egui::Event>| {
+    let app_step = |app: &mut VectorcraftApp, events: Vec<egui::Event>| -> egui::FullOutput {
         time.set(time.get() + 0.05);
         let raw = egui::RawInput {
             events,
@@ -500,7 +501,17 @@ fn rotate_tool_mid_drag_b_toggles_box_only_handles_repeat_and_alt_and_resets() {
             screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
             ..Default::default()
         };
-        crate::testing::app_frame(app, &ctx, raw);
+        crate::testing::app_frame(app, &ctx, raw)
+    };
+    let hint_text = |app: &VectorcraftApp| crate::chrome::bar_segments(app, &ctx).into_iter().map(|(s, _)| s).collect::<String>();
+    let announced = |full: &egui::FullOutput, text: &str| {
+        full.platform_output.accesskit_update.as_ref().is_some_and(|update| {
+            update.nodes.iter().any(|(_, node)| {
+                node.role() == egui::accesskit::Role::Status
+                    && node.live() == Some(egui::accesskit::Live::Polite)
+                    && node.label().is_some_and(|label| label.contains(text))
+            })
+        })
     };
     app_step(&mut app, vec![]);
 
@@ -549,12 +560,13 @@ fn rotate_tool_mid_drag_b_toggles_box_only_handles_repeat_and_alt_and_resets() {
     app_step(&mut app, vec![egui::Event::PointerMoved(moved)]);
     let rotated_bounds = node_geom(&app);
     assert_ne!(rotated_bounds, orig_bounds, "default drag rotates the object");
+    assert!(hint_text(&app).contains(" to rotate a copy"), "normal Rotate drag hint offers Alt copy");
 
     // 2. Dvorak layout pair: physical KeyB typing logical X does NOT toggle, while logical KeyB
     // (even on a different physical key like N + Shift) resets object and rotates only the bounding box.
     app_step(&mut app, tap_b(egui::Key::X, egui::Modifiers::NONE));
     assert_eq!(node_geom(&app), rotated_bounds, "physical KeyB typing X must not toggle on Dvorak");
-    app_step(
+    let on_out = app_step(
         &mut app,
         vec![egui::Event::Key {
             key: egui::Key::B,
@@ -567,6 +579,9 @@ fn rotate_tool_mid_drag_b_toggles_box_only_handles_repeat_and_alt_and_resets() {
     assert_eq!(app.session.tool_id(), "rotate");
     assert_eq!(node_geom(&app), orig_bounds, "artwork resets to pre-drag orientation in box-only mode");
     assert!((box_angle(&app) - orig_angle).abs() > 1.0, "bounding box rotates in box-only mode");
+    assert!(!hint_text(&app).contains(" to rotate a copy"), "box-only Rotate drag hint omits Alt copy");
+    assert!(hint_text(&app).contains(": Toggle bounding box only"), "box-only Rotate drag hint keeps B toggle");
+    assert!(announced(&on_out, "Rotating bounding box only"), "entering box-only mode is announced");
     let box_angle_after_on = box_angle(&app);
 
     // 3. Key-repeat KeyB events while held (both explicit `repeat: true` and native egui-winit `repeat: false`)
@@ -577,8 +592,10 @@ fn rotate_tool_mid_drag_b_toggles_box_only_handles_repeat_and_alt_and_resets() {
     assert_eq!(node_geom(&app), orig_bounds, "key repeat must not toggle out of box-only mode");
     assert!((box_angle(&app) - box_angle_after_on).abs() < 1e-6);
 
-    app_step(&mut app, tap_b(egui::Key::B, egui::Modifiers::NONE));
+    let off_out = app_step(&mut app, tap_b(egui::Key::B, egui::Modifiers::NONE));
     assert_eq!(node_geom(&app), rotated_bounds, "toggling back restores exact object rotation with zero drift");
+    assert!(hint_text(&app).contains(" to rotate a copy"), "toggling back restores Alt copy in drag hint");
+    assert!(announced(&off_out, "Rotating object"), "returning to object rotation is announced");
 
     // 3b. Pointer-up followed by B in the same frame commits normal rotation and replays B through normal key routing.
     app_step(
@@ -827,4 +844,55 @@ fn rotate_tool_mid_drag_b_toggles_box_only_handles_repeat_and_alt_and_resets() {
     // 7b. Idle B still switches to the Paintbrush tool.
     app_step(&mut app, tap_b(egui::Key::B, egui::Modifiers::NONE));
     assert_eq!(app.session.tool_id(), "paintbrush", "idle B must switch to Paintbrush");
+}
+
+#[test]
+fn rotate_tool_mid_drag_b_works_in_floating_document_window() {
+    let mut h = crate::panel_docking::native_tests::Harness::new();
+    let ctx = h.ctx();
+    if !craft::ui::runtime::windows::WindowHost::of(&ctx).viewports_available() {
+        return;
+    }
+    h.app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
+    let id = h.app.run("shape.rectangle", json!({"x": 140, "y": 110, "width": 80, "height": 40})).unwrap()["id"].as_u64().unwrap();
+    let node_id = vectorcraft_doc::NodeId(id);
+    let window = h.float_document();
+    h.app.select_tool("rotate");
+    h.events_in(window, vec![]);
+
+    let view = h.app.canvas_view().unwrap();
+    let start = view.to_screen(Point::new(220.0, 130.0));
+    let moved = view.to_screen(Point::new(190.0, 200.0));
+    let btn = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let key_b =
+        |pressed, repeat| egui::Event::Key { key: egui::Key::B, physical_key: Some(egui::Key::B), pressed, repeat, modifiers: egui::Modifiers::NONE };
+    let node_geom = |app: &VectorcraftApp| app.session.doc().unwrap().doc.node(node_id).unwrap().geometric_bounds().unwrap();
+    let box_angle = |app: &VectorcraftApp| app.session.doc().unwrap().doc.node(node_id).unwrap().bbox_angle;
+
+    let orig_bounds = node_geom(&h.app);
+    let orig_angle = box_angle(&h.app);
+
+    h.events_in(window, vec![egui::Event::PointerMoved(start), btn(start, true)]);
+    h.events_in(window, vec![egui::Event::PointerMoved(moved)]);
+    let rotated_bounds = node_geom(&h.app);
+    assert_ne!(rotated_bounds, orig_bounds, "default Rotate drag rotates art in a floating document window");
+
+    // Pressing B in the floating document (which skips raw_input_hook) toggles box-only mode.
+    h.events_in(window, vec![key_b(true, false)]);
+    assert_eq!(h.app.session.tool_id(), "rotate", "mid-drag B in floating window must stay on Rotate");
+    assert_eq!(node_geom(&h.app), orig_bounds, "art stays at pre-drag orientation in floating window box-only mode");
+    assert!((box_angle(&h.app) - orig_angle).abs() > 1.0, "bounding box turns in floating window box-only mode");
+    let box_angle_after_on = box_angle(&h.app);
+
+    // Held repeats (explicit repeat: true and native repeat: false) must not flip-flop mode.
+    h.events_in(window, vec![key_b(true, true)]);
+    h.events_in(window, vec![key_b(true, false)]);
+    assert_eq!(node_geom(&h.app), orig_bounds, "key repeat must not flip-flop floating window box-only mode");
+    assert!((box_angle(&h.app) - box_angle_after_on).abs() < 1e-6);
+
+    // Releasing and pressing B again toggles back to object rotation cleanly.
+    h.events_in(window, vec![key_b(false, false)]);
+    h.events_in(window, vec![key_b(true, false), key_b(false, false)]);
+    assert_eq!(node_geom(&h.app), rotated_bounds, "second B press restores exact object rotation in floating window");
+    h.events_in(window, vec![btn(moved, false)]);
 }

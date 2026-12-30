@@ -84,6 +84,13 @@ impl WindowsClipboardPublisher for Publisher {
     }
 }
 
+pub(crate) fn insert_empty_key_receipts(receipts: &mut KeyReceipts, count: usize) {
+    if count == 0 || receipts.is_empty() {
+        return;
+    }
+    receipts.splice(0..0, std::iter::repeat_n(None, count));
+}
+
 pub(crate) fn remove_key_receipts(receipts: &mut KeyReceipts, removed: &[usize]) {
     if removed.is_empty() {
         return;
@@ -139,5 +146,8 @@ mod tests {
         raw.events.remove(1);
         remove_key_receipts(&mut receipts, &[1]);
         assert_eq!(receipts.iter().map(|offer| offer.as_ref().map(|offer| offer.sequence)).collect::<Vec<_>>(), [None, Some(12)]);
+
+        insert_empty_key_receipts(&mut receipts, 2);
+        assert_eq!(receipts.iter().map(|offer| offer.as_ref().map(|offer| offer.sequence)).collect::<Vec<_>>(), [None, None, None, Some(12)]);
     }
 }

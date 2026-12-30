@@ -21,6 +21,9 @@ const REFLECT_AXIS_HINT: &str = "reflect.axis";
 /// The hint of the Rotate tool while dragging.
 const ROTATE_DRAG_HINT: &str = "rotate.drag";
 
+/// The hint of the Rotate tool while dragging in bounding-box-only mode.
+const ROTATE_DRAG_BOX_HINT: &str = "rotate.drag.box";
+
 /// What the gestures of `tool` do, as (text, bold) segments with the gestures bold and a `|` between two of them.
 /// A hint describes the tool with its default options.
 /// Keys are written as shortcuts are ("Alt+Click"); [`shown_segments`] names them for the platform.
@@ -477,6 +480,14 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
             ("Esc", true),
             (" to cancel", false),
         ],
+        ROTATE_DRAG_BOX_HINT => &[
+            ("B", true),
+            (": Toggle bounding box only  |  ", false),
+            ("Shift", true),
+            (" to constrain to 45°  |  ", false),
+            ("Esc", true),
+            (" to cancel", false),
+        ],
         REFLECT_AXIS_HINT => &[
             ("Drag", true),
             (" along the line to reflect across  |  ", false),
@@ -866,9 +877,13 @@ fn hint_for(tool: &str) -> Option<&'static [(&'static str, bool)]> {
 pub fn hint_strings() -> Vec<&'static str> {
     let mut v = Vec::new();
     let mut seen = std::collections::HashSet::new();
-    for tool in
-        vectorcraft_tools::catalog::all_tools().map(|t| t.id).chain([ANIMATED_ZOOM_HINT, REPEATER_HANDLES_HINT, REFLECT_AXIS_HINT, ROTATE_DRAG_HINT])
-    {
+    for tool in vectorcraft_tools::catalog::all_tools().map(|t| t.id).chain([
+        ANIMATED_ZOOM_HINT,
+        REPEATER_HANDLES_HINT,
+        REFLECT_AXIS_HINT,
+        ROTATE_DRAG_HINT,
+        ROTATE_DRAG_BOX_HINT,
+    ]) {
         for &(text, bold) in hint_for(tool).unwrap_or(&[]) {
             let text = if bold { text.rsplit_once('+').map_or(text, |(_, k)| k) } else { text };
             let key = bold && (text.chars().count() == 1 || lone_modifier(text).is_some());
@@ -949,7 +964,7 @@ fn shown_segments(segments: &[(&'static str, bool)]) -> Vec<(Cow<'static, str>, 
         .collect()
 }
 
-fn bar_segments(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<(Cow<'static, str>, bool)> {
+pub(crate) fn bar_segments(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<(Cow<'static, str>, bool)> {
     match crate::dialogs::three_d::hint(app) {
         Some(hint) => vec![(Cow::Borrowed(hint), false)],
         None => {
@@ -962,6 +977,7 @@ fn bar_segments(app: &VectorcraftApp, ctx: &egui::Context) -> Vec<(Cow<'static, 
                 "zoom" if crate::canvas::animated_zoom(&app.session.prefs) => ANIMATED_ZOOM_HINT,
                 "selection" if !modified && crate::canvas::repeater_handles_shown(app, tool) => REPEATER_HANDLES_HINT,
                 "reflect" if app.session.prefs.reflect_drag_draws_axis => REFLECT_AXIS_HINT,
+                "rotate" if app.session.tool_busy() && app.session.tool_rotating_box_only() => ROTATE_DRAG_BOX_HINT,
                 "rotate" if app.session.tool_busy() => ROTATE_DRAG_HINT,
                 _ => tool,
             };

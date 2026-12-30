@@ -76,7 +76,7 @@ impl eframe::App for App {
         #[cfg(windows)]
         {
             use super::host_services::CLIPBOARD_KEYS;
-            use super::windows_clipboard::{remove_key_receipts, rewrite_text_with_key_receipts};
+            use super::windows_clipboard::{insert_empty_key_receipts, remove_key_receipts, rewrite_text_with_key_receipts};
 
             let mut receipts = CLIPBOARD_KEYS.with_borrow_mut(|keys| keys.take_native(raw.viewport_id));
             let mut removed = Vec::new();
@@ -84,8 +84,9 @@ impl eframe::App for App {
             remove_key_receipts(&mut receipts, &removed);
             rewrite_text_with_key_receipts(raw, &mut receipts, super::windows_symbol_chars::raw_input_hook);
             removed.clear();
-            self.app.raw_input_with_removed_keys(ctx, raw, |index| removed.push(index));
+            let inserted = self.app.raw_input_with_removed_keys(ctx, raw, |index| removed.push(index));
             remove_key_receipts(&mut receipts, &removed);
+            insert_empty_key_receipts(&mut receipts, inserted);
             CLIPBOARD_KEYS.with_borrow_mut(|keys| keys.set_native(raw.viewport_id, receipts));
         }
         file_access::unconfined(|| embed::before_input(ctx, |out| self.app.frame_input(out)));

@@ -2441,6 +2441,11 @@ impl Session {
         self.tool.busy()
     }
 
+    /// Whether the active Rotate tool press is currently in bounding-box-only mode (`B`).
+    pub fn tool_rotating_box_only(&self) -> bool {
+        self.tool.rotating_box_only()
+    }
+
     /// Whether the release of the held press can edit the document (`Tool::edits_on_release`). For a Type tool, a press
     /// away from type can create new type on release. A plain click away during an edit only ends the edit.
     pub fn tool_edits_on_release(&self) -> bool {

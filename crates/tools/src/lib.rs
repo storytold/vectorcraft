@@ -283,6 +283,10 @@ pub trait Tool: Send {
     fn busy(&self) -> bool {
         false
     }
+    /// Is a Rotate tool press currently in bounding-box-only mode (`B`)?
+    fn rotating_box_only(&self) -> bool {
+        false
+    }
     /// Can releasing the held press edit the document?
     fn edits_on_release(&self) -> bool {
         true
