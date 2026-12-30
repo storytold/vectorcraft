@@ -8,6 +8,7 @@ use std::sync::{Arc, Weak};
 use super::{Affine, Node, NodeKind, Rect};
 use crate::depth::MAX_DRAWN_DEPTH;
 use crate::placed_document::ReadDocument;
+use crate::symbol_variants::VariantLookup;
 use crate::{AppearanceItem, Document, PlacedDocument, Symbol, SymbolNineSlice};
 
 /// The most objects looked at for one object, the art of its symbols and placed documents counted at
@@ -30,6 +31,9 @@ pub(crate) struct ShownImage {
 pub(crate) enum Looked {
     /// The art and the 9-slice guides of the symbol called `name`.
     Symbol { name: String, art: Option<Weak<Node>>, guides: Option<SymbolNineSlice> },
+    /// Symbols that a Template Repeater draws instances of without names of their own, each with the name that
+    /// matches the instance to an area ([`crate::repeater_template::template_name_in`]).
+    Sources(Vec<(String, String)>),
     /// What a placed document shows.
     File(Box<(PlacedDocument, FileArt)>),
 }
@@ -75,6 +79,10 @@ impl Looked {
                 let now = doc.symbol(name).map(|def| Arc::downgrade(&def.art));
                 same(art.as_ref(), now.as_ref()) && *guides == doc.symbol_nine_slice(name)
             }
+            Self::Sources(names) => {
+                let variants = VariantLookup::default();
+                names.iter().all(|(symbol, base)| variants.base_symbol(doc, symbol) == base)
+            }
             Self::File(file) => {
                 let (p, was) = &**file;
                 let now = FileArt::of(doc, p);
@@ -103,6 +111,8 @@ struct Search {
     looked: Vec<Looked>,
     /// The names of the symbols in `looked`.
     symbols: HashSet<String>,
+    /// The symbols named in [`Looked::Sources`].
+    sources: HashSet<String>,
     /// The keys and paths of the placed documents in `looked`.
     files: HashSet<(String, String)>,
 }
@@ -133,15 +143,6 @@ fn builds_area(n: &Node) -> bool {
 /// Does `i` paint: is it visible, with a paint, and a stroke of a weight above 0?
 fn paints(i: &AppearanceItem) -> bool {
     i.visible() && !i.paint().is_none() && !matches!(i, AppearanceItem::Stroke(s) if s.width <= 0.0)
-}
-
-/// The members of `n` that it draws: of a Repeat the art that it repeats, without the boundary of a Repeater,
-/// which only clips the copies.
-fn shown_members<'a>(n: &'a Node, place: Option<Place<'_>>) -> Cow<'a, [Arc<Node>]> {
-    match &n.kind {
-        NodeKind::Repeat(repeat) => repeat.drawn_art(place.map(|place| place.symbols)),
-        _ => Cow::Borrowed(n.editing_children()),
-    }
 }
 
 fn has_visible_effects(n: &Node) -> bool {
@@ -203,6 +204,29 @@ impl Search {
         place.symbols.symbol(name)
     }
 
+    /// The members of `n` that it draws: of a Repeat the art that it repeats, without the boundary of a Repeater,
+    /// which only clips the copies. Which sources a Template draws depends on the names of their symbols, those
+    /// it leaves out included.
+    fn shown_members<'a>(&mut self, n: &'a Node, place: Option<Place<'_>>) -> Cow<'a, [Arc<Node>]> {
+        let NodeKind::Repeat(repeat) = &n.kind else { return Cow::Borrowed(n.editing_children()) };
+        if let Some(place) = place.filter(|place| repeat.template_layout() && std::ptr::eq(place.symbols, place.host)) {
+            let mut names = vec![];
+            let variants = VariantLookup::default();
+            for source in repeat.repeated() {
+                if let NodeKind::SymbolInstance { symbol, .. } = &source.kind
+                    && source.name.as_deref().is_none_or(str::is_empty)
+                    && self.sources.insert(symbol.clone())
+                {
+                    names.push((symbol.clone(), variants.base_symbol(place.host, symbol).to_owned()));
+                }
+            }
+            if !names.is_empty() {
+                self.looked.push(Looked::Sources(names));
+            }
+        }
+        repeat.drawn_art(place.map(|place| place.symbols))
+    }
+
     /// Is the symbol of a visible instance in `n` missing? `n` is a compound shape at `place` that
     /// [`builds_area`] is true of, or part of one. With a missing symbol no area is built from it. The
     /// images in it add nothing to that area.
@@ -213,7 +237,10 @@ impl Search {
         }
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => self.symbol(symbol, place).is_none(),
-            _ => shown_members(n, Some(place)).iter().any(|c| if c.visible { self.misses_symbol(c, place, depth + 1) } else { self.passes_limit() }),
+            _ => self
+                .shown_members(n, Some(place))
+                .iter()
+                .any(|c| if c.visible { self.misses_symbol(c, place, depth + 1) } else { self.passes_limit() }),
         }
     }
 
@@ -279,7 +306,7 @@ impl Search {
         if self.objects > MAX_OBJECTS {
             return true;
         }
-        shown_members(n, place)
+        self.shown_members(n, place)
             .iter()
             .enumerate()
             .any(|(i, c)| if c.visible && !c.is_guide() && index != Some(i) { self.shows(c, place, shown, depth + 1) } else { self.passes_limit() })

@@ -2034,6 +2034,30 @@ mod tests {
         }
     }
 
+    /// An area of a Template takes an unnamed instance of a variant by the name of the variant's symbol. Making a
+    /// symbol a variant, or no longer one, changes what the unchanged live object draws, though no art changed.
+    #[test]
+    fn a_symbol_made_a_variant_changes_the_fills_of_the_template_that_draws_it() {
+        use crate::repeater::RepeaterGeometry;
+        use crate::repeater_template::{RepeaterTemplate, TemplateArea};
+        use crate::{RepeatKind, RepeatSpec, SymbolVariant};
+        let mut repeat = RepeatSpec::repeater(vec![Arc::new(instance(21, "Photo", Affine::IDENTITY))], Arc::new(path(22, &[true], filled())));
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("a Repeater") };
+        grid.geometry = RepeaterGeometry::Template;
+        let bounds = craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0);
+        grid.template = RepeaterTemplate::new(vec![TemplateArea { name: "Tile".into(), bounds }]).map(Box::new);
+        let blend = solid_blend(Node::new(NodeId(20), NodeKind::Repeat(repeat)));
+        let layer = doc(vec![Node::group(NodeId(9), vec![Arc::new(blend)])]);
+        let mut d = with_symbols(layer, vec![("Tile", path(30, &[true], filled())), ("Photo", picture(31))]);
+        let variant = SymbolVariant { of: "Tile".into(), swaps: vec![] };
+        for (what, made, joined) in [("no variant", None, true), ("a variant of Tile", Some(&variant), false), ("no variant again", None, true)] {
+            d.set_symbol_variant("Photo", made);
+            let drawn = d.with_open_fills_hidden();
+            let blend = &drawn.layers[0].children().unwrap()[0].children().unwrap()[0];
+            assert_eq!(keeps_fill(&blend.children().unwrap()[1]), joined, "{what}");
+        }
+    }
+
     /// The art of a placed document counts too, with the symbols of its own file. A file that is not read
     /// yet shows nothing to count, nor does the crossed box of Outline mode, whose answer is not kept for
     /// Preview.
