@@ -9008,15 +9008,54 @@ fn a_paint_that_keep_same_leaves_on_a_label_is_not_kept_for_its_kind() {
     assert!(matches!(&kept.stroke, Paint::Gradient(g) if g.geom.is_none()), "{:?}", kept.stroke);
 }
 
+/// Add a font `family` that has the letter Q alone.
+fn add_font_with_q(family: &str) {
+    let outline = craft_geom::Shape::to_path(&craft_geom::Rect::new(50.0, 0.0, 450.0, 700.0), 0.1);
+    let glyphs = [vectorcraft_text::FileGlyph { ch: 'Q', outline, advance: 500.0 }];
+    let info = vectorcraft_text::FileFontInfo { family: family.into(), style: "Regular".into(), ..Default::default() };
+    vectorcraft_text::FontDb::global().add_font(vectorcraft_text::build_file_font(&info, &glyphs).unwrap());
+}
+
+/// Where one of the labels in a change keeps its font for a character that the new font lacks, the font of their kind
+/// stays, also when another label takes the new font whole. The graph is then drawn again without it.
+#[test]
+fn a_label_that_keeps_its_font_in_part_keeps_the_font_of_its_kind() {
+    const FONT: &str = "Mixed Label Protection Test";
+    add_font_with_q(FONT);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let csv = ",2024,2025\nQ,3,2\nQ2,5,4";
+    let created = s.execute("graph.create", &json!({"type": "column", "x": 100, "y": 100, "width": 300, "height": 200, "csv": csv})).unwrap();
+    let id = NodeId(created["id"].as_u64().unwrap());
+    let before = label_run_style(&s, id, "Axes", "Q2").font_family;
+    let labels = ["Q", "Q2"].map(|text| text_id(&s, id, "Axes", text).0);
+    s.execute("select.set", &json!({"ids": labels})).unwrap();
+    s.execute("text.setStyle", &json!({"start": 0, "end": 2, "font": FONT, "size": 17})).unwrap();
+    assert_eq!(label_run_style(&s, id, "Axes", "Q").font_family, FONT);
+    let kept = spec(&s, id).label_styles.categories.unwrap();
+    assert_eq!((kept.font_family, kept.size), (before, 17.0));
+}
+
+/// Keeping a font from Compare Fonts for a label that the font does not cover leaves the font of its kind alone too.
+#[test]
+fn a_font_kept_for_a_label_in_part_is_not_kept_for_its_kind() {
+    const FONT: &str = "Kept Label Protection Test";
+    add_font_with_q(FONT);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();
+    let id = graph(&mut s, "column");
+    let q2 = text_id(&s, id, "Axes", "Q2");
+    s.execute("text.keepFont", &json!({"id": q2.0, "font": FONT})).unwrap();
+    assert_eq!(label_run_style(&s, id, "Axes", "Q2").font_family, FONT, "the first letter takes it");
+    assert_eq!(spec(&s, id).label_styles.categories, None);
+}
+
 /// A label with characters that keep their font, because the new one lacks them, leaves the font of its kind alone. The
 /// other attributes of the change are kept.
 #[test]
 fn a_font_a_label_takes_in_part_is_not_kept_for_its_kind() {
     const FONT: &str = "Label Protection Test";
-    let outline = craft_geom::Shape::to_path(&craft_geom::Rect::new(50.0, 0.0, 450.0, 700.0), 0.1);
-    let glyphs = [vectorcraft_text::FileGlyph { ch: 'Q', outline, advance: 500.0 }];
-    let info = vectorcraft_text::FileFontInfo { family: FONT.into(), style: "Regular".into(), ..Default::default() };
-    vectorcraft_text::FontDb::global().add_font(vectorcraft_text::build_file_font(&info, &glyphs).unwrap());
+    add_font_with_q(FONT);
     for command in ["text.setRangeStyle", "text.setStyle"] {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 800, "height": 800})).unwrap();

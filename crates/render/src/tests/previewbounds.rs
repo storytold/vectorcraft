@@ -1042,6 +1042,24 @@ fn an_image_holds_the_brush_art_of_a_stroke() {
     }
 }
 
+/// The room that a Rasterize on white adds around the brush art of a line counts once, also with Crop Marks
+/// around the image. Preview bounds leave the marks out.
+#[test]
+fn an_image_of_brush_art_with_crop_marks_adds_its_room_once() {
+    for marked in [false, true] {
+        let mut d = doc();
+        let look = wide_nib(&mut d);
+        let line = path(&mut d, shapes::line((100.0, 200.0).into(), (200.0, 200.0).into()), look);
+        let mut fx = vec![rasterize(true, false, 30.0)];
+        if marked {
+            fx.push(effect("cropMarks", json!({})));
+        }
+        let id = insert(&mut d, with(line, &fx));
+        let measured = effects::preview::bounds_of(&d, &[id], true).unwrap();
+        assert!(near(measured, Rect::new(50.0, 150.0, 250.0, 250.0), 1.0), "marked {marked}: {measured:?}");
+    }
+}
+
 /// A 1 pt line under a round 40 pt nib measures as the 40 pt wide brush art that it paints, on its own,
 /// in a group and in the art of a symbol instance. A shadow of the stroke or of the line falls from that
 /// brush art, and adding one to the group or the instance moves its bottom edge as far.
@@ -1168,9 +1186,15 @@ fn brush_art_past_the_limit_is_measured_by_its_strokes() {
     let id = insert(&mut d, both);
     let m = Measure { preview: true, glyphs: false };
     let approximate = |d: &Document| effects::preview::page_bounds_readout_with(d, &[id], m).unwrap().approximate;
+    // A size is not set from an estimate: the exact boxes, on the page and turned with the object, are refused.
+    let refused = |d: &Document| {
+        [effects::preview::checked_bounds_of_with(d, &[id], m).is_err(), effects::preview::checked_oriented_bounds_with(d, &[id], m).is_err()]
+    };
     assert!(approximate(&d));
+    assert_eq!(refused(&d), [true; 2]);
     d.node_mut(id).unwrap().children_mut().unwrap().pop();
     assert!(!approximate(&d));
+    assert_eq!(refused(&d), [false; 2]);
 }
 
 /// The shadow of a brushed stroke falls from the brush art measured for the stroke, which counts once

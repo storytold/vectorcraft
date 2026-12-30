@@ -935,8 +935,10 @@ fn fitted_size(
     // Measure trial resizes before pixel snapping, reshaping area text as the edit does.
     // Pattern-only edits still measure the proposed art transform to find the scale for the tiles.
     let brushes = effects::preview::BrushBoxes::default();
-    let measure_trial = |symbols: &SymbolBoxes<'_>, sx, sy| {
-        if symbols.bounds_work_limit_hit() {
+    // `out_of_brushes` is set by a trial whose brush art passes the work limit: its box is an estimate. The
+    // search samples another scale only while the size it has misses the one asked for, so the fit is not finished then.
+    let measure_trial = |symbols: &SymbolBoxes<'_>, out_of_brushes: &std::cell::Cell<bool>, sx, sy| {
+        if symbols.bounds_work_limit_hit() || out_of_brushes.get() {
             return None;
         }
         let brushes = brushes.renew();
@@ -950,15 +952,18 @@ fn fitted_size(
                 n.transform(placement, false);
             }
             bounds = craft_geom::union_opt(bounds, effects::preview::shown_bounds_in_with(symbols, brushes, &n, to_local, how));
-            if symbols.bounds_work_limit_hit() {
+            out_of_brushes.set(brushes.spent());
+            if symbols.bounds_work_limit_hit() || out_of_brushes.get() {
                 return None;
             }
         }
         bounds
     };
-    let measure = |sx, sy| measure_trial(&symbols, sx, sy);
-    let probe_symbols = std::cell::OnceCell::new();
-    let probe = |sx, sy| measure_trial(probe_symbols.get_or_init(|| d.symbol_boxes().with_exact_geometry()), sx, sy);
+    let out_of_brushes = std::cell::Cell::new(false);
+    let measure = |sx, sy| measure_trial(&symbols, &out_of_brushes, sx, sy);
+    // A probe past the limit only ends the search for a larger scale.
+    let (probe_symbols, probe_out_of_brushes) = (std::cell::OnceCell::new(), std::cell::Cell::new(false));
+    let probe = |sx, sy| measure_trial(probe_symbols.get_or_init(|| d.symbol_boxes().with_exact_geometry()), &probe_out_of_brushes, sx, sy);
     let validate = |sx, sy| {
         let Some((xf, sc)) = trial_transform(sx, sy) else { return false };
         sc.repeater_extent == RepeaterExtent::Whole
@@ -1259,7 +1264,7 @@ fn fitted_size(
         (kept, point)
     };
     let scale = about(rp, Affine::scale_non_uniform(kx, ky));
-    if symbols.bounds_work_limit_hit() {
+    if symbols.bounds_work_limit_hit() || out_of_brushes.get() {
         return Err(symbol_geometry_limit());
     }
     let xf = frame.conjugate(Affine::translate(to - new_rp) * scale);
@@ -1719,7 +1724,7 @@ fn symbol_geometry_limit() -> EngineError {
 /// The error of command `cmd` when a size it needs can only be estimated
 /// ([`effects::preview::BoundsWorkLimit`]).
 pub(crate) fn bounds_work_limit(cmd: &str) -> EngineError {
-    bad(cmd, "the exact bounds exceed the work limit for transformed art or preview effects")
+    bad(cmd, "the exact bounds exceed the work limit for transformed art, preview effects or brush art")
 }
 
 /// The one scale that gives a side whose geometry is `geo` long the visual length `size`: `scaling` is the side's

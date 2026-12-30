@@ -986,11 +986,13 @@ fn match_sizes_a_scatter_brushed_line_that_cannot_take_the_exact_size() {
     s.prefs.use_preview_bounds = true;
     let dot = rect(&mut s, 0.0, 300.0, 10.0, 10.0);
     select(&mut s, &[dot]);
-    s.execute("brush.new", &json!({"type": "scatter", "name": "Dots", "params": {"spacing": [300, 300]}})).unwrap();
+    // Another name than those of the brushes of a new document.
+    let brush = s.execute("brush.new", &json!({"type": "scatter", "name": "Spaced squares", "params": {"spacing": [300, 300]}})).unwrap();
+    assert_eq!(brush["name"], "Spaced squares");
     let source = rect(&mut s, 0.0, 0.0, 34.0, 34.0);
     let target = NodeId(s.execute("path.create", &json!({"d": "M100 100 L250 250"})).unwrap()["id"].as_u64().unwrap());
     select(&mut s, &[target]);
-    s.execute("brush.apply", &json!({"name": "Dots"})).unwrap();
+    s.execute("brush.apply", &json!({"name": brush["name"]})).unwrap();
     select(&mut s, &[source, target]);
     s.execute("select.key", &json!({"id": source.0})).unwrap();
     s.execute("addon.arrange.match", &json!({"size": "both", "scaleStrokes": false})).unwrap();

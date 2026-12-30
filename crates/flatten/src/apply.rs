@@ -3204,8 +3204,9 @@ fn flat_fill<'a>(c: &mut Composer<'a>, elems: &'a [Elem], got: &Composited, spot
         return match c.top {
             // Only an image can hold more than one spot ink.
             _ if spots.images => Filled::Complex,
-            // An overprinting spot paint stays in its own ink where the inks can't print together.
-            Some(f) if f.keeps_its_ink() && whole(f) => kept(fill(f.paint.clone(), f.overprint)),
+            // An overprinting spot paint stays in its own ink where the inks can't print together. Over
+            // Registration it would leave that off every other plate, the process plates included.
+            Some(f) if f.keeps_its_ink() && whole(f) && printed.registration < NO_INK => Filled::Paint(fill(f.paint.clone(), f.overprint)),
             _ => Filled::Mixed(process),
         };
     }

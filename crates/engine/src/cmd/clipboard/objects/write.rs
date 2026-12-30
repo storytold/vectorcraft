@@ -809,7 +809,8 @@ impl<'a> Writer<'a> {
     }
 
     /// The swatch table's entry for the swatch `name` of [`Self::doc`], added on first use; `None`
-    /// for a swatch it doesn't have (the built-in [Registration]).
+    /// for a swatch it doesn't have (the built-in [Registration]), and for one whose gradient has no
+    /// room for its stops: the paints that use it are written without the link.
     fn swatch(&mut self, name: &str) -> Option<SwatchId> {
         if let Some(id) = self.swatches.get(name) {
             return *id;
@@ -823,7 +824,14 @@ impl<'a> Writer<'a> {
         self.swatches.insert(name.to_string(), Some(id));
         self.payload.swatches.push(co::Swatch { name: sw.name.clone(), global: sw.global, spot: sw.spot, ..co::Swatch::default() });
         // A swatch's paint has no place on the page; what it can't carry its users' fallbacks show.
-        let mut paint = self.paint(&sw.paint, 1.0, None, &mut Vec::new());
+        let mut lost = Vec::new();
+        let mut paint = self.paint(&sw.paint, 1.0, None, &mut lost);
+        // Without room for its stops, [`Self::gradient`] gives no paint and adds no other swatch.
+        if matches!(paint, CoPaint::None) && lost.contains(&needs::GRADIENT_METHOD) {
+            self.payload.swatches.pop();
+            self.swatches.remove(name);
+            return None;
+        }
         if let CoPaint::Solid(s) = &mut paint {
             if sw.spot {
                 s.colour.spot = Some(sw.name.clone());

@@ -17,10 +17,10 @@ pub(crate) use vectorcraft_graph::{
     drop_label_contrast, drop_wedge_contrast, each_kept_paint, edit_graph_art, follow_wedge_shades, graph_labels_among, graph_line,
     graph_part_members, graphs_holding, holds_total, in_graph, is_design_art, is_graph_line, is_series_group, keep_placed, kept_graph_stroke,
     kept_label_characters, kept_label_para_styles, kept_line_rows, label_object_opacity_differs, label_rows, labels_in, labels_of,
-    legend_label_graphs, line_slot, paint_targets, plain_labels, plain_type_colors, recolor_with_wedge_labels, redraw_detached, redraw_with_designs,
-    rows_showing_series_paint, series_drawn_designs, series_group_marks, series_group_marks_where, series_groups_among, series_marks_in,
-    series_object_opacity_differs, set_label_contrast, set_wedge_contrast, shown_paint, shown_stroke_style, top_overprint_changed,
-    update_kept_labels, wedge_shades, without_bands,
+    labels_of_the_kinds_of, legend_label_graphs, line_slot, paint_targets, plain_labels, plain_type_colors, recolor_with_wedge_labels,
+    redraw_detached, redraw_with_designs, rows_showing_series_paint, series_drawn_designs, series_group_marks, series_group_marks_where,
+    series_groups_among, series_marks_in, series_object_opacity_differs, set_label_contrast, set_wedge_contrast, shown_paint, shown_stroke_style,
+    top_overprint_changed, update_kept_labels, wedge_shades, without_bands,
 };
 pub use vectorcraft_graph::{
     MAX_GRAPH_DATA_FILE, calculated_axes, graph_block_from_text, graph_cell_text, graph_data_from_grid, graph_data_text, graph_grid_from_text,

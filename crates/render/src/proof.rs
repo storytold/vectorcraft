@@ -45,8 +45,8 @@ pub use vectorcraft_doc::inks::{Inks, Link, Plate, inks, map_document_colors, ma
 use vectorcraft_doc::inks::{StopPlates, map_node_inks, node_blends_on_spot_ink, stop_inks};
 use vectorcraft_doc::live::shows_hidden_members;
 use vectorcraft_doc::overprint::{
-    DiscardWhite, clear_overprints, darken_overprints, knockout_shape_of, knocks_out_as_painted, leave_out_paint_of, over_its_knockout_shape,
-    over_knockout_shape,
+    DiscardWhite, clear_overprints, darken_overprints, draws_from_paints, follows_strokes, knockout_shape_of, knocks_out_as_painted, leave_out_item,
+    leave_out_paint_of, over_its_knockout_shape, over_knockout_shape,
 };
 use vectorcraft_doc::pattern::MAX_TILE_DEPTH;
 pub use vectorcraft_doc::placed_document::PlacedFiles;
@@ -1256,11 +1256,15 @@ struct Around {
     /// ([`crate::node_checks::repaints_symbol`]), a Repeater around it gives its copies the color of its backdrop
     /// in place of each paint, or a blend around it mixes them into its steps.
     needs_paints: bool,
+    /// An effect on the node, or on a group or instance around it, follows the strokes ([`follows_strokes`]).
+    follows_strokes: bool,
 }
 
 impl Around {
-    /// What is around the overprinting paints that are left out ([`How::clear_inkless_overprints`]).
-    const BLENDS: Self = Self { blends: true, isolated: false, needs_paints: false };
+    /// Are overprinting paints without ink left out here ([`How::clear_inkless_overprints`])?
+    fn leaves_out(self) -> bool {
+        self.blends && !self.isolated && !self.needs_paints
+    }
 
     /// For the paints of `n` and for its members, in what is around `n`.
     fn with(self, n: &Node) -> Self {
@@ -1273,14 +1277,9 @@ impl Around {
             blends: self.blends || n.blend != BlendMode::Normal,
             isolated: self.isolated || n.isolate,
             needs_paints: self.needs_paints || live || crate::node_checks::repaints_symbol(n) || draws_from_paints(&n.appearance.effects),
+            follows_strokes: self.follows_strokes || follows_strokes(&n.appearance),
         }
     }
-}
-
-/// Whether one of `effects` draws from the paints of the art, as a shadow or a blur does, and not only moves or
-/// reshapes it.
-fn draws_from_paints(effects: &[vectorcraft_doc::Effect]) -> bool {
-    effects.iter().any(|e| e.visible && !vectorcraft_doc::overprint::reshapes_only(&e.id))
 }
 
 static NO_SYMBOLS: BTreeMap<String, Around> = BTreeMap::new();
@@ -1352,7 +1351,12 @@ fn drawn_symbols(doc: &Document, opts: &RenderOptions) -> BTreeMap<String, Aroun
     }
     let all = |known: &HashSet<(Around, u32)>| {
         let any = |of: fn(&Around) -> bool| known.iter().any(|(around, _)| of(around));
-        Around { blends: any(|a| a.blends), isolated: any(|a| a.isolated), needs_paints: any(|a| a.needs_paints) }
+        Around {
+            blends: any(|a| a.blends),
+            isolated: any(|a| a.isolated),
+            needs_paints: any(|a| a.needs_paints),
+            follows_strokes: any(|a| a.follows_strokes),
+        }
     };
     let drawn = drawn.into_iter().map(|(name, (_, known))| (name.to_string(), all(&known)));
     drawn.filter(|(_, around)| *around != Around::default()).collect()
@@ -1469,11 +1473,12 @@ impl How<'_> {
     /// printed separations do ([`Self::apply`] has darkened the others). Darken leaves the art below such a
     /// paint as it is, but in a group that blends, that art would then blend with itself. In an isolated
     /// group the paint covers what is below it there, on the plates too. Art that needs its paints when it is
-    /// drawn keeps them ([`Around::needs_paints`]). `around` is what is around the paints. Returns whether a
+    /// drawn keeps them ([`Around::needs_paints`]), and a stroke that an effect follows is hidden but still
+    /// measured ([`Around::follows_strokes`]). `around` is what is around the paints. Returns whether a
     /// visible paint was left out.
     fn clear_inkless_overprints(&self, a: &mut Arc<Node>, around: Around) -> bool {
         let Some((c, proof, visible)) = self.plates else { return false };
-        if around != Around::BLENDS {
+        if !around.leaves_out() {
             return false;
         }
         let mut left_out = false;
@@ -1494,12 +1499,14 @@ impl How<'_> {
             NodeKind::Text(t) => t.type_path_paint.as_deref_mut().filter(|ap| !draws_from_paints(&ap.effects)),
             _ => None,
         };
-        for item in n.appearance.items.iter_mut().chain(frame.into_iter().flat_map(|ap| &mut ap.items)) {
+        let frame_strokes = around.follows_strokes || frame.as_deref().is_some_and(follows_strokes);
+        let own = n.appearance.items.iter_mut().map(|item| (item, around.follows_strokes));
+        for (item, strokes) in own.chain(frame.into_iter().flat_map(|ap| &mut ap.items).map(|item| (item, frame_strokes))) {
             // The art of a brush has inks of its own.
             let brushed = matches!(item, AppearanceItem::Stroke(s) if s.brush.is_some());
             if item.darkened() && !brushed && !draws_from_paints(item.effects()) && inkless(item.paint()) {
-                *item.paint_mut() = Paint::None;
                 left_out |= item.visible();
+                leave_out_item(item, strokes);
             }
         }
         if let NodeKind::Text(t) = &mut n.kind {
@@ -1578,7 +1585,7 @@ impl How<'_> {
             return false;
         }
         let around = around.with(n);
-        if around == Around::BLENDS && self.leaves_out_own(n) {
+        if around.leaves_out() && self.leaves_out_own(n, around) {
             return true;
         }
         if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
@@ -1594,17 +1601,17 @@ impl How<'_> {
         n.children().into_iter().flatten().any(|c| self.leaves_out(c, around, depth + 1, false, seen))
     }
 
-    /// [`Self::leaves_out`] for the paints of `n` itself, with only a blend mode around it.
-    fn leaves_out_own(&self, n: &Node) -> bool {
+    /// [`Self::leaves_out`] for the paints of `n` itself, in an `around` that leaves paints out.
+    fn leaves_out_own(&self, n: &Node, around: Around) -> bool {
         if !n.appearance.items.iter().any(|i| i.overprint()) && !matches!(n.kind, NodeKind::Text(_)) {
             return false;
         }
-        self.own_without_lost_paint(n).1
+        self.own_without_lost_paint(n, around).1
     }
 
-    /// `n` without its members and without the paints of its own that it is drawn without, with only a blend
-    /// mode around it, and whether there are such paints.
-    fn own_without_lost_paint(&self, n: &Node) -> (Arc<Node>, bool) {
+    /// `n` without its members and without the paints of its own that it is drawn without in `around`, and
+    /// whether there are such paints.
+    fn own_without_lost_paint(&self, n: &Node, around: Around) -> (Arc<Node>, bool) {
         let mut own = n.clone();
         if let Some(members) = own.children_mut() {
             members.clear();
@@ -1612,7 +1619,7 @@ impl How<'_> {
         let mut own = Arc::new(own);
         self.blend_on_spot_plates(&mut own);
         darken_overprints(&mut own, self.discard_white, &self.doc.images);
-        let lost = self.clear_inkless_overprints(&mut own, Around::BLENDS);
+        let lost = self.clear_inkless_overprints(&mut own, around);
         (own, lost)
     }
 
@@ -1626,8 +1633,8 @@ impl How<'_> {
             return drawn;
         }
         let around = around.with(n);
-        if around == Around::BLENDS {
-            drawn = self.own_without_lost_paint(&drawn).0;
+        if around.leaves_out() {
+            drawn = self.own_without_lost_paint(&drawn, around).0;
         }
         if let Some(members) = n.children()
             && let Some(slots) = Arc::make_mut(&mut drawn).children_mut()
@@ -1856,7 +1863,7 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
         Some(k) => k.inputs.drawn_symbols.clone(),
         None => drawn_symbols(doc, opts),
     };
-    let in_shapes = around_symbols.iter().filter(|(_, around)| **around == Around::BLENDS);
+    let in_shapes = around_symbols.iter().filter(|(_, around)| around.leaves_out());
     let placements: Vec<_> = in_shapes.map(|(name, _)| (doc.symbol_nine_slice(name), doc.symbol_natural_xf(name))).collect();
     // The knockout shape of an instance holds the art of its symbol.
     let shapes_hold_symbols = !placements.is_empty();

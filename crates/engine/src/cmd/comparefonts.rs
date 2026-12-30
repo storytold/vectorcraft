@@ -495,7 +495,8 @@ fn keep(s: &mut Session, p: &Value) -> Result<Value> {
             let Some(NodeKind::Text(t)) = d.node_mut(id).map(|n| &mut n.kind) else { continue };
             let before = t.runs.clone();
             let (changed, kept) = set_frame_font(t, &font, protect, &mut changes, |_| {});
-            if changed {
+            // A graph label with characters that keep their font leaves the font of its kind alone.
+            if changed && kept.is_empty() {
                 changed_ids.push(id);
             }
             taken.add(&before, t, &kept);

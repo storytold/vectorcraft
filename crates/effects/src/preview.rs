@@ -303,7 +303,7 @@ pub fn bounds_of_with(doc: &Document, ids: &[NodeId], m: Measure) -> Option<Rect
     measure_selection(&doc.symbol_boxes(), &BrushBoxes::default(), ids, m, Affine::IDENTITY, false).ok().flatten()
 }
 
-/// Transformed geometry or preview effects exceeded the bounds measurement work limit.
+/// Transformed geometry, preview effects or brush art exceeded the bounds measurement work limit.
 #[derive(Clone, Copy, Debug)]
 pub struct BoundsWorkLimit;
 
@@ -334,6 +334,8 @@ pub fn page_bounds_readout_with(doc: &Document, ids: &[NodeId], m: Measure) -> O
     bounds.map(|rect| PageBoundsReadout { rect, approximate })
 }
 
+/// The box of `ids` in the frame `frame`, measured by `m`. With `exact`, an error where it would be an
+/// estimate: past the work limits of `symbols` and of `brushes`.
 fn measure_selection(
     symbols: &SymbolBoxes,
     brushes: &BrushBoxes,
@@ -346,7 +348,8 @@ fn measure_selection(
     let drawn = Drawn::with_brushes(symbols, brushes);
     ids.iter().filter_map(|id| doc.node(*id)).try_fold(None, |acc, n| {
         let bounds = measured_in(&drawn, n, frame, m);
-        if exact && symbols.bounds_work_limit_hit() { Err(BoundsWorkLimit) } else { Ok(union_opt(acc, bounds)) }
+        let estimated = symbols.bounds_work_limit_hit() || brushes.spent();
+        if exact && estimated { Err(BoundsWorkLimit) } else { Ok(union_opt(acc, bounds)) }
     })
 }
 

@@ -1972,8 +1972,10 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
         // not in a scaled label's own units).
         let mut labels_changed = false;
         let whole = taken_whole(range, d, &ids);
-        // Labels with characters that kept their font leave the font of their kind alone.
-        let (own_font, whole): (Vec<NodeId>, Vec<NodeId>) = whole.into_iter().partition(|id| protected.contains(id));
+        // Where a label has characters that kept their font, the font of its kind stays: every label of that kind is drawn
+        // again in it.
+        let keep_font = super::graph::labels_of_the_kinds_of(d, &whole, &protected);
+        let (own_font, whole): (Vec<NodeId>, Vec<NodeId>) = whole.into_iter().partition(|id| keep_font.contains(id));
         let new_stroke = stroke.as_ref().is_some_and(|f| !f.is_none());
         for (labels, takes_font) in [(own_font, false), (whole, true)] {
             let groups = if new_stroke { by_stroke_weight(d, &labels) } else { vec![(1.0, labels)] };

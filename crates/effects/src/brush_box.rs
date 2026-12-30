@@ -97,7 +97,13 @@ impl Measure<'_> {
         Some(())
     }
 
+    /// The brush art of `n`, none when it is not drawn, with the room of the raster effects around it.
     fn object(&mut self, n: &Node) -> Option<Option<Rect>> {
+        self.object_grown(n, true)
+    }
+
+    /// [`Self::object`], with the room of the raster effects around `n` only when `grow_outer`.
+    fn object_grown(&mut self, n: &Node, grow_outer: bool) -> Option<Option<Rect>> {
         if !n.visible || n.opacity <= 0.0 || n.is_guide() || n.is_template() {
             return Some(None);
         }
@@ -106,7 +112,7 @@ impl Measure<'_> {
         }
         self.take(1)?;
         self.depth += 1;
-        let b = self.drawn(n, true);
+        let b = self.drawn(n, grow_outer);
         self.depth -= 1;
         // The objects next to one that cannot be measured still can.
         if b.is_none() && self.places_image.is_some() && !self.past_limit { Some(None) } else { b }
@@ -119,7 +125,8 @@ impl Measure<'_> {
             return None;
         }
         if let Some(art) = crate::crop_marks_art(Some(self.doc), n) {
-            return self.object(&art);
+            // The first member is the object with its raster effects, and the marks draw no brush art.
+            return art.children().and_then(|members| members.first()).map_or(Some(None), |object| self.object_grown(object, grow_outer));
         }
         // Art with crop marks holds the object with its raster effects.
         let grow_outer = grow_outer && !crate::has_crop_marks(n);
