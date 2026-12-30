@@ -2510,7 +2510,7 @@ fn point_between(mut a: Anchor, anchors: &Anchors, ai: usize, (prev, next): (Opt
     if let Some(along) = anchors.get(ai).and_then(|given| smooth_along_curves(*given, prev, next)) {
         return along;
     }
-    a.smooth_between(prev.map(|n| n.p), next.map(|n| n.p));
+    let _ = a.smooth_between(prev.map(|n| n.p), next.map(|n| n.p));
     a
 }
 
