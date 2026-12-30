@@ -2008,7 +2008,7 @@ fn the_document_title_leaves_room_beside_its_close_button() {
     bar.settle();
     let tabs = bar.fixture.by_role(Role::TAB);
     assert_eq!(tabs.len(), 1, "the document tab");
-    let tab = tabs[0];
+    let tab = &tabs[0];
     let title = bar.tree().name_of(tab.node).expect("the tab's accessible name");
     let close = bar.find(&format!("Close {title}")).expect("the tab's close button").rect;
     let title = bar.texts().into_iter().find(|text| text.text.contains("Spacing proof")).expect("the visible title").bounds;
