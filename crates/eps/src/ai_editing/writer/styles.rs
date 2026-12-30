@@ -2740,15 +2740,16 @@ impl Writer<'_> {
     /// each page too, and those the save didn't count before: one for an image, or an object whose outline
     /// is compared, which the reader draws again once the layers are read, one for an object with a
     /// Transform's copies, whose comparisons take most of what [`Self::copies_after`] counts, and three for
-    /// another group or an object whose effect moves more than its outline, which no comparison of the save
-    /// counts. The comparisons of the other objects ([`Self::path_reads`], [`Self::dashed_style`]) are
-    /// counted apart from these drawings. A group written with its style has no paint of its own
-    /// ([`object_reads`]), which the reader would compare once more.
+    /// another group, which no comparison of the save counts. The comparisons of the other objects
+    /// ([`Self::path_reads`], [`Self::dashed_style`]) are counted apart from these drawings. A group written
+    /// with its style has no paint of its own ([`object_reads`]), which the reader would compare once more,
+    /// and only an image is written with an effect that moves more than its outline
+    /// ([`crate::import::parsed_moves_with`]).
     fn more_drawings(&mut self, orig: &Node) -> usize {
         let Some(pages) = self.mask_pages_of(orig) else { return self.image_pages(orig) };
         let before = if matches!(orig.kind, NodeKind::Image(_)) || crate::import::transform_copies(&orig.appearance) > 0 {
             1
-        } else if matches!(orig.kind, NodeKind::Group { .. }) || crate::import::compared_whole_in_mask(orig) {
+        } else if matches!(orig.kind, NodeKind::Group { .. }) {
             3
         } else {
             usize::from(outline_compared(orig))
@@ -3526,10 +3527,12 @@ impl Writer<'_> {
     }
 
     /// How many pages the reader compares `orig` with on its own when it is written live here, in a
-    /// layer's opacity mask, members of styled groups the reader does not compare as a whole included.
-    /// `None` for an object it does not compare so, as in definitions and drawn looks.
+    /// layer's opacity mask, members of styled groups included. `None` for an object it does not compare
+    /// so, as in definitions and drawn looks. Nothing in a group whose effects change its members' outlines
+    /// has pages here: the members aren't [`styled_objects`], and such a group with a member that has an
+    /// opacity mask is written as its drawn look ([`object_reads`]).
     fn mask_pages_of(&self, orig: &Node) -> Option<usize> {
-        let compared_here = !self.in_look && !self.in_definition() && !self.mask_members_compared_together;
+        let compared_here = !self.in_look && !self.in_definition();
         self.mask_pages.get(&orig.id).copied().filter(|_| compared_here)
     }
 
@@ -5368,11 +5371,6 @@ impl Writer<'_> {
             self.warn(super::on_path::ON_PATH);
         }
         let at_q = self.state;
-        // The reader compares some groups in a mask as a whole, including their members and the
-        // members' masks. The group's own mask is written outside this scope.
-        let together = self.mask_members_compared_together;
-        self.mask_members_compared_together |=
-            !self.in_look && !self.in_definition() && self.mask_pages.contains_key(&orig.id) && crate::import::compared_whole_in_mask(orig);
         self.line(if *clip { "q" } else { "u" });
         if *clip {
             self.clipped(children);
@@ -5383,7 +5381,6 @@ impl Writer<'_> {
             }
         }
         self.line(if *clip { "Q" } else { "U" });
-        self.mask_members_compared_together = together;
     }
 
     /// The art of the drawn look of object `n`, as baking left it, or of live art `live`: without the
@@ -6642,7 +6639,7 @@ mod tests {
 
     /// An image with a Transform that draws as its drawn look has a style while a check is left. With
     /// none left it isn't compared and has none, and a comparison that fails takes the last one.
-    /// An image in a member's mask takes no pages of its own when its group is compared as a whole.
+    /// An image in the mask of a styled group's member takes the pages it is on.
     #[test]
     fn an_image_is_compared_with_its_look_only_with_a_check_left() {
         use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
@@ -6732,20 +6729,23 @@ mod tests {
         let mut group = Node::group(doc.alloc_id(), vec![Arc::new(member)]);
         let copies = vectorcraft_effects::new_effect("distort.transform", &serde_json::json!({"moveH": 20.0, "copies": 1})).unwrap();
         let shadow = vectorcraft_effects::new_effect("stylize.dropShadow", &serde_json::json!({})).unwrap();
-        // A move without copies has the group compared as a whole for its member's mask.
-        for (effects, expected) in [(vec![], 0), (vec![shadow], 0), (vec![orig.appearance.effects[0].clone()], 128), (vec![copies], 128)] {
+        for effects in [vec![], vec![shadow]] {
             let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
             (w.hidden, w.nest, w.mask_level) = (3, 1, Some((1, 1)));
             w.styled.insert(orig.id, Arc::new(orig.clone()));
             w.mask_pages.extend([(orig.id, 128), (group.id, 128)]);
             group.appearance.effects = effects;
-            let before = if crate::import::transform_copies(&group.appearance) > 0 { 1 } else { 3 };
-            assert_eq!(w.more_drawings(&group), 128 + before, "{:?}", group.appearance.effects);
+            assert_eq!(w.more_drawings(&group), 128 + 3, "{:?}", group.appearance.effects);
             w.mask_comparisons_left = 128;
             w.styled_members(&group, &group);
             assert!(w.body.contains("1 (Anon 1) XW"), "{:?}", group.appearance.effects);
-            assert_eq!(w.mask_comparisons_left, expected, "{:?}", group.appearance.effects);
+            assert_eq!(w.mask_comparisons_left, 0, "{:?}", group.appearance.effects);
         }
+        // A group with copies is drawn once before its pages.
+        let mut w = Writer::new(&doc, Affine::IDENTITY, (0.0, 0.0));
+        w.mask_pages.insert(group.id, 128);
+        group.appearance.effects = vec![copies];
+        assert_eq!(w.more_drawings(&group), 128 + 1);
 
         // The image is compared with the artboard it is on, not with one that only its shadow reaches, and
         // a hidden one with none.
