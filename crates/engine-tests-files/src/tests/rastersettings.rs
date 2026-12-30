@@ -2218,6 +2218,71 @@ fn separations_of_an_rgb_document_print_registration_in_an_effect_image_by_its_t
     }
 }
 
+/// Registration in the image that Rasterize makes and a Transform effect moves prints on every plate,
+/// also when that image is in a group that a second raster effect makes an image of.
+#[test]
+fn separations_print_registration_in_nested_effect_images_on_every_plate() {
+    for mode in ["cmyk", "rgb"] {
+        let (mut s, ink) = inked(mode, 100);
+        let marks = id(&s.execute("shape.rectangle", &json!({"x": 50, "y": 170, "width": 80, "height": 80})).unwrap());
+        s.execute("paint.setStroke", &json!({"none": true, "ids": [marks.0]})).unwrap();
+        s.edit("Fill with Registration", |d, _| {
+            d.node_mut(marks).unwrap().appearance.set_fill(vectorcraft_color::Paint::registration());
+            Ok(())
+        })
+        .unwrap();
+        for (effect, params) in [("rasterize", json!({})), ("distort.transform", json!({"moveH": 120}))] {
+            s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [marks.0]})).unwrap();
+        }
+        s.execute("select.set", &json!({"ids": [ink.0, marks.0]})).unwrap();
+        let group = id(&s.execute("object.group", &json!({})).unwrap());
+        s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"radius": 3}, "ids": [group.0]})).unwrap();
+        let flat = flat_for_print(&s.doc().unwrap().doc, &json!({"mode": "separations"}));
+        for name in ["Cyan", "Magenta", "Yellow", "Black", "Ink", "Gold"] {
+            let grays = plate_grays(&flat, name, [(100, 100), (210, 210), (80, 210)]);
+            assert_eq!(grays.map(|g| g < 8), [name == "Ink", true, false], "{mode}, {name}: {grays:?}");
+            assert_eq!(grays.map(|g| g > 247), [name != "Ink", false, true], "{mode}, {name}: {grays:?}");
+        }
+    }
+}
+
+/// An image with a spot plate of its own keeps the amounts of its plates in the image of a raster
+/// effect.
+#[test]
+fn separations_keep_the_spot_plate_of_an_image_under_a_raster_effect() {
+    use vectorcraft_doc::separated::{InkPlate, Separated};
+    for mode in ["cmyk", "rgb"] {
+        let (mut s, _) = inked(mode, 100);
+        let mut picture = NodeId(0);
+        s.edit("Place an Image", |d, _| {
+            let plate = |name: &str, cmyk: [f32; 4], amount: u8| InkPlate { name: name.into(), cmyk, data: vec![amount] };
+            let plates = vec![plate("Magenta", [0.0; 4], 102), plate("Gold", [0.2, 0.3, 0.8, 0.0], 204)];
+            let blob = vectorcraft_doc::ImageBlob::separated_tiff(&Separated::new(1, 1, plates).unwrap(), None, &[]).unwrap();
+            d.images.insert("plates".into(), blob);
+            let image = vectorcraft_doc::ImageObject {
+                key: "plates".into(),
+                width: 1,
+                height: 1,
+                xf: craft_geom::Affine::translate((170.0, 50.0)) * craft_geom::Affine::scale(100.0),
+                link: None,
+                placement: Default::default(),
+                pixels: None,
+            };
+            let node = vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)));
+            picture = node.id;
+            d.insert(d.default_layer(), 0, node).unwrap();
+            Ok(())
+        })
+        .unwrap();
+        s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"radius": 3}, "ids": [picture.0]})).unwrap();
+        let flat = flat_for_print(&s.doc().unwrap().doc, &json!({"mode": "separations"}));
+        for (name, amount) in [("Cyan", 0u8), ("Magenta", 102), ("Yellow", 0), ("Black", 0), ("Ink", 0), ("Gold", 204)] {
+            let [center, paper] = plate_grays(&flat, name, [(220, 100), (250, 250)]);
+            assert!(center.abs_diff(255 - amount) <= 5 && paper > 247, "{mode}, {name}: {center}, {paper}");
+        }
+    }
+}
+
 /// A glow blends with the ink on the ink's plate as Normal does, and with the process colors in
 /// its own mode, where the ink prints on a plate of its own.
 #[test]
