@@ -15,7 +15,7 @@
 
 use super::flow::{Span, callables};
 use super::loops::shipped;
-use super::{File, Hit, Rule, contains, statement_end, words};
+use super::{File, Hit, Rule, contains, imports, statement_end, words};
 
 /// The folders of the tools and the commands.
 const READ: [&str; 2] = ["crates/tools/src/", "crates/engine/src/cmd/"];
@@ -35,9 +35,7 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
     // A named closure has a scope, and it belongs to the function around it.
     let functions: Vec<Span> = callables(m).into_iter().filter(|c| c.scope.is_none()).map(|c| c.body).collect();
     let owner = |at| functions.iter().copied().filter(|&(from, to)| from < at && at < to).max();
-    // The `use` of `impl Iterator + use<'a>` is no import.
-    let imports = words(m, b"use", 0, m.len()).into_iter().filter(|&at| !m[..at].trim_ascii_end().ends_with(b"+"));
-    let imports: Vec<Span> = imports.map(|at| (at, statement_end(m, at))).collect();
+    let imports: Vec<Span> = imports(m).into_iter().map(|at| (at, statement_end(m, at))).collect();
     let in_import = |at| imports.iter().any(|&(from, to)| from < at && at < to);
     let reads_masks = |(from, to): Span| {
         CUTS.iter().any(|name| words(m, name.as_bytes(), from, to).into_iter().any(|at| !in_import(at) && owner(at) == Some((from, to))))
@@ -70,10 +68,14 @@ mod tests {
         for path in [FILE, "crates/tools/src/builder/map.rs", "crates/engine/src/cmd/fill.rs"] {
             assert_eq!(hits_in(path, PLAIN).iter().map(|h| h.line).collect::<Vec<_>>(), [4], "{path}");
         }
-        // A bound that names what the type captures.
-        let src = PLAIN.replace("Vec<Shape> {", "impl Iterator<Item = Shape> + use<> {");
-        assert_ne!(src, PLAIN);
-        assert_eq!(hits_in(FILE, &src).len(), 1);
+        // A bound that names what the type captures, after the other one and before it.
+        for bounds in ["impl Iterator<Item = Shape> + use<>", "impl use<> + Iterator<Item = Shape>"] {
+            let src = PLAIN.replace("Vec<Shape> {", &format!("{bounds} {{"));
+            assert_ne!(src, PLAIN);
+            let next = "fn more(leaf: &Node) -> Option<PathData> {\n    node_outline(leaf)\n}\n";
+            let lines: Vec<usize> = hits_in(FILE, &format!("{src}{next}")).iter().map(|h| h.line).collect();
+            assert_eq!(lines, [4, 8], "{bounds}");
+        }
         // Passed on as a value, and through the module of the builder.
         for outline in ["leaves.iter().copied().filter_map(node_outline)", "leaves.iter().filter_map(|l| b::node_outline(l))"] {
             let src = PLAIN.replace("leaves.iter().filter_map(|l| node_outline(l))", outline);

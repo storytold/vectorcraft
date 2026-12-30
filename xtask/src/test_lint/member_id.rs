@@ -43,7 +43,10 @@ pub(super) fn hits(file: &File, module_cfgs: &[String]) -> Vec<Hit> {
             continue;
         }
         let note = format!("tells a member by its id, `{other}`, which is 0 for every object that a live object makes");
-        hits.push(file.hit(id_at, Rule::MemberId, "", note));
+        let mut hit = file.hit(id_at, Rule::MemberId, "", note);
+        // `map` that becomes `filter` starts to select, with the same comparison in it.
+        hit.gates.extend(file.lines.of(at)..hit.line);
+        hits.push(hit);
     }
     hits
 }
@@ -118,7 +121,7 @@ fn operand_after(m: &[u8], at: usize, to: usize) -> Span {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Ctx, finish, lint_file};
+    use super::super::{Ctx, finish, lint_file, touches};
     use super::Hit;
 
     const EFFECTS: &str = "crates/effects/src/place.rs";
@@ -149,8 +152,18 @@ mod tests {
     }
 
     #[test]
+    fn a_change_of_the_method_or_the_closure_around_the_comparison_counts() {
+        let src = "fn own(id: NodeId, members: &[Arc<Node>]) {\nmembers\n.iter()\n.filter(|c| {\nc.id == id\n})\n.count();\n}\n";
+        let found = hits_in(EFFECTS, src);
+        assert_eq!(found.iter().map(|h| h.line).collect::<Vec<_>>(), [5]);
+        for (line, counts) in [(3, false), (4, true), (5, true), (7, false)] {
+            assert_eq!(touches(&found[0], Some(&[line].into())), counts, "line {line}");
+        }
+    }
+
+    #[test]
     fn an_id_from_outside_counts_by_any_name_on_either_side() {
-        for other in ["parent_id", "group.owner", "self.id", "ids[0]", "group.owner().id", "owner_of(group)", "ROOT.id"] {
+        for other in ["parent_id", "group_id", "group.owner", "self.id", "ids[0]", "group.owner().id", "owner_of(group)", "ROOT.id"] {
             for compared in [format!("c.id == {other}"), format!("{other} == c.id")] {
                 let body = format!("members.iter().filter(|c| {compared}).count();");
                 assert_eq!(lines(&body), [2], "{body}");
