@@ -672,6 +672,176 @@ fn a_link_updated_while_its_file_is_read_is_read_again_off_the_ui_thread() {
     assert_eq!((pixel_width(&app, id), app.ui.status.as_str()), (40, "Updated 1 image"));
 }
 
+/// Waits for a look at the linked files of the active document and lets the app take what it found.
+fn look(app: &mut VectorcraftApp) {
+    app.session.start_link_scan();
+    app.session.wait_link_scan();
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.tick_link_updates(&ctx, 0.0);
+}
+
+/// [`updating_app`] with Update Links set to `update_links`, which looked at the file before it changed.
+fn watching_app(test: &str, update_links: &str) -> (VectorcraftApp, u64) {
+    let mut app = app(true);
+    app.run("prefs.set", json!({"key": "updateLinks", "value": update_links})).unwrap();
+    let path = saved(test, "photo.png", &picture(Png, 20, 10));
+    let id = app.run("file.place", json!({"path": path})).unwrap()["ids"][0].as_u64().unwrap();
+    // The first look only remembers the file. The app starts another one when it takes the first.
+    look(&mut app);
+    look(&mut app);
+    assert!(app.session.link_scan.is_none() && app.placing.pending.is_empty());
+    saved(test, "photo.png", &picture(Png, 30, 30));
+    app.status("Ready");
+    (app, id)
+}
+
+/// Update Links: Automatically reads a file that changed on disk off the UI thread, without a message or the
+/// progress window, then updates the image in one undo step. Update Changed Links from a menu does so
+/// whatever the preference says, and at once from automation.
+#[test]
+fn a_file_changed_on_disk_is_read_off_the_ui_thread() {
+    type Start = fn(&mut VectorcraftApp);
+    let ways: [(&str, Start); _] = [("automatically", |_| {}), ("manually", |app| crate::menus::invoke(app, "links.updateChanged", json!({})))];
+    for (update_links, start) in ways {
+        let test = format!("changed-{update_links}");
+        let (mut app, id) = watching_app(&test, update_links);
+        let before = state(&app);
+        start(&mut app);
+        look(&mut app);
+        assert_eq!((app.placing.pending.len(), app.ui.status.as_str()), (1, "Ready"), "{update_links}");
+        assert!(!any_shown(&app) && updates_changed(&app), "{update_links}");
+        assert!(state(&app) == before, "{update_links}: nothing is updated until the file is read");
+        wait(&mut app);
+        // The update does not read the file again: it holds no picture any more.
+        saved(&test, "photo.png", b"no picture");
+        placed(&mut app);
+        assert_eq!((pixel_width(&app, id), app.ui.status.as_str()), (30, "Updated 1 linked file changed on disk"), "{update_links}");
+        assert_eq!(state(&app).2, before.2 + 1, "{update_links}: one undo step");
+    }
+
+    let (mut app, id) = watching_app("changed-at-once", "manually");
+    app.run("links.updateChanged", json!({})).unwrap();
+    assert!(app.placing.pending.is_empty());
+    assert_eq!(pixel_width(&app, id), 30);
+}
+
+/// `links.updateChanged` from automation updates the images at once while the app reads their files. What the
+/// app read is then not used, so there is one undo step.
+#[test]
+fn update_changed_links_from_automation_goes_ahead_of_a_read() {
+    let (mut app, id) = watching_app("changed-ahead", "automatically");
+    let before = state(&app);
+    look(&mut app);
+    assert_eq!(app.placing.pending.len(), 1);
+    assert_eq!(app.run("links.updateChanged", json!({})).unwrap()["updated"], json!([id]));
+    assert_eq!(pixel_width(&app, id), 30);
+    placed(&mut app);
+    look(&mut app);
+    assert!(app.placing.pending.is_empty());
+    assert_eq!(state(&app).2, before.2 + 1, "one undo step");
+}
+
+#[test]
+fn clearing_the_image_before_a_tick_skips_the_update() {
+    let (mut app, id) = watching_app("changed-cleared", "automatically");
+    app.session.start_link_scan();
+    app.session.wait_link_scan();
+    app.run("edit.clear", json!({"ids": [id]})).unwrap();
+    let status = app.ui.status.clone();
+    let undo_steps = state(&app).2;
+    let ctx = app.ui_ctx.clone().unwrap();
+    app.tick_link_updates(&ctx, 0.0);
+    assert!(app.session.link_scan.is_none() && app.placing.pending.is_empty());
+    assert_eq!(app.ui.status, status);
+    assert_eq!(state(&app).2, undo_steps);
+}
+
+#[test]
+fn switching_to_manual_while_a_changed_file_is_read_skips_the_update() {
+    let (mut app, id) = watching_app("changed-setting", "automatically");
+    look(&mut app);
+    assert_eq!(app.placing.pending.len(), 1);
+    app.run("prefs.set", json!({"key": "updateLinks", "value": "manually"})).unwrap();
+    placed(&mut app);
+    assert_eq!(pixel_width(&app, id), 20);
+
+    look(&mut app);
+    assert!(app.placing.pending.is_empty());
+    assert_eq!(pixel_width(&app, id), 20);
+    assert_eq!(app.ui.status, crate::dialogs::missing_links::changed_on_disk_status(1));
+}
+
+/// A changed file that was read for the place the document's links lead from is not used after Save As to
+/// another folder. A look finds the change for the new place.
+#[test]
+fn a_changed_file_is_looked_for_again_after_save_as() {
+    let (mut app, id) = watching_app("changed-moved", "automatically");
+    look(&mut app);
+    wait(&mut app);
+    let moved = saved("changed-moved-to", "art.vectorcraft", b"");
+    app.session.execute("file.saveAs", &json!({"path": moved})).unwrap();
+    poll(&mut app);
+    assert!(app.placing.pending.is_empty());
+    assert_eq!(pixel_width(&app, id), 20);
+    look(&mut app);
+    placed(&mut app);
+    assert_eq!(pixel_width(&app, id), 30);
+}
+
+/// A changed file read while another document comes to the front leaves that one there. A look at the first
+/// document finds the change again. After Cancel the link stays modified.
+#[test]
+fn a_changed_file_waits_for_its_document_to_be_in_front() {
+    let (mut app, id) = watching_app("changed-behind", "automatically");
+    let first = app.session.doc().unwrap().uid;
+    look(&mut app);
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let front = app.session.doc().unwrap().uid;
+    placed(&mut app);
+    assert_eq!(app.session.doc().unwrap().uid, front);
+    let behind = app.session.documents().iter().position(|st| st.uid == first).unwrap();
+    app.session.set_active(behind);
+    assert_eq!(pixel_width(&app, id), 20);
+    look(&mut app);
+    assert_eq!(app.placing.pending.len(), 1, "the look finds the change again");
+    assert_eq!(app.run("file.cancelPlace", json!({})).unwrap()["cancelled"], 1);
+    look(&mut app);
+    assert!(app.placing.pending.is_empty(), "a canceled update is not tried again");
+    assert_eq!(pixel_width(&app, id), 20);
+}
+
+/// Update Link of an image that was deleted while its file was read leaves the document in front that came
+/// there meanwhile.
+#[test]
+fn a_read_without_targets_left_keeps_the_document_in_front() {
+    let (mut app, id, _) = updating_app("update-behind", true);
+    crate::panels::links::update(&mut app, vec![id]);
+    app.run("edit.clear", json!({"ids": [id]})).unwrap();
+    app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+    let front = app.session.doc().unwrap().uid;
+    placed(&mut app);
+    assert_eq!(app.session.doc().unwrap().uid, front);
+}
+
+/// Replace Image of two images says that one was left out when it was linked to another file while the file
+/// was read.
+#[test]
+fn a_relink_says_how_many_images_it_left_out() {
+    let (mut app, first, path) = relinking_app(true);
+    let second =
+        app.run("file.place", json!({"path": saved("relink-second", "second.png", &picture(Png, 8, 8))})).unwrap()["ids"][0].as_u64().unwrap();
+    let picker = crate::tests::picks::scripted(&mut app);
+    let ctx = app.ui_ctx.clone().unwrap();
+    crate::panels::links::replace(&mut app, vec![first, second]);
+    picker.answer(&[&path]);
+    crate::tests::picks::poll(&mut app, &ctx);
+    let newer = saved("relink-left-out", "newer.png", &picture(Png, 5, 5));
+    app.run("links.relink", json!({"ids": [first], "path": newer})).unwrap();
+    placed(&mut app);
+    assert_eq!([first, second].map(|id| pixel_width(&app, id)), [5, 30]);
+    assert!(app.ui.status.starts_with("Replaced 1 image. 1 object was left out"), "{}", app.ui.status);
+}
+
 /// An image linked to another file while the file of a Replace Image, a Relink or a Relink to Folder is
 /// read keeps that link. Of two relinks that are read one after the other, the one given last stays.
 #[test]

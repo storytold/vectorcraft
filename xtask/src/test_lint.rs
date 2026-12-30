@@ -326,6 +326,9 @@
 //! `english-label` also reads code that ships: a menu or a radio row of the interface that shows the English
 //! `label()` of its choices without `tl!` ([`english_label`]).
 //!
+//! `link-on-ui` also reads code that ships: a command of the interface that reads linked files on the UI
+//! thread ([`link_on_ui`]).
+//!
 //! These rules find code that the compiler or Clippy refuses in a build that is not made before a push:
 //! - `complex-type`: a type that Clippy's `type_complexity` refuses ([`complex_type`]).
 //! - `fixed-chunks`: `chunks_exact(4)`, which Clippy's `chunks_exact_to_as_chunks` refuses
@@ -425,6 +428,7 @@ mod ignored_type;
 mod inexact_turn;
 mod kept_renderer;
 mod last_by_name;
+mod link_on_ui;
 mod link_time;
 mod loaded;
 mod loops;
@@ -624,6 +628,7 @@ pub enum Rule {
     SplicedPlural,
     EnglishLabel,
     ClearedCache,
+    LinkOnUi,
     IdleFrame,
     UntargetedField,
     ComplexType,
@@ -733,6 +738,7 @@ impl Rule {
         Rule::SplicedPlural,
         Rule::EnglishLabel,
         Rule::ClearedCache,
+        Rule::LinkOnUi,
         Rule::IdleFrame,
         Rule::UntargetedField,
         Rule::ComplexType,
@@ -842,6 +848,7 @@ impl Rule {
             Rule::SplicedPlural => "spliced-plural",
             Rule::EnglishLabel => "english-label",
             Rule::ClearedCache => "cleared-cache",
+            Rule::LinkOnUi => "link-on-ui",
             Rule::IdleFrame => "idle-frame",
             Rule::UntargetedField => "untargeted-field",
             Rule::ComplexType => "complex-type",
@@ -1100,6 +1107,9 @@ impl Rule {
             Rule::ClearedCache => {
                 "keep the pictures in a `craft_ui::primitives::TextureStore`, or remove only the entries that this frame has not drawn: a window that shows more pictures than the limit makes all of them again on each frame"
             }
+            Rule::LinkOnUi => {
+                "run the command through `placing::update`, `placing::relink`, `placing::relink_one` or `placing::embed` of crates/ui-egui, which read the files on another thread first. In a function that one of them runs, say so in an allow comment"
+            }
             Rule::IdleFrame => "call `vectorcraft_text::FontDb::global().wait_for_installed()` first: the end of the font scan asks for a frame",
             Rule::UntargetedField => {
                 "add `.edit_target(selection_target(app))`, or `shape_edit_target(app)` where the edit clears the selected anchors. If the value is no value of the selection, say so in an allow comment"
@@ -1221,7 +1231,7 @@ fn route_gate_changed(
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
 /// `uncut-outline`, `kept-renderer`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit`,
-/// `dropped-notes`, `foreign-href`, `spliced-plural` and `english-label`, and of `cleared-cache` when the
+/// `dropped-notes`, `foreign-href`, `spliced-plural`, `english-label` and `link-on-ui`, and of `cleared-cache` when the
 /// function starts to make textures, which read the code that ships too, and of `unchecked-row` and
 /// `dropped-range`, whose hit is on the row or the field while a later call or statement can lead to it.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts, and an `untargeted-field`
@@ -1248,6 +1258,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::SplicedPlural
             | Rule::EnglishLabel
             | Rule::ClearedCache
+            | Rule::LinkOnUi
             | Rule::IdleFrame
             | Rule::UntargetedField
     )
@@ -4008,6 +4019,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(param_in_edit::hits(&file, inherited_cfgs));
     hits.extend(english_label::hits(&file, inherited_cfgs));
     hits.extend(cleared_cache::hits(&file, inherited_cfgs));
+    hits.extend(link_on_ui::hits(&file, inherited_cfgs));
     hits.extend(idle_frame::hits(&file));
     hits.extend(untargeted_field::hits(&file, inherited_cfgs));
     hits.extend(complex_type::hits(&file, &ctx.lints_off));

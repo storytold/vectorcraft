@@ -6355,6 +6355,11 @@ impl EmbedRead {
         Ok(Self { links, policies, files, looked_from: (shown.path, shown.links_from), made })
     }
 
+    /// Whether one of the objects still has its link in `st` ([`Session::still_linked`]).
+    pub fn has_targets(&self, st: &crate::DocState) -> bool {
+        !self.links.left_in(st).is_empty()
+    }
+
     /// What the objects show in the document of `st` as it is now: Update Links reads a changed file
     /// again, and undoing it can show a preview again. An object that was given another link since is
     /// left out ([`Session::still_linked`]).

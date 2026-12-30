@@ -1250,6 +1250,11 @@ read. `engine.execute` `links.relink` reads its files at once.
 In the desktop app, Update Link in the Links panel (`ui.links.update`), the Control bar menu, the menus and Production
 Preflight reads its files off the UI thread in the same way, and so does OK of the question about modified links.
 `engine.execute` `links.update` reads them at once.
+The desktop app also reads linked files that changed on disk off the UI thread when Update Links (Preferences › File
+Handling) is Automatically, and when Update Changed Links is run from a menu, a shortcut or a toolbar. `ui.inspect` lists
+them in `placing` too, no progress window shows, and `file.cancelPlace` leaves the links modified until their files change
+again. If another document comes to the front during the read, the images are updated after theirs is in front again.
+`engine.execute` `links.updateChanged` reads them at once.
 The Links panel (`window.panel {panel: "links"}`) shows `links.list` and the first selected image's
 `links.info`; `links.editOriginal` and `links.reveal` (Edit › Edit Original, Show in Folder) hand the linked file to
 the system and return `{path}`, the place where the file was found. Edit Original opens only a regular file whose extension is a format `document.open`

@@ -154,6 +154,15 @@ impl UpdateJob {
         }
     }
 
+    /// Leaves out the objects that `keep` does not accept, of those the call names.
+    #[must_use]
+    pub fn only(mut self, keep: impl Fn(u64) -> bool) -> Self {
+        if let Some(ids) = &mut self.ids {
+            ids.retain(|id| keep(id.0));
+        }
+        self
+    }
+
     /// Finds, reads and decodes the files. The command reports those that are missing.
     pub fn read(self) -> Result<UpdateRead> {
         let Self { ids, links, doc, paths, policies } = self;
@@ -189,6 +198,12 @@ impl UpdateRead {
     /// The links the objects named by the call had when the first job was made. `None` when it named none.
     pub fn links(&self) -> Option<&EmbedLinks> {
         self.links.as_ref()
+    }
+
+    /// Whether the call still updates something in `st`: it names no objects, or one of those it named
+    /// still has its link.
+    pub fn has_targets(&self, st: &crate::DocState) -> bool {
+        self.links.as_ref().is_none_or(|links| !links.left_in(st).is_empty())
     }
 
     /// Whether the files were looked for and read as a call for objects `ids` in the document of `st`

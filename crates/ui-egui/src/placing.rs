@@ -8,7 +8,8 @@
 //! is decoded ([`adopt_for_paste`]). Embed Image and Break Link read the files of images that show their
 //! preview, and convert the images Color Settings' policies change, on it too, and run once that is done
 //! ([`embed`]). Relink and Replace Image read and decode the files they point images at the same way
-//! ([`relink`]), and so does Update Link with the files it reads again ([`update`]). Files are read and placed
+//! ([`relink`]), and so does Update Link with the files it reads again ([`update`]), and the watch of linked files
+//! with those that changed on disk ([`update_changed`]). Files are read and placed
 //! in the order they were started. `file.place`, `file.place.queue`, `links.embed`, `links.relink`,
 //! `links.update` and `edit.paste*` from MCP and scripts run at once, and so does all of that on wasm (no threads),
 //! with `VECTORCRAFT_SYNC_OPEN` set, and in unit tests that do not set `off_the_ui_thread`
@@ -30,6 +31,8 @@ use vectorcraft_engine::cmd::links::{EmbedLinks, EmbedRead, EmbedShown, RelinkLi
 use vectorcraft_engine::cmd::place::{PlaceJob, PlaceRead, QueueRead};
 use vectorcraft_engine::cmd::{check_paste, reading_saved_step};
 use vectorcraft_engine::file_access::{ScopeHandle, check_read_opened};
+#[cfg(not(target_arch = "wasm32"))]
+use vectorcraft_engine::link_watch::{ChangedLinks, FollowedLinks};
 use vectorcraft_engine::{SourceFile, SourceStamp};
 use vectorcraft_text::FontWait;
 
@@ -39,7 +42,7 @@ use crate::dialogs::import_opens::Held;
 use crate::export_progress::Shown;
 use crate::sysclip::{ArtPaste, CopySource, DecodedCopy, SystemPaste};
 
-/// What runs after a relink, with the objects relinked since ([`Pending::links`]).
+/// What runs after a relink's files were read. It gets the objects relinked since ([`Pending::links`]).
 type AfterRelink = Box<dyn FnOnce(&mut VectorcraftApp, BTreeSet<u64>) + Send>;
 
 /// What was read: one file to place (and where new art went when it was placed), the files to load
@@ -51,9 +54,11 @@ enum Read {
     Place(Box<PlaceRead>, Insertion),
     Queue(QueueRead, bool),
     Embed(Box<EmbedRead>, Box<dyn FnOnce(&mut VectorcraftApp) + Send>),
-    /// What was read, and what runs then, which gets the objects relinked since ([`Pending::links`]).
     Relink(Box<RelinkRead>, AfterRelink),
     Update(Box<UpdateRead>, Box<dyn FnOnce(&mut VectorcraftApp) + Send>),
+    /// The linked files that changed on disk, and where their links lead ([`Pending::changed`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    Changed(Box<UpdateRead>, FollowedLinks),
     Paste(Box<Paste>),
     Answered(Box<AnsweredPaste>),
 }
@@ -217,6 +222,9 @@ pub struct Pending {
     relink: bool,
     /// Whether it is the files Update Link reads again ([`update`]).
     update: bool,
+    /// The linked files changed on disk that it reads again ([`update_changed`]).
+    #[cfg(not(target_arch = "wasm32"))]
+    changed: Option<ChangedLinks>,
     /// The links that the objects of a [`relink`] had when it was given, or were given since by the
     /// relinks started before it.
     links: Option<RelinkLinks>,
@@ -643,17 +651,27 @@ pub(crate) fn relink(
 }
 
 /// [`relink`] for one `links.relink` with `p`. When none of its objects is left, the status bar says that
-/// nothing was relinked.
+/// nothing was relinked. It says how many were left out when only some are left.
 pub(crate) fn relink_one(
     app: &mut VectorcraftApp,
     p: Value,
     run: impl FnOnce(&mut VectorcraftApp, Value) -> Result<(), String> + Send + 'static,
 ) -> Result<(), String> {
-    relink(app, vec![p], None, None, |app, left, _| {
+    relink(app, vec![p], None, None, |app, left, lost| {
         let Some(p) = left.into_iter().flatten().next() else {
             return Err("Nothing was relinked: the objects were deleted or linked to other files while the file was read".into());
         };
-        run(app, p)
+        run(app, p)?;
+        if !lost.is_empty() {
+            let left_out = crate::i18n::msg_n(
+                lost.len() as u64,
+                "{n} object was left out: it was deleted or linked to another file while the file was read",
+                "{n} objects were left out: they were deleted or linked to other files while the file was read",
+                &[],
+            );
+            crate::panels::links::add_to_status(app, &left_out);
+        }
+        Ok(())
     })
 }
 
@@ -687,12 +705,10 @@ pub(crate) fn update(
         let run = move |app: &mut VectorcraftApp| {
             let lost: BTreeSet<u64> = links.as_ref().map_or_else(Default::default, |links| app.session.links_lost(links));
             let mut p = p;
-            let mut left = true;
             if let Some(ids) = p.get_mut("ids").and_then(Value::as_array_mut).filter(|_| !lost.is_empty()) {
                 ids.retain(|id| id.as_u64().is_none_or(|id| !lost.contains(&id)));
-                left = !ids.is_empty();
             }
-            if left && let Err(e) = run(app, p) {
+            if let Err(e) = run(app, p) {
                 app.status(e);
             }
             show_notes_again(app, notes, sets);
@@ -705,6 +721,90 @@ pub(crate) fn update(
         started.on_cancel = Some(Box::new(move |app| show_notes_again(app, notes_on_cancel, sets)));
     }
     Ok(())
+}
+
+/// Reads the linked files of `changed` again, which changed on disk, for the active document. Where placed
+/// files are read off the UI thread ([`available`]), they are found, read and decoded there first, and the
+/// status bar's progress names them, without a message or a progress window: nobody asked for them just
+/// now. The objects are updated once the files are read, while their document is in front
+/// ([`finish_changed`]). After `file.cancelPlace` they stay modified until their files change again.
+/// The UI thread checks files only when background reads are unavailable.
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn update_changed(app: &mut VectorcraftApp, mut changed: ChangedLinks) {
+    if !available(app) {
+        let r = app.session.update_changed_links_now(changed);
+        report_changed(app, r);
+        return;
+    }
+    if let Some(job) = app.session.prepare_update(&changed.params())
+        && let Some(follow) = app.session.follow_changed_links(&changed)
+    {
+        let name = job.name();
+        let label = format!("Updating {name}");
+        let read = move || {
+            let followed = follow.find();
+            let read = job.only(|id| followed.objects().contains(&id)).read().map_err(|e| e.to_string())?;
+            Ok(Read::Changed(Box::new(read), followed))
+        };
+        match changed.within(|| start_read(app, name, label, false, None, read)) {
+            Ok(()) => {
+                if let Some(started) = app.placing.pending.last_mut() {
+                    (started.update, started.hidden, started.changed) = (true, true, Some(changed));
+                }
+            }
+            Err(e) => app.status(e),
+        }
+        return;
+    }
+    app.session.pass_changed_links(&mut changed);
+}
+
+/// Whether files of the active document that changed on disk are being read ([`update_changed`]).
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn updates_changed(app: &VectorcraftApp) -> bool {
+    app.session.active().is_some_and(|st| app.placing.pending.iter().any(|p| p.changed.is_some() && p.doc == st.uid))
+}
+
+/// The status bar shows what became of an [`update_changed`].
+#[cfg(not(target_arch = "wasm32"))]
+fn report_changed(app: &mut VectorcraftApp, r: vectorcraft_engine::Result<Value>) {
+    match r {
+        Ok(r) => app.report_link_look(&r),
+        Err(e) => app.status(e.to_string()),
+    }
+}
+
+/// Updates the objects of `changed` with their files, which `p` read ([`update_changed`]). A document that is
+/// not in front, or was closed, is left as it is: a look at it sees the changes again. So does a look at one
+/// whose links or color settings the files were not read for, as after Save As. If Update Links no longer
+/// calls for an automatic update, the next look acts on the changes under the new setting. File → Revert
+/// drops what was read.
+#[cfg(not(target_arch = "wasm32"))]
+fn finish_changed(app: &mut VectorcraftApp, p: &Pending, mut changed: ChangedLinks, r: Result<Read, String>) {
+    if app.session.documents().iter().any(|st| st.uid == p.doc && st.reverts != p.reverts) {
+        app.session.pass_changed_links(&mut changed);
+        return;
+    }
+    let front = app.session.active().filter(|st| st.uid == p.doc);
+    if !app.session.should_read_changed_links(&changed) || front.is_none_or(|st| matches!(&r, Ok(Read::Changed(read, _)) if read.again(st).is_some()))
+    {
+        app.session.look_again(&changed);
+        return;
+    }
+    match r {
+        Ok(Read::Changed(read, followed)) => {
+            let lost = read.links().map_or_else(BTreeSet::new, |links| app.session.links_lost(links));
+            app.session.hand_in_update(Some(*read));
+            let r = app.session.update_changed_links(changed, &followed, &lost);
+            app.session.hand_in_update(None);
+            report_changed(app, r);
+        }
+        Ok(_) => {}
+        Err(e) => {
+            app.session.pass_changed_links(&mut changed);
+            app.status(e);
+        }
+    }
 }
 
 /// The status bar shows the message and notes of `notes` again, unless it shows another message. `sets` is
@@ -823,6 +923,21 @@ fn spawn_labeled(
     chain: Option<u64>,
     read: impl FnOnce() -> Result<Read, String> + Send + 'static,
 ) -> Result<Value, String> {
+    let status = format!("{label}…");
+    start_read(app, name, label, dropped, chain, read)?;
+    app.status(status.clone());
+    Ok(json!({ "background": true, "status": status }))
+}
+
+/// [`spawn_labeled`] without a message in the status bar.
+fn start_read(
+    app: &mut VectorcraftApp,
+    name: String,
+    label: String,
+    dropped: bool,
+    chain: Option<u64>,
+    read: impl FnOnce() -> Result<Read, String> + Send + 'static,
+) -> Result<(), String> {
     let (doc, reverts) = app.session.doc().map(|st| (st.uid, st.reverts)).map_err(|e| e.to_string())?;
     // The automation roots in force here are in force there.
     let scope = ScopeHandle::capture();
@@ -837,7 +952,7 @@ fn spawn_labeled(
     let hidden = std::mem::take(&mut app.placing.hidden_next);
     app.placing.pending.push(Pending {
         name,
-        label: label.clone(),
+        label,
         doc,
         reverts,
         dropped,
@@ -845,6 +960,8 @@ fn spawn_labeled(
         embed: false,
         relink: false,
         update: false,
+        #[cfg(not(target_arch = "wasm32"))]
+        changed: None,
         links: None,
         converts: false,
         chain,
@@ -859,9 +976,7 @@ fn spawn_labeled(
         select_on_failure,
         on_cancel: None,
     });
-    let status = format!("{label}…");
-    app.status(status.clone());
-    Ok(json!({ "background": true, "status": status }))
+    Ok(())
 }
 
 /// Runs `read` on the place lane, after the reads that wait there or, with `first`, before them, within
@@ -946,6 +1061,18 @@ pub fn poll(app: &mut VectorcraftApp) {
         let r = p.ready.take().unwrap_or_else(|| Err("the file stopped being read (please report this bug)".to_string()));
         // The status bar no longer says it is placing.
         clear_status(app, &p);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(changed) = p.changed.take() {
+            p.scope.clone().run(|| finish_changed(app, &p, changed, r));
+            continue;
+        }
+        if app.session.documents().iter().any(|st| st.uid == p.doc && st.reverts == p.reverts && !has_targets(&r, st)) {
+            // The objects were deleted or linked to other files: the document stays where it is.
+            if let Some(on_cancel) = p.on_cancel.take() {
+                on_cancel(app);
+            }
+            continue;
+        }
         // A file placed into the document the Home screen covers shows the document again.
         let covered = crate::menus::covered_document(app);
         // An answered paste leaves its chain itself when it runs ([`confirm_swatch_paste`]).
@@ -957,6 +1084,16 @@ pub fn poll(app: &mut VectorcraftApp) {
         {
             finish_chain(app, chain);
         }
+    }
+}
+
+/// Whether an embed or an update that was read as `r` still changes something in the document of `st`. Other
+/// reads always count.
+fn has_targets(r: &Result<Read, String>, st: &vectorcraft_engine::DocState) -> bool {
+    match r {
+        Ok(Read::Embed(read, _)) => read.has_targets(st),
+        Ok(Read::Update(read, _)) => read.has_targets(st),
+        _ => true,
     }
 }
 
@@ -1213,6 +1350,9 @@ fn finish(app: &mut VectorcraftApp, p: &Pending, r: Result<Read, String>) {
             app.session.hand_in_update(None);
             return;
         }
+        // [`finish_changed`] takes these.
+        #[cfg(not(target_arch = "wasm32"))]
+        Ok(Read::Changed(..)) => return,
         Ok(Read::Paste(paste)) => return finish_paste(app, *paste),
         Ok(Read::Answered(paste)) => {
             app.show_paste_losses(&paste.report);
@@ -1553,6 +1693,8 @@ fn decode_answered(app: &mut VectorcraftApp, question: Question, answer: Value) 
         embed: false,
         relink: false,
         update: false,
+        #[cfg(not(target_arch = "wasm32"))]
+        changed: None,
         links: None,
         converts: false,
         chain: Some(chain),
@@ -1706,6 +1848,10 @@ pub fn cancel_all(app: &mut VectorcraftApp) -> Value {
             reselect(app, back);
         }
         clear_status(app, &p);
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(mut changed) = p.changed.take() {
+            app.session.pass_changed_links(&mut changed);
+        }
         if let Some(on_cancel) = p.on_cancel.take().filter(|_| there) {
             on_cancel(app);
         }

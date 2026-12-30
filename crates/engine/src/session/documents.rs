@@ -310,6 +310,7 @@ impl Session {
             search_threads: None,
             link_stamps: Default::default(),
             link_scan: None,
+            link_update_asked: Default::default(),
             plate_scan: None,
             plate_scan_requested: false,
             preflight_print_art: Default::default(),
