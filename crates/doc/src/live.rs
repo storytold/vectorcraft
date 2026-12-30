@@ -72,6 +72,7 @@ pub use envelope::{
     envelope_margin_lengths, envelope_of, envelope_overlay, envelope_stroke_margin, set_type_ink, smooth_handles, valid_envelope_grid_size,
     warp_grid,
 };
+pub use expand::blend_as_group;
 pub use expand::max_generated;
 #[cfg(feature = "generated-limit")]
 pub use expand::with_max_generated;
@@ -90,8 +91,8 @@ pub use expand::{
     with_distorted_repeater_work,
 };
 pub(crate) use expand::{
-    TileWork, blend_as_group, blend_as_group_to_compare, budget_running, expanded_for_measuring, expanded_with_placed_frames, max_char_reach,
-    max_outset, max_outset_enveloped, max_outset_turned, placement_counts_anchors, placement_left, placement_size, warp_image_pieces,
+    TileWork, blend_as_group_to_compare, budget_running, expanded_for_measuring, expanded_with_placed_frames, max_char_reach, max_outset,
+    max_outset_enveloped, max_outset_turned, placement_counts_anchors, placement_left, placement_size, warp_image_pieces,
 };
 pub(crate) use expand::{blend_step_room, budget_refused, max_outset_reshaped};
 pub use expand::{charge_generated_only, fits_generation, fits_placement_work, placement_unspent, set_placement_left};

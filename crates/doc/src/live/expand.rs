@@ -2300,7 +2300,7 @@ pub fn expanded_group_with_children(n: &Node, mut expanded: Vec<Node>) -> Node {
 /// extras. `charge` takes the objects it makes; `None` when it refuses them. The blend then stays
 /// live and is charged when it is drawn, so the limits running here get back what they took for it,
 /// unless the placement limit has refused art.
-pub(crate) fn blend_as_group(n: &Node, charge: &dyn Fn(usize) -> bool) -> Option<Node> {
+pub fn blend_as_group(n: &Node, charge: &dyn Fn(usize) -> bool) -> Option<Node> {
     let (repeaters, placement) = (RepeaterCharges::now(), PLACEMENT_BUDGET.get());
     let art = expand_live_hooks(n, Hooks { reserve: Some(charge), ..Default::default() });
     if art.is_empty() {

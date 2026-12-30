@@ -123,10 +123,10 @@ pub use group::{
     PathfinderEffectOptions, SharedSymbolArt, after_paint_matters, applies_after_paint, compound_shape_area, compound_shape_art,
     counting_three_d_members, cuts_members, drawing_three_d_members, draws, draws_effects, each_own_paint_art, evaluate_container,
     evaluate_container_rows, evaluate_container_unprojected, evaluate_container_with_paint_budget, finish_solids, has_container_appearance,
-    has_pathfinder, has_paths_only_effects_around, has_plain_group_paint, holds_pathfinder, is_clear_path, is_pathfinder, is_unpainted_path,
-    keeps_members_three_d, measuring_three_d_members, member_leaves, member_shapes, paint_groups, paints, paints_when_shown, pathfinder_children,
-    pinned_container_appearance, replaces_members, reshapes_three_d_members, settle_raised_copies, shape_art, solids_may_carry_raster, takes_part,
-    takes_pathfinder_options, within_budget as pathfinder_within_budget,
+    has_own_paint, has_pathfinder, has_paths_only_effects_around, has_plain_group_paint, holds_pathfinder, is_clear_path, is_pathfinder,
+    is_unpainted_path, keeps_members_three_d, measuring_three_d_members, member_leaves, member_shapes, paint_groups, paints, paints_when_shown,
+    pathfinder_children, pinned_container_appearance, replaces_members, reshapes_three_d_members, settle_raised_copies, shape_art,
+    solids_may_carry_raster, takes_part, takes_pathfinder_options, within_budget as pathfinder_within_budget,
 };
 pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
@@ -169,8 +169,8 @@ pub use reshape::{
     outline_text_to_paint, outline_text_with_complete_graphics, outline_text_with_graphics, outline_text_with_inlines, outline_text_with_instances,
     outlining_clip_in, paint_groups_of_shared_ids, paint_run_piece, paint_type_piece, painted_row_effects, placed_image_group, places_art_images,
     places_item_images, project_leaves, project_leaves_reserving, remove_marked_type_frame, reshape, reshape_type_checked, reshape_type_rows_as,
-    reshape_type_with_inline_art_checked, reshape_with_complete_inlines, separate_clipping_text_paint, separate_type_clip, split_type_rows,
-    stroke_boundary, take_row_copies, try_separate_type_clip, try_separate_type_clip_reserving, type_outline, type_row_split_fits,
+    reshape_type_with_inline_art_checked, reshape_with_complete_inlines, separate_clipping_text_paint, separate_type_clip, shares_ids,
+    split_type_rows, stroke_boundary, take_row_copies, try_separate_type_clip, try_separate_type_clip_reserving, type_outline, type_row_split_fits,
     unmark_empty_type_clip, unmark_inlines, unpainted_clipping_text_runs, whole_type_outline, whole_type_outline_of,
 };
 pub use revolve::{
