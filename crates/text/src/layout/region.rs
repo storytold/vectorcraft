@@ -924,11 +924,11 @@ fn united<'a>(members: impl Iterator<Item = &'a [craft_geom::SubPath]>, original
 /// member for Invert Wrap, because it is a group whose members take too much work to join.
 pub fn wraps_by_box(wrap: &[vectorcraft_doc::WrapShape]) -> Vec<bool> {
     let mut budget = MAX_INVERT_WRAP_WORK;
-    let mut by_box = |w: &vectorcraft_doc::WrapShape| {
+    let by_box = |w: &vectorcraft_doc::WrapShape| {
         let original = w.path.to_bezpath();
         w.group_members().is_some_and(|members| in_range(&original) && united(members, &original, &mut budget).is_none())
     };
-    wrap.iter().map(|w| by_box(w)).collect()
+    wrap.iter().map(by_box).collect()
 }
 
 /// A group is filled as the union of its members before the wrap offset is measured.
