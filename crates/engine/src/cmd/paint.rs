@@ -1171,7 +1171,7 @@ pub(super) fn named_paint_count(p: &Value) -> usize {
 
 /// `paint`, given by the params `p`, as a graph keeps it for all of its labels of a kind: without a
 /// placement in the document, which each label drawn again would read in its own text space.
-fn label_paint(paint: &Paint, p: &Value) -> Paint {
+pub(super) fn label_paint(paint: &Paint, p: &Value) -> Paint {
     match paint {
         Paint::Pattern { pattern, .. } if names_pattern(p) => vectorcraft_doc::pattern::pattern_paint(pattern),
         _ => unplaced(paint),

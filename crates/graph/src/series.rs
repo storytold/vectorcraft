@@ -2040,21 +2040,34 @@ pub fn capture_label_anti_alias(doc: &mut Document, ids: &[NodeId], method: vect
 /// `change` sets the legend fill. `change` sets sizes as the labels show them ([`change_shown_sizes`]). Returns whether a
 /// kept style changed.
 pub fn capture_label_styles(doc: &mut Document, ids: &[NodeId], change: &dyn Fn(&mut CharStyle)) -> bool {
-    let mut changed = false;
-    for (graph, role) in label_kinds(doc, ids) {
-        let change = change_shown_sizes(label_stretch(doc, graph), change);
-        changed |= store_label_style(doc, graph, role, &change, true);
-    }
-    changed
+    capture_label_styles_by(doc, &[((), ids)], true, &|_, st| change(st))
 }
 
 /// [`capture_label_styles`], except that a kind that keeps no style keeps the default style when `change` leaves it
 /// unchanged, for a command that gives character attributes (a size equal to the labels' own, for example).
 pub fn capture_label_styles_given(doc: &mut Document, ids: &[NodeId], change: &dyn Fn(&mut CharStyle)) -> bool {
+    capture_label_styles_by(doc, &[((), ids)], false, &|_, st| change(st))
+}
+
+/// [`capture_label_styles`], or [`capture_label_styles_given`] without `unless_default`, for labels in `groups` that
+/// `change` styles by the value of their group. The groups are taken in order, and the document's labels are read once.
+pub fn capture_label_styles_by<T, I: AsRef<[NodeId]>>(
+    doc: &mut Document,
+    groups: &[(T, I)],
+    unless_default: bool,
+    change: &dyn Fn(&T, &mut CharStyle),
+) -> bool {
+    if groups.iter().all(|(_, ids)| ids.as_ref().is_empty()) {
+        return false;
+    }
+    let labels = graph_labels(doc);
     let mut changed = false;
-    for (graph, role) in label_kinds(doc, ids) {
-        let change = change_shown_sizes(label_stretch(doc, graph), change);
-        changed |= store_label_style(doc, graph, role, &change, false);
+    for (value, ids) in groups {
+        let change = |st: &mut CharStyle| change(value, st);
+        for (graph, role) in kinds_among(&labels, ids.as_ref()) {
+            let change = change_shown_sizes(label_stretch(doc, graph), &change);
+            changed |= store_label_style(doc, graph, role, &change, unless_default);
+        }
     }
     changed
 }
@@ -3189,7 +3202,11 @@ fn label_kinds(doc: &Document, ids: &[NodeId]) -> Vec<(NodeId, Role)> {
     if ids.is_empty() {
         return vec![];
     }
-    let labels = graph_labels(doc);
+    kinds_among(&graph_labels(doc), ids)
+}
+
+/// [`label_kinds`] from the document's `labels` ([`graph_labels`]).
+fn kinds_among(labels: &HashMap<NodeId, (NodeId, Role)>, ids: &[NodeId]) -> Vec<(NodeId, Role)> {
     let mut kinds: Vec<(NodeId, Role)> = ids.iter().filter_map(|id| labels.get(id).copied()).collect();
     kinds.sort_by_key(|(g, r)| (g.0, *r as u8));
     kinds.dedup();

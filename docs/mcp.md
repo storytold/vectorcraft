@@ -3105,7 +3105,9 @@ axis lines, tick marks and radar rings is stored as described below.
 it sets for each kind of label it reaches (value axis numbers, category labels, legend labels), and every label of that
 kind takes them when the graph is drawn again. The graph saves the paragraph attributes as `valuesPara`,
 `categoriesPara` and `legendPara` in its label styles, and still sets each label's alignment for its place. The legend
-leaves room for a legend label's stored indents, spacing and leading.
+leaves room for a legend label's stored indents, spacing and leading. `text.setStyle` and
+`text.setRangeStyle` store the character attributes they set in the same way when they style the whole text of a label,
+without a range or with one that takes all of it. A range that takes a part of the text stores nothing.
 
 When a graph is drawn again, its plot moves and scales with any move or scale of the graph made since it was last
 drawn. The graph saves the bounds of its art other than type as `placedArt` (and the bounds of all of its art as
@@ -27243,6 +27245,10 @@ selects itself, and other selected objects are left out. With frames of several 
 of all of them. Type that is hidden or locked, inside a hidden or locked group or layer, on a template layer, or outside
 the isolated group does not count as selected, and such frames of a thread are left out. It is off while no other type
 is selected, and records no undo step.
+
+When text flows from one frame into another, its patterns and placed gradients stay where they are on the page, also
+when the frames are turned differently. Releasing a frame and breaking a thread keep the story's ruby and leave the
+story in the fonts its file carries.
 
 In every thread, a paragraph that continues from one frame into the next has its first line, first-line indent and
 bullet or number in the frame where it starts. In the next frame its first line starts where its wrapped lines start,
