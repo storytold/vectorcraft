@@ -741,7 +741,7 @@ impl AddedWrap {
     fn resolve_with_inline(&mut self, doc: &mut Document, added: impl Fn(&mut Document, &mut dyn FnMut(&mut Arc<Node>)), size_inline: bool) {
         let (mut wraps, mut inline) = (false, false);
         added(doc, &mut |art| {
-            vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+            vectorcraft_doc::swatches::walk_with_masks_once(art, &mut HashSet::new(), &mut |n| {
                 wraps |= n.extras().wrap.is_some();
                 if let NodeKind::Text(t) = &n.kind {
                     inline |= t.runs.iter().any(|run| run.inline.is_some());
@@ -1105,6 +1105,45 @@ mod tests {
         assert_eq!([0, 1].map(|i| Arc::ptr_eq(&art(&doc.patterns[tile].art[i]), &wrapped)), [true; 2]);
         let NodeKind::Text(text) = &wrapped.children().unwrap()[0].kind else { panic!("expected area type") };
         assert_eq!(text.wrap[0].path.bounds().unwrap().width().round(), 100.0);
+    }
+
+    /// Text Wrap beside a Repeater that samples its backdrop, in an opacity mask that the objects of a pattern
+    /// share, is resolved with the sample for the work of one mask.
+    #[test]
+    fn wrap_beside_a_sampled_repeater_in_a_shared_mask_is_charged_once() {
+        use std::sync::Arc;
+        use vectorcraft_doc::repeater::BackdropMode;
+        use vectorcraft_doc::{Appearance, Node, OpacityMask, PatternDef, RepeatKind, RepeatSpec};
+
+        let (_, before) = symbols_with_stale_wraps();
+        let mut doc = before.clone();
+        let mut square = || {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+            Arc::new(Node::path(doc.alloc_id(), path, Appearance::default_art()))
+        };
+        let mut repeat = RepeatSpec::repeater(vec![square()], square());
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("expected a Repeater") };
+        grid.backdrop.colorizer = BackdropMode::BackdropContent;
+        let mut stack = doc.symbols[0].art.children().unwrap().clone();
+        stack.push(Arc::new(Node::new(doc.alloc_id(), NodeKind::Repeat(repeat))));
+        let mask = OpacityMask::new(Node::group(doc.alloc_id(), stack), true);
+        let each = vectorcraft_doc::text::symbol_wrap_copy_units(&mask.art, true);
+        let mut masked = || Arc::new(Node::group(doc.alloc_id(), vec![]).with_mask(Some(Box::new(mask.clone()))));
+        let tile = vec![masked(), masked()];
+        doc.patterns.push(PatternDef::new("Marks", tile));
+        let mut doc = Arc::new(doc);
+
+        let mut wrap = budget_with(2 * each - 1, super::MAX_WRAP_WORK);
+        crate::cmd::repeater::refresh_backdrops(&before, &mut doc, &std::collections::HashSet::new(), &mut wrap, None).unwrap();
+        assert_eq!(wrap.first, each - 1);
+        let arts: Vec<_> = doc.pattern("Marks").unwrap().art.iter().map(|n| &n.extras().mask.as_deref().unwrap().art).cloned().collect();
+        assert!(Arc::ptr_eq(&arts[0], &arts[1]));
+        let [frame, _, repeater] = arts[0].children().unwrap().as_slice() else { panic!("expected three objects") };
+        let NodeKind::Text(text) = &frame.kind else { panic!("expected area type") };
+        assert_eq!(text.wrap[0].path.bounds().unwrap().width().round(), 100.0);
+        let NodeKind::Repeat(repeat) = &repeater.kind else { panic!("expected a Repeater") };
+        let RepeatKind::Repeater(grid) = &repeat.kind else { panic!("expected a Repeater") };
+        assert!(grid.backdrop.sample.is_some());
     }
 
     /// The layers and stored art share the work: the symbol past the limit keeps its shapes, and is

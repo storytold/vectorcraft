@@ -10,7 +10,7 @@ use vectorcraft_doc::pattern::pattern_paint;
 use vectorcraft_doc::swatches::{LinkFn, PaintFn, color_name, map_node_paints, node_colors, visit_node_paints};
 use vectorcraft_doc::{Document, ImageBlob, NodeId, Selection};
 
-use super::graph::{follow_wedge_shades, recolor_with_wedge_labels, wedge_shades};
+use super::graph::{RestoredMasks, follow_wedge_shades, recolor_with_wedge_labels, wedge_shades};
 use super::library::{SwatchTarget, add_swatches};
 use super::paint::paint_from;
 use super::{
@@ -945,7 +945,8 @@ pub(super) fn map_swatch_paints(d: &mut Document, change: &mut dyn FnMut(&mut Pa
         let shades: Vec<_> = b.art().into_iter().map(wedge_shades).collect();
         let in_brush = map_brush_paints(b, &mut f);
         if in_brush > 0 {
-            b.art_mut().into_iter().zip(&shades).for_each(|(art, was)| follow_wedge_shades(art, was, mode));
+            let mut masks = RestoredMasks::default();
+            b.art_mut().into_iter().zip(&shades).for_each(|(art, was)| follow_wedge_shades(art, was, mode, &mut masks));
         }
         in_brush
     })

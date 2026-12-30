@@ -9,11 +9,13 @@
 pub mod appearance;
 pub mod arrow;
 mod art_bounds;
+mod art_trees;
 pub mod stroke_geometry;
 pub use art_bounds::KeptArtBounds;
 #[cfg(any(test, feature = "visual-box-count"))]
 #[doc(hidden)]
 pub use art_bounds::visual_boxes_measured;
+pub use art_trees::{ArtTrees, same_art_exactly};
 pub mod assets;
 pub mod blend;
 pub mod brush_room;
@@ -63,7 +65,7 @@ pub use symbol_overrides::SymbolOverride;
 pub use symbol_pixel_aligned::SYMBOL_PIXEL_ALIGNED;
 pub use symbol_registration::{SYMBOL_REGISTRATION, SymbolRegistration};
 pub use symbol_variants::{
-    SYMBOL_VARIANTS, SymbolSwap, SymbolVariant, VariantBases, VariantLookup, art_symbol_references, name_template_sources, name_template_sources_in,
+    SYMBOL_VARIANTS, SymbolSwap, SymbolVariant, VariantBases, VariantLookup, art_symbol_references, name_template_sources_in,
     name_template_sources_in_with, name_template_sources_with,
 };
 pub mod action_studio;
@@ -254,7 +256,7 @@ pub use guides::{GridPrefs, Guide, RulerMode};
 use limits::MAX_NEXT_ID;
 pub use limits::{DRAWING_AREA_HALF, DRAWING_AREA_SIDE, DocError, FORMAT_VERSION, LARGE_CANVAS_HALF, LARGE_CANVAS_SIDE, MAX_COORD};
 pub use records::{ImageBlob, MaskEdit, NewArtIds, SavedSelection, SavedView, SvgFilter, Symbol, SymbolEdit, TypeMeasured};
-pub use stored_art::{CopiedArtIds, StoredPlace, StoredRoot, comparable_art};
+pub use stored_art::{CopiedArtIds, StoredPlace, StoredRoot, comparable_art, numbered_by_place};
 pub use units::{ColorMode, Unit, arithmetic_signs, ascii_digits, ascii_digits_one_number, decimal_point, finite_in_every_unit, parse_number};
 
 /// The emitted identifier for a native object after an SVG Source ID edit.
