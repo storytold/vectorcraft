@@ -460,6 +460,33 @@ fn a_kept_preview_follows_the_knockout_setting_around_an_overprinting_object() {
     assert_eq!(black_over_a_member(&mut r, &d), [0.0, 0.0], "a knockout page");
 }
 
+/// The layer of an opacity mask that is being edited is drawn apart from the page, so on a page that is a knockout
+/// group its art gets no knockout shape. It gets one when it becomes a layer of the page.
+#[test]
+fn the_layer_of_an_edited_mask_is_no_element_of_a_knockout_page() {
+    let mut d = over_inks(over_a_member(blended(square(yellow(), true), BlendMode::Multiply)));
+    let edited = Node { id: NodeId(950), ..Node::clone(&d.layers[0]) };
+    d.layers.push(Arc::new(edited));
+    d.mask_edit = Some(vectorcraft_doc::MaskEdit { object: NodeId(951), layer: NodeId(950) });
+    let proof = proof::ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() };
+    let opts = RenderOptions { proof: Some(proof), ..Default::default() };
+    let mut kept = None;
+    let mut layers = |d: &Document| {
+        let layers = proof::prepare(d, &opts, &mut kept).layers.clone();
+        assert_eq!(layers.len(), 2);
+        layers
+    };
+    let plain = layers(&d);
+    d.page_knockout = true;
+    let edited = layers(&d);
+    assert_ne!(edited[0], plain[0], "a layer of the page");
+    assert_eq!(edited[1], plain[1], "the layer of the mask");
+    d.mask_edit = None;
+    let left = layers(&d);
+    assert_eq!(left[0], edited[0]);
+    assert_ne!(left[1], plain[1], "a layer of the page again");
+}
+
 /// A symbol instance in Multiply that stains its art black prints on the black plate, though the symbol's own yellow
 /// doesn't.
 #[test]

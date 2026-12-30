@@ -1170,8 +1170,9 @@ struct Inputs {
     view: Option<View>,
     /// With `plates`, what is around the symbols drawn ([`drawn_symbols`]).
     drawn_symbols: BTreeMap<String, Around>,
-    /// With `plates`, whether the page is a knockout group ([`How::keep_knockout_shapes`]).
-    page_knockout: bool,
+    /// With `plates`, when the page is a knockout group ([`How::keep_knockout_shapes`]): the layers that are
+    /// being edited and are drawn apart from it.
+    page_knockout: Option<Vec<NodeId>>,
     /// The 9-slice guides and the natural transform of the symbols whose art can be in a knockout shape
     /// ([`How::with_symbol_art`]).
     placements: Vec<(Option<SymbolNineSlice>, craft_geom::Affine)>,
@@ -1562,14 +1563,15 @@ impl How<'_> {
     /// ([`Self::clear_inkless_overprints`]) its whole shape below it, as printed separations do
     /// ([`over_knockout_shape`]): the paint hides the members below it, and the plate shows what is below the
     /// group there. `members` are the `nodes` of the group as prepared, `earlier` those of an earlier frame,
-    /// whose art is kept where it is the same, and `clip` is the place of the group's clipping path.
-    fn keep_knockout_shapes(&self, nodes: &[Arc<Node>], members: &mut [Arc<Node>], earlier: &[Arc<Node>], clip: Option<usize>) {
+    /// whose art is kept where it is the same, and `apart` tells which places hold no element of the group:
+    /// that of its clipping path, and those of the layers that are drawn apart from the page.
+    fn keep_knockout_shapes(&self, nodes: &[Arc<Node>], members: &mut [Arc<Node>], earlier: &[Arc<Node>], apart: &dyn Fn(usize) -> bool) {
         if self.plates.is_none() {
             return;
         }
         let around = self.around.get();
         for (i, (n, member)) in nodes.iter().zip(members).enumerate() {
-            if clip == Some(i) || !knocks_out_as_painted(n) || !self.leaves_out(n, around, 0, false, &mut HashMap::new()) {
+            if apart(i) || !knocks_out_as_painted(n) || !self.leaves_out(n, around, 0, false, &mut HashMap::new()) {
                 continue;
             }
             let before = self.shape_nodes_left.get();
@@ -1901,6 +1903,7 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
     let placements: Vec<_> = in_shapes.map(|(name, _)| (doc.symbol_nine_slice(name), doc.symbol_natural_xf(name))).collect();
     // The knockout shape of an instance holds the art of its symbol.
     let shapes_hold_symbols = !placements.is_empty();
+    let on_page = doc.layers_in_knockout_page();
     let inputs = Inputs {
         discard_white: read.unwrap_or_else(|| Arc::new(DiscardWhite::of(doc))),
         images: images_state(&doc.images),
@@ -1908,7 +1911,8 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
         three_d: three_d.clone(),
         view,
         drawn_symbols: around_symbols,
-        page_knockout: seps.is_some() && doc.page_knockout,
+        page_knockout: (seps.is_some() && doc.layers.iter().any(|l| on_page(l.id)))
+            .then(|| doc.layers.iter().map(|l| l.id).filter(|id| !on_page(*id)).collect()),
         placements,
     };
     let earlier = kept.take().filter(|k| !k.refused_shape && k.inputs == inputs && (!shapes_hold_symbols || k.holds_art_of(doc)));
@@ -1930,12 +1934,14 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
     };
     let none = (vec![], vec![]);
     let (layers, art, placed) = earlier.as_ref().map_or((&none, &none, &none), |k| (&k.layers, &k.art, &k.placed));
-    how.knockout.set(doc.page_knockout);
-    let mut made_layers = prepare_list(&doc.layers, &layers.0, &layers.1, &how);
+    // Called for each layer before it is prepared.
+    let enter_layer = |i: usize| {
+        how.knockout.set(on_page(doc.layers[i].id));
+        Around::default()
+    };
+    let mut made_layers = prepare_list_in(&doc.layers, &layers.0, &layers.1, &how, &enter_layer);
     how.knockout.set(false);
-    if doc.page_knockout {
-        how.keep_knockout_shapes(&doc.layers, &mut made_layers, &layers.1, None);
-    }
+    how.keep_knockout_shapes(&doc.layers, &mut made_layers, &layers.1, &|i| !on_page(doc.layers[i].id));
     let around_symbol = |i: usize| doc.symbols.get(i).and_then(|s| how.drawn_symbols.get(&s.name)).copied().unwrap_or_default();
     let made_art = prepare_list_in(&symbol_art, &art.0, &art.1, &how, &around_symbol);
     // The renderer prepares the art of the other placed files with their own documents.
@@ -2092,7 +2098,8 @@ fn prepare_within(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how:
         how.knockout.set(knockout);
         how.in_brushed_blend.set(outer);
         if knocks_out {
-            how.keep_knockout_shapes(ch, &mut members, made, n.clipping_path_index());
+            let clip = n.clipping_path_index();
+            how.keep_knockout_shapes(ch, &mut members, made, &|i| clip == Some(i));
         }
         members
     });

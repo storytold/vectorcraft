@@ -630,9 +630,10 @@ impl<'a> CharacterOutlines<'a> {
         // keep the shared original, including its geometry for inline layout.
         let symbols = std::mem::take(&mut placed.symbols);
         let mut roots: Vec<_> = placed.art_roots().cloned().collect();
+        let on_page = self.doc.layers_in_knockout_page();
         for (i, root) in roots.iter_mut().enumerate() {
             // The roots after the layers are stored art, which can be drawn in a knockout group.
-            let knockout = self.doc.page_knockout || i >= self.doc.layers.len();
+            let knockout = i >= self.doc.layers.len() || on_page(root.id);
             self.replace(root, &mut placed, MAX_DRAWN_DEPTH, Surroundings::root(knockout))?;
         }
         for (root, outlined) in placed.art_roots_mut().zip(roots) {

@@ -574,7 +574,8 @@ impl KnockoutShapes<'_, '_> {
         discard_white: &DiscardWhite,
         defer_stroke: &dyn Fn(&StrokeLayer) -> bool,
     ) -> bool {
-        let page = d.page_knockout;
+        let on_page = d.layers_in_knockout_page();
+        let page = d.layers.iter().any(|l| on_page(l.id));
         let definitions = || d.symbols.iter().map(|s| &s.art).chain(d.patterns.iter().flat_map(|p| &p.art)).chain(placed.iter().map(|(_, art)| art));
         if !page && !d.layers.iter().chain(definitions()).any(|n| Self::holds_knockout(n)) {
             return false;

@@ -1460,8 +1460,9 @@ fn with_overlapping_art(doc: &Document, regions: &[craft_geom::Rect], ppi: f64, 
     let Some(bounds) = bounds else { return areas };
     let margin = 1.0 / crate::cmd::flatten::raster_scale(bounds, ppi);
     let boxes = vectorcraft_render::drawn_bounds_with_brush_art_each(&symbols, |measure| {
-        let knockout = !omits_clear && doc.page_knockout;
-        let mut objects: Vec<_> = doc.layers.iter().filter(|l| !vectorcraft_flatten::draws_nothing(l, knockout)).map(AsRef::as_ref).collect();
+        let knocks = doc.layers_in_knockout_page();
+        let draws = |l: &&Arc<Node>| !vectorcraft_flatten::draws_nothing(l, !omits_clear && knocks(l.id));
+        let mut objects: Vec<_> = doc.layers.iter().filter(draws).map(AsRef::as_ref).collect();
         let mut boxes = vec![];
         while let Some(node) = objects.pop() {
             if !node.visible {
