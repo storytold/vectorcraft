@@ -277,7 +277,7 @@ fn layered(extended: bool) -> (Panel, [u64; 3]) {
         square(app, 10);
         app.run("layer.setProps", json!({"id": hidden, "visible": false})).unwrap();
         // A layer of a group whose objects are hidden has nothing to export either.
-        layer(app, "layer.new", "Hollow");
+        let hollow = layer(app, "layer.new", "Hollow");
         let ids = [20, 28].map(|x| square(app, x)["id"].clone());
         app.run("object.group", json!({"ids": ids})).unwrap();
         app.run("object.setProps", json!({"ids": ids, "visible": false})).unwrap();
@@ -293,8 +293,10 @@ fn layered(extended: bool) -> (Panel, [u64; 3]) {
                 Ok(())
             })
             .unwrap();
-        let e = app.session.execute("document.exportForScreens", &json!({"layers": [outline], "formats": [{"format": "png"}]})).unwrap_err();
-        assert!(e.to_string().contains("has no art to export"), "{e}");
+        for (id, name) in [(hollow, "Hollow"), (outline, "Mask Only")] {
+            let e = app.session.execute("document.exportForScreens", &json!({"layers": [id], "formats": [{"format": "png"}]})).unwrap_err();
+            assert!(e.to_string().contains(&format!("layer `{name}` has no art to export")), "{e}");
+        }
         app.run("file.exportForScreens", json!({})).unwrap();
         [second, inner, first]
     };

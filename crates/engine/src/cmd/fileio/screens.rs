@@ -771,7 +771,21 @@ pub fn layers_with_art(doc: &Document, ids: &[NodeId], base: crate::cmd::links::
         ids.iter().filter(|id| doc.node(**id).is_some_and(Node::is_layer)).map(|id| (*id, layer_art(doc, id.0))).collect();
     let all: Vec<NodeId> = layers.iter().flat_map(|(_, art)| art.iter().copied()).collect();
     let crops = OutputCrops::of(doc, &all, base);
-    layers.into_iter().filter(|(_, art)| crops.crop(art).is_some()).map(|(id, _)| id).collect()
+    layers.into_iter().filter(|(_, art)| shows_any(doc, art) && crops.crop(art).is_some()).map(|(id, _)| id).collect()
+}
+
+/// Is any of objects `ids` of `doc`, or an object in the groups and layers among them, visible? The crop of a group
+/// whose objects are all hidden is that of their layout boxes, so it does not tell.
+fn shows_any(doc: &Document, ids: &[NodeId]) -> bool {
+    fn shows(n: &Node) -> bool {
+        n.visible
+            && !n.is_template()
+            && match &n.kind {
+                NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => children.iter().any(|c| shows(c)),
+                _ => true,
+            }
+    }
+    ids.iter().any(|id| doc.node(*id).is_some_and(shows))
 }
 
 /// The crops the files of `rows` have, each once: the one of pictures and pages first, which PNG, SVG,
@@ -2684,7 +2698,9 @@ fn items(
         for id in ids {
             let layer = doc.node(NodeId(*id)).filter(|n| n.is_layer()).ok_or_else(|| bad(C, format!("no layer {id} (see layer.list)")))?;
             let name = layer.display_name();
-            let cuts = alone(&layer_art(doc, *id), &name).ok_or_else(|| bad(C, format!("layer `{name}` has no art to export")))?;
+            let art = layer_art(doc, *id);
+            let cuts = if shows_any(doc, &art) { alone(&art, &name) } else { None };
+            let cuts = cuts.ok_or_else(|| bad(C, format!("layer `{name}` has no art to export")))?;
             pieces.push((name, cuts, Vec::new()));
         }
         if pieces.is_empty() {
