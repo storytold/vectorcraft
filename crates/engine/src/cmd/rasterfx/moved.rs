@@ -287,6 +287,8 @@ impl MovedImages {
         let before = vectorcraft_render::decode_failures();
         let shown = symbol_roots_shown(&scoped);
         let mut doc = staged_before_effects(&shown, &mut report)?;
+        // Staging applied effects around the images, which the bake of the result does not see.
+        effects::count_effects_left_incomplete(&shown);
         keep_recolored_symbols(&shown, &mut doc, &mut report);
         let lost = LostImages::take(&mut report, before);
         Some(Self { doc, report, lost })

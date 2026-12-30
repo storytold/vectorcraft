@@ -348,6 +348,9 @@ fn an_incomplete_effect_applied_before_an_image_is_placed_gives_a_warning() {
             let warnings = ["warnings", "warningDetails"].iter().filter_map(|key| out[*key].as_array()).flatten();
             assert_eq!(warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count(), want, "{format}, {id}");
         }
+        let out = s.execute("document.exportPdf", &json!({"compatibility": "1.3", "preserveEditing": false, "thumbnails": false})).unwrap();
+        let warnings = out["warnings"].as_array().into_iter().flatten();
+        assert_eq!(warnings.filter(|w| **w == INCOMPLETE_EFFECTS).count(), want, "pdf 1.3, {id}");
     }
 }
 
