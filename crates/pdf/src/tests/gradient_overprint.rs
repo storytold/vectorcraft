@@ -193,7 +193,7 @@ fn an_inkless_gradient_covers_earlier_art_in_an_isolated_group() {
         gradient.stops.last_mut().unwrap().opacity = end_opacity;
         let mut n = square(20.0, 60.0, paint(gradient));
         n.appearance.fill_mut().unwrap().overprint = true;
-        n.opacity = 0.5;
+        (n.opacity, n.isolate) = (0.5, true);
         add(&mut d, n);
 
         let pdf = text(&export_with_report(&d, &options()).unwrap());

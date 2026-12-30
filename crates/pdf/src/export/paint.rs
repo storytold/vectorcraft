@@ -31,6 +31,11 @@ pub(crate) const GRADIENTS_KNOCK_OUT: &str = concat!(
     "ones with spot colors along a stroke, in the parts that are written without the spot ink, ",
     "and meshes with see-through points whose colors mix into other inks than those of the points"
 );
+/// The warning for overprinting solid colors that knock out.
+pub(crate) const SOLIDS_KNOCK_OUT: &str = concat!(
+    "some overprinting colors knock out the process inks below them: ones that are written in RGB or Lab, ",
+    "grays in an RGB document, and CMYK colors and grays that are written with a color profile"
+);
 /// The warning for overprinting process colors in PDF/A, which has no nonzero overprint mode for them.
 pub(crate) const PDFA_KNOCKS_OUT: &str = "overprinting process colors knock out every process ink below them in PDF/A files";
 
@@ -758,14 +763,35 @@ impl Exporter<'_> {
                 if self.knocks_out_white(c) {
                     return color(&self.page_color(c));
                 }
-                if self.out.standard == Standard::PdfA2b && self.keeps_inks_below() && self.leaves_an_ink_out([*c]) != Some(false) {
-                    self.warn(PDFA_KNOCKS_OUT);
+                if self.keeps_inks_below() {
+                    self.warn_solid_knocks_out(c);
                 }
                 match *c {
                     Color::Gray { k } if self.overprints_as_ink() => color(&Color::cmyk(0.0, 0.0, 0.0, k)),
                     _ => self.col(c),
                 }
             }
+        }
+    }
+
+    /// Warn when `c`, the solid color of overprinting paint, sets the plates of process inks it has none of.
+    /// Only a DeviceCMYK color leaves them as they are, with the overprint mode of the file, and no color
+    /// does in PDF/A. Art that shows nothing ([`Exporter::unseen_art`]) loses no overprint.
+    fn warn_solid_knocks_out(&mut self, c: &Color) {
+        if self.unseen_art || self.leaves_an_ink_out([*c]) == Some(false) {
+            return;
+        }
+        if self.out.standard == Standard::PdfA2b {
+            self.warn(PDFA_KNOCKS_OUT);
+            return;
+        }
+        let keeps = match self.page_color(c) {
+            Color::Cmyk { .. } => !self.out.tagged || self.out.device_cmyk(),
+            Color::Gray { .. } => self.overprints_as_ink() || self.grays_are_ink(),
+            Color::Rgb { .. } | Color::Lab { .. } => false,
+        };
+        if !keeps {
+            self.warn(SOLIDS_KNOCK_OUT);
         }
     }
 
@@ -2498,6 +2524,37 @@ impl Exporter<'_> {
     /// stop linked to a spot swatch that colors nothing adds no spot ink.
     pub(super) fn prints_spot(&self, g: &vectorcraft_color::Gradient) -> bool {
         g.stops.iter().zip(g.drawn_stops()).any(|(s, d)| self.printed_spot(s, d).is_some())
+    }
+
+    /// Whether `slices` of a gradient with a spot ink are written in different inks, so that one which
+    /// overprints another adds its inks to those of the other. Slices in process inks alone set every process
+    /// plate.
+    pub(super) fn slices_differ_in_inks(&mut self, slices: &[(BezPath, Paint)]) -> bool {
+        let inks: Vec<_> = slices.iter().filter_map(|(_, slice)| self.slice_colorants(slice)).collect();
+        inks.iter().any(|(spots, _)| !spots.is_empty()) && inks.windows(2).any(|w| w[0] != w[1])
+    }
+
+    /// The spot swatches that gradient `slice` prints, and the process inks (C, M, Y, K) beside them: all
+    /// four for a color that is written in RGB or Lab.
+    fn slice_colorants<'g>(&mut self, slice: &'g Paint) -> Option<(std::collections::BTreeSet<&'g str>, [bool; 4])> {
+        let Paint::Gradient(g) = slice else { return None };
+        let (mut spots, mut process) = (std::collections::BTreeSet::new(), [false; 4]);
+        for (stop, _) in g.gradient.stops.iter().zip(g.gradient.drawn_stops()).filter(|(_, drawn)| *drawn) {
+            let spot = self.printed_spot(stop, true);
+            let inks = if spot.is_some() {
+                let plates = self.written_plates(stop.plates.unwrap_or_default(), &mut InkedColors::default());
+                plates.map(|ink| clamp_tint(ink) > 0.0)
+            } else if self.inkless_stop(stop) {
+                [false; 4]
+            } else {
+                self.process_inks([stop.color]).unwrap_or([true; 4])
+            };
+            spots.extend(spot);
+            for (used, ink) in process.iter_mut().zip(inks) {
+                *used |= ink;
+            }
+        }
+        Some((spots, process))
     }
 
     /// Is `g` written with more than [`MAX_SWEEP_STOPS`] stops? One written in spot inks has the
