@@ -2,7 +2,7 @@
 //! in a spot ink stays on that ink's plate as it does in a PDF's separations. The spot inks of a
 //! composite page that is flattened first, and of the files whose transparency is flattened, too.
 
-use craft_geom::{Affine, Rect};
+use craft_geom::{Affine, Point, Rect};
 use serde_json::{Value, json};
 use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
@@ -1078,6 +1078,46 @@ fn a_flattened_page_prints_mixed_registration_on_two_spot_plates() {
     for (page, want) in [100, 50, 50, 50, 50, 50].into_iter().enumerate() {
         assert_page_ink(&bytes, page, (90, 90), want);
     }
+}
+
+/// An opaque overprinting spot square over see-through Registration leaves the Registration on every plate.
+/// A Level 2 In-RIP page can't print that with a second spot ink in the job, so it has the mix of the inks in
+/// process colors there and a warning, and not the spot ink alone.
+#[test]
+fn an_overprinting_spot_ink_over_registration_keeps_it_on_the_other_plates() {
+    let mut s = session();
+    run(&mut s, "swatch.new", json!({"name": "Green Ink", "color": {"c": 80, "m": 0, "y": 90, "k": 0}, "spot": true}));
+    square(&mut s, 170.0, 20.0, json!({"swatch": "Green Ink"}));
+    marks(&mut s, 20.0, 100.0);
+    run(&mut s, "transparency.set", json!({"opacity": 50}));
+    let red = square(&mut s, 60.0, 100.0, red_ink());
+    run(&mut s, "object.setOverprint", json!({"ids": [red], "fill": true}));
+    let settings = json!({
+        "media": "custom", "width": 200, "height": 200, "autoRotate": false,
+        "output": {"mode": "inRipSeparations"}, "graphics": {"postscript": "2"},
+    });
+    let v = run(&mut s, "file.print", json!({"format": "postscript", "settings": settings}));
+    assert!(v["warnings"].to_string().contains(SPOTS_IN_PROCESS), "{}", v["warnings"]);
+    let page = vectorcraft_format::base64_decode(v["dataBase64"].as_str().unwrap()).unwrap();
+    let page = vectorcraft_eps::import(&page).unwrap().document;
+    // The paint on top where the squares overlap, and where the red one is alone.
+    let top = |p: Point| {
+        let mut top = None;
+        page.walk(|n| {
+            if let NodeKind::Path { path, .. } = &n.kind
+                && craft_geom::Shape::contains(&path.to_bezpath(), p)
+                && let Some(fill) = n.appearance.fill()
+            {
+                top = Some(fill.paint.clone());
+            }
+        });
+        top
+    };
+    let Some(Paint::Solid { color: Color::Cmyk { c, .. }, swatch: None, .. }) = top(Point::new(90.0, 90.0)) else {
+        panic!("process ink over the Registration: {:?}", top(Point::new(90.0, 90.0)))
+    };
+    assert!((0.45..=0.55).contains(&c), "half of the Registration on the cyan plate: {c}");
+    assert!(matches!(top(Point::new(140.0, 140.0)), Some(Paint::Solid { swatch: Some(ink), .. }) if ink == "Red Ink"));
 }
 
 /// A fade of Registration to transparent prints on every plate of a flattened page as it does with

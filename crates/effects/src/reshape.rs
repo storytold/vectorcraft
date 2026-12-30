@@ -7341,6 +7341,13 @@ pub fn shares_ids(n: &Node) -> bool {
     crate::is_marked_copy(n) || painted_clip_inner(n).is_some() || n.children().into_iter().flatten().any(|c| shares_ids(c))
 }
 
+/// [`shares_ids`] of `n` or of the art of an opacity mask in it, at any depth.
+fn shares_ids_with_masks(n: &Node) -> bool {
+    let in_mask = || n.extras().mask.as_ref().is_some_and(|mask| shares_ids_with_masks(&mask.art));
+    let in_members = || n.children().into_iter().flatten().any(|c| shares_ids_with_masks(c));
+    crate::is_marked_copy(n) || painted_clip_inner(n).is_some() || in_mask() || in_members()
+}
+
 /// Mark `n`, a group around the clip group at `inner_at` and what its clipping type paints beside it, and
 /// that clip group ([`vectorcraft_doc::NodeExtras::told_pieces`]).
 fn tell_clip_pieces(n: &mut Node, inner_at: usize) {
@@ -7466,9 +7473,9 @@ impl EffectStages<'_> {
 /// Turn the fills and strokes of the groups and layers in `n` into art ([`crate::evaluate_container`])
 /// where the pieces of an object are told by the ids they share ([`shares_ids`]). Those are no shapes that
 /// the fills and strokes paint, and new ids would make them shapes. The art of opacity masks gets new ids
-/// too, so the groups in it are painted as well. An enabled mask draws its root also when that is hidden
-/// ([`vectorcraft_doc::OpacityMask::drawn_art`]); the root stays hidden. The added art is taken from
-/// `left`, how many objects may still be made, which also limits the work that makes it. Returns `false`
+/// too, so the groups in it are painted as well, and so are those in the masks of that art. An enabled
+/// mask draws its root also when that is hidden ([`vectorcraft_doc::OpacityMask::drawn_art`]); the root
+/// stays hidden. The added art is taken from `left`, how many objects may still be made, which also limits the work that makes it. Returns `false`
 /// when that is not enough or the work running here is canceled.
 pub fn paint_groups_of_shared_ids(doc: Option<&Document>, n: &mut Arc<Node>, left: &mut usize) -> bool {
     if vectorcraft_doc::cancel::is_cancelled() {
@@ -7477,7 +7484,7 @@ pub fn paint_groups_of_shared_ids(doc: Option<&Document>, n: &mut Arc<Node>, lef
     if !n.visible {
         return true;
     }
-    if let Some(mask) = n.extras().mask.as_ref().filter(|mask| shares_ids(&mask.art)) {
+    if let Some(mask) = n.extras().mask.as_ref().filter(|mask| shares_ids_with_masks(&mask.art)) {
         let visible = mask.art.visible;
         let mut art = if mask.disabled { Arc::clone(&mask.art) } else { mask.drawn_art() };
         if !paint_groups_of_shared_ids(doc, &mut art, left) {
@@ -18711,16 +18718,22 @@ mod row_effect_transfer_tests {
         assert!(paint_groups_of_shared_ids(None, &mut kept, &mut left));
         assert_eq!((left, kept == source), (1000, true), "the hidden root of a disabled mask draws nothing");
 
+        /// The art of the innermost mask on `n`, or `n` itself without one.
+        fn innermost(n: &Node) -> &Node {
+            n.extras().mask.as_ref().map_or(n, |mask| innermost(&mask.art))
+        }
         let (shown, hidden) = (masked(filled.clone(), false), masked(hidden, false));
-        for (what, source) in [("a group", filled), ("a group in mask art", shown), ("a hidden root of mask art", hidden)] {
+        let nested = masked(shown.clone(), false);
+        let cases =
+            [("a group", filled), ("a group in mask art", shown), ("a hidden root of mask art", hidden), ("a group in the mask of mask art", nested)];
+        for (what, source) in cases {
             let source = Arc::new(source);
             let mut left = 1000;
             let mut painted = Arc::clone(&source);
             assert!(paint_groups_of_shared_ids(None, &mut painted, &mut left), "{what}: print takes the art");
-            let group = painted.extras().mask.as_ref().map_or(&*painted, |mask| &*mask.art);
+            let group = innermost(&painted);
             assert!(group.appearance.items.is_empty(), "{what}: the fill is art");
-            let root = source.extras().mask.as_ref().map_or(&*source, |mask| &*mask.art);
-            assert_eq!(group.visible, root.visible, "{what}: the root is as visible as before");
+            assert_eq!(group.visible, innermost(&source).visible, "{what}: the root is as visible as before");
             let charged = 1000 - left;
             assert!(charged > 0, "{what}: the art of the fill is charged");
             assert_eq!(painted.count_with_masks(), source.count_with_masks() + charged, "{what}: the charge is what the fill adds");

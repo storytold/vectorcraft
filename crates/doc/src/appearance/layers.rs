@@ -190,8 +190,8 @@ pub struct StrokeLayer {
     /// file, and then transformed. It does nothing without a placement, and is never saved.
     #[serde(skip)]
     pub brush_space: Option<Box<craft_geom::Affine>>,
-    /// Hidden in the fills of a clipping path, or in the region that clipping type gives, but still
-    /// used for stroke bounds.
+    /// Hidden in the fills of a clipping path, in the region that clipping type gives, or where a plate
+    /// is drawn without the stroke ([`crate::overprint::leave_out_item`]), but still used for stroke bounds.
     #[serde(skip)]
     pub measure_in_clip_fill: bool,
     /// Hidden on a piece of a clipping path, or a group of its pieces, that is there for Crop Marks alone,

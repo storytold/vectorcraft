@@ -3220,6 +3220,17 @@ fn kinds_among(labels: &HashMap<NodeId, (NodeId, Role)>, ids: &[NodeId]) -> Vec<
     kinds
 }
 
+/// The generated labels among `ids` that are of the same graph and kind as one of `others`: a style kept for that kind
+/// ([`capture_label_styles`]) goes to those of `others` too.
+pub fn labels_of_the_kinds_of(doc: &Document, ids: &[NodeId], others: &HashSet<NodeId>) -> HashSet<NodeId> {
+    if others.is_empty() {
+        return HashSet::new();
+    }
+    let labels = graph_labels(doc);
+    let kinds = kinds_among(&labels, &others.iter().copied().collect::<Vec<_>>());
+    ids.iter().copied().filter(|id| labels.get(id).is_some_and(|kind| kinds.contains(kind))).collect()
+}
+
 /// Each of `ids` with both kinds of row (fill, then stroke), for [`capture_series_opacity`] after an
 /// edit that replaces whole stacks.
 pub fn both_kinds(ids: &[NodeId]) -> Vec<(NodeId, bool)> {

@@ -20254,7 +20254,9 @@ One measurement makes at most 100,000 objects and anchors of brush art, counts t
 scale it measures them at, and looks at up to 400,000 objects for them. The brushed strokes past that, and those in
 an object with a 3D effect or Vector Halftone or in type measured by its glyphs, are measured by their width. Past
 that limit the size readouts are marked as approximate, `object.pushTogether` returns a `warning`, and
-`object.setBounds` sizes the object by the box measured in this way.
+`object.setBounds` with a `width` or `height` returns an error and changes nothing, also when only the new size
+passes it. With anchor points selected and `basis` `box`, only the size before the change is checked. Without a size
+the command moves the object by the box measured in this way.
 Preview Bounds uses the full stroke when the trimmed outline is empty. Character
 strokes and strokes in scaled symbols with nine-slice guides also keep their untrimmed measures. The preference is
 read each time a command measures, as Use

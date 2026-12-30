@@ -365,6 +365,66 @@ fn a_slice_in_a_moved_repeater_keeps_the_stroke_as_drawn() {
     }
 }
 
+/// The copies of a Repeater that samples colors are solid, so a slice of art with a contour gradient leaves
+/// out what the gradient paints past the outline. It is the slice of the same art in black, for copies as
+/// large as their source and for smaller ones.
+#[test]
+fn a_slice_in_a_repeater_that_samples_colors_leaves_out_the_paint_it_replaces() {
+    use crate::color::{Color, ContourDirection, ContourGradient, Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+
+    let ramp = Gradient::new(GradientKind::Contour, vec![GradientStop::new(0.0, Color::BLACK), GradientStop::new(1.0, Color::WHITE)]);
+    let contour = Some(ContourGradient { distance: 20.0, direction: ContourDirection::Outward, ..Default::default() });
+    let halo = Paint::Gradient(Box::new(GradientPaint { contour, ..GradientPaint::new(ramp) }));
+    let square = Rect::new(0.0, 0.0, 100.0, 100.0);
+    let path = |fill: &Paint| {
+        let mut n = Node::clone(&sliced(101, square, 0.0));
+        n.appearance = Appearance::basic(fill.clone(), Paint::None, 0.0).into();
+        n
+    };
+    let compound = |fill: &Paint| {
+        let children = vec![sliced(101, square, 0.0)];
+        let mut n = Node::new(NodeId(110), NodeKind::Compound { children, rule: craft_geom::FillRule::default() });
+        n.appearance = Appearance::basic(fill.clone(), Paint::None, 0.0).into();
+        n
+    };
+    let slice = |source: Node, content: f64, samples: bool| {
+        let boundary = Arc::new(Node::path(NodeId(103), shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 200.0)), stroked(0.0)));
+        let mut spec = RepeatSpec::repeater(vec![Arc::new(source)], boundary);
+        let crate::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.content = content;
+        grid.clipped = false;
+        if samples {
+            grid.backdrop.colorizer = crate::repeater::BackdropMode::BackdropContent;
+        }
+        let slices = slices_in(Node::new(NodeId(100), NodeKind::Repeat(spec)));
+        let [(101, r)] = slices[..] else { panic!("one slice: {slices:?}") };
+        r
+    };
+    for content in [100.0, 50.0] {
+        for (what, [with_halo, black]) in
+            [("a path", [&halo, &Paint::solid(Color::BLACK)].map(path)), ("a compound", [&halo, &Paint::solid(Color::BLACK)].map(compound))]
+        {
+            let want = slice(black, content, true);
+            let own = slice(with_halo.clone(), content, false);
+            assert!(own.width() > want.width() + 10.0, "{what} at {content}%: its own paint reaches past the outline: {own:?}, {want:?}");
+            let sampled = slice(with_halo, content, true);
+            assert_slices(&format!("{what} at {content}%"), &[(101, sampled)], &[(101, [want.x0, want.y0, want.x1, want.y1])]);
+        }
+    }
+    // The boundary of a Repeater in the Repeater keeps its own paint.
+    let inner = || {
+        let source = Arc::new(Node::path(NodeId(104), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), stroked(0.0)));
+        let mut spec = RepeatSpec::repeater(vec![source], Arc::new(path(&halo)));
+        let crate::RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+        grid.clipped = false;
+        Node::new(NodeId(105), NodeKind::Repeat(spec))
+    };
+    let [own, sampled] = [false, true].map(|samples| slice(inner(), 100.0, samples));
+    assert_slices("a boundary", &[(101, sampled)], &[(101, [own.x0, own.y0, own.x1, own.y1])]);
+    let black = slice(path(&Paint::solid(Color::BLACK)), 100.0, true);
+    assert!(own.height() > black.height() + 10.0, "its paint reaches past the outline: {own:?}, {black:?}");
+}
+
 /// The slice of 101 in `source`, in an unclipped Repeater that scales its copies to `content` percent,
 /// and the box round the slices that each copy has by itself.
 fn slices_of_scaled_copies(source: &Node, content: f64) -> (Vec<(u64, Rect)>, Rect) {

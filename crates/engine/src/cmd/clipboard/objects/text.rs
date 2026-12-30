@@ -190,6 +190,7 @@ pub(super) fn story(w: &mut Writer<'_>, t: &TextObject, own: &mut Vec<&'static s
 
 /// Writes the shared story for the frames in `ids`. Returns `None` to keep their separate stories
 /// when a gradient is fitted to a frame's text or the format cannot carry all of the story's styles.
+/// What the unused story added is dropped then, and its room for gradient stops given back.
 pub(super) fn thread_story(w: &mut Writer<'_>, ids: &[vectorcraft_doc::NodeId]) -> Option<co::Story> {
     let frames: Vec<_> = ids.iter().map(|id| crate::cmd::threads::text_of(&w.doc, *id)).collect::<Option<_>>()?;
     let mut first = (**frames.first()?).clone();
@@ -198,9 +199,14 @@ pub(super) fn thread_story(w: &mut Writer<'_>, ids: &[vectorcraft_doc::NodeId]) 
     }
     first.runs = vectorcraft_text::thread::story(&frames);
     first.set_paragraph_styles(vectorcraft_text::thread::story_paras(&frames, &[]));
+    let mark = w.mark();
     let mut own = Vec::new();
     let joined = story(w, &first, &mut own);
-    own.is_empty().then_some(joined)
+    if !own.is_empty() {
+        w.drop_since(mark);
+        return None;
+    }
+    Some(joined)
 }
 
 /// The box gradients fitted to the type are drawn in (its layout's bounds in text space), when a

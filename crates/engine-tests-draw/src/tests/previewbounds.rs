@@ -1367,6 +1367,34 @@ fn the_w_field_fits_a_group_whose_members_are_all_hidden_member_by_member() {
     assert!((v.width() - 200.0).abs() < 1e-6 && (v.x0 - 80.0).abs() < 1e-6, "{v:?}");
 }
 
+/// The dots of a scatter brush keep their size and their distance, so a larger line has more of them. A size at
+/// which they are too many to measure is refused and changes nothing, instead of being fitted to the line's
+/// stroke. A smaller one is taken.
+#[test]
+fn a_size_with_too_much_brush_art_to_measure_is_refused() {
+    let mut s = session();
+    let dot = NodeId(run(&mut s, "shape.rectangle", json!({"x": 0, "y": 500, "width": 1, "height": 1}))["id"].as_u64().unwrap());
+    run(&mut s, "paint.setStroke", json!({"none": true}));
+    run(&mut s, "select.set", json!({"ids": [dot.0]}));
+    let brush = run(&mut s, "brush.new", json!({"type": "scatter", "name": "Fine squares", "params": {"spacing": [100, 100]}}));
+    // 40 lines up and down, together about 4000 points long.
+    let mut zigzag = String::from("M100 100");
+    for i in 1..=40 {
+        zigzag += &format!(" L{} {}", 100.0 + 2.5 * f64::from(i), if i % 2 == 0 { 100 } else { 200 });
+    }
+    let line = NodeId(run(&mut s, "path.create", json!({"d": zigzag}))["id"].as_u64().unwrap());
+    run(&mut s, "select.set", json!({"ids": [line.0]}));
+    run(&mut s, "brush.apply", json!({"name": brush["name"]}));
+    preview(&mut s, true);
+    let before = s.doc().unwrap().doc.clone();
+    let refused = s.execute("object.setBounds", &json!({"width": 3000, "height": 3000, "reference": 0, "strokes": false}));
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(Arc::ptr_eq(&before, &s.doc().unwrap().doc), "nothing changed");
+    run(&mut s, "object.setBounds", json!({"width": 150, "height": 150, "reference": 0, "strokes": false}));
+    let v = s.transform_bounds(&[line]).unwrap();
+    assert!((v.width() - 150.0).abs() < 1.0 && (v.height() - 150.0).abs() < 1.0, "{v:?}");
+}
+
 #[test]
 fn the_w_field_fits_a_hidden_nested_group_by_its_editing_bounds() {
     // A visible group holds only a hidden group of a shown 10 pt square at x = 100 and a hidden

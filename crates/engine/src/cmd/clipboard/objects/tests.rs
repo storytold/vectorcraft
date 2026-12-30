@@ -1268,6 +1268,77 @@ fn a_joined_story_without_room_for_its_gradient_stops_keeps_separate_stories() {
     assert!(editable_with_outlines(&payload), "room for {room} stops");
 }
 
+/// A joined story that turns out too large gives back the room that its first gradient took, so the next
+/// thread still gets its shared story.
+#[test]
+fn a_thread_that_cannot_be_joined_leaves_its_room_to_the_next() {
+    let (swatches, square) = gold_to_sky();
+    let frame = |id: u64, text: &str, size: f64, ramp: bool| {
+        let mut style = styled(size, Color::BLACK);
+        if ramp {
+            style.fill = square.appearance.items[0].paint().clone();
+        }
+        let mut t = TextObject::point(Point::ZERO, text, style);
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 90.0, 20.0)) };
+        text_node(id, t)
+    };
+    // The first thread has two gradients to convert, and the second has one.
+    let nodes = vec![frame(1, "one ", 12.0, true), frame(2, "two", 14.0, true), frame(3, "three ", 12.0, true), frame(4, "four", 14.0, false)];
+    let apart = Clipboard { nodes, swatches, ..Clipboard::default() };
+    let threaded = Clipboard { text_threads: vec![vec![NodeId(1), NodeId(2)], vec![NodeId(3), NodeId(4)]], ..apart.clone() };
+    let CoPaint::Gradient(ramp) = &to_objects(&apart).stories[0].runs[0].attrs.fill else { panic!("a gradient") };
+    let added = ramp.stops.len() - 2;
+    assert!(added > 0, "{:?}", ramp.stops);
+
+    let copy = |clip: &Clipboard, room: usize| {
+        let mut writer = super::write::Writer::new(clip, usize::MAX);
+        writer.stop_room = room;
+        writer.payload().expect("the frames are copied")
+    };
+    let complete = |payload: &Payload| payload.nodes.iter().all(|n| n.requires.is_empty() && !matches!(n.fallback, Some(Fallback::Image { .. })));
+    // The least room for the separate frames.
+    let (mut short, mut room) = (0, 1 << 14);
+    assert!(!complete(&copy(&apart, short)) && complete(&copy(&apart, room)));
+    while room - short > 1 {
+        let middle = usize::midpoint(short, room);
+        *(if complete(&copy(&apart, middle)) { &mut room } else { &mut short }) = middle;
+    }
+    let frames = |room: usize| copy(&threaded, room).stories.iter().map(|story| story.frames.len()).collect::<Vec<_>>();
+    assert_eq!(frames(room), [1, 1, 1, 1], "room for no story more");
+    assert_eq!(frames(room + added), [1, 1, 2], "room for one gradient more");
+    assert_eq!(frames(room + 3 * added), [2, 2], "room for all");
+}
+
+/// A gradient swatch without room for its stops is left out with the link to it. The object that uses it
+/// keeps its gradient.
+#[test]
+fn a_gradient_swatch_without_room_for_its_stops_is_left_out() {
+    let (mut swatches, mut square) = gold_to_sky();
+    let blend = square.appearance.items[0].paint().clone();
+    swatches.push(Swatch { name: "Blend".into(), paint: blend, global: false, spot: false });
+    let Paint::Gradient(g) = square.appearance.items[0].paint_mut() else { panic!("a gradient") };
+    g.swatch = Some("Blend".into());
+    let clip = Clipboard { nodes: vec![square], swatches, ..Clipboard::default() };
+    let gradient_of = |payload: &Payload| {
+        assert!(payload.nodes[0].requires.is_empty() && payload.nodes[0].fallback.is_none(), "{:?}", payload.nodes[0].requires);
+        let CoKind::Path(p) = &payload.nodes[0].kind else { panic!("{:?}", payload.nodes[0].kind) };
+        let [CoPaint::Gradient(g)] = p.fills.as_slice() else { panic!("{:?}", p.fills) };
+        g.clone()
+    };
+    let added = gradient_of(&to_objects(&clip)).stops.len() - 2;
+    for (room, linked) in [(2 * added, true), (2 * added - 1, false), (added, false)] {
+        let mut writer = super::write::Writer::new(&clip, usize::MAX);
+        writer.stop_room = room;
+        let payload = writer.payload().expect("the square is copied");
+        let shown = gradient_of(&payload);
+        assert_eq!(shown.stops.len(), added + 2, "room {room}");
+        let entry = payload.swatches.iter().position(|s| s.name == "Blend");
+        assert_eq!((shown.swatch.map(|id| id.0 as usize), entry.is_some()), (entry, linked), "room {room}");
+        let empty = payload.swatches.iter().filter(|s| matches!(s.paint, CoPaint::None)).count();
+        assert_eq!(empty, 0, "room {room}: no swatch is without a paint");
+    }
+}
+
 /// The objects that a placed document is copied as show its own spot inks printed over each other,
 /// though the clipboard has no swatches of theirs.
 #[test]

@@ -237,24 +237,33 @@ fn moving_the_guides_of_an_overprinting_symbol_moves_its_knockout_shape() {
 }
 
 /// Where an object keeps a translucent fill on the plate and loses its overprinting stroke, the fill knocks out what is
-/// below it once. The half of the stroke outside the fill hides the member below it, so the page shows there.
+/// below it once. The half of the stroke outside the fill hides the member below it, so the page shows there. So it is
+/// with a Transform effect on the object or on the fill, which only moves them, here by nothing.
 #[test]
 fn a_translucent_fill_beside_an_overprinting_stroke_without_ink_knocks_out_once() {
+    let transform = || vectorcraft_doc::Effect { id: "distort.transform".into(), params: serde_json::json!({}), visible: true };
     let look = Appearance::basic(Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 0.4)), yellow(), 4.0);
     let mut above = Node::path(NodeId(901), shapes::rectangle(Rect::new(10.0, 0.0, 100.0, 100.0)), look);
     above.appearance.fill_mut().unwrap().opacity = 0.5;
     above.appearance.stroke_mut().unwrap().overprint = true;
-    let mut group = over_a_member(blended(above, BlendMode::Multiply));
-    group.knockout = Knockout::On;
+    let (mut moved, mut moved_fill) = (above.clone(), above.clone());
+    moved.appearance.effects.push(transform());
+    moved_fill.appearance.fill_mut().unwrap().effects.push(transform());
     let plain = {
-        let mut group = group.clone();
-        Arc::make_mut(&mut group.children_mut().unwrap()[1]).appearance.stroke_mut().unwrap().paint = Paint::None;
+        let mut above = above.clone();
+        above.appearance.stroke_mut().unwrap().paint = Paint::None;
+        let mut group = over_a_member(blended(above, BlendMode::Multiply));
+        group.knockout = Knockout::On;
         black_over_a_member(&mut Renderer::new(), &over_inks(group))
     };
-    let d = over_inks(group);
-    assert_eq!(black_over_a_member(&mut Renderer::new(), &d), plain, "as without the stroke");
-    let stroke = proof::sample_plate(&mut Renderer::new(), &d, &proof::ProofSetup::default(), "Black", Point::new(9.0, 50.0)).unwrap().round();
-    assert!((49.0..=51.0).contains(&stroke), "the stroke shows the page: {stroke}");
+    for (what, above) in [("no effect", above), ("an effect on the object", moved), ("an effect on the fill", moved_fill)] {
+        let mut group = over_a_member(blended(above, BlendMode::Multiply));
+        group.knockout = Knockout::On;
+        let d = over_inks(group);
+        assert_eq!(black_over_a_member(&mut Renderer::new(), &d), plain, "{what}: as without the stroke");
+        let stroke = proof::sample_plate(&mut Renderer::new(), &d, &proof::ProofSetup::default(), "Black", Point::new(9.0, 50.0)).unwrap().round();
+        assert!((49.0..=51.0).contains(&stroke), "{what}: the stroke shows the page: {stroke}");
+    }
 }
 
 /// Build an instance whose symbol can lose paint in the preview.
@@ -272,6 +281,37 @@ fn prepare_black(d: &Document, kept: &mut Option<proof::Prepared>) -> Document {
     let proof = proof::ProofSetup { separations: Some(vec!["Black".into()]), ..Default::default() };
     let opts = RenderOptions { proof: Some(proof), ..Default::default() };
     proof::prepare(d, &opts, kept).into_owned()
+}
+
+/// An overprinting stroke without ink on the plate is hidden and still measured where an effect follows it: an Outline
+/// Stroke effect on the object or on its fill draws the outline of that stroke, and `strokeBounds` measures it. A
+/// Transform effect only moves it. The plate keeps what is below the object with each of them.
+#[test]
+fn an_inkless_stroke_that_an_effect_follows_is_only_measured() {
+    let cases = [("distort.transform", false, [false, false]), ("distort.twist", true, [true, false]), ("path.outlineStroke", false, [true, true])];
+    for (id, measures_strokes, keeps) in cases {
+        for (on_fill, keeps) in [false, true].into_iter().zip(keeps) {
+            let mut n = Node::path(NodeId(901), shapes::rectangle(Rect::new(10.0, 0.0, 100.0, 100.0)), Appearance::basic(yellow(), yellow(), 12.0));
+            n.appearance.stroke_mut().unwrap().overprint = true;
+            n.appearance.fill_mut().unwrap().overprint = true;
+            let effect =
+                vectorcraft_doc::Effect { id: id.into(), params: serde_json::json!({"strokeBounds": measures_strokes, "angle": 0}), visible: true };
+            if on_fill {
+                n.appearance.fill_mut().unwrap().effects.push(effect);
+            } else {
+                n.appearance.effects.push(effect);
+            }
+            let d = over_inks(blended(n, BlendMode::Multiply));
+            let shown = prepared_black(&d);
+            let look = &shown.layers[0].children().unwrap().last().unwrap().appearance;
+            let (fill, stroke) = (look.fill().unwrap(), look.stroke().unwrap());
+            let what = format!("{id}, on the fill: {on_fill}");
+            assert!(fill.paint.is_none(), "{what}");
+            assert_eq!((!stroke.paint.is_none(), !stroke.visible, stroke.measure_in_clip_fill), (keeps, keeps, keeps), "{what}");
+            let black = proof::sample_plate(&mut Renderer::new(), &d, &proof::ProofSetup::default(), "Black", Point::new(13.0, 50.0));
+            assert_eq!(black.unwrap().round(), 50.0, "{what}: the ink below the stroke");
+        }
+    }
 }
 
 /// The extra shape, if preparation wrapped this object.

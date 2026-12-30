@@ -6,10 +6,11 @@ use std::sync::Arc;
 use craft_geom::{Affine, Rect, Vec2};
 
 use crate::brush_room::Reshaping;
+use crate::color::{Color, Paint};
 use crate::image_quad::max_stretch;
 use crate::live::{EnvelopeMap, envelope_part_box, geometric_with_drawn_envelopes, max_outset_enveloped, max_outset_reshaped};
-use crate::pattern::{CopySpan, art_size, keeps_axes, most_turned_excess, only_moves};
-use crate::{Node, NodeKind, RepeatSpec, SymbolBoxes, owns_members_appearance};
+use crate::pattern::{CopySpan, art_size, color_repeat_copy, in_one_color, keeps_axes, most_turned_excess, only_moves};
+use crate::{Node, NodeId, NodeKind, RepeatSpec, SymbolBoxes, owns_members_appearance};
 
 /// The most size ([`art_size`]) of the copies that are made to measure one slice. Copies past it are
 /// measured by the turned box of their art, grown to cover any new layout.
@@ -41,6 +42,11 @@ impl<'a> Around<'a> {
     /// Can the node draw its children somewhere else than where they are?
     fn moves_children(&self) -> bool {
         matches!(self.node.kind, NodeKind::Envelope { .. } | NodeKind::Repeat(_))
+    }
+
+    /// Is the node a Repeater whose copies of the measured child have one sampled color?
+    fn samples_colors(&self) -> bool {
+        matches!(&self.node.kind, NodeKind::Repeat(r) if r.samples_colors() && self.child < r.repeated().len())
     }
 
     /// The copies of Repeat `r`, which is the node's.
@@ -333,27 +339,47 @@ fn own_reach(n: &Arc<Node>, around: &[Around], symbols: &SymbolBoxes) -> f64 {
     max_outset_reshaped(nodes, Some(symbols), turned, reshaped)
 }
 
+/// Does a Repeater of `around`, outermost first, give what is in all of them one sampled color? A Repeater
+/// gives it to the copies of a Repeater in it, and the boundary of that one keeps its own paint.
+fn repaints(around: &[Around]) -> bool {
+    let in_boundary = |a: &Around| matches!(&a.node.kind, NodeKind::Repeat(r) if a.child >= r.repeated().len());
+    around.iter().rev().take_while(|a| !in_boundary(a)).any(Around::samples_colors)
+}
+
 /// The visual box of `n` as the objects `around` it, outermost first, draw it: painted by the
 /// outermost compound path or compound shape it is in, where the envelopes it is in put it, and in
 /// every copy of the Repeats it is in. A clipped Repeater is measured against the box of its clip
 /// outline, which takes the copies of a Repeat in it as one box. When the boundary's effects reshape
 /// the copies after placement, the whole distorted Repeat's box conservatively measures each source,
 /// with its stroke reach unchanged. In an envelope, and in a Repeat that turns, scales or flips it,
-/// the strokes reach as far on every side as they can on any ([`crate::Appearance::outset`]). `None`
-/// when nothing of `n` is drawn.
+/// the strokes reach as far on every side as they can on any ([`crate::Appearance::outset`]). The art in
+/// a Repeater that samples colors is measured with the solid paint that its copies have ([`repaints`]).
+/// `None` when nothing of `n` is drawn.
 pub(super) fn drawn_box(n: &Arc<Node>, around: &[Around], symbols: &SymbolBoxes) -> Option<Rect> {
     let owner = around.iter().enumerate().find(|(_, a)| owns_members_appearance(a.node)).map(|(at, a)| (at, a.node));
     let measure = Measure { symbols, left: Cell::new(MAX_COPIED_SIZE) };
+    // Only the paint changes. The layout stays that of the art as it is.
+    let look = owner.map(|(at, owner)| {
+        // The members of the owner are left out: only its appearance is used.
+        let mut look = Node::group(NodeId(0), vec![]);
+        look.appearance = owner.appearance.clone();
+        if repaints(&around[..at]) {
+            color_repeat_copy(&mut look, &Paint::solid(Color::BLACK));
+        }
+        (at, look)
+    });
+    let sampled = (owner.is_none() && repaints(around)).then(|| in_one_color(std::slice::from_ref(n)));
+    let painted = sampled.as_ref().and_then(|art| art.first()).unwrap_or(n);
     if around.iter().all(|a| a.only_moves(symbols)) {
-        let art = match owner {
-            Some((_, owner)) => n.visual_bounds_painted_by(&owner.appearance, symbols),
-            None => n.visual_bounds_with(symbols),
+        let art = match &look {
+            Some((_, look)) => n.visual_bounds_painted_by(&look.appearance, symbols),
+            None => painted.visual_bounds_with(symbols),
         };
         return drawn_in(n, around, around.len(), 0.0, Some(Drawn::new(art?, 0.0)), &measure)?.bounds();
     }
-    let (painter, reach) = match owner {
-        Some((at, owner)) => (at, owner.appearance.outset()),
-        None => (around.len(), own_reach(n, around, symbols)),
+    let (painter, reach) = match &look {
+        Some((at, look)) => (*at, look.appearance.outset()),
+        None => (around.len(), own_reach(painted, around, symbols)),
     };
     drawn_in(n, around, painter, reach, None, &measure)?.bounds()
 }

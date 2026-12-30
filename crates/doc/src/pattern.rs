@@ -1209,7 +1209,7 @@ pub(crate) fn color_repeat_copy(node: &mut Node, color: &Paint) {
 
 /// `nodes` with every visible paint in solid black, as the copies of a Repeater that samples colors
 /// ([`RepeatSpec::samples_colors`]) have one color.
-fn in_one_color(nodes: &[Arc<Node>]) -> Vec<Arc<Node>> {
+pub(crate) fn in_one_color(nodes: &[Arc<Node>]) -> Vec<Arc<Node>> {
     in_solid_colors(nodes, &[Color::BLACK])
 }
 
