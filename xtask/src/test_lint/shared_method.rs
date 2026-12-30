@@ -451,6 +451,28 @@ const ROWS: &[Row] = &[
         ],
         older: &[Older { file: "crates/engine/src/cmd/place/document.rs", function: "with_placed_files_of", places: 1 }],
     },
+    Row {
+        // The modules below import the crate as `po`, and their child modules take the name from them.
+        calls: &[
+            "craft_pathops::area",
+            "vectorcraft_effects::addons::halftone::po::area",
+            "vectorcraft_effects::group::po::area",
+            "vectorcraft_engine::cmd::buildcmds::po::area",
+            "vectorcraft_engine::cmd::draw2::po::area",
+            "vectorcraft_engine::cmd::pathops::po::area",
+            "vectorcraft_engine::cmd::shaper::po::area",
+            "vectorcraft_flatten::po::area",
+            "vectorcraft_tools::builder::po::area",
+            "vectorcraft_tools::draw2::po::area",
+            "vectorcraft_tools::draw2::gesture::po::area",
+        ],
+        within: &["crates/", "apps/"],
+        tests: false,
+        instead: "`craft_pathops::try_area`, and decide what its error means here",
+        reason: "`area` gives 0 for a path it cannot measure, which looks like a path without an area",
+        keeps: &[],
+        older: &[],
+    },
 ];
 
 /// The keys that have only the color settings, because no plug-in changes what is kept under them or because the
@@ -1329,6 +1351,39 @@ mod tests {
         assert_eq!(told(FILE, own), [(0, ""); 0], "the encoders of single formats take no base or need one");
         assert_eq!(told("crates/engine/src/cmd/fileio/encode.rs", kept), [(0, ""); 0]);
         assert_eq!(told(FILE, kept), [(3, BASE)], "only the encoder of that name in its own file is kept");
+    }
+
+    /// `area` gives 0 for a path it cannot measure, so shipped code measures with `try_area`.
+    #[test]
+    fn an_area_that_hides_a_failure_is_reported() {
+        const FILE: &str = "crates/engine/src/cmd/cut.rs";
+        const DIRECT: &str = "craft_pathops::area";
+        let told = |path: &str, src: &str| -> Vec<(usize, &str)> {
+            let found = direct_calls(super::ROWS, path, src, &[]);
+            found.iter().map(|direct| (direct.line, direct.call)).collect()
+        };
+        for (path, import, code, call) in [
+            (FILE, "use craft_geom::FillRule;", "craft_pathops::area(p, RULE) > 0.0", DIRECT),
+            (FILE, "use craft_pathops as po;", "po::area(p, RULE) > 0.0", DIRECT),
+            (FILE, "use craft_pathops::{self as po, BoolOp};", "po::area(p, RULE) > 0.0", DIRECT),
+            (FILE, "use craft_pathops::{BoolOp, area};", "area(p, RULE) > 0.0", DIRECT),
+            (
+                "crates/engine/src/cmd/buildcmds/live_paint.rs",
+                "use super::{b, po};",
+                "po::area(p, RULE) > 0.0",
+                "vectorcraft_engine::cmd::buildcmds::po::area",
+            ),
+            ("crates/tools/src/builder/map.rs", "use super::*;", "po::area(p, RULE) > 0.0", "vectorcraft_tools::builder::po::area"),
+            ("crates/flatten/src/apply.rs", "use super::{Paint, po};", "po::area(p, RULE) > 0.0", "vectorcraft_flatten::po::area"),
+        ] {
+            let src = format!("{import}\nfn shows(p: &PathData) -> bool {{\n    {code}\n}}\n");
+            assert_eq!(told(path, &src), [(3, call)], "{src}");
+        }
+        let measured = "use craft_pathops as po;\nfn shows(p: &PathData) -> bool {\n    po::try_area(p, RULE).map_or(true, |area| area > 0.0)\n}\n";
+        assert_eq!(told(FILE, measured), [(0, ""); 0]);
+        let test =
+            "use craft_pathops as po;\n#[cfg(test)]\nmod tests {\n    fn filled(p: &PathData) -> f64 {\n        super::po::area(p, RULE)\n    }\n}\n";
+        assert_eq!(told(FILE, test), [(0, ""); 0], "a test that measures its own paths may use it");
     }
 
     #[test]

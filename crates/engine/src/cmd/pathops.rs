@@ -300,21 +300,26 @@ fn has_open_subpath_without_area(path: &PathData, rule: FillRule) -> bool {
         if sp.anchors.len() < 2 || (sp.anchors.len() == 2 && sp.anchors.iter().all(|a| a.h_in == a.p && a.h_out == a.p)) {
             return true;
         }
-        let mut closed = sp.clone();
-        closed.closed = true;
         // The signed-area test alone only holds for nonzero: evenodd can fill nothing where the
         // signed area is not zero (a contour traced twice).
-        !(rule == FillRule::NonZero && po::encloses_area(sp)) && po::area(&PathData::single(closed), rule) <= 0.0
+        !(rule == FillRule::NonZero && po::encloses_area(sp)) && fills_nothing(&PathData::single(sp.clone()), rule)
     })
 }
 
-/// The area `path` fills with its open subpaths closed, as the Shape Modes fill it.
-fn closed_area(path: &PathData, rule: FillRule) -> f64 {
-    let mut closed = path.clone();
-    for sp in &mut closed.subpaths {
-        sp.closed = true;
+/// Whether `path` fills no area with its open subpaths closed, as the Shape Modes fill it. A path with
+/// invalid coordinates fills nothing. One that cannot be measured for another reason, such as one that
+/// crosses itself too often, does not count as one that fills nothing.
+fn fills_nothing(path: &PathData, rule: FillRule) -> bool {
+    po::try_area(path, rule).map_or_else(|e| e == po::PathOpsError::NonFinite, |area| area <= 0.0)
+}
+
+/// Closes the open subpaths of `path`, a filled operand of Divide, so they keep their implicit closing edge:
+/// those with a signed area, those that fill an area under `rule`, such as one that crosses itself and whose
+/// signed area is zero, and those that are too complex to measure. A line without area stays an open cutter.
+fn close_filled(path: &mut PathData, rule: FillRule) {
+    for sub in path.subpaths.iter_mut().filter(|sp| !sp.closed) {
+        sub.closed = po::encloses_area(sub) || !fills_nothing(&PathData::single(sub.clone()), rule);
     }
-    po::area(&closed, rule)
 }
 
 /// The paint of `n`: that of its first character for type, or the type's own fills and strokes when
@@ -1959,11 +1964,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
                     st.appearance.items.retain(|i| !matches!(i, AppearanceItem::Stroke(_)));
                 }
                 if op == PathfinderOp::Divide && st.appearance.items.iter().any(|i| matches!(i, AppearanceItem::Fill(f) if !f.paint.is_none())) {
-                    // Filled open contours keep their implicit closing edge. A zero-area line
-                    // stays a cutter; normalised area also catches zero-signed-area self crossings.
-                    for sub in path.subpaths.iter_mut().filter(|sp| !sp.closed) {
-                        sub.closed = po::encloses_area(sub) || po::area(&PathData::single(sub.clone()), rule) > 0.0;
-                    }
+                    close_filled(&mut path, rule);
                 }
                 if let Some(clip) = clip {
                     (path, rule) = clipped(path, rule, clip, op == PathfinderOp::Divide, operand_precision)?;
@@ -2028,7 +2029,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
                         unite_sources.truncate(first_source);
                     }
                     let empty_line_group =
-                        keep_empty && parts.iter().all(|(_, p, r)| closed_area(p, *r) <= 0.0 && has_open_subpath_without_area(p, *r));
+                        keep_empty && parts.iter().all(|(_, p, r)| fills_nothing(p, *r) && has_open_subpath_without_area(p, *r));
                     let name = n.name.clone().or_else(|| parts.iter().find_map(|(l, ..)| l.name.clone()));
                     push(united, FillRule::NonZero, top, name, None, keep_empty, empty_line_group)?;
                 } else {
@@ -2087,7 +2088,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
                 let kept: Vec<po::Shape> = shapes
                     .iter()
                     .zip(&empty_line_groups)
-                    .filter(|(s, group)| !**group && (closed_area(&s.path, s.rule) > 0.0 || !has_open_subpath_without_area(&s.path, s.rule)))
+                    .filter(|(s, group)| !**group && (!fills_nothing(&s.path, s.rule) || !has_open_subpath_without_area(&s.path, s.rule)))
                     .map(|(s, _)| s.clone())
                     .collect();
                 kept.is_empty() || po::pathfinder_with(op, &kept, options.precision).iter().any(|r| !r.path.is_empty())
@@ -3885,6 +3886,36 @@ mod unite_tests {
         let united = NodeId(made["ids"][0].as_u64().unwrap());
         let (path, rule) = node_path(s.doc().unwrap().doc.node(united).unwrap()).unwrap();
         assert!((po::area(&path, rule).abs() - 400.0).abs() < 0.1);
+    }
+
+    /// An open path that crosses itself too often to be measured is not taken for a line, which fills nothing.
+    #[test]
+    fn an_open_path_too_complex_to_measure_does_not_count_as_one_without_area() {
+        // 2,200 lines across and 2,200 down in one path: 4,840,000 pairs of them can cross.
+        let (step, side) = (|i: u32| f64::from(i) * 0.25, |i: u32| 550.0 * f64::from(i % 2));
+        let across = (0..=2200).map(|i| Point::new(side(i), step(i)));
+        let down = (0..=2200).map(|i| Point::new(step(i), side(i)));
+        let open = |points: Vec<Point>| PathData::single(SubPath::polyline(&points, false));
+        let rule = FillRule::EvenOdd;
+        let tangle = open(across.chain(down).collect());
+        assert_eq!(po::try_area(&tangle, rule), Err(po::PathOpsError::TooComplex));
+        assert!(!fills_nothing(&tangle, rule) && !has_open_subpath_without_area(&tangle, rule));
+
+        let line = open([0.0, 5.0, 10.0].map(|x| Point::new(x, 0.0)).to_vec());
+        assert!(fills_nothing(&line, rule) && has_open_subpath_without_area(&line, rule));
+        let corner = open(vec![Point::new(0.0, 0.0), Point::new(10.0, 0.0), Point::new(10.0, 10.0)]);
+        assert!(!fills_nothing(&corner, rule) && !has_open_subpath_without_area(&corner, rule));
+
+        // Divide closes a filled path that has an area or cannot be measured, and cuts with the others.
+        let mut invalid = corner.clone();
+        invalid.subpaths[0].anchors[1].p.x = f64::NAN;
+        assert_eq!(po::try_area(&invalid, rule), Err(po::PathOpsError::NonFinite));
+        for (what, mut path, closed) in
+            [("a tangle", tangle, true), ("a corner", corner, true), ("a line", line, false), ("an invalid point", invalid, false)]
+        {
+            close_filled(&mut path, rule);
+            assert_eq!(path.subpaths[0].closed, closed, "{what}");
+        }
     }
 
     #[test]
