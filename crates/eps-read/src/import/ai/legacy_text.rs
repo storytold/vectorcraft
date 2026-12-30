@@ -1753,6 +1753,7 @@ impl Reader<'_> {
         } else {
             self.type_unclipped();
         }
+        self.note_unclipped_mask();
     }
 
     /// `TO`: the text object ends. Area type with several linked areas becomes one frame for each

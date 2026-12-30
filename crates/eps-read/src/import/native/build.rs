@@ -3059,25 +3059,28 @@ impl MemberArt<'_> {
 }
 
 /// The boxes that the `unread` objects can take page art in, with their ids: their own `bounds`, and their other
-/// boxes in `elsewhere` when they have no page art in their own.
+/// boxes in `elsewhere` when they have no page art in their own. `None` when finding that out takes more comparisons
+/// than `checks_left`.
 fn art_owners(
     unread: &[(NodeId, Vec<String>)],
     bounds: &[Option<Rect>],
     elsewhere: &[(NodeId, Rect)],
     art: &[PageArt],
     by_x: &[usize],
-) -> Vec<(NodeId, Rect)> {
+    checks_left: &mut usize,
+) -> Option<Vec<(NodeId, Rect)>> {
     let mut owners = vec![];
     let mut moved = BTreeSet::new();
+    let with_others: BTreeSet<NodeId> = elsewhere.iter().map(|(id, _)| *id).collect();
     for ((id, _), own) in unread.iter().zip(bounds) {
         let Some(own) = *own else { continue };
         owners.push((*id, own));
-        if page_art_bounds_in(own, art, by_x).next().is_none() {
+        if with_others.contains(id) && !finds_page_art(own, art, by_x, checks_left, |_| true)? {
             moved.insert(*id);
         }
     }
     owners.extend(elsewhere.iter().filter(|(id, _)| moved.contains(id)));
-    owners
+    Some(owners)
 }
 
 /// Is no page art in `area` inside one of `boxes`? Also false when the comparisons take more than
@@ -3171,15 +3174,19 @@ fn replace_objects(
     let mut lost_wraps = LostWraps::default();
     let mut checks_left = MAX_OWNER_CHECKS;
     let mut unfit_checks_left = MAX_OWNER_CHECKS;
-    let owners = if members.is_empty() { vec![] } else { art_owners(unread, &unread_bounds, elsewhere, &art, &by_x) };
     // The boxes with art that can stand in for the placed files of each group, by the group's id.
     let mut member_art: Vec<(NodeId, Vec<(NodeId, Rect)>)> = vec![];
-    let stand_ins = MemberArt { doc: &*doc, pages: &destination_pages, live: &live, art: &art, by_x: &by_x, owners: &owners };
-    for ((id, _), bounds) in unread.iter().zip(&unread_bounds) {
-        if let Some((boxes, bounds)) = members.get(id).zip(*bounds) {
-            let others = stand_ins.boxes(*id, bounds, boxes, &mut checks_left, &mut unfit_checks_left);
-            if !others.is_empty() {
-                member_art.push((*id, others));
+    // Without all the owners, art that another object can use could be taken: no group gets other boxes then.
+    if !members.is_empty()
+        && let Some(owners) = art_owners(unread, &unread_bounds, elsewhere, &art, &by_x, &mut checks_left)
+    {
+        let stand_ins = MemberArt { doc: &*doc, pages: &destination_pages, live: &live, art: &art, by_x: &by_x, owners: &owners };
+        for ((id, _), bounds) in unread.iter().zip(&unread_bounds) {
+            if let Some((boxes, bounds)) = members.get(id).zip(*bounds) {
+                let others = stand_ins.boxes(*id, bounds, boxes, &mut checks_left, &mut unfit_checks_left);
+                if !others.is_empty() {
+                    member_art.push((*id, others));
+                }
             }
         }
     }
@@ -8874,6 +8881,28 @@ mod candidate_tests {
         assert_eq!(stand_ins.boxes(id, bounds, &members, &mut checks_left, &mut unfit_checks_left), [(file_id, ELSEWHERE); 0]);
         unfit_checks_left = 0;
         assert_eq!(stand_ins.boxes(id, bounds, &members, &mut checks_left, &mut unfit_checks_left), [(file_id, ELSEWHERE)]);
+    }
+
+    /// Each piece of page art looked at for an unread object's own box takes one of the checks. When they run out, the
+    /// boxes that the objects can use aren't known, which isn't the same as no art in their own boxes. An object without
+    /// another box takes none.
+    #[test]
+    fn finding_the_boxes_of_unread_objects_spends_the_checks_for_page_art() {
+        let mut ids = Document::new(100.0, 100.0);
+        let [first, second, single] = [ids.alloc_id(), ids.alloc_id(), ids.alloc_id()];
+        // Two pieces in the width of the first object's box, both below it, and one in the second object's box.
+        let below = [50.0, 70.0].map(|y| Rect::new(10.0, y, 20.0, y + 10.0));
+        let page = page_of_squares(&[below[0], below[1], FILE]);
+        let (art, by_x) = page_art(&Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0)), &[Affine::IDENTITY]);
+        let unread = [first, second, single].map(|id| (id, vec!["placed files".to_string()]));
+        let bounds = [Some(SQUARE), Some(FILE), Some(below[0])];
+        let elsewhere = [(first, ELSEWHERE), (second, ELSEWHERE)];
+        let all = vec![(first, SQUARE), (second, FILE), (single, below[0]), (first, ELSEWHERE)];
+        for (mut checks, owners, left) in [(5, Some(all.clone()), 2), (3, Some(all), 0), (2, None, 0), (1, None, 0)] {
+            let given = checks;
+            assert_eq!(art_owners(&unread, &bounds, &elsewhere, &art, &by_x, &mut checks), owners, "{given} checks");
+            assert_eq!(checks, left, "{given} checks");
+        }
     }
 
     /// A group of two placed files without page art in its own box takes the art of their other boxes only when

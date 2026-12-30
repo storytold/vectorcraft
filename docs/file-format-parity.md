@@ -129,7 +129,7 @@ private editing data. VectorCraft:
   shows a placeholder until the file is found: a raster file, or a DCS file once it is read, is a linked image, and an EPS, PDF
   or `.ai` file is a placed document.
   A multi-layer mask (`Mb` … `Md` … `MB`) comes in as a clipping group in each layer it covers, each
-  clipped by a copy of the mask's path.
+  clipped by a copy of the mask's path. When the mask is type that does not clip, its objects stay whole, with a warning.
   An opacity mask's art of one shown object, other than a guide or a clipping path, opens as that object in the
   editing data of a `.ai`, EPS or PDF; other art opens in a group. Art in the mask that sets no paint of its
   own paints with the paint before the mask's dictionary, as the writer leaves out paint that doesn't change.

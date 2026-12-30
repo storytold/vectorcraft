@@ -1186,6 +1186,7 @@ impl<'a> Reader<'a> {
         }
         if type_masks.len() < mask_count {
             self.type_unclipped();
+            self.note_unclipped_mask();
         }
         if type_masks.is_empty() && paths.is_empty() {
             return Ok(false);
@@ -1798,6 +1799,7 @@ impl<'a> Reader<'a> {
         let shape = self.type_shape(kids, clips, hidden);
         if shape.is_none() {
             self.type_unclipped();
+            self.note_unclipped_mask();
             self.leave_type_unclipped(kids, clips);
         }
         shape

@@ -32965,6 +32965,51 @@ fn a_multi_layer_mask_clips_each_layer_it_covers() {
     assert_eq!(format!("{:?}", unflagged.doc.layers), format!("{:?}", r.doc.layers));
 }
 
+/// A multi-layer mask of type that doesn't clip masks nothing, with a warning: the objects of each layer stay as they are,
+/// and so does what follows `MB`. A clipping path before such type isn't the mask, and one after it is.
+#[test]
+fn a_multi_layer_mask_of_type_that_does_not_clip_leaves_its_objects_whole() {
+    const UNREAD_CMAP: &str = super::super::text::UNREAD_CMAP;
+    let clip = |cmap: &str, chars: &str| point_type("7 Tr", chars).replace("/_Helvetica", &format!("/_Test-W3-{cmap}"));
+    let (none, some, all) = (clip("GBT-H", "AB"), clip("GBT-EUC-H", "A\\326\\320"), clip("GBT-EUC-H", "AB"));
+    let path = clip_rect([40.0, 40.0, 120.0, 120.0], true);
+    let shown = point_type("0 Tr", "B");
+    let wraps = format!("*w\n{}*W\n", masked(15.0));
+    for (what, before, mask, warning, clips) in [
+        ("no characters read", "", none.clone(), Some(UNREAD_CMAP), false),
+        ("some characters read", "", some.clone(), Some(UNREAD_CMAP), false),
+        ("all characters read", "", all, None, true),
+        ("some in a compound path", "", format!("*u\n{some}*U\n"), Some(UNREAD_CMAP), false),
+        ("beside type to be shown", "", format!("*u\n{}{shown}*U\n", point_type("7 Tr", "A")), Some(MASK_NOT_CLIPPED), false),
+        ("around earlier wrap objects", wraps.as_str(), format!("*w\n{}*W\n", wrapped_area("7")), Some(MASK_NOT_CLIPPED), false),
+        ("after a clipping path", "", format!("{path}{none}"), Some(UNREAD_CMAP), false),
+        ("before a clipping path", "", format!("{none}{path}"), Some(UNREAD_CMAP), true),
+        ("in a clipping group after a path", "", format!("{path}*w\nq\n{some}Q\n*W\n"), Some(UNREAD_CMAP), true),
+        ("in a group with art after a path", "", format!("{path}*w\nu\n{some}{}U\n*W\n", masked(15.0)), Some(UNREAD_CMAP), true),
+        ("in hidden wraparound text after a path", "", format!("{path}1 Xw\n*w\n{some}*W\n0 Xw\n"), Some(UNREAD_CMAP), true),
+        ("in a group in a compound path", "", format!("*u\nu\n{some}U\n*U\n"), Some(UNREAD_CMAP), false),
+    ] {
+        let body =
+            format!("{}{before}Mb\n{mask}Md\n{}{END7}{}{}MB\n{}{END7}", begin7("A", 1), masked(20.0), begin7("B", 1), masked(30.0), masked(150.0));
+        let r = read7(&body);
+        let [a, b] = r.doc.layers.as_slice() else { panic!("{what}: {:?}", r.doc.layers) };
+        // The filled paths right in each layer, and the clipping groups right in the second.
+        let filled = |l: &Node| l.children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Path { clipping: false, .. })).count();
+        let groups = b.children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Group { clip: true, .. })).count();
+        let expected = if clips { (0, 1, 1) } else { (1, 2, 0) };
+        assert_eq!((filled(a), filled(b), groups), expected, "{what}: {:?}", r.doc.layers);
+        assert_eq!(r.warnings.iter().any(|w| w.contains("clipping group in each layer")), clips, "{what}: {:?}", r.warnings);
+        for loss in [UNREAD_CMAP, MASK_NOT_CLIPPED] {
+            assert_eq!(r.warnings.iter().any(|w| w == loss), warning == Some(loss), "{what}: {:?}", r.warnings);
+        }
+    }
+    // Type in a group of its own isn't the mask, nor is a mask without type: they need a clipping path.
+    for mask in [format!("u\n{none}U\n"), String::new()] {
+        let body = format!("{}Mb\n{mask}Md\n{}MB\n{END7}", begin7("A", 1), masked(20.0));
+        assert_eq!(read(mask_stream7(&body).as_bytes()).unwrap_err(), "a multi-layer mask needs one clipping path", "{mask}");
+    }
+}
+
 /// A layer that ends inside a multi-layer mask, its last object a plug-in group, keeps its own state
 /// block, and the group, which the mask's clipping group then holds, doesn't take it too.
 #[test]
