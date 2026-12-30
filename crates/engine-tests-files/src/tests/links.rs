@@ -3589,6 +3589,55 @@ fn preview_notes(s: &mut Session, p: &Value) -> usize {
     notes.iter().filter(|w| w.as_str().unwrap().contains("1 linked image output as its preview")).count()
 }
 
+/// SVG Tiny 1.2 has no opacity masks, so its export gives no note about a photo that only a mask
+/// shows, unless an effect on a group around the masked object draws it into an image.
+#[test]
+fn svg_tiny_notes_a_photo_in_an_opacity_mask_only_when_an_image_shows_it() {
+    let dir = Folder::new("export-tiny-mask-link");
+    let (photo, saved) = (dir.file("photo.png"), dir.file("art.vectorcraft"));
+    let svg = |profile: &str| json!({"format": "svg", "images": "embed", "profile": profile, "preserveEditing": false});
+    let blur = |s: &mut Session, id: Value| {
+        s.execute("effect.apply", &json!({"effect": "blur.radial", "params": {"amount": 4, "quality": "draft"}, "ids": [id]})).unwrap();
+    };
+    for (place_in, tiny_notes) in
+        [("layer", 0), ("blurred group", 1), ("symbol beside a blurred object", 0), ("hidden blurred symbol root", 1), ("unused blurred symbol", 0)]
+    {
+        write(&photo, &png(320, 160, RED));
+        let mut s = session();
+        let shown = super::rect(&mut s, 0.0, 0.0, 400.0, 300.0);
+        let mask = place(&mut s, &photo);
+        s.execute("transparency.makeOpacityMask", &json!({"ids": [shown.0, mask.0]})).unwrap();
+        let beside = super::rect(&mut s, 420.0, 0.0, 40.0, 40.0);
+        if matches!(place_in, "blurred group" | "hidden blurred symbol root") {
+            s.execute("select.set", &json!({"ids": [shown.0, beside.0]})).unwrap();
+            let group = s.execute("object.group", &json!({})).unwrap()["id"].clone();
+            blur(&mut s, group.clone());
+            if place_in == "hidden blurred symbol root" {
+                s.execute("symbol.new", &json!({"name": "Card", "ids": [group]})).unwrap();
+                let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+                std::sync::Arc::make_mut(&mut doc.symbols[0].art).visible = false;
+            }
+        } else if place_in != "layer" {
+            let card = s.execute("symbol.new", &json!({"name": "Card", "ids": [shown.0]})).unwrap()["id"].clone();
+            if place_in == "unused blurred symbol" {
+                s.execute("select.set", &json!({"ids": [card, beside.0]})).unwrap();
+                let group = s.execute("object.group", &json!({})).unwrap()["id"].clone();
+                blur(&mut s, group.clone());
+                s.execute("symbol.new", &json!({"name": "Unused", "ids": [group]})).unwrap();
+                s.execute("edit.clear", &json!({})).unwrap();
+                s.execute("symbol.place", &json!({"name": "Card", "x": 200, "y": 150})).unwrap();
+            } else {
+                blur(&mut s, json!(beside.0));
+            }
+        }
+        save(&mut s, &saved);
+        std::fs::remove_file(&photo).unwrap();
+        open(&mut s, &saved);
+        assert_eq!(preview_notes(&mut s, &svg("svg11")), 1, "SVG 1.1, {place_in}");
+        assert_eq!(preview_notes(&mut s, &svg("tiny12")), tiny_notes, "SVG Tiny 1.2, {place_in}");
+    }
+}
+
 /// A document moved to another folder with its linked photo: every export finds the photo by its
 /// relative path from the document.
 #[test]

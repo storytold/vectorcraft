@@ -3377,7 +3377,8 @@ for readers that skip `<style>`), `outlineText`, `images` (`embed` or `link`, wh
 pieces that use their original pixels and writes embedded or generated image data next to the SVG or returns it as
 `linked`; an image drawn more than once, by copies, pattern tiles, symbols or masks, is written once in the `<defs>`
 and drawn with `<use>`),
-`objectIds` (`layerNames`, `minimal`, `unique`), `decimals` (1–7), `minify`,
+`objectIds` (`layerNames`, `minimal`, `unique`; with `minimal` layers and sublayers have no names in the file, and open
+again as layers and sublayers, the layers named "Layer 1", "Layer 2" and so on), `decimals` (1–7), `minify`,
 `responsive`, `units` (`document`, `px`, `pt`, `mm`, `cm` or `in`: overrides the document unit for `width` and
 `height`; `document` follows the document unit, where a document in points writes bare numbers unless it was opened
 from an SVG whose root `width` is in `pt` (native saves keep this; with Preserve Editing, a point-sized root

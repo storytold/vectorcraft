@@ -1068,7 +1068,9 @@ fn saved_guides_follow_folded_destination_wrappers() {
         (r#"<g opacity="0.5"><rect x="30" width="5" height="5"/>"#, "</g>", false),
         (r#"<g style="mix-blend-mode:screen"><g style="mix-blend-mode:multiply">"#, "</g></g>", false),
         (r#"<g clip-path="url(#Clip)">"#, "</g>", false),
-        (r#"<g mask="url(#Mask)">"#, "</g>", false),
+        (r#"<g mask="url(#Mask)">"#, "</g>", true),
+        // A path that paints nothing imports as nothing.
+        (r#"<g mask="url(#Mask)"><rect width="50" height="50" fill="none"/>"#, "</g>", true),
         // The default object-bounds filter rejects an empty group before reservation.
         (r#"<g filter="url(#Blur)">"#, "</g>", false),
         // A user-space region keeps the empty child, so conversion can fold its wrapper.
@@ -1089,8 +1091,11 @@ fn saved_guides_follow_folded_destination_wrappers() {
         assert_eq!(destination.name.as_deref(), Some("Destination"));
         if first {
             assert!(!found.contains_key("Second"), "the later empty namesake is discarded");
-            assert!(vectorcraft_svg::import_within(&svg, &Default::default(), 5).is_ok(), "folded wrappers do not use the guide's budget");
-            assert!(matches!(vectorcraft_svg::import_within(&svg, &Default::default(), 4), Err(vectorcraft_svg::SvgError::TooLarge(4))));
+            // The art of the mask is an object too.
+            let budget = if open.contains("mask=") { 6 } else { 5 };
+            assert_eq!(destination.extras().mask.is_some(), budget == 6, "{open}");
+            assert!(vectorcraft_svg::import_within(&svg, &Default::default(), budget).is_ok(), "folded wrappers do not use the guide's budget");
+            assert!(matches!(vectorcraft_svg::import_within(&svg, &Default::default(), budget - 1), Err(vectorcraft_svg::SvgError::TooLarge(_))));
         }
     }
 }
