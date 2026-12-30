@@ -27014,6 +27014,10 @@ anchors than the art had, can be too much work. The reply then has the Text Wrap
 status bar shows it. After any other edit that releases a clip the warning is in `previewWarning`, and also in `warning` when the
 command has no warning of its own. These rules are VectorCraft's own.
 
+When `symbol.delete` deletes a symbol together with symbols nested in it, the 800 and the outline limit count the art that is left when
+all of their instances are expanded. One command makes at most 1,000,000 objects to measure that art. Past that, the limits count the
+nested instances as they are.
+
 `symbol.delete` also changes the art of other symbols, pattern tiles, brushes, graph designs and opacity masks that place the symbol. Area type
 there wraps again around the art that takes the place of an instance, and no longer around an instance that is deleted. The art
 that takes the place of an instance there loses its text wrap options under the same limit. When wrapping the type is

@@ -514,8 +514,9 @@ fn outer_painted(d: &Document, path: &[usize]) -> Option<(NodeId, bool)> {
 pub const PAINTED_OVER: &str =
     "A fill or stroke of a group around replaced objects can't become paths, so it paints the new shapes too and the art can look different";
 
-/// The editing layer of a dynamic symbol whose instances have appearance changes.
-fn edited_layer_with_overrides(d: &Document) -> Option<NodeId> {
+/// The editing layer of a dynamic symbol whose instances have appearance changes. The groups on it keep
+/// their own paint ([`before_targets`]).
+pub fn edited_layer_with_overrides(d: &Document) -> Option<NodeId> {
     let edit = d.symbol_edit.as_ref()?;
     if !d.symbols.iter().any(|s| s.name == edit.symbol && s.dynamic) {
         return None;

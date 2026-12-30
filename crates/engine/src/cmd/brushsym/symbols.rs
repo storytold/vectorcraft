@@ -13,16 +13,16 @@ use crate::cmd::expand::{LEFT_AS_THEY_ARE, before_breaking, report_left_because}
 use crate::cmd::object::check_shared_masks;
 use crate::cmd::repeater::same_stored_wrap_inputs;
 use crate::cmd::textwrap_results::{
-    append_warning, drop_unjoined_wraps, fit_made_wraps, note_dropped, settle_stored_wraps, warn_dropped, with_dropped,
+    append_warning, drop_unjoined_wraps_unless, fit_made_wraps, note_dropped, settle_stored_wraps, warn_dropped, with_dropped,
 };
 use crate::cmd::{edit::roots_in_paint_order, textwrap::WrapRefreshBudget};
 use vectorcraft_doc::{VariantBases, VariantLookup, live::max_generated};
-use vectorcraft_flatten::own_paint::{PAINTED_OVER, before_stored, before_targets_with_budget};
+use vectorcraft_flatten::own_paint::{PAINTED_OVER, before_stored, before_targets_with_budget, edited_layer_with_overrides};
 pub(crate) use vectorcraft_flatten::symbols::{
     InstanceClip, MAX_EXPAND_NODES, sampled_instance_stays_linked, sampling_makes_art, set_natural_size, stored_natural_size,
 };
-use vectorcraft_flatten::symbols::{expand_in_place, expanded_bound, expanded_instance, take_instance_wrap};
-use vectorcraft_flatten::wraps::{on_copy, runs_inside, stops_joining};
+use vectorcraft_flatten::symbols::{expand_in_place, expanded_bound, expanded_instance, take_nested_instance_wrap};
+use vectorcraft_flatten::wraps::{on_copy, pieces_join, runs_inside, set_wrap_alone, stops_joining};
 
 // ---------- symbols ----------
 
@@ -685,12 +685,15 @@ fn take_costs(left: &mut u64, mut costs: impl Iterator<Item = u64>) -> Result<()
 /// would make more than [`MAX_EXPAND_NODES`] objects, and when the art of one in an Intertwine
 /// group can't be intertwined, naming command `cmd`.
 fn break_links(d: &mut Document, ids: &[NodeId], cmd: &str) -> Result<Vec<(NodeId, NodeId)>> {
-    break_links_within(d, ids, &mut (MAX_EXPAND_NODES as u64), cmd)
+    break_links_within(d, ids, None, &mut (MAX_EXPAND_NODES as u64), cmd)
 }
 
+/// The symbols whose instances a command expands in the art of others too, and the copies that it measures.
+type Nested<'a> = (&'a [String], &'a mut Settled);
+
 /// Replace instance `id` with its art as [`break_links`] does. Returns the art's id, or `None` when
-/// `id` stays as it is.
-fn break_link(d: &mut Document, id: NodeId) -> Result<Option<NodeId>> {
+/// `id` stays as it is. The command expands the instances of `nested` in that art later.
+fn break_link(d: &mut Document, id: NodeId, nested: Option<Nested<'_>>) -> Result<Option<NodeId>> {
     let Some(inst) = d.node(id).cloned() else { return Ok(None) };
     let Some(mut art) = expanded_instance(d, &inst, false) else { return Ok(None) };
     let (par, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
@@ -699,7 +702,11 @@ fn break_link(d: &mut Document, id: NodeId) -> Result<Option<NodeId>> {
         art = with_own_look_inside(art, &inst);
         art.id = id;
     }
-    take_instance_wrap(&mut art, &inst);
+    take_nested_instance_wrap(&mut art, &inst, |art| {
+        let (names, settled) = nested?;
+        let convert = settled.converts(d, id);
+        settled.of(d, art, names, convert)
+    });
     art.visible &= inst.visible;
     art.locked |= inst.locked;
     let made = art.id;
@@ -709,13 +716,14 @@ fn break_link(d: &mut Document, id: NodeId) -> Result<Option<NodeId>> {
 }
 
 /// [`break_links`] for a command that may still make `left` objects, which the art made here is
-/// taken out of.
-fn break_links_within(d: &mut Document, ids: &[NodeId], left: &mut u64, cmd: &str) -> Result<Vec<(NodeId, NodeId)>> {
+/// taken out of, and that expands the instances of `nested` in that art later.
+fn break_links_within(d: &mut Document, ids: &[NodeId], mut nested: Option<Nested<'_>>, left: &mut u64, cmd: &str) -> Result<Vec<(NodeId, NodeId)>> {
     take_costs(left, ids.iter().filter_map(|id| d.node(*id)).map(|n| expanded_bound(d, n)))?;
     let mut out = vec![];
     d.keep_envelope_sources(ids, |d| -> Result<()> {
         for id in ids {
-            if let Some(art) = break_link(d, *id)? {
+            let nested = nested.as_mut().map(|(names, settled)| (*names, &mut **settled));
+            if let Some(art) = break_link(d, *id, nested)? {
                 out.push((*id, art));
             }
         }
@@ -742,7 +750,7 @@ pub(crate) fn expand_instances_under(d: &mut Document, roots: &[NodeId], kept: &
     d.keep_envelope_sources(&ids, |d| -> Result<bool> {
         let mut any = false;
         for &id in &ids {
-            any |= if in_edited_dynamic_art(d, id) { break_link(d, id)?.is_some() } else { expand_in_place(d, id)? };
+            any |= if in_edited_dynamic_art(d, id) { break_link(d, id, None)?.is_some() } else { expand_in_place(d, id)? };
         }
         if any {
             fit_made_wraps(&before, d, ids.iter().copied())?;
@@ -1213,11 +1221,19 @@ struct StoredWraps {
     unsettled: UnsettledMap,
     /// The variants whose art changed, each with whether its wrap objects or its area type did.
     variants: HashMap<String, bool>,
+    /// Measures the art on the layers too.
+    settled: Settled,
 }
 
 impl StoredWraps {
     fn new() -> Self {
-        Self { budget: WrapRefreshBudget::new(), earlier: HashMap::new(), unsettled: HashMap::new(), variants: HashMap::new() }
+        Self {
+            budget: WrapRefreshBudget::new(),
+            earlier: HashMap::new(),
+            unsettled: HashMap::new(),
+            variants: HashMap::new(),
+            settled: Settled::new(),
+        }
     }
 }
 
@@ -1304,7 +1320,8 @@ fn in_edited_dynamic_art(d: &Document, id: NodeId) -> bool {
 /// `n` itself goes. An instance whose art can't be placed stays. The art takes the instance's id, so
 /// what names the instance, such as an appearance change to it, follows to the art. A group whose pieces are
 /// then too many to join for its text wrap options loses them ([`stops_joining`]), unless it is a
-/// clipping path that clips to where its members overlap.
+/// clipping path that clips to where its members overlap or it can be joined once the instances in it
+/// that go are expanded too ([`Settled`]).
 fn without_instances(d: &mut Document, mut n: Node, take: &mut Take, is_clip: bool) -> Option<Node> {
     if !take.expand && instance_of(&n, take.names) {
         return None;
@@ -1323,7 +1340,7 @@ fn without_instances(d: &mut Document, mut n: Node, take: &mut Take, is_clip: bo
         if take.in_dynamic {
             art = with_own_look_inside(art, &n);
         }
-        take_instance_wrap(&mut art, &n);
+        take_nested_instance_wrap(&mut art, &n, |art| take.wraps.settled.of(d, art, take.names, !take.in_dynamic));
         art.visible &= n.visible;
         art.locked |= n.locked;
         art.id = n.id;
@@ -1343,13 +1360,97 @@ fn without_instances(d: &mut Document, mut n: Node, take: &mut Take, is_clip: bo
     }
     vectorcraft_doc::live::keep_envelope_source(&mut n, source);
     let clips_overlap = is_clip && n.clips_by_overlap();
-    if !clips_overlap && wrapped.is_some_and(|from| stops_joining(&from, &n)) {
+    if !clips_overlap && wrapped.is_some_and(|from| stops_joining(&from, &n)) && !take.wraps.settled.joins(d, &n, take.names, !take.in_dynamic) {
         n.extras_mut().wrap = None;
         note_dropped(true);
         take.rewrapped.push(n.id);
     }
     take.solid = solid;
     Some(n)
+}
+
+/// Copies of art with the nested instances that Delete Symbol expands in later rounds expanded already, to
+/// measure what type wraps around in the end.
+struct Settled {
+    /// The objects that all copies of one command can still make.
+    left: u64,
+    /// The document of the copies, without the layers.
+    scratch: Option<Document>,
+    /// The layer whose groups keep their own paint ([`edited_layer_with_overrides`]).
+    painted: Option<NodeId>,
+}
+
+impl Settled {
+    fn new() -> Self {
+        Self { left: MAX_EXPAND_NODES as u64, scratch: None, painted: None }
+    }
+
+    /// A copy of `n` with its instances of `names` expanded at every level. The objects keep their ids, and
+    /// the art of an instance has the text wrap options of the instance. `convert` makes paths of the own
+    /// paint of the groups around the instances ([`before_stored`]). `None` when `n` holds no such instance,
+    /// and when the copies would make too many objects or take more than [`MAX_DELETE_ROUNDS`] rounds.
+    fn of(&mut self, d: &Document, n: &Node, names: &[String], convert: bool) -> Option<Node> {
+        if self.left == 0 || !places_any(n, names) {
+            return None;
+        }
+        let scratch = self.scratch.get_or_insert_with(|| {
+            let mut scratch = d.clone();
+            scratch.layers.clear();
+            scratch
+        });
+        scratch.raise_next_id(d.peek_next_id());
+        let left = &mut self.left;
+        let mut n = n.clone();
+        on_copy(|| {
+            for _ in 0..=MAX_DELETE_ROUNDS {
+                if convert {
+                    let limit = (*left).min(max_generated() as u64) as usize;
+                    let before = n.count_with_masks();
+                    before_stored(scratch, &mut n, &|c| instance_of(c, names), true, limit);
+                    *left = left.saturating_sub(n.count_with_masks().saturating_sub(before) as u64);
+                }
+                if !expand_level(scratch, &mut n, names, left)? {
+                    return Some(n);
+                }
+            }
+            None
+        })
+    }
+
+    /// Whether type can run into, or inside, the joined area of the copy of `n` that [`Self::of`] gives.
+    fn joins(&mut self, d: &Document, n: &Node, names: &[String], convert: bool) -> bool {
+        self.of(d, n, names, convert).is_some_and(|n| pieces_join(&n))
+    }
+
+    /// Whether the own paint of the groups around object `id` on the layers of `d` becomes paths.
+    fn converts(&self, d: &Document, id: NodeId) -> bool {
+        self.painted.is_none_or(|layer| !d.ancestry(id).is_some_and(|around| around.contains(&layer)))
+    }
+}
+
+/// Expand one level of the instances of `names` in `n` for [`Settled::of`], but not those in opacity masks.
+/// Returns whether it expanded any, or `None` when they would make more than `left` objects.
+fn expand_level(d: &mut Document, n: &mut Node, names: &[String], left: &mut u64) -> Option<bool> {
+    if instance_of(n, names) {
+        let Some(rest) = left.checked_sub(expanded_bound(d, n)) else {
+            *left = 0;
+            return None;
+        };
+        *left = rest;
+        let Some(mut art) = expanded_instance(d, n) else { return Some(false) };
+        // `d` has no layers to find the role of the instance in.
+        art.set_clipping_path(n.is_clipping_path());
+        set_wrap_alone(&mut art, n.extras().wrap);
+        art.visible &= n.visible;
+        art.id = n.id;
+        *n = art;
+        return Some(true);
+    }
+    let mut any = false;
+    for c in n.children_mut().into_iter().flatten().filter(|c| places_any(c, names)) {
+        any |= expand_level(d, Arc::make_mut(c), names, left)?;
+    }
+    Some(any)
 }
 
 /// How many levels of nested instances Delete Symbol expands before it gives up.
@@ -1399,9 +1500,15 @@ fn take_instances(
             painted_over |= !before_targets_with_budget(d, &inst, &mut paint_left)?.is_empty();
             left -= (limit - paint_left) as u64;
             let round = d.clone();
-            let art: Vec<NodeId> = break_links_within(d, &inst, &mut left, cmd)?.into_iter().map(|(_, art)| art).collect();
-            // A later round can put more pieces in a group that an earlier one made.
-            let unjoined = drop_unjoined_wraps(&round, d, &art);
+            let settled = &mut wraps.settled;
+            settled.painted = edited_layer_with_overrides(d);
+            let made_here = break_links_within(d, &inst, Some((names, &mut *settled)), &mut left, cmd)?;
+            let art: Vec<NodeId> = made_here.into_iter().map(|(_, art)| art).collect();
+            // A later round can put more pieces in a group that an earlier one made, or leave fewer in it.
+            let unjoined = drop_unjoined_wraps_unless(&round, d, &art, |d, n| {
+                let convert = settled.converts(d, n.id);
+                settled.joins(d, n, names, convert)
+            });
             made.extend(art);
             made.extend(unjoined);
         } else {
@@ -2836,6 +2943,34 @@ mod tests {
             let mut found = 0;
             d.node(id).unwrap().walk(&mut |n| found += usize::from(n.extras().raised_copy));
             assert_eq!(found, marks, "in a compound shape: {compound}");
+        }
+    }
+
+    /// The copies that Delete Symbol measures have the art of each instance under the id of the instance, and
+    /// as the clipping path that it is. One command makes them of a set number of objects. After that it
+    /// makes none.
+    #[test]
+    fn measured_copies_expand_instances_until_the_objects_run_out() {
+        let names = ["Dot".to_string()];
+        let mut d = Document::new(100.0, 100.0);
+        let square = craft_geom::shapes::rectangle(craft_geom::Rect::new(-5.0, -5.0, 5.0, 5.0));
+        let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        d.symbols.push(Symbol { name: "Dot".into(), dynamic: false, art: Arc::new(Node::path(NodeId(900), square, look)) });
+        let mut clip = Arc::unwrap_or_clone(instance(901));
+        clip.set_clipping_path(true);
+        let mut group = Node::group(NodeId(903), vec![instance(902), Arc::new(clip)]);
+        group.set_clips(true);
+        // Each instance counts one for its art and one for a possible group around it.
+        for (left, copies) in [(3, 0), (4, 1), (9, 2)] {
+            let mut settled = Settled { left, ..Settled::new() };
+            let mut made = 0;
+            while let Some(copy) = settled.of(&d, &group, &names, true) {
+                made += 1;
+                let found: Vec<_> = copy.children().unwrap().iter().map(|n| (n.id.0, n.path_data().is_some(), n.is_clipping_path())).collect();
+                assert_eq!(found, [(902, true, false), (901, true, true)]);
+            }
+            assert_eq!(made, copies, "{left} objects");
+            assert_eq!(settled.left, 0, "{left} objects");
         }
     }
 

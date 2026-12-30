@@ -157,6 +157,16 @@ fn on_a_layer(art: &Arc<Node>, taken: &HashSet<u64>, next_id: u64) -> Document {
 /// had the same options in `before` and could be joined for them there, and now have too many pieces
 /// ([`stops_joining`]). Notes the loss ([`note_dropped`]) and returns the ids that lose their options.
 pub(super) fn drop_unjoined_wraps(before: &Document, d: &mut Document, ids: &[NodeId]) -> Vec<NodeId> {
+    drop_unjoined_wraps_unless(before, d, ids, |_, _| false)
+}
+
+/// [`drop_unjoined_wraps`] but for the objects that `keeps` picks.
+pub(super) fn drop_unjoined_wraps_unless(
+    before: &Document,
+    d: &mut Document,
+    ids: &[NodeId],
+    mut keeps: impl FnMut(&Document, &Node) -> bool,
+) -> Vec<NodeId> {
     let mut checked = HashSet::new();
     let mut unjoined = vec![];
     let mut check = |n: &Node| {
@@ -166,7 +176,7 @@ pub(super) fn drop_unjoined_wraps(before: &Document, d: &mut Document, ids: &[No
         let stops = |from: &Node| !std::ptr::eq(from, n) && from.extras().wrap == n.extras().wrap && stops_joining(from, n);
         // Files keep no clipping mark on a group, and [`stops_joining`] goes by the mark.
         let clips_overlap = || n.clips_by_overlap() && d.parent_of(n.id).and_then(|p| d.node(p)).is_some_and(|p| p.clips_by(n));
-        if before.node(n.id).is_some_and(stops) && !clips_overlap() {
+        if before.node(n.id).is_some_and(stops) && !clips_overlap() && !keeps(d, n) {
             unjoined.push(n.id);
         }
     };
@@ -1376,6 +1386,200 @@ mod tests {
             assert_eq!(units <= 800, kept, "{units}");
             assert_eq!(top_wraps(&s), [kept.then_some(wrap)], "{count}");
             assert_warns(&made, !kept, &format!("{count}"));
+        }
+    }
+
+    /// An instance of a new symbol named Outer, whose art is a group of `count` instances of the symbol Big, a
+    /// path of `triangles` triangles. The group has the options `own`. With `shared` it is in a group beside
+    /// another triangle with the same options.
+    fn outer_instance(d: &mut Document, [count, triangles]: [usize; 2], own: Option<TextWrap>, shared: bool) -> Node {
+        let art = filled(d, triangles);
+        let mut parts = vec![std::sync::Arc::new(instance_of(d, art))];
+        parts.extend((1..count).map(|_| std::sync::Arc::new(instance(d))));
+        let mut outer = Node::group(d.alloc_id(), parts);
+        outer.extras_mut().wrap = own;
+        if shared {
+            let mut single = filled(d, 1);
+            single.extras_mut().wrap = own;
+            outer = Node::group(d.alloc_id(), vec![std::sync::Arc::new(outer), std::sync::Arc::new(single)]);
+        }
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Outer".into(), dynamic: false, art: std::sync::Arc::new(outer) });
+        Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: craft_geom::Affine::IDENTITY })
+    }
+
+    /// An instance counts five anchors and subpaths, and the triangle that takes its place four. Deleting a
+    /// symbol with the one nested in it goes by the triangles, also where the nested instances are too many
+    /// to join before they expand.
+    #[test]
+    fn deleting_nested_symbols_measures_the_art_that_is_left() {
+        let wrap = TextWrap { offset: -2.0, invert: false };
+        for place in ["instance", "group", "symbol", "members"] {
+            for (count, kept) in [(170, true), (201, false)] {
+                let case = format!("{place}, {count}");
+                let mut s = Session::new();
+                run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+                insert(&mut s, |d| {
+                    let shared = place == "members";
+                    let mut n = outer_instance(d, [count, 1], shared.then_some(NEAR), shared);
+                    if matches!(place, "group" | "symbol") {
+                        n = Node::group(d.alloc_id(), vec![std::sync::Arc::new(filled(d, 1)), std::sync::Arc::new(n)]);
+                    }
+                    n.extras_mut().wrap = Some(wrap);
+                    if place != "symbol" {
+                        return n;
+                    }
+                    d.symbols.push(vectorcraft_doc::Symbol { name: "Host".into(), dynamic: false, art: std::sync::Arc::new(n) });
+                    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Host".into(), xf: craft_geom::Affine::IDENTITY })
+                });
+                let made = run(&mut s, "symbol.delete", json!({"names": ["Outer", "Big"]}));
+                let d = &s.doc().unwrap().doc;
+                let host = d.symbols.iter().find(|symbol| symbol.name == "Host").map(|symbol| &symbol.art);
+                let art = host.unwrap_or(&d.layers[0].children().unwrap()[0]);
+                let mut instances = 0;
+                art.walk(&mut |n| instances += usize::from(matches!(n.kind, NodeKind::SymbolInstance { .. })));
+                assert_eq!(instances, 0, "{case}");
+                assert_eq!(wrap_outline_units(art) <= 800, kept, "{case}");
+                let found: Vec<TextWrap> = wraps(art).into_iter().map(|(wrap, _)| wrap).collect();
+                let expected = match (place, kept) {
+                    ("members", true) => vec![wrap, wrap],
+                    ("members", false) => vec![NEAR, wrap],
+                    (_, true) => vec![wrap],
+                    (_, false) => vec![],
+                };
+                assert_eq!(found, expected, "{case}");
+                assert_warns(&made, !kept, &case);
+            }
+        }
+    }
+
+    /// The outline limit goes by the art that is left too, whether nested instances have a larger outline or a
+    /// smaller one. Art that cannot follow the options of the instance keeps those that it has in the symbol.
+    #[test]
+    fn deleting_nested_symbols_gives_options_that_the_art_left_can_have() {
+        let inside = TextWrap { offset: -2.0, invert: false };
+        let cases = [
+            ([MAX_TAKEN_WRAP / 5 + 1, 1], None, NEAR, Some(NEAR)),
+            ([1, MAX_TAKEN_WRAP / 4 + 1], None, NEAR, None),
+            ([2, 100], Some(NEAR), inside, Some(inside)),
+            ([2, 101], Some(NEAR), inside, Some(NEAR)),
+        ];
+        for ([count, triangles], own, wrap, expected) in cases {
+            let case = format!("{count} instances of {triangles} triangles");
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+            insert(&mut s, |d| {
+                let mut n = outer_instance(d, [count, triangles], own, false);
+                n.extras_mut().wrap = Some(wrap);
+                n
+            });
+            let made = run(&mut s, "symbol.delete", json!({"names": ["Outer", "Big"]}));
+            let top = s.doc().unwrap().doc.layers[0].children().unwrap()[0].clone();
+            assert_eq!(wrap_outline_units(&top), 4 * count * triangles, "{case}");
+            assert_eq!(top_wraps(&s), [expected], "{case}");
+            assert_warns(&made, expected != Some(wrap), &case);
+        }
+    }
+
+    /// Break Link keeps the options that the symbol's art has itself when it has too many pieces to join for
+    /// those of the instance. When both are the same, the art has none.
+    #[test]
+    fn symbol_art_with_its_own_options_keeps_them_when_it_cannot_follow_those_of_the_instance() {
+        let wrap = TextWrap { offset: -2.0, invert: false };
+        for (count, own, expected) in [(1, NEAR, Some(wrap)), (101, NEAR, Some(NEAR)), (1, wrap, Some(wrap)), (101, wrap, None)] {
+            let case = format!("{count}, {own:?}");
+            let mut s = Session::new();
+            run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+            let id = insert(&mut s, |d| {
+                let parts = [(); 2].map(|()| std::sync::Arc::new(filled(d, count)));
+                let mut art = Node::group(d.alloc_id(), parts.to_vec());
+                art.extras_mut().wrap = Some(own);
+                let mut n = instance_of(d, art);
+                n.extras_mut().wrap = Some(wrap);
+                n
+            });
+            run(&mut s, "select.set", json!({"ids": [id]}));
+            let made = run(&mut s, "symbol.breakLink", json!({}));
+            assert_eq!(top_wraps(&s), [expected], "{case}");
+            assert_warns(&made, count > 1, &case);
+        }
+    }
+
+    /// Type runs into one object of any size, and into the joined area of several only while they are small.
+    #[test]
+    fn one_large_piece_keeps_a_negative_offset_that_two_drop() {
+        let wrap = TextWrap { offset: -2.0, invert: false };
+        for (sizes, expected) in [(vec![300], Some(wrap)), (vec![150, 150], None)] {
+            let mut d = Document::new(600.0, 600.0);
+            let mut group = Node::group(d.alloc_id(), vec![std::sync::Arc::new(filled(&mut d, 1))]);
+            group.extras_mut().wrap = Some(wrap);
+            let layer = d.default_layer();
+            let id = d.insert(layer, 0, group).unwrap();
+            let before = d.clone();
+            let pieces = sizes.iter().map(|count| std::sync::Arc::new(filled(&mut d, *count))).collect();
+            *d.node_mut(id).unwrap().children_mut().unwrap() = pieces;
+            assert_eq!(wrap_outline_units(d.node(id).unwrap()), 1200);
+            let dropped = drop_unjoined_wraps(&before, &mut d, &[id]);
+            assert_eq!(dropped.is_empty(), expected.is_some(), "{sizes:?}");
+            assert_eq!(d.node(id).unwrap().extras().wrap, expected, "{sizes:?}");
+        }
+    }
+
+    /// Expand gives a group around the object more pieces: the art of its gradient or pattern fills, or the
+    /// paths of the group's own fill around a symbol instance. Past the size that can be joined, the group
+    /// loses a negative offset.
+    #[test]
+    fn a_group_drops_a_negative_offset_when_expand_adds_too_many_pieces_to_it() {
+        type Make = fn(&mut Document, usize) -> Node;
+        fn fills(d: &mut Document, count: usize, paint: vectorcraft_color::Paint) -> Node {
+            let mut n = filled(d, count);
+            n.appearance.set_fill(paint);
+            let fill = n.appearance.items[0].clone();
+            n.appearance.items = vec![fill; 4];
+            Node::group(d.alloc_id(), vec![std::sync::Arc::new(n)])
+        }
+        let gradients: Make = |d, count| {
+            let paint = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::default());
+            fills(d, count, vectorcraft_color::Paint::Gradient(Box::new(paint)))
+        };
+        let patterns: Make = |d, count| {
+            let tile = std::sync::Arc::new(filled(d, 1));
+            d.patterns.push(vectorcraft_doc::PatternDef {
+                tile: craft_geom::Rect::new(0.0, 0.0, 40.0, 40.0),
+                ..vectorcraft_doc::PatternDef::new("Triangles", vec![tile])
+            });
+            fills(d, count, vectorcraft_doc::pattern::pattern_paint("Triangles"))
+        };
+        let own_paint: Make = |d, count| {
+            let art = filled(d, count);
+            let parts = vec![std::sync::Arc::new(instance_of(d, art)), std::sync::Arc::new(filled(d, 1))];
+            let mut group = Node::group(d.alloc_id(), parts);
+            let black = vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK);
+            group.appearance = vectorcraft_doc::Appearance::basic(black, vectorcraft_color::Paint::None, 0.0).into();
+            group
+        };
+        let wrap = TextWrap { offset: -2.0, invert: false };
+        let fill = json!({"object": false, "stroke": false});
+        let object = json!({"fill": false, "stroke": false});
+        let cases: [(&str, &Value, Make, usize); _] =
+            [("gradient", &fill, gradients, 60), ("pattern", &fill, patterns, 60), ("own fill", &object, own_paint, 199)];
+        for (name, params, make, past) in cases {
+            for (count, kept) in [(1, true), (past, false)] {
+                let case = format!("{name}, {count}");
+                let mut s = Session::new();
+                run(&mut s, "file.new", json!({"width": 600, "height": 600}));
+                let id = insert(&mut s, |d| {
+                    let mut group = make(d, count);
+                    group.extras_mut().wrap = Some(wrap);
+                    group
+                });
+                let units = wrap_outline_units(&node(&s, id));
+                assert!(units <= 800, "{case}: {units}");
+                run(&mut s, "select.set", json!({"ids": [id]}));
+                let made = run(&mut s, "object.expand", params.clone());
+                assert_eq!(wrap_outline_units(&node(&s, id)) <= 800, kept, "{case}");
+                assert_eq!(top_wraps(&s), [kept.then_some(wrap)], "{case}");
+                assert_warns(&made, !kept, &case);
+            }
         }
     }
 
