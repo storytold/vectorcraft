@@ -1960,6 +1960,29 @@ pub(super) fn used_placed_art_with_brushes(doc: &Document) -> Vec<(String, Arc<N
     MaskBrushes::new(doc).used_placed_art(doc)
 }
 
+/// [`used_placed_art_with_brushes`], and the keys of the files whose art the brushes that strokes draw with show.
+pub(super) fn used_placed_art_and_brush_files(doc: &Document) -> (Vec<(String, Arc<Node>)>, BTreeSet<String>) {
+    let files = RefCell::new(BTreeSet::new());
+    if doc.placed_resource_documents().next().is_none() {
+        return (vec![], files.into_inner());
+    }
+    let brushes = MaskBrushes::new(doc);
+    // The brush tiles already searched, by their address.
+    let searched = RefCell::new(HashSet::new());
+    let used = doc.used_placed_art_with_brushes(|file, name| {
+        let art = brushes.named(file, name).map_or_else(Vec::new, |brush| brush.art());
+        let mut waiting: Vec<&Node> = art.iter().copied().filter(|n| searched.borrow_mut().insert(std::ptr::from_ref(*n))).collect();
+        while let Some(n) = waiting.pop() {
+            if let NodeKind::PlacedDocument(p) = &n.kind {
+                files.borrow_mut().insert(p.key.clone());
+            }
+            waiting.extend(n.children().into_iter().flatten().filter(|c| c.visible).map(|c| &**c));
+        }
+        art
+    });
+    (used, files.into_inner())
+}
+
 /// Add the names that the art of the brushes of `doc` and of the files placed in it uses to `taken`.
 pub(super) fn reserve_brush_names(doc: &Document, taken: &mut BTreeSet<String>) {
     for art in MaskBrushes::new(doc).art() {

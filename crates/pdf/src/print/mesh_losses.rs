@@ -6,7 +6,7 @@ use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_doc::inks::spot_color;
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind};
 
-use super::plates::{converted_spots, used_placed_art_with_brushes};
+use super::plates::{converted_spots, used_placed_art_and_brush_files};
 use super::tiles::drawn_patterns;
 use super::{OutputMode, PrintSettings, layout};
 
@@ -17,8 +17,9 @@ pub(crate) const MESH_INKS_LOST: &str = "expanded gradient meshes that mix a spo
 /// that mixes an ink with a plate of its own, and is without that ink: a piece in another color
 /// than the mesh gave it ([`vectorcraft_doc::MeshInks::of`]), or art made of such pieces
 /// ([`vectorcraft_doc::NodeExtras::mesh_ink_sources`]). Art outside the artboards that print and
-/// their bleed doesn't count. For In-RIP Separations, the writers report the paths themselves, and
-/// only other art counts here.
+/// their bleed doesn't count, except for a file in the art of a brush, which counts wherever a stroke
+/// draws with that brush. For In-RIP Separations, the writers report the paths themselves, and only
+/// other art counts here.
 pub(super) fn loses_mesh_inks(doc: &Document, set: &PrintSettings) -> bool {
     let converted = converted_spots(doc, set);
     let mut plated: BTreeSet<String> = doc.spot_ink_names().into_iter().filter(|name| !converted.contains(name)).collect();
@@ -29,10 +30,13 @@ pub(super) fn loses_mesh_inks(doc: &Document, set: &PrintSettings) -> bool {
         plated.insert(REGISTRATION.to_string());
     }
     let find = Losses { doc, plated, paths: set.output.mode == OutputMode::Separations };
-    let placed = used_placed_art_with_brushes(doc);
+    let (placed, in_brushes) = used_placed_art_and_brush_files(doc);
     let losing = find.definitions(&placed);
-    let objects = find.objects(&losing.names);
-    losing.brush_art || (!objects.is_empty() && layout::any_prints(doc, set, &objects))
+    if losing.iter().any(|(kind, key)| *kind == Definition::Placed && in_brushes.contains(key)) {
+        return true;
+    }
+    let objects = find.objects(&losing);
+    !objects.is_empty() && layout::any_prints(doc, set, &objects)
 }
 
 /// What an object draws by name or key.
@@ -46,13 +50,6 @@ enum Definition {
 /// The names of the definitions that art draws with.
 type Uses = BTreeSet<(Definition, String)>;
 
-/// The definitions whose art is without one of its inks.
-struct LosingDefinitions {
-    names: Uses,
-    /// So is the art of a file that no object draws by its key: a brush does.
-    brush_art: bool,
-}
-
 struct Losses<'a> {
     doc: &'a Document,
     /// The inks with a plate of their own.
@@ -64,14 +61,10 @@ struct Losses<'a> {
 impl<'a> Losses<'a> {
     /// The definitions of the document, and the art `placed` of its placed files, that are without one of their inks,
     /// themselves or in a definition that they draw with.
-    fn definitions(&self, placed: &[(String, std::sync::Arc<Node>)]) -> LosingDefinitions {
+    fn definitions(&self, placed: &[(String, std::sync::Arc<Node>)]) -> Uses {
         let mut names = Uses::new();
         let mut users: BTreeMap<(Definition, String), Vec<(Definition, String)>> = BTreeMap::new();
         let mut waiting = vec![];
-        let mut drawn = Uses::new();
-        for layer in self.doc.layers.iter().filter(|n| n.visible) {
-            self.art_loses(layer, &mut drawn);
-        }
         // An instance draws the art of its symbol whether or not the root of the art is shown.
         let symbols = self.doc.symbols.iter().map(|s| ((Definition::Symbol, s.name.clone()), vec![&*s.art]));
         let shown = |art: &'a [std::sync::Arc<Node>]| art.iter().filter(|n| n.visible).map(|n| &**n).collect();
@@ -88,7 +81,6 @@ impl<'a> Losses<'a> {
                 waiting.push(name.clone());
             }
             for used in uses {
-                drawn.insert(used.clone());
                 users.entry(used).or_default().push(name.clone());
             }
         }
@@ -97,8 +89,7 @@ impl<'a> Losses<'a> {
                 waiting.extend(users.get(&name).into_iter().flatten().cloned());
             }
         }
-        let brush_art = names.iter().any(|name| name.0 == Definition::Placed && !drawn.contains(name));
-        LosingDefinitions { names, brush_art }
+        names
     }
 
     /// The shown objects of the layers that are without one of their inks, themselves or in the definitions `losing` that
