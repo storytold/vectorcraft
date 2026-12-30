@@ -1164,14 +1164,17 @@ impl<'a> Reader<'a> {
         let space = self.space();
         self.note_brushes_kept();
         let pages = self.pages_in_doc();
-        // In the masks of the layers' art. Those in the art of symbols, patterns and brushes, which readers
-        // of their own read, aren't compared with the page, so no look is kept for the objects in them.
+        // Only masks in the layers' art keep looks for the page comparison. Masks in symbols,
+        // patterns and brushes are read by sub-readers.
         let in_mask = self.subreader_depth == 0 && self.in_mask();
         let containers_show = self.containers_show();
         let still = self.effects_still_scaled();
         let in_compound = self.in_compound();
-        // A part of a compound path on the layers: that path is compared with its parts' looks.
-        let is_part = !hidden && !in_mask && in_compound;
+        // The art of an opacity mask is on `%_` lines too.
+        let stands_for_part = in_compound && (!hidden || self.in_mask());
+        // Keep the parts' looks for the compound path. In masks compared with the page they are
+        // kept with the other mask objects' looks.
+        let is_part = stands_for_part && !in_mask;
         // An open object around this one that comes in as the page's art, for something in it that
         // isn't read: the drawn look can hold that ([`Reader::mark_unread`]).
         let unread_around = self.top_object().and_then(|i| self.frames.get(i)).is_some_and(|f| !f.unread.is_empty());
@@ -1338,10 +1341,9 @@ impl<'a> Reader<'a> {
         // object other than type or an image whose Transform makes copies is checked the same way, within
         // [`crate::import::ai::CopyChecks`]; with such a stroke, it takes a check of each kind for its
         // one comparison.
-        // In the art of an opacity mask, which the comparisons with the page show, all of these and the
-        // groups checked above wait until the layers are read: only then is it known whether the mask
-        // shows, and one that does takes of the page's share
-        // ([`crate::import::ai::envelope::WarpedType::settle_masked`]).
+        // In an opacity mask of the layers' art, all of these and the groups checked above wait until
+        // the layers are read. Only then is it known whether the mask shows. A mask that shows uses
+        // the page's share of the checks ([`crate::import::ai::envelope::WarpedType::settle_masked`]).
         // A stroke with a brush at settings of its own, a width that varies or art scaled
         // proportionately, one with an Art brush under effects, and one with another brush under Zig Zag or
         // Pucker & Bloat, is compared as the pieces its brush draws along the outline that the effects
@@ -1470,6 +1472,7 @@ impl<'a> Reader<'a> {
                 (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
             // A compound path with a style of its own isn't compared with the looks of its parts.
             self.masked_looks.remove(&object.id);
+            self.part_looks.remove(&object.id);
             let (copies, states) = ((&self.hidden_ids, &self.kept_type), (&self.own_states, &self.joined_hidden));
             if waits {
                 let look = waiting_look(&look, &object, (!hidden).then_some(copies), states, &self.masked_looks, &self.alpha_masked);
@@ -1477,7 +1480,8 @@ impl<'a> Reader<'a> {
             }
             style_drawn_envelope(&mut self.envelopes_drawn, &object);
             self.part_looks.extend(part_waits.then(|| {
-                let look = waiting_look(&look, &object, Some(copies), states, &std::collections::BTreeMap::new(), &self.alpha_masked);
+                let none_waiting = std::collections::BTreeMap::new();
+                let look = waiting_look(&look, &object, (!hidden).then_some(copies), states, &none_waiting, &self.alpha_masked);
                 (object.id, PartLook { look, boxes: left_out.into_iter().collect() })
             }));
             // Now the object itself, not a copy an enclosing look's `strip` would remove, and so is
@@ -1580,6 +1584,7 @@ impl<'a> Reader<'a> {
         look.name = name;
         super::perspective::take_plane(look, &object);
         take_object_mask(look, &object, &self.alpha_masked);
+        self.drawn_parts.extend(stands_for_part.then_some(look.id));
         if hidden {
             // One that stays in an opacity mask is counted already.
             if !look_stays {
@@ -3030,12 +3035,13 @@ pub fn compared_whole_in_mask(object: &Node) -> bool {
     makes_copies(object, &object.appearance) || moves_more(object, &object.appearance)
 }
 
-/// `look`, the drawn look of `object`, which came in with its appearance in a mask, as it can take the
-/// object's place ([`Reader::masked_looks`]): without the `copies` in it that are on `%_` lines, when it
-/// isn't itself, but with the text slots kept ([`strip`]), shown as `own` and `joined` say
-/// ([`show_look_members`], after [`hide_copies`]), and with the drawn looks in `waiting` of the objects in
-/// it back in their places. What it holds is taken off the room for such looks first ([`takes_room`]).
-/// `alpha_masked` has the images whose alpha channel is their opacity mask.
+/// `look`, the drawn look of `object`, as it can take the object's place in an opacity mask or a
+/// compound path ([`Reader::masked_looks`], [`Reader::part_looks`]). When the look itself is on `%_`
+/// lines, `copies` is `None`. Otherwise the look loses its copies on those lines and keeps its text slots
+/// ([`strip`]). The members are shown as `own` and `joined` say ([`show_look_members`], after
+/// [`hide_copies`]). The drawn looks in `waiting` go back in their objects' places. A look kept for
+/// the page comparison takes room first ([`takes_room`]). `alpha_masked` has the images whose alpha channel
+/// is their opacity mask.
 fn waiting_look(
     look: &Node,
     object: &Node,
@@ -7886,6 +7892,33 @@ mod tests {
             });
             assert_eq!(found, [[taken; 2], [true; 2]], "{id}");
         }
+    }
+
+    /// A compound path with an accepted style loses the look made from its members' looks.
+    #[test]
+    fn a_compound_paths_own_style_clears_its_parts_look() {
+        use crate::import::ai::style::{ArtStyle, StyleItem};
+        let red = Paint::solid(vectorcraft_color::Color::rgb(1.0, 0.0, 0.0));
+        let style = ArtStyle { plain: true, simple: true, items: vec![StyleItem::Fill(red.clone())], ..ArtStyle::default() };
+        let look = Node::group(NodeId(10), vec![square(11, red.clone())]);
+        let object = Node::new(NodeId(12), NodeKind::Compound { children: vec![square(13, Paint::None)], rule: FillRule::NonZero });
+        let id = object.id;
+        let name = "Red".to_owned();
+        let mut reader = Reader::new(&[]);
+        reader.open(Kind::Compound, false).unwrap();
+        reader.hidden_ids.insert(id);
+        reader.part_looks.insert(id, PartLook { look: look.clone(), boxes: vec![] });
+        reader.styles.insert(name.clone(), style);
+        reader.frames.last_mut().unwrap().children.extend([look, object]);
+        reader.set_after_object(true);
+
+        reader.style_marker(&[V::Num(1.0), V::Name(name)], false);
+
+        let children = &reader.frames.last().unwrap().children;
+        let [object] = children.as_slice() else { panic!("the style takes the drawn look's place") };
+        assert_eq!(object.id, id);
+        assert_eq!(object.appearance.fill().unwrap().paint, red);
+        assert!(!reader.part_looks.contains_key(&id));
     }
 
     /// An image draws no stroke, so an image with a brush in its art style keeps its drawn look.

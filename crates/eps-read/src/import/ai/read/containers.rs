@@ -74,7 +74,7 @@ pub(super) const MAX_RESHAPED_POINTS: usize = 1 << 22;
 const INCOMPLETE_EFFECT_POINTS: usize = MAX_RESHAPED_POINTS / 64;
 
 /// The transparency of an object that has none of its own.
-const NO_TRANSPARENCY: PartState = (1.0, BlendMode::Normal, false, false);
+pub(super) const NO_TRANSPARENCY: PartState = (1.0, BlendMode::Normal, false, false);
 
 /// The note for a text frame whose transparency can't be kept apart from its text's.
 pub(super) const FRAME_TRANSPARENCY: &str =
@@ -856,6 +856,9 @@ impl<'a> Reader<'a> {
         let on_hidden_lines = self.is_copy(&k);
         let parts = out.get_mut(start..).unwrap_or_default();
         self.pass_look(&k, parts);
+        if self.drawn_parts.remove(&k.id) {
+            self.drawn_parts.extend(parts.iter().map(|n| n.id));
+        }
         if on_hidden_lines {
             self.hidden_ids.extend(parts.iter().map(|n| n.id));
         }
@@ -1865,12 +1868,12 @@ impl<'a> Reader<'a> {
             self.forget_grouped_looks(&k, false);
             // The detached paint gets the group effects in paint_apart.
             self.pass_effects_of_mixed(&mut k, many_paths);
-            let gives_paint = |n: &Node| {
-                let paints = self.beside_paint(n, drawn_only, false);
+            let gives_paint = |reader: &Reader<'_>, n: &Node| {
+                let paints = reader.beside_paint(n, drawn_only, false);
                 let first_path = !shared_fill && !has_apart && (!any_paints || paints);
-                first_path || (shares_fill && self.beside_paint(n, drawn_only, true)) || (in_definition && paints)
+                first_path || (shares_fill && reader.beside_paint(n, drawn_only, true)) || (in_definition && paints)
             };
-            take_type(vec![k], &mut paths, &mut beside.under, &mut beside.over, &mut after_paths, &gives_paint);
+            take_type(self, vec![k], &mut paths, &mut beside.under, &mut beside.over, &mut after_paths, &gives_paint);
         }
         beside.rule = drawn_rule.or(hidden_rule).flatten();
         Ok((paths, beside))
@@ -2124,6 +2127,14 @@ impl<'a> Reader<'a> {
         // A symbol keeps the slots of a look's type that ungrouping would remove. Slots in
         // dropped opacity masks leave the symbol incomplete immediately.
         let mut slots = self.symbol_look_slots(&kids);
+        // Where the drawn look of a part is in its place, no live appearance of another part goes on it.
+        // The art of an opacity mask is on `%_` lines too.
+        let draws = !clipping && (!hidden || self.in_mask());
+        let beside_drawn = if draws && slots.is_empty() { self.parts_beside_drawn(&kids, gs, hidden) } else { None };
+        let drawn = match beside_drawn {
+            Some(drawn) if !self.in_mask() => return Ok((Some(drawn.node), None)),
+            drawn => drawn,
+        };
         // A group in a compound path (`*u u … U *U`) only holds its paths, and so does a compound path in one.
         self.note_ungrouped(&kids);
         let mut nested_paths = NestedPathEffects::new();
@@ -2173,9 +2184,10 @@ impl<'a> Reader<'a> {
         if let Some(children) = n.children_mut() {
             children.append(&mut slots);
         }
-        let n = match whole {
-            Some(whole) => self.compound_or_look(n, whole, clipping),
-            None => n,
+        let n = match (drawn, whole) {
+            (Some(drawn), _) => self.drawn_for_now(drawn, n),
+            (None, Some(whole)) => self.compound_or_look(n, whole, clipping),
+            (None, None) => n,
         };
         Ok((Some(n), painted))
     }
@@ -3286,7 +3298,7 @@ impl<'a> Reader<'a> {
     /// Note each object that [`Self::ungrouped_members`] or [`take_type`] takes out of a group of non-native art in `kids`
     /// as such art itself, since the group it is known by goes, and so the opacity mask's art of a group in
     /// it, as [`take_type`] keeps such a group for its type.
-    fn note_ungrouped(&mut self, kids: &[Node]) {
+    pub(super) fn note_ungrouped(&mut self, kids: &[Node]) {
         fn note(n: &Node, held: Option<&ForeignColors>, known: &mut HashMap<NodeId, Foreign>) {
             let own = match known.get(&n.id) {
                 Some(Foreign::Members(colors)) => Some(colors.clone()),
@@ -3311,7 +3323,7 @@ impl<'a> Reader<'a> {
 
     /// Note whether `member`, taken out of the compound path `compound` ([`Self::without_nested_compounds`]), is
     /// non-native art: all of it when all of the compound path is, and the paint a path gets from it when that is.
-    fn note_nested_paint(&mut self, compound: &Node, member: &Node) {
+    pub(super) fn note_nested_paint(&mut self, compound: &Node, member: &Node) {
         let is_path = matches!(member.kind, NodeKind::Path { .. });
         let whole = matches!(self.foreign_groups.get(&member.id), Some(Foreign::Whole(_)));
         match self.foreign_groups.get(&compound.id) {
@@ -3331,9 +3343,9 @@ impl<'a> Reader<'a> {
     }
 
     /// The compound path of `kids`, painted and made transparent as its subpaths say. `hidden`: it
-    /// is itself on `%_` lines. It paints its subpaths, so [`Self::take_parts_look`] takes the drawn looks
-    /// kept for them first.
-    fn compound(&mut self, mut kids: Vec<Node>, gs: &GState, hidden: bool) -> Option<Node> {
+    /// is itself on `%_` lines. Since it paints its subpaths, callers first take the drawn looks kept
+    /// for them with [`Self::take_parts_look`] or [`Self::parts_beside_drawn`].
+    pub(super) fn compound(&mut self, mut kids: Vec<Node>, gs: &GState, hidden: bool) -> Option<Node> {
         // The compound path's paint is its last path's (a gradient's instance wraps only
         // that one); the last painted one, should the last have none. A copy on `%_` lines isn't
         // drawn, so in a compound path that isn't on such lines itself its paint counts only when
@@ -6023,19 +6035,20 @@ fn only_paths(n: &Node) -> bool {
 /// Move `kids`, the members of a compound path that type doesn't clip with, to `paths`, and the type among them to `under`,
 /// or to `over` once `after_paths`: from the first path on that `gives_paint` holds for, the one whose paint the paths have.
 /// A plain group of type alone stays one. In place of one with other objects are its members, with its transparency and
-/// state.
+/// state. The paths taken out of a drawn look are still drawn parts.
 fn take_type(
+    reader: &mut Reader<'_>,
     kids: Vec<Node>,
     paths: &mut Vec<Node>,
     under: &mut Vec<Node>,
     over: &mut Vec<Node>,
     after_paths: &mut bool,
-    gives_paint: &dyn Fn(&Node) -> bool,
+    gives_paint: &dyn Fn(&Reader<'_>, &Node) -> bool,
 ) {
     for mut k in kids {
         match members_drawn(&k) {
             (0, _) => {
-                *after_paths |= gives_paint(&k);
+                *after_paths |= gives_paint(reader, &k);
                 paths.push(k);
             }
             (_, 0) if !*after_paths => under.push(k),
@@ -6046,9 +6059,13 @@ fn take_type(
                 let children = children.into_iter().map(Arc::unwrap_or_clone).collect();
                 let (was_after_paths, mut types, mut types_over) = (*after_paths, vec![], vec![]);
                 let start = paths.len();
-                take_type(children, paths, &mut types, &mut types_over, after_paths, gives_paint);
-                for path in paths.iter_mut().skip(start) {
+                take_type(reader, children, paths, &mut types, &mut types_over, after_paths, gives_paint);
+                let parts = &mut paths[start..];
+                for path in parts.iter_mut() {
                     take_transparency(path, look_of(&k));
+                }
+                if reader.drawn_parts.contains(&k.id) {
+                    reader.drawn_parts.extend(parts.iter().map(|n| n.id));
                 }
                 // Over the paths when any of the type is, so that no path covers it.
                 let to = if was_after_paths || !types_over.is_empty() { &mut *over } else { &mut *under };
@@ -6061,12 +6078,15 @@ fn take_type(
             _ => {
                 let children = k.children_mut().map(std::mem::take).unwrap_or_default();
                 let mut children: Vec<Node> = children.into_iter().map(Arc::unwrap_or_clone).collect();
+                if reader.drawn_parts.remove(&k.id) {
+                    reader.drawn_parts.extend(children.iter().map(|n| n.id));
+                }
                 for c in &mut children {
                     take_transparency(c, look_of(&k));
                     c.visible &= k.visible;
                     c.locked |= k.locked;
                 }
-                take_type(children, paths, under, over, after_paths, gives_paint);
+                take_type(reader, children, paths, under, over, after_paths, gives_paint);
             }
         }
     }
@@ -6241,7 +6261,7 @@ fn each_plain_part(n: &mut Node, f: &mut impl FnMut(&mut Node) -> bool) {
 
 /// Give `n`, taken out of an object, that object's transparency over its own: its opacity, blending mode, isolation and
 /// knockout shape.
-fn take_transparency(n: &mut Node, around: PartState) {
+pub(super) fn take_transparency(n: &mut Node, around: PartState) {
     (n.opacity, n.blend, n.isolate, n.knockout_shape) = with_transparency(look_of(n), around);
 }
 
@@ -8475,6 +8495,31 @@ mod tests {
         let (kids, _) = reader.with_grouped_clips(vec![art, clip_group(14, 15)], vec![]);
         let known = |n: &Node| matches!(reader.foreign_groups.get(&n.id), Some(Foreign::Whole(None)));
         assert_eq!(kids.iter().map(|n| (n.id.0, known(n))).collect::<Vec<_>>(), [(12, true), (13, true), (15, false)]);
+    }
+
+    #[test]
+    fn drawn_parts_stay_known_when_their_groups_are_taken_apart() {
+        let path = |id| Arc::new(Node::path(NodeId(id), PathData::default(), Default::default()));
+        let clip = Node::new(NodeId(2), NodeKind::Group { children: vec![path(3)], clip: true });
+        let group = Node::group(NodeId(1), vec![Arc::new(clip), path(4)]);
+        let mut reader = Reader::new(&[]);
+        reader.drawn_parts.insert(group.id);
+        let (mut kids, mut clips) = (vec![group], vec![]);
+        assert!(!reader.take_compound_members(&Kind::Compound, &mut kids, &mut clips));
+        assert_eq!(kids.iter().map(|n| n.id).collect::<Vec<_>>(), [NodeId(3), NodeId(4)]);
+        assert_eq!(reader.drawn_parts, HashSet::from([NodeId(3), NodeId(4)]));
+
+        for masked in [false, true] {
+            let mut reader = Reader::new(&[]);
+            let mut mixed = Node::group(NodeId(5), vec![path(6), Arc::new(mask_type(7))]);
+            if masked {
+                mixed.extras_mut().mask = Some(Box::new(OpacityMask::new(Node::clone(&path(8)), true)));
+            }
+            reader.drawn_parts.insert(mixed.id);
+            let (paths, _) = reader.beside_paths(vec![mixed], false).unwrap();
+            assert_eq!(paths.iter().map(|n| n.id).collect::<Vec<_>>(), [NodeId(6)]);
+            assert!(reader.drawn_parts.contains(&NodeId(6)));
+        }
     }
 
     #[test]
