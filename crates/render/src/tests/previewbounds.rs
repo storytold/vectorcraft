@@ -2036,6 +2036,25 @@ fn a_shadow_on_a_stroke_of_no_weight_gives_an_image_no_room() {
     assert!(near(measured, letters, 1.5), "type: {measured:?}, not {letters:?}");
 }
 
+/// A Rasterize with Create Clipping Mask on a group clips to the shapes of the members, and not to the
+/// box of an image that one of them places. This is the same in a blend step, where the group and its
+/// members all have the id 0.
+#[test]
+fn the_mask_of_a_step_groups_image_follows_the_shapes_of_its_members() {
+    let measured = [[1, 2, 3], [0, 0, 0]].map(|ids| {
+        let mut d = doc();
+        let moved = effect("distort.transform", json!({"moveH": 100}));
+        let mut placed = with(square(&mut d, 100.0, 100.0, 40.0), &[rasterize(true, false, 10.0), moved]);
+        let mut plain = square(&mut d, 100.0, 100.0, 40.0);
+        (placed.id, plain.id) = (NodeId(ids[1]), NodeId(ids[2]));
+        let step = with(Node::group(NodeId(ids[0]), vec![Arc::new(placed), Arc::new(plain)]), &[rasterize(false, true, 0.0)]);
+        effects::preview::bounds_in(&d.symbol_boxes(), &step, Affine::IDENTITY).unwrap()
+    });
+    // The image on white is 60 pt high, and the shapes are 40 pt high.
+    assert!(measured[0].height() < 50.0, "{measured:?}");
+    assert_eq!(measured[1], measured[0]);
+}
+
 /// A stroke of no weight with a Rasterize on white measures as the image it paints, over the box of
 /// the path. Create Clipping Mask clips the image to the stroke's empty outline, and a Rasterize
 /// without a background has nothing to draw.

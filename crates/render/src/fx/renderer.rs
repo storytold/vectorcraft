@@ -165,9 +165,9 @@ enum FxDraw {
 /// of its own where a `usize` has 32 bits.
 const _: () = assert!(effects::MAX_IMAGE_DRAWS <= 1 << (u32::BITS - PLACEMENT_SLOT_SHIFT));
 
-/// Is `n` an image, or the [`effects::placed_image_group`] of one, which has the image's id?
-fn paints_image(n: &Node) -> bool {
-    let holds = |c: &Arc<Node>| c.id == n.id && matches!(c.kind, NodeKind::Image(_));
+/// Is `n` an image, or the [`effects::placed_image_group`] of one, which the image is a piece of?
+pub(super) fn paints_image(n: &Node) -> bool {
+    let holds = |c: &Arc<Node>| effects::is_piece_of(n, c) && matches!(c.kind, NodeKind::Image(_));
     matches!(n.kind, NodeKind::Image(_)) || n.children().and_then(|c| c.first()).is_some_and(holds)
 }
 
@@ -1624,10 +1624,10 @@ impl Renderer {
         if !effects::draws_art_again(rfx) {
             return None;
         }
-        // The member of the group of a placed image has the id of the instance.
+        // The group of a placed image has the id of the instance, which is a piece of it.
         let staged = || {
-            let instance = self.fx_stage_instance?;
-            a.children()?.iter().find(|n| n.id == instance)
+            let members = a.children().filter(|_| self.fx_stage_instance == Some(a.id))?;
+            members.iter().find(|n| effects::is_piece_of(a, n))
         };
         Some(self.repeats_of(fx_instance_objects(symbols, a).or_else(|| fx_instance_objects(symbols, staged()?)).unwrap_or(0)))
     }

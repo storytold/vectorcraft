@@ -734,7 +734,7 @@ The rule does not find a raw string (`r"…"`), a message that the code makes wi
 
 ### Members told by an id
 
-`member-id` reads the code of `crates/effects` and `crates/render/src/fx` that ships. It reports a closure that compares the id of each member of an object with an id from outside: `members.iter().filter(|c| c.id == group.id)`. The art that an effect makes of an object has the id of that object, but every object that a live object makes, such as a step of a blend, has the id 0, and so does each object in it. The comparison is then true for all of the members. Use `is_own_paint_art` or `painted_clip_inner`, which also tell the art with the id 0. The rule does not report a function that has `NodeId(0)` in it.
+`member-id` reads the code of `crates/effects` and `crates/render/src/fx` that ships. It reports a closure that compares the id of each member of an object with an id from outside, whatever the name of that id is: `members.iter().filter(|c| c.id == group.id)`. The art that an effect makes of an object has the id of that object, but every object that a live object makes, such as a step of a blend, has the id 0, and so does each object in it. The comparison is then true for all of the members. Use `is_own_paint_art`, `painted_clip_inner` or `is_piece_of`, which also tell the art with the id 0. The rule does not report a function that has `NodeId(0)` in it or a closure in that function, nor an id that is written out.
 
 When the art always has an id of its own, write `// test-lint: allow member-id <reason>` on the line above.
 

@@ -3213,7 +3213,16 @@ pub(crate) fn solid_art_reporting(doc: Option<&Document>, n: &Node, build: Build
     let mut art = n.clone();
     art.kind = NodeKind::Group { children, clip: false };
     art.appearance = Appearance { effects: remaining, ..Default::default() }.into();
+    flag_solid_art(&mut art);
     Some(art)
+}
+
+/// Flag `art`, the group of what the 3D effects of an object draw, when the object has the id 0
+/// ([`vectorcraft_doc::NodeExtras::solid_art`]), for [`crate::reshape::ArtOf::group`].
+pub(crate) fn flag_solid_art(art: &mut Node) {
+    if art.id == NodeId(0) {
+        art.extras_mut().solid_art = true;
+    }
 }
 
 /// [`solid_art`] of group or layer `n`: its object-level 3D effect on its members together. The
@@ -3244,6 +3253,7 @@ pub(crate) fn built_group(n: &Node, index: usize, children: Vec<Arc<Node>>) -> N
         // Combined as the members of a compound shape, the faces would become one area without paint.
         extras.compound_shape = false;
     }
+    flag_solid_art(&mut art);
     art
 }
 

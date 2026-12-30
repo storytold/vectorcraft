@@ -458,7 +458,9 @@ pub(crate) fn copied_container_art(
     // Run the effects at `places` of `list` on `art`.
     let run = |art: &mut Node, places: &[usize], list: &[Effect]| {
         let fx: Vec<&Effect> = places.iter().filter_map(|&i| list.get(i)).collect();
-        reshape_leaves_apart(art, &fx, list, Budget::EFFECTS, (false, false), doc)
+        // Only art with the id 0 is asked what it is made of.
+        let of = if n.id == NodeId(0) { ArtOf::copies(source) } else { ArtOf::MEMBERS };
+        reshape_leaves_apart(art, &fx, list, Budget::EFFECTS, (false, false, of), doc)
     };
     let mut carry = run(&mut art, &places, &ran);
     // The fills and strokes of `n` run their geometry effects on what the later effects make of
@@ -7531,7 +7533,6 @@ fn as_art_carrying(
     (nodes, shown, reserve): (&SymbolNodes, &[String], Option<ReserveArtwork<'_>>),
     (apart, pieces, mut complete, paint): (bool, bool, Option<&mut bool>, OutlinePaint),
 ) -> Option<(Node, crate::Carry)> {
-    let is_type = matches!(n.kind, NodeKind::Text(_));
     if let Some(t) = copied_raster_at(n) {
         let checked = complete.is_some();
         let (whole, mut copied) = (Cell::new(true), true);
@@ -7602,6 +7603,7 @@ fn as_art_carrying(
                 e.embedded_profile = n.extras().embedded_profile;
                 e.image_quad = n.extras().image_quad.clone();
             }
+            flag_piece(&mut image);
             let clipped = || {
                 let mut clip = Node::path(n.id, frame.clone(), Appearance::default());
                 if let NodeKind::Path { clipping, .. } = &mut clip.kind {
@@ -7669,7 +7671,7 @@ fn as_art_carrying(
         &fx,
         &n.appearance.effects,
         Budget::EFFECTS,
-        (apart, has_copied_row_raster(n) || has_copied_image_rows(n), is_type),
+        (apart, has_copied_row_raster(n) || has_copied_image_rows(n), ArtOf::object(n)),
         paint_doc,
         complete.as_deref_mut(),
     );
@@ -7884,7 +7886,7 @@ fn copied_raster_art(
             let mut art = one_piece(&source);
             let rows = has_copied_row_raster(&source);
             let fx = geometry_effects(&source);
-            let flags = (apart, rows, false);
+            let flags = (apart, rows, ArtOf::object(&source));
             let carry = reshape_leaves_checked(&mut art, &fx, &source.appearance.effects, budget, flags, doc, check.as_mut().map(|(_, c)| &mut **c));
             if apart {
                 hoist_copies(&mut art);
@@ -7950,7 +7952,12 @@ fn copied_raster_art(
         }
     }
     let rows = has_copied_row_raster(n);
-    let carry = reshape_leaves_checked(&mut art, &later, &ran, budget, (apart, rows, is_type), doc, check.map(|(_, c)| c));
+    // The copies made here and those of the Transform effects before `t` are groups in one another.
+    let of = match ArtOf::object(n) {
+        ArtOf::Members(_) => ArtOf::Members(copying_splits(n)),
+        of => of,
+    };
+    let carry = reshape_leaves_checked(&mut art, &later, &ran, budget, (apart, rows, of), doc, check.map(|(_, c)| c));
     carry.hide_skipped(&mut ran);
     let outer = crate::raster::on_art(ran.get(t..).unwrap_or_default(), n.id.0);
     art.appearance.effects = with_adjustments(n.appearance.effects.get(..t).unwrap_or_default(), outer);
@@ -8111,6 +8118,7 @@ pub fn drawn_outer_effects<'a>(n: &'a Node, art: &Node) -> Cow<'a, [Effect]> {
 /// effects: the one piece that `n`'s own geometry effects reshape. Its fills that paint only some of its
 /// subpaths keep those ([`crate::geometry::start_parts`]) until [`split_parts`]. The art made of it takes
 /// `n`'s lock ([`dressed`]), so its copies are unlocked, and its attributes ([`with_attributes`]).
+/// [`is_piece_of`] finds the piece in it.
 fn one_piece(n: &Node) -> Node {
     let mut one = n.clone();
     drop_attributes(&mut one);
@@ -8121,7 +8129,23 @@ fn one_piece(n: &Node) -> Node {
     one.extras_mut().mask = None;
     one.appearance.effects.clear();
     crate::geometry::start_parts(&mut one);
+    flag_piece(&mut one);
     Node::group(n.id, vec![Arc::new(one)])
+}
+
+/// Flag `piece`, a member of the group that holds the art of one object, when the object has the id 0
+/// ([`vectorcraft_doc::NodeExtras::clip_apart`]), for [`is_piece_of`].
+fn flag_piece(piece: &mut Node) {
+    if piece.id == NodeId(0) {
+        piece.extras_mut().clip_apart = true;
+    }
+}
+
+/// Is `c`, a member of `group`, a piece of the one object that `group` holds the art of, such as an image
+/// in a [`placed_image_group`]? A piece has the id of the object, and so has `group`. The members of a
+/// group with the id 0 can have that id too, so there a flag tells the piece.
+pub fn is_piece_of(group: &Node, c: &Node) -> bool {
+    c.id == group.id && (c.id != NodeId(0) || c.extras().clip_apart)
 }
 
 /// Every path under `art` with a fill that keeps the subpaths it paints ([`one_piece`]), as a group of
@@ -8585,7 +8609,11 @@ fn draws_item(n: &Node, item: &AppearanceItem) -> bool {
 /// the object's own Transform effect copies, which each copy paints together.
 pub fn item_image_group(n: &Node) -> Option<Node> {
     let (around, pieces) = item_image_pieces(n)?;
-    let mut group = Node::group(n.id, pieces.finish()?);
+    let mut members = pieces.finish()?;
+    if n.id == NodeId(0) {
+        members.iter_mut().for_each(|piece| flag_piece(Arc::make_mut(piece)));
+    }
+    let mut group = Node::group(n.id, members);
     group.appearance.effects = around;
     Some(with_attributes(dressed_keeping_effects(group, n), n))
 }
@@ -9384,7 +9412,7 @@ pub(crate) fn only_path(mut art: Node) -> Option<Node> {
 pub(crate) fn reshape_path_alone(leaf: Node, fx: &[Effect], budget: Budget, doc: Option<&Document>) -> Option<Node> {
     let mut art = Node::group(leaf.id, vec![Arc::new(leaf)]);
     let listed: Vec<&Effect> = fx.iter().collect();
-    let carry = reshape_leaves_apart(&mut art, &listed, fx, budget, (false, false), doc);
+    let carry = reshape_leaves_apart(&mut art, &listed, fx, budget, (false, false, ArtOf::Object), doc);
     if carry.skipped() { None } else { only_path(art) }
 }
 
@@ -9401,7 +9429,8 @@ pub(crate) fn applied_own_effects(doc: Option<&Document>, n: &Node) -> Option<No
     }
     let fx = geometry_effects(n);
     let mut art = one_piece(n);
-    let carry = reshape_leaves_apart(&mut art, &fx, &n.appearance.effects, Budget::EFFECTS, (false, has_copied_row_raster(n)), doc);
+    let flags = (false, has_copied_row_raster(n), ArtOf::Object);
+    let carry = reshape_leaves_apart(&mut art, &fx, &n.appearance.effects, Budget::EFFECTS, flags, doc);
     transform_items(&mut art, doc);
     split_parts(&mut art, doc);
     let mut art = with_attributes(dressed(art, n), n);
@@ -9857,14 +9886,15 @@ pub(crate) fn geometry_effects(n: &Node) -> Vec<&Effect> {
 /// whose effect would pass what the others leave of it keeps its shape. The swatches and patterns
 /// that live-effect plug-ins painting their pieces name are looked up in `doc`, and a deferred one
 /// is listed by its index in `owner`, the effect list `fx` was taken from ([`reshape_leaves_apart`]).
-pub(crate) fn reshape_leaves(art: &mut Node, fx: &[&Effect], owner: &[Effect], doc: Option<&Document>) {
-    reshape_leaves_apart(art, fx, owner, Budget::EFFECTS, (false, false), doc);
+/// `of` is what `art` is made of.
+pub(crate) fn reshape_leaves(art: &mut Node, fx: &[&Effect], owner: &[Effect], of: ArtOf, doc: Option<&Document>) {
+    reshape_leaves_apart(art, fx, owner, Budget::EFFECTS, (false, false, of), doc);
 }
 
-/// [`reshape_leaves`] of `art`, plain paths that stand for `drawn`: each effect takes its reference
-/// box from `drawn`, which the effects before it reshaped the same way, on a budget of its own, or
-/// from `art` once those left nothing of `drawn`.
-pub(crate) fn reshape_leaves_as(art: &mut Node, mut drawn: Node, fx: &[&Effect], owner: &[Effect], doc: Option<&Document>) {
+/// [`reshape_leaves`] of `art`, plain paths that stand for `drawn`, the art `of` an object: each effect
+/// takes its reference box from `drawn`, which the effects before it reshaped the same way, on a budget
+/// of its own, or from `art` once those left nothing of `drawn`.
+pub(crate) fn reshape_leaves_as(art: &mut Node, mut drawn: Node, fx: &[&Effect], owner: &[Effect], mut of: ArtOf, doc: Option<&Document>) {
     let mut copy_whole = copies_whole(art);
     let mut used = art_cost(art);
     let max = Budget::EFFECTS.at_least(used);
@@ -9888,6 +9918,7 @@ pub(crate) fn reshape_leaves_as(art: &mut Node, mut drawn: Node, fx: &[&Effect],
             effect,
             apart: false,
             rows: false,
+            of: Cell::new(of),
             pieces: false,
             doc,
             wholes: &wholes,
@@ -9902,8 +9933,9 @@ pub(crate) fn reshape_leaves_as(art: &mut Node, mut drawn: Node, fx: &[&Effect],
             crate::note_incomplete_effect();
         }
         if i + 1 < fx.len() {
-            reshape_leaves(&mut drawn, &[e], &applied, doc);
+            reshape_leaves_carrying(&mut drawn, &[e], &applied, of, doc);
         }
+        of = step.of.get();
         if ran.kept
             && !ran.took
             && e.id == "distort.transform"
@@ -9917,14 +9949,14 @@ pub(crate) fn reshape_leaves_as(art: &mut Node, mut drawn: Node, fx: &[&Effect],
 
 /// [`reshape_leaves`], and how gradients that paint the art as a whole (a group's own fills and
 /// strokes) follow the effects ([`crate::Carry`]).
-pub(crate) fn reshape_leaves_carrying(art: &mut Node, fx: &[&Effect], owner: &[Effect], doc: Option<&Document>) -> crate::Carry {
-    reshape_leaves_apart(art, fx, owner, Budget::EFFECTS, (false, false), doc)
+pub(crate) fn reshape_leaves_carrying(art: &mut Node, fx: &[&Effect], owner: &[Effect], of: ArtOf, doc: Option<&Document>) -> crate::Carry {
+    reshape_leaves_apart(art, fx, owner, Budget::EFFECTS, (false, false, of), doc)
 }
 
 /// [`reshape_leaves_carrying`] whose paths keep to `budget` together, or to what they cost.
 #[cfg(test)]
 pub(crate) fn reshape_leaves_within(art: &mut Node, fx: &[&Effect], budget: Budget, doc: Option<&Document>) -> crate::Carry {
-    reshape_leaves_apart(art, fx, &[], budget, (false, false), doc)
+    reshape_leaves_apart(art, fx, &[], budget, (false, false, ArtOf::Object), doc)
 }
 
 /// `art`, the group of the one piece a path's copies are made from ([`outline_art_with`]), holding
@@ -9964,10 +9996,10 @@ fn reshape_leaves_apart(
     fx: &[&Effect],
     owner: &[Effect],
     budget: Budget,
-    (apart, rows): (bool, bool),
+    flags: (bool, bool, ArtOf),
     doc: Option<&Document>,
 ) -> crate::Carry {
-    reshape_leaves_checked(art, fx, owner, budget, (apart, rows, false), doc, None)
+    reshape_leaves_checked(art, fx, owner, budget, flags, doc, None)
 }
 
 /// Is `n`, in the outlines of type, the art of an inline graphic ([`placed_inline`]) or a symbol
@@ -10029,8 +10061,8 @@ fn each_inline_mut(n: &mut Node, f: &mut dyn FnMut(&mut Node)) {
 /// the art with its shape, makes fewer copies than it asks for, or cannot reshape a linked mask
 /// ([`Ran::complete`]), and sets `complete` to `false`; the art is then partly reshaped. A mesh
 /// warp past the object budget also sets `complete` to `false`. With
-/// `letters_box`, `art` is the outlines of type, and effects take their reference box from its
-/// letters when it holds inline graphics too ([`letter_bounds`]). Without `complete`, an
+/// [`ArtOf::Type`], effects take their reference box from the letters of the art when it holds inline
+/// graphics too ([`letter_bounds`]). Without `complete`, an
 /// evaluation that requires whole effects ([`crate::try_whole_effects`]) runs the same checks and
 /// fails. The unlinked masks of a graph's copies of its designs in `art` take the effects as linked
 /// ones do ([`linking_design_masks`]).
@@ -10039,7 +10071,7 @@ fn reshape_leaves_checked(
     fx: &[&Effect],
     owner: &[Effect],
     budget: Budget,
-    flags: (bool, bool, bool),
+    flags: (bool, bool, ArtOf),
     doc: Option<&Document>,
     complete: Option<&mut bool>,
 ) -> crate::Carry {
@@ -10337,7 +10369,7 @@ fn reshape_linked_leaves(
     fx: &[&Effect],
     owner: &[Effect],
     budget: Budget,
-    (apart, rows, letters_box): (bool, bool, bool),
+    (apart, rows, mut of): (bool, bool, ArtOf),
     doc: Option<&Document>,
     mut complete: Option<&mut bool>,
 ) -> crate::Carry {
@@ -10392,7 +10424,7 @@ fn reshape_linked_leaves(
         let _later = (!held).then(|| crate::raster::LaterGroups::enter_listed(fx.get(i + 1..).unwrap_or_default(), seed));
         warped.refuse_unmeasured(art);
         let measure = |art: &Node| {
-            let letters = if letters_box { letter_bounds(art, |letters| warped.bounds(doc, letters)) } else { None };
+            let letters = if of == ArtOf::Type { letter_bounds(art, |letters| warped.bounds(doc, letters)) } else { None };
             letters.or_else(|| warped.reference_bounds(doc, art))
         };
         // Empty outlines (including art emptied by an earlier effect) have nothing left to reshape.
@@ -10405,11 +10437,30 @@ fn reshape_linked_leaves(
         let moving = index.filter(|_| e.id == "distort.transform" && !crate::raster::holds_back(e));
         let strict = complete.is_some();
         let (room, offset_later) = (copy_room(art), offset_later(fx, i));
-        let step = Step { e, params: &params, bounds, seed, effect, apart, rows, pieces, doc, wholes: &wholes, held, strict, room, offset_later };
+        let made_of = of;
+        let of_step = Cell::new(of);
+        let step = Step {
+            e,
+            params: &params,
+            bounds,
+            seed,
+            effect,
+            apart,
+            rows,
+            of: of_step,
+            pieces,
+            doc,
+            wholes: &wholes,
+            held,
+            strict,
+            room,
+            offset_later,
+        };
         // Art with linked masks keeps its shape under an effect that a mask in it could not take
         // as the art it masks did, so no mask is left apart from its art.
         let before = masked.then(|| (art.clone(), used, crate::member_images::places_counted()));
         let ran = step.run(art, max, &mut used, copy_whole || pieces, Some(&mut warped), None, 0);
+        of = step.of.get();
         pieces = pieces || (!copy_whole && works_on_art(e) && pieces_copy_whole(art));
         if !ran.complete()
             && let Some(complete) = complete.as_deref_mut()
@@ -10426,6 +10477,7 @@ fn reshape_linked_leaves(
             *art = was;
             used = cost;
             crate::member_images::uncount_places(counted);
+            of = made_of;
             if let Some(i) = moving {
                 crate::raster::leave_out(applied.to_mut(), i);
                 whole.skip(i);
@@ -10498,6 +10550,61 @@ fn unmark_masks_copied_whole(n: &mut Node) {
     }
 }
 
+/// What the art that geometry effects reshape is made of. The objects that a live object makes have the
+/// id 0, and so do the objects in them: their ids do not tell the pieces of one object from the members
+/// of a group.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ArtOf {
+    /// The pieces of a path, a compound path or an image, or what the 3D effects of an object draw.
+    Object,
+    /// The outlines of type and its inline graphics.
+    Type,
+    /// The members of a group or layer, or what a symbol instance or a live object shows, in this many
+    /// groups of copies, one inside another ([`copy_art`]).
+    Members(usize),
+}
+
+impl ArtOf {
+    /// [`Self::Members`] that no Transform effect copied.
+    pub(crate) const MEMBERS: Self = Self::Members(0);
+
+    /// What the art of `n`, which is no group or layer, is made of.
+    pub(crate) fn object(n: &Node) -> Self {
+        match n.kind {
+            NodeKind::Text(_) => Self::Type,
+            NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_) => Self::Object,
+            _ => Self::MEMBERS,
+        }
+    }
+
+    /// What `n` is made of, a group or layer or the art of the 3D effects of an object
+    /// ([`vectorcraft_doc::NodeExtras::solid_art`]).
+    pub(crate) fn group(n: &Node) -> Self {
+        if n.extras().solid_art { Self::Object } else { Self::MEMBERS }
+    }
+
+    /// What the copies are made of that a Transform effect makes of the art of `source`, the group or
+    /// layer with the effects before it ([`copied_container_art`]). Each earlier Transform effect whose
+    /// copies carry raster effects made a level too. The copies of the art of 3D effects ([`Self::group`])
+    /// are pieces of one object at every level.
+    fn copies(source: &Node) -> Self {
+        if Self::group(source) == Self::Object {
+            return Self::Object;
+        }
+        let (mut before, mut levels) = (source.clone(), 1);
+        while let Some(t) = copied_container_raster_at(&before) {
+            before.appearance.effects.truncate(t);
+            levels += 1;
+        }
+        Self::Members(levels)
+    }
+
+    /// This art after a Transform effect copied it whole.
+    fn copied(self) -> Self {
+        if let Self::Members(levels) = self { Self::Members(levels.saturating_add(1)) } else { self }
+    }
+}
+
 /// One geometry effect of an object run over its art ([`reshape_leaves_apart`]): the effect, its
 /// merged params, the reference box and seed of the object's art, where a deferred live-effect
 /// plug-in is listed, whether each Transform copy becomes an object, the document that the
@@ -10516,6 +10623,8 @@ struct Step<'a> {
     effect: Option<usize>,
     apart: bool,
     rows: bool,
+    /// What the art is made of. An effect that copies it whole adds a level.
+    of: Cell<ArtOf>,
     /// Whether the art is copied whole as the pieces that an effect made of a path ([`pieces_copy_whole`]).
     pieces: bool,
     doc: Option<&'a Document>,
@@ -10713,21 +10822,50 @@ impl Step<'_> {
 
     /// The reference box of an effect measured with the strokes ([`crate::STROKE_BOUNDS`]) on `art`: a
     /// path or compound path, or the group that holds one while its own effects reshape it, which has
-    /// its id ([`one_piece`]). It is [`Self::bounds`] for a group of other objects.
+    /// its id ([`one_piece`]). It is [`Self::bounds`] for a group of other objects ([`Self::measured_in`]).
     fn stroked_bounds(&self, art: &Node) -> Rect {
         let mut bounds = self.bounds;
-        let mut waiting = vec![art];
-        while let Some(n) = waiting.pop() {
+        let copies = if let ArtOf::Members(levels) = self.of.get() { levels } else { 0 };
+        let mut waiting = vec![(art, copies)];
+        while let Some((n, copies)) = waiting.pop() {
             if let Some((path, _)) = leaf_geometry(n) {
                 // The strokes of the art are as the Transform effects before this one left them.
                 bounds = bounds.union(crate::geometry::stroked_box(&self.e.id, self.params, &path, self.bounds, &GeomContext::of(n), 1.0));
-            } else if let NodeKind::Group { children, .. } = &n.kind
-                && children.iter().any(|c| c.id == art.id)
-            {
-                waiting.extend(children.iter().map(|c| &**c));
+            } else if let NodeKind::Group { children, .. } = &n.kind {
+                // A copy and its crop marks are in a group that is no level of copies.
+                let inside = if crate::marks::copy_in_marks(n).is_some() { copies } else { copies.saturating_sub(1) };
+                waiting.extend(self.measured_in(art.id, n, children, copies).into_iter().map(|c| (c, inside)));
             }
         }
         bounds
+    }
+
+    /// Where [`Self::stroked_bounds`] looks for strokes among `children`, the members of `n`, a group in
+    /// the art of the object `id`: in all of them when one has that id, else in none. The members of a
+    /// group with the id 0 can have that id too, so what the art is made of ([`ArtOf`]) tells there.
+    /// `copies` is how many groups of copies `n` is one of, itself and those inside it. Beside what the
+    /// group itself paints, only the members that are paths count: a member's group has the id of the
+    /// member. The lines of crop marks take the place of their group.
+    fn measured_in<'n>(&self, id: NodeId, n: &'n Node, children: &'n [Arc<Node>], copies: usize) -> Vec<&'n Node> {
+        let all = |held: bool| -> Vec<&'n Node> { if held { children.iter().map(|c| &**c).collect() } else { vec![] } };
+        if id != NodeId(0) {
+            return all(children.iter().any(|c| c.id == id));
+        }
+        let ArtOf::Members(_) = self.of.get() else { return all(!n.extras().inline_art) };
+        if let Some((copy, marks)) = crate::marks::copy_in_marks(n) {
+            return std::iter::once(copy).chain(marks.children().into_iter().flatten()).map(|c| &**c).collect();
+        }
+        if copies > 0 {
+            return all(true);
+        }
+        let inner = painted_clip_inner_at(n);
+        let own = |i: usize, c: &Node| inner == Some(i) || crate::group::is_own_paint_art(c, id);
+        if !children.iter().enumerate().any(|(i, c)| own(i, c)) {
+            return vec![];
+        }
+        let is_path = |c: &Node| matches!(c.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        let counted = children.iter().enumerate().filter(|(i, c)| own(*i, c) || is_path(c));
+        counted.map(|(_, c)| &**c).collect()
     }
 
     /// [`copy_art`] of `art` with the map `m`, `copies` and `options` of a Transform effect. Where `art`
@@ -10743,6 +10881,9 @@ impl Step<'_> {
         let (made, wrapped) = copy_art(art, m, copies, scaling, max, &self.room);
         if follows && wrapped {
             follow_whole_copies(art, m);
+        }
+        if wrapped {
+            self.of.set(self.of.get().copied());
         }
         made
     }
@@ -12421,7 +12562,7 @@ pub(crate) fn dress_piece(one: &mut Node, look: &vectorcraft_plugins::painted::L
             let mut art = one_piece(one);
             let mut complete = true;
             let fx: Vec<_> = shape.iter().collect();
-            reshape_leaves_checked(&mut art, &fx, &shape, room.plus(before), (false, false, false), doc, Some(&mut complete));
+            reshape_leaves_checked(&mut art, &fx, &shape, room.plus(before), (false, false, ArtOf::Object), doc, Some(&mut complete));
             #[cfg(test)]
             DRESSED.with(|d| d.set(d.get().plus(art_cost(&art))));
             extra = art_cost(&art).minus(before);
@@ -14674,7 +14815,7 @@ mod review11_marks {
             let drawn = image_drawn_in(frame, fill);
             for (budget, size) in [(Budget { anchors: 0, lines: 0 }, 40.0), (Budget::EFFECTS, 400.0)] {
                 let mut art = Node::group(NodeId(3), vec![Arc::new(path.clone()), Arc::new(drawn.clone())]);
-                reshape_leaves_checked(&mut art, &[&grow], &[], budget, (false, false, false), None, None);
+                reshape_leaves_checked(&mut art, &[&grow], &[], budget, (false, false, ArtOf::Object), None, None);
                 let mut sizes = vec![];
                 art.walk(&mut |c| match &c.kind {
                     NodeKind::Path { .. } => sizes.push(c.geometric_bounds().unwrap().width().round()),
@@ -14687,7 +14828,7 @@ mod review11_marks {
                 // On its own, an image that stays leaves the effect out of the pass.
                 let fx = [grow.clone()];
                 let mut alone = Node::group(NodeId(3), vec![Arc::new(drawn.clone())]);
-                let carry = reshape_leaves_checked(&mut alone, &[&fx[0]], &fx, budget, (false, false, false), None, None);
+                let carry = reshape_leaves_checked(&mut alone, &[&fx[0]], &fx, budget, (false, false, ArtOf::Object), None, None);
                 assert_eq!(carry.skipped(), size == 40.0, "{what}, {budget:?}: alone");
             }
         }
@@ -14721,7 +14862,7 @@ mod review11_marks {
         let grow = Effect { id: "distort.transform".into(), params: serde_json::json!({"scaleH": 1000, "scaleV": 1000}), visible: true };
         for (masked, second) in [(false, (400.0, 70.0)), (true, (40.0, 7.0))] {
             let mut art = Node::group(NodeId(3), [true, false].map(|curved| Arc::new(instance_drawn_with(curved, true, masked))).to_vec());
-            reshape_leaves_checked(&mut art, &[&grow], &[], Budget { anchors: 0, lines: 0 }, (false, false, false), None, None);
+            reshape_leaves_checked(&mut art, &[&grow], &[], Budget { anchors: 0, lines: 0 }, (false, false, ArtOf::Object), None, None);
             let width = |n: &Node| n.geometric_bounds().unwrap().width().round();
             let mut found = vec![];
             for instance in art.children().unwrap() {
@@ -14743,7 +14884,7 @@ mod review11_marks {
         let params = serde_json::json!({"scaleH": 1000, "scaleV": 1000, "moveH": 300, "strokes": true});
         let grow = Effect { id: "distort.transform".into(), params, visible: true };
         let mut art = Node::group(NodeId(3), [true, false].map(|curved| Arc::new(instance_drawn_with(curved, false, false))).to_vec());
-        reshape_leaves_checked(&mut art, &[&grow], &[], Budget { anchors: 0, lines: 0 }, (false, false, false), None, None);
+        reshape_leaves_checked(&mut art, &[&grow], &[], Budget { anchors: 0, lines: 0 }, (false, false, ArtOf::Object), None, None);
         let stays = art.children().unwrap().iter().map(|instance| {
             let filter = &instance.appearance.effects[0].params;
             (filter["origin"] == serde_json::json!([10.0, 10.0]), filter["scale"] == serde_json::json!(1.0))
@@ -14770,7 +14911,7 @@ mod review11_marks {
         let arc = Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 50, "version": 1}), visible: true };
         for (budget, images) in [(Budget { anchors: 0, lines: 0 }, 1), (Budget::EFFECTS, 200)] {
             let mut art = Node::group(NodeId(3), vec![Arc::new(clipped.clone())]);
-            reshape_leaves_checked(&mut art, &[&arc], &[], budget, (false, false, false), None, None);
+            reshape_leaves_checked(&mut art, &[&arc], &[], budget, (false, false, ArtOf::Object), None, None);
             let (mut paths, mut found) = (vec![], 0);
             art.walk(&mut |c| match &c.kind {
                 NodeKind::Path { path, .. } => paths.push(path.clone()),
@@ -14797,7 +14938,7 @@ mod review11_marks {
             let mut members = vec![image.clone(); images];
             members.push(Arc::new(path));
             let mut art = Node::group(NodeId(3), members);
-            reshape_leaves_checked(&mut art, &[&arc], &[], Budget::EFFECTS, (false, false, false), None, None);
+            reshape_leaves_checked(&mut art, &[&arc], &[], Budget::EFFECTS, (false, false, ArtOf::Object), None, None);
             let (mut found, mut frames) = (0, 0);
             art.walk(&mut |c| match &c.kind {
                 NodeKind::Image(_) => found += 1,
@@ -14845,7 +14986,7 @@ mod review11_marks {
         let grow = Effect { id: "distort.transform".into(), params: serde_json::json!({"scaleH": 200, "scaleV": 200}), visible: true };
         let run = || {
             let (mut art, mut complete) = (was.clone(), true);
-            reshape_leaves_checked(&mut art, &[&grow], &[], Budget::EFFECTS, (false, false, false), None, Some(&mut complete));
+            reshape_leaves_checked(&mut art, &[&grow], &[], Budget::EFFECTS, (false, false, ArtOf::Object), None, Some(&mut complete));
             (art, complete)
         };
         let before = vectorcraft_three_d::geometry_work();
@@ -14864,7 +15005,7 @@ mod review11_marks {
         let arc = Effect { id: "warp.arc".into(), params: serde_json::json!({"bend": 50, "version": 1}), visible: true };
         for (budget, images) in [(Budget { anchors: 0, lines: 0 }, 1), (Budget::EFFECTS, 200)] {
             let mut art = Node::group(NodeId(3), vec![Arc::new(drawn.clone())]);
-            reshape_leaves_checked(&mut art, &[&arc], &[], budget, (false, false, false), None, None);
+            reshape_leaves_checked(&mut art, &[&arc], &[], budget, (false, false, ArtOf::Object), None, None);
             let mut keys = vec![];
             let mut bent = None;
             art.walk(&mut |c| match &c.kind {
@@ -14951,6 +15092,7 @@ mod review11_marks {
                     effect,
                     apart: no,
                     rows: no,
+                    of: Cell::new(ArtOf::MEMBERS),
                     pieces: no,
                     doc,
                     wholes,
@@ -15040,7 +15182,7 @@ mod review11_marks {
             let mut art = Node::group(NodeId(10), objects.into_iter().map(Arc::new).collect());
             assert_eq!(subpaths(&art), (8, 1), "{what}");
             let e = transform(strokes);
-            reshape_leaves_checked(&mut art, &[&e, &e], &[], Budget::EFFECTS, (false, false, false), None, None);
+            reshape_leaves_checked(&mut art, &[&e, &e], &[], Budget::EFFECTS, (false, false, ArtOf::Object), None, None);
             assert_eq!(subpaths(&art), (0, 16), "{what}");
         }
         // A path with Live Corners is cut again from its uncut outline when the copies turn.
@@ -15050,7 +15192,7 @@ mod review11_marks {
         }
         let mut art = Node::group(NodeId(10), vec![Arc::new(cornered)]);
         let turn = Effect { params: serde_json::json!({"rotate": 30, "copies": 3}), ..transform(false) };
-        reshape_leaves_checked(&mut art, &[&turn], &[], Budget::EFFECTS, (false, false, false), None, None);
+        reshape_leaves_checked(&mut art, &[&turn], &[], Budget::EFFECTS, (false, false, ArtOf::Object), None, None);
         assert_eq!(subpaths(&art), (0, 4), "Live Corners");
         let mut outlines = vec![];
         art.walk(&mut |c| {
@@ -15303,7 +15445,7 @@ mod review11_marks {
                     if row {
                         let _ = piece_stage(&mut leaf, &effect, &at, (&appearance, 0), Budget::EFFECTS);
                     } else {
-                        let flags = (false, false, false);
+                        let flags = (false, false, ArtOf::Object);
                         reshape_leaves_checked(&mut leaf, &[&effect], std::slice::from_ref(&effect), Budget::EFFECTS, flags, None, None);
                     }
                     ((), 0)
@@ -16299,7 +16441,7 @@ mod inline_member_tests {
                 let mut outlines = Node::group(doc.alloc_id(), vec![Arc::new(masked)]);
                 let warp = arc();
                 INLINES_DROPPED.set(false);
-                reshape_leaves_checked(&mut outlines, &[&warp], &[], Budget::EFFECTS, (false, false, true), Some(&doc), None);
+                reshape_leaves_checked(&mut outlines, &[&warp], &[], Budget::EFFECTS, (false, false, ArtOf::Type), Some(&doc), None);
                 assert!(INLINES_DROPPED.get(), "the graphic is reported as left as it was");
                 assert_eq!(letters(&outlines), letters(&flat), "the letters keep their shape");
                 assert_eq!(graphic(&outlines).geometric_bounds(), was.geometric_bounds());
@@ -16311,7 +16453,7 @@ mod inline_member_tests {
                 let wrapped = Node::group(doc.alloc_id(), vec![Arc::new(painted.clone())]);
                 for mut outlines in [painted, wrapped] {
                     INLINES_DROPPED.set(false);
-                    reshape_leaves_checked(&mut outlines, &[&warp], &[], Budget::EFFECTS, (false, false, true), Some(&doc), None);
+                    reshape_leaves_checked(&mut outlines, &[&warp], &[], Budget::EFFECTS, (false, false, ArtOf::Type), Some(&doc), None);
                     assert!(INLINES_DROPPED.get(), "the graphic is reported as left as it was");
                     assert_eq!(letters(&outlines), letters(&flat), "the letters under a painted group keep their shape");
                     assert_eq!(graphic(&outlines).geometric_bounds(), was.geometric_bounds());
@@ -16321,7 +16463,7 @@ mod inline_member_tests {
                 Arc::make_mut(&mut clip).set_clipping_path(true);
                 let mut outlines = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![clip.clone(), Arc::new(flat)], clip: true });
                 INLINES_DROPPED.set(false);
-                reshape_leaves_checked(&mut outlines, &[&warp], &[], Budget::EFFECTS, (false, false, true), Some(&doc), None);
+                reshape_leaves_checked(&mut outlines, &[&warp], &[], Budget::EFFECTS, (false, false, ArtOf::Type), Some(&doc), None);
                 assert!(INLINES_DROPPED.get(), "the graphic is reported as left as it was");
                 assert_eq!(graphic(&outlines).geometric_bounds(), was.geometric_bounds(), "the graphic keeps its shape");
                 let kept_clip = &outlines.children().unwrap()[0];
@@ -18271,7 +18413,7 @@ mod row_effect_transfer_tests {
         let simplify = Effect { id: crate::addons::path::SIMPLIFY.into(), params: serde_json::json!({"tolerance": 200}), visible: true };
         let anchors = || {
             let mut art = group.clone();
-            reshape_leaves(&mut art, &[&simplify], &[], None);
+            reshape_leaves(&mut art, &[&simplify], &[], ArtOf::MEMBERS, None);
             let mut anchors = 0;
             art.walk(&mut |n| anchors += n.path_data().map_or(0, PathData::anchor_count));
             anchors
@@ -18300,7 +18442,7 @@ mod row_effect_transfer_tests {
         let effect = Effect { id: "distort.transform".into(), params, visible: true };
         let left = || {
             let mut art = pair.clone();
-            reshape_leaves(&mut art, &[&effect], &[], None);
+            reshape_leaves(&mut art, &[&effect], &[], ArtOf::MEMBERS, None);
             art.children().unwrap().iter().map(|c| c.path_data().unwrap().bounds().unwrap().x0).collect::<Vec<_>>()
         };
         let before = geometry_work();
@@ -18396,7 +18538,7 @@ mod row_effect_transfer_tests {
         let grow = Effect { id: "distort.transform".into(), params: serde_json::json!({"scaleH": 200, "scaleV": 200}), visible: true };
         let run = || {
             let (mut art, mut complete) = (was.clone(), true);
-            reshape_leaves_checked(&mut art, &[&grow], &[], Budget::EFFECTS, (false, false, false), None, Some(&mut complete));
+            reshape_leaves_checked(&mut art, &[&grow], &[], Budget::EFFECTS, (false, false, ArtOf::Object), None, Some(&mut complete));
             (art, complete)
         };
         let (whole, complete) = run();
