@@ -1000,6 +1000,26 @@ fn a_style_picked_for_a_shared_warp_row_changes_each_object_s_warp() {
     assert_eq!(undo_steps(&panel.app()), undo + 1, "one undo step");
 }
 
+/// The stacking order that a Transform row of two objects compares a picked one with is the order both store.
+#[test]
+fn the_stored_stacking_order_of_a_shared_transform_row_is_the_one_both_objects_have() {
+    for (other, stored) in [(Some("below"), Some("below")), (Some("above"), None), (None, None)] {
+        let mut app = app_with_a_selected_rectangle();
+        let a = node(&app).id.0;
+        let b = app.run("shape.rectangle", json!({"x": 50, "y": 0, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+        for (id, order) in [(a, Some("below")), (b, other)] {
+            let mut given = json!({"copies": 2, "moveH": 10});
+            if let Some(order) = order {
+                given["stackOrder"] = json!(order);
+            }
+            app.run("effect.apply", json!({"ids": [id], "effect": "distort.transform", "item": null, "params": given})).unwrap();
+        }
+        app.run("select.set", json!({"ids": [a, b]})).unwrap();
+        let target = aligned(&app, json!({"item": null, "index": 0}));
+        assert_eq!(stored_stack_order(&app, &target, 0).as_deref(), stored, "{other:?}");
+    }
+}
+
 /// A Rasterize effect's editor shows the resolution the effect has as its dialog does, as the preset that names it, and
 /// a preset picked there sets the effect's resolution, or has it use the document's.
 #[test]

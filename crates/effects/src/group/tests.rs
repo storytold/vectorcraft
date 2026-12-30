@@ -14122,13 +14122,21 @@ fn pathfinder_keeps_brushed_stroke_copies_for_all_stack_orders() {
         st.effects.push(effect("distort.transform", p));
         let g = with_effect(Node::group(NodeId(10), vec![Arc::new(n)]), effect("pathfinder.add", serde_json::json!({})));
         let out = pathfinder_children(None, &g, None).unwrap();
-        out.iter().filter_map(|c| c.geometric_bounds()).collect::<Vec<_>>()
+        let mut boxes = vec![];
+        for c in &out {
+            c.walk(&mut |n| {
+                let subpaths = n.path_data().into_iter().flat_map(|p| &p.subpaths);
+                boxes.extend(subpaths.filter_map(|sp| PathData::new(vec![sp.clone()]).bounds()));
+            });
+        }
+        boxes
     };
     let omitted = run(None);
     let below = run(Some("below"));
     let above = run(Some("above"));
-    assert!(!omitted.is_empty());
     assert_eq!(below, omitted, "below matches omitted in Pathfinder");
     assert_eq!(above, omitted, "above matches omitted in Pathfinder");
-    assert!(omitted.iter().any(|b| b.x1 > 30.0), "copies are included: {omitted:?}");
+    // The square is 10 pt wide and its stroke 4 pt, so the copies 20 pt apart do not touch.
+    let at = |x: f64| omitted.iter().any(|b| b.width() < 20.0 && b.x0 < x + 5.0 && x + 5.0 < b.x1);
+    assert_eq!([0.0, 20.0, 40.0].map(at), [true; 3], "the square and both copies: {omitted:?}");
 }

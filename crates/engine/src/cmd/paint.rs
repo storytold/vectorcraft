@@ -2960,7 +2960,10 @@ fn transparency(s: &mut Session, p: &Value) -> Result<Value> {
     let unnamed = !mask_editing && !recorded && ["ids", "id", "item"].iter().all(|key| p.get(*key).is_none());
     // `transparency.set` changes the type object of selected characters.
     let on_part = unnamed && super::brushsym::selected_part(s)?.is_some();
-    check_mesh_point_targets(s, p, on_part, false, C)?;
+    // While a mask is edited, the points are the masked object's, whatever is selected in the mask's art.
+    if !mask_editing {
+        check_mesh_point_targets(s, p, on_part, false, C)?;
+    }
     if !mask_editing && (recorded || !super::typepath::targets(s, p)?.is_empty()) {
         for key in p.as_object().into_iter().flat_map(|p| p.keys()) {
             // The check above leaves only an empty list, or one a replay leaves out.

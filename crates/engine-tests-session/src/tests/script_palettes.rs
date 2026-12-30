@@ -564,6 +564,27 @@ fn a_handler_that_update_runs_plays_the_actions_of_the_run_that_showed_its_palet
     assert_eq!(objects(&s), before + 1, "the handler's action drew its rectangle");
 }
 
+/// A handler calls an imported function that updates a palette of its own engine, or throws after it does. The handler
+/// then still plays the actions of the run that showed its palette.
+#[test]
+fn a_handler_keeps_its_actions_after_an_imported_function_updates_another_palette() {
+    for end in ["", "throw new Error('broken');"] {
+        let mut s = one_doc();
+        let handler = "import library.refresh; try { refresh(); } catch (e) { vc.log(e.message); } app.doScript('Box', 'Set'); vc.log('played');";
+        let (id, objects) = acts_palette(&mut s, handler);
+        let library = format!(
+            "#engine library\nexport refresh;\nvar q = new Window('palette'); q.show();\nfunction refresh() {{ q.update(); vc.log('updated'); {end} }}"
+        );
+        run(&mut s, &library).unwrap();
+        let before = objects(&s);
+        assert_eq!(s.script_palette_event(id, UiEvent::Click(1)), Ok(Waiting::Added));
+        let log = run(&mut s, "#targetengine acts\np.update();").unwrap()["log"].clone();
+        let expected = if end.is_empty() { json!(["updated", "played"]) } else { json!(["updated", "broken", "played"]) };
+        assert_eq!(log, expected);
+        assert_eq!(objects(&s), before + 1, "the handler's action drew its rectangle");
+    }
+}
+
 #[test]
 fn after_a_handler_that_update_runs_throws_the_run_plays_its_own_actions() {
     let mut s = one_doc();

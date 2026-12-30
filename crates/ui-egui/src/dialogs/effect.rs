@@ -85,7 +85,8 @@ pub(crate) struct Open {
     /// The values the command's absent keys stand for, as the rows show them: the stored ones for
     /// an edit, the effect's defaults for a new effect.
     opened: Map<String, Value>,
-    /// For an edited Transform effect, the `stackOrder` stored before opening (`None` if omitted or new).
+    /// For an edited Transform effect, the `stackOrder` that every edited object stored before opening
+    /// ([`stored_stack_order`]); `None` for a new one.
     stored_stack_order: Option<String>,
     /// The live preview OK keeps and Cancel rolls back.
     pub preview: LivePreview,
@@ -523,15 +524,15 @@ fn launch(app: &mut VectorcraftApp, mut open: Open, baseline: Map<String, Value>
         }
         return super::three_d::open(app, &record, open.read);
     }
-    open.stored_stack_order = baseline.get("stackOrder").and_then(Value::as_str).map(str::to_owned);
-    let repeated_stack_order =
-        open.action_studio_entry.is_none() && fresh && id == "distort.transform" && seed.get("stackOrder").and_then(Value::as_str).is_some();
+    open.stored_stack_order = open.index.and_then(|index| stored_stack_order(app, &open.edit_target, index));
+    // The order that Last Effect or an Action Studio entry gives counts as chosen, also when it is the default.
+    let given_stack_order = fresh && id == "distort.transform" && seed.get("stackOrder").and_then(Value::as_str).is_some();
     let (baseline, shown) = (normalized(app, &id, baseline, fresh), normalized(app, &id, shown, fresh));
     let rows = effect_params(&open.cx, &DialogFields::new());
     open.opened = params_of_rows(&id, &rows, &form::fields_of(&rows, &baseline));
     let mut fields = form::fields_of(&rows, &shown);
     let opened_without_texture = is_loaded_texture(fields.text("texture")) && fields.text(TEXTURE_IMAGE).and_then(texture).is_none();
-    if repeated_stack_order {
+    if given_stack_order {
         fields.set(super::effect_rows::STACK_ORDER_CHOSEN, true);
     }
     if open.action_studio_entry.is_some() {
@@ -765,6 +766,17 @@ fn command(open: &Open, fields: &DialogFields) -> (&'static str, Value) {
         params.remove("texturePath");
     }
     command_for(&open.cx.id, open.item.as_ref(), open.index, &open.edit_target, open.aligned, params, style)
+}
+
+/// The `stackOrder` stored in every Transform effect that `effect.setParams` of `index` edits with the parameters
+/// `target`; `None` when one leaves it out or they differ.
+pub(crate) fn stored_stack_order(app: &VectorcraftApp, target: &Value, index: usize) -> Option<String> {
+    let doc = &app.session.active()?.doc;
+    let targets = app.session.effect_dialog_targets(target, Some(index)).ok()?;
+    let effects = targets.iter().filter_map(|&(id, item, index)| doc.node(id)?.appearance.effects_at(item)?.get(index));
+    let mut orders = effects.filter(|e| e.id == "distort.transform").map(|e| e.params.get("stackOrder").and_then(Value::as_str));
+    let first = orders.next()??;
+    orders.all(|order| order == Some(first)).then(|| first.to_owned())
 }
 
 /// Drops the internal `stackOrderChosen` companion from `params` (only for `distort.transform`)
@@ -1684,6 +1696,31 @@ mod tests {
         ok(&mut app);
         assert_eq!(steps(&app), undo, "unchanged Transform edit must not add an undo step");
         assert!(params(&app, node).get("stackOrder").is_none(), "unchanged Transform edit should omit stackOrder");
+    }
+
+    /// Below picked for two objects goes to both when one of them has another order or none, and changes nothing when
+    /// both have it.
+    #[test]
+    fn transform_dialog_picking_an_order_reaches_every_selected_object() {
+        for (other, added) in [(Some("above"), 1), (None, 1), (Some("below"), 0)] {
+            let mut app = app();
+            let nodes = [rect(&mut app, 10), rect(&mut app, 80)];
+            for (node, order) in nodes.into_iter().zip([Some("below"), other]) {
+                let mut given = json!({"copies": 2, "moveH": 10});
+                if let Some(order) = order {
+                    given["stackOrder"] = json!(order);
+                }
+                app.run("effect.apply", json!({"ids": [node], "effect": "distort.transform", "item": null, "params": given})).unwrap();
+            }
+            app.run("select.set", json!({"ids": nodes})).unwrap();
+            let undo = steps(&app);
+            app.run("effect.dialog", json!({"effect": "distort.transform", "index": 0, "item": null})).unwrap();
+            assert_eq!(app.effect_dialogs.effect.as_ref().unwrap().edit_target["ids"], json!(nodes), "the first object's values show");
+            set(&mut app, "stackOrder", json!("below"));
+            ok(&mut app);
+            assert_eq!(nodes.map(|node| params(&app, node)["stackOrder"].clone()), [json!("below"), json!("below")], "{other:?}");
+            assert_eq!(steps(&app), undo + added, "{other:?}");
+        }
     }
 
     #[test]

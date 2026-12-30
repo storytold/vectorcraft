@@ -694,6 +694,22 @@ fn a_saved_repeater_create_mode_requires_version_13() {
     assert_eq!(saved_version(&[action("A", &[(make, json!({"createMode": null}))])]), json!(1));
 }
 
+/// A saved effect step with an SVG filter's origin in four numbers requires version 14, also in a recorded batch, and
+/// loads back. One in two numbers, from an earlier version, does not.
+#[test]
+fn a_saved_filter_origin_of_four_numbers_requires_version_14() {
+    for (origin, version) in [(json!([-0.5, 0.25, 0.0, 0.0]), 14), (json!([-0.5, 0.25]), 1)] {
+        let params = json!({"index": 0, "params": {"originRel": origin}});
+        let nested = json!({"commands": [{"command": "effect.setParams", "params": params}]});
+        for (step, params) in [("effect.setParams", params), ("command.batch", nested)] {
+            let a = action("A", &[(step, params)]);
+            assert_eq!(saved_version(std::slice::from_ref(&a)), json!(version), "{origin} in {step}");
+            let (_, loaded) = files::read_set(&files::write_set("Origin", std::slice::from_ref(&a)), "Test").unwrap();
+            assert_eq!(loaded[0].steps, a.steps, "{origin} in {step}");
+        }
+    }
+}
+
 /// A saved step that says which gradient mesh points take a color or an opacity requires version 14, also excluded, in
 /// a recorded batch and with an empty list, and loads back. A null list does not.
 #[test]

@@ -628,20 +628,49 @@ impl Resting {
         if drawn { holding(s, ids.iter().copied(), edit) } else { edit(s) }
     }
 
+    /// For each anchor that comes from a Live Corner another one comes from too: the anchors of that corner, itself
+    /// included, in order. Empty for the others.
+    fn corner_mates(&self, doc: &Document) -> Vec<Vec<usize>> {
+        let paths: BTreeSet<NodeId> = self.anchors.iter().map(|rest| rest.id).collect();
+        let sources: BTreeMap<NodeId, Sources> = paths.into_iter().filter_map(|id| Some((id, live_sources(doc, id)?))).collect();
+        let corner = |rest: &Rest| Some((rest.id, *sources.get(&rest.id)?.get(rest.anchor.0)?.get(rest.anchor.1)?));
+        let mut mates: BTreeMap<(NodeId, usize), Vec<usize>> = BTreeMap::new();
+        for (i, rest) in self.anchors.iter().enumerate() {
+            if let Some(corner) = corner(rest) {
+                mates.entry(corner).or_default().push(i);
+            }
+        }
+        let of = |rest: &Rest| corner(rest).and_then(|corner| mates.get(&corner)).filter(|mates| mates.len() > 1).cloned();
+        self.anchors.iter().map(|rest| of(rest).unwrap_or_default()).collect()
+    }
+
+    /// Whether another of the anchors `mates` of one Live Corner moves it: the first one whose edge changed does.
+    fn led_by_another(&self, doc: &Document, i: usize, mates: &[usize], places: &[Option<AnchorRef>]) -> bool {
+        let moves = |j: &usize| places.get(*j).copied().flatten().is_some() && self.anchors.get(*j).is_some_and(|rest| self.due(doc, rest).is_some());
+        mates.iter().find(|j| moves(j)).is_some_and(|lead| *lead != i)
+    }
+
     /// [`Self::follow`] in `d`. An anchor that goes along moves the edges that it ends, and the anchors on them go along
-    /// in the next round.
+    /// in the next round. The two ends of a Live Corner's arc move that corner once.
     fn settle(&self, d: &mut Document, sel: &mut Selection) -> Result<()> {
         let mut places: Vec<Option<AnchorRef>> = self.anchors.iter().map(|rest| Some(rest.anchor)).collect();
         let mut done = vec![Vec2::ZERO; self.anchors.len()];
+        let mates = self.corner_mates(d);
+        // The paths with such ends, until they lose their Live Corners.
+        let mut paired: BTreeSet<NodeId> = self.anchors.iter().zip(&mates).filter(|(_, mates)| !mates.is_empty()).map(|(rest, _)| rest.id).collect();
         // Each round settles at least one more anchor of a chain. A ring of edges that rest on each other comes nearer to
         // its place with each round.
         let mut step = 0.0_f64;
         for _ in 0..self.anchors.len().saturating_add(ROUNDS) {
             step = 0.0;
-            for (i, (rest, done)) in self.anchors.iter().zip(&mut done).enumerate() {
+            for (i, rest) in self.anchors.iter().enumerate() {
                 let Some(r) = places.get(i).copied().flatten() else { continue };
+                let mates = if paired.contains(&rest.id) { mates[i].as_slice() } else { &[] };
+                if self.led_by_another(d, i, mates, &places) {
+                    continue;
+                }
                 let by = self.due(d, rest).unwrap_or(Vec2::ZERO);
-                let more = by - *done;
+                let more = by - done[i];
                 if more.hypot() <= EPS {
                     continue;
                 }
@@ -650,7 +679,18 @@ impl Resting {
                         *place = place.and_then(|r| recut.anchor(r));
                     }
                 }
-                *done = by;
+                done[i] = by;
+                if paired.contains(&rest.id) {
+                    if live_sources(d, rest.id).is_some() {
+                        // The whole corner moved.
+                        for mate in mates {
+                            done[*mate] = by;
+                        }
+                    } else {
+                        // The path has no Live Corners now, so this anchor moved alone and the others move on their own.
+                        paired.remove(&rest.id);
+                    }
+                }
                 step = step.max(more.hypot());
             }
             if step <= EPS {

@@ -780,10 +780,13 @@ fn flatten_transparency_outlines_the_strokes_beside_a_kept_path_at_zero_opacity(
     s.execute("select.set", &json!({"ids": [id.0, visible]})).unwrap();
     let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
     let node = s.doc().unwrap().doc.node(id).unwrap().clone();
+    let before = render(&s);
+    assert_eq!(before.pixel(40, 20), [0, 0, 0, 255], "the stroke shows");
 
     let out = s.execute("object.flattenTransparency", &json!({"ids": [group], "strokesToOutlines": true})).unwrap();
 
     assert_eq!(out["ids"], json!([group]), "the group is kept");
+    assert_eq!(differing(&before, &render(&s), 8), 0, "the outline looks like the stroke");
     assert_eq!(s.doc().unwrap().doc.node(id), Some(&node));
     let mut stroked = vec![];
     s.doc().unwrap().doc.node(NodeId(group)).unwrap().walk(&mut |n| {

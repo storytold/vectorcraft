@@ -11,7 +11,7 @@ use super::edges::under_anchor;
 use super::{curve_of, segments_with, shown_ranges, visible_split};
 use crate::direct::Masks;
 use crate::guides::HoverScope;
-use crate::{Overlay, ToolContext, drawn};
+use crate::{Overlay, ScreenFrame, ToolContext, drawn};
 
 /// How thick the edges under the pointer are drawn, in screen points. The outline of a selected path is a hairline.
 const HOVER_WIDTH: f32 = 2.0;
@@ -38,12 +38,13 @@ enum Under {
 }
 
 /// The edges a press at the pointer acts on: one of a path, and those of other paths that lie on it, or those that a drag
-/// of the anchor there adds an anchor to. Found once for as long as the pointer stays there and the document and its
-/// selection stay the same.
+/// of the anchor there adds an anchor to. Found once for as long as the pointer stays there and the document, its
+/// selection and the view stay the same.
 pub(crate) struct EdgeHover {
     under: (NodeId, Under),
     press: EdgePress,
     revision: (u64, u64),
+    screen: Option<ScreenFrame>,
     scope: HoverScope,
     lines: Vec<EdgeLine>,
 }
@@ -95,7 +96,7 @@ impl EdgeHover {
             }
             Some(EdgeLine { id, path, curve: c, partly, reversed, clips: masks.around(id) })
         };
-        Self { under, press, revision: cx.revision, scope: HoverScope::of(cx), lines: edges.filter_map(line).collect() }
+        Self { under, press, revision: cx.revision, screen: cx.screen, scope: HoverScope::of(cx), lines: edges.filter_map(line).collect() }
     }
 
     /// Whether the press acts on the edge of `line`.
@@ -111,7 +112,7 @@ impl EdgeHover {
     }
 
     fn stands(&self, cx: &ToolContext) -> bool {
-        self.revision == cx.revision && self.scope == HoverScope::of(cx)
+        self.revision == cx.revision && self.screen == cx.screen && self.scope == HoverScope::of(cx)
     }
 
     /// The lines along the edges, each in its layer's color. None once the document, its selection or the view differ

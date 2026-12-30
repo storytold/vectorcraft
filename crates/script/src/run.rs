@@ -116,12 +116,13 @@ pub struct Host {
     pub actions: Vec<actions::Playable>,
     /// While a palette's `update()` gives a waiting event to its palette, the actions of the run
     /// that showed that palette, which `app.doScript` plays in place of [`Host::actions`]. A
-    /// palette's `paletteTake` sets them and its `palettePending` clears them.
-    pub palette_actions: RefCell<Option<Vec<actions::Playable>>>,
+    /// palette's `paletteTake` sets them and its `palettePending` clears them. An engine that an
+    /// imported function runs in starts with its caller's, which the caller has back after the call.
+    pub palette_actions: RefCell<Option<Rc<Vec<actions::Playable>>>>,
 }
 
-/// What [`Host::enter_engine`] put aside: the engine whose code ran before the call, and the
-/// source maps of that code.
+/// What [`Host::enter_engine`] put aside: the engine whose code ran before the call, the source
+/// maps of that code and the actions of the palette event it handles.
 pub struct EngineView {
     engine: Option<String>,
     kept_maps: Option<Rc<RefCell<KeptMaps>>>,
@@ -129,6 +130,7 @@ pub struct EngineView {
     eval_maps: Vec<include::SourceMap>,
     module_maps: HashMap<usize, String>,
     script_tag: u32,
+    palette_actions: Option<Rc<Vec<actions::Playable>>>,
 }
 
 /// The files a run wrote, as its report names them: at most [`MAX_WRITTEN`], each once, in the
@@ -311,6 +313,7 @@ impl Host {
             eval_maps: self.eval_maps.take(),
             module_maps: self.module_maps.take(),
             script_tag: self.script_tag.replace(vectorcraft_js::UNKNOWN_SOURCE),
+            palette_actions: self.palette_actions.borrow().clone(),
         }
     }
 
@@ -327,6 +330,7 @@ impl Host {
         self.script_map.replace(view.script_map);
         self.eval_maps.replace(view.eval_maps);
         self.module_maps.replace(view.module_maps);
+        self.palette_actions.replace(view.palette_actions);
     }
 
     /// Gives `kept` the source maps of the files `$.evalFile` gave the code whose script has `tag`.

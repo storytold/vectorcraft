@@ -8563,7 +8563,7 @@ function random(max) { return Math.floor(Math.random() * max); }
 
 ```js
 import library.random, library.version;
-vc.log(version, random(6));
+vc.log([version, random(6)]);
 ```
 
 - `export` may come before the names have values. The engine keeps what it exports between runs, at most 4,096 names.

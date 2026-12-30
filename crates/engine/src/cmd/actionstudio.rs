@@ -696,9 +696,10 @@ pub(crate) fn relative_effect_params(s: &Session, command: &str, params: &Value)
 }
 
 /// Convert an effect step's artboard-space `params.origin: [x, y]` into `params.originRel`, its
-/// place from the center of the target object's oriented bounding box: `[rx, ry]` in parts of the
-/// box's width and height, or `[rx, ry, dx, dy]` with the distance in points along an axis without
-/// a size, such as the height of a horizontal line.
+/// place from the center of the target object's oriented bounding box: `[rx, ry, dx, dy]`, in parts
+/// of the box's width and height, and in points along an axis without a size, such as the height
+/// of a horizontal line. Four numbers are relative to [`effect_origin_box`]; the two that earlier
+/// versions recorded are relative to [`Session::transform_box`].
 fn relativize_effect_origin(s: &Session, params: &Value) -> Option<Value> {
     let origin = params.get("params")?.get("origin")?.as_array()?;
     if origin.len() != 2 {
@@ -723,36 +724,37 @@ fn relativize_effect_origin(s: &Session, params: &Value) -> Option<Value> {
     if ![rx, ry, dx, dy].iter().all(|v| v.is_finite()) {
         return None;
     }
-    let relative = if dx == 0.0 && dy == 0.0 { json!([rx, ry]) } else { json!([rx, ry, dx, dy]) };
     let mut out = params.clone();
     if let Some(inner) = out.get_mut("params").and_then(Value::as_object_mut) {
         inner.remove("origin");
-        inner.insert("originRel".to_string(), relative);
+        inner.insert("originRel".to_string(), json!([rx, ry, dx, dy]));
     }
     Some(out)
 }
 
-/// The oriented box an SVG filter's origin is relative to. It leaves out what the effects draw, also
-/// with Use Preview Bounds on, so an edit of the filter does not change it.
+/// The oriented box a newly recorded SVG filter origin is relative to. It leaves out what the effects
+/// draw, also with Use Preview Bounds on, so an edit of the filter does not change it.
 fn effect_origin_box(s: &Session, ids: &[NodeId]) -> Option<OrientedBox> {
     let measure = vectorcraft_render::effects::preview::Measure { preview: false, ..s.bounds_measure() };
     vectorcraft_render::effects::preview::oriented_bounds_with(&s.active()?.doc, ids, measure)
 }
 
 /// Resolve an effect step's `params.originRel` back to `params.origin` relative to the currently
-/// selected object's oriented bounding box. Always drops any stale absolute `origin` / `originRel`.
+/// selected object's oriented bounding box: [`effect_origin_box`] for the four numbers recorded now,
+/// and [`Session::transform_box`], with Use Preview Bounds as it is set, for the two that earlier
+/// versions saved. Always drops any stale absolute `origin` / `originRel`.
 pub(crate) fn resolve_effect_origin(s: &Session, params: &mut Value) {
     let Some(inner) = params.get_mut("params").and_then(Value::as_object_mut) else { return };
     inner.remove("origin");
     let Some(relative) = inner.remove("originRel") else { return };
     let numbers: Option<Vec<f64>> = relative.as_array().and_then(|a| a.iter().map(Value::as_f64).collect());
-    let (rx, ry, dx, dy) = match numbers.as_deref() {
-        Some(&[rx, ry]) => (rx, ry, 0.0, 0.0),
-        Some(&[rx, ry, dx, dy]) => (rx, ry, dx, dy),
+    let Some(ids) = s.active().map(|st| &st.selection.objects).filter(|ids| !ids.is_empty()) else { return };
+    let ((rx, ry, dx, dy), b) = match numbers.as_deref() {
+        Some(&[rx, ry]) => ((rx, ry, 0.0, 0.0), s.transform_box(ids)),
+        Some(&[rx, ry, dx, dy]) => ((rx, ry, dx, dy), effect_origin_box(s, ids)),
         _ => return,
     };
-    let Some(ids) = s.active().map(|st| &st.selection.objects).filter(|ids| !ids.is_empty()) else { return };
-    let Some(b) = effect_origin_box(s, ids) else { return };
+    let Some(b) = b else { return };
     let local_c = b.rect.center();
     let p = b.to_doc() * craft_geom::Point::new(local_c.x + rx * b.rect.width() + dx, local_c.y + ry * b.rect.height() + dy);
     if p.x.is_finite() && p.y.is_finite() {
