@@ -2111,6 +2111,38 @@ impl<'a> Reader<'a> {
         group
     }
 
+    /// Note the transparency of each part in `n` where that is a plain group that stands for a compound path, with drawn
+    /// looks of its parts in it ([`Self::parts_beside_drawn`]): one written after the compound path replaces it
+    /// ([`Self::replace_paths_transparency`]). A drawn look is one part, unless it stands for a compound path in the same way.
+    pub(super) fn keep_part_states(&mut self, n: &Node) {
+        if self.drawn_parts.contains(&n.id) {
+            return;
+        }
+        let mut states = HashMap::new();
+        for c in plain_members(n).into_iter().flatten() {
+            self.part_states(c, &mut states);
+        }
+        if !states.is_empty() {
+            self.paths_beside_type.insert(n.id, PathStates { states, looked: plain_parts(n), restored: false });
+        }
+    }
+
+    /// Add to `states` the transparency of `n`, a part of a compound path, or of each part in it where it is a plain group
+    /// without one of its own ([`Self::keep_part_states`]).
+    fn part_states(&mut self, n: &Node, states: &mut HashMap<NodeId, PartState>) {
+        let members = plain_members(n);
+        if let Some(inner) = self.paths_beside_type.remove(&n.id).filter(|_| members.is_some()) {
+            states.extend(inner.states);
+            return;
+        }
+        match members {
+            Some(members) if !self.drawn_parts.contains(&n.id) => members.iter().for_each(|c| self.part_states(c, states)),
+            _ => {
+                states.insert(n.id, look_of(n));
+            }
+        }
+    }
+
     /// Add to `out` the type in `n` that was painted with `look`, in plain groups without a transparency of their own too
     /// ([`plain_members`]). `n` is beside the paths of a compound path, whose transparency is that type's too where `look` is
     /// the paths' own.
@@ -5946,7 +5978,7 @@ pub(super) struct TypePaint {
 }
 
 /// What a compound path's transparency is that of in the group that holds its paths and the type beside them
-/// ([`Reader::beside_type`]).
+/// ([`Reader::beside_type`]), or its parts with the drawn looks of some ([`Reader::keep_part_states`]).
 #[derive(Debug)]
 pub(super) struct PathStates {
     /// The transparency of each of the paths, and of the type painted with theirs, also in plain groups.
