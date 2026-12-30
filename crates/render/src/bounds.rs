@@ -32,18 +32,40 @@ pub fn painted_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
 /// than four times that, as the export's own limit allows, `n` is measured without them
 /// ([`Node::visual_bounds_with`]). Art whose effects make no copies has no limit here.
 pub fn bounds_within_limit(symbols: &SymbolBoxes, n: &Node, measure: impl FnOnce(&SymbolBoxes, &Node) -> Option<Rect>) -> Option<Rect> {
-    bounds_within(symbols, n, vectorcraft_doc::live::max_generated().saturating_mul(4), measure)
+    bounds_within(symbols, n, effect_copy_limit(), measure)
+}
+
+/// What `measure` gives of `n` within the limit of [`bounds_within_limit`]. `None` when it takes more.
+pub fn measured_within_limit<T>(symbols: &SymbolBoxes, n: &Node, measure: impl FnOnce(&SymbolBoxes, &Node) -> T) -> Option<T> {
+    measured_within(symbols, n, effect_copy_limit(), measure)
+}
+
+/// Evaluate art for drawing within the copy limit of [`bounds_within_limit`].
+pub fn evaluated_within_limit<T>(n: &Node, evaluate: impl FnOnce() -> T) -> Option<T> {
+    if crate::effects::holds_copying_effects(n) { with_effect_copy_work(effect_copy_limit(), evaluate) } else { Some(evaluate()) }
+}
+
+fn effect_copy_limit() -> usize {
+    vectorcraft_doc::live::max_generated().saturating_mul(4)
 }
 
 /// [`bounds_within_limit`] with room for `work` objects and subpaths.
-fn bounds_within(symbols: &SymbolBoxes, n: &Node, mut work: usize, measure: impl FnOnce(&SymbolBoxes, &Node) -> Option<Rect>) -> Option<Rect> {
+fn bounds_within(symbols: &SymbolBoxes, n: &Node, work: usize, measure: impl FnOnce(&SymbolBoxes, &Node) -> Option<Rect>) -> Option<Rect> {
+    measured_within(symbols, n, work, measure).unwrap_or_else(|| n.visual_bounds_with(symbols))
+}
+
+/// [`measured_within_limit`] with room for `work` objects and subpaths.
+fn measured_within<T>(symbols: &SymbolBoxes, n: &Node, work: usize, measure: impl FnOnce(&SymbolBoxes, &Node) -> T) -> Option<T> {
     if !crate::effects::holds_copying_effects(n) {
-        return measure(symbols, n);
+        return Some(measure(symbols, n));
     }
     // A measure that is cut short must not stay in `symbols`.
     let own = symbols.unmeasured();
-    let measured = vectorcraft_doc::live::with_inner_placement_work(&mut work, || (crate::effects::measuring_effects(|| measure(&own, n)), 0));
-    measured.map_or_else(|| n.visual_bounds_with(symbols), |(bounds, _)| bounds)
+    with_effect_copy_work(work, || crate::effects::measuring_effects(|| measure(&own, n)))
+}
+
+fn with_effect_copy_work<T>(mut work: usize, evaluate: impl FnOnce() -> T) -> Option<T> {
+    vectorcraft_doc::live::with_inner_placement_work(&mut work, || (evaluate(), 0)).map(|(art, _)| art)
 }
 
 /// The bounds an image or a picture of all that `n` paints is sized by: [`painted_bounds`], or for art
@@ -517,7 +539,17 @@ pub fn rasterize_bounds(doc: &Document, n: &Node) -> Option<Rect> {
 /// [`rasterize_bounds`] with symbol instances and placed files measured as [`drawn_bounds_with`]
 /// measures them.
 pub fn rasterize_bounds_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    let items = crate::view_items::ViewItems::EXPORT;
+    bounds_without_items(symbols, n, crate::view_items::ViewItems::EXPORT)
+}
+
+/// [`rasterize_bounds_with`] that takes in the template layers in `n`: what `n` paints, without the paths
+/// made into guides in it. The effects of `n` are measured with those guides, as the canvas runs them.
+pub fn drawn_bounds_without_guides_with(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
+    bounds_without_items(symbols, n, crate::view_items::ViewItems { templates: false, guides: true })
+}
+
+/// The bounds of what `n`, without the view `items` in it, draws, its brush art included.
+fn bounds_without_items(symbols: &SymbolBoxes, n: &Node, items: crate::view_items::ViewItems) -> Option<Rect> {
     let drawn = with_placed_resources(symbols, n, |symbols| fx::painted_reach_without(symbols, n, items));
     craft_geom::union_opt(drawn, fx::brush_art_bounds_without(symbols, n, items))
 }

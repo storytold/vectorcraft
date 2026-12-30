@@ -1061,6 +1061,23 @@ fn flattening_skips_a_pattern_nested_in_hidden_tile_art() {
     assert!(crate::cmd::flatten::flatten_document(d, &crate::cmd::FlattenOptions::default()).unwrap().is_none());
 }
 
+/// A flattening for a file without transparency expands a pattern with colorized tile images on a layer at 0%
+/// opacity only when Knockout Group is on for the page, where the tiles remove the art below them. Any other
+/// flattening leaves the pattern as it is.
+#[test]
+fn a_layer_at_no_opacity_expands_its_pattern_tile_images_only_on_a_knockout_page_without_transparency() {
+    let expanded = |knockout: bool, no_transparency: bool| {
+        let mut s = colorized_pattern_over_blue();
+        let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        std::sync::Arc::make_mut(&mut d.layers[0]).opacity = 0.0;
+        d.page_knockout = knockout;
+        let options = crate::cmd::FlattenOptions { no_transparency: no_transparency.then(Default::default), ..Default::default() };
+        vectorcraft_flatten::expand_tiles_noting(d, &options).unwrap().map(|expanded| images(&expanded.doc).0)
+    };
+    assert_eq!([expanded(false, true), expanded(true, true)], [None, Some(25)], "without transparency");
+    assert_eq!([expanded(false, false), expanded(true, false)], [None, None], "with transparency");
+}
+
 #[test]
 fn flattening_skips_pattern_tile_images_on_hidden_and_template_layers() {
     for template in [false, true] {

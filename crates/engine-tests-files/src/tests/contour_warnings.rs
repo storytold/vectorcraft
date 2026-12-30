@@ -32,6 +32,11 @@ fn session(x: f64) -> (Session, NodeId) {
     (s, id)
 }
 
+/// A black fill without a stroke.
+fn black() -> Appearance {
+    Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0)
+}
+
 /// How many of `warnings` say that a contour gradient has a lower resolution.
 fn told<'a>(warnings: impl IntoIterator<Item = &'a str>) -> usize {
     warnings.into_iter().filter(|w| *w == ContourRaster::REDUCED_WARNING).count()
@@ -145,6 +150,55 @@ fn a_flattened_print_job_tells_only_of_the_contours_on_its_pages() {
         assert_eq!(limited(100.0, (230.0, 250.0)), 1, "{format}: on the page, made into an image by art off it");
         assert_eq!(limited(700.0, (100.0, 850.0)), 0, "{format}: off the page, under art that reaches it");
     }
+}
+
+/// A see-through contour gradient lies beside the page. The art of a top layer at 0% opacity reaches both it
+/// and the art on the page, which has a hidden contour fill. A PDF without transparency and a print job leave
+/// that art out of the flattening, so they do not give the note. When Knockout Group is on for the page, the
+/// PDF flattens the three together and gives it.
+#[test]
+fn a_layer_at_no_opacity_joins_the_contour_beside_the_page_only_where_it_is_flattened() {
+    let art = |knockout: bool| {
+        let (mut s, id) = session(700.0);
+        s.edit("a layer at no opacity", |d, _| {
+            let beside = d.node_mut(id).unwrap();
+            beside.opacity = 0.5;
+            beside.appearance.effects.clear();
+            let mut look = beside.appearance.clone();
+            look.fill_mut().unwrap().visible = false;
+            look.items.extend(black().items);
+            let mut on_page = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 180.0)), black());
+            on_page.appearance = look;
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, on_page).unwrap();
+
+            let over = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(100.0, 30.0, 850.0, 170.0)), black());
+            let mut clear = Node::layer(d.alloc_id(), "Clear", vectorcraft_doc::LayerColor::Preset(1));
+            clear.children_mut().unwrap().push(std::sync::Arc::new(over));
+            clear.opacity = 0.0;
+            d.layers.push(std::sync::Arc::new(clear));
+            d.page_knockout = knockout;
+            Ok(())
+        })
+        .unwrap();
+        s
+    };
+    let pdf = |knockout: bool| {
+        let p = json!({"artboard": 0, "compatibility": "1.3", "preserveEditing": false, "flattener": {"balance": 0}});
+        let s = art(knockout);
+        let export = || crate::cmd::fileio::encode_with_warnings(&s.doc().unwrap().doc, "pdf", &p).unwrap();
+        let (_, warnings) = with_contour_work_limit(1 << 14, export);
+        told(warnings.iter().map(String::as_str))
+    };
+    assert_eq!([pdf(false), pdf(true)], [0, 1], "a PDF without transparency, Knockout Group off and on");
+    let print = |format: &str| {
+        let mut s = art(false);
+        s.execute("flattener.presets.save", &json!({"name": "All Raster", "preset": "high", "balance": 0})).unwrap();
+        let settings = json!({"advanced": {"flattenerPreset": "All Raster"}});
+        let reply = with_contour_work_limit(1 << 14, || s.execute("file.print", &json!({"settings": settings, "format": format})).unwrap());
+        told(list(&reply, "warnings"))
+    };
+    assert_eq!(["pdf", "postscript"].map(print), [0, 0], "a print job as PDF and as PostScript");
 }
 
 /// So does a print job.

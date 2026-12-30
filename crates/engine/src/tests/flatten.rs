@@ -712,13 +712,6 @@ fn a_preview_counts_the_art_of_a_layer_with_a_transform_effect_as_one_object() {
 #[test]
 fn a_preview_measures_the_art_of_a_layer_where_its_transform_effect_puts_it() {
     let _settings = settings_lock();
-    // The left edges and widths of the regions, to a thousandth of a point.
-    let reach = |s: &mut Session, highlight: &str| -> Vec<(u64, f64, f64)> {
-        let v = run(s, "flattener.preview", json!({"highlight": highlight}));
-        let round = |v: &Value| (v.as_f64().unwrap() * 1000.0).round() / 1000.0;
-        let regions = v["regions"].as_array().unwrap().iter();
-        regions.map(|r| (r["id"].as_u64().unwrap(), round(&r["bounds"]["x"]), round(&r["bounds"]["width"]))).collect()
-    };
     let mut s = session();
     let green = rect(&mut s, 130.0, 20.0, 40.0, 40.0, "#20a040");
     let red = rect(&mut s, 20.0, 20.0, 40.0, 40.0, "#ff0000");
@@ -726,11 +719,215 @@ fn a_preview_measures_the_art_of_a_layer_where_its_transform_effect_puts_it() {
     run(&mut s, "transparency.set", json!({"ids": [red], "opacity": 50}));
     let layer = move_to_layer_above(&mut s, &[red, blue]);
     run(&mut s, "effect.apply", json!({"ids": [layer.0], "effect": "distort.transform", "item": null, "params": {"moveH": 30}}));
-    assert_eq!(reach(&mut s, "transparentObjects"), [(layer.0, 50.0, 100.0)]);
-    assert_eq!(reach(&mut s, "allAffected"), [(green, 130.0, 40.0), (layer.0, 50.0, 100.0)]);
+    assert_eq!(preview_boxes(&mut s, "transparentObjects"), [(layer.0, 50.0, 100.0)]);
+    assert_eq!(preview_boxes(&mut s, "allAffected"), [(green, 130.0, 40.0), (layer.0, 50.0, 100.0)]);
     let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
     doc.node_mut(NodeId(blue)).unwrap().visible = false;
-    assert_eq!(reach(&mut s, "allAffected"), [(red, 50.0, 40.0)], "one object");
+    assert_eq!(preview_boxes(&mut s, "allAffected"), [(red, 50.0, 40.0)], "one object");
+}
+
+/// The ids, left edges and widths of the regions that `flattener.preview` gives for `highlight`, to a
+/// thousandth of a point.
+fn preview_boxes(s: &mut Session, highlight: &str) -> Vec<(u64, f64, f64)> {
+    let v = run(s, "flattener.preview", json!({"highlight": highlight}));
+    let round = |v: &Value| (v.as_f64().unwrap() * 1000.0).round() / 1000.0;
+    let regions = v["regions"].as_array().unwrap().iter();
+    regions.map(|r| (r["id"].as_u64().unwrap(), round(&r["bounds"]["x"]), round(&r["bounds"]["width"]))).collect()
+}
+
+/// The Flattener Preview counts the art of a top layer with a wide stroke of its own when a see-through
+/// object above meets only that stroke, as a flattened document shows it. Objects that overlap count as one
+/// with the id of the layer. An object of the layer apart from them does not count.
+#[test]
+fn a_preview_counts_the_art_of_a_layer_whose_own_stroke_lies_under_see_through_art() {
+    use vectorcraft_doc::Appearance;
+    let _settings = settings_lock();
+    for two in [false, true] {
+        let mut s = session();
+        let square = rect(&mut s, 20.0, 20.0, 40.0, 40.0, "#0080ff");
+        if two {
+            rect(&mut s, 30.0, 30.0, 30.0, 40.0, "#20a040");
+        }
+        let apart = rect(&mut s, 20.0, 140.0, 20.0, 20.0, "#ffdd00");
+        let half = rect(&mut s, 68.0, 20.0, 40.0, 40.0, "#ff0000");
+        run(&mut s, "transparency.set", json!({"ids": [half], "opacity": 50}));
+        move_to_layer_above(&mut s, &[half]);
+        assert_eq!(previewed(&mut s, "allAffected", json!({})), [half], "two {two}: without the stroke");
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
+        layer.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 30.0).into();
+        let below = if two { layer.id.0 } else { square };
+        assert_eq!(previewed(&mut s, "allAffected", json!({})), [below, half], "two {two}");
+        assert_eq!(previewed(&mut s, "transparentObjects", json!({})), [half], "two {two}");
+        let flat = crate::cmd::flatten::flatten_document(&s.doc().unwrap().doc, &Default::default()).unwrap().unwrap();
+        let kept = [square, apart, half].map(|id| flat.node(NodeId(id)).is_some());
+        assert_eq!(kept, [false, true, false], "two {two}: what a flattened document keeps");
+    }
+}
+
+/// The Flattener Preview counts a top layer that holds only a clipping path and has a fill of its own when a
+/// see-through object above reaches the area it fills. Without the fill it leaves the layer out.
+#[test]
+fn a_preview_counts_a_filled_layer_with_only_a_clipping_path_under_see_through_art() {
+    use vectorcraft_doc::Appearance;
+    let _settings = settings_lock();
+    let mut s = session();
+    let window = rect(&mut s, 20.0, 20.0, 60.0, 60.0, "#ffffff");
+    let half = rect(&mut s, 50.0, 30.0, 60.0, 30.0, "#ff0000");
+    run(&mut s, "transparency.set", json!({"ids": [half], "opacity": 50}));
+    move_to_layer_above(&mut s, &[half]);
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let clip = doc.node_mut(NodeId(window)).unwrap();
+    clip.appearance = Appearance::default().into();
+    clip.set_clipping_path(true);
+    let layer = std::sync::Arc::make_mut(&mut doc.layers[0]);
+    layer.set_clips(true);
+    let layer = layer.id;
+    assert_eq!(previewed(&mut s, "allAffected", json!({})), [half], "without the fill");
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    doc.node_mut(layer).unwrap().appearance = Appearance::basic(Paint::solid(Color::rgb8(255, 221, 0)), Paint::None, 0.0).into();
+    assert_eq!(previewed(&mut s, "allAffected", json!({})), [layer.0, half]);
+}
+
+/// The bounds that the Flattener Preview gives take in the live effects of an object: a Transform effect
+/// moves them and a Drop Shadow effect makes them wider.
+#[test]
+fn a_preview_measures_an_object_with_its_live_effects() {
+    let _settings = settings_lock();
+    let mut s = session();
+    let square = rect(&mut s, 20.0, 20.0, 40.0, 40.0, "#ff0000");
+    run(&mut s, "transparency.set", json!({"ids": [square], "opacity": 50}));
+    assert_eq!(preview_boxes(&mut s, "transparentObjects"), [(square, 20.0, 40.0)]);
+    run(&mut s, "effect.apply", json!({"ids": [square], "effect": "distort.transform", "params": {"moveH": 30}}));
+    assert_eq!(preview_boxes(&mut s, "transparentObjects"), [(square, 50.0, 40.0)], "moved");
+
+    let mut s = session();
+    let square = rect(&mut s, 20.0, 20.0, 40.0, 40.0, "#ff0000");
+    run(&mut s, "effect.apply", json!({"ids": [square], "effect": "stylize.dropShadow", "params": {"x": 20.0, "y": 0.0}}));
+    let shown = preview_boxes(&mut s, "transparentObjects");
+    assert_eq!(shown.len(), 1);
+    let (id, left, width) = shown[0];
+    assert_eq!(id, square);
+    assert!(left <= 20.0 && left + width >= 80.0, "the shadow from 40 to 80 is outside {left} and {width}");
+}
+
+/// The bounds of the stroked objects in a see-through group are where a Transform effect of the group puts
+/// each of them.
+#[test]
+fn a_preview_measures_the_objects_of_a_group_where_its_transform_effect_puts_them() {
+    use vectorcraft_doc::Effect;
+    let _settings = settings_lock();
+    let mut s = session();
+    let ids = [20.0, 90.0].map(|x| rect(&mut s, x, 20.0, 40.0, 40.0, "#ff0000"));
+    run(&mut s, "paint.setStroke", json!({"color": "#000000", "ids": ids}));
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let members = ids.map(|id| doc.remove(NodeId(id)).unwrap());
+    let mut group = Node::group(doc.alloc_id(), members.to_vec());
+    group.opacity = 0.5;
+    let id = group.id;
+    std::sync::Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(std::sync::Arc::new(group));
+    let before = preview_boxes(&mut s, "outlinedStrokes");
+    assert_eq!(before.iter().map(|b| b.0).collect::<Vec<_>>(), ids);
+
+    let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let moved = Effect { id: "distort.transform".into(), params: json!({"moveH": 30}), visible: true };
+    doc.node_mut(id).unwrap().appearance.effects.push(moved);
+    let after = preview_boxes(&mut s, "outlinedStrokes");
+    assert_eq!(after, before.iter().map(|&(id, left, width)| (id, left + 30.0, width)).collect::<Vec<_>>());
+}
+
+/// The bounds that the Flattener Preview gives for a see-through group or layer, and for the art of an
+/// isolated layer, leave out a path made into a guide that reaches past the art.
+#[test]
+fn a_preview_measures_art_without_the_guides_in_it() {
+    let _settings = settings_lock();
+    for kind in ["group", "layer", "isolated layer"] {
+        let mut s = session();
+        let square = rect(&mut s, 20.0, 20.0, 40.0, 40.0, "#ff0000");
+        let guide_path = rect(&mut s, 40.0, 20.0, 60.0, 30.0, "#0080ff");
+        let layer = move_to_layer_above(&mut s, &[square, guide_path]);
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let NodeKind::Path { guide, .. } = &mut doc.node_mut(NodeId(guide_path)).unwrap().kind else { panic!("a path") };
+        *guide = true;
+        let counted = match kind {
+            "group" => {
+                let group = doc.alloc_id();
+                let members = doc.node_mut(layer).unwrap().children_mut().unwrap();
+                let mut held = Node::group(group, std::mem::take(members));
+                held.opacity = 0.5;
+                members.push(std::sync::Arc::new(held));
+                group.0
+            }
+            "layer" => {
+                doc.node_mut(layer).unwrap().opacity = 0.5;
+                layer.0
+            }
+            _ => {
+                doc.node_mut(NodeId(square)).unwrap().blend = vectorcraft_color::BlendMode::Multiply;
+                doc.node_mut(layer).unwrap().isolate = true;
+                square
+            }
+        };
+        assert_eq!(preview_boxes(&mut s, "transparentObjects"), [(counted, 20.0, 40.0)], "{kind}");
+    }
+}
+
+/// Flattening for a file without transparency leaves out the art of a top layer at 0% opacity, with a fill
+/// of the layer or without, and keeps the type below it as type. The hidden object and the ruler guide of the
+/// layer stay.
+#[test]
+fn a_layer_at_no_opacity_leaves_the_type_below_it_in_a_file_without_transparency() {
+    let _settings = settings_lock();
+    for filled in [false, true] {
+        let mut s = session();
+        let text = run(&mut s, "text.create", json!({"x": 20, "y": 80, "text": "Hi", "size": 48}))["id"].as_u64().unwrap();
+        let red = rect(&mut s, 10.0, 30.0, 100.0, 80.0, "#ff0000");
+        let hidden = rect(&mut s, 10.0, 30.0, 50.0, 80.0, "#20a040");
+        let layer = move_to_layer_above(&mut s, &[red, hidden]);
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let guide = NodeKind::RulerGuide { vertical: true, pos: 5.0, angle: 0.0, artboard: None };
+        let guide = Node::new(doc.alloc_id(), guide);
+        doc.node_mut(NodeId(hidden)).unwrap().visible = false;
+        let kept = [NodeId(hidden), guide.id];
+        let above = doc.node_mut(layer).unwrap();
+        above.children_mut().unwrap().push(std::sync::Arc::new(guide));
+        above.opacity = 0.0;
+        if filled {
+            above.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(Color::rgb8(255, 221, 0)), Paint::None, 0.0).into();
+        }
+        let options = crate::cmd::FlattenOptions { no_transparency: Some(Default::default()), ..Default::default() };
+        let flat = crate::cmd::flatten::flatten_document(doc, &options).unwrap().unwrap();
+        let transparent: Vec<_> = flat.layers.iter().map(|l| l.shows_transparency()).collect();
+        assert_eq!(transparent, [false, false], "filled {filled}: the file has no transparency");
+        let left: Vec<_> = flat.layers[1].children().unwrap().iter().map(|n| n.id).collect();
+        assert_eq!(left, kept, "filled {filled}: the layer keeps only its hidden object and its ruler guide");
+        let below = flat.node(NodeId(text)).map(|n| matches!(n.kind, NodeKind::Text(_)));
+        assert_eq!(below, Some(true), "filled {filled}: the type stays type");
+    }
+}
+
+/// A flattening for a file without transparency leaves the art below a top layer at 0% opacity as it is.
+/// When Knockout Group is on for the page, the art of that layer removes the art below it on the canvas, so
+/// the two flatten together.
+#[test]
+fn a_layer_at_no_opacity_flattens_with_the_art_below_it_only_on_a_knockout_page() {
+    let _settings = settings_lock();
+    for knockout in [false, true] {
+        let mut s = session();
+        let blue = rect(&mut s, 10.0, 10.0, 180.0, 180.0, "#0000ff");
+        let red = rect(&mut s, 40.0, 40.0, 80.0, 80.0, "#ff0000");
+        let layer = move_to_layer_above(&mut s, &[red]);
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        doc.node_mut(layer).unwrap().opacity = 0.0;
+        doc.page_knockout = knockout;
+        let options = crate::cmd::FlattenOptions { no_transparency: Some(Default::default()), ..Default::default() };
+        let flat = crate::cmd::flatten::flatten_document(doc, &options).unwrap().unwrap();
+        assert_eq!(flat.node(NodeId(blue)).is_some(), !knockout, "knockout {knockout}: whether the art below stays as it is");
+        let shown = picture(&s);
+        let inside = if knockout { [255, 255, 255] } else { [0, 0, 255] };
+        assert_eq!(pixel(&shown, Point::new(80.5, 80.5)), inside, "knockout {knockout}: the canvas under the layer");
+        assert_eq!(pixel(&shown, Point::new(20.5, 20.5)), [0, 0, 255], "knockout {knockout}: the canvas beside the layer");
+    }
 }
 
 /// The Flattener Preview lists a pattern of a layer's own fill with the id of the layer, and that of the
