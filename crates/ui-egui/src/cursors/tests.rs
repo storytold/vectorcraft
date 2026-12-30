@@ -137,7 +137,7 @@ fn a_pointer_clicks_at_the_tip_of_its_drawing() {
         for scale in DISPLAY_SCALES {
             let image = app_image(c, scale, false);
             let [width, hx, hy] = [image.size[0], image.hotspot[0], image.hotspot[1]].map(usize::from);
-            let drawn = || image.rgba.chunks_exact(4).enumerate().filter(|(_, px)| px[3] > 0).map(|(i, _)| (i % width, i / width));
+            let drawn = || image.rgba.as_chunks::<4>().0.iter().enumerate().filter(|(_, px)| px[3] > 0).map(|(i, _)| (i % width, i / width));
             let left = drawn().map(|(x, _)| x).min().expect("the pointer is drawn");
             let bottom = drawn().map(|(_, y)| y).max().expect("the pointer is drawn");
             // The white edge around the drawing reaches past its tip.
