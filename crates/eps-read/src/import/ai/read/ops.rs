@@ -228,17 +228,17 @@ impl<'a> Reader<'a> {
 
     /// `/identifier (string) XT` (version 7 specification §7): a tag on the object before it. The
     /// `AdobeURL` tag sets the object's URL, and every other tag is added to the object's data in
-    /// order, up to [`MAX_TAGS`]. The tag of a brushed path ([`super::brushed_path::TAG`]), a tag with no
-    /// object before it, one with an empty identifier, or with an identifier or string longer than [`MAX_TAG_TEXT`] bytes is ignored, and so are tags in a
-    /// pattern's or brush's art, which is not an object of the document. A compound clipping path's tags are its own,
-    /// not those of the compound path that paints its fill apart from it.
+    /// order, up to [`MAX_TAGS`]. The brushed-path tag ([`super::brushed_path::TAG`]) is ignored when
+    /// its string is empty. Tags with no preceding object, an empty identifier, or an identifier or
+    /// string longer than [`MAX_TAG_TEXT`] bytes are ignored, as are tags in a pattern's or brush's
+    /// art. A compound clipping path's tags stay with the clipping path itself.
     fn object_tag(&mut self, vals: &[V], hidden: bool) {
         let [.., V::Name(id), V::Str(value)] = vals else {
             self.note_unknown("XT", hidden);
             return;
         };
         let too_long = id.len() > MAX_TAG_TEXT || value.len() > MAX_TAG_TEXT;
-        if id.is_empty() || id == super::brushed_path::TAG || too_long || !self.after_object || self.pattern.is_some() {
+        if id.is_empty() || (id == super::brushed_path::TAG && value.is_empty()) || too_long || !self.after_object || self.pattern.is_some() {
             return;
         }
         let (id, value) = (id.clone(), obj::text(value));
@@ -1795,7 +1795,7 @@ pub(super) fn stand_for(look: &mut Node, object: &Node) {
 
 /// A locked fallback group takes the original object's lock. Its members keep only the locks
 /// they acquired independently within the look.
-fn remove_inherited_look_locks(look: &mut Node, origins: &LockOrigins) {
+pub(super) fn remove_inherited_look_locks(look: &mut Node, origins: &LockOrigins) {
     let Some(origin) = origins.origin(look.id) else { return };
     clear_child_locks(look, origins, origin);
 }

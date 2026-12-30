@@ -626,7 +626,9 @@ impl<'a> Reader<'a> {
         if let Some(i) = self.instance.take() {
             self.set_instance(&i);
         }
-        let (fill_paint, stroke_paint) = (self.pending_fill.take(), self.pending_stroke.take());
+        let (fill_gradient, stroke_gradient) = (self.pending_fill.take(), self.pending_stroke.take());
+        let unread_gradient = (fill_gradient.as_ref().is_some_and(Result::is_err), stroke_gradient.as_ref().is_some_and(Result::is_err));
+        let (fill_paint, stroke_paint) = (fill_gradient.and_then(Result::ok), stroke_gradient.and_then(Result::ok));
         let missing = self.symbol.as_mut().map_or((false, false), |h| (std::mem::take(&mut h.missing_fill), std::mem::take(&mut h.missing_stroke)));
         let (fill, stroke) = match op.to_ascii_lowercase().as_str() {
             "f" => (true, false),
@@ -703,6 +705,7 @@ impl<'a> Reader<'a> {
         let unread_bounds = unread.then(|| node.visual_bounds()).flatten();
         let unread_id = node.id;
         self.add(node, hidden)?;
+        self.partly_read.extend((unread || (fill && unread_gradient.0) || (stroke && unread_gradient.1)).then_some(unread_id));
         if unread {
             self.skip();
         }
@@ -832,6 +835,7 @@ impl<'a> Reader<'a> {
         }
         let st = self.stroke_layer(if unread { Paint::None } else { gs.stroke.clone() }, &gs);
         let Some(n) = self.frames.last_mut().and_then(|f| f.children.last_mut()) else { return };
+        self.partly_read.extend(self.pending_unread_stroke.then_some(n.id));
         if close_path
             && let NodeKind::Path { path, .. } = &mut n.kind
             && let Some(subpath) = path.subpaths.last_mut()
@@ -889,10 +893,11 @@ impl<'a> Reader<'a> {
             let missing = if i.stroke { &mut head.missing_stroke } else { &mut head.missing_fill };
             *missing = paint.is_none();
         }
+        let pending = if i.stroke { &mut self.pending_stroke } else { &mut self.pending_fill };
         match paint {
-            Some(p) if i.stroke => self.pending_stroke = Some(p),
-            Some(p) => self.pending_fill = Some(p),
+            Some(p) => *pending = Some(Ok(p)),
             None => {
+                pending.get_or_insert(Err(()));
                 let name = i.name.as_deref().map(super::obj::paint_text).unwrap_or_default();
                 self.warn(&format!("gradient “{name}” isn't defined in the file: a plain colour stands in for it"));
             }

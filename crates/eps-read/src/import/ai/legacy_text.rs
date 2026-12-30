@@ -1245,7 +1245,7 @@ impl Reader<'_> {
         if let Some(i) = self.instance.take() {
             self.set_instance(&i);
         }
-        let (fill_paint, stroke_paint) = (self.pending_fill.take(), self.pending_stroke.take());
+        let (fill_paint, stroke_paint) = (self.pending_fill.take().and_then(Result::ok), self.pending_stroke.take().and_then(Result::ok));
         let missing = self.symbol.as_mut().map_or((false, false), |h| (std::mem::take(&mut h.missing_fill), std::mem::take(&mut h.missing_stroke)));
         self.end_path_quietly();
         if path.elements().is_empty() {

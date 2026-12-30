@@ -30258,16 +30258,15 @@ fn art_record(name: &str, width: f32, switches: [u8; 3]) -> Vec<u8> {
     bytes
 }
 
-/// A brushed path of a version 8 file opens as the path, its stroke in the brush at its weight, without
-/// what the brush drew. The tags after it are its own, but for the one that only says a brush drew it.
+/// A version 8 brushed path opens with its brush, fills and tags. An empty brush tag is omitted.
 #[test]
 fn a_version_8_brushed_path_opens_with_its_brush() {
-    // GUARDS: the path came in under a group of what its brush drew, tagged Adobe_Brushed_Path.
     let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
     let record = calligraphic_record("Six D", [(6.0, 2.0), (40.0, 10.0), (30.0, 180.0)], [2, 5, 6]);
     let look = format!("{RED}{}f\n", rect_path(20.0, 18.0, 100.0, 62.0));
     let path = version_8_brushed(CALLIGRAPHIC, &look, &record);
-    let r = read_ok(&format!("{def}{}", layer(&format!("{path}/AdobeURL (https://example.com/b) XT\n{path}"))));
+    let tagged = format!("{path}/AdobeURL (https://example.com/b) XT\n/Adobe_Brushed_Path (data) XT\n");
+    let r = read_ok(&format!("{def}{}", layer(&format!("{tagged}{path}"))));
     let a = art(&r.doc);
     assert_eq!(a.len(), 2, "{a:#?}");
     for n in &a {
@@ -30277,14 +30276,97 @@ fn a_version_8_brushed_path_opens_with_its_brush() {
         assert!(st.brush_options.is_empty(), "the brush's own settings: {st:?}");
         assert!(n.appearance.fill().is_none_or(|f| f.paint.is_none()), "{n:#?}");
     }
-    assert_eq!(tags(&a[0]), ("https://example.com/b".to_string(), vec![]));
+    assert_eq!(tags(&a[0]), ("https://example.com/b".into(), vec![("Adobe_Brushed_Path".into(), "data".into())]));
+    assert_eq!(tags(&a[1]), (String::new(), vec![]));
     assert!(!r.warnings.iter().any(|w| w.contains("drawn look")), "{:?}", r.warnings);
-    // A path that is also filled keeps its fill under the stroke.
     let filled = path.replace("%_S\n", "%_B\n").replace("%_u\n", "%_u\n%_1 0 0 0 0 1 1 Xa\n");
     let a = art(&read_ok(&format!("{def}{}", layer(&filled))).doc);
     assert_eq!(a.len(), 1, "{a:#?}");
     assert_eq!(a[0].appearance.fill().and_then(|f| f.paint.color()), Some(Color::rgb(0.0, 1.0, 1.0)), "{a:#?}");
     assert_eq!(a[0].appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Six D"), "{a:#?}");
+}
+
+/// A version 8 layer holds a live path and the drawn look of a path with an unreadable record.
+#[test]
+fn version_8_layers_keep_live_brushed_paths_and_fallbacks() {
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let record = calligraphic_record("Six D", [(6.0, 2.0), (40.0, 10.0), (30.0, 180.0)], [2, 5, 6]);
+    let look = format!("{RED}{}f\n", rect_path(20.0, 18.0, 100.0, 62.0));
+    let live = version_8_brushed(CALLIGRAPHIC, &look, &record);
+    let fallback = version_8_brushed(CALLIGRAPHIC, &look, &[]);
+    let data = stream(&format!("{def}{}", layer7("L", &format!("{live}{fallback}")))).replacen("%AI5_FileFormat 14.0", "%AI5_FileFormat 4.0", 1);
+    let r = read(data.as_bytes()).unwrap();
+    let a = art(&r.doc);
+    let [live, fallback] = a.as_slice() else { panic!("{a:#?}") };
+    assert_eq!(live.appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Six D"), "{a:#?}");
+    assert!(matches!(fallback.kind, NodeKind::Group { .. }), "{a:#?}");
+    assert_eq!(fallback.children().map(Vec::len), Some(1), "{a:#?}");
+}
+
+/// A brushed path on commented lines opens with its brush.
+#[test]
+fn a_version_8_brushed_path_on_commented_lines_opens_with_its_brush() {
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let record = calligraphic_record("Six D", [(6.0, 2.0), (40.0, 10.0), (30.0, 180.0)], [2, 5, 6]);
+    let look = format!("{RED}{}f\n", rect_path(20.0, 18.0, 100.0, 62.0));
+    let path = hidden_once(&version_8_brushed(CALLIGRAPHIC, &look, &record));
+    let a = art(&read_ok(&format!("{def}{}", layer(&path))).doc);
+    assert_eq!(a.len(), 1, "{a:#?}");
+    assert!(matches!(a[0].kind, NodeKind::Path { .. }), "{a:#?}");
+    assert_eq!(a[0].appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Six D"), "{a:#?}");
+}
+
+/// A later path still takes the file style whose name is reused to read a brushed path.
+#[test]
+fn a_version_8_brushed_path_leaves_a_file_style_with_the_same_name() {
+    let name = "brushed path of a version 8 file";
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let style = brushed_style("Six D", 0.5, SIX_D_SETTINGS, [2, 5, 6], 0).replace("(Inked)", &format!("({name})"));
+    let record = calligraphic_record("Six D", [(6.0, 2.0), (40.0, 10.0), (30.0, 180.0)], [2, 5, 6]);
+    let look = format!("{RED}{}f\n", rect_path(20.0, 18.0, 100.0, 62.0));
+    let path = version_8_brushed(CALLIGRAPHIC, &look, &record);
+    let later = format!("20 30 m\n100 70 L\nn\n0 ({name}) XW\n");
+    let a = art(&read_ok(&format!("{def}{style}{}", layer(&format!("{path}{later}")))).doc);
+    let [first, later] = a.as_slice() else { panic!("{a:#?}") };
+    assert_eq!(first.appearance.stroke().and_then(|s| s.brush.as_deref()), Some("Six D"), "{a:#?}");
+    let st = later.appearance.stroke().unwrap();
+    assert_eq!((st.brush.as_deref(), st.width), (Some("Six D"), 0.5), "{a:#?}");
+}
+
+/// A brush plug-in's XP inside a compound path leaves all its members in place.
+#[test]
+fn a_version_8_brush_xp_leaves_compound_path_members_in_place() {
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let source = hidden_once(&format!("u\n{RED}{}f\nU\n", rect_path(5.0, 5.0, 10.0, 10.0)));
+    let look = format!("{RED}{}f\n", rect_path(20.0, 18.0, 100.0, 62.0));
+    let record = calligraphic_record("Six D", [(6.0, 2.0), (40.0, 10.0), (30.0, 180.0)], [2, 5, 6]);
+    let with_xp = format!("*u\n{source}{}*U\n", version_8_brush_art(CALLIGRAPHIC, &look, &record));
+    let plain = format!("*u\n{source}0 Ap\n0 A\nu\n{look}U\n*U\n");
+    let nodes = |body: &str| {
+        let mut nodes = vec![];
+        read_ok(&format!("{def}{}", layer(body))).doc.walk(|n| nodes.push((std::mem::discriminant(&n.kind), n.geometric_bounds())));
+        nodes
+    };
+    let expected = nodes(&plain);
+    assert!(expected.len() > 1, "the layer and what is on it");
+    assert_eq!(nodes(&with_xp), expected);
+}
+
+/// A drawn group keeps the source path's visibility, lock and tags.
+#[test]
+fn a_version_8_brush_fallback_keeps_the_paths_state() {
+    let def = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let look = format!("{RED}{}f\n", rect_path(20.0, 18.0, 100.0, 62.0));
+    let path = version_8_brushed(CALLIGRAPHIC, &look, &[])
+        .replace("%_S\n", "%_1 A\n%_1 Xw\n%_S\n%_/Source (original) XT\n")
+        .replace("0 Ap\n0 A\n", "0 Xw\n0 Ap\n1 A\n");
+    let a = art(&read_ok(&format!("{def}{}", layer(&path))).doc);
+    let [group] = a.as_slice() else { panic!("{a:#?}") };
+    assert!(matches!(group.kind, NodeKind::Group { .. }), "{a:#?}");
+    assert!(!group.visible && group.locked, "{a:#?}");
+    assert_eq!(tags(group), (String::new(), vec![("Source".into(), "original".into())]));
+    let [drawn] = group.children().unwrap().as_slice() else { panic!("{a:#?}") };
+    assert!(drawn.visible && !drawn.locked, "{a:#?}");
 }
 
 /// The settings a version 8 file's path gives its brush are the stroke's own where they differ from the
@@ -30309,12 +30391,9 @@ fn a_version_8_brushed_path_has_the_settings_of_its_record() {
     }
 }
 
-/// What the brush drew stays, without the path under it, where the path can't open with its brush: a
-/// Scatter or Pattern brush, a record that isn't read or that the file ends early, a flip, a brush the
-/// file doesn't hold, and settings that draw something else. A note says so.
+/// An unreadable or unsupported brushed path keeps its drawn look and gets an import note.
 #[test]
 fn a_version_8_brushed_path_that_isnt_read_keeps_what_its_brush_drew() {
-    // GUARDS: the path came in under what the brush drew too.
     let pen = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
     let ribbon = format!("{}{}", lopsided_art("Ribbon art"), plugin_object(ART_BRUSH, "Ribbon", RIBBON));
     let settings = [(6.0, 2.0), (40.0, 10.0), (30.0, 180.0)];
@@ -30322,15 +30401,23 @@ fn a_version_8_brushed_path_that_isnt_read_keeps_what_its_brush_drew() {
     let larger = [(60.0, 2.0), (40.0, 10.0), (30.0, 180.0)];
     let look = format!("{RED}{}f\n", rect_path(20.0, 18.0, 100.0, 62.0));
     let path = |plugin: &str, record: &[u8]| version_8_brushed(plugin, &look, record);
+    let complete = path(CALLIGRAPHIC, &good);
+    let (before_hex, hex) = complete.split_once(" XP\n").unwrap();
+    let (first_line, rest) = hex.split_once('\n').unwrap();
+    let interrupted = format!("{before_hex} XP\n{first_line}\n% record interrupted\n{rest}");
     for (why, art_lines) in [
         ("a Scatter brush", path(SCATTER, &art_record("Dots", 1.0, [0; 3]))),
         ("a Pattern brush", path(PATTERN_BRUSH, &art_record("Fence", 1.0, [0; 3]))),
         ("a short record", path(CALLIGRAPHIC, &good[..30])),
         ("a record the file ends early", path(CALLIGRAPHIC, &good).replace(" 49 XP", " 80 XP")),
+        ("a nonhex comment in the record", interrupted),
+        ("a fractional record length", path(CALLIGRAPHIC, &good).replace(" 49 XP", " 49.5 XP")),
         ("a record too long to read", path(CALLIGRAPHIC, &good).replace(" 49 XP", " 5000 XP")),
         ("a record without bytes", path(CALLIGRAPHIC, &good).replace(" 49 XP", " 0 XP")),
         ("an unknown code", path(CALLIGRAPHIC, &calligraphic_record("Six D", settings, [9, 5, 6]))),
         ("a dashed path", path(CALLIGRAPHIC, &good).replace("[]0 d", "[4 2]0 d")),
+        ("two source paths", path(CALLIGRAPHIC, &good).replace("%_U\n", "%_20 30 m\n%_100 70 L\n%_S\n%_U\n")),
+        ("an undefined pattern fill", path(CALLIGRAPHIC, &good).replace("%_S\n", &format!("%_0 1 1 0 1 0 0 Xa\n%_{ABSENT} p\n%_B\n"))),
         ("a flip", path(ART_BRUSH, &art_record("Ribbon", 1.0, [0, 1, 0]))),
         ("a brush the file doesn't hold", path(CALLIGRAPHIC, &calligraphic_record("Nowhere", settings, [2, 5, 6]))),
         ("settings that draw something else", path(CALLIGRAPHIC, &calligraphic_record("Six D", larger, [2, 5, 6]))),
@@ -30343,7 +30430,14 @@ fn a_version_8_brushed_path_that_isnt_read_keeps_what_its_brush_drew() {
         assert_eq!(tags(&a[0]), (String::new(), vec![]), "{why}");
         assert!(r.warnings.iter().any(|w| w.contains("drawn look")), "{why}: {:?}", r.warnings);
     }
-    // A plain object before what a brush drew isn't its path: it stays.
+}
+
+/// A plain object before the drawn look stays in place.
+#[test]
+fn a_version_8_brush_record_leaves_a_plain_object_before_its_look() {
+    let pen = plugin_object(CALLIGRAPHIC, "Six D", SIX_D);
+    let good = calligraphic_record("Six D", [(6.0, 2.0), (40.0, 10.0), (30.0, 180.0)], [2, 5, 6]);
+    let look = format!("{RED}{}f\n", rect_path(20.0, 18.0, 100.0, 62.0));
     let before = format!("{RED}{}f\n{}", rect_path(0.0, 0.0, 5.0, 5.0), version_8_brush_art(CALLIGRAPHIC, &look, &good));
     let a = art(&read_ok(&format!("{pen}{}", layer(&before))).doc);
     assert_eq!(a.len(), 2, "{a:#?}");

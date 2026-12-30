@@ -369,7 +369,7 @@ macOS cursor delivery (#2292) is narrowed to a native host adapter using the exi
   that leave no art between them, a `Spacing`, `Adjustment` or `FoldAdjustment` other than 0, 1 and 1, art with
   gradients, patterns, effects or masks, or with strokes past 10,000 subpaths, segments, dashes, width points and custom arrowhead anchors) and type with an Art brush keep the drawn look.
   Paths with a Calligraphic or an Art brush in version 8 files, which hold the brush's settings in a record after the
-  drawn look, open the same way (2026-12-30).
+  drawn look, open the same way. A path that is dashed, flips its art or scales it proportionately keeps the drawn look (2026-12-30).
 
 - **Done (2026-11-14):** Calligraphic paths whose brush filter holds an entry that isn't read or a variable width
   keep their drawn look. So do paths followed by samples of the pen (`(…) Xt n XD`) whose Calligraphic brush varies

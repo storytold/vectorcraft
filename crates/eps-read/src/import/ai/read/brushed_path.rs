@@ -22,13 +22,13 @@
 use vectorcraft_doc::appearance::AppearanceItem;
 
 use super::legacy_object::last_kept;
-use super::ops::show_look_members;
+use super::ops::{remove_inherited_look_locks, show_look_members, stand_for};
 use super::{Node, NodeId, NodeKind, Paint, Reader, V};
 use crate::import::ai::blend::hex_bytes;
 use crate::import::ai::brush::{PathBrush, Tool, calligraphic, tool, variation};
 use crate::import::ai::style::{ArtStyle, ItemLook, StyleItem};
 
-/// The tag after a brushed path. It says only that a brush drew the art, so it isn't kept.
+/// The tag after a brushed path. An empty value marks the art as brushed. A nonempty value is object data.
 pub(super) const TAG: &str = "Adobe_Brushed_Path"; // brand-ok: the tag's name in the files
 /// The most bytes read of one record.
 const MAX_RECORD: usize = 4096;
@@ -119,14 +119,14 @@ impl Reader<'_> {
     /// The `XP` of the brush tool `plugin` with a record of `len` bytes, after the end of the group
     /// `drawn_ended`, ends a brushed path of a version 8 file: its record follows. Whether it does. In a
     /// newer file the drawn art is a drawn look ([`Reader::looks`]) or a part of a compound path, and the
-    /// path comes after it. A record with no bytes or more than [`MAX_RECORD`] isn't read.
+    /// path comes after it. Only whole byte counts from 1 to [`MAX_RECORD`] are read.
     pub(super) fn begin_brushed_path(&mut self, plugin: &str, len: f64, hidden: bool, drawn_ended: Option<NodeId>) -> bool {
         let Some(tool) = tool(plugin) else { return false };
         let drawn = self.frames.last().and_then(|f| f.children.get(last_kept(&f.children, &self.legacy_left_out)?));
         if self.in_compound() || drawn.is_some_and(|n| self.looks.contains(&n.id)) {
             return false;
         }
-        let len = if (1.0..=MAX_RECORD as f64).contains(&len) { len as usize } else { 0 };
+        let len = if (1.0..=MAX_RECORD as f64).contains(&len) && len.fract() == 0.0 { len as usize } else { 0 };
         self.brushed_path = Some(PendingBrushedPath { plugin: plugin.to_string(), tool, record: (len, vec![]), hidden, drawn_ended });
         true
     }
@@ -140,16 +140,32 @@ impl Reader<'_> {
         };
         let bytes = hex_bytes(&hex).filter(|bytes| bytes.len() == len).unwrap_or_default();
         let named = settings(tool, &bytes).and_then(|(name, brush)| Some((self.names.text(&V::Str(name.to_vec()))?, brush)));
-        let scale = self.space_scale();
-        match named.and_then(|(name, brush)| brushed_style(&object, name, brush, scale)) {
+        let style = named.and_then(|(name, brush)| brushed_style(&object, name, brush, self.space_scale())).filter(|_| {
+            let mut partly_read = false;
+            object.walk(&mut |n| partly_read |= self.partly_read.contains(&n.id));
+            !partly_read
+        });
+        match style {
             Some(style) => self.brush_source(object, style, hidden),
             None => {
                 self.drawn_looks += usize::from(!hidden);
                 self.end_plugin_group(&plugin, drawn_ended);
+                self.keep_brushed_look(&object);
             }
         }
         // The tags that follow are the brushed path's.
         self.set_after_object(true);
+    }
+
+    /// The surviving drawn group takes the source object's state and attributes.
+    fn keep_brushed_look(&mut self, object: &Node) {
+        let Some(look) = self.frames.last_mut().and_then(|f| f.children.last_mut()) else { return };
+        show_look_members(look, &self.own_states, &self.joined_hidden);
+        if object.locked && look.locked {
+            remove_inherited_look_locks(look, &self.lock_origins);
+        }
+        self.lock_origins.replace(look.id, object);
+        stand_for(look, object);
     }
 
     /// Take out the path on `%_` lines before what its brush drew, the last object, which is on `%_`
@@ -178,7 +194,13 @@ impl Reader<'_> {
         let [only] = children.as_slice() else { return Some(source) };
         let mut object = Node::clone(only);
         object.visible &= source.visible;
+        if source.locked && !object.locked {
+            self.lock_origins.replace(object.id, &source);
+        }
         object.locked |= source.locked;
+        if self.partly_read.contains(&source.id) {
+            self.partly_read.insert(object.id);
+        }
         Some(object)
     }
 
@@ -247,6 +269,15 @@ mod tests {
         assert_eq!(brush, PathBrush::Art([2.0, 0.505, 0.0, 1.0, 0.0, 0.0, 0.0, 0.505, 0.505, 0.0, 0.0, 0.0, 0.0, 1.0]));
         for switches in [1, 0x100, 0x1_0000] {
             assert_eq!(settings(Tool::Art, &record(&words(switches), "Ink")), None, "{switches:#x}");
+        }
+    }
+
+    /// A record with a nonfinite setting is unreadable.
+    #[test]
+    fn a_record_with_a_nonfinite_setting_is_unreadable() {
+        for width in [f32::NAN, f32::INFINITY] {
+            let words = [0x0102_0304, width.to_bits(), 0, 0x0100_0000, 2];
+            assert_eq!(settings(Tool::Art, &record(&words, "Ink")), None, "{width}");
         }
     }
 }
