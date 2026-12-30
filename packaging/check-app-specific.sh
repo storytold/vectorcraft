@@ -35,7 +35,7 @@ from pathlib import Path
 AUTOMATIC = {"advisories.yml", "house-rules.yml", "nightly-check.yml", "nix.yml", "packaging-lint.yml", "release-rpm-smoke.yml"}
 STARTED = "(github.event_name != 'pull_request' || needs.start.outputs.run == 'true')"
 # The jobs of ci.yml that a push to a pull request starts, and the beginnings of the conditions no pull request meets.
-CI_JOBS = {"turn", "lint"}
+CI_JOBS = {"turn", "lint", "light-tests"}
 NOT_ON_PULL_REQUESTS = ("${{ !cancelled() && github.event_name != 'pull_request' && ", "github.event_name == 'schedule'")
 found = 0
 for path in sorted(Path(".github/workflows").glob("*.y*ml")):
@@ -60,6 +60,17 @@ for path in sorted(Path(".github/workflows").glob("*.y*ml")):
         waits = "start" in ([needs] if isinstance(needs, str) else needs) and joined and "||" not in others
         assert waits, f"{path}: `{name}` does not wait for `start`"
 assert found, "no workflow waits for start-ci.yml"
+# The light tests are the same for a push to a pull request and for pr-tests.yml, and never stand in for the full tests.
+ci, by_hand = (yaml.safe_load(Path(".github/workflows", name).read_text())["jobs"] for name in ("ci.yml", "pr-tests.yml"))
+light = ci["light-tests"]
+assert light["uses"] == by_hand["tests"]["uses"] == "./.github/workflows/light-tests.yml", "the two ways to start the light tests differ"
+condition = " ".join(light["if"].split())
+shown = " ".join(light["name"].split())
+runs = condition.removeprefix("${{ !cancelled() && ").removesuffix(" }}")
+assert runs.startswith("github.event_name == 'pull_request' && ") and runs.endswith(" && needs.start.outputs.run != 'true'"), \
+    "ci.yml: `light-tests` runs outside pull requests or beside the full tests"
+assert shown == "${{ " + runs + " && 'light tests' || 'light tests (not started)' }}", "ci.yml: a skipped `light-tests` has the name of one that ran"
+assert "light-tests" not in ci["gate"]["needs"], "ci.yml: `gate` counts the light tests"
 print("Pull request tests wait for start-ci.yml")
 PYEOF
 

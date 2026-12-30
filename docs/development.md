@@ -936,11 +936,12 @@ The rule does not follow a `mod $name;` in a macro. For a file that is loaded in
 
 ## When CI runs
 
-Opening a pull request, pushing to it or reopening it starts the `gate / lint` check (`cargo xtask ci checks`) and
-the checks that take a minute or two and build no part of the app: `advisories.yml`, `house-rules.yml`,
-`nightly-check.yml`, `nix.yml`, `packaging-lint.yml` and `release-rpm-smoke.yml`, each for the files it covers.
+Opening a pull request, pushing to it or reopening it starts the `gate / lint` check (`cargo xtask ci checks`), the
+[light tests](#light-tests) and the checks that take a minute or two and build no part of the app: `advisories.yml`,
+`house-rules.yml`, `nightly-check.yml`, `nix.yml`, `packaging-lint.yml` and `release-rpm-smoke.yml`, each for the
+files it covers.
 
-The builds and tests start when a person with triage access to the repository adds a label:
+The other builds and the full tests start when a person with triage access to the repository adds a label:
 
 | Label | What it starts |
 |---|---|
@@ -962,6 +963,35 @@ without it first.
 Pushes to `main`, the scheduled runs, the release branches and the runs started by hand on the Actions page do not wait
 for a label. A new workflow that builds or tests pull requests calls `.github/workflows/start-ci.yml` in a job named
 `start`, and its other jobs need that job. `packaging/check-app-specific.sh` fails when one does not.
+
+### Light tests
+
+The light tests are the tests of the crates that a pull request changes, on its head merged with the newest base. A
+crate counts as changed when it owns a changed file, or reads one that `[package.metadata.craft] reads` in its
+`Cargo.toml` names. The crates that depend on it are left to the full tests, so a pass here does not replace the check
+`gate / gate (ubuntu-24.04)`.
+
+- Every push to a pull request, from a fork too, starts them as the check
+  `light tests / changed crates (ubuntu-24.04)`. The summary of the run says how many tests passed, or names the
+  ones that failed. The label that starts the full tests skips them, and the check is then called
+  `light tests (not started)`.
+- A push whose last commit message has `[skip ci]` starts nothing. A person who can start workflows then runs the lint
+  checks and the light tests by hand. The results are the commit statuses `lint` and `tests` of the head commit:
+
+  ```sh
+  gh workflow run lint.yml -f pr=<number>
+  gh workflow run pr-tests.yml -f pr=<number>
+  ```
+
+- A head that conflicts with the base is tested alone when the tests are started by hand, and the status says so.
+- A change of the documentation, the workflows or the assets runs no test and passes, unless a crate reads the file.
+- A change of the root `Cargo.toml`, the toolchain, `.cargo` or `.config`, or in more crates than the job has time for,
+  also runs no test here. The check passes, and its result says that the full CI tests the change. A crate that only
+  reads a changed file is left out when it does not fit beside the others. `xtask/src/changed.rs` has the limit.
+
+`cargo xtask ci changed upstream/main` runs the same tests on your computer, for the committed and the uncommitted
+changes of tracked files. With `list` after it, the command only prints the crates. It needs
+[cargo-nextest](https://nexte.st).
 
 ## Tests
 
