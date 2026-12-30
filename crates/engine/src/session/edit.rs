@@ -2760,7 +2760,7 @@ impl Session {
             self.notify_deselection();
         }
         self.keep_crop_box_for_selected();
-        if self.tool.id() == vectorcraft_tools::curvature_circle::ID || self.tool.holds_numbered_points() || (changed && field_preview) {
+        if self.tool_hears_commits() || (changed && field_preview) {
             self.after_command(None);
         }
         Ok(())

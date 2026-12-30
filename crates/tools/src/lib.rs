@@ -283,6 +283,11 @@ pub trait Tool: Send {
     fn busy(&self) -> bool {
         false
     }
+    /// Is the pointer loaded with text from a port, with no press placing it? The tool is
+    /// [`Self::busy`] then, and commands still run.
+    fn holds_loaded_text(&self) -> bool {
+        false
+    }
     /// Can releasing the held press edit the document?
     fn edits_on_release(&self) -> bool {
         true

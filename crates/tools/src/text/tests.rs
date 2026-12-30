@@ -2400,6 +2400,36 @@ fn a_click_on_a_port_ends_the_editing_and_loads_the_text() {
     }
 }
 
+/// The loaded text is dropped when a command locks or hides the type it came from, also while the button that places
+/// the text is down: the release threads nothing.
+#[test]
+fn text_loaded_from_type_that_is_locked_or_hidden_is_dropped() {
+    let (d, ids) = area_frames(&["Hi"]);
+    let id = ids[0];
+    let (mut locked, mut hidden) = (d.clone(), d.clone());
+    locked.node_mut(id).unwrap().locked = true;
+    hidden.node_mut(id).unwrap().visible = false;
+    let (mut sel, p) = (Selection::default(), paint());
+    sel.set([id]);
+    let before = cx(&d, &sel, &p);
+    for (case, changed) in [("locked", &locked), ("hidden", &hidden)] {
+        let after = cx(changed, &sel, &p);
+        let mut tool = TypeTool::new("type");
+        for pressed in [false, true] {
+            assert!(click(&mut tool, &before, OUT_PORT.x, OUT_PORT.y).is_empty());
+            assert!(tool.holds_loaded_text(), "{case}: loaded");
+            if pressed {
+                tool.pointer(&before, &PointerEvent::new(PointerKind::Down, EMPTY.x, EMPTY.y));
+                let up = tool.pointer(&after, &PointerEvent::new(PointerKind::Up, EMPTY.x, EMPTY.y));
+                assert_eq!(up, vec![], "{case}: the release threads nothing");
+            } else {
+                assert_eq!(tool.after_command(&after), vec![], "{case}");
+            }
+            assert!(!tool.holds_loaded_text() && !tool.busy(), "{case}, pressed {pressed}: the text is dropped");
+        }
+    }
+}
+
 /// The ports of type on a path load its text with a Type tool too.
 #[test]
 fn a_click_on_the_out_port_of_type_on_a_path_loads_its_text() {

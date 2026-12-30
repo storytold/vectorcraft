@@ -27189,7 +27189,8 @@ lies, to load the text. The next click
 threads it into the closed path, area type or type on a path under the pointer, which becomes the next frame; a click
 on empty canvas makes a new frame of the first one's kind, shape and size with its top-left corner at the click, and a
 drag draws a rectangle for the new frame. A click on the in port works the same way, but the frame placed comes
-before the clicked one: the story starts there and flows on into it. Escape or another tool drops the loaded text.
+before the clicked one: the story starts there and flows on into it. Escape or another tool drops the loaded text, and
+so does a command that deletes, locks or hides the type it came from. Keyboard shortcuts run while text is loaded.
 Each placement is one undo step (`text.thread.add`), which agents can run directly:
 
 `text.thread.add {from, to? | rect?: [x, y, width, height] | at?: [x, y], before?}` threads area type or type on a
