@@ -443,7 +443,7 @@ fn expand_keeping_paint(d: &mut Document, envs: Vec<NodeId>, left: &mut Vec<Node
     Ok(ids)
 }
 
-/// Object → Expand: the envelopes `envs` expanded ([`expand_keeping_paint`]).
+/// Object → Expand: each envelope in `envs` expanded ([`expand_keeping_paint`]).
 pub(in super::super) fn expand_envelopes(d: &mut Document, envs: Vec<NodeId>, left: &mut Vec<NodeId>) -> Result<()> {
     expand_keeping_paint(d, envs, left).map(|_| ())
 }
@@ -463,7 +463,7 @@ pub(in super::super) fn envelopes_under(d: &Document, roots: &[NodeId], held: &H
         }
     }
     let mut envs = vec![];
-    for n in roots.iter().filter_map(|root| d.node(*root)) {
+    for n in roots.iter().filter_map(|id| d.node(*id)) {
         collect(n, held, &mut envs);
     }
     envs

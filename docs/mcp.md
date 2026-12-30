@@ -13246,17 +13246,22 @@ Outline Stroke and plug-in effects on a group, symbol instance or live object re
 effect on an object around it builds the faces. Those faces leave out the own fills and strokes of a group or layer and, on
 any object, the raster effects, color adjustments, Pathfinder effects, Crop Marks, Vector Bevel, Vector Halftone and 3D
 effects, the effects of its fills and strokes, and the art of its brushes. They draw all characters of type in its own fills
-and strokes, or else in those of its first painted characters. Expand Appearance leaves an object with any of these, and
-type that it would outline in more than one fill or stroke, as it is, with a warning, or an error when nothing else expands,
+and strokes, or else in those of its first painted characters, and leave out its inline graphics. Expand Appearance leaves an
+object with any of these, and type that it would outline in more than one fill or stroke or that has inline graphics, color
+glyphs or a painted frame or type path, as it is, with a warning, or an error when nothing else expands,
 because its expanded art would make other faces or an image, from which a 3D effect builds nothing. It also leaves an object
 that would become a separate object for each of two or more fills and strokes, when the 3D effect is not Rotate or Rotate
 (Classic): the other 3D effects leave out the lower fills of a path (Revolve draws one fill or stroke of it) and draw the
 walls of its fill under its strokes, and separate objects each get a solid of their own. `object.expand` leaves the same
 objects, with everything in them, for the same reasons. In a group with any 3D effect it also leaves the brushed strokes of a
-path, and type without effects whose outlines would have other fills or strokes than the faces draw. When the 3D effect is not
+path, its strokes, gradient fills and pattern fills with geometry effects of their own, and type without effects whose
+outlines would have other fills, strokes or graphics than the faces draw. Under Revolve or Revolve (Classic) it leaves every
+stroke of a path, since these effects turn the path and not the outlines of its stroke. When the 3D effect is not
 Rotate or Rotate (Classic), it also leaves type with fills or strokes of its own both below and above its characters, and the
 gradient fills, pattern fills and strokes of a path that paints with more than one fill or stroke. The fills, strokes and
-brushes of type and paths in a compound shape do not count, because the compound shape draws them in its own. Expand the
+brushes of type and paths in a compound shape do not count, because the compound shape draws them in its own.
+`type.createOutlines` leaves the same type, and `object.path.outlineStroke` the same strokes: `leftLive` lists the IDs of
+the objects and `warning` gives the reason, which is the error when nothing else is outlined. Expand the
 object with the 3D effect instead (VectorCraft's own rule).
 
 `threeD.extrude`: `depth` (points, 0..2000, default 50), `twist` (degrees, 0..360, 0), `taper` (1..100%, 100),
@@ -16284,9 +16289,10 @@ of a dynamic symbol the fills and strokes always stay. `symbol.delete`, `links.e
 and `object.flattenTransparency` where it outlines strokes or type or takes objects apart, make the paths too, but replace the
 objects also when they can't: the group then paints the new shapes, and `warning` (or `warnings`) says so.
 Hidden effects of the group stay on it, hidden.
-Paint that reaches only objects that stay is left as it is. Type, live shapes and symbol instances in an envelope that stays
-are left editable, and so are the repeats in it whose copies of symbol instances have sampled colors. Expand still expands
-the blends, other repeats and placed documents in it, which it does first.
+Paint that reaches only objects that stay is left as it is. An envelope that stays keeps everything in it as it was. The
+exception is an envelope that a step before replaced: Expand Appearance made art of its effects, or of those of a group
+around it, or a blend, repeat, symbol instance or placed document that held it became art. Expand has then already made
+art of the blends, repeats, symbol instances and effects in it.
 When a compound shape, or a group around it, is selected, `object.path.outlineStroke`, `object.expand` and
 `object.flattenTransparency` leave the strokes of its members: the compound shape does not draw them, and outlines would
 change its area. A member selected on its own is outlined by `object.path.outlineStroke` and `object.expand`, for example
@@ -16704,8 +16710,11 @@ holds symbol instances that `object` expands, or when a group whose own fills an
 a stroke, a gradient fill or a pattern fill that nothing else in the selection has (a solid fill does not count), whether
 only their art or that group holds it, which Fill and Stroke reach only with `object` on;
 `strokeArt: {fill, gradient}`, present when only a compound shape with a stroke of its own holds such a fill, which Fill
-expands only with `stroke` on, since that makes the shape a path), and `object.mesh.create` on a gradient-filled object colours the
-mesh points as the gradient paints them, with the colors Object › Expand gives them.
+expands only with `stroke` on, since that makes the shape a path; the objects, type, fills and strokes that `object.expand`
+leaves to keep the faces of a 3D effect around the selection do not count, nor do the symbol instances, placed documents,
+blends, Repeats, Intertwine groups, envelopes, type and strokes that it leaves because a fill or stroke of a group around
+them stays), and
+`object.mesh.create` on a gradient-filled object colours the mesh points as the gradient paints them, with the colors Object › Expand gives them.
 `object.expand`, `effect.expandAppearance`, `type.createOutlines` and `object.path.outlineStroke` turn a dimension whose
 art they change into a plain group of that art, in the same undo step. `object.expand`, `effect.expandAppearance` and
 `object.path.outlineStroke` leave a dimension selected with art it measures, directly or in groups without fills,

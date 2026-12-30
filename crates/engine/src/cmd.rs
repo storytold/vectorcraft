@@ -45,6 +45,7 @@ pub(crate) mod effectcmd;
 pub use effectcmd::EFFECT_INCOMPLETE as APPEARANCE_INCOMPLETE;
 pub use effectcmd::read_texture_image;
 pub mod expand;
+mod faces;
 pub(crate) mod fileinfo;
 pub mod fileio;
 pub mod findfiles;

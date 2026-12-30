@@ -4158,8 +4158,12 @@ impl FacesAround {
     /// only when there is such an effect. A hidden object, one in a hidden object inside the one with the
     /// effect and one in a clipping path give no faces of their own. The steps of a blend can show hidden ones.
     pub(super) fn hold(&mut self, d: &Document, id: NodeId, solids: bool, reads: impl FnOnce() -> bool) -> bool {
+        self.hold_by(d, id, if solids { effects::is_solid_effect } else { effects::is_three_d }, reads)
+    }
+
+    /// [`Self::hold`] for the 3D effects whose ids `counts` picks.
+    pub(super) fn hold_by(&mut self, d: &Document, id: NodeId, counts: fn(&str) -> bool, reads: impl FnOnce() -> bool) -> bool {
         let Some(around) = d.ancestry(id) else { return false };
-        let counts = |fx: &str| if solids { effects::is_solid_effect(fx) } else { effects::is_three_d(fx) };
         let around: Vec<&Node> = around.iter().filter_map(|id| d.node(*id)).collect();
         // The first of them that shows `id`: the innermost one that is itself hidden, or else the outermost.
         let mut from = 0;

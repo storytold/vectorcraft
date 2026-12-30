@@ -6,6 +6,7 @@ use serde_json::json;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 use vectorcraft_engine_base::{EngineError, Result};
 
+use crate::expand::reads_own_paint;
 use crate::wraps::note_dropped;
 
 /// The natural size `d` records for symbol `name` (`None` when it records none).
@@ -30,8 +31,10 @@ pub fn set_natural_size(d: &mut Document, name: &str, size: Option<(f64, f64)>) 
 /// the art or on a wrapper when the art already has a mask, and so do its attributes. The art or the
 /// wrapper has the instance's mode in a compound shape ([`Node::stand_in_for`]). The wrapper carries the instance's
 /// compositing, object effects ([`vectorcraft_doc::symbol_overrides::art_effects`]) and box angle, and
-/// the text wrap options that the art has in the symbol.
-pub fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
+/// the text wrap options that the art has in the symbol. An instance draws no fills or strokes of its own,
+/// so the wrapper gets none, unless the faces that a 3D effect builds from the instance follow them
+/// ([`reads_own_paint`], which takes `solid`).
+pub fn expanded_instance(d: &mut Document, inst: &Node, solid: bool) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, xf } = &inst.kind else { return None };
     let sym = d.symbols.iter().find(|s| &s.name == symbol)?;
     let art = vectorcraft_doc::symbol_overrides::instance_art(&sym.art, inst);
@@ -53,6 +56,11 @@ pub fn expanded_instance(d: &mut Document, inst: &Node) -> Option<Node> {
         group.extras_mut().wrap = wrap;
         group.bbox_angle = inst.bbox_angle;
         group.appearance.effects = effects;
+        // Only an effect of the instance reads its paint, so an instance that needs it always gets the wrapper.
+        if reads_own_paint(d, inst, solid) {
+            group.appearance.items = inst.appearance.items.clone();
+            group.appearance.contents_index = inst.appearance.contents_index;
+        }
         group.opacity = inst.opacity;
         group.blend = inst.blend;
         group.isolate = inst.isolate;
@@ -128,15 +136,16 @@ pub fn sampling_makes_art(n: &Node, recolored: bool) -> bool {
 }
 
 /// Bake sampled symbol paints into editable art at this node. Leave its children to
-/// Repeat expansion, which must lay out their live Repeats before baking their sources.
-pub fn expand_colored_instance(d: &mut Document, art: &mut Node, left: &mut u64, mut depth: usize) -> Result<usize> {
+/// Repeat expansion, which must lay out their live Repeats before baking their sources. `solid` is as for
+/// [`expanded_instance`].
+pub fn expand_colored_instance(d: &mut Document, art: &mut Node, solid: bool, left: &mut u64, mut depth: usize) -> Result<usize> {
     while matches!(art.kind, NodeKind::SymbolInstance { .. }) && art.extras().repeater_color.is_some() && !sampled_instance_stays_linked(art) {
         if depth >= vectorcraft_doc::depth::MAX_DEPTH {
             return Err(EngineError::Other(crate::art::TOO_DEEP.into()));
         }
         let refusal = || EngineError::Other("Too many or unresolved sampled symbol pieces to expand".into());
         *left = left.checked_sub(expanded_bound(d, art)).ok_or_else(refusal)?;
-        let mut placed = expanded_instance(d, art).ok_or_else(refusal)?;
+        let mut placed = expanded_instance(d, art, solid).ok_or_else(refusal)?;
         take_instance_wrap(&mut placed, art);
         placed.visible &= art.visible;
         placed.locked |= art.locked;
@@ -151,7 +160,7 @@ pub fn expand_colored_instance(d: &mut Document, art: &mut Node, left: &mut u64,
 /// replaced.
 pub fn expand_in_place(d: &mut Document, id: NodeId) -> Result<bool> {
     let Some(inst) = d.node(id).cloned() else { return Ok(false) };
-    let Some(mut art) = expanded_instance(d, &inst) else { return Ok(false) };
+    let Some(mut art) = expanded_instance(d, &inst, false) else { return Ok(false) };
     let (par, idx, _) = d.position(id).ok_or(EngineError::NoNode(id))?;
     art.id = id;
     take_instance_wrap(&mut art, &inst);

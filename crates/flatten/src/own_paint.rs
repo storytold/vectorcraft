@@ -359,6 +359,11 @@ pub fn is_replaced_live(n: &Node) -> bool {
 /// Add the objects in `n` that have to stay as they are to `kept`: those [`reached`], and for Expand each
 /// [`reader`] too, with the live objects in them.
 fn add_kept(n: &Node, scope: PaintScope, change: Change<'_>, kept: &mut HashSet<NodeId>) {
+    add_kept_once(n, scope, false, change, kept);
+}
+
+/// [`add_kept`]. With `painted`, the own fills and strokes that [`paint_reaching`] makes art of count as none.
+fn add_kept_once(n: &Node, scope: PaintScope, painted: bool, change: Change<'_>, kept: &mut HashSet<NodeId>) {
     if reached(n, scope, change) || (change.all_live && reader(n, scope)) {
         kept.insert(n.id);
         n.walk(&mut |c| {
@@ -370,9 +375,11 @@ fn add_kept(n: &Node, scope: PaintScope, change: Change<'_>, kept: &mut HashSet<
     if change.passes_over(n) {
         return;
     }
+    let can_be_art = (change.all_live || !makes_members(n)) && !(n.visible && scope.shaped) && !stays_live(n, scope);
+    let becomes_art = painted && can_be_art && reaches(n, scope.clipping, change);
     let clip_at = n.clipping_path_index();
     for (i, c) in n.children().into_iter().flatten().enumerate() {
-        add_kept(c, scope.member(n, clip_at == Some(i)), change, kept);
+        add_kept_once(c, scope.through(n, clip_at == Some(i), !becomes_art), painted, change, kept);
     }
 }
 
@@ -688,6 +695,39 @@ pub fn kept_under(d: &Document, roots: &[NodeId], replaced: &Replaced<'_>) -> Ha
     kept
 }
 
+/// [`kept_under`] once the paint of the groups in `roots` that can become art is art ([`painted_roots`]),
+/// found without making that art. Paint that makes too many objects or incomplete art stays too, and what it
+/// reaches is not found here.
+pub fn kept_beside_art(d: &Document, roots: &[NodeId], replaced: &Replaced<'_>) -> HashSet<NodeId> {
+    let mut kept = HashSet::new();
+    for id in roots {
+        if let Some(n) = d.node(*id) {
+            add_kept_once(n, PaintScope::of(d, *id), true, Change::expand(replaced), &mut kept);
+        }
+    }
+    kept
+}
+
+/// Those of the objects `ids` that [`before_leaving`] returns, found without making the art of any paint. Paint
+/// that makes too many objects or incomplete art stays too, and what it reaches is not found here. The keys of a
+/// blend count as members of a group, which its steps become in Expand.
+pub fn left_beside_art(d: &Document, ids: &[NodeId]) -> HashSet<NodeId> {
+    let paths = d.index_paths(ids.iter().copied());
+    let around: HashSet<NodeId> = ids.iter().filter_map(|id| outer_painted(d, paths.get(id)?)).map(|(id, _)| id).collect();
+    let mut kept = HashSet::new();
+    if around.is_empty() {
+        return kept;
+    }
+    let edited = edited_layer_with_overrides(d);
+    let targets: HashSet<NodeId> = ids.iter().copied().collect();
+    let replaced = |n: &Node| targets.contains(&n.id);
+    for n in around.iter().filter_map(|id| d.node(*id)) {
+        let paint_stays = edited.is_some_and(|layer| d.ancestry(n.id).is_some_and(|a| a.contains(&layer)));
+        add_kept_once(n, PaintScope::of(d, n.id), !paint_stays, Change::only(&replaced), &mut kept);
+    }
+    kept
+}
+
 pub fn is_placed(n: &Node) -> bool {
     matches!(n.kind, NodeKind::PlacedDocument(_))
 }
@@ -875,10 +915,64 @@ mod tests {
             let layer = d.layers[0].id;
             d.insert(Some(layer), 0, outer).unwrap();
             d.fix_next_id();
+            assert_eq!(kept_beside_art(&d, &[NodeId(10)], &replaced), HashSet::from([NodeId(30)]), "found before the paint becomes art");
             let roots = painted_roots(&d, &[NodeId(10)], 1_024, &replaced);
             assert_eq!(roots.iter().map(|(id, _)| *id).collect::<Vec<_>>(), changed);
             put_painted(&mut d, roots).unwrap();
             assert_eq!(kept_under(&d, &[NodeId(10)], &replaced), HashSet::from([NodeId(30)]));
+        }
+    }
+
+    /// A compound shape draws its area, so the stroke of a group around the shape does not reach the instance in it.
+    #[test]
+    fn an_instance_stays_only_where_paint_that_stays_reaches_it() {
+        let instance = || Node::new(NodeId(30), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: craft_geom::Affine::IDENTITY });
+        let replaced = |n: &Node| matches!(n.kind, NodeKind::SymbolInstance { .. });
+        let mut shape = Node::group(NodeId(20), vec![Arc::new(instance())]);
+        shape.extras_mut().compound_shape = true;
+        let cases = [
+            ("a stroke that becomes art", painted(10, instance()), false, vec![]),
+            ("a stroke that stays", painted(10, instance()), true, vec![NodeId(30)]),
+            ("a compound shape in the group", painted(10, shape), true, vec![]),
+        ];
+        for (what, mut group, reshaped, kept) in cases {
+            group.appearance.effects.extend(reshaped.then(offset));
+            let mut d = Document::new(100.0, 100.0);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, group).unwrap();
+            d.fix_next_id();
+            let found: Vec<NodeId> = kept_beside_art(&d, &[NodeId(10)], &replaced).into_iter().collect();
+            assert_eq!(found, kept, "{what}");
+        }
+    }
+
+    /// [`left_beside_art`] finds the objects that [`before_leaving`] returns, and the document stays as it is.
+    #[test]
+    fn the_objects_left_are_found_without_making_art_of_paint() {
+        let member = || {
+            let paint = Paint::solid(Color::rgb8(0, 0, 0));
+            Node::path(NodeId(30), shapes::rectangle(Rect::new(20.0, 0.0, 30.0, 10.0)), Appearance::basic(paint.clone(), paint, 2.0))
+        };
+        let mut hidden = member();
+        hidden.visible = false;
+        let mut inner = painted(20, member());
+        inner.appearance.effects.push(offset());
+        let cases = [
+            ("a stroke that becomes art", painted(10, member()), false, vec![]),
+            ("a stroke that stays", painted(10, member()), true, vec![NodeId(30)]),
+            ("a hidden member", painted(10, hidden), true, vec![]),
+            ("a stroke that stays, in a group with another", painted(10, inner), false, vec![NodeId(30)]),
+        ];
+        for (what, mut group, reshaped, left) in cases {
+            group.appearance.effects.extend(reshaped.then(offset));
+            let mut d = Document::new(100.0, 100.0);
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, group).unwrap();
+            d.fix_next_id();
+            let found: Vec<NodeId> = left_beside_art(&d, &[NodeId(30)]).into_iter().collect();
+            assert_eq!(found, left, "{what}");
+            let returned: Vec<NodeId> = before_leaving(&mut d, &[NodeId(30)], 1_024).unwrap().into_iter().collect();
+            assert_eq!(returned, left, "{what}: the command");
         }
     }
 
