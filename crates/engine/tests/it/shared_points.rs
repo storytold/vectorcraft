@@ -7,6 +7,8 @@ use vectorcraft_doc::NodeId;
 use vectorcraft_engine::{Session, UiRequest, ViewInfo};
 use vectorcraft_tools::{Mods, PointerEvent, PointerKind, ToolKey};
 
+mod joined;
+
 fn view() -> ViewInfo {
     ViewInfo {
         smart_guides: false,
@@ -1050,7 +1052,7 @@ fn set_handle_remove_and_insert_anchor_refuse_a_bad_with() {
         ("path.removeAnchor", remove(json!([{"id": ids[1], "anchors": [[0, 9]]}])), "with[0]: no such anchor"),
         ("path.removeAnchor", remove(json!([{"id": ids[1]}])), "`anchors` must be an array"),
         ("path.removeAnchor", remove(json!([{"id": locked, "anchors": [[0, 0]]}])), "is locked, hidden"),
-        ("path.insertAnchor", bad_t, "`t` must be a number from 0 to 1"),
+        ("path.insertAnchor", bad_t, "`t` must be from 0 to 1, not 1.5"),
         ("path.insertAnchor", insert(json!([{"id": ids[1], "segment": 3, "t": 1.5}])), "with[0]: `t` must be"),
         ("path.insertAnchor", insert(json!([{"id": ids[1], "segment": 3, "t": 0.5, "reversed": true}])), "with[0]: `t` and `reversed`"),
         ("path.insertAnchor", insert(json!([{"id": ids[1]}])), "with[0]: missing segment"),
@@ -1372,13 +1374,26 @@ fn a_shared_handle_preview_of_locked_paths_alone_refuses_bad_params() {
     let before = document(&s);
     let params = json!({"handles": [{"id": right, "anchor": 0, "which": "in"}], "dx": 10, "dy": 20, "shared": true});
     s.begin_interaction("Reshape").unwrap();
-    for (key, bad) in [("dx", json!("bad")), ("dy", Value::Null), ("dx", json!(1e12)), ("independent", json!(3)), ("drawn", json!("maybe"))] {
+    let follow = |anchor: usize| json!([{"id": right, "anchors": [[0, anchor]]}]);
+    for (key, bad) in [
+        ("dx", json!("bad")),
+        ("dy", Value::Null),
+        ("dx", json!(1e12)),
+        ("independent", json!(3)),
+        ("drawn", json!("maybe")),
+        ("follow", follow(999)),
+    ] {
         let mut wrong = params.clone();
         wrong[key] = bad;
         s.preview("path.moveHandles", &wrong).unwrap_err();
         assert_eq!(document(&s), before, "{key}: {}", wrong[key]);
     }
     s.preview("path.moveHandles", &params).unwrap();
+    assert_eq!(document(&s), before);
+    // An anchor of the locked path that would follow stays too.
+    let mut followed = params.clone();
+    followed["follow"] = follow(1);
+    s.preview("path.moveHandles", &followed).unwrap();
     assert_eq!(document(&s), before);
     s.commit_interaction().unwrap();
 }
@@ -1658,10 +1673,17 @@ fn insert_anchor_and_nudge_refuse_a_bad_with() {
     }
     run(&mut s, "object.nudge", json!({"dx": 0, "dy": 0, "with": [{"id": ids[1], "anchors": [[0, 3]]}]}));
     assert_eq!((document(&s), undo_len(&s)), (before, undo), "a nudge by 0 changes nothing");
-    run(&mut s, "select.none", json!({}));
-    run(&mut s, "select.add", json!({"ids": [ids[0]]}));
-    let error = s.execute("object.nudge", &json!({"dx": 1, "dy": 0, "with": [{"id": ids[1], "anchors": [[0, 3]]}]})).unwrap_err().to_string();
-    assert!(error.contains("none move"), "{error}");
+    for (more, message) in [
+        (json!({"objects": false}), "none move"),
+        (json!({"copy": true}), "leave `with` out"),
+        (json!({"typeAreas": true}), "`with` and `typeAreas: true` cannot be used together"),
+    ] {
+        run(&mut s, "select.set", json!({"ids": [ids[0]]}));
+        let mut p = json!({"dx": 1, "dy": 0, "with": [{"id": ids[1], "anchors": [[0, 3]]}]});
+        p.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let error = s.execute("object.nudge", &p).unwrap_err().to_string();
+        assert!(error.contains(message), "{p}: {error}");
+    }
 }
 
 #[test]
@@ -1789,8 +1811,7 @@ fn an_arrow_key_bends_a_curve_with_one_moving_end_in_both_shapes() {
     curve_is_shared(&s, ids);
 }
 
-/// A drag of a corner or an edge that a shape picked by its fill shares moves it in every shape; a
-/// drag of the fill moves that shape alone.
+/// A drag of a corner or an edge that a shape picked by its fill shares moves it in every shape.
 #[test]
 fn a_shape_selected_whole_gives_way_to_its_shared_points() {
     let whole = || {
@@ -1811,9 +1832,6 @@ fn a_shape_selected_whole_gives_way_to_its_shared_points() {
     near(anchor(&s, ids[0], 1).p, (220.0, 100.0));
     near(anchor(&s, ids[1], 0).p, (220.0, 100.0));
     near(anchor(&s, ids[0], 0).p, (100.0, 100.0));
-    let (mut s, ids) = whole();
-    drag(&mut s, (150.0, 150.0), (170.0, 160.0));
-    assert_eq!(stayed(&s, &map().0, &ids), [vec![], vec![0, 1, 2, 3], vec![0, 1, 2, 3, 4]]);
 }
 
 /// After a selection box around the right square, which also takes its neighbors' shared corners, a drag

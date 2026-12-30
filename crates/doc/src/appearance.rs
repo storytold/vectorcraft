@@ -15,8 +15,11 @@ pub use layers::{
     Effect, FillLayer, ON_ART, StrokeGradientMode, StrokeLayer, miter_limit_in_range, normalize_profile_start, stroke_paint_bounds,
     stroke_width_in_range, takes_on_art,
 };
-pub use mesh_inks::{MeshCorner, MeshInks, with_mesh_inks};
-pub(crate) use mesh_inks::{kept_corners, kept_links};
+pub use mesh_inks::{
+    CutMesh, MeshCorner, MeshInks, MeshSource, existing_mesh_ink_losses, note_recolored_meshes, recolor_with_mesh_sources, with_mesh_inks,
+    with_mesh_sources,
+};
+pub(crate) use mesh_inks::{Cutting, kept_corners, kept_links};
 pub use profile::{AngleProfile, PressureProfile, ProfilePreset, SavedProfile, StepClusters, WidthProfile};
 pub use stroke_style::{ArrowAlign, Arrowhead, CustomArrowhead, Dash, LineCap, LineJoin, StrokeAlign};
 

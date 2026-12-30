@@ -1722,8 +1722,7 @@ impl Session {
         // code the way the script does. Its realm has `Promise`; a kept realm retains it.
         let es2015 = request.module || include::es2015_script(request.file.as_deref());
         // It also reads async functions and `await` (ECMAScript 2017).
-        let options =
-            Options { max_source_units: include::MAX_TOTAL_BYTES.saturating_mul(2), es2015, es2017: es2015, e4x: true, ..Options::default() };
+        let options = Options { max_source_units: include::MAX_TOTAL_BYTES.saturating_mul(2), ..include::run_options(es2015) };
         let strict = options.strict;
         // A kept engine reads each run's code the way that run's script does.
         let mut realm = match realm {

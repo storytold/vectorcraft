@@ -1592,14 +1592,24 @@ impl<'a> FileBytes<'a> {
         }
     }
 
+    /// Whether keeping this file as a shared buffer allocates another copy.
+    pub fn copies_to_shared(self) -> bool {
+        match self {
+            Self::Borrowed(_) => true,
+            Self::Shared(bytes) => has_excess_capacity(bytes),
+        }
+    }
+
     /// Returns the file bytes to keep after this read. Reuses a shared buffer if its spare capacity
     /// is at most one eighth of the file size. Copies borrowed bytes and shared bytes with more
     /// spare capacity.
     pub fn to_shared(self) -> Arc<Vec<u8>> {
-        match self {
-            Self::Borrowed(bytes) => Arc::new(bytes.to_vec()),
-            Self::Shared(bytes) if has_excess_capacity(bytes) => Arc::new(bytes.to_vec()),
-            Self::Shared(bytes) => Arc::clone(bytes),
+        if let Self::Shared(bytes) = self
+            && !self.copies_to_shared()
+        {
+            Arc::clone(bytes)
+        } else {
+            Arc::new(self.bytes().to_vec())
         }
     }
 
@@ -2677,8 +2687,9 @@ impl LinkedInks {
     }
 }
 
-/// A raster image file, a drawing or a Word file whose inks became RGB as it was decoded, to decode it
-/// again when the color settings they go through changed before it opens ([`ReadFile::decode_again`]).
+/// A raster image file, a drawing or a Word file whose inks became RGB as it was decoded, or a PDF whose
+/// pages open as links with previews of them, to decode it again when the color settings they go through
+/// changed before it opens ([`ReadFile::decode_again`]).
 struct InkFile {
     name: String,
     /// `None` when there wasn't the memory to keep it, or the system couldn't keep it open: the file
@@ -2688,9 +2699,19 @@ struct InkFile {
     rest: Rest,
     /// The color settings the inks last went through.
     inks: InkSource,
+    /// The stamp a file opened with `linkPages` had when it was read.
+    stamp: Option<crate::SourceStamp>,
 }
 
 impl InkFile {
+    /// The file `name`, read when it had `stamp`, whose pages the document `loaded` links to
+    /// ([`linked_pages`]). It shares the bytes that the placed pages keep.
+    fn of_pages(name: &str, loaded: &Loaded, rest: Rest, stamp: Option<crate::SourceStamp>) -> Option<Self> {
+        let inks = loaded.inks.clone()?;
+        let file = loaded.doc.images.values().next().map(|page| FileInput::Bytes(Arc::clone(&page.bytes)));
+        Some(Self { name: name.to_owned(), file, rest, inks, stamp })
+    }
+
     /// The file `name` (`file`) that `loaded` was decoded from. A file that was read in parts is left on
     /// disk when it is a raster image file or has more than [`super::MAX_HELD_DRAWING`] bytes, and any
     /// other file is kept in memory. One left on disk is known to have changed by its length, its times
@@ -2707,7 +2728,7 @@ impl InkFile {
                 Err(e) => return Err(e.into()),
             },
         };
-        Ok(Some(Self { name: name.to_owned(), file, rest, inks }))
+        Ok(Some(Self { name: name.to_owned(), file, rest, inks, stamp: None }))
     }
 }
 
@@ -2838,6 +2859,33 @@ fn ink_settings(doc: &Document) -> (std::sync::Arc<vectorcraft_color::cms::Cms>,
     let through = vectorcraft_color::cms::for_document(None, Some(&cmyk));
     let assigned = through.settings().cmyk == cmyk;
     (through, assigned)
+}
+
+/// The color settings that the previews of the pages `doc` links to are drawn with: those of both
+/// profiles it is assigned, else the working ones. Also whether they hold those profiles
+/// ([`ink_settings`]).
+fn page_settings(doc: &Document) -> (Arc<Cms>, bool) {
+    let (rgb, cmyk) = crate::cmd::colormgmt::doc_profiles(doc);
+    let through = crate::cmd::links::own_colors(doc);
+    let holds = |assigned: Option<String>, held: &str| assigned.is_none_or(|name| name == held);
+    let assigned = holds(rgb, &through.settings().rgb) && holds(cmyk, &through.settings().cmyk);
+    (through, assigned)
+}
+
+/// Did `again`, linked pages read again, lose a preview that `before` has, such as for lack of memory?
+fn lost_previews(before: &Document, again: &Document) -> bool {
+    // For each page, in the order of the pages.
+    let shown = |doc: &Document| {
+        let mut shown = vec![];
+        doc.walk(|n| {
+            if let NodeKind::PlacedDocument(page) = &n.kind {
+                shown.push(doc.images.get(&page.key).is_some_and(|blob| blob.proxy.is_some()));
+            }
+        });
+        shown
+    };
+    let again = shown(again);
+    shown(before).into_iter().enumerate().any(|(i, had)| had && again.get(i) != Some(&true))
 }
 
 /// A profile question as it was asked ([`ReadFile::ask`]).
@@ -3277,10 +3325,7 @@ fn read_source_for_open(
     let waiting = || FontWait::current().waiting();
     let loaded = if opts.link_pages {
         let file = FileBytes::whole(input)?;
-        let mut loaded = waiting().run(|| linked_pages(name, file, path.as_deref(), &opts))?;
-        // Before the linked files are looked for, which reports or updates a changed one.
-        crate::cmd::links::keep_page_times_read(&mut loaded.doc, stamp);
-        loaded
+        waiting().run(|| linked_pages(name, file, path.as_deref(), &opts, &vectorcraft_color::cms::working(), stamp))?
     } else {
         match super::importer::pick(name, head, p)? {
             Some(_) if opts.layer_comp.is_some() => return Err(bad("document.open", LAYER_COMP_ONLY)),
@@ -3302,7 +3347,7 @@ fn read_source_for_open(
         None
     };
     let rest = Rest { update_links, low_res_proxy_eps, color_mode };
-    let source = InkFile::of(name, input, &loaded, rest)?;
+    let source = if opts.link_pages { InkFile::of_pages(name, &loaded, rest, stamp) } else { InkFile::of(name, input, &loaded, rest)? };
     let source_file = path.clone().filter(|_| !replaced && !gives_import_options(p)).map(|path| crate::SourceFile {
         path,
         format: loaded.format.id.to_owned(),
@@ -3597,9 +3642,15 @@ impl ReadFile {
 
     /// The color settings the inks of the file ([`InkFile`]) go through now, when it was
     /// decoded through others that give them other colors, and whether they hold the profile an answer
-    /// assigned ([`ink_settings`]).
+    /// assigned ([`ink_settings`]). The previews of linked pages follow the RGB profile and the rendering
+    /// intent too ([`page_settings`]).
     fn inks_changed(&self) -> Option<(std::sync::Arc<vectorcraft_color::cms::Cms>, bool)> {
         let source = self.source.as_ref()?;
+        if self.opts.link_pages {
+            let (through, assigned) = page_settings(&self.loaded.doc);
+            let alike = source.inks.settings().is_some_and(|was| crate::cmd::place::document::previews_alike(was, &through));
+            return (!alike).then_some((through, assigned));
+        }
         let (through, assigned) = ink_settings(&self.loaded.doc);
         source.inks.changed(&through).then_some((through, assigned))
     }
@@ -3610,7 +3661,8 @@ impl ReadFile {
     /// to. A cancel, an error, leaves the file as it was. When the file can't be decoded again, such as
     /// for lack of memory, or the profile its answer assigned is no longer loaded, before the decoding or
     /// after it, the file keeps the colors it was decoded in, with a note ([`OLD_INK_COLORS`]). So does
-    /// a file whose layers were read and now can't be, only its merged image: it keeps its layers.
+    /// a file whose layers were read and now can't be, only its merged image: it keeps its layers. So do
+    /// linked pages whose previews can't be drawn again.
     /// The file as it was first read is kept until the linked files are read ([`Self::keep_first_read`]).
     fn decode_again(&mut self) -> Result<()> {
         let (Some((through, assigned)), Some(source)) = (self.inks_changed(), self.source.as_ref()) else { return Ok(()) };
@@ -3622,13 +3674,19 @@ impl ReadFile {
                 FileInput::Bytes(bytes) => FileSource::Shared(bytes),
                 FileInput::File(file) => FileSource::File(file),
             };
-            if self.as_template {
+            if opts.link_pages {
+                let read = || linked_pages(&source.name, FileBytes::whole(file)?, self.path.as_deref(), &opts, &through, source.stamp);
+                FontWait::current().waiting().run(read)
+            } else if self.as_template {
                 load_through(&source.name, file, &opts, Some(&through))
             } else {
                 text_or_load(&source.name, file, &Value::Null, &opts, &through)
             }
         };
-        let loaded = file.and_then(|file| decode(file).ok()).filter(|again| self.loaded.layers_unread || !again.layers_unread);
+        let loaded = file
+            .and_then(|file| decode(file).ok())
+            .filter(|again| self.loaded.layers_unread || !again.layers_unread)
+            .filter(|again| !(opts.link_pages && lost_previews(&self.loaded.doc, &again.doc)));
         let rest = source.rest;
         #[cfg(test)]
         if let Some(run) = AFTER_DECODE_AGAIN.take() {
@@ -3965,28 +4023,34 @@ const KEPT_NOT_SHOWN: &str = "the CMYK profile the image embeds was kept, and it
 /// has them, and the document is not assigned the profile. An image whose embedded profile can't
 /// convert keeps showing its inks through the working CMYK profile, or the one the document is
 /// assigned, with a note saying so → the notes, each once. Under other policies the images are left as
-/// they are, and so are those of a document that opens in CMYK mode, which shows every image's inks
-/// through its own profile, with a note when the answer to the file's question keeps their profile.
+/// they are ([`ImagePolicies::open`] sets those it could not convert), and so are those of a document
+/// that opens in CMYK mode, which shows every image's inks through its own profile, with a note when
+/// the answer to the file's question keeps their profile.
 fn show_embedded_cmyk_profiles(policies: &ImagePolicies, d: &mut Document) -> Vec<String> {
     if !policies.own_profiles() {
         let chosen = policies.keeps_cmyk_profiles() && policies.chosen(true);
         let kept = chosen && d.images.values().any(|blob| blob.cmyk_icc_profile().is_some());
         return if kept { vec![KEPT_NOT_SHOWN.to_owned()] } else { Vec::new() };
     }
-    let other = if d.color_profiles.cmyk.is_some() { super::imagepolicy::DOCUMENT_PROFILE } else { "working CMYK profile" };
-    let (keys, notes) = super::imagepolicy::shown_through_own_profile(other, &d.images);
-    if !keys.is_empty() {
-        d.edit_nodes_where(|n| matches!(&n.kind, NodeKind::Image(im) if keys.contains(&im.key)), |n| n.extras_mut().embedded_profile = true);
-    }
-    notes
+    super::imagepolicy::show_opened_through_own_profile(d, |_, _| true)
 }
 
 /// The PDF `name` (`bytes`, read from `path`) opened with `linkPages`: its pages as placed documents
 /// linked to them ([`super::pdfimport::linked_pages`]), named after the file. The pages are read with
-/// the working color settings, whatever profiles the document in front is assigned.
-fn linked_pages(name: &str, input: FileBytes<'_>, path: Option<&str>, opts: &LoadOptions) -> Result<Loaded> {
+/// the color settings `through`, whatever profiles the document in front is assigned. A link keeps its
+/// time only where the file still has the `stamp` it was read with.
+fn linked_pages(
+    name: &str,
+    input: FileBytes<'_>,
+    path: Option<&str>,
+    opts: &LoadOptions,
+    through: &Arc<Cms>,
+    stamp: Option<crate::SourceStamp>,
+) -> Result<Loaded> {
     use vectorcraft_color::cms;
-    let (mut doc, warnings) = cms::with_active(cms::working(), || super::pdfimport::linked_pages(name, input, path, opts))?;
+    let (mut doc, warnings) = cms::with_active(Arc::clone(through), || super::pdfimport::linked_pages(name, input, path, opts))?;
+    // Before the linked files are looked for, which reports or updates a changed one.
+    crate::cmd::links::keep_page_times_read(&mut doc, stamp);
     doc.title = file_name(name);
     let format = detect(name, input.bytes()).ok_or_else(|| err(format!("can't open `{}`: not a PDF", file_name(name))))?;
     Ok(Loaded {
@@ -4007,7 +4071,8 @@ fn linked_pages(name: &str, input: FileBytes<'_>, path: Option<&str>, opts: &Loa
         native_editable_eps: false,
         icc_left_out: false,
         image_profile: None,
-        inks: None,
+        // The previews of the pages are drawn through these settings.
+        inks: Some(InkSource::through(Arc::clone(through))),
         layers_unread: false,
         svg_placeholders: vec![],
     })
@@ -4393,7 +4458,8 @@ pub(super) fn new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
         Some(path) => (path, reader::input(path, &Value::Null, || super::read_document_file(path))?),
         None => {
             if let Some(data) = str_param(p, "dataBase64") {
-                super::check_document_data(str_param(p, "name").unwrap_or("Untitled"), data, super::freehand_input_limit())?;
+                let name = crate::cmd::text_or_null(p, "name", "file.newFromTemplate")?.unwrap_or("Untitled");
+                super::check_document_data(name, data, super::freehand_input_limit())?;
             }
             let src = source(p, "file.newFromTemplate")?;
             (src.name, src.bytes.into())
@@ -4550,13 +4616,20 @@ pub(crate) fn check_not_lossy_overwrite(st: &crate::DocState, target: &str, p: &
 
 /// The refusal to write `target`, a file the document was read from, when reading it left out `losses`.
 fn lossy_overwrite(target: &str, losses: &[String], cmd: &str) -> EngineError {
-    let what = losses_summary(losses);
-    bad(
-        cmd,
-        format!(
-            "{target} is the file this document was read from, and reading it left things out ({what}): writing over it would lose them for good. Write another file instead, or pass acknowledgeLoss: true to replace it anyway"
+    match listed_losses(losses) {
+        (what, 0) => bad(
+            cmd,
+            format!(
+                "{target} is the file this document was read from, and reading it left things out ({what}): writing over it would lose them for good. Write another file instead, or pass acknowledgeLoss: true to replace it anyway"
+            ),
         ),
-    )
+        (what, n) => bad(
+            cmd,
+            format!(
+                "{target} is the file this document was read from, and reading it left things out ({what}; {n} more): writing over it would lose them for good. Write another file instead, or pass acknowledgeLoss: true to replace it anyway"
+            ),
+        ),
+    }
 }
 
 /// The files the document was read from and what reading each left out, when a write to one of them
@@ -4589,13 +4662,19 @@ pub fn overwrite_losses<'a>(st: &'a crate::DocState, target: &str, p: &Value) ->
     if bool_or(p, "acknowledgeLoss", false) { None } else { document_losses(st, target, p) }
 }
 
-/// Up to three of `losses`, quoted, and how many more.
+/// Up to three of `losses`, quoted, and how many more, as one English text.
 pub fn losses_summary(losses: &[String]) -> String {
-    let mut what = losses.iter().take(3).map(|n| format!("“{n}”")).collect::<Vec<_>>().join("; ");
-    if losses.len() > 3 {
-        what.push_str(&format!("; {} more", losses.len() - 3));
+    match listed_losses(losses) {
+        (what, 0) => what,
+        (what, more) => format!("{what}; {more} more"),
     }
-    what
+}
+
+/// Up to three of `losses`, quoted, and how many more there are, for a message that has a wording for each case.
+pub(crate) fn listed_losses(losses: &[String]) -> (String, usize) {
+    const NAMED: usize = 3;
+    let what = losses.iter().take(NAMED).map(|n| format!("“{n}”")).collect::<Vec<_>>().join("; ");
+    (what, losses.len().saturating_sub(NAMED))
 }
 
 /// The real path of the file at `path` when it is there. An export makes the folders its files go

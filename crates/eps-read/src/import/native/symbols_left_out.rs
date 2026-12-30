@@ -15,7 +15,7 @@ use vectorcraft_effects::{appearance_graphic_symbols, graphic_symbols};
 
 use super::build::inside;
 use super::compare::{non_printing_in, on_page};
-use super::slots::{MAX_PAIRS, MAX_SLOTS, SYMBOLS_LEFT_OUT, collect_slots, extent, few};
+use super::slots::{MAX_PAIRS, MAX_SLOTS, collect_slots, extent, symbols_note};
 use super::symbol_type::{SYMBOL_TYPE_PLACES, holds_slot};
 use super::{Arc, BlendMode, Document, Node, NodeId, NodeKind, Rect, ai};
 
@@ -150,6 +150,24 @@ fn needs_symbol(n: &Node, left: &BTreeSet<String>) -> bool {
 /// The art of `doc` outside its layers and symbols: graph designs and pattern tiles.
 fn other_art(doc: &Document) -> impl Iterator<Item = &Arc<Node>> {
     doc.graph_designs.iter().map(|g| &g.art).chain(doc.patterns.iter().flat_map(|p| p.art.iter()))
+}
+
+/// The names of the symbols that an instance in `doc`, or in the art `waiting` keeps beside it, has
+/// overrides for.
+pub(super) fn overridden_symbols(doc: &Document, waiting: &Waiting<'_>) -> HashSet<String> {
+    let mut names = HashSet::new();
+    let art = doc.layers.iter().chain(doc.symbols.iter().map(|s| &s.art)).chain(other_art(doc)).map(|n| &**n);
+    for n in art.chain(waiting.art.iter().map(|(_, art)| *art)) {
+        walk_with_masks(n, &mut |n| {
+            if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+                && !n.extras().symbol_overrides.is_empty()
+                && !names.contains(symbol)
+            {
+                names.insert(symbol.clone());
+            }
+        });
+    }
+    names
 }
 
 /// Whether an instance paints the fill and the stroke of an object of its symbol's art, or `None` for one
@@ -1016,7 +1034,7 @@ impl LeftOut {
             }
         }
         let unfilled = Unfilled { targets: self.unfilled, page: page_boxes, live: self.live, elsewhere: later, outlined: self.outlined };
-        Ok((Some(format!("{SYMBOLS_LEFT_OUT} ({})", few(self.names))), unfilled))
+        Ok((Some(symbols_note(self.names)), unfilled))
     }
 }
 

@@ -420,7 +420,8 @@ pub(crate) struct ShadowEntry {
     pub(super) anchor: craft_geom::Point,
     /// Pixel offset of the raster's top-left from the anchor's view position.
     pub(super) rel: (f64, f64),
-    pub(super) image: std::sync::Arc<vello_cpu::Pixmap>,
+    /// The blurred, tinted shadow raster.
+    pub(crate) image: std::sync::Arc<vello_cpu::Pixmap>,
     /// The part of a pixel that the type in the silhouette was put on whole pixels for
     /// ([`crate::Frame::type_phase`]): the raster is made again at another one.
     pub(super) phase: Option<[i64; 2]>,
@@ -866,6 +867,11 @@ pub(super) type Held = (Vec<Weak<Node>>, Vec<Weak<Vec<u8>>>, Weak<Cms>);
 /// Most bytes the shadow and filtered-content rasters of one renderer hold together, with what each
 /// was made from ([`Made`]): the least recently drawn go beyond it.
 pub(crate) const FX_RASTER_BUDGET: usize = 512 << 20;
+
+/// [`FX_RASTER_BUDGET`], or less when the limit on generated objects is lowered.
+pub(super) fn fx_raster_budget() -> usize {
+    crate::lru::made_budget(FX_RASTER_BUDGET)
+}
 
 pub(super) fn raster_bytes(pm: &vello_cpu::Pixmap) -> usize {
     pm.width() as usize * pm.height() as usize * 4

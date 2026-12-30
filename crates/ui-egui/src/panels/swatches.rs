@@ -12,7 +12,6 @@ use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::{Hash, Hasher};
-use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 use craft::behavior::{EditEvent, IconId, Selection};
@@ -59,7 +58,7 @@ mod libraries;
 #[cfg(test)]
 use actions::{deletable, delete, mergeable, new_swatch, selected_group};
 pub(crate) use actions::{menu_rows, menu_states, popup_menu_rows, run};
-pub(crate) use dnd::{HeldRows, follow_drag};
+pub(crate) use dnd::{DragStart, HeldRows, follow, follow_drag};
 use index::{IndexCache, SwatchIndex};
 pub(crate) use libraries::{
     DOCUMENT_SWATCHES, SwatchLibraries, USER_SLOT, colour_libraries, library_entries, limit_key, limit_name, load_library, open_library,
@@ -611,7 +610,12 @@ pub(crate) fn swatch_of(d: &Document, paint: &Paint) -> Option<String> {
 
 /// The paint command params that apply swatch `name` (`paint.setFill`).
 fn swatch_params(d: &Document, name: &str) -> Value {
-    if d.swatch(name).is_some_and(|s| s.paint.is_none()) { json!({"none": true}) } else { json!({"swatch": name}) }
+    d.swatch(name).map_or_else(|| json!({"swatch": name}), |s| params_of(name, &s.paint))
+}
+
+/// [`swatch_params`] of swatch `name` with `paint`.
+fn params_of(name: &str, paint: &Paint) -> Value {
+    if paint.is_none() { json!({"none": true}) } else { json!({"swatch": name}) }
 }
 
 /// Apply a clicked swatch to the active proxy (`alt`: the inactive one). An Alt-click on a color swatch with a gradient
@@ -737,7 +741,8 @@ fn body(app: &mut VectorcraftApp, ui: &mut Ui, columns: u16) {
         .footer(|ui, _| footed = Some(foot.show(ui)))
         .show(ui, |ui, _| {
             let start = start.clone();
-            let thumbs = Thumbs { revision, lit: lit.clone(), doc: Arc::clone(&doc), index: Arc::clone(&index) };
+            let pictures = super::picture_key();
+            let thumbs = Thumbs { revision, pictures, lit: lit.clone(), doc: Arc::clone(&doc), index: Arc::clone(&index) };
             let browser = SwatchesPanel::new(&data, Bind::bound(&mut *state), Srgba::rgb(0.0, 0.0, 0.0))
                 .labels(&labels)
                 .thumb_range(View::thumb_range())
@@ -1085,6 +1090,8 @@ fn menu_command(app: &mut VectorcraftApp, key: &SwatchKey, command: &str) {
 struct Thumbs {
     /// The document's uid and revision.
     revision: (u64, u64),
+    /// The color settings and plug-ins the pattern swatches are drawn with ([`super::picture_key`]).
+    pictures: u64,
     /// The selected swatches, those of selected colour groups, or the active paint's swatch.
     lit: BTreeSet<String>,
     #[memo_props(
@@ -1143,34 +1150,43 @@ pub(super) fn paint_swatch(
     }
 }
 
+/// The number of pattern swatch images above which those no longer shown are dropped.
+const PATTERN_IMAGES_KEPT: usize = 256;
+
+/// The pattern swatch images. Each has which making of it this is: one made again takes the place of the one before.
+type PatternImages = crate::graphics::ShownPictures<PatternKey, (u64, Option<egui::TextureHandle>, Arc<PatternUses>), PATTERN_IMAGES_KEPT>;
+
+thread_local! {
+    static PATTERN_IMAGES: crate::graphics::TexCache<PatternImages> = crate::graphics::TexCache::default();
+}
+
+/// Drops the swatch images of patterns whose art no document holds any more.
+pub(crate) fn forget_dropped_patterns() {
+    PATTERN_IMAGES.with(|c| c.borrow_mut().retain(|(_, _, uses)| uses.art.iter().any(|art| art.strong_count() > 0)));
+}
+
 /// Draws a pattern swatch from the pattern of its name in `doc` (cached by [`pattern_key`], and drawn again while it
-/// lacks a CMYK image for want of memory, [`crate::ink_retry`]); `false` when the pattern renders nothing.
+/// lacks a CMYK image for want of memory, [`crate::ink_retry`]); `false` when the pattern renders nothing. A pattern
+/// without art shows the tile's white face and has no image.
 fn pattern_thumb_in(doc: &Arc<Document>, cx: &ContentPainterCx<'_>, r: Rect, paint: &Paint) -> bool {
-    // Each image with which making of it this is: one made again takes the place of the one before.
-    type Images = HashMap<PatternKey, (u64, Option<egui::TextureHandle>, Rc<PatternUses>)>;
-    thread_local! {
-        static CACHE: crate::graphics::TexCache<Images> = crate::graphics::TexCache::default();
-    }
     let Paint::Pattern { pattern, .. } = paint else { return false };
+    if doc.pattern(pattern).is_some_and(|def| def.art.is_empty()) {
+        return true;
+    }
     let ctx = cx.painter.ctx();
     let px = (r.width() * ctx.pixels_per_point()).round().max(4.0) as u32;
     let cms = vectorcraft_color::cms::active();
     let Some((key, uses)) = pattern_key(doc, &cms, pattern, px) else { return false };
     let kept = crate::ink_retry::KeptPicture::new(ctx, "pattern-swatches", &key);
     let tries = kept.tries();
-    let tex = CACHE.with(|c| c.borrow().get(&key).filter(|(made, ..)| *made == tries).map(|(_, tex, _)| tex.clone())).unwrap_or_else(|| {
+    let shown = PATTERN_IMAGES.with(|c| c.borrow_mut().get(ctx, &key, |(made, ..)| *made == tries).map(|(_, tex, _)| tex.clone()));
+    let tex = shown.unwrap_or_else(|| {
         #[cfg(test)]
         PATTERN_RENDERS.with(|n| n.set(n.get() + 1));
         let tex = kept
             .draw(|| pattern_image(doc, pattern, px))
             .map(|color| ctx.load_texture(format!("pattern-swatch-{pattern}-{px}"), color, egui::TextureOptions::LINEAR));
-        CACHE.with(|c| {
-            let mut c = c.borrow_mut();
-            if c.len() > 256 {
-                c.clear();
-            }
-            c.insert(key, (tries, tex.clone(), uses));
-        });
+        PATTERN_IMAGES.with(|c| c.borrow_mut().insert(ctx, key, (tries, tex.clone(), uses)));
         tex
     });
     let Some(tex) = tex else { return false };
@@ -1186,19 +1202,20 @@ thread_local! {
 }
 
 /// What a pattern swatch's cached image depends on: the pattern's name, art, the resources the art uses, tiling, the
-/// document's color mode, the active color settings, profile generation and the size in pixels.
-type PatternKey = (String, Vec<usize>, u64, String, (bool, bool), u64, u64, u32);
+/// document's color mode, the active color settings with the plug-ins installed, the stroke trimming generation and the
+/// size in pixels.
+type PatternKey = (String, Vec<usize>, u64, String, (bool, bool), (u64, u64), u64, u32);
 
 /// The resources a pattern's art uses. It keeps the addresses a [`PatternKey`] counts from being reused: those of the art
 /// and of what the art uses.
 struct PatternUses {
-    _art: Vec<Weak<Node>>,
+    art: Vec<Weak<Node>>,
     deps: ArtResources,
 }
 
 /// The resources the art of pattern `def` of `doc` uses, worked out once while that version of the document is shown.
-fn pattern_uses(doc: &Arc<Document>, def: &PatternDef) -> Rc<PatternUses> {
-    type ByName = RefCell<HashMap<String, Rc<PatternUses>>>;
+fn pattern_uses(doc: &Arc<Document>, def: &PatternDef) -> Arc<PatternUses> {
+    type ByName = RefCell<HashMap<String, Arc<PatternUses>>>;
     thread_local! {
         static MEMO: RefCell<Memo<Document, ByName>> = RefCell::new(Memo::default());
     }
@@ -1206,17 +1223,17 @@ fn pattern_uses(doc: &Arc<Document>, def: &PatternDef) -> Rc<PatternUses> {
     let by_name = MEMO.with(|m| m.borrow_mut().get(doc, 0, ByName::default));
     let mut by_name = by_name.borrow_mut();
     if let Some(uses) = by_name.get(&def.name) {
-        return Rc::clone(uses);
+        return Arc::clone(uses);
     }
     let deps = art_resources(doc, def.art.iter().map(|a| &**a));
-    let uses = Rc::new(PatternUses { _art: def.art.iter().map(Arc::downgrade).collect(), deps });
-    by_name.insert(def.name.clone(), Rc::clone(&uses));
+    let uses = Arc::new(PatternUses { art: def.art.iter().map(Arc::downgrade).collect(), deps });
+    by_name.insert(def.name.clone(), Arc::clone(&uses));
     uses
 }
 
 /// The cache key of pattern `name`'s swatch in `doc` at `px` pixels square, drawn with color settings `cms`, and what
 /// keeps the key's addresses; `None` when `doc` has no such pattern.
-fn pattern_key(doc: &Arc<Document>, cms: &vectorcraft_color::cms::Cms, name: &str, px: u32) -> Option<(PatternKey, Rc<PatternUses>)> {
+fn pattern_key(doc: &Arc<Document>, cms: &vectorcraft_color::cms::Cms, name: &str, px: u32) -> Option<(PatternKey, Arc<PatternUses>)> {
     let def = doc.pattern(name)?;
     let uses = pattern_uses(doc, def);
     let key = (
@@ -1229,8 +1246,9 @@ fn pattern_key(doc: &Arc<Document>, cms: &vectorcraft_color::cms::Cms, name: &st
         // A CMYK document draws its swatches through ink planes, and a Gray color keeps its value when the mode
         // changes, so the same art draws a different swatch in each mode. Don't Fill Open Paths takes fills of the art.
         (doc.color_mode == vectorcraft_doc::ColorMode::Cmyk, doc.setup.dont_fill_open_paths),
-        // The color settings and profiles in use decide how colors show and separate into inks.
-        vectorcraft_render::color_settings_key(cms),
+        // The color settings and profiles in use decide how colors show and separate into inks, and the art can hold
+        // plug-in effects.
+        (vectorcraft_render::color_settings_key(cms), vectorcraft_plugins::registry::revision()),
         // Stroke trimming changes how the tile's strokes draw.
         vectorcraft_render::effects::stroke::trim_generation(),
         px,

@@ -8,10 +8,10 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use craft_geom::{PathData, Point, Rect};
+use craft_geom::{Point, Rect};
 use vectorcraft_brush::BrushLookup;
 use vectorcraft_color::{BlendMode, cms};
-use vectorcraft_doc::open_fills::fills_only_closed;
+use vectorcraft_doc::open_fills::{fills_nothing, fills_only_closed};
 use vectorcraft_doc::text::TypeAntiAlias;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, Document, Effect, Knockout, LayerColor, Node, NodeId, NodeKind, SliceKind, SliceOptions, SliceSource, StrokeLayer,
@@ -1205,18 +1205,39 @@ fn type_layer(c: &Node, by: Blending, hidden: bool) -> bool {
 /// give none, and a clipping path gives its outline. Raster effects, color adjustments, Crop Marks
 /// and Vector Halftone work on what the fills and strokes have painted, and add no shape. A 3D
 /// effect builds its own. A fill that Don't Fill Open Paths limits to closed subpaths
-/// ([`fills_only_closed`]) needs one among the members.
+/// ([`fills_only_closed`]) needs one in the art it paints ([`paints_closed_shape`]).
 fn has_shape(doc: &Document, n: &Node, i: &AppearanceItem) -> bool {
     if effects::has_solid(n) || effects::has_revolve(n) {
         return true;
     }
-    let closed = |(path, _): &(PathData, _)| path.subpaths.iter().any(|sp| sp.closed);
-    if fills_only_closed(i) && !effects::member_shapes(Some(doc), n).iter().any(closed) {
-        return false;
+    if fills_only_closed(i) {
+        return paints_closed_shape(doc, n, i);
     }
     let reshaped = effects::has_pathfinder(n) || effects::has_geometry(&n.appearance.effects);
     let art = reshaped.then(|| effects::evaluate_container(Some(doc), n)).flatten();
     effects::member_shapes(Some(doc), art.as_ref().unwrap_or(n)).iter().any(|(path, _)| !path.is_empty())
+}
+
+/// Does fill `i` of layer or group `n`, limited to closed subpaths, paint one? The evaluation of `n`
+/// tells which subpaths count: a member that a Pathfinder effect of its own closes does, and an open one
+/// that a geometry effect closes afterward does not. When a generation limit refuses the evaluation,
+/// each closed member counts.
+fn paints_closed_shape(doc: &Document, n: &Node, i: &AppearanceItem) -> bool {
+    let mut own = n.clone();
+    own.appearance.items = vec![i.clone()];
+    own.appearance.contents_index = None;
+    let Some(art) = effects::evaluate_container(Some(doc), &own) else {
+        return effects::member_shapes(Some(doc), n).iter().any(|(path, _)| path.subpaths.iter().any(|sp| sp.closed));
+    };
+    let mut found = false;
+    effects::each_own_paint_art(&own, &art, &mut |_, painted| {
+        painted.walk(&mut |c| {
+            // Art whose subpaths are settled no longer has the limit on its fill.
+            let paints = c.appearance.items.iter().any(|i| !fills_nothing(c, i));
+            found |= paints && c.geometric_bounds().is_some();
+        });
+    });
+    found
 }
 
 /// Does fill or stroke `i` of `n` paint in a blend mode, given a shape? One with no paint or at no

@@ -162,9 +162,9 @@ pub struct Services {
     pub save_write: Option<SaveWriteFn>,
     pub save_stream: Option<SaveStreamFn>,
     /// Open a file (or a folder) in the system's default app for it (desktop: Edit Original, Show
-    /// Package). Without it (the web) those answer with an error.
+    /// Package, View PDF after Saving). Without it (the web) Edit Original and Show Package answer with an error.
     pub open_file: Option<RevealFn>,
-    /// Open a `file:` URL of a file the app wrote (View PDF after Saving, Save for Web's and SVG
+    /// Open a `file:` URL of a file the app wrote (Save for Web's and SVG
     /// Options' Show in Browser) in the web browser (desktop). The UI runtime's link
     /// opener opens only `http`, `https` and `mailto` links. Without it the URL goes to egui like
     /// any other link.
@@ -184,6 +184,9 @@ pub struct Services {
     /// Where Data Recovery keeps its copies when not in a folder (the web's browser storage;
     /// tests): installed into the session ([`vectorcraft_engine::cmd::recovery`]).
     pub recovery_store: Option<std::sync::Arc<dyn vectorcraft_engine::cmd::recovery::RecoveryStore>>,
+    /// Web: keeps the fonts of Type › Add Font Files… between visits ([`crate::kept_fonts`]). Without
+    /// it they last for the browser session.
+    pub kept_fonts: Option<std::rc::Rc<dyn crate::kept_fonts::KeptFontStore>>,
     /// File → Print: the system's printers and print queue (desktop), the browser's print dialog
     /// (web). Without it Print saves the job as a PDF.
     pub print: Option<Box<dyn print::PrintService>>,

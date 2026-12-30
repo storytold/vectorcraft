@@ -33,6 +33,7 @@ use crate::surface::Surface;
 use crate::{Compatibility, ExportReport, PdfError, PdfOptions, Standard};
 
 mod clip;
+mod covered_spots;
 mod entry;
 mod exporter;
 mod images;
@@ -58,14 +59,14 @@ use images::png_16_bit;
 pub(crate) use links::{TOO_MANY_LINKS, TOO_MANY_TAGGED_LINKS};
 #[cfg(test)]
 pub(crate) use nodes::{
-    GENERATION_LIMIT, KNOCKOUT_BRUSHES, KNOCKOUT_FILL, KNOCKOUT_HIDES, KNOCKOUT_SHAPES, MASKS_DRAWN, MAX_KNOCKOUT_MASK_OBJECTS, MEASURES,
-    OPACITY_KNOCKS_OUT,
+    GENERATION_LIMIT, KNOCKOUT_BRUSHES, KNOCKOUT_FILL, KNOCKOUT_HIDES, KNOCKOUT_SHAPES, KNOCKOUT_WARP_PIECES, MASKS_DRAWN, MAX_KNOCKOUT_MASK_OBJECTS,
+    MEASURES, OPACITY_KNOCKS_OUT,
 };
 #[cfg(test)]
-pub(crate) use paint::{CMYK_KEPT_BESIDE_SPOT, GRADIENTS_KNOCK_OUT, INK_COVERAGE, PDFA_KNOCKS_OUT};
+pub(crate) use paint::{CMYK_KEPT_BESIDE_SPOT, COVERED_SPOTS_SHOW, GRADIENTS_KNOCK_OUT, INK_COVERAGE, INK_SPACES, PDFA_KNOCKS_OUT};
 #[cfg(test)]
 pub(crate) use tile_inks::TILES_KNOCK_OUT;
-pub(crate) use writer::{Sheet, Writer};
+pub(crate) use writer::{Sheet, Writer, luminosity_mask_groups, mask_art};
 
 /// Layout against the document's current inline symbol dimensions.
 pub(crate) fn text_layout<'a>(doc: &Document, text: &'a TextObject) -> (Cow<'a, TextObject>, TextLayout) {
@@ -244,6 +245,8 @@ pub(crate) struct Exporter<'a> {
     /// there overprints too ([`Self::overprinted_tiles`]), and the opacity of a paint of several objects
     /// is a mask ([`Self::push_paint_opacity`]).
     tiles_overprint: bool,
+    /// Whether what is drawn is the art of a brush on an overprinting stroke, and not the tiles of a pattern in it.
+    brush_overprints: bool,
     /// Whether the current paint blends in place of preserving the inks below it.
     overprint_blends: bool,
     /// Whether a paint without ink still covers what was drawn before it: in a pattern cell that
@@ -254,16 +257,18 @@ pub(crate) struct Exporter<'a> {
     /// Whether what is drawn is brush art or pattern tiles in the group of an opacity: the group knocks out
     /// what is below it, so gradients and meshes there warn and are not written in their inks alone.
     gradients_in_group: bool,
-    /// Whether a gradient or mesh of the brush art or pattern tiles being drawn covers earlier art of
+    /// Set while a gradient or mesh of the brush art or pattern tiles being drawn covers earlier art of
     /// them ([`Self::gradient_covers_pieces`], [`Self::gradient_covers_tiles`]): those that do not
-    /// overprint on their own warn and are not written in their inks alone.
-    gradients_cover: bool,
+    /// overprint on their own warn and set every process plate, beside their spot inks
+    /// ([`Self::covers_art`]), and the plates of these spot inks, which the covered art prints
+    /// ([`Self::covered_spots`]).
+    gradients_cover: Option<covered_spots::CoveredSpots>,
     /// The process inks (C, M, Y, K) that the overprinting gradient being drawn in slices, or the mesh
     /// being drawn in flat pieces, uses: a slice or piece that lacks one of them knocks it out, as the
     /// gradient does where the ink is 0%.
     slice_inks: [bool; 4],
-    /// The plates that every flat piece of the overprinting gradient mesh being drawn sets.
-    mesh_plates: Option<paint::MeshPlates>,
+    /// The overprinting gradient mesh whose flat pieces were drawn last, on their own or in other live art.
+    drawn_mesh: Option<paint::DrawnMesh>,
     /// Whether the art is inside a fallback cell whose nested patterns must explicitly knock out
     /// unless they can overprint.
     tiles_knock_out: bool,

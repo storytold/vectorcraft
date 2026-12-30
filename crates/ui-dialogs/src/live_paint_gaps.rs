@@ -257,7 +257,7 @@ pub fn selected_gaps(app: &VectorcraftApp) -> Vec<Overlay> {
     groups
         .flat_map(|n| {
             let color = n.gap_options().color;
-            vectorcraft_engine::cmd::live_paint_gaps(n).into_iter().map(move |[a, b]| gap_line(a, b, color))
+            vectorcraft_engine::cmd::live_paint_gaps(&st.doc, n).into_iter().map(move |[a, b]| gap_line(a, b, color))
         })
         .collect()
 }

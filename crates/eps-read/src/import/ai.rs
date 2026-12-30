@@ -34,6 +34,7 @@ pub(crate) mod plates;
 mod read;
 mod style;
 mod type_paint;
+mod type_places;
 
 use std::io::Read as _;
 
@@ -48,14 +49,14 @@ pub use blend::blend_work;
 pub(crate) use blend::{DRAWN as BLEND_DRAWN, DrawnSteps, StepRoom, TypedBlends, for_copies, keep_rescaled_steps, scaled_distance};
 pub use blend::{
     EVEN_ALONG_CURVES_KEY, MAX_BLEND_OBJECTS, MAX_KEY_SLOTS, MAX_KEYS as MAX_BLEND_KEYS, MAX_TYPED_BLENDS, PLUGIN as BLEND_PLUGIN, blend_reads,
-    holds_blend, holds_type, laid_cost, nested_cost, same_steps_scaled, texts_in, type_as_read, wrapped_around,
+    holds_blend, holds_type, laid_cost, nested_cost, same_steps_scaled, texts_in, type_as_read,
 };
-pub(crate) use brush::art_weight;
 pub use brush::{
     BrushesRead, MANAGER_NAME as BRUSH_MANAGER, brushes_kept, plugin_name as brush_plugin_name, read_brush_object, turn_over as turn_brush_art_over,
 };
 #[cfg(any(test, feature = "work-count"))]
 pub use brush::{MAX_BRUSH_CHECKS, PAINTED_VISITS, use_test_draw_work, use_test_look_comparisons};
+pub(crate) use brush::{art_weight, is_brush_loss};
 #[cfg(any(test, feature = "work-count"))]
 pub use brushed_type::BRUSH_CHECKS_MADE;
 pub use brushed_type::{MAX_BRUSHED_ART, MAX_BRUSHED_TYPE, MAX_FLOWED_TEXT, art_strokes, draws_as_look, flow_left, shows_nothing};
@@ -100,8 +101,8 @@ pub use read::read;
 #[cfg(test)]
 pub(crate) use read::with_image_limits;
 pub(crate) use read::{
-    APPEARANCE_LEFT_OUT, INSTANCE_CHANGES_LEFT_OUT, NESTED_MASK_LEFT_OUT, PATH_EFFECTS_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT,
-    TYPE_STYLE_UNREAD,
+    APPEARANCE_LEFT_OUT, GROUP_CLIPS_NOT_JOINED, GROUP_FILLS_CUT, INSTANCE_CHANGES_LEFT_OUT, NESTED_MASK_LEFT_OUT, PATH_EFFECTS_LEFT_OUT,
+    PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT, TYPE_STYLE_UNREAD,
 };
 pub use read::{
     BLEND_BUDGET, MAX_ASSET_ARTS, MAX_ASSET_MEMBERS, MAX_ASSET_TAGGED, MAX_ASSETS, MAX_NODES as MAX_EDITING_OBJECTS, MAX_ON_PATH_IDS,
@@ -129,6 +130,8 @@ pub use style::{
     MAX_LISTED, MAX_LISTED_NAME, MAX_PATH_WARPS, affine as affine_corners, path_row_takes, pathfinder_command, pathfinder_precision,
     pathfinder_removes_unpainted, warp_number,
 };
+pub use type_places::{GradientLook, GradientPlaces, GradientRow, gradient_rows_to_place, type_gradient_places};
+
 #[cfg(test)]
 pub(crate) use type_paint::MAX_TYPE_PAINT;
 #[cfg(any(test, feature = "work-count"))]

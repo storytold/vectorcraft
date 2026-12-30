@@ -175,7 +175,7 @@ pub fn check(name: &str, bytes: &[u8], loader: Option<&mut dyn Loader>, limits: 
     // tallies are left out.
     let mut tallies = report::Acc::new(limits);
     let pre = acc.clone();
-    let scan = analyze::scan(&text, &declared, &braced, None, std::rc::Rc::from([]), &none, if loader.is_some() { &mut tallies } else { &mut acc });
+    let scan = analyze::scan(&text, &declared, &braced, None, std::rc::Rc::default(), &none, if loader.is_some() { &mut tallies } else { &mut acc });
     acc.steps = acc.steps.saturating_add(tallies.steps);
     if scan.module {
         // A module's report holds its kind and its lines, and none of what the scan found.
@@ -206,7 +206,7 @@ pub fn check(name: &str, bytes: &[u8], loader: Option<&mut dyn Loader>, limits: 
     for _ in 0..3 {
         let before = known.len();
         let mut tallies = report::Acc::new(limits);
-        let more = analyze::scan(&text, &declared, &[], None, std::rc::Rc::from([]), &known, &mut tallies).known;
+        let more = analyze::scan(&text, &declared, &[], None, std::rc::Rc::default(), &known, &mut tallies).known;
         known.add(more, limits.entries);
         for ((file, (text, ..)), declared) in read.iter().zip(&texts).zip(&declarations) {
             let more = analyze::scan(text, declared, &[], Some(&file.path), std::rc::Rc::clone(&file.paths), &known, &mut tallies).known;
@@ -218,7 +218,7 @@ pub fn check(name: &str, bytes: &[u8], loader: Option<&mut dyn Loader>, limits: 
         }
     }
     // The scans for the report: every file starts with what any file's variables hold.
-    let lines = analyze::scan(&text, &declared, &braced, None, std::rc::Rc::from([]), &known, &mut acc).lines;
+    let lines = analyze::scan(&text, &declared, &braced, None, std::rc::Rc::default(), &known, &mut acc).lines;
     for ((file, (text, braced, invalid)), declared) in read.iter().zip(&texts).zip(&declarations) {
         if *invalid {
             acc.problem(report::NOT_UTF8, None, Some(&file.path), None);
@@ -251,7 +251,7 @@ fn settle<'l>(
     for _ in 0..3 {
         let before = known.len();
         let mut acc = pre.clone();
-        let more = analyze::scan(text, declared, braced, None, std::rc::Rc::from([]), &known, &mut acc).known;
+        let more = analyze::scan(text, declared, braced, None, std::rc::Rc::default(), &known, &mut acc).known;
         known.add(more, entries);
         if known.len() == before {
             acc.steps = acc.steps.saturating_add(spent);
@@ -260,7 +260,7 @@ fn settle<'l>(
         spent = spent.saturating_add(acc.steps.saturating_sub(pre.steps));
     }
     let mut acc = pre;
-    analyze::scan(text, declared, braced, None, std::rc::Rc::from([]), &known, &mut acc);
+    analyze::scan(text, declared, braced, None, std::rc::Rc::default(), &known, &mut acc);
     acc.steps = acc.steps.saturating_add(spent);
     acc
 }

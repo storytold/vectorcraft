@@ -149,9 +149,12 @@ impl PanelDrag {
         matches!(self, Self::Paint { rows: Some(r), .. } if current.is_some_and(|(uid, reverts)| uid == r.document && reverts != r.reverts))
     }
 
-    /// A named process swatch follows the source drawing's swatch. In another drawing its
-    /// captured process color applies without using a same-name swatch there. Swatch rows of the destination's
-    /// contents from before File › Revert apply nothing.
+    /// Returns the params that `paint.setFill` and `paint.setStroke` take for a drop in `destination`.
+    /// Named process and gradient swatches apply by name in their own document and carry their captured paint to
+    /// another document. A gradient fits its destination instead of carrying the source document's coordinates.
+    /// A Registration tint row uses its Registration link and tint in another document.
+    /// Returns `None` if the drag carries no paint, is a color group (which has no params), or contains swatch rows
+    /// from before File › Revert in their own document.
     pub fn paint_drop_params(&self, destination: Option<(u64, u64)>) -> Option<Value> {
         if self.stale_rows(destination) {
             return None;
@@ -161,6 +164,19 @@ impl PanelDrag {
             return None;
         }
         let destination = destination.map(|d| d.0);
+        if let Some(rows) = rows
+            && destination.is_some_and(|uid| uid != rows.document)
+        {
+            if paint.is_registration() && rows.grabbed != vectorcraft_color::swatch::REGISTRATION {
+                return Some(crate::panels::paint_params(paint));
+            }
+            if matches!(paint, Paint::Gradient(_)) {
+                let mut params = unlinked_params(paint).unwrap_or_else(|| crate::panels::paint_params(paint));
+                params["fitGradient"] = json!(true);
+                params["keepModel"] = json!(true);
+                return Some(params);
+            }
+        }
         if let Some((source, _)) = source
             && destination.is_some_and(|uid| uid != *source)
             && let Some(unlinked) = unlinked_params(paint)

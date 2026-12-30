@@ -152,10 +152,11 @@ pub(crate) fn uses_physical_ctrl(tool_id: &str, prefs: &vectorcraft_engine::Pref
     tool_id == "rotate" && prefs.rotation_ctrl_axis_lock && vectorcraft_engine::smart_guides_active(prefs, view)
 }
 
-/// The physical Control key held on the last release of `button` in the pass, matching the release
+/// The physical Control key on `button`'s press or release event in the pass, matching the
 /// snapshot `frame.pick_mods` uses for the other modifiers. `ctx.input(|i| i.modifiers)` is the
-/// end-of-pass state and can include a Ctrl pressed after pointer-up in the same pass.
-pub(crate) fn release_ctrl(ctx: &egui::Context, button: craft::behavior::PointerButton) -> bool {
+/// end-of-pass state and can include a Ctrl pressed or released after the button event in the same
+/// pass.
+fn button_ctrl(ctx: &egui::Context, button: craft::behavior::PointerButton, pressed: bool) -> bool {
     use craft::behavior::PointerButton as CraftButton;
     let Some(egui_button) = (match button {
         CraftButton::Primary => Some(egui::PointerButton::Primary),
@@ -173,11 +174,25 @@ pub(crate) fn release_ctrl(ctx: &egui::Context, button: craft::behavior::Pointer
             .iter()
             .rev()
             .find_map(|event| match event {
-                egui::Event::PointerButton { button, pressed: false, modifiers, .. } if *button == egui_button => Some(modifiers.ctrl),
+                egui::Event::PointerButton { button, pressed: event_pressed, modifiers, .. }
+                    if *button == egui_button && *event_pressed == pressed =>
+                {
+                    Some(modifiers.ctrl)
+                }
                 _ => None,
             })
             .unwrap_or(false)
     })
+}
+
+/// The physical Control key held on the last press of `button` in the pass.
+pub(crate) fn press_ctrl(ctx: &egui::Context, button: craft::behavior::PointerButton) -> bool {
+    button_ctrl(ctx, button, true)
+}
+
+/// The physical Control key held on the last release of `button` in the pass.
+pub(crate) fn release_ctrl(ctx: &egui::Context, button: craft::behavior::PointerButton) -> bool {
+    button_ctrl(ctx, button, false)
 }
 
 /// The engine's event of `kind` for `pointer`: the document point under it, the modifiers (Space and Backquote from
@@ -634,7 +649,10 @@ impl CanvasTool for SessionTool<'_> {
         // A length being typed in the Path Length panel goes to the paths it was typed for. The canvas has not shown them at
         // that length yet, so the press still picks from the art it was aimed at.
         let shown = crate::panels::path_length::commit_draft(&mut app);
-        let mut ev = pointer_event(&self.ctx, PointerKind::Down, pointer, cx, self.rotate_ctrl());
+        // Read physical Ctrl from the press event: Ctrl let go earlier in the same frame must not
+        // turn this press into a borrowed selection press, as `release_ctrl` does for the release.
+        let press_ctrl = self.rotate_active.get() && press_ctrl(&self.ctx, pointer.button);
+        let mut ev = pointer_event(&self.ctx, PointerKind::Down, pointer, cx, press_ctrl);
         // Brush Options' Key Color pick samples the click whatever is held: Cmd or Ctrl lends no selection tool.
         let key_pick = crate::dialogs::brush_art_options::key_color_pick_active(&app);
         if key_pick {
@@ -980,7 +998,9 @@ impl CanvasTool for SessionTool<'_> {
         self.send_samples();
         let Some(space) = cx.space() else { return tool_cursor(vectorcraft_tools::Cursor::Arrow) };
         let at = cx.pointer.map_or(Point::ZERO, |p| space.view.to_doc(p.pos));
-        let mods = tool_mods(cx.mods, cx.held(Key::Space));
+        // Use the same adjusted held modifiers that decide which tool a press borrows, so the
+        // cursor agrees with the press when Rotate's Ctrl axis lock is active.
+        let mods = super::held_mods_for(&self.app(), &self.ctx);
         let mut app = self.app();
         let wait =
             super::cursor::hover_wait(&mut app.canvas.view_moved, super::ViewKey::of(&space.view), craft::ui::runtime::frame::clock(&self.ctx));

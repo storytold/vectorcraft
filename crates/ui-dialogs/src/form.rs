@@ -12,6 +12,7 @@ use craft::ui::runtime::measure;
 use craft::ui::text::TextField;
 use craft::ui::value_drag::SliderScale;
 use serde_json::{Map, Value, json};
+use vectorcraft_engine::cmd::color_value;
 use vectorcraft_plugins::{Manifest, Param as PluginParam, ParamSpec};
 
 use crate::i18n::LangExt as _;
@@ -39,6 +40,22 @@ fn unit_of(kind: &str, key: &str) -> Option<UnitKind> {
         ("scale", "sx" | "sy") | ("spiral", "decay") => Some(UnitKind::Percent),
         _ => None,
     }
+}
+
+/// The bounds for a count row.
+fn count_range(kind: &str, key: &str) -> Option<(i64, i64)> {
+    match (kind, key) {
+        ("rectangularGrid", "rows" | "columns") | ("polarGrid", "concentric" | "radial") => Some((0, 999)),
+        ("polygon", "sides") => Some((3, 1000)),
+        ("star", "points") | ("spiral", "segments") | ("ellipse", "anchors") => Some((2, 1000)),
+        _ => None,
+    }
+}
+
+/// An integer row kind with the dialog's count bounds and opening default.
+pub fn count_kind(kind: &str, key: &str, default: i64) -> ParamKind {
+    let range = count_range(kind, key);
+    ParamKind::int(range.map(|(least, _)| least), range.map(|(_, most)| most), default)
 }
 
 /// The fields of the form dialogs ([`grid_params`]) that the dialog's own body draws, by dialog kind.
@@ -168,7 +185,7 @@ pub fn grid_params(kind: &str, fields: &Map<String, Value>, units: LengthUnits) 
             } else if let Some(count) = value.as_i64() {
                 // PLAN: the sheet types every other field as text; a numeric value stays a number so the command
                 // reads the integer it was given.
-                Param::new(key, label(&name), ParamKind::int(None, None, count))
+                Param::new(key, label(&name), count_kind(kind, key, count))
             } else if value.is_number() {
                 Param::number(key, label(&name), number, 1.0, 3)
             } else {
@@ -179,15 +196,21 @@ pub fn grid_params(kind: &str, fields: &Map<String, Value>, units: LengthUnits) 
     paired(rows, pairs(kind))
 }
 
-/// A color as a JSON value holds it: `#rrggbb` is display sRGB as typed, a color object is a color of the working
-/// RGB space ([`vectorcraft_plugins::manifest::color_value`]).
+/// Read strings as display sRGB hex first, then use the command color reader.
+/// Read other values with the command color reader first, then use the plugin manifest color reader.
 fn color_in(value: &Value) -> Option<[f32; 3]> {
     let color = match value {
-        Value::String(hex) => vectorcraft_color::Color::from_hex(hex)?,
-        _ => vectorcraft_plugins::manifest::color_value(value)?,
-    };
+        Value::String(hex) => vectorcraft_color::Color::from_hex(hex).or_else(|| color_value(value)),
+        _ => color_value(value).or_else(|| vectorcraft_plugins::manifest::color_value(value)),
+    }?;
     let [r, g, b, _] = color.to_rgba8(1.0);
     Some([r, g, b].map(|v| f32::from(v) / 255.0))
+}
+
+/// Whether `id` is a flag option offered by `row`.
+fn is_flag_id(row: Option<&Param>, id: &str) -> bool {
+    matches!(id, "true" | "false")
+        && row.is_some_and(|row| matches!(&row.kind, ParamKind::Radio { options, .. } if options.iter().any(|(option, _)| option == id)))
 }
 
 /// The dialog value of the JSON `value` of the row `row` (`None` for a key no row has).
@@ -204,7 +227,11 @@ fn field_value(row: Option<&Param>, value: &Value) -> Option<FieldValue> {
             _ => None,
         },
         // A pair of radio buttons over a flag (Relative / Absolute): the ids are "true" and "false".
-        Some(ParamKind::Radio { .. }) if value.is_boolean() => value.as_bool().map(|b| FieldValue::Text(b.to_string())),
+        Some(ParamKind::Radio { .. }) if value.is_boolean() => {
+            let flag = value.as_bool()?;
+            let id = if flag { "true" } else { "false" };
+            Some(if is_flag_id(row, id) { FieldValue::Text(id.into()) } else { FieldValue::Bool(flag) })
+        }
         // Use the renderer's mode for each spelling, including Normal for unknown names and the effect's default for
         // a legacy value that is not text.
         Some(ParamKind::Blend { default, .. }) => value
@@ -224,9 +251,7 @@ pub(crate) fn json_value(row: Option<&Param>, value: &FieldValue) -> Value {
     match value {
         FieldValue::Number(x) => typed_number(*x),
         FieldValue::Color([r, g, b]) => json!(format!("#{:02x}{:02x}{:02x}", encode(*r), encode(*g), encode(*b))),
-        FieldValue::Text(id) if matches!(id.as_str(), "true" | "false") && row.is_some_and(|p| matches!(p.kind, ParamKind::Radio { .. })) => {
-            json!(id == "true")
-        }
+        FieldValue::Text(id) if is_flag_id(row, id) => json!(id == "true"),
         FieldValue::Json(json) => json.clone(),
         other => serde_json::to_value(other).unwrap_or_default(),
     }
@@ -241,6 +266,26 @@ pub fn fields_of(params: &[Param], json: &Map<String, Value>) -> DialogFields {
         }
     }
     fields
+}
+
+/// The non-null values that [`fields_of`] leaves out, text matching a flag radio option that [`json_of`] would
+/// write as a boolean, and arrays on choice, radio, check box or integer rows.
+pub(crate) fn unread_of(params: &[Param], json: &Map<String, Value>) -> Map<String, Value> {
+    let read = fields_of(params, json);
+    let is_unread = |key: &str, value: &Value| {
+        let row = || params.iter().find(|p| p.key == key);
+        match value {
+            Value::Null => false,
+            _ if !read.contains(key) => true,
+            Value::String(id) => is_flag_id(row(), id),
+            Value::Array(_) => matches!(
+                row().map(|p| &p.kind),
+                Some(ParamKind::Choice { .. } | ParamKind::Radio { .. } | ParamKind::Bool { .. } | ParamKind::Int { .. })
+            ),
+            _ => false,
+        }
+    };
+    json.iter().filter(|(key, value)| is_unread(key, value)).map(|(key, value)| (key.clone(), value.clone())).collect()
 }
 
 /// Shows `body` in a `Stack` as rows of a custom dialog row that edit `fields`. The stack may run its body more than
@@ -269,6 +314,35 @@ pub fn json_of(params: &[Param], fields: &DialogFields) -> Map<String, Value> {
         .filter(|(k, _)| !k.starts_with("__") && *k != "preview")
         .map(|(k, v)| (k.to_owned(), json_value(params.iter().find(|p| p.key == k), v)))
         .collect()
+}
+
+/// The recorded colors that a dialog's color rows show, to keep until their rows show another color: a color row writes
+/// `#rrggbb` for every color. The default keeps nothing.
+#[derive(Default)]
+pub struct RecordedColors {
+    /// The recorded colors.
+    values: Map<String, Value>,
+    /// What the rows write before an edit.
+    opening: Map<String, Value>,
+}
+
+impl RecordedColors {
+    /// The values of `recorded` that have a color row in `rows`; `opening` is what the dialog's rows write when it opens.
+    pub fn new(rows: &[Param], mut recorded: Map<String, Value>, opening: Map<String, Value>) -> Self {
+        recorded.retain(|key, _| rows.iter().any(|row| row.key == *key && matches!(row.kind, ParamKind::Color { .. })));
+        Self { values: recorded, opening }
+    }
+
+    /// Puts the recorded colors back into `params`, which the rows write, where a row still writes what it opened with.
+    pub fn restore(&self, params: &mut Map<String, Value>) {
+        for (key, value) in params {
+            if let Some(recorded) = self.values.get(key)
+                && self.opening.get(key) == Some(&*value)
+            {
+                *value = recorded.clone();
+            }
+        }
+    }
 }
 
 /// The (label, value) choices of a parameter that picks one of some values.
@@ -626,6 +700,73 @@ mod plugin_field_tests {
         let params = [Param::new("size", "Size", ParamKind::range(0.0, 10.0, 1.0, SliderScale::Linear)), Param::new("relative", "Mode", flag)];
         let Value::Object(json) = json!({"size": 3, "relative": false, "other": "x", "__effect": "e", "preview": true}) else { panic!("an object") };
         assert_eq!(Value::Object(json_of(&params, &fields_of(&params, &json))), json!({"size": 3, "relative": false, "other": "x"}));
+    }
+
+    /// [`unread_of`] reports a flag's text or array. A non-flag radio row carries flag-like text and booleans through.
+    #[test]
+    fn unread_values_are_those_of_another_type_than_their_row_takes() {
+        let flag = || ParamKind::radio(vec![("true".into(), Label::from("On")), ("false".into(), Label::from("Off"))], None);
+        let range = || ParamKind::range(0.0, 10.0, 1.0, SliderScale::Linear);
+        let preserve =
+            ParamKind::radio(vec![("appearance".into(), Label::from("Appearance")), ("editability".into(), Label::from("Editability"))], None);
+        let rows = [("size", range()), ("depth", range()), ("width", range()), ("lossless", flag()), ("relative", flag()), ("preserve", preserve)];
+        let params = rows.map(|(key, kind)| Param::new(key, key, kind));
+        let json = json!({"size": "bad", "depth": null, "width": 3, "lossless": "false", "relative": false, "preserve": "false", "other": "x"});
+        let Value::Object(mut json) = json else { panic!("an object") };
+        assert_eq!(Value::Object(unread_of(&params, &json)), json!({"size": "bad", "lossless": "false"}));
+        assert_eq!(json_of(&params, &fields_of(&params, &json))["preserve"], "false");
+
+        json.insert("relative".into(), json!([1, 0, 0]));
+        json.insert("preserve".into(), json!(false));
+        assert_eq!(Value::Object(unread_of(&params, &json)), json!({"size": "bad", "lossless": "false", "relative": [1, 0, 0]}));
+        assert_eq!(fields_of(&params, &json).get("preserve"), Some(&FieldValue::Bool(false)));
+    }
+
+    #[test]
+    fn a_color_row_reads_the_forms_the_commands_take() {
+        let params = [Param::new("color", "Color", ParamKind::color(None))];
+        let read = |color: Value| fields_of(&params, &Map::from_iter([("color".to_owned(), color)])).color("color");
+        for red in
+            [json!("#ff0000"), json!("#ff000080"), json!("rgb 255 0 0"), json!([1, 0.0, 0]), json!({"model": "rgb", "r": 1.0, "g": 0.0, "b": 0.0})]
+        {
+            assert_eq!(read(red.clone()), Some([1.0, 0.0, 0.0]), "{red}");
+        }
+        assert_eq!(read(json!({"gray": 0})).unwrap(), read(json!({"model": "gray", "k": 0.0})).unwrap());
+        assert_eq!(
+            read(json!({"c": 0, "m": 100, "y": 100, "k": 0})).unwrap(),
+            read(json!({"model": "cmyk", "c": 0.0, "m": 1.0, "y": 1.0, "k": 0.0})).unwrap()
+        );
+        assert_eq!(
+            read(json!({"model": "cmyk", "c": 10, "m": 90, "y": 20, "k": 0})).unwrap(),
+            read(json!({"model": "cmyk", "c": 0.1, "m": 0.9, "y": 0.2, "k": 0.0})).unwrap()
+        );
+        for bad in [json!([1, 0]), json!([1, "0", 0]), json!("red-ish")] {
+            assert_eq!(read(bad.clone()), None, "{bad}");
+        }
+    }
+
+    /// Only a color row that is edited replaces the recorded color; the other rows' values are written as they are.
+    #[test]
+    fn an_unedited_color_row_keeps_the_recorded_color() {
+        let map = |value: Value| value.as_object().cloned().unwrap();
+        let rows = [("color", ParamKind::color(None)), ("mode", ParamKind::text(""))].map(|(key, kind)| Param::new(key, key, kind));
+        let values = map(json!({"color": "#ff000080", "mode": "CMYK", "size": 3}));
+        let opening = map(json!({"color": "#ff0000", "mode": "cmyk", "size": 3, "clip": true}));
+        let recorded = RecordedColors::new(&rows, values, opening.clone());
+
+        let mut params = opening.clone();
+        params.insert("size".into(), json!(4));
+        recorded.restore(&mut params);
+        assert_eq!(Value::Object(params), json!({"color": "#ff000080", "mode": "cmyk", "size": 4, "clip": true}));
+
+        let mut params = opening.clone();
+        params.insert("color".into(), json!("#00ff00"));
+        recorded.restore(&mut params);
+        assert_eq!(params["color"], "#00ff00", "an edited color is written");
+
+        let mut params = opening.clone();
+        RecordedColors::default().restore(&mut params);
+        assert_eq!(params, opening, "without recorded colors the rows' values stay");
     }
 
     #[test]

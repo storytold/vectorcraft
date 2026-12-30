@@ -1,0 +1,1 @@
+- Dropping a gradient swatch onto artwork or a Fill or Stroke well in another document uses the dragged gradient. It fits the new artwork with its own colors, direction and aspect.

@@ -141,12 +141,14 @@ impl Document {
     /// ([`Document::spot_use_lab`] off); any other colour is itself.
     pub fn linked_color(&self, color: Color, spot: bool) -> Color {
         match color {
-            Color::Lab { .. } if spot && !self.spot_use_lab => {
-                let cms = vectorcraft_color::cms::active();
-                cms.convert(&color, vectorcraft_color::cms::Model::Cmyk, cms.settings().intent)
-            }
+            Color::Lab { .. } if spot && !self.spot_use_lab => Self::cmyk_ink(color),
             _ => color,
         }
+    }
+    /// The working-CMYK equivalent of spot color `color`, which art shows when [`Document::spot_use_lab`] is off.
+    pub fn cmyk_ink(color: Color) -> Color {
+        let cms = vectorcraft_color::cms::active();
+        cms.convert(&color, vectorcraft_color::cms::Model::Cmyk, cms.settings().intent)
     }
     /// The link a colour taken from swatch `name` gets: a global solid colour links to itself at
     /// 100 %, a tint swatch to its base at its tint; `None` for other swatches.
@@ -375,19 +377,36 @@ pub fn visit_node_paints(n: &Node, f: &mut dyn FnMut(&Paint)) {
 /// Can `paint` colorize a grayscale image with an alpha channel: a color linked to a spot swatch
 /// of `d`, black or white?
 pub fn colorizes_transparency(d: &Document, paint: &Paint) -> bool {
+    colorizes_transparency_with(paint, |name| d.swatch(name).is_some_and(|w| w.spot))
+}
+
+/// [`colorizes_transparency`] for a document in which `spot` says whether a name is a spot swatch's.
+pub fn colorizes_transparency_with(paint: &Paint, spot: impl FnOnce(&str) -> bool) -> bool {
     match paint {
-        Paint::Solid { color, swatch, .. } => swatch.as_deref().and_then(|name| d.swatch(name)).is_some_and(|w| w.spot) || black_or_white(color),
+        Paint::Solid { color, swatch, .. } => swatch.as_deref().is_some_and(spot) || black_or_white(color),
         _ => true,
     }
 }
 
 /// Is `c` black or white (white, or black alone at 100%)?
 fn black_or_white(c: &Color) -> bool {
-    let (none, full) = (|v: f32| v <= 0.0, |v: f32| v >= 1.0);
-    match *c {
-        Color::Gray { k } => none(k) || full(k),
-        Color::Cmyk { c, m, y, k } => none(c) && none(m) && none(y) && (none(k) || full(k)),
-        Color::Rgb { r, g, b } => [r, g, b].into_iter().all(none) || [r, g, b].into_iter().all(full),
+    let none = |v: f32| v <= 0.0;
+    is_process_black(*c)
+        || match *c {
+            Color::Gray { k } => none(k),
+            Color::Cmyk { c, m, y, k } => [c, m, y, k].into_iter().all(none),
+            Color::Rgb { r, g, b } => [r, g, b].into_iter().all(|v| v >= 1.0),
+            Color::Lab { .. } => false,
+        }
+}
+
+/// Whether the color is black in RGB, Gray, or on the black CMYK plate alone.
+pub fn is_process_black(color: Color) -> bool {
+    let none = |v: f32| v <= 0.0;
+    match color {
+        Color::Gray { k } => k >= 1.0,
+        Color::Cmyk { c, m, y, k } => [c, m, y].into_iter().all(none) && k >= 1.0,
+        Color::Rgb { r, g, b } => [r, g, b].into_iter().all(none),
         Color::Lab { .. } => false,
     }
 }
@@ -645,6 +664,12 @@ pub fn node_paints_mut(n: &mut Node) -> impl Iterator<Item = &mut Paint> {
 /// `n` with `f` applied to its subtree's paints, or `None` when nothing changed (then nothing was
 /// copied). Also returns the number of changed paints.
 fn map_node(n: &Node, f: &mut PaintFn) -> Option<(Node, usize)> {
+    map_node_in(n, false, &mut |p, _| f(p))
+}
+
+/// [`map_node`] with whether each paint belongs to the art of an opacity mask, as `n` does when `in_mask`.
+fn map_node_in(n: &Node, in_mask: bool, map: &mut dyn FnMut(&Paint, bool) -> Option<Paint>) -> Option<(Node, usize)> {
+    let f = &mut |p: &Paint| map(p, in_mask);
     // `f` gives each own paint's replacement first, so unchanged nodes are never cloned.
     let changes: Vec<(usize, Paint)> = node_paints(n).enumerate().filter_map(|(i, p)| f(p).map(|q| (i, q))).collect();
     let mut count = changes.len();
@@ -710,7 +735,7 @@ fn map_node(n: &Node, f: &mut PaintFn) -> Option<(Node, usize)> {
     }
     if let Some(ch) = n.children() {
         for (i, c) in ch.iter().enumerate() {
-            if let Some((new, k)) = map_node(c, f) {
+            if let Some((new, k)) = map_node_in(c, in_mask, map) {
                 let m = out.get_or_insert_with(|| n.clone());
                 if let Some(slot) = m.children_mut().and_then(|v| v.get_mut(i)) {
                     *slot = Arc::new(new);
@@ -721,7 +746,7 @@ fn map_node(n: &Node, f: &mut PaintFn) -> Option<(Node, usize)> {
     }
     // Opacity mask art lives outside the tree, but its colours are the object's too (#1735).
     if let Some(mask) = n.extras().mask.as_deref()
-        && let Some((new, k)) = map_node(&mask.art, f)
+        && let Some((new, k)) = map_node_in(&mask.art, true, map)
     {
         let m = out.get_or_insert_with(|| n.clone());
         if let Some(slot) = m.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
@@ -760,7 +785,12 @@ pub fn map_shared_solid_paints(n: &mut Arc<Node>, f: &mut LinkFn) -> usize {
 /// `f` applied to every paint of `n` and its subtree (opacity masks included). Only the nodes
 /// holding a changed paint are copied. Returns the number of changed paints.
 pub fn map_node_paints(n: &mut Node, f: &mut PaintFn) -> usize {
-    match map_node(n, f) {
+    map_node_paints_in(n, &mut |p, _| f(p))
+}
+
+/// Map a node tree's paints, passing whether each paint belongs to an opacity mask.
+pub(crate) fn map_node_paints_in(n: &mut Node, f: &mut dyn FnMut(&Paint, bool) -> Option<Paint>) -> usize {
+    match map_node_in(n, false, f) {
         Some((new, count)) => {
             *n = new;
             count

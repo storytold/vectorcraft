@@ -8,8 +8,8 @@ use craft_geom::{Affine, FillRule, Point, Rect, shapes};
 use serde_json::json;
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, CharStyle, Document, Effect, ImageBlob, ImageObject, Knockout, LiveShape, Node, NodeKind, Symbol, TextKind,
-    TextObject,
+    Appearance, AppearanceItem, CharStyle, Document, Effect, ImageBlob, ImageObject, Knockout, LiveShape, Node, NodeKind, Symbol, SymbolOverride,
+    TextKind, TextObject,
 };
 use vectorcraft_render::{Rendered, Renderer, effects};
 
@@ -250,6 +250,456 @@ fn symbol_art_whose_root_is_hidden_keeps_its_raster_effects() {
         assert_eq!(hidden.len(), 1, "{what}: one image");
         assert_eq!(hidden, made(true), "{what}");
     }
+}
+
+/// An instance of `symbol` placed by `xf`.
+fn instance(d: &mut Document, symbol: &str, xf: Affine) -> Node {
+    Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf })
+}
+
+/// A 200 × 200 document with the symbol "Mark": a 20 × 20 square around the origin with `fx`.
+fn marked(fx: Effect) -> Document {
+    let mut d = Document::new(200.0, 200.0);
+    let art = rect(&mut d, Rect::new(-10.0, -10.0, 10.0, 10.0), Color::rgb(0.9, 0.2, 0.0));
+    d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(with(art, fx)) });
+    d
+}
+
+/// The offset and the blur of an effect in a symbol's art don't scale, turn or flip with an
+/// instance, as on the canvas (#14634). So it is in a symbol inside another one.
+#[test]
+fn effects_in_symbol_art_keep_their_size_in_scaled_instances() {
+    let at = Affine::translate((100.0, 100.0));
+    for (what, xf) in [
+        ("scaled", at * Affine::scale(5.0)),
+        ("stretched and turned", at * Affine::rotate(0.6) * Affine::scale_non_uniform(6.0, 3.0)),
+        ("reflected", at * Affine::scale_non_uniform(-5.0, 5.0)),
+        ("sheared", at * Affine::new([5.0, 0.0, 2.0, 5.0, 0.0, 0.0])),
+    ] {
+        for (effect, fx) in [("shadow", shadow()), ("blur", blur())] {
+            let mut d = marked(fx.clone());
+            let inst = instance(&mut d, "Mark", xf);
+            add(&mut d, inst);
+            assert_written(&format!("{what}, {effect}"), &d);
+
+            let mut d = marked(fx);
+            let half = instance(&mut d, "Mark", Affine::scale(0.5));
+            d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(half) });
+            let inst = instance(&mut d, "Outer", xf * Affine::scale(2.0));
+            add(&mut d, inst);
+            assert_written(&format!("{what}, {effect}, nested"), &d);
+        }
+    }
+}
+
+/// The effect of an instance of a symbol with 9-slice guides goes around the art as the guides
+/// place it.
+#[test]
+fn an_effect_on_a_sliced_instance_follows_its_guides() {
+    let mut d = Document::new(200.0, 200.0);
+    // A square in each corner of a 100 × 100 box.
+    let corners = [(0.0, 0.0), (76.0, 0.0), (0.0, 76.0), (76.0, 76.0)].map(|(x, y)| Rect::new(x, y, x + 24.0, y + 24.0));
+    let squares = corners.map(|r| Arc::new(rect(&mut d, r, Color::rgb(0.9, 0.2, 0.0)))).to_vec();
+    let art = Node::group(d.alloc_id(), squares);
+    d.symbols.push(Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(art) });
+    d.set_symbol_nine_slice("Panel", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let inst = instance(&mut d, "Panel", Affine::translate((20.0, 20.0)) * Affine::scale_non_uniform(1.6, 1.3));
+    add(&mut d, with(inst, shadow()));
+    assert_written("sliced", &d);
+}
+
+/// WMF can't clip: an image across the guides of a symbol is written once under the shadow of its
+/// instance, not once for each cell.
+#[test]
+fn wmf_writes_sliced_art_under_an_instances_shadow_once() {
+    // The records that draw pixels: META_STRETCHDIB, after a placeable header of 22 bytes and one
+    // of 18. Each starts with its size in 16-bit words.
+    fn pixels(wmf: &[u8]) -> usize {
+        let (mut at, mut found) = (40, 0);
+        while let Some(&[a, b, c, d, e, f]) = wmf.get(at..at + 6) {
+            found += usize::from([e, f] == [0x43, 0x0f]);
+            let words = u32::from_le_bytes([a, b, c, d]) as usize;
+            if words < 3 {
+                break;
+            }
+            at += words * 2;
+        }
+        found
+    }
+    let mut d = Document::new(200.0, 200.0);
+    let blob = ImageBlob::new("image/png", png(50, 50));
+    let key = blob.content_key();
+    d.images.insert(key.clone(), blob);
+    let picture = ImageObject { key, width: 50, height: 50, xf: Affine::scale(2.0), link: None, placement: Default::default(), pixels: None };
+    let picture = Node::new(d.alloc_id(), NodeKind::Image(Box::new(picture)));
+    let art = Node::group(d.alloc_id(), vec![Arc::new(picture)]);
+    d.symbols.push(Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(art) });
+    d.set_symbol_nine_slice("Panel", Some(vectorcraft_doc::SymbolNineSlice::default()));
+    let inst = instance(&mut d, "Panel", Affine::translate((20.0, 20.0)) * Affine::scale(1.5));
+    add(&mut d, with(inst, shadow()));
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    *Arc::make_mut(&mut s.doc_mut().unwrap().doc) = d;
+    let out = s.execute("document.export", &json!({"format": "wmf"})).unwrap();
+    let wmf = vectorcraft_format::base64_decode(out["dataBase64"].as_str().unwrap()).unwrap();
+    assert_eq!(pixels(&wmf), 2, "the shadow and the picture");
+}
+
+/// A pattern stays in place on the page when art painted with it moves, so instances that paint the
+/// art with one, in another symbol or not, have images of their own.
+#[test]
+fn a_pattern_an_instance_paints_its_art_with_keeps_its_place() {
+    use vectorcraft_doc::{PatternDef, SymbolOverride};
+
+    for nested in [false, true] {
+        let mut d = marked(blur());
+        d.symbols[0].dynamic = true;
+        let stripes = [(0.0, [0.9, 0.2, 0.0]), (11.0, [0.0, 0.2, 0.9])]
+            .map(|(x, [r, g, b])| Arc::new(rect(&mut d, Rect::new(x, 0.0, x + 11.0, 22.0), Color::rgb(r, g, b))));
+        d.patterns.push(PatternDef::new("Stripes", stripes.to_vec()));
+        let painted = |d: &mut Document, xf: Affine| {
+            let mut n = instance(d, "Mark", xf);
+            let fill = Some(Paint::Pattern { pattern: "Stripes".into(), xf: Affine::IDENTITY });
+            n.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![], fill, ..Default::default() }];
+            n
+        };
+        if nested {
+            let inner = painted(&mut d, Affine::IDENTITY);
+            d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(inner) });
+        }
+        for x in [47.0, 140.0] {
+            let xf = Affine::translate((x, 100.0)) * Affine::scale(3.0);
+            let n = if nested { instance(&mut d, "Outer", xf) } else { painted(&mut d, xf) };
+            add(&mut d, n);
+        }
+        assert_written(&format!("a pattern, nested {nested}"), &d);
+    }
+}
+
+/// A symbol with large art warns of no low resolution when its instances are small, on the page and in
+/// a symbol drawn at its own size: nothing draws an image of the large art.
+#[test]
+fn large_symbol_art_shown_small_warns_of_no_low_resolution() {
+    let mut d = Document::new(200.0, 200.0);
+    d.raster_effects_ppi = 300.0;
+    let art = rect(&mut d, Rect::new(0.0, 0.0, 10_000.0, 10_000.0), Color::rgb(0.9, 0.2, 0.0));
+    d.symbols.push(Symbol { dynamic: false, name: "Huge".into(), art: Arc::new(with(art, shadow())) });
+    let inst = instance(&mut d, "Huge", Affine::translate((80.0, 80.0)) * Affine::scale(0.01));
+    add(&mut d, inst);
+    let small = instance(&mut d, "Huge", Affine::scale(0.005));
+    d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(small) });
+    let outer = instance(&mut d, "Outer", Affine::translate((10.0, 10.0)));
+    add(&mut d, outer);
+    // The Symbols panel's current symbol and a layer have the name too, and draw nothing of it.
+    d.unknown.insert("currentSymbol".into(), json!("Huge"));
+    Arc::make_mut(&mut d.layers[0]).name = Some("Huge".into());
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    assert!(flat.symbols.iter().all(|s| s.name != "Huge") && flat.symbols.len() == 3, "{} symbols", flat.symbols.len());
+    assert_written("a small instance of large art", &d);
+}
+
+/// The 9-slice guides of a symbol in another symbol's art apply at the size that an inline graphic or a
+/// repeat draws that art at. An instance of the outer symbol beside them still gets art at its size.
+#[test]
+fn guides_in_a_nested_symbol_apply_at_the_size_type_and_repeats_draw() {
+    use vectorcraft_doc::{InlineArt, RepeatSpec, SymbolNineSlice, TextRun};
+
+    // "Outer" shows "Panel", 40 pt square with a red square in each corner and a pale blurred dot, at twice its
+    // width.
+    let nested = || {
+        let mut d = Document::new(200.0, 200.0);
+        let corners = [(0.0, 0.0), (30.0, 0.0), (0.0, 30.0), (30.0, 30.0)].map(|(x, y)| Rect::new(x, y, x + 10.0, y + 10.0));
+        let mut art = corners.map(|r| Arc::new(rect(&mut d, r, Color::rgb(0.9, 0.2, 0.0)))).to_vec();
+        let dot = rect(&mut d, Rect::new(18.0, 18.0, 22.0, 22.0), Color::rgb(0.9, 0.9, 0.9));
+        art.push(Arc::new(with(dot, Effect { params: json!({"radius": 0.5}), ..blur() })));
+        let art = Node::group(d.alloc_id(), art);
+        d.symbols.push(Symbol { dynamic: false, name: "Panel".into(), art: Arc::new(art) });
+        d.set_symbol_nine_slice("Panel", Some(SymbolNineSlice::default()));
+        let wide = instance(&mut d, "Panel", Affine::scale_non_uniform(2.0, 1.0));
+        d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(wide) });
+        d
+    };
+    let mut type_holds = nested();
+    let style = CharStyle { size: 40.0, ..CharStyle::default() };
+    let mut t = TextObject::point(Point::new(20.0, 130.0), "", style.clone());
+    t.runs = vec![TextRun::inline(InlineArt { scale: 2.0, ..InlineArt::new("Outer") }, style)];
+    let line = Node::new(type_holds.alloc_id(), NodeKind::Text(Box::new(t)));
+    add(&mut type_holds, line);
+    type_holds.resolve_inline_art();
+
+    let mut repeat_holds = nested();
+    let large = instance(&mut repeat_holds, "Outer", Affine::translate((20.0, 20.0)) * Affine::scale(2.0));
+    let grid = Node::new(repeat_holds.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(large)], 300.0, 300.0)));
+    add(&mut repeat_holds, grid);
+
+    for (what, mut d) in [("an inline graphic", type_holds), ("a repeat", repeat_holds)] {
+        let canvas = render(&d);
+        let blank = mean_diff(&canvas, &render(&Document::new(200.0, 200.0)));
+        assert!(blank > 0.003, "{what}: the canvas draws it, {blank}");
+        let r = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
+        let diff = mean_diff(&canvas, &render(&vectorcraft_pdf::import(&r.bytes).unwrap()));
+        assert!(diff < blank / 2.0, "{what}: {:.2}% off, {:.2}% for a blank page", diff * 100.0, blank * 100.0);
+
+        let beside = instance(&mut d, "Outer", Affine::IDENTITY);
+        let id = beside.id;
+        add(&mut d, beside);
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        let symbol = |n: &Node| if let NodeKind::SymbolInstance { symbol, .. } = &n.kind { symbol.clone() } else { String::new() };
+        assert_ne!(symbol(flat.node(id).unwrap()), "Outer", "{what}: the instance beside it");
+    }
+}
+
+/// Type that shows a symbol inline whose art holds a turned instance keeps the size of the graphic, and
+/// the letters after it stay where the canvas has them. The canvas measures the turned instance by the
+/// turned box of its circle, which is wider than the circle.
+#[test]
+fn letters_after_an_inline_symbol_with_a_turned_instance_keep_their_place() {
+    use vectorcraft_doc::{InlineArt, TextRun};
+
+    let mut d = Document::new(200.0, 200.0);
+    let look = Appearance::basic(Paint::solid(Color::rgb(0.9, 0.2, 0.0)), Paint::None, 0.0);
+    let circle = Node::path(d.alloc_id(), shapes::ellipse(Rect::new(-10.0, -10.0, 10.0, 10.0)), look);
+    d.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(with(circle, blur())) });
+    let turned = instance(&mut d, "Mark", Affine::rotate(std::f64::consts::FRAC_PI_4));
+    d.symbols.push(Symbol { dynamic: false, name: "Outer".into(), art: Arc::new(turned) });
+    let style = CharStyle { size: 50.0, ..CharStyle::default() };
+    let mut t = TextObject::point(Point::new(10.0, 130.0), "", style.clone());
+    t.runs = vec![TextRun::inline(InlineArt { scale: 2.0, ..InlineArt::new("Outer") }, style.clone()), TextRun::new("HHH", style)];
+    let line = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    add(&mut d, line);
+    d.resolve_inline_art();
+    let canvas = render(&d);
+    let blank = mean_diff(&canvas, &render(&Document::new(200.0, 200.0)));
+    assert!(blank > 0.02, "the canvas draws it, {blank}");
+    let r = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
+    let diff = mean_diff(&canvas, &render(&vectorcraft_pdf::import(&r.bytes).unwrap()));
+    assert!(diff < blank / 5.0, "{:.2}% off, {:.2}% for a blank page", diff * 100.0, blank * 100.0);
+}
+
+/// The PDF warns of an image at a lower resolution in the art of a symbol that is drawn at another size,
+/// when a later effect moves that image too.
+#[test]
+fn a_moved_image_in_a_scaled_instance_warns_of_its_low_resolution() {
+    let warned = |width: f64| {
+        let mut d = marked(effect("rasterize", json!({})));
+        d.raster_effects_ppi = 300.0;
+        Arc::make_mut(&mut d.symbols[0].art).appearance.effects.push(effect("distort.transform", json!({"moveH": 5})));
+        let wide = instance(&mut d, "Mark", Affine::translate((100.0, 100.0)) * Affine::scale_non_uniform(width / 20.0, 0.05));
+        add(&mut d, wide);
+        let r = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
+        r.warnings.iter().filter(|w| w.contains("achieved")).count()
+    };
+    // An image is at most 32,768 pixels wide: 7,864 pt at 300 ppi.
+    assert_eq!([warned(500.0), warned(10_000.0)], [0, 1]);
+}
+
+/// Runs `f` with room for `objects` and `anchors` in the art made for the sizes of instances.
+fn with_sized_room<T>((objects, anchors): (usize, usize), f: impl FnOnce() -> T) -> T {
+    use crate::cmd::rasterfx::SIZED_ROOM;
+
+    let before = SIZED_ROOM.replace((objects, anchors));
+    let out = f();
+    SIZED_ROOM.set(before);
+    out
+}
+
+/// Every export that makes images of the effects in symbols, and print, tells when there was no room for
+/// art at the size of each instance.
+#[test]
+fn exports_and_print_warn_about_symbols_without_room_for_their_size() {
+    let mut d = marked(effect("blur.radial", json!({"amount": 10})));
+    let large = instance(&mut d, "Mark", Affine::translate((100.0, 100.0)) * Affine::scale(3.0));
+    add(&mut d, large);
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+    *Arc::make_mut(&mut s.doc_mut().unwrap().doc) = d;
+    let exports = ["pdf", "svg", "emf", "wmf", "pict"].map(|format| ("document.export", format));
+    let prints = ["pdf", "postscript"].map(|format| ("file.print", format));
+    for (command, format) in exports.into_iter().chain(prints) {
+        let mut told = |room: (usize, usize)| {
+            let out = with_sized_room(room, || s.execute(command, &json!({"format": format})).unwrap());
+            let warnings = out["warnings"].as_array().cloned().unwrap_or_default();
+            warnings.iter().filter(|w| *w == crate::cmd::rasterfx::UNSIZED_SYMBOLS).count()
+        };
+        assert_eq!((told((0, usize::MAX)), told((usize::MAX, usize::MAX))), (1, 0), "{command} {format}");
+    }
+}
+
+/// Art made for the sizes of instances has a limit on its anchors apart from the one on its objects:
+/// instances past it keep the art of the symbol.
+#[test]
+fn art_for_the_sizes_of_instances_has_a_limit_on_anchors() {
+    let mut d = marked(blur());
+    for (i, scale) in [2.0, 3.0, 4.0].into_iter().enumerate() {
+        let one = instance(&mut d, "Mark", Affine::translate((40.0 + 60.0 * i as f64, 100.0)) * Affine::scale(scale));
+        add(&mut d, one);
+    }
+    // Each size holds the four anchors of a square.
+    for (anchors, made) in [(12, 3), (11, 2), (3, 0)] {
+        let flat = with_sized_room((usize::MAX, anchors), || crate::flatten_raster_effects(&d).unwrap());
+        assert_eq!(flat.symbols.iter().filter(|s| s.name.starts_with("Mark ")).count(), made, "room for {anchors} anchors");
+    }
+}
+
+/// A symbol whose instance is drawn at another size keeps its own art while anything else draws it:
+/// its name is looked for in every place that shows a symbol's art.
+#[test]
+fn a_symbol_drawn_in_another_place_keeps_its_own_art() {
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind};
+    use vectorcraft_doc::{GraphDesign, GraphicStyle, InlineArt, OpacityMask, PatternDef, RepeatSpec, TextRun};
+
+    let graphic = || {
+        let params = json!({"graphics": [{"symbol": "Mark"}]});
+        Appearance { effects: vec![Effect { id: "threeD.extrude".into(), params, visible: true }], ..Default::default() }
+    };
+    let text = |d: &mut Document, change: &dyn Fn(&mut TextObject)| {
+        let mut t = TextObject::point(Point::new(20.0, 60.0), "Type", CharStyle::default());
+        change(&mut t);
+        let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        add(d, n);
+    };
+    let mark = |d: &mut Document| instance(d, "Mark", Affine::IDENTITY);
+    let square = |d: &mut Document| rect(d, Rect::new(10.0, 10.0, 40.0, 40.0), Color::BLACK);
+    type Place<'a> = (&'a str, &'a dyn Fn(&mut Document));
+    let places: [Place; _] = [
+        ("an inline graphic", &|d| text(d, &|t| t.runs.push(TextRun::inline(InlineArt::new("Mark"), CharStyle::default())))),
+        ("a graphic on a type path", &|d| text(d, &|t| t.type_path_paint = Some(Box::new(graphic())))),
+        ("a graphic on a 3D object", &|d| {
+            let mut n = square(d);
+            n.appearance.effects = graphic().effects;
+            add(d, n);
+        }),
+        ("Map Art on a 3D object", &|d| {
+            let mut n = square(d);
+            let params = json!({"mapArt": [{"surface": 1, "symbol": "Mark"}]});
+            n.appearance.effects = vec![Effect { id: "threeD.classicExtrude".into(), params, visible: true }];
+            add(d, n);
+        }),
+        ("an opacity mask", &|d| {
+            let (n, art) = (square(d), mark(d));
+            add(d, n.with_mask(Some(Box::new(OpacityMask::new(art, true)))));
+        }),
+        ("a repeat", &|d| {
+            let art = mark(d);
+            let n = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(art)], 0.0, 0.0)));
+            add(d, n);
+        }),
+        ("a pattern", &|d| {
+            let art = mark(d);
+            d.patterns.push(PatternDef::new("Tile", vec![Arc::new(art)]));
+        }),
+        ("a brush", &|d| {
+            let art = mark(d);
+            let kind = BrushKind::Art(ArtBrush { art, ..Default::default() });
+            vectorcraft_brush::store(d, &[Brush { name: "Marks".into(), kind }]);
+        }),
+        ("a graph design", &|d| {
+            let art = mark(d);
+            d.graph_designs.push(GraphDesign { name: "Column".into(), art: Arc::new(art) });
+        }),
+        ("a graphic style", &|d| d.graphic_styles.push(GraphicStyle::new("Boxed", graphic()))),
+        ("another symbol", &|d| {
+            let art = mark(d);
+            d.symbols.push(Symbol { dynamic: false, name: "Holder".into(), art: Arc::new(art) });
+            let n = instance(d, "Holder", Affine::IDENTITY);
+            add(d, n);
+        }),
+    ];
+    let keeps = |place: &dyn Fn(&mut Document)| {
+        let mut d = marked(shadow());
+        let large = instance(&mut d, "Mark", Affine::translate((100.0, 100.0)) * Affine::scale(3.0));
+        add(&mut d, large);
+        place(&mut d);
+        crate::flatten_raster_effects(&d).unwrap().symbols.iter().any(|s| s.name == "Mark")
+    };
+    assert!(!keeps(&|_| ()), "the instance alone draws a copy at its size");
+    for (what, place) in places {
+        assert!(keeps(place), "{what}");
+    }
+}
+
+/// A variant, a symbol with a nested instance replaced for one instance, gets a copy at the instance's
+/// size too. The symbol it is made from and the one it replaces are not drawn then, and go, and stay
+/// when type shows the variant inline.
+#[test]
+fn a_scaled_variant_leaves_out_the_symbols_it_is_made_from() {
+    use vectorcraft_doc::{InlineArt, SymbolSwap, SymbolVariant, TextRun};
+
+    for inline in [false, true] {
+        let mut d = marked(shadow());
+        let square = rect(&mut d, Rect::new(0.0, 0.0, 20.0, 20.0), Color::BLACK);
+        d.symbols.push(Symbol { dynamic: false, name: "Moon".into(), art: Arc::new(with(square, shadow())) });
+        for (card, nested) in [("Card", "Mark"), ("Card [0: Moon]", "Moon")] {
+            let nested = instance(&mut d, nested, Affine::IDENTITY);
+            let art = Node::group(d.alloc_id(), vec![Arc::new(nested)]);
+            d.symbols.push(Symbol { dynamic: true, name: card.into(), art: Arc::new(art) });
+        }
+        let swaps = vec![SymbolSwap { path: vec![0], symbol: "Moon".into(), scale: [1.0, 1.0] }];
+        d.set_symbol_variant("Card [0: Moon]", Some(&SymbolVariant { of: "Card".into(), swaps }));
+        let large = instance(&mut d, "Card [0: Moon]", Affine::translate((60.0, 60.0)) * Affine::scale(3.0));
+        add(&mut d, large);
+        if inline {
+            let mut t = TextObject::point(Point::new(20.0, 60.0), "Type", CharStyle::default());
+            t.runs.push(TextRun::inline(InlineArt::new("Card [0: Moon]"), CharStyle::default()));
+            let n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+            add(&mut d, n);
+        }
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        let kept = ["Card", "Mark", "Card [0: Moon]", "Moon"].map(|name| flat.symbols.iter().any(|s| s.name == name));
+        assert_eq!(kept, [inline; 4], "inline: {inline}");
+        assert!(flat.symbols.iter().any(|s| s.name.starts_with("Card [0: Moon] ")), "inline: {inline}: a copy of the variant");
+    }
+}
+
+/// Type that shows a deleted symbol inline draws nothing for it: the art made for an instance of
+/// another symbol doesn't take that name.
+#[test]
+fn art_made_for_an_instance_takes_no_name_of_a_deleted_symbol() {
+    use vectorcraft_doc::{InlineArt, TextRun};
+
+    let mut d = marked(blur());
+    let style = CharStyle::default();
+    let mut t = TextObject::point(Point::new(20.0, 60.0), "Type", style.clone());
+    // The name that the first copy of "Mark" would get.
+    t.runs.push(TextRun::inline(InlineArt::new("Mark 2"), style));
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+    add(&mut d, text);
+    let inst = instance(&mut d, "Mark", Affine::translate((120.0, 120.0)) * Affine::scale(3.0));
+    add(&mut d, inst);
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    let names: Vec<&str> = flat.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names.len(), 1, "one copy, {names:?}");
+    assert_ne!(names, ["Mark 2"]);
+}
+
+/// Instances of one size share the image of their effect, wherever they are.
+#[test]
+fn instances_of_one_size_share_the_images_of_their_art() {
+    let images = |xfs: &[Affine]| {
+        let mut d = marked(shadow());
+        for &xf in xfs {
+            let inst = instance(&mut d, "Mark", xf);
+            add(&mut d, inst);
+        }
+        crate::flatten_raster_effects(&d).unwrap().images.len()
+    };
+    let at = |x: f64, scale: f64| Affine::translate((x, 100.0)) * Affine::scale(scale);
+    let one = images(&[at(40.0, 2.0)]);
+    assert_eq!(images(&[at(40.0, 2.0), at(90.5, 2.0), at(140.0, 2.0)]), one);
+    assert_eq!(images(&[at(40.0, 2.0), at(90.0, 3.0)]), one + 1);
+}
+
+/// Art that holds smaller instances of its own symbol ends.
+#[test]
+fn a_symbol_with_an_effect_that_holds_itself_exports() {
+    let mut d = marked(shadow());
+    let own = instance(&mut d, "Mark", Affine::scale(0.9));
+    let art = Node::group(d.alloc_id(), vec![d.symbols[0].art.clone(), Arc::new(own.clone()), Arc::new(own)]);
+    d.symbols[0].art = Arc::new(art);
+    let inst = instance(&mut d, "Mark", Affine::translate((100.0, 100.0)) * Affine::scale(3.0));
+    add(&mut d, inst);
+    let flat = crate::flatten_raster_effects(&d).unwrap();
+    assert!((2..5).contains(&flat.symbols.len()), "{} symbols", flat.symbols.len());
 }
 
 #[test]
@@ -1153,6 +1603,245 @@ fn pdf_warns_of_the_inner_glow_of_a_group_or_an_image_over_its_shadow() {
     }
 }
 
+fn inner_glow_image_member(d: &mut Document, half_transparent: bool) -> Node {
+    use craft_image_codecs::{ChannelLayout, EncodeOptions, Format, Image, SampleType, encode};
+
+    let bytes = if half_transparent {
+        let pixels = Image::from_raw(40, 30, ChannelLayout::Rgba, SampleType::U8, [200, 60, 160, 128].repeat(40 * 30)).unwrap();
+        encode(&pixels, Format::Png, &EncodeOptions::default()).unwrap()
+    } else {
+        png(40, 30)
+    };
+    d.images.insert("pic".into(), ImageBlob::png(bytes));
+    let xf = Affine::translate((40.0, 50.0)) * Affine::scale(2.5);
+    let image = ImageObject { key: "pic".into(), width: 40, height: 30, xf, link: None, placement: Default::default(), pixels: None };
+    Node::new(d.alloc_id(), NodeKind::Image(Box::new(image)))
+}
+
+/// The image of a group with an Inner Glow loses the glow's blend mode where the members let the art
+/// behind the group show, and the blend modes of the members that reach that art.
+#[test]
+fn pdf_warns_of_blends_that_a_groups_inner_glow_makes_an_image_lose_in_its_members() {
+    use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report};
+
+    for (what, mode, isolate, warned) in [
+        ("opaque", "multiply", false, false),
+        ("filtered", "multiply", false, true),
+        ("half opaque", "multiply", false, true),
+        ("half opaque", "multiply", true, false),
+        ("half opaque", "normal", false, false),
+        ("hidden", "multiply", false, false),
+        ("opaque PNG", "multiply", false, false),
+        ("half-transparent PNG", "multiply", false, true),
+        ("half opaque symbol", "multiply", false, true),
+        ("multiplied", "normal", false, true),
+        ("multiplied in an isolated group", "normal", false, false),
+        ("half opaque in a glowing group", "normal", false, true),
+        ("clipped by a multiplied stroke", "normal", false, true),
+        ("symbol made half opaque by its instance", "multiply", false, true),
+    ] {
+        let (mut d, square) = over_blue_square(false);
+        let mut member = match what {
+            "opaque PNG" => inner_glow_image_member(&mut d, false),
+            "half-transparent PNG" => inner_glow_image_member(&mut d, true),
+            _ => square,
+        };
+        if what == "filtered" {
+            let xml = concat!(
+                r#"<filter id="f"><feComponentTransfer in="SourceGraphic">"#,
+                r#"<feFuncA type="linear" slope="0.5"/></feComponentTransfer></filter>"#,
+            );
+            member.appearance.fill_mut().unwrap().effects.push(Effect { id: effects::SVG_FILTER.into(), params: json!({"xml": xml}), visible: true });
+        }
+        if what.starts_with("half opaque") || what == "hidden" {
+            member.opacity = 0.5;
+        }
+        member.visible = what != "hidden";
+        if what.starts_with("multiplied") {
+            member.blend = vectorcraft_color::BlendMode::Multiply;
+        }
+        if what.ends_with("isolated group") {
+            member = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+            member.isolate = true;
+        }
+        let glow = |mode: &str| Effect {
+            id: "stylize.innerGlow".into(),
+            params: json!({"mode": mode, "color": "#888888", "blur": 4, "opacity": 75}),
+            visible: true,
+        };
+        if what.ends_with("glowing group") {
+            member = with(Node::group(d.alloc_id(), vec![Arc::new(member)]), glow("multiply"));
+        }
+        if what.starts_with("clipped") {
+            let mut clip = rect(&mut d, Rect::new(60.0, 60.0, 100.0, 120.0), Color::BLACK);
+            clip.appearance = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0).into();
+            clip.appearance.stroke_mut().unwrap().blend = vectorcraft_color::BlendMode::Multiply;
+            clip.set_clipping_path(true);
+            member = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+        }
+        if what.contains("symbol") {
+            d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(member), dynamic: true });
+            member = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+            if what.ends_with("by its instance") {
+                member.extras_mut().symbol_overrides = vec![SymbolOverride { opacity: Some(0.5), ..Default::default() }];
+            }
+        }
+        let beside = rect(&mut d, Rect::new(130.0, 50.0, 160.0, 130.0), Color::BLACK);
+        let mut group = with(Node::group(d.alloc_id(), vec![Arc::new(member), Arc::new(beside)]), glow(mode));
+        group.isolate = isolate;
+        add(&mut d, group);
+        let pdf = export_pdf_with_report(&d, &Default::default()).unwrap();
+        assert_eq!(pdf.warnings.iter().any(|w| w == BLENDS_LOST), warned, "{what} member, {mode} glow, isolated {isolate}: {:?}", pdf.warnings);
+    }
+}
+
+/// Does a PDF warn of a lost blend mode when `n`, or a group that holds it, has an Inner Glow of `mode`
+/// in `d`?
+fn glow_loses_blend(mut d: Document, n: Node, mode: &str, in_group: bool) -> bool {
+    use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report};
+
+    let glow = Effect { id: "stylize.innerGlow".into(), params: json!({"mode": mode, "color": "#888888", "blur": 4, "opacity": 75}), visible: true };
+    let n = if in_group { Node::group(d.alloc_id(), vec![Arc::new(n)]) } else { n };
+    add(&mut d, with(n, glow));
+    export_pdf_with_report(&d, &Default::default()).unwrap().warnings.iter().any(|w| w == BLENDS_LOST)
+}
+
+/// An Inner Glow with a blend mode blends with the art behind a mesh through its translucent points,
+/// and with the art behind type inside the characters that have a stroke and no fill. Spaces draw no
+/// such characters, and a tab only those of its leader.
+#[test]
+fn pdf_warns_of_blends_that_the_inner_glow_of_a_mesh_or_of_stroked_type_loses() {
+    for in_group in [false, true] {
+        for (opacity, mode, warned) in [(1.0, "multiply", false), (0.5, "multiply", true), (0.5, "normal", false)] {
+            let mut d = over_blue_square(false).0;
+            let mut points: Vec<_> = vectorcraft_doc::live::grid_points(Rect::new(50.0, 50.0, 110.0, 130.0), 1, 1)
+                .into_iter()
+                .map(|p| vectorcraft_doc::MeshPoint::new(p, Color::BLACK, 1.0, Default::default()))
+                .collect();
+            points[0].opacity = opacity;
+            let mesh = Node::new(d.alloc_id(), NodeKind::Mesh(vectorcraft_doc::GradientMesh { rows: 1, cols: 1, points }));
+            assert_eq!(glow_loses_blend(d, mesh, mode, in_group), warned, "a mesh point at {opacity}, {mode} glow, in a group {in_group}");
+        }
+        // Whether the letter is filled, what follows it with a stroke and no fill, the leader of the
+        // tab stop, and the glow.
+        for (filled, after, leader, mode, warned) in [
+            (true, "", "", "multiply", false),
+            (true, " \n", "", "multiply", false),
+            (true, "\t", "", "multiply", false),
+            (true, "\t", ". ", "multiply", true),
+            (true, " \n", ". ", "multiply", false),
+            (true, "H", "", "multiply", true),
+            (false, "", "", "multiply", true),
+            (false, "", "", "normal", false),
+        ] {
+            let (d, mut n) = over_blue_square(true);
+            let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+            t.para.tabs = vec![vectorcraft_doc::TabStop { position: 60.0, align: Default::default(), leader: leader.into(), align_on: '.' }];
+            let style = &mut t.runs[0].style;
+            (style.stroke, style.stroke_width) = (Paint::solid(Color::BLACK), 2.0);
+            let stroked = style.clone();
+            if filled {
+                style.fill = Paint::solid(Color::BLACK);
+            }
+            if !after.is_empty() {
+                t.runs.push(vectorcraft_doc::TextRun::new(after, stroked));
+            }
+            let what = format!("filled type {filled}, stroked {after:?} after it, leader {leader:?}, {mode} glow, in a group {in_group}");
+            assert_eq!(glow_loses_blend(d, n, mode, in_group), warned, "{what}");
+        }
+    }
+}
+
+/// The Inner Glow of a placed document paints in its whole frame. It blends with the art behind the
+/// document unless an opaque background of the file covers the frame, as the blend modes in the file do.
+#[test]
+fn pdf_warns_of_blends_that_the_inner_glow_of_a_placed_document_loses() {
+    use vectorcraft_color::BlendMode::{Multiply, Normal};
+    use vectorcraft_doc::{LinkInfo, PlacedDocument, placed_document};
+
+    let frame = Rect::new(0.0, 0.0, 60.0, 80.0);
+    let corner = Rect::new(10.0, 10.0, 30.0, 30.0);
+    let check = |mut d: Document, source: Document, art: Node, mode: &str, warned: bool, what: &str| {
+        let p = PlacedDocument {
+            link: LinkInfo::new("glowing.vectorcraft"),
+            key: format!("engine-glowing-placed-{what}"),
+            bounding: false,
+            page_box: Default::default(),
+            width: frame.width(),
+            height: frame.height(),
+            xf: Affine::translate((50.0, 50.0)),
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", vec![48]);
+        placed_document::prime(&p, blob.bytes.clone(), (source, art, frame));
+        d.images.insert(p.key.clone(), blob);
+        let placed = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)));
+        for in_group in [false, true] {
+            assert_eq!(glow_loses_blend(d.clone(), placed.clone(), mode, in_group), warned, "{what}, in a group {in_group}");
+        }
+    };
+    // Whether the lowest object is a clipping path, its box and opacity, and the blend modes of its
+    // fill, the object above it, and the glow.
+    for (clip, lowest, opacity, [fill, blend], mode, warned) in [
+        (false, frame, 1.0, [Normal, Multiply], "multiply", false),
+        (false, frame, 1.0, [Multiply, Normal], "normal", true),
+        (false, frame, 0.5, [Normal, Normal], "multiply", true),
+        (false, frame, 0.5, [Normal, Normal], "normal", false),
+        (false, corner, 1.0, [Normal, Normal], "multiply", true),
+        (false, corner, 1.0, [Normal, Normal], "normal", false),
+        (false, corner, 1.0, [Normal, Multiply], "normal", true),
+        (true, frame, 1.0, [Normal, Normal], "multiply", false),
+        (true, frame, 1.0, [Multiply, Normal], "multiply", true),
+        (true, frame, 0.5, [Normal, Normal], "multiply", true),
+    ] {
+        let mut source = Document::new(60.0, 80.0);
+        let mut back = rect(&mut source, lowest, Color::rgb(1.0, 1.0, 0.0));
+        back.opacity = opacity;
+        back.appearance.fill_mut().unwrap().blend = fill;
+        back.set_clipping_path(clip);
+        let mut over = rect(&mut source, corner, Color::BLACK);
+        over.blend = blend;
+        let art = Node::new(source.alloc_id(), NodeKind::Group { children: vec![Arc::new(back), Arc::new(over)], clip });
+        let what = format!("{lowest:?} at {opacity}, {fill:?} fill, {blend:?} over it, {mode} glow, clipping path {clip}");
+        check(over_blue_square(false).0, source, art, mode, warned, &what);
+    }
+    for (mime, bytes, warned) in [("image/png", png(60, 80), false), ("image/jpeg", vec![0xff, 0xd8], true)] {
+        let mut source = Document::new(60.0, 80.0);
+        source.images.insert("pic".into(), ImageBlob::new(mime, bytes));
+        let image =
+            ImageObject { key: "pic".into(), width: 60, height: 80, xf: Affine::IDENTITY, link: None, placement: Default::default(), pixels: None };
+        let back = Node::new(source.alloc_id(), NodeKind::Image(Box::new(image)));
+        let over = rect(&mut source, corner, Color::BLACK);
+        let art = Node::group(source.alloc_id(), vec![Arc::new(back), Arc::new(over)]);
+        check(over_blue_square(false).0, source, art, "multiply", warned, mime);
+    }
+}
+
+/// An effect of the object that changes its art draws all its fills and strokes in one image. Their
+/// blend modes are lost in it under an Inner Glow. Under a blur of the object they stay inside the
+/// object on the canvas too.
+#[test]
+fn pdf_warns_of_blended_fills_and_strokes_that_an_effect_of_the_object_takes_into_one_image() {
+    use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report};
+
+    let glow = Effect { id: "stylize.innerGlow".into(), params: json!({"mode": "normal", "blur": 4, "opacity": 75}), visible: true };
+    let multiply = Effect { params: json!({"mode": "multiply", "x": 6, "y": 6, "blur": 0, "opacity": 75}), ..shadow() };
+    for on_fill in [vec![blur()], vec![blur(), multiply]] {
+        for (own, warned) in [(glow.clone(), true), (blur(), false)] {
+            let (mut d, mut n) = over_blue_square(false);
+            n.appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 6.0).into();
+            let fill = n.appearance.fill_mut().unwrap();
+            fill.blend = vectorcraft_color::BlendMode::Multiply;
+            fill.effects = on_fill.clone();
+            n.appearance.effects = vec![own];
+            add(&mut d, n);
+            let pdf = export_pdf_with_report(&d, &Default::default()).unwrap();
+            let own = &d.layers[0].children().unwrap().last().unwrap().appearance.effects;
+            assert_eq!(pdf.warnings.iter().any(|w| w == BLENDS_LOST), warned, "{on_fill:?} on the fill, {own:?} on the object");
+        }
+    }
+}
+
 #[test]
 fn a_blended_row_splits_only_without_an_inner_glow_that_shows() {
     use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report, splits_for_blends};
@@ -1207,6 +1896,278 @@ fn pdf_warns_once_of_blend_modes_an_image_loses() {
         let r = crate::cmd::rasterfx::export_pdf_with_report(&d, &Default::default()).unwrap();
         assert_eq!(r.warnings, vec![crate::cmd::rasterfx::BLENDS_LOST; usize::from(blur_first)], "on the fill: {on_fill}, blur first: {blur_first}");
     }
+}
+
+/// The export says that images lose a blend mode only when the exported artboard shows one of them. The
+/// image of a blurred symbol instance shows the symbol's live art, and the images in it that Transform
+/// effects move, which are made first.
+#[test]
+fn pdf_warns_of_lost_blend_modes_only_on_the_artboards_that_show_them() {
+    use crate::cmd::rasterfx::{BLENDS_LOST, export_pdf_with_report};
+    use vectorcraft_doc::{Artboard, PatternDef};
+
+    let multiply = Effect { params: json!({"mode": "multiply", "x": 6, "y": 6, "blur": 0, "opacity": 75}), ..shadow() };
+    let rasterize = Effect { id: effects::RASTERIZE.into(), params: json!({"useDocumentResolution": false, "resolution": 72}), visible: true };
+    let moved = |by: f64| Effect { id: "distort.transform".into(), params: json!({"moveH": by}), visible: true };
+    let image = vec![blur(), multiply.clone()];
+    let moved_image = vec![rasterize, multiply.clone(), moved(5.0)];
+    let to_second = Affine::translate((300.0, 0.0));
+    for (what, own, shown) in [
+        ("on the first artboard", image.clone(), [true, false]),
+        ("moved to the second artboard", vec![moved(300.0), blur(), multiply], [false, true]),
+        ("in an unused symbol", image.clone(), [false, false]),
+        ("in a symbol on the second artboard", image.clone(), [false, true]),
+        ("in a pattern on the second artboard", image.clone(), [false, true]),
+        ("in a blurred symbol", image, [false, false]),
+        ("in a blurred symbol", moved_image.clone(), [true, false]),
+        ("in a blurred group", moved_image, [true, false]),
+    ] {
+        let mut d = Document::new(200.0, 200.0);
+        let second = Artboard { id: 2, rect: Rect::new(300.0, 0.0, 500.0, 200.0), ..d.artboards[0].clone() };
+        d.artboards.push(second);
+        let mut n = rect(&mut d, Rect::new(20.0, 20.0, 50.0, 50.0), Color::rgb(0.2, 0.4, 0.9));
+        n.appearance.effects = own.clone();
+        if what.contains("symbol") {
+            d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(n), dynamic: false });
+            let xf = if what.ends_with("second artboard") { to_second } else { Affine::IDENTITY };
+            n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf });
+        } else if what.contains("pattern") {
+            let tile = Rect::new(0.0, 0.0, 70.0, 70.0);
+            d.patterns.push(PatternDef { tile, ..PatternDef::new("Art", vec![Arc::new(n)]) });
+            n = rect(&mut d, Rect::new(310.0, 10.0, 450.0, 150.0), Color::BLACK);
+            let paint = Paint::Pattern { pattern: "Art".into(), xf: Affine::IDENTITY };
+            n.appearance = Appearance::basic(paint, Paint::None, 0.0).into();
+        } else if what.contains("group") {
+            n = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+        }
+        if what.contains("blurred") {
+            n = with(n, blur());
+        }
+        if !what.contains("unused") {
+            add(&mut d, n);
+        }
+        // Each artboard shows an object of its own.
+        for x in [160.0, 460.0] {
+            let beside = rect(&mut d, Rect::new(x, 160.0, x + 20.0, 180.0), Color::BLACK);
+            add(&mut d, beside);
+        }
+        let warned = [0, 1].map(|artboard| {
+            let opts = vectorcraft_pdf::PdfOptions { artboards: Some(vec![artboard]), ..Default::default() };
+            export_pdf_with_report(&d, &opts).unwrap().warnings.iter().any(|w| w == BLENDS_LOST)
+        });
+        assert_eq!(warned, shown, "{what}: {own:?}");
+    }
+}
+
+/// How often the PDF export of `d` warns that an image loses a blend mode.
+fn blend_warnings(d: &Document) -> usize {
+    let r = crate::cmd::rasterfx::export_pdf_with_report(d, &Default::default()).unwrap();
+    r.warnings.iter().filter(|w| *w == crate::cmd::rasterfx::BLENDS_LOST).count()
+}
+
+fn white_rasterize() -> Effect {
+    Effect { id: effects::RASTERIZE.into(), params: json!({"background": "white"}), visible: true }
+}
+
+/// A Rasterize effect with a white background covers the soft edges of a blurred fill, so a Multiply
+/// Inner Glow over it has nothing behind the object to blend with. A blur after it softens the edges of
+/// the background too.
+#[test]
+fn pdf_does_not_warn_of_an_inner_glow_over_a_white_rasterize_background() {
+    let inner =
+        Effect { id: "stylize.innerGlow".into(), params: json!({"mode": "multiply", "color": "#888888", "blur": 4, "opacity": 75}), visible: true };
+    for on_object in [false, true] {
+        for (what, fx, warnings) in [("white last", [blur(), white_rasterize()], 0), ("blur last", [white_rasterize(), blur()], 1)] {
+            let (mut d, mut n) = over_blue_square(false);
+            let fill = n.appearance.fill_mut().unwrap();
+            fill.effects = fx.to_vec();
+            if on_object {
+                n.appearance.effects.push(inner.clone());
+            } else {
+                fill.effects.push(inner.clone());
+            }
+            add(&mut d, n);
+            assert_eq!(blend_warnings(&d), warnings, "{what}, on the object: {on_object}");
+        }
+        // The background covers what shows through a translucent fill too.
+        for (background, warnings) in [("white", 0), ("transparent", 1)] {
+            let (mut d, mut n) = over_blue_square(false);
+            let fill = n.appearance.fill_mut().unwrap();
+            fill.opacity = 0.5;
+            let rasterize = Effect { params: json!({"background": background}), ..white_rasterize() };
+            let fx = vec![rasterize, inner.clone()];
+            if on_object {
+                n.appearance.effects = fx;
+            } else {
+                fill.effects = fx;
+            }
+            add(&mut d, n);
+            assert_eq!(blend_warnings(&d), warnings, "translucent, {background} background, on the object: {on_object}");
+        }
+    }
+}
+
+/// Nothing lies behind the one image of a path that isolates its blending, so a Multiply fill whose
+/// Rasterize image a Transform effect moves loses nothing there. With a copy, one image lies over the
+/// other.
+#[test]
+fn pdf_does_not_warn_of_the_only_image_of_an_isolated_path() {
+    for (isolate, copies, warnings) in [(true, 0, 0), (true, 1, 1), (false, 0, 1)] {
+        let (mut d, mut n) = over_blue_square(false);
+        let fill = n.appearance.fill_mut().unwrap();
+        fill.blend = vectorcraft_color::BlendMode::Multiply;
+        fill.effects = vec![
+            Effect { id: effects::RASTERIZE.into(), params: json!({}), visible: true },
+            Effect { params: json!({"mode": "normal", "x": 6, "y": 6, "blur": 0, "opacity": 75}), ..shadow() },
+            Effect { id: "distort.transform".into(), params: json!({"moveH": 5, "copies": copies}), visible: true },
+        ];
+        n.isolate = isolate;
+        add(&mut d, n);
+        assert_eq!(blend_warnings(&d), warnings, "isolated: {isolate}, copies: {copies}");
+    }
+}
+
+/// A stroke of no weight draws the white background of its Rasterize effect, so its image loses the
+/// Multiply mode of the stroke. Without a background it draws nothing.
+#[test]
+fn pdf_warns_of_a_blended_stroke_of_no_weight_with_a_white_rasterize() {
+    let multiply = vectorcraft_color::BlendMode::Multiply;
+    for (what, blend, fx, warnings) in [
+        ("a Multiply stroke", multiply, vec![white_rasterize()], 1),
+        ("a Normal stroke", Default::default(), vec![white_rasterize()], 0),
+        ("a Multiply stroke without a background", multiply, vec![Effect { params: json!({}), ..white_rasterize() }], 0),
+    ] {
+        let (mut d, mut n) = over_blue_square(false);
+        let mut stroke = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 0.0);
+        stroke.blend = blend;
+        stroke.effects = fx;
+        n.appearance.items.push(AppearanceItem::Stroke(stroke));
+        add(&mut d, n);
+        assert_eq!(blend_warnings(&d), warnings, "{what}");
+    }
+}
+
+/// The image of a path has the blend mode of its fill or stroke when no other one draws: also that of a
+/// stroke of no weight with a white Rasterize background, and not that of a fill beside such a stroke.
+#[test]
+fn the_image_of_a_path_blends_as_the_only_row_that_draws() {
+    let multiply = vectorcraft_color::BlendMode::Multiply;
+    for (fill, stroke, image, warnings) in [(false, multiply, multiply, 0), (true, Default::default(), Default::default(), 1)] {
+        let (mut d, mut n) = over_blue_square(false);
+        n.appearance.fill_mut().unwrap().blend = multiply;
+        if !fill {
+            n.appearance.items.clear();
+        }
+        let mut row = vectorcraft_doc::StrokeLayer::new(Paint::solid(Color::BLACK), 0.0);
+        row.blend = stroke;
+        row.effects = vec![white_rasterize()];
+        n.appearance.items.push(AppearanceItem::Stroke(row));
+        let id = n.id;
+        add(&mut d, n);
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        assert_eq!(flat.node(id).unwrap().blend, image, "with a fill: {fill}");
+        assert_eq!(blend_warnings(&d), warnings, "with a fill: {fill}");
+    }
+}
+
+/// PDF export warns only when artwork with nonzero opacity uses the symbol or pattern.
+#[test]
+fn pdf_warns_of_lost_blend_modes_only_in_symbols_and_patterns_it_writes() {
+    let multiply = Effect { params: json!({"mode": "multiply", "x": 6, "y": 6, "blur": 0, "opacity": 75}), ..shadow() };
+    for in_pattern in [false, true] {
+        for (opacity, warnings) in [(None, 0), (Some(0.0), 0), (Some(1.0), 1)] {
+            let (mut d, mut n) = over_blue_square(false);
+            n.appearance.effects = vec![blur(), multiply.clone()];
+            let name = "Blurred square";
+            Arc::make_mut(&mut d.layers[0]).name = Some(name.into());
+            d.title = name.into();
+            let user = if in_pattern {
+                let tile = Rect::new(40.0, 40.0, 140.0, 140.0);
+                d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new(name, vec![Arc::new(n)]) });
+                let mut user = rect(&mut d, Rect::new(20.0, 20.0, 180.0, 180.0), Color::BLACK);
+                user.appearance.fill_mut().unwrap().paint = Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+                user
+            } else {
+                d.symbols.push(Symbol { name: name.into(), art: Arc::new(n), dynamic: false });
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY })
+            };
+            if let Some(opacity) = opacity {
+                let mut group = Node::group(d.alloc_id(), vec![Arc::new(user)]);
+                group.opacity = opacity;
+                add(&mut d, group);
+            }
+            assert_eq!(blend_warnings(&d), warnings, "in a pattern: {in_pattern}, group opacity: {opacity:?}");
+        }
+    }
+}
+
+#[test]
+fn pdf_warns_of_lost_blend_modes_only_in_groups_that_show_art() {
+    let multiply = Effect { params: json!({"mode": "multiply", "x": 6, "y": 6, "blur": 0, "opacity": 75}), ..shadow() };
+    for (opacity, warnings) in [(0.0, 0), (1.0, 1)] {
+        let (mut d, mut n) = over_blue_square(false);
+        n.appearance.effects = vec![blur(), multiply.clone()];
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(n)]);
+        group.opacity = opacity;
+        add(&mut d, group);
+        assert_eq!(blend_warnings(&d), warnings, "group opacity: {opacity}");
+    }
+}
+
+/// PDF export warns for the art on the pages it writes, their bleed included, and not for the art on
+/// another artboard or off all of them. The printer's marks reach past the bleed and show no art.
+#[test]
+fn pdf_warns_of_lost_blend_modes_only_on_the_pages_it_writes() {
+    let multiply = Effect { params: json!({"mode": "multiply", "x": 6, "y": 6, "blur": 0, "opacity": 75}), ..shadow() };
+    let warnings = |x: f64, artboards: Option<Vec<usize>>, bleed: bool| {
+        let (mut d, _) = over_blue_square(false);
+        let mut second = d.artboards[0].clone();
+        second.id += 1;
+        second.rect = Rect::new(500.0, 0.0, 700.0, 200.0);
+        d.artboards.push(second);
+        d.setup.bleed = [0.0, 0.0, 0.0, 72.0];
+        let mut n = rect(&mut d, Rect::new(x, 50.0, x + 30.0, 80.0), Color::BLACK);
+        n.appearance.effects = vec![blur(), multiply.clone()];
+        add(&mut d, n);
+        let mut opts = vectorcraft_pdf::PdfOptions { artboards, ..Default::default() };
+        opts.settings.bleed.use_document = bleed;
+        opts.settings.marks.trim = true;
+        let r = crate::cmd::rasterfx::export_pdf_with_report(&d, &opts).unwrap();
+        r.warnings.iter().filter(|w| *w == crate::cmd::rasterfx::BLENDS_LOST).count()
+    };
+    for (what, x, bleed, [first, second, all]) in [
+        ("on the first artboard", 50.0, false, [1, 0, 1]),
+        ("on the second artboard", 550.0, false, [0, 1, 1]),
+        ("in the bleed of the second artboard", 755.0, true, [0, 1, 1]),
+        ("beside the second artboard", 755.0, false, [0, 0, 0]),
+        ("off all artboards", 1000.0, true, [0, 0, 0]),
+    ] {
+        assert_eq!(warnings(x, Some(vec![0]), bleed), first, "{what}, the first page");
+        assert_eq!(warnings(x, Some(vec![1]), bleed), second, "{what}, the second page");
+        assert_eq!(warnings(x, None, bleed), all, "{what}, both pages");
+    }
+}
+
+/// One image of area type and its painted frame has the resolution that the frame's Rasterize effect
+/// asks for, which is finer than the document's.
+#[test]
+fn an_image_of_type_and_its_frame_has_the_resolution_of_the_frames_rasterize() {
+    let (mut d, _) = over_blue_square(true);
+    d.raster_effects_ppi = 72.0;
+    let rasterize = Effect { id: effects::RASTERIZE.into(), params: json!({"useDocumentResolution": false, "resolution": 144}), visible: true };
+    let mut n = type_over_blue_frame(&mut d, vec![rasterize]);
+    n.appearance = Appearance::basic(Paint::solid(Color::WHITE), Paint::None, 0.0).into();
+    let fill = n.appearance.fill_mut().unwrap();
+    fill.blend = vectorcraft_color::BlendMode::Multiply;
+    fill.effects.push(blur());
+    let id = n.id;
+    add(&mut d, n);
+    // Without room for the outlines of the fill, the type and its frame go into one image.
+    let (flat, _) = vectorcraft_doc::live::with_copy_room(1, || crate::flatten_raster_effects(&d).unwrap());
+    let NodeKind::Image(image) = &flat.node(id).unwrap().kind else { panic!("one image") };
+    let [a, b, ..] = image.xf.as_coeffs();
+    let ppi = 72.0 / a.hypot(b);
+    assert!((ppi - 144.0).abs() < 1.0, "{ppi} ppi");
 }
 
 #[test]

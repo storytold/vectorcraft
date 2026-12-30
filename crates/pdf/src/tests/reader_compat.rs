@@ -1,7 +1,7 @@
 //! Current-main import contracts across the shared reader's older Device API.
 
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{AppearanceItem, Document, NodeKind};
+use vectorcraft_doc::{Document, NodeKind};
 
 use crate::{ImportOptions, TextAs, import_with_report};
 
@@ -131,13 +131,12 @@ pub(crate) fn text_order_contract() {
     let mut texts = vec![];
     live.walk(|node| {
         if let NodeKind::Text(text) = &node.kind {
-            texts.push((node.opacity, text.plain_text(), node.appearance.items.clone()));
+            texts.push((node.opacity, text.plain_text(), node.appearance.items.clone(), text.first_style().has_stroke()));
         }
     });
-    assert_eq!(texts.len(), 1, "the filled and stroked AB is one type object: {texts:?}");
-    assert_eq!((texts[0].0, texts[0].1.as_str()), (1.0, "AB"));
-    let [AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)] = texts[0].2.as_slice() else { panic!("a fill under a stroke: {texts:?}") };
-    assert_eq!((fill.opacity, stroke.opacity), (64.0 / 255.0, 191.0 / 255.0), "the fill and the stroke retain separate alpha");
+    let looks: Vec<_> = texts.iter().map(|(opacity, text, _, stroked)| (*opacity, text.as_str(), *stroked)).collect();
+    assert_eq!(looks, [(64.0 / 255.0, "AB", false), (191.0 / 255.0, "AB", true)], "the fill and the stroke retain separate alpha");
+    assert!(texts[0].2.is_empty() && texts[1].2.is_empty(), "the characters have the paint: {texts:?}");
 
     let outlined = text_document(2, false, TextAs::Outlines);
     let mut paints = vec![];

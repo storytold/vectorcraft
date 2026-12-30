@@ -86,6 +86,14 @@ pub struct HistoryEntry {
 /// move by when it is not the matrix's own move (a nudge along a turned Constrain Angle).
 pub(crate) const GUIDE_STEP: &str = "guideStep";
 
+/// The [`crate::LastTransform::Matrix`] option that says a move took points of neighboring shapes along
+/// (an entry of its `with` has `select` false), so that Transform Again does too.
+pub(crate) const NEIGHBORS: &str = "neighbors";
+
+/// With [`NEIGHBORS`], the option that says those points were found in Outline view (`outline` in the entry), which
+/// shows points that clipping masks hide in the other views, so that Transform Again finds them in the same way.
+pub(crate) const NEIGHBORS_IN_OUTLINE: &str = "neighborsInOutline";
+
 /// What Object › Transform › Transform Again repeats ([`crate::DocState::last_transform`] and
 /// [`crate::DocState::last_perspective`]) on one side of an undo step. Steps with the same repeat
 /// share one snapshot.
@@ -1124,6 +1132,11 @@ impl History {
 
     fn steps(&self) -> impl Iterator<Item = &HistoryEntry> {
         self.undo.iter().chain(&self.redo).chain(self.set_aside.iter().flatten())
+    }
+
+    /// Returns the documents that Undo, Redo, and leaving symbol editing can put back.
+    pub(crate) fn documents(&self) -> impl Iterator<Item = &Arc<Document>> {
+        self.steps().map(|e| &e.doc).chain(self.symbol_edit_return.documents())
     }
 
     /// Puts back `saved`, the symbol editing return from before edits that were canceled, when the

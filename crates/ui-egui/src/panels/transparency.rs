@@ -4,7 +4,6 @@
 //! neutral → off) and Opacity & Mask Define Knockout Shape; the menu's Page Isolated Blending and
 //! Page Knockout Group.
 
-use std::cell::RefCell;
 use std::sync::Arc;
 
 use craft::behavior::EditPolicy;
@@ -31,7 +30,7 @@ use craft::ui::style::DataColor;
 use craft::ui::text::NumberField;
 use egui::{Color32, Ui};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Knockout, Node, NodeId, OpacityMask};
+use vectorcraft_doc::{Document, Knockout, Node, NodeId, NodeKind, OpacityMask};
 use vectorcraft_engine::cmd::TransparencyInfo;
 use vectorcraft_render::effects::stroke::{trim_key, with_trim_inner_lobes};
 
@@ -98,6 +97,11 @@ pub(crate) struct MaskKey {
     own_mask: bool,
 }
 
+/// Keeps the pictures of the documents `open`, by uid.
+pub(crate) fn retain_open(ctx: &egui::Context, open: &[u64]) {
+    Thumbnails::<MaskKey>::in_context(ctx, "vc-mask-thumbs", ThumbnailOptions::new()).retain(ctx, |key| open.contains(&key.uid));
+}
+
 /// The mask row's pictures, rendered as jobs so a drag never waits for them.
 pub(crate) struct MaskThumbs<'a> {
     doc: &'a Arc<Document>,
@@ -107,7 +111,7 @@ pub(crate) struct MaskThumbs<'a> {
 }
 
 thread_local! {
-    static RENDERER: RefCell<vectorcraft_render::Renderer> = RefCell::new(vectorcraft_render::Renderer::new());
+    static RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
 }
 
 /// The picture of `obj` (without its mask) or of its mask's art, `px` on a side; `None` when there is nothing to draw.
@@ -317,6 +321,19 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
             if button.clicked() {
                 cmds.push((if mask.is_some() { "transparency.releaseOpacityMask" } else { "transparency.makeOpacityMask" }, json!({})));
             }
+            let one_unmasked_bitmap = n.as_ref().is_some_and(|node| {
+                matches!(&node.kind, NodeKind::Image(_))
+                    && app.session.active().is_some_and(|st| matches!(st.selection.subjects(), [id] if *id == node.id))
+            });
+            if mask.is_none() && one_unmasked_bitmap {
+                let gradient = Button::new(tl!("Gradient Mask"))
+                    .enabled(object && can_make)
+                    .tooltip(tl!("Create an editable opacity gradient over the bitmap"))
+                    .show(ui);
+                if gradient.clicked() {
+                    cmds.push(("transparency.makeOpacityMask", json!({"gradient": true})));
+                }
+            }
             let with_mask = object && mask.is_some();
             Checkbox::new(Bind::bound(&mut clip)).label(tl!("Clip")).enabled(with_mask).show(ui);
             Checkbox::new(Bind::bound(&mut invert)).label(tl!("Invert Mask")).enabled(with_mask).show(ui);
@@ -468,6 +485,35 @@ mod tests {
     use vectorcraft_engine::Session;
 
     include!("../tests/support/panels/transparency/tests.rs");
+
+    /// Closing a document drops its opacity mask picture and preserves the open document's picture.
+    #[test]
+    fn mask_pictures_stay_only_for_open_documents() {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        let ctx = crate::testing::ui_context();
+        let thumbs = Thumbnails::<MaskKey>::in_context(&ctx, "vc-mask-thumbs", ThumbnailOptions::new());
+        let revision = Revision::of(&0);
+        let mut picture = || {
+            app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+            let rect = run_cmd(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 30}));
+            let id = rect["id"].clone();
+            run_cmd(&mut app, "transparency.makeOpacityMask", json!({"ids": [id]}));
+            run_cmd(&mut app, "transparency.stopEditingOpacityMask", json!({}));
+            let key = MaskKey { uid: app.session.active().unwrap().uid, node: NodeId(id.as_u64().unwrap()), bg: None, own_mask: true };
+            let image = egui::ColorImage::filled([16, 16], egui::Color32::WHITE);
+            let texture = thumbs.cache().put(&ctx, key.clone(), revision, image);
+            (key, texture)
+        };
+        let (closed, _) = picture();
+        let (open, kept) = picture();
+        let shown = |key| thumbs.cache().state(&ctx, key, revision).shown();
+        assert!(shown(&closed).is_some());
+        app.tick(&ctx);
+        app.session.execute("file.close", &json!({"index": 0})).unwrap();
+        app.tick(&ctx);
+        assert!(shown(&closed).is_none());
+        assert_eq!(shown(&open), Some(kept));
+    }
 
     /// A member's mask thumbnail and menu stay on the member while opacity follows the compound.
     #[test]

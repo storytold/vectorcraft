@@ -632,6 +632,36 @@ fn a_pending_save_summary_survives_a_profile_refresh() {
     assert_eq!(written[0].0, "/tmp/refreshed-summary.txt");
 }
 
+/// The Summary checks the document again when a plug-in is installed or removed, and keeps its result otherwise.
+#[test]
+fn the_summary_checks_the_document_again_when_the_plugins_change() {
+    if !crate::testing::in_own_process("dialogs::save_pdf::tests::the_summary_checks_the_document_again_when_the_plugins_change") {
+        return;
+    }
+    use vectorcraft_plugins::{registry, wat as tpl};
+
+    let (mut app, _) = app();
+    let jobs = holding_jobs(&mut app);
+    app.run("ui.savePdfDialog", json!({"path": "/tmp/out.pdf"})).unwrap();
+    set_field(&app, "section", json!("summary"));
+    // How many checks the next frame starts. The frame after they end takes their result.
+    let mut started = || {
+        pump(&mut app);
+        let count = jobs.count();
+        jobs.run_all();
+        pump(&mut app);
+        count
+    };
+    assert_eq!([started(), started()], [1, 0], "the result is kept");
+
+    let id = "test.ui.summary.plugins";
+    let effect = tpl::module(&tpl::manifest(id, "effect", "{}"), tpl::ECHO, "", 1);
+    registry::install_bytes(&wat::parse_str(effect).unwrap()).unwrap();
+    assert_eq!([started(), started()], [1, 0], "a plug-in was installed");
+    assert!(registry::remove(id));
+    assert_eq!([started(), started()], [1, 0], "the plug-in was removed");
+}
+
 /// Save Summary… pressed under automation write roots, with the check still running: the write that follows
 /// the check, on a later frame, stays inside the roots of the press.
 #[test]

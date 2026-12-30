@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::Arc;
@@ -224,9 +224,14 @@ pub struct CanvasCache {
     pub content_bounds: Vec<((u64, u64), Option<craft_geom::Rect>)>,
     /// Drawing snapshots corresponding to the values in `content_bounds`.
     pub(crate) content_bounds_sources: HashMap<u64, ContentBoundsSource>,
-    /// Whether the 3D and Materials panel's Export 3D Object button is available (a selected
-    /// object has a 3D effect that `assets.add3D` exports) for (document uid, revision).
+    /// Whether the 3D and Materials panel's Export 3D Object and Expand as Wireframes buttons are available (a
+    /// selected object has a 3D effect that `assets.add3D` exports) for (document uid, revision).
     pub three_d_exportable: Option<((u64, u64), bool)>,
+    /// The render settings of the selected objects' 3D effects, which the 3D and Materials panel shows, for (document
+    /// uid, revision).
+    pub(crate) three_d_renders: Option<((u64, u64), crate::panels::three_d::Renders)>,
+    /// Whether the 3D and Materials panel's Clear Material button is available for (document uid, revision).
+    pub(crate) three_d_clearable: Option<((u64, u64), bool)>,
     /// The Transform panel's Align to Pixel Grid state (on, off or mixed, and whether every
     /// selected object can be aligned) for (document uid, revision).
     pub pixel_aligned: Option<((u64, u64), Option<PixelAligned>)>,
@@ -314,9 +319,9 @@ pub struct CanvasCache {
     /// edited. Its focus is the canvas's own, wherever the caret is.
     pub(crate) type_editor: Option<egui::Id>,
     /// Text was typed in the first pass of an edit a script's run left ([`crate::type_editing::show`]): until the next
-    /// frame's input, a key that can type (no Cmd or Ctrl held, or AltGr held) runs no command. It holds the right Alt
-    /// key's state during that pass: a chord can run after the pass ran again, which has none of its events.
-    pub(crate) typed_first_text: Option<crate::shortcuts::RightAlt>,
+    /// frame's input, the keys that typed it, and those with AltGr held, run no command. It holds those keys' places and
+    /// the right Alt key's state during that pass: a chord can run after the pass ran again, which has none of its events.
+    pub(crate) typed_first_text: Option<crate::shortcuts::FirstText>,
     /// The touch held still on the canvas, and the Context widget it opened ([`canvas::context_widget`]).
     pub(crate) touch_hold: canvas::context_widget::TouchHold,
     /// The host's Caps Lock state at the last canvas pass, which `VectorcraftApp::follow_caps_lock` compares with the
@@ -359,6 +364,8 @@ pub struct CanvasCache {
     pub images_with_other_art: Option<((u64, u64), bool)>,
     /// Whether the Smooth tool can work on the selection's paths, for (document uid, revision).
     pub smooth_paths: Option<((u64, u64), bool)>,
+    /// Whether a selected object shows an outline for Live Paint: the Quick Actions read it on each frame.
+    pub(crate) live_paint_outline: Cell<Option<LivePaintOutlineCache>>,
     /// What the Contextual Task Bar keeps of its members between passes.
     pub task_bar_members: crate::canvas::task_bar::members::MemberState,
     /// Whether the selection mixes colours, for (document uid, revision): the Properties panel's
@@ -370,6 +377,11 @@ pub struct CanvasCache {
     pub shape_angle: Option<ShapeAngleCache>,
     /// The shape-wide edit target, for (document uid, revision).
     pub(crate) shape_edit_target: Option<((u64, u64), egui::IdSalt)>,
+    /// Whether a blend is selected, for (document uid, revision): the Control bar asks every frame.
+    pub(crate) blend_selected: Option<((u64, u64), bool)>,
+    /// The selected live shapes when they are all of one kind, for (document uid, revision): the Control bar reads them
+    /// every frame.
+    pub(crate) selected_shapes: Option<crate::addons::shapes::SelectedShapesCache>,
     /// The corners a live shape's Corner Radius field sets, as one hash, for (document uid,
     /// File › Revert count, revision).
     pub(crate) radius_corners: Option<((u64, u64, u64), u64)>,
@@ -631,6 +643,10 @@ pub struct PrintTilingInputs {
     /// The document's full parsed files, including the files that they place.
     pub(crate) placed_reads: Vec<u64>,
 }
+
+/// [`CanvasCache::live_paint_outline`]: whether a selected object shows an outline, for (document uid,
+/// revision, plug-ins, type layout inputs).
+pub(crate) type LivePaintOutlineCache = ((u64, u64, u64, u64), bool);
 
 /// [`CanvasCache::shape_angle`]: the selected live shape's angle, for (document uid, revision, kind
 /// of shape).

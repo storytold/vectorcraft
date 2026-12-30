@@ -1,25 +1,28 @@
 use super::convert::{MADE_UP_ID, href};
 use super::layers::{INKSCAPE, marked_layer};
 use super::{
-    Cow, ForeignAttribute, HashMap, HashSet, ImportOptions, MAX_SVG_SCRIPTS, Node, SVG_EVENTS, SVG_NS, XNode, css, css_transform, files, roxmltree,
-    server_transform, symbol_units, vector_effect,
+    Cow, ForeignAttribute, HashMap, HashSet, ImportOptions, MAX_SVG_SCRIPTS, Node, SVG_EVENTS, SVG_NS, XNode, css, css_transform, files, outlined,
+    roxmltree, server_transform, symbol_units, vector_effect,
 };
 use crate::export::KnockoutMark;
 use std::collections::hash_map::Entry;
 
 mod id_styles;
-pub(super) use id_styles::{MAX_STYLES, root_style};
+mod shown_links;
+pub(super) use id_styles::{root_style, styles_room, styles_room_after};
 
 /// What usvg would lose, found in the XML before it runs ([`prepass`]).
 #[derive(Default)]
 pub(super) struct Found {
-    /// The URL of each `<a href>`'s group, by its id.
+    /// The URL of each `<a href>`'s group, by its id and by that of the clip path or mask that marks it
+    /// ([`shown_links`]).
     pub(super) links: HashMap<String, String>,
     /// Ids of the undisplayed objects shown for usvg: they come back hidden.
     pub(super) hidden: HashSet<String>,
     /// Those of the `<g>`s that undisplayed nested `<svg>`s and `<switch>`es were put in ([`hidden_objects`]).
     pub(super) hidden_wraps: HashSet<String>,
-    /// Do style rules have to go in the elements' `style` attributes for the undisplayed objects shown?
+    /// Do style rules have to go in the elements' `style` attributes for the undisplayed objects shown, or the
+    /// links marked?
     moves_rules: bool,
     /// The `<symbol>` id each `<use>` of a symbol shows, by the `<use>`'s id.
     pub(super) uses: HashMap<String, String>,
@@ -193,9 +196,10 @@ impl Edits {
     /// Does a `style` value replaced by `preserve_matches` (list entries from `first` on), or a new
     /// `style` attribute, have too many parts? XML escapes can add parts to this count.
     fn has_too_many_style_parts(&self, first: usize) -> bool {
-        use super::budget::{MAX_STYLE_PARTS, attribute_parts};
+        use super::budget::{attribute_parts, max_style_parts};
 
-        let past = |text: &str| text.len() > MAX_STYLE_PARTS && attribute_parts(text) > MAX_STYLE_PARTS;
+        let most = max_style_parts();
+        let past = |text: &str| text.len() > most && attribute_parts(text) > most;
         // Additions to existing attributes left here are on elements no rule matched.
         self.list.iter().skip(first).any(|(_, text)| past(text)) || self.styles.values().any(|(_, has_style, text)| !*has_style && past(text))
     }
@@ -255,7 +259,8 @@ fn named_made_up_ids(xml: &roxmltree::Document) -> HashSet<usize> {
 /// usvg reads `<a href>` and `<use>` as plain groups, drops what isn't displayed and reads linked
 /// files on its own. Before it runs, the SVG is changed so that what we keep can be found:
 /// * every `<a href>` and every `<use>` of a `<symbol>` gets an id when it has none
-///   ([`MADE_UP_ID`]…), recorded with its URL or symbol;
+///   ([`MADE_UP_ID`]…), recorded with its URL or symbol; an `<a href>` that a `<use>` shows gets a clip path or
+///   a mask too, whose id is recorded with its URL ([`shown_links`]);
 /// * undisplayed objects (`display: none`, as Save writes hidden layers) are shown and recorded,
 ///   to come back hidden; one something links to (a `<use>` template) stays as it is; an undisplayed
 ///   nested `<svg>` or `<switch>` goes in a `<g>` recorded for it ([`hidden_objects`]), with up to
@@ -270,6 +275,8 @@ fn named_made_up_ids(xml: &roxmltree::Document) -> HashSet<usize> {
 /// * so do `<circle>` and `<ellipse>` elements, recorded: usvg makes their arcs into a varying
 ///   number of curves, and they come back as the ellipse VectorCraft draws (not in a file whose
 ///   style sheet has an attribute selector);
+/// * the Inner Glows and Feathers our export wrote from the outline of their art get the filter that
+///   those of other art have ([`outlined`]);
 /// * linked files are read, and the data URLs of `<image>` and `<feImage>` elements are each
 ///   changed to a key that the resolver decodes once ([`files`]);
 /// * percentage lengths in a `<symbol>` with a `viewBox` become numbers ([`symbol_units`]);
@@ -336,6 +343,8 @@ pub(super) fn prepass<'s>(
     if markers.contains(crate::export::MIXES) {
         found.mixing = mixing(svg, xml, &mut edits);
     }
+    let _ = outlined::reopen(svg, xml, &mut edits, false);
+    let room = room.saturating_sub(shown_links::mark(svg, xml, &mut edits, &mut found, room));
     if foreign_attrs {
         found.foreign = foreign_attributes(svg, xml, &mut edits, &mut found.warnings);
     }
@@ -495,15 +504,33 @@ fn has_attribute_selectors(xml: &roxmltree::Document) -> bool {
 /// what [`mixing`] writes, `ids` what it gave? With an attribute selector, one may match differently.
 /// With an `!important`, one may win over it, in a `style` too: of two, usvg takes the first.
 fn rules_reach_marks(xml: &roxmltree::Document, ids: &HashSet<String>) -> bool {
+    ids.contains(UNCLIPPED) && rules_reach_styles(xml)
+}
+
+/// May a style rule match differently with a declaration added to an element's `style`, or win over it?
+fn rules_reach_styles(xml: &roxmltree::Document) -> bool {
     let is_important = |n: XNode| {
         let sheet = n.is_text() && n.parent().is_some_and(|p| p.tag_name().name() == "style");
         sheet && n.text().is_some_and(|css| css.contains("important")) || css::style(n).is_some_and(|css| css.contains("important"))
     };
-    ids.contains(UNCLIPPED) && (has_attribute_selectors(xml) || xml.descendants().any(is_important))
+    has_attribute_selectors(xml) || xml.descendants().any(is_important)
 }
 
 /// The id of the clip path that says a group is marked as not isolated, and clips nothing: see [`mixing`].
 pub(super) const UNCLIPPED: &str = "vectorcraft-id-unclipped";
+
+/// The declarations of a clip path that marks a group, and of its shape. They win over the rules that match
+/// them: usvg leaves out a group whose clip path has nothing to show.
+const OWN_LOOK: &str = "display:inline;visibility:visible;transform:translate(0);clip-path:none";
+
+/// Where the end tag of the root of `xml` (the text `svg`) starts, and the root's prefix, with its `:`. `None` for
+/// a root without an end tag.
+fn end_of_root(svg: &str, xml: &roxmltree::Document) -> Option<(usize, String)> {
+    let root = xml.root_element();
+    let end = svg.get(..root.range().end)?.rfind("</")?;
+    let name = svg.get(root.range().start + 1..tag_name_end(svg, root)).unwrap_or_default();
+    Some((end, name.rsplit_once(':').map(|(prefix, _)| format!("{prefix}:")).unwrap_or_default()))
+}
 
 /// The ids of the clip paths of the groups export marked as not isolated
 /// ([`MIXES`](crate::export::MIXES)). usvg drops the ids of the elements a `<use>` shows, such as a
@@ -521,17 +548,11 @@ fn mixing(svg: &str, xml: &roxmltree::Document, edits: &mut Edits) -> HashSet<St
             UNCLIPPED.to_string()
         }));
     }
-    let root = xml.root_element();
     if ids.contains(UNCLIPPED)
-        && let Some(end) = svg.get(..root.range().end).and_then(|s| s.rfind("</"))
+        && let Some((end, q)) = end_of_root(svg, xml)
     {
-        // In the root's namespace, by its prefix.
-        let name = svg.get(root.range().start + 1..tag_name_end(svg, root)).unwrap_or_default();
-        let q = name.rsplit_once(':').map(|(prefix, _)| format!("{prefix}:")).unwrap_or_default();
-        // Over the rules that match them: usvg leaves out a group whose clip path has nothing to show.
-        let own = "display:inline;visibility:visible;transform:translate(0);clip-path:none";
-        let path = format!("<{q}path d=\"M0 0h1v1z\" style=\"{own}\"/>");
-        edits.insert(end, format!("<{q}clipPath id=\"{UNCLIPPED}\" style=\"{own}\">{path}</{q}clipPath>"));
+        let path = format!("<{q}path d=\"M0 0h1v1z\" style=\"{OWN_LOOK}\"/>");
+        edits.insert(end, format!("<{q}clipPath id=\"{UNCLIPPED}\" style=\"{OWN_LOOK}\">{path}</{q}clipPath>"));
     }
     ids
 }
@@ -557,11 +578,15 @@ fn has_css_transform(markers: &str) -> bool {
 
 /// usvg's style sheets drop rules with a `:not()` or `:root` selector (#1557). The properties such rules set
 /// on an element go in its `style` attribute, with the value that wins the cascade there (which
-/// can be another rule's or the attribute's own), so usvg reads what CSS would. The declarations written
-/// take their bytes from `room`: `None`, with none left, when there are too few.
+/// can be another rule's or the attribute's own), so usvg reads what CSS would. Those in
+/// [`Edits::replaced`] have theirs already. The declarations written take their bytes from `room`: `None`, with
+/// none left, when there are too few.
 fn not_rules(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits: &mut Edits, room: &mut usize) -> Option<()> {
     for n in xml.descendants().filter(XNode::is_element) {
         for (name, value) in css.set_by_not_rules(n) {
+            if edits.replaced.contains(&(n.id(), name.as_str())) {
+                continue;
+            }
             let value = match name.as_str() {
                 "transform" => css_transform::to_svg(&value).unwrap_or(value),
                 "font-size" if value.eq_ignore_ascii_case("inherit") => css::INHERITED_FONT_SIZE.into(),
@@ -644,6 +669,8 @@ fn hidden_objects(svg: &str, xml: &roxmltree::Document, css: &css::Styles, edits
     }
     if showing.too_long {
         found.warnings.push("hidden art was left out: the styles it inherits are too long".into());
+        // The files the SVG links to are read after this, and can make room.
+        crate::chunks::note_short(MAX_INHERITED as u64, showing.most_inherited as u64);
     }
     if showing.unstyled {
         found.warnings.push("hidden art was left out: the style sheet can't be kept when it is shown".into());
@@ -665,7 +692,8 @@ struct Showing<'a> {
     unread_important: bool,
     /// The properties to resolve for a wrapper. Without a resolver, omit those set by unsupported selectors.
     inherited: Vec<&'static str>,
-    /// The bytes left for the values that [`Showing::values_inherited`] finds ([`MAX_INHERITED`]).
+    /// The bytes for the values that [`Showing::values_inherited`] finds ([`inherited_room`]), and those left.
+    most_inherited: usize,
     inherited_room: usize,
     has_sheet: bool,
     /// Can the rules go in the elements' `style` attributes? Found out once something needs it.
@@ -689,6 +717,7 @@ impl<'a> Showing<'a> {
         let is_read =
             |name: &&str| resolver.is_some() || !css.of_rules(|declarations| declarations.iter().any(|(k, _, _)| k == name)).1.contains(&true);
         let inherited = INHERITED.iter().copied().filter(is_read).collect();
+        let most_inherited = inherited_room();
         Self {
             svg,
             css,
@@ -696,7 +725,8 @@ impl<'a> Showing<'a> {
             important,
             unread_important: unread.contains(&true),
             inherited,
-            inherited_room: MAX_INHERITED,
+            most_inherited,
+            inherited_room: most_inherited,
             has_sheet,
             can_move_rules: None,
             drawing: None,
@@ -817,9 +847,15 @@ fn own_for_showing<'a>(css: &css::Styles, resolver: Option<&mut id_styles::Resol
 /// is drawn with.
 const INHERITED: &[&str] = &["clip-path", "filter", "mask", "opacity", "overflow"];
 
-/// The most bytes of values, XML-escaped, written for the [`INHERITED`] properties of all elements (the file is
-/// untrusted).
+/// The most bytes of values, XML-escaped, written for the [`INHERITED`] properties of all elements, for each
+/// chunk of the drawing being imported (the file is untrusted).
 const MAX_INHERITED: usize = 1 << 20;
+
+/// The most bytes of those values in the drawing being imported: past [`MAX_INHERITED`], as many as the free
+/// memory has room for.
+pub(super) fn inherited_room() -> usize {
+    usize::try_from(crate::chunks::writable(MAX_INHERITED as u64)).unwrap_or(usize::MAX)
+}
 
 /// The declaration that shows an undisplayed element.
 const SHOWN: &str = "display:inline";

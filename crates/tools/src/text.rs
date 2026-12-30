@@ -598,7 +598,7 @@ impl TypeTool {
 
     /// Where the closing single quote before the selection starts, when `s`, typed over the
     /// selection, begins with a letter that makes it an apostrophe
-    /// ([`Quotes::closed_as_apostrophe`]) and takes the quote's look.
+    /// ([`Quotes::closed_as_apostrophe`]), whatever the looks of the two.
     fn apostrophe_before(&self, cx: &ToolContext, s: &str) -> Option<usize> {
         let setup = &cx.doc.setup;
         if !cx.typed_from_keyboard || !setup.typographers_quotes {
@@ -614,15 +614,11 @@ impl TypeTool {
         if !quotes.closed_as_apostrophe(before, quote, typed) {
             return None;
         }
-        let t = self.current(cx)?;
+        let t = self.edited(cx)?;
         // An edit from elsewhere can leave the selection past the end of a text that is now shorter,
-        // or inside a character.
-        let (start, end) = self.sel();
-        // A selection that starts inside the quote is edited from before it, so the quote stays.
-        let (start, end) = (edit::floor_run_char(&t.runs, start), edit::floor_run_char(&t.runs, end));
-        let at = start.checked_sub(quote.len_utf8())?;
-        let look = |from| edit::typed_style(&t, from, end, || TypeStyles::of(cx.doc));
-        (look(at) == look(start)).then_some(at)
+        // or inside a character. A selection that starts inside the quote is edited from before it,
+        // so the quote stays.
+        edit::floor_run_char(&t.runs, self.sel().0).checked_sub(quote.len_utf8())
     }
 
     /// The edited plain text before the selection, as a quote typed there sees it, and the character

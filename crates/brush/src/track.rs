@@ -439,6 +439,16 @@ pub fn tracks(bp: &BezPath, tol: f64) -> Vec<Track> {
 }
 
 pub(crate) fn tracks_at(bp: &BezPath, tol: f64, source_origin: Vec2) -> Vec<Track> {
+    collect_tracks(bp, tol, source_origin, MAX_FLATTENED).0
+}
+
+/// Flatten the whole path within `max` events. A partial track must never be used for refinement.
+pub(crate) fn tracks_with_limit(bp: &BezPath, tol: f64, max: usize) -> Option<Vec<Track>> {
+    let (tracks, overflow) = collect_tracks(bp, tol, Vec2::ZERO, max);
+    (!overflow).then_some(tracks)
+}
+
+fn collect_tracks(bp: &BezPath, tol: f64, source_origin: Vec2, max: usize) -> (Vec<Track>, bool) {
     let tol = tol.max(1e-4);
     let mut out = vec![];
     let mut cur: Vec<RawVertex> = vec![];
@@ -450,9 +460,10 @@ pub(crate) fn tracks_at(bp: &BezPath, tol: f64, source_origin: Vec2) -> Vec<Trac
     // Far outside any drawing a curve flattens to millions of points; past a few million, the
     // rest are not kept.
     if past_drawing(bp) {
-        return out;
+        return (out, false);
     }
     let mut els = vec![];
+    let overflow = std::cell::Cell::new(false);
     // When the element being flattened is a curve, the tolerance `flatten` uses for it: `flatten`
     // pulls each element before it reports that element's lines, and raises the tolerance of a
     // long curve as `craft_geom::flatten` describes.
@@ -462,7 +473,7 @@ pub(crate) fn tracks_at(bp: &BezPath, tol: f64, source_origin: Vec2) -> Vec<Trac
     // the element being flattened leaves it.
     let (arrived, turned) = (std::cell::Cell::new(None::<Vec2>), std::cell::Cell::new(1.0));
     let cos_limit = CORNER_DEG.to_radians().cos();
-    let source = bp.iter().inspect(|el| {
+    let source = bp.iter().take_while(|_| !overflow.get()).inspect(|el| {
         let from = last.get();
         if let PathEl::MoveTo(_) = el {
             arrived.set(None);
@@ -488,11 +499,16 @@ pub(crate) fn tracks_at(bp: &BezPath, tol: f64, source_origin: Vec2) -> Vec<Trac
     });
     // Guarded: kurbo works out every subdivision of a curve even when the callback drops them.
     craft_geom::flatten(source, tol, |el| {
-        if els.len() < MAX_FLATTENED {
+        if els.len() < max {
             // Only an element's first line starts where it met the one before.
             els.push((el, in_curve.get(), turned.replace(1.0)));
+        } else {
+            overflow.set(true);
         }
     });
+    if overflow.get() && max != MAX_FLATTENED {
+        return (out, true);
+    }
     for (el, curve_tol, turned) in els {
         if let Some(v) = cur.last_mut() {
             v.path_turn = v.path_turn.min(turned);
@@ -508,7 +524,7 @@ pub(crate) fn tracks_at(bp: &BezPath, tol: f64, source_origin: Vec2) -> Vec<Trac
         }
     }
     flush(&mut cur, false, &mut out);
-    out
+    (out, overflow.get())
 }
 
 /// Deterministic pseudo-random numbers (SplitMix64), seeded from the path so a brushed stroke

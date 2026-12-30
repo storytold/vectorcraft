@@ -55,6 +55,7 @@ use super::convert::made_up;
 use super::css::{self, Styles, XNode};
 use super::foreign_object::usvg_reads;
 use super::{DEFAULT_FONT_SIZE, Edits, PT_PER_IN, budget, circles, depth, href, links, vector_effect};
+use crate::chunks::{self, Past};
 use crate::xml_escape;
 
 const SVG_NS: &str = "http://www.w3.org/2000/svg";
@@ -412,7 +413,8 @@ fn clig_sets_ligatures(st: &CharStyle, settings: &std::collections::BTreeMap<Str
 /// that type has: its OpenType features, Proportional Metrics, an East Asian glyph form and, for the capital
 /// forms (`case`) of characters that are all capitals (`capitals`), All Caps. A ligature or
 /// alternates setting that type has without asking is left out, and so is a feature type has no
-/// setting for. Either `liga` or `clig` gives the ligature setting ([`clig_sets_ligatures`]).
+/// setting for. Either `liga` or `clig` gives the ligature setting ([`clig_sets_ligatures`]). The
+/// caller reads `kern`, which gives manual kerning.
 fn set_features(st: &mut CharStyle, settings: &std::collections::BTreeMap<String, u32>, capitals: impl Fn() -> bool) {
     for (tag, value) in settings {
         let on = *value != 0;
@@ -972,28 +974,55 @@ struct Instances {
     /// `None` where the text's own slot serves.
     memo: HashMap<(usize, usize), Option<usize>>,
     /// The nodes, text bytes and text path elements of the texts built so far, up to
-    /// [`MAX_INSTANCE_WORK`].
+    /// [`Instances::most`].
     work: usize,
+    /// Why no more [`Instances::work`] is done: `None` while more may fit.
+    past: Option<Past>,
 }
 
-/// The most [`Instances::work`] done for the texts of all `<use>` elements together (the file is
-/// untrusted). Past it, a `<use>` shows its text with the text's own properties.
+/// The most [`Instances::work`] done for the texts of all `<use>` elements together, for each chunk of the
+/// drawing being imported (the file is untrusted). Past it, a `<use>` shows its text with the text's own
+/// properties.
 const MAX_INSTANCE_WORK: usize = 1 << 20;
 
+/// About the most bytes that a text built for a `<use>` takes for each unit of [`Instances::work`]: a character
+/// has a style of its own while the text is built, and may have another in a list of runs that grows.
+const INSTANCE_BYTES: u64 = 4 << 10;
+
+/// The warning about the texts that aren't built for a `<use>` because there isn't the memory for them.
+const NO_ROOM_FOR_INSTANCES: &str =
+    "there isn't enough memory for more text shown through <use> elements: the rest show their text without the properties the <use> passes on";
+
 impl Instances {
-    /// Whether `work` more fits in [`MAX_INSTANCE_WORK`]. Once some doesn't, nothing more does, and
-    /// `warnings` says what that leaves out.
+    /// The most [`Instances::work`] in the drawing being imported.
+    fn most() -> usize {
+        chunks::count(MAX_INSTANCE_WORK)
+    }
+
+    /// Whether `work` more fits in [`Instances::most`], and past the limit of one chunk in the free memory.
+    /// Once some doesn't, nothing more does, and `warnings` says what that leaves out.
     fn takes(&mut self, work: usize, warnings: &mut Vec<String>) -> bool {
-        let total = self.work.saturating_add(work);
-        if self.work < MAX_INSTANCE_WORK && total <= MAX_INSTANCE_WORK {
-            self.work = total;
-            return true;
-        }
-        self.work = MAX_INSTANCE_WORK;
-        let w = format!(
-            "more than {} KiB of text and text paths shown through <use> elements: the rest show their text without the properties the <use> passes on",
-            MAX_INSTANCE_WORK >> 10
-        );
+        let (total, most) = (self.work.saturating_add(work), Self::most());
+        let past = if self.work < most {
+            match chunks::fits(total as u64, MAX_INSTANCE_WORK as u64, (work as u64).saturating_mul(INSTANCE_BYTES)) {
+                Ok(()) => {
+                    self.work = total;
+                    return true;
+                }
+                Err(past) => past,
+            }
+        } else {
+            self.past.unwrap_or(Past::Limit)
+        };
+        self.work = most;
+        self.past = Some(past);
+        let w = match past {
+            Past::Memory => NO_ROOM_FOR_INSTANCES.to_owned(),
+            Past::Limit => format!(
+                "more than {} KiB of text and text paths shown through <use> elements: the rest show their text without the properties the <use> passes on",
+                most >> 10
+            ),
+        };
         if !warnings.contains(&w) {
             warnings.push(w);
         }
@@ -1039,7 +1068,7 @@ fn instance_slot(
         return slot.unwrap_or(shared);
     }
     let label = text_label(style_t);
-    let work = if inst.work < MAX_INSTANCE_WORK {
+    let work = if inst.work < Instances::most() {
         // Each build lays the text out along the path its `<textPath>` follows, so the path counts too.
         style_t
             .descendants()
@@ -1693,19 +1722,21 @@ impl Ctx {
             st.kerning = Some(v / size * 1000.0);
         }
         // `font-kerning: none` turns the font's kerning off, which manual kerning of 0 does here. It
-        // is no presentation attribute, and a value CSS ignores leaves the one inherited.
+        // is no presentation attribute, and a value CSS ignores leaves the one inherited. A `kern` of
+        // `font-feature-settings` takes precedence over it
+        // (<https://www.w3.org/TR/css-fonts-4/#feature-variation-precedence>).
         let font_kerning = |a: XNode| match css.declared(a).get("font-kerning")?.to_ascii_lowercase().as_str() {
             "none" => Some(false),
             "auto" | "normal" | "initial" => Some(true),
             _ => None,
         };
-        if st.kerning.is_none() && self.lineage(n).find_map(font_kerning) == Some(false) {
+        let own = |a: XNode| css.own_as(a, "font-feature-settings", feature_settings);
+        let settings = self.lineage(n).find_map(own).unwrap_or_default();
+        let kern = settings.get("kern").map(|v| *v != 0).or_else(|| self.lineage(n).find_map(font_kerning));
+        if st.kerning.is_none() && kern == Some(false) {
             st.kerning = Some(0.0);
         }
-        let own = |a: XNode| css.own_as(a, "font-feature-settings", feature_settings);
-        if let Some(settings) = self.lineage(n).find_map(own) {
-            set_features(&mut st, &settings, || all_capitals(n));
-        }
+        set_features(&mut st, &settings, || all_capitals(n));
         if let Some(d) = self.prop(n, "text-decoration") {
             st.underline = d.contains("underline");
             st.strikethrough = d.contains("line-through");

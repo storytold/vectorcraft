@@ -913,12 +913,13 @@ fn white_overprints_knock_out_on_postscript_plates_with_discard_white_overprint(
 
 #[test]
 fn an_overprinting_gradient_with_a_hard_stop_at_an_end_keeps_the_ink_below_on_a_postscript_plate() {
-    // Two stops at an end, one with cyan and one without: Level 2's bands pad with the end stop,
-    // Level 3's shading with the stretch next to it, so each level is checked against its own
-    // plate of the gradient alone.
+    // Two stops at an end, one with cyan and one without: a linear or radial gradient pads with the
+    // end stop at both levels. So do the bands of a diamond at Level 2, but its shadings at Level 3
+    // pad with the stretch next to it, so each level is checked against its own plate of the
+    // gradient alone.
     let (inked, none) = (Color::cmyk(0.6, 0.3, 0.0, 0.0), Color::cmyk(0.0, 0.3, 0.0, 0.0));
-    // Each with where it puts cyan at Level 3 and at Level 2: halfway along its vector, before its
-    // start and past its end.
+    // Each with where it puts cyan, as a diamond at Level 3 and otherwise: halfway along its vector,
+    // before its start and past its end.
     let ends = [
         ("none then cyan at 0", [(0.0, none), (0.0, inked), (1.0, inked)], [[true, true, true], [true, false, true]]),
         ("cyan then none at 1", [(0.0, inked), (1.0, inked), (1.0, none)], [[true, true, true], [true, true, false]]),
@@ -940,13 +941,14 @@ fn an_overprinting_gradient_with_a_hard_stop_at_an_end_keeps_the_ink_below_on_a_
     ];
     let mut cases = vec![];
     let mut wrong = vec![];
-    for (name, stops, inks) in &ends {
+    for (name, stops, [stretch, end_stop]) in &ends {
         for (kind, geom, shape, probes) in shapes {
+            let smooth = if kind == GradientKind::Diamond { stretch } else { end_stop };
             let fill = gradient(kind, stops, geom, pad);
             let art = overprinting(fill, Paint::None);
             // The gradient's own cyan prints at the probes where it puts some down, alone and over
             // the cyan below; elsewhere the plate is paper alone and the cyan below prints.
-            for (level, inks) in [Level::Three, Level::Two].into_iter().zip(inks) {
+            for (level, inks) in [(Level::Three, smooth), (Level::Two, end_stop)] {
                 let (_, alone) = plate_of(&over(None, std::slice::from_ref(&art)), "Cyan", level);
                 let (_, printed) = plate_of(&over(Some(cyan.clone()), std::slice::from_ref(&art)), "Cyan", level);
                 for (p, ink) in probes.iter().zip(inks).filter_map(|(p, ink)| p.map(|p| (p, *ink))) {
@@ -2314,6 +2316,187 @@ fn white_art_in_an_overprinting_pattern_on_an_in_rip_page_knocks_out_with_discar
     d.setup.discard_white_overprint = false;
     let ps = text(&in_rip(&d, serde_json::json!({}), Level::Three));
     assert!(overprinted(&ps).contains(magenta) && !ps.contains("\n0 0 0 0 k\n"), "{ps}");
+}
+
+/// An overprinting pattern keeps the cyan below it on the Cyan plate where its tiles have no cyan.
+/// Art without cyan still covers the cyan art below it in its own tile. White knocks out the cyan
+/// below the pattern with Discard White Overprint, as on an In-RIP page, and a pattern that doesn't
+/// overprint knocks out with all of its art.
+#[test]
+fn an_overprinting_pattern_keeps_the_ink_below_on_postscript_plates() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{PatternDef, Symbol};
+
+    let square = |size: f64, paint: Paint| {
+        let look = Appearance::basic(paint, Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, size, size)), look))
+    };
+    let pattern = |name: &str| Paint::Pattern { pattern: name.into(), xf: Affine::IDENTITY };
+    let cmyk = |c, m| Paint::solid(Color::cmyk(c, m, 0.0, 0.0));
+    let instance = Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "Square".into(), xf: Affine::IDENTITY });
+    let tile = Rect::new(0.0, 0.0, 40.0, 40.0);
+    let document = |art: Node, discard: bool| {
+        let mut d = over(Some(cmyk(1.0, 0.0)), &[art]);
+        d.setup.discard_white_overprint = discard;
+        d.symbols.push(Symbol { name: "Square".into(), art: square(40.0, cmyk(0.0, 1.0)), dynamic: false });
+        // Magenta over the tile, with a light cyan and a white square in its corner.
+        d.patterns.push(PatternDef::new("Art", vec![square(40.0, cmyk(0.0, 1.0)), square(20.0, cmyk(0.5, 0.0)), square(10.0, cmyk(0.0, 0.0))]));
+        d.patterns.push(PatternDef::new("Nested", vec![square(40.0, pattern("Art"))]));
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Symbol", vec![Arc::new(instance.clone())]) });
+        // White over the tile, with a magenta square over the white.
+        let look = Appearance::basic(cmyk(0.0, 1.0), Paint::None, 0.0);
+        let corner = Node::path(NodeId(0), shapes::rectangle(Rect::new(20.0, 20.0, 40.0, 40.0)), look);
+        d.patterns.push(PatternDef::new("White", vec![square(40.0, cmyk(0.0, 0.0)), Arc::new(corner)]));
+        // Up to half a percent of cyan beside a 100% black counts as none.
+        d.patterns.push(PatternDef::new("Black", vec![square(40.0, Paint::solid(Color::cmyk(0.004, 0.0, 0.0, 1.0)))]));
+        let mesh =
+            vectorcraft_doc::live::GradientMesh::from_surface(1, 1, &|u, v| Point::new(40.0 * u, 40.0 * v), &|_, _| Color::cmyk(0.0, 1.0, 0.0, 0.0));
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Mesh", vec![Arc::new(Node::new(NodeId(0), NodeKind::Mesh(mesh)))]) });
+        d
+    };
+    // In the tile that starts at (80, 40): magenta alone, the light cyan and the white.
+    let (magenta, light, white) = ((110, 70), (95, 55), (85, 45));
+    let stroked = |paint: Paint| {
+        let mut n = overprinting(Paint::None, paint);
+        n.appearance.stroke_mut().unwrap().width = 200.0;
+        n
+    };
+    // A character whose stroke covers the area.
+    let style =
+        CharStyle { fill: Paint::None, stroke: pattern("Art"), stroke_width: 300.0, overprint_stroke: true, size: 40.0, ..Default::default() };
+    let type_ = Node::new(NodeId(0), NodeKind::Text(Box::new(TextObject::point(Point::new(80.0, 80.0), "I", style))));
+    let cases = [
+        ("fill", overprinting(pattern("Art"), Paint::None), true),
+        ("stroke", stroked(pattern("Art")), true),
+        ("nested", overprinting(pattern("Nested"), Paint::None), true),
+        ("type", type_, true),
+        ("symbol", overprinting(pattern("Symbol"), Paint::None), false),
+        ("white", overprinting(pattern("White"), Paint::None), false),
+        ("black", overprinting(pattern("Black"), Paint::None), false),
+        ("mesh", overprinting(pattern("Mesh"), Paint::None), false),
+    ];
+    let mut wrong = vec![];
+    for (name, art, squares) in &cases {
+        for (overprint, discard) in [(true, true), (true, false), (false, true)] {
+            let mut art = art.clone();
+            if !overprint {
+                for it in &mut art.appearance.items {
+                    *it.overprint_mut() = false;
+                }
+                if let NodeKind::Text(t) = &mut art.kind {
+                    t.runs.iter_mut().for_each(|r| r.style.overprint_stroke = false);
+                }
+            }
+            let d = document(art, discard);
+            for level in [Level::Three, Level::Two] {
+                let (_, printed) = plate_of(&d, "Cyan", level);
+                let at = |(x, y): (u32, u32)| printed.over_white(x, y)[0];
+                let mut check = |part: &str, got: u8, expected: std::ops::RangeInclusive<u8>| {
+                    if !expected.contains(&got) {
+                        wrong.push(format!("{name}, {part}, overprint {overprint}, discard {discard}, {level:?}: {got}, not {expected:?}"));
+                    }
+                };
+                let below = if overprint { 0..=2 } else { 253..=255 };
+                check("magenta", at(magenta), below);
+                if *squares {
+                    check("light cyan", at(light), 120..=135);
+                }
+                if *squares || *name == "white" {
+                    // The white covers the light cyan, so what is below the pattern shows without the setting.
+                    check("white", at(white), if overprint && !discard { 0..=2 } else { 253..=255 });
+                }
+                // The tile's own ink prints with and without overprint.
+                let (_, own) = plate_of(&d, if *name == "black" { "Black" } else { "Magenta" }, level);
+                check("its own ink", own.over_white(magenta.0, magenta.1)[0], 0..=2);
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// A magenta brushed stroke in the tiles of an overprinting pattern keeps the page's cyan below it. Over
+/// a cyan square of its tile, which can't be cut to it, it covers that cyan.
+#[test]
+fn a_brushed_stroke_in_an_overprinting_pattern_covers_the_art_of_its_tile() {
+    use std::sync::Arc;
+    use vectorcraft_brush::{BrushKind, find, store};
+
+    let (cyan, magenta) = (Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)), Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)));
+    let square = Node::path(NodeId(0), shapes::rectangle(Rect::new(10.0, 10.0, 30.0, 30.0)), Appearance::basic(cyan.clone(), Paint::None, 0.0));
+    let mut look = Appearance::basic(Paint::None, magenta, 1.0);
+    look.stroke_mut().unwrap().brush = Some("Nib".into());
+    let line = Node::path(NodeId(0), shapes::line((5.0, 20.0).into(), (35.0, 20.0).into()), look);
+    for (page, art) in [(None, vec![Arc::new(square), Arc::new(line.clone())]), (Some(cyan), vec![Arc::new(line)])] {
+        let covers = page.is_none();
+        let mut d = over(page, &[overprinting(Paint::Pattern { pattern: "Brushed".into(), xf: Affine::IDENTITY }, Paint::None)]);
+        let mut nib = find(&d, "3 pt. Round").unwrap();
+        nib.name = "Nib".into();
+        let BrushKind::Calligraphic(shape) = &mut nib.kind else { panic!("a calligraphic nib") };
+        shape.size = 10.0;
+        store(&mut d, &[nib]);
+        d.patterns.push(vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 40.0, 40.0), ..vectorcraft_doc::PatternDef::new("Brushed", art) });
+        for level in [Level::Three, Level::Two] {
+            // In the tile that starts at (80, 40): the stroke, and the cyan beside it.
+            let (_, printed) = plate_of(&d, "Cyan", level);
+            let (stroke, beside) = (printed.over_white(100, 60)[0], printed.over_white(100, 68)[0]);
+            assert!(if covers { stroke >= 253 } else { stroke <= 2 }, "{level:?}, over the tile's art: {covers}: {stroke} under the stroke");
+            assert!(beside <= 2, "{level:?}, over the tile's art: {covers}: {beside} beside it");
+            let (_, own) = plate_of(&d, "Magenta", level);
+            assert!(own.over_white(100, 60)[0] <= 2 && own.over_white(100, 68)[0] >= 253, "{level:?}: the stroke prints in magenta");
+        }
+    }
+}
+
+/// The colors of an art brush cover each other in the tiles of an overprinting pattern: magenta or black
+/// over cyan leaves none of it on the Cyan plate, with the colors of the art or shades of the stroke's.
+#[test]
+fn the_colors_of_a_brush_in_an_overprinting_pattern_cover_each_other() {
+    use std::sync::Arc;
+    use vectorcraft_brush::{ArtBrush, Brush, BrushKind, Colorization, store};
+
+    let cmyk = |c, m, k| Paint::solid(Color::cmyk(c, m, 0.0, k));
+    let band = |y0: f64, y1: f64, paint: Paint| {
+        let look = Appearance::basic(paint, Paint::None, 0.0);
+        Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, y0, 30.0, y1)), look))
+    };
+    let gray = |k| Paint::solid(Color::Gray { k });
+    // How the brush and the stroke's own options color it, the stroke's paint, those of the art and of the
+    // band over it, and the band's ink. The last brush has the band alone, over a cyan square of the tile.
+    let shades = || (cmyk(1.0, 0.0, 0.0), cmyk(0.0, 0.0, 0.5), cmyk(0.0, 0.0, 1.0), "Black");
+    let brushes = [
+        (Colorization::None, None, (cmyk(0.0, 0.0, 1.0), cmyk(1.0, 0.0, 0.0), cmyk(0.0, 1.0, 0.0), "Magenta")),
+        (Colorization::TintsAndShades, None, shades()),
+        (Colorization::None, Some(serde_json::json!({"method": "tintsAndShades"})), shades()),
+        (Colorization::None, None, (cmyk(0.0, 0.0, 1.0), cmyk(1.0, 0.0, 0.0), gray(1.0), "Black")),
+    ];
+    for (colorization, option, (paint, below, above, own)) in brushes {
+        let case = format!("{colorization:?}, {option:?}, {above:?}");
+        let (mut art, mut tile) = (vec![band(5.0, 11.0, above.clone())], vec![]);
+        if above == gray(1.0) {
+            let look = Appearance::basic(below, Paint::None, 0.0);
+            tile.push(Arc::new(Node::path(NodeId(0), shapes::rectangle(Rect::new(5.0, 12.0, 35.0, 28.0)), look)));
+        } else {
+            art.insert(0, band(0.0, 16.0, below));
+        }
+        let art = Node::group(NodeId(0), art);
+        let ribbon = Brush { name: "Ribbon".into(), kind: BrushKind::Art(ArtBrush { art, colorization, ..Default::default() }) };
+        let mut look = Appearance::basic(Paint::None, paint, 1.0);
+        look.stroke_mut().unwrap().brush = Some("Ribbon".into());
+        look.stroke_mut().unwrap().brush_options.extend(option.map(|o| ("colorization".to_owned(), o)));
+        tile.push(Arc::new(Node::path(NodeId(0), shapes::line((5.0, 20.0).into(), (35.0, 20.0).into()), look)));
+        let mut d = over(None, &[overprinting(Paint::Pattern { pattern: "Brushed".into(), xf: Affine::IDENTITY }, Paint::None)]);
+        store(&mut d, &[ribbon]);
+        let pattern = vectorcraft_doc::PatternDef::new("Brushed", tile);
+        d.patterns.push(vectorcraft_doc::PatternDef { tile: Rect::new(0.0, 0.0, 40.0, 40.0), ..pattern });
+        for level in [Level::Three, Level::Two] {
+            // In the tile that starts at (80, 40): the band in the middle of the stroke, and the cyan beside it.
+            for (ink, middle, beside) in [("Cyan", 253..=255, 0..=2), (own, 0..=2, 253..=255)] {
+                let (_, printed) = plate_of(&d, ink, level);
+                let got = (printed.over_white(100, 60)[0], printed.over_white(100, 54)[0]);
+                assert!(middle.contains(&got.0) && beside.contains(&got.1), "{case}, {ink}, {level:?}: {got:?}");
+            }
+        }
+    }
 }
 
 /// An image's ASCII85 data whose end, `~>`, is split over two lines is sent as its own raw bytes,

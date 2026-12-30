@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, ShapeMode};
 use vectorcraft_render::effects;
 
-use super::edit::{roots_of, selected_roots};
+use super::edit::{roots_in_paint_order, selected_roots};
 use super::pathops::{Style, has_points, pf_leaves, shape_node, style_of, with_trim_param};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_multi};
 
@@ -88,7 +88,7 @@ fn selected_shapes(s: &Session) -> Result<Vec<NodeId>> {
             shapes.push(shape);
         }
     }
-    Ok(roots_of(&st.doc, shapes))
+    Ok(roots_in_paint_order(&st.doc, &shapes))
 }
 
 /// The members of compound shapes that the selected objects are or are in, in selection order and

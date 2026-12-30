@@ -10,16 +10,18 @@
 //! in a group of the same kind. The opacity of an overprinting fill is a mask, since a group at that
 //! opacity is isolated and holds nothing to overprint (ISO 32000-1, 11.4.5).
 
-use vectorcraft_doc::PatternDef;
+use std::sync::Arc;
+use vectorcraft_doc::{Knockout, PatternDef};
 // Objects are compared over the tile instances that reach into one cell. Tiles with more knock out.
 use vectorcraft_doc::pattern::{
     MAX_COMPARED_TILE_OBJECTS as MAX_PAINTED, MAX_SEARCHED_TILE_LEVELS as MAX_LEVELS, MAX_SEARCHED_TILE_OBJECTS as MAX_VISITED,
-    TOUCHING_TILE_OBJECTS as TOUCHING, touching_tile_objects,
+    TOUCHING_TILE_OBJECTS as TOUCHING, TileType, touching_tile_objects,
 };
 
+use super::covered_spots::{CoveredSpots, InkSet, SpotInks};
 use super::nodes::opaque_paint;
 use super::paint::{may_move_object, may_move_tiles, tile_origin, writes_tiling};
-use super::{Affine, AppearanceItem, BlendMode, Color, Exporter, HashMap, Node, NodeKind, Paint, Rect};
+use super::{Affine, AppearanceItem, BlendMode, Color, Exporter, HashMap, Node, NodeKind, Paint, Rect, Vec2};
 
 /// The warning for an overprinting pattern whose tiles knock out.
 pub(crate) const TILES_KNOCK_OUT: &str = concat!(
@@ -46,27 +48,38 @@ pub(super) enum TileInks {
 /// Where the instances of a pattern's tile are drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(super) enum TilePlace {
-    /// In the cell of a tiling pattern.
-    Cell,
+    /// In the cell of a tiling pattern. `touching` is the bits of what [`touching_tile_objects`] gives for
+    /// the placement of the pattern.
+    Cell { touching: u64 },
     /// One by one in the content that holds the fill. `moved` is whether the placement of the pattern may
-    /// have all of them drawn already placed ([`may_move_tiles`]). `touching` is the bits of what
-    /// [`touching_tile_objects`] gives for it.
+    /// have all of them drawn already placed ([`may_move_tiles`]). `touching` is as for a cell.
     Content { moved: bool, touching: u64 },
 }
 
+/// The bits of what [`touching_tile_objects`] gives for tiles placed by `at`.
+fn touching_bits(at: Affine) -> u64 {
+    touching_tile_objects(vectorcraft_doc::image_quad::max_stretch(at)).to_bits()
+}
+
 impl TilePlace {
-    /// One by one, placed by `at`.
-    fn content(at: Affine) -> Self {
-        let touching = touching_tile_objects(vectorcraft_doc::image_quad::max_stretch(at)).to_bits();
-        Self::Content { moved: may_move_tiles(at), touching }
+    /// In the cell of a tiling pattern that `at` places on the page.
+    fn cell(at: Affine) -> Self {
+        Self::Cell { touching: touching_bits(at) }
+    }
+
+    /// One by one, placed by `at` in the space of the fill and by `on_page` in all.
+    fn content(at: Affine, on_page: Affine) -> Self {
+        Self::Content { moved: may_move_tiles(at), touching: touching_bits(on_page) }
+    }
+
+    fn in_cell(self) -> bool {
+        matches!(self, Self::Cell { .. })
     }
 
     /// How far the boxes of two objects reach into each other before the objects overlap.
     fn touching(self) -> f64 {
-        match self {
-            Self::Cell => TOUCHING,
-            Self::Content { touching, .. } => f64::from_bits(touching),
-        }
+        let (Self::Cell { touching } | Self::Content { touching, .. }) = self;
+        f64::from_bits(touching)
     }
 }
 
@@ -76,6 +89,21 @@ struct Painted {
     area: Rect,
     overprint: bool,
     opaque: Option<OpaquePaint>,
+    /// Whether the object can't be compared with others: where it shows, the tiles knock out.
+    unknown: bool,
+}
+
+/// The part of pattern space that shows every way in which the tiles of `def`, drawn one by one with art in
+/// `reach`, lie over one another: a period of the tiling. Columns staggered by an offset that never repeats
+/// have none. Any two of them lie apart by one stagger or by a tile less, which can turn their paint order
+/// around, and column 0 has neighbors of both kinds, so there it is the area of that column's art.
+fn compared_region(def: &PatternDef, reach: Rect) -> Rect {
+    let (width, height) = def.period();
+    if def.repeats() || !matches!(def.tile_type, TileType::BrickByColumn { .. }) {
+        return Rect::new(0.0, 0.0, width, height);
+    }
+    let left = def.tile.x0;
+    Rect::new(reach.x0 - left, 0.0, reach.x1 - left, height)
 }
 
 /// Opaque paint retains its identity only for solid colors.
@@ -90,8 +118,12 @@ enum OpaquePaint {
 struct Found {
     painted: Vec<Painted>,
     visited: usize,
+    /// How far two objects reach into each other before they overlap ([`TilePlace::touching`]).
+    touching: f64,
     /// The transform of document-anchored paints in the current tile object. None if it can vary by instance.
     paint_frame: Option<Affine>,
+    /// The spot inks of the pieces ([`Piece::inks`]).
+    spots: SpotInks,
 }
 
 impl Found {
@@ -109,9 +141,16 @@ impl Found {
 }
 
 /// Whether `i` is drawn. A row at zero opacity can still knock out paint below it.
-fn paints(i: &AppearanceItem) -> bool {
+pub(super) fn paints(i: &AppearanceItem) -> bool {
     let width = !matches!(i, AppearanceItem::Stroke(st) if st.width <= 0.0);
     i.visible() && width && !i.paint().is_none()
+}
+
+/// Whether the members of group or layer `n` in a tile draw as they do without it. Tiles take no part in a
+/// knockout group around the fill, so Knockout Group Off, which the art of a geometry effect has, draws as
+/// Neutral does.
+fn only_holds_members(n: &Node) -> bool {
+    n.opacity >= 1.0 && n.blend == BlendMode::Normal && !n.isolate && n.knockout != Knockout::On && !n.knockout_shape && n.extras().mask.is_none()
 }
 
 /// Whether a row below full opacity may use an isolated group. Patterns, path gradient slices, and
@@ -131,6 +170,9 @@ fn may_isolate_row(i: &AppearanceItem, holds_groups: bool) -> bool {
 /// The overlap of `painted`, in paint order. Objects that reach no more than `touching` into each other
 /// lie side by side.
 fn overlap(painted: &[Painted], touching: f64) -> TileInks {
+    if painted.iter().any(|p| p.unknown) {
+        return TileInks::Mixed;
+    }
     let (mut covers, mut mixes) = (false, false);
     for (i, above) in painted.iter().enumerate() {
         for below in painted.iter().take(i) {
@@ -162,59 +204,77 @@ struct Piece {
     area: Rect,
     /// Whether it can hold a gradient that does not overprint on its own.
     gradient: bool,
+    /// The spot inks it prints, as a set of [`SpotInks`].
+    inks: InkSet,
 }
 
-/// Whether a gradient of `pieces`, in paint order, reaches over an earlier piece.
-fn gradient_covers(pieces: &[Piece]) -> bool {
-    pieces.iter().enumerate().any(|(i, above)| {
-        above.gradient
-            && pieces.iter().take(i).any(|below| {
-                let shared = above.area.intersect(below.area);
-                shared.width() > TOUCHING && shared.height() > TOUCHING
-            })
-    })
+/// The spot inks of the pieces that a gradient of `pieces`, in paint order, reaches over. `None` when no
+/// gradient reaches over an earlier piece.
+fn gradient_covers(pieces: &[Piece]) -> Option<InkSet> {
+    let all = pieces.iter().fold(0, |inks, p| inks | p.inks);
+    let mut covered = None;
+    for (i, above) in pieces.iter().enumerate().filter(|(_, above)| above.gradient) {
+        for below in pieces.iter().take(i) {
+            if covered.is_some_and(|inks: InkSet| below.inks & !inks == 0) {
+                continue;
+            }
+            let shared = above.area.intersect(below.area);
+            if shared.width() > TOUCHING && shared.height() > TOUCHING {
+                let inks = covered.unwrap_or(0) | below.inks;
+                if inks == all {
+                    return Some(inks);
+                }
+                covered = Some(inks);
+            }
+        }
+    }
+    covered
 }
 
 impl Exporter<'_> {
     /// Whether a gradient in the `pieces` of one brush stroke covers art drawn before it in that stroke, by
-    /// the boxes of the objects. Also true when the art can't be compared: it holds type, live art, effects
-    /// or too many objects. In an overprinting form, a gradient written in only its own inks would mix with
+    /// the boxes of the objects: the spot inks of the covered art, or `None` when no gradient does. When the
+    /// art can't be compared, because it holds type, live art, effects or too many objects, a gradient counts
+    /// as covering all of it. In an overprinting form, a gradient written in only its own inks would mix with
     /// that art.
     #[inline(never)]
-    pub(super) fn gradient_covers_pieces(&mut self, pieces: &[Node]) -> bool {
+    pub(super) fn gradient_covers_pieces(&mut self, pieces: &[Node]) -> Option<CoveredSpots> {
         let (mut found, mut drawn) = (Found::default(), vec![]);
-        pieces.iter().any(|n| self.find_pieces(n, (&mut found, &mut drawn), 0).is_none()) || gradient_covers(&drawn)
+        let compared = pieces.iter().all(|n| self.find_pieces(n, (&mut found, &mut drawn), 0, true).is_some());
+        let inks = if compared { gradient_covers(&drawn)? } else { found.spots.art(self, pieces) };
+        Some(found.spots.named(inks))
     }
 
-    /// [`Self::gradient_covers_pieces`] for the tiles of `def`, over the instances that reach into one
-    /// period.
+    /// [`Self::gradient_covers_pieces`] for the tiles of `def`, over the instances that reach into
+    /// [`compared_region`].
     #[inline(never)]
-    pub(super) fn gradient_covers_tiles(&mut self, def: &PatternDef) -> bool {
+    pub(super) fn gradient_covers_tiles(&mut self, def: &PatternDef) -> Option<CoveredSpots> {
         let (mut found, mut drawn) = (Found::default(), vec![]);
-        if def.art.iter().any(|n| self.find_pieces(n, (&mut found, &mut drawn), 0).is_none()) {
-            return true;
+        if !def.art.iter().all(|n| self.find_pieces(n, (&mut found, &mut drawn), 0, true).is_some()) {
+            let inks = found.spots.art(self, def.art.iter().map(|n| &**n));
+            return Some(found.spots.named(inks));
         }
         if !drawn.iter().any(|p| p.gradient) {
-            return false;
+            return None;
         }
-        let (width, height) = def.period();
-        let cell = Rect::new(0.0, 0.0, width, height);
+        let reach = drawn.iter().map(|p| p.area).reduce(|a, b| a.union(b))?;
+        let cell = compared_region(def, reach);
         let offsets = def.offsets_covering(cell);
         if offsets.is_empty() || offsets.len().saturating_mul(drawn.len()) > MAX_PIECES {
-            return true;
+            return Some(found.spots.named(drawn.iter().fold(0, |inks, p| inks | p.inks)));
         }
         let mut placed = vec![];
         for o in offsets {
             let shift = def.instance_xf(o).translation();
             placed.extend(drawn.iter().map(|p| Piece { area: (p.area + shift).intersect(cell), ..*p }));
         }
-        gradient_covers(&placed)
+        gradient_covers(&placed).map(|inks| found.spots.named(inks))
     }
 
     /// Adds what `n` paints to `drawn`, in paint order. `None` when the art can't be compared by the boxes
-    /// of its objects, and past the limits.
+    /// of its objects, and past the limits. Fully transparent art keeps its boxes and adds no ink.
     #[inline(never)]
-    fn find_pieces(&mut self, n: &Node, (found, drawn): (&mut Found, &mut Vec<Piece>), level: usize) -> Option<()> {
+    fn find_pieces(&mut self, n: &Node, (found, drawn): (&mut Found, &mut Vec<Piece>), level: usize, parent_prints: bool) -> Option<()> {
         found.visit(1)?;
         if !n.visible || n.is_template() || n.is_guide() {
             return Some(());
@@ -223,6 +283,7 @@ impl Exporter<'_> {
             return None;
         }
         let painted = n.appearance.items.iter().any(paints);
+        let prints = parent_prints && n.opacity > 0.0;
         match &n.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => {
                 let Some(area) = self.painted_box(n).filter(|_| painted) else { return Some(()) };
@@ -232,23 +293,37 @@ impl Exporter<'_> {
                     }
                     let brushed = matches!(i, AppearanceItem::Stroke(st) if st.brush.is_some());
                     let solid = matches!(i.paint(), Paint::Solid { .. }) && !brushed;
-                    drawn.push(Piece { area, gradient: !solid && !self.overprints(i.overprint(), i.paint()) });
+                    let gradient = !solid && !self.overprints(i.overprint(), i.paint());
+                    let inks = if prints { found.spots.item(self, i) } else { 0 };
+                    drawn.push(Piece { area, gradient, inks });
                 }
             }
             NodeKind::Mesh(_) | NodeKind::Image(_) if !painted => {
                 let Some(area) = self.painted_box(n) else { return Some(()) };
-                drawn.push(Piece { area, gradient: matches!(n.kind, NodeKind::Mesh(_)) });
+                let inks = if prints { found.spots.art(self, [n]) } else { 0 };
+                drawn.push(Piece { area, gradient: matches!(n.kind, NodeKind::Mesh(_)), inks });
             }
             NodeKind::Group { .. } | NodeKind::Layer { .. } if !painted => {
                 // A clipping path's stroke is painted over the art it clips, and its fill under it.
                 if n.clipping_path().is_some_and(|c| c.clip_paint().stroke.is_some()) {
                     return None;
                 }
-                n.children_over_clipping_path().try_for_each(|c| self.find_pieces(c, (&mut *found, &mut *drawn), level + 1))?;
+                n.children_over_clipping_path().try_for_each(|c| self.find_pieces(c, (&mut *found, &mut *drawn), level + 1, prints))?;
+            }
+            // Two objects can meet anywhere in the warp, so only one alone, or no gradient, can be compared.
+            NodeKind::Envelope { content, .. } if !painted => {
+                let mut inside = vec![];
+                content.iter().try_for_each(|c| self.find_pieces(c, (&mut *found, &mut inside), level + 1, prints))?;
+                let gradient = inside.iter().any(|p| p.gradient);
+                if gradient && inside.len() > 1 {
+                    return None;
+                }
+                let Some(area) = self.painted_box(n).filter(|_| !inside.is_empty()) else { return Some(()) };
+                drawn.push(Piece { area, gradient, inks: inside.iter().fold(0, |inks, p| inks | p.inks) });
             }
             NodeKind::SymbolInstance { symbol, xf } => {
                 let art = self.instance(n, symbol, *xf, found)?;
-                self.find_pieces(&art, (found, &mut *drawn), level + 1)?;
+                self.find_pieces(&art, (found, &mut *drawn), level + 1, prints)?;
             }
             _ => return None,
         }
@@ -264,7 +339,7 @@ impl Exporter<'_> {
         }
         let doc = self.doc;
         let def = doc.pattern(name).filter(|def| writes_tiling(def, at))?;
-        let inks = self.known_inks(def, TilePlace::Cell);
+        let inks = self.known_inks(def, TilePlace::cell(self.tile_placement * at));
         let groups = self.holds_groups();
         let held = match inks {
             TileInks::Apart => groups || opacity >= 1.0,
@@ -289,13 +364,15 @@ impl Exporter<'_> {
         if mode != BlendMode::Normal {
             return None;
         }
-        let place = TilePlace::content(at);
+        let place = TilePlace::content(at, self.tile_placement * at);
         let mut inks = self.known_inks(def, place);
         let groups = self.holds_groups();
+        let area = def.surely_in(at.inverse().transform_rect_bbox(area));
         if inks == TileInks::Mixed || (inks == TileInks::Covered && !groups) {
-            let area = at.inverse().transform_rect_bbox(area);
-            if self.inks_of_tiles(def, place, Some(area)) == TileInks::Apart {
-                inks = TileInks::Apart;
+            // What the fill leaves out of the tiles doesn't matter.
+            let shown = self.inks_of_tiles(def, place, Some(area));
+            if shown != TileInks::Mixed {
+                inks = shown;
             }
         }
         let see_through = opacity < 1.0;
@@ -304,7 +381,7 @@ impl Exporter<'_> {
             TileInks::Covered => groups,
             TileInks::Mixed => false,
         };
-        let held = held && !(see_through && self.tiles_blend(def, place));
+        let held = held && !(see_through && self.tiles_blend(def, place) && self.shown_tiles_blend(def, place, area));
         if !held {
             self.warn(TILES_KNOCK_OUT);
         }
@@ -331,6 +408,50 @@ impl Exporter<'_> {
         blends
     }
 
+    /// [`Self::tiles_blend`] for the objects of the tile that show in `area`, the fill's bounds in pattern
+    /// space.
+    #[inline(never)]
+    fn shown_tiles_blend(&self, def: &PatternDef, place: TilePlace, area: Rect) -> bool {
+        let corner = area.origin().to_vec2();
+        let shifts: Vec<Vec2> = def.offsets_covering(area).into_iter().map(|o| def.instance_xf(o).translation() - corner).collect();
+        let area = area - corner;
+        // Where the writer draws an object, and whether it may move it, depends on all of the object's members.
+        let drawn_at = |n: &Node| {
+            let origin = tile_origin(def.tile, n, &self.symbols);
+            (origin, may_move_object(def, n, origin, false, &self.symbols))
+        };
+        let shown = |n: &Arc<Node>| {
+            let part = self.shown_in_tiles(n, &shifts, area, 0)?;
+            Some(if drawn_at(&part) == drawn_at(n) { part } else { n.clone() })
+        };
+        let art: Vec<Arc<Node>> = def.art.iter().filter_map(shown).collect();
+        let shown = PatternDef { art, ..def.clone() };
+        self.instances_blend(&shown, matches!(place, TilePlace::Content { moved: true, .. }))
+    }
+
+    /// Object `n` of a tile without the members of its groups that miss `area` in every instance of the tile
+    /// moved by one of `shifts`. `None` when all of it does. Art whose box isn't known is kept.
+    fn shown_in_tiles(&self, n: &Arc<Node>, shifts: &[Vec2], area: Rect, level: usize) -> Option<Arc<Node>> {
+        if let NodeKind::Group { children, clip: false } = &n.kind
+            && level < MAX_LEVELS
+            && n.has_default_transparency()
+            && n.appearance.effects.is_empty()
+            && !n.appearance.items.iter().any(paints)
+        {
+            let children: Vec<Arc<Node>> = children.iter().filter_map(|c| self.shown_in_tiles(c, shifts, area, level + 1)).collect();
+            return (!children.is_empty()).then(|| Arc::new(Node { kind: NodeKind::Group { children, clip: false }, ..Node::clone(n) }));
+        }
+        let reaches = |b: Rect| {
+            shifts.iter().any(|&shift| {
+                let b = b + shift;
+                // A stroke with zero width or height can still reach inside the fill.
+                b.x0 < area.x1 && b.x1 > area.x0 && b.y0 < area.y1 && b.y1 > area.y0
+            })
+        };
+        let shows = self.brushed(n) || self.painted_box(n).is_none_or(reaches);
+        shows.then(|| n.clone())
+    }
+
     /// Whether the file can hold transparency groups.
     pub(super) fn holds_groups(&self) -> bool {
         !self.pdf13 && !self.flattened
@@ -347,29 +468,37 @@ impl Exporter<'_> {
         inks
     }
 
-    /// The overlap of the objects that the instances of `def`'s tile paint in one period of the tiling,
-    /// or in the fill's bounds in pattern space when `area` is given.
+    /// The overlap of the objects that the instances of `def`'s tile paint in a cell of the tiling pattern,
+    /// in [`compared_region`] for tiles drawn one by one, or in the fill's bounds in pattern space when
+    /// `area` is given.
     #[inline(never)]
     fn inks_of_tiles(&mut self, def: &PatternDef, place: TilePlace, area: Option<Rect>) -> TileInks {
-        let mut found = Found::default();
+        let touching = place.touching();
+        let mut found = Found { touching, ..Found::default() };
         for n in &def.art {
             let origin = tile_origin(def.tile, n, &self.symbols);
             let all_move = matches!(place, TilePlace::Content { moved: true, .. });
-            let moved = all_move || may_move_object(def, n, origin, place == TilePlace::Cell, &self.symbols);
+            let moved = all_move || may_move_object(def, n, origin, place.in_cell(), &self.symbols);
             found.paint_frame = (!moved).then(|| Affine::translate(-origin));
             if self.find_painted(n, &mut found, 0).is_none() {
                 return TileInks::Mixed;
             }
         }
-        let (width, height) = def.period();
-        let region = area.unwrap_or_else(|| Rect::new(0.0, 0.0, width, height));
+        // Every object of the tile shows somewhere in a whole tiling.
+        if area.is_none() && found.painted.iter().any(|p| p.unknown) {
+            return TileInks::Mixed;
+        }
+        let Some(reach) = found.painted.iter().map(|p| p.area).reduce(|a, b| a.union(b)) else { return TileInks::Apart };
+        let region = area.unwrap_or_else(|| {
+            let (width, height) = def.period();
+            if place.in_cell() { Rect::new(0.0, 0.0, width, height) } else { compared_region(def, reach) }
+        });
         let mut placed: Vec<Painted> = vec![];
-        let offsets = if area.is_some() || place == TilePlace::Cell {
+        let offsets = if area.is_some() || place.in_cell() {
             def.offsets_covering(region)
         } else {
-            // The art of a symbol can reach farther than the pattern measures it.
-            let Some(reach) = found.painted.iter().map(|p| p.area).reduce(|a, b| a.union(b)) else { return TileInks::Apart };
-            // Search the tile origins from which the art box can intersect the region.
+            // The art of a symbol can reach farther than the pattern measures it, so search the tile origins
+            // from which the art box can intersect the region.
             let near = Rect::new(
                 region.x0 - (reach.x1 - def.tile.x0),
                 region.y0 - (reach.y1 - def.tile.y0),
@@ -383,9 +512,11 @@ impl Exporter<'_> {
             }
             offsets
         };
-        let touching = place.touching();
+        // Compared about the corner of the region, where the boxes keep their size however far the tiles are.
+        let corner = region.origin().to_vec2();
+        let region = region - corner;
         for o in offsets {
-            let shift = def.instance_xf(o).translation();
+            let shift = def.instance_xf(o).translation() - corner;
             for p in &found.painted {
                 let area = (p.area + shift).intersect(region);
                 if area.width() <= touching || area.height() <= touching {
@@ -394,26 +525,41 @@ impl Exporter<'_> {
                 if placed.len() == MAX_PAINTED {
                     return TileInks::Mixed;
                 }
-                placed.push(Painted { area, overprint: p.overprint, opaque: p.opaque.clone() });
+                placed.push(Painted { area, overprint: p.overprint, opaque: p.opaque.clone(), unknown: p.unknown });
             }
         }
         overlap(&placed, touching)
     }
 
-    /// Adds what `n` paints to `found`, including areas drawn at zero row opacity.
-    /// Returns `None` when the scan cannot classify the art or exceeds its limits.
+    /// Adds what `n` paints to `found`, including areas drawn at zero row opacity. Art that the scan can't
+    /// classify is added as one [`Painted::unknown`] object. Returns `None` when its box isn't known either,
+    /// and past the limits.
     #[inline(never)]
     fn find_painted(&mut self, n: &Node, found: &mut Found, level: usize) -> Option<()> {
         found.visit(1)?;
         if !n.visible || n.is_template() || n.is_guide() {
             return Some(());
         }
-        if level > MAX_LEVELS || !n.appearance.effects.is_empty() {
+        let before = found.painted.len();
+        if level <= MAX_LEVELS && n.appearance.effects.is_empty() && self.classify_painted(n, found, level).is_some() {
+            return Some(());
+        }
+        if found.visited > MAX_VISITED || self.brushed(n) {
             return None;
         }
+        found.painted.truncate(before);
+        // Enlarge the box to account for thin strokes that print as one device pixel.
+        let thin = 2.0 * found.touching;
+        let area = self.painted_box(n)?.inflate(thin, thin);
+        found.add(Painted { area, overprint: false, opaque: None, unknown: true })
+    }
+
+    /// [`Self::find_painted`] of visible object `n` without effects. `None` when it can't be classified and
+    /// past the limits.
+    fn classify_painted(&mut self, n: &Node, found: &mut Found, level: usize) -> Option<()> {
         match &n.kind {
             NodeKind::Path { .. } | NodeKind::Compound { .. } => self.find_rows(n, found),
-            NodeKind::Group { .. } | NodeKind::Layer { .. } if n.has_default_transparency() && !n.appearance.items.iter().any(paints) => {
+            NodeKind::Group { .. } | NodeKind::Layer { .. } if only_holds_members(n) && !n.appearance.items.iter().any(paints) => {
                 // A clipping path's stroke is painted over the art it clips, and its fill under it.
                 if n.clipping_path().is_some_and(|c| c.clip_paint().stroke.is_some()) {
                     return None;
@@ -443,7 +589,8 @@ impl Exporter<'_> {
                     return None;
                 }
                 let Some(area) = self.painted_box(n).filter(|_| !first.style.fill.is_none()) else { return Some(()) };
-                found.add(Painted { area, overprint: self.overprints(first.style.overprint_fill, &first.style.fill), opaque: None })
+                let overprint = self.overprints(first.style.overprint_fill, &first.style.fill);
+                found.add(Painted { area, overprint, opaque: None, unknown: false })
             }
             _ => None,
         }
@@ -477,7 +624,11 @@ impl Exporter<'_> {
                 Paint::Solid { color, swatch, tint } => OpaquePaint::Solid { color: *color, swatch: swatch.clone(), tint: *tint },
                 _ => OpaquePaint::Other,
             });
-            found.add(Painted { area, overprint, opaque })?;
+            // A stroke too thin to reach over anything still prints as a line of one device pixel.
+            let thin = 2.0 * found.touching;
+            let hairline = matches!(i, AppearanceItem::Stroke(st) if st.width <= thin);
+            let area = if hairline { area.inflate(thin, thin) } else { area };
+            found.add(Painted { area, overprint, opaque, unknown: false })?;
         }
         Some(())
     }
@@ -587,9 +738,142 @@ mod tests {
         d.patterns.push(PatternDef { tile: Rect::new(0.0, 0.0, 10.0, 10.0), ..PatternDef::new("Tile", art) });
         let settings = crate::PdfSettings::default();
         let mut ex = Exporter::new(&d, &settings);
+        let cell = TilePlace::cell(Affine::IDENTITY);
         ex.flattened = true;
-        assert_eq!(ex.known_inks(&d.patterns[0], TilePlace::Cell), TileInks::Mixed);
+        assert_eq!(ex.known_inks(&d.patterns[0], cell), TileInks::Mixed);
         ex.flattened = false;
-        assert_ne!(ex.known_inks(&d.patterns[0], TilePlace::Cell), TileInks::Mixed);
+        assert_ne!(ex.known_inks(&d.patterns[0], cell), TileInks::Mixed);
+    }
+
+    fn cyan() -> Paint {
+        Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0))
+    }
+
+    fn magenta() -> Paint {
+        Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0))
+    }
+
+    /// A rectangle from `x0` to `x1`, 10 high.
+    fn bar(x0: f64, x1: f64, paint: Paint) -> Node {
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(x0, 0.0, x1, 10.0)), Appearance::basic(paint, Paint::None, 0.0))
+    }
+
+    /// A document with the pattern "Tile", 10 × 10, of `art`.
+    fn tiled(art: Vec<Node>) -> Document {
+        let mut d = Document::new(100.0, 100.0);
+        let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Tile", art.into_iter().map(Arc::new).collect()) });
+        d
+    }
+
+    /// How an overprinting fill of `area` at `opacity` draws the tiles of `d` one by one, and whether that
+    /// warns.
+    fn drawn(d: &Document, opacity: f32, area: Rect) -> (Option<TileInks>, bool) {
+        let settings = crate::PdfSettings::default();
+        let mut ex = Exporter::new(d, &settings);
+        (ex.overprint, ex.tiles_overprint) = (true, true);
+        let inks = ex.instance_inks(&d.patterns[0], Affine::IDENTITY, (opacity, BlendMode::Normal), area);
+        (inks, ex.warnings.iter().any(|w| w == TILES_KNOCK_OUT))
+    }
+
+    /// The left half of a tile, and all of it.
+    const AREAS: [Rect; 2] = [Rect::new(20.0, 20.0, 25.0, 30.0), Rect::new(20.0, 20.0, 30.0, 30.0)];
+
+    /// A see-through object can't be compared with others.
+    #[test]
+    fn art_that_cannot_be_compared_knocks_out_only_where_it_shows() {
+        let glass = || Node { opacity: 0.5, ..bar(6.0, 9.0, magenta()) };
+        let grouped = || Node::group(NodeId(0), vec![Arc::new(bar(0.0, 5.0, cyan())), Arc::new(glass())]);
+        let cases = [
+            ("apart", vec![bar(0.0, 5.0, cyan()), glass()], TileInks::Apart),
+            ("in a group", vec![grouped()], TileInks::Apart),
+            ("covered", vec![bar(0.0, 5.0, cyan()), bar(1.0, 2.0, magenta()), glass()], TileInks::Covered),
+        ];
+        for (case, art, inks) in cases {
+            let d = tiled(art);
+            assert_eq!(AREAS.map(|area| drawn(&d, 1.0, area)), [(Some(inks), false), (None, true)], "{case}");
+        }
+    }
+
+    /// Rounding puts the right edge of the first fill 3.7e-9 past the side of the see-through object that it
+    /// touches, in the space of a pattern placed 1e8 pt away. The second fill shows 1 pt of that object.
+    #[test]
+    fn art_at_the_edge_of_a_far_fill_does_not_knock_out() {
+        let d = tiled(vec![bar(0.0, 4.0, cyan()), Node { opacity: 0.5, ..bar(4.0, 8.0, magenta()) }]);
+        let far = Affine::new([3.0, 0.0, 0.0, 3.0, 100_000_001.0, 0.0]);
+        let settings = crate::PdfSettings::default();
+        let inks = |right: f64| {
+            let mut ex = Exporter::new(&d, &settings);
+            (ex.overprint, ex.tiles_overprint) = (true, true);
+            ex.instance_inks(&d.patterns[0], far, (1.0, BlendMode::Normal), Rect::new(11.0, 30.0, right, 60.0))
+        };
+        assert_eq!([inks(23.0), inks(26.0)], [Some(TileInks::Apart), None]);
+    }
+
+    #[test]
+    fn a_blending_pattern_in_the_tiles_knocks_out_only_where_it_shows() {
+        let inner = || bar(6.0, 9.0, vectorcraft_doc::pattern::pattern_paint("Inner"));
+        let grouped = Node::group(NodeId(0), vec![Arc::new(bar(0.0, 5.0, cyan())), Arc::new(inner())]);
+        for (case, art) in [("side by side", vec![bar(0.0, 5.0, cyan()), inner()]), ("in a group", vec![grouped])] {
+            let mut d = tiled(art);
+            let mut blending = bar(0.0, 1.0, magenta());
+            blending.appearance.fill_mut().unwrap().blend = BlendMode::Multiply;
+            let tile = Rect::new(0.0, 0.0, 2.0, 10.0);
+            d.patterns.push(PatternDef { tile, ..PatternDef::new("Inner", vec![Arc::new(blending)]) });
+            assert_eq!(AREAS.map(|area| drawn(&d, 0.5, area)), [(Some(TileInks::Apart), false), (None, true)], "{case}");
+        }
+    }
+
+    /// Each column starts 0.1 pt below the one to its left, up to a column that starts 9.9 pt above it. There
+    /// the cyan of the next row covers the magenta that covers it everywhere else.
+    #[test]
+    fn a_stagger_that_never_repeats_is_compared_where_it_wraps() {
+        let mut inked = bar(-2.0, 5.0, magenta());
+        inked.appearance.fill_mut().unwrap().overprint = true;
+        let mut d = tiled(vec![bar(5.0, 10.0, cyan()), inked]);
+        d.patterns[0].tile_type = TileType::BrickByColumn { offset: 0.01 };
+        d.patterns[0].overlap = vectorcraft_doc::pattern::Overlap { right_in_front: true, bottom_in_front: false };
+        let areas = [Rect::new(15.0, 0.0, 35.0, 10.0), Rect::new(-5.0, 0.0, 5.0, 10.0)];
+        assert_eq!(areas.map(|area| drawn(&d, 1.0, area)), [(Some(TileInks::Apart), false), (None, true)]);
+    }
+
+    /// The placement of a tiling pattern can enlarge an overlap until it shows, and a stroke of any width
+    /// shows.
+    #[test]
+    fn a_thin_overlap_in_a_cell_counts_where_it_shows() {
+        let settings = crate::PdfSettings::default();
+        let inks = |above: Node, scale: f64| {
+            let d = tiled(vec![bar(0.0, 5.0, cyan()), above]);
+            let mut ex = Exporter::new(&d, &settings);
+            (ex.overprint, ex.tiles_overprint) = (true, true);
+            let direct = ex.overprinted_tiles(("Tile", Affine::scale(scale)), (1.0, BlendMode::Normal));
+            // In another pattern's tile.
+            ex.tile_placement = Affine::scale(scale);
+            assert_eq!(ex.overprinted_tiles(("Tile", Affine::IDENTITY), (1.0, BlendMode::Normal)), direct, "at {scale}");
+            direct
+        };
+        let beside = |overlap: f64| bar(5.0 - overlap, 10.0, magenta());
+        let (apart, covered) = (Some(TileInks::Apart), Some(TileInks::Covered));
+        assert_eq!(
+            [inks(beside(0.0), 1.0), inks(beside(5e-10), 1.0), inks(beside(0.0), 1e3), inks(beside(5e-10), 1e3)],
+            [apart, apart, apart, covered]
+        );
+        let line = shapes::line(craft_geom::Point::new(1.0, 5.0), craft_geom::Point::new(4.0, 5.0));
+        let hairline = Node::path(NodeId(0), line, Appearance::basic(Paint::None, magenta(), 1e-10));
+        assert_eq!(inks(hairline.clone(), 1.0), covered);
+
+        let d = tiled(vec![bar(0.0, 5.0, cyan()), Node { opacity: 0.5, ..hairline }]);
+        assert_eq!(drawn(&d, 1.0, AREAS[0]), (None, true));
+
+        // Far from the origin, where a box as thin as the stroke has no height of its own.
+        let far = Rect::new(20.0, 1e8, 25.0, 1e8 + 10.0);
+        assert_eq!(drawn(&d, 1.0, far), (None, true));
+
+        let ex = Exporter::new(&d, &settings);
+        let stroke = &d.patterns[0].art[1];
+        // At this offset the two vertical bounds round to the same coordinate.
+        let shifts = [Vec2::new(20.0, 1e8)];
+        let area = Rect::new(20.0, 1e8, 25.0, 1e8 + 10.0);
+        assert!(ex.shown_in_tiles(stroke, &shifts, area, 0).is_some());
     }
 }

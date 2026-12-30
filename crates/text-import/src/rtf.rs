@@ -46,11 +46,11 @@
 //!   is not placed again. Their footnotes follow the footnotes of the document's text, and their
 //!   endnotes its endnotes. The order and which ones are placed are VectorCraft's own. Those that no
 //!   page shows, and those in notes or in other headers and footers, are left out with a warning.
-//! - Tracked changes: deleted text (`\deleted`) is left out with its notes and inserted text
-//!   (`\revised`) is kept, with a warning. The number or bullet of a list item is left out with an
-//!   item whose text and paragraph mark are hidden or deleted, and so is that of a paragraph that
-//!   goes on from one whose mark is. The headers and footers of a section
-//!   whose text is hidden or deleted are placed like those of any other.
+//! - Tracked changes: deleted text (`\deleted`) is left out with its notes, and so is a deleted table
+//!   cell (`\cldel`, [`merged`]); inserted text (`\revised`) is kept. There is a warning. The number or
+//!   bullet of a list item is left out with an item whose text and paragraph mark are hidden or deleted,
+//!   and so is that of a paragraph that goes on from one whose mark is. The headers and footers of a
+//!   section whose text is hidden or deleted are placed like those of any other.
 //!
 //! Other control words are skipped, and so are hidden text (`\v`) and the groups of destinations
 //! that are not the document's text: every other `\*` destination, the style sheet, document
@@ -946,9 +946,15 @@ impl Reader {
         if self.group.dest != Dest::Body {
             return;
         }
+        self.place_mark(w, left_out);
         if matches!(w, "par" | "sect") {
             self.end_tables();
         }
+    }
+
+    /// Ends the paragraph at control word `w`, whose mark is hidden or deleted when `left_out`, in the text
+    /// that is placed.
+    fn place_mark(&mut self, w: &str, left_out: bool) {
         // Hidden or deleted text, and that of a covered cell, ends its section too.
         let ends_section = w == "sect" && self.note.is_none();
         let covered = self.covered();

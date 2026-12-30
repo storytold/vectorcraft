@@ -13,10 +13,12 @@ pub use image::{image_area, shown_area};
 mod inks;
 mod midpoints;
 pub use midpoints::{MAX_SMOOTH_MIDPOINTS, MidpointCurve};
+mod premultiplied;
+pub use premultiplied::{ExpandedStop, PremultipliedStops, premultiplied_stops};
 mod spot;
 pub use spot::SpotMix;
 mod spread;
-pub use spread::{MAX_SPREAD_LEVEL, MAX_SPREAD_RUNS, MAX_SPREAD_STOPS, Padded};
+pub use spread::{MAX_SPREAD_LEVEL, MAX_SPREAD_RUNS, MAX_SPREAD_STOPS, Padded, RunColors};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum GradientKind {
@@ -787,22 +789,19 @@ impl Gradient {
     pub fn expanded_stops(&self) -> Vec<(f32, Color, f32)> {
         self.expanded().map(|(t, c, o, _)| (t, c, o)).collect()
     }
-    /// A Classic gradient that moves a midpoint between two different amounts of black ink alone
-    /// ([`Color::black_ink`]: grays, or CMYK colors without cyan, magenta and yellow), for output
-    /// in inks: the midpoints as stops of their own, as [`Self::expanded_stops`] gives them, except
-    /// that the ones between two such colors mix the two amounts of black ink (half of each at the
-    /// midpoint) rather than a display color, which would separate into all four inks. The
-    /// gradient's own stops keep their links.
+    /// A Classic gradient that moves a midpoint between two different colors given in inks (CMYK
+    /// or gray), for output in inks: the midpoints as stops of their own, as
+    /// [`Self::expanded_stops`] gives them, except that the ones between two such colors mix their
+    /// inks (half of each at the midpoint), as the gradient does with its midpoint in the center.
+    /// A display color would separate into other amounts. The gradient's own stops keep their links.
     /// `None` for any other gradient, which [`Self::expanded_stops`] gives as it is.
-    pub fn with_black_midpoints(&self) -> Option<Gradient> {
-        let moved = |w: &[GradientStop]| {
-            w[0].color != w[1].color && w[0].has_moved_midpoint() && w[0].color.black_ink().is_some() && w[1].color.black_ink().is_some()
-        };
+    pub fn with_ink_midpoints(&self) -> Option<Gradient> {
+        let moved = |w: &[GradientStop]| w[0].color != w[1].color && w[0].has_moved_midpoint() && w[0].color.lerp_inks(&w[1].color, 0.5).is_some();
         if self.kind == GradientKind::Freeform || !self.method.is_classic() || !self.stops.windows(2).any(moved) {
             return None;
         }
         let method = self.method;
-        let mix = move |a: &Color, b: &Color, v: f32| a.lerp_black(b, v).unwrap_or_else(|| method.mix(a, b, v));
+        let mix = move |a: &Color, b: &Color, v: f32| a.lerp_inks(b, v).unwrap_or_else(|| method.mix(a, b, v));
         let stops = self
             .expanded_mixed(mix)
             .map(|(t, color, opacity, _, source, _)| {
@@ -815,7 +814,7 @@ impl Gradient {
     }
     /// Whether [`Self::sample_keep_model`] already mixes the stops as ink planes draw them,
     /// linearly in their inks: a Classic gradient whose expanded stops (including generated
-    /// midpoint colors, [`Self::with_black_midpoints`]) are all CMYK or all gray, and a gradient
+    /// midpoint colors, [`Self::with_ink_midpoints`]) are all CMYK or all gray, and a gradient
     /// without stops.
     pub fn mixes_as_inks(&self) -> bool {
         use crate::cms::Model;
@@ -824,19 +823,19 @@ impl Gradient {
         if !self.method.is_classic() || !matches!(model, Model::Cmyk | Model::Gray) {
             return false;
         }
-        let black = self.with_black_midpoints();
-        black.as_ref().unwrap_or(self).expanded().all(|(_, color, _, _)| color.model() == model)
+        let inked = self.with_ink_midpoints();
+        inked.as_ref().unwrap_or(self).expanded().all(|(_, color, _, _)| color.model() == model)
     }
-    /// The gradient as ink planes draw it: [`Self::as_classic_curve`], its midpoints between black
-    /// inks as [`Self::with_black_midpoints`] gives them, with each stop separated into CMYK inks
+    /// The gradient as ink planes draw it: [`Self::as_classic_curve`], its midpoints between colors in
+    /// inks as [`Self::with_ink_midpoints`] gives them, with each stop separated into CMYK inks
     /// by `inks`, so [`Self::sample_keep_model`] mixes the inks linearly between them. `None` when
     /// its stops already mix that way ([`Self::mixes_as_inks`]).
     pub fn in_inks(&self, inks: impl Fn(&Color) -> [f32; 4]) -> Option<Gradient> {
         if self.mixes_as_inks() {
             return None;
         }
-        let black = self.with_black_midpoints();
-        let mut g = black.as_ref().unwrap_or(self).as_classic_curve();
+        let inked = self.with_ink_midpoints();
+        let mut g = inked.as_ref().unwrap_or(self).as_classic_curve();
         for s in &mut g.stops {
             let [c, m, y, k] = inks(&s.color);
             s.color = Color::cmyk(c, m, y, k);
@@ -1878,6 +1877,67 @@ impl GradientPaint {
     pub fn new(gradient: Gradient) -> Self {
         Self { gradient, geom: None, angle: 0.0, swatch: None, freeform: None, contour: None }
     }
+
+    /// Does an axial or radial gradient change color within `near` of its start, and of its end,
+    /// where it pads? A radial one doesn't pad at its start.
+    fn hard_padding(&self, near: f64) -> (bool, bool) {
+        let g = &self.gradient;
+        if g.is_spread() || !matches!(g.kind, GradientKind::Linear | GradientKind::Radial) {
+            return (false, false);
+        }
+        let stops = g.stops.as_slice();
+        let first = matches!(stops, [a, b, ..] if a.offset == 0.0 && f64::from(b.offset) <= near);
+        let last = matches!(stops, [.., a, b] if b.offset == 1.0 && f64::from(a.offset) >= 1.0 - near);
+        (g.kind == GradientKind::Linear && first, last)
+    }
+
+    /// Represent a hard padded end as an explicit constant span for a shading that skips
+    /// zero-width intervals. The original transitions stay in place, and the outside color
+    /// keeps its opacity, swatch link and ink amounts. This is for drawing or export only.
+    pub fn with_hard_padding(&self, bounds: Rect, padding: f64) -> Option<Self> {
+        self.padded_ends(bounds, padding, 0.0)
+    }
+
+    /// [`Self::with_hard_padding`] for a lookup table whose cells are `cell` wide, which also misses
+    /// the color at an end whose interval is narrower than a cell.
+    pub fn with_drawn_padding(&self, bounds: Rect, cell: f64) -> Option<Self> {
+        self.padded_ends(bounds, cell, cell)
+    }
+
+    /// The ends that change color within `near` ([`Self::hard_padding`]) with a constant span of
+    /// `padding` before them.
+    fn padded_ends(&self, bounds: Rect, padding: f64, near: f64) -> Option<Self> {
+        let (at_start, at_end) = self.hard_padding(near);
+        if !(at_start || at_end) || !padding.is_finite() || padding <= 0.0 {
+            return None;
+        }
+        let g = &self.gradient;
+        let geom = self.resolve(bounds);
+        if !geom.length().is_finite() || geom.length() < 1e-9 {
+            return None;
+        }
+        let (first, last) = (g.stops.first()?, g.stops.last()?);
+        let lo = if at_start { -padding } else { 0.0 };
+        let hi = if at_end { 1.0 + padding } else { 1.0 };
+        let span = hi - lo;
+        let geom = match g.kind {
+            GradientKind::Linear => GradientGeom { start: geom.start.lerp(geom.end, lo), end: geom.start.lerp(geom.end, hi), ..geom },
+            _ => geom.levels_scaled(g.kind, hi),
+        };
+        let mut out = self.clone();
+        for stop in &mut out.gradient.stops {
+            stop.offset = ((f64::from(stop.offset) - lo) / span) as f32;
+        }
+        if lo < 0.0 {
+            out.gradient.stops.insert(0, GradientStop { offset: 0.0, midpoint: half(), ..first.clone() });
+        }
+        if hi > 1.0 {
+            out.gradient.stops.push(GradientStop { offset: 1.0, ..last.clone() });
+        }
+        out.geom = Some(geom);
+        Some(out)
+    }
+
     /// The contour settings of a contour paint, with defaults for a swatch or an unplaced paint.
     pub fn contour(&self) -> Option<ContourGradient> {
         (self.gradient.kind == GradientKind::Contour).then(|| self.contour.unwrap_or_default())

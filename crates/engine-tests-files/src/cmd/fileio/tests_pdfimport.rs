@@ -318,6 +318,22 @@ fn pdf_info_refuses_a_thumbnail_size_that_is_not_a_number() {
             assert!(e.contains("`thumbnailSize` must be a number"), "{v}: {e}");
         }
     }
+    // A size outside the range is refused the same way, both ends are accepted, and a saved step uses
+    // the nearest end.
+    for v in [15, 1025] {
+        for p in [json!({"dataBase64": b64(&bytes), "thumbnail": 1, "thumbnailSize": v}), json!({"dataBase64": b64(&bytes), "thumbnailSize": v})] {
+            let e = s.execute("document.pdfInfo", &p).unwrap_err().to_string();
+            assert!(e.contains(&format!("`thumbnailSize` must be from 16 to 1024, not {v}")), "{e}");
+        }
+    }
+    let ps = b"%!PS-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n1 0 0 setrgbcolor 10 10 50 50 rectfill\nshowpage\n%%EOF\n";
+    let e = s.execute("document.pdfInfo", &json!({"dataBase64": b64(ps), "thumbnail": 1, "thumbnailSize": 1025})).unwrap_err().to_string();
+    assert!(e.contains("`thumbnailSize` must be from 16 to 1024, not 1025"), "{e}");
+    let smallest = s.execute("document.pdfInfo", &json!({"dataBase64": b64(&bytes), "thumbnail": 1, "thumbnailSize": 16})).unwrap();
+    let saved = s.replay("document.pdfInfo", &json!({"dataBase64": b64(&bytes), "thumbnail": 1, "thumbnailSize": 1})).unwrap();
+    assert!(smallest["thumbnail"].is_string());
+    assert_eq!(saved, smallest);
+    s.execute("document.pdfInfo", &json!({"dataBase64": b64(&bytes), "thumbnailSize": 1024})).unwrap();
     let e = s.execute("document.pdfInfo", &json!({"dataBase64": b64(&bytes), "colorMode": 1})).unwrap_err().to_string();
     assert!(e.contains("`colorMode` must be a string"), "{e}");
     let v = s.execute("document.pdfInfo", &json!({"dataBase64": b64(&bytes), "thumbnail": 1})).unwrap();

@@ -101,6 +101,28 @@ fn release_ctrl_uses_the_release_event_not_the_end_of_pass_modifiers() {
     assert!(!release_ctrl(&ctx, craft::behavior::PointerButton::Primary), "the last release had no Ctrl");
 }
 
+/// Physical Ctrl at a press is taken from the press event, the same boundary as `release_ctrl`: Ctrl let go before
+/// pointer-down in the same frame does not turn the press into a borrowed selection press.
+#[test]
+fn press_ctrl_uses_the_press_event_not_the_end_of_pass_modifiers() {
+    let ctx = crate::testing::ui_context();
+    let ctrl = egui::Modifiers { ctrl: true, ..Default::default() };
+    let down =
+        |modifiers| egui::Event::PointerButton { pos: egui::pos2(100.0, 100.0), button: egui::PointerButton::Primary, pressed: true, modifiers };
+    let run = |events: Vec<egui::Event>| {
+        let raw =
+            egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800.0, 600.0))), events, ..Default::default() };
+        ctx.run_ui(raw, |_| {}).textures_delta.clear();
+    };
+    run(vec![down(ctrl), egui::Event::ModifiersChanged(egui::Modifiers::NONE)]);
+    assert!(!ctx.input(|i| i.modifiers.ctrl), "the pass ended without Ctrl");
+    assert!(press_ctrl(&ctx, craft::behavior::PointerButton::Primary), "Ctrl was held at pointer-down");
+
+    run(vec![egui::Event::ModifiersChanged(ctrl), down(egui::Modifiers::NONE)]);
+    assert!(ctx.input(|i| i.modifiers.ctrl), "the pass ended with Ctrl");
+    assert!(!press_ctrl(&ctx, craft::behavior::PointerButton::Primary), "Ctrl came after pointer-down");
+}
+
 /// A pick that consumed a press is not a click of the run: pick, then a single, then a double.
 #[test]
 fn a_consumed_pick_does_not_count_toward_the_click_run() {

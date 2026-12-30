@@ -34,7 +34,7 @@ use craft_geom::PathData;
 use kurbo::{Affine, BezPath, Point, Rect, Shape as _, Vec2};
 use vectorcraft_color::{BlendMode, Paint};
 use vectorcraft_doc::live::{
-    EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, PreserveShape, default_fidelity, envelope_content_boxes,
+    CornerAxes, EnvelopeKind, EnvelopeOptions, GradientMesh, H_DOWN, H_LEFT, H_RIGHT, H_UP, PreserveShape, default_fidelity, envelope_content_boxes,
     envelope_content_boxes_with, envelope_margin_lengths, envelope_stroke_margin,
 };
 use vectorcraft_doc::{
@@ -257,6 +257,11 @@ fn shown_paints<'a>(n: &'a Node, paints: &mut Vec<&'a Paint>) {
         }
         _ => n.children().into_iter().flatten().for_each(|c| shown_paints(c, paints)),
     }
+}
+
+/// What drawing `object` once with `appearance` takes ([`painted_parts`]).
+pub(super) fn painted_work(object: &Node, appearance: &Appearance) -> usize {
+    painted_parts(object, appearance, |dash| &dash.pattern)
 }
 
 /// What drawing path, compound path or group `n` once with `appearance` takes, with the copies that the
@@ -965,7 +970,8 @@ fn envelope_as(o: &Obj, before: Option<Node>, inner: Vec<Node>, on_grid: bool, s
             let (rows, cols, pts) = upright(shape?)?;
             // The outline runs clockwise from the top left corner, one segment per grid edge.
             let corners = [0, cols, cols.checked_add(rows)?, cols.checked_mul(2)?.checked_add(rows)?];
-            EnvelopeKind::TopObject { path: outline(rows, cols, &pts)?, corners: Some(corners), axes: None }
+            // Axes along the page draw what the saved corners draw, and turn with the envelope.
+            EnvelopeKind::TopObject { path: outline(rows, cols, &pts)?, corners: Some(corners), axes: Some(CornerAxes::PAGE) }
         }
         _ => return None,
     };
@@ -1833,6 +1839,12 @@ impl WarpedType {
     pub(crate) fn waiting_art(&mut self) -> impl Iterator<Item = &mut Node> {
         let envelopes = self.envelopes.iter_mut().flat_map(|e| e.before.iter_mut().chain(&mut e.inner));
         envelopes.chain(self.looks.iter_mut().map(|l| &mut l.look))
+    }
+
+    /// The art of [`Self::waiting_art`], and the drawn looks of the objects of opacity masks.
+    pub(crate) fn art_beside(&mut self) -> impl Iterator<Item = &mut Node> {
+        let envelopes = self.envelopes.iter_mut().flat_map(|e| e.before.iter_mut().chain(&mut e.inner));
+        envelopes.chain(self.looks.iter_mut().map(|l| &mut l.look)).chain(self.masked.values_mut())
     }
 
     /// Make each envelope of type live where it draws as its drawn art, its contents' text slots

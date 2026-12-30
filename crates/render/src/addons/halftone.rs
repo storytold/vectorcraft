@@ -19,10 +19,10 @@ use vectorcraft_color::{BlendMode, Color, Paint};
 use vectorcraft_doc::placed_document::PlacedBrushIdentity;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, LayerColor, Node, NodeId, NodeKind, StrokeLayer};
 use vectorcraft_effects::addons::halftone::{
-    Halftone, Rules, Samples, Unstroked, art_outline, dot_nodes, paint_bounds, split, without_white_strokes,
+    Halftone, Rules, Samples, Unstroked, art_outline, dot_nodes, holds_area, paint_bounds, split, without_white_strokes,
 };
 
-use crate::effects::stroke::{note_lobe_fallback, trim_key, with_lobe_fallback};
+use crate::effects::stroke::{note_lobe_fallback, trim_key, with_lobe_fallback, without_lobe_fallback};
 use crate::live::Found;
 use crate::pattern::{Nesting, tile_depth, with_nesting};
 use crate::{RenderOptions, Renderer, region_pixels};
@@ -208,6 +208,21 @@ pub(crate) fn inverted_paper(doc: &Document, object: Node, ht: &Halftone) -> Opt
     // The box of an outline without a segment is one point at the origin.
     let area = outline.bounding_box();
     (area.width() > 0.0 && area.height() > 0.0).then_some(InvertedPaper::Clipped(area))
+}
+
+/// Does `ht`, the halftone of `n`, make dots that nothing clips: those without Clip to Art, and those of
+/// art that has no outline, such as a symbol instance? False when the art is only white strokes.
+pub(crate) fn leaves_dots_free(doc: &Document, n: &Node, ht: &Halftone) -> bool {
+    if holds_area(n) {
+        return !ht.clip;
+    }
+    let nodes = vec![split(n).0];
+    let measure = || {
+        let placed = shown_resources(doc, &nodes);
+        let (Unstroked { art, .. }, outline) = separated(placed.as_deref().unwrap_or(doc), nodes.clone(), ht, true);
+        !art.is_empty() && outline.is_none()
+    };
+    crate::effects::measuring_effects(|| without_lobe_fallback(measure))
 }
 
 /// `nodes` with their white strokes apart for the halftone `ht` ([`without_white_strokes`]), and the

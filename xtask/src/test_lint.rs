@@ -156,7 +156,8 @@
 //! - `shared-folder`: two tests of a file that use one folder under the system temporary folder,
 //!   when one of them removes it ([`shared_process`]).
 //! - `shared-color`: a unit test that assigns a document color profile or changes Color Settings in
-//!   the process it shares with the crate's other tests ([`shared_process`]).
+//!   the process it shares with the crate's other tests, itself or through a function of its file
+//!   ([`shared_process`]).
 //! - `document-date`: a comparison of two whole documents that `file.new` dates from the clock, which
 //!   differ when a second passes between them ([`document_date`]).
 //! - `export-date`: a comparison of two whole PDF, EPS or AI exports that hold the clock's
@@ -182,6 +183,8 @@
 //!   every command refuses, or to an effect that does not take it ([`command_params`]).
 //!   `cargo xtask command-params` reports each hit of the workspace, and the parameters that the code
 //!   of a command reads and its text does not list ([`command_reads`]).
+//! - `unread-params`: a command of the engine whose params text cannot be read, so no parameter given to
+//!   it is checked ([`unread_params`]). `cargo xtask command-params` reports each hit of the workspace.
 //! - `unknown-command`: a command run by an id that no command has, when the run has to succeed or its
 //!   refusal is dropped ([`unknown_command`]). `cargo xtask command-params` reports each hit of the
 //!   workspace.
@@ -269,9 +272,18 @@
 //! - `uncut-outline`: a tool or a command that takes the outline of a path without the clipping masks
 //!   around it ([`uncut_outline`]).
 //!
-//! One more rule reads code that ships, for memory:
+//! `clamped-param` also reads code that ships: a command param outside its range that is moved into it,
+//! so the command does something other than it was asked and gives no error ([`clamped_param`]).
+//!
+//! Two more rules read code that ships, for memory:
 //! - `copied-file`: all the bytes of a `&[u8]` parameter or of a `bytes` field, copied into a new `Arc`, a
 //!   dialog's file or, with `.into()`, another type that shares them ([`copied_file`]).
+//! - `kept-renderer`: a renderer in a `static` that is no `KeptRenderer`, so it keeps the objects of
+//!   documents that are closed ([`kept_renderer`]).
+//!
+//! `cleared-cache` also reads code that ships, for work that every frame repeats: a cache of textures that is
+//! emptied when it is full, so a window with more pictures than its limit makes them all again
+//! ([`cleared_cache`]).
 //!
 //! One rule reads code that ships, for a panic that only a busy system shows:
 //! - `thread-spawn`: a thread started with `std::thread::spawn` or `Scope::spawn`, which panic when the
@@ -279,6 +291,13 @@
 //!
 //! `dropped-refusal` also reads code that ships: a click in the desktop app that drops the error of the
 //! command it runs, so nothing tells the user why no dialog opens ([`dropped_refusal`]).
+//!
+//! Two more rules read the dialogs and panels that ship: `unchecked-row`, a dialog row that the app draws and that
+//! keeps any value set from outside ([`unchecked_row`]), and `dropped-range`, a number field whose range message or
+//! unread text the code drops ([`dropped_range`]).
+//!
+//! `ignored-type` also reads code that ships: a command param of another type that counts as left out,
+//! so the command runs with its default and gives no error ([`ignored_type`]).
 //!
 //! `random-source` also reads code that ships: a key, a salt, a token or a hash made from the time or the
 //! process id, and a read of the system's random numbers whose error is dropped ([`random_source`]).
@@ -295,9 +314,28 @@
 //! `param-in-edit` also reads code that ships: a param that can refuse a command after its edit has ended
 //! the typing in progress ([`param_in_edit`]).
 //!
-//! One rule reads all the code at every run, and fails on every hit:
+//! `foreign-href` also reads code that ships: the link of an XML element read as the first `href` in any
+//! namespace, so an `xlink:href` before a plain `href` wins ([`foreign_href`]).
+//!
+//! `english-label` also reads code that ships: a menu or a radio row of the interface that shows the English
+//! `label()` of its choices without `tl!` ([`english_label`]).
+//!
+//! These rules find code that the compiler or Clippy refuses in a build that is not made before a push:
+//! - `complex-type`: a type that Clippy's `type_complexity` refuses ([`complex_type`]).
+//! - `fixed-chunks`: `chunks_exact(4)`, which Clippy's `chunks_exact_to_as_chunks` refuses
+//!   ([`fixed_chunks`]).
+//! - `test-only-fn`: a `pub(crate)` function that only test code still uses, which is dead code in the build
+//!   without the tests ([`test_only_fn`]).
+//! - `missing-param`: a command run in a test without a parameter that it needs ([`missing_param`]).
+//!   `cargo xtask command-params` reports each hit of the workspace.
+//! - `missing-field`: a struct or a variant written without a field that the change or the main branch adds
+//!   to it ([`missing_field`]). `--all` has no base and leaves this rule out.
+//!
+//! Two rules read all the code at every run, and fail on every hit:
 //! - `shared-method`: code that does by itself what a shared method does, from a table of the methods, the
 //!   calls that go around each one and the functions that keep such a call ([`shared_method`]).
+//! - `unloaded-file`: a source file that no `mod` and no target of a package loads, so nothing builds it
+//!   ([`loaded`]).
 //!
 //! Each run also checks the file formats and the code that opens files as a whole, whatever changed: which
 //! of them read a user's file whole ([`whole_file`]).
@@ -306,10 +344,10 @@
 //! directly with a list, whichever lines a change has ([`direct_files`]).
 //!
 //! Test code is a test file (`tests.rs`, `tests_*.rs`, `*_tests.rs`, a file in a `tests` or
-//! `benches` folder, `crates/testkit`), an item under `#[cfg(test)]` or `#[cfg(all(test, …))]`,
-//! or a test function.
+//! `benches` folder, `crates/testkit` or `crates/testkit-core`), an item under `#[cfg(test)]` or
+//! `#[cfg(all(test, …))]`, or a test function.
 //!
-//! An asserting helper is a function or macro in the crate's test code (or in `crates/testkit`)
+//! An asserting helper is a function or macro in the crate's test code (or in one of those two)
 //! that asserts, panics or calls one that does (every one of that name, when there are several),
 //! or a call whose name starts with `assert`, `check`, `verify`, `ensure` or `expect_`.
 //!
@@ -337,11 +375,14 @@ use std::process::{Command, Stdio};
 mod bare_refusal;
 mod cache_key;
 pub mod catalog_rows;
+mod clamped_param;
+mod cleared_cache;
 mod clock_step;
 mod color_presence;
 mod command_params;
 pub mod command_reads;
 mod command_specs;
+mod complex_type;
 mod copied_file;
 mod copied_message;
 mod counted_rows;
@@ -354,29 +395,38 @@ mod double_borrow;
 mod dropped_frame;
 mod dropped_notes;
 mod dropped_parse;
+mod dropped_range;
 mod dropped_refusal;
 mod effect_params;
 mod empty_maximum;
+mod english_label;
 mod exact_rounding;
 mod export_date;
 mod fill_presence;
 mod fitted_bounds;
 mod fixed_bytes;
+mod fixed_chunks;
 mod flow;
 mod font_scan;
 mod font_skip;
 mod font_version;
+mod foreign_href;
 mod hand_caption;
 mod held_wait;
 pub mod icons;
 mod idle_frame;
+mod ignored_type;
 mod inexact_turn;
+mod kept_renderer;
 mod last_by_name;
 mod link_time;
+mod loaded;
 mod loops;
 mod lost_setting;
 mod memo;
 mod message_borrow;
+mod missing_field;
+mod missing_param;
 mod moved_code;
 mod name_scan;
 mod name_scopes;
@@ -404,15 +454,19 @@ mod shared_test;
 mod silent_cut;
 mod subset;
 mod tag_count;
+mod test_only_fn;
 mod thread_limit;
 mod thread_spawn;
 mod timed_gate;
+mod types;
 mod unbounded_wait;
+mod unchecked_row;
 mod uncut_outline;
 mod unheld_answer;
 mod unknown_command;
 mod unpainted_bounds;
 mod unpainted_stroke;
+mod unread_params;
 mod unseeded_random;
 mod unseen_move;
 mod value_skip;
@@ -505,6 +559,7 @@ pub enum Rule {
     UnseenMove,
     CacheKey,
     UnlistedParam,
+    UnreadParams,
     UnknownCommand,
     SessionFonts,
     BareRefusal,
@@ -518,6 +573,7 @@ pub enum Rule {
     TimedGate,
     FixedBytes,
     DroppedParse,
+    ClampedParam,
     MessageBorrow,
     DoubleBorrow,
     DroppedFrame,
@@ -545,14 +601,27 @@ pub enum Rule {
     UncutOutline,
     UnseededRandom,
     CopiedFile,
+    KeptRenderer,
     ThreadSpawn,
     DroppedRefusal,
+    IgnoredType,
     RandomSource,
+    UncheckedRow,
+    DroppedRange,
     PathSlash,
     LostSetting,
     ParamInEdit,
     DroppedNotes,
+    ForeignHref,
+    EnglishLabel,
+    ClearedCache,
     IdleFrame,
+    ComplexType,
+    FixedChunks,
+    TestOnlyFn,
+    MissingParam,
+    MissingField,
+    UnloadedFile,
 }
 
 impl Rule {
@@ -597,6 +666,7 @@ impl Rule {
         Rule::UnseenMove,
         Rule::CacheKey,
         Rule::UnlistedParam,
+        Rule::UnreadParams,
         Rule::UnknownCommand,
         Rule::SessionFonts,
         Rule::BareRefusal,
@@ -610,6 +680,7 @@ impl Rule {
         Rule::TimedGate,
         Rule::FixedBytes,
         Rule::DroppedParse,
+        Rule::ClampedParam,
         Rule::MessageBorrow,
         Rule::DoubleBorrow,
         Rule::DroppedFrame,
@@ -637,14 +708,27 @@ impl Rule {
         Rule::UncutOutline,
         Rule::UnseededRandom,
         Rule::CopiedFile,
+        Rule::KeptRenderer,
         Rule::ThreadSpawn,
         Rule::DroppedRefusal,
+        Rule::IgnoredType,
         Rule::RandomSource,
+        Rule::UncheckedRow,
+        Rule::DroppedRange,
         Rule::PathSlash,
         Rule::LostSetting,
         Rule::ParamInEdit,
         Rule::DroppedNotes,
+        Rule::ForeignHref,
+        Rule::EnglishLabel,
+        Rule::ClearedCache,
         Rule::IdleFrame,
+        Rule::ComplexType,
+        Rule::FixedChunks,
+        Rule::TestOnlyFn,
+        Rule::MissingParam,
+        Rule::MissingField,
+        Rule::UnloadedFile,
     ];
 
     pub fn id(self) -> &'static str {
@@ -689,6 +773,7 @@ impl Rule {
             Rule::UnseenMove => "unseen-move",
             Rule::CacheKey => "cache-key",
             Rule::UnlistedParam => "unlisted-param",
+            Rule::UnreadParams => "unread-params",
             Rule::UnknownCommand => "unknown-command",
             Rule::SessionFonts => "session-fonts",
             Rule::BareRefusal => "bare-refusal",
@@ -702,6 +787,7 @@ impl Rule {
             Rule::TimedGate => "timed-gate",
             Rule::FixedBytes => "fixed-bytes",
             Rule::DroppedParse => "dropped-parse",
+            Rule::ClampedParam => "clamped-param",
             Rule::MessageBorrow => "message-borrow",
             Rule::DoubleBorrow => "double-borrow",
             Rule::DroppedFrame => "dropped-frame",
@@ -729,14 +815,27 @@ impl Rule {
             Rule::UncutOutline => "uncut-outline",
             Rule::UnseededRandom => "unseeded-random",
             Rule::CopiedFile => "copied-file",
+            Rule::KeptRenderer => "kept-renderer",
             Rule::ThreadSpawn => "thread-spawn",
             Rule::DroppedRefusal => "dropped-refusal",
+            Rule::IgnoredType => "ignored-type",
             Rule::RandomSource => "random-source",
+            Rule::UncheckedRow => "unchecked-row",
+            Rule::DroppedRange => "dropped-range",
             Rule::PathSlash => "path-slash",
             Rule::LostSetting => "lost-setting",
             Rule::ParamInEdit => "param-in-edit",
             Rule::DroppedNotes => "dropped-notes",
+            Rule::ForeignHref => "foreign-href",
+            Rule::EnglishLabel => "english-label",
+            Rule::ClearedCache => "cleared-cache",
             Rule::IdleFrame => "idle-frame",
+            Rule::ComplexType => "complex-type",
+            Rule::FixedChunks => "fixed-chunks",
+            Rule::TestOnlyFn => "test-only-fn",
+            Rule::MissingParam => "missing-param",
+            Rule::MissingField => "missing-field",
+            Rule::UnloadedFile => "unloaded-file",
         }
     }
 
@@ -824,6 +923,9 @@ impl Rule {
             Rule::UnlistedParam => {
                 "use the command that takes the parameter, or the name the params text gives it; when the command reads the parameter, add it to the text"
             }
+            Rule::UnreadParams => {
+                "start the text with the `{…}` of the parameters and each entry in it with a key, and put a note that has a comma between brackets: `{ids? (two or more objects, in any order)}`. The app does not check the parameters of a command whose text cannot be read"
+            }
             Rule::UnknownCommand => {
                 "use the id that a `cmd!(…)` of `crates/engine/src` declares; in a test of the refusal, check the error with `unwrap_err()`"
             }
@@ -854,6 +956,9 @@ impl Rule {
             Rule::FixedBytes => "compute the bound from `size_of`, or compare with what an unchanged copy keeps: a new field changes the count",
             Rule::DroppedParse => {
                 "`unwrap` the parse of each value, after leaving out what is no value by what it is (an empty part, another operator): a value written wrong otherwise disappears"
+            }
+            Rule::ClampedParam => {
+                "read the param with `number_in(p, key, default, (lo, hi), C)?`, or check the number with `in_range(n, key, (lo, hi), C)?`; with only a least value, use `number_at_least(p, key, default, lo, C)?` or `at_least(n, key, lo, C)?`. They give an error for a number outside the range. When the params text says that the nearest end counts, say so in an allow comment"
             }
             Rule::MessageBorrow => {
                 "bind the compared value to a local before the assertion: `assert_eq!` holds the temporary values of its operands until the message is written"
@@ -936,14 +1041,28 @@ impl Rule {
             Rule::CopiedFile => {
                 "take the file as an `&Arc<Vec<u8>>`, share it with `Arc::clone`, and let the callers pass the `Arc` they hold: a copy keeps a large file in memory twice. Store an `Arc<Vec<u8>>` in types that hold the bytes. If the bytes are few, or no caller holds an `Arc`, say so in an allow comment"
             }
+            Rule::KeptRenderer => {
+                "keep it as a `vectorcraft_render::KeptRenderer` in a `thread_local!`: `release_kept_renderers` empties the ones on the interface's \
+                 thread when a document closes, and another thread has to release its own. If it never draws a part of a document, say so in an \
+                 allow comment"
+            }
             Rule::ThreadSpawn => {
                 "start the thread with `std::thread::Builder::new().spawn(…)`, or `.spawn_scoped(scope, …)` in a scope, and handle the error: do the work on this thread, or report that it cannot be done"
+            }
+            Rule::IgnoredType => {
+                "read the param with `text_param`, `trimmed_param`, `number_or`, `switch_or`, `index_opt` or `choice` in the engine, or `opt_text` and `opt_bool` in the interface: they give an error for a value of another type. If the value was checked before, say where in an allow comment"
             }
             Rule::DroppedRefusal => {
                 "run the command with `crate::panels::run_or_report(app, id, params)`, or show the error with `if let Err(e) = … { app.status(e); }`: otherwise the click does nothing and nothing says why"
             }
             Rule::RandomSource => {
                 "take the value from `getrandom::fill` or `getrandom::u64`, and give the caller the error when the system has no random numbers"
+            }
+            Rule::UncheckedRow => {
+                "add `.on_set(rule)`: the rule converts the value that `ui.dialog.set` gives and stores it, or returns `FieldRefusal::Rejects(&value).message(key)`. `dialogs::set_rules` has rules for a number in a range, a whole number, a check box and a list of choices. If OK or the command refuses a wrong value itself, say so in an allow comment"
+            }
+            Rule::DroppedRange => {
+                "keep the whole output of the field: show its `out_of_range` message, as `range_message` in `panels/properties/tool_rows.rs` does, and in a `Param::custom` row call `cx.unparsed(typed.edit.unparsed)`"
             }
             Rule::ParamInEdit => {
                 "read and check the param before the edit, and use the value inside it: the edit ends typing in progress first, so a param refused inside it leaves the typing as an undo step of its own"
@@ -955,7 +1074,28 @@ impl Rule {
             Rule::DroppedNotes => {
                 "read the file with `vectorcraft_format::load_file` and give its `depth_notes` on, in the command's `warnings` or the `read_warnings` of a `Clipboard`. If no art of the file is used, or another command warned already, say so in an allow comment"
             }
+            Rule::ForeignHref => {
+                "take the link from `link` or `link_of` in `crates/svg/src/import/budget.rs`, or look for an `href` whose `namespace()` is `None` first and for the XLink one after it"
+            }
+            Rule::EnglishLabel => {
+                "translate the text where it is shown, as in `Entry::new(mode, tl!(mode.label()))`: the `label()` of a type outside the interface is English. If the names are the same in every language, say so in an allow comment"
+            }
+            Rule::ClearedCache => {
+                "keep the pictures in a `craft_ui::primitives::TextureStore`, or remove only the entries that this frame has not drawn: a window that shows more pictures than the limit makes all of them again on each frame"
+            }
             Rule::IdleFrame => "call `vectorcraft_text::FontDb::global().wait_for_installed()` first: the end of the font scan asks for a frame",
+            Rule::ComplexType => {
+                "give a part of the type a name, with a `type` alias or a struct: Clippy fails the build on a type this complex (`type_complexity`)"
+            }
+            Rule::FixedChunks => {
+                "take the chunks as arrays, and the rest of the slice from `.1` of `as_chunks` where the code reads `remainder()`: Clippy fails the build on a fixed size (`chunks_exact_to_as_chunks`)"
+            }
+            Rule::TestOnlyFn => {
+                "remove the function and test the code that ships in its place, or put `#[cfg(test)]` on it: the build without the tests fails on dead code"
+            }
+            Rule::MissingParam => "give the command the parameter, or check the refusal with `unwrap_err()`",
+            Rule::MissingField => "write the field, after a merge of the main branch when the field is only there",
+            Rule::UnloadedFile => "load the file with a `mod`, or delete it when its code is not needed",
         }
     }
 
@@ -1014,18 +1154,22 @@ impl Hit {
 /// `cfg` predicates each file's module inherits from the `mod` declarations above it, by module the
 /// titles of the collapsible sections with whether each starts open, the parameters that commands and
 /// effects take with the functions of other files that run a command, by crate the limits of a thread
-/// with the functions that work on another one, by crate the messages that a constant holds, and the
-/// crates whose tests give plug-in events no more time than the app does.
+/// with the functions that work on another one, by crate the messages that a constant holds, the
+/// crates whose tests give plug-in events no more time than the app does, and the lints that the
+/// files above a file turn off for it.
 #[derive(Default)]
 pub struct Ctx {
     pub helpers: HashMap<String, HashSet<String>>,
     pub ci_env: HashSet<String>,
     pub module_cfgs: HashMap<String, Vec<String>>,
+    /// Files loaded through an include or a module path override.
+    pub alternate_modules: HashSet<String>,
     pub sections: HashMap<String, HashMap<String, Option<bool>>>,
     pub params: command_params::Known,
     pub threads: thread_limit::Threads,
     pub messages: copied_message::Messages,
     pub short_crates: HashSet<String>,
+    lints_off: loaded::LintsOff,
 }
 
 /// Whether a parent file's changed lines touch a `mod` declaration or `cfg` attribute that `gates`
@@ -1056,8 +1200,10 @@ fn route_gate_changed(
 /// when the lint did not report it at the base: only test builds had the code, in a module file or in an
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
-/// `uncut-outline`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit` and `dropped-notes`, which read the
-/// code that ships too.
+/// `uncut-outline`, `kept-renderer`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit`,
+/// `dropped-notes`, `foreign-href` and `english-label`, and of `cleared-cache` when the function starts to
+/// make textures, which read the code that ships too, and of `unchecked-row` and `dropped-range`, whose
+/// hit is on the row or the field while a later call or statement can lead to it.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
@@ -1068,12 +1214,18 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::RefusedBoolean
             | Rule::UncutOutline
             | Rule::CopiedFile
+            | Rule::KeptRenderer
             | Rule::ThreadSpawn
             | Rule::RandomSource
+            | Rule::UncheckedRow
+            | Rule::DroppedRange
             | Rule::PathSlash
             | Rule::LostSetting
             | Rule::ParamInEdit
             | Rule::DroppedNotes
+            | Rule::ForeignHref
+            | Rule::EnglishLabel
+            | Rule::ClearedCache
             | Rule::IdleFrame
     )
 }
@@ -1103,9 +1255,9 @@ fn was_reported(hit: &Hit, origin: Option<&Origin>, base: &HashMap<String, Optio
     let Some(Origin { path, lines: (first, last), moved }) = origin else { return false };
     let Some(Some(hits)) = base.get(path) else { return true };
     let lines = *first..=*last;
-    // The note names the parameter, of which one line can give several, or the bytes that are copied: a
-    // local can start to borrow another field.
-    let named = matches!(hit.rule, Rule::UnlistedParam | Rule::CopiedFile);
+    // The note names the parameter, of which one line can give several, the command, of which one use of a
+    // macro can declare several, or the bytes that are copied: a local can start to borrow another field.
+    let named = matches!(hit.rule, Rule::UnlistedParam | Rule::MissingParam | Rule::UnreadParams | Rule::CopiedFile);
     let same = |h: &Hit| h.rule == hit.rule && (*moved || h.column == hit.column) && (!named || h.note == hit.note);
     // `plugin-time` gives one hit for all the places of a file, which its gates cover.
     let is_there = |h: &Hit| lines.contains(&h.line) || (h.rule == Rule::PluginTime && h.gates.iter().any(|l| lines.contains(l)));
@@ -1134,7 +1286,10 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     let opts = Options::parse(args)?;
     let repo = crate::repo_files(root)?;
     let ci_env = ci_env(root, &repo)?;
-    let files: Vec<String> = repo.into_iter().filter(|p| is_scanned(p)).collect();
+    let files: Vec<String> = repo.iter().filter(|p| is_scanned(p)).cloned().collect();
+    let modules = loaded::Modules::read(root, &repo, &files)?;
+    let lints_off = modules.lints_off();
+    let unloaded = modules.unloaded(&files, &|p| read_small(root, p));
     if opts.all {
         let read_work = cached_read(|p| read_small(root, p));
         let sources = read_all(root, &files)?;
@@ -1144,8 +1299,13 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         let (sections, threads) = (section_name::titles(&sources), thread_limit::threads(&sources));
         let messages = copied_message::messages(&sources, &module_cfgs);
         let short_crates = plugin_time::short_crates(&files.iter().map(|p| crate_of(p)).collect::<BTreeSet<_>>(), &read_work);
-        let ctx = Ctx { helpers: asserting_helpers(&sources), ci_env, module_cfgs, sections, params, threads, messages, short_crates };
-        let hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
+        let alternate_modules = alternate_modules(&overrides, sources.iter().map(|(p, s)| (p.as_str(), s.as_str())));
+        let helpers = asserting_helpers(&sources);
+        let ctx = Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, lints_off };
+        let mut hits: Vec<Hit> = parallel::map(&sources, |(p, s)| lint_file(p, s, &ctx)).into_iter().flatten().collect();
+        hits.extend(test_only_fn::all(&sources, &ctx.module_cfgs, &ctx.lints_off));
+        hits.extend(unloaded);
+        hits.sort();
         print!("{}", report(&hits, sources.len()));
         let repo = crate::repo_files(root)?;
         for checked in [unseeded_random::check(root, &repo), whole_file::check(root, &repo), direct_files::check(root, &repo)] {
@@ -1164,7 +1324,12 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     direct_files::check(root, &repo)?;
     let shared = shared_method::check(root, &files);
     let base = resolve_base(root, opts.base)?;
-    let found = hits_since(root, &base, &files, ci_env)?;
+    let mut found = hits_since(root, &base, &files, ci_env, &lints_off)?;
+    // These also read files that the change does not have.
+    found.counted.extend(test_only_fn::since(root, &base, &files, &lints_off)?);
+    found.counted.extend(missing_field::since(root, &base)?);
+    found.counted.extend(unloaded);
+    found.counted.sort();
     match (shared, finish(&found.counted, found.older, found.files, &base)) {
         (Err(shared), Err(changed)) => Err(format!("{shared}\n{changed}")),
         (shared, changed) => shared.and(changed),
@@ -1182,8 +1347,8 @@ struct Since {
 }
 
 /// The hits in `root` that the change since `base` brings in. `files` are the scanned files of the
-/// work tree.
-fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>) -> Result<Since, String> {
+/// work tree, and `lints_off` the lints that the files above each one turn off now.
+fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>, lints_off: &loaded::LintsOff) -> Result<Since, String> {
     let read_work = cached_read(|p| read_small(root, p));
     let diff = line_diff(root, base)?;
     let hunks = moved_code::Hunks::by_file(&diff);
@@ -1204,7 +1369,7 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     // The changed lines without the code that moved, which counts when the lint did not report it at
     // its old place, as do the lines next to a place that code has left.
     let edited = changed_in(root, &diff, &read_verbatim, &|p, line| moves.is_gone(p, line));
-    let crates: BTreeSet<String> = changed.keys().map(|p| crate_of(p)).chain([TESTKIT.to_owned()]).collect();
+    let crates: BTreeSet<String> = changed.keys().map(|p| crate_of(p)).chain(TESTKITS.map(str::to_owned)).collect();
     let engine_tests = crates.iter().any(|c| c.starts_with(ENGINE_TEST_CRATES));
     let interface_tests = crates.iter().any(|c| c.starts_with(INTERFACE_TEST_CRATES));
     let shared = |p: &str| (engine_tests && is_engine_test_helper(p)) || (interface_tests && crate_of(p) == INTERFACE_CRATE);
@@ -1247,7 +1412,9 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     let (sections, threads) = (section_name::titles(&beside), thread_limit::threads(&beside));
     let messages = copied_message::messages(&beside, &self::module_cfgs(&copied_message::holders(&beside), &read_work, &overrides));
     let short_crates = plugin_time::short_crates(&gated.iter().map(|p| crate_of(p)).collect::<BTreeSet<_>>(), &read_work);
-    let ctx = Ctx { helpers: asserting_helpers(&beside), ci_env, module_cfgs, sections, params, threads, messages, short_crates };
+    let alternate_modules = discover_alternate_modules(root, None, &read_work, &overrides);
+    let (helpers, lints_off) = (asserting_helpers(&beside), lints_off.clone());
+    let ctx = Ctx { helpers, ci_env, module_cfgs, alternate_modules, sections, params, threads, messages, short_crates, lints_off };
     // The gates the parent declarations gave at the base: a parent edit counts against a child's
     // test when it becomes newly off, moves from report-only to failing, or gains a `plugin-time` hit.
     // The files that code moved out of can be gone from the work tree.
@@ -1259,7 +1426,9 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
         helpers: ctx.helpers.clone(),
         ci_env: ctx.ci_env.clone(),
         module_cfgs: base_cfgs,
+        alternate_modules: discover_alternate_modules(root, Some(base), &read_base, &base_overrides),
         short_crates: plugin_time::short_crates(&base_crates, &read_base),
+        lints_off: ctx.lints_off.clone(),
         ..Ctx::default()
     };
     // The base's `never-run` hits on the file as it was at the base (the current source when the
@@ -1339,7 +1508,7 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     let old_text = |path: &str| if changed.contains_key(path) { read_verbatim(path) } else { read_work(path) };
     let with_texts =
         |paths: BTreeSet<&String>| -> Vec<(String, String)> { paths.into_iter().filter_map(|path| Some((path.clone(), old_text(path)?))).collect() };
-    let params = if asked.iter().any(|(_, hit)| hit.rule == Rule::UnlistedParam) {
+    let params = if asked.iter().any(|(_, hit)| matches!(hit.rule, Rule::UnlistedParam | Rule::MissingParam)) {
         let gone = changed.keys().filter(|p| command_specs::declares(p) || effect_params::declares(p));
         let asking = asked.iter().filter_map(|(origin, _)| Some(&origin.as_ref()?.path)).collect();
         command_params::Known::of(&with_texts(declaring.iter().chain(gone).collect()), &with_texts(asking), &old_text)
@@ -1349,9 +1518,9 @@ fn hits_since(root: &Path, base: &str, files: &[String], ci_env: HashSet<String>
     let base_ctx = if asked.iter().all(|(_, hit)| counts_unchanged(hit) || hit.rule == Rule::NeverRun) {
         base_ctx
     } else {
-        // Only the crates that a hit was in, the test kit and the helpers that every engine test can call.
+        // Only the crates that a hit was in, the test kits and the helpers that every engine test can call.
         let crates: BTreeSet<String> =
-            asked.iter().filter_map(|(origin, _)| Some(crate_of(&origin.as_ref()?.path))).chain([TESTKIT.to_owned()]).collect();
+            asked.iter().filter_map(|(origin, _)| Some(crate_of(&origin.as_ref()?.path))).chain(TESTKITS.map(str::to_owned)).collect();
         let is_read = |path: &str| crates.contains(&crate_of(path)) || is_engine_test_helper(path);
         let kept = beside.into_iter().filter(|(path, _)| is_read(path) && !changed.contains_key(path));
         let before = changed.keys().filter(|path| is_read(path)).filter_map(|path| Some((path.clone(), read_verbatim(path)?)));
@@ -1421,11 +1590,20 @@ fn inline_module_blocks(m: &[u8], at: usize) -> Vec<(usize, &[u8])> {
 }
 
 fn inline_module_name(before_brace: &[u8]) -> Option<&[u8]> {
+    inline_module_head(before_brace).map(|(_, name)| name)
+}
+
+/// The offset of `mod` and the module name without a raw identifier prefix.
+fn inline_module_head(before_brace: &[u8]) -> Option<(usize, &[u8])> {
     let head = before_brace.trim_ascii_end();
-    let n = head.iter().rev().take_while(|&&c| is_ident(c)).count();
-    let (before, name) = head.split_at(head.len() - n);
+    let mut start = head.len();
+    while let Some(c) = char_before(head, start).filter(|&c| ident_char(c)) {
+        start -= c.len_utf8();
+    }
+    let (before, name) = head.split_at(start);
+    let before = before.strip_suffix(b"r#").unwrap_or(before);
     let before = before.trim_ascii_end().strip_suffix(b"mod")?;
-    (n > 0 && !before.last().copied().is_some_and(is_ident)).then_some(name)
+    (!name.is_empty() && !char_before(before, before.len()).is_some_and(ident_char)).then_some((before.len(), name))
 }
 
 /// Changes of the innermost inline module across the masked file, in source order.
@@ -1719,6 +1897,20 @@ fn base_texts(root: &Path, rev: &str, paths: &[&str], sizes: &HashMap<String, u6
     Some(texts)
 }
 
+/// The text of each of `paths` in the tree at `rev` ([`base_texts`]), without the files that are missing
+/// there or larger than [`MAX_FILE`].
+fn texts_at(root: &Path, rev: &str, paths: &[String]) -> Result<HashMap<String, String>, String> {
+    let paths: Vec<&str> = paths.iter().map(String::as_str).filter(|path| !path.contains('\n')).collect();
+    let texts = || {
+        let sizes = cat_file(root, "--batch-check=%(objectsize)", rev, &paths)?;
+        let sizes = String::from_utf8_lossy(&sizes);
+        // A missing file has another text in place of its size.
+        let sizes = paths.iter().zip(sizes.lines()).filter_map(|(path, size)| Some(((*path).to_owned(), size.parse().ok()?))).collect();
+        base_texts(root, rev, &paths, &sizes, MAX_FILE)
+    };
+    texts().ok_or_else(|| format!("test-lint: cannot read files at {rev}"))
+}
+
 /// What `git cat-file` with the option `batch` prints for `paths` in the tree at `rev`, or `None`
 /// when it fails. Each request is one line, so no path can hold a line break.
 fn cat_file(root: &Path, batch: &str, rev: &str, paths: &[&str]) -> Option<Vec<u8>> {
@@ -1811,6 +2003,14 @@ fn changed_lines(root: &Path, base: &str) -> Result<BTreeMap<String, Option<BTre
 fn untracked(root: &Path) -> Result<Vec<String>, String> {
     let list = git(root, &["ls-files", "-z", "--others", "--exclude-standard", "--", "*.rs"])?;
     Ok(list.split('\0').filter(|p| !p.is_empty()).map(str::to_owned).collect())
+}
+
+/// The scanned files that differ between `base` and the work tree, with the untracked ones and the ones that
+/// are gone.
+fn changed_files(root: &Path, base: &str) -> Result<BTreeSet<String>, String> {
+    let list = git(root, &["diff", "--name-only", "-z", "--no-renames", base, "--", "*.rs"])?;
+    let tracked = list.split('\0').map(str::to_owned);
+    Ok(tracked.chain(untracked(root)?).filter(|path| is_scanned(path)).collect())
 }
 
 /// The files and lines that `diff`, a [`line_diff`], changes ([`parse_diff_with`]). `read_base` gives
@@ -3265,7 +3465,7 @@ fn checks_itself(m: &[u8], from: usize, to: usize) -> bool {
 }
 
 /// `tests.rs`, `tests_*.rs`, `*_tests.rs`, files in a `tests` or `benches` folder,
-/// `crates/testkit`, the engine's test crates with their helpers ([`ENGINE_TEST_CRATES`]), and the
+/// the [`TESTKITS`], the engine's test crates with their helpers ([`ENGINE_TEST_CRATES`]), and the
 /// interface's test crates and harness ([`INTERFACE_TEST_CRATES`], [`INTERFACE_HARNESS`]).
 fn is_test_file(path: &str) -> bool {
     let mut parts = path.split('/').rev();
@@ -3274,7 +3474,7 @@ fn is_test_file(path: &str) -> bool {
         || file.starts_with("tests_")
         || file.ends_with("_tests.rs")
         || parts.any(|d| d == "tests" || d == "benches")
-        || path.starts_with("crates/testkit/")
+        || TESTKITS.contains(&crate_of(path).as_str())
         || path.starts_with(ENGINE_TEST_CRATES)
         || path.starts_with(INTERFACE_HARNESS)
         || path.starts_with(INTERFACE_TEST_CRATES)
@@ -3345,7 +3545,7 @@ fn in_regions(regions: &[(usize, usize)], pos: usize) -> bool {
 type Def = (String, bool, Vec<String>);
 
 /// For each crate of `files` ([`crate_of`]), the names of the functions and macros in its test
-/// code, or in `crates/testkit`'s, that assert, panic or call one that does. Each file of `files`
+/// code, or in the [`TESTKITS`]', that assert, panic or call one that does. Each file of `files`
 /// also gets an entry under its path ([`helpers_for`]): a call in a top-level test reaches the
 /// function of that name the file defines only when all its definitions are at the file's top
 /// level and the file does not call that name with a path. Other names keep the crate's verdict.
@@ -3402,15 +3602,18 @@ pub fn asserting_helpers(files: &[(String, String)]) -> HashMap<String, HashSet<
         defs.entry(crate_of(path)).or_default().extend(own.iter().cloned());
     }
     // `wait_until` panics when a wait takes too long, which checks nothing about the result.
-    let mut testkit = defs.get(TESTKIT).cloned().unwrap_or_default();
-    testkit.retain(|(name, ..)| name != "wait_until");
+    let testkits = TESTKITS.map(|kit| {
+        let mut own = defs.get(kit).cloned().unwrap_or_default();
+        own.retain(|(name, ..)| name != "wait_until");
+        (kit, own)
+    });
     let engine = defs.get(ENGINE_TEST_SUPPORT).cloned().unwrap_or_default();
     let harness: Vec<Def> =
         by_file.iter().filter(|(path, ..)| path.starts_with(INTERFACE_HARNESS)).flat_map(|(_, own, _)| own.iter().cloned()).collect();
     let mut out: HashMap<String, HashSet<String>> = defs
         .iter()
         .map(|(krate, own)| {
-            let testkit = if krate == TESTKIT { &[][..] } else { &testkit[..] };
+            let testkit = testkits.iter().filter(|(kit, _)| kit != krate).flat_map(|(_, defs)| defs);
             let shared = match krate.as_str() {
                 k if k.starts_with(INTERFACE_TEST_CRATES) => &harness[..],
                 k if k.starts_with(ENGINE_TEST_CRATES) => &engine[..],
@@ -3510,8 +3713,9 @@ fn brace_depths(m: &[u8]) -> Vec<usize> {
         .collect()
 }
 
-/// The crate whose test helpers every crate can call.
-const TESTKIT: &str = "crates/testkit";
+/// The crates whose test helpers every crate can call: those that work on a session, and those that
+/// do not need the engine.
+const TESTKITS: [&str; 2] = ["crates/testkit", "crates/testkit-core"];
 
 /// The start of the paths of the crates that hold only the engine's tests
 /// (`crates/engine-tests-*`) and of the crate with the helpers they share
@@ -3633,6 +3837,7 @@ fn definition(m: &[u8], at: usize) -> Option<Def> {
 /// The source, its masked copy and its tests.
 struct File<'a> {
     path: &'a str,
+    alternate_module: bool,
     src: &'a [u8],
     m: Vec<u8>,
     /// The brace depth before each byte of [`File::m`] ([`brace_depths`]).
@@ -3656,7 +3861,7 @@ impl<'a> File<'a> {
         let regions = test_regions(path, &m, &tests);
         let exec = executed(&m, &tests);
         let cfgs = cfg_spans(&m, src.as_bytes());
-        File { path, src: src.as_bytes(), m, depths, exec, lines: Lines::new(src), tests, regions, cfgs }
+        File { path, alternate_module: false, src: src.as_bytes(), m, depths, exec, lines: Lines::new(src), tests, regions, cfgs }
     }
 
     fn hit(&self, at: usize, rule: Rule, test: &str, note: String) -> Hit {
@@ -3691,7 +3896,12 @@ impl<'a> File<'a> {
 
 /// Every hit in one file, exemptions applied.
 pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
-    let file = File::new(path, src);
+    let mut file = File::new(path, src);
+    file.alternate_module = ctx.alternate_modules.contains(path)
+        || path.match_indices('/').any(|(end, _)| {
+            let dir = &path[..end];
+            ctx.alternate_modules.contains(&format!("{dir}.rs")) || ctx.alternate_modules.contains(&format!("{dir}/mod.rs"))
+        });
     let allows = allows(src, &file.m);
     let mut hits: Vec<Hit> = file.tests.iter().flat_map(|t| test_hits(&file, t, ctx)).collect();
     hits.extend(ignore_hits(&file));
@@ -3719,6 +3929,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(unseen_move::hits(&file));
     hits.extend(cache_key::hits(&file));
     hits.extend(command_params::hits(&file, &ctx.params));
+    hits.extend(unread_params::hits(&file));
     hits.extend(session_fonts::hits(&file));
     hits.extend(bare_refusal::hits(&file));
     hits.extend(set_compare::hits(&file));
@@ -3731,6 +3942,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(timed_gate::hits(&file));
     hits.extend(fixed_bytes::hits(&file));
     hits.extend(dropped_parse::hits(&file));
+    hits.extend(clamped_param::hits(&file, inherited_cfgs));
     hits.extend(message_borrow::hits(&file));
     hits.extend(double_borrow::hits(&file));
     hits.extend(dropped_frame::hits(&file));
@@ -3758,14 +3970,23 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(uncut_outline::hits(&file, inherited_cfgs));
     hits.extend(unseeded_random::hits(&file, inherited_cfgs));
     hits.extend(copied_file::hits(&file, inherited_cfgs));
+    hits.extend(kept_renderer::hits(&file, inherited_cfgs));
     hits.extend(thread_spawn::hits(&file, inherited_cfgs));
     hits.extend(dropped_refusal::hits(&file, inherited_cfgs));
+    hits.extend(ignored_type::hits(&file, inherited_cfgs));
     hits.extend(random_source::hits(&file, inherited_cfgs));
+    hits.extend(unchecked_row::hits(&file, inherited_cfgs));
+    hits.extend(dropped_range::hits(&file, inherited_cfgs));
     hits.extend(path_slash::hits(&file, inherited_cfgs));
     hits.extend(lost_setting::hits(&file, inherited_cfgs));
     hits.extend(dropped_notes::hits(&file, inherited_cfgs));
+    hits.extend(foreign_href::hits(&file, inherited_cfgs));
     hits.extend(param_in_edit::hits(&file, inherited_cfgs));
+    hits.extend(english_label::hits(&file, inherited_cfgs));
+    hits.extend(cleared_cache::hits(&file, inherited_cfgs));
     hits.extend(idle_frame::hits(&file));
+    hits.extend(complex_type::hits(&file, &ctx.lints_off));
+    hits.extend(fixed_chunks::hits(&file));
     hits.retain(|h| {
         let first = if h.rule == Rule::AllUnguarded { h.line } else { h.first };
         !is_allowed(&allows, h.rule, first, h.line)
@@ -16302,40 +16523,34 @@ fn declared_cfgs(src: &str, parent: &str, want: &Loaded, owns_dir: bool, via: Vi
     let (m, lines) = (read.m.as_slice(), &read.lines);
     let (dir, file) = parent.rsplit_once('/').unwrap_or(("", parent));
     let mod_rs = owns_dir || owns_its_dir(parent);
-    let mut default_dir = if mod_rs { dir.to_owned() } else { join_path(dir, file.strip_suffix(".rs").unwrap_or(file)) };
-    for seg in want.chain {
-        default_dir = join_path(&default_dir, seg);
-    }
     let (mut each, mut at_lines) = (vec![], vec![]);
-    for at in words(m, b"mod", 0, m.len()) {
+    // Each declaration that can load `want`, once for each directory that the inline modules around it start in.
+    let declarations = words(m, b"mod", 0, m.len()).into_iter().flat_map(|at| {
         let start = skip_ws(m, at + 3);
         let end = start + m[start..].iter().take_while(|&&c| is_ident(c)).count();
         if end == start || m.get(skip_ws(m, end)) != Some(&b';') {
-            continue;
+            return vec![];
         }
         let item = m[..at].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
+        let is_named = &m[start..end] == want.name.as_bytes();
         // A declaration of another name loads `want` only through a path attribute.
-        if &m[start..end] != want.name.as_bytes() && !contains(&m[item..at], b"path") {
-            continue;
+        if !is_named && !contains(&m[item..at], b"path") {
+            return vec![];
         }
-        // The conditions under which the inline modules around the declaration resolve to `want.chain`.
-        let mut via_chain: Vec<Vec<String>> =
-            inline_routes(m, src.as_bytes(), at).into_iter().filter(|(c, _)| c == want.chain).map(|(_, k)| k).collect();
-        let inline_cond = match via_chain.len() {
-            0 => continue,
-            1 => via_chain.pop().filter(|k| !k.is_empty()).map(|k| format!("all({})", k.join(","))),
-            _ => Some(format!("any({})", via_chain.iter().map(|k| format!("all({})", k.join(","))).collect::<Vec<_>>().join(","))),
-        };
+        inline_conds(m, src.as_bytes(), at, want.chain).into_iter().map(|(route, cond)| (at, item, is_named, route, cond)).collect::<Vec<_>>()
+    });
+    for (at, item, is_named, inline, inline_cond) in declarations {
         // A `cfg_attr` override loads its path where its condition holds, and the default (or a
         // plain `#[path]`) elsewhere.
         let conditional = cfg_attr_paths(m, src.as_bytes(), item, at);
-        let overrides_here = |rel: &str| override_path(dir, file, mod_rs, want.chain, rel) == want.path;
+        let (path_dir, name_dir) = (inline.path_dir(dir, file, mod_rs), inline.name_dir(dir, file, mod_rs));
+        let overrides_here = |rel: &str| join_path(&path_dir, rel) == want.path;
         let fallback = match path_attr(m, src.as_bytes(), item, at) {
             Some(rel) => via != Via::Named && overrides_here(&rel),
             None => {
                 via != Via::Path
-                    && &m[start..end] == want.name.as_bytes()
-                    && [format!("{}.rs", want.name), format!("{}/mod.rs", want.name)].iter().any(|rel| join_path(&default_dir, rel) == want.path)
+                    && is_named
+                    && [format!("{}.rs", want.name), format!("{}/mod.rs", want.name)].iter().any(|rel| join_path(&name_dir, rel) == want.path)
             }
         };
         let selected: Vec<&str> = conditional.iter().filter(|(_, rel)| via != Via::Named && overrides_here(rel)).map(|(c, _)| c.as_str()).collect();
@@ -16377,18 +16592,24 @@ fn declared_cfgs(src: &str, parent: &str, want: &Loaded, owns_dir: bool, via: Vi
     Some((preds, at_lines))
 }
 
-/// The file a `#[path = "<rel>"]` declaration in the file `dir/file` loads. Outside inline modules
-/// `rel` is relative to the file's directory; inside them (`chain`, outermost first), to the inline
-/// modules' directory under the file's module.
-fn override_path(dir: &str, file: &str, mod_rs: bool, chain: &[String], rel: &str) -> String {
-    let mut base = dir.to_owned();
-    if !chain.is_empty() && !mod_rs {
-        base = join_path(&base, file.strip_suffix(".rs").unwrap_or(file));
+/// The routes on which the inline modules around `at` resolve to `chain`: one for each place where they start,
+/// with the condition under which one of its routes holds.
+fn inline_conds(m: &[u8], src: &[u8], at: usize, chain: &[String]) -> Vec<(InlineRoute, Option<String>)> {
+    let mut found: Vec<(InlineRoute, Vec<String>)> = vec![];
+    for route in inline_routes(m, src, at).into_iter().filter(|route| route.chain == chain) {
+        let cond = if route.conds.is_empty() { String::new() } else { format!("all({})", route.conds.join(",")) };
+        match found.iter_mut().find(|(known, _)| known.start == route.start) {
+            Some((_, conds)) => conds.push(cond),
+            None => found.push((route, vec![cond])),
+        }
     }
-    for seg in chain {
-        base = join_path(&base, seg);
-    }
-    join_path(&base, rel)
+    let joined = |conds: Vec<String>| match conds.as_slice() {
+        // A route without a condition always holds.
+        conds if conds.iter().any(String::is_empty) => None,
+        [cond] => Some(cond.clone()),
+        conds => Some(format!("any({})", conds.join(","))),
+    };
+    found.into_iter().map(|(route, conds)| (route, joined(conds))).collect()
 }
 
 /// The files that `#[path]` declarations in `src`, the file `parent`, load, each with the inline
@@ -16407,10 +16628,10 @@ fn path_children(src: &str, parent: &str) -> Vec<(String, Vec<String>)> {
         let item = m[..at].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
         let rels =
             path_attr(&m, src.as_bytes(), item, at).into_iter().chain(cfg_attr_paths(&m, src.as_bytes(), item, at).into_iter().map(|(_, r)| r));
-        let chains: Vec<Vec<String>> = inline_routes(&m, src.as_bytes(), at).into_iter().map(|(chain, _)| chain).collect();
+        let routes = inline_routes(&m, src.as_bytes(), at);
         for rel in rels {
-            for chain in &chains {
-                out.push((override_path(dir, file, mod_rs, chain, &rel), chain.clone()));
+            for route in &routes {
+                out.push((join_path(&route.path_dir(dir, file, mod_rs), &rel), route.chain.clone()));
             }
         }
     }
@@ -16420,6 +16641,40 @@ fn path_children(src: &str, parent: &str) -> Vec<(String, Vec<String>)> {
 /// The files that load a module file through `#[path]`, keyed by the file they load: a sibling such
 /// as `graphics.rs` loading `tests_graphics.rs` is not among the files [`module_parent`] names.
 type Overrides = HashMap<String, Vec<(String, Vec<String>)>>;
+
+fn discover_alternate_modules(root: &Path, base: Option<&str>, read: &dyn Fn(&str) -> Option<String>, overrides: &Overrides) -> HashSet<String> {
+    let listing = match base {
+        Some(base) => git(root, &["grep", "-z", "-l", "-w", "include", base, "--", "*.rs"]),
+        None => git(root, &["grep", "-z", "--untracked", "-l", "-w", "include", "--", "*.rs"]),
+    }
+    .unwrap_or_default();
+    let sources = listed_sources(&listing, base, read);
+    alternate_modules(overrides, sources.iter().map(|(path, src)| (path.as_str(), src.as_str())))
+}
+
+fn alternate_modules<'a>(overrides: &Overrides, sources: impl IntoIterator<Item = (&'a str, &'a str)>) -> HashSet<String> {
+    let mut alternate: HashSet<String> = overrides.keys().cloned().collect();
+    for (path, src) in sources {
+        if !src.contains("include") {
+            continue;
+        }
+        let dir = path.rsplit_once('/').map_or("", |(dir, _)| dir);
+        let m = mask(src);
+        for at in words(&m, b"include", 0, m.len()) {
+            let bang = skip_ws(&m, at + "include".len());
+            if m.get(bang) != Some(&b'!') {
+                continue;
+            }
+            let open = skip_ws(&m, bang + 1);
+            if let Some(close) = matching(&m, open)
+                && let Some(literal) = whole_literal(src[open + 1..close].trim().trim_end_matches(',').trim_end())
+            {
+                alternate.insert(join_path(dir, &unescape(&literal[1..literal.len() - 1])));
+            }
+        }
+    }
+    alternate
+}
 
 /// Find the files carrying `#[path]` in the work tree or at `base`, then read that tree's sources.
 fn discover_path_overrides(root: &Path, base: Option<&str>, read: &dyn Fn(&str) -> Option<String>) -> Overrides {
@@ -16434,9 +16689,13 @@ fn discover_path_overrides(root: &Path, base: Option<&str>, read: &dyn Fn(&str) 
 
 /// Read paths from `git grep -z -l` (NUL-separated), removing the revision prefix for a base-tree listing.
 fn listed_path_overrides(list: &str, base: Option<&str>, read: &dyn Fn(&str) -> Option<String>) -> Overrides {
+    let sources = listed_sources(list, base, read);
+    path_overrides(sources.iter().map(|(p, s)| (p.as_str(), s.as_str())))
+}
+
+fn listed_sources(list: &str, base: Option<&str>, read: &dyn Fn(&str) -> Option<String>) -> Vec<(String, String)> {
     let prefix = base.map(|b| format!("{b}:"));
-    let sources: Vec<(String, String)> = list
-        .split('\0')
+    list.split('\0')
         .filter(|p| !p.is_empty())
         .filter_map(|p| match &prefix {
             Some(prefix) => p.strip_prefix(prefix),
@@ -16444,8 +16703,7 @@ fn listed_path_overrides(list: &str, base: Option<&str>, read: &dyn Fn(&str) -> 
         })
         .filter(|p| is_scanned(p))
         .filter_map(|p| read(p).map(|s| (p.to_owned(), s)))
-        .collect();
-    path_overrides(sources.iter().map(|(p, s)| (p.as_str(), s.as_str())))
+        .collect()
 }
 
 /// [`Overrides`] for the files `sources`, as `(path, source)` pairs.
@@ -16544,13 +16802,14 @@ fn cfg_attr_path_args(text: &str, outer: Option<&str>) -> Vec<(String, String)> 
     out
 }
 
-/// `rel` joined to the directory `base`, with `.` and `..` resolved.
+/// `rel` joined to the directory `base`, with `.` and `..` resolved. A `..` that leaves `base` stays, for a
+/// directory that is joined to another one later.
 fn join_path(base: &str, rel: &str) -> String {
     let mut parts: Vec<&str> = base.split('/').filter(|s| !s.is_empty()).collect();
     for seg in rel.split('/') {
         match seg {
             "" | "." => {}
-            ".." => {
+            ".." if parts.last().is_some_and(|last| *last != "..") => {
                 parts.pop();
             }
             s => parts.push(s),
@@ -16559,15 +16818,54 @@ fn join_path(base: &str, rel: &str) -> String {
     parts.join("/")
 }
 
-/// The directory segments of the inline `mod <name> { … }` blocks around `at` in the masked text
-/// `m` (`src` unmasked), outermost first. A `mod x;` inside them loads a file under their directory
-/// instead of a sibling file. A block's directory is its name, or the value of a `#[path]` on it
+/// Where the directory of an [`InlineRoute`] starts.
+#[derive(Clone, Copy, Default, PartialEq)]
+enum InlineStart {
+    /// No inline module is around the declaration.
+    #[default]
+    None,
+    /// The outermost module has the directory of its name, in the folder named after the file.
+    Name,
+    /// The outermost module has a `#[path]`, which is relative to the directory of the file.
+    Path,
+}
+
+/// A directory that the inline modules around a declaration resolve to.
+#[derive(Default)]
+struct InlineRoute {
+    start: InlineStart,
+    /// The segments of the directory, outermost first.
+    chain: Vec<String>,
+    /// The conditions that the route needs.
+    conds: Vec<String>,
+}
+
+impl InlineRoute {
+    /// The directory that a `#[path]` on a declaration in the file `dir/file` is relative to. `mod_rs` says that
+    /// the file declares its modules in its own directory.
+    fn path_dir(&self, dir: &str, file: &str, mod_rs: bool) -> String {
+        self.dir(dir, file, mod_rs || self.start != InlineStart::Name)
+    }
+
+    /// The directory of the module that a declaration without a `#[path]` loads, as in [`Self::path_dir`].
+    fn name_dir(&self, dir: &str, file: &str, mod_rs: bool) -> String {
+        self.dir(dir, file, mod_rs || self.start == InlineStart::Path)
+    }
+
+    fn dir(&self, dir: &str, file: &str, is_beside: bool) -> String {
+        let base = if is_beside { dir.to_owned() } else { join_path(dir, file.strip_suffix(".rs").unwrap_or(file)) };
+        self.chain.iter().fold(base, |base, seg| join_path(&base, seg))
+    }
+}
+
+/// The directories of the inline `mod <name> { … }` blocks around `at` in the masked text `m` (`src`
+/// unmasked). A `mod x;` inside them loads a file under their directory instead of a sibling file. A
+/// block's directory is its name, or the value of a `#[path]` on it
 /// (`#[path = "platform_impl"] mod platform { mod child; }` loads `platform_impl/child.rs`). A
 /// `#[cfg_attr(<condition>, path = "…")]` on a block gives one route per directory: its path where
-/// the condition holds, and the default elsewhere. Each route comes with the conditions it needs;
-/// at most [`MAX_INLINE_ROUTES`] are kept.
-fn inline_routes(m: &[u8], src: &[u8], at: usize) -> Vec<(Vec<String>, Vec<String>)> {
-    let mut routes: Vec<(String, Vec<String>)> = vec![(String::new(), vec![])];
+/// the condition holds, and the default elsewhere. At most [`MAX_INLINE_ROUTES`] are kept.
+fn inline_routes(m: &[u8], src: &[u8], at: usize) -> Vec<InlineRoute> {
+    let mut routes: Vec<(InlineStart, String, Vec<String>)> = vec![(InlineStart::None, String::new(), vec![])];
     // The braces still open at `at`, outermost first.
     let mut opens = vec![];
     for (i, &c) in m.iter().enumerate().take(at) {
@@ -16580,27 +16878,29 @@ fn inline_routes(m: &[u8], src: &[u8], at: usize) -> Vec<(Vec<String>, Vec<Strin
         }
     }
     for open in opens.into_iter().filter(|&open| matching(m, open).is_some()) {
-        let head = m[..open].trim_ascii_end();
-        let name = head.iter().rev().take_while(|&&c| is_ident(c)).count();
-        let before = head[..head.len() - name].trim_ascii_end();
-        if name == 0 || !before.ends_with(b"mod") || before[..before.len() - 3].last().copied().is_some_and(is_ident) {
-            continue;
-        }
-        let kw = before.len() - 3;
+        let Some((kw, name)) = inline_module_head(&m[..open]) else { continue };
         let item = m[..kw].iter().rposition(|&c| matches!(c, b';' | b'{' | b'}')).map_or(0, |p| p + 1);
-        let seg = path_attr(m, src, item, kw).unwrap_or_else(|| String::from_utf8_lossy(&head[head.len() - name..]).into_owned());
+        let (own, seg) = path_attr(m, src, item, kw)
+            .map_or_else(|| (InlineStart::Name, String::from_utf8_lossy(name).into_owned()), |rel| (InlineStart::Path, rel));
         let conditional = cfg_attr_paths(m, src, item, kw);
-        let mut options: Vec<(String, Vec<String>)> = conditional.iter().map(|(c, rel)| (rel.clone(), vec![c.clone()])).collect();
+        let mut options: Vec<(InlineStart, String, Vec<String>)> =
+            conditional.iter().map(|(c, rel)| (InlineStart::Path, rel.clone(), vec![c.clone()])).collect();
         let fallback =
             (!conditional.is_empty()).then(|| format!("not(any({}))", conditional.iter().map(|(c, _)| c.as_str()).collect::<Vec<_>>().join(",")));
-        options.push((seg, fallback.into_iter().collect()));
+        options.push((own, seg, fallback.into_iter().collect()));
         routes = routes
             .iter()
-            .flat_map(|(dir, conds)| options.iter().map(move |(seg, c)| (join_path(dir, seg), conds.iter().chain(c).cloned().collect())))
+            .flat_map(|(start, dir, conds)| {
+                options.iter().map(move |(own, seg, c)| {
+                    let start = if *start == InlineStart::None { *own } else { *start };
+                    (start, join_path(dir, seg), conds.iter().chain(c).cloned().collect())
+                })
+            })
             .take(MAX_INLINE_ROUTES)
             .collect();
     }
-    routes.into_iter().map(|(dir, conds)| (dir.split('/').filter(|s| !s.is_empty()).map(str::to_owned).collect(), conds)).collect()
+    let chain = |dir: &str| dir.split('/').filter(|s| !s.is_empty()).map(str::to_owned).collect();
+    routes.into_iter().map(|(start, dir, conds)| InlineRoute { start, chain: chain(&dir), conds }).collect()
 }
 
 /// The most routes [`inline_routes`] follows through nested conditional directories.
@@ -16948,6 +17248,7 @@ mod tests {
 
     #[test]
     fn a_direct_length_guard_counts_the_items_each_view_needs() {
+        let hits = |src: &str| only("all-unguarded", src);
         let good = "#[test]\nfn t() {\n    let xs = f();\n    assert_eq!(xs.len(), 3);\n    assert!(xs.iter().all(|x| *x > 0));\n}\n";
         let chunked = good.replace("xs.iter().all(|x| *x > 0)", "xs.as_chunks::<2>().0.iter().all(|[a, b]| a == b)");
         let short_chunks = chunked.replace("assert_eq!(xs.len(), 3);", "assert_eq!(xs.len(), 1);");
@@ -17802,6 +18103,7 @@ mod tests {
 
     #[test]
     fn all_windows_need_as_many_items_as_their_size() {
+        let hits = |src: &str| only("all-unguarded", src);
         for (array, method, found) in [
             ("[a, b, c, d]", "windows(2)", false),
             ("[a, b]", "windows(2)", false),
@@ -18258,8 +18560,12 @@ mod tests {
         let ctx = Ctx { helpers, ..Ctx::default() };
         assert_eq!(hits_in("crates/x/tests/it.rs", src, &ctx), []);
         assert_eq!(hits_in("crates/y/tests/it.rs", src, &ctx), [(8, "no-assertion")], "another crate's helper does not count");
-        let kit = asserting_helpers(&[("crates/testkit/src/lib.rs".to_owned(), src.to_owned()), ("crates/y/src/lib.rs".to_owned(), String::new())]);
-        assert!(kit["crates/y"].contains("twice"), "testkit helpers count in every crate: {kit:?}");
+        for testkit in ["crates/testkit", "crates/testkit-core"] {
+            let kit = asserting_helpers(&[(format!("{testkit}/src/lib.rs"), src.to_owned()), ("crates/y/src/lib.rs".to_owned(), String::new())]);
+            assert!(kit["crates/y"].contains("twice"), "{testkit}'s helpers count in every crate: {kit:?}");
+        }
+        let kits = [("crates/testkit-core/src/lib.rs".to_owned(), src.to_owned()), ("crates/testkit/src/lib.rs".to_owned(), String::new())];
+        assert!(asserting_helpers(&kits)["crates/testkit"].contains("twice"), "one testkit calls the other's helpers");
         let waits = src.replace("same", "wait_until");
         let kit = asserting_helpers(&[("crates/testkit/src/lib.rs".to_owned(), waits), ("crates/y/src/lib.rs".to_owned(), String::new())]);
         assert!(!kit["crates/y"].contains("wait_until"), "a wait checks no result: {kit:?}");
@@ -18477,6 +18783,7 @@ mod tests {
             "crates/x/src/widget_tests.rs",
             "crates/x/tests/it/a.rs",
             "crates/testkit/src/lib.rs",
+            "crates/testkit-core/src/lib.rs",
             "crates/engine-tests-draw/src/cmd/live/mesh.rs",
             "crates/engine-test-support/src/history.rs",
             "crates/ui-egui-tests-panels/src/panels/layers.rs",
@@ -22631,6 +22938,25 @@ mod tests {
     }
 
     #[test]
+    fn a_kept_renderer_counts_when_its_import_changes() {
+        let path = "crates/x/src/load.rs";
+        let repo = TempRepo::new("kept-renderer");
+        std::fs::create_dir_all(repo.join("crates/x/src")).unwrap();
+        git(&repo, &["init", "--quiet"]).unwrap();
+        let src = "use vectorcraft_render::Renderer as Cache;\nthread_local! {\n    static R: RefCell<Cache> = make();\n}\n";
+        let hits = lint_file(path, src, &ctx());
+        assert_eq!(hits.iter().map(|h| (h.line, h.rule)).collect::<Vec<_>>(), [(3, Rule::KeptRenderer)]);
+        for (base, lines) in [(src.replace("::Renderer", "::KeptRenderer"), vec![3]), (src.replace("use ", "pub use "), vec![])] {
+            std::fs::write(repo.join(path), &base).unwrap();
+            git(&repo, &["add", "-A"]).unwrap();
+            let tree = git(&repo, &["write-tree"]).unwrap();
+            std::fs::write(repo.join(path), src).unwrap();
+            let shipped = newly_shipped(&repo, &tree, path, &hits, &ctx());
+            assert_eq!(shipped.iter().map(|h| h.line).collect::<Vec<_>>(), lines, "{base}");
+        }
+    }
+
+    #[test]
     fn a_thread_start_counts_when_its_import_or_cfg_changes() {
         let path = "crates/x/src/load.rs";
         let repo = TempRepo::new("thread-start");
@@ -22743,6 +23069,35 @@ mod tests {
         let refused = "fn reaches(a: &PathData, b: &PathData) -> bool {\n    area(&boolean(a, RULE, b, RULE, Intersect), RULE) > 0.0\n}\n";
         assert_eq!(counted(refused, "#[cfg(test)]\nmod child;\n", Some(refused)), [2], "the area of a refused boolean");
         assert_eq!(counted(refused, "mod child;\n", Some(refused)), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn an_unchanged_row_or_field_counts_when_a_later_line_leads_to_its_hit() {
+        let path = "crates/ui-egui/src/panels/stroke.rs";
+        let field =
+            "fn row(ui: &mut Ui, app: &mut App) {\n    let out = NumberField::new(\"Width\", bind).show(ui);\n    apply(app, out.edit.events);\n}\n";
+        let row = "fn params() -> Vec<Param> {\n    vec![\n        Param::custom(\"tones\", \"\", draw)\n            .full_width()\n            .companions(KEYS),\n    ]\n}\n";
+        let repo = TempRepo::new("later-line");
+        std::fs::create_dir_all(repo.join("crates/ui-egui/src/panels")).unwrap();
+        git(&repo, &["init", "--quiet"]).unwrap();
+        for (src, before, rule, at) in [
+            (field, field.replace("apply(app, out.edit.events)", "apply(app, out)"), Rule::DroppedRange, 2),
+            (row, row.replace("            .companions(KEYS),\n", ""), Rule::UncheckedRow, 3),
+        ] {
+            assert_ne!(src, before);
+            let of_rule = |src: &str| -> Vec<Hit> { lint_file(path, src, &ctx()).into_iter().filter(|h| h.rule == rule).collect() };
+            assert!(of_rule(&before).is_empty(), "{before}");
+            let hits = of_rule(src);
+            assert_eq!(hits.iter().map(|h| (h.rule, h.line)).collect::<Vec<_>>(), [(rule, at)]);
+            for (base, lines) in [(before.as_str(), vec![at]), (src, vec![])] {
+                std::fs::write(repo.join(path), base).unwrap();
+                git(&repo, &["add", "-A"]).unwrap();
+                let tree = git(&repo, &["write-tree"]).unwrap();
+                std::fs::write(repo.join(path), src).unwrap();
+                let new = newly_shipped(&repo, &tree, path, &hits, &ctx());
+                assert_eq!(new.iter().map(|h| h.line).collect::<Vec<_>>(), lines, "{base}");
+            }
+        }
     }
 
     #[test]
@@ -23389,6 +23744,29 @@ mod tests {
         let ctx = Ctx { module_cfgs: module_cfgs(std::slice::from_ref(&child), &read, &Overrides::new()), ..ctx() };
         let test = "#[test]\nfn t() {\n    assert_eq!(f(), 1);\n}\n";
         assert_eq!(hits_in(&child, test, &ctx), [(2, "never-run")]);
+    }
+
+    #[test]
+    fn a_path_on_an_inline_module_is_relative_to_the_directory_of_the_file() {
+        let foo = "#[path = \"c\"]\nmod a {\n    #[cfg(windows)]\n    mod b;\n    #[cfg(unix)]\n    #[path = \"d.rs\"]\n    mod e;\n}\n";
+        let chain = ["c".to_owned()];
+        let gate = |path: &str, name: &str| {
+            let want = Loaded { path, name, chain: &chain };
+            declared_cfgs(foo, "crates/x/src/foo.rs", &want, false, Via::Any).map(|(preds, _)| preds)
+        };
+        assert_eq!(gate("crates/x/src/c/b.rs", "b"), Some(vec!["windows".to_owned()]));
+        assert_eq!(gate("crates/x/src/c/d.rs", "d"), Some(vec!["unix".to_owned()]));
+        assert_eq!([gate("crates/x/src/foo/c/b.rs", "b"), gate("crates/x/src/foo/c/d.rs", "d")], [None, None]);
+        assert_eq!(path_children(foo, "crates/x/src/foo.rs"), [("crates/x/src/c/d.rs".to_owned(), chain.to_vec())]);
+        // One name gives both directories the same segments, each under its own condition.
+        let foo = "#[cfg_attr(windows, path = \"a\")]\nmod a {\n    mod b;\n}\n";
+        let chain = ["a".to_owned()];
+        let gate = |path: &str| {
+            let want = Loaded { path, name: "b", chain: &chain };
+            declared_cfgs(foo, "crates/x/src/foo.rs", &want, false, Via::Any).map(|(preds, _)| preds)
+        };
+        assert_eq!(gate("crates/x/src/a/b.rs"), Some(vec!["all(windows)".to_owned()]));
+        assert_eq!(gate("crates/x/src/foo/a/b.rs"), Some(vec!["all(not(any(windows)))".to_owned()]));
     }
 
     #[test]

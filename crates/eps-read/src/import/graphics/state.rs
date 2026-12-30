@@ -2,8 +2,8 @@ use super::paint::Ends;
 use super::{
     Affine, Appearance, AppearanceItem, Arc, BezPath, CURVE_BUDGET, Clip, Color, Counted, DefaultHasher, DictRef, Document, Drawn, ELEMENT_MEMORY,
     FAR_AWAY, FillLayer, FillRule, GradientStop, Hash, HashMap, HashSet, Hasher, LIMIT, LINE_OUTLINE, LineCap, LineJoin, Live, MAX_DRAWN, MAX_NEST,
-    MAX_NODES, NEAR_CMAP, NO_MEMORY_FOR_ART, NODE_MEMORY, Node, NodeId, NodeKind, Obj, Paint, PathData, PatternDef, Point, Rc, Rect, STROKED_FILL,
-    Shared, Spare, StrokeLayer, TOO_MUCH, UNMAPPED_CMAP, Unsure, Vec2, coarse,
+    MAX_NODES, NEAR_CMAP, NO_MEMORY_FOR_ART, NODE_MEMORY, Node, NodeId, NodeKind, Obj, Paint, PathData, PatternDef, Point, Range, Rc, Rect,
+    STROKED_FILL, Shared, Spare, StrokeLayer, TOO_MUCH, UNMAPPED_CMAP, Unsure, Vec2, coarse,
 };
 use vectorcraft_doc::source::{Chunks, Room};
 use vectorcraft_doc::stroke_geometry::stretched::{MEAN_WEIGHTS, MEAN_WEIGHTS_MEMORY};
@@ -764,6 +764,46 @@ impl Out {
         }
         self.drawn.push((chain, node));
         Some(id)
+    }
+
+    /// Replace the path a stroke can join and return the previous path.
+    pub fn swap_merge(&mut self, path: Option<BezPath>) -> Option<BezPath> {
+        std::mem::replace(&mut self.merge, path)
+    }
+
+    /// Take the objects at `runs` (places in the objects drawn, in order and apart from each other)
+    /// out of the objects drawn since `start`, in the order they were drawn.
+    /// With nonempty `runs`, the next stroke cannot join a previous fill.
+    pub fn take_runs(&mut self, start: usize, runs: Vec<Range<usize>>) -> Drawn {
+        if runs.is_empty() {
+            return vec![];
+        }
+        // The last object may be another one now.
+        self.merge = None;
+        let start = start.min(self.drawn.len());
+        let mut runs = runs.into_iter().peekable();
+        let mut places = start..;
+        let taken = self.drawn.extract_if(start.., |_| {
+            places.next().is_some_and(|i| {
+                while runs.next_if(|run| run.end <= i).is_some() {}
+                runs.peek().is_some_and(|run| run.contains(&i))
+            })
+        });
+        taken.collect()
+    }
+
+    /// The objects drawn, `before` of them, were put in groups or in another order: a clip made
+    /// after the last of them counts them as they are now ([`Self::repeats_clip`],
+    /// [`Self::unpainted`]). One with art drawn after it is forgotten.
+    pub(in super::super) fn regrouped(&mut self, before: usize) {
+        let now = self.drawn.len();
+        for clip in [&mut self.last_clip, &mut self.repeated] {
+            if let Some(last) = clip.take_if(|last| last.drawn == before) {
+                *clip = Some(LastClip { drawn: now, ..last });
+            } else {
+                *clip = None;
+            }
+        }
     }
 
     /// The clip around what the current shading pattern paints ([`Interp::painted_clips`]).

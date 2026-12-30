@@ -43,6 +43,7 @@ pub(crate) mod effectcmd;
 /// Expand Appearance's error when no object expands because a geometry effect could not be applied in full, for integration tests.
 #[doc(hidden)]
 pub use effectcmd::EFFECT_INCOMPLETE as APPEARANCE_INCOMPLETE;
+pub use effectcmd::read_texture_image;
 pub mod expand;
 pub(crate) mod fileinfo;
 pub mod fileio;
@@ -100,7 +101,7 @@ pub mod params;
 pub mod patch;
 mod path;
 pub use path::can_join_selection;
-pub(crate) use path::{check_handle_move, forget_lost_points};
+pub(crate) use path::{check_handle_move, forget_lost_points, repeat_neighbors};
 pub(crate) mod pathops;
 pub(crate) mod patterncmds;
 pub mod patternlib;
@@ -172,7 +173,7 @@ use serde::Serialize;
 use serde_json::Value;
 use vectorcraft_color::Color;
 pub(crate) use vectorcraft_color::value::hex_with_alpha;
-pub use vectorcraft_color::value::{color_is_finite, color_value};
+pub use vectorcraft_color::value::{color_is_finite, color_value, stored_color_value};
 pub(crate) use vectorcraft_doc::owns_members_appearance;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind};
 pub(crate) use vectorcraft_engine_base::{bad, str_param};
@@ -607,8 +608,22 @@ pub(crate) fn run_checked(s: &mut Session, spec: &CommandSpec, p: &Value) -> Res
 
 /// Reads the params of a recorded step as playing it does, with a null as an omitted value.
 pub use vectorcraft_engine_base::params::reading_saved_step;
-pub(crate) use vectorcraft_engine_base::params::{f64_req, finite_numbers, number_or, switch_or, text_or_null, text_param};
+pub(crate) use vectorcraft_engine_base::params::{
+    at_least, f64_req, finite_numbers, in_range, list_param, number_at_least, number_in, number_or, param_in, recorded_number_or, recorded_switch_or,
+    recorded_text, recorded_texts, switch_or, text_or_null, text_param, texts_param, trimmed_param,
+};
 use vectorcraft_engine_base::params::{given, is_reading_saved_step};
+
+/// The param that a recorded step has when the command kept a size past its limit because the frame or the artboard
+/// had that size already.
+pub(crate) const KEEP_OWN_SIZE: &str = "keepOwnSize";
+
+/// Whether an existing frame or artboard size can be given back outside its range.
+/// [`KEEP_OWN_SIZE`] defaults to true for live calls and false for saved steps.
+/// A saved step uses the nearest limit unless it keeps the existing size.
+pub(crate) fn keeps_own_size(p: &Value, cmd: &str) -> Result<bool> {
+    switch_or(p, KEEP_OWN_SIZE, !is_reading_saved_step(), cmd)
+}
 
 /// The values `p` gives for `keys`, as params for another command: a key `p` leaves out stays out,
 /// so the other command takes its default.
@@ -616,6 +631,9 @@ pub(crate) fn passed_on(p: &Value, keys: &[&str]) -> Value {
     Value::Object(keys.iter().filter_map(|k| Some((k.to_string(), p.get(*k)?.clone()))).collect())
 }
 
+/// The number `p` gives for `key`, or `default` for anything else: for params that the command has checked
+/// ([`check_numbers`]) and for values it made itself. A command reads its own params with [`number_or`], or with
+/// [`recorded_number_or`] when it didn't refuse other values before.
 pub(crate) fn f64_or(p: &Value, key: &str, default: f64) -> f64 {
     p.get(key).and_then(Value::as_f64).unwrap_or(default)
 }
@@ -637,6 +655,9 @@ pub(crate) fn check_numbers(p: &Value, keys: &[&str], cmd: &str) -> Result<()> {
     }
     Ok(())
 }
+/// The true or false `p` gives for `key`, or `default` for anything else: for params that the command has checked
+/// ([`check_switches`]) and for values it made itself. A command reads its own params with [`switch_or`], or with
+/// [`recorded_switch_or`] when it didn't refuse other values before.
 pub(crate) fn bool_or(p: &Value, key: &str, default: bool) -> bool {
     p.get(key).and_then(Value::as_bool).unwrap_or(default)
 }
@@ -718,6 +739,11 @@ pub(crate) fn index_opt(p: &Value, key: &str, cmd: &str) -> Result<Option<usize>
         Some(v) => v.as_u64().map(|n| Some(index(n))).ok_or_else(|| bad(cmd, format!("`{key}` must be a whole number"))),
     }
 }
+/// [`index_opt`] for a number that older versions recorded without checking it: in a saved step, any value
+/// that is not a whole number of 0 or more reads as left out.
+pub(crate) fn recorded_index(p: &Value, key: &str, cmd: &str) -> Result<Option<usize>> {
+    if is_reading_saved_step() { Ok(p.get(key).and_then(Value::as_u64).map(index)) } else { index_opt(p, key, cmd) }
+}
 /// Validate all explicit targets before a command changes the document or selection.
 pub(crate) fn checked_ids_param(s: &Session, p: &Value, key: &str, command: &str) -> Result<Vec<NodeId>> {
     checked_nodes_param(s, p, key, command, false)
@@ -761,10 +787,27 @@ pub(crate) fn point_indices(v: &Value) -> Option<Vec<usize>> {
     v.as_array()?.iter().map(|i| usize::try_from(i.as_u64()?).ok()).collect()
 }
 
+/// The `[x, y]` that `p` gives for `key`: `None` when it is missing or not a list of exactly two
+/// numbers. While a saved step plays, numbers after the first two are left out, as when the step was
+/// recorded.
 pub(crate) fn point_param(p: &Value, key: &str) -> Option<Point> {
-    let a = p.get(key)?.as_array()?;
-    Some(Point::new(a.first()?.as_f64()?, a.get(1)?.as_f64()?))
+    match p.get(key)?.as_array()?.as_slice() {
+        [x, y] => Some(Point::new(x.as_f64()?, y.as_f64()?)),
+        [x, y, ..] if is_reading_saved_step() => Some(Point::new(x.as_f64()?, y.as_f64()?)),
+        _ => None,
+    }
 }
+
+/// The `[x, y]` that `p` gives for `key`, or `None` when `p` leaves it out. Any other value, null
+/// included, is an error: "`{key}` must be [x, y]". While a saved step plays, such a value reads as
+/// an omitted one, as when the step was recorded.
+pub(crate) fn optional_point(p: &Value, key: &str, cmd: &str) -> Result<Option<Point>> {
+    match point_param(p, key) {
+        None if given(p, key).is_some() && !is_reading_saved_step() => Err(bad(cmd, format!("`{key}` must be [x, y]"))),
+        point => Ok(point),
+    }
+}
+
 /// `[a, b, c, d, e, f]` affine coefficients.
 pub fn matrix_param(p: &Value, key: &str) -> Option<Affine> {
     let a = p.get(key)?.as_array()?;
@@ -958,6 +1001,7 @@ pub(crate) use docinfo::path_metrics_measured;
 /// write a resolution and a number of bytes. [`PathMetrics`] is what [`Session::selection_path_metrics`] gives.
 pub use docinfo::{CATEGORIES, OBJECT_LABELS, PathMetrics, byte_size, ppi_number};
 pub use docmenu::guide_indexes;
+pub use edit::check_paste;
 pub(crate) use edit::{Unrecorded, artboard_tool_picks, has_remaining_clip_art, outermost, put_unrecorded, settle_interaction, typing_in_progress};
 /// The Layers panel refuses the drops `layer.move` refuses, into a locked layer or group, and turns
 /// its menus' entries off where the command would refuse.

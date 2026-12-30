@@ -1,4 +1,4 @@
-use super::convert::{aff, bezpath, blend, clip_shapes, drawn_ellipse, gradient_stops, made_up, only_clips, rule, uncut, unique_name, without_ids};
+use super::convert::{aff, bezpath, blend, clip_shapes, drawn_ellipse, gradient_stops, made_up, rule, uncut, unique_name, without_ids};
 use super::filter_budget::{Count, Outcomes, Past};
 use super::layers::{Background, filter_names};
 use super::prepass::{Label, UNCLIPPED, link};
@@ -7,8 +7,8 @@ use super::{
     ImageBlob, ImageObject, Importer, Knockout, LineCap, LineJoin, Node, NodeId, NodeKind, Paint, PathData, PatternDef, Point, Rect, Reuse,
     StrokeLayer, Vec2, fnv1a, fx, shapes, text, uneven_stroke, vector_effect,
 };
-use crate::SvgError;
 use crate::export::KnockoutMark;
+use crate::{SvgError, chunks};
 use craft_svg::tree::usvg;
 use kurbo::BezPath;
 use std::collections::HashSet;
@@ -20,6 +20,9 @@ const MAX_CLIP_NEST: usize = 16;
 
 /// The warning for images whose pixels can't be read ([`Importer::with_pixels_checked`]).
 const UNREADABLE_PIXELS: &str = "images can't be shown: their pixels can't be read, and the files may be damaged";
+
+/// The warning for images that the renderer draws at no size ([`Importer::past_decode_limit`]).
+const TOO_LARGE_TO_DRAW: &str = "images can't be shown: they are too large to draw";
 
 /// Points per inch.
 pub(crate) const PT_PER_IN: f64 = 72.0;
@@ -171,7 +174,7 @@ impl Importer {
     /// The mark our export left on `g` ([`crate::export::KNOCKOUT`]): by its id, or in a symbol by
     /// that of the mask that stands for it ([`super::prepass::prepass`]).
     fn knockout_mark(&self, g: &usvg::Group) -> Option<KnockoutMark> {
-        self.knockouts.get(g.id()).or_else(|| self.knockouts.get(g.mask()?.id())).copied()
+        self.knockouts.get(g.id()).or_else(|| self.knockouts.get(self.mask(g)?.id())).copied()
     }
 
     /// Whether `g` is a knockout group our export marked.
@@ -179,14 +182,25 @@ impl Importer {
         matches!(self.knockout_mark(g), Some(KnockoutMark::Group { .. }))
     }
 
+    /// Whether our export marked `g` as a neutral group whose members are elements of the knockout
+    /// group around it.
+    fn passes_knockout_through(&self, g: &usvg::Group) -> bool {
+        self.knockout_mark(g) == Some(KnockoutMark::Neutral)
+    }
+
+    /// Whether the members of `g` are elements of a knockout group: `g` itself, or the one around it.
+    fn holds_elements(&self, g: &usvg::Group) -> bool {
+        self.knocks_out(g) || self.passes_knockout_through(g)
+    }
+
     /// Whether `g`, which has no name, stays a group around its one object: with `data-*` or event
-    /// attributes of its own, as a knockout group, or when it is hidden and so is the object
-    /// (`holds_hidden`), each by itself. An `<a>` is no group: export hides it with the object it is
-    /// around, which takes its link.
+    /// attributes of its own, as a knockout group or one that its members knock out through, or when it
+    /// is hidden and so is the object (`holds_hidden`), each by itself. An `<a>` is no group: export
+    /// hides it with the object it is around, which takes its link.
     fn stays_a_group(&self, g: &usvg::Group, holds_hidden: bool) -> bool {
         let id = g.id();
         let both_hidden = holds_hidden && self.hidden.contains(id) && !self.links.contains_key(id);
-        self.data.contains_key(id) || self.events.contains_key(id) || self.knocks_out(g) || both_hidden
+        self.data.contains_key(id) || self.events.contains_key(id) || self.holds_elements(g) || both_hidden
     }
 
     /// The own setting to isolate blending that our export recorded on `g`, a part of a knockout
@@ -194,7 +208,7 @@ impl Importer {
     fn marked_isolation(&self, g: &usvg::Group) -> Option<bool> {
         match self.knockout_mark(g)? {
             KnockoutMark::Group { isolate } => Some(isolate),
-            KnockoutMark::Clip => Some(false),
+            KnockoutMark::Clip | KnockoutMark::Neutral => Some(false),
             KnockoutMark::Element => None,
         }
     }
@@ -207,7 +221,7 @@ impl Importer {
 
     /// The opacity mask of `g` ([`Self::opacity_mask`]), unless its mask only stands for a mark.
     fn mask_of(&mut self, g: &usvg::Group, ts: Affine, label: &str) -> Option<Box<vectorcraft_doc::OpacityMask>> {
-        let mask = g.mask().filter(|m| !self.knockouts.contains_key(m.id()))?;
+        let mask = self.mask(g).filter(|m| !self.knockouts.contains_key(m.id()))?;
         self.opacity_mask(mask, ts, label)
     }
 
@@ -219,14 +233,14 @@ impl Importer {
     /// Whether export wrote `g` only to draw the elements in it as a knockout group does: through a
     /// mask marked `knockout` ([`crate::export::MASK_FLAGS`]), or isolated from those below.
     fn wraps_elements(&self, g: &usvg::Group) -> bool {
-        self.knockout_mark(g) == Some(KnockoutMark::Element) || g.mask().and_then(|m| self.mask_flags.get(m.id())).is_some_and(|f| f.knockout)
+        self.knockout_mark(g) == Some(KnockoutMark::Element) || self.mask(g).and_then(|m| self.mask_flags.get(m.id())).is_some_and(|f| f.knockout)
     }
 
-    /// The children of `g`, in order. In a knockout group ([`Self::knocks_out`]), those of the
+    /// The children of `g`, in order. In a knockout group ([`Self::holds_elements`]), those of the
     /// groups around its elements ([`Self::wraps_elements`]) take their place, each with the blend
     /// mode that its group has instead of it (Normal for none): such a group holds one element.
     fn members<'g>(&self, g: &'g usvg::Group) -> Vec<(&'g usvg::Node, BlendMode)> {
-        if !self.knocks_out(g) {
+        if !self.holds_elements(g) {
             return g.children().iter().map(|c| (c, BlendMode::Normal)).collect();
         }
         let mut out = vec![];
@@ -251,12 +265,13 @@ impl Importer {
         if self.error.is_some() {
             return vec![];
         }
-        let knockout = self.knocks_out(g);
+        let holds_elements = self.holds_elements(g);
         let mut out = Vec::new();
         for (c, mode) in self.members(g) {
             if self.error.is_some() {
                 break;
             }
+            let is_element = holds_elements && !matches!(c, usvg::Node::Group(c) if self.passes_knockout_through(c));
             if let Some(mut node) = self.node(c, acc) {
                 if mode != BlendMode::Normal {
                     // A group with one member came as that member, which keeps a blend mode of its own.
@@ -267,8 +282,9 @@ impl Importer {
                     node.blend = mode;
                 }
                 // A neutral group would knock out too, and a plain one pass its members through as
-                // elements: each child of `g` is one element, its members drawn as the file does.
-                if knockout && matches!(node.kind, NodeKind::Group { .. }) && node.knockout == Knockout::Neutral {
+                // elements: each child of `g` is one element, its members drawn as the file does, but for
+                // one marked to pass them through.
+                if is_element && matches!(node.kind, NodeKind::Group { .. }) && node.knockout == Knockout::Neutral {
                     node.knockout = Knockout::Off;
                 }
                 out.push(Arc::new(node));
@@ -363,14 +379,39 @@ impl Importer {
         }
     }
 
-    /// The clip path of `g`, unless it only marks the group ([`UNCLIPPED`]).
+    /// The clip path of `g`, unless it only marks the group ([`UNCLIPPED`], [`Self::marks_link`]).
     pub(super) fn clip<'g>(&self, g: &'g usvg::Group) -> Option<&'g usvg::ClipPath> {
-        g.clip_path().filter(|cp| cp.id() != UNCLIPPED)
+        g.clip_path().filter(|cp| self.clips(cp))
     }
 
-    /// Does group `g` leave its art as it is, but for a transform?
+    fn clips(&self, cp: &usvg::ClipPath) -> bool {
+        cp.id() != UNCLIPPED && !self.marks_link(cp.id())
+    }
+
+    /// The mask of `g`, unless it only marks a link.
+    fn mask<'g>(&self, g: &'g usvg::Group) -> Option<&'g usvg::Mask> {
+        g.mask().filter(|m| !self.marks_link(m.id()))
+    }
+
+    /// Does group `g` leave its art as it is, but for a clip path?
+    pub(super) fn only_clips(&self, g: &usvg::Group) -> bool {
+        self.mask(g).is_none() && g.filters().is_empty() && g.opacity().get() >= 1.0 && g.blend_mode() == usvg::BlendMode::Normal
+    }
+
+    /// Does the clip path or mask with this id only mark the `<a>` it is on ([`super::prepass::prepass`])?
+    fn marks_link(&self, id: &str) -> bool {
+        made_up(id) && self.links.contains_key(id)
+    }
+
+    /// The URL group `g`, an `<a>`, links to: by its id, or by that of its mark where a `<use>` shows it.
+    fn url_of(&self, g: &usvg::Group) -> Option<&String> {
+        let marks = [g.clip_path().map(|cp| cp.id()), g.mask().map(|m| m.id())];
+        self.links.get(g.id()).or_else(|| marks.into_iter().flatten().filter(|id| made_up(id)).find_map(|id| self.links.get(id)))
+    }
+
+    /// Does group `g` leave its art as it is, but for a transform, and link nowhere?
     fn is_plain(&self, g: &usvg::Group) -> bool {
-        self.clip(g).is_none() && only_clips(g)
+        self.clip(g).is_none() && self.only_clips(g) && self.url_of(g).is_none()
     }
 
     /// Does SVG isolate group `g` for another reason than its `isolation` property
@@ -388,7 +429,7 @@ impl Importer {
             !made || self.clip_paths.contains(cp.id()) || !cp.transform().is_identity()
         };
         let is_marked = g.clip_path().is_some_and(|cp| self.mixing.contains(cp.id()));
-        !is_marked && (!only_clips(g) || g.clip_path().is_some_and(is_own))
+        !is_marked && (!self.only_clips(g) || self.clip(g).is_some_and(is_own))
     }
 
     /// Does something in `g` blend with the art below `g`, unless `g` is isolated?
@@ -422,7 +463,7 @@ impl Importer {
         if self.sublayers.contains(g.id()) {
             return Some((g, g.blend_mode(), g.opacity().get(), is_hidden));
         }
-        if !(g.id().is_empty() || made_up(g.id())) || self.clip(g).is_some() || g.mask().is_some() || self.text_slot(g).is_some() {
+        if !(g.id().is_empty() || made_up(g.id())) || self.clip(g).is_some() || self.mask(g).is_some() || self.text_slot(g).is_some() {
             return None;
         }
         // Conversion removes empty branches before testing for a single child. Only
@@ -435,7 +476,7 @@ impl Importer {
         let (layer, child_blend, child_opacity, holds_hidden) = self.exposed_sublayer(child, names)?;
         if self.stays_a_group(g, holds_hidden)
             || child_blend != usvg::BlendMode::Normal && (g.blend_mode() != usvg::BlendMode::Normal || self.is_set_to_isolate(g) || self.isolates(g))
-            || !g.filters().is_empty() && (child_blend != usvg::BlendMode::Normal || layer.mask().is_some())
+            || !g.filters().is_empty() && (child_blend != usvg::BlendMode::Normal || self.mask(layer).is_some())
             || child_opacity != 1.0 && self.imported_filters.contains(&at)
         {
             return None;
@@ -569,7 +610,7 @@ impl Importer {
         if self.error.is_some() {
             return None;
         }
-        let url = self.links.get(g.id()).cloned();
+        let url = self.url_of(g).cloned();
         let mut n = match self.instance(g, acc) {
             Some(n) => n,
             None => {
@@ -625,7 +666,7 @@ impl Importer {
             _ => self.named("", NodeKind::Group { children: kids, clip: false })?,
         };
         // usvg clips a `<use>` of a symbol to its viewport: that only counts when it cuts the art.
-        let whole = self.clip(g).is_none_or(|cp| uncut(cp, ts, &art, xf, &|p, m| self.clip_text(p, m)));
+        let whole = self.clip(g).is_none_or(|cp| uncut(cp, ts, &art, xf, &|p, m| self.clip_text(p, m), &|cp| self.clips(cp)));
         let name = match self.symbols.get(sym) {
             Some(made) if whole && made.art == without_ids(&art) && made.reuse.allows(xf) => made.name.clone(),
             Some(_) => return None,
@@ -647,7 +688,7 @@ impl Importer {
             }
         };
         let label = if made_up(g.id()) { "a symbol instance".to_string() } else { format!("'{}'", g.id()) };
-        let mask = g.mask().and_then(|m| self.opacity_mask(m, ts, &label));
+        let mask = self.mask(g).and_then(|m| self.opacity_mask(m, ts, &label));
         let mut n = self.named(g.id(), NodeKind::SymbolInstance { symbol: name, xf })?;
         n.opacity = g.opacity().get();
         n.blend = blend(g.blend_mode());
@@ -782,13 +823,14 @@ impl Importer {
             }
             // An id-less wrapper around a single object (usvg adds these for opacity/transform on
             // shapes): fold its opacity, blend and effects into the object unless the object fades,
-            // blends or masks before the effects, or the wrapper limits what it blends with. A text
+            // blends or masks before the effects, or the wrapper limits what it blends with, or the
+            // effects would follow other ones in the object ([`Self::effects_stay_around`]). A text
             // takes its own mask too.
-            let filtered_child_fades = !effects.is_empty() && children.len() == 1 && children[0].opacity != 1.0;
+            let filter_stays = !effects.is_empty() && children.len() == 1 && self.effects_stay_around(g, &effects, &children[0]);
             if (is_text || id.is_empty() && mask.is_none() && !self.stays_a_group(g, children.iter().any(|c| !c.visible)))
                 && children.len() == 1
                 && (g.blend_mode() == usvg::BlendMode::Normal && !limits || children[0].blend == BlendMode::Normal)
-                && !filtered_child_fades
+                && !filter_stays
                 && (effects.is_empty() || children[0].blend == BlendMode::Normal && children[0].extras().mask.is_none())
                 && let Some(only) = children.pop()
             {
@@ -807,7 +849,7 @@ impl Importer {
                 }
                 return Some(c);
             }
-            if self.discovering && filtered_child_fades && id.is_empty() && !is_text && !self.sublayers.contains(g.id()) {
+            if self.discovering && filter_stays && id.is_empty() && !is_text && !self.sublayers.contains(g.id()) {
                 self.filter_wrappers.insert(g as *const usvg::Group as usize);
             }
             let mut n = self.named(id, NodeKind::Group { children, clip: false })?;
@@ -823,6 +865,15 @@ impl Importer {
             self.sublayer_groups.insert(n.id);
         }
         Some(n)
+    }
+
+    /// Whether `effects`, made of the filters of `g`, look different as the last effects of `only`, the one
+    /// object in `g`: it fades before them, or they start at its outline and it has a shadow, glow, blur or
+    /// Feather, which effects listed after it follow.
+    fn effects_stay_around(&self, g: &usvg::Group, effects: &[vectorcraft_doc::Effect], only: &Node) -> bool {
+        let from_outline = || effects.iter().all(|e| e.id != "svg.filter") && self.filter_metadata.start_at_outline(g.filters());
+        let reshaped = || vectorcraft_effects::paints_silhouette(false, &vectorcraft_effects::raster_effects(&only.appearance.effects));
+        only.opacity != 1.0 || from_outline() && reshaped()
     }
 
     /// The effects the filters of group `g`, called `label`, become, `ts` mapping its user space to the
@@ -843,7 +894,7 @@ impl Importer {
             Err(_) if self.filter_budget.is_comparing() => return vec![],
             Err(past) => {
                 self.warn(past.warning());
-                if past == Past::Xml {
+                if past != Past::Files {
                     return vec![];
                 }
                 None
@@ -1084,7 +1135,7 @@ impl Importer {
         if let Some(n) = self.clip_type(cp, ts) {
             return Some(n);
         }
-        let mut shapes = clip_shapes(cp, ts, &|p, m| self.clip_text(p, m));
+        let mut shapes = clip_shapes(cp, ts, &|p, m| self.clip_text(p, m), &|cp| self.clips(cp));
         let id = cp.id().to_string();
         if shapes.len() == 1 {
             let (bp, r) = shapes.pop()?;
@@ -1392,22 +1443,41 @@ impl Importer {
     }
 
     /// Checks the pixels of the hidden images and of those filters hold that no visible image shows,
-    /// within what the visible images left of the budget, and warns if they can't be read. Called once
-    /// the art is imported.
+    /// within what the visible images left of the budget, and warns if they can't be read or are too
+    /// large to draw. Called once the art is imported.
     pub(super) fn check_hidden_images(&mut self) {
-        // The one warning is all a check can give.
-        if self.error.is_some() || self.warnings.iter().any(|w| w == UNREADABLE_PIXELS) {
+        if self.error.is_some() {
             return;
         }
-        let warnings = self.warnings.len();
+        // Once there is a warning about pixels, reading more of them gives nothing new.
+        let mut unreadable = self.warnings.iter().any(|w| w == UNREADABLE_PIXELS);
         for (key, (blob, size)) in std::mem::take(&mut self.hidden_images) {
-            if !self.doc.images.contains_key(&key) {
-                self.with_pixels_checked(blob, false, size);
+            if self.doc.images.contains_key(&key) {
+                continue;
             }
-            if self.warnings.len() > warnings {
-                return;
+            if unreadable {
+                self.past_decode_limit(&blob, size);
+                continue;
             }
+            let warnings = self.warnings.len();
+            self.with_pixels_checked(blob, false, size);
+            unreadable = self.warnings.iter().skip(warnings).any(|w| w == UNREADABLE_PIXELS);
         }
+    }
+
+    /// Whether `blob`, an image of `width` × `height` pixels, is too large to decode, told from its
+    /// header. The renderer draws most such images at a reduced size
+    /// ([`vectorcraft_render::reduced_size`]); warns about one that it does not draw.
+    fn past_decode_limit(&mut self, blob: &ImageBlob, (width, height): (u32, u32)) -> bool {
+        let pixels = u64::from(width) * u64::from(height);
+        // A pixel takes at most 16 bytes decoded, so the header of a smaller image isn't read again.
+        if pixels.saturating_mul(16) <= vectorcraft_doc::MAX_RASTER_ALLOC || !blob.exceeds_decode_limit() {
+            return false;
+        }
+        if vectorcraft_render::reduced_size(&blob.bytes).is_none() {
+            self.warn(TOO_LARGE_TO_DRAW.into());
+        }
+        true
     }
 
     /// Reads the pixels of `blob`: to check them, unless the import converted them already, and to
@@ -1430,16 +1500,15 @@ impl Importer {
 
     /// Checks the pixels and warns if they can't be read. Past the cumulative RGBA budget,
     /// only linked images that need a preview are checked. An image too large to decode is neither
-    /// checked nor counted.
+    /// checked nor counted ([`Self::past_decode_limit`]).
     fn with_pixels_checked(&mut self, blob: ImageBlob, preview: bool, (width, height): (u32, u32)) -> ImageBlob {
+        if self.past_decode_limit(&blob, (width, height)) {
+            return blob;
+        }
         let pixels = u64::from(width) * u64::from(height);
         let checked = self.checked.saturating_add(pixels.saturating_mul(4));
         let counted = checked <= vectorcraft_doc::MAX_RASTER_ALLOC;
         if !counted && (!preview || width.max(height) <= vectorcraft_doc::links::PROXY_SIZE) {
-            return blob;
-        }
-        // A pixel takes at most 16 bytes decoded, so the header of a smaller image isn't read again.
-        if pixels.saturating_mul(16) > vectorcraft_doc::MAX_RASTER_ALLOC && blob.exceeds_decode_limit() {
             return blob;
         }
         if counted {
@@ -1483,8 +1552,9 @@ impl Importer {
         if self.error.is_some() {
             return None;
         }
-        if self.nested_svg_images >= crate::MAX_NESTED_SVG_IMAGES {
-            self.error = Some(SvgError::TooManyImages(crate::MAX_NESTED_SVG_IMAGES));
+        let most = chunks::count(crate::MAX_NESTED_SVG_IMAGES);
+        if self.nested_svg_images >= most {
+            self.error = Some(SvgError::TooManyImages(most));
             return None;
         }
         self.nested_svg_images += 1;
@@ -1507,7 +1577,12 @@ impl Importer {
             std::mem::take(&mut self.mask_flags),
             std::mem::take(&mut self.knockouts),
         );
-        super::files::Groups { mixing: self.mixing, clip_paths: self.clip_paths, filters: self.filter_metadata } = self.files.groups(tree);
+        super::files::Groups {
+            mixing: self.mixing,
+            clip_paths: self.clip_paths,
+            filters: self.filter_metadata,
+            filter_sources: self.filter_sources,
+        } = self.files.groups(tree);
         let art = self.group_node(tree.root(), acc, true);
         (
             self.links,
@@ -1628,7 +1703,8 @@ mod tests {
     }
 
     /// An image whose samples are too large to decode uses up none of the allowance, though its
-    /// pixels fit it as RGBA: a small damaged image after it is still checked.
+    /// pixels fit it as RGBA: a small damaged image after it is still checked. One that the renderer
+    /// reads a row at a time gives no warning, and one that it can't draw does, once.
     #[test]
     fn an_image_too_large_to_decode_is_not_counted_as_checked() {
         use vectorcraft_doc::MAX_RASTER_ALLOC;
@@ -1638,15 +1714,30 @@ mod tests {
         deep[16..20].copy_from_slice(&w.to_be_bytes());
         deep[20..24].copy_from_slice(&h.to_be_bytes());
         deep[24..26].copy_from_slice(&[16, 6]);
-        let deep = ImageBlob::new("image/png", deep);
-        assert!(deep.exceeds_decode_limit());
-        for linked in [false, true] {
+        // An empty chunk of pixels: the renderer reads the rows of a PNG that isn't interlaced.
+        deep.extend(*b"\0\0\0\0IDAT\0\0\0\0");
+        let mut interlaced = deep.clone();
+        interlaced[28] = 1;
+        for (bytes, warnings) in [(deep, vec![]), (interlaced, vec![TOO_LARGE_TO_DRAW])] {
+            let image = ImageBlob::new("image/png", bytes);
+            assert!(image.exceeds_decode_limit());
+            for linked in [false, true] {
+                let mut im = importer();
+                for _ in 0..2 {
+                    let kept = im.with_pixels_checked(image.clone(), linked, (w, h));
+                    assert_eq!((kept.bytes, im.checked), (image.bytes.clone(), 0), "linked {linked}");
+                    assert_eq!(im.warnings, warnings, "linked {linked}");
+                }
+                im.with_pixels_checked(ImageBlob::new("image/png", png(3, 2, 1)[..33].to_vec()), linked, (3, 2));
+                assert_eq!((im.warnings.last().map(String::as_str), im.checked), (Some(UNREADABLE_PIXELS), 24), "linked {linked}");
+            }
+            // The other images take the whole allowance, and one of them is damaged.
             let mut im = importer();
-            let kept = im.with_pixels_checked(deep.clone(), linked, (w, h));
-            assert_eq!((kept.bytes, im.checked), (deep.bytes.clone(), 0), "linked {linked}");
-            assert!(im.warnings.is_empty(), "{:?}", im.warnings);
-            im.with_pixels_checked(ImageBlob::new("image/png", png(3, 2, 1)[..33].to_vec()), linked, (3, 2));
-            assert_eq!((im.warnings.len(), im.checked), (1, 24), "linked {linked}");
+            im.checked = MAX_RASTER_ALLOC;
+            im.warnings.push(UNREADABLE_PIXELS.into());
+            im.hidden_images.insert("a".into(), (image, (w, h)));
+            im.check_hidden_images();
+            assert_eq!(im.warnings[1..], warnings, "hidden");
         }
     }
 
@@ -1686,7 +1777,13 @@ mod tests {
         let res = im.svg_image(&tree, Affine::IDENTITY);
         assert!(res.is_none());
         assert!(matches!(im.error, Some(SvgError::TooManyImages(crate::MAX_NESTED_SVG_IMAGES))));
-        assert_eq!(im.error.unwrap().to_string(), "the SVG expands to more than 256 nested SVG images");
+        assert_eq!(im.error.take().unwrap().to_string(), "the SVG expands to more than 256 nested SVG images");
+        #[cfg(not(target_family = "wasm"))]
+        {
+            crate::chunks::with_at_least(2, || crate::chunks::reading("<svg/>", || im.svg_image(&tree, Affine::IDENTITY)));
+            assert!(im.error.is_none(), "{:?}", im.error);
+            assert_eq!(im.nested_svg_images, crate::MAX_NESTED_SVG_IMAGES + 1);
+        }
     }
 
     /// A pattern gets its name from the names kept for the patterns made so far. The document's list
@@ -1744,6 +1841,28 @@ mod tests {
 
     fn svg_of(body: &str) -> String {
         format!(r#"<svg xmlns="http://www.w3.org/2000/svg" xmlns:xlink="http://www.w3.org/1999/xlink" width="200" height="200">{body}</svg>"#)
+    }
+
+    /// A marked custom filter folds onto a shadowed path after its shadow.
+    #[test]
+    fn a_marked_custom_filter_folds_onto_shadowed_art() {
+        let svg = svg_of(
+            r##"<defs>
+              <filter id="shadow" x="-0.5" y="-0.5" width="2" height="2" color-interpolation-filters="sRGB"><feDropShadow dx="4" dy="5" stdDeviation="2"/></filter>
+              <filter id="blur" data-vc-from-outline="true" color-interpolation-filters="sRGB"><feGaussianBlur stdDeviation="2 3"/></filter>
+            </defs>
+            <g filter="url(#blur)"><rect x="50" y="50" width="60" height="40" filter="url(#shadow)"/></g>"##,
+        );
+        let (doc, warnings) = crate::import_with_report(&svg).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        let mut filtered = vec![];
+        doc.walk(|n| {
+            if !n.appearance.effects.is_empty() {
+                let ids = n.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>();
+                filtered.push((matches!(n.kind, NodeKind::Path { .. }), ids));
+            }
+        });
+        assert_eq!(filtered, [(true, vec!["stylize.dropShadow", "svg.filter"])]);
     }
 
     /// A `w` × `h` PNG of pixels made from `seed`.

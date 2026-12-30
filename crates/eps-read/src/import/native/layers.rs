@@ -238,8 +238,11 @@ fn on_its_page(
         add_notes(&mut v.warnings, read.notes());
     }
     if let Some((left_empty, notes)) = on_layers {
-        let empty = if left_empty { EPS_LEFT_EMPTY } else { "" };
-        v.warnings.push(format!("{LAYERS_UNREAD} ({why}): {HOLD_EPS_ART}{empty}"));
+        v.warnings.push(if left_empty {
+            format!("{LAYERS_UNREAD} ({why}): {HOLD_EPS_ART}{EPS_LEFT_EMPTY}")
+        } else {
+            format!("{LAYERS_UNREAD} ({why}): {HOLD_EPS_ART}")
+        });
         add_legacy_name_notes(&mut v.warnings, notes);
         return Ok(v);
     }
@@ -367,9 +370,9 @@ pub fn layered_ai_with_mismatch(
     names: ai::NameEncoding,
 ) -> Result<(Document, Vec<String>, bool, bool), String> {
     cancel::check().map_err(|e| e.to_string())?;
-    let unread = |mut all: Vec<String>, why: &str| {
-        all.push(format!("{LAYERS_UNREAD} from its editing data ({why}): {FROM_PDF_PART}"));
-        all
+    let unread = |mut warnings: Vec<String>, why: &str| {
+        warnings.push(format!("{LAYERS_UNREAD} from its editing data ({why}): {FROM_PDF_PART}"));
+        warnings
     };
     let AiLayers { data, structure, alone, mut text, page_widths, page_frame, pdf_trim, srgb_but } = layers;
     let (page, bounding_source) = match page_frame {
@@ -442,8 +445,11 @@ pub fn layered_ai_with_mismatch(
         let mut all = match on_layers {
             None => unread(warnings, why),
             Some(left_empty) => {
-                let empty = if left_empty { LEFT_EMPTY } else { "" };
-                warnings.push(format!("{LAYERS_UNREAD} from its editing data ({why}): {HOLD_PAGE_ART}{empty}"));
+                warnings.push(if left_empty {
+                    format!("{LAYERS_UNREAD} from its editing data ({why}): {HOLD_PAGE_ART}{LEFT_EMPTY}")
+                } else {
+                    format!("{LAYERS_UNREAD} from its editing data ({why}): {HOLD_PAGE_ART}")
+                });
                 warnings
             }
         };
@@ -1255,8 +1261,10 @@ fn use_symbols(
         LibraryPage::Pdf { unit, boards, trim } => data_scale(doc, unit, canvas, boards, trim.and_then(|t| t.sizes.as_deref())),
     };
     let Some(read) = ai::symbols(data, doc, names, page_scale) else { return };
-    let ai::Symbols { symbols, guides_warning, inks_warning, appearance_note, mut images, patterns, swatches, scale, blends_drawn } = read;
+    let ai::Symbols { symbols, guides_warning, inks_warning, swatch_warnings, appearance_note, mut images, patterns, swatches, scale, blends_drawn } =
+        read;
     warnings.extend(guides_warning.into_iter().chain(inks_warning));
+    add_notes(warnings, swatch_warnings);
     add_notes(warnings, appearance_note.map(str::to_owned).into_iter().collect());
     let (mut symbols, options): (Vec<_>, Vec<_>) = symbols.into_iter().unzip();
     if let Some(k) = scale {

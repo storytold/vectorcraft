@@ -12,7 +12,7 @@ use vectorcraft_doc::Document;
 use vectorcraft_text::{FontDb, FontFace, FontMatch, OpenedFont, WantedFont, WantedFonts};
 
 use super::findfiles::{self, Limits, Visitor};
-use super::{CommandSpec, EngineError, Result, Session, always, bad, bool_or, cmd, has_doc, openfont};
+use super::{CommandSpec, EngineError, Result, Session, always, bad, cmd, has_doc, openfont, recorded_switch_or};
 use crate::DocState;
 use crate::file_access::ScopeHandle;
 
@@ -284,7 +284,7 @@ fn font_list(v: &Value) -> Option<Vec<(String, String)>> {
 fn find(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "text.findFontFiles";
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    if bool_or(p, "stop", false) {
+    if recorded_switch_or(p, "stop", false, C)? {
         if let Some(f) = &s.font_search {
             f.search.stop();
         }
@@ -295,7 +295,7 @@ fn find(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(v) => Some(font_list(v).ok_or_else(|| bad(C, "each of `fonts` is {family, style?}; 1 to 1000 of them"))?),
     };
-    let seconds = p.get("maxSeconds").and_then(Value::as_f64).filter(|x| x.is_finite()).unwrap_or(60.0).clamp(1.0, 600.0);
+    let seconds = super::linkfiles::seconds_param(p, C)?;
     // Only checked here: the folder is read on a walker thread.
     let folder = folder
         .as_str()

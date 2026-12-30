@@ -12,7 +12,7 @@ use craft::ui::runtime::requests::PathKind;
 use serde_json::{Value, json};
 use vectorcraft_engine::cmd::webexport::{BACKGROUND_TYPES, background_hidden};
 
-use crate::dialogs::png_options::{check, choice, color_choice, normalize_colors};
+use crate::dialogs::png_options::{check, choice, color_choice, normalize_colors, set_color_choice};
 use crate::dialogs::{form, host};
 use crate::{VectorcraftApp, file_asks, io};
 
@@ -98,7 +98,14 @@ fn tabs(web: bool) -> Vec<ParamTab> {
                 choice("pageView", "View Document As:", &["image", "background"], &["Image", "Background"]),
                 image,
                 check("copyBackground", "Copy Background Image When Saving", true).enabled_when("pageView", "image").shown(!web),
-                color_choice("backgroundColor", "Color:", &BACKGROUNDS, &BACKGROUND_LABELS, |_| 0),
+                color_choice(
+                    "backgroundColor",
+                    "Color:",
+                    &BACKGROUNDS,
+                    &BACKGROUND_LABELS,
+                    |_| 0,
+                    |fields, key, value| set_color_choice(fields, key, &value, &BACKGROUNDS),
+                ),
             ],
         )
         .key("background"),

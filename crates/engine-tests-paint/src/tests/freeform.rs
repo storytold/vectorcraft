@@ -662,6 +662,59 @@ fn a_deletion_with_explicit_targets_updates_only_the_saved_points_paint() {
 }
 
 #[test]
+fn an_implicit_edit_follows_each_new_point_on_mixed_freeform_gradients() {
+    let (mut s, square) = freeform_rect();
+    let wide = shape(&mut s, "shape.rectangle", 300.0, 100.0, 150.0, 50.0);
+    run(&mut s, "paint.editGradient", json!({"kind": "freeform"}));
+    assert_ne!(points(&s, square).points.len(), points(&s, wide).points.len());
+    run(&mut s, "select.set", json!({"ids": [square.0, wide.0]}));
+    let ramps = |s: &Session| [square, wide].map(|id| points(s, id));
+    let original = ramps(&s);
+    run(&mut s, "paint.freeform.addPoint", json!({"at": [170, 150], "color": "#800080"}));
+    let mut added = ramps(&s);
+    run(&mut s, "paint.freeform.setPoint", json!({"color": "#00ff00"}));
+    for ramp in &mut added {
+        ramp.points.last_mut().unwrap().color = Color::rgb8(0, 255, 0);
+    }
+    assert_eq!(ramps(&s), added, "each ramp keeps every earlier point and recolors the new one");
+
+    let mut explicit = added.clone();
+    run(&mut s, "paint.freeform.setPoint", json!({"index": 0, "opacity": 0.5}));
+    for ramp in &mut explicit {
+        ramp.points.first_mut().unwrap().opacity = 0.5;
+    }
+    assert_eq!(ramps(&s), explicit, "an explicit index still names the same numbered point in both ramps");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(ramps(&s), added);
+    run(&mut s, "paint.freeform.deletePoint", json!({}));
+    assert_eq!(ramps(&s), original, "deleting the selection removes the new point from each ramp");
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "paint.freeform.setPoint", json!({"spread": 0.5}));
+    for ramp in &mut added {
+        ramp.points.last_mut().unwrap().spread = 0.5;
+    }
+    assert_eq!(ramps(&s), added, "Undo restores the new point marks for both ramps");
+}
+
+/// The color of a point added to several gradients is compared at that point's place in each of them.
+#[test]
+fn an_added_points_color_is_compared_at_its_place_in_each_gradient() {
+    let (mut s, square) = freeform_rect();
+    let wide = shape(&mut s, "shape.rectangle", 300.0, 100.0, 150.0, 50.0);
+    run(&mut s, "paint.editGradient", json!({"kind": "freeform"}));
+    run(&mut s, "select.set", json!({"ids": [square.0, wide.0]}));
+    run(&mut s, "paint.freeform.addPoint", json!({"at": [170, 150], "color": "#800080"}));
+    assert_ne!(points(&s, square).points.len(), points(&s, wide).points.len(), "the point has another index in each");
+
+    let index = s.selected_freeform_point().unwrap();
+    let tag = s.added_freeform_point_tag(index);
+    assert!(tag.is_some());
+    let paints = s.gradient_edit_paints(false).unwrap();
+    assert!(paints.all_freeform_point_colors_match(index, tag, Color::rgb8(128, 0, 128)));
+    assert!(!paints.all_freeform_point_colors_match(index, tag, Color::rgb8(0, 255, 0)));
+}
+
+#[test]
 fn lines_join_split_and_follow_the_selection() {
     let (mut s, id) = freeform_rect();
     assert_eq!(run(&mut s, "paint.freeform.addLine", json!({"points": [0, 1]}))["line"], json!(0));
@@ -699,6 +752,57 @@ fn freeform_commands_refuse_a_number_or_boolean_given_as_text() {
     let g = run(&mut s, "paint.freeform.get", json!({"stroke": false}));
     assert_eq!(g["lines"][0].as_array().map(Vec::len), Some(3));
     assert_eq!(points(&s, id).lines[0].len(), 3);
+}
+
+/// Out-of-range numbers and missing or malformed points are refused without changing the gradient or
+/// undo history. A saved step still uses the nearest end and the first two coordinates.
+#[test]
+fn freeform_commands_refuse_a_number_outside_its_range() {
+    let (mut s, id) = freeform_rect();
+    run(&mut s, "paint.freeform.addLine", json!({"points": [0, 1]}));
+    let (before, undo) = (points(&s, id), s.doc().unwrap().history.undo.len());
+    for (cmd, p, expected) in [
+        ("paint.freeform.setPoint", json!({"index": 0, "opacity": -0.1}), "`opacity` must be from 0 to 1"),
+        ("paint.freeform.setPoint", json!({"index": 0, "spread": 100.5}), "`spread` must be from 0 to 1"),
+        ("paint.freeform.addPoint", json!({"at": [150, 150], "opacity": 101}), "`opacity` must be from 0 to 1"),
+        ("paint.freeform.addPoint", json!({}), "missing `at` [x, y]"),
+        ("paint.freeform.addPoint", json!({"at": null}), "`at` must be [x, y]"),
+        ("paint.freeform.addPoint", json!({"at": [150, 150, 0]}), "`at` must be [x, y]"),
+        ("paint.freeform.setPoint", json!({"index": 0, "at": [150, 150, 0]}), "`at` must be [x, y]"),
+        ("paint.freeform.splitLine", json!({"line": 0, "segment": 0, "t": 1.5}), "`t` must be from 0 to 1, not 1.5"),
+        ("paint.freeform.splitLine", json!({"line": 0, "segment": 0, "t": -1}), "`t` must be from 0 to 1, not -1"),
+    ] {
+        let error = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(error.contains(expected), "{cmd} {p}: {error}");
+        assert_eq!((points(&s, id), s.doc().unwrap().history.undo.len()), (before.clone(), undo), "{cmd} {p}");
+    }
+    // Both ends of the percentage.
+    run(&mut s, "paint.freeform.setPoint", json!({"index": 0, "opacity": 0, "spread": 100}));
+    let p = points(&s, id).points[0];
+    assert_eq!((p.opacity, p.spread), (0.0, 1.0));
+
+    s.replay("paint.freeform.setPoint", &json!({"index": 0, "opacity": 250, "spread": -3, "at": [150, 160, 0]})).unwrap();
+    let p = points(&s, id).points[0];
+    assert_eq!((p.opacity, p.spread), (1.0, 0.0));
+    assert!(close(p.at, Point::new(150.0, 160.0)), "{:?}", p.at);
+    let i = s.replay("paint.freeform.splitLine", &json!({"line": 0, "segment": 0, "t": 1.5})).unwrap()["index"].as_u64().unwrap() as usize;
+    let f = points(&s, id);
+    assert!(close(f.points[i].at, f.points[1].at), "the split is at the segment's end");
+}
+
+#[test]
+fn set_fill_refuses_a_freeform_point_with_opacity_above_100() {
+    let (mut s, id) = freeform_rect();
+    let before = node(&s, id).appearance.fill_paint();
+    let p = json!({
+        "gradient": {
+            "kind": "freeform",
+            "freeform": {"points": [{"at": [150, 150], "color": "#ff0000", "opacity": 150}]}
+        }
+    });
+    let error = s.execute("paint.setFill", &p).unwrap_err().to_string();
+    assert!(error.contains("freeform point 0: `opacity` must be from 0 to 1, or a percentage up to 100, not 150"), "{error}");
+    assert_eq!(node(&s, id).appearance.fill_paint(), before);
 }
 
 #[test]

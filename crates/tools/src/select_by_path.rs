@@ -66,7 +66,13 @@ fn remember_hit(ids: &mut Vec<NodeId>, seen: &mut Option<HashSet<NodeId>>, id: N
 
 impl SelectByPathTool {
     fn touch_options(cx: &ToolContext, ignore_fills: bool) -> PathTouchOptions {
-        PathTouchOptions { scope: cx.isolation, outline: cx.outline, skip_guides: !cx.guides, ignore_fills, type_path_only: cx.type_path_only }
+        PathTouchOptions {
+            scope: cx.isolation,
+            outline: cx.outline,
+            skip_guides: !cx.guides_pickable,
+            ignore_fills,
+            type_path_only: cx.type_path_only,
+        }
     }
 
     fn clear_drag(&mut self) {

@@ -206,6 +206,9 @@ pub(crate) enum Op {
     /// `value` → nothing: initializes the nearest binding of `names[i]`, a `let`, a `const` or
     /// a parameter of a function with default or rest parameters.
     InitVar(u32),
+    /// `value` → nothing: assigns the variable `names[i]` and, where it is a property of an object,
+    /// makes that property a constant ([`crate::Options::var_constants`]).
+    InitConstant(u32),
     /// Pushes the value of the parameter `names[i]` of the running function, initialized or not.
     LoadParam(u32),
     /// Ends the parameters of a function with default or rest parameters: enters the environment
@@ -588,7 +591,7 @@ fn effect(op: Op, finally_tables: &[Vec<u32>]) -> Result<Effect, String> {
         Op::ForEachValue(n) => e(n + 2, n + 3),
         Op::SetDefaultNamespace => e(1, 0),
         Op::PushBlock(_) | Op::CopyEnv | Op::BodyEnv | Op::StrictClass(_) => e(0, 0),
-        Op::InitVar(_) | Op::AnnexB(_) => e(1, 0),
+        Op::InitVar(_) | Op::InitConstant(_) | Op::AnnexB(_) => e(1, 0),
         Op::LoadParam(_) | Op::TemplateObject(_) => e(0, 1),
         Op::ArraySpread | Op::NewSpread => e(2, 1),
         Op::CallSpread(_) => e(3, 1),
@@ -648,6 +651,7 @@ fn check_indices(op: Op, code: &Code) -> Result<(), String> {
         | Op::SetFunctionName(i)
         | Op::PushCatch(i)
         | Op::InitVar(i)
+        | Op::InitConstant(i)
         | Op::LoadParam(i)
         | Op::AnnexB(i) => check(i, code.names.len(), "name"),
         Op::Closure(i) | Op::ClassStart { ctor: i, .. } | Op::ClassMethod { func: i, .. } | Op::InitMethodKey { func: i, .. } => {

@@ -71,12 +71,18 @@ impl Session {
         // effects of the instance's fill and stroke draw them.
         vectorcraft_doc::hit::set_instance_row_art(vectorcraft_render::effects::add_instance_row_effects_to_parts);
         vectorcraft_doc::hit::set_instance_reshapes(vectorcraft_render::effects::has_item_geometry);
+        // The 9-slice guides of a symbol place an object with mapped symbols in one piece.
+        vectorcraft_doc::set_draws_mapped_symbols(|doc, n| whole_geometry_work(|| vectorcraft_render::effects::draws_mapped_symbols(doc, n)));
         // Clicks inside a clip group fall in the region its clipping path's effects give it.
         vectorcraft_doc::hit::set_clip_region(|clip| whole_geometry_work(|| vectorcraft_render::effects::reshaped_clip_outline(clip)));
+        // Clicks and marquees reach the art in a mask of type where the letters cover it.
+        vectorcraft_doc::hit::set_type_region(|clip| whole_geometry_work(|| vectorcraft_render::effects::clip_outline(clip)));
         // Clicks and marquees find paths, compound paths, groups, layers and live objects where their
         // geometry effects draw them.
         vectorcraft_doc::hit::set_drawn_art(|symbols, n| whole_geometry_work(|| vectorcraft_render::effects::preview::drawn_art(symbols, n)));
         vectorcraft_doc::hit::set_live_reshapes(|n| vectorcraft_render::effects::has_geometry(&n.appearance.effects));
+        // The Crop Marks of a clipping path go around what plug-in effects make of its shape.
+        vectorcraft_doc::hit::set_plugin_reshapes(vectorcraft_render::effects::is_geometry_only);
         vectorcraft_doc::hit::set_trimmed_stroke_hit(
             stroke::trimmed_stroke_hit,
             stroke::trimmed_stroke_hit_segment,
@@ -251,6 +257,8 @@ impl Session {
             image_hand_off: None,
             art_hand_off: None,
             embed_hand_off: None,
+            relink_hand_off: None,
+            update_hand_off: None,
             trace_hand_off: None,
             centerline_hand_off: None,
             concept: Default::default(),
@@ -693,7 +701,7 @@ impl Session {
         // The type in brush art gets its fonts but, as in a document, no measured bounds.
         for art in clip.brushes.iter_mut().flat_map(vectorcraft_brush::Brush::art_mut) {
             let mut root = Arc::new(art.clone());
-            if names.resolve_tree(&mut root) {
+            if names.resolve_tree(&mut root, &mut ChangedMasks::default()) {
                 *art = Arc::unwrap_or_clone(root);
                 found = true;
             }
@@ -787,8 +795,9 @@ impl Session {
         st.change_unsaved(|doc| {
             let before = cmd::repeater::stored_art_has_wrap(doc).then(|| doc.clone());
             let doc = Arc::make_mut(doc);
+            let mut masks = ChangedMasks::default();
             for tree in text_trees_mut(doc) {
-                each_text_where(tree, &mut stale, &mut cmd::typecmd::refresh_bounds_for_first_frame);
+                change_text(tree, &mut masks, &mut |t| stale(t).then(|| measured_again(t)));
             }
             // Inline graphics take their size from their symbols' art, whose type may just have
             // been measured again: the text holding one whose size changed is measured again too,
@@ -1003,15 +1012,16 @@ impl Session {
 
     /// Measure the clipboard's type measured before the fonts last changed, in the fonts now, so
     /// it pastes with the bounds the same type of an open document has. When a panic (a bug)
-    /// stops that, the clipboard stays as it was, counted as measured. So does one that no paste
-    /// takes ([`Clipboard::check_mask_copies`]): measuring copies the opacity mask of each object.
+    /// stops that, the clipboard stays as it was, counted as measured. So does one whose objects share
+    /// too large an opacity mask ([`Clipboard::check_document_masks`]): measuring copies the mask of each
+    /// object.
     fn measure_clipboard_type(&mut self) {
         // Read before measuring: a change made meanwhile is measured by the next call.
         let now = cmd::fonts::generation();
         if type_is_measured(&self.clipboard, now) {
             return;
         }
-        if self.clipboard.check_mask_copies(1).is_ok()
+        if self.clipboard.check_document_masks().is_ok()
             && let Ok(Some(measured)) = crate::guard::catch_panic(|| clipboard_in_fonts_now(&self.clipboard))
         {
             self.clipboard = measured;
@@ -1346,10 +1356,11 @@ fn measure_type(doc: &mut Arc<Document>, threads_wait: bool) -> bool {
     if resolves {
         resolve_fonts(Arc::make_mut(doc));
     }
+    let mut masks = ChangedMasks::default();
     let mut trees = vec![];
     for (i, tree) in text_trees(doc).enumerate() {
         let mut tree = tree.clone();
-        if remeasure_tree(&mut tree) {
+        if change_text(&mut tree, &mut masks, &mut remeasured) {
             trees.push((i, tree));
         }
     }
@@ -1357,7 +1368,7 @@ fn measure_type(doc: &mut Arc<Document>, threads_wait: bool) -> bool {
     let mut original = vec![];
     for (i, art) in doc.pattern_edit.iter().filter_map(|e| e.original.as_ref()).flat_map(|p| p.art.iter()).enumerate() {
         let mut art = art.clone();
-        if remeasure_tree(&mut art) {
+        if change_text(&mut art, &mut masks, &mut remeasured) {
             original.push((i, art));
         }
     }
@@ -1472,25 +1483,27 @@ impl<'a> NamedFonts<'a> {
         }
     }
 
-    /// Resolve the names in a tree and report whether it held any.
-    fn resolve_tree(&self, tree: &mut Arc<Node>) -> bool {
-        let mut found = false;
-        each_text_where(tree, &mut |t| t.runs.iter().any(|r| self.of_run(r).is_some()), &mut |t| {
-            self.resolve(&mut t.runs);
-            found = true;
-        });
-        found
+    /// Resolve the names in a tree, one of a pass with `masks`, and report whether it held any.
+    fn resolve_tree(&self, tree: &mut Arc<Node>, masks: &mut ChangedMasks) -> bool {
+        change_text(tree, masks, &mut |t| {
+            t.runs.iter().any(|r| self.of_run(r).is_some()).then(|| {
+                let mut named = t.clone();
+                self.resolve(&mut named.runs);
+                named
+            })
+        })
     }
 
     /// Resolve font names in the document's trees and in the original art of an edited pattern.
     fn resolve_in_trees(&self, doc: &mut Document) -> bool {
+        let mut masks = ChangedMasks::default();
         let mut found = false;
         for tree in text_trees_mut(doc) {
-            found |= self.resolve_tree(tree);
+            found |= self.resolve_tree(tree, &mut masks);
         }
         let art = doc.pattern_edit.iter_mut().filter_map(|e| e.original.as_mut()).flat_map(|p| p.art.iter_mut());
         for tree in art {
-            found |= self.resolve_tree(tree);
+            found |= self.resolve_tree(tree, &mut masks);
         }
         found
     }
@@ -1506,7 +1519,7 @@ impl<'a> NamedFonts<'a> {
                 let Ok(brush) = vectorcraft_brush::Brush::from_json(entry.clone()) else { continue };
                 for (key, art) in cmd::repeater::brush_roots(&brush) {
                     let mut root = Arc::new(art.clone());
-                    if self.resolve_tree(&mut root)
+                    if self.resolve_tree(&mut root, &mut ChangedMasks::default())
                         && let Some(raw) = entry.get_mut(key)
                         && let (Ok(before), Ok(after)) = (serde_json::to_value(art), serde_json::to_value(root))
                     {
@@ -1570,8 +1583,9 @@ fn clipboard_in_fonts_now(clip: &Clipboard) -> Option<Clipboard> {
     let _limit = vectorcraft_doc::canvas::CoordLimit::set(before.coord_limit().max(clip.source_canvas.coord_limit()));
     let _fonts = vectorcraft_text::FontDb::global().lend_document_composite_fonts(&before.composite_fonts);
     let mut d = before.clone();
+    let mut masks = ChangedMasks::default();
     for tree in text_trees_mut(&mut d) {
-        remeasure_tree(tree);
+        change_text(tree, &mut masks, &mut remeasured);
     }
     d.resolve_inline_art_with(&mut cmd::typecmd::refresh_bounds_for_first_frame);
     // Symbols, graph designs, patterns and opacity masks are copied whole, with the wrap objects of
@@ -1672,30 +1686,72 @@ fn sample_repeaters(
 /// Measure the type in tree `n` (opacity mask art included) in the fonts now → whether any of it
 /// measured differently. Only that type and the nodes on the way to it are copied.
 pub(crate) fn remeasure_tree(n: &mut Arc<Node>) -> bool {
-    let mut changed = false;
-    if let NodeKind::Text(t) = &n.kind {
-        let mut measured = (**t).clone();
-        cmd::typecmd::refresh_bounds_for_first_frame(&mut measured);
-        if measured != **t {
-            if let NodeKind::Text(t) = &mut Arc::make_mut(n).kind {
-                **t = measured;
-            }
-            changed = true;
+    change_text(n, &mut ChangedMasks::default(), &mut remeasured)
+}
+
+/// `t` measured in the fonts now, `None` when it measures as it did.
+fn remeasured(t: &TextObject) -> Option<TextObject> {
+    let measured = measured_again(t);
+    (measured != *t).then_some(measured)
+}
+
+/// A copy of `t` measured in the fonts now.
+fn measured_again(t: &TextObject) -> TextObject {
+    let mut measured = t.clone();
+    cmd::typecmd::refresh_bounds_for_first_frame(&mut measured);
+    measured
+}
+
+/// The art of the opacity masks that [`change_text`] has changed, for all the trees of one pass: the
+/// objects that shared a mask share the changed one, so the pass makes one copy of it however many
+/// objects have it. By the address of the art before the change, which is kept here so that no other
+/// art gets that address; `None` for art the change left as it was.
+#[derive(Default)]
+struct ChangedMasks(HashMap<*const Node, (Arc<Node>, Option<Arc<Node>>)>);
+
+impl ChangedMasks {
+    /// `art` after `change` ([`change_text`]), `None` when that leaves it as it is.
+    fn changed(&mut self, art: &Arc<Node>, change: &mut dyn FnMut(&TextObject) -> Option<TextObject>) -> Option<Arc<Node>> {
+        let shared = Arc::strong_count(art) > 1;
+        if shared && let Some((_, made)) = self.0.get(&Arc::as_ptr(art)) {
+            return made.clone();
         }
+        let mut made = art.clone();
+        let made = change_text(&mut made, self, change).then_some(made);
+        if shared {
+            self.0.insert(Arc::as_ptr(art), (art.clone(), made.clone()));
+        }
+        made
     }
-    if let Some(mask) = n.extras().mask.as_deref() {
-        let mut art = mask.art.clone();
-        if remeasure_tree(&mut art) {
-            if let Some(m) = Arc::make_mut(n).extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
-                m.art = art;
-            }
-            changed = true;
+}
+
+/// Give the type in tree `n` (opacity mask art included) what `change` makes of it, `None` for type that
+/// stays → whether any changed. Only that type and the nodes on the way to it are copied. `change` gives
+/// equal type the same result: it sees the type in a mask that objects share once.
+fn change_text(n: &mut Arc<Node>, masks: &mut ChangedMasks, change: &mut dyn FnMut(&TextObject) -> Option<TextObject>) -> bool {
+    let mut changed = false;
+    if let NodeKind::Text(t) = &n.kind
+        && let Some(new) = change(t)
+    {
+        if let NodeKind::Text(t) = &mut Arc::make_mut(n).kind {
+            **t = new;
         }
+        changed = true;
+    }
+    let art = match n.extras().mask.as_deref() {
+        Some(mask) => masks.changed(&mask.art, change),
+        None => None,
+    };
+    if let Some(art) = art {
+        if let Some(m) = Arc::make_mut(n).extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
+            m.art = art;
+        }
+        changed = true;
     }
     let mut children = vec![];
     for (i, c) in n.children().into_iter().flatten().enumerate() {
         let mut c = c.clone();
-        if remeasure_tree(&mut c) {
+        if change_text(&mut c, masks, change) {
             children.push((i, c));
         }
     }
@@ -1752,5 +1808,41 @@ pub(crate) fn each_text_in(n: &mut Node, pick: &mut dyn FnMut(&TextObject) -> bo
     }
     for c in n.children_mut().into_iter().flatten() {
         each_text_where(c, pick, act);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Finding the font of type in an opacity mask that objects share, in the layers and in a pattern,
+    /// makes one copy of the mask, which they all share.
+    #[test]
+    fn a_font_name_in_a_shared_opacity_mask_is_resolved_once_for_all_its_objects() {
+        let style = vectorcraft_doc::CharStyle { font_family: "Stored-Name".into(), ..Default::default() };
+        let names = BTreeSet::from([(style.font_family.clone(), style.font_style.clone())]);
+        let text = TextObject::point(craft_geom::Point::ZERO, "Mask", style);
+        let art = Node::new(NodeId(100), NodeKind::Text(Box::new(text)));
+        let mask = vectorcraft_doc::OpacityMask::new(art, true);
+        let before = mask.art.clone();
+        let object = |id: u64| {
+            let path = Node::path(NodeId(id), craft_geom::PathData::default(), vectorcraft_doc::Appearance::default());
+            path.with_mask(Some(Box::new(mask.clone())))
+        };
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        for id in 200..203 {
+            d.insert(Some(layer), usize::MAX, object(id)).unwrap();
+        }
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Marks", vec![Arc::new(object(203))]));
+
+        assert!(NamedFonts::of(&names).resolve_in_trees(&mut d));
+        let objects = d.layers[0].children().unwrap().iter().chain(&d.patterns[0].art);
+        let after: Vec<&Arc<Node>> = objects.map(|n| &n.extras().mask.as_ref().unwrap().art).collect();
+        assert_eq!(after.len(), 4);
+        assert!(!Arc::ptr_eq(after[0], &before), "the document has a copy of the mask");
+        for art in &after[1..] {
+            assert!(Arc::ptr_eq(art, after[0]));
+        }
     }
 }

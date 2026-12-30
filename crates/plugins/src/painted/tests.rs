@@ -60,7 +60,7 @@ fn linked_paints_take_the_global_swatch_color() {
     let fills = json!([solid(json!({"swatch": "Brand", "tint": 0.5})), solid(json!({"swatch": "Plain"})), solid(json!({})), gradient]);
     let strokes = json!([{"paint": solid(json!({"swatch": "Brand"}))}]);
     let pieces = decode(&out(json!([{"path": square(), "fills": fills, "strokes": strokes}])), Scope::Object, FillRule::NonZero).unwrap();
-    let pieces = with_swatch_colors(std::sync::Arc::new(pieces), &doc);
+    let pieces = with_swatch_colors(std::sync::Arc::new(pieces), &doc, None);
     let color = |p: &Paint| match p {
         Paint::Solid { color, .. } => *color,
         Paint::Gradient(g) => g.gradient.stops[0].color,
@@ -353,15 +353,20 @@ fn gradient_settings_out_of_range_are_taken_as_given() {
     let unused = read(&json!([of_kind(contour(-1.0), "Linear")])).unwrap();
     let Some([Paint::Gradient(g)]) = unused[0].fills.as_deref() else { panic!("one gradient") };
     assert_eq!(g.contour, None);
-    for (fill, at) in [
-        (json!(conic(0.001)), "geom.aspect"),
-        (json!(conic(-0.002)), "geom.aspect"),
-        (json!(conic(1e100)), "geom.aspect"),
-        (radial, "geom.aspect"),
-        (json!(contour(-1.0)), "contour.distance"),
+    // Only a conic gradient's error names the range of a mirrored one.
+    let (least, most) = GradientGeom::ASPECT_RANGE.into_inner();
+    let one_range = format!("`aspect` must be from {least} to {most}");
+    let both_ranges = format!("{one_range}, or from -{most} to -{least}");
+    for (fill, at, why) in [
+        (json!(conic(0.001)), "geom.aspect", both_ranges.as_str()),
+        (json!(conic(-0.002)), "geom.aspect", &both_ranges),
+        (json!(conic(1e100)), "geom.aspect", &both_ranges),
+        (radial, "geom.aspect", &one_range),
+        (json!(contour(-1.0)), "contour.distance", "`distance` must be above 0"),
     ] {
         let e = read(&json!([fill])).unwrap_err().to_string();
-        assert!(e.contains(&format!("objects[0].fills[0].{at}:")), "{at}: {e}");
+        assert!(e.contains(&format!("objects[0].fills[0].{at}: {why}")), "{at}: {e}");
+        assert_eq!(e.contains("or from -"), why == both_ranges, "{at}: {e}");
     }
 }
 
@@ -475,13 +480,46 @@ fn linked_spot_stop_plates_are_kept() {
     let pieces =
         decode(&out(json!([{"path": square(), "fills": [fill], "strokes": [{"paint": stroke}]}])), Scope::Object, FillRule::NonZero).unwrap();
     assert!(check_references(&pieces, Some(&doc)).is_ok());
-    let pieces = with_swatch_colors(std::sync::Arc::new(pieces), &doc);
+    let pieces = with_swatch_colors(std::sync::Arc::new(pieces), &doc, None);
     let plates = |p: &Paint| match p {
         Paint::Gradient(g) => g.gradient.stops.iter().map(|s| s.plates).collect::<Vec<_>>(),
         _ => panic!("{p:?}"),
     };
     assert_eq!(plates(&pieces[0].fills.as_ref().unwrap()[0]), [Some([0.0; 4]), Some([0.1, 0.2, 0.3, 0.4])]);
     assert_eq!(plates(&pieces[0].strokes.as_ref().unwrap()[0].paint), [None, Some([0.1, 0.2, 0.3, 0.4])]);
+}
+
+/// The color of a stop with process `plates` is how they look with the ink: the one of a stop of the same inks that
+/// the effect was given, and otherwise the mix of the plates and the ink's current color.
+#[test]
+fn stops_with_plates_show_the_mix_with_their_ink() {
+    let mut doc = Document::new(100.0, 100.0);
+    doc.swatches.push(Swatch { name: "Ink".into(), paint: Paint::solid(Color::cmyk(0.0, 0.5, 1.0, 0.0)), global: true, spot: true });
+    let fill = ramp(plated(json!({"swatch": "Ink"})), json!({}));
+    let pieces = std::sync::Arc::new(decode(&out(json!([{"path": square(), "fills": [fill]}])), Scope::Object, FillRule::NonZero).unwrap());
+    let shown = |doc: &Document, given: &[Color]| {
+        let layer = |color: &Color| {
+            let mut paint: Paint = serde_json::from_value(ramp(plated(json!({"swatch": "Ink"})), json!({}))).unwrap();
+            let Paint::Gradient(g) = &mut paint else { panic!("a gradient") };
+            g.gradient.stops[1].color = *color;
+            AppearanceItem::Fill(FillLayer::new(paint))
+        };
+        let look = Appearance { items: given.iter().map(layer).collect(), ..Appearance::default() };
+        let pieces = with_swatch_colors(pieces.clone(), doc, Some(&look));
+        let Paint::Gradient(g) = &pieces[0].fills.as_ref().unwrap()[0] else { panic!("a gradient") };
+        g.gradient.stops[1].color
+    };
+    let near = |color: Color, want: [f32; 4]| {
+        let Color::Cmyk { c, m, y, k } = color else { panic!("{color:?}") };
+        let apart = [c, m, y, k].iter().zip(want).map(|(a, b)| (a - b).abs()).fold(0.0, f32::max);
+        assert!(apart < 1e-5, "{color:?}, not {want:?}");
+    };
+    let file_mix = Color::cmyk(0.2, 0.7, 0.9, 0.4);
+    assert_eq!(shown(&doc, &[file_mix]), file_mix, "the color of the given stop");
+    assert_eq!(shown(&doc, &[file_mix, Color::WHITE]), Color::gray(1.0), "given stops that differ keep the color returned");
+    near(shown(&doc, &[]), [0.1, 0.6, 1.0, 0.4]);
+    doc.swatch_mut("Ink").unwrap().paint = Paint::solid(Color::cmyk(0.5, 0.0, 0.0, 0.0));
+    near(shown(&doc, &[]), [0.55, 0.2, 0.3, 0.4]);
 }
 
 /// A stop in the full ink of a swatch whose tints are mixed from an RGB color takes that source, also
@@ -495,7 +533,7 @@ fn stops_in_their_swatchs_color_take_the_source_of_its_tints() {
     let stops = json!([{"offset": 0, "color": ink, "swatch": "Ink"}, {"offset": 1, "color": Color::cmyk(0.0, 0.0, 0.0, 0.0)}]);
     let fill = json!({"type": "gradient", "gradient": {"kind": "Linear", "stops": stops}});
     let pieces = decode(&out(json!([{"path": square(), "fills": [fill]}])), Scope::Object, FillRule::NonZero).unwrap();
-    let pieces = with_swatch_colors(std::sync::Arc::new(pieces), &doc);
+    let pieces = with_swatch_colors(std::sync::Arc::new(pieces), &doc, None);
     let Paint::Gradient(g) = &pieces[0].fills.as_ref().unwrap()[0] else { panic!("a gradient") };
     assert_eq!(g.gradient.stops.iter().map(GradientStop::tint_source).collect::<Vec<_>>(), [Some(rgb), None]);
 }

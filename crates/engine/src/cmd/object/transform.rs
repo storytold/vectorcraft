@@ -588,7 +588,7 @@ pub(super) const TRANSFORM_SWITCHES: [&str; 13] = [
 /// `xf` on `n` with Transform Objects (`objects`, see [`transforms_objects`]) on or off. The objects
 /// in `n` that are aligned to the pixel grid snap to it again ([`super::pixelgrid::keep_pixel_aligned`]).
 pub(crate) fn transform_node(n: &mut Node, xf: Affine, sc: Scaling, objects: bool) -> bool {
-    let sc = Scaling { start_corner_axes: true, ..sc };
+    let sc = sc.for_edit();
     if objects {
         n.transform(xf, sc);
         return super::pixelgrid::keep_pixel_aligned(n, sc);
@@ -676,7 +676,7 @@ pub(crate) fn transform_node_in_frame(n: &mut Node, stored: Affine, canvas: Affi
     if !objects || frame == Affine::IDENTITY {
         return transform_node(n, stored, sc, objects);
     }
-    let sc = Scaling { start_corner_axes: true, ..sc };
+    let sc = sc.for_edit();
     if sc.repeater_extent != RepeaterExtent::Whole && sc.patterns {
         n.transform(stored, Scaling { pattern_frame: Some(frame), ..sc });
     } else {
@@ -929,6 +929,8 @@ fn apply_transform_moving_guides(
         let doc = &s.doc()?.doc;
         let frames: HashMap<NodeId, Affine> =
             if drawn && objects { drawn_transforms(doc, ids.iter().copied()).into_iter().collect() } else { HashMap::new() };
+        // Where blends draw older envelopes, whose contents turn from there also without `drawn`.
+        let corners = doc.corner_placements(ids.iter().copied().filter(|_| objects && !is_translation));
         let copied_keys = HeldKeys::of(doc, ids.iter().copied().filter(|_| drawn && objects && copy));
         let originals: Vec<NodeId> = ids.iter().copied().filter(|id| paths.contains_key(id)).collect();
         let transform_mesh = |doc: &Document, id| {
@@ -976,7 +978,7 @@ fn apply_transform_moving_guides(
             // case; copies and a settled typing session need paths from the edited document.
             let paths = if reindex { d.index_paths(targets.iter().copied()) } else { paths };
             let mut extent_targets = Vec::new();
-            let turned_copies = copy && !(frames.is_empty() && copied_keys.is_empty());
+            let turned_copies = copy && !(frames.is_empty() && corners.is_empty() && copied_keys.is_empty());
             let copies: Vec<(NodeId, NodeId)> = if turned_copies { originals.iter().copied().zip(targets.iter().copied()).collect() } else { vec![] };
             let copied_from: HashMap<NodeId, NodeId> = copies.iter().map(|(from, to)| (*to, *from)).collect();
             let frame_for = |id: &NodeId| frames.get(copied_from.get(id).unwrap_or(id)).copied().unwrap_or(Affine::IDENTITY);
@@ -1005,6 +1007,9 @@ fn apply_transform_moving_guides(
                     // A frame out of reach is refused: transforming the object would scale its type.
                     if objects && areas && super::bounds::area_text(n).is_some() {
                         return Err(bad("object.transform", "an area type frame would reach past the canvas"));
+                    }
+                    if let Some(placement) = corners.get(copied_from.get(id).unwrap_or(id)) {
+                        n.start_corner_axes(*placement, Some((by, sc.repeater_extent)));
                     }
                     snapped |= transform_node_in_frame(n, by, xf, frame, sc, objects);
                     if before_extent.is_some() {
@@ -1111,6 +1116,12 @@ fn apply_transform_moving_guides(
         // A transform on the canvas repeated on objects that no blend turns stays one for the next repeat.
         if drawn {
             options["drawn"] = json!(true);
+        }
+        // Repeated on shapes without neighbors, a move that takes them along does so for the next repeat.
+        for key in [crate::history::NEIGHBORS, crate::history::NEIGHBORS_IN_OUTLINE] {
+            if bool_or(p, key, false) {
+                options[key] = json!(true);
+            }
         }
         crate::history::TransformAgain::record(st, edited, Some(LastTransform::Matrix(xf, options)), None);
     }
@@ -1355,7 +1366,7 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &["interpolate"], "object.nudge")?;
     let (Vec2 { x: dx, y: dy }, Vec2 { x: gx, y: gy }) = nudge_distance(&s.prefs, p)?;
     let objects = transforms_objects(p);
-    let with = p.get("with").is_some_and(|v| !v.is_null());
+    let with = p.get("with").is_some_and(|v| !v.is_null() && !v.as_array().is_some_and(Vec::is_empty));
     let mesh_points = crate::cmd::given(p, "meshPoints").is_some();
     let anchors = !s.doc()?.selection.anchors.is_empty();
     if mesh_points && !objects {
@@ -1367,10 +1378,16 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
     if mesh_points && !anchors && bool_or(p, "copy", false) {
         return Err(bad("object.nudge", "`copy` copies whole objects: leave `meshPoints` out"));
     }
-    if with && !(objects && anchors) {
-        return Err(bad("object.nudge", "`with` moves with direct-selected anchors, and none move"));
+    if with && !anchors && bool_or(p, "typeAreas", false) {
+        return Err(bad("object.nudge", "`with` and `typeAreas: true` cannot be used together without selected anchors"));
     }
-    if objects && (anchors || mesh_points) {
+    if with && !anchors && bool_or(p, "copy", false) {
+        return Err(bad("object.nudge", "`copy` copies whole objects: leave `with` out"));
+    }
+    if with && !(objects && !s.doc()?.selection.objects.is_empty()) {
+        return Err(bad("object.nudge", "`with` moves with the selected anchors or objects, and none move"));
+    }
+    if objects && (anchors || mesh_points || with) {
         // When the anchors move by 0, the document and its undo history stay as they are. The anchors
         // `with` lists and the points `meshPoints` lists are checked all the same.
         if dx == 0.0 && dy == 0.0 && !with && !mesh_points {
@@ -1378,8 +1395,8 @@ pub(super) fn nudge(s: &mut Session, p: &Value) -> Result<Value> {
         }
         let mut q = crate::cmd::passed_on(p, &["patterns", "interpolate", "with", "meshPoints", "drawn"]);
         (q["dx"], q["dy"]) = (json!(dx), json!(dy));
-        // Selected anchors always move by the step on the canvas.
-        if anchors {
+        // Selected anchors move on the canvas. With neighbors, whole-object moves default to canvas offsets.
+        if anchors || (with && crate::cmd::given(&q, "drawn").is_none()) {
             q["drawn"] = json!(true);
         }
         return crate::cmd::path::nudge_anchors(s, &q, Vec2::new(gx, gy));
@@ -1645,13 +1662,26 @@ pub(super) fn transform_again(s: &mut Session, p: &Value) -> Result<Value> {
             let guides = point_param(&options, crate::history::GUIDE_STEP).map(Point::to_vec2);
             // A move by canvas offset repeats on the canvas, also in a key that its blend turns.
             let moves = m.with_translation(Vec2::ZERO) == Affine::IDENTITY;
-            let on_canvas = moves && is_drawn(&options) && !bool_or(&options, "copy", false) && transforms_objects(&options);
+            let moves_art = moves && !bool_or(&options, "copy", false) && transforms_objects(&options);
+            let on_canvas = moves_art && is_drawn(&options);
+            // A move that took the neighbors of the shapes along takes those of the shapes selected now.
+            let neighbors = if moves_art && bool_or(&options, crate::history::NEIGHBORS, false) {
+                // Clipping masks hide the points that they hid for the move.
+                let outline = bool_or(&options, crate::history::NEIGHBORS_IN_OUTLINE, false);
+                s.with_tool_cx(crate::ViewInfo { outline, ..Default::default() }, |_, cx| vectorcraft_tools::shared::moved_along(cx))
+            } else {
+                vec![]
+            };
             let st = s.doc()?;
             let turned = |id: &NodeId| vectorcraft_doc::hit::drawn_transform(&st.doc, *id) != Affine::IDENTITY;
-            if on_canvas && !st.selection.anchors.is_empty() && st.selection.objects.iter().any(turned) {
-                let mut q = crate::cmd::passed_on(&options, &["patterns", "interpolate", "drawn"]);
+            if !neighbors.is_empty() || on_canvas && !st.selection.anchors.is_empty() && st.selection.objects.iter().any(turned) {
+                let neighbor_keys = [crate::history::NEIGHBORS, crate::history::NEIGHBORS_IN_OUTLINE];
+                let mut q = crate::cmd::passed_on(&options, &[&["patterns", "interpolate", "drawn"][..], &neighbor_keys].concat());
                 let by = m.translation();
                 (q["dx"], q["dy"]) = (json!(by.x), json!(by.y));
+                if !neighbors.is_empty() {
+                    q["with"] = neighbors.into();
+                }
                 return crate::cmd::path::move_anchors_again(s, &q, guides);
             }
             let ids = selected_roots_to_transform(s)?;

@@ -164,6 +164,9 @@ impl Default for Calligraphic {
 }
 
 impl Calligraphic {
+    /// Smallest drawn nib diameter at 1 pt stroke weight.
+    pub const MIN_NIB_SIZE: f64 = 0.05;
+
     /// The ranges of angle (°), roundness (%) and size (pt), and the most each varies.
     pub const RANGES: [(f64, f64); 3] = [(-180.0, 180.0), (0.0, 100.0), (0.0, 1296.0)];
     pub const MAX_VARIATION: [f64; 3] = [180.0, 100.0, 1296.0];
@@ -186,7 +189,7 @@ impl Calligraphic {
         // Compare the angle offset and the roundness and size after their drawing limits apply.
         let angle = |by: f64| by;
         let roundness = |by: f64| Self::moved(1, self.roundness, by).clamp(1.0, 100.0);
-        let size = |by: f64| Self::moved(2, self.size, by).max(0.05);
+        let size = |by: f64| Self::moved(2, self.size, by).max(Self::MIN_NIB_SIZE);
         let values: [&dyn Fn(f64) -> f64; 3] = [&angle, &roundness, &size];
         let modes = self.modes();
         let changes = |i: usize| {
@@ -1292,7 +1295,7 @@ fn replace_brush_art(brush: &mut Brush, art: &[Node]) {
 /// `doc` holds them.
 fn scope_brush(doc: &Document, brush: &mut Brush, key: &str) {
     for art in brush.art_mut() {
-        vectorcraft_doc::placed_document::rename_with_brushes(art, key);
+        vectorcraft_doc::placed_document::rename_with_brushes(art, doc, key);
         doc.relink_mounted_brush_art(key, art);
     }
 }
@@ -1329,6 +1332,36 @@ impl BrushLookup {
     pub fn pieces_along(&self, doc: &Document, path: &BezPath, stroke: &StrokeLayer, left: &mut usize) -> Option<Vec<Node>> {
         let (brush, stroke) = self.resolved_stroke(doc, stroke)?;
         Some(composited(brush.art_along(doc, Some(path), &stroke, left)?, &stroke))
+    }
+
+    /// The tiles that the stroke's pattern brush can draw along `path`, each once, with the art in them
+    /// that is bent along a path. Closed paths use no start or end tiles, and paths without corners use
+    /// no corner tiles. A pattern brush does not draw the dashes of its stroke, so they change nothing
+    /// here. As in the pieces of a brush, the symbols and patterns that draw a brushed stroke are left
+    /// out, and the tiles have the opacity and blend of the stroke. `None` for another kind of brush and
+    /// without a brush.
+    pub fn tiles_along(&self, doc: &Document, path: &BezPath, stroke: &StrokeLayer) -> Option<Vec<Node>> {
+        let (brush, stroke) = self.resolved_stroke(doc, stroke)?;
+        let brush = with_stroke_settings(&brush, &stroke);
+        let BrushKind::Pattern(pattern) = &brush.kind else { return None };
+        let drawn = warp::drawn_pattern_tiles(pattern, path);
+        let used = brush.numbered_art().into_iter().filter(|(tile, _)| drawn[*tile]);
+        let mut tiles: Vec<Node> = used.filter_map(|(_, art)| warp::tile_art(art)).collect();
+        leave_out_brushed(doc, &mut tiles, &mut Known::new());
+        for tile in &mut tiles {
+            tile.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
+        }
+        Some(composited(tiles, &stroke))
+    }
+
+    /// Whether the stroke's scatter brush takes the size, spacing, scatter or rotation of its copies
+    /// from random values. Those follow the coordinates of the path, so the copies along a path that
+    /// is moved are not the moved copies.
+    pub fn places_at_random(&self, doc: &Document, stroke: &StrokeLayer) -> bool {
+        let Some((brush, stroke)) = self.resolved_stroke(doc, stroke) else { return false };
+        let brush = with_stroke_settings(&brush, &stroke);
+        let BrushKind::Scatter(scatter) = &brush.kind else { return false };
+        scatter.values().into_iter().zip(scatter.modes()).any(|((a, b), mode)| a != b && mode == Variation::Random)
     }
 
     /// Look up the brush the stroke draws with, and the stroke naming where that brush is from
@@ -1468,6 +1501,8 @@ pub fn walk_shown<'a>(n: &'a Node, forced: bool, f: &mut dyn FnMut(&'a Node)) {
 struct FileBrush {
     /// The placement key of the file.
     key: String,
+    /// What the names of the file's resources start with in the document that shows it.
+    prefix: String,
     /// The name in the file's library.
     name: String,
     /// The name its random variation starts from ([`SEED_NAMES`]).
@@ -1503,6 +1538,7 @@ fn file_brushes(
             missing.extend(pending);
             continue;
         };
+        let prefix = doc.shown_prefix(&key, None);
         let mut seen = pending.clone();
         while let Some(name) = pending.pop_first() {
             let Some(brush) = stored_brush(&source, &name) else {
@@ -1516,7 +1552,7 @@ fn file_brushes(
                     pending.extend(used.filter(|name| seen.insert((*name).clone())).cloned());
                 });
             }
-            found.push(FileBrush { key: key.clone(), seed: seed_name(&source, &name).to_owned(), name, brush });
+            found.push(FileBrush { key: key.clone(), prefix: prefix.clone(), seed: seed_name(&source, &name).to_owned(), name, brush });
         }
     }
     (found, missing)
@@ -1659,7 +1695,7 @@ fn join_brushes(
             let file = &found[i];
             let mut brush = Brush { name: given[i].clone(), kind: file.brush.kind.clone() };
             for art in brush.art_mut() {
-                vectorcraft_doc::placed_document::rename_with_carried_brushes(art, &file.key, names.get(&file.key).unwrap_or(&same_names));
+                vectorcraft_doc::placed_document::rename_with_carried_brushes(art, &file.prefix, names.get(&file.key).unwrap_or(&same_names));
             }
             brush
         })
@@ -1935,6 +1971,32 @@ pub fn unique_name(lib: &[Brush], base: &str) -> String {
 }
 
 // ---------- geometry ----------
+
+thread_local! {
+    static PLACEMENT_SCALE: std::cell::Cell<f64> = const { std::cell::Cell::new(1.0) };
+}
+
+/// Maximum magnification used to refine brush geometry.
+const MAX_PLACEMENT_SCALE: f64 = 256.0;
+
+/// Stretch of a placed stroke, rounded up in sixteenths of an octave for caching.
+pub fn placement_scale(transform: craft_geom::Affine) -> f64 {
+    let stretch = vectorcraft_doc::image_quad::max_stretch(transform).clamp(1.0, MAX_PLACEMENT_SCALE);
+    ((stretch.log2() * 16.0).ceil() / 16.0).exp2().clamp(1.0, MAX_PLACEMENT_SCALE)
+}
+
+/// Refine calligraphic and bristle outlines at `scale`, measured from the stroke's space to its output.
+pub fn with_placement_scale<R>(scale: f64, generate: impl FnOnce() -> R) -> R {
+    struct Restore(f64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PLACEMENT_SCALE.set(self.0);
+        }
+    }
+
+    let _restore = Restore(PLACEMENT_SCALE.replace(if scale.is_finite() { scale.clamp(1.0, MAX_PLACEMENT_SCALE) } else { 1.0 }));
+    generate()
+}
 
 /// Flattening tolerance for brush geometry, relative to its size.
 fn tolerance(scale: f64) -> f64 {
@@ -2272,8 +2334,8 @@ fn stroke_pieces_at(
         })
     };
     let mut out = match &brush.kind {
-        BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, stroke_seed()),
-        BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, rng.get_or_insert_with(|| track::Rng::new(stroke_seed()))),
+        BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, stroke_seed(), PLACEMENT_SCALE.get()),
+        BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, rng.get_or_insert_with(|| track::Rng::new(stroke_seed())), PLACEMENT_SCALE.get()),
         BrushKind::Art(a) => warp::art(a, bp, w, stroke, origin, room),
         BrushKind::Scatter(s) => warp::scatter(s, bp, w, stroke, rng.get_or_insert_with(|| track::Rng::new(stroke_seed())), anchors, room),
         BrushKind::Pattern(p) => warp::pattern(p, bp, w, stroke, origin, anchors, room),

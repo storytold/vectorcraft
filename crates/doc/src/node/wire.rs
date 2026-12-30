@@ -82,6 +82,7 @@ impl Serialize for Node {
             is_default(&e.pixel_aligned),
             e.color_mask.is_none(),
             is_default(&e.warp_piece),
+            e.warp_outline.is_none(),
             is_default(&e.clip_pieces),
             is_default(&e.clip_intersect),
             is_default(&e.clip_wrapper),
@@ -161,6 +162,7 @@ impl Serialize for Node {
         field!("pixel_aligned", &e.pixel_aligned);
         field!("color_mask", &e.color_mask);
         field!("warp_piece", &e.warp_piece);
+        field!("warp_outline", &e.warp_outline);
         field!("clip_pieces", &e.clip_pieces);
         field!("clip_intersect", &e.clip_intersect);
         field!("clip_wrapper", &e.clip_wrapper);
@@ -178,6 +180,13 @@ impl Serialize for Node {
 /// 4M (about 1 GB of the smallest objects), 512K in the web build. Paths have their own anchor budget
 /// ([`craft_geom::path::MAX_READ_ANCHORS`]); this one bounds the objects themselves.
 pub const MAX_READ_NODES: usize = if cfg!(target_arch = "wasm32") { 512 << 10 } else { 4 << 20 };
+
+/// The most objects and path anchors a document may have to be saved as a native file. The web app
+/// reads every file as one chunk, so it has the limits of one: [`MAX_READ_NODES`] and
+/// [`craft_geom::path::MAX_READ_ANCHORS`]. On the desktop they are `None`: a longer file may hold more,
+/// and what a save writes takes enough bytes to stay within the limits for its length ([`Chunks`]).
+pub const SAVE_LIMITS: Option<(usize, usize)> =
+    if cfg!(target_family = "wasm") { Some((MAX_READ_NODES, craft_geom::path::MAX_READ_ANCHORS)) } else { None };
 
 /// How many times the free memory is checked while as many objects as one chunk may hold are read, past
 /// the first chunk's.
@@ -397,6 +406,8 @@ pub(super) struct NodeWire {
     color_mask: Option<Box<crate::color_mask::ColorMask>>,
     #[serde(default)]
     warp_piece: bool,
+    #[serde(default)]
+    warp_outline: Option<[[f32; 2]; 3]>,
     #[serde(default)]
     clip_pieces: bool,
     #[serde(default)]
@@ -664,8 +675,11 @@ impl From<NodeWire> for Node {
             mask_copied_whole: None,
             drawn_object: false,
             drawn_instance: false,
+            effect_copy: false,
             image_marks: None,
             measured_by_last: false,
+            carries_marks: false,
+            marks_around: None,
             inside_symbols: None,
             kept_shape: false,
             flat_of: None,
@@ -673,6 +687,7 @@ impl From<NodeWire> for Node {
             expanded_mesh_session: None,
             mask: w.mask,
             compact_unlinked_mask: false,
+            blend_box: None,
             placed_image: None,
             trace: w.trace,
             wrap: w.wrap,
@@ -687,7 +702,9 @@ impl From<NodeWire> for Node {
             inline_art: false,
             operand_instance: false,
             outlined_text_stroke: false,
+            clip_type_paint: false,
             shape_source: None,
+            paint_row_of: None,
             woven: vec![],
             hidden_text_strokes: false,
             converted_type: false,
@@ -736,10 +753,11 @@ impl From<NodeWire> for Node {
             mounted_stroke_path: None,
             mounted_source_xf: None,
             mounted_live_source: None,
-            envelope_edit_margin: w.envelope_edit_margin,
+            envelope_edit_margin: w.envelope_edit_margin.filter(|m| !m.iter().any(|v| !v.is_finite())),
             pixel_aligned: w.pixel_aligned,
             color_mask: w.color_mask,
             warp_piece: w.warp_piece,
+            warp_outline: w.warp_outline.filter(|t| !t.as_flattened().iter().any(|v| !v.is_finite())),
             clip_pieces: w.clip_pieces,
             // Marks another kind of node holds are cleared below ([`Node::drop_marks_of_other_kinds`]).
             clip_intersect: w.clip_intersect,

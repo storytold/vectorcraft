@@ -65,7 +65,8 @@ fn contour_style(n: &Node) -> Option<Value> {
     };
     let mut style = json!({ "corners": corners });
     if let Some(m) = e.params.get("miterLimit").and_then(Value::as_f64) {
-        style["miterLimit"] = json!(m);
+        // The effect can store a limit outside its range, which it draws at the nearest end.
+        style["miterLimit"] = json!(m.clamp(1.0, 500.0));
     }
     Some(style)
 }
@@ -259,5 +260,23 @@ impl Tool for ContourTool {
 
     fn busy(&self) -> bool {
         self.drag.is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use craft_geom::{Rect, shapes};
+    use vectorcraft_doc::{Appearance, Effect, NodeId};
+
+    /// A Contour whose effect stores a miter limit outside the range of `addon.contour.set` is dragged
+    /// with the nearest end, which the command accepts.
+    #[test]
+    fn a_stored_miter_limit_outside_the_range_is_sent_as_the_nearest_end() {
+        let mut n = Node::path(NodeId(10), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::default());
+        for (stored, sent) in [(0.2, 1.0), (1.0, 1.0), (12.0, 12.0), (900.0, 500.0)] {
+            n.appearance.effects = vec![Effect { id: EFFECT.into(), params: json!({"offset": 5.0, "miterLimit": stored}), visible: true }];
+            assert_eq!(contour_style(&n), Some(json!({"corners": "sharp", "miterLimit": sent})), "{stored}");
+        }
     }
 }

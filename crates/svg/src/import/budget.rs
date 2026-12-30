@@ -42,7 +42,7 @@
 //! each element, once per element, and reads selectors usvg drops (`:not()`). What it keeps and the
 //! tests it makes count toward the same limits, measured before it runs.
 //!
-//! An SVG whose style sheets, or one `style` attribute, have more than [`MAX_STYLE_PARTS`] parts is
+//! An SVG whose style sheets, or one `style` attribute, have more than [`max_style_parts`] parts is
 //! refused before any of that: reading a style sheet keeps something for each part. So is one whose
 //! style sheets have more declarations than that, each counted for every selector of its rule: usvg
 //! gives each selector a copy of them. The style sheets usvg makes keep that many rules and
@@ -52,6 +52,9 @@
 //! An SVG that nests too deep and is past another limit counts as too deep, as far as its elements and
 //! what its `<use>`s show tell ([`nests_past`]): an SVG image that is too deep is left out, and one past
 //! another limit refuses the SVG that shows it.
+//!
+//! All these limits hold for each chunk of the imported SVG ([`chunks`]): [`Cost::limits`] and
+//! [`max_style_parts`] give those of the whole SVG.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -61,35 +64,49 @@ use usvg::roxmltree;
 
 use super::circles::Listed;
 use super::{MAX_NODES, SVG_NS, XNode, css};
-use crate::{MAX_ELEMENT_DEPTH, SvgError};
+use crate::{MAX_ELEMENT_DEPTH, SvgError, chunks};
 
-/// Most elements usvg may make of an SVG: [`MAX_NODES`], and below the 1,000,000 elements past
-/// which usvg stops (its count includes a root of its own).
-pub(crate) const MAX_SVG_ELEMENTS: usize = if MAX_NODES < 999_999 { MAX_NODES } else { 999_999 };
+/// Most elements usvg may make of a chunk of an SVG: [`MAX_NODES`], and below the [`USVG_ELEMENTS`]
+/// past which usvg stops (its count includes a root of its own).
+pub(crate) const MAX_SVG_ELEMENTS: usize = if MAX_NODES < USVG_ELEMENTS { MAX_NODES } else { USVG_ELEMENTS - 1 };
+
+/// The elements of a chunk of an SVG past which usvg stops reading.
+const USVG_ELEMENTS: usize = 1_000_000;
+
+/// The elements past which usvg stops reading an SVG in the drawing being imported.
+pub(super) fn usvg_elements() -> usize {
+    chunks::count(USVG_ELEMENTS)
+}
 
 /// Memory an element takes, about, from reading the SVG to drawing what is made of it (bytes): a
 /// 400,000-path SVG converted to PNG peaked at about 4.4 KB a path (#10165), with room to spare.
 pub(super) const ELEMENT_BYTES: u64 = 8 << 10;
 
-/// Most elements usvg may make of an SVG on this machine: [`MAX_SVG_ELEMENTS`], fewer when the
-/// installed memory (or the process's cgroup limit) has room for fewer, so a large SVG is refused
-/// with an error instead of running out of memory.
+/// Most elements usvg may make of an SVG on this machine: [`MAX_SVG_ELEMENTS`] for each chunk of the
+/// drawing being imported, fewer when the installed memory (or the process's cgroup limit) has room for
+/// fewer, so a large SVG is refused with an error instead of running out of memory.
 pub(crate) fn max_elements() -> u64 {
-    static LIMIT: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *LIMIT.get_or_init(|| elements_for(vectorcraft_render::installed_memory()))
+    elements_for(memory())
+}
+
+/// The installed memory in bytes, read once.
+fn memory() -> Option<u64> {
+    static MEMORY: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
+    *MEMORY.get_or_init(vectorcraft_render::installed_memory)
 }
 
 /// [`max_elements`] with `memory` bytes installed (`None` or 0: not known).
 fn elements_for(memory: Option<u64>) -> u64 {
-    memory.filter(|&m| m > 0).map_or(MAX_SVG_ELEMENTS as u64, |m| (m / ELEMENT_BYTES).min(MAX_SVG_ELEMENTS as u64))
+    let most = chunks::most(MAX_SVG_ELEMENTS as u64);
+    memory.filter(|&m| m > 0).map_or(most, |m| (m / ELEMENT_BYTES).min(most))
 }
 
 /// The error for an SVG past [`max_elements`]: naming the memory when that is what limits it.
 fn too_many_elements() -> SvgError {
-    let most = max_elements();
-    match vectorcraft_render::installed_memory() {
-        Some(memory) if most < MAX_SVG_ELEMENTS as u64 => SvgError::TooLargeForMemory(most as usize, memory >> 20),
-        _ => SvgError::TooLarge(MAX_SVG_ELEMENTS),
+    let (most, of_chunks) = (max_elements(), chunks::count(MAX_SVG_ELEMENTS));
+    match memory() {
+        Some(memory) if most < of_chunks as u64 => SvgError::TooLargeForMemory(most as usize, memory >> 20),
+        _ => SvgError::TooLarge(of_chunks),
     }
 }
 
@@ -126,6 +143,10 @@ const MOVED_RULE_TESTS: u64 = 10;
 /// What usvg keeps for each value it copies besides its bytes (the count and length of a shared
 /// string).
 const COPY: u64 = 16;
+
+/// How many times the bytes counted for the copied styles they may take in memory: a short value is in a list of
+/// attributes that grows, beside a string of its own.
+pub(super) const STYLE_COPIES: u64 = 8;
 
 /// The longhands a `font` shorthand resets before setting the ones it gives, and the most bytes of
 /// each reset value (`normal`).
@@ -224,8 +245,8 @@ pub(super) fn value<'a>(n: XNode<'a, '_>, name: &str) -> Option<&'a str> {
     n.attributes().find(|a| a.name() == name && reads_namespace(a.namespace())).map(|a| a.value())
 }
 
-/// The attribute that holds the link of `n`, as usvg reads it: its `href`, else its `xlink:href`,
-/// whichever comes first.
+/// The attribute that holds the link of `n`, as usvg reads it: its `href`, else its `xlink:href`, in
+/// either order.
 pub(super) fn link<'a, 'i>(n: XNode<'a, 'i>) -> Option<roxmltree::Attribute<'a, 'i>> {
     let given = |ns: Option<&str>| n.attributes().find(|a| a.name() == "href" && a.namespace() == ns);
     given(None).or_else(|| given(Some(XLINK_NS)))
@@ -239,6 +260,14 @@ pub(super) fn link_of<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
 /// The id the link of `n` refers to, as usvg reads it.
 pub(super) fn shown_id<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
     Some(svgtypes::IRI::from_str(link_of(n)?).ok()?.0)
+}
+
+/// The id of the element whose text `<tref>` `n` shows. usvg reads this link in another way than
+/// [`link`]: an `xlink:href` wins, and without one an `href` in any namespace counts.
+pub(super) fn tref_id<'a>(n: XNode<'a, '_>) -> Option<&'a str> {
+    // test-lint: allow foreign-href usvg reads the href of a <tref> in any namespace
+    let link = n.attribute((XLINK_NS, "href")).or_else(|| n.attribute("href"))?;
+    Some(svgtypes::IRI::from_str(link).ok()?.0)
 }
 
 /// The element `<use>` `u` refers to, as usvg resolves it: `ids` holds the first element of each id.
@@ -392,18 +421,28 @@ pub(crate) struct Cost {
 }
 
 impl Cost {
-    /// The most an SVG and the SVG images it shows may cost together.
+    /// The most the drawing being imported and the SVG images it shows may cost together.
     pub(crate) fn limits() -> Cost {
         Cost {
             elements: max_elements(),
-            bytes: MAX_COPIED_STYLES,
-            tests: MAX_SELECTOR_TESTS,
-            rule_tests: MAX_RULE_TESTS,
-            converted: MAX_CONVERTED,
-            walked: MAX_WALKED,
-            searched: MAX_WALKED,
+            bytes: chunks::most(MAX_COPIED_STYLES),
+            tests: chunks::most(MAX_SELECTOR_TESTS),
+            rule_tests: chunks::most(MAX_RULE_TESTS),
+            converted: chunks::most(MAX_CONVERTED),
+            walked: chunks::most(MAX_WALKED),
+            searched: chunks::most(MAX_WALKED),
             listed: Listed::MOST,
         }
+    }
+
+    /// `self`, when it is within what one chunk may take or there is the memory for its elements, those
+    /// that conversions make and its copied styles, without what `before`, a part of `self`, counts.
+    fn within_memory(self, before: Cost) -> Result<Cost, SvgError> {
+        let past = self.elements > MAX_SVG_ELEMENTS as u64 || self.converted > MAX_CONVERTED || self.bytes > MAX_COPIED_STYLES;
+        let new = self.less(before);
+        let elements = new.elements.saturating_add(new.converted);
+        chunks::need(past, elements.saturating_mul(ELEMENT_BYTES).saturating_add(new.bytes.saturating_mul(STYLE_COPIES)))?;
+        Ok(self)
     }
 
     pub(crate) fn add(self, other: Cost) -> Cost {
@@ -443,17 +482,24 @@ impl Cost {
     /// markers is within the limits, and `memory` bytes (`None` or 0: not known) have room for that
     /// with the elements.
     pub(super) fn conversions_within(self, memory: Option<u64>) -> Result<Cost, SvgError> {
-        if self.converted > MAX_CONVERTED {
-            return Err(SvgError::TooLarge(MAX_CONVERTED as usize));
+        self.conversions_after(Cost::default(), memory)
+    }
+
+    /// [`Cost::conversions_within`] when what `before`, a part of `self`, counts is in memory: the free
+    /// memory needs room for the rest.
+    pub(super) fn conversions_after(self, before: Cost, memory: Option<u64>) -> Result<Cost, SvgError> {
+        let most = Cost::limits();
+        if self.converted > most.converted {
+            return Err(SvgError::TooLarge(most.converted as usize));
         }
-        if self.walked.saturating_add(self.searched).saturating_add(self.listed.compared()) > MAX_WALKED {
-            return Err(SvgError::TooLarge(MAX_WALKED as usize));
+        if self.walked.saturating_add(self.searched).saturating_add(self.listed.compared()) > most.walked {
+            return Err(SvgError::TooLarge(most.walked as usize));
         }
         match memory.filter(|&m| m > 0) {
             Some(memory) if self.converted > 0 && self.elements.saturating_add(self.converted) > memory / ELEMENT_BYTES => {
                 Err(SvgError::TooLargeForMemory((memory / ELEMENT_BYTES) as usize, memory >> 20))
             }
-            _ => Ok(self),
+            _ => self.within_memory(before),
         }
     }
 
@@ -511,7 +557,7 @@ impl<'a, 'i> Measure<'a, 'i> {
                 ids.entry(id).or_insert(n);
             }
         }
-        let mut sheet = simplecss::StyleSheet::new();
+        let mut sheet = empty_sheet();
         for text in texts {
             sheet.parse_more(text);
         }
@@ -520,7 +566,7 @@ impl<'a, 'i> Measure<'a, 'i> {
             ids,
             rule_bytes: sheet.rules.iter().map(bytes).collect(),
             sheet,
-            tests: Tests { most_rules: MAX_RULE_TESTS, most_steps: MAX_SELECTOR_TESTS, ..Tests::default() },
+            tests: Tests { most_rules: chunks::most(MAX_RULE_TESTS), most_steps: chunks::most(MAX_SELECTOR_TESTS), ..Tests::default() },
             cascade_tests: Cell::new(0),
             cascade,
             holds_use_of_itself: HashSet::new(),
@@ -648,8 +694,7 @@ impl<'a, 'i> Measure<'a, 'i> {
 
     /// The bytes of text `<tref>` `r` shows.
     fn tref(&mut self, r: XNode<'a, 'i>) -> u64 {
-        let link = r.attribute((XLINK_NS, "href")).or_else(|| r.attribute("href"));
-        let Some(target) = link.and_then(|l| svgtypes::IRI::from_str(l).ok()).and_then(|iri| self.ids.get(iri.0).copied()) else { return 0 };
+        let Some(target) = tref_id(r).and_then(|id| self.ids.get(id).copied()) else { return 0 };
         *self.tref_text.entry(target.id()).or_insert_with(|| {
             target.descendants().filter(|n| n.is_text()).filter_map(|n| n.text()).map(|t| t.len() as u64).fold(0, u64::saturating_add)
         })
@@ -684,12 +729,13 @@ pub(super) fn check_spending(xml: &roxmltree::Document, left: Cost, depth: usize
     let (result, tests) = measure_spending(xml, left, depth);
     let result = result.map_err(|past| match past {
         Past::Elements => too_many_elements(),
-        Past::Bytes => SvgError::StylesTooLarge((MAX_COPIED_STYLES >> 20) as usize),
+        Past::Bytes => SvgError::StylesTooLarge((chunks::most(MAX_COPIED_STYLES) >> 20) as usize),
         Past::Tests => SvgError::StylesTooComplex,
         Past::Depth => SvgError::TooDeep(MAX_ELEMENT_DEPTH),
-        Past::Parts => SvgError::TooManyStyles(MAX_STYLE_PARTS),
+        Past::Parts => SvgError::TooManyStyles(max_style_parts()),
+        Past::Memory => SvgError::NoMemory,
     });
-    (result, tests)
+    (result.and_then(|cost| cost.within_memory(Cost::default())), tests)
 }
 
 /// The limit [`measure`] stopped at.
@@ -699,15 +745,32 @@ enum Past {
     Bytes,
     Tests,
     Depth,
-    /// [`MAX_STYLE_PARTS`].
+    /// [`max_style_parts`].
     Parts,
+    /// The free memory, for style sheets past what one chunk may have.
+    Memory,
 }
 
 /// Most parts ([`sheet_parts`]) the style sheets of an SVG may have in all, most parts
 /// ([`attribute_parts`]) a `style` attribute may have, and most declarations the style sheets may have,
-/// each counted for every selector of its rule: VectorCraft's own limit. An SVG image is counted alone:
-/// what is kept for the styles of one goes before the next is read.
+/// each counted for every selector of its rule: VectorCraft's own limit, for each chunk of the drawing being
+/// imported ([`max_style_parts`]). An SVG image is counted alone: what is kept for the styles of one goes
+/// before the next is read.
 pub(super) const MAX_STYLE_PARTS: usize = 4_000_000;
+
+/// Memory a part of a style sheet takes, about (bytes): `simplecss` takes about 350 for a selector of one name
+/// with its copy of one declaration, from the sizes of its types. The rest is room to spare.
+const STYLE_PART_BYTES: u64 = 512;
+
+/// The most style parts ([`MAX_STYLE_PARTS`]) in the drawing being imported.
+pub(super) fn max_style_parts() -> usize {
+    chunks::count(MAX_STYLE_PARTS)
+}
+
+/// A style sheet that keeps as many rules and declarations as the drawing being imported may have.
+pub(super) fn empty_sheet<'a>() -> simplecss::StyleSheet<'a> {
+    simplecss::StyleSheet::with_limit(max_style_parts())
+}
 
 /// The parts of style sheet `css`: a bound on the rules, selectors, pieces of a selector and
 /// declarations that reading it can keep, from the characters that start or end one, those in strings and
@@ -895,7 +958,7 @@ fn sheet_copies(css: &str) -> usize {
 /// Refuses styles that `simplecss` cut short: `sheet` has more rules and declarations, each counted for
 /// every selector of its rule, than it keeps, and the rest of them are missing from it.
 pub(super) fn check_whole(sheet: &simplecss::StyleSheet) -> Result<(), SvgError> {
-    if sheet.truncated() { Err(SvgError::TooManyStyles(MAX_STYLE_PARTS)) } else { Ok(()) }
+    if sheet.truncated() { Err(SvgError::TooManyStyles(max_style_parts())) } else { Ok(()) }
 }
 
 /// The `<style>` elements usvg reads: those of no type or of `text/css`.
@@ -919,7 +982,7 @@ fn joined_texts(xml: &roxmltree::Document) -> Option<Vec<String>> {
 
 /// Would `simplecss` cut the style sheets `texts` short, read as one?
 fn is_cut_short(texts: &[String]) -> bool {
-    let mut sheet = simplecss::StyleSheet::new();
+    let mut sheet = empty_sheet();
     for text in texts {
         sheet.parse_more(text);
     }
@@ -939,7 +1002,8 @@ fn rules_moved<'t>(texts: impl Iterator<Item = &'t str>, most: u64) -> (u64, u64
         if rules.is_empty() && texts.peek().is_none() {
             break;
         }
-        let sheet = simplecss::StyleSheet::parse(text);
+        let mut sheet = empty_sheet();
+        sheet.parse_more(text);
         if let Some(lowest) = sheet.rules.first().map(|rule| rule.selector.specificity()) {
             for (_, count) in rules.range((Bound::Excluded(lowest), Bound::Unbounded)) {
                 moved = moved.saturating_add(*count);
@@ -972,7 +1036,7 @@ fn moves_cost(moved: u64) -> Cost {
 /// What the rules that the style sheets of `xml` put in order again count as, for an SVG that passed
 /// [`check`], whose cost holds it.
 pub(super) fn moves(xml: &roxmltree::Document) -> Cost {
-    moves_cost(moved_in(xml, joined_texts(xml).as_deref(), MAX_RULE_TESTS / MOVED_RULE_TESTS).0)
+    moves_cost(moved_in(xml, joined_texts(xml).as_deref(), chunks::most(MAX_RULE_TESTS) / MOVED_RULE_TESTS).0)
 }
 
 /// The part of `moves`, those of an SVG as it was written, that the cost of `read`, its text after the
@@ -983,7 +1047,7 @@ pub(super) fn moves_left_out(moves: Cost, read: &roxmltree::Document) -> Cost {
 }
 
 /// A rule whose declarations, each counted for every selector, are one fewer than [`MAX_STYLE_PARTS`],
-/// and with the rules of its selectors more than `simplecss` keeps.
+/// and with the rules of its selectors more than the style sheet of one chunk keeps.
 #[cfg(test)]
 pub(super) fn rule_cut_short() -> String {
     let (selectors, declarations) = (2001, 1999);
@@ -991,13 +1055,16 @@ pub(super) fn rule_cut_short() -> String {
     format!("{}{{{}}}", vec!["a"; selectors].join(","), "b:c;".repeat(declarations))
 }
 
-/// Do the style sheets of `xml` have more than `most` [`sheet_parts`] or [`sheet_copies`] in all, or one
-/// of its `style` attributes more than `most` [`attribute_parts`]? It counts and keeps nothing for what
-/// it counts, so that it can run before anything reads the styles. The parts of the XML comments in a
-/// `<style>` count too: the colors are looked for in them ([`colors`](super::colors)).
-fn has_too_many_parts(xml: &roxmltree::Document, most: usize) -> bool {
-    let (mut parts, mut copies) = (0usize, 0usize);
-    xml.descendants().filter(XNode::is_element).any(|n| {
+/// The largest of the [`sheet_parts`] and the [`sheet_copies`] of the style sheets of `xml` in all, and the
+/// [`attribute_parts`] of one of its `style` attributes longer than `few` bytes, as a shorter one has no more
+/// parts than that. With it, a bound on what is kept of them at a time: the rules and the declarations of
+/// the style sheets together, or the parts of the attribute. It stops at the first count past `most`. It
+/// counts and keeps nothing for what it counts, so that it can run before anything reads the styles. The
+/// parts of the XML comments in a `<style>` count too: the colors are looked for in them
+/// ([`colors`](super::colors)).
+fn style_parts(xml: &roxmltree::Document, few: usize, most: usize) -> (usize, usize) {
+    let (mut parts, mut copies, mut attribute) = (0usize, 0usize, 0usize);
+    for n in xml.descendants().filter(XNode::is_element) {
         if n.tag_name().name() == "style" {
             parts = n.children().filter_map(|c| c.text()).map(sheet_parts).fold(parts, usize::saturating_add);
             // usvg reads the first text alone, and the import's edits all of them as one
@@ -1007,9 +1074,26 @@ fn has_too_many_parts(xml: &roxmltree::Document, most: usize) -> bool {
             let of_all = second.map_or(0, |second| sheet_copies(&[first, second].into_iter().chain(texts).collect::<String>()));
             copies = copies.saturating_add(sheet_copies(first).max(of_all));
         }
-        let past = |style: &str| style.len() > most && attribute_parts(style) > most;
-        parts.max(copies) > most || n.attributes().any(|a| a.name() == "style" && past(a.value()))
-    })
+        let long = n.attributes().filter(|a| a.name() == "style" && a.value().len() > few);
+        attribute = long.map(|a| attribute_parts(a.value())).fold(attribute, usize::max);
+        if parts.max(copies).max(attribute) > most {
+            break;
+        }
+    }
+    // Each rule has a part of its own.
+    (parts.max(copies).max(attribute), parts.saturating_add(copies).max(attribute))
+}
+
+/// Why the styles of `xml` can't be read: they have more parts than the drawing being imported may have, or
+/// more than one chunk may have without the memory for them.
+fn styles_past(xml: &roxmltree::Document) -> Option<Past> {
+    let most = max_style_parts();
+    let (parts, kept) = style_parts(xml, MAX_STYLE_PARTS, most);
+    if parts > most {
+        return Some(Past::Parts);
+    }
+    let bytes = (kept as u64).saturating_mul(STYLE_PART_BYTES);
+    chunks::need(kept > MAX_STYLE_PARTS, bytes).is_err().then_some(Past::Memory)
 }
 
 /// What usvg makes of `xml` with what the import's own style cascade keeps of it and its tests,
@@ -1023,11 +1107,11 @@ fn measure(xml: &roxmltree::Document, left: Cost, depth: usize) -> Result<Cost, 
 /// [`measure`], with the selector tests it made and those the rules put in order again count as, as
 /// far as it got ([`check_spending`]).
 fn measure_spending(xml: &roxmltree::Document, left: Cost, depth: usize) -> (Result<Cost, Past>, Cost) {
-    // The parts are too many whether or not the SVG nests too deep, but then it is left out where it is a
-    // nested SVG image, not refused. No style is read to find that.
-    let too_many_parts = || depth_or(Past::Parts, &Measure::with_sheets(xml, std::iter::empty(), css::Styles::default()), xml, depth);
-    if has_too_many_parts(xml, MAX_STYLE_PARTS) {
-        return (Err(too_many_parts()), Cost::default());
+    // The styles are past the limit whether or not the SVG nests too deep, but then it is left out where it is
+    // a nested SVG image, not refused. No style is read to find that.
+    let unread = |past: Past| depth_or(past, &Measure::with_sheets(xml, std::iter::empty(), css::Styles::default()), xml, depth);
+    if let Some(past) = styles_past(xml) {
+        return (Err(unread(past)), Cost::default());
     }
     // Before the style sheets are read as one, here or anywhere else.
     let joined = joined_texts(xml);
@@ -1047,7 +1131,7 @@ fn measure_spending(xml: &roxmltree::Document, left: Cost, depth: usize) -> (Res
         return (Err(past), Cost { tests: m.cascade_tests.get(), ..moves });
     }
     if joined.is_some_and(|texts| is_cut_short(&texts)) {
-        return (Err(too_many_parts()), moves);
+        return (Err(unread(Past::Parts)), moves);
     }
     let mut m = Measure::new(xml);
     // Its rules count as well as its declarations, so a sheet within the limit above can be cut short.
@@ -1341,7 +1425,7 @@ mod tests {
         assert_eq!(sheet_parts("a b.c#d[e]  >\n f+g~h{}"), 11);
         let fits = |body: &str, most: usize| {
             let text = svg(body);
-            !has_too_many_parts(&roxmltree::Document::parse(&text).unwrap(), most)
+            style_parts(&roxmltree::Document::parse(&text).unwrap(), most, most).0 <= most
         };
         let sheets = "<style>a{b:c}</style><style>d{e:f}<!--g{h:i}--></style>";
         assert!(fits(sheets, 9) && !fits(sheets, 8));
@@ -1391,6 +1475,26 @@ mod tests {
         }
     }
 
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn style_parts_past_one_chunk_need_memory() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+        // The rules and declarations of the second are past one chunk's limit together only.
+        let attribute = svg(&format!("<rect style='{}'/>", ";".repeat(MAX_STYLE_PARTS + 1)));
+        let sheet = svg(&format!("<style>{}</style>", rule_cut_short()));
+        let needed = SPARE_MEMORY + 2 * MAX_STYLE_PARTS as u64 * STYLE_PART_BYTES;
+        for (text, in_one_chunk) in [(&sheet, None), (&attribute, Some(Past::Parts))] {
+            let xml = roxmltree::Document::parse(text).unwrap();
+            let past = |free: u64| chunks::with_at_least(2, || chunks::reading("<svg/>", || with_free(Some(free), None, || styles_past(&xml))));
+            assert_eq!([past(0), past(SPARE_MEMORY), past(needed)], [Some(Past::Memory), Some(Past::Memory), None]);
+            assert_eq!(styles_past(&xml), in_one_chunk);
+        }
+        let xml = roxmltree::Document::parse(&attribute).unwrap();
+        let refused = chunks::with_at_least(2, || chunks::reading("<svg/>", || with_free(Some(0), None, || check(&xml, NO_LIMITS, usize::MAX))));
+        assert!(matches!(refused, Err(SvgError::NoMemory)), "{refused:?}");
+    }
+
     /// Styles within the limit on declarations but with more rules and declarations than usvg's style
     /// sheets keep are refused with the same error, in an SVG and in an SVG image it shows, whether usvg
     /// or the import's edits would read them cut short.
@@ -1398,7 +1502,7 @@ mod tests {
     fn styles_that_would_be_cut_short_are_refused() {
         let rule = rule_cut_short();
         let sheet = svg(&format!("<style>{rule}</style><rect width='1' height='1'/>"));
-        assert!(!has_too_many_parts(&roxmltree::Document::parse(&sheet).unwrap(), MAX_STYLE_PARTS));
+        assert_eq!(styles_past(&roxmltree::Document::parse(&sheet).unwrap()), None);
         let image = svg(&format!(r#"<image href="data:image/svg+xml;base64,{}" width="10" height="10"/>"#, crate::base64_encode(sheet.as_bytes())));
         // The edits read all the texts of the `<style>`, usvg one that comes first in it: for a group marked by
         // export, and for an attribute selector with a custom property.
@@ -1871,7 +1975,7 @@ mod tests {
         for (sheet, cut_short) in [(many, false), (rule_cut_short(), true), (format!("<!-- -->{}", rule_cut_short()), true)] {
             let text = svg(&format!("<style>{sheet}</style>{deep}"));
             let xml = roxmltree::Document::parse(&text).unwrap();
-            assert_eq!(has_too_many_parts(&xml, MAX_STYLE_PARTS), !cut_short);
+            assert_eq!(styles_past(&xml).is_some(), !cut_short);
             assert_eq!(measure(&xml, NO_LIMITS, 2).err(), Some(Past::Depth));
             assert_eq!(measure(&xml, NO_LIMITS, usize::MAX).err(), Some(Past::Parts));
         }

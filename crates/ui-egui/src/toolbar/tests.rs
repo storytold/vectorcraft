@@ -95,9 +95,11 @@ fn tools_open_their_options() {
     assert!(open_options(&mut app, "pieGraph").is_err());
     app.run("graph.create", json!({"type": "column", "x": 0, "y": 0, "width": 200, "height": 150})).unwrap();
     assert_eq!(kind(&mut app, "pieGraph"), "graphType");
-    // Nothing selected: the transform and selection tools refuse, as their menu items are disabled.
+    // Nothing selected: the transform and selection tools refuse, as their menu items are disabled. Rotate opens for the
+    // preferences it holds.
     app.run("select.set", json!({"ids": []})).unwrap();
-    for tool in ["rotate", "scale", "reflect", "shear", "selection", "directSelection", "groupSelection", "sharedPoints"] {
+    assert_eq!(kind(&mut app, "rotate"), "rotate");
+    for tool in ["scale", "reflect", "shear", "selection", "directSelection", "groupSelection", "sharedPoints"] {
         assert_eq!(open_options(&mut app, tool), Err("nothing selected".into()), "{tool}");
     }
     assert!(open_options(&mut app, "lasso").is_err(), "a tool without options");
@@ -1214,6 +1216,95 @@ fn a_double_click_shows_why_a_tools_options_do_not_open() {
     assert_eq!(app.ui.status, "no document");
 }
 
+/// The settings a right click offers. Scale, Hand and Direct Selection have a double-click and no settings, and Pen has
+/// neither.
+#[test]
+fn tool_settings_open_for_the_tools_that_have_them() {
+    let mut app = windowed(app_with(300, 200));
+    let open = |app: &mut VectorcraftApp, params: Value| app.run("tool.settings", params);
+    for (tool, dialog) in [("selection", "selectionToolSettings"), ("rotate", "rotate"), ("eyedropper", "eyedropperOptions")] {
+        assert_eq!(open(&mut app, json!({ "tool": tool })).unwrap()["dialog"], dialog, "{tool}");
+    }
+    for tool in ["scale", "hand", "directSelection", "pen"] {
+        assert_eq!(open(&mut app, json!({ "tool": tool })), Err(format!("the {tool} tool has no settings")));
+        assert!(menu_tool(tool).settings.is_none(), "{tool}");
+    }
+    assert_eq!(open(&mut app, json!({ "tool": "none" })), Err("unknown tool `none`".into()));
+    for bad in [json!(3), json!(null)] {
+        assert_eq!(open(&mut app, json!({ "tool": bad })), Err("`tool` must be a string".into()), "{bad}");
+    }
+    assert_eq!(open(&mut app, json!({ "tol": "rotate" })), Err("unknown parameter `tol`; the command takes: tool".into()));
+    assert_eq!(open(&mut app, json!([])), Err("the params must be an object, not []".into()));
+    // Without a tool, the active one's.
+    app.select_tool("selection");
+    assert_eq!(open(&mut app, json!({})).unwrap()["dialog"], "selectionToolSettings");
+    app.select_tool("pen");
+    assert_eq!(open(&mut app, json!({})), Err("the pen tool has no settings".into()));
+
+    // Without a window no dialog opens. The rectangle is selected, so Rotate has something to turn.
+    let mut app = app_with(300, 200);
+    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 20})).unwrap();
+    for tool in ["selection", "rotate", "eyedropper"] {
+        assert_eq!(open(&mut app, json!({ "tool": tool })), Err("no window".into()), "{tool}");
+    }
+}
+
+/// A right click on a group's button lists its tools and the settings of the tool it shows, which need not be the first
+/// tool of the group, and the row opens the settings of that tool.
+#[test]
+fn a_right_click_on_a_group_opens_the_settings_of_the_tool_it_shows() {
+    let mut app = windowed(app_with(300, 200));
+    app.run("window.toolbarAdvanced", json!({"advanced": true})).unwrap();
+    let ctx = app.ui_ctx.clone().expect("a window");
+    // The rail remembers the group's tool in a frame that shows it active.
+    app.select_tool("blobBrush");
+    settled(&mut app, &ctx, 0.0, 2000.0);
+    app.select_tool("selection");
+    let at = tool_rect(&settled(&mut app, &ctx, 0.5, 2000.0), "blobBrush").center();
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Default::default() };
+    frame(&mut app, &ctx, 1.0, vec![Event::PointerMoved(at), button(true)], 2000.0);
+    frame(&mut app, &ctx, 1.05, vec![button(false)], 2000.0);
+    let nodes = settled(&mut app, &ctx, 1.1, 2000.0);
+    let row = named_rect(&nodes, "Blob Brush Tool Settings…").center();
+    click(&mut app, &ctx, 2.0, row, 2000.0);
+    settled(&mut app, &ctx, 2.2, 2000.0);
+    let (_, opened) = tool_dialog(&app).expect("the settings are open");
+    let mut options = |tool: &str, time| {
+        app.run("tool.options", json!({ "tool": tool })).unwrap();
+        settled(&mut app, &ctx, time, 2000.0);
+        tool_dialog(&app).expect("the options are open").1
+    };
+    assert_eq!(opened, options("blobBrush", 3.0));
+    assert_ne!(opened, options("paintbrush", 4.0), "the group's first tool has other options");
+}
+
+/// A right click on the Selection tool, which is alone in its slot, offers its settings alone, and the row opens them.
+#[test]
+fn a_right_click_on_the_selection_tool_opens_its_settings() {
+    let mut app = windowed(app_with(300, 200));
+    let ctx = app.ui_ctx.clone().expect("a window");
+    ctx.enable_accesskit();
+    let menu_rows = |nodes: &[Node]| -> Vec<String> {
+        nodes.iter().filter(|n| matches!(n.role(), Role::MenuItem | Role::MenuItemCheckBox)).filter_map(|n| n.label().map(str::to_owned)).collect()
+    };
+    let nodes = settled(&mut app, &ctx, 0.0, 1000.0);
+    let at = tool_rect(&nodes, "selection").center();
+    // The window's menu bar has menu items too.
+    let menu_bar = menu_rows(&nodes);
+    let button = |pressed| Event::PointerButton { pos: at, button: PointerButton::Secondary, pressed, modifiers: Default::default() };
+    frame(&mut app, &ctx, 1.0, vec![Event::PointerMoved(at), button(true)], 1000.0);
+    frame(&mut app, &ctx, 1.05, vec![button(false)], 1000.0);
+    let nodes = settled(&mut app, &ctx, 1.1, 1000.0);
+    let mut rows = menu_rows(&nodes);
+    rows.retain(|row| !menu_bar.contains(row));
+    assert_eq!(rows, ["Selection Tool Settings…"]);
+    let row = named_rect(&nodes, "Selection Tool Settings…").center();
+    click(&mut app, &ctx, 2.0, row, 1000.0);
+    settled(&mut app, &ctx, 2.2, 1000.0);
+    let (_, fields) = tool_dialog(&app).expect("the settings are open");
+    assert_eq!(fields["marqueeSelection"], json!("touching"));
+}
+
 /// A new drawing mode, or a Show choice of the All Tools drawer, runs the mode buttons alone, and they show it.
 #[test]
 fn a_new_drawing_mode_runs_only_the_mode_buttons() {
@@ -1308,4 +1399,75 @@ fn a_new_color_profile_runs_the_chips_and_the_proxy() {
     assert!(after.0 > before.0, "the proxy runs");
     assert!(after.1 > before.1, "the chips run");
     assert_eq!(after.2, before.2, "the mode buttons replay");
+}
+
+/// The straight lines in the Tools rail, the Control bar, the Document Bar and the status bar of the whole window, by
+/// bar and each with its box and color, after enough frames for a changed bar to be drawn again. The lines of a bar
+/// whose drawing is kept count too.
+fn bar_lines(app: &mut VectorcraftApp, ctx: &egui::Context) -> Vec<(&'static str, Vec<(egui::Rect, egui::Color32)>)> {
+    settled(app, ctx, 0.0, TALL);
+    let screen_rect = Some(egui::Rect::from_min_size(Pos2::ZERO, egui::vec2(1200.0, TALL)));
+    let mut out = crate::testing::app_frame(app, ctx, egui::RawInput { time: Some(0.2), screen_rect, ..Default::default() });
+    let update = out.platform_output.accesskit_update.take().expect("the frame reports its controls");
+    let nodes: Vec<Node> = update.nodes.into_iter().map(|(_, node)| node).collect();
+    let areas = [
+        ("Tools", review_8758_panel(app, ctx)),
+        ("Control", named_rect(&nodes, "Control")),
+        ("Document Bar", named_rect(&nodes, "Document Bar")),
+        ("Status Bar", named_rect(&nodes, "Status Bar")),
+    ];
+    let shapes = crate::tests_labels::flat_painted_shapes(&out.shapes);
+    let lines_in = |area: egui::Rect| {
+        let line = |shape: &egui::Shape| match shape {
+            egui::Shape::LineSegment { points, stroke } => Some((egui::Rect::from_two_pos(points[0], points[1]), stroke.color)),
+            _ => None,
+        };
+        shapes.iter().filter_map(line).filter(|(line, _)| area.contains_rect(*line)).collect::<Vec<_>>()
+    };
+    areas.into_iter().map(|(bar, area)| (bar, lines_in(area))).collect()
+}
+
+/// Panel Dividers sets the look of the lines between the groups of the toolbar, the Control bar, the Document Bar and
+/// the status bar at once, in the places they have. Accent Glow is the plain line of Accent Tint there, and with high
+/// contrast every choice has the same line.
+#[test]
+fn panel_dividers_change_the_lines_of_every_bar() {
+    let mut app = app_with(200, 200);
+    app.ui.control_bar = true;
+    app.ui.document_bar = Some(true);
+    let ctx = reader();
+    let versions = |app: &VectorcraftApp| {
+        [
+            ("Tools", rail_version(app, &ctx, &Owner::Tools)),
+            ("Control", crate::chrome::control_version(app, &ctx)),
+            ("Document Bar", crate::chrome::document_bar_version(app, &ctx)),
+            ("Status Bar", crate::chrome::status_version(app, &ctx)),
+        ]
+    };
+    let choose = |app: &mut VectorcraftApp, choice: &str| {
+        app.run("prefs.set", json!({"key": "panelDividers", "value": choice})).unwrap();
+        bar_lines(app, &ctx)
+    };
+    let gray = choose(&mut app, "gray");
+    let before = versions(&app);
+    let tint = choose(&mut app, "tint");
+    for ((bar, old), (_, new)) in before.into_iter().zip(versions(&app)) {
+        assert!(old.is_some(), "{bar} is kept while nothing it shows changes");
+        assert_ne!(old, new, "{bar} is drawn again with another choice");
+    }
+    for ((bar, gray), (_, tint)) in gray.iter().zip(&tint) {
+        assert_ne!(gray, tint, "{bar}: Accent Tint has a color of its own");
+        let places = |lines: &[(egui::Rect, egui::Color32)]| lines.iter().map(|(line, _)| *line).collect::<Vec<_>>();
+        assert_eq!(places(gray), places(tint), "{bar}: the lines keep their places");
+    }
+    assert_eq!(choose(&mut app, "glow"), tint, "Accent Glow has the lines of Accent Tint");
+    assert_eq!(choose(&mut app, "gray"), gray, "Gray again");
+    app.run("prefs.set", json!({"key": "uiContrast", "value": "high"})).unwrap();
+    let high = choose(&mut app, "gray");
+    for (bar, lines) in &high {
+        assert!(!lines.is_empty(), "{bar} has separators with high contrast");
+    }
+    for choice in ["tint", "glow"] {
+        assert_eq!(choose(&mut app, choice), high, "{choice}: high contrast has one line for every choice");
+    }
 }

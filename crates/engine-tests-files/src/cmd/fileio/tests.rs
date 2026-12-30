@@ -159,6 +159,47 @@ fn planar_tiffs_read_as_their_chunky_versions() {
     }
 }
 
+/// A gray TIFF with extra channels is stored as gray, with alpha only when one of them is the alpha,
+/// and keeps its gray profile.
+#[test]
+fn a_gray_tiff_with_extra_channels_is_stored_as_gray_with_its_profile() {
+    use vectorcraft_doc::GraySource;
+    let (gray, alpha, spot) = (vec![0u16, 51, 102, 153, 204, 255], vec![255u16, 128, 0, 255, 64, 255], vec![9u16, 8, 7, 6, 5, 4]);
+    let (gray_icc, rgb_icc) = (icc_profile(b"GRAY", 300), icc_profile(b"RGB ", 600));
+    let cases = [
+        ("alpha", &[2][..], vec![gray.clone(), alpha.clone()], true),
+        ("alpha after another channel", &[0, 2][..], vec![gray.clone(), spot.clone(), alpha.clone()], true),
+        ("no alpha", &[0][..], vec![gray.clone(), spot], false),
+    ];
+    for (what, extra, channels, has_alpha) in cases {
+        for (planar, photometric) in [(false, 1), (true, 1), (false, 0)] {
+            let what = format!("{what}, planar {planar}, photometric {photometric}");
+            let file = hand_tiff(photometric, 8, extra, planar, &channels);
+            let img = raster_image(&tiff_with_icc(&file, &gray_icc)).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(img.blob.gray_source(), Some(GraySource { one_bit: false, alpha: has_alpha }), "{what}");
+            let (icc, _, pixels) = stored_pixels(&what, &img);
+            assert_eq!(icc.as_deref(), Some(gray_icc.as_slice()), "{what}: the profile");
+            let level = |i: usize| if photometric == 0 { 255 - gray[i] as u8 } else { gray[i] as u8 };
+            let want: Vec<u8> = (0..6).flat_map(|i| [level(i), if has_alpha { alpha[i] as u8 } else { 255 }]).collect();
+            assert_eq!(pixels.into_luma_alpha8().into_raw(), want, "{what}: the pixels");
+            let other = raster_image(&tiff_with_icc(&file, &rgb_icc)).unwrap_or_else(|e| panic!("{what}: {e}"));
+            assert_eq!(stored_pixels(&what, &other).0, None, "{what}: a profile of other colors is left out");
+        }
+    }
+}
+
+/// Fill colors a placed gray TIFF that has an extra channel.
+#[test]
+fn fill_colors_a_placed_gray_tiff_with_an_extra_channel() {
+    let file = hand_tiff(1, 8, &[0], false, &[vec![0, 51, 102, 153, 204, 255], vec![9; 6]]);
+    let mut s = session(100.0, 100.0, 1);
+    let placed = s.execute("file.place", &json!({"name": "a.tif", "dataBase64": vectorcraft_format::base64_encode(&file)})).unwrap();
+    s.execute("paint.setFill", &json!({"ids": placed["ids"], "color": "#ff0000"})).unwrap();
+    let id = vectorcraft_doc::NodeId(placed["ids"][0].as_u64().unwrap());
+    let paint = s.doc().unwrap().doc.node(id).unwrap().extras().colorize.as_deref().cloned();
+    assert!(matches!(paint, Some(vectorcraft_color::Paint::Solid { .. })), "{paint:?}");
+}
+
 /// A 16-bit CMYK TIFF with alpha places with its alpha rounded from 16 bits, planar as chunky.
 #[test]
 fn a_16_bit_cmyk_tiff_with_alpha_places_at_16_bits() {
@@ -669,6 +710,11 @@ fn the_swatch_library_filter_lists_ai_and_eps_files() {
     assert!(!crate::cmd::swatchlib::LIBRARY_EXTS.contains(&"ai") && !opens_as_other("ai"));
 }
 
+/// `ids` less DWG in a build that can't write it (web, FreeBSD on aarch64).
+fn written_here<const N: usize>(ids: [&'static str; N]) -> Vec<&'static str> {
+    ids.into_iter().filter(|id| *id != "dwg" || vectorcraft_cad::dwg::DECODES).collect()
+}
+
 /// The extensions usage texts list for export: one per writable format, each picking that format
 /// (`.png` picks PNG; PNG-8 is asked for by `format`).
 #[test]
@@ -676,7 +722,7 @@ fn export_extensions_name_every_writable_format() {
     let exts = export_extensions();
     assert_eq!(
         exts,
-        [
+        written_here([
             "vectorcraft",
             "svg",
             "svgz",
@@ -701,7 +747,7 @@ fn export_extensions_name_every_writable_format() {
             "cmx",
             "pct",
             "dwg"
-        ]
+        ])
     );
     for e in exts {
         assert!(format_for_name(&format!("x.{e}")).is_some_and(|f| f.write), "{e}");
@@ -715,7 +761,7 @@ fn formats_query_lists_readers_writers_and_options() {
     let ids = |k: &str| r[k].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect::<Vec<_>>();
     assert_eq!(
         ids("writable"),
-        [
+        written_here([
             "vectorcraft",
             "svg",
             "svgz",
@@ -741,12 +787,22 @@ fn formats_query_lists_readers_writers_and_options() {
             "cmx",
             "pict",
             "dwg"
-        ]
+        ])
     );
     assert!(ids("readable").contains(&"tiff".to_string()) && ids("readable").contains(&"ait".to_string()));
     let png = r["formats"].as_array().unwrap().iter().find(|f| f["id"] == "png").unwrap();
     assert_eq!(png["options"]["scale"]["default"], Value::Null);
     assert_eq!(r["openExtensions"].as_array().unwrap().len(), open_exts().len());
+}
+
+/// `file.formatOptions` answers the options of the formats `document.formats` lists as writable: DWG
+/// only in a build that writes it, and DXF in every build.
+#[test]
+fn format_options_answer_dwg_only_in_a_build_that_writes_it() {
+    let mut s = Session::new();
+    let mut answered = |id: &str| s.execute("file.formatOptions", &json!({"format": id})).ok().map(|f| f["id"].clone());
+    assert_eq!(answered("dwg"), vectorcraft_cad::dwg::DECODES.then(|| json!("dwg")));
+    assert_eq!(answered("dxf"), Some(json!("dxf")));
 }
 
 /// The format ids `command`'s params text lists for `format` (`a|b (default)|c (…)`, up to the

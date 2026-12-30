@@ -263,6 +263,47 @@ fn art_draws_when_a_fill_or_stroke_in_it_does() {
     assert_eq!([(); 3].map(|()| draws(&unpainted, &mut left)), [false, false, true], "two objects to look at");
 }
 
+/// Crop Marks draw around a path, a group and a type frame that paint nothing themselves, also where
+/// an instance places them. A hidden Crop Marks effect and one of a group without members draw nothing.
+#[test]
+fn crop_marks_draw_around_art_without_paint() {
+    let bare = |effects: Vec<Effect>| {
+        let mut n = square(1, effects);
+        n.appearance.items.clear();
+        n
+    };
+    let framed = |effects: Vec<Effect>| {
+        let mut t = vectorcraft_doc::TextObject::point(Point::ZERO, "", Default::default());
+        t.kind = vectorcraft_doc::text::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)) };
+        t.type_path_paint = Some(Box::new(Appearance { items: vec![], effects, ..Default::default() }));
+        Node::new(NodeId(2), NodeKind::Text(Box::new(t)))
+    };
+    let group = |members: Vec<Node>, effects: Vec<Effect>| {
+        let mut g = Node::group(NodeId(3), members.into_iter().map(Arc::new).collect());
+        g.appearance.effects = effects;
+        g
+    };
+    let off = || Effect { visible: false, ..crop_marks() };
+    let mut d = Document::new(200.0, 200.0);
+    for (name, effect) in [("marked", crop_marks()), ("unmarked", off())] {
+        d.symbols.push(Symbol { name: name.into(), art: Arc::new(bare(vec![effect])), dynamic: false });
+    }
+    let instance = |name: &str| Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+    for (what, n, draws) in [
+        ("a path", bare(vec![crop_marks()]), true),
+        ("a path with hidden marks", bare(vec![off()]), false),
+        ("a type frame", framed(vec![crop_marks()]), true),
+        ("a type frame with hidden marks", framed(vec![off()]), false),
+        ("a group", group(vec![bare(vec![])], vec![crop_marks()]), true),
+        ("a group around a marked path", group(vec![bare(vec![crop_marks()])], vec![]), true),
+        ("a group without members", group(vec![], vec![crop_marks()]), false),
+        ("an instance", instance("marked"), true),
+        ("an instance with hidden marks", instance("unmarked"), false),
+    ] {
+        assert_eq!(art_draws(&d, &n, false, &mut { MAX_LOOKED_AT }, &mut |_, _, _| None), draws, "{what}");
+    }
+}
+
 /// A brushed stroke draws when its path is long enough for a copy of the brush's art: in a symbol, the
 /// path as the instance places it. In a pattern it counts as drawing, as each tile places the
 /// copies at random. The pieces along the path aren't asked for when the brush's art is clear.
@@ -1581,6 +1622,64 @@ fn the_last_image_that_fits_in_the_places_of_an_instance_is_placed() {
     let [piece] = &group.children().unwrap()[..] else { panic!("one fill") };
     assert_eq!(crate::rasterize_stage(piece), Some(vec![3]));
     assert_eq!(crate::rasterize_stage(&crate::staged(piece, &[3])), None);
+}
+
+/// Of two images in 100 places each, the last one alone fits the limit on draws. It holds the copies of
+/// the first Transform effect. When a fill and a stroke make each copy an object of its own, the image is
+/// made of a group of those copies, which places no image itself. With Scale Strokes & Effects on,
+/// Rasterize makes one image of all the copies.
+#[test]
+fn the_last_image_that_fits_holds_copies_that_are_objects_of_their_own() {
+    let copies = |key: &str| transform(json!({key: 60, "copies": 99}));
+    let rasterize = || fx(crate::RASTERIZE, json!({}));
+    for stroked in [false, true] {
+        let mut n = square(1, vec![rasterize(), copies("moveH"), rasterize(), copies("moveV")]);
+        if stroked {
+            n.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(Color::BLACK), 4.0)));
+        }
+        assert_eq!(crate::rasterize_stage(&n), Some(vec![3]), "stroked: {stroked}");
+        let stage = crate::staged(&n, &[3]);
+        let group = crate::placed_image_group(&stage);
+        assert_eq!(group.is_some(), stroked, "stroked: {stroked}");
+        assert!(crate::placed_image_group(&n).is_none(), "outside the image, the object has no such group: {stroked}");
+        assert!(crate::PlacedImage::of(&n).is_none(), "the commands take the art of all the copies: {stroked}");
+        let Some(group) = group else { continue };
+        let ids = |n: &Node| n.appearance.effects.iter().map(|e| e.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(&group), [crate::RASTERIZE]);
+        let [member] = &group.children().unwrap()[..] else { panic!("one member") };
+        assert_eq!(ids(member), [crate::RASTERIZE, "distort.transform"]);
+        assert_eq!((crate::rasterize_stage(member), crate::placed_image_group(member)), (None, None));
+        // The later Rasterize effects of a long list leave the first one out, so the list stays whole.
+        let mut long = stage.clone();
+        long.appearance.effects.extend(vec![rasterize(); vectorcraft_doc::appearance::MAX_RASTERIZE]);
+        assert!(crate::placed_image_group(&long).is_none());
+
+        n.appearance.effects[1].params["strokes"] = json!(true);
+        assert_eq!(crate::rasterize_stage(&n), Some(vec![3]));
+        assert!(crate::placed_image_group(&crate::staged(&n, &[3])).is_none());
+
+        // Both images fit here, so the first one is placed in the last.
+        let turn = transform(json!({"rotate": 30}));
+        let few = transform(json!({"moveH": 60, "copies": 2}));
+        n.appearance.effects = vec![rasterize(), few, rasterize(), turn.clone()];
+        let stage = crate::staged(&n, &[3]);
+        assert_eq!((crate::raster::placed_image_end(&stage), crate::reshape::copies_in_image_end(&stage)), (Some(2), None));
+        assert!(crate::PlacedImage::of(&n).is_some());
+
+        let idle = transform(json!({"objects": false, "patterns": false, "strokes": false}));
+        n.appearance.effects = vec![copies("moveH"), rasterize(), idle, turn.clone()];
+        let stage = crate::staged(&n, &crate::rasterize_stage(&n).expect("the rotation places the image"));
+        let group = crate::placed_image_group(&stage).expect("the image groups the copies");
+        assert_eq!(ids(&group), [crate::RASTERIZE]);
+        let [member] = &group.children().unwrap()[..] else { panic!("one member") };
+        assert!(crate::reshape::has_transform_copies(member));
+
+        n.appearance.effects = vec![copies("moveH")];
+        n.appearance.effects.extend(vec![rasterize(); vectorcraft_doc::appearance::MAX_RASTERIZE + 1]);
+        n.appearance.effects.push(turn);
+        let stage = crate::staged(&n, &crate::rasterize_stage(&n).expect("the rotation places the image"));
+        assert!(crate::placed_image_group(&stage).is_some());
+    }
 }
 
 /// The image of a fill is not placed apart from the object when a Warp on the object measures its

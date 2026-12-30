@@ -32,11 +32,13 @@ use super::envelopes::Record;
 use super::folds::TileForm;
 use super::meshes::StyledMesh;
 use super::paints::{
-    DefinitionsMark, GradientDefs, StylePatterns, keeps_its_place, midpoints_read, unplaced_gradient, writable_gradient, written_radial,
+    DefinitionsMark, GradientDefs, StylePatterns, curve_as_stops, keeps_its_place, midpoints_read, unplaced_gradient, writable_gradient,
+    written_radial,
 };
 use super::{ImageEffects, ImageRoom, MAX_NEST, Writer, Xy, blend_code, clip_path, compound_path, hide, texts};
 use crate::ai_ops;
-use crate::import::{ImageLook, MAX_PATH_WARPS};
+use crate::gradient_key::gradient_key;
+use crate::import::{GradientLook, GradientPlaces, GradientRow, ImageLook, MAX_PATH_WARPS, gradient_rows_to_place, type_gradient_places};
 use crate::ps;
 
 pub(in crate::ai_editing) const PANEL_STYLES: &str = "graphic styles with fills, strokes or effects the editing data can't hold as a graphic style (including gradients with a position of their own), with a name another style has, with names over 1,024 bytes, or past 4,096 styles, are left out of the editing data for other apps";
@@ -827,14 +829,14 @@ fn clips_plain_art(children: &[Arc<Node>]) -> bool {
 /// Is `orig`, one of the [`styled_objects`], written without an art style in a graph, which then
 /// stays a graph: type, a clipping group, live art ([`is_live`]), a group holding any, an image or a
 /// member with live effects, an image with other effects than a Warp alone ([`live_effects_image`]), or
-/// an object whose style only holds its fills and strokes ([`only_stacked`])?
-pub(super) fn plain_in_graphs(orig: &Node) -> bool {
+/// an object whose style only holds its fills and strokes ([`only_stacked`], which takes `doc`)?
+pub(super) fn plain_in_graphs(orig: &Node, doc: &Document) -> bool {
     fn members_have_effects(n: &Node) -> bool {
         matches!(&n.kind, NodeKind::Group { children, .. }
             if children.iter().any(|c| !c.appearance.effects.is_empty() || members_have_effects(c)))
     }
     let kept = |n: &Node| is_live(n) || is_type(n) || matches!(n.kind, NodeKind::Image(_));
-    only_stacked(orig)
+    only_stacked(orig, doc)
         || match &orig.kind {
             NodeKind::Group { clip, .. } => *clip || holds(orig, kept) || members_have_effects(orig),
             _ => is_type(orig) || is_live(orig) || live_effects_image(orig),
@@ -1272,9 +1274,15 @@ pub(super) fn corner_dashed(i: &AppearanceItem) -> bool {
 
 /// Has `n`, one of the [`styled_objects`], an art style only for its fills and strokes
 /// ([`paint_stack`], [`dashed_path`]) and the effects on them ([`warped_path`]): without live effects on
-/// the object, a graphic style or a brush?
-fn only_stacked(n: &Node) -> bool {
-    n.appearance.effects.is_empty() && n.extras().graphic_style.is_none() && !brushed(n)
+/// the object, one of `doc`'s graphic styles that it has the look of, or a brush?
+fn only_stacked(n: &Node, doc: &Document) -> bool {
+    n.appearance.effects.is_empty() && !brushed(n) && n.extras().graphic_style.is_none_or(|id| changed_since(n, id, doc))
+}
+
+/// Has object `n`, linked to the graphic style `id` of `doc`, another look than the style gives it, or has `doc` no such
+/// style? The link of such an object isn't written ([`Writer::linked_style`]).
+fn changed_since(n: &Node, id: u32, doc: &Document) -> bool {
+    doc.graphic_style_by_id(id).is_none_or(|g| !g.transparency_matches(n) || !g.appearance_on(n).is_style_of(&n.appearance))
 }
 
 /// Does `path` write anything ([`Writer::plain_object`] skips subpaths without points)?
@@ -2728,7 +2736,7 @@ impl Writer<'_> {
         {
             return None;
         }
-        if !g.transparency_matches(orig) || !g.appearance_on(orig).is_style_of(&orig.appearance) || filled_even_odd(orig) {
+        if changed_since(orig, id, doc) || filled_even_odd(orig) {
             return None;
         }
         if patterned && !self.styles.panel.contains_key(&id) {
@@ -4218,7 +4226,7 @@ impl Writer<'_> {
         made
     }
 
-    /// The art of symbol `symbol`, `art`, that instance `n`, which is written as its art, places, with the
+    /// The art of symbol `symbol`, `art`, that instance `n`, which is written as its art, places by `xf`, with the
     /// instance's own changes and stain, and how many more objects its type may be written as. On the
     /// layers ([`Self::on_live_layers`]) it is the art before baking changed its type
     /// ([`Self::unbaked_art`]): that type is baked where the instance puts it ([`Self::placed_type`]), as
@@ -4227,10 +4235,10 @@ impl Writer<'_> {
     /// ([`Self::unbaked_instance_art`]) and zero for the second value. The writer charges the objects
     /// that [`Self::baked_where_placed`] adds after baking. The art has short names for the long ones
     /// ([`Self::art_to_copy`]).
-    pub(super) fn instance_source(&mut self, n: &Node, symbol: &str, art: &Arc<Node>, sliced: bool) -> (Node, u64, bool) {
+    pub(super) fn instance_source(&mut self, n: &Node, symbol: &str, art: &Arc<Node>, xf: Affine, sliced: bool) -> (Node, u64, bool) {
         let cells = if sliced { 9 } else { 1 };
         let (art, baked) = if self.on_live_layers() { self.unbaked_art(symbol, art) } else { (art.clone(), 0) };
-        let made = match self.unbaked_instance_art(n, symbol, &art, sliced) {
+        let made = match self.unbaked_instance_art(n, symbol, &art, xf, sliced) {
             Some(live) => (live, 0, true),
             None => (vectorcraft_brush::instance_art(&self.art_to_copy(&art), n), baked.saturating_mul(cells), false),
         };
@@ -5315,8 +5323,8 @@ fn without_effects(n: &Node) -> Node {
 /// The appearance of type `orig` (object type `t`; `n` as baking left it) with the gradients of its
 /// fills and strokes placed where the type draws them, on the box of its layout in the document
 /// ([`vectorcraft_effects::outline_text`]), and that box. The reader takes each gradient's place from
-/// the drawn look by the gradient's name, so `None` when the look has a gradient of the type
-/// anywhere else: moved by an effect, or painting a fill and a stroke, whose boxes differ. A placed
+/// the drawn look by the gradient's name, so `None` when it finds a gradient of the type anywhere else
+/// ([`shared_gradient_places`]): moved by another effect than a Transform, say. A placed
 /// gradient that the look doesn't have (hidden, say) gives `None` too: the reader fits it to the
 /// type. So does a gradient that repeats or reflects, whose stops the look repeats over each piece's
 /// own box, and one too small for the written decimals ([`keeps_its_place`]). `defs`: the
@@ -5339,7 +5347,10 @@ fn type_paints(n: &Node, orig: &Node, t: &TextObject, defs: &GradientDefs, doc: 
     };
     let mut drawn = LookPaints::default();
     look_paints(look, &mut drawn);
-    for (item, placed) in orig.appearance.items.iter().zip(&placed.items) {
+    // Whether the reader takes the place of each gradient that several fills and strokes have or a
+    // Transform moves, by the item's place in the list, and to where.
+    let shared = shared_gradient_places(look, orig, &placed, defs, doc)?;
+    for (i, (item, placed)) in orig.appearance.items.iter().zip(&placed.items).enumerate() {
         let (own, placed) = match (item.paint(), placed.paint()) {
             (Paint::Gradient(own), Paint::Gradient(placed)) => (own, placed),
             (Paint::Pattern { pattern, xf }, _) => {
@@ -5359,11 +5370,72 @@ fn type_paints(n: &Node, orig: &Node, t: &TextObject, defs: &GradientDefs, doc: 
         // Gradients written with the same stops share a name in the file, unless they are of two swatches.
         let mut same = drawn.gradients.iter().filter(|g| defs.one_definition(g, placed, doc)).peekable();
         let fitted = same.peek().is_none();
-        if (fitted && (own.geom.is_some() || shows())) || !same.all(|g| g.geom.is_some_and(|g| same_place(&g, &place))) {
+        let at_place = |g: &GradientPaint| g.geom.is_some_and(|g| same_place(&g, &place));
+        let read_there = match shared.get(&i) {
+            Some(read) => at_place(read),
+            None => same.all(|g| at_place(g)),
+        };
+        if (fitted && (own.geom.is_some() || shows())) || !read_there {
             return None;
         }
     }
     Some((placed, bounds.to_path(0.1)))
+}
+
+/// Where the reader puts the gradients of type `orig`'s own fills and strokes that several of them have
+/// or that a Transform moves, by the item's place in the list, from the drawn `look`
+/// ([`crate::import::type_gradient_places`]). `placed`: its appearance with the gradients placed. `None`
+/// when it can't tell where one is, so the style isn't read.
+fn shared_gradient_places(
+    look: &Node,
+    orig: &Node,
+    placed: &Appearance,
+    defs: &GradientDefs,
+    doc: &Document,
+) -> Option<HashMap<usize, GradientPaint>> {
+    let gradients = || {
+        placed.items.iter().enumerate().filter_map(|(i, item)| match item.paint() {
+            Paint::Gradient(g) => Some((i, g.as_ref())),
+            _ => None,
+        })
+    };
+    let mut buckets: HashMap<_, Vec<usize>> = HashMap::new();
+    let mut groups: Vec<(Cow<'_, Gradient>, &GradientPaint, Vec<usize>)> = vec![];
+    for (i, g) in gradients() {
+        let curve = curve_as_stops(&g.gradient, doc, false);
+        // A swatch link shares the unnamed definition when it has no matching swatch definition.
+        let swatch = g.swatch.as_deref().filter(|_| {
+            let mut unnamed = g.clone();
+            unnamed.swatch = None;
+            !defs.one_definition(g, &unnamed, doc)
+        });
+        let bucket = buckets.entry((gradient_key(&curve), swatch)).or_default();
+        if let Some(group) = bucket.iter().copied().find(|&j| groups[j].0 == curve) {
+            groups[group].2.push(i);
+        } else {
+            bucket.push(groups.len());
+            groups.push((curve, g, vec![i]));
+        }
+    }
+    let mut out = HashMap::new();
+    let rows = groups.iter().map(|(_, _, items)| (items.len(), items.iter().filter_map(|i| placed.items.get(*i)).flat_map(|i| i.effects())));
+    if gradient_rows_to_place(&orig.appearance.effects, rows)? == 0 {
+        return Some(out);
+    }
+    let look = &strokes_as_written(look);
+    let framed = vectorcraft_effects::has_painted_type_frame(orig);
+    let shows = |n: &Node| std::ptr::eq(n, look) || (n.visible && n.opacity > 0.0);
+    for (_, gradient, items) in groups {
+        let rows: Vec<GradientRow> = items.iter().filter_map(|i| placed.items.get(*i)).map(GradientRow::of).collect();
+        let is = |g: &GradientPaint| defs.one_definition(g, gradient, doc);
+        let drawn = GradientLook { look, drawn: &shows, is: &is, alike: &|_, _| true, framed };
+        match type_gradient_places(drawn, &orig.appearance.effects, &rows) {
+            GradientPlaces::AsDrawn => {}
+            GradientPlaces::Unknown => return None,
+            GradientPlaces::At(at) => out.extend(items.into_iter().zip(at)),
+        }
+    }
+    Some(out)
 }
 
 /// The gradients and the patterns, by name and place, that a drawn look paints with

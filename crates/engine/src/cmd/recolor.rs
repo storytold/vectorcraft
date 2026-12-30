@@ -1761,7 +1761,7 @@ fn parse_rows(p: &Value, cmd: &str) -> Result<Vec<Row>> {
                     Some(v) => vec![cur(v)?],
                     None => return Err(bad(cmd, "each row needs `from`")),
                 };
-                let tint = (super::number_or(r, "tint", 100.0, cmd)? / 100.0).clamp(0.0, 1.0) as f32;
+                let tint = super::paint::tint_param(r, cmd)?.unwrap_or(1.0);
                 let model = ModelRule::param(r, cmd)?;
                 let added = switch_or(r, "added", false, cmd)?;
                 let swatch = match r.get("swatch") {
@@ -2051,7 +2051,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = s.doc()?.selection.objects.clone();
     let left = {
         let st = s.doc()?;
-        left_out(&st.doc, st.isolation, &super::edit::roots_of(&st.doc, ids.clone()))
+        left_out(&st.doc, st.isolation, &super::edit::roots_in_paint_order(&st.doc, &ids))
     };
     let group = text_param(p, "group", C)?;
     if ids.is_empty() && group.is_none() {

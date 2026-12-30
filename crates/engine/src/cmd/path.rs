@@ -22,6 +22,9 @@ use super::{
 };
 use crate::EngineError;
 
+mod follow;
+pub(in crate::cmd) use follow::{Followed, keeping_shared};
+
 pub fn specs() -> Vec<CommandSpec> {
     vec![
         cmd!(
@@ -56,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Anchors",
             [],
             None,
-            "{dx, dy (a move by 0, or one that the pixel-grid snap of pixel-aligned paths takes back, changes nothing and records no undo step), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the objects that move whole; default: prefs transformPatternTiles), interpolate?: bool (Interpolate Control Points: the handles of each segment with one moved end are re-mapped by the turn, scale and move that take its old ends to its new ends; default: prefs interpolateControlPoints), drawn?: bool (false; true: (dx, dy) is a move on the canvas: anchors in a blend key that the blend draws turned are moved so that each is drawn (dx, dy) from where it was, also with keys turned differently, and the key keeps its turn and its other points), with?: [{id, anchors: [[subpath, anchor], ...]}, ...] (anchors of other paths that move with the selection and join it in the same undo step, as the Shared Points tool sends; a locked or hidden path is refused), meshPoints?: [{id, index | points: [index…]}…] (points of gradient meshes or mesh, warp or top object envelopes, numbered as in object.mesh.movePoints: they move in the same undo step and the other points of those objects stay, as a Direct Selection drag of mesh points picked with anchors sends them; a point that is not there and a locked or hidden object are refused, and Transform Again does not repeat such a move)} move direct-selected anchors (whole paths if fully selected); with Live Corners that store a radius (rounded, or straightened by an earlier move), each selected anchor's uncut corner moves by (dx, dy) and is recut at its radius, so a grabbed arc end can move off a snap target, and a straightened corner that bends again rounds again; refused while an object of a symbol instance's art is selected",
+            "{dx, dy (a move by 0, or one that the pixel-grid snap of pixel-aligned paths takes back, changes nothing and records no undo step), patterns?: bool (Transform Patterns: pattern fills and strokes transform with the objects that move whole; default: prefs transformPatternTiles), interpolate?: bool (Interpolate Control Points: the handles of each segment with one moved end are re-mapped by the turn, scale and move that take its old ends to its new ends; default: prefs interpolateControlPoints), drawn?: bool (false; true: (dx, dy) is a move on the canvas: anchors in a blend key that the blend draws turned are moved so that each is drawn (dx, dy) from where it was, also with keys turned differently, and the key keeps its turn and its other points), with?: [{id, anchors: [[subpath, anchor], ...], select?: bool (true), outline?: bool (false)}, ...] (anchors of other paths that move with the selection and join it in the same undo step, as the Shared Points tool sends; an item with select: false moves without joining it, and Transform Again of that move takes the anchors that shapes selected whole share with others along again: with outline: true, those that clipping masks hide outside Outline view too; a locked or hidden path is refused), meshPoints?: [{id, index | points: [index…]}…] (points of gradient meshes or mesh, warp or top object envelopes, numbered as in object.mesh.movePoints: they move in the same undo step and the other points of those objects stay, as a Direct Selection drag of mesh points picked with anchors sends them; a point that is not there and a locked or hidden object are refused, and Transform Again does not repeat such a move)} move direct-selected anchors (whole paths if fully selected); with Live Corners that store a radius (rounded, or straightened by an earlier move), each selected anchor's uncut corner moves by (dx, dy) and is recut at its radius, so a grabbed arc end can move off a snap target, and a straightened corner that bends again rounds again; refused while an object of a symbol instance's art is selected",
             has_selection,
             move_anchors
         ),
@@ -65,7 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Direction Handle",
             [],
             None,
-            "{id (a path, or type on a path), subpath?, anchor, which: \"in\"|\"out\", x, y, independent?: bool, symmetric?: bool, link?: bool, proportional?: bool, at?: [x,y], drawn?: bool (true: as in path.moveAnchor), with?: [{id, subpath?, anchor, which: \"in\"|\"out\"}, ...] (additional path handles to move in the same undo step. When both sides of an anchor are requested, both handles go to (x, y) and the anchor becomes a corner. When only one side is requested and both handles originally matched the primary pair, the anchor takes the primary pair and kind. A locked or hidden path is refused)} move a direction handle; independent moves only that side and makes the anchor a corner; symmetric mirrors the other handle about the anchor without changing its kind (not at an open end, where no segment leaves the anchor on that side); link makes the anchor smooth with the other handle in line at its own length (a retracted one is pulled out to the moved handle's length where a segment leaves the anchor on its side); proportional keeps the handle on its line, at the point nearest (x, y), and scales the other handle along its own line by the same factor, without changing the anchor's kind (past the anchor both retract; a retracted other handle stays so; a handle with no length is refused); independent and symmetric cannot both be true, link cannot go with either, and proportional cannot go with any of the three; all default false; at moves the anchor and both handles before placing the chosen handle",
+            "{id (a path, or type on a path), subpath?, anchor, which: \"in\"|\"out\", x, y, independent?: bool, symmetric?: bool, link?: bool, proportional?: bool, at?: [x,y], drawn?: bool (true: as in path.moveAnchor), with?: [{id, subpath?, anchor, which: \"in\"|\"out\"}, ...] (additional path handles to move in the same undo step. When both sides of an anchor are requested, both handles go to (x, y) and the anchor becomes a corner. When only one side is requested and both handles originally matched the primary pair, the anchor takes the primary pair and kind. A locked or hidden path is refused), follow?: [{id, anchors: [[subpath, anchor], ...]}, ...] (anchors of other paths at the same place: each handle that ended where a moved or turned one did still does; a smooth anchor turns its other handle too, unless independent. A locked or hidden path is refused)} move a direction handle; independent moves only that side and makes the anchor a corner; symmetric mirrors the other handle about the anchor without changing its kind (not at an open end, where no segment leaves the anchor on that side); link makes the anchor smooth with the other handle in line at its own length (a retracted one is pulled out to the moved handle's length where a segment leaves the anchor on its side); proportional keeps the handle on its line, at the point nearest (x, y), and scales the other handle along its own line by the same factor, without changing the anchor's kind (past the anchor both retract; a retracted other handle stays so; a handle with no length is refused); independent and symmetric cannot both be true, link cannot go with either, and proportional cannot go with any of the three; all default false; at moves the anchor and both handles before placing the chosen handle",
             has_doc,
             set_handles
         ),
@@ -74,7 +77,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Move Direction Handles",
             [],
             None,
-            "{handles: [{id, subpath?, anchor, which: \"in\"|\"out\"}, ...], dx, dy, independent?: bool, drawn?: bool (false; true: as in path.moveAnchors), shared?: bool (false; true, as the Shared Points tool sends: listed anchors at one place whose two handles were at the same places too stay alike, also when one is smooth and another a corner)} move several direction handles by (dx, dy) as one undo step; an anchor with one handle listed moves it as path.setHandle does (a smooth anchor turns its other handle in line at its own length), and an anchor with both handles listed moves both and becomes a corner; independent (default false) makes every listed handle's anchor a corner and leaves its other handle; a handle listed twice moves once; a move by 0, 0 changes only the anchors it makes corners, so a live shape with no such anchor stays live and one with such an anchor becomes a plain path, and with none it changes nothing and records no undo step; an empty list, a missing or unknown path, subpath or anchor, or a which other than \"in\" or \"out\" is refused",
+            "{handles: [{id, subpath?, anchor, which: \"in\"|\"out\"}, ...], dx, dy, independent?: bool, drawn?: bool (false; true: as in path.moveAnchors), shared?: bool (false; true, as the Shared Points tool sends: listed anchors at one place whose two handles were at the same places too stay alike, also when one is smooth and another a corner), follow?: [{id, anchors: [[subpath, anchor], ...]}, ...] (as in path.setHandle, for the anchors of all the listed handles)} move several direction handles by (dx, dy) as one undo step; an anchor with one handle listed moves it as path.setHandle does (a smooth anchor turns its other handle in line at its own length), and an anchor with both handles listed moves both and becomes a corner; independent (default false) makes every listed handle's anchor a corner and leaves its other handle; a handle listed twice moves once; a move by 0, 0 changes only the anchors it makes corners, so a live shape with no such anchor stays live and one with such an anchor becomes a plain path, and with none it changes nothing and records no undo step; an empty list, a missing or unknown path, subpath or anchor, or a which other than \"in\" or \"out\" is refused",
             has_doc,
             move_handles
         ),
@@ -110,7 +113,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Join",
             ["Object", "Path"],
             Some("Cmd+J"),
-            "{ids?: [path, ...] (default: the selected paths; a compound path ID expands to its open member paths), subpaths?: [usize, usize] (needs ids: which subpaths to join, two of one path or one of each of two paths; one index twice closes that subpath of one path; default: every open subpath of each path), ends?: [\"first\"|\"last\", \"first\"|\"last\"] (which end of each path to join, for exactly two open paths/subpaths; default without ids: direct-selected ends if any, else the nearest pair; default with ids: the nearest pair), drawing?: bool (default false; with two ids and subpaths, true refits current gradient swatches already fitted to the first path), to?: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours, or with its curves where both neighbours are at one point, across them where the path turns straight back)} join up to 20,000 open paths/subpaths at once into one (the first keeps its id, selected), or close a single open path; a joined path of three or more anchors whose own two ends lie on one another is closed too, with one anchor there, unless ends is given or, without ids, ends of both but not all four are direct-selected; the ends of a blend key that the blend turns along its spine are joined where the canvas shows them; without ids and ends, direct-selected anchors lying on one another along a path merge into one anchor instead",
+            "{ids?: [path, ...] (default: the selected paths; a compound path ID expands to its open member paths), subpaths?: [usize, usize] (needs ids: which subpaths to join, two of one path or one of each of two paths; one index twice closes that subpath of one path; default: every open subpath of each path), ends?: [\"first\"|\"last\", \"first\"|\"last\"] (which end of each path to join, for exactly two open paths/subpaths; default without ids: direct-selected ends if any, else the nearest pair; default with ids: the nearest pair), drawing?: bool (default false; with two ids and subpaths, true refits current gradient swatches already fitted to the path that is kept), to?: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours, or with its curves where both neighbours are at one point, across them where the path turns straight back)} join up to 20,000 open paths/subpaths at once into one (the first keeps its id, selected; when one of the others is the clipping path of a group or layer, or is in it, that one is kept instead; paths of different clipping paths, neither inside the other, are an error), or close a single open path; a joined path of three or more anchors whose own two ends lie on one another is closed too, with one anchor there, unless ends is given or, without ids, ends of both but not all four are direct-selected; the ends of a blend key that the blend turns along its spine are joined where the canvas shows them; without ids and ends, direct-selected anchors lying on one another along a path merge into one anchor instead",
             has_selected_path,
             join
         ),
@@ -128,7 +131,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Average & Join…",
             ["Object", "Path"],
             Some("Cmd+Alt+Shift+J"),
-            "{to: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours, or with its curves where both neighbours are at one point, across them where the path turns straight back), ids?: [path, ...] (default: the selection; a compound path ID expands to its open member paths)} move two open path ends to their midpoint and join them there, as one undo step: without ids, two direct-selected anchors, which must be open path ends; with ids, or with no anchor direct-selected, the nearest ends of the two open paths in ids or the selection (or both ends of one open path, closing it). Two paths whose other two ends lie on one another become a closed path when it has three or more anchors, unless ids is left out and the ends are direct-selected; the ends of a blend key that the blend turns along its spine are measured and joined where the canvas shows them → the joined path stays selected",
+            "{to: \"corner\"|\"smooth\" (the joined anchor: corner retracts both handles, smooth pulls handles in line with the neighbours, or with its curves where both neighbours are at one point, across them where the path turns straight back), ids?: [path, ...] (default: the selection, whose closed paths are skipped; a compound path ID expands to its open member paths; a path without an open subpath, or one listed twice, also as a member of a listed compound path, is an error)} move two open path ends to their midpoint and join them there, as one undo step: without ids, two direct-selected anchors, which must be open path ends; with ids, or with no anchor direct-selected, the nearest ends of the two open subpaths of the paths in ids or the selection (or both ends of a single one of three or more anchors, closing it). Two paths whose other two ends lie on one another become a closed path when it has three or more anchors, unless ids is left out and the ends are direct-selected; the ends of a blend key that the blend turns along its spine are measured and joined where the canvas shows them; path.join says which path is kept → the joined path stays selected",
             has_selected_path,
             average_join
         ),
@@ -155,7 +158,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Reshape",
             [],
             None,
-            "{id, x, y, dx, dy, tol=3, focal?: [[subpath, anchor]…], radius?} Reshape tool: grab the path at (x, y) (adding an anchor there unless one is within tol) and drag it by (dx, dy). The grabbed anchor and the anchors in focal are focal points and move by the whole drag. Anchors that are not direct-selected stay in place (a path selected whole, or not selected, has every anchor selected), and so do an open path's two ends unless they are focal points. A selected anchor between two focal points moves whole; one between a focal point and an anchor that stays takes a share of the drag that falls smoothly from 1 at the focal point to 0 at the anchor that stays, by its distance along the path's control polygon. A closed subpath with every anchor selected moves whole; a subpath with no focal point does not move. With radius, only the grabbed point's subpath changes: anchors follow with a smooth falloff over radius, measured along the path (0 or more), whatever the selection; focal and radius cannot be used together. Without focal (or with focal null) and without radius, the earlier rule applies: the selection does not matter, an open path stretches from the grabbed point to its two ends, and on a closed path the anchors follow with the falloff over half the diagonal of the subpath's bounding box; the Reshape tool always sends focal",
+            "{id, x, y, dx, dy, tol=3 (0 or more), focal?: [[subpath, anchor]…], radius?} Reshape tool: grab the path at (x, y) (adding an anchor there unless one is within tol) and drag it by (dx, dy). The grabbed anchor and the anchors in focal are focal points and move by the whole drag. Anchors that are not direct-selected stay in place (a path selected whole, or not selected, has every anchor selected), and so do an open path's two ends unless they are focal points. A selected anchor between two focal points moves whole; one between a focal point and an anchor that stays takes a share of the drag that falls smoothly from 1 at the focal point to 0 at the anchor that stays, by its distance along the path's control polygon. A closed subpath with every anchor selected moves whole; a subpath with no focal point does not move. With radius, only the grabbed point's subpath changes: anchors follow with a smooth falloff over radius, measured along the path (0 or more), whatever the selection; focal and radius cannot be used together. Without focal (or with focal null) and without radius, the earlier rule applies: the selection does not matter, an open path stretches from the grabbed point to its two ends, and on a closed path the anchors follow with the falloff over half the diagonal of the subpath's bounding box; the Reshape tool always sends focal",
             has_doc,
             reshape
         ),
@@ -333,8 +336,14 @@ fn snap_undoes(
     Ok(doc == *st.doc)
 }
 
+/// Refuses tool actions on a hidden or locked path.
+fn check_drawn_path(s: &Session, id: NodeId, cmd: &str) -> Result<()> {
+    if s.in_tool_actions { super::edit::check_editable(&s.doc()?.doc, &[id], cmd) } else { Ok(()) }
+}
+
 fn append_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     let id = object_param(p, "id", "path.appendAnchor")?.ok_or_else(|| bad("path.appendAnchor", "missing id"))?;
+    check_drawn_path(s, id, "path.appendAnchor")?;
     let a = anchor_from_json(p, "path.appendAnchor")?;
     let subpath = index_opt(p, "subpath", "path.appendAnchor")?;
     let fit = s.swatch_fit(id);
@@ -376,6 +385,7 @@ fn append_anchor(s: &mut Session, p: &Value) -> Result<Value> {
 /// `at` first moves the anchor, its handles with it (the Pen's closing drag with Space held).
 fn close(s: &mut Session, p: &Value) -> Result<Value> {
     let id = object_param(p, "id", "path.close")?.ok_or_else(|| bad("path.close", "missing id"))?;
+    check_drawn_path(s, id, "path.close")?;
     let subpath = index_opt(p, "subpath", "path.close")?;
     let handle = |key: &str| match p.get(key).filter(|h| !h.is_null()) {
         None => Ok(None),
@@ -439,33 +449,63 @@ pub(super) fn listed_with<T>(
     cmd: &str,
     read: impl Fn(&Value, &PathData, usize) -> Result<T>,
 ) -> Result<Vec<(NodeId, T)>> {
-    let list = match p.get("with") {
-        None | Some(Value::Null) => return Ok(vec![]),
-        Some(v) => v.as_array().ok_or_else(|| bad(cmd, "`with` must be an array"))?,
+    listed_in(s, p, "with", cmd, read)
+}
+
+/// [`listed_with`] for the list `key`.
+pub(super) fn listed_in<T>(
+    s: &mut Session,
+    p: &Value,
+    key: &'static str,
+    cmd: &str,
+    read: impl Fn(&Value, &PathData, usize) -> Result<T>,
+) -> Result<Vec<(NodeId, T)>> {
+    let Listed { items, left_out } = read_listed(s, p, (key, cmd), s.previewing, read)?;
+    if let Some(kept) = left_out {
+        s.note_journal(key, json!(kept));
+    }
+    Ok(items)
+}
+
+/// What [`read_listed`] reads.
+struct Listed<T> {
+    /// Each path with what was read of its item.
+    items: Vec<(NodeId, T)>,
+    /// The items that stay in the list, when a path was left out of it.
+    left_out: Option<Vec<Value>>,
+}
+
+/// Reads the list `key` of the command `cmd` for [`listed_in`]. With `previewing`, a path that cannot be
+/// edited is left out instead of refused.
+fn read_listed<T>(
+    s: &Session,
+    p: &Value,
+    (key, cmd): (&str, &str),
+    previewing: bool,
+    read: impl Fn(&Value, &PathData, usize) -> Result<T>,
+) -> Result<Listed<T>> {
+    let list = match p.get(key) {
+        None | Some(Value::Null) => return Ok(Listed { items: vec![], left_out: None }),
+        Some(v) => v.as_array().ok_or_else(|| bad(cmd, format!("`{key}` must be an array")))?,
     };
-    let (mut out, mut kept) = (vec![], vec![]);
-    {
-        let st = s.doc()?;
-        let in_scope = st.editable_in_isolation();
-        for (i, w) in list.iter().enumerate() {
-            if !w.is_object() {
-                return Err(bad(cmd, format!("with[{i}] must be an object")));
-            }
-            let id = object_param(w, "id", cmd)?.ok_or_else(|| bad(cmd, format!("with[{i}]: missing id")))?;
-            let path = st.doc.node(id).and_then(Node::path_data).ok_or_else(|| bad(cmd, format!("with[{i}]: object {id} is not a path")))?;
-            let item = read(w, path, i)?;
-            if in_scope(id) && !super::select::locked_guide_path(&st.doc, id, s.menu.guides_locked) {
-                out.push((id, item));
-                kept.push(w.clone());
-            } else if !s.previewing {
-                return Err(bad(cmd, format!("with[{i}]: object {id} is locked, hidden or outside the isolated object")));
-            }
+    let (mut items, mut kept) = (vec![], vec![]);
+    let st = s.doc()?;
+    let in_scope = st.editable_in_isolation();
+    for (i, w) in list.iter().enumerate() {
+        if !w.is_object() {
+            return Err(bad(cmd, format!("{key}[{i}] must be an object")));
+        }
+        let id = object_param(w, "id", cmd)?.ok_or_else(|| bad(cmd, format!("{key}[{i}]: missing id")))?;
+        let path = st.doc.node(id).and_then(Node::path_data).ok_or_else(|| bad(cmd, format!("{key}[{i}]: object {id} is not a path")))?;
+        let item = read(w, path, i)?;
+        if in_scope(id) && !super::select::locked_guide_path(&st.doc, id, s.menu.guides_locked) {
+            items.push((id, item));
+            kept.push(w.clone());
+        } else if !previewing {
+            return Err(bad(cmd, format!("{key}[{i}]: object {id} is locked, hidden or outside the isolated object")));
         }
     }
-    if kept.len() < list.len() {
-        s.note_journal("with", json!(kept));
-    }
-    Ok(out)
+    Ok(Listed { items, left_out: (kept.len() < list.len()).then_some(kept) })
 }
 
 /// What a path listed in a `with` of [`moved_with`] takes part with.
@@ -474,6 +514,8 @@ struct Joining {
     anchors: BTreeSet<AnchorRef>,
     /// These curves bend.
     segments: BTreeSet<SegmentRef>,
+    /// The anchors join the selection.
+    select: bool,
 }
 
 /// The anchors `path.moveAnchors`'s `with` lists, each path with its own, and the curved segments that of
@@ -492,24 +534,51 @@ fn moved_with(s: &mut Session, p: &Value, cmd: &str) -> Result<Vec<(NodeId, Join
         }
         let anchors: BTreeSet<AnchorRef> = match super::given(w, "anchors") {
             None if super::given(w, "segments").is_some() => BTreeSet::new(),
-            _ => listed_anchors(w, path, i, cmd)?,
+            _ => listed_anchors(w, path, ("with", i), cmd)?,
         };
-        Ok(Joining { anchors, segments })
+        // Only Transform Again reads `outline` (`repeat_neighbors`).
+        check_switches(w, &["outline"], cmd)?;
+        Ok(Joining { anchors, segments, select: switch_or(w, "select", true, cmd)? })
     })
 }
 
-/// The `anchors` of entry `i` of a `with` list, each one of `path`'s.
-pub(super) fn listed_anchors(w: &Value, path: &PathData, i: usize, cmd: &str) -> Result<BTreeSet<AnchorRef>> {
+/// Repeat a move with neighbors when it moves listed anchors outside the whole-object move.
+pub(crate) fn repeat_neighbors(doc: &Document, selection: &Selection, p: &Value, options: &mut Value) {
+    let with = || p.get("with").and_then(Value::as_array).into_iter().flatten();
+    let mut neighbors = with()
+        .filter(|w| {
+            w["select"].as_bool() == Some(false)
+                && w["anchors"].as_array().is_some_and(|anchors| !anchors.is_empty())
+                && w["id"].as_u64().map(NodeId).is_some_and(|id| selection.partial(id).is_some() || !selection.contains_object(doc, id))
+        })
+        .peekable();
+    if neighbors.peek().is_none() {
+        return;
+    }
+    options[crate::history::NEIGHBORS] = json!(true);
+    if neighbors.any(|w| w["outline"].as_bool() == Some(true)) {
+        options[crate::history::NEIGHBORS_IN_OUTLINE] = json!(true);
+    }
+    let listed = with().filter_map(|w| w.get("id")?.as_u64()).map(NodeId);
+    if let Some(drawn) = p.get("drawn") {
+        options["drawn"] = drawn.clone();
+    } else if drawn_transforms(doc, listed.chain(selection.objects.iter().copied())).is_empty() {
+        options["drawn"] = json!(true);
+    }
+}
+
+/// The `anchors` of entry `i` of the list `key`, each one of `path`'s.
+pub(super) fn listed_anchors(w: &Value, path: &PathData, (key, i): (&str, usize), cmd: &str) -> Result<BTreeSet<AnchorRef>> {
     let anchors: BTreeSet<AnchorRef> = super::select::checked_refs(super::given(w, "anchors"), cmd)?.into_iter().collect();
     if anchors.iter().any(|&(si, ai)| path.subpaths.get(si).is_none_or(|sp| ai >= sp.anchors.len())) {
-        return Err(bad(cmd, format!("with[{i}]: no such anchor")));
+        return Err(bad(cmd, format!("{key}[{i}]: no such anchor")));
     }
     Ok(anchors)
 }
 
 /// Move the selection by `(dx, dy)`: its direct-selected anchors with their handles, the objects
 /// selected whole, and its ruler guides (by `guides` when given). The anchors `with` lists join the
-/// selection first. With `bend`, each selected curved segment bends instead and its anchors stay,
+/// selection first, except those of an entry with `select` false, which only move. With `bend`, each selected curved segment bends instead and its anchors stay,
 /// except an anchor that also ends a selected straight segment, which moves with it, and the curves
 /// `with` lists bend too, without joining the selection. Of a mesh or an envelope that `meshPoints` lists,
 /// the listed points move and the others stay. The undo step is `label`, or Reshape when a segment bends.
@@ -535,14 +604,24 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
         path.zip(selection.segments.get(&id)).is_some_and(|(path, refs)| refs.iter().any(|r| is_curved(path, r)))
     };
     let mut listed: BTreeMap<NodeId, BTreeSet<AnchorRef>> = BTreeMap::new();
+    // The anchors that move and stay out of the selection.
+    let mut apart: BTreeMap<NodeId, BTreeSet<AnchorRef>> = BTreeMap::new();
     // The curves `with` lists bend and stay out of the selection.
     let mut bent_beside: BTreeSet<(NodeId, SegmentRef)> = BTreeSet::new();
     for (id, joining) in with {
         // A path listed without anchors keeps its selection.
         if !joining.anchors.is_empty() {
-            listed.entry(id).or_default().extend(joining.anchors);
+            if joining.select || selection.partial(id).is_some() {
+                listed.entry(id).or_default().extend(joining.anchors);
+            } else if !selection.contains_object(&st.doc, id) {
+                apart.entry(id).or_default().extend(joining.anchors);
+            }
         }
         bent_beside.extend(joining.segments.into_iter().map(|r| (id, r)));
+    }
+    // A path that another entry adds to the selection has all its listed anchors in it.
+    for (id, set) in &mut listed {
+        set.extend(apart.remove(id).into_iter().flatten());
     }
     let (beside, mut with): (Vec<_>, Vec<_>) = listed.into_iter().partition(|(id, _)| bend && bent(*id));
     // Adding an anchor to a path lets its picked segments go: their ends join as anchors.
@@ -569,6 +648,9 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
         });
         sel.anchors.entry(id).or_default().extend(set);
     }
+    // They change as the selected anchors do.
+    sel.objects.extend(apart.keys());
+    sel.anchors.extend(apart.clone());
     let whole = sel.whole();
     // The points of a mesh in an object that moves whole go along with it.
     points.retain(|(id, set)| !set.is_empty() && !st.doc.ancestry(*id).is_some_and(|around| around.iter().any(|id| whole.contains(id))));
@@ -589,8 +671,11 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
     bends.sort_by_key(|&(id, si, seg, _)| (id, si, seg));
     // A path with a curved segment that bends or holds its anchors is edited anchor by anchor, so
     // the segment indices found above stay valid.
-    let plain: BTreeSet<NodeId> =
-        bends.iter().map(|b| b.0).chain(sel.anchors.iter().filter(|(id, set)| selection.anchors.get(id) != Some(*set)).map(|(id, _)| *id)).collect();
+    let plain: BTreeSet<NodeId> = bends
+        .iter()
+        .map(|b| b.0)
+        .chain(sel.anchors.iter().filter(|(id, set)| selection.anchors.get(id) != Some(*set) && !apart.contains_key(id)).map(|(id, _)| *id))
+        .collect();
     // Segments that hold their anchors and don't bend, and meshes listed without points, change nothing when
     // there is nothing else to move.
     let still = points.is_empty() && bends.is_empty() && whole.is_empty() && guides.is_empty() && sel.anchors.values().all(BTreeSet::is_empty);
@@ -608,7 +693,8 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
         let bent_tops: BTreeSet<NodeId> = bends.iter().map(|&(id, _, _, _)| compound_or_self(doc, id)).collect();
         let bent_on_area = super::object::on_drawing_area(doc, &bent_tops.into_iter().collect::<Vec<_>>());
         for (by, part) in &moves {
-            let motion = SelectionTransform { stored: Affine::translate(*by), canvas: Affine::translate(d), frames: &frames };
+            let motion =
+                SelectionTransform { stored: Affine::translate(*by), canvas: Affine::translate(d), frames: &frames, corners: &HashMap::new() };
             transform_selected_in_frame(doc, part, live, &plain, motion, sc, interpolate)?;
         }
         for &(id, si, seg, by) in &bends {
@@ -616,8 +702,9 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
                 sp.nudge_segment(seg, by);
             }
         }
-        // The check after an edit measures the selected paths; those `with` lists segments of need not be selected.
-        let mut bent: Vec<NodeId> = bends.iter().filter(|b| !picked.contains(&(b.0, (b.1, b.2)))).map(|b| b.0).collect();
+        // The check after an edit measures the selected paths; those `with` lists segments of, and those it moves
+        // without selecting them, need not be selected.
+        let mut bent: Vec<NodeId> = bends.iter().filter(|b| !picked.contains(&(b.0, (b.1, b.2)))).map(|b| b.0).chain(apart.keys().copied()).collect();
         bent.dedup();
         if !crate::sanity::objects_in_range(doc, &bent) {
             return Err(bad(C, "result would exceed the canvas (coordinates out of range)"));
@@ -631,7 +718,8 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
     // Anchors and objects selected whole that the pixel-grid snap puts back where they were change
     // nothing, and record no undo step.
     let bent_paths = || bends.iter().map(|b| b.0);
-    if guides.is_empty() && snap_undoes(s, &selection, sel.anchors.keys().copied().chain(whole.iter().copied()).chain(bent_paths()), apply)? {
+    let moving = Selection { anchors: selection.anchors.iter().chain(&apart).map(|(id, set)| (*id, set.clone())).collect(), ..selection.clone() };
+    if guides.is_empty() && snap_undoes(s, &moving, sel.anchors.keys().copied().chain(whole.iter().copied()).chain(bent_paths()), apply)? {
         return ok();
     }
     let transform_mesh = |doc: &Document, id| {
@@ -656,6 +744,12 @@ fn move_selected(s: &mut Session, p: &Value, guides: Option<Vec2>, bend: bool, l
         if drawn {
             options["drawn"] = json!(true);
         }
+        for key in [crate::history::NEIGHBORS, crate::history::NEIGHBORS_IN_OUTLINE] {
+            if switch_or(p, key, false, C)? {
+                options[key] = json!(true);
+            }
+        }
+        repeat_neighbors(&st.doc, &selection, p, &mut options);
         if by_guides != d {
             options[crate::history::GUIDE_STEP] = json!([by_guides.x, by_guides.y]);
         }
@@ -802,9 +896,11 @@ pub(crate) fn transform_anchors(
     let extent_check = super::object::RepeaterExtentCheck::default();
     let edit = |doc: &mut Document, live: &mut Selection| {
         let before_extent = (sc.repeater_extent != RepeaterExtent::Whole).then(|| Document::clone(doc));
+        // Moving one key can change where its blend draws keys in later groups.
+        let corners = if xf.with_translation(Vec2::ZERO) == Affine::IDENTITY { HashMap::new() } else { doc.corner_placements(whole.iter().copied()) };
         let mut snapped = false;
         for (by, part) in &parts {
-            let motion = SelectionTransform { stored: *by, canvas: xf, frames: &frames };
+            let motion = SelectionTransform { stored: *by, canvas: xf, frames: &frames, corners: &corners };
             snapped |= transform_selected_in_frame(doc, part, live, &BTreeSet::new(), motion, sc, interpolate)?;
         }
         if let Some(before) = before_extent {
@@ -836,7 +932,8 @@ pub(super) fn transform_selected(
     sc: Scaling,
     interpolate: bool,
 ) -> Result<bool> {
-    let motion = SelectionTransform { stored: xf, canvas: xf, frames: &HashMap::new() };
+    let corners = doc.corner_placements(sel.whole());
+    let motion = SelectionTransform { stored: xf, canvas: xf, frames: &HashMap::new(), corners: &corners };
     transform_selected_in_frame(doc, sel, live_sel, plain, motion, sc, interpolate)
 }
 
@@ -848,7 +945,7 @@ pub(super) fn move_drawn(doc: &mut Document, live_sel: &mut Selection, d: Vec2, 
     let parts = by_offset(doc, &sel, d, |doc, id| stored_offset(doc, id, d));
     let frames: HashMap<_, _> = drawn_transforms(doc, sel.whole()).into_iter().collect();
     for (by, part) in &parts {
-        let motion = SelectionTransform { stored: Affine::translate(*by), canvas: Affine::translate(d), frames: &frames };
+        let motion = SelectionTransform { stored: Affine::translate(*by), canvas: Affine::translate(d), frames: &frames, corners: &HashMap::new() };
         transform_selected_in_frame(doc, part, live_sel, &BTreeSet::new(), motion, Scaling::default(), interpolate)?;
     }
     Ok(())
@@ -858,6 +955,7 @@ struct SelectionTransform<'a> {
     stored: Affine,
     canvas: Affine,
     frames: &'a HashMap<NodeId, Affine>,
+    corners: &'a HashMap<NodeId, Affine>,
 }
 
 fn transform_selected_in_frame(
@@ -911,6 +1009,9 @@ fn transform_selected_in_frame(
             None => {
                 let frame = motion.frames.get(id).copied().unwrap_or(Affine::IDENTITY);
                 if let Some(n) = doc.node_mut(*id) {
+                    if let Some(placement) = motion.corners.get(id) {
+                        n.start_corner_axes(*placement, Some((xf, sc.repeater_extent)));
+                    }
                     snapped |= super::object::transform_node_in_frame(n, xf, motion.canvas, frame, sc, true);
                 }
                 snapped |= super::object::keep_compound_aligned_drawn(doc, *id, sc, frame);
@@ -1138,14 +1239,27 @@ fn scale_handle_pair(s: &mut Session, p: &Value, id: NodeId, si: usize, ai: usiz
     ok()
 }
 
-/// Move a handle and the handles listed in `with` in one undo step.
+/// The anchors of the handles `edited` whose other handle `symmetric` mirrors: those with a segment on its side.
+fn mirrored_anchors(s: &Session, edited: &[(AnchorAt, bool)]) -> Result<BTreeSet<AnchorAt>> {
+    let mut mirrored = BTreeSet::new();
+    for &((id, si, ai), out) in edited {
+        if has_segment(s, id, si, ai, !out)? {
+            mirrored.insert((id, si, ai));
+        }
+    }
+    Ok(mirrored)
+}
+
+/// Move a handle and the handles listed in `with` in one undo step. The anchors in `follow` keep the handles they
+/// share with those that move or turn ([`keeping_shared`]).
 fn set_handles(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.setHandle";
-    let out = if p["with"].as_array().is_some_and(|list| !list.is_empty()) {
-        super::object::choice(p, C, "which", &["in", "out"])? != Some("in")
-    } else {
-        true
-    };
+    if (p["with"].as_array().is_some_and(|list| !list.is_empty()) || !p["follow"].is_null())
+        && p.get("which").is_some_and(|which| !matches!(which.as_str(), Some("in" | "out")))
+    {
+        return Err(bad(C, "`which` must be one of in, out"));
+    }
+    let out = str_param(p, "which") != Some("in");
     let listed = listed_with(s, p, C, |w, path, i| {
         let ai = index_opt(w, "anchor", C)?.ok_or_else(|| bad(C, format!("with[{i}]: missing anchor")))?;
         let si = usize_opt(w, "subpath", C)?.unwrap_or(0);
@@ -1159,11 +1273,16 @@ fn set_handles(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok((si, ai, out))
     })?;
-    if listed.is_empty() {
-        return on_canvas(s, p, C, |s, p| set_handle(s, p, false));
-    }
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
     let moved = (id, usize_opt(p, "subpath", C)?.unwrap_or(0), index_opt(p, "anchor", C)?.ok_or_else(|| bad(C, "missing anchor"))?);
+    let edited: Vec<_> = std::iter::once((moved, out)).chain(listed.iter().map(|&(id, (si, ai, out))| ((id, si, ai), out))).collect();
+    let mirrored = if switch_or(p, "symmetric", false, C)? { mirrored_anchors(s, &edited)? } else { BTreeSet::new() };
+    let turns = !switch_or(p, "independent", false, C)?;
+    let has_with = !listed.is_empty();
+    let followed = Followed { cmd: C, edited, mirrored, between_edited: has_with && turns, turns, in_steps: has_with };
+    if listed.is_empty() {
+        return keeping_shared(s, p, followed, |s| on_canvas(s, p, C, |s, p| set_handle(s, p, false)));
+    }
     let drawn = switch_or(p, "drawn", false, C)?;
     // Group both sides of an anchor into one placement.
     let joined: BTreeSet<_> = listed.into_iter().map(|(id, (si, ai, side))| ((id, si, ai), side)).collect();
@@ -1175,7 +1294,7 @@ fn set_handles(s: &mut Session, p: &Value) -> Result<Value> {
         .collect();
     let separate = ["link", "proportional"].into_iter().any(|key| p.get(key).is_some_and(|v| !matches!(v, Value::Bool(false))))
         || p.get("at").is_some_and(|v| !v.is_null());
-    super::paint::edits_as_one(s, |s| {
+    let place = |s: &mut Session| {
         let before = canvas_anchor(s, moved, drawn)?;
         let mut alike = vec![];
         for &HandleTarget { at, out: side, both } in &joined {
@@ -1205,7 +1324,8 @@ fn set_handles(s: &mut Session, p: &Value) -> Result<Value> {
             copy_handles(s, &copies, drawn)?;
         }
         ok()
-    })
+    };
+    keeping_shared(s, p, followed, place)
 }
 
 #[derive(Clone, Copy)]
@@ -1291,15 +1411,21 @@ fn set_handles_together(
     ok()
 }
 
-/// Move the listed handles. With `shared`, keep matching handle pairs in sync.
+/// Move the listed handles. With `shared`, keep matching handle pairs in sync. The anchors in `follow` keep the
+/// handles they share with those that move or turn ([`keeping_shared`]).
 fn move_handles(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "path.moveHandles";
     let still = f64_req(p, "dx", C)? == 0.0 && f64_req(p, "dy", C)? == 0.0;
-    if !switch_or(p, "shared", false, C)? || still {
-        return move_each_handle(s, p);
+    let shared = switch_or(p, "shared", false, C)? && !still;
+    let listed = |(at, (inn, out)): (AnchorAt, (bool, bool))| [(at, inn, false), (at, out, true)];
+    let edited = listed_sides(p).into_iter().flat_map(listed).filter(|(_, listed, _)| *listed).map(|(at, _, out)| (at, out)).collect();
+    let turns = !switch_or(p, "independent", false, C)?;
+    let followed = Followed { cmd: C, edited, mirrored: BTreeSet::new(), between_edited: shared && turns, turns, in_steps: shared };
+    if !shared {
+        return keeping_shared(s, p, followed, |s| move_each_handle(s, p));
     }
     let drawn = switch_or(p, "drawn", false, C)?;
-    super::paint::edits_as_one(s, |s| {
+    keeping_shared(s, p, followed, |s| {
         let alike = alike_anchors(s, p, drawn)?;
         move_each_handle(s, p)?;
         let mut copies = vec![];
@@ -1316,8 +1442,8 @@ fn move_handles(s: &mut Session, p: &Value) -> Result<Value> {
 /// An anchor by its object, subpath and index.
 type AnchorAt = (NodeId, usize, usize);
 
-/// Match anchors with one listed handle by both handle positions and record their relative direction.
-fn alike_anchors(s: &Session, p: &Value, drawn: bool) -> Result<Vec<(AnchorAt, bool, AnchorAt)>> {
+/// The anchors that the `handles` of `p` list, each with whether its incoming and its outgoing handle are listed.
+fn listed_sides(p: &Value) -> BTreeMap<AnchorAt, (bool, bool)> {
     let mut sides: BTreeMap<AnchorAt, (bool, bool)> = BTreeMap::new();
     for h in p.get("handles").and_then(Value::as_array).into_iter().flatten() {
         let index = |key: &str| h.get(key).and_then(Value::as_u64).and_then(|v| usize::try_from(v).ok());
@@ -1325,8 +1451,13 @@ fn alike_anchors(s: &Session, p: &Value, drawn: bool) -> Result<Vec<(AnchorAt, b
         let side = sides.entry((NodeId(id), index("subpath").unwrap_or(0), ai)).or_default();
         if str_param(h, "which") == Some("in") { side.0 = true } else { side.1 = true }
     }
+    sides
+}
+
+/// Match anchors with one listed handle by both handle positions and record their relative direction.
+fn alike_anchors(s: &Session, p: &Value, drawn: bool) -> Result<Vec<(AnchorAt, bool, AnchorAt)>> {
     let mut listed = vec![];
-    for (at, side) in sides.into_iter().filter(|(_, side)| side.0 != side.1) {
+    for (at, side) in listed_sides(p).into_iter().filter(|(_, side)| side.0 != side.1) {
         if let Some(a) = canvas_anchor(s, at, drawn)? {
             listed.push((at, side.1, a));
         }
@@ -1491,19 +1622,25 @@ impl HandleShape {
     }
 }
 
+/// Whether `which` names the outgoing handle, the default. A saved step that is not `proportional`
+/// plays as it was recorded, when every value but "in" stood for that handle.
+fn moves_outgoing(p: &Value, proportional: bool, cmd: &str) -> Result<bool> {
+    let which =
+        if super::is_reading_saved_step() && !proportional { str_param(p, "which") } else { super::object::choice(p, cmd, "which", &["in", "out"])? };
+    Ok(which != Some("in"))
+}
+
 fn set_handle(s: &mut Session, p: &Value, both: bool) -> Result<Value> {
     const C: &str = "path.setHandle";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
     let si = usize_opt(p, "subpath", C)?.unwrap_or(0);
     let ai = index_opt(p, "anchor", C)?.ok_or_else(|| bad(C, "missing anchor"))?;
     let pos = Point::new(f64_req(p, "x", C)?, f64_req(p, "y", C)?);
-    if is_proportional(p, pos, C)? {
-        let out = super::object::choice(p, C, "which", &["in", "out"])? != Some("in");
-        if !both {
-            return scale_handle_pair(s, p, id, si, ai, out, pos);
-        }
+    let proportional = is_proportional(p, pos, C)?;
+    let out = moves_outgoing(p, proportional, C)?;
+    if proportional && !both {
+        return scale_handle_pair(s, p, id, si, ai, out, pos);
     }
-    let out = str_param(p, "which") != Some("in");
     if switch_or(p, "link", false, C)? {
         if switch_or(p, "independent", false, C)? {
             return Err(bad(C, "`link` and `independent` cannot both be true"));
@@ -1609,7 +1746,9 @@ struct HandleMove {
 /// The errors `path.moveHandles` gives for the params `p`, without moving a handle: for a preview whose
 /// handles are all on locked or hidden paths.
 pub(crate) fn check_handle_move(s: &Session, p: &Value) -> Result<()> {
-    switch_or(p, "shared", false, "path.moveHandles")?;
+    const C: &str = "path.moveHandles";
+    switch_or(p, "shared", false, C)?;
+    read_listed(s, p, ("follow", C), true, |w, path, i| listed_anchors(w, path, ("follow", i), C))?;
     handle_move(s, p).map(|_| ())
 }
 
@@ -1974,11 +2113,12 @@ pub(crate) fn compound_or_self(d: &Document, id: NodeId) -> NodeId {
 fn open_members(n: &Node) -> Vec<NodeId> {
     let NodeKind::Compound { children, .. } = &n.kind else { return vec![] };
     let open: Vec<NodeId> =
-        children.iter().filter(|c| c.path_data().is_some_and(|pd| pd.subpaths.iter().any(|sp| !sp.closed))).map(|c| c.id).collect();
+        children.iter().filter(|c| c.path_data().is_some_and(|pd| pd.subpaths.iter().any(joinable_subpath))).map(|c| c.id).collect();
     if open.is_empty() { children.first().map(|c| vec![c.id]).unwrap_or_default() } else { open }
 }
 
-/// The selected paths to join or average, resolving compound paths to their open member paths.
+/// The selected paths to join or average, resolving compound paths to their open member paths. A member
+/// selected along with its compound path is given once.
 fn selected_paths(s: &Session) -> Result<Vec<NodeId>> {
     let st = s.doc()?;
     let mut out = vec![];
@@ -1999,6 +2139,8 @@ fn selected_paths(s: &Session) -> Result<Vec<NodeId>> {
             _ => {}
         }
     }
+    let mut seen = BTreeSet::new();
+    out.retain(|id| seen.insert(*id));
     Ok(out)
 }
 
@@ -2624,8 +2766,10 @@ pub(super) fn join(s: &mut Session, p: &Value) -> Result<Value> {
         if ids.len() == 2
             && let Some((sa, sb)) = subpaths
         {
-            let (a, b) = (ids[0], ids[1]);
             let st = s.doc()?;
+            let mut pair = [(ids[0], sa), (ids[1], sb)];
+            let ends = keep_first(&st.doc, &mut pair, |sub| sub.0, C)?.of_ends(ends);
+            let [(a, sa), (b, sb)] = pair;
             let pa = st.doc.node(a).and_then(|n| n.path_data()).ok_or(EngineError::NoNode(a))?;
             let pb = st.doc.node(b).and_then(|n| n.path_data()).ok_or(EngineError::NoNode(b))?.transformed(into_frame(&st.doc, a, b));
             let spa = named_open_subpath(pa, a, sa)?;
@@ -2710,13 +2854,14 @@ pub(super) fn join(s: &mut Session, p: &Value) -> Result<Value> {
     }
 
     // An explicit `ends` names the ends to join: the direct selection only decides when it is absent.
-    let direct_ends = if ends.is_some() { vec![] } else { selected_join_ends(s.doc()?) };
+    let mut direct_ends = if ends.is_some() { vec![] } else { selected_join_ends(s.doc()?) };
 
     // More than two selected ends can't name one join: refuse it instead of joining everything.
     // A single end (left selected by the Pen) falls through to joining the selected paths.
     if direct_ends.len() > 2 {
         return Err(bad(C, "select exactly two path ends to join"));
     }
+    keep_first(&s.doc()?.doc, &mut direct_ends, |end| end.0, C)?;
 
     if direct_ends.len() == 1 && direct_ends[0].2 == "both" {
         let (id, si, _) = direct_ends[0];
@@ -2798,6 +2943,11 @@ fn named_open_subpath(path: &PathData, id: NodeId, si: usize) -> Result<&SubPath
         .ok_or_else(|| EngineError::Other(format!("subpath {si} is not an open subpath of path {}", id.0)))
 }
 
+/// An error for `cmd` when one of the `paths` to join is listed twice.
+fn different_paths(paths: &[NodeId], cmd: &str) -> Result<()> {
+    if paths.iter().collect::<BTreeSet<_>>().len() == paths.len() { Ok(()) } else { Err(bad(cmd, "join two different paths")) }
+}
+
 /// The subpaths that `path.join {ids}` joins, `paths` being the paths the ids stand for: the two
 /// that `subpaths` names (of one path, or one of each of two; the same one twice is that one alone),
 /// else every open subpath. A path without an open subpath, and a named one that is not open, are errors.
@@ -2806,9 +2956,7 @@ fn subpaths_to_join(doc: &Document, paths: &[NodeId], subpaths: Option<(usize, u
     if paths.is_empty() {
         return Err(EngineError::Other("select paths to join".into()));
     }
-    if paths.iter().collect::<BTreeSet<_>>().len() != paths.len() {
-        return Err(bad(C, "join two different paths"));
-    }
+    different_paths(paths, C)?;
     let Some((sa, sb)) = subpaths else {
         let mut open_subs = vec![];
         for &id in paths {
@@ -2834,9 +2982,50 @@ fn subpaths_to_join(doc: &Document, paths: &[NodeId], subpaths: Option<(usize, u
     Ok(named)
 }
 
+/// Whether [`keep_first`] left the first of the subpaths to join in its place or put another before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Kept {
+    First,
+    Later,
+}
+
+impl Kept {
+    /// The `ends` asked for of two subpaths, as [`join_two`] takes them, in the order the two have now.
+    /// [`join_two`] puts the end to join last in the first subpath and first in the second one, so a
+    /// subpath that changed places is reversed exactly when it was not before.
+    fn of_ends(self, ends: Option<(bool, bool)>) -> Option<(bool, bool)> {
+        match self {
+            Self::First => ends,
+            Self::Later => ends.map(|(rx, ry)| (!ry, !rx)),
+        }
+    }
+}
+
+/// Puts the subpath whose path the join has to keep before the others: a join keeps the first path and
+/// removes the rest, and a clipping path has to stay in its group or layer
+/// ([`Document::join_takes_clipping_path`]). `subs` keep their order otherwise, and `id` names the path of
+/// one. Of two clipping paths, one inside the other, the path in the inner one is kept: it is in both.
+/// Joining paths of two clipping paths, neither inside the other, is an error.
+fn keep_first<T>(doc: &Document, subs: &mut [T], id: impl Fn(&T) -> NodeId, cmd: &str) -> Result<Kept> {
+    let Some(mut kept) = subs.first().map(&id) else { return Ok(Kept::First) };
+    let mut at = 0;
+    for (i, sub) in subs.iter().enumerate() {
+        if doc.join_takes_clipping_path(kept, id(sub)) {
+            (at, kept) = (i, id(sub));
+        }
+    }
+    if subs.iter().any(|sub| doc.join_takes_clipping_path(kept, id(sub))) {
+        return Err(bad(cmd, "the paths to join are in different clipping paths"));
+    }
+    if let Some(moved) = subs.get_mut(..=at) {
+        moved.rotate_right(1);
+    }
+    Ok(if at == 0 { Kept::First } else { Kept::Later })
+}
+
 /// Join the open subpaths `open_subs` as one undo step: close a single one, join two at the `ends`
 /// asked for (as [`join_two`] takes them), else the nearest ends first until one is left.
-fn join_open_subpaths(s: &mut Session, open_subs: Vec<(NodeId, usize)>, ends: Option<(bool, bool)>, join_kind: JoinKind) -> Result<Value> {
+fn join_open_subpaths(s: &mut Session, mut open_subs: Vec<(NodeId, usize)>, ends: Option<(bool, bool)>, join_kind: JoinKind) -> Result<Value> {
     if open_subs.len() > MAX_JOINED_SUBPATHS {
         return Err(bad("path.join", too_many_to_join()));
     }
@@ -2852,6 +3041,7 @@ fn join_open_subpaths(s: &mut Session, open_subs: Vec<(NodeId, usize)>, ends: Op
         })?;
         return ok();
     }
+    let ends = keep_first(&s.doc()?.doc, &mut open_subs, |sub| sub.0, "path.join")?.of_ends(ends);
     if let Some((rx, ry)) = ends {
         let (a, b) = (open_subs[0], open_subs[1]);
         join_edit(s, &[a.0, b.0], |d, sel| {
@@ -3017,6 +3207,17 @@ pub(super) fn join_step(s: &mut Session, label: &str, ids: &[NodeId], f: impl Fn
     })
 }
 
+/// Remove path `id`, whose last subpath was joined to another path, and its compound path when `id` was
+/// the only member.
+pub(super) fn remove_joined(d: &mut Document, id: NodeId) -> Result<()> {
+    let holder = compound_or_self(d, id);
+    d.remove(id)?;
+    if holder != id && d.node(holder).and_then(Node::children).is_some_and(|members| members.is_empty()) {
+        d.remove(holder)?;
+    }
+    Ok(())
+}
+
 /// Join path `b` into path `a` along the specified subpaths and orientations.
 fn join_two(d: &mut Document, a: NodeId, b: NodeId, (sa, sb): (usize, usize), (rx, ry): (bool, bool), join_kind: JoinKind) -> Result<()> {
     let pb = d.node(b).and_then(|n| n.path_data()).cloned().ok_or(EngineError::NoNode(b))?;
@@ -3050,13 +3251,7 @@ fn join_two(d: &mut Document, a: NodeId, b: NodeId, (sa, sb): (usize, usize), (r
         *sub = x;
     }
     if pb.subpaths.len() <= 1 {
-        let parent = d.parent_of(b).filter(|p| matches!(d.node(*p).map(|n| &n.kind), Some(NodeKind::Compound { .. })));
-        d.remove(b)?;
-        if let Some(parent) = parent
-            && d.node(parent).is_some_and(|n| n.children().is_some_and(|children| children.is_empty()))
-        {
-            d.remove(parent)?;
-        }
+        remove_joined(d, b)?;
     } else {
         let pb_mut = path_mut(d, b)?;
         if sb < pb_mut.subpaths.len() {
@@ -3222,6 +3417,12 @@ pub(super) fn anchor_targets(s: &Session) -> Result<AnchorTargets> {
 /// Average: the selected anchors, or every anchor of the paths selected whole, move to the average
 /// of the places the canvas draws them at. A turned blend key keeps its placement ([`holding`]).
 fn average(s: &mut Session, p: &Value) -> Result<Value> {
+    let axis = if super::is_reading_saved_step() {
+        str_param(p, "axis")
+    } else {
+        super::object::choice(p, "path.average", "axis", &["horizontal", "vertical", "both"])?
+    }
+    .unwrap_or("both");
     let st = s.doc()?;
     let t: AnchorTargets = if st.selection.anchors.is_empty() {
         let editable = st.doc.editable();
@@ -3243,7 +3444,6 @@ fn average(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let count = paths.iter().map(|path| path.points.len()).sum::<usize>() as f64;
     let c = Point::new(points().map(|p| p.x).sum::<f64>() / count, points().map(|p| p.y).sum::<f64>() / count);
-    let axis = str_param(p, "axis").unwrap_or("both");
     let offset = |q: Point| match axis {
         "horizontal" => Vec2::new(0.0, c.y - q.y),
         "vertical" => Vec2::new(c.x - q.x, 0.0),
@@ -3289,7 +3489,9 @@ fn average_join(s: &mut Session, p: &Value) -> Result<Value> {
         _ => return Err(bad(C, "`to` must be \"corner\" or \"smooth\"")),
     };
     let ends = average_join_ends(s, p, C)?;
-    let ([a, b], named) = ends.ok_or_else(|| bad(C, "select two open path ends, or two open paths, to average and join"))?;
+    let (mut ends, named) = ends.ok_or_else(|| bad(C, "select two open path ends, or two open paths, to average and join"))?;
+    keep_first(&s.doc()?.doc, &mut ends, |end| end.0, C)?;
+    let [a, b] = ends;
     // The first end must come last in its subpath, the second first (as `ends` takes them in Join).
     let r = (a.2 == 0, b.2 != 0);
     join_step(s, "Average & Join", &[a.0, b.0], |d, sel| {
@@ -3307,10 +3509,38 @@ fn average_join(s: &mut Session, p: &Value) -> Result<Value> {
     ok()
 }
 
+/// The paths that the `ids` of Average & Join stand for, a compound path standing for its open members.
+/// As in Join, a path listed twice is an error, and so is a path without an open subpath listed with
+/// others. One listed alone is left for [`average_join`] to refuse, as it refuses the selection of it.
+fn average_join_paths(doc: &Document, ids: &[NodeId], c: &str) -> Result<Vec<NodeId>> {
+    let mut paths = vec![];
+    for &id in ids {
+        let node = doc.node(id).ok_or_else(|| bad(c, format!("{} isn't a path", id.0)))?;
+        match &node.kind {
+            NodeKind::Path { .. } => paths.push(id),
+            NodeKind::Compound { .. } => {
+                let members = open_members(node);
+                if members.is_empty() && ids.len() > 1 {
+                    return Err(bad(c, "join needs open paths"));
+                }
+                paths.extend(members);
+            }
+            _ => return Err(bad(c, format!("{} isn't a path", id.0))),
+        }
+    }
+    different_paths(&paths, c)?;
+    let is_open = |id: NodeId| doc.node(id).and_then(Node::path_data).is_some_and(|path| path.subpaths.iter().any(joinable_subpath));
+    if paths.len() > 1 && !paths.iter().all(|&id| is_open(id)) {
+        return Err(bad(c, "join needs open paths"));
+    }
+    Ok(paths)
+}
+
 /// The two ends Average & Join brings together, and whether they were direct-selected: the two
-/// direct-selected anchors when they are open path ends; else, of the paths in `ids` or the
-/// selected ones, the nearest ends of their two open subpaths, or both ends of their one. `None` when there are no such two ends, or when they
-/// are the two ends of a line, which the midpoint would collapse.
+/// direct-selected anchors when they are open path ends; else, of the paths in `ids`
+/// ([`average_join_paths`]) or the selected ones, whose closed paths are skipped, the nearest ends of
+/// their two open subpaths, or both ends of their one. `None` when there are no such two ends, or when
+/// they are the two ends of a line, which the midpoint would collapse.
 fn average_join_ends(s: &Session, p: &Value, c: &str) -> Result<Option<([End; 2], bool)>> {
     let st = s.doc()?;
     let doc = &st.doc;
@@ -3327,17 +3557,7 @@ fn average_join_ends(s: &Session, p: &Value, c: &str) -> Result<Option<([End; 2]
     } else {
         let paths = match ids {
             None => selected_paths(s)?,
-            Some(ids) => {
-                let mut out = vec![];
-                for id in ids {
-                    match doc.node(id).map(|n| (n, &n.kind)) {
-                        Some((_, NodeKind::Path { .. })) => out.push(id),
-                        Some((n, NodeKind::Compound { .. })) => out.extend(open_members(n)),
-                        _ => return Err(bad(c, format!("{} isn't a path", id.0))),
-                    }
-                }
-                out
-            }
+            Some(ids) => average_join_paths(doc, &ids, c)?,
         };
         let open: Vec<(NodeId, usize, &SubPath)> = paths
             .iter()
@@ -3999,7 +4219,7 @@ fn reshape(s: &mut Session, p: &Value) -> Result<Value> {
     let at = Point::new(f64_req(p, "x", "path.reshape")?, f64_req(p, "y", "path.reshape")?);
     check_numbers(p, &["dx", "dy", "tol", "radius"], "path.reshape")?;
     let delta = Vec2::new(f64_or(p, "dx", 0.0), f64_or(p, "dy", 0.0));
-    let tol = f64_or(p, "tol", 3.0).max(0.0);
+    let tol = super::number_at_least(p, "tol", 3.0, 0.0, "path.reshape")?;
     let radius = p.get("radius").and_then(Value::as_f64);
     if radius.is_some_and(|r| r < 0.0) {
         return Err(bad("path.reshape", "`radius` must be 0 or more"));
@@ -4216,11 +4436,7 @@ fn insert_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
     let si = usize_opt(p, "subpath", C)?.unwrap_or(0);
     let seg = index_opt(p, "segment", C)?.ok_or_else(|| bad(C, "missing segment"))?;
-    let t = number_or(p, "t", 0.5, C)?;
-    if p["with"].as_array().is_some_and(|list| !list.is_empty()) && !(0.0..=1.0).contains(&t) {
-        return Err(bad(C, "`t` must be a number from 0 to 1"));
-    }
-    let t = t.clamp(0.0, 1.0);
+    let t = super::number_in(p, "t", 0.5, (0.0, 1.0), C)?;
     let select_anchor = switch_or(p, "selectAnchor", false, C)?;
     let listed = listed_with(s, p, C, |w, _, i| {
         let segment = usize_opt(w, "segment", C)?.ok_or_else(|| bad(C, format!("with[{i}]: missing segment")))?;
@@ -4355,6 +4571,59 @@ fn select_cut_ends(sel: &mut Selection, picked: &[(NodeId, (usize, usize))]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The path a join keeps comes first, and the others keep their order: a path in the inner of two nested
+    /// clipping paths before one in the outer, and either before other art. Two paths of one clipping path
+    /// stay as they are, and paths of two separate clipping paths are refused, also after other art.
+    #[test]
+    fn a_join_puts_the_path_it_keeps_first() {
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.layers[0].id;
+        let path = |id: u64| {
+            let sp = SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(10.0, 0.0)], false);
+            Node::path(NodeId(id), PathData::single(sp), Default::default())
+        };
+        let marked = |mut n: Node| {
+            n.set_clipping_path(true);
+            n
+        };
+        let clip = |id: u64, members: Vec<Node>| {
+            let mut group = Node::group(NodeId(id), members.into_iter().map(std::sync::Arc::new).collect());
+            group.set_clips(true);
+            group
+        };
+        // 201 and 202 are in the clipping group of 210, and 203 clips a clip group inside that group.
+        let inner = clip(204, vec![path(205), marked(path(203))]);
+        let outer = marked(Node::group(NodeId(206), [path(201), path(202), inner].map(std::sync::Arc::new).to_vec()));
+        for n in [path(200), clip(210, vec![path(207), outer]), clip(211, vec![path(208), marked(path(209))])] {
+            doc.insert(Some(layer), 0, n).unwrap();
+        }
+        for (ids, kept, want) in [
+            (vec![200, 207], Kept::First, vec![200, 207]),
+            (vec![201, 202], Kept::First, vec![201, 202]),
+            (vec![202, 201], Kept::First, vec![202, 201]),
+            (vec![203, 201], Kept::First, vec![203, 201]),
+            (vec![201, 203], Kept::Later, vec![203, 201]),
+            (vec![200, 207, 201, 203, 202], Kept::Later, vec![203, 200, 207, 201, 202]),
+        ] {
+            let mut subs = ids.clone();
+            assert_eq!(keep_first(&doc, &mut subs, |id| NodeId(*id), "path.join").unwrap(), kept, "{ids:?}");
+            assert_eq!(subs, want, "{ids:?}");
+        }
+        for mut subs in [vec![203, 209], vec![200, 201, 209], vec![200, 209, 203]] {
+            assert!(keep_first(&doc, &mut subs, |id| NodeId(*id), "path.join").is_err(), "{subs:?}");
+        }
+    }
+
+    #[test]
+    fn repeat_neighbors_keeps_explicit_stored_coordinates() {
+        let doc = Document::new(500.0, 500.0);
+        let p = json!({"drawn": false, "with": [{"id": 10, "anchors": [[0, 0]], "select": false}]});
+        let mut options = json!({});
+        repeat_neighbors(&doc, &Selection::default(), &p, &mut options);
+        assert_eq!(options[crate::history::NEIGHBORS], json!(true));
+        assert_eq!(options["drawn"], json!(false));
+    }
 
     /// `select_cut_ends` by clearing the selection and adding each id in turn, kept as the
     /// reference the one-call version must match.

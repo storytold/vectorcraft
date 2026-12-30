@@ -639,7 +639,7 @@ impl Session {
         let (doc, mut journal, grouped) = (self.active().map(|d| d.uid), self.journal.len(), self.undo_group_docs());
         let open = (self.depth == 0).then(|| self.docs.iter().map(|d| d.uid).collect::<Vec<_>>());
         let (art_before, art_from) = (self.next_art_ids(), journal);
-        let stroke_before = self.action_studio_stroke_selection();
+        let stroke_before = self.action_studio_stroke_selection(id);
         let r = if self.depth == 0 { self.run_guarded(id, run) } else { self.run_nested(run) };
         // Colors are drawn and converted through the profiles of the document in front now, also
         // after an undone or redone Assign Profile, a failed or panicked command's documents put
@@ -658,12 +658,8 @@ impl Session {
             cmd::compositefonts::sync(self);
         }
         let r = r?;
-        if id == "path.appendAnchor"
-            && self.in_tool_actions
-            && self.tool.id() == "pen"
-            && let Some(st) = self.active_mut()
-        {
-            st.selection.pen_endpoint.0 = st.selection.anchors.iter().next().and_then(|(&id, refs)| refs.first().map(|&anchor| (id, anchor)));
+        if self.in_tool_actions {
+            self.mark_pen_endpoint(id);
         }
         if self.depth == 0 {
             // A color-mode history step restores exact new-art colors; selection inheritance
@@ -850,8 +846,12 @@ impl Session {
     /// was recorded still plays (#1442). An explicit null for an optional value that the shared
     /// param readers read (a switch, a number, a string, an index, a color or the objects), or for
     /// `data` in `object.repeater.make`, reads as
-    /// omitted, as it did before those readers refused it. Everything else is checked as `execute`
-    /// checks it.
+    /// omitted, as it did before those readers refused it. So does a value of another type for a switch, a
+    /// text or a list of names that an older version recorded without checking it, such as `locked` in
+    /// `variable.lock`, and for some other params of older steps. A number outside a range checked by
+    /// `in_range` reads as the nearest end, and one below the least value checked by `at_least` as that
+    /// value. Grid-repeat counts are truncated first. `graph.create` reads a negative side without
+    /// its sign before applying the lower limit. Everything else is checked as `execute` checks it.
     pub fn replay(&mut self, id: &str, params: &Value) -> Result<Value> {
         let outer = self.set_replaying(true);
         let r = self.execute(id, params);
@@ -904,16 +904,16 @@ impl Session {
     /// commands, which are not journaled anyway. Returns the take-back target bound to the
     /// journal slot.
     pub(crate) fn record_action_studio(&mut self, id: &str, params: &Value) -> Option<crate::journal::LiveTakeBack> {
-        self.record_action_studio_after(id, params, self.action_studio_stroke_selection(), None)
+        self.record_action_studio_after(id, params, self.action_studio_stroke_selection(id), None)
     }
 
-    /// Capture the newest stroke's selection before a top-level command runs.
-    fn action_studio_stroke_selection(&self) -> Option<StrokeSelectionSnapshot> {
+    /// Capture the newest stroke's selection before the top-level command `id` runs.
+    fn action_studio_stroke_selection(&self, id: &str) -> Option<StrokeSelectionSnapshot> {
         if self.depth != 0 || self.previewing || !self.action_studio_recording() {
             return None;
         }
         let st = self.active()?;
-        StrokeSelectionSnapshot::capture(st, &st.doc, &st.selection)
+        StrokeSelectionSnapshot::capture(st, &st.doc, &st.selection, id)
     }
 
     /// Record a command with its starting stroke selection and any art it drew.
@@ -1242,7 +1242,7 @@ impl Session {
             // Live Paint Bucket kept the command to the defaults although the params gave `false`.
             // So do a noted `editing` (the text frame Select All selected) and `commands`
             // (the steps a batch preview or shape trail ran, with their resolved params), and `with`
-            // (the paths a drag took along, without those locked or hidden during it).
+            // or `follow` (the paths a drag took along, without those locked or hidden during it).
             // A noted `keep` replaces the given one whole: a patch beneath a drag adds to it what
             // the drag changed.
             // An object noted for an object the params give (`effect.apply`'s `params`) is merged
@@ -1260,7 +1260,7 @@ impl Session {
                         }
                         continue;
                     }
-                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing" | "commands" | "with" | "meshPoints"))
+                    if (!v.is_null() && !matches!(k.as_str(), "defaultsOnly" | "editing" | "commands" | "with" | "follow" | "meshPoints"))
                         || !note.contains_key(k)
                     {
                         note.insert(k.clone(), v.clone());

@@ -18,7 +18,8 @@
 //!   for are spaced by them: tracking on each character, with pair kerning off. On a single left
 //!   to right line, the characters after an advance that tracking can't give (further than its
 //!   range reaches, or a tab) are point type of their own, and an underline or strikethrough is carried across the space between.
-//!   It is also carried on to the end of the last character's advance. Type on more than one line
+//!   It is also carried on to the end of the last character's advance. Underlined or struck-through
+//!   spaces without other characters are a path of their bars. Type on more than one line
 //!   is placed a line at a time: each line is aligned by its own advances and split as a single
 //!   line is. A character cell runs from the font's OS/2 usWinAscent above the baseline to its
 //!   usWinDescent below it, and top or bottom aligned text has the top or the bottom of its cells
@@ -78,7 +79,7 @@ const PATTERNS: &str = "pattern brushes that can't be kept as patterns are fille
 const ENDS_EARLY: &str = "the file ends early: what it held was imported";
 const TOO_MANY: &str = "the file has more than 1,048,576 objects for each 4 MB of it: the rest are left out";
 const AT_LIMIT: &str = "the file or a picture inside it reached a limit on what one file may hold: what came after the limit was not read";
-const PICT_TRUNCATED: &str = "the picture is cut short or reached a limit on what one file may hold: what came after was not read";
+pub(crate) const PICT_TRUNCATED: &str = "the picture is cut short or reached a limit on what one file may hold: what came after was not read";
 
 /// Points a unit of a WMF without a placeable header (1440 units an inch).
 const WMF_UNIT: f64 = 72.0 / 1440.0;
@@ -652,10 +653,13 @@ impl Mapper {
         let first = lead;
         // Type that draws nothing still fills its character cells on an opaque background.
         let background = t.background.filter(|c| c[3] > 0);
-        let shows = !s.trim().is_empty() && t.color[3] > 0;
+        let blank = s.trim().is_empty();
+        let shows = !blank && t.color[3] > 0;
+        // Blanks draw their underline and strikethrough alone.
+        let bars = blank && !s.is_empty() && t.color[3] > 0 && (t.font.underline || t.font.strike);
         // A string of NULs only fills the cells across its advances.
         let nuls = s.is_empty() && first.reach.0 < first.reach.1 && background.is_some();
-        if (s.is_empty() && !nuls) || !(shows || background.is_some()) {
+        if (s.is_empty() && !nuls) || !(shows || bars || background.is_some()) {
             return;
         }
         // Text space → document without the move: its vertical scale gives the type size, and what
@@ -665,67 +669,7 @@ impl Mapper {
         let [_, _, c, d, ..] = linear.as_coeffs();
         let k = c.hypot(d);
         let shape = if k > 1e-12 && k.is_finite() && linear.determinant().abs() > 1e-24 { Affine::scale(1.0 / k) * linear } else { Affine::IDENTITY };
-        let f = &t.font;
-        let h = f64::from(f.height);
-        let mut style = CharStyle { fill: color(t.color), stroke: Paint::None, ..CharStyle::default() };
-        if !f.family.trim().is_empty() {
-            style.font_family = f.family.trim().to_string();
-        }
-        style.font_style = match (f.weight >= 600, f.italic) {
-            (true, true) => "Bold Italic",
-            (true, false) => "Bold",
-            (false, true) => "Italic",
-            (false, false) => "Regular",
-        }
-        .into();
-        // The face the font maps to (the fallback face for a font that isn't installed). Characters
-        // it has no glyph for are drawn from other faces at the same size and Horizontal Scale.
-        let face = vectorcraft_text::FontDb::global().style_face(&style);
-        // A negative height is the em. A positive height is the character cell, and the em is
-        // the cell times unitsPerEm divided by the face's OS/2 usWinAscent plus usWinDescent at
-        // its instance of a variable font (its own ascent plus descent when it has no OS/2 table).
-        let cell_em = face.as_ref().and_then(|face| {
-            let (a, d) = face.vertical_metrics();
-            Some(face.units_per_em() / face.win_cell_height().unwrap_or(a + d)).filter(|r| r.is_finite() && *r > 0.0)
-        });
-        let em = if h < 0.0 { -h } else { h * cell_em.unwrap_or(0.85) };
-        let sized = em > 0.0 && (em * k).is_finite();
-        let size = if sized { (em * k).clamp(0.5, 5000.0) } else { 12.0 };
-        style.size = size;
-        // An average character width, negative or positive, becomes Horizontal Scale: the face's
-        // own average width (OS/2 xAvgCharWidth) at the type size is stretched or narrowed to it,
-        // also when the size was held to its range. A width is ignored when the height is 0.
-        let width = f64::from(f.width).abs();
-        if width > 0.0
-            && sized
-            && let Some(avg) = face.as_ref().and_then(|face| Some(face.average_char_width()? / face.units_per_em()))
-        {
-            let h_scale = width * k / (avg * size) * 100.0;
-            if h_scale.is_finite() {
-                style.h_scale = h_scale.clamp(1.0, 10000.0);
-            }
-        }
-        style.underline = f.underline;
-        style.strikethrough = f.strike;
-        let db = vectorcraft_text::FontDb::global();
-        // Characters placed by their advances take no pair kerning: the advances place them.
-        if !dx.is_empty() {
-            style.kerning = Some(0.0);
-        }
-        // The character cell above and below the baseline (points): the face's OS/2 usWinAscent
-        // and usWinDescent at the type size (its own ascent and descent when it has no OS/2
-        // table), as tall as a positive height asks.
-        let cell = face
-            .as_ref()
-            .map(|face| {
-                let (a, d) = face.win_ascent_descent().unwrap_or_else(|| face.vertical_metrics());
-                (a / face.units_per_em() * size, d / face.units_per_em() * size)
-            })
-            .filter(|(a, d)| a.is_finite() && d.is_finite() && *a >= 0.0 && *d >= 0.0 && a + d > 0.0)
-            .unwrap_or_else(|| {
-                let c = if h > 0.0 { size / 0.85 } else { size };
-                (0.8 * c, 0.2 * c)
-            });
+        let (style, cell) = text_style(t, k, !dx.is_empty());
         // Where the baseline is below the reference point: the top or the bottom of the cell is at
         // the reference point.
         let drop = match t.v_align {
@@ -751,67 +695,38 @@ impl Mapper {
             base,
             drop,
             align: &t.h_align,
-            decorated: f.underline || f.strike,
-            shows,
+            decorated: t.font.underline || t.font.strike,
+            shows: shows || bars,
             color: t.color,
             opacity,
             background,
             cell,
             point: &point,
         };
-        // The backgrounds of every line and piece, and the type added after them so that none of
-        // them covers it.
-        let mut out = TextOut::default();
+        // The backgrounds of every line and piece are added before the type, so that none of them
+        // covers it.
         if dx.is_empty() {
-            let mut text = whole;
-            let (laid, ink) = vectorcraft_text::layout_and_ink(db, &text);
-            text.xf = base * Affine::translate((0.0, drop));
-            text.cached_bounds = Some(laid.bounds);
-            text.cached_ink = Some((laid.bounds, ink));
-            if background.is_some() {
-                // How far one line's glyphs reach each way, and the sum of their advances, its
-                // trailing blanks included.
-                let along = laid.glyphs.iter().fold((f64::INFINITY, f64::NEG_INFINITY, 0.0), |(from, to, width), g| {
-                    let (a, b) = (g.origin.x, g.origin.x + g.advance);
-                    (from.min(a.min(b)), to.max(a.max(b)), width + g.advance)
-                });
-                let one = laid.lines.len() == 1 && along.0.is_finite() && along.1.is_finite() && along.2.is_finite();
-                // The cells of one line run as far as its glyphs' advances reach, or for blanks
-                // alone, which draw no type, where the alignment puts a line that long.
-                // Those of more than one line run across each line's glyphs. NULs alone span
-                // their advances, where the alignment puts them.
-                let cells = if nuls {
-                    let start = aligned(first.by * k, 0.0, &t.h_align) - first.by * k;
-                    cell_rect(start + first.reach.0 * k, start + first.reach.1 * k, 0.0, cell)
-                } else if one {
-                    let (x0, x1) = if shows {
-                        (along.0, along.1)
-                    } else {
-                        let x0 = aligned(0.0, along.2, &t.h_align);
-                        (x0, x0 + along.2)
-                    };
-                    cell_rect(x0, x1, laid.glyphs.first().map_or(0.0, |g| g.origin.y), cell)
-                } else {
-                    cells(&laid, &s, cell, &t.h_align, shows && line.decorated)
-                };
-                out.backs.extend(self.background(&line, cells, text.xf));
-            }
-            if shows {
-                let mut n = Node::new(NodeId(0), NodeKind::Text(Box::new(text)));
-                n.opacity = opacity;
-                out.texts.push(n);
-            }
+            let out = self.text_without_advances(&line, &s, whole, shows, nuls.then_some(first.scaled(k)));
             return self.add_text(&chain, out);
         }
         // Text units grow by `k` along the baseline in the text object's own space.
         let dx: Vec<f64> = dx.iter().map(|d| d * k).collect();
         let reach: Vec<(f64, f64)> = reach.iter().map(|(lo, hi)| (lo * k, hi * k)).collect();
+        let adv = Advances { dx: &dx, reach: &reach, lead: first.scaled(k) };
+        let out = self.text_with_advances(&line, &s, &whole, adv);
+        self.add_text(&chain, out);
+    }
+
+    /// The character cells, text, and bars for a record with explicit advances.
+    fn text_with_advances(&mut self, line: &Line, s: &str, whole: &TextObject, adv: Advances) -> TextOut {
+        let mut out = TextOut::default();
         let chars: Vec<char> = s.chars().collect();
         // Type on more than one line is placed a line at a time, each line aligned by its own
         // advances (layout leaves the tracking after a line's last character out of the width it
         // aligns, and each line ends with its own) and its underline carried on to its own end.
-        let laid = vectorcraft_text::layout(db, &whole);
+        let laid = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), whole);
         if laid.lines.len() > 1 {
+            let Advances { dx, reach, lead } = adv;
             // Where each character starts (bytes): the character a byte offset starts is found by
             // a search.
             let starts: Vec<usize> = s.char_indices().map(|(at, _)| at).collect();
@@ -821,14 +736,68 @@ impl Mapper {
                 let (from, to) = (count(l.start), count(l.end));
                 let (Some(cs), Some(dx), Some(reach)) = (chars.get(from..to), dx.get(from..to), reach.get(from..to)) else { continue };
                 // A leading NUL's advance comes before the first line only.
-                let lead = if n == 0 { first.scaled(k) } else { Lead::default() };
+                let lead = if n == 0 { lead } else { Lead::default() };
                 let down = l.baseline - top;
-                self.line(&line, cs, Advances { dx, reach, lead }, if down.is_finite() { down } else { 0.0 }, &mut out);
+                self.line(line, cs, Advances { dx, reach, lead }, if down.is_finite() { down } else { 0.0 }, &mut out);
             }
         } else {
-            self.line(&line, &chars, Advances { dx: &dx, reach: &reach, lead: first.scaled(k) }, 0.0, &mut out);
+            self.line(line, &chars, adv, 0.0, &mut out);
         }
-        self.add_text(&chain, out);
+        out
+    }
+
+    /// The character cells, text, and bars for a record that uses the font's own advances.
+    fn text_without_advances(&self, line: &Line, s: &str, mut text: TextObject, shows: bool, nuls: Option<Lead>) -> TextOut {
+        let db = vectorcraft_text::FontDb::global();
+        let (laid, ink) = if shows {
+            vectorcraft_text::layout_and_ink(db, &text)
+        } else {
+            // The bars of an all-blank line use its left-aligned widths and are aligned as paths.
+            if line.shows {
+                text.para.justify = Justify::Left;
+            }
+            (vectorcraft_text::layout(db, &text), None)
+        };
+        text.xf = line.base * Affine::translate((0.0, line.drop));
+        let mut out = TextOut::default();
+        if line.background.is_some() {
+            // How far one line's glyphs reach each way, and the sum of their advances, its
+            // trailing blanks included.
+            let along = laid.glyphs.iter().fold((f64::INFINITY, f64::NEG_INFINITY, 0.0), |(from, to, width), g| {
+                let (a, b) = (g.origin.x, g.origin.x + g.advance);
+                (from.min(a.min(b)), to.max(a.max(b)), width + g.advance)
+            });
+            let one = laid.lines.len() == 1 && along.0.is_finite() && along.1.is_finite() && along.2.is_finite();
+            // The cells of one line run as far as its glyphs' advances reach, or for blanks
+            // alone, which draw no type, where the alignment puts a line that long.
+            // Those of more than one line run across each line's glyphs. NULs alone span
+            // their advances, where the alignment puts them.
+            let cells = if let Some(lead) = nuls {
+                let start = aligned(lead.by, 0.0, line.align) - lead.by;
+                cell_rect(start + lead.reach.0, start + lead.reach.1, 0.0, line.cell)
+            } else if one {
+                let (x0, x1) = if shows {
+                    (along.0, along.1)
+                } else {
+                    let x0 = aligned(0.0, along.2, line.align);
+                    (x0, x0 + along.2)
+                };
+                cell_rect(x0, x1, laid.glyphs.first().map_or(0.0, |g| g.origin.y), line.cell)
+            } else {
+                cells(&laid, s, line.cell, line.align, shows && line.decorated)
+            };
+            out.backs.extend(self.background(line, cells, text.xf));
+        }
+        if shows {
+            text.cached_bounds = Some(laid.bounds);
+            text.cached_ink = Some((laid.bounds, ink));
+            let mut n = Node::new(NodeId(0), NodeKind::Text(Box::new(text)));
+            n.opacity = line.opacity;
+            out.texts.push(n);
+        } else if line.shows {
+            out.texts.extend(self.laid_blank_bars(line, &text, &laid, None, text.xf));
+        }
+        out
     }
 
     /// Adds a text record's backgrounds and then its type, leaving out backgrounds when there is
@@ -865,23 +834,22 @@ impl Mapper {
         // start, which the alignment puts where it puts a line as long as its advances. A line
         // of leading NULs alone fills the cells across their advances.
         let start = aligned(lead.by, dx.iter().sum(), line.align);
+        let xf = line.base * Affine::translate((0.0, line.drop + down));
         if line.background.is_some() {
-            let (mut lo, mut hi, mut pos) = (lead.reach.0 - lead.by, lead.reach.1 - lead.by, 0.0f64);
-            for (d, r) in dx.iter().zip(reach) {
-                (lo, hi) = (lo.min(pos + r.0), hi.max(pos + r.1));
-                pos += d;
-            }
-            let xf = line.base * Affine::translate((0.0, line.drop + down));
-            out.backs.extend(self.background(line, cell_rect(start + lo, start + hi, 0.0, line.cell), xf));
+            let (lo, hi) = passed(start, dx, reach);
+            let (lo, hi) = (lo.min(start + lead.reach.0 - lead.by), hi.max(start + lead.reach.1 - lead.by));
+            out.backs.extend(self.background(line, cell_rect(lo, hi, 0.0, line.cell), xf));
         }
         let blank = |cs: &[char]| cs.iter().all(|c| c.is_whitespace());
-        // A piece's type draws when it shows: blanks only when underlined or struck through.
-        let draws = |cs: &[char]| line.shows && (!blank(cs) || line.decorated);
-        if chars.is_empty() || !draws(chars) {
+        if chars.is_empty() || !line.shows {
+            return;
+        }
+        let s: String = chars.iter().collect();
+        if blank(chars) {
+            out.texts.extend(self.blank_bars(line, &s, passed(start, dx, reach), xf));
             return;
         }
         let db = vectorcraft_text::FontDb::global();
-        let s: String = chars.iter().collect();
         let (pieces, text, laid) = pieces((line.point)(&s), db, dx);
         let split = pieces.len() > 1;
         let mut tracked = Some((text, laid));
@@ -894,7 +862,9 @@ impl Mapper {
             let cs = chars.get(from..to).unwrap_or_default();
             let piece: String = cs.iter().collect();
             let dx = dx.get(from..to).unwrap_or_default();
-            if !draws(cs) {
+            if blank(cs) {
+                let span = passed(at, dx, reach.get(from..to).unwrap_or_default());
+                out.texts.extend(self.blank_bars(line, &piece, span, xf));
                 at += dx.iter().sum::<f64>();
                 continue;
             }
@@ -929,6 +899,45 @@ impl Mapper {
                 }
             }
         }
+    }
+
+    /// The underline and strikethrough of an all-blank piece with explicit advances.
+    fn blank_bars(&self, line: &Line, s: &str, span: (f64, f64), xf: Affine) -> Option<Node> {
+        if !line.decorated || !line.shows {
+            return None;
+        }
+        let db = vectorcraft_text::FontDb::global();
+        let mut text = (line.point)(s);
+        text.para.justify = Justify::Left;
+        let laid = vectorcraft_text::layout(db, &text);
+        self.laid_blank_bars(line, &text, &laid, Some(span), xf)
+    }
+
+    /// The bars of left-aligned blanks, as one path placed by `xf`. Each bar covers `span`, or its
+    /// own width where the line's alignment places it.
+    fn laid_blank_bars(
+        &self,
+        line: &Line,
+        text: &TextObject,
+        laid: &vectorcraft_text::TextLayout,
+        span: Option<(f64, f64)>,
+        xf: Affine,
+    ) -> Option<Node> {
+        let db = vectorcraft_text::FontDb::global();
+        let mut bp = BezPath::new();
+        for (_, bar) in vectorcraft_text::decorations(laid, db, text) {
+            let bar = bar.bounding_box();
+            let (from, to) = span.unwrap_or_else(|| {
+                let from = aligned(0.0, bar.width(), line.align);
+                (from, from + bar.width())
+            });
+            let r = Rect::new(from, bar.y0, to, bar.y1).abs();
+            if r.width() > 0.0 && r.is_finite() {
+                bp.extend(shapes::rectangle(r).to_bezpath());
+            }
+        }
+        bp.apply_affine(xf);
+        self.path_node(bp, solid(line.color), None, false)
     }
 
     /// `out` with each clip in [`Mapper::wide`] cut to the box of the picture and everything it
@@ -1083,6 +1092,71 @@ fn closed_figures(bp: &BezPath) -> BezPath {
     out
 }
 
+/// The text style and the character cell above and below the baseline in points.
+fn text_style(t: &craft_metafile::Text, k: f64, explicit_advances: bool) -> (CharStyle, (f64, f64)) {
+    let f = &t.font;
+    let h = f64::from(f.height);
+    let mut style = CharStyle { fill: color(t.color), stroke: Paint::None, ..CharStyle::default() };
+    if !f.family.trim().is_empty() {
+        style.font_family = f.family.trim().to_string();
+    }
+    style.font_style = match (f.weight >= 600, f.italic) {
+        (true, true) => "Bold Italic",
+        (true, false) => "Bold",
+        (false, true) => "Italic",
+        (false, false) => "Regular",
+    }
+    .into();
+    // The face the font maps to (the fallback face for a font that isn't installed). Characters
+    // it has no glyph for are drawn from other faces at the same size and Horizontal Scale.
+    let face = vectorcraft_text::FontDb::global().style_face(&style);
+    // A negative height is the em. A positive height is the character cell, and the em is
+    // the cell times unitsPerEm divided by the face's OS/2 usWinAscent plus usWinDescent at
+    // its instance of a variable font (its own ascent plus descent when it has no OS/2 table).
+    let cell_em = face.as_ref().and_then(|face| {
+        let (a, d) = face.vertical_metrics();
+        Some(face.units_per_em() / face.win_cell_height().unwrap_or(a + d)).filter(|r| r.is_finite() && *r > 0.0)
+    });
+    let em = if h < 0.0 { -h } else { h * cell_em.unwrap_or(0.85) };
+    let sized = em > 0.0 && (em * k).is_finite();
+    let size = if sized { (em * k).clamp(0.5, 5000.0) } else { 12.0 };
+    style.size = size;
+    // An average character width, negative or positive, becomes Horizontal Scale: the face's
+    // own average width (OS/2 xAvgCharWidth) at the type size is stretched or narrowed to it,
+    // also when the size was held to its range. A width is ignored when the height is 0.
+    let width = f64::from(f.width).abs();
+    if width > 0.0
+        && sized
+        && let Some(avg) = face.as_ref().and_then(|face| Some(face.average_char_width()? / face.units_per_em()))
+    {
+        let h_scale = width * k / (avg * size) * 100.0;
+        if h_scale.is_finite() {
+            style.h_scale = h_scale.clamp(1.0, 10000.0);
+        }
+    }
+    style.underline = f.underline;
+    style.strikethrough = f.strike;
+    // Characters placed by their advances take no pair kerning: the advances place them.
+    if explicit_advances {
+        style.kerning = Some(0.0);
+    }
+    // The character cell above and below the baseline (points): the face's OS/2 usWinAscent
+    // and usWinDescent at the type size (its own ascent and descent when it has no OS/2
+    // table), as tall as a positive height asks.
+    let cell = face
+        .as_ref()
+        .map(|face| {
+            let (a, d) = face.win_ascent_descent().unwrap_or_else(|| face.vertical_metrics());
+            (a / face.units_per_em() * size, d / face.units_per_em() * size)
+        })
+        .filter(|(a, d)| a.is_finite() && d.is_finite() && *a >= 0.0 && *d >= 0.0 && a + d > 0.0)
+        .unwrap_or_else(|| {
+            let c = if h > 0.0 { size / 0.85 } else { size };
+            (0.8 * c, 0.2 * c)
+        });
+    (style, cell)
+}
+
 /// Where a line `lead + span` long (along the baseline) starts from the reference point, as
 /// `align` puts it, and `lead` on from there: where its first character starts.
 fn aligned(lead: f64, span: f64, align: &HAlign) -> f64 {
@@ -1140,6 +1214,17 @@ impl Lead {
     fn scaled(self, k: f64) -> Lead {
         Lead { by: self.by * k, reach: (self.reach.0 * k, self.reach.1 * k) }
     }
+}
+
+/// The leftmost and rightmost positions passed from `start` along the advances `dx`, each of which
+/// reaches as far as its entry of `reach`: an advance may be negative.
+fn passed(start: f64, dx: &[f64], reach: &[(f64, f64)]) -> (f64, f64) {
+    let (mut lo, mut hi, mut pos) = (start, start, start);
+    for (d, r) in dx.iter().zip(reach) {
+        (lo, hi) = (lo.min(pos + r.0), hi.max(pos + r.1));
+        pos += d;
+    }
+    (lo, hi)
 }
 
 /// The character cell from `x0` to `x1` along a baseline at `y`, `cell.0` above and `cell.1`
@@ -1351,7 +1436,7 @@ fn retracked(t: &TextObject, laid: &vectorcraft_text::TextLayout, dx: &[f64]) ->
 
 /// Read an EMF or WMF file.
 pub(crate) fn import(source: Source<'_>) -> Result<Imported, ReadError> {
-    let mut file = crate::source::Metafile::new(source)?;
+    let mut file = crate::source::Metafile::new(source, chunks(source))?;
     let wire_kind = file.sniff().ok_or_else(|| "not an EMF or WMF file".to_string())?;
     let kind = match wire_kind {
         craft_metafile::Kind::Emf => Kind::Emf,

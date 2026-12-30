@@ -71,10 +71,13 @@ pub mod transform;
 pub mod transparency;
 pub mod variables;
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
-pub(crate) use vectorcraft_ui_dialogs::panels::{c32, color_key, label_or_name, paint_params, section, srgba, whole_steps};
+pub(crate) use vectorcraft_ui_dialogs::panels::{
+    c32, color_key, label_or_name, paint_params, picture_key, picture_key_of, section, srgba, whole_steps,
+};
 
 use craft::behavior::{CancelReason, EditEvent, GestureId, IconId, Mixed, Selection};
 use craft::color_ui::GrayModel;
@@ -1424,8 +1427,8 @@ struct ProxyInputs<'a> {
     stroke_display: Paint,
     /// The color settings the wells convert the paints with ([`color_key`]); 0 for a proxy that is not memoized.
     color: u64,
-    /// The profile's default stroke and fill colours for the Default Fill and Stroke glyph.
-    default_colors: Option<[Option<Srgba>; 2]>,
+    /// The fill and the stroke the Default Fill and Stroke glyph shows ([`profile_default_colors`]).
+    default_colors: [Option<Srgba>; 2],
     /// The selected objects' fills differ ("?").
     fill_mixed: bool,
     /// The selected objects' strokes differ ("?").
@@ -1477,18 +1480,29 @@ impl<'a> ProxyInputs<'a> {
     }
 }
 
-/// The two colours the current document's Default Graphic Style gives ordinary artwork. A gradient or pattern
-/// cannot be represented in the small colour glyph, so keep the standard glyph for those appearances.
-fn profile_default_colors(app: &VectorcraftApp) -> Option<[Option<Srgba>; 2]> {
-    let doc = &app.session.active()?.doc;
-    let appearance = &doc.graphic_style(vectorcraft_doc::DEFAULT_GRAPHIC_STYLE)?.appearance;
-    let cmyk = crate::panels::color::cmyk_document(app);
-    let color = |paint: Option<&Paint>| match paint {
-        None | Some(Paint::None) => Some(None),
-        Some(Paint::Solid { color, .. }) => Some(Some(srgba(&crate::panels::color::printable_color(cmyk, *color)))),
-        _ => None,
+/// The fill and the stroke that the Default Fill and Stroke glyph shows, the fill in front as in the wells: the solid
+/// colors, or None, of the current document's Default Graphic Style, or the white and black of its color mode in a
+/// document without that style. With no document open the glyph shows a white fill and a black stroke. A gradient or a
+/// pattern has no single color, so white stands for such a fill and black for such a stroke.
+fn profile_default_colors(app: &VectorcraftApp) -> [Option<Srgba>; 2] {
+    use vectorcraft_doc::appearance::Appearance;
+
+    let (white, black) = (Some(Srgba::WHITE), Some(Srgba::BLACK));
+    let Some(st) = app.session.active() else {
+        return [white, black];
     };
-    Some([color(appearance.stroke().map(|stroke| &stroke.paint))?, color(appearance.fill().map(|fill| &fill.paint))?])
+    let appearance = match st.doc.graphic_style(vectorcraft_doc::DEFAULT_GRAPHIC_STYLE) {
+        Some(style) => Cow::Borrowed(&style.appearance),
+        None => Cow::Owned(Appearance::default_art_for_mode(st.doc.color_mode)),
+    };
+    let cmyk = crate::panels::color::cmyk_document(app);
+    let color = |paint: Option<&Paint>, standard| match paint {
+        None | Some(Paint::None) => None,
+        Some(Paint::Solid { color, .. }) => Some(srgba(&crate::panels::color::printable_color(cmyk, *color))),
+        _ => standard,
+    };
+    let (fill, stroke) = (appearance.fill(), appearance.stroke());
+    [color(fill.map(|fill| &fill.paint), white), color(stroke.map(|stroke| &stroke.paint), black)]
 }
 
 /// What a Fill/Stroke proxy reported in a pass.
@@ -1518,16 +1532,16 @@ fn draw_proxy_inputs(p: &ProxyInputs<'_>, ui: &mut Ui) -> SwatchPairOutput<Panel
     let wells = paint_wells(&p.fill_display, &p.stroke_display, mixed, &p.names);
     let active = if p.fill_active { Well::Primary } else { Well::Secondary };
     let current = p.current.map(|[uid, reverts]| (uid, reverts));
-    let pair = SwatchPair::new(tl!("Fill and Stroke"), wells, Bind::given(active))
+    SwatchPair::new(tl!("Fill and Stroke"), wells, Bind::given(active))
         .swap_button(p.names[2].clone())
         .default_button(p.names[3].clone())
+        .default_button_colors(p.default_colors)
         .popover(false)
         .fill_width(p.fill_width)
         .enabled(p.enabled)
         .drags([Some(PanelDrag::paint_from(p.fill.clone(), current)), Some(PanelDrag::paint_from(p.stroke.clone(), current))])
-        .accepts(move |well, drag| takes_drop(mixed, well, drag) && !drag.stale_rows(current));
-    let pair = if let Some(colors) = p.default_colors { pair.default_button_colors(colors) } else { pair };
-    pair.show(ui)
+        .accepts(move |well, drag| takes_drop(mixed, well, drag) && !drag.stale_rows(current))
+        .show(ui)
 }
 
 /// Runs what a Fill/Stroke proxy reported, in order, showing a command's error in the status line.
@@ -1598,7 +1612,12 @@ fn drop_paint(app: &mut VectorcraftApp, well: Well, drag: &PanelDrag) {
         if let Err(e) = crate::panel_drag::run_with_pattern(app, &dragged, paint) {
             app.status(e);
         }
-    } else if let Some(params) = drag.paint_drop_params(app.session.active().map(|st| (st.uid, st.reverts))) {
+    } else if let Some(mut params) = drag.paint_drop_params(app.session.active().map(|st| (st.uid, st.reverts))) {
+        if well == Well::Secondary
+            && let Some(gradient) = params.get_mut("gradient").and_then(Value::as_object_mut)
+        {
+            gradient.remove("dither");
+        }
         run_or_report(app, cmd, params);
     }
 }
@@ -2286,16 +2305,16 @@ mod tests {
         let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
         let ctx = crate::testing::ui_context();
         app.adopt_context(&ctx);
-        assert_eq!(profile_default_colors(&app), None);
+        let standard = [Some(Srgba::WHITE), Some(Srgba::BLACK)];
+        assert_eq!(profile_default_colors(&app), standard, "with no document open");
         app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "rgb"})).unwrap();
-        let standard = profile_default_colors(&app).unwrap();
         app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
         app.run("paint.setFill", json!({"color": "#ff0000"})).unwrap();
         app.run("paint.setStroke", json!({"none": true})).unwrap();
-        assert_eq!(profile_default_colors(&app), Some(standard), "selection paint does not change the default glyph");
+        assert_eq!(profile_default_colors(&app), standard, "selection paint does not change the default glyph");
         let before = proxy_key(&app, &ctx);
         app.run("graphicStyle.redefine", json!({"name": vectorcraft_doc::DEFAULT_GRAPHIC_STYLE})).unwrap();
-        let expected = Some([None, Some(srgba(&Color::from_hex("#ff0000").unwrap()))]);
+        let expected = [Some(srgba(&Color::from_hex("#ff0000").unwrap())), None];
         assert_eq!(profile_default_colors(&app), expected);
         assert_ne!(proxy_key(&app, &ctx), before, "the glyph invalidates the memoized proxy");
         app.run("paint.setFill", json!({"color": "#00ff00"})).unwrap();
@@ -2304,6 +2323,74 @@ mod tests {
         let (fill, stroke) = current_paints(&app);
         assert_eq!(fill.color(), Some(Color::from_hex("#ff0000").unwrap()));
         assert!(stroke.is_none());
+        let stops = json!([{"offset": 0.0, "color": "#ff0000"}, {"offset": 1.0, "color": "#0000ff"}]);
+        app.run("paint.setFill", json!({"gradient": {"stops": stops}})).unwrap();
+        app.run("paint.setStroke", json!({"color": "#00ff00"})).unwrap();
+        app.run("graphicStyle.redefine", json!({"name": vectorcraft_doc::DEFAULT_GRAPHIC_STYLE})).unwrap();
+        let green = Some(srgba(&Color::from_hex("#00ff00").unwrap()));
+        assert_eq!(profile_default_colors(&app), [standard[0], green], "white stands for a gradient fill beside the style's stroke");
+        app.run("paint.setFill", json!({"color": "#00ff00"})).unwrap();
+        app.run("paint.setStroke", json!({"gradient": {"stops": stops}})).unwrap();
+        app.run("graphicStyle.redefine", json!({"name": vectorcraft_doc::DEFAULT_GRAPHIC_STYLE})).unwrap();
+        assert_eq!(profile_default_colors(&app), [green, standard[1]], "black stands for a gradient stroke beside the style's fill");
+    }
+
+    /// In a document without a Default Graphic Style the glyph shows the paints that Default Fill and Stroke sets there,
+    /// which are the white and black of the document's color mode.
+    #[test]
+    fn the_default_glyph_shows_what_a_click_sets_in_a_document_without_the_default_style() {
+        for mode in ["rgb", "cmyk"] {
+            let mut app = crate::VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.run("file.new", json!({"width": 200, "height": 200, "colorMode": mode})).unwrap();
+            Arc::make_mut(&mut app.session.active_mut().unwrap().doc).graphic_styles.clear();
+            app.run("paint.default", json!({})).unwrap();
+            let (fill, stroke) = current_paints(&app);
+            let shown = |paint: &Paint| paint.color().map(|color| srgba(&color::printable_color(mode == "cmyk", color)));
+            assert_eq!(profile_default_colors(&app), [shown(&fill), shown(&stroke)], "{mode}");
+        }
+    }
+
+    /// The Default Fill and Stroke buttons of the Fill/Stroke proxy and of the Color panel draw the fill that a click
+    /// sets in front of the stroke it sets, for the white and black defaults and for a redefined Default Graphic Style.
+    #[test]
+    fn the_default_glyph_draws_the_fill_a_click_sets_over_the_stroke_it_sets() {
+        use crate::tests::panel_harness::Panel;
+
+        type Show = fn(&mut VectorcraftApp, &mut Ui);
+        let surfaces: [(&str, Show); 2] = [("proxy", proxy), ("Color panel", color::show)];
+        for (surface, show) in surfaces {
+            for redefined in [None, Some(("#e61a4d", "#1ab34d"))] {
+                let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+                app.run("file.new", json!({"width": 200, "height": 200, "colorMode": "rgb"})).unwrap();
+                if let Some((fill, stroke)) = redefined {
+                    app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 40, "height": 40})).unwrap();
+                    app.run("paint.setFill", json!({"color": fill})).unwrap();
+                    app.run("paint.setStroke", json!({"color": stroke})).unwrap();
+                    app.run("graphicStyle.redefine", json!({"name": vectorcraft_doc::DEFAULT_GRAPHIC_STYLE})).unwrap();
+                    app.run("select.none", json!({})).unwrap();
+                }
+                app.run("paint.setFill", json!({"color": "#336699"})).unwrap();
+                app.run("paint.setStroke", json!({"color": "#996633"})).unwrap();
+                let mut panel = Panel::new(app, show);
+                let name = proxy_names(panel.ctx())[3].clone();
+                let button = panel.rect(&name);
+                let shapes = panel.clipped_shapes();
+                panel.click(&name);
+                let (fill, stroke) = current_paints(&panel.app());
+                let square = |paint: &Paint| {
+                    let color = egui::Color32::from(srgba(&paint.color().expect("a solid default")));
+                    let square = shapes.iter().find_map(|(clip, shape)| match shape {
+                        egui::Shape::Rect(rect) if rect.fill == color && button.contains_rect(rect.rect) => {
+                            rect.rect.intersect(*clip).is_positive().then_some(rect.rect)
+                        }
+                        _ => None,
+                    });
+                    square.unwrap_or_else(|| panic!("{surface}: the button shows {color:?}"))
+                };
+                let (front, back) = (square(&fill), square(&stroke));
+                assert!(front.min.x < back.min.x && front.min.y < back.min.y, "{surface}, {redefined:?}: {front:?} over {back:?}");
+            }
+        }
     }
 
     /// The panel menus' states (the Color and Color Wheel menus) read whether the fill and stroke differ from the
@@ -2550,6 +2637,79 @@ mod tests {
     }
 
     #[test]
+    fn a_gradient_swatch_dropped_on_foreign_wells_keeps_its_gradient() {
+        use crate::panel_drag::SwatchRows;
+
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let name = "Shared Gradient";
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.run(
+            "swatch.new",
+            json!({"name": name, "paint": {"gradient": {
+                "kind": "radial", "start": [4, 5], "end": [4, 15], "aspect": 65, "focal": [6, 7], "dither": true,
+                "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#000000"}]
+            }}}),
+        )
+        .unwrap();
+        let st = app.session.active().unwrap();
+        let original = st.doc.swatch(name).unwrap().paint.clone();
+        let Paint::Gradient(source) = &original else { panic!("expected a radial gradient") };
+        let origin = source.geom.unwrap();
+        let drag = PanelDrag::Paint {
+            paint: original.clone(),
+            params: json!({"swatch": name}),
+            rows: Some(SwatchRows {
+                document: st.uid,
+                reverts: st.reverts,
+                grabbed: name.into(),
+                names: vec![name.into()],
+                groups: false,
+                unlinked_process_color: false,
+                held: Default::default(),
+            }),
+            library: None,
+            source: None,
+        };
+
+        for (collision, selected) in [(false, true), (true, true), (true, false)] {
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            let rectangle = json!({"x": 40, "y": 40, "width": 70, "height": 50});
+            if collision {
+                app.run(
+                    "swatch.new",
+                    json!({"name": name, "paint": {"gradient": {
+                        "stops": [{"offset": 0, "color": "#0000ff"}, {"offset": 1, "color": "#ffffff"}]
+                    }}}),
+                )
+                .unwrap();
+            }
+            if selected {
+                app.run("shape.rectangle", rectangle.clone()).unwrap();
+            }
+            drop_paint(&mut app, Well::Primary, &drag);
+            drop_paint(&mut app, Well::Secondary, &drag);
+            if !selected {
+                app.run("shape.rectangle", rectangle).unwrap();
+            }
+            let (fill, stroke) = current_paints(&app);
+            for (paint, dither) in [(fill, true), (stroke, false)] {
+                let Paint::Gradient(g) = paint else { panic!("expected the dragged gradient") };
+                let fit = g.geom.unwrap();
+                assert_eq!(g.swatch, None);
+                assert_eq!(g.gradient.kind, vectorcraft_color::GradientKind::Radial);
+                assert_eq!(g.gradient.stops[0].color, Color::from_hex("#ff0000").unwrap());
+                assert_eq!(g.gradient.dither, dither);
+                assert!((fit.aspect - origin.aspect).abs() < 1e-9);
+                assert!((fit.angle_deg() - origin.angle_deg()).abs() < 1e-9);
+                let source_focal = origin.unit_frame().unwrap().inverse() * origin.focal.unwrap();
+                let target_focal = fit.unit_frame().unwrap().inverse() * fit.focal.unwrap();
+                assert!(source_focal.distance(target_focal) < 1e-9);
+                assert_ne!(fit.start, origin.start);
+            }
+        }
+    }
+
+    #[test]
     fn proxy_linked_swatches_stay_in_their_source_drawing() {
         use crate::panel_drag::SwatchRows;
 
@@ -2654,6 +2814,8 @@ mod tests_effectedit;
 mod tests_links;
 #[cfg(test)]
 mod tests_menu_names;
+#[cfg(test)]
+mod tests_picture_key;
 #[cfg(test)]
 mod tests_plugin_panel;
 #[cfg(test)]

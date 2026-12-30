@@ -716,6 +716,16 @@ fn relink_embed_and_unembed_keep_a_distorted_images_corners() {
     assert!(image(&s, id).link.is_none());
     assert!(near(centre_colour(&s.doc().unwrap().doc), BLUE));
 
+    // A blank path names no file, and the image stays embedded.
+    for blank in ["", " "] {
+        assert!(vectorcraft_engine::cmd::links::unembed_path(&s, id.0, blank).is_none());
+        let e = s.execute("links.unembed", &json!({"id": id.0, "path": blank})).unwrap_err();
+        assert!(e.to_string().contains("dataBase64"), "{e}");
+        assert!(image(&s, id).link.is_none(), "{e}");
+        assert_eq!(undo_len(&s), undo + 2, "{e}");
+    }
+
+    assert!(vectorcraft_engine::cmd::links::unembed_path(&s, id.0, &written).is_some());
     let r = s.execute("links.unembed", &json!({"id": id.0, "path": written})).unwrap();
     assert_eq!(r["id"], json!(id.0), "{r}");
     assert_eq!(undo_len(&s), undo + 3);
@@ -4159,4 +4169,385 @@ fn svg_link_export_warns_when_colorizing_a_saved_image_preview() {
     assert!(missing["warnings"].to_string().contains(warning), "{}", missing["warnings"]);
     write(&photo, original.get_ref());
     assert!(!export(&mut s)["warnings"].to_string().contains(warning));
+}
+
+/// The file two `links.relink` calls point images at, read ahead of them, is the one both use, also
+/// where one of them copies it: the file holds something else by then. Once the read is dropped, the
+/// command reads the file.
+#[test]
+fn a_file_read_ahead_of_relinks_is_not_read_again() {
+    let dir = Folder::new("relink-ahead");
+    let (first, other) = (dir.file("photo.png"), dir.file("new/blue.png"));
+    write(&first, &png(40, 20, RED));
+    let blue = png(30, 30, BLUE);
+    write(&other, &blue);
+    let mut s = session();
+    let ids = [place(&mut s, &first), place(&mut s, &first)];
+    std::fs::create_dir(dir.file("doc")).unwrap();
+    save(&mut s, &dir.file("doc/art.vectorcraft"));
+    let calls = [json!({"ids": [ids[0].0], "path": other}), json!({"ids": [ids[1].0], "path": other, "copy": true})];
+    let job = s.prepare_relink(&calls).unwrap();
+    assert_eq!((job.name().as_str(), job.calls().len()), ("blue.png", 2));
+    let read = job.read().unwrap();
+    write(&other, b"no picture");
+    s.hand_in_relink(Some(read));
+    for (id, call) in ids.iter().zip(&calls) {
+        let r = s.execute("links.relink", call).unwrap();
+        assert_eq!(r["relinked"], json!([id.0]));
+        let im = image(&s, *id);
+        assert_eq!((im.width, im.height), (30, 30));
+        assert!(*s.doc().unwrap().doc.images[&im.key].bytes == blue, "the pixels that were read");
+    }
+    let copy = image(&s, ids[1]).link.unwrap().path;
+    assert!(copy != other && std::fs::read(&copy).unwrap() == blue, "{copy}");
+    s.hand_in_relink(None);
+    let e = s.execute("links.relink", &calls[0]).unwrap_err().to_string();
+    assert!(e.contains("blue.png"), "{e}");
+}
+
+/// The command reports an open or decode failure from the read ahead even if the file is replaced
+/// before decoding again with the current color settings.
+#[test]
+fn a_file_that_could_not_be_read_ahead_is_reported_by_the_relink() {
+    let dir = Folder::new("relink-ahead-broken");
+    let (first, other) = (dir.file("photo.png"), dir.file("other.png"));
+    write(&first, &png(40, 20, RED));
+    for broken in [false, true] {
+        if broken {
+            write(&other, b"no picture");
+        }
+        let mut s = session();
+        let id = place(&mut s, &first);
+        let call = json!({"ids": [id.0], "path": other});
+        let read = s.prepare_relink(std::slice::from_ref(&call)).unwrap().read().unwrap();
+        write(&other, &png(30, 30, BLUE));
+        let now = vectorcraft_engine::cmd::fileio::ImagePolicies::of(&s.doc().unwrap().doc);
+        s.hand_in_relink(Some(read.with_policies(now).unwrap()));
+        let e = s.execute("links.relink", &call).unwrap_err().to_string();
+        assert!(e.contains("other.png"), "{e}");
+        assert_eq!(image(&s, id).link.unwrap().path, first);
+        s.hand_in_relink(None);
+        s.execute("links.relink", &call).unwrap();
+        assert_eq!(image(&s, id).link.unwrap().path, other);
+    }
+}
+
+/// After the files were read, a call runs with the params it was given while they name the same
+/// images, and otherwise for those of its images that are left.
+#[test]
+fn a_relink_read_ahead_goes_to_the_images_that_are_left() {
+    let dir = Folder::new("relink-ahead-left");
+    let (first, other) = (dir.file("photo.png"), dir.file("new/blue.png"));
+    write(&first, &png(40, 20, RED));
+    write(&other, &png(30, 30, BLUE));
+    let mut s = session();
+    let [a, b] = [place(&mut s, &first), place(&mut s, &first)].map(|id| id.0);
+    s.execute("select.set", &json!({"ids": [a, b]})).unwrap();
+    let each = |rows: &[u64]| {
+        let paths: Vec<Value> = rows.iter().map(|id| json!({"ids": [id], "path": if *id == a { &other } else { &first }})).collect();
+        json!({"scope": "each", "paths": paths})
+    };
+    let calls = [json!({"ids": [a, b], "path": other}), json!({"path": other}), each(&[a, b]), json!({"ids": [b], "path": other})];
+    let given = s.prepare_relink(&calls).unwrap().calls().to_vec();
+    let left = |s: &Session| given.iter().map(|call| s.relink_left(call, &Default::default())).collect::<Vec<_>>();
+    assert_eq!(left(&s), calls.clone().map(Some));
+    // The call without ids took the selected images.
+    s.execute("select.set", &json!({"ids": [a]})).unwrap();
+    assert_eq!(left(&s)[1], Some(json!({"scope": "each", "paths": [{"ids": [a, b], "path": other}]})));
+    // Once `b` is deleted, the selected image is the one that is left of the call without ids.
+    s.execute("edit.clear", &json!({"ids": [b]})).unwrap();
+    assert_eq!(left(&s), [Some(each(&[a])), Some(calls[1].clone()), Some(each(&[a])), None]);
+}
+
+/// Relink of All Instances whose files were read keeps to the instances it had: one of them is
+/// relinked after the image it was given for was deleted, and an image that links to the file only
+/// since then keeps its link.
+#[test]
+fn a_relink_of_all_instances_read_ahead_keeps_its_instances() {
+    let dir = Folder::new("relink-ahead-all");
+    let (first, second, other) = (dir.file("photo.png"), dir.file("second.png"), dir.file("other.png"));
+    write(&first, &png(40, 20, RED));
+    write(&second, &png(20, 20, RED));
+    write(&other, &png(30, 30, BLUE));
+    let mut s = session();
+    let [given, instance, late] = [&first, &first, &second].map(|path| place(&mut s, path));
+    let call = json!({"ids": [given.0], "path": other, "scope": "all"});
+    let job = s.prepare_relink(std::slice::from_ref(&call)).unwrap();
+    let calls = job.calls().to_vec();
+    let read = job.read().unwrap();
+    s.execute("edit.clear", &json!({"ids": [given.0]})).unwrap();
+    s.execute("links.relink", &json!({"ids": [late.0], "path": first})).unwrap();
+    let left = s.relink_left(&calls[0], &Default::default()).unwrap();
+    s.hand_in_relink(Some(read));
+    assert_eq!(s.execute("links.relink", &left).unwrap()["relinked"], json!([instance.0]));
+    assert_eq!(image(&s, late).link.unwrap().path, first);
+}
+
+#[test]
+fn a_folder_relink_read_ahead_reports_missing_files_after_an_image_is_deleted() {
+    let dir = Folder::new("relink-ahead-folder");
+    let (first, second, third) = (dir.file("a.png"), dir.file("b.png"), dir.file("c.png"));
+    for path in [&first, &second, &third] {
+        write(path, &png(40, 20, RED));
+    }
+    let replacement = dir.file("found/a.png");
+    write(&replacement, &png(30, 30, BLUE));
+    let folder = std::path::Path::new(&replacement).parent().unwrap();
+    let mut s = session();
+    let [a, b, c] = [&first, &second, &third].map(|path| place(&mut s, path).0);
+    let call = json!({"ids": [a, b, c], "folder": folder});
+    let job = s.prepare_relink(&[call]).unwrap();
+    let calls = job.calls().to_vec();
+    let read = job.read().unwrap();
+    s.execute("edit.clear", &json!({"ids": [b]})).unwrap();
+    s.hand_in_relink(Some(read));
+    let left = s.relink_left(&calls[0], &Default::default()).unwrap();
+    assert_eq!(left, json!({"ids": [a, c], "folder": folder}));
+    let reply = s.execute("links.relink", &left).unwrap();
+    assert_eq!(reply, json!({"relinked": [a], "notFound": ["c.png"]}));
+    assert_eq!(image(&s, NodeId(a)).link.unwrap().path, replacement);
+}
+
+#[test]
+fn a_folder_relink_uses_the_matches_from_before_the_read() {
+    let dir = Folder::new("relink-ahead-folder-matches");
+    let names = ["a.png", "b.png", "c.png", "d.png"];
+    let sources = names.map(|name| dir.file(name));
+    let replacements = names.map(|name| dir.file(&format!("found/{name}")));
+    let folder = std::path::Path::new(&replacements[0]).parent().unwrap();
+    let red = png(40, 20, RED);
+    let blue = png(30, 30, BLUE);
+    for path in &sources {
+        write(path, &red);
+    }
+    for path in &replacements[..2] {
+        write(path, &blue);
+    }
+    let mut s = session();
+    let [a, b, c, d] = sources.each_ref().map(|path| place(&mut s, path).0);
+    let params = json!({"ids": [a, b, c], "folder": folder});
+    let job = s.prepare_relink(std::slice::from_ref(&params)).unwrap();
+    let call = job.calls()[0].clone();
+    let read = job.read().unwrap();
+    std::fs::remove_file(&replacements[1]).unwrap();
+    for path in &replacements[2..] {
+        write(path, &blue);
+    }
+    s.hand_in_relink(Some(read));
+    let left = s.relink_left(&call, &Default::default()).unwrap();
+    assert_eq!(left, params);
+    assert_eq!(s.execute("links.relink", &left).unwrap(), json!({"relinked": [a, b], "notFound": ["c.png"]}));
+    for (id, path) in [(a, &replacements[0]), (b, &replacements[1]), (c, &sources[2])] {
+        assert_eq!(&image(&s, NodeId(id)).link.unwrap().path, path);
+    }
+    let uncovered = json!({"ids": [d], "folder": folder});
+    assert_eq!(s.execute("links.relink", &uncovered).unwrap(), json!({"relinked": [d], "notFound": []}));
+    assert_eq!(image(&s, NodeId(d)).link.unwrap().path, replacements[3]);
+}
+
+#[test]
+fn a_folder_relink_read_ahead_keeps_the_prepared_file_after_a_link_changes_name() {
+    let dir = Folder::new("relink-ahead-folder-renamed");
+    let (first, prepared, other) = (dir.file("a.png"), dir.file("found/a.png"), dir.file("found/b.png"));
+    write(&first, &png(40, 20, RED));
+    write(&prepared, &png(30, 30, BLUE));
+    write(&other, &png(20, 20, RED));
+    let folder = std::path::Path::new(&prepared).parent().unwrap();
+    let mut s = session();
+    let id = place(&mut s, &first);
+    let job = s.prepare_relink(&[json!({"ids": [id.0], "folder": folder})]).unwrap();
+    let call = job.calls()[0].clone();
+    let read = job.read().unwrap();
+    s.execute("links.relink", &json!({"ids": [id.0], "path": other})).unwrap();
+    assert_eq!(link_path(&s, id), other);
+
+    s.hand_in_relink(Some(read));
+    let left = s.relink_left(&call, &Default::default()).unwrap();
+    assert_eq!(s.execute("links.relink", &left).unwrap(), json!({"relinked": [id.0], "notFound": []}));
+    assert_eq!(link_path(&s, id), prepared);
+}
+
+#[test]
+fn a_missing_in_folder_relink_read_ahead_reports_missing_names_after_a_given_image_is_deleted() {
+    let dir = Folder::new("relink-ahead-missing-in-folder");
+    let sources = ["a.png", "b.png", "c.png", "d.png"].map(|name| dir.file(name));
+    let mut s = session();
+    let [given, deleted, found, missing] = sources.each_ref().map(|path| {
+        write(path, &png(40, 20, RED));
+        place(&mut s, path)
+    });
+    let doc = dir.file("art.vectorcraft");
+    save(&mut s, &doc);
+    for path in &sources {
+        std::fs::remove_file(path).unwrap();
+    }
+    open(&mut s, &doc);
+    let (chosen, matched) = (dir.file("found/chosen.png"), dir.file("found/c.png"));
+    write(&chosen, &png(30, 30, BLUE));
+    write(&matched, &png(20, 20, BLUE));
+    let params = json!({"ids": [given.0, deleted.0], "path": chosen, "scope": "missingInFolder"});
+    let job = s.prepare_relink(&[params]).unwrap();
+    let call = job.calls()[0].clone();
+    let read = job.read().unwrap();
+    s.execute("edit.clear", &json!({"ids": [deleted.0]})).unwrap();
+    // A file that appears in the folder after it was searched is not one of those that were read.
+    write(&dir.file("found/d.png"), &png(20, 20, BLUE));
+
+    s.hand_in_relink(Some(read));
+    let left = s.relink_left(&call, &Default::default()).unwrap();
+    assert_eq!(s.execute("links.relink", &left).unwrap(), json!({"relinked": [given.0, found.0], "notFound": ["d.png"]}));
+    assert_eq!((link_path(&s, given), link_path(&s, found), link_path(&s, missing)), (chosen, matched, sources[3].clone()));
+}
+
+/// The changed file read ahead of `links.update` is the one the command shows, although the file holds
+/// something else by then. Once the read is used, the command reads the file, which is no picture.
+#[test]
+fn a_file_read_ahead_of_an_update_is_not_read_again() {
+    let dir = Folder::new("update-ahead");
+    let photo = dir.file("photo.png");
+    let blue = png(30, 30, BLUE);
+    for given in [true, false] {
+        write(&photo, &png(40, 20, RED));
+        let mut s = session();
+        let id = place(&mut s, &photo);
+        let call = if given { json!({"ids": [id.0]}) } else { json!({}) };
+        write(&photo, &blue);
+        let job = s.prepare_update(&call).unwrap();
+        assert_eq!(job.name(), "photo.png");
+        let read = job.read().unwrap();
+        write(&photo, b"no picture");
+        s.hand_in_update(Some(read));
+        let r = s.execute("links.update", &call).unwrap();
+        assert_eq!((&r["updated"], &r["missing"]), (&json!([id.0]), &json!([])), "{call}");
+        let im = image(&s, id);
+        assert_eq!((im.width, im.height), (30, 30), "{call}");
+        assert!(*s.doc().unwrap().doc.images[&im.key].bytes == blue, "{call}: the pixels that were read");
+        let r = s.execute("links.update", &call).unwrap();
+        assert_eq!((&r["updated"], &r["missing"]), (&json!([]), &json!([id.0])), "{call}");
+    }
+}
+
+/// A file that was missing when it was read ahead is reported missing, although it is there again by
+/// then, and an unchanged one is updated only when its image is given.
+#[test]
+fn an_update_reports_what_the_read_ahead_found() {
+    let dir = Folder::new("update-ahead-missing");
+    let [gone, kept] = ["gone.png", "kept.png"].map(|name| dir.file(name));
+    write(&gone, &png(40, 20, RED));
+    write(&kept, &png(40, 20, BLUE));
+    let mut s = session();
+    let [a, b] = [place(&mut s, &gone).0, place(&mut s, &kept).0];
+    for (call, updated) in [(json!({}), json!([])), (json!({"ids": [a, b]}), json!([b]))] {
+        std::fs::remove_file(&gone).unwrap();
+        let job = s.prepare_update(&call).unwrap();
+        assert_eq!(job.name(), "2 files");
+        let read = job.read().unwrap();
+        write(&gone, &png(40, 20, RED));
+        s.hand_in_update(Some(read));
+        let r = s.execute("links.update", &call).unwrap();
+        assert_eq!((&r["updated"], &r["missing"]), (&updated, &json!([a])), "{call}");
+    }
+}
+
+/// Two images of one stored path whose relative paths lead to different files are each given the file
+/// found when they were read ahead, although a file is at the stored path again by then.
+#[test]
+fn an_update_uses_the_places_its_read_ahead_found() {
+    let dir = Folder::new("update-ahead-places");
+    let photo = dir.file("gone/photo.png");
+    write(&photo, &png(40, 20, RED));
+    let mut s = session();
+    place(&mut s, &photo);
+    place(&mut s, &photo);
+    let mut d = Document::clone(&s.doc().unwrap().doc);
+    let mut relatives = ["a/photo.png", "b/photo.png"].into_iter();
+    d.update_links(|l| l.relative = relatives.next().map(String::from));
+    let poster = dir.file("poster.vectorcraft");
+    write(&poster, &vectorcraft_format::save_file(&d));
+    let r = open(&mut s, &poster);
+    assert_eq!((&r["missingLinks"], &r["modifiedLinks"]), (&json!([]), &json!([])), "{r}");
+
+    std::fs::remove_file(&photo).unwrap();
+    write(&dir.file("a/photo.png"), &png(30, 30, BLUE));
+    write(&dir.file("b/photo.png"), &png(60, 30, RED));
+    let read = s.prepare_update(&json!({})).unwrap().read().unwrap();
+    write(&photo, &png(10, 10, BLUE));
+    assert!(read.again(s.doc().unwrap()).is_none(), "the document is unchanged");
+    s.hand_in_update(Some(read));
+    let r = s.execute("links.update", &json!({})).unwrap();
+    assert_eq!((r["updated"].as_array().unwrap().len(), &r["missing"]), (2, &json!([])), "{r}");
+    let mut shown = vec![];
+    s.doc().unwrap().doc.visit_images(|_, im| shown.push((PathBuf::from(&im.link.as_ref().unwrap().path), im.width)));
+    shown.sort();
+    assert_eq!(shown, [(PathBuf::from(dir.file("a/photo.png")), 30), (PathBuf::from(dir.file("b/photo.png")), 60)]);
+}
+
+/// A color change retries reads for targets that still have their links. Given an earlier read,
+/// the command still reads a relinked target's current file.
+#[test]
+fn an_update_read_retries_only_targets_that_keep_their_links() {
+    if !super::in_own_process("tests::links::an_update_read_retries_only_targets_that_keep_their_links") {
+        return;
+    }
+    let dir = Folder::new("update-ahead-again");
+    let (first, other) = (dir.file("photo.png"), dir.file("other.png"));
+    write(&first, &png(40, 20, RED));
+    write(&other, &png(30, 30, BLUE));
+    let mut s = session();
+    let id = place(&mut s, &first);
+    let call = json!({"ids": [id.0]});
+    let read = s.prepare_update(&call).unwrap().read().unwrap();
+    assert!(read.again(s.doc().unwrap()).is_none(), "nothing changed");
+
+    s.execute("edit.assignProfile", &json!({"rgb": vectorcraft_color::cms::WIDE_GAMUT_RGB})).unwrap();
+    let read = read.again(s.doc().unwrap()).expect("other color settings").read().unwrap();
+    assert!(read.again(s.doc().unwrap()).is_none(), "it was read for them");
+
+    let kept = dir.file("kept.png");
+    write(&kept, &png(40, 20, RED));
+    let kept_id = place(&mut s, &kept);
+    let both = s.prepare_update(&json!({"ids": [id.0, kept_id.0]})).unwrap().read().unwrap();
+
+    s.execute("links.relink", &json!({"ids": [id.0], "path": other})).unwrap();
+    assert!(read.again(s.doc().unwrap()).is_none(), "the only target has another link");
+    assert!(both.again(s.doc().unwrap()).is_none(), "the remaining read still holds");
+    s.hand_in_update(Some(read));
+    let r = s.execute("links.update", &call).unwrap();
+    assert_eq!(r["updated"], json!([id.0]));
+    let im = image(&s, id);
+    assert_eq!((im.link.unwrap().path, im.width), (other.clone(), 30));
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.undo", &json!({})).unwrap();
+    s.execute("edit.assignProfile", &json!({"rgb": vectorcraft_color::cms::SRGB})).unwrap();
+    s.execute("links.relink", &json!({"ids": [id.0], "path": other})).unwrap();
+    let retry = both.again(s.doc().unwrap()).expect("other color settings for the remaining target");
+    assert_eq!(retry.name(), "kept.png");
+    let read = retry.read().unwrap();
+
+    s.execute("edit.undo", &json!({})).unwrap();
+    let retry = read.again(s.doc().unwrap()).expect("the original link is restored");
+    assert_eq!(retry.name(), "2 files");
+    assert!(retry.read().unwrap().again(s.doc().unwrap()).is_none());
+}
+
+/// The file of a linked image that has no pixels in the document is read ahead of `links.embed`, also
+/// under color policies that change no image: the file is gone when the image is embedded.
+#[test]
+fn the_file_of_an_image_without_pixels_is_read_ahead_of_an_embed() {
+    let dir = Folder::new("embed-ahead-without-pixels");
+    let photo = dir.file("photo.png");
+    let bytes = png(40, 20, RED);
+    write(&photo, &bytes);
+    let mut s = session();
+    let id = place(&mut s, &photo);
+    without_pixels(&mut s, id);
+    let of = json!({"ids": [id.0]});
+    let read = s.prepare_embed(&of).unwrap().read().unwrap();
+    std::fs::remove_file(&photo).unwrap();
+    s.hand_in_embed(Some(read));
+    let r = s.execute("links.embed", &of).unwrap();
+    assert_eq!((&r["embedded"], &r["missing"]), (&json!([id.0]), &json!([])));
+    let im = image(&s, id);
+    assert!(im.link.is_none() && *s.doc().unwrap().doc.images[&im.key].bytes == bytes, "the file's bytes");
 }

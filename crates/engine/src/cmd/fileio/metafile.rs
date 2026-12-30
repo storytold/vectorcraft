@@ -10,7 +10,7 @@ use serde_json::Value;
 use vectorcraft_doc::Document;
 use vectorcraft_metafile::{Kind, Picture, ReadError};
 
-use super::super::rasterfx::{LostImages, flatten_raster_effects_in_rgb};
+use super::super::rasterfx::{BLENDS_LOST, LostImages, flatten_raster_effects_in_rgb, flatten_raster_effects_in_rgb_unclipped};
 use super::super::{Result, bad};
 use super::reader::{Read, Reading, Source};
 use super::{ArtboardPick, Encoded, FormatOption};
@@ -24,7 +24,12 @@ pub(super) const OPTIONS: &[FormatOption] = &[super::ARTBOARD, super::ARTBOARDS,
 /// Encode `doc` as `kind`: the chosen artboard (default the first), or with `use_artboards` one
 /// picture per chosen artboard (default all).
 pub(super) fn encode(doc: &Document, p: &Value, use_artboards: Option<bool>, kind: Kind) -> Result<Encoded> {
-    encode_flattening(doc, p, use_artboards, kind, flatten_raster_effects_in_rgb)
+    encode_flattening(doc, p, use_artboards, kind, flattener(kind))
+}
+
+/// What prepares the raster effects of a document for `kind`: a WMF or PICT can't clip art.
+fn flattener(kind: Kind) -> fn(&Document) -> (Option<Document>, LostImages) {
+    if kind == Kind::Emf { flatten_raster_effects_in_rgb } else { flatten_raster_effects_in_rgb_unclipped }
 }
 
 /// Checks whether the writer for `kind` accepts each region.
@@ -33,8 +38,8 @@ pub(super) fn check_regions(cmd: &str, regions: &[Rect], kind: Kind) -> Result<(
 }
 
 /// [`encode`] with `flatten` turning raster effects into images, with the images that failed to
-/// decode in them. The chosen artboards are checked first, so an export that is refused does not
-/// call `flatten`.
+/// decode in them and those that lose a blend mode. The chosen artboards are checked first, so an
+/// export that is refused does not call `flatten`.
 pub(super) fn encode_flattening(
     doc: &Document,
     p: &Value,
@@ -61,28 +66,24 @@ pub(super) fn encode_flattening(
 
     // Keep the writer's own region and clipping rules, and carry any raster fallback with
     // the pixels it produced.
+    let hidden = super::export::HiddenArtwork::Omitted;
     let mut prepared = vec![];
     let mut lost = LostImages::default();
+    let mut blends_lost = false;
     let uncut_before = vectorcraft_render::addons::halftone::uncut_strokes();
     let write = || {
         // Raster effects are prepared for the whole document; the warnings cover the art over the
         // chosen artboards.
-        let ((flat, missed), warnings) = super::export::with_band_warning_over(
-            doc,
-            doc,
-            &rects,
-            super::export::HiddenArtwork::Omitted,
-            || flatten(doc),
-            |_| None,
-            |d| flatten_raster_effects_in_rgb(d).0,
-        );
+        let ((flat, missed), warnings) =
+            super::export::with_band_warning_over(doc, doc, &rects, hidden, || flatten(doc), |_| None, |d| flattener(kind)(d).0);
         (prepared, lost) = (warnings, missed);
-        vectorcraft_metafile::export_regions(flat.as_ref().unwrap_or(doc), &rects, kind)
+        let art = flat.as_ref().unwrap_or(doc);
+        blends_lost = writes_blend_loss(art, &rects, kind, &lost);
+        vectorcraft_metafile::export_regions(art, &rects, kind)
     };
     let outs = if trims_inner_lobes() { with_raster_lobe_fallbacks(write) } else { write() }.map_err(|e| bad(C, e))?;
     let mut enc = Encoded::default();
     // The writer makes the dots of the whole document too.
-    let hidden = super::export::HiddenArtwork::Omitted;
     enc.warnings.extend(super::export::uncut_strokes_warning_over(doc, &rects, hidden, uncut_before).map(str::to_owned));
     for (b, out) in boards.into_iter().zip(outs) {
         enc.files.push((Some(b), out.bytes));
@@ -106,8 +107,25 @@ pub(super) fn encode_flattening(
         enc.warnings.extend(crate::cmd::fonts::export_overflow_warning(doc, &doc.layers, Some(&regions)));
     }
     enc.add_warnings(prepared);
+    enc.add_warnings(blends_lost.then_some(BLENDS_LOST));
+    enc.metafile_changes_look |= blends_lost;
     enc.areas = Some(regions);
     Ok(enc)
+}
+
+/// Whether the pictures of `kind` of `art`, whose raster effects are images, over `regions` hold one of
+/// the images of `lost` that lose a blend mode. The writer leaves opacity masks out, and writes the
+/// tiles of patterns only in EMF.
+fn writes_blend_loss(art: &Document, regions: &[Rect], kind: Kind, lost: &LostImages) -> bool {
+    if lost.blends_lost.is_empty() {
+        return false;
+    }
+    let mut written = art.clone();
+    written.edit_nodes_where(|n| n.extras().mask.is_some(), |n| n.extras_mut().mask = None);
+    if kind != Kind::Emf {
+        written.patterns.clear();
+    }
+    super::export::writes_blend_loss(&written, regions, super::export::HiddenArtwork::Omitted, &lost.blends_lost)
 }
 
 /// Reads an EMF or WMF file record by record.

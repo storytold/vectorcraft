@@ -3,19 +3,27 @@
 //! the same undo transaction. Rendering and exporters only see ordinary groups and paths.
 use super::pathops::Beside;
 use super::{
-    CommandSpec, EngineError, Result, Session, bad, bool_or, checked_ids_param, cmd, f64_or, has_doc, id_param, number_or, object_param, point_param,
+    CommandSpec, EngineError, Result, Session, bad, checked_ids_param, cmd, has_doc, id_param, number_or, object_param, point_param,
+    recorded_switch_or, switch_or,
 };
 use craft_geom::{FillRule, PathData, Point, Rect, Shape as _};
 use craft_pathops as po;
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, sync::Arc};
+use vectorcraft_doc::hit::{AncestorClips, HitOptions};
 use vectorcraft_doc::shaper::{EdgeEdit, FILL_PREFIX, FaceEdit, FaceSelector, SOURCES, STROKE_PREFIX, ShaperSpec};
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, Node, NodeId, NodeKind, changed_nodes};
 use vectorcraft_tools::builder::{self as b, BuilderMap};
 
+mod drawn;
+mod masks;
+use drawn::{Drawn, Undrawn};
+use masks::{Gesture, MasksAround};
+
 const MAX_SOURCES: usize = 64;
 const MAX_POINTS: usize = 4096;
 const MAX_EDITS: usize = 8192;
+const SOURCE_REACH: f64 = 6.0;
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -24,7 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Shaper",
             [],
             None,
-            "{points: [[x,y]…], ids?: [id…] (default: two or more selected objects as-is, even outside isolation, else nearby art within isolation), tolerance?: pt (4)} interior scribbles remove fills; scribbles through several regions merge with the origin fill; ending outside removes fills and boundary strokes; outside scribbles erase stroke pieces. Originals remain editable; in Construction mode or with an original source isolated, the enclosing Shaper Group is replaced and source isolation ends; isolated compound members are refused, isolate the whole compound first → {id, regions, strokes}",
+            "{points: [[x,y]…], ids?: [id…] (default: two or more selected objects as-is, even outside isolation, else nearby art within isolation), tolerance?: pt (4), outline?: bool (false; true: the view is in outline, where clipping masks hide nothing)} clipping masks hide art; visible strokes within tolerance can be reached across the mask edge; a scribble that takes too many tests against masked outlines is refused; interior scribbles remove fills; scribbles through several regions merge with the origin fill; ending outside removes fills and boundary strokes; outside scribbles erase stroke pieces. Originals remain editable; in Construction mode or with an original source isolated, the enclosing Shaper Group is replaced and source isolation ends; isolated compound members are refused, isolate the whole compound first → {id, regions, strokes}",
             has_doc,
             scribble
         ),
@@ -33,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Select Shaper Face",
             [],
             None,
-            "{point: [x,y], source?: bool, tolerance?: pt (3)} click selects a group, then a face; with the group or one of its faces selected, a click within tolerance of an original shape's outline enters construction isolation and selects that original; source enters construction isolation and selects an original (while an opacity mask or a pattern is edited, it selects the original and the editing layer stays isolated); while a group's originals are isolated, it selects one of that group's originals; in any other isolation mode, only groups in the isolated object are selected → {id}",
+            "{point: [x,y], source?: bool, tolerance?: pt (3; a source pick always reaches less than 6), outline?: bool (false; true: the view is in outline, where clipping masks hide nothing)} clipping masks hide art; a source pick, or a click with the group or one of its faces selected, can reach a visible outline across the mask edge, and any other click needs a point that the masks show; click selects a group, then a face; with the group or one of its faces selected, a click within tolerance of an original shape's outline enters construction isolation and selects that original; source enters construction isolation and selects an original (while an opacity mask or a pattern is edited, it selects the original and the editing layer stays isolated); while a group's originals are isolated, it selects one of that group's originals; in any other isolation mode, only groups in the isolated object are selected → {id}",
             has_doc,
             select
         ),
@@ -42,7 +50,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release Shaper Group",
             ["Object", "Shaper"],
             None,
-            "{id? (default: selection)} restore the original paths, which take the text wrap options of the group when it has some → {ids}",
+            "{id? (default: selection; a group that is hidden, locked or on a locked artboard is refused)} restore the original paths, which take the text wrap options of the group when it has some → {ids}",
             has_doc,
             release
         ),
@@ -51,7 +59,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Shaper Group",
             ["Object", "Shaper"],
             None,
-            "{id? (default: selection)} keep the visible result as ordinary paths → {id}",
+            "{id? (default: selection; a group that is hidden, locked or on a locked artboard is refused)} keep the visible result as ordinary paths → {id}",
             has_doc,
             expand
         ),
@@ -79,25 +87,54 @@ fn finite(p: Point) -> bool {
     p.x.is_finite() && p.y.is_finite() && p.x.abs() <= 1e9 && p.y.abs() <= 1e9
 }
 
-fn map_of(src: &[Arc<Node>]) -> Result<BuilderMap> {
+/// Closes open subpaths whose fill encloses an area, each with a straight line as the fill does.
+fn close_filled_subpaths(n: &Node, path: &mut PathData) {
+    if n.appearance.fill_paint().is_none() {
+        return;
+    }
+    for sub in path.subpaths.iter_mut().filter(|s| !s.closed) {
+        let mut closed = sub.clone();
+        // The handles that point away from the path at its ends would bend the line.
+        if let Some(first) = closed.anchors.first_mut() {
+            first.h_in = first.p;
+        }
+        if let Some(last) = closed.anchors.last_mut() {
+            last.h_out = last.p;
+        }
+        if po::encloses_area(&closed) {
+            closed.closed = true;
+            *sub = closed;
+        }
+    }
+}
+
+/// Counts the source's segments against Shaper's budget and checks its coordinates.
+fn source_fits(path: &PathData, count: &mut usize) -> bool {
+    *count = count.saturating_add(path.subpaths.iter().map(|s| s.segment_count()).sum::<usize>());
+    *count <= 4096 && path.subpaths.iter().flat_map(|s| &s.anchors).all(|a| finite(a.p) && finite(a.h_in) && finite(a.h_out))
+}
+
+/// The planar map of the source shapes `src`, and the pieces of the lines that only close the fills of
+/// open paths. Those lines bound faces, but they are not among the map's edges, which are drawn.
+fn map_of(src: &[Arc<Node>]) -> Result<(BuilderMap, Vec<Undrawn>)> {
     if src.is_empty() || src.len() > MAX_SOURCES {
         return Err(bad("shaper.scribble", "Shaper needs 1–64 source paths"));
     }
     let mut count = 0usize;
     let mut shapes = vec![];
+    let mut drawn = Drawn::default();
     for (i, n) in src.iter().enumerate() {
+        // test-lint: allow uncut-outline the planar map uses whole source paths
         let (mut path, rule) = b::node_outline(n).ok_or_else(|| bad("shaper.scribble", "use paths or compound paths"))?;
-        count = count.saturating_add(path.subpaths.iter().map(|s| s.segment_count()).sum::<usize>());
-        if count > 4096 || path.subpaths.iter().flat_map(|s| &s.anchors).any(|a| !finite(a.p) || !finite(a.h_in) || !finite(a.h_out)) {
+        if !source_fits(&path, &mut count) {
             return Err(bad("shaper.scribble", "source paths are too large for Shaper"));
         }
         if !n.visible {
             path = PathData::default();
-        } else if !n.appearance.fill_paint().is_none() {
-            for sub in path.subpaths.iter_mut().filter(|s| !s.closed) {
-                sub.closed = po::encloses_area(sub);
-            }
         }
+        let outline = path.clone();
+        close_filled_subpaths(n, &mut path);
+        drawn.push(outline, &path);
         shapes.push(po::Shape::new(path, rule, i as u64));
     }
     let arrangement = po::shape_builder(&shapes, true);
@@ -115,11 +152,12 @@ fn map_of(src: &[Arc<Node>]) -> Result<BuilderMap> {
             Some((r, path, bounds))
         })
         .collect();
-    let map = BuilderMap { shapes, regions, edges: bounded(arrangement.edges), lines: bounded(arrangement.lines), ..Default::default() };
+    let (edges, undrawn) = drawn.divide(&arrangement.edges, &arrangement.lines);
+    let map = BuilderMap { shapes, regions, edges: bounded(edges), lines: bounded(arrangement.lines), ..Default::default() };
     if map.regions.is_empty() && map.lines.is_empty() && map.edges.is_empty() {
         return Err(bad("shaper.scribble", "these paths are too degenerate for Shaper"));
     }
-    Ok(map)
+    Ok((map, undrawn))
 }
 
 fn relative(src: &[Arc<Node>], i: usize, p: Point) -> Point {
@@ -201,15 +239,25 @@ fn push_edge(spec: &mut ShaperSpec, src: &[Arc<Node>], piece: &po::Shape, edit: 
     spec.edges.retain(|e| e.source != edit.source || e.sides != edit.sides || !on_piece(e.anchor));
     spec.edges.push(edit);
 }
-fn selected_edge(map: &BuilderMap, src: &[Arc<Node>], edit: &EdgeEdit) -> Option<usize> {
+/// The indices of the pieces `edit` applies to: the one nearest its anchor. Files can hold an edit made
+/// on an edge with a part that only closes a fill. It applies to the parts of that edge where its source
+/// is drawn, if any.
+fn selected_edges(map: &BuilderMap, undrawn: &[Undrawn], src: &[Arc<Node>], edit: &EdgeEdit) -> Vec<usize> {
     let point = absolute(src, edit.source, edit.anchor);
-    pieces(map)
+    let drawn = pieces(map);
+    let nearest = drawn
         .iter()
+        .copied()
+        .chain(undrawn.iter().map(|u| &u.piece))
         .enumerate()
         .filter(|(_, p)| p.key == edit.source as u64 && side_sources(map, p) == edit.sides)
         .filter_map(|(i, p)| p.path.nearest(point).map(|(_, _, _, _, distance)| (i, distance)))
-        .min_by(|a, b| a.1.total_cmp(&b.1))
-        .map(|p| p.0)
+        .min_by(|a, b| a.1.total_cmp(&b.1));
+    match nearest {
+        Some((i, _)) if i < drawn.len() => vec![i],
+        Some((i, _)) => undrawn.get(i - drawn.len()).map_or_else(Vec::new, |u| u.rest.clone()),
+        None => vec![],
+    }
 }
 /// The index of the edit each face shows: the last one that applies to it.
 fn shown_edits(map: &BuilderMap, src: &[Arc<Node>], spec: &ShaperSpec) -> BTreeMap<usize, usize> {
@@ -224,9 +272,10 @@ fn face_edits<'a>(map: &BuilderMap, src: &[Arc<Node>], spec: &'a ShaperSpec) -> 
 fn fill_source(src: &[Arc<Node>], r: &po::Region) -> Option<usize> {
     r.sources.iter().rev().copied().find(|i| src.get(*i).is_some_and(|s| s.visible && !s.appearance.fill_paint().is_none()))
 }
-/// Regions separated only by covered strokes are one visible face. A visible line
-/// through a circle still separates two faces, even though their fills have the same source.
-fn visible_components(map: &BuilderMap, src: &[Arc<Node>], edits: &BTreeMap<usize, &FaceEdit>) -> Vec<usize> {
+/// Regions separated only by covered strokes are one visible face. The closing line of an open path
+/// also joins regions with the same fill owner and style. A visible line through a circle still
+/// separates two faces, even though their fills have the same source.
+fn visible_components(map: &BuilderMap, undrawn: &[Undrawn], src: &[Arc<Node>], edits: &BTreeMap<usize, &FaceEdit>) -> Vec<usize> {
     fn root(parents: &[usize], mut i: usize) -> usize {
         for _ in 0..parents.len() {
             let Some(&next) = parents.get(i) else { return i };
@@ -244,15 +293,25 @@ fn visible_components(map: &BuilderMap, src: &[Arc<Node>], edits: &BTreeMap<usiz
         }
         edit.and_then(|e| e.paint_source).or_else(|| map.regions.get(i).and_then(|r| fill_source(src, &r.0)))
     };
+    let fill = |i: usize, source: usize| {
+        edits.get(&i).and_then(|e| e.paint.as_ref()).or_else(|| src.get(source).map(|n| &*n.appearance)).cloned().map(fill_style)
+    };
     let mut parents: Vec<usize> = (0..map.regions.len()).collect();
-    for piece in pieces(map) {
+    let closings = undrawn.iter().filter(|u| !u.covers_stroke).map(|u| (&u.piece, false));
+    for (piece, drawn) in pieces(map).into_iter().map(|p| (p, true)).chain(closings) {
         let [Some(a), Some(b)] = map.sides(piece) else { continue };
         let (Some(left), Some(right)) = (owner(a), owner(b)) else { continue };
         let merge = |i| edits.get(&i).and_then(|e| e.merge);
         let merged = merge(a).is_some() && merge(a) == merge(b);
-        let covered = left as u64 > piece.key && right as u64 > piece.key;
-        let unstroked = src.get(piece.key as usize).is_none_or(|n| !n.visible || n.appearance.stroke_paint().is_none());
-        if (left == right || merged) && (merged || covered || unstroked) {
+        let joined = merged
+            || if drawn {
+                let covered = left as u64 > piece.key && right as u64 > piece.key;
+                let unstroked = src.get(piece.key as usize).is_none_or(|n| !n.visible || n.appearance.stroke_paint().is_none());
+                left == right && (covered || unstroked)
+            } else {
+                left == right && fill(a, left) == fill(b, right)
+            };
+        if joined {
             let (a, b) = (root(&parents, a), root(&parents, b));
             if let Some(parent) = parents.get_mut(a) {
                 *parent = b;
@@ -370,7 +429,7 @@ fn join_strokes(nodes: Vec<Arc<Node>>) -> Vec<Arc<Node>> {
     out
 }
 
-fn generated(d: &mut Document, src: &[Arc<Node>], spec: &ShaperSpec, map: &BuilderMap) -> Result<Vec<Arc<Node>>> {
+fn generated(d: &mut Document, src: &[Arc<Node>], spec: &ShaperSpec, map: &BuilderMap, undrawn: &[Undrawn]) -> Result<Vec<Arc<Node>>> {
     if spec.faces.len() + spec.edges.len() > MAX_EDITS {
         return Err(bad("shaper.scribble", "too many Shaper edits"));
     }
@@ -401,7 +460,8 @@ fn generated(d: &mut Document, src: &[Arc<Node>], spec: &ShaperSpec, map: &Build
         n.name = Some(format!("{FILL_PREFIX}{i}"));
         out.push(Arc::new(n));
     }
-    let edge_edits: BTreeMap<usize, &EdgeEdit> = spec.edges.iter().filter_map(|e| selected_edge(map, src, e).map(|i| (i, e))).collect();
+    let edge_edits: BTreeMap<usize, &EdgeEdit> =
+        spec.edges.iter().flat_map(|e| selected_edges(map, undrawn, src, e).into_iter().map(move |i| (i, e))).collect();
     let mut strokes = vec![];
     for (i, piece) in pieces(map).into_iter().enumerate() {
         let sides = map.sides(piece);
@@ -480,7 +540,7 @@ pub(crate) fn refresh(before: &Document, d: &mut Document) -> Result<bool> {
             rebuilt_any = true;
             continue;
         }
-        let map = map_of(&src)?;
+        let (map, undrawn) = map_of(&src)?;
         let mut spec = current.extras().shaper.as_deref().cloned().unwrap_or_default();
         let previous = sources(old);
         if previous.iter().map(|s| s.id).ne(src.iter().map(|s| s.id)) {
@@ -522,7 +582,7 @@ pub(crate) fn refresh(before: &Document, d: &mut Document) -> Result<bool> {
                     let shown = shown_edits(&map, &src, &spec);
                     let existing = edits_at(&spec, &shown);
                     let merge = existing.get(&i).and_then(|e| e.merge);
-                    let components = visible_components(&map, &src, &existing);
+                    let components = visible_components(&map, &undrawn, &src, &existing);
                     let related: Vec<usize> = if let Some(m) = merge {
                         existing.iter().filter(|(_, e)| e.merge == Some(m)).map(|(i, _)| *i).collect()
                     } else {
@@ -553,7 +613,7 @@ pub(crate) fn refresh(before: &Document, d: &mut Document) -> Result<bool> {
         let mut children = current.children().and_then(|c| c.first()).cloned().into_iter().collect::<Vec<_>>();
         let old_ids: BTreeMap<&str, NodeId> =
             current.children().into_iter().flatten().skip(1).filter_map(|n| n.name.as_deref().map(|name| (name, n.id))).collect();
-        for mut n in generated(d, &src, &spec, &map)? {
+        for mut n in generated(d, &src, &spec, &map, &undrawn)? {
             if let Some(id) = n.name.as_deref().and_then(|name| old_ids.get(name)) {
                 Arc::make_mut(&mut n).id = *id;
             }
@@ -624,9 +684,13 @@ fn scribble_art(st: &crate::DocState) -> Vec<NodeId> {
     }
 }
 
-fn candidates(s: &Session, p: &Value, points: &[Point], tolerance: f64) -> Result<Vec<NodeId>> {
+/// The objects that `gesture` takes, back to front: those near it in each container where it reaches
+/// something that the clipping masks, read with `opt`, show. The shapes they overlap come with them,
+/// hidden or not.
+fn candidates(s: &Session, p: &Value, gesture: &Gesture<'_>, opt: HitOptions) -> Result<Vec<NodeId>> {
     let st = s.doc()?;
-    let area = points.iter().fold(Rect::new(f64::MAX, f64::MAX, f64::MIN, f64::MIN), |b, p| b.union_pt(*p)).inflate(tolerance, tolerance);
+    let tolerance = gesture.tolerance;
+    let area = gesture.area;
     let supplied = p.get("ids").map(|_| checked_ids_param(s, p, "ids", "shaper.scribble")).transpose()?;
     let expand = supplied.is_none() && st.selection.objects.len() < 2;
     let ids = supplied.unwrap_or_else(|| if st.selection.objects.len() > 1 { st.selection.objects.clone() } else { scribble_art(st) });
@@ -644,7 +708,8 @@ fn candidates(s: &Session, p: &Value, points: &[Point], tolerance: f64) -> Resul
         .collect();
     let bounds = |id| st.doc.node(id).and_then(Node::geometric_bounds).map(|b| b.inflate(tolerance, tolerance));
     let overlaps = |a: Rect, b: Rect| a.intersect(b).area() > 0.0;
-    let mut ids: Vec<NodeId> = eligible.iter().copied().filter(|id| bounds(*id).is_some_and(|b| overlaps(b, area))).collect();
+    let near = eligible.iter().filter_map(|id| bounds(*id).filter(|b| overlaps(*b, area)).map(|b| (*id, b.intersect(area)))).collect();
+    let mut ids = MasksAround::new(&st.doc, opt).reached(near, gesture)?;
     if expand {
         // A protruding line must still be split at the shape it passes through, even when
         // the scribble itself never enters that shape. Include the connected neighbourhood.
@@ -694,7 +759,7 @@ fn scribble(s: &mut Session, p: &Value) -> Result<Value> {
         .iter()
         .map(|v| point_param(&json!({"p": v}), "p").filter(|p| finite(*p)).ok_or_else(|| bad(C, "invalid point")))
         .collect::<Result<Vec<_>>>()?;
-    let tolerance = f64_or(p, "tolerance", 4.0);
+    let tolerance = number_or(p, "tolerance", 4.0, C)?;
     if !tolerance.is_finite() || !(0.01..=1000.0).contains(&tolerance) {
         return Err(bad(C, "invalid tolerance"));
     }
@@ -704,11 +769,16 @@ fn scribble(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "scribble is too long"));
     }
     let points = b::sample_polyline(&pts, step);
-    let roots = candidates(s, p, &points, tolerance)?;
+    let opt = masks::options(s.doc()?.isolation, switch_or(p, "outline", false, C)?);
+    let area = points.iter().fold(Rect::new(f64::MAX, f64::MAX, f64::MIN, f64::MIN), |b, p| b.union_pt(*p)).inflate(tolerance, tolerance);
+    let gesture = Gesture { points: &pts, samples: &points, tolerance, area };
+    let roots = candidates(s, p, &gesture, opt)?;
     if roots.is_empty() {
         return Ok(json!({"id": null, "regions": 0, "strokes": 0}));
     }
     let mut src = vec![];
+    // The object that each of `src` comes from.
+    let mut owners = vec![];
     let mut spec = ShaperSpec::default();
     let mut next_merge = 1u64;
     for id in &roots {
@@ -738,19 +808,21 @@ fn scribble(s: &mut Session, p: &Value) -> Result<Value> {
         } else {
             src.push(Arc::new(n.clone()));
         }
+        owners.resize(src.len(), *id);
     }
-    let map = map_of(&src)?;
+    let (map, undrawn) = map_of(&src)?;
+    let shown = MasksAround::new(&s.doc()?.doc, opt).of_sources(&owners);
     let edits = face_edits(&map, &src, &spec);
     let filled = |i: usize| edits.get(&i).is_none_or(|e| !e.erase) && map.regions.get(i).and_then(|r| fill_source(&src, &r.0)).is_some();
-    let components = visible_components(&map, &src, &edits);
+    let components = visible_components(&map, &undrawn, &src, &edits);
     // Every face the scribble crosses, however narrow.
     let faces: std::collections::BTreeSet<usize> =
-        map.hits_along(&pts, None).regions.into_iter().filter(|i| filled(*i)).filter_map(|i| components.get(i).copied()).collect();
+        shown.regions_along(&map, &pts)?.into_iter().filter(|i| filled(*i)).filter_map(|i| components.get(i).copied()).collect();
     let touched: Vec<usize> = components.iter().enumerate().filter(|(_, c)| faces.contains(c)).map(|(i, _)| i).collect();
     let first = points.first().copied().unwrap_or(Point::ZERO);
     let last = points.last().copied().unwrap_or(first);
-    let origin = map.region_at(first).filter(|i| filled(*i));
-    let exits = map.region_at(last).is_none();
+    let origin = shown.region_at(&map, first).filter(|i| filled(*i));
+    let exits = shown.region_at(&map, last).is_none();
     let merge = origin.is_some() && faces.len() > 1 && !exits;
     let paint_source =
         origin.and_then(|i| edits.get(&i).and_then(|e| e.paint_source).or_else(|| map.regions.get(i).and_then(|r| fill_source(&src, &r.0))));
@@ -770,10 +842,7 @@ fn scribble(s: &mut Session, p: &Value) -> Result<Value> {
     let mut strokes = 0;
     if touched.is_empty() {
         // Every stroke the scribble crosses or passes within `tolerance` of, however small that is.
-        let mut hits = map.hits_along(&pts, Some(tolerance));
-        for point in &points {
-            hits.add(map.hit(*point, Some(tolerance)));
-        }
+        let hits = shown.strokes_along(&map, &gesture)?;
         let piece_ids = hits.edges.iter().copied().chain(hits.lines.iter().map(|i| map.edges.len() + i));
         for i in piece_ids {
             if let Some((piece, e)) = pieces(&map).get(i).and_then(|p| Some((*p, edge_selector(&map, &src, p)?))) {
@@ -794,7 +863,7 @@ fn scribble(s: &mut Session, p: &Value) -> Result<Value> {
         source.name = Some(SOURCES.into());
         source.opacity = 0.0;
         let mut children = vec![Arc::new(source)];
-        children.extend(generated(d, &src, &spec, &map)?);
+        children.extend(generated(d, &src, &spec, &map, &undrawn)?);
         let id = d.alloc_id();
         let mut group = Node::group(id, children);
         group.name = Some("Shaper Group".into());
@@ -818,9 +887,17 @@ fn scribble(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(json!({"id": id.0, "regions": touched.len(), "strokes": strokes}))
 }
 
-/// The topmost editable Shaper Group at `point`, measured by its source shapes in `construction`.
+/// The topmost editable Shaper Group at `point` and the object picked in it.
 /// When `within` is given, only that group is considered, and when `scope` is, only the groups in it.
-fn group_at(d: &Document, point: Point, construction: bool, within: Option<NodeId>, scope: Option<NodeId>) -> Option<NodeId> {
+/// A source pick can reach a visible outline across a mask edge.
+fn group_at(
+    d: &Document,
+    point: Point,
+    construction: bool,
+    within: Option<NodeId>,
+    scope: Option<NodeId>,
+    opt: HitOptions,
+) -> Result<Option<(NodeId, NodeId)>> {
     let mut groups = vec![];
     let editable = d.editable();
     d.walk(|n| {
@@ -829,40 +906,90 @@ fn group_at(d: &Document, point: Point, construction: bool, within: Option<NodeI
             && editable(n.id)
             && vectorcraft_tools::in_isolation(d, scope, n.id)
             && (if construction { source_group(n).and_then(Node::geometric_bounds) } else { n.geometric_bounds() })
-                .is_some_and(|b| b.inflate(6.0, 6.0).contains(point))
+                .is_some_and(|b| b.inflate(SOURCE_REACH, SOURCE_REACH).contains(point))
         {
-            groups.push(n.id)
+            groups.push(n);
         }
     });
-    groups.last().copied()
+    let mut around = MasksAround::new(d, opt);
+    let all = AncestorClips::default();
+    for n in groups.into_iter().rev() {
+        let masks = around.of(n.id).unwrap_or(&all);
+        let shown = masks.contains_inclusive(point);
+        if construction && let Some(source) = source_at(n, point, masks, shown)? {
+            return Ok(Some((n.id, source)));
+        }
+        if shown {
+            return Ok(Some((n.id, n.id)));
+        }
+    }
+    Ok(None)
 }
+
+/// The visible, unlocked original shapes of Shaper Group `n`, topmost first.
+fn editable_sources(n: &Node) -> impl Iterator<Item = &Node> {
+    source_group(n).and_then(Node::children).into_iter().flatten().rev().filter(|s| s.visible && !s.locked).map(AsRef::as_ref)
+}
+
 /// The topmost editable Shaper Group that is selected, or has a face selected, with a visible,
 /// unlocked original shape whose outline lies within `tolerance` of `point`, and the topmost such
 /// shape in it; `None` when a Shaper Group that [`group_at`] finds at `point` lies above it. When
-/// `scope` is given, only the groups in it count.
-fn outline_at(d: &Document, selection: &vectorcraft_doc::Selection, point: Point, tolerance: f64, scope: Option<NodeId>) -> Option<(NodeId, NodeId)> {
-    let mut hit = None;
+/// `scope` is given, only the groups in it count. The parts of an outline that the clipping masks
+/// around the group, read with `opt`, hide are passed over.
+fn outline_at(
+    d: &Document,
+    selection: &vectorcraft_doc::Selection,
+    point: Point,
+    tolerance: f64,
+    scope: Option<NodeId>,
+    opt: HitOptions,
+) -> Result<Option<(NodeId, NodeId)>> {
+    let mut hit = Ok(None);
     let editable = d.editable();
+    let mut around = MasksAround::new(d, opt);
+    let all = AncestorClips::default();
     d.walk(|n| {
+        let Ok(previous) = hit else { return };
         if n.extras().shaper.is_none() || !editable(n.id) || !vectorcraft_tools::in_isolation(d, scope, n.id) {
             return;
         }
         let picked = selection.contains(n.id) || selection.objects.iter().any(|id| d.parent_of(*id) == Some(n.id));
-        let on_outline =
-            |s: &&Arc<Node>| b::node_outline(s).is_some_and(|(path, _)| path.nearest(point).is_some_and(|(_, _, _, _, dist)| dist <= tolerance));
-        let source = if picked { sources(n).iter().rev().filter(|s| s.visible && !s.locked).find(on_outline).map(|s| s.id) } else { None };
-        if let Some(source) = source {
-            hit = Some((n.id, source));
-        } else if n.geometric_bounds().is_some_and(|b| b.inflate(6.0, 6.0).contains(point)) {
-            hit = None;
+        let covers = n.geometric_bounds().is_some_and(|b| b.inflate(6.0, 6.0).contains(point));
+        if !picked && !covers {
+            return;
         }
+        let masks = around.of(n.id).unwrap_or(&all);
+        let source = if picked { source_outline_at(n, point, masks, tolerance) } else { Ok(None) };
+        hit = source.map(|source| source.map(|source| (n.id, source)).or_else(|| previous.filter(|_| !(covers && masks.contains_inclusive(point)))));
     });
     hit
 }
+
+/// The topmost visible, unlocked original shape of Shaper Group `node` whose outline shows within
+/// `tolerance` of `point` inside `masks`, the masks around the group.
+fn source_outline_at(node: &Node, point: Point, masks: &AncestorClips, tolerance: f64) -> Result<Option<NodeId>> {
+    for source in editable_sources(node) {
+        if masks::outline_distance(masks, source, point, tolerance)? <= tolerance {
+            return Ok(Some(source.id));
+        }
+    }
+    Ok(None)
+}
+
+/// The topmost editable original whose visible outline is within reach or whose area covers the point inside the masks.
+fn source_at(node: &Node, point: Point, masks: &AncestorClips, shown: bool) -> Result<Option<NodeId>> {
+    for source in editable_sources(node) {
+        if (shown && masks::covers(source, point)) || masks::outline_distance(masks, source, point, SOURCE_REACH)? < SOURCE_REACH {
+            return Ok(Some(source.id));
+        }
+    }
+    Ok(None)
+}
+
 fn select(s: &mut Session, p: &Value) -> Result<Value> {
     let point = point_param(p, "point").filter(|p| finite(*p)).ok_or_else(|| bad("shaper.select", "missing point"))?;
     let st = s.doc()?;
-    let source = bool_or(p, "source", false);
+    let source = recorded_switch_or(p, "source", false, "shaper.select")?;
     let tolerance = number_or(p, "tolerance", 3.0, "shaper.select")?;
     if !tolerance.is_finite() || !(0.0..=1000.0).contains(&tolerance) {
         return Err(bad("shaper.select", "invalid tolerance"));
@@ -873,24 +1000,19 @@ fn select(s: &mut Session, p: &Value) -> Result<Value> {
     let scope = if isolated.is_some() { None } else { st.isolation };
     // With a group or one of its faces selected, a click on one of its original shapes' outlines
     // enters Construction mode with the topmost such shape selected, wherever the outline lies.
-    let outline = if source { None } else { outline_at(&st.doc, &st.selection, point, tolerance, scope) };
-    let Some(group) = outline.map(|(g, _)| g).or_else(|| group_at(&st.doc, point, source, isolated.filter(|_| source), scope)) else {
+    let opt = masks::options(st.isolation, switch_or(p, "outline", false, "shaper.select")?);
+    let outline = if source { None } else { outline_at(&st.doc, &st.selection, point, tolerance, scope, opt)? };
+    let picked = match outline {
+        Some(hit) => Some(hit),
+        None => group_at(&st.doc, point, source, isolated.filter(|_| source), scope, opt)?,
+    };
+    let Some((group, picked)) = picked else {
         return Ok(json!({"id": null}));
     };
     let node = st.doc.node(group).ok_or(EngineError::NoNode(group))?;
     let source = source || outline.is_some();
-    let target = if let Some((_, id)) = outline {
-        id
-    } else if source {
-        sources(node)
-            .iter()
-            .rev()
-            .find(|n| {
-                b::node_outline(n)
-                    .is_some_and(|(path, _)| path.to_bezpath().winding(point) != 0 || path.nearest(point).is_some_and(|(_, _, _, _, d)| d < 6.0))
-            })
-            .map(|n| n.id)
-            .unwrap_or(group)
+    let target = if source {
+        picked
     } else if st.selection.contains(group) {
         node.children()
             .into_iter()
@@ -924,6 +1046,7 @@ fn target(s: &Session, p: &Value, cmd: &str) -> Result<NodeId> {
         .or_else(|| s.active().and_then(|d| d.selection.objects.first().copied()))
         .ok_or_else(|| bad(cmd, "select a Shaper group"))?;
     s.doc()?.doc.node(id).filter(|n| n.extras().shaper.is_some()).ok_or_else(|| bad(cmd, "select a Shaper group"))?;
+    super::edit::check_named_editable(s, p, &[id], cmd)?;
     Ok(id)
 }
 fn release(s: &mut Session, p: &Value) -> Result<Value> {

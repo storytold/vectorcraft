@@ -1640,6 +1640,80 @@ fn cmyk_layers_show_through_the_files_profile_when_it_is_preserved() {
     }
 }
 
+/// CMYK layers that Convert to Working Space can't convert, such as for lack of memory, keep their
+/// profile and show their inks through it, opened and placed, with one warning.
+#[test]
+fn cmyk_layers_that_cant_be_converted_show_through_the_files_profile() {
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::cmyk::with_image_room;
+    let (profile, resources) = profile_resource(cms::FOGRA52_CMYK);
+    let ink = |name, x| L { inks: Some([191, 127, 63, 223]), ..layer(name, [0, x, 2, x + 2], [0, 0, 0, 255]) };
+    let f = cmyk_file(4, 4, &[ink("Left", 0), ink("Right", 2)], 8, &resources);
+    let under = |cmyk_policy| {
+        let settings = cms::ColorSettings { cmyk_policy, ..Default::default() };
+        std::sync::Arc::new(cms::Cms::new(&settings).unwrap())
+    };
+    let (keeps, converts) = (under(cms::Policy::PreserveEmbedded), under(cms::Policy::Convert));
+    for placing in [false, true] {
+        let mut s = Session::new();
+        let r = if placing {
+            s.execute("file.new", &json!({"width": 20, "height": 20})).unwrap();
+            let p = json!({"name": "layers.psd", "dataBase64": vectorcraft_format::base64_encode(&f), "layers": true});
+            let read = cms::with_active(std::sync::Arc::clone(&keeps), || s.prepare_place(&p).unwrap().read().unwrap());
+            cms::with_active(std::sync::Arc::clone(&converts), || {
+                let now = ImagePolicies::of(&s.doc().unwrap().doc);
+                let read = with_image_room(1, || read.with_policies(now)).unwrap();
+                s.place_read(read).unwrap()
+            })
+        } else {
+            let mut read = cms::with_active(std::sync::Arc::clone(&keeps), || {
+                let mut read = read_for_open("layers.psd", &f, None, &json!({}), false, false).unwrap();
+                read.finish_read().unwrap();
+                read
+            });
+            cms::with_active(std::sync::Arc::clone(&converts), || {
+                with_image_room(1, || read.finish_read()).unwrap();
+                open_read(&mut s, read).unwrap()
+            })
+        };
+        let warnings = r["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "placing {placing}: {warnings:?}");
+        assert!(warnings[0].as_str().unwrap().contains("did not change the image"), "placing {placing}: {warnings:?}");
+        let d = &s.doc().unwrap().doc;
+        let mut shown = vec![];
+        d.walk(|n| {
+            if let NodeKind::Image(im) = &n.kind {
+                shown.push((n.extras().embedded_profile, d.images[&im.key].cmyk_icc_profile().as_deref() == Some(&profile[..])));
+            }
+        });
+        assert_eq!(shown, [(true, true); 2], "placing {placing}");
+    }
+}
+
+/// Under Convert to Working Space, CMYK layers whose profile has nothing to convert with keep their
+/// inks, opened and placed, and one warning says so for all of them.
+#[test]
+fn cmyk_layers_whose_profile_converts_nothing_are_warned_of_once() {
+    use vectorcraft_color::cms;
+    // The header of a CMYK profile, with no tags.
+    let mut empty = vec![0u8; 400];
+    for (at, bytes) in [(0, &400u32.to_be_bytes()), (8, &[4, 0, 0, 0]), (12, b"prtr"), (16, b"CMYK"), (20, b"Lab "), (36, b"acsp")] {
+        empty[at..at + 4].copy_from_slice(bytes);
+    }
+    assert!(!cms::IccProfile::from_bytes(None, &empty).unwrap().usable());
+    let ink = |name, x| L { inks: Some([191, 127, 63, 223]), ..layer(name, [0, x, 2, x + 2], [0, 0, 0, 255]) };
+    let f = cmyk_file(4, 4, &[ink("Left", 0), ink("Right", 2)], 8, &image_resource(&empty));
+    let settings = cms::ColorSettings { cmyk_policy: cms::Policy::Convert, ..Default::default() };
+    let active = std::sync::Arc::new(cms::Cms::new(&settings).unwrap());
+    let opened = cms::with_active(std::sync::Arc::clone(&active), || open(&f, json!({"layers": true})).1);
+    let placed = cms::with_active(active, || place(&f, json!({"layers": true})).1.unwrap());
+    for (how, r) in [("opened", opened), ("placed", placed)] {
+        let warnings = r["warnings"].as_array().unwrap();
+        assert_eq!(warnings.len(), 1, "{how}: {warnings:?}");
+        assert!(warnings[0].as_str().unwrap().contains("did not change the image"), "{how}: {warnings:?}");
+    }
+}
+
 /// Opened with its layers, a file's opaque CMYK layers follow Color Settings' CMYK policy too, with
 /// one warning that says what became of their profile, and the document opens with unsaved changes.
 #[test]

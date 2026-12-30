@@ -932,12 +932,13 @@ fn a_key_color_in_srgb_is_read_in_the_numbers_of_a_tagged_image() {
 #[test]
 fn a_gray_conversion_maps_the_key_color_through_the_image_profile() {
     for (command, params) in [("edit.colors.toGrayscale", json!({})), ("edit.colors.toIndexed", json!({"reduction": "gray", "dither": "none"}))] {
+        // Both color spaces hold this color, so nothing of its lightness is clipped.
         let gray = |icc: Option<Vec<u8>>| {
-            let mut img = craft_image_codecs::decode(&png(on_color([20, 200, 60]))).unwrap();
+            let mut img = craft_image_codecs::decode(&png(on_color([180, 120, 60]))).unwrap();
             img.icc = icc;
             let file = craft_image_codecs::encode(&img, craft_image_codecs::Format::Png, &craft_image_codecs::EncodeOptions::default()).unwrap();
             let (mut s, id) = open(&file);
-            s.execute(COLOR_MASK, &json!({"background": "colors", "colors": "#14c83c", "tolerance": 0, "softness": 0})).unwrap();
+            s.execute(COLOR_MASK, &json!({"background": "colors", "colors": "#b4783c", "tolerance": 0, "softness": 0})).unwrap();
             s.execute(command, &params).unwrap();
             let d = doc(&s);
             let [r, g, b, _] = own_pixel(d, id, 1, 1);

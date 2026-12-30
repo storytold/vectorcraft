@@ -880,6 +880,48 @@ fn map_of(d: &Document, s: &Selection) -> BuilderMap {
     BuilderMap::new(d, &sorted_roots(d, &s.objects), true, true).0
 }
 
+/// A map of closed paths holds the sweep it was made from, whichever constructor makes it, and
+/// merges its regions the same after it lets go of the sweep. An open path leaves the map without one.
+#[test]
+fn shape_builder_map_holds_the_sweep_its_merges_take() {
+    let square = |x: f64, key| po::Shape::new(shapes::rectangle(Rect::new(x, 0.0, x + 100.0, 100.0)), FillRule::NonZero, key);
+    let squares = [square(0.0, 0), square(50.0, 1)];
+    for mut map in [BuilderMap::of_shapes(squares.to_vec(), true, 0.0), BuilderMap::checked(squares.to_vec(), true, 0.0)] {
+        assert!(map.holds_sweep());
+        let touched = map.merge_touched(&[Point::new(25.0, 50.0), Point::new(75.0, 50.0)], None, None);
+        let inputs: Vec<MergeInput> = squares.iter().map(|s| MergeInput { outline: Some(s.path.clone()), fill_closes: true }).collect();
+        let merged = merge_geometry(&map, &touched, 0.0, &inputs);
+        assert_eq!(merged.union.bounds(), Some(Rect::new(0.0, 0.0, 100.0, 100.0)));
+        map.release_sweep();
+        assert!(!map.holds_sweep());
+        assert_eq!(merge_geometry(&map, &touched, 0.0, &inputs), merged);
+    }
+    let line = PathData::single(SubPath::polyline(&[Point::new(-10.0, 50.0), Point::new(160.0, 50.0)], false));
+    let cut = [square(0.0, 0), po::Shape::new(line, FillRule::NonZero, 1)];
+    let map = BuilderMap::of_shapes(cut.to_vec(), true, 0.0);
+    assert_eq!(map.regions.len(), 2);
+    assert!(!map.holds_sweep());
+}
+
+/// An option that puts the tool's map away takes its sweep too, unless a merge still has the map.
+#[test]
+fn shape_builder_option_releases_the_sweep_of_the_old_map() {
+    let (d, a, b) = two_rects();
+    let mut s = Selection::default();
+    s.set([a, b]);
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = ShapeBuilderTool::default();
+    for shared in [false, true] {
+        t.pointer(&cx, &ev(PointerKind::Move, 75.0, 50.0));
+        assert!(t.cache.built.map.holds_sweep());
+        let merge = shared.then(|| Arc::clone(&t.cache.built.map));
+        t.set_option("highlightFill", &json!(true));
+        assert_eq!(t.cache.built.map.holds_sweep(), shared);
+        drop(merge);
+    }
+}
+
 /// Each closed path a merge changes keeps its lines outside the merged region where its curves
 /// cross themselves, and gets no lines of the other paths: three rings of six looped curves, each
 /// turned from the last, where three clicks one after another each merge a region (#12847).
@@ -2804,6 +2846,47 @@ fn bucket_hover_ended_drops_the_swatch_preview_and_highlight() {
     assert!(ov.iter().any(|o| matches!(o, Overlay::Swatch { .. })) && ov.iter().any(|o| matches!(o, Overlay::Path { .. })), "{ov:?}");
     t.hover_ended(&cx);
     assert!(t.overlays(&cx).is_empty());
+}
+
+/// Zoomed out so far that 4 screen px are more than the 1000 pt the commands accept, the Shape
+/// Builder's split and erase clicks and the Live Paint Bucket's stroke clicks send 1000 pt.
+#[test]
+fn a_line_tolerance_stays_in_the_commands_range_at_the_smallest_zoom() {
+    let p = paint();
+    let click = |t: &mut dyn Tool, cx: &ToolContext, at: Point, mods: Mods| {
+        let mut acts = t.pointer(cx, &ev(PointerKind::Down, at.x, at.y).with_mods(mods));
+        acts.extend(t.pointer(cx, &ev(PointerKind::Up, at.x, at.y).with_mods(mods)));
+        acts.into_iter().find_map(|a| match a {
+            Action::Exec(id, v) | Action::Preview(id, v) => Some((id, v["tolerance"].clone())),
+            _ => None,
+        })
+    };
+    let (d, s) = corner_rects();
+    let mut far = cx(&d, &s, &p);
+    far.zoom = 0.001;
+    let mut t = ShapeBuilderTool::default();
+    t.set_option("clickStrokeSplitsPath", &json!(true));
+    let side = Point::new(0.0, 25.0);
+    let merge = Some(("shapeBuilder.merge".to_owned(), json!(1000.0)));
+    assert_eq!(click(&mut t, &far, side, Mods::default()), merge, "split");
+    assert_eq!(click(&mut t, &far, side, Mods { alt: true, ..Default::default() }), merge, "erase");
+
+    let (d, ..) = live_group_doc();
+    let s = Selection::default();
+    let mut far = cx(&d, &s, &p);
+    far.zoom = 0.001;
+    let mut t = LivePaintBucketTool::default();
+    t.set_option("paintFills", &json!(false));
+    t.set_option("paintStrokes", &json!(true));
+    let edge = Some(("livePaint.strokeEdge".to_owned(), json!(1000.0)));
+    assert_eq!(click(&mut t, &far, Point::new(1550.0, 25.0), Mods::default()), None);
+    assert_eq!(click(&mut t, &far, Point::new(50.0, 25.0), Mods::default()), edge);
+    let acts = t.pointer(&far, &ev(PointerKind::DoubleClick, 50.0, 25.0));
+    assert!(
+        matches!(&acts[..], [Action::Exec(id, v)] if id == "livePaint.strokeEdge"
+        && v["scope"] == json!("connected") && v["tolerance"] == json!(1000.0)),
+        "{acts:?}"
+    );
 }
 
 #[test]

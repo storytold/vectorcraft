@@ -386,6 +386,47 @@ fn a_clipped_rasterize_image_has_room_for_the_letters_on_its_own_pixels() {
     }
 }
 
+/// The clipping mask of an image with Type anti-aliasing ends where the image draws the bar, on whole
+/// pixels: for Object › Rasterize, with the image from the page corner and from half a point into the
+/// page, for Expand Appearance and for PDF export. The column that the bar covers a sixth of is in it.
+#[test]
+fn a_clipping_mask_shows_the_letters_that_the_rasterize_image_moves_to_whole_pixels() {
+    // On the pixels from 0, the bar at 10.5 is drawn at 11, up to 20 1/6. On those from 1/2, the bar at
+    // 10.25 is drawn at 10.5, up to 19 2/3.
+    let whole = json!({"ppi": 72, "antiAlias": "type", "background": "transparent", "clippingMask": true});
+    let mut part = whole.clone();
+    part["clipBounds"] = json!([0.5, 0, 60, 60]);
+    let effect = json!({"useDocumentResolution": false, "resolution": 72, "antiAlias": "type", "clippingMask": true});
+    let cases = [
+        ("Object > Rasterize", 10.5, &whole, 21, 20.0 + 1.0 / 6.0),
+        ("Object > Rasterize with clipBounds", 10.25, &part, 20, 19.0 + 2.0 / 3.0),
+        ("Expand Appearance", 10.5, &effect, 21, 20.0 + 1.0 / 6.0),
+        ("PDF export", 10.5, &effect, 21, 20.0 + 1.0 / 6.0),
+    ];
+    for (what, x, params, columns, right) in cases {
+        let (d, group) = barred_group(x);
+        let mut s = Session::new();
+        s.add_document(d, None);
+        let mut params = params.clone();
+        if what.starts_with("Object") {
+            params["ids"] = json!([group.0]);
+            s.execute("object.rasterize", &params).unwrap();
+        } else {
+            s.execute("effect.apply", &json!({"effect": "rasterize", "params": params, "ids": [group.0]})).unwrap();
+        }
+        if what == "Expand Appearance" {
+            s.execute("effect.expandAppearance", &json!({"ids": [group.0]})).unwrap();
+        }
+        let d = &s.doc().unwrap().doc;
+        let flat = if what == "PDF export" { crate::flatten_raster_effects(d).unwrap() } else { (**d).clone() };
+        let (width, _, _, png, clip) = rasterized(&flat, &flat.layers[0].children().unwrap()[0]);
+        assert_eq!(width, columns, "{what}: the image holds the bar");
+        assert!(end_of_bar(&png, columns).abs_diff(43) <= 4, "{what}: the bar covers a sixth of the last column");
+        let end = clip.unwrap().bounds().unwrap().x1;
+        assert!((end - right).abs() < 1e-3, "{what}: the clipping mask ends at {end}, the bar at {right}");
+    }
+}
+
 /// A bar below `clipBounds`, 30 pt or less than a point past its lower edge, adds no column.
 #[test]
 fn a_letter_below_the_clip_does_not_widen_the_rasterize_image() {
@@ -1886,6 +1927,295 @@ fn separations_keep_the_spot_ink_of_a_cut_mesh_with_its_own_blur() {
     n.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true });
     d.insert(d.default_layer(), usize::MAX, n).unwrap();
     check_cut_mesh_spot_plate(&d);
+}
+
+#[test]
+fn spot_preserving_raster_effects_carry_only_existing_mesh_ink_losses() {
+    use std::sync::Arc;
+
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::Effect;
+
+    for effect in ["blur.gaussian", "rasterize"] {
+        let (s, ink) = inked("cmyk", 100);
+        let mut d = Document::clone(&s.doc().unwrap().doc);
+        let mut noted = d.remove(ink).unwrap();
+        Arc::make_mut(&mut noted).extras_mut().mesh_ink_sources = Some(Arc::new(vec![(Color::BLACK, Some("Gold".into()))]));
+        let mesh = cut_spot_mesh(&mut d);
+        let mut group = vectorcraft_doc::Node::group(d.alloc_id(), vec![noted, Arc::new(mesh)]);
+        group.appearance.effects.push(Effect { id: effect.into(), params: json!({}), visible: true });
+        let id = group.id;
+        d.insert(d.default_layer(), 0, group).unwrap();
+
+        let flat = flat_for_print(&d, &json!({"mode": "separations"}));
+        let mut names = Vec::new();
+        flat.node(id).unwrap().walk(&mut |n| {
+            if let Some(sources) = &n.extras().mesh_ink_sources {
+                names.extend(sources.iter().filter_map(|(_, name)| name.clone()));
+            }
+        });
+        assert_eq!(names, ["Gold"], "{effect}");
+        assert!(plate_grays(&flat, "Mesh Gold", [(210, 80)])[0] < 80, "{effect}");
+    }
+}
+
+/// The grays at `points` of the plate of `ink` in separations of `d`.
+fn plate_grays<const N: usize>(d: &Document, ink: &str, points: [(u32, u32); N]) -> [u8; N] {
+    plate_grays_with(d, &json!({"mode": "separations"}), ink, points)
+}
+
+/// [`plate_grays`] of a job with the output settings `output`.
+fn plate_grays_with<const N: usize>(d: &Document, output: &Value, ink: &str, points: [(u32, u32); N]) -> [u8; N] {
+    let set: vectorcraft_pdf::PrintSettings = serde_json::from_value(json!({ "output": output })).unwrap();
+    let plate = vectorcraft_pdf::plate_document(d, &set, ink);
+    let page = vectorcraft_testkit::raster::render_region(&plate, craft_geom::Rect::new(0.0, 0.0, 300.0, 300.0), 1.0);
+    points.map(|(x, y)| page.over_white(x, y)[0])
+}
+
+/// Registration in an image of a raster effect prints on the plate of every ink, spot inks
+/// included, whether the image holds it alone or beside art in two spot inks, and a spot ink stays
+/// on its own plate.
+#[test]
+fn separations_print_registration_in_effect_images_on_every_plate() {
+    use vectorcraft_color::Paint;
+    for (effect, params) in [("blur.gaussian", json!({"radius": 3})), ("stylize.dropShadow", json!({}))] {
+        for grouped in [false, true] {
+            let (mut s, ink) = inked("cmyk", 100);
+            let square = |s: &mut Session, y: u32| id(&s.execute("shape.rectangle", &json!({"x": 170, "y": y, "width": 80, "height": 80})).unwrap());
+            let (gold, marks) = (square(&mut s, 40), square(&mut s, 160));
+            s.execute("paint.setStroke", &json!({"none": true, "ids": [gold.0, marks.0]})).unwrap();
+            s.execute("paint.setFill", &json!({"swatch": "Gold", "ids": [gold.0]})).unwrap();
+            s.edit("Fill with Registration", |d, _| {
+                d.node_mut(marks).unwrap().appearance.set_fill(Paint::registration());
+                Ok(())
+            })
+            .unwrap();
+            let target = if grouped {
+                s.execute("select.set", &json!({"ids": [ink.0, gold.0, marks.0]})).unwrap();
+                id(&s.execute("object.group", &json!({})).unwrap())
+            } else {
+                marks
+            };
+            s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [target.0]})).unwrap();
+            let flat = flat_for_print(&s.doc().unwrap().doc, &json!({"mode": "separations"}));
+            for name in ["Cyan", "Magenta", "Yellow", "Black", "Ink", "Gold"] {
+                let grays = plate_grays(&flat, name, [(100, 100), (210, 80), (210, 200)]);
+                let printed = grays.map(|g| g < 8);
+                assert_eq!(printed, [name == "Ink", name == "Gold", true], "{effect}, grouped {grouped}, {name}: {grays:?}");
+                assert_eq!(grays.map(|g| g > 247), printed.map(|solid| !solid), "{effect}, grouped {grouped}, {name}: {grays:?}");
+            }
+        }
+    }
+}
+
+/// Where the edge of a tint of Registration fades over a spot ink, each plate of the image has what
+/// the same art without the split into images prints.
+#[test]
+fn separations_fade_registration_over_a_spot_ink_without_printing_it_twice() {
+    use vectorcraft_color::{Color, Paint};
+    let (mut s, ink) = inked("cmyk", 50);
+    let over = id(&s.execute("shape.rectangle", &json!({"x": 80, "y": 80, "width": 40, "height": 40})).unwrap());
+    s.execute("paint.setStroke", &json!({"none": true, "ids": [over.0]})).unwrap();
+    s.edit("Fill with Registration", |d, _| {
+        let fill = Paint::Solid { color: Color::cmyk(0.5, 0.5, 0.5, 0.5), swatch: Some("[Registration]".into()), tint: 0.5 };
+        d.node_mut(over).unwrap().appearance.set_fill(fill);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [ink.0, over.0]})).unwrap();
+    let group = id(&s.execute("object.group", &json!({})).unwrap());
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"radius": 4}, "ids": [group.0]})).unwrap();
+    let flat = flat_for_print(&s.doc().unwrap().doc, &json!({"mode": "separations"}));
+    // Both squares print half of the ink, so the blurred edge between them does too.
+    let grays = plate_grays(&flat, "Ink", [(65, 100), (80, 100), (100, 100)]);
+    let half = grays.map(|g| g.abs_diff(grays[0]) <= 4 && (110..145).contains(&g));
+    assert_eq!(half, [true; 3], "{grays:?}");
+    let [outside, edge, center] = plate_grays(&flat, "Cyan", [(65, 100), (80, 100), (100, 100)]);
+    assert!(outside > 247 && (170..220).contains(&edge) && (110..145).contains(&center), "{outside}, {edge}, {center}");
+}
+
+#[test]
+fn a_lighter_overprinting_spot_leaves_registration_on_the_other_plates() {
+    use vectorcraft_color::{Color, Paint};
+
+    let (mut s, marks) = inked("cmyk", 25);
+    let over = id(&s.execute("shape.rectangle", &json!({"x": 80, "y": 80, "width": 40, "height": 40})).unwrap());
+    s.execute("paint.setStroke", &json!({"none": true, "ids": [over.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"swatch": "Ink", "tint": 25, "ids": [over.0]})).unwrap();
+    let gold = id(&s.execute("shape.rectangle", &json!({"x": 180, "y": 80, "width": 40, "height": 40})).unwrap());
+    s.execute("paint.setStroke", &json!({"none": true, "ids": [gold.0]})).unwrap();
+    s.execute("paint.setFill", &json!({"swatch": "Gold", "ids": [gold.0]})).unwrap();
+    s.execute("select.set", &json!({"ids": [over.0]})).unwrap();
+    s.execute("attributes.set", &json!({"overprintFill": true})).unwrap();
+    s.edit("Fill with Registration", |d, _| {
+        let paint = Paint::Solid { color: Color::cmyk(0.5, 0.5, 0.5, 0.5), swatch: Some("[Registration]".into()), tint: 0.5 };
+        d.node_mut(marks).unwrap().appearance.set_fill(paint);
+        Ok(())
+    })
+    .unwrap();
+    s.execute("select.set", &json!({"ids": [marks.0, over.0]})).unwrap();
+    let group = id(&s.execute("object.group", &json!({})).unwrap());
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"radius": 2}, "ids": [group.0]})).unwrap();
+    let flat = flat_for_print(&s.doc().unwrap().doc, &json!({"mode": "separations"}));
+    for preserve in [true, false] {
+        let set = serde_json::from_value(json!({"output": {"mode": "separations"}, "color": {"preserveNumbers": preserve}})).unwrap();
+        for name in ["Cyan", "Magenta", "Yellow", "Black", "Ink", "Gold"] {
+            let plate = vectorcraft_pdf::plate_document(&flat, &set, name);
+            let bounds = craft_geom::Rect::new(0.0, 0.0, 225.0, 130.0);
+            let page = vectorcraft_testkit::raster::render_region(&plate, bounds, 1.0);
+            let [outside, center, gold] = [65, 100, 200].map(|x| page.over_white(x, 100)[0]);
+            assert!((110..145).contains(&outside), "{name}: {outside}");
+            if name == "Ink" {
+                assert!((175..210).contains(&center), "{name}: {center}");
+            } else {
+                assert!(outside.abs_diff(center) <= 5, "{name}: {outside}, {center}");
+            }
+            assert_eq!(gold < 8, name == "Gold", "{name}: {gold}");
+        }
+    }
+}
+
+/// A spot swatch with the name of a process ink prints its tint on that ink's plate from the image
+/// of a raster effect, whatever its display color. A job that converts the swatch to process prints
+/// that color instead. Both match the plates without the effect.
+#[test]
+fn separations_print_a_spot_swatch_named_cyan_in_an_effect_image_by_its_tint() {
+    use vectorcraft_color::{Color, Paint, Swatch};
+    let (mut s, r) = inked("cmyk", 100);
+    s.edit("Fill with a Spot Named Cyan", |d, _| {
+        let color = Color::cmyk(0.0, 1.0, 0.0, 0.0);
+        d.swatches.retain(|w| w.name != "Cyan");
+        d.swatches.push(Swatch { name: "Cyan".into(), paint: Paint::solid(color), global: true, spot: true });
+        let half = Paint::Solid { color: Color::cmyk(0.0, 0.5, 0.0, 0.0), swatch: Some("Cyan".into()), tint: 0.5 };
+        d.node_mut(r).unwrap().appearance.set_fill(half);
+        Ok(())
+    })
+    .unwrap();
+    let plain = Document::clone(&s.doc().unwrap().doc);
+    s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"radius": 3}, "ids": [r.0]})).unwrap();
+    let blurred = &s.doc().unwrap().doc;
+    let inks = ["Cyan", "Magenta", "Yellow", "Black", "Ink"];
+    for (output, printed) in [
+        (json!({"mode": "separations"}), "Cyan"),
+        (json!({"mode": "separations", "spotsToProcess": true}), "Magenta"),
+        (json!({"mode": "separations", "inks": [{"name": "Cyan", "convertToProcess": true}]}), "Magenta"),
+    ] {
+        let plates = |d: &Document| inks.map(|ink| plate_grays_with(d, &output, ink, [(100, 100)])[0]);
+        let (live, got) = (plates(&plain), plates(&flat_for_print(blurred, &output)));
+        assert_eq!(got.map(|g| (110..145).contains(&g)), inks.map(|ink| ink == printed), "{output}: {got:?}");
+        assert_eq!(got.map(|g| g > 247), inks.map(|ink| ink != printed), "{output}: {got:?}");
+        let most = got.iter().zip(live).map(|(a, b)| a.abs_diff(b)).max();
+        assert!(most <= Some(4), "{output}: {got:?}, not {live:?}");
+    }
+}
+
+/// A gradient from a spot swatch named Cyan or from Registration to process cyan prints solid cyan
+/// all along it in the image of a raster effect, without a light band between the two.
+#[test]
+fn separations_print_no_light_band_where_a_process_plate_ink_fades_into_process_cyan() {
+    use vectorcraft_color::{Color, GradientPaint, GradientStop, Paint, Swatch};
+    let cyan = Color::cmyk(1.0, 0.0, 0.0, 0.0);
+    for (name, color) in [("Cyan", cyan), ("[Registration]", Color::cmyk(1.0, 1.0, 1.0, 1.0))] {
+        let (mut s, r) = inked("cmyk", 100);
+        s.edit("Fill with a Gradient", |d, _| {
+            d.swatches.retain(|w| w.name != "Cyan");
+            d.swatches.push(Swatch { name: "Cyan".into(), paint: Paint::solid(cyan), global: true, spot: true });
+            let mut fill = GradientPaint::new(Default::default());
+            let linked = GradientStop { swatch: Some(name.into()), ..GradientStop::new(0.0, color) };
+            fill.gradient.stops = vec![linked, GradientStop::new(1.0, cyan)];
+            d.node_mut(r).unwrap().appearance.set_fill(Paint::Gradient(Box::new(fill)));
+            Ok(())
+        })
+        .unwrap();
+        s.execute("effect.apply", &json!({"effect": "blur.gaussian", "params": {"radius": 1}, "ids": [r.0]})).unwrap();
+        let flat = flat_for_print(&s.doc().unwrap().doc, &json!({"mode": "separations"}));
+        let [start, quarter, middle, end] = plate_grays(&flat, "Cyan", [(56, 100), (75, 100), (100, 100), (144, 100)]);
+        assert!(start < 40, "{name}: {start}");
+        assert!(quarter <= start.max(end) + 6 && middle <= start.max(end) + 6, "{name}: {start}, {quarter}, {middle}, {end}");
+    }
+}
+
+/// A blur in linear light makes one process image of a cut mesh, and separations warn once that the
+/// spot ink of its pieces is lost.
+#[test]
+fn separations_warn_about_a_cut_mesh_in_a_process_image() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 400, "height": 200, "colorMode": "cmyk"})).unwrap();
+    s.edit("Add Mesh", |d, _| {
+        let mut n = cut_spot_mesh(d);
+        let params = json!({"radius": 2, "linear": true});
+        n.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params, visible: true });
+        d.insert(d.default_layer(), usize::MAX, n).unwrap();
+        Ok(())
+    })
+    .unwrap();
+    for mode in ["separations", "inRipSeparations"] {
+        let out = s.execute("file.print", &json!({"format": "pdf", "settings": {"output": {"mode": mode}}})).unwrap();
+        let warning = "expanded gradient meshes that mix a spot color with other colors are exported without the spot ink there";
+        let warned = out["warnings"].as_array().unwrap().iter().filter(|w| *w == warning).count();
+        assert_eq!(warned, 1, "{mode}: {}", out["warnings"]);
+    }
+}
+
+/// In-RIP Separations of a cut mesh beside the image of a raster effect warn once that its pieces
+/// lose the spot ink, and the image of a mesh's own blur has the ink.
+#[test]
+fn in_rip_separations_of_a_cut_mesh_beside_a_raster_effect_warn_about_its_ink() {
+    for (format, warning) in [
+        ("pdf", "expanded gradient meshes that mix a spot color with other colors are exported without the spot ink there"),
+        ("postscript", "gradient meshes that mix a spot color with other colors are written without the spot ink there"),
+    ] {
+        for blurred in [false, true] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 400, "height": 200, "colorMode": "cmyk"})).unwrap();
+            shadowed(&mut s);
+            s.edit("Add Mesh", |d, _| {
+                let mut n = cut_spot_mesh(d);
+                if blurred {
+                    n.appearance.effects.push(vectorcraft_doc::Effect { id: "blur.gaussian".into(), params: json!({"radius": 2}), visible: true });
+                }
+                d.insert(d.default_layer(), usize::MAX, n).unwrap();
+                Ok(())
+            })
+            .unwrap();
+            let settings = json!({"output": {"mode": "inRipSeparations"}});
+            let out = s.execute("file.print", &json!({"format": format, "settings": settings})).unwrap();
+            let warned = out["warnings"].as_array().unwrap().iter().filter(|w| *w == warning).count();
+            assert_eq!(warned, usize::from(!blurred), "{format}, blurred {blurred}: {}", out["warnings"]);
+            let flat = flat_for_print(&s.doc().unwrap().doc, &settings["output"]);
+            let mut inks = 0;
+            flat.layers[0].walk(&mut |n| {
+                let ink = n.extras().colorize.as_deref();
+                inks += usize::from(matches!(ink, Some(vectorcraft_color::Paint::Solid { swatch: Some(name), .. }) if name == "Mesh Gold"));
+            });
+            assert_eq!(inks, usize::from(blurred), "{format}, blurred {blurred}: images in the spot ink");
+        }
+    }
+}
+
+/// Without a spot ink in an RGB document, Registration in the image of a raster effect prints its
+/// tint on each process plate, and not the inks that its black converts to.
+#[test]
+fn separations_of_an_rgb_document_print_registration_in_an_effect_image_by_its_tint() {
+    use vectorcraft_color::{Color, Paint};
+    for effect in ["blur.gaussian", "rasterize"] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 300, "height": 300, "colorMode": "rgb"})).unwrap();
+        let mark = id(&s.execute("shape.rectangle", &json!({"x": 50, "y": 50, "width": 100, "height": 100})).unwrap());
+        s.execute("paint.setStroke", &json!({"none": true, "ids": [mark.0]})).unwrap();
+        s.edit("Fill with Registration", |d, _| {
+            let fill = Paint::Solid { color: Color::rgb(0.5, 0.5, 0.5), swatch: Some("[Registration]".into()), tint: 0.5 };
+            d.node_mut(mark).unwrap().appearance.set_fill(fill);
+            Ok(())
+        })
+        .unwrap();
+        s.execute("effect.apply", &json!({"effect": effect, "params": {}, "ids": [mark.0]})).unwrap();
+        let flat = flat_for_print(&s.doc().unwrap().doc, &json!({"mode": "separations"}));
+        for name in ["Cyan", "Magenta", "Yellow", "Black"] {
+            let [mark, paper] = plate_grays(&flat, name, [(100, 100), (250, 250)]);
+            assert!((120..136).contains(&mark) && paper > 247, "{effect}, {name}: {mark}, {paper}");
+        }
+    }
 }
 
 /// A glow blends with the ink on the ink's plate as Normal does, and with the process colors in

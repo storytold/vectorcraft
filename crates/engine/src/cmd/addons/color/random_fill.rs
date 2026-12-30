@@ -70,12 +70,12 @@ fn scheme(s: &Session, p: &Value) -> Result<Scheme> {
     }
     let swatch = text_param(p, "swatch", C)?.ok_or_else(|| bad(C, "scheme tint needs a `swatch`: a global or spot color swatch"))?;
     let d = &s.doc()?.doc;
-    swatch_solid(d, swatch, Some(1.0)).map_err(|e| bad(C, e))?;
     if let Some((base, _)) = d.swatch_link(swatch)
         && d.tint_paint(&base, 1.0).is_none()
     {
         return Err(bad(C, format!("`{swatch}` needs a global or spot base swatch `{base}`")));
     }
+    swatch_solid(d, swatch, Some(1.0)).map_err(|e| bad(C, e))?;
     Ok(Scheme::Tint(swatch.to_string(), min, max))
 }
 
@@ -214,7 +214,9 @@ pub(super) fn run(s: &mut Session, p: &Value) -> Result<Value> {
             let mut count = 0;
             for id in &targets {
                 let paint = match &scheme {
-                    Scheme::Color => Paint::solid(Color::rgb(rng.range(0.0, 1.0), rng.range(0.0, 1.0), rng.range(0.0, 1.0)).in_model(model)),
+                    Scheme::Color => {
+                        Paint::solid(Color::rgb(rng.range(0.0, 1.0), rng.range(0.0, 1.0), rng.range(0.0, 1.0)).in_model_separated(model))
+                    }
                     Scheme::Tint(swatch, lo, hi) => swatch_solid(d, swatch, Some(rng.range(*lo, *hi))).map_err(|e| bad(C, e))?,
                     Scheme::Gray(lo, hi) => Paint::solid(Color::gray(rng.range(*lo, *hi))),
                 };

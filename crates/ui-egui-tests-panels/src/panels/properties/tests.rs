@@ -757,6 +757,19 @@ fn edit_artboards_shows_the_preset_and_flips_the_orientation() {
     assert!(panel.shows("Custom"));
 }
 
+/// The other orientation turns an artboard with a side below 1 pt into one with a side of 1 pt.
+#[test]
+fn edit_artboards_orientation_gives_a_short_side_one_point() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 100})).unwrap();
+    std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc).artboards[0].rect = craft_geom::Rect::new(0.0, 0.0, 0.5, 40.0);
+    app.select_tool("artboard");
+    let mut panel = Panel::new(app, show);
+    panel.click("Landscape");
+    let rect = panel.app().session.active().unwrap().doc.artboards[0].rect;
+    assert_eq!((rect.width(), rect.height()), (40.0, 1.0));
+}
+
 /// #1482: with Artboards 1 and 3 selected, Portrait swaps the width and height of both in one
 /// undo step, each keeping its top-left corner; Artboard 2 stays landscape. An artboard already
 /// in that orientation keeps its size.

@@ -9,7 +9,8 @@ use vectorcraft_doc::{Effect, Knockout};
 use vectorcraft_render::effects::{builds_solid, settle_object_pieces, take_group_effects};
 
 use super::super::expand::{
-    PaintScope, before_steps, discard_own_paint, drop_unused_paint, paints_around_effects, paints_effects_under, refuse_painted,
+    LEFT_AS_THEY_ARE, PaintScope, before_expanding, before_steps, discard_own_paint, drop_unused_paint, paints_around_effects, paints_effects_under,
+    refuse_painted, report_left_because,
 };
 use super::super::flatten::in_clipping_path;
 use super::super::intertwine::marks_around;
@@ -349,7 +350,7 @@ pub(super) fn spine_move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = MOVE_SPINE_ANCHOR;
     let index = index_param(p, "anchor", C)?;
     let q = finite_point(p, C)?;
-    let handle = match str_param(p, "handle") {
+    let handle = match crate::cmd::recorded_text(p, "handle", C)? {
         None => None,
         Some("out") => Some(true),
         Some("in") => Some(false),
@@ -557,7 +558,8 @@ pub(super) fn spine_convert_anchor(s: &mut Session, p: &Value) -> Result<Value> 
 pub(super) fn spine_reshape_segment(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.blend.spine.reshapeSegment";
     let seg = index_param(p, "segment", C)?;
-    let t = number_or(p, "t", 0.5, C)?.clamp(0.05, 0.95);
+    // A point too near an end of the segment can't bend it, so the bend is at 0.05 to 0.95.
+    let t = crate::cmd::number_in(p, "t", 0.5, (0.0, 1.0), C)?.clamp(0.05, 0.95);
     let dv = Vec2::new(number_or(p, "dx", 0.0, C)?, number_or(p, "dy", 0.0, C)?);
     if !(t.is_finite() && dv.x.is_finite() && dv.y.is_finite() && dv.hypot() < 1e9) {
         return Err(bad(C, "t, dx and dy must be finite"));
@@ -918,14 +920,17 @@ pub(super) fn blend_create_spine(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn blend_expand(s: &mut Session, _: &Value) -> Result<Value> {
     let blends = selected_of(s, is_blend);
-    let ids = s.edit("Expand Blend", |d, sel| {
-        for b in &blends {
+    let (ids, left) = s.edit("Expand Blend", |d, sel| {
+        let (ids, left) = before_expanding(d, &blends)?;
+        for b in &ids {
             expand_blend(d, *b)?;
         }
-        sel.set(blends.iter().copied());
-        Ok(blends.clone())
+        sel.set(ids.iter().copied());
+        Ok((ids, left))
     })?;
-    Ok(ids_json(&ids))
+    let mut reply = ids_json(&ids);
+    report_left_because(&mut reply, &left, LEFT_AS_THEY_ARE);
+    Ok(reply)
 }
 
 /// Replace blend `id` by a group of its keys and steps in place, keeping its id, name, visibility, lock,
@@ -992,8 +997,9 @@ pub(crate) const TOO_MANY_BLEND_OBJECTS: &str = "Expand: the blends would make t
 /// The paint of the keys is available for interpolation.
 /// Those in `kept` stay blends. In the art of the others, a group's own paint becomes art where it would
 /// lose the effects of a live object in it, and what has to stay live does ([`before_steps`]).
-/// Without `kept`, both are errors: when a blend's effects can read its own paint, and when a group's own paint
-/// would lose the effects of what a blend in it holds ([`paints_around_effects`]).
+/// Without `kept`, both are errors for a blend that shows: when the faces of a 3D effect can follow its own
+/// paint, and when a group's own paint would lose the effects of what a blend in it holds
+/// ([`paints_around_effects`]).
 /// All of them share the generation budget `left`, which the objects they make are taken from. Building the solids
 /// of their 3D effects, to settle their groups ([`settle_object_pieces`]), takes nothing from it.
 pub(crate) fn expand_blends(
@@ -1102,11 +1108,11 @@ fn expand_blend_tree(
     let in_steps;
     if is_blend(n) {
         if kept.is_none() {
-            discard_own_paint(n)?;
+            discard_own_paint(n, scope)?;
         }
         *n = blend_group(d, n);
         // The live objects in the steps become groups too, some before a group around them can paint.
-        refuse_painted(kept.is_none() && paints_around_effects(n, false))?;
+        refuse_painted(kept.is_none() && scope.shows(n) && paints_around_effects(n, false))?;
         if kept.is_some() {
             in_steps = before_steps(d, n, scope);
             kept = Some(&in_steps);

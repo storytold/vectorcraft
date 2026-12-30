@@ -286,6 +286,569 @@ fn pdf_resolution_cap_names_the_object_whose_moved_image_has_a_shadow() {
     assert!(capped[0].contains(&format!("object {} (Long strip):", id.0)), "{:?}", r.warnings);
 }
 
+/// How the art of a page uses the symbol or pattern `Strip` ([`strip_is_named`]).
+#[derive(Clone, Copy, Debug)]
+enum Use {
+    Nothing,
+    Shown,
+    HiddenObject,
+    /// Through a symbol that nothing uses.
+    UnusedSymbol,
+    /// Through a symbol that the page shows.
+    ShownSymbol,
+    /// Through a hidden member of a symbol that the page shows.
+    HiddenMember,
+    DisabledMask,
+    EnabledMask,
+    /// By a hidden member of the art of an enabled mask.
+    HiddenInMask,
+    /// On a layer that does not print.
+    NonPrintingLayer,
+    /// On a surface of a 3D effect.
+    Mapping,
+    /// On a surface of a 3D effect that is turned off.
+    DisabledMapping,
+    /// On a surface inside a group at zero opacity.
+    TransparentMapping,
+    /// By an object that a blur makes into one image.
+    Blurred,
+    /// By an object with a drop shadow.
+    Shadowed,
+    /// By an object with a drop shadow in a group at zero opacity.
+    TransparentShadowed,
+    /// By an object on an artboard that is not exported.
+    OtherArtboard,
+    /// By an object with a drop shadow on an artboard that is not exported.
+    OtherArtboardShadowed,
+    /// By the brush that a stroke draws with.
+    Brush,
+    /// By nothing, while a brush of the same name that no stroke draws with is in the document.
+    BrushName,
+}
+
+/// A document with two artboards one below the other, whose raster effects are at 2400 ppi.
+fn two_wide_artboards() -> Document {
+    let mut d = Document::new(1300.0, 100.0);
+    d.raster_effects_ppi = 2400.0;
+    let second = vectorcraft_doc::Artboard { id: 2, rect: Rect::new(0.0, 200.0, 1300.0, 300.0), ..d.artboards[0].clone() };
+    d.artboards.push(second);
+    d
+}
+
+/// Whether the PDF export of `artboards` of `d` names each of `objects` in its warnings about reduced
+/// images.
+fn capped_objects<const N: usize>(d: &Document, artboards: &[usize], objects: [vectorcraft_doc::NodeId; N]) -> [bool; N] {
+    let settings = vectorcraft_pdf::PdfSettings { include_non_printing: false, create_layers: false, ..Default::default() };
+    let opts = vectorcraft_pdf::PdfOptions { settings, artboards: Some(artboards.to_vec()), ..Default::default() };
+    let r = crate::cmd::rasterfx::export_pdf_with_report(d, &opts).unwrap();
+    objects.map(|id| r.warnings.iter().any(|w| w.starts_with(&format!("raster effects on object {}:", id.0))))
+}
+
+/// Whether the PDF export of the first artboard names a strip with `strip_effects`, too long for one
+/// image at this resolution, in its warnings about reduced images. The strip is the art of a symbol, or
+/// the tile of a pattern.
+fn strip_is_named(pattern: bool, used: Use, strip_effects: Vec<Effect>) -> bool {
+    use vectorcraft_doc::{OpacityMask, PatternDef, Symbol};
+
+    let mut d = two_wide_artboards();
+    let mut strip = rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::BLACK);
+    let id = strip.id;
+    strip.appearance.effects = strip_effects;
+    let mut user = if pattern {
+        let tile = Rect::new(0.0, 0.0, 1300.0, 100.0);
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Strip", vec![Arc::new(strip)]) });
+        let paint = Paint::Pattern { pattern: "Strip".into(), xf: Affine::IDENTITY };
+        Node::path(d.alloc_id(), shapes::rectangle(tile), Appearance::basic(paint, Paint::None, 0.0))
+    } else {
+        d.symbols.push(Symbol { name: "Strip".into(), art: Arc::new(strip), dynamic: false });
+        Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Strip".into(), xf: Affine::IDENTITY })
+    };
+    match used {
+        Use::Nothing => {}
+        Use::Shown => add(&mut d, user),
+        Use::HiddenObject => {
+            user.visible = false;
+            add(&mut d, user);
+        }
+        Use::UnusedSymbol | Use::ShownSymbol | Use::HiddenMember => {
+            user.visible = !matches!(used, Use::HiddenMember);
+            let art = Node::group(d.alloc_id(), vec![Arc::new(user)]);
+            d.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(art), dynamic: false });
+            if !matches!(used, Use::UnusedSymbol) {
+                let outer = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: Affine::IDENTITY });
+                add(&mut d, outer);
+            }
+        }
+        Use::NonPrintingLayer => {
+            let mut layer = Node::layer(d.alloc_id(), "Notes", vectorcraft_doc::LayerColor::Preset(0));
+            if let NodeKind::Layer { children, printable, .. } = &mut layer.kind {
+                *printable = false;
+                children.push(Arc::new(user));
+            }
+            d.layers.push(Arc::new(layer));
+        }
+        Use::Mapping | Use::DisabledMapping | Use::TransparentMapping => {
+            let mut solid = rect(&mut d, Rect::new(60.0, 60.0, 80.0, 80.0), Color::BLACK);
+            let params = json!({"graphics": [{"symbol": "Strip", "face": "front"}]});
+            let visible = !matches!(used, Use::DisabledMapping);
+            solid.appearance.effects.push(Effect { id: effects::EXTRUDE.into(), params, visible });
+            if matches!(used, Use::TransparentMapping) {
+                solid = Node::group(d.alloc_id(), vec![Arc::new(solid)]);
+                solid.opacity = 0.0;
+            }
+            add(&mut d, solid);
+        }
+        Use::DisabledMask | Use::EnabledMask | Use::HiddenInMask => {
+            user.visible = !matches!(used, Use::HiddenInMask);
+            let mut mask = OpacityMask::new(Node::group(d.alloc_id(), vec![Arc::new(user)]), true);
+            mask.disabled = matches!(used, Use::DisabledMask);
+            let mut masked = rect(&mut d, Rect::new(0.0, 0.0, 1300.0, 100.0), Color::BLACK);
+            masked.extras_mut().mask = Some(Box::new(mask));
+            add(&mut d, masked);
+        }
+        Use::Blurred => add(&mut d, with(user, hard_blur())),
+        Use::Shadowed => add(&mut d, with(user, shadow())),
+        Use::TransparentShadowed => {
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(with(user, shadow()))]);
+            group.opacity = 0.0;
+            add(&mut d, group);
+        }
+        Use::OtherArtboard | Use::OtherArtboardShadowed => {
+            user.transform(Affine::translate((0.0, 200.0)), false);
+            if matches!(used, Use::OtherArtboardShadowed) {
+                user = with(user, shadow());
+            }
+            add(&mut d, user);
+        }
+        Use::Brush => {
+            let line = brushed_line(&mut d, user);
+            add(&mut d, line);
+        }
+        Use::BrushName => {
+            d.unknown.insert("brushes".into(), json!([{"name": "Strip"}]));
+        }
+    }
+    // An object beside it keeps the page from being empty.
+    let beside = rect(&mut d, Rect::new(20.0, 60.0, 40.0, 80.0), Color::BLACK);
+    add(&mut d, beside);
+    capped_objects(&d, &[0], [id]) == [true]
+}
+
+/// A blur that leaves the edges hard and still makes an image.
+fn hard_blur() -> Effect {
+    Effect { params: json!({"radius": 0.0}), ..blur() }
+}
+
+/// A Rasterize effect and a Transform effect that moves its image, which is made before other images.
+fn moved_image() -> Vec<Effect> {
+    vec![
+        Effect { id: effects::RASTERIZE.into(), params: json!({}), visible: true },
+        Effect { id: "distort.transform".into(), params: json!({"moveV": 10}), visible: true },
+    ]
+}
+
+/// A line for `d` whose stroke draws with a scatter brush of `art`, the only brush of `d`.
+fn brushed_line(d: &mut Document, art: Node) -> Node {
+    use vectorcraft_brush::{Brush, BrushKind, Scatter};
+
+    let scatter = Scatter { art, ..Default::default() };
+    vectorcraft_brush::store(d, &[Brush { name: "Strips".into(), kind: BrushKind::Scatter(scatter) }]);
+    let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+    look.stroke_mut().unwrap().brush = Some("Strips".into());
+    Node::path(d.alloc_id(), shapes::line((100.0, 50.0).into(), (300.0, 50.0).into()), look)
+}
+
+/// The warnings about reduced images name the art of a symbol or pattern only when the file shows its
+/// image, directly or through a symbol or an enabled opacity mask.
+#[test]
+fn pdf_resolution_cap_names_only_the_symbols_and_patterns_the_pages_use() {
+    let cases = [
+        (Use::Nothing, false),
+        (Use::Shown, true),
+        (Use::HiddenObject, false),
+        (Use::UnusedSymbol, false),
+        (Use::ShownSymbol, true),
+        (Use::HiddenMember, false),
+        (Use::DisabledMask, false),
+        (Use::EnabledMask, true),
+        (Use::HiddenInMask, false),
+        (Use::NonPrintingLayer, false),
+        (Use::OtherArtboard, false),
+        (Use::BrushName, false),
+    ];
+    for pattern in [false, true] {
+        for (used, named) in cases {
+            assert_eq!(strip_is_named(pattern, used, vec![hard_blur()]), named, "pattern {pattern}: {used:?}");
+        }
+    }
+}
+
+#[test]
+fn pdf_resolution_cap_names_a_blurred_strip_only_in_an_opaque_group() {
+    let mut d = two_wide_artboards();
+    let strip = rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::BLACK);
+    let id = strip.id;
+    let mut group = Node::group(d.alloc_id(), vec![Arc::new(with(strip, hard_blur()))]);
+    let beside = rect(&mut d, Rect::new(20.0, 60.0, 40.0, 80.0), Color::BLACK);
+    add(&mut d, beside);
+
+    for (opacity, named) in [(0.0, false), (1.0, true)] {
+        let mut d = d.clone();
+        group.opacity = opacity;
+        add(&mut d, group.clone());
+        assert_eq!(capped_objects(&d, &[0], [id]), [named], "group opacity {opacity}");
+    }
+}
+
+/// The warnings about reduced images name the objects on the exported artboards only.
+#[test]
+fn pdf_resolution_cap_names_only_the_objects_on_the_exported_artboards() {
+    for (in_mask, in_clip) in [(false, false), (true, false), (false, true)] {
+        let mut d = two_wide_artboards();
+        let shown = [20.0, 220.0].map(|y| {
+            let n = rect(&mut d, Rect::new(20.0, y, 1220.0, y + 2.0), Color::BLACK);
+            let id = n.id;
+            let mut shown = with(n, hard_blur());
+            if in_mask {
+                let mask = vectorcraft_doc::OpacityMask::new(shown, true);
+                shown = rect(&mut d, Rect::new(0.0, y - 10.0, 1300.0, y + 10.0), Color::BLACK);
+                shown.extras_mut().mask = Some(Box::new(mask));
+            }
+            (id, shown)
+        });
+        let strips = shown.each_ref().map(|(id, _)| *id);
+        if in_clip {
+            let clip = rect(&mut d, Rect::new(0.0, 0.0, 1300.0, 300.0), Color::BLACK);
+            let children = std::iter::once(Arc::new(clip)).chain(shown.map(|(_, n)| Arc::new(n))).collect();
+            let group = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+            add(&mut d, group);
+        } else {
+            for (_, n) in shown {
+                add(&mut d, n);
+            }
+        }
+        for (artboards, named) in [(vec![0], [true, false]), (vec![1], [false, true]), (vec![0, 1], [true, true])] {
+            assert_eq!(capped_objects(&d, &artboards, strips), named, "in a mask {in_mask}, in a clip {in_clip}, artboards {artboards:?}");
+        }
+    }
+}
+
+/// The art of one opacity mask can reach more than one artboard. The warnings name what the exported
+/// artboards show of it, of an object and of a clip group.
+#[test]
+fn pdf_resolution_cap_names_only_the_mask_art_on_the_exported_artboards() {
+    // A clip group is masked inside its clipping path only, here on the first artboard.
+    let first_only = [(vec![0], [true, false]), (vec![1], [false, false]), (vec![0, 1], [true, false])];
+    let each = [(vec![0], [true, false]), (vec![1], [false, true]), (vec![0, 1], [true, true])];
+    for (clip_bottom, cases) in [(None, &each), (Some(300.0), &each), (Some(100.0), &first_only)] {
+        let mut d = two_wide_artboards();
+        let strips = [20.0, 220.0].map(|y| with(rect(&mut d, Rect::new(20.0, y, 1220.0, y + 2.0), Color::BLACK), hard_blur()));
+        let ids = strips.each_ref().map(|n| n.id);
+        let mask = Node::group(d.alloc_id(), strips.into_iter().map(Arc::new).collect());
+        let mut masked = rect(&mut d, Rect::new(0.0, 0.0, 1300.0, 300.0), Color::BLACK);
+        if let Some(bottom) = clip_bottom {
+            let mut clip = rect(&mut d, Rect::new(0.0, 0.0, 1300.0, bottom), Color::BLACK);
+            clip.appearance = Appearance::basic(Paint::None, Paint::None, 0.0).into();
+            masked = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(masked)], clip: true });
+        }
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+        // The second artboard shows this object also when the clip group does not reach it.
+        let beside = rect(&mut d, Rect::new(20.0, 260.0, 40.0, 280.0), Color::BLACK);
+        add(&mut d, masked);
+        add(&mut d, beside);
+        for (artboards, named) in cases {
+            assert_eq!(capped_objects(&d, artboards, ids), *named, "clipped above {clip_bottom:?}, artboards {artboards:?}");
+        }
+    }
+}
+
+/// An instance of a dynamic symbol draws the symbol's art as the instance changes it. A pattern that
+/// each instance replaces is not in the file, and one that an instance paints with instead is.
+#[test]
+fn pdf_resolution_cap_names_only_the_patterns_that_changed_instances_draw() {
+    use vectorcraft_doc::{PatternDef, Symbol, SymbolOverride};
+
+    let black = || Paint::solid(Color::BLACK);
+    let strips = || Paint::Pattern { pattern: "Strip".into(), xf: Affine::IDENTITY };
+    // The fill of the symbol's art, those that its instances give it, whether another symbol holds them
+    // and whether they are visible.
+    for (own, changes, nested, visible, named) in [
+        (strips(), vec![Some(black())], false, true, false),
+        (strips(), vec![Some(black()), Some(black())], false, true, false),
+        (strips(), vec![Some(black()), None], false, true, true),
+        (black(), vec![Some(strips())], false, true, true),
+        (strips(), vec![Some(black())], true, true, false),
+        (black(), vec![Some(strips())], true, true, true),
+        (black(), vec![Some(strips())], false, false, false),
+    ] {
+        let mut d = two_wide_artboards();
+        let tile = Rect::new(0.0, 0.0, 1300.0, 100.0);
+        let strip = with(rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::BLACK), hard_blur());
+        let id = strip.id;
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Strip", vec![Arc::new(strip)]) });
+        let what = format!("{own:?}, changed to {changes:?}, nested {nested}, visible {visible}");
+        let art = Node::path(d.alloc_id(), shapes::rectangle(tile), Appearance::basic(own, Paint::None, 0.0));
+        d.symbols.push(Symbol { name: "Tiled".into(), art: Arc::new(art), dynamic: true });
+        for change in changes {
+            let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Tiled".into(), xf: Affine::IDENTITY });
+            if change.is_some() {
+                instance.extras_mut().symbol_overrides = vec![SymbolOverride { fill: change, ..Default::default() }];
+            }
+            if nested {
+                d.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(instance), dynamic: true });
+                instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: Affine::IDENTITY });
+                // The instance fades the whole art of its symbol, which holds the changed instance.
+                instance.extras_mut().symbol_overrides = vec![SymbolOverride { opacity: Some(0.5), ..Default::default() }];
+            }
+            instance.visible = visible;
+            add(&mut d, instance);
+        }
+        assert_eq!(capped_objects(&d, &[0], [id]), [named], "{what}");
+    }
+}
+
+/// Two symbols or two patterns can have one name. The first of them is the one drawn.
+#[test]
+fn pdf_resolution_cap_names_the_first_definition_of_a_name() {
+    use vectorcraft_doc::{PatternDef, Symbol};
+
+    for pattern in [false, true] {
+        for strip_first in [false, true] {
+            let mut d = two_wide_artboards();
+            let strip = with(rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::BLACK), hard_blur());
+            let id = strip.id;
+            let small = rect(&mut d, Rect::new(20.0, 20.0, 40.0, 40.0), Color::BLACK);
+            let tile = Rect::new(0.0, 0.0, 1300.0, 100.0);
+            for art in if strip_first { [strip, small] } else { [small, strip] } {
+                if pattern {
+                    d.patterns.push(PatternDef { tile, ..PatternDef::new("Art", vec![Arc::new(art)]) });
+                } else {
+                    d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: false });
+                }
+            }
+            let user = if pattern {
+                let paint = Paint::Pattern { pattern: "Art".into(), xf: Affine::IDENTITY };
+                Node::path(d.alloc_id(), shapes::rectangle(tile), Appearance::basic(paint, Paint::None, 0.0))
+            } else {
+                Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY })
+            };
+            add(&mut d, user);
+            assert_eq!(capped_objects(&d, &[0], [id]), [strip_first], "pattern {pattern}");
+        }
+    }
+}
+
+/// The image of a blurred symbol instance shows the symbol's live art, so the file does not hold the
+/// image of the symbol's own blur. It does show the image that a Transform effect in the symbol moves,
+/// which is made before the instance's.
+#[test]
+fn pdf_resolution_cap_names_a_symbols_image_that_a_blurred_instance_draws() {
+    assert!(!strip_is_named(false, Use::Blurred, vec![hard_blur()]));
+    assert!(strip_is_named(false, Use::Blurred, moved_image()));
+}
+
+/// A 3D effect shows the symbols on its surfaces, unless it is turned off or in a group at zero opacity.
+#[test]
+fn pdf_resolution_cap_names_a_symbol_that_a_drawn_3d_effect_maps() {
+    for (used, named) in [(Use::Mapping, true), (Use::DisabledMapping, false), (Use::TransparentMapping, false)] {
+        assert_eq!(strip_is_named(false, used, moved_image()), named, "{used:?}");
+    }
+}
+
+#[test]
+fn pdf_resolution_cap_names_the_symbols_and_patterns_in_the_brush_of_a_stroke() {
+    for pattern in [false, true] {
+        assert!(strip_is_named(pattern, Use::Brush, moved_image()), "pattern {pattern}");
+        assert!(!strip_is_named(pattern, Use::Nothing, moved_image()), "pattern {pattern}, without the stroke");
+    }
+}
+
+/// The shadow of a symbol instance makes the instance a group of the symbol's art, whose images count
+/// only when the exported artboard shows the instance.
+#[test]
+fn pdf_resolution_cap_names_the_art_of_a_shadowed_symbol_instance_only_on_the_exported_artboard() {
+    for (used, named) in [(Use::Shadowed, true), (Use::TransparentShadowed, false), (Use::OtherArtboardShadowed, false)] {
+        assert_eq!(strip_is_named(false, used, vec![hard_blur()]), named, "{used:?}");
+    }
+}
+
+/// The export leaves out what a clip group holds outside its clipping path.
+#[test]
+fn pdf_resolution_cap_names_only_the_strips_inside_the_clipping_path() {
+    for (bottom, named) in [(40.0, [true, false]), (100.0, [true, true])] {
+        let mut d = two_wide_artboards();
+        let strips = [20.0, 80.0].map(|y| with(rect(&mut d, Rect::new(20.0, y, 1220.0, y + 2.0), Color::BLACK), hard_blur()));
+        let ids = strips.each_ref().map(|n| n.id);
+        let clip = rect(&mut d, Rect::new(0.0, 0.0, 1300.0, bottom), Color::BLACK);
+        let children = std::iter::once(clip).chain(strips).map(Arc::new).collect();
+        let group = Node::new(d.alloc_id(), NodeKind::Group { children, clip: true });
+        add(&mut d, group);
+        assert_eq!(capped_objects(&d, &[0], ids), named, "a clipping path {bottom} pt high");
+    }
+}
+
+/// A clipping path's pattern counts on the artboard where the visible path paints.
+#[test]
+fn pdf_resolution_cap_names_the_pattern_of_a_clipping_path_only_when_the_path_is_visible() {
+    use vectorcraft_doc::PatternDef;
+
+    let moved = || Some(Effect { id: "distort.transform".into(), params: json!({"moveV": 200}), visible: true });
+    let emptied = Effect { id: "path.offsetPath".into(), params: json!({"offset": -60}), visible: true };
+    for (visible, effect, artboard, shown) in
+        [(true, None, 0, true), (false, None, 0, false), (true, moved(), 0, false), (true, moved(), 1, true), (true, Some(emptied), 0, false)]
+    {
+        let what = format!("a clipping path with {effect:?}, visible {visible}, on artboard {artboard}");
+        let mut d = two_wide_artboards();
+        let strip = with(rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::BLACK), hard_blur());
+        let id = strip.id;
+        let tile = Rect::new(0.0, 0.0, 1300.0, 100.0);
+        d.patterns.push(PatternDef { tile, ..PatternDef::new("Strip", vec![Arc::new(strip)]) });
+        let mut clip = rect(&mut d, tile, Color::BLACK);
+        let paint = Paint::Pattern { pattern: "Strip".into(), xf: Affine::IDENTITY };
+        clip.appearance = Appearance::basic(paint, Paint::None, 0.0).into();
+        clip.visible = visible;
+        clip.appearance.effects.extend(effect);
+        let member = rect(&mut d, Rect::new(20.0, 60.0, 40.0, 80.0), Color::BLACK);
+        let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(member)], clip: true });
+        add(&mut d, group);
+        assert_eq!(capped_objects(&d, &[artboard], [id]), [shown], "{what}");
+    }
+}
+
+/// An object that a Transform effect moves from one artboard to another shows on the second one only.
+#[test]
+fn pdf_resolution_cap_names_a_moved_object_only_on_the_artboard_it_moves_to() {
+    let rasterize = Effect { id: effects::RASTERIZE.into(), params: json!({}), visible: true };
+    let moved = Effect { id: "distort.transform".into(), params: json!({"moveV": 200}), visible: true };
+    for (what, own, around) in [
+        ("moved and blurred", vec![moved.clone(), hard_blur()], None),
+        ("moved as an image", vec![rasterize, moved.clone()], None),
+        ("in a moved group", vec![hard_blur()], Some(moved)),
+    ] {
+        let mut d = two_wide_artboards();
+        let mut strip = rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::BLACK);
+        strip.appearance.effects = own;
+        let id = strip.id;
+        let mut outer = id;
+        if let Some(moved) = around {
+            strip = with(Node::group(d.alloc_id(), vec![Arc::new(strip)]), moved);
+            outer = strip.id;
+        }
+        add(&mut d, strip);
+        // Each artboard shows an object of its own.
+        for y in [60.0, 260.0] {
+            let beside = rect(&mut d, Rect::new(20.0, y, 40.0, y + 20.0), Color::BLACK);
+            add(&mut d, beside);
+        }
+        // The image of a member can be named by the group that moves it.
+        let named = [0, 1].map(|artboard| capped_objects(&d, &[artboard], [id, outer]).contains(&true));
+        assert_eq!(named, [false, true], "{what}");
+    }
+}
+
+/// A clip group shows its members inside the outline its clipping path's effects produce, whether
+/// the clipping path is a path or a group. An empty outline shows no members, also not one that lies at
+/// the origin.
+#[test]
+fn pdf_resolution_cap_names_the_members_of_a_clip_group_only_inside_its_moved_clipping_path() {
+    for ((x, y), grouped, effect, params, shown) in [
+        ((20.0, 20.0), false, "distort.transform", json!({"moveV": 0}), [true, false]),
+        ((20.0, 20.0), false, "distort.transform", json!({"moveV": 200}), [false, false]),
+        ((20.0, 220.0), false, "distort.transform", json!({"moveV": 200}), [false, true]),
+        ((0.0, 0.0), false, "distort.transform", json!({"moveV": 0}), [true, false]),
+        ((0.0, 0.0), false, "path.offsetPath", json!({"offset": -60}), [false, false]),
+        ((20.0, 20.0), false, "path.offsetPath", json!({"offset": -60}), [false, false]),
+        ((20.0, 20.0), true, "distort.transform", json!({"moveV": 200}), [false, false]),
+        ((20.0, 220.0), true, "distort.transform", json!({"moveV": 200}), [false, true]),
+    ] {
+        let mut d = two_wide_artboards();
+        let mut clip = rect(&mut d, Rect::new(0.0, 0.0, 1300.0, 100.0), Color::BLACK);
+        if grouped {
+            clip = Node::group(d.alloc_id(), vec![Arc::new(clip)]);
+        }
+        clip.appearance.effects = vec![Effect { id: effect.into(), params: params.clone(), visible: true }];
+        let strip = with(rect(&mut d, Rect::new(x, y, x + 1200.0, y + 2.0), Color::BLACK), hard_blur());
+        let id = strip.id;
+        let group = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), Arc::new(strip)], clip: true });
+        add(&mut d, group);
+        for y in [60.0, 260.0] {
+            let beside = rect(&mut d, Rect::new(20.0, y, 40.0, y + 20.0), Color::BLACK);
+            add(&mut d, beside);
+        }
+        let named = [0, 1].map(|artboard| capped_objects(&d, &[artboard], [id]) == [true]);
+        assert_eq!(named, shown, "a strip at ({x}, {y}) pt and a clipping path with {effect} {params}, grouped {grouped}");
+    }
+}
+
+/// What draws the symbol of a placed file ([`placed_strip_is_named`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum PlacedUse {
+    /// An instance in the file.
+    Instance,
+    /// Nothing in the file.
+    Nothing,
+    /// A stroke in the file, with a brush of the file.
+    FileBrush,
+    /// A stroke of the document, with a brush whose art is the placed file.
+    DocumentBrush,
+}
+
+/// Whether the PDF export of a document that places a file named after `used` in `dir` names a strip in
+/// its warnings about reduced images. The strip is the art of a symbol of the file, and a Transform
+/// effect moves its image.
+fn placed_strip_is_named(dir: &crate::tests_links::Folder, used: PlacedUse) -> bool {
+    use crate::tests_links::{place, save, session};
+    use vectorcraft_doc::Symbol;
+
+    let mut inner = session();
+    let d = Arc::make_mut(&mut inner.doc_mut().unwrap().doc);
+    let mut strip = rect(d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::BLACK);
+    strip.name = Some("Long strip".into());
+    strip.appearance.effects = moved_image();
+    d.symbols.push(Symbol { name: "Strip".into(), art: Arc::new(strip), dynamic: false });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Strip".into(), xf: Affine::IDENTITY });
+    match used {
+        PlacedUse::Instance | PlacedUse::DocumentBrush => add(d, instance),
+        PlacedUse::Nothing => {}
+        PlacedUse::FileBrush => {
+            let line = brushed_line(d, instance);
+            add(d, line);
+        }
+    }
+    let beside = rect(d, Rect::new(20.0, 60.0, 40.0, 80.0), Color::BLACK);
+    add(d, beside);
+    let path = dir.file(&format!("{used:?}.vectorcraft"));
+    save(&mut inner, &path);
+
+    let mut s = session();
+    let placed = place(&mut s, &path);
+    let d = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    d.raster_effects_ppi = 2400.0;
+    if used == PlacedUse::DocumentBrush {
+        let art = Node::clone(&d.remove(placed).unwrap());
+        let line = brushed_line(d, art);
+        add(d, line);
+    }
+    // An image of the document that a Transform effect moves, too.
+    let mut moved = rect(d, Rect::new(20.0, 60.0, 40.0, 80.0), Color::BLACK);
+    moved.appearance.effects = moved_image();
+    add(d, moved);
+
+    let r = crate::cmd::rasterfx::export_pdf_with_report(d, &Default::default()).unwrap();
+    r.warnings.iter().any(|w| w.starts_with("raster effects on object ") && w.contains("(Long strip):"))
+}
+
+/// The symbols of a placed file count when its art draws them, also with a brush of the file, and when a
+/// brush of the document draws the file.
+#[test]
+fn pdf_resolution_cap_names_the_symbols_that_placed_files_and_brushes_draw() {
+    let dir = crate::tests_links::Folder::new("pdf-cap-placed-symbols");
+    let cases = [(PlacedUse::Instance, true), (PlacedUse::Nothing, false), (PlacedUse::FileBrush, true), (PlacedUse::DocumentBrush, true)];
+    for (used, named) in cases {
+        assert_eq!(placed_strip_is_named(&dir, used), named, "{used:?}");
+    }
+}
+
 #[test]
 fn pdf_resolution_cap_stays_quiet_when_small_effect_meets_requested_ppi() {
     let mut d = Document::new(50.0, 50.0);
