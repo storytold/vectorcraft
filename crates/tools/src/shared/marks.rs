@@ -5,8 +5,9 @@ use std::sync::Arc;
 
 use craft_geom::{BezPath, CubicBez, ParamCurve};
 use vectorcraft_doc::hit::AncestorClips;
-use vectorcraft_doc::{NodeId, SegmentRef};
+use vectorcraft_doc::{AnchorRef, NodeId, SegmentRef};
 
+use super::edges::under_anchor;
 use super::{curve_of, segments_with, shown_ranges, visible_split};
 use crate::direct::Masks;
 use crate::guides::HoverScope;
@@ -29,10 +30,18 @@ pub(crate) enum EdgePress {
     Edit,
 }
 
-/// The edges a press at the pointer acts on: one of a path, and those of other paths that lie on it. Found once for as
-/// long as the pointer stays on the edge and the document and its selection stay the same.
+/// What of a path the pointer is over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Under {
+    Edge(SegmentRef),
+    Anchor(AnchorRef),
+}
+
+/// The edges a press at the pointer acts on: one of a path, and those of other paths that lie on it, or those that a drag
+/// of the anchor there adds an anchor to. Found once for as long as the pointer stays there and the document and its
+/// selection stay the same.
 pub(crate) struct EdgeHover {
-    edge: (NodeId, SegmentRef),
+    under: (NodeId, Under),
     press: EdgePress,
     revision: (u64, u64),
     scope: HoverScope,
@@ -56,11 +65,28 @@ struct EdgeLine {
 impl EdgeHover {
     /// The edges at segment `edge.1` of path `edge.0`. `before` is what was found last.
     pub(crate) fn at(cx: &ToolContext, edge: (NodeId, SegmentRef), press: EdgePress, before: Option<Self>) -> Self {
-        if let Some(same) = before.filter(|before| before.edge == edge && before.stands(cx)) {
+        let under = (edge.0, Under::Edge(edge.1));
+        if let Some(same) = before.filter(|before| before.under == under && before.stands(cx)) {
             return Self { press, ..same };
         }
-        let masks = Masks::new(cx);
         let others = segments_with(cx, edge.0, edge.1).into_iter().map(|s| (s.id, (s.subpath, s.segment), s.partly, s.reversed));
+        Self::marking(cx, under, press, std::iter::once((edge.0, edge.1, false, false)).chain(others))
+    }
+
+    /// The edges that a drag of anchor `anchor.1` of path `anchor.0` adds an anchor to. `before` is what was found last.
+    pub(crate) fn at_anchor(cx: &ToolContext, anchor: (NodeId, AnchorRef), before: Option<Self>) -> Self {
+        let under = (anchor.0, Under::Anchor(anchor.1));
+        if let Some(same) = before.filter(|before| before.under == under && before.stands(cx)) {
+            return same;
+        }
+        let edges = under_anchor(cx, anchor.0, anchor.1).into_iter().map(|(id, segment)| (id, segment, false, false));
+        Self::marking(cx, under, EdgePress::Pick, edges)
+    }
+
+    /// The lines along `edges`: each with whether it lies on the first one for a part of the length only, and whether it
+    /// runs the other way.
+    fn marking(cx: &ToolContext, under: (NodeId, Under), press: EdgePress, edges: impl Iterator<Item = (NodeId, SegmentRef, bool, bool)>) -> Self {
+        let masks = Masks::new(cx);
         let line = |(id, segment, partly, reversed): (NodeId, SegmentRef, bool, bool)| {
             let c = curve_of(cx, id, segment)?;
             let mut path = BezPath::new();
@@ -69,8 +95,7 @@ impl EdgeHover {
             }
             Some(EdgeLine { id, path, curve: c, partly, reversed, clips: masks.around(id) })
         };
-        let lines = std::iter::once((edge.0, edge.1, false, false)).chain(others).filter_map(line).collect();
-        Self { edge, press, revision: cx.revision, scope: HoverScope::of(cx), lines }
+        Self { under, press, revision: cx.revision, scope: HoverScope::of(cx), lines: edges.filter_map(line).collect() }
     }
 
     /// Whether the press acts on the edge of `line`.

@@ -14,10 +14,14 @@ use vectorcraft_doc::{AnchorRef, Document, Node, NodeId, NodeKind, SegmentRef, S
 use crate::direct::{HandleRef, Masks, PickedHandles, anchor_picked, in_selection, in_selection_all};
 use crate::{Action, Mods, ToolContext, drawn};
 
+mod edges;
 mod groups;
 mod marks;
+pub use edges::{EdgePlace, nearest_on_edge, place_on_edge};
 pub use groups::{Spot, handle_groups};
 pub(crate) use marks::{EdgeHover, EdgePress, selected_edges};
+
+use edges::Ties;
 
 /// The Shared Points tool's id.
 pub const ID: &str = "sharedPoints";
@@ -42,6 +46,43 @@ impl<T> PointIndex<T> {
         let start = self.0.partition_point(|(q, _)| q.x < p.x - tol);
         let near = self.0.iter().skip(start).take_while(move |(q, _)| q.x <= p.x + tol);
         near.filter(move |(q, _)| q.distance(p) <= tol).map(|(_, v)| v)
+    }
+
+    /// The points in `r`, its sides included, with their values, from left to right.
+    pub fn inside(&self, r: Rect) -> impl Iterator<Item = &(Point, T)> {
+        let start = self.0.partition_point(|(q, _)| q.x < r.x0);
+        let near = self.0.iter().skip(start).take_while(move |(q, _)| q.x <= r.x1);
+        near.filter(move |(q, _)| (r.y0..=r.y1).contains(&q.y))
+    }
+}
+
+/// Boxes, each with a value, sorted by their left sides so that the ones that meet a box are found without reading them
+/// all.
+struct Boxes<T> {
+    items: Vec<(Rect, T)>,
+    /// How far right the boxes up to each one reach.
+    reach: Vec<f64>,
+}
+
+impl<T> Boxes<T> {
+    fn new(mut items: Vec<(Rect, T)>) -> Self {
+        items.sort_by(|a, b| a.0.x0.total_cmp(&b.0.x0));
+        let mut far = f64::NEG_INFINITY;
+        let reach = items
+            .iter()
+            .map(|(r, _)| {
+                far = far.max(r.x1);
+                far
+            })
+            .collect();
+        Self { items, reach }
+    }
+
+    /// The values of the boxes that `r` meets, those that only touch it included.
+    fn meeting(&self, r: Rect) -> impl Iterator<Item = &T> {
+        let end = self.items.partition_point(|(b, _)| b.x0 <= r.x1);
+        let near = self.items.iter().zip(&self.reach).take(end).rev().take_while(move |(_, reach)| **reach >= r.x0);
+        near.map(|(item, _)| item).filter(move |(b, _)| b.x1 >= r.x0 && b.y0 <= r.y1 && b.y1 >= r.y0).map(|(_, v)| v)
     }
 }
 
@@ -214,9 +255,8 @@ fn side(a: &Anchor, out: bool) -> (bool, Point) {
 pub(crate) struct Twins {
     /// The same handles of other anchors.
     pub handles: Vec<(NodeId, HandleRef)>,
-    /// The other anchors at the places of the dragged handles' anchors. They follow when one of the
-    /// anchors turns its other handle or moves (`follow` of the commands that move handles).
-    pub follow: SharedAnchors,
+    /// The other anchors at the places of the dragged handles' anchors, and those on the edges beside them.
+    pub follow: Followers,
 }
 
 /// The direction handles of other anchors that are the same as one of `handles` ([`handle_groups`]): the anchors are at
@@ -275,26 +315,30 @@ pub(crate) fn handles_with(cx: &ToolContext, handles: &[(NodeId, HandleRef)], pi
         set.retain(|r| !moved.contains(&(*id, *r)));
         !set.is_empty() && !is_source(cx, *id)
     });
-    Twins { handles: found, follow }
+    let mut edited = SharedAnchors::new();
+    for (id, r) in moved {
+        edited.entry(id).or_default().insert(r);
+    }
+    Twins { handles: found, follow: Followers::beside(cx, follow, edited) }
 }
 
 /// The other anchors at the ends of segment `segment` of path `id` and of the segments `with` that bend with it.
-/// They follow when the bend turns the other handle of a smooth anchor there. Anchors that a clipping mask hides are
-/// left out ([`Masks`]).
-pub(crate) fn beside_segments(cx: &ToolContext, (id, subpath, segment): (NodeId, usize, usize), with: &[SharedSegment]) -> SharedAnchors {
+/// They follow when the bend turns the other handle of a smooth anchor there. With them, the anchors on the edges that
+/// can change. Anchors that a clipping mask hides are left out ([`Masks`]).
+pub(crate) fn beside_segments(cx: &ToolContext, (id, subpath, segment): (NodeId, usize, usize), with: &[SharedSegment]) -> Followers {
     if !applies(cx, id) {
-        return SharedAnchors::new();
+        return Followers::default();
     }
-    let mut bent: BTreeSet<(NodeId, AnchorRef)> = BTreeSet::new();
+    let mut bent = SharedAnchors::new();
     let mut places = vec![];
     let listed = with.iter().filter(|s| !s.partly).map(|s| (s.id, s.subpath, s.segment));
     for (id, si, seg) in std::iter::once((id, subpath, segment)).chain(listed) {
         let Some(sp) = drawn::subpath(cx.doc, id, si).filter(|sp| seg < sp.segment_count()) else { continue };
         let c = sp.segment(seg);
         places.extend([c.p0, c.p3]);
-        bent.extend([(id, (si, seg)), (id, (si, (seg + 1) % sp.anchors.len()))]);
+        bent.entry(id).or_default().extend([(si, seg), (si, (seg + 1) % sp.anchors.len())]);
     }
-    let mut found = anchors_at(cx, places, |id, r| bent.contains(&(id, r)));
+    let mut found = anchors_at(cx, places, |id, r| bent.get(&id).is_some_and(|set| set.contains(&r)));
     let masks = Masks::new(cx);
     found.retain(|id, set| {
         let shows = masks.show(*id);
@@ -303,7 +347,7 @@ pub(crate) fn beside_segments(cx: &ToolContext, (id, subpath, segment): (NodeId,
         set.retain(|r| at(r).is_some_and(&shows));
         !set.is_empty()
     });
-    found
+    Followers::beside(cx, found, bent)
 }
 
 /// The other segments that lie on segment `segment` of path `id`, running either way: those with its
@@ -555,10 +599,12 @@ pub(crate) fn items(anchors: &SharedAnchors) -> Vec<Value> {
 /// The anchors that a move takes along.
 #[derive(Clone, Default)]
 pub(crate) struct Joined {
-    /// All joined anchors, including those of paths in `apart`.
+    /// All joined anchors, those in `apart` included.
     pub anchors: SharedAnchors,
-    /// The paths among them that move without joining the selection: neighbors of a shape selected whole.
-    pub apart: BTreeSet<NodeId>,
+    /// Those among them that move without joining the selection ([`kept_apart`]).
+    pub apart: SharedAnchors,
+    /// The edges that get an anchor, and the anchors that keep their places on the edges that change.
+    pub ties: Ties,
     /// They were found in Outline view, which shows points that clipping masks hide in the other views.
     pub outline: bool,
 }
@@ -566,12 +612,61 @@ pub(crate) struct Joined {
 impl Joined {
     /// They as the `with` of `path.moveAnchors`.
     pub(crate) fn items(&self) -> Vec<Value> {
-        let mut items = items(&self.anchors);
-        for (item, _) in items.iter_mut().zip(self.anchors.keys()).filter(|(_, id)| self.apart.contains(id)) {
-            stays_apart(item, self.outline);
-        }
+        let mut items = moved_items(&self.anchors, &self.apart, self.outline);
+        self.ties.add_to(&mut items, self.outline);
         items
     }
+
+    /// Whether the move takes nothing along.
+    pub(crate) fn is_empty(&self) -> bool {
+        self.anchors.is_empty() && self.ties.is_empty()
+    }
+
+    /// The paths that change with the move.
+    pub(crate) fn paths(&self) -> BTreeSet<NodeId> {
+        self.anchors.keys().copied().chain(self.ties.paths()).collect()
+    }
+}
+
+/// What follows an edit of handles or of curves.
+#[derive(Clone, Default)]
+pub(crate) struct Followers {
+    /// The other anchors at the places of the edited ones. They follow when one of those turns its other handle or moves
+    /// (`follow` of the commands that move handles).
+    pub anchors: SharedAnchors,
+    /// The anchors that keep their places on the edges that the edit changes.
+    resting: edges::Resting,
+}
+
+impl Followers {
+    /// `anchors` with what rests on the edges beside them and beside the anchors `edited`.
+    fn beside(cx: &ToolContext, anchors: SharedAnchors, mut edited: SharedAnchors) -> Self {
+        join(&mut edited, &anchors);
+        Self { resting: edges::beside_edit(cx, &edited), anchors }
+    }
+
+    /// The paths that can change with the edit.
+    pub(crate) fn paths(&self) -> impl Iterator<Item = NodeId> + '_ {
+        self.anchors.keys().chain(self.resting.keys()).copied()
+    }
+}
+
+/// `anchors` as the `with` of a move, those in `apart` in items of their own that join no selection.
+fn moved_items(anchors: &SharedAnchors, apart: &SharedAnchors, outline: bool) -> Vec<Value> {
+    let mut found = vec![];
+    for (id, set) in anchors {
+        let (stay, join): (BTreeSet<AnchorRef>, BTreeSet<AnchorRef>) =
+            set.iter().copied().partition(|r| apart.get(id).is_some_and(|apart| apart.contains(r)));
+        if !join.is_empty() {
+            found.push(json!({"id": id.0, "anchors": join}));
+        }
+        if !stay.is_empty() {
+            let mut item = json!({"id": id.0, "anchors": stay});
+            stays_apart(&mut item, outline);
+            found.push(item);
+        }
+    }
+    found
 }
 
 /// Marks `item` of a `with` as a neighbor that moves without joining the selection, found in Outline view or not:
@@ -583,10 +678,23 @@ fn stays_apart(item: &mut Value, outline: bool) {
     }
 }
 
-/// `params` with the anchors `follow` whose handles follow those the command turns, when there are any.
-pub(crate) fn with_followers(mut params: Value, follow: &SharedAnchors) -> Value {
-    if !follow.is_empty() {
-        params["follow"] = items(follow).into();
+/// `params` with what `follow` lists, when there is anything: the anchors whose handles follow those the command turns,
+/// and the anchors that keep their places on the edges it changes.
+pub(crate) fn with_followers(mut params: Value, follow: &Followers) -> Value {
+    let paths: BTreeSet<NodeId> = follow.paths().collect();
+    let item = |id: NodeId| {
+        let mut item = json!({"id": id.0});
+        if let Some(set) = follow.anchors.get(&id) {
+            item["anchors"] = json!(set);
+        }
+        if let Some(set) = follow.resting.get(&id) {
+            item["onEdges"] = edges::edge_entries(set);
+        }
+        item
+    };
+    let items: Vec<Value> = paths.into_iter().map(item).collect();
+    if !items.is_empty() {
+        params["follow"] = items.into();
     }
     params
 }
@@ -704,42 +812,20 @@ pub fn held_ends(path: &PathData, segments: &BTreeSet<SegmentRef>) -> BTreeSet<A
     &ends(true) - &ends(false)
 }
 
-/// The straight edges of the shapes that move whole, sorted by their left ends, each with its box.
-struct Edges {
-    edges: Vec<(Rect, NodeId, (Point, Point))>,
-    /// How far right the edges up to each one reach.
-    reach: Vec<f64>,
-}
+/// The straight edges of the shapes that move whole.
+struct Edges(Boxes<(NodeId, (Point, Point))>);
 
 impl Edges {
     fn new(edges: Vec<(NodeId, (Point, Point))>) -> Self {
-        let mut edges: Vec<_> = edges.into_iter().map(|(id, e)| (Rect::from_points(e.0, e.1), id, e)).collect();
-        edges.sort_by(|a, b| a.0.x0.total_cmp(&b.0.x0));
-        let mut far = f64::NEG_INFINITY;
-        let reach = edges
-            .iter()
-            .map(|(r, ..)| {
-                far = far.max(r.x1);
-                far
-            })
-            .collect();
-        Self { edges, reach }
+        Self(Boxes::new(edges.into_iter().map(|(id, e)| (Rect::from_points(e.0, e.1), (id, e))).collect()))
     }
 
     /// Whether one of the edges and the edge `e` of path `id` lie on each other for more than a point
     /// ([`overlaps`]), where the clipping masks show both.
     fn on(&self, masks: &Masks<'_, '_>, id: NodeId, e: (Point, Point)) -> bool {
         let r = Rect::from_points(e.0, e.1).inflate(COINCIDENCE, COINCIDENCE);
-        let end = self.edges.partition_point(|(b, ..)| b.x0 <= r.x1);
-        let near = self.edges.iter().zip(&self.reach).take(end).rev().take_while(|(_, reach)| **reach >= r.x0);
         let line = |(from, to): (Point, Point)| CubicBez::new(from, from, to, to);
-        near.map(|(edge, _)| edge).any(|&(b, other, edge)| {
-            b.x1 >= r.x0
-                && b.y0 <= r.y1
-                && b.y1 >= r.y0
-                && overlaps(edge, e)
-                && shown_together(masks, (other, line(edge)), (id, line(e)), false, true)
-        })
+        self.0.meeting(r).any(|&(other, edge)| overlaps(edge, e) && shown_together(masks, (other, line(edge)), (id, line(e)), false, true))
     }
 }
 
@@ -808,13 +894,34 @@ fn straight_edges(path: &PathData) -> impl Iterator<Item = ([AnchorRef; 2], (Poi
     })
 }
 
-/// The `with` of `path.moveAnchors` for Transform Again of a move that took neighbors along: the anchors that a move
-/// of the shapes selected whole takes along now.
+/// The `with` of `path.moveAnchors` for Transform Again of a move that took neighbors along: what a move of the
+/// selection takes along now.
 pub fn moved_along(cx: &ToolContext) -> Vec<Value> {
-    let mut anchors = neighbors(cx);
-    leave_out(&mut anchors, &cx.selection.anchors);
-    let apart = anchors.keys().filter(|id| cx.selection.partial(**id).is_none()).copied().collect();
-    Joined { anchors, apart, outline: cx.outline }.items()
+    take_along(cx).joined.items()
+}
+
+/// The places of the anchors that are selected themselves. The ends of a picked segment only move with it.
+fn picked_places(cx: &ToolContext) -> PointIndex<()> {
+    let mut at = vec![];
+    for (id, set) in &cx.selection.anchors {
+        let Some(path) = drawn::path(cx.doc, *id) else { continue };
+        let own = set.iter().filter(|r| anchor_picked(cx, *id, **r));
+        at.extend(own.filter_map(|(si, ai)| path.subpaths.get(*si)?.anchors.get(*ai)).map(|a| (a.p, ())));
+    }
+    PointIndex::new(at)
+}
+
+/// Those of `anchors` that move without joining the selection: the ones at none of the places `picked` of the anchors
+/// that are selected themselves.
+fn kept_apart(cx: &ToolContext, anchors: &SharedAnchors, picked: &PointIndex<()>) -> SharedAnchors {
+    let mut apart = anchors.clone();
+    apart.retain(|id, set| {
+        let path = drawn::path(cx.doc, *id);
+        let at = |(si, ai): &AnchorRef| Some(path.as_ref()?.subpaths.get(*si)?.anchors.get(*ai)?.p);
+        set.retain(|r| at(r).is_none_or(|p| picked.within(p, COINCIDENCE).is_none()));
+        !set.is_empty()
+    });
+    apart
 }
 
 /// Takes the anchors `out` out of `anchors`.
@@ -848,8 +955,8 @@ fn left_behind(cx: &ToolContext, moving: &SharedAnchors) -> SharedAnchors {
 /// and the segments that bend with the picked ones. A picked curved segment bends and its ends stay
 /// ([`held_ends`]), so no anchors join those. One that lies on a picked segment that moves whole moves with
 /// it, as in a drag: its ends are among the anchors listed. An unpicked segment on a picked curved one, whose
-/// path another tool picked alone, bends or moves as that one does. The anchors that a shape selected whole takes
-/// along ([`neighbors`]) move without joining the selection.
+/// path another tool picked alone, bends or moves as that one does. Only the anchors at the place of one that is
+/// selected itself join the selection ([`kept_apart`]). What lies on an edge that changes is listed as [`edges`] finds it.
 pub(crate) fn nudged_along(cx: &ToolContext) -> Vec<Value> {
     let mut moving = cx.selection.anchors.clone();
     for (id, segments) in &cx.selection.segments {
@@ -896,23 +1003,25 @@ pub(crate) fn nudged_along(cx: &ToolContext) -> Vec<Value> {
             bends.entry(other.id).or_default().insert(other.ends[0]);
         }
     }
-    let apart: BTreeSet<NodeId> = beside_whole.keys().filter(|id| !along.contains_key(id) && cx.selection.partial(**id).is_none()).copied().collect();
     join(&mut along, &beside_whole);
-    let ids: BTreeSet<NodeId> = along.keys().chain(bends.keys()).copied().collect();
-    let item = |id: NodeId| {
-        let mut item = json!({"id": id.0});
-        if let Some(anchors) = along.get(&id) {
-            item["anchors"] = json!(anchors);
-        }
-        if let Some(segments) = bends.get(&id) {
+    join(&mut moving, &along);
+    let mut bent = bends.clone();
+    for own in picked.iter().filter(|own| !own.straight && !own.is_in(&moving)) {
+        bent.entry(own.id).or_default().insert(own.ends[0]);
+    }
+    let places = picked_places(cx);
+    let ties = edges::beside_move(cx, &moving, &bent, &places);
+    let apart = kept_apart(cx, &along, &places);
+    let mut items = moved_items(&along, &apart, cx.outline);
+    for (id, segments) in &bends {
+        if let Some(item) = items.iter_mut().find(|item| item["id"] == json!(id.0)) {
             item["segments"] = json!(segments);
+        } else {
+            items.push(json!({"id": id.0, "segments": segments}));
         }
-        if apart.contains(&id) {
-            stays_apart(&mut item, cx.outline);
-        }
-        item
-    };
-    ids.into_iter().map(item).collect()
+    }
+    ties.add_to(&mut items, cx.outline);
+    items
 }
 
 /// Adds `more` to `anchors`.
@@ -1054,22 +1163,27 @@ pub(crate) struct TakenAlong {
     pub joined: Joined,
     /// The selection with all of them.
     pub selection: Selection,
+    /// That with the anchors and the segments that change without moving along, so that nothing snaps to those.
+    pub changing: Selection,
 }
 
 /// As a move of the selection begins: the anchors that share a place with one that moves and stay
 /// behind so far, such as a third shape's corner at the end of a picked edge, or the corners of the
-/// shapes around one selected whole ([`neighbors`]).
+/// shapes around one selected whole ([`neighbors`]). Only those at the place of an anchor that is selected itself join
+/// the selection ([`kept_apart`]). With them, what lies on an edge that changes ([`edges`]).
 pub(crate) fn take_along(cx: &ToolContext) -> TakenAlong {
     let mut selection = cx.selection.clone();
     let mut anchors = left_behind(cx, &selection.anchors);
     let mut beside_whole = neighbors(cx);
     leave_out(&mut beside_whole, &selection.anchors);
-    let apart = beside_whole.keys().filter(|id| !anchors.contains_key(id) && selection.partial(**id).is_none()).copied().collect();
     join(&mut anchors, &beside_whole);
-    for (id, set) in &mut anchors {
-        // Adding an anchor to a path lets its picked segments go, and their ends with them: they are
-        // added again as anchors.
-        set.extend(cx.selection.partial(*id).into_iter().flatten().copied());
+    let picked = picked_places(cx);
+    let apart = kept_apart(cx, &anchors, &picked);
+    let mut moving = selection.anchors.clone();
+    join(&mut moving, &anchors);
+    let ties = edges::beside_move(cx, &moving, &BTreeMap::new(), &picked);
+    for id in anchors.keys() {
+        let Some(set) = moving.get(id) else { continue };
         selection.add(*id);
         selection.segments.remove(id);
         if cx.doc.node(*id).and_then(Node::path_data).is_some_and(|path| path.anchors().all(|(si, ai, _)| set.contains(&(si, ai)))) {
@@ -1078,7 +1192,28 @@ pub(crate) fn take_along(cx: &ToolContext) -> TakenAlong {
             selection.anchors.insert(*id, set.clone());
         }
     }
-    TakenAlong { joined: Joined { anchors, apart, outline: cx.outline }, selection }
+    for (id, set) in &mut anchors {
+        // Adding an anchor to a path lets its picked segments go, and their ends with them: they are
+        // added again as anchors.
+        if apart.get(id) != Some(&*set) {
+            set.extend(cx.selection.partial(*id).into_iter().flatten().copied());
+        }
+    }
+    let mut changing = selection.clone();
+    for (id, set) in &ties.resting {
+        changing.add(*id);
+        changing.anchors.entry(*id).or_default().extend(set.keys().copied());
+    }
+    for (id, set) in ties.corners.iter().chain(&ties.joined) {
+        changing.add(*id);
+        changing.anchors.entry(*id).or_default().extend(set);
+    }
+    for (id, segment) in ties.split_edges() {
+        changing.add(id);
+        changing.anchors.entry(id).or_default();
+        changing.segments.entry(id).or_default().insert(segment);
+    }
+    TakenAlong { joined: Joined { anchors, apart, ties, outline: cx.outline }, selection, changing }
 }
 
 #[cfg(test)]

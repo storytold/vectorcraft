@@ -950,7 +950,7 @@ fn a_neighbor_moved_past_the_canvas_limit_rolls_back_both_paths() {
     assert_eq!(s.doc().unwrap().selection, selection);
 }
 
-/// `select: false` moves the anchors of a path outside the selection, and joins those of a path with picked anchors.
+/// `select: false` moves the anchors of a path outside the selection, also those of a path with picked anchors.
 #[test]
 fn a_listed_path_can_move_without_joining_the_selection() {
     let (mut s, ids) = map();
@@ -958,7 +958,7 @@ fn a_listed_path_can_move_without_joining_the_selection() {
     let with = json!([{"id": ids[1], "anchors": [[0, 2]], "select": false}, {"id": ids[2], "anchors": [[0, 3]], "select": false}]);
     run(&mut s, "path.moveAnchors", json!({"dx": 5, "dy": 0, "with": with}));
     assert_eq!(stayed(&s, &map().0, &ids), [vec![1, 2, 3], vec![0, 3], vec![0, 1, 2, 4]]);
-    assert_eq!(picked(&s, &ids), [vec![(0, 0)], vec![(0, 1), (0, 2)], vec![]]);
+    assert_eq!(picked(&s, &ids), [vec![(0, 0)], vec![(0, 1)], vec![]]);
     let error = s.execute("path.moveAnchors", &json!({"dx": 5, "dy": 0, "with": [{"id": ids[2], "anchors": [[0, 3]], "select": 1}]})).unwrap_err();
     assert!(error.to_string().contains("`select` must be true or false"), "{error}");
 }
