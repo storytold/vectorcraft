@@ -63,8 +63,9 @@
 //!   direction, and the kashida alignments are justified with Short, Medium or Long kashidas), the
 //!   left and right indents (the physical ones Word 97 writes, unless the logical ones later
 //!   versions write are given), what `sprmPNest80` adds to the left indent or `sprmPNest` to the start
-//!   one (§2.6.2; as in the older specification, the sum is 0 or more), first-line indent, space before
-//!   and after, and direction (`sprmPFBiDi`). Properties too long for a property page are read from the
+//!   one (§2.6.2; as in the older specification, the indent is 0 or more after each `sprmPNest80`, and
+//!   after all of `sprmPNest`; an indent set later replaces what was added to it), first-line indent,
+//!   space before and after, and direction (`sprmPFBiDi`). Properties too long for a property page are read from the
 //!   `Data` stream ([`papx`]).
 //! - Formatting is resolved as "Determining Formatting Properties" describes: the style sheet's
 //!   default font and 10 pt, then the paragraph style (STSH, §2.9.271) and the styles it is based
@@ -1475,6 +1476,15 @@ enum Align {
     End,
 }
 
+/// One of the indents of a [`Para`], and what goes with it there.
+#[derive(Clone, Copy, Default)]
+struct Indent {
+    set: Option<i16>,
+    at: u32,
+    nested80: Option<i32>,
+    nested: Option<i32>,
+}
+
 /// Paragraph formatting; lengths in twips.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 struct Para {
@@ -1490,10 +1500,12 @@ struct Para {
     set_at: [u32; 4],
     /// The indent properties applied so far.
     applied: u32,
-    /// What `sprmPNest80` adds to the physical left indent, and `sprmPNest` to the logical start one.
-    /// The second holds instead of the first.
-    nest80: Option<i32>,
-    nest: Option<i32>,
+    /// What each of `left`, `right`, `start` and `end` is with what `sprmPNest80` added to it since it was
+    /// last set, if it is the indent of the left side: 0 where an addition makes it less.
+    nested80: [Option<i32>; 4],
+    /// What `sprmPNest` added to each of them since it was last set, if it is the indent of the start side.
+    /// This holds instead of `nested80`.
+    nested: [Option<i32>; 4],
     first: i16,
     before: u16,
     after: u16,
@@ -1566,11 +1578,21 @@ impl Para {
                 if let Some(at) = self.set_at.get_mut(slot) {
                     *at = self.applied;
                 }
+                // It replaces what was added to that indent before.
+                for added in [&mut self.nested80, &mut self.nested] {
+                    added.iter_mut().skip(slot).take(1).for_each(|added| *added = None);
+                }
             }
             0x4610 | 0x465F => {
-                let nest = if sprm == 0x4610 { &mut self.nest80 } else { &mut self.nest };
-                if let Some(by) = word {
-                    *nest = Some(nest.unwrap_or_default().saturating_add(i32::from(by as i16)));
+                let Some(by) = word.map(|by| i32::from(by as i16)) else { return };
+                let set = [self.left, self.right, self.start, self.end];
+                if sprm == 0x4610 {
+                    for (nested, set) in self.nested80.iter_mut().zip(set) {
+                        let indent = nested.unwrap_or(i32::from(set.unwrap_or_default()));
+                        *nested = Some(indent.saturating_add(by).max(0));
+                    }
+                } else {
+                    self.nested.iter_mut().for_each(|nested| *nested = Some(nested.unwrap_or_default().saturating_add(by)));
                 }
             }
             0x8411 | 0x8460 => self.first = word.map_or(self.first, |v| v as i16),
@@ -1586,24 +1608,37 @@ impl Para {
         }
     }
 
+    /// Takes away what `sprmPNest80` and `sprmPNest` added to the indents.
+    fn forget_added(&mut self) {
+        (self.nested80, self.nested) = ([None; 4], [None; 4]);
+    }
+
+    /// The left, right, start and end indents.
+    fn indents(&self) -> [Indent; 4] {
+        let mut all = [self.left, self.right, self.start, self.end].map(|set| Indent { set, ..Indent::default() });
+        for (indent, ((at, nested80), nested)) in all.iter_mut().zip(self.set_at.into_iter().zip(self.nested80).zip(self.nested)) {
+            (indent.at, indent.nested80, indent.nested) = (at, nested80, nested);
+        }
+        all
+    }
+
     /// The paragraph attributes of this formatting.
     fn style(&self) -> ParaStyle {
         let rtl = self.rtl == Some(true);
-        let [left_at, right_at, start_at, end_at] = self.set_at;
-        let (physical_start, physical_end) =
-            if rtl { ((self.right, right_at), (self.left, left_at)) } else { ((self.left, left_at), (self.right, right_at)) };
-        let side = |logical: (Option<i16>, u32), physical: (Option<i16>, u32)| {
-            let (first, second) = if physical.1 > logical.1 { (physical.0, logical.0) } else { (logical.0, physical.0) };
-            first.or(second).unwrap_or_default()
+        let [left, right, start, end] = self.indents();
+        let (physical_start, physical_end) = if rtl { (right, left) } else { (left, right) };
+        let side = |logical: Indent, physical: Indent| {
+            let (first, second) = if physical.at > logical.at { (physical, logical) } else { (logical, physical) };
+            if first.set.is_none() && second.set.is_some() { second } else { first }
         };
-        let (start, end) = (side((self.start, start_at), physical_start), side((self.end, end_at), physical_end));
+        let (start, end) = (side(start, physical_start), side(end, physical_end));
         let (left, right) = if rtl { (end, start) } else { (start, end) };
+        let own = |indent: Indent| i32::from(indent.set.unwrap_or_default());
         // An indent that was added to is 0 or more.
-        let nested = |indent: i16, by: Option<i32>| by.map_or(i32::from(indent), |by| by.saturating_add(i32::from(indent)).max(0));
-        let (left, right) = match (self.nest, rtl) {
-            (None, _) => (nested(left, self.nest80), i32::from(right)),
-            (by, false) => (nested(left, by), i32::from(right)),
-            (by, true) => (i32::from(left), nested(right, by)),
+        let (left, right) = match (start.nested, rtl) {
+            (None, _) => (left.nested80.unwrap_or(own(left)), own(right)),
+            (Some(by), false) => (own(left).saturating_add(by).max(0), own(right)),
+            (Some(by), true) => (own(left), own(right).saturating_add(by).max(0)),
         };
         let (left, right) = (f64::from(left), f64::from(right));
         // A right-to-left list paragraph measures its left indent from the right.
