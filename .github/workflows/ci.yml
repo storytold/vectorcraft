@@ -6,8 +6,8 @@ name: CI
 # safety net for the workspace crates the cache keeps between runs (`cache-workspace-crates`), and a
 # fresh start for that cache entry.
 #
-# On a pull request only the `lint` job runs by itself. The label `run-ci` or `full-ci` starts the
-# tests, once every review thread is resolved (start-ci.yml).
+# On a pull request only the jobs `lint` and `light-tests` run by themselves. The label `run-ci` or
+# `full-ci` starts the full tests, once every review thread is resolved (start-ci.yml).
 on:
   push:
     branches: [main]
@@ -22,7 +22,8 @@ permissions:
   contents: read
 
 # A newer push to a PR branch cancels its older run, tests included; every push to main runs to the
-# end. A run that starts the tests also cancels the commit's `lint` in progress and has its own.
+# end. A run that starts the full tests also cancels the commit's `lint` and `light-tests` in
+# progress. It has its own `lint`, and `light-tests` only when `start` does not let the tests start.
 # Adding any other label gets a group of its own, so it never cancels a real run.
 concurrency:
   group: ci-${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || contains(fromJSON('["run-ci","full-ci"]'), github.event.label.name)) && github.ref || github.run_id }}
@@ -1050,6 +1051,24 @@ jobs:
       - name: Lockfile unchanged
         shell: bash
         run: git diff --exit-code -- Cargo.lock
+
+  # The tests of the crates that the pull request changes, without the crates that depend on them, on
+  # every push to a pull request, from a fork too. A run that starts the full tests skips them, because
+  # the groups contain them. `gate` does not wait for this check, and a skipped one has another name.
+  light-tests:
+    name: >-
+      ${{ github.event_name == 'pull_request' && (github.event.action != 'labeled' || contains(fromJSON('["run-ci","full-ci"]'), github.event.label.name))
+      && needs.start.outputs.run != 'true' && 'light tests' || 'light tests (not started)' }}
+    needs: start
+    if: >-
+      ${{ !cancelled() && github.event_name == 'pull_request' && (github.event.action != 'labeled' || contains(fromJSON('["run-ci","full-ci"]'), github.event.label.name))
+      && needs.start.outputs.run != 'true' }}
+    permissions:
+      contents: read
+    uses: ./.github/workflows/light-tests.yml
+    with:
+      head: ${{ github.event.pull_request.head.sha }}
+      branch: ${{ github.event.pull_request.base.ref }}
 
   # Passes when every group passed. A group that failed, was canceled or did not run fails it, and so
   # does one whose tests did not pass. Only a pull request may leave a group's tests out, when its
