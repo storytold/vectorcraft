@@ -790,6 +790,109 @@ fn a_fading_image_beside_the_shown_part_of_clipped_art_is_not_flattened() {
     }
 }
 
+/// An EPS and a legacy .ai of outlines hold type in a missing font as outlines of the fallback font:
+/// Save and Export both say so, once. A legacy .ai that keeps the type names its font.
+#[test]
+fn saves_and_exports_of_outlined_type_name_a_missing_font_once() {
+    const FONT: &str = "No Such Outlined Family";
+    let mut s = session(400.0, 300.0, 1);
+    let create = json!({"x": 60, "y": 150, "text": "Ab", "size": 40, "font": FONT});
+    let id = s.execute("text.create", &create).unwrap()["id"].as_u64().unwrap();
+    for (format, options, named) in
+        [("eps", json!({}), 1), ("ai", json!({"aiVersion": "7", "outlineText": true}), 1), ("ai", json!({"aiVersion": "7", "outlineText": false}), 0)]
+    {
+        let mut export = options.clone();
+        export["format"] = json!(format);
+        for (command, params) in [("document.export", export), ("file.saveCopy", json!({"format": format, "options": options}))] {
+            let r = s.execute(command, &params).unwrap();
+            let found = warnings(&r).iter().filter(|w| w.contains(FONT)).count();
+            assert_eq!(found, named, "{command} {params}: {:?}", warnings(&r));
+        }
+    }
+    // Type whose blurred image is left out, or that an effect moves off the artboard, isn't in the .ai file.
+    for (effect, params) in [("blur.gaussian", json!({"radius": 4})), ("distort.transform", json!({"moveH": 2000}))] {
+        s.execute("effect.apply", &json!({"id": id, "effect": effect, "params": params, "item": null})).unwrap();
+        let export = json!({"format": "ai", "aiVersion": "7", "outlineText": true, "transparentImages": "omit"});
+        let r = s.execute("document.export", &export).unwrap();
+        assert!(!warnings(&r).iter().any(|w| w.contains(FONT)), "{effect}: {r}");
+        s.execute("edit.undo", &json!({})).unwrap();
+    }
+    let export = json!({"format": "ai", "aiVersion": "7", "outlineText": true, "hiddenObjects": "omit"});
+    let rect = s.execute("shape.rectangle", &json!({"x": 20, "y": 80, "width": 200, "height": 120})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.arrange.sendToBack", &json!({"ids": [rect]})).unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [rect, id]})).unwrap();
+    let r = s.execute("document.export", &export).unwrap();
+    assert!(!warnings(&r).iter().any(|w| w.contains(FONT)), "type in an opacity mask: {r}");
+    s.execute("edit.undo", &json!({})).unwrap();
+
+    s.execute("transparency.set", &json!({"ids": [id], "opacity": 0, "item": null})).unwrap();
+    let r = s.execute("document.export", &export).unwrap();
+    assert!(!warnings(&r).iter().any(|w| w.contains(FONT)), "type at zero opacity: {r}");
+
+    s.execute("object.clippingMask.make", &json!({"ids": [rect, id]})).unwrap();
+    let r = s.execute("document.export", &export).unwrap();
+    assert_eq!(warnings(&r).iter().filter(|w| w.contains(FONT)).count(), 1, "clipping type at zero opacity: {r}");
+
+    s.execute("transparency.set", &json!({"ids": [id], "opacity": 100, "item": null})).unwrap();
+    s.execute("object.hide", &json!({"ids": [id]})).unwrap();
+    let r = s.execute("document.export", &export).unwrap();
+    assert_eq!(warnings(&r).iter().filter(|w| w.contains(FONT)).count(), 1, "hidden clipping type: {r}");
+}
+
+/// A legacy .ai names the missing font of mask type drawn into a blurred group's image.
+#[test]
+fn legacy_ai_names_the_missing_font_in_a_rasterized_groups_opacity_mask() {
+    const FONT: &str = "No Such Blurred Mask Family";
+    let mut s = session(400.0, 300.0, 1);
+    let group = s.execute("object.newGroup", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let rect = json!({"parent": group, "x": 20, "y": 80, "width": 200, "height": 120});
+    let rect = s.execute("shape.rectangle", &rect).unwrap()["id"].as_u64().unwrap();
+    let text = json!({"parent": group, "x": 60, "y": 150, "text": "Ab", "size": 40, "font": FONT, "color": "#ffffff"});
+    let text = s.execute("text.create", &text).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.makeOpacityMask", &json!({"ids": [rect, text]})).unwrap();
+    s.execute("effect.apply", &json!({"id": group, "effect": "blur.gaussian", "params": {"radius": 4}, "item": null})).unwrap();
+
+    let r = s.execute("document.export", &json!({"format": "ai", "aiVersion": "7", "outlineText": true})).unwrap();
+    let notes = warnings(&r);
+    assert_eq!(notes.iter().filter(|w| w.contains(FONT)).count(), 1, "{notes:?}");
+}
+
+/// Hidden type in a symbol counts only in a legacy .ai that writes hidden objects.
+#[test]
+fn legacy_ai_names_the_font_of_hidden_symbol_type_only_when_written() {
+    const FONT: &str = "No Such Hidden Symbol Family";
+    let mut s = session(400.0, 300.0, 1);
+    let rect = s.execute("shape.rectangle", &json!({"x": 20, "y": 80, "width": 200, "height": 120})).unwrap()["id"].as_u64().unwrap();
+    let text = s.execute("text.create", &json!({"x": 60, "y": 150, "text": "Ab", "size": 40, "font": FONT})).unwrap()["id"].as_u64().unwrap();
+    let group = s.execute("object.group", &json!({"ids": [rect, text]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.hide", &json!({"ids": [text]})).unwrap();
+    s.execute("symbol.new", &json!({"name": "Sign", "ids": [group]})).unwrap();
+    for (hidden, named) in [("visible", 1), ("omit", 0)] {
+        let r = s.execute("document.export", &json!({"format": "ai", "aiVersion": "7", "outlineText": true, "hiddenObjects": hidden})).unwrap();
+        let notes = warnings(&r);
+        assert_eq!(notes.iter().filter(|w| w.contains(FONT)).count(), named, "{hidden}: {notes:?}");
+    }
+}
+
+/// The files of two artboards share their warnings: each missing font is named once.
+#[test]
+fn legacy_ai_names_each_missing_font_once_across_artboards() {
+    const BOTH: &str = "No Such Shared Artboard Family";
+    const SECOND: &str = "No Such Second Artboard Family";
+    let mut s = session(400.0, 300.0, 2);
+    let first = s.doc().unwrap().doc.artboards[0].rect;
+    let second = s.doc().unwrap().doc.artboards[1].rect;
+    for (board, offset, font) in [(first, 60.0, BOTH), (second, 60.0, BOTH), (second, 180.0, SECOND)] {
+        s.execute("text.create", &json!({"x": board.x0 + offset, "y": board.y0 + 150.0, "text": "Ab", "size": 40, "font": font})).unwrap();
+    }
+    let r = s.execute("document.export", &json!({"format": "ai", "aiVersion": "7", "outlineText": true})).unwrap();
+    assert_eq!(r["files"].as_array().map(Vec::len), Some(2));
+    let notes = warnings(&r);
+    for font in [BOTH, SECOND] {
+        assert_eq!(notes.iter().filter(|w| w.contains(font)).count(), 1, "{notes:?}");
+    }
+}
+
 /// A canceled export stops looking for see-through images.
 #[test]
 fn a_canceled_export_stops_at_the_images() {

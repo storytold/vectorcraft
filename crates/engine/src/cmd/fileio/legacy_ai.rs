@@ -214,6 +214,7 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
     let band_fallbacks = vectorcraft_render::rasterize_band_fallbacks();
     let mut contours = contour_counts();
     let mut uncut = None;
+    let mut fonts = std::collections::BTreeSet::new();
     let drawn = super::save::DrawnBoxes::of(doc);
     for b in boards {
         let uncut_before = uncut_strokes();
@@ -291,6 +292,9 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
         }
         enc.add_setting_notes(out.setting_notes);
         enc.files.push((Some(b), out.bytes));
+        if outline_text {
+            fonts.extend(written_fonts(source.clone(), hidden, &omitted));
+        }
         uncut = written_strokes_warning(source, hidden, uncut_before).or(uncut);
     }
     // Expanding raster effects and flattening images draw the art, and an image the renderer
@@ -301,6 +305,7 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
     for w in rasterize_band_warning(band_fallbacks).into_iter().chain(contour_warnings(contours)).chain(uncut) {
         note(&mut enc.warnings, w);
     }
+    enc.warnings.extend(crate::cmd::fonts::export_font_warnings_of(fonts));
     Ok(enc)
 }
 
@@ -309,7 +314,7 @@ pub(super) fn encode(cmd: &str, f: &Format, doc: &Document, p: &Value, base: Lin
 /// `hidden` leaves out and of the objects at opacity 0.
 fn written_strokes_warning(d: Document, hidden: HiddenObjects, before: u64) -> Option<&'static str> {
     super::super::rasterfx::uncut_strokes_warning(before)?;
-    super::export::uncut_strokes_warning_over(&written_art(d, hidden), &[], super::export::HiddenArtwork::Included, before)
+    super::export::uncut_strokes_warning_over(&written_art(d, hidden, false), &[], super::export::HiddenArtwork::Included, before)
 }
 
 /// Those of the warnings `all` about previews of linked files that hold for the art of `d` that its
@@ -318,11 +323,36 @@ fn written_preview_warnings(all: &[String], mut d: Document, hidden: HiddenObjec
     for id in omitted {
         let _ = d.remove(*id); // An image of a placed file is not an object of `d`.
     }
-    let mut d = written_art(d, hidden);
+    let d = written_art_with_templates(d, hidden, false);
+    crate::cmd::fonts::drawn_preview_warnings(all, &d, &[], None, super::export::HiddenArtwork::Included)
+}
+
+/// [`written_art`] with its template layers as ordinary layers, which the file holds too.
+fn written_art_with_templates(d: Document, hidden: HiddenObjects, keep_clip_type: bool) -> Document {
+    let mut d = written_art(d, hidden, keep_clip_type);
     for layer in &mut d.layers {
         make_templates_plain(Arc::make_mut(layer));
     }
-    crate::cmd::fonts::drawn_preview_warnings(all, &d, &[], None, super::export::HiddenArtwork::Included)
+    d
+}
+
+/// The fonts of the type in the art of `d` that its file holds, which `outlineText` writes as
+/// outlines. Type that the effects of its object move off the artboard isn't in the file, and neither
+/// are the objects `omitted`, whose images are left out.
+fn written_fonts(mut d: Document, hidden: HiddenObjects, omitted: &[NodeId]) -> std::collections::BTreeSet<crate::cmd::fonts::UsedFont> {
+    for id in omitted {
+        let _ = d.remove(*id); // An image of a placed file is not an object of `d`.
+    }
+    let page = d.artboards.first().map(|a| [a.rect]);
+    let page = page.as_ref().map(|page| &page[..]);
+    // Instances on hidden layers are written with the hidden objects in their symbol art.
+    if matches!(hidden, HiddenObjects::Omit) && d.layers.iter().all(|layer| layer.visible) {
+        for symbol in &mut d.symbols {
+            drop_unwritten(Arc::make_mut(&mut symbol.art), true, false, true);
+        }
+    }
+    let d = written_art_with_templates(d, hidden, true);
+    crate::cmd::fonts::legacy_ai_fonts(&d, &d.layers, page)
 }
 
 /// Make the template layers in layer or group `n`, and `n` itself, ordinary layers.
@@ -336,14 +366,14 @@ fn make_templates_plain(n: &mut Node) {
 }
 
 /// `d` without the art that the writer leaves out: the hidden objects that `hidden` leaves out and
-/// the objects at opacity 0.
-fn written_art(mut d: Document, hidden: HiddenObjects) -> Document {
+/// the objects at opacity 0. `keep_clip_type` retains the source of clipping outlines for font checks.
+fn written_art(mut d: Document, hidden: HiddenObjects, keep_clip_type: bool) -> Document {
     let omit = matches!(hidden, HiddenObjects::Omit);
     d.layers.retain(|l| paints(l));
     for layer in &mut d.layers {
         // A hidden layer is written with the hidden objects in it.
         let omit = omit && layer.visible;
-        drop_unwritten(Arc::make_mut(layer), omit, false);
+        drop_unwritten(Arc::make_mut(layer), omit, false, keep_clip_type);
     }
     d
 }
@@ -356,12 +386,12 @@ fn paints(n: &Node) -> bool {
 /// Take the members the writer leaves out ([`paints`], and hidden ones with `omit`) out of layer or
 /// group `n`. The fills, strokes and effects of a layer or group (`n`'s own, or with `shaping` those
 /// of one around it) can take in the shapes of members at opacity 0, which stay then.
-fn drop_unwritten(n: &mut Node, omit: bool, shaping: bool) {
+fn drop_unwritten(n: &mut Node, omit: bool, shaping: bool, keep_clip_type: bool) {
     let shaping = shaping || !n.appearance.items.is_empty() || !n.appearance.effects.is_empty();
     let clip_at = n.clipping_path_index();
     let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. }) = &mut n.kind else { return };
     // One that paints nothing in the file still clips.
-    if let Some(clip) = clip_at.and_then(|at| children.get_mut(at)).filter(|c| !c.visible && omit || !paints(c)) {
+    if !keep_clip_type && let Some(clip) = clip_at.and_then(|at| children.get_mut(at)).filter(|c| !c.visible && omit || !paints(c)) {
         super::export::keep_clip_outline(Arc::make_mut(clip));
     }
     let mut at = 0;
@@ -372,7 +402,7 @@ fn drop_unwritten(n: &mut Node, omit: bool, shaping: bool) {
         clipping || ((shaping || paints(c)) && (c.visible || !omit))
     });
     for c in children {
-        drop_unwritten(Arc::make_mut(c), omit, shaping);
+        drop_unwritten(Arc::make_mut(c), omit, shaping, keep_clip_type);
     }
 }
 
