@@ -70,9 +70,8 @@ fn gradient_strokes_are_kept_from_version_16_on() {
     assert!(!stroked(&back) && warnings.iter().any(|w| w == writer::STROKES), "{warnings:?}");
 }
 
-/// A stroke inside or outside its path that also has a width profile or dashes aligned to corners stays
-/// live from version 15 on, and one of type with a gradient from version 16 on. An older version draws
-/// it as filled outlines, with the warning.
+/// An aligned stroke keeps its width profile or corner-aligned dashes from version 15 on, or its
+/// gradient on type from version 16 on. Older versions keep the artwork as filled outlines and warn.
 #[test]
 fn aligned_strokes_with_newer_settings_stay_live_from_their_version_on() {
     use vectorcraft_doc::StrokeAlign;
@@ -101,11 +100,21 @@ fn aligned_strokes_with_newer_settings_stay_live_from_their_version_on() {
     for (what, first, warning, make) in cases {
         for align in [StrokeAlign::Inside, StrokeAlign::Outside] {
             let doc = make(align);
+            let appearance = &doc.layers[0].children().unwrap()[0].appearance;
+            let gradient = matches!(appearance.stroke_paint(), Paint::Gradient(_));
             for version in [AiVersion::V14, AiVersion::V15, AiVersion::V16] {
                 let live = version == first || version == AiVersion::V16;
                 let (_, back, warnings) = written_as(&doc, version);
                 let what = format!("{what}, {align:?}, {version:?}: {warnings:?}");
                 assert_eq!(any(&back.layers, &|n| stroke_sides(n).contains(&align)), live, "{what}");
+                if !live {
+                    assert!(any(&back.layers, &|n| n.appearance.has_visible_fill()), "{what}: missing filled artwork");
+                } else if gradient {
+                    let aligned_gradient = |item: &AppearanceItem| matches!(item, AppearanceItem::Stroke(s) if s.align == align && matches!(s.paint, Paint::Gradient(_)));
+                    assert!(any(&back.layers, &|n| n.appearance.items.iter().any(aligned_gradient)), "{what}: missing aligned gradient stroke");
+                } else {
+                    assert!(any(&back.layers, &|n| writer::same_appearance(&n.appearance, appearance)), "{what}: appearance changed");
+                }
                 assert_eq!(warnings.iter().any(|w| w == warning), !live, "{what}");
             }
         }
