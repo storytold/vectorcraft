@@ -1938,6 +1938,51 @@ fn a_transform_turns_and_reflects_the_strokes_before_it() {
     }
 }
 
+/// An uneven scale changes the direction of the diagonals of Dark Strokes, Ink Outlines and Sumi-e, and
+/// leaves the strokes and fibers of the filters that only turn as they are. (This one keeps the area, and
+/// with it the filters' lengths.)
+#[test]
+fn an_uneven_scale_changes_the_direction_of_brush_diagonals_only() {
+    let w = 64;
+    let stretch = Effect { id: "distort.transform".into(), params: json!({"scaleH": 200, "scaleV": 50}), visible: true };
+    for (id, params, changes) in [
+        ("artistic.coloredPencil", json!({}), false),
+        ("artistic.roughPastels", json!({}), false),
+        ("artistic.smudgeStick", json!({"strokeLength": 8}), false),
+        ("brushStrokes.darkStrokes", json!({}), true),
+        ("brushStrokes.inkOutlines", json!({"strokeLength": 20}), true),
+        ("brushStrokes.sumiE", json!({"strokeWidth": 12}), true),
+        ("sketch.chalkCharcoal", json!({}), false),
+        ("sketch.charcoal", json!({}), false),
+        ("sketch.waterPaper", json!({}), false),
+    ] {
+        let paint = Effect { id: id.into(), params, visible: true };
+        let plain = directional_strokes(std::slice::from_ref(&paint), w);
+        let stretched = directional_strokes(&[paint, stretch.clone()], w);
+        assert_eq!(stretched != plain, changes, "{id}");
+    }
+}
+
+/// The threads of Rough Pastels' canvas run along the page's axes whatever turns its strokes. On flat
+/// art the strokes have one color, so the drawing shows only the threads.
+#[test]
+fn turned_rough_pastels_strokes_leave_the_surface_on_the_page_axes() {
+    let w = 64;
+    let drawn = |mut params: serde_json::Value, basis: Option<serde_json::Value>| {
+        if let Some(basis) = basis {
+            params["_textureBasis"] = basis;
+        }
+        directional_texture(&[Effect { id: "artistic.roughPastels".into(), params, visible: true }], w)
+    };
+    let canvas = json!({"texture": "canvas", "relief": 20, "lightDirection": "bottom"});
+    let plain = drawn(canvas.clone(), None);
+    // Light from below shows the threads that run across.
+    let (across, down) = axis_variation(&plain, w);
+    assert!(down > across, "{across} across, {down} down");
+    let turned = drawn(canvas, Some(json!([0, -1, 1, 0])));
+    assert!(turned == plain, "the surface turned with the strokes");
+}
+
 /// An uneven scale neither stretches nor skews a pattern, which follows only the turn or
 /// reflection, through several Transform effects too.
 #[test]
