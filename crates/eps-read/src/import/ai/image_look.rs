@@ -240,8 +240,8 @@ pub enum ImageLook {
 /// look on the pages the reader compares it with, and the order the image's blurs draw in
 /// ([`blurs_follow`]), which the caller checks first. What geometry effects make for the comparison is
 /// taken from `work`, what a save has for all of them. The reader has four times as much and draws the
-/// image once more for each of the `pages` it is on, so `work` gives as much again for each four
-/// drawings after the first four.
+/// image `more` times after this comparison, once for each page it is on among them, so `work` gives as
+/// much again for each four drawings after the first four.
 pub fn image_draws_as(
     object: &Node,
     appearance: &Appearance,
@@ -249,7 +249,7 @@ pub fn image_draws_as(
     patterns: &[PatternDef],
     images: &BTreeMap<String, ImageBlob>,
     ppi: f64,
-    (work, pages): (&mut EffectWork, usize),
+    (work, more): (&mut EffectWork, usize),
 ) -> ImageLook {
     if !can_compare(appearance, look) {
         return ImageLook::NotCompared;
@@ -269,7 +269,7 @@ pub fn image_draws_as(
         0 => warped_alike(&live, &drawn, None, NodeId(0), &shared, &[], &mut spent),
         made => copied_alike(&live, &drawn, made, None, NodeId(0), &shared, &mut spent),
     };
-    let extra = pages / 4;
+    let extra = more / 4;
     let alike = if alike && extra > 0 {
         // Charge all extra drawings at once using the work spent on the first comparison.
         let anchors = work.anchors() - spent.work.anchors();

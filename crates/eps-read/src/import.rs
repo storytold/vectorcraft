@@ -157,7 +157,7 @@ pub use ai::{MAX_DASH_CHECKS, aligns_dashes, dashed_path_opens_live, dashed_type
 pub use ai::{MAX_FILE_LOOK_PAIRS, measure_with_strokes};
 #[cfg(any(test, feature = "work-count"))]
 pub use ai::{MAX_OUTLINE_LINES, OPEN_WORK_LIMIT, SAVE_WORK_LIMIT};
-pub use ai::{MAX_PAGE_COMPARISONS, compared_in_mask, compared_pages, compared_whole_in_mask, page_comparisons, shown_in_masks};
+pub use ai::{MAX_PAGE_COMPARISONS, compared_in_mask, compared_pages, page_comparisons, shown_in_masks};
 pub use ai::{PathShares, bends_path, blurs_follow, image_checks, path_row_takes, stores_too_many, without_raster_effects};
 pub use ate::mojikumi as mojikumi_file;
 pub use ate::{

@@ -3024,17 +3024,6 @@ pub fn compared_in_mask(object: &Node) -> bool {
     draws_apart(object, ap) || moves_more(object, ap) || (matches!(object.kind, NodeKind::Group { .. }) && (!ap.items.is_empty() || with_looks()))
 }
 
-/// Is group `object` in the art of an opacity mask compared as a whole whenever it is read with its style
-/// ([`compared_in_mask`]), so that what its members and their opacity masks hold takes no comparison of its
-/// own: has it a Transform that makes copies, or an effect that moves more than its outline
-/// ([`moves_more`])? This is `false` for the other groups that [`compared_in_mask`] takes, because whether
-/// they are compared depends on how their members were read: one with paint of its own, one whose Transform
-/// scales strokes apart from their outlines ([`scales_strokes_apart`]), and one with an effect that is read
-/// only with the drawn looks of its members ([`moves_with`]).
-pub fn compared_whole_in_mask(object: &Node) -> bool {
-    makes_copies(object, &object.appearance) || moves_more(object, &object.appearance)
-}
-
 /// `look`, the drawn look of `object`, as it can take the object's place in an opacity mask or a
 /// compound path ([`Reader::masked_looks`], [`Reader::part_looks`]). When the look itself is on `%_`
 /// lines, `copies` is `None`. Otherwise the look loses its copies on those lines and keeps its text slots
@@ -8538,30 +8527,6 @@ mod tests {
             let mut n = Node::clone(&object);
             n.appearance.effects = vec![e];
             assert_eq!(compared_in_mask(&n), compared, "{what}");
-        }
-    }
-
-    /// A group in a mask is told to be compared as a whole for an effect that moves its member's opacity
-    /// mask and for a Transform's copies, not for a shadow, and not for a move of outlines alone.
-    #[test]
-    fn a_group_in_a_mask_is_compared_as_a_whole_for_what_its_effect_moves() {
-        let effect = |id: &str, params| vectorcraft_doc::Effect { id: id.into(), params, visible: true };
-        let moved = || effect("distort.transform", serde_json::json!({"moveH": 20.0}));
-        let copied = || effect("distort.transform", serde_json::json!({"moveH": 20.0, "copies": 1}));
-        let shadow = || effect("stylize.dropShadow", serde_json::json!({}));
-        for (what, masked, e, whole) in [
-            ("moved", false, moved(), false),
-            ("moved with a mask in it", true, moved(), true),
-            ("copied", false, copied(), true),
-            ("with a shadow and a mask in it", true, shadow(), false),
-        ] {
-            let mut member = Node::clone(&square(2, Paint::solid(vectorcraft_color::Color::rgb(0.0, 0.0, 1.0))));
-            if masked {
-                member.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(Node::group(NodeId(7), vec![]), true)));
-            }
-            let mut group = Node::group(NodeId(1), vec![Arc::new(member)]);
-            group.appearance.effects = vec![e];
-            assert_eq!(compared_whole_in_mask(&group), whole, "{what}");
         }
     }
 
