@@ -2160,6 +2160,21 @@ fn knocked_out(d: &Document) -> Vec<Vec<&'static str>> {
     groups
 }
 
+/// A see-through stroke that comes off a line of replacement text counts with the text it strokes alone: opaque type
+/// under another span of that line is in no knockout group with it, and type under the stroke is.
+#[test]
+fn a_stroke_off_a_line_counts_only_the_replacement_text_it_strokes() {
+    let font = b"<< /Type /Font /Subtype /TrueType /BaseFont /SourceSans3-Regular /Encoding /WinAnsiEncoding /FirstChar 46 /LastChar 66 /Widths [249 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 544 588] >>";
+    // The stroke is in a group with its own fill, which it shows.
+    for (x, size) in [(0, 2), (26, 3)] {
+        let spans = "/Span << /ActualText (W) >> BDC (A) Tj EMC 2 Tr /Span << /ActualText (B) >> BDC (B) Tj EMC 0 Tr";
+        let content = format!("/G gs 0.5 w 1 0 0 rg /F 30 Tf {x} 16 Td (.) Tj {} -16 Td {spans}", -x);
+        let d = import(&super::actual_text::custom_pdf(&content, font, "/ExtGState << /G << /ca 1 /CA 0.5 >> >>", &[])).unwrap();
+        assert_eq!(type_looks(&d).len(), 3, "{x}: {:?}", type_looks(&d));
+        assert_eq!(knocked_out(&d), [vec!["type"; size]], "{x}: {:?}", type_looks(&d));
+    }
+}
+
 /// A see-through or blended glyph of a span drawn over one of its text object is in a knockout group with
 /// the type of that one, so that it replaces it (ISO 32000-1, 9.3.8), and so is each one after it. An
 /// opaque one hides what is below it without a group. With text knockout off, and in another text object,

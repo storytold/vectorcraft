@@ -984,7 +984,9 @@ impl LineStrokes {
     /// ([`DrawnLine::place`]). Where one of them can't be, those of its layer are one object with
     /// all the text of the line, which is set as the line is: each layer makes at most one.
     pub fn finish(self, t: &TextObject, facts: &LineFacts) -> Vec<(TextObject, f32, LineFacts)> {
-        let Some(of) = self.of else { return self.lines.into_iter().filter_map(|(_, line)| line.finish()).collect() };
+        // Only type of a text object with text knockout on is compared by its undrawn ink.
+        let compared = facts.knockout_object.is_some();
+        let Some(of) = self.of else { return self.lines.into_iter().filter_map(|(_, line)| line.finish_told(compared)).collect() };
         let (of, layers) = *of;
         let line = DrawnLine::of(t, facts);
         // The layer that is one object, and where the objects of the layer finished last start.
@@ -1000,11 +1002,16 @@ impl LineStrokes {
             }
             let opacity = stroke.opacity;
             let Some(from) = stroke.over_from else {
-                finished.extend(stroke.finish());
+                finished.extend(stroke.finish_told(compared));
                 continue;
             };
-            let Some((mut stroke, _, mut told)) = stroke.finish() else { continue };
+            let Some((mut stroke, _, mut told)) = stroke.finish_told(compared) else { continue };
+            let before = stroke.xf;
             if let Some(back) = line.place(&mut stroke, from) {
+                let moved = stroke.xf * before.inverse();
+                for ink in &mut told.undrawn_ink {
+                    *ink = moved.transform_rect_bbox(*ink);
+                }
                 if let Some(spacing) = &mut told.respace {
                     spacing.back = back;
                 }
@@ -1013,7 +1020,7 @@ impl LineStrokes {
                 continue;
             }
             finished.truncate(last.1);
-            finished.extend(of.stroked_whole(&layers, layer).finish());
+            finished.extend(of.stroked_whole(&layers, layer).finish_told(compared));
             whole = Some(layer);
         }
         finished
@@ -1915,10 +1922,11 @@ impl TextLine {
         self.runs.iter().enumerate().map(run_ink).collect()
     }
 
-    /// The ink of each run of replacement text that the file's glyphs don't draw, as the type is
+    /// The ink of each painted run of replacement text that the file's glyphs don't draw, as the type is
     /// [laid out](Self::laid_inks): [`PAST_ANY_PAGE`] where that isn't known.
     pub fn undrawn_ink(&self) -> Vec<Rect> {
-        let shows = |(.., text): &(Look, f64, String)| !text.chars().all(is_space);
+        let painted = |look: &Look| look.fill.is_some() || look.stroke.is_some();
+        let shows = |(look, _, text): &(Look, f64, String)| painted(look) && !text.chars().all(is_space);
         let undrawn: Vec<bool> = self.undrawn_runs().into_iter().zip(&self.runs).map(|(undrawn, run)| undrawn && shows(run)).collect();
         if !undrawn.contains(&true) {
             return vec![];
@@ -2616,6 +2624,12 @@ impl TextLine {
         }
         (look.stroke, look.overprint_stroke) = (Some(stroke), overprint);
         true
+    }
+
+    /// [`Self::finish`], with its [`Self::undrawn_ink`] where type is `compared` by it.
+    pub fn finish_told(self, compared: bool) -> Option<(TextObject, f32, LineFacts)> {
+        let undrawn_ink = if compared { self.undrawn_ink() } else { vec![] };
+        self.finish().map(|(t, opacity, facts)| (t, opacity, LineFacts { undrawn_ink, ..facts }))
     }
 
     /// The point type object, its opacity and what else the line tells.
