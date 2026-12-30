@@ -9,8 +9,9 @@ use craft::ui::patterns::form_dialogs::{DialogFields, Param};
 use serde_json::{Value, json};
 use vectorcraft_color::hsb_to_rgb;
 
-use super::color_balance::{Adjust, percent_row};
+use super::color_balance::{Adjust, PERCENT_RANGE, percent_row};
 use super::color_context::OwnerProfiles;
+use super::set_rules::set_number_in;
 use crate::VectorcraftApp;
 
 pub use super::color_balance::Open;
@@ -57,6 +58,7 @@ fn rows(_: &OwnerProfiles) -> Vec<Param> {
             percent_row(ui, fields, "intensity", tl!("Intensity"), intensity_rail);
             ui.response()
         })
+        .on_set(|fields, key, value| set_number_in(fields, key, &value, PERCENT_RANGE))
         // The slider row draws its own caption.
         .hide_caption(),
     ]

@@ -6,12 +6,14 @@ use craft_geom::Rect;
 use serde_json::Value;
 use vectorcraft_cad::hpgl::write::{DEFAULT_TOLERANCE, MANY_COLORS, MAX_PENS, TOLERANCE_RANGE};
 use vectorcraft_cad::hpgl::{HpglOptions, HpglOutput, Origin, ReadError, Version};
-use vectorcraft_doc::Document;
+use vectorcraft_doc::{Document, Node};
 
 use super::super::{Result, bad, number_or, switch_or, text_param};
 use super::reader::{Read, Reading, Source};
 use super::{ArtboardPick, Encoded, FormatOption};
 use crate::EngineError;
+use crate::cmd::links::LinkBase;
+use crate::cmd::place::document::measured_full;
 
 const C: &str = "document.export";
 
@@ -110,23 +112,27 @@ fn hex(v: &Value) -> Option<[u8; 3]> {
 }
 
 /// Check the HP-GL options and the artboard choice in `p` for an export of `doc`, as the export
-/// reads them, without exporting (dialogs keep themselves open on an error).
-pub fn check(doc: &Document, p: &Value) -> std::result::Result<(), String> {
+/// reads them, without exporting (dialogs keep themselves open on an error). The files of links are
+/// looked for from `base`, and are read only to measure the bounds of the art.
+pub fn check(doc: &Document, p: &Value, base: LinkBase<'_>) -> std::result::Result<(), String> {
     let run = || -> Result<()> {
         parse(p)?;
-        with_plotted(doc, p, |_, _| Ok(()))
+        let passes = |doc: &Document| with_plotted(doc, p, |_, _| Ok(()));
+        if super::encode::use_artboards(C, p)? == Some(false) { measured_full(doc, base, passes) } else { passes(doc) }
     };
     run().map_err(|e| e.to_string())
 }
 
 /// The pen table an export of `doc` with the options and artboard choice in `p`, and no `pens`,
-/// uses: pen 1's color first, as `#rrggbb` colors. Empty when nothing is plotted; an error when
-/// the options or the artboard choice are refused.
-pub fn automatic_pens(doc: &Document, p: &Value) -> std::result::Result<Vec<String>, String> {
-    used_pens(doc, p).map(|(pens, _)| pens).map_err(|e| e.to_string())
+/// uses: pen 1's color first, as `#rrggbb` colors. Placed documents are resolved from `base`, as in
+/// the export. Linked images are not opened. Empty when nothing is plotted; an error when the
+/// options or the artboard choice are refused.
+pub fn automatic_pens(doc: &Document, p: &Value, base: LinkBase<'_>) -> std::result::Result<Vec<String>, String> {
+    measured_full(doc, base, |full| used_pens(full, p)).map(|(pens, _)| pens).map_err(|e| e.to_string())
 }
 
-/// [`automatic_pens`], and whether the art has more colors than a plot has pens.
+/// [`automatic_pens`] of `doc`, whose links have their files back, and whether the art has more colors
+/// than a plot has pens.
 pub(super) fn used_pens(doc: &Document, p: &Value) -> Result<(Vec<String>, bool)> {
     let mut q = p.clone();
     if let Some(o) = q.as_object_mut() {
@@ -154,9 +160,10 @@ fn with_plotted<T>(doc: &Document, p: &Value, f: impl FnOnce(&Document, Vec<Rect
     let doc = &*doc.without_template_sublayers();
     let use_artboards = super::encode::use_artboards(C, p)?;
     let brushes = vectorcraft_brush::BrushLookup::default();
+    let left_out = |n: &Node| vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n);
+    // This measures the art as `doc` holds it and opens no placed files: the callers gave it theirs back.
     if use_artboards == Some(false)
-        && let Some((art, q)) =
-            super::encode::art_page(C, format.id, doc, p, true, |n| vectorcraft_cad::hpgl::write::plots_nothing(doc, &brushes, n))?
+        && let Some((art, q)) = super::encode::art_page(C, format.id, doc, p, LinkBase::default(), true, left_out)?
     {
         let (_, regions) = boards(&art, &q, None)?;
         return f(&art, regions);

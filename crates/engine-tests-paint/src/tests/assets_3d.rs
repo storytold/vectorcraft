@@ -104,6 +104,70 @@ fn export_3d_object_leaves_flat_objects_in_the_selection_out() {
     assert!(s.execute("assets.add3D", &json!({"ids": [plain, outer]})).is_err(), "ids are still refused");
 }
 
+/// Export collects the 3D compound shape for normal selection and the member for Layers targeting.
+#[test]
+fn export_3d_object_collects_the_compound_shape_of_a_selected_member() {
+    let mut s = session();
+    let square =
+        |s: &mut Session, x: f64| run(s, "shape.rectangle", json!({"x": x, "y": 10.0, "width": 40.0, "height": 30.0}))["id"].as_u64().unwrap();
+    let (a, b) = (square(&mut s, 10.0), square(&mut s, 30.0));
+    run(&mut s, "select.set", json!({"ids": [a, b]}));
+    let shape = run(&mut s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "effect.apply", json!({"ids": [shape], "effect": "threeD.extrude", "item": null}));
+    run(&mut s, "layer.target", json!({"id": a}));
+    let history = undo_len(&s);
+    let before = s.doc().unwrap().doc.clone();
+    let selection = s.doc().unwrap().selection.clone();
+    let error = s.execute("assets.add3D", &json!({})).unwrap_err().to_string();
+    assert!(error.contains("select an object with a 3D effect"), "{error}");
+    assert_eq!(undo_len(&s), history);
+    assert!(std::sync::Arc::ptr_eq(&s.doc().unwrap().doc, &before));
+    assert_eq!(s.doc().unwrap().selection, selection);
+
+    run(&mut s, "select.set", json!({"ids": [a]}));
+    let asset = run(&mut s, "assets.add3D", json!({}));
+    assert_eq!(asset["added"], 1);
+    assert_eq!(run(&mut s, "assets.list", json!({}))["assets"][0]["nodes"], json!([shape]));
+
+    run(&mut s, "effect.apply", json!({"ids": [b], "effect": "threeD.extrude", "item": null}));
+    run(&mut s, "select.set", json!({"ids": [b]}));
+    let collected = run(&mut s, "assets.add3D", json!({}));
+    assert_eq!(collected["assets"], asset["assets"]);
+    assert_eq!(collected["added"], 0);
+
+    run(&mut s, "layer.target", json!({"id": b}));
+    assert_eq!(run(&mut s, "assets.add3D", json!({}))["added"], 1);
+    assert_eq!(run(&mut s, "assets.list", json!({}))["assets"][1]["nodes"], json!([b]));
+
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "effect.remove", json!({"ids": [shape], "index": 0, "item": null}));
+    run(&mut s, "select.set", json!({"ids": [b]}));
+    assert_eq!(run(&mut s, "assets.add3D", json!({}))["added"], 1);
+    assert_eq!(run(&mut s, "assets.list", json!({}))["assets"][1]["nodes"], json!([b]));
+}
+
+#[test]
+fn export_3d_object_collects_a_member_when_the_compound_effect_is_on_a_fill() {
+    let mut s = session();
+    let member = run(&mut s, "shape.rectangle", json!({"x": 10.0, "y": 10.0, "width": 40.0, "height": 30.0}))["id"].as_u64().unwrap();
+    let other = run(&mut s, "shape.rectangle", json!({"x": 30.0, "y": 10.0, "width": 40.0, "height": 30.0}))["id"].as_u64().unwrap();
+    run(&mut s, "select.set", json!({"ids": [member, other]}));
+    let shape = run(&mut s, "object.compoundShape.make", json!({}))["id"].as_u64().unwrap();
+    run(&mut s, "appearance.addFill", json!({"ids": [shape]}));
+    run(&mut s, "effect.apply", json!({"ids": [shape], "effect": "threeD.extrude", "item": null}));
+    s.edit("fill", |d, _| {
+        let n = d.node_mut(vectorcraft_doc::NodeId(shape)).unwrap();
+        let fx = n.appearance.effects.remove(0);
+        n.appearance.fill_mut().unwrap().effects.push(fx);
+        Ok(())
+    })
+    .unwrap();
+    run(&mut s, "effect.apply", json!({"ids": [member], "effect": "threeD.extrude", "item": null}));
+    run(&mut s, "select.set", json!({"ids": [member]}));
+    assert_eq!(run(&mut s, "assets.add3D", json!({}))["added"], 1);
+    assert_eq!(run(&mut s, "assets.list", json!({}))["assets"][0]["nodes"], json!([member]));
+}
+
 #[test]
 fn the_format_is_set_per_asset_and_only_a_change_is_an_undo_step() {
     let mut s = session();

@@ -209,11 +209,8 @@ fn standalone_alpha(doc: &Document, surface: &SurfaceMaterial) -> ReadResult<Opt
     if !format.caps().alpha {
         return Ok(None);
     }
-    let options = craft_image_codecs::DecodeOptions {
-        limits: craft_image_codecs::Limits { max_width: u32::MAX, max_height: u32::MAX, max_pixels: u64::MAX, max_alloc: MAX_MAP_ALLOC },
-        keep_orientation: true,
-    };
-    let base = vectorcraft_doc::decode::decode_stored(&blob.bytes, &options).map_err(failure)?;
+    let limits = craft_image_codecs::Limits { max_width: u32::MAX, max_height: u32::MAX, max_pixels: u64::MAX, max_alloc: MAX_MAP_ALLOC };
+    let base = vectorcraft_doc::decode::decode_stored(&blob.bytes, &limits).map_err(failure)?;
     if !base.has_translucency() {
         return Ok(None);
     }

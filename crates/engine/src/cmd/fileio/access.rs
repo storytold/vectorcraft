@@ -321,16 +321,18 @@ pub(crate) fn with_readable_settings_folder(doc: &vectorcraft_doc::Document) -> 
     std::borrow::Cow::Owned(kept)
 }
 
-/// `doc` as a native file holds it: [`with_readable_settings_folder`] and, unless the file keeps its
-/// linked images whole (`include_linked`), with a preview for each way its objects show a linked image
-/// ([`crate::cmd::links::with_previews_apart`]).
+/// `doc` as a native file holds it: [`with_readable_settings_folder`], the previews of its placed
+/// documents in its color settings ([`crate::cmd::place::document::with_current_previews`]) and, unless
+/// the file keeps its linked images whole (`include_linked`), with a preview for each way its objects
+/// show a linked image ([`crate::cmd::links::with_previews_apart`]).
 pub(super) fn for_native_file(doc: &vectorcraft_doc::Document, include_linked: bool) -> std::borrow::Cow<'_, vectorcraft_doc::Document> {
     use std::borrow::Cow;
+    let previews: fn(&vectorcraft_doc::Document) -> Cow<'_, vectorcraft_doc::Document> =
+        if include_linked { crate::cmd::place::document::with_current_previews } else { crate::cmd::links::with_previews_apart };
     match with_readable_settings_folder(doc) {
-        kept if include_linked => kept,
-        Cow::Borrowed(doc) => crate::cmd::links::with_previews_apart(doc),
+        Cow::Borrowed(doc) => previews(doc),
         Cow::Owned(kept) => {
-            let apart = match crate::cmd::links::with_previews_apart(&kept) {
+            let apart = match previews(&kept) {
                 Cow::Borrowed(_) => None,
                 Cow::Owned(apart) => Some(apart),
             };
@@ -650,16 +652,23 @@ pub(super) fn open_document_file(_: &str) -> Result<Option<super::reader::OpenFi
 }
 
 /// The drawing at `path` that an external reference names, opened to be read in parts. `None` when it
-/// may not be read or can't be opened. A change during the read returns an error.
+/// may not be read or there is no such file. Any other failure to open it, or a change meanwhile, is an error.
 #[cfg(not(target_arch = "wasm32"))]
 pub(super) fn open_xref(path: &str) -> std::result::Result<Option<super::reader::OpenFile>, SourceError> {
     if may_read(path).is_err() {
         return Ok(None);
     }
-    match super::reader::OpenFile::open(std::path::Path::new(path)) {
-        Ok(file) => Ok(Some(file)),
-        Err(e @ SourceError::Changed) => Err(e),
-        Err(_) => Ok(None),
+    if_there(super::reader::OpenFile::open(std::path::Path::new(path)))
+}
+
+/// The file `opened`; `None` when it did not open because there is none at its path or it may not be read.
+#[cfg(not(target_arch = "wasm32"))]
+fn if_there(opened: std::result::Result<super::reader::OpenFile, SourceError>) -> std::result::Result<Option<super::reader::OpenFile>, SourceError> {
+    use std::io::ErrorKind::{InvalidInput, NotADirectory, NotFound, PermissionDenied};
+    match opened {
+        // `InvalidInput` is a folder, a device or a path that can't name a file.
+        Err(SourceError::Io(e)) if matches!(e.kind(), NotFound | PermissionDenied | InvalidInput | NotADirectory) => Ok(None),
+        opened => opened.map(Some),
     }
 }
 
@@ -1516,6 +1525,19 @@ pub(crate) fn write_new_file(path: &str, _: &[u8]) -> Result<()> {
 mod tests {
     use super::*;
     use crate::file_access::{AutomationRoots, confine};
+
+    #[test]
+    fn only_a_reference_that_is_not_there_or_may_not_be_read_counts_as_not_found() {
+        use std::io::{Error, ErrorKind};
+        for kind in [ErrorKind::NotFound, ErrorKind::PermissionDenied] {
+            assert!(matches!(if_there(Err(SourceError::Io(kind.into()))), Ok(None)), "{kind}");
+        }
+        assert_eq!(if_there(Err(SourceError::Io(Error::other("too many open files")))).unwrap_err().to_string(), "too many open files");
+        assert!(matches!(if_there(Err(SourceError::Changed)), Err(SourceError::Changed)));
+        let dir = vectorcraft_testkit::TempDir::new("access-no-reference");
+        assert!(matches!(open_xref(dir.to_str().unwrap()), Ok(None)), "a folder");
+        assert!(matches!(open_xref(dir.join("gone.dxf").to_str().unwrap()), Ok(None)));
+    }
 
     #[test]
     fn inline_data_checks_free_memory_for_its_decoded_size() {

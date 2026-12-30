@@ -2,6 +2,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use craft_geom::{PathData, bez::has_length};
@@ -10,7 +11,7 @@ use vectorcraft_brush::BrushLookup;
 use vectorcraft_doc::node::ClipPaint;
 use vectorcraft_doc::{Appearance, Document, Node, NodeKind, Symbol, split_clipping_path};
 
-use super::{MAX_NEST, adds_plot_art, paints, plots_nothing, top_stroke};
+use super::{MAX_NEST, PlacedBoxes, adds_plot_art, paints, plots_nothing, top_stroke};
 
 /// Why art of a document is not in its plot. Guides, template layers and images without line art of
 /// their own are left out of these notes. Symbols, live objects and placed files each count as one
@@ -68,7 +69,7 @@ fn has_own_look(doc: &Document, brushes: &BrushLookup, n: &Node) -> bool {
 
 /// The members of group or layer `n` without its clipping path and without the source art of a Shaper
 /// group, its first member, which draws nothing.
-fn members(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
+pub(super) fn members(n: &Node) -> impl Iterator<Item = &Arc<Node>> {
     let skipped = n.clipping_path_index().or_else(|| n.extras().shaper.is_some().then_some(0));
     n.children().into_iter().flatten().enumerate().filter(move |(i, _)| Some(*i) != skipped).map(|(_, c)| c)
 }
@@ -93,8 +94,9 @@ fn path_has_length(path: &PathData) -> bool {
 }
 
 /// Would a plot draw some of `n` if it lay on the plotted region? A placed file counts as drawn, whatever
-/// it holds. `nest`: how many symbols are around `n`. `seen`: what the search of the whole plot has found
-/// so far, and can still copy.
+/// it holds, except one with too many objects to be drawn, which draws nothing wherever it lies. `nest`:
+/// how many symbols are around `n`. `seen`: what the search of the whole plot has found so far, and can
+/// still copy.
 pub(super) fn draws(doc: &Document, brushes: &BrushLookup, n: &Node, nest: u32, seen: &SeenSymbols) -> bool {
     n.visible && shown_draws(doc, brushes, n, nest, seen)
 }
@@ -113,6 +115,8 @@ pub(super) struct SeenSymbols {
     plain: RefCell<HashMap<String, PlainLook>>,
     /// Did the current look leave out an instance because too little was left to copy its art?
     cut: Cell<bool>,
+    /// The placed files of the document. `None` in a search that takes them all to fit in a plot.
+    files: Option<Rc<PlacedBoxes>>,
 }
 
 /// What looks at the art of one symbol found, by how many symbols were around the instance. A deeper look
@@ -128,7 +132,18 @@ struct PlainLook {
 
 impl SeenSymbols {
     pub(super) fn new(left: usize) -> Self {
-        Self { left: Cell::new(left), sizes: RefCell::default(), plain: RefCell::default(), cut: Cell::new(false) }
+        Self { left: Cell::new(left), sizes: RefCell::default(), plain: RefCell::default(), cut: Cell::new(false), files: None }
+    }
+
+    /// The same search, in which the files of `files` that have too many objects to be drawn draw nothing.
+    pub(super) fn with_files(self, files: Rc<PlacedBoxes>) -> Self {
+        Self { files: Some(files), ..self }
+    }
+
+    /// Does `n` show nothing but placed files with too many objects to be drawn
+    /// ([`PlacedBoxes::only_oversized`])?
+    fn only_oversized(&self, doc: &Document, n: &Node) -> bool {
+        self.files.as_ref().is_some_and(|files| files.only_oversized(&doc.symbol_boxes().quick(), n))
     }
 
     /// Take a copy of the art of `s` from what is left. `false`, with nothing taken, when it is larger.
@@ -198,17 +213,18 @@ fn shown_draws(doc: &Document, brushes: &BrushLookup, n: &Node, nest: u32, seen:
     }
     match &n.kind {
         NodeKind::Layer { .. } | NodeKind::Group { .. } => {
-            (has_own_look(doc, brushes, n) && holds_art(doc, n)) || contents_draw(doc, brushes, n, nest, seen)
+            (has_own_look(doc, brushes, n) && holds_art(doc, n) && !seen.only_oversized(doc, n)) || contents_draw(doc, brushes, n, nest, seen)
         }
         NodeKind::SymbolInstance { symbol, .. } => {
-            instance_has_own_look(doc, brushes, n) || (nest < MAX_NEST && seen.instance_draws(doc, brushes, n, symbol, nest))
+            (instance_has_own_look(doc, brushes, n) && !seen.only_oversized(doc, n))
+                || (nest < MAX_NEST && seen.instance_draws(doc, brushes, n, symbol, nest))
         }
         NodeKind::Blend { .. } | NodeKind::Envelope { .. } | NodeKind::Repeat(_) | NodeKind::Intertwine { .. } => {
-            has_own_look(doc, brushes, n) || live_draws(doc, brushes, n, nest, seen)
+            !seen.only_oversized(doc, n) && (has_own_look(doc, brushes, n) || live_draws(doc, brushes, n, nest, seen))
         }
         NodeKind::Image(_) => true,
         NodeKind::Text(_) => holds_art(doc, n) || n.type_path_shape().is_some_and(|frame| paints(doc, brushes, &frame)),
-        _ => holds_art(doc, n),
+        _ => holds_art(doc, n) && !seen.only_oversized(doc, n),
     }
 }
 

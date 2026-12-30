@@ -1555,6 +1555,51 @@ fn opaque_backgrounds_reach_as_far_as_the_advances() {
     assert!(drawn(1, arial(), "Hi", &[]).iter().all(|n| matches!(n.kind, NodeKind::Text(_))));
 }
 
+/// Underlined or struck-through spaces draw their bars, as a path across the spaces: from where the
+/// alignment puts a line as long as their advances, or across a piece of the line that is only spaces.
+#[test]
+fn lines_under_and_through_spaces_alone_are_drawn() {
+    let mm = 72.0 / 25.4;
+    let transparent = |align: i32, x: i32, font: Vec<u8>, s: &str, dx: &[i32]| on_background(1, align, x, font, s, dx);
+    let underlined = || font_of("Arial", true);
+    let bars = |n: &Node| {
+        let NodeKind::Path { path, .. } = &n.kind else { panic!("a path: {n:?}") };
+        (path.subpaths.len(), n.geometric_bounds().unwrap())
+    };
+    // The width of two spaces without advances.
+    let (count, own) = bars(&transparent(24, 1000, underlined(), "  ", &[])[0]);
+    assert!(count == 1 && own.y0 > 15.0 * mm && own.height() < 2.0 * mm, "{count} {own:?}");
+    // Left, centered and right aligned: with advances of 20 and 10 mm from 10 to 40 mm each time.
+    for (align, x, from) in [(24, 1000, 10.0 * mm), (30, 2500, 25.0 * mm - own.width() / 2.0), (26, 4000, 40.0 * mm - own.width())] {
+        let layer = transparent(align, x, underlined(), "  ", &[]);
+        let (_, b) = bars(&layer[0]);
+        assert!(layer.len() == 1 && (b.x0 - from).abs() < 0.01 && (b.width() - own.width()).abs() < 0.01, "{align}: {b:?}");
+        let layer = transparent(align, x, underlined(), "  ", &[2000, 1000]);
+        let (_, b) = bars(&layer[0]);
+        assert!(layer.len() == 1 && (b.x0 - 10.0 * mm).abs() < 0.01 && (b.x1 - 40.0 * mm).abs() < 0.01, "{align}: {b:?}");
+    }
+    // Advances of 20 mm there and back, by a space or by the NUL after one: the bar covers the way.
+    for s in ["  ", " \0"] {
+        let layer = transparent(24, 1000, underlined(), s, &[2000, -2000]);
+        let (_, b) = bars(&layer[0]);
+        assert!(layer.len() == 1 && (b.x0 - 10.0 * mm).abs() < 0.01 && (b.x1 - 30.0 * mm).abs() < 0.01, "{s:?}: {b:?}");
+    }
+    // Each line of spaces has its own bar, and a font that is struck through as well has two.
+    let mut both = underlined();
+    both[26] = 1;
+    let counts = [(underlined(), " \n  "), (both.clone(), "  "), (both, " \n  ")].map(|(font, s)| bars(&transparent(26, 4000, font, s, &[])[0]).0);
+    assert_eq!(counts, [2, 2, 4]);
+    // On an opaque background the bar lies over the cells.
+    let layer = on_background(2, 24, 1000, underlined(), "  ", &[]);
+    assert_eq!(layer.iter().map(|n| fill_rgb(n)).collect::<Vec<_>>(), [Some([0, 255, 0]), Some([0, 0, 0])]);
+    // Advances further than tracking reaches leave the space a piece of its own, from 130 to 250 mm.
+    let layer = transparent(24, 1000, underlined(), "H i", &[12000, 12000, 1000]);
+    let kinds: Vec<bool> = layer.iter().map(|n| matches!(n.kind, NodeKind::Text(_))).collect();
+    assert_eq!(kinds, [true, false, false, true]);
+    let (_, b) = bars(&layer[2]);
+    assert!((b.x0 - 130.0 * mm).abs() < 0.01 && (b.x1 - 250.0 * mm).abs() < 0.01, "{b:?}");
+}
+
 /// The first text object of `d`.
 fn first_text(d: &Document) -> TextObject {
     all(d)

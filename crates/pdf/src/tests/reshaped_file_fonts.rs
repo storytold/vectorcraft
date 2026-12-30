@@ -54,10 +54,15 @@ fn pages_with_art(lines: &[&str], art: &str, resources: &str, extra: Vec<Vec<u8>
 
 /// [`pages_with_art`] with `catalog` among the entries of the file's catalog.
 pub(super) fn pages_with_catalog(lines: &[&str], art: &str, resources: &str, extra: Vec<Vec<u8>>, pages: usize, catalog: &str) -> Vec<u8> {
+    pages_showing(&GLYPHS, lines, art, resources, extra, pages, catalog)
+}
+
+/// [`pages_with_catalog`] whose font shows the characters `glyphs` gives, as [`GLYPHS`] does.
+fn pages_showing(glyphs: &[(char, &str)], lines: &[&str], art: &str, resources: &str, extra: Vec<Vec<u8>>, pages: usize, catalog: &str) -> Vec<u8> {
     let program = renamed(&matra_font().expect("the test font builds"), &[("Matratest", "Carrytest")]);
     let utf16 = |text: &str| text.encode_utf16().map(|unit| format!("{unit:04X}")).collect::<String>();
-    let rows: Vec<String> = GLYPHS.iter().map(|&(letter, text)| format!("<{:04X}> <{}>", gid(letter), utf16(text))).collect();
-    let widths: Vec<String> = GLYPHS.iter().map(|&(letter, _)| format!("{} [{}]", gid(letter), width(letter))).collect();
+    let rows: Vec<String> = glyphs.iter().map(|&(letter, text)| format!("<{:04X}> <{}>", gid(letter), utf16(text))).collect();
+    let widths: Vec<String> = glyphs.iter().map(|&(letter, _)| format!("{} [{}]", gid(letter), width(letter))).collect();
     let map = format!(
         "/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CMapType 2 def 1 begincodespacerange <0000> <FFFF> endcodespacerange {} beginbfchar {} endbfchar endcmap end end",
         rows.len(),
@@ -155,6 +160,18 @@ fn a_conjunct_and_a_vowel_sign_in_a_font_the_file_carries_open_as_type() {
     assert_eq!(lines.len(), 2, "{:?}", report.warnings);
     assert_draws(&lines[0], "\u{0915}\u{094D}\u{0937}\u{093F}\u{0915}\u{093F}", "iNia");
     assert_draws(&lines[1], "\u{0915}\u{093F}\u{0915}\u{093F}", "Uia");
+    assert_eq!(outlined(&report.document), 0);
+}
+
+/// The Khmer Ka and its vowel sign E, which the file draws once as one glyph and once as two, stay one
+/// glyph and two in type.
+#[test]
+fn a_khmer_letter_drawn_as_one_glyph_with_its_vowel_sign_opens_as_type() {
+    let glyphs = [('a', "\u{1780}"), ('i', "\u{17C1}"), ('U', "\u{1780}\u{17C1}")];
+    let (report, _) = open(&pages_showing(&glyphs, &["Uia"], "", "", vec![], 1, ""));
+    let lines = texts(&report.document);
+    assert_eq!(lines.len(), 1, "{:?}", report.warnings);
+    assert_draws(&lines[0], "\u{1780}\u{17C1}\u{1780}\u{17C1}", "Uia");
     assert_eq!(outlined(&report.document), 0);
 }
 

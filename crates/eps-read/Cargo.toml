@@ -52,7 +52,8 @@ encoding_rs = { workspace = true }
 [dev-dependencies]
 # Images read with little memory, and the count of searched swatches.
 vectorcraft-doc = { workspace = true, features = ["image-room", "swatch-scans"] }
-vectorcraft-testkit = { workspace = true }
+# Without vectorcraft-engine, which depends on this crate.
+vectorcraft-testkit = { package = "vectorcraft-testkit-core", path = "../testkit-core" }
 vectorcraft-text = { workspace = true, features = ["test-fonts", "bundled-fonts"] }
 # Tests: a Group 4 encoder and the T.4 run codes, to write CCITT test images.
 fax = "0.2"

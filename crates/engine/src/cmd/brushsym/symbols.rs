@@ -9,6 +9,7 @@ use super::{
     switch_or, symbol_art_roots,
 };
 use crate::cmd::expand::{LEFT_AS_THEY_ARE, before_breaking, report_left_because};
+use crate::cmd::object::check_shared_masks;
 use crate::cmd::textwrap_results::{warn_dropped, with_dropped};
 use crate::cmd::{edit::roots_in_paint_order, textwrap::WrapRefreshBudget};
 use vectorcraft_doc::{VariantBases, VariantLookup, live::max_generated};
@@ -358,15 +359,16 @@ pub(crate) fn instance_in_place(d: &mut Document, ids: &[NodeId], name: &str, xf
 }
 
 /// Symbol `name` with `art`, in the symbol's own space, for callers that keep their own copy of
-/// the symbols (`document.patch`). Unlike Redefine Symbol, the art stays as it is, without the ruler
-/// guides in it, and so do the instances' transforms: they show the new art through them. A new
-/// symbol has its natural size unset, so Place puts its art at 100%.
+/// the symbols (`document.patch`). The instances keep their transforms. Ruler guides are left out,
+/// and the artwork of the Mockups in `art` is laid on their surfaces. Art with a Mockup that can't
+/// be laid is an error. A new symbol has its natural size unset, so Place puts its art at 100%.
 pub(crate) fn set_symbol(d: &mut Document, name: &str, art: &Node) -> std::result::Result<(), String> {
     if d.symbol_edit.as_ref().is_some_and(|e| e.symbol == name) {
         return Err(format!("symbol `{name}` is being edited"));
     }
     let mut art = Arc::new(d.reid_with_connectors(art));
     Document::drop_ruler_guides(&mut art);
+    crate::cmd::mockup::lay_stored(&mut art)?;
     // Art from a client holds type without its layout.
     crate::cmd::typecmd::refresh_bounds_in(d, &mut art);
     match d.symbols.iter_mut().find(|s| s.name == name) {
@@ -412,8 +414,10 @@ fn refuse_clipping_path(d: &Document, ids: &[NodeId], cmd: &str, what: &str) -> 
 
 /// The objects `ids` as the art of a symbol, each with the text wrap options it takes along from a live
 /// object it leaves ([`crate::cmd::textwrap::taken_to`]). An instance goes where the last of them is, or,
-/// with `keep_art`, the art is a copy and the objects stay.
+/// with `keep_art`, the art is a copy and the objects stay. The symbol gets a copy of an opacity mask for
+/// each object that shares it, so too many of them are an error ([`check_shared_masks`]).
 fn symbol_art(d: &Document, ids: &[NodeId], keep_art: bool) -> Result<Node> {
+    check_shared_masks(ids.iter().filter_map(|id| d.node(*id)))?;
     let to = ids.last().filter(|_| !keep_art).and_then(|id| d.parent_of(*id));
     let taken = ids.iter().filter_map(|id| crate::cmd::textwrap::taken_to(d, *id, to));
     as_one_art(taken.map(std::borrow::Cow::into_owned).collect()).ok_or_else(|| EngineError::Other("nothing selected".into()))
@@ -1300,6 +1304,7 @@ pub(super) fn symbol_duplicate(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     let name = d.base_symbol(name_param(p, C)?).to_string();
     let sym = d.symbols.iter().find(|x| x.name == name).cloned().ok_or_else(|| bad(C, format!("no symbol named `{name}`")))?;
+    check_shared_masks([&*sym.art])?;
     let given = crate::cmd::trimmed_param(p, "newName", C)?;
     let new = d.unique_symbol_name(&given.map_or_else(|| format!("{} copy", name.trim()), str::to_string));
     let size = natural_size(d, &name);
@@ -1516,9 +1521,9 @@ pub(super) fn symbol_spray(s: &mut Session, p: &Value) -> Result<Value> {
     let pts = points(p, C)?;
     let st = s.doc()?;
     let name = resolve_symbol(&st.doc, p, C)?;
-    let radius = number_or(p, "radius", 40.0, C)?.clamp(1.0, 2000.0);
-    let density = number_or(p, "density", DEFAULT_SPRAY_DENSITY, C)?.clamp(1.0, 10.0);
-    let scale = number_or(p, "scale", 1.0, C)?.clamp(0.01, 100.0);
+    let radius = crate::cmd::number_in(p, "radius", 40.0, (1.0, 2000.0), C)?;
+    let density = crate::cmd::number_in(p, "density", DEFAULT_SPRAY_DENSITY, (1.0, 10.0), C)?;
+    let scale = crate::cmd::number_in(p, "scale", 1.0, (0.01, 100.0), C)?;
     let alt = switch_or(p, "alt", false, C)?;
     let modes = spray_modes(p, C)?;
     crate::cmd::paint::check_keep_model(p, C)?;
@@ -1680,8 +1685,8 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
     }
     crate::cmd::paint::check_keep_model(p, C)?;
     let pts = samples(p, C)?;
-    let radius = number_or(p, "radius", 40.0, C)?.clamp(1.0, 2000.0);
-    let intensity = number_or(p, "intensity", 5.0, C)?.clamp(1.0, 10.0) / 10.0;
+    let radius = crate::cmd::number_in(p, "radius", 40.0, (1.0, 2000.0), C)?;
+    let intensity = crate::cmd::number_in(p, "intensity", 5.0, (1.0, 10.0), C)? / 10.0;
     let alt = switch_or(p, "alt", false, C)?;
     let use_pressure = switch_or(p, "usePressure", false, C)?;
     let proportional = switch_or(p, "proportional", true, C)?;
@@ -1751,6 +1756,7 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
     let spread = affects_density && !shift;
     // No undo step when no instance changes (none under the brush, or Average with each at the mean).
     let count = crate::cmd::colorcmds::edit_if_changed(s, label, |orig, d| {
+        let placements = orig.corner_placements(candidates.iter().copied().filter(|_| tool == "spin"));
         let mut touched = std::collections::BTreeSet::new();
         // The instances whose top fill this stroke took off: Alt leaves the fills under it alone.
         let mut taken_off = std::collections::BTreeSet::new();
@@ -1864,7 +1870,10 @@ pub(super) fn symbol_adjust(s: &mut Session, p: &Value) -> Result<Value> {
                             (None, _) => 0.05 * w,
                         };
                         let turn = about(Affine::rotate(if alt && avg.is_none() { -a } else { a }));
-                        n.transform(turn, vectorcraft_doc::Scaling::default().for_edit());
+                        let sc = vectorcraft_doc::Scaling::default().for_edit();
+                        let placement = placements.get(id).copied().unwrap_or(Affine::IDENTITY);
+                        n.start_corner_axes(placement, Some((turn, sc.repeater_extent)));
+                        n.transform(turn, sc);
                     }
                     "stain" | "style" => {
                         // The Styler's paint is the chosen style's fill; Average, which may have

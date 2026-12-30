@@ -216,7 +216,7 @@ pub(crate) fn migrate_ui(ui: &mut UiState) -> Outcome {
     let (workspace, outcome) = migrate(&legacy, &mut ui.custom_toolbars);
     if let Some(workspace) = workspace {
         Arc::make_mut(&mut ui.dock_workspace).replace(workspace);
-        panel_docking::reconcile(&mut ui.dock_workspace);
+        panel_docking::reconcile(ui);
     }
     outcome
 }

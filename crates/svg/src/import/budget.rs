@@ -42,7 +42,7 @@
 //! each element, once per element, and reads selectors usvg drops (`:not()`). What it keeps and the
 //! tests it makes count toward the same limits, measured before it runs.
 //!
-//! An SVG whose style sheets, or one `style` attribute, have more than [`MAX_STYLE_PARTS`] parts is
+//! An SVG whose style sheets, or one `style` attribute, have more than [`max_style_parts`] parts is
 //! refused before any of that: reading a style sheet keeps something for each part. So is one whose
 //! style sheets have more declarations than that, each counted for every selector of its rule: usvg
 //! gives each selector a copy of them. The style sheets usvg makes keep that many rules and
@@ -53,8 +53,8 @@
 //! what its `<use>`s show tell ([`nests_past`]): an SVG image that is too deep is left out, and one past
 //! another limit refuses the SVG that shows it.
 //!
-//! All these limits but [`MAX_STYLE_PARTS`] hold for each chunk of the imported SVG
-//! ([`chunks`]): [`Cost::limits`] gives those of the whole SVG.
+//! All these limits hold for each chunk of the imported SVG ([`chunks`]): [`Cost::limits`] and
+//! [`max_style_parts`] give those of the whole SVG.
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -557,7 +557,7 @@ impl<'a, 'i> Measure<'a, 'i> {
                 ids.entry(id).or_insert(n);
             }
         }
-        let mut sheet = simplecss::StyleSheet::new();
+        let mut sheet = empty_sheet();
         for text in texts {
             sheet.parse_more(text);
         }
@@ -732,7 +732,8 @@ pub(super) fn check_spending(xml: &roxmltree::Document, left: Cost, depth: usize
         Past::Bytes => SvgError::StylesTooLarge((chunks::most(MAX_COPIED_STYLES) >> 20) as usize),
         Past::Tests => SvgError::StylesTooComplex,
         Past::Depth => SvgError::TooDeep(MAX_ELEMENT_DEPTH),
-        Past::Parts => SvgError::TooManyStyles(MAX_STYLE_PARTS),
+        Past::Parts => SvgError::TooManyStyles(max_style_parts()),
+        Past::Memory => SvgError::NoMemory,
     });
     (result.and_then(|cost| cost.within_memory(Cost::default())), tests)
 }
@@ -744,16 +745,32 @@ enum Past {
     Bytes,
     Tests,
     Depth,
-    /// [`MAX_STYLE_PARTS`].
+    /// [`max_style_parts`].
     Parts,
+    /// The free memory, for style sheets past what one chunk may have.
+    Memory,
 }
 
 /// Most parts ([`sheet_parts`]) the style sheets of an SVG may have in all, most parts
 /// ([`attribute_parts`]) a `style` attribute may have, and most declarations the style sheets may have,
-/// each counted for every selector of its rule: VectorCraft's own limit. An SVG image is counted alone:
-/// what is kept for the styles of one goes before the next is read. It holds for a whole SVG, however many
-/// chunks it has: `simplecss` keeps no more in one table.
+/// each counted for every selector of its rule: VectorCraft's own limit, for each chunk of the drawing being
+/// imported ([`max_style_parts`]). An SVG image is counted alone: what is kept for the styles of one goes
+/// before the next is read.
 pub(super) const MAX_STYLE_PARTS: usize = 4_000_000;
+
+/// Memory a part of a style sheet takes, about (bytes): `simplecss` takes about 350 for a selector of one name
+/// with its copy of one declaration, from the sizes of its types. The rest is room to spare.
+const STYLE_PART_BYTES: u64 = 512;
+
+/// The most style parts ([`MAX_STYLE_PARTS`]) in the drawing being imported.
+pub(super) fn max_style_parts() -> usize {
+    chunks::count(MAX_STYLE_PARTS)
+}
+
+/// A style sheet that keeps as many rules and declarations as the drawing being imported may have.
+pub(super) fn empty_sheet<'a>() -> simplecss::StyleSheet<'a> {
+    simplecss::StyleSheet::with_limit(max_style_parts())
+}
 
 /// The parts of style sheet `css`: a bound on the rules, selectors, pieces of a selector and
 /// declarations that reading it can keep, from the characters that start or end one, those in strings and
@@ -941,7 +958,7 @@ fn sheet_copies(css: &str) -> usize {
 /// Refuses styles that `simplecss` cut short: `sheet` has more rules and declarations, each counted for
 /// every selector of its rule, than it keeps, and the rest of them are missing from it.
 pub(super) fn check_whole(sheet: &simplecss::StyleSheet) -> Result<(), SvgError> {
-    if sheet.truncated() { Err(SvgError::TooManyStyles(MAX_STYLE_PARTS)) } else { Ok(()) }
+    if sheet.truncated() { Err(SvgError::TooManyStyles(max_style_parts())) } else { Ok(()) }
 }
 
 /// The `<style>` elements usvg reads: those of no type or of `text/css`.
@@ -965,7 +982,7 @@ fn joined_texts(xml: &roxmltree::Document) -> Option<Vec<String>> {
 
 /// Would `simplecss` cut the style sheets `texts` short, read as one?
 fn is_cut_short(texts: &[String]) -> bool {
-    let mut sheet = simplecss::StyleSheet::new();
+    let mut sheet = empty_sheet();
     for text in texts {
         sheet.parse_more(text);
     }
@@ -985,7 +1002,8 @@ fn rules_moved<'t>(texts: impl Iterator<Item = &'t str>, most: u64) -> (u64, u64
         if rules.is_empty() && texts.peek().is_none() {
             break;
         }
-        let sheet = simplecss::StyleSheet::parse(text);
+        let mut sheet = empty_sheet();
+        sheet.parse_more(text);
         if let Some(lowest) = sheet.rules.first().map(|rule| rule.selector.specificity()) {
             for (_, count) in rules.range((Bound::Excluded(lowest), Bound::Unbounded)) {
                 moved = moved.saturating_add(*count);
@@ -1029,7 +1047,7 @@ pub(super) fn moves_left_out(moves: Cost, read: &roxmltree::Document) -> Cost {
 }
 
 /// A rule whose declarations, each counted for every selector, are one fewer than [`MAX_STYLE_PARTS`],
-/// and with the rules of its selectors more than `simplecss` keeps.
+/// and with the rules of its selectors more than the style sheet of one chunk keeps.
 #[cfg(test)]
 pub(super) fn rule_cut_short() -> String {
     let (selectors, declarations) = (2001, 1999);
@@ -1037,13 +1055,16 @@ pub(super) fn rule_cut_short() -> String {
     format!("{}{{{}}}", vec!["a"; selectors].join(","), "b:c;".repeat(declarations))
 }
 
-/// Do the style sheets of `xml` have more than `most` [`sheet_parts`] or [`sheet_copies`] in all, or one
-/// of its `style` attributes more than `most` [`attribute_parts`]? It counts and keeps nothing for what
-/// it counts, so that it can run before anything reads the styles. The parts of the XML comments in a
-/// `<style>` count too: the colors are looked for in them ([`colors`](super::colors)).
-fn has_too_many_parts(xml: &roxmltree::Document, most: usize) -> bool {
-    let (mut parts, mut copies) = (0usize, 0usize);
-    xml.descendants().filter(XNode::is_element).any(|n| {
+/// The largest of the [`sheet_parts`] and the [`sheet_copies`] of the style sheets of `xml` in all, and the
+/// [`attribute_parts`] of one of its `style` attributes longer than `few` bytes, as a shorter one has no more
+/// parts than that. With it, a bound on what is kept of them at a time: the rules and the declarations of
+/// the style sheets together, or the parts of the attribute. It stops at the first count past `most`. It
+/// counts and keeps nothing for what it counts, so that it can run before anything reads the styles. The
+/// parts of the XML comments in a `<style>` count too: the colors are looked for in them
+/// ([`colors`](super::colors)).
+fn style_parts(xml: &roxmltree::Document, few: usize, most: usize) -> (usize, usize) {
+    let (mut parts, mut copies, mut attribute) = (0usize, 0usize, 0usize);
+    for n in xml.descendants().filter(XNode::is_element) {
         if n.tag_name().name() == "style" {
             parts = n.children().filter_map(|c| c.text()).map(sheet_parts).fold(parts, usize::saturating_add);
             // usvg reads the first text alone, and the import's edits all of them as one
@@ -1053,9 +1074,26 @@ fn has_too_many_parts(xml: &roxmltree::Document, most: usize) -> bool {
             let of_all = second.map_or(0, |second| sheet_copies(&[first, second].into_iter().chain(texts).collect::<String>()));
             copies = copies.saturating_add(sheet_copies(first).max(of_all));
         }
-        let past = |style: &str| style.len() > most && attribute_parts(style) > most;
-        parts.max(copies) > most || n.attributes().any(|a| a.name() == "style" && past(a.value()))
-    })
+        let long = n.attributes().filter(|a| a.name() == "style" && a.value().len() > few);
+        attribute = long.map(|a| attribute_parts(a.value())).fold(attribute, usize::max);
+        if parts.max(copies).max(attribute) > most {
+            break;
+        }
+    }
+    // Each rule has a part of its own.
+    (parts.max(copies).max(attribute), parts.saturating_add(copies).max(attribute))
+}
+
+/// Why the styles of `xml` can't be read: they have more parts than the drawing being imported may have, or
+/// more than one chunk may have without the memory for them.
+fn styles_past(xml: &roxmltree::Document) -> Option<Past> {
+    let most = max_style_parts();
+    let (parts, kept) = style_parts(xml, MAX_STYLE_PARTS, most);
+    if parts > most {
+        return Some(Past::Parts);
+    }
+    let bytes = (kept as u64).saturating_mul(STYLE_PART_BYTES);
+    chunks::need(kept > MAX_STYLE_PARTS, bytes).is_err().then_some(Past::Memory)
 }
 
 /// What usvg makes of `xml` with what the import's own style cascade keeps of it and its tests,
@@ -1069,11 +1107,11 @@ fn measure(xml: &roxmltree::Document, left: Cost, depth: usize) -> Result<Cost, 
 /// [`measure`], with the selector tests it made and those the rules put in order again count as, as
 /// far as it got ([`check_spending`]).
 fn measure_spending(xml: &roxmltree::Document, left: Cost, depth: usize) -> (Result<Cost, Past>, Cost) {
-    // The parts are too many whether or not the SVG nests too deep, but then it is left out where it is a
-    // nested SVG image, not refused. No style is read to find that.
-    let too_many_parts = || depth_or(Past::Parts, &Measure::with_sheets(xml, std::iter::empty(), css::Styles::default()), xml, depth);
-    if has_too_many_parts(xml, MAX_STYLE_PARTS) {
-        return (Err(too_many_parts()), Cost::default());
+    // The styles are past the limit whether or not the SVG nests too deep, but then it is left out where it is
+    // a nested SVG image, not refused. No style is read to find that.
+    let unread = |past: Past| depth_or(past, &Measure::with_sheets(xml, std::iter::empty(), css::Styles::default()), xml, depth);
+    if let Some(past) = styles_past(xml) {
+        return (Err(unread(past)), Cost::default());
     }
     // Before the style sheets are read as one, here or anywhere else.
     let joined = joined_texts(xml);
@@ -1093,7 +1131,7 @@ fn measure_spending(xml: &roxmltree::Document, left: Cost, depth: usize) -> (Res
         return (Err(past), Cost { tests: m.cascade_tests.get(), ..moves });
     }
     if joined.is_some_and(|texts| is_cut_short(&texts)) {
-        return (Err(too_many_parts()), moves);
+        return (Err(unread(Past::Parts)), moves);
     }
     let mut m = Measure::new(xml);
     // Its rules count as well as its declarations, so a sheet within the limit above can be cut short.
@@ -1387,7 +1425,7 @@ mod tests {
         assert_eq!(sheet_parts("a b.c#d[e]  >\n f+g~h{}"), 11);
         let fits = |body: &str, most: usize| {
             let text = svg(body);
-            !has_too_many_parts(&roxmltree::Document::parse(&text).unwrap(), most)
+            style_parts(&roxmltree::Document::parse(&text).unwrap(), most, most).0 <= most
         };
         let sheets = "<style>a{b:c}</style><style>d{e:f}<!--g{h:i}--></style>";
         assert!(fits(sheets, 9) && !fits(sheets, 8));
@@ -1437,6 +1475,26 @@ mod tests {
         }
     }
 
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn style_parts_past_one_chunk_need_memory() {
+        use vectorcraft_doc::source::{SPARE_MEMORY, with_free};
+
+        // The rules and declarations of the second are past one chunk's limit together only.
+        let attribute = svg(&format!("<rect style='{}'/>", ";".repeat(MAX_STYLE_PARTS + 1)));
+        let sheet = svg(&format!("<style>{}</style>", rule_cut_short()));
+        let needed = SPARE_MEMORY + 2 * MAX_STYLE_PARTS as u64 * STYLE_PART_BYTES;
+        for (text, in_one_chunk) in [(&sheet, None), (&attribute, Some(Past::Parts))] {
+            let xml = roxmltree::Document::parse(text).unwrap();
+            let past = |free: u64| chunks::with_at_least(2, || chunks::reading("<svg/>", || with_free(Some(free), None, || styles_past(&xml))));
+            assert_eq!([past(0), past(SPARE_MEMORY), past(needed)], [Some(Past::Memory), Some(Past::Memory), None]);
+            assert_eq!(styles_past(&xml), in_one_chunk);
+        }
+        let xml = roxmltree::Document::parse(&attribute).unwrap();
+        let refused = chunks::with_at_least(2, || chunks::reading("<svg/>", || with_free(Some(0), None, || check(&xml, NO_LIMITS, usize::MAX))));
+        assert!(matches!(refused, Err(SvgError::NoMemory)), "{refused:?}");
+    }
+
     /// Styles within the limit on declarations but with more rules and declarations than usvg's style
     /// sheets keep are refused with the same error, in an SVG and in an SVG image it shows, whether usvg
     /// or the import's edits would read them cut short.
@@ -1444,7 +1502,7 @@ mod tests {
     fn styles_that_would_be_cut_short_are_refused() {
         let rule = rule_cut_short();
         let sheet = svg(&format!("<style>{rule}</style><rect width='1' height='1'/>"));
-        assert!(!has_too_many_parts(&roxmltree::Document::parse(&sheet).unwrap(), MAX_STYLE_PARTS));
+        assert_eq!(styles_past(&roxmltree::Document::parse(&sheet).unwrap()), None);
         let image = svg(&format!(r#"<image href="data:image/svg+xml;base64,{}" width="10" height="10"/>"#, crate::base64_encode(sheet.as_bytes())));
         // The edits read all the texts of the `<style>`, usvg one that comes first in it: for a group marked by
         // export, and for an attribute selector with a custom property.
@@ -1917,7 +1975,7 @@ mod tests {
         for (sheet, cut_short) in [(many, false), (rule_cut_short(), true), (format!("<!-- -->{}", rule_cut_short()), true)] {
             let text = svg(&format!("<style>{sheet}</style>{deep}"));
             let xml = roxmltree::Document::parse(&text).unwrap();
-            assert_eq!(has_too_many_parts(&xml, MAX_STYLE_PARTS), !cut_short);
+            assert_eq!(styles_past(&xml).is_some(), !cut_short);
             assert_eq!(measure(&xml, NO_LIMITS, 2).err(), Some(Past::Depth));
             assert_eq!(measure(&xml, NO_LIMITS, usize::MAX).err(), Some(Past::Parts));
         }

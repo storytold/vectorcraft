@@ -12,6 +12,13 @@
 //! picture replaces, a picture for each character of it. [`Reader::marker`] places the pictures, or
 //! that text when the picture can't be placed.
 //!
+//! The lists start again in each note, text box, header and footer, and the main text's don't count what
+//! is in one. ECMA-376 doesn't say so. In a `.doc` document a paragraph's number counts those before it in
+//! one such text only (\[MS-DOC\] §2.4.6.4,
+//! <https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/361e48e1-ae56-4b62-a950-01664b2cc006>,
+//! and §2.2.3,
+//! <https://learn.microsoft.com/en-us/openspecs/office_file_formats/ms-doc/8d8fece5-bdbc-4258-8457-916540075e3f>).
+//!
 //! The RTF reader (`rtf/lists.rs`) fills [`Lists`] from an RTF file's list tables and counts and
 //! writes its markers with it.
 

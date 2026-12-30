@@ -2051,7 +2051,7 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = s.doc()?.selection.objects.clone();
     let left = {
         let st = s.doc()?;
-        left_out(&st.doc, st.isolation, &super::edit::roots_of(&st.doc, ids.clone()))
+        left_out(&st.doc, st.isolation, &super::edit::roots_in_paint_order(&st.doc, &ids))
     };
     let group = text_param(p, "group", C)?;
     if ids.is_empty() && group.is_none() {

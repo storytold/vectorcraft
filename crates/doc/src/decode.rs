@@ -5,6 +5,8 @@
 //! Code that wants craft-image-codecs's own image decodes stored bytes with [`decode_stored`].
 //! All of them refuse AVIF files ([`refused`]).
 
+use std::ops::Range;
+
 /// The error for a format these functions don't read though craft-image-codecs may: AVIF. File ›
 /// Open and Place read AVIF files with their own reader, which applies the container's color
 /// description and stores the image as PNG, so no document holds AVIF bytes. A build with that
@@ -19,13 +21,115 @@ fn refused(format: craft_image_codecs::Format) -> Result<(), craft_image_codecs:
     Ok(())
 }
 
-/// `bytes` decoded with `opts` in the format they are in, as [`craft_image_codecs::decode_with`]
+/// `bytes` decoded within `limits` in the format they are in, as [`craft_image_codecs::decode_with`]
 /// decodes them, except that AVIF is refused: for the bytes of an image a document stores, and for
-/// other files that are not read by File › Open or Place.
-pub fn decode_stored(bytes: &[u8], opts: &craft_image_codecs::DecodeOptions) -> Result<craft_image_codecs::Image, craft_image_codecs::CodecError> {
+/// other files that are not read by File › Open or Place. The pixels are as stored, which is how an
+/// image is drawn: an EXIF or TIFF orientation does not turn them.
+pub fn decode_stored(bytes: &[u8], limits: &craft_image_codecs::Limits) -> Result<craft_image_codecs::Image, craft_image_codecs::CodecError> {
     let format = craft_image_codecs::detect(bytes).ok_or(craft_image_codecs::CodecError::UnknownFormat)?;
     refused(format)?;
-    craft_image_codecs::decode_as_with(format, bytes, opts)
+    let opts = craft_image_codecs::DecodeOptions { limits: *limits, keep_orientation: true };
+    craft_image_codecs::decode_as_with(format, bytes, &opts)
+}
+
+/// PNG, JPEG, WebP or TIFF file `bytes` with its EXIF or TIFF orientation set to 1 and its pixels
+/// and other data as they were, animation frames and other pages included, so that other programs
+/// show it as stored, as the canvas does. `None` for a file without an orientation that turns it
+/// and for other formats.
+pub fn without_orientation(bytes: &[u8]) -> Option<Vec<u8>> {
+    use craft_image_codecs::{Format, exif_orientation, upright_exif};
+    let format = craft_image_codecs::detect(bytes)?;
+    let blocks = match format {
+        Format::Tiff => return crate::cmyk::tiff_without_orientation(bytes),
+        Format::Png => png_exif_blocks(bytes),
+        Format::Jpeg => jpeg_exif_blocks(bytes),
+        Format::WebP => webp_exif_blocks(bytes),
+        _ => return None,
+    };
+    let mut out = None;
+    for block in blocks {
+        let exif = bytes.get(block.clone())?;
+        if exif_orientation(exif) == 1 {
+            continue;
+        }
+        let upright = upright_exif(exif);
+        let out = out.get_or_insert_with(|| bytes.to_vec());
+        if format == Format::Png {
+            let crc = crate::ppi::crc32(&[b"eXIf", &upright]).to_be_bytes();
+            out.get_mut(block.end..block.end + crc.len())?.copy_from_slice(&crc);
+        }
+        out.get_mut(block)?.copy_from_slice(&upright);
+    }
+    out
+}
+
+/// Data ranges of `eXIf` chunks with valid CRCs, including chunks after the pixels. Stops at `IEND`
+/// or a truncated chunk.
+fn png_exif_blocks(bytes: &[u8]) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    // Past the signature. Each chunk has its length and type before its data, and a CRC after it.
+    let mut at = 8;
+    for (kind, data) in crate::ppi::png_chunks(bytes) {
+        let start = at + 8;
+        let end = start + data.len();
+        at = end + 4;
+        if kind == b"IEND" || at > bytes.len() {
+            break;
+        }
+        if kind == b"eXIf" && bytes[end..at] == crate::ppi::crc32(&[kind, data]).to_be_bytes() {
+            found.push(start..end);
+        }
+    }
+    found
+}
+
+/// Where the data of the `EXIF` chunks of WebP `bytes` is, up to the end of its RIFF container or a
+/// chunk that is cut off.
+fn webp_exif_blocks(bytes: &[u8]) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    let Some(&[l0, l1, l2, l3]) = bytes.get(4..8) else { return found };
+    // The container's length counts what follows it.
+    let bytes = bytes.get(..(u32::from_le_bytes([l0, l1, l2, l3]) as usize).saturating_add(8)).unwrap_or(bytes);
+    // Past the RIFF header. A chunk of an odd length has a byte of padding.
+    let mut at = 12;
+    while let Some(&[a, b, c, d, l0, l1, l2, l3]) = bytes.get(at..at + 8) {
+        let start = at + 8;
+        let len = u32::from_le_bytes([l0, l1, l2, l3]) as usize;
+        let Some(end) = start.checked_add(len).filter(|end| *end <= bytes.len()) else { break };
+        if [a, b, c, d] == *b"EXIF" {
+            found.push(start..end);
+        }
+        at = end + len % 2;
+    }
+    found
+}
+
+/// Where the EXIF blocks of JPEG `bytes` are: the contents of its APP1 segments that start with
+/// `Exif`, up to the start of the scan or to the first segment that can't be read.
+fn jpeg_exif_blocks(bytes: &[u8]) -> Vec<Range<usize>> {
+    let mut found = Vec::new();
+    let mut at = 2;
+    while bytes.get(at) == Some(&0xff) {
+        match bytes.get(at + 1) {
+            // A fill byte before the marker.
+            Some(0xff) => at += 1,
+            // TEM and the restart markers have no length.
+            Some(0x01 | 0xd0..=0xd7) => at += 2,
+            // The end of the image, or the start of the scan.
+            Some(0xd9 | 0xda) | None => break,
+            Some(marker) => {
+                let Some(&[hi, lo]) = bytes.get(at + 2..at + 4) else { break };
+                let start = at + 4;
+                let end = at + 2 + usize::from(u16::from_be_bytes([hi, lo]));
+                let Some(segment) = bytes.get(start..end) else { break };
+                if *marker == 0xe1 && segment.starts_with(b"Exif\0\0") {
+                    found.push(start..end);
+                }
+                at = end;
+            }
+        }
+    }
+    found
 }
 
 thread_local! {

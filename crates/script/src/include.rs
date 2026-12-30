@@ -11,6 +11,9 @@
 //!
 //! - A line counts only at the start of a line (blanks before it), outside strings and comments, as
 //!   the lexer reads it, and each file must be a whole script on its own.
+//! - A quoted value ends at the next quote of the same kind. What follows it on the line is not
+//!   read, but an engine's name may only have `;` and comments after it. A value without quotes
+//!   drops trailing comments, semicolons and blanks. A comment starts after a blank or a `;`.
 //! - An included file is looked for beside the file that includes it, then in each `#includepath`
 //!   folder in turn (a relative one is relative to that same file's folder), then in each folder of
 //!   the `JSINCLUDE` environment variable. A later `#includepath` replaces the list.
@@ -179,33 +182,89 @@ fn only_blanks_and_comments(units: &[u16]) -> bool {
     true
 }
 
-/// The engine name of a `#targetengine` line's value `value` (as written, quotes included), or of an
-/// `#engine` line's with `identifier`, or what is wrong with it.
-fn engine_name(value: &str, identifier: bool) -> Result<String, &'static str> {
-    let name = match value.chars().next() {
-        None => return Err("needs a name"),
-        Some(q @ ('"' | '\'')) => {
-            let inner = value.get(1..).and_then(|v| v.strip_suffix(q)).ok_or("needs a closing quote after the name")?;
-            if inner.contains(q) {
-                return Err("takes one name");
+/// The value of a preprocessor line, as [`line_value`] reads it.
+struct LineValue<'a> {
+    /// The value, without the quotes around it.
+    text: &'a str,
+    /// The value is in quotes.
+    quoted: bool,
+    /// Text other than `;` and comments follows the closing quote.
+    more: bool,
+}
+
+/// Does `c` end a value: a `;` or a blank?
+fn ends_value(c: char) -> bool {
+    c == ';' || c.is_whitespace()
+}
+
+/// `text` without the comments, `;` and blanks that end it. A `//` or `/*` comment starts after a
+/// blank, a `;` or another comment. A closed block with more value text after it stays in the
+/// value, and so does an unclosed block with all that follows it.
+fn unquoted_value(text: &str) -> &str {
+    let mut rest = text;
+    let mut end = 0;
+    let mut may_start = false;
+    while let Some(c) = rest.chars().next() {
+        if may_start && c == '/' {
+            if rest.starts_with("//") {
+                break;
             }
-            if inner.chars().any(char::is_control) {
-                return Err("needs a name without control characters");
+            if let Some(block) = rest.strip_prefix("/*") {
+                let Some((_, after)) = block.split_once("*/") else { return text.trim_end_matches(ends_value) };
+                rest = after;
+                continue;
             }
-            inner
         }
-        _ if identifier => value,
-        _ => {
-            let mut chars = value.chars();
-            let first_ok = chars.next().is_some_and(|c| c.is_ascii_alphabetic() || c == '_');
-            if !first_ok || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
-                return Err("needs a name of letters, digits and _, or a quoted name");
-            }
-            value
+        rest = &rest[c.len_utf8()..];
+        may_start = ends_value(c);
+        if !may_start {
+            end = text.len() - rest.len();
         }
+    }
+    &text[..end]
+}
+
+/// Is there text other than blanks, `;` and comments in `rest`? A `/*` comment that the line does not
+/// close is such text.
+fn has_more(rest: &str) -> bool {
+    let mut rest = rest.trim_start_matches(ends_value);
+    while let Some(comment) = rest.strip_prefix("/*") {
+        let Some((_, after)) = comment.split_once("*/") else { return true };
+        rest = after.trim_start_matches(ends_value);
+    }
+    !rest.is_empty() && !rest.starts_with("//")
+}
+
+/// The value in `raw`, the text after a preprocessor line's name: up to the closing quote when it
+/// starts with a quote, and otherwise without trailing comments, semicolons and blanks.
+/// Interior and unclosed block comments stay. Returns `None` for an unclosed quote.
+fn line_value(raw: &str) -> Option<LineValue<'_>> {
+    let raw = raw.trim();
+    let Some(quote) = raw.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+        return Some(LineValue { text: unquoted_value(raw), quoted: false, more: false });
     };
+    let (text, rest) = raw.get(1..)?.split_once(quote)?;
+    Some(LineValue { text, quoted: true, more: has_more(rest) })
+}
+
+/// The engine name that the value `value` of a `#targetengine` line gives, or of an `#engine` line
+/// with `identifier`, or what is wrong with it.
+fn engine_name(value: &LineValue<'_>, identifier: bool) -> Result<String, &'static str> {
+    let name = value.text;
+    if value.more {
+        return Err("takes one name");
+    }
     if name.is_empty() {
         return Err("needs a name");
+    }
+    if value.quoted && name.chars().any(char::is_control) {
+        return Err("needs a name without control characters");
+    }
+    if !value.quoted && !identifier {
+        let first_ok = name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_');
+        if !first_ok || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+            return Err("needs a name of letters, digits and _, or a quoted name");
+        }
     }
     if name.len() > MAX_ENGINE_NAME_BYTES {
         return Err("needs a name of at most 64 bytes");
@@ -247,6 +306,14 @@ pub struct Files {
     module_paths: HashMap<String, String>,
     /// The key [`Files::module_entry`] gave the script, in a module run.
     entry_key: Option<String>,
+}
+
+/// The language a run reads: ECMAScript 2015 and async functions with `es2015`
+/// ([`es2015_script`]), and otherwise ECMAScript 5.1 with the ExtendScript extensions, `const`
+/// statements ([`Options::var_constants`]) among them. Both read E4X. The other options are the
+/// default ones.
+pub fn run_options(es2015: bool) -> Options {
+    Options { es2015, es2017: es2015, e4x: true, var_constants: true, ..Options::default() }
 }
 
 /// A script at `path` runs with [`vectorcraft_js::Options::es2015`] and
@@ -350,14 +417,6 @@ fn decode(bytes: &[u8], value: &str) -> Result<String, String> {
     }
     let text = std::str::from_utf8(bytes).map_err(|_| format!("script file is not UTF-8 text: {value}"))?;
     Ok(text.strip_prefix('\u{feff}').unwrap_or(text).to_string())
-}
-
-/// `value` without the single or double quotes around it, or `None` when a quote is not closed.
-fn unquote(value: &str) -> Option<&str> {
-    match value.chars().next() {
-        Some(q @ ('"' | '\'')) => value.get(1..).and_then(|v| v.strip_suffix(q)),
-        _ => Some(value),
-    }
 }
 
 /// The folder the file at `path` is in, without Windows' `\\?\` prefix: under that prefix `..` and
@@ -508,7 +567,7 @@ impl Files {
 
     /// The options a file of this run is parsed with, preprocessor lines aside.
     pub fn options(&self) -> Options {
-        Options { max_source_units: MAX_TOTAL_BYTES, es2015: self.es2015, es2017: self.es2015, e4x: true, ..Options::default() }
+        Options { max_source_units: MAX_TOTAL_BYTES, ..run_options(self.es2015) }
     }
 
     /// The `JSINCLUDE` folders of this process: absolute folders separated by `;`.
@@ -698,10 +757,11 @@ impl Files {
             out.emit(before);
             cursor = end;
             let label = format!("{}{}", d.form, d.name);
-            if d.value.len() > MAX_VALUE_BYTES {
+            let read = line_value(&d.value).ok_or_else(|| at(FailKind::Syntax, format!("unterminated quote in {label}")))?;
+            let value = read.text;
+            if value.len() > MAX_VALUE_BYTES {
                 return Err(at(FailKind::Syntax, format!("the value of {label} is too long")));
             }
-            let value = unquote(&d.value).ok_or_else(|| at(FailKind::Syntax, format!("unterminated quote in {label}")))?;
             match d.known {
                 Some(DirectiveName::Include) => {
                     if value.is_empty() {
@@ -756,7 +816,7 @@ impl Files {
                         return Err(at(FailKind::Syntax, format!("{label} must come before the script's code and #include lines")));
                     }
                     let engine =
-                        engine_name(&d.value, directive == DirectiveName::Engine).map_err(|why| at(FailKind::Syntax, format!("{label} {why}")))?;
+                        engine_name(&read, directive == DirectiveName::Engine).map_err(|why| at(FailKind::Syntax, format!("{label} {why}")))?;
                     named.engine = Some((engine, d.line, column));
                     named.engine_line = Some(directive);
                 }

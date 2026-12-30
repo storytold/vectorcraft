@@ -7,6 +7,60 @@ use super::*;
 
 include!("../../../../engine/src/tests/support/cmd/fileio/tests_eps.rs");
 
+/// A document with most kinds of objects is written as PostScript whose syntax holds, at each
+/// language level, in RGB and in CMYK.
+#[test]
+fn a_rich_document_is_well_formed_at_both_levels() {
+    use vectorcraft_eps::{EpsOptions, Level, Preview, export, sections};
+    let s = vectorcraft_testkit::fixtures::rich_session();
+    let d = &s.doc().unwrap().doc;
+    let region = d.artboards[0].rect;
+    for level in Level::ALL {
+        for cmyk in [false, true] {
+            let origin = craft_geom::Point::new(region.x0, region.y1);
+            let options = EpsOptions { level, cmyk, region, origin, preview: Preview::None, ..EpsOptions::default() };
+            let out = export(d, &options, None, None).unwrap();
+            let ps = String::from_utf8(sections(&out.bytes).unwrap().0.to_vec()).unwrap();
+            let page = vectorcraft_testkit::postscript::checked_page(&ps);
+            assert!(page.lines().count() > 50, "{page}");
+        }
+    }
+}
+
+/// The type opened in the app keeps the file's glyphs through a save and a reopen, takes the
+/// fallback font once its text is edited, and gets the file's glyphs back on undo, as PDF type in
+/// a font the file carries does.
+#[test]
+fn kept_type1_glyphs_survive_saving_and_go_when_the_text_is_edited() {
+    use vectorcraft_testkit::type1::{OWN, font};
+    let head = b"%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 100 100\n%%EndComments\n".to_vec();
+    let file = [head, font(OWN, false), b"/TestOne findfont 50 scalefont setfont 10 20 moveto (AB) show\nshowpage\n%%EOF\n".to_vec()].concat();
+    let mut s = Session::new();
+    let opened = s.execute("document.open", &json!({"name": "kept.eps", "dataBase64": vectorcraft_testkit::format::base64_encode(&file)})).unwrap();
+    assert!(opened["warnings"].to_string().contains("until their text is edited"), "{opened}");
+    // Whether each glyph is drawn in a font of the file, and the id of the text.
+    let carried = |s: &Session| {
+        let db = vectorcraft_text::FontDb::global();
+        let (mut glyphs, mut id) = (vec![], None);
+        s.doc().unwrap().doc.walk(|n| {
+            if let vectorcraft_doc::NodeKind::Text(t) = &n.kind {
+                glyphs.extend(vectorcraft_text::layout(db, t).glyphs.iter().map(|g| db.is_file_font(g.font_id)));
+                id = Some(n.id);
+            }
+        });
+        (glyphs, id)
+    };
+    assert_eq!(carried(&s).0, [true, true]);
+    let native = s.execute("document.serialize", &json!({"format": "vectorcraft"})).unwrap()["dataBase64"].as_str().unwrap().to_string();
+    s.execute("document.open", &json!({"name": "kept.vectorcraft", "dataBase64": native})).unwrap();
+    let (glyphs, id) = carried(&s);
+    assert_eq!(glyphs, [true, true], "saved and opened again");
+    s.execute("text.setText", &json!({"id": id.unwrap(), "text": "ABA"})).unwrap();
+    assert_eq!(carried(&s).0, [false, false, false], "edited: the fallback font");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(carried(&s).0, [true, true], "undone: the file's glyphs again");
+}
+
 /// A red rectangle under a blue one that is alone in a layer at the top of the document, in a
 /// sublayer or in a group (`owner`). → the session and the id of what holds the blue rectangle.
 fn blue_over_red(owner: &str) -> (Session, vectorcraft_doc::NodeId) {

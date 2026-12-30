@@ -48,7 +48,7 @@ use crate::panel_docking::visible;
 use crate::panels::{Live, part_hidden, popup_view, set_part_hidden};
 
 mod shape;
-pub(crate) use shape::live_shape_rows;
+pub(crate) use shape::{live_shape_rows, shape_edit_target};
 
 pub const ANGLE_PRESETS: [f64; 9] = [-180.0, -135.0, -90.0, -45.0, 0.0, 45.0, 90.0, 135.0, 180.0];
 /// The shear angle's presets: steep enough to be useful, short of the degenerate ±90°.
@@ -193,11 +193,19 @@ fn tool_artboard(app: &VectorcraftApp) -> Option<(usize, Rect)> {
 }
 
 /// Where an artboard goes when the panel sets its X, Y, W or H: the reference point `refi` moves to
-/// the new X/Y or stays put while the size changes (both sides together when `link` is on).
+/// the new X/Y or stays put while the size changes (both sides together when `link` is on). A side
+/// that changes becomes at least 1 pt, the shortest an artboard takes.
 pub fn artboard_rect(r: Rect, refi: usize, x: Option<f64>, y: Option<f64>, w: Option<f64>, h: Option<f64>, link: bool) -> Rect {
-    let rp = craft_geom::reference_point(r, refi);
     let (w0, h0) = (r.width(), r.height());
     let (nw, nh) = if link { constrained(w0, h0, w, h) } else { (w.unwrap_or(w0), h.unwrap_or(h0)) };
+    let side = |new: f64, old: f64| if new == old { new } else { new.max(1.0) };
+    sized_rect(r, refi, (x, y), (side(nw, w0), side(nh, h0)))
+}
+
+/// `r` made `nw` by `nh`: its reference point `refi` stays put, or moves to the `x` or `y` given.
+pub(crate) fn sized_rect(r: Rect, refi: usize, (x, y): (Option<f64>, Option<f64>), (nw, nh): (f64, f64)) -> Rect {
+    let rp = craft_geom::reference_point(r, refi);
+    let (w0, h0) = (r.width(), r.height());
     // Where the reference point sits across the box (0, ½ or 1 of each side).
     let fx = if w0 > 1e-9 { (rp.x - r.x0) / w0 } else { 0.0 };
     let fy = if h0 > 1e-9 { (rp.y - r.y0) / h0 } else { 0.0 };

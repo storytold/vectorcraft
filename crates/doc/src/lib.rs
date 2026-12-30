@@ -107,6 +107,7 @@ pub use raster_limit::{
 };
 pub mod rastersettings;
 mod reach;
+pub mod read_notes;
 pub mod recolor;
 pub mod repeater;
 pub mod repeater_path;
@@ -124,6 +125,8 @@ pub mod separated;
 pub mod setup;
 pub mod shape_data;
 pub mod shaper;
+mod shown_search;
+pub use shown_search::search_shown;
 pub mod slices;
 pub mod source;
 pub mod source_icc;
@@ -154,7 +157,8 @@ pub use appearance::StrokeGradientMode;
 pub use appearance::{
     AngleProfile, Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, CutMesh, Dash, Effect, FillLayer, LineCap, LineJoin,
     MeshCorner, MeshInks, MeshSource, PaintSources, PressureProfile, ProfilePreset, SavedProfile, StepClusters, StrokeAlign, StrokeLayer,
-    WidthProfile, miter_limit_in_range, normalize_profile_start, recolor_with_mesh_sources, stroke_width_in_range, with_mesh_inks, with_mesh_sources,
+    WidthProfile, existing_mesh_ink_losses, miter_limit_in_range, normalize_profile_start, note_recolored_meshes, recolor_with_mesh_sources,
+    stroke_width_in_range, with_mesh_inks, with_mesh_sources,
 };
 pub use assets::ExportAsset;
 pub use compound_shape::ShapeMode;

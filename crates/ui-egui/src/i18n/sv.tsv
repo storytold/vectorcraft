@@ -791,6 +791,12 @@ font-technology	Variable	Variabla
 	Edit Path	Redigera bana
 	Mask	Maskera
 	Crop Marks	Skärmärken
+page-box	Art	Grafik
+page-box	Bleed	Utfall
+page-box	Bounding Box	Avgränsningsram
+page-box	Crop	Beskärning
+page-box	Media	Media
+page-box	Trim	Renskuret format
 	Crop To	Beskär till
 	Crystallize Tool	Kristalliseringsverktyg
 	CSS Properties	CSS-egenskaper
@@ -9630,7 +9636,7 @@ digits	Hindi	Hindi
 @msg	give a pattern name or select an object painted with a pattern	ange ett mönsternamn eller markera ett objekt som är målat med ett mönster
 @msg	give at least one of clip, invert, disabled, linked	ange minst en av clip, invert, disabled, linked
 @msg	give color, none, swatch or gradient	ange color, none, swatch eller gradient
-@msg	give color, none, swatch, gradient or opacity	ange color, none, swatch, gradient eller opacity
+@msg	give color, none, swatch, gradient, pattern or opacity	ange color, none, swatch, gradient, pattern eller opacity
 @msg	give dataBase64	ange dataBase64
 @msg	give either at (a click) or area (a path drawn around the overlaps)	ange antingen at (ett klick) eller area (en bana ritad runt överlappningarna)
 @msg	give formats or a preset, not both	ange formats eller en förinställning, inte båda

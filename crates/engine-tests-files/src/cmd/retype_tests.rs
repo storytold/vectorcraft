@@ -869,6 +869,55 @@ fn exact_glyphs_of_another_size_are_another_line_even_with_a_tolerance() {
 }
 
 #[test]
+fn evenly_tracked_near_matched_glyphs_are_one_tracked_line() {
+    // Tracking of -200 takes back all of a space's advance: any number of spaces fits a gap about as well as none.
+    for (text, tracking) in [("Raster", -40.0), ("Raster", 90.0), ("Raster", -200.0), ("Two words", 60.0), ("Two words", -100.0)] {
+        let mut s = session();
+        let p = json!({"x": 40, "y": 100, "text": text, "size": 40, "font": "Source Sans 3", "style": "Regular"});
+        let id = s.execute("text.create", &p).unwrap()["id"].as_u64().unwrap();
+        s.execute("text.setRangeStyle", &json!({"id": id, "tracking": tracking})).unwrap();
+        s.execute("select.set", &json!({"ids": [id]})).unwrap();
+        s.execute("type.createOutlines", &json!({})).unwrap();
+        simplify_every_path(&mut s, 0.05);
+        let r = s.execute("type.retype", &json!({"tolerance": 0.02, "installed": false})).unwrap();
+        assert_eq!(r["texts"], json!([text]), "tracked {tracking}: {r}");
+        assert!(near(r["fonts"][0]["tracking"].as_f64().unwrap(), tracking, 5.0), "tracked {tracking}: {r}");
+    }
+}
+
+#[test]
+fn a_stroked_letter_outlined_as_the_outside_of_its_glyph_becomes_type() {
+    use vectorcraft_color::{Color, Paint};
+
+    let _adding = vectorcraft_engine_test_support::adding_fonts();
+    let stroke = Paint::solid(Color::BLACK);
+    let style = vectorcraft_doc::CharStyle { size: 120.0, stroke: stroke.clone(), stroke_width: 4.0, ..Default::default() };
+    let text = vectorcraft_text::test_fonts::overlap_type(kurbo::Point::new(40.0, 150.0), "H", style.clone()).unwrap();
+    // The fonts of the document's live type are compared first, so the font added last is compared
+    // however many others are loaded.
+    let live = vectorcraft_text::test_fonts::overlap_type(kurbo::Point::new(40.0, 400.0), "O", style).unwrap();
+    let family = text.first_style().font_family.clone();
+    let mut s = session();
+    let open = s.doc_mut().unwrap();
+    let d = std::sync::Arc::make_mut(&mut open.doc);
+    let live = vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Text(Box::new(live)));
+    let node = vectorcraft_doc::Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+    let (id, layer) = (node.id, d.layers[0].id);
+    d.insert(Some(layer), 0, live).unwrap();
+    d.insert(Some(layer), 0, node).unwrap();
+    open.selection.objects = vec![id];
+    s.execute("type.createOutlines", &json!({})).unwrap();
+    let listed = s.execute("type.retypeFonts", &json!({"installed": false})).unwrap();
+    assert_eq!(listed["fonts"][0]["family"], json!(family), "{listed}");
+    let r = s.execute("type.retype", &json!({"installed": false})).unwrap();
+    assert_eq!((&r["texts"], &r["unmatched"]), (&json!(["H"]), &json!([])), "{r}");
+    let t = text_of(&s, r["ids"][0].as_u64().unwrap());
+    let made = t.first_style();
+    assert_eq!((&made.font_family, &made.stroke, made.stroke_width), (&family, &stroke, 4.0));
+    assert!(near(made.size, 120.0, 0.01) && (t.xf.translation() - kurbo::Vec2::new(40.0, 150.0)).hypot() < 0.05, "{:?}", t.xf);
+}
+
+#[test]
 fn turned_near_matched_round_glyphs_keep_the_line_turn() {
     // Round glyphs (o, O, the period) and glyphs that look alike half round (N, x, z) fit
     // simplified outlines at more than one turn: each takes the turn of its line.
@@ -1174,16 +1223,16 @@ fn spaced_letters_keep_their_spaces_when_type_draws_them() {
 
 #[test]
 fn a_near_glyph_moved_by_more_than_the_tolerance_ends_the_line() {
-    // The m (one path) of simplified outlines moved along the baseline by `shift` of the font
+    // The last letter (one path) of simplified outlines moved along the baseline by `shift` of the font
     // size (40), retyped with a tolerance of 0.03: it may sit 1% + 3% of the size from where the
     // type draws it.
-    let run = |shift: f64| {
+    let run = |text: &str, shift: f64| {
         let mut s = session();
-        let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": "Tim", "size": 40}));
+        let g = outlined(&mut s, json!({"x": 40, "y": 100, "text": text, "size": 40}));
         simplify_every_path(&mut s, 0.05);
-        let m = *children_of(&s, g).last().unwrap();
+        let last = *children_of(&s, g).last().unwrap();
         s.edit("test", |d, _| {
-            let data = d.node_mut(NodeId(m)).unwrap().path_data_mut().unwrap();
+            let data = d.node_mut(NodeId(last)).unwrap().path_data_mut().unwrap();
             *data = craft_geom::PathData::from_bezpath(&(kurbo::Affine::translate((40.0 * shift, 0.0)) * data.to_bezpath()));
             Ok(())
         })
@@ -1191,11 +1240,13 @@ fn a_near_glyph_moved_by_more_than_the_tolerance_ends_the_line() {
         s.execute("select.set", &json!({"ids": [g]})).unwrap();
         let r = s.execute("type.retype", &json!({"tolerance": 0.03})).unwrap();
         let texts: Vec<String> = r["texts"].as_array().unwrap().iter().map(|t| t.as_str().unwrap().to_owned()).collect();
-        assert_eq!(texts.concat(), "Tim", "{r}");
+        assert_eq!(texts.concat(), text, "the gap before the moved letter adds no spaces: {r}");
         texts.len()
     };
-    assert_eq!(run(0.02), 1, "within the tolerance: one line");
-    assert!(run(0.06) > 1, "past it: the line splits where the m was moved");
+    assert_eq!(run("Tim", 0.02), 1, "within the tolerance: one line");
+    for text in ["Tim", "Raster"] {
+        assert!(run(text, 0.06) > 1, "past it: {text} splits where its last letter was moved");
+    }
 }
 
 /// The bounding box of shape `id` (a path, or a compound path's paths), in document space.

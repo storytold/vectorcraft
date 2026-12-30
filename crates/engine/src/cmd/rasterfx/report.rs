@@ -27,7 +27,9 @@ pub(super) struct FlattenReport {
     pub knocked_out: bool,
     pub stored: Stored,
     pub shadow_cache: Option<ShadowCache>,
-    /// The spot inks that the job prints on plates of their own ([`super::spots::Spots::for_plates`]).
+    /// The spot inks that the job prints on plates of their own, and, where the document has spot
+    /// swatches or RGB colors, Registration and the swatches named like a process ink
+    /// ([`super::spots::Spots::for_plates`]).
     pub spot_plates: BTreeSet<String>,
     /// The symbols and patterns that only opacity masks show ([`super::masks::own_definitions`]).
     pub mask_definitions: BTreeSet<String>,
@@ -225,15 +227,16 @@ impl FlattenReport {
         let source = if self.staging && !pattern { self.sized_from.get(name) } else { None };
         let definition = Definition { staged: self.staging, key: (pattern, source.map_or_else(|| name.to_owned(), String::clone)) };
         let around = self.definition.replace(definition);
-        let made = if self.mask_definitions.contains(name) {
-            let reductions = self.reductions.len();
-            let made = self.in_mask(make);
-            self.reductions.truncate(reductions);
-            made
-        } else {
-            make(self)
-        };
+        let made = if self.mask_definitions.contains(name) { self.without_reductions(|report| report.in_mask(make)) } else { make(self) };
         self.definition = around;
+        made
+    }
+
+    /// Run `make` without recording the resolution reductions it finds.
+    pub fn without_reductions<T>(&mut self, make: impl FnOnce(&mut Self) -> T) -> T {
+        let reductions = self.reductions.len();
+        let made = make(self);
+        self.reductions.truncate(reductions);
         made
     }
 

@@ -426,8 +426,36 @@ pub(crate) fn updated_status(n: usize) -> String {
     crate::i18n::msg_n(n as u64, "Updated {n} image", "Updated {n} images", &[])
 }
 
-pub(crate) fn update_reply_status(reply: &Value) -> String {
-    with_warnings(updated_status(reply["updated"].as_array().map_or(0, Vec::len)), reply)
+/// Update Link for images and placed documents `ids`: the status bar says how many were read again. Their
+/// files are read off the UI thread ([`crate::placing::update`]), except in the browser.
+pub(crate) fn update(app: &mut VectorcraftApp, ids: Vec<u64>) {
+    let done = crate::placing::update(app, json!({ "ids": ids }), false, |app, p| {
+        let r = app.run("links.update", p);
+        report(app, r, |v| updated_status(v["updated"].as_array().map_or(0, Vec::len)));
+        Ok(())
+    });
+    say_failure(app, done);
+}
+
+/// `links.update` with `p` from a menu, a shortcut, a toolbar, Production Preflight or the question about
+/// modified links: Update Link without the count. The command shows what it warns of in the status bar.
+/// Without a warning, a message with notes that the status bar showed, such as an open's, shows again.
+pub(crate) fn update_from_menu(app: &mut VectorcraftApp, p: Value) -> Result<(), String> {
+    crate::placing::update(app, p, true, |app, p| app.run("links.update", p).map(drop))
+}
+
+/// Runs `links.embed` or `links.update` with `p` from a menu, a shortcut or a toolbar, which read their
+/// files off the UI thread → whether `id` is one of them.
+pub(crate) fn run_menu_item(app: &mut VectorcraftApp, id: &str, p: &Value) -> bool {
+    match id {
+        "links.embed" => embed_from_menu(app, p.clone()),
+        "links.update" => {
+            let done = update_from_menu(app, p.clone());
+            say_failure(app, done);
+        }
+        _ => return false,
+    }
+    true
 }
 
 /// The status bar's line `status` with the `warnings` of a command's reply after it.
@@ -499,7 +527,7 @@ fn ask(app: &mut VectorcraftApp, request: PickRequest, then: impl FnOnce(&mut Ve
 
 /// Replace images `ids` with a picked file (Control bar, Properties): it keeps its own aspect
 /// ratio, fitted inside the old bounds (Placement Options: Fit), whatever their Placement Options
-/// say.
+/// say. The file is read off the UI thread ([`crate::placing::relink`]), except in the browser.
 pub(crate) fn replace(app: &mut VectorcraftApp, ids: Vec<u64>) {
     let request = vectorcraft_engine::cmd::fileio::place_filters().fold(PickRequest::open("links"), |r, (name, exts)| r.filter(name, exts));
     file_asks::ask(app, request, Owner::Document, move |app, picked| {
@@ -511,8 +539,13 @@ pub(crate) fn replace(app: &mut VectorcraftApp, ids: Vec<u64>) {
                 report(app, result, |v| replaced_status(v["replaced"].as_array().map_or(0, Vec::len)));
             }
         } else if let Some(path) = picked.first_path() {
-            let r = app.run("links.relink", json!({ "ids": ids, "path": path.to_string_lossy(), "preserve": "fit" }));
-            report(app, r, |v| replaced_status(v["relinked"].as_array().map_or(0, Vec::len)));
+            let p = json!({ "ids": ids, "path": path.to_string_lossy(), "preserve": "fit" });
+            let done = crate::placing::relink_one(app, p, |app, p| {
+                let r = app.run("links.relink", p);
+                report(app, r, |v| replaced_status(v["relinked"].as_array().map_or(0, Vec::len)));
+                Ok(())
+            });
+            say_failure(app, done);
         }
         Ok(Value::Null)
     });
@@ -523,14 +556,18 @@ fn replaced_status(n: usize) -> String {
 }
 
 /// Relink images `ids` (none: every missing one) to the files of their names in a picked folder.
-fn relink_to_folder(app: &mut VectorcraftApp, ids: Vec<u64>) {
+pub(crate) fn relink_to_folder(app: &mut VectorcraftApp, ids: Vec<u64>) {
     let asked = ask(app, PickRequest::folder("links"), move |app, folder| {
         let ids = Some(ids).filter(|i| !i.is_empty());
-        let r = app.run("links.relink", json!({ "ids": ids, "folder": folder }));
-        report(app, r, |v| {
-            let missed: Vec<&str> = v["notFound"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-            relinked_status_missed(v["relinked"].as_array().map_or(0, Vec::len), &missed)
+        let done = crate::placing::relink_one(app, json!({ "ids": ids, "folder": folder }), |app, p| {
+            let r = app.run("links.relink", p);
+            report(app, r, |v| {
+                let missed: Vec<&str> = v["notFound"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+                relinked_status_missed(v["relinked"].as_array().map_or(0, Vec::len), &missed)
+            });
+            Ok(())
         });
+        say_failure(app, done);
     });
     say_failure(app, asked);
 }
@@ -1032,10 +1069,7 @@ fn act(app: &mut VectorcraftApp, act: Act, target: Option<u64>) {
                 go_to(app, id);
             }
         }
-        Act::Update => {
-            let r = app.run("links.update", json!({ "ids": f.modified() }));
-            report(app, r, |v| updated_status(v["updated"].as_array().map_or(0, Vec::len)));
-        }
+        Act::Update => update(app, f.modified()),
         Act::Edit => crate::menus::invoke(app, "links.editOriginal", file_arg()),
         Act::Reveal => crate::menus::invoke(app, "links.reveal", file_arg()),
         Act::Embed => embed_images(app, f.embeddable()),
@@ -1231,8 +1265,8 @@ fn show_row_menu(ui: &mut Ui, opener: &egui::Response, app: &VectorcraftApp, f: 
 }
 
 /// Break Link (`links.embed`) of `ids`: images keep their files' pixels, placed documents become
-/// editable copies of their art. Images Color Settings' policies change are converted first, off the
-/// UI thread ([`crate::placing::embed`]).
+/// editable copies of their art. Files of images that show their preview are read first, off the UI
+/// thread, and the images Color Settings' policies change are converted there ([`crate::placing::embed`]).
 pub(crate) fn break_link(app: &mut VectorcraftApp, ids: Vec<u64>) {
     crate::placing::embed(app, json!({ "ids": ids }), break_link_of);
 }
@@ -1272,13 +1306,14 @@ fn break_link_of(app: &mut VectorcraftApp, p: Value) {
 }
 
 /// Embed images and placed documents `ids` (`links.embed`). The status names them images while
-/// none is a placed document, and linked files otherwise. Images Color Settings' policies change are
-/// converted first, off the UI thread ([`crate::placing::embed`]).
+/// none is a placed document, and linked files otherwise. Files of images that show their preview are
+/// read first, off the UI thread, and the images Color Settings' policies change are converted there
+/// ([`crate::placing::embed`]).
 pub(crate) fn embed_images(app: &mut VectorcraftApp, ids: Vec<u64>) {
     start_embed(app, ids);
 }
 
-/// [`embed_images`] → `{background: true, status}` while the images are converted off the UI thread,
+/// [`embed_images`] → `{background: true, status}` while the images are read or converted off the UI thread,
 /// and null when they were embedded at once.
 fn start_embed(app: &mut VectorcraftApp, ids: Vec<u64>) -> Value {
     crate::placing::embed(app, json!({ "ids": ids }), move |app, p| embed_images_of(app, &ids, p))

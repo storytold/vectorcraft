@@ -17,8 +17,8 @@ use vectorcraft_eps::{EpsFile, EpsOptions, Level, Overprint, Preview, Raster, Re
 use vectorcraft_render::{RenderOptions, Rendered};
 
 use super::super::flatten::{
-    FlattenOptions, GRADIENTS_RASTERIZED, OverWhite, SPOTS_IN_PROCESS, brush_art_shows_transparency, expand_tiles_noting, flatten_expanded_noting_in,
-    flatten_source_noting_in, live_instance_warning, placed_art_shows_transparency, symbol_art_shows_transparency,
+    FlattenOptions, GRADIENTS_RASTERIZED, OverWhite, SPOTS_IN_PROCESS, drawn_art_shows_transparency, expand_tiles_noting, flatten_expanded_noting_in,
+    flatten_source_noting_in, live_instance_warning,
 };
 use super::super::links::LinkBase;
 use super::super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_doc, str_param, switch_or};
@@ -520,9 +520,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     let shows_transparency = written.layers.iter().any(|l| set.flatten.shows_transparency(&written, l));
     let transparent = shows_transparency
         || written.layers.iter().any(|l| set.flatten.draws_see_through_image(l))
-        || placed_art_shows_transparency(&written, &set.flatten)
-        || symbol_art_shows_transparency(&written, &set.flatten)
-        || brush_art_shows_transparency(&written, &set.flatten);
+        || drawn_art_shows_transparency(&written, &set.flatten, &regions);
     let trim_regions = if pages.iter().any(|(b, _, _)| b.is_some()) { regions.as_slice() } else { &[] };
     // The EPS pages write the objects within 1 pt of their area when the art is not cropped.
     let shown: Vec<_> = if trim_regions.is_empty() || !vectorcraft_render::effects::stroke::trims_inner_lobes() {

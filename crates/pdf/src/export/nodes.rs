@@ -16,7 +16,7 @@ use super::exporter::{
     UNDECODED, address, blend, color, constant_mask, cover, covers, ctm, in_range, norm, rects_overlap, rects_share_area, rule, to_path, writable, xf,
 };
 use super::paint::{CellOverprint, GRADIENTS_KNOCK_OUT, process_ink};
-use super::parts::Whole;
+use super::parts::{Whole, in_quadrants};
 use super::tile_inks::TileInks;
 use super::transparency::{draws_members, isolates};
 use super::{
@@ -712,7 +712,7 @@ impl Exporter<'_> {
         }
         let areas: Vec<_> =
             elements.iter().map(|(c, m)| KnockoutArea { clear: self.shows_nothing(c), area: m.bounds.filter(|_| !self.brushed(c)) }).collect();
-        let several = elements.len() > 1;
+        let several = elements.len() > 1 && !self.stack_in_flat_file(&elements);
         // A PDF knockout group (`/K`) knocks out by the area each element paints. Where an element
         // above another knocks out by less (its opacity or mask defines its knockout shape, or it
         // paints translucently), the elements below one that does not paint as its knockout shape
@@ -812,6 +812,15 @@ impl Exporter<'_> {
             Some(None) => self.with_unseen(true, |ex| draw(ex, s)),
             Some(area) => self.with_shown_in(s, area, draw),
         }
+    }
+
+    /// Whether the elements of a knockout group (with their boxes) are drawn over each other without a
+    /// group: in a PDF 1.3 file, which has no transparency groups, when that looks the same. Each one
+    /// above another is then as opaque as its knockout shape ([`paints_as_shape`]) and does not blend with
+    /// or overprint what is below it, also when it isolates blending.
+    #[inline(never)]
+    fn stack_in_flat_file(&self, elements: &[(&Node, Measured)]) -> bool {
+        self.pdf13 && elements.iter().skip(1).all(|(c, _)| paints_as_shape(c) && !self.mixes_below(c))
     }
 
     /// Whether the elements of a knockout group (with their boxes) are to be drawn through soft masks:
@@ -1468,7 +1477,7 @@ impl Exporter<'_> {
     }
 
     /// Whether brush art can paint outside the measured box of `n`.
-    fn brushed(&self, n: &Node) -> bool {
+    pub(super) fn brushed(&self, n: &Node) -> bool {
         fn references(
             ex: &Exporter<'_>,
             n: &Node,
@@ -2122,17 +2131,17 @@ impl Exporter<'_> {
     /// Draw image `im` of node `n`, which is not distorted, as `masked` has it.
     #[inline(never)]
     fn image_art(&mut self, s: &mut Surface, n: &Node, im: &vectorcraft_doc::ImageObject, masked: Option<Box<MaskedImage>>) {
-        match (n.extras().colorize.as_deref(), self.doc.shown_image(n, im)) {
-            (Some(p @ Paint::Solid { .. }), im) if self.doc.image_blob(&im).is_none_or(vectorcraft_doc::ImageBlob::takes_colorize) => {
-                let im = &*im;
+        let im = self.doc.shown_image(n, im);
+        match super::images::image_colorize(n, self.doc.image_blob(&im)) {
+            Some(p) => {
                 let pixels = Rect::new(0.0, 0.0, im.width.max(1).into(), im.height.max(1).into());
                 if writable(s, im.xf, pixels) {
-                    self.colorized(s, n, im, p);
+                    self.colorized(s, n, &im, p);
                 } else if self.left_out_of_mask(s, im.xf.transform_rect_bbox(pixels)) {
                     self.warn(super::exporter::UNWRITABLE_IMAGE);
                 }
             }
-            (_, im) => {
+            None => {
                 // A piece of a distorted image draws the image its mask was written into.
                 let alpha = masked
                     .and_then(|i| i.image)
@@ -2519,7 +2528,7 @@ impl Exporter<'_> {
                 _ => self.doc.swatch(name).is_some_and(|w| w.spot),
             })
         }) {
-            self.warn("expanded gradient meshes that mix a spot color with other colors are exported without the spot ink there");
+            self.warn(crate::print::MESH_INKS_LOST);
         }
     }
 
@@ -2547,7 +2556,7 @@ impl Exporter<'_> {
                             ex.warn_mesh_ink_loss(n);
                             return;
                         }
-                        let Some(paint) = ex.mesh_piece_paint(s, fl).or_else(|| ex.paint(s, &fl.paint, bounds)) else {
+                        let Some(paint) = ex.fill_paint(s, fl, bounds) else {
                             ex.paint_past_limits(s, &fl.paint, bounds, (fl.opacity > 0.0).then_some(page));
                             return;
                         };
@@ -2597,7 +2606,7 @@ impl Exporter<'_> {
         if self.overprint && self.overprints(overprints, paint) {
             self.overprinted = true;
             let outer = std::mem::replace(&mut self.tiles_overprint, true);
-            let outer_cover = std::mem::replace(&mut self.gradients_cover, false);
+            let outer_cover = self.gradients_cover.take();
             // The marked form is not a transparency group: the object's blend mode applies in it.
             crate::forms::form(s, Mark::Overprint, |s| draw(self, s));
             self.tiles_overprint = outer;
@@ -2634,7 +2643,7 @@ impl Exporter<'_> {
     /// Whether paint `p` is paper white ([`vectorcraft_doc::overprint::DiscardWhite::paper_white`]):
     /// white, and not a tint above 0% of one of the document's spot inks. The spot ink names are
     /// read only for a white linked to a swatch.
-    fn paper_white(&mut self, p: &Paint) -> bool {
+    pub(super) fn paper_white(&mut self, p: &Paint) -> bool {
         if !vectorcraft_doc::overprint::is_white(p) {
             return false;
         }
@@ -2708,7 +2717,9 @@ impl Exporter<'_> {
             return true;
         }
         let overprints = self.overprints_on(s, mode);
-        let mut pushes = self.clip_area(s, ((geometry, clip), rule), (1.0, mode), page);
+        // Below 100% the group of the opacity takes the mode.
+        let whole = (opacity >= 1.0 && in_quadrants(p)).then_some(self.in_overprint());
+        let mut pushes = self.clip_area(s, ((geometry, clip), rule), (1.0, mode), whole, page);
         if opacity < 1.0 {
             self.push_paint_opacity(s, page, opacity, overprints);
             pushes += 1;
@@ -2794,12 +2805,15 @@ impl Exporter<'_> {
         } else {
             opacity
         };
-        let pushes = self.clip_area(s, clip, (opacity, mode), page) + usize::from(masked);
+        // Tiles that knock out, as those of a fill that blends do, keep no ink below them.
+        let whole = Some(self.in_overprint() && inks.is_some());
+        let pushes = self.clip_area(s, clip, (opacity, mode), whole, page) + usize::from(masked);
         self.warn("pattern fills with tiles too large for PDF are written as their tiles");
         let tagging = std::mem::take(&mut self.tagging);
-        let (outer_group, outer_cover) = (self.gradients_in_group, self.gradients_cover);
+        let (outer_group, outer_cover) = (self.gradients_in_group, self.gradients_cover.clone());
         self.gradients_in_group |= translucent;
-        self.gradients_cover |= self.keeps_inks_below() && self.gradient_covers_tiles(def);
+        let covered = if self.keeps_inks_below() { self.gradient_covers_tiles(def) } else { None };
+        self.cover_spots(covered);
         self.inked_instances(s, (def, at), inks, area, shown);
         (self.gradients_in_group, self.gradients_cover) = (outer_group, outer_cover);
         self.tagging = tagging;
@@ -2867,8 +2881,10 @@ impl Exporter<'_> {
             Some(_) => self.tile_instances(s, def, at, area, shown),
             None => {
                 let outer = (std::mem::take(&mut self.tiles_overprint), std::mem::replace(&mut self.tiles_knock_out, true));
+                let outer_cover = self.gradients_cover.take();
                 crate::forms::form(s, Mark::KnockOut, |s| self.tile_instances(s, def, at, area, shown));
                 (self.tiles_overprint, self.tiles_knock_out) = outer;
+                self.gradients_cover = outer_cover;
             }
         }
     }
@@ -2903,7 +2919,11 @@ impl Exporter<'_> {
         let mode = if mode == BlendMode::Normal && opacity >= 1.0 { found.blend } else { mode };
         let (p, opacity) = (found.paint, opacity * found.opacity);
         self.overprinting(s, found.overprint, &p, |ex, s| {
-            let Some(paint) = ex.paint(s, &p, area) else {
+            // It stands for tiles ([`Self::tile_instances`]).
+            let brush_overprints = std::mem::take(&mut ex.brush_overprints);
+            let paint = ex.paint(s, &p, area);
+            ex.brush_overprints = brush_overprints;
+            let Some(paint) = paint else {
                 ex.paint_past_limits(s, &p, area, (opacity > 0.0).then_some(page));
                 return;
             };
@@ -2937,6 +2957,8 @@ impl Exporter<'_> {
         // Fills in and outside a symbol's art can share a written tile, so it holds the same art for
         // both. A symbol that shows itself through a pattern ends at the pattern's nesting limit.
         let open_symbols = std::mem::take(&mut self.open_symbols);
+        // A white in a tile is not one of the brush the pattern is in.
+        let brush_overprints = std::mem::take(&mut self.brush_overprints);
         // An object drawn already placed has its symbols cut at their size in the pattern. The art of
         // cut instances counts toward the symbol objects, as `symbol_art` counts it. Past the limit
         // the instances stay, and `symbol_art` leaves out those that don't fit.
@@ -2985,6 +3007,7 @@ impl Exporter<'_> {
             }
         });
         self.open_symbols = open_symbols;
+        self.brush_overprints = brush_overprints;
         self.pattern_depth -= 1;
         (self.mounted_origin, self.tile_placement, self.drawn_space) = (mounted_origin, placement, drawn);
     }
@@ -3052,7 +3075,13 @@ impl Exporter<'_> {
         };
         let outer_overprint = std::mem::replace(&mut self.tiles_overprint, inks.is_some());
         let outer_knock_out = std::mem::replace(&mut self.tiles_knock_out, matches!(overprint, CellOverprint::KnockOut));
+        // In a cell that knocks out no gradient has inks of earlier art to cover.
+        let outer_cover = self.gradients_cover.clone();
+        if inks.is_none() {
+            self.gradients_cover = None;
+        }
         let paint = self.tiling(s, name, at, overprint, shown);
+        self.gradients_cover = outer_cover;
         self.tiles_overprint = outer_overprint;
         self.tiles_knock_out = outer_knock_out;
         let Some(paint) = paint else { return false };
@@ -3403,15 +3432,8 @@ impl Exporter<'_> {
                 if grouped {
                     self.push_paint_opacity(s, page, st.opacity, overprints);
                     pushes += 1;
-                } else if outlines.len() > 1 && self.blends_in_group(s) {
-                    // They take the blend mode of the stroke, or of its object, once too.
-                    if overprint.asked() {
-                        // The inks below stay in a group that does not isolate.
-                        self.push_constant_mask(s, page, 1.0);
-                    } else {
-                        s.push_isolated();
-                    }
-                    pushes += 1;
+                } else if outlines.len() > 1 {
+                    pushes += self.push_whole(s, page, self.in_overprint());
                 }
                 let opacity = if grouped { NormalizedF32::ONE } else { norm(st.opacity) };
                 let fill = Fill { paint, opacity, rule: krilla::paint::FillRule::NonZero };
@@ -3491,9 +3513,28 @@ impl Exporter<'_> {
         self.overprint && self.tiles_overprint && mode == BlendMode::Normal && !s.compositing().blends
     }
 
-    /// Whether what is drawn next on `s` blends as a whole only in a group, which the file can hold.
-    fn blends_in_group(&self, s: &Surface) -> bool {
-        s.compositing().blends && self.holds_groups()
+    /// Whether what is drawn next is in a form or a pattern cell marked to overprint.
+    fn in_overprint(&self) -> bool {
+        self.overprint && self.tiles_overprint
+    }
+
+    /// Open a group for a fill or stroke that is drawn next in several pieces, so that they take its blend
+    /// mode, or that of its object, once. With `keeps_below`, the inks below stay in the group, which then
+    /// does not isolate; a mask over `page` makes it a group. Returns how many were opened: none where
+    /// nothing blends, where a group is open in the blend mode already, or in a file that can't hold groups.
+    fn push_whole(&mut self, s: &mut Surface, page: Rect, keeps_below: bool) -> usize {
+        if !s.compositing().blends || !self.holds_groups() {
+            return 0;
+        }
+        if keeps_below && covers(s, page) {
+            self.push_constant_mask(s, page, 1.0);
+        } else {
+            if keeps_below {
+                self.warn(BLEND_KNOCKS_OUT);
+            }
+            s.push_isolated();
+        }
+        1
     }
 
     /// Open opacity for a paint that can use a mask over `page` when it overprints.
@@ -3573,14 +3614,16 @@ impl Exporter<'_> {
                 let mask_area = opaque_paint(&st.paint).then_some(page);
                 masked = self.push_paint_opacity_with_mask(s, mask_area, st.opacity, overprints);
             }
+            let several = ws.slices.len() > 1;
+            let mut pushes = if several { self.push_whole(s, page, self.in_overprint()) } else { 0 };
             self.push_clip(s, (&ws.clip, &clip), krilla::paint::FillRule::NonZero, page);
             // Opaque slices overlap, in color spaces of their own, and would add their inks there.
-            let covers = masked && ws.slices.len() > 1;
-            if covers {
+            if masked && several {
                 s.push_group(krilla::blend::GroupOptions { isolated: false, knockout: true });
+                pushes += 1;
             }
             self.gradient_slices(s, &ws.slices, (inks, translucent), page, shown);
-            if covers {
+            for _ in 0..pushes {
                 s.pop();
             }
             s.pop();
@@ -3646,6 +3689,7 @@ impl Exporter<'_> {
         if let Some(colors) = self.brush_colors {
             art.iter_mut().for_each(|piece| colors.convert(piece));
         }
+        let brush_overprints = self.overprints(st.overprint, &st.paint);
         overprint.draw(self, s, &st.paint, blend_mode, |ex, s| {
             let mut pushes = 0;
             let plate = ex.brush_plate.is_some() && st.overprint && blend_mode == BlendMode::Normal;
@@ -3667,8 +3711,10 @@ impl Exporter<'_> {
                 s.push_blend_mode(blend(blend_mode));
                 pushes += 1;
             }
-            let (outer_group, outer_cover) = (ex.gradients_in_group, ex.gradients_cover);
-            ex.gradients_cover |= ex.keeps_inks_below() && ex.gradient_covers_pieces(&art);
+            let (outer_group, outer_cover) = (ex.gradients_in_group, ex.gradients_cover.clone());
+            let covered = if ex.keeps_inks_below() { ex.gradient_covers_pieces(&art) } else { None };
+            ex.cover_spots(covered);
+            let outer_brush = std::mem::replace(&mut ex.brush_overprints, brush_overprints);
             ex.gradients_in_group |= masked;
             if st.opacity < 1.0 && !masked {
                 if plate {
@@ -3681,6 +3727,12 @@ impl Exporter<'_> {
                 }
                 pushes += 1;
             }
+            // On a plate, a Darken that stands for the overprint applies to each paint of the art too.
+            if !plate && blend_mode == st.blend && s.compositing().blends && !art.is_empty() {
+                // Art that blends would blend with the art below in a group that keeps the inks there.
+                let keeps_below = ex.in_overprint() && !ex.pieces_blend(&art);
+                pushes += ex.push_whole(s, page, keeps_below);
+            }
             let tagging = std::mem::take(&mut ex.tagging);
             // The brush art of a clear stroke shows nothing.
             ex.with_unseen(st.opacity <= 0.0, |ex| {
@@ -3691,6 +3743,7 @@ impl Exporter<'_> {
                 ex.stream_objects(s, art.len(), can_split, |ex, s, i| ex.node(s, &art[i], page, false));
             });
             (ex.gradients_in_group, ex.gradients_cover) = (outer_group, outer_cover);
+            ex.brush_overprints = outer_brush;
             ex.tagging = tagging;
             ex.tagging.spell_out();
             for _ in 0..pushes {
@@ -3701,19 +3754,25 @@ impl Exporter<'_> {
     }
 
     /// Open blend mode `mode`, a clip to the area `clip` and opacity `opacity` for what is drawn next.
-    /// Returns how many were opened.
+    /// `whole` is given for a paint in several pieces: at full opacity they are in a group around the clip,
+    /// with the inks below or not ([`Self::push_whole`]). The mask that a long clip is written as is a group
+    /// that does not isolate. Returns how many were opened.
     #[inline(never)]
     fn clip_area(
         &mut self,
         s: &mut Surface,
         (clip, rule): ((&BezPath, &Path), krilla::paint::FillRule),
         (opacity, mode): (f32, BlendMode),
+        whole: Option<bool>,
         page: Rect,
     ) -> usize {
         let mut pushes = 1;
         if mode != BlendMode::Normal {
             s.push_blend_mode(blend(mode));
             pushes += 1;
+        }
+        if let Some(keeps_below) = whole.filter(|_| opacity >= 1.0) {
+            pushes += self.push_whole(s, page, keeps_below);
         }
         self.push_clip(s, clip, rule, page);
         if opacity < 1.0 {
@@ -3815,6 +3874,10 @@ pub(crate) const OPACITY_KNOCKS_OUT: &str = concat!(
     "some see-through overprinting fills and strokes knock out what is below them: their brush art blends or holds too many objects to check, ",
     "their gradient along or across a stroke has translucent colors, or the file can't hold transparency or a mask over the page"
 );
+
+/// The warning for an overprinting paint in several pieces whose blend mode is on an isolated group.
+const BLEND_KNOCKS_OUT: &str =
+    "some overprinting fills and strokes with a blend mode knock out what is below them: the file can't hold a mask over the page";
 
 /// The warning for a knockout group whose elements are too many to draw through soft masks: it is
 /// written as a PDF knockout group, where an element knocks out all of the area it paints.
@@ -4962,6 +5025,38 @@ mod tests {
             surface.finish();
             written.finish();
             assert_eq!(exporter.warnings.contains(&OPACITY_KNOCKS_OUT.to_string()), !masked, "shear {shear}");
+        }
+    }
+
+    /// The pieces of an overprinting paint with a blend mode are in one group, with a warning where a mask
+    /// can't cover the page. A file without groups, a paint that does not blend and one that is in a group in
+    /// its blend mode have none.
+    #[test]
+    fn the_pieces_of_a_blending_paint_open_one_group_where_the_file_holds_groups() {
+        let d = Document::new(20.0, 20.0);
+        let settings = crate::PdfSettings::default();
+        let page = Rect::new(0.0, 0.0, 20.0, 20.0);
+        for (mode, shear, flattened, opened, warns) in [
+            (BlendMode::Multiply, 1.0, false, 1, false),
+            (BlendMode::Multiply, 1e8, false, 1, true),
+            (BlendMode::Multiply, 1.0, true, 0, false),
+            (BlendMode::Normal, 1.0, false, 0, false),
+        ] {
+            let mut exporter = Exporter::new(&d, &settings);
+            exporter.flattened = flattened;
+            let mut pdf = krilla::Document::new();
+            let mut written = pdf.start_page_with(krilla::page::PageSettings::from_wh(20.0, 20.0).unwrap());
+            let mut surface = Surface::page(written.surface(), 20.0);
+            surface.push_transform(&xf(Affine::new([1.0, 0.0, shear, 1.0, 0.0, 0.0])));
+            surface.push_blend_mode(blend(mode));
+            let groups = [exporter.push_whole(&mut surface, page, true), exporter.push_whole(&mut surface, page, true)];
+            assert_eq!(groups, [opened, 0], "{mode:?}, shear {shear}, flattened {flattened}");
+            for _ in 0..opened + 2 {
+                surface.pop();
+            }
+            surface.finish();
+            written.finish();
+            assert_eq!(exporter.warnings.contains(&BLEND_KNOCKS_OUT.to_string()), warns, "{mode:?}, shear {shear}, flattened {flattened}");
         }
     }
 

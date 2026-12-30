@@ -32,7 +32,7 @@ use std::sync::{Arc, Weak};
 
 use craft_geom::{Affine, FillRule, PathData, Rect, Vec2};
 use vectorcraft_doc::color::Paint;
-use vectorcraft_doc::depth::{DrawnHeights, MAX_DRAWN_DEPTH};
+use vectorcraft_doc::depth::{DrawnHeights, MAX_DEPTH, MAX_DRAWN_DEPTH};
 use vectorcraft_doc::live::{MAX_HOOK_DEPTH, shows_hidden_members};
 use vectorcraft_doc::marks::MarkedFramesLeftOut;
 use vectorcraft_doc::pattern::MaskScope;
@@ -203,6 +203,11 @@ thread_local! {
     /// Inside [`keeping_failed_outlines`]: a live object with a stroke too complex to outline
     /// completely stays live.
     static KEEP_FAILED_OUTLINES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether [`bake_blend_steps`] has made the steps of a blend in the bake that [`copies::counted`] runs.
+    static STEPS_BAKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Whether [`bake_blend_steps`] refuses every blend it would make the steps of, because the copies in
+    /// the object that is baked don't fit with those steps ([`copies::counted`]).
+    static KEYS_ALONE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// Inside [`keeping_spot_blends`]: blends between different spot colors stay live.
     static KEEP_SPOT_BLENDS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// While the outermost [`bake_document`] or [`bake_art`] runs: the objects that the distorted
@@ -576,7 +581,8 @@ pub fn art_left_out() -> u64 {
 }
 
 /// How many blends with a key that baking changes this thread has baked key by key because
-/// generating their steps would exceed the object or depth limit. An export compares the count
+/// generating their steps would exceed the object limit, the depth limit or the limit on the anchors of
+/// copies ([`with_copied_anchor_limit`]). An export compares the count
 /// before and after it bakes ([`BLEND_STEPS_LEFT_OUT`]). Hidden ones are not counted.
 pub fn blend_steps_left_out() -> u64 {
     BLEND_STEPS_LOST.with_borrow(|lost| lost.count)
@@ -1086,7 +1092,8 @@ fn refund_discarded_steps(symbol_objects: usize, shared: Option<usize>, hidden: 
 /// objects, a blend whose steps stay as they are or that a caller keeps live
 /// ([`keeping_spot_blends`]), a blend at 0% opacity or in an object that is, unless a blend around it
 /// can show it, and inside an object the export leaves out ([`UNWRITTEN`]). `Err` when the generation,
-/// symbol art or depth limits refuse the attempt, or it has a stroke too complex to outline that a
+/// symbol art, copied anchor or depth limits refuse the attempt, when the copies of the object around it
+/// don't fit with its steps ([`KEYS_ALONE`]), or when it has a stroke too complex to outline that a
 /// caller reports ([`keeping_failed_outlines`]). An outer attempt stops when its baked members
 /// or a nested blend's steps exceed its generation room. The writer then blends the keys baked
 /// one by one, and a blend that shows and does not fit is counted ([`blend_steps_left_out`]). A
@@ -1116,6 +1123,11 @@ fn bake_blend_steps(d: &mut Document, n: &Node, place: Place, faces: bool) -> Re
             BLEND_STEPS_LOST.with_borrow_mut(|lost| lost.add(id));
         }
     };
+    if KEYS_ALONE.get() {
+        crate::note_incomplete_effect();
+        count_lost();
+        return Err(RepeaterRefused);
+    }
     let images = copies::ImageAdditions::start(d);
     // The mask art of a discarded attempt can use the images that it takes back.
     let _masks = FreshMasks::enter();
@@ -1155,6 +1167,7 @@ fn bake_blend_steps(d: &mut Document, n: &Node, place: Place, faces: bool) -> Re
             count_lost();
         }
         blend_losses.keep = true;
+        STEPS_BAKED.set(STEPS_BAKED.get() || baked.is_some());
         return Ok(baked);
     }
     let placed_objects = PLACED_NODES.get().saturating_sub(placed).saturating_add(DROPPED_NODES.get().saturating_sub(dropped));
@@ -1554,12 +1567,35 @@ struct Placing {
     live_masks: std::cell::RefCell<HashMap<usize, (Arc<Node>, bool)>>,
     /// Whether the tiles of patterns are being baked. An export that leaves masks out has no art of theirs.
     in_tiles: std::cell::Cell<bool>,
+    /// The clip groups in symbols, patterns and masks that are elements of a knockout group
+    /// ([`definition_clip_elements`]).
+    clip_elements: OnceCell<HashSet<NodeId>>,
+}
+
+thread_local! {
+    /// Whether [`without_slice_clips`] runs.
+    static UNCLIPPED_SLICES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 /// Are the 9-slice cells of symbol instances placed clipped? They are, except while
-/// [`bake_document_placing_symbols`] bakes for a writer that does not clip.
+/// [`bake_document_placing_symbols`] bakes for a writer that does not clip, and while such a writer
+/// writes the document ([`without_slice_clips`]).
 pub(crate) fn clips_slices() -> bool {
-    PLACING.with(|p| p.borrow().as_ref().is_none_or(|p| p.clip_slices))
+    PLACING.with(|p| p.borrow().as_ref().map_or_else(|| !UNCLIPPED_SLICES.get(), |p| p.clip_slices))
+}
+
+/// `f` run for a writer that does not clip: the symbol instances in live art such as an envelope, in
+/// placed documents and in the inline graphics of type are placed through their 9-slice guides without
+/// clipped cells ([`Document::place_symbol_art_unclipped`]), as the writer places other instances.
+pub fn without_slice_clips<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            UNCLIPPED_SLICES.set(self.0);
+        }
+    }
+    let _restore = Restore(UNCLIPPED_SLICES.replace(true));
+    f()
 }
 
 /// The art of an opacity mask, and what baking it depends on.
@@ -2804,6 +2840,142 @@ pub fn in_faces(doc: &Document, id: NodeId) -> bool {
     around.iter().rev().skip(1).filter_map(|id| doc.node(*id)).any(|n| builds_faces(doc, n))
 }
 
+/// Adds to `out` the objects in `n`, itself included, that Expand Appearance leaves as they are to
+/// keep the faces that a 3D effect around `n` builds from it ([`in_faces`]). The effects of a group,
+/// a symbol instance or a live object read its own strokes and fills in the faces, and those of each
+/// path it draws in the art ([`reads_other_paint`]). The faces also leave out part of what the art
+/// shows ([`shows_more_than_faces`]). An object whose expansion makes art of such a member is listed
+/// with it. Hidden objects are left out, and so are clipping paths. Returns whether `n` is or holds a
+/// listed object.
+pub fn list_face_readers(doc: &Document, n: &Node, out: &mut HashSet<NodeId>) -> bool {
+    if !n.visible {
+        return false;
+    }
+    let mut listed = shows_more_than_faces(n) || places_more_than_faces(doc, n) || reads_other_paint(doc, n);
+    if !listed {
+        let clip = n.clipping_path_index();
+        for (_, c) in n.children().into_iter().flatten().enumerate().filter(|(i, _)| clip != Some(*i)) {
+            listed |= list_face_readers(doc, c, out);
+        }
+        let joins = vectorcraft_doc::live::is_live(n)
+            || n.is_compound_shape()
+            || !n.appearance.items.is_empty()
+            || n.appearance.effects.iter().any(|e| e.visible);
+        if !listed || !joins {
+            return listed;
+        }
+    }
+    out.insert(n.id);
+    true
+}
+
+/// Has `n` fills, strokes or effects of its own that Expand Appearance makes art of, and that the faces
+/// of a 3D effect around `n` leave out? Those faces take the geometry effects of `n` itself. They take
+/// no other effect of `n`, no effect of its fills and strokes, and no fill or stroke of a group or layer.
+/// A 3D effect builds nothing from the image that a raster effect becomes. The own fills and strokes of
+/// a live object do not draw, and a compound shape draws one path in its own.
+fn shows_more_than_faces(n: &Node) -> bool {
+    if n.is_guide() {
+        return false;
+    }
+    let other = |e: &Effect| e.visible && (crate::is_raster(&e.id) || crate::is_adjustment(&e.id) || crate::is_three_d(&e.id));
+    let on_paint = |i: &AppearanceItem| crate::draws_effects(n, i) && i.effects().iter().any(|e| e.visible && !is_pathfinder(&e.id));
+    (!n.is_compound_shape() && (has_own_paint(n) || has_pathfinder(n)))
+        || n.appearance.effects.iter().any(other)
+        || has_crop_marks(n)
+        || crate::has_vector_bevel(n)
+        || crate::addons::halftone::has_halftone(n)
+        || (!vectorcraft_doc::live::is_live(n) && n.appearance.items.iter().any(on_paint))
+        || paints_type_in_more_than_one_look(n)
+}
+
+/// Is `n` type that Expand Appearance makes outlines of, with characters in more than one fill or
+/// stroke, or painted ones under fills and strokes of the type's own? The faces of a 3D effect draw all
+/// its characters in the type's own fills and strokes, or else in those of the first painted ones
+/// ([`crate::solids::solid_paints`]). Type with neither a visible effect nor paint of its own stays type.
+fn paints_type_in_more_than_one_look(n: &Node) -> bool {
+    let NodeKind::Text(t) = &n.kind else { return false };
+    let own = n.appearance.items.iter().any(paints);
+    if !own && !n.appearance.effects.iter().any(|e| e.visible && !is_pathfinder(&e.id)) {
+        return false;
+    }
+    let mut looks = t.runs.iter().filter(|run| run.inline.is_none() && !run.text.trim().is_empty()).filter_map(|run| {
+        let stroke = run.style.has_stroke().then_some((&run.style.stroke, run.style.stroke_width));
+        (stroke.is_some() || !run.style.fill.is_none()).then_some((&run.style.fill, stroke))
+    });
+    let Some(first) = looks.next() else { return false };
+    own || looks.any(|look| look != first)
+}
+
+/// Has `n` a visible effect, with which Expand Appearance makes art of the symbol or the file `n`
+/// places, and does an object in that art [`shows_more_than_faces`]? Placed documents count as having one.
+fn places_more_than_faces(doc: &Document, n: &Node) -> bool {
+    matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_))
+        && n.appearance.effects.iter().any(|e| e.visible)
+        && draws_with(doc, n, false, &|c, _| shows_more_than_faces(c), 0, &mut HashMap::new())
+}
+
+/// Has `n`, a group, layer, symbol instance or live object, an effect that reads other strokes or fills
+/// in the faces of a 3D effect around it than in its art? Outline Stroke does unless neither `n` nor what
+/// it draws has a stroke, when both outline the same default one. A live-effect plug-in gets those strokes
+/// and fills, so it can when there are any. A compound shape draws one path in its own fills and strokes.
+fn reads_other_paint(doc: &Document, n: &Node) -> bool {
+    if n.is_compound_shape() || !(crate::solids::is_container(n) || crate::solids::resolves(n)) {
+        return false;
+    }
+    let effects = &n.appearance.effects;
+    let plugin = |e: &Effect| e.visible && vectorcraft_plugins::effect::installed(&e.id).is_some();
+    let stroke = |_: &Node, ap: &Appearance| ap.stroke().is_some_and(|s| !s.paint.is_none() && s.width > 0.0);
+    (crate::reshape::outlines_stroke(effects) && draws_with(doc, n, false, &stroke, 0, &mut HashMap::new()))
+        || (effects.iter().any(plugin) && draws_with(doc, n, false, &|_, ap| !ap.items.is_empty(), 0, &mut HashMap::new()))
+}
+
+/// Does `picked` take `n`, an object it shows or one in the art of a symbol placed in it? `picked` gets
+/// each object with its appearance, and type also with that of each run of characters. Guides are
+/// skipped. A placed document always counts as taken.
+/// `in_blend` is as for [`shows_hidden_members`]. `seen` records the shallowest visit to each symbol,
+/// keyed also by instance when that instance changes the symbol's art.
+fn draws_with(
+    doc: &Document,
+    n: &Node,
+    in_blend: bool,
+    picked: &dyn Fn(&Node, &Appearance) -> bool,
+    symbol_depth: usize,
+    seen: &mut HashMap<(String, Option<NodeId>), usize>,
+) -> bool {
+    if n.is_guide() || (symbol_depth >= MAX_DEPTH && matches!(n.kind, NodeKind::SymbolInstance { .. })) {
+        return false;
+    }
+    if picked(n, &n.appearance) {
+        return true;
+    }
+    match &n.kind {
+        NodeKind::Text(t) => {
+            t.runs.iter().any(|run| picked(n, &Appearance::basic(run.style.fill.clone(), run.style.stroke.clone(), run.style.stroke_width)))
+        }
+        NodeKind::PlacedDocument(_) => true,
+        // The members of a compound path draw in its fills and strokes.
+        NodeKind::Compound { .. } => false,
+        NodeKind::SymbolInstance { symbol, .. } => {
+            // An instance with changes to its symbol's art draws other art than the plain ones.
+            let changed = !n.extras().symbol_overrides.is_empty();
+            let shallowest = seen.entry((symbol.clone(), changed.then_some(n.id))).or_insert(MAX_DEPTH);
+            if *shallowest <= symbol_depth {
+                return false;
+            }
+            *shallowest = symbol_depth;
+            doc.symbols.iter().find(|s| s.name == *symbol).is_some_and(|s| {
+                let art = if changed { Cow::Owned(symbol_overrides::instance_art(&s.art, n)) } else { Cow::Borrowed(&*s.art) };
+                draws_with(doc, &art, false, picked, symbol_depth + 1, seen)
+            })
+        }
+        _ => {
+            let hidden = shows_hidden_members(n, in_blend);
+            n.children().into_iter().flatten().any(|c| (hidden || c.visible) && draws_with(doc, c, hidden, picked, symbol_depth, seen))
+        }
+    }
+}
+
 /// Give `art`, the group a document holds in place of `from` (no group or layer), the effects of
 /// `from` ([`Node::take_effects_as_group`]), settled ([`settle_object_pieces`]). The visible
 /// Pathfinder effects of `from` are among them only where its 3D effect builds faces for them to
@@ -3282,8 +3454,7 @@ fn bake_through_outlines(d: &mut Document, n: &Node, place: Place) -> Option<Nod
     let _live = refused.then(NoRepeaters::enter);
     let placed = || {
         let (NodeKind::SymbolInstance { symbol: name, xf }, Some(art)) = (&n.kind, &symbol) else { return None };
-        let clip = PLACING.with(|p| p.borrow().as_ref().is_none_or(|p| p.clip_slices));
-        let art = if clip { d.place_symbol_art(name, art, *xf) } else { d.place_symbol_art_unclipped(name, art, *xf) };
+        let art = if clips_slices() { d.place_symbol_art(name, art, *xf) } else { d.place_symbol_art_unclipped(name, art, *xf) };
         Some(group_of_placed(n, art?))
     };
     let Some(mut m) = reshaped.unwrap_or_else(|_| placed()) else {
@@ -3552,6 +3723,20 @@ pub fn raster_staging_losses() -> (u64, u64, u64) {
     (GROUP_EFFECTS_LOST.get(), ART_LOST.get(), LEFT_OUT.get())
 }
 
+/// Keep export loss reports only when the attempt succeeds.
+pub(crate) fn keeping_retained_losses<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+    let (group_effects, art, refusals) = raster_staging_losses();
+    let (result, clip_loss) = left_clips::noting_left(attempt);
+    if result.is_err() {
+        GROUP_EFFECTS_LOST.set(group_effects);
+        ART_LOST.set(art);
+        LEFT_OUT.set(refusals);
+    } else if clip_loss {
+        left_clips::note_left();
+    }
+    result
+}
+
 /// Attribute the same losses to another use of shared artwork prepared with identical allowances.
 pub fn replay_raster_staging_losses((group_effects, art, refusals): (u64, u64, u64)) {
     GROUP_EFFECTS_LOST.set(GROUP_EFFECTS_LOST.get().saturating_add(group_effects));
@@ -3748,7 +3933,7 @@ fn copies_beside_clip(d: &Document, n: &Node) -> Option<Node> {
     }
     // In a knockout group the canvas draws a clip group and its clipping path's strokes as one
     // element, whose clipped members knock each other out.
-    if m.knockout == Knockout::Neutral && knocked_out_in(d, n) {
+    if m.knockout == Knockout::Neutral && (knocked_out_in(d, n) || knocked_out_in_definition(d, n)) {
         m.knockout = Knockout::On;
     }
     Some(crate::reshape::wrap_clip(n, m, members, None, stroke))
@@ -3787,6 +3972,40 @@ pub fn keep_knockout_element(n: &Node, knocked_out: bool, apart: &mut Node) {
 fn knocked_out_in(d: &Document, n: &Node) -> bool {
     let Some(around) = d.ancestry(n.id) else { return false };
     around.iter().filter(|id| **id != n.id).filter_map(|id| d.node(*id)).fold(d.page_knockout, |on, a| a.knocks_out(on))
+}
+
+/// Do the groups around `n` in the art of a symbol, a pattern or an opacity mask of `d` make it an
+/// element of a knockout group there? What is around the object that shows that art does not reach
+/// into it. `false` for an object in the layers of `d`, and when the art of symbols is not placed.
+fn knocked_out_in_definition(d: &Document, n: &Node) -> bool {
+    if d.ancestry(n.id).is_some() {
+        return false;
+    }
+    let placing = PLACING.with(|p| p.borrow().clone());
+    placing.is_some_and(|p| p.clip_elements.get_or_init(|| definition_clip_elements(d)).contains(&n.id))
+}
+
+/// The ids of the clip groups in the art of the symbols, patterns and opacity masks of `d` that are
+/// elements of a knockout group there.
+fn definition_clip_elements(d: &Document) -> HashSet<NodeId> {
+    /// Adds those in `art`, itself such an element when `on` is true. `defined`: `art` is not in a layer.
+    fn add(art: &Node, on: bool, defined: bool, out: &mut HashSet<NodeId>, seen_masks: &mut HashSet<*const Node>) {
+        if on && defined && art.clips() {
+            out.insert(art.id);
+        }
+        let inside = art.knocks_out(on);
+        art.children().into_iter().flatten().for_each(|c| add(c, inside, defined, out, seen_masks));
+        if let Some(mask) = art.extras().mask.as_deref().filter(|mask| seen_masks.insert(Arc::as_ptr(&mask.art))) {
+            add(&mask.art, false, true, out, seen_masks);
+        }
+    }
+    let mut out = HashSet::new();
+    let mut seen_masks = HashSet::new();
+    let symbols = d.symbols.iter().map(|s| &s.art);
+    let tiles = d.patterns.iter().flat_map(|p| &p.art);
+    symbols.chain(tiles).for_each(|art| add(art, false, true, &mut out, &mut seen_masks));
+    d.layers.iter().for_each(|layer| add(layer, false, false, &mut out, &mut seen_masks));
+    out
 }
 
 /// Does the canvas draw the fills or strokes of `clip`, the clipping path of a clip group, through
@@ -3899,7 +4118,7 @@ fn own_piece_ids(d: &mut Document, art: &mut Node) {
 }
 
 /// [`fresh_ids_with`] on `n`, which is mask art when `in_mask` is set. Nodes whose ids are in
-/// `kept` keep them.
+/// `kept` keep them unless marked as copies.
 fn fresh_ids_in(
     d: &mut Document,
     n: &mut Node,
@@ -3909,7 +4128,10 @@ fn fresh_ids_in(
     in_mask: bool,
     renamed: &mut impl FnMut(vectorcraft_doc::NodeId, vectorcraft_doc::NodeId),
 ) {
-    if (!in_mask || masks.is_some_and(|ids| ids.contains(&n.id))) && !seen.insert(n.id) && !kept.contains(&n.id) {
+    // Clear the copy mark even when mask IDs are preserved. Marked copies eligible for repair
+    // leave their source IDs free for the original subtree, which is visited after them.
+    let copied = n.extras_if_any().is_some_and(|extras| std::mem::take(&mut extras.effect_copy));
+    if (!in_mask || masks.is_some_and(|ids| ids.contains(&n.id))) && (copied || (!seen.insert(n.id) && !kept.contains(&n.id))) {
         let old = n.id;
         n.id = d.alloc_id();
         seen.insert(n.id);
@@ -4260,7 +4482,11 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
                                 crate::reshape::drop_attributes(&mut copy);
                                 Arc::new(copy)
                             });
-                            Some(crate::reshape::with_attributes(Node::group(c.id, copies.collect()), c))
+                            let mut group = Node::group(c.id, copies.collect());
+                            // One element: inside a knockout group the copies never knock each other out, and
+                            // the group is written with the attributes of the type.
+                            group.knockout = Knockout::Off;
+                            Some(crate::reshape::with_attributes(group, c))
                         }
                     }
                 }
@@ -4294,8 +4520,10 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
         let total = crate::group::PlacedTotal::enter();
         let before = nested_counts();
         let keeps_type = crate::reshape::KeepsType::enter();
-        // Live objects and type place no images ([`crate::drawn_container`]).
-        let mut m = without_places(|| crate::reshape::evaluated(Some(d), n));
+        let mut placed = n.clone();
+        crate::member_images::place_type_members(Some(d), &mut placed);
+        // Live objects and the type left in `placed` place no images ([`crate::drawn_container`]).
+        let mut m = without_places(|| crate::reshape::evaluated(Some(d), &placed));
         drop(keeps_type);
         crate::group::drop_shaper_sources(&mut m);
         let mut kept = false;
@@ -5223,8 +5451,8 @@ fn bake_all(
         }
         // The placed files are baked before the first layer is entered.
         let layers = std::cell::Cell::new(placed.layers.first().map(|l| layers(l)).unwrap_or_default());
-        let (masks, live_masks, in_tiles) = Default::default();
-        Placing { symbols, repeaters, symbol_ids, clip_slices, most_nodes, layers, masks, live_masks, in_tiles }
+        let (masks, live_masks, in_tiles, clip_elements) = Default::default();
+        Placing { symbols, repeaters, symbol_ids, clip_slices, most_nodes, layers, masks, live_masks, in_tiles, clip_elements }
     });
     let enter_layer = |l: &Node| {
         if let Some(written) = written {

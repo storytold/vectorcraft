@@ -465,6 +465,37 @@ fn many_fills_and_strokes_of_type_share_an_outline_past_the_copy_limit() {
     assert_eq!(outlined(100), [&characters[..], &[(2, rows)]].concat());
 }
 
+/// The fills and strokes drawn beside type that a file keeps as text share the outline that strokes
+/// follow past the same limit.
+#[test]
+fn many_fills_and_strokes_beside_text_share_an_outline_past_the_copy_limit() {
+    let plain = CharStyle { size: 100.0, fill: Paint::solid(Color::BLACK), ..CharStyle::default() };
+    let t = vectorcraft_text::test_fonts::crossed_type(kurbo::Point::ZERO, true, plain).unwrap();
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(red())));
+    let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(red()), 4.0));
+    let items: Vec<_> = (0..20).flat_map(|_| [fill.clone(), stroke.clone()]).collect();
+    let n = Node::new(NodeId(7), NodeKind::Text(Box::new(t.clone())));
+    let beside = |room: usize| {
+        let (pieces, made) = vectorcraft_doc::live::with_copy_room(room, || type_beside_text(&n, &t, &layout, &items, &mut |_, _, _| true));
+        assert!(!made.cut, "nothing is left out with room for {room}");
+        painted(pieces.placed.children().unwrap())
+    };
+    let copied: Painted = (0..20).flat_map(|_| [(4, vec![true]), (2, vec![false])]).collect();
+    assert_eq!(beside(1_000_000), copied);
+    let rows = (0..20).flat_map(|_| [true, false]).collect();
+    assert_eq!(beside(100), [(2, rows)]);
+    // Without a fill that paints, the strokes share one outline and nothing is copied.
+    let hide = |item: &AppearanceItem| match item {
+        AppearanceItem::Fill(fill) => AppearanceItem::Fill(FillLayer { visible: false, ..fill.clone() }),
+        stroke => stroke.clone(),
+    };
+    let hidden: Vec<_> = items.iter().map(hide).collect();
+    let all = whole_type_outline(&layout, &[], &items);
+    let fits = |items: &[AppearanceItem]| vectorcraft_doc::live::with_copy_room(100, || take_row_copies(&all, &[items])).0;
+    assert_eq!((all.rows(&hidden).len(), fits(&hidden), fits(&items)), (1, true, false));
+}
+
 /// Letters of one font run one way and overlap without a hole: a fill and a stroke stay one path.
 #[test]
 fn overlapping_letters_of_one_font_stay_one_path() {

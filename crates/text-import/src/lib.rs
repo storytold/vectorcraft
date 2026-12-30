@@ -17,6 +17,7 @@ use vectorcraft_color::Paint;
 use vectorcraft_engine_base::{DOC_EXTS, DOCX_EXTS, EngineError, Format, RTF_EXTS, Result, TEXT_EXTS, bad, extension, file_name};
 use vectorcraft_import::ppi::pt_per_px;
 
+mod cells;
 pub mod doc;
 pub mod docx;
 mod files;

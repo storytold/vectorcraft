@@ -5,7 +5,7 @@ arbitrary machine code and cannot work in the browser build. Instead, plug-ins a
 sandbox. One `.wasm` file works on macOS, Windows, Linux and the web. The design follows PhotoCraft's plug-in API (same
 sandbox, same manifest and parameter schema), extended for vector documents.
 
-There are five kinds of plug-in:
+There are seven kinds of plug-in:
 
 - **Object filters** read the selected paths and compound paths (geometry, fills, strokes, gradients, opacity)
   and return the objects to keep, change or add. A run is one undo step, and a run that changes nothing records
@@ -21,6 +21,8 @@ There are five kinds of plug-in:
   paths and compound paths, and at API level 4 also of point type, embedded images, layers and artboards ([importer
   output kinds](#importer-output-kinds)). File › Open lists their files, File › Open With lists the importers by name,
   and the host hands them the file's bytes.
+- **Generators** draw art from their parameters and are given no objects of the document. The art goes into a generated
+  art object that keeps the parameters, so it can be drawn again with changed ones ([generators](#generators)).
 - **Panels** have a panel of their own in Window › Plug-ins. They declare what it shows and answer its events (it
   opened, a button was clicked, a field was set) with what it shows now and the commands their manifest lists, run as
   one undo step ([panels](#panels)).
@@ -182,7 +184,7 @@ field for the plug-in.
 
 ### Generators
 
-A plug-in of kind `generator` draws art from its parameters alone. Its art goes into a **generated art object**: a group that keeps the plug-in's id and name, the parameters the
+A plug-in of kind `generator` draws art from its parameters and is given no objects of the document. Its art goes into a **generated art object**: a group that keeps the plug-in's id and name, the parameters the
 art was drawn with and the art itself, so the art can be drawn again when the parameters change.
 
 - **Menus.** Installed generators are listed under **Object › Plug-ins** with the filters. One without parameters
@@ -1066,6 +1068,8 @@ Drawing evaluates effects often, so live-effect results are cached by plug-in in
 geometry, fill rule, reference box and the paints the effect is given: a plug-in runs again only when one of them
 changes. Failures are cached too. The swatches and patterns a painted result names are checked against the document
 each time it is drawn, and a paint linked to a global swatch is drawn in that swatch's current color at its own tint.
+A gradient stop with process `plates` is drawn in the color of the spot ink and the plates together. When the effect was
+given a stop with the same swatch, tint and plates, the returned stop is drawn in that stop's color.
 
 #### Grants file integrity
 
@@ -1122,9 +1126,13 @@ store can't raise the generation, VectorCraft logs a warning.
 When the key store can't be reached (it is locked, or a headless Linux session has no Secret Service), no
 `grants.json` grants anything and VectorCraft writes none: an approval lasts for the session only, the module stored
 for the id is not replaced, and `plugin.remove` of a plug-in returns an error and leaves the plug-in installed, as for a
-grant that can't be removed. This also happens when there is no `grants.json` or the file doesn't name the plug-in.
-`plugin.remove` of an id that isn't installed deletes the module stored for it that didn't load, such as one an
-earlier version's `grants.json` approved, and returns `{removed}`. With `VECTORCRAFT_NO_PREFS` set there is no plug-in store, and the web build keeps no grants file. The
+grant that can't be removed. This also happens when there is no `grants.json` or the file doesn't name the plug-in, when
+the plug-in lists no permissions, and when its module is stored but isn't installed. The error says why the key store
+can't be used. Start or unlock the key store and run `plugin.remove` again. To keep the plug-in from loading at the next
+launch without a key store, run `plugin.setEnabled` with `"enabled": false`; it returns `"saved": true` when the choice
+is stored.
+While the key store can be reached, `plugin.remove` of an id that isn't installed deletes the module stored for it that
+didn't load, such as one an earlier version's `grants.json` approved, and returns `{removed}`. With `VECTORCRAFT_NO_PREFS` set there is no plug-in store, and the web build keeps no grants file. The
 MAC does not protect against another program running as the same user, which can read the key from the key store or
 change VectorCraft itself.
 
@@ -2023,8 +2031,14 @@ For an **object filter**, the output is the new state of the input objects:
   objects' faces, reading or outlining an anchor of the art counting as 16. Building the solids and surfaces of the 3D
   effects one output adds may take 1,000,000,000 steps together: a face counts as 32, a point of an outline as 8, and an
   inflated shape takes about a million. The solid is built from the shape after the geometry effects listed before the 3D
-  effect, which count too (each run of a live-effect plug-in as 25,000,000 steps). An output past either limit is
-  refused and nothing changes. One effect alone has only the limits `effect.apply` has.
+  effect, which count too (each run of a live-effect plug-in as 25,000,000 steps). The visible 3D effects that an output
+  makes build again count toward both limits as well. They are the ones an object keeps when the output changes its path,
+  its text, the outline of its strokes, the kind of its paints, the effects before the 3D effect, or its opacity from or
+  to 0, and the ones of the groups and layers around changed, new and deleted objects. Another color, pattern or gradient
+  of the same kind counts only where a visible live-effect plug-in, which is given the paints, is on the object or on a
+  group or layer around it. An object is drawn without its kept 3D effect when the effect can't be built from the new
+  shape. An output past either limit is refused and nothing changes. One effect alone has only the limits `effect.apply`
+  has.
 - An object without an `id` is new and needs a `path`. It goes just above the object listed before it, or, listed
   before any input object, just below the first one listed after it. New objects take a path's defaults: no fills or
   strokes, full opacity.

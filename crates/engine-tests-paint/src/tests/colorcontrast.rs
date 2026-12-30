@@ -60,6 +60,28 @@ fn the_background_is_the_locked_art_behind_the_selected_type() {
 }
 
 #[test]
+fn contrast_reads_the_selected_automatic_point_of_a_wide_gradient() {
+    let mut s = session();
+    s.execute("shape.rectangle", &json!({"x": 20, "y": 40, "width": 120, "height": 40})).unwrap();
+    s.execute(
+        "paint.setFill",
+        &json!({"gradient": {"kind": "freeform", "stops": [
+            {"offset": 0, "color": "#ffffff"}, {"offset": 1, "color": "#000000"},
+        ]}}),
+    )
+    .unwrap();
+    let fitted = s.proxy_freeform(false).unwrap().0;
+    let first = fitted.points.first().unwrap().color;
+    let selected = fitted.points.get(6).unwrap().color;
+    assert_ne!(first, selected, "the test distinguishes fallback to the first point");
+    s.execute("paint.freeform.selectPoint", &json!({"index": 6})).unwrap();
+
+    let actual = s.execute("color.contrast", &json!({"against": "#ffffff"})).unwrap();
+    let expected = s.execute("color.contrast", &json!({"color": vectorcraft_tools::params::color_json(&selected), "against": "#ffffff"})).unwrap();
+    assert!((ratio(&actual) - ratio(&expected)).abs() < 1e-2, "{actual} expected {expected}");
+}
+
+#[test]
 fn characters_selected_by_the_type_tool_are_measured_alone() {
     let mut s = session();
     let r = s.execute("text.create", &json!({"x": 60, "y": 70, "text": "AABBCC", "size": 24, "color": "#ff0000"})).unwrap();

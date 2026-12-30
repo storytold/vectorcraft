@@ -382,6 +382,15 @@ const ROWS: &[Row] = &[
         older: &[],
     },
     Row {
+        calls: &["vectorcraft_ui_dialogs::panels::color_key", "vectorcraft_ui_egui::panels::color_key", "vectorcraft_render::color_settings_key"],
+        within: &["crates/ui-egui/src/", "crates/ui-dialogs/src/"],
+        tests: false,
+        instead: "`panels::picture_key()`, or `panels::picture_key_of(cms)` for a picture in the colors of its own document. Add `panels::definitions(doc)` where the art can draw symbols, patterns, brushes or images by name, and `panels::node_version(node)` for the object",
+        reason: "art can hold plug-in effects, so a picture kept under the color settings alone stays as it is when a plug-in is installed or removed",
+        keeps: COLOR_KEYS,
+        older: &[],
+    },
+    Row {
         calls: &[
             "std::hash::RandomState::new",
             "std::hash::RandomState::default",
@@ -406,6 +415,52 @@ const ROWS: &[Row] = &[
         ],
         older: &[],
     },
+];
+
+/// The keys that have only the color settings, because no plug-in changes what is kept under them or because the
+/// plug-ins are in the key beside them.
+const COLOR_KEYS: &[Keep] = &[
+    Keep { file: "crates/ui-dialogs/src/panels.rs", function: "color_key", why: "it is the key for colors without art" },
+    Keep { file: "crates/ui-dialogs/src/panels.rs", function: "picture_key_of", why: "it is the shared method" },
+    Keep { file: "crates/ui-dialogs/src/panels/color.rs", function: "printable_color", why: "it keeps colors" },
+    Keep { file: "crates/ui-egui/src/canvas/task_bar/members.rs", function: "Shown::of", why: "the chips show a paint and no art" },
+    Keep { file: "crates/ui-egui/src/chrome/control_bar.rs", function: "control_version", why: "the plug-ins are in the key" },
+    Keep { file: "crates/ui-egui/src/dialogs/brush_options.rs", function: "PreviewDrawing::new", why: "it tells the profiles of a drawing apart" },
+    Keep {
+        file: "crates/ui-egui/src/dialogs/brush_options.rs",
+        function: "PreviewDrawing::through",
+        why: "it tells the profiles of a drawing apart",
+    },
+    Keep { file: "crates/ui-egui/src/dialogs/color_picker.rs", function: "ShownThrough::new", why: "it tells the profiles of a drawing apart" },
+    Keep { file: "crates/ui-egui/src/dialogs/color_picker.rs", function: "draw_rows_in_print", why: "the rows show swatch colors" },
+    Keep { file: "crates/ui-egui/src/dialogs/color_picker.rs", function: "follow_new_profiles", why: "it tells the profiles of a drawing apart" },
+    Keep { file: "crates/ui-egui/src/dialogs/dimension.rs", function: "printed_picker_color", why: "it keeps colors" },
+    Keep { file: "crates/ui-egui/src/dialogs/shapes.rs", function: "ArcPreviewPrefs::sync", why: "the picture is an arc with a fill and a stroke" },
+    Keep { file: "crates/ui-egui/src/dock.rs", function: "BodyInputs::of", why: "the plug-ins are in the key" },
+    Keep { file: "crates/ui-egui/src/font_studio/import_fonts.rs", function: "Sized::revision", why: "it draws a glyph of a font" },
+    Keep { file: "crates/ui-egui/src/font_studio/letter_grid.rs", function: "Request::revision", why: "it draws the outlines of a letter" },
+    Keep { file: "crates/ui-egui/src/font_studio/preview_well.rs", function: "Request::revision", why: "it draws the outlines of letters" },
+    Keep { file: "crates/ui-egui/src/panels.rs", function: "ProxyInputs::of", why: "the wells show a paint and no art" },
+    Keep { file: "crates/ui-egui/src/panels/brushes.rs", function: "library_brushes", why: "`BrushPictures::revision` adds the plug-ins" },
+    Keep { file: "crates/ui-egui/src/panels/brushes.rs", function: "preview_key", why: "`BrushPictures::revision` adds the plug-ins" },
+    Keep { file: "crates/ui-egui/src/panels/gradient.rs", function: "memo_inputs", why: "it keeps the values of a gradient" },
+    Keep { file: "crates/ui-egui/src/panels/gradient.rs", function: "preset_rows", why: "the faces show gradients" },
+    Keep { file: "crates/ui-egui/src/panels/properties/appearance_section.rs", function: "RowInputs::of", why: "the chips show a paint and no art" },
+    Keep { file: "crates/ui-egui/src/panels/separations.rs", function: "ink_point", why: "the plug-ins are in the key" },
+    Keep { file: "crates/ui-egui/src/panels/separations.rs", function: "panel_plates", why: "it keeps the list of the plates" },
+    Keep { file: "crates/ui-egui/src/panels/swatch_strip.rs", function: "display", why: "the chips show solid colors" },
+    Keep { file: "crates/ui-egui/src/panels/swatches.rs", function: "pattern_key", why: "the plug-ins are in the key" },
+    Keep {
+        file: "crates/ui-egui/src/panels/swatches/libraries.rs",
+        function: "SwatchLibraries::thumbs",
+        why: "the library panel adds `picture_key()`",
+    },
+    Keep {
+        file: "crates/ui-egui/src/panels/swatches/libraries.rs",
+        function: "shown_source",
+        why: "it keeps documents, whose pictures have keys of their own",
+    },
+    Keep { file: "crates/ui-egui/src/toolbar.rs", function: "ColorChips::of", why: "the chips show a color and a gradient" },
 ];
 
 /// The captions that were placed by hand before their row.
@@ -1185,6 +1240,28 @@ mod tests {
         assert_eq!(told(FILE, crops), [(5, "vectorcraft_engine::cmd::fileio::export::all_crops")]);
         let shared = "fn cut_out(doc: &Document) -> Document {\n    with_single_artboard(cut_to_layers(doc, enclosed(doc)))\n}\n";
         assert_eq!(told(FILE, shared), [(0, ""); 0]);
+    }
+
+    /// A picture of art kept under the color settings alone stays when a plug-in is installed.
+    #[test]
+    fn a_picture_of_art_is_kept_under_the_shared_key() {
+        let told = |path: &str, src: &str| -> Vec<(usize, &str)> {
+            let found = direct_calls(super::ROWS, path, src, &[]);
+            found.iter().filter(|direct| !direct.is_kept(super::ROWS)).map(|direct| (direct.line, direct.call)).collect()
+        };
+        let panel = "use crate::panels::color_key;\nfn preview_area(app: &App) -> Revision {\n    Revision::of(&(app.shot, color_key()))\n}\n";
+        assert_eq!(told("crates/ui-egui/src/panels/flattener_preview.rs", panel), [(3, "vectorcraft_ui_egui::panels::color_key")]);
+        let own = "fn node_revision(node: &Arc<Node>) -> Revision {\n    Revision::of(&(address(node), crate::panels::color_key()))\n}\n";
+        assert_eq!(told("crates/ui-dialogs/src/panels/layers/thumbs.rs", own), [(2, "vectorcraft_ui_dialogs::panels::color_key")]);
+        let state = "impl ThumbSource<Key> for Thumbs {\n    fn revision(&self) -> Revision {\n        Revision::of(&vectorcraft_render::color_settings_key(&self.cms))\n    }\n}\n";
+        assert_eq!(told("crates/ui-egui/src/panels/history.rs", state), [(3, "vectorcraft_render::color_settings_key")]);
+        let shared = panel.replace("color_key", "picture_key");
+        assert_eq!(told("crates/ui-egui/src/panels/flattener_preview.rs", &shared), [(0, ""); 0]);
+        let chips = "impl<'a> ColorChips<'a> {\n    fn of(app: &App) -> ColorChips<'a> {\n        ColorChips { color: crate::panels::color_key() }\n    }\n}\n";
+        assert_eq!(told("crates/ui-egui/src/toolbar.rs", chips), [(0, ""); 0], "chips show no art");
+        assert_eq!(told("crates/ui-egui/src/dock.rs", chips), [(3, "vectorcraft_ui_egui::panels::color_key")], "the entry is for one file");
+        let raster = "fn color_key() -> u64 {\n    1\n}\nfn key() -> Key {\n    Key { color: color_key() }\n}\n";
+        assert_eq!(told("crates/ui-egui/src/canvas/raster.rs", raster), [(0, ""); 0], "another function of that name");
     }
 
     #[test]

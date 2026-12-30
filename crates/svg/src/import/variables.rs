@@ -47,7 +47,7 @@ const NAMED: usize = 3;
 const MAX_INSIDE: usize = 8;
 
 /// The most bytes the custom properties around `<use>`s take, each counted at each `<use>`, that are
-/// looked at for a warning, for each chunk of the drawing being imported.
+/// looked at for a warning, for each chunk of the drawing being imported while there is the memory for them.
 const MAX_AT_USES: usize = 4 << 20;
 
 /// The most characters of a name in a warning.
@@ -312,9 +312,23 @@ struct Scope {
     values: HashMap<String, Vec<Set>>,
     /// What is left of [`MAX_ADDED`].
     room: usize,
+    /// A value was left out as it was longer than that.
+    is_short: bool,
 }
 
 impl Scope {
+    /// Takes `len` bytes for a value that has `written` so far. False, and nothing is taken, when that is more
+    /// than a value may have or than is left for all of them.
+    fn takes(&mut self, len: usize, written: usize) -> bool {
+        if len > MAX_VALUE.saturating_sub(written) {
+            return false;
+        }
+        let left = self.room.checked_sub(len);
+        self.is_short |= left.is_none();
+        self.room = left.unwrap_or(self.room);
+        left.is_some()
+    }
+
     fn get(&self, name: &str) -> Value {
         self.values.get(name)?.last()?.0.clone()
     }
@@ -348,10 +362,9 @@ impl Scope {
                     open.push((0, needed));
                     apart = true;
                     if let Some(found) = found {
-                        if found.len() > self.room.min(MAX_VALUE.saturating_sub(out.len())) {
+                        if !self.takes(found.len(), out.len()) {
                             return Err(name);
                         }
-                        self.room -= found.len();
                         if out.ends_with(|c| is_name(c) || matches!(c, '#' | '.')) {
                             out.push(' ');
                         }
@@ -376,11 +389,8 @@ impl Scope {
                 Token::Text(_) => "",
             };
             // A fallback counts as a value does.
-            if in_var {
-                if text.len() > self.room.min(MAX_VALUE.saturating_sub(out.len())) {
-                    return Err(last);
-                }
-                self.room -= text.len();
+            if in_var && !self.takes(text.len(), out.len()) {
+                return Err(last);
             }
             if !text.is_empty() {
                 if std::mem::take(&mut apart) && text.starts_with(|c| is_name(c) || matches!(c, '.' | '%' | '(')) && out.ends_with(is_name) {
@@ -488,8 +498,28 @@ impl<'a> Uses<'a> {
     }
 }
 
-/// The names `names`, each once, for a warning.
-fn listed(names: impl Iterator<Item = String>) -> Option<String> {
+/// The warning for the variables `names`, which have no usable value.
+fn left_out_warning(names: impl Iterator<Item = String>) -> Option<String> {
+    let (names, more) = listed(names)?;
+    Some(if more {
+        format!("CSS variables without a usable value were left out: {names} and others")
+    } else {
+        format!("CSS variables without a usable value were left out: {names}")
+    })
+}
+
+/// The warning for the variables `names`, which a `<use>` or an element around it sets without effect.
+fn unchanged_use_warning(names: impl Iterator<Item = String>) -> Option<String> {
+    let (names, more) = listed(names)?;
+    Some(if more {
+        format!("CSS variables set on or around a <use> don't change what it shows: {names} and others")
+    } else {
+        format!("CSS variables set on or around a <use> don't change what it shows: {names}")
+    })
+}
+
+/// The first [`NAMED`] of `names`, each once, for a warning, and whether there are more. `None` without a name.
+fn listed(names: impl Iterator<Item = String>) -> Option<(String, bool)> {
     let mut each: Vec<String> = vec![];
     for name in names {
         let name = name.chars().take(NAME_LEN).collect();
@@ -500,9 +530,9 @@ fn listed(names: impl Iterator<Item = String>) -> Option<String> {
             break;
         }
     }
-    let more = if each.len() > NAMED { " and others" } else { "" };
+    let more = each.len() > NAMED;
     each.truncate(NAMED);
-    (!each.is_empty()).then(|| format!("{}{more}", each.join(", ")))
+    (!each.is_empty()).then(|| (each.join(", "), more))
 }
 
 /// An element the walk is in.
@@ -564,10 +594,14 @@ impl<'a, 'i> Walk<'a, 'i> {
         self.open.push(Open { node: n, names, changed, shown: shown.is_some(), draws, paint_order });
         if let Some(at) = budget::shown_id(n).filter(|_| draws && n.tag_name().name() == "use").and_then(|id| self.uses.ids.get(id)).copied() {
             for name in self.open.iter().flat_map(|o| &o.changed) {
-                self.uses.at_use_bytes = self.uses.at_use_bytes.saturating_add(name.len() + size_of::<(usize, String, Value)>());
-                if self.uses.at_use_bytes > chunks::count(MAX_AT_USES) {
+                let more = name.len() + size_of::<(usize, String, Value)>();
+                let all = self.uses.at_use_bytes.saturating_add(more);
+                if chunks::fits(all as u64, MAX_AT_USES as u64, more as u64).is_err() {
+                    // No other is looked at, nor the free memory for it.
+                    self.uses.at_use_bytes = usize::MAX;
                     break;
                 }
+                self.uses.at_use_bytes = all;
                 self.uses.at_use.push((at, name.clone(), self.scope.get(name)));
             }
         }
@@ -835,17 +869,16 @@ pub(super) fn resolve(svg: &str, markers: &str, xml: &roxmltree::Document, room:
             walk.write(into, to, &declared, &css.over_important(n), &mut edits);
         }
     }
+    if walk.scope.is_short {
+        chunks::note_short(MAX_ADDED as u64, most_added as u64);
+    }
     let (root, written) = (xml.root_element(), target.root_element());
     let is_unset = |v: &str| v.trim() == "inherit";
     if walk.inherits_color && css.declared(root).get("color").is_none_or(|v| is_unset(v)) && written.attribute("color").is_none_or(is_unset) {
         edits.set(into, written, "color", "black");
     }
-    if let Some(names) = listed(walk.missing.into_iter()) {
-        warnings.push(format!("CSS variables without a usable value were left out: {names}"));
-    }
-    if let Some(names) = listed(walk.uses.changed()) {
-        warnings.push(format!("CSS variables set on or around a <use> don't change what it shows: {names}"));
-    }
+    warnings.extend(left_out_warning(walk.missing.into_iter()));
+    warnings.extend(unchanged_use_warning(walk.uses.changed()));
     if edits.conflict() {
         // The values were written all the same, some with the rest of the `style` they are in.
         let values = (most_added - walk.scope.room).max(edits.bytes());
@@ -986,6 +1019,30 @@ mod tests {
         assert_eq!(out.warnings.len(), 1, "{:?}", out.warnings);
     }
 
+    /// Values left out before a linked file makes room for them are there once that file is counted.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn what_variables_may_add_grows_with_the_linked_files() {
+        use crate::SvgError;
+        use vectorcraft_doc::source::with_free;
+
+        let long = "x".repeat(MAX_VALUE);
+        let paths = MAX_ADDED / MAX_VALUE + 1;
+        let with = |linked: usize| {
+            let read = || {
+                let out = resolved(&format!("--v:{long}"), &r#"<path font-family="var(--v)"/>"#.repeat(paths));
+                if let Some(credit) = chunks::add_file("a.svg".into(), &vec![b' '; linked]) {
+                    credit.keep();
+                }
+                Ok::<_, SvgError>((out.svg.matches(&long).count(), out.warnings.len()))
+            };
+            let drawing = || chunks::reading("<svg/>", || chunks::with_room_of_files(read, |_, _| false));
+            with_free(Some(u64::MAX), None, || chunks::with_chunks_of(10, u64::MAX, drawing)).unwrap()
+        };
+        assert_eq!(with(5), (paths, 0));
+        assert_eq!(with(4), (paths - 1, 1), "one chunk");
+    }
+
     /// Long chains, long cycles and deeply nested fallbacks are followed without recursion.
     #[test]
     fn long_chains_and_deep_fallbacks_are_followed() {
@@ -1003,6 +1060,37 @@ mod tests {
         };
         // On a small stack: a level of recursion for each would overflow it.
         std::thread::Builder::new().stack_size(256 << 10).spawn(follow).unwrap().join().unwrap();
+    }
+
+    /// The names around `<use>`s take up to their limit for each chunk, those past one chunk's only while there is
+    /// free memory.
+    #[test]
+    #[cfg(not(target_family = "wasm"))]
+    fn long_names_around_uses_past_one_chunk_need_free_memory() {
+        use vectorcraft_doc::source::with_free;
+
+        let name = format!("--{}", "n".repeat(1 << 10));
+        let each = name.len() + size_of::<(usize, String, Value)>();
+        let body = r##"<use href="#s"/>"##.repeat(2 * MAX_AT_USES / each + 9);
+        let svg = format!(r##"<svg xmlns="http://www.w3.org/2000/svg"><path id="s"/><g style="{name}:blue">{body}</g></svg>"##);
+        let xml = roxmltree::Document::parse(&svg).unwrap();
+        let css = Styles::new(&xml);
+        let copied = |chunks: u64, free: u64| {
+            let read = || {
+                let (scope, colors) = (Scope::default(), Given::default());
+                let mut walk = Walk { scope, uses: Uses::new(&xml), open: vec![], missing: vec![], colors, inherits_color: false };
+                for n in xml.descendants().filter(XNode::is_element) {
+                    while walk.open.last().is_some_and(|o| Some(o.node) != n.parent_element()) {
+                        walk.leave();
+                    }
+                    walk.enter(n, &css.declared(n));
+                }
+                walk.uses.at_use.len()
+            };
+            chunks::with_at_least(chunks, || chunks::reading("<svg/>", || with_free(Some(free), None, read)))
+        };
+        let one = MAX_AT_USES / each;
+        assert_eq!([copied(1, 0), copied(2, 0), copied(2, u64::MAX)], [one, one, 2 * MAX_AT_USES / each]);
     }
 
     /// A long name around many `<use>`s isn't copied for each, nor named whole.

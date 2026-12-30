@@ -1124,6 +1124,8 @@ fn values_the_fields_cannot_hold_are_refused() {
         ("includeArtboardFill", json!("yes")),
         ("boards", json!(true)),
         ("boards", json!([true, "no"])),
+        ("boards", json!([true])),
+        ("boards", json!([true, false, true])),
         ("assets", json!(1)),
         ("assets", json!([-1])),
         ("formats", json!({"format": "png"})),
@@ -1143,6 +1145,27 @@ fn values_the_fields_cannot_hold_are_refused() {
         let reply = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": key, "value": value}));
         assert_eq!(reply["ok"], false, "{key}: {reply}");
         assert_eq!(values(&app), before, "{key}");
+    }
+}
+
+/// `ui.dialog.set` of the checked artboards, Select or Range sets the other two as the dialog's controls do, so the
+/// export writes the artboards the dialog shows as checked.
+#[test]
+fn setting_the_artboards_select_or_range_sets_the_others() {
+    let (mut app, _) = app(3, false);
+    open(&mut app);
+    for (key, value, select, range, boards) in [
+        ("boards", json!([true, false, true]), "range", "1, 3", [true, false, true]),
+        ("boards", json!([true, true, true]), "all", "1-3", [true, true, true]),
+        ("range", json!("2"), "range", "2", [false, true, false]),
+        ("range", json!("9"), "range", "9", [false, true, false]),
+        ("select", json!("all"), "all", "1-3", [true, true, true]),
+        ("select", json!("full"), "full", "1-3", [true, true, true]),
+        ("range", json!("1-2"), "full", "1-2", [true, true, false]),
+    ] {
+        set(&mut app, key, value.clone());
+        let shown = (field(&app, "select"), field(&app, "range"), field(&app, "boards"));
+        assert_eq!(shown, (json!(select), json!(range), json!(boards)), "{key} {value}");
     }
 }
 

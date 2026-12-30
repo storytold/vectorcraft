@@ -4,7 +4,7 @@
 use std::borrow::Cow;
 use std::cell::{Cell, OnceCell};
 use std::marker::PhantomData;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use craft_geom::{Affine, BezPath, Rect, Shape};
 use kurbo::PathEl;
@@ -23,6 +23,7 @@ pub struct TypePaths {
     stroke: Option<BezPath>,
     /// Of each glyph and bar, where its elements end in `fill`, and whether `stroke` holds its outside.
     glyphs: Vec<(usize, bool)>,
+    fills_alike: OnceLock<bool>,
 }
 
 impl TypePaths {
@@ -36,6 +37,7 @@ impl TypePaths {
 
     /// Add `outline`, a glyph or bar. Strokes follow `outside` in place of its contours when given.
     pub(crate) fn push_outline(&mut self, outline: &BezPath, outside: Option<&BezPath>) {
+        let _ = self.fills_alike.take();
         if outside.is_some() && self.stroke.is_none() {
             self.stroke = Some(self.fill.clone());
         }
@@ -79,6 +81,7 @@ impl TypePaths {
 
     /// Move the paths by `xf`.
     pub fn apply_affine(&mut self, xf: Affine) {
+        let _ = self.fills_alike.take();
         self.fill.apply_affine(xf);
         if let Some(stroke) = &mut self.stroke {
             stroke.apply_affine(xf);
@@ -101,7 +104,7 @@ impl TypePaths {
     /// Overlapping boxes can require separate paths if a contour crosses itself or the letters
     /// wind differently. It is false past 20 million pairs of boxes and segments.
     pub fn fills_alike(&self) -> bool {
-        self.stroke.is_none() || !self.letters_oppose(|a, b| a.outside || b.outside)
+        *self.fills_alike.get_or_init(|| self.stroke.is_none() || !self.letters_oppose(|a, b| a.outside || b.outside))
     }
 
     /// Do the letters cover the same area on a path each, filled nonzero, as together on [`Self::fill`]?

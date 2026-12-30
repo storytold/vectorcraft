@@ -1055,6 +1055,84 @@ fn an_aligned_overprint_edit_of_type_paths_finds_each_ones_equal_row() {
     assert!(e.contains("aligned"), "{e}");
 }
 
+/// With only type paths selected, the overprint commands change the type paths' own rows and leave the characters as
+/// they are, `attributes.info` reads those rows, and the saved step makes the same edit on selected type.
+#[test]
+fn overprint_of_selected_type_paths_changes_their_own_rows() {
+    use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, StrokeLayer};
+    let mut s = new_doc();
+    let (a, b) = (area_type(&mut s), path_type(&mut s));
+    let black = || Paint::solid(vectorcraft_color::Color::BLACK);
+    let fill = || AppearanceItem::Fill(FillLayer::new(black()));
+    let stroke = AppearanceItem::Stroke(StrokeLayer::new(black(), 2.0));
+    for (id, items) in [(a, vec![stroke, fill()]), (b, vec![fill(), fill()])] {
+        change(&mut s, id, |n| {
+            let NodeKind::Text(t) = &mut n.kind else { panic!("not text") };
+            t.type_path_paint = Some(Box::new(Appearance { items, ..Default::default() }));
+        });
+    }
+    let overprints =
+        |s: &Session| [a, b].map(|id| type_of(s, id).type_path_paint.unwrap().items.iter().map(|item| item.overprint()).collect::<Vec<bool>>());
+    let characters = |s: &Session| [a, b].map(|id| (type_of(s, id).runs, s.active().unwrap().doc.node(id).unwrap().appearance.clone()));
+    let info = |s: &mut Session| {
+        let info = s.execute("attributes.info", &json!({})).unwrap();
+        (info["overprintFill"].clone(), info["overprintStroke"].clone())
+    };
+    let plain = characters(&s);
+    let both = json!({"overprintFill": true, "overprintStroke": true, "note": "plate"});
+    // With the row at index 1 active, a fill of both type paths, only that fill changes, and every stroke.
+    for (active, command, params, want, reads) in [
+        (Value::Null, "object.setOverprint", json!({"fill": true}), [vec![false, true], vec![true, true]], (json!(true), json!(false))),
+        (Value::Null, "attributes.set", both.clone(), [vec![true, true], vec![true, true]], (json!(true), json!(true))),
+        (json!(1), "object.setOverprint", json!({"fill": true}), [vec![false, true], vec![false, true]], (json!(true), json!(false))),
+        // Without `item`, `aligned` leaves the active row the same index on every type path, and so does the saved step.
+        (
+            json!(1),
+            "object.setOverprint",
+            json!({"fill": true, "aligned": true}),
+            [vec![false, true], vec![false, true]],
+            (json!(true), json!(false)),
+        ),
+        (json!(1), "attributes.set", both, [vec![true, true], vec![false, true]], (json!(true), json!(true))),
+    ] {
+        let case = format!("{command}, active row {active}");
+        s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
+        s.execute("appearance.setActiveItem", &json!({"index": active})).unwrap();
+        assert_eq!(info(&mut s), (json!(false), json!(false)), "{case}");
+        let (start, steps) = (s.journal.len(), undo_steps(&s));
+        assert_eq!(s.execute(command, &params).unwrap()["changed"], 2, "{case}");
+        assert_eq!(undo_steps(&s), steps + 1, "{case}");
+        assert_eq!(overprints(&s), want, "{case}");
+        assert_eq!(characters(&s), plain, "{case}");
+        assert_eq!(info(&mut s), reads, "{case}");
+        let action = s.journal_for_action(start).remove(0);
+        let edited = s.active().unwrap().doc.clone();
+        s.execute(command, &params).unwrap();
+        assert_eq!(undo_steps(&s), steps + 1, "{case}: nothing left to change");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(overprints(&s), [vec![false, false], vec![false, false]], "{case}");
+        s.execute("select.set", &json!({"ids": [a.0, b.0]})).unwrap();
+        s.replay(&action.0, &action.1).unwrap();
+        assert_eq!(s.active().unwrap().doc, edited, "{case}: the replay");
+        s.execute("edit.undo", &json!({})).unwrap();
+        if active == json!(1) && command == "attributes.set" {
+            // The row at index 1 was a fill: the step does not fit type whose row there is a stroke.
+            change(&mut s, a, |n| {
+                let NodeKind::Text(t) = &mut n.kind else { panic!("not text") };
+                t.type_path_paint.as_mut().unwrap().items.reverse();
+            });
+            let e = s.replay(&action.0, &action.1).unwrap_err().to_string();
+            assert!(e.contains("has no fill at item 1"), "{e}");
+        }
+    }
+    s.execute("select.typePath", &json!({"ids": [a.0, b.0]})).unwrap();
+    let steps = undo_steps(&s);
+    assert!(s.execute("object.setOverprint", &json!({"id": null, "fill": true})).is_err(), "a null id is not the selection");
+    let e = s.execute("attributes.set", &json!({"typePaths": true, "note": "proof"})).unwrap_err().to_string();
+    assert!(e.contains("typePaths"), "no overprint value and no named type: {e}");
+    assert_eq!(undo_steps(&s), steps);
+}
+
 /// The saved step of a row edit that names its type path by id edits that path whatever is selected,
 /// though the type was selected when the step was recorded.
 #[test]

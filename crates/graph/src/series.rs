@@ -1209,6 +1209,11 @@ fn graph_label_of(doc: &Document, id: NodeId, own: &mut HashMap<NodeId, HashMap<
     None
 }
 
+/// The labels that graph `n` generates.
+pub fn labels_of(n: &Node) -> Vec<NodeId> {
+    n.extras().graph.as_deref().map_or_else(Vec::new, |g| own_labels(n, g).into_iter().map(|(id, _)| id).collect())
+}
+
 /// The generated labels of graph `n` (with spec `g`) and what each shows, as [`graph_labels`] finds them.
 fn own_labels(n: &Node, g: &GraphSpec) -> Vec<(NodeId, Role)> {
     let mut out = vec![];
@@ -1387,6 +1392,68 @@ pub fn follow_wedge_shades(n: &mut Node, was: &HashMap<NodeId, Vec<bool>>, mode:
     }
 }
 
+/// The graphs that generate the legend labels among `ids`, each once, with the first of those labels.
+pub fn legend_label_graphs(doc: &Document, ids: &[NodeId]) -> Vec<(NodeId, NodeId)> {
+    let mut own = HashMap::new();
+    let mut seen = HashSet::new();
+    ids.iter()
+        .filter_map(|id| Some((graph_label_of(doc, *id, &mut own)?, *id)))
+        .filter(|((graph, role), _)| *role == Role::Legend && seen.insert(*graph))
+        .map(|((graph, _), id)| (graph, id))
+        .collect()
+}
+
+/// Give the white characters of the legend labels among `ids` whose pie picks their fill
+/// ([`GraphSpec::picks_legend_fill`]) the black fill and the overprint the pie keeps, so that an edit of their styles sees
+/// the attributes a redraw starts from. [`set_wedge_contrast`] draws them white again.
+pub fn drop_wedge_contrast(doc: &mut Document, ids: &[NodeId]) {
+    let mode = doc.color_mode;
+    let mut own = HashMap::new();
+    let picked: Vec<(NodeId, CharStyle)> = ids
+        .iter()
+        .filter_map(|id| {
+            let (graph, role) = graph_label_of(doc, *id, &mut own)?;
+            let g = doc.node(graph)?.extras().graph.as_deref()?;
+            (role == Role::Legend && g.picks_legend_fill()).then(|| (*id, label_style(g, role, mode)))
+        })
+        .collect();
+    let converted: LazyCell<Vec<[f32; 3]>> = LazyCell::new(converted_black_and_white);
+    for (id, kept) in picked {
+        let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { continue };
+        for r in t.runs.iter_mut().filter(|r| !is_dark(&r.style.fill) && black_or_white(&r.style.fill, &converted)) {
+            (r.style.fill, r.style.overprint_fill) = (kept.fill.clone(), kept.overprint_fill);
+        }
+    }
+}
+
+/// Give the white characters of the legend labels of graph `n` the black of color mode `mode` when the graph picks their
+/// fill ([`GraphSpec::picks_legend_fill`]), as [`drop_wedge_contrast`] does for some labels.
+pub fn drop_label_contrast(n: &mut Node, mode: ColorMode) {
+    if n.extras().graph.as_deref().is_some_and(picks_legend_fill) {
+        let on_light: HashMap<NodeId, bool> = legend_labels(n).into_iter().map(|t| (t.id, false)).collect();
+        let converted: LazyCell<Vec<[f32; 3]>> = LazyCell::new(converted_black_and_white);
+        set_legend_fills(n, &on_light, mode, |fill, _| !is_dark(fill) && black_or_white(fill, &converted));
+    }
+}
+
+/// Give the black and white legend labels of graph `n` the contrast a redraw sets when the graph picks their fill
+/// ([`GraphSpec::picks_legend_fill`]): white on a dark wedge, black on a light one.
+pub fn set_label_contrast(n: &mut Node, mode: ColorMode) {
+    if n.extras().graph.as_deref().is_some_and(picks_legend_fill) {
+        restore_own_contrast(n, mode);
+    }
+}
+
+/// [`set_label_contrast`] for each of `graphs`.
+pub fn set_wedge_contrast(doc: &mut Document, graphs: &[NodeId]) {
+    let mode = doc.color_mode;
+    for graph in graphs {
+        if let Some(n) = doc.node_mut(*graph) {
+            set_label_contrast(n, mode);
+        }
+    }
+}
+
 /// The pies in `n` that [`wedge_shades`] read as `was` with a wedge that now shows a fill of the other darkness.
 fn reshaded_pies(n: &Node, was: &HashMap<NodeId, Vec<bool>>) -> Vec<NodeId> {
     let mut changed = vec![];
@@ -1421,17 +1488,23 @@ pub fn recolor_with_wedge_labels(d: &mut Document, recolor: impl FnOnce(&mut Doc
     recolored
 }
 
+/// Set the legend labels of pie `n` as a redraw in a document of color mode `mode` sets them on their wedges. Only black
+/// characters on a dark wedge and white ones on a light wedge change ([`black_or_white`]); characters in another color
+/// keep it.
+fn restore_own_contrast(n: &mut Node, mode: ColorMode) {
+    let on_dark = match n.extras().graph.as_deref() {
+        Some(g) => redrawn_on_dark(n, g).unwrap_or_else(|| legend_on_dark(n, g)),
+        None => HashMap::new(),
+    };
+    let converted: LazyCell<Vec<[f32; 3]>> = LazyCell::new(converted_black_and_white);
+    set_legend_fills(n, &on_dark, mode, |fill, dark| is_dark(fill) == dark && black_or_white(fill, &converted));
+}
+
 /// Set the legend labels of the pies `ids` in `n` (`n` itself or ones inside it, opacity-mask art included) as a redraw
-/// in a document of color mode `mode` sets them on their wedges. Only black characters on a dark wedge and white ones on
-/// a light wedge change ([`black_or_white`]); characters in another color keep it.
+/// in a document of color mode `mode` sets them on their wedges ([`restore_own_contrast`]).
 fn restore_contrast(n: &mut Node, ids: &[NodeId], mode: ColorMode) {
     if ids.contains(&n.id) {
-        let on_dark = match n.extras().graph.as_deref() {
-            Some(g) => redrawn_on_dark(n, g).unwrap_or_else(|| legend_on_dark(n, g)),
-            None => HashMap::new(),
-        };
-        let converted: LazyCell<Vec<[f32; 3]>> = LazyCell::new(converted_black_and_white);
-        set_legend_fills(n, &on_dark, mode, |fill, dark| is_dark(fill) == dark && black_or_white(fill, &converted));
+        restore_own_contrast(n, mode);
     }
     let holds = |c: &Node| {
         let mut found = false;
@@ -1980,9 +2053,10 @@ pub fn capture_label_paragraphs(doc: &mut Document, ids: &[NodeId], change: &dyn
 
 /// Run `change` on type in the character style and paragraph attributes labels of each kind are drawn with in a document
 /// of color mode `mode`, and keep in graph `g` those it changed, so that labels a style edit changed look the same when
-/// the graph is drawn again. On a graph that colors its legend labels itself ([`picks_legend_fill`]), their fill stays
-/// the graph's black or white.
-pub fn update_kept_labels(g: &mut GraphSpec, mode: ColorMode, change: &mut dyn FnMut(&mut vectorcraft_doc::TextObject)) {
+/// the graph is drawn again. `given` is the fill the edited styles now give the legend labels. When `change` leaves them
+/// that fill, it is their own, black included. Otherwise, on a graph that colors its legend labels itself
+/// ([`picks_legend_fill`]), their fill stays the graph's black or white.
+pub fn update_kept_labels(g: &mut GraphSpec, mode: ColorMode, given: Option<&Paint>, change: &mut dyn FnMut(&mut vectorcraft_doc::TextObject)) {
     let picks_fill = picks_legend_fill(g);
     for role in [Role::Value, Role::Category, Role::Legend] {
         let (style, para) = (label_style(g, role, mode), label_para(&g.label_styles, role));
@@ -1990,11 +2064,14 @@ pub fn update_kept_labels(g: &mut GraphSpec, mode: ColorMode, change: &mut dyn F
         let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "0", style.clone());
         t.para = para.clone();
         change(&mut t);
-        if let Some(r) = t.runs.first_mut().filter(|_| picks_fill && role == Role::Legend) {
+        let own = role == Role::Legend && given.is_some() && t.runs.first().map(|r| &r.style.fill) == given;
+        if let Some(r) = t.runs.first_mut().filter(|_| picks_fill && role == Role::Legend && !own) {
             r.style.fill.clone_from(&style.fill);
         }
-        let now = t.runs.into_iter().next().map(|r| r.style).filter(|st| *st != style);
-        if now.is_some() && role == Role::Legend {
+        let now = t.runs.into_iter().next().map(|r| r.style).filter(|st| own || *st != style);
+        if own {
+            styles.legend_fill_set = true;
+        } else if now.is_some() && role == Role::Legend {
             styles.mark_own_legend_fill();
         }
         let (kept, kept_para) = match role {

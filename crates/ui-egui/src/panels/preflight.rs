@@ -427,7 +427,12 @@ fn results(app: &mut VectorcraftApp, ui: &mut Ui, document: u64, report: &Value,
     }
     for (command, params) in pending.into_inner() {
         // A failed command leaves the findings as they were; the next recheck shows the truth.
-        app.run(command, params).ok();
+        if command == "links.update" {
+            let done = super::links::update_from_menu(app, params);
+            super::links::say_failure(app, done);
+        } else {
+            app.run(command, params).ok();
+        }
     }
     for check in rows.checks.iter().filter(|c| c["notChecked"].as_u64().unwrap_or(0) > 0) {
         let _ = check;

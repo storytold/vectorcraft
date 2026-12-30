@@ -140,11 +140,6 @@ impl Reader<'_> {
         Ok(())
     }
 
-    /// Is what is read the art of a multi-layer mask, between its `Mb` and `Md`?
-    pub(super) fn defines_multi_mask(&self) -> bool {
-        self.multi_mask.as_ref().is_some_and(|m| m.mask.is_none())
-    }
-
     /// `Mb`: a multi-layer mask starts.
     fn begin_multi_mask(&mut self) -> Result<(), String> {
         if self.multi_mask.is_some() {
@@ -198,16 +193,7 @@ impl Reader<'_> {
         };
         // The document holds only copies of the mask, each with threads of its own. The mask's are among the last ones read.
         let stories = self.linked_stories(&mask, None);
-        let mut firsts: HashSet<NodeId> = stories.iter().filter_map(|story| story.first().copied()).collect();
-        let mut later = vec![];
-        while !firsts.is_empty()
-            && let Some(thread) = self.doc.text_threads.pop()
-        {
-            if !thread.first().is_some_and(|first| firsts.remove(first)) {
-                later.push(thread);
-            }
-        }
-        self.doc.text_threads.extend(later.into_iter().rev());
+        self.take_threads(&stories);
         // The mask's fill paints once, where its path is, under the objects masked after it: it stays a path of its own
         // among them, and the copies of the mask in each layer it covers have no fill. So do the fills of a mask that is
         // type, alone or with paths, which paints nothing itself. The frames of its area type are under all the masked
@@ -225,7 +211,10 @@ impl Reader<'_> {
         f.children.splice(at..at, fills);
         f.children.splice(start..start, paint.behind);
         f.clips.append(&mut clips);
-        let weight = paint.over.iter().fold(self.mask_weight(&mask), |sum, n| sum.saturating_add(self.copy_weight(n, 1)));
+        // The document holds only copies of the strokes too.
+        let stroked: Vec<Vec<NodeId>> = paint.over.iter().flat_map(|n| self.linked_stories(n, None)).collect();
+        self.take_threads(&stroked);
+        let weight = paint.over.iter().fold(self.mask_weight(&mask), |sum, n| sum.saturating_add(self.mask_weight(n)));
         if let Some(m) = self.multi_mask.as_mut() {
             m.linked = !stories.is_empty();
             m.start = start + behind;
@@ -237,8 +226,32 @@ impl Reader<'_> {
         Ok(())
     }
 
-    /// The frames of each linked text object in `mask`, a clipping path, in the order its story flows through them, by the
-    /// place of its group ([`Self::linked_type_group`]). For a `copy` of `mask`, that copy's frames.
+    /// Take the threads of `stories`, which are among the last ones read, out of the document.
+    fn take_threads(&mut self, stories: &[Vec<NodeId>]) {
+        let mut firsts: HashSet<NodeId> = stories.iter().filter_map(|story| story.first().copied()).collect();
+        let mut later = vec![];
+        while !firsts.is_empty()
+            && let Some(thread) = self.doc.text_threads.pop()
+        {
+            if !thread.first().is_some_and(|first| firsts.remove(first)) {
+                later.push(thread);
+            }
+        }
+        self.doc.text_threads.extend(later.into_iter().rev());
+    }
+
+    /// Thread the frames of each of `stories`, linked text objects in a copy of a multi-layer mask or of its strokes.
+    fn thread_stories(&mut self, stories: Vec<Vec<NodeId>>) {
+        for story in stories {
+            if let [first, ..] = story.as_slice() {
+                self.linked_clips.extend(story.iter().map(|id| (*id, *first)));
+            }
+            self.doc.text_threads.push(story);
+        }
+    }
+
+    /// The frames of each linked text object in `mask`, a clipping path or the strokes of one, in the order its story flows
+    /// through them, by the place of its group ([`Self::linked_type_group`]). For a `copy` of `mask`, that copy's frames.
     fn linked_stories(&self, mask: &Node, copy: Option<&Node>) -> Vec<Vec<NodeId>> {
         if self.linked_clips.is_empty() {
             return vec![];
@@ -277,7 +290,7 @@ impl Reader<'_> {
     /// any other mask. An error past the limit of objects.
     fn mask_type_paint(&mut self, mask: &mut Node) -> Result<TypePaint, String> {
         let mut paint = self.type_paint_of(mask)?;
-        if matches!(mask.kind, NodeKind::Text(_)) {
+        if matches!(mask.kind, NodeKind::Text(_)) || self.linked_type_in(mask).is_some() {
             let gs = GState { hidden: !mask.visible, locked: mask.locked, lock_origin: self.lock_origins.origin(mask.id), ..self.gs.clone() };
             let hidden = self.hidden_ids.contains(&mask.id);
             let own = self.own_states.get(&mask.id).copied();
@@ -443,18 +456,15 @@ impl Reader<'_> {
             let stories = if linked { self.linked_stories(&read, Some(&mask)) } else { vec![] };
             // In a group of its own with the masked objects.
             self.copy_slots(&read, &mut mask, false, self.nesting() + 2);
-            for story in stories {
-                if let [first, ..] = story.as_slice() {
-                    self.linked_clips.extend(story.iter().map(|id| (*id, *first)));
-                }
-                self.doc.text_threads.push(story);
-            }
+            self.thread_stories(stories);
             // Area type below the mask's copy flows around it.
             let wraps = holds_wrap_object(&mask);
             let children = std::iter::once(mask).chain(kids).map(Arc::new).collect();
             let group = self.joined(NodeKind::Group { children, clip: true });
             let strokes = self.multi_mask.as_ref().map(|m| m.strokes.clone()).unwrap_or_default();
             let mut copies: Vec<Node> = strokes.iter().map(|n| self.mask_copy(n.clone())).collect();
+            let stroked = strokes.iter().zip(&copies).flat_map(|(read, copy)| self.linked_stories(read, Some(copy))).collect();
+            self.thread_stories(stroked);
             for (read, copy) in strokes.iter().zip(&mut copies) {
                 // Beside that group.
                 self.copy_slots(read, copy, false, self.nesting() + 1);
@@ -658,6 +668,20 @@ mod tests {
         assert_eq!(compound(false, false), (2, 0, 0));
         assert_eq!(compound(true, false), (2, 0, 0));
         assert_eq!(compound(true, true), (102, 0, 1));
+    }
+
+    /// A mask of linked type that paints nothing has no paint of its own, and drops the drawn looks kept for it and its frames.
+    #[test]
+    fn a_mask_of_unpainted_linked_type_drops_the_looks_kept_for_it() {
+        let mut reader = Reader::new(&[]);
+        let leaf = |id| Node::path(NodeId(id), PathData::default(), Default::default());
+        let frames = [2, 3].map(|id| Arc::new(leaf(id)));
+        let mut mask = Node::new(NodeId(1), NodeKind::Group { children: Vec::from(frames), clip: false });
+        reader.linked_clips.extend([2, 3].map(|id| (NodeId(id), NodeId(3))));
+        reader.masked_looks.extend([1, 2, 3, 4].map(|id| (NodeId(id), leaf(10 + id))));
+        let paint = reader.mask_type_paint(&mut mask).unwrap();
+        assert_eq!([paint.behind, paint.under, paint.over].map(|parts| parts.len()), [0; 3]);
+        assert_eq!(reader.masked_looks.keys().copied().collect::<Vec<_>>(), [NodeId(4)]);
     }
 
     /// A count of copies past the limit of objects stays just past it, so that the objects after it are refused too.

@@ -14,9 +14,10 @@
 //! pie, scatter, area), its series of that type or of one that combines with it, the settings it
 //! keeps, a table it holds, axis lines painted with one solid line, labels drawn in the character
 //! styles it keeps for them ([`labels`]), and drawn art it attaches the graph
-//! to (each series' group a direct member of the graph's, of paths painted with one fill and one
+//! to (each series' group a direct member of the graph's, of paths painted with one fill or none and one
 //! plain line, of one color, pattern or gradient the file holds as it is ([`inks`]), or for a line or
-//! scatter graph with the line it draws by default beside marks without one, and the plot's bottom edge,
+//! scatter graph with a 1 pt line beside marks without one, or with bands in a fill of their own beside marks
+//! in the series' default color ([`marks`]), and the plot's bottom edge,
 //! or the line at the zero of its value scale ([`Plot`]), and the edges of its value axes ([`axis_edges`])
 //! drawn as stroked lines or, for a pie graph, the wedges of its pies), and column and marker designs
 //! whose art a definition holds: groups that only group, guides, and paths of one subpath with one solid
@@ -33,6 +34,7 @@
 mod designs;
 mod inks;
 mod labels;
+mod marks;
 mod series;
 
 use std::collections::{HashMap, HashSet};
@@ -48,6 +50,7 @@ use vectorcraft_doc::{
     PiePosition, PieSort, SERIES_LINE_WIDTH, SeriesPaint, SeriesStrokeStyle, StrokeAlign, StrokeLayer, TextObject, TickLength, ValueAxisSide,
     default_series_color,
     graph::{graph_art_without_type, scale::zero_fraction},
+    stroke_geometry::{aligned_width, ends_closed},
 };
 
 pub(crate) use self::designs::{Copies, copies_in_own_paint, design_of, draws_design, framed_by};
@@ -55,6 +58,7 @@ pub use self::designs::{Designs, definition, pattern_placement};
 pub use self::inks::{EditingForm, series_patterns};
 pub(crate) use self::inks::{SeriesInks, place_as_kept};
 pub(crate) use self::labels::{CATEGORIES, LEGEND, PerKind, VALUES, drawn_styles};
+pub(crate) use self::marks::{DrawnPaint, Overprints, SeriesForm, SeriesMarks, SeriesStroke, keep_band_fill};
 pub(crate) use self::series::{MAX_CUSTOMIZATIONS, MAX_SWATCH_NAME, default_look, default_series_fill};
 use crate::ai_ops::{as_written, in_mode, paint_in_mode, plain_stroke};
 use crate::ps;
@@ -472,9 +476,14 @@ fn may_show(n: &Node, window: Window, mut lines: impl Iterator<Item = Rect>, end
         return true;
     }
     let NodeKind::Path { path, .. } = &n.kind else { return false };
+    // An inside stroke paints the spike of one subpath where another one's fill holds it, so the spikes are
+    // those of the stroke before it is cut to its side.
+    let closed = ends_closed(std::iter::once(path));
+    let whole = |s: &StrokeLayer| StrokeLayer { width: aligned_width(s, closed), align: StrokeAlign::Center, ..s.clone() };
+    let strokes: Vec<StrokeLayer> = n.appearance.painted_strokes().map(whole).collect();
     path.subpaths.iter().any(|sp| {
         joints(sp).into_iter().filter(|(a, _)| ends(a.end())).any(|(a, b)| {
-            let tips = n.appearance.painted_strokes().filter_map(|s| s.miter_tip(sp.closed, &a, &b));
+            let tips = strokes.iter().filter_map(|s| s.miter_tip(closed, &a, &b));
             tips.map(|tip| Rect::from_points(a.end(), tip)).any(shows)
         })
     })
@@ -992,8 +1001,7 @@ fn tick(t: TickLength) -> u8 {
 /// as the bands' outline ([`band_outline`]), which the reader reads as bands, a pie position and sort
 /// only on a pie graph (where the art gives them, [`pie_layout`]), column and cluster widths of 1% to
 /// 1000%, at most [`MAX_TICK_MARKS`] tick marks a division, and no category tick marks on a scatter graph,
-/// which draws none. The records store a single stroke overprint per series, so filled bands share the
-/// overprint of the series' markers. `cmyk`: as [`paint_as_written`] takes it.
+/// which draws none. `cmyk`: as [`paint_as_written`] takes it.
 fn settings_kept(g: &GraphSpec, cmyk: Option<&Document>) -> bool {
     let percent = |p: f64| (1.0..=1000.0).contains(&p);
     let pie = if g.kind == GraphKind::Pie {
@@ -1006,15 +1014,11 @@ fn settings_kept(g: &GraphSpec, cmyk: Option<&Document>) -> bool {
         draws_lines(g.series_kind(s))
             && p.stroke.clone().zip(p.stroke_width).is_some_and(|(paint, width)| outlines_band(&paint_as_written(paint, cmyk), width, cmyk.is_some()))
     };
-    // A series drawn another way can still store the overprint of the bands it had as lines.
-    let own_band_overprint =
-        |(s, p): (usize, &SeriesPaint)| draws_lines(g.series_kind(s)) && p.band_overprint.is_some_and(|on| on != p.stroke_overprint);
     pie && (g.kind != GraphKind::Scatter || category_ticks)
         && g.series_kinds.iter().all(|k| k.is_none_or(|k| k.combines_with(g.kind)))
         && (g.connect_points || !g.filled_lines)
         && g.line_width.is_none_or(|w| (MIN_FILLED_LINE_WIDTH..=MAX_LINE_WIDTH).contains(&w))
         && !(g.filled_lines && g.series_paints.iter().enumerate().any(outlined))
-        && !(g.filled_lines && g.series_paints.iter().enumerate().any(own_band_overprint))
         && percent(g.column_width)
         && percent(g.cluster_width)
         && [g.tick_marks, g.right_tick_marks, g.category_tick_marks].iter().all(|m| *m <= MAX_TICK_MARKS)
@@ -1114,15 +1118,6 @@ fn held_by_series(p: &Node) -> bool {
     })
 }
 
-/// Whether the fills (`fill`) or strokes that draw `marks`, the paths of one series, overprint: the
-/// live graph records keep one value for the series, so `None` when some do and others don't.
-/// A band's outline counts as a stroke.
-pub(crate) fn series_overprint(marks: &[std::sync::Arc<Node>], fill: bool) -> Option<bool> {
-    let mut rows = marks.iter().flat_map(|p| drawn_items(p)).filter(|item| item.is_fill() == fill).map(AppearanceItem::overprint);
-    let first = rows.next().unwrap_or(false);
-    rows.all(|on| on == first).then_some(first)
-}
-
 /// The visible solid fill and [`Line`] `p` is written with as one path object ([`plain_layers`]). `None` when
 /// it has other paint, or isn't one path of one subpath.
 fn plain_paint(p: &Node) -> Option<(Option<Paint>, Option<Line>)> {
@@ -1178,16 +1173,12 @@ pub(crate) fn flat(p: &Node) -> bool {
 
 /// The `Go` line of each series' group among `children` of graph `g`: a group whose series index is one
 /// of the series the table has (`right` tells for each whether it is on the right axis), each once, of
-/// paths [`as_drawn`] with one fill and one line alike, caps, joins, miter limit and dashes included
-/// ([`mark_paint`]), whose gradients are one the series keeps ([`SeriesInks`]) and whose paint a file in
-/// `form` holds, that all overprint or all don't ([`series_overprint`]), without a setting the
-/// series would lose ([`held_by_series`]) and whose gradients the marks still share with the numbers a file gives in the coordinates
-/// `to_art` takes the document to ([`SeriesInks::shared_in_file`]), every path filled unless the series is drawn as lines, whose lines and
-/// markers may instead have the strokes of a series that keeps none ([`default_strokes`]). With
-/// filled lines, a filled path outlined as [`band_outline`] and [`drawn_line_style`] say is a band, any other
-/// filled path is a [`square`] marker or swatch, and the line of the paths that are not bands is the
-/// series' line, as the reader reads it. A series drawn with a graph design ([`draws_design`]) has a
-/// group for each copy of it, and no other mark but a [`flat`] column. Its column is the table's: the
+/// paths [`as_drawn`], each with one fill and one line at most ([`mark_paint`]), whose paint the graph keeps for the
+/// series as the reader reads it ([`SeriesMarks::add`], [`SeriesMarks::paint`]), whose gradients are one the series
+/// keeps ([`SeriesInks`]) and whose paint a file in `form` holds, that overprint alike ([`SeriesMarks::overprints`]),
+/// without a setting the series would lose ([`held_by_series`]) and whose gradients the marks still share with the
+/// numbers a file gives in the coordinates `to_art` takes the document to ([`SeriesInks::shared_in_file`]). A series
+/// drawn with a graph design ([`draws_design`]) has a group for each copy of it. Its column is the table's: the
 /// first of the columns the series takes ([`columns_per_series`]), after the label column when there is
 /// one (`first_col`). The flag reports gradient anchoring changes.
 /// `None` when a series has no such group. The lines are
@@ -1211,16 +1202,14 @@ fn series_groups(
         // `whichAxis`: 4 right, 0 none given.
         let axis = if *right.get(s)? { 4 } else { 0 };
         let line = draws_lines(g.series_kind(s));
-        let bands = line && g.filled_lines;
         let slot = seen.get_mut(s)?;
         (!*slot).then_some(())?;
         *slot = true;
         let NodeKind::Group { children: paths, clip: false } = &c.kind else { return None };
         (as_drawn(c) && *c.appearance == Appearance::default() && !paths.is_empty()).then_some(())?;
-        series_overprint(paths, true).and(series_overprint(paths, false))?;
         let design = draws_design(g, s);
         let inks = SeriesInks::of(paths.iter().map(|p| &**p), file_unit);
-        let (mut paints, mut lines, mut marks) = (vec![], vec![], vec![]);
+        let mut marks = SeriesMarks::new(SeriesForm { line, bands: line && g.filled_lines, design }, cmyk.map(|_| 0.0));
         for p in paths {
             as_drawn(p).then_some(())?;
             if design && matches!(p.kind, NodeKind::Group { .. }) {
@@ -1230,26 +1219,15 @@ fn series_groups(
             let (fill, outline) = mark_paint(p)?;
             let fill = fill.map(|paint| inks.fill(p, paint));
             let outline = outline.map(|(paint, width, style)| (paint_as_written(inks.stroke(paint), cmyk), width, style));
-            if bands && fill.is_some() && band_outline(outline.as_ref(), cmyk.is_some()) {
-                // A band, or a mark outlined as one, which the reader reads as a band.
-                drawn_line_style(p).then_some(())?;
-            } else if fill.is_some() && if design { line || !flat(p) } else { bands && !square(p) } {
-                return None;
-            } else if fill.is_some() {
-                marks.push(outline);
-            } else {
-                lines.push(outline);
-            }
-            paints.push(fill);
+            marks.add(p, fill, outline)?;
         }
-        let fill = paints.iter().find_map(Clone::clone);
-        paints.iter().all(|f| f.is_none() || *f == fill).then_some(())?;
-        (line || paints.iter().all(Option::is_some)).then_some(())?;
-        // A design's copies are groups, which have no line of their own.
-        let default = line && paths.iter().all(|p| drawn_line_style(p)) && default_strokes(s, &lines, &marks, cmyk.map(|_| 0.0));
-        let stroke = one_stroke(&lines, &marks);
-        (default || stroke.is_some()).then_some(())?;
-        let stroke = stroke.flatten().map(|(paint, ..)| paint);
+        marks.overprints()?;
+        let DrawnPaint { fill, band_fill, stroke } = marks.paint(s)?;
+        let fill = fill.or(band_fill);
+        let stroke = match stroke {
+            SeriesStroke::All((paint, ..)) | SeriesStroke::LinesAlone((paint, ..)) => Some(paint),
+            SeriesStroke::Default | SeriesStroke::Unstroked => None,
+        };
         let drawn = || paths.iter().map(|p| &**p);
         (inks.held(drawn(), fill.as_ref(), stroke.as_ref(), form) && inks.shared_in_file(drawn(), to_art, form)).then_some(())?;
         gradient_anchoring_changes |= g.series_paints.get(s).is_some_and(|slot| inks.reopen_differently(slot, drawn(), to_art, form));
@@ -1349,8 +1327,8 @@ fn outlines_band(paint: &Paint, width: f64, cmyk: bool) -> bool {
 }
 
 /// Whether path `p` is a square with sides along the page's axes, as a data point's default
-/// marker and a legend swatch are: four straight sides, closed, as wide as it is tall. In a series
-/// with filled lines, every other filled path is a band.
+/// marker and a legend swatch are: four straight sides, the last ending where the first starts, as wide as
+/// it is tall. An open path can be one too. In a series with filled lines, every other filled path is a band.
 pub(crate) fn square(p: &Node) -> bool {
     let NodeKind::Path { path, .. } = &p.kind else { return false };
     if path.subpaths.iter().filter(|sp| !sp.anchors.is_empty()).count() != 1 {
@@ -1927,6 +1905,74 @@ pub mod sample {
         doc
     }
 
+    /// The graph `g`, which keeps no paint, with each path of its series painted by `look`. That is told whether the path is
+    /// the line or the band of the series.
+    fn repainted(g: GraphSpec, look: &dyn Fn(bool) -> Appearance) -> Document {
+        let mut doc = painted_in_records(g, vec![]);
+        for n in doc.layers.iter_mut().filter_map(|l| Arc::make_mut(l).children_mut()).flatten() {
+            for c in Arc::make_mut(n).children_mut().into_iter().flatten().filter(|c| c.extras().series_index.is_some()) {
+                for p in Arc::make_mut(c).children_mut().into_iter().flatten() {
+                    let p = Arc::make_mut(p);
+                    let line = p.appearance.fill().is_none_or(|f| f.paint.is_none());
+                    let band = p.appearance.stroke().is_some_and(|s| s.width == super::FILLED_LINE_OUTLINE_WIDTH);
+                    p.appearance = look(line || band).into();
+                }
+            }
+        }
+        doc
+    }
+
+    /// Graphs whose drawn series alone tell their paint, each with the paint that the graph keeps for its first series:
+    /// series without a fill, a line beside marks without a stroke, and bands that aren't painted as their marks.
+    pub fn painted_in_art() -> Vec<(&'static str, Document, SeriesPaint)> {
+        let [red, blue] = [Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 0.0, 1.0)].map(Paint::solid);
+        let default = || Paint::solid(default_series_color(0));
+        let one = || {
+            let mut g = spec(GraphKind::Line);
+            (g.series, g.filled_lines) = (vec!["East".into()], true);
+            g.set_cells(vec![vec![Some(5.0)], vec![Some(7.0)], vec![Some(4.0)]]);
+            g
+        };
+        let band = |fill: &Paint| Appearance::basic(fill.clone(), Paint::solid(Color::BLACK), super::FILLED_LINE_OUTLINE_WIDTH);
+        let stroked = |fill: &Paint| Appearance::basic(fill.clone(), blue.clone(), 2.0);
+        let bare = |fill: &Paint| Appearance::basic(fill.clone(), Paint::None, 0.0);
+        let bands = |fill: &Paint, mark: Appearance| repainted(one(), &|line| if line { band(fill) } else { mark.clone() });
+        let blue_stroke = SeriesPaint { stroke: Some(blue.clone()), stroke_width: Some(2.0), ..SeriesPaint::default() };
+        let hollow = SeriesPaint { fill: Some(Paint::None), ..blue_stroke.clone() };
+        let mut cases: Vec<_> = [("columns", GraphKind::Column), ("areas", GraphKind::Area), ("wedges", GraphKind::Pie)]
+            .into_iter()
+            .map(|(what, kind)| (what, repainted(spec(kind), &|_| stroked(&Paint::None)), hollow.clone()))
+            .collect();
+        let line = Appearance::basic(Paint::None, blue.clone(), 1.0);
+        for (what, fill) in [("a blue line beside red marks", red.clone()), ("a blue line beside marks without paint", Paint::None)] {
+            let drawn = repainted(spec(GraphKind::Line), &|l| if l { line.clone() } else { bare(&fill) });
+            cases.push((what, drawn, SeriesPaint { fill: Some(fill), stroke: Some(blue.clone()), ..SeriesPaint::default() }));
+        }
+        let overprinted = repainted(one(), &|line| {
+            let mut ap = if line { band(&red) } else { stroked(&red) };
+            if let Some(stroke) = ap.stroke_mut() {
+                stroke.overprint = line;
+            }
+            ap
+        });
+        cases.extend([
+            (
+                "red bands beside marks in the default color",
+                bands(&red, bare(&default())),
+                SeriesPaint { stroke: Some(red.clone()), ..SeriesPaint::default() },
+            ),
+            (
+                "red bands beside marks with a blue stroke",
+                bands(&red, stroked(&default())),
+                SeriesPaint { band_fill: Some(red.clone()), ..blue_stroke.clone() },
+            ),
+            ("bands without a fill", bands(&Paint::None, bare(&default())), SeriesPaint { band_fill: Some(Paint::None), ..SeriesPaint::default() }),
+            ("bands and marks without a fill", bands(&Paint::None, stroked(&Paint::None)), hollow),
+            ("bands with an overprinted outline", overprinted, SeriesPaint { fill: Some(red), band_overprint: Some(true), ..blue_stroke }),
+        ]);
+        cases
+    }
+
     /// A paint for the first series, red with a dashed blue stroke 3 points wide, and one for the second, green
     /// without a stroke.
     pub fn by_hand() -> Vec<SeriesPaint> {
@@ -2309,6 +2355,10 @@ pub mod sample {
             ("line with markers in black ink", with_markers(GraphKind::Line, &|s| super::default_series_color(s, ColorMode::Cmyk))),
             ("scatter with markers", with_markers(GraphKind::Scatter, &default_series_color)),
             ("a miter limit that cuts off no corner", with_markers_mitered(GraphKind::Line, &default_series_color, Some(4.0))),
+            ("red lines beside markers without a stroke", with_markers(GraphKind::Line, &|_| Color::rgb(1.0, 0.0, 0.0))),
+            ("lines in another series' color beside markers", with_markers(GraphKind::Line, &|s| default_series_color(s + 1))),
+            // East's line turns at its second point.
+            ("default lines with their corners cut off", with_markers_mitered(GraphKind::Line, &default_series_color, Some(1.0))),
             ("scatter", of(GraphKind::Scatter, &|_| {})),
             ("scatter with filled lines", of(GraphKind::Scatter, &|g| (g.filled_lines, g.line_width) = (true, Some(8.0)))),
             (
@@ -2582,10 +2632,6 @@ pub mod sample {
             ("a sheared pie graph", with(&|g| (g.kind, g.shear) = (GraphKind::Pie, 0.5))),
             ("a scatter graph with category ticks", with(&|g| (g.kind, g.category_tick_length) = (GraphKind::Scatter, TickLength::Short))),
             ("a scatter graph with category tick marks", with(&|g| (g.kind, g.category_tick_marks) = (GraphKind::Scatter, 3))),
-            ("red lines beside markers without a stroke", with_markers(GraphKind::Line, &|_| Color::rgb(1.0, 0.0, 0.0))),
-            ("lines in another series' color beside markers", with_markers(GraphKind::Line, &|s| default_series_color(s + 1))),
-            // East's line turns at its second point.
-            ("default lines with their corners cut off", with_markers_mitered(GraphKind::Line, &default_series_color, Some(1.0))),
             ("a manual axis without its values", with(&|g| g.ticks = 4)),
             ("values without a tick count", with(&|g| (g.axis_min, g.axis_max) = (Some(0.0), Some(10.0)))),
             ("101 divisions", with(&|g| (g.ticks, g.axis_min, g.axis_max) = (101, Some(0.0), Some(101.0)))),
@@ -2756,6 +2802,14 @@ mod tests {
                 (s.join, s.miter_limit) = (LineJoin::Miter, 1000.0);
             }
         }
+        // The same line with an inside stroke, in a rectangle of its own path that holds the spike.
+        let mut held = spiked.clone();
+        if let NodeKind::Path { path, .. } = &mut held.kind {
+            path.subpaths.extend(shapes::rectangle(Rect::new(200.0, 90.0, 400.0, 500.0)).subpaths);
+        }
+        if let Some(s) = held.appearance.stroke_mut() {
+            s.align = StrokeAlign::Inside;
+        }
         let mut window = |r| path(shapes::rectangle(r), Paint::None, 1.0);
         let inside = window(Rect::new(120.0, 120.0, 180.0, 180.0));
         let around = window(Rect::new(250.0, 120.0, 320.0, 180.0));
@@ -2764,6 +2818,7 @@ mod tests {
         let below = window(Rect::new(250.0, 270.0, 320.0, 290.0));
         let on_plot = window(plot);
         let on_spike = window(Rect::new(299.0, 260.0, 301.0, 262.0));
+        let on_inside_spike = window(Rect::new(298.0, 450.0, 301.0, 452.0));
         let offset = |n: &Node, by: i32| {
             let mut n = n.clone();
             let params = serde_json::json!({ "offset": by });
@@ -2785,6 +2840,7 @@ mod tests {
             ("a path around it that an effect shrinks to nothing", group(vec![&offset(&around, -40), &line], true), false),
             ("a path around a strip of a wide line", group(vec![&beside, &crossed], true), true),
             ("a path around a part of its miter spike", group(vec![&on_spike, &spiked], true), true),
+            ("a path around a part of an inside stroke's miter spike", group(vec![&on_inside_spike, &held], true), true),
             ("one path with a point between the corners", group(vec![&bent], false), true),
             ("a path around one piece of it", group(vec![&around, &bent], true), true),
             ("two paths that meet", group(vec![&upper, &lower], false), true),
@@ -3139,20 +3195,25 @@ mod tests {
         assert!(written(&[hidden]), "an overprinting stroke that is hidden");
     }
 
-    /// A stored band overprint that differs from the stroke overprint stops the records only with Filled Lines on, and only
-    /// for a series drawn as lines.
+    /// An overprint of the bands' outlines, and a fill of the bands, are in the records of a series drawn as lines with
+    /// Filled Lines on. The records of a series drawn otherwise leave them out, with a note.
     #[test]
-    fn a_stored_band_overprint_stops_records_only_with_filled_lines() {
-        let written = |filled_lines, first: Option<GraphKind>| {
-            let mut g = sample::spec(GraphKind::Line);
-            g.filled_lines = filled_lines;
-            g.series_kinds = vec![first, None];
-            g.series_paints = vec![SeriesPaint { band_overprint: Some(true), stroke_overprint: false, ..SeriesPaint::default() }];
-            records(&sample::graph(&mut vectorcraft_doc::Document::new(400.0, 300.0), g), Affine::IDENTITY).is_some()
-        };
-        assert!(written(false, None), "Filled Lines off");
-        assert!(!written(true, None), "Filled Lines on");
-        assert!(written(true, Some(GraphKind::Column)), "a column beside filled lines");
+    fn what_a_series_keeps_for_its_bands_is_in_the_records_only_with_filled_lines() {
+        let blue = Some(Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
+        let overprinted = SeriesPaint { stroke: blue, stroke_width: Some(2.0), band_overprint: Some(true), ..SeriesPaint::default() };
+        let filled = SeriesPaint { band_fill: Some(Paint::solid(Color::rgb(1.0, 0.0, 0.0))), ..SeriesPaint::default() };
+        for (what, paint) in [("overprint", overprinted), ("fill", filled)] {
+            let left_out = |filled_lines, first: Option<GraphKind>| {
+                let mut g = sample::spec(GraphKind::Line);
+                g.filled_lines = filled_lines;
+                g.series_kinds = vec![first, None];
+                g.series_paints = vec![paint.clone()];
+                records(&sample::graph(&mut vectorcraft_doc::Document::new(400.0, 300.0), g), Affine::IDENTITY).map(|r| r.paint_left_out)
+            };
+            assert_eq!(left_out(false, None), Some(true), "{what}: Filled Lines off");
+            assert_eq!(left_out(true, None), Some(false), "{what}: Filled Lines on");
+            assert_eq!(left_out(true, Some(GraphKind::Column)), Some(true), "{what}: a column beside filled lines");
+        }
     }
 
     /// A graph whose labels and axis lines keep no formatting but overprint is written with its records; one whose labels
