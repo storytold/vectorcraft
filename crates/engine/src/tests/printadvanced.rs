@@ -3231,13 +3231,16 @@ fn simulated_character_outlines_keep_the_marks_of_steps_of_converted_blends_apar
     insert(&mut doc, placed);
 
     let (_, fills) = printed_marks_and_fills(&mut doc, &blue);
-    let (mut blends, mut type_kept) = (0, 0);
+    let (mut blends, mut type_kept, mut marked) = (0, 0, 0);
     doc.layers[0].walk(&mut |n| {
         blends += usize::from(matches!(n.kind, NodeKind::Blend { .. }));
         // The type of the blend prints no simulated ink, so it is not outlined.
-        type_kept += usize::from(matches!(n.kind, NodeKind::Text(_)));
+        if let NodeKind::Text(t) = &n.kind {
+            type_kept += 1;
+            marked += usize::from(t.type_path_paint.as_ref().is_some_and(|look| look.has_crop_marks()));
+        }
     });
-    assert_eq!((blends, type_kept), (0, 5), "the blend is a group of its keys and steps");
+    assert_eq!((blends, type_kept, marked), (0, 5, 5), "the blend is a group of its keys and steps, whose type has its marks");
     assert!(!fills.is_empty(), "the fill paints the letters");
     for fill in fills {
         assert!(fill.width() < CROP_MARKED_FRAME.width() / 2.0, "the fill does not paint the frame: {fill:?}");
