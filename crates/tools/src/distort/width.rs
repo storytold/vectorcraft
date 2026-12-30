@@ -2167,37 +2167,57 @@ mod tests {
         let (d, id) = doc_square(vec![(0.0, 2.0, 2.0), (0.375, 1.0, 1.0), (1.0, 1.0, 1.0)]);
         let (s, p) = (Selection::default(), paint());
         let c = cx(&d, &s, &p);
+        // Press the visible endpoint's left handle end, not its centre: a centre press moves it.
+        let point = WidthTool::all_points(&c, id).into_iter().find(|w| w.index == 0).unwrap();
+        assert_eq!(point.t, 0.0);
+        let press = point.p + point.n * point.left;
+        let target = point.p + point.n * 15.0;
+        let inward = point.p - point.n * 15.0;
+        let alt = Mods { alt: true, ..Default::default() };
         let mut tool = WidthTool::default();
-        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 100.0, 100.0)), vec![Action::Begin("Width Point".into())]);
-        let acts = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 85.0, 85.0));
+        assert_eq!(tool.pointer(&c, &ev(PointerKind::Down, press.x, press.y, alt)), vec![Action::Begin("Width Point".into())]);
+        let acts = tool.pointer(&c, &ev(PointerKind::Drag, target.x, target.y, alt));
         let (_, widths) = preview(&acts);
-        assert!([0, 2].contains(&widths["index"].as_u64().unwrap()), "visible seam entry keeps priority: {widths}");
-        let t = widths["t"].as_f64().unwrap();
-        assert!(t <= SAME_T || (1.0 - t) <= SAME_T, "{widths}");
-        assert!((widths["left"].as_f64().unwrap() - 15.0).abs() < 1e-6 && (widths["right"].as_f64().unwrap() - 15.0).abs() < 1e-6, "{widths}");
-        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, 85.0, 85.0)), vec![Action::Commit]);
+        assert_eq!((&widths["id"], &widths["index"]), (&json!(id.0), &json!(0)), "{widths}");
+        assert_eq!(widths["t"], 0.0, "{widths}");
+        assert!((widths["left"].as_f64().unwrap() - 15.0).abs() < 1e-6, "{widths}");
+        assert_eq!(widths["right"], point.right, "{widths}");
+        // The same handle dragged across the centre shrinks only its own side, by signed projection.
+        let acts = tool.pointer(&c, &ev(PointerKind::Drag, inward.x, inward.y, alt));
+        let (_, widths) = preview(&acts);
+        assert_eq!(widths["left"], 0.0, "{widths}");
+        assert_eq!(widths["right"], point.right, "{widths}");
+        assert_eq!(tool.pointer(&c, &ev(PointerKind::Up, inward.x, inward.y, alt)), vec![Action::Commit]);
 
         // A duplicate entry at the tolerance boundary is no longer a seam pair: its visible
         // entry at the corner keeps the indexed edit.
         let (d, id) = doc_square(vec![(0.0, 1.0, 1.0), (SAME_T, 2.0, 2.0), (0.375, 2.0, 2.0), (1.0, 1.0, 1.0)]);
         let (s, p) = (Selection::default(), paint());
         let c = cx(&d, &s, &p);
+        let point = WidthTool::all_points(&c, id).into_iter().find(|w| w.index == 1).unwrap();
+        let press = point.p + point.n * point.left;
+        let target = point.p + point.n * 15.0;
         let mut tool = WidthTool::default();
-        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 100.0, 100.0)), vec![Action::Begin("Width Point".into())]);
-        let acts = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 85.0, 85.0));
-        assert!(preview(&acts).1.get("index").is_some(), "duplicate at the corner keeps priority: {acts:?}");
-        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, 85.0, 85.0)), vec![Action::Commit]);
+        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Down, press.x, press.y)), vec![Action::Begin("Width Point".into())]);
+        let acts = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, target.x, target.y));
+        let (_, widths) = preview(&acts);
+        assert_eq!((&widths["id"], &widths["index"]), (&json!(id.0), &json!(1)), "{widths}");
+        assert!((widths["t"].as_f64().unwrap() - SAME_T).abs() < 1e-12, "{widths}");
+        assert!((widths["left"].as_f64().unwrap() - 15.0).abs() < 1e-6 && (widths["right"].as_f64().unwrap() - 15.0).abs() < 1e-6, "{widths}");
+        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, target.x, target.y)), vec![Action::Commit]);
 
         // An interior discontinuity keeps the occupied protection when the press misses handles.
         let (mut d, id) = doc_line();
-        d.node_mut(id).unwrap().appearance.stroke_mut().unwrap().profile =
-            Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.25, 1.0, 1.5), (0.25, 2.0, 0.75), (1.0, 1.0, 1.0)] });
+        let stroke = d.node_mut(id).unwrap().appearance.stroke_mut().unwrap();
+        stroke.width = 40.0;
+        stroke.profile = Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.25, 1.0, 1.5), (0.25, 2.0, 0.75), (1.0, 1.0, 1.0)] });
         let (s, p) = (Selection::default(), paint());
         let c = cx(&d, &s, &p);
         let mut tool = WidthTool::default();
-        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 189.0)), vec![Action::Begin("Width Point".into())]);
-        assert!(tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 150.0, 183.0)).is_empty());
-        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, 150.0, 183.0)), vec![Action::Commit]);
+        // 7pt from the centre and at least 13pt from every handle end, so no handle is hit.
+        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 150.0, 193.0)), vec![Action::Begin("Width Point".into())]);
+        assert!(tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 150.0, 187.0)).is_empty());
+        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, 150.0, 187.0)), vec![Action::Commit]);
 
         // A seam running round the loop keeps the off-seam place instead of an endpoint edit.
         let mut points = vec![(0.0, 1.0, 1.0), (0.25, 3.0, 3.0), (0.75, 1.0, 1.0), (1.0, 1.0, 1.0)];
@@ -2208,11 +2228,12 @@ mod tests {
         let c = cx(&d, &s, &p);
         let mut tool = WidthTool::default();
         assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 100.0, 100.0)), vec![Action::Begin("Width Point".into())]);
-        let acts = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 85.0, 85.0));
+        let acts = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 100.0, 85.0));
         let (_, widths) = preview(&acts);
         assert!(widths.get("index").is_none(), "{widths}");
         assert_eq!(widths["t"], WidthProfile::SEAM_INSET, "{widths}");
-        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, 85.0, 85.0)), vec![Action::Commit]);
+        assert!((widths["left"].as_f64().unwrap() - 15.0).abs() < 1e-6 && (widths["right"].as_f64().unwrap() - 15.0).abs() < 1e-6, "{widths}");
+        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, 100.0, 85.0)), vec![Action::Commit]);
 
         // An open endpoint is not a seam: its visible entry keeps the indexed edit.
         let (mut d, id) = doc_line();
@@ -2220,11 +2241,18 @@ mod tests {
             Some(WidthProfile { points: vec![(0.0, 1.0, 1.0), (0.5, 2.0, 2.0), (1.0, 1.0, 1.0)] });
         let (s, p) = (Selection::default(), paint());
         let c = cx(&d, &s, &p);
+        let point = WidthTool::all_points(&c, id).into_iter().find(|w| w.index == 0).unwrap();
+        assert_eq!(point.t, 0.0);
+        let press = point.p + point.n * point.left;
+        let target = point.p + point.n * 15.0;
         let mut tool = WidthTool::default();
-        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Down, 100.0, 200.0)), vec![Action::Begin("Width Point".into())]);
-        let acts = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, 100.0, 185.0));
-        assert!(preview(&acts).1.get("index").is_some(), "open endpoint keeps priority: {acts:?}");
-        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, 100.0, 185.0)), vec![Action::Commit]);
+        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Down, press.x, press.y)), vec![Action::Begin("Width Point".into())]);
+        let acts = tool.pointer(&c, &PointerEvent::new(PointerKind::Drag, target.x, target.y));
+        let (_, widths) = preview(&acts);
+        assert_eq!((&widths["id"], &widths["index"]), (&json!(id.0), &json!(0)), "{widths}");
+        assert_eq!(widths["t"], 0.0, "{widths}");
+        assert!((widths["left"].as_f64().unwrap() - 15.0).abs() < 1e-6 && (widths["right"].as_f64().unwrap() - 15.0).abs() < 1e-6, "{widths}");
+        assert_eq!(tool.pointer(&c, &PointerEvent::new(PointerKind::Up, target.x, target.y)), vec![Action::Commit]);
     }
 
     #[test]
