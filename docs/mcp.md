@@ -8443,13 +8443,13 @@ While a script runs, every other command that changes anything ends with the err
 wait for it to finish`. MCP reports that error as JSON-RPC error `-32003`. `script.stop {}` stops the run and
 returns `{stopped}`. `notifications/cancelled` stops a run only while the `tools/call` that started it is waiting
 for it, as in a headless server; use `script.stop` for a run the app started. A script cannot run commands that
-change anything outside the documents: `script.*` except `script.check`, `plugin.*` except `plugin.run`
+change anything outside the documents or send a network request: `script.*` except `script.check`, `plugin.*` except `plugin.run`
 ([object filters in scripts](plugins.md#object-filters-in-scripts)), `prefs.*`, `actionSet.*`,
 `shortcutSet.*`, `help.*`, `print.*`, `library.*`, `importMatches.*`, `edit.undoGroup.*`, `file.recovery.*`,
 `stroke.widthProfile.*`, `proof.*` (Language packs), `history.*` (History panel bookmarks), saving, importing or deleting a preset, `text.addFontFiles`, `text.findFontFiles`,
 `text.rescanFonts`, `text.useDocumentFonts`, `text.spelling.addWord`, `text.spelling.removeWord`, `text.spelling.changeWord`,
 `text.spelling.editDictionary`, `text.spelling.importDictionary` without `preview: true`, `material.library.save`, `material.library.remove`,
-`document.installFont`, `document.removeInstalledFont`, `links.findFiles`, `file.place.queue`,
+`material.source.search`, `material.source.preview`, `material.source.install`, `document.installFont`, `document.removeInstalledFont`, `links.findFiles`, `file.place.queue`,
 `color.loadProfile`, `color.removeProfile`, `file.print`, `view.proofSetup`, `view.proofSetup.save`, `view.proofSetup.load`, `view.proofColors`, `view.overprintPreview` and
 `view.separationsPreview`. It also cannot run
 `edit.clearHistory`: a run keeps each document's undo steps from before it and adds one. It cannot ask `swatch.new`
@@ -11801,7 +11801,7 @@ already walks Image Trace. Short agent entry points:
   `stepIndex` from 0, and `batchStep` is the command's place in a `command.batch` step), and `unknownCount`, how many
   there are; the status bar names the first and the count, with control characters replaced and long names cut at 80
   characters. These are VectorCraft's own rules. An action set file (`.vcactions`) is JSON:
-  `{"format": "vcactions", "version": 1 to 13, "name", "actions": [{"name", "steps": [{"command", "params", "excluded"?, "dialog"?}], "automaticAlignTo"?}]}`, each step
+  `{"format": "vcactions", "version": 1 to 14, "name", "actions": [{"name", "steps": [{"command", "params", "excluded"?, "dialog"?}], "automaticAlignTo"?}]}`, each step
   a command id and its params as `command.batch` takes them, or a stop: the command `action.stop` with
   `{message, allowContinue}`. A Select Object step is the command `select.byNote` with `{note, caseSensitive,
   wholeWord}`, and a Select Path step is the command `select.storedPath` with `{id, fingerprint}`. A View or Window
@@ -11809,13 +11809,16 @@ already walks Image Trace. Short agent entry points:
   `window.panel`, `window.workspace` and the others `ui.action.insertMenuItem` takes) with the item's params.
   `excluded: true` preserves a step but omits it from playback;
   an absent or false flag includes the step. `dialog: true` shows the step's dialog when the action plays
-  (`ui.action.stepDialogs`). Files with an `object.repeater.make` step whose `createMode` is non-null use version 13,
+  (`ui.action.stepDialogs`). Files with a `paint.setFill`, `paint.lastColor`, `paint.sampleColor` or
+  `transparency.set` step that has `meshPoints` use version 14, so older builds, which don't read that list, refuse
+  the file. Other files with an
+  `object.repeater.make` step whose `createMode` is non-null use version 13,
   so older builds refuse the file instead of filling another object. Other files with an `object.*` step whose `repeaterExtentDefault` (without
   `repeaterExtent`), `resizeChangesCount`, `resizeChangesCountDefault` or `data.geometry.resizeChangesCount` is non-null
   use version 12, so older builds refuse the file instead of ignoring the choice. Files with a Window menu step use
   version 12 too, and other files with a step whose `dialog` is true use version 11, so older builds refuse the file.
   Other files with an `object.repeater.make` step whose `data` is non-null use version 10. Other files with an `edit.clear` step that has `meshPoints`
-  use version 9. Versions 9, 10, 12 and 13 count excluded steps and steps inside `command.batch` or `action.batch`.
+  use version 9. Versions 9, 10, 12, 13 and 14 count excluded steps and steps inside `command.batch` or `action.batch`.
   Other files with an `edit.clear` step whose `points` is a nonempty array use version 8. That parameter removes outline anchors from
   top object envelopes. Other files with an action whose `automaticAlignTo` is true, or with an
   `object.align` step (excluded, or inside a `command.batch` or `action.batch` step, too) whose `to` is `"auto"`, use
@@ -11830,7 +11833,7 @@ already walks Image Trace. Short agent entry points:
   `effect.setParams` steps with an `angle` are saved with `scribbleAngle: "counterclockwise"`. An explicit
   `scribbleAngle: null` loads and saves as null and plays counterclockwise, so taking the null out of a file turns the
   angle the other way. A file with another `format` or a `version` other than
-  1 to 13, a stop whose message is not text or whose `allowContinue` is not true or false, a Select Object step whose params `ui.action.insertSelectObject` would refuse, a View menu step whose params are not an object, a Window menu step whose params are neither an object, null nor left out (null and left out play as `{}`), a file larger than 8 MiB, one with more than 1,000 actions and one with an action of more than 10,000 steps are
+  1 to 14, a stop whose message is not text or whose `allowContinue` is not true or false, a Select Object step whose params `ui.action.insertSelectObject` would refuse, a View menu step whose params are not an object, a Window menu step whose params are neither an object, null nor left out (null and left out play as `{}`), a file larger than 8 MiB, one with more than 1,000 actions and one with an action of more than 10,000 steps are
   refused, and no set is added. So is a file whose set `ui.actionSet.save` would write larger than 8 MiB (a file with
   less white space, a set name that gets a number, or an `.aia` set), with the error `the action set would be larger
   than 8 MiB`. The Actions panel menu's Save Actions… and Load Actions… run these; Load Actions… is
@@ -13169,7 +13172,7 @@ See [the material library](three-d.md#material-library) for the file and renderi
   large to send as `dataBase64` in one request.
 
 Search, preview and install send requests only after explicit consent and use the public ambientCG material
-source. The desktop panel offers Also save to User Library to add the downloaded package to the local library. [See the desktop Materials panel workflow](three-d.md#ambientcg-material-source).
+source. A script, or an action a script plays, cannot run them; it can run `material.source.import`. The desktop panel offers Also save to User Library to add the downloaded package to the local library. [See the desktop Materials panel workflow](three-d.md#ambientcg-material-source).
 
 ## 3D object type
 
@@ -23498,8 +23501,10 @@ When only its brush art or effects make it that large, `clipboard.flavours` stil
 As in `document.export`, the SVG's, the PDF's and the PNG's replies list their notes in `warnings`
 (type that doesn't fit its frame; the PDF's and the PNG's also name type written in the fallback font, the SVG's say what
 SVG can't hold, such as conic gradients, and the PNG's say when an image couldn't be decoded). After Copy or Cut the app
-shows the first note of the SVG, PDF, EMF and PNG it offers in the status bar and how many there are, and hovering the message
-lists them all, unless another message has replaced the Copy or Cut's while the formats were made. In the Windows app
+shows the first note of the formats it offers in the status bar and how many there are, and hovering the message
+lists them all, unless another message has replaced the Copy or Cut's while the formats were made. A note also says when
+Copy or Cut leaves out `application/x-vectorcraft-clip-v1`, or the objects for the other Craft apps: the art is too
+large, the format those apps share can't show one of the objects, or the format could not be written. In the Windows app
 these include the EMF's notes, such as type written as outlines, which no query reply lists. A Copy or Cut without
 notes clears the notes message that an earlier Copy or Cut left. The `clipboard.exportSvg`,
 `clipboard.exportPdf` and `clipboard.exportPng` replies still list every note of their own format.
@@ -30768,8 +30773,9 @@ parameters it opens Type › Compare Fonts….
 
 `text.missingFonts` lists the fonts that the active document's type uses, in its layers, its symbols, its pattern
 swatches and its graph designs, the type in opacity masks included, and that aren't available as named:
-`{fonts: [{family, style, status, resolved}], count, fontsNextToDocument?}`. `status` is `missing` or `substitute`, as
-in `text.fonts`. CSS generic families such as `sans-serif`, which no font file provides, and names
+`{fonts: [{family, style, status, resolved, type1?}], count, fontsNextToDocument?}`. `status` is `missing` or
+`substitute`, as in `text.fonts`. `type1` is the font's PostScript name when it is installed only as a Type 1 file
+(`.pfb`, `.pfa`, `.t1`), which VectorCraft can't read. CSS generic families such as `sans-serif`, which no font file provides, and names
 longer than 256 bytes are left out. `fontsNextToDocument` is the `Fonts` folder next to the saved document
 (File › Package writes it), when there is one and a search may start there. `text.findFontFiles {folder}` looks for
 the fonts' files in an absolute folder and its subfolders on separate threads and returns at once with
@@ -32404,7 +32410,14 @@ Alt-click and Shift+Alt-click anywhere, are unchanged. On gradient meshes a soli
 Color panel, Swatches or the Eyedropper) recolours just the picked points, and when every target of
 `transparency.set` is a gradient mesh with points picked, its `opacity` fades those points instead of the objects
 (`transparency.info` then shows their opacity, `null` when it differs). Both are one undo step, and neither goes to the
-points while the Appearance panel's active row takes the fill or the opacity. When the first selected object is a
+points while the Appearance panel's active row takes the fill or the opacity. `meshPoints: [{id, index | points:
+[index…]}…]` of `paint.setFill`, `paint.lastColor`, `paint.sampleColor` and `transparency.set` names the points in
+place of the picked ones. `meshPoints: []` names none: a color then becomes the fill of the mesh object and an opacity
+goes to the object, and the mesh points keep their own colors and opacity. When a gradient mesh is among the
+targets, the journal and a recorded action keep that list, so playing the step changes the same points whatever is
+picked. A played step leaves out the listed objects that are not gradient meshes among its targets or lack a listed
+point, and uses the picked points when that leaves none. Outside a played step, both are errors, as is a list with
+points for selected characters, a type path or an object in a symbol instance. These are VectorCraft's own rules. When the first selected object is a
 gradient mesh with points picked, the Fill proxy, the Color panel, the Color Wheel and `paint.proxies` show its first
 picked point's color, and `fillMixed` compares the picked points' colors with each other and with the fills of the other
 selected objects. The Transparency panel shows the picked points' opacity (blank when it differs), and the Control

@@ -52,8 +52,9 @@ use serde_json::{Map, Value};
 use vectorcraft_engine_base::{LockedFile, file_access, paths};
 
 /// `id`, as `vc.run` is given it, is one a script may not run: a command that would leave the run's
-/// transaction, change something outside the documents that a rollback could not put back, or clear
-/// the undo steps from before the run, which the run keeps. Of the `plugin.*` commands a script may
+/// transaction, change something outside the documents that a rollback could not put back, send a
+/// network request, which only a person can agree to, or clear the undo steps from before the run,
+/// which the run keeps. Of the `plugin.*` commands a script may
 /// run only `plugin.run`, an installed filter's run on the documents; the commands plug-ins add
 /// (`plugin.<id>.<command>`) are refused with the ones that install, approve and remove plug-ins.
 /// What a filter writes to its own settings and cache, with the permissions a person granted it, is
@@ -87,6 +88,9 @@ pub fn refused_to_scripts(id: &str) -> bool {
         "text.spelling.editDictionary",
         "material.library.save",
         "material.library.remove",
+        "material.source.search",
+        "material.source.preview",
+        "material.source.install",
         "document.installFont",
         "document.removeInstalledFont",
         "links.findFiles",

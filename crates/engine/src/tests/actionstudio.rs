@@ -721,6 +721,31 @@ fn a_batch_with_references_to_new_art_plays_back_on_the_selection() {
     assert_eq!(lefts, [50.0, 50.0]);
 }
 
+/// A played fill of mesh points on art whose step ran fills those points of the new mesh. When that step did not run, it
+/// fills the selected mesh, whose points keep their colors.
+#[test]
+fn a_played_fill_of_mesh_points_does_without_art_that_was_not_made() {
+    let rectangle =
+        |mark: &str| json!({ "command": "shape.rectangle", "params": { "x": 10, "y": 10, "width": 20, "height": 20, "madeArt": [mark] } });
+    let mesh = json!({ "command": "object.mesh.create", "params": { "rows": 1, "cols": 1 } });
+    let points = json!([{ "id": 0, "points": [1] }]);
+    let fill = json!({ "command": "paint.setFill",
+        "params": { "color": "#0000ff", "meshPoints": points, "pickedArt": { "/meshPoints/0/id": "rect:0/1" } } });
+    for (mark, colored, mesh_filled) in [("rect", vec![1], false), ("other", vec![], true)] {
+        // A fill also sets the color of new art, so each batch has a session of its own.
+        let mut s = session_with_doc();
+        s.replay("command.batch", &json!({ "commands": [rectangle(mark), mesh, fill] })).unwrap();
+        let st = s.active().unwrap();
+        let node = st.doc.node(st.selection.objects[0]).unwrap();
+        let NodeKind::Mesh(m) = &node.kind else { panic!("not a mesh") };
+        assert_eq!(m.points.len(), 4);
+        let blue: Vec<usize> = m.points.iter().enumerate().filter(|(_, p)| p.color.to_hex() == "#0000ff").map(|(i, _)| i).collect();
+        assert_eq!(blue, colored, "{mark}");
+        let fill = node.appearance.fill_paint().color().map(|c| c.to_hex());
+        assert_eq!(fill.as_deref() == Some("#0000ff"), mesh_filled, "{mark}: {fill:?}");
+    }
+}
+
 #[test]
 fn committed_preview_batch_with_single_rotation_records_origin_rel() {
     let mut s = session_with_doc();
@@ -919,6 +944,26 @@ fn undo_scope_does_not_coalesce_edits_to_different_objects() {
     s.execute("object.setProps", &json!({ "ids": [b], "opacity": 20.0 })).unwrap();
     s.end_undo_scope(scope, false);
     assert_eq!(commands(&mut s).len(), before + 2, "edits to different ids stay separate entries");
+}
+
+/// Two fills of different mesh points in one undo scope are two entries, and a second fill of the same point replaces
+/// the first.
+#[test]
+fn fills_of_different_mesh_points_in_one_undo_scope_are_two_steps() {
+    let mut s = session_with_doc();
+    let m = s.execute("shape.rectangle", &json!({ "x": 10, "y": 10, "width": 20, "height": 20 })).unwrap()["id"].as_u64().unwrap();
+    s.execute("object.mesh.create", &json!({ "rows": 1, "cols": 1 })).unwrap();
+    s.select_tool("mesh", ViewInfo::default()).unwrap();
+    for (second, colors, entries) in [(2, ["#0000ff", "#00ff00"], 2), (1, ["#ff00ff", "#ffff00"], 1)] {
+        let before = commands(&mut s).len();
+        let scope = s.begin_undo_scope().unwrap();
+        for (index, color) in [1, second].into_iter().zip(colors) {
+            s.set_tool_option("meshPoints", &json!([{ "id": m, "index": index }]));
+            s.execute("paint.setFill", &json!({ "color": color })).unwrap();
+        }
+        s.end_undo_scope(scope, false);
+        assert_eq!(commands(&mut s).len(), before + entries, "points 1 and {second}");
+    }
 }
 
 #[test]

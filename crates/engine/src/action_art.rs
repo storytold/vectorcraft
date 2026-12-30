@@ -24,6 +24,8 @@ use crate::{DocState, Session};
 /// objects that the step with that mark made, or to `<mark>:in:<n>/<count>` for the objects inside
 /// those.
 pub const PICKED_ART: &str = "pickedArt";
+/// The commands that paint or fade the gradient mesh points their `meshPoints` param lists, and note them for a replay.
+pub const PAINTS_MESH_POINTS: [&str; 4] = ["paint.setFill", "paint.lastColor", "paint.sampleColor", "transparency.set"];
 
 /// The params that hold one object id, and those that hold a list of them.
 const ID_KEYS: [&str; 2] = ["id", "member"];
@@ -330,6 +332,12 @@ fn names_document_art(command: &str, params: &Value) -> bool {
     !command.starts_with("history.") && params.get("sourceDocument").is_none()
 }
 
+/// Whether a replay of the command leaves out what it finds at `place` when that is not among its targets: the
+/// gradient mesh points a paint or an opacity goes to.
+fn leaves_out_unmade(command: &str, place: &str) -> bool {
+    PAINTS_MESH_POINTS.contains(&command) && place.starts_with("/meshPoints/")
+}
+
 fn single_id(params: &Value, key: &str) -> Option<(String, u64)> {
     params.get(key).and_then(Value::as_u64).map(|id| (format!("/{key}"), id))
 }
@@ -606,7 +614,11 @@ impl ActionArt {
             let places: HashSet<String> =
                 id_places(command, params).into_iter().chain(operand_places(command, params)).map(|(place, _)| place).collect();
             for (place, reference) in picked {
-                let id = self.id_of(s.active().map(document_of), reference)?;
+                let id = match self.id_of(s.active().map(document_of), reference) {
+                    // No object has the id 0, so the command leaves the entry out.
+                    Err(_) if leaves_out_unmade(command, place) && reference.as_str().and_then(parse_reference).is_some() => 0,
+                    id => id?,
+                };
                 let recorded = params.pointer_mut(place).filter(|_| places.contains(place));
                 *recorded.ok_or_else(|| format!("`{PICKED_ART}` names `{place}`, which holds no object id"))? = json!(id);
             }
