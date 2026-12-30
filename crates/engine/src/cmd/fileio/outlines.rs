@@ -152,9 +152,10 @@ impl TypeOutliner {
         let page = Use { on_page: true, ..Use::default() };
         let threads = doc.text_threads.clone();
         self.layers(doc, &threads, page);
+        let on_page = doc.layers_in_knockout_page();
         let mut layers = std::mem::take(&mut doc.layers);
         for layer in &mut layers {
-            let used = Use { hidden: !layer.visible, knocks_out: doc.page_knockout, ..page };
+            let used = Use { hidden: !layer.visible, knocks_out: on_page(layer.id), ..page };
             self.masks(doc, layer, used);
         }
         doc.layers = layers;

@@ -428,6 +428,38 @@ fn an_artboards_svg_keeps_an_instance_whose_art_is_on_it() {
     assert!(text.contains("<use"), "{text}");
 }
 
+/// A 40 pt line painted by a 20 pt round nib measures 60 pt with Use Preview Bounds. Sized to 120 pt, it
+/// measures 120 pt: the line is 100 pt long under the same nib. When strokes scale, the nib grows by the
+/// square root of the line's scale: a line 2.25 times as long, 90 pt, has a 30 pt nib.
+#[test]
+fn set_bounds_with_use_preview_bounds_sizes_the_brush_art() {
+    for (strokes, length) in [(false, 100.0), (true, 90.0)] {
+        let mut d = Document::new(400.0, 200.0);
+        let mut lib = vectorcraft_brush::library(&d);
+        let Some(vectorcraft_brush::BrushKind::Calligraphic(c)) = lib.iter_mut().find(|b| b.name == "3 pt. Round").map(|b| &mut b.kind) else {
+            panic!("the 3 pt. Round brush")
+        };
+        c.size = 20.0;
+        vectorcraft_brush::store(&mut d, &lib);
+        let mut stroke = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+        stroke.stroke_mut().unwrap().brush = Some("3 pt. Round".into());
+        let line = Node::path(d.alloc_id(), shapes::line((100.0, 100.0).into(), (140.0, 100.0).into()), stroke);
+        let (layer, id) = (d.layers[0].id, line.id);
+        d.insert(Some(layer), 0, line).unwrap();
+        let mut s = Session::new();
+        s.add_document(d, None);
+        run(&mut s, "prefs.set", json!({"key": "usePreviewBounds", "value": true}));
+        run(&mut s, "select.set", json!({"ids": [id.0]}));
+        let before = s.transform_bounds(&[id]).unwrap();
+        assert!((before.width() - 60.0).abs() < 0.2, "{before:?}");
+        run(&mut s, "object.setBounds", json!({"width": 120, "strokes": strokes}));
+        let after = s.transform_bounds(&[id]).unwrap();
+        assert!((after.width() - 120.0).abs() < 1e-3, "strokes {strokes}: {after:?}");
+        let path = s.doc().unwrap().doc.node(id).unwrap().geometric_bounds().unwrap();
+        assert!((path.width() - length).abs() < 0.5, "strokes {strokes}: {path:?}");
+    }
+}
+
 #[test]
 fn an_artboards_svg_keeps_an_instance_whose_brush_art_is_on_it() {
     // The symbol's art: a line from (0, 40) to (0, 60) with a 1 pt stroke painted by a 20 pt round

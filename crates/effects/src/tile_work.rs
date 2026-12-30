@@ -575,15 +575,15 @@ impl Measure<'_> {
     }
 
     /// Take the fills and strokes that group or layer `n` has of its own, each on the shapes of its
-    /// members ([`crate::group::member_shapes`]).
+    /// members ([`crate::group::own_paint_shapes`]).
     fn group_paint(&mut self, n: &Node) -> bool {
         let rows: Vec<&AppearanceItem> = n.appearance.items.iter().filter(|i| self.writes(i)).collect();
         if rows.is_empty() {
             return true;
         }
-        let shapes = crate::group::member_shapes(Some(self.doc), n);
+        let shapes = crate::group::own_paint_shapes(Some(self.doc), n, |i| self.writes(i));
         let bounds = crate::reshape::clip_bounds(Some(self.doc), n);
-        rows.into_iter().all(|row| crate::group::item_art(n.id, row, &shapes, bounds).is_none_or(|art| self.node(&art, true)))
+        rows.into_iter().all(|row| crate::group::item_art(n.id, row, shapes.of(row), bounds).is_none_or(|art| self.node(&art, true)))
     }
 
     /// Take the art of the inline graphics in `t` that the writer draws, placed as the type places it. A

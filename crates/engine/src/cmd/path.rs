@@ -258,10 +258,16 @@ fn remap_corner_anchors(sel: &mut Selection, id: NodeId, before: &[Vec<usize>], 
 
 /// Snap pixel-aligned path `id`, or the pixel-aligned compound path that holds it, to the pixel
 /// grid again, with `sel` following its anchors when the snap cuts its Live Corners again with a
-/// different layout ([`remap_corner_anchors`]).
-fn snap_keeping_selection(d: &mut Document, id: NodeId, sel: &mut Selection, before: Option<&[Vec<usize>]>) -> bool {
+/// different layout ([`remap_corner_anchors`]). `masks` is for all the paths of the edit.
+fn snap_keeping_selection(
+    d: &mut Document,
+    id: NodeId,
+    sel: &mut Selection,
+    before: Option<&[Vec<usize>]>,
+    masks: &mut vectorcraft_doc::TransformedMasks,
+) -> bool {
     let top = compound_or_self(d, id);
-    let snapped = d.node_mut(top).is_some_and(super::object::snap_if_aligned);
+    let snapped = d.node_mut(top).is_some_and(|n| super::object::snap_if_aligned_with(n, masks));
     if let (Some(before), Some(after)) = (before, corner_sources(d, id)) {
         remap_corner_anchors(sel, id, before, &after);
     }
@@ -1086,6 +1092,7 @@ fn transform_selected_in_frame(
     let is_translation = (c[0] - 1.0).abs() < 1e-9 && c[1].abs() < 1e-9 && c[2].abs() < 1e-9 && (c[3] - 1.0).abs() < 1e-9;
     let delta = craft_geom::Vec2::new(c[4], c[5]);
     let mut snapped = false;
+    let mut masks = vectorcraft_doc::TransformedMasks::default();
     for id in &ids {
         match sel.anchors.get(id) {
             Some(set)
@@ -1094,7 +1101,7 @@ fn transform_selected_in_frame(
                     && let Some(before) = corner_sources(doc, *id)
                     && transform_live_corner_anchors(doc, *id, set, xf, interpolate).is_some() =>
             {
-                snapped |= snap_keeping_selection(doc, *id, live_sel, Some(&before));
+                snapped |= snap_keeping_selection(doc, *id, live_sel, Some(&before), &mut masks);
             }
             Some(set) => {
                 let path = path_mut(doc, *id)?;
@@ -1112,7 +1119,7 @@ fn transform_selected_in_frame(
                 // A pixel-aligned path, or the pixel-aligned compound path that holds it, snaps
                 // to the pixel grid again after its anchors move.
                 let top = compound_or_self(doc, *id);
-                snapped |= doc.node_mut(top).is_some_and(super::object::snap_if_aligned);
+                snapped |= doc.node_mut(top).is_some_and(|n| super::object::snap_if_aligned_with(n, &mut masks));
             }
             None => {
                 let frame = motion.frames.get(id).copied().unwrap_or(Affine::IDENTITY);
@@ -1120,9 +1127,9 @@ fn transform_selected_in_frame(
                     if let Some(placement) = motion.corners.get(id) {
                         n.start_corner_axes(*placement, Some((xf, sc.repeater_extent)));
                     }
-                    snapped |= super::object::transform_node_in_frame(n, xf, motion.canvas, frame, sc, true);
+                    snapped |= super::object::transform_node_in_frame(n, xf, motion.canvas, frame, sc, true, &mut masks);
                 }
-                snapped |= super::object::keep_compound_aligned_drawn(doc, *id, sc, frame);
+                snapped |= super::object::keep_compound_aligned_drawn(doc, *id, sc, frame, &mut masks);
             }
         }
     }
@@ -2053,7 +2060,7 @@ fn move_anchor(s: &mut Session, p: &Value) -> Result<Value> {
             }
             // A pixel-aligned path, or the pixel-aligned compound path that holds it, snaps to the
             // pixel grid again, and the selection follows a path whose corners were cut again.
-            snap_keeping_selection(d, id, sel, kept.and(before.as_deref()));
+            snap_keeping_selection(d, id, sel, kept.and(before.as_deref()), &mut vectorcraft_doc::TransformedMasks::default());
             Ok(())
         },
         |_| Some(id),

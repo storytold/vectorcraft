@@ -854,6 +854,20 @@ pub fn walk_with_masks<'a>(n: &'a Node, f: &mut dyn FnMut(&'a Node)) {
     }
 }
 
+/// [`walk_with_masks`], with the art of an opacity mask that objects share visited once. `seen` holds the masks
+/// visited, for one walk over trees that all stay in memory.
+pub fn walk_with_masks_once<'a>(n: &'a Node, seen: &mut HashSet<*const Node>, f: &mut dyn FnMut(&'a Node)) {
+    f(n);
+    if let Some(mask) = n.extras().mask.as_deref()
+        && seen.insert(Arc::as_ptr(&mask.art))
+    {
+        walk_with_masks_once(&mask.art, seen, f);
+    }
+    for c in n.children().into_iter().flatten() {
+        walk_with_masks_once(c, seen, f);
+    }
+}
+
 /// [`Document::map_solid_paints`] for art a document keeps outside its trees, such as the art of a
 /// brush: `f` applied to the linkable colors of `n` and its subtree (opacity masks included). Only
 /// the nodes holding a changed paint are copied. Returns the number of changed paints.
@@ -909,7 +923,21 @@ mod tests {
     use vectorcraft_color::SwatchGroup;
 
     use super::*;
-    use crate::Appearance;
+    use crate::{Appearance, OpacityMask};
+
+    /// The art of a mask that objects share is visited once, also when it is nested in another shared mask.
+    #[test]
+    fn a_shared_opacity_mask_is_visited_once() {
+        let masked = |id: u64, mask: &OpacityMask| Arc::new(Node::group(NodeId(id), vec![]).with_mask(Some(Box::new(mask.clone()))));
+        let inner = OpacityMask::new(Node::group(NodeId(1), vec![]), true);
+        let outer = OpacityMask::new(Node::group(NodeId(2), vec![masked(3, &inner), masked(4, &inner)]), true);
+        let (mut seen, mut visited) = (HashSet::new(), vec![]);
+        let roots = [masked(5, &outer), masked(6, &outer)];
+        for root in &roots {
+            walk_with_masks_once(root, &mut seen, &mut |n| visited.push(n.id.0));
+        }
+        assert_eq!(visited, [5, 2, 3, 1, 4, 6]);
+    }
 
     #[test]
     fn pattern_overrides_count_only_in_art_that_can_draw() {

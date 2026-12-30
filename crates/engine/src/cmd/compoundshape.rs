@@ -13,7 +13,9 @@ use vectorcraft_doc::{Document, Node, NodeId, NodeKind, ShapeMode};
 use vectorcraft_render::effects;
 
 use super::edit::{roots_in_paint_order, selected_roots};
+use super::intertwine::fit_freed_wraps;
 use super::pathops::{Style, has_points, pf_leaves, shape_node, style_of, with_trim_param};
+use super::textwrap_results::{note_dropped, warn_dropped, with_dropped};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_multi};
 
 const MODE_NAMES: [&str; 4] = ["add", "subtract", "intersect", "exclude"];
@@ -56,7 +58,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Expand Compound Shape",
             ["Window", "Pathfinder"],
             None,
-            "{ids?: [id…] (selected first; default: the selection), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} the selected compound shapes (and those holding the selected objects) become the path, or compound path, of the area they draw, painted as they are, selected → {ids, warning?: a stroke outline was too complex to trim}",
+            "{ids?: [id…] (selected first; default: the selection), trimInnerStrokeLobes?: bool (default: the General preference; the value used joins the journal entry)} the selected compound shapes (and those holding the selected objects) become the path, or compound path, of the area they draw, painted as they are, selected → {ids, warning?: a stroke outline was too complex to trim, or an area lost text wrap options because wrapping text around it would take too much work, warningDetails?: with lost options, the same warnings as separate strings}",
             has_compound_shape,
             expand
         ),
@@ -344,7 +346,8 @@ fn expand_shapes(s: &mut Session) -> Result<Value> {
     if shapes.is_empty() {
         return Err(bad("object.compoundShape.expand", "select a compound shape"));
     }
-    let ids = s.edit(LABEL, |d, sel| {
+    let expand = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| -> Result<Vec<NodeId>> {
+        let before = d.clone();
         let (mut items, mut made) = (vec![], vec![]);
         for id in &shapes {
             let shape = d.node(*id).cloned().ok_or(EngineError::NoNode(*id))?;
@@ -361,13 +364,17 @@ fn expand_shapes(s: &mut Session) -> Result<Value> {
             appearance.contents_index = None;
             n.appearance = appearance.into();
             (n.opacity, n.blend, n.name) = (shape.opacity, shape.blend, shape.name.clone());
-            n.take_shared_text_wrap(&[&shape]);
+            note_dropped(n.take_shared_text_wrap(&[&shape]));
             made.push(n.id);
             items.push((*id, vec![n]));
         }
         d.insert_beside(items, true)?;
+        fit_freed_wraps(&before, d, made.iter().copied())?;
         sel.set(made.iter().copied());
         Ok(made)
-    })?;
-    Ok(ids_json(&ids))
+    };
+    let (ids, wrap_dropped) = with_dropped(|| s.edit(LABEL, expand))?;
+    let mut reply = ids_json(&ids);
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }

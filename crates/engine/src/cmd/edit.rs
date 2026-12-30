@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RulerMode, Selection, SymbolBoxes, Unit};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RulerMode, Selection, SymbolBoxes, TransformedMasks, Unit};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 use vectorcraft_tools::meshedit::EditPoints;
 
@@ -755,7 +755,7 @@ fn undo_group_end(s: &mut Session, p: &Value) -> Result<Value> {
 /// document. A preview that Real-time Drawing off left unapplied is applied first, as the tool's own
 /// commit applies it; when it fails, the interaction is canceled. The applied preview's warning
 /// goes to the running command's result or the tool's status messages, as the tool's own commit
-/// reports it ([`Session::note_settled_warning`]). A dialog's live preview is canceled instead:
+/// reports it ([`Session::note_settled_preview_warnings`]). A dialog's live preview is canceled instead:
 /// only the dialog's OK keeps its values. So is a gesture with a plug-in's tool, which only its
 /// release keeps. Commands that ran on the preview, such as Copy, stay in the journal for their
 /// effects outside the document.
@@ -781,9 +781,7 @@ pub(crate) fn settle_interaction(s: &mut Session) -> Result<()> {
                 if by_tool {
                     s.mark_pen_endpoint(&cmd);
                 }
-                if let Some(w) = v.get("warning").and_then(Value::as_str) {
-                    s.note_settled_warning(w);
-                }
+                s.note_settled_preview_warnings(&v);
                 s.commit_interaction()
             }
             Err(_) => s.cancel_interaction(),
@@ -2395,8 +2393,9 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         }
         limit_pasted(d, clip, placed.keys().copied().flatten(), &mut new_ids, &mut imported.warnings)?;
         super::intertwine::check_placed(d, &new_ids, mode.label())?;
+        let mut masks = TransformedMasks::default();
         for id in &new_ids {
-            super::object::keep_compound_aligned(d, *id, vectorcraft_doc::Scaling::default());
+            super::object::keep_compound_aligned(d, *id, vectorcraft_doc::Scaling::default(), &mut masks);
         }
         // A pasted graph whose design the document has under the same name draws with the document's,
         // as those in the art of the symbols the paste added do already. The pasted instances'

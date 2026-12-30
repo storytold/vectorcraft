@@ -421,9 +421,13 @@ pub fn files_shown_unbaked() -> u64 {
     UNBAKED.get()
 }
 
+pub(crate) fn set_files_shown_unbaked(count: u64) {
+    UNBAKED.set(count);
+}
+
 /// The result of `attempt`. When it fails, what it spent of the limits around it, and the warnings it
 /// gave, are taken back.
-fn undoing<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
+pub(crate) fn undoing<T, E>(attempt: impl FnOnce() -> Result<T, E>) -> Result<T, E> {
     let before = UNBAKED.get();
     let spent = crate::bake::Spent::now();
     let inlines = crate::reshape::inline_counts();
@@ -547,7 +551,7 @@ pub(crate) fn expand_live_taking(n: &Node, take: &dyn Fn(&Node, bool) -> bool) -
                 NodeKind::Path { clipping: false, guide: false, .. } | NodeKind::Compound { .. } | NodeKind::Image(_) | NodeKind::Mesh(_)
             ) || crate::has_solid(n)
                 || crate::has_revolve(n)
-                || crate::bake::bakes_container(n)
+                || crate::bake::bakes_container(None, n)
         };
         let clips = |n: &Node| match n.kind {
             NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. } => true,

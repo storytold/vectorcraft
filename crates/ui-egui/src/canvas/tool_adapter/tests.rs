@@ -32,6 +32,16 @@ fn a_pointer_event_carries_the_document_point_and_pressure() {
     }
 }
 
+/// The status bar keeps a tool edit's warnings apart, so it can translate each one by itself.
+#[test]
+fn a_tool_edits_warnings_stay_apart_in_the_status_bar() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    let warnings = ["First warning", "Second warning"].map(String::from);
+    apply_requests(&mut app, Ok(vec![vectorcraft_engine::UiRequest::Warnings(warnings.to_vec())]));
+    assert_eq!(app.ui.status, "First warning; Second warning");
+    assert_eq!(app.status_parts(), warnings);
+}
+
 /// A pick that consumed a press is not a click of the run: pick, then a single, then a double.
 #[test]
 fn a_consumed_pick_does_not_count_toward_the_click_run() {

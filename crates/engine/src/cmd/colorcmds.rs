@@ -1464,8 +1464,8 @@ pub struct Backdrop {
     written: [u8; 3],
     /// The paper under sampled art; a given background instead uses each cell’s background.
     paper: Option<Planes>,
-    /// The color and amount a fill stains the picked object of a dynamic symbol instance with.
-    stain: Option<(Color, f32)>,
+    /// The solid paint and amount a fill stains the picked object of a dynamic symbol instance with.
+    stain: Option<(Paint, f32)>,
     /// The live color adjustments the measured color is drawn through, one per level, innermost
     /// first.
     adjust: Vec<effects::ColorMap>,
@@ -1637,12 +1637,13 @@ impl Backdrop {
     /// [`Backdrop::drawn_color`] for `c` linked to swatch `link` at a tint, as the paint holds it:
     /// each level's adjustments recolor it with its link ([`effects::ColorMap::apply_link`]).
     fn drawn_linked(&self, c: &Color, link: Option<&(String, f32)>) -> Color {
-        let mut c = match self.stain {
-            Some((stain, amount)) => c.lerp(&stain, amount),
-            None => *c,
-        };
-        let link = link.filter(|_| self.stain.is_none());
-        let (mut name, mut tint) = link.map_or((None, 1.0), |(n, t)| (Some(n.clone()), *t));
+        let (mut c, (mut name, mut tint)) = (*c, link.map_or((None, 1.0), |(n, t)| (Some(n.clone()), *t)));
+        if let Some((stain, amount)) = &self.stain {
+            let paint = Paint::Solid { color: c, swatch: name.clone(), tint };
+            if let Paint::Solid { color, swatch, tint: shown } = vectorcraft_doc::symbol_overrides::stained_paint(&paint, stain, *amount) {
+                (c, name, tint) = (color, swatch, shown);
+            }
+        }
         for map in &self.adjust {
             map.apply_link(&mut c, &mut name, &mut tint, &|n| self.spots.get(n).copied());
         }
@@ -2537,11 +2538,11 @@ fn colorize_coverage(s: &Session, n: &Node) -> std::result::Result<f32, String> 
     Ok((sum / (px.len() as f64 * 255.0)) as f32)
 }
 
-/// The color and amount a fill stains the picked object of a dynamic symbol instance with
-/// (`symbol_overrides::instance_art` mixes the art's solid paints towards the instance's fill), when
+/// The solid paint and amount a fill stains the picked object of a dynamic symbol instance with
+/// (`symbol_overrides::stained_paint` mixes the art's solid paints towards the instance's fill), when
 /// such an object is picked and its proxy shows a solid color. For a pick (`pick`), a proxy of None
 /// or a pattern counts too, as the pick puts a solid color in its place.
-fn stain_of(s: &Session, pick: bool) -> Option<(Color, f32)> {
+fn stain_of(s: &Session, pick: bool) -> Option<(Paint, f32)> {
     let (fill, stroke) = s.proxy_paints();
     match if s.fill_active { fill } else { stroke } {
         Paint::Solid { .. } => {}
@@ -2551,7 +2552,9 @@ fn stain_of(s: &Session, pick: bool) -> Option<(Color, f32)> {
     let st = s.active()?;
     let sp = st.selection.symbol_part.as_ref()?;
     st.selected_symbol_part()?;
-    vectorcraft_doc::symbol_overrides::stain(st.doc.node(sp.instance)?).map(|(c, amount)| (c, amount.clamp(0.0, 1.0)))
+    let instance = st.doc.node(sp.instance)?;
+    let (_, amount) = vectorcraft_doc::symbol_overrides::stain(instance)?;
+    Some((instance.appearance.fill_paint(), amount.clamp(0.0, 1.0)))
 }
 
 /// The objects that draw the proxy's object `id` ([`Level`]), outermost first: its groups and
@@ -3237,6 +3240,7 @@ fn exclude_hidden_effect_sources(original: &Document, copy: &mut Option<Document
             doc.layers[i] = n;
         }
         for (i, n) in symbols {
+            // test-lint: allow lost-symbol-size an object that is excluded or at 0% opacity keeps its box
             doc.symbols[i].art = n;
         }
     }

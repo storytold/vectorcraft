@@ -442,6 +442,11 @@ pub(crate) fn bristle_reach(b: &Bristle, weight: f64, stroke: &StrokeLayer) -> f
     size * (0.5 + wobble * 0.08) * spread + thick * 1.2 / 2.0 * wide
 }
 
+/// How many strands [`bristle`] draws along each part of the path.
+pub(crate) fn strands(b: &Bristle) -> usize {
+    (3.0 + b.density.clamp(1.0, 100.0) / 100.0 * 13.0).round() as usize
+}
+
 pub(crate) fn bristle(b: &Bristle, bp: &BezPath, weight: f64, stroke: &StrokeLayer, rng: &mut Rng, scale: f64) -> Vec<Node> {
     let stored = tolerance(b.size.max(0.1) * weight);
     if scale > 1.0 {
@@ -465,7 +470,7 @@ fn bristle_outline(
     (sampling, mut anchors): (Sampling, usize),
 ) -> Option<Vec<Node>> {
     let size = b.size.max(0.1) * weight;
-    let strands = (3.0 + b.density.clamp(1.0, 100.0) / 100.0 * 13.0).round() as usize;
+    let strands = strands(b);
     let thick = (size * b.thickness.clamp(1.0, 100.0) / 100.0 * 0.45).max(0.15);
     let flat = matches!(
         b.shape,

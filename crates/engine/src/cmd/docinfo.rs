@@ -184,11 +184,10 @@ fn font_use(used: &super::fonts::UsedFont, uses: usize) -> (Value, (String, Stri
     (json!({ "font": label, "type": kind, "uses": uses }), (label, format!("{name}; {count}")))
 }
 
-/// Counts text object `t` once for each font its runs are drawn in, a composite font's parts in
-/// place of its name ([`super::fonts::run_fonts`]).
+/// Counts text object `t` once for each font its runs and Ruby readings are drawn in, a composite
+/// font's parts in place of its name ([`super::fonts::type_fonts`]).
 fn count_fonts(fonts: &mut BTreeMap<super::fonts::UsedFont, usize>, t: &vectorcraft_doc::TextObject) {
-    let own: BTreeSet<super::fonts::UsedFont> = t.runs.iter().flat_map(super::fonts::run_fonts).collect();
-    for font in own {
+    for font in super::fonts::type_fonts(t) {
         *fonts.entry(font).or_default() += 1;
     }
 }
@@ -1106,6 +1105,7 @@ fn pixel_perfect(s: &mut Session, p: &Value) -> Result<Value> {
     ids.retain(|id| seen.insert(*id));
     let n = ids.len();
     s.edit_with_mesh_transforms("Make Pixel Perfect", |d, _, record| {
+        let mut masks = vectorcraft_doc::TransformedMasks::default();
         for id in &ids {
             let Some(node) = d.node_mut(*id) else { continue };
             // Whole-pixel stroke weights; odd ones centre on half pixels.
@@ -1120,7 +1120,7 @@ fn pixel_perfect(s: &mut Session, p: &Value) -> Result<Value> {
             }
             if let Some(b) = node.geometric_bounds() {
                 let xf = snap_xf(b, odd);
-                node.transform(xf, false);
+                node.transform_with(xf, false, &mut masks);
                 record(*id, xf, Default::default());
             }
         }

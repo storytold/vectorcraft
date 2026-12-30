@@ -972,6 +972,8 @@ pub(super) struct Place {
     /// The file's bytes, when the data includes them between `%%BeginDocument:` and
     /// `%%EndDocument` (at most [`MAX_PLACED_DOCUMENT`]).
     pub(super) document: Option<Vec<u8>>,
+    /// The data includes the file's bytes, also when they are too many for `document`.
+    pub(super) included: bool,
     /// The data names the file for its page to include (`%%IncludeFile:`).
     pub(super) named: bool,
     /// It is a raster file (`%%FileType: 1`), whose matrix takes its rows from a space with y down.
@@ -980,8 +982,8 @@ pub(super) struct Place {
     pub(super) ticked: bool,
     /// It began on a `%_` line, in a hidden object or on a layer that doesn't show.
     pub(super) hidden: bool,
-    /// What it holds can't be read: operands of another shape, a second `` ` ``, or a document
-    /// included in it that doesn't end.
+    /// What it holds can't be read: operands of another shape, a second `` ` ``, a second nonempty
+    /// included document body, or an included document that doesn't end.
     pub(super) broken: bool,
 }
 
@@ -1040,14 +1042,14 @@ pub struct PlacedPage {
     pub size: (f64, f64),
 }
 
-/// An included EPS whose linked preview becomes a placed document after variable binding.
+/// An included EPS whose linked preview becomes a placed document once it is settled where placed files go.
 #[derive(Debug)]
 pub struct PlacedEps {
     /// The linked image.
     pub id: NodeId,
-    /// The document that replaces the image unless an image variable binds it.
+    /// The document that replaces the image.
     pub placed: vectorcraft_doc::PlacedDocument,
-    /// The EPS bytes stored under the placed document's key only when it replaces the image.
+    /// The EPS bytes stored under the placed document's key when it replaces the image.
     pub blob: vectorcraft_doc::ImageBlob,
 }
 
@@ -1061,6 +1063,10 @@ pub(super) const EPS_MIME: &str = "application/postscript";
 /// What the open result says of placed files: they show the preview the file keeps of them.
 pub const LINKED_PREVIEWS: &str =
     "linked pictures show the low-resolution preview saved in the file until their files are found: relink them in the Links panel";
+
+/// What the open result says of placed files whose bytes the data includes and that come in as linked
+/// previews or placeholders without them. The note stays when the linked files are found.
+pub const PLACED_COPIES_LEFT_OUT: &str = "copies of placed files saved in the file are left out: only links to those files are kept";
 
 /// What the open result says of placed files the file's page has the pixels of: they show those.
 pub const LINKED_PAGE_PICTURES: &str =
@@ -1142,6 +1148,11 @@ pub(crate) const TYPE_STYLE_UNREAD: &str = "type whose appearance couldn't be ke
 /// the effects that aren't read, or without the style where more of it isn't.
 pub(crate) const APPEARANCE_LEFT_OUT: &str =
     "effects, fills or strokes that VectorCraft can't read and the file has no drawing of were left out of their objects";
+
+/// The note for definitions of symbols, patterns and brush art left out because the file has more of them
+/// ([`MAX_SYMBOLS`], [`MAX_PATTERNS`], [`crate::import::ai::brush::MAX_BRUSH_ART`]) or more objects
+/// ([`NodeRoom`]) than are read.
+pub(crate) const DEFINITIONS_LEFT_OUT: &str = "symbols, patterns and brush art past VectorCraft's limits were left out";
 
 /// The note for an instance of a dynamic symbol with a change of its own that isn't read
 /// ([`super::dynamic`]).

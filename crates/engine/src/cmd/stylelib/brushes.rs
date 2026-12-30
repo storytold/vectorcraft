@@ -10,7 +10,7 @@ use vectorcraft_brush::{self as brush, Brush, BrushKind};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::style_libs::{art_brushes, unlink_art_with_inks};
 use vectorcraft_doc::swatches::{graph_paints, node_paints, walk_with_masks};
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, GraphicStyle, Node, NodeKind, StyleLibrary};
+use vectorcraft_doc::{Appearance, AppearanceItem, ChangedMasks, Document, GraphicStyle, Node, NodeKind, StyleLibrary};
 
 use super::clipping_paths_on_top;
 use crate::cmd::brushsym::referenced_brush_names;
@@ -263,8 +263,9 @@ impl Brushes {
             })
             .collect();
         if !renamed.is_empty() {
+            let mut masks = ChangedMasks::default();
             for n in art {
-                if let Some(rewritten) = rename_strokes(n, &renamed) {
+                if let Some(rewritten) = rename_strokes(n, &renamed, &mut masks) {
                     *n = rewritten;
                 }
             }
@@ -327,8 +328,9 @@ pub(super) fn tile_key(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
     }
     let mut art = art.to_vec();
     if !renamed.is_empty() {
+        let mut masks = ChangedMasks::default();
         for n in &mut art {
-            if let Some(rewritten) = rename_strokes(n, &renamed) {
+            if let Some(rewritten) = rename_strokes(n, &renamed, &mut masks) {
                 *n = rewritten;
             }
         }
@@ -337,11 +339,12 @@ pub(super) fn tile_key(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
 }
 
 /// Rewrite brush names in the node's strokes, including type paths, Shaper looks, mask art and children.
-/// Return a copy only when the node or a descendant has a renamed stroke.
-fn rename_strokes(n: &Arc<Node>, renamed: &HashMap<String, String>) -> Option<Arc<Node>> {
+/// Return a copy only when the node or a descendant has a renamed stroke. `masks` is for all the trees
+/// renamed with the same `renamed`.
+fn rename_strokes(n: &Arc<Node>, renamed: &HashMap<String, String>, masks: &mut ChangedMasks) -> Option<Arc<Node>> {
     let mut out = None;
     if let Some(mask) = n.extras().mask.as_deref()
-        && let Some(art) = rename_strokes(&mask.art, renamed)
+        && let Some(art) = masks.changed(&mask.art, |art, masks| rename_strokes(art, renamed, masks))
     {
         let copy = Arc::make_mut(out.get_or_insert_with(|| Arc::clone(n)));
         if let Some(mask) = copy.extras_if_any().and_then(|e| e.mask.as_deref_mut()) {
@@ -349,7 +352,7 @@ fn rename_strokes(n: &Arc<Node>, renamed: &HashMap<String, String>) -> Option<Ar
         }
     }
     for (i, child) in n.children().into_iter().flatten().enumerate() {
-        if let Some(child) = rename_strokes(child, renamed) {
+        if let Some(child) = rename_strokes(child, renamed, masks) {
             let copy = Arc::make_mut(out.get_or_insert_with(|| Arc::clone(n)));
             if let Some(slot) = copy.children_mut().and_then(|children| children.get_mut(i)) {
                 *slot = child;

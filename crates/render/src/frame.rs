@@ -142,9 +142,13 @@ pub(crate) type ArtInTypeGrid = (usize, [u64; 4], [i64; 2]);
 /// Rasterize effect of their own.
 pub(crate) type MemberGrids = std::collections::HashMap<ArtInTypeGrid, (Affine, AntiAlias)>;
 
-/// Type (kept alive), the type that its Rasterize image is made of, the places that Transform effects
-/// put the image in, and the view and edge smoothing that draws its letters.
-pub(crate) type PlacedType = (Arc<Node>, Arc<Node>, Arc<[Affine]>, (Affine, AntiAlias));
+/// Each view and edge smoothing that draws the letters of a placed Rasterize image, and the places it
+/// draws them in ([`crate::Renderer::placed_type_grids`]).
+pub(crate) type PlacedGrids = Vec<((Affine, AntiAlias), Vec<Affine>)>;
+
+/// Type (kept alive), the type that its Rasterize image is made of, and the places that Transform effects
+/// put the image in.
+pub(crate) type PlacedType = (Arc<Node>, Arc<Node>, PlacedGrids);
 
 /// What draws the type of the members of a group on pixels of its own.
 #[derive(Default)]
@@ -232,8 +236,8 @@ impl InlineSizes {
 pub(crate) type ClipPaintEntry = (Arc<Node>, Option<Arc<Node>>, Option<Arc<Node>>, Option<Arc<Node>>);
 
 /// A layer (kept alive) whose evaluated art was measured, the painted boxes of each piece in that art,
-/// and the brush art the measure made.
-pub(crate) type PiecesEntry = (Arc<Node>, Arc<[Vec<Rect>]>, crate::fx::LiveBrushes);
+/// and what the measure took from the counts of brush art.
+pub(crate) type PiecesEntry = (Arc<Node>, Arc<[Vec<Rect>]>, (crate::fx::LiveBrushes, Option<crate::encode::BrushesTaken>));
 
 /// An object with effects (kept alive), the art drawn for it ([`Renderer::fx_art`]), and, when that
 /// art can be made from evaluated live objects (`fx::evaluates_live`) or from type, symbol art or
@@ -269,9 +273,39 @@ pub(crate) struct PlacedEntry {
     /// placed by the transform alone ([`Renderer::placed_art`]). An entry is used only by the
     /// function that made it.
     pub(crate) slice: Option<PlacedSlice>,
-    /// The stain of the instance before the visible plates changed it, which brushed strokes in the
-    /// art keep: two stains can look the same on a plate.
-    pub(crate) plate_stain: Option<Paint>,
+    /// The paints that stain the art ([`StainPaints::of`]), which a full stain gives it with their
+    /// swatches.
+    pub(crate) stains: StainPaints<Paint>,
+}
+
+/// The paints that a symbol instance stains its art with. Stains of one color can link to different
+/// swatches, and two stains can look the same on a plate.
+#[derive(Clone, PartialEq)]
+pub(crate) struct StainPaints<P> {
+    /// The instance's fill.
+    own: Option<P>,
+    /// Its fill before the visible plates changed it, which brushed strokes in the art keep.
+    before_plates: Option<P>,
+}
+
+impl<'a> StainPaints<&'a Paint> {
+    /// The paints that `inst` stains its art with, none for art without an instance.
+    pub(crate) fn of(inst: Option<&'a Node>) -> Self {
+        Self {
+            own: inst.and_then(|i| vectorcraft_brush::stain(i).and(i.appearance.fill())).map(|fill| &fill.paint),
+            before_plates: inst.and_then(|i| i.extras().plate_stain.as_deref()),
+        }
+    }
+
+    pub(crate) fn cloned(&self) -> StainPaints<Paint> {
+        StainPaints { own: self.own.cloned(), before_plates: self.before_plates.cloned() }
+    }
+}
+
+impl StainPaints<Paint> {
+    pub(crate) fn as_ref(&self) -> StainPaints<&Paint> {
+        StainPaints { own: self.own.as_ref(), before_plates: self.before_plates.as_ref() }
+    }
 }
 
 /// What symbol art kept by [`Renderer::sliced_art`] was placed with.

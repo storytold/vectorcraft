@@ -1288,6 +1288,39 @@ fn a_clipping_path_with_its_own_options_wraps_by_the_overlap() {
     }
 }
 
+/// A clipping path that clips to where its members overlap is one for as long as its group clips, on its
+/// own and as part of its clip group.
+#[test]
+fn a_clipping_path_counts_as_an_overlap_while_its_group_clips() {
+    let members = vec![clip_member(101, Rect::new(60.0, 40.0, 80.0, 60.0)), clip_member(102, Rect::new(70.0, 45.0, 90.0, 65.0))];
+    let mask = overlapping_mask(members);
+    let id = mask.id;
+    let (mut d, _, holder) = mask_with_options(mask, false, 0);
+    let counted = |d: &crate::Document| [id, holder, crate::NodeId(101)].map(|id| overlap_masks_in(d, d.node(id).unwrap()));
+    assert_eq!(counted(&d), [1, 1, 0]);
+    d.node_mut(holder).unwrap().set_clips(false);
+    assert_eq!(counted(&d), [0; 3]);
+}
+
+/// A clipping path with a group in it that clips to where its members overlap counts as one too, and only
+/// while it clips. A clip group in it that has such a clipping path counts by itself, before and after.
+#[test]
+fn a_clipping_path_counts_as_an_overlap_for_a_group_in_it() {
+    use std::sync::Arc;
+
+    let members = || vec![clip_member(101, Rect::new(60.0, 40.0, 80.0, 60.0)), clip_member(102, Rect::new(70.0, 45.0, 90.0, 65.0))];
+    let cases = [("group", overlapping_mask(members()), [1, 1, 0], [0; 3]), ("clip group", clipped_by_overlap(110, members()), [1, 2, 0], [1, 1, 0])];
+    for (case, inner, clipping, released) in cases {
+        let mask = crate::Node::group(crate::NodeId(120), vec![Arc::new(inner)]);
+        let id = mask.id;
+        let (mut d, _, holder) = mask_with_options(mask, false, 0);
+        let counted = |d: &crate::Document| [id, holder, crate::NodeId(101)].map(|id| overlap_masks_in(d, d.node(id).unwrap()));
+        assert_eq!(counted(&d), clipping, "{case}");
+        d.node_mut(holder).unwrap().set_clips(false);
+        assert_eq!(counted(&d), released, "{case}: released");
+    }
+}
+
 /// A clipping path whose members share no area hides the art of its clip group, and its own Text
 /// Wrap options keep no text away.
 #[test]
@@ -1397,6 +1430,29 @@ fn the_overlap_text_wraps_around_follows_the_shapes_of_each_member() {
     let clip = clipped_by_overlap(110, vec![compound(craft_geom::FillRule::NonZero)]);
     assert_wraps_by(&clip, Rect::new(0.0, 0.0, 40.0, 40.0), "no hole");
     assert_eq!(wrap_outline(&clip).subpaths.len(), 1);
+}
+
+/// A member that holds an overlap beside another shape counts by that overlap and the shape, not by all
+/// of the shapes. An overlap in it whose members lie apart adds nothing, and without another shape text
+/// wraps around nothing.
+#[test]
+fn an_overlap_beside_a_shape_in_a_member_counts_by_itself() {
+    use crate::{Node, NodeId};
+    use std::sync::Arc;
+
+    let square = |id: u64, x: f64| clip_member(id, Rect::new(x, 0.0, x + 20.0, 20.0));
+    let wide = || clip_member(120, Rect::new(0.0, 0.0, 200.0, 10.0));
+    let holder = |members: Vec<Node>| Node::group(NodeId(100), members.into_iter().map(Arc::new).collect());
+    let (over, apart) = (|| vec![square(101, 0.0), square(102, 10.0)], || vec![square(101, 0.0), square(102, 30.0)]);
+    for clip_group in [false, true] {
+        let inner = |members: Vec<Node>| if clip_group { clipped_by_overlap(140, members) } else { overlapping_mask(members) };
+        let clip = |members: Vec<Node>| clipped_by_overlap(130, vec![holder(members), wide()]);
+        let case = |what: &str| format!("{what}, in a clip group: {clip_group}");
+        let beside = clip(vec![inner(over()), square(103, 50.0)]);
+        assert_wraps_by_part(&beside, Rect::new(10.0, 0.0, 70.0, 10.0), 300.0, &case("beside a square"));
+        assert_wraps_by(&clip(vec![inner(apart()), square(103, 50.0)]), Rect::new(50.0, 0.0, 70.0, 10.0), &case("apart beside a square"));
+        assert_eq!(wrap_outline(&clip(vec![inner(apart())])).subpaths.len(), 0, "{}", case("apart"));
+    }
 }
 
 /// `count` rectangles as one path: `r` and copies of it, each two units further along `axis`.
