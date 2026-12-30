@@ -386,12 +386,14 @@ impl Document {
     /// measured by what they paint there. An instance whose own paint draws along a clipping path in an
     /// object that is hidden for the others shows a copy of the symbol that keeps the object
     /// ([`ArtlessObjects::show_copies_with_hidden_objects`]). An instance in a blend, envelope or
-    /// repeat keeps the art that places it ([`Self::with_placing_art_of`]).
+    /// repeat keeps the art that places it ([`Self::with_placing_art_of`]), and the inline graphics in
+    /// type keep the sizes that lay out the type ([`Self::keep_inline_sizes_of`]).
     pub fn measuring_without_template_layers(&self) -> Document {
         // Emptied further, so that both have the same symbols.
         let drawn = self.without_template_sublayers();
         let bare = drawn.without_template_layers();
         let mut d = Document::clone(&drawn);
+        d.keep_inline_sizes_of(&drawn);
         d.layers.clone_from(&bare.layers);
         bare.empty_artless_objects(&mut d.layers);
         let (symbols, mut known) = (bare.symbol_boxes(), HashMap::new());

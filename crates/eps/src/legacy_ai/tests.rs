@@ -5654,6 +5654,36 @@ fn an_opacity_override_keeps_a_symbol_members_paint() {
     assert!(painted);
 }
 
+/// Type with an effect is laid out by all of the art of a symbol in it, also when the file leaves out
+/// the hidden objects of that symbol.
+#[test]
+fn hidden_objects_left_out_do_not_move_the_type_after_an_inline_graphic() {
+    let width = |wide: bool, hidden: HiddenObjects| {
+        let mut doc = Document::new(400.0, 100.0);
+        let mut art = vec![Arc::new(shape(&mut doc, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), red(), Paint::None))];
+        if wide {
+            let mut far = shape(&mut doc, shapes::rectangle(Rect::new(50.0, 0.0, 60.0, 10.0)), red(), Paint::None);
+            far.visible = false;
+            art.push(Arc::new(far));
+        }
+        let art = Arc::new(Node::group(doc.alloc_id(), art));
+        doc.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Mark".into(), art });
+        let style = vectorcraft_doc::CharStyle { size: 20.0, fill: red(), ..Default::default() };
+        let mut t = vectorcraft_doc::TextObject::point(Point::new(20.0, 50.0), "O", style.clone());
+        t.runs.push(vectorcraft_doc::TextRun::inline(vectorcraft_doc::InlineArt::new("Mark"), style.clone()));
+        t.runs.push(vectorcraft_doc::TextRun::new("O", style));
+        let mut text = Node::new(doc.alloc_id(), NodeKind::Text(Box::new(t)));
+        text.appearance.effects.push(effect("distort.transform", serde_json::json!({"moveH": 5})));
+        doc.insert(doc.default_layer(), 0, text).unwrap();
+        doc.resolve_inline_art();
+        let baked = bake_written(&doc, hidden).doc.unwrap();
+        baked.layers[0].visual_bounds().unwrap().width()
+    };
+    let shown = width(true, HiddenObjects::Layer);
+    assert!(shown > width(false, HiddenObjects::Layer) + 1.0, "the hidden object widens the graphic: {shown}");
+    assert!((width(true, HiddenObjects::Omit) - shown).abs() < 1e-6);
+}
+
 /// A distorted Repeater in a group whose clipping path has no outline is not in the file, so it takes
 /// nothing from what the shown one may generate. With a clipping path that has one, it does.
 #[test]

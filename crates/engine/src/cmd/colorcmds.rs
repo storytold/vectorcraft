@@ -3240,6 +3240,7 @@ fn exclude_hidden_effect_sources(original: &Document, copy: &mut Option<Document
             doc.layers[i] = n;
         }
         for (i, n) in symbols {
+            // test-lint: allow lost-symbol-size an object that is excluded or at 0% opacity keeps its box
             doc.symbols[i].art = n;
         }
     }

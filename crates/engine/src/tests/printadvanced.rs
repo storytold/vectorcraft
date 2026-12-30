@@ -1779,11 +1779,14 @@ fn simulated_character_outlines_keep_the_stroke_of_warped_clipping_type() {
         let near = |a: f64, b: f64| (a - b).abs() < 0.05;
         assert!(near(printed.x0, drawn.x0) && near(printed.x1, drawn.x1), "{width} pt: {printed:?}, want {drawn:?}");
         assert!(near(printed.y0, drawn.y0) && near(printed.y1, drawn.y1), "{width} pt: {printed:?}, want {drawn:?}");
-        // The effect on the instance's fill moves art 3 pt to the right. What clipping type paints takes
-        // no effect of the instance, so the letters' fill paints the whole region where it is.
-        let fill = moved_box(&doc, &members(&doc.layers[0])[1]);
+        // The letters' fill paints the whole region where it is: it takes no effects of the instance's fill.
+        // The art that the letters clip does, which moves it 3 pt to the right.
+        let [_, fill, art] = members(&doc.layers[0]);
+        let fill = moved_box(&doc, &fill);
         assert!(near(fill.x0, printed.x0) && near(fill.x1, printed.x1), "{width} pt: the fill {fill:?} covers {printed:?}");
         assert!(near(fill.y0, printed.y0) && near(fill.y1, printed.y1), "{width} pt: the fill {fill:?} covers {printed:?}");
+        let (still, moved) = (art.geometric_bounds().unwrap(), moved_box(&doc, &art));
+        assert!(near(moved.x0, still.x0 + 3.0) && near(moved.x1, still.x1 + 3.0), "{width} pt: the art moves from {still:?} to {moved:?}");
         canvas.push(drawn);
     }
     assert!(canvas[1].width() > canvas[0].width() + 3.0, "the region takes the width of the stroke: {canvas:?}");

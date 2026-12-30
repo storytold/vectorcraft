@@ -792,6 +792,7 @@ fn outline_live_document(doc: &Document, source: &Node) -> Option<Document> {
     let mut copy = doc.clone();
     for s in &mut copy.symbols {
         if let Some(art) = marked.remove(s.name.as_str()) {
+            // test-lint: allow lost-symbol-size the marks on the art do not change its box
             s.art = art;
         }
     }

@@ -2552,6 +2552,8 @@ pub(crate) fn without_clear_art(doc: &Document) -> Option<Box<Document>> {
         return None;
     }
     let mut d = Box::new(doc.clone());
+    // The box of an instance in the art of another symbol leaves out hidden members.
+    d.keep_inline_sizes_of(doc);
     for (symbol, new) in d.symbols.iter_mut().zip(symbols) {
         if let Some(new) = new {
             symbol.art = Arc::new(new);
@@ -4575,6 +4577,29 @@ mod tests {
         let placed = Arc::new(Node::new(NodeId(6), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY }));
         let group = clipping(square(0.0, 0.0, 400.0, false), &[placed]);
         assert_eq!(shown_bounds(&group, Some(&SymbolArt::new(&doc, None))), Some(small.intersect(all)));
+    }
+
+    /// Without the art at 0% opacity, a symbol that shows it through an instance keeps its size in type.
+    #[test]
+    fn symbols_without_clear_art_keep_their_size_in_type() {
+        let mut clear = square_node(2, Some(1.0));
+        if let NodeKind::Path { path, .. } = &mut clear.kind {
+            *path = PathData::from_bezpath(&kurbo::Shape::to_path(&Rect::new(300.0, 10.0, 340.0, 50.0), 0.1));
+        }
+        clear.opacity = 0.0;
+        let inner = Node::group(NodeId(3), vec![Arc::new(square_node(1, Some(1.0))), Arc::new(clear)]);
+        let outer = Node::new(NodeId(4), NodeKind::SymbolInstance { symbol: "Inner".into(), xf: Affine::IDENTITY });
+        let mut doc = Document::new(400.0, 400.0);
+        for (name, art) in [("Inner", inner), ("Outer", outer)] {
+            doc.symbols.push(vectorcraft_doc::Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+        }
+        let without = without_clear_art(&doc).unwrap();
+        let widths = |d: &Document| {
+            let placed = Node::new(NodeId(5), NodeKind::SymbolInstance { symbol: "Outer".into(), xf: Affine::IDENTITY });
+            let shown = placed.visual_bounds_with(&d.symbol_boxes()).unwrap();
+            [shown.width(), d.inline_art_bounds("Outer").unwrap().width()]
+        };
+        assert_eq!([widths(&doc), widths(&without)], [[330.0, 330.0], [40.0, 330.0]]);
     }
 
     /// Type in a layer or a group at 0% opacity takes the place of its look, whose box isn't left out of

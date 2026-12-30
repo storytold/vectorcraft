@@ -2010,6 +2010,7 @@ fn symbol_roots_shown(doc: &Document) -> Cow<'_, Document> {
     }
     let mut out = doc.clone();
     for s in &mut out.symbols {
+        // test-lint: allow lost-symbol-size hidden art has the same box
         s.art = root_shown(&s.art);
     }
     Cow::Owned(out)
