@@ -641,12 +641,12 @@ fn export_held_inner(
     if scale == 1.0 {
         applied_groups.extend(std::mem::take(&mut defined_groups));
     }
-    let mut styled = writer::styled_objects(doc);
-    let (mut symbol_styled, mut pattern_styled) = writer::styled_definitions(doc);
+    let styled = writer::styled_objects(doc);
+    let (symbol_styled, pattern_styled) = writer::styled_definitions(doc);
     let mut unstyled_warps = writer::unstyled_warps(doc, &styled, &symbol_styled);
     let mut warped_patterns = writer::warped_patterns(doc, &pattern_styled);
     // The instances on the layers of a large canvas are written as their symbols' art as baking left it.
-    let mut unbaked_type = if scale == 1.0 { writer::unbaked_type(doc) } else { BTreeMap::new() };
+    let unbaked_type = if scale == 1.0 { writer::unbaked_type(doc) } else { BTreeMap::new() };
     let own_styles = doc.graphic_styles != Document::new(1.0, 1.0).graphic_styles;
     // The blends baking leaves as they are, which may be written live.
     let unbaked_blends = writer::unbaked_blends(doc);
@@ -655,20 +655,28 @@ fn export_held_inner(
     let hidden_moved = moved_from_hidden(doc);
     // The symbol instances, before baking makes art of those with live effects.
     let instances = writer::instance_ids(doc);
+    let before_bake = (styled, symbol_styled, pattern_styled, unbaked_type);
     // Live geometry effects as their result, as the PDF part draws them, in the masks of the objects
     // with art styles too. The copies they make have the room that the writer has for copies.
-    let ((mask_images, mut baked), copies) = vectorcraft_effects::with_copied_anchor_limit(writer::copied_anchor_limit(), || {
-        let in_symbols = symbol_styled.values_mut().flat_map(HashMap::values_mut);
-        let in_symbols = in_symbols.chain(unbaked_type.values_mut().flat_map(writer::UnbakedType::values_mut));
-        let in_patterns = pattern_styled.values_mut().flat_map(HashMap::values_mut);
-        (bake_styled_masks(doc, styled.values_mut().chain(in_symbols).chain(in_patterns)), baked(doc))
+    let ((art, objects), incomplete) = vectorcraft_effects::noting_incomplete_effects_as_drawn(move || {
+        // Each bake starts with fresh copies of the maps.
+        let (mut styled, mut symbol_styled, mut pattern_styled, mut unbaked_type) = before_bake.clone();
+        let art = vectorcraft_effects::with_copied_anchor_limit(writer::copied_anchor_limit(), || {
+            let in_symbols = symbol_styled.values_mut().flat_map(HashMap::values_mut);
+            let in_symbols = in_symbols.chain(unbaked_type.values_mut().flat_map(writer::UnbakedType::values_mut));
+            let in_patterns = pattern_styled.values_mut().flat_map(HashMap::values_mut);
+            (bake_styled_masks(doc, styled.values_mut().chain(in_symbols).chain(in_patterns)), baked(doc))
+        });
+        (art, (styled, symbol_styled, pattern_styled, unbaked_type))
     });
+    let ((mask_images, mut baked), copies) = art;
+    let (mut styled, mut symbol_styled, mut pattern_styled, mut unbaked_type) = objects;
     let expanded = baked.as_ref().map(|baked| ExpandedLive::of(doc, baked)).unwrap_or_default();
     // The type in the art baking made of the instances on the layers. A large canvas has them as their
     // outlines.
-    let mut expanded_type = match &mut baked {
+    let (mut expanded_type, incomplete_type) = match &mut baked {
         Some(baked) if scale == 1.0 => writer::type_back(doc, baked, copies),
-        _ => writer::ExpandedType::new(),
+        _ => (writer::ExpandedType::new(), false),
     };
     let type_outlined = baked.as_ref().is_some_and(|baked| writer::outlines_instance_type(doc, baked, &expanded_type));
     if let Some(b) = &baked {
@@ -789,6 +797,7 @@ fn export_held_inner(
     w.warped_patterns = warped_patterns;
     w.image_effects = image_effects;
     w.images_crowded = crowded;
+    w.warnings.extend((incomplete || incomplete_type).then(|| writer::INCOMPLETE_EFFECTS.to_string()));
     expanded.kinds.iter().for_each(|kind| w.warn(kind));
     if type_outlined {
         w.warn(writer::TYPE);

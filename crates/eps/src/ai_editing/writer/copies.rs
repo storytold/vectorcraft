@@ -39,12 +39,12 @@ use vectorcraft_color::Paint;
 use vectorcraft_doc::live::{EnvelopeKind, gradient_lines, paint_lines, with_copy_room_of, without_copies};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Document, FillLayer, LinkInfo, Node, NodeId, NodeKind, PatternDef, RepeatKind, StrokeLayer, SymbolBoxes, TextKind};
-use vectorcraft_effects::{BakedCopies, with_copied_anchor_limit, written_anchors};
+use vectorcraft_effects::{BakedCopies, noting_incomplete_effects_as_drawn, with_copied_anchor_limit, written_anchors};
 
 use super::images::placed_folder;
 use super::meshes::PLACES;
 use super::texts::TextMark;
-use super::{Charges, MAX_NEST, OBJECT_LIMIT, Writer, Xy};
+use super::{Charges, INCOMPLETE_EFFECTS, MAX_NEST, OBJECT_LIMIT, Writer, Xy};
 
 /// The most anchors the copies of art hold in all: 400 copies of a path of 10,000 anchors, or 40 of
 /// one of 100,000. An anchor of a curve takes 63 to 75 bytes in most drawings, so the copies take up
@@ -1126,11 +1126,16 @@ impl Writer<'_> {
     /// Type `n`, as an instance on the layers places it, as baking leaves it; `None` when baking doesn't
     /// change it. The copies that its Transforms make count as made. When they don't fit in the room for
     /// copies, the type is baked without them, with a warning, and the whole room counts as made. Type
-    /// of the same id is baked without copies from then on ([`Self::uncopied_type`]).
+    /// of the same id is baked without copies from then on ([`Self::uncopied_type`]). An effect that could
+    /// not be applied in full gives a warning too.
     pub(super) fn baked_type(&mut self, n: &Node) -> Option<Node> {
         let room = if self.uncopied_type.contains(&n.id) { 0 } else { self.copied_anchor_room().min(self.made_room()) };
         let doc = self.scratch_doc();
-        let (baked, copies) = with_copied_anchor_limit(room, || vectorcraft_effects::bake_art(doc, n));
+        let bake = || with_copied_anchor_limit(room, || vectorcraft_effects::bake_art(doc, n));
+        let ((baked, copies), incomplete) = noting_incomplete_effects_as_drawn(bake);
+        if incomplete {
+            self.warn(INCOMPLETE_EFFECTS);
+        }
         let made = if copies.left_out { room.max(copies.anchors) } else { copies.anchors };
         self.made_anchors = self.made_anchors.saturating_add(made);
         if copies.left_out {

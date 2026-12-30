@@ -204,7 +204,7 @@ pub(super) fn styled_in(nodes: &[Arc<Node>], own: fn(&Node) -> bool, masks: bool
 }
 
 /// Type in a symbol's art that baking changes, as it is before baking ([`unbaked_type`]).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(in crate::ai_editing) struct UnbakedType {
     /// The type whose id no other object of the art has, by that id.
     by_id: StyledMap,

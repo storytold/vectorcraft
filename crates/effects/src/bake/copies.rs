@@ -468,9 +468,18 @@ pub(super) fn adjusted(d: &mut Document, n: &Node, symbol_art: Option<Node>) -> 
     })
 }
 
+/// Report an effect left incomplete in the art that is kept, when it is `incomplete`.
+fn note_incomplete(incomplete: bool) {
+    if incomplete {
+        crate::note_incomplete_effect();
+    }
+}
+
 /// What one bake of an object made, out of the document it was baked in.
 struct Form {
     baked: Option<Node>,
+    /// Did an effect stay incomplete in it?
+    incomplete: bool,
     images: BTreeMap<String, ImageBlob>,
     next_id: u64,
     spent: Spent,
@@ -479,17 +488,18 @@ struct Form {
 impl Form {
     /// Takes `baked` and the `images` that its bake added out of `d`, which then has the next id and
     /// what was spent from before that bake. A bake only takes ids of the document and adds recolored
-    /// images to it.
-    fn take_out(d: &mut Document, (baked, images): (Option<Node>, HashSet<String>), (first_id, spent): (u64, &Spent)) -> Self {
+    /// images to it. `incomplete`: an effect stayed incomplete in it ([`crate::trial_effects`]).
+    fn take_out(d: &mut Document, ((baked, images), incomplete): ((Option<Node>, HashSet<String>), bool), (first_id, spent): (u64, &Spent)) -> Self {
         let (next_id, after) = (d.peek_next_id(), Spent::since(spent));
         let images = images.iter().filter_map(|key| d.images.remove_entry(key)).collect();
         d.take_back_ids(first_id);
         spent.put_back();
-        Self { baked, images, next_id, spent: after }
+        Self { baked, incomplete, images, next_id, spent: after }
     }
 
     /// Puts it back into `d`, as if no other form had been baked there.
     fn put_back(self, d: &mut Document) -> Option<Node> {
+        note_incomplete(self.incomplete);
         d.images.extend(self.images);
         d.raise_next_id(self.next_id);
         self.spent.put_back();
@@ -527,7 +537,8 @@ impl Form {
 
 /// `n` baked by `bake` in `d`, with its copies counted. When they don't fit with the baked steps of its
 /// blends, those blends keep their baked keys instead ([`KEYS_ALONE`]), so that the copies in the keys can
-/// fit. When they don't fit then either, it is baked without copies ([`with_copied_anchor_limit`]).
+/// fit. When they don't fit then either, it is baked without copies ([`with_copied_anchor_limit`]). An
+/// effect left incomplete in a form that is dropped is not reported ([`crate::try_whole_effects`]).
 pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -> Option<Node>) -> Option<Node> {
     if INSIDE.get() || COUNTING.with(|c| c.borrow().is_none()) || holds_members(n) {
         return bake(d);
@@ -546,19 +557,20 @@ pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -
     };
     let (first_id, spent) = (d.peek_next_id(), Spent::now());
     let flags = (Flag::set(&STEPS_BAKED, false), Flag::set(&KEYS_ALONE, keys_alone));
-    let ((baked, made), images) = noting_images(d, |d| with_copy_room_of(room, limit, || bake(d)));
+    let (((baked, made), images), incomplete) = crate::trial_effects(|| noting_images(d, |d| with_copy_room_of(room, limit, || bake(d))));
     let steps_baked = STEPS_BAKED.get();
     drop(flags);
     if !made.copied && !made.cut {
         counting(|c| c.keep(object, Some(Held::default())));
+        note_incomplete(incomplete);
         return baked;
     }
     // Each form is baked in the document as it was.
-    let whole = Form::take_out(d, (baked, images), (first_id, &spent));
+    let whole = Form::take_out(d, ((baked, images), incomplete), (first_id, &spent));
     let plain = {
         let _keys = Flag::set(&KEYS_ALONE, keys_alone);
         let _masks = FreshMasks::enter();
-        let baked = noting_images(d, |d| without_copies(|| bake(d)));
+        let baked = crate::trial_effects(|| noting_images(d, |d| without_copies(|| bake(d))));
         Form::take_out(d, baked, (first_id, &spent))
     };
     let mut copies = if made.cut { None } else { whole.copied_anchors(d, n, &plain, room) };
@@ -567,8 +579,8 @@ pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -
     if give_way {
         let _keys = Flag::set(&KEYS_ALONE, true);
         let _masks = FreshMasks::enter();
-        let ((baked, made), images) = noting_images(d, |d| with_copy_room_of(room, limit, || bake(d)));
-        kept = Form::take_out(d, (baked, images), (first_id, &spent));
+        let (((baked, made), images), incomplete) = crate::trial_effects(|| noting_images(d, |d| with_copy_room_of(room, limit, || bake(d))));
+        kept = Form::take_out(d, ((baked, images), incomplete), (first_id, &spent));
         copies = if made.cut { None } else { kept.copied_anchors(d, n, &plain, room) };
     }
     counting(|c| {
