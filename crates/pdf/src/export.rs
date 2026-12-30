@@ -247,11 +247,16 @@ pub(crate) struct Exporter<'a> {
     tiles_overprint: bool,
     /// Whether what is drawn is the art of a brush on an overprinting stroke, and not the tiles of a pattern in it.
     brush_overprints: bool,
-    /// Whether the current paint blends in place of preserving the inks below it.
+    /// Whether the current paint blends in place of preserving the inks below it: it has a blend mode of its
+    /// own, or is in a fill, a stroke or an object of overprinting art with one.
     overprint_blends: bool,
     /// Whether a paint without ink still covers what was drawn before it: in a pattern cell that
-    /// draws its objects in a knockout group, or in an isolated transparency group.
+    /// draws its objects in a knockout group, in an isolated transparency group, or in an object whose
+    /// blend mode blends the inks below with themselves there.
     inkless_covers: bool,
+    /// Whether what is drawn is in an overprinting paint of an object whose blend mode blends the inks below
+    /// with themselves: a gradient without ink is written as a solid color there ([`Self::inkless_blend`]).
+    inkless_blends: bool,
     /// Whether this export is retrying with separate forms for streams with too many resources.
     split_resources: bool,
     /// Whether what is drawn is brush art or pattern tiles in the group of an opacity: the group knocks out

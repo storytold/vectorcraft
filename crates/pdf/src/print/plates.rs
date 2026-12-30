@@ -1687,6 +1687,45 @@ pub(super) fn reserve_brush_names(doc: &Document, taken: &mut BTreeSet<String>) 
     }
 }
 
+/// Whether a file that keeps overprints marks any art of `doc` that the layers show, in the brush tiles
+/// that strokes can draw too ([`Document::has_marked_overprint`], [`vectorcraft_brush::Brush::drawn_art`]).
+/// With Discard White Overprint, whether a tile overprints depends on the colors that the stroke gives it.
+pub(super) fn has_marked_overprint(doc: &Document) -> bool {
+    use std::borrow::Cow;
+
+    let brushes = MaskBrushes::new(doc);
+    // The tiles given in the colors of a stroke, by their address and the text of those colors.
+    let recolored = std::cell::RefCell::new(HashSet::new());
+    // The brush renderer omits symbols and pattern paints that draw brushed strokes.
+    let drawn_tiles: BTreeMap<_, std::cell::OnceCell<Option<Node>>> =
+        brushes.art().map(|art| (std::ptr::from_ref(art), std::cell::OnceCell::new())).collect();
+    doc.has_marked_overprint(|file, n, stroke| {
+        // A stroke without paint keeps the name of its brush.
+        let name = stroke.brush.as_deref().filter(|_| !stroke.paint.is_none());
+        let Some(brush) = name.and_then(|name| brushes.named(file, name)) else { return vec![] };
+        // Pattern brushes place tiles along the whole path regardless of the stored dash.
+        let undashed = (stroke.dash.is_some() && matches!(brush.kind, vectorcraft_brush::BrushKind::Pattern(_))).then(|| {
+            let mut stroke = stroke.clone();
+            stroke.dash = None;
+            stroke
+        });
+        let stroke = undashed.as_ref().unwrap_or(stroke);
+        let colors = if doc.setup.discard_white_overprint { vectorcraft_brush::TileColors::of(brush, stroke) } else { None };
+        let colors = colors.map(|colors| (format!("{colors:?}"), colors));
+        let drawn = |(_, art): (usize, &Node)| {
+            let address = std::ptr::from_ref(art);
+            let tile = drawn_tiles.get(&address)?.get_or_init(|| vectorcraft_brush::drawn_tile(doc, art)).as_ref()?;
+            let Some((key, colors)) = &colors else { return Some(Cow::Borrowed(tile)) };
+            recolored.borrow_mut().insert((address, key.clone())).then(|| {
+                let mut tile = tile.clone();
+                colors.apply(&mut tile);
+                Cow::Owned(tile)
+            })
+        };
+        brush.drawn_art(n, stroke, || n.stroke_path()).into_iter().filter_map(drawn).collect()
+    })
+}
+
 impl MaskBrushes {
     fn new(doc: &Document) -> Self {
         let (definitions, stored_slots) =
@@ -1722,12 +1761,14 @@ impl MaskBrushes {
     /// The art of the files placed in `doc` that the layers show, in the art of the brushes that
     /// strokes draw with too ([`Document::used_placed_art_with_brushes`]).
     fn used_placed_art<'a>(&'a self, doc: &'a Document) -> Vec<(String, Arc<Node>)> {
-        doc.used_placed_art_with_brushes(|file, name| {
-            // A stroke of a file without such a brush draws with the document's own.
-            let mounted = file.and_then(|key| self.mounted.get(key)?.get(name));
-            let brush = mounted.or_else(|| self.indices.get(name).map(|&index| &self.definitions[index]));
-            brush.map_or_else(Vec::new, |brush| brush.art())
-        })
+        doc.used_placed_art_with_brushes(|file, name| self.named(file, name).map_or_else(Vec::new, |brush| brush.art()))
+    }
+
+    /// The brush that a stroke names `name`, in the file placed under the key `file` if any. A stroke of a
+    /// file without such a brush draws with the document's own.
+    fn named(&self, file: Option<&str>, name: &str) -> Option<&vectorcraft_brush::Brush> {
+        let mounted = file.and_then(|key| self.mounted.get(key)?.get(name));
+        mounted.or_else(|| self.indices.get(name).map(|&index| &self.definitions[index]))
     }
 }
 
