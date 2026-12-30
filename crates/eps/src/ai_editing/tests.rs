@@ -13853,7 +13853,7 @@ fn paragraph_styles_of_a_large_canvas_match_their_type() {
     assert!(decoded.contains("/5 << /2 4.0 /5 0.5 >> /6 0 ") && decoded.contains("/5 << >> /6 1 "), "{decoded}");
     let back = read_back(&doc);
     let read = first_type(&back);
-    // The reader may keep the canvas's scale in the type's matrix.
+    // The type is drawn with an indent of 40 points.
     assert_eq!((read.para.style_name.as_deref(), r3(read.para.left_indent * read.xf.as_coeffs()[0])), (Some("Body"), r3(40.0)));
     let defined = |key: &str| r3(paragraph_style_attr(&back, "Body", key).as_f64().unwrap());
     assert_eq!((defined("left_indent"), defined("space_after")), (r3(read.para.left_indent), r3(read.para.space_after)));
@@ -13870,6 +13870,54 @@ fn paragraph_styles_of_a_large_canvas_match_their_type() {
     let (on_page, _) = crate::ai_alone_on_page(&p.data, (20_000.0, 10_000.0), 1.389, crate::NameEncoding::default()).unwrap();
     for read in [beside, on_page, read_back(&doc)] {
         assert_eq!(r3(paragraph_style_attr(&read, "Body", "left_indent").as_f64().unwrap()), r3(40.0));
+    }
+}
+
+/// The styles that type of a large canvas is in come back at the document's size, and so do the
+/// lengths of the type, whether it is read beside its page or without one: type put in a style later
+/// has the size of the type that is in it. So do those of a smaller canvas whose pages are in units
+/// of ten points, where its layers open without the pages.
+#[test]
+fn styles_of_a_large_canvas_and_their_type_come_back_at_its_size() {
+    use serde_json::json;
+    use vectorcraft_doc::{CharStyle, ParaStyle};
+    let size = (20_000.0, 10_000.0);
+    // The document drawn `k` times as large, without its paragraph style, and that style.
+    let styled = |k: f64| {
+        let size = (size.0 * k, size.1 * k);
+        let run = CharStyle { style_name: Some("Large".into()), size: 180.0 * k, ..CharStyle::default() };
+        let mut doc = in_character_styles(size, &[("Large", json!({"size": 180.0 * k}))], vec![run]);
+        let id = doc.layers[0].children().unwrap().iter().find(|n| matches!(n.kind, NodeKind::Text(_))).unwrap().id;
+        if let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) {
+            t.set_paragraph_styles(vec![ParaStyle { style_name: Some("Body".into()), left_indent: 40.0 * k, ..ParaStyle::default() }]);
+        }
+        (doc, in_paragraph_styles(size, &[("Body", json!({"left_indent": 40.0 * k}))], &[]).para_styles)
+    };
+    let (mut small, body) = styled(0.1);
+    // Ten times 1.11 has noise in its last digits.
+    let narrow = in_paragraph_styles(size, &[("Narrow", json!({"left_indent": 1.11}))], &[]).para_styles;
+    small.para_styles = body.iter().chain(narrow.iter()).cloned().collect::<Vec<_>>().into();
+    let (p, _) = private_data(&small, &opts()).unwrap();
+    let Ok((in_units, _)) = crate::ai_layers_alone(&p.data, &[size], 10.0, crate::NameEncoding::default(), Default::default()) else {
+        panic!("the layers wait for the pages")
+    };
+    assert_eq!(paragraph_style_attr(&in_units, "Narrow", "left_indent"), json!(11.1));
+
+    let (mut doc, body) = styled(1.0);
+    let page = doc.clone();
+    doc.para_styles = body;
+    let (p, _) = private_data(&doc, &opts()).unwrap();
+    let (beside, notes, layers) = crate::layered_ai(&p.data, page, vec![], false, true, 1.389).unwrap();
+    assert!(layers, "{notes:?}");
+    let (on_page, _) = crate::ai_alone_on_page(&p.data, size, 1.389, crate::NameEncoding::default()).unwrap();
+    let alone = read_back(&doc);
+    for (how, read) in [("beside its page", beside), ("on a page of its size", on_page), ("alone", alone), ("in the units of its pages", in_units)] {
+        assert_eq!(character_style_number(&read, "Large", "size"), r3(180.0), "{how}");
+        assert_eq!(r3(paragraph_style_attr(&read, "Body", "left_indent").as_f64().unwrap()), r3(40.0), "{how}");
+        let text = first_type(&read);
+        let run = &text.runs[0].style;
+        assert_eq!((run.style_name.as_deref(), text.para.style_name.as_deref()), (Some("Large"), Some("Body")), "{how}");
+        assert_eq!((r3(run.size), r3(text.para.left_indent), r3(text.xf.as_coeffs()[0])), (r3(180.0), r3(40.0), r3(1.0)), "{how}");
     }
 }
 

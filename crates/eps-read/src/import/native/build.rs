@@ -24,7 +24,7 @@ use super::symbols_left_out::{TYPE_AS_OUTLINES, Waiting, why};
 use super::{
     Affine, Arc, BTreeSet, Document, Imported, Node, NodeId, NodeKind, PathData, Rect, Scaling, Story, Structure, Texts, Unit, VariableKind, Vec2, ai,
 };
-use crate::import::ate::{box_center, type_center};
+use crate::import::ate::{area_length_fits, box_center, linked_own_scales, tidy_style_lengths, type_center};
 use crate::import::file_fonts::{PageFontBindings, PageFonts, keep_copied_page_fonts};
 use std::collections::{HashMap, HashSet};
 use vectorcraft_color::swatch::{REGISTRATION, registration};
@@ -157,14 +157,14 @@ pub(super) fn build_on_page(data: &[u8], page: (f64, f64), unit: f64, names: ai:
     };
     let in_units = |r: Option<Rect>, k: f64| k.is_finite() && k > 1.0 && fits(r, k) && !fits(r, 1.0);
     let scale = [unit, structure.canvas_scale].into_iter().find(|&k| in_units(board, k) || (!fits(board, 1.0) && in_units(art, k)));
-    let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
+    let own_size = structure.symbols_own_size;
     if let Some(k) = scale {
         let s = &mut *structure;
         let steps = StepsRead { drawn: &s.drawn_steps, pages: &mut s.placed_pages, eps: &mut s.placed_eps, elsewhere: &mut s.placed_elsewhere };
         let waiting = waiting_art(&mut s.warped_type, &mut s.envelopes_drawn);
         ready_blends(&mut s.doc, &mut s.typed_blends, waiting, steps, k, own_size, &mut s.warnings);
     }
-    let (mut doc, mut notes) = build_weighing(
+    let (mut doc, notes) = build_weighing(
         structure,
         data,
         None,
@@ -178,10 +178,6 @@ pub(super) fn build_on_page(data: &[u8], page: (f64, f64), unit: f64, names: ai:
         &mut false,
         &mut false,
     )?;
-    if let Some(k) = scale {
-        // The graphic styles read from the file are drawn in its units too.
-        scale_read_document(&mut doc, k, styles, own_size, &mut notes);
-    }
     clear_compact_masks(&mut doc);
     Ok((doc, notes))
 }
@@ -209,17 +205,13 @@ pub(super) fn build_without_page(
     let Some(scale) = alone_scale(&structure, data, pages, unit, text) else {
         return Err(structure);
     };
-    let (styles, own_size) = (structure.styles_read, structure.symbols_own_size);
+    let own_size = structure.symbols_own_size;
     let s = &mut *structure;
     let steps = StepsRead { drawn: &s.drawn_steps, pages: &mut s.placed_pages, eps: &mut s.placed_eps, elsewhere: &mut s.placed_elsewhere };
     let waiting = waiting_art(&mut s.warped_type, &mut s.envelopes_drawn);
     ready_blends(&mut s.doc, &mut s.typed_blends, waiting, steps, scale, own_size, &mut s.warnings);
     let built = build_weighing(structure, data, None, fonts, Page::Artboard, false, false, scale, &mut None, text, &mut false, &mut false).map(
-        |(mut doc, mut notes)| {
-            if scale != 1.0 {
-                // The graphic styles read from the file are drawn in its units too.
-                scale_read_document(&mut doc, scale, styles, own_size, &mut notes);
-            }
+        |(mut doc, notes)| {
             clear_compact_masks(&mut doc);
             (doc, notes)
         },
@@ -569,8 +561,9 @@ impl<'a> SlotFonts<'a> {
 
 /// The scale of the text styles no type links, and of the Normal ones, in a document drawn `unit`
 /// times as large as its data: beside its page `visible` when that was scaled down to `small`, and
-/// without a page by the caller. The type keeps its lengths and is scaled by its matrix, so the named
-/// styles it links stay in the data's units; these are at the document's size.
+/// without a page. These are at the document's size, as the type on the layers is
+/// ([`enlarged_type`]). A named style that only type at another scale links, as type in a symbol is, is
+/// at the scale of that type.
 fn unlinked_scale(visible: Option<&Document>, small: Option<&Document>, unit: f64) -> f64 {
     if visible.is_none() || small.is_some() { unit } else { 1.0 }
 }
@@ -593,8 +586,8 @@ fn wrap_offsets_to_units<'a>(nodes: impl Iterator<Item = &'a mut Node>, to_units
 /// `visible` carries (see [`SlotFonts::make`]). `page_inks` is set when the page's notes on mixed
 /// inks can hold for the document: some of it is the page's type or art, the layers' own art
 /// loses inks that its colors mix ([`Structure::mixed_inks`]), or a placed file shows only its
-/// preview, which may lack mixed inks. Without a page (`visible`), `unit` is the scale the caller
-/// draws the document at afterwards, which only the text styles take here.
+/// preview, which may lack mixed inks. Without a page (`visible`), the document is drawn `unit` times
+/// as large as the data has it.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_weighing(
     structure: Box<Structure>,
@@ -1093,12 +1086,15 @@ pub(super) fn build_weighing(
         }
     }
     notes.extend(plain_type_note(&doc, &type_left_plain, [&filled, &symbol_filled], &mask_type, &retyped_ids));
-    if small.is_some() {
-        scale_read_document(&mut doc, unit, styles_read, symbols_own_size, &mut notes);
+    // The graphic styles read from the file are drawn in its units too.
+    let enlarged = if small.is_some() || (visible.is_none() && unit != 1.0) {
+        let type_made = made.iter().chain(&mask_type.made).map(|(_, _, id)| *id).collect();
+        scale_read_document(&mut doc, unit, styles_read, symbols_own_size, &type_made, &mut notes)
     } else {
         // Once more for the note: art the page chose instead may take more of the limit.
         note_unwrapped(relayout_stored(&mut doc), &mut notes);
-    }
+        HashSet::new()
+    };
     if let Some(texts) = texts {
         // The text objects made from the text document that the document still holds, with the
         // paragraphs each holds: type the page's art replaced, or an empty frame left out, links no
@@ -1106,11 +1102,11 @@ pub(super) fn build_weighing(
         let at = doc.index_paths(made.iter().map(|(_, _, id)| *id));
         let kept = made.iter().filter_map(|(story, frame, id)| {
             let NodeKind::Text(t) = &doc.node_at(at.get(id)?)?.kind else { return None };
-            Some((read.own_scale(*story, *frame)?, &**t))
+            Some((*id, read.own_scale(*story, *frame)?, &**t))
         });
         // The opacity masks' type is made at the art's scale, as the layers' is.
         let in_masks = mask_type.in_masks(&doc, &read);
-        let kept = kept.chain(in_masks.iter().copied());
+        let (large, as_read): (Vec<_>, Vec<_>) = kept.chain(in_masks).partition(|(id, ..)| enlarged.contains(id));
         // The symbols' type is made at their own scale and that of patterns' tiles without one, and the
         // styles are defined at the art's. On a large canvas VectorCraft wrote, whose symbols are at
         // their own size, the styles are in the units of the canvas whatever type in a symbol they set.
@@ -1122,14 +1118,16 @@ pub(super) fn build_weighing(
             Some((read.own_scale(*story, *frame)? * symbol_scale, &**t))
         });
         let in_tiles = tile_type.in_tiles(&doc, &read);
-        let unscaled = in_symbols.chain(in_tiles.iter().copied()).map(|(own, t)| (own / scale, t));
-        let character_scales = crate::import::ate::linked_own_scales(kept.clone().chain(unscaled.clone()), true);
-        let own_scales = crate::import::ate::linked_own_scales(kept.chain(unscaled), false);
+        let unscaled = in_symbols.chain(in_tiles.into_iter().map(|(_, own, t)| (own, t))).map(|(own, t)| (own / scale, t));
+        let as_read: Vec<_> = as_read.into_iter().map(|(_, own, t)| (own, t)).chain(unscaled).collect();
+        let large: Vec<_> = large.into_iter().map(|(_, own, t)| (own, t)).collect();
+        let [character_scales, own_scales] = [true, false].map(|character| scales_of_styles(&as_read, &large, unit, character));
         let unlinked = unlinked_scale(visible, small.as_deref(), unit);
         doc.char_styles = texts.character_style_defs(scale, &character_scales, unlinked, symbols_own_size).into();
         // A style's swatch link takes the room that the type left.
         texts.note_paints_left_out(&mut notes);
         doc.para_styles = texts.paragraph_style_defs(scale, &own_scales, unlinked, symbols_own_size).into();
+        tidy_scaled_styles(&mut doc, unlinked);
     }
     // Once the page has had its say (an envelope may get its drawn art and hidden type back), the
     // assets follow the live envelopes left, and their type. Other steps take objects out (a blank
@@ -1144,6 +1142,28 @@ pub(super) fn build_weighing(
     // The page may have given the artboard after the reader centered the drawing area.
     doc.recenter_canvas();
     Ok((doc, notes))
+}
+
+/// The scales the text styles are defined at for the type in them ([`linked_own_scales`]), type given
+/// with its own scale: `as_read` has the lengths of the data, and `large` took the scale `unit` of the
+/// document into its lengths ([`enlarged_type`]), which decides over the other type of a style.
+fn scales_of_styles(as_read: &[(f64, &TextObject)], large: &[(f64, &TextObject)], unit: f64, character: bool) -> HashMap<String, f64> {
+    let mut scales = linked_own_scales(as_read.iter().copied(), character);
+    scales.extend(linked_own_scales(large.iter().copied(), character).into_iter().map(|(name, own)| (name, own * unit)));
+    scales
+}
+
+/// The text styles of `doc`, defined at `scale` ([`unlinked_scale`]), without the noise of the
+/// multiplication in their lengths ([`tidy_style_lengths`]). Styles at the data's own size stay as
+/// they were read.
+fn tidy_scaled_styles(doc: &mut Document, scale: f64) {
+    if scale == 1.0 {
+        return;
+    }
+    for style in doc.char_styles.iter_mut().chain(doc.para_styles.iter_mut()) {
+        tidy_style_lengths(&mut style.attrs);
+        tidy_style_lengths(&mut style.char_attrs);
+    }
 }
 
 /// What the reader keeps beside the document that the steps of its blends need.
@@ -5003,10 +5023,23 @@ fn document_scaling(own: bool) -> Scaling {
 /// type laid out again. Unless `own_size` (data VectorCraft wrote, whose symbols and opacity masks
 /// that don't move with their object are at their own size), also the art of those masks on the
 /// layers and its symbols ([`scale_read_symbols`]), with a note in `notes` when a blend of theirs is
-/// its steps from then on. The scaled strokes are kept within the ranges a document takes
+/// its steps from then on. The type of `type_made`, the type objects made from the data, takes the
+/// scale into its lengths where it is drawn on the layers ([`enlarged_type`]); the page's type has the
+/// lengths of the page. The scaled strokes are kept within the ranges a document takes
 /// ([`Node::keep_strokes_in_range`]). `notes` also says when some type in symbols and masks was left
-/// without wrap ([`relayout_stored`]).
-fn scale_read_document(doc: &mut Document, k: f64, styles: bool, own_size: bool, notes: &mut Vec<String>) {
+/// without wrap ([`relayout_stored`]). Returns the type objects that took the scale.
+fn scale_read_document(
+    doc: &mut Document,
+    k: f64,
+    styles: bool,
+    own_size: bool,
+    type_made: &HashSet<NodeId>,
+    notes: &mut Vec<String>,
+) -> HashSet<NodeId> {
+    let mut placed = HashMap::new();
+    if !type_made.is_empty() {
+        doc.layers.iter().for_each(|layer| type_areas(layer, type_made, &mut placed));
+    }
     scale_document(doc, k, styles, own_size);
     if styles {
         for g in doc.graphic_styles.iter_mut() {
@@ -5022,6 +5055,12 @@ fn scale_read_document(doc: &mut Document, k: f64, styles: bool, own_size: bool,
             transform_unlinked_masks(Arc::make_mut(layer), Affine::scale(k), document_scaling(own_size), own_size);
         }
     }
+    let enlarged = enlarged_type(doc, k, &placed);
+    if !enlarged.is_empty() {
+        for layer in &mut doc.layers {
+            put_type(Arc::make_mut(layer), &enlarged);
+        }
+    }
     for layer in &mut doc.layers {
         Arc::make_mut(layer).keep_strokes_in_range();
     }
@@ -5035,6 +5074,89 @@ fn scale_read_document(doc: &mut Document, k: f64, styles: bool, own_size: bool,
     }
     relayout_wrapped(doc);
     note_unwrapped(relayout_stored(doc), notes);
+    enlarged.into_keys().collect()
+}
+
+/// Adds to `areas` how many times the matrix of each type object of `type_made` in `n` (opacity masks
+/// included) enlarges areas, by the object's id. The labels of a graph are left out: the graph sets
+/// them in its own units and draws them through its transform.
+fn type_areas(n: &Node, type_made: &HashSet<NodeId>, areas: &mut HashMap<NodeId, f64>) {
+    if n.extras().graph.is_some() {
+        return;
+    }
+    if let NodeKind::Text(t) = &n.kind
+        && type_made.contains(&n.id)
+    {
+        areas.insert(n.id, t.xf.determinant());
+    }
+    if let Some(mask) = n.extras().mask.as_deref() {
+        type_areas(&mask.art, type_made, areas);
+    }
+    n.children().into_iter().flatten().for_each(|c| type_areas(c, type_made, areas));
+}
+
+/// The type on the layers of `doc` (opacity masks included) whose matrix a scale by `k` has changed
+/// since `areas` were taken ([`type_areas`]), with that scale in its lengths
+/// ([`TextObject::take_scale`]), as type made in the document has them, by its id. Type with a length
+/// that a document doesn't take at that size is left out, and so is a whole thread that has such type:
+/// type flows between the frames of one with the lengths it has.
+fn enlarged_type(doc: &Document, k: f64, areas: &HashMap<NodeId, f64>) -> HashMap<NodeId, TextObject> {
+    let mut scaled: HashMap<NodeId, &TextObject> = HashMap::new();
+    for layer in &doc.layers {
+        vectorcraft_doc::swatches::walk_with_masks(layer, &mut |n| {
+            let NodeKind::Text(t) = &n.kind else { return };
+            let now = t.xf.determinant();
+            if areas.get(&n.id).is_some_and(|was| (now - was * k * k).abs() <= 1e-9 * now.abs()) {
+                scaled.insert(n.id, &**t);
+            }
+        });
+    }
+    // The paragraphs of a thread have the same distance between implicit tab stops in all its frames.
+    let tabbed: HashSet<NodeId> = doc
+        .text_threads
+        .iter()
+        .filter(|thread| thread.iter().any(|id| scaled.get(id).is_some_and(|t| t.uses_tab_stops())))
+        .flat_map(|thread| thread.iter().copied())
+        .collect();
+    let mut enlarged: HashMap<NodeId, TextObject> = scaled
+        .into_iter()
+        .filter_map(|(id, t)| {
+            let area = &t.area;
+            let lengths = [area.gutter, area.row_gutter.unwrap_or(0.0), area.inset, area.first_baseline_min];
+            let mut large = t.clone();
+            let fits = lengths.iter().all(|v| area_length_fits(v * k)) && large.take_scale(k, tabbed.contains(&id) || t.uses_tab_stops());
+            fits.then_some((id, large))
+        })
+        .collect();
+    for thread in &doc.text_threads {
+        if thread.iter().any(|id| !enlarged.contains_key(id)) {
+            for id in thread {
+                enlarged.remove(id);
+            }
+        }
+    }
+    enlarged
+}
+
+/// Puts the type objects of `enlarged` ([`enlarged_type`]) in the place of those of their id in `n`,
+/// opacity masks included.
+fn put_type(n: &mut Node, enlarged: &HashMap<NodeId, TextObject>) {
+    if let NodeKind::Text(t) = &mut n.kind
+        && let Some(large) = enlarged.get(&n.id)
+    {
+        **t = large.clone();
+    }
+    if let Some(mask) = n.extras_if_any().and_then(|extras| extras.mask.as_mut()) {
+        // The art of a mask at its own size stays shared.
+        let mut holds = false;
+        vectorcraft_doc::swatches::walk_with_masks(&mask.art, &mut |c| holds |= enlarged.contains_key(&c.id));
+        if holds {
+            put_type(Arc::make_mut(&mut mask.art), enlarged);
+        }
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        put_type(Arc::make_mut(child), enlarged);
+    }
 }
 
 /// [`scale_symbols`] of a document read from a file, with the blends that would then make another number
@@ -6884,7 +7006,7 @@ mod candidate_tests {
                 let art = holder(&mut doc);
                 doc.symbols.push(Symbol { name: "Masked".into(), art: Arc::new(art), dynamic: false });
                 let mut notes = vec![];
-                scale_read_document(&mut doc, 10.0, false, own_size, &mut notes);
+                scale_read_document(&mut doc, 10.0, false, own_size, &HashSet::new(), &mut notes);
                 assert!(notes.is_empty(), "{notes:?}");
                 let offset = |n: &Node| n.extras().mask.as_ref().and_then(|m| m.art.extras().wrap).map(|w| w.offset);
                 assert_eq!(doc.node(id).and_then(offset), Some(on_layers), "layer, own size {own_size}, linked {linked}");
@@ -7368,7 +7490,7 @@ mod candidate_tests {
                 boxes.push((linked, doc.insert(Some(doc.layers[0].id), 0, n).unwrap()));
             }
             let mut notes = vec![];
-            scale_read_document(&mut doc, 10.0, false, own_size, &mut notes);
+            scale_read_document(&mut doc, 10.0, false, own_size, &HashSet::new(), &mut notes);
             assert!(notes.is_empty(), "{notes:?}");
             for (linked, id) in boxes {
                 let art = &doc.node(id).unwrap().extras().mask.as_ref().unwrap().art;
@@ -7378,6 +7500,118 @@ mod candidate_tests {
                 assert_eq!(art.gap_options().size, if scaled { GapSize::Custom(30.0) } else { GapSize::Small });
             }
         }
+    }
+
+    /// Type made from the data takes the scale of the document into its size, on the layers and in a
+    /// mask that is scaled. Type in a mask at its own size, the page's type and type with an inset
+    /// that a document doesn't take at that size keep theirs, and so does the type threaded with it.
+    #[test]
+    fn scaling_a_read_document_gives_its_type_the_size_it_is_drawn_at() {
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.layers[0].id;
+        let words = |id: NodeId, inset: f64| {
+            let style = vectorcraft_doc::CharStyle { size: 3.0, ..Default::default() };
+            let mut text = TextObject::point(craft_geom::Point::new(2.0, 4.0), "Type", style);
+            if inset > 0.0 {
+                text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)) };
+                text.area.inset = inset;
+            }
+            Node::new(id, NodeKind::Text(Box::new(text)))
+        };
+        let [large, page, inset, threaded] = [(); 4].map(|()| doc.alloc_id());
+        for (id, by) in [(large, 0.0), (page, 0.0), (inset, 2_000.0), (threaded, 1.0)] {
+            doc.insert(Some(layer), usize::MAX, words(id, by)).unwrap();
+        }
+        doc.text_threads.push(vec![threaded, inset]);
+        let masks = [true, false].map(|linked| {
+            let (id, art) = (doc.alloc_id(), doc.alloc_id());
+            let mut mask = vectorcraft_doc::OpacityMask::new(words(art, 0.0), true);
+            mask.linked = linked;
+            let mut n = Node::path(id, craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 5.0, 5.0)), Default::default());
+            n.extras_mut().mask = Some(Box::new(mask));
+            doc.insert(Some(layer), usize::MAX, n).unwrap();
+            (id, art)
+        });
+        let type_made = HashSet::from([large, inset, threaded, masks[0].1, masks[1].1]);
+        let enlarged = scale_read_document(&mut doc, 10.0, false, true, &type_made, &mut vec![]);
+        assert_eq!(enlarged, HashSet::from([large, masks[0].1]));
+
+        let size = |n: &Node| {
+            let NodeKind::Text(t) = &n.kind else { panic!("expected type: {:?}", n.kind) };
+            (t.runs[0].style.size, t.xf.determinant().sqrt())
+        };
+        let in_mask = |id: NodeId| size(&doc.node(id).unwrap().extras().mask.as_ref().unwrap().art);
+        for (what, (points, scale), want) in [
+            ("on a layer", size(doc.node(large).unwrap()), (30.0, 1.0)),
+            ("of the page", size(doc.node(page).unwrap()), (3.0, 10.0)),
+            ("with a wide inset", size(doc.node(inset).unwrap()), (3.0, 10.0)),
+            ("threaded with that", size(doc.node(threaded).unwrap()), (3.0, 10.0)),
+            ("in a linked mask", in_mask(masks[0].0), (30.0, 1.0)),
+            ("in a mask at its own size", in_mask(masks[1].0), (3.0, 1.0)),
+        ] {
+            assert!((points - want.0).abs() < 1e-9 && (scale - want.1).abs() < 1e-9, "type {what}: {points} at {scale}");
+        }
+    }
+
+    /// A style that as many objects use at half their size as at their own is defined for those at their
+    /// own size, in a document drawn larger than its data too. Type that took the scale of the document
+    /// decides over type that keeps the lengths of the data.
+    #[test]
+    fn styles_follow_the_unscaled_type_of_a_document_drawn_larger() {
+        let linked = |name: &str| {
+            let style = vectorcraft_doc::CharStyle { style_name: Some(name.into()), ..Default::default() };
+            let mut text = TextObject::point(craft_geom::Point::ZERO, "Type", style);
+            text.para.style_name = Some(name.into());
+            text
+        };
+        let [shared, in_tile] = ["Shared", "In a tile"].map(linked);
+        for character in [true, false] {
+            let as_read = [(1.0, &shared), (1.0, &in_tile)];
+            let scales = scales_of_styles(&as_read, &[(0.5, &shared), (1.0, &shared)], 10.0, character);
+            assert_eq!(scales, HashMap::from([("Shared".to_string(), 10.0), ("In a tile".to_string(), 1.0)]), "{character}");
+        }
+    }
+
+    /// Character and paragraph styles that a scale enlarged lose the noise of the multiplication, the
+    /// character attributes of a paragraph style too. Styles at the data's own size stay as read.
+    #[test]
+    fn enlarged_text_styles_have_no_noise_in_their_lengths() {
+        let noisy = 1.1 * 3.0;
+        for (scale, want) in [(3.0, 3.3), (1.0, noisy)] {
+            let attrs = |key: &str| serde_json::Map::from_iter([(key.to_string(), serde_json::json!(noisy))]);
+            let mut body = vectorcraft_doc::TextStyleDef::new("Body", attrs("left_indent"));
+            body.char_attrs = attrs("size");
+            let mut doc = Document::new(100.0, 100.0);
+            doc.char_styles = vec![vectorcraft_doc::TextStyleDef::new("Large", attrs("size"))].into();
+            doc.para_styles = vec![body].into();
+            tidy_scaled_styles(&mut doc, scale);
+            let (large, body) = (&doc.char_styles[0], &doc.para_styles[0]);
+            let lengths = [&large.attrs["size"], &body.attrs["left_indent"], &body.char_attrs["size"]].map(|v| v.as_f64());
+            assert_eq!(lengths, [Some(want); 3], "{scale}");
+        }
+    }
+
+    /// All type of a thread gets the same distance between its implicit tab stops when one of its
+    /// frames has a tab. Type in no thread that has one keeps the standard distance.
+    #[test]
+    fn a_tab_in_one_frame_scales_the_tab_distance_of_its_whole_thread() {
+        let mut doc = Document::new(100.0, 100.0);
+        let layer = doc.layers[0].id;
+        let [with_tab, threaded, single] = ["A\ttab", "without", "alone"].map(|words| {
+            let id = doc.alloc_id();
+            let style = vectorcraft_doc::CharStyle { size: 3.0, ..Default::default() };
+            let mut text = TextObject::point(craft_geom::Point::ZERO, words, style);
+            text.xf = Affine::scale(10.0);
+            doc.insert(Some(layer), usize::MAX, Node::new(id, NodeKind::Text(Box::new(text)))).unwrap();
+            id
+        });
+        doc.text_threads.push(vec![with_tab, threaded]);
+        // Before the scale the matrices enlarged no area.
+        let areas = HashMap::from([with_tab, threaded, single].map(|id| (id, 1.0)));
+        let enlarged = enlarged_type(&doc, 10.0, &areas);
+        let interval = |id: NodeId| enlarged.get(&id).map(|t| (t.runs[0].style.size, t.para.default_tab_interval));
+        let wider = Some(10.0 * vectorcraft_doc::text::DEFAULT_TAB_INTERVAL);
+        assert_eq!([with_tab, threaded, single].map(interval), [Some((30.0, wider)), Some((30.0, wider)), Some((30.0, None))]);
     }
 
     /// Layers, opacity masks, graphic styles and symbols read in the units of a page scaled up to
@@ -7402,7 +7636,7 @@ mod candidate_tests {
             n.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(shape(doc.alloc_id()), true)));
             let id = doc.insert(Some(doc.layers[0].id), 0, n).unwrap();
             doc.graphic_styles.push(vectorcraft_doc::GraphicStyle::new("Wide", look(width)));
-            scale_read_document(&mut doc, 10.0, true, false, &mut vec![]);
+            scale_read_document(&mut doc, 10.0, true, false, &HashSet::new(), &mut vec![]);
             let n = doc.node(id).unwrap();
             let mask = &n.extras().mask.as_ref().unwrap().art.appearance;
             let style = &doc.graphic_style("Wide").unwrap().appearance;
