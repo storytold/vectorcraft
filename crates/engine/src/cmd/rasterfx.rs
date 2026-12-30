@@ -1781,11 +1781,11 @@ fn split_items(out: &mut Document, n: &Node) -> Option<Node> {
     if !blends && !splits_items(n) {
         return None;
     }
-    expand_split_path(out, n, &mut |d, path, rule, st| Some(stroke_piece(d, path, rule, st)), blends)
+    expand_split_path(out, n, &mut |d, path, rule, st| Some(stroke_piece(d, path, rule, st)), blends, false)
 }
 
-pub(crate) fn expand_split_path(d: &mut Document, n: &Node, stroke_art: effects::StrokeArt<'_>, blends: bool) -> Option<Node> {
-    let mut expanded = effects::expand_leaf(d, n, stroke_art)?;
+pub(crate) fn expand_split_path(d: &mut Document, n: &Node, stroke_art: effects::StrokeArt<'_>, blends: bool, rows_only: bool) -> Option<Node> {
+    let mut expanded = if rows_only { effects::expand_leaf_rows(d, n, stroke_art) } else { effects::expand_leaf(d, n, stroke_art) }?;
     // The split rows composite as one element in an enclosing knockout group.
     if blends
         && n.knockout == Knockout::Neutral

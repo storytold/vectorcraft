@@ -9,7 +9,7 @@ use std::sync::Arc;
 use craft_geom::{Affine, Rect};
 use craft_raster3d::{Limits, Scene, Vertex, srgb_to_linear, try_encode, try_render_cpu, try_shadow_maps};
 use vectorcraft_doc::color::{Color, Paint};
-use vectorcraft_doc::{Appearance, ImageBlob, ImageObject, Node, NodeId, NodeKind, RasterColorModel};
+use vectorcraft_doc::{Appearance, Document, Effect, ImageBlob, ImageObject, Node, NodeId, NodeKind, RasterColorModel};
 use vectorcraft_three_d::{Light, MeshProjection};
 
 use super::SolidMesh;
@@ -73,6 +73,36 @@ pub fn members_rendered_warning(doc: &vectorcraft_doc::Document, n: &Node) -> Op
 fn renders(n: &Node) -> bool {
     let rendered = |fx: &vectorcraft_doc::Effect| fx.visible && crate::renders_image(fx);
     n.appearance.effects.iter().any(rendered) || n.appearance.items.iter().any(|i| i.visible() && i.effects().iter().any(rendered))
+}
+
+/// Does `n` need recoloring before its selected 3D effects build Rendered images?
+pub(crate) fn makes_image(doc: Option<&Document>, n: &Node) -> bool {
+    let index = |effects: &[Effect], revolves| {
+        if revolves { effects.iter().position(|fx| fx.visible && crate::is_revolve(&fx.id)) } else { super::solid(effects).map(|(at, _)| at) }
+    };
+    let renders = |effects: &[Effect], at: usize| crate::renders_image(&effects[at]) && !reshapes_paths_only(&effects[at + 1..]);
+    let no_fallback = || doc.is_none_or(|d| own_rendered_warning(d, n).is_none());
+    let own = &n.appearance.effects;
+    if let Some(at) = index(own, true).or_else(|| index(own, false)) {
+        return renders(own, at) && no_fallback();
+    }
+
+    let revolves = crate::has_revolve(n);
+    let rendered_rows = n.appearance.items.iter().filter(|i| i.visible()).filter_map(|i| {
+        let effects = i.effects();
+        let at = index(effects, revolves)?;
+        crate::renders_image(&effects[at]).then_some(&effects[at + 1..])
+    });
+    // The warning covers the whole object, so it decides only when exactly one row uses Rendered.
+    // Count all rendered rows, including rows with a later path-only effect.
+    let mut can_make_image = false;
+    for (row, later) in rendered_rows.enumerate() {
+        can_make_image = can_make_image || !reshapes_paths_only(later);
+        if can_make_image && row > 0 {
+            return true;
+        }
+    }
+    can_make_image && no_fallback()
 }
 
 /// [`rendered_warning`] for `n` by itself, without the effects of the groups and layers around it.

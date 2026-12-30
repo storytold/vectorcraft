@@ -7436,6 +7436,7 @@ fn as_art_carrying(
         let mut ran = n.appearance.effects.clone();
         carry.hide_skipped(&mut ran);
         art.appearance.effects = crate::raster::on_art(&ran, n.id.0);
+        drop_idle_bevel(&mut art, n);
     }
     Some((with_attributes(art, n), carry))
 }
@@ -7544,6 +7545,7 @@ pub(crate) fn dressed(mut art: Node, n: &Node) -> Node {
         art.extras_mut().graph_design_art = true;
     }
     art.appearance.effects = crate::raster::on_art(&n.appearance.effects, n.id.0);
+    drop_idle_bevel(&mut art, n);
     art
 }
 
@@ -7552,7 +7554,17 @@ fn dressed_keeping_effects(mut art: Node, n: &Node) -> Node {
     let effects = std::mem::take(&mut art.appearance.effects);
     let mut art = dressed(art, n);
     art.appearance.effects = effects;
+    drop_idle_bevel(&mut art, n);
     art
+}
+
+/// Take the visible Vector Bevel effects off `art`, a group made of `n`, when `n` is an image or a symbol
+/// instance. They make no facets of such an object ([`crate::vector_bevel_art`]), and would make them of the
+/// group.
+fn drop_idle_bevel(art: &mut Node, n: &Node) {
+    if matches!(n.kind, NodeKind::Image(_) | NodeKind::SymbolInstance { .. }) {
+        art.appearance.effects.retain(|e| !(e.visible && e.id == crate::VECTOR_BEVEL));
+    }
 }
 
 /// The art of `n` whose own effects split at `t` ([`copied_raster_at`]): the art the effects before
