@@ -790,11 +790,19 @@ fn shapes_of<'a>(doc: &'a Document, roots: &[NodeId], take: Take, open_filled_as
     (shapes, used)
 }
 
+fn holds_locked(n: &Node) -> bool {
+    n.locked || n.children().into_iter().flatten().any(|c| holds_locked(c))
+}
+
 /// The path and compound leaves of `n` as it is drawn, evaluating a live Blend (and any Blend in
 /// its steps) into its keys and generated steps. Hidden and locked art gives nothing, as with
 /// [`collect_members`].
 fn blend_leaves(doc: &Document, n: &Node, masks: &mut Vec<Area>, out: &mut Vec<Node>) {
     if !n.visible || n.locked {
+        return;
+    }
+    if n.extras().shaper.is_some() {
+        n.children().into_iter().flatten().skip(1).for_each(|c| blend_leaves(doc, c, masks, out));
         return;
     }
     match &n.kind {
@@ -811,6 +819,9 @@ fn blend_leaves(doc: &Document, n: &Node, masks: &mut Vec<Area>, out: &mut Vec<N
             // A clip group that paints an area is one input, its clipping path's area, as in the
             // expanded document; other clipping groups give their members cut to the mask.
             if is_clip_input(doc, n) || evaluated_clip_input(doc, n) {
+                if holds_locked(n) {
+                    return;
+                }
                 if masks.is_empty() {
                     out.push(n.clone());
                 } else if let Some(cut) = cut_clip_group(doc, n, masks) {
@@ -879,7 +890,16 @@ fn cut_clip_group(doc: &Document, n: &Node, masks: &[Area]) -> Option<Node> {
         let NodeKind::Group { children, .. } = &mut cut.kind else { return None };
         let child = children.get_mut(n.clipping_path_index()?)?;
         let child = Arc::make_mut(child);
-        *child.path_data_mut()? = cut_path;
+        match &mut child.kind {
+            NodeKind::Path { .. } => *child.path_data_mut()? = cut_path,
+            NodeKind::Compound { children, .. } => {
+                let template = children.iter().find(|c| c.path_data().is_some())?;
+                let mut single = (**template).clone();
+                *single.path_data_mut()? = cut_path;
+                *children = vec![Arc::new(single)];
+            }
+            _ => return None,
+        }
     }
     Some(cut)
 }
