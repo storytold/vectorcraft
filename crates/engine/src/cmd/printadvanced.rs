@@ -1087,6 +1087,10 @@ impl<'a> CharacterOutlines<'a> {
             // The characters are at the drawing level of the type.
             self.outline(text, OutlineDepth { remaining: depth.remaining + 1, clip_groups: None, ..depth }, inline_depth, rows)?;
         }
+        // Copies without room are refused before they are made. The charge below counts those made.
+        if effects::framed_group_copies(&group, frames) > self.remaining.get() {
+            return Err(self.artwork_limit());
+        }
         let nodes = group.count_with_masks();
         let made = effects::framed_group_art_within(Some(self.doc), group, frames, self.remaining.get());
         let art = made.ok_or_else(|| self.row_effect_error())?;

@@ -3962,7 +3962,9 @@ pub fn keep_knockout_element(n: &Node, knocked_out: bool, apart: &mut Node) {
         return;
     }
     apart.knockout = Knockout::Off;
-    if let Some(inner) = apart.children_mut().into_iter().flatten().find(|c| c.id == n.id && c.clips()) {
+    if let Some(at) = crate::reshape::painted_clip_inner_at(apart)
+        && let Some(inner) = apart.children_mut().and_then(|parts| parts.get_mut(at))
+    {
         Arc::make_mut(inner).knockout = Knockout::On;
     }
 }

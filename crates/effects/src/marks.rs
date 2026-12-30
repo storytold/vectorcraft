@@ -234,16 +234,30 @@ pub(crate) fn carrying(piece: Node, mut boxes: Vec<Arc<Node>>) -> Node {
 /// ([`vectorcraft_doc::NodeExtras::told_pieces`]). The two copies of a path that an effect
 /// makes share one too, so the marks have to be a group. Copies that live objects make have the id 0
 /// and are told apart only where the group is marked ([`vectorcraft_doc::NodeExtras::carries_marks`]),
-/// also once print gives them ids ([`untold_marked_copy`]). An object and its 3D art in a group that the
+/// also once print gives them ids ([`copy_in_marks`]). An object and its 3D art in a group that the
 /// art measures ([`vectorcraft_doc::NodeExtras::measured_by_last`]) share one as well, and are no copy.
 fn marked_copy(n: &Node) -> Option<(&Arc<Node>, &Arc<Node>)> {
     copy_and_marks(n).filter(|(_, marks)| !marks.extras().untold_marks)
 }
 
-/// The copy and its marks when `n` is a group that [`with_marks`] made of an object whose marks are not told
-/// apart from its shapes under the id that print gave it ([`vectorcraft_doc::NodeExtras::untold_marks`]).
-pub(crate) fn untold_marked_copy(n: &Node) -> Option<(&Arc<Node>, &Arc<Node>)> {
-    copy_and_marks(n).filter(|(_, marks)| marks.extras().untold_marks)
+/// The copy and its marks when `n` is a group that [`with_marks`] made, also of an object whose marks are
+/// not told apart from its shapes: under the id that print gave it
+/// ([`vectorcraft_doc::NodeExtras::untold_marks`]), or under the id 0 with [`flagged_marks`].
+pub(crate) fn copy_in_marks(n: &Node) -> Option<(&Arc<Node>, &Arc<Node>)> {
+    let flagged = || {
+        let [piece, marks] = n.children()?.as_slice() else { return None };
+        (marks.extras().clip_apart && marks.name.as_deref() == Some(TrimMarks::GROUP_NAME)).then_some((piece, marks))
+    };
+    if n.id == NodeId(0) { flagged() } else { copy_and_marks(n) }
+}
+
+/// `marks`, those that each copy of an object carries ([`carried_marks`]), flagged when they have
+/// the id 0, for [`copy_in_marks`] to find them.
+pub(crate) fn flagged_marks(mut marks: Node) -> Node {
+    if marks.id == NodeId(0) {
+        marks.extras_mut().clip_apart = true;
+    }
+    marks
 }
 
 /// The two members of `n`, a group that [`with_marks`] made of a copy with an id and its marks, or that

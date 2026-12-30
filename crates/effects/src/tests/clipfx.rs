@@ -1871,6 +1871,40 @@ fn a_clip_groups_own_fill_goes_through_the_effects_of_the_group_when_its_clippin
     assert!(inner.appearance.items.is_empty(), "{:?}", inner.appearance.items);
 }
 
+/// The shadow of a clip group's own fill, which paints inside the clip beside the strokes of its clipping type,
+/// is scaled with each copy of the group. The shadow of such a clip group in a group, around copies of its own,
+/// stays as it is in the copies of the group. Both are so with the id 0 on every object too.
+#[test]
+fn the_shadow_of_a_clip_groups_own_fill_follows_the_copies_with_the_id_zero() {
+    fn as_step(mut n: Node) -> Node {
+        n.id = NodeId(0);
+        for c in n.children_mut().into_iter().flatten() {
+            *c = Arc::new(as_step(Node::clone(c)));
+        }
+        n
+    }
+    let shadow = || fx("stylize.dropShadow", json!({"x": 5, "y": 5, "blur": 2}));
+    let feather = || fx("stylize.feather", json!({"radius": 5}));
+    let clipped = || clip_group(2, painted_type(3, false, true));
+    let mut copied = clipped();
+    copied.appearance.effects = vec![feather(), fx("distort.transform", json!({"moveH": 300, "copies": 1})), shadow()];
+    for (what, mut group) in [("the clip group", clipped()), ("a group around it", Node::group(NodeId(1), vec![Arc::new(copied)]))] {
+        group.appearance = Appearance::basic(Paint::solid(Color::rgb(1.0, 1.0, 0.0)), Paint::None, 0.0).into();
+        group.appearance.items[0].effects_mut().push(shadow());
+        group.appearance.effects = vec![feather(), fx("distort.transform", json!({"scaleH": 200, "scaleV": 200, "copies": 1}))];
+        let [named, step] = [group.clone(), as_step(group)].map(|group| {
+            let mut shadows = vec![];
+            crate::evaluate_container(None, &group).unwrap().walk(&mut |n| {
+                let effects = n.appearance.effects.iter().chain(n.appearance.items.iter().flat_map(|i| i.effects()));
+                shadows.extend(effects.filter(|e| e.id == "stylize.dropShadow").map(|e| e.params.clone()));
+            });
+            shadows
+        });
+        assert!(named.iter().any(|s| *s != named[0]), "{what}: the shadow of the fill is larger in the copy: {named:?}");
+        assert_eq!(step, named, "{what}");
+    }
+}
+
 #[test]
 fn a_clip_groups_own_gradient_spans_the_clip_when_its_clipping_type_strokes() {
     // A clip group with an unplaced linear gradient fill of its own and an Offset Path effect,

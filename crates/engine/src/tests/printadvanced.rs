@@ -2644,6 +2644,27 @@ fn simulated_character_outlines_keep_random_transforms_of_group_fills() {
     assert_eq!(fills, vec![expected; fills.len().max(1)]);
 }
 
+/// The copies that a Transform effect makes of type with a marked frame count toward the artwork limit.
+/// Without room for them print is refused, and the document stays as it is.
+#[test]
+fn simulated_character_outlines_count_the_copies_of_marked_type() {
+    use vectorcraft_doc::Effect;
+
+    let fixture = |copies: u32| {
+        let mut doc = Document::new(300.0, 100.0);
+        let mut framed = crop_marked_text(&mut doc, true);
+        framed.appearance.effects.push(Effect { id: "distort.transform".into(), params: json!({"moveH": 1, "copies": copies}), visible: true });
+        insert(&mut doc, framed);
+        doc
+    };
+    outline_simulated_characters("file.print", &mut fixture(2), 200).unwrap();
+    let mut doc = fixture(300);
+    let before = doc.clone();
+    let error = outline_simulated_characters("file.print", &mut doc, 200).unwrap_err();
+    assert!(error.to_string().contains("print artwork limit"), "{error}");
+    assert!(doc == before, "a refused print leaves the artwork intact");
+}
+
 /// A patch that a Transform effect with Random on turns by a share of 40 degrees.
 fn randomly_turned(doc: &mut Document, name: &str) -> Node {
     use vectorcraft_doc::Effect;

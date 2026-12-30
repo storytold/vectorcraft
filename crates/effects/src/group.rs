@@ -4568,6 +4568,9 @@ fn evaluated_container(
                 if PAINT_ROWS.get() > 0 {
                     art.extras_mut().paint_row_of = Some(n.id);
                 }
+                if n.id == NodeId(0) {
+                    flag_own_paint(&mut art);
+                }
                 Some(Arc::new(art))
             });
             sourced.collect()
@@ -4654,13 +4657,38 @@ fn copied_container_source(doc: Option<&Document>, n: &Node, t: usize, keep: fn(
     (m, guides, source)
 }
 
+/// Flag `art`, what an own fill or stroke of a group or layer with the id 0 paints, and the shapes in it
+/// ([`vectorcraft_doc::NodeExtras::clip_apart`]), for [`is_own_paint_art`].
+fn flag_own_paint(art: &mut Node) {
+    art.extras_mut().clip_apart = true;
+    if let NodeKind::Group { children, .. } = &mut art.kind {
+        children.iter_mut().for_each(|c| flag_own_paint(Arc::make_mut(c)));
+    }
+}
+
+/// Is `c`, a member of the evaluated art of the group or layer `id`, what one of its own fills or strokes
+/// paints? That art has the id of the group, and so has each shape in it, but a copy of the group that a
+/// Transform effect made holds members with other ids. The members of a group with the id 0 can have that
+/// id too, so there a flag tells the art ([`flag_own_paint`]). A clip group taken apart has the same flag
+/// ([`crate::reshape::painted_clip_inner`]) and is no such art.
+pub(crate) fn is_own_paint_art(c: &Node, id: NodeId) -> bool {
+    fn alike(c: &Node, id: NodeId) -> bool {
+        let NodeKind::Group { children, .. } = &c.kind else { return c.id == id };
+        c.id == id && children.iter().all(|c| alike(c, id))
+    }
+    if id == NodeId(0) {
+        return c.id == id && c.extras().clip_apart && !c.clips() && crate::reshape::painted_clip_inner(c).is_none();
+    }
+    alike(c, id)
+}
+
 /// The bounds of the shapes that a Shaper group draws in `piece`, the evaluated art of the group
-/// `source`, whose own fills or strokes paint: without the art of those, which has the group's id,
+/// `source`, whose own fills or strokes paint: without the art of those ([`is_own_paint_art`]),
 /// in the art itself or in each copy that an earlier Transform effect made
 /// ([`crate::reshape::copied_container_art`]). Marks that are not told apart from the shapes of a copy
-/// ([`vectorcraft_doc::NodeExtras::untold_marks`]) count, though they have the group's id too.
+/// ([`crate::marks::copy_in_marks`]) count.
 fn faces_bounds(doc: Option<&Document>, source: &Node, piece: &Node) -> Option<Rect> {
-    if let Some((copy, marks)) = crate::marks::untold_marked_copy(piece) {
+    if let Some((copy, marks)) = crate::marks::copy_in_marks(piece) {
         return craft_geom::union_opt(faces_bounds(doc, source, copy), measured_bounds(doc, marks));
     }
     let members = piece.children()?;
@@ -4669,7 +4697,7 @@ fn faces_bounds(doc: Option<&Document>, source: &Node, piece: &Node) -> Option<R
         before.appearance.effects.truncate(t);
         return members.iter().fold(None, |b, copy| craft_geom::union_opt(b, faces_bounds(doc, &before, copy)));
     }
-    measured_bounds(doc, &Node::group(source.id, members.iter().filter(|c| c.id != source.id).cloned().collect()))
+    measured_bounds(doc, &Node::group(source.id, members.iter().filter(|c| !is_own_paint_art(c, source.id)).cloned().collect()))
 }
 
 /// The art of the Shaper group `source` without that of its own fills and strokes, when a shape it
@@ -4688,56 +4716,27 @@ fn unpainted_faces(doc: Option<&Document>, source: &Node) -> Option<Node> {
     Some(art.unwrap_or(bare))
 }
 
-/// Take the open subpaths out of the art that the own fills of the container `id` paint in `art`, its
-/// evaluated art, where those fills paint only closed ones ([`open_fills::fills_only_closed`]).
-fn settle_closed_parts(id: NodeId, art: &mut Node) {
-    let Some(members) = art.children_mut() else { return };
-    members.retain_mut(|c| {
-        if is_container(c) {
-            settle_closed_parts(id, Arc::make_mut(c));
-            return true;
-        }
-        if c.id != id || !c.appearance.items.iter().any(open_fills::fills_only_closed) {
-            return true;
-        }
-        let c = Arc::make_mut(c);
-        for i in &mut c.appearance.items {
-            i.effects_mut().retain(|e| e.id != open_fills::CLOSED_PARTS);
-        }
-        keep_closed_subpaths(c)
-    });
-}
-
-/// Take the open subpaths out of `n`, a path or compound path: art with several subpaths is a
-/// compound path once an effect has reshaped it. Is anything left?
-fn keep_closed_subpaths(n: &mut Node) -> bool {
-    match &mut n.kind {
-        NodeKind::Path { path, .. } => {
-            path.subpaths.retain(|sp| sp.closed);
-            !path.subpaths.is_empty()
-        }
-        NodeKind::Compound { children, .. } => {
-            children.retain_mut(|c| keep_closed_subpaths(Arc::make_mut(c)));
-            !children.is_empty()
-        }
-        _ => true,
-    }
-}
-
 /// Calls `f` with the art of each own fill and stroke of `n`, a group or layer, in `art`, what
 /// [`evaluate_container`] makes of `n`, and the place of that fill or stroke among those with art.
 /// Each copy that a Transform effect makes with the raster effects before it gives its own. Members that
 /// share the id of `n` count as that art too ([`each_own_paint_art_in`] leaves them out).
 pub fn each_own_paint_art(n: &Node, art: &Node, f: &mut dyn FnMut(usize, &Node)) {
+    if let Some((copy, _)) = crate::marks::copy_in_marks(art) {
+        return each_own_paint_art(n, copy, f);
+    }
     let Some(members) = art.children().filter(|_| has_own_paint(n)) else { return };
     if let Some(t) = crate::reshape::copied_container_raster_at(n) {
         let mut before = n.clone();
         before.appearance.effects.truncate(t);
+        if has_pathfinder(n) {
+            // The operation made one copy of the shapes that a Shaper group draws ([`combine_members`]).
+            before.extras_mut().shaper = None;
+        }
         return members.iter().for_each(|copy| each_own_paint_art(&before, copy, f));
     }
     // Inside the clip group of clipping type that paints strokes.
     let members = crate::reshape::painted_clip_inner(art).and_then(Node::children).unwrap_or(members);
-    members.iter().filter(|c| c.id == n.id).enumerate().for_each(|(row, c)| f(row, c));
+    members.iter().filter(|c| is_own_paint_art(c, n.id)).enumerate().for_each(|(row, c)| f(row, c));
 }
 
 /// [`each_own_paint_art`] for `art` evaluated with `doc`, without the members that share the id of `n`.
@@ -4861,25 +4860,26 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
     let mut ran = n.appearance.effects.clone();
     left.hide_skipped(&mut ran);
     let about = measure(measured).zip(ran.get(t).map(|e| crate::reshape::params_on(&ran, e, measured, n.id.0, measure)));
-    if closes_later {
-        settle_closed_parts(n.id, &mut piece);
-    }
     // The source can hold its type as outlines already, whose marks go around the type itself.
     let mut listed = m.clone();
     listed.appearance.effects.clone_from(&source.appearance.effects);
-    let marks = crate::marks::carried_marks(doc, &listed, &mut piece);
+    let marks = crate::marks::carried_marks(doc, &listed, &mut piece).map(crate::marks::flagged_marks);
     // A layer's copies are groups in it.
     if let NodeKind::Layer { children, clip, .. } = &mut piece.kind {
         piece.kind = NodeKind::Group { children: std::mem::take(children), clip: *clip };
     }
     let piece = crate::marks::with_marks(piece, marks);
-    let (art, effects) = crate::reshape::copied_container_art(doc, n, t, piece, about, &mut left);
+    let (art, effects) = crate::reshape::copied_container_art(doc, (n, &source), t, piece, about, &mut left);
     let copies = art.children().cloned().unwrap_or_default();
     // The copies take the place of the members and of a Shaper group's original shapes.
     drop_shaper_sources(&mut m);
     if let NodeKind::Group { children, clip } | NodeKind::Layer { children, clip, .. } = &mut m.kind {
         *children = copies;
         *clip = false;
+    }
+    if m.extras().clip_apart {
+        // The copies hold the clip group that was taken apart, not `m`.
+        m.extras_mut().clip_apart = false;
     }
     m.appearance.items.clear();
     m.appearance.contents_index = None;
