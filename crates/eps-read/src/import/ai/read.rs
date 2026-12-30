@@ -1116,6 +1116,9 @@ struct Reader<'a> {
     symbol_art_bounds: HashMap<String, Option<Rect>>,
     /// The objects with ids in the art of the symbols read, by the symbol's name in the document.
     symbol_parts: HashMap<String, dynamic::Parts>,
+    /// The paths of those that are type with a drawn look that shows beside it ([`Self::looks_beside`]), by
+    /// the symbol's name in the document.
+    symbol_type_looks: HashMap<String, HashSet<Vec<u32>>>,
     /// The symbol list's names, in the Symbols panel's order (`%AI24_BeginSymbolList`).
     symbol_list: Option<Vec<String>>,
     /// The symbols read were checked for instances of symbols the file doesn't have.
@@ -1804,6 +1807,7 @@ impl<'a> Reader<'a> {
             symbol_suffix: HashMap::new(),
             symbol_art_bounds: HashMap::new(),
             symbol_parts: HashMap::new(),
+            symbol_type_looks: HashMap::new(),
             symbol_list: None,
             symbols_checked: false,
             symbol: None,
