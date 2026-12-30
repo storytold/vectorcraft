@@ -606,6 +606,9 @@ pub(super) fn set_live_shape(s: &mut Session, p: &Value) -> Result<Value> {
                 *live = Some(Box::new(new.clone()));
                 *path = new.to_path();
             }
+            if matches!((old, new), (LiveShape::Ellipse { pie: was, .. }, LiveShape::Ellipse { pie: now, .. }) if was != now) {
+                vectorcraft_tools::addons::box3d::CustomShape::forget_kept_cut(n);
+            }
         }
         for id in &ids {
             let Some(NodeKind::Path { path, live, .. }) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };

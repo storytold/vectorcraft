@@ -21,7 +21,7 @@ use craft::ui::runtime::env::{Env, LengthUnits, UnitKind};
 use craft::ui::text::NumberField;
 use egui::{IdSalt, Ui};
 use serde_json::{Map, Value, json};
-use vectorcraft_tools::addons::box3d::{self, CustomShape};
+use vectorcraft_tools::addons::box3d::{self, CustomShape, DEFAULT_CUT, spans_full_turn};
 use vectorcraft_tools::shape::MAX_CORNER_RADIUS;
 
 use crate::VectorcraftApp;
@@ -471,19 +471,20 @@ fn draw_arc_controls(app: &mut VectorcraftApp, ui: &mut Ui, fields: &ShapeFields
     const MODES: [Choice; 4] =
         [("pie", "Slice", "target"), ("chord", "Closed", "circle-off"), ("arc", "Arc", "dc-arc"), ("whole", "Open", "dc-ellipse")];
     let Some(m_id) = choice(ui, fields.rank, "Arc", mode.unwrap_or(""), &MODES) else { return };
-    if m_id == "whole" {
-        let tool = [("arcMode", json!(m_id)), ("arcStart", json!(0.0)), ("arcEnd", json!(0.0))];
-        return fields.apply(app, &tool, json!({ "arcMode": m_id, "startAngle": 0.0, "endAngle": 360.0 }));
+    let mut tool = vec![("arcMode", json!(m_id))];
+    if let Some((start, end)) = start_deg.zip(end_deg).map(|shown| tool_angles(m_id, shown)) {
+        tool.extend([("arcStart", json!(start)), ("arcEnd", json!(end))]);
     }
-    match (start_deg, end_deg) {
-        (Some(start), Some(end)) => {
-            let sweep = (end - start).abs();
-            let (s0, e0) = if sweep < 1e-4 || (sweep - 360.0).abs() < 1e-4 { (0.0, 270.0) } else { (start, end) };
-            let tool = [("arcMode", json!(m_id)), ("arcStart", json!(s0)), ("arcEnd", json!(e0))];
-            fields.apply(app, &tool, json!({ "arcMode": m_id, "startAngle": s0, "endAngle": e0 }));
-        }
-        // Shapes with angles of their own keep them; a whole one gets the angles the command gives it.
-        _ => fields.apply(app, &[("arcMode", json!(m_id))], json!({ "arcMode": m_id })),
+    // Each selected shape keeps its own angles, and the command gives a cut to one that had none.
+    fields.apply(app, &tool, json!({ "arcMode": m_id }));
+}
+
+/// The angles the shape tool takes with the arc mode `mode` when the fields show `shown`. Open keeps them for the next cut.
+fn tool_angles(mode: &str, shown: (f64, f64)) -> (f64, f64) {
+    match (spans_full_turn(shown), mode) {
+        (false, _) => shown,
+        (true, "whole") => (0.0, 0.0),
+        (true, _) => DEFAULT_CUT,
     }
 }
 
