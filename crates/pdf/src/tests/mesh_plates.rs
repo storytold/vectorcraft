@@ -188,21 +188,28 @@ fn separations_warn_about_a_mesh_on_the_artboards_that_print() {
 }
 
 /// A file whose mesh lost its ink gives the warning when a brush on the printed artboard shows it, also when the file is
-/// placed on another artboard too.
+/// placed on another artboard too, and when it is in a symbol or a pattern of the brush. A symbol that draws a brushed
+/// stroke is left out of the brush, and so is the file in it.
 #[test]
 fn separations_warn_about_a_mesh_in_a_file_that_a_brush_shows() {
     use std::sync::Arc;
     use vectorcraft_brush::{Brush, BrushKind, Scatter, store};
-    use vectorcraft_doc::{ImageBlob, LinkInfo, PlacedDocument, placed_document};
+    use vectorcraft_doc::{ImageBlob, LinkInfo, PatternDef, PlacedDocument, Symbol, placed_document};
 
     let set: PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations"}, "artboards": "range", "range": "1"})).unwrap();
     let square = |id: u64, paint: Paint| {
         let look = Appearance::basic(paint, Paint::None, 0.0);
         Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look)
     };
-    for (key, brushed, beside, expected) in
-        [("mesh-in-brush", true, false, 1), ("mesh-in-brush-and-beside", true, true, 1), ("mesh-beside", false, true, 0)]
-    {
+    for (key, tile, brushed, beside, expected) in [
+        ("mesh-in-brush", "file", true, false, 1),
+        ("mesh-in-brush-and-beside", "file", true, true, 1),
+        ("mesh-beside", "file", false, true, 0),
+        ("mesh-in-symbol", "symbol", true, false, 1),
+        ("mesh-in-symbol-beside", "symbol", false, true, 0),
+        ("mesh-in-pattern", "pattern", true, false, 1),
+        ("mesh-in-brushed-symbol", "brushed symbol", true, false, 0),
+    ] {
         let mut d = mesh_doc(&Paint::solid(CYAN), &Paint::solid(CYAN), &[("Gold", ORANGE)], None);
         let mut second = d.artboards[0].clone();
         second.id += 1;
@@ -226,12 +233,25 @@ fn separations_warn_about_a_mesh_in_a_file_that_a_brush_shows() {
         placed_document::prime(&placed(0.0), blob.bytes.clone(), (Document::new(20.0, 20.0), art, Rect::new(0.0, 0.0, 20.0, 20.0)));
         d.images.insert(key.into(), blob);
         let file = |id: u64, x: f64| Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(placed(x))));
-        store(&mut d, &[Brush { name: "Files".into(), kind: BrushKind::Scatter(Scatter { art: file(1, 0.0), ..Default::default() }) }]);
-        if brushed {
+        let line = |id: u64| {
             let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
             look.stroke_mut().unwrap().brush = Some("Files".into());
-            let line = Node::path(NodeId(902), shapes::line((20.0, 50.0).into(), (180.0, 50.0).into()), look);
-            d.insert(d.default_layer(), 0, line).unwrap();
+            Node::path(NodeId(id), shapes::line((20.0, 50.0).into(), (180.0, 50.0).into()), look)
+        };
+        let mut held = vec![Arc::new(file(3, 0.0))];
+        if tile == "brushed symbol" {
+            held.push(Arc::new(line(4)));
+        }
+        d.symbols.push(Symbol { name: "Holder".into(), art: Arc::new(Node::group(NodeId(2), held)), dynamic: false });
+        d.patterns.push(PatternDef::new("Files", vec![Arc::new(file(5, 0.0))]));
+        let art = match tile {
+            "file" => file(1, 0.0),
+            "pattern" => square(1, Paint::Pattern { pattern: "Files".into(), xf: craft_geom::Affine::IDENTITY }),
+            _ => Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Holder".into(), xf: craft_geom::Affine::IDENTITY }),
+        };
+        store(&mut d, &[Brush { name: "Files".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
+        if brushed {
+            d.insert(d.default_layer(), 0, line(902)).unwrap();
         }
         if beside {
             d.insert(d.default_layer(), 0, file(903, 1050.0)).unwrap();

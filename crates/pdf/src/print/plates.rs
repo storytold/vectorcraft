@@ -1961,7 +1961,8 @@ pub(super) fn used_placed_art_with_brushes(doc: &Document) -> Vec<(String, Arc<N
     MaskBrushes::new(doc).used_placed_art(doc)
 }
 
-/// [`used_placed_art_with_brushes`], and the keys of the files whose art the brushes that strokes draw with show.
+/// [`used_placed_art_with_brushes`], and the keys of the files whose art the brushes that strokes draw with show, in
+/// the symbols and patterns of their tiles too.
 pub(super) fn used_placed_art_and_brush_files(doc: &Document) -> (Vec<(String, Arc<Node>)>, BTreeSet<String>) {
     let files = RefCell::new(BTreeSet::new());
     if doc.placed_resource_documents().next().is_none() {
@@ -1970,18 +1971,50 @@ pub(super) fn used_placed_art_and_brush_files(doc: &Document) -> (Vec<(String, A
     let brushes = MaskBrushes::new(doc);
     // The brush tiles already searched, by their address.
     let searched = RefCell::new(HashSet::new());
+    let definitions = RefCell::new((BTreeSet::new(), BTreeSet::new()));
     let used = doc.used_placed_art_with_brushes(|file, name| {
         let art = brushes.named(file, name).map_or_else(Vec::new, |brush| brush.art());
-        let mut waiting: Vec<&Node> = art.iter().copied().filter(|n| searched.borrow_mut().insert(std::ptr::from_ref(*n))).collect();
-        while let Some(n) = waiting.pop() {
-            if let NodeKind::PlacedDocument(p) = &n.kind {
-                files.borrow_mut().insert(p.key.clone());
+        for tile in &art {
+            // Strokes leave out the instances and patterns of a tile that draw with a brush.
+            if searched.borrow_mut().insert(std::ptr::from_ref(*tile))
+                && let Some(tile) = vectorcraft_brush::drawn_tile(doc, tile)
+            {
+                add_tile_files(doc, &tile, &mut definitions.borrow_mut(), &mut files.borrow_mut());
             }
-            waiting.extend(n.children().into_iter().flatten().filter(|c| c.visible).map(|c| &**c));
         }
         art
     });
     (used, files.into_inner())
+}
+
+/// Add the keys of the files that `tile` shows to `files`, those in the art of its symbols and patterns included.
+/// `symbols` and `patterns` name the definitions already searched.
+fn add_tile_files(doc: &Document, tile: &Node, (symbols, patterns): &mut (BTreeSet<String>, BTreeSet<String>), files: &mut BTreeSet<String>) {
+    let mut waiting = vec![tile];
+    while let Some(n) = waiting.pop() {
+        let inline: &[_] = if let NodeKind::Text(t) = &n.kind { &t.runs } else { &[] };
+        let mut used: Vec<&str> = inline.iter().filter_map(|r| r.inline.as_ref()).map(|art| art.symbol.as_str()).collect();
+        match &n.kind {
+            NodeKind::PlacedDocument(p) => {
+                files.insert(p.key.clone());
+            }
+            NodeKind::SymbolInstance { symbol, .. } => used.push(symbol),
+            _ => {}
+        }
+        for name in used {
+            // An instance draws the art of its symbol whether or not the root of the art is shown.
+            if symbols.insert(name.to_owned()) {
+                waiting.extend(doc.symbol(name).map(|s| &*s.art));
+            }
+        }
+        for name in super::tiles::drawn_patterns(n, |name| doc.symbol(name).map(|s| &*s.art)) {
+            let art = doc.pattern(&name).map_or(&[][..], |p| &p.art);
+            if patterns.insert(name) {
+                waiting.extend(art.iter().filter(|n| n.visible).map(|n| &**n));
+            }
+        }
+        waiting.extend(n.children().into_iter().flatten().filter(|c| c.visible).map(|c| &**c));
+    }
 }
 
 /// Add the names that the art of the brushes of `doc` and of the files placed in it uses to `taken`.
