@@ -2720,8 +2720,7 @@ fn expand_node_except(
     let _marks = super::intertwine::marks_around(d, id);
     let _shapes = effects::TypeOnOnePath::under_ancestors_of(d, id);
     let next = d.peek_next_id();
-    // Art from outside the layers has the ids that [`settle_expanded_ids`] can refuse.
-    let document_before = shows_stored_art(&n).then(|| d.clone());
+    let document_before = can_be_refused(d, &n).then(|| d.clone());
     let budget = (raster.images, raster.pixels, raster.blends_lost, raster.wrap_dropped);
     let left = raster.left_counts();
     let mut listed = vec![];
@@ -2791,6 +2790,8 @@ fn expand_node_except(
             raster.note_refused(at, refusals);
             return;
         }
+        // A layer that this copy shares copies its members when one of them changes.
+        drop(document_before);
         if let Some(slot) = d.node_mut(at) {
             *slot = m;
         }
@@ -2798,18 +2799,39 @@ fn expand_node_except(
     out.extend(listed.into_iter().map(|(id, _)| id));
 }
 
-/// Does `n`, or an object in it or in their opacity masks, show art that is stored outside the layers:
-/// a symbol's, as an instance or an inline graphic of type, or a placed document's?
-fn shows_stored_art(n: &Node) -> bool {
-    let mut shows = false;
-    vectorcraft_doc::swatches::walk_with_masks(n, &mut |n| {
-        shows |= match &n.kind {
-            NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) => true,
-            NodeKind::Text(t) => t.runs.iter().any(|r| r.inline.is_some()),
-            _ => false,
-        };
-    });
-    shows
+/// Can [`settle_expanded_ids`] refuse the art that object `n` of `d` expands to? It can refuse any art when
+/// few ids are left, and otherwise only art with a blend that becomes a group. Such a blend is in `n`, in a
+/// symbol that `n` shows as an instance or as an inline graphic of type, or in a placed document, which
+/// counts as holding one. Opacity masks and the symbols that a symbol shows are looked through as well.
+fn can_be_refused(d: &Document, n: &Node) -> bool {
+    /// More ids than the objects of one expansion can take.
+    const ENOUGH_IDS: u64 = 1 << 32;
+    if d.ids_left() < ENOUGH_IDS {
+        return true;
+    }
+    let mut found = false;
+    let mut seen = HashSet::new();
+    let mut parts = vec![n];
+    while let Some(part) = parts.pop() {
+        let mut names: Vec<&str> = vec![];
+        vectorcraft_doc::swatches::walk_with_masks(part, &mut |n| match &n.kind {
+            NodeKind::Blend { .. } | NodeKind::PlacedDocument(_) => found = true,
+            NodeKind::SymbolInstance { symbol, .. } => names.push(symbol),
+            NodeKind::Text(t) => names.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|art| art.symbol.as_str())),
+            _ => {}
+        });
+        if found {
+            return true;
+        }
+        for name in names {
+            if seen.insert(name)
+                && let Some(symbol) = d.symbol(name)
+            {
+                parts.push(&symbol.art);
+            }
+        }
+    }
+    false
 }
 
 /// Give the objects in `m`, art that takes the place of object `at` of `d`, ids that no other object has.

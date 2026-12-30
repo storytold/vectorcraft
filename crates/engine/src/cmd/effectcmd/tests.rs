@@ -385,16 +385,23 @@ fn square_masked_by_a_random_blend(d: &mut vectorcraft_doc::Document) -> vectorc
     n
 }
 
-/// A document with one object, listed with it, that shows a square masked by a random blend and casts a
-/// shadow: a symbol instance, type with an inline graphic, or a placed document.
-fn document_showing_stored_art(what: &str) -> (vectorcraft_doc::Document, NodeId) {
+/// A document with one object, listed with it, that casts a shadow: a blend of two squares, or a symbol
+/// instance, type with an inline graphic or a placed document that shows a square masked by a random blend.
+fn document_with_shadowed_art(what: &str) -> (vectorcraft_doc::Document, NodeId) {
     use craft_geom::{Affine, Point, Rect};
     use std::sync::Arc;
     use vectorcraft_doc::text::{InlineArt, TextRun};
-    use vectorcraft_doc::{Document, ImageBlob, LinkInfo, Node, PlacedDocument, Symbol, TextObject};
+    use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, Document, ImageBlob, LinkInfo, Node, PlacedDocument, Symbol, TextObject};
 
     let mut d = Document::new(400.0, 400.0);
-    let kind = if what == "placed document" {
+    let kind = if what == "blend" {
+        let keys = [100.0, 200.0].map(|x| {
+            let shape = craft_geom::shapes::rectangle(Rect::new(x, 100.0, x + 20.0, 120.0));
+            Arc::new(Node::path(d.alloc_id(), shape, Appearance::default_art()))
+        });
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        NodeKind::Blend { children: keys.to_vec(), spec }
+    } else if what == "placed document" {
         let mut file = Document::new(400.0, 400.0);
         file.raise_next_id(1_000);
         let square = square_masked_by_a_random_blend(&mut file);
@@ -436,10 +443,11 @@ fn document_showing_stored_art(what: &str) -> (vectorcraft_doc::Document, NodeId
 
 /// An object whose expanded art would have too many objects, or gets no ids, stays as it is, and the
 /// document does not keep the image made of its shadow. The raster budget gets back what the image took.
+/// The blend, whose steps have no ids of their own until it expands, is tried without ids only.
 #[test]
-fn an_object_left_whole_leaves_no_image_of_its_stored_art() {
-    for what in ["symbol instance", "inline graphic", "placed document"] {
-        let (d, id) = document_showing_stored_art(what);
+fn an_object_left_whole_leaves_no_image_of_its_art() {
+    for what in ["blend", "symbol instance", "inline graphic", "placed document"] {
+        let (d, id) = document_with_shadowed_art(what);
         let expand = |objects_left, next_id| {
             let mut d = d.clone();
             d.raise_next_id(next_id);
@@ -454,10 +462,14 @@ fn an_object_left_whole_leaves_no_image_of_its_stored_art() {
         assert!(expanded.images.len() > d.images.len(), "{what}: the shadow becomes an image");
         assert!(budget.images < super::MAX_RASTER_IMAGES, "{what}");
 
-        let spent = 1_000 - budget.objects_left;
-        assert!(spent > 0, "{what}");
-        // One object too few, then no id left below the limit of 2^62.
-        for (objects_left, next_id) in [(spent - 1, 0), (1_000, 1 << 62)] {
+        // No id left below the limit of 2^62, then one object too few.
+        let mut cases = vec![(1_000, 1 << 62)];
+        if what != "blend" {
+            let spent = 1_000 - budget.objects_left;
+            assert!(spent > 0, "{what}");
+            cases.push((spent - 1, 0));
+        }
+        for (objects_left, next_id) in cases {
             let (whole, budget, out) = expand(objects_left, next_id);
             let mut before = d.clone();
             before.raise_next_id(whole.peek_next_id());
@@ -470,13 +482,50 @@ fn an_object_left_whole_leaves_no_image_of_its_stored_art() {
     }
 }
 
+/// With enough ids left, only art with a blend can be refused: one in a symbol, also in a symbol that this
+/// one shows and in an opacity mask. With no ids left, any art can be.
+#[test]
+fn only_art_with_a_blend_can_be_refused_while_ids_are_left() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{Appearance, Document, Node, OpacityMask, Symbol};
+
+    let square = |id| Node::path(NodeId(id), craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::default_art());
+    let instance = |id, symbol: &str| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: craft_geom::Affine::IDENTITY });
+    let masked = |id, art| {
+        let mut n = square(id);
+        n.extras_mut().mask = Some(Box::new(OpacityMask::new(art, false)));
+        n
+    };
+    let mut d = Document::new(100.0, 100.0);
+    d.raise_next_id(1_000);
+    let blended = square_masked_by_a_random_blend(&mut d);
+    let around = Node::group(NodeId(101), vec![Arc::new(square(102)), Arc::new(instance(103, "Blend"))]);
+    for (name, art) in [("Plain", square(100)), ("Blend", blended), ("Around", around)] {
+        d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+    }
+    let refusable = |d: &Document| {
+        [
+            square(1),
+            instance(2, "Plain"),
+            instance(3, "Blend"),
+            instance(4, "Around"),
+            masked(5, instance(6, "Plain")),
+            masked(7, instance(8, "Around")),
+        ]
+        .map(|n| super::can_be_refused(d, &n))
+    };
+    assert_eq!(refusable(&d), [false, false, true, true, false, true]);
+    d.raise_next_id(1 << 62);
+    assert_eq!(refusable(&d), [true; 6]);
+}
+
 /// A group left whole is counted once for each reason, not once for each member that has it.
 #[test]
 fn a_group_left_whole_without_ids_counts_once_for_each_reason() {
     use std::sync::Arc;
     use vectorcraft_doc::Node;
 
-    let (mut d, instance) = document_showing_stored_art("symbol instance");
+    let (mut d, instance) = document_with_shadowed_art("symbol instance");
     d.node_mut(instance).unwrap().appearance.effects.retain(|e| e.id == "distort.transform");
     let shadowed = [200.0, 300.0].map(|x| {
         let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 100.0, x + 20.0, 120.0));

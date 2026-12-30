@@ -15922,9 +15922,10 @@ applied in full: the result passes VectorCraft's own limits (2 million anchors o
 Pathfinder, Trap, Dashes and Simplify), a Transform effect can't make all the copies it asks for, a live-effect plug-in
 fails, is missing or is turned off, or a linked opacity mask can't take the effect. Effects that space their points
 further apart to stay within the limits, such as Roughen and Zig Zag, count as applied in full. A group with such an
-effect of its own stays whole. An object that shows a symbol's or placed document's art also stays as it is, for the
-same reported reason, when its expanded art would have more objects than one expansion can make or than the document has
-IDs left for (VectorCraft's own rule). If other objects expand, the
+effect of its own stays whole. An object also stays as it is, for the same reported reason, when the document has too few
+IDs left for the objects of its expanded art, or when it shows a symbol's or placed document's art and expanding that art
+would make more objects than are left of the number that all the objects of one command share (VectorCraft's own rule). If
+other objects expand, the
 result includes "Expand Appearance left some objects as they were because a geometry effect could not be applied in
 full". If nothing expands and no other reason above applies except the raster limit, the command fails with
 "Expand Appearance: a geometry effect could not be applied in full".
