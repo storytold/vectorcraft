@@ -820,15 +820,15 @@ fn run_in(config: &std::path::Path, steps: &[(&str, Value)]) -> Vec<Value> {
 }
 
 /// `run`, `mcp --headless` and an `mcp` server confined to folders start a document never set up on the paper of the
-/// system's region: A4 where it is metric, else Letter. Linux takes the region from `LC_ALL`; macOS and Windows from
-/// the system's settings, which this process reads too.
+/// system's region. Linux takes the region from `LC_ALL`; macOS and Windows from the system's settings, which this
+/// process reads too.
 #[test]
 fn headless_sessions_print_on_the_paper_of_the_systems_region() {
-    use craft::i18n::{Measurement, Region};
+    use craft::i18n::{Paper, Region};
 
     let from_environment = cfg!(all(unix, not(target_vendor = "apple")));
-    let metric = from_environment || Region::system().measurement == Measurement::Metric;
-    let paper = if metric { "a4" } else { "letter" };
+    let a4 = from_environment || Region::system().paper == Paper::A4;
+    let paper = if a4 { "a4" } else { "letter" };
     let dir = tmp("region-paper");
     std::fs::create_dir_all(&dir).unwrap();
     let command = |args: &[&str]| {

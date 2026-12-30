@@ -24672,7 +24672,8 @@ and `layout.imageable` records the unprintable edges (`[left, top, right, bottom
 or null when the margin applies). Preview artwork and marks use this same paper. `print.setup {settings?}` saves the
 settings with the document (one undo step, kept in the native file as `print_setup`) and keeps their paper (`media`,
 `width`, `height`) in the preferences. A document never set up is on that paper, in the Print dialog, in these commands
-and in Print Tiling; with no valid paper kept it is on A4 where the system's region is metric and on Letter elsewhere. Both other
+and in Print Tiling; with no valid paper kept it is on the paper of the system's region: Letter in such regions as the
+United States, Canada and Mexico, and A4 elsewhere. Both other
 commands start from the saved settings, or from a print preset's with `preset` (see Print presets), with `settings`
 over them (`null` keeps a value). `list_commands` with filter `print.setup` documents every field:
 
@@ -26834,8 +26835,8 @@ partial-opening warning. A page side that rounds to 0 units is refused with a me
 current ones): the copies, artboards, paper, orientation, placement, scaling and tiling, copies per sheet, marks and
 bleed, composite, separations or In-RIP Separations output, graphics and colour management options of File › Print. The paper it keeps
 (`media`, `width`, `height`) is also kept in the preferences: File › Print opens and the print commands start on it for a document with no print
-settings of its own, such as a new document or an opened PDF or SVG. With none kept, that document is on A4 where the
-system's region is metric and on Letter elsewhere. A headless server keeps the paper only until it ends. `print.preview
+settings of its own, such as a new document or an opened PDF or SVG. With none kept, that document is on the
+paper of the system's region: Letter in such regions as the United States, Canada and Mexico, and A4 elsewhere. A headless server keeps the paper only until it ends. `print.preview
 {settings?, format?}` lays the job out without printing. It reports `pages` and one copy's `sheets`, each with its page size,
 scale, the `transform` from the document onto the page (pt, y down), the document `area` it prints, its `trim` box on the page
 and, with copies per sheet, each copy's artboard on the page (`copies`) and its offset from the first copy in page
@@ -26928,8 +26929,8 @@ its Width and Height.
 
 ## Print presets
 
-`print.presets.list` lists `[Default]` (the default print settings, on A4 where the system's region is metric and on
-Letter elsewhere, `builtIn: true`, protected) and the saved presets,
+`print.presets.list` lists `[Default]` (the default print settings, on the paper of the system's region: Letter in such
+regions as the United States, Canada and Mexico, and A4 elsewhere; `builtIn: true`, protected) and the saved presets,
 each with its `settings` and how they differ from `[Default]` (`changed`). `print.presets.save {name?, newName?,
 preset?, settings?}` creates or changes a saved preset (starting from its own settings, or from `preset`, with
 `settings` over them) and `print.presets.delete {name}` deletes one; `[Default]` can be neither changed nor deleted.

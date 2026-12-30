@@ -19,10 +19,10 @@ fn press(app: &mut VectorcraftApp, act: ManagerAction) {
     pump(app);
 }
 
-/// The manager compares a saved preset with [Default], which is on A4 in a metric region: one on Letter differs in Size
-/// alone, since Width and Height print only with custom paper.
+/// The manager compares a saved preset with [Default], which is on A4 in a region that prints on A4: one on Letter
+/// differs in Size alone, since Width and Height print only with custom paper.
 #[test]
-fn the_manager_lists_a_letter_preset_as_changed_in_a_metric_region() {
+fn the_manager_lists_a_letter_preset_as_changed_in_an_a4_region() {
     use super::preset_manager::Detail;
 
     let mut app = new_app(Default::default());

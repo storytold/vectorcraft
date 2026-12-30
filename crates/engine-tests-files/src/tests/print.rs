@@ -529,7 +529,17 @@ fn a_document_never_set_up_prints_on_the_regions_paper() {
 
     let (mut s, _) = session();
     assert_eq!(upright_page_width(&mut s), 612.0, "Letter until the host gives a region");
-    for (tag, media, width) in [("de-DE", "a4", 595.0), ("en-US", "letter", 612.0), ("en-US-u-ms-metric", "a4", 595.0)] {
+    // Canada, Mexico and an American who measures in centimeters are metric and print on Letter. The last region is on
+    // A4, for the Print Tiling check below.
+    let regions = [
+        ("en-US", "letter", 612.0),
+        ("en-US-u-ms-metric", "letter", 612.0),
+        ("fr-CA", "letter", 612.0),
+        ("es-MX", "letter", 612.0),
+        ("en-GB", "a4", 595.0),
+        ("de-DE", "a4", 595.0),
+    ];
+    for (tag, media, width) in regions {
         s.use_print_region(&Region::from_tag(tag));
         assert_eq!(s.execute("print.setup", &json!({})).unwrap()["settings"]["media"], media, "{tag}");
         assert_eq!(upright_page_width(&mut s), width, "{tag}");
