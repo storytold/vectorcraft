@@ -599,18 +599,24 @@ fn settled_random_effects_do_not_follow_a_new_id() {
 
     // A turned placement takes it as it takes the random one, and the raster effects listed before
     // it follow it as they followed the random one. The limit of a move that the file's own map
-    // makes too long applies once placed.
+    // makes too long applies once placed. A reflection turns with the art, which one with Random on
+    // can't do.
     let turned = Affine::rotate(0.5);
     let long = json!({"moveH": 1.0e7, "moveMap": [1.0e6, 0, 0, 1], "random": true});
-    for params in [&random, &json!({"rotate": 40, "reflectX": true, "random": true}), &long] {
+    for (params, turns) in [(&random, false), (&json!({"rotate": 40, "reflectX": true, "random": true}), true), (&long, false)] {
         let effect = fx("distort.transform", params.clone());
         let look = Appearance { effects: vec![effect.clone()], ..Default::default() };
         let from_file = settled(Node::path(NodeId(502), craft_geom::shapes::rectangle(b), look));
         let kept = &from_file.appearance.effects[0];
         let step = |e: &Effect, seed| crate::raster::transform_step(e, seed).expect("one step without copies");
         assert_same(step(kept, None), step(&effect, Some(502)), "raster effects");
-        let want = transform_affine(b, &placed(params.clone(), turned), 502);
-        assert_same(transform_affine(b, &placed(kept.params.clone(), turned), 7), want, "settled, then placed");
+        let at = turned.transform_rect_bbox(b);
+        let want = if turns {
+            turned * transform_affine(b, params, 502) * turned.inverse()
+        } else {
+            transform_affine(at, &placed(params.clone(), turned), 502)
+        };
+        assert_same(transform_affine(at, &placed(kept.params.clone(), turned), 7), want, "settled, then placed");
     }
 
     // A random effect that another Transform effect stores is settled with it, though that one is

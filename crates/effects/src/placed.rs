@@ -150,6 +150,13 @@ pub(crate) fn live_art(doc: Option<&Document>, file: &FileArt<'_>) -> Option<Nod
     {
         art = materialized;
     }
+    // Only values that Random no longer takes shares of can follow a turn ([`Turn::placed`]).
+    if !keeps_axes(linear) && !swaps_axes(linear) {
+        let mut settled = [Arc::new(art)];
+        vectorcraft_doc::random_transform::settle_before_new_ids(&mut settled, &mut 0, &|_| true);
+        let [turned] = settled;
+        art = Arc::unwrap_or_clone(turned);
+    }
     let scaling = Scaling { strokes: true, symbol_art_strokes: true, patterns: true, effects: Some(scale_for_placement), ..Default::default() };
     start_brush_spaces(&mut art);
     vectorcraft_doc::pattern::place_art(&mut art, file.xf, scaling);
@@ -761,7 +768,7 @@ fn follow_transform_effect(e: &mut Effect, a: Affine, moves: Affine) {
         scale: [num("scaleH", 100.0).clamp(-limit, limit), num("scaleV", 100.0).clamp(-limit, limit)],
         reflect: [flag("reflectX"), flag("reflectY")],
     };
-    let placed = turn.placed(a, crate::distort::is_random(&p));
+    let placed = turn.placed(a, random);
     if placed != turn {
         set_params(e, [("rotate", placed.rotate), ("scaleH", placed.scale[0]), ("scaleV", placed.scale[1])]);
         e.params["reflectX"] = serde_json::json!(placed.reflect[0]);

@@ -20,8 +20,8 @@ pub const MAX_MOVE: f64 = 1.0e7;
 pub const SCALE_SHARES_SWAPPED: &str = "scaleSharesSwapped";
 
 /// The parameter of a Transform effect whose values are the ones that Random took in a placed file
-/// ([`settle_before_new_ids`]). Placements treat it as one with Random on, so that the art looks as it
-/// did, until the effect is edited.
+/// ([`settle_before_new_ids`]). Placements take its move as that of one with Random on, so that the art
+/// looks as it did, until the effect is edited.
 pub const RANDOM_SETTLED: &str = "randomSettled";
 
 /// The Transform effect's parameter for the effects listed before it that its reference point
