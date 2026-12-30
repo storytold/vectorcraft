@@ -720,6 +720,33 @@ fn apply_with_plate_paints(art: &mut Node, overrides: &[SymbolOverride], plate_f
     }
 }
 
+/// Give `look` each tint among `overrides` with a copy of the object of symbol art `art` that it is on.
+/// The copy shows only the paints that the tint mixes with: a fill or stroke that another override
+/// replaces has no paint, and the objects in it that have a tint of their own are hidden.
+pub fn each_tint(art: &Node, overrides: &[SymbolOverride], look: &mut dyn FnMut(&SymbolOverride, &Node)) {
+    let named = || overrides.iter().filter(|o| o.path.len() <= MAX_PATH_DEPTH);
+    // The objects in an object come before it, so they are hidden when it is looked at.
+    let mut tints: Vec<&SymbolOverride> = named().filter(|o| o.tint.is_some()).collect();
+    if tints.is_empty() {
+        return;
+    }
+    tints.sort_by(|a, b| b.path.cmp(&a.path));
+    let mut art = art.clone();
+    for o in named().filter(|o| o.paints()) {
+        if let Some(n) = part_mut(&mut art, &o.path) {
+            let cleared = |paint: &Option<Paint>| paint.as_ref().map(|_| Paint::None);
+            let clears = SymbolOverride { fill: cleared(&o.fill), stroke: cleared(&o.stroke), ..Default::default() };
+            clears.apply(n, None, None);
+        }
+    }
+    for same in tints.chunk_by(|a, b| a.path == b.path) {
+        if let Some(n) = part_mut(&mut art, &same[0].path) {
+            same.iter().for_each(|o| look(o, n));
+            n.visible = false;
+        }
+    }
+}
+
 /// The overrides of an instance follow its symbol's art when the art of `inst`, a nested instance at
 /// `path` in it, takes the place of `inst`, as Delete Symbol and Expand place it. A fill of that
 /// nested instance stained its art, so it becomes a tint of the art, and a fill that stained nothing
@@ -1036,7 +1063,7 @@ fn mixed_sources(
 }
 
 /// Mix every solid paint under `n`, and each point of its gradient meshes, towards `color` by
-/// `amount` (0..1): the Symbol Stainer.
+/// `amount` (0..1): the Symbol Stainer. At 0, the paints keep their swatch links.
 pub fn tint_node(n: &mut Node, color: &Color, amount: f32) {
     tint_node_paint(n, &Paint::solid(*color), &None, amount, None, &[]);
 }
@@ -1056,9 +1083,9 @@ pub fn stained_paint(paint: &Paint, stain: &Paint, amount: f32) -> Paint {
 
 /// [`tint_node`] with the paint `stain`, whose inks are `stain_sources`. `plate_stain` is what the
 /// kept source paints mix towards. Both mix as [`stained_paint`] does. The objects that `kept` names
-/// by their paths of child indices from `n`, in order, keep their paints.
+/// by their paths of child indices from `n`, in order, keep their paints. An amount of 0 changes nothing.
 fn tint_node_paint(n: &mut Node, stain: &Paint, stain_sources: &crate::PaintSources, amount: f32, plate_stain: Option<&Paint>, kept: &[&[u32]]) {
-    if stain.color().is_none() {
+    if stain.color().is_none() || amount <= 0.0 {
         return;
     }
     let amount = amount.clamp(0.0, 1.0);
@@ -1079,10 +1106,8 @@ fn tint_node_paint(n: &mut Node, stain: &Paint, stain_sources: &crate::PaintSour
                 AppearanceItem::Fill(f) => {
                     f.plate_source.as_deref_mut().into_iter().for_each(mix_plate);
                     mix(&mut f.paint, &mut f.source_inks);
-                    if amount > 0.0 {
-                        // The paint of a mesh piece no longer has the inks of the corners.
-                        f.mesh_inks = None;
-                    }
+                    // The paint of a mesh piece no longer has the inks of the corners.
+                    f.mesh_inks = None;
                 }
                 AppearanceItem::Stroke(s) => {
                     s.plate_source.as_deref_mut().into_iter().for_each(mix_plate);
@@ -2054,6 +2079,26 @@ mod tests {
             let fill = Some(Paint::solid(Color::BLACK));
             tinted.extras_mut().symbol_overrides = vec![SymbolOverride { fill, tint: Some(tint), ..Default::default() }];
             assert_eq!(mixes_paints(&tinted), mixes, "a tint at {tint}");
+        }
+    }
+
+    /// The Symbol Stainer at 0 leaves the swatch links of paths and mesh points, and a small amount mixes
+    /// them away.
+    #[test]
+    fn a_stain_of_nothing_keeps_the_swatch_links() {
+        let gold = Paint::Solid { color: Color::cmyk(0.0, 0.2, 1.0, 0.0), swatch: Some("Gold".into()), tint: 1.0 };
+        let mut art = mesh_and_framed_type();
+        let NodeKind::Mesh(mesh) = &mut Arc::make_mut(&mut art.children_mut().unwrap()[0]).kind else { panic!("a mesh") };
+        mesh.points[0].set_paint(&gold);
+        let mut path = (*square(7)).clone();
+        path.appearance = Appearance::basic(gold.clone(), Paint::None, 0.0).into();
+        art.children_mut().unwrap().push(Arc::new(path));
+        let last = art.children().unwrap().len() - 1;
+        for (amount, linked) in [(0.0, true), (0.1, false)] {
+            let mut stained = art.clone();
+            tint_node(&mut stained, &Color::BLACK, amount);
+            let paints = [shown_mesh(&stained).points[0].paint(), stained.children().unwrap()[last].appearance.fill_paint()];
+            assert_eq!(paints.map(|paint| paint == gold), [linked; 2], "at {amount}");
         }
     }
 

@@ -22233,7 +22233,8 @@ stain mixes the art into process colors, so no spot ink's image holds a part of 
 tints of one swatch: those stay in its ink. The steps of a live blend follow the same rule. The color in the symbol's own
 art decides instead for an instance in a Repeater that samples its colors, and for instances past one of two limits for the
 object: copies of their symbols can hold 200,000 objects, and the keys and steps of blends with them another 200,000. A
-blend whose steps and copies do not all fit is past the limits as a whole.
+blend whose steps and copies do not all fit is past the limits as a whole, and leaves its room to later ones. Once
+2,000,000 objects were made for blends that did not fit, all later blends are past the limits too, whatever room is left.
 A partial stain past the limits mixes the amounts of each ink, so a spot ink can print where the mixed color has none; PDF
 export and print warn about it when the image is on a page. Opacity masks inside the
 rasterized art that use symbols, patterns, brush strokes or placed documents also use this fallback. Shadows and outer

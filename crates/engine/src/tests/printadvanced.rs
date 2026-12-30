@@ -2661,6 +2661,60 @@ fn simulated_character_outlines_keep_random_transforms_in_masks_and_blends() {
     assert_eq!(drawn_turns(&doc.layers[0]), expected);
 }
 
+/// A blend that has a Transform effect with Random on in a key stays live in outlined symbol art when it is
+/// fully transparent, so its steps take none of the room for print artwork. It becomes a group when it
+/// draws, or when the fill of a group around it, in the symbol or around the instance, paints its shapes.
+#[test]
+fn simulated_character_outlines_keep_transparent_blends_live_unless_they_give_a_shape() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Filled {
+        Nothing,
+        InSymbol,
+        AroundInstance,
+    }
+    let fixture = |blend_opacity: f32, group_opacity: f32, filled: Filled| {
+        let mut doc = Document::new(300.0, 100.0);
+        let letters = text(&mut doc, true, &[]);
+        let keys = ["First key", "Second key"].map(|name| Arc::new(randomly_turned(&mut doc, name)));
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(400), ..Default::default() });
+        let mut blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys.into(), spec });
+        blend.opacity = blend_opacity;
+        let mut around = Node::group(doc.alloc_id(), vec![Arc::new(blend)]);
+        around.opacity = group_opacity;
+        let mut art = Node::group(doc.alloc_id(), vec![Arc::new(letters), Arc::new(around)]);
+        let blue = Appearance::basic(Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0)), Paint::None, 0.0);
+        if filled == Filled::InSymbol {
+            art.appearance = blue.clone().into();
+        }
+        define(&mut doc, "Artwork", art);
+        let placed = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(placed)]);
+        if filled == Filled::AroundInstance {
+            group.appearance = blue.into();
+        }
+        insert(&mut doc, group);
+        doc
+    };
+    for (blend_opacity, group_opacity, filled, live) in [
+        (0.0, 1.0, Filled::Nothing, 1),
+        (1.0, 0.0, Filled::Nothing, 1),
+        (0.5, 1.0, Filled::Nothing, 0),
+        (0.0, 1.0, Filled::InSymbol, 0),
+        (0.0, 1.0, Filled::AroundInstance, 0),
+    ] {
+        let what = format!("a blend at {blend_opacity} in a group at {group_opacity}, filled: {filled:?}");
+        let mut doc = fixture(blend_opacity, group_opacity, filled);
+        let fits = outline_simulated_characters("file.print", &mut doc.clone(), 300).is_ok();
+        assert_eq!(fits, live == 1, "{what}: only a blend that stays live fits in the room");
+        outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+        let mut blends = 0;
+        doc.layers[0].walk(&mut |n| blends += usize::from(matches!(n.kind, NodeKind::Blend { .. })));
+        assert_eq!(blends, live, "{what}");
+    }
+}
+
 /// The steps of a blend show the hidden members of its keys with the opacity masks in them. The Transform
 /// effects with Random on in those masks keep the angles that they had.
 #[test]

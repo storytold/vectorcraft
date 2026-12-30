@@ -277,9 +277,18 @@ struct ShownArt<'a> {
 }
 
 impl<'a> ShownArt<'a> {
-    /// Add the art of the symbol and the patterns that `n` itself shows, once for each way that
-    /// instances repaint it.
+    /// Add the art of the symbols and the patterns that `n` itself shows, inline graphics included, once
+    /// for each way that instances repaint it. A stain does not reach the art of an inline graphic.
     fn follow(&mut self, doc: &'a Document, n: &Node) {
+        if let NodeKind::Text(t) = &n.kind {
+            for graphic in t.runs.iter().filter_map(|run| run.inline.as_ref()) {
+                if self.followed.insert((false, graphic.symbol.clone(), None))
+                    && let Some(symbol) = doc.symbol(&graphic.symbol)
+                {
+                    self.waiting.push((&*symbol.art, None));
+                }
+            }
+        }
         for (pattern, name) in crate::depth::uses(n) {
             if pattern {
                 if self.followed.insert((true, name.to_owned(), None)) {
@@ -423,7 +432,7 @@ mod tests {
         use craft_geom::{Affine, Rect, shapes};
 
         use crate::live::{GradientMesh, MeshAppearance};
-        use crate::{Symbol, SymbolOverride};
+        use crate::{CharStyle, InlineArt, Symbol, SymbolOverride, TextObject, TextRun};
 
         let black = || Paint::solid(Color::BLACK);
         let mut mesh =
@@ -457,8 +466,15 @@ mod tests {
         gold.appearance.set_fill(Paint::Solid { color: Color::rgb(1.0, 0.8, 0.5), swatch: Some("Gold".into()), tint: 0.5 });
         gold.appearance.fill_mut().unwrap().opacity = 0.5;
         let half_stains = Node::group(NodeId(5), vec![Arc::new(gold), Arc::new(stained("Mark", 0.5))]);
+        let type_with = |symbol: &str| {
+            let mut t = TextObject::point(craft_geom::Point::new(0.0, 10.0), "A", CharStyle::default());
+            t.runs.push(TextRun::inline(InlineArt::new(symbol), CharStyle::default()));
+            Node::new(NodeId(6), NodeKind::Text(Box::new(t)))
+        };
         for (what, source, noted) in [
             ("an instance", instance("Mark"), true),
+            ("an inline graphic", type_with("Mark"), true),
+            ("an inline graphic whose symbol holds a stained instance", type_with("Stained holder"), false),
             ("a half stain in the swatch of the mesh beside one in black", half_stains, true),
             ("a stain at 0%", stained("Mark", 0.0), true),
             ("a half stain", stained("Mark", 0.5), false),

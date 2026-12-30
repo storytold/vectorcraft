@@ -531,6 +531,29 @@ fn stains_of_instances_that_keep_their_symbol_mix_the_amounts_of_two_inks() {
         assert_eq!(mixes(square(black.clone()), Some(card), art, &BTreeSet::new()), (mixed, false), "{what}");
     }
 
+    // A tint of the whole art mixes with the paints that no other change of the instance replaces, in the
+    // objects without a tint of their own.
+    let change = |path: &[u32], paint: Paint| SymbolOverride { path: path.to_vec(), fill: Some(paint), ..Default::default() };
+    let tint = |path: &[u32], amount: f32| SymbolOverride { tint: Some(amount), ..change(path, ink()) };
+    let stroke = SymbolOverride { path: vec![0], stroke: Some(ink()), ..Default::default() };
+    let mut stroked = square(ink());
+    stroked.appearance.items.push(AppearanceItem::Stroke(StrokeLayer::new(black.clone(), 1.0)));
+    for (what, member, changes, mixed) in [
+        ("a tint alone", square(black.clone()), vec![tint(&[], 0.5)], true),
+        ("a fill in the ink of the tint", square(black.clone()), vec![tint(&[], 0.5), change(&[0], ink())], false),
+        ("a fill given before the tint", square(black.clone()), vec![change(&[0], ink()), tint(&[], 0.5)], false),
+        ("a fill beside a black stroke", stroked.clone(), vec![tint(&[], 0.5), change(&[0], ink())], true),
+        ("a stroke in the ink of the tint", stroked, vec![tint(&[], 0.5), stroke], false),
+        ("an object kept out of the tint", square(black.clone()), vec![tint(&[], 0.5), tint(&[0], 0.0)], false),
+        ("an object with a full tint", square(black.clone()), vec![tint(&[], 0.5), tint(&[0], 1.0)], false),
+        ("an object with a half tint", square(black.clone()), vec![tint(&[], 0.5), tint(&[0], 0.5)], true),
+    ] {
+        let mut changed = instance(102, "Mark", None);
+        changed.extras_mut().symbol_overrides = changes;
+        let mark = Node::group(NodeId(108), vec![Arc::new(member)]);
+        assert_eq!(mixes(mark, None, changed, &BTreeSet::new()), (mixed, false), "{what}");
+    }
+
     // The color that each copy samples replaces the stain.
     let mut grid = RepeaterGrid::for_source(Rect::new(0.0, 0.0, 40.0, 40.0));
     grid.backdrop.colorizer = BackdropMode::BackdropContent;
