@@ -3514,7 +3514,7 @@ fn copies_of_a_gradient_fill_expand_beside_the_placed_image_of_a_stroke() {
     assert_eq!(live_fills(&s), 0);
     let mut kept = vec![];
     selected(&s).walk(&mut |n| {
-        let strokes = n.appearance.items.iter().filter(|i| !i.is_fill());
+        let strokes = n.appearance.items.iter().filter(|i| !i.is_fill() && !i.paint().is_none());
         kept.extend(strokes.map(|i| i.effects().iter().map(|e| e.id.clone()).collect::<Vec<_>>()));
     });
     assert_eq!(kept, [["rasterize", "distort.transform"]]);

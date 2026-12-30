@@ -165,6 +165,21 @@ fn path_fills(d: &Document) -> Vec<Color> {
     out
 }
 
+/// The fill colors of the paths under the layers of `d`, in paint order, with the color of each stop of
+/// their gradient fills.
+fn fill_and_stop_colors(d: &Document) -> Vec<Color> {
+    let mut out = vec![];
+    d.walk(|n| {
+        if matches!(n.kind, NodeKind::Path { .. }) {
+            match n.appearance.fill_paint() {
+                Paint::Gradient(paint) => out.extend(paint.gradient.stops.iter().map(|stop| stop.color.clone())),
+                paint => out.extend(paint.color()),
+            }
+        }
+    });
+    out
+}
+
 /// A symbol instance half stained red is baked in its stained colors, as the canvas draws it:
 /// moved by a Transform effect, and recolored by a color adjustment (Invert Colors) after the
 /// stain.
@@ -478,10 +493,16 @@ fn a_repeated_instance_with_a_vector_bevel_has_no_facets_on_the_canvas() {
     let mut d = doc_with(repeat.clone());
     add_symbol(&mut d, "Mark", blue_square(2, 10.0));
     let art = crate::canvas_art(Some(&d), &repeat, None).unwrap();
+    // The Repeat keeps its instances, and the canvas reshapes each as it draws it.
+    let mark = &d.symbol("Mark").unwrap().art;
     let (mut paths, mut beveled) = (0, 0);
-    art.walk(&mut |n| {
+    let mut count = |n: &Node| {
         paths += usize::from(matches!(n.kind, NodeKind::Path { .. }));
         beveled += usize::from(crate::has_vector_bevel(n));
+    };
+    art.walk(&mut |n| match n.kind {
+        NodeKind::SymbolInstance { .. } => crate::reshape(Some(&d), n, Some(&**mark)).expect("the instance is reshaped").walk(&mut count),
+        _ => count(n),
     });
     assert!(paths > 0, "the Repeat draws the square");
     assert_eq!(beveled, 0);
@@ -601,8 +622,9 @@ fn an_adjustment_recolors_the_fallback_faces_of_rendered_revolve() {
         let adjusted = with_effects(plain.clone(), &[(crate::addons::color::INVERT, json!({}))]);
         let d = doc_with(adjusted.clone());
         assert!(adjusts_evaluated_art(Some(&d), &adjusted));
-        let inverted = path_fills(&bake_document(&d).unwrap());
-        let plain = path_fills(&bake_document(&doc_with(plain)).unwrap());
+        // Faces around the axis have gradient fills.
+        let inverted = fill_and_stop_colors(&bake_document(&d).unwrap());
+        let plain = fill_and_stop_colors(&bake_document(&doc_with(plain)).unwrap());
         let shades: std::collections::BTreeSet<_> = plain.iter().map(Color::to_hex).collect();
         assert!(shades.len() > 1, "{shades:?}");
         assert_eq!(inverted.len(), plain.len());
@@ -3947,7 +3969,7 @@ fn placed_with_small_art(key: &str, id: u64, x: f64) -> Node {
     };
     let art = Node::path(NodeId(1), shapes::rectangle(Rect::new(10.0, 5.0, 20.0, 10.0)), Appearance::default_art());
     let read = (Document::new(40.0, 20.0), Node::group(NodeId(0), vec![Arc::new(art)]), Rect::new(0.0, 0.0, 40.0, 20.0));
-    vectorcraft_doc::placed_document::prime(&p, Default::default(), read);
+    vectorcraft_doc::placed_document::prime(&p, crate::tests::empty_file().bytes, read);
     Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(p)))
 }
 

@@ -1422,7 +1422,7 @@ fn a_pathfinder_effect_combines_the_faces_of_a_live_object_in_another() {
             let repeated = Node::new(NodeId(101), NodeKind::Repeat(RepeatSpec::mirror(vec![Arc::new(n.clone())], 90.0, 0.0)));
             let bent = squeezed(n, EnvelopeOptions::default());
             let inside = [woven, repeated, bent].map(|outer| {
-                let mut art = expand_live_deep(Some(&doc), &outer);
+                let mut art = crate::reshape::evaluated(Some(&doc), &outer);
                 assert_eq!(combining(&art), 0, "{what}: its flat pieces are not combined");
                 let drawn = painted_faces(&doc, &art).len();
                 // Expanded into a document, it draws the same faces.

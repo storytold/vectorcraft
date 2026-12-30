@@ -7665,9 +7665,9 @@ mod tests {
     use super::*;
     use crate::tests::links::{Folder, RED, png, session, write};
 
-    /// SVG Tiny 1.2 has no opacity masks. An object in a Repeat that a symbol holds becomes an image, made
-    /// through its mask, once an effect around the instance makes the export apply everything in it. Then
-    /// the art that the warnings look at keeps the mask.
+    /// SVG Tiny 1.2 has no opacity masks. An object with a raster effect in a Repeat that a symbol holds
+    /// becomes an image, made through its mask, with and without an effect around the instance that makes the
+    /// export apply everything in it. The art that the warnings look at keeps the mask.
     #[test]
     fn svg_tiny_source_art_keeps_the_masks_of_images_in_a_symbol_with_a_baked_instance() {
         use vectorcraft_doc::{Effect, OpacityMask, RepeatSpec, Symbol};
@@ -7724,8 +7724,7 @@ mod tests {
             let symbol = written.symbols.iter().find(|s| s.name == "Inner").unwrap();
             let mut masks = 0;
             symbol.art.walk(&mut |n| masks += usize::from(n.extras().mask.is_some()));
-            let keeps_mask = mask_image.unwrap_or(effected.contains(&true));
-            assert_eq!(masks, usize::from(keeps_mask), "{effected:?}, mask on image: {mask_image:?}");
+            assert_eq!(masks, 1, "{effected:?}, mask on image: {mask_image:?}");
         }
     }
 

@@ -2746,8 +2746,13 @@ fn session_with(make: impl FnOnce(&mut vectorcraft_doc::Document) -> Vec<Arc<Nod
 }
 
 /// Flattens objects `ids` of `s`, of which the preview lists `listed` as affected: those are replaced and
-/// the others stay. The colors at `points` stay the same.
+/// the others stay. They become one piece of flat art. The colors at `points` stay the same.
 fn assert_flattens(s: &mut Session, ids: &[NodeId], listed: &[NodeId], preserve_alpha: bool, points: &[(f64, f64)], case: &str) {
+    assert_eq!(flat_pieces(s, ids, listed, preserve_alpha, points, case), 1, "{case}: one piece of flat art");
+}
+
+/// [`assert_flattens`] for any number of pieces of flat art, which it returns.
+fn flat_pieces(s: &mut Session, ids: &[NodeId], listed: &[NodeId], preserve_alpha: bool, points: &[(f64, f64)], case: &str) -> usize {
     let before = picture(s);
     let params = json!({"ids": ids.iter().map(|id| id.0).collect::<Vec<_>>(), "preserveAlpha": preserve_alpha});
     let mut preview = params.clone();
@@ -2759,7 +2764,6 @@ fn assert_flattens(s: &mut Session, ids: &[NodeId], listed: &[NodeId], preserve_
     let (flat, ..) = flatten(s, params);
     // The reply also names the objects that stay.
     let made = flat.iter().filter(|made| !ids.iter().any(|id| id.0 == **made)).count();
-    assert_eq!(made, 1, "{case}: one piece of flat art in {flat:?}");
     for id in ids {
         assert_eq!(exists(s, id.0), !listed.contains(id), "{case}: {id:?}");
     }
@@ -2770,6 +2774,7 @@ fn assert_flattens(s: &mut Session, ids: &[NodeId], listed: &[NodeId], preserve_
             assert!(a.abs_diff(b) <= 8, "{case}, at {x}, {y}: {was:?} became {is:?}");
         }
     }
+    made
 }
 
 /// See-through art over art that is not selected stays over it, and selected art below stays below it.
@@ -3727,10 +3732,12 @@ fn flat_art_in_a_knockout_group_shows_art_below_only_some_of_its_objects() {
     let [violet, red] = [Point::new(110.0, 40.0), Point::new(110.0, 100.0)].map(|at| pixel(&before, at));
     assert_eq!(violet, pixel(&before, Point::new(140.0, 40.0)), "the violet art hides the blue art");
     assert_ne!(red, pixel(&before, Point::new(140.0, 100.0)), "the red art shows the blue art");
-    // The blue art, the yellow art, the violet art and the red art over the blue art and alone, and both
-    // over the blue art and alone.
-    let points = [(40.0, 40.0), (70.0, 80.0), (110.0, 40.0), (140.0, 40.0), (110.0, 100.0), (140.0, 100.0), (110.0, 64.0), (140.0, 64.0)];
-    assert_flattens(&mut s, &ids, &ids[1..], false, &points, "a knockout group");
+    // The blue art, the yellow art, the violet art and the red art over the blue art and alone, both over
+    // the blue art and alone, and the red art over the yellow art.
+    let mut points = vec![(40.0, 40.0), (70.0, 80.0), (110.0, 40.0), (140.0, 40.0), (110.0, 100.0), (140.0, 100.0), (110.0, 64.0), (140.0, 64.0)];
+    points.push((95.0, 90.0));
+    // One piece would hide the yellow art, which is not selected, in one way.
+    assert_eq!(flat_pieces(&mut s, &ids, &ids[1..], false, &points, "a knockout group"), 2);
 }
 
 /// Art in an isolated group that multiplies with the art below it flattens to its own color over selected

@@ -1557,11 +1557,12 @@ fn a_symbols_group_fill_keeps_its_repeat_live() {
     assert!(matches!(flat.symbols[0].art.children().unwrap()[0].kind, NodeKind::Repeat(_)));
 }
 
-/// A symbol whose instances change parts of its art or recolor it keeps its repeat, so that the changes
-/// still reach the art. The repeat of another symbol becomes a group with images, as does one in the tile of a
-/// pattern with the name of the first symbol.
+/// A symbol whose instances recolor it keeps its repeat, so that the color still reaches the art. An instance
+/// that changes parts of the art draws a symbol of its own, whose art has the changes. Its repeat becomes a
+/// group with images, as does the repeat of another symbol and one in the tile of a pattern with the name of
+/// the first symbol.
 #[test]
-fn a_symbol_with_changed_parts_keeps_its_repeat() {
+fn a_recolored_symbol_keeps_its_repeat() {
     let mut d = Document::new(200.0, 200.0);
     for name in ["Changed", "Recolored", "Plain"] {
         let (art, _) = live_object(&mut d, "repeat", &[shadow()]);
@@ -1579,8 +1580,14 @@ fn a_symbol_with_changed_parts_keeps_its_repeat() {
     let (tile, _) = live_object(&mut d, "repeat", &[shadow()]);
     d.patterns.push(vectorcraft_doc::PatternDef::new("Changed", vec![Arc::new(tile)]));
     let flat = crate::flatten_raster_effects(&d).unwrap();
-    let live: Vec<bool> = flat.symbols.iter().map(|s| matches!(s.art.kind, NodeKind::Repeat(_))).collect();
-    assert_eq!(live, [true, true, false]);
+    let live: Vec<(&str, bool)> = flat.symbols.iter().map(|s| (s.name.as_str(), matches!(s.art.kind, NodeKind::Repeat(_)))).collect();
+    assert_eq!(live, [("Recolored", true), ("Plain", false), ("Changed 2", false)]);
+    let drawn = flat.layers[0].children().unwrap().iter().filter_map(|n| match &n.kind {
+        NodeKind::SymbolInstance { symbol, .. } => Some((symbol.as_str(), n.extras().symbol_overrides.len())),
+        _ => None,
+    });
+    assert_eq!(drawn.collect::<Vec<_>>(), [("Changed 2", 0), ("Recolored", 0), ("Plain", 0)]);
+    assert_eq!(flat.symbols[2].art.opacity, 0.5, "the art of its own has the change");
     assert!(matches!(flat.patterns[0].art[0].kind, NodeKind::Group { .. }));
 }
 
