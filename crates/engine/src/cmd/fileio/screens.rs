@@ -765,11 +765,12 @@ fn layer_art(doc: &Document, id: u64) -> Vec<NodeId> {
 }
 
 /// The ones among layers `ids` of `doc` that Export for Screens has art to export of: those with a crop of their own art.
-pub fn layers_with_art(doc: &Document, ids: &[NodeId]) -> HashSet<NodeId> {
+/// The files of links are looked for from `base`.
+pub fn layers_with_art(doc: &Document, ids: &[NodeId], base: crate::cmd::links::LinkBase<'_>) -> HashSet<NodeId> {
     let layers: Vec<(NodeId, Vec<NodeId>)> =
         ids.iter().filter(|id| doc.node(**id).is_some_and(Node::is_layer)).map(|id| (*id, layer_art(doc, id.0))).collect();
     let all: Vec<NodeId> = layers.iter().flat_map(|(_, art)| art.iter().copied()).collect();
-    let crops = OutputCrops::of(doc, &all);
+    let crops = OutputCrops::of(doc, &all, base);
     layers.into_iter().filter(|(_, art)| crops.crop(art).is_some()).map(|(id, _)| id).collect()
 }
 

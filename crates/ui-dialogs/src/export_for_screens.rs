@@ -76,6 +76,7 @@ use serde_json::{Map, Value, json};
 use vectorcraft_doc::{Document, ExportAsset, Node, NodeId};
 use vectorcraft_engine::cmd::FlattenerPreset;
 use vectorcraft_engine::cmd::fileio::{self, ArtboardPick, pdf};
+use vectorcraft_engine::cmd::links::LinkPaths;
 use vectorcraft_engine::cmd::params::{drop_unread_format_settings, drop_unread_row_options};
 use vectorcraft_pdf::PdfPreset;
 
@@ -230,11 +231,12 @@ struct LayerRow {
 }
 
 /// The layers of `doc` that the Layers tab lists, in the order of the Layers panel: those that show and hold art that
-/// shows, in them or in a sublayer. Hidden and template layers write no file.
-fn layer_rows(doc: &Document) -> Vec<LayerRow> {
+/// shows, in them or in a sublayer. Hidden and template layers write no file. The files of links are looked for from
+/// `links`.
+fn layer_rows(doc: &Document, links: &LinkPaths) -> Vec<LayerRow> {
     let mut rows = visible_layers(doc);
     let ids: Vec<NodeId> = rows.iter().map(|row| NodeId(row.id)).collect();
-    let drawn = fileio::screen_layers_with_art(doc, &ids);
+    let drawn = fileio::screen_layers_with_art(doc, &ids, links.base());
     rows.retain(|row| drawn.contains(&NodeId(row.id)));
     rows
 }
@@ -255,8 +257,8 @@ fn visible_layers(doc: &Document) -> Vec<LayerRow> {
 }
 
 /// The layer rows indexed for the dialog's shelf.
-fn layer_items(doc: &Document) -> Items<u64> {
-    Items::new(layer_rows(doc).into_iter().map(|row| (row.id, row.caption)).collect())
+fn layer_items(doc: &Document, links: &LinkPaths) -> Items<u64> {
+    Items::new(layer_rows(doc, links).into_iter().map(|row| (row.id, row.caption)).collect())
 }
 
 /// Open the dialog on the settings the active document last exported with, those the window was last
@@ -509,7 +511,8 @@ pub struct Exports {
 /// files).
 pub fn params(app: &VectorcraftApp, fields: &Map<String, Value>) -> Result<Exports, String> {
     let doc = active_doc(app);
-    let layers = (text(fields, "tab") == "layers").then(|| doc.map(layer_items)).flatten();
+    let shown = app.session().active().filter(|_| text(fields, "tab") == "layers");
+    let layers = shown.map(|st| layer_items(&st.doc, &LinkPaths::of(st)));
     let Chosen { pictures, meshes, .. } = selection_params(doc, fields, layers.as_ref())?;
     let folder = if io::is_web(app) {
         None
@@ -900,6 +903,7 @@ fn document_view(app: &mut VectorcraftApp, ctx: &Context) -> (Option<Shown>, Vec
         key: (st.uid, st.revision, vectorcraft_render::effects::stroke::trim_key()),
         reverts: st.reverts,
         doc: Arc::clone(&st.doc),
+        links: LinkPaths::of(st),
         artboards: OnceLock::new(),
         assets: OnceLock::new(),
         layers: OnceLock::new(),
@@ -915,6 +919,8 @@ struct Shown {
     /// Which contents of this tab were shown; File Revert preserves its uid.
     reverts: u64,
     doc: Arc<Document>,
+    /// Where the files of its links are looked for from.
+    links: LinkPaths,
     /// Display names and key indexes, built only when their tab is shown. They belong to this document snapshot.
     artboards: OnceLock<Items<u64>>,
     assets: OnceLock<Items<u64>>,
@@ -924,7 +930,7 @@ struct Shown {
 impl Shown {
     /// The Layers tab's items, shared with its export selection.
     fn layers(&self) -> &Items<u64> {
-        self.layers.get_or_init(|| layer_items(&self.doc))
+        self.layers.get_or_init(|| layer_items(&self.doc, &self.links))
     }
 }
 
@@ -1465,7 +1471,7 @@ impl ExportForScreensDialog {
     /// note without layers that show art. The Layers panel renames them.
     fn layer_items(&mut self, ui: &mut Ui, fields: &mut Map<String, Value>) {
         let Some(shown) = &self.doc else { return };
-        let (key, doc) = (shown.key, &*shown.doc);
+        let (key, doc) = (shown.key, &shown.doc);
         let items = shown.layers();
         let mut on = listed(fields, "layers");
         let caption = |at: usize| items.rows.get(at).map(|(_, name)| name.clone()).unwrap_or_default();

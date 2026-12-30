@@ -461,7 +461,7 @@ mod tests {
                 }
             };
             let file = tiff(&float, Some(&linear));
-            let source = decode_stored(&file, &craft_image_codecs::DecodeOptions::default()).unwrap();
+            let source = decode_stored(&file, &Default::default()).unwrap();
             assert_eq!((source.layout(), source.sample_type()), (layout, sample));
             let (stored, icc) = decode_image(Format::Tiff, &file, u64::MAX).unwrap();
             let color = if layout == ChannelLayout::Gray { image::ColorType::L16 } else { image::ColorType::La16 };

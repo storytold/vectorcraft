@@ -1512,10 +1512,10 @@ fn crop_resolution(app: &mut VectorcraftApp, ui: &mut Ui, chosen: Option<f64>, o
         let field = NumberField::new(tl!("Resolution"), Bind::given(Some(ppi))).range(1.0..=limit).fixed_decimals(2);
         let out = field.edit_target(target).show(ui);
         if out.events.began() {
-            ui.data_mut(|data| data.insert_temp(began, (target, chosen)));
+            ui.data_mut(|data| data.insert_temp(began, Some((target, chosen))));
         }
         if let Some(EditEvent::Cancel { reason, .. }) = out.events.last() {
-            let before = ui.data_mut(|data| data.remove_temp::<(egui::IdSalt, Option<f64>)>(began));
+            let before = ui.data_mut(|data| data.remove_temp::<Option<(egui::IdSalt, Option<f64>)>>(began)).flatten();
             // A resolution set from outside during the edit stays, and another image gets none of this one's.
             put_back = before.filter(|(of, _)| *of == target && !reason.document_moved()).map(|(_, chosen)| chosen);
         } else if let Some(v) = out.value().copied().flatten() {

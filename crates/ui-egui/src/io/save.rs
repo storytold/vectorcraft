@@ -4123,8 +4123,7 @@ mod tests {
     use serde_json::json;
     use vectorcraft_engine::Session;
 
-    use super::{NO_FILE_TO_SAVE, SaveMode, losing_note, losing_question, plan, write_plan};
-    use super::{NO_FILE_TO_SAVE, SaveMode, plan, plan_acknowledged, write_plan};
+    use super::{LOSING_EXPORT, LOSING_SAVE, NO_FILE_TO_SAVE, SaveMode, losing_note, losing_question, plan, plan_acknowledged, write_plan};
     use crate::{Services, VectorcraftApp};
 
     /// The questions asked before replacing the file a document was read from show the import's
@@ -4137,7 +4136,10 @@ mod tests {
         assert!(!shown.contains(LOSS), "the German catalog has the warning's row");
         let questions = |losses: usize| {
             let losses = vec![LOSS.to_string(); losses];
-            crate::i18n::in_language(de, || [losing_question("/art/a.pdf", &losses).1, losing_note("/art/a.pdf", &losses)])
+            crate::i18n::in_language(de, || {
+                let [export, save] = [LOSING_EXPORT, LOSING_SAVE].map(|text| losing_note(text, "/art/a.pdf", &losses));
+                [losing_question("/art/a.pdf", &losses).1, export, save]
+            })
         };
         let three = [shown.as_str(); 3].join("; ");
         let more = "{list} and {n} more";
