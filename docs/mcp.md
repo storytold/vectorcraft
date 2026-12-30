@@ -19637,7 +19637,8 @@ reply is `{warning}`, which says that the bounds are approximate.
 An object counts for every artboard its bounds overlap, also when it reaches past the artboard's edge or only its brush
 art is on the artboard. A group counts whole, and so does a clipping layer without a Pathfinder effect. Each piece that
 a layer's Pathfinder effect makes counts on its own, and each contour of a path it makes counts alone, unless the path
-has a visible effect: then the path counts whole. When the layer also
+has a visible effect: then the path counts whole. A clipping layer with the Trap effect counts where its clipping path
+shows its art, each contour of that path alone. When the layer also
 has a Transform effect, or clips, the piece counts with the layer's shadow, glow, blur or feather around it.
 Rasterize with Create Clipping Mask cuts the effects listed before it to the boxes of the pieces' outlines, and so does
 Feather, but for a Drop Shadow or Outer Glow with no Rasterize between it and the Feather; the

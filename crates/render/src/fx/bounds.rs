@@ -1168,7 +1168,7 @@ fn shape_bounds(symbols: &SymbolBoxes, n: &Node, piece: Option<TypeArt>) -> Opti
                 union(n, false)
             }
         }
-        // A clipping layer with a Pathfinder effect: the region its clip shows, and the result's
+        // A clipping layer whose Pathfinder effect replaces its members: the region its clip shows, and the result's
         // objects that paint past it (see [`cull_bounds_in`]).
         NodeKind::Layer { clip: true, .. } if effects::has_pathfinder(n) => {
             let shown = plain_shape_bounds(symbols, n, piece);
@@ -1268,12 +1268,13 @@ fn type_path_reach(symbols: &SymbolBoxes, n: &Node, culls: bool) -> f64 {
 }
 
 /// The area that the clipping path of clip group or clipping layer `n` can show past the visual bounds
-/// of `n`: what it paints outside the clip, with its effects ([`effects::clip_paint_effects`]), and in
-/// Preview the region it clips to when geometry effects reshape it ([`clip_region_box`]). `None` for
-/// any other object, and for a clipping layer with a Pathfinder effect, which draws the effect's result
+/// of `n` ([`Node::visual_bounds_with`]): what it paints outside the clip, with its effects
+/// ([`effects::clip_paint_effects`]), and in Preview the region it clips to when geometry effects move or
+/// reshape it ([`clip_region_box`]). `None` for any other object, and for a clipping layer whose
+/// Pathfinder effect replaces its members ([`effects::cuts_members`]), which draws the effect's result
 /// without its clip.
 fn clip_paint_reach(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
-    let clip = n.clipping_path().filter(|_| !draws_in_outline() && !effects::has_pathfinder(n));
+    let clip = n.clipping_path().filter(|_| !draws_in_outline() && !effects::cuts_members(n));
     let reshaped = clip.filter(|c| effects::needs_bake(c));
     let region = reshaped.and_then(|c| effects::measuring_effects(|| clip_region_box(c)));
     effects::clip_paint_effects(n).iter().fold(region, |acc, part| craft_geom::union_opt(acc, painted_reach(symbols, part)))
@@ -2404,7 +2405,7 @@ fn measured_cull_bounds_in(
                 members
             }
         }
-        // A clipping layer with a Pathfinder effect draws the effect's result without its clip: the
+        // A clipping layer whose Pathfinder effect replaces its members draws the effect's result without its clip: the
         // region the clip shows, measured as for a clipping layer without one, and the result's
         // visible objects, including unpainted paths in Outline view and path guides.
         NodeKind::Layer { clip: true, .. } if effects::has_pathfinder(n) => {

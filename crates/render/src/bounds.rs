@@ -165,9 +165,9 @@ fn shown_pieces(n: &Node) -> Cow<'_, Node> {
 /// still counts). A group or layer without effects of its own that does not clip is measured by
 /// its members, leaving out the transparent source art of a Shaper group as
 /// [`Node::visual_bounds_with`] does; one with a Pathfinder effect is measured by its members, and
-/// also by the effect's painted result pieces, which can draw past them. A clipping layer with a Pathfinder
-/// effect is measured by the region its clip shows and by the result's objects that paint past
-/// it. Symbol instances are measured by their art in `symbols`; branching external art uses
+/// also by the effect's painted result pieces, which can draw past them. A clipping layer whose
+/// Pathfinder effect replaces its members is measured by the region its clip shows and by the result's
+/// objects that paint past it. Symbol instances are measured by their art in `symbols`; branching external art uses
 /// conservative viewport bounds after the shared output placement limit.
 pub fn effect_bounds(symbols: &SymbolBoxes, n: &Node) -> Option<Rect> {
     let _brushes = BrushOwners::name();

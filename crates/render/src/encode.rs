@@ -620,8 +620,9 @@ pub fn first_artboard_png(doc: &Document, max_side: u32) -> Result<Option<Vec<u8
 /// path or compound path without effects. Each contour of a clipping layer's clip is tested
 /// separately too.
 /// A layer with both a Pathfinder effect and a geometry effect, and a clipping layer with a Pathfinder
-/// effect and any other effect, is tested by the objects of its evaluated art, where it draws them,
-/// each with the shadow, glow or blur of the layer around it. Retained objects stay whole. Such a
+/// effect and any other effect or with Trap, is tested by the objects of its evaluated art, where it
+/// draws them, each with the shadow, glow or blur of the layer around it. Trap leaves the layer
+/// clipping, so the contours of its clip are tested. Retained objects stay whole. Such a
 /// layer or a copy that carries its own effects counts as one object when an effect draws across or
 /// around its whole art: Crop Marks, Radial Blur, an SVG filter with a filter to draw, or Rasterize
 /// with a white background and Create Clipping Mask off. A clipping layer and each of its copies
@@ -779,11 +780,12 @@ fn art_on(doc: &Document, rect: Rect, mut renderer: Option<&mut crate::Renderer>
             && !n.appearance.items.iter().any(crate::effects::draws)
     }
     /// Is layer `n` tested by the objects of its evaluated art: does it have a Pathfinder effect, and
-    /// with it a geometry effect or, when it clips, any other effect?
+    /// with it a geometry effect or, when it clips, any other effect? A clipping layer that clips what
+    /// its Pathfinder effect leaves ([`crate::effects::clips_result`]) needs no other effect.
     fn tests_evaluated_art(n: &Node) -> bool {
         let clips = n.clips();
         let tests = |id: &str| if clips { !crate::effects::is_pathfinder(id) } else { crate::effects::is_geometry(id) };
-        crate::effects::has_pathfinder(n) && n.appearance.effects.iter().any(|e| e.visible && tests(&e.id))
+        crate::effects::clips_result(n) || crate::effects::has_pathfinder(n) && n.appearance.effects.iter().any(|e| e.visible && tests(&e.id))
     }
     /// Does an effect around the whole art of `n`, a layer or a copy of one, draw across or around
     /// that art: Crop Marks, Radial Blur, an SVG filter with a filter to draw, or an unclipped white
