@@ -273,6 +273,37 @@ fn an_export_warns_once_of_an_effect_left_incomplete_in_the_art_it_holds() {
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
 
+/// Two Repeaters share the limit of the distorted copies of one export. The one on the artboard is
+/// incomplete only when the other is distorted before it.
+#[test]
+fn an_export_warns_of_a_shared_effect_limit_only_when_other_art_takes_it_first() {
+    use vectorcraft_doc::live::with_max_generated;
+    use vectorcraft_render::effects::INCOMPLETE_EFFECTS;
+
+    let document = |places: &[i32]| {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        for x in places {
+            let [boundary, art] = [50, 10].map(|side| {
+                let made = s.execute("shape.rectangle", &json!({"x": x, "y": 10, "width": side, "height": side})).unwrap();
+                made["id"].as_u64().unwrap()
+            });
+            s.execute("effect.apply", &json!({"ids": [boundary], "effect": "distort.transform", "params": {"moveH": 20}})).unwrap();
+            s.execute("object.repeater.make", &json!({"ids": [boundary, art], "boundary": boundary, "distorted": true})).unwrap();
+        }
+        s
+    };
+    let warned = |s: &mut Session, limit: usize| {
+        let out = with_max_generated(limit, || s.execute("document.export", &json!({"format": "cmx", "useArtboards": true})).unwrap());
+        out["warnings"].as_array().into_iter().flatten().filter(|w| **w == INCOMPLETE_EFFECTS).count()
+    };
+    let mut alone = document(&[10]);
+    assert_eq!(warned(&mut alone, 0), 1, "a Repeater past the limit is incomplete");
+    let limit = (1..1000).find(|limit| warned(&mut alone, *limit) == 0).expect("a limit that one Repeater fits in");
+    assert_eq!(warned(&mut document(&[10, 400]), limit), 0, "the Repeater on the artboard is distorted first");
+    assert_eq!(warned(&mut document(&[400, 10]), limit), 1, "the other one takes the limit");
+}
+
 #[test]
 fn pdf_warns_of_an_incomplete_effect_when_only_raster_padding_reaches_the_artboard() {
     use vectorcraft_doc::{Effect, setup::Background};

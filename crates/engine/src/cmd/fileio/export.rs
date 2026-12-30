@@ -1024,8 +1024,7 @@ fn objects_besides(nodes: &[Arc<Node>], ids: &HashSet<NodeId>) -> Vec<Arc<Node>>
         if !ids.contains(&n.id) {
             return Some(n.clone());
         }
-        let look = &n.appearance;
-        if !matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) || !look.items.is_empty() || !look.effects.is_empty() {
+        if !is_plain_container(n) {
             return None;
         }
         let mut rest = Node::clone(n);
@@ -1037,10 +1036,32 @@ fn objects_besides(nodes: &[Arc<Node>], ids: &HashSet<NodeId>) -> Vec<Arc<Node>>
     nodes.iter().filter_map(besides).collect()
 }
 
+/// `nodes` through the last object whose id is in `ids`, in the order that a bake takes them, without what
+/// follows it in the plain groups and layers that hold it.
+fn through_last(nodes: &[Arc<Node>], ids: &HashSet<NodeId>) -> Vec<Arc<Node>> {
+    let Some(last) = nodes.iter().rposition(|n| ids.contains(&n.id)) else { return vec![] };
+    let mut kept: Vec<_> = nodes.iter().take(last + 1).cloned().collect();
+    if let Some(n) = kept.last_mut().filter(|n| is_plain_container(n))
+        && let Some(children) = n.children()
+    {
+        let children = through_last(children, ids);
+        if let Some(all) = Arc::make_mut(n).children_mut() {
+            *all = children;
+        }
+    }
+    kept
+}
+
+/// Whether `n` is a group or layer without an appearance of its own.
+fn is_plain_container(n: &Node) -> bool {
+    matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }) && n.appearance.items.is_empty() && n.appearance.effects.is_empty()
+}
+
 /// Whether an effect that baking all of `doc` left incomplete
 /// ([`vectorcraft_render::effects::incomplete_bakes`]) can be in the art over `regions` that `held` lets the
 /// file hold, including sources whose raster padding reaches a region. It is when baking that art alone
-/// leaves one incomplete, or when baking the other art alone leaves none because the two share a limit.
+/// leaves one incomplete, or when baking it with the other art before it does and that other art alone leaves
+/// none, because the two share a limit. Art baked after it takes nothing from it.
 /// Template layers are excluded. An empty region list checks the whole document.
 pub(crate) fn shows_incomplete_effect(doc: &Document, regions: &[craft_geom::Rect], held: HeldArt) -> bool {
     use vectorcraft_render::addons::halftone::{restore_uncut_strokes, uncut_strokes};
@@ -1057,9 +1078,13 @@ pub(crate) fn shows_incomplete_effect(doc: &Document, regions: &[craft_geom::Rec
         shown.layers = layers;
     }
     let shows = incomplete(&shown) || {
-        let mut others = Document::clone(&scoped);
-        others.layers = objects_besides(&scoped.layers, &ids_with_masks(&shown));
-        !incomplete(&others)
+        let ids = ids_with_masks(&shown);
+        let mut baked = Document::clone(&scoped);
+        baked.layers = through_last(&scoped.layers, &ids);
+        incomplete(&baked) && {
+            baked.layers = objects_besides(&baked.layers, &ids);
+            !incomplete(&baked)
+        }
     };
     restore_uncut_strokes(count);
     shows
