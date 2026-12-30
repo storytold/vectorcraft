@@ -240,6 +240,9 @@ fn a_brush_tip_and_its_center_are_one_cursor() {
         // For a pointer that cannot show it, the canvas draws the ring.
         let ring = tip_on_canvas(&mut app, info, Point::new(200.0, 150.0));
         assert!(matches!(&ring[..], [vectorcraft_tools::Overlay::Path { .. }, ..]), "{tool}: {ring:?}");
+        app.run("prefs.set", serde_json::json!({"key": "usePreciseCursors", "value": true})).unwrap();
+        let info = app.view_info();
+        assert_eq!(tip_on_canvas(&mut app, info, Point::new(200.0, 150.0)), ring, "{tool}: precise cursors keep it");
     }
 }
 

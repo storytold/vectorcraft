@@ -5,13 +5,13 @@
 // PLAN: this file needs the `craft` facade (feature `behavior`) in crates/ui-egui/Cargo.toml (not in this set's Files table).
 
 use craft::behavior as cb;
-use craft::behavior::{CursorBadge, CursorIcon, CursorPriority, IconId, PaintedCursor, PointerGlyph, RingTone};
+use craft::behavior::{CursorBadge, CursorIcon, CursorPriority, CursorRing, IconId, PaintedCursor, PointerGlyph, RingTone};
 use craft::ui::canvas::ToolContext;
 use craft::ui::canvas_controls::brush::{BrushCursor, BrushCursorOptions, BrushTip, PaintingCursor, TipPose};
-use craft::ui::primitives::AppIcons;
+use craft::ui::primitives::{AppIcons, ellipse};
 use craft::ui::runtime::cursor::HandPointers;
 use craft_geom::Point;
-use egui::Vec2;
+use egui::{Pos2, Vec2};
 use vectorcraft_tools::{Cursor, TipRing};
 
 /// The set of cursor glyphs the framework's catalog does not have. Every name starts with
@@ -179,28 +179,28 @@ fn turn_toward(octant: u8) -> cb::Cursor {
     PaintedCursor::turn(Vec2::new(-angle.sin(), angle.cos())).into()
 }
 
-/// Whether the tool's brush tip ([`vectorcraft_tools::Tool::pointer_ring`]) takes the place of the cursor `c`. `precise`
-/// (Use Precise Cursors or Caps Lock) leaves the painting tools the crosshair alone. The liquify tools have the crosshair
-/// either way and keep the ring of Show Brush Size.
-pub(crate) fn takes_tip(c: Cursor, precise: bool) -> bool {
-    match c {
-        Cursor::Crosshair => true,
-        Cursor::BlobBrush | Cursor::Eraser | Cursor::Paintbrush | Cursor::PaintbrushClose => !precise,
-        _ => false,
-    }
+/// Whether the tool's brush tip ([`vectorcraft_tools::Tool::pointer_ring`]) takes the place of the cursor `c`. With
+/// precise cursors `c` is what [`Cursor::precise`] gives, so every crosshair does. The liquify tools have the crosshair
+/// either way.
+pub(crate) fn takes_tip(c: Cursor) -> bool {
+    matches!(c, Cursor::Crosshair | Cursor::BlobBrush | Cursor::Eraser | Cursor::Paintbrush | Cursor::PaintbrushClose)
 }
 
 /// The brush tip `ring` through `view` with its center marked, as one cursor: black on a white halo, so it reads on any
 /// art. The mark is the closing circle where the tool's cursor `c` closes a path, and else a cross. A painting tool's tip
 /// without the room for the cross leaves it out while its ring is short enough to show where its center is; a tool that
 /// aims with a crosshair keeps it at any size. Under a few points on screen the tip is a dot between the arms of a
-/// crosshair.
+/// crosshair. With precise cursors (Use Precise Cursors or Caps Lock) the ring goes round the plain crosshair at any size.
 pub(crate) fn tip_cursor(c: Cursor, ring: TipRing, cx: &ToolContext<'_>, view: &cb::CanvasView) -> cb::Cursor {
+    let axes = [(1.0, 0.0), (0.0, 1.0)].map(|(x, y)| view.map_vec((ring.map * Point::new(ring.radius * x, ring.radius * y)).to_vec2()));
+    if cx.precise() {
+        let outline = CursorRing::new(ellipse(Pos2::ZERO, axes));
+        return PaintedCursor::Crosshair.ringed(vec![outline]).toned(RingTone::BlackOnWhite).into();
+    }
     let tip = BrushTip::round(2.0 * ring.radius, ring.radius);
     let options = BrushCursorOptions::new(PaintingCursor::NormalBrushTip).caps_lock_precise(false);
     let badge = (c == Cursor::PaintbrushClose).then_some(CursorBadge::Close);
-    let axis = |x: f64, y: f64| view.map_vec((ring.map * Point::new(ring.radius * x, ring.radius * y)).to_vec2());
-    let (shortest, longest) = ellipse_radii(axis(1.0, 0.0), axis(0.0, 1.0));
+    let (shortest, longest) = ellipse_radii(axes[0], axes[1]);
     // The cross and as much again between its arms and the ring.
     let room = shortest >= 2.0 * PaintedCursor::CENTRE_ARM;
     // The sides of a long flat tip run past the pointer like two lines, with nothing to tell where along them it is.

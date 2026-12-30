@@ -584,9 +584,6 @@ pub struct ToolContext<'a> {
     pub plane_widget: Option<distort::perspective::widget::WidgetCorner>,
     /// What Automatic Plane Positioning takes a point from (Perspective Grid Options).
     pub plane_targets: distort::perspective::widget::PlaneTargets,
-    /// General › Use Precise Cursors, or Caps Lock while it is on: the drawing tools' pointers are
-    /// crosshairs ([`crate::Cursor::precise`]), and the Blob Brush and the Eraser show no tip outline.
-    pub precise_cursors: bool,
     /// The objects of the Global Edit in progress (Select › Start Global Edit), the one it started
     /// from first, each with its transform; empty while Global Edit is off.
     pub global_edit: &'a [(NodeId, craft_geom::Affine)],

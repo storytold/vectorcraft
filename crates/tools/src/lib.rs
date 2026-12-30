@@ -1249,7 +1249,6 @@ pub(crate) mod testutil {
             screen: None,
             plane_widget: Some(Default::default()),
             plane_targets: distort::perspective::widget::PlaneTargets::ALL,
-            precise_cursors: false,
             global_edit: &[],
             interaction_doc: None,
             interaction_base: None,

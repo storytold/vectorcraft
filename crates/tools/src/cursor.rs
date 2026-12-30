@@ -335,7 +335,7 @@ impl Cursor {
     /// General › Use Precise Cursors: the drawing tools' pointers (the Pen's and the Quick Pen's in
     /// every state, the Anchor Point and Curvature tools', the Eyedropper's, the Slice and Blend tools', the Objects
     /// on Path tool's, the Live Paint tools', the line, arc, spiral and grid tools') become a plain
-    /// crosshair at the hotspot.
+    /// crosshair at the hotspot. A tool's [`TipRing`] stays round it.
     pub fn precise(self) -> Self {
         match self {
             Cursor::Pen

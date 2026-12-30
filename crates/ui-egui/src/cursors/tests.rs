@@ -104,8 +104,31 @@ fn a_brush_tips_mark_fits_the_tip() {
     assert_eq!(marks(Cursor::Eraser, 20.0, 0.1), (false, None), "a flat tip");
     assert_eq!(marks(Cursor::Eraser, 500.0, 0.01), (true, None), "a long flat tip");
     assert_eq!(marks(Cursor::Crosshair, 3.0, 1.0), (true, None), "a tool that aims keeps its cross");
-    assert!(takes_tip(Cursor::PaintbrushClose, false), "a closing stroke keeps its tip");
+    assert!(takes_tip(Cursor::PaintbrushClose), "a closing stroke keeps its tip");
     assert_eq!(marks(Cursor::PaintbrushClose, 20.0, 1.0), (false, Some(CursorBadge::Close)));
+}
+
+/// With precise cursors every tool's tip goes round the plain crosshair: a tip smaller than the crosshair, a flat one and
+/// that of a stroke that would close its path. A tip that is not finite leaves the crosshair.
+#[test]
+fn a_precise_brush_tip_is_the_crosshair_in_its_ring() {
+    use craft::ui::canvas::{CanvasSpace, ToolContext};
+    let view = cb::CanvasView::new(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0)), Point::ZERO, 1.0);
+    let cx = ToolContext::new(view.rect, Some(CanvasSpace::new(view, 1.0).with_precise(true)));
+    let cursor = |c, radius, roundness| tip_cursor(c, TipRing { radius, map: craft_geom::Affine::scale_non_uniform(1.0, roundness) }, &cx, &view);
+    for (c, radius, roundness) in
+        [(Cursor::BlobBrush, 3.0, 1.0), (Cursor::Eraser, 20.0, 0.1), (Cursor::Crosshair, 20.0, 1.0), (Cursor::PaintbrushClose, 20.0, 1.0)]
+    {
+        let shown = cursor(c, radius, roundness);
+        let cb::Cursor::Painted(PaintedCursor::Ringed { pointer, rings, tone, .. }) = &shown else { panic!("{c:?}: {shown:?}") };
+        assert_eq!((&**pointer, *tone), (&PaintedCursor::Crosshair, RingTone::BlackOnWhite), "{c:?}");
+        assert_eq!(rings.iter().map(|ring| ring.dashed).collect::<Vec<_>>(), [false], "{c:?}: one solid ring");
+    }
+    assert_eq!(cursor(Cursor::Eraser, f64::NAN, 1.0), PaintedCursor::Crosshair.into(), "a tip that is not finite");
+    // The Paintbrush over a path end it goes on from or joins has a glyph with no room for its tip, and the crosshair has.
+    for c in [Cursor::PenContinue, Cursor::PenJoin] {
+        assert_eq!((takes_tip(c), takes_tip(c.precise())), (false, true), "{c:?}");
+    }
 }
 
 /// The width and height in pixels of what `image` draws.
