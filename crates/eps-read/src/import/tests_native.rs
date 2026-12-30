@@ -3427,6 +3427,43 @@ fn a_clipping_group_with_a_bad_symbol_and_another_unread_object_is_replaced_once
     }
 }
 
+/// A group with an instance of a bad symbol and a placed file without a preview takes the page's art of both,
+/// also where the page draws the file in its other possible box, outside the group's own. The layers aren't
+/// read when the page has art in both boxes of the file, as the art in one of them would be lost.
+#[test]
+fn a_group_with_a_bad_symbol_and_a_placed_file_takes_the_page_art_of_both() {
+    // The file's box is at (40, 60) to (50, 70) on the page from the canvas's origin, and at (80, 20) to (90, 30) by its corner.
+    let place = "%AI5_BeginPlace\n[1 0 0 -1 -8101.5 8281.5] 8181.5 8201.5 8191.5 8211.5 (missing) `\n~\n%AI5_EndPlace\n";
+    let group = format!("u\n{}{place}U\n", placed_symbol("Bad", 20, 50));
+    let art = native_with_a_bad_symbol(&symbol_area_object(0, (10.0, 20.0, 50.0, 40.0)), 2.0, &group);
+    let (own, other) = ((40.0, 60.0, 50.0, 70.0), (80.0, 20.0, 90.0, 30.0));
+    for (what, files, taken) in [("own box", vec![own], true), ("other box", vec![other], true), ("both boxes", vec![own, other], false)] {
+        let mut page = pdf_part(10.0, 16.0);
+        let front = page.layers[0].id;
+        for bar in [vec![(18.0, 48.0, 22.0, 52.0)], files.clone()].concat() {
+            let n = page_bar(&mut page, bar);
+            page.insert(Some(front), usize::MAX, n).unwrap();
+        }
+        let (d, w, read) = crate::layered_ai(&private(&art), page, vec![], false, false, 1.0).unwrap();
+        assert_eq!(read, taken, "{what}: {w:?}");
+        if !taken {
+            continue;
+        }
+        for reason in ["placed files (1)", "symbols (1)"] {
+            assert_eq!(w.iter().map(|w| w.matches(reason).count()).sum::<usize>(), 1, "{what}, {reason}: {w:?}");
+        }
+        // Compare the bounds of paths with a drawn fill or stroke.
+        let mut boxes = vec![];
+        d.layers[0].children().unwrap()[1].walk(&mut |n| {
+            if matches!(n.kind, NodeKind::Path { .. }) && (n.appearance.has_drawn_fill() || n.appearance.has_drawn_stroke()) {
+                boxes.extend(n.geometric_bounds());
+            }
+        });
+        let expected = [(18.0, 48.0, 22.0, 52.0), files[0]].map(|(x0, y0, x1, y1)| craft_geom::Rect::new(x0, y0, x1, y1));
+        assert_eq!(boxes, expected, "{what}: {w:?}");
+    }
+}
+
 /// With type asked for as outlines, a dynamic symbol whose instances all hide its type, at no opacity or
 /// without paint, keeps its type and its instances. One instance that shows the type, for want of an
 /// override or with one that leaves it on, has the symbol left out.

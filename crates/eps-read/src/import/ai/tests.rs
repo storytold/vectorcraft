@@ -10903,6 +10903,9 @@ fn legacy_wraparound_type_used_as_a_mask_clips_from_its_groups() {
         assert!(matches!(children[0].kind, NodeKind::Text(_)) && children.len() == 3, "{children:?}");
         assert_eq!(clip_and_art(&children[1]).1.len(), 1, "{:?}", children[1]);
         assert_eq!(r.warnings.iter().any(|w| w.contains(read::WRAPAROUND_PAINT_CLIP)), painted, "{:?}", r.warnings);
+        // Hidden type has no paint for the path to leave out.
+        let r = legacy_read(&wrapped.replace(&area, &format!("1 Xw\n{area}0 Xw\n")));
+        assert!(!r.warnings.iter().any(|w| w.contains(read::WRAPAROUND_PAINT_CLIP)), "{:?}", r.warnings);
     }
     // A group with its own art keeps the mask and clips that art.
     let r = legacy_read(&format!("q\n*w\nu\nu\n{area}U\n{object}U\n*W\n{square}Q\n"));
@@ -10958,7 +10961,7 @@ fn a_clipping_path_in_legacy_wraparound_text_clips_the_clipping_group_around_it(
 
 /// The copy of a `W` path in wraparound text goes out of the groups and the other wraparound text around that text too, and
 /// clips what follows them in the clipping group (§5.6.2). It stays in a hidden group, and in one whose own clipping path
-/// before it paints.
+/// before it paints, but not in one where that path is hidden.
 #[test]
 fn a_clipping_path_in_nested_legacy_wraparound_text_clips_the_clipping_group_around_it() {
     let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
@@ -10994,6 +10997,16 @@ fn a_clipping_path_in_nested_legacy_wraparound_text_clips_the_clipping_group_aro
         let NodeKind::Group { children, clip: false } = &a[0].kind else { panic!("{nested}: {:?}", a[0].kind) };
         let [group, _] = children.as_slice() else { panic!("{nested}: {children:?}") };
         assert!(matches!(group.kind, NodeKind::Group { clip: true, .. }), "{nested}: {group:?}");
+    }
+    // The fills of a compound path whose paths paint differently, and type beside its paths, are apart from the path.
+    let unlike = format!("*u\n{painted}{}*U\n", painted.replace("0 0 1 Xa", "0 1 0 Xa"));
+    let beside_type = format!("*u\n{}{}*U\n", point_type("", "Hi"), clip_rect([10.0, 10.0, 60.0, 60.0], false));
+    for hidden in [painted.clone(), unlike, beside_type] {
+        let r = legacy_read(&format!("q\nu\n1 Xw\n{hidden}0 Xw\n{text}U\n{square}Q\n"));
+        let a = art(&r.doc);
+        let (copy, clipped) = clip_and_art(&a[0]);
+        assert_eq!(copy.geometric_bounds(), Some(craft_geom::Rect::new(20.0, 60.0, 40.0, 80.0)), "{hidden}: {copy:?}");
+        assert_eq!(clipped.len(), 2, "{hidden}: {clipped:?}");
     }
     // Of two copies with the painted path between them, the first goes out and the second stays.
     let r = legacy_read(&format!("q\nu\n{text}{painted}{}U\n{square}Q\n", text.replace("20 ", "30 ")));
@@ -11190,6 +11203,15 @@ fn legacy_wraparound_type_used_as_a_mask_warns_when_painted_types_blend_separate
     }
     let r = legacy_read(&format!("q\n*w\n{area}{}*W\n0 0.5 0 0 0 Xy\n{square}Q\n", wrapped_area("7")));
     assert!(!r.warnings.iter().any(|w| w.contains("blend separately")), "{:?}", r.warnings);
+    // Hidden type paints nothing beside visible type or an object, but gets the transparency too.
+    let object = format!("{}f\n", rect_path(30.0, 30.0, 50.0, 50.0));
+    for (other, shown) in [(&area, true), (&object, false)] {
+        let r = legacy_read(&format!("q\n*w\n1 Xw\n{area}0 Xw\n{other}*W\n0 0.5 0 0 0 Xy\n{square}Q\n"));
+        assert!(!r.warnings.iter().any(|w| w.contains("blend separately")), "{other}: {:?}", r.warnings);
+        let mut faded = vec![];
+        r.doc.walk(|n| faded.extend((matches!(n.kind, NodeKind::Text(_)) && n.opacity == 0.5).then_some(n.visible)));
+        assert_eq!([faded.contains(&true), faded.contains(&false)], [shown, true], "{other}");
+    }
 
     // A single compound mask can paint several separate objects.
     for (mode, painted) in [("4", 2), ("7", 1)] {
@@ -11277,6 +11299,13 @@ fn legacy_wraparound_type_used_as_a_mask_takes_an_active_group_mask() {
         assert_eq!(mask.art.extras().mask.is_some(), group_clips && !own_disabled);
         assert_eq!(r.warnings.iter().any(|w| w == read::LEGACY_MASK_LEFT_OUT), !group_clips && !own_disabled, "{:?}", r.warnings);
     }
+    // Hidden type keeps its own mask where the two can't combine, without a warning.
+    let (own, group) = (wraparound_opacity_mask(true, false), wraparound_opacity_mask(false, false));
+    let r = legacy_read(&format!("q\n*w\n1 Xw\n{area}{own}0 Xw\n*W\n{group}{square}Q\n"));
+    let a = art(&r.doc);
+    let (clip, _) = clip_and_art(&a[0]);
+    assert_eq!((clip.visible, clip.extras().mask.as_ref().map(|m| m.clip)), (false, Some(true)), "{clip:?}");
+    assert!(!r.warnings.iter().any(|w| w == read::LEGACY_MASK_LEFT_OUT), "{:?}", r.warnings);
 }
 
 /// A stand-in's name, tags and XML id go on the story's first frame, which is above the other frame.

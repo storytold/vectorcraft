@@ -153,8 +153,7 @@ fn is_char(c: char) -> bool {
 /// The character `post` table glyph name `name` says (`uni20AC`, a single character), when it
 /// says one [`is_char`] accepts.
 pub(super) fn post_name_char(name: &str) -> Option<char> {
-    let c = super::text::glyph_char(name);
-    (c != '\u{2022}' || name == "bullet").then_some(c).filter(|c| is_char(*c))
+    super::text::glyph_char(name).filter(|c| is_char(*c))
 }
 
 /// Most composite glyphs inside one another in a glyph the font reader (`skrifa`) draws.

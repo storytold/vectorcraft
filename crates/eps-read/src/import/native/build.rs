@@ -2900,8 +2900,9 @@ fn member_boxes(
     members
 }
 
-/// Most comparisons of the other boxes of placed files, and of the page art in them, with the bounds of live
-/// objects and of other unread ones. Past them such a box isn't used.
+/// The limit on page art comparisons. Ownership and art fit have separate budgets.
+/// When ownership checks run out, unchecked boxes are skipped.
+/// When art fit checks run out, the remaining boxes count as fit.
 const MAX_OWNER_CHECKS: usize = 1 << 26;
 
 /// The page art of `frame`, each piece moved to its artboard by the shift of its page in `moves`, and the
@@ -2990,6 +2991,81 @@ fn with_member_art(
             && is_free(file.other, live.in_pieces.iter().copied(), art, by_x, checks_left)
     };
     members.iter().filter(missed).map(|file| (file.id, file.other)).collect()
+}
+
+/// The places in `art` of the outermost objects of page `page` inside one of `areas`, clipping paths left out.
+/// `by_x`: the places of `art` in the order of their left edges.
+fn art_in_boxes(areas: &[Rect], page: usize, art: &[PageArt], by_x: &[usize]) -> Vec<usize> {
+    // Store each matching index once and visit the indices in page-art order.
+    let mut places = BTreeSet::new();
+    for area in areas {
+        places.extend(by_x[starting_in(*area, art, by_x)].iter().copied().filter(|i| art[*i].page == page && inside(art[*i].bounds, *area)));
+    }
+    let mut covered_until = 0;
+    let mut outermost = Vec::new();
+    for i in places {
+        if i < covered_until || matches!(art[i].node.kind, NodeKind::Path { clipping: true, .. }) {
+            continue;
+        }
+        covered_until = art[i].end;
+        outermost.push(i);
+    }
+    outermost
+}
+
+/// Picks the other boxes of the placed files of groups whose page art can stand in for the files.
+struct MemberArt<'a> {
+    doc: &'a Document,
+    /// The pages, where the document has them.
+    pages: &'a [Rect],
+    live: &'a LiveArt,
+    art: &'a [PageArt],
+    /// The places of `art` in the order of their left edges.
+    by_x: &'a [usize],
+    /// The boxes that the unread objects can take page art in ([`art_owners`]).
+    owners: &'a [(NodeId, Rect)],
+}
+
+impl MemberArt<'_> {
+    /// Returns the other boxes that can stand in for files in the group `id`, with their file ids.
+    /// It skips boxes that another unread object can use or that fail the art fit checks.
+    /// If `unfit_checks_left` runs out, the remaining boxes are used and block other groups as if they fit.
+    fn boxes(&self, id: NodeId, bounds: Rect, members: &[MemberBox], checks_left: &mut usize, unfit_checks_left: &mut usize) -> Vec<(NodeId, Rect)> {
+        let Some(editing) = self.doc.node(id) else { return vec![] };
+        let mut boxes = with_member_art(bounds, members, (self.art, self.by_x), self.live, checks_left);
+        boxes.retain(|(_, area)| {
+            let taken = self.owners.iter().filter(|(owner, _)| *owner != id).map(|(_, b)| *b);
+            page_of_boxes(&[bounds, *area], self.pages, &self.doc.artboards).is_ok() && is_free(*area, taken, self.art, self.by_x, checks_left)
+        });
+        // Without a box, art in the others can lose the ancestor that was taken with it.
+        while !boxes.is_empty() {
+            let areas: Vec<Rect> = std::iter::once(bounds).chain(boxes.iter().map(|(_, area)| *area)).collect();
+            let Some(unfit) = self.unfit(editing, &areas, unfit_checks_left) else { break };
+            let before = boxes.len();
+            boxes.retain(|(_, area)| !unfit.iter().any(|b| inside(*b, *area)));
+            if boxes.len() == before {
+                break;
+            }
+        }
+        boxes
+    }
+
+    /// Returns the bounds of page art that depends on an ancestor or lacks the group's state.
+    /// The boxes are on one page ([`page_of_boxes`]). Returns `None` if the scan exceeds `unfit_checks_left`.
+    fn unfit(&self, editing: &Node, areas: &[Rect], unfit_checks_left: &mut usize) -> Option<Vec<Rect>> {
+        let page = page_for(*areas.first()?, self.pages);
+        let near = areas.iter().map(|area| starting_in(*area, self.art, self.by_x).len()).sum();
+        let left = unfit_checks_left.checked_sub(near);
+        *unfit_checks_left = left.unwrap_or(0);
+        let left = left?;
+        let places = art_in_boxes(areas, page, self.art, self.by_x);
+        let art = places.iter().map(|&i| &self.art[i]);
+        let unfit: Vec<Rect> = art.filter(|a| a.stateful_ancestor || !page_carries_state(editing, &[a.node.as_ref()])).map(|a| a.bounds).collect();
+        // Each of them is compared with each of the boxes.
+        let left = left.checked_sub(unfit.len().saturating_mul(areas.len()));
+        *unfit_checks_left = left.unwrap_or(0);
+        left.map(|_| unfit)
+    }
 }
 
 /// The boxes that the `unread` objects can take page art in, with their ids: their own `bounds`, and their other
@@ -3102,16 +3178,14 @@ fn replace_objects(
     let mut resources = PageResources::new(frame.page);
     let mut lost_wraps = LostWraps::default();
     let mut checks_left = MAX_OWNER_CHECKS;
+    let mut unfit_checks_left = MAX_OWNER_CHECKS;
     let owners = if members.is_empty() { vec![] } else { art_owners(unread, &unread_bounds, elsewhere, &art, &by_x) };
     // The boxes with art that can stand in for the placed files of each group, by the group's id.
     let mut member_art: Vec<(NodeId, Vec<(NodeId, Rect)>)> = vec![];
+    let stand_ins = MemberArt { doc: &*doc, pages: &destination_pages, live: &live, art: &art, by_x: &by_x, owners: &owners };
     for ((id, _), bounds) in unread.iter().zip(&unread_bounds) {
         if let Some((boxes, bounds)) = members.get(id).zip(*bounds) {
-            let mut others = with_member_art(bounds, boxes, (art.as_slice(), by_x.as_slice()), &live, &mut checks_left);
-            others.retain(|(_, area)| {
-                let taken = owners.iter().filter(|(owner, _)| owner != id).map(|(_, b)| *b);
-                page_of_boxes(&[bounds, *area], &destination_pages, &doc.artboards).is_ok() && is_free(*area, taken, &art, &by_x, &mut checks_left)
-            });
+            let others = stand_ins.boxes(*id, bounds, boxes, &mut checks_left, &mut unfit_checks_left);
             if !others.is_empty() {
                 member_art.push((*id, others));
             }
@@ -3144,7 +3218,7 @@ fn replace_objects(
         // The group's own box alone is next, for when the page art of its files' boxes can't stand in for it.
         let with_files = Some(with_files).filter(|areas| areas.len() > 1);
         let others = elsewhere.iter().filter(|(other, _)| *other == *id).map(|(_, b)| vec![*b]);
-        'candidate: for candidate in with_files.into_iter().chain(std::iter::once(vec![bounds])).chain(others) {
+        for candidate in with_files.into_iter().chain(std::iter::once(vec![bounds])).chain(others) {
             if candidate.iter().any(|area| live.is_in(*area)) {
                 first_rejection.get_or_insert("an unread object's bounds also contain live art");
                 continue;
@@ -3156,26 +3230,10 @@ fn replace_objects(
                     continue;
                 }
             };
-            let mut candidates: Vec<usize> = vec![];
-            for area in &candidate {
-                let start = by_x.partition_point(|i| art[*i].bounds.x0 < area.x0 - ART_MARGIN);
-                let end = by_x.partition_point(|i| art[*i].bounds.x0 <= area.x1 + ART_MARGIN);
-                candidates.extend(by_x[start..end].iter().copied().filter(|i| art[*i].page == candidate_page && inside(art[*i].bounds, *area)));
-            }
-            candidates.sort_unstable();
-            candidates.dedup();
-            let mut covered_until = 0;
-            let mut candidate_selected = Vec::new();
-            for i in candidates {
-                if i < covered_until || matches!(art[i].node.kind, NodeKind::Path { clipping: true, .. }) {
-                    continue;
-                }
-                if art[i].stateful_ancestor {
-                    first_rejection.get_or_insert("an unread object's page art depends on a clipping or appearance ancestor");
-                    continue 'candidate;
-                }
-                covered_until = art[i].end;
-                candidate_selected.push(i);
+            let candidate_selected = art_in_boxes(&candidate, candidate_page, &art, &by_x);
+            if candidate_selected.iter().any(|&i| art[i].stateful_ancestor) {
+                first_rejection.get_or_insert("an unread object's page art depends on a clipping or appearance ancestor");
+                continue;
             }
             if !candidate_selected.is_empty()
                 && !page_carries_state(&editing, &candidate_selected.iter().map(|&i| art[i].node.as_ref()).collect::<Vec<_>>())
@@ -8726,6 +8784,95 @@ mod candidate_tests {
         let elsewhere = [(first_file, ELSEWHERE), (second_file, ELSEWHERE)];
         replace_unread(&mut doc, &frame, &unread, &elsewhere, &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
         assert_eq!([path_boxes(&doc, first), path_boxes(&doc, second)], [vec![SQUARE], vec![own[0]]]);
+    }
+
+    /// A group whose opacity the page art in the other box of its placed file doesn't have can't take that art, and
+    /// leaves it to another group with a placed file that can be drawn there.
+    #[test]
+    fn a_group_takes_the_art_that_another_group_cant_use() {
+        let mut doc = Document::new(100.0, 100.0);
+        let (first, first_file) = group_with_file(&mut doc);
+        let own = [Rect::new(10.0, 50.0, 20.0, 60.0), Rect::new(30.0, 50.0, 40.0, 60.0)];
+        let [square, file] = own.map(|b| filled_rect(&mut doc, b, vectorcraft_color::Color::BLACK));
+        let second_file = file.id;
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(square), Arc::new(file)]);
+        group.opacity = 0.5;
+        let second = group.id;
+        doc.insert(Some(doc.layers[0].id), 1, group).unwrap();
+        let mut page = page_of_squares(&[SQUARE, ELSEWHERE]);
+        let mut faded = filled_rect(&mut page, own[0], vectorcraft_color::Color::BLACK);
+        faded.opacity = 0.5;
+        page.insert(Some(page.layers[0].id), usize::MAX, faded).unwrap();
+        let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+        let unread = [(first, vec!["placed files".into()]), (second, vec!["placed files".into()])];
+        let elsewhere = [(first_file, ELSEWHERE), (second_file, ELSEWHERE)];
+        replace_unread(&mut doc, &frame, &unread, &elsewhere, &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
+        assert_eq!([path_boxes(&doc, first), path_boxes(&doc, second)], [vec![SQUARE, ELSEWHERE], vec![own[0]]]);
+    }
+
+    /// A group can't take page art that depends on a faded group reaching out of its placed file's other box, and
+    /// leaves it to a group whose file has a box around the faded group. It also does when it has a second file whose
+    /// box is around the faded group but holds a part of another faded group too, so that box can't be used either.
+    #[test]
+    fn a_group_leaves_art_in_a_faded_page_group_to_the_group_that_can_take_all_of_it() {
+        let rect = |x0, x1| Rect::new(x0, 70.0, x1, 80.0);
+        let (around, part, wide) = (rect(50.0, 72.0), rect(60.0, 70.0), rect(50.0, 80.0));
+        let faded = [[rect(52.0, 58.0), part], [rect(74.0, 78.0), rect(90.0, 95.0)]];
+        let own = [Rect::new(10.0, 50.0, 20.0, 60.0), Rect::new(30.0, 50.0, 40.0, 60.0), Rect::new(50.0, 50.0, 60.0, 60.0)];
+        for others in [&[part][..], &[wide, part]] {
+            let mut doc = Document::new(100.0, 100.0);
+            let (first, first_file) = group_with_file(&mut doc);
+            let members: Vec<Node> = own.iter().take(1 + others.len()).map(|b| filled_rect(&mut doc, *b, vectorcraft_color::Color::BLACK)).collect();
+            let mut elsewhere = vec![(first_file, around)];
+            elsewhere.extend(members.iter().skip(1).map(|file| file.id).zip(others.iter().copied()));
+            let group = Node::group(doc.alloc_id(), members.into_iter().map(Arc::new).collect());
+            let second = group.id;
+            doc.insert(Some(doc.layers[0].id), 1, group).unwrap();
+            let mut page = page_of_squares(&[SQUARE, own[0]]);
+            for boxes in faded {
+                let art = boxes.map(|b| Arc::new(filled_rect(&mut page, b, vectorcraft_color::Color::BLACK)));
+                let mut art = Node::group(page.alloc_id(), art.to_vec());
+                art.opacity = 0.5;
+                page.insert(Some(page.layers[0].id), usize::MAX, art).unwrap();
+            }
+            let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+            let unread = [(first, vec!["placed files".into()]), (second, vec!["placed files".into()])];
+            replace_unread(&mut doc, &frame, &unread, &elsewhere, &BTreeSet::new(), &mut BTreeSet::new()).unwrap();
+            let taken = [path_boxes(&doc, first), path_boxes(&doc, second)];
+            assert_eq!(taken, [vec![SQUARE, faded[0][0], part], vec![own[0]]], "{others:?}");
+        }
+    }
+
+    /// The other box of a placed file whose art lacks its group's opacity is left out, but kept when there are no
+    /// checks left to find that out.
+    #[test]
+    fn a_group_keeps_its_files_other_box_when_fit_checks_run_out() {
+        let mut doc = Document::new(100.0, 100.0);
+        let square = Rect::new(10.0, 50.0, 20.0, 60.0);
+        let file_box = Rect::new(30.0, 50.0, 40.0, 60.0);
+        let [square_node, file] = [square, file_box].map(|bounds| filled_rect(&mut doc, bounds, vectorcraft_color::Color::BLACK));
+        let file_id = file.id;
+        let members = [MemberBox { id: file_id, own: file_box, other: ELSEWHERE }];
+        let mut group = Node::group(doc.alloc_id(), vec![Arc::new(square_node), Arc::new(file)]);
+        group.opacity = 0.5;
+        let id = group.id;
+        doc.insert(Some(doc.layers[0].id), 0, group).unwrap();
+
+        let mut page = page_of_squares(&[SQUARE, ELSEWHERE]);
+        let mut faded = filled_rect(&mut page, square, vectorcraft_color::Color::BLACK);
+        faded.opacity = 0.5;
+        page.insert(Some(page.layers[0].id), usize::MAX, faded).unwrap();
+        let pages = [Rect::new(0.0, 0.0, 100.0, 100.0)];
+        let frame = Frame::alone(&page, pages[0]);
+        let (art, by_x) = page_art(&frame, &[Affine::IDENTITY]);
+        let live = LiveArt::default();
+        let stand_ins = MemberArt { doc: &doc, pages: &pages, live: &live, art: &art, by_x: &by_x, owners: &[] };
+        let bounds = Rect::new(10.0, 50.0, 40.0, 60.0);
+        let mut checks_left = MAX_OWNER_CHECKS;
+        let mut unfit_checks_left = MAX_OWNER_CHECKS;
+        assert_eq!(stand_ins.boxes(id, bounds, &members, &mut checks_left, &mut unfit_checks_left), [(file_id, ELSEWHERE); 0]);
+        unfit_checks_left = 0;
+        assert_eq!(stand_ins.boxes(id, bounds, &members, &mut checks_left, &mut unfit_checks_left), [(file_id, ELSEWHERE)]);
     }
 
     /// A group of two placed files without page art in its own box takes the art of their other boxes only when
