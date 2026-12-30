@@ -708,6 +708,14 @@ fn drawn_document(src: &Document, plate: bool) -> Cow<'_, Document> {
     if plate { Cow::Owned(darkened_plate(&drawn)) } else { drawn }
 }
 
+/// Counts the effects left incomplete in `d` when its symbols have effects to bake: the bake of `d` leaves
+/// its instances as they are, and the images made of them draw those effects.
+fn count_effects_in_symbols(d: &Document) {
+    if d.symbols.iter().any(|s| effects::needs_bake(&s.art)) {
+        effects::count_effects_left_incomplete(d);
+    }
+}
+
 /// [`plan_noting`] with `o`'s [`FlattenOptions::overprinting_colorize`] as it is. → the plan, and
 /// the objects flattened groups are composited over, each with the area the group's output covers.
 fn plan_keeping(
@@ -733,6 +741,9 @@ fn plan_keeping(
     // the placed documents that stay and bakes their art itself. The groups and layers around
     // each root, which `tmp` leaves out, choose between the image and the faces of rendered 3D effects.
     let faces: Vec<bool> = roots.iter().filter_map(|id| src.node(*id)).map(|n| effects::has_paths_only_effects_around(src, n)).collect();
+    if render && !o.whole_effects {
+        count_effects_in_symbols(&tmp);
+    }
     // Where only an export reports it, an effect left incomplete is counted: a writer gets the baked art.
     let bake = || effects::counting_incomplete_bakes(|| effects::bake_isolated_document(&tmp, &faces));
     let (baked, failed) = noting_incomplete(o, bake);

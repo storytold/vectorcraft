@@ -361,6 +361,8 @@ fn an_incomplete_effect_in_a_symbols_image_gives_a_warning() {
     for raster_on_instance in [false, true] {
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 200, "height": 100})).unwrap();
+        // An export needs visible art while the instance is hidden.
+        s.execute("shape.rectangle", &json!({"x": 100, "y": 40, "width": 20, "height": 20})).unwrap();
         let made = s.execute("shape.rectangle", &json!({"x": 40, "y": 40, "width": 20, "height": 20})).unwrap();
         let id = NodeId(made["id"].as_u64().unwrap());
         s.edit("Set Up", |d, _| {
