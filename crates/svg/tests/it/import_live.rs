@@ -439,6 +439,11 @@ fn drawn_at(svg: &str, x: u32, y: u32) -> [u8; 4] {
     [img.rgba[at], img.rgba[at + 1], img.rgba[at + 2], img.rgba[at + 3]]
 }
 
+/// The largest difference of two colors in one channel.
+fn largest_difference([r, g, b]: [u8; 3], [r2, g2, b2]: [u8; 3]) -> u8 {
+    r.abs_diff(r2).max(g.abs_diff(g2)).max(b.abs_diff(b2))
+}
+
 /// SVG 1.1 §15.5 (https://www.w3.org/TR/SVG11/filters.html#FilterEffectsRegion): a filter's
 /// result is cut at its region, so a blurred square shows only inside it (#5876). A region that
 /// holds the whole blur adds no clip.
@@ -654,7 +659,8 @@ fn boosted_silhouettes_and_dilated_shadows_stay_filters() {
     let offset = r#"<feOffset dx="4" dy="5"/>"#;
     for (first, input, movement, gain, id) in [
         ("", "SourceAlpha", offset, 1, "stylize.dropShadow"),
-        ("", "SourceAlpha", "", 1, "stylize.outerGlow"),
+        // The art is translucent, and an Outer Glow would follow a solid silhouette of it.
+        ("", "SourceAlpha", "", 1, "stylize.dropShadow"),
         ("", "SourceAlpha", offset, 2, "svg.filter"),
         ("", "SourceAlpha", "", 2, "svg.filter"),
         // The blurred source has the same alpha.
@@ -673,7 +679,8 @@ fn boosted_silhouettes_and_dilated_shadows_stay_filters() {
             let (d, w) = open(&body.replace("url(#s)", "blur(2px) url(#s)"));
             assert!(matches!(w.as_slice(), [w] if w.contains("approximated")), "{w:?}");
             let fx = effects(&d);
-            let expected = if movement.is_empty() { "stylize.outerGlow" } else { "stylize.dropShadow" };
+            // The blur leaves soft edges: an Outer Glow would follow a solid silhouette of them.
+            let expected = if movement.is_empty() && input == "solid" { "stylize.outerGlow" } else { "stylize.dropShadow" };
             assert!(matches!(fx.as_slice(), [blur, paint] if blur.id == "blur.gaussian" && paint.id == expected), "{fx:?}");
             assert_eq!(fx[1].params["opacity"], json!(100.0), "{fx:?}");
         }
@@ -686,6 +693,300 @@ fn boosted_silhouettes_and_dilated_shadows_stay_filters() {
         assert!(w.is_empty(), "{w:?}");
         assert_eq!(effect_ids(&d), [id], "{input}");
     }
+}
+
+/// Paints the silhouette of the art red and moves it by `dx` where given, blurred, below the art. The
+/// silhouette is made solid first when `solid`.
+fn red_silhouette(solid: bool, dx: Option<f64>) -> String {
+    let (first, input) = if solid {
+        (r#"<feComponentTransfer in="SourceAlpha" result="solid"><feFuncA type="linear" slope="255"/></feComponentTransfer>"#, "solid")
+    } else {
+        ("", "SourceAlpha")
+    };
+    let (moved, below) = match dx {
+        Some(dx) => (format!(r#"<feOffset in="soft" dx="{dx}" result="moved"/>"#), "moved"),
+        None => (String::new(), "soft"),
+    };
+    format!(
+        r##"<filter id="s" filterUnits="userSpaceOnUse" x="0" y="0" width="200" height="120" color-interpolation-filters="sRGB">{first}<feGaussianBlur in="{input}" stdDeviation="4" result="soft"/>{moved}<feFlood flood-color="#ff0000"/><feComposite in2="{below}" operator="in" result="p"/><feMerge><feMergeNode in="p"/><feMergeNode in="SourceGraphic"/></feMerge></filter>"##
+    )
+}
+
+/// A Drop Shadow follows the alpha of the art and an Outer Glow a solid silhouette, so over translucent
+/// art each filter becomes the one that draws it, or stays a filter.
+#[test]
+fn silhouettes_of_translucent_art_draw_as_in_the_file() {
+    for (solid, dx, id) in [
+        (true, Some(40.0), "svg.filter"),
+        (true, Some(0.0), "stylize.outerGlow"),
+        (true, None, "stylize.outerGlow"),
+        (false, Some(40.0), "stylize.dropShadow"),
+        (false, None, "stylize.dropShadow"),
+    ] {
+        let source = svg(&format!(
+            r##"<defs>{}</defs><rect x="50" y="30" width="60" height="60" fill="#0088ff" fill-opacity="0.5" filter="url(#s)"/>"##,
+            red_silhouette(solid, dx)
+        ));
+        let (d, warnings) = import_with_report(&source).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(effect_ids(&d), [id], "solid {solid}, moved {dx:?}");
+        let (canvas, reference) = (render_artboard(&d), resvg_render(&source, 200, 120));
+        // Just past the right edge of the shadow or glow, and well inside it.
+        let right = 110 + dx.unwrap_or(0.0) as u32;
+        for x in [right + 2, right - 15] {
+            let (got, want) = (canvas.over_white(x, 60), reference.over_white(x, 60));
+            assert!(largest_difference(got, want) <= 16, "solid {solid}, moved {dx:?} at {x}: {got:?}, want {want:?}");
+        }
+    }
+}
+
+#[test]
+fn a_filter_list_keeps_a_solid_shadow_live_over_opaque_art() {
+    let inner = r##"<feComponentTransfer in="SourceAlpha"><feFuncA type="table" tableValues="1 0"/></feComponentTransfer>
+        <feGaussianBlur stdDeviation="3" result="glow"/><feFlood flood-color="#ffff00" flood-opacity="0.6"/>
+        <feComposite in2="glow" operator="in"/><feComposite in2="SourceAlpha" operator="in" result="paint"/>
+        <feMerge><feMergeNode in="SourceGraphic"/><feMergeNode in="paint"/></feMerge>"##;
+    let clear = r#"<feDropShadow dx="40" dy="0" stdDeviation="4" flood-opacity="0"/>"#;
+    let blur = r#"<feGaussianBlur stdDeviation="3"/>"#;
+    let shadow = red_silhouette(true, Some(40.0));
+    for (first, expected) in [
+        (inner, ["stylize.innerGlow", "stylize.dropShadow"]),
+        (clear, ["stylize.dropShadow", "stylize.dropShadow"]),
+        (blur, ["svg.filter", "svg.filter"]),
+    ] {
+        let (d, warnings) = open(&format!(
+            r#"<defs><filter id="f" filterUnits="userSpaceOnUse" x="0" y="0" width="200" height="120" color-interpolation-filters="sRGB">{first}</filter>{shadow}</defs>
+            <rect x="50" y="30" width="60" height="60" filter="url(#f) url(#s)"/>"#
+        ));
+        assert!(warnings.is_empty(), "{first}: {warnings:?}");
+        let fx = effects(&d);
+        let ids: Vec<_> = fx.iter().map(|e| e.id.as_str()).collect();
+        assert_eq!(ids, expected, "{first}");
+    }
+}
+
+/// What counts as translucent art for a shadow of a solid silhouette. Where the filter can't be kept, the
+/// nearest live effect comes with a warning.
+#[test]
+fn a_solid_shadow_stays_live_only_over_opaque_art() {
+    use image::ImageEncoder as _;
+
+    let filter = red_silhouette(true, Some(40.0));
+    let fade = |opacity| {
+        format!(
+            r##"<linearGradient id="g"><stop stop-color="#0088ff"/><stop offset="1" stop-color="#0088ff" stop-opacity="{opacity}"/></linearGradient>"##
+        )
+    };
+    let mut png = Vec::new();
+    image::codecs::png::PngEncoder::new(&mut png).write_image(&[0, 136, 255, 128].repeat(60 * 60), 60, 60, image::ExtendedColorType::Rgba8).unwrap();
+    let mut jpeg = Vec::new();
+    image::codecs::jpeg::JpegEncoder::new(&mut jpeg).encode(&[0, 136, 255].repeat(60 * 60), 60, 60, image::ExtendedColorType::Rgb8).unwrap();
+    let raster = |format, bytes: &[u8]| {
+        let data = vectorcraft_svg::base64_encode(bytes);
+        format!(r#"<image x="50" y="30" width="60" height="60" href="data:image/{format};base64,{data}"/>"#)
+    };
+    let rect = r#"<rect x="50" y="30" width="60" height="60""#;
+    let pattern = r#"<defs><pattern id="p" patternUnits="userSpaceOnUse" width="10" height="10"><rect width="10" height="10" fill-opacity="0.5"/></pattern></defs>"#;
+    for (art, translucent) in [
+        (format!(r#"{rect}/>"#), false),
+        // The object's own opacity applies after the filter, and a fill at no opacity paints nothing.
+        (format!(r#"{rect} opacity="0.5"/>"#), false),
+        (format!(r#"{rect} fill-opacity="0" stroke="black" stroke-width="8"/>"#), false),
+        (format!(r#"{}{rect} fill="url(#g)"/>"#, fade(1.0)), false),
+        (format!(r#"{}{rect} fill="url(#g)"/>"#, fade(0.5)), true),
+        (format!(r#"{rect} stroke="black" stroke-width="8" stroke-opacity="0.5"/>"#), true),
+        (format!(r#"<g>{rect}/><g opacity="0.5"><circle cx="150" cy="60" r="20"/></g></g>"#), true),
+        (format!(r#"<g><defs><mask id="m">{rect} fill="gray"/></mask></defs>{rect} mask="url(#m)"/></g>"#), true),
+        (format!(r#"{rect} fill="url(#p)"/>{pattern}"#), true),
+        (raster("png", &png), true),
+        (raster("jpeg", &jpeg), false),
+    ] {
+        let at = if art.starts_with("<g>") {
+            "<g"
+        } else if art.starts_with("<image ") {
+            "<image"
+        } else {
+            "<rect"
+        };
+        let body = format!("<defs>{filter}</defs>{}", art.replacen(at, &format!(r#"{at} filter="url(#s)""#), 1));
+        let (d, warnings) = open(&body);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(effect_ids(&d), [if translucent { "svg.filter" } else { "stylize.dropShadow" }], "{art}");
+        let (d, warnings) = open(&as_image(&svg(&body)));
+        assert_eq!(effect_ids(&d), ["stylize.dropShadow"], "{art}");
+        let approximated = warnings.iter().filter(|w| w.contains("approximated")).count();
+        assert_eq!((warnings.len(), approximated), if translucent { (1, 1) } else { (0, 0) }, "{art}: {warnings:?}");
+    }
+}
+
+/// Each filter of a list, and of nested groups, runs on what the region of the one before it leaves
+/// (<https://www.w3.org/TR/filter-effects-1/#FilterProperty>).
+#[test]
+fn each_filter_of_a_chain_is_cut_at_its_own_region() {
+    let filters = |blur: u32, shadow: u32| {
+        let region =
+            |width: u32| format!(r#"filterUnits="userSpaceOnUse" x="0" y="0" width="{width}" height="120" color-interpolation-filters="sRGB""#);
+        format!(
+            r##"<defs><filter id="a" {}><feGaussianBlur stdDeviation="1"/></filter><filter id="b" {}><feDropShadow dx="60" dy="0" stdDeviation="1" flood-color="#0000ff"/></filter></defs>"##,
+            region(blur),
+            region(shadow)
+        )
+    };
+    let rect = r#"<rect x="30" y="30" width="40" height="60" fill="red""#;
+    let nested = format!(r#"<g filter="url(#b)">{rect} filter="url(#a)"/></g>"#);
+    for art in [format!(r#"{rect} filter="url(#a) url(#b)"/>"#), nested.clone()] {
+        // The blurred square is cut at x 50, so its shadow lies at x 90 to 110. A second region that
+        // ends at 100 cuts the shadow too.
+        for (shadow, past) in [(200, true), (100, false)] {
+            let defs = filters(50, shadow);
+            let source = svg(&format!("{defs}{art}"));
+            let (d, warnings) = import_with_report(&source).unwrap();
+            assert!(warnings.is_empty(), "{warnings:?}");
+            assert_eq!(effect_ids(&d), ["blur.gaussian", "stylize.dropShadow"], "{source}");
+            // Separate groups give resvg a separate layer bounded by each filter's region.
+            let (canvas, reference) = (render_artboard(&d), resvg_render(&svg(&format!("{defs}{nested}")), 200, 120));
+            assert_eq!(reference.over_white(106, 60)[0] < 30, past, "the shadow in {source}");
+            for x in [40, 60, 95, 106, 120] {
+                let (got, want) = (canvas.over_white(x, 60), reference.over_white(x, 60));
+                assert!(largest_difference(got, want) <= 16, "at {x}: {got:?}, want {want:?} in {source}");
+            }
+        }
+        // Regions that hold all the effects paint add no clip group.
+        let (d, _) = open(&format!("{}{art}", filters(200, 200)));
+        assert_eq!(self::art(&d).len(), 1, "{art}");
+    }
+}
+
+const CUT_THEN_SHADOW: &str = r##"<defs>
+    <filter id="a" filterUnits="userSpaceOnUse" x="20" y="20" width="30" height="80"><feOffset dx="0" dy="0"/></filter>
+    <filter id="b" filterUnits="userSpaceOnUse" x="0" y="0" width="200" height="120" color-interpolation-filters="sRGB">
+        <feDropShadow dx="60" dy="0" stdDeviation="1" flood-color="#0000ff"/>
+    </filter>
+    <filter id="c" filterUnits="userSpaceOnUse" x="0" y="0" width="100" height="120" color-interpolation-filters="sRGB">
+        <feGaussianBlur stdDeviation="1"/>
+    </filter>
+</defs>"##;
+const SHADOWED_RECT: &str = r#"<rect x="30" y="30" width="40" height="60" fill="red" filter="url(#a) url(#b)"/>"#;
+
+/// A no-op filter cuts the source of the shadow. A named group's filter can cut that shadow again.
+#[test]
+fn a_no_op_filter_region_cuts_the_source_of_the_shadow() {
+    // The outer region holds the first clip and the blur's reach around it. The shadow extends past it.
+    let named = format!(r#"<g id="outer" filter="url(#c)">{SHADOWED_RECT}</g>"#);
+    let nested = format!(r#"<g filter="url(#b)">{}</g>"#, SHADOWED_RECT.replace("url(#a) url(#b)", "url(#a)"));
+    for (art, expected, past) in
+        [(SHADOWED_RECT, ["stylize.dropShadow"].as_slice(), true), (named.as_str(), ["blur.gaussian", "stylize.dropShadow"].as_slice(), false)]
+    {
+        let source = svg(&format!("{CUT_THEN_SHADOW}{art}"));
+        let (d, warnings) = import_with_report(&source).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(effect_ids(&d).as_slice(), expected);
+        let (canvas, reference) = (render_artboard(&d), resvg_render(&source.replace(SHADOWED_RECT, &nested), 200, 120));
+        assert!(reference.over_white(95, 60)[0] < 30);
+        assert_eq!(reference.over_white(106, 60)[0] < 30, past);
+        for x in [40, 60, 95, 106, 120] {
+            let (got, want) = (canvas.over_white(x, 60), reference.over_white(x, 60));
+            assert!(largest_difference(got, want) <= 16, "at {x}: {got:?}, want {want:?} in {source}");
+        }
+    }
+}
+
+#[test]
+fn an_intermediate_filter_clip_counts_against_the_object_limit() {
+    let source = svg(&format!("{CUT_THEN_SHADOW}{SHADOWED_RECT}"));
+    let options = Default::default();
+    // The layer, rectangle, intermediate content group, and clip path exhaust the limit.
+    assert!(matches!(vectorcraft_svg::import_within(&source, &options, 4), Err(vectorcraft_svg::SvgError::TooLarge(4))));
+    assert!(vectorcraft_svg::import_within(&source, &options, 5).is_ok());
+}
+
+/// The functions of a CSS `filter` have no region (<https://www.w3.org/TR/filter-effects-1/#FilterProperty>),
+/// and none of the document's filters stands for one.
+#[test]
+fn a_css_filter_function_is_not_cut_or_taken_for_a_filter() {
+    for filter in ["drop-shadow(90px 0 1px #0000ff)", "drop-shadow(90px 0 1px #0000ff) blur(1px)"] {
+        let source = svg(&format!(r#"<rect x="30" y="30" width="40" height="60" fill="red" style="filter:{filter}"/>"#));
+        let (d, warnings) = import_with_report(&source).unwrap();
+        assert!(warnings.is_empty(), "{warnings:?}");
+        assert_eq!(art(&d).len(), 1, "{filter}");
+        let [r, _, b] = render_artboard(&d).over_white(140, 60);
+        assert!(r < 30 && b > 225, "{filter}: {r}, {b}");
+    }
+    let (d, warnings) = open(
+        r#"<defs><filter id="other"><feGaussianBlur stdDeviation="20"/></filter></defs>
+        <g transform="scale(2 1)"><rect x="30" y="30" width="20" height="60" style="filter:blur(2px)"/></g>"#,
+    );
+    assert_eq!(effect_ids(&d), ["blur.gaussian"]);
+    assert!(matches!(warnings.as_slice(), [w] if w.contains("approximated")), "{warnings:?}");
+}
+
+/// Each use of an authored box-unit filter is clipped to its own region.
+#[test]
+fn both_uses_of_a_box_unit_filter_are_cut() {
+    let (d, warnings) = open(
+        r#"<defs><filter id="f" filterUnits="objectBoundingBox" x="0" y="0" width="0.5" height="1">
+          <feGaussianBlur stdDeviation="1" result="result"/>
+        </filter></defs>
+        <rect x="30" y="30" width="40" height="60" fill="red" filter="url(#f)"/>
+        <rect x="110" y="30" width="40" height="60" fill="red" filter="url(#f)"/>"#,
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(effect_ids(&d), ["blur.gaussian", "blur.gaussian"]);
+    let canvas = render_artboard(&d);
+    for (inside, outside) in [(40, 60), (120, 140)] {
+        assert!(canvas.over_white(inside, 60)[1] < 30, "inside the region at {inside}");
+        assert_eq!(canvas.over_white(outside, 60), [255, 255, 255], "outside the region at {outside}");
+    }
+}
+
+/// A zero-opacity shadow contributes no paint to the filter region check.
+#[test]
+fn a_zero_opacity_shadow_adds_no_clip_group() {
+    let (d, warnings) = open(
+        r#"<defs><filter id="f" filterUnits="userSpaceOnUse" x="10" y="10" width="80" height="100">
+          <feDropShadow dx="90" dy="0" stdDeviation="1" flood-opacity="0"/>
+        </filter></defs>
+        <rect x="30" y="30" width="40" height="60" filter="url(#f)"/>"#,
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(effect_ids(&d), ["stylize.dropShadow"]);
+    assert_eq!(art(&d).len(), 1);
+}
+
+#[test]
+fn intermediate_filter_regions_that_shrink_empty_space_add_no_clips() {
+    let regions = [(0, 50), (10, 50), (20, 50), (30, 50), (40, 50), (50, 50), (0, 200)];
+    let defs: String = regions
+        .iter()
+        .enumerate()
+        .map(|(i, &(y, width))| {
+            let height = 120 - y;
+            format!(
+                r#"<filter id="f{i}" filterUnits="userSpaceOnUse" x="0" y="{y}" width="{width}" height="{height}"><feOffset dx="0" dy="0"/></filter>"#
+            )
+        })
+        .collect();
+    let filters: String = (0..regions.len()).map(|i| format!("url(#f{i}) ")).collect();
+    let (d, warnings) = open(&format!(r#"<defs>{defs}</defs><rect x="30" y="70" width="40" height="20" filter="{filters}"/>"#));
+    assert!(warnings.is_empty(), "{warnings:?}");
+    let clips = art(&d).into_iter().filter(|n| matches!(n.kind, NodeKind::Group { clip: true, .. })).count();
+    assert_eq!(clips, 1);
+}
+
+/// Every region that cuts nests the art deeper, so a long list of them cuts only at the first few and the
+/// last, and a warning says so. All the effects stay.
+#[test]
+fn a_long_chain_of_cutting_filters_keeps_its_effects() {
+    let filter = r#"<filter id="a" filterUnits="userSpaceOnUse" x="0" y="0" width="50" height="120"><feGaussianBlur stdDeviation="1"/></filter>"#;
+    let list = |uses: usize| {
+        let (d, warnings) =
+            open(&format!(r#"<defs>{filter}</defs><rect x="30" y="30" width="40" height="60" filter="{}"/>"#, "url(#a) ".repeat(uses)));
+        (effect_ids(&d).len(), warnings)
+    };
+    assert_eq!(list(4), (4, vec![]));
+    let (effects, warnings) = list(20);
+    assert_eq!(effects, 20);
+    assert!(matches!(warnings.as_slice(), [w] if w.contains("approximated")), "{warnings:?}");
 }
 
 /// A proportional RGB filter is not additive Darkness. A fully black shadow remains
