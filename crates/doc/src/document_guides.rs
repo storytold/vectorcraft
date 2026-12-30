@@ -3,7 +3,104 @@ use super::guides::Guide;
 use super::limits::MAX_NEXT_ID;
 use super::node::{held_guides, map_held, strip_held};
 use super::{Affine, Arc, Document, Node, NodeId, NodeKind, PatternDef, Point, Rect, Selection, Symbol, SymbolBoxes, Vec2, artboard_holds};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
+
+#[derive(Default)]
+struct ConnectorScopes {
+    occurrences: HashMap<NodeId, Vec<(usize, NodeId)>>,
+    subtree_ends: Vec<usize>,
+    groups: Vec<Range<usize>>,
+    next: usize,
+}
+
+impl ConnectorScopes {
+    // Preorder positions place each subtree in a contiguous range.
+    fn index(&mut self, source: &Node, copy: &Node) {
+        let at = self.subtree_ends.len();
+        self.occurrences.entry(source.id).or_default().push((at, copy.id));
+        self.subtree_ends.push(0);
+        if let (Some(a), Some(b)) = (source.children(), copy.children()) {
+            for (source, copy) in a.iter().zip(b) {
+                self.index(source, copy);
+            }
+        }
+        self.subtree_ends[at] = self.subtree_ends.len();
+    }
+
+    fn restore(&mut self, source: &Node, copy: &mut Node) -> bool {
+        let at = self.next;
+        self.next += 1;
+        let mut found = restore_connector(source, copy, |id| self.target(at, source.id, id));
+        let group = matches!(source.kind, NodeKind::Group { .. });
+        if group {
+            self.groups.push(at..self.subtree_ends[at]);
+        }
+        if let (Some(a), Some(b)) = (source.children(), copy.children_mut()) {
+            for (source, copy) in a.iter().zip(b) {
+                found |= self.restore(source, Arc::make_mut(copy));
+            }
+        }
+        if group {
+            self.groups.pop();
+        }
+        found
+    }
+
+    fn target(&self, at: usize, wire: NodeId, target: NodeId) -> Option<NodeId> {
+        let wires = self.occurrences.get(&wire)?;
+        let targets = self.occurrences.get(&target)?;
+        if wires.len() == 1 && targets.len() == 1 {
+            return Some(targets[0].1);
+        }
+        let split = targets.partition_point(|&(pos, _)| pos < at);
+        let before = split.checked_sub(1).and_then(|i| targets.get(i));
+        let after = targets.get(split);
+        // A group containing any target contains at least one of the two nearest occurrences.
+        let containing = self
+            .groups
+            .partition_point(|group| before.is_some_and(|(pos, _)| group.contains(pos)) || after.is_some_and(|(pos, _)| group.contains(pos)));
+        let group = self.groups.get(containing.checked_sub(1)?)?;
+        // If either ID repeats in this group, it also repeats in every larger group.
+        unique_in_group(wires, group)?;
+        unique_in_group(targets, group)
+    }
+}
+
+fn unique_in_group(occurrences: &[(usize, NodeId)], group: &Range<usize>) -> Option<NodeId> {
+    let first = occurrences.partition_point(|&(pos, _)| pos < group.start);
+    let &(pos, id) = occurrences.get(first)?;
+    (group.contains(&pos) && !occurrences.get(first + 1).is_some_and(|(pos, _)| group.contains(pos))).then_some(id)
+}
+
+fn restore_connector(source: &Node, copy: &mut Node, target: impl Fn(NodeId) -> Option<NodeId>) -> bool {
+    let Some(mut connector) = source.extras().connector else { return false };
+    let was_fully_bound = connector.start.is_some() && connector.end.is_some();
+    for binding in [&mut connector.start, &mut connector.end] {
+        *binding = binding.and_then(|mut b| {
+            b.object = target(b.object)?;
+            Some(b)
+        });
+    }
+    connector.keep_copied_route = match (connector.start, connector.end) {
+        (Some(_), Some(_)) => connector.keep_copied_route,
+        (None, None) => false,
+        _ => connector.keep_copied_route || was_fully_bound,
+    };
+    copy.extras_mut().connector = Some(connector);
+    true
+}
+
+fn restore_unique_connectors(source: &Node, copy: &mut Node, renamed: &HashMap<NodeId, Option<NodeId>>) -> bool {
+    // Placement can repeat a source ID on clipped pieces.
+    let mut found = renamed.get(&source.id) == Some(&Some(copy.id)) && restore_connector(source, copy, |id| renamed.get(&id).copied().flatten());
+    if let (Some(a), Some(b)) = (source.children(), copy.children_mut()) {
+        for (source, copy) in a.iter().zip(b) {
+            found |= restore_unique_connectors(source, Arc::make_mut(copy), renamed);
+        }
+    }
+    found
+}
 
 /// The line a transform turns a ruler guide's line into ([`Document::transformed_guide`]): vertical
 /// at x `pos`, horizontal at y `pos`, or at `angle` ([`Guide::angle`]).
@@ -1016,52 +1113,50 @@ impl Document {
     /// Ordinary `reid` deliberately drops bindings when copying unrelated artwork.
     pub fn reid_connector_parts(&mut self, parts: &[Arc<Node>]) -> Vec<Node> {
         let mut copies: Vec<_> = parts.iter().map(|part| self.reid(part)).collect();
+        self.restore_copied_connectors(parts, &mut copies, false);
+        copies
+    }
+
+    /// Give drawn art fresh IDs under `id`, resolving repeated connector targets within their groups.
+    pub fn reid_drawn_with_connectors(&mut self, art: Node, id: NodeId) -> Node {
+        let mut copy = self.reid(&art);
+        copy.id = id;
+        self.restore_copied_connectors(&[Arc::new(art)], std::slice::from_mut(&mut copy), true);
+        copy
+    }
+
+    fn restore_copied_connectors(&mut self, parts: &[Arc<Node>], copies: &mut [Node], drawn: bool) {
         let mut linked = false;
         parts.iter().for_each(|part| part.walk(&mut |n| linked |= n.extras().connector.is_some()));
         if !linked {
-            return copies;
+            return;
         }
-        let mut renamed = std::collections::HashMap::new();
-        let mut pairs: Vec<_> = parts.iter().zip(&copies).map(|(a, b)| (&**a, b)).collect();
+        let mut renamed = HashMap::new();
+        let mut repeated = false;
+        let mut pairs: Vec<_> = parts.iter().zip(copies.iter()).map(|(a, b)| (&**a, b)).collect();
         while let Some((source, copy)) = pairs.pop() {
-            // Placement can repeat a source ID on clipped pieces. Only a unique copy
-            // represents an entire source object.
-            renamed.entry(source.id).and_modify(|target| *target = None).or_insert(Some(copy.id));
+            renamed
+                .entry(source.id)
+                .and_modify(|target| {
+                    repeated = true;
+                    *target = None;
+                })
+                .or_insert(Some(copy.id));
             if let (Some(a), Some(b)) = (source.children(), copy.children()) {
                 pairs.extend(a.iter().zip(b).map(|(a, b)| (&**a, &**b)));
             }
         }
-        fn restore(source: &Node, node: &mut Node, renamed: &std::collections::HashMap<NodeId, Option<NodeId>>) -> bool {
-            let mut found = false;
-            if renamed.get(&source.id) == Some(&Some(node.id))
-                && let Some(mut connector) = source.extras().connector
-            {
-                let was_fully_bound = connector.start.is_some() && connector.end.is_some();
-                for binding in [&mut connector.start, &mut connector.end] {
-                    *binding = binding.and_then(|mut b| {
-                        b.object = renamed.get(&b.object).copied().flatten()?;
-                        Some(b)
-                    });
-                }
-                connector.keep_copied_route = match (connector.start, connector.end) {
-                    (Some(_), Some(_)) => connector.keep_copied_route,
-                    (None, None) => false,
-                    _ => connector.keep_copied_route || was_fully_bound,
-                };
-                node.extras_mut().connector = Some(connector);
-                found = true;
+        if drawn && repeated {
+            for (source, copy) in parts.iter().zip(copies) {
+                let mut scopes = ConnectorScopes::default();
+                scopes.index(source, copy);
+                self.connectors |= scopes.restore(source, copy);
             }
-            if let (Some(a), Some(b)) = (source.children(), node.children_mut()) {
-                for (source, copy) in a.iter().zip(b) {
-                    found |= restore(source, Arc::make_mut(copy), renamed);
-                }
-            }
-            found
+            return;
         }
-        for (source, copy) in parts.iter().zip(&mut copies) {
-            self.connectors |= restore(source, copy, &renamed);
+        for (source, copy) in parts.iter().zip(copies) {
+            self.connectors |= restore_unique_connectors(source, copy, &renamed);
         }
-        copies
     }
 
     /// Copy one artwork tree, preserving connector bindings within that tree.

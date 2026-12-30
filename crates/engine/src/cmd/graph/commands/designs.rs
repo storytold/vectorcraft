@@ -196,7 +196,7 @@ pub(super) fn design(s: &mut Session, p: &Value) -> Result<Value> {
         let art = GraphDesign::plain_art(&art);
         let saved = name.clone();
         s.edit("New Design", |d, _| {
-            let art = d.reid(&art);
+            let art = d.reid_with_connectors(&art);
             d.graph_designs.push(GraphDesign { name: saved.clone(), art: Arc::new(art) });
             refresh_graphs_using(d, &saved)
         })?;
@@ -257,7 +257,8 @@ pub(super) fn design(s: &mut Session, p: &Value) -> Result<Value> {
             .ok_or_else(|| bad(C, format!("no design named `{name}`")))?;
         let parent = s.doc()?.insertion_parent();
         let id = s.edit("Paste Design", |d, sel| {
-            let n = d.reid(&art);
+            let mut n = d.reid_with_connectors(&art);
+            n.keep_connector_routes();
             let id = n.id;
             d.insert(parent, usize::MAX, n)?;
             crate::cmd::intertwine::check_placed(d, &[id], C)?;

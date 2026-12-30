@@ -11,9 +11,10 @@ use vectorcraft_engine_base::{EngineError, Result};
 use crate::own_paint::{PaintScope, before_samples};
 use crate::symbols::InstanceClip;
 
-/// Fresh-id deep copies of `nodes`.
+/// Fresh-id deep copies of `nodes`. A connector among them is attached to the copies of its objects
+/// ([`Document::reid_connector_parts`]).
 pub fn copies(d: &mut Document, nodes: &[Arc<Node>]) -> Vec<Node> {
-    nodes.iter().map(|n| d.reid(n)).collect()
+    d.reid_connector_parts(nodes)
 }
 
 fn fix_ids(d: &mut Document, n: &mut Node, placed: &mut HashSet<NodeId>, tracked: &mut HashMap<NodeId, Vec<NodeId>>) {

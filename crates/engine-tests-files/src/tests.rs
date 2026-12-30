@@ -95,6 +95,7 @@ mod saveoptions;
 mod shadow_attributes;
 mod slices;
 mod spelling;
+mod stored_connectors;
 mod svg_round_trips;
 mod textcombos;
 mod textedit;
