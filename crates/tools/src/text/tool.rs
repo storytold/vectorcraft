@@ -794,7 +794,11 @@ impl Tool for TypeTool {
         let projection = Self::point_type_projection(cx, id, &t);
         let page = |p| Self::page_point(&t, projection, p);
         let line = |a, b| Some((page(a)?, page(b)?));
+        let caret_is_overset = |at| matches!(&t.kind, TextKind::Area { .. }) && lay.overflow && lay.lines.last().is_none_or(|line| at > line.end);
         let caret_line = |at| {
+            if caret_is_overset(at) {
+                return None;
+            }
             let (a, b) = vectorcraft_text::caret_position(&lay, at);
             line(a, b).map(|(a, b)| Overlay::TextCaret { a, b, dashed: false, at })
         };
@@ -831,7 +835,9 @@ impl Tool for TypeTool {
             let primary = caret_line(at);
             let primary_visible = primary.is_some();
             o.extend(primary);
-            if let Some((top, bottom, primary_rtl)) = vectorcraft_text::alternate_caret_position(&lay, at) {
+            if !caret_is_overset(at)
+                && let Some((top, bottom, primary_rtl)) = vectorcraft_text::alternate_caret_position(&lay, at)
+            {
                 if let Some((a, b)) = line(top, bottom) {
                     o.push(Overlay::TextCaret { a, b, dashed: true, at });
                 }

@@ -813,6 +813,47 @@ fn the_caret_is_an_overlay_of_its_own() {
     assert!(!tool.overlays(&c).iter().any(|o| matches!(o, Overlay::TextCaret { .. })), "a selection has no caret");
 }
 
+/// #16833: the logical caret can move into overset area text, but it has no visible segment there.
+#[test]
+fn an_overset_area_text_caret_is_hidden_until_it_returns_to_visible_text() {
+    use craft_geom::{Affine, PathData};
+
+    let text = "Visible\nOverset";
+    let (mut d, id, mut tool) = editing(text);
+    let NodeKind::Text(t) = &mut d.node_mut(id).unwrap().kind else { panic!("text fixture") };
+    t.xf = Affine::IDENTITY;
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 200.0, 500.0).to_path(0.1)) };
+    let full = vectorcraft_text::layout(FontDb::global(), t);
+    assert_eq!(full.lines.len(), 2, "setup: both paragraphs fit the tall frame");
+    let bottom = |i: usize| full.lines[i].baseline + full.lines[i].descent;
+    let height = (bottom(0) + bottom(1)) * 0.5;
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 200.0, height).to_path(0.1)) };
+    let visible = vectorcraft_text::layout(FontDb::global(), t);
+    assert!(visible.overflow, "setup: second paragraph is overset");
+    assert_eq!(visible.lines.len(), 1, "setup: first paragraph remains visible");
+    let end = visible.lines[0].end;
+    assert_eq!(end, "Visible".len(), "setup: exact visible byte boundary");
+
+    let (sel, p) = (Selection::default(), paint());
+    let c = cx(&d, &sel, &p);
+    tool.start_editing(id, end);
+    let has_caret = |tool: &TypeTool| tool.overlays(&c).iter().any(|o| matches!(o, Overlay::TextCaret { .. }));
+    assert!(has_caret(&tool), "the visible line's end still has a caret");
+
+    tool.key(&c, ToolKey::Right, Mods::default());
+    assert_eq!(tool.sel(), (end + 1, end + 1), "logical caret moves into the hidden paragraph");
+    assert!(!has_caret(&tool), "no visual caret belongs to an overset position");
+
+    tool.key(&c, ToolKey::Right, Mods::default());
+    assert_eq!(tool.sel(), (end + 2, end + 2));
+    assert!(!has_caret(&tool), "the caret remains hidden while moving through overset text");
+
+    tool.key(&c, ToolKey::Left, Mods::default());
+    tool.key(&c, ToolKey::Left, Mods::default());
+    assert_eq!(tool.sel(), (end, end));
+    assert!(has_caret(&tool), "returning to the last visible byte shows the caret again");
+}
+
 /// On a path the marks of a split caret and the direction tick are turned with the type.
 #[test]
 fn a_split_caret_on_a_turned_path_draws_both_marks_and_the_tick() {
