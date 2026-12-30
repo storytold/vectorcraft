@@ -1481,7 +1481,7 @@ fn converted_black_and_white() -> Vec<[f32; 3]> {
 }
 
 /// The legend labels of graph `n`: the type in its Legend group, as [`own_labels`] finds them.
-fn legend_labels(n: &Node) -> Vec<&Node> {
+pub(super) fn legend_labels(n: &Node) -> Vec<&Node> {
     legend_in(n.children().map_or(&[], |c| c.as_slice()))
 }
 

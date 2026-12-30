@@ -144,27 +144,17 @@ pub(crate) fn refresh_graphs(
     redraw_symbols_with_designs(d, &symbols, names);
     // And those in pattern tiles, and in the tile that canceling pattern editing brings back.
     let redrawn = redraw_patterns_with_designs(d, names, |p| !skip_patterns.contains(&p.name));
-    let original = |d: &Document| d.pattern_edit.as_ref().and_then(|e| e.original.clone());
-    let put_original = |d: &mut Document, def: PatternDef| {
-        if let Some(p) = d.pattern_edit.as_mut().and_then(|e| e.original.as_mut()) {
-            *p = def;
-        }
-    };
     let mut original_redrawn = false;
-    if let Some(mut def) = original(d)
+    if let Some(mut def) = original_tile(d).cloned()
         && redraw_tile(d, &mut def, names)
     {
-        put_original(d, def);
+        put_original_tile(d, def);
         original_redrawn = true;
     }
     if refresh_stored_inline_wrap(&before, d, &mut WrapRefreshBudget::new()).is_err() {
         log::warn!("{KEPT_SHAPES}");
     }
-    fit_tiles(d, &redrawn);
-    if let Some(mut def) = original(d).filter(|def| original_redrawn && def.size_tile_to_art) {
-        def.tile = fitted_tile(&symbols_sized(d), &def);
-        put_original(d, def);
-    }
+    fit_tiles(d, &redrawn, original_redrawn);
     Ok(())
 }
 
@@ -172,8 +162,8 @@ pub(crate) fn refresh_graphs(
 /// again to give `d` and the type in the designs is wrapped ([`refit_designs`]). Area type in stored art wraps around
 /// the graphs that changed, and inline graphics take the sizes of the symbols that did, which can change another
 /// design. `wrap` wraps the type in the stored art of its second document that changed since its first and gives a
-/// warning when type keeps the shapes it had. The caller wraps the type in the layers. → whether `d` changed, and the
-/// first warning.
+/// warning when type keeps the shapes it had. The caller wraps the type in the layers. Tiles with Size Tile to Art on
+/// fit the graphs in them that changed. → whether `d` changed, and the first warning.
 pub(crate) fn refit_measured_designs(
     before: &Document,
     d: &mut Document,
@@ -184,11 +174,14 @@ pub(crate) fn refit_measured_designs(
         return (changed, warning);
     }
     let mut fitted: Option<Document> = None;
+    let (mut patterns, mut original) = (BTreeSet::new(), false);
     for _ in 0..vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
         let measured = d.clone();
-        let Some(symbols) = refit_designs(fitted.as_ref().unwrap_or(before), d) else { break };
+        let Some(refitted) = refit_designs(fitted.as_ref().unwrap_or(before), d) else { break };
         changed = true;
-        for (name, old) in symbols {
+        patterns.extend(refitted.patterns);
+        original |= refitted.original;
+        for (name, old) in refitted.symbols {
             crate::cmd::symboledit::follow_art_change(d, &name, &old);
         }
         fitted = Some(d.clone());
@@ -196,7 +189,20 @@ pub(crate) fn refit_measured_designs(
         let kept = wrap(&measured, d);
         warning = warning.or(kept);
     }
+    fit_tiles(d, &patterns, original);
     (changed, warning)
+}
+
+/// The pattern as canceling its editing brings it back.
+fn original_tile(d: &Document) -> Option<&PatternDef> {
+    d.pattern_edit.as_ref()?.original.as_ref()
+}
+
+/// Make `def` the pattern that canceling its editing brings back.
+fn put_original_tile(d: &mut Document, def: PatternDef) {
+    if let Some(p) = d.pattern_edit.as_mut().and_then(|e| e.original.as_mut()) {
+        *p = def;
+    }
 }
 
 /// Draw the graphs in the tiles of the patterns that `which` picks again that draw a series with one of
@@ -216,9 +222,14 @@ pub(crate) fn redraw_patterns_with_designs(d: &mut Document, names: &BTreeSet<St
     redrawn
 }
 
-/// Fit the tiles of those of the patterns `names` that have Size Tile to Art on to their art. The tile of the
-/// pattern being edited fits the art in the layers when the editing ends.
-fn fit_tiles(d: &mut Document, names: &BTreeSet<String>) {
+/// Fit the tiles of those of the patterns `names` that have Size Tile to Art on to their art, and with `original` the
+/// tile that canceling pattern editing brings back. The tile of the pattern being edited fits the art in the layers
+/// when the editing ends.
+fn fit_tiles(d: &mut Document, names: &BTreeSet<String>, original: bool) {
+    if let Some(mut def) = original_tile(d).filter(|def| original && def.size_tile_to_art).cloned() {
+        def.tile = fitted_tile(&symbols_sized(d), &def);
+        put_original_tile(d, def);
+    }
     let edited = d.pattern_edit.as_ref().map(|e| e.pattern.clone());
     let fits = |p: &PatternDef| p.size_tile_to_art && names.contains(&p.name) && edited.as_ref() != Some(&p.name);
     if !d.patterns.iter().any(fits) {

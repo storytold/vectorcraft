@@ -9,10 +9,22 @@ use super::columns::without_guides;
 use super::designs::series_drawn_designs;
 use super::edit::{put_plot, regenerate_detached};
 use super::generate::has_swatch;
-use super::{Affine, Arc, Document, GraphDesign, Node, NodeKind, PathData, Point, Rect, draws_with, holds, placed};
+use super::series::legend_labels;
+use super::{Affine, Arc, Document, GraphDesign, GraphKind, Node, NodeKind, PathData, Point, Rect, draws_with, holds, placed};
 
 /// The most two coordinates of the same art differ after the graph that holds it was moved.
 const TOLERANCE: f64 = 1e-6;
+
+/// The stored art whose graphs [`refit_designs`] changed.
+#[derive(Debug, Default)]
+pub struct Refitted {
+    /// The symbols, each by its name, with the art it had.
+    pub symbols: Vec<(String, Arc<Node>)>,
+    /// The names of the patterns.
+    pub patterns: BTreeSet<String>,
+    /// Whether the tile that canceling pattern editing brings back changed.
+    pub original: bool,
+}
 
 /// Fit the columns, markers and legend swatches of the graphs of `d` to their designs again. `d` is `before` with its
 /// type measured in other fonts, which gives a design another frame ([`GraphDesign::frame`]) when its backmost object, or
@@ -20,14 +32,14 @@ const TOLERANCE: f64 = 1e-6;
 /// opacity masks, symbols and pattern tiles, the tile that canceling pattern editing brings back included. A mark that was
 /// edited, or fitted to the design in other fonts than those of `before`, stays as it is, and so do the marks of a graph
 /// that some were deleted from or added to, and all other art of a graph. A new mark keeps the ids of the old one unless
-/// its objects refer to one another. → `None` when no mark changed, else the symbols whose art changed, with the art they
-/// had.
-pub fn refit_designs(before: &Document, d: &mut Document) -> Option<Vec<(String, Arc<Node>)>> {
+/// its objects refer to one another. The tiles of patterns stay as they are. → `None` when no mark changed.
+pub fn refit_designs(before: &Document, d: &mut Document) -> Option<Refitted> {
     let names = reframed(before, d);
     if names.is_empty() {
         return None;
     }
     let mut fit = Refit { was: before.clone(), names, blank: blank() };
+    let mut stored = Refitted::default();
     let mut changed = false;
     for i in 0..d.layers.len() {
         let Some((was, now)) = before.layers.get(i).zip(d.layers.get(i).cloned()) else { continue };
@@ -38,14 +50,14 @@ pub fn refit_designs(before: &Document, d: &mut Document) -> Option<Vec<(String,
             changed = true;
         }
     }
-    let mut symbols = vec![];
     for i in 0..d.symbols.len() {
         let Some((was, now)) = before.symbols.get(i).zip(d.symbols.get(i).map(|s| s.art.clone())) else { continue };
         if let Some(art) = fit.tree(d, &was.art, &now)
             && let Some(slot) = d.symbols.get_mut(i)
         {
             slot.art = art;
-            symbols.push((slot.name.clone(), now));
+            stored.symbols.push((slot.name.clone(), now));
+            changed = true;
         }
     }
     for i in 0..d.patterns.len() {
@@ -54,6 +66,7 @@ pub fn refit_designs(before: &Document, d: &mut Document) -> Option<Vec<(String,
             && let Some(slot) = d.patterns.get_mut(i)
         {
             slot.art = art;
+            stored.patterns.insert(slot.name.clone());
             changed = true;
         }
     }
@@ -63,9 +76,10 @@ pub fn refit_designs(before: &Document, d: &mut Document) -> Option<Vec<(String,
         && let Some(slot) = d.pattern_edit.as_mut().and_then(|e| e.original.as_mut())
     {
         slot.art = art;
+        stored.original = true;
         changed = true;
     }
-    (changed || !symbols.is_empty()).then_some(symbols)
+    changed.then_some(stored)
 }
 
 /// The designs of `d` whose frame is another one than in `before`, for markers or for columns, which leave out the
@@ -149,14 +163,15 @@ impl Refit {
     /// For each mark of graph `now` that a design draws, in paint order, the mark to put in its place, `None` for one that
     /// stays, and the graph's plot rect, which has taken any move or scale of the graph. `None` when all marks stay.
     fn marks(&mut self, d: &mut Document, was: &Node, now: &Node) -> Option<(Vec<Option<Arc<Node>>>, Rect)> {
-        let mut drawn = was.clone();
-        regenerate_detached(&mut self.was, &mut drawn);
-        let (stored, drawn, now) = (design_marks(was), design_marks(&drawn), design_marks(now));
+        let mut redrawn = was.clone();
+        regenerate_detached(&mut self.was, &mut redrawn);
+        let (stored, drawn, now) = (design_marks(was), design_marks(&redrawn), design_marks(now));
         if stored.len() != drawn.len() || stored.len() != now.len() {
             return None;
         }
-        let as_drawn: Vec<bool> = stored.iter().zip(&drawn).map(|(stored, drawn)| self.as_drawn(stored, drawn)).collect();
-        if !as_drawn.contains(&true) {
+        let across = was.extras().graph.as_deref().is_some_and(|g| matches!(g.kind, GraphKind::Bar | GraphKind::StackedBar));
+        let moves: Vec<Option<Affine>> = stored.iter().zip(&drawn).map(|(stored, drawn)| self.as_drawn(stored, drawn, across)).collect();
+        if moves.iter().all(Option::is_none) {
             return None;
         }
         // Drawn from the graph as it was, whose kept bounds are those of its art before measuring.
@@ -167,34 +182,40 @@ impl Refit {
         if fitted.len() != now.len() {
             return None;
         }
+        // The legend keeps clear of the columns, so columns of another width put it elsewhere. Its labels stay.
+        let back = match legend_at(&redrawn).zip(legend_at(&graph)).map(|(to, from)| to - from) {
+            Some(by) if by.hypot() > TOLERANCE => Affine::translate(by),
+            _ => Affine::IDENTITY,
+        };
         let mut marks = Vec::with_capacity(now.len());
-        for (((stored, fitted), now), as_drawn) in stored.iter().zip(&fitted).zip(&now).zip(as_drawn) {
-            marks.push(if as_drawn { self.fitted(stored, fitted, &now.art) } else { None });
+        for ((fitted, now), by) in fitted.iter().zip(&now).zip(moves) {
+            let by = by.map(|by| if fitted.swatch { by * back } else { by });
+            marks.push(by.and_then(|by| self.fitted(&moved(&fitted.art, by), &now.art)));
         }
         marks.iter().any(Option::is_some).then_some((marks, plot))
     }
 
-    /// Whether mark `stored` is the one a redraw makes, `drawn`. The redraw sets the labels in the fonts there are now,
-    /// which can move a legend swatch and change the outline that a cut column's copy is clipped to.
-    fn as_drawn(&mut self, stored: &Mark, drawn: &Mark) -> bool {
-        let mut art = in_cell_of(stored, drawn);
+    /// The move from `drawn`, the mark a redraw makes, to `stored`, `None` when they differ in more than that. The redraw
+    /// sets the labels in the fonts there are now, which can move a legend swatch and change the outline that a cut
+    /// column's copy is clipped to. Columns run along x when `across`, as bars do.
+    fn as_drawn(&mut self, stored: &Mark, drawn: &Mark, across: bool) -> Option<Affine> {
+        let by = swatch_move(stored, drawn);
+        let mut art = moved(&drawn.art, by);
         if drawn.column {
-            take_cuts(&mut art, &stored.art);
+            take_cuts(&mut art, &stored.art, across);
         }
-        self.same(&stored.art, &art)
+        self.same(&stored.art, &art).then_some(by)
     }
 
-    /// The mark to put in the place of `now`, which was `stored` before measuring: `fitted`, with the ids of `now`. `None`
-    /// when `now` is that mark already.
-    fn fitted(&mut self, stored: &Mark, fitted: &Mark, now: &Node) -> Option<Arc<Node>> {
-        let fitted = in_cell_of(stored, fitted);
-        if self.same(now, &fitted) {
+    /// The mark to put in the place of `now`: `fitted`, with the ids of `now`. `None` when `now` is that mark already.
+    fn fitted(&mut self, fitted: &Node, now: &Node) -> Option<Arc<Node>> {
+        if self.same(now, fitted) {
             return None;
         }
         let mut mark = fitted.clone();
         take_ids(&mut mark, now);
         // Objects that refer to others in the mark by id, as type fitted to a path does, keep the new ids.
-        Some(Arc::new(if self.same(&mark, &fitted) { mark } else { fitted }))
+        Some(Arc::new(if self.same(&mark, fitted) { mark } else { fitted.clone() }))
     }
 
     /// Whether `a` and `b` are the same art but for their ids, the wrap shapes of their type, which follow the wrap objects
@@ -254,21 +275,34 @@ fn design_marks(n: &Node) -> Vec<Mark> {
     marks
 }
 
-/// The art of `mark`, that of a legend swatch moved to the cell that `stored` fills.
-fn in_cell_of(stored: &Mark, mark: &Mark) -> Node {
-    let art = Node::clone(&mark.art);
-    if !stored.swatch || !mark.swatch {
-        return art;
+/// The point the first legend label of graph `n` is set from.
+fn legend_at(n: &Node) -> Option<Point> {
+    legend_labels(n).into_iter().find_map(|label| match &label.kind {
+        NodeKind::Text(t) => Some(t.xf * Point::ZERO),
+        _ => None,
+    })
+}
+
+/// The move from legend swatch `drawn` to `stored`, copies of the same design. Other marks do not move.
+fn swatch_move(stored: &Mark, drawn: &Mark) -> Affine {
+    if !stored.swatch || !drawn.swatch {
+        return Affine::IDENTITY;
     }
-    match GraphDesign::frame(&stored.art).zip(GraphDesign::frame(&mark.art)).map(|(to, from)| to.center() - from.center()) {
-        Some(by) if by.hypot() > TOLERANCE => placed(art, Affine::translate(by)),
-        _ => art,
+    match GraphDesign::frame(&stored.art).zip(GraphDesign::frame(&drawn.art)).map(|(to, from)| to.center() - from.center()) {
+        Some(by) if by.hypot() > TOLERANCE => Affine::translate(by),
+        _ => Affine::IDENTITY,
     }
 }
 
+/// A copy of `art` moved by `by`.
+fn moved(art: &Node, by: Affine) -> Node {
+    if by == Affine::IDENTITY { art.clone() } else { placed(art.clone(), by) }
+}
+
 /// Give the cut copies in column `mark` the outlines that cut those of `from`, when these are cut on the same line. The
-/// other sides of such an outline lie around what the copy paints in the fonts it was made in.
-fn take_cuts(mark: &mut Node, from: &Node) {
+/// other sides of such an outline lie around what the copy paints in the fonts it was made in. The column runs along x
+/// when `across`.
+fn take_cuts(mark: &mut Node, from: &Node, across: bool) {
     for (part, from) in mark.children_mut().into_iter().flatten().zip(from.children().into_iter().flatten()) {
         let is_cut = |n: &Node| matches!(n.kind, NodeKind::Group { clip: true, .. });
         if !is_cut(part) || !is_cut(from) {
@@ -277,15 +311,17 @@ fn take_cuts(mark: &mut Node, from: &Node) {
         let Some((at, NodeKind::Path { path: cut, .. })) = part.clipping_path_index().zip(from.clipping_path().map(|c| &c.kind)) else { continue };
         if let Some(clip) = Arc::make_mut(part).children_mut().and_then(|c| c.get_mut(at))
             && let NodeKind::Path { path, .. } = &mut Arc::make_mut(clip).kind
-            && share_a_side(path, cut)
+            && share_an_end(path, cut, across)
         {
             *path = cut.clone();
         }
     }
 }
 
-/// Whether a side of the four-sided outline `a` lies on the line of the same side of `b`.
-fn share_a_side(a: &PathData, b: &PathData) -> bool {
+/// Whether one of the two sides of the four-sided outline `a` that cross the column lies on the line of the same side of
+/// `b`. The outlines start with their top side ([`craft_geom::shapes::rectangle`]), which crosses a column. The sides
+/// after and before it cross one that runs along x, `across`.
+fn share_an_end(a: &PathData, b: &PathData, across: bool) -> bool {
     let corners = |p: &PathData| -> Option<[Point; 4]> {
         let straight = p.anchors().all(|(_, _, an)| an.h_in.distance(an.p) <= TOLERANCE && an.h_out.distance(an.p) <= TOLERANCE);
         let corners: Vec<Point> = p.anchors().map(|(_, _, an)| an.p).collect();
@@ -293,7 +329,8 @@ fn share_a_side(a: &PathData, b: &PathData) -> bool {
     };
     let Some((a, b)) = corners(a).zip(corners(b)) else { return false };
     let side = |c: &[Point; 4], i: usize| (c[i], c[(i + 1) % 4]);
-    (0..4).any(|i| {
+    let first = usize::from(across);
+    [first, first + 2].into_iter().any(|i| {
         let ((from, to), (p, q)) = (side(&b, i), side(&a, i));
         let along = to - from;
         let off = |p: Point| (along.cross(p - from) / along.hypot()).abs();
