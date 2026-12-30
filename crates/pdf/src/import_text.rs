@@ -115,6 +115,9 @@ const EVERYWHERE: Rect = Rect::new(f64::MIN, f64::MIN, f64::MAX, f64::MAX);
 /// Overlaps no other area, and is nothing in a union.
 const NOWHERE: Rect = Rect::new(f64::INFINITY, f64::INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
 
+/// Round every page, with room to be made larger or turned.
+const PAST_ANY_PAGE: Rect = Rect::new(-1e9, -1e9, 1e9, 1e9);
+
 impl TypeStroke {
     /// How far the stroke of glyphs whose ink is `ink` may reach (document space): around it, half the
     /// stroke's width, times the miter limit where its corners are mitered. [`EVERYWHERE`] when the pen
@@ -888,6 +891,8 @@ pub(crate) struct LineFacts {
     pub ink: Vec<Rect>,
     /// [`TextLine::turned_ink`].
     pub ink_turned: Vec<OrientedBox>,
+    /// [`TextLine::undrawn_ink`].
+    pub undrawn_ink: Vec<Rect>,
     /// [`TextLine::ink_areas`].
     pub ink_areas: Vec<OutlineArea>,
     /// Horizontal point type: it ended in a space (as a line an editor wrapped in a frame does), or
@@ -1908,6 +1913,19 @@ impl TextLine {
             ink.map_or(EVERYWHERE, |ink| ink.inflate(around, around))
         };
         self.runs.iter().enumerate().map(run_ink).collect()
+    }
+
+    /// The ink of each run of replacement text that the file's glyphs don't draw, as the type is
+    /// [laid out](Self::laid_inks): [`PAST_ANY_PAGE`] where that isn't known.
+    pub fn undrawn_ink(&self) -> Vec<Rect> {
+        let shows = |(.., text): &(Look, f64, String)| !text.chars().all(is_space);
+        let undrawn: Vec<bool> = self.undrawn_runs().into_iter().zip(&self.runs).map(|(undrawn, run)| undrawn && shows(run)).collect();
+        if !undrawn.contains(&true) {
+            return vec![];
+        }
+        let laid = self.laid_inks();
+        let ink = |i: usize| laid.get(i).copied().filter(|ink| *ink != EVERYWHERE).unwrap_or(PAST_ANY_PAGE);
+        undrawn.into_iter().enumerate().filter(|(_, undrawn)| *undrawn).map(|(i, _)| ink(i)).collect()
     }
 
     /// Which runs hold replacement text that the file's glyphs don't draw.
