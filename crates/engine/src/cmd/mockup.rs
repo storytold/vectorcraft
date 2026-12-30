@@ -18,10 +18,11 @@ use vectorcraft_doc::hit::drawn_transform;
 use vectorcraft_doc::live::{self, EnvelopeKind, EnvelopeOptions};
 use vectorcraft_doc::mockup::{MockupSpec, Placement, RELIEF_GRID, Relief, corners_under, parts};
 use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{CanvasKind, ColorMode, Document, ImageBlob, Node, NodeId, NodeKind, StoredRoot, changed_nodes};
+use vectorcraft_doc::{CanvasKind, ColorMode, Document, ImageBlob, Node, NodeId, NodeKind, Selection, StoredRoot, changed_nodes};
 
 use super::oncanvas::holding;
 use super::pathops::{Beside, as_one_key};
+use super::textwrap_results::{warn_dropped, with_dropped};
 use super::{
     CommandSpec, EngineError, Result, Session, bad, checked_id, checked_ids_or_selection, checked_ids_param, cmd, finite_numbers, has_doc, number_or,
     object_param, switch_or, text_param,
@@ -71,7 +72,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release Mockup",
             ["Object", "Mockup"],
             None,
-            "{id?: a Mockup or an object in it (default: the selected one)} take the Mockup apart into the photo and the flat artwork above it; when the Mockup itself has transparency settings (opacity, blend mode, isolation, knockout, opacity mask), effects, fills or strokes, they stay in its group, which keeps those and is the one id → {ids}",
+            "{id?: a Mockup or an object in it (default: the selected one)} take the Mockup apart into the photo and the flat artwork above it; when the Mockup itself has transparency settings (opacity, blend mode, isolation, knockout, opacity mask), effects, fills or strokes, they stay in its group, which keeps those and is the one id → {ids, warning? (objects lost text wrap options because wrapping text around them would take too much work)}",
             has_mockup,
             release
         ),
@@ -553,8 +554,10 @@ fn replace_artwork(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit_keeping_template_sources("Replace Artwork", &art, |d, sel| {
         d.remove_many(&art)?;
         let n = d.node_mut(envelope).ok_or(EngineError::NoNode(envelope))?;
-        if let NodeKind::Envelope { content, kind, editing, frame, .. } = &mut n.kind {
+        if let NodeKind::Envelope { content, kind, editing, frame, options, .. } = &mut n.kind {
             (*content, **kind, *editing, **frame) = (nodes, mesh, false, Affine::IDENTITY);
+            // The surface is fitted to the box of the new artwork.
+            options.bounds_shift = [0.0; 4];
         }
         n.extras_mut().envelope_edit_margin = None;
         n.gather_text_wrap();
@@ -571,7 +574,8 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
     let d = &s.doc()?.doc;
     // Hidden or locked artwork is released hidden or locked.
     check_editable(d, &[id], C)?;
-    let ids = s.edit_keeping_template_sources("Release Mockup", &[id], |d, sel| {
+    let release = |d: &mut Document, sel: &mut Selection| {
+        let before = d.clone();
         let group = d.node(id).cloned().ok_or(EngineError::NoNode(id))?;
         let mut out = vec![];
         // A group with a look of its own stays around the parts and keeps its text wrap options too.
@@ -606,12 +610,16 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
         let mut released = Beside::replacing(d, &[id]);
         released.put(d, id, out)?;
         released.finish(d)?;
+        super::intertwine::fit_freed_wraps(&before, d, ids.iter().copied())?;
         // Artwork that stays hidden or locked is not selected, so the next command leaves it alone.
         let editable = d.editable();
         sel.set(ids.iter().copied().filter(|id| editable(*id)));
         Ok(ids)
-    })?;
-    Ok(json!({ "ids": ids.iter().map(|id| id.0).collect::<Vec<_>>() }))
+    };
+    let (ids, wrap_dropped) = with_dropped(|| s.edit_keeping_template_sources("Release Mockup", &[id], release))?;
+    let mut reply = json!({ "ids": ids.iter().map(|id| id.0).collect::<Vec<_>>() });
+    warn_dropped(&mut reply, wrap_dropped);
+    Ok(reply)
 }
 
 /// A number for JSON, without the noise of its last bits.

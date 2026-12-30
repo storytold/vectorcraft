@@ -248,6 +248,7 @@ impl Headless {
                 UiRequest::Dialog(k, p) => out.push(json!({"dialog": k, "params": p})),
                 UiRequest::Panel(panel) => out.push(json!({"panel": panel})),
                 UiRequest::Status(msg) => out.push(json!({"status": msg})),
+                UiRequest::Warnings(warnings) => out.push(json!({"status": warnings.join("; "), "warningDetails": warnings})),
                 // Headless has no status bar to clear.
                 UiRequest::ClearStatus(_) => {}
                 // The place cursor's file, placed at once.
@@ -548,4 +549,14 @@ impl Headless {
             other => Err(format!("unknown method `{other}`")),
         }
     }
+}
+
+/// A gesture's several warnings are one status entry that also lists each warning by itself.
+#[cfg(test)]
+#[test]
+fn several_warnings_are_one_status_entry_that_lists_them() {
+    let mut out = Vec::new();
+    let requests = vec![UiRequest::Status("One".into()), UiRequest::Warnings(vec!["First".into(), "Second".into()])];
+    Headless::new().apply_ui_requests(requests, &mut out).unwrap();
+    assert_eq!(out, [json!({"status": "One"}), json!({"status": "First; Second", "warningDetails": ["First", "Second"]})]);
 }

@@ -13,8 +13,8 @@ use super::super::fileio;
 use super::super::place::{dcs, document};
 use super::super::{EngineError, Result, Session, bad};
 use super::{
-    EmbedLinks, FileRead, LinkGiven, PlateNames, RasterImage, RelinkImageGroups, ShownInks, ids_json, is_unread, link_given, link_info, linked_image,
-    relink_plan, rename_link_image, same_link, stored, str_param, with_brush_art,
+    EmbedLinks, FileRead, LinkGiven, PlateNames, RasterImage, RelinkImageGroups, ShownInks, ids_json, is_eps_postscript, link_given, link_info,
+    linked, linked_image, relink_plan, rename_link_image, same_link, stays_image, stored, str_param, with_brush_art,
 };
 
 const CMD: &str = "links.relink";
@@ -31,28 +31,59 @@ pub(super) struct RelinkUses {
     pub(super) documents: Vec<(ShownPage, Vec<NodeId>)>,
 }
 
+/// How objects can show a file.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum FileKind {
+    /// An image file or a DCS file: placed documents show it as images too.
+    Pixels,
+    /// An EPS file: images show it as placed documents where they can ([`stays_image`]).
+    Eps,
+    /// Another file, which placed documents show a page or artboard of.
+    Document,
+}
+
+impl FileKind {
+    /// Each kind, in the order of [`RelinkTarget::wanted`].
+    const ALL: [Self; 3] = [Self::Pixels, Self::Eps, Self::Document];
+
+    fn of(path: &str, bytes: &[u8]) -> Self {
+        if dcs::is_dcs(bytes) || (fileio::is_raster_image(bytes) && !document::is_document(path, bytes)) {
+            Self::Pixels
+        } else if is_eps_postscript(path, bytes) {
+            Self::Eps
+        } else {
+            Self::Document
+        }
+    }
+
+    /// The kind that the file is to a command. Images stay images unless it lets them become placed
+    /// documents (`takes_eps`).
+    fn shown(self, takes_eps: bool) -> Self {
+        if self == Self::Eps && !takes_eps { Self::Document } else { self }
+    }
+}
+
 impl RelinkUses {
-    /// Those of objects `ids` of `doc`. `is_dcs` tells whether the file is a DCS file. It is asked only
-    /// about an object whose file was never read, which shows such a file as an image.
-    pub(super) fn of(doc: &Document, ids: &[NodeId], mut is_dcs: impl FnMut() -> bool) -> Self {
+    /// Those of objects `ids` of `doc`, for a file of the kind `file`. Placed documents keep their page
+    /// of a document file. Images that can show an EPS file take its one page.
+    fn of(doc: &Document, ids: &[NodeId], file: FileKind) -> Self {
         let mut uses = Self::default();
         for id in ids.iter().copied() {
-            let names = match stored(doc, id).map(|n| &n.kind) {
-                Some(NodeKind::PlacedDocument(pl)) => {
-                    if !(is_unread(doc, &pl.link, &pl.key, true) && is_dcs()) {
-                        let page = (pl.page(), pl.bounding, pl.page_box);
-                        match uses.documents.iter_mut().find(|(shown, _)| *shown == page) {
-                            Some((_, ids)) => ids.push(id),
-                            None => uses.documents.push((page, vec![id])),
-                        }
-                        continue;
-                    }
-                    pl.link.plate_names.clone()
-                }
-                Some(NodeKind::Image(im)) => im.link.as_ref().map(|link| link.plate_names.clone()).unwrap_or_default(),
-                _ => BTreeMap::new(),
+            let Some(n) = stored(doc, id) else { continue };
+            let page = match &n.kind {
+                NodeKind::PlacedDocument(pl) if file != FileKind::Pixels => Some((pl.page(), pl.bounding, pl.page_box)),
+                NodeKind::Image(_) if file == FileKind::Eps && !stays_image(n) => Some((1, false, PageBox::Crop)),
+                _ => None,
             };
-            uses.images.entry(names).or_default().push(id);
+            let Some(page) = page else {
+                let names = linked(n).map(|(link, _, _)| link.plate_names.clone()).unwrap_or_default();
+                uses.images.entry(names).or_default().push(id);
+                continue;
+            };
+            match uses.documents.iter_mut().find(|(shown, _)| *shown == page) {
+                Some((_, ids)) => ids.push(id),
+                None => uses.documents.push((page, vec![id])),
+            }
         }
         uses
     }
@@ -77,26 +108,29 @@ pub(super) struct RelinkTarget {
     path: String,
     /// Whether the file is copied, which needs its bytes.
     copied: bool,
-    wanted: Wanted,
-    /// What is read of the file when it is a DCS file. `None` when that makes no difference.
-    wanted_of_dcs: Option<Wanted>,
+    /// Whether images can become placed documents of an EPS file.
+    takes_eps: bool,
+    /// What is read of the file when it is of each kind of [`FileKind::ALL`].
+    wanted: [Wanted; 3],
 }
 
 impl RelinkTarget {
-    /// The file at `path` for objects `ids` of `doc`.
-    pub(super) fn new(doc: &Document, ids: &[NodeId], path: &str, copied: bool) -> Self {
-        let mut asked = false;
-        let uses = RelinkUses::of(doc, ids, || {
-            asked = true;
-            false
-        });
-        let wanted_of_dcs = asked.then(|| Wanted::by(RelinkUses::of(doc, ids, || true)));
-        Self { path: path.to_owned(), copied, wanted: Wanted::by(uses), wanted_of_dcs }
+    /// The file at `path` for objects `ids` of `doc`. With `images_only`, and when the file is copied,
+    /// the images stay images whatever the file is.
+    pub(super) fn new(doc: &Document, ids: &[NodeId], path: &str, copied: bool, images_only: bool) -> Self {
+        let takes_eps = !copied && !images_only;
+        let wanted = FileKind::ALL.map(|kind| Wanted::by(RelinkUses::of(doc, ids, kind.shown(takes_eps))));
+        Self { path: path.to_owned(), copied, takes_eps, wanted }
     }
 
-    /// What is read of the file, which `dcs` tells to be a DCS file.
-    fn wanted(&self, dcs: bool) -> &Wanted {
-        self.wanted_of_dcs.as_ref().filter(|_| dcs).unwrap_or(&self.wanted)
+    /// The objects among `ids` of `doc` that show the image and the pages of `file`.
+    pub(super) fn uses(&self, doc: &Document, ids: &[NodeId], file: &RelinkFile) -> RelinkUses {
+        RelinkUses::of(doc, ids, file.kind.shown(self.takes_eps))
+    }
+
+    /// What is read of the file, which is of the kind `kind`.
+    fn wanted(&self, kind: FileKind) -> &Wanted {
+        &self.wanted[kind as usize]
     }
 
     /// Reads and decodes the file, in the color settings of `policies`.
@@ -106,13 +140,15 @@ impl RelinkTarget {
     }
 
     fn open(&self) -> Result<Arc<Vec<u8>>> {
+        #[cfg(not(target_arch = "wasm32"))]
+        document::check_placed_file(&self.path, CMD)?;
         fileio::read_file(&self.path).map(fileio::share_file)
     }
 
     fn decode(&self, bytes: &Arc<Vec<u8>>, link: LinkInfo, policies: &fileio::ImagePolicies) -> std::result::Result<RelinkFile, RelinkFailure> {
         let path = self.path.as_str();
-        let dcs = self.wanted_of_dcs.is_some().then(|| dcs::is_dcs(bytes));
-        let wanted = self.wanted(dcs == Some(true));
+        let kind = FileKind::of(path, bytes);
+        let wanted = self.wanted(kind);
         let settings = policies.color_settings();
         let (image, image_failure) = match (!wanted.image_names.is_empty()).then(|| self.read_image(bytes, policies)) {
             Some(Ok(image)) => (Some(image), None),
@@ -140,7 +176,7 @@ impl RelinkTarget {
                 images.insert(names.clone(), read);
             }
         }
-        Ok(RelinkFile { link, bytes: self.copied.then(|| Arc::clone(bytes)), dcs, images, image_failure, profile_note, pages })
+        Ok(RelinkFile { link, bytes: self.copied.then(|| Arc::clone(bytes)), kind, images, image_failure, profile_note, pages })
     }
 
     fn read_image(
@@ -166,9 +202,8 @@ impl RelinkTarget {
 
     /// Whether `file`, which was read of the file at the same path, holds what is read of it.
     fn covered_by(&self, file: &RelinkFile) -> bool {
-        let wanted = self.wanted(file.dcs == Some(true));
-        (self.wanted_of_dcs.is_none() || file.dcs.is_some())
-            && (!self.copied || file.bytes.is_some())
+        let wanted = self.wanted(file.kind);
+        (!self.copied || file.bytes.is_some())
             && (wanted.image_names.iter().all(|names| file.images.contains_key(names))
                 || (file.image_failure.is_some() && self.copied == file.bytes.is_some()))
             && wanted.pages.iter().all(|page| file.page(page).is_some())
@@ -181,8 +216,7 @@ pub(super) struct RelinkFile {
     pub(super) link: LinkInfo,
     /// The file as it was checked, kept only to be copied.
     pub(super) bytes: Option<Arc<Vec<u8>>>,
-    /// Is it a DCS file? `None` when that makes no difference.
-    dcs: Option<bool>,
+    kind: FileKind,
     /// The image for each plate-name mapping, or why that mapping failed.
     images: BTreeMap<PlateNames, std::result::Result<FileRead, RelinkFailure>>,
     /// An error reading the image before applying any plate-name mapping.
@@ -194,11 +228,6 @@ pub(super) struct RelinkFile {
 }
 
 impl RelinkFile {
-    /// The objects among `ids` of `doc` that show the image and the pages.
-    pub(super) fn uses(&self, doc: &Document, ids: &[NodeId]) -> RelinkUses {
-        RelinkUses::of(doc, ids, || self.dcs == Some(true))
-    }
-
     pub(super) fn page(&self, page: &ShownPage) -> Option<&std::result::Result<document::Source, RelinkFailure>> {
         self.pages.iter().find(|(shown, _)| shown == page).map(|(_, source)| source)
     }
@@ -405,7 +434,7 @@ impl Session {
             let plan = relink_plan(st, &doc, params, None).ok();
             if let Some(plan) = &plan {
                 for (ids, path) in &plan.files {
-                    let target = RelinkTarget::new(&doc, ids, path, plan.copy_to.is_some());
+                    let target = RelinkTarget::new(&doc, ids, path, plan.copy_to.is_some(), false);
                     // Calls that read different parts of a file fail apart.
                     if seen.insert(target.clone()) {
                         targets.push(target);

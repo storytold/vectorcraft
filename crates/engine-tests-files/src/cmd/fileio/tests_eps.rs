@@ -393,6 +393,247 @@ fn the_steps_of_a_live_blend_are_flattened_as_on_the_canvas() {
     }
 }
 
+/// The image of a Rasterize effect turns with the Transform effect after it in EPS and in PDF 1.3, as
+/// on the canvas: its white background is a turned box, not an upright one around the turned path.
+/// This holds under see-through art, which is flattened with the image, and with nothing to flatten,
+/// and in a group whose Offset Path effect reshapes the path before the image is made.
+#[test]
+fn a_rasterize_image_turns_with_its_transform_in_flattened_files() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for (covered, grouped) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut s = session(400.0, 200.0, 1);
+        filled_rect(&mut s, [80.0, 5.0, 240.0, 190.0], "#ffdd00");
+        let id = s.execute("shape.rectangle", &json!({"x": 150, "y": 70, "width": 100, "height": 60})).unwrap()["id"].as_u64().unwrap();
+        s.execute("paint.setFill", &json!({"ids": [id], "color": "#dc1428"})).unwrap();
+        let raster = json!({"useDocumentResolution": false, "resolution": 144, "background": "white", "addAround": 10});
+        for (effect, params) in [("rasterize", raster), ("distort.transform", json!({"rotate": 30}))] {
+            s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [id]})).unwrap();
+        }
+        if grouped {
+            let group = s.execute("object.group", &json!({"ids": [id]})).unwrap()["id"].as_u64().unwrap();
+            s.execute("effect.apply", &json!({"effect": "path.offsetPath", "params": {"offset": 5}, "ids": [group]})).unwrap();
+        }
+        if covered {
+            let over = s.execute("shape.rectangle", &json!({"x": 80, "y": 5, "width": 240, "height": 190})).unwrap()["id"].as_u64().unwrap();
+            s.execute("paint.setFill", &json!({"ids": [over], "color": "#0000ff"})).unwrap();
+            s.execute("transparency.set", &json!({"ids": [over], "opacity": 50})).unwrap();
+        }
+        // The pixels at the edges of the path and of the image around it, in the axes of the image.
+        let grown = if grouped { 5.0 } else { 0.0 };
+        let edge = |x: f64, y: f64| {
+            let at = craft_geom::rotate_deg(30.0) * craft_geom::Point::new(x - 200.0, y - 100.0);
+            [(50.0, 30.0), (60.0, 40.0)].iter().any(|(w, h)| (at.x.abs() - w - grown).max(at.y.abs() - h - grown).abs() < 3.0)
+        };
+
+        let (eps, _, _) = flat_eps(&mut s, "medium");
+        let pdf = s.execute("document.exportPdf", &json!({"artboards": [0], "compatibility": "1.3", "preserveEditing": false})).unwrap();
+
+        let files = [("EPS", vectorcraft_eps::import_with(&eps, false).unwrap().document), ("PDF 1.3", vectorcraft_pdf::import(&b64(&pdf)).unwrap())];
+        for (format, back) in files {
+            let (off, at) = drawn_difference(&s, &back, craft_geom::Rect::new(84.0, 9.0, 316.0, 191.0), edge);
+            assert!(off <= 24, "{format}, covered {covered}, grouped {grouped}: colors {off}/255 off at {at:?}");
+        }
+    }
+}
+
+/// An instance that fills the art of its symbol with another color keeps that color in EPS and in
+/// PDF 1.3 when the art has a Rasterize effect with a Transform effect after it.
+#[test]
+fn a_recolored_instance_of_turned_rasterized_art_keeps_its_color_in_flattened_files() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    filled_rect(&mut s, [0.0, 0.0, 400.0, 200.0], "#ffdd00");
+    let instance = turned_rasterized_symbol(&mut s, false);
+    s.execute("symbol.place", &json!({"name": "Box", "x": 310, "y": 100})).unwrap();
+    recolor_instance(&mut s, instance);
+    check_flattened_symbol_colors(
+        &mut s,
+        &[
+            craft_geom::Rect::new(196.0, 96.0, 204.0, 104.0),
+            // Inside the turned white margin and beyond the bounds of the upright rasterization.
+            craft_geom::Rect::new(346.0, 109.0, 348.0, 111.0),
+        ],
+    );
+}
+
+/// An instance of a symbol whose art holds an instance of turned rasterized art shows the turned image
+/// when another instance of either symbol fills its art with another color.
+#[test]
+fn turned_rasterized_art_in_a_nested_symbol_stays_turned_beside_a_recolored_instance_in_flattened_files() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    for recolored in ["Box", "Outer"] {
+        let mut s = session(400.0, 200.0, 1);
+        filled_rect(&mut s, [0.0, 0.0, 400.0, 200.0], "#ffdd00");
+        let nested = turned_rasterized_symbol(&mut s, false).0;
+        let group = s.execute("object.group", &json!({"ids": [nested]})).unwrap()["id"].as_u64().unwrap();
+        s.execute("symbol.new", &json!({"name": "Outer", "ids": [group]})).unwrap();
+        s.execute("symbol.place", &json!({"name": "Outer", "x": 310, "y": 100})).unwrap();
+        let other = s.execute("symbol.place", &json!({"name": recolored, "x": 70, "y": 100})).unwrap()["id"].as_u64().unwrap();
+        recolor_instance(&mut s, vectorcraft_doc::NodeId(other));
+        // Inside the turned white margin and beyond the bounds of the upright rasterization.
+        check_flattened_symbol_colors(&mut s, &[craft_geom::Rect::new(346.0, 109.0, 348.0, 111.0)]);
+    }
+}
+
+/// The tiles of a pattern show the turned image of a Rasterize effect with a Transform effect after it.
+#[test]
+fn turned_rasterized_art_in_a_pattern_tile_stays_turned_in_flattened_files() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    let ground = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 100, "height": 100})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [ground], "color": "#ffdd00"})).unwrap();
+    let art = s.execute("shape.rectangle", &json!({"x": 40, "y": 40, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [art], "color": "#dc1428"})).unwrap();
+    for (effect, params) in [("rasterize", json!({"background": "white", "addAround": 20})), ("distort.transform", json!({"rotate": 30}))] {
+        s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [art]})).unwrap();
+    }
+    s.execute("object.pattern.make", &json!({"ids": [ground, art], "name": "Tile", "edit": false})).unwrap();
+    let filled = s.execute("shape.rectangle", &json!({"x": 0, "y": 0, "width": 400, "height": 200})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [filled], "swatch": "Tile"})).unwrap();
+    // The path, and a place inside the turned white margin and beyond the bounds of the upright rasterization.
+    check_flattened_symbol_colors(&mut s, &[craft_geom::Rect::new(146.0, 46.0, 154.0, 54.0), craft_geom::Rect::new(186.0, 59.0, 188.0, 61.0)]);
+}
+
+/// A symbol of turned rasterized art cuts its hole when the Pathfinder effect of a group uses its path.
+#[test]
+fn an_instance_of_turned_rasterized_art_cuts_a_pathfinder_group_in_flattened_files() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    filled_rect(&mut s, [0.0, 0.0, 400.0, 200.0], "#ffdd00");
+    let base = s.execute("shape.rectangle", &json!({"x": 120, "y": 40, "width": 160, "height": 120})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [base], "color": "#0000ff"})).unwrap();
+    let instance = turned_rasterized_symbol(&mut s, false).0;
+    let group = s.execute("object.group", &json!({"ids": [base, instance]})).unwrap()["id"].as_u64().unwrap();
+    s.execute("effect.apply", &json!({"effect": "pathfinder.subtract", "ids": [group]})).unwrap();
+    check_flattened_symbol_colors(&mut s, &[craft_geom::Rect::new(196.0, 96.0, 204.0, 104.0), craft_geom::Rect::new(130.0, 50.0, 140.0, 60.0)]);
+}
+
+/// An instance that scales the strokes of turned rasterized art keeps their scaled width.
+#[test]
+fn an_instance_of_turned_rasterized_art_keeps_its_scaled_stroke_in_flattened_files() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    let instance = turned_rasterized_symbol(&mut s, true);
+    s.edit("Scale symbol strokes", |d, _| {
+        d.node_mut(instance).unwrap().scale_art_strokes(4.0);
+        Ok(())
+    })
+    .unwrap();
+    // Just inside the scaled black stroke, beyond the stroke at its original width.
+    check_flattened_symbol_colors(&mut s, &[craft_geom::Rect::new(212.0, 93.0, 214.0, 95.0)]);
+}
+
+/// The midpoint of a blend can stain its symbol even when neither key stains it.
+#[test]
+fn a_blend_step_of_turned_rasterized_art_keeps_its_color_in_flattened_files() {
+    use std::sync::Arc;
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, BlendSpacing, BlendSpec, Node, NodeKind, blend, symbol_overrides::stain};
+
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let mut s = session(400.0, 200.0, 1);
+    let instance = turned_rasterized_symbol(&mut s, false);
+    s.edit("Blend keys", |d, _| {
+        let source = d.remove(instance).unwrap();
+        let key = |id, x: f64, visible, opacity| {
+            let mut key = (*source).clone();
+            key.id = id;
+            key.transform(craft_geom::Affine::translate((x, 0.0)), false);
+            key.appearance = Appearance::basic(Paint::solid(Color::rgb8(0x20, 0xc0, 0x40)), Paint::None, 0.0).into();
+            let fill = key.appearance.fill_mut().unwrap();
+            (fill.visible, fill.opacity) = (visible, opacity);
+            assert!(stain(&key).is_none());
+            Arc::new(key)
+        };
+        // The step takes the visible fill from the right key and mixes the two fill opacities.
+        let children = vec![key(instance, -120.0, false, 1.0), key(d.alloc_id(), 120.0, true, 0.0)];
+        let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() });
+        assert!(blend::blend_expand(&children, &spec).iter().any(|step| stain(step).is_some()));
+        let blend = Node::new(d.alloc_id(), NodeKind::Blend { children, spec });
+        Arc::make_mut(&mut d.layers[0]).children_mut().unwrap().push(Arc::new(blend));
+        Ok(())
+    })
+    .unwrap();
+    check_flattened_symbol_colors(&mut s, &[craft_geom::Rect::new(196.0, 96.0, 204.0, 104.0)]);
+}
+
+fn turned_rasterized_symbol(s: &mut Session, stroked: bool) -> vectorcraft_doc::NodeId {
+    let id = s.execute("shape.rectangle", &json!({"x": 190, "y": 90, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [id], "color": "#dc1428"})).unwrap();
+    if stroked {
+        s.execute("paint.setStroke", &json!({"ids": [id], "color": "#000000"})).unwrap();
+        s.execute("stroke.set", &json!({"ids": [id], "weight": 4})).unwrap();
+    }
+    for (effect, params) in [("rasterize", json!({"background": "white", "addAround": 20})), ("distort.transform", json!({"rotate": 30}))] {
+        s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [id]})).unwrap();
+    }
+    s.execute("symbol.new", &json!({"name": "Box", "ids": [id]})).unwrap();
+    s.doc().unwrap().selection.objects[0]
+}
+
+fn recolor_instance(s: &mut Session, instance: vectorcraft_doc::NodeId) {
+    s.edit("Override", |d, _| {
+        let fill = vectorcraft_color::Paint::solid(vectorcraft_color::Color::rgb8(0x20, 0xc0, 0x40));
+        d.node_mut(instance).unwrap().extras_mut().symbol_overrides =
+            vec![vectorcraft_doc::SymbolOverride { path: vec![], fill: Some(fill), ..Default::default() }];
+        Ok(())
+    })
+    .unwrap();
+}
+
+fn check_flattened_symbol_colors(s: &mut Session, areas: &[craft_geom::Rect]) {
+    let (eps, _, _) = flat_eps(s, "medium");
+    let pdf = s.execute("document.exportPdf", &json!({"artboards": [0], "compatibility": "1.3", "preserveEditing": false})).unwrap();
+
+    let files = [("EPS", vectorcraft_eps::import_with(&eps, false).unwrap().document), ("PDF 1.3", vectorcraft_pdf::import(&b64(&pdf)).unwrap())];
+    for (format, back) in files {
+        for &area in areas {
+            let (off, at) = drawn_difference(s, &back, area, |_, _| false);
+            assert!(off <= 24, "{format}: colors {off}/255 off at {at:?}");
+        }
+    }
+}
+
+/// EPS and PDF 1.3 files name the object once when the image that a Transform effect moves gets a lower
+/// resolution than it was asked for. The strip is longer than one side of an image can be at 2400 ppi.
+#[test]
+fn a_reduced_image_that_a_transform_moves_is_reported_once_in_flattened_files() {
+    let mut s = session(1300.0, 100.0, 1);
+    s.edit("Resolution", |d, _| {
+        d.raster_effects_ppi = 2400.0;
+        Ok(())
+    })
+    .unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 20, "y": 20, "width": 1200, "height": 2})).unwrap()["id"].as_u64().unwrap();
+    for (effect, params) in [("rasterize", json!({"background": "white"})), ("distort.transform", json!({"moveV": 10}))] {
+        s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [id]})).unwrap();
+    }
+    let eps = json!({"previewFormat": "none", "thumbnails": false});
+    let pdf = json!({"compatibility": "1.3", "preserveEditing": false, "thumbnails": false});
+    for (command, options) in [("document.exportEps", eps), ("document.exportPdf", pdf)] {
+        let found = warnings(&s.execute(command, &options).unwrap());
+        let reduced = found.iter().filter(|w| w.contains(&format!("object {id}")) && w.contains("requested 2400.0 ppi"));
+        assert_eq!(reduced.count(), 1, "{command}: {found:?}");
+    }
+}
+
+/// An image that can't be decoded, in art that Rasterize draws before a Transform effect, gives the note
+/// once in EPS and in PDF 1.3.
+#[test]
+fn a_missing_image_in_a_moved_rasterize_image_gives_the_raster_note_once() {
+    let mut s = session(100.0, 80.0, 1);
+    let image = crate::tests_menucmds::place_undecodable_png(&mut s).0;
+    for (effect, params) in [("rasterize", json!({"background": "white"})), ("distort.transform", json!({"rotate": 30}))] {
+        s.execute("effect.apply", &json!({"effect": effect, "params": params, "ids": [image]})).unwrap();
+    }
+    let eps = json!({"previewFormat": "none", "thumbnails": false});
+    let pdf = json!({"compatibility": "1.3", "preserveEditing": false, "thumbnails": false});
+    for (command, options) in [("document.exportEps", eps), ("document.exportPdf", pdf)] {
+        let found = warnings(&s.execute(command, &options).unwrap());
+        assert_eq!(found.iter().filter(|w| *w == crate::cmd::rasterfx::UNDECODED).count(), 1, "{command}: {found:?}");
+    }
+}
+
 /// A half-transparent gradient prints over white even when Preserve Alpha is requested.
 #[test]
 fn eps_flattens_a_gradient_over_white_with_preserve_alpha() {

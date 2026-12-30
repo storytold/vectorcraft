@@ -232,24 +232,75 @@ fn nine_slice_guide_preview(cmd: &str, p: &Value) -> bool {
         && p.as_object().is_some_and(|m| m.contains_key("nineSliceGuides") && m.keys().all(|k| k == "name" || k == "nineSliceGuides"))
 }
 
-/// `ui` with a status message first for each of `warnings` (which came before its requests) that it
-/// doesn't already show.
+/// Prepend one status message with the warnings that `ui` doesn't already show.
 fn with_status(mut ui: Vec<UiRequest>, warnings: Vec<String>) -> Vec<UiRequest> {
-    let new: Vec<UiRequest> =
-        warnings.into_iter().filter(|w| !ui.iter().any(|r| matches!(r, UiRequest::Status(s) if s == w))).map(UiRequest::Status).collect();
-    ui.splice(0..0, new);
+    let shown = |w: &String| {
+        ui.iter().any(|r| match r {
+            UiRequest::Status(s) => s == w,
+            UiRequest::Warnings(list) => list.contains(w),
+            _ => false,
+        })
+    };
+    let new = warnings.into_iter().filter(|w| !shown(w)).collect();
+    if let Some(request) = UiRequest::warnings(new) {
+        ui.insert(0, request);
+    }
     ui
 }
 
-/// The `warning` and the `warnings` of a command's reply as one status message, each once.
+/// Ask for a status message with the warnings of the preview that gave `reply`, unless `ui` already
+/// holds the same request.
+fn push_preview_warnings(ui: &mut Vec<UiRequest>, reply: &Value) {
+    let warnings = Session::reply_warnings(reply).into_iter().map(str::to_string).collect();
+    if let Some(request) = UiRequest::warnings(warnings)
+        && !ui.contains(&request)
+    {
+        ui.push(request);
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn with_status_groups_warnings_missing_from_the_requests() {
+    let ui = vec![UiRequest::Panel("transform".into()), UiRequest::Status("Already shown".into())];
+    let warnings = ["First warning", "Already shown", "Second warning"].map(String::from).to_vec();
+    let mut expected = vec![UiRequest::Warnings(vec!["First warning".into(), "Second warning".into()])];
+    expected.extend(ui.clone());
+    assert_eq!(with_status(ui.clone(), warnings), expected);
+    assert_eq!(with_status(expected.clone(), vec!["Second warning".into()]), expected);
+    assert_eq!(with_status(ui.clone(), vec!["Already shown".into()]), ui);
+    assert_eq!(with_status(ui.clone(), Vec::new()), ui);
+}
+
+/// The warnings and the `warnings` of a command's reply as one status message, each once.
 fn warnings_of(reply: &Value) -> Option<UiRequest> {
-    let mut warnings: Vec<_> = reply.get("warning").and_then(Value::as_str).into_iter().collect();
+    let mut warnings = Session::reply_warnings(reply);
     for warning in reply["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str) {
         if !warnings.contains(&warning) {
             warnings.push(warning);
         }
     }
-    (!warnings.is_empty()).then(|| UiRequest::Status(warnings.join("; ")))
+    UiRequest::warnings(warnings.into_iter().map(str::to_string).collect())
+}
+
+/// A reply that lists its warnings keeps them apart, whether a command or a preview gave it. One
+/// warning is a status message, and a preview's warnings are asked for once.
+#[cfg(test)]
+#[test]
+fn listed_warnings_stay_apart_in_the_status_request() {
+    let listed = serde_json::json!({"warning": "First; Second", "warningDetails": ["First", "Second"], "warnings": ["Second", "Third"]});
+    assert_eq!(warnings_of(&listed), Some(UiRequest::Warnings(["First", "Second", "Third"].map(String::from).to_vec())));
+    let one = serde_json::json!({"warning": "First; still first"});
+    assert_eq!(warnings_of(&one), Some(UiRequest::Status("First; still first".into())));
+    assert_eq!(warnings_of(&serde_json::json!({"id": 1})), None);
+    let mut ui = Vec::new();
+    for reply in [&listed, &listed, &one] {
+        push_preview_warnings(&mut ui, reply);
+    }
+    let both = UiRequest::Warnings(["First", "Second"].map(String::from).to_vec());
+    assert_eq!(ui, [both.clone(), UiRequest::Status("First; still first".into())]);
+    assert!(both.is_for_status_bar(), "warnings do not end a run of pointer samples");
+    assert!(!UiRequest::Panel("transform".into()).is_for_status_bar());
 }
 
 /// Requests from tools that only the frontend can fulfil.
@@ -261,6 +312,9 @@ pub enum UiRequest {
     SwitchTool(String),
     /// A message for the status bar, including warnings and refused tool edits.
     Status(String),
+    /// Two or more warnings for the status bar to show in one message. They stay apart so that the
+    /// frontend can translate each one by itself. One warning alone is a [`UiRequest::Status`].
+    Warnings(Vec<String>),
     /// Clear the status bar when it still shows this message (the tool's [`Action::ClearStatus`]).
     ClearStatus(String),
     /// Place a file with these `file.place` params: a click or drag of the place cursor, when
@@ -274,6 +328,23 @@ pub enum UiRequest {
         pos: Point,
         tool: &'static str,
     },
+}
+
+impl UiRequest {
+    /// The status message for `warnings`; `None` without any.
+    fn warnings(mut warnings: Vec<String>) -> Option<Self> {
+        match warnings.len() {
+            0 => None,
+            1 => warnings.pop().map(Self::Status),
+            _ => Some(Self::Warnings(warnings)),
+        }
+    }
+
+    /// Whether the request only shows or clears a status message, so the pointer samples after it
+    /// still go to the tool.
+    fn is_for_status_bar(&self) -> bool {
+        matches!(self, Self::Status(_) | Self::Warnings(_) | Self::ClearStatus(_))
+    }
 }
 
 /// Pointer or key input that came while the active tool computed an edit on another thread
@@ -1401,7 +1472,7 @@ impl Session {
             }
             match result {
                 Ok(asks) => {
-                    let stop = asks.iter().any(|a| !matches!(a, UiRequest::Status(_) | UiRequest::ClearStatus(_)));
+                    let stop = asks.iter().any(|a| !a.is_for_status_bar());
                     ui.extend(asks);
                     if stop || self.tool_edit_pending() {
                         break;
@@ -2863,7 +2934,8 @@ impl Session {
         }
         let before_press = self.options_before_press_set();
         let sets_pressed = self.press_taken_by(self.tool.id());
-        self.tool.set_option(key, v);
+        let drawing = self.active.and_then(|i| self.docs.get(i)).map(|st| (&*st.doc, &st.selection));
+        self.tool.set_option_on(key, v, drawing);
         if key == "rect"
             && let Some(image) = self.crop_image_key(self.tool.id())
         {
@@ -2976,12 +3048,16 @@ impl Session {
         // kind puts the shape's other numbers back to that kind's, and those given with it are its.
         let first = |k: &str| k == "queue" || k == "kind";
         let ordered = || values.iter().filter(|(k, _)| first(k)).chain(values.iter().filter(|(k, _)| !first(k)));
+        let drawing = self.active.and_then(|i| self.docs.get(i)).map(|st| (&*st.doc, &st.selection));
+        let set_options = |tool: &mut dyn Tool, use_document: bool| {
+            for (k, v) in ordered() {
+                tool.set_option_on(k, v, drawing.filter(|_| use_document));
+            }
+        };
         let preserve_dimension_measurement = self.prefs.dimension_options_per_document && self.active().is_some();
         let mut other = (!active).then(|| self.make_tool(id.unwrap_or_default()));
         let t = other.as_deref_mut().unwrap_or(self.tool.as_mut());
-        for (k, v) in ordered() {
-            t.set_option(k, v);
-        }
+        set_options(t, active);
         Self::store_tool_settings(&mut self.prefs, t, preserve_dimension_measurement);
         let mut out = t.options();
         if let Some(other) = other {
@@ -2994,9 +3070,7 @@ impl Session {
             // active tool.
             if let Some(lender) = self.lender.as_deref_mut() {
                 if lender.id() == other.id() {
-                    for (k, v) in ordered() {
-                        lender.set_option(k, v);
-                    }
+                    set_options(lender, true);
                 }
                 Self::restore_tool_settings(&self.prefs, lender);
                 if let Some(style) = lender_dimension_style {
@@ -3669,11 +3743,7 @@ impl Session {
                         match self.preview(&cmd, &p) {
                             Ok(v) => {
                                 drawn = v.get("id").and_then(Value::as_u64).map(NodeId);
-                                if let Some(w) = v.get("warning").and_then(Value::as_str)
-                                    && !ui.iter().any(|r| matches!(r, UiRequest::Status(s) if s == w))
-                                {
-                                    ui.push(UiRequest::Status(w.to_string()));
-                                }
+                                push_preview_warnings(&mut ui, &v);
                             }
                             Err(e) => {
                                 log::warn!("preview {cmd}: {e}");
@@ -3869,18 +3939,14 @@ impl Session {
         self.unapplied_interaction_preview()
     }
 
-    /// Applies the tool's preview of `cmd` with `p`. Its warning goes to `ui` once; a failed preview
+    /// Applies the tool's preview of `cmd` with `p`. Its warnings go to `ui` once; a failed preview
     /// is logged and returned to the caller while the interaction stays open, except a plug-in tool's,
     /// which ends its gesture.
     fn run_preview(&mut self, cmd: &str, p: &Value, ui: &mut Vec<UiRequest>) -> Result<()> {
         self.clear_deferred_overlay_cache();
         match self.preview(cmd, p) {
             Ok(v) => {
-                if let Some(w) = v.get("warning").and_then(Value::as_str)
-                    && !ui.iter().any(|r| matches!(r, UiRequest::Status(s) if s == w))
-                {
-                    ui.push(UiRequest::Status(w.to_string()));
-                }
+                push_preview_warnings(ui, &v);
                 Ok(())
             }
             Err(e) => {

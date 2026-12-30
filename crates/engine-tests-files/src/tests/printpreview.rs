@@ -987,6 +987,52 @@ fn stroke_owner(s: &mut Session, owner: &str) -> NodeId {
     NodeId(made.unwrap()["id"].as_u64().unwrap())
 }
 
+/// The strokes of the members of a group are not among its own, also when all of them have the id 0, as the
+/// steps of a blend do.
+#[test]
+fn the_brushed_strokes_of_a_group_leave_out_those_of_members_with_its_id() {
+    use vectorcraft_doc::{Appearance, AppearanceItem, Node, StrokeLayer};
+
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    scatter_of_type(&mut s, "Words", "Nonexistent Sans Probe");
+    let d = &s.doc().unwrap().doc;
+    // The strokes of the group are 2 pt wide, and those of its members 1 pt.
+    let brushed = |mut n: Node| {
+        let width = if n.children().is_some() { 2.0 } else { 1.0 };
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), width);
+        stroke.brush = Some("Words".into());
+        n.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() }.into();
+        n
+    };
+    let square = |id: u64, x: f64| {
+        let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(x, 40.0, x + 50.0, 90.0));
+        std::sync::Arc::new(brushed(Node::path(NodeId(id), shape, Appearance::default())))
+    };
+    let [apart, shared] = [[1, 2, 3], [0, 0, 0]].map(|ids| {
+        let group = brushed(Node::group(NodeId(ids[0]), vec![square(ids[1], 40.0), square(ids[2], 140.0)]));
+        let mut copies = vec![];
+        vectorcraft_render::each_brushed_stroke(&Default::default(), d, &group, None, &mut |_, _, pieces| copies.push(pieces.len()));
+        copies
+    });
+    assert!(apart.iter().sum::<usize>() > 0, "the own stroke of the group draws the brush");
+    assert_eq!(shared, apart, "the copies along its own stroke alone");
+
+    // A clip group among the members, with brushed art in it.
+    for ids in [[1, 2, 3, 4, 5], [0; 5]] {
+        let shape = craft_geom::shapes::rectangle(craft_geom::Rect::new(30.0, 30.0, 100.0, 100.0));
+        let mut clip = Node::path(NodeId(ids[2]), shape, Appearance::default());
+        clip.set_clipping_path(true);
+        let mut clipped = Node::group(NodeId(ids[1]), vec![std::sync::Arc::new(clip), square(ids[3], 40.0)]);
+        clipped.set_clips(true);
+        let group = brushed(Node::group(NodeId(ids[0]), vec![std::sync::Arc::new(clipped), square(ids[4], 140.0)]));
+        let mut widths = vec![];
+        vectorcraft_render::each_brushed_stroke(&Default::default(), d, &group, None, &mut |stroke, _, _| widths.push(stroke.width));
+        widths.dedup();
+        assert_eq!(widths, [2.0], "ids {ids:?}: only the own stroke of the group");
+    }
+}
+
 /// The type of a brush on the own stroke of type, a group or a layer is named on a page that shows one
 /// of its copies, and not on one between them.
 #[test]
@@ -2029,6 +2075,31 @@ fn exports_report_ruby_left_out_in_a_type_frames_brush() {
         let v = s.execute("document.export", &json!({"format": format})).unwrap();
         let ruby = v["warnings"].as_array().unwrap().iter().filter(|w| w.as_str().unwrap().contains("Ruby readings were omitted")).count();
         assert_eq!(ruby, 1, "{format}: {}", v["warnings"]);
+    }
+}
+
+/// An export that keeps type on a hidden layer as an image says once that the type left ruby out.
+#[test]
+fn exports_that_keep_a_hidden_layer_report_ruby_left_out_in_its_images() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+    let layer = s.execute("layer.new", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let label = s.execute("text.create", &json!({"x": 10, "y": 20, "text": "A\nB\nC\nD"})).unwrap()["id"].as_u64().unwrap();
+    let blur = json!({"ids": [label], "item": null, "effect": "blur.radial", "params": {"amount": 4, "quality": "draft"}});
+    s.execute("effect.apply", &blur).unwrap();
+    s.edit("Add more ruby than a layout sets", |d, _| {
+        let NodeKind::Text(t) = &mut d.node_mut(NodeId(label)).unwrap().kind else { panic!("not type") };
+        t.ruby = vec![vectorcraft_doc::RubySpan::new(0, 7, "abcd"); 18];
+        d.node_mut(NodeId(layer)).unwrap().visible = false;
+        Ok(())
+    })
+    .unwrap();
+    for (format, option) in [("svg", "hiddenLayers"), ("pdf", "createLayers")] {
+        for (keeps, reported) in [(false, 0), (true, 1)] {
+            let v = s.execute("document.export", &json!({"format": format, option: keeps})).unwrap();
+            let ruby = v["warnings"].as_array().unwrap().iter().filter(|w| w.as_str().unwrap().contains("Ruby readings were omitted")).count();
+            assert_eq!(ruby, reported, "{format}, {option} {keeps}: {}", v["warnings"]);
+        }
     }
 }
 

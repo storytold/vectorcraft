@@ -115,10 +115,11 @@ fn add_command(session: &mut Session, p: &Value) -> Result<Value> {
         let roots: Vec<NodeId> = placed.iter().map(|placed| placed.id).collect();
         let targets = if copy { edit::duplicate_in(d, sel, &roots, Affine::IDENTITY)? } else { roots };
         let mut made = Vec::with_capacity(targets.len());
+        let mut masks = vectorcraft_doc::TransformedMasks::default();
         for (id, placed) in targets.iter().zip(&placed) {
             if let Some(node) = d.node_mut(*id) {
                 keep_as_drawn(node);
-                transform_node(node, placed.transform, scaling, true);
+                transform_node(node, placed.transform, scaling, true, &mut masks);
                 if !copy {
                     record(*id, placed.transform, scaling);
                 }

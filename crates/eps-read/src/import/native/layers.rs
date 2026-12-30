@@ -1155,9 +1155,9 @@ fn use_styles(
         LibraryPage::Pdf { .. } => None,
     };
     let pattern_placement_known = !matches!(page, LibraryPage::Pdf { trim: Some(PdfTrim { transform: None, .. }), .. });
-    let ai::GraphicStyles { mut styles, patterns, images, swatches, canvas_scale, own_size, warning, appearance_note } =
+    let ai::GraphicStyles { mut styles, patterns, images, swatches, canvas_scale, own_size, warning, notes, appearance_note } =
         ai::graphic_styles(data, visible_space.is_some(), page_patterns, doc.color_mode, visible_space, pattern_placement_known, names);
-    add_notes(warnings, warning.into_iter().chain(appearance_note.map(str::to_owned)).collect());
+    add_notes(warnings, warning.into_iter().chain(notes).chain(appearance_note.map(str::to_owned)).collect());
     if styles.is_empty() {
         return HashMap::new();
     }
@@ -1261,11 +1261,23 @@ fn use_symbols(
         LibraryPage::Pdf { unit, boards, trim } => data_scale(doc, unit, canvas, boards, trim.and_then(|t| t.sizes.as_deref())),
     };
     let Some(read) = ai::symbols(data, doc, names, page_scale) else { return };
-    let ai::Symbols { symbols, guides_warning, inks_warning, swatch_warnings, appearance_note, mut images, patterns, swatches, scale, blends_drawn } =
-        read;
+    let ai::Symbols {
+        symbols,
+        guides_warning,
+        inks_warning,
+        swatch_warnings,
+        appearance_note,
+        mut images,
+        patterns,
+        swatches,
+        scale,
+        blends_drawn,
+        limit_note,
+        text_notes,
+    } = read;
     warnings.extend(guides_warning.into_iter().chain(inks_warning));
     add_notes(warnings, swatch_warnings);
-    add_notes(warnings, appearance_note.map(str::to_owned).into_iter().collect());
+    add_notes(warnings, appearance_note.into_iter().chain(limit_note).chain(text_notes).map(str::to_owned).collect());
     let (mut symbols, options): (Vec<_>, Vec<_>) = symbols.into_iter().unzip();
     if let Some(k) = scale {
         scale_symbol_art(&mut symbols, k);

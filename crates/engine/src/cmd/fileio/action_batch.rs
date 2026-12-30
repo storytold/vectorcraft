@@ -1020,8 +1020,8 @@ impl SameDocument {
     /// When the steps played on the document opened for the source file at `path` (`played`: the
     /// file's row), adds its art to the document as a group named after the file. The row then gives
     /// the group's id as `placed`. The file's document is closed without saving it either way.
-    /// `warnings` are those of opening the file.
-    fn place(&self, s: &mut Session, label: &str, path: &str, warnings: &[String], played: Result<Value>) -> Result<Value> {
+    /// `warnings` starts with the file's opening warnings and also collects placement warnings.
+    fn place(&self, s: &mut Session, label: &str, path: &str, warnings: &mut Vec<String>, played: Result<Value>) -> Result<Value> {
         const C: &str = "action.batch";
         let art = played.and_then(|row| {
             let file = s.documents().iter().find(|d| Some(d.uid) == self.source.get());
@@ -1037,7 +1037,9 @@ impl SameDocument {
         let placed = art.and_then(|(mut row, group)| {
             active?;
             let before = self.still_placed(s.doc()?);
-            let id = crate::cmd::place::add_group(s, label, group, &before, C)?;
+            let (id, mut added) = crate::cmd::place::add_group(s, label, group, &before, C)?;
+            added.retain(|warning| !warnings.contains(warning));
+            warnings.append(&mut added);
             self.placed.borrow_mut().push((id, super::file_name(path)));
             row["placed"] = json!(id.0);
             Ok(row)
@@ -1169,9 +1171,9 @@ fn play_folder(
         let (open, result) = process_one_file(s, &run, &places, path, (&mut picker, pick), guard, &mut written);
         picker.written.extend(written.iter().cloned());
         // A file that stays open shows its own missing links; a placed one is closed, failed or not.
-        let warnings = same.map(|_| open_warnings(&open)).unwrap_or_default();
+        let mut warnings = same.map(|_| open_warnings(&open)).unwrap_or_default();
         let result = match same {
-            Some(same) => same.place(s, run.label, path, &warnings, result),
+            Some(same) => same.place(s, run.label, path, &mut warnings, result),
             None => result,
         };
         let with_warnings = |mut row: Value| {
@@ -1278,13 +1280,19 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>, log: Option<&ErrorL
         let lower = stem.to_lowercase();
         let reserved_folder = |name: &str| (name != lower && taken.contains(name)) || (reserved.contains(name) && !(name == lower && planned_folder));
         let mut pass = || process_one_dataset(s, &run, &places, key, name, (stem, &reserved_folder), &mut written);
-        let result = match &kept {
+        let (selected, result) = match &kept {
             Some(kept) => crate::file_access::with_write_guard(KeptFiles::guard(kept, own.as_deref()), pass),
             None => pass(),
         };
+        let with_warnings = |mut row: Value| {
+            if let Some(warnings) = selected.get("warnings") {
+                row["warnings"] = warnings.clone();
+            }
+            row
+        };
         match result {
             Ok(row) => {
-                processed.push(row);
+                processed.push(with_warnings(row));
                 if let Some(log) = log {
                     log.played();
                 }
@@ -1298,7 +1306,7 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>, log: Option<&ErrorL
                 if run.captured.borrow().remaining.is_none() {
                     return Err(e);
                 }
-                processed.push(json!({"dataset": name, "error": error}));
+                processed.push(with_warnings(json!({"dataset": name, "error": error})));
                 if run.stop_on_error {
                     return Ok(json!({"processed": processed, "count": processed.len(), "failed": failed, "stopped": true}));
                 }
@@ -1806,7 +1814,7 @@ fn capture_keys(names: &[String]) -> Vec<String> {
 }
 
 /// Plays the steps on the data set named `name`, keeping its resolved values under `key`
-/// ([`capture_keys`]).
+/// ([`capture_keys`]). Returns the selection reply for its warnings, and the result of the pass.
 #[cfg(not(target_arch = "wasm32"))]
 fn process_one_dataset(
     s: &mut Session,
@@ -1816,13 +1824,19 @@ fn process_one_dataset(
     name: &str,
     (stem, reserved): (&str, &dyn Fn(&str) -> bool),
     written: &mut HashSet<String>,
-) -> Result<Value> {
-    s.execute("dataset.select", &json!({"name": name}))?;
-    let names = PassNames::new(s, stem, "vectorcraft", reserved);
-    let batch = play_steps(s, run, places, key, &names, written)?;
-    // Data sets share one open document: write each row out but leave it open for the next.
-    finish_destination(s, run, stem, "vectorcraft", key, false, written)?;
-    Ok(json!({"dataset": name, "result": batch}))
+) -> (Value, Result<Value>) {
+    let selected = match s.execute("dataset.select", &json!({"name": name})) {
+        Ok(selected) => selected,
+        Err(e) => return (Value::Null, Err(e)),
+    };
+    let mut pass = || -> Result<Value> {
+        let names = PassNames::new(s, stem, "vectorcraft", reserved);
+        let batch = play_steps(s, run, places, key, &names, written)?;
+        // Data sets share one open document: write each row out but leave it open for the next.
+        finish_destination(s, run, stem, "vectorcraft", key, false, written)?;
+        Ok(json!({"dataset": name, "result": batch}))
+    };
+    (selected, pass())
 }
 
 /// Writes the pass over `source` to the batch's destination: a file source, given by its path, is
@@ -2126,7 +2140,8 @@ fn web_output(run: &Run<'_>, params: &Value, doc: &vectorcraft_doc::Document) ->
 }
 
 /// The format a save or export step writes: its command's own, else its `format`. `None` when it
-/// gives none.
+/// gives none. A step whose command refuses its `format` gets the format that the command writes
+/// for it in a saved step ([`super::export::own_format`]).
 #[cfg(not(target_arch = "wasm32"))]
 fn step_format<'a>(id: &str, step: &'a Value) -> Option<&'a str> {
     let format = step.get("params").and_then(|p| p.get("format")).and_then(Value::as_str).filter(|f| !f.is_empty());
@@ -3320,8 +3335,33 @@ mod tests {
         let path = path.to_string_lossy();
         s.execute("document.open", &json!({"path": path})).unwrap();
         same.source.set(Some(s.active().unwrap().uid));
-        let row = same.place(s, "Icons", &path, &[], Ok(json!({}))).unwrap();
+        let row = same.place(s, "Icons", &path, &mut vec![], Ok(json!({}))).unwrap();
         vectorcraft_doc::NodeId(row["placed"].as_u64().unwrap())
+    }
+
+    #[test]
+    fn batch_placing_reports_cross_layer_text_wrap_in_the_file_row() {
+        use crate::cmd::library::layers::FLOWS_BETWEEN_LAYERS;
+
+        let dir = vectorcraft_testkit::TempDir::new("batch-place-wrap");
+        let mut source = target();
+        let area = json!({"x": 0, "y": 0, "text": "word ".repeat(100), "size": 12, "area": {"width": 200, "height": 200}});
+        source.execute("text.create", &area).unwrap();
+        source.execute("layer.new", &json!({"name": "Art"})).unwrap();
+        // The wrap changes the lines of its own layer's type, so it stays when the layers join.
+        source.execute("text.create", &area).unwrap();
+        let art = source.execute("shape.rectangle", &json!({"x": 50, "y": 60, "width": 60, "height": 60})).unwrap();
+        source.execute("object.textWrap.make", &json!({"ids": [art["id"]]})).unwrap();
+        let path = dir.join("wrap.vectorcraft");
+        source.execute("document.save", &json!({"path": path.to_string_lossy()})).unwrap();
+
+        let reply = place_batch(&mut target(), &dir, json!({})).unwrap();
+        let row = &reply["processed"][0];
+        assert!(row["placed"].is_u64(), "{reply}");
+        assert!(row["warnings"].as_array().is_some_and(|warnings| warnings.contains(&json!(FLOWS_BETWEEN_LAYERS))), "{reply}");
+        for field in ["warning", "previewWarning"] {
+            assert!(!reply[field].as_str().is_some_and(|w| w.contains(FLOWS_BETWEEN_LAYERS)), "{reply}");
+        }
     }
 
     /// An object that took the id of a group that Undo removed is not selected with the groups
@@ -4435,7 +4475,7 @@ mod tests {
     }
 
     #[test]
-    fn a_step_writes_the_format_of_its_command_whatever_format_it_gives() {
+    fn a_step_is_named_after_the_format_of_its_command_whatever_format_it_gives() {
         let format = |id: &str, params: Value| step_format(id, &json!({"command": id, "params": params})).map(str::to_string);
         for (id, given, want) in [
             ("document.exportPdf", "svg", "pdf"),

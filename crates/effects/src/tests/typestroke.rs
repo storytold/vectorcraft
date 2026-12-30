@@ -640,6 +640,422 @@ fn a_projected_mask_uses_the_contours_that_type_paints() {
     }
 }
 
+/// The contours and rows ([`Painted`]) of the paths and compound paths in `art`, at any depth of its groups.
+fn painted_leaves(art: &Node) -> Painted {
+    let Some((path, _)) = reshape::leaf_geometry(art) else {
+        return art.children().into_iter().flatten().flat_map(|c| painted_leaves(c)).collect();
+    };
+    vec![(path.subpaths.len(), art.appearance.items.iter().map(AppearanceItem::is_fill).collect())]
+}
+
+/// Type `t` with id 7 in a group with id 8 that has `items` and `effects` of its own.
+fn grouped(t: vectorcraft_doc::TextObject, items: Vec<AppearanceItem>, effects: Vec<Effect>) -> Node {
+    let text = Node::new(NodeId(7), NodeKind::Text(Box::new(t)));
+    let mut group = Node::group(NodeId(8), vec![std::sync::Arc::new(text)]);
+    group.appearance.items = items;
+    group.appearance.effects = effects;
+    group
+}
+
+/// The letter H of three contours that overlap, with a fill and no stroke.
+fn unstroked_letter() -> vectorcraft_doc::TextObject {
+    let plain = CharStyle { size: 100.0, stroke: Paint::None, ..style(0.0) };
+    vectorcraft_text::test_fonts::overlap_type(kurbo::Point::ZERO, "H", plain).unwrap()
+}
+
+/// Type without a stroke, outlined in a group with an own stroke, keeps the contours of the font where
+/// opposite letters overlap, and has the outside of a letter that covers the same area.
+#[test]
+fn a_shared_group_stroke_preserves_the_fill_region_of_unstroked_type() {
+    let plain = CharStyle { size: 100.0, stroke: Paint::None, ..style(0.0) };
+    let crossed = vectorcraft_text::test_fonts::crossed_type(kurbo::Point::ZERO, false, plain).unwrap();
+    let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(red()), 2.0));
+    for (text, contours) in [(crossed, 4), (unstroked_letter(), 1)] {
+        let group = grouped(text, vec![stroke.clone()], vec![]);
+        let _paths = TypeOnOnePath::in_members_of(&group);
+        let member = &group.children().unwrap()[0];
+        let art = outline_text_to_paint(member).unwrap();
+        assert_eq!(painted(art.children().unwrap()), [(contours, vec![true])]);
+    }
+}
+
+/// The own stroke of a group goes around the outside of a letter whose contours overlap, in type, in
+/// clipping type and in a repeat. The own fill paints the contours of the font, including when a
+/// Transform effect moves the group. Offset Path reshapes the outside for both rows.
+#[test]
+fn the_stroke_of_a_group_follows_the_outside_of_overlapping_contours() {
+    let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(red())));
+    let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(red()), 2.0));
+    let own = |group: &Node| -> Painted {
+        let art = evaluate_container(None, group).unwrap();
+        art.children().unwrap().iter().filter(|c| c.id == group.id).flat_map(|c| painted_leaves(c)).collect()
+    };
+    let both = || vec![fill.clone(), stroke.clone()];
+    let group = grouped(unstroked_letter(), both(), vec![]);
+    assert_eq!(own(&group), [(3, vec![true]), (1, vec![false])]);
+    assert_eq!(own(&grouped(unstroked_letter(), vec![stroke.clone()], vec![])), [(1, vec![false])]);
+    let moved = Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 20.0}), visible: true };
+    assert_eq!(own(&grouped(unstroked_letter(), both(), vec![moved.clone()])), [(3, vec![true]), (1, vec![false])]);
+    let offset = Effect { id: "path.offsetPath".into(), params: serde_json::json!({"offset": 2.0}), visible: true };
+    assert_eq!(own(&grouped(unstroked_letter(), both(), vec![offset])), [(1, vec![true]), (1, vec![false])]);
+
+    let mut clip = group.clone();
+    if let NodeKind::Group { children, clip } = &mut clip.kind {
+        children.push(std::sync::Arc::new(square()));
+        *clip = true;
+    }
+    assert_eq!(own(&clip), [(3, vec![true]), (1, vec![false])]);
+    clip.appearance.effects.push(moved.clone());
+    assert_eq!(own(&clip), [(3, vec![true]), (1, vec![false])], "the clip group moves");
+    // Two letters that overlap stay two shapes for the stroke, also when the clip group or its type moves.
+    let tight = CharStyle { size: 100.0, stroke: Paint::None, tracking: -600.0, ..style(0.0) };
+    let letters = vectorcraft_text::test_fonts::overlap_type(kurbo::Point::ZERO, "HH", tight).unwrap();
+    let mut clip = grouped(letters, vec![stroke.clone()], vec![]);
+    if let NodeKind::Group { children, clip } = &mut clip.kind {
+        children.push(std::sync::Arc::new(square()));
+        *clip = true;
+    }
+    assert_eq!(own(&clip), [(2, vec![false])]);
+    let mut moved_group = clip.clone();
+    moved_group.appearance.effects.push(moved.clone());
+    assert_eq!(own(&moved_group), [(2, vec![false])], "the clip group moves");
+    let children = clip.children_mut().unwrap();
+    std::sync::Arc::make_mut(&mut children[0]).appearance.effects.push(moved);
+    assert_eq!(own(&clip), [(2, vec![false])], "the type moves");
+
+    let mut live = group;
+    let copies = vectorcraft_doc::RepeatSpec::grid(live.children().unwrap().clone(), 10.0, 10.0);
+    *live.children_mut().unwrap() = vec![std::sync::Arc::new(Node::new(NodeId(9), NodeKind::Repeat(copies)))];
+    let shapes = own_paint_shapes(None, &live, draws);
+    for (row, contours) in [(&fill, 3), (&stroke, 1)] {
+        let mut counts: Vec<usize> = shapes.of(row).iter().map(|(path, _)| path.subpaths.len()).collect();
+        counts.dedup();
+        assert_eq!(counts, [contours], "each copy");
+    }
+}
+
+/// The shapes for the own stroke of a group with an own fill take nothing more from what distorted
+/// Repeaters may generate: a Repeater in the group fits in the room that it takes for the fill alone.
+#[test]
+fn a_repeater_counts_once_for_the_own_fill_and_stroke_of_its_group() {
+    use vectorcraft_doc::{RepeatKind, RepeatSpec, live, repeater::BoundaryDistortion};
+
+    let boundary = Node::path(NodeId(10), shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 100.0)), Appearance::default());
+    let mut spec = RepeatSpec::repeater(vec![std::sync::Arc::new(square())], std::sync::Arc::new(boundary));
+    let RepeatKind::Repeater(grid) = &mut spec.kind else { panic!("a Repeater") };
+    grid.distorted = true;
+    let moved = Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 20.0}), visible: true };
+    grid.boundary_distortion = Some(Box::new(BoundaryDistortion { outline: None, effects: vec![moved] }));
+    let repeater = std::sync::Arc::new(Node::new(NodeId(9), NodeKind::Repeat(spec)));
+    // Whether the Repeater fits in `room`, and what it takes from it.
+    let taken = |items: Vec<AppearanceItem>, room: usize| {
+        let mut group = Node::group(NodeId(8), vec![repeater.clone()]);
+        group.appearance.items = items;
+        let mut left = room;
+        let shapes = live::with_distorted_repeater_work(&mut left, |_| false, false, || own_paint_shapes(None, &group, draws));
+        (shapes.is_some(), room - left)
+    };
+    let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(red())));
+    let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(red()), 2.0));
+    let (fits, alone) = taken(vec![fill.clone()], live::MAX_GENERATED);
+    assert!(fits && alone > 0, "{fits} {alone}");
+    assert_eq!(taken(vec![fill, stroke], alone), (true, alone));
+}
+
+/// In a moved group with an own stroke, the fills of crossed type and of the group keep all four
+/// font contours.
+#[test]
+fn the_fills_of_crossed_type_in_a_moved_stroked_group_keep_the_font_contours() {
+    let plain = CharStyle { size: 100.0, stroke: Paint::None, ..style(0.0) };
+    let t = vectorcraft_text::test_fonts::crossed_type(kurbo::Point::ZERO, false, plain).unwrap();
+    let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(red())));
+    let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(red()), 2.0));
+    let moved = Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 20.0}), visible: true };
+    let art = evaluate_container(None, &grouped(t, vec![fill, stroke], vec![moved])).unwrap();
+    let fills: Painted = painted_leaves(&art).into_iter().filter(|(_, rows)| rows.as_slice() == [true]).collect();
+    assert_eq!(fills, [(4, vec![true]), (4, vec![true])]);
+}
+
+/// In a moved group with a fill or stroke of its own, type with a stroke has its fill on the contours of
+/// the font and its stroke on the outside of the letters. The own fill paints one shape for the type, with
+/// all four contours, also where its letters have two fonts, or a stretch gives its stroke a path of its
+/// own. The own stroke goes along the outside.
+#[test]
+fn a_moved_group_with_own_paint_keeps_the_painted_contours_of_stroked_type() {
+    let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(red())));
+    let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(red()), 2.0));
+    let (own_fill, own_stroke) = ((4, vec![true]), (2, vec![false]));
+    let moved = || vec![Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 20.0}), visible: true }];
+    let crossed =
+        |two_fonts: bool| vectorcraft_text::test_fonts::crossed_type(kurbo::Point::ZERO, two_fonts, CharStyle { size: 100.0, ..style(4.0) }).unwrap();
+    let rows = [
+        (vec![fill.clone()], vec![own_fill.clone()]),
+        (vec![stroke.clone()], vec![own_stroke.clone()]),
+        (vec![fill.clone(), stroke], vec![own_fill.clone(), own_stroke]),
+    ];
+    for (items, painted) in rows {
+        let art = evaluate_container(None, &grouped(crossed(false), items, moved())).unwrap();
+        assert_eq!(painted_leaves(&art), [vec![(4, vec![true]), (2, vec![false])], painted].concat());
+    }
+    let mut stretched = crossed(false);
+    stretched.xf = Affine::scale_non_uniform(1.2, 1.0);
+    for text in [crossed(true), stretched] {
+        let art = evaluate_container(None, &grouped(text, vec![fill.clone()], moved())).unwrap();
+        let own: Painted = art.children().unwrap().iter().filter(|c| c.id == NodeId(8)).flat_map(|c| painted_leaves(c)).collect();
+        assert_eq!(own, std::slice::from_ref(&own_fill));
+    }
+}
+
+/// The id and the box of each path and compound path in `art`, at any depth of its groups.
+fn leaf_boxes(art: &Node) -> Vec<(NodeId, Rect)> {
+    match reshape::leaf_geometry(art) {
+        Some((path, _)) => path.bounds().map(|bounds| (art.id, bounds)).into_iter().collect(),
+        None => art.children().into_iter().flatten().flat_map(|c| leaf_boxes(c)).collect(),
+    }
+}
+
+/// Transform effects around stretched type measure it with its stroke, which is a path of its own there.
+/// The own fill of a moved group stays on the letters that a group in it scales about a corner of its box.
+#[test]
+fn the_own_fill_of_a_moved_group_follows_type_that_a_group_in_it_scales() {
+    let effect = |params: serde_json::Value| vec![Effect { id: "distort.transform".into(), params, visible: true }];
+    let mut t = vectorcraft_text::test_fonts::crossed_type(kurbo::Point::ZERO, false, CharStyle { size: 100.0, ..style(20.0) }).unwrap();
+    t.xf = Affine::scale_non_uniform(1.2, 1.0);
+    let mut scaled = grouped(t, vec![], effect(serde_json::json!({"scaleH": 50.0, "reference": 0})));
+    scaled.id = NodeId(9);
+    let mut group = Node::group(NodeId(8), vec![std::sync::Arc::new(scaled)]);
+    group.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(red())))];
+    group.appearance.effects = effect(serde_json::json!({"moveH": 20.0}));
+    let art = evaluate_container(None, &group).unwrap();
+    let (own, letters): (Vec<_>, Vec<_>) = leaf_boxes(&art).into_iter().partition(|(id, _)| *id == NodeId(8));
+    let ([(_, own)], [(_, letters), _]) = (&own[..], &letters[..]) else { panic!("the own fill, and the letters and their stroke") };
+    let apart = (own.x0 - letters.x0).abs().max((own.x1 - letters.x1).abs());
+    assert!(apart < 1e-6, "{own:?} and {letters:?}");
+}
+
+/// The own fill and stroke of a group go along the letters of type with a painted frame or an inline graphic
+/// alone, in place and when a Transform effect moves the group.
+#[test]
+fn the_own_paint_of_a_moved_group_leaves_out_the_frame_and_the_graphics_of_type() {
+    use vectorcraft_doc::{Document, InlineArt, Symbol, TextKind, TextRun};
+
+    let mut doc = Document::new(400.0, 400.0);
+    let dot = Node::path(doc.alloc_id(), shapes::rectangle(BOX), Appearance::default_art());
+    doc.symbols.push(Symbol { name: "Dot".into(), art: std::sync::Arc::new(dot), dynamic: false });
+    let crossed = || vectorcraft_text::test_fonts::crossed_type(kurbo::Point::ZERO, false, CharStyle { size: 100.0, ..style(4.0) }).unwrap();
+    let mut framed = crossed();
+    framed.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 300.0)) };
+    framed.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(red()), Paint::None, 0.0)));
+    let mut with_graphic = crossed();
+    with_graphic.runs.push(TextRun::inline(InlineArt::new("Dot"), CharStyle::default()));
+
+    let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(red())));
+    let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(red()), 2.0));
+    let effect = |params: serde_json::Value| vec![Effect { id: "distort.transform".into(), params, visible: true }];
+    let moved = effect(serde_json::json!({"moveH": 20.0}));
+    for (what, text) in [("a frame", &framed), ("a graphic", &with_graphic)] {
+        for effects in [vec![], moved.clone()] {
+            let art = evaluate_container(Some(&doc), &grouped(text.clone(), vec![fill.clone(), stroke.clone()], effects)).unwrap();
+            let own: Painted = art.children().unwrap().iter().filter(|c| c.id == NodeId(8)).flat_map(|c| painted_leaves(c)).collect();
+            assert_eq!(own, [(4, vec![true]), (2, vec![false])], "{what}");
+        }
+        // An effect of the type keeps its letters on one path, whose stroke goes around the outside.
+        let mut group = grouped(text.clone(), vec![fill.clone(), stroke.clone()], moved.clone());
+        let roughen = Effect { id: "distort.roughen".into(), params: serde_json::json!({"size": 1}), visible: true };
+        let roughened = std::sync::Arc::make_mut(&mut group.children_mut().unwrap()[0]);
+        roughened.appearance.effects.push(roughen);
+        let art = evaluate_container(Some(&doc), &group).unwrap();
+        let own: Painted = art.children().unwrap().iter().filter(|c| c.id == NodeId(8)).flat_map(|c| painted_leaves(c)).collect();
+        assert_eq!(own, [(2, vec![true]), (2, vec![false])], "{what} beside roughened letters");
+    }
+
+    // A group between them that scales about a corner of its box measures the type with its frame.
+    let mut scaled = grouped(framed, vec![], effect(serde_json::json!({"scaleH": 50.0, "reference": 0})));
+    scaled.id = NodeId(9);
+    let mut group = Node::group(NodeId(8), vec![std::sync::Arc::new(scaled)]);
+    group.appearance.items = vec![fill];
+    group.appearance.effects = moved;
+    let art = evaluate_container(Some(&doc), &group).unwrap();
+    let (own, text): (Vec<_>, Vec<_>) = leaf_boxes(&art).into_iter().partition(|(id, _)| *id == NodeId(8));
+    let ([(_, own)], [_, (_, letters), _]) = (&own[..], &text[..]) else { panic!("the own fill, and the frame, the letters and their stroke") };
+    let apart = (own.x0 - letters.x0).abs().max((own.x1 - letters.x1).abs());
+    assert!(apart < 1e-6, "{own:?} and {letters:?}");
+}
+
+/// Stroked type in a group with a fill, a stroke or both of its own has its fill on the contours of the font
+/// and its stroke on the outside of the letters when a Transform effect moves a group around that one, and
+/// the own fill and stroke keep these shapes too. Under Scale Strokes & Effects, and in art taken
+/// for its shapes, the group keeps its own fill live.
+#[test]
+fn a_painted_group_in_a_moved_group_keeps_the_painted_contours_of_stroked_type() {
+    let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(red())));
+    let stroke = AppearanceItem::Stroke(StrokeLayer::new(Paint::solid(red()), 2.0));
+    let moved = |params: serde_json::Value| vec![Effect { id: "distort.transform".into(), params, visible: true }];
+    let step = serde_json::json!({"moveH": 20.0});
+    let around = |inner: Node, params: serde_json::Value| {
+        let between = Node::group(NodeId(9), vec![std::sync::Arc::new(inner)]);
+        let mut outer = Node::group(NodeId(10), vec![std::sync::Arc::new(between)]);
+        outer.appearance.effects = moved(params);
+        evaluate_container(None, &outer).unwrap()
+    };
+    let text = || vectorcraft_text::test_fonts::crossed_type(kurbo::Point::ZERO, false, CharStyle { size: 100.0, ..style(4.0) }).unwrap();
+    let (fills, strokes) = ((4, vec![true]), (2, vec![false]));
+    for (items, own) in [
+        (vec![fill.clone()], vec![fills.clone()]),
+        (vec![stroke.clone()], vec![strokes.clone()]),
+        (vec![fill.clone(), stroke], vec![fills.clone(), strokes.clone()]),
+    ] {
+        for effects in [vec![], moved(step.clone())] {
+            let art = around(grouped(text(), items.clone(), effects), step.clone());
+            assert_eq!(painted_leaves(&art), [vec![fills.clone(), strokes.clone()], own.clone()].concat());
+        }
+    }
+    // The number of own fills and strokes left on the inner group.
+    let kept = |params: serde_json::Value| {
+        let mut kept = vec![];
+        around(grouped(text(), vec![fill.clone()], vec![]), params).walk(&mut |n| {
+            if n.id == NodeId(8) {
+                kept.push(n.appearance.items.len());
+            }
+        });
+        kept
+    };
+    assert_eq!(kept(serde_json::json!({"scaleH": 200.0, "strokes": true})), [1]);
+    let _shapes = reshape::PathShapes::enter();
+    assert_eq!(kept(step), [1], "art taken for its shapes");
+}
+
+/// Each copy that a Transform effect makes of a group holds the type of a painted group in it, with its fill
+/// on the contours of the font and its stroke on the outside, and then the own fill. So does each copy that
+/// carries a raster effect, and each copy of a group in a moved group.
+#[test]
+fn copies_of_a_painted_group_keep_the_painted_contours_of_stroked_type() {
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let copies = || effect("distort.transform", serde_json::json!({"moveH": 300.0, "copies": 1}));
+    let shadow = effect("stylize.dropShadow", serde_json::json!({"x": 5, "y": 5, "blur": 2}));
+    let moved = effect("distort.transform", serde_json::json!({"moveH": 20.0}));
+    let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(red())));
+    for (what, on_outer, on_between) in
+        [("copies", vec![copies()], vec![]), ("copies with a shadow", vec![shadow, copies()], vec![]), ("moved copies", vec![moved], vec![copies()])]
+    {
+        let text = vectorcraft_text::test_fonts::crossed_type(kurbo::Point::ZERO, false, CharStyle { size: 100.0, ..style(4.0) }).unwrap();
+        let mut between = Node::group(NodeId(9), vec![std::sync::Arc::new(grouped(text, vec![fill.clone()], vec![]))]);
+        between.appearance.effects = on_between;
+        let mut outer = Node::group(NodeId(10), vec![std::sync::Arc::new(between)]);
+        outer.appearance.effects = on_outer;
+        let copy = [(4, vec![true]), (2, vec![false]), (4, vec![true])];
+        assert_eq!(painted_leaves(&evaluate_container(None, &outer).unwrap()), [copy.clone(), copy].concat(), "{what}");
+    }
+}
+
+/// A painted group keeps its own fill live in the copies of a group that has a fill of its own, and in copies
+/// that Scale Strokes & Effects scales.
+#[test]
+fn copies_with_own_paint_or_scaled_strokes_keep_the_paint_of_a_group_in_them() {
+    let fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(red())));
+    // The different numbers of own fills and strokes that the objects with the id of the inner group have.
+    let kept = |own: Vec<AppearanceItem>, params: serde_json::Value| {
+        let text = vectorcraft_text::test_fonts::crossed_type(kurbo::Point::ZERO, false, CharStyle { size: 100.0, ..style(4.0) }).unwrap();
+        let between = Node::group(NodeId(9), vec![std::sync::Arc::new(grouped(text, vec![fill.clone()], vec![]))]);
+        let mut outer = Node::group(NodeId(10), vec![std::sync::Arc::new(between)]);
+        outer.appearance.items = own;
+        outer.appearance.effects = vec![Effect { id: "distort.transform".into(), params, visible: true }];
+        let mut kept = std::collections::BTreeSet::new();
+        evaluate_container(None, &outer).unwrap().walk(&mut |n| {
+            if n.id == NodeId(8) {
+                kept.insert(n.appearance.items.len());
+            }
+        });
+        kept.into_iter().collect::<Vec<_>>()
+    };
+    // A group that is drawn first has no own fill left, and what the fill paints is a path with one.
+    assert_eq!(kept(vec![], serde_json::json!({"moveH": 300.0, "copies": 1})), [0, 1], "plain copies");
+    assert_eq!(kept(vec![fill.clone()], serde_json::json!({"moveH": 300.0, "copies": 1})), [1], "an own fill around them");
+    assert_eq!(kept(vec![], serde_json::json!({"moveH": 300.0, "copies": 1, "strokes": true})), [1], "Scale Strokes & Effects");
+}
+
+/// The own fills and strokes of a group leave out the frame and the graphics of plain type and of type with
+/// an effect that reshapes its letters or its own fill. They take those of type with an effect that makes
+/// pieces of its own.
+#[test]
+fn own_paint_takes_the_letters_alone_of_type_without_pieces_of_its_own() {
+    use crate::type_paths::LettersAlone;
+
+    let effect = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+    let none = || serde_json::json!({});
+    let on_type = |effects: Vec<Effect>| {
+        let text = vectorcraft_doc::TextObject::point(kurbo::Point::ZERO, "H", style(4.0));
+        let mut n = Node::new(NodeId(7), NodeKind::Text(Box::new(text)));
+        n.appearance.effects = effects;
+        n
+    };
+    let mut on_fill = on_type(vec![]);
+    let mut fill = AppearanceItem::Fill(FillLayer::new(Paint::solid(red())));
+    fill.effects_mut().push(effect("distort.roughen", serde_json::json!({"size": 1})));
+    on_fill.appearance.items = vec![fill];
+    // The last two columns: in the outlines for the own paint alone, and in those that are drawn.
+    for (what, n, for_paint, drawn) in [
+        ("plain", on_type(vec![]), true, false),
+        ("Roughen", on_type(vec![effect("distort.roughen", serde_json::json!({"size": 1}))]), true, true),
+        ("Roughen on an own fill", on_fill, true, false),
+        ("a 3D effect", on_type(vec![effect(EXTRUDE, none())]), false, false),
+        ("Revolve", on_type(vec![effect(REVOLVE, none())]), false, false),
+        ("Vector Bevel", on_type(vec![effect(vector_bevel::VECTOR_BEVEL, none())]), false, false),
+        ("a plug-in", on_type(vec![effect("plugin.test.effects.absent", none())]), false, false),
+        ("an effect on the drawn art", on_type(vec![effect("path.outlineStroke", serde_json::json!({"onArt": true}))]), false, false),
+    ] {
+        let group = Node::group(NodeId(8), vec![std::sync::Arc::new(n.clone())]);
+        let letters = LettersAlone::enter(&group);
+        assert_eq!(LettersAlone::takes(&n), drawn, "{what}, drawn");
+        {
+            let _filled = TypeOnOnePath::filled();
+            assert_eq!(LettersAlone::takes(&n), for_paint, "{what}, for the own paint");
+        }
+        drop(letters);
+    }
+}
+
+/// The groups that keep their own fill where the type around them is about to be outlined: one that is a
+/// clipping path, one with an effect on the fill, and one whose own Transform effect makes copies.
+#[test]
+fn a_clipping_group_and_ones_with_an_effect_on_the_fill_or_copies_keep_their_own_paint() {
+    let text = || vectorcraft_text::test_fonts::crossed_type(kurbo::Point::ZERO, false, CharStyle { size: 100.0, ..style(4.0) }).unwrap();
+    let plain = AppearanceItem::Fill(FillLayer::new(Paint::solid(red())));
+    let mut roughened = plain.clone();
+    roughened.effects_mut().push(Effect { id: "distort.roughen".into(), params: serde_json::json!({"size": 1}), visible: true });
+    let copies = Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 300.0, "copies": 1}), visible: true };
+    for (what, item, effects, clips, kept) in [
+        ("two plain groups", &plain, vec![], false, [0, 0]),
+        ("the first one clips", &plain, vec![], true, [1, 0]),
+        ("an effect on the fill of the first one", &roughened, vec![], false, [1, 0]),
+        ("copies of the first one", &plain, vec![copies], false, [1, 0]),
+    ] {
+        let mut first = grouped(text(), vec![item.clone()], effects);
+        first.set_clipping_path(clips);
+        let mut second = grouped(text(), vec![plain.clone()], vec![]);
+        second.id = NodeId(9);
+        let mut around = Node::group(NodeId(10), vec![std::sync::Arc::new(first), std::sync::Arc::new(second)]);
+        around.set_clips(clips);
+        assert!(group::paint_groups_of_type(None, &mut around), "{what}: no limit refuses the art");
+        let items: Vec<usize> = around.children().unwrap().iter().map(|c| c.appearance.items.len()).collect();
+        assert_eq!(items, kept, "{what}");
+    }
+}
+
+/// The type in a group that a Transform effect only moves keeps the contours of the font on a path for
+/// its fill. An effect that reshapes the group takes the fill and the stroke from one path.
+#[test]
+fn a_moved_group_keeps_the_painted_contours_of_its_type() {
+    let evaluated = |id: &str, params: serde_json::Value| {
+        let t = vectorcraft_text::test_fonts::crossed_type(kurbo::Point::ZERO, false, CharStyle { size: 100.0, ..style(4.0) }).unwrap();
+        let effect = Effect { id: id.into(), params, visible: true };
+        painted_leaves(&evaluate_container(None, &grouped(t, vec![], vec![effect])).unwrap())
+    };
+    assert_eq!(evaluated("distort.transform", serde_json::json!({"moveH": 20.0})), [(4, vec![true]), (2, vec![false])]);
+    let rows: Vec<Vec<bool>> = evaluated("path.offsetPath", serde_json::json!({"offset": 2.0})).into_iter().map(|(_, rows)| rows).collect();
+    assert_eq!(rows, [vec![true, false]]);
+}
+
 /// The type in an inline graphic keeps the contours of the font where the outlines of the type around
 /// it only paint, and is one path where they are shapes.
 #[test]

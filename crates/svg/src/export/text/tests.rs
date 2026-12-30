@@ -609,6 +609,42 @@ fn review13_background_only_clip_identity() {
     }
 }
 
+/// An SVG that keeps hidden objects writes the painted frame of hidden clipping type, not displayed,
+/// also when a geometry effect of the type is applied first. Other SVGs leave the frame out.
+#[test]
+fn an_svg_that_keeps_hidden_objects_writes_the_frame_of_hidden_clipping_type() {
+    use craft_svg::tree::usvg::roxmltree;
+
+    for effected in [false, true] {
+        let mut d = Document::new(200.0, 100.0);
+        let mut t = point("Hi");
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 160.0, 80.0)) };
+        let frame = Appearance::basic(Paint::solid(vectorcraft_color::Color::rgb8(40, 60, 200)), Paint::None, 0.0);
+        t.type_path_paint = Some(Box::new(frame));
+        let mut clip = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        clip.visible = false;
+        if effected {
+            let params = serde_json::json!({"moveH": 10});
+            clip.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+        }
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::default_art());
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(square)]);
+        group.set_clips(true);
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+        // Whether each element with the color of the frame is displayed.
+        let frames = |hidden_layers: bool| -> Vec<bool> {
+            let svg = crate::export(&d, &crate::ExportOptions { hidden_layers, ..Default::default() });
+            let options = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
+            let xml = roxmltree::Document::parse_with_options(&svg, options).unwrap();
+            let filled = xml.descendants().filter(|n| n.attribute("fill") == Some("#283cc8"));
+            filled.map(|n| !n.ancestors().any(|a| a.attribute("display") == Some("none"))).collect()
+        };
+        assert_eq!(frames(true), [false], "with an effect: {effected}");
+        assert_eq!(frames(false), [false; 0], "with an effect: {effected}");
+    }
+}
+
 /// Each frame of a clipping story has its identity on one element, even when it paints only its background.
 #[test]
 fn the_frames_of_a_clipping_story_keep_one_identity_each() {
@@ -912,19 +948,28 @@ fn embedded_fonts_draw_only_unkerned_left_to_right_glyphs() {
     }
 }
 
-/// The canvas draws an underline from the first glyph of its run on the line, at the height that glyph
-/// stands at: a mark that the font moves from its letter takes the line with it.
+/// The canvas draws an underline from the first glyph of its run on the line, at the height of that
+/// glyph's pen: a mark that the font moves from its letter leaves the line where it is.
 #[test]
-fn an_underline_is_as_far_off_as_the_first_glyph_puts_it() {
+fn an_underline_is_as_far_off_as_the_first_glyphs_pen_puts_it() {
     let db = FontDb::global();
     let lined = CharStyle { underline: true, baseline_shift: 2.0, ..style() };
     for (text, bidi) in [("gypsy", false), ("\u{5D0}\u{5D1} abc", true)] {
         let t = TextObject::point(Point::new(20.0, 20.0), text, lined.clone());
         let mut lay = vectorcraft_text::layout(db, &t);
-        lay.glyphs[0].xf = Affine::translate((0.0, -3.0)) * lay.glyphs[0].xf;
-        let bars = vectorcraft_text::decorations(&lay, db, &t);
-        assert_eq!(bars.len(), 1, "{text}");
-        let top = craft_geom::kurbo::Shape::bounding_box(&bars[0].1).y0;
+        let top_of = |lay: &vectorcraft_text::TextLayout| {
+            let bars = vectorcraft_text::decorations(lay, db, &t);
+            assert_eq!(bars.len(), 1, "{text}");
+            craft_geom::kurbo::Shape::bounding_box(&bars[0].1).y0
+        };
+        let unmoved = top_of(&lay);
+        // The font raises the glyph by 3 pt from its pen.
+        let first = &mut lay.glyphs[0];
+        let pen = first.xf * first.pivot;
+        first.xf = Affine::translate((0.0, -3.0)) * first.xf;
+        first.pivot = first.xf.inverse() * pen;
+        let top = top_of(&lay);
+        assert!((top - unmoved).abs() < 1e-9, "{text}: {top}, {unmoved} without the move");
         let seg = if bidi { bidi_lines(&t, &lay).unwrap().1.remove(0).segs.remove(0) } else { text_lines(&t, &lay, false).remove(0).segs.remove(0) };
         let below = seg.decoration_metrics(&lined).unwrap().underline_offset * lined.size;
         assert!((seg.y - lined.baseline_shift + below - top).abs() < 1e-9, "{text}: {below} below the baseline for a line at {top}");

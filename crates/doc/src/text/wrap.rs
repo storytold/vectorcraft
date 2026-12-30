@@ -11,6 +11,7 @@ use craft_geom::{FillRule, PathData, Rect, shapes, union_opt};
 
 use super::{TextKind, TextObject, WrapShape};
 use crate::hit::LIVE_KEPT_SIZE;
+use crate::node::ClipArea;
 use crate::{Document, Node, NodeId, NodeKind};
 
 #[cfg(test)]
@@ -25,12 +26,38 @@ thread_local! {
     pub(super) static ROOTS_WALKED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// The clipping path of a clip group with `children` when it clips to where its visible members
-/// overlap ([`crate::NodeExtras::clip_intersect`]). A nested clip group is asked for its own
+/// The clipping path of a clip group with `children` when it, or a group in it, clips to where its
+/// visible members overlap ([`Node::holds_clip_overlap`]). A nested clip group is asked for its own
 /// clipping path.
 fn overlapping(children: &[Arc<Node>]) -> Option<&Arc<Node>> {
     let (clip, _) = crate::split_clipping_path(children)?;
-    (matches!(clip.kind, NodeKind::Group { clip: false, .. }) && clip.extras().clip_intersect).then_some(clip)
+    (!matches!(clip.kind, NodeKind::Group { clip: true, .. }) && clip.holds_clip_overlap()).then_some(clip)
+}
+
+/// What text wraps around in a clipping path ([`clip_items`]).
+enum ClipItem<'a> {
+    /// A plain group that clips to where its visible members overlap
+    /// ([`crate::NodeExtras::clip_intersect`]).
+    Overlap(&'a Arc<Node>),
+    /// Another object that clips ([`Node::clip_objects`]).
+    Object(&'a Arc<Node>),
+}
+
+/// The objects that text wraps around for a clip group with the clipping path `clip`: those in it that
+/// clip, with each group that clips to where its members overlap as one.
+fn clip_items(clip: &Arc<Node>) -> Vec<ClipItem<'_>> {
+    fn push<'a>(n: &'a Arc<Node>, out: &mut Vec<ClipItem<'a>>) {
+        if matches!(n.kind, NodeKind::Group { clip: true, .. }) || !n.holds_clip_overlap() {
+            out.extend(n.clip_objects().into_iter().map(ClipItem::Object));
+        } else if n.clips_by_overlap() {
+            out.push(ClipItem::Overlap(n));
+        } else {
+            n.clip_members().for_each(|c| push(c, out));
+        }
+    }
+    let mut out = vec![];
+    push(clip, &mut out);
+    out
 }
 
 /// The most wrap work ([`wrap_copy_units`], [`wrap_work`]) that one document, or one edit of it, is
@@ -81,69 +108,81 @@ fn overlap_measure(n: &Node, budget: &mut OverlapBudget) -> (Option<Rect>, usize
     }
 }
 
-/// The visible members of a clipping path that clips to where they overlap.
+/// What the objects in a clipping path that clip cover together.
 struct OverlapMembers<'a> {
-    /// The box that the boxes of the members share.
+    /// The box round it, measured by the boxes of the objects: what the boxes of the members of an
+    /// overlap share.
     shared: Rect,
-    /// The anchors of all the members together.
+    /// The anchors of all the objects together.
     anchors: usize,
-    /// The objects of each member that clip, with their boxes ([`overlap_measure`]).
-    sources: Vec<Vec<(&'a Node, Option<Rect>)>>,
+    /// The objects that clip, with their boxes ([`overlap_measure`]).
+    area: ClipArea<Vec<(&'a Node, Rect)>>,
 }
 
-/// The members whose overlap `clip` clips to. None when no member is visible or their boxes share no
-/// area, as the clip group then hides its art.
+/// The objects by which `clip` clips, with the members of each overlap in it. A member that clips to
+/// nothing by the boxes of its objects is left out beside others. Returns `None` when nothing is left:
+/// `clip` has no object that clips, or it clips to an overlap without visible members or with members
+/// whose boxes share no area.
 fn overlap_members<'a>(clip: &'a Node, budget: &mut OverlapBudget) -> Option<OverlapMembers<'a>> {
-    let mut shared: Option<Rect> = None;
-    let mut anchors = 0usize;
-    let mut sources = vec![];
-    for member in clip.children().into_iter().flatten().filter(|c| c.visible) {
-        let objects: Vec<&Node> = match member.clip_sources() {
-            Some(objects) => objects.into_iter().map(Arc::as_ref).collect(),
-            None if member.has_clip_shapes() => vec![member.as_ref()],
-            None => vec![],
-        };
-        let mut bounds = None;
-        let mut measured = Vec::with_capacity(objects.len());
-        for n in objects {
-            let (b, a) = overlap_measure(n, budget);
-            bounds = union_opt(bounds, b);
-            anchors = anchors.saturating_add(a);
-            measured.push((n, b));
+    match &clip.kind {
+        NodeKind::Group { clip: true, .. } => overlap_members(clip.clipping_path()?, budget),
+        NodeKind::Group { .. } | NodeKind::Layer { .. } if clip.clips_by_overlap() => {
+            let mut shared: Option<Rect> = None;
+            let (mut anchors, mut areas) = (0usize, vec![]);
+            for member in clip.clip_members() {
+                let own = overlap_members(member, budget)?;
+                let both = shared.map_or(own.shared, |s| s.intersect(own.shared));
+                shared = Some(both).filter(|b| b.width() > 0.0 && b.height() > 0.0);
+                shared?;
+                anchors = anchors.saturating_add(own.anchors);
+                areas.push(own.area);
+            }
+            shared.map(|shared| OverlapMembers { shared, anchors, area: ClipArea::Overlap(areas) })
         }
-        shared = Some(bounds.map(|b| shared.map_or(b, |s| s.intersect(b))).filter(|b| b.width() > 0.0 && b.height() > 0.0)?);
-        sources.push(measured);
+        NodeKind::Group { .. } | NodeKind::Layer { .. } => {
+            let members: Vec<_> = clip.clip_members().filter_map(|c| overlap_members(c, budget)).collect();
+            let shared = members.iter().map(|m| m.shared).reduce(|a, b| a.union(b))?;
+            let anchors = members.iter().fold(0usize, |all, m| all.saturating_add(m.anchors));
+            Some(OverlapMembers { shared, anchors, area: ClipArea::union_of(members.into_iter().map(|m| m.area)) })
+        }
+        _ if clip.has_clip_shapes() => {
+            let (bounds, anchors) = overlap_measure(clip, budget);
+            bounds.map(|shared| OverlapMembers { shared, anchors, area: ClipArea::Shapes(vec![(clip, shared)]) })
+        }
+        _ => None,
     }
-    shared.map(|shared| OverlapMembers { shared, anchors, sources })
 }
 
-/// The area that every one of `members` covers, in document coordinates, as contours that do not
-/// cross. A member covers the union of the objects in it that clip: a path or compound path by its
-/// shape, an image or placed document by its frame and any other object by its box
+/// The area that `members` cover, in document coordinates, as contours that do not cross: the overlap of
+/// the members of each group that clips to that, and the union of the others. A path or compound path
+/// counts by its shape, an image or placed document by its frame and any other object by its box
 /// ([`OverlapBudget::clip_object_box`]). Live effects are left out, as they are for a wrap object that
 /// is a path. It is the box that the members' boxes share when they can't be intersected or the area
 /// has more than [`MAX_OVERLAP_ANCHORS`] anchors.
 fn overlap_area(members: OverlapMembers<'_>) -> PathData {
-    let OverlapMembers { shared, sources, .. } = members;
-    // The shapes of every member, each with the place of its member, member by member.
-    let (mut filled, mut owners): (Vec<(PathData, FillRule)>, Vec<usize>) = (vec![], vec![]);
-    let members = sources.len();
-    for (member, objects) in sources.into_iter().enumerate() {
+    let OverlapMembers { shared, area, .. } = members;
+    let mut filled: Vec<(PathData, FillRule)> = vec![];
+    // The places in `filled` of the shapes that count together, which are next to one another.
+    let places = area.map(&mut |objects| {
+        let from = filled.len();
         for (n, bounds) in objects {
-            let own = match &n.kind {
+            match &n.kind {
                 NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Image(_) | NodeKind::PlacedDocument(_) => {
-                    n.clip_shapes(None).iter().map(|(path, rule)| (PathData::from_bezpath(path), *rule)).collect()
+                    filled.extend(n.clip_shapes(None).iter().map(|(path, rule)| (PathData::from_bezpath(path), *rule)))
                 }
-                _ => bounds.map(|b| (shapes::rectangle(b), FillRule::NonZero)).into_iter().collect::<Vec<_>>(),
-            };
-            owners.resize(owners.len() + own.len(), member);
-            filled.extend(own);
+                _ => filled.push((shapes::rectangle(bounds), FillRule::NonZero)),
+            }
         }
-    }
+        from..filled.len()
+    });
     let paths: Vec<_> = filled.iter().map(|(path, rule)| (path, *rule)).collect();
-    // The places of a member's shapes are next to one another, and the shapes a point is inside
-    // are listed in ascending order.
-    let covered = |inside: &[usize]| inside.chunk_by(|a, b| owners.get(*a) == owners.get(*b)).count() == members;
+    // The shapes a point is inside are listed in ascending order.
+    let covered = |inside: &[usize]| {
+        places.holds(&|own| {
+            let first = inside.partition_point(|place| *place < own.start);
+            inside.get(first).is_some_and(|place| *place < own.end)
+        })
+    };
     match craft_pathops::try_boolean_n(&paths, covered) {
         Ok(area) if area.anchor_count() <= MAX_OVERLAP_ANCHORS => area,
         _ => shapes::rectangle(shared),
@@ -360,16 +399,16 @@ fn outline(n: &Node, budget: &mut OverlapBudget, out: &mut PathData) {
                 outline(c, budget, out);
             }
         }
-        // A clip group wraps by the objects in its clipping path that clip, or by the area where the
-        // members of its clipping path overlap when it clips to that.
-        NodeKind::Group { children, clip: true } => match overlapping(children) {
-            Some(clip) => out.subpaths.extend(budget.area(clip).subpaths.iter().cloned()),
-            None => {
-                for c in n.clipping_path().into_iter().flat_map(|c| c.clip_objects()) {
-                    clip_object_outline(c, budget, out);
+        // A clip group wraps by the objects in its clipping path that clip, and by the area where the
+        // members of its clipping path, or of a group in it, overlap when it clips to that.
+        NodeKind::Group { clip: true, .. } => {
+            for item in n.clipping_path().into_iter().flat_map(clip_items) {
+                match item {
+                    ClipItem::Overlap(clip) => out.subpaths.extend(budget.area(clip).subpaths.iter().cloned()),
+                    ClipItem::Object(c) => clip_object_outline(c, budget, out),
                 }
             }
-        },
+        }
         _ => {
             if let Some(b) = n.geometric_bounds() {
                 out.subpaths.extend(shapes::rectangle(b).subpaths);
@@ -393,31 +432,41 @@ fn clip_object_outline(n: &Node, budget: &mut OverlapBudget, out: &mut PathData)
 /// of a clip group are the objects in its clipping path that clip. The area where they overlap is
 /// one member when it clips to that.
 fn member_outline(n: &Node, budget: &mut OverlapBudget, out: &mut PathData, ends: &mut Vec<usize>) {
-    let push =
-        |budget: &mut OverlapBudget, out: &mut PathData, ends: &mut Vec<usize>, outline: fn(&Node, &mut OverlapBudget, &mut PathData), n: &Node| {
-            let start = out.subpaths.len();
-            outline(n, budget, out);
-            if out.subpaths.len() > start {
-                ends.push(out.subpaths.len());
-            }
-        };
     match &n.kind {
-        NodeKind::Group { .. } if !wraps_by_members(n) => push(budget, out, ends, outline, n),
-        NodeKind::Group { children, clip: false } => {
+        NodeKind::Group { children, clip: false } if wraps_by_members(n) => {
             for child in children.iter().filter(|child| child.visible) {
                 member_outline(child, budget, out, ends);
             }
         }
-        NodeKind::Group { children, clip: true } if overlapping(children).is_none() => {
-            for c in n.clipping_path().into_iter().flat_map(|c| c.clip_objects()) {
-                if matches!(c.kind, NodeKind::Group { .. }) {
-                    member_outline(c, budget, out, ends);
-                } else {
-                    push(budget, out, ends, clip_object_outline, c);
-                }
+        NodeKind::Group { clip: true, .. } if wraps_by_members(n) => {
+            if let Some(clip) = n.clipping_path() {
+                clip_member_outline(clip, budget, out, ends);
             }
         }
-        _ => push(budget, out, ends, outline, n),
+        _ => {
+            outline(n, budget, out);
+            end_member(out, ends);
+        }
+    }
+}
+
+/// End a member of `out` after its last subpath, unless it has none past the member before.
+fn end_member(out: &PathData, ends: &mut Vec<usize>) {
+    let end = out.subpaths.len();
+    if end > ends.last().copied().unwrap_or(0) {
+        ends.push(end);
+    }
+}
+
+/// [`member_outline`] of a clip group with the clipping path `clip`.
+fn clip_member_outline(clip: &Arc<Node>, budget: &mut OverlapBudget, out: &mut PathData, ends: &mut Vec<usize>) {
+    for item in clip_items(clip) {
+        match item {
+            ClipItem::Overlap(clip) => out.subpaths.extend(budget.area(clip).subpaths.iter().cloned()),
+            ClipItem::Object(c) if matches!(c.kind, NodeKind::Group { .. }) => member_outline(c, budget, out, ends),
+            ClipItem::Object(c) => clip_object_outline(c, budget, out),
+        }
+        end_member(out, ends);
     }
 }
 
@@ -442,9 +491,14 @@ pub fn wrap_outline(n: &Node) -> PathData {
 /// member's own holes stay open. Other objects make one member. The members of a group that is itself
 /// a clipping path are given by [`clipping_wrap_members`].
 pub fn wrap_members(n: &Node) -> Vec<PathData> {
+    members_of(|budget, path, ends| member_outline(n, budget, path, ends))
+}
+
+/// The members that `collect` adds to an empty outline, each a path of its own.
+fn members_of(collect: impl FnOnce(&mut OverlapBudget, &mut PathData, &mut Vec<usize>)) -> Vec<PathData> {
     let mut path = PathData::default();
     let mut ends = vec![];
-    member_outline(n, &mut OverlapBudget::new(), &mut path, &mut ends);
+    collect(&mut OverlapBudget::new(), &mut path, &mut ends);
     let mut subpaths = path.subpaths.into_iter();
     let mut start = 0;
     ends.into_iter()
@@ -458,13 +512,16 @@ pub fn wrap_members(n: &Node) -> Vec<PathData> {
 
 /// [`wrap_members`] for `clip` as the clipping path of a clip group or clipped layer: one member, the
 /// area where its members overlap, when it is a plain group that clips to that
-/// ([`Node::clips_by_overlap`]). As with [`wrap_outline`], it can wrap by a simpler box in a layer
-/// with more overlaps than [`resolve_wrap`] measures.
+/// ([`Node::clips_by_overlap`]), and one for each group in it that does. As with [`wrap_outline`],
+/// it can wrap by a simpler box in a layer with more overlaps than [`resolve_wrap`] measures.
 pub fn clipping_wrap_members(clip: &Arc<Node>) -> Vec<PathData> {
-    match overlapping(std::slice::from_ref(clip)) {
-        Some(clip) => vec![OverlapBudget::new().area(clip).as_ref().clone()],
-        None => wrap_members(clip),
+    if !matches!(clip.kind, NodeKind::Group { clip: true, .. }) && clip.clips_by_overlap() {
+        return vec![OverlapBudget::new().area(clip).as_ref().clone()];
     }
+    members_of(|budget, path, ends| match overlapping(std::slice::from_ref(clip)) {
+        Some(clip) => clip_member_outline(clip, budget, path, ends),
+        None => member_outline(clip, budget, path, ends),
+    })
 }
 
 /// A wrap object where it stands in the document.
@@ -472,8 +529,8 @@ pub fn clipping_wrap_members(clip: &Arc<Node>) -> Vec<PathData> {
 struct Source<'a> {
     node: &'a Node,
     /// The object again when it is the clipping path of the clip group or clipped layer that holds
-    /// it and clips to where its members overlap ([`overlapping`]). Text wraps around that area. The
-    /// same group in another place wraps by the outlines of its members.
+    /// it and it, or a group in it, clips to where its members overlap ([`overlapping`]). Text wraps
+    /// around that area. The same group in another place wraps by the outlines of its members.
     overlap: Option<&'a Arc<Node>>,
     /// How many of the items after this one are in the object: the area type in a group with wrap
     /// options, and the wrap objects there that are above any of it. Type below the group flows
@@ -485,11 +542,11 @@ impl Source<'_> {
     /// The outline in document coordinates and where its members end but the last
     /// ([`WrapShape::member_ends`]).
     fn outline(self, budget: &mut OverlapBudget) -> (PathData, Vec<usize>) {
-        if let Some(clip) = self.overlap {
-            return (budget.area(clip).as_ref().clone(), vec![]);
-        }
         let (mut pd, mut member_ends) = (PathData::default(), vec![]);
-        if wraps_by_members(self.node) {
+        if let Some(clip) = self.overlap {
+            clip_member_outline(clip, budget, &mut pd, &mut member_ends);
+            member_ends.pop();
+        } else if wraps_by_members(self.node) {
             member_outline(self.node, budget, &mut pd, &mut member_ends);
             member_ends.pop();
         } else {
@@ -501,7 +558,7 @@ impl Source<'_> {
     /// The anchors and subpaths of [`Self::outline`], as [`outline_size`] counts them.
     fn size(self, budget: &mut OverlapBudget) -> (usize, usize) {
         match self.overlap {
-            Some(clip) => budget.size(clip),
+            Some(clip) => clip_outline_size(clip, budget),
             None => outline_size(self.node, budget),
         }
     }
@@ -573,19 +630,7 @@ fn outline_size(n: &Node, budget: &mut OverlapBudget) -> (usize, usize) {
             .filter(|c| c.visible)
             .map(|c| outline_size(c, budget))
             .fold((0, 0), |(a, s), (ca, cs)| (a.saturating_add(ca), s.saturating_add(cs))),
-        NodeKind::Group { children, clip: true } => match overlapping(children) {
-            Some(clip) => budget.size(clip),
-            None => n
-                .clipping_path()
-                .into_iter()
-                .flat_map(|c| c.clip_objects())
-                .map(|c| match c.clips_in_part() {
-                    // A rectangle of the box of what clips, as in [`clip_object_outline`].
-                    true => budget.clip_object_box(c).map_or((0, 0), |_| (4, 1)),
-                    false => outline_size(c, budget),
-                })
-                .fold((0, 0), |(a, s), (ca, cs)| (a.saturating_add(ca), s.saturating_add(cs))),
-        },
+        NodeKind::Group { clip: true, .. } => n.clipping_path().map_or((0, 0), |clip| clip_outline_size(clip, budget)),
         // A rectangle of the object's bounds.
         _ => {
             if n.geometric_bounds().is_some() {
@@ -597,10 +642,44 @@ fn outline_size(n: &Node, budget: &mut OverlapBudget) -> (usize, usize) {
     }
 }
 
+/// [`outline_size`] of a clip group with the clipping path `clip`.
+fn clip_outline_size(clip: &Arc<Node>, budget: &mut OverlapBudget) -> (usize, usize) {
+    clip_items(clip)
+        .into_iter()
+        .map(|item| match item {
+            ClipItem::Overlap(clip) => budget.size(clip),
+            // A rectangle of the box of what clips, as in [`clip_object_outline`].
+            ClipItem::Object(c) if c.clips_in_part() => budget.clip_object_box(c).map_or((0, 0), |_| (4, 1)),
+            ClipItem::Object(c) => outline_size(c, budget),
+        })
+        .fold((0, 0), |(a, s), (ca, cs)| (a.saturating_add(ca), s.saturating_add(cs)))
+}
+
 /// The anchors and subpaths of the outline type wraps around when `n` is a wrap object
 /// ([`wrap_outline`]), counted without making it.
 pub fn wrap_outline_units(n: &Node) -> usize {
     outline_units_together([n])
+}
+
+/// How many clipping paths that clip to where their members overlap ([`overlapping`]) object `n` has
+/// where it is in `doc`: itself, when it is the clipping path of a clip group or clipped layer and wraps
+/// by other outlines once it is not ([`overlaps_as_clip`]), and those of the clip groups in it. Type
+/// wraps around that area in place of the members, which [`wrap_outline_units`] counts for `n` itself.
+pub fn overlap_masks_in(doc: &Document, n: &Node) -> usize {
+    let clips = || doc.parent_of(n.id).and_then(|parent| doc.node(parent)?.clipping_path()).is_some_and(|clip| clip.id == n.id);
+    let mut found = usize::from(overlaps_as_clip(n) && clips());
+    n.walk(&mut |c| {
+        if let NodeKind::Group { children, clip: true } = &c.kind {
+            found += usize::from(overlapping(children).is_some());
+        }
+    });
+    found
+}
+
+/// Whether `n`, or a group in it, clips to where its members overlap only while `n` is a clipping path. A
+/// clip group in it keeps its own clipping path when `n` is released.
+fn overlaps_as_clip(n: &Node) -> bool {
+    !matches!(n.kind, NodeKind::Group { clip: true, .. }) && (n.clips_by_overlap() || n.clip_members().any(|c| overlaps_as_clip(c)))
 }
 
 /// [`wrap_outline_units`] of `objects` (bottom first) together. One budget goes to the overlaps of all

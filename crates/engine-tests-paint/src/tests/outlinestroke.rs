@@ -657,6 +657,8 @@ fn expand_keeps_the_failing_pattern_and_expands_the_fill_above_it() {
             craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)),
             Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0),
         );
+        // Few tiles are over no limit, so that only the stroke that cannot be outlined keeps the fill.
+        d.patterns.iter_mut().find(|p| p.name == "Complex stroke").unwrap().tile = Rect::new(0.0, 0.0, 20.0, 20.0);
         d.patterns.push(PatternDef::new("Square", vec![Arc::new(square)]));
         let paint = Paint::Pattern { pattern: "Square".into(), xf: craft_geom::Affine::scale_non_uniform(2.0, 1.0) };
         d.node_mut(rect).unwrap().appearance.items.push(AppearanceItem::Fill(FillLayer::new(paint)));
@@ -666,6 +668,7 @@ fn expand_keeps_the_failing_pattern_and_expands_the_fill_above_it() {
 
     let result = s.execute("object.expand", &json!({"object": false, "fill": true, "stroke": false})).unwrap();
 
+    assert_eq!(result["warningDetails"], json!([crate::cmd::expand::TILE_ART_LEFT]));
     let id = NodeId(result["ids"][0].as_u64().unwrap());
     let mut patterns = vec![];
     s.doc().unwrap().doc.node(id).unwrap().walk(&mut |n| {

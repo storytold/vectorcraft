@@ -929,8 +929,10 @@ impl VectorcraftApp {
         // Type measured before the fonts changed is laid out again once nothing is under way in
         // its document. What it waits for ends with input or a command, each of which brings a
         // frame, so a wait asks for none.
-        if let (_, Some(warning)) = self.session.poll_fonts_with_warning() {
-            self.status(warning);
+        let (_, selection) = self.session.poll_fonts_with_warning();
+        let warnings: Vec<&str> = selection.into_iter().chain(self.session.take_type_wrap_warning()).collect();
+        if !warnings.is_empty() {
+            self.status_with_command_warnings(&warnings);
         }
         // Repeaters whose boundary draws a plug-in effect follow a plug-in installed or removed the
         // same way. One that installs below is followed in the frame it asks for.

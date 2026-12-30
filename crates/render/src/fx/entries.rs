@@ -54,8 +54,8 @@ pub(super) struct Content<'a> {
     /// Whether the content can leave parts of `outline` clear: Feather and Inner Glow then follow
     /// the pixels it draws there.
     pub(super) loose: bool,
-    /// What Rasterize makes its image over: the object's [`drawn_bounds`] as far as the effects
-    /// before it spread them (`None`: `reach`).
+    /// What Rasterize makes its image over and De-Interlace ends its picture at: the object's
+    /// [`drawn_bounds`] as far as the effects before it spread them (`None`: `reach`).
     pub(super) bounds: Option<Rect>,
     /// Where the image of the Rasterize first in these effects is kept for the effects after a
     /// split ([`Renderer::raster_fx`]), which draw this content more than once.
@@ -890,19 +890,26 @@ pub(crate) struct FxGeom {
     pub(super) items: Vec<Option<ItemGeom>>,
     /// Painted bounds, measured when object filters need them, and what they were measured with.
     pub(super) painted_bounds: Option<(PaintedWith, Option<Rect>)>,
+    /// The path with its fills' and strokes' white image boxes and the inputs that determine them.
+    pub(super) row_images: Option<(PaintedWith, Option<RowImages>)>,
 }
+
+/// An outline with its fill rule ([`FxGeom::row_images`]).
+pub(super) type RowImages = Arc<(BezPath, FillRule)>;
 
 impl FxGeom {
     /// Approximate bytes of the geometry, without the node it was made of.
     pub(super) fn bytes(&self) -> usize {
         let items: usize = self.items.iter().flatten().map(|(path, ..)| size_of::<BezPath>() + crate::lru::path_bytes(path)).sum();
         let carried = self.carried.as_deref().map_or(0, crate::lru::node_bytes);
+        let images = self.row_images.as_ref().and_then(|(_, made)| made.as_ref()).map_or(0, |made| crate::lru::path_bytes(&made.0));
         size_of::<Self>()
             + size_of::<BezPath>()
             + crate::lru::path_bytes(&self.g)
             + self.items.len() * size_of::<Option<ItemGeom>>()
             + items
             + carried
+            + images
     }
 }
 
@@ -911,6 +918,10 @@ impl FxGeom {
 pub(super) struct PaintedWith {
     /// The document's raster resolution, as bits.
     pub(super) ppi: u64,
+    /// Whether dashed lines are drawn as solid lines ([`Frame::stroke`]).
+    ///
+    /// [`Frame::stroke`]: crate::frame::Frame::stroke
+    pub(super) solid_dashes: bool,
     /// For a path with a brushed stroke, what its brush art is made from and shows, as
     /// [`Renderer::brush_area`] compares them: the inputs of its rasters, whether strokes are trimmed
     /// of their lobes, and the revision of the placed files read.

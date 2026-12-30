@@ -269,8 +269,7 @@ pub fn drawn_box(cx: &Context, n: &Node) -> Option<Rect> {
     if n.clips() || has_look(n) {
         let own = vectorcraft_render::drawn_bounds_with(&cx.symbols, n);
         let clip = n.clipping_path().filter(|clip| moves_clip(clip));
-        let region = clip.and_then(|clip| vectorcraft_render::effects::clip_outline(clip));
-        let region = region.filter(|(path, _)| !path.elements().is_empty()).map(|(path, _)| path.bounding_box());
+        let region = clip.and_then(|clip| vectorcraft_render::effects::preview::clip_region_box(clip));
         // The box of an unpainted live object covers all that its effects can reach.
         let painted = clip.filter(|clip| vectorcraft_render::effects::clip_paints(clip));
         let paint = painted.and_then(|clip| vectorcraft_render::drawn_bounds_with(&cx.symbols, clip));
@@ -388,9 +387,12 @@ pub fn needless_clip_group(cx: &Context, n: &Node) -> Option<Vec<Node>> {
         return None;
     }
     let clip_box = match &evaluated {
-        Some(Some((bp, _))) => bp.bounding_box(),
+        Some(Some((bp, _))) => match craft_geom::path::drawn_curve_bounds(bp, false) {
+            Some(b) => b,
+            None => return Some(vec![]),
+        },
         Some(None) => return Some(vec![]),
-        None if !clip.has_clip_shapes() => return Some(vec![]),
+        None if !clip.has_clip_shapes() || has_no_segments(clip) => return Some(vec![]),
         None => clip.clip_box(Some(&cx.symbols))?,
     };
     // Each object's own box, and that of what its live effects draw.
@@ -402,6 +404,18 @@ pub fn needless_clip_group(cx: &Context, n: &Node) -> Option<Vec<Node>> {
         return None;
     }
     Some(if whole { art.map(|a| (**a).clone()).collect() } else { vec![] })
+}
+
+/// Is `n` a path without segments, as a lone anchor is, or a compound path, group or layer of such
+/// paths? It clips to nothing, though its box holds the points of its anchors.
+fn has_no_segments(n: &Node) -> bool {
+    match &n.kind {
+        NodeKind::Path { path, .. } => path.subpaths.iter().all(|sp| sp.segment_count() == 0),
+        NodeKind::Compound { children, .. } | NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+            children.iter().all(|c| has_no_segments(c))
+        }
+        _ => false,
+    }
 }
 
 /// Is `n` a path drawing a square-to-the-page rectangle: four corners on its bounds, no curves?

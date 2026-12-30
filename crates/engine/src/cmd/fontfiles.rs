@@ -68,7 +68,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Add Font Files",
             [],
             None,
-            "{files: [paths the last text.findFontFiles search found] (1 to 1000)} copy the font files into VectorCraft's own Fonts folder (next to the preferences; the desktop app and vectorcraft-cli read it), never replacing a file there: the names Name.otf, Name 2.otf … Name 99.otf are tried in turn until one is free, which gets the copy, or is a file with the same contents, which is kept; then scan the fonts again, as text.rescanFonts does, and type set in them redraws. Only regular .ttf, .otf, .ttc, .otc, .woff and .woff2 files and suitcase fonts (with their resource fork) are copied, at most 256 MB a file and 1 GB in all; any other file is skipped. Add only fonts you own or are licensed to install. With automation read roots, folder is null when the Fonts folder is outside them, and a to or file path outside them is given as its file name; none on the web → {folder, copied: [{from, to}], kept: [{from, to}], skipped: [{file, reason}], families?, faces?, warning? (as text.rescanFonts reports)}",
+            "{files: [paths the last text.findFontFiles search found] (1 to 1000)} copy the font files into VectorCraft's own Fonts folder (next to the preferences; the desktop app and vectorcraft-cli read it), never replacing a file there: the names Name.otf, Name 2.otf … Name 99.otf are tried in turn until one is free, which gets the copy, or is a file with the same contents, which is kept; then scan the fonts again, as text.rescanFonts does, and type set in them redraws. Only regular .ttf, .otf, .ttc, .otc, .woff and .woff2 files and suitcase fonts (with their resource fork) are copied, at most 256 MB a file and 1 GB in all; any other file is skipped. Add only fonts you own or are licensed to install. With automation read roots, folder is null when the Fonts folder is outside them, and a to or file path outside them is given as its file name; none on the web → {folder, copied: [{from, to}], kept: [{from, to}], skipped: [{file, reason}], families?, faces?, warning?, warningDetails? (as text.rescanFonts reports)}",
             always,
             add
         ),
@@ -441,12 +441,15 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     Ok(out)
 }
 
-/// Include the font scan's counts and any selection warning in the report of a command that added or removed fonts.
+/// Include the font scan's counts and reflow warnings in the report of a command that adds or removes fonts.
 pub(crate) fn include_rescan_result(out: &mut Value, r: &Value) {
     out["families"] = r["families"].clone();
     out["faces"] = r["faces"].clone();
     if let Some(warning) = r["warning"].as_str().filter(|w| !w.is_empty()) {
         out["warning"] = json!(warning);
+    }
+    if let Some(details) = r.get("warningDetails") {
+        out["warningDetails"] = details.clone();
     }
 }
 
@@ -466,6 +469,13 @@ fn add_font_files_includes_the_rescan_warning_in_the_copy_report() {
     for key in ["folder", "copied", "kept", "skipped"] {
         assert_eq!(out[key], report[key]);
     }
+    let details = [warning, crate::cmd::textwrap::KEPT_SHAPES];
+    let mut scan = json!({"families": 5, "faces": 8});
+    super::fonts::include_reflow_warnings(&mut scan, &details);
+    include_rescan_result(&mut out, &scan);
+    assert_eq!(out["warning"], details.join("; "));
+    assert_eq!(out["warningDetails"], json!(details));
+
     for scan in [json!({"families": 5, "faces": 8}), json!({"families": 5, "faces": 8, "warning": ""})] {
         let mut out = report.clone();
         include_rescan_result(&mut out, &scan);
