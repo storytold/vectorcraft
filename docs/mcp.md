@@ -14846,9 +14846,14 @@ flattens take from the shared limit from back to front, each with the live clipp
 first that no longer fits. The live clipping paths of the clip groups and clipping layers around those objects come
 after all of them. Art that cannot show takes from a second limit of the same size instead, and so do the live clipping
 paths in it and those only around it: art at 0% opacity that knocks nothing out and, in EPS, PDF and print output, an
-object or a clip group in it that lies outside the exported area. Art that only a clipping path around it hides takes
-from the first limit. The live clipping path of a group or layer that shows no other art takes from the second limit and
-does not make the command fail; one that does not fit keeps its type when the command keeps the object that holds it. A
+object or a clip group in it that lies outside the exported area. A symbol instance, placed file, type object with inline
+graphics, blend, envelope or repeat inside an object takes from the second limit too when it lies outside the exported
+area or a clipping path around it hides it by its bounding box, unless a group or layer around it has a fill or stroke of
+its own or an effect that does more than change colors or move the art, or it is in a blend, envelope or repeat. A
+clipping path that holds a blend, envelope or repeat does not count here. The pattern tiles of a placed file take from
+the second limit when the file does not show or no art in it, hidden art included, uses them. The live clipping
+path of a group or layer that shows no other art takes from the second limit and does not make the command
+fail; one that does not fit keeps its type when the command keeps the object that holds it. A
 hidden one takes nothing when all the other art there is hidden too. Neither rule applies when a fill or stroke of that
 group or layer, or of one around it, paints its region. The symbol art in the opacity masks of a placed
 file counts too, and so do the art of the blends, envelopes and repeats there that hold symbols or geometry effects and
@@ -24302,7 +24307,8 @@ Colorized grayscale and 1-bit images use their process or spot ink; the flattene
 PostScript has no transparency: it is flattened first with `flattenerPreset` (`high`, `medium` (default), `low` or a
 saved preset, see `flattener.presets.list`) and `flattener: {…}` options over it (the preset fields of
 `object.flattenTransparency`). An image with partly transparent pixels, and at Level 2 one with fully clear pixels, is
-flattened with the art under it, but a grayscale image colorized with a solid color keeps its ink, as above. With
+flattened with the art under it, and so is a 3D object in Rendered mode whose image has such pixels, but a grayscale
+image colorized with a solid color keeps its ink, as above. With
 nothing under it, an image keeps its own pixels over white, unless it has effects, opacity, a blending mode or an
 opacity mask. A pattern fill whose tile holds such an image is expanded into its tiles first, within the limits of
 `object.expand`. A fill that Expand keeps, such as a scaled one whose tile also holds a symbol instance, stays a pattern

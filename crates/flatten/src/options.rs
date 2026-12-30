@@ -9,7 +9,8 @@ use super::analysis::{draws_image, reach};
 use super::apply::hidden_keys_draw;
 use super::presets::{FlattenerPreset, saved_preset};
 use super::{
-    BTreeSet, Color, ColorMode, Deserialize, Document, ImageBlob, Node, NodeId, NodeKind, Paint, Rect, Result, Serialize, Value, effects, json,
+    BTreeSet, Color, ColorMode, Deserialize, Document, ImageBlob, ImageObject, Node, NodeId, NodeKind, Paint, Rect, Result, Serialize, Value,
+    effects, json,
 };
 
 /// The images whose see-through pixels a file without transparency writes over white
@@ -48,7 +49,18 @@ impl OverWhite {
         }
     }
 
-    fn look_at(&mut self, key: &str, blob: &ImageBlob) {
+    /// Whether the image of `key` was looked at.
+    pub(super) fn looked_at(&self, key: &str) -> bool {
+        self.checked.contains(key)
+    }
+
+    /// The same file, with no image looked at yet.
+    pub(super) fn unlooked(&self) -> Self {
+        Self { masks_clear: self.masks_clear, ..Self::default() }
+    }
+
+    /// Looks at the image `blob` of `key`.
+    pub(super) fn look_at(&mut self, key: &str, blob: &ImageBlob) {
         self.checked.insert(key.to_owned());
         let whitened = if self.masks_clear { ImageBlob::has_partial_transparency } else { ImageBlob::has_transparency };
         if blob.mime != "image/jpeg" && whitened(blob) {
@@ -463,6 +475,11 @@ impl FlattenOptions {
         }
         let draws = |n: &Node| keys.is_some_and(|keys| draws_image(n, keys)) || over_white.is_some_and(|w| w.drawn_by(n));
         draws(n) || hidden_keys_draw(n, &draws)
+    }
+
+    /// Whether the pixels that image `im` holds itself were looked at for [`Self::over_white`].
+    pub fn knows_made_pixels(&self, im: &ImageObject) -> bool {
+        im.pixels.is_some() && self.over_white.as_ref().is_some_and(|w| w.looked_at(&im.key))
     }
 
     /// Whether the file writes fully clear pixels white too ([`Self::over_white`]).

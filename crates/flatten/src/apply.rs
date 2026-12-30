@@ -43,6 +43,7 @@ use super::{
     ImageObject, Inks, Knockout, MAX_PIXELS, Node, NodeId, NodeKind, Paint, PathData, Rect, Result, Swatch, composite, effects, isolated_doc, leaves,
     node_path, planes_cmyk, po, separate, shape_node, shapes, try_outline_strokes_with_retry, unique_key,
 };
+use crate::outline::KeptBrushes;
 use crate::own_paint::{PAINTED_OVER, PaintScope, before_targets, changes_shapes};
 use crate::spots::{self, FlattenedSpots};
 use crate::wraps::{carry_wrap, clear_wraps, holds_objects, is_wrap_object, on_copy, pieces_keep, shared_by_wrap_objects, wrapped_units};
@@ -724,6 +725,7 @@ fn plan_keeping(
     preserve_source_order: bool,
 ) -> Result<(Plan, Vec<(NodeId, Rect)>)> {
     let _source_fonts = vectorcraft_doc::placed_document::PlacedCompositeFonts::enter(!src.composite_fonts.is_empty());
+    let _brushes = KeptBrushes::join(false);
     let tmp = isolated_roots(src, roots);
     let tmp = tmp.with_open_fills_hidden();
     let mut tmp = crate::plates::with_brush_art(&tmp).into_owned();
@@ -2849,7 +2851,8 @@ fn clip_area_bounds(clip: &Node) -> Option<Rect> {
 /// counts is over other art, neither over `under`, where the art below `n` paints, nor over art in
 /// `n`. `shown`: the bounds of the clipping paths around `n`. Where `n` paints inside them is added
 /// to `under`. `false` too for art whose paint isn't followed here and for images of neither `src`
-/// nor its placed documents, which stand for effects.
+/// nor its placed documents, which stand for effects, unless they hold pixels of their own that `o`
+/// knows ([`FlattenOptions::knows_made_pixels`]).
 fn images_over_paper(n: &Node, src: &Document, o: &FlattenOptions, shown: Rect, under: &mut Vec<Rect>) -> bool {
     if !n.visible || n.is_guide() {
         return true;
@@ -2870,7 +2873,8 @@ fn images_over_paper(n: &Node, src: &Document, o: &FlattenOptions, shown: Rect, 
             let Some(b) = painted(n).map(|b| b.intersect(shown)) else { return true };
             let covers = |u: &Rect| u.x1.min(b.x1) - u.x0.max(b.x0) > 1e-6 && u.y1.min(b.y1) - u.y0.max(b.y0) > 1e-6;
             let placed = im.key.starts_with(vectorcraft_doc::placed_document::RESOURCE_PREFIX);
-            let clear = (placed || src.images.contains_key(&im.key)) && !(o.draws_see_through_image(n) && under.iter().any(covers));
+            let known = placed || src.images.contains_key(&im.key) || o.knows_made_pixels(im);
+            let clear = known && !(o.draws_see_through_image(n) && under.iter().any(covers));
             under.push(b);
             clear
         }
@@ -4772,6 +4776,7 @@ pub fn expand_tiles_noting(doc: &Document, o: &FlattenOptions) -> Result<Option<
     let layers: Vec<NodeId> = shown.map(|l| l.id).collect();
     let (mut changed, mut tiles) = (0, HashSet::new());
     let budget = vectorcraft_doc::live::max_generated();
+    let _brushes = KeptBrushes::join(true);
     for id in layers {
         changed += on_copy(|| crate::expand::expand_transparent_image_patterns_noting(&mut d, id, keys, &colorize, budget, &mut tiles))?;
     }
@@ -5456,6 +5461,7 @@ pub fn brush_art_shows_transparency(doc: &Document, o: &FlattenOptions) -> bool 
 
 /// Whether the art of the layers of `doc`, as it is painted, has transparency that `o` flattens.
 fn inspected_art_shows_transparency(doc: Document, o: &FlattenOptions) -> bool {
+    let _brushes = KeptBrushes::join(true);
     let layers = doc.layers.clone();
     layers_show_transparency(&mut Scratch::new(doc, o.clone()), &layers)
 }
@@ -10296,6 +10302,85 @@ mod tests {
             let flattened: Vec<_> = plan.flat.iter().map(|f| f.roots.clone()).collect();
             assert_eq!(flattened, if counts { vec![roots.to_vec()] } else { vec![] }, "{what}");
         }
+    }
+
+    /// Where the file writes see-through pixels over white, a 3D object in Rendered mode is flattened with
+    /// the path below it for those pixels of its image. Over bare paper, or with a white background, it
+    /// stays.
+    #[test]
+    fn flatten_counts_the_pixels_of_a_rendered_3d_object_that_a_file_writes_over_white() {
+        use crate::options::OverWhite;
+
+        for (background, covers, flattens) in [("transparent", true, true), ("transparent", false, false), ("white", true, false)] {
+            let mut d = Document::new(200.0, 200.0);
+            let filled = |d: &mut Document, r: Rect, color| {
+                Node::path(d.alloc_id(), shapes::rectangle(r), Appearance::basic(Paint::solid(color), Paint::None, 0.0))
+            };
+            let mut solid = filled(&mut d, Rect::new(50.0, 50.0, 100.0, 100.0), Color::rgb(0.0, 0.3, 0.9));
+            let render = json!({"mode": "rendered", "quality": "low", "background": background});
+            let params = json!({"depth": 60, "position": "isometricTop", "render": render});
+            solid.appearance.effects.push(vectorcraft_doc::Effect { id: "threeD.extrude".into(), params, visible: true });
+            let mut art = vec![solid];
+            if covers {
+                art.insert(0, filled(&mut d, Rect::new(0.0, 0.0, 200.0, 200.0), Color::rgb(0.9, 0.2, 0.1)));
+            }
+            let roots: Vec<NodeId> = art.iter().map(|n| n.id).collect();
+            let layer = d.layers[0].id;
+            for (i, n) in art.into_iter().enumerate() {
+                d.insert(Some(layer), i, n).unwrap();
+            }
+            let o = FlattenOptions { over_white: Some(OverWhite::of(&d, false).unwrap()), ..Default::default() };
+
+            let plan = plan(&d, &roots, &o, false, None).unwrap();
+
+            let flattened: Vec<_> = plan.flat.iter().map(|f| f.roots.clone()).collect();
+            assert_eq!(flattened, if flattens { vec![roots] } else { vec![] }, "{background} background, over a path {covers}");
+        }
+    }
+
+    /// The strokes of a placed file read its brush once for a whole plan, however many of them use it.
+    #[test]
+    fn a_plan_reads_the_brush_of_a_placed_file_once_for_all_its_strokes() {
+        use crate::outline::FILE_BRUSH_READS;
+        use vectorcraft_doc::{LinkInfo, PlacedDocument};
+
+        let reads_for = |strokes: usize| {
+            let mut source = Document::new(100.0, 20.0);
+            let mut pen = vectorcraft_brush::library(&source).into_iter().find(|b| b.name == "3 pt. Round").unwrap();
+            pen.name = "Pen".into();
+            vectorcraft_brush::store(&mut source, &[pen]);
+            let art = (0..strokes).map(|_| {
+                let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+                look.stroke_mut().unwrap().brush = Some("Pen".into());
+                Arc::new(Node::path(source.alloc_id(), shapes::line((10.0, 10.0).into(), (90.0, 10.0).into()), look))
+            });
+            let art = Node::group(NodeId(0), art.collect());
+            let placed = PlacedDocument {
+                link: LinkInfo::new("strokes.vectorcraft"),
+                key: format!("plan-brush-reads-{strokes}"),
+                bounding: false,
+                page_box: Default::default(),
+                width: 100.0,
+                height: 20.0,
+                xf: Default::default(),
+                placement: Default::default(),
+            };
+            let mut d = Document::new(100.0, 20.0);
+            let blob = ImageBlob::new("application/json", placed.key.as_bytes().to_vec());
+            vectorcraft_doc::placed_document::prime(&placed, blob.bytes.clone(), (source, art, Rect::new(0.0, 0.0, 100.0, 20.0)));
+            d.images.insert(placed.key.clone(), blob);
+            let node = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)));
+            let id = node.id;
+            d.insert(Some(d.layers[0].id), 0, node).unwrap();
+            FILE_BRUSH_READS.with(|count| count.set(0));
+            plan(&d, &[id], &FlattenOptions::default(), false, None).unwrap();
+            FILE_BRUSH_READS.with(Cell::get)
+        };
+
+        let (few, many) = (reads_for(2), reads_for(6));
+
+        assert!(few > 0, "the plan draws the strokes with the file's brush");
+        assert_eq!(many, few);
     }
 
     /// A layer whose clipping path paints a 3D object in Rendered mode is flattened for the see-through
