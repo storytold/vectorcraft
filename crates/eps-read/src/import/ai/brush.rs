@@ -41,10 +41,9 @@
 //! - A Scatter, Art or Pattern brush's parameters are fields split by `/`: a number, the art's
 //!   section names (one for Scatter, five for Art and Pattern, empty where there is none, each
 //!   after a space for Art and Pattern), more fields, and last 15 numbers. Older files write
-//!   brushes with first number 1, one field fewer before the numbers and 8 numbers; an Art brush
-//!   with 8 numbers, whatever its first number, is read from its art's name alone (its numbers
-//!   aren't known, so it keeps the defaults and its paths their drawn look). A Pattern brush needs
-//!   only its first 3 numbers (its scale is the third).
+//!   brushes with first number 1, one field fewer before the numbers and 8 numbers, which for an
+//!   Art brush are the first 8 of the 15 ([`older_art_numbers`]). A Pattern brush needs only its
+//!   first 3 numbers (its scale is the third).
 //!   - Scatter: the size (2, 3), spacing (5, 6) and scatter (8, 9) as (low, high) factors of the
 //!     art, the rotation in degrees (11, 12), how each varies (4, 7, 10, 13) and whether the
 //!     rotation follows the path (14), and the colorization (1). Number 15 is 0 in most files, and
@@ -219,7 +218,7 @@ pub(super) enum DraftKind {
         brush: ArtBrush,
         art: String,
         settings: Option<ArtSettings>,
-        /// Whether the colorization was read. True for the older form.
+        /// Whether the colorization was read.
         color_read: bool,
     },
     /// The five art sections the brush names, in its order ([`PatternTiles`]), its scale (%) and its
@@ -1322,10 +1321,13 @@ fn key_color(fields: &[&str], slots: usize) -> Option<Color> {
     }
 }
 
-/// The older form's 8 numbers for an Art brush with the settings of [`ArtBrush::default`], if they are
-/// in the order of the newer form's first 8: Tints, a width of 100%, a `Spacing` of 0, an `Adjustment`
-/// of 1, no flip and no Scale Proportionately. A brush with other numbers is noted.
-const OLD_ART_DEFAULTS: [f64; 8] = [1.0, 1.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0];
+/// The newer form's 15 numbers for an Art brush with the older form's 8, `n`, which are the first 8: a
+/// width that doesn't follow the pen, no guides and a `FoldAdjustment` of 1, as an art style without
+/// those entries has them. `None` for another count.
+fn older_art_numbers(n: &[f64]) -> Option<[f64; 15]> {
+    let [first, color, width, spacing, adjustment, along, across, proportional] = *<&[f64; 8]>::try_from(n).ok()?;
+    Some([first, color, width, spacing, adjustment, along, across, proportional, width, width, 0.0, 0.0, 0.0, 0.0, 1.0])
+}
 
 /// Builds an Art brush with its resolved colorization if [`art_options`] reads the other settings.
 fn art_definition(s: &ArtSettings, colorization: Colorization) -> Option<ArtBrush> {
@@ -1485,24 +1487,19 @@ pub(super) fn parse_tool_object(kind: Tool, name: &str, params: &str) -> Result<
                     (kind, all_read && first_known(&fields) && fields.len() <= slots + 3)
                 }
                 Tool::Art => {
-                    // The older form's 8 numbers aren't known: its brush keeps the defaults and its
-                    // paths their drawn look. The count tells the form, not the first number.
-                    // Any other count isn't a form this reads. Settings that aren't read keep the
-                    // defaults but the colorization, and their paths their drawn look.
-                    let (brush, settings, color_read, all_read) = if let Ok(&[first, ref settings @ ..]) = <&[f64; 15]>::try_from(n.as_slice()) {
-                        let color = brush_colorization(settings[0], key);
-                        let colorization = color.unwrap_or(Colorization::None);
-                        let (brush, settings) = match art_definition(settings, colorization).filter(|_| first == 1.0) {
-                            Some(brush) => (brush, Some(*settings)),
-                            None => (ArtBrush { colorization, ..ArtBrush::default() }, None),
-                        };
-                        (brush, settings, color.is_some(), settings.is_some())
-                    } else if n.len() == 8 {
-                        (ArtBrush::default(), None, true, n == OLD_ART_DEFAULTS)
-                    } else {
-                        return Err(BrushError::Values);
+                    // The count tells the form: 15 numbers, or the older form's 8. Any other count isn't a
+                    // form this reads. Settings that aren't read keep the defaults but the
+                    // colorization, and their paths their drawn look.
+                    let numbers = <[f64; 15]>::try_from(n.as_slice()).ok().or_else(|| older_art_numbers(&n));
+                    let [first, settings @ ..] = numbers.ok_or(BrushError::Values)?;
+                    let color = brush_colorization(settings[0], key);
+                    let colorization = color.unwrap_or(Colorization::None);
+                    let (brush, settings) = match art_definition(&settings, colorization).filter(|_| first == 1.0) {
+                        Some(brush) => (brush, Some(settings)),
+                        None => (ArtBrush { colorization, ..ArtBrush::default() }, None),
                     };
-                    (DraftKind::Art { brush, art: art()?, settings, color_read }, all_read && art_fields_read(&fields, slots, &tiles))
+                    let all_read = settings.is_some() && art_fields_read(&fields, slots, &tiles);
+                    (DraftKind::Art { brush, art: art()?, settings, color_read: color.is_some() }, all_read)
                 }
                 _ => {
                     let [_, p2, p3, ..] = n.as_slice() else { return Err(BrushError::Values) };

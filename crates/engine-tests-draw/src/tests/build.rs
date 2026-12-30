@@ -1053,6 +1053,71 @@ fn shape_builder_applies_a_merge_before_what_comes_next() {
     }
 }
 
+/// A leave during a queued drag keeps the swatches. A leave after release clears them while
+/// the replayed release's merge is pending, even with a key still queued. A move restores them.
+#[test]
+fn shape_builder_pointer_leaves_after_a_drag_held_for_a_merge() {
+    type Leave = fn(&mut Session, ViewInfo);
+    let cases: [(Option<Leave>, bool, bool); 5] = [
+        (None, false, false),
+        (Some(Session::pointer_left), false, false),
+        (Some(Session::pointer_left), true, false),
+        (Some(Session::pointer_left), false, true),
+        (Some(Session::tool_hover_ended), false, false),
+    ];
+    let v = ViewInfo::default();
+    let chips = |s: &mut Session| s.overlays(v).iter().filter(|o| matches!(o, vectorcraft_tools::Overlay::Swatch { .. })).count();
+    for (leave, returns, arrow) in cases {
+        let mut s = session();
+        s.select_tool("shapeBuilder", v).unwrap();
+        let values = json!({"pickColorFrom": "swatches", "cursorSwatchPreview": true});
+        s.set_tool_option_cmd(&json!({"tool": "shapeBuilder", "values": values})).unwrap();
+        square_row(&mut s);
+        click_row(&mut s, v);
+        let drag_start = s.input_count();
+        for (kind, x) in [(PointerKind::Down, 75.0), (PointerKind::Drag, 95.0)] {
+            s.pointer(&PointerEvent::new(kind, x, 10.0), v).unwrap();
+        }
+        assert!(chips(&mut s) > 0, "the hover before the merge");
+        let release = s.input_count();
+        if leave.is_none() {
+            s.pointer_left(v);
+            assert!(chips(&mut s) > 0, "a leave during a queued drag keeps the hover");
+            assert_eq!(s.input_count(), release, "the leave is ignored");
+        }
+        s.pointer(&PointerEvent::new(PointerKind::Up, 95.0, 10.0), v).unwrap();
+        let after_release = s.input_count();
+        if arrow {
+            s.tool_key(ToolKey::Right, Mods::default(), v).unwrap();
+        }
+        let before_leave = s.input_count();
+        if let Some(leave) = leave {
+            leave(&mut s, v);
+            assert_eq!(chips(&mut s), 0);
+            assert_eq!(s.input_count(), before_leave, "leaving adds no input");
+            assert!(s.input_applied(before_leave, s.input_count()), "leaving is immediate");
+        }
+        if returns {
+            s.pointer(&PointerEvent::new(PointerKind::Move, 135.0, 10.0), v).unwrap();
+        } else if leave.is_some() {
+            s.tool_poll(v, true).unwrap(); // Apply the first merge.
+            assert!(!s.input_applied(drag_start, release), "the drag is still queued");
+            s.tool_poll(v, true).unwrap(); // Replay the drag and release.
+            assert!(s.input_applied(drag_start, release), "the drag replayed");
+            assert!(!s.input_applied(release, after_release), "the release's edit is pending");
+            if arrow {
+                assert!(!s.input_applied(after_release, before_leave), "the arrow key is still queued");
+            }
+            assert_eq!(chips(&mut s), 0, "the hover clears while the edit is pending, arrow queued: {arrow}");
+        }
+        while s.tool_waiting() {
+            s.tool_poll(v, true).unwrap();
+        }
+        assert!(s.input_applied(drag_start, s.input_count()));
+        assert_eq!(chips(&mut s) > 0, leave.is_none() || returns, "leaves: {}, returns: {returns}", leave.is_some());
+    }
+}
+
 /// Gestures and arrow keys that come while a merge is computed on another thread are held and
 /// made after it, in order: the document is the one they make one after the other, and the
 /// events count as made once they are and the merge they start is applied.
@@ -11083,6 +11148,9 @@ fn image_trace_presets_import_checks_the_whole_file_first() {
     assert!(s.execute("imageTrace.presets.import", &json!({"data": data, "replace": "yes"})).is_err());
     let saved = s.prefs.trace_presets.clone();
     let revision = s.trace_presets_revision();
+    let exported = s.execute("imageTrace.presets.export", &json!({})).unwrap();
+    let exported: Value = serde_json::from_str(exported["data"].as_str().unwrap()).unwrap();
+    let version = exported["version"].as_u64().unwrap();
     let bad_files = [
         (file(json!([{"name": "New One", "params": {}}, {"name": "[Default]", "params": {}}])), "built-in preset"),
         (file(json!([{"name": "custom", "params": {}}])), "built-in preset"),
@@ -11091,7 +11159,7 @@ fn image_trace_presets_import_checks_the_whole_file_first() {
         (file(json!([{"name": "No Params"}])), "has no `params`"),
         (file(json!([{"name": "Neither", "params": {"fills": false, "strokes": false}}])), "Create needs fills"),
         (file(json!([{"name": "Typo", "params": {"nosie": 3}}])), "nosie"),
-        (json!({"format": "vctracepresets", "version": 2, "presets": []}).to_string(), "newer"),
+        (json!({"format": "vctracepresets", "version": version + 1, "presets": []}).to_string(), "newer"),
         (json!({"format": "vcflattener", "version": 1, "presets": []}).to_string(), "not a tracing presets file"),
         ("{".to_string(), "not a tracing presets file"),
         (file(Value::Array(vec![json!({"name": "x", "params": {}}); 1001])), "more than 1000"),

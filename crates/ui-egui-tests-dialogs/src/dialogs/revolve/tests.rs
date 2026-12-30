@@ -175,6 +175,7 @@ fn map_arts_line_about_symbols_fits_a_narrow_window_and_a_larger_ui_scale() {
             h.set("__page", json!("mapArt"));
             let case = format!("{effect} in {window:?} at {scale}");
             let dialogs = h.fixture.by_role(craft::ui::contract::Role::DIALOG);
+            assert_eq!(dialogs.len(), 1, "{case}: one dialog is open");
             let line = h.fixture.texts().iter().find(|t| t.text == NO_SYMBOLS).unwrap_or_else(|| panic!("{case}: the line shows"));
             assert!(!line.elided, "{case}: the line is whole");
             assert!(line.clip.expand(0.5).contains_rect(line.rect), "{case}: the line {:?} is not clipped by {:?}", line.rect, line.clip);

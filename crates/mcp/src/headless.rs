@@ -11,7 +11,7 @@ use vectorcraft_engine::cmd::rasterfx::{checking_type_edges, png_export_render_o
 use vectorcraft_engine::file_access::{self, AutomationRoots};
 use vectorcraft_engine::{Session, UiRequest, ViewInfo};
 use vectorcraft_render::Renderer;
-use vectorcraft_tools::{Mods, PointerEvent, PointerKind, TOOL_GROUPS, ToolKey};
+use vectorcraft_tools::{Mods, PointerEvent, TOOL_GROUPS, ToolKey};
 
 use crate::backend::Backend;
 
@@ -95,20 +95,8 @@ fn opt_text(p: &Value, k: &str) -> Result<Option<String>, String> {
 }
 
 /// A pointer packet's `mods`: none when omitted or null, else an object of booleans.
-fn packet_mods(p: &Value) -> Result<Option<Mods>, String> {
+pub(crate) fn packet_mods(p: &Value) -> Result<Option<Mods>, String> {
     opt(p, "mods", |m| m.as_object().and_then(|_| serde_json::from_value(m.clone()).ok()), "an object of true or false values")
-}
-
-pub(crate) fn pointer_kind(k: &str) -> Option<PointerKind> {
-    Some(match k {
-        "down" => PointerKind::Down,
-        "drag" => PointerKind::Drag,
-        "up" => PointerKind::Up,
-        "move" => PointerKind::Move,
-        "doubleclick" | "dblclick" => PointerKind::DoubleClick,
-        "tripleclick" => PointerKind::TripleClick,
-        _ => return None,
-    })
 }
 
 fn tool_key(name: &str) -> Option<ToolKey> {
@@ -285,18 +273,22 @@ impl Headless {
             .zip(held)
             .map(|(e, backquote)| {
                 let mods = packet_mods(e)?.unwrap_or(base);
-                let kind = s(e, "kind").unwrap_or("");
-                let kind = pointer_kind(kind).ok_or_else(|| format!("unknown pointer kind `{kind}` (down|drag|up|move|doubleclick|tripleclick)"))?;
-                PointerEvent::json_check(e)?;
+                let step = PointerEvent::json_step(e)?;
                 if s(e, "space") == Some("screen") {
                     return Err("screen-space pointer events need the desktop app; use document coordinates".to_string());
                 }
-                Ok((e, kind, PointerEvent::json_position(e)?, mods, backquote))
+                Ok((e, step, mods, backquote))
             })
             .collect::<Result<Vec<_>, String>>()?;
-        self.ensure_document();
+        if read.iter().any(|(_, step, _, _)| step.is_some()) {
+            self.ensure_document();
+        }
         let mut requests = vec![];
-        for (e, kind, pos, mods, backquote) in read {
+        for (e, step, mods, backquote) in read {
+            let Some((kind, pos)) = step else {
+                self.session.pointer_left(self.view);
+                continue;
+            };
             let ev = PointerEvent { kind, pos, mods, backquote, pressure: PointerEvent::json_pressure(e), pen: PointerEvent::json_pen(e) };
             let reqs = self.session.pointer(&ev, self.view).map_err(|e| e.to_string())?;
             self.apply_ui_requests(reqs, &mut requests)?;

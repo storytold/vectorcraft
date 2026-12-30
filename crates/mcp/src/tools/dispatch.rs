@@ -4,9 +4,11 @@ use super::handlers::{
     screenshot, select_ids, transform,
 };
 use super::{ARTBOARD_PARAMS, Backend, Map, ToolResult, Value, json, writable_format};
+use crate::headless::packet_mods;
 use vectorcraft_doc::resample::{Resample, fitted};
 use vectorcraft_engine::cmd::fileio::check_acknowledge_loss;
 use vectorcraft_engine::cmd::filter_command_catalog;
+use vectorcraft_tools::PointerEvent;
 
 /// The `menu` argument of the command listings.
 pub(super) const MENU_FILTER: &str =
@@ -104,22 +106,17 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
         "pointer_gesture" => {
             let events = a.get("events").and_then(Value::as_array).filter(|e| !e.is_empty()).ok_or("`events` must be a non-empty array")?;
             for (i, e) in events.iter().enumerate() {
-                let kind = e.get("kind").and_then(Value::as_str).unwrap_or("");
-                if crate::headless::pointer_kind(kind).is_none() {
-                    return Err(format!("event {i}: unknown kind `{kind}` (down, drag, up, move, doubleclick, tripleclick)"));
+                PointerEvent::json_step(e).map_err(|error| format!("event {i}: {error}"))?;
+                if e.get("space").and_then(Value::as_str) == Some("screen") {
+                    return Err(format!("event {i}: `pointer_gesture` requires document coordinates"));
                 }
-                if !e.get("x").is_some_and(Value::is_number) || !e.get("y").is_some_and(Value::is_number) {
-                    return Err(format!("event {i}: numeric `x` and `y` required"));
-                }
+                packet_mods(e).map_err(|error| format!("event {i}: {error}"))?;
                 if e.get("backquote").is_some_and(|v| !v.is_boolean()) {
                     return Err(format!("event {i}: `backquote` must be a boolean"));
                 }
             }
             if a.get("backquote").is_some_and(|v| !v.is_boolean()) {
                 return Err("`backquote` must be a boolean".into());
-            }
-            if let Some(t) = a.get("tool").and_then(Value::as_str) {
-                b.call("ui.tool.select", json!({"tool": t}))?;
             }
             let events: Vec<Value> = events
                 .iter()
@@ -135,6 +132,10 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Args) -> Result<ToolResult, Str
             }
             if let Some(backquote) = a.get("backquote") {
                 p["backquote"] = backquote.clone();
+            }
+            packet_mods(&p)?;
+            if let Some(t) = a.get("tool").and_then(Value::as_str) {
+                b.call("ui.tool.select", json!({"tool": t}))?;
             }
             j(b.call("ui.pointer", p)?)
         }

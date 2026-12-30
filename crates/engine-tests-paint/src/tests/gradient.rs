@@ -877,7 +877,7 @@ fn marked_gradient(kind: GradientKind, x: f64, count: usize) -> Paint {
     Paint::Gradient(Box::new(g))
 }
 
-fn wrap_in_graph_design(doc: &mut vectorcraft_doc::Document, id: NodeId) -> NodeId {
+pub(super) fn wrap_in_graph_design(doc: &mut vectorcraft_doc::Document, id: NodeId) -> NodeId {
     use std::sync::Arc;
     use vectorcraft_doc::Node;
 

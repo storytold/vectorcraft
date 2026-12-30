@@ -2379,6 +2379,22 @@ fn an_eyedropper_pick_from_a_frame_of_the_selected_story_styles_the_other_frames
     }
 }
 
+/// A pick of one character of the selected story styles all of it, the rest of that character's frame included.
+#[test]
+fn an_eyedropper_pick_of_a_character_of_the_selected_story_styles_every_frame() {
+    let (mut s, a, b, _) = threaded_story_edited_in_its_second_frame();
+    s.execute("text.setRangeStyle", &json!({"id": a.0, "start": 0, "end": 3, "fill": "#ff0000"})).unwrap();
+    s.execute("select.all", &json!({})).unwrap();
+    s.select_tool("eyedropper", ViewInfo::default()).unwrap();
+    assert!(!all_red(&s, a) && !any_red(&s, b));
+    let undo = s.doc().unwrap().history.undo.len();
+    for _ in 0..2 {
+        s.execute("appearance.copyFrom", &json!({"source": a.0, "at": 1})).unwrap();
+        assert!(all_red(&s, a) && all_red(&s, b));
+        assert_eq!(s.doc().unwrap().history.undo.len(), undo + 1, "one undo step, and none for the same pick again");
+    }
+}
+
 /// Whether a character in the frame that `text.thread.add` places at [`THREADED_AT`] is highlighted.
 fn third_frame_highlighted(s: &mut Session) -> bool {
     let in_frame =

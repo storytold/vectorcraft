@@ -46,6 +46,8 @@
 //!   drawn tracing, and the plug-in's `XP`, read by [`trace`].
 //! - Live Paint: the source paths on `%_` lines, the painted faces and edges, and the plug-in's
 //!   `XP`, read by [`live_paint`].
+//! - Brushed paths of version 8 files: the path on `%_` lines, what its brush drew, and the brush
+//!   tool's `XP` with a record of the brush's settings, read by [`brushed_path`].
 //! - Perspective: the grid in the `/Document` dictionary and the plane an object's dictionary puts it
 //!   on, read by [`perspective`].
 //! - Images: `%AI5_BeginRaster`, the colour space `XN`, `[matrix] bounds w h bits type alpha …`
@@ -185,6 +187,7 @@ use crate::ps;
 
 mod art;
 mod assets;
+mod brushed_path;
 mod compound_looks;
 mod containers;
 mod directives;
@@ -1078,8 +1081,9 @@ struct Reader<'a> {
     global_names: ShownNames,
     gradient_def: Option<GradientDef>,
     instance: Option<Instance>,
-    pending_fill: Option<Paint>,
-    pending_stroke: Option<Paint>,
+    /// The next fill or stroke gradient, with an error for an instance whose paint was unreadable.
+    pending_fill: Option<Result<Paint, ()>>,
+    pending_stroke: Option<Result<Paint, ()>>,
     /// The named colors defined by color operators and image separation inks.
     spots: Vec<Named>,
     /// The named colors used by mesh corners, after color operators and image inks.
@@ -1200,6 +1204,8 @@ struct Reader<'a> {
     blend_roles: super::blend::Roles,
     /// A blend's record being read from the `%` lines after its `XP`: its length and hex digits.
     blend_record: Option<(usize, Vec<u8>)>,
+    /// The brushed path of a version 8 file whose record is being read from the `%` lines after its `XP`.
+    brushed_path: Option<brushed_path::PendingBrushedPath>,
     /// How many more objects blends may lay out in this import ([`super::blend::live_blend`]).
     blend_budget: usize,
     /// The blends that wait for the type of their key objects ([`super::blend::TypedBlend`]).
@@ -1375,7 +1381,8 @@ struct Reader<'a> {
     /// themselves (a placed PDF's art, the drawn art of a blend or an envelope, another plug-in's
     /// group), that have an opacity mask that is on and isn't read whole, or that type will clip
     /// ([`Self::type_clips`]). A group's own fills and strokes paint its members' outlines, so
-    /// one of these keeps its drawn look when its style has any ([`Self::style_marker`]).
+    /// one of these keeps its drawn look when its style has any ([`Self::style_marker`]). Also
+    /// records paths with a fill or stroke that couldn't be read, for version 8 brushed paths.
     partly_read: HashSet<NodeId>,
     /// Straight `(N) *` guide paths painted directly on a layer, by id: their two points in art
     /// space. [`Reader::finish`] makes the ruler guides among them guides of their layer.
@@ -1884,6 +1891,7 @@ impl<'a> Reader<'a> {
             hidden_ids: HashSet::new(),
             blend_roles: HashMap::new(),
             blend_record: None,
+            brushed_path: None,
             blend_budget: BLEND_BUDGET,
             typed_blends: Vec::new(),
             drawn_steps: Default::default(),
