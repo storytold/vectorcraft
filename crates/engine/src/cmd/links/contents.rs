@@ -1,0 +1,134 @@
+//! What the link watch's worker found of the contents of a document's linked files. The desktop panels
+//! show it, so that they read no file on the UI thread ([`Scanned`]).
+
+use std::collections::{BTreeSet, HashMap};
+use std::time::{Duration, Instant};
+
+use vectorcraft_doc::{Document, NodeId};
+
+use super::{Found, Group, LinkBase, Status, compare_contents, find_file, groups_by_file, is_unread};
+
+/// How long the comparison of a file that the link watch does not hash itself counts while the size and
+/// time of the file stay the same.
+const KEPT: Duration = Duration::from_secs(30);
+
+/// What the link watch's worker found, for a reply that reads no file.
+#[derive(Clone, Copy)]
+pub(crate) struct Scanned<'a> {
+    /// The images whose plate files changed.
+    pub(crate) plates: &'a BTreeSet<NodeId>,
+    /// How the files compared with their links. `None` reads the files now.
+    pub(crate) contents: Option<&'a LinkContents>,
+}
+
+/// A linked file and what its contents are compared with.
+#[derive(Debug, PartialEq, Eq, Hash)]
+struct Compared {
+    /// Where the file is.
+    path: String,
+    /// The hash the link keeps.
+    hash: Option<String>,
+    /// The content shown, for a link that keeps no hash.
+    key: Option<String>,
+}
+
+impl Compared {
+    fn of(g: &Group, path: &str) -> Self {
+        let hash = g.link.hash.clone();
+        let key = hash.is_none().then(|| g.key.clone());
+        Self { path: path.to_owned(), hash, key }
+    }
+}
+
+/// What the contents of a file told.
+#[derive(Clone, Copy, Debug)]
+struct Comparison {
+    status: Status,
+    size: u64,
+    modified: Option<u64>,
+    at: Instant,
+}
+
+impl Comparison {
+    /// Whether the file `f` has the size and time it had when it was compared.
+    fn looks_like(&self, f: &Found) -> bool {
+        (self.size, self.modified) == (f.size, f.modified)
+    }
+
+    /// Whether this still counts for the file `f` after `age`. A file that could not be read is read again.
+    fn counts_for(&self, f: &Found, age: Duration) -> bool {
+        self.status != Status::Missing && self.looks_like(f) && age < KEPT
+    }
+}
+
+/// How the linked files of a document compared with their links, for the files whose size and time do
+/// not tell that they are unchanged.
+#[derive(Debug, Default)]
+pub(crate) struct LinkContents(HashMap<Compared, Comparison>);
+
+impl LinkContents {
+    /// Compares the linked files of `doc` (a document looking from `base`). `hashed` gives the hash that
+    /// the link watch took of the file at a path while it had the size and time given, and `before` is the
+    /// last result.
+    pub(crate) fn read(doc: &Document, base: LinkBase, hashed: impl Fn(&str, u64, Option<u64>) -> Option<String>, before: &Self) -> Self {
+        let mut out: HashMap<Compared, Comparison> = HashMap::new();
+        for g in groups_by_file(doc, None, base, |_| true).iter().filter(|g| g.drawn_ids().next().is_some()) {
+            if is_unread(doc, &g.link, &g.key, g.document.is_some()) {
+                continue;
+            }
+            let Some(f) = find_file(g, base) else { continue };
+            let of = Compared::of(g, &f.path);
+            if f.is_as_linked(&g.link) || out.contains_key(&of) {
+                continue;
+            }
+            let (size, modified) = (f.size, f.modified);
+            let now = hashed(&f.path, size, modified);
+            let known = g.link.hash.as_ref().zip(now).map(|(kept, now)| if *kept == now { Status::Ok } else { Status::Modified });
+            let kept = before.0.get(&of).filter(|c| known.is_none() && c.counts_for(&f, c.at.elapsed())).copied();
+            let comparison = kept.unwrap_or_else(|| {
+                let status = known.unwrap_or_else(|| compare_now(g, f));
+                Comparison { status, size, modified, at: Instant::now() }
+            });
+            out.insert(of, comparison);
+        }
+        Self(out)
+    }
+
+    /// What was found of the file `f` of group `g`, and whether the file still has the size and time it had
+    /// then. `None` when it has not been compared yet.
+    pub(super) fn status(&self, g: &Group, f: &Found) -> Option<(Status, bool)> {
+        self.0.get(&Compared::of(g, &f.path)).map(|c| (c.status, c.looks_like(f)))
+    }
+}
+
+/// Reads the file `f` found for group `g`. It is held in memory only where its hash can't be taken on disk.
+fn compare_now(g: &Group, mut f: Found) -> Status {
+    match f.has_contents_of(&g.link) {
+        Some(true) => Status::Ok,
+        Some(false) => Status::Modified,
+        None => compare_contents(g, f).0,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::found_at;
+    use super::*;
+
+    /// A comparison counts for half a minute while the file looks the same, unless the file was unreadable.
+    #[test]
+    fn a_comparison_counts_while_its_file_looks_the_same() {
+        let dir = crate::tests_links::Folder::new("link-comparison-age");
+        let path = dir.file("photo.bin");
+        std::fs::write(&path, b"first").unwrap();
+        let mut f = found_at(path).unwrap();
+        let of = |status| Comparison { status, size: f.size, modified: f.modified, at: Instant::now() };
+        let (same, unreadable) = (of(Status::Modified), of(Status::Missing));
+        let soon = Duration::from_secs(29);
+        assert_eq!([same.counts_for(&f, soon), same.counts_for(&f, KEPT), unreadable.counts_for(&f, soon)], [true, false, false]);
+        f.modified = f.modified.map(|time| time + 1);
+        assert!(!same.counts_for(&f, soon), "another time");
+        (f.size, f.modified) = (f.size + 1, same.modified);
+        assert!(!same.counts_for(&f, soon), "another size");
+    }
+}

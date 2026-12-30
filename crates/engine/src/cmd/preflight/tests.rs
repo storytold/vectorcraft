@@ -17,7 +17,7 @@ fn print_preflight_rechecks_prepared_art_when_plate_results_change() {
     let mut checks = super::PlateChecks::default();
     let p = json!({"output": "print"});
     let mut prepare = |checks: &super::PlateChecks| {
-        super::check_with_plates(&mut s, &p, Some(checks.clone()), Some(&mut cache)).unwrap();
+        super::check_with_plates(&mut s, &p, Some(checks.clone()), None, Some(&mut cache)).unwrap();
         cache.prepared_art().unwrap()
     };
     let before = prepare(&checks);

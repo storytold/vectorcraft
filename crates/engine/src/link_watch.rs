@@ -29,7 +29,8 @@ use serde_json::{Value, json};
 use vectorcraft_doc::NodeId;
 
 use crate::cmd::links::{
-    LinkBase, PlateChecks, PlateLink, StoredLink, WatchedFile, WatchedLink, WatchedPlace, watched_files, watched_links, watched_links_of,
+    LinkBase, LinkContents, PlateChecks, PlateLink, StoredLink, WatchedFile, WatchedLink, WatchedPlace, watched_files, watched_links,
+    watched_links_of,
 };
 use crate::cmd::place::dcs::PlateFingerprints;
 use crate::{Result, Session};
@@ -148,6 +149,8 @@ pub struct LinkScanResult {
     stamps: Vec<(WatchedFile, Option<Stamp>)>,
     markers: Option<(Arc<vectorcraft_doc::Document>, Vec<vectorcraft_doc::NodeId>)>,
     plates: Option<PlateScan>,
+    /// How the contents of the linked files compared with their links, for the desktop views.
+    contents: Option<LinkContents>,
 }
 
 /// The worker's content check, tied to the exact document snapshot used to locate its plate files.
@@ -203,7 +206,7 @@ impl PlateContent {
 impl LinkScanResult {
     /// A look's stamps of document `uid`'s linked files, with no missing-link scan.
     pub(crate) fn stamps(uid: u64, stamps: Vec<(WatchedFile, Option<Stamp>)>) -> Self {
-        Self { uid, stamps, markers: None, plates: None }
+        Self { uid, stamps, markers: None, plates: None, contents: None }
     }
 }
 
@@ -319,6 +322,17 @@ fn collect_stamps(links: &[WatchedLink], base: LinkBase, previous: &HashMap<Watc
     found.chain(passed).collect()
 }
 
+/// Compares the linked files of `doc` (a document looking from `base`) with their links by the hashes that
+/// `stamps` hold of them. A file without one there is read, unless `before` tells of it as it is.
+fn compare_contents(doc: &vectorcraft_doc::Document, base: LinkBase, stamps: &[(WatchedFile, Option<Stamp>)], before: &LinkContents) -> LinkContents {
+    let stamps: HashMap<&str, Stamp> = stamps.iter().filter_map(|(file, stamp)| Some((file.place.path.as_str(), (*stamp)?))).collect();
+    let hashed = |path: &str, size: u64, modified: Option<u64>| {
+        let stamp = stamps.get(path).filter(|s| s.size == size && modified == Some((s.modified / 1_000_000) as u64))?;
+        stamp.content.map(|hash| format!("img{hash:016x}"))
+    };
+    LinkContents::read(doc, base, hashed, before)
+}
+
 /// The objects of `links` (of a document looking from `base`) by the file their link leads to now.
 fn objects_by_file(links: &[WatchedLink], base: LinkBase) -> HashMap<String, HashSet<u64>> {
     let mut out: HashMap<String, HashSet<u64>> = HashMap::new();
@@ -365,13 +379,14 @@ impl Session {
         let opened_by = st.opened_by.clone();
         let marker_doc = st.show_missing_links.then(|| st.doc.clone());
         let links_from = st.links_from.clone();
-        let plate_doc = (self.plate_scan_requested
-            && self.plate_scan.as_ref().is_none_or(|scan| !scan.matches(st) || scan.content.due(scan.checked_at.elapsed())))
-        .then(|| {
-            let previous = self.plate_scan.as_ref().filter(|scan| scan.same_origin(st)).map(|scan| (Arc::clone(&scan.content), scan.checked_at));
-            (Arc::clone(&st.doc), previous)
-        });
-        self.plate_scan_requested = false;
+        let requested = self.link_checks_requested;
+        let content_doc = requested.then(|| (Arc::clone(&st.doc), Arc::clone(&st.link_contents)));
+        let plate_doc = (requested && self.plate_scan.as_ref().is_none_or(|scan| !scan.matches(st) || scan.content.due(scan.checked_at.elapsed())))
+            .then(|| {
+                let previous = self.plate_scan.as_ref().filter(|scan| scan.same_origin(st)).map(|scan| (Arc::clone(&scan.content), scan.checked_at));
+                (Arc::clone(&st.doc), previous)
+            });
+        self.link_checks_requested = false;
         let previous = document_stamps(self, uid);
         if links.is_empty() {
             // Nothing linked, so nothing missing: an empty scan, which also ends
@@ -387,7 +402,7 @@ impl Session {
         let spawned = std::thread::Builder::new().name("link-watch".into()).spawn(move || {
             // Marks the look as ended when the worker returns or unwinds.
             let _ended = Ended(out.clone());
-            let (stamps, markers, plates) = scope.run(|| {
+            let result = scope.run(|| {
                 crate::file_access::confine(crate::file_access::current().or(opened_by).as_ref(), || {
                     let base = LinkBase::of_files(doc_path.as_deref(), links_from.as_deref());
                     let stamps = collect_stamps(&links, base, &previous, false);
@@ -417,10 +432,11 @@ impl Session {
                             content,
                         }
                     });
-                    (stamps, markers, plates)
+                    let contents = content_doc.map(|(doc, before)| compare_contents(&doc, base, &stamps, &before));
+                    LinkScanResult { uid, stamps, markers, plates, contents }
                 })
             });
-            *out.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(LinkScanResult { uid, stamps, markers, plates });
+            *out.0.lock().unwrap_or_else(PoisonError::into_inner) = Some(result);
         });
         if spawned.is_ok() {
             self.link_scan = Some(slot);
@@ -436,8 +452,14 @@ impl Session {
             return None;
         }
         self.link_scan.take_if(|scan| ended_without_stamps(scan, |ended| ended.load(Ordering::SeqCst)));
-        let LinkScanResult { uid, stamps, markers, plates } = self.link_scan.as_ref()?.0.lock().unwrap_or_else(PoisonError::into_inner).take()?;
+        let result = self.link_scan.as_ref()?.0.lock().unwrap_or_else(PoisonError::into_inner).take()?;
+        let LinkScanResult { uid, stamps, markers, plates, contents } = result;
         self.link_scan = None;
+        if let Some(contents) = contents
+            && let Some(st) = self.docs.iter_mut().find(|st| st.uid == uid)
+        {
+            st.link_contents = Arc::new(contents);
+        }
         if let Some(st) = self.docs.iter_mut().find(|st| st.uid == uid)
             && st.show_missing_links
             && let Some((doc, ids)) = markers
@@ -448,7 +470,7 @@ impl Session {
         if let Some(plates) = plates
             && self.active().is_some_and(|st| plates.matches(st))
         {
-            self.plate_scan_requested |= !plates.content.checks.pending.is_empty();
+            self.link_checks_requested |= !plates.content.checks.pending.is_empty();
             self.plate_scan = Some(plates);
         }
         Some(self.apply_link_stamps(uid, stamps, false))
