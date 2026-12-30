@@ -1130,9 +1130,21 @@ pub(crate) struct Prepared {
     shape_costs: HashMap<usize, usize>,
     /// Whether a symbol was left out of its shape for lack of room.
     refused_shape: bool,
+    /// The symbols that instances in knockout shapes name, each with what places its art there.
+    shape_symbols: BTreeMap<String, ShapePlacement>,
 }
 
+/// What places the art of a symbol besides its instance: its 9-slice guides and its natural transform.
+type ShapePlacement = (Option<SymbolNineSlice>, craft_geom::Affine);
+
 impl Prepared {
+    /// Whether the knockout shapes hold the art of symbols as `doc` has it and places it, also of symbols that
+    /// lose no paint themselves, beside art that does.
+    fn holds_shapes_of(&self, doc: &Document) -> bool {
+        let same = |(name, was): (&String, &ShapePlacement)| *was == (doc.symbol_nine_slice(name), doc.symbol_natural_xf(name));
+        self.shape_symbols.is_empty() || (self.holds_art_of(doc) && self.shape_symbols.iter().all(same))
+    }
+
     /// Reuse the frame's white-ink classification when the text uses the same swatches.
     pub(crate) fn discard_white_for(&self, doc: &Document) -> Option<Arc<DiscardWhite>> {
         let spots = self.spots.as_ref()?;
@@ -1175,7 +1187,7 @@ struct Inputs {
     page_knockout: Option<Vec<NodeId>>,
     /// The 9-slice guides and the natural transform of the symbols whose art can be in a knockout shape
     /// ([`How::with_symbol_art`]).
-    placements: Vec<(Option<SymbolNineSlice>, craft_geom::Affine)>,
+    placements: Vec<ShapePlacement>,
 }
 
 /// What of [`crate::node_checks::left_out`] is not in the art of the layers.
@@ -1281,6 +1293,11 @@ struct How<'a> {
     shape_costs: RefCell<HashMap<usize, usize>>,
     /// Whether this frame ran out of room for a symbol in a shape.
     refused_shape: Cell<bool>,
+    /// The symbols that instances in the shapes name ([`Prepared::shape_symbols`]), those of the shapes kept
+    /// from the earlier frame included.
+    shape_symbols: RefCell<BTreeMap<String, ShapePlacement>>,
+    /// How many objects the art of each symbol copied into a shape has, those in its masks included.
+    symbol_sizes: RefCell<HashMap<*const Node, usize>>,
     /// Whether the nodes are art made while drawing, whose type keeps its paints for its color
     /// glyphs: the document does not hold them.
     generated: bool,
@@ -1457,6 +1474,8 @@ impl<'a> How<'a> {
             earlier_shape_costs: None,
             shape_costs: RefCell::default(),
             refused_shape: Cell::new(false),
+            shape_symbols: RefCell::default(),
+            symbol_sizes: RefCell::default(),
             generated: true,
         }
     }
@@ -1578,7 +1597,7 @@ impl How<'_> {
         }
         let around = self.around.get();
         for (i, (n, member)) in nodes.iter().zip(members).enumerate() {
-            if apart(i) || !knocks_out_as_painted(n) || !self.leaves_out(n, around, 0, false, &mut HashMap::new()) {
+            if apart(i) || !knocks_out_as_painted(n, false) || !self.leaves_out(n, around, 0, false, &mut HashMap::new()) {
                 continue;
             }
             let before = self.shape_nodes_left.get();
@@ -1692,6 +1711,18 @@ impl How<'_> {
         self.view.is_some_and(|v| v.hidden.contains(&n.id) || v.edited == Some(n.id))
     }
 
+    /// How many objects `art`, that of a symbol, has with those in its masks. Each symbol is counted once in a
+    /// frame, whatever the number of its instances.
+    fn symbol_size(&self, art: &Arc<Node>) -> usize {
+        *self.symbol_sizes.borrow_mut().entry(Arc::as_ptr(art)).or_insert_with(|| {
+            let mut size = 0;
+            vectorcraft_doc::swatches::walk_with_masks(art, &mut |_| size += 1);
+            #[cfg(test)]
+            SHAPE_OBJECTS_COUNTED.with(|counted| counted.set(counted.get() + size));
+            size
+        })
+    }
+
     /// Replace instances in the shape with the paint their symbols lose, or their whole art if
     /// `trim` is false or placement changes the paints. Charge the frame for each copy.
     /// The shape root and symbol roots skip the view's visibility checks.
@@ -1700,9 +1731,12 @@ impl How<'_> {
             return if n.visible { Arc::new(Node { visible: false, ..Node::clone(n) }) } else { n.clone() };
         }
         if let NodeKind::SymbolInstance { symbol, xf } = &n.kind {
+            if !self.shape_symbols.borrow().contains_key(symbol) {
+                let placement = (self.doc.symbol_nine_slice(symbol), self.doc.symbol_natural_xf(symbol));
+                self.shape_symbols.borrow_mut().insert(symbol.clone(), placement);
+            }
             let Some(def) = self.doc.symbol(symbol).filter(|_| depth < MAX_DRAWN_DEPTH) else { return n.clone() };
-            let mut size = 0;
-            vectorcraft_doc::swatches::walk_with_masks(&def.art, &mut |_| size += 1);
+            let size = self.symbol_size(&def.art);
             let refused = || {
                 self.refused_shape.set(true);
                 Arc::new(Node { visible: false, ..Node::clone(n) })
@@ -1849,6 +1883,12 @@ impl How<'_> {
 /// knocks out in Separations Preview only where it still has paint.
 const MAX_SHAPE_NODES: usize = 100_000;
 
+#[cfg(test)]
+std::thread_local! {
+    /// The objects that [`How::symbol_size`] has counted on this thread.
+    pub(crate) static SHAPE_OBJECTS_COUNTED: Cell<usize> = const { Cell::new(0) };
+}
+
 /// Take the ids off `n`, a copy of an object that is drawn too, and off its members, so that isolation finds
 /// the object. Type, and art with an effect or a brush, whose random shapes come from the id, keep theirs.
 fn take_ids(n: &mut Node) {
@@ -1922,7 +1962,8 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
             .then(|| doc.layers.iter().map(|l| l.id).filter(|id| !on_page(*id)).collect()),
         placements,
     };
-    let earlier = kept.take().filter(|k| !k.refused_shape && k.inputs == inputs && (!shapes_hold_symbols || k.holds_art_of(doc)));
+    let same_shapes = |k: &Prepared| (!shapes_hold_symbols || k.holds_art_of(doc)) && k.holds_shapes_of(doc);
+    let earlier = kept.take().filter(|k| !k.refused_shape && k.inputs == inputs && same_shapes(k));
     let how = How {
         doc,
         discard_white: &inputs.discard_white,
@@ -1937,6 +1978,8 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
         earlier_shape_costs: earlier.as_ref().map(|k| &k.shape_costs),
         shape_costs: RefCell::default(),
         refused_shape: Cell::new(false),
+        shape_symbols: RefCell::new(earlier.as_ref().map(|k| k.shape_symbols.clone()).unwrap_or_default()),
+        symbol_sizes: RefCell::default(),
         generated: false,
     };
     let none = (vec![], vec![]);
@@ -1981,6 +2024,7 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
     let names = (doc.symbols.iter().map(|s| s.name.clone()).collect(), doc.patterns.iter().map(|p| p.name.clone()).collect());
     let refused_shape = how.refused_shape.get();
     let shape_costs = how.shape_costs.into_inner();
+    let shape_symbols = how.shape_symbols.into_inner();
     *kept = Some(Prepared {
         inputs,
         spots,
@@ -1991,6 +2035,7 @@ pub(crate) fn prepare<'a>(doc: &'a Document, opts: &RenderOptions, kept: &mut Op
         placed: (placed_art, made_placed),
         shape_costs,
         refused_shape,
+        shape_symbols,
     });
     out
 }

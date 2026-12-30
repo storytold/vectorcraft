@@ -250,7 +250,78 @@ fn a_brush_tip_and_its_center_are_one_cursor() {
         // For a pointer that cannot show it, the canvas draws the ring.
         let ring = tip_on_canvas(&mut app, info, Point::new(200.0, 150.0));
         assert!(matches!(&ring[..], [vectorcraft_tools::Overlay::Path { .. }, ..]), "{tool}: {ring:?}");
+        app.run("prefs.set", serde_json::json!({"key": "usePreciseCursors", "value": true})).unwrap();
+        let info = app.view_info();
+        assert_eq!(tip_on_canvas(&mut app, info, Point::new(200.0, 150.0)), ring, "{tool}: precise cursors keep it");
+        // A glyph with no room for the tip becomes the crosshair, which has it.
+        app.canvas.hover_cursor.as_mut().expect("the pointer is over the canvas").2 = vectorcraft_tools::Cursor::PenContinue;
+        assert_eq!(tip_on_canvas(&mut app, info, Point::new(200.0, 150.0)), ring, "{tool}: over a path end, precise");
+        app.run("prefs.set", serde_json::json!({"key": "usePreciseCursors", "value": false})).unwrap();
+        assert_eq!(tip_on_canvas(&mut app, info, Point::new(200.0, 150.0)), vec![], "{tool}: over a path end");
     }
+}
+
+/// The symbolism tools, the Anchor Eraser Brush and the Shared Edge Merge Tool keep their own pointer inside the circle of
+/// their brush, one cursor as wide as the brush is at the zoom, with Precise Cursors too, and the canvas draws no circle
+/// that could trail the pointer.
+#[test]
+fn a_brush_circle_and_the_tools_pointer_are_one_cursor() {
+    use craft::behavior::{Cursor, PaintedCursor};
+    use vectorcraft_tools::Overlay;
+    let widest = |points: &[egui::Pos2]| points.iter().map(|p| p.to_vec2().length()).fold(0.0, f32::max);
+    // The option of the brush's size, 40 across, and the dashed circles: intensity 5 of 10 for a symbolism tool that uses it.
+    for (tool, option, dashed) in
+        [("symbolSprayer", "diameter", 0), ("symbolSizer", "diameter", 1), ("anchorEraserBrush", "size", 0), ("sharedEdge", "diameter", 0)]
+    {
+        let mut app = VectorcraftApp::new(Session::new(), Default::default());
+        app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+        app.select_tool(tool);
+        app.session.set_tool_option(option, &serde_json::json!(40));
+        let ctx = crate::testing::ui_context();
+        frame(&mut app, &ctx, vec![]);
+        let view = app.canvas_view().unwrap();
+        let at = view.to_screen(Point::new(200.0, 150.0));
+        let across = view.to_screen(Point::new(40.0, 0.0)).x - view.to_screen(Point::ZERO).x;
+        // The Anchor Eraser Brush has its size on screen.
+        let radius = if tool == "anchorEraserBrush" { 20.0 } else { across / 2.0 };
+        for step in [0.0, 1.0] {
+            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at + egui::vec2(step, 0.0))]);
+        }
+        let Some(Cursor::Painted(PaintedCursor::Ringed { pointer, rings, .. })) = craft::ui::runtime::cursor::current(&ctx) else {
+            panic!("{tool}: {:?}", craft::ui::runtime::cursor::current(&ctx))
+        };
+        assert!(matches!(*pointer, PaintedCursor::Drawn { .. }), "{tool}: its own pointer, not {pointer:?}");
+        assert_eq!(rings.iter().map(|ring| ring.dashed).collect::<Vec<_>>(), [vec![false], vec![true; dashed]].concat(), "{tool}");
+        for (ring, want) in rings.iter().zip([radius, radius / 2.0]) {
+            assert!((widest(&ring.points) - want).abs() < 0.01, "{tool}: {} points, not {want}", widest(&ring.points));
+        }
+        let info = app.view_info();
+        assert_eq!(app.session.overlays(info), vec![], "{tool}: the canvas draws no circle");
+        // For a pointer that cannot show them, the canvas draws the circles: each a line on its halo, the halos first.
+        let on_canvas = tip_on_canvas(&mut app, info, Point::new(200.0, 150.0));
+        let strokes: Vec<_> =
+            on_canvas.iter().filter_map(|o| if let Overlay::Path { dashed, width, .. } = o { Some((*dashed, *width)) } else { None }).collect();
+        let each = |width| [vec![(false, width)], vec![(true, width); dashed]].concat();
+        assert_eq!(strokes, [each(3.0), each(1.0)].concat(), "{tool}: {on_canvas:?}");
+        // With Use Precise Cursors the circles stay round the crosshair.
+        app.run("prefs.set", serde_json::json!({"key": "usePreciseCursors", "value": true})).unwrap();
+        for step in [0.0, 1.0] {
+            frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at + egui::vec2(step, 0.0))]);
+        }
+        let now = craft::ui::runtime::cursor::current(&ctx);
+        let Some(Cursor::Painted(PaintedCursor::Ringed { pointer, rings, .. })) = now else { panic!("{tool}, precise: {now:?}") };
+        assert_eq!((*pointer, rings.len()), (PaintedCursor::Crosshair, 1 + dashed), "{tool}, precise");
+        assert_eq!(tip_on_canvas(&mut app, info, Point::new(200.0, 150.0)), on_canvas, "{tool}, precise: the canvas's circles");
+    }
+}
+
+/// A cursor the tool shows for something else has no circle.
+#[test]
+fn a_brush_circle_goes_round_the_tools_own_cursor_only() {
+    use crate::cursors::takes_circle;
+    use vectorcraft_tools::Cursor as Look;
+    assert!(takes_circle(Look::SymbolSprayer) && takes_circle(Look::AnchorEraser) && takes_circle(Look::SharedEdge));
+    assert!(!takes_circle(Look::Arrow) && !takes_circle(Look::NotAllowed), "a lent tool's arrow has no circle");
 }
 
 /// The system shows no cursor for a finger, so the canvas draws the brush tip under it; a desktop pen moves the cursor.
@@ -287,6 +358,27 @@ fn a_finger_has_one_brush_tip() {
     frame(&mut app, &ctx, vec![touch(egui::TouchPhase::End), egui::Event::PointerMoved(at)]);
     frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at + egui::vec2(1.0, 0.0))]);
     assert!(shows_tip(&ctx), "the mouse again");
+}
+
+/// Under a finger the circle of a brush is the canvas's alone too, and the tool's own pointer has none round it.
+#[test]
+fn a_finger_has_one_brush_circle() {
+    use craft::behavior::{Cursor, PaintedCursor};
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", serde_json::json!({"width": 400, "height": 300})).unwrap();
+    app.select_tool("symbolSizer");
+    let ctx = crate::testing::ui_context();
+    frame(&mut app, &ctx, vec![]);
+    let at = app.canvas_view().unwrap().to_screen(Point::new(200.0, 150.0));
+    let circled = || matches!(craft::ui::runtime::cursor::current(&ctx), Some(Cursor::Painted(PaintedCursor::Ringed { .. })));
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at)]);
+    frame(&mut app, &ctx, vec![egui::Event::PointerMoved(at + egui::vec2(1.0, 0.0))]);
+    assert!(circled(), "a mouse");
+    let touch = egui::Event::Touch { device_id: egui::TouchDeviceId(1), id: egui::TouchId(1), phase: egui::TouchPhase::Start, pos: at, force: None };
+    frame(&mut app, &ctx, vec![touch, egui::Event::PointerMoved(at)]);
+    assert!(!circled(), "a finger: {:?}", craft::ui::runtime::cursor::current(&ctx));
+    let info = app.view_info();
+    assert!(!tip_on_canvas(&mut app, info, Point::new(200.0, 150.0)).is_empty(), "the canvas has it");
 }
 
 /// A plug-in's hover guides follow the pointer over the canvas except during Presentation Mode, a held button or a popup.

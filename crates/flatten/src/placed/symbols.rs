@@ -62,6 +62,8 @@ pub struct Spent {
     copied_weight: usize,
     /// [`Fitter::work`].
     work: u64,
+    /// [`Fitter::looked`].
+    looked: u64,
 }
 
 /// The symbols that art placed several times shows in each placement ([`fit_all`]).
@@ -116,6 +118,7 @@ pub fn fit_all(src: &mut Document, nodes: &mut [Node], placements: &[Affine], sp
     fitter.copied_nodes = spent.copied_nodes;
     fitter.copied_weight = spent.copied_weight;
     fitter.work = spent.work;
+    fitter.looked = spent.looked;
     if several {
         fitter.copy_limit = MAX_PLACED_COPIES;
     }
@@ -148,6 +151,7 @@ pub fn fit_all(src: &mut Document, nodes: &mut [Node], placements: &[Affine], sp
     spent.copied_nodes = fitter.copied_nodes;
     spent.copied_weight = fitter.copied_weight;
     spent.work = fitter.work;
+    spent.looked = fitter.looked;
     let (copies, cell_corners) = (fitter.copies, fitter.cell_corners);
     if copies.is_empty() {
         return Ok(fitted);
@@ -470,8 +474,8 @@ type Linear = [u64; 4];
 type Look = (usize, [u64; 2], Vec<Option<usize>>, Option<[u64; 6]>, Option<CutKey>);
 
 /// What an instance shows of a symbol: the symbol, its slice state, whether its width needs adjustment,
-/// [`Fitter::keep_live`], its linear transform, and what the cells of its guides cut corners for
-/// ([`Fitter::cell_cuts`]).
+/// whether it keeps cut corners live ([`Fitter::keep_live`]), its linear transform, and what the cells of its
+/// guides cut corners for ([`Fitter::cell_cuts`]).
 type Met = (usize, Option<bool>, bool, bool, Linear, CutKey);
 
 /// Where the 9-slice guides of a symbol place the cut corners that its art draws.
@@ -575,6 +579,9 @@ struct Fitter<'a> {
     /// appearances whose effects are scaled to see whether they change, and the objects measured
     /// where [`SymbolBoxes`] keeps no box.
     work: u64,
+    /// The part of that work gone through only to look for copies with cut corners ([`Self::look`]), which
+    /// `work` leaves out: a look that finds none takes nothing from the copies made without them.
+    looked: u64,
     /// The most `work` done.
     work_limit: u64,
     /// Whether any fitting limit has been exceeded and the copies are incomplete.
@@ -616,6 +623,7 @@ impl<'a> Fitter<'a> {
             copied_weight: 0,
             copy_weight_limit: MAX_READ_ANCHORS,
             work: 0,
+            looked: 0,
             work_limit: vectorcraft_doc::node::MAX_READ_NODES as u64,
             too_many: false,
         };
@@ -708,11 +716,9 @@ impl<'a> Fitter<'a> {
         }
         let shows = self.read_symbol(index);
         let mut corners = CellCorners { shapes: vec![], cells: BTreeSet::new(), bounds, map: *map };
-        let work = self.work.saturating_add(shows.nodes as u64);
-        if work > self.work_limit / 2 {
+        if !self.look(shows.nodes) {
             return Rc::new(corners);
         }
-        self.work = work;
         let instances = self.instance_pieces(index);
         if shows.cuts_corners {
             corners.shapes = map.shape_cells(&CornerPieces::of(&self.src.symbols[index].art, &self.boxes));
@@ -725,11 +731,17 @@ impl<'a> Fitter<'a> {
         corners
     }
 
+    /// Whether the turns and sizes and the work are within half of their limits, so that a copy for cut corners
+    /// can be looked for, among the ones there are when there is no room for another.
+    fn may_look_for_cuts(&self) -> bool {
+        self.known.len() < self.src.symbols.len() + MAX_MET / 2 && self.work <= self.work_limit / 2
+    }
+
     /// Whether another copy of symbol `index` for its cut corners keeps the additional copies, the turns and
     /// sizes and the work within half of each limit, which leaves the rest to the copies that the file
     /// cannot be placed without.
     fn has_room_for(&mut self, index: usize) -> bool {
-        if self.known.len() >= self.src.symbols.len() + MAX_MET / 2 || self.work > self.work_limit / 2 {
+        if !self.may_look_for_cuts() {
             return false;
         }
         if !self.copied.contains(&(index, true)) {
@@ -857,6 +869,26 @@ impl<'a> Fitter<'a> {
         !self.too_many
     }
 
+    /// Add `n` to [`Self::looked`]; false, with nothing added, when that or the work is past half of the limit
+    /// on work then.
+    fn look(&mut self, n: usize) -> bool {
+        let looked = self.looked.saturating_add(n as u64);
+        let fits = looked.max(self.work) <= self.work_limit / 2;
+        if fits {
+            self.looked = looked;
+        }
+        fits
+    }
+
+    /// [`Self::resolve`] without cut corners: the symbol and the ones it shows get only the copies that they
+    /// need for something else.
+    fn resolve_live(&mut self, index: usize, xf: Affine, depth: usize) -> Option<usize> {
+        self.keep_live = true;
+        let copy = self.resolve(index, xf, depth);
+        self.keep_live = false;
+        copy
+    }
+
     /// The copy for an instance of symbol `index` that the file draws by `xf`; `None` when the
     /// symbol draws the same as it is, or shows itself.
     fn resolve(&mut self, index: usize, xf: Affine, depth: usize) -> Option<usize> {
@@ -891,7 +923,9 @@ impl<'a> Fitter<'a> {
         let sliced = if map.is_some() { Some(true) } else { natural_size.map(|_| false) };
         let cuts = self.cuts(index);
         let cells = map.zip(measured).filter(|_| cuts).map(|(map, (_, bounds))| self.cell_cuts(index, &map, bounds)).unwrap_or_default();
-        let key: Met = (index, sliced, adjust_width, self.keep_live, linear(met), cut_key(&cells));
+        // A symbol without cut corners has one copy whether or not those around it keep theirs live.
+        let keeps_live = self.keep_live && self.cornered.contains(&index);
+        let key: Met = (index, sliced, adjust_width, keeps_live, linear(met), cut_key(&cells));
         if let Some(copy) = self.known.get(&key) {
             return *copy;
         }
@@ -900,12 +934,8 @@ impl<'a> Fitter<'a> {
         if let Some(copy) = cut.as_ref().and_then(|cut| self.cell_copies.get(cut)) {
             return *copy;
         }
-        if cuts && !self.has_room_for(index) {
-            // The symbol and the ones it shows need only the copies they need without cut corners.
-            self.keep_live = true;
-            let copy = self.resolve(index, xf, depth);
-            self.keep_live = false;
-            return copy;
+        if cuts && !self.may_look_for_cuts() {
+            return self.resolve_live(index, xf, depth);
         }
         if self.known.len() >= self.src.symbols.len() + MAX_MET {
             self.too_many = true;
@@ -914,7 +944,11 @@ impl<'a> Fitter<'a> {
         let shows = self.read_symbol(index);
         let in_cells = self.sized.contains(&index) || !cells.is_empty();
         let sliced_art = map.filter(|_| in_cells).map(|map| (map, self.instance_pieces(index)));
-        if !self.spend(sliced_art.as_ref().map_or(shows.instances.len(), |(_, pieces)| pieces.len())) {
+        let pieces = sliced_art.as_ref().map_or(shows.instances.len(), |(_, pieces)| pieces.len());
+        if cuts && !self.look(pieces) {
+            return self.resolve_live(index, xf, depth);
+        }
+        if !cuts && !self.spend(pieces) {
             return None;
         }
         let placed = sliced_art.map(|(map, pieces)| map.instance_transforms(&pieces));
@@ -946,6 +980,13 @@ impl<'a> Fitter<'a> {
             let look = (index, [rounded(size.0), rounded(size.1)], shown.clone(), takes, corners.as_deref().map(cut_key));
             if let Some(&copy) = self.same.get(&look) {
                 Some(copy)
+            } else if cuts && !self.has_room_for(index) {
+                // No earlier copy has these corners, and the symbols in this one can have taken the room.
+                let copy = self.resolve_live(index, xf, depth);
+                if self.may_look_for_cuts() {
+                    self.known.insert(key, copy);
+                }
+                return copy;
             } else {
                 if self.copied.contains(&(index, cuts)) && self.copied_again >= self.copy_limit {
                     self.too_many = true;
@@ -1920,10 +1961,47 @@ mod tests {
         let other = fitter.resolve(0, Affine::scale_non_uniform(5.0, 1.0), 0).unwrap();
         assert_eq!(fitter.copies[other].corners, Some(vec![]), "a new stretch without room");
 
+        // A panel whose card, own corners or both need a copy finds the ones there are at any size of the
+        // panel that cuts the corners in the same way.
+        let mut fitter = Fitter::new(&d, &placement);
+        let first = fitter.resolve(0, stretch, 0).unwrap();
+        fitter.known.clear();
+        fitter.cell_copies.clear();
+        fitter.copied_again = fitter.copy_limit / 2;
+        assert_eq!(fitter.resolve(0, stretch, 0), Some(first), "an earlier copy with the same corners");
+        assert_eq!((fitter.copies.len(), fitter.copied_again), (1, fitter.copy_limit / 2));
+
         let mut fitter = Fitter::new(&d, &placement);
         fitter.work_limit = 4;
         let copy = fitter.resolve(0, stretch, 0).unwrap();
         assert_eq!((fitter.copies[copy].corners.clone(), fitter.too_many), (Some(vec![]), false), "little work left");
+    }
+
+    /// Looking for a copy with cut corners takes nothing from the work of the copies made without them, so a
+    /// placement that fits with live corners is made when the look finds nothing or would take too long.
+    #[test]
+    fn a_look_for_cut_corners_leaves_the_work_for_live_corners() {
+        let mut d = Document::new(100.0, 100.0);
+        let plain = square(&mut d, Paint::solid(Color::BLACK));
+        symbol(&mut d, "Plain", plain);
+        let mut members = vec![rounded_card(&mut d, (80.0, 60.0), 10.0, Affine::IDENTITY)];
+        members.extend((0..3).map(|_| instance(&mut d, "Plain")));
+        let board = Node::group(d.alloc_id(), members.into_iter().map(Arc::new).collect());
+        symbol(&mut d, "Board", board);
+        let placement = Placement::of(Affine::scale_non_uniform(4.0, 1.0)).unwrap();
+        let stretch = |x: f64| Affine::scale_non_uniform(x, 1.0);
+
+        let mut fitter = Fitter::new(&d, &placement);
+        fitter.work_limit = 8;
+        assert!(fitter.resolve(1, stretch(3.0), 0).is_some(), "a first copy with cut corners");
+        fitter.copied_again = fitter.copy_limit / 2;
+        assert_eq!((fitter.resolve(1, stretch(5.0), 0), fitter.too_many), (None, false), "no room for another");
+        assert_eq!((fitter.looked, fitter.work, fitter.copies.len()), (3, 3, 1));
+
+        let mut fitter = Fitter::new(&d, &placement);
+        fitter.work_limit = 4;
+        assert_eq!((fitter.resolve(1, stretch(3.0), 0), fitter.too_many), (None, false), "a look past half of the limit");
+        assert_eq!((fitter.looked, fitter.work), (0, 3));
     }
 
     /// A shape that other corners would take across a guide, such as a star with rounded points, does not

@@ -621,7 +621,8 @@ impl KnockoutShapes<'_, '_> {
             }
             if knockout
                 && clip != Some(i)
-                && knocks_out_as_painted(&whole)
+                // The job has dropped the layers that it does not print (`keep_layers`), and draws the others.
+                && knocks_out_as_painted(&whole, true)
                 && let Some(drawn) = self.without_lost_paint(&whole, isolated, 0, 0, false)
             {
                 let mut made = [Arc::new(knockout_shape_of(&whole, &drawn)), Arc::new(Node::group(whole.id, vec![]))];
@@ -676,11 +677,8 @@ impl KnockoutShapes<'_, '_> {
                 }
                 _ => {}
             }
-            for paint in node_paints(c).chain(override_paints(c)) {
-                if let Paint::Pattern { pattern, .. } = paint {
-                    names.push((Definition::Pattern, pattern.clone(), inline));
-                }
-            }
+            let patterns = super::tiles::drawn_patterns(c, |name| self.symbols.get(name).map(|art| &**art));
+            names.extend(patterns.into_iter().map(|name| (Definition::Pattern, name, inline)));
             nodes.extend(c.children().into_iter().flatten().rev().map(|child| (child.as_ref(), false)));
         }
         names.into_iter().any(|name| self.definition_loses_paint(name, depth + 1))
@@ -1946,7 +1944,8 @@ struct MaskArt<'a> {
     pending_placed: Vec<(String, String, Arc<Node>)>,
 }
 
-struct MaskBrushes {
+/// The brushes of a document and of the files placed in it.
+pub(super) struct MaskBrushes {
     definitions: Vec<vectorcraft_brush::Brush>,
     stored_slots: Vec<usize>,
     indices: BTreeMap<String, usize>,
@@ -2010,7 +2009,7 @@ pub(super) fn has_marked_overprint(doc: &Document) -> bool {
 }
 
 impl MaskBrushes {
-    fn new(doc: &Document) -> Self {
+    pub(super) fn new(doc: &Document) -> Self {
         let (definitions, stored_slots) =
             doc.unknown.get(vectorcraft_brush::DOC_KEY).map(vectorcraft_brush::parse_library_with_slots).unwrap_or_default();
         let mut indices = BTreeMap::new();
@@ -2043,7 +2042,7 @@ impl MaskBrushes {
 
     /// The art of the files placed in `doc` that the layers show, in the art of the brushes that
     /// strokes draw with too ([`Document::used_placed_art_with_brushes`]).
-    fn used_placed_art<'a>(&'a self, doc: &'a Document) -> Vec<(String, Arc<Node>)> {
+    pub(super) fn used_placed_art<'a>(&'a self, doc: &'a Document) -> Vec<(String, Arc<Node>)> {
         doc.used_placed_art_with_brushes(|file, name| self.named(file, name).map_or_else(Vec::new, |brush| brush.art()))
     }
 
@@ -2052,6 +2051,23 @@ impl MaskBrushes {
     fn named(&self, file: Option<&str>, name: &str) -> Option<&vectorcraft_brush::Brush> {
         let mounted = file.and_then(|key| self.mounted.get(key)?.get(name));
         mounted.or_else(|| self.indices.get(name).map(|&index| &self.definitions[index]))
+    }
+
+    /// What tells the brush that [`Self::named`] gives from those of other files: its name, after the key of
+    /// its file if a placed one has it.
+    pub(super) fn key(&self, file: Option<&str>, name: &str) -> String {
+        match file.filter(|key| self.mounted.get(*key).is_some_and(|brushes| brushes.contains_key(name))) {
+            Some(file) => format!("{file}\0{name}"),
+            None => name.to_string(),
+        }
+    }
+
+    /// The art of each brush, with its [`Self::key`].
+    pub(super) fn keyed_art(&self) -> impl Iterator<Item = (String, Vec<&Node>)> {
+        let own = self.indices.iter().map(|(name, &index)| (name.clone(), self.definitions[index].art()));
+        let of_files =
+            self.mounted.iter().flat_map(|(file, brushes)| brushes.iter().map(move |(name, brush)| (format!("{file}\0{name}"), brush.art())));
+        own.chain(of_files)
     }
 }
 

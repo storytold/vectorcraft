@@ -585,7 +585,7 @@ pub fn raster_paint_in(symbols: &SymbolBoxes, n: &Node, a: Affine) -> Option<Rec
     let mut bounds = measured(frame)?;
     if !crate::reshape::is_similarity(frame) {
         // Restroking a skewed centerline can miss the original stroke's corners.
-        let margin = drawn.visual_bounds(n).zip(n.geometric_bounds_with(symbols)).map_or(0.0, |(v, g)| farthest_side(v, g));
+        let margin = drawn.stroke_margin(n).max(drawn.member_stroke_margin(n, &mut HashMap::new()));
         bounds = grown_square_in(bounds, margin, frame);
         if let Some(page) = measured(Affine::IDENTITY) {
             bounds = bounds.intersect(frame.transform_rect_bbox(page));
@@ -2026,6 +2026,33 @@ impl<'s, 'd> Drawn<'s, 'd> {
         self.charge_work(INSTANCE_WORK)?;
         self.instances.set(InstanceCount { left, paid, counted: counted + 1 });
         Some(())
+    }
+
+    /// How far the box that `n` paints in goes past the box of its geometry.
+    fn stroke_margin(&self, n: &Node) -> f64 {
+        self.visual_bounds(n).zip(n.geometric_bounds_with(self.symbols)).map_or(0.0, |(v, g)| farthest_side(v, g))
+    }
+
+    /// The largest [`Self::stroke_margin`] of an object in `n`, or of `n` when it holds none: a larger object
+    /// beside a stroked one hides that margin in the boxes of both. `known` has the margins in the art of the
+    /// symbols that were looked into.
+    fn member_stroke_margin(&self, n: &Node, known: &mut HashMap<String, f64>) -> f64 {
+        match &n.kind {
+            NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
+                children.iter().filter(|c| c.visible).map(|c| self.member_stroke_margin(c, known)).fold(0.0, f64::max)
+            }
+            NodeKind::SymbolInstance { symbol, xf } => {
+                let inside = known.get(symbol).copied().unwrap_or_else(|| {
+                    // A symbol that shows itself adds nothing more.
+                    known.insert(symbol.clone(), 0.0);
+                    let margin = self.symbols.symbol(symbol).map_or(0.0, |s| self.member_stroke_margin(&s.art, known));
+                    known.insert(symbol.clone(), margin);
+                    margin
+                });
+                self.stroke_margin(n).max(inside * vectorcraft_doc::image_quad::max_stretch(*xf))
+            }
+            _ => self.stroke_margin(n),
+        }
     }
 
     /// See [`visual_bounds`].

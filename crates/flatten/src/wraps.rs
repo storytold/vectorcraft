@@ -3,6 +3,7 @@
 use std::cell::Cell;
 use std::sync::Arc;
 
+use craft_geom::PathData;
 use serde_json::{Value, json};
 use vectorcraft_doc::text::{MAX_TAKEN_WRAP, clipping_wrap_members, wrap_members, wrap_outline_units};
 use vectorcraft_doc::{Node, NodeKind, TextWrap};
@@ -174,15 +175,20 @@ pub fn pieces_keep(wrap: TextWrap, pieces: &[Arc<Node>], source_units: usize) ->
 }
 
 /// Whether the pieces of `n` are few enough for type to run into, or inside, their joined area. A clipping
-/// path that clips to where members overlap wraps type by that area ([`clips_in_one_piece`]).
+/// path that clips to where members overlap wraps type by that area ([`clip_pieces_join`]).
 pub fn pieces_join(n: &Node) -> bool {
-    wrap_outline_units(n) <= MAX_JOINED_UNITS || (n.is_clipping_path() && clips_in_one_piece(n)) || wrap_members(n).len() < 2
+    wrap_outline_units(n) <= MAX_JOINED_UNITS || (n.is_clipping_path() && clip_pieces_join(n)) || wrap_members(n).len() < 2
 }
 
-/// Whether `n` wraps type by one piece where it is a clipping path, because it or a group in it clips to
-/// where its members overlap.
-pub fn clips_in_one_piece(n: &Node) -> bool {
-    n.clips_by_overlap() || (n.holds_clip_overlap() && clipping_wrap_members(&Arc::new(n.clone())).len() < 2)
+/// Whether `n` wraps type by one piece, or by few enough to join, where it is a clipping path, because it or
+/// a group in it clips to where its members overlap.
+pub fn clip_pieces_join(n: &Node) -> bool {
+    if !n.holds_clip_overlap() {
+        return false;
+    }
+    let pieces = clipping_wrap_members(&Arc::new(n.clone()));
+    let units = |piece: &PathData| piece.subpaths.iter().fold(piece.subpaths.len(), |sum, s| sum + s.anchors.len());
+    pieces.len() < 2 || pieces.iter().map(units).sum::<usize>() <= MAX_JOINED_UNITS
 }
 
 /// Whether type runs into, or inside, the joined area of `source` as its options ask, and cannot do so
@@ -258,15 +264,19 @@ mod tests {
     }
 
     /// A clipping path wraps by one piece when all of it is one overlap, its own or that of the only group
-    /// in it. A second member makes two pieces, and so does a group that is no clipping path.
+    /// in it. A second member makes two pieces, which join when what they clip to has few enough anchors. A
+    /// group that is no clipping path has all the anchors of its members.
     #[test]
     fn a_clipping_path_joins_where_all_of_it_is_one_overlap() {
         let mut overlap = Node::group(NodeId(1), vec![disk(2, 0.0), disk(3, 30.0)]);
         overlap.extras_mut().clip_intersect = true;
         let inner = Arc::new(overlap.clone());
+        let small = craft_geom::shapes::rectangle(kurbo::Rect::new(200.0, 0.0, 210.0, 10.0));
+        let small = Node::path(NodeId(6), small, Appearance::default());
         let cases = [
             ("its own overlap", overlap, true),
             ("a group in it", Node::group(NodeId(4), vec![Arc::clone(&inner)]), true),
+            ("a group and a small path", Node::group(NodeId(4), vec![Arc::clone(&inner), Arc::new(small)]), true),
             ("a group and a path", Node::group(NodeId(4), vec![inner, disk(5, 200.0)]), false),
         ];
         for (case, mut n, joins) in cases {

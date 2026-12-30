@@ -313,32 +313,60 @@ pub(super) struct RegionSpots {
 
 impl RegionSpots {
     /// The inks in `spots` and the Registration in the region of `elems` that `sources` cover; `None`
-    /// without either.
+    /// without either. What an opaque fill covers is left out.
     pub(super) fn of(elems: &[Elem], sources: &[usize], spots: &SpotInks) -> Option<Self> {
-        fn visit(elems: &[Elem], sources: &[usize], inks: &mut BTreeSet<usize>, found: &mut RegionSpots) {
-            for e in in_region(elems, sources).filter(|e| e.opacity > 0.0) {
-                let inside = |shape: &usize| sources.binary_search(shape).is_ok();
-                match &e.body {
-                    Body::Fills { shape, fills } if inside(shape) => {
-                        for f in fills.iter().filter(|f| f.opacity > 0.0) {
-                            found.by_plate &= blends_inks(f.blend) && f.plates.as_ref().is_none_or(|p| p.by_plate);
-                            found.registration |= f.plates.as_ref().is_some_and(|p| p.registration.is_some());
-                            inks.extend(f.plates.iter().flat_map(|p| &p.spots).map(|(i, _)| *i));
-                        }
-                    }
-                    Body::Group { clip, children } if clip.as_ref().is_none_or(inside) => visit(children, sources, inks, found),
-                    _ => continue,
+        /// What the fills of a stack have, those under the last one that covers them left out.
+        struct Stack {
+            inks: BTreeSet<usize>,
+            registration: bool,
+            by_plate: bool,
+            covers: bool,
+        }
+        impl Stack {
+            const EMPTY: Stack = Stack { inks: BTreeSet::new(), registration: false, by_plate: true, covers: false };
+
+            fn put(&mut self, over: Stack) {
+                if over.covers {
+                    *self = over;
+                    return;
                 }
-                found.by_plate &= blends_inks(e.blend);
+                self.inks.extend(over.inks);
+                self.registration |= over.registration;
+                self.by_plate &= over.by_plate;
             }
         }
-        let mut found = RegionSpots { inks: vec![], registration: false, others: vec![], by_plate: true };
-        let mut inks = BTreeSet::new();
-        visit(elems, sources, &mut inks, &mut found);
-        if found.registration {
-            found.others = spots.unprinted(&inks);
+        fn fill(f: &Fill) -> Stack {
+            let plates = f.plates.as_ref();
+            Stack {
+                inks: plates.iter().flat_map(|p| &p.spots).map(|(i, _)| *i).collect(),
+                registration: plates.is_some_and(|p| p.registration.is_some()),
+                by_plate: blends_inks(f.blend) && plates.is_none_or(|p| p.by_plate),
+                covers: f.covers() && !f.leaves_inks,
+            }
         }
-        found.inks = inks.into_iter().collect();
+        fn visit(elems: &[Elem], sources: &[usize]) -> Stack {
+            let mut found = Stack::EMPTY;
+            let inside = |shape: &usize| sources.binary_search(shape).is_ok();
+            for e in in_region(elems, sources).filter(|e| e.opacity > 0.0) {
+                let mut drawn = match &e.body {
+                    Body::Fills { shape, fills } if inside(shape) => {
+                        let mut drawn = Stack::EMPTY;
+                        fills.iter().filter(|f| f.opacity > 0.0).for_each(|f| drawn.put(fill(f)));
+                        drawn
+                    }
+                    Body::Group { clip, children } if clip.as_ref().is_none_or(inside) => visit(children, sources),
+                    _ => continue,
+                };
+                drawn.by_plate &= blends_inks(e.blend);
+                // A clear member of a knockout group opens what the ones under it cover.
+                drawn.covers &= e.knockout != Knockout::On && !e.masked && e.opacity >= 1.0 && e.blend == BlendMode::Normal;
+                found.put(drawn);
+            }
+            found
+        }
+        let Stack { inks, registration, by_plate, .. } = visit(elems, sources);
+        let others = if registration { spots.unprinted(&inks) } else { vec![] };
+        let found = RegionSpots { inks: inks.into_iter().collect(), registration, others, by_plate };
         (found.registration || !found.inks.is_empty()).then_some(found)
     }
 
@@ -2124,7 +2152,7 @@ mod tests {
     use super::*;
     use vectorcraft_color::cms::{self, Cms, ColorSettings, DEVICE_CMYK};
     use vectorcraft_color::{ContourDirection, ContourGradient, Gradient, GradientMethod, GradientStop};
-    use vectorcraft_doc::{Appearance, ImageObject, NodeId, OpacityMask};
+    use vectorcraft_doc::{Appearance, AppearanceItem, FillLayer, ImageObject, NodeId, OpacityMask};
 
     include!("../../engine/src/tests/support/cmd/flatten/compose/tests.rs");
 
@@ -2442,6 +2470,48 @@ mod tests {
             let sources: Vec<usize> = (0..builder.shapes.len()).collect();
             assert_eq!((elems.len(), sources.len()), (2, 2));
             assert_eq!(smooth_region(&elems, &sources), !overprint, "overprint {overprint}");
+        }
+    }
+
+    /// Registration that an opaque fill or object covers is not in the region, and neither is its blending
+    /// mode. A see-through or overprinting one leaves both.
+    #[test]
+    fn a_region_has_no_registration_that_an_opaque_fill_covers() {
+        let doc = super::super::Document::new(10.0, 10.0);
+        let (placed, converted) = Default::default();
+        let marks = || {
+            let mut marks = FillLayer::new(Paint::registration());
+            marks.blend = BlendMode::Hue;
+            AppearanceItem::Fill(marks)
+        };
+        let cyan = |opacity: f32, overprint: bool| {
+            let cyan = FillLayer::new(Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0)));
+            AppearanceItem::Fill(FillLayer { opacity, overprint, ..cyan })
+        };
+        let node = |id: u64, items: Vec<AppearanceItem>| {
+            let look = Appearance { items, ..Default::default() };
+            Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look)
+        };
+        for (opacity, overprint, shows) in [(1.0, false, false), (0.5, false, true), (1.0, true, true)] {
+            let apart = vec![node(1, vec![marks()]), node(2, vec![cyan(opacity, overprint)])];
+            for art in [vec![node(1, vec![marks(), cyan(opacity, overprint)])], apart] {
+                let inks = SpotInks {
+                    doc: &doc,
+                    placed: &placed,
+                    converted: &converted,
+                    converts_all: true,
+                    images: false,
+                    names: vec![],
+                    separated: 0,
+                    conflicting_plates: true,
+                };
+                let mut builder = Builder { cmyk: true, overprints: Some(DiscardWhite::new(false)), spots: Some(inks), ..Default::default() };
+                let elems: Vec<Elem> = art.iter().filter_map(|n| builder.elem(n)).collect();
+                let sources: Vec<usize> = (0..builder.shapes.len()).collect();
+                let found = RegionSpots::of(&elems, &sources, builder.spots.as_ref().unwrap());
+                let found = found.map(|f| (f.registration, f.by_plate));
+                assert_eq!(found, shows.then_some((true, false)), "{} objects, {opacity} {overprint}", art.len());
+            }
         }
     }
 

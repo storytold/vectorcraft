@@ -6975,6 +6975,27 @@ fn contours_drawn_one_by_one_have_the_random_values_of_the_whole_path() {
     }
 }
 
+/// A nib of random size on a stroke with a width profile stays within `random_reach`, also when the profile
+/// is wider on one side, and a profile that the brush does not use changes nothing.
+#[test]
+fn random_reach_holds_a_nib_that_a_width_profile_widens() {
+    let doc = Document::new(300.0, 100.0);
+    let mut nib = calli(0.0, 100.0, 40.0);
+    let BrushKind::Calligraphic(c) = &mut nib.kind else { panic!("calligraphic brush") };
+    c.variation = [0.0, 0.0, 1.0];
+    let path = line(0.0, 0.0, 100.0, 0.0);
+    let reach = |stroke: &StrokeLayer| random_reach(&nib, &path, stroke, Node::visual_bounds).unwrap();
+    for ((left, right), used, want) in [((2.0, 2.0), true, 41.0), ((3.0, 0.0), true, 61.5), ((0.0, 3.0), true, 61.5), ((2.0, 2.0), false, 20.5)] {
+        let mut s = stroke(1.0);
+        s.profile = Some(vectorcraft_doc::WidthProfile { points: vec![(0.0, left, right), (1.0, left, right)] });
+        s.brush_uses_width_profile = used;
+        assert!((reach(&s) - want).abs() < 1e-9, "{left} {right} {used}: {}", reach(&s));
+        let b = bounds(&stroke_pieces(&doc, &nib, &path, &s));
+        let past = b.y1.max(-b.y0);
+        assert!(past <= reach(&s) + 1e-6 && past > want * 0.9, "{left} {right} {used}: {past}");
+    }
+}
+
 /// Wherever a path lies, and so whatever random values its stroke draws, the brush art stays within
 /// `random_reach` of the path. Brushes without random values have none.
 #[test]

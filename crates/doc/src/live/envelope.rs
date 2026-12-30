@@ -296,8 +296,8 @@ impl EnvelopeOptions {
 
     /// These options for an envelope around `content`, which has not moved yet, when its frame `frame` moves to
     /// `composed`. Where the envelope then keeps the page's axes ([`envelope_frame`]), the shifts in points
-    /// take the scale. So do the shares of content without a width or height, whose length can be the other
-    /// side's ([`envelope_margin_lengths`]).
+    /// take the scale. So do the shares of content without a width or height, before the move or after it, whose
+    /// length can be the other side's ([`envelope_margin_lengths`]).
     pub(crate) fn moved(self, composed: Affine, content: &[Arc<Node>], frame: Affine) -> Self {
         if self.bounds_shift == [0.0; 4] || envelope_frame(composed) != Affine::IDENTITY {
             return self;
@@ -309,7 +309,9 @@ impl EnvelopeOptions {
         // The lengths that the shares are of, before and after, for content without a width or height.
         let lengths = inside.then(|| content_geometry(content, to_frame)).flatten().and_then(|r| {
             let of = |w: f64, h: f64| envelope_margin_lengths(Rect::new(0.0, 0.0, w, h)).unwrap_or([1.0; 4]);
-            (r.width() < 1e-6 || r.height() < 1e-6).then(|| (of(r.width(), r.height()), of(r.width() * h, r.height() * v)))
+            let (before, after) = ((r.width(), r.height()), (r.width() * h, r.height() * v));
+            let short = |(w, h): (f64, f64)| w < 1e-6 || h < 1e-6;
+            (short(before) || short(after)).then(|| (of(before.0, before.1), of(after.0, after.1)))
         });
         let bounds_shift = std::array::from_fn(|side| {
             let shift = self.bounds_shift[side];
@@ -2176,6 +2178,32 @@ mod tests {
                 options.bounds_shift = [-0.1, 0.0, 10.0, 0.0];
             }
         });
+    }
+
+    /// Content whose box is moved inward maps from the scaled box also when a scale leaves it without a height or
+    /// width, or gives it one: the shares then are of other lengths ([`envelope_margin_lengths`]).
+    #[test]
+    fn an_inward_shift_follows_a_scale_that_ends_or_starts_a_side() {
+        let content = |w: f64, h: f64| {
+            let line = craft_geom::SubPath::polyline(&[Point::new(0.0, 0.0), Point::new(w, h)], false);
+            [Arc::new(Node::path(NodeId(1), PathData::single(line), crate::Appearance::default_art()))]
+        };
+        for ((w, h), bounds_shift, (x, y)) in [
+            ((100.0, 1.0), [-0.25, 0.0, 0.0, 0.0], (1.0, 1e-7)),
+            ((100.0, 1e-5), [-0.25, -0.25, 10.0, 10.0], (0.05, 0.05)),
+            ((1e-5, 100.0), [10.0, 10.0, -0.25, -0.25], (0.05, 0.05)),
+            ((100.0, 1.0), [-0.25, 0.0, 5.0, 0.0], (2.0, 3.0)),
+            ((100.0, 5e-7), [-2e-9, 0.0, 0.0, 0.0], (1.0, 1e4)),
+        ] {
+            let options = EnvelopeOptions { bounds_shift, distort_appearance: false, ..EnvelopeOptions::NEW };
+            let scale = Affine::scale_non_uniform(x, y);
+            let before = options.source_box(Rect::new(0.0, 0.0, w, h));
+            let after = options.moved(scale, &content(w, h), Affine::IDENTITY).source_box(Rect::new(0.0, 0.0, w * x, h * y));
+            let want = scale.transform_rect_bbox(before);
+            let off = [(after.x0, want.x0), (after.y0, want.y0), (after.x1, want.x1), (after.y1, want.y1)].map(|(a, b)| (a - b).abs());
+            assert_eq!(off.map(|off| off <= 1e-9 * w.max(h)), [true; 4], "{w} x {h} scaled by {x} x {y}: {after:?}, not {want:?}");
+            assert_ne!(before, Rect::new(0.0, 0.0, w, h), "the shift moves the box");
+        }
     }
 
     /// The table of kept warp grids stays bounded: full of envelopes that still exist, it drops one

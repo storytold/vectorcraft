@@ -123,6 +123,8 @@ fn preview_id(bytes: &Arc<Vec<u8>>) -> u64 {
 static PREVIEW_COLORS: LazyLock<Mutex<PreviewColors>> = LazyLock::new(Default::default);
 /// The most previews whose colors are remembered, and the most color settings of each.
 const PREVIEW_COLORS_KEPT: (usize, usize) = (4096, 8);
+/// The most previews that are remembered as ones whose colors were dropped.
+const PREVIEWS_FORGOTTEN: usize = 65_536;
 
 /// See [`PREVIEW_COLORS`].
 #[derive(Default)]
@@ -130,9 +132,44 @@ struct PreviewColors {
     /// By [`file_preview`]: when each was looked up last, and its color settings ([`preview_colors`]).
     previews: HashMap<u64, (u64, Vec<u64>)>,
     clock: u64,
+    /// The previews whose color settings were dropped for others. They are not taken for new ones, which
+    /// would accept colors that they do not have.
+    forgotten: HashSet<u64>,
+    /// Whether more were dropped than `forgotten` holds: any preview without color settings can be one.
+    forgot_more: bool,
 }
 
 impl PreviewColors {
+    /// Whether the color settings of preview `id` were dropped.
+    fn forgot(&self, id: u64) -> bool {
+        !self.previews.contains_key(&id) && (self.forgot_more || self.forgotten.contains(&id))
+    }
+
+    /// Drop the color settings of preview `id`.
+    fn forget(&mut self, id: u64) {
+        self.previews.remove(&id);
+        if self.forgotten.len() >= PREVIEWS_FORGOTTEN {
+            self.forgotten.clear();
+            self.forgot_more = true;
+        }
+        if !self.forgot_more {
+            self.forgotten.insert(id);
+        }
+    }
+
+    /// Whether preview `id` is right in the color settings `now`. One of which nothing was ever known counts as
+    /// made with them.
+    fn shows_now(&mut self, id: u64, now: u64) -> bool {
+        if self.forgot(id) {
+            return false;
+        }
+        let colors = self.of(id);
+        if colors.is_empty() {
+            colors.push(now);
+        }
+        colors.contains(&now)
+    }
+
     /// The color settings that preview `id` is right in, marked used.
     fn of(&mut self, id: u64) -> &mut Vec<u64> {
         self.clock += 1;
@@ -140,8 +177,9 @@ impl PreviewColors {
             && !self.previews.contains_key(&id)
             && let Some(oldest) = self.previews.iter().min_by_key(|(_, (used, _))| *used).map(|(id, _)| *id)
         {
-            self.previews.remove(&oldest);
+            self.forget(oldest);
         }
+        self.forgotten.remove(&id);
         let (used, colors) = self.previews.entry(id).or_default();
         *used = self.clock;
         colors
@@ -180,37 +218,39 @@ pub fn note_preview_colors(key: &str, bytes: &Arc<Vec<u8>>, cms: &vectorcraft_co
 }
 
 /// Remember of the saved preview `bytes`, stored for file `copy` too, the color settings known of it for
-/// file `key`, unless some are known for `copy` already.
+/// file `key`, or that they were dropped, unless some are known for `copy` already.
 pub fn copy_preview_colors(key: &str, copy: &str, bytes: &Arc<Vec<u8>>) {
     let (id, copy) = (file_preview(key, bytes), file_preview(copy, bytes));
     let mut kept = lock(&PREVIEW_COLORS);
-    if kept.previews.contains_key(&id) && !kept.previews.contains_key(&copy) {
+    if kept.previews.contains_key(&copy) {
+        return;
+    }
+    if kept.previews.contains_key(&id) {
         let colors = kept.of(id).clone();
         *kept.of(copy) = colors;
+    } else if kept.forgot(id) {
+        kept.forget(copy);
     }
 }
 
 /// Whether the saved preview `bytes` shows file `key` as the color settings `cms` do. `None` when
-/// nothing is known of it ([`note_preview_colors`]).
+/// nothing was ever known of it ([`note_preview_colors`]). `false` when what was known was dropped for
+/// other previews, so that the file is read again.
 pub fn preview_shows(key: &str, bytes: &Arc<Vec<u8>>, cms: &vectorcraft_color::cms::Cms) -> Option<bool> {
     let (id, now) = (file_preview(key, bytes), preview_colors(cms));
     let mut kept = lock(&PREVIEW_COLORS);
+    if kept.forgot(id) {
+        return Some(false);
+    }
     kept.previews.contains_key(&id).then(|| kept.of(id).contains(&now))
 }
 
-/// [`preview_shows`] in the active color settings. A preview of which nothing is known, as one of a
+/// [`preview_shows`] in the active color settings. A preview of which nothing was ever known, as one of a
 /// document just opened, counts as made with those it is first drawn in.
 fn preview_shows_now(key: &str, bytes: &Arc<Vec<u8>>) -> bool {
     let cms = vectorcraft_color::cms::active();
     let (id, now) = (file_preview(key, bytes), preview_colors(&cms));
-    let mut kept = lock(&PREVIEW_COLORS);
-    let colors = kept.of(id);
-    if colors.is_empty() {
-        colors.push(now);
-        true
-    } else {
-        colors.contains(&now)
-    }
+    lock(&PREVIEW_COLORS).shows_now(id, now)
 }
 
 /// How a bitmap's images are drawn: (marked when undecoded, smoothed
@@ -2864,6 +2904,29 @@ mod tests {
             xf: Affine::IDENTITY,
             placement: Default::default(),
         }
+    }
+
+    /// A preview whose color settings were dropped for those of others is not taken for a new one, which would
+    /// show it as right in any settings, until its colors are noted again.
+    #[test]
+    fn a_preview_whose_colors_were_dropped_is_not_taken_for_a_new_one() {
+        let mut kept = PreviewColors::default();
+        let (first, other) = (1, 2);
+        assert!(kept.shows_now(0, first), "a new preview has the colors it is first shown in");
+        assert!(!kept.shows_now(0, other));
+        for id in 1..=PREVIEW_COLORS_KEPT.0 as u64 {
+            kept.of(id).push(first);
+        }
+        assert_eq!([kept.shows_now(0, first), kept.shows_now(0, other)], [false, false], "dropped for the last one");
+        assert!(kept.shows_now(u64::MAX, other), "one of which nothing was known");
+        kept.of(0).push(other);
+        assert_eq!([kept.shows_now(0, first), kept.shows_now(0, other)], [false, true], "noted again");
+        // Past the limit on what is remembered, one that is not known can be one that was dropped.
+        for id in 0..=PREVIEWS_FORGOTTEN as u64 {
+            kept.forget(1_000_000 + id);
+        }
+        assert!(!kept.shows_now(u64::MAX - 1, other));
+        assert!(kept.forgotten.is_empty());
     }
 
     /// A linked file that workers read too often is not read again before the pause ends. Art made with

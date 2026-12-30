@@ -26,9 +26,10 @@ use kurbo::{ParamCurveArclen, PathSeg};
 use vectorcraft_color::{Color, GradientPaint, Paint};
 use vectorcraft_doc::text::MAX_AKI;
 use vectorcraft_doc::{
-    AreaOptions, Burasagari, CharPosition, CharStyle, ColorMode, Composer, DocSetup, Document, FirstBaseline, HyphenationOptions,
+    AppearanceItem, AreaOptions, Burasagari, CharPosition, CharStyle, ColorMode, Composer, DocSetup, Document, FirstBaseline, HyphenationOptions,
     JustificationOptions, Justify, Kinsoku, KinsokuShoriType, LineCap, LineJoin, Mojikumi, Node, NodeId, NodeKind, ParaDirection, ParaStyle,
-    PathAlign, PathEffect, ScriptMetrics, SingleWordJustify, TabAlign, TabStop, TextKind, TextObject, TextRun, VerticalAlign,
+    PathAlign, PathEffect, ScriptMetrics, SingleWordJustify, StrokeAlign, StrokeLayer, TabAlign, TabStop, TextKind, TextObject, TextRun,
+    VerticalAlign,
 };
 
 use super::paints::writable_gradient;
@@ -854,7 +855,6 @@ fn wrap_source_held(n: &Node, styled: &HashMap<NodeId, Arc<Node>>, has_style: &m
 /// fitted to corners? The reader compares objects with such dashes with their drawn look, only so
 /// many in a file, and reads a brush where the Brushes panel keeps it.
 fn solid_items(n: &Node) -> bool {
-    use vectorcraft_doc::AppearanceItem;
     n.appearance.items.iter().filter(|i| !i.paint().is_none()).all(|i| {
         let line = match i {
             AppearanceItem::Fill(_) => true,
@@ -872,7 +872,6 @@ fn solid_items(n: &Node) -> bool {
 /// wrap options of their own; each without effects, graphic style, opacity mask or graph
 /// ([`own_plain`]). Each subpath has two anchors or more.
 fn plain_wrap_art(n: &Node, styled: &HashMap<NodeId, Arc<Node>>, has_style: &mut dyn FnMut(&Node) -> bool) -> bool {
-    use vectorcraft_doc::AppearanceItem;
     let solid = |p: &Paint| matches!(p, Paint::Solid { .. });
     let mut painted = || {
         if styled.contains_key(&n.id) {
@@ -1394,18 +1393,148 @@ fn held_char(s: &CharStyle, [fill, stroke]: [Paint; 2], style_name: Option<Strin
     }
 }
 
-/// Character attributes `s` as type draws them: without a stroke, its weight, cap, join, miter limit
-/// and overprint draw nothing, and are at their defaults.
+/// `doc` with the stroke that the characters of a type object in one run have inside or outside their outlines
+/// as a stroke of the object's own ([`with_own_stroke`]): an art style holds its side, and the text
+/// document has no place for it. That is type on the layers, in their groups too, outside threads,
+/// graphs, Objects on Path groups (which take no type with an art style), groups whose effects change their
+/// members' outlines and clipping paths. The ids of that type come with it. `None` when there is none.
+pub(in crate::ai_editing) fn with_own_strokes(doc: &Document) -> Option<(Document, HashSet<NodeId>)> {
+    fn walk(n: &Arc<Node>, threaded: &HashSet<NodeId>, ids: &mut Vec<NodeId>) -> Option<Arc<Node>> {
+        if let NodeKind::Text(t) = &n.kind {
+            let own = if threaded.contains(&n.id) { None } else { with_own_stroke(n, t).map(Arc::new) };
+            ids.extend(own.is_some().then_some(n.id));
+            return own;
+        }
+        let members = super::styles::members(n)?;
+        if n.extras().graph.is_some() || n.extras().objects_on_path.is_some() {
+            return None;
+        }
+        let (clip, before) = (n.clipping_path_index(), ids.len());
+        let mut member = |(i, c): (usize, &Arc<Node>)| if clip == Some(i) { None } else { walk(c, threaded, ids) };
+        let made: Vec<Option<Arc<Node>>> = members.iter().enumerate().map(&mut member).collect();
+        if made.iter().all(Option::is_none) {
+            return None;
+        }
+        if super::styles::bakes_members(n) {
+            ids.truncate(before);
+            return None;
+        }
+        let mut out = (**n).clone();
+        for (c, made) in out.children_mut()?.iter_mut().zip(made) {
+            if let Some(made) = made {
+                *c = made;
+            }
+        }
+        Some(Arc::new(out))
+    }
+    let threaded: HashSet<NodeId> = doc.text_threads.iter().flatten().copied().collect();
+    let mut ids = vec![];
+    let made: Vec<Option<Arc<Node>>> = doc.layers.iter().map(|l| walk(l, &threaded, &mut ids)).collect();
+    if ids.is_empty() {
+        return None;
+    }
+    let mut out = doc.clone();
+    for (layer, made) in out.layers.iter_mut().zip(made) {
+        if let Some(made) = made {
+            *layer = made;
+        }
+    }
+    Some((out, ids.into_iter().collect()))
+}
+
+/// Type `n` (`t`) with the stroke of its characters as a stroke of the object's own, right above its
+/// characters and at the weight they draw it in the document. `None` for type with characters in
+/// several runs, which paint one after the other, each over the strokes before it; for type without a
+/// stroke of a solid color inside or outside its outlines, for a stroke that an art
+/// style doesn't hold (one that overprints) or that is compared with the drawn look first (dashes aligned
+/// to corners), and for type that the text document doesn't hold ([`holds_type`]), that has Dynamic Text
+/// or inline graphics, defines the knockout shape by its opacity, is drawn unevenly scaled or in
+/// perspective, has a visible Pathfinder or other stroke-reading effect on the object or one of
+/// its fills or strokes, or has a scaled stroke outside the reader's ranges.
+fn with_own_stroke(n: &Node, t: &TextObject) -> Option<Node> {
+    let mut styles = t.runs.iter().filter(|r| !r.text.is_empty()).map(|r| &r.style);
+    let one = styles.next().filter(|s| s.has_stroke() && s.stroke_align != StrokeAlign::Center)?;
+    let mut stroke = one.stroke_layer();
+    let corners = stroke.dash.as_ref().is_some_and(|d| d.align_corners && d.is_dashed());
+    if styles.next().is_some() || !matches!(stroke.paint, Paint::Solid { .. }) || stroke.overprint || corners {
+        return None;
+    }
+    let own_look = n.knockout_shape || n.projection().is_some() || super::styles::inline_type(n);
+    if t.dynamic_text || own_look || !holds_type(t, true) {
+        return None;
+    }
+    let ap = &n.appearance;
+    let mut effects = ap.effects.iter().chain(ap.items.iter().flat_map(AppearanceItem::effects));
+    if effects.any(|e| vectorcraft_effects::reads_strokes(e) || (e.visible && vectorcraft_effects::is_pathfinder(&e.id))) {
+        return None;
+    }
+    scale_stroke(&mut stroke, even_scale(t.xf)?);
+    let mut held = stroke.clone();
+    held.keep_in_range();
+    if held != stroke {
+        return None;
+    }
+    let mut out = n.clone();
+    let NodeKind::Text(t) = &mut out.kind else { return None };
+    for r in &mut t.runs {
+        r.style.set_stroke_layer(&StrokeLayer::new(Paint::None, 0.0));
+        r.style.overprint_stroke = false;
+    }
+    let at = ap.contents_at();
+    out.appearance.contents_index = ap.contents_index.map(|_| at);
+    out.appearance.items.insert(at, AppearanceItem::Stroke(stroke));
+    Some(out)
+}
+
+/// Type `n`, made by [`with_own_stroke`] (the document's scale may have changed since), with that
+/// stroke on its characters again, as the text document holds it: for type whose art style can't be
+/// written. `None` when it has no such stroke.
+pub(super) fn with_character_stroke(n: &Node) -> Option<Node> {
+    let mut out = n.clone();
+    let NodeKind::Text(t) = &mut out.kind else { return None };
+    let at = n.appearance.contents_at();
+    let AppearanceItem::Stroke(stroke) = n.appearance.items.get(at)? else { return None };
+    let mut stroke = stroke.clone();
+    scale_stroke(&mut stroke, 1.0 / even_scale(t.xf)?);
+    for r in &mut t.runs {
+        r.style.set_stroke_layer(&stroke);
+    }
+    out.appearance.items.remove(at);
+    Some(out)
+}
+
+/// `stroke` with its weight and dashes `scale` times as large.
+fn scale_stroke(stroke: &mut StrokeLayer, scale: f64) {
+    stroke.width *= scale;
+    if let Some(d) = &mut stroke.dash {
+        d.scale(scale);
+    }
+}
+
+/// How many times as large `xf` draws lengths in every direction. `None` where it draws them
+/// unevenly or flat.
+fn even_scale(xf: Affine) -> Option<f64> {
+    let [a, b, c, d, ..] = xf.as_coeffs();
+    let (x, y) = (a.hypot(b), c.hypot(d));
+    let even = (x - y).abs() <= 1e-9 * x.max(y) && (a * c + b * d).abs() <= 1e-9 * x * y;
+    (even && x > 0.0 && x.is_finite()).then_some(x)
+}
+
+/// Character attributes `s` as type draws them: without a drawn stroke, its cap, join, miter limit,
+/// dashes, alignment and overprint are at their defaults. Only a stroke without paint has its weight
+/// reset.
 fn drawn(s: CharStyle) -> CharStyle {
-    if !s.stroke.is_none() {
+    if s.has_stroke() {
         return s;
     }
     let unstroked = CharStyle::default();
     CharStyle {
-        stroke_width: unstroked.stroke_width,
+        stroke_width: if s.stroke.is_none() { unstroked.stroke_width } else { s.stroke_width },
         stroke_cap: unstroked.stroke_cap,
         stroke_join: unstroked.stroke_join,
         stroke_miter_limit: unstroked.stroke_miter_limit,
+        stroke_dash: unstroked.stroke_dash,
+        stroke_align: unstroked.stroke_align,
         overprint_stroke: unstroked.overprint_stroke,
         ..s
     }
@@ -3198,7 +3327,7 @@ mod tests {
     /// number already opens so on every curve.
     #[test]
     fn type_on_a_path_is_compared_at_the_spacing_it_is_read_with() {
-        use vectorcraft_doc::{Appearance, AppearanceItem, Dash, StrokeLayer};
+        use vectorcraft_doc::{Appearance, Dash};
         // A curve from left to right: over its ends, the letters outside it, or under them (`inside`),
         // the letters inside it.
         let curve = |radius: f64, inside: bool| {

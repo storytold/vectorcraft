@@ -41,6 +41,91 @@ fn pathfinder_operations_count_their_booleans() {
     assert!(vectorcraft_three_d::within_geometry_work(least - 1, || compound_shape_area(None, &shape, None)).is_none());
 }
 
+/// The live Pathfinder effects that join shapes, and a compound shape, close a gap between their members that
+/// is too thin to see. A member that a compound shape subtracts is not put on the edge beside it.
+#[test]
+fn live_operations_that_join_members_close_a_thin_gap() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let members = || vec![sq(1, 0.0, red), sq(2, 10.004, red)];
+    let contours = |shapes: &[Arc<Node>]| shapes.iter().filter_map(|n| geometry(n)).map(|(p, _)| p.subpaths.len()).sum::<usize>();
+    for effect in ["pathfinder.add", "pathfinder.exclude", "pathfinder.merge"] {
+        let mut group = Node::group(NodeId(10), members());
+        group.appearance.effects.push(Effect { id: effect.into(), params: serde_json::json!({}), visible: true });
+        assert_eq!(contours(&pathfinder_children(None, &group, None).unwrap()), 1, "{effect}");
+    }
+    let mut shape = Node::group(NodeId(10), members());
+    shape.extras_mut().compound_shape = true;
+    assert_eq!(compound_shape_area(None, &shape, None).unwrap().subpaths.len(), 1);
+
+    let mut parts: Vec<(PathData, FillRule)> = members().iter().filter_map(|n| geometry(n)).collect();
+    let drawn = parts.clone();
+    close_member_gaps(&[(po::BoolOp::Union, 1), (po::BoolOp::Difference, 1)], &mut parts).unwrap();
+    assert_eq!(parts, drawn);
+}
+
+#[test]
+fn stopping_the_gap_search_keeps_the_gap_and_reports_an_incomplete_effect() {
+    let red = Color::rgb(1.0, 0.0, 0.0);
+    let leaves = [sq(1, 0.0, red).as_ref().clone(), sq(2, 10.004, red).as_ref().clone()];
+    let unite = || united_leaves(&leaves, po::DEFAULT_PRECISION, po::DEFAULT_PRECISION).unwrap().0;
+    assert_eq!(unite().subpaths.len(), 1);
+    // End the work limit before reading the effect state so the limit itself cannot set it.
+    let (fallback, incomplete) = crate::noting_incomplete_effects(|| vectorcraft_three_d::within_geometry_work(0, unite));
+    assert_eq!(fallback.subpaths.len(), 2);
+    assert!(incomplete);
+}
+
+/// A member that is added in front of one that cuts closes the gap to the edge of the cut, and is not put on an
+/// edge that the cut removed.
+#[test]
+fn members_close_gaps_to_what_a_cut_leaves() {
+    use po::BoolOp::{Difference, Union};
+    let bar = |x0: f64, x1: f64| (shapes::rectangle(Rect::new(x0, 0.0, x1, 10.0)), FillRule::NonZero);
+    let members = [(Union, 1), (Difference, 1), (Union, 1)];
+    let mut parts = [bar(0.0, 20.0), bar(10.0, 30.0), bar(10.004, 15.0)];
+    close_member_gaps(&members, &mut parts).unwrap();
+    assert_eq!(member_area(&members, &parts).unwrap().subpaths.len(), 1);
+
+    let mut parts = [bar(0.0, 20.0), bar(10.0, 30.0), bar(20.004, 25.0)];
+    let drawn = parts.clone();
+    close_member_gaps(&members, &mut parts).unwrap();
+    assert_eq!(parts, drawn);
+}
+
+/// Past the segments that the areas after the cuts can use, a compound shape is incomplete only when a member
+/// beside an edge leaves a thin gap. Without one it is made in full, as when no gaps are looked for.
+#[test]
+fn a_compound_shape_past_the_area_limit_is_incomplete_only_with_a_gap() {
+    use vectorcraft_doc::ShapeMode::{Add, Subtract};
+    const CUTS: u32 = 5;
+    let teeth = PATHFINDER_MAX_SEGMENTS / 3;
+    let mut outline = vec![Point::new(1000.0, 0.0), Point::new(0.0, 0.0)];
+    outline.extend((0..teeth).map(|i| Point::new(1000.0 * i as f64 / teeth as f64, 100.0 + (i % 2) as f64)));
+    let back = PathData::single(craft_geom::SubPath::polyline(&outline, true));
+    // Each cut makes a hole with a square in it. The last square starts at `from` in its hole, which starts at 410.
+    let made = |from: f64| {
+        let mut shape = Node::group(NodeId(1), vec![]);
+        shape.extras_mut().compound_shape = true;
+        let mut add = |path, mode| {
+            let children = shape.children_mut().unwrap();
+            let mut member = Node::path(NodeId(2 + children.len() as u64), path, Appearance::default());
+            member.extras_mut().shape_mode = mode;
+            children.push(Arc::new(member));
+        };
+        add(back.clone(), Add);
+        for cut in 0..CUTS {
+            let x = 10.0 + 100.0 * f64::from(cut);
+            let start = if cut + 1 == CUTS { from } else { x + 2.0 };
+            add(shapes::rectangle(Rect::new(x, 10.0, x + 10.0, 20.0)), Subtract);
+            add(shapes::rectangle(Rect::new(start, 12.0, x + 8.0, 18.0)), Add);
+        }
+        crate::noting_incomplete_effects(|| compound_shape_area(None, &shape, None).unwrap().subpaths.len())
+    };
+    assert_eq!(made(412.0), (11, false), "no edges beside each other");
+    assert_eq!(made(410.0), (10, false), "edges that meet");
+    assert_eq!(made(410.004), (11, true), "a thin gap");
+}
+
 fn group_with(effect: &str) -> Node {
     let mut g = Node::group(NodeId(10), vec![sq(1, 0.0, Color::rgb(1.0, 0.0, 0.0)), sq(2, 5.0, Color::rgb(0.0, 0.0, 1.0))]);
     g.appearance.effects.push(Effect { id: effect.into(), params: serde_json::json!({}), visible: true });
@@ -650,6 +735,26 @@ fn a_stroked_type_frame_hides_nothing_under_trim_and_merge() {
         assert!(shown(Color::BLACK) > 10.0, "{effect}: the letter: {made:?}");
         assert!((shown(red) + shown(Color::BLACK) - 10_000.0).abs() < 1.0, "{effect}: the rest of the square: {made:?}");
     }
+}
+
+/// An inline graphic that does not fit in the frame of its type is not placed, so its anchors take none of the
+/// steps for 3D geometry.
+#[test]
+fn an_overset_inline_graphic_counts_no_anchors() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let doc = doc_with_symbols(vec![("s", square_at_100())]);
+    let counted = |side: f64| {
+        let mut t = TextObject::point(Point::ZERO, "", CharStyle { size: 40.0, ..CharStyle::default() });
+        t.runs = vec![vectorcraft_doc::text::TextRun::inline(vectorcraft_doc::text::InlineArt::new("s"), CharStyle::default())];
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, side, side)) };
+        let before = vectorcraft_three_d::geometry_work();
+        assert!(spend_inline_anchors(Some(&doc), &Node::new(NodeId(2), NodeKind::Text(Box::new(t)))));
+        vectorcraft_three_d::geometry_work() - before
+    };
+    assert_eq!(counted(2.0), 0, "a frame that does not hold it");
+    assert!(counted(500.0) > 0, "a frame that holds it");
 }
 
 /// Point type "HI" at 60 pt inside the square of [`square_and`], each letter a run in its own paint.
@@ -3107,6 +3212,21 @@ fn drawn_group(doc: &Document, members: Vec<Node>, e: Effect) -> Node {
     evaluate_container(Some(doc), &with_effect(Node::group(NodeId(10), members.into_iter().map(Arc::new).collect()), e)).unwrap()
 }
 
+/// Art that is drawn only to measure where marks go takes no members from the drawing around it, also when
+/// that has little room left.
+#[test]
+fn measuring_for_marks_leaves_the_members_of_the_drawing() {
+    let _frame = DrawnFrame::enter().unwrap();
+    let running = (DRAWN.get().0, crate::SYMBOL_ART_MAX_NODES - 1);
+    DRAWN.set(running);
+    let moved = |_: usize| Arc::new(with_effect(square_at_100(), offset_10()));
+    let mut group = Node::group(NodeId(10), (0..3).map(moved).collect());
+    crate::marks::outside_copy_room(|| members_as_drawn(None, &mut group));
+    let widths = group.children().unwrap().iter().map(|c| c.geometric_bounds().unwrap().width()).collect::<Vec<_>>();
+    assert_eq!(widths, [120.0; 3], "all of them are drawn for the measurement");
+    assert_eq!(DRAWN.get(), running);
+}
+
 /// The box of each path under `n` in document order, and how many symbol instances and geometry
 /// effects are under it.
 fn paths_and_rest(n: &Node) -> (Vec<Rect>, usize, usize) {
@@ -3219,7 +3339,7 @@ fn a_plain_symbol_instance_that_cannot_be_drawn_stays_under_a_groups_offset() {
 /// Under an effect that reshapes paths, a symbol instance stays when its symbol shows itself, in its own
 /// art, through another symbol, in an opacity mask or in a line of type. An instance of a symbol that only
 /// shows such a symbol is drawn, with the instance in it left, and so is one of a symbol that holds itself
-/// hidden, or in a disabled mask that is not linked. Inside a drawing, which keeps what it finds, the
+/// hidden, in a disabled mask that is not linked, or in type past the end of its frame. Inside a drawing, which keeps what it finds, the
 /// answers are the same in any order.
 #[test]
 fn a_plain_instance_of_a_symbol_that_shows_itself_stays_under_a_groups_offset() {
@@ -3230,8 +3350,15 @@ fn a_plain_instance_of_a_symbol_that_shows_itself_stays_under_a_groups_offset() 
         }
         masked
     };
-    let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
-    text.runs = vec![vectorcraft_doc::text::TextRun::inline(vectorcraft_doc::text::InlineArt::new("typed"), CharStyle::default())];
+    // Type at a point, or in a frame that ends before its graphic.
+    let typed = |symbol: &str, overset: bool| {
+        let mut text = TextObject::point(Point::ZERO, if overset { "\n\n\n\n" } else { "" }, CharStyle::default());
+        if overset {
+            text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 30.0)) };
+        }
+        text.runs.push(vectorcraft_doc::text::TextRun::inline(vectorcraft_doc::text::InlineArt::new(symbol), CharStyle::default()));
+        Node::new(NodeId(8), NodeKind::Text(Box::new(text)))
+    };
     let doc = doc_with_symbols(vec![
         ("itself", holding(vec![square_at_100(), instance_of(7, "itself")])),
         ("first", holding(vec![square_at_100(), instance_of(7, "second")])),
@@ -3240,7 +3367,8 @@ fn a_plain_instance_of_a_symbol_that_shows_itself_stays_under_a_groups_offset() 
         ("unlinked", holding(vec![masked_by(square_at_100(), instance_of(7, "unlinked"), false)])),
         ("disabled", holding(vec![disabled(masked_by(square_at_100(), instance_of(7, "disabled"), true))])),
         ("undrawn", holding(vec![disabled(masked_by(square_at_100(), instance_of(7, "undrawn"), false))])),
-        ("typed", holding(vec![square_at_100(), Node::new(NodeId(8), NodeKind::Text(Box::new(text)))])),
+        ("typed", holding(vec![square_at_100(), typed("typed", false)])),
+        ("overset", holding(vec![square_at_100(), typed("overset", true)])),
         ("around", holding(vec![square_at_100(), instance_of(7, "itself")])),
         ("twice", holding(vec![instance_of(7, "s"), instance_of(8, "s")])),
         ("hidden", holding(vec![square_at_100(), Node { visible: false, ..instance_of(7, "hidden") }])),
@@ -3255,12 +3383,18 @@ fn a_plain_instance_of_a_symbol_that_shows_itself_stays_under_a_groups_offset() 
         ("disabled", true),
         ("undrawn", false),
         ("typed", true),
+        ("overset", false),
         ("around", false),
         ("twice", false),
         ("hidden", false),
     ];
     let found = |(name, _): (&'static str, bool)| (name, symbol_shows_itself(&doc, doc.symbols.iter().find(|s| s.name == name).unwrap()));
     assert_eq!(itself.map(found), itself);
+    // The transfer of effects to the art of an instance finds a cycle through type too, and none that is not drawn.
+    let boxes = doc.symbol_boxes();
+    let transfer = crate::InstanceEffectTransfer::new(&boxes);
+    let cyclic = ["itself", "typed", "twice", "overset", "hidden"].map(|name| transfer.shows_a_symbol_in_itself(name, &|_| true));
+    assert_eq!(cyclic, [Some(true), Some(true), Some(false), Some(false), Some(false)]);
     let mut backward = itself;
     backward.reverse();
     for order in [itself, backward] {
@@ -10385,8 +10519,42 @@ fn a_clip_group_with_stroked_type_keeps_its_fill_in_a_solid() {
 
     let art = evaluate_for_solid(None, &clip).unwrap();
     let inner = crate::reshape::painted_clip_inner(&art).expect("the stroke is art beside the clip");
-    let painted: Vec<_> = inner.appearance.items.iter().map(|i| i.paint().clone()).filter(|p| !p.is_none()).collect();
-    assert_eq!((painted, art.appearance.items.len()), (vec![Paint::solid(Color::WHITE)], 0));
+    let painted: Vec<_> = inner.appearance.items.iter().map(|i| (i.is_fill(), i.paint().clone())).filter(|(_, p)| !p.is_none()).collect();
+    assert_eq!((painted, art.appearance.items.len()), (vec![(true, Paint::solid(Color::WHITE))], 0));
+}
+
+/// For a 3D effect around it, each copy that a Transform effect makes of a group with a shadow has the
+/// placed gradient of the group at its own place, also after an effect that runs on the copies.
+#[test]
+fn the_copies_of_a_group_in_a_solid_carry_their_own_placed_gradients() {
+    use vectorcraft_color::GradientGeom;
+    let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+    let ramp = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+    let geom = GradientGeom { start: (100.0, 120.0).into(), end: (140.0, 120.0).into(), aspect: 1.0, focal: None };
+    let paint = Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..ramp }));
+    let starts = |later: Option<Effect>| {
+        let mut group = Node::group(NodeId(5), vec![Arc::new(square_at_100())]);
+        group.appearance = Appearance::basic(paint.clone(), Paint::None, 0.0).into();
+        group.appearance.effects = vec![
+            effect("path.offsetPath", serde_json::json!({"offset": 2})),
+            effect("stylize.dropShadow", serde_json::json!({})),
+            effect("distort.transform", serde_json::json!({"moveH": 200, "copies": 2})),
+        ];
+        group.appearance.effects.extend(later);
+        let _solid = SolidShapes::enter();
+        let art = evaluate_for_solid(None, &group).unwrap();
+        let mut starts = vec![];
+        for copy in art.children().unwrap() {
+            assert_eq!(copy.appearance.items.len(), 2, "the fill and stroke of the group");
+            let Paint::Gradient(g) = copy.appearance.fill_paint() else { panic!("a gradient fill") };
+            starts.push(g.geom.unwrap().start.x.round());
+        }
+        starts.sort_by(f64::total_cmp);
+        starts
+    };
+    assert_eq!(starts(None), [100.0, 300.0, 500.0]);
+    let moved = effect("distort.transform", serde_json::json!({"moveH": 30}));
+    assert_eq!(starts(Some(moved)), [130.0, 330.0, 530.0]);
 }
 
 /// A clip group whose clipping type has a stroke becomes a plain group of the clip and the stroke

@@ -2822,6 +2822,16 @@ fn a_freeform_gradient_that_isnt_read_whole_leaves_the_style_unread() {
     assert!(chain_style(&[basic("Smooth Shading Style Filter", &entry(&good))]).plain);
     assert!(!chain_style(&[basic("Smooth Shading Style Filter", &entry(&good).repeat(2))]).plain);
     assert!(!chain_style(&[basic("Smooth Shading Style Filter", "")]).plain);
+    // Another setting given twice leaves the fill unread as well, before or after the gradient.
+    let even_odd = "0 /Bool (UseEvenOdd) ,\n";
+    let gradient = entry(&good);
+    for (what, body, plain) in [
+        ("one setting", format!("{even_odd}{gradient}"), true),
+        ("twice before", format!("{even_odd}{even_odd}{gradient}"), false),
+        ("twice around", format!("{even_odd}{gradient}{even_odd}"), false),
+    ] {
+        assert_eq!(chain_style(&[basic("Smooth Shading Style Filter", &body)]).plain, plain, "{what}");
+    }
     // One that says it paints the stroke is no fill.
     let side = |n: u8| freeform_fill(&good).replacen("1 /Visible ,\n", &format!("1 /Visible ,\n{n} /FillOrStroke ,\n"), 1);
     assert!(chain_style(&[side(1)]).plain && !chain_style(&[side(2)]).plain);

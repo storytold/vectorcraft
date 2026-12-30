@@ -38,8 +38,10 @@ use super::containers::{FRAME_TRANSPARENCY, close, keep_frame_transparency, look
 use super::{BlendMode, FLIP, GState, HashSet, Kind, Node, NodeId, Reader};
 use crate::latin;
 
-/// Most characters of type read in one file.
+/// Most characters of type read in one file, its patterns and symbols included.
 const MAX_CHARS: usize = 1 << 22;
+/// The warning when [`MAX_CHARS`] leaves characters out.
+pub(crate) const TYPE_CUT: &str = "characters of type past VectorCraft's limits were left out";
 /// Largest type size and indent read (points).
 pub const MAX_SIZE: f64 = 1e4;
 /// Most re-encoded fonts read in one file, for their names and for their encodings each.
@@ -120,8 +122,8 @@ const STYLES_LEFT_OUT: &str = "fonts, kerning, dashes, patterns and swatch links
 /// Tate-chu-yoko: the object keeps the direction of its first character.
 const DIRECTION_CHANGE_LEFT_OUT: &str = "type that changes writing direction inside a text object opens in the direction of its first character";
 
-/// The notes for text that a definition keeps with reduced attributes.
-pub(super) const DEFINITION_TEXT_NOTES: [&str; 3] = [FONT_NAMES_CUT, TABS_LEFT_OUT, STYLES_LEFT_OUT];
+/// The notes for text that a definition keeps with reduced attributes or without its last characters.
+pub(super) const DEFINITION_TEXT_NOTES: [&str; 4] = [FONT_NAMES_CUT, TABS_LEFT_OUT, STYLES_LEFT_OUT, TYPE_CUT];
 /// The warning when visible East Asian type is read while a line breaking value (`TG`) is set.
 const LINE_BREAKING_LEFT_OUT: &str = "the Line Breaking setting of legacy type was left out";
 /// The warning when a visible text object has characters set with Japanese layout rules (`Xu`, `Tu`) on.
@@ -222,8 +224,11 @@ pub(super) struct LegacyText {
     near_cmap: bool,
     /// Characters were left out, as their CMap can't be read ([`TypeState::unread_cmap`]).
     unread_cmap: bool,
-    /// Characters were left out so in any rendering mode: the letters that stay aren't the whole mask ([`Self::unread_mask`]).
+    /// Characters were left out so, or past [`MAX_CHARS`], in any rendering mode: the letters that stay aren't the whole
+    /// mask ([`Self::unread_mask`]).
     left_out: bool,
+    /// [`MAX_CHARS`] left characters out.
+    cut: bool,
     /// `Tv` (true: vertical) at each character of `runs`, by how many in a row have the same.
     directions: Vec<(bool, usize)>,
     /// A manual kerning value (`Tk`, `TK`) read at the start of a line, in 1/1000 em: the space
@@ -315,6 +320,11 @@ impl LegacyText {
     /// Does it come in as area type? Area type without a frame is point type ([`placed`]).
     fn is_area(&self) -> bool {
         self.kind == 1 && self.paths.iter().any(|p| p.path.is_some())
+    }
+
+    /// How many paragraph breaks go in the story before the next character.
+    fn waiting_breaks(&self) -> usize {
+        usize::from(self.pending_break.is_some())
     }
 
     /// Is it a mask that some of its characters were left out of? They are part of the mask in any rendering mode (§5.7).
@@ -1244,11 +1254,16 @@ impl Reader<'_> {
         self.text.as_ref().is_some_and(|t| t.in_path)
     }
 
-    /// `type To`: a text object begins. Art with type isn't read as a brush's.
+    /// `type To`: a text object begins. Art with type isn't read as a brush's. One before it that has no `TO` is left
+    /// out, so a pattern or a symbol with it isn't whole.
     pub(super) fn begin_text(&mut self, vals: &[V], hidden: bool) {
         self.end_path_quietly();
-        if self.in_brush_art {
+        let unended = self.text.is_some();
+        if self.in_brush_art || (unended && self.pattern.is_some()) {
             self.unreadable("type in a pattern", false);
+        }
+        if unended {
+            self.left_out_of_symbol();
         }
         let kind = nums::<1>(vals).map_or(0, |[k]| k as i64);
         // A tab definition left open by an earlier text object (an `Xb` with no `XB`) ends here.
@@ -1663,7 +1678,7 @@ impl Reader<'_> {
 
     /// Characters in the current style and paint (`overflow`: read by `TX`).
     fn add_chars(&mut self, overflow: bool, decoded: String) {
-        self.no_cut_type_in_tile(overflow, &decoded);
+        self.note_cut_type(overflow, &decoded);
         let st = &mut self.type_state;
         let Some(t) = self.text.as_mut() else { return };
         if decoded.is_empty() {
@@ -1677,13 +1692,14 @@ impl Reader<'_> {
             }
             return;
         }
-        // As many characters as the file's allowance has left.
-        let room = MAX_CHARS.saturating_sub(st.chars);
+        // As many characters as the file's allowance has left, after the break read before them.
+        let breaks = t.waiting_breaks();
+        let room = MAX_CHARS.saturating_sub(st.chars + breaks);
         if room == 0 {
             return;
         }
         let decoded: String = decoded.chars().take(room).collect();
-        st.chars += decoded.chars().count();
+        st.chars += breaks + decoded.chars().count();
         t.uses_cut_font_name |= st.font_name_cut;
         // A break read before these characters keeps the direction, layout rules and paragraph
         // attributes it was read with, and is the story's first character when nothing came before it.
@@ -1836,6 +1852,9 @@ impl Reader<'_> {
         let shows = !(t.hidden || hidden) || self.in_mask() || self.pattern.is_some();
         if t.unread_cmap && shows {
             self.warn_once_shown(super::super::super::text::UNREAD_CMAP);
+        }
+        if t.cut && shows {
+            self.warn_once_shown(TYPE_CUT);
         }
         if !self.keeps_text(&mut t) {
             return Ok(());
@@ -2004,14 +2023,22 @@ impl Reader<'_> {
         }
     }
 
-    /// Mark a pattern's tile as not read when the characters `decoded` of its type are more than the file
-    /// may still have ([`MAX_CHARS`]): the tile would repeat a part of its type. A paragraph break alone in
-    /// `overflow` text ends the story and isn't one of its characters.
-    fn no_cut_type_in_tile(&mut self, overflow: bool, decoded: &str) {
-        let room = MAX_CHARS.saturating_sub(self.type_state.chars);
+    /// Note that the characters `decoded` of the text object being read are more than the file may still have
+    /// ([`MAX_CHARS`]), after the break that waits for them. A pattern's tile is then not read, as it would repeat a part of
+    /// its type. A paragraph break alone in `overflow` text ends the story and isn't one of its characters.
+    fn note_cut_type(&mut self, overflow: bool, decoded: &str) {
+        let Some(t) = self.text.as_mut() else { return };
+        let room = MAX_CHARS.saturating_sub(self.type_state.chars + t.waiting_breaks());
         let ends_story = overflow && decoded == "\n";
-        if self.pattern.is_some() && self.text.is_some() && !ends_story && decoded.chars().count() > room {
+        if ends_story || decoded.chars().count() <= room {
+            return;
+        }
+        if self.pattern.is_some() {
             self.unreadable("type in a pattern", false);
+        } else {
+            t.cut = true;
+            t.left_out = true;
+            t.clips |= (4..=7).contains(&self.type_state.render);
         }
     }
 
@@ -2136,6 +2163,45 @@ mod tests {
             reader.begin_text(&[V::Num(0.0)], false);
             reader.add_chars(overflow, text.to_string());
             assert_eq!(reader.unsupported.len(), unread, "{text:?} in room for {left}");
+        }
+    }
+
+    /// A paragraph break read as overflow text takes room once characters follow it in the story, and those that
+    /// have no room after it are left out, with a warning.
+    #[test]
+    fn a_break_between_characters_counts_toward_the_allowance() {
+        for (left, story, warnings) in [(3, "A\nB", vec![]), (2, "A", vec![TYPE_CUT])] {
+            let mut reader = Reader::new(b"");
+            reader.open(Kind::Group, false).expect("open");
+            reader.type_state.chars = MAX_CHARS - left;
+            reader.begin_text(&[V::Num(0.0)], false);
+            for (overflow, text) in [(false, "A"), (true, "\n"), (false, "B")] {
+                reader.add_chars(overflow, text.to_string());
+            }
+            reader.end_text(false).expect("within the limits");
+            let NodeKind::Text(text) = &reader.frames[0].children[0].kind else { panic!("type") };
+            assert_eq!(text.plain_text(), story, "{left}");
+            assert_eq!(reader.type_state.chars, MAX_CHARS - left + story.len(), "{left}");
+            assert_eq!(reader.warnings, warnings, "{left}");
+        }
+    }
+
+    /// Type used as a mask that is cut at the allowance clips nothing, with a warning, also when none of its
+    /// characters have room. The letters that stay aren't the whole mask.
+    #[test]
+    fn a_mask_cut_at_the_allowance_does_not_clip() {
+        let cut = vec![TYPE_CUT, UNREAD_MASK_NOT_CLIPPED];
+        for (left, texts, clips, warnings) in [(3, 1, 1, vec![]), (2, 1, 0, cut.clone()), (0, 0, 0, cut)] {
+            let mut reader = Reader::new(b"");
+            reader.open(Kind::Group, false).expect("open");
+            reader.type_state.chars = MAX_CHARS - left;
+            reader.type_state.render = 7;
+            reader.begin_text(&[V::Num(0.0)], false);
+            reader.add_chars(false, "ABC".to_string());
+            reader.end_text(false).expect("within the limits");
+            let group = &reader.frames[0];
+            assert_eq!((group.children.len(), group.clips.len()), (texts, clips), "{left}");
+            assert_eq!(reader.warnings, warnings, "{left}");
         }
     }
 

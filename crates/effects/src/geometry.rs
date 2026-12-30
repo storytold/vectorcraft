@@ -1622,12 +1622,16 @@ pub(crate) fn probe_incomplete_effects(evaluate: impl FnOnce()) -> bool {
 pub fn noting_incomplete_effects_as_drawn<T>(mut evaluate: impl FnMut() -> T) -> (T, bool) {
     let notes = INCOMPLETE_NOTES.get();
     let (spent, unbaked, inlines) = (crate::bake::Spent::now(), crate::live::files_shown_unbaked(), crate::reshape::inline_counts());
+    let copies = crate::bake::CopiesMark::now();
     let (output, incomplete) = noting_incomplete_effects(&mut evaluate);
     if !incomplete && INCOMPLETE_NOTES.get() == notes {
         return (output, false);
     }
     drop(output);
     spent.put_back();
+    if let Some(copies) = copies {
+        copies.put_back();
+    }
     crate::live::set_files_shown_unbaked(unbaked);
     crate::reshape::set_inline_counts(inlines);
     (with_effect_state(None, evaluate).0, incomplete)
