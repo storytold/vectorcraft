@@ -678,17 +678,9 @@ pub(crate) fn refresh_stored_inline_wrap(before: &Document, doc: &mut Document, 
     let patterns = doc.patterns.iter_mut().chain(doc.pattern_edit.iter_mut().filter_map(|edit| edit.original.as_mut()));
     for (old, tile) in stored_patterns(before).zip(patterns) {
         if old.art.iter().zip(&tile.art).any(|(a, b)| !Arc::ptr_eq(a, b)) {
-            for (old, art) in old.art.iter().zip(&mut tile.art) {
-                if let Some(updated) = masks.refresh(old, art, wrap)? {
-                    *art = updated;
-                    layout_changed = true;
-                }
-            }
-            if !vectorcraft_doc::text::same_wrap_inputs(&old.art, &tile.art) {
-                let resolved = resolve_tile_wrap(tile.art.clone(), wrap)?;
-                layout_changed |= tile.art.iter().zip(&resolved).any(|(a, b)| !Arc::ptr_eq(a, b));
-                tile.art = resolved;
-            }
+            let resolved = masks.resolved_tile(&old.art, &tile.art, wrap)?;
+            layout_changed |= tile.art.iter().zip(&resolved).any(|(a, b)| !Arc::ptr_eq(a, b));
+            tile.art = resolved;
             stored_changed = true;
         }
     }
@@ -705,7 +697,7 @@ pub(crate) fn refresh_stored_inline_wrap(before: &Document, doc: &mut Document, 
 /// The art of the opacity masks whose Text Wrap one pass has resolved, by the art before the change and
 /// after it. Both are kept here, so that no other art gets their addresses.
 #[derive(Default)]
-struct WrappedMasks(HashMap<(*const Node, *const Node), WrappedMask>);
+pub(crate) struct WrappedMasks(HashMap<(*const Node, *const Node), WrappedMask>);
 
 /// The art of a mask before the change, after it, and with its wrap resolved.
 struct WrappedMask {
@@ -715,10 +707,23 @@ struct WrappedMask {
 }
 
 impl WrappedMasks {
-    /// `art`, stored art that was `old`, with the wrap in it and in its opacity masks resolved.
-    fn resolved(&mut self, old: &Arc<Node>, art: &Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Arc<Node>> {
+    /// `art`, the art of a symbol or graph design or of a mask, which is `old` with the inline graphics in it
+    /// sized again, with Text Wrap resolved in it and in its opacity masks where that changed a wrap object
+    /// or area type.
+    pub(crate) fn resolved(&mut self, old: &Arc<Node>, art: &Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Arc<Node>> {
         let masks = self.refresh(old, art, wrap)?.unwrap_or_else(|| art.clone());
         refresh_changed_stored_wrap(old, masks, wrap)
+    }
+
+    /// [`Self::resolved`] for the art of a pattern tile, whose objects wrap one another.
+    pub(crate) fn resolved_tile(&mut self, old: &[Arc<Node>], art: &[Arc<Node>], wrap: &mut WrapRefreshBudget) -> Result<Vec<Arc<Node>>> {
+        let mut now = art.to_vec();
+        for (old, art) in old.iter().zip(&mut now) {
+            if let Some(updated) = self.refresh(old, art, wrap)? {
+                *art = updated;
+            }
+        }
+        if vectorcraft_doc::text::same_wrap_inputs(old, &now) { Ok(now) } else { resolve_tile_wrap(now, wrap) }
     }
 
     /// [`Self::resolved`] of the art of an opacity mask, resolved once for all the objects that share it.
