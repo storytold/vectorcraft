@@ -8799,9 +8799,40 @@ fn legacy_font_names_are_read_up_to_256_bytes() {
             let setup = format!("{comment}\n[ 65/eacute\n/{new}/{original} 0 0 1 TZ\n%AI3_EndEncoding AdobeType\n");
             let data = type_stream7(&point_type("", "A").replace("_Helvetica", &new))
                 .replace("%%BeginSetup\n%%EndSetup", &format!("%%BeginSetup\n{setup}%%EndSetup"));
-            let texts = art_texts(&read(data.as_bytes()).unwrap().doc);
+            let r = read(data.as_bytes()).unwrap();
+            let texts = art_texts(&r.doc);
             assert_eq!((texts[0].plain_text().as_str(), &texts[0].runs[0].style.font_family), ("é", &family));
+            let notes = r.warnings.iter().filter(|w| w.as_str() == read::FONT_NAMES_CUT).count();
+            assert_eq!(notes, usize::from(original == old), "{original}: {:?}", r.warnings);
         }
+    }
+
+    let base = "n".repeat(256);
+    let composite = format!("{base}-UniJIS-UTF8-H");
+    for (pairs, chars, expected, notes) in [("", "\\343\\201\\202", "あ", 0), ("65/eacute", "A", "é", 1)] {
+        let setup = format!("%%BeginSetup\n[ {pairs} /_R/{composite} 0 0 1 TZ\n%%EndSetup");
+        let data = type_stream7(&point_type("", chars).replace("_Helvetica", "_R")).replace("%%BeginSetup\n%%EndSetup", &setup);
+        let result = read(data.as_bytes()).unwrap();
+        let texts = art_texts(&result.doc);
+        assert_eq!(texts[0].plain_text(), expected);
+        assert_eq!(texts[0].runs[0].style.font_family, base);
+        assert_eq!(result.warnings.iter().filter(|w| w.as_str() == read::FONT_NAMES_CUT).count(), notes, "{:?}", result.warnings);
+    }
+}
+
+/// A font with a longer name gives the note when characters are set in it, and not when another font replaces it
+/// before any.
+#[test]
+fn legacy_font_names_are_noted_only_for_fonts_used_in_the_text() {
+    let long = "x".repeat(300);
+    for (before_switch, expected_text, notes) in [("", "B", 0), ("(A) Tx\n", "AB", 1)] {
+        let art = point_type(&format!("/{long} 12 Tf\n{before_switch}/Courier 12 Tf"), "B");
+        let r = read(type_stream7(&art).as_bytes()).unwrap();
+        let texts = art_texts(&r.doc);
+        let [text] = texts.as_slice() else { panic!("expected one text object") };
+        assert_eq!(text.plain_text(), expected_text);
+        assert_eq!(text.runs.last().unwrap().style.font_family, "Courier");
+        assert_eq!(r.warnings.iter().filter(|w| w.as_str() == read::FONT_NAMES_CUT).count(), notes, "{:?}", r.warnings);
     }
 }
 
@@ -16714,6 +16745,30 @@ fn a_symbol_read_beside_a_page_notes_appearance_left_out() {
     assert!(!read);
     assert_eq!(doc.symbols[0].name, "Box");
     assert!(warnings.iter().any(|w| w == APPEARANCE_LEFT_OUT), "{warnings:?}");
+}
+
+/// The symbols read for a file that opens from its page come with a note when the file has more of them than
+/// are read.
+#[test]
+fn symbols_read_beside_a_page_say_when_some_are_past_the_limit() {
+    for (more, note) in [(0, None), (1, Some(read::DEFINITIONS_LEFT_OUT))] {
+        let defs: String = (0..MAX_SYMBOLS + more).map(|i| symbol(&format!("S{i}"), &dot(), 5)).collect();
+        let data = stream(&symbols(&defs));
+        let read = super::symbols(data.as_bytes(), &Document::new(100.0, 100.0), &mut Names::default(), |_| None).expect("the symbols");
+        assert_eq!((read.symbols.len(), read.limit_note), (MAX_SYMBOLS, note), "{more} past the limit");
+    }
+    assert!(crate::is_loss(read::DEFINITIONS_LEFT_OUT), "writing over the file would lose them");
+}
+
+/// The symbols read for a file that opens from its page come with a note when a font name in them was cut short.
+#[test]
+fn symbols_read_beside_a_page_say_when_a_font_name_was_cut_short() {
+    for (length, notes) in [(9, vec![]), (300, vec![read::FONT_NAMES_CUT])] {
+        let art = point_type(&format!("/{} 12 Tf", "x".repeat(length)), "A");
+        let data = stream(&symbols(&symbol("Sign", &art, 5)));
+        let read = super::symbols(data.as_bytes(), &Document::new(100.0, 100.0), &mut Names::default(), |_| None).expect("the symbol");
+        assert_eq!((read.symbols.len(), read.text_notes), (1, notes), "{length} bytes");
+    }
 }
 
 /// The symbols read for a file that opens from its page bring the swatch of an ink that only a
@@ -25734,6 +25789,25 @@ fn a_blends_own_art_is_looked_for_once_and_from_the_end() {
     let alone = looks(&styled);
     assert!(alone > 0);
     assert_eq!(looks(&format!("{many}{styled}")), alone);
+}
+
+/// Blend records that each take a blend's own art away leave one text with no art of an older format version
+/// where several come side by side, so each record looks at the same few objects however many came before.
+#[test]
+fn text_left_out_between_blends_is_not_looked_at_again_by_each_record() {
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], "");
+    let (own, _) = blend.split_once("\nu\n").expect("the blend's own art before its steps");
+    let looks = |n: usize| {
+        let before = read::kept_looks();
+        let art_and_text = format!("{own}\n{}", never_updated("")).repeat(n);
+        let last = square(0.0, 0.0, 5.0, [0.0; 3], false);
+        let r = read_ok(&layer(&format!("{art_and_text}{last}{}", blend_record(&['A', 'B']).repeat(n))));
+        let a = art(&r.doc);
+        assert!(matches!(a.as_slice(), [n] if matches!(n.kind, NodeKind::Path { .. })), "{n} blends: {a:#?}");
+        read::kept_looks() - before
+    };
+    let [ten, twenty, forty] = [10, 20, 40].map(looks);
+    assert_eq!(forty - twenty, 2 * (twenty - ten), "{ten}, {twenty} and {forty} objects");
 }
 
 /// A blend with type that a look draws in its key objects doesn't wait for its type, which the text

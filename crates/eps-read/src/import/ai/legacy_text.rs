@@ -46,6 +46,8 @@ const MAX_FONTS: usize = 4096;
 /// Most bytes read of a font's name, since each run of type in the font holds a copy of it. A
 /// PostScript name has up to 127. Longer names of re-encoded fonts stay apart ([`font_alias`]).
 const MAX_FONT_NAME: usize = 256;
+/// The warning when type is set in a font whose name is longer ([`MAX_FONT_NAME`]).
+pub(crate) const FONT_NAMES_CUT: &str = "font names longer than 256 bytes were cut short";
 /// Most tab stops read in one tab definition.
 pub const MAX_TABS: usize = 1024;
 /// Largest tab stop position read (points), as `text.tabs.set` takes it.
@@ -112,6 +114,9 @@ const STYLES_LEFT_OUT: &str = "fonts, kerning, dashes, patterns and swatch links
 /// The warning when `Tv` changes inside a text object and a horizontal block of it doesn't open as
 /// Tate-chu-yoko: the object keeps the direction of its first character.
 const DIRECTION_CHANGE_LEFT_OUT: &str = "type that changes writing direction inside a text object opens in the direction of its first character";
+
+/// The notes for text that a definition keeps with reduced attributes.
+pub(super) const DEFINITION_TEXT_NOTES: [&str; 3] = [FONT_NAMES_CUT, TABS_LEFT_OUT, STYLES_LEFT_OUT];
 /// The warning when visible East Asian type is read while a line breaking value (`TG`) is set.
 const LINE_BREAKING_LEFT_OUT: &str = "the Line Breaking setting of legacy type was left out";
 /// The warning when a visible text object has characters set with Japanese layout rules (`Xu`, `Tu`) on.
@@ -186,6 +191,8 @@ pub(super) struct LegacyText {
     past_limit: bool,
     /// The story: the characters after every text path, in file order.
     runs: Vec<TextRun>,
+    /// The story uses a font whose name is cut short.
+    uses_cut_font_name: bool,
     /// Characters of the story other than white space were painted with a pattern that isn't read.
     unread_paint: bool,
     /// The paragraphs' attributes, as they were at the first character of each, by runs of
@@ -800,6 +807,8 @@ pub(super) struct TypeState {
     /// How many tab definitions set `para`'s tab stops: paragraphs that start at the same count
     /// start with the same stops.
     tabs_version: u64,
+    /// The active font's name is cut short.
+    font_name_cut: bool,
     /// `Tr`.
     render: i64,
     /// `Tv`: vertical writing.
@@ -864,6 +873,7 @@ impl Default for TypeState {
             font_encodings: vec![],
             paired_fonts: vec![],
             font: None,
+            font_name_cut: false,
             cmap: None,
             near_cmap: false,
             multibyte: None,
@@ -953,26 +963,38 @@ impl TypeState {
 struct FontName {
     /// The whole name, as [`font_name`] reads it.
     name: String,
-    /// A composite font's base name, as [`font_name`] reads it, and its CMap's name
-    /// ([`composite_font`]). They come from the whole name, since the CMap is at its end.
-    composite: Option<(String, String)>,
+    /// A composite font's base name, its CMap's name, and whether the base name is cut.
+    /// They come from the whole name, since the CMap is at its end ([`composite_font`]).
+    composite: Option<(String, String, bool)>,
     /// A plain Chinese system font's encoding ([`chinese_font_encoding`]), from the whole name too,
     /// since its end says which fonts have none.
     chinese: Option<&'static encoding_rs::Encoding>,
+    /// Is the whole name longer than is read?
+    full_cut: bool,
 }
 
 impl FontName {
     fn new(name: &str) -> Self {
         Self {
             name: font_name(name).to_string(),
-            composite: composite_font(name).map(|(base, cmap)| (font_name(base).to_string(), cmap.to_string())),
+            composite: composite_font(name).map(|(base, cmap)| (font_name(base).to_string(), cmap.to_string(), base.len() > MAX_FONT_NAME)),
             chinese: chinese_font_encoding(name),
+            full_cut: name.len() > MAX_FONT_NAME,
         }
+    }
+
+    /// The font of `name` in a `Tf`, a name that no `TZ` or encoding comment gives a font: the name
+    /// without the `_` a re-encoded font's name starts with, which counts toward the bytes read.
+    fn unlisted(name: &str) -> Self {
+        let whole = name.trim_start_matches('_');
+        let read = font_name(name).trim_start_matches('_');
+        let font = Self::new(whole);
+        Self { name: read.to_string(), full_cut: read.len() < whole.len(), ..font }
     }
 }
 
 /// The font name `name` as it is read: its first [`MAX_FONT_NAME`] bytes, to the end of a character.
-fn font_name(name: &str) -> &str {
+pub(crate) fn font_name(name: &str) -> &str {
     name.get(..name.floor_char_boundary(MAX_FONT_NAME)).unwrap_or(name)
 }
 
@@ -1302,21 +1324,19 @@ impl Reader<'_> {
                 if let Some(V::Name(name)) = vals.get(at) {
                     let alias = font_alias(name);
                     st.font = Some(alias.to_string());
-                    let full = st.fonts.iter().find(|(new, _)| *new == alias).map_or_else(
-                        || FontName { name: font_name(name).trim_start_matches('_').to_string(), ..FontName::new(name.trim_start_matches('_')) },
-                        |(_, old)| old.clone(),
-                    );
+                    let full = st.fonts.iter().find(|(new, _)| *new == alias).map_or_else(|| FontName::unlisted(name), |(_, old)| old.clone());
                     // A font whose `TZ` gives encoding pairs is re-encoded, which a composite font
                     // can't be; a `TZ` without pairs only names the font.
                     let reencoded = st.paired_fonts.iter().any(|new| *new == alias);
                     // Only a `TZ` with `useDefault` 0 leaves the strings in the font's own encoding:
                     // with 1, as this crate's writer gives fonts that aren't TrueType, they are in `TE`'s.
                     let own_encoding = !reencoded && st.font_encodings.iter().any(|(n, _, te)| *n == alias && !te);
-                    let (name, cmap, multibyte) = match full.composite.as_ref().filter(|_| !reencoded) {
-                        Some((base, cmap)) => (base.as_str(), st.cmap_codes(cmap), None),
-                        None => (full.name.as_str(), None, full.chinese.filter(|_| own_encoding)),
+                    let (name, cut, cmap, multibyte) = match full.composite.as_ref().filter(|_| !reencoded) {
+                        Some((base, cmap, cut)) => (base.as_str(), *cut, st.cmap_codes(cmap), None),
+                        None => (full.name.as_str(), full.full_cut, None, full.chinese.filter(|_| own_encoding)),
                     };
-                    st.near_cmap = !reencoded && full.composite.as_ref().is_some_and(|(_, cmap)| predefined_cmap::read_by_near(cmap));
+                    st.near_cmap = !reencoded && full.composite.as_ref().is_some_and(|(_, cmap, _)| predefined_cmap::read_by_near(cmap));
+                    st.font_name_cut = cut;
                     st.cmap = cmap;
                     st.multibyte = multibyte;
                     // The installed face of that PostScript name, as type from a text document
@@ -1590,6 +1610,7 @@ impl Reader<'_> {
         }
         let decoded: String = decoded.chars().take(room).collect();
         st.chars += decoded.chars().count();
+        t.uses_cut_font_name |= st.font_name_cut;
         // A break read before these characters keeps the direction, layout rules and paragraph
         // attributes it was read with, and is the story's first character when nothing came before it.
         let brk = t.pending_break.take();
@@ -1811,11 +1832,9 @@ impl Reader<'_> {
             node.knockout_shape = t.gs.knockout_shape;
             nodes.push((node, unread));
         }
-        if t.tabs_left_out {
-            self.warn(TABS_LEFT_OUT);
-        }
-        if t.styles_left_out {
-            self.warn(STYLES_LEFT_OUT);
+        let notes = [(t.tabs_left_out, TABS_LEFT_OUT), (t.styles_left_out, STYLES_LEFT_OUT), (t.uses_cut_font_name, FONT_NAMES_CUT)];
+        for (_, note) in notes.into_iter().filter(|(applies, _)| *applies) {
+            self.warn(note);
         }
         let frames: Vec<NodeId> = nodes.iter().map(|(n, _)| n.id).collect();
         // Type used as a mask clips the objects of its clipping group, as a `W` path does. The frames

@@ -39,9 +39,9 @@ pub(super) const SHOWN_NOT_ON_PAGE: &str =
 
 /// Does this import note say that the file has something the document doesn't (hidden text, art or
 /// layers that could not be read, opacity masks left out of objects that are painted, effects left out of
-/// single paths of compound paths, the look of type
-/// whose art style wasn't read, an effect that isn't read and has no drawing, glyphs of a font it
-/// carries that aren't drawn, characters in a CMap VectorCraft doesn't have, which can be other ones
+/// single paths of compound paths, symbols, patterns and brush art past the limits, the ends of long font
+/// names, the look of type whose art style wasn't read, an effect that isn't read and has no drawing,
+/// glyphs of a font it carries that aren't drawn, characters in a CMap VectorCraft doesn't have, which can be other ones
 /// in the document, brushes left out or without some of their settings, or the page's type that no
 /// text object takes or may not take)?
 /// Writing the document over the file would lose it for good.
@@ -62,6 +62,8 @@ pub fn is_loss(note: &str) -> bool {
         || note == PAGE_TYPE_UNCHECKED
         || note.ends_with(ai::INSTANCE_CHANGES_LEFT_OUT)
         || note.ends_with(ai::APPEARANCE_LEFT_OUT)
+        || note.ends_with(ai::DEFINITIONS_LEFT_OUT)
+        || note.ends_with(ai::FONT_NAMES_CUT)
         || note.ends_with(crate::import::text::TOO_MANY_TABLES)
         || note.ends_with(crate::import::text::OTHER_OUTLINES)
         || note.ends_with(crate::import::text::NEAR_CMAP)

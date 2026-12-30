@@ -38,6 +38,7 @@ pub(super) struct TypeNotes {
     kinsoku_left_out: bool,
     mojikumi_left_out: bool,
     paints_left_out: bool,
+    font_names_cut: bool,
 }
 
 impl TypeNotes {
@@ -49,6 +50,7 @@ impl TypeNotes {
         self.kinsoku_left_out |= other.kinsoku_left_out;
         self.mojikumi_left_out |= other.mojikumi_left_out;
         self.paints_left_out |= other.paints_left_out;
+        self.font_names_cut |= other.font_names_cut;
     }
 
     /// Counts the paragraph settings and paints left out of `story`, which a text object has just been
@@ -59,6 +61,7 @@ impl TypeNotes {
         self.tabs_left_out |= story.tabs_left_out();
         self.kinsoku_left_out |= story.kinsoku_sets_left_out();
         self.mojikumi_left_out |= story.mojikumi_sets_left_out();
+        self.font_names_cut |= story.font_names_cut();
     }
 
     /// Adds the notes to `warn`, each once for the file, with the whole count.
@@ -80,6 +83,7 @@ impl TypeNotes {
             (self.kinsoku_left_out, crate::import::ate::KINSOKU_SETS_LEFT_OUT),
             (self.mojikumi_left_out, crate::import::ate::MOJIKUMI_SETS_LEFT_OUT),
             (self.paints_left_out, super::ai::TYPE_PAINTS_LEFT_OUT),
+            (self.font_names_cut, super::ai::FONT_NAMES_CUT),
         ] {
             // Legacy text has the same note on its tab stops. The symbols and the layers share the room
             // for paints, so the file has that note once.
@@ -3973,7 +3977,15 @@ mod tests {
         let mut warn = vec![TABS_LEFT_OUT.to_string()];
         TypeNotes::default().add_to(&mut warn);
         assert_eq!(warn, [TABS_LEFT_OUT]);
-        let notes = TypeNotes { taller: 3, deeper: 1, tabs_left_out: true, kinsoku_left_out: true, mojikumi_left_out: true, paints_left_out: true };
+        let notes = TypeNotes {
+            taller: 3,
+            deeper: 1,
+            tabs_left_out: true,
+            kinsoku_left_out: true,
+            mojikumi_left_out: true,
+            paints_left_out: true,
+            font_names_cut: true,
+        };
         notes.add_to(&mut warn);
         assert_eq!(
             warn,
@@ -3984,6 +3996,7 @@ mod tests {
                 KINSOKU_SETS_LEFT_OUT,
                 MOJIKUMI_SETS_LEFT_OUT,
                 super::super::ai::TYPE_PAINTS_LEFT_OUT,
+                super::super::ai::FONT_NAMES_CUT,
             ]
         );
     }

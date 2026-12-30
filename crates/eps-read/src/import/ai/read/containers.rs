@@ -1,6 +1,6 @@
 use super::directives::{holds_text_slot, masks_with_text_slot, pair_ids};
 use super::document::{BindingRef, holds_wrap_object, is_wrap_object, slot_frame, slot_of};
-use super::legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT, holds_art, is_legacy_text, last_kept, only_kept};
+use super::legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT, holds_art, is_legacy_text, join_left_out, last_kept, only_kept};
 use super::legacy_text::{MASK_NOT_CLIPPED, NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT, is_painted};
 use super::masks::{copy_weight, fill_weight, weight_with_looks};
 use super::ops::{check_left_for, keep_contents, paints_apart, path_rule, show_look_members, take_attributes, takes_room};
@@ -4835,7 +4835,7 @@ impl<'a> Reader<'a> {
         if let Some(f) = self.frames.last_mut()
             && let Some(at) = f.children.len().checked_sub(1)
         {
-            let mut group = remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints);
+            let mut group = remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints, &self.legacy_left_out);
             show_look_members(&mut group, &self.own_states, &self.joined_hidden);
             // The type of a blend among the contents stays with them, as the type of its steps.
             kept_steps = drop_waiting_blends(&mut group, &mut self.typed_blends, &mut self.blend_art);
@@ -4923,7 +4923,7 @@ impl<'a> Reader<'a> {
             // The steps aren't a group of drawn steps: the blend's own art goes all the same, so
             // its keys and spine aren't drawn over what the file draws.
             self.skipped += left;
-            remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints);
+            remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints, &self.legacy_left_out);
             self.unread_blend_ended(true);
             self.warn(crate::import::ai::blend::DRAWN);
             return;
@@ -4934,7 +4934,7 @@ impl<'a> Reader<'a> {
         let record = record.filter(|_| !self.blend_art.holds_type(edit) && !self.blend_art.holds_type(steps));
         let wraps = f.wraps.forget(drawn);
         let mut steps = f.children.remove(drawn);
-        let mut edit = remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints);
+        let mut edit = remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints, &self.legacy_left_out);
         // A hidden blend's steps are hidden as one, and so is what its keys hold.
         for art in [&mut steps, &mut edit] {
             show_look_members(art, &self.own_states, &self.joined_hidden);
@@ -5121,7 +5121,7 @@ impl<'a> Reader<'a> {
                 n.id == blend.edit
             };
             if let Some(at) = f.children.iter().rposition(own) {
-                remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints);
+                remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints, &self.legacy_left_out);
             }
             self.warn(crate::import::ai::blend::DRAWN);
         }
@@ -5135,7 +5135,7 @@ impl<'a> Reader<'a> {
             drop_waiting_blends(object, &mut self.typed_blends, &mut self.blend_art);
         }
         let Some(f) = self.frames.last_mut().filter(|_| !hidden) else { return };
-        if drop_waiting_blends_in_last(f, &mut self.typed_blends, &mut self.blend_art) > 0 {
+        if drop_waiting_blends_in_last(f, &mut self.typed_blends, &mut self.blend_art, &self.legacy_left_out) > 0 {
             self.warn(crate::import::ai::blend::DRAWN);
         }
     }
@@ -5626,14 +5626,20 @@ pub(super) fn drop_waiting_blends(n: &mut Node, waiting: &mut Vec<crate::import:
 }
 
 /// [`drop_waiting_blends`] for the last object of `frame`. Where that is itself the drawn steps of a
-/// blend that waits, the blend's own art goes from beside it.
-pub(super) fn drop_waiting_blends_in_last(frame: &mut Frame, waiting: &mut Vec<crate::import::ai::blend::TypedBlend>, art: &mut BlendArt) -> usize {
+/// blend that waits, the blend's own art goes from beside it. `left_out` as [`remove_group`] takes it.
+pub(super) fn drop_waiting_blends_in_last(
+    frame: &mut Frame,
+    waiting: &mut Vec<crate::import::ai::blend::TypedBlend>,
+    art: &mut BlendArt,
+    left_out: &HashSet<NodeId>,
+) -> usize {
     let Some(last) = frame.children.last_mut() else { return 0 };
     let own = waiting.iter().find(|b| b.drawn == last.id).map(|b| b.edit);
     let count = drop_waiting_blends(last, waiting, art);
     if let Some(at) = own.and_then(|own| frame.children.iter().rposition(|n| n.id == own)) {
         frame.children.remove(at);
         frame.wraps.remove(at, at);
+        join_left_out(frame, at, left_out);
     }
     count
 }
@@ -5797,12 +5803,13 @@ pub(super) struct PathStates {
 }
 
 /// Remove a group and the lifted masks immediately before it, adjusting the places of the remaining clipping paths and wrap
-/// objects.
+/// objects. Of the objects left out (`left_out`) that this puts side by side, one stays ([`join_left_out`]).
 pub(super) fn remove_group(
     frame: &mut Frame,
     at: usize,
     wrapped_masks: &mut HashMap<NodeId, NodeId>,
     type_paints: &mut HashMap<NodeId, TypePaint>,
+    left_out: &HashSet<NodeId>,
 ) -> Node {
     let group = frame.children.remove(at);
     let mut start = at;
@@ -5830,6 +5837,7 @@ pub(super) fn remove_group(
             true
         });
     }
+    join_left_out(frame, start, left_out);
     group
 }
 

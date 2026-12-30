@@ -1386,9 +1386,9 @@ impl<'a> Reader<'a> {
             self.painted_frames.extend(drawn_frame);
             let Some(object) = f.children.pop() else { return };
             // The look goes, and the blends in it that wait for their type with it.
-            drop_waiting_blends_in_last(f, &mut self.typed_blends, &mut self.blend_art);
+            drop_waiting_blends_in_last(f, &mut self.typed_blends, &mut self.blend_art, &self.legacy_left_out);
             let Some(at) = f.children.len().checked_sub(1) else { return };
-            let look = super::containers::remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints);
+            let look = super::containers::remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints, &self.legacy_left_out);
             let mut object = put_back.map_or(object, |p| {
                 // What was found out about the group is about the drawn looks it held.
                 self.unread.forget(&p.group);
@@ -1501,7 +1501,7 @@ impl<'a> Reader<'a> {
                 (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =
                     (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
                 if empty && let Some(at) = f.children.len().checked_sub(1) {
-                    super::containers::remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints);
+                    super::containers::remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints, &self.legacy_left_out);
                 }
                 f.children.push(object);
                 return;
@@ -1615,7 +1615,8 @@ impl<'a> Reader<'a> {
         let state = look(if steps { rest.last() } else { Some(last) })?;
         if let Some(f) = self.frames.last_mut() {
             if steps {
-                let mut own = f.children.remove(f.children.len().saturating_sub(2));
+                let at = f.children.len().saturating_sub(2);
+                let mut own = super::containers::remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints, &self.legacy_left_out);
                 drop_waiting_blends(&mut own, &mut self.typed_blends, &mut self.blend_art);
                 // A hidden blend's steps are hidden as one.
                 if let Some(object) = f.children.last_mut() {

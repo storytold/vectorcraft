@@ -6553,6 +6553,33 @@ fn editing_data_keeps_named_character_styles_and_local_overrides() {
         assert_eq!(catalog[1].attrs.get(key), Some(&expected));
     }
     assert!(text[1].runs[0].style.style_name.is_none());
+
+    let long = "x".repeat(300);
+    let with_long_font = doc.replacen("(Helvetica) >> >> >>", &format!("(Helvetica) >> >> >> << /0 << /0 << /0 ({long}) >> >> >>"), 1);
+    for (character, paragraph) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut doc = with_long_font.clone();
+        if character {
+            doc = doc.replacen("(Title) /5 0 /6 << /0 0", "(Title) /5 0 /6 << /0 1", 1);
+        }
+        if paragraph {
+            let styles = "/6 << /0 [ << /0 << /0 (Normal) >> >> << /0 << /0 (Heading) /5 << /32 << /0 1 >> >> >> >> ] >>";
+            doc = doc.replacen("/8 << /0 [", &format!("{styles} /8 << /0 ["), 1);
+        }
+        while ascii85(doc.as_bytes()).len() % 60 == 1 {
+            doc.push('\n');
+        }
+        let result = import(&eps(&page_square(10, 10), &native_with_text(&layers, &doc))).unwrap();
+        let runs: Vec<_> =
+            text_of(&result.document.layers[1]).into_iter().flat_map(|text| text.runs.iter().map(|run| run.style.font_family.as_str())).collect();
+        assert_eq!(runs, [text[0].runs[0].style.font_family.as_str(), text[1].runs[0].style.font_family.as_str()]);
+        let kept = serde_json::json!("x".repeat(256));
+        let title = result.document.char_styles.iter().find(|style| style.name == "Title").unwrap();
+        assert_eq!(title.attrs.get("font_family") == Some(&kept), character);
+        let heading = result.document.para_styles.iter().find(|style| style.name == "Heading");
+        assert_eq!(heading.and_then(|style| style.char_attrs.get("font_family")), paragraph.then_some(&kept));
+        let notes = result.warnings.iter().filter(|w| w.as_str() == super::ai::FONT_NAMES_CUT).count();
+        assert_eq!(notes, usize::from(character || paragraph), "{:?}", result.warnings);
+    }
 }
 
 /// A named character style whose fill is linked to a swatch keeps the link. Without room for it the
