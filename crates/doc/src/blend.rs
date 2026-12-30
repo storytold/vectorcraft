@@ -2302,6 +2302,9 @@ fn lerp_hermite(a: &SubPath, b: &SubPath, t: f64, len_a: f64, len_b: f64) -> Sub
 /// What one step needs to know about a prepared contour pair, read from the facts cached on
 /// [`PathPair`] so each is measured once instead of for every step.
 struct StepFacts<'a> {
+    /// Both contours were aligned to one shared station list, so their anchors sit at the same
+    /// fractions of their lengths and the arc-length Hermite can follow them.
+    aligned: bool,
     /// The alignment left the keys' own anchors alone, so the plain control-point blend pairs them.
     linear: bool,
     /// Either prepared subpath is a single point.
@@ -2325,11 +2328,18 @@ struct StepFacts<'a> {
 /// plain blend reproduces it exactly. A single-point key ([`point_of`]) also takes the plain
 /// blend: every anchor of it is the same point, so the plain blend maps the other key to its
 /// exact scaled copy, while the Hermite has no length in the point to scale a handle by and would
-/// halve it. Otherwise the arc-length Hermite ([`lerp_hermite`]) follows the curves and keeps an
-/// arc blended to a line from curling.
+/// halve it. A pair that was not aligned to a shared station list also takes the plain blend: its
+/// contours only grew to an anchor count and keep their own parameterisations, which the arc-length
+/// Hermite would follow badly (a closed contour of one radius next to another, or an open path whose
+/// anchors sit at other fractions than its partner's). Otherwise the arc-length Hermite
+/// ([`lerp_hermite`]) follows the curves and keeps an arc blended to a line from curling.
 fn lerp_subpath(a: &SubPath, b: &SubPath, t: f64, facts: &StepFacts<'_>) -> SubPath {
     let corner = facts.turns_a.iter().any(|&x| x) || facts.turns_b.iter().any(|&x| x);
-    if facts.linear || corner || facts.point || facts.same_curve { lerp_anchors(a, b, t) } else { lerp_hermite(a, b, t, facts.len_a, facts.len_b) }
+    if facts.linear || !facts.aligned || corner || facts.point || facts.same_curve {
+        lerp_anchors(a, b, t)
+    } else {
+        lerp_hermite(a, b, t, facts.len_a, facts.len_b)
+    }
 }
 
 /// Start `sp` at anchor `i`: a closed subpath turns round to it, an open one clicked at its last
@@ -2775,9 +2785,9 @@ fn pair_open_anchors(
         && sa.anchors.len() != sb.anchors.len()
         && sa.anchors.len() + sb.anchors.len() <= contours::MAX_ANCHORS;
     let stations = alignable.then(|| common_stations(sa, sb)).flatten();
-    // Only station-aligned open pairs are refined: closed contours matched by position, folds and
-    // equal-count pairs have no shared station list, or already pair index by index, so their
-    // small-t limit is what it was.
+    // A pair with no shared station list keeps its own parameterisations: it grew to an anchor count
+    // (or already paired index by index), so its steps take the plain control-point blend, which is
+    // exact at the keys, instead of following a length the two keys do not share.
     match stations {
         Some(stations) => {
             // The Hermite steps only reach a key as `t -> 0`/`t -> 1` where its own handles agree
@@ -3632,6 +3642,9 @@ pub struct PathPair {
     /// How far along the folded contour each of its anchors sits, as fractions of its length: what
     /// both keys' strokes are read by when they follow the anchors ([`Self::align_fold`]).
     fold_fractions: Option<Vec<f64>>,
+    /// Per contour, whether both contours were aligned to one shared station list, so their anchors
+    /// sit at the same fractions of their lengths ([`lerp_subpath`]).
+    aligned: Vec<bool>,
     /// Per contour, whether the alignment left the keys' own anchors alone, so the plain control
     /// point blend pairs them exactly ([`lerp_subpath`]).
     linear: Vec<bool>,
@@ -3914,6 +3927,7 @@ impl PathPair {
         let mut own_starts = Vec::with_capacity(n);
         let mut folds = Vec::with_capacity(n);
         let mut linears = Vec::with_capacity(n);
+        let mut aligneds = Vec::with_capacity(n);
         let mut point_flags = Vec::with_capacity(n);
         let mut len_as = Vec::with_capacity(n);
         let mut len_bs = Vec::with_capacity(n);
@@ -4032,9 +4046,10 @@ impl PathPair {
             let parts = paired.parts;
             own_after_growth(&mut own, by_position.as_ref().map(|m| &m.splits), [&parts.0, &parts.1]);
             ends = ends.map(|e| e.grown(&parts));
+            let aligned = paired.stations.is_some();
             // `grow` adds at most 20,000 anchors: a side still short then gets anchors of no
             // length at its end, so that pairing the anchors drops none of the other side's.
-            if paired.stations.is_none() {
+            if !aligned {
                 pad(&mut sa, m);
                 pad(&mut sb, m);
             }
@@ -4106,6 +4121,7 @@ impl PathPair {
             // The parameterisations agree only when nothing was inserted or split: then anchor `i`
             // of one key is the same local parameter of anchor `i` of the other.
             linears.push(sa.anchors.len() == drawn[0] && sb.anchors.len() == drawn[1]);
+            aligneds.push(aligned);
             point_flags.push(point_of(&sa).is_some() || point_of(&sb).is_some());
             len_as.push(total_length(&sa));
             len_bs.push(total_length(&sb));
@@ -4129,6 +4145,7 @@ impl PathPair {
             dashes_kept: false,
             fold_fractions: None,
             linear: linears,
+            aligned: aligneds,
             point: point_flags,
             len_a: len_as,
             len_b: len_bs,
@@ -4476,6 +4493,7 @@ impl PathPair {
             .enumerate()
             .map(|(i, (sa, sb))| {
                 let facts = StepFacts {
+                    aligned: self.aligned.get(i).copied().unwrap_or(false),
                     linear: self.linear.get(i).copied().unwrap_or(false),
                     point: self.point.get(i).copied().unwrap_or(false),
                     same_curve: self.same_curve_shifted.get(i).copied().unwrap_or(false),
@@ -9741,6 +9759,41 @@ mod tests {
         }
     }
 
+    /// A closed contour of one radius blended with another of a different anchor count keeps its
+    /// shape (#12166 review): a pair that is not aligned to a shared station list takes the plain
+    /// control-point blend, whose steps stay on the true circle instead of shrinking towards the
+    /// flat key.
+    #[test]
+    fn closed_counts_that_cannot_align_take_the_plain_blend() {
+        let small = shapes::ellipse(Rect::new(0.0, 0.0, 200.0, 200.0));
+        let mut big = shapes::ellipse(Rect::new(-100.0, -100.0, 300.0, 300.0));
+        big.subpaths[0].insert_anchor(0, 0.5);
+        let pair = PathPair::new(&small, &big, (None, None));
+        assert!(!pair.aligned[0], "the closed pair did not take a shared station list");
+        let center = Point::new(100.0, 100.0);
+        for t in [1e-6, 0.25, 0.5, 0.75] {
+            let sp = &pair.at(t).subpaths[0];
+            let radius = 100.0 + 100.0 * t;
+            let size = 2.0 * radius;
+            let worst = sample_subpath(sp, 64).iter().map(|p| (p.distance(center) - radius).abs()).reduce(f64::max).expect("samples");
+            assert!(worst <= 1e-3 * size, "the step at {t} is {worst} off a true circle of {radius}");
+        }
+    }
+
+    /// An open pair whose stations cannot be shared grows to an anchor count and keeps its own
+    /// parameterisations, so a step next to a key stays inside both keys (#12166 review).
+    #[test]
+    fn an_unaligned_open_pair_takes_the_plain_blend() {
+        let at = |p: (f64, f64)| Point::new(p.0, p.1);
+        let a = PathData::single(SubPath::polyline(&[at((0.0, 0.0)), at((0.001, 0.0)), at((100.0, 0.0))], false));
+        let b = PathData::single(SubPath::polyline(&[at((0.0, 0.0)), at((100.0, 0.0))], false));
+        assert!(common_stations(&a.subpaths[0], &b.subpaths[0]).is_none(), "the anchors cannot share a station");
+        let pair = PathPair::new(&a, &b, (None, None));
+        assert!(!pair.aligned[0], "the open pair did not take a shared station list");
+        let r = pair.at(0.01).bounds().expect("the step has bounds");
+        assert!(r.x0 >= -1e-6 && r.x1 <= 100.0 + 1e-6, "the step leaves both keys: {r:?}");
+    }
+
     /// A step next to a key approaches that key at both ends (#12166 review): refining the stations
     /// makes the canonical Hermite reconstruction follow the keys, so even at tiny `1 - t` the step
     /// stays close to the far key.
@@ -10032,14 +10085,9 @@ mod tests {
     }
 
     /// The largest turn between an anchor's two handle directions, over the anchors that have both.
-    /// `smooth_only` looks at smooth anchors, whose handles a step must keep in line; otherwise every
-    /// anchor with two arms counts, which is what a reversal at a fold shows.
-    fn worst_handle_turn_deg(sp: &SubPath, smooth_only: bool) -> f64 {
+    fn worst_handle_turn_deg(sp: &SubPath) -> f64 {
         let mut worst = 0.0f64;
         for an in &sp.anchors {
-            if smooth_only && an.kind != AnchorKind::Smooth {
-                continue;
-            }
             let (v, w) = (an.h_in - an.p, an.h_out - an.p);
             let (li, lo) = (v.hypot(), w.hypot());
             if li <= 1e-9 || lo <= 1e-9 {
@@ -10053,20 +10101,20 @@ mod tests {
         worst
     }
 
-    /// A closed pair matched by position rather than by length still keeps its smooth anchors smooth:
-    /// the Hermite handle uses one fraction of each key's length, so the two handles at a smooth
-    /// anchor stay collinear (#12166). The old per-key lengths kinked the step by up to 4 deg.
+    /// A closed pair matched by position rather than by length keeps its own parameterisations and
+    /// takes the plain control-point blend, so a step stays between the keys instead of following a
+    /// length they do not share (#12166 review).
     #[test]
-    fn a_closed_unaligned_pair_keeps_smooth_anchors_collinear() {
+    fn a_closed_unaligned_pair_stays_between_its_keys() {
         let circle = shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 100.0));
         let mut wide = shapes::ellipse(Rect::new(200.0, 0.0, 400.0, 100.0));
         wide.subpaths[0].insert_anchor(0, 0.5);
         let pair = PathPair::new(&circle, &wide, (None, None));
-        assert!(!pair.linear[0], "the closed pair is matched by position, not by length");
+        assert!(!pair.aligned[0], "the closed pair is matched by position, not by length");
+        let keys = circle.bounds().unwrap().union(wide.bounds().unwrap());
         for t in [0.25, 0.5, 0.75] {
-            let sp = &pair.at(t).subpaths[0];
-            let kink = worst_handle_turn_deg(sp, true);
-            assert!(kink <= 1e-3, "the step at {t} kinks by {kink} deg");
+            let r = pair.at(t).bounds().expect("the step has bounds");
+            assert!(keys.contains_rect(r), "the step at {t} leaves both keys: {r:?}");
         }
     }
 
@@ -10210,7 +10258,7 @@ mod tests {
         let pair = PathPair::new(&line, &circle, (None, None));
         for t in [0.25, 0.5, 0.75] {
             let sp = &pair.at(t).subpaths[0];
-            let turn = worst_handle_turn_deg(sp, false);
+            let turn = worst_handle_turn_deg(sp);
             assert!(turn <= 1.0, "the step at {t} turns by {turn} deg");
         }
     }
