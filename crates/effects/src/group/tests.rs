@@ -3123,8 +3123,9 @@ fn a_groups_offset_reshapes_the_art_of_a_plain_symbol_instance() {
 }
 
 /// Under an effect that reshapes paths, a symbol instance stays when no art is left to place it with. One
-/// whose symbol holds an object with a 3D effect becomes the art of that effect, also in the symbol of an
-/// instance in it that has a Transform effect.
+/// whose symbol holds an object with a 3D effect becomes the art of that effect. In the symbol of an
+/// instance with a Transform effect in it, the 3D effect runs after the others, as it does when that
+/// instance is placed in the group.
 #[test]
 fn a_plain_symbol_instance_that_cannot_be_drawn_stays_under_a_groups_offset() {
     let solid = with_effect(square_at_100(), effect("threeD.extrude", serde_json::json!({"depth": 10})));
@@ -3137,17 +3138,20 @@ fn a_plain_symbol_instance_that_cannot_be_drawn_stays_under_a_groups_offset() {
         ("moved solid", moved("solid")),
     ]);
     // The instances and the geometry and 3D effects that are left.
-    let left = |symbol: &str| {
-        let art = drawn_group(&doc, vec![instance_of(6, symbol)], offset_10());
+    let left_of = |member: Node| {
+        let art = drawn_group(&doc, vec![member], offset_10());
         let mut three_d = 0;
         art.walk(&mut |n| three_d += n.appearance.effects.iter().filter(|e| crate::is_three_d(&e.id)).count());
         let (paths, instances, effects) = paths_and_rest(&art);
-        assert_eq!(paths.is_empty(), instances > 0, "{symbol}: {paths:?}");
-        (instances, effects, three_d)
+        (paths, (instances, effects, three_d))
     };
-    for symbol in ["s", "solid", "moved", "moved solid"] {
+    let left = |symbol: &str| left_of(instance_of(6, symbol)).1;
+    for symbol in ["s", "solid", "moved"] {
         assert_eq!(left(symbol), (0, 0, 0), "{symbol}");
     }
+    let (paths, rest) = left_of(instance_of(6, "moved solid"));
+    assert_eq!((paths.len(), rest), (1, (0, 0, 1)), "one symbol deeper");
+    assert_eq!((paths, rest), left_of(with_effect(instance_of(7, "solid"), scaled(50.0))), "as placed directly");
     assert_eq!(starting_with_placed_room(0, || left("s")), (1, 0, 0), "no room");
 }
 
