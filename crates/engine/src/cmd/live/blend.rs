@@ -925,7 +925,7 @@ pub(super) fn blend_create_spine(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn blend_expand(s: &mut Session, _: &Value) -> Result<Value> {
     let blends = selected_of(s, is_blend);
-    let expand = |d: &mut Document, sel: &mut Selection| {
+    let expand = |d: &mut Document, sel: &mut Selection| -> Result<(Vec<NodeId>, Vec<NodeId>)> {
         let before = d.clone();
         let (ids, left) = before_expanding(d, &blends)?;
         for b in &ids {

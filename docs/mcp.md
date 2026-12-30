@@ -26983,8 +26983,13 @@ clip group does not count what it clips. `livePaint.make`, `livePaint.merge`, `l
 faces and edges are too much work. `livePaint.gapOptions` does this when closing gaps adds faces and edges. So do
 `object.clippingMask.release` and `layer.clippingMask.toggle` for a group that then
 counts all its members, and these two, `addon.cleanup.releaseAll`, `layer.merge` and `layer.flatten` for a clipping path that
-clipped to where its members overlap. The reply then has the Text Wrap warning in `warning` and `warningDetails`, and the status bar shows it. These rules are
-VectorCraft's own.
+clipped to where its members overlap. Every other edit that releases a clip does the same, such as deleting or moving the clipping path.
+The Pathfinder commands that combine shapes (`object.pathfinder.unite`, `minusFront`, `intersect`, `exclude`, `divide`, `trim`, `merge`,
+`crop`, `outline` and `minusBack`), `object.compoundShape.expand`, `shapeBuilder.merge` and `addon.cutting.bridges` take the
+options off what they make in the same way: the result of a key taken out of a blend, or an outline with more
+anchors than the art had, can be too much work. The reply then has the Text Wrap warning in `warning` and `warningDetails`, and the
+status bar shows it. After any other edit that releases a clip the warning is in `previewWarning`, and also in `warning` when the
+command has no warning of its own. These rules are VectorCraft's own.
 
 `object.ungroup`, `addon.cleanup.deepUngroup`, `addon.cleanup.releaseAll`, `layer.releaseToLayers` and `shaper.release`
 give the text wrap options of a group to the shown objects it held, so the lines of the type below stay where they were.
