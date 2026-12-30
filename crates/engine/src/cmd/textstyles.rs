@@ -1914,11 +1914,9 @@ impl LegendFill {
             Some(Kind::Para) => old.is_some(),
             None => false,
         };
-        let own = if new.is_some() {
-            self.own || new == after.fill
-        } else {
-            self.own && !left && self.fill == after.fill && (old.is_none() || old != after.fill)
-        };
+        let same =
+            |given: &Option<vectorcraft_color::Paint>| given.as_ref().zip(after.fill.as_ref()).is_some_and(|(given, fill)| fits_alike(given, fill));
+        let own = if new.is_some() { self.own || same(&new) } else { self.own && !left && self.fill == after.fill && !same(&old) };
         if own {
             l.legend_fill_set |= !l.legend_fill_is_own();
         } else if l.legend_fill_set {
@@ -1998,7 +1996,7 @@ pub(crate) fn with_style_placement(styles: &TypeStyles, para: Option<&str>, kept
         let look = styles.layered(para, st.style_name.as_deref());
         for (own, given) in [(&mut st.fill, &look.fill), (&mut st.stroke, &look.stroke)] {
             // A graph of an older file kept the gradient without its aspect ratio and focal point.
-            if super::gradient::unplaced_in_shape(given) == *own || super::gradient::unplaced(given) == *own {
+            if fits_alike(given, own) || super::gradient::unplaced(given) == *own {
                 own.clone_from(given);
             }
         }
@@ -2040,9 +2038,28 @@ fn fit_new_gradients(t: &mut TextObject, before: &[vectorcraft_doc::TextRun]) {
 pub(crate) fn without_new_placement(st: &mut CharStyle, kept: &CharStyle) {
     for (own, was) in [(&mut st.fill, &kept.fill), (&mut st.stroke, &kept.stroke)] {
         if own != was {
-            *own = super::gradient::unplaced_in_shape(own);
+            *own = if fits_alike(own, was) { was.clone() } else { super::gradient::fitted_to_labels(own) };
         }
     }
+}
+
+/// Whether paints `a` and `b` look the same on each label they fit: the same paint, or gradients that differ only in
+/// where they are placed, with the same aspect ratio and focal point.
+fn fits_alike(a: &vectorcraft_color::Paint, b: &vectorcraft_color::Paint) -> bool {
+    use super::gradient::unplaced_in_shape;
+    use vectorcraft_color::Paint;
+
+    let (Paint::Gradient(mut a), Paint::Gradient(mut b)) = (unplaced_in_shape(a), unplaced_in_shape(b)) else { return a == b };
+    // The aspect ratio, and the focal point in the circle that the gradient's ellipse is made from. Without a shape it is
+    // round, with the focal point in the center.
+    let shape = |shape: Option<vectorcraft_color::GradientGeom>| {
+        shape.map_or([1.0, 0.0, 0.0], |shape| {
+            let focal = shape.focal.zip(shape.unit_frame()).map_or(craft_geom::Point::ZERO, |(at, frame)| frame.inverse() * at);
+            [shape.aspect, focal.x, focal.y]
+        })
+    };
+    let (shape_a, shape_b) = (shape(a.shape.take()), shape(b.shape.take()));
+    a == b && shape_a.iter().zip(shape_b).all(|(a, b)| (a - b).abs() < 1e-9)
 }
 
 fn redefine_to(s: &mut Session, kind: Kind, name: &str, new_attrs: StyleAttrs, verb: &str) -> Result<Value> {
