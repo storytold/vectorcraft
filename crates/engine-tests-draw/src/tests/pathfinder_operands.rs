@@ -1,10 +1,12 @@
 //! What the Pathfinder panel's operations take from the selection: the inline graphics of type, the
 //! raised members of an expanded Intertwine, and how many shapes the panel counts.
 
+use std::sync::Arc;
+
 use craft_geom::{PathData, Rect, shapes};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
-use vectorcraft_doc::{Appearance, CharStyle, Effect, InlineArt, Node, NodeKind, Symbol, TextObject, TextRun};
+use vectorcraft_doc::{Appearance, CharStyle, Effect, InlineArt, Knockout, Node, NodeKind, Symbol, TextObject, TextRun};
 use vectorcraft_engine::cmd::{OperandTaker, operand_count};
 
 use crate::*;
@@ -424,6 +426,60 @@ fn inline_graphics_past_the_depth_limit_stop_the_operation() {
     }
 }
 
+/// Symbols that hold more art than the effects of a group take stop the operation, in the group itself and in
+/// a group with effects inside it. Without effects on the groups, the instance takes no part.
+#[test]
+fn symbols_past_the_limit_of_a_groups_effects_stop_the_operation() {
+    let mut s = session();
+    let square = rect(&mut s, Rect::new(0.0, 0.0, 10.0, 10.0), red());
+    let instance = made(&s.execute("symbol.new", &json!({"ids": [square.0], "name": "Level 0"})).unwrap());
+    // Each symbol holds two instances of the one before: 2¹⁸ squares in the last, each in a group.
+    s.edit("test", |d, _| {
+        for level in 1..=18 {
+            let two = [0, 1].map(|_| {
+                let symbol = format!("Level {}", level - 1);
+                Arc::new(Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol, xf: Default::default() }))
+            });
+            let art = Arc::new(Node::group(d.alloc_id(), two.to_vec()));
+            d.symbols.push(Symbol { dynamic: false, name: format!("Level {level}"), art });
+        }
+        Ok(())
+    })
+    .unwrap();
+    let inner = group(&mut s, &[instance]);
+    let beside = [20.0, 25.0].map(|x| rect(&mut s, Rect::new(x, 0.0, x + 10.0, 10.0), blue()));
+    let outer = group(&mut s, &[inner, beside[0], beside[1]]);
+    edit(&mut s, instance, |n| n.kind = NodeKind::SymbolInstance { symbol: "Level 18".into(), xf: Default::default() });
+    select(&mut s, &[outer]);
+    assert_area(area(&pieces(&mut s, "unite"), &blue()), 150.0);
+    s.execute("edit.undo", &json!({})).unwrap();
+    for with_effect in [inner, outer] {
+        transform(&mut s, with_effect, json!({"moveH": 5.0}));
+        select(&mut s, &[outer]);
+        assert_past_a_limit(&mut s, "unite");
+    }
+}
+
+/// A hidden effect on a fill in the art of a symbol stays hidden whatever its parameters are named.
+#[test]
+fn a_hidden_fill_effect_of_a_symbol_stays_hidden_on_the_pieces() {
+    let mut s = session();
+    let square = rect(&mut s, Rect::new(0.0, 0.0, 40.0, 40.0), red());
+    edit(&mut s, square, |n| {
+        let params = json!({"offset": 5.0, "_aside": true});
+        n.appearance.items[0].effects_mut().push(Effect { id: "path.offsetPath".into(), params, visible: false });
+    });
+    let instance = made(&s.execute("symbol.new", &json!({"ids": [square.0], "name": "Hidden"})).unwrap());
+    let over = rect(&mut s, Rect::new(30.0, 0.0, 70.0, 40.0), blue());
+    let g = group(&mut s, &[instance, over]);
+    transform(&mut s, g, json!({"moveH": 5.0}));
+    select(&mut s, &[g]);
+    let pieces = pieces(&mut s, "divide");
+    assert_area(area(&pieces, &red()), 1_200.0);
+    let shown: Vec<bool> = pieces.iter().flat_map(|n| &n.appearance.items).flat_map(|i| i.effects().iter().map(|e| e.visible)).collect();
+    assert_eq!(shown, [false]);
+}
+
 /// Of several selected objects the panel counts those that an operation takes.
 #[test]
 fn hidden_objects_of_a_selection_are_not_counted() {
@@ -457,7 +513,7 @@ fn the_separate_copies_of_a_groups_only_path_are_counted() {
         transform(&mut s, g, json!({"moveH": 50.0, "copies": copies}));
         let count = |taker| operand_count(&s.doc().unwrap().doc, &[g], taker);
         assert_eq!(count(OperandTaker::ShapeMode), want, "{copies} copies");
-        assert_eq!(count(OperandTaker::Trap), 1, "Trap takes the path without the effect");
+        assert_eq!(count(OperandTaker::Trap), 1, "{copies} copies: one object to trap");
         if want == 2 {
             select(&mut s, &[g]);
             assert_area(area(&pieces(&mut s, "minusFront"), &red()), 5_000.0);
@@ -465,8 +521,45 @@ fn the_separate_copies_of_a_groups_only_path_are_counted() {
     }
 }
 
+#[test]
+fn trap_counts_separate_copies_where_traps_stay_outside() {
+    let mut s = session();
+    let one = rect(&mut s, Rect::new(0.0, 0.0, 100.0, 100.0), red());
+    edit(&mut s, one, |n| n.appearance = Appearance::basic(red(), blue(), 2.0).into());
+    let g = group(&mut s, &[one]);
+    transform(&mut s, g, json!({"moveH": 50.0, "copies": 1}));
+    let count = |s: &Session, id| operand_count(&s.doc().unwrap().doc, &[id], OperandTaker::Trap);
+
+    edit(&mut s, g, |n| n.knockout = Knockout::On);
+    assert_eq!(count(&s, g), 2);
+    edit(&mut s, g, |n| n.knockout = Knockout::Off);
+    assert_eq!(count(&s, g), 1);
+
+    let outer = group(&mut s, &[g]);
+    edit(&mut s, outer, |n| n.knockout = Knockout::On);
+    assert_eq!(count(&s, outer), 2);
+    assert_eq!(count(&s, g), 2);
+}
+
+#[test]
+fn trap_counts_ancestor_copies_for_a_directly_selected_path() {
+    let mut s = session();
+    let path = rect(&mut s, Rect::new(0.0, 0.0, 100.0, 100.0), red());
+    edit(&mut s, path, |n| n.appearance = Appearance::basic(red(), blue(), 2.0).into());
+    let moved = group(&mut s, &[path]);
+    transform(&mut s, moved, json!({"moveH": 50.0, "copies": 1}));
+    let outer = group(&mut s, &[moved]);
+    let count = |s: &Session, taker| operand_count(&s.doc().unwrap().doc, &[path], taker);
+
+    assert_eq!(count(&s, OperandTaker::Trap), 1);
+    edit(&mut s, outer, |n| n.knockout = Knockout::On);
+    assert_eq!(count(&s, OperandTaker::Trap), 2);
+    assert_eq!(count(&s, OperandTaker::ShapeMode), 1);
+}
+
 /// In a group with a Transform a symbol instance counts as the shapes of its symbol, with the copies that are
-/// separate shapes, and a live object that the Transform copies counts as two. Trap takes each as one shape.
+/// separate shapes, and a live object that the Transform copies counts as two. Trap leaves both out,
+/// whether its traps go inside the group or outside it.
 #[test]
 fn symbols_and_live_objects_in_a_transformed_group_are_counted() {
     let counts =
@@ -478,14 +571,18 @@ fn symbols_and_live_objects_in_a_transformed_group_are_counted() {
         let instance = made(&s.execute("symbol.new", &json!({"ids": [one.0], "name": "One"})).unwrap());
         let g = group(&mut s, &[instance]);
         transform(&mut s, g, json!({"moveH": 50.0, "copies": copies}));
-        assert_eq!(counts(&s, g), [1 + copies, 1], "an instance with {copies} copies");
+        assert_eq!(counts(&s, g), [1 + copies, 0], "an instance with {copies} copies");
+        edit(&mut s, g, |n| n.knockout = Knockout::On);
+        assert_eq!(counts(&s, g), [1 + copies, 0], "an instance in a knockout group");
 
         let ends = [200.0, 300.0].map(|x| rect(&mut s, Rect::new(x, 0.0, x + 20.0, 20.0), red()));
         select(&mut s, &ends);
         let blend = made(&s.execute("object.blend.make", &json!({"steps": 1})).unwrap());
         let g = group(&mut s, &[blend]);
         transform(&mut s, g, json!({"moveV": 50.0, "copies": copies}));
-        assert_eq!(counts(&s, g), [1 + copies, 1], "a blend with {copies} copies");
+        assert_eq!(counts(&s, g), [1 + copies, 0], "a blend with {copies} copies");
+        edit(&mut s, g, |n| n.knockout = Knockout::On);
+        assert_eq!(counts(&s, g), [1 + copies, 0], "a blend in a knockout group");
     }
 
     let mut s = session();
@@ -493,9 +590,31 @@ fn symbols_and_live_objects_in_a_transformed_group_are_counted() {
     let instance = made(&s.execute("symbol.new", &json!({"ids": squares.map(|id| id.0), "name": "Two"})).unwrap());
     let g = group(&mut s, &[instance]);
     transform(&mut s, g, json!({"scaleH": 200.0, "reference": 0}));
-    assert_eq!(counts(&s, g), [2, 1], "a symbol of two squares");
+    assert_eq!(counts(&s, g), [2, 0], "a symbol of two squares");
     select(&mut s, &[g]);
     assert_area(area(&pieces(&mut s, "minusFront"), &red()), 10_000.0);
+}
+
+/// The area of a compound shape takes the art of the blends in it, so Trap counts them in a reshaped group
+/// too, and traps that area with the square beside it.
+#[test]
+fn trap_counts_blends_in_a_compound_shape_of_a_transformed_group() {
+    let mut s = session();
+    let blends = [0.0, 100.0].map(|y| {
+        let ends = [200.0, 300.0].map(|x| rect(&mut s, Rect::new(x, y, x + 20.0, y + 20.0), red()));
+        select(&mut s, &ends);
+        made(&s.execute("object.blend.make", &json!({"steps": 1})).unwrap())
+    });
+    select(&mut s, &blends);
+    let shape = made(&s.execute("object.compoundShape.make", &json!({})).unwrap());
+    let square = rect(&mut s, Rect::new(310.0, 0.0, 360.0, 20.0), blue());
+    let g = group(&mut s, &[shape, square]);
+    transform(&mut s, g, json!({"moveV": 50.0}));
+    edit(&mut s, g, |n| n.knockout = Knockout::On);
+    assert_eq!(operand_count(&s.doc().unwrap().doc, &[g], OperandTaker::Trap), 3);
+    select(&mut s, &[g]);
+    let reply = s.execute("object.pathfinder.trap", &json!({"thickness": 2, "tintReduction": 100})).unwrap();
+    assert_eq!(reply["ids"].as_array().map(Vec::len), Some(1), "one group of traps above the group: {reply}");
 }
 
 /// Type that clips a group is no shape of it.

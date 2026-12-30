@@ -816,19 +816,46 @@ fn stencil_bridges_cut_a_group_as_its_own_effects_show_it() {
     assert_eq!(s.doc().unwrap().doc, before);
 }
 
-/// Trap takes a group without its Offset Path, so where the group's clipping path hides everything the
-/// error does not name the effects, although they would leave nothing of the members.
+/// The error of Trap names the effects of a group when they leave nothing of its members, and not when the
+/// group's clipping path hides what they leave.
 #[test]
-fn trap_does_not_blame_a_geometry_effect_it_leaves_out() {
-    let mut s = session();
-    let mask = bar(&mut s, 200.0, 300.0, yellow());
-    let members = [mask, bar(&mut s, 0.0, 100.0, red()), bar(&mut s, 50.0, 150.0, blue())];
-    let g = plain_group(&mut s, &members);
-    clip_by_back_member(&mut s, g);
-    add_effect_with(&mut s, g, "path.offsetPath", json!({"offset": -80.0}));
-    select(&mut s, &[g]);
-    let e = s.execute("object.pathfinder.trap", &json!({})).unwrap_err().to_string();
-    assert!(e.contains("select two or more objects"), "{e}");
+fn trap_names_the_effects_only_when_they_leave_nothing() {
+    for (offset, want) in [(-80.0, "effects of the selected art leave nothing"), (-5.0, "select two or more objects")] {
+        let mut s = session();
+        let mask = bar(&mut s, 200.0, 300.0, yellow());
+        let members = [mask, bar(&mut s, 0.0, 100.0, red()), bar(&mut s, 50.0, 150.0, blue())];
+        let g = plain_group(&mut s, &members);
+        clip_by_back_member(&mut s, g);
+        add_effect_with(&mut s, g, "path.offsetPath", json!({"offset": offset}));
+        select(&mut s, &[g]);
+        let e = s.execute("object.pathfinder.trap", &json!({})).unwrap_err().to_string();
+        assert!(e.contains(want), "{offset}: {e}");
+    }
+}
+
+/// A member that its own Pathfinder effect leaves nothing of stays an operand without area under a Convert to
+/// Shape effect of the group around it, which makes one shape for each path in the group.
+#[test]
+fn convert_to_shape_keeps_an_emptied_member_without_area() {
+    for effect in ["convertToShape.rectangle", "convertToShape.ellipse"] {
+        let mut s = session();
+        let apart = [bar(&mut s, 0.0, 40.0, red()), bar(&mut s, 60.0, 100.0, blue())];
+        let gone = group(&mut s, &apart, "pathfinder.intersect");
+        let over = bar(&mut s, 0.0, 100.0, yellow());
+        let g = plain_group(&mut s, &[gone, over]);
+        add_effect_with(&mut s, g, effect, json!({"relative": true, "extraW": 0.0, "extraH": 0.0}));
+        select(&mut s, &[g]);
+        let before = s.doc().unwrap().doc.clone();
+        for op in ["intersect", "minusFront"] {
+            let e = area_of(&mut s, op).unwrap_err();
+            assert!(e.contains("empty result"), "{effect}, {op}: {e}");
+        }
+        assert_eq!(s.doc().unwrap().doc, before, "{effect}");
+        let made = run(&mut s, "divide").unwrap();
+        let paints: Vec<Paint> =
+            made.children().map_or_else(|| vec![made.appearance.fill_paint()], |c| c.iter().map(|c| c.appearance.fill_paint()).collect());
+        assert_eq!(paints, [yellow()], "{effect}: only the shown member gives a piece");
+    }
 }
 
 /// In a group with a Transform effect, a member stays one shape when one of its strokes has a geometry

@@ -408,6 +408,11 @@ const ROWS: &[Row] = &[
                 why: "it spreads the entries of hash maps in memory, and nothing outside this run reads it",
             },
             Keep {
+                file: "crates/engine/src/cmd/pathops.rs",
+                function: "aside_mark",
+                why: "it names a mark that an operation takes off its art again, and the mark needs no secret",
+            },
+            Keep {
                 file: "crates/js/src/interp.rs",
                 function: "random_seed_from",
                 why: "`Math.random` cannot fail, so it still gets a seed when the system has no random numbers",

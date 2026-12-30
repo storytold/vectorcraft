@@ -125,8 +125,8 @@ pub use distort::{
 pub use drawn::{BrushArt, MAX_LOOKED_AT, any_blend_step, art_draws};
 pub use group::{
     OutlineHook, PATHFINDER_AFTER_PAINT, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_MAX_SEGMENTS, PATHFINDER_OPTION_KEYS,
-    PATHFINDER_OPTIONS_DOC, PaintRows, PathfinderEffectOptions, SharedSymbolArt, after_paint_matters, applies_after_paint, clipped_area,
-    clips_result, compound_shape_area, compound_shape_art, compound_shape_too_complex, counting_three_d_members, cuts_members,
+    PATHFINDER_OPTIONS_DOC, PaintRows, PathfinderEffectOptions, SharedSymbolArt, SymbolArtBudget, after_paint_matters, applies_after_paint,
+    clipped_area, clips_result, compound_shape_area, compound_shape_art, compound_shape_too_complex, counting_three_d_members, cuts_members,
     drawing_three_d_members, draws, draws_effects, each_own_paint_art, evaluate_container, evaluate_container_rows, evaluate_container_unprojected,
     evaluate_container_with_paint_budget, finish_solids, has_container_appearance, has_pathfinder, has_paths_only_effects_around,
     has_plain_group_paint, holds_pathfinder, is_clear_path, is_pathfinder, is_unpainted_path, keeps_members_three_d, leaves_members_apart,
