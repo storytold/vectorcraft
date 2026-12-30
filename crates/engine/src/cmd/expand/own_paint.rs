@@ -19,6 +19,7 @@ use super::super::edit::selected_roots;
 use super::super::faces::Unexpanded;
 use super::super::live::reshaped_envelopes_under;
 use super::super::pathops::outlinable;
+use super::super::textwrap_results::fit_made_wraps;
 use super::super::typecmd::{outlined_on_plane_first, outlines_change_group_paint};
 use super::super::{EngineError, Result, Session};
 use super::{Expandable, NOTHING_TO_EXPAND, append_warning};
@@ -257,7 +258,12 @@ impl Kept {
         };
         let painted = painted_roots(d, &roots, max_generated(), &replaced);
         if !painted.is_empty() {
-            s.edit("Expand", |d, _| put_painted(d, painted))?;
+            s.edit("Expand", |d, _| {
+                let before = d.clone();
+                let ids: Vec<NodeId> = painted.iter().map(|(id, _)| *id).collect();
+                put_painted(d, painted)?;
+                fit_made_wraps(&before, d, ids)
+            })?;
             // The art has strokes and fills to expand.
             let (placed, symbols) = (e.placed, e.symbols);
             *e = Expandable::of(&s.doc()?.doc, &roots);

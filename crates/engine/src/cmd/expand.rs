@@ -52,7 +52,7 @@ use super::menucmds::squash;
 use super::object::as_clipping_path;
 use super::pathops::{assemble, node_path, outlinable, outline_stroke_except, replace_leaves, styled_copy, with_transparency, with_trim_param};
 use super::place::document::Passes;
-use super::textwrap_results::{WRAPS_DROPPED, append_warning, note_dropped, warn_dropped, with_dropped};
+use super::textwrap_results::{WRAPS_DROPPED, append_warning, fit_made_wraps, note_dropped, warn_dropped, with_dropped};
 use super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_selection, number_or, switch_or, text_param};
 
 use own_paint::{Kept, Step};
@@ -676,7 +676,11 @@ fn paint_selected(s: &mut Session, paint: Option<&mut PaintGroups<'_>>, e: &mut 
     if roots.is_empty() {
         return Ok(());
     }
-    s.edit("Expand", |d, _| roots.iter().try_for_each(|id| paint(d, *id)))?;
+    s.edit("Expand", |d, _| {
+        let before = d.clone();
+        roots.iter().try_for_each(|id| paint(d, *id))?;
+        fit_made_wraps(&before, d, roots.iter().copied())
+    })?;
     *e = Expandable::of(&s.doc()?.doc, &selected_roots(s)?);
     Ok(())
 }
@@ -1693,6 +1697,7 @@ fn with_whole_effects(effects: &mut FillEffects, objects: Option<usize>, own_fil
 fn expand_gradient_fills(s: &mut Session, to: GradientTo, effects: &mut FillEffects) -> Result<()> {
     let roots = selected_roots(s)?;
     s.edit("Expand", |d, sel| {
+        let before = d.clone();
         let (mut ids, mut changed) = (vec![], 0);
         for r in &roots {
             let (id, n) = replace_leaves(d, *r, |d, l| {
@@ -1710,6 +1715,7 @@ fn expand_gradient_fills(s: &mut Session, to: GradientTo, effects: &mut FillEffe
         if changed == 0 {
             return Err(EngineError::Other(NO_GRADIENT_FILLS.into()));
         }
+        fit_made_wraps(&before, d, ids.iter().copied())?;
         sel.set(ids);
         Ok(())
     })
@@ -1970,6 +1976,7 @@ fn gradient_art(d: &mut Document, l: &Node, path: &PathData, bounds: Rect, f: &F
 fn expand_pattern_fills(s: &mut Session, effects: &mut FillEffects) -> Result<()> {
     let roots = selected_roots(s)?;
     s.edit("Expand", |d, sel| {
+        let before = d.clone();
         let (mut ids, mut changed) = (vec![], 0);
         for r in &roots {
             let (id, n) = replace_leaves(d, *r, |d, l| {
@@ -1992,6 +1999,7 @@ fn expand_pattern_fills(s: &mut Session, effects: &mut FillEffects) -> Result<()
         if changed == 0 {
             return Err(EngineError::Other(NOTHING_TO_EXPAND.into()));
         }
+        fit_made_wraps(&before, d, ids.iter().copied())?;
         sel.set(ids);
         Ok(())
     })

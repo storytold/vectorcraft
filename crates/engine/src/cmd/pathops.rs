@@ -3007,6 +3007,7 @@ fn outline_roots(s: &mut Session, roots: &[NodeId], stays: StaysStroked, left: &
             return Err(EngineError::Other(why.into()));
         }
         super::graph::keep_placed(d, &graphs);
+        super::textwrap_results::fit_made_wraps(&before, d, new_sel.iter().copied())?;
         sel.set(new_sel.iter().copied());
         Ok(new_sel)
     })

@@ -20,7 +20,7 @@ use super::faces::KeptFaces;
 use super::flatten::Clips;
 use super::oncanvas::{holding, on_canvas, stored_offset};
 use super::pathops::{drop_copied_attributes, length_given, number_given, shape_node, stand_in_once, with_trim_param};
-use super::textwrap_results::{append_warning, note_dropped, warn_dropped, with_dropped};
+use super::textwrap_results::{append_warning, fit_made_wraps, note_dropped, take_joinable_wrap, warn_dropped, with_dropped};
 use super::typemenu::{has_selected_text, has_selected_text_kind};
 use super::{
     CommandSpec, EngineError, Result, Session, bad, cmd, color_value, f64_req, has_doc, has_selection, in_range, index, index_opt, number_or,
@@ -1152,7 +1152,7 @@ fn outline_runs_in_place(d: &mut Document, n: &Node, pieces: &HashSet<NodeId>, p
     let Some(runs) = runs.filter(|runs| runs.children().is_some_and(|children| !children.is_empty())) else { return Ok(None) };
     let runs = d.reid(&runs);
     let (mut g, wrap_dropped) = super::flatten::carry_with_wrap(d, n, runs, true);
-    note_dropped(wrap_dropped);
+    note_dropped(take_joinable_wrap(&mut g, n) || wrap_dropped);
     (g.visible, g.locked) = (n.visible, n.locked);
     g.extras_mut().perspective = plane_attachment(n);
     let gid = g.id;
@@ -1180,7 +1180,7 @@ fn outline_reshaped_clip_in_place(d: &mut Document, n: &Node, seed: NodeId, pres
     d.remove(n.id)?;
     g.id = if d.node(seed).is_none() { seed } else { n.id };
     let (mut g, wrap_dropped) = super::flatten::carry_with_wrap(d, n, g, true);
-    note_dropped(wrap_dropped);
+    note_dropped(take_joinable_wrap(&mut g, n) || wrap_dropped);
     (g.visible, g.locked) = (n.visible, n.locked);
     let gid = g.id;
     d.insert(par, idx, g)?;
@@ -1497,7 +1497,8 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>, 
     s.edit("Create Outlines", |d, sel| {
         // Outlining a graph's labels does not move or scale its plot at the next redraw.
         let graphs = super::graph::graphs_holding(d, &texts);
-        let before = (!super::dimension::reached(d, &roots).is_empty()).then(|| d.clone());
+        let before = d.clone();
+        let measured = !super::dimension::reached(d, &roots).is_empty();
         let ended = super::dimension::end_links(d, &roots);
         let texts = keep_painted_look(d, texts, left)?;
         let threaded = super::threads::frames(d);
@@ -1657,7 +1658,7 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>, 
                 super::flatten::carry(d, &n, g, clipping)
             };
             (g.visible, g.locked) = (n.visible, n.locked);
-            note_dropped(g.take_text_wrap(&n));
+            note_dropped(take_joinable_wrap(&mut g, &n));
             g.stand_in_for(&n);
             if !clipping && pieces.contains(&tid) {
                 g.id = tid;
@@ -1667,12 +1668,13 @@ fn outline_in_one_step(s: &mut Session, roots: Vec<NodeId>, texts: Vec<NodeId>, 
             out.push(gid);
             new_sel.extend(selected.contains(&tid).then_some(gid));
         }
-        if let Some(before) = &before {
-            super::dimension::restore_unchanged(before, d, ended);
+        if measured {
+            super::dimension::restore_unchanged(&before, d, ended);
         }
         // Outlined frames of threaded text leave their threads with the text they show.
         super::threads::leave_threads(d, &threaded);
         super::graph::keep_placed(d, &graphs);
+        fit_made_wraps(&before, d, out.iter().copied())?;
         sel.set(new_sel);
         Ok((out, boundary_parts_dropped))
     })
