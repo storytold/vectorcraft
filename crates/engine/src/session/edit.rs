@@ -2749,9 +2749,7 @@ impl Session {
         let outer = self.set_drawn_by_hand(self.drawn_by_hand | by_tool);
         let live = self.record_action_studio_after(&entry.0, &entry.1, stroke_before, stroke_art);
         self.set_drawn_by_hand(outer);
-        if let Some(slot) = self.journal.len().checked_sub(1) {
-            self.journal.set_live(slot, live);
-        }
+        self.keep_take_back(live);
         self.journal_in_undo_groups(doc, &grouped, journal);
         if self.depth == 0 {
             self.trim_histories();

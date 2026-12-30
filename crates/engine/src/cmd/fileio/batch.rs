@@ -454,9 +454,7 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
         } else {
             None
         };
-        if let Some(slot) = s.journal.len().checked_sub(1) {
-            s.journal.set_live(slot, live);
-        }
+        s.keep_take_back(live);
     }
     Ok(json!({ "results": results }))
 }
@@ -882,11 +880,7 @@ fn run_steps(
         // Record restoration before a tab switch when the step can run after the departing
         // selection is restored. New Document from State reads art and history, but no selection.
         s.batch_step_prefix = opens_or_activates(&id).then(Vec::new);
-        let pre_effect_rel = if live_cmds.is_some() && matches!(id.as_str(), "effect.apply" | "appearance.addEffect") {
-            crate::cmd::actionstudio::relativize_effect_origin(s, &params)
-        } else {
-            None
-        };
+        let pre_effect_rel = live_cmds.as_ref().and_then(|_| crate::cmd::actionstudio::relative_effect_params(s, &id, &params));
         s.restoring_selection = restored;
         let step = crate::file_access::confine(no_files.as_ref(), || {
             if s.replaying() && c[PREVIEW_OUTPUT_RECORDED] == true {
@@ -1053,8 +1047,7 @@ fn push_live_step(live: &mut Vec<Value>, id: &str, step: &Value, rotate_rel: Opt
         && (rx.abs() > 1e-9 || ry.abs() > 1e-9)
     {
         obj.insert("originRel".into(), json!([rx, ry]));
-    } else if matches!(id, "effect.apply" | "appearance.addEffect")
-        && let Some(rel) = pre_effect_rel
+    } else if let Some(rel) = pre_effect_rel
         && let Some(rel_val) = rel.get("params").and_then(|p| p.get("originRel")).cloned()
         && let Some(inner) = live_step.get_mut("params").and_then(|p| p.get_mut("params")).and_then(Value::as_object_mut)
     {
