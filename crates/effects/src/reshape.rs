@@ -1007,25 +1007,26 @@ impl<'a> InstanceEffectTransfer<'a> {
         Some(false)
     }
 
-    /// The names of the symbols whose instances are in the art of the symbol named `name`, those of the inline
-    /// graphics in its type included. `None` once `reserve` refuses.
+    /// The names of the symbols whose instances the art of the symbol named `name` shows, those of the inline
+    /// graphics in the lines of its type included ([`laid_out_symbols`]). Hidden members of groups and layers
+    /// show none. `None` once `reserve` refuses.
     fn symbols_shown_in(&self, name: &str, reserve: ReserveArtwork<'_>) -> Option<Vec<String>> {
-        use std::ops::ControlFlow::{Break, Continue};
-
         let mut names = vec![];
-        let Some(definition) = self.symbols.symbol(name) else { return Some(names) };
-        let walked = definition.art.try_walk(&mut |node| {
+        let mut pending: Vec<&Node> = self.symbols.symbol(name).map(|definition| &*definition.art).into_iter().collect();
+        while let Some(node) = pending.pop() {
             if !reserve(0) {
-                return Break(());
+                return None;
             }
             match &node.kind {
                 NodeKind::SymbolInstance { symbol, .. } => names.push(symbol.clone()),
-                NodeKind::Text(t) => names.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.clone())),
+                NodeKind::Text(t) => names.extend(laid_out_symbols(self.symbols.document(), t).map(str::to_owned)),
                 _ => {}
             }
-            Continue(())
-        });
-        walked.is_continue().then_some(names)
+            // The steps of a blend can show a hidden key.
+            let skips_hidden = matches!(node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+            pending.extend(node.children().into_iter().flatten().rev().filter(|c| c.visible || !skips_hidden).map(|c| &**c));
+        }
+        Some(names)
     }
 
     fn print_transfer<'b>(&'b self, reserve: ReserveArtwork<'b>, outline: PrintOutliner<'b>) -> RowTransfer<'b> {
@@ -3723,6 +3724,16 @@ pub(crate) fn set_inline_counts(counts: InlineCounts) {
     INLINES_DROPPED.set(counts.1);
     INSTANCES_PAST_DEPTH.set(counts.2);
     MEASURED_INLINES.set(counts.3);
+}
+
+/// The symbols of the inline graphics that type `t` of `doc` has in its lines, those without a size included, as
+/// a graphic of a symbol in its own art is. One in the text that does not fit its frame is not drawn.
+pub(crate) fn laid_out_symbols<'t>(doc: &Document, t: &'t TextObject) -> impl Iterator<Item = &'t str> + use<'t> {
+    let holds_any = t.runs.iter().any(|run| run.inline.is_some());
+    let layout = holds_any.then(|| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &doc.inline_resolved(t)));
+    let in_lines: HashSet<usize> = layout.into_iter().flat_map(|layout| layout.glyphs).map(|glyph| glyph.run).collect();
+    let runs = t.runs.iter().enumerate().filter(move |(i, _)| in_lines.contains(i));
+    runs.filter_map(|(_, run)| run.inline.as_ref()).map(|art| art.symbol.as_str())
 }
 
 /// At the depth limit, only graphics that would have been placed count as dropped.

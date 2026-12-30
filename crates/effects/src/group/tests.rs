@@ -3254,7 +3254,7 @@ fn a_plain_symbol_instance_that_cannot_be_drawn_stays_under_a_groups_offset() {
 /// Under an effect that reshapes paths, a symbol instance stays when its symbol shows itself, in its own
 /// art, through another symbol, in an opacity mask or in a line of type. An instance of a symbol that only
 /// shows such a symbol is drawn, with the instance in it left, and so is one of a symbol that holds itself
-/// hidden, or in a disabled mask that is not linked. Inside a drawing, which keeps what it finds, the
+/// hidden, in a disabled mask that is not linked, or in type past the end of its frame. Inside a drawing, which keeps what it finds, the
 /// answers are the same in any order.
 #[test]
 fn a_plain_instance_of_a_symbol_that_shows_itself_stays_under_a_groups_offset() {
@@ -3265,8 +3265,15 @@ fn a_plain_instance_of_a_symbol_that_shows_itself_stays_under_a_groups_offset() 
         }
         masked
     };
-    let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
-    text.runs = vec![vectorcraft_doc::text::TextRun::inline(vectorcraft_doc::text::InlineArt::new("typed"), CharStyle::default())];
+    // Type at a point, or in a frame that ends before its graphic.
+    let typed = |symbol: &str, overset: bool| {
+        let mut text = TextObject::point(Point::ZERO, if overset { "\n\n\n\n" } else { "" }, CharStyle::default());
+        if overset {
+            text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 30.0)) };
+        }
+        text.runs.push(vectorcraft_doc::text::TextRun::inline(vectorcraft_doc::text::InlineArt::new(symbol), CharStyle::default()));
+        Node::new(NodeId(8), NodeKind::Text(Box::new(text)))
+    };
     let doc = doc_with_symbols(vec![
         ("itself", holding(vec![square_at_100(), instance_of(7, "itself")])),
         ("first", holding(vec![square_at_100(), instance_of(7, "second")])),
@@ -3275,7 +3282,8 @@ fn a_plain_instance_of_a_symbol_that_shows_itself_stays_under_a_groups_offset() 
         ("unlinked", holding(vec![masked_by(square_at_100(), instance_of(7, "unlinked"), false)])),
         ("disabled", holding(vec![disabled(masked_by(square_at_100(), instance_of(7, "disabled"), true))])),
         ("undrawn", holding(vec![disabled(masked_by(square_at_100(), instance_of(7, "undrawn"), false))])),
-        ("typed", holding(vec![square_at_100(), Node::new(NodeId(8), NodeKind::Text(Box::new(text)))])),
+        ("typed", holding(vec![square_at_100(), typed("typed", false)])),
+        ("overset", holding(vec![square_at_100(), typed("overset", true)])),
         ("around", holding(vec![square_at_100(), instance_of(7, "itself")])),
         ("twice", holding(vec![instance_of(7, "s"), instance_of(8, "s")])),
         ("hidden", holding(vec![square_at_100(), Node { visible: false, ..instance_of(7, "hidden") }])),
@@ -3290,17 +3298,18 @@ fn a_plain_instance_of_a_symbol_that_shows_itself_stays_under_a_groups_offset() 
         ("disabled", true),
         ("undrawn", false),
         ("typed", true),
+        ("overset", false),
         ("around", false),
         ("twice", false),
         ("hidden", false),
     ];
     let found = |(name, _): (&'static str, bool)| (name, symbol_shows_itself(&doc, doc.symbols.iter().find(|s| s.name == name).unwrap()));
     assert_eq!(itself.map(found), itself);
-    // The transfer of effects to the art of an instance finds a cycle through type too.
+    // The transfer of effects to the art of an instance finds a cycle through type too, and none that is not drawn.
     let boxes = doc.symbol_boxes();
     let transfer = crate::InstanceEffectTransfer::new(&boxes);
-    let cyclic = ["itself", "typed", "twice"].map(|name| transfer.shows_a_symbol_in_itself(name, &|_| true));
-    assert_eq!(cyclic, [Some(true), Some(true), Some(false)]);
+    let cyclic = ["itself", "typed", "twice", "overset", "hidden"].map(|name| transfer.shows_a_symbol_in_itself(name, &|_| true));
+    assert_eq!(cyclic, [Some(true), Some(true), Some(false), Some(false), Some(false)]);
     let mut backward = itself;
     backward.reverse();
     for order in [itself, backward] {

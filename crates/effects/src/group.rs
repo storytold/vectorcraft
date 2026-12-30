@@ -6286,7 +6286,7 @@ pub(crate) fn keeps_plain_instances(doc: &Document, symbol: &vectorcraft_doc::Sy
 }
 
 /// Does the art of `symbol`, one of `doc`, show that symbol again, itself or through other symbols, those in
-/// opacity masks and in the lines of type included? Hidden members of groups and layers show none, and
+/// opacity masks and in the lines of type included ([`crate::reshape::laid_out_symbols`])? Hidden members of groups and layers show none, and
 /// neither does a disabled mask without a link to its object, which no effect reshapes and which is not
 /// drawn. What draws a group in that art leaves out the instances of the symbols around the group. Here
 /// those symbols are not known, and art made of such an instance no longer names its symbol. While a
@@ -6294,21 +6294,21 @@ pub(crate) fn keeps_plain_instances(doc: &Document, symbol: &vectorcraft_doc::Sy
 /// each once.
 fn symbol_shows_itself(doc: &Document, symbol: &vectorcraft_doc::Symbol) -> bool {
     /// Add the names of the symbols that `n` shows to `names`.
-    fn add_shown<'a>(n: &'a Node, names: &mut BTreeSet<&'a str>) {
+    fn add_shown<'a>(doc: &Document, n: &'a Node, names: &mut BTreeSet<&'a str>) {
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => {
                 names.insert(symbol);
             }
-            NodeKind::Text(t) => names.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.as_str())),
+            NodeKind::Text(t) => names.extend(crate::reshape::laid_out_symbols(doc, t)),
             _ => {}
         }
         if let Some(mask) = n.extras().mask.as_deref().filter(|m| m.linked || !m.disabled) {
-            add_shown(&mask.art, names);
+            add_shown(doc, &mask.art, names);
         }
         // The steps of a blend can show a hidden key.
         let skips_hidden = matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
         for c in n.children().into_iter().flatten().filter(|c| c.visible || !skips_hidden) {
-            add_shown(c, names);
+            add_shown(doc, c, names);
         }
     }
     let keep = DRAWN.get().0 > 0;
@@ -6327,7 +6327,7 @@ fn symbol_shows_itself(doc: &Document, symbol: &vectorcraft_doc::Symbol) -> bool
     let mut shows: Vec<Vec<usize>> = vec![];
     while let Some(&s) = reached.get(shows.len()) {
         let mut names = BTreeSet::new();
-        add_shown(&s.art, &mut names);
+        add_shown(doc, &s.art, &mut names);
         let mut shown = vec![];
         for name in names {
             if let Some(&at) = places.get(name) {
