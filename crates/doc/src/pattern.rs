@@ -1203,6 +1203,15 @@ pub(crate) fn color_repeat_copy(node: &mut Node, color: &Paint) {
     color_repeat_copy_for_plate(node, color, color);
 }
 
+/// `nodes` with every visible paint in solid black, as the copies of a Repeater that samples colors
+/// ([`RepeatSpec::samples_colors`]) have one color.
+pub fn in_one_color(nodes: &[Arc<Node>]) -> Vec<Arc<Node>> {
+    let black = Paint::solid(Color::BLACK);
+    let mut art = nodes.to_vec();
+    art.iter_mut().for_each(|n| color_repeat_copy(Arc::make_mut(n), &black));
+    art
+}
+
 /// [`color_repeat_copy`] with `plate` as the source paint that brushed strokes keep for print
 /// plates: the sampled paint before a plate separated `color` from it.
 pub(crate) fn color_repeat_copy_for_plate(node: &mut Node, color: &Paint, plate: &Paint) {
@@ -3106,12 +3115,7 @@ impl RepeatSpec {
     /// [`Self::repeated`] with the kinds of paint its copies have: solid black stands for the color
     /// that a copy samples.
     pub fn repeated_as_painted(&self) -> Cow<'_, [Arc<Node>]> {
-        let mut art = Cow::Borrowed(self.repeated());
-        if self.samples_colors() {
-            let black = Paint::solid(Color::BLACK);
-            art.to_mut().iter_mut().for_each(|n| color_repeat_copy(Arc::make_mut(n), &black));
-        }
-        art
+        if self.samples_colors() { Cow::Owned(in_one_color(self.repeated())) } else { Cow::Borrowed(self.repeated()) }
     }
 
     /// The source selected by a placement, or the complete source when it carries no selection.
@@ -3207,6 +3211,13 @@ impl RepeatSpec {
     pub fn transforms(&self, doc: Option<&Document>) -> Vec<Affine> {
         let symbols = doc.map(Document::symbol_boxes);
         self.transforms_in(&NestedCount::new(doc).with_template_symbols(symbols.as_ref()))
+    }
+
+    /// Where the instances draw their sources, each with the index in [`Self::repeated`] of the one source that
+    /// it draws when the sources are drawn apart ([`Self::draws_sources_apart`]). An instance without an index
+    /// draws all of them.
+    pub fn transforms_by_source(&self, doc: Option<&Document>) -> Vec<(Affine, Option<usize>)> {
+        self.placed_instances(doc).into_iter().map(|instance| (instance.transform, instance.source)).collect()
     }
 
     /// Whether copies can lie at another angle than the sources, other than a mirror image across a

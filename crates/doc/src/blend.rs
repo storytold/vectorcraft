@@ -86,7 +86,7 @@ mod keys;
 mod turned;
 
 pub use keys::rekeyed_spec;
-pub use turned::most_blend_steps_at;
+pub use turned::{KeyPlacing, most_blend_steps_at};
 
 // =====================================================================================
 // Colour / paint interpolation
