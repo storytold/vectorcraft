@@ -551,9 +551,13 @@ private editing data. VectorCraft:
   effects of their own, filled by the non-zero or the even-odd rule and with no Warp, Distort & Transform or Blur effect on the object. A
   stroke inside or outside the path, or with a width profile, stays live in an art style, also as the only paint of a path
   or beside one fill, and so does such a stroke of a type object's own appearance. A solid stroke inside or
-  outside the characters of type in one run is written as a stroke of the type object; in type with several runs and in threads
-  the characters keep a centered stroke, with a warning. An aligned stroke that overprints or has an arrowhead, and one in a symbol's art or a
-  pattern tile, is written as its filled outline, with a warning. A
+  outside the characters of eligible single-run type is written as a stroke of the type object. A visible Pathfinder
+  or other stroke-reading effect on the object or on one of its fills or strokes prevents that move. Where type can be
+  written without an art style, including eligible type in a symbol's art, the fallback keeps a centered character
+  stroke with a warning. Type that needs an art style is written as outlines when the style can't be written. Type in
+  opacity masks and pattern tiles with an inside or outside character stroke is written as outlines with a warning.
+  An aligned path stroke that overprints, has an arrowhead, or is in a symbol's art or a pattern tile is written as
+  its filled outline with a warning. A
   stack with a gradient fill also needs an outline that the object's effects don't leave empty, and room in the file's
   4,000,000 objects for its drawn look, its outline and its opacity mask. A path or
   compound path with Warps on the object, or with Warps and other geometry effects on its fills and strokes, 32 in all at most,

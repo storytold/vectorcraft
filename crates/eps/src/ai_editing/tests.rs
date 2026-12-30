@@ -19893,24 +19893,22 @@ fn sided_characters(align: vectorcraft_doc::StrokeAlign) -> vectorcraft_doc::Cha
 
 /// A stroke that the characters of type in one run have inside or outside their outlines stays live on that
 /// side, as a stroke of the type object above its characters: alone, on type scaled to twice its size,
-/// where it is twice as wide, between the object's own fills, linked to a graphic style, and in a group.
+/// where its width, dash lengths and dash offset double, between the object's own fills, linked to a
+/// graphic style, and in a group.
 #[test]
 fn a_stroke_inside_or_outside_characters_stays_on_its_side() {
     use vectorcraft_doc::StrokeAlign;
     type Change = fn(&mut Document, &mut Node);
     let fill = |c| AppearanceItem::Fill(FillLayer::new(solid(c)));
+    let scale: Change = |_, n| {
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t.xf *= Affine::scale(2.0);
+    };
     // The change, the width read back and the place of the stroke among the object's fills and strokes.
     let cases: [(&str, Change, f64, usize); _] = [
         ("alone", |_, _| {}, 1.5, 0),
-        (
-            "scaled",
-            |_, n| {
-                let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
-                t.xf *= Affine::scale(2.0);
-            },
-            3.0,
-            0,
-        ),
+        ("scaled", scale, 3.0, 0),
+        ("scaled with dashes", scale, 3.0, 0),
         (
             "between fills",
             |_, n| {
@@ -19945,7 +19943,10 @@ fn a_stroke_inside_or_outside_characters_stays_on_its_side() {
         for (case, change, width, at) in cases {
             for version in [AiVersion::Current, AiVersion::V14] {
                 let what = format!("{align:?}, {case}, {version:?}");
-                let doc = typed_with(sided_characters(align), change);
+                let mut characters = sided_characters(align);
+                let dashed = case == "scaled with dashes";
+                characters.stroke_dash = dashed.then(|| Dash { pattern: vec![4.0, 2.0], offset: 1.0, align_corners: false });
+                let doc = typed_with(characters, change);
                 let (_, back, warnings) = saved_as(&doc, version);
                 let lost = [writer::TYPE_ATTRIBUTES, writer::TYPE, writer::STROKES];
                 assert!(!warnings.iter().any(|w| lost.contains(&w.as_str())), "{what}: {warnings:?}");
@@ -19953,7 +19954,8 @@ fn a_stroke_inside_or_outside_characters_stays_on_its_side() {
                 let got = got.children().map_or(got, |c| &c[0]);
                 let NodeKind::Text(t) = &got.kind else { panic!("{what}: type, not {got:?}") };
                 assert!(t.runs.iter().all(|r| !r.style.has_stroke()), "{what}: the characters have no second stroke");
-                let stroke = AppearanceItem::Stroke(StrokeLayer { align, ..StrokeLayer::new(solid(SKY), width) });
+                let dash = dashed.then(|| Dash { pattern: vec![8.0, 4.0], offset: 2.0, align_corners: false });
+                let stroke = AppearanceItem::Stroke(StrokeLayer { align, dash, ..StrokeLayer::new(solid(SKY), width) });
                 let mut items = if case == "between fills" { vec![fill(LEAF), fill(SKY)] } else { vec![] };
                 items.insert(at, stroke);
                 let want = Appearance { items, effects: vec![], contents_index: (at > 0).then_some(at) };
@@ -19963,8 +19965,8 @@ fn a_stroke_inside_or_outside_characters_stays_on_its_side() {
     }
 }
 
-/// Moving a character stroke can give a stroke-reading effect different inputs. A drop shadow can
-/// still follow the whole type with the stroke moved.
+/// Moving a character stroke can give a visible Pathfinder or other stroke-reading effect different
+/// inputs. A drop shadow can still follow the whole type with the stroke moved.
 #[test]
 fn character_strokes_stay_on_characters_when_effects_read_strokes() {
     use serde_json::json;
@@ -19972,10 +19974,17 @@ fn character_strokes_stay_on_characters_when_effects_read_strokes() {
     let fill = AppearanceItem::Fill(FillLayer::new(solid(LEAF)));
     let stroke = AppearanceItem::Stroke(StrokeLayer::new(solid(LEAF), 4.0));
     let outline = || fx("path.outlineStroke", json!({}));
+    let pathfinder = |visible| vectorcraft_doc::Effect { visible, ..fx("pathfinder.outline", json!({})) };
     let cases = [
-        ("Outline Stroke on a fill", Some(fill), outline(), false),
-        ("Outline Stroke on a stroke", Some(stroke), outline(), false),
+        ("Outline Stroke on a fill", Some(fill.clone()), outline(), false),
+        ("Outline Stroke on a stroke", Some(stroke.clone()), outline(), false),
         ("Outline Stroke on the object", None, outline(), false),
+        ("Pathfinder Outline on a fill", Some(fill.clone()), pathfinder(true), false),
+        ("Pathfinder Outline on a stroke", Some(stroke.clone()), pathfinder(true), false),
+        ("Pathfinder Outline on the object", None, pathfinder(true), false),
+        ("Hidden Pathfinder Outline on a fill", Some(fill), pathfinder(false), true),
+        ("Hidden Pathfinder Outline on a stroke", Some(stroke), pathfinder(false), true),
+        ("Hidden Pathfinder Outline on the object", None, pathfinder(false), true),
         ("Twist measured with strokes", None, fx("distort.twist", json!({"strokeBounds": true})), false),
         ("Drop Shadow on the object", None, drop_shadow(), true),
     ];
@@ -19990,6 +19999,29 @@ fn character_strokes_stay_on_characters_when_effects_read_strokes() {
         });
         assert_eq!(writer::with_own_strokes(&doc).is_some(), promotes, "{what}");
     }
+}
+
+/// Only type outside a group whose geometry effect bakes its members gets a stroke of its own.
+#[test]
+fn character_strokes_stay_on_type_in_a_group_whose_members_are_baked() {
+    use vectorcraft_doc::StrokeAlign;
+    let doc = typed_with(sided_characters(StrokeAlign::Inside), |doc, n| {
+        let mut outside = label(doc, 100.0, 60.0, "Outside");
+        let NodeKind::Text(t) = &mut outside.kind else { panic!("type") };
+        t.runs[0].style = sided_characters(StrokeAlign::Inside);
+        put(doc, outside);
+        let member = std::mem::replace(n, group(doc, vec![], false));
+        n.children_mut().unwrap().push(Arc::new(member));
+        n.appearance.effects.push(fx("path.offsetPath", serde_json::json!({"offset": 3.0})));
+    });
+    let (promoted, ids) = writer::with_own_strokes(&doc).unwrap();
+    let [outside, baked] = promoted.layers[0].children().unwrap().as_slice() else { panic!("two objects") };
+    let before = doc.layers[0].children().unwrap();
+    assert_eq!(ids, std::collections::HashSet::from([before[0].id]));
+    assert!(Arc::ptr_eq(baked, &before[1]));
+    let NodeKind::Text(t) = &outside.kind else { panic!("type") };
+    assert!(!t.runs[0].style.has_stroke());
+    assert_eq!(stroke_sides(outside), [StrokeAlign::Inside]);
 }
 
 /// A Characters row stored past the end of the stack stays above the old fill and below the
@@ -20084,15 +20116,22 @@ fn a_stroke_inside_characters_whose_art_style_does_not_fit_stays_on_them() {
     assert!(t.runs[0].style.has_stroke() && stroke_sides(got).is_empty(), "{got:?}");
 }
 
-/// The alignment and dashes of characters without a stroke draw nothing, and leaving them out gives no
-/// warning.
+/// The alignment and dashes of a character stroke without paint or width draw nothing and give no warning.
 #[test]
 fn the_alignment_of_unstroked_characters_gives_no_warning() {
-    let dash = Some(Dash { pattern: vec![4.0, 2.0], offset: 0.0, align_corners: false });
-    let unstroked = vectorcraft_doc::CharStyle { stroke_align: vectorcraft_doc::StrokeAlign::Inside, stroke_dash: dash, ..style(18.0, Color::BLACK) };
-    let doc = typed_with(unstroked, |_, _| {});
-    let out = export_ai_editing(&doc, &opts()).unwrap();
-    assert!(!out.warnings.iter().any(|w| w == writer::TYPE_ATTRIBUTES), "{:?}", out.warnings);
+    for (what, stroke) in [("no paint", Paint::None), ("zero width", solid(SKY))] {
+        let stroke_dash = Some(Dash { pattern: vec![4.0, 2.0], offset: 0.0, align_corners: false });
+        let unstroked = vectorcraft_doc::CharStyle {
+            stroke,
+            stroke_width: 0.0,
+            stroke_align: vectorcraft_doc::StrokeAlign::Inside,
+            stroke_dash,
+            ..style(18.0, Color::BLACK)
+        };
+        let doc = typed_with(unstroked, |_, _| {});
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!out.warnings.iter().any(|w| w == writer::TYPE_ATTRIBUTES), "{what}: {:?}", out.warnings);
+    }
 }
 
 /// The opacity mask art of an image in a symbol keeps a stroke of dashes aligned to corners.

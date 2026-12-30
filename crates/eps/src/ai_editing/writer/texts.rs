@@ -1448,7 +1448,8 @@ pub(in crate::ai_editing) fn with_own_strokes(doc: &Document) -> Option<(Documen
 /// style doesn't hold (one that overprints) or that is compared with the drawn look first (dashes aligned
 /// to corners), and for type that the text document doesn't hold ([`holds_type`]), that has Dynamic Text
 /// or inline graphics, defines the knockout shape by its opacity, is drawn unevenly scaled or in
-/// perspective, or has an effect on the object or one of its fills or strokes that reads its strokes.
+/// perspective, or has a visible Pathfinder or other stroke-reading effect on the object or one of
+/// its fills or strokes.
 fn with_own_stroke(n: &Node, t: &TextObject) -> Option<Node> {
     let mut styles = t.runs.iter().filter(|r| !r.text.is_empty()).map(|r| &r.style);
     let one = styles.next().filter(|s| s.has_stroke() && s.stroke_align != StrokeAlign::Center)?;
@@ -1462,7 +1463,8 @@ fn with_own_stroke(n: &Node, t: &TextObject) -> Option<Node> {
         return None;
     }
     let ap = &n.appearance;
-    if ap.effects.iter().chain(ap.items.iter().flat_map(AppearanceItem::effects)).any(vectorcraft_effects::reads_strokes) {
+    let mut effects = ap.effects.iter().chain(ap.items.iter().flat_map(AppearanceItem::effects));
+    if effects.any(|e| vectorcraft_effects::reads_strokes(e) || (e.visible && vectorcraft_effects::is_pathfinder(&e.id))) {
         return None;
     }
     scale_stroke(&mut stroke, even_scale(t.xf)?);
@@ -1512,15 +1514,16 @@ fn even_scale(xf: Affine) -> Option<f64> {
     (even && x > 0.0 && x.is_finite()).then_some(x)
 }
 
-/// Character attributes `s` as type draws them: without a stroke, its weight, cap, join, miter limit,
-/// dashes, alignment and overprint draw nothing, and are at their defaults.
+/// Character attributes `s` as type draws them: without a drawn stroke, its cap, join, miter limit,
+/// dashes, alignment and overprint are at their defaults. Only a stroke without paint has its weight
+/// reset.
 fn drawn(s: CharStyle) -> CharStyle {
-    if !s.stroke.is_none() {
+    if s.has_stroke() {
         return s;
     }
     let unstroked = CharStyle::default();
     CharStyle {
-        stroke_width: unstroked.stroke_width,
+        stroke_width: if s.stroke.is_none() { unstroked.stroke_width } else { s.stroke_width },
         stroke_cap: unstroked.stroke_cap,
         stroke_join: unstroked.stroke_join,
         stroke_miter_limit: unstroked.stroke_miter_limit,
