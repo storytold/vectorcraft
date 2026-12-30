@@ -321,6 +321,9 @@
 //! `param-in-edit` also reads code that ships: a param that can refuse a command after its edit has ended
 //! the typing in progress ([`param_in_edit`]).
 //!
+//! `dropped-edit` also reads code that ships: an engine command that drops the error of an edit, which then
+//! leaves the art as it was without a reason ([`dropped_edit`]).
+//!
 //! `foreign-href` also reads code that ships: the link of an XML element read as the first `href` in any
 //! namespace, so an `xlink:href` before a plain `href` wins ([`foreign_href`]).
 //!
@@ -400,6 +403,7 @@ mod default_swatch;
 mod direct_files;
 mod document_date;
 mod double_borrow;
+mod dropped_edit;
 mod dropped_frame;
 mod dropped_notes;
 mod dropped_parse;
@@ -623,6 +627,7 @@ pub enum Rule {
     PathSlash,
     LostSetting,
     ParamInEdit,
+    DroppedEdit,
     DroppedNotes,
     ForeignHref,
     EnglishLabel,
@@ -733,6 +738,7 @@ impl Rule {
         Rule::PathSlash,
         Rule::LostSetting,
         Rule::ParamInEdit,
+        Rule::DroppedEdit,
         Rule::DroppedNotes,
         Rule::ForeignHref,
         Rule::EnglishLabel,
@@ -843,6 +849,7 @@ impl Rule {
             Rule::PathSlash => "path-slash",
             Rule::LostSetting => "lost-setting",
             Rule::ParamInEdit => "param-in-edit",
+            Rule::DroppedEdit => "dropped-edit",
             Rule::DroppedNotes => "dropped-notes",
             Rule::ForeignHref => "foreign-href",
             Rule::EnglishLabel => "english-label",
@@ -1094,6 +1101,9 @@ impl Rule {
             Rule::ParamInEdit => {
                 "read and check the param before the edit, and use the value inside it: the edit ends typing in progress first, so a param refused inside it leaves the typing as an undo step of its own"
             }
+            Rule::DroppedEdit => {
+                "return the error, or give it as a warning in the reply. If the command goes on when there is nothing to do, compare the error with that one and leave out no other. If no error of the call matters to the user, say why in an allow comment"
+            }
             Rule::PathSlash => "replace the `\\` only where `cfg!(windows)`: on other systems it is a character of a file's name",
             Rule::LostSetting => {
                 "count the value with `crate::lost::count` when it is dropped, so opening the file warns, or return the error. If leaving it out changes nothing the user can see, say so in an allow comment"
@@ -1228,8 +1238,8 @@ fn route_gate_changed(
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
 /// `bent-closing-edge`, `uncut-outline`, `unsettled-look`, `unsettled-members`, `kept-renderer`,
-/// `random-source`, `path-slash`, `lost-setting`, `param-in-edit`, `dropped-notes`, `foreign-href` and
-/// `english-label`, and of `cleared-cache` when the function starts to make textures, which read the code
+/// `random-source`, `path-slash`, `lost-setting`, `param-in-edit`, `dropped-edit`, `dropped-notes`,
+/// `foreign-href` and `english-label`, and of `cleared-cache` when the function starts to make textures, which read the code
 /// that ships too, and of `unchecked-row` and `dropped-range`, whose hit is on the row or the field while a
 /// later call or statement can lead to it.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts.
@@ -1253,6 +1263,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::PathSlash
             | Rule::LostSetting
             | Rule::ParamInEdit
+            | Rule::DroppedEdit
             | Rule::DroppedNotes
             | Rule::ForeignHref
             | Rule::EnglishLabel
@@ -4015,6 +4026,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(dropped_notes::hits(&file, inherited_cfgs));
     hits.extend(foreign_href::hits(&file, inherited_cfgs));
     hits.extend(param_in_edit::hits(&file, inherited_cfgs));
+    hits.extend(dropped_edit::hits(&file, inherited_cfgs));
     hits.extend(english_label::hits(&file, inherited_cfgs));
     hits.extend(cleared_cache::hits(&file, inherited_cfgs));
     hits.extend(idle_frame::hits(&file));
