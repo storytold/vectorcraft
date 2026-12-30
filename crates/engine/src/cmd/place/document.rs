@@ -19,14 +19,15 @@
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::rc::Rc;
 use std::sync::{Arc, Weak};
 
 use craft_geom::{Affine, Rect};
 use vectorcraft_color::cms::{self, Intent, ProfileKind};
 use vectorcraft_doc::links::{hash_bytes, hash_reader};
 use vectorcraft_doc::placed_document::{
-    MAX_DEPTH, MAX_PLACED_READS, PREVIEW_MAX, PREVIEW_PX_PER_PT, ReadDocument, caller_number, full_bytes_cached, key_for, link_folder, read,
-    read_cached_file, saved_preview, unread_links,
+    MAX_DEPTH, MAX_PLACED_READS, PREVIEW_MAX, PREVIEW_PX_PER_PT, ReadDocument, caller_number, full_bytes, full_bytes_cached, key_for, link_folder,
+    read, read_cached_file, saved_preview, unread_links,
 };
 use vectorcraft_doc::source::{Source as FileSource, SourceError, need_memory};
 use vectorcraft_doc::source_icc::{InkSource, note_inks, watch_inks};
@@ -36,6 +37,7 @@ use vectorcraft_flatten::placed::group;
 use vectorcraft_pdf::CropTo;
 use vectorcraft_render::placed_document::{note_preview_colors, preview_shows};
 
+use super::super::clipboard::resources::used_images;
 use super::super::expand::{PaintScope, clear_own_paint, discard_own_paint};
 use super::super::fileio;
 use super::super::links::{AlternatePaths, LinkBase, OutputSearch};
@@ -510,11 +512,15 @@ pub(crate) struct Source {
     whole_preview: bool,
     /// The folder its relative links start in.
     folder: String,
+    /// Whether the file links to images or to placed documents, which an equal file in another folder
+    /// can have others of ([`own_key`]).
+    links: bool,
 }
 
 impl Source {
     /// The file that `p`, a placed document read earlier, shows, with its content `blob`, to show again
-    /// in a document of `color_mode`. Its key tells the PSD spot settings it was read with already.
+    /// in a document of `color_mode`. Its key tells the PSD spot settings it was read with and the folder
+    /// of its links already.
     pub(crate) fn shown_by(p: &PlacedDocument, blob: ImageBlob, color_mode: ColorMode) -> Self {
         Self {
             blob,
@@ -528,6 +534,7 @@ impl Source {
             editing_data: false,
             whole_preview: false,
             folder: link_folder(&p.link.path).to_owned(),
+            links: false,
         }
     }
 
@@ -696,6 +703,7 @@ fn read_source(
             editing_data,
             whole_preview: is_whole(&read, 0, &mut BTreeSet::new()),
             folder: link_folder(&shown.link.path).to_owned(),
+            links: links_files(&read),
         };
         Ok((source, unread))
     });
@@ -837,26 +845,187 @@ fn preview(doc: &Document, art: &Node, frame: Rect) -> Option<Vec<u8>> {
     }
 }
 
-/// `s` stored in `d` (objects showing the same thing share one blob). A file stored without a
-/// preview, for want of memory ([`NO_PREVIEW_INKS`]), takes the one `s` has, and so does a file whose
-/// preview shows other color settings than the active ones, when that of `s` shows these and every
-/// object showing the key links to the same folder as `s`.
-pub(crate) fn store(d: &mut Document, s: &Source) {
-    let blob = d.images.entry(s.key.clone()).or_insert_with(|| s.blob.clone());
+/// Whether a file read as `read` links to images or to placed documents, those in its symbols, patterns
+/// and stored brushes included.
+fn links_files(read: &ReadDocument) -> bool {
+    let mut links = super::super::links::holds_link(&read.art);
+    if !links {
+        let stored = super::super::links::with_brush_art(&read.doc);
+        stored.visit_images(|_, im| links |= im.link.is_some());
+        links |= stored.has_placed();
+    }
+    links
+}
+
+/// The key that placed documents linked to `link` show `s` under in `d`, and whether one of them shows it
+/// so already. Equal files in two folders can link to other files, so a file that links to any has a key
+/// for each folder: its own, else that with a copy number. `replaced` tells the placed documents that
+/// are about to show `s`: what they show now doesn't take a key.
+pub(crate) fn own_key(d: &Document, s: &Source, link: &LinkInfo, replaced: impl Fn(&Node) -> bool) -> (String, bool) {
+    if !s.links {
+        return (s.key.clone(), true);
+    }
+    let folder = link_folder(&link.path);
+    // By key: whether objects linking to this folder show it, and whether others do, images too.
+    let mut shown: BTreeMap<String, [bool; 2]> = BTreeMap::new();
+    let stored = super::super::links::with_brush_art(d);
+    stored.visit_images(|_, im| {
+        if super::super::links::matches_image_key(&im.key, &s.key) {
+            shown.entry(im.key.clone()).or_default()[1] = true;
+        }
+    });
+    stored.visit_placed(|n, p| {
+        if !super::super::links::matches_image_key(&p.key, &s.key) {
+            return;
+        }
+        let here = link_folder(&p.link.path) == folder;
+        if here || !replaced(n) {
+            shown.entry(p.key.clone()).or_default()[usize::from(!here)] = true;
+        }
+    });
+    if let Some((key, _)) = shown.iter().find(|(_, by)| **by == [true, false]) {
+        return (key.clone(), true);
+    }
+    let numbered = (2u32..).map(|n| format!("{} {n}", s.key));
+    let free = std::iter::once(s.key.clone()).chain(numbered).find(|key| !shown.contains_key(key));
+    (free.unwrap_or_else(|| s.key.clone()), false)
+}
+
+/// Have placed documents of `d` that link to equal files in different folders show them under a key for
+/// each folder, as [`own_key`] gives them: a document can store one key for them all. The first folder
+/// keeps the key, and the others get a copy of what is stored under it, with a preview made again from
+/// their file when it can be read. A file that is read and links to no file keeps one key.
+/// Each check for links and each preview made again takes one of [`MAX_PLACED_READS`] reads.
+/// When they run out, folders get separate keys without a check and keep the previews they have.
+/// The art of the stored brushes changes only when it is set on `d`
+/// ([`super::super::links::editing_brush_art`]).
+pub(crate) fn keep_folders_apart(d: &mut Document) {
+    // By key: the folders, the first one first.
+    let mut folders: BTreeMap<&str, Vec<&PlacedDocument>> = BTreeMap::new();
+    let mut seen = HashSet::new();
+    d.visit_placed(|_, p| {
+        if seen.insert((p.key.as_str(), link_folder(&p.link.path))) {
+            folders.entry(p.key.as_str()).or_default().push(p);
+        }
+    });
+    // While a file is being read, the files placed in it are not read here.
+    let mut remaining = if READING.with_borrow(Vec::is_empty) { MAX_PLACED_READS } else { 0 };
+    let mut holds_all = |p: &PlacedDocument| {
+        let Some(left) = remaining.checked_sub(1) else { return false };
+        remaining = left;
+        let bytes = d.images.get(&p.key).and_then(|blob| full_bytes(p, blob));
+        bytes.and_then(|bytes| read(p, &bytes)).is_some_and(|read| !links_files(&read))
+    };
+    let mut keys: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut taken: HashSet<String> = folders.keys().map(|&key| key.to_owned()).collect();
+    for (key, placed) in folders {
+        if placed.len() < 2 || holds_all(placed[0]) {
+            continue;
+        }
+        let mut number = 2u32;
+        for folder in placed.into_iter().skip(1).map(|p| link_folder(&p.link.path)) {
+            let copy = loop {
+                let copy = format!("{key} {number}");
+                number = number.saturating_add(1);
+                if !d.images.contains_key(&copy) && taken.insert(copy.clone()) {
+                    break copy;
+                }
+            };
+            keys.entry(key.to_owned()).or_default().insert(folder.to_owned(), copy);
+        }
+    }
+    if keys.is_empty() {
+        return;
+    }
+    for (key, copies) in &keys {
+        if let Some(blob) = d.images.get(key).cloned() {
+            d.images.extend(copies.values().map(|copy| (copy.clone(), blob.clone())));
+        }
+    }
+    let own = |p: &PlacedDocument| keys.get(&p.key)?.get(link_folder(&p.link.path));
+    d.edit_nodes_where(
+        |n| matches!(&n.kind, NodeKind::PlacedDocument(p) if own(p).is_some()),
+        |n| {
+            if let NodeKind::PlacedDocument(p) = &mut n.kind
+                && let Some(key) = own(p).cloned()
+            {
+                p.key = key;
+            }
+        },
+    );
+    if remaining > 0 {
+        let own: BTreeSet<&String> = keys.keys().chain(keys.values().flat_map(BTreeMap::values)).collect();
+        preview_again(d, &own, remaining);
+    }
+}
+
+/// Make the previews of the placed documents of `keys` in `d` again from their files, in the active
+/// color settings, using one of the `remaining` reads for each attempt. A file keeps its preview
+/// when the reads run out or when it can't be read with every file it links to.
+fn preview_again(d: &mut Document, keys: &BTreeSet<&String>, mut remaining: usize) {
+    let mut first: BTreeMap<String, PlacedDocument> = BTreeMap::new();
+    d.visit_placed(|_, p| {
+        if keys.contains(&p.key) && !first.contains_key(&p.key) {
+            first.insert(p.key.clone(), p.clone());
+        }
+    });
+    let active = cms::active();
+    for (key, p) in first {
+        if remaining == 0 {
+            break;
+        }
+        let Some(blob) = d.images.get(&key).cloned() else { continue };
+        remaining -= 1;
+        let preview = full_bytes(&p, &blob).and_then(|_| current_preview(&p, &blob, &active));
+        if let Some(preview) = preview {
+            d.images.insert(key, with_preview(&blob, preview));
+        }
+    }
+}
+
+/// `blob`, a placed file's, with the preview `preview`: only that when `blob` is only a preview.
+fn with_preview(blob: &ImageBlob, preview: Arc<Vec<u8>>) -> ImageBlob {
+    if blob.is_proxy() {
+        let mime = if preview.starts_with(&[0xff, 0xd8]) { "image/jpeg" } else { "image/png" };
+        ImageBlob { mime: mime.into(), bytes: preview.clone(), proxy: Some(preview), file_font: Default::default() }
+    } else {
+        ImageBlob { proxy: Some(preview), ..blob.clone() }
+    }
+}
+
+/// `s` stored in `d` under `key` (objects showing the same thing share one blob). When no object shows it
+/// there already (`shown`, [`own_key`]), it takes the place of what is stored under the key. A file
+/// stored without a preview, for want of memory ([`NO_PREVIEW_INKS`]), takes the one `s` has. So does a
+/// file whose preview shows other color settings than the active ones, and one that links to files, when
+/// the preview of `s` shows the active settings and every linked file, and every object showing the key
+/// links to the same folder as `s`.
+pub(crate) fn store(d: &mut Document, s: &Source, (key, shown): (&str, bool)) {
+    let active = cms::active();
+    if key != s.key
+        && let Some(new) = &s.blob.proxy
+        && preview_shows(&s.key, new, &active) == Some(true)
+    {
+        note_preview_colors(key, new, &active);
+    }
+    if !shown {
+        d.images.insert(key.to_owned(), s.blob.clone());
+        return;
+    }
+    let blob = d.images.entry(key.to_owned()).or_insert_with(|| s.blob.clone());
     let Some(old) = &blob.proxy else {
         blob.proxy.clone_from(&s.blob.proxy);
         return;
     };
     let Some(new) = s.blob.proxy.as_ref().filter(|_| s.whole_preview) else { return };
-    let active = cms::active();
-    if preview_shows(&s.key, old, &active) != Some(false) || preview_shows(&s.key, new, &active) != Some(true) {
+    let outdated = if s.links { old != new } else { preview_shows(key, old, &active) == Some(false) };
+    if !outdated || preview_shows(key, new, &active) != Some(true) {
         return;
     }
     let mut other_folder = false;
     super::super::links::with_brush_art(d).visit_placed(|_, p| {
-        other_folder |= p.key == s.key && link_folder(&p.link.path) != s.folder;
+        other_folder |= p.key == key && link_folder(&p.link.path) != s.folder;
     });
-    if !other_folder && let Some(blob) = d.images.get_mut(&s.key) {
+    if !other_folder && let Some(blob) = d.images.get_mut(key) {
         if blob.is_proxy() {
             *blob = s.blob.clone();
         } else {
@@ -914,46 +1083,54 @@ pub(crate) fn with_current_previews(d: &Document) -> Cow<'_, Document> {
             continue;
         }
         let Some(preview) = current_preview(p, blob, &cms) else { continue };
-        let blob = if blob.is_proxy() {
-            let mime = if preview.starts_with(&[0xff, 0xd8]) { "image/jpeg" } else { "image/png" };
-            ImageBlob { mime: mime.into(), bytes: preview.clone(), proxy: Some(preview), file_font: Default::default() }
-        } else {
-            ImageBlob { proxy: Some(preview), ..blob.clone() }
-        };
+        let blob = with_preview(blob, preview);
         out.get_or_insert_with(|| d.clone()).images.insert(key.to_owned(), blob);
     }
     out.map_or(Cow::Borrowed(d), Cow::Owned)
 }
 
-/// Whether `read`, `depth` files deep, shows every file it links to, and so do the files placed in it as
-/// deep as they are drawn, those in the art of its stored brushes too. `seen` tracks each file by key and
-/// link folder. More than [`MAX_PLACED_READS`] distinct pairs count as not whole.
+/// Whether `read`, `depth` files deep, shows every file that its art links to, and so do the files placed
+/// in it as deep as they are drawn, those in the art of the brushes, symbols and patterns it uses too
+/// ([`used_images`]). What only an unused brush, symbol or pattern links to does not count. A used
+/// image with only a preview counts as missing. For a placed document, try to read its file when
+/// only a preview is stored, up to the drawing depth. At the drawing depth limit, a used placed
+/// document with only a preview counts as missing. `seen` tracks each placed file by key and link
+/// folder. More than [`MAX_PLACED_READS`] distinct pairs count as not whole.
 fn is_whole(read: &ReadDocument, depth: usize, seen: &mut BTreeSet<(String, String)>) -> bool {
-    if read.is_stand_in() || unread_links(&read.doc) > 0 {
+    if read.is_stand_in() {
         return false;
     }
-    if depth + 1 >= MAX_DEPTH {
-        return true;
-    }
+    let used = used_images(&read.doc, &read.art);
     let mut placed = BTreeMap::new();
     let mut add = |n: &Node| {
-        if let NodeKind::PlacedDocument(p) = &n.kind {
+        if let NodeKind::PlacedDocument(p) = &n.kind
+            && used.contains(&p.key)
+        {
             placed.entry((p.key.clone(), link_folder(&p.link.path).to_owned())).or_insert_with(|| (**p).clone());
         }
     };
     walk_with_masks(&read.art, &mut add);
     super::super::links::with_brush_art(&read.doc).visit_placed(|n, _| add(n));
+    let placed_keys: HashSet<_> = placed.keys().map(|(key, _)| key).collect();
+    let at_depth_limit = depth + 1 >= MAX_DEPTH;
+    if used.iter().any(|key| (at_depth_limit || !placed_keys.contains(key)) && read.doc.images.get(key).is_some_and(ImageBlob::is_proxy)) {
+        return false;
+    }
+    if at_depth_limit {
+        return true;
+    }
     placed.into_iter().all(|(file, p)| {
         if !seen.insert(file) {
             return true;
         }
-        let inner = || self::read(&p, &full_bytes_cached(&p, read.doc.images.get(&p.key)?)?);
+        let inner = || self::read(&p, &full_bytes(&p, read.doc.images.get(&p.key)?)?);
         seen.len() <= MAX_PLACED_READS && inner().is_some_and(|inner| is_whole(&inner, depth + 1, seen))
     })
 }
 
 /// The preview of `p`'s file (`blob`) in the color settings `cms`, made from the bytes at hand and
-/// remembered while the same read is kept or no read is kept. `None` when it can't be made whole.
+/// remembered while the same read is kept. Otherwise it is made again, and the one remembered is given
+/// only if it can't be made whole. `None` when there is neither.
 fn current_preview(p: &PlacedDocument, blob: &ImageBlob, cms: &Arc<cms::Cms>) -> Option<Arc<Vec<u8>>> {
     /// A preview made lately, for the callers that may read the same files.
     struct Made {
@@ -979,21 +1156,31 @@ fn current_preview(p: &PlacedDocument, blob: &ImageBlob, cms: &Arc<cms::Cms>) ->
     let is_it = |m: &&Made| m.key == p.key && m.folder == folder && m.caller == caller && m.colors == colors && m.drawn_with == drawn_with;
     let remembered = made().iter().find(is_it).map(|m| (m.read.clone(), m.preview.clone()));
     let bytes = full_bytes_cached(p, blob);
+    // Kept for when the file can't be read again whole.
+    let mut last = None;
     if let Some((read, preview)) = remembered {
         let kept = cms::with_active(cms.clone(), || read_cached_file(p, bytes.as_ref()?));
-        if kept.is_none_or(|kept| read.ptr_eq(&Arc::downgrade(&kept))) {
+        if kept.as_ref().is_some_and(|kept| read.ptr_eq(&Arc::downgrade(kept))) {
             note_preview_colors(&p.key, &preview, cms);
             return Some(preview);
         }
+        // A file it links to can have changed since a read that isn't kept any more.
+        last = Some(preview);
     }
-    let bytes = bytes?;
-    let (read, preview) = cms::with_active(cms.clone(), || {
-        let read = read(p, &bytes).filter(|read| is_whole(read, 0, &mut BTreeSet::new()))?;
-        let failed = vectorcraft_render::decode_failures();
-        let preview = preview(&read.doc, &read.art, read.frame)?;
-        let whole = !vectorcraft_render::DecodeFailures::since(failed).no_memory_for_inks() && !vectorcraft_doc::cancel::is_cancelled();
-        whole.then(|| (Arc::downgrade(&read), Arc::new(preview)))
-    })?;
+    let made_again = bytes.and_then(|bytes| {
+        cms::with_active(cms.clone(), || {
+            let read = read(p, &bytes).filter(|read| is_whole(read, 0, &mut BTreeSet::new()))?;
+            let failed = vectorcraft_render::decode_failures();
+            let preview = preview(&read.doc, &read.art, read.frame)?;
+            let whole = !vectorcraft_render::DecodeFailures::since(failed).no_memory_for_inks() && !vectorcraft_doc::cancel::is_cancelled();
+            whole.then(|| (Arc::downgrade(&read), Arc::new(preview)))
+        })
+    });
+    let Some((read, preview)) = made_again else {
+        let last = last?;
+        note_preview_colors(&p.key, &last, cms);
+        return Some(last);
+    };
     note_preview_colors(&p.key, &preview, cms);
     let mut made = made();
     // The new preview replaces the one for the same file, caller and colors.
@@ -1007,10 +1194,11 @@ fn current_preview(p: &PlacedDocument, blob: &ImageBlob, cms: &Arc<cms::Cms>) ->
 
 /// A new placed document of `d` showing `s` at 100%, where its art lies in the file.
 pub(crate) fn node(d: &mut Document, s: &Source, link: LinkInfo, bounding: bool) -> Node {
-    store(d, s);
+    let (key, shown) = own_key(d, s, &link, |_| false);
+    store(d, s, (&key, shown));
     let placed = PlacedDocument {
         link,
-        key: s.key.clone(),
+        key,
         bounding,
         page_box: s.page_box,
         width: s.frame.width(),
@@ -1018,7 +1206,18 @@ pub(crate) fn node(d: &mut Document, s: &Source, link: LinkInfo, bounding: bool)
         xf: Affine::translate((s.frame.x0, s.frame.y0)),
         placement: PlacementOptions::default(),
     };
+    read_own(d, s, &placed);
     Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(placed)))
+}
+
+/// Read what `placed`, an object of `d`, shows of `s`, so that its art is at hand: the read that gave `s`
+/// is kept for the file's own key only, not for one with a copy number ([`own_key`]).
+pub(crate) fn read_own(d: &Document, s: &Source, placed: &PlacedDocument) {
+    if placed.key != s.key
+        && let Some(blob) = d.images.get(&placed.key).filter(|blob| !blob.is_proxy())
+    {
+        read(placed, &blob.bytes);
+    }
 }
 
 /// `d` for output, its links looked for from `base`: linked images and placed documents that keep
@@ -1089,29 +1288,25 @@ pub(crate) fn with_placed_files<'a>(d: &'a Document, part: &Document, links: &Pl
     with_placed_files_of(d, part, &links.keys().cloned().collect(), base)
 }
 
-/// The path, relative path and hash of the links to each placed document, by its key. Each link is
-/// there once, in the order the art holds them: the first that finds the file gives its art.
-pub(crate) type PlacedLinks = BTreeMap<String, Vec<(String, Option<String>, Option<String>)>>;
+/// The path, relative path and hash of the links to the file of each placed document, by its key, and
+/// to equal files of other keys ([`equal_places`]), which share one list. A key has each of its links
+/// there once, in the order the art holds them.
+pub(crate) type PlacedLinks = BTreeMap<String, Rc<Vec<(String, Option<String>, Option<String>)>>>;
 
 /// The links [`with_placed_files`] looks through for the files that the objects of `part` hold. No
 /// file is opened.
 pub(crate) fn placed_links(part: &Document) -> PlacedLinks {
-    let keys = vectorcraft_render::encode::held_placed_keys(part);
+    let held: BTreeSet<String> = vectorcraft_render::encode::held_placed_keys(part).into_iter().collect();
     let mut links = PlacedLinks::new();
-    if keys.is_empty() {
+    if held.is_empty() {
         return links;
     }
-    let mut seen = HashSet::new();
-    super::super::links::with_brush_art(part).visit_stored(|n, _| {
-        if let NodeKind::PlacedDocument(p) = &n.kind
-            && keys.contains(&p.key)
-        {
-            let link = (p.link.path.clone(), p.link.relative.clone(), p.link.hash.clone());
-            if seen.insert((p.key.clone(), link.clone())) {
-                links.entry(p.key.clone()).or_default().push(link);
-            }
-        }
-    });
+    let stored = super::super::links::with_brush_art(part);
+    for keys in equal_places(&stored, &held).into_values() {
+        let link = |p: &PlacedDocument| (p.link.path.clone(), p.link.relative.clone(), p.link.hash.clone());
+        let list = Rc::new(keys.values().flatten().map(|p| link(p)).collect::<Vec<_>>());
+        links.extend(keys.keys().filter(|key| held.contains(**key)).map(|key| ((*key).to_owned(), list.clone())));
+    }
     links
 }
 
@@ -1173,6 +1368,67 @@ enum PlacementPass<'a> {
     AfterPrimaries(PrimaryPlacements),
 }
 
+/// Placed documents that show equal files: by the key without its copy numbers, which equal files in
+/// several folders have in common ([`own_key`]), then by key. Those of one key with the same link are
+/// there once.
+type EqualPlaces<'a> = BTreeMap<&'a str, BTreeMap<&'a str, Vec<&'a PlacedDocument>>>;
+
+/// The placed documents that `d` stores of files equal to those of `keys`.
+fn equal_places<'a>(d: &'a Document, keys: &BTreeSet<String>) -> EqualPlaces<'a> {
+    use super::super::links::without_copy_numbers;
+
+    let files: HashSet<&str> = keys.iter().map(|key| without_copy_numbers(key)).collect();
+    let mut places = EqualPlaces::new();
+    let mut seen = HashSet::new();
+    d.visit_stored(|n, _| {
+        let NodeKind::PlacedDocument(p) = &n.kind else { return };
+        let file = without_copy_numbers(&p.key);
+        if files.contains(file) && seen.insert((&p.key, &p.link.path, &p.link.relative, &p.link.hash)) {
+            places.entry(file).or_default().entry(p.key.as_str()).or_default().push(p);
+        }
+    });
+    places
+}
+
+/// The placed documents in `places` that show files equal to that of `key`, those of `key` itself first.
+fn equal_files<'a>(places: &EqualPlaces<'a>, key: &str) -> impl Iterator<Item = &'a PlacedDocument> {
+    let file = places.get(super::super::links::without_copy_numbers(key));
+    let own = file.and_then(|keys| keys.get(key)).into_iter().flatten().copied();
+    let others = file.into_iter().flatten().filter(move |(other, _)| **other != key).flat_map(|(_, placed)| placed.iter().copied());
+    own.chain(others)
+}
+
+/// For the placed documents of `key`, whose own links lead to no file: an equal file that placed
+/// documents of other keys in `places` link to, with one of those of `key`. At most
+/// [`MAX_PLACED_READS`] of the others are looked through, with one allowance of reads. With
+/// `remaining`, the allowance of an enclosing file, what is found joins `staged` instead.
+fn load_equal_file<'a>(
+    d: &Document,
+    key: &str,
+    places: &EqualPlaces<'a>,
+    at: (LinkBase<'_>, OutputSearch),
+    remaining: Option<&Cell<usize>>,
+    art: super::super::links::OutputArt<'_>,
+    staged: &mut PrimaryPlacements,
+) -> Option<(&'a PlacedDocument, LoadedPlacedFile)> {
+    let preview = d.images.get(key).filter(|blob| blob.is_proxy())?;
+    let own = equal_files(places, key).next().filter(|p| p.key == key)?;
+    let budget = Cell::new(MAX_PLACED_READS);
+    let allowance = Some(remaining.unwrap_or(&budget));
+    let mut exhausted = false;
+    let mut others = equal_files(places, key).filter(|p| p.key != key).take(MAX_PLACED_READS);
+    let file = others.find_map(|p| load_placed_file(p, preview, at, allowance, art, &mut exhausted));
+    match file {
+        Some(file) if remaining.is_some() => staged.loaded.push((own.clone(), file)),
+        Some(file) => return Some((own, file)),
+        None if exhausted => {
+            staged.limited.insert(key.to_owned());
+        }
+        None => {}
+    }
+    None
+}
+
 fn recover_placed(
     out: &mut Cow<'_, Document>,
     selected: &Document,
@@ -1201,14 +1457,7 @@ fn recover_placed(
         },
     );
     let sources_with_brushes = with_brush_art(sources);
-    let mut copies: BTreeMap<&str, Vec<&LinkInfo>> = BTreeMap::new();
-    sources_with_brushes.visit_stored(|n, _| {
-        if let NodeKind::PlacedDocument(p) = &n.kind
-            && recoverable.contains(&p.key)
-        {
-            copies.entry(&p.key).or_default().push(&p.link);
-        }
-    });
+    let places = equal_places(&sources_with_brushes, &recoverable);
     let mut recovered = BTreeMap::new();
     let search = match &pass {
         PlacementPass::All => OutputSearch::All,
@@ -1225,8 +1474,7 @@ fn recover_placed(
     }
     let mut apply = |out: &mut Cow<'_, Document>, p: &PlacedDocument, file: LoadedPlacedFile| match file {
         LoadedPlacedFile::Document(file) => {
-            let copies = copies.get(p.key.as_str()).map_or(&[][..], Vec::as_slice);
-            if let Some(file) = finish_placed_file(*file, copies, base, warnings, remaining, in_files) {
+            if let Some(file) = finish_placed_file(*file, equal_files(&places, &p.key), base, warnings, remaining, in_files) {
                 apply_placed_file(out, p, file, &mut recovered, &mut previews);
             }
         }
@@ -1272,6 +1520,11 @@ fn recover_placed(
                     }
                 },
             );
+        }
+        for key in std::mem::take(&mut recoverable) {
+            if let Some((p, file)) = load_equal_file(out, &key, &places, (base, search), remaining, in_files, &mut staged) {
+                apply(out, p, file);
+            }
         }
     }
     if let Some(primary) = primary {
@@ -1433,9 +1686,9 @@ fn stage_primary_placements(
     staged
 }
 
-fn finish_placed_file(
+fn finish_placed_file<'c>(
     file: LoadedPlacedDocument,
-    copies: &[&LinkInfo],
+    copies: impl Iterator<Item = &'c PlacedDocument>,
     base: LinkBase<'_>,
     warnings: &mut Vec<String>,
     remaining: Option<&Cell<usize>>,
@@ -1489,8 +1742,8 @@ fn finish_placed_file(
 
 /// Search beside a copy only after a nested link has exhausted the parent's own paths. Both the
 /// copy's saved relative path and its original absolute path can identify the same source bytes.
-fn verified_copy_paths<'a>(
-    copies: &'a [&'a LinkInfo],
+fn verified_copy_paths<'a, 'c: 'a>(
+    copies: impl Iterator<Item = &'c PlacedDocument> + 'a,
     path: &'a str,
     bytes: &'a [u8],
     base: LinkBase<'a>,
@@ -1503,8 +1756,7 @@ fn verified_copy_paths<'a>(
     let mut tried = HashSet::from([path.to_owned()]);
     let hash = std::cell::OnceCell::new();
     copies
-        .iter()
-        .flat_map(move |link| places(link, base))
+        .flat_map(move |p| places(&p.link, base))
         .filter(move |candidate| tried.insert(candidate.clone()))
         .map_while(move |candidate| {
             let Some(next) = remaining.get().checked_sub(1) else {
@@ -1786,14 +2038,18 @@ mod tests {
     use craft_geom::{Affine, Rect};
     use vectorcraft_brush::{Brush, BrushKind, Scatter};
     use vectorcraft_doc::placed_document::{OutputReads, prime_with_inks, read, unread_links};
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::placed_document::{MAX_DEPTH, prime_with_inks, read, unread_links};
     use vectorcraft_doc::{
-        Document, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, OpacityMask, PageBox, PlacedDocument, PlacementOptions,
+        Appearance, Document, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, OpacityMask, PageBox, PlacedDocument, PlacementOptions,
     };
 
     use super::{LINKED_TRIES, LinkBase, MIME, is_whole, verified_copy_paths};
     use crate::tests_links::Folder;
+    use super::{MIME, is_whole, links_files, placed_links};
 
-    /// A file placed in an opacity mask or in a stored brush's art counts as the others do.
+    /// A file placed in an opacity mask or in the art of a brush that a stroke uses counts as the others
+    /// do, and one that only an unused brush holds does not count.
     #[test]
     fn a_placement_with_a_missing_link_in_a_mask_or_a_brush_is_not_whole() {
         let placement = |name: &str| PlacedDocument {
@@ -1829,14 +2085,20 @@ mod tests {
         prime_with_inks(&inner, inner_blob.bytes.clone(), None, (inner_doc, image, frame));
         assert_eq!(unread_links(&read(&inner, &inner_blob.bytes).unwrap().doc), 1);
 
-        for (place, whole) in [("mask", false), ("brush", false), ("nothing", true)] {
+        for (place, whole) in [("mask", false), ("brush", false), ("unused brush", true), ("nothing", true)] {
             let mut doc = Document::new(40.0, 20.0);
             doc.images.insert(inner.key.clone(), inner_blob.clone());
             let placed = Node::new(NodeId(2), NodeKind::PlacedDocument(Box::new(inner.clone())));
             let mut art = Node::group(NodeId(3), vec![]);
             match place {
                 "mask" => art.extras_mut().mask = Some(Box::new(OpacityMask::new(placed, true))),
-                "brush" => {
+                "brush" | "unused brush" => {
+                    if place == "brush" {
+                        let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
+                        look.stroke_mut().unwrap().brush = Some("Dots".into());
+                        let line = Node::path(NodeId(4), craft_geom::shapes::line((0.0, 10.0).into(), (40.0, 10.0).into()), look);
+                        art = Node::group(NodeId(3), vec![Arc::new(line)]);
+                    }
                     let scatter = Scatter { art: placed, ..Default::default() };
                     vectorcraft_brush::store(&mut doc, &[Brush { name: "Dots".into(), kind: BrushKind::Scatter(scatter) }]);
                 }
@@ -1871,5 +2133,115 @@ mod tests {
         assert_eq!(search(b"other"), (1, 1));
         drop(output);
         assert_eq!(search(b"first"), (0, 1), "the next output reads it");
+    }
+
+    /// An image in the art of a stored brush counts as a link of the file, also when nothing is stored
+    /// of the image.
+    #[test]
+    fn a_file_whose_only_link_is_in_a_brush_links_to_files() {
+        for link in [None, Some(LinkInfo::new("missing.png"))] {
+            let linked = link.is_some();
+            let image = ImageObject {
+                key: "photo".into(),
+                width: 1,
+                height: 1,
+                xf: Affine::IDENTITY,
+                link,
+                placement: PlacementOptions::default(),
+                pixels: None,
+            };
+            let scatter = Scatter { art: Node::new(NodeId(1), NodeKind::Image(Box::new(image))), ..Default::default() };
+            let mut doc = Document::new(40.0, 20.0);
+            vectorcraft_brush::store(&mut doc, &[Brush { name: "Dots".into(), kind: BrushKind::Scatter(scatter) }]);
+            let outer = PlacedDocument {
+                link: LinkInfo::new("brush.vectorcraft"),
+                key: format!("links-files-brush-{linked}"),
+                bounding: false,
+                page_box: PageBox::Crop,
+                width: 40.0,
+                height: 20.0,
+                xf: Affine::IDENTITY,
+                placement: PlacementOptions::default(),
+            };
+            let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+            let read = prime_with_inks(&outer, Arc::new(outer.key.clone().into_bytes()), None, (doc, Node::group(NodeId(2), vec![]), frame));
+            assert_eq!(links_files(&read), linked);
+        }
+    }
+
+    /// Equal files with a key for each folder share their links, in which the size of an export looks
+    /// for the files, and another file has its own.
+    #[test]
+    fn the_links_of_equal_files_with_numbered_keys_are_listed_together() {
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        for (i, (key, path)) in [
+            ("card", "/a/card.vectorcraft"),
+            ("card 2", "/b/card.vectorcraft"),
+            ("card 2", "/b/card.vectorcraft"),
+            ("card two", "/c/other.vectorcraft"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let placed = PlacedDocument {
+                link: LinkInfo::new(path),
+                key: key.into(),
+                bounding: false,
+                page_box: PageBox::Crop,
+                width: 40.0,
+                height: 20.0,
+                xf: Affine::IDENTITY,
+                placement: PlacementOptions::default(),
+            };
+            let id = d.alloc_id();
+            d.insert(Some(layer), i, Node::new(id, NodeKind::PlacedDocument(Box::new(placed)))).unwrap();
+        }
+        let links = placed_links(&d);
+        let paths = |key: &str| links[key].iter().map(|(path, _, _)| path.as_str()).collect::<Vec<_>>();
+        let both = ["/a/card.vectorcraft", "/b/card.vectorcraft"];
+        assert_eq!((paths("card"), paths("card 2")), (both.to_vec(), both.to_vec()));
+        assert_eq!(paths("card two"), ["/c/other.vectorcraft"]);
+    }
+
+    #[test]
+    fn a_placed_document_with_only_a_preview_is_whole_while_its_file_can_be_read() {
+        use crate::tests_links::{Folder, RED, png, write};
+        use vectorcraft_doc::links::hash_bytes;
+
+        let _session = crate::Session::new();
+        let folder = Folder::new("is-whole-placed-preview");
+        let path = folder.file("inner.vectorcraft");
+        let bytes = vectorcraft_format::save_file(&Document::new(40.0, 20.0));
+        write(&path, &bytes);
+
+        let whole = |case: &str, depth| {
+            let mut inner = PlacedDocument {
+                link: LinkInfo::new(path.clone()),
+                key: format!("is-whole-placed-preview-inner-{case}"),
+                bounding: false,
+                page_box: PageBox::Crop,
+                width: 40.0,
+                height: 20.0,
+                xf: Affine::IDENTITY,
+                placement: PlacementOptions::default(),
+            };
+            inner.link.hash = Some(hash_bytes(&bytes));
+            let outer =
+                PlacedDocument { link: LinkInfo::new("outer.vectorcraft"), key: format!("is-whole-placed-preview-outer-{case}"), ..inner.clone() };
+            let mut doc = Document::new(40.0, 20.0);
+            let mut blob = ImageBlob::new("image/png", png(1, 1, RED));
+            blob.proxy = Some(blob.bytes.clone());
+            doc.images.insert(inner.key.clone(), blob);
+            let art = Node::new(NodeId(1), NodeKind::PlacedDocument(Box::new(inner)));
+            let frame = Rect::new(0.0, 0.0, 40.0, 20.0);
+            let read = prime_with_inks(&outer, Arc::new(vec![]), None, (doc, art, frame));
+            is_whole(&read, depth, &mut BTreeSet::new())
+        };
+        assert!(whole("present", 0));
+        assert!(!whole("present", MAX_DEPTH - 1));
+        std::fs::remove_file(&path).unwrap();
+        // The bytes read under the first key can stay in the cache.
+        assert!(!whole("missing", 0));
     }
 }
