@@ -8,6 +8,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Range;
 use std::sync::Arc;
 
 use craft_geom::PathData;
@@ -395,13 +396,13 @@ thread_local! {
 
 /// Notes the recolored images that a bake adds to a document ([`adjusted`]) until it is dropped. The
 /// images are then noted for the bake of that document around it.
-pub(super) struct ImageAdditions;
+pub(super) struct ImageAdditions(usize);
 
 impl ImageAdditions {
     pub(super) fn start(d: &Document) -> Self {
         let added = AddedImages { doc: std::ptr::from_ref(d), keys: HashSet::new() };
         ADDED_IMAGES.with_borrow_mut(|bakes| bakes.push(added));
-        Self
+        Self(d.symbols.len())
     }
 
     /// The keys of the images noted so far, which the bake around does not get.
@@ -409,8 +410,9 @@ impl ImageAdditions {
         ADDED_IMAGES.with_borrow_mut(|bakes| bakes.last_mut().map(|added| std::mem::take(&mut added.keys)).unwrap_or_default())
     }
 
-    /// Takes the images noted so far out of `d`.
+    /// Removes the images and inline symbols the bake adds to `d`.
     pub(super) fn discard(self, d: &mut Document) {
+        super::graphics::discard_since(d, self.0);
         for key in self.take() {
             if let Some(blob) = d.images.remove(&key) {
                 forget_shared_copies(&blob.bytes);
@@ -455,6 +457,8 @@ pub(super) fn adjusted(d: &mut Document, n: &Node, symbol_art: Option<Node>) -> 
 struct Form {
     baked: Option<Node>,
     images: BTreeMap<String, ImageBlob>,
+    /// The places of the inline symbols that it added, which stay in the document until it is dropped.
+    symbols: Range<usize>,
     next_id: u64,
     spent: Spent,
 }
@@ -462,13 +466,17 @@ struct Form {
 impl Form {
     /// Takes `baked` and the `images` that its bake added out of `d`, which then has the next id and
     /// what was spent from before that bake. A bake only takes ids of the document and adds recolored
-    /// images to it.
-    fn take_out(d: &mut Document, (baked, images): (Option<Node>, HashSet<String>), (first_id, spent): (u64, &Spent)) -> Self {
+    /// images and inline symbols to it, those symbols from place `first_symbol` on.
+    fn take_out(
+        d: &mut Document,
+        (baked, images): (Option<Node>, HashSet<String>),
+        (first_id, first_symbol, spent): (u64, usize, &Spent),
+    ) -> Self {
         let (next_id, after) = (d.peek_next_id(), Spent::since(spent));
         let images = images.iter().filter_map(|key| d.images.remove_entry(key)).collect();
         d.take_back_ids(first_id);
         spent.put_back();
-        Self { baked, images, next_id, spent: after }
+        Self { baked, images, symbols: first_symbol..d.symbols.len(), next_id, spent: after }
     }
 
     /// Puts it back into `d`, as if no other form had been baked there.
@@ -528,6 +536,7 @@ pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -
         return bake(d);
     };
     let (first_id, spent) = (d.peek_next_id(), Spent::now());
+    let first_symbol = d.symbols.len();
     let flags = (Flag::set(&STEPS_BAKED, false), Flag::set(&KEYS_ALONE, keys_alone));
     let ((baked, made), images) = noting_images(d, |d| with_copy_room_of(room, limit, || bake(d)));
     let steps_baked = STEPS_BAKED.get();
@@ -536,13 +545,15 @@ pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -
         counting(|c| c.keep(object, Some(Held::default())));
         return baked;
     }
-    // Each form is baked in the document as it was.
-    let whole = Form::take_out(d, (baked, images), (first_id, &spent));
+    // Each form is baked in the document as it was, but for the inline symbols of the forms before it: they
+    // stay available while the art of the forms is counted. FreshMasks gives each form its own cache.
+    let whole = Form::take_out(d, (baked, images), (first_id, first_symbol, &spent));
+    let whole_symbols = whole.symbols.clone();
     let plain = {
         let _keys = Flag::set(&KEYS_ALONE, keys_alone);
         let _masks = FreshMasks::enter();
         let baked = noting_images(d, |d| without_copies(|| bake(d)));
-        Form::take_out(d, baked, (first_id, &spent))
+        Form::take_out(d, baked, (first_id, whole_symbols.end, &spent))
     };
     let mut copies = if made.cut { None } else { whole.copied_anchors(d, n, &plain, room) };
     let mut kept = whole;
@@ -551,7 +562,7 @@ pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -
         let _keys = Flag::set(&KEYS_ALONE, true);
         let _masks = FreshMasks::enter();
         let ((baked, made), images) = noting_images(d, |d| with_copy_room_of(room, limit, || bake(d)));
-        kept = Form::take_out(d, (baked, images), (first_id, &spent));
+        kept = Form::take_out(d, (baked, images), (first_id, plain.symbols.end, &spent));
         copies = if made.cut { None } else { kept.copied_anchors(d, n, &plain, room) };
     }
     counting(|c| {
@@ -563,5 +574,16 @@ pub(super) fn counted(d: &mut Document, n: &Node, bake: impl Fn(&mut Document) -
         }
         c.keep(object, copies);
     });
-    if copies.is_some() { kept.put_back(d) } else { plain.put_back(d) }
+    let (form, other) = if copies.is_some() { (kept, plain) } else { (plain, kept) };
+    // The inline symbols of the forms that are dropped go with them, the last ones first, so that the
+    // places of the others stay as they are.
+    let mut dropped = vec![other.symbols];
+    if give_way {
+        dropped.push(whole_symbols);
+    }
+    dropped.sort_by_key(|symbols| std::cmp::Reverse(symbols.start));
+    for symbols in dropped {
+        super::graphics::discard(d, symbols);
+    }
+    form.put_back(d)
 }

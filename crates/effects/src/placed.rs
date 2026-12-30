@@ -273,10 +273,7 @@ fn symbols_to_place<'d>(doc: &'d Document, art: &'d Node, resized: bool, changes
     while let Some(name) = left.pop() {
         let Some(art) = symbols.get(name).filter(|_| !shows.contains_key(name)) else { continue };
         let mut depends = sliced.contains(name) || resized && follows_around(art);
-        walk_with_masks(art, &mut |n| {
-            depends |= n.extras().mask.as_ref().is_some_and(|m| !m.linked && !m.disabled)
-                || node_paints(n).chain(override_paints(n)).any(|p| matches!(p, Paint::Pattern { .. }));
-        });
+        walk_with_masks(art, &mut |n| depends |= has_fixed_art(n));
         if depends {
             found.insert(name);
         }
@@ -297,6 +294,47 @@ fn symbols_to_place<'d>(doc: &'d Document, art: &'d Node, resized: bool, changes
             return found;
         }
     }
+}
+
+/// Checks whether a node has paint or a mask that inline placement leaves in place.
+fn has_fixed_art(n: &Node) -> bool {
+    n.extras().mask.as_ref().is_some_and(|m| !m.linked && !m.disabled)
+        || node_paints(n).chain(override_paints(n)).any(|p| matches!(p, Paint::Pattern { .. }))
+}
+
+/// Checks whether the art and the definitions it shows draw the same when translated by inline placement.
+pub fn inline_art_moves(d: &Document, art: &Node) -> bool {
+    // Vector Halftone uses the document origin and De-Interlace uses the document's raster lines.
+    let reads_position = |e: &Effect| e.visible && matches!(e.id.as_str(), crate::addons::halftone::HALFTONE | "video.deinterlace");
+    let has_fixed_effect = |look: &Appearance| look_holds(look, reads_position);
+    let mut left = vec![art];
+    let mut nodes = HashSet::new();
+    let mut symbols = HashSet::new();
+    while let Some(n) = left.pop() {
+        if !nodes.insert(std::ptr::from_ref(n)) {
+            continue;
+        }
+        if has_fixed_art(n)
+            || has_fixed_effect(&n.appearance)
+            || matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_deref().is_some_and(has_fixed_effect))
+        {
+            return false;
+        }
+        if let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled) {
+            left.push(&mask.art);
+        }
+        left.extend(n.children().into_iter().flatten().map(AsRef::as_ref));
+        let instance = match &n.kind {
+            NodeKind::SymbolInstance { symbol, .. } => Some(symbol.as_str()),
+            _ => None,
+        };
+        for name in instance.into_iter().chain(crate::inline_symbols(n)).filter(|name| symbols.insert(*name)) {
+            if let Some(s) = d.symbols.iter().find(|s| s.name == name) {
+                left.push(&s.art);
+            }
+        }
+    }
+    true
 }
 
 /// Gives the instances of `symbols` as the art of `doc`'s symbols, up to `nodes`.
