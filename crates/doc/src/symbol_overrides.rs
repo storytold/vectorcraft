@@ -78,7 +78,7 @@ impl SymbolOverride {
     fn apply_tint(&self, n: &mut Node, plate: Option<&Paint>, kept: &[&[u32]]) {
         let (Some(amount), Some(fill)) = (self.tint.filter(|a| *a > 0.0), &self.fill) else { return };
         let source = plate.filter(|p| p.color().is_some()).unwrap_or(fill);
-        tint_node_paint(n, fill, &None, amount, Some(source), plate == Some(fill), kept);
+        tint_node_paint(n, fill, &None, amount, Some(source), kept);
     }
 
     /// Whether path or compound path `n` has a visible fill or stroke with a blend mode other than
@@ -1085,37 +1085,39 @@ fn mixed_sources(
 /// Mix every solid paint under `n`, and each point of its gradient meshes, towards `color` by
 /// `amount` (0..1): the Symbol Stainer.
 pub fn tint_node(n: &mut Node, color: &Color, amount: f32) {
-    tint_node_paint(n, &Paint::solid(*color), &None, amount, None, false, &[]);
+    tint_node_paint(n, &Paint::solid(*color), &None, amount, None, &[]);
+}
+
+/// Paint `paint` of a symbol's art under a stain of paint `stain` at `amount` (0..1), which also
+/// decides the plates it prints on. A full stain replaces a solid paint with its own paint, swatch link
+/// included, so the art prints in the inks of the stain. A partial one mixes the two in the model their
+/// colors share, else in display RGB ([`crate::blend::lerp_paint`]). The mix keeps a swatch that both
+/// link to and has no link otherwise, so it prints in process inks. Other paints stay as they are.
+pub fn stained_paint(paint: &Paint, stain: &Paint, amount: f32) -> Paint {
+    match (paint, stain) {
+        (Paint::Solid { .. }, Paint::Solid { .. }) if amount >= 1.0 => stain.clone(),
+        (Paint::Solid { .. }, Paint::Solid { .. }) => crate::blend::lerp_paint(paint, stain, amount),
+        _ => paint.clone(),
+    }
 }
 
 /// [`tint_node`] with the paint `stain`, whose inks are `stain_sources`. `plate_stain` is what the
-/// kept source paints mix towards: they become that paint itself, with its
-/// swatch, under a full stain. With `own_ink`, a full stain also keeps the swatch on visible
-/// solid paints so they can be separated afterward. The objects that `kept` names by their paths of
-/// child indices from `n`, in order, keep their paints.
-fn tint_node_paint(
-    n: &mut Node,
-    stain: &Paint,
-    stain_sources: &crate::PaintSources,
-    amount: f32,
-    plate_stain: Option<&Paint>,
-    own_ink: bool,
-    kept: &[&[u32]],
-) {
-    let Some(color) = stain.color() else { return };
+/// kept source paints mix towards. Both mix as [`stained_paint`] does. The objects that `kept` names
+/// by their paths of child indices from `n`, in order, keep their paints.
+fn tint_node_paint(n: &mut Node, stain: &Paint, stain_sources: &crate::PaintSources, amount: f32, plate_stain: Option<&Paint>, kept: &[&[u32]]) {
+    if stain.color().is_none() {
+        return;
+    }
     let amount = amount.clamp(0.0, 1.0);
     let mix = |p: &mut Paint, sources: &mut crate::PaintSources| {
-        if let Paint::Solid { color: c, .. } = p {
-            let mixed = if own_ink && amount >= 1.0 { stain.clone() } else { Paint::solid(c.lerp(&color, amount)) };
+        if matches!(p, Paint::Solid { .. }) {
             *sources = mixed_sources(p, sources, stain, stain_sources, amount);
-            *p = mixed;
+            *p = stained_paint(p, stain, amount);
         }
     };
     let mix_plate = |p: &mut Paint| {
-        if let Some(stain) = plate_stain
-            && let (Some(to), Some(color)) = (stain.color(), p.color())
-        {
-            *p = if amount >= 1.0 { stain.clone() } else { Paint::solid(color.lerp(&to, amount)) };
+        if let Some(stain) = plate_stain {
+            *p = stained_paint(p, stain, amount);
         }
     };
     let mix_items = |items: &mut [AppearanceItem]| {
@@ -1124,8 +1126,8 @@ fn tint_node_paint(
                 AppearanceItem::Fill(f) => {
                     f.plate_source.as_deref_mut().into_iter().for_each(mix_plate);
                     mix(&mut f.paint, &mut f.source_inks);
-                    if amount >= 1.0 {
-                        // The stain covers every ink of a mesh piece.
+                    if amount > 0.0 {
+                        // The paint of a mesh piece no longer has the inks of the corners.
                         f.mesh_inks = None;
                     }
                 }
@@ -1161,7 +1163,7 @@ fn tint_node_paint(
             let from = kept.partition_point(|path| path.first() < Some(&i));
             let inside: Vec<&[u32]> = kept[from..].iter().map_while(|path| path.strip_prefix(&[i])).collect();
             if !inside.iter().any(|path| path.is_empty()) {
-                tint_node_paint(Arc::make_mut(c), stain, stain_sources, amount, plate_stain, own_ink, &inside);
+                tint_node_paint(Arc::make_mut(c), stain, stain_sources, amount, plate_stain, &inside);
             }
         }
     }
@@ -1179,6 +1181,33 @@ pub fn stain(inst: &Node) -> Option<(Color, f32)> {
 pub fn repaints(inst: &Node) -> bool {
     matches!(inst.kind, NodeKind::SymbolInstance { .. })
         && (inst.extras().symbol_overrides.iter().any(|o| o.fill.is_some() || o.stroke.is_some()) || stain(inst).is_some())
+}
+
+/// Whether `n` is an instance whose stain, or the tint of one of its changes, mixes with the paints of
+/// its symbol's art and does not cover them. The mix is made of the art's own colors
+/// ([`stained_paint`]), so a plate separates the art after it: the amounts of one ink in the two paints
+/// do not give the amount in their mix. A partly opaque fill without a color counts too, because an
+/// instance around `n` can give it one.
+pub fn mixes_paints(n: &Node) -> bool {
+    let partly = |amount: f32| amount > 0.0 && amount < 1.0;
+    matches!(n.kind, NodeKind::SymbolInstance { .. })
+        && (n.appearance.fill().is_some_and(|f| f.visible && partly(f.opacity))
+            || n.extras().symbol_overrides.iter().any(|o| o.tint.is_some_and(partly) && o.fill.as_ref().is_some_and(|p| p.color().is_some())))
+}
+
+/// Whether `n` is a blend whose steps can stain an instance in part: it holds an instance, and an
+/// instance in it repaints its symbol or an object in it has a solid fill. A step that is a copy of an
+/// instance takes the fill of the other key, with that fill's opacity.
+pub fn blends_a_stain(n: &Node) -> bool {
+    if !matches!(n.kind, NodeKind::Blend { .. }) {
+        return false;
+    }
+    let (mut instance, mut paint) = (false, false);
+    n.walk(&mut |c| {
+        instance |= matches!(c.kind, NodeKind::SymbolInstance { .. });
+        paint |= repaints(c) || c.appearance.fill().is_some_and(|f| f.paint.color().is_some());
+    });
+    instance && paint
 }
 
 /// Keep the paints that symbol instance `n` gives its symbol's art before a separation plate
@@ -1248,19 +1277,16 @@ pub fn with_kept_paints(n: &Node) -> Node {
 }
 
 /// A symbol's art for instance `inst`, as the canvas draws it: with the instance's own appearance
-/// changes to it ([`dynamic_art`]), stained by the instance's fill ([`stain`]). A full stain
-/// keeps its swatch on visible solid paints when the instance still has its source stain for
-/// separation. Generated Repeater colors then replace visible paints, including gradients, as
+/// changes to it ([`dynamic_art`]), stained by the instance's fill ([`stain`], [`stained_paint`]).
+/// Generated Repeater colors then replace visible paints, including gradients, as
 /// direct copies do.
 pub fn instance_art(art: &Node, inst: &Node) -> Node {
     let mut a = dynamic_art(art, inst);
     if let Some((_, amount)) = stain(inst)
         && let Some(fill) = inst.appearance.fill()
     {
-        let plate_stain = inst.extras().plate_stain.as_deref();
-        let own_ink = plate_stain == Some(&fill.paint);
-        let source_stain = plate_stain.filter(|p| p.color().is_some()).unwrap_or(&fill.paint);
-        tint_node_paint(&mut a, &fill.paint, &fill.source_inks, amount, Some(source_stain), own_ink, &[]);
+        let source_stain = inst.extras().plate_stain.as_deref().filter(|p| p.color().is_some()).unwrap_or(&fill.paint);
+        tint_node_paint(&mut a, &fill.paint, &fill.source_inks, amount, Some(source_stain), &[]);
     }
     if let Some(color) = inst.extras().repeater_color.as_deref() {
         // On a print plate, brushed strokes keep the sampled paint from before the plate separated it.
@@ -2035,7 +2061,46 @@ mod tests {
         assert_eq!(frame(&kept), Paint::solid(blue));
     }
 
-    /// On a separation plate, a full stain gives the points of a mesh its own swatch. Export diagnostics
+    /// A full stain in a spot swatch or in black ink puts that paint on the art, on a plate and off it. A
+    /// partial one mixes ink amounts, and only two tints of one swatch stay linked to it.
+    #[test]
+    fn a_stain_decides_the_inks_of_the_art() {
+        let linked = |name: &str, tint: f32| Paint::Solid { color: Color::cmyk(0.0, 0.0, tint, 0.0), swatch: Some(name.into()), tint };
+        let black = Paint::solid(Color::cmyk(0.0, 0.0, 0.0, 1.0));
+        let cyan = Paint::solid(Color::cmyk(1.0, 0.0, 0.0, 0.0));
+        for (art, stain, amount, want) in [
+            (cyan.clone(), linked("Gold", 1.0), 1.0, linked("Gold", 1.0)),
+            (linked("Gold", 1.0), black.clone(), 1.0, black.clone()),
+            (black.clone(), black.clone(), 0.5, black.clone()),
+            (cyan.clone(), black, 0.5, Paint::solid(Color::cmyk(0.5, 0.0, 0.0, 0.5))),
+            (linked("Gold", 1.0), cyan, 0.5, Paint::solid(Color::cmyk(0.5, 0.0, 0.5, 0.0))),
+            (linked("Gold", 1.0), linked("Gold", 0.0), 0.5, linked("Gold", 0.5)),
+        ] {
+            let mut inst = Node::new(NodeId(90), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+            inst.appearance = Appearance::basic(stain.clone(), Paint::None, 0.0).into();
+            inst.appearance.fill_mut().unwrap().opacity = amount;
+            let mut mark = (*square(1)).clone();
+            mark.appearance = Appearance::basic(art.clone(), Paint::None, 0.0).into();
+            let mut plate = inst.clone();
+            keep_plate_paints(&mut plate, false);
+            for inst in [&inst, &plate] {
+                assert_eq!(instance_art(&mark, inst).appearance.fill_paint(), want, "{stain:?} at {amount} on {art:?}");
+            }
+            assert_eq!(mixes_paints(&inst), amount < 1.0);
+        }
+        let mut tinted = Node::new(NodeId(90), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+        assert!(!mixes_paints(&tinted));
+        tinted.appearance.items = vec![AppearanceItem::Fill(crate::FillLayer { opacity: 0.5, ..crate::FillLayer::new(Paint::None) })];
+        assert!(mixes_paints(&tinted), "an instance around it can color the fill");
+        tinted.appearance.items.clear();
+        for (tint, mixes) in [(0.0, false), (0.5, true), (1.0, false)] {
+            let fill = Some(Paint::solid(Color::BLACK));
+            tinted.extras_mut().symbol_overrides = vec![SymbolOverride { fill, tint: Some(tint), ..Default::default() }];
+            assert_eq!(mixes_paints(&tinted), mixes, "a tint at {tint}");
+        }
+    }
+
+    /// A full stain gives the points of a mesh its own swatch. Export diagnostics
     /// know the inks that a stain mixed into the pieces of a mesh.
     #[test]
     fn a_stained_mesh_keeps_the_inks_of_its_stain() {

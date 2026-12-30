@@ -194,6 +194,97 @@ fn separations_warn_about_a_symbols_mesh_only_where_no_stain_covers_its_ink() {
     }
 }
 
+/// A stained instance prints on the plates of a path in the paint that the stain gives its art: a full
+/// stain in a spot ink on that ink, half black on a spot ink in process colors, and half black on black
+/// on Black alone. An effect that reshapes the instance and Overprint Black, which both place the art
+/// first, change none of its plates.
+#[test]
+fn a_stained_instance_prints_as_a_path_in_its_stained_paint() {
+    let gold = linked("Gold", ORANGE);
+    let paint_doc = |paint: &Paint| {
+        let mut d = mesh_doc(&gold, &gold, &[("Gold", ORANGE)], None);
+        d.remove(NodeId(900)).unwrap();
+        let square = |id, paint: Paint| {
+            let shape = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 80.0));
+            Node::path(NodeId(id), shape, vectorcraft_doc::Appearance::basic(paint, Paint::None, 0.0))
+        };
+        d.insert(d.default_layer(), 0, square(910, Paint::solid(Color::cmyk(0.0, 1.0, 0.0, 0.0)))).unwrap();
+        (d, square(900, paint.clone()))
+    };
+    let mix = Paint::solid(Color::cmyk(0.0, 0.25, 0.5, 0.5));
+    for (art, stain, opacity, shown, prints) in [
+        (Paint::solid(CYAN), gold.clone(), 1.0, gold.clone(), "Gold"),
+        (gold.clone(), Paint::solid(BLACK), 0.5, mix, "Yellow"),
+        (Paint::solid(BLACK), Paint::solid(BLACK), 0.5, Paint::solid(BLACK), "Black"),
+    ] {
+        for (effect, overprint_black) in [(false, false), (false, true), (true, false), (true, true)] {
+            let set: PrintSettings = serde_json::from_value(json!({"output": {"mode": "separations", "overprintBlack": overprint_black}})).unwrap();
+            let (mut stained, mark) = paint_doc(&art);
+            stained.symbols.push(vectorcraft_doc::Symbol { name: "Mark".into(), art: std::sync::Arc::new(mark), dynamic: false });
+            let mut instance = Node::new(NodeId(901), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: craft_geom::Affine::IDENTITY });
+            let mut fill = vectorcraft_doc::FillLayer::new(stain.clone());
+            fill.opacity = opacity;
+            instance.appearance.items.push(AppearanceItem::Fill(fill));
+            let (mut painted, mut path) = paint_doc(&shown);
+            if effect {
+                instance.appearance.effects.push(offset());
+                path.appearance.effects.push(offset());
+            }
+            stained.insert(stained.default_layer(), 1, instance).unwrap();
+            painted.insert(painted.default_layer(), 1, path).unwrap();
+            for ink in ["Cyan", "Magenta", "Yellow", "Black", "Gold"] {
+                let [got, want] = [&stained, &painted].map(|d| grays(&plate_document(d, &set, ink)));
+                assert!(near(got, want), "{ink}, {stain:?} at {opacity}, effect {effect}, black {overprint_black}: {got:?}, not {want:?}");
+                assert!(ink != prints || got[1] < 200, "{ink} holds the art: {got:?}");
+            }
+        }
+    }
+}
+
+/// The stain of an instance reaches the half stained instances in its symbol also when type shows that
+/// symbol as an inline graphic, whose art is placed on its own.
+#[test]
+fn a_stain_reaches_a_half_stain_in_a_symbol_that_type_shows_too() {
+    use std::sync::Arc;
+    use vectorcraft_doc::{CharStyle, InlineArt, TextObject, TextRun};
+
+    let gold = linked("Gold", ORANGE);
+    let mut d = mesh_doc(&gold, &gold, &[("Gold", ORANGE)], None);
+    d.remove(NodeId(900)).unwrap();
+    let shape = shapes::rectangle(Rect::new(20.0, 20.0, 180.0, 80.0));
+    let mark = Node::path(NodeId(900), shape, vectorcraft_doc::Appearance::basic(Paint::solid(CYAN), Paint::None, 0.0));
+    let instance = |id, symbol: &str, stain: Option<(&Paint, f32)>| {
+        let mut n = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: symbol.into(), xf: craft_geom::Affine::IDENTITY });
+        n.appearance.items.extend(stain.map(|(paint, opacity)| {
+            let mut fill = vectorcraft_doc::FillLayer::new(paint.clone());
+            fill.opacity = opacity;
+            AppearanceItem::Fill(fill)
+        }));
+        n
+    };
+    let group = |id, member: Node| Node::group(NodeId(id), vec![Arc::new(member)]);
+    let black = Paint::solid(BLACK);
+    for (name, art) in [
+        ("Mark", mark),
+        ("Half", group(901, instance(902, "Mark", Some((&black, 0.5))))),
+        ("Outer", group(903, instance(904, "Half", Some((&gold, 1.0))))),
+    ] {
+        d.symbols.push(vectorcraft_doc::Symbol { name: name.into(), art: Arc::new(art), dynamic: false });
+    }
+    let style = CharStyle { size: 10.0, ..Default::default() };
+    let mut text = TextObject::point(craft_geom::Point::new(0.0, 400.0), "", style.clone());
+    text.runs = vec![TextRun::inline(InlineArt::new("Half"), style)];
+    d.insert(d.default_layer(), 0, Node::new(NodeId(905), NodeKind::Text(Box::new(text)))).unwrap();
+    d.insert(d.default_layer(), 1, instance(906, "Outer", None)).unwrap();
+
+    // Half of the gold stain over cyan is in process inks.
+    let set = separations();
+    let gold_plate = grays(&plate_document(&d, &set, "Gold"));
+    assert!(near(gold_plate, [255; 3]), "{gold_plate:?}");
+    let cyan_plate = grays(&plate_document(&d, &set, "Cyan"));
+    assert!(near(cyan_plate, [128; 3]), "{cyan_plate:?}");
+}
+
 /// An instance's fill stains the meshes of its symbol as it stains solid fills, so the pieces that an
 /// effect cuts a mesh into print the stained color and not the spot ink of the mesh, without a warning.
 #[test]

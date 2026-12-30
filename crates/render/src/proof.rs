@@ -1734,33 +1734,12 @@ fn prepare_node(n: &Arc<Node>, earlier: Option<(&Arc<Node>, &Arc<Node>)>, how: &
     // groups around them are drawn over what is below.
     if how.keeps_colors(n) {
         // The prepared frame keeps a separate identity from the source node, even when its paints agree.
-        let mut source = mark_kept_stains(n).unwrap_or_else(|| Arc::new(Node::clone(n)));
+        let mut source = Arc::new(Node::clone(n));
         how.blend_on_spot_plates(&mut source);
         darken_overprints(&mut source, how.discard_white, &how.doc.images);
         return source;
     }
     prepare_own(n, earlier, how)
-}
-
-/// Mark swatch-linked stains on instances that keep their colors, sharing branches with no new marks.
-fn mark_kept_stains(n: &Arc<Node>) -> Option<Arc<Node>> {
-    let mut marked = None;
-    if matches!(n.kind, NodeKind::SymbolInstance { .. })
-        && vectorcraft_doc::symbol_overrides::stain(n).is_some()
-        && let Some(fill) = n.appearance.fill()
-        && matches!(fill.paint, Paint::Solid { swatch: Some(_), .. })
-        && n.extras().plate_stain.as_deref() != Some(&fill.paint)
-    {
-        Arc::make_mut(marked.insert(n.clone())).extras_mut().plate_stain = Some(Box::new(fill.paint.clone()));
-    }
-    for (i, child) in n.children().into_iter().flatten().enumerate() {
-        if let Some(child) = mark_kept_stains(child)
-            && let Some(slot) = Arc::make_mut(marked.get_or_insert_with(|| n.clone())).children_mut().and_then(|children| children.get_mut(i))
-        {
-            *slot = child;
-        }
-    }
-    marked
 }
 
 /// [`prepare_node`] for a node whose own colors are separated: `n` with its fills and strokes
