@@ -37,7 +37,8 @@
 //! - `own_paint`: the own fills and strokes of groups as art, where expanding their members would
 //!   change what they paint.
 //! - `placed`: placed documents as editable art, with the resources the art uses (`families`: its
-//!   composite fonts, `plates`: its image plates, `names`: free names).
+//!   composite fonts, `plates`: its image plates, `names`: free names, `loops`: the order of
+//!   definitions that use each other).
 //! - `wraps`: the text wrap options of the art that takes the place of other art.
 //! - `intertwine`: the marks of the parts that an Intertwine draws over others.
 //! - `spots` and `inks`: the images of art in spot inks, and of its ink amounts.
@@ -79,6 +80,7 @@ pub mod families;
 mod files;
 pub mod inks;
 pub mod intertwine;
+pub mod loops;
 pub mod names;
 mod options;
 pub mod outline;
@@ -151,4 +153,5 @@ pub mod testing {
     pub use super::files::{Files, Holds, places_files};
     pub use super::placed::live_art::with_placed_art;
     pub use super::repeats::finish_copies;
+    pub use super::spots::repainted::with_copied_objects;
 }

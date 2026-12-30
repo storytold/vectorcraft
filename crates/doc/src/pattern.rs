@@ -23,7 +23,7 @@ use vectorcraft_color::freeform::PAGE_PX;
 use vectorcraft_color::{BlendMode, Color, GradientKind, Paint};
 
 use crate::appearance::{AppearanceItem, LineCap, StrokeLayer};
-use crate::node::{Node, NodeId, NodeKind, Scaling};
+use crate::node::{MaskChange, Node, NodeId, NodeKind, Scaling, TransformedMasks};
 use crate::repeater::{RepeatInstance, RepeaterGeometry, RepeaterGrid};
 use crate::repeater_sources::SourceSelection;
 use crate::repeater_template::{NamedTile, positive, template_name_in};
@@ -1098,26 +1098,43 @@ pub fn art_size(n: &Node) -> usize {
 /// Transform pattern art `n` by `m` with `scaling`, as a pattern places its art: the opacity masks
 /// in it move with it, unlinked ones included (the canvas draws a tile's art and masks together).
 pub fn place_art(n: &mut Node, m: Affine, scaling: impl Into<crate::node::Scaling>) {
+    place_art_with(n, m, scaling, &mut TransformedMasks::default());
+}
+
+/// [`place_art`] for one object of several that are placed: `masks` is for all of them, and those
+/// that share an opacity mask and take the same transform go on sharing it.
+pub fn place_art_with(n: &mut Node, m: Affine, scaling: impl Into<crate::node::Scaling>, masks: &mut TransformedMasks) {
     let scaling = scaling.into();
-    n.transform(m, scaling);
-    place_unlinked_masks(n, m, scaling, MaskScope::default());
+    n.transform_with(m, scaling, masks);
+    place_unlinked_in(n, m, &scaling, MaskScope::default(), masks);
 }
 
 /// Transform the art of the unlinked opacity masks of `n` and its descendants by `m`, the masks
-/// inside mask art included. `n` is in the scope `outer`. The masks that [`Node::transform`] moves
-/// with `n` stay ([`MaskScope::moves`]): whatever moves `n` moves them.
-pub fn place_unlinked_masks(n: &mut Node, m: Affine, scaling: crate::node::Scaling, outer: MaskScope) {
+/// inside mask art included. The masks that [`Node::transform`] moves with `n` stay
+/// ([`MaskScope::moves`]): whatever moves `n` moves them. `masks` is for all the objects that are
+/// placed together, which go on sharing their masks.
+pub fn place_unlinked_masks(n: &mut Node, m: Affine, scaling: impl Into<crate::node::Scaling>, masks: &mut TransformedMasks) {
+    place_unlinked_in(n, m, &scaling.into(), MaskScope::default(), masks);
+}
+
+/// [`place_unlinked_masks`] for `n` in the scope `outer`.
+fn place_unlinked_in(n: &mut Node, m: Affine, scaling: &Scaling, outer: MaskScope, masks: &mut TransformedMasks) {
+    if masks.is_stopped() {
+        return;
+    }
     let scope = outer.at(n);
     if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()) {
-        let moved = scope.moves(mask);
-        let art = Arc::make_mut(&mut mask.art);
-        if !moved {
-            art.transform(m, scaling);
+        // Linked and unlinked masks with the same art go on sharing it: both are transformed first.
+        if !scope.moves(mask) {
+            masks.transform(&mut mask.art, m, scaling);
         }
-        place_unlinked_masks(art, m, scaling, scope.mask_art());
+        let scope = scope.mask_art();
+        if masks.has_unlinked_masks(&mask.art, scope) {
+            masks.change(&mut mask.art, MaskChange::Unlinked(scope), m, scaling, |art, masks| place_unlinked_in(art, m, scaling, scope, masks));
+        }
     }
     for c in n.children_mut().into_iter().flatten() {
-        place_unlinked_masks(Arc::make_mut(c), m, scaling, scope);
+        place_unlinked_in(Arc::make_mut(c), m, scaling, scope, masks);
     }
 }
 
@@ -1162,24 +1179,25 @@ impl MaskScope {
     /// Transform `n`, taken from this scope, as a transform of the object the scope starts at
     /// moves it.
     pub fn transform(self, n: &mut Node, a: Affine, scaling: impl Into<crate::node::Scaling>) {
-        let scaling = scaling.into();
-        n.transform(a, scaling);
+        let (scaling, mut masks) = (scaling.into(), TransformedMasks::default());
+        n.transform_with(a, scaling, &mut masks);
         if self.design {
-            place_unlinked_masks(n, a, scaling, Self::default());
+            place_unlinked_in(n, a, &scaling, Self::default(), &mut masks);
         } else if self.graph {
-            place_design_masks(n, a, scaling);
+            place_design_masks(n, a, &scaling, &mut masks);
         }
     }
 }
 
 /// Transform the unlinked masks of the design copies in `n`, art of a graph that
 /// [`Node::transform`] moved by `a` without the graph around it. A graph in `n` moved its own.
-pub(crate) fn place_design_masks(n: &mut Node, a: Affine, scaling: crate::node::Scaling) {
+/// `masks` is that transform's.
+pub(crate) fn place_design_masks(n: &mut Node, a: Affine, scaling: &Scaling, masks: &mut TransformedMasks) {
     if n.extras().graph_design_art {
-        place_unlinked_masks(n, a, scaling, MaskScope::default());
+        place_unlinked_in(n, a, scaling, MaskScope::default(), masks);
     } else if n.extras().graph.is_none() {
         for c in n.children_mut().into_iter().flatten() {
-            place_design_masks(Arc::make_mut(c), a, scaling);
+            place_design_masks(Arc::make_mut(c), a, scaling, masks);
         }
     }
 }
@@ -1187,6 +1205,22 @@ pub(crate) fn place_design_masks(n: &mut Node, a: Affine, scaling: crate::node::
 /// Change the visible paints of a generated copy without adding a fill or stroke.
 pub(crate) fn color_repeat_copy(node: &mut Node, color: &Paint) {
     color_repeat_copy_for_plate(node, color, color);
+}
+
+/// `nodes` with every visible paint in solid black, as the copies of a Repeater that samples colors
+/// ([`RepeatSpec::samples_colors`]) have one color.
+fn in_one_color(nodes: &[Arc<Node>]) -> Vec<Arc<Node>> {
+    in_solid_colors(nodes, &[Color::BLACK])
+}
+
+/// `nodes` with every visible paint of the first one in the first solid color of `colors`, of the second one
+/// in the second color, and so on, starting over after the last color.
+pub fn in_solid_colors(nodes: &[Arc<Node>], colors: &[Color]) -> Vec<Arc<Node>> {
+    let mut art = nodes.to_vec();
+    for (n, color) in art.iter_mut().zip(colors.iter().cycle()) {
+        color_repeat_copy(Arc::make_mut(n), &Paint::solid(*color));
+    }
+    art
 }
 
 /// [`color_repeat_copy`] with `plate` as the source paint that brushed strokes keep for print
@@ -1386,22 +1420,29 @@ pub fn count_patterned_with_linked_masks(n: &Node) -> usize {
 /// its tiles moved too. The tiles on the characters of type stay on them:
 /// [`transform_character_patterns`] moves those.
 pub fn transform_patterns_only(n: &mut Node, m: Affine) {
-    fn transform(n: &mut Node, m: Affine, outer: MaskScope) {
+    transform_patterns_only_with(n, m, &mut TransformedMasks::default());
+}
+
+/// [`transform_patterns_only`] for one object of an edit that changes several: `masks` is for all of
+/// them, and those that share an opacity mask and take the same transform go on sharing it.
+pub fn transform_patterns_only_with(n: &mut Node, m: Affine, masks: &mut TransformedMasks) {
+    fn transform(n: &mut Node, m: Affine, outer: MaskScope, masks: &mut TransformedMasks) {
         let scope = outer.at(n);
         transform_pattern_paints(n, m);
         if let Some(g) = n.extras_if_any().and_then(|e| e.generated.as_deref_mut()) {
             g.pattern_transform = m * g.pattern_transform;
         }
         for c in n.children_mut().into_iter().flatten() {
-            transform(Arc::make_mut(c), m, scope);
+            transform(Arc::make_mut(c), m, scope, masks);
         }
         if let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut())
             && scope.moves(mask)
         {
-            transform(Arc::make_mut(&mut mask.art), m, scope.mask_art());
+            let scope = scope.mask_art();
+            masks.change(&mut mask.art, MaskChange::Tiles(scope), m, &Scaling::default(), |art, masks| transform(art, m, scope, masks));
         }
     }
-    transform(n, m, MaskScope::default());
+    transform(n, m, MaskScope::default(), masks);
 }
 
 /// Apply `m` to the pattern placement of every pattern paint of `n` (Transform Patterns), those of
@@ -3021,11 +3062,51 @@ pub fn is_stretch(a: Affine) -> bool {
     a.is_finite() && (m1 - m2).abs() <= 1e-9 * (m0 * m3).abs().sqrt() && m0 > 0.0 && m0 * m3 - off * off > 0.0
 }
 
-/// Whether `a` is a stretch ([`is_stretch`]) that does more than move: its linear part differs from the identity's by
-/// 1e-9 or more.
+/// Whether `a` is a stretch ([`is_stretch`]) that does more than move ([`only_moves`]).
 pub fn is_resizing_stretch(a: Affine) -> bool {
+    is_stretch(a) && !only_moves(a)
+}
+
+/// Whether `a` moves art without turning, scaling or flipping it: its linear part differs from the identity's
+/// by less than 1e-9.
+pub(crate) fn only_moves(a: Affine) -> bool {
     let [m0, m1, m2, m3, ..] = a.as_coeffs();
-    is_stretch(a) && [m0 - 1.0, m1, m2, m3 - 1.0].iter().any(|d| d.abs() >= 1e-9)
+    ![m0 - 1.0, m1, m2, m3 - 1.0].iter().any(|d| d.abs() >= 1e-9)
+}
+
+/// Copies of a Repeat that differ only in where they are ([`RepeatSpec::copy_spans`]).
+pub(crate) struct CopySpan {
+    /// The source they draw, by its place in [`RepeatSpec::repeated`]. `None`: all of them.
+    source: Option<usize>,
+    /// How they turn, scale and flip the art, without the move after it.
+    linear: Affine,
+    /// The moves after `linear`, one for each copy.
+    moves: Vec<Vec2>,
+    /// The box round `moves`, as points.
+    offsets: Rect,
+}
+
+impl CopySpan {
+    /// Do the copies draw source `index`?
+    pub(crate) fn draws(&self, index: usize) -> bool {
+        self.source.is_none_or(|source| source == index)
+    }
+
+    /// How the copies turn, scale and flip the art, without the move after it.
+    pub(crate) fn linear(&self) -> Affine {
+        self.linear
+    }
+
+    /// The move of each copy after [`Self::linear`].
+    pub(crate) fn moves(&self) -> &[Vec2] {
+        &self.moves
+    }
+
+    /// The box round all the copies of art that has the box `art` once it is turned, scaled and flipped.
+    pub(crate) fn moved(&self, art: Rect) -> Rect {
+        let by = self.offsets;
+        Rect::new(art.x0 + by.x0, art.y0 + by.y0, art.x1 + by.x1, art.y1 + by.y1)
+    }
 }
 
 impl RepeatSpec {
@@ -3104,12 +3185,7 @@ impl RepeatSpec {
     /// [`Self::repeated`] with the kinds of paint its copies have: solid black stands for the color
     /// that a copy samples.
     pub fn repeated_as_painted(&self) -> Cow<'_, [Arc<Node>]> {
-        let mut art = Cow::Borrowed(self.repeated());
-        if self.samples_colors() {
-            let black = Paint::solid(Color::BLACK);
-            art.to_mut().iter_mut().for_each(|n| color_repeat_copy(Arc::make_mut(n), &black));
-        }
-        art
+        if self.samples_colors() { Cow::Owned(in_one_color(self.repeated())) } else { Cow::Borrowed(self.repeated()) }
     }
 
     /// The source selected by a placement, or the complete source when it carries no selection.
@@ -3205,6 +3281,13 @@ impl RepeatSpec {
     pub fn transforms(&self, doc: Option<&Document>) -> Vec<Affine> {
         let symbols = doc.map(Document::symbol_boxes);
         self.transforms_in(&NestedCount::new(doc).with_template_symbols(symbols.as_ref()))
+    }
+
+    /// Where the instances draw their sources, each with the index in [`Self::repeated`] of the one source that
+    /// it draws when the sources are drawn apart ([`Self::draws_sources_apart`]). An instance without an index
+    /// draws all of them.
+    pub fn transforms_by_source(&self, doc: Option<&Document>) -> Vec<(Affine, Option<usize>)> {
+        self.placed_instances(doc).into_iter().map(|instance| (instance.transform, instance.source)).collect()
     }
 
     /// Whether copies can lie at another angle than the sources, other than a mirror image across a
@@ -4304,6 +4387,68 @@ impl RepeatSpec {
         charge: Option<&dyn Fn(u64) -> Option<()>>,
         mut reach: impl FnMut(&[Arc<Node>], Affine) -> Option<Rect>,
     ) -> Option<Rect> {
+        let mut measured = HashMap::new();
+        let mut bounds = None;
+        let mut placed_any = false;
+        self.each_copy(symbols, charge, |m, source| {
+            placed_any = true;
+            let [a, b, c, d, x, y] = m.as_coeffs();
+            let linear = [a, b, c, d];
+            let box_at_origin = measured
+                .entry((source, linear.map(f64::to_bits)))
+                .or_insert_with(|| reach(self.instance_art(source), Affine::new([a, b, c, d, 0.0, 0.0])));
+            bounds = craft_geom::union_opt(bounds, box_at_origin.map(|b| b + Vec2::new(x, y)));
+        })?;
+        // The boundary itself is part of the expanded clipped group's outline.
+        if placed_any && let Some(clip) = self.clip_bounds() {
+            bounds = craft_geom::union_opt(bounds, Some(clip));
+        }
+        bounds
+    }
+
+    /// The box of the outline that a clipped Repeater clips its copies to: `None` for another Repeat
+    /// and for an outline without a box.
+    pub(crate) fn clip_bounds(&self) -> Option<Rect> {
+        match &self.kind {
+            RepeatKind::Repeater(grid) if grid.clipped => self.clipping_bounds(grid),
+            _ => None,
+        }
+    }
+
+    /// Where the copies are, one entry for the copies of the same sources that are turned, scaled and
+    /// flipped alike.
+    pub(crate) fn copy_spans(&self, symbols: &SymbolBoxes<'_>) -> Vec<CopySpan> {
+        let mut found: HashMap<(Option<usize>, [u64; 4]), usize> = HashMap::new();
+        let mut spans: Vec<CopySpan> = vec![];
+        let laid_out = self.each_copy(symbols, None, |m, source| {
+            let [a, b, c, d, x, y] = m.as_coeffs();
+            let at = *found.entry((source, [a, b, c, d].map(f64::to_bits))).or_insert(spans.len());
+            let to = Point::new(x, y);
+            match spans.get_mut(at) {
+                Some(span) => {
+                    span.moves.push(to.to_vec2());
+                    span.offsets = span.offsets.union_pt(to);
+                }
+                None => spans.push(CopySpan {
+                    source,
+                    linear: Affine::new([a, b, c, d, 0.0, 0.0]),
+                    moves: vec![to.to_vec2()],
+                    offsets: Rect::from_points(to, to),
+                }),
+            }
+        });
+        if laid_out.is_some() { spans } else { vec![] }
+    }
+
+    /// Calls `add` with the placement of each copy and the source it draws (`None`: all of them), laid
+    /// out as in [`Self::unclipped_copy_reach`] and charged to `charge` when it is given. `None` when
+    /// the copies cannot be laid out.
+    fn each_copy(
+        &self,
+        symbols: &SymbolBoxes<'_>,
+        charge: Option<&dyn Fn(u64) -> Option<()>>,
+        mut add: impl FnMut(Affine, Option<usize>),
+    ) -> Option<()> {
         // The kept boxes measure as those [`Self::expand`] uses, and share the symbol art measured
         // for layout with the Repeats in the art of nested symbols.
         let layout = symbols.layout_boxes();
@@ -4312,18 +4457,6 @@ impl RepeatSpec {
             .taking_work_from(charge.map(|_| symbols))
             .stopping_when_refused();
         let ran_out = || charge.is_some() && symbols.geometric_work_limit_hit();
-        let mut measured = HashMap::new();
-        let mut bounds = None;
-        let mut placed_any = false;
-        let mut add = |m: Affine, source: Option<usize>| {
-            placed_any = true;
-            let [a, b, c, d, x, y] = m.as_coeffs();
-            let linear = [a, b, c, d];
-            let box_at_origin = measured
-                .entry((source, linear.map(f64::to_bits)))
-                .or_insert_with(|| reach(self.instance_art(source), Affine::new([a, b, c, d, 0.0, 0.0])));
-            bounds = craft_geom::union_opt(bounds, box_at_origin.map(|b| b + craft_geom::Vec2::new(x, y)));
-        };
         if self.individual_grid().is_some() || self.template_layout() {
             // A Template measures its named sources itself, so the shared source bounds do not apply.
             let (source, interrupted) = if self.template_layout() { (None, false) } else { self.budget_source_bounds(count.geometry()) };
@@ -4364,14 +4497,7 @@ impl RepeatSpec {
                 add(m, None);
             }
         }
-        // The boundary itself is part of the expanded clipped group's outline.
-        if placed_any
-            && let RepeatKind::Repeater(grid) = &self.kind
-            && grid.clipped
-        {
-            bounds = craft_geom::union_opt(bounds, self.clipping_bounds(grid));
-        }
-        bounds
+        Some(())
     }
 
     /// The bounds in `to_frame` of unclipped `copies`, each a placement and the box of the art it
@@ -4886,7 +5012,11 @@ impl RepeatSpec {
     /// A Repeater [`Self::is_extent_grid`] accepts that has no choice of its own takes
     /// [`crate::node::Scaling::repeater_choice`] from a stretch that resizes it ([`is_resizing_stretch`]).
     pub fn transform(&mut self, a: Affine, scaling: impl Into<crate::node::Scaling>) {
-        let scaling = scaling.into();
+        self.transform_scaled(a, &scaling.into(), &mut TransformedMasks::default());
+    }
+
+    /// [`Self::transform`] with `masks`, the shared art that the transform around it has reached so far.
+    pub(crate) fn transform_scaled(&mut self, a: Affine, scaling: &Scaling, masks: &mut TransformedMasks) {
         let source_scaling = scaling.with_repeaters_whole();
         if let Some(choice) = scaling.repeater_choice
             && self.is_extent_grid()
@@ -4895,11 +5025,11 @@ impl RepeatSpec {
         {
             grid.resize_changes_count.get_or_insert(choice);
         }
-        if self.resizes_boundary_alone(a, scaling.repeater_extent) && self.resize_repeater_extent(a, source_scaling) {
+        if self.resizes_boundary_alone(a, scaling.repeater_extent) && self.resize_repeater_extent(a, &source_scaling, masks) {
             return;
         }
         for c in self.source.iter_mut() {
-            Arc::make_mut(c).transform(a, source_scaling);
+            Arc::make_mut(c).transform_scaled(a, &source_scaling, masks);
         }
         let s = a.determinant().abs().sqrt();
         match &mut self.kind {
@@ -4922,7 +5052,7 @@ impl RepeatSpec {
 
     /// Resizes the boundary by the stretch `a` and moves the shapes as far as the center of its bounds
     /// moves. False for a Repeat with no boundary.
-    fn resize_repeater_extent(&mut self, a: Affine, source_scaling: crate::node::Scaling) -> bool {
+    fn resize_repeater_extent(&mut self, a: Affine, source_scaling: &Scaling, masks: &mut TransformedMasks) -> bool {
         let RepeatKind::Repeater(grid) = &mut self.kind else { return false };
         let Some((boundary, shapes)) = self.source.split_last_mut() else { return false };
         // The mean of the off-diagonal terms drops the rounding that turning a scale's axes leaves.
@@ -4931,11 +5061,11 @@ impl RepeatSpec {
         let a = Affine::new([m0, off, off, m3, m4, m5]);
         grid.transform_boundary_data(a);
         let before = boundary.geometric_bounds();
-        Arc::make_mut(boundary).transform(a, source_scaling);
+        Arc::make_mut(boundary).transform_scaled(a, source_scaling, masks);
         if let (Some(before), Some(after)) = (before, boundary.geometric_bounds()) {
             let shift = Affine::translate(after.center() - before.center());
             for c in shapes {
-                Arc::make_mut(c).transform(shift, source_scaling);
+                Arc::make_mut(c).transform_scaled(shift, source_scaling, masks);
             }
         }
         true
@@ -7072,6 +7202,8 @@ mod tests {
         let symbols = doc.symbol_boxes();
         assert_eq!(crate::live::geometric_with_drawn_envelopes(&row, &symbols), Some(Rect::new(0.0, 0.0, 80.0, 10.0)));
         assert_eq!(row.geometric_bounds_with(&symbols), Some(Rect::new(0.0, 0.0, 60.0, 10.0)));
+        // Without an envelope in it, the box with drawn envelopes is the same one.
+        assert_eq!(row.drawn_geometric_bounds_with(&symbols), Some(Rect::new(0.0, 0.0, 60.0, 10.0)));
     }
 
     /// Three nested Radial Repeats of 30 copies each, round a row of three tiles: 27,000 rows.

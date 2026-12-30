@@ -4154,15 +4154,16 @@ type SharedArtKey = (SharedArt, String, Option<u32>);
 /// The name of the stain instance `n` puts on its symbol's art
 /// ([`vectorcraft_doc::symbol_overrides::stain`]), as far as it decides which of the symbol's paints
 /// are white: one name for every stain that leaves no white, nor a color close to white, and the
-/// color and amount of another one. A color close to white can round to white where an instance in
-/// the symbol's art stains with it in turn.
+/// paint, with its swatch, and amount of another one. A color close to white can round to white where
+/// an instance in the symbol's art stains with it in turn.
 fn stain_name(n: &Node) -> Option<String> {
     use vectorcraft_color::Color;
-    let (color, amount) = vectorcraft_doc::symbol_overrides::stain(n)?;
-    let amount = amount.clamp(0.0, 1.0);
+    let (_, amount) = vectorcraft_doc::symbol_overrides::stain(n)?;
+    let (stain, amount) = (n.appearance.fill_paint(), amount.clamp(0.0, 1.0));
     let whites = [Color::WHITE, Color::cmyk(0.0, 0.0, 0.0, 0.0), Color::gray(0.0), Color::lab(100.0, 0.0, 0.0)];
-    let stays = whites.iter().any(|w| w.lerp(&color, amount).to_rgb().iter().all(|&v| v > 0.99));
-    Some(if stays { format!("{color:?} {amount}") } else { "tints".into() })
+    let shown = |white: Color| vectorcraft_doc::symbol_overrides::stained_paint(&Paint::solid(white), &stain, amount);
+    let stays = whites.into_iter().any(|w| shown(w).color().is_some_and(|c| c.to_rgb().iter().all(|&v| v > 0.99)));
+    Some(if stays { format!("{stain:?} {amount}") } else { "tints".into() })
 }
 
 /// Whether a tiling pattern's period is refused or has enough copies to count on its own.
@@ -4593,9 +4594,10 @@ fn shape_art(c: &Node) -> Option<Node> {
 
 /// The box of the knockout shape of element `c` ([`shape_art`]), which paints in the box of `measured`:
 /// that box, or for a piece of a mesh-warped image the box of its triangle, which its image may not fill.
+/// `None` when it paints nothing, or when that triangle is empty.
 fn shape_box(c: &Node, measured: &Measured) -> Option<Rect> {
     match c.knockout_outline() {
-        Some(outline) if !c.knockout_shape => vectorcraft_effects::clip_outline(outline).map(|(outline, _)| outline.bounding_box()),
+        Some(outline) if !c.knockout_shape => vectorcraft_effects::preview::clip_region_box(outline),
         _ => measured.bounds,
     }
 }
@@ -5766,7 +5768,11 @@ mod tests {
         let mut art = Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), white);
         art.appearance.fill_mut().unwrap().overprint = true;
         d.symbols.push(Symbol { dynamic: true, name: "White".into(), art: Arc::new(art) });
+        let varnish = Paint::Solid { color: Color::WHITE, swatch: Some("Varnish".into()), tint: 1.0 };
+        d.swatches.push(vectorcraft_color::Swatch { name: "Varnish".into(), paint: Paint::solid(Color::WHITE), global: true, spot: true });
         let instance = || Node::new(NodeId(0), NodeKind::SymbolInstance { symbol: "White".into(), xf: Affine::IDENTITY });
+        let mut varnished = instance();
+        varnished.appearance.items = vec![AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(varnish))];
         let stained = |color: Color, amount: f32| {
             let mut n = instance();
             let stain = vectorcraft_doc::FillLayer { opacity: amount, ..vectorcraft_doc::FillLayer::new(Paint::solid(color)) };
@@ -5792,6 +5798,7 @@ mod tests {
             ("unchanged", instance(), false),
             ("stained blue", stained(blue, 1.0), true),
             ("stained white", stained(Color::WHITE, 1.0), false),
+            ("stained in a white spot ink", varnished, true),
             ("tinted blue", stained(blue, 0.5), true),
             ("tinted white", stained(Color::WHITE, 0.5), false),
             ("sampled blue", sampled(blue), true),
@@ -6146,6 +6153,26 @@ mod tests {
 
         group.children_mut().unwrap().push(Arc::new(instance()));
         assert_eq!(masks(&group), Err(KNOCKOUT_BRUSHES), "an otherwise identical unsampled copy still draws the brushed paint");
+    }
+
+    /// A piece of a warped image whose triangle is empty knocks nothing out, also of art that covers the
+    /// origin of the page.
+    #[test]
+    fn a_warped_piece_without_an_outline_knocks_out_no_art_at_the_origin() {
+        let d = Document::new(20.0, 20.0);
+        let square = |half: f64| shapes::rectangle(Rect::new(-half, -half, half, half));
+        let look = || Appearance::basic(Paint::solid(vectorcraft_color::Color::BLACK), Paint::None, 0.0);
+        let path = |outline| Arc::new(Node::path(NodeId(0), outline, look()));
+        let below = path(square(5.0));
+        let (symbols, brushes) = (d.symbol_boxes(), vectorcraft_brush::BrushLookup::default());
+        let measured = || Measured { bounds: Some(Rect::new(-5.0, -5.0, 5.0, 5.0)), members: vec![] };
+        for (outline, above) in [(square(3.0), vec![vec![1], vec![]]), (craft_geom::PathData::default(), vec![vec![], vec![]])] {
+            let mut piece = Node::new(NodeId(0), NodeKind::Group { children: vec![path(outline), path(square(4.0))], clip: true });
+            piece.extras_mut().warp_piece = true;
+            let elements = [(&*below, measured()), (&piece, measured())];
+            let masks = knockout_masks(BrushSearch::new(&symbols, &brushes), &elements, None, false);
+            assert_eq!(masks.map(|m| m.above), Ok(above));
+        }
     }
 
     /// A placed file read as one square with a 3 pt brushed stroke.

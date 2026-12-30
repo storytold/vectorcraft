@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use craft_geom::{Affine, Point, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RulerMode, Selection, SymbolBoxes, Unit};
+use vectorcraft_doc::{Document, Node, NodeId, NodeKind, RulerMode, Selection, SymbolBoxes, TransformedMasks, Unit};
 use vectorcraft_tools::distort::perspective::{PerspectiveGrid, Plane};
 use vectorcraft_tools::meshedit::EditPoints;
 
@@ -2395,8 +2395,9 @@ fn paste_clip(s: &mut Session, p: &Value, mode: PasteMode, clip: &Clipboard, cho
         }
         limit_pasted(d, clip, placed.keys().copied().flatten(), &mut new_ids, &mut imported.warnings)?;
         super::intertwine::check_placed(d, &new_ids, mode.label())?;
+        let mut masks = TransformedMasks::default();
         for id in &new_ids {
-            super::object::keep_compound_aligned(d, *id, vectorcraft_doc::Scaling::default());
+            super::object::keep_compound_aligned(d, *id, vectorcraft_doc::Scaling::default(), &mut masks);
         }
         // A pasted graph whose design the document has under the same name draws with the document's,
         // as those in the art of the symbols the paste added do already. The pasted instances'

@@ -44,8 +44,8 @@ use vectorcraft_doc::source::{Source, SourceError};
 use vectorcraft_doc::source_icc::{InkSource, watch_inks_within};
 use vectorcraft_doc::swatches::{colorizes_transparency_with, is_process_black};
 use vectorcraft_doc::{
-    Appearance, ColorMode, DataValue, Document, GraySource, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, PageBox, PlacedDocument,
-    PlacementOptions, StoredPlace, StoredRoot,
+    Appearance, ChangedMasks, ColorMode, DataValue, Document, GraySource, ImageBlob, ImageObject, LinkInfo, Node, NodeId, NodeKind, PageBox,
+    PlacedDocument, PlacementOptions, StoredPlace, StoredRoot,
 };
 pub use vectorcraft_flatten::plates::with_brush_art;
 pub(super) use vectorcraft_flatten::plates::{document_plate_usage, mapped_plate_names, rename_image_plates, visit_plate_images};
@@ -3763,7 +3763,7 @@ pub(crate) fn svg_names_hidden_image(d: &Document, base: LinkBase, link: bool, h
     // the brushes of those files.
     let scoped = vectorcraft_brush::with_placed_brushes(d);
     let (written, placed) = svg_written_with_placed(&scoped.with_placed_art(), hidden, tiny);
-    names_hidden_image(&holding(&written, placed), base, link)
+    names_hidden_image(&holding(written, placed), base, link)
 }
 
 /// Does `d` hold a placed document, in the art of its stored brushes too, or is it drawn with the
@@ -3772,10 +3772,19 @@ fn holds_placed_art(d: &Document) -> bool {
     d.placed_resource_documents().next().is_some() || with_brush_art(d).has_placed()
 }
 
-/// The document of `written`, with `placed`, the art of placed files that it is drawn with, above
-/// its objects.
-fn holding(written: &super::clipboard::Clipboard, placed: Vec<Arc<Node>>) -> Document {
+/// The document of `written` to look for images in, with `placed`, the art of placed files that it is
+/// drawn with, above its objects. The art keeps its ids, repeated ones too, so objects that share an
+/// opacity mask still share it.
+fn holding(mut written: super::clipboard::Clipboard, placed: Vec<Arc<Node>>) -> Document {
+    let nodes = std::mem::take(&mut written.nodes);
+    let symbols = std::mem::take(&mut written.symbols);
+    let patterns = std::mem::take(&mut written.patterns);
+    let graph_designs = std::mem::take(&mut written.graph_designs);
     let mut doc = written.to_document();
+    doc.symbols = symbols;
+    doc.patterns = patterns;
+    doc.graph_designs = graph_designs;
+    doc.layers.extend(nodes.into_iter().map(Arc::new));
     doc.layers.extend(placed);
     doc
 }
@@ -3832,7 +3841,7 @@ pub(crate) fn placed_art_names_hidden_image(d: &Document, base: LinkBase) -> boo
     view.visit_placed(|n, _| art.push(vectorcraft_render::effects::expand_live_deep(Some(&mounted), n)));
     let expanded = |n: &Node| Some(vectorcraft_render::effects::expand_live_deep(Some(&mounted), n));
     let (written, placed) = super::clipboard::Clipboard::gather_with_placed(&mounted, art, &expanded);
-    links_hidden_image(&holding(&written, placed), d, base)
+    links_hidden_image(&holding(written, placed), d, base)
 }
 
 /// The art and resources an SVG writes, from a document with its placed files already mounted and
@@ -3847,14 +3856,13 @@ pub(crate) fn svg_written_art(d: &Document, hidden: bool, tiny: bool) -> super::
 fn svg_written_with_placed(d: &Document, hidden: bool, tiny: bool) -> (super::clipboard::Clipboard, Vec<Arc<Node>>) {
     use super::clipboard::Clipboard;
 
-    let art = d.layers.iter().filter_map(|l| svg_written(d, l, hidden, tiny)).collect();
-    let placed = |n: &Node| svg_written(d, n, hidden, tiny);
-    let (gathered, _) = Clipboard::gather_with_placed(d, art, &placed);
-    // Named, as the written symbols don't hold the base symbol of a variant.
-    let mut out = gathered.with_template_names().into_owned();
+    let masks = RefCell::new(ChangedMasks::default());
+    let placed = |n: &Node| svg_written(d, n, hidden, tiny, &mut masks.borrow_mut());
+    let art = d.layers.iter().filter_map(|l| placed(l)).collect();
+    let (mut out, _) = Clipboard::gather_with_placed(d, art, &placed);
     let written = |n: &std::sync::Arc<Node>| {
         let empty = || Node::new(n.id, NodeKind::Group { children: vec![], clip: false });
-        std::sync::Arc::new(svg_written(d, n, hidden, tiny).unwrap_or_else(empty))
+        std::sync::Arc::new(placed(n).unwrap_or_else(empty))
     };
     for s in &mut out.symbols {
         s.art = written(&vectorcraft_doc::symbol_overrides::root_shown(&s.art));
@@ -3863,8 +3871,11 @@ fn svg_written_with_placed(d: &Document, hidden: bool, tiny: bool) -> (super::cl
         g.art = written(&g.art);
     }
     for p in &mut out.patterns {
-        p.art = p.art.iter().filter_map(|n| svg_written(d, n, hidden, tiny)).map(std::sync::Arc::new).collect();
+        p.art = p.art.iter().filter_map(|n| placed(n)).map(std::sync::Arc::new).collect();
     }
+    // Named, as the written symbols don't hold the base symbol of a variant. The definitions are written
+    // by now, so a mask they share with the objects is named once.
+    let out = out.with_template_names().into_owned();
     // Followed again in the written art: the SVG leaves out a definition that only left out objects
     // use.
     let mut src = d.clone();
@@ -3882,7 +3893,10 @@ pub(crate) fn svg_tiny_source_art(d: &Document, hidden: bool) -> super::clipboar
     use super::clipboard::Clipboard;
 
     // `bare`: outside those images, where the art of placed files has no masks either.
-    let gather = |src: &Document, nodes: Vec<Node>, bare: bool| Clipboard::gather_with_placed(src, nodes, &|n| svg_written(d, n, hidden, bare)).0;
+    let gather = |src: &Document, nodes: Vec<Node>, bare: bool| {
+        let masks = RefCell::new(ChangedMasks::default());
+        Clipboard::gather_with_placed(src, nodes, &|n| svg_written(d, n, hidden, bare, &mut masks.borrow_mut())).0
+    };
     let masked = svg_written_art(d, hidden, false);
     let mut whole = d.clone();
     whole.symbols = masked.symbols;
@@ -3998,18 +4012,19 @@ fn drop_masks_outside_images(d: &Document, n: &mut Node, images: &mut Vec<Node>)
 /// mask's art is written, and shown here, even when it is hidden. A placed document
 /// is the art the writer draws for it. Only layers and groups lose members; other objects keep
 /// theirs as they are. A hidden clipping path that is left out still clips, so it stays without what
-/// it paints ([`super::fileio::keep_clip_outline`]).
-fn svg_written(d: &Document, n: &Node, hidden: bool, tiny: bool) -> Option<Node> {
+/// it paints ([`super::fileio::keep_clip_outline`]). Objects that share an opacity mask share the
+/// written one: `masks` holds those of a pass with the same `d`, `hidden` and `tiny`.
+fn svg_written(d: &Document, n: &Node, hidden: bool, tiny: bool, masks: &mut ChangedMasks) -> Option<Node> {
     if !(n.visible || hidden) {
         return None;
     }
     if matches!(n.kind, NodeKind::PlacedDocument(_)) {
-        return svg_written(d, &vectorcraft_render::effects::expand_live_deep(Some(d), n), hidden, tiny);
+        return svg_written(d, &vectorcraft_render::effects::expand_live_deep(Some(d), n), hidden, tiny, masks);
     }
     let mut n = n.clone();
     let mask = n.extras().mask.as_deref().filter(|m| !m.disabled && !tiny).and_then(|m| {
-        let art = svg_written(d, &m.drawn_art(), hidden, tiny)?;
-        Some(Box::new(vectorcraft_doc::OpacityMask { art: std::sync::Arc::new(art), ..m.clone() }))
+        let art = masks.changed(&m.art, |_, masks| svg_written(d, &m.drawn_art(), hidden, tiny, masks).map(Arc::new))?;
+        Some(Box::new(vectorcraft_doc::OpacityMask { art, ..m.clone() }))
     });
     if n.extras().mask.is_some() {
         n.extras_mut().mask = mask;
@@ -4024,7 +4039,7 @@ fn svg_written(d: &Document, n: &Node, hidden: bool, tiny: bool) -> Option<Node>
                     super::fileio::keep_clip_outline(&mut outline);
                     return Some(outline);
                 }
-                svg_written(d, c, hidden, tiny)
+                svg_written(d, c, hidden, tiny, masks)
             };
             *children = children.iter().enumerate().filter_map(member).map(std::sync::Arc::new).collect();
         }
@@ -8868,6 +8883,80 @@ mod tests {
         let accents = "é".repeat(200);
         assert_eq!(unembed_stem(&accents), "é".repeat(75));
         assert_eq!(unembed_stem(&format!("a{accents}")), format!("a{}", "é".repeat(74)));
+    }
+
+    /// The art an SVG writes, and the document its images are looked for in, have one copy of an opacity
+    /// mask that objects of the layers and of a pattern share, without the hidden object in it.
+    #[test]
+    fn the_written_art_of_an_svg_shares_the_opacity_masks_the_objects_share() {
+        let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let mut out_of_sight = square(101);
+        out_of_sight.visible = false;
+        let art = Node::group(NodeId(100), vec![Arc::new(out_of_sight), Arc::new(square(102))]);
+        let mask = vectorcraft_doc::OpacityMask::new(art, true);
+        let masked = |id| square(id).with_mask(Some(Box::new(mask.clone())));
+        let mut d = Document::new(100.0, 100.0);
+        let layer = d.layers[0].id;
+        for id in 200..203 {
+            d.insert(Some(layer), usize::MAX, masked(id)).unwrap();
+        }
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Marks", vec![Arc::new(masked(210)), Arc::new(masked(211))]));
+        let mut filled = square(203);
+        filled.appearance = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Marks"), vectorcraft_color::Paint::None, 0.0).into();
+        d.insert(Some(layer), usize::MAX, filled).unwrap();
+
+        let art_of = |n: &Node| n.extras().mask.as_deref().map(|m| m.art.clone());
+        let check = |layers: Vec<&Node>, patterns: &[vectorcraft_doc::PatternDef], members: &[u64]| {
+            let objects = layers.iter().filter_map(|l| l.children()).flatten();
+            let arts: Vec<_> = objects.chain(patterns.iter().flat_map(|p| &p.art)).filter_map(|n| art_of(n)).collect();
+            assert_eq!(arts.len(), 5);
+            assert_eq!(arts.iter().filter(|a| Arc::ptr_eq(a, &arts[0])).count(), 5);
+            let ids: Vec<u64> = arts[0].children().unwrap().iter().map(|c| c.id.0).collect();
+            assert_eq!(ids, members);
+        };
+        for (hidden, members) in [(false, &[102][..]), (true, &[101, 102][..])] {
+            let (written, placed) = svg_written_with_placed(&d, hidden, false);
+            assert!(placed.is_empty());
+            check(written.nodes.iter().collect(), &written.patterns, members);
+            let doc = holding(written, placed);
+            check(doc.layers.iter().map(|l| &**l).collect(), &doc.patterns, members);
+        }
+        let tiny = svg_written_art(&d, false, true);
+        assert_eq!(tiny.nodes[0].children().unwrap().iter().filter(|n| n.extras().mask.is_none()).count(), 4);
+    }
+
+    /// The template source in an opacity mask that objects of the layers and of a pattern share gets its name
+    /// once the definitions are written, so the written objects have one named mask.
+    #[test]
+    fn a_template_source_in_a_shared_mask_is_named_after_the_svg_art_is_written() {
+        use vectorcraft_doc::{RepeatKind, RepeatSpec, Symbol, SymbolVariant};
+
+        let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let instance = Node::new(NodeId(100), NodeKind::SymbolInstance { symbol: "Changed".into(), xf: Affine::IDENTITY });
+        let mut repeat = RepeatSpec::repeater(vec![Arc::new(instance)], Arc::new(square(101)));
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("expected a Repeater") };
+        grid.geometry = vectorcraft_doc::repeater::RepeaterGeometry::Template;
+        let mask = vectorcraft_doc::OpacityMask::new(Node::new(NodeId(102), NodeKind::Repeat(repeat)), true);
+        let masked = |id| square(id).with_mask(Some(Box::new(mask.clone())));
+
+        let mut d = Document::new(100.0, 100.0);
+        d.symbols = [("Card", 110), ("Changed", 111)].map(|(name, id)| Symbol { name: name.into(), art: Arc::new(square(id)), dynamic: true }).into();
+        d.set_symbol_variant("Changed", Some(&SymbolVariant { of: "Card".into(), swaps: vec![] }));
+        d.patterns.push(vectorcraft_doc::PatternDef::new("Marks", vec![Arc::new(masked(210)), Arc::new(masked(211))]));
+        let mut filled = square(203);
+        filled.appearance = Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Marks"), vectorcraft_color::Paint::None, 0.0).into();
+        let layer = d.layers[0].id;
+        for object in [masked(200), masked(201), filled] {
+            d.insert(Some(layer), usize::MAX, object).unwrap();
+        }
+
+        let (written, _) = svg_written_with_placed(&d, false, false);
+        let objects = written.nodes[0].children().unwrap().iter().chain(&written.patterns[0].art);
+        let arts: Vec<&Arc<Node>> = objects.filter_map(|n| n.extras().mask.as_deref()).map(|m| &m.art).collect();
+        assert_eq!(arts.len(), 4);
+        assert_eq!(arts.iter().filter(|art| Arc::ptr_eq(art, arts[0])).count(), 4);
+        let NodeKind::Repeat(named) = &arts[0].kind else { panic!("expected a Repeater") };
+        assert_eq!(named.source[0].name.as_deref(), Some("Card"));
     }
 
     /// A CMYK image linked through the document's profile and through its own gets its two previews

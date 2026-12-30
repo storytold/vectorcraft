@@ -390,11 +390,16 @@ fn unlink_outside(n: &mut Node, ids: &HashSet<NodeId>, art_root: bool) {
 pub fn comparable_art(art: &Node) -> Node {
     let mut art = art.clone();
     settle(&mut art);
-    let mut root = Arc::new(art);
+    Arc::unwrap_or_clone(numbered_by_place(Arc::new(art)))
+}
+
+/// `art` with its objects, those of opacity-mask art included, numbered by their place, and with what names
+/// them by id following ([`renumber`]).
+pub fn numbered_by_place(mut art: Arc<Node>) -> Arc<Node> {
     // Above every id a document gives out, so that a link out of `art` never reads as one into it.
     let mut next = MAX_NEXT_ID;
-    renumber(&mut root, &|_| true, &mut || take_id(&mut next));
-    Arc::unwrap_or_clone(root)
+    renumber(&mut art, &|_| true, &mut || take_id(&mut next));
+    art
 }
 
 /// Gives the blends of `n` and everything below it the matches they draw with, and drops what

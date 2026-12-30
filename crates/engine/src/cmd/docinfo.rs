@@ -1106,6 +1106,7 @@ fn pixel_perfect(s: &mut Session, p: &Value) -> Result<Value> {
     ids.retain(|id| seen.insert(*id));
     let n = ids.len();
     s.edit_with_mesh_transforms("Make Pixel Perfect", |d, _, record| {
+        let mut masks = vectorcraft_doc::TransformedMasks::default();
         for id in &ids {
             let Some(node) = d.node_mut(*id) else { continue };
             // Whole-pixel stroke weights; odd ones centre on half pixels.
@@ -1120,7 +1121,7 @@ fn pixel_perfect(s: &mut Session, p: &Value) -> Result<Value> {
             }
             if let Some(b) = node.geometric_bounds() {
                 let xf = snap_xf(b, odd);
-                node.transform(xf, false);
+                node.transform_with(xf, false, &mut masks);
                 record(*id, xf, Default::default());
             }
         }

@@ -804,6 +804,7 @@ impl Ctx<'_> {
             bend: None,
             unturned,
             pivot,
+            pair_rise: g.pair_rise(),
             turn_center,
             // On a path its carets divide the cell its width runs along, with the Proportional
             // Metrics change to it.

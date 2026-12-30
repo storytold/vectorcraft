@@ -7,6 +7,7 @@ use super::live_shape::{LiveShape, Scaling, moves_only};
 use super::opacity::Knockout;
 use super::{Affine, Appearance, Arc, BlendMode, EnvelopeKind, FillRule, Node, PathData, Point, Rect, RepeatSpec, SYMBOL_SQUARE, Shape, SymbolBoxes};
 use crate::brush_room::Reshaping;
+use crate::pattern::MaskScope;
 use craft_geom::Vec2;
 
 /// Do `effects` hold a visible 3D effect?
@@ -14,32 +15,167 @@ fn three_d(effects: &[crate::Effect]) -> bool {
     effects.iter().any(|e| e.visible && e.id.starts_with("threeD."))
 }
 
-/// The blend keys of composite art that one transform has already transformed. On a separation
-/// plate, the source keys of a blend ([`crate::BlendSpec::plate_source_keys`]) hold the keys of the
-/// blends inside them, and those blends' own source keys are the same shared nodes. Each is
-/// transformed once and stays shared. The source art of a Repeat is transformed with its own record.
-#[derive(Default)]
-struct PlacedSources {
+/// The shared art that the transforms of one edit have transformed: the art of the opacity masks that
+/// objects share, and blend keys. Each is transformed once for each transform and stays shared. On a
+/// separation plate, the source keys of a blend ([`crate::BlendSpec::plate_source_keys`]) hold the
+/// keys of the blends inside them, and those blends' own source keys are the same shared nodes.
+/// One value serves every object of the edit, whatever the transform of each is
+/// ([`Node::transform_with`]).
+#[derive(Debug, Default)]
+pub struct TransformedMasks {
+    /// What the transforms scale, each once ([`Scaling::same_choices`]).
+    scalings: Vec<Scaling>,
     /// Whether the transform is inside a blend's source keys.
     in_sources: bool,
-    /// Each shared key by its address: the key, held so that the address stays its own, and its
-    /// transformed copy.
-    keys: HashMap<*const Node, (Arc<Node>, Arc<Node>)>,
+    /// Whether [`crate::pattern::place_unlinked_masks`] stops when the work on this thread is canceled.
+    stops: bool,
+    /// Each shared art with its changed copy. The art is held so that its address stays its own.
+    made: HashMap<ArtChange, (Arc<Node>, Arc<Node>)>,
+    /// Whether shared mask art in a scope has masks that placement moves. Holding the art keeps its address stable.
+    unlinked: HashMap<(*const Node, MaskScope), (Arc<Node>, bool)>,
+    /// Each art that [`Self::snap`] was given, with its snapped copy.
+    snapped: HashMap<ArtChange, (Arc<Node>, Option<SnappedArt>)>,
 }
 
-impl PlacedSources {
-    /// Transform `key`, or take its transformed copy when this transform has made one.
-    fn transform(&mut self, key: &mut Arc<Node>, a: Affine, sc: &Scaling) {
-        if let Some((_, copy)) = self.keys.get(&Arc::as_ptr(key)) {
-            *key = copy.clone();
+/// The snapped copy of an opacity mask's art ([`TransformedMasks::snap`]).
+#[derive(Clone, Debug)]
+pub struct SnappedArt {
+    pub art: Arc<Node>,
+    /// Whether the snap moved geometry or rounded a painted stroke.
+    pub moved: bool,
+}
+
+/// A change of the art at an address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct ArtChange {
+    art: *const Node,
+    change: MaskChange,
+    /// The coefficients of the transform.
+    by: [u64; 6],
+    /// What the transform scales: its place in [`TransformedMasks::scalings`], and the pattern
+    /// frame and stroke scale, which can be other ones for each object.
+    scaling: usize,
+    pattern_frame: Option<[u64; 6]>,
+    stroke_scale: Option<u64>,
+}
+
+fn bits(a: Affine) -> [u64; 6] {
+    a.as_coeffs().map(f64::to_bits)
+}
+
+/// What a transform does to shared art.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum MaskChange {
+    /// [`Node::transform`].
+    Transform,
+    /// Transforms the art of the unlinked masks in it, which is in the scope given.
+    Unlinked(MaskScope),
+    /// Moves the pattern tiles in it, which is in the scope given.
+    Tiles(MaskScope),
+    /// Moves the pattern tiles on the characters in it, which is in the scope given.
+    CharacterTiles(MaskScope),
+    /// Snaps the objects in it ([`TransformedMasks::snap`]).
+    Snap,
+    /// Follows the snap of the object it masks, drawn through the frame with these coefficients.
+    Follow([u64; 6]),
+}
+
+impl TransformedMasks {
+    /// A record with which [`crate::pattern::place_unlinked_masks`] stops when the work on this
+    /// thread is canceled ([`crate::cancel::check`]), which leaves the art partly placed.
+    pub fn stopping_when_canceled() -> Self {
+        Self { stops: true, ..Self::default() }
+    }
+
+    /// Whether the walk that has this record is to stop.
+    pub(crate) fn is_stopped(&self) -> bool {
+        self.stops && crate::cancel::check().is_err()
+    }
+
+    /// Whether placement moves an opacity mask inside this mask's art.
+    pub(crate) fn has_unlinked_masks(&mut self, art: &Arc<Node>, outer: MaskScope) -> bool {
+        if Arc::strong_count(art) == 1 {
+            return self.holds_unlinked_masks(art, outer);
+        }
+        let key = (Arc::as_ptr(art), outer);
+        if let Some((_, has_masks)) = self.unlinked.get(&key) {
+            return *has_masks;
+        }
+        let has_masks = self.holds_unlinked_masks(art, outer);
+        if !self.is_stopped() {
+            self.unlinked.insert(key, (art.clone(), has_masks));
+        }
+        has_masks
+    }
+
+    fn holds_unlinked_masks(&mut self, n: &Node, outer: MaskScope) -> bool {
+        if self.is_stopped() {
+            return false;
+        }
+        let scope = outer.at(n);
+        n.extras().mask.as_ref().is_some_and(|mask| !scope.moves(mask) || self.has_unlinked_masks(&mask.art, scope.mask_art()))
+            || n.children().into_iter().flatten().any(|child| self.holds_unlinked_masks(child, scope))
+    }
+
+    /// The key of `change` to `art` by `a` with `sc`.
+    fn key(&mut self, art: &Arc<Node>, change: MaskChange, a: Affine, sc: &Scaling) -> ArtChange {
+        let scaling = self.scalings.iter().position(|s| s.same_choices(sc)).unwrap_or_else(|| {
+            self.scalings.push(*sc);
+            self.scalings.len() - 1
+        });
+        let (pattern_frame, stroke_scale) = (sc.pattern_frame.map(bits), sc.stroke_scale.map(f64::to_bits));
+        ArtChange { art: Arc::as_ptr(art), change, by: bits(a), scaling, pattern_frame, stroke_scale }
+    }
+
+    /// Transform `art`, or take its transformed copy when this edit has made one.
+    pub(crate) fn transform(&mut self, art: &mut Arc<Node>, a: Affine, sc: &Scaling) {
+        self.change(art, MaskChange::Transform, a, sc, |n, made| n.transform_scaled(a, sc, made));
+    }
+
+    /// Change `art` by `make`, which does what `change` says for the transform `a`, or take the copy
+    /// that this edit has changed so.
+    pub(crate) fn change(&mut self, art: &mut Arc<Node>, change: MaskChange, a: Affine, sc: &Scaling, make: impl FnOnce(&mut Node, &mut Self)) {
+        let key = self.key(art, change, a, sc);
+        if let Some((_, copy)) = self.made.get(&key) {
+            *art = copy.clone();
             return;
         }
-        // Nothing else can hold a key that is not shared.
-        let shared = (Arc::strong_count(key) > 1).then(|| key.clone());
-        Arc::make_mut(key).transform_scaled(a, sc, self);
+        // Nothing else can hold art that is not shared.
+        let shared = (Arc::strong_count(art) > 1).then(|| art.clone());
+        make(Arc::make_mut(art), self);
         if let Some(original) = shared {
-            self.keys.insert(Arc::as_ptr(&original), (original, key.clone()));
+            self.made.insert(key, (original, art.clone()));
         }
+    }
+
+    /// Move the pattern tiles on the characters in `art`, the art of an opacity mask in the scope
+    /// `scope`, by `make`, which moves them by `m`, or take the copy that this edit has changed so.
+    pub fn move_character_tiles(&mut self, art: &mut Arc<Node>, scope: MaskScope, m: Affine, make: impl FnOnce(&mut Node, &mut Self)) {
+        self.change(art, MaskChange::CharacterTiles(scope), m, &Scaling::default(), make);
+    }
+
+    /// The copy of `art`, the art of an opacity mask drawn through `frame`, that `make` snaps with
+    /// `sc`, or the one that this edit has made: `None` when the snap leaves the art as it is.
+    pub fn snap(
+        &mut self,
+        art: &Arc<Node>,
+        frame: Affine,
+        sc: &Scaling,
+        make: impl FnOnce(&Arc<Node>, &mut Self) -> Option<SnappedArt>,
+    ) -> Option<SnappedArt> {
+        let key = self.key(art, MaskChange::Snap, frame, sc);
+        if let Some((_, made)) = self.snapped.get(&key) {
+            return made.clone();
+        }
+        let made = make(art, self);
+        self.snapped.insert(key, (art.clone(), made.clone()));
+        made
+    }
+
+    /// Change `art`, the art of a linked opacity mask, by `make` as its object, drawn through
+    /// `frame`, snaps by `m`, or take the copy that this edit has changed so.
+    pub fn follow_snap(&mut self, art: &mut Arc<Node>, m: Affine, frame: Affine, sc: &Scaling, make: impl FnOnce(&mut Node, &mut Self)) {
+        self.change(art, MaskChange::Follow(bits(frame)), m, sc, make);
     }
 }
 
@@ -706,6 +842,17 @@ impl Node {
         self.geometric(Some(symbols))
     }
 
+    /// [`Node::geometric_bounds_with`] with each envelope, those in groups, blends and repeats too,
+    /// measured where it draws the art of the symbol instances in it. That can be past the envelope's
+    /// own shape, which [`Node::geometric_bounds_with`] measures. Without such an envelope the two are
+    /// the same.
+    pub fn drawn_geometric_bounds_with(&self, symbols: &SymbolBoxes) -> Option<Rect> {
+        if !crate::live::holds_enveloped_instances(self) {
+            return self.geometric_bounds_with(symbols);
+        }
+        crate::live::geometric_with_drawn_envelopes(self, symbols)
+    }
+
     /// [`Node::geometric_bounds_with`] the symbols of `doc` for art that shows a symbol instance, and
     /// [`Node::geometric_bounds`] for any other art and without a document
     /// ([`crate::Document::symbol_boxes_for`]).
@@ -917,6 +1064,17 @@ impl Node {
         Some(appearance.stroked_bounds(b, || self.stroke_path().unwrap_or_default()))
     }
 
+    /// The visual box of this member of a compound path or compound shape, which paints it with
+    /// `appearance`: a path or compound path along its shape, and another object as its geometric box
+    /// grown by the farthest the paint can reach ([`Appearance::outset`]).
+    pub(crate) fn visual_bounds_painted_by(&self, appearance: &Appearance, symbols: &SymbolBoxes) -> Option<Rect> {
+        if matches!(self.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+            return self.stroked_by(appearance, Some(symbols));
+        }
+        let o = appearance.outset();
+        self.geometric(Some(symbols)).map(|b| b.inflate(o, o))
+    }
+
     /// The geometric box of the region this object clips to as a clipping path. A clip group uses
     /// its clipping path's box. A group that clips by its members' overlap, or a group or layer
     /// that holds one ([`Node::holds_clip_overlap`]), uses the measured region when available
@@ -1062,12 +1220,18 @@ impl Node {
     /// `scaling` says what else scales by the transform's mean scale (a bool: stroke weights
     /// only, see [`Scaling`]).
     pub fn transform(&mut self, a: Affine, scaling: impl Into<Scaling>) {
+        self.transform_with(a, scaling, &mut TransformedMasks::default());
+    }
+
+    /// [`Self::transform`] for one object of an edit that transforms several: `masks` is for all of
+    /// them, and those that share an opacity mask and take the same transform go on sharing it.
+    pub fn transform_with(&mut self, a: Affine, scaling: impl Into<Scaling>, masks: &mut TransformedMasks) {
         let sc = scaling.into();
         if sc.start_corner_axes {
             // Keys that the blends in this node draw turned.
             self.start_corner_axes(Affine::IDENTITY, Some((a, sc.repeater_extent)));
         }
-        self.transform_scaled(a, &sc, &mut PlacedSources::default());
+        self.transform_scaled(a, &sc, masks);
     }
 
     /// Keep the Global Edit grid frame with an affine geometry change.
@@ -1169,7 +1333,7 @@ impl Node {
     /// Transform blend keys and spine, keeping stored contour winding consistent with reflections.
     /// The source keys go first: they hold the source keys of the blends inside the live keys, which
     /// then take the transformed ones from `placed`.
-    fn transform_blend(children: &mut [Arc<Node>], spec: &mut crate::BlendSpec, a: Affine, sc: &Scaling, placed: &mut PlacedSources) {
+    fn transform_blend(children: &mut [Arc<Node>], spec: &mut crate::BlendSpec, a: Affine, sc: &Scaling, placed: &mut TransformedMasks) {
         let in_sources = std::mem::replace(&mut placed.in_sources, true);
         for c in &mut spec.plate_source_keys {
             placed.transform(c, a, sc);
@@ -1213,8 +1377,8 @@ impl Node {
 
     /// Transform geometry and paint, including type path paint, with the requested scaling policy.
     /// A graph scales its art and masks whole, the Repeaters in them included.
-    /// `placed` has the plate source keys this transform has reached so far.
-    fn transform_scaled(&mut self, a: Affine, sc: &Scaling, placed: &mut PlacedSources) {
+    /// `placed` has the shared mask art and the plate source keys this transform has reached so far.
+    pub(crate) fn transform_scaled(&mut self, a: Affine, sc: &Scaling, placed: &mut TransformedMasks) {
         #[cfg(test)]
         super::NODES_TRANSFORMED.with(|c| c.set(c.get() + 1));
         let whole = sc.with_repeaters_whole();
@@ -1321,7 +1485,7 @@ impl Node {
                 m.transform(a);
                 self.transform_mesh_grid(a);
             }
-            NodeKind::Repeat(r) => r.transform(a, *sc),
+            NodeKind::Repeat(r) => r.transform_scaled(a, sc, placed),
             // A ruler guide stays where it is when the art around it (its layer) is transformed:
             // the guide commands move it.
             NodeKind::RulerGuide { .. } => {}
@@ -1337,11 +1501,11 @@ impl Node {
         if let Some(m) = self.extras_if_any().and_then(|e| e.mask.as_mut())
             && m.linked
         {
-            Arc::make_mut(&mut m.art).transform_scaled(a, sc, placed);
+            placed.transform(&mut m.art, a, sc);
         }
         if self.extras().graph.is_some() {
             for c in self.children_mut().into_iter().flatten() {
-                crate::pattern::place_design_masks(Arc::make_mut(c), a, *sc);
+                crate::pattern::place_design_masks(Arc::make_mut(c), a, sc, placed);
             }
         }
         // The area where an Intertwine member is drawn over the others moves with it, and so do a

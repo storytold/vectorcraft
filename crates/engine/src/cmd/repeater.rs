@@ -269,11 +269,21 @@ struct BackdropSampler<'a> {
     inputs: Option<(RenderInputs, &'a Document)>,
     /// The document before the edit.
     before: Option<&'a Document>,
+    /// The art of the opacity masks refreshed so far ([`refreshed_mask`]), by the art now and before the edit.
+    masks: HashMap<(*const Node, Option<*const Node>), RefreshedMask>,
+}
+
+/// The art of an opacity mask now and before the edit, kept so that no other art gets their addresses, and
+/// what refreshing it made: `None` when nothing in it changed.
+struct RefreshedMask {
+    _art: Arc<Node>,
+    _old: Option<Arc<Node>>,
+    refreshed: Option<Arc<Node>>,
 }
 
 impl<'a> BackdropSampler<'a> {
     fn new(source: &'a Document) -> Self {
-        Self { source, isolated: None, brushes: None, inputs: None, before: None }
+        Self { source, isolated: None, brushes: None, inputs: None, before: None, masks: HashMap::new() }
     }
 
     /// Whether Repeater `id` had `boundary` before the edit, wherever in the document it was.
@@ -646,7 +656,9 @@ pub(crate) fn stored_art_has_wrap(doc: &Document) -> bool {
 /// Inline measurement updates placed text children without resolving the text that wraps
 /// around them. Return whether stored art changed and whether resolving its wrap changed any
 /// more art, so another inline measurement is needed only after a layout actually changes.
+/// An opacity mask that objects share is resolved once, and its work is counted once.
 pub(crate) fn refresh_stored_inline_wrap(before: &Document, doc: &mut Document, wrap: &mut WrapRefreshBudget) -> Result<(bool, bool)> {
+    let mut masks = WrappedMasks::default();
     let mut stored_changed = false;
     let mut layout_changed = false;
     let roots = doc
@@ -657,8 +669,7 @@ pub(crate) fn refresh_stored_inline_wrap(before: &Document, doc: &mut Document, 
         .chain(doc.mounted_art.iter_mut().map(|(art, _)| art));
     for (old, art) in definition_roots(before).zip(roots) {
         if !Arc::ptr_eq(old, art) {
-            let masks = refresh_inline_mask_wrap(old, art, wrap)?.unwrap_or_else(|| art.clone());
-            let resolved = refresh_changed_stored_wrap(old, masks, wrap)?;
+            let resolved = masks.resolved(old, art, wrap)?;
             layout_changed |= !Arc::ptr_eq(art, &resolved);
             *art = resolved;
             stored_changed = true;
@@ -667,22 +678,14 @@ pub(crate) fn refresh_stored_inline_wrap(before: &Document, doc: &mut Document, 
     let patterns = doc.patterns.iter_mut().chain(doc.pattern_edit.iter_mut().filter_map(|edit| edit.original.as_mut()));
     for (old, tile) in stored_patterns(before).zip(patterns) {
         if old.art.iter().zip(&tile.art).any(|(a, b)| !Arc::ptr_eq(a, b)) {
-            for (old, art) in old.art.iter().zip(&mut tile.art) {
-                if let Some(updated) = refresh_inline_mask_wrap(old, art, wrap)? {
-                    *art = updated;
-                    layout_changed = true;
-                }
-            }
-            if !vectorcraft_doc::text::same_wrap_inputs(&old.art, &tile.art) {
-                let resolved = resolve_tile_wrap(tile.art.clone(), wrap)?;
-                layout_changed |= tile.art.iter().zip(&resolved).any(|(a, b)| !Arc::ptr_eq(a, b));
-                tile.art = resolved;
-            }
+            let resolved = masks.resolved_tile(&old.art, &tile.art, wrap)?;
+            layout_changed |= tile.art.iter().zip(&resolved).any(|(a, b)| !Arc::ptr_eq(a, b));
+            tile.art = resolved;
             stored_changed = true;
         }
     }
     for (old, layer) in before.layers.iter().zip(&mut doc.layers) {
-        if let Some(updated) = refresh_inline_mask_wrap(old, layer, wrap)? {
+        if let Some(updated) = masks.refresh(old, layer, wrap)? {
             *layer = updated;
             stored_changed = true;
             layout_changed = true;
@@ -691,36 +694,80 @@ pub(crate) fn refresh_stored_inline_wrap(before: &Document, doc: &mut Document, 
     Ok((stored_changed, layout_changed))
 }
 
-// The inline pass only updates and clones art. Positions and IDs of the stack members stay fixed.
-fn refresh_inline_mask_wrap(old: &Arc<Node>, art: &Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Option<Arc<Node>>> {
-    if Arc::ptr_eq(old, art) {
-        return Ok(None);
+/// The art of the opacity masks whose Text Wrap one pass has resolved, by the art before the change and
+/// after it. Both are kept here, so that no other art gets their addresses.
+#[derive(Default)]
+pub(crate) struct WrappedMasks(HashMap<(*const Node, *const Node), WrappedMask>);
+
+/// The art of a mask before the change, after it, and with its wrap resolved.
+struct WrappedMask {
+    _old: Arc<Node>,
+    _art: Arc<Node>,
+    resolved: Arc<Node>,
+}
+
+impl WrappedMasks {
+    /// `art`, the art of a symbol or graph design or of a mask, which is `old` with the inline graphics in it
+    /// sized again, with Text Wrap resolved in it and in its opacity masks where that changed a wrap object
+    /// or area type.
+    pub(crate) fn resolved(&mut self, old: &Arc<Node>, art: &Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Arc<Node>> {
+        let masks = self.refresh(old, art, wrap)?.unwrap_or_else(|| art.clone());
+        refresh_changed_stored_wrap(old, masks, wrap)
     }
-    let mut updated = None;
-    if let Some(old) = old.extras().mask.as_ref()
-        && let Some(mask) = art.extras().mask.as_ref()
-        && !Arc::ptr_eq(&old.art, &mask.art)
-    {
-        let masks = refresh_inline_mask_wrap(&old.art, &mask.art, wrap)?.unwrap_or_else(|| mask.art.clone());
-        let resolved = refresh_changed_stored_wrap(&old.art, masks, wrap)?;
-        if !Arc::ptr_eq(&resolved, &mask.art) {
-            let mut root = (**art).clone();
-            if let Some(mask) = root.extras_mut().mask.as_mut() {
-                mask.art = resolved;
+
+    /// [`Self::resolved`] for the art of a pattern tile, whose objects wrap one another.
+    pub(crate) fn resolved_tile(&mut self, old: &[Arc<Node>], art: &[Arc<Node>], wrap: &mut WrapRefreshBudget) -> Result<Vec<Arc<Node>>> {
+        let mut now = art.to_vec();
+        for (old, art) in old.iter().zip(&mut now) {
+            if let Some(updated) = self.refresh(old, art, wrap)? {
+                *art = updated;
             }
-            updated = Some(root);
         }
+        if vectorcraft_doc::text::same_wrap_inputs(old, &now) { Ok(now) } else { resolve_tile_wrap(now, wrap) }
     }
-    if let (Some(old), Some(children)) = (old.children(), art.children()) {
-        for (i, (old, child)) in old.iter().zip(children).enumerate() {
-            if let Some(child) = refresh_inline_mask_wrap(old, child, wrap)?
-                && let Some(children) = updated.get_or_insert_with(|| (**art).clone()).children_mut()
-            {
-                children[i] = child;
+
+    /// [`Self::resolved`] of the art of an opacity mask, resolved once for all the objects that share it.
+    fn mask(&mut self, old: &Arc<Node>, art: &Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Arc<Node>> {
+        let key = (Arc::as_ptr(old), Arc::as_ptr(art));
+        if let Some(known) = self.0.get(&key) {
+            return Ok(known.resolved.clone());
+        }
+        let resolved = self.resolved(old, art, wrap)?;
+        self.0.insert(key, WrappedMask { _old: old.clone(), _art: art.clone(), resolved: resolved.clone() });
+        Ok(resolved)
+    }
+
+    /// `art`, which was `old`, with the wrap in its opacity masks resolved; `None` when that changes nothing.
+    /// The inline pass only updates and clones art, so the positions and ids of the stack members stay fixed.
+    fn refresh(&mut self, old: &Arc<Node>, art: &Arc<Node>, wrap: &mut WrapRefreshBudget) -> Result<Option<Arc<Node>>> {
+        if Arc::ptr_eq(old, art) {
+            return Ok(None);
+        }
+        let mut updated = None;
+        if let Some(old) = old.extras().mask.as_ref()
+            && let Some(mask) = art.extras().mask.as_ref()
+            && !Arc::ptr_eq(&old.art, &mask.art)
+        {
+            let resolved = self.mask(&old.art, &mask.art, wrap)?;
+            if !Arc::ptr_eq(&resolved, &mask.art) {
+                let mut root = (**art).clone();
+                if let Some(mask) = root.extras_mut().mask.as_mut() {
+                    mask.art = resolved;
+                }
+                updated = Some(root);
             }
         }
+        if let (Some(old), Some(children)) = (old.children(), art.children()) {
+            for (i, (old, child)) in old.iter().zip(children).enumerate() {
+                if let Some(child) = self.refresh(old, child, wrap)?
+                    && let Some(children) = updated.get_or_insert_with(|| (**art).clone()).children_mut()
+                {
+                    children[i] = child;
+                }
+            }
+        }
+        Ok(updated.map(Arc::new))
     }
-    Ok(updated.map(Arc::new))
 }
 
 /// Resolve Text Wrap in stored art `art`, `before` with some of its objects changed. The art stays as
@@ -946,6 +993,28 @@ fn with_boundary_region(mut n: Node, region: Option<Box<(PathData, FillRule)>>) 
     n
 }
 
+/// [`refreshed_backdrop`] of `art`, the art of an opacity mask, with its Text Wrap resolved. The objects of one pass
+/// that share a mask go on sharing it, and its work is done and counted once.
+fn refreshed_mask(
+    sampler: &mut BackdropSampler<'_>,
+    art: &Arc<Node>,
+    old: Option<&Arc<Node>>,
+    changes: BackdropChanges,
+    placed: &HashSet<NodeId>,
+    wrap: &mut WrapRefreshBudget,
+) -> Result<Option<Arc<Node>>> {
+    let key = (Arc::as_ptr(art), old.map(Arc::as_ptr));
+    if let Some(known) = sampler.masks.get(&key) {
+        return Ok(known.refreshed.clone());
+    }
+    let refreshed = match refreshed_backdrop(sampler, art, old, changes, placed, wrap)? {
+        Some(new) => Some(refresh_stored_wrap(new, wrap)?),
+        None => None,
+    };
+    sampler.masks.insert(key, RefreshedMask { _art: art.clone(), _old: old.cloned(), refreshed: refreshed.clone() });
+    Ok(refreshed)
+}
+
 /// Rebuild only branches that need a new sample, outline or region, including artwork stored in opacity masks. An edit
 /// of a boundary is refused when there isn't enough memory for the inks of a CMYK image to sample, so
 /// that the copies don't keep the colors of the earlier boundary. A Repeater whose boundary the edit
@@ -1028,10 +1097,10 @@ fn refreshed_backdrop(
         }
     }
     if let Some(mask) = &root.extras().mask
-        && let Some(art) = refreshed_backdrop(sampler, &mask.art, old.and_then(|n| n.extras().mask.as_ref()).map(|m| &m.art), changes, placed, wrap)?
+        && let Some(art) = refreshed_mask(sampler, &mask.art, old.and_then(|n| n.extras().mask.as_ref()).map(|m| &m.art), changes, placed, wrap)?
         && let Some(mask) = result.get_or_insert_with(|| (**root).clone()).extras_mut().mask.as_mut()
     {
-        mask.art = refresh_stored_wrap(art, wrap)?;
+        mask.art = art;
     }
     if let Some(children) = root.children() {
         let before = old.and_then(|n| n.children()).map_or(&[][..], Vec::as_slice);

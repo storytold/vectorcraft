@@ -9,8 +9,8 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::{
-    Appearance, AppearanceItem, AreaFit, Document, Justify, Node, NodeId, NodeKind, PerspectiveAttachment, RubyAlign, RubyPosition, RubySpan,
-    TextObject,
+    Appearance, AppearanceItem, AreaFit, ChangedMasks, Document, Justify, Node, NodeId, NodeKind, PerspectiveAttachment, RubyAlign, RubyPosition,
+    RubySpan, TextObject,
 };
 use vectorcraft_flatten::own_paint::{PaintScope, outlines_add_shapes};
 
@@ -26,7 +26,7 @@ use super::{
     CommandSpec, EngineError, Result, Session, bad, cmd, color_value, f64_req, has_doc, has_selection, in_range, index, index_opt, number_or,
     object_param, ok, param_in, switch_or, targets, text_param,
 };
-use crate::session::{each_text_in, each_text_where, has_text_where};
+use crate::session::{each_text_in, each_text_in_trees, each_text_where, each_text_with, has_text_where};
 
 pub fn specs() -> Vec<CommandSpec> {
     vec![
@@ -393,9 +393,10 @@ pub(crate) fn refresh_bounds_of(d: &mut Document, ids: &[NodeId]) {
     let paths = d.index_paths(ids.iter().copied());
     let holds = |id: &&NodeId| paths.get(*id).and_then(|p| d.node_at(p)).is_some_and(|n| has_text_where(n, &mut unmeasured));
     let holders: Vec<NodeId> = ids.iter().filter(holds).copied().collect();
+    let mut masks = ChangedMasks::default();
     for id in holders {
         if let Some(n) = d.node_mut(id) {
-            each_text_in(n, &mut unmeasured, &mut refresh_bounds);
+            each_text_in(n, &mut masks, &mut unmeasured, &mut refresh_bounds);
         }
     }
 }
@@ -409,11 +410,20 @@ fn unmeasured(t: &TextObject) -> bool {
 /// design's, or an object of a pattern tile, opacity-mask art included) that lacks the layout
 /// caches is laid out, its inline graphics at the sizes the symbols of `d` give them.
 pub(crate) fn refresh_bounds_in(d: &Document, art: &mut Arc<Node>) {
-    let mut lay = |t: &mut TextObject| {
+    each_text_where(art, &mut unmeasured, &mut lay_out_in(d));
+}
+
+/// [`refresh_bounds_in`] for one tree of a pass over several, with `masks` for all of them.
+pub(crate) fn refresh_bounds_in_with(d: &Document, art: &mut Arc<Node>, masks: &mut ChangedMasks) {
+    each_text_with(art, masks, &mut unmeasured, &mut lay_out_in(d));
+}
+
+/// Lays out type with its inline graphics at the sizes the symbols of `d` give them.
+fn lay_out_in(d: &Document) -> impl FnMut(&mut TextObject) {
+    move |t: &mut TextObject| {
         d.resolve_text_inline(t);
         refresh_bounds(t);
-    };
-    each_text_where(art, &mut unmeasured, &mut lay);
+    }
 }
 
 /// Lay out the type in the trees that `trees` runs its closure on, of `d` or drawn with its
@@ -422,8 +432,9 @@ pub(crate) fn refresh_bounds_in(d: &Document, art: &mut Arc<Node>) {
 /// that size and lays the type out ([`super::inline::refresh`]).
 pub(crate) fn refresh_bounds_but_inline(d: &mut Document, mut trees: impl FnMut(&mut Document, &mut dyn FnMut(&mut Arc<Node>))) {
     let mut names = std::collections::BTreeSet::new();
+    let mut masks = ChangedMasks::default();
     trees(d, &mut |art| {
-        each_text_where(art, &mut |t| unmeasured(t) && t.runs.iter().all(|r| r.inline.is_none()), &mut refresh_bounds);
+        each_text_with(art, &mut masks, &mut |t| unmeasured(t) && t.runs.iter().all(|r| r.inline.is_none()), &mut refresh_bounds);
         let mut note = |t: &TextObject| {
             if unmeasured(t) {
                 names.extend(t.runs.iter().filter_map(|r| r.inline.as_ref()).map(|i| i.symbol.clone()));
@@ -438,7 +449,8 @@ pub(crate) fn refresh_bounds_but_inline(d: &mut Document, mut trees: impl FnMut(
     let sizes = d.inline_art_bounds_for(names.iter().map(String::as_str));
     let sizes: std::collections::HashMap<String, _> = names.into_iter().zip(sizes).collect();
     let sized = |t: &TextObject| t.runs.iter().filter_map(|r| r.inline.as_ref()).all(|i| sizes.get(&i.symbol) == Some(&i.bounds));
-    trees(d, &mut |art| each_text_where(art, &mut |t| unmeasured(t) && sized(t), &mut refresh_bounds));
+    let mut masks = ChangedMasks::default();
+    trees(d, &mut |art| each_text_with(art, &mut masks, &mut |t| unmeasured(t) && sized(t), &mut refresh_bounds));
 }
 
 /// Whether Block sizes the lines of `t`.
@@ -462,7 +474,7 @@ where
 {
     let changed = |art: &[Arc<Node>], pick: &mut dyn FnMut(&TextObject) -> bool, act: &mut dyn FnMut(&mut TextObject)| {
         let mut art = art.to_vec();
-        art.iter_mut().for_each(|n| each_text_where(n, pick, act));
+        each_text_in_trees(&mut art, pick, act);
         art
     };
     let mut waits = |t: &TextObject| unmeasured(t) && (fits_itself(t) || !t.paras.is_empty());
@@ -1801,6 +1813,30 @@ impl TextRange {
     }
 }
 
+/// The type objects among `ids` whose whole text `range` takes (None: each of them). A graph keeps a
+/// change of a label's characters for its kind of label only when the change takes all of them.
+pub(super) fn taken_whole(range: Option<TextRange>, d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    let whole = |id: &NodeId| {
+        let (Some(r), Some(NodeKind::Text(t))) = (range, d.node(*id).map(|n| &n.kind)) else { return range.is_none() };
+        let len = vectorcraft_text::edit::runs_len(&t.runs);
+        len > 0 && r.bytes(t) == (0, len)
+    };
+    ids.iter().copied().filter(whole).collect()
+}
+
+/// The graph labels among `ids` by the stroke weight they show, 1 pt for those without one. A kind of
+/// label that keeps no weight takes it with a new stroke: the graph draws its labels again without
+/// their own scale.
+fn by_stroke_weight(d: &Document, ids: &[NodeId]) -> Vec<(f64, Vec<NodeId>)> {
+    let labels = super::graph::graph_labels_among(d, ids);
+    let mut groups: std::collections::BTreeMap<u64, Vec<NodeId>> = Default::default();
+    for id in ids.iter().copied().filter(|id| labels.contains(id)) {
+        let weight = super::textedit::shown_stroke_weight(d, id).filter(|w| *w > 0.0).unwrap_or(1.0);
+        groups.entry(weight.to_bits()).or_default().push(id);
+    }
+    groups.into_iter().map(|(weight, ids)| (f64::from_bits(weight), ids)).collect()
+}
+
 /// Paragraphs of `t` an optional range touches (None: every paragraph).
 pub(crate) fn para_span(range: Option<TextRange>, t: &TextObject) -> Option<std::ops::Range<usize>> {
     range.map(|r| r.paras(t))
@@ -1943,6 +1979,7 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
     let mut taken = super::textedit::FamilyTaken::default();
     // Attributes the characters already have are no undo step.
     edit_if_nodes_changed(s, "Character", &ids, |d| {
+        let mut protected = HashSet::new();
         for id in &ids {
             let Some(NodeKind::Text(t)) = d.node_mut(*id).map(|n| &mut n.kind) else { continue };
             let size = size.map(|v| local_type_value(t, v, (0.1, 1296.0), false, C)).transpose()?;
@@ -1984,6 +2021,9 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
             if let Some(before) = before {
                 let kept = if protect { super::textedit::protect_missing_glyphs(&before, t) } else { Vec::new() };
                 taken.add(&before.runs, t, &kept);
+                if !kept.is_empty() {
+                    protected.insert(*id);
+                }
                 // All the text: every run, the one run of empty text included. Characters that kept their font aren't the
                 // command's.
                 let styled = match range {
@@ -2016,9 +2056,13 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
         // Graph labels keep a change made to all of their text through the graph being drawn again (sizes as given,
         // not in a scaled label's own units).
         let mut labels_changed = false;
-        if range.is_none() {
-            let gives_character = font.is_some()
-                || style.is_some()
+        let whole = taken_whole(range, d, &ids);
+        // Labels with characters that kept their font leave the font of their kind alone.
+        let (own_font, whole): (Vec<NodeId>, Vec<NodeId>) = whole.into_iter().partition(|id| protected.contains(id));
+        let new_stroke = stroke.as_ref().is_some_and(|f| !f.is_none());
+        for (labels, takes_font) in [(own_font, false), (whole, true)] {
+            let groups = if new_stroke { by_stroke_weight(d, &labels) } else { vec![(1.0, labels)] };
+            let gives_character = (takes_font && (font.is_some() || style.is_some()))
                 || size.is_some()
                 || leading.is_some()
                 || tracking.is_some()
@@ -2027,13 +2071,15 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
                 || !stroke_weight.is_empty()
                 || features.is_some()
                 || feature_changes.as_ref().is_some_and(|c| !c.is_empty());
-            let change = |st: &mut vectorcraft_doc::CharStyle| {
-                change_font(st, font.as_deref(), style.as_deref());
+            let change = |weight: &f64, st: &mut vectorcraft_doc::CharStyle| {
+                if takes_font {
+                    change_font(st, font.as_deref(), style.as_deref());
+                }
                 if let Some(v) = size {
                     st.size = v.clamp(0.1, 1296.0);
                 }
                 if let Some(l) = leading {
-                    st.leading = l;
+                    st.leading = l.map(|l| l.clamp(0.1, 5000.0));
                 }
                 if let Some(v) = tracking {
                     st.tracking = v;
@@ -2042,8 +2088,8 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
                     st.fill = f.clone();
                 }
                 if let Some(f) = &stroke {
-                    if !f.is_none() {
-                        super::gradient::run_stroke_weight(st);
+                    if !f.is_none() && st.stroke_width == 0.0 {
+                        st.stroke_width = *weight;
                     }
                     st.stroke = f.clone();
                 }
@@ -2058,11 +2104,7 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             };
             // A command that gives character attributes keeps the style even when they equal the labels' own.
-            labels_changed = if gives_character {
-                super::graph::capture_label_styles_given(d, &ids, &change)
-            } else {
-                super::graph::capture_label_styles(d, &ids, &change)
-            };
+            labels_changed |= super::graph::capture_label_styles_by(d, &groups, !gives_character, &change);
         }
         Ok(((), labels_changed))
     })?;

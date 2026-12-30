@@ -4502,7 +4502,9 @@ pub fn keep_knockout_element(n: &Node, knocked_out: bool, apart: &mut Node) {
         return;
     }
     apart.knockout = Knockout::Off;
-    if let Some(inner) = apart.children_mut().into_iter().flatten().find(|c| c.id == n.id && c.clips()) {
+    if let Some(at) = crate::reshape::painted_clip_inner_at(apart)
+        && let Some(inner) = apart.children_mut().and_then(|parts| parts.get_mut(at))
+    {
         Arc::make_mut(inner).knockout = Knockout::On;
     }
 }
@@ -4681,8 +4683,12 @@ fn fresh_ids_in(
         renamed(old, n.id);
     }
     // The pieces of a member's own effects have ids of their own from here on, in masks too.
+    let own_id = n.id != NodeId(0);
     if let Some(extras) = n.extras_if_any() {
         (extras.drawn_object, extras.drawn_instance) = (false, false);
+        if own_id {
+            (extras.clip_apart, extras.solid_art) = (false, false);
+        }
         if let Some(mask) = extras.mask.as_mut() {
             rename_mask_pieces(d, mask, renamed);
         }
@@ -5094,7 +5100,8 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
         crate::group::members_as_drawn(Some(d), &mut m);
         drop(total);
         drop(later);
-        reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, Some(d)).hide_skipped(&mut m.appearance.effects);
+        let members = crate::reshape::ArtOf::MEMBERS;
+        reshape_leaves_carrying(&mut m, &fx, &n.appearance.effects, members, Some(d)).hide_skipped(&mut m.appearance.effects);
         m.appearance.effects = crate::raster::without_geometry(&m.appearance.effects, n.id.0);
         m.appearance.effects.retain(|e| !is_pathfinder(&e.id) && e.id != crate::CROP_MARKS);
         m.appearance.items.clear();

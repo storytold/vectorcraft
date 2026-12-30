@@ -1019,8 +1019,8 @@ fn a_groups_own_contour_fill_is_measured_where_it_paints() {
 
 #[test]
 fn a_clip_group_is_measured_where_its_clipping_paths_stroke_paints() {
-    // A 200 pt square clipped by a 100 pt square at (100, 100) with Offset Path 20. The clipped art
-    // is clipped by the square without the offset, so the group is measured by that square.
+    // A 200 pt square clipped by a 100 pt square at (100, 100) with Offset Path 20. The offset shape
+    // clips the art, so the group is measured by it.
     let mut s = session();
     let content = NodeId(run(&mut s, "shape.rectangle", json!({"x": 50, "y": 50, "width": 200, "height": 200}))["id"].as_u64().unwrap());
     let path = NodeId(run(&mut s, "shape.rectangle", json!({"x": 100, "y": 100, "width": 100, "height": 100}))["id"].as_u64().unwrap());
@@ -1029,7 +1029,8 @@ fn a_clip_group_is_measured_where_its_clipping_paths_stroke_paints() {
     run(&mut s, "effect.apply", json!({"effect": "path.offsetPath", "params": {"offset": 20}, "ids": [path.0], "item": null}));
     preview(&mut s, true);
     let square = Rect::new(100.0, 100.0, 200.0, 200.0);
-    assert!(near(s.transform_bounds(&[clip]).unwrap(), square, 1e-6), "{:?}", s.transform_bounds(&[clip]));
+    let offset = Rect::new(80.0, 80.0, 220.0, 220.0);
+    assert!(near(s.transform_bounds(&[clip]).unwrap(), offset, 1e-6), "{:?}", s.transform_bounds(&[clip]));
     // A 4 pt stroke on the clipping path paints along the offset shape, over the clipped art, from
     // 78 to 222.
     run(&mut s, "paint.setStroke", json!({"ids": [path.0], "color": "#000000"}));

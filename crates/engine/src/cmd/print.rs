@@ -1111,7 +1111,8 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     // Raster effects print as images at the document's raster effects resolution.
     let flatten = || super::rasterfx::flatten_raster_effects_noting(warning_art, Some(&set));
     let separations = set.output.mode == vectorcraft_pdf::OutputMode::Separations;
-    let (flat, lost) = if separations { vectorcraft_render::effects::keeping_spot_blends(flatten) } else { flatten() };
+    let (flat, mut lost) = if separations { vectorcraft_render::effects::keeping_spot_blends(flatten) } else { flatten() };
+    keep_spot_ink_notes(&mut lost, warning_art, &set, (!postscript).then_some(colors), bitmap);
     let flattened = vectorcraft_render::rasterize_band_fallbacks();
     let contours = [contours, super::rasterfx::contour_counts()];
     let doc = flat.as_ref().unwrap_or(warning_art);
@@ -1177,7 +1178,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         warnings.extend(r.warnings.into_iter().filter(|w| !prepared_losses.contains(w) && !color_notes.contains(w)));
         warnings.extend(printed_strokes_warning(warning_art, &printed_areas, uncut_before));
         warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened, bitmap));
-        warnings.extend(printed_blend_warning(doc, &printed_areas, &lost, bitmap));
+        warnings.extend(printed_image_warnings(doc, &printed_areas, &lost, bitmap));
         note_printed_contours(warning_art, &printed_areas, &contours, bitmap, &mut warnings);
         super::rasterfx::note_left_out(printed_left_out(warning_art, &printed_areas, left_out, bitmap), &mut warnings);
         warnings.extend(typed);
@@ -1270,7 +1271,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     warnings.extend(transparency_flattened.then(|| TRANSPARENCY_FLATTENED.to_owned()));
     warnings.extend(printed_strokes_warning(warning_art, &areas, uncut_before));
     warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened, bitmap));
-    warnings.extend(printed_blend_warning(doc, &areas, &lost, bitmap));
+    warnings.extend(printed_image_warnings(doc, &areas, &lost, bitmap));
     note_printed_contours(warning_art, &areas, &contours, bitmap, &mut warnings);
     for w in prepared_losses.iter().chain(&color_notes).chain(&plan.warnings).chain(&out.warnings) {
         if !warnings.contains(w) {
@@ -1356,14 +1357,31 @@ fn printed_band_warning(art: &Document, areas: &[Rect], before: u64, flattened: 
     super::rasterfx::rasterize_band_warning(before).filter(|_| printed).map(str::to_owned)
 }
 
-/// The warning of a print job for the images of raster effects that lose a blend mode, those `lost`
-/// lists, when `art` over the printed `areas` shows one of them. `art` is the document whose raster
-/// effects are images.
-fn printed_blend_warning(art: &Document, areas: &[Rect], lost: &LostImages, bitmap: bool) -> Option<String> {
+/// Forget the images that mix a stain by the amounts of each ink when the job prints every spot ink of
+/// `doc` in process colors: a page printed as a bitmap, or one that `colors` converts to sRGB. PostScript
+/// has no `colors`. Separations leave the inks that they convert out of those notes.
+fn keep_spot_ink_notes(lost: &mut LostImages, doc: &Document, set: &PrintSettings, colors: Option<DocumentColors>, bitmap: bool) {
+    let composite = set.output.mode == vectorcraft_pdf::OutputMode::Composite;
+    if bitmap || (composite && !vectorcraft_pdf::spots_printed_as_process(doc, set, colors).is_empty()) {
+        lost.inks_mixed.clear();
+    }
+}
+
+/// The warnings of a print job for the images of raster effects that lose a blend mode and for those that
+/// mix a stain by the amounts of each ink, as `lost` lists them, when `art` over the printed `areas`
+/// shows one of them. `art` is the document whose raster effects are images.
+fn printed_image_warnings(art: &Document, areas: &[Rect], lost: &LostImages, bitmap: bool) -> Vec<String> {
     use super::fileio::{HiddenArtwork, writes_blend_loss};
+    use super::rasterfx::{BLENDS_LOST, INKS_MIXED, writes_ink_mix};
     // No area means that no artwork was printed.
-    let printed = !areas.is_empty() && writes_blend_loss(art, &shown_areas(areas, bitmap), HiddenArtwork::Omitted, &lost.blends_lost);
-    printed.then(|| super::rasterfx::BLENDS_LOST.to_owned())
+    if areas.is_empty() {
+        return vec![];
+    }
+    let shown = shown_areas(areas, bitmap);
+    let blends_lost = writes_blend_loss(art, &shown, HiddenArtwork::Omitted, &lost.blends_lost);
+    let inks_mixed = writes_ink_mix(art, &shown, HiddenArtwork::Omitted, &lost.inks_mixed);
+    let noted = [(blends_lost, BLENDS_LOST), (inks_mixed, INKS_MIXED)];
+    noted.into_iter().filter(|(printed, _)| *printed).map(|(_, warning)| warning.to_owned()).collect()
 }
 
 /// The areas whose objects print: vector pages write objects within 1 pt of theirs.

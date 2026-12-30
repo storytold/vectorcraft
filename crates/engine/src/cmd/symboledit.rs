@@ -17,7 +17,9 @@ use std::sync::Arc;
 use craft_geom::{Affine, Point};
 use serde_json::{Value, json};
 use vectorcraft_doc::symbol_overrides::SymbolOverride;
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection, SymbolEdit, SymbolRegistration, TextKind, TextObject, TypeFragment};
+use vectorcraft_doc::{
+    Document, Node, NodeId, NodeKind, Selection, SymbolEdit, SymbolRegistration, TextKind, TextObject, TransformedMasks, TypeFragment,
+};
 
 use super::brushsym::{fit_parts, natural_size, place_xf};
 use super::{EngineError, Result, Session, bad, number_or, object_param, ok};
@@ -807,6 +809,8 @@ fn reflow_definition_threads(doc: &Document, art: &Arc<Node>) -> Option<Arc<Node
             continue;
         };
         let targets: Vec<_> = ids.iter().map(|id| stored[id]).collect();
+        // A frame of the definition has the text space of its copy on the editing layer.
+        let spaces: Vec<_> = source.iter().map(|t| t.xf).collect();
         // Fonts the file carries that the editing layer's frames keep measure and draw the definition's.
         let (fitted, fonts) = super::fileio::fit_in_edited_fonts(doc, &source, |fonts| {
             let mut runs = vectorcraft_text::thread::story(&source);
@@ -821,7 +825,7 @@ fn reflow_definition_threads(doc: &Document, art: &Arc<Node>) -> Option<Arc<Node
             };
             ids.iter()
                 .zip(&targets)
-                .zip(super::threads::with_own_runs(super::threads::fitted_slices(&targets, &fragment, &source), own))
+                .zip(super::threads::with_own_runs(super::threads::fitted_slices(&targets, &fragment, &source, (&source, &spaces)), own))
                 .filter_map(|((id, t), (part, lead))| Some((*id, super::threads::fitted_frame(t, part, lead, t.optical_margin, t.vertical)?)))
                 .collect()
         });
@@ -939,11 +943,12 @@ pub(super) fn write_back(before: &Document, d: &mut Document, wrap: &mut super::
         return Err(EngineError::Other("a symbol can't hold an instance of itself".into()));
     }
     let inv = se.xf.inverse();
+    let mut masks = TransformedMasks::default();
     let parts: Vec<Arc<Node>> = art
         .iter()
         .map(|n| {
             let mut n = (**n).clone();
-            n.transform(inv, false);
+            n.transform_with(inv, false, &mut masks);
             Arc::new(n)
         })
         .collect();
@@ -973,7 +978,7 @@ pub(super) fn write_back(before: &Document, d: &mut Document, wrap: &mut super::
         let snapped: Vec<Arc<Node>> = if group { stored.children().map(|c| c.to_vec()).unwrap_or_default() } else { vec![stored.clone()] };
         let mut snapped = snapped.into_iter().map(|n| {
             let mut n = (*n).clone();
-            n.transform(se.xf, false);
+            n.transform_with(se.xf, false, &mut masks);
             Arc::new(n)
         });
         if let Some(ch) = d.node_mut(se.layer).and_then(Node::children_mut) {

@@ -1816,6 +1816,7 @@ fn artboard_set(s: &mut Session, p: &Value) -> Result<Value> {
         Some((e.transform?, art_scaling(e.fit)))
     };
     s.edit_with_mesh_effect("Artboard Options", super::globaledit::MeshEffect::Transform(&transform_mesh), |d, _| {
+        let mut masks = vectorcraft_doc::TransformedMasks::default();
         for e in &edits {
             let a = d.artboards.get_mut(e.index).ok_or_else(|| EngineError::Other("no such artboard".into()))?;
             a.rect = e.now;
@@ -1850,8 +1851,8 @@ fn artboard_set(s: &mut Session, p: &Value) -> Result<Value> {
                 d.map_artboard_guides(id, xf);
                 for id in &e.art {
                     if let Some(n) = d.node_mut(*id) {
-                        n.transform(xf, sc);
-                        super::object::keep_pixel_aligned(n, sc);
+                        n.transform_with(xf, sc, &mut masks);
+                        super::object::keep_pixel_aligned_with(n, sc, &mut masks);
                     }
                 }
             } else if !e.resized {

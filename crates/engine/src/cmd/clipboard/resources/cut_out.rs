@@ -10,8 +10,9 @@ use vectorcraft_brush::{Brush, BrushKind};
 use vectorcraft_color::{Paint, Swatch};
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{
-    DEFAULT_GRAPHIC_STYLE, Document, KinsokuSet, Node, NodeId, NodeKind, ParaStyle, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE, SYMBOL_PIXEL_ALIGNED,
-    SYMBOL_REGISTRATION, SYMBOL_SIZES, SYMBOL_VARIANTS, VariantBases, name_template_sources, name_template_sources_in,
+    ChangedMasks, DEFAULT_GRAPHIC_STYLE, Document, KinsokuSet, Node, NodeId, NodeKind, ParaStyle, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE,
+    SYMBOL_PIXEL_ALIGNED, SYMBOL_REGISTRATION, SYMBOL_SIZES, SYMBOL_VARIANTS, VariantBases, name_template_sources_in_with,
+    name_template_sources_with,
 };
 use vectorcraft_tools::distort::perspective;
 
@@ -190,20 +191,23 @@ fn used_records(
 }
 
 /// Names the sources of Template Repeaters that draw the variants in `bases` after their base symbols
-/// ([`name_template_sources`]), in the art of `d` and of `brushes`: `d` doesn't hold those symbols.
+/// ([`name_template_sources_with`]), in the art of `d` and of `brushes`: `d` doesn't hold those symbols.
 fn name_after_bases(d: &mut Document, brushes: &mut [Brush], bases: &VariantBases) {
     if bases.is_empty() {
         return;
     }
     let base = |name: &str| bases.get(name).map(String::as_str);
-    d.art_roots_mut().for_each(|art| name_template_sources_in(art, &base));
+    let mut masks = ChangedMasks::default();
+    for art in d.art_roots_mut() {
+        name_template_sources_in_with(art, &base, &mut masks);
+    }
     // The raw entries and the brushes used are in the same library order.
     let mut entries = d.unknown.get_mut(vectorcraft_brush::DOC_KEY).and_then(Value::as_array_mut).into_iter().flatten();
     for brush in brushes {
         let mut entry = entries.next().and_then(Value::as_object_mut);
         let mut name_art = |field: &str, art: &mut Node| {
             let before = art.clone();
-            name_template_sources(art, &base);
+            name_template_sources_with(art, &base, &mut masks);
             if *art != before
                 && let Some(raw) = entry.as_deref_mut()
             {
@@ -796,5 +800,25 @@ mod tests {
         assert_eq!(corner[1].appearance.fill_paint(), fill);
         assert!(pattern.inner_corner.is_none());
         assert_eq!(stored[2]["note"], "Corner");
+    }
+
+    /// Naming a template source in an opacity mask that objects of a layer and of a pattern share leaves
+    /// them one mask.
+    #[test]
+    fn naming_a_template_source_keeps_opacity_masks_shared() {
+        let mut repeat = RepeatSpec::repeater(vec![Arc::new(instance(6, "Changed"))], Arc::new(filled(7, Paint::None)));
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("expected a Repeater") };
+        grid.geometry = vectorcraft_doc::repeater::RepeaterGeometry::Template;
+        let mask = vectorcraft_doc::OpacityMask::new(Node::new(NodeId(8), NodeKind::Repeat(repeat)), true);
+        let masked = |id| filled(id, Paint::None).with_mask(Some(Box::new(mask.clone())));
+        let mut d = doc_of(vec![masked(2), masked(3)]);
+        d.patterns = vec![PatternDef::new("Marks", vec![Arc::new(masked(4))])];
+
+        name_after_bases(&mut d, &mut [], &VariantBases::from([("Changed".to_string(), "Card".to_string())]));
+        let objects = d.layers[0].children().unwrap().iter().chain(&d.patterns[0].art);
+        let arts: Vec<&Arc<Node>> = objects.map(|n| &n.extras().mask.as_ref().unwrap().art).collect();
+        assert_eq!(arts.iter().filter(|art| Arc::ptr_eq(art, arts[0])).count(), 3);
+        let NodeKind::Repeat(named) = &arts[0].kind else { panic!("expected a Repeater") };
+        assert_eq!(named.source[0].name.as_deref(), Some("Card"));
     }
 }

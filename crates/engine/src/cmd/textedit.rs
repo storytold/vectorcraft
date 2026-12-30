@@ -248,7 +248,7 @@ pub(crate) fn set_story_text(d: &mut vectorcraft_doc::Document, id: NodeId, text
     if let Some(fonts) = same_story_fonts(&frames, text) {
         t.file_fonts = Some(fonts);
     }
-    t.runs = vectorcraft_text::thread::story(&refs);
+    t.runs = vectorcraft_text::thread::story_placed(&refs, t.xf);
     t.set_paragraph_styles(vectorcraft_text::thread::story_paras(&refs, &[]));
     set_plain_text(d, first, text)?;
     // An emptied frame's paragraph takes the new text's last paragraph style, so it does not
@@ -636,7 +636,7 @@ pub(crate) fn fit_font_style(st: &mut CharStyle) {
 }
 
 /// Character attribute changes parsed from params (shared by range and whole-object styling).
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct CharChange {
     font: Option<String>,
     style: Option<String>,
@@ -1200,6 +1200,13 @@ impl CharChange {
         Ok(())
     }
 
+    /// What a graph keeps of this change to a label: all but the font when some of the label's
+    /// characters kept theirs (`font_kept`).
+    fn for_kept(&self, font_kept: bool) -> Self {
+        let change = self.clone();
+        if font_kept { Self { font: None, style: None, font_axes: None, ..change } } else { change }
+    }
+
     /// The font family, style and Variable Font settings of [`Self::apply`].
     fn apply_font(&self, st: &mut CharStyle) {
         if let Some(f) = &self.font {
@@ -1710,6 +1717,55 @@ impl RunPaints {
         });
         refresh_bounds(t);
     }
+
+    /// Whether [`Self::apply`] leaves the fill and the stroke of every character of `t` as they are,
+    /// because `keep_same` is set and they have these paints already.
+    fn held_by(&self, t: &TextObject) -> [bool; 2] {
+        if !self.keep_same || self.is_empty() {
+            return [false; 2];
+        }
+        let (xf, bounds) = (t.xf, t.local_bounds());
+        let around = |st: &CharStyle| vectorcraft_doc::appearance::stroke_paint_bounds(bounds, st.stroke_width);
+        let all = |has: &dyn Fn(&CharStyle) -> bool| t.runs.iter().filter(|r| !r.text.is_empty()).all(|r| has(&r.style));
+        [
+            all(&|st| self.fill.as_ref().is_some_and(|f| f.matches(&st.fill, xf, bounds))),
+            all(&|st| self.stroke.as_ref().is_some_and(|f| f.matches(&st.stroke, xf, around(st)))),
+        ]
+    }
+
+    /// Keep `change` and these paints, which graph label `id` took on all of its text, for its kind of
+    /// label. A graph keeps a paint without its place, and a paint the label held
+    /// ([`Self::held_by`]) is left out. Returns whether what the graph keeps changed.
+    fn keep_for_label(&self, d: &mut Document, id: NodeId, change: CharChange, [fill_held, stroke_held]: [bool; 2]) -> bool {
+        let fill = self.fill.as_ref().filter(|_| !fill_held);
+        let stroke = self.stroke.as_ref().filter(|_| !stroke_held);
+        if (change.is_empty() && fill.is_none() && stroke.is_none()) || super::graph::graph_labels_among(d, &[id]).is_empty() {
+            return false;
+        }
+        // A kind that keeps no stroke weight takes the label's with a new stroke, as the label shows it:
+        // the graph draws its labels again without the label's own scale.
+        let strokes = [stroke.map(|f| &f.paint), change.stroke.as_ref()].into_iter().flatten().any(|p| !p.is_none());
+        let weight = if strokes && change.stroke_opts.weight.is_none() { shown_stroke_weight(d, id) } else { None };
+        super::graph::capture_label_styles_given(d, &[id], &|st| {
+            if let Some(weight) = weight.filter(|_| st.stroke_width == 0.0) {
+                st.stroke_width = weight;
+            }
+            change.apply(st);
+            if let Some(f) = fill {
+                st.fill = super::paint::label_paint(&f.paint, &f.given);
+            }
+            if let Some(f) = stroke {
+                st.stroke = super::paint::label_paint(&f.paint, &f.given);
+            }
+        })
+    }
+}
+
+/// The stroke weight of the first character of type object `id` as the page shows it.
+pub(super) fn shown_stroke_weight(d: &Document, id: NodeId) -> Option<f64> {
+    let NodeKind::Text(t) = &d.node(id)?.kind else { return None };
+    let first = t.runs.iter().find(|r| !r.text.is_empty())?;
+    Some(first.style.stroke_width * crate::inspect::char_stroke_scale(t))
 }
 
 /// Whether two styles are set in one family, which either can give by any of its names.
@@ -1850,6 +1906,8 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
     let plain = paints.left_out_of(p);
     // Each frame's change (sizes are in its own text space) and range.
     let mut parts = Vec::with_capacity(frames.len());
+    // The change with its sizes as the page shows them, for the styles that graphs keep.
+    let mut shown = CharChange::default();
     for f in frames {
         let mut change = CharChange::parse(&plain, C, &s.doc()?.doc.setup)?;
         change.store_colors(s, p);
@@ -1857,11 +1915,20 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
             return Err(bad(C, "nothing to change"));
         }
         let t = text_ref(s, f)?;
+        shown.clone_from(&change);
         change.localize(&t, C)?;
         paints.check_place(&t, C)?;
         let (a, b) = if story { (0, edit::runs_len(&t.runs)) } else { range_of(p, edit::runs_len(&t.runs), C)? };
         parts.push((f, change, a, b));
     }
+    // Type with no transform: the sizes are limited and stay in points.
+    shown.localize(&TextObject::point(Point::ZERO, "", CharStyle::default()), C)?;
+    // Whether it styles the whole text of one type object, for which a graph keeps the change when that
+    // is a label. Labels are point type, so no frame of a longer story is one.
+    let whole = match parts.as_slice() {
+        [(f, _, a, b)] => a < b && !super::gradient::wholly_selected(&s.doc()?.doc, &[(*f, *a, *b)]).is_empty(),
+        _ => false,
+    };
     let sets_font = parts.first().is_some_and(|(_, change, _, _)| change.font.is_some() || change.style.is_some());
     let protect = s.prefs.missing_glyph_protection && sets_font;
     // The fonts the styled characters are set in, for the warning.
@@ -1871,6 +1938,7 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
     // Attributes the characters already have are no undo step.
     let n = super::typecmd::edit_if_nodes_changed(s, "Character", &styled, |d| {
         let mut n = 0;
+        let mut labels = false;
         for (f, change, a, b) in &parts {
             let (a, b) = (*a, *b);
             let t = text_mut(d, *f).ok_or(EngineError::NoNode(*f))?;
@@ -1880,10 +1948,12 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
                 continue;
             }
             let before = sets_font.then(|| t.clone());
+            let mut font_kept = false;
             edit::restyle_range(&mut t.runs, a, b, |st| change.apply(st));
             if let Some(before) = before {
                 let kept = if protect { protect_missing_glyphs(&before, t) } else { Vec::new() };
                 taken.add(&before.runs, t, &kept);
+                font_kept = !kept.is_empty();
                 // Empty text has one run, which the empty range styles. Characters that kept their font aren't the command's.
                 let styled = if a == b { t.runs.clone() } else { unprotected_runs(&t.runs, a, b, &kept) };
                 set.extend(styled.iter().flat_map(super::fonts::run_fonts));
@@ -1895,10 +1965,14 @@ fn set_range_style(s: &mut Session, p: &Value) -> Result<Value> {
                 None => {}
             }
             // Place gradients with an aspect and no vector using the current layout bounds.
+            let held = paints.held_by(t);
             paints.apply(t, a, b, change.stroke_opts.weight.is_some());
             n = if *f == id { t.runs.len() } else { n };
+            if whole {
+                labels = paints.keep_for_label(d, *f, shown.for_kept(font_kept), held);
+            }
         }
-        Ok((n, false))
+        Ok((n, labels))
     })?;
     let mut out = json!({"id": id.0, "runs": n});
     if parts.first().is_some_and(|(_, change, _, _)| change.font.is_some()) {

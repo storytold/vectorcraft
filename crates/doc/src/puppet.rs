@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use craft_geom::Point;
+use craft_geom::{Point, Rect};
 
 use crate::{Document, Node, NodeId};
 
@@ -28,15 +28,27 @@ pub struct PuppetPins {
     /// The objects as the last warp left them: once anything else edits them, the pins start
     /// again from the objects as they are.
     pub result: Vec<Arc<Node>>,
+    /// The boxes of what the objects without points in `result` draw. They change without an edit of
+    /// the objects when a symbol is edited, and the pins start again then too.
+    pub boxes: Vec<Rect>,
+    /// The boxes of what the objects without points in `rest` draw.
+    pub rest_boxes: Vec<Rect>,
     pub pins: Vec<PuppetPin>,
 }
 
 impl PuppetPins {
-    /// The pins are still those of `ids` in `doc`: the same objects, as the last warp left them.
+    /// The pins are still those of `ids` in `doc`: the same objects, as the last warp left them. The
+    /// caller compares [`Self::boxes`] and [`Self::rest_boxes`].
     pub fn holds(&self, doc: &Document, ids: &[NodeId]) -> bool {
         self.ids == ids
             && self.ids.len() == self.result.len()
             && ids.iter().zip(&self.result).all(|(id, r)| doc.node_arc(*id).is_some_and(|a| Arc::ptr_eq(a, r)))
+    }
+
+    /// The same pins on the same rest shape and result. [`Self::boxes`] and [`Self::rest_boxes`], which
+    /// a symbol edit changes, are not compared.
+    pub fn same_warp(&self, other: &Self) -> bool {
+        self.ids == other.ids && self.pins == other.pins && self.rest == other.rest && self.result == other.result
     }
 }
 
@@ -44,7 +56,7 @@ impl PuppetPins {
 mod tests {
     use super::*;
     use crate::Appearance;
-    use craft_geom::{Rect, shapes};
+    use craft_geom::shapes;
 
     #[test]
     fn pins_hold_until_their_objects_change_and_are_never_saved() {
@@ -54,7 +66,14 @@ mod tests {
         d.insert(Some(l), 0, Node::path(id, shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art())).unwrap();
         let node = d.node_arc(id).cloned().unwrap();
         let pin = PuppetPin { rest: Point::new(5.0, 5.0), at: Point::new(6.0, 5.0), angle: Some(0.5) };
-        d.puppet = Some(Arc::new(PuppetPins { ids: vec![id], rest: vec![node.clone()], result: vec![node], pins: vec![pin] }));
+        d.puppet = Some(Arc::new(PuppetPins {
+            ids: vec![id],
+            rest: vec![node.clone()],
+            result: vec![node],
+            boxes: vec![],
+            rest_boxes: vec![],
+            pins: vec![pin],
+        }));
         let pins = d.puppet.clone().unwrap();
         assert!(pins.holds(&d, &[id]));
         assert!(!pins.holds(&d, &[id, l]), "other objects");

@@ -9,13 +9,13 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextObject, TextWrap};
+use vectorcraft_doc::{ChangedMasks, Document, Node, NodeId, NodeKind, TextObject, TextWrap};
 use vectorcraft_tools::builder::{is_live_paint, sources};
 
 use super::edit::{outermost, selected_roots};
 use super::typecmd::{refresh_bounds, refresh_bounds_for_first_frame};
 use super::{CommandSpec, EngineError, Result, Session, bad, checked_ids_or_selection, cmd, has_selection, number_or, switch_or};
-use crate::session::each_text_where;
+use crate::session::each_text_with;
 
 pub const NOT_WRAPPED_AGAIN: &str =
     "Text Wrap: some type may not follow the new size of the type in the groups above it because wrapping it again would take too much work.";
@@ -762,13 +762,16 @@ pub(crate) fn track_rewrapped_designs<T>(
 /// A call that exceeds the limit restores all its art, and later calls keep their shapes.
 pub(crate) struct AddedWrap {
     budget: WrapRefreshBudget,
+    /// The work for wrapping the added art around inline graphics once [`Self::warning`] is set, which the
+    /// refreshes at the end of an edit have a [`MAX_WRAP_WORK`] of their own for.
+    pub(crate) inline: WrapRefreshBudget,
     /// Says that the call that exceeded the limit kept all its shapes.
     pub(crate) warning: Option<&'static str>,
 }
 
 impl AddedWrap {
     pub(crate) fn new() -> Self {
-        Self { budget: WrapRefreshBudget::after_measurement(), warning: None }
+        Self { budget: WrapRefreshBudget::after_measurement(), inline: WrapRefreshBudget::after_measurement(), warning: None }
     }
 
     /// What the reply of the command says of the calls so far: [`Self::warning`], or that type kept wrap
@@ -794,7 +797,7 @@ impl AddedWrap {
     fn resolve_with_inline(&mut self, doc: &mut Document, added: impl Fn(&mut Document, &mut dyn FnMut(&mut Arc<Node>)), size_inline: bool) {
         let (mut wraps, mut inline) = (false, false);
         added(doc, &mut |art| {
-            vectorcraft_doc::swatches::walk_with_masks(art, &mut |n| {
+            vectorcraft_doc::swatches::walk_with_masks_once(art, &mut HashSet::new(), &mut |n| {
                 wraps |= n.extras().wrap.is_some();
                 if let NodeKind::Text(t) = &n.kind {
                     inline |= t.runs.iter().any(|run| run.inline.is_some());
@@ -807,8 +810,9 @@ impl AddedWrap {
         let snapshot = doc.clone();
         let mut before = snapshot.clone();
         // Type that is another node than in `doc` counts as changed.
+        let mut masks = ChangedMasks::default();
         added(&mut before, &mut |art| {
-            each_text_where(art, &mut |_| true, &mut |_| {});
+            each_text_with(art, &mut masks, &mut |_| true, &mut |_| {});
         });
         // Inline graphics take the sizes of symbols whose wrapping settled in the previous pass.
         // Every wrap pass spends from this import's budget.
@@ -816,8 +820,9 @@ impl AddedWrap {
             if size_inline && inline {
                 let sized = super::inline::symbols_sized(doc);
                 let bounds = sized.inline_bounds();
+                let mut masks = ChangedMasks::default();
                 added(doc, &mut |art| {
-                    bounds.resolve_tree_with(art, &mut refresh_bounds_for_first_frame);
+                    bounds.resolve_tree_with(art, &mut refresh_bounds_for_first_frame, &mut masks);
                 });
             }
             match super::repeater::refresh_stored_inline_wrap(&before, doc, &mut self.budget) {
@@ -1095,10 +1100,9 @@ mod tests {
         assert_eq!(budget.first, 0);
     }
 
-    /// The layers and stored art share the work: the symbol past the limit keeps its shapes, and is
-    /// the one it was.
-    #[test]
-    fn measured_art_past_the_wrap_limit_keeps_its_shapes() {
+    /// A document with two symbols of area type below a wrap object, and the same document with a wider
+    /// wrap shape in the type of each symbol than the 100 points its wrap object gives it.
+    fn symbols_with_stale_wraps() -> (vectorcraft_doc::Document, vectorcraft_doc::Document) {
         use std::sync::Arc;
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
@@ -1126,6 +1130,84 @@ mod tests {
             let NodeKind::Text(text) = &mut Arc::make_mut(frame).kind else { panic!("expected area type") };
             text.wrap[0].path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 100.0, 300.0, 200.0));
         }
+        (before, measured)
+    }
+
+    /// An opacity mask that objects of a symbol and a pattern share is wrapped once for all of them, for the
+    /// work of one, and they go on sharing it.
+    #[test]
+    fn a_shared_opacity_mask_is_wrapped_once_for_its_objects() {
+        use std::sync::Arc;
+        use vectorcraft_doc::{Node, OpacityMask, PatternDef};
+
+        let (_, mut doc) = symbols_with_stale_wraps();
+        let mask = OpacityMask::new(Node::clone(&doc.symbols[0].art), true);
+        let each = vectorcraft_doc::text::symbol_wrap_copy_units(&mask.art, true);
+        let mut masked = || Arc::new(Node::group(doc.alloc_id(), vec![]).with_mask(Some(Box::new(mask.clone()))));
+        let (symbol, tile) = (masked(), vec![masked(), masked()]);
+        doc.symbols[0].art = symbol;
+        doc.patterns.push(PatternDef::new("Marks", tile));
+
+        let budget = super::WrapRefreshBudget { first: 2 * each - 1, ..super::WrapRefreshBudget::after_measurement() };
+        let mut wrap = super::AddedWrap { budget, ..super::AddedWrap::new() };
+        let tile = doc.patterns.len() - 1;
+        wrap.resolve(&mut doc, |doc, art| {
+            art(&mut doc.symbols[0].art);
+            doc.patterns[tile].art.iter_mut().for_each(art);
+        });
+        assert_eq!((wrap.warning, wrap.budget.first), (None, each - 1));
+        let art = |n: &Arc<Node>| n.extras().mask.as_deref().unwrap().art.clone();
+        let wrapped = art(&doc.symbols[0].art);
+        assert_eq!([0, 1].map(|i| Arc::ptr_eq(&art(&doc.patterns[tile].art[i]), &wrapped)), [true; 2]);
+        let NodeKind::Text(text) = &wrapped.children().unwrap()[0].kind else { panic!("expected area type") };
+        assert_eq!(text.wrap[0].path.bounds().unwrap().width().round(), 100.0);
+    }
+
+    /// Text Wrap beside a Repeater that samples its backdrop, in an opacity mask that the objects of a pattern
+    /// share, is resolved with the sample for the work of one mask.
+    #[test]
+    fn wrap_beside_a_sampled_repeater_in_a_shared_mask_is_charged_once() {
+        use std::sync::Arc;
+        use vectorcraft_doc::repeater::BackdropMode;
+        use vectorcraft_doc::{Appearance, Node, OpacityMask, PatternDef, RepeatKind, RepeatSpec};
+
+        let (_, before) = symbols_with_stale_wraps();
+        let mut doc = before.clone();
+        let mut square = || {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+            Arc::new(Node::path(doc.alloc_id(), path, Appearance::default_art()))
+        };
+        let mut repeat = RepeatSpec::repeater(vec![square()], square());
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("expected a Repeater") };
+        grid.backdrop.colorizer = BackdropMode::BackdropContent;
+        let mut stack = doc.symbols[0].art.children().unwrap().clone();
+        stack.push(Arc::new(Node::new(doc.alloc_id(), NodeKind::Repeat(repeat))));
+        let mask = OpacityMask::new(Node::group(doc.alloc_id(), stack), true);
+        let each = vectorcraft_doc::text::symbol_wrap_copy_units(&mask.art, true);
+        let mut masked = || Arc::new(Node::group(doc.alloc_id(), vec![]).with_mask(Some(Box::new(mask.clone()))));
+        let tile = vec![masked(), masked()];
+        doc.patterns.push(PatternDef::new("Marks", tile));
+        let mut doc = Arc::new(doc);
+
+        let mut wrap = budget_with(2 * each - 1, super::MAX_WRAP_WORK);
+        crate::cmd::repeater::refresh_backdrops(&before, &mut doc, &std::collections::HashSet::new(), &mut wrap, None).unwrap();
+        assert_eq!(wrap.first, each - 1);
+        let arts: Vec<_> = doc.pattern("Marks").unwrap().art.iter().map(|n| &n.extras().mask.as_deref().unwrap().art).cloned().collect();
+        assert!(Arc::ptr_eq(&arts[0], &arts[1]));
+        let [frame, _, repeater] = arts[0].children().unwrap().as_slice() else { panic!("expected three objects") };
+        let NodeKind::Text(text) = &frame.kind else { panic!("expected area type") };
+        assert_eq!(text.wrap[0].path.bounds().unwrap().width().round(), 100.0);
+        let NodeKind::Repeat(repeat) = &repeater.kind else { panic!("expected a Repeater") };
+        let RepeatKind::Repeater(grid) = &repeat.kind else { panic!("expected a Repeater") };
+        assert!(grid.backdrop.sample.is_some());
+    }
+
+    /// The layers and stored art share the work: the symbol past the limit keeps its shapes, and is
+    /// the one it was.
+    #[test]
+    fn measured_art_past_the_wrap_limit_keeps_its_shapes() {
+        use std::sync::Arc;
+        let (before, measured) = symbols_with_stale_wraps();
         let shapes = |doc: &vectorcraft_doc::Document| {
             let width = |symbol: &vectorcraft_doc::Symbol| {
                 let NodeKind::Text(text) = &symbol.art.children().unwrap()[0].kind else { panic!("expected area type") };
@@ -1147,7 +1229,7 @@ mod tests {
         // The symbols that one command adds share the work too.
         let mut added = measured.clone();
         let budget = super::WrapRefreshBudget { first: 2 * each - 1, ..super::WrapRefreshBudget::after_measurement() };
-        let mut wrap = super::AddedWrap { budget, warning: None };
+        let mut wrap = super::AddedWrap { budget, ..super::AddedWrap::new() };
         for (i, warning) in [None, Some(super::KEPT_SHAPES)].into_iter().enumerate() {
             wrap.resolve(&mut added, |doc, art| art(&mut doc.symbols[i].art));
             assert_eq!(wrap.warning, warning, "symbol {i}");
@@ -1157,7 +1239,7 @@ mod tests {
 
         let mut added = measured.clone();
         let budget = super::WrapRefreshBudget { first: 2 * each - 1, ..super::WrapRefreshBudget::after_measurement() };
-        let mut wrap = super::AddedWrap { budget, warning: None };
+        let mut wrap = super::AddedWrap { budget, ..super::AddedWrap::new() };
         wrap.resolve(&mut added, |doc, art| doc.symbols.iter_mut().for_each(|s| art(&mut s.art)));
         assert_eq!(wrap.warning, Some(super::KEPT_SHAPES));
         for (added, measured) in added.symbols.iter().zip(&measured.symbols) {

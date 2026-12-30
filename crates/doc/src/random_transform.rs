@@ -168,7 +168,7 @@ pub fn settle_appearance(look: &mut Shared<Appearance>, seed: u64) {
 
 /// Whether a visible Transform effect of `n` itself takes random shares by the id of `n`
 /// ([`settle_own`]).
-pub(crate) fn takes_own_shares(n: &Node) -> bool {
+pub fn takes_own_shares(n: &Node) -> bool {
     is_random_here(n, Scope::Shown)
 }
 

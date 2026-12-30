@@ -741,6 +741,12 @@ A test that looks for `"keep the colors they were read with"` repeats a part of 
 
 The rule does not find a raw string (`r"…"`), a message that the code makes with `format!` or writes where it gives it, or a constant of another crate. When the wording is what the test is about, write `// test-lint: allow copied-message <reason>` on the line above.
 
+### Members told by an id
+
+`member-id` reads the code of `crates/effects` and `crates/render/src/fx` that ships. It reports a closure that compares the id of each member of an object with an id from outside, whatever the name of that id is: `members.iter().filter(|c| c.id == group.id)`. The art that an effect makes of an object has the id of that object, but every object that a live object makes, such as a step of a blend, has the id 0, and so does each object in it. The comparison is then true for all of the members. Use `is_own_paint_art`, `painted_clip_inner` or `is_piece_of`, which also tell the art with the id 0. The rule does not report a function that has `NodeId(0)` in it or a closure in that function, nor an id that is written out.
+
+When the art always has an id of its own, write `// test-lint: allow member-id <reason>` on the line above.
+
 ### Inexact turns and silent limits
 
 Two rules read the code that ships instead of the tests.
@@ -794,6 +800,12 @@ A Transform effect with Random on takes its values by the id of its object. `set
 When drawn art takes the place of an object, it needs the opacity mask of that object. A mask on one object in the art hides only that object.
 
 - `nested-mask` reports a walk in the code that ships that only looks for a mask, such as `look.walk(&mut |n| masked |= n.extras().mask.is_some())`, when a later statement uses the result to decide about the mask of the whole object, such as `whole.extras().mask.clone().filter(|_| !masked)` or `if !masked { look.extras_mut().mask = Some(mask); }`. Check that the masks in the art cover all of its pieces. The rule does not follow the result into another function or another local. Where the art is always one object, write `// test-lint: allow nested-mask <reason>` on the line above.
+
+### The box of a clipping path that an effect empties
+
+An effect such as Offset Path can shrink a clipping path to nothing. `clip_outline` then gives an outline without segments, and `bounding_box` gives a point at the origin of the page for it. Code that takes that box for the region counts art over the origin as shown, though the clip group hides all of it.
+
+- `empty-clip-box` reports `bounding_box` or `curve_bounds` in the code that ships when the outline comes from a call of `clip_outline` or one of its variants in the same chain of calls, as in `clip_outline(path).map(|(outline, _)| outline.bounding_box())`. A chain that asks `elements().is_empty()` of that outline before the box is not reported, whatever it does with the answer. Use `clip_region_box` in `crates/effects/src/preview.rs`, or `craft_geom::path::drawn_curve_bounds(&outline, false)` for an outline you already have: both give `None` when the clip group shows nothing. The rule does not follow an outline through a `let`, a `match` arm, another function or a closure that changes it. When the outline cannot be empty, write `// test-lint: allow empty-clip-box <reason>` on the line above.
 
 ### Shapes a boolean operation refuses
 

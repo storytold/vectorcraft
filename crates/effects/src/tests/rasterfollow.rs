@@ -1231,6 +1231,84 @@ fn a_fill_with_a_moved_image_is_a_path_of_its_own() {
     assert_eq!(members(&n), want);
 }
 
+/// The members of a placed image group are pieces of its object, also when that has the id 0. The members
+/// of a blend step, which have the id 0 as the step does, are not.
+#[test]
+fn a_placed_image_is_told_from_the_members_of_a_blend_step() {
+    let moved = || vec![fx(crate::RASTERIZE, json!({})), transform(json!({"moveH": 30})), shadow(5.0, 5.0, 2.0)];
+    let on_fills =
+        |id: u64| Node { id: NodeId(id), ..filled(vec![vec![], vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 30}))]], vec![]) };
+    for id in [0, 5] {
+        for (what, n, pieces) in [("a path", square(id, moved()), 1), ("an image", image(id, moved()), 1), ("two fills", on_fills(id), 2)] {
+            let group = crate::placed_image_group(&n).unwrap();
+            let told: Vec<bool> = group.children().unwrap().iter().map(|c| crate::is_piece_of(&group, c)).collect();
+            assert_eq!(told, vec![true; pieces], "{what} with the id {id}");
+        }
+    }
+    let step = group(0, vec![image(0, vec![]), square(0, moved())], vec![]);
+    let told: Vec<bool> = step.children().unwrap().iter().map(|c| crate::is_piece_of(&step, c)).collect();
+    assert_eq!(told, [false, false]);
+}
+
+/// The images that an effect of a group reshapes, and what else their object paints, are still pieces of that
+/// object, with an id and with the id 0 that all objects of a blend step have.
+#[test]
+fn the_reshaped_images_of_a_blend_step_are_pieces_of_their_object() {
+    let mut doc = Document::new(400.0, 400.0);
+    doc.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(square(900, vec![])) });
+    let turned = [fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 30}))];
+    let grown = fx("path.offsetPath", json!({"offset": 2}));
+    for (around, id) in [(6, 5), (0, 0)] {
+        let on_fills = Node { id: NodeId(id), ..filled(vec![vec![grown.clone()], turned.to_vec()], vec![]) };
+        let instance = Node { id: NodeId(id), ..instance_of("Mark", &turned) };
+        for (what, n, pieces) in [("two fills", on_fills, 2), ("an instance", instance, 1)] {
+            let art = crate::drawn_container(Some(&doc), &group(around, vec![n], vec![grown.clone()])).unwrap();
+            let [drawn] = &art.children().unwrap()[..] else { panic!("{what} with the id {id}: one group") };
+            let told: Vec<bool> = drawn.children().unwrap().iter().map(|c| crate::is_piece_of(drawn, c)).collect();
+            assert_eq!(told, vec![true; pieces], "{what} with the id {id}");
+        }
+    }
+}
+
+/// A Warp with `strokeBounds` after a Transform effect that makes copies measures the lines of the crop
+/// marks of each copy, for a symbol instance and for a group, with an id and with the id 0. It leaves out
+/// the strokes of what the symbol and the group hold.
+#[test]
+fn a_stroke_measured_warp_measures_the_crop_marks_of_copies() {
+    let stroked = |id: u64, width: f64| {
+        let paint = Appearance::basic(Paint::solid(Color::BLACK), Paint::solid(Color::BLACK), width);
+        Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), paint)
+    };
+    let effects = |measured: bool| {
+        let warp = fx("warp.arc", json!({"bend": 50, "version": 1, "strokeBounds": measured}));
+        vec![fx(crate::CROP_MARKS, json!({})), transform(json!({"moveH": 200, "rotate": 45, "copies": 1})), warp]
+    };
+    let bent = |id: u64, grouped: bool, measured: bool| {
+        let art = if grouped {
+            crate::evaluate_container(None, &group(id, vec![stroked(if id == 0 { 0 } else { 900 }, 100.0)], effects(measured)))
+        } else {
+            let mut doc = Document::new(400.0, 400.0);
+            doc.symbols.push(Symbol { dynamic: false, name: "Mark".into(), art: Arc::new(stroked(900, 100.0)) });
+            let n = Node { id: NodeId(id), ..instance_of("Mark", &effects(measured)) };
+            crate::reshape::own_effects_art(Some(&doc), &n)
+        };
+        // The two squares, without the marks.
+        let mut squares = vec![];
+        art.unwrap().walk(&mut |n| {
+            if n.path_data().is_some() && n.appearance.has_drawn_fill() {
+                squares.push(n.geometric_bounds().unwrap());
+            }
+        });
+        squares
+    };
+    for (what, grouped) in [("an instance", false), ("a group", true)] {
+        let with_lines = bent(1, grouped, true);
+        assert_eq!(with_lines.len(), 2, "{what}: the original and its copy");
+        assert_eq!(bent(0, grouped, true), with_lines, "{what} with the id 0");
+        assert_ne!(bent(1, grouped, false), with_lines, "{what} without the lines");
+    }
+}
+
 /// A fill's Rasterize image that nothing moves stays with the object, and so does one of several fills
 /// that the object's own Transform effect copies together.
 #[test]
@@ -1256,6 +1334,47 @@ fn a_fill_whose_image_stays_is_drawn_with_the_object() {
     }
     let copied = filled(vec![vec![rasterize()], vec![]], vec![copies()]);
     assert_eq!(members(&copied).len(), 0);
+}
+
+/// The image of the copies that a fill's own Transform effect makes moves with a later one when each copy
+/// is an object of its own, carrying the shadow before it. A partly transparent fill paints other copies
+/// as one path, which copies that overlap as objects would not match, so its art moves instead.
+#[test]
+fn a_fills_image_of_copies_moves_when_each_carries_a_shadow() {
+    let copies = || transform(json!({"moveH": 10, "copies": 2}));
+    let after = || vec![fx(crate::RASTERIZE, json!({})), transform(json!({"rotate": 30}))];
+    let list = |before: Vec<Effect>| before.into_iter().chain(after()).collect::<Vec<_>>();
+    let shaded = || list(vec![shadow(1.0, 1.0, 0.0), copies()]);
+    let copied_first = list(vec![copies(), shadow(1.0, 1.0, 0.0), copies()]);
+    // The effects of the fill, its opacity, and the members that are images.
+    let cases = [(shaded(), 1.0, 1), (shaded(), 0.5, 1), (list(vec![copies()]), 1.0, 1), (list(vec![copies()]), 0.5, 0), (copied_first, 0.5, 0)];
+    for (effects, opacity, images) in cases {
+        let what = format!("opacity {opacity}: {effects:?}");
+        let fill = FillLayer { effects, opacity, ..FillLayer::new(Paint::solid(Color::rgb(1.0, 0.0, 0.0))) };
+        let mut n = filled(vec![vec![]], vec![]);
+        n.appearance.items = vec![AppearanceItem::Fill(fill)];
+        assert_eq!(members(&n).len(), images, "{what}");
+    }
+}
+
+/// The image of copies that each carry a shadow does not move when an effect cuts it to the outline of what
+/// a stroke paints: that outline is of one path, not of the copies. A fill has no such outline.
+#[test]
+fn a_strokes_image_of_copies_stays_when_an_effect_cuts_to_its_outline() {
+    let list = |first: Effect, clipped: bool| {
+        let copies = transform(json!({"moveH": 10, "copies": 2}));
+        vec![first, copies, fx(crate::RASTERIZE, json!({"clippingMask": clipped})), transform(json!({"rotate": 30}))]
+    };
+    let feather = fx("stylize.feather", json!({"radius": 2}));
+    // The effects, and the members that are images for a fill and for a stroke.
+    let cases = [(list(shadow(1.0, 1.0, 0.0), false), 1, 1), (list(shadow(1.0, 1.0, 0.0), true), 1, 0), (list(feather, false), 1, 0)];
+    for (effects, of_fill, of_stroke) in cases {
+        let fill = filled(vec![effects.clone()], vec![]);
+        let mut stroke = fill.clone();
+        let layer = StrokeLayer { effects: effects.clone(), ..StrokeLayer::new(Paint::solid(Color::BLACK), 2.0) };
+        stroke.appearance.items = vec![AppearanceItem::Stroke(layer)];
+        assert_eq!([members(&fill).len(), members(&stroke).len()], [of_fill, of_stroke], "{effects:?}");
+    }
 }
 
 /// The image of a stroke's own Rasterize moves with the stroke's or the object's Transform effect,
@@ -3399,6 +3518,24 @@ fn each_copy_of_a_shaper_group_carries_the_shadow_listed_before_the_transform() 
     assert_eq!(shaper_leftovers(&b, 250), 0, "baked");
 }
 
+/// The copies of a Shaper group with a fill of its own turn about the faces it draws, also when the
+/// group and its members all have the id 0, as the objects in a blend step have.
+#[test]
+fn copies_of_a_shaper_group_whose_objects_share_an_id_turn_about_its_faces() {
+    fn share_id(n: &mut Node) {
+        n.id = NodeId(0);
+        n.children_mut().into_iter().flatten().for_each(|c| share_id(Arc::make_mut(c)));
+    }
+    let mut g = shaper(250, vec![shadow(10.0, 0.0, 4.0), transform(json!({"rotate": 180, "copies": 1}))]);
+    g.appearance.items = vec![AppearanceItem::Fill(FillLayer::new(Paint::solid(Color::rgb(0.0, 0.0, 1.0))))];
+    let copies = |g: &Node| copy_bounds(&crate::evaluate_container(None, g).unwrap());
+    let want = copies(&g);
+    assert_eq!(want.len(), 2);
+    share_id(&mut g);
+    let got = copies(&g);
+    assert!(rects_close(&got, &want), "{got:?}, not {want:?}");
+}
+
 /// A group or Shaper group with a linked opacity mask keeps the shadow listed before its copying
 /// Transform effect, and it paints once around all the copies. With the mask unlinked, each copy
 /// carries the shadow.
@@ -3518,15 +3655,39 @@ fn the_copies_of_a_shaper_group_with_its_own_fill_are_made_about_its_faces() {
     let art = crate::evaluate_container(None, &own_fill(vec![shadow(10.0, 0.0, 4.0), halved()])).unwrap();
     let want = [Rect::new(22.25, 0.0, 109.75, 50.0), Rect::new(0.0, 0.0, 175.0, 50.0)];
     assert!(rects_close(&copy_bounds(&art), &want), "{:?}", copy_bounds(&art));
-    // Copies of copies: the faces reach 0..175 together, 0..189 with the shadow, and the fill 0..275.
-    let twice = own_fill(vec![shadow(10.0, 0.0, 4.0), transform(json!({"moveH": 100, "copies": 1})), halved()]);
-    let art = crate::evaluate_container(None, &twice).unwrap();
-    let want = [Rect::new(47.25, 0.0, 184.75, 50.0), Rect::new(0.0, 0.0, 275.0, 50.0)];
-    assert!(rects_close(&copy_bounds(&art), &want), "{:?}", copy_bounds(&art));
+    // Copies of copies: the faces reach 0..175 together, 0..189 with the shadow, and the fill 0..275. Copies
+    // without crop marks are measured alike in a group whose marks would not be told apart.
+    let mut twice = own_fill(vec![shadow(10.0, 0.0, 4.0), transform(json!({"moveH": 100, "copies": 1})), halved()]);
+    for untold in [false, true] {
+        twice.extras_mut().untold_marks = untold;
+        let art = crate::evaluate_container(None, &twice).unwrap();
+        let want = [Rect::new(47.25, 0.0, 184.75, 50.0), Rect::new(0.0, 0.0, 275.0, 50.0)];
+        assert!(rects_close(&copy_bounds(&art), &want), "untold: {untold}, {:?}", copy_bounds(&art));
+    }
     let turned = own_fill(vec![shadow(10.0, 0.0, 4.0), halved(), transform(json!({"rotate": 90}))]);
     assert_eq!(crate::outer_effects(&turned).len(), 3);
     let art = crate::evaluate_container(None, &turned).unwrap();
     assert_eq!(shadows_in(&art).len(), 1, "{:?}", shadows_in(&art));
+}
+
+/// A second Transform effect copies the copies of a filled Shaper group that carry crop marks, also where
+/// those marks are not told apart from the shapes.
+#[test]
+fn a_second_transform_copies_a_filled_shaper_group_with_untold_marks() {
+    for untold in [false, true] {
+        let effects = vec![
+            shadow(10.0, 0.0, 4.0),
+            fx(crate::CROP_MARKS, json!({})),
+            transform(json!({"moveH": 300, "copies": 1})),
+            transform(json!({"moveV": 200, "copies": 1})),
+        ];
+        let mut g = shaper(310, effects);
+        g.appearance.items = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0).items;
+        g.extras_mut().untold_marks = untold;
+        let art = crate::evaluate_container(None, &g).unwrap();
+        assert_eq!(art.children().map(Vec::len), Some(2), "untold: {untold}");
+        assert_eq!(shadows_in(&art).len(), 4, "untold: {untold}");
+    }
 }
 
 /// The art of a 3D effect on a Shaper group is no Shaper group, so its bounds take in its first
@@ -4081,7 +4242,7 @@ fn a_skipped_transform_leaves_the_next_ones_reference_point_in_every_pass() {
         let (effects, mut art) = (reflected(), group(46, vec![member()], vec![]));
         let fx: Vec<&Effect> = effects.iter().filter(|e| crate::is_geometry(&e.id)).collect();
         let drawn = art.clone();
-        crate::reshape::reshape_leaves_as(&mut art, drawn, &fx, &effects, None);
+        crate::reshape::reshape_leaves_as(&mut art, drawn, &fx, &effects, crate::reshape::ArtOf::MEMBERS, None);
         art
     };
     let cases = [
@@ -6907,6 +7068,60 @@ fn each_copy_of_a_live_object_carries_the_svg_filter_listed_before_it() {
             assert_eq!(filters.len(), want.len(), "{kind}: {how} {filters:?}");
             assert!(filters.iter().all(|e| e.visible), "{kind}: {how} {filters:?}");
             assert!(has_spaces(&art, &want), "{kind}: {how} {filters:?}");
+        }
+    }
+}
+
+/// The copies of a live object or a symbol instance carry its SVG filter with the user space mapped, and the
+/// SVG filter of an object in it as the copies of any other such object have it, also when both have the id 0.
+#[test]
+fn the_svg_filters_in_a_live_object_or_instance_with_the_id_zero_do_not_follow_its_copies() {
+    let member = || {
+        let mut filter = placed_filter();
+        filter.params["origin"] = json!([5.0, 5.0]);
+        square(0, vec![filter])
+    };
+    let mut d = Document::new(200.0, 200.0);
+    d.symbols.push(Symbol { name: "filtered".into(), art: Arc::new(group(0, vec![member()], vec![])), dynamic: false });
+    // Trim marks that the user made and grouped, which are no Crop Marks of the copies.
+    let mut trim = group(0, vec![square(0, vec![])], vec![]);
+    trim.name = Some(vectorcraft_doc::marks::TrimMarks::GROUP_NAME.into());
+    let kinds = [
+        ("intertwine", NodeKind::Intertwine { children: vec![Arc::new(member()), Arc::new(trim)] }),
+        ("repeat", repeated_once(member())),
+        ("instance", NodeKind::SymbolInstance { symbol: "filtered".into(), xf: Affine::IDENTITY }),
+    ];
+    for (what, kind) in kinds {
+        let [named, step] = [410, 0].map(|id| {
+            let mut n = Node::new(NodeId(id), kind.clone());
+            let copies = [json!({"scaleH": 200, "scaleV": 200, "copies": 1}), json!({"rotate": 90, "copies": 1})];
+            n.appearance.effects = std::iter::once(placed_filter()).chain(copies.map(transform)).collect();
+            // An instance is drawn as the art of its symbol.
+            let shown = matches!(n.kind, NodeKind::SymbolInstance { .. }).then_some(&*d.symbols[0].art);
+            filters_in(&crate::reshape(Some(&d), &n, shown).unwrap())
+        });
+        assert!(named.len() > 4, "{what}: the filters of the four copies and of the objects in them: {named:?}");
+        assert_eq!(step, named, "{what}");
+    }
+}
+
+/// The SVG filter of each copy of the copies of a path or symbol instance with the id 0 is mapped, also beside
+/// crop marks.
+#[test]
+fn the_svg_filters_of_copies_beside_crop_marks_are_mapped_with_the_id_zero() {
+    let effects = vec![placed_filter(), transform(json!({"moveH": 100, "copies": 1})), crop_marks(), transform(json!({"rotate": 90, "copies": 1}))];
+    let turned = [0.0, -1.0, 1.0, 0.0];
+    // The turn is about the center of the first two placements, (75, 25).
+    let want = [(2.0, [60.0, -10.0], turned), (2.0, [60.0, 90.0], turned), (2.0, [110.0, 10.0], UPRIGHT), (2.0, [10.0, 10.0], UPRIGHT)];
+    let mut d = Document::new(200.0, 200.0);
+    d.symbols.push(Symbol { name: "plain".into(), art: Arc::new(square(4, vec![])), dynamic: false });
+    for id in [329, 0] {
+        let mut instance = Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "plain".into(), xf: Affine::IDENTITY });
+        instance.appearance.effects = effects.clone();
+        for (what, n, shown) in [("path", square(id, effects.clone()), None), ("instance", instance, Some(&*d.symbols[0].art))] {
+            let art = crate::reshape(Some(&d), &n, shown).unwrap();
+            assert_eq!(marks_in(&art).len(), 2, "{what} {id}: marks around the first two placements and their copies");
+            assert!(has_spaces(&art, &want), "{what} {id}: {:?}", filters_in(&art));
         }
     }
 }

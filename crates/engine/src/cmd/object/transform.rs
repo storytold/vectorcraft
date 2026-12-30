@@ -12,8 +12,8 @@ use crate::session::EditValidation;
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use vectorcraft_doc::hit::{HeldKeys, drawn_transforms};
-use vectorcraft_doc::pattern::{MaskScope, characters_use_pattern, transform_character_patterns};
-use vectorcraft_doc::{AngledGuides, RepeaterExtent};
+use vectorcraft_doc::pattern::{MaskScope, characters_use_pattern, transform_character_patterns, transform_patterns_only_with};
+use vectorcraft_doc::{AngledGuides, RepeaterExtent, TransformedMasks};
 
 /// An error unless the `origin` param is omitted, null, or `[x, y]` with two finite numbers. An
 /// omitted or null `origin` gives the transform's default point.
@@ -588,14 +588,15 @@ pub(super) const TRANSFORM_SWITCHES: [&str; 13] = [
 
 /// `xf` on `n` with Transform Objects (`objects`, see [`transforms_objects`]) on or off. The objects
 /// in `n` that are aligned to the pixel grid snap to it again ([`super::pixelgrid::keep_pixel_aligned`]).
-pub(crate) fn transform_node(n: &mut Node, xf: Affine, sc: Scaling, objects: bool) -> bool {
+/// `masks` is for all the objects of the edit, which go on sharing their opacity masks.
+pub(crate) fn transform_node(n: &mut Node, xf: Affine, sc: Scaling, objects: bool, masks: &mut TransformedMasks) -> bool {
     let sc = sc.for_edit();
     if objects {
-        n.transform(xf, sc);
-        return super::pixelgrid::keep_pixel_aligned(n, sc);
+        n.transform_with(xf, sc, masks);
+        return super::pixelgrid::keep_pixel_aligned_with(n, sc, masks);
     }
     if sc.patterns {
-        vectorcraft_doc::pattern::transform_patterns_only(n, xf);
+        transform_patterns_only_with(n, xf, masks);
     }
     false
 }
@@ -638,18 +639,24 @@ pub(crate) fn transform_character_tiles(d: &mut Document, moves: &[(NodeId, Affi
             lineage.pop();
         }
     }
-    fn shift(n: &mut Node, m: Affine, outer: MaskScope) {
+    fn shift(n: &mut Node, m: Affine, outer: MaskScope, masks: &mut TransformedMasks) {
         transform_character_patterns(n, m);
         let scope = outer.at(n);
         let Some(mask) = n.extras_if_any().and_then(|e| e.mask.as_mut()).filter(|mask| scope.moves(mask)) else { return };
-        let mut found = vec![];
-        find(&mut vec![&*mask.art], &mut vec![], scope.mask_art(), &mut found);
-        for (path, frame, outer) in found {
-            let held = path.iter().try_fold(Arc::make_mut(&mut mask.art), |n, &i| n.children_mut()?.get_mut(i).map(Arc::make_mut));
-            if let Some(held) = held {
-                shift(held, stored_transform_in(frame, m), outer);
-            }
+        let scope = scope.mask_art();
+        if !holds_any(&mask.art, scope) {
+            return;
         }
+        masks.move_character_tiles(&mut mask.art, scope, m, |art, masks| {
+            let mut found = vec![];
+            find(&mut vec![&*art], &mut vec![], scope, &mut found);
+            for (path, frame, outer) in found {
+                let held = path.iter().try_fold(&mut *art, |n, &i| n.children_mut()?.get_mut(i).map(Arc::make_mut));
+                if let Some(held) = held {
+                    shift(held, stored_transform_in(frame, m), outer, masks);
+                }
+            }
+        });
     }
     let paths = d.index_paths(moves.iter().map(|(id, _)| *id));
     let mut typed = vec![];
@@ -666,27 +673,38 @@ pub(crate) fn transform_character_tiles(d: &mut Document, moves: &[(NodeId, Affi
     let ids = || typed.iter().map(|(id, ..)| *id);
     let drawn: HashMap<NodeId, Affine> = drawn_transforms(d, ids()).into_iter().collect();
     let paths = d.index_paths(ids());
+    let mut masks = TransformedMasks::default();
     for (id, m, scope) in &typed {
         if let Some(n) = paths.get(id).and_then(|p| d.node_mut_at(p)) {
-            shift(n, stored_transform_in(drawn.get(id).copied().unwrap_or(Affine::IDENTITY), *m), *scope);
+            shift(n, stored_transform_in(drawn.get(id).copied().unwrap_or(Affine::IDENTITY), *m), *scope, &mut masks);
         }
     }
 }
 
-pub(crate) fn transform_node_in_frame(n: &mut Node, stored: Affine, canvas: Affine, frame: Affine, sc: Scaling, objects: bool) -> bool {
+/// [`transform_node`] for an object that the blends around it draw by `frame`: `stored` transforms its
+/// stored art, and `canvas` is the same transform on the canvas.
+pub(crate) fn transform_node_in_frame(
+    n: &mut Node,
+    stored: Affine,
+    canvas: Affine,
+    frame: Affine,
+    sc: Scaling,
+    objects: bool,
+    masks: &mut TransformedMasks,
+) -> bool {
     if !objects || frame == Affine::IDENTITY {
-        return transform_node(n, stored, sc, objects);
+        return transform_node(n, stored, sc, objects, masks);
     }
     let sc = sc.for_edit();
     if sc.repeater_extent != RepeaterExtent::Whole && sc.patterns {
-        n.transform(stored, Scaling { pattern_frame: Some(frame), ..sc });
+        n.transform_with(stored, Scaling { pattern_frame: Some(frame), ..sc }, masks);
     } else {
-        n.transform(stored, Scaling { patterns: false, ..sc });
+        n.transform_with(stored, Scaling { patterns: false, ..sc }, masks);
         if sc.patterns {
-            vectorcraft_doc::pattern::transform_patterns_only(n, canvas);
+            transform_patterns_only_with(n, canvas, masks);
         }
     }
-    super::pixelgrid::keep_pixel_aligned_drawn(n, sc, frame)
+    super::pixelgrid::keep_pixel_aligned_drawn(n, sc, frame, masks)
 }
 
 /// Returns the subset of `ids` whose nodes currently do not fall completely outside `doc.drawing_area()`.
@@ -997,6 +1015,7 @@ fn apply_transform_moving_guides(
             } else {
                 Vec::new()
             };
+            let mut masks = TransformedMasks::default();
             for id in &targets {
                 let Some(n) = paths.get(id).and_then(|p| d.node_mut_at(p)) else { continue };
                 if check_da && !has_symbols && !Document::node_falls_off_rect(n, da, None) {
@@ -1012,7 +1031,7 @@ fn apply_transform_moving_guides(
                     if let Some(placement) = corners.get(copied_from.get(id).unwrap_or(id)) {
                         n.start_corner_axes(*placement, Some((by, sc.repeater_extent)));
                     }
-                    snapped |= transform_node_in_frame(n, by, xf, frame, sc, objects);
+                    snapped |= transform_node_in_frame(n, by, xf, frame, sc, objects, &mut masks);
                     if before_extent.is_some() {
                         extent_targets.push(*id);
                     }
@@ -1033,9 +1052,9 @@ fn apply_transform_moving_guides(
                     if let Some(path) = paths.get(id) {
                         let frame = frame_for(id);
                         snapped |= if frame == Affine::IDENTITY {
-                            super::pixelgrid::keep_compound_aligned_at(d, path, sc)
+                            super::pixelgrid::keep_compound_aligned_at(d, path, sc, &mut masks)
                         } else {
-                            super::pixelgrid::keep_compound_aligned_drawn(d, *id, sc, frame)
+                            super::pixelgrid::keep_compound_aligned_drawn(d, *id, sc, frame, &mut masks)
                         };
                     }
                 }

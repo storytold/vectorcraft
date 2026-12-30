@@ -3,7 +3,7 @@
 
 use craft_geom::{Rect, Vec2};
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Scaling};
+use vectorcraft_doc::{Document, Scaling, TransformedMasks};
 
 use super::object::{align_direction, align_shift, choice};
 use super::panelcmds::{artboard_at, artboards_art, locked_and_hidden, named_or_selected, note_artboards, on_board};
@@ -142,6 +142,7 @@ fn apply(s: &mut Session, label: &str, p: &Value, b: &Boards, moves: &[(usize, V
                 return Err(bad(label, crate::ARTBOARD_OFF_DRAWING_AREA_ERR));
             }
         }
+        let mut masks = TransformedMasks::default();
         for ((i, dv), (_, art)) in moves.iter().zip(&arts) {
             let a = d.artboards.get_mut(*i).ok_or_else(|| EngineError::Other("no such artboard".into()))?;
             a.rect = a.rect + *dv;
@@ -149,8 +150,8 @@ fn apply(s: &mut Session, label: &str, p: &Value, b: &Boards, moves: &[(usize, V
             d.move_artboard_guides(id, *dv);
             for id in art {
                 if let Some(n) = d.node_mut(*id) {
-                    n.transform(Affine::translate(*dv), sc);
-                    super::object::keep_pixel_aligned(n, sc);
+                    n.transform_with(Affine::translate(*dv), sc, &mut masks);
+                    super::object::keep_pixel_aligned_with(n, sc, &mut masks);
                 }
             }
         }

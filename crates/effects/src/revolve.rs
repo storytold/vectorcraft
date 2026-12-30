@@ -1516,6 +1516,7 @@ fn art_from_source(doc: Option<&Document>, n: &Node, expand: bool, build: Build,
     let mut art = n.clone();
     art.kind = NodeKind::Group { children, clip: false };
     art.appearance = Appearance { effects: remaining, ..Default::default() }.into();
+    crate::solids::flag_solid_art(&mut art);
     Some(art)
 }
 

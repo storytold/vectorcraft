@@ -74,6 +74,7 @@ mod type_overlap;
 mod type_paths;
 mod type_reach;
 mod type_room;
+mod type_rows;
 mod util;
 pub mod vector_bevel;
 mod warp;
@@ -116,10 +117,27 @@ pub use bake::{
 pub use brush_box::{BrushBox, brush_art_box};
 pub use clip::{
     ElementSeams, PieceAlpha, WarpSeams, blends_with_its_group, clip_has_effects, clip_members, clip_outline, clip_outline_for_output,
-    clip_paint_effects, clip_paints, clipped_warp_piece, clips_partly, expand_clipping, expanded_clip, geometric_clip_outline,
-    intersect as intersect_regions, knockout_outline_box, knockout_silhouette, outline_clip_glyphs, paints_within_knockout_outline,
-    reshaped_clip_outline, shown_clip_paint, shows_linked_stand_in, unread_warp_pieces, warp_pieces_show_through, warp_pieces_translucent,
+    clip_paint_effects,
+    clip_paints,
+    clipped_warp_piece,
+    clips_partly,
+    expand_clipping,
+    expanded_clip,
+    geometric_clip_outline,
+    intersect as intersect_regions,
+    knockout_outline_box,
+    knockout_silhouette,
+    outline_clip_glyphs,
+    paints_within_knockout_outline,
+    reshaped_clip_outline,
+    shown_clip_paint,
+    shows_linked_stand_in,
+    unread_warp_pieces,
+    warp_pieces_show_through,
+    warp_pieces_translucent,
     without_clipped_raster,
+    moved_clip_region,
+    shows_white,
 };
 pub use distort::{
     TransformGrowth, edit_settled, forget_reference_maps, has_reference_maps, keep_reference_maps, moves_patterns, pick_reference,
@@ -189,6 +207,9 @@ pub use group::{
     OwnPaintShapes,
     holds_shapes,
     own_paint_shapes,
+    combines_members,
+    each_own_paint_art_in,
+    has_own_paint,
 };
 pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
@@ -207,18 +228,52 @@ pub use offset::offset_filled;
 pub use params::{blend_mode_id, parse_blend_mode, takes_blend_mode};
 pub use passes::{beside_pixels, draws_art_again, inner_glow_over_soft_paint, last_pass, paints_silhouette};
 pub use piece_boxes::PieceBoxes;
-pub use pixel::{PIXEL_EFFECTS, PixelFx, PixelSpace, drawn_length_range};
+pub use pixel::{ArtBounds, PIXEL_EFFECTS, PixelFx, PixelSpace, drawn_length_range};
 pub use placed::{
     TileSlices, draw_mask_art, draw_rendered_mask_art, drop_stale_around, effect_reach, place_as_objects, place_from_file, plain_transforms,
 };
 pub use placed_image::PlacedImage;
 pub use placement::pinned_gradient_item;
 pub use raster::{
-    GAUSSIAN_BLUR_MAX_RADIUS, MAX_IMAGE_DRAWS, PixelGrid, RASTERIZE, RasterFx, Rasterize, SHADOW_MAX_OFFSET, below_only_from, blend_mode,
-    changes_pixels, color_param, drawn_rasterize, effect_mode, follow_items, has_raster_effects, item_effects_in, item_paints_without_input,
-    members_outline, nested_places, outline_in_places, outset, over_art_without_frame, paints_with_mode, paints_without_art, paints_without_input,
-    pin_transforms, pixels_blend, placed_outline, raster_effects, raster_effects_draw, raster_effects_of, raster_fx_below, rasterize_stage,
-    stage_maps, staged, valid_stored_raster_effects, white_image_outline, without_geometry,
+    GAUSSIAN_BLUR_MAX_RADIUS,
+    MAX_IMAGE_DRAWS,
+    PixelGrid,
+    RASTERIZE,
+    RasterFx,
+    Rasterize,
+    SHADOW_MAX_OFFSET,
+    below_only_from,
+    blend_mode,
+    changes_pixels,
+    color_param,
+    drawn_rasterize,
+    effect_mode,
+    follow_items,
+    has_raster_effects,
+    item_effects_in,
+    item_paints_without_input,
+    members_outline,
+    nested_places,
+    outline_in_places,
+    outset,
+    over_art_without_frame,
+    paints_with_mode,
+    paints_without_art,
+    paints_without_input,
+    pin_transforms,
+    pixels_blend,
+    placed_outline,
+    raster_effects,
+    raster_effects_draw,
+    raster_effects_of,
+    raster_fx_below,
+    rasterize_stage,
+    stage_maps,
+    staged,
+    valid_stored_raster_effects,
+    white_image_outline,
+    without_geometry,
+    OutlinePlacements,
 };
 pub use reshape::FittedGradients;
 pub use reshape::PendingRowEffects;
@@ -227,8 +282,19 @@ pub use reshape::clear_clipping_text_paint;
 pub use reshape::inline_graphics_held;
 pub use reshape::type_path_draws;
 pub use reshape::{
-    InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, TypeRowLayout, add_instance_row_effects, add_instance_row_effects_to_parts,
-    art_stage_maps, canvas_art, clip_region_path, clipping_text_outline, clipping_text_runs, clipping_type_art, container_outer_effects,
+    InstanceEffectTransfer,
+    InstanceRowEffects,
+    SYMBOL_ART_MAX_NODES,
+    TypeRowLayout,
+    add_instance_row_effects,
+    add_instance_row_effects_to_parts,
+    art_stage_maps,
+    canvas_art,
+    clip_region_path,
+    clipping_text_outline,
+    clipping_text_runs,
+    clipping_type_art,
+    container_outer_effects,
     copies_carry_raster,
     cuts_to_stroke,
     draw_print_members,
@@ -296,6 +362,20 @@ pub use reshape::{
     whole_type_outline_of,
     has_stroked_letters,
     is_similarity,
+    MarkedFrames,
+    MarkedFramesAround,
+    carry_marks_without_region,
+    framed_group_art_within,
+    framed_group_copies,
+    framed_type_group,
+    images_copies,
+    images_transform_art,
+    is_piece_of,
+    keep_pieces_told,
+    paint_groups_of_shared_ids,
+    remove_marked_type_frame,
+    shares_ids,
+    unmark_empty_type_clip,
 };
 pub use revolve::{
     CLASSIC_REVOLVE, REVOLVE, has_revolve, is_revolve, revolve_art, revolve_art_draft_in, revolve_art_drawn_in, revolve_art_in, revolve_options,
@@ -340,6 +420,7 @@ pub use type_reach::{
     placed_type_reach, stretches_type, type_reach_past, type_reach_within, united_type, without_bars,
 };
 pub use type_room::{draws_type_live, fits_letters, most_letters_room, outlines_type, with_letters_room, with_letters_room_of};
+pub use type_rows::{TypeRows, reshapes_letters};
 pub use util::flag;
 pub use vector_bevel::{VECTOR_BEVEL, has_vector_bevel, vector_bevel_art};
 pub use vectorcraft_doc::appearance::takes_on_art;

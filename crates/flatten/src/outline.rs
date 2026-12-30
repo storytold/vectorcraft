@@ -14,7 +14,9 @@ use vectorcraft_engine_art::plain_shape;
 use vectorcraft_engine_base::{EngineError, Result};
 use vectorcraft_render::effects::is_id_seeded as seeded;
 
-use crate::expand::{ItemImage, fill_shape, image_at, item_images, placed_image_items, placing_images, reshaped, unexpanded_copy};
+use crate::expand::{
+    ItemImage, drawn_pieces, fill_shape, image_at, item_images, placed_image_items, placing_images, reshaped, unexpanded_copy, with_own_ids,
+};
 use crate::wraps::{note_dropped, take_joinable_wrap};
 
 /// Paint identity carried through a Pathfinder operation.
@@ -409,7 +411,7 @@ fn outline_reshaped(d: &mut Document, brushes: &[vectorcraft_brush::Brush], sour
     let Some(mut art) = vectorcraft_render::effects::reshape(Some(&*d), source, None) else { return Ok(None) };
     stand_in_once(&mut art, source);
     outline_member_strokes(d, brushes, &mut art)?;
-    Ok(Some(d.reid_drawn(art)))
+    Ok(Some(with_own_ids(d, art)))
 }
 
 /// [`outline_strokes`] of path `source`, which its Transform effects make into art of separate objects
@@ -425,24 +427,11 @@ fn outline_beside_images(
     images: &[usize],
     strokes: &[ItemImage],
 ) -> Result<Option<Node>> {
-    use vectorcraft_render::effects::{draws, has_transform_art, is_geometry, pin_transforms, reshape};
+    use vectorcraft_render::effects::{draws, has_transform_art};
     let reshaped = reshaped(d, source);
     let placing = reshaped.as_ref().and_then(|_| placing_images(d, source));
     let l = reshaped.as_ref().unwrap_or(source);
-    let mut others = source.clone();
-    let items = std::mem::take(&mut others.appearance.items);
-    // Its own Transform effects keep the reference points that its raster effects give them.
-    pin_transforms(&mut others);
-    others.appearance.effects.retain(|e| e.visible && is_geometry(&e.id));
-    (others.name, others.visible, others.locked) = (None, true, false);
-    (others.opacity, others.blend, others.isolate) = (1.0, BlendMode::Normal, false);
-    (others.knockout, others.knockout_shape) = (Knockout::default(), false);
-    others.extras_mut().mask = None;
-    // [`assemble`] gives them to the art that these parts are in.
-    drop_copied_attributes(&mut others, source);
-    if others.extras().shape_mode != ShapeMode::Add {
-        others.extras_mut().shape_mode = ShapeMode::Add;
-    }
+    let (mut others, items) = without_paint(source);
     let drawn: Vec<usize> = items.iter().enumerate().filter(|(_, i)| draws(i)).map(|(at, _)| at).collect();
     let mut parts = vec![];
     let kind = |at: usize| (images.contains(&at), image_at(strokes, at).is_some());
@@ -468,8 +457,8 @@ fn outline_beside_images(
             parts.extend(outline_strokes(d, brushes, &others)?);
         } else if !has_transform_art(&others) {
             parts.push(unexpanded_copy(d, l, None, run));
-        } else if let Some(art) = reshape(Some(&*d), &others, None) {
-            parts.push(d.reid(&art));
+        } else {
+            parts.extend(drawn_pieces(d, &others));
         }
     }
     Ok(assemble(d, l, parts).map(|mut root| {
@@ -479,6 +468,27 @@ fn outline_beside_images(
         }
         root
     }))
+}
+
+/// Path `l` without its fills and strokes, and those: a path with its visible geometry effects as its only
+/// effects, for parts that [`assemble`] gives the attributes, transparency, opacity mask, states and other
+/// effects of `l` together.
+pub(crate) fn without_paint(l: &Node) -> (Node, Vec<AppearanceItem>) {
+    use vectorcraft_render::effects::{is_geometry, pin_transforms};
+    let mut bare = l.clone();
+    let items = std::mem::take(&mut bare.appearance.items);
+    // Its own Transform effects keep the reference points that its raster effects give them.
+    pin_transforms(&mut bare);
+    bare.appearance.effects.retain(|e| e.visible && is_geometry(&e.id));
+    (bare.name, bare.visible, bare.locked) = (None, true, false);
+    (bare.opacity, bare.blend, bare.isolate) = (1.0, BlendMode::Normal, false);
+    (bare.knockout, bare.knockout_shape) = (Knockout::default(), false);
+    bare.extras_mut().mask = None;
+    drop_copied_attributes(&mut bare, l);
+    if bare.extras().shape_mode != ShapeMode::Add {
+        bare.extras_mut().shape_mode = ShapeMode::Add;
+    }
+    (bare, items)
 }
 
 /// Retry a failed outline without eligible transparent stroke rows. The second result holds the
@@ -617,7 +627,7 @@ pub fn try_outline_compound_shape(d: &mut Document, brushes: &[vectorcraft_brush
     art.extras_mut().compound_shape = false;
     stand_in_once(&mut art, n);
     outline_member_strokes(d, brushes, &mut art)?;
-    Ok(Some(d.reid_drawn(art)))
+    Ok(Some(with_own_ids(d, art)))
 }
 
 /// Outline the strokes of every member of group `n`, however deep ([`try_outline_strokes`]). The
@@ -694,7 +704,14 @@ pub fn assemble(d: &mut Document, l: &Node, mut parts: Vec<Node>) -> Option<Node
     let root = match parts.len() {
         0 => return None,
         1 if parts[0].appearance.effects.is_empty() && !blends(&parts[0]) => parts.remove(0),
-        _ => Node::group(d.alloc_id(), parts.into_iter().map(Arc::new).collect()),
+        _ => {
+            let mut group = Node::group(d.alloc_id(), parts.into_iter().map(Arc::new).collect());
+            // `l` is one element of a knockout group around it: its parts never knock each other out.
+            if crate::envelope::in_knockout_group(d, l.id) {
+                group.knockout = Knockout::Off;
+            }
+            group
+        }
     };
     let mut root = stand_in(d, l, root);
     if matches!(root.kind, NodeKind::Group { .. }) {

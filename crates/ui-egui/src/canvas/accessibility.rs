@@ -8,7 +8,7 @@ use craft_geom::{Affine, Point, Rect};
 use egui::Response;
 use vectorcraft_doc::hit::drawn_transform;
 use vectorcraft_doc::{NodeId, Selection, Unit};
-use vectorcraft_effects::preview::{Measure, bounds_in_with};
+use vectorcraft_effects::preview::{BrushBoxes, Measure, shown_bounds_in_with};
 use vectorcraft_engine::DocState;
 
 use crate::{VectorcraftApp, doc_windows, i18n};
@@ -177,6 +177,7 @@ fn measure_objects(app: &VectorcraftApp, st: &DocState, key: &SelectionKey, scop
         .is_none_or(|active| active.uid != st.uid)
         .then(|| vectorcraft_text::FontDb::global().lend_document_composite_fonts(&st.doc.composite_fonts));
     let symbols = st.doc.symbol_boxes();
+    let brushes = BrushBoxes::default();
     ids.iter()
         .zip(scope.partial)
         .filter_map(|(id, partial)| {
@@ -196,7 +197,7 @@ fn measure_objects(app: &VectorcraftApp, st: &DocState, key: &SelectionKey, scop
             if frame != Affine::IDENTITY {
                 shown.to_mut().transform(frame, false);
             }
-            let bounds = bounds_in_with(&symbols, &shown, Affine::IDENTITY, key.measure).filter(|b| b.is_finite());
+            let bounds = shown_bounds_in_with(&symbols, &brushes, &shown, Affine::IDENTITY, key.measure).filter(|b| b.is_finite());
             Some(DescribedObject { label, bounds, scope: partial })
         })
         .collect()

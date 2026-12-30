@@ -12,7 +12,7 @@ use super::{Affine, CommandSpec, NodeId, Result, Session, bad, check_numbers, ch
 use crate::EngineError;
 use vectorcraft_addons::cutting::{bridges, contour};
 use vectorcraft_color::Paint;
-use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, ObjectAttributes, Scaling, StrokeLayer};
+use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind, ObjectAttributes, Scaling, StrokeLayer, TransformedMasks};
 use vectorcraft_render::effects;
 use vectorcraft_tools::builder::is_live_paint;
 
@@ -706,10 +706,11 @@ fn step_and_repeat(s: &mut Session, p: &Value) -> Result<Value> {
             super::object::ensure_stayed_on_drawing_area(d, &copied_on_area)?;
         }
         if first != Affine::IDENTITY {
+            let mut masks = TransformedMasks::default();
             for id in &roots {
                 if let Some(n) = d.node_mut(*id) {
-                    n.transform(first, sc);
-                    super::object::keep_pixel_aligned(n, sc);
+                    n.transform_with(first, sc, &mut masks);
+                    super::object::keep_pixel_aligned_with(n, sc, &mut masks);
                 }
             }
             super::object::ensure_stayed_on_drawing_area(d, &on_area_before)?;

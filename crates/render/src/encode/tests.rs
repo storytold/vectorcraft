@@ -1052,6 +1052,158 @@ fn drawn_bounds_of_a_plain_group_share_the_live_brush_budget() {
     assert!(b.x1 > alone.x1 + 10.0, "the right edge keeps room past the second grid's brush art: {b:?}, second grid alone: {alone:?}");
 }
 
+/// The image of Object › Rasterize, the picture of copied objects and a thumbnail end where the brush art
+/// of a blend or a repeat does, in a group too. An area beside that art holds none of it. A key of the
+/// blend with a Rasterize effect, which paints a background over its box, keeps the room.
+#[test]
+fn image_bounds_of_live_objects_end_with_their_brush_art() {
+    type Make = fn(&mut Document) -> Node;
+    let repeat: Make = |d| {
+        let lines = nib_lines(d);
+        nib_grid(d, lines, 1)
+    };
+    let grouped: Make = |d| {
+        let blend = nib_blend(d);
+        Node::group(d.alloc_id(), vec![Arc::new(blend)])
+    };
+    let measured = |d: &Document, n: &Node| {
+        [
+            ("rasterize", crate::rasterize_bounds(d, n).unwrap()),
+            ("a picture", crate::drawn_bounds_with_brush_art(d, n).unwrap()),
+            ("a thumbnail", crate::painted_extent(d, n).unwrap()),
+        ]
+    };
+    let cases: [(&str, Make); 3] = [("a blend", nib_blend), ("a repeat", repeat), ("a blend in a group", grouped)];
+    for (what, make) in cases {
+        let mut d = nib_doc();
+        let n = make(&mut d);
+        for (measure, b) in measured(&d, &n) {
+            assert!(is_box(b, Rect::new(40.0, 30.0, 70.0, 70.0)), "{what}, {measure}: {b:?}");
+        }
+        assert!(!crate::rasterizes_in(&d, &n, Rect::new(28.0, 40.0, 38.0, 60.0)), "{what}: beside its brush art");
+        assert!(crate::rasterizes_in(&d, &n, Rect::new(28.0, 40.0, 42.0, 60.0)), "{what}: on its brush art");
+    }
+
+    let mut d = nib_doc();
+    let mut blend = nib_blend(&mut d);
+    let NodeKind::Blend { children, .. } = &mut blend.kind else { panic!("a blend") };
+    let params = serde_json::json!({"background": "white"});
+    Arc::make_mut(&mut children[0]).appearance.effects.push(vectorcraft_doc::Effect { id: "rasterize".into(), params, visible: true });
+    for (measure, b) in measured(&d, &blend) {
+        assert!(b.x0 < 30.0 && b.x1 > 80.0, "a rasterized key, {measure}: {b:?}");
+    }
+}
+
+/// Repeats that lie off the artboard take nothing from the 4,096 objects that one measurement makes
+/// brush art of: the repeat on the artboard ends with its brush art, whether they are above or below it.
+#[test]
+fn artboard_bounds_do_not_count_brushed_repeats_on_other_artboards() {
+    let mut d = nib_doc();
+    let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+    let near = nib_grid(&mut d, vec![Arc::new(line)], 10);
+    // 45 × 45 copies and their groups leave 44 of the 4,096 objects, and the 10 × 10 copies need 202.
+    let [below, above] = [0, 1].map(|_| {
+        let mut line = nib_line(&mut d, Paint::solid(Color::BLACK));
+        line.transform(craft_geom::Affine::translate((5000.0, 0.0)), false);
+        nib_grid(&mut d, vec![Arc::new(line)], 45)
+    });
+    let d = [below, near, above].into_iter().fold(d, holding);
+
+    let board = Rect::new(0.0, 0.0, 400.0, 400.0);
+    let b = art_bounds_on(&d, board).unwrap();
+    assert!((b.x0 - 40.0).abs() < 0.5 && (b.y0 - 30.0).abs() < 0.5, "the repeat ends with its brush art: {b:?}");
+    let mut renderer = Renderer::new();
+    let empty = Rect::new(1000.0, 0.0, 1400.0, 400.0);
+    assert_eq!([empty, board].map(|board| renderer.art_bounds_on(&d, board)), [None, Some(b)], "through a renderer");
+}
+
+/// The steps of a blend between a thin brushed line and a thick plain one draw the brush with a stroke up
+/// to nearly half as wide as the thick one's: they count on an artboard that no brush art of a key reaches.
+#[test]
+fn artboard_bounds_hold_the_steps_of_a_blend_past_the_brush_art_of_its_keys() {
+    let mut d = nib_doc();
+    // Round joins on both keys leave no room for miter spikes in the box that culling uses.
+    let mut thin = nib_line(&mut d, Paint::solid(Color::BLACK));
+    thin.appearance.stroke_mut().unwrap().join = vectorcraft_doc::LineJoin::Round;
+    let mut thick = nib_line(&mut d, Paint::solid(Color::BLACK));
+    let stroke = thick.appearance.stroke_mut().unwrap();
+    (stroke.brush, stroke.width, stroke.join) = (None, 301.0, vectorcraft_doc::LineJoin::Round);
+    let spec = vectorcraft_doc::BlendSpec { spacing: vectorcraft_doc::BlendSpacing::Steps(9), ..Default::default() };
+    let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: vec![Arc::new(thin), Arc::new(thick)], spec: Box::new(spec) });
+    let symbols = d.symbol_boxes();
+    assert!(!fx::brush_room_holds(&symbols, &blend), "the room for the keys does not hold the steps");
+    let grid = nib_grid_of_a_line();
+    assert!(fx::brush_room_holds(&grid.0.symbol_boxes(), &grid.1), "the room for a line holds its copies");
+    let board = Rect::new(800.0, 0.0, 900.0, 100.0);
+    let room = crate::brush_fx::cull_bounds(&symbols, &blend);
+    assert!(room.is_some_and(|b| b.x1 < board.x0), "the box that culling uses ends before the artboard: {room:?}");
+    drop(symbols);
+    // The widest step that has the brush is at least 91 pt wide, and its 20 pt nib is as many times larger.
+    let b = art_bounds_on(&holding(d, blend), board);
+    assert!(b.is_some_and(|b| b.x1 > board.x1), "the steps are on the artboard: {b:?}");
+}
+
+/// A document and a 2 × 2 repeat of a brushed line in it.
+fn nib_grid_of_a_line() -> (Document, Node) {
+    let mut d = nib_doc();
+    let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+    let grid = nib_grid(&mut d, vec![Arc::new(line)], 2);
+    (d, grid)
+}
+
+/// The brush art bounds that a renderer keeps for the next artboards do not hold for an artboard that
+/// has another part of the limit left. A 45 × 45 repeat on the first artboard takes most of it, so the
+/// repeat above it, on both artboards, keeps the room there and ends with its brush art on the second.
+#[test]
+fn kept_brush_art_bounds_do_not_depend_on_the_artboards_measured_before() {
+    let mut d = nib_doc();
+    let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+    let both = nib_grid(&mut d, vec![Arc::new(line)], 10);
+    let mut line = nib_line(&mut d, Paint::solid(Color::BLACK));
+    line.transform(craft_geom::Affine::translate((-5000.0, 0.0)), false);
+    let first = nib_grid(&mut d, vec![Arc::new(line)], 45);
+    let d = [both, first].into_iter().fold(d, holding);
+
+    let boards = [Rect::new(-5100.0, 0.0, 400.0, 400.0), Rect::new(0.0, 0.0, 400.0, 400.0)];
+    let fresh = boards.map(|board| art_bounds_on(&d, board));
+    assert!(fresh[1].is_some_and(|b| (b.x0 - 40.0).abs() < 0.5), "the second artboard alone: {fresh:?}");
+    let mut renderer = Renderer::new();
+    assert_eq!(boards.map(|board| renderer.art_bounds_on(&d, board)), fresh);
+}
+
+/// Copied pictures of several objects share one limit of 4,096 objects: of two 40 × 40 repeats, the first
+/// one measured ends with its brush art and the second one keeps the room.
+#[test]
+fn pictures_of_several_repeats_share_the_limit_on_brush_art() {
+    let mut d = nib_doc();
+    let grids = [0, 1].map(|_| {
+        let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+        nib_grid(&mut d, vec![Arc::new(line)], 40)
+    });
+    let left = crate::drawn_bounds_with_brush_art_each(&d.symbol_boxes(), |measure| [&grids[0], &grids[1]].map(|n| measure(n).unwrap().x0));
+    assert!((left[0] - 40.0).abs() < 0.5, "the first repeat: {left:?}");
+    assert!(left[1] < 39.0, "the second repeat: {left:?}");
+}
+
+/// The shadow in the art of a scatter brush paints past the room that culling leaves for the brush. A
+/// repeat drawn with it counts on the artboard that only the shadow reaches.
+#[test]
+fn artboard_bounds_hold_the_shadow_in_the_art_of_a_repeats_brush() {
+    let mut d = with_brush_kind(nib_doc(), |kind| {
+        let look = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        let mut art = Node::path(vectorcraft_doc::NodeId(0), shapes::rectangle(Rect::new(-4.0, -4.0, 4.0, 4.0)), look);
+        let params = serde_json::json!({"x": 100, "y": 0, "blur": 0});
+        art.appearance.effects.push(vectorcraft_doc::Effect { id: "stylize.dropShadow".into(), params, visible: true });
+        *kind = vectorcraft_brush::BrushKind::Scatter(vectorcraft_brush::Scatter { art, ..Default::default() });
+    });
+    let line = nib_line(&mut d, Paint::solid(Color::BLACK));
+    let repeat = nib_grid(&mut d, vec![Arc::new(line)], 1);
+    let culled = crate::brush_fx::cull_bounds(&d.symbol_boxes(), &repeat).unwrap();
+    assert!(culled.x1 < 120.0, "the room for the brush ends before the artboard: {culled:?}");
+    let b = art_bounds_on(&holding(d, repeat), Rect::new(120.0, 0.0, 200.0, 100.0));
+    assert!(b.is_some_and(|b| b.x1 > 145.0), "the shadow is on the artboard: {b:?}");
+}
+
 fn wide_nib_doc() -> Document {
     let mut d = nib_doc();
     let mut lib = vectorcraft_brush::library(&d);

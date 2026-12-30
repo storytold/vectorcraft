@@ -183,6 +183,29 @@ pub struct NodeExtras {
     /// strokes ([`Node::with_whole_pieces`]): that group with all of them, whose bounds the effects of
     /// this one use in place of its own. Copies keep it. Documents do not save it.
     pub measured_as: Option<std::sync::Arc<Node>>,
+    /// While print outlines characters: a live object made this object with the id 0, and print gave it
+    /// an id of its own. As without an id, the crop marks that its copies carry are not told apart from
+    /// its shapes, but for those of a type frame or clipping type ([`Self::carries_marks`]). Copies keep
+    /// it. Documents do not save it.
+    pub untold_marks: bool,
+    /// While print outlines characters: the pieces that this group holds are told by the ids they shared
+    /// before print gave them ids of their own. They are a copy and the crop marks it carries, or a clip
+    /// group and what its clipping type paints beside it. That clip group has the flag too. Copies keep
+    /// it. Documents do not save it.
+    pub told_pieces: bool,
+    /// While art is evaluated: this object with the id 0 is a piece that its id would tell from the
+    /// members of the group around it. Unrelated objects that live objects make share the id 0. It is
+    /// - a group that holds a clip group and what its clipping path paints beside it, or that clip group;
+    /// - what an own fill or stroke of the group paints, and each shape in it;
+    /// - the crop marks beside a copy of an object;
+    /// - an object in the group that holds its own art, such as the image that a Transform effect places.
+    ///
+    /// An object with an id of its own does not use the flag. Copies keep it. Documents do not save it.
+    pub clip_apart: bool,
+    /// While art is evaluated: this group with the id 0 holds what the 3D effects of one object draw, its
+    /// faces and shadows. They are pieces of that object and not members of a group. An object with an id
+    /// of its own does not use the flag. Copies keep it. Documents do not save it.
+    pub solid_art: bool,
     /// While a Pathfinder operation makes the art of symbols: the names of the symbols, outermost
     /// first, whose art this symbol instance is in, for an instance drawn after the effects around it.
     /// Copies keep them. Documents do not save them.
@@ -377,9 +400,9 @@ pub struct NodeExtras {
     /// The source fill paints of this instance's overrides, in the same order, while drawing
     /// a separation plate, for the color glyphs in its art.
     pub plate_override_fills: Option<Box<[Option<vectorcraft_color::Paint>]>>,
-    /// The source stain for Separations Preview. When it matches the instance's fill, a full stain
-    /// keeps its swatch on visible solid paints. On another key of a blend this holds the source
-    /// fill, which mixes into the stain of its steps.
+    /// The source stain for Separations Preview, which brushed strokes and color glyphs in the art
+    /// keep. On another key of a blend this holds the source fill, which mixes into the stain of its
+    /// steps.
     pub plate_stain: Option<Box<vectorcraft_color::Paint>>,
     /// The source [`Self::repeater_color`] when this instance's colors have been separated for a
     /// print plate. Brush evaluation separates it for the sampled brush strokes.
@@ -525,6 +548,10 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     carries_marks: false,
     marks_around: None,
     measured_as: None,
+    untold_marks: false,
+    told_pieces: false,
+    clip_apart: false,
+    solid_art: false,
     inside_symbols: None,
     kept_shape: false,
     flat_of: None,

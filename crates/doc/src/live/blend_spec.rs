@@ -379,9 +379,10 @@ pub enum BlendFold {
 }
 
 impl BlendSpec {
-    /// Whether the steps turn with the spine they sit on.
+    /// Whether the steps turn with the spine they sit on, which without a stored spine is the lines
+    /// between the centers of the keys.
     pub(crate) fn turns_steps(&self) -> bool {
-        self.spine.is_some() && self.orientation == BlendOrientation::AlignToPath
+        self.orientation == BlendOrientation::AlignToPath
     }
 
     /// The start anchor of key `i` (see [`Self::starts`]).

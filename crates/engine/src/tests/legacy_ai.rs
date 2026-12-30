@@ -44,6 +44,34 @@ fn a_colorized_grayscale_image_pattern_fill_is_expanded() {
     assert!(tile_images > 0);
 }
 
+/// Copies of a half transparent pattern fill, made by a Transform effect, expand one by one: where two of
+/// them overlap, the image in the tiles paints twice, as on the canvas.
+#[test]
+fn copies_of_a_colorized_image_pattern_fill_expand_one_by_one() {
+    let mut s = colorized_pattern_over_blue();
+    let square = pattern_square(&s);
+    let d = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    let n = d.node_mut(square).unwrap();
+    for item in &mut n.appearance.items {
+        if let vectorcraft_doc::AppearanceItem::Fill(fill) = item {
+            fill.opacity = 0.5;
+        }
+    }
+    let params = json!({"moveH": 24, "copies": 1});
+    n.appearance.effects = vec![vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true }];
+    // In the middle of two red squares of the pattern: under the first copy alone, and under both.
+    let colors = |d: &vectorcraft_doc::Document| [colour_at(d, 56.0, 56.0), colour_at(d, 88.0, 56.0)];
+    let before = colors(d);
+    assert!(before[1][0] > before[0][0] + 40, "the copies overlap: {before:?}");
+    let layer = d.layers[0].id;
+
+    assert_eq!(crate::cmd::expand::expand_transparent_image_patterns(d, layer, &Default::default(), &|_, _| true).unwrap(), 1);
+
+    let after = colors(d);
+    let off = before.as_flattened().iter().zip(after.as_flattened()).map(|(a, b)| a.abs_diff(*b)).max().unwrap();
+    assert!(off <= 4, "before {before:?}, after {after:?}");
+}
+
 /// #3666: expanding the transparent image patterns of a shape with two pattern fills expands only
 /// the fill that paints a transparent image; the opaque image pattern stays a pattern fill.
 #[test]

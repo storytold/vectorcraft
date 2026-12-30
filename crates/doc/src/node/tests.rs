@@ -1,5 +1,18 @@
 use super::*;
 
+/// Only art with the id 0 is told by a flag, so an object that gets an id of its own loses the flags.
+#[test]
+fn an_object_with_a_fresh_id_has_no_flag_of_art_with_the_id_0() {
+    let mut n = Node::group(NodeId(0), vec![]);
+    {
+        let mut extras = n.extras_mut();
+        (extras.clip_apart, extras.solid_art) = (true, true);
+    }
+    crate::Document::new(100.0, 100.0).set_fresh_id(&mut n);
+    assert_ne!(n.id, NodeId(0));
+    assert_eq!((n.extras().clip_apart, n.extras().solid_art), (false, false));
+}
+
 /// A node writes its rarely set parts among the others, in the file's field order, and reads
 /// them back into its extras; a node without any keeps none.
 #[test]
@@ -1151,6 +1164,84 @@ fn perspective_type_visual_bounds_use_the_larger_character_stroke_margin_on_both
     // An envelope bends the type as its plane draws it, so its content reaches as far.
     let outset = crate::live::max_outset_enveloped(&[Arc::new(n)], None);
     assert!((outset - mx.max(my)).abs() < 1e-9, "{outset}, not {mx} or {my}");
+}
+
+/// Type stretched three times as wide as it is tall has character strokes that reach three times as far
+/// across. A live object leaves room for that wider reach, also for type skewed so that the strokes
+/// reach farthest at a slant, where it can turn the letters.
+#[test]
+fn live_objects_leave_room_for_the_wider_character_strokes_of_unevenly_scaled_type() {
+    use crate::text::{CharStyle, TextObject};
+    let style = CharStyle { stroke: vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK), stroke_width: 4.0, ..Default::default() };
+    let type_with = |xf: Affine| {
+        let mut t = TextObject::point(craft_geom::Point::new(0.0, 0.0), "Ab", style.clone());
+        t.xf = xf;
+        [Arc::new(Node::new(NodeId(1), NodeKind::Text(Box::new(t))))]
+    };
+    let wide = type_with(Affine::scale_non_uniform(3.0, 1.0));
+    let (still, bent) = (crate::live::max_outset(&wide, None), crate::live::max_outset_enveloped(&wide, None));
+    assert!((still - 6.0).abs() < 1e-9 && (bent - 6.0).abs() < 1e-9, "half of 4 pt, three times as wide: {still}, {bent}");
+    // Turned by 45 degrees, the strokes reach 6 pt along the slant and less along both axes.
+    let slanted = type_with(craft_geom::rotate_deg(45.0) * Affine::scale_non_uniform(3.0, 1.0));
+    let margins = slanted[0].char_stroke_outsets();
+    let along = margins.x.max(margins.y);
+    let (still, turned) = (crate::live::max_outset(&slanted, None), crate::live::max_outset_turned(&slanted, None, true));
+    assert!((still - along).abs() < 1e-9, "copies that lie as their source: {still}, not {along}");
+    assert!(along < 5.0 && (turned - 6.0).abs() < 1e-9, "copies that turn: {turned}, past {along}");
+    // Align to Path turns the steps of a blend, also along the lines between its keys.
+    let blend = |orientation| {
+        let spec = crate::BlendSpec { orientation, ..Default::default() };
+        let children = vec![slanted[0].clone(), slanted[0].clone()];
+        crate::live::max_outset(&[Arc::new(Node::new(NodeId(2), NodeKind::Blend { children, spec: Box::new(spec) }))], None)
+    };
+    let (still, turned) = (blend(crate::BlendOrientation::default()), blend(crate::BlendOrientation::AlignToPath));
+    assert!((still - along).abs() < 1e-9 && (turned - 6.0).abs() < 1e-9, "steps on the page: {still}, on the path: {turned}");
+}
+
+/// A live object leaves room for the strokes that a clip group in it draws: those of its clipping path,
+/// and not those of the art it clips.
+#[test]
+fn live_objects_leave_no_room_for_strokes_that_a_clip_cuts_off() {
+    use vectorcraft_color::{Color, Paint};
+    let square = |id, width: f64| {
+        let stroke = if width > 0.0 { Paint::solid(Color::BLACK) } else { Paint::None };
+        Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::basic(Paint::None, stroke, width)))
+    };
+    let outsets = |n: Arc<Node>| {
+        let content = std::slice::from_ref(&n);
+        [crate::live::max_outset(content, None), crate::live::max_outset_enveloped(content, None)]
+    };
+    let [path, _] = outsets(square(1, 10.0));
+    assert!(path >= 5.0, "half of the 10 pt stroke on its own: {path}");
+    let clip_group = |members: Vec<Arc<Node>>| Arc::new(Node::new(NodeId(3), NodeKind::Group { children: members, clip: true }));
+    for (clip, member, want) in [(0.0, 40.0, 0.0), (10.0, 40.0, path), (10.0, 0.0, path)] {
+        let members = vec![square(1, clip), square(2, member)];
+        let mut layer = Node::layer(NodeId(3), "Layer", LayerColor::Preset(0));
+        let NodeKind::Layer { children, clip: clips, .. } = &mut layer.kind else { panic!("a layer") };
+        (*children, *clips) = (members.clone(), true);
+        // Divide draws every piece of the layer's members, without the clip.
+        let mut divided = layer.clone();
+        divided.appearance.effects = vec![crate::Effect { id: "pathfinder.divide".into(), params: serde_json::json!({}), visible: true }];
+        let mut trapped = layer.clone();
+        trapped.appearance.effects = vec![crate::Effect { id: "pathfinder.trap".into(), params: serde_json::json!({}), visible: true }];
+        for (what, n) in [("group", clip_group(members)), ("layer", Arc::new(layer)), ("layer with Trap", Arc::new(trapped))] {
+            assert_eq!(outsets(n), [want; 2], "a {what}: a clipping path with a stroke of {clip} pt over art with one of {member} pt");
+        }
+        let widest = outsets(square(2, clip.max(member)));
+        assert_eq!(outsets(Arc::new(divided)), widest, "a layer with Divide: strokes of {clip} pt and {member} pt");
+    }
+    // Between an inside stroke and a centered one, the steps of a blend can paint past both keys, but not
+    // past the clipping paths.
+    let mut inside = Node::clone(&square(2, 40.0));
+    inside.appearance.stroke_mut().unwrap().align = crate::StrokeAlign::Inside;
+    let inside = Arc::new(inside);
+    let blend = |keys: Vec<Arc<Node>>| Arc::new(Node::new(NodeId(4), NodeKind::Blend { children: keys, spec: Box::default() }));
+    let [open, _] = outsets(blend(vec![inside.clone(), square(2, 40.0)]));
+    assert!(open >= 20.0, "half of the 40 pt stroke of the steps: {open}");
+    for (clip, want) in [(0.0, 0.0), (10.0, path)] {
+        let keys = vec![clip_group(vec![square(1, clip), inside.clone()]), clip_group(vec![square(1, clip), square(2, 40.0)])];
+        assert_eq!(outsets(blend(keys)), [want; 2], "a blend of clip groups whose clipping paths have a stroke of {clip} pt");
+    }
 }
 
 /// Strokes outlined under uneven scaling grow with a projection that enlarges them, while their
@@ -3298,6 +3389,129 @@ fn nested_plate_source_keys_are_transformed_once() {
             assert_eq!(transformed(&mut plate), 2 * nodes - 1, "{key} as the key, {depth} deep, transformed again");
         }
     }
+}
+
+/// The 10 by 10 square `id` at the origin.
+fn plain_square(id: u64) -> Node {
+    let art = Appearance::basic(Paint::solid(Color::WHITE), Paint::solid(Color::BLACK), 4.0);
+    Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), art)
+}
+
+/// The art of the opacity mask of `n`.
+fn mask_art(n: &Node) -> &Arc<Node> {
+    &n.extras().mask.as_deref().unwrap().art
+}
+
+/// A linked mask shared by graph design art and regular art moves once and stays shared.
+#[test]
+fn graph_design_and_regular_art_share_a_transformed_linked_mask() {
+    let mask = OpacityMask::new(plain_square(3), true);
+    let mut design = plain_square(1).with_mask(Some(Box::new(mask.clone())));
+    design.extras_mut().graph_design_art = true;
+    let regular = plain_square(2).with_mask(Some(Box::new(mask)));
+    let mut graph = Node::group(NodeId(4), vec![Arc::new(design), Arc::new(regular)]);
+    graph.extras_mut().graph = Some(Box::default());
+
+    graph.transform(Affine::translate((5.0, 0.0)), false);
+
+    let children = graph.children().unwrap();
+    let art = mask_art(&children[0]);
+    assert!(Arc::ptr_eq(art, mask_art(&children[1])));
+    assert_eq!(art.geometric_bounds().unwrap().x0, 5.0);
+}
+
+/// Opacity masks nested in one another, each shared by two objects, are transformed once each
+/// however deep they are, and the objects go on sharing them. So are unlinked ones that placed art takes along.
+#[test]
+fn nested_shared_opacity_masks_are_transformed_once() {
+    const DEPTH: u64 = 20;
+    for linked in [true, false] {
+        let mut art = (1..=DEPTH).fold(plain_square(1), |inner, level| {
+            let mask = OpacityMask { linked, ..OpacityMask::new(inner, true) };
+            let masked = |id| Arc::new(plain_square(id).with_mask(Some(Box::new(mask.clone()))));
+            Node::group(NodeId(10 * level), vec![masked(10 * level + 1), masked(10 * level + 2)])
+        });
+        let before = NODES_TRANSFORMED.with(std::cell::Cell::get);
+        crate::pattern::place_art(&mut art, Affine::translate((5.0, 0.0)), false);
+        // A group and its two members at each depth, and the innermost square.
+        assert_eq!(NODES_TRANSFORMED.with(std::cell::Cell::get) - before, 3 * DEPTH as usize + 1, "linked {linked}");
+        for depth in 0..DEPTH {
+            let [a, b] = [0, 1].map(|i| mask_art(&art.children().unwrap()[i]).clone());
+            assert!(Arc::ptr_eq(&a, &b), "linked {linked}, {depth} deep");
+            art = (*a).clone();
+        }
+        assert_eq!(art.geometric_bounds(), Some(Rect::new(5.0, 0.0, 15.0, 10.0)), "linked {linked}");
+    }
+}
+
+/// Placing unlinked masks stops on a canceled thread when its record says so, and only then.
+#[test]
+fn placing_opacity_masks_stops_when_canceled() {
+    let mask = OpacityMask { linked: false, ..OpacityMask::new(plain_square(1), true) };
+    let masked = |id| Arc::new(plain_square(id).with_mask(Some(Box::new(mask.clone()))));
+    let token = crate::cancel::CancelToken::new();
+    token.cancel();
+    let left_edges = [TransformedMasks::stopping_when_canceled(), TransformedMasks::default()].map(|mut masks| {
+        let mut art = Node::group(NodeId(4), vec![masked(2), masked(3)]);
+        crate::cancel::scope(&token, None, || {
+            crate::pattern::place_unlinked_masks(&mut art, Affine::translate((5.0, 0.0)), false, &mut masks);
+        });
+        [0, 1].map(|i| mask_art(&art.children().unwrap()[i]).geometric_bounds().unwrap().x0)
+    });
+    assert_eq!(left_edges, [[0.0, 0.0], [5.0, 5.0]]);
+}
+
+/// Repeats whose source art shares an opacity mask go on sharing it when they are transformed together.
+#[test]
+fn repeats_share_a_transformed_opacity_mask() {
+    let source = Arc::new(plain_square(1).with_mask(Some(Box::new(OpacityMask::new(plain_square(2), true)))));
+    let repeat = |id| Arc::new(Node::new(NodeId(id), NodeKind::Repeat(RepeatSpec::grid(vec![source.clone()], 5.0, 5.0))));
+    let mut art = Node::group(NodeId(3), vec![repeat(4), repeat(5)]);
+    art.transform(Affine::translate((5.0, 0.0)), false);
+    let [a, b] = [0, 1].map(|i| match &art.children().unwrap()[i].kind {
+        NodeKind::Repeat(spec) => mask_art(&spec.source[0]).clone(),
+        kind => panic!("not a Repeat: {kind:?}"),
+    });
+    assert!(Arc::ptr_eq(&a, &b));
+    assert_eq!(a.geometric_bounds(), Some(Rect::new(5.0, 0.0, 15.0, 10.0)));
+}
+
+/// Of the objects that one edit transforms, those that take the same transform go on sharing their
+/// opacity mask, and the others get a copy with their own transform and stroke scaling.
+#[test]
+fn an_edit_shares_an_opacity_mask_for_each_transform_of_it() {
+    let masked = plain_square(1).with_mask(Some(Box::new(OpacityMask::new(plain_square(2), true))));
+    let mut masks = TransformedMasks::default();
+    let mut transformed = |by: Affine, strokes: bool| {
+        let mut n = masked.clone();
+        n.transform_with(by, strokes, &mut masks);
+        mask_art(&n).clone()
+    };
+    let [first, other, same] = [5.0, 7.0, 5.0].map(|x| transformed(Affine::translate((x, 0.0)), false));
+    assert_eq!([&same, &other].map(|art| Arc::ptr_eq(&first, art)), [true, false]);
+    assert_eq!([&first, &other].map(|art| art.geometric_bounds().unwrap().x0), [5.0, 7.0]);
+    let [thin, thick, same] = [false, true, false].map(|strokes| transformed(Affine::scale(2.0), strokes));
+    assert_eq!([&same, &thick].map(|art| Arc::ptr_eq(&thin, art)), [true, false]);
+    assert_eq!([&thin, &thick].map(|art| art.appearance.stroke().unwrap().width), [4.0, 8.0]);
+}
+
+/// A linked and an unlinked opacity mask with the same art share the placed one, and so do the masks nested in them.
+#[test]
+fn placed_art_shares_a_mask_that_is_linked_on_one_object_only() {
+    let masked = |id, inner: &Arc<Node>, linked| {
+        let mask = OpacityMask { art: inner.clone(), linked, ..OpacityMask::new(plain_square(1), true) };
+        Arc::new(plain_square(id).with_mask(Some(Box::new(mask))))
+    };
+    let pair = |id, inner: &Arc<Node>| Node::group(NodeId(id), vec![masked(id + 1, inner, true), masked(id + 2, inner, false)]);
+    let inner = Arc::new(pair(20, &Arc::new(plain_square(10))));
+    let mut art = pair(30, &inner);
+    crate::pattern::place_art(&mut art, Affine::translate((5.0, 0.0)), false);
+    let arts = |n: &Node| [0, 1].map(|i| mask_art(&n.children().unwrap()[i]).clone());
+    let [a, b] = arts(&art);
+    assert!(Arc::ptr_eq(&a, &b));
+    let [a, b] = arts(&a);
+    assert!(Arc::ptr_eq(&a, &b));
+    assert_eq!(a.geometric_bounds(), Some(Rect::new(5.0, 0.0, 15.0, 10.0)));
 }
 
 /// An envelope that clips bends no live art of hidden members, of what a nested clip group clips or

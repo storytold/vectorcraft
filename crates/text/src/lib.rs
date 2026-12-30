@@ -241,6 +241,10 @@ pub struct PositionedGlyph {
     /// In font units, `xf * pivot` is the drawn pen before the font's glyph offsets.
     /// A horizontal cluster carries that pen around its cell center when it turns.
     pub pivot: Point,
+    /// In font units, how far the font's pair kerning lifts the pen of a character that Character
+    /// Rotation turns: `xf * unturned` puts the point this far below [`Self::pivot`] on the baseline.
+    /// 0 without rotation, where the pen leaves the lift out.
+    pub pair_rise: f64,
     /// Character Rotation center in font units, including the prospective center at zero rotation.
     pub turn_center: Point,
     /// A ligature (one glyph that alone stands for several characters, grapheme clusters, of the

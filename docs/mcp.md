@@ -3105,7 +3105,9 @@ axis lines, tick marks and radar rings is stored as described below.
 it sets for each kind of label it reaches (value axis numbers, category labels, legend labels), and every label of that
 kind takes them when the graph is drawn again. The graph saves the paragraph attributes as `valuesPara`,
 `categoriesPara` and `legendPara` in its label styles, and still sets each label's alignment for its place. The legend
-leaves room for a legend label's stored indents, spacing and leading.
+leaves room for a legend label's stored indents, spacing and leading. `text.setStyle` and
+`text.setRangeStyle` store the character attributes they set in the same way when they style the whole text of a label,
+without a range or with one that takes all of it. A range that takes a part of the text stores nothing.
 
 When a graph is drawn again, its plot moves and scales with any move or scale of the graph made since it was last
 drawn. The graph saves the bounds of its art other than type as `placedArt` (and the bounds of all of its art as
@@ -3302,8 +3304,9 @@ the background when `against` or `opacity` is given;
 inside an object, group or layer that isolates its blending, the modes blend only with the art it holds);
 `opacity` (0 to 100) replaces that opacity. The live color adjustments (Effect › Color Adjustments and the Color
 Effects) of the fill or stroke row, the object, and its groups and layer recolor the color first, innermost first, as
-the canvas draws it, using each paint's own swatch link. A symbol stain replaces a solid paint with an unlinked
-color. `fix` answers a color that meets the level once the adjustments recolor it. With nothing selected, the
+the canvas draws it, using each paint's own swatch link. A full symbol stain gives a solid paint its own color and
+swatch link; a partial one mixes the two into a color that is linked only when both have one swatch. `fix` answers a
+color that meets the level once the adjustments recolor it. With nothing selected, the
 proxy shows the paint new art takes, and the color is drawn as a new path drawn now would draw it: with new art's
 appearance (its row's opacity, blend mode and adjustments), opacity and blend mode, inside the group or layer it would
 go into. A given `color` is drawn in Normal mode, at `opacity` or fully opaque, without adjustments.
@@ -3814,7 +3817,9 @@ and an Intertwine group, or a group or symbol instance with effects, that holds 
 its brush art takes. It gets more when the object holds a placed file, or an object with Rasterize, an SVG
 filter, Radial Blur or an inverted Vector Halftone without Clip to Art, and past the 4,096 objects that one measurement
 makes. Each copy in a repeat counts as a group and the objects in it, and each step of a blend as the objects in it.
-Each blend, envelope and repeat counts too, and so do those on other artboards. A symbol instance or
+Each blend, envelope and repeat counts too. Blends and envelopes on other artboards count as well. A repeat, group or
+symbol instance that lies off the artboard, with the most room its brushes could take, counts only when it holds one of
+the things that [Use Preview Bounds](#use-preview-bounds) lists for Fit to Artwork Bounds. A symbol instance or
 inline graphic counts only in a blend, envelope or repeat, or in an Intertwine group or object with effects that holds
 one, and an instance with effects that holds one counts itself. The objects that effects make count as well, those of a
 blend, envelope or repeat twice. The art of a 3D effect on an object that can draw brush art counts with the copies that
@@ -12924,8 +12929,12 @@ without `item`, `fill` on a grayscale or 1-bit image colorized by
 objects differ). Overprint Preview (`view.overprintPreview`) and Separations Preview show it; rendering approximates
 it by darkening (the stronger ink of each plate wins, so a colour overprinting itself stays that colour). In an object
 or group with a blend mode, an overprinting paint leaves a plate that gets no ink from it as it is, unless the object or
-a group around it is isolated: there it covers what is below it in the group. A single plate in Separations Preview shows
-that for every mode on the fills and strokes of paths and type, in groups and symbols too, as printed separations do, but
+a group around it is isolated: there it covers what is below it in the group. In a knockout group, and on a page with
+Page Knockout Group on, an overprinting object hides the members below it on every plate: a plate that gets no ink from it
+shows what is below the group there, and nothing on such a page. PDF and PostScript separations both follow this
+knockout rule, except between the steps of a live blend with Knockout Group on. Past 100,000 copied symbol objects
+in one frame, an instance knocks out in Separations Preview only where it still has paint. A single plate in Separations
+Preview shows that for every mode on the fills and strokes of paths and type, in groups and symbols too, as printed separations do, but
 not for brushed strokes, pattern paints, colorized images, placed files, live blends, a Repeater that samples its
 colors and objects with effects such as shadows or 3D, nor for what is below the paint in the same isolated group, nor
 for a symbol that is also drawn in type, in an isolated group or by an instance that repaints it, nor for the art of a
@@ -14014,8 +14023,9 @@ frame of area type, also when that object is a clipping path, and to a group, a 
 symbol instance.
 An image's own fills and strokes draw only when they carry a visible Convert to Shape or Outline Object effect: Convert
 to Shape sizes its shape from the image's box, Outline Object gives the outline of the image's opaque area, the
-effects after it reshape that shape, and the effects before it are left out. The opaque area is the pixels whose alpha
-is at least 50%. Its outline is traced as Image Trace's Black and White mode traces at threshold 128 (Paths and
+effects after it reshape that shape, and the effects before it are left out. A stroke of an image with a weight of 0
+draws as one of a path does when the Rasterize or SVG filter is listed after that effect. The opaque area is the pixels
+whose alpha is at least 50%. Its outline is traced as Image Trace's Black and White mode traces at threshold 128 (Paths and
 Corners at their defaults, no area left out as noise): the edge follows anti-aliased edges to a fraction of a pixel
 and is fitted with curves. Outline Object gives the image's frame when the image has no transparency (a format
 without alpha, or every pixel at least half opaque), when its pixels can't be read, when the outline would take more
@@ -14189,7 +14199,8 @@ Sack (`texture.texturizer`), Cracked Glaze (`texture.craquelure`), Mosaic Floor 
 (`id`, `name`, `category`: `builtIn`, `user` or `loaded`, `count`) and `graphicStyle.library {library}` returns one's
 styles in the `graphicStyle.list` shape (`library` is an id or a name). `graphicStyle.addFromLibrary {library, name? |
 names?}` copies styles into the document's Graphic Styles as one undo step (no names: the whole library); styles the
-document already has (same name and look) are reported under `existing`, a name another look has gets a number, and
+document already has (same name and look, whether or not the document's colors are linked to swatches) are reported
+under `existing`, a name another look has gets a number, and
 the patterns and brushes the styles paint with come along, including the brushes the strokes in those patterns' tiles
 use (a tile that comes in names each brush as the document does). If a matching style names a missing brush that the library
 supplies under that name, the style is reused and the brush is restored in the same undo step. Otherwise, a brush the
@@ -14582,8 +14593,9 @@ The item is named `name`; without it, after the object, else after the first lin
 A taken name gets a number, so give `library.use` the `name` in the reply.
 `library.get` lists them as `texts: [{name, thumbnail}]`.
 `library.use {kind: "text", item, place?, center?}` places one. `place: "copy"` (the default) places it on `center` with
-its formatting and styles, as a graphic is placed. `"withoutStyles"` places its text with the default character and
-paragraph attributes, no styles and Dynamic Text off; line breaks, inline symbols, ruby and the shape of the type stay. `"inline"` puts its
+its formatting and styles, as a graphic is placed. `"withoutStyles"` places its text with the character and
+paragraph attributes of the document's [Normal Character Style] and [Normal Paragraph Style], in the document's language,
+no other styles and Dynamic Text off; line breaks, inline symbols, ruby and the shape of the type stay. `"inline"` puts its
 text with its formatting into the type the Type tool edits, over the selected characters or at the caret, or into type
 object `id` over the bytes `start`..`end` (one of them alone is a caret; without them, the end of its text). When `id` is the
 type the Type tool edits and both are left out, the text replaces the selected characters or goes in at the caret: give the
@@ -15318,7 +15330,8 @@ blend that has the Repeater as a key makes new steps from the instances, as it d
 Repeater is in a group with that name. With Clipped Content on, the Repeater becomes a clip group that holds the
 boundary, unpainted, and the set.
 The effects of a Distorted Repeater stay live on the set, or on that clip group. A color sampled from the boundary becomes
-each instance's stain, which the Symbol Stainer changes and which, as every stain, draws in RGB. An instance that a stain
+each instance's stain, which the Symbol Stainer changes. A full stain draws and prints in its own color model and swatch;
+a partial one mixes with the art's color in the model they share, else in RGB. An instance that a stain
 does not color in full (gradients, patterns, images, brushes) or that has a stain or part changes keeps the sampled color,
 which stains do not change. In a knockout group, each instance knocks out as one object.
 Undo brings the Repeater back in one step. The command returns `ids`, the sets, which are then selected, and `symbols`,
@@ -16988,8 +17001,13 @@ reflected, stretched or sheared, or scaled while its art has geometry effects, a
 or a geometry effect on a group or type, which the canvas draws turned or scaled with each tile. A path in a compound
 shape keeps its gradient and pattern fills, which the compound shape does not paint. The geometry effects of a gradient or pattern fill (such as Offset Path)
 and those of the object shape the outline of the clip group, the gradient fits that outline and the tiles reach its
-box, as the canvas paints the fill; the expanded art does not keep them. With `fill: false` gradient and pattern fills
-stay live. `object.expand.info` answers which options have something to expand in the selection
+box, as the canvas paints the fill; the expanded art does not keep them. Copies that a Transform effect of the object
+makes and that the canvas paints one by one, such as copies with a gradient, a shadow or an opacity below 100, become
+separate objects, each with its own expanded fill. Gradient fills expand first and pattern fills after
+them. In each of these two steps, the expanded fills of all the copies of one path can hold 4,000,000 objects together.
+Copies that the first step made into separate objects count one by one in the second. The fills that a step would take
+past the limit stay, with the warning for effects that could not be applied in full. With `fill: false` gradient and pattern fills stay live.
+`object.expand.info` answers which options have something to expand in the selection
 (`{object, fill, stroke, gradient, appearance, symbolArt?, strokeArt?}`; `gradient` says whether Fill has a gradient fill, which Expand
 Gradient To applies to, that it turns into art: it is false when every such fill repeats or reflects in more than 256
 runs across the box it fills, which for type, symbol art included, is the box of each outline Object makes of a character,
@@ -18951,6 +18969,20 @@ graph's design copies when the graph or an object around it is selected, not whe
 Corners that equal the corners of the box being warped (`from`, or the selection's bounds) change nothing and add no undo step. This angle rule is
 VectorCraft's own.
 
+An envelope, a repeat and other live objects have no points of their own to warp, so each one moves as a whole, with
+the affine map that is closest to the warp at the center of the art it draws. An envelope can draw the art of a symbol
+instance past its own shape, and that art counts, also when the envelope is in a repeat. If the box of the
+art, with 1 pt added on each side, reaches past the warp's horizon, the object counts by the shapes of its envelopes.
+When the center is at or past the horizon, the distort is an error and nothing changes. This rule is VectorCraft's own.
+
+A placed gradient follows the warp at its own center, and each point of a freeform gradient follows the warp at its
+own place. This applies to objects warped by their points, including paths, compound paths, groups, and layers. When
+that place is at or past the warp's horizon, the gradient or point follows the warp at the center of its object.
+When the object's center is past the horizon too, the gradient or point follows the warp at the corner of the object's
+box farthest in front of the horizon. When the whole box is past the horizon, the gradient stays where it is. The
+gradient of an object that moves as a whole takes the same map as the object. Art on a perspective plane follows the
+same rule. This rule is VectorCraft's own.
+
 ```json
 {"name":"run_command","arguments":{"command":"object.distort","params":{"from":[-100,0,0,100],"angle":90,"corners":[[0,100],[0,0],[120,-20],[100,100]]}}}
 ```
@@ -20164,7 +20196,16 @@ flyout's Use Preview Bounds), the Transform panel's and Control bar's X, Y, W an
 `object.align`, `object.distribute` and `object.distributeSpacing` measure visual bounds, which include the strokes
 (see Stroke bounds and clicks). With Trim Inner Stroke Lobes on Tight Curves enabled, a stroke without a brush
 that loses a lobe is measured by its outlined area, including painted type paths, clipping paths and strokes in
-groups or symbol instances. Preview Bounds uses the full stroke when the trimmed outline is empty. Character
+groups or symbol instances. A brushed stroke is measured by its width together with the art that its brush draws,
+with the shadows and other effects in that art, also in groups, symbol instances, blends, envelopes and repeats.
+The random values of a brush change when its path moves, so a bristle brush and a brush with Random values count as
+far as they can paint past the path, and the box keeps its size when the object moves.
+One measurement makes at most 100,000 objects and anchors of brush art, counts them again for each other angle or
+scale it measures them at, and looks at up to 400,000 objects for them. The brushed strokes past that, and those in
+an object with a 3D effect or Vector Halftone or in type measured by its glyphs, are measured by their width. Past
+that limit the size readouts are marked as approximate, `object.pushTogether` returns a `warning`, and
+`object.setBounds` sizes the object by the box measured in this way.
+Preview Bounds uses the full stroke when the trimmed outline is empty. Character
 strokes and strokes in scaled symbols with nine-slice guides also keep their untrimmed measures. The preference is
 read each time a command measures, as Use
 Preview Bounds and Align to Glyph Bounds are, so an action's Align or Distribute step measures with the preferences
@@ -20178,9 +20219,11 @@ also hold the brush art of a brushed stroke, except in HP-GL, and in DXF and DWG
 the path of type. One measurement evaluates the brush art of up to 4,096 symbol instances, inline graphics, placed
 files, blends, envelopes and repeats, which the layers of a document share, from the bottom layer up. It estimates the
 brush art of the rest from the farthest their brushes can draw, with room for any random values of a brush, so the crop
-can have empty space there. An envelope can still draw past that estimate. The crops of HP-GL, DXF and DWG measure a
-brushed stroke by its width. In a blend, envelope or repeat, and on the path of type, DXF and DWG also leave room for
-its brush art.
+can have empty space there. An envelope can still draw past that estimate. Fit to Artwork Bounds does not count repeats,
+groups and symbol instances that lie off the artboard with the most room their brushes could take, unless they hold an
+effect, a clip, a blend, an envelope, a Repeater, type or a placed file, or a brush whose art has an effect, a clip, an
+image, type, a symbol or a brushed stroke. The crops of HP-GL, DXF and DWG measure a brushed stroke by its width. In a
+blend, envelope or repeat, and on the path of type, DXF and DWG also leave room for its brush art.
 When Direct Selection includes both anchors and whole objects, the selection bounds combine the anchor positions
 with the bounds of the whole objects, measured according to this preference.
 
@@ -20202,9 +20245,10 @@ fill or stroke paints, on the members of its groups that do not clip, and on a c
 Shadow adds a copy of the art moved by its X and Y Offset and grown by its Blur, an Outer Glow grows the art by its
 Blur and a Gaussian Blur by its Radius, a pixel filter by how far it paints, and Effect › Rasterize adds its image
 with Add Around Object. Create Clipping Mask clips the image and any earlier effects it contains to the art's
-outline, or after an earlier Rasterize with a white background, to that image. When the outline fills nothing, as a
-straight open path does, the image is empty and later shadows, glows, blurs and pixel filters other than an SVG
-filter add no reach. A Rasterize with a white background measures as its whole image, over the art with the same
+outline, or after an earlier Rasterize with a white background, to that image. The art's outline includes the images
+that Rasterize effects on white make of its fills and strokes and of the objects in it. When the outline fills
+nothing, as a straight open path does, the image is empty and later shadows, glows, blurs and pixel filters other
+than an SVG filter add no reach. A Rasterize with a white background measures as its whole image, over the art with the same
 room on every side for the effects before it, also after a Create Clipping Mask cut the paint. An object's own
 effects are measured around what it paints, without its unpainted members, its fills and strokes at 0% opacity and
 the art outside its clipping path, and its editing box is added to that. When a 3D effect draws a group, layer or
@@ -21557,20 +21601,33 @@ fraction `0.1` requires `t: 0.85`). A path or compound path with no closed subpa
 `stroke.widthProfile.setStart`.
 
 `object.puppetWarp {ids?, pins, moved, angles?, expand?}` warps art as rigidly as possible so that each pin (a point
-on the art) lands on its `moved` point. `angles` (degrees, or null for a free pin; as long as `pins`) holds the turn
-the art takes around a pin, as Alt-dragging near a selected pin with the Puppet Warp tool does: one pin with
+on the art) lands on its `moved` point. The mesh covers the art and about `expand` points around it. The mesh uses
+whole cells, so its edge is approximate. Every pin must be on the mesh. A pin off the mesh is an error that names it,
+and nothing changes. `angles` (degrees, or null for a free pin; as long as `pins`) holds the turn the art takes around
+a pin, as Alt-dragging near a selected pin with the Puppet Warp tool does: one pin with
 `angles: [90]` turns the art a quarter turn around it. `press_key` Escape between two `pointer_gesture` calls of a
 pin drag or a turn cancels it: the art, its pins and the selected pins go back to how the press found them, and no
 undo step is added.
 
 The Puppet Warp tool's pins live in the document while the same art stays selected (never saved; Undo and Redo take
-them back with the art). `object.puppetWarp.pins {ids?}` reads them: `pins` (where each sits on the shape the pins
+them back with the art). `object.puppetWarp.pins {ids?, expand?}` reads them: `pins` (where each sits on the shape the pins
 started from), `moved` (where it is now), `angles`, and `auto: true` while none was placed (the tool's automatic pins:
-the centre and the end of each limb). The pins belong to the objects in the reply's `ids`, in that order: give the same
-ids in the same order to read or change them (an id given again is left out). Art given by other ids has no pins of its
-own yet, so its reply has the automatic ones. Edit `moved`, `angles` or the lists and pass the result back to
+the center and the end of each limb). When no pin has moved or turned the art, `leftOut` counts placed pins omitted
+because the mesh does not cover them. The reply includes it only when the count is positive. If a pin has moved or
+turned the art, the reply can include pins whose rest points are off the mesh at the requested `expand`.
+`object.puppetWarp` refuses those pins. Give the same `ids` in the same order to read or change the pins (an id given
+again is left out). Art given by other ids has no pins of its own yet, so its reply has the automatic ones. Edit
+`moved`, `angles` or the lists and pass the result back to
 `object.puppetWarp`: with `rest: true` the warp always starts from that rest shape, so warps don't stack and putting
 a pin back restores the original; every pin must be on the art's mesh, and empty lists remove the pins.
+
+Type, images, symbol instances, repeats, envelopes and other objects without points of their own each move as a whole,
+with the warp at the center of the art they draw. The mesh covers the box of that art, so pins can go anywhere in it. A
+symbol instance counts by its symbol's art. A symbol edit restarts the pins only if it changes the bounds of the art
+the pinned objects draw in their rest or warped shape. A fill-only symbol edit keeps the pins on their rest shape.
+Editing the pinned objects also restarts the pins. When the pins restart, they start from the objects as they are,
+and pins outside the mesh are left out.
+This rule is VectorCraft's own.
 
 ```json
 {"name":"run_command","arguments":{"command":"object.puppetWarp.pins","params":{}}}
@@ -22337,7 +22394,8 @@ Objects pasted back into the document they were copied from use its composite fo
 the copy comes back by the same rules: under its own name, or a free name while other type in the document still names
 it. A symbol, pattern, brush or text style the document still has is used as it is, so a removed composite font that
 only its type names does not come back.
-`edit.pasteWithoutFormatting` sets the objects' own type in the default font instead and does not bring that type's
+`edit.pasteWithoutFormatting` sets the objects' own type in the character and paragraph attributes of the document's
+[Normal Character Style] and [Normal Paragraph Style] instead, its font and fill included, in the document's language, and does not bring that type's
 composite fonts; those that symbols, patterns and opacity masks use still come. The result reports `{ids, added, merged, renamed: [{kind, from,
 to}]}`, where a composite font's or such a family's `kind` is `compositeFont`.
 
@@ -22902,9 +22960,10 @@ become opaque black and the rest become transparent. The description of Effect �
 its own Bitmap conversion can keep partial alpha. These settings also provide the defaults of `object.rasterize`,
 whose params override them. That command makes process-color images, and its `clippingMask` puts the image in a
 clip group with the art's outline, or with the edges of the image that a Rasterize effect on white makes of the art
-when that effect does not clip to the art. Where a Transform effect moves such an image of a fill or stroke, the clip
-group has the edges of that image and the outline of the rest of the art, and so do exports and Expand Appearance of
-an object whose own Rasterize effect has `clippingMask`. With no params, `document.rasterEffectsSettings` reports the
+when that effect does not clip to the art. The art's outline includes the edges of such images of its fills and strokes
+and of the objects in it. Where a Transform effect moves such an image of a fill or stroke, the clip group has the
+edges of that image and the outline of the rest of the art, and so do exports and Expand Appearance of an object
+whose own Rasterize effect has `clippingMask`. With no params, `document.rasterEffectsSettings` reports the
 settings. Changes take one undo step.
 
 With `preserveSpotColors` (default true) and the document's `colorModel`, PDF export and Expand Appearance keep the spot
@@ -22919,9 +22978,15 @@ no exception for the blending mode when every spot ink of the object prints on a
 exceptions stay. The images of such an object show its overprints: an overprinting fill, stroke or character leaves the
 spot inks below it, and one without process ink leaves the process colors below it. A solid tint of a spot ink still
 replaces the tint of that ink below it, and process colors the process colors below them. When a symbol instance
-gives overprinting art another fill, stroke or stain, the color it shows decides what the art leaves below it. The color
-in the symbol's own art decides instead for an instance in a live blend or in a Repeater that samples its colors, and
-once the symbols of such instances in the object hold more than 200,000 objects together. Opacity masks inside the
+gives overprinting art another fill, stroke or stain, the color it shows decides what the art leaves below it. A partial
+stain mixes the art into process colors, so no spot ink's image holds a part of it, unless the art and the stain are
+tints of one swatch: those stay in its ink. The steps of a live blend follow the same rule. The color in the symbol's own
+art decides instead for an instance in a Repeater that samples its colors, and for instances past one of two limits for the
+object: copies of their symbols can hold 200,000 objects, and the keys and steps of blends with them another 200,000. A
+blend whose steps and copies do not all fit is past the limits as a whole, and leaves its room to later ones. Once
+2,000,000 objects were made for blends that did not fit, all later blends are past the limits too, whatever room is left.
+A partial stain past the limits mixes the amounts of each ink, so a spot ink can print where the mixed color has none; PDF
+export and print warn about it when the image is on a page. Opacity masks inside the
 rasterized art that use symbols, patterns, brush strokes or placed documents also use this fallback. Shadows and outer
 glows under vector art, and the images in SVG, are in process colors. With it off, every image is in process colors.
 
@@ -23030,9 +23095,10 @@ When only Transform effects follow Rasterize in the object's effects of a path, 
 symbol instance, they move the image that Rasterize makes of the art before them. When they make copies, with Random
 on or off, each copy carries the image, copies of copies included, for up to 1,001 places in all with the original. Past that, or
 where the object is drawn through other art (for example, with a 3D effect or Vector Halftone), Rasterize makes one
-image of the moved art and all its copies. The same holds where an earlier Transform makes copies that carry the
-raster effects listed before it (for example, Drop Shadow or an SVG filter, Transform with copies, Rasterize,
-Transform), for type, images and symbol instances in perspective, for a symbol instance whose active fill or stroke
+image of the moved art and all its copies. Where an earlier Transform makes copies that carry the raster effects
+listed before it (for example, Drop Shadow or an SVG filter, Transform with copies, Rasterize, Transform), the image
+that is moved holds all those copies with their raster effects. Rasterize also makes one image of the moved art for
+type, images and symbol instances in perspective, for a symbol instance whose active fill or stroke
 has a Rasterize effect of its own, and for type whose frame has effects, a brush, transparency, more than one fill
 or stroke, or a hidden one. The Transform effects turn and scale type about the box of its letters and its painted
 frame, without its inline graphics. Where the image is moved as described here, what a raster effect of the object's
@@ -23049,16 +23115,23 @@ effects before its own. Each image can have up to 1,001 places, and the fills an
 outline of the rest of the art, as one area. One past the limits keeps as many of its later images as fit in what the
 earlier fills and strokes leave. One with none that fits is drawn as an image of its moved art, and so is
 each fill and stroke of an object that has a live-effect plug-in, has Outline Stroke on the object or on a fill, or
-has more than one fill or stroke that its own Transform effect copies. A stroke's own Feather, Inner Glow and
-`clippingMask` cut its image to the outline of the stroke with its arrowheads or of its brush art, and the image moves
-with that outline.
-After Rasterize on white without `clippingMask`, Feather and Inner Glow follow the edges of the image.
+has more than one fill or stroke that its own Transform effect copies. When a Transform before Rasterize in the
+effects of a fill or stroke makes copies that each carry the raster effects listed before it, such as Drop Shadow, the
+image that is moved holds the copies with those effects. Without such effects, a fill or stroke with a gradient,
+arrowheads, an opacity below 100 or the even-odd fill rule is also drawn as an image of its moved art when such a
+Transform makes copies. The same goes for one with an SVG filter before a Transform that makes copies, for one with
+Transform Patterns or Scale Strokes & Effects on in a Transform before Rasterize, and for a stroke whose copies carry raster effects and that has a Feather, an Inner Glow or `clippingMask` of its own. A stroke's own Feather,
+Inner Glow and `clippingMask` cut its image to the outline of the stroke with its arrowheads or of its brush art, and
+the image moves with that outline.
+After Rasterize on white without `clippingMask`, Feather and Inner Glow follow the edges of the image. On an object
+or a group, they also follow the edges of such images of the fills, strokes and objects in it.
 When Feather, Inner Glow or a second Rasterize with `clippingMask` is listed after a Transform that moves the image of
 an earlier Rasterize in the stroke's effects, and all three are visible, no image is placed, and the stroke's raster
 effects apply to the moved art. A fill's or stroke's own Rasterize on type, an image, a symbol instance, a group or a layer makes its image of the
 moved art.
 Where each copy carries the image, Expand Appearance makes a group with the image in each place if Rasterize is the
-only visible raster effect in the object's own list and the image is within the size limits above.
+only visible raster effect in the object's own list, other than those that the copies in the image carry, and the image
+is within the size limits above.
 The group leaves out a copy that a Transform flattens to a line or a point, such as with `scaleH: 0`; when one place
 is left, the result is that place's image, without a group around it. With `clippingMask`, the image in each place is in a clip group of its own
 with the art's outline, also when one place is left. An image that keeps spot inks is a group of images in each
@@ -23076,9 +23149,9 @@ As many of the later images as the limits allow stay nested. The images that obj
 place, the painted frame or path of type included, count toward the same limits on draws and nesting as the images of
 the instance, those in an inline graphic count with the images around its type, and those in the file of a placed
 document count with the images around the placed document. There too, as many of the later images as fit are placed.
-When the copied art can't be painted as one path, as with both a fill and a stroke, each copy is an object of its own
-in that image, and the later Transform effects place the image the same way. With Transform Patterns or Scale Strokes
-& Effects on, Rasterize makes one image of all the copies. The number of anchors in its art does not limit how often
+When the copied art can't be painted as one path, as with both a fill and a stroke or with Transform Patterns or Scale
+Strokes & Effects on, each copy is an object of its own in that image, and the later Transform effects place the image
+the same way. The number of anchors in its art does not limit how often
 an image is placed, but the copies stop before one would reach past 1,000,000,000 pt from the origin. Copies of the art
 stop there too, and at 2,000,000 anchors in all; the rest are left out. After a Rasterize with a transparent background,
 Feather, Inner Glow and `clippingMask` follow the outline of the art in the
@@ -23151,7 +23224,10 @@ Ink Outlines (`brushStrokes.inkOutlines`) and Sumi-e (`brushStrokes.sumiE`), the
 Mezzotint pattern (`pixelate.mezzotint`), the Halftone Pattern screen (`sketch.halftonePattern`), the grain and
 streaks of Grain (`texture.grain`) and the field lines of De-Interlace (`video.deinterlace`). De-Interlace's lines
 turn about the object's center; when they end up parallel to the rows or columns of the raster grid, they move to the
-nearest ones. The surface of Rough Pastels keeps the page's axes. An uneven scale can change the direction of the
+nearest ones. At an edge of the art's bounds, a line that De-Interlace takes out becomes a copy of the line inside.
+The bounds of type include its layout box or frame, and those of art with a shadow or blur include the room for it. The
+empty lines there count as lines of the art, so the first line of the letters or shape can be taken out.
+The surface of Rough Pastels keeps the page's axes. An uneven scale can change the direction of the
 strokes of these five Brush Strokes filters, and it stretches the Texturizer surface. It does not turn or stretch the
 patterns of the other filters.
 Putting Transform before one of these filters applies the filter to the already transformed art using its own axes.
@@ -24441,6 +24517,15 @@ targeted. In isolation mode a layer that is not inside the isolated layer is not
 inside the isolated layer ends up selected, and nothing does when a group is isolated. A released object that is hidden,
 locked or outside the isolated object is not selected, and neither is the isolated group itself. The slice of a symbol
 instance, or of a layer that holds one, covers the symbol's art.
+
+The slice of an object inside another object covers the object as that one draws it, which is VectorCraft's own rule. A
+path in a compound path or compound shape is measured with the stroke of the compound. An object in an envelope is
+measured where the envelope draws it, and an object in a Repeat by the box around all of its copies. A clipped Repeater
+uses the box of its clip outline, and copies that only touch that box contribute no slice area. When the boundary's
+effects reshape the copies after placement, the whole distorted Repeat's box conservatively measures each source,
+with its stroke reach unchanged. In an envelope, in a distorted Repeater, and in a Repeat that turns, scales or flips
+its copies, a stroke with miter joins counts as reaching to its miter limit on every side, so the slice can be larger
+than the art.
 
 The Object → Slice commands act on the selected slices: the ones `select.object.slices` (Select → Object → Slices)
 selects, and the selected objects that are object slices. `slice.list` reports both kinds as `selected`.
@@ -27746,6 +27831,10 @@ of all of them. Type that is hidden or locked, inside a hidden or locked group o
 the isolated group does not count as selected, and such frames of a thread are left out. It is off while no other type
 is selected, and records no undo step.
 
+When text flows from one frame into another, its patterns and placed gradients stay where they are on the page, also
+when the frames are turned differently. Releasing a frame and breaking a thread keep the story's ruby and leave the
+story in the fonts its file carries.
+
 In every thread, a paragraph that continues from one frame into the next has its first line, first-line indent and
 bullet or number in the frame where it starts. In the next frame its first line starts where its wrapped lines start,
 and it has no bullet or number. In a frame that is no longer threaded (after `text.thread.releaseSelection` or
@@ -28150,7 +28239,10 @@ the same paragraph, as Shift+Enter does; `char: "paragraphReturn"` inserts a lin
 - `flLigatures` (default `false`): ff, fl and ffl become U+FB00, U+FB02 and U+FB04. The longest match is taken first.
 - `quotes` (default `true`): straight quotes become the Document Setup quotes. A `'` between two
   Latin, Greek, Cyrillic or Armenian letters, ligature characters included, is an apostrophe and becomes `’`; one after
-  the last letter of a word, or between letters of other scripts (`東'京`), becomes the closing single quote. With
+  the last letter of a word, or between letters of other scripts (`東'京`), becomes the closing single quote. After a
+  short Greek word that loses its last vowel (`απ'`, `κι'`, `σ'`, `αλλ'`) it is an apostrophe too, unless an opening
+  single quote stands right before the word, or the word is one letter and a single quote before it in the paragraph is
+  not closed. With
   straight single quotes picked in Document Setup it stays `'`. Quotes typed with Use Typographer's Quotes on follow
   the same rule: the closing quote becomes `’` when such a letter is typed after it. Where the closing single quote also
   closes double quotes, as in Bulgarian and Lithuanian, the typed one stays a quote: typing `a'b` gives `a“b`, and Smart
@@ -30436,7 +30528,8 @@ language, font_family, font_style, fill, …}`), and `paraStyle.list` and `libra
   does not set it, applied without `clearOverrides`, and a deleted style leave the characters as they are, as with the
   other attributes. A document keeps which characters have such a value; setting the attribute on them, to the same
   value too, makes it their own. A language that is the document's follows the styles also when it was set, and so does
-  English: USA, the default language, where no style sets a language.
+  English: USA, the default language, where no style sets a language. `clearOverrides` leaves type in English: USA as it
+  is, in `charStyle.apply` too.
 - A change of [Normal Character Style] or [Normal Paragraph Style] (`redefine`, `setAttrs`, `edit`, and for the
   character style `file.newProfiles.applyDefaults`) also reaches text in the other styles of its kind, for the
   attributes that those styles do not set. Attributes set on the text stay, as do character attributes set by the paragraph's style.
@@ -34503,9 +34596,9 @@ records the value used, and a replay of that entry scales corners the same way w
 | `addon.arrange.swap` | `size` (false); `scaleStrokes` (the Scale Strokes & Effects preference); `corners` (the Scale Corners preference); `patterns` (the Transform Pattern Tiles preference) | Swaps the bounds centres of exactly two selected objects (off otherwise); with `size`, each also takes the other's width and height. |
 | `addon.arrange.replace` | `fit`: `keep`, `bounds` (the replaced object's width and height), `proportional` (fits inside them) (`keep`); `scaleStrokes`; `corners` (the Scale Corners preference); `patterns` (the Transform Pattern Tiles preference); `keep` (false) | Puts a copy of the topmost selected object centred on each of the other selected objects, in that object's place in the stacking order; the replaced objects are deleted unless `keep` (the copy then goes right above each). Needs two objects or more; the copies are selected. An error when the copies after the first, and the copies of opacity masks that objects in the first share, would hold more than 250,000 objects in all, the art of their opacity masks included. → `{ids}` |
 | `addon.arrange.size` | `width`, `height` pt, 0.001…1000000 (at least one); `proportional` (false: a side not given stays; true: it follows the given one in proportion); `reference` 0…8 (4, the centre); `scaleStrokes`; `corners` (the Scale Corners preference); `patterns` (the Transform Pattern Tiles preference) | Gives every selected object that width and height, keeping its reference point in place (the 9-point grid row by row from the top-left). |
-| `addon.arrange.match` | `source`: `key` (the key object, `select.key`), `top` (the frontmost selected object), `bottom` (the backmost) (the key object when the selection has one, else `top`); `size`: `none`, `width` (the height follows in proportion), `height` (the width follows in proportion), `both` (`none`); `rotate` (false); `stacking` (false); `reference` 0…8 (4, the center); `scaleStrokes`; `corners` (the Scale Corners preference); `patterns` (the Transform Pattern Tiles preference); at least one of `size`, `rotate` and `stacking` | Makes the other selected objects (at most 20000) match the source, which stays as it is. `size` gives each one the source's width, height or both, measured in each object's own bounding-box frame after it is turned, with no smallest scale; the side that follows in proportion follows the object's box before the match. Art that is aligned to the pixel grid is measured before it snaps. `rotate` turns each one to the source's bounding-box angle; both keep each object's reference point in place. `stacking` puts the others directly above the source, in its layer or group, in the order they had. `source: "key"` without a key object, a `size` that takes a width or a height the source or a target does not have, a `size` that a stroke or an effect that does not scale keeps a target from reaching, and a `stacking` match that would move a clipping path, are refused. When the others are already directly above the source, a `stacking` match leaves their places as they are; otherwise it is also refused when the source's layer or group or a target's own layer or group is locked, when it would take a target out of the blend input it is in (a blend's input objects and the art inside each one stay in that input; to restack the blend itself, select the whole blend), when it would put a target where the Layers panel does not allow it (among a blend's inputs, for example), or when it would move art into, out of or within a Live Paint group. A turned object with a live effect that moves it keeps its measured reference point in place. With Use Preview Bounds, for an object the match turns that carries a visible geometry or 3D effect or a live compound shape on itself or on art inside it, or a visible geometry or 3D effect in the art of a symbol it places, the match is refused when pixel snapping would move that object's reference point or change a dimension it was asked to match. The same refusal applies, with or without Use Preview Bounds, to a turned object that is pixel-aligned or holds pixel-aligned art or an instance of a pixel-aligned symbol. To match places, use `object.align {to: "key"}`. → `{source, count}` |
+| `addon.arrange.match` | `source`: `key` (the key object, `select.key`), `top` (the frontmost selected object), `bottom` (the backmost) (the key object when the selection has one, else `top`); `size`: `none`, `width` (the height follows in proportion), `height` (the width follows in proportion), `both` (`none`); `rotate` (false); `stacking` (false); `reference` 0…8 (4, the center); `scaleStrokes`; `corners` (the Scale Corners preference); `patterns` (the Transform Pattern Tiles preference); at least one of `size`, `rotate` and `stacking` | Makes the other selected objects (at most 20000) match the source, which stays as it is. `size` gives each one the source's width, height or both, measured in each object's own bounding-box frame after it is turned, with no smallest scale; the side that follows in proportion follows the object's box before the match. Art that is aligned to the pixel grid is measured before it snaps. With Use Preview Bounds, an object whose brush art keeps it from the exact size, such as the whole copies of a scatter brush, takes that size by the width of its strokes. `rotate` turns each one to the source's bounding-box angle; both keep each object's reference point in place. `stacking` puts the others directly above the source, in its layer or group, in the order they had. `source: "key"` without a key object, a `size` that takes a width or a height the source or a target does not have, a `size` that a stroke or an effect that does not scale keeps a target from reaching, and a `stacking` match that would move a clipping path, are refused. When the others are already directly above the source, a `stacking` match leaves their places as they are; otherwise it is also refused when the source's layer or group or a target's own layer or group is locked, when it would take a target out of the blend input it is in (a blend's input objects and the art inside each one stay in that input; to restack the blend itself, select the whole blend), when it would put a target where the Layers panel does not allow it (among a blend's inputs, for example), or when it would move art into, out of or within a Live Paint group. A turned object with a live effect that moves it keeps its measured reference point in place. With Use Preview Bounds, for an object the match turns that carries a visible geometry or 3D effect or a live compound shape on itself or on art inside it, or a visible geometry or 3D effect in the art of a symbol it places, the match is refused when pixel snapping would move that object's reference point or change a dimension it was asked to match. The same refusal applies, with or without Use Preview Bounds, to a turned object that is pixel-aligned or holds pixel-aligned art or an instance of a pixel-aligned symbol. To match places, use `object.align {to: "key"}`. → `{source, count}` |
 | `addon.arrange.groupOverlapping` | none | Groups the selected objects (at most 20000) wherever their visual bounds overlap or touch, chains included: when A overlaps B and B overlaps C, all three go in one group. Only objects in the same layer or group are grouped together; objects that overlap nothing stay as they are. Each new group goes where its frontmost member was in the stacking order, and the groups and the objects left alone stay selected; with nothing overlapping it makes no step. Needs two objects or more. → `{groups: [id…], grouped}` (how many objects went into groups) |
-| `addon.arrange.groupRows` | `direction`: `row` (vertical extents), `column` (horizontal extents) (`row` when omitted; `null` is invalid). Parameters must be an object. | Groups the selected objects (at most 20000) into one group for each row (column): an object joins a row when its visual bounds overlap the row's extent from top to bottom (left to right). Measurement includes strokes and vector effects, measures a clipping group by its mask, and excludes raster effects such as shadows, glows, and blurs. Extents that only touch stay apart, and an object that overlaps two rows joins them into one. Only objects in the same layer or group and on the same artboard (the one holding the object's center, else the one it overlaps most) share a row. Objects outside all artboards, locked or hidden objects, clipping masks, layers, and sublayers stay in place. Every grouping candidate must have a parent that is a layer or group. The command rejects selections containing editable live blend keys, direct children of Shaper groups, live compound shapes, Objects on Path groups, or Live Paint groups, and any descendants of live graphs. Complete live groups and graphs can be grouped with other artwork. An object alone in its row stays as it is. Each new group goes where its frontmost member was in the stacking order, and the groups (top to bottom, or left to right) and the objects left alone stay selected; with no row of two objects or more it makes no step. Needs two objects or more. → `{groups: [id…], grouped}` (how many objects went into groups) |
+| `addon.arrange.groupRows` | `direction`: `row` (vertical extents), `column` (horizontal extents) (`row` when omitted; `null` is invalid). Parameters must be an object. | Groups the selected objects (at most 20000) into one group for each row (column): an object joins a row when its visual bounds overlap the row's extent from top to bottom (left to right). Measurement includes strokes, the art that brushes draw along them, and vector effects, measures a clipping group by its mask, and excludes raster effects such as shadows, glows, and blurs, except those in the art of a brush. Extents that only touch stay apart, and an object that overlaps two rows joins them into one. Only objects in the same layer or group and on the same artboard (the one holding the object's center, else the one it overlaps most) share a row. Objects outside all artboards, locked or hidden objects, clipping masks, layers, and sublayers stay in place. Every grouping candidate must have a parent that is a layer or group. The command rejects selections containing editable live blend keys, direct children of Shaper groups, live compound shapes, Objects on Path groups, or Live Paint groups, and any descendants of live graphs. Complete live groups and graphs can be grouped with other artwork. An object alone in its row stays as it is. Each new group goes where its frontmost member was in the stacking order, and the groups (top to bottom, or left to right) and the objects left alone stay selected; with no row of two objects or more it makes no step. Needs two objects or more. → `{groups: [id…], grouped}` (how many objects went into groups) |
 | `addon.arrange.randomizeOpacity` | `min`, `max` % 0…100 (30, 100; `min` not more than `max`); `seed` whole number (0); `ids` (the selection) | Gives each selected object its own opacity (the object opacity the Transparency panel sets), picked at random and evenly from `min` to `max`; the same seed, objects and range give the same opacities. Groups take one opacity of their own; the objects inside keep theirs. A run that changes no opacity, such as `min` and `max` both at the opacity every object has, records no undo step. → `{count}` |
 | `addon.arrange.sort` | `by`, `apply`: `width`, `height`, `area` (width × height), `x` (left edge), `y` (top edge), `opacity` (%), `stacking` (stacking order from the back) (`area`, `stacking`); `order`: `ascending` (small to large), `descending` (large to small), `random` (`ascending`); `distribute` (false); `seed` whole number (0, for `random`); `scaleStrokes`; `corners` (the Scale Corners preference); `patterns` (the Transform Pattern Tiles preference); `ids` (the selection) | Sorts the selected objects (at most 20000) by `by` and gives them the values of `apply` in that order: the first gets the smallest value. Without `distribute` the objects trade the values they have; with it the values step evenly from the smallest to the largest. A width, height or area changes about each object's centre (an area in proportion), a place moves the top-left corner. Stacking order always trades places, and only among objects in the same layer or group. Needs two objects or more. → `{count}` |
 | `addon.arrange.artboardGuides` | `offset` pt −1000000…1000000 (0: on the artboard's edges; more than 0 outside them, less than 0 inside); `artboards` [index…] (0-based; the active artboard); `artboard` index (the active artboard, which the app passes; the view's when left out, and the journal then records it for a replay); `all` (false; true: every artboard; not with `artboards`) | Adds a rectangular guide path around each of those artboards, `offset` from its edges, on the topmost top-level layer named Artboard Guides (made above the other layers when there is none; it keeps its lock and visibility). It acts on artboards, not on the selection. The guides have the current paint, which `view.guides.release` gives back with the path. A guide anywhere in that layer with the same rectangle is not added again, and a run that adds none makes no step. An inset that leaves an artboard no width or no height, and a guide edge past the document's coordinate limit (4,000,000 pt from the origin on a standard canvas, 1,000,000,000 pt on an infinite canvas), are errors. Off without artboards. → `{ids, layer, skipped}` |
