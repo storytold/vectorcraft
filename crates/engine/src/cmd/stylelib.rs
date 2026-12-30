@@ -14,7 +14,9 @@ use vectorcraft_color::{Paint, cms};
 use vectorcraft_doc::source::Source;
 use vectorcraft_doc::style_libs::{self, STYLE_LIBRARIES, STYLES_EXT, builtin_style_library};
 use vectorcraft_doc::swatches::{graph_paints, node_paints};
-use vectorcraft_doc::{Appearance, AppearanceItem, ClippingPathAt, Document, GraphicStyle, Node, NodeKind, PatternDef, StyleLibrary};
+use vectorcraft_doc::{
+    Appearance, AppearanceItem, ChangedMasks, ClippingPathAt, Document, GraphicStyle, Node, NodeId, NodeKind, PatternDef, StyleLibrary,
+};
 
 use super::clipboard::resources::same_wrapped_now;
 use super::menucmds::squash;
@@ -191,24 +193,120 @@ fn tile_options(pattern: &PatternDef) -> PatternDef {
     PatternDef { name: String::new(), art: vec![], ..pattern.clone() }
 }
 
-/// `art` as a library holds it, unlinked from swatches and graphic styles, without what does not change its look.
-fn tile_art_for_comparison(art: &[Arc<Node>], doc: Option<&Document>) -> Vec<Arc<Node>> {
-    let mut art = clipping_paths_on_top(&copy_tile_art(&mut Document::new(1.0, 1.0), art));
-    art.iter_mut().for_each(|node| style_libs::unlink_art_with_inks(Arc::make_mut(node), doc));
-    art.iter().map(|node| Arc::new(vectorcraft_doc::comparable_art(node))).collect()
+/// Pattern tile art for normalized comparison. Shared opacity mask art is stored once, separately from
+/// the objects that use it.
+struct TileTrees {
+    /// The `roots` objects of the tile, then the art of each mask. The masks in a tree have an empty
+    /// group for their art, and the numbers beside it are the places of that art here, mask by mask.
+    trees: Vec<(Arc<Node>, Vec<usize>)>,
+    roots: usize,
+}
+
+impl TileTrees {
+    /// Collect the tile's roots and mask art, preserving IDs until normalization.
+    fn of(tile: &[Arc<Node>]) -> Self {
+        let empty = Arc::new(Node::group(NodeId(0), vec![]));
+        let mut art = tile.to_vec();
+        let mut places: HashMap<*const Node, usize> = HashMap::new();
+        let mut trees = vec![];
+        while let Some(mut tree) = art.get(trees.len()).cloned() {
+            let mut masks = vec![];
+            take_mask_art(&mut tree, &mut |mask| {
+                let place = *places.entry(Arc::as_ptr(&mask)).or_insert_with(|| {
+                    art.push(mask);
+                    art.len() - 1
+                });
+                masks.push(place);
+                Arc::clone(&empty)
+            });
+            trees.push((tree, masks));
+        }
+        Self { trees, roots: tile.len() }
+    }
+
+    /// `tile` as a library holds it: detached from its drawing and unlinked from the swatches and graphic
+    /// styles of `doc`, wherever each clip keeps its clipping path and whatever ids the objects have
+    /// ([`vectorcraft_doc::comparable_art`]).
+    fn comparable(tile: &[Arc<Node>], doc: Option<&Document>) -> Self {
+        let Self { mut trees, roots } = Self::of(tile);
+        let mut d = Document::new(1.0, 1.0);
+        let empty = Arc::new(Node::group(NodeId(0), vec![]));
+        for (i, (tree, places)) in trees.iter_mut().enumerate() {
+            // Fitted text binds to the first sibling with the stored id in the original order.
+            // A connector in mask art stays bound to objects of that art, as in a copy of the mask.
+            let mut copy = Arc::new(if i < roots { d.reid(tree) } else { d.reid_with_connectors(tree) });
+            if !places.is_empty() {
+                // A token carries each mask's place with its owner when clipping paths move.
+                let mut original = places.iter().copied();
+                take_mask_art(&mut copy, &mut |art| original.next().map_or(art, |place| Arc::new(Node::group(NodeId(place as u64), vec![]))));
+            }
+            Arc::make_mut(&mut copy).put_clipping_paths_with(ClippingPathAt::Top, &mut ChangedMasks::default());
+            if !places.is_empty() {
+                places.clear();
+                take_mask_art(&mut copy, &mut |token| {
+                    places.push(token.id.0 as usize);
+                    Arc::clone(&empty)
+                });
+            }
+            // The art of a mask is a tree of its own, and shows spot inks as a mask does.
+            let unlink = if i < roots { style_libs::unlink_art_with_inks } else { style_libs::unlink_mask_art_with_inks };
+            unlink(Arc::make_mut(&mut copy), doc);
+            *tree = Arc::new(vectorcraft_doc::comparable_art(&copy));
+        }
+        Self { trees, roots }
+    }
+
+    /// Is this the same art as `other`, whichever objects of each share their masks? Each pair of masks is
+    /// compared once.
+    fn same(&self, other: &Self) -> bool {
+        if self.roots != other.roots {
+            return false;
+        }
+        let mut seen = HashSet::new();
+        let mut left: Vec<(usize, usize)> = (0..self.roots).map(|i| (i, i)).collect();
+        while let Some((have, wanted)) = left.pop() {
+            let ((have, have_masks), (wanted, wanted_masks)) = (&self.trees[have], &other.trees[wanted]);
+            if have_masks.len() != wanted_masks.len() || have != wanted {
+                return false;
+            }
+            left.extend(have_masks.iter().copied().zip(wanted_masks.iter().copied()).filter(|pair| seen.insert(*pair)));
+        }
+        true
+    }
+}
+
+/// Replace each opacity mask's art in tree `n` through `replace`, visiting owners in tree order.
+/// Each mask's art is visited as a whole. Only the nodes on the way to a mask are copied.
+fn take_mask_art(n: &mut Arc<Node>, replace: &mut dyn FnMut(Arc<Node>) -> Arc<Node>) {
+    if n.extras().mask.is_some()
+        && let Some(mask) = Arc::make_mut(n).extras_if_any().and_then(|e| e.mask.as_deref_mut())
+    {
+        mask.art = replace(Arc::clone(&mask.art));
+    }
+    for i in 0..n.children().map_or(0, Vec::len) {
+        let Some(child) = n.children().and_then(|children| children.get(i)) else { continue };
+        let mut new = Arc::clone(child);
+        take_mask_art(&mut new, replace);
+        if !Arc::ptr_eq(&new, child)
+            && let Some(slot) = Arc::make_mut(n).children_mut().and_then(|children| children.get_mut(i))
+        {
+            *slot = new;
+        }
+    }
 }
 
 /// `art` with each clip's clipping path on top, for comparison: a library file keeps it first.
 fn clipping_paths_on_top(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
     let mut art = art.to_vec();
+    let mut masks = ChangedMasks::default();
     for root in &mut art {
-        Arc::make_mut(root).put_clipping_paths(ClippingPathAt::Top);
+        Arc::make_mut(root).put_clipping_paths_with(ClippingPathAt::Top, &mut masks);
     }
     art
 }
 
 fn same_tile_art(d: &Document, have: &[Arc<Node>], wanted: &[Arc<Node>]) -> bool {
-    tile_art_for_comparison(have, Some(d)) == tile_art_for_comparison(wanted, None)
+    TileTrees::comparable(have, Some(d)).same(&TileTrees::comparable(wanted, None))
 }
 
 /// Compare the options and the artwork a library adds after the artwork is detached from its drawing,
@@ -220,7 +318,7 @@ fn same_tile_art(d: &Document, have: &[Arc<Node>], wanted: &[Arc<Node>]) -> bool
 fn matching_pattern<'a>(d: &'a Document, def: &PatternDef, brushes: &Brushes) -> Option<&'a PatternDef> {
     let wanted = tile_options(def);
     let wanted_key = tile_key(&def.art);
-    let wanted_art = LazyCell::new(|| tile_art_for_comparison(&wanted_key, None));
+    let wanted_art = LazyCell::new(|| TileTrees::comparable(&wanted_key, None));
     let (lacking, whole): (Vec<&PatternDef>, Vec<&PatternDef>) = d
         .patterns
         .iter()
@@ -230,7 +328,7 @@ fn matching_pattern<'a>(d: &'a Document, def: &PatternDef, brushes: &Brushes) ->
     [whole, lacking].into_iter().find_map(|tiles| {
         let exact = tiles.iter().find(|p| tile_key(&p.art) == wanted_key);
         exact
-            .or_else(|| tiles.iter().find(|p| tile_art_for_comparison(&tile_key(&p.art), Some(d)) == *wanted_art))
+            .or_else(|| tiles.iter().find(|p| TileTrees::comparable(&tile_key(&p.art), Some(d)).same(&wanted_art)))
             .or_else(|| tiles.iter().find(|p| same_wrapped_now(&tile_key(&p.art), &wanted_key, |a, b| same_tile_art(d, a, b))))
             .copied()
     })
@@ -596,7 +694,8 @@ mod tests {
     use std::sync::Arc;
     use vectorcraft_color::{Color, Paint};
     use vectorcraft_doc::{
-        Appearance, AppearanceItem, CharStyle, Document, GraphicStyle, Node, NodeId, NodeKind, PatternDef, StrokeLayer, StyleLibrary, TextObject,
+        Appearance, AppearanceItem, CharStyle, Document, GraphicStyle, Node, NodeId, NodeKind, OpacityMask, PatternDef, StrokeLayer, StyleLibrary,
+        TextObject,
     };
     use vectorcraft_eps::STYLES_UNREAD;
 
@@ -722,6 +821,93 @@ mod tests {
         assert_eq!(matching_pattern(&d, &lib.patterns[0], &brushes).map(|p| p.name.as_str()), Some("Clipped"));
         d.patterns[0].art = vec![clip(0)];
         assert!(matching_pattern(&d, &lib.patterns[0], &brushes).is_none(), "the other square clips");
+    }
+
+    #[test]
+    fn library_pattern_matches_the_copied_fitted_path_with_duplicate_ids() {
+        use craft_geom::{Affine, shapes};
+        use vectorcraft_doc::fitted_text::FittedPath;
+        use vectorcraft_doc::{ClippingPathAt, TextKind};
+
+        let path_id = NodeId(1);
+        let square = |size| Node::path(path_id, shapes::rectangle(Rect::new(0.0, 0.0, size, size)), Appearance::default_art());
+        let mut clipping_path = square(80.0);
+        clipping_path.set_clipping_path(true);
+        let fitted = FittedPath { path: path_id, contour: 0, distance: 0.0, reversed: false };
+        let mut text = TextObject::point(Point::ZERO, "Hi", CharStyle::default());
+        text.kind = TextKind::OnPath { path: fitted.type_path(&clipping_path, Affine::IDENTITY).unwrap(), start: 0.25, end: None };
+        text.fitted = Some(Box::new(fitted));
+        let text = Node::new(NodeId(2), NodeKind::Text(Box::new(text)));
+        let mut clip = Node::group(NodeId(3), vec![Arc::new(clipping_path), Arc::new(square(40.0)), Arc::new(text)]);
+        clip.set_clips(true);
+        let lib = StyleLibrary { patterns: vec![PatternDef::new("Clipped type", vec![Arc::new(clip.clone())])], ..Default::default() };
+        let wanted = &lib.patterns[0];
+        let mut d = Document::new(100.0, 100.0);
+        let mut same = d.reid(&clip);
+        same.put_clipping_paths(ClippingPathAt::Top);
+        clip.put_clipping_paths(ClippingPathAt::Top);
+        let different = d.reid(&clip);
+        for (copy, matches) in [(different, false), (same, true)] {
+            d.patterns = vec![PatternDef { art: vec![Arc::new(copy)], ..wanted.clone() }];
+            let brushes = Brushes::new(&d, &lib);
+            assert_eq!(matching_pattern(&d, wanted, &brushes).is_some(), matches);
+            assert_eq!(super::same_tile(&d.patterns[0], wanted, &brushes), matches);
+        }
+    }
+
+    /// Comparing a document's pattern with a library's holds the art of an opacity mask that the tile's
+    /// objects share once, and the mask inside it once, with brush names and the place of a clipping path
+    /// that differ. The patterns match whichever of them shares the masks, and not when a mask differs.
+    #[test]
+    fn comparing_patterns_copies_an_opacity_mask_that_objects_share_once() {
+        let square = |id| Node::path(NodeId(id), craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0)), Appearance::default_art());
+        let brushed = |id| {
+            let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 1.0);
+            stroke.brush = Some("Nib".into());
+            let mut n = square(id);
+            n.appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Default::default() }.into();
+            n
+        };
+        // `apart`: each object has a copy of the mask.
+        let tile = |base: u64, clip_first: bool, apart: bool, opacity: f32| {
+            let mut inner = brushed(base + 1);
+            inner.opacity = opacity;
+            let inner = OpacityMask::new(inner, true);
+            let mut path = square(base + 2);
+            path.set_clipping_path(true);
+            let mut members = vec![Arc::new(path)];
+            for id in base + 3..base + 5 {
+                members.push(Arc::new(square(id).with_mask(Some(Box::new(inner.clone())))));
+            }
+            if !clip_first {
+                members.rotate_left(1);
+            }
+            let mut clip = Node::group(NodeId(base + 5), members);
+            clip.set_clips(true);
+            let mask = OpacityMask::new(clip, true);
+            let own = || if apart { OpacityMask::new(Node::clone(&mask.art), true) } else { mask.clone() };
+            let art = (base + 6..base + 9).map(|id| Arc::new(square(id).with_mask(Some(Box::new(own()))))).collect();
+            PatternDef::new("Marks", art)
+        };
+        let shared = tile(0, false, false, 1.0);
+        assert_eq!(super::TileTrees::of(&super::tile_key(&shared.art)).trees.len(), 5, "three objects and two masks");
+        for clip_first in [false, true] {
+            let tile = tile(0, clip_first, false, 1.0);
+            assert_eq!(super::TileTrees::comparable(&super::tile_key(&tile.art), None).trees.len(), 5);
+        }
+
+        let mut d = Document::new(100.0, 100.0);
+        d.patterns.push(shared);
+        for (apart, opacity, same) in [(false, 1.0, true), (true, 1.0, true), (false, 0.5, false), (true, 0.5, false)] {
+            // The same ids, and other ids with the clipping path in another place.
+            for (base, clip_first) in [(0, false), (100, true)] {
+                let lib = StyleLibrary { patterns: vec![tile(base, clip_first, apart, opacity)], ..Default::default() };
+                let brushes = Brushes::new(&d, &lib);
+                let found = matching_pattern(&d, &lib.patterns[0], &brushes).is_some();
+                let kept = super::same_tile(&d, &d.patterns[0], &lib.patterns[0], &brushes);
+                assert_eq!((found, kept), (same, same), "apart: {apart}, opacity: {opacity}, base: {base}");
+            }
+        }
     }
 
     #[test]

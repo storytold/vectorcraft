@@ -2,7 +2,7 @@ use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Node, NodeId, TextObject, TextRun};
+use vectorcraft_doc::{ChangedMasks, Node, NodeId, TextObject, TextRun};
 use vectorcraft_render::effects::{stroke, whole_geometry_work};
 
 use super::{
@@ -1702,29 +1702,6 @@ fn measured_again(t: &TextObject) -> TextObject {
     measured
 }
 
-/// The art of the opacity masks that [`change_text`] has changed, for all the trees of one pass: the
-/// objects that shared a mask share the changed one, so the pass makes one copy of it however many
-/// objects have it. By the address of the art before the change, which is kept here so that no other
-/// art gets that address; `None` for art the change left as it was.
-#[derive(Default)]
-struct ChangedMasks(HashMap<*const Node, (Arc<Node>, Option<Arc<Node>>)>);
-
-impl ChangedMasks {
-    /// `art` after `change` ([`change_text`]), `None` when that leaves it as it is.
-    fn changed(&mut self, art: &Arc<Node>, change: &mut dyn FnMut(&TextObject) -> Option<TextObject>) -> Option<Arc<Node>> {
-        let shared = Arc::strong_count(art) > 1;
-        if shared && let Some((_, made)) = self.0.get(&Arc::as_ptr(art)) {
-            return made.clone();
-        }
-        let mut made = art.clone();
-        let made = change_text(&mut made, self, change).then_some(made);
-        if shared {
-            self.0.insert(Arc::as_ptr(art), (art.clone(), made.clone()));
-        }
-        made
-    }
-}
-
 /// Give the type in tree `n` (opacity mask art included) what `change` makes of it, `None` for type that
 /// stays → whether any changed. Only that type and the nodes on the way to it are copied. `change` gives
 /// equal type the same result: it sees the type in a mask that objects share once.
@@ -1739,7 +1716,10 @@ fn change_text(n: &mut Arc<Node>, masks: &mut ChangedMasks, change: &mut dyn FnM
         changed = true;
     }
     let art = match n.extras().mask.as_deref() {
-        Some(mask) => masks.changed(&mask.art, change),
+        Some(mask) => masks.changed(&mask.art, |art, masks| {
+            let mut art = art.clone();
+            change_text(&mut art, masks, change).then_some(art)
+        }),
         None => None,
     };
     if let Some(art) = art {

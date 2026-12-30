@@ -175,12 +175,22 @@ pub fn unlink_art(n: &mut Node) {
 /// [`unlink_art`] for art of `doc`: a gradient that shows two of its spot inks printed over each other takes the
 /// in-between stops of that mix.
 pub fn unlink_art_with_inks(n: &mut Node, doc: Option<&Document>) {
-    map_node_paints_in(n, &mut |p, in_mask| {
+    unlink_tree(n, doc, false);
+}
+
+/// [`unlink_art_with_inks`] for the art of an opacity mask that is taken out of its object.
+pub fn unlink_mask_art_with_inks(n: &mut Node, doc: Option<&Document>) {
+    unlink_tree(n, doc, true);
+}
+
+/// Unlink the tree `n` of `doc`, which is the art of an opacity mask when `in_mask`.
+fn unlink_tree(n: &mut Node, doc: Option<&Document>, in_mask: bool) {
+    map_node_paints_in(n, &mut |p, in_inner_mask| {
         let mut plain = p.clone();
-        unlink_shown_paint(&mut plain, doc, in_mask);
+        unlink_shown_paint(&mut plain, doc, in_mask || in_inner_mask);
         (plain != *p).then_some(plain)
     });
-    unlink_recipe_paints(n, doc, false);
+    unlink_recipe_paints(n, doc, in_mask);
     drop_style_links(n);
 }
 

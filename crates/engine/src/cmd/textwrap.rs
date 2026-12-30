@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use vectorcraft_doc::{Document, Node, NodeId, NodeKind, TextObject, TextWrap};
+use vectorcraft_doc::{ChangedMasks, Document, Node, NodeId, NodeKind, TextObject, TextWrap};
 use vectorcraft_tools::builder::{is_live_paint, sources};
 
 use super::edit::{outermost, selected_roots};
@@ -763,8 +763,9 @@ impl AddedWrap {
             if size_inline && inline {
                 let sized = super::inline::symbols_sized(doc);
                 let bounds = sized.inline_bounds();
+                let mut masks = ChangedMasks::default();
                 added(doc, &mut |art| {
-                    bounds.resolve_tree_with(art, &mut refresh_bounds_for_first_frame);
+                    bounds.resolve_tree_with(art, &mut refresh_bounds_for_first_frame, &mut masks);
                 });
             }
             match super::repeater::refresh_stored_inline_wrap(&before, doc, &mut self.budget) {
