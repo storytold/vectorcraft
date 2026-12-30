@@ -183,6 +183,11 @@ pub(super) struct Look {
     opacity: BTreeMap<NodeId, bool>,
     /// The text slots, by their ids, that the instance takes the fill or the stroke from.
     paints: BTreeMap<NodeId, PaintsSet>,
+    /// The text slots, groups and layers that the instance gives a fill or a stroke. The type in them can
+    /// take it.
+    painted: BTreeSet<NodeId>,
+    /// Every object counts as in `painted` when a look that gives a paint exceeds the budget.
+    any_painted: bool,
 }
 
 impl Look {
@@ -216,6 +221,7 @@ impl Look {
                 look.paints.insert(id, set);
             }
         }
+        look.painted = paints.iter().filter(|(_, (_, _, set))| set.contains(&Some(true))).map(|(id, _)| *id).collect();
         look
     }
 
@@ -229,6 +235,12 @@ impl Look {
         self.paints.get(&slot).copied().unwrap_or_default()
     }
 
+    /// Does the instance give a fill or a stroke to the object `id` of the symbol's art, a text slot, group
+    /// or layer?
+    pub(super) fn gives_paint(&self, id: NodeId) -> bool {
+        self.any_painted || self.painted.contains(&id)
+    }
+
     /// Can the instance show an object of the art `art` that is at 0% opacity there?
     pub(super) fn raises_opacity(&self, art: &Node) -> bool {
         self.opacity.values().any(|above| *above) || (self.any_opacity && has_zero_opacity(art))
@@ -240,6 +252,16 @@ impl Look {
 fn plain_slot(n: &Node) -> bool {
     let name = n.name.as_deref();
     ai::slot_of(name).is_some() && !ai::is_look_slot(name) && !matches!(n.kind, NodeKind::Text(_)) && n.appearance.items.is_empty()
+}
+
+/// Adds to `out` the ids of the text slots in `n` whose type has the paints of its characters and no
+/// others: plain slots ([`plain_slot`]) that no object around them paints.
+pub(super) fn self_painted_slots(n: &Node, out: &mut HashSet<NodeId>) {
+    if plain_slot(n) {
+        out.insert(n.id);
+    } else if !keeps_paint(n, [None; 2]) {
+        n.children().into_iter().flatten().for_each(|c| self_painted_slots(c, out));
+    }
 }
 
 /// Does `n` still have a fill or stroke with a paint in an instance that sets `set` on it? An instance changes
@@ -296,7 +318,8 @@ pub(super) fn shown_symbols(doc: &Document, waiting: &Waiting<'_>) -> HashMap<St
 
 /// [`shown_symbols`], searching a symbol's art once for each of its looks. The searches for looks other
 /// than the art's own spend `budget`, an object and an override each counting as one. Past the budget,
-/// a look that raises opacity shows everything visible. Other looks use the art's default appearance.
+/// a look that raises opacity shows everything visible, and one that adds a paint still does. Other
+/// looks use the art's default appearance.
 fn looks_within(doc: &Document, waiting: &Waiting<'_>, mut budget: usize) -> HashMap<String, HashSet<Look>> {
     let weight = |art: &Node| {
         let mut weight = 0_usize;
@@ -320,7 +343,7 @@ fn looks_within(doc: &Document, waiting: &Waiting<'_>, mut budget: usize) -> Has
             if let Some(left) = budget.checked_sub(*weight) {
                 budget = left;
             } else {
-                look = Look { any_opacity: look.raises_opacity(art), ..Look::default() };
+                look = Look { any_opacity: look.raises_opacity(art), any_painted: !look.painted.is_empty(), ..Look::default() };
                 if looks.contains(&look) {
                     continue;
                 }
@@ -1663,6 +1686,31 @@ mod tests {
                 let expected = if raises { (looks, fallback, 0) } else { (looks, 0, fallback) };
                 assert_eq!((four.len(), everything, defaults), expected, "{budget}, {before} to {after}");
             }
+        }
+    }
+
+    /// A look gives a paint to the objects that the instance paints alone. Past the budget, looks that give
+    /// one share a look that gives it to every object.
+    #[test]
+    fn looks_that_give_a_paint_give_it_to_every_object_past_the_budget() {
+        use vectorcraft_color::{Color, Paint};
+        let mut doc = Document::new(100.0, 100.0);
+        let parts = [(); 2].map(|()| Node::group(doc.alloc_id(), vec![]));
+        let ids = [parts[0].id, parts[1].id];
+        let art = Arc::new(Node::group(doc.alloc_id(), parts.map(Arc::new).to_vec()));
+        doc.symbols.push(Symbol { name: "Two".into(), art, dynamic: true });
+        for at in [0, 1] {
+            let mut placed = instance(&mut doc, "Two");
+            let fill = Some(Paint::solid(Color::BLACK));
+            placed.extras_mut().symbol_overrides = vec![SymbolOverride { path: vec![at], fill, ..SymbolOverride::default() }];
+            add(&mut doc, placed);
+        }
+        // The symbol's art is three objects.
+        for (budget, expected) in [(6, vec![[false, true], [true, false]]), (0, vec![[true, true]])] {
+            let shown = looks_within(&doc, &waiting(), budget);
+            let mut given: Vec<[bool; 2]> = shown["Two"].iter().map(|look| ids.map(|id| look.gives_paint(id))).collect();
+            given.sort_unstable();
+            assert_eq!(given, expected, "{budget}");
         }
     }
 

@@ -85,6 +85,9 @@ const LINKED_AREAS_LEFT_OUT: &str = "linked type areas past VectorCraft's limits
 /// to area only in the document's layers), or the group of the frames would be deeper than a document
 /// can hold.
 pub(super) const MASK_NOT_CLIPPED: &str = "some type used as a mask in linked areas, wraparound text or a compound path doesn't clip";
+/// The warning when type used as a mask doesn't clip because characters of it are in a CMap that can't be read: the art
+/// shows whole rather than cut to the letters that are left.
+const UNREAD_MASK_NOT_CLIPPED: &str = "type used as a mask doesn't clip where its characters couldn't be read";
 /// The warning when paths in a compound path lose the opacity mask of a group they were in: they become one compound path,
 /// which has no mask for some of its paths.
 pub(crate) const PATHS_MASK_LEFT_OUT: &str = "some opacity masks of grouped paths in compound paths were left out";
@@ -211,6 +214,8 @@ pub(super) struct LegacyText {
     near_cmap: bool,
     /// Characters were left out, as their CMap can't be read ([`TypeState::unread_cmap`]).
     unread_cmap: bool,
+    /// Characters were left out so in any rendering mode: the letters that stay aren't the whole mask ([`Self::unread_mask`]).
+    left_out: bool,
     /// `Tv` (true: vertical) at each character of `runs`, by how many in a row have the same.
     directions: Vec<(bool, usize)>,
     /// A manual kerning value (`Tk`, `TK`) read at the start of a line, in 1/1000 em: the space
@@ -290,6 +295,25 @@ impl LegacyText {
         self.gs.set_in = set_in;
     }
 
+    /// The most text paths that become a frame or path of it: point type has none, and type on a path has one.
+    fn most_frames(&self) -> usize {
+        match self.kind {
+            0 => 0,
+            1 => usize::MAX,
+            _ => 1,
+        }
+    }
+
+    /// Is it a mask that some of its characters were left out of? They are part of the mask in any rendering mode (§5.7).
+    fn unread_mask(&self) -> bool {
+        self.clips && self.left_out
+    }
+
+    /// Was one of its frames, or its path, painted, with a pattern that isn't read too?
+    fn paints_frame(&self) -> bool {
+        self.paths.iter().filter(|p| p.path.is_some()).take(self.most_frames()).any(|p| p.paint.is_some() || p.unread_paint)
+    }
+
     /// Put the transparency that its frames, or its path, were painted with on their fill and stroke where it isn't
     /// the text object's → whether one shows differently for it ([`FRAME_TRANSPARENCY`]). Point type has no type
     /// path to paint, and type on a path has the first one. Where no characters are painted, the text object has the
@@ -298,11 +322,7 @@ impl LegacyText {
     /// lose their fill and stroke, as they would show with the frame's transparency. With no such frame, characters at 0%
     /// keep their fill and stroke, and the text object keeps their transparency.
     fn keep_frame_transparency(&mut self) -> bool {
-        let most = match self.kind {
-            0 => 0,
-            1 => usize::MAX,
-            _ => 1,
-        };
+        let most = self.most_frames();
         let painted = || self.paths.iter().filter(|p| p.path.is_some()).take(most).filter(|p| p.paint.is_some());
         let shown = painted().find(|p| p.transparency.0 > 0.0);
         let unseen = self.painted && self.gs.opacity <= 0.0;
@@ -1532,8 +1552,10 @@ impl Reader<'_> {
         let decoded = match &self.type_state.unread_cmap {
             Some(cmap) => {
                 let (text, left_out) = predefined_cmap::unread_text(cmap, &bytes);
-                // Render mode 3 paints nothing and doesn't clip.
+                // Render mode 3 paints nothing and doesn't make the text object a mask.
                 t.unread_cmap |= left_out && self.type_state.render != 3;
+                t.left_out |= left_out;
+                t.clips |= left_out && (4..=7).contains(&self.type_state.render);
                 text
             }
             None => self.type_state.decode(&bytes),
@@ -1710,6 +1732,36 @@ impl Reader<'_> {
         }
     }
 
+    /// Does the text object `t` come in? One without characters does only when its frame or path is painted, and
+    /// gets an empty run in the current style. One left out whose characters were a mask clips nothing, with a
+    /// warning.
+    fn keeps_text(&mut self, t: &mut LegacyText) -> bool {
+        if !t.runs.is_empty() {
+            return true;
+        }
+        if !t.paints_frame() {
+            if t.unread_mask() {
+                self.note_unclipped(true);
+            }
+            return false;
+        }
+        let style = self.type_state.style.clone();
+        t.runs.push(TextRun::new("", self.type_state.totals.kept(style, None, &mut t.styles_left_out)));
+        true
+    }
+
+    /// Type used as a mask doesn't clip, as some of its characters were left out (`unread`) or for one of the
+    /// reasons of [`Self::type_unclipped`].
+    fn note_unclipped(&mut self, unread: bool) {
+        if unread {
+            self.skipped += 1;
+            self.warn_once_shown(UNREAD_MASK_NOT_CLIPPED);
+        } else {
+            self.type_unclipped();
+        }
+        self.note_unclipped_mask();
+    }
+
     /// `TO`: the text object ends. Area type with several linked areas becomes one frame for each
     /// area, threaded in file order: the first frame holds the story, and the flow from area to
     /// area (final-form, §15.1) is laid out again. The frames are added last to first, so the
@@ -1728,7 +1780,7 @@ impl Reader<'_> {
         if t.unread_cmap && shows {
             self.warn_once_shown(super::super::super::text::UNREAD_CMAP);
         }
-        if t.runs.is_empty() {
+        if !self.keeps_text(&mut t) {
             return Ok(());
         }
         let frame_differs = t.keep_frame_transparency();
@@ -1849,9 +1901,9 @@ impl Reader<'_> {
         let mut around = self.frames.iter().rev().take_while(|f| !matches!(f.kind, Kind::Clip | Kind::Mask | Kind::Layer(_)));
         let in_compound = around.any(|f| matches!(f.kind, Kind::Compound));
         let one_clip = frames.len() == 1 || !(self.in_mask() || self.symbol.is_some() || self.pattern.is_some());
-        let clips = t.clips && one_clip && !areas_left_out && (!in_compound || self.in_plain_compound());
+        let clips = t.clips && !t.unread_mask() && one_clip && !areas_left_out && (!in_compound || self.in_plain_compound());
         if t.clips && !clips {
-            self.type_unclipped();
+            self.note_unclipped(t.unread_mask());
         }
         if clips && let [first, _, ..] = frames.as_slice() {
             self.linked_clips.extend(frames.iter().map(|id| (*id, *first)));

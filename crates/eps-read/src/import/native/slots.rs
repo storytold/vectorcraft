@@ -157,8 +157,6 @@ pub(super) struct SlotInfo {
     /// It is in a key object of a blend that waits for its type ([`ai::TypedBlends`]): the page draws
     /// the type of the blend's steps, never this.
     pub(super) key: bool,
-    /// It is in a symbol's art, whose space isn't the document's.
-    pub(super) in_symbol: bool,
 }
 
 /// The text slots of the layers and objects, in order.
@@ -183,7 +181,7 @@ fn slots_in<'a>(
                 .then(|| groups.iter().rev().find_map(|g| *boxes.entry(g.id).or_insert_with(|| g.visual_bounds())).unwrap_or(Rect::ZERO));
             let group = groups.last().map(|g| g.id);
             let frame = ai::slot_frame(n.name.as_deref());
-            out.push(SlotInfo { id: n.id, story, frame, shown, art_path: None, look, group, key: false, in_symbol: false });
+            out.push(SlotInfo { id: n.id, story, frame, shown, art_path: None, look, group, key: false });
         } else if let Some(c) = n.children().filter(|_| !matches!(n.kind, NodeKind::Compound { .. })) {
             groups.push(n);
             slots_in(c, shown, groups, boxes, out);
@@ -1261,17 +1259,7 @@ mod tests {
         assert_eq!(stories(&infos), [(None, true), (None, true), (Some(0), false)]);
         assert_eq!(stories(&collected(&nodes)), stories(&infos));
         // Slots of blends' key objects beside them don't count towards the limits.
-        let key = |id: u64| SlotInfo {
-            id: NodeId(id),
-            story: Some(1),
-            frame: 0,
-            shown: false,
-            art_path: None,
-            look: None,
-            group: None,
-            key: true,
-            in_symbol: false,
-        };
+        let key = |id: u64| SlotInfo { id: NodeId(id), story: Some(1), frame: 0, shown: false, art_path: None, look: None, group: None, key: true };
         infos.extend((1000..1010).map(key));
         limit_look_slots(&mut nodes, &mut infos, MAX_PAIRS / 3, false);
         assert_eq!((infos.len(), infos.iter().filter(|i| i.look.is_some()).count()), (13, 2));

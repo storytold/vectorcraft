@@ -2235,8 +2235,9 @@ impl<'a> Reader<'a> {
     }
 
     /// Draw the symbols of `doc` `k` times as large, their instances staying as large as they were
-    /// ([`crate::import::scale_read_symbols`]), those in the remembered drawn steps of blends too. The
-    /// blends of the symbols that would then make another number of steps are their drawn steps again.
+    /// ([`crate::import::scale_read_symbols`]), those in the remembered drawn steps of blends and in the
+    /// art kept beside the document ([`Self::art_apart`]) too. The blends of the symbols that would then
+    /// make another number of steps are their drawn steps again.
     fn scale_symbols(&mut self, doc: &mut Document, k: f64) {
         let mut room = StepRoom::default();
         let back = crate::import::put_back_in_symbols(doc, &self.drawn_steps, k, &mut room);
@@ -2247,8 +2248,13 @@ impl<'a> Reader<'a> {
         self.step_copies = room.into_copies();
         let foreign = for_copies(&self.step_copies, &self.foreign_groups);
         self.foreign_groups.extend(foreign);
+        let back = Affine::scale(1.0 / k);
         for step in self.drawn_steps.objects_mut() {
-            crate::import::place_instances_by(step, Affine::scale(1.0 / k));
+            crate::import::place_instances_by(step, back);
+        }
+        // A brush's art holds no instances: its reader has no symbols.
+        for n in self.art_apart(None) {
+            crate::import::place_instances_in(n, back);
         }
     }
 
@@ -3271,6 +3277,7 @@ impl<'a> Reader<'a> {
             template_layers_flagged: self.template_layers_flagged,
             xml_ids: self.xml_ids,
             text_looks: self.text_looks.into_iter().map(|(group, slot)| (slot, group)).collect(),
+            looks_beside: self.looks_beside,
             type_left_plain: self.type_left_plain.into_iter().map(|(slot, beside)| TypeLeftPlain { slot, beside }).collect(),
             bindings,
             bindings_skipped,
@@ -4150,6 +4157,38 @@ mod tests {
 
     use super::*;
     use std::rc::Rc;
+
+    /// An instance in the drawn art of a live envelope and one in the saved look of an object in an opacity
+    /// mask stay as large as one on a layer does when the symbols are drawn ten times as large.
+    #[test]
+    fn instances_in_drawn_envelopes_and_masked_looks_stay_as_large_when_their_symbols_grow() {
+        fn placed(n: &Node) -> Vec<Affine> {
+            let mut found = vec![];
+            n.walk(&mut |n| {
+                if let NodeKind::SymbolInstance { xf, .. } = &n.kind {
+                    found.push(*xf);
+                }
+            });
+            found
+        }
+        let at = Affine::translate((30.0, 40.0));
+        let dot = |id: u64| Node::new(NodeId(id), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: at });
+        let mut doc = Document::new(100.0, 100.0);
+        let square = Node::path(NodeId(900), craft_geom::shapes::rectangle(Rect::new(-2.0, -2.0, 2.0, 2.0)), Appearance::default());
+        doc.symbols.push(Symbol { name: "Dot".into(), art: Arc::new(square), dynamic: false });
+        Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(dot(901)));
+        let mut reader = Reader::new(&[]);
+        reader.envelopes_drawn.push((NodeId(902), Node::group(NodeId(903), vec![Arc::new(dot(904))])));
+        reader.masked_looks.insert(NodeId(905), Node::group(NodeId(906), vec![Arc::new(dot(907))]));
+        reader.scale_symbols(&mut doc, 10.0);
+        let size = doc.symbols[0].art.geometric_bounds().expect("a box");
+        assert!((size.width() - 40.0).abs() < 1e-9, "the symbol is ten times as large: {size:?}");
+        let on_layer = placed(&doc.layers[0]);
+        let [xf] = on_layer.as_slice() else { panic!("one instance on the layer: {on_layer:?}") };
+        assert!((*xf * Point::new(20.0, 20.0) - at * Point::new(2.0, 2.0)).hypot() < 1e-9, "drawn where it was: {xf:?}");
+        assert_eq!(placed(&reader.envelopes_drawn[0].1), [*xf]);
+        assert_eq!(placed(&reader.masked_looks[&NodeId(905)]), [*xf]);
+    }
 
     /// A visible group holds the wrap objects shown in it, at any depth, as type flows around them there.
     #[test]

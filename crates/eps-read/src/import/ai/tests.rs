@@ -8957,6 +8957,59 @@ fn legacy_type_in_a_cmap_that_cannot_be_read_is_left_out_with_a_warning() {
     assert_eq!(legacy_read(&(shown + &typed("H", "F|"))).warnings, [UNREAD_CMAP]);
 }
 
+/// Legacy type used as a mask clips nothing when some or all of its characters are left out, as their CMap can't be
+/// read: the art shows whole, with a warning of its own. With all its characters it clips. The characters left out can be
+/// in another rendering mode than those that make it a mask.
+#[test]
+fn legacy_type_used_as_a_mask_does_not_clip_without_all_of_its_characters() {
+    let square = format!("1 0 0 Xa\n{}f\n", rect_path(0.0, 0.0, 100.0, 100.0));
+    for (cmap, chars, texts, whole) in [
+        ("GBT-H", "AB", 0, false),
+        ("GBT-EUC-H", "A\\326\\320", 1, false),
+        ("GBT-EUC-H", "AB", 1, true),
+        ("GBT-EUC-H", "A) Tx\n0 Tr\n(\\326\\320", 1, false),
+        ("GBT-EUC-H", "\\326\\320) Tx\n0 Tr\n(A", 1, false),
+    ] {
+        let mask = point_type("7 Tr", chars).replace("/_Helvetica", &format!("/_Test-W3-{cmap}"));
+        let r = legacy_read(&format!("q\n{mask}{square}Q\n"));
+        let (mut clips, mut found, mut paths) = (0, 0, 0);
+        r.doc.walk(|n| match n.kind {
+            NodeKind::Group { clip: true, .. } | NodeKind::Layer { clip: true, .. } => clips += 1,
+            NodeKind::Text(_) => found += 1,
+            NodeKind::Path { .. } => paths += 1,
+            _ => {}
+        });
+        assert_eq!((clips, found, paths), (usize::from(whole), texts, 1), "{cmap} {chars}");
+        let expected = if whole { (None, 0) } else { (Some(super::super::text::UNREAD_CMAP), 2) };
+        assert_eq!((r.warnings.first().map(String::as_str), r.warnings.len()), expected, "{cmap} {chars}: {:?}", r.warnings);
+    }
+}
+
+/// The painted frame of legacy area type, and the painted path of type on a path, stay when the type has no characters
+/// or all of them are left out. An unpainted one goes.
+#[test]
+fn a_painted_frame_of_legacy_type_stays_without_characters() {
+    const UNREAD_CMAP: &str = super::super::text::UNREAD_CMAP;
+    let frame = rect_path(0.0, 0.0, 50.0, 40.0);
+    let red = Some(Color::rgb(1.0, 0.0, 0.0));
+    for (kind, paint, chars, kept, warnings) in [
+        (1, "f", "(AB) Tx\n", true, vec![UNREAD_CMAP]),
+        (2, "f", "(AB) Tx\n", true, vec![UNREAD_CMAP]),
+        (1, "f", "", true, vec![]),
+        (1, "n", "(AB) Tx\n", false, vec![UNREAD_CMAP]),
+    ] {
+        let r =
+            legacy_read(&format!("{kind} To\n1 0 0 1 0 40 0 Tp\n1 0 0 Xa\n{frame}{paint}\nTP\n0 Tr\n0 0 0 1 k\n/_Test-W3-GBT-H 12 Tf\n{chars}TO\n"));
+        let fills: Vec<_> = art_texts(&r.doc)
+            .iter()
+            .map(|t| (t.plain_text(), t.type_path_paint.as_ref().and_then(|paint| paint.fill()).and_then(|fill| fill.paint.color())))
+            .collect();
+        let expected = if kept { vec![(String::new(), red)] } else { vec![] };
+        assert_eq!(fills, expected, "{kind} {paint} {chars}");
+        assert_eq!(r.warnings, warnings, "{kind} {paint} {chars}");
+    }
+}
+
 /// Legacy type in an opacity mask warns that its characters may differ or are left out only when the mask is
 /// enabled.
 #[test]
@@ -15089,6 +15142,33 @@ fn an_instance_keeps_its_changes_to_type_and_to_an_object_after_it() {
     assert!(r.unread.is_empty() && r.warnings.is_empty(), "{:?} {:?}", r.unread, r.warnings);
     assert!(r.type_fills.is_empty());
     assert_eq!(art(&r.doc)[0].extras().symbol_overrides, change(1, none(), none(), None, None));
+}
+
+/// An instance leaves out, with a note, a change to type whose opaque drawn look shows beside it, as the look is an
+/// object of its own that the change wouldn't reach. It keeps a change to a path after them, and one to type whose
+/// look drew the type alone.
+#[test]
+fn an_instance_leaves_out_a_change_to_type_with_its_drawn_look_beside_it() {
+    let id = |id: &str| art_dictionary(&format!("({id}) /String (AI19SymbolIDKey) ,"));
+    // Type in a symbol's art is placed by the template box.
+    let template = "%AI3_TemplateBox: 100.5 50.5 100.5 50.5\n";
+    let copy = "/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n";
+    let styles = format!("%AI9_BeginArtStyles\n{}%AI9_EndArtStyles\n", anon_style(1, "0 0 0 2 0 Xy\n0 0 Xd\n"));
+    let bar = format!("{RED}{}f\n", rect_path(-6.0, -2.0, -2.0, 2.0));
+    for (what, drawn, part, kept) in [
+        ("type beside its look", bar.as_str(), "T", None),
+        ("a path after them", &bar, "B", Some(vec![2])),
+        ("type whose look drew it alone", "", "T", Some(vec![0])),
+    ] {
+        let typed = format!("0 Ae\nu\n{copy}{drawn}U\n0 0 Xd\n6 () XW\n{}{}1 (Unlisted) XW\n", commented(&slot_object(0)), id("T"));
+        let label = dynamic_symbol("Label", &format!("{typed}{RED}{}f\n{}", rect_path(2.0, -2.0, 6.0, 2.0), id("B")));
+        let placed = instance("Label", [1.0, 0.0, 0.0, -1.0, 100.0, 50.0]) + &instance_changes(&[(part, 1)]);
+        let r = read_ok(&format!("{template}{}{styles}{}", symbols(&label), layer(&placed)));
+        assert_eq!(r.doc.symbols.len(), 1, "{what}: {:?}", r.warnings);
+        let changes: Vec<_> = art(&r.doc)[0].extras().symbol_overrides.iter().map(|c| (c.path.clone(), c.opacity)).collect();
+        assert_eq!(changes, Vec::from_iter(kept.clone().map(|path| (path, Some(0.0)))), "{what}");
+        assert_eq!(r.warnings.iter().any(|w| w == INSTANCE_CHANGES_LEFT_OUT), kept.is_none(), "{what}: {:?}", r.warnings);
+    }
 }
 
 /// The note that a change was left out, which saving over the file asks about, comes after any
@@ -26469,6 +26549,39 @@ fn a_blend_in_art_that_can_take_its_place_in_the_layers_later_is_held_to_their_s
     }
 }
 
+/// On a large canvas the symbols are drawn ten times as large, and an instance in art that takes its
+/// place in the layers only later (the contents of an envelope of type, and the saved look of type
+/// with a Warp) is placed as one on the layers with the same matrix is.
+#[test]
+fn instances_in_art_kept_beside_the_layers_stay_as_large_when_their_symbols_grow() {
+    fn placed(n: &Node) -> Vec<Affine> {
+        let mut found = vec![];
+        n.walk(&mut |n| {
+            if let NodeKind::SymbolInstance { xf, .. } = &n.kind {
+                found.push(*xf);
+            }
+        });
+        found
+    }
+    let (mesh, _, drawn) = flat_mesh();
+    let blend = blend_file("%_10 50 m\n%_110 50 L\n", [Some("A"), Some("B")], &blend_record(&['A', 'B']));
+    let dot = instance("Dot", [1.0, 0.0, 0.0, -1.0, 50.0, 50.0]);
+    let envelope = mesh_envelope(&mesh, false, &format!("{}{dot}", slot_object(0)), &drawn);
+    let warped = warped_type_drawn_as(&format!("{blend}{dot}"));
+    let styles = warped_style(40.0, WarpOn::Object);
+    let body = format!("{styles}{}{}", symbols(&symbol("Dot", &self::dot(), 5)), layer(&format!("{envelope}{warped}{dot}")));
+    let data = stream(&body).replacen("%%EndComments", "%AI24_LargeCanvasScale: 10\n%%EndComments", 1);
+    let mut s = super::read(data.as_bytes(), true).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!((s.warped_type.envelope_count(), s.warped_type.looks.len()), (1, 1), "{:?}", s.warnings);
+    let symbol = s.doc.symbols[0].art.geometric_bounds().expect("a box");
+    assert!((symbol.width() - 40.0).abs() < 1e-6, "the symbol is ten times as large: {symbol:?}");
+    let on_layer = placed(&s.doc.layers[0]);
+    let [xf] = on_layer.as_slice() else { panic!("one instance on the layer: {on_layer:?}") };
+    assert!((xf.as_coeffs()[0] - 1.0).abs() < 1e-9, "a tenth of the layers' scale: {xf:?}");
+    let beside: Vec<Affine> = crate::import::native::waiting_art(&mut s.warped_type, &mut s.envelopes_drawn).flat_map(|n| placed(n)).collect();
+    assert_eq!(beside, [*xf; 2]);
+}
+
 /// A blend in a drawn look that stays keeps its key objects, which the file writes on `%_` lines as
 /// it does the object the look is of.
 #[test]
@@ -31235,6 +31348,30 @@ fn hidden_styled_text_look_wrapper_group_showing_reveals_inner_text() {
     }
 }
 
+/// The opaque drawn look of hidden, locked type, which stays beside the type and in no group with it, is
+/// hidden and locked too, wherever the file writes that state. What the look draws shows with it. A look
+/// written hidden and locked shows and is unlocked beside type that is.
+#[test]
+fn the_opaque_look_beside_hidden_locked_type_is_hidden_and_locked() {
+    let own = commented(&slot_object(7));
+    let copy = "/AI11Text :\n1 /FreeUndo ,\n0 /FrameIndex ,\n0 /StoryIndex ,\n;\n";
+    let look = format!("0 Ae\nu\n{copy}{RED}{}f\nU\n0 0 Xd\n6 () XW\n", rect_path(20.0, 18.0, 100.0, 62.0));
+    let state = "1 Xw\n1 A\n";
+    for (object, shown_and_locked) in [
+        (format!("{look}{state}{own}"), (false, true)),
+        (format!("{state}{look}{own}"), (false, true)),
+        (format!("{state}{look}0 Xw\n0 A\n{own}"), (true, false)),
+    ] {
+        let r = read_ok(&layer(&format!("{object}1 (Unlisted) XW\n0 Xw\n0 A\n")));
+        let a = art(&r.doc);
+        let [look, text] = a.as_slice() else { panic!("a look and its type: {a:#?}") };
+        assert_eq!(slot_of(text.name.as_deref()), Some(Some(7)), "{object}");
+        assert_eq!([look, text].map(|n| (n.visible, n.locked)), [shown_and_locked; 2], "{object}");
+        assert_eq!(r.looks_beside.get(&text.id), Some(&look.id), "a variable that shows the type finds its look");
+        assert_eq!(fills_when_shown(look), [Color::rgb(1.0, 0.0, 0.0)], "{object}");
+    }
+}
+
 /// The fill colors that `n` draws once it is shown: those of its shown paths, in shown groups,
 /// envelopes and blends' key objects.
 fn fills_when_shown(n: &Node) -> Vec<Color> {
@@ -33768,6 +33905,51 @@ fn a_multi_layer_mask_clips_each_layer_it_covers() {
     // The layers' flag saying they have multi-layer masks changes nothing.
     let unflagged = read7(&body.replace(&begin7("A", 1), &begin7("A", 0)).replace(&begin7("B", 1), &begin7("B", 0)));
     assert_eq!(format!("{:?}", unflagged.doc.layers), format!("{:?}", r.doc.layers));
+}
+
+/// A multi-layer mask of type that doesn't clip masks nothing, with a warning: the objects of each layer stay as they are,
+/// and so does what follows `MB`. A clipping path before such type isn't the mask, and one after it is.
+#[test]
+fn a_multi_layer_mask_of_type_that_does_not_clip_leaves_its_objects_whole() {
+    const UNREAD_CMAP: &str = super::super::text::UNREAD_CMAP;
+    let clip = |cmap: &str, chars: &str| point_type("7 Tr", chars).replace("/_Helvetica", &format!("/_Test-W3-{cmap}"));
+    let (none, some, all) = (clip("GBT-H", "AB"), clip("GBT-EUC-H", "A\\326\\320"), clip("GBT-EUC-H", "AB"));
+    let path = clip_rect([40.0, 40.0, 120.0, 120.0], true);
+    let shown = point_type("0 Tr", "B");
+    let wraps = format!("*w\n{}*W\n", masked(15.0));
+    for (what, before, mask, warning, clips) in [
+        ("no characters read", "", none.clone(), Some(UNREAD_CMAP), false),
+        ("some characters read", "", some.clone(), Some(UNREAD_CMAP), false),
+        ("all characters read", "", all, None, true),
+        ("some in a compound path", "", format!("*u\n{some}*U\n"), Some(UNREAD_CMAP), false),
+        ("beside type to be shown", "", format!("*u\n{}{shown}*U\n", point_type("7 Tr", "A")), Some(MASK_NOT_CLIPPED), false),
+        ("around earlier wrap objects", wraps.as_str(), format!("*w\n{}*W\n", wrapped_area("7")), Some(MASK_NOT_CLIPPED), false),
+        ("after a clipping path", "", format!("{path}{none}"), Some(UNREAD_CMAP), false),
+        ("before a clipping path", "", format!("{none}{path}"), Some(UNREAD_CMAP), true),
+        ("in a clipping group after a path", "", format!("{path}*w\nq\n{some}Q\n*W\n"), Some(UNREAD_CMAP), true),
+        ("in a group with art after a path", "", format!("{path}*w\nu\n{some}{}U\n*W\n", masked(15.0)), Some(UNREAD_CMAP), true),
+        ("in hidden wraparound text after a path", "", format!("{path}1 Xw\n*w\n{some}*W\n0 Xw\n"), Some(UNREAD_CMAP), true),
+        ("in a group in a compound path", "", format!("*u\nu\n{some}U\n*U\n"), Some(UNREAD_CMAP), false),
+    ] {
+        let body =
+            format!("{}{before}Mb\n{mask}Md\n{}{END7}{}{}MB\n{}{END7}", begin7("A", 1), masked(20.0), begin7("B", 1), masked(30.0), masked(150.0));
+        let r = read7(&body);
+        let [a, b] = r.doc.layers.as_slice() else { panic!("{what}: {:?}", r.doc.layers) };
+        // The filled paths right in each layer, and the clipping groups right in the second.
+        let filled = |l: &Node| l.children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Path { clipping: false, .. })).count();
+        let groups = b.children().unwrap().iter().filter(|n| matches!(n.kind, NodeKind::Group { clip: true, .. })).count();
+        let expected = if clips { (0, 1, 1) } else { (1, 2, 0) };
+        assert_eq!((filled(a), filled(b), groups), expected, "{what}: {:?}", r.doc.layers);
+        assert_eq!(r.warnings.iter().any(|w| w == read::PER_LAYER), clips, "{what}: {:?}", r.warnings);
+        for loss in [UNREAD_CMAP, MASK_NOT_CLIPPED] {
+            assert_eq!(r.warnings.iter().any(|w| w == loss), warning == Some(loss), "{what}: {:?}", r.warnings);
+        }
+    }
+    // Type in a group of its own isn't the mask, nor is a mask without type: they need a clipping path.
+    for mask in [format!("u\n{none}U\n"), String::new()] {
+        let body = format!("{}Mb\n{mask}Md\n{}MB\n{END7}", begin7("A", 1), masked(20.0));
+        assert_eq!(read(mask_stream7(&body).as_bytes()).unwrap_err(), "a multi-layer mask needs one clipping path", "{mask}");
+    }
 }
 
 /// A layer that ends inside a multi-layer mask, its last object a plug-in group, keeps its own state

@@ -129,7 +129,7 @@ private editing data. VectorCraft:
   shows a placeholder until the file is found: a raster file, or a DCS file once it is read, is a linked image, and an EPS, PDF
   or `.ai` file is a placed document.
   A multi-layer mask (`Mb` … `Md` … `MB`) comes in as a clipping group in each layer it covers, each
-  clipped by a copy of the mask's path.
+  clipped by a copy of the mask's path. When the mask is type that does not clip, its objects stay whole, with a warning.
   An opacity mask's art of one shown object, other than a guide or a clipping path, opens as that object in the
   editing data of a `.ai`, EPS or PDF; other art opens in a group. Art in the mask that sets no paint of its
   own paints with the paint before the mask's dictionary, as the writer leaves out paint that doesn't change.
@@ -154,7 +154,7 @@ private editing data. VectorCraft:
   art, the pattern is placed in the symbol's space, as the type itself is. A pattern the file
   doesn't define, or a style that isn't a pattern, keeps the colour as before. Type filled or stroked with a linear or
   radial gradient opens the same way: the style holds the gradient as a path's fill would, with the matrix that places it
-  in the document, and type in a symbol, or whose style names a gradient the file doesn't define, keeps the color. The paints that styles give a file's type take up to
+  in the document, or in the symbol's space for type in a symbol. Type whose style names a gradient the file doesn't define keeps the color. The paints that styles give a file's type take up to
   67,108,864 bytes in all, each text run's copy counted; type past that keeps the color, with a warning. When a thread's
   frames are turned differently, its patterns and gradients keep their place in the document in each frame the story flows into. Type set in a spot ink or a global process
   colour keeps it, at its tint: that style holds the ink's name and tint (the text document keeps only its process values), and
@@ -693,8 +693,9 @@ private editing data. VectorCraft:
   character for some codes. It has no near CMap for `GBT`, `GBT-EUC`, `GBTpc-EUC`, `CNS2` and `KSC-Johab`. Type in
   `GBT-EUC`, `GBTpc-EUC` and `KSC-Johab` keeps its one-byte ASCII characters except `$`, `\` and `~`, in the font named
   without the CMap. Their other characters, and all characters in `GBT` and `CNS2`, are left out with a warning where
-  they would show, and saving over the file then asks. A font whose name ends in `-H` or `-V` without a `TZ` that gives
-  encoding pairs is read with the `H` or `V` CMap.
+  they would show, and saving over the file then asks. Type used as a mask does not clip without all of its characters,
+  and a painted frame or path stays when the type has none. A font whose name ends in `-H` or `-V` without a `TZ` that
+  gives encoding pairs is read with the `H` or `V` CMap.
   Its type in a plain Chinese system font (SimSun, SimHei, Microsoft YaHei and their kin in GBK; MingLiU, DFKaiShu,
   Microsoft JhengHei, LiGothic and their kin in Big5) is read in that font's own encoding when the font's `TZ` gives no
   encoding pairs and turns off the default encoding (#9375). A string with bytes that aren't valid in that encoding and

@@ -220,6 +220,8 @@ pub(crate) use graph::{GraphLabels, settle_label_styles};
 pub(crate) use legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT_LEFT_OUT, legacy_data_lines};
 pub(crate) use legacy_text::{NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT};
 #[cfg(test)]
+pub(crate) use masks::PER_LAYER;
+#[cfg(test)]
 pub(crate) use on_path::on_path_measured;
 #[cfg(test)]
 pub(crate) use ops::LOOKS_LIMIT;
@@ -378,6 +380,9 @@ pub struct Structure {
     /// The group of a styled text object and its look, by the text object's slot id. The group,
     /// not the type in it, is hidden or locked where the text object was.
     pub text_looks: HashMap<NodeId, NodeId>,
+    /// The look beside a styled text object that shares no group with it, by the text object's slot id.
+    /// One that drew nothing isn't in the document.
+    pub looks_beside: HashMap<NodeId, NodeId>,
     /// The type on the layers and in the symbols' art that comes in without its art style or the
     /// copies its look drew: the importer notes it once it knows which of it came in.
     pub type_left_plain: Vec<TypeLeftPlain>,
@@ -1114,6 +1119,9 @@ struct Reader<'a> {
     symbol_art_bounds: HashMap<String, Option<Rect>>,
     /// The objects with ids in the art of the symbols read, by the symbol's name in the document.
     symbol_parts: HashMap<String, dynamic::Parts>,
+    /// The paths of those that are type with a drawn look that shows beside it ([`Self::looks_beside`]), by
+    /// the symbol's name in the document.
+    symbol_type_looks: HashMap<String, HashSet<Vec<u32>>>,
     /// The symbol list's names, in the Symbols panel's order (`%AI24_BeginSymbolList`).
     symbol_list: Option<Vec<String>>,
     /// The symbols read were checked for instances of symbols the file doesn't have.
@@ -1342,6 +1350,8 @@ struct Reader<'a> {
     /// Groups of a text object and its look (see [`Self::style_marker`] and, for the art of an opacity
     /// mask, [`Self::end_mask`]), which aren't a look, each with the text object's slot id.
     text_looks: HashMap<NodeId, NodeId>,
+    /// [`Structure::looks_beside`].
+    looks_beside: HashMap<NodeId, NodeId>,
     /// [`Structure::type_left_plain`]: the [`TypeLeftPlain::beside`] list of each slot.
     type_left_plain: HashMap<NodeId, Vec<NodeId>>,
     /// How many more slots the [`TypeLeftPlain::beside`] lists of `type_left_plain` may hold in all.
@@ -1810,6 +1820,7 @@ impl<'a> Reader<'a> {
             symbol_suffix: HashMap::new(),
             symbol_art_bounds: HashMap::new(),
             symbol_parts: HashMap::new(),
+            symbol_type_looks: HashMap::new(),
             symbol_list: None,
             symbols_checked: false,
             symbol: None,
@@ -1891,6 +1902,7 @@ impl<'a> Reader<'a> {
             ruler_guides: HashMap::new(),
             compound_groups: HashSet::new(),
             text_looks: HashMap::new(),
+            looks_beside: HashMap::new(),
             type_left_plain: HashMap::new(),
             type_beside: node_room.most,
             kept_type: HashSet::new(),

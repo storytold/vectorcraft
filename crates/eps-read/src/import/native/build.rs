@@ -643,6 +643,7 @@ pub(super) fn build_weighing(
         template_layers_flagged: _,
         xml_ids,
         mut text_looks,
+        looks_beside,
         type_left_plain,
         bindings,
         bindings_skipped,
@@ -948,7 +949,7 @@ pub(super) fn build_weighing(
     let threaded_frames = add_threads(&mut doc, threads, &threaded_frames, !unread.is_empty());
     let mut flowed_paths = FlowedPaths::new(&doc, &made, flowed_paths);
     // Area type flows around the wrap objects above it before it is compared with the page.
-    note_unwrapped(resolve_wrap_around_blends(&typed_blends, &filled, &mut doc, &bindings, &xml_ids, &text_looks)?, &mut notes);
+    note_unwrapped(resolve_wrap_around_blends(&typed_blends, &filled, &mut doc, &bindings, &xml_ids, [&text_looks, &looks_beside])?, &mut notes);
     flowed_paths.refresh_wrapped(&doc);
     let bound_text = bound_slots(&doc, &bindings, &xml_ids, VariableKind::Text);
     let bound_visible = bound_slots(&doc, &bindings, &xml_ids, VariableKind::Visibility);
@@ -1078,7 +1079,8 @@ pub(super) fn build_weighing(
     // Before a graph variable binds a graph, which may be plain art after all, and before the document is
     // scaled: a graph's data keeps the file's units.
     ai::settle_label_styles(&mut doc, graph_labels, &mut notes);
-    let (skipped, bound) = bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, [&text_looks, &retyped_ids]);
+    let redirected = [&text_looks, &retyped_ids, &looks_beside];
+    let (skipped, bound) = bind_variables(&mut doc, &bindings, bindings_skipped, &xml_ids, &filled, redirected);
     settle_typed_blends(typed_blends, &mut doc, &filled, &mut notes);
     wrap_around_settled(wrapped_as_live, &mut doc, &mut notes)?;
     // The bindings of the key objects of a blend that keeps its drawn steps go with those objects.
@@ -1368,10 +1370,10 @@ fn resolve_wrap_around_blends(
     doc: &mut Document,
     bindings: &[ai::BindingRef],
     ids: &HashMap<String, Option<NodeId>>,
-    text_looks: &HashMap<NodeId, NodeId>,
+    [text_looks, looks_beside]: [&HashMap<NodeId, NodeId>; 2],
 ) -> Result<bool, String> {
     if has_wraps(doc) && !blends.is_empty() && !doc.layers_too_deep() {
-        let (_, bound) = variable_binding_targets(doc, bindings, ids, filled, [text_looks, &HashMap::new()]);
+        let (_, bound) = variable_binding_targets(doc, bindings, ids, filled, [text_looks, &HashMap::new(), looks_beside]);
         blends.wrap_as_live(doc, bound.into_iter().flat_map(|(targets, _)| targets), |part| object_of(part, filled));
     }
     resolve_text_wrap(doc)
@@ -1656,8 +1658,9 @@ fn to_placed_documents(
 /// place of the type: the group is what is hidden or shown. A text variable binds, where that
 /// hidden text object went for a live envelope's type, the type in the envelope's contents (the
 /// second map). The two don't meet on one slot: a slot bound to a visibility variable doesn't open
-/// as a live envelope's type ([`settle_warped_type`]). An object is bound when it is of the
-/// variable's kind: type for a text variable, a linked image for an image variable, a graph that
+/// as a live envelope's type ([`settle_warped_type`]). A visibility variable also binds the look beside
+/// a text object that shares no group with it (the third map, by slot). An object is bound when it is
+/// of the variable's kind: type for a text variable, a linked image for an image variable, a graph that
 /// came in with its data for a graph variable, any object or layer for a visibility variable.
 /// Locked and hidden objects, objects in locked or hidden layers and groups, and objects on locked
 /// artboards keep their bindings. Variables of unknown kind bind nothing. Returns how many bindings
@@ -1669,7 +1672,7 @@ fn bind_variables<'a>(
     skipped: usize,
     ids: &std::collections::HashMap<String, Option<NodeId>>,
     filled: &std::collections::HashMap<NodeId, Filled>,
-    redirected: [&std::collections::HashMap<NodeId, NodeId>; 2],
+    redirected: [&std::collections::HashMap<NodeId, NodeId>; 3],
 ) -> (usize, Vec<(Vec<NodeId>, &'a str)>) {
     let (unmatched, mut bound) = variable_binding_targets(doc, bindings, ids, filled, redirected);
     for (targets, variable) in &bound {
@@ -1687,7 +1690,7 @@ fn variable_binding_targets<'a>(
     bindings: &'a [ai::BindingRef],
     ids: &HashMap<String, Option<NodeId>>,
     filled: &HashMap<NodeId, Filled>,
-    [text_looks, retyped]: [&HashMap<NodeId, NodeId>; 2],
+    [text_looks, retyped, looks_beside]: [&HashMap<NodeId, NodeId>; 3],
 ) -> (usize, Vec<(Vec<NodeId>, &'a str)>) {
     let mut skipped = 0;
     let mut bound = vec![];
@@ -1710,7 +1713,8 @@ fn variable_binding_targets<'a>(
             _ => vec![],
         };
         // Those still in the document: a part of a slot can have been taken out since.
-        let targets: Vec<NodeId> = targets.into_iter().filter(|id| doc.node(*id).is_some()).collect();
+        let beside = target.filter(|_| kind == Some(VariableKind::Visibility)).and_then(|id| looks_beside.get(&id).copied());
+        let targets: Vec<NodeId> = targets.into_iter().chain(beside).filter(|id| doc.node(*id).is_some()).collect();
         let fits = |id: &NodeId| {
             doc.node(*id).is_some_and(|n| match (kind, &n.kind) {
                 (Some(VariableKind::Visibility), _) => true,
@@ -1926,6 +1930,13 @@ struct PageArt {
     stateful_ancestor: bool,
 }
 
+impl PageArt {
+    /// Is it inside `area` and not a clipping path?
+    fn is_in(&self, area: Rect) -> bool {
+        !matches!(self.node.kind, NodeKind::Path { clipping: true, .. }) && inside(self.bounds, area)
+    }
+}
+
 const ART_MARGIN: f64 = 1.0;
 
 pub(super) fn inside(art: Rect, bounds: Rect) -> bool {
@@ -2106,11 +2117,16 @@ impl LiveArt {
         self.objects.sort_by(|a, b| a.x0.total_cmp(&b.x0));
     }
 
-    /// Is a live object inside `area`? Its objects are sorted ([`Self::sort`]).
-    fn is_in(&self, area: Rect) -> bool {
+    /// The bounds in `objects`, which are sorted ([`Self::sort`]), whose left edge is in the width of `area`.
+    fn starting_in(&self, area: Rect) -> &[Rect] {
         let start = self.objects.partition_point(|b| b.x0 < area.x0 - ART_MARGIN);
         let end = self.objects.partition_point(|b| b.x0 <= area.x1 + ART_MARGIN);
-        self.objects[start..end].iter().any(|b| inside(*b, area))
+        &self.objects[start..end.max(start)]
+    }
+
+    /// Is a live object inside `area`?
+    fn is_in(&self, area: Rect) -> bool {
+        self.starting_in(area).iter().any(|b| inside(*b, area))
     }
 }
 
@@ -2931,10 +2947,28 @@ fn starting_in(area: Rect, art: &[PageArt], by_x: &[usize]) -> std::ops::Range<u
 
 /// Returns the page art inside `area`, excluding clipping paths. `by_x` indexes art by its left edge.
 fn page_art_in<'a>(area: Rect, art: &'a [PageArt], by_x: &'a [usize]) -> impl Iterator<Item = &'a PageArt> + 'a {
-    by_x[starting_in(area, art, by_x)]
-        .iter()
-        .map(move |i| &art[*i])
-        .filter(move |a| !matches!(a.node.kind, NodeKind::Path { clipping: true, .. }) && inside(a.bounds, area))
+    by_x[starting_in(area, art, by_x)].iter().map(move |i| &art[*i]).filter(move |a| a.is_in(area))
+}
+
+/// Takes `checks` from `checks_left`. Returns false, with none left, when there are fewer.
+fn spend(checks_left: &mut usize, checks: usize) -> bool {
+    let left = checks_left.checked_sub(checks);
+    *checks_left = left.unwrap_or(0);
+    left.is_some()
+}
+
+/// Does `wanted` accept the bounds of page art inside `area` ([`page_art_in`])? Each piece looked at whose left
+/// edge is in the width of `area`, inside it or not, takes one of `checks_left`. `None` when they run out.
+fn finds_page_art(area: Rect, art: &[PageArt], by_x: &[usize], checks_left: &mut usize, wanted: impl Fn(Rect) -> bool) -> Option<bool> {
+    for a in by_x[starting_in(area, art, by_x)].iter().map(|i| &art[*i]) {
+        if !spend(checks_left, 1) {
+            return None;
+        }
+        if a.is_in(area) && wanted(a.bounds) {
+            return Some(true);
+        }
+    }
+    Some(false)
 }
 
 /// Returns the bounds of the art that [`page_art_in`] finds.
@@ -2974,8 +3008,8 @@ fn draws_besides(node: &Node, files: &BTreeSet<NodeId>, non_printing: bool) -> b
 
 /// The other box of each placed file of a group ([`member_boxes`]) that has no page art in its own box and
 /// has some in the other outside the group's `bounds`. A box with an object in `live`, or with page art that
-/// can be a piece of one, is left out. → each box with the id of its file. `by_x`: the places of `art` in the
-/// order of their left edges.
+/// can be a piece of one, is left out, and so is one that takes more comparisons than `checks_left`. → each box
+/// with the id of its file. `by_x`: the places of `art` in the order of their left edges.
 fn with_member_art(
     bounds: Rect,
     members: &[MemberBox],
@@ -2985,9 +3019,10 @@ fn with_member_art(
 ) -> Vec<(NodeId, Rect)> {
     let missed = |file: &&MemberBox| {
         !inside(file.other, bounds)
+            && spend(checks_left, live.starting_in(file.other).len())
             && !live.is_in(file.other)
-            && page_art_bounds_in(file.own, art, by_x).next().is_none()
-            && page_art_bounds_in(file.other, art, by_x).any(|r| !inside(r, bounds))
+            && finds_page_art(file.own, art, by_x, checks_left, |_| true) == Some(false)
+            && finds_page_art(file.other, art, by_x, checks_left, |r| !inside(r, bounds)) == Some(true)
             && is_free(file.other, live.in_pieces.iter().copied(), art, by_x, checks_left)
     };
     members.iter().filter(missed).map(|file| (file.id, file.other)).collect()
@@ -3069,45 +3104,50 @@ impl MemberArt<'_> {
 }
 
 /// The boxes that the `unread` objects can take page art in, with their ids: their own `bounds`, and their other
-/// boxes in `elsewhere` when they have no page art in their own.
+/// boxes in `elsewhere` when they have no page art in their own. `None` when finding that out takes more comparisons
+/// than `checks_left`.
 fn art_owners(
     unread: &[(NodeId, Vec<String>)],
     bounds: &[Option<Rect>],
     elsewhere: &[(NodeId, Rect)],
     art: &[PageArt],
     by_x: &[usize],
-) -> Vec<(NodeId, Rect)> {
+    checks_left: &mut usize,
+) -> Option<Vec<(NodeId, Rect)>> {
     let mut owners = vec![];
     let mut moved = BTreeSet::new();
+    let with_others: BTreeSet<NodeId> = elsewhere.iter().map(|(id, _)| *id).collect();
     for ((id, _), own) in unread.iter().zip(bounds) {
         let Some(own) = *own else { continue };
         owners.push((*id, own));
-        if page_art_bounds_in(own, art, by_x).next().is_none() {
+        if with_others.contains(id) && !finds_page_art(own, art, by_x, checks_left, |_| true)? {
             moved.insert(*id);
         }
     }
     owners.extend(elsewhere.iter().filter(|(id, _)| moved.contains(id)));
-    owners
+    Some(owners)
 }
 
 /// Is no page art in `area` inside one of `boxes`? Also false when the comparisons take more than
-/// `checks_left`.
+/// `checks_left`. The page art is looked at only when one of `boxes` overlaps `area`.
 fn is_free(area: Rect, boxes: impl Iterator<Item = Rect>, art: &[PageArt], by_x: &[usize], checks_left: &mut usize) -> bool {
-    let mut spend = |checks: usize| {
-        let left = checks_left.checked_sub(checks);
-        *checks_left = left.unwrap_or(0);
-        left.is_some()
-    };
     let mut near = vec![];
     for b in boxes {
-        if !spend(1) {
+        if !spend(checks_left, 1) {
             return false;
         }
         if b.intersect(area).area() > 0.0 {
             near.push(b);
         }
     }
-    page_art_bounds_in(area, art, by_x).all(|r| spend(near.len()) && !near.iter().any(|b| inside(r, *b)))
+    if near.is_empty() {
+        return true;
+    }
+    by_x[starting_in(area, art, by_x)].iter().map(|i| &art[*i]).all(|a| {
+        let inside_area = a.is_in(area);
+        let checks = if inside_area { 1 + near.len() } else { 1 };
+        spend(checks_left, checks) && !(inside_area && near.iter().any(|b| inside(a.bounds, *b)))
+    })
 }
 
 /// Is a part of `area` on one of the `artboards` that none of the `pages` covers?
@@ -3179,15 +3219,19 @@ fn replace_objects(
     let mut lost_wraps = LostWraps::default();
     let mut checks_left = MAX_OWNER_CHECKS;
     let mut unfit_checks_left = MAX_OWNER_CHECKS;
-    let owners = if members.is_empty() { vec![] } else { art_owners(unread, &unread_bounds, elsewhere, &art, &by_x) };
     // The boxes with art that can stand in for the placed files of each group, by the group's id.
     let mut member_art: Vec<(NodeId, Vec<(NodeId, Rect)>)> = vec![];
-    let stand_ins = MemberArt { doc: &*doc, pages: &destination_pages, live: &live, art: &art, by_x: &by_x, owners: &owners };
-    for ((id, _), bounds) in unread.iter().zip(&unread_bounds) {
-        if let Some((boxes, bounds)) = members.get(id).zip(*bounds) {
-            let others = stand_ins.boxes(*id, bounds, boxes, &mut checks_left, &mut unfit_checks_left);
-            if !others.is_empty() {
-                member_art.push((*id, others));
+    // Without all the owners, art that another object can use could be taken: no group gets other boxes then.
+    if !members.is_empty()
+        && let Some(owners) = art_owners(unread, &unread_bounds, elsewhere, &art, &by_x, &mut checks_left)
+    {
+        let stand_ins = MemberArt { doc: &*doc, pages: &destination_pages, live: &live, art: &art, by_x: &by_x, owners: &owners };
+        for ((id, _), bounds) in unread.iter().zip(&unread_bounds) {
+            if let Some((boxes, bounds)) = members.get(id).zip(*bounds) {
+                let others = stand_ins.boxes(*id, bounds, boxes, &mut checks_left, &mut unfit_checks_left);
+                if !others.is_empty() {
+                    member_art.push((*id, others));
+                }
             }
         }
     }
@@ -5091,10 +5135,13 @@ pub(super) fn clear_compact_masks(doc: &mut Document) {
 pub(crate) fn place_instances_by(n: &mut Arc<Node>, m: Affine) {
     let mut holds = false;
     vectorcraft_doc::swatches::walk_with_masks(n, &mut |c| holds |= matches!(c.kind, NodeKind::SymbolInstance { .. }));
-    if !holds {
-        return;
+    if holds {
+        place_instances_in(Arc::make_mut(n), m);
     }
-    let n = Arc::make_mut(n);
+}
+
+/// [`place_instances_by`] for an object that isn't shared.
+pub(crate) fn place_instances_in(n: &mut Node, m: Affine) {
     if let NodeKind::SymbolInstance { xf, .. } = &mut n.kind {
         *xf *= m;
     }
@@ -6446,7 +6493,6 @@ mod candidate_tests {
             look: None,
             group: None,
             key,
-            in_symbol: false,
         };
         let held = |key_text: usize, own_text: usize, pieces: usize| {
             let (mut doc, mut notes) = (Document::new(100.0, 100.0), vec![]);
@@ -7817,7 +7863,8 @@ mod candidate_tests {
             bind("v_graph", "group"),
             bind("v_graph", "graph"),
         ];
-        let (skipped, held) = bind_variables(&mut doc, &refs, 3, &ids, &filled, [&Default::default(), &Default::default()]);
+        let none = std::collections::HashMap::new();
+        let (skipped, held) = bind_variables(&mut doc, &refs, 3, &ids, &filled, [&none; 3]);
         let sorted = |mut v: Vec<NodeId>| {
             v.sort();
             v
@@ -7830,6 +7877,12 @@ mod candidate_tests {
         // Of the bindings made, one is lost with its object.
         doc.variables.bindings.remove(&made);
         assert_eq!(held.iter().filter(|b| !is_bound(&doc, b)).map(|(targets, _)| targets.clone()).collect::<Vec<_>>(), [vec![made]]);
+        // Type with its look beside it shows and hides with the look, and its text is the type's alone.
+        let beside = std::collections::HashMap::from([(slot, path)]);
+        let refs = [bind("v_shown", "slot"), bind("v_text", "slot")];
+        let (skipped, held) = bind_variables(&mut doc, &refs, 0, &ids, &filled, [&none, &none, &beside]);
+        assert_eq!(held, [(vec![made, path], "v_shown"), (vec![made], "v_text")]);
+        assert_eq!(skipped, 0);
     }
 
     /// What took the place of the assets' objects is looked up in one walk of the document, however much of it
@@ -8875,6 +8928,28 @@ mod candidate_tests {
         assert_eq!(stand_ins.boxes(id, bounds, &members, &mut checks_left, &mut unfit_checks_left), [(file_id, ELSEWHERE)]);
     }
 
+    /// Each piece of page art looked at for an unread object's own box takes one of the checks. When they run out, the
+    /// boxes that the objects can use aren't known, which isn't the same as no art in their own boxes. An object without
+    /// another box takes none.
+    #[test]
+    fn finding_the_boxes_of_unread_objects_spends_the_checks_for_page_art() {
+        let mut ids = Document::new(100.0, 100.0);
+        let [first, second, single] = [ids.alloc_id(), ids.alloc_id(), ids.alloc_id()];
+        // Two pieces in the width of the first object's box, both below it, and one in the second object's box.
+        let below = [50.0, 70.0].map(|y| Rect::new(10.0, y, 20.0, y + 10.0));
+        let page = page_of_squares(&[below[0], below[1], FILE]);
+        let (art, by_x) = page_art(&Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0)), &[Affine::IDENTITY]);
+        let unread = [first, second, single].map(|id| (id, vec!["placed files".to_string()]));
+        let bounds = [Some(SQUARE), Some(FILE), Some(below[0])];
+        let elsewhere = [(first, ELSEWHERE), (second, ELSEWHERE)];
+        let all = vec![(first, SQUARE), (second, FILE), (single, below[0]), (first, ELSEWHERE)];
+        for (mut checks, owners, left) in [(5, Some(all.clone()), 2), (3, Some(all), 0), (2, None, 0), (1, None, 0)] {
+            let given = checks;
+            assert_eq!(art_owners(&unread, &bounds, &elsewhere, &art, &by_x, &mut checks), owners, "{given} checks");
+            assert_eq!(checks, left, "{given} checks");
+        }
+    }
+
     /// A group of two placed files without page art in its own box takes the art of their other boxes only when
     /// the page has art for both.
     #[test]
@@ -8951,19 +9026,48 @@ mod candidate_tests {
         }
     }
 
-    /// Each box, and each page object compared with a box near it, counts as one comparison. A box that
-    /// takes more of them than are left isn't free.
+    /// The searches for the page art of a placed file count each piece that starts in the width of a box, also
+    /// one above or below it, and each live object there. A file whose searches take more than are left has no
+    /// other box.
+    #[test]
+    fn a_files_page_art_searches_past_the_owner_checks_find_no_box() {
+        let at = |x: f64, y: f64| Rect::new(x, y, x + 10.0, y + 10.0);
+        // Two pieces are below the file's own box, and one is in its other box.
+        let page = page_of_squares(&[SQUARE, at(30.0, 40.0), at(30.0, 60.0), ELSEWHERE]);
+        let frame = Frame::alone(&page, Rect::new(0.0, 0.0, 100.0, 100.0));
+        let (art, by_x) = page_art(&frame, &[Affine::IDENTITY]);
+        // One live object is below the other box.
+        let live = LiveArt { objects: vec![at(60.0, 80.0)], in_pieces: vec![] };
+        let file = NodeId(7);
+        let members = [MemberBox { id: file, own: FILE, other: ELSEWHERE }];
+        let found = [5, 4, 3, 2].map(|checks| {
+            let mut left = checks;
+            (with_member_art(SQUARE.union(FILE), &members, (&art, &by_x), &live, &mut left).len(), left)
+        });
+        assert_eq!(found, [(1, 1), (1, 0), (0, 0), (0, 0)]);
+    }
+
+    /// Each box, each page object that starts in the width of the area, and each comparison of one in the area
+    /// with a box near it counts. Page objects don't count without a box near the area. A box that takes more
+    /// than are left isn't free.
     #[test]
     fn a_box_past_the_owner_checks_isnt_free() {
         let page = page_of_squares(&[ELSEWHERE]);
         let node = Arc::clone(&page.layers[0].children().unwrap()[0]);
         let art = [PageArt { node, bounds: ELSEWHERE, page: 0, end: 1, stateful_ancestor: false }];
         let owners = [SQUARE, Rect::new(65.0, 10.0, 80.0, 20.0)];
-        let free = [4, 3, 2, 1].map(|checks| {
+        let free = [5, 4, 3, 2, 1].map(|checks| {
             let mut left = checks;
             (is_free(ELSEWHERE, owners.into_iter(), &art, &[0], &mut left), left)
         });
-        assert_eq!(free, [(true, 1), (true, 0), (false, 0), (false, 0)]);
+        assert_eq!(free, [(true, 1), (true, 0), (false, 0), (false, 0), (false, 0)]);
+        // The page object is above this area, and takes one check there.
+        let below = Rect::new(60.0, 30.0, 70.0, 40.0);
+        let mut left = 2;
+        assert!(is_free(below, std::iter::once(below), &art, &[0], &mut left));
+        assert_eq!(left, 0);
+        let mut left = 1;
+        assert!(is_free(ELSEWHERE, std::iter::once(SQUARE), &art, &[0], &mut left), "no box is near");
     }
 
     /// Where the layers have text slots, the page's type in the other box of a group's placed file can be a
@@ -10516,7 +10620,6 @@ mod candidate_tests {
             look: None,
             group: None,
             key,
-            in_symbol: false,
         };
         let broken = |infos: &[SlotInfo]| stories_broken_by_keys(infos, &[]).into_iter().collect::<Vec<_>>();
         assert_eq!(broken(&[slot(1, 0, true), slot(1, 1, false)]), [1]);
