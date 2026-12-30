@@ -6,6 +6,7 @@ use std::sync::Arc;
 use craft_geom::Vec2;
 use krilla::geom::Transform;
 use vectorcraft_doc::image_quad::max_stretch;
+use vectorcraft_doc::overprint::mode_overprints;
 use vectorcraft_doc::{MaskId, NodeId, OpacityMask};
 use vectorcraft_effects::{ElementSeams, PieceBoxes, TILES_TOO_DETAILED, TILES_TOO_DETAILED_OFF_PLATE, TileWriter, TypeStrokes, WarpSeams};
 
@@ -95,7 +96,9 @@ impl PaintOverprint {
     }
 
     /// Sets the overprint blend state for `draw` and restores it afterward.
-    /// Uses `mode` to decide how to handle inks and leaves pushing it to the caller.
+    /// Uses `mode`, the paint's own, to decide how to handle inks and whether the paint is marked to
+    /// overprint ([`mode_overprints`]), and leaves pushing it to the caller. An object's mode leaves the
+    /// mark: as on the canvas, the paint overprints first and the result blends (ISO 32000-1, 11.7.4.3).
     pub(super) fn draw<'a>(
         self,
         ex: &mut Exporter<'a>,
@@ -105,12 +108,13 @@ impl PaintOverprint {
         draw: impl FnOnce(&mut Exporter<'a>, &mut Surface),
     ) {
         let on = self.asked();
+        let marked = on && mode_overprints(mode);
         let outer = ex.overprint_blends;
         // A blend mode applies to the paints until a group or a soft mask is opened in it, which blends as
         // a whole: the paints in that keep the inks below them there.
         ex.overprint_blends = s.compositing().blends || mode != BlendMode::Normal || (outer && !on);
         match self {
-            Self::Object(_) => ex.overprinting(s, on, paint, draw),
+            Self::Object(_) => ex.overprinting(s, marked, paint, draw),
             Self::Character(_) => ex.char_overprinting(s, on, paint, draw),
         }
         ex.overprint_blends = outer;
@@ -2413,13 +2417,15 @@ impl Exporter<'_> {
     /// when its color does ([`Node::colorize_overprints`]) and opaque when it is
     /// ([`Node::colorize_opaque`]). A paper white color ([`Self::paper_white`])
     /// that overprints (Discard White Overprint off) puts no ink down, so it paints nothing. One
-    /// whose overprint the file can't keep ([`Self::loses_overprint`]) knocks out, with a warning.
+    /// whose overprint the file can't keep ([`Self::loses_overprint`]) knocks out, with a warning. An
+    /// image with a blend mode blends in that mode only ([`mode_overprints`]).
     fn colorized(&mut self, s: &mut Surface, n: &Node, im: &vectorcraft_doc::ImageObject, p: &Paint) {
-        let overprint = n.colorize_overprints() && self.overprint;
+        let asked = n.colorize_overprints() && self.overprint;
+        let overprint = asked && mode_overprints(n.blend);
         if overprint && !self.doc.setup.discard_white_overprint && self.paper_white(p) {
             return;
         }
-        let preserved_stencil = overprint && n.colorize_clear_on_screen();
+        let preserved_stencil = asked && n.colorize_clear_on_screen();
         let lost = overprint && self.loses_overprint(p);
         let overprint = overprint && !lost;
         match self.colorized_image(im, p, !n.extras().pixelated, overprint, n.colorize_opaque(), preserved_stencil) {
@@ -2914,11 +2920,16 @@ impl Exporter<'_> {
             None => vectorcraft_doc::StandIn::plain(Paint::solid(vectorcraft_color::Color::gray(0.5))),
         };
         self.warn(written);
+        // Only the modes of the two fills or strokes themselves take the overprint away
+        // ([`PaintOverprint::draw`]).
+        let marked = found.overprint && mode_overprints(found.row_blend) && mode_overprints(mode);
         // The tiles of an opaque Normal fill blend with what is below as their art does
         // ([`Self::clip_area`]).
         let mode = if mode == BlendMode::Normal && opacity >= 1.0 { found.blend } else { mode };
         let (p, opacity) = (found.paint, opacity * found.opacity);
-        self.overprinting(s, found.overprint, &p, |ex, s| {
+        let outer = self.overprint_blends;
+        self.overprint_blends = s.compositing().blends || mode != BlendMode::Normal || (outer && !found.overprint);
+        self.overprinting(s, marked, &p, |ex, s| {
             // It stands for tiles ([`Self::tile_instances`]).
             let brush_overprints = std::mem::take(&mut ex.brush_overprints);
             let paint = ex.paint(s, &p, area);
@@ -2936,6 +2947,7 @@ impl Exporter<'_> {
                 s.pop();
             }
         });
+        self.overprint_blends = outer;
     }
 
     /// Draw the instances of `def`'s tile, placed by `at`, that reach `area`. Each is drawn in the

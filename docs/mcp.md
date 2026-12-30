@@ -12841,14 +12841,17 @@ mesh, except those only in patches at 0% opacity: in a cyan mesh, such a yellow 
 mix into other inks than those of its points (cyan and gray, for example), the pieces name those too, with a warning.
 A mesh inside an envelope is written as such pieces too, also when it is opaque. Inside a blend, a repeat, or an envelope
 with other objects, the pieces of a mesh name every process ink, with a warning if that knocks out an ink.
-A fill or stroke with a blend mode other than Normal blends and does not overprint. Gradients
-with colors that are written in RGB or Lab, gradients in grays alone in an RGB document, contour gradients, ones mixed
-around the hue wheel, ones that print a spot ink (more than a 0% tint of it) and are exported as images or without that
-ink, Perceptual ones along or across a stroke, and gradients in a fill or stroke below 100% opacity that are drawn as
-images or slices or in a clipped area still knock out, with a warning. So do process gradients and meshes in the art of
-an overprinting brush stroke, or in pattern tiles too large for a PDF pattern, when the stroke or fill is below 100%
-opacity. When one of them covers other art of the same stroke or tiles, every one there that is not set to overprint
-itself knocks out. Gradients and meshes with a spot color that is not set to overprint itself knock out there too: they set
+A fill or stroke with a blend mode other than Normal blends and does not overprint. The file does not mark it to
+overprint, nor a colorized image with such a mode, except in Difference, Exclusion, Hue, Saturation, Color and
+Luminosity: spot inks take these as Normal, so the paint still overprints them. The tiles of a pattern fill or stroke in
+one of these six modes knock out, unless their own art overprints. The fills, strokes and characters of an object with a
+blend mode are marked, because they overprint before the object blends. Gradients with colors that are written in RGB or
+Lab, gradients in grays alone in an RGB document, contour gradients, ones mixed around the hue wheel, ones that print a
+spot ink (more than a 0% tint of it) and are exported as images or without that ink, Perceptual ones along or across a
+stroke, and gradients in a fill or stroke below 100% opacity that are drawn as images or slices or in a clipped area
+still knock out, with a warning. So do process gradients and meshes in the art of an overprinting brush stroke, or in
+pattern tiles too large for a PDF pattern, when the stroke or fill is below 100% opacity. When one of them covers other
+art of the same stroke or tiles, every one there that is not set to overprint itself knocks out. Gradients and meshes with a spot color that is not set to overprint itself knock out there too: they set
 every process plate beside their spot inks, with a warning, or are written in process colors where one DeviceN color space
 can't hold those inks and in a PDF/A file. Where the covered art prints spot inks, every one there also sets the
 plates of those inks, at 0%, and its RGB and Lab colors are written in CMYK. The spot inks below still print, with a

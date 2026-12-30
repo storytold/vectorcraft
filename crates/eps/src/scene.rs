@@ -1745,7 +1745,7 @@ impl<'a> Scene<'a> {
             None if self.plate => self.warn(left_out),
             found => {
                 self.warn(written);
-                let vectorcraft_doc::StandIn { paint: p, overprint, blend, opacity } =
+                let vectorcraft_doc::StandIn { paint: p, overprint, blend, opacity, .. } =
                     found.unwrap_or_else(|| vectorcraft_doc::StandIn::plain(Paint::solid(Color::gray(0.5))));
                 // Overprinting paper white puts no ink on the plate.
                 if self.plate && (overprint || self.keep_below) && vectorcraft_doc::overprint::is_white(&p) {

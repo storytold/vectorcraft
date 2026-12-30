@@ -211,6 +211,14 @@ fn darkens(overprint: bool, blend: BlendMode, paint: &Paint, discard_white: &Dis
     overprint && blend == BlendMode::Normal && !discard_white.discards(paint)
 }
 
+/// Whether a file that keeps overprints marks an overprinting fill or stroke of blend mode `mode`, or the
+/// overprinting color of an image in it. The canvas draws one in another mode than Normal in that mode
+/// only. Spot inks take some modes as Normal ([`BlendMode::on_spot_ink`]), and there the paint
+/// still overprints them.
+pub fn mode_overprints(mode: BlendMode) -> bool {
+    mode.on_spot_ink() == BlendMode::Normal
+}
+
 /// The effects that only move or reshape what an object draws, keeping its own colors, besides
 /// those whose ids start with `warp.`, `convertToShape.` or `addon.path.` ([`reshapes_only`]).
 const RESHAPING_EFFECTS: [&str; 12] = [
@@ -541,9 +549,20 @@ impl Document {
     /// documents counts once it is read ([`Document::with_placed_art`]); that of brushes and
     /// opacity masks isn't looked at.
     pub fn has_overprint(&self) -> bool {
+        self.any_used_art(|art| overprints_anywhere(art, true, true) || art.has_overprint())
+    }
+
+    /// As [`Self::has_overprint`], for what a file that keeps overprints marks: without the fills, strokes
+    /// and image colors that only blend ([`mode_overprints`]).
+    pub fn has_marked_overprint(&self) -> bool {
+        self.any_used_art(marks_overprint)
+    }
+
+    /// Whether `test` holds for the art of a layer, or of a symbol, pattern or placed file it uses.
+    fn any_used_art(&self, test: impl Fn(&Node) -> bool) -> bool {
         let mut found = false;
         let stop = |art: &Node| {
-            found = overprints_anywhere(art, true, true) || art.has_overprint();
+            found = test(art);
             found
         };
         self.used_placements(|_, _| vec![], stop);
@@ -645,6 +664,17 @@ fn has_overprint_flags(n: &Node, images: bool, characters: bool, stored_type_pat
                 || (characters && t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke))
         })
         || n.children().is_some_and(|c| c.iter().any(|c| has_overprint_flags(c, images, characters, stored_type_paths)))
+}
+
+/// Whether a file that keeps overprints marks any paint of `n`'s subtree ([`mode_overprints`]). Characters
+/// have no blend mode of their own.
+fn marks_overprint(n: &Node) -> bool {
+    let row = |i: &crate::AppearanceItem| i.overprint() && mode_overprints(i.blend());
+    n.appearance.items.iter().any(row)
+        || (n.colorize_overprints() && mode_overprints(n.blend))
+        || matches!(&n.kind, NodeKind::Text(t) if t.type_path_appearance().is_some_and(|a| a.items.iter().any(row))
+            || t.runs.iter().any(|r| r.style.overprint_fill || r.style.overprint_stroke))
+        || n.children().is_some_and(|c| c.iter().any(|c| marks_overprint(c)))
 }
 
 /// Stop every fill and stroke of `a`'s subtree overprinting (characters' too), copying only the

@@ -1060,7 +1060,7 @@ impl<'a> Writer<'a> {
         };
         if let Some(warning) = flat {
             let found = def.stand_in_paint(false, &|st| self.brushes.stroke(doc, st).is_some());
-            let vectorcraft_doc::StandIn { paint, overprint, blend, opacity } =
+            let vectorcraft_doc::StandIn { paint, overprint, blend, opacity, .. } =
                 found.unwrap_or_else(|| vectorcraft_doc::StandIn::plain(Paint::solid(Color::gray(0.5))));
             if !paint.is_none() {
                 self.warn(warning);
