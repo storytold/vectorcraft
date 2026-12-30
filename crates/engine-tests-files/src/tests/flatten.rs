@@ -3960,29 +3960,49 @@ fn a_group_stays_where_clear_art_in_it_removes_art_that_is_not_selected() {
     }
 }
 
-/// Retained art above the replacement keeps its paint out of the flat art beneath it.
+/// Retained art above the replacement keeps its paint out of the flat art beneath it. The group that is
+/// retained holds a hidden object, so it flattens as one object. Without that object, the art in it flattens
+/// apart from its clear art, which stays in the group.
 #[test]
 fn flat_art_leaves_retained_paint_above_its_replacement() {
     let _settings = settings_lock();
-    let mut ids = vec![];
-    let mut s = session_with(|d| {
-        let green = solid_art(d, Rect::new(20.0, 110.0, 40.0, 150.0), "#00c000", 1.0);
-        let mut red = solid_art(d, Rect::new(30.0, 20.0, 115.0, 90.0), "#ff0000", 0.5);
-        red.knockout_shape = true;
-        let mut blue = solid_art(d, Rect::new(50.0, 40.0, 75.0, 80.0), "#0000ff", 0.5);
-        blue.knockout_shape = true;
-        let clear = solid_art(d, Rect::new(20.0, 120.0, 40.0, 140.0), "#8000ff", 0.0);
-        let held = Node::group(d.alloc_id(), vec![Arc::new(blue), Arc::new(clear)]);
-        let yellow = solid_art(d, Rect::new(95.0, 20.0, 160.0, 90.0), "#ffe000", 0.5);
-        ids = vec![red.id, held.id, yellow.id];
-        let clipped = clip_group_of(d, Rect::new(90.0, 10.0, 170.0, 100.0), None, yellow);
-        let mut group = Node::group(d.alloc_id(), vec![Arc::new(green), Arc::new(red), Arc::new(held), clipped]);
-        group.knockout = vectorcraft_doc::Knockout::On;
-        vec![Arc::new(group)]
-    });
-    let points = [(40.0, 60.0), (60.0, 60.0), (105.0, 60.0), (140.0, 60.0), (30.0, 130.0)];
-    assert_flattens(&mut s, &ids, &[ids[0], ids[2]], false, &points, "retained paint over flat art");
-    assert_eq!(s.doc().unwrap().doc.position(ids[1]).unwrap().1, 2, "the flat art stays below the retained group");
+    for holds_hidden in [true, false] {
+        let mut ids = vec![];
+        let mut s = session_with(|d| {
+            let green = solid_art(d, Rect::new(20.0, 110.0, 40.0, 150.0), "#00c000", 1.0);
+            let mut red = solid_art(d, Rect::new(30.0, 20.0, 115.0, 90.0), "#ff0000", 0.5);
+            red.knockout_shape = true;
+            let mut blue = solid_art(d, Rect::new(50.0, 40.0, 75.0, 80.0), "#0000ff", 0.5);
+            blue.knockout_shape = true;
+            let clear = solid_art(d, Rect::new(20.0, 120.0, 40.0, 140.0), "#8000ff", 0.0);
+            let blue_id = blue.id;
+            let mut members = vec![Arc::new(blue), Arc::new(clear)];
+            if holds_hidden {
+                let mut hidden = solid_art(d, Rect::new(50.0, 40.0, 60.0, 50.0), "#000000", 1.0);
+                hidden.visible = false;
+                members.push(Arc::new(hidden));
+            }
+            let held = Node::group(d.alloc_id(), members);
+            let yellow = solid_art(d, Rect::new(95.0, 20.0, 160.0, 90.0), "#ffe000", 0.5);
+            ids = vec![red.id, held.id, yellow.id, blue_id];
+            let clipped = clip_group_of(d, Rect::new(90.0, 10.0, 170.0, 100.0), None, yellow);
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(green), Arc::new(red), Arc::new(held), clipped]);
+            group.knockout = vectorcraft_doc::Knockout::On;
+            vec![Arc::new(group)]
+        });
+        let [red, held, yellow, blue] = ids[..] else { panic!("four objects") };
+        let points = [(40.0, 60.0), (60.0, 60.0), (105.0, 60.0), (140.0, 60.0), (30.0, 130.0)];
+        // The red and the blue art show what is below them in one piece, and the yellow art hides it in another.
+        let (listed, pieces) = if holds_hidden { (vec![red, yellow], 1) } else { (vec![red, blue, yellow], 2) };
+        let case = format!("retained paint over flat art, with a hidden object: {holds_hidden}");
+        assert_eq!(flat_pieces(&mut s, &[red, held, yellow], &listed, false, &points, &case), pieces, "{case}: the flat art");
+        let doc = &s.doc().unwrap().doc;
+        assert_eq!(doc.node(blue).is_some(), holds_hidden, "{case}: the blue art");
+        // The flat art stays below the retained group. In a group that opens, it takes the place of the blue
+        // art, and leaves no art between the green art and the group.
+        let members = doc.node(held).unwrap().children().unwrap().len();
+        assert_eq!((doc.position(held).unwrap().1, members), if holds_hidden { (2, 3) } else { (1, 2) }, "{case}: the group");
+    }
 }
 
 /// In a knockout group, two see-through objects that flatten together over selected art keep their looks
