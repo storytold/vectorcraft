@@ -15563,7 +15563,9 @@ Pathfinder command (`object.pathfinder.unite` … `minusBack`) also takes `preci
 whatever the options are then. Unite, Minus Front, Intersect, Exclude and Minus Back close open paths, so a straight
 line encloses no area and does not change the result's shape. When a selected object is or holds such a path, the reply's
 `warning` says so and names Object › Path › Outline Stroke. When such a path leaves the result empty (Intersect, a line
-at the back in Minus Front, or a line in front in Minus Back), the error says so too. Divide with open paths among
+at the back in Minus Front, or a line in front in Minus Back), the error says so too. Divide closes a filled open path
+only when its fill rule gives it an area or the area is too complex to measure. The other open paths cut the filled
+objects they cross along their lines, also a filled even-odd path traced twice, which paints nothing. Divide with open paths among
 the objects stops with an error and leaves the art unchanged when the paths are too many or too complex to map.
 This happens when the paths Divide maps, as it prepares them from the selection, have more than 65,536 segments, have more than 131,072 pieces once cut where
 they meet, or exceed the sweep's work budget, which counts pairs of segments with overlapping bounds.
