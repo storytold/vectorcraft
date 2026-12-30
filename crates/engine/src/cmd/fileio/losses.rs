@@ -12,9 +12,12 @@ use crate::DocState;
 /// The most files [`OtherLosses`] lists.
 pub const MAX_OTHER_FILES: usize = 100;
 
-/// The most files [`OtherLosses::replaced`] has, and the most that `acknowledgeLoss` lists: more than
-/// a save with a file for each of the most artboards writes.
+/// The most files [`OtherLosses::replaced`] has: more than a save with a file for each of the most
+/// artboards writes.
 const MAX_REPLACED: usize = 2000;
+
+/// The most files that `acknowledgeLoss` lists.
+pub const MAX_ACKNOWLEDGED: usize = MAX_REPLACED;
 
 /// What a write over a file that is there may lose once [`OtherLosses`] no longer lists every file.
 const UNLISTED: &str = "this document was read from more files than are listed, so this file may hold something it lacks";
@@ -160,11 +163,11 @@ impl LossySource {
 
 /// The files whose losses the write with params `p` accepts: `acknowledgeLoss` with a list of paths
 /// accepts those of these files alone, where `true` accepts those of every file. The files past the
-/// first [`MAX_REPLACED`] still ask.
+/// first [`MAX_ACKNOWLEDGED`] still ask.
 fn acknowledged_files(p: &Value) -> Vec<String> {
     let files = p.get("acknowledgeLoss").and_then(Value::as_array).into_iter().flatten();
     // test-lint: allow silent-cut a file past the limit is not accepted, so writing it still asks and names what is lost
-    files.filter_map(Value::as_str).take(MAX_REPLACED).map(str::to_string).collect()
+    files.filter_map(Value::as_str).take(MAX_ACKNOWLEDGED).map(str::to_string).collect()
 }
 
 /// What writing the file `target` for document `st` with params `p` would lose ([`lost_in`]).
