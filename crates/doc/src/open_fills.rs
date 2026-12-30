@@ -1830,6 +1830,29 @@ mod tests {
         }
     }
 
+    /// Hidden objects count toward that limit too, in a group and in a painted compound shape: 300 instances
+    /// of 1,000 hidden paths pass it, and 100 do not.
+    #[test]
+    fn hidden_objects_count_toward_the_search_for_an_image() {
+        let hidden: Vec<Arc<Node>> = (100..1100)
+            .map(|id| {
+                let mut n = Node::path(NodeId(id), PathData::new(vec![triangle(0.0, true)]), filled());
+                n.visible = false;
+                Arc::new(n)
+            })
+            .collect();
+        let mut area = Node::group(NodeId(30), hidden.clone());
+        area.extras_mut().compound_shape = true;
+        area.appearance = filled().into();
+        for (what, art) in [("a group", Node::group(NodeId(30), hidden)), ("a compound shape", area)] {
+            let d = with_symbols(Document::new(100.0, 100.0), vec![("Mark", art)]);
+            for (instances, past) in [(100, false), (300, true)] {
+                let members = (0..instances).map(|i| Arc::new(instance(2000 + i, "Mark", Affine::IDENTITY))).collect();
+                assert_eq!(Node::group(NodeId(10), members).shows_image_in(Some(&d)).shows, past, "{what}, {instances} instances");
+            }
+        }
+    }
+
     /// A blend with a 3D effect and a Pathfinder effect, of a closed path, an open one and `member`.
     fn solid_blend(member: Node) -> Node {
         let mut children = closed_and_open();

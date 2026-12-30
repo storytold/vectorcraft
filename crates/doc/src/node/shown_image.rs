@@ -203,8 +203,14 @@ impl Search {
         }
         match &n.kind {
             NodeKind::SymbolInstance { symbol, .. } => self.symbol(symbol, place).is_none(),
-            _ => n.editing_children().iter().filter(|c| c.visible).any(|c| self.misses_symbol(c, place, depth + 1)),
+            _ => n.editing_children().iter().any(|c| if c.visible { self.misses_symbol(c, place, depth + 1) } else { self.passes_limit() }),
         }
+    }
+
+    /// Counts an object that shows nothing, and is true once the search has looked at [`MAX_OBJECTS`].
+    fn passes_limit(&mut self) -> bool {
+        self.objects += 1;
+        self.objects > MAX_OBJECTS
     }
 
     /// [`Self::shows`] of the instance with matrix `xf` of the symbol `name`, at `place`.
@@ -255,7 +261,6 @@ impl Search {
         n.editing_children()
             .iter()
             .enumerate()
-            .filter(|(i, c)| c.visible && !c.is_guide() && index != Some(*i))
-            .any(|(_, c)| self.shows(c, place, shown, depth + 1))
+            .any(|(i, c)| if c.visible && !c.is_guide() && index != Some(i) { self.shows(c, place, shown, depth + 1) } else { self.passes_limit() })
     }
 }
