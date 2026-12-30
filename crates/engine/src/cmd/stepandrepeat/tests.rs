@@ -3768,6 +3768,33 @@ fn fractional_gaps_are_exact_except_for_pixel_aligned_objects_which_stay_on_the_
     assert!((pitch - pitch.round()).abs() < 1e-9);
 }
 
+/// An instance of a symbol that is aligned to the pixel grid snaps after a move as an aligned object
+/// does, so its cells are whole points apart too and it keeps its place against the art beside it.
+#[test]
+fn an_instance_of_a_pixel_aligned_symbol_keeps_its_place_in_every_copy() {
+    let (mut s, id) = setup();
+    s.execute("select.set", &json!({"ids": [id]})).unwrap();
+    let made = s.execute("symbol.new", &json!({"name": "Aligned", "alignToPixelGrid": true})).unwrap();
+    let instance = made["id"].as_u64().unwrap();
+    let beside = s.execute("shape.rectangle", &json!({"x": 1, "y": 1, "width": 48, "height": 28})).unwrap()["id"].as_u64().unwrap();
+    s.execute("select.set", &json!({"ids": [instance, beside]})).unwrap();
+    let group = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    let r = s.execute(CMD, &json!({"rows": 1, "columns": 3, "gapX": 0.6})).unwrap();
+    let d = &s.doc().unwrap().doc;
+    let inset = |id: &Value| {
+        let parts = d.node(NodeId(id.as_u64().unwrap())).unwrap().children().unwrap().iter().map(|c| c.id).collect::<Vec<_>>();
+        assert_eq!(parts.len(), 2);
+        let (a, b) = (d.bounds_of(&parts[..1], false).unwrap(), d.bounds_of(&parts[1..], false).unwrap());
+        b.x0 - a.x0
+    };
+    let ids = r["ids"].as_array().unwrap();
+    assert_eq!((ids.len(), &ids[0]), (3, &json!(group)));
+    let first = inset(&ids[0]);
+    for id in &ids[1..] {
+        assert!((inset(id) - first).abs() < 1e-9, "{} against {first}", inset(id));
+    }
+}
+
 #[test]
 fn pixel_aligned_pitch_preserves_requested_gaps_near_whole_points() {
     for gap in [0.0, 0.25, -0.25] {

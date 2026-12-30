@@ -35,8 +35,8 @@ use super::super::graph::{capture_series_object_opacity, series_groups_among};
 use super::super::menucmds::whole_or;
 use super::super::object::{
     aligned_symbol_transforms, aligned_symbols, bounds_work_limit, check_replacement_copies, choice, ensure_stayed_on_drawing_area,
-    keep_aligned_in_with, keep_pixel_aligned_with, keep_symbol_instances_aligned, object_bounds_transform, object_bounds_transform_keeping,
-    on_drawing_area, refit_drawn, scaling, snaps_after_edit, transform_node, transform_patterns,
+    in_aligned_compound, keep_aligned_in_with, keep_pixel_aligned_with, keep_symbol_instances_aligned, object_bounds_transform,
+    object_bounds_transform_keeping, on_drawing_area, refit_drawn, scaling, snaps_after_edit, transform_node, transform_patterns,
 };
 use super::super::objects_on_path;
 use super::super::textwrap_results::{warn_dropped, with_dropped};
@@ -109,7 +109,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Match Objects",
             ["Object", "Plug-ins", "Arrange Tools"],
             None,
-            "{source?: \"key\" (the key object, select.key) | \"top\" (the frontmost selected object) | \"bottom\" (the backmost) (default: the key object when the selection has one, else \"top\"), size?: \"none\" | \"width\" (each target takes the source's width, its height following in proportion) | \"height\" (the source's height, the width following in proportion) | \"both\" (the source's width and height, each on its own) (\"none\"), rotate?: false (true: each target takes the source's bounding-box angle, measured counter-clockwise, turning the shorter way, at most 180°), stacking?: false (true: the targets go directly above the source in the stacking order, in its layer or group, in the order they had), reference?: 0..8 (the 9-point grid row by row from the top-left; 4, the center: the point of each target that stays put as it is sized and turned), scaleStrokes?: the Scale Strokes & Effects preference, symbolArtStrokes?: bool (as object.scale), corners?: the Scale Corners preference, patterns?: the Transform Pattern Tiles preference (at least one of size, rotate and stacking)} make the other selected objects (the top-level ones, at most 20000) match the source, which stays as it is, as one undo step (none when nothing changes). Sizes are measured and set as object.setBounds measures them (Use Preview Bounds), each in the object's own bounding-box frame after it is turned, with no smallest scale. The side that follows in proportion follows the object's box before the match. Art that is aligned to the pixel grid is measured before it snaps. A size that a target has no width or height to take, or that a stroke or an effect that does not scale keeps it from reaching, is refused, as are a size when the exact bounds of the source or a target exceed the measuring work limit and a stacking match whose targets are not already directly above the source and that would move a clipping path, restack into or out of a locked layer or group, take a target out of the blend input it is in (to restack the blend itself, select the whole blend), put a target where the Layers panel can't (a blend's inputs, for one) or move Live Paint art; a turned target with a live effect that moves it keeps its measured reference point in place, and with Use Preview Bounds, for a target the match turns that carries a visible geometry or 3D effect or a live compound shape on itself or inside it, or a visible geometry or 3D effect in a placed symbol's art, the match is refused when pixel snapping would move that target's reference point or change a dimension it was asked to match, as it is for a turned target that is pixel-aligned or holds pixel-aligned art or an instance of a pixel-aligned symbol, with or without Use Preview Bounds; to match places, use object.align {to: \"key\"} → {source, count, warning? (objects that left a live object lost text wrap options because wrapping text around them would take too much work)}",
+            "{source?: \"key\" (the key object, select.key) | \"top\" (the frontmost selected object) | \"bottom\" (the backmost) (default: the key object when the selection has one, else \"top\"), size?: \"none\" | \"width\" (each target takes the source's width, its height following in proportion) | \"height\" (the source's height, the width following in proportion) | \"both\" (the source's width and height, each on its own) (\"none\"), rotate?: false (true: each target takes the source's bounding-box angle, measured counter-clockwise, turning the shorter way, at most 180°), stacking?: false (true: the targets go directly above the source in the stacking order, in its layer or group, in the order they had), reference?: 0..8 (the 9-point grid row by row from the top-left; 4, the center: the point of each target that stays put as it is sized and turned), scaleStrokes?: the Scale Strokes & Effects preference, symbolArtStrokes?: bool (as object.scale), corners?: the Scale Corners preference, patterns?: the Transform Pattern Tiles preference (at least one of size, rotate and stacking)} make the other selected objects (the top-level ones, at most 20000) match the source, which stays as it is, as one undo step (none when nothing changes). Sizes are measured and set as object.setBounds measures them (Use Preview Bounds), each in the object's own bounding-box frame after it is turned, with no smallest scale. The side that follows in proportion follows the object's box before the match. Art that is aligned to the pixel grid is measured before it snaps. A size that a target has no width or height to take, or that a stroke or an effect that does not scale keeps it from reaching, is refused, as are a size when the exact bounds of the source or a target exceed the measuring work limit and a stacking match whose targets are not already directly above the source and that would move a clipping path, restack into or out of a locked layer or group, take a target out of the blend input it is in (to restack the blend itself, select the whole blend), put a target where the Layers panel can't (a blend's inputs, for one) or move Live Paint art; a turned target with a live effect that moves it keeps its measured reference point in place, and with Use Preview Bounds, for a target the match turns that carries a visible geometry or 3D effect or a live compound shape on itself or inside it, or a visible geometry or 3D effect in a placed symbol's art, the match is refused when pixel snapping would move that target's reference point or change a dimension it was asked to match, as it is for a turned target that is pixel-aligned, is a path of a pixel-aligned compound path, or holds pixel-aligned art or an instance of a pixel-aligned symbol, with or without Use Preview Bounds; to match places, use object.align {to: \"key\"} → {source, count, warning? (objects that left a live object lost text wrap options because wrapping text around them would take too much work)}",
             has_multi,
             match_objects
         ),
@@ -628,7 +628,9 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
             }
             // Pixel snapping after the turn can move a pixel-aligned target: its point is checked
             // too, but not put back, since that would move its aligned art off the grid.
-            if reshaped || d.node(id).is_some_and(|n| snaps_after_edit(n, &symbols)) {
+            // A path of a pixel-aligned compound path moves with it as that snaps.
+            let snaps = d.node(id).is_some_and(|n| snaps_after_edit(n, &symbols));
+            if reshaped || snaps || d.index_path(id).is_some_and(|at| in_aligned_compound(d, &at)) {
                 checked.insert(id, at);
             }
         }
@@ -725,7 +727,7 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
                 if let Some(placement) = placements.get(&id) {
                     n.start_corner_axes(*placement, Some((xf, sc.repeater_extent)));
                 }
-                transform_node(n, xf, sc, true, &mut masks);
+                n.transform_with(xf, sc.for_edit(), &mut masks);
             }
             // A live effect that moves the art in page space (a Transform effect's offset) does
             // not turn with it: the measured reference point is put back where it was.
@@ -738,9 +740,13 @@ fn match_objects(s: &mut Session, p: &Value) -> Result<Value> {
                     && let Some(n) = d.node_mut(id)
                 {
                     let shift = Affine::translate(off);
-                    transform_node(n, shift, sc, true, &mut masks);
+                    n.transform_with(shift, sc.for_edit(), &mut masks);
                     applied = shift * applied;
                 }
+            }
+            // Pixel-aligned art snaps once, from its final place, as the rest of the object does not.
+            if let Some(n) = d.node_mut(id) {
+                keep_pixel_aligned_with(n, sc.for_edit(), &mut masks);
             }
             record(id, applied, sc);
         }
@@ -816,9 +822,9 @@ struct Fit {
 }
 
 /// `xf`, which sizes and turns object `id`, made to give the object the size `fit.goal` (within
-/// 1e-9 of the larger of 1 and each side) as `object.setBounds` measures it in the frame the object
-/// ends in. When it misses, for example when a stroke or an effect does not turn with the art,
-/// scales in that frame are fitted with [`refit_drawn`] from the object turned by `turned` alone,
+/// 1e-9 of the larger of 1 and each side, or what the coordinates measured can tell apart) as
+/// `object.setBounds` measures it in the frame the object ends in. When it misses, for example when a
+/// stroke or an effect does not turn with the art, scales in that frame are fitted with [`refit_drawn`] from the object turned by `turned` alone,
 /// and point `fit.refi` of the fitted box goes to `fit.at`. The object is measured before Align to
 /// Pixel Grid snaps it, as every transform snaps it after. `None` when no scale gives the size or
 /// there is too much brush art to measure, and an error of command `cmd` when the size can only be
@@ -864,8 +870,14 @@ fn fit_turned(s: &mut Session, id: NodeId, (xf, turned): (Affine, Affine), fit: 
         b.filter(|_| !limited.get())
     };
     let measure = |xf: Affine| measure_with(&boxes(), xf);
-    let tolerances = goal.map(|side| 1e-9 * side.max(1.0));
-    let fits = |r: Rect| [r.width(), r.height()].into_iter().zip(goal).zip(tolerances).all(|((v, g), t)| (v - g).abs() <= t);
+    // The farthest coordinate measured: an effect can draw the art so far out that the sides of its box
+    // come out coarser than the size is wanted.
+    let farthest = Cell::new(0.0_f64);
+    let tolerances = || goal.map(|side| (1e-9 * side.max(1.0)).max(4.0 * f64::EPSILON * farthest.get()));
+    let fits = |r: Rect| {
+        let t = tolerances();
+        (r.width() - goal[0]).abs() <= t[0] && (r.height() - goal[1]).abs() <= t[1]
+    };
     let keeps_angle = |xf: Affine| craft_geom::normalize_deg(angle_after(xf) - frame.angle).abs() <= 1e-6;
     let rp = frame.to_local(at);
     // The object turned by `turned`, then scaled by `sx` and `sy` in the frame about the reference point.
@@ -876,6 +888,7 @@ fn fit_turned(s: &mut Session, id: NodeId, (xf, turned): (Affine, Affine), fit: 
     // or an effect that does not turn with the art moves it.
     let placed = |xf: Affine| -> Option<(Affine, Rect)> {
         let b = measure(xf)?;
+        farthest.set([b.x0, b.y0, b.x1, b.y1].into_iter().fold(farthest.get(), |far, v| far.max(v.abs())));
         let correction = rp - craft_geom::reference_point(b, refi);
         if correction.x.abs() <= 1e-12 && correction.y.abs() <= 1e-12 {
             return Some((xf, b));
@@ -893,7 +906,7 @@ fn fit_turned(s: &mut Session, id: NodeId, (xf, turned): (Affine, Affine), fit: 
         let start = (ratio(goal[0], now.width()), ratio(goal[1], now.height()));
         // The scales tried share one allowance, as those that `object.setBounds` tries do.
         let trials = boxes();
-        let (sx, sy, _) = refit_drawn(|sx, sy| measure_with(&trials, scaled(sx, sy)), refi, goal, start, [true, true], Some(tolerances))?;
+        let (sx, sy, _) = refit_drawn(|sx, sy| measure_with(&trials, scaled(sx, sy)), refi, goal, start, [true, true], Some(tolerances()))?;
         sized(scaled(sx, sy))
     };
     let fitted = sized(xf).or_else(refit);

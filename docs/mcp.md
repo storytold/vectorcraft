@@ -4343,7 +4343,7 @@ the editing data is read (its symbols, brushes, styles or swatches), they leave 
 
 Opening a PDF (or `.ai`) imports every page as an artboard and layer; `document.open` takes `pages` ("2-3, 5", 1-based),
 `cropTo` (`bounding` (the art's bounds), `art`, `crop` (default), `trim`, `bleed`, `media`: the box each artboard gets;
-with `trim` the bleed box round it becomes the document's bleed and the artboards are 36 pt apart plus that bleed on both sides, and a PDF-compatible file whose first PDF page's `PieceInfo` holds a key, in `PieceInfo` itself or in a dictionary nested in it up to four dictionaries deep counting `PieceInfo`, that starts with `AIPrivateData` or `AIPDFPrivateData` opens on its trim boxes when `cropTo` and `crop` are omitted and its pages are imported (restoring its editing copy uses the artboards that copy holds instead); when its pages are imported as editable art instead of from an editing copy (for example with a `pages` range or `editingData: false`), the default still gives the
+with `trim` the bleed box round it becomes the document's bleed and the artboards are 36 pt apart plus that bleed on both sides, and a PDF-compatible file whose first PDF page's `PieceInfo` holds a key, in `PieceInfo` itself or in a dictionary nested in it up to four dictionaries deep counting `PieceInfo`, that starts with `AIPrivateData` or `AIPDFPrivateData` opens on its trim boxes when `cropTo` and `crop` are omitted and its pages are imported (restoring the document that Preserve Editing Capabilities stored in it uses that document's artboards instead); when its pages are imported as editable art instead of from an editing copy (for example with a `pages` range or `editingData: false`), the default still gives the
 trim boxes, and a `crop` the caller names (`cropTo: "crop"`, or its alias `crop: "crop"`) gives its crop boxes, which take in whatever part of the bleed the file's crop box covers: all of it, part of it or none, depending on where the crop box and the bleed lie) and `password` for an encrypted file. An explicit Crop Box on a PDF-compatible `.ai` uses the PDF page sizes. It can keep editable layers and the native artboard arrangement when the artboard sizes match those pages. An `.ai` saved without PDF compatibility can still open from its editing data. `document.pdfInfo` reads a file without opening it: the page count, each page's
 size and boxes, `needsPassword`, and with `thumbnail: n` a PNG of page n. It reads a PostScript file (an EPS, a `.ps`
 file, a `.ai` in PostScript form) as one page the size of its bounding box (a US Letter page without one), with an
@@ -8378,7 +8378,7 @@ has them only when a `.js` script started it, and then a later `.jsx` run in it 
 In such a `.jsx` run, `Object.prototype.toString` gives the ES5.1 result, `[object Object]` or another class name,
 and does not read `Symbol.toStringTag`.
 
-A `.js` script, and a `.jsx` file or a `source` string run with `module: true`, also read async functions and `await` as ECMA-262 2017 section 25.5 defines them
+A `.js` or `.mjs` script, and a `.jsx` file or a `source` string run with `module: true`, also read async functions and `await` as ECMA-262 2017 section 25.5 defines them
 (https://262.ecma-international.org/8.0/#sec-async-function-objects): `async function` declarations and expressions,
 async arrow functions and async methods in object literals. A module also exports async function declarations
 (`export async function f() {}`, and `export default async function` with or without a name). A call returns a `Promise` that the function's `return`
@@ -19172,7 +19172,7 @@ measured between the geometric bounds of `cutId` (a selected object, such as a c
 and `fill` places and counts cells by the same bounds, so art outside a cut contour may cross the sheet's edge. A negative gap overlaps neighbors and must
 be smaller than the width or height it is between; a negative `margin` is refused. `rotate: "columns"` or `"rows"`
 turns every other column or row by 180° about its cell's center. Several selected objects are grouped first, so a cut
-contour stays with its artwork. When the selection holds a pixel-aligned object, every cell moves by whole points: the
+contour stays with its artwork. When the selection holds a pixel-aligned object or an instance of a pixel-aligned symbol, every cell moves by whole points: the
 pitch is rounded up, with `fill` the first cell's place is rounded toward the inside of the sheet and only the cells
 that still fit are counted, and a turned cell turns about a center up to half a point right of and below its own.
 Turn clearance increases only the horizontal pitch for `rotate: "columns"` or the vertical pitch for `rotate: "rows"`.
