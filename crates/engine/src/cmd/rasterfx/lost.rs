@@ -27,11 +27,11 @@ pub(in crate::cmd) struct LostImages {
     by_object: Vec<(NodeId, DecodeFailures)>,
     /// The images that staging makes for later effects to draw.
     staged_images: Vec<ImageBlob>,
+    /// The images of effects that lose a blend mode.
+    pub blends_lost: BlendLosses,
     /// The live objects, and the groups in place of some, whose members have raster effects that the export
     /// had no room for ([`FlattenReport::members_left`]).
     pub members_left: MembersLeft,
-    /// The images of effects that lose a blend mode.
-    pub blends_lost: BlendLosses,
     /// [`FlattenReport::unsized_symbols`].
     unsized_symbols: bool,
 }
@@ -52,8 +52,8 @@ impl LostImages {
             which: Some(report.which),
             by_object: std::mem::take(&mut report.lost),
             staged_images: std::mem::take(&mut report.staged_images),
-            members_left: std::mem::take(&mut report.members_left),
             blends_lost: report.blends_lost.clone(),
+            members_left: std::mem::take(&mut report.members_left),
             unsized_symbols: report.unsized_symbols,
         }
     }

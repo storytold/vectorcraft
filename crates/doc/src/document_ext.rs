@@ -5,7 +5,7 @@ use super::limits::MAX_NEXT_ID;
 use super::records::{ImageBlob, SavedSelection, SavedView, Symbol};
 use super::repeater_template::template_name_in;
 use super::{
-    Appearance, Arc, Document, EnvelopeKind, ImageObject, LiveShape, Node, NodeKind, Point, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE,
+    Appearance, Arc, Document, EnvelopeKind, ImageObject, LiveShape, Node, NodeId, NodeKind, Point, SYMBOL_EXPORT_TYPE, SYMBOL_NINE_SLICE,
     SYMBOL_REGISTRATION, SymbolBoxes, SymbolExportType, SymbolNineSlice, SymbolOverride, SymbolRegistration, placed_document,
 };
 
@@ -126,6 +126,15 @@ impl Document {
             kept.push(SavedView { name, rotation, ..v });
         }
         self.views = kept;
+    }
+
+    /// Is the layer that holds object `id` in a page that is a knockout group? The art of an opacity
+    /// mask or a pattern that is being edited is drawn apart from the page.
+    pub fn in_knockout_page(&self, id: NodeId) -> bool {
+        // Without its definition, a pattern is not drawn: its layer is one of the page then.
+        let tile = self.pattern_edit.as_ref().filter(|pe| self.pattern(&pe.pattern).is_some());
+        let edited = [self.mask_edit.map(|me| me.layer), tile.map(|pe| pe.layer)];
+        self.page_knockout && self.layer_of(id).is_none_or(|layer| !edited.contains(&Some(layer)))
     }
 
     /// Leave opacity-mask editing and symbol editing: drop the temporary editing layer, a working
