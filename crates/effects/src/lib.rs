@@ -90,8 +90,8 @@ use vectorcraft_doc::{Appearance, AppearanceItem, Effect, Node, NodeKind, Stroke
 
 pub use adjust::{
     ADJUSTMENTS, CHANNELS, CURVE_POINT_LIMIT, ColorMap, ImageHook, RecoloredImage, adjust, adjust_evaluated_art, adjust_in_document,
-    adjusts_evaluated_art, color_map, curve_at, curve_points, evaluate_to_adjust, has_adjustment, is_adjustment, is_channel, normalized_curve_points,
-    with_recolored_images,
+    adjusts_evaluated_art, color_map, curve_at, curve_points, evaluate_to_adjust, has_adjustment, holds_adjustment, is_adjustment, is_channel,
+    normalized_curve_points, with_recolored_images,
 };
 #[doc(hidden)]
 pub use bake::with_repeater_allowance;

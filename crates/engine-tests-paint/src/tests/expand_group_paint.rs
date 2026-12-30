@@ -1430,6 +1430,23 @@ fn the_own_stroke_of_a_beveled_group_draws_with_its_effects() {
     command_keeps_look(&mut s, "effect.expandAppearance", json!({}), "a beveled group");
 }
 
+/// Expand Appearance of a beveled group gives the facets of an adjusted member the colors that its
+/// adjustment makes.
+#[test]
+fn a_beveled_group_expands_the_adjustment_of_its_member() {
+    let mut member = square(101, 80.0, 80.0);
+    Arc::make_mut(&mut member).appearance.effects.push(effect("addon.color.invert", json!({})));
+    let mut group = Node::group(NodeId(100), vec![member]);
+    group.appearance.effects.push(effect("stylize.vectorBevel", json!({"size": 6})));
+    let mut s = holding(vec![group], &[100]);
+    command_keeps_look(&mut s, "effect.expandAppearance", json!({}), "an adjusted member of a beveled group");
+    let mut left = vec![];
+    for layer in &s.doc().unwrap().doc.layers {
+        layer.walk(&mut |n| left.extend(n.appearance.effects.iter().map(|e| e.id.clone())));
+    }
+    assert_eq!(left, Vec::<String>::new());
+}
+
 /// Making paths of the group's stroke leaves the effects that are hidden on the group.
 #[test]
 fn a_painted_group_keeps_its_hidden_effects() {

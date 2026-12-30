@@ -40,7 +40,7 @@ use vectorcraft_doc::live::{PlacementCharges, RepeaterCharges, generation_left, 
 use vectorcraft_doc::open_fills::{self, CLOSED_PARTS};
 use vectorcraft_doc::path_outline;
 use vectorcraft_doc::stroke_geometry::stretched::HAIRLINE;
-use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, ShapeMode, StrokeLayer, WovenPart};
+use vectorcraft_doc::{Appearance, AppearanceItem, Document, Effect, Node, NodeId, NodeKind, ShapeMode, StrokeLayer, TextObject, WovenPart};
 use vectorcraft_three_d::{spend_geometry_work, spend_union_work};
 
 use crate::member_images::without_places;
@@ -663,9 +663,7 @@ fn type_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes: &SymbolN
         let NodeKind::Text(t) = &n.kind else { return None };
         let doc = doc?;
         // Symbols that `nodes` has no room for are not placed.
-        let graphics = t.runs.iter().filter_map(|r| doc.symbol(&r.inline.as_ref()?.symbol));
-        let least = graphics.fold(0u64, |sum, symbol| sum.saturating_add(symbol.art.count_with_masks() as u64));
-        if least > nodes.left() {
+        if !graphics_fit(doc, t, nodes.left()) {
             nodes.spend();
             return None;
         }
@@ -674,6 +672,31 @@ fn type_art(doc: Option<&Document>, n: &Node, hook: OutlineHook, nodes: &SymbolN
     let letters_alone = !nodes.are_for_leaves() || makes_region() || nodes.spent();
     let art = if letters_alone { None } else { whole() };
     art.or_else(|| hook(n))
+}
+
+/// The names of the symbols that the layout of type `t` places as inline graphics, one for each graphic. Those
+/// that it hides, such as in overset text, are not placed.
+fn placed_graphics(doc: &Document, t: &TextObject) -> Vec<String> {
+    if t.runs.iter().all(|r| r.inline.is_none()) {
+        return vec![];
+    }
+    let t = doc.inline_resolved(t);
+    let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &t);
+    layout.inlines.iter().filter_map(|i| Some(t.runs.get(i.run)?.inline.as_ref()?.symbol.clone())).collect()
+}
+
+/// Do the symbols that type `t` places as inline graphics have at most `most` objects together? Each symbol is
+/// counted once, and none after the first that does not fit.
+fn graphics_fit(doc: &Document, t: &TextObject, most: u64) -> bool {
+    let mut sizes: HashMap<String, u64> = HashMap::new();
+    let mut left = most;
+    placed_graphics(doc, t).into_iter().all(|name| {
+        let Some(symbol) = doc.symbol(&name) else { return true };
+        let size = *sizes.entry(name).or_insert_with(|| symbol.art.count_with_masks() as u64);
+        let fits = size <= left;
+        left = left.saturating_sub(size);
+        fits
+    })
 }
 
 /// Count the art of the inline graphics in `art`, the art of an object for [`leaves`], in `nodes`. Past its
@@ -2209,13 +2232,16 @@ pub(crate) fn compound_shape_area_within(doc: Option<&Document>, n: &Node, room:
 
 /// Count the anchors of the inline graphics that [`type_art`] places for the type in `n` among the steps left
 /// for 3D geometry. `false` when they do not fit. Those of hidden type and of type in a clipping path are not
-/// placed, so they count nothing.
+/// placed, and neither are those that the layout hides, so they count nothing.
 fn spend_inline_anchors(doc: Option<&Document>, n: &Node) -> bool {
     if makes_region() || adds_no_shape(n) {
         return true;
     }
     match &n.kind {
-        NodeKind::Text(t) => t.runs.iter().filter_map(|r| r.inline.as_ref()).all(|g| crate::solids::spend_art_anchors(doc, &g.symbol)),
+        NodeKind::Text(t) => {
+            let placed = doc.map(|doc| placed_graphics(doc, t)).unwrap_or_default();
+            placed.iter().all(|symbol| crate::solids::spend_art_anchors(doc, symbol))
+        }
         _ => art_members(n).all(|c| spend_inline_anchors(doc, c)),
     }
 }
@@ -5673,6 +5699,15 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
         whole.appearance.effects.truncate(t + 1);
         let copies = crate::marks::outside_copy_room(|| copied_container(doc, &whole, t, keep, settled).0);
         piece.extras_mut().measured_as = Some(Arc::new(copies));
+    }
+    // For a solid each copy has the fills and strokes of `n` ([`evaluate_for_solid`]). Placed gradients
+    // follow the copy when the piece has them already.
+    if makes_solid_shapes() && is_container(&piece) {
+        let mut own = n.clone();
+        crate::reshape::restore_clip_appearance(&mut own);
+        if own.appearance.has_positioned_gradient() {
+            keep_solid_paint(&mut piece, &own, &left);
+        }
     }
     let (art, effects) = crate::reshape::copied_container_art(doc, (n, &source), t, piece, about, &mut left);
     let copies = art.children().cloned().unwrap_or_default();
