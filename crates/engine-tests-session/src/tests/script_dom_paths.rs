@@ -1478,6 +1478,9 @@ fn undoing_a_point_write_after_undone_art_selects_the_points_again() {
 /// stores it, through its own profile when it is in the back.
 #[test]
 fn an_rgb_color_assigned_again_in_a_cmyk_document_runs_no_command() {
+    if !super::in_own_process("tests::script_dom_paths::an_rgb_color_assigned_again_in_a_cmyk_document_runs_no_command") {
+        return;
+    }
     let mut s = Session::new();
     s.execute("file.new", &json!({"width": 400, "height": 300, "colorMode": "cmyk"})).unwrap();
     s.execute("edit.assignProfile", &json!({"cmyk": vectorcraft_color::cms::FOGRA51_CMYK})).unwrap();
