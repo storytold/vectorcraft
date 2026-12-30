@@ -5084,7 +5084,8 @@ preferences (the folder the desktop app uses, so both see the same ones; `VECTOR
   it keeps the colors it was read in. Once a read finds that file, the canvas draws the placed document again.
   A save makes its stored preview again after changed settings when the file's bytes are loaded, its objects link to
   one folder, every file it links to can be read, and the documents nested in it come from at most 256 different
-  pairs of a file and the folder of its link. Otherwise the file keeps the earlier preview, so a document
+  pairs of a file and the folder of its link. A document nested 8 files deep in it must also be stored with its
+  bytes: with only a preview of it, its file is not looked for. Otherwise the file keeps the earlier preview, so a document
   saved without its linked files and opened again can show a placed document on the canvas in the colors its preview
   was made in. While the document stays open, the canvas reads the file again when its preview was made in other settings.
   Equal files placed from two folders each show the images their links find from their own folder, and each has a stored

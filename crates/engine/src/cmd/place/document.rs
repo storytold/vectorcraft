@@ -1879,8 +1879,9 @@ impl LoadedPlacedDocument {
     /// a placed document whose own file is missing. A file found there has to show what is stored of it, as
     /// one beside the file that was read does.
     fn look_beside(&mut self, original: &LinkInfo, base: LinkBase<'_>) {
+        let mut known: HashSet<String> = self.others.iter().chain([&self.link.path]).cloned().collect();
         for place in super::super::links::stored_places(original, base) {
-            if place != self.link.path && !self.others.contains(&place) {
+            if known.insert(place.clone()) {
                 self.others.push(place);
             }
         }
