@@ -1877,6 +1877,7 @@ fn stop_opacity_made_from_inks_goes_through_the_profile_of_the_file() {
     let file = one_page("/GS0 gs /Pattern cs /A scn 0 0 100 100 re f", &resources, &[&group, &cmyk_profile_object(&icc)]);
     let d = cms::with_active(front, || open(&file));
     let nodes = all(&d);
+    assert!(!nodes.is_empty());
     assert!(nodes.iter().all(|n| n.extras().mask.is_none()), "the opacity is in the stops, not a mask");
     let stops = nodes.iter().find_map(|n| match n.appearance.fill().map(|f| &f.paint) {
         Some(Paint::Gradient(g)) => Some(g.gradient.stops.clone()),
