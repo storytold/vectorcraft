@@ -366,7 +366,7 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
             items.push((tl!("Concept to Vector"), "sparkles", crate::panels::concept_vector::OPEN, none()));
         } else if is_clip_group {
             items.push((tl!("Edit Clipping Path"), "dc-direct", "object.clippingMask.editMask", none()));
-            items.push((tl!("Release Clipping Mask"), "dc-ungroup", "object.clippingMask.release", none()));
+            items.push((tl!("Release Clipping Mask"), "dc-clipping-mask-release", "object.clippingMask.release", none()));
         } else if is_group {
             items.push((tl!("Ungroup"), "dc-ungroup", "object.ungroup", none()));
             // Isolate is left out while Enter Isolation Mode is off, as it is while an opacity mask is edited.
@@ -377,7 +377,7 @@ fn offer(app: &VectorcraftApp, images_memo: &mut Memo, smooth_memo: &mut Memo) -
             if !direct {
                 items.push(edit_path());
             }
-            items.push((tl!("Release Compound Path"), "dc-ungroup", "object.compoundPath.release", none()));
+            items.push((tl!("Release Compound Path"), "dc-compound-path-release", "object.compoundPath.release", none()));
         } else if let Some(kind) = text {
             items.push((tl!("Create Outlines"), "type", "type.createOutlines", none()));
             // Point type converts to area type and back. The overview above gives type on a path an item to add

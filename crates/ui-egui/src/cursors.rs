@@ -113,12 +113,12 @@ pub static CURSOR_ICONS: AppIcons = AppIcons::new(
 const TIP: Vec2 = Vec2::new(2.0, 2.0);
 /// Where the glyphs held as a pen is (the pipette, the pencil, the pushpin) have their tip, at the box's lower left.
 const HELD_TIP: Vec2 = Vec2::new(2.0, 22.0);
-/// The end of the lasso's rope, below its loop.
-const ROPE_END: Vec2 = Vec2::new(4.52, 20.65);
+/// The end of the lasso's rope, below its loop, where the tapered rope is thick enough to see.
+const ROPE_END: Vec2 = Vec2::new(5.2, 20.0);
 /// The middle of the top edge of the Anchor Point caret's hollow square, the glyph's tip.
 const CARET: Vec2 = Vec2::new(12.0, 3.5);
-/// The blade's point of the knife, at the box's lower left.
-const BLADE_POINT: Vec2 = Vec2::new(2.6, 21.4);
+/// The blade's point of the knife, at the box's lower left, where the blade is wide enough to see.
+const BLADE_POINT: Vec2 = Vec2::new(3.2, 20.9);
 /// The middle of the box: the crossing of the move, resize and not-allowed glyphs and the vertical I-beam's center.
 const CENTER: Vec2 = Vec2::new(12.0, 12.0);
 /// The bottom of the drop below the paint bucket.

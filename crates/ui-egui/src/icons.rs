@@ -16,8 +16,8 @@ const FILLS: &[(&str, &[u8], [u8; 4])] = &[
 /// their strokes at the width it draws the catalog's.
 pub static APP_ICONS: AppIcons = AppIcons::new("vectorcraft", Some(1.5), ICONS).with_fills(FILLS);
 
-/// The Lucide icons the catalog lacks, with Lucide's own stroke width.
-pub static LUCIDE_APP_ICONS: AppIcons = AppIcons::new("vectorcraft-lucide", Some(2.0), LUCIDE_ICONS);
+/// The icons after Lucide's that the catalog lacks, redrawn with the stroke width of the app's own.
+pub static LUCIDE_APP_ICONS: AppIcons = AppIcons::new("vectorcraft-lucide", Some(1.5), LUCIDE_ICONS);
 
 /// Registers both of the app's icon sets beside the framework's catalog.
 pub fn register() {
@@ -25,8 +25,8 @@ pub fn register() {
     craft::ui::primitives::register_app_icons(&LUCIDE_APP_ICONS);
 }
 
-/// The Classic tool icons drawn with Lucide's stroke width, under names of their own: the framework's catalog has a
-/// `star` too and would draw it in place of the app's file. The Enclosing Lasso and Slice Selection tools have Classic
+/// The Classic tool icons under names of their own: the framework's catalog has a `star` too and would draw it in
+/// place of the app's file. The Enclosing Lasso and Slice Selection tools have Classic
 /// drawings of their own.
 const CLASSIC: &[(&str, &[u8])] = &[
     ("classic-lasso-enclosing", include_bytes!("../../../assets/icons/lasso-enclosing.svg")),
@@ -34,8 +34,8 @@ const CLASSIC: &[(&str, &[u8])] = &[
     ("classic-star", include_bytes!("../../../assets/icons/star.svg")),
 ];
 
-/// The Classic tool icons the app's set does not hold, for `register_app_icons`, with Lucide's own stroke width.
-pub static CLASSIC_ICONS: AppIcons = AppIcons::new("vectorcraft-classic", Some(2.0), CLASSIC);
+/// The Classic tool icons the app's set does not hold, for `register_app_icons`.
+pub static CLASSIC_ICONS: AppIcons = AppIcons::new("vectorcraft-classic", Some(1.5), CLASSIC);
 
 /// The pictures the tools are shown with (Preferences › User Interface › Tool Icons, `uiToolIcons`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
@@ -278,25 +278,30 @@ mod tests {
         assert!(off.is_empty(), "app icons whose outlines do not draw at the catalog width: {off:#?}");
     }
 
-    /// The app paints an icon in one ink by its coverage, so a white line drawn to part two shapes would show as ink.
-    /// The arrow over the dashed line and the dashed fold lines inside the box outline have real gaps round them.
-    #[test]
-    fn the_gaps_in_an_icon_are_transparent() {
+    /// The coverage, 0 to 255, of the drawn icon `name` at a point of its 24-unit box.
+    fn icon_coverage(name: &str) -> impl Fn(f32, f32) -> i32 {
         const SCALE: f32 = 10.0;
-        // The points are in the icon's 24-unit box: one in a gap, then two in the shapes round it.
-        for (name, gap, inked) in
-            [("dc-arrow-extend", [14.0, 7.75], [[14.0, 5.0], [15.0, 12.0]]), ("dc-check-fold-lines", [7.75, 6.5], [[9.0, 6.5], [6.5, 3.5]])]
-        {
-            let svg = APP_ICONS.icons.iter().chain(crate::custom_toolbars::icons::COMMAND_ICONS.icons).find(|(n, _)| *n == name);
-            let svg = svg.unwrap_or_else(|| panic!("{name} isn't an app icon")).1;
-            let side = (24.0 * SCALE) as u32;
-            let image = craft::ui::primitives::svg_tree::rasterise(svg, side, side).unwrap_or_else(|| panic!("{name} does not draw"));
-            let coverage = |[x, y]: [f32; 2]| image[((x * SCALE) as usize, (y * SCALE) as usize)].a();
-            assert_eq!(coverage(gap), 0, "{name} paints its gap at {gap:?}");
-            for point in inked {
-                assert_eq!(coverage(point), 255, "{name} leaves {point:?} empty");
-            }
-        }
+        let svg = APP_ICONS.icons.iter().chain(crate::custom_toolbars::icons::COMMAND_ICONS.icons).find(|(n, _)| *n == name);
+        let svg = svg.unwrap_or_else(|| panic!("{name} isn't an app icon")).1;
+        let side = (24.0 * SCALE) as u32;
+        let image = craft::ui::primitives::svg_tree::rasterise(svg, side, side).unwrap_or_else(|| panic!("{name} does not draw"));
+        move |x, y| i32::from(image[((x * SCALE) as usize, (y * SCALE) as usize)].a())
+    }
+
+    /// The least difference in coverage at which a line stands out from what is beside it.
+    const STANDS_OUT: i32 = 64;
+
+    /// The app paints an icon in one ink by its coverage, so a white line drawn to part two shapes would show as ink.
+    /// The arrow has a real gap to the dashed line it reaches. The box's fold lines run over its tint, which shows
+    /// lighter between their dashes.
+    #[test]
+    fn the_gaps_in_an_icon_are_lighter_than_its_lines() {
+        let arrow = icon_coverage("dc-arrow-extend");
+        let (dash, gap, head) = (arrow(14.15, 4.5), arrow(14.15, 7.0), arrow(15.0, 12.0));
+        assert!(dash >= gap + STANDS_OUT && head >= gap + STANDS_OUT, "the arrow ({head}) and the dashed line ({dash}) run together ({gap})");
+        let net = icon_coverage("dc-check-fold-lines");
+        let (dash, between) = (net(7.56, 6.03), net(9.2, 6.03));
+        assert!(dash >= between + STANDS_OUT, "the fold line's dashes ({dash}) stand out from the tint between them ({between})");
     }
 
     /// The ways a source line writes an icon id as a literal; a `const` that holds one is read by `const_icon`.
@@ -380,7 +385,11 @@ mod tests {
                     let literal = |form: &&str| {
                         line.match_indices(*form).filter_map(|(at, form)| line[at + form.len()..].split('"').next()).collect::<Vec<_>>()
                     };
-                    for id in FORMS.iter().flat_map(literal).chain(const_icon(line, code)) {
+                    // A button of the Contextual Task Bar: `items.push((tl!("Label"), "<id>", …`.
+                    let task_bar = line.trim_start().strip_prefix("items.push((tl!(").and_then(|rest| rest.split_once("\"), \""));
+                    // An empty id is a button that shows its label alone.
+                    let task_bar = task_bar.and_then(|(_, rest)| rest.split('"').next()).filter(|id| !id.is_empty());
+                    for id in FORMS.iter().flat_map(literal).chain(const_icon(line, code)).chain(task_bar) {
                         seen += 1;
                         let cursor = path == here.join("src/cursors.rs") && cursors.contains(id);
                         if !cursor && !resolves(id) {
@@ -421,7 +430,7 @@ mod tests {
         assert_ne!(app_svg(symbols), app_svg(tool_icon("tool-symbol")), "the panel and the Symbol Sprayer tool share a drawing");
         let glyphs = panel("glyphs");
         assert!(resolves(glyphs), "{glyphs} is not an icon");
-        assert_ne!(glyphs, "text-cursor-input", "the Glyphs panel shows a text cursor");
+        assert!(!glyphs.contains("cursor"), "{glyphs} pictures a text cursor");
     }
 
     // Regression test for storytold/vectorcraft#9229: the Stroke panel's three cap icons looked
@@ -429,29 +438,19 @@ mod tests {
     // as opaque as the line, so the line vanished where it crossed the bar.
     #[test]
     fn the_cap_icons_mark_the_path_end_in_one_place_over_a_lighter_stroke() {
-        let svg = app_svg;
-        // The end-of-path line is the icon's last shape, a vertical line `M{x} …V…`.
-        let end_line = |icon: &str| -> String {
-            let last = icon.rsplit("<path").next().unwrap_or_default();
-            last.split('"').nth(1).unwrap_or_default().to_string()
-        };
-        let stroke_opacity = |icon: &str| -> f32 {
-            icon.split(r#"fill-opacity=""#).nth(1).and_then(|s| s.split('"').next()).and_then(|v| v.parse().ok()).unwrap_or(1.0)
-        };
-        let icons = [("butt", svg("dc-cap-butt")), ("round", svg("dc-cap-round")), ("square", svg("dc-cap-square"))];
-        let butt_end = end_line(&icons[0].1);
-        assert!(butt_end.starts_with('M') && butt_end.contains('V'), "the butt cap icon ends with a vertical end-of-path line: {butt_end}");
-        for (name, icon) in &icons {
-            assert_eq!(end_line(icon), butt_end, "the {name} cap icon marks the end of the path where the butt cap icon does");
-            assert!(stroke_opacity(icon) < 1.0, "the {name} cap icon's stroke is lighter than its end-of-path line");
-        }
-        // The stroke bar, everything before the end-of-path line, shows each cap differently.
-        let bar = |icon: &str| -> String { icon.rsplit_once("<path").map(|(b, _)| b.to_string()).unwrap_or_default() };
-        for (i, (a, icon_a)) in icons.iter().enumerate() {
-            for (b, icon_b) in &icons[i + 1..] {
-                assert_ne!(bar(icon_a), bar(icon_b), "the {a} and {b} cap icons draw the same stroke");
+        // The path ends here in the three icons. The line runs past the stroke above and below, and through it.
+        const END: f32 = 13.65;
+        for name in ["dc-cap-butt", "dc-cap-round", "dc-cap-square"] {
+            let icon = icon_coverage(name);
+            for (y, place) in [(4.5, "above the stroke"), (10.2, "in the stroke"), (19.5, "below the stroke")] {
+                let (line, beside) = (icon(END, y), icon(11.0, y));
+                assert!(line >= beside + STANDS_OUT, "{name}: the end-of-path line ({line}) does not stand out {place} ({beside})");
             }
+            assert!(icon(11.0, 10.2) > 0, "{name} draws no stroke up to the end of the path");
         }
+        // Past the end of the path: nothing for Butt, a full corner for Square, and Round's curve inside that corner.
+        let past = |name: &str| (icon_coverage(name)(16.5, 10.2) > 0, icon_coverage(name)(18.0, 8.0) > 0);
+        assert_eq!([past("dc-cap-butt"), past("dc-cap-round"), past("dc-cap-square")], [(false, false), (true, false), (true, true)]);
     }
 
     /// These tools used general-purpose library icons whose picture did not show the tool (a tornado
@@ -501,14 +500,15 @@ mod tests {
             let shapes = nib.split('<').skip(1).filter_map(|shape| shape.split(' ').next());
             nib.split('>').take(1).chain(shapes).map(str::to_owned).collect()
         };
-        let (pen, none) = split("tool-pen");
+        let (pen, curve) = split("tool-pen");
         let ((add, plus), (delete, minus)) = (split("tool-pen-add"), split("tool-pen-delete"));
         assert!(parts(&pen).len() > 2, "the Pen's nib has shapes: {pen}");
-        assert_eq!(none, "", "the Pen has no badge");
+        assert!(curve.contains("<circle") && curve != plus && curve != minus, "the Pen draws a curve to an anchor point, no badge: {curve}");
         assert_eq!(add, delete, "Add and Delete show one nib");
         assert_eq!(parts(&add), parts(&pen), "the nib has the parts of the Pen's");
         assert!(!plus.is_empty() && !minus.is_empty(), "each has a badge");
         assert_ne!(plus, minus, "plus and minus differ");
+        assert_eq!((tool_icon("tool-pen-add"), tool_icon("tool-pen-delete")), ("dc-pen-add", "dc-pen-delete"), "each tool shows its own badge");
     }
 
     /// The seven type tools each have an icon of their own, drawn for VectorCraft (the vertical
