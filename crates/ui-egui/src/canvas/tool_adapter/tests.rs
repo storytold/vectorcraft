@@ -243,6 +243,11 @@ fn a_brush_tip_and_its_center_are_one_cursor() {
         app.run("prefs.set", serde_json::json!({"key": "usePreciseCursors", "value": true})).unwrap();
         let info = app.view_info();
         assert_eq!(tip_on_canvas(&mut app, info, Point::new(200.0, 150.0)), ring, "{tool}: precise cursors keep it");
+        // A glyph with no room for the tip becomes the crosshair, which has it.
+        app.canvas.hover_cursor.as_mut().expect("the pointer is over the canvas").2 = vectorcraft_tools::Cursor::PenContinue;
+        assert_eq!(tip_on_canvas(&mut app, info, Point::new(200.0, 150.0)), ring, "{tool}: over a path end, precise");
+        app.run("prefs.set", serde_json::json!({"key": "usePreciseCursors", "value": false})).unwrap();
+        assert_eq!(tip_on_canvas(&mut app, info, Point::new(200.0, 150.0)), vec![], "{tool}: over a path end");
     }
 }
 

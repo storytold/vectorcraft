@@ -190,7 +190,8 @@ pub(crate) fn takes_tip(c: Cursor) -> bool {
 /// art. The mark is the closing circle where the tool's cursor `c` closes a path, and else a cross. A painting tool's tip
 /// without the room for the cross leaves it out while its ring is short enough to show where its center is; a tool that
 /// aims with a crosshair keeps it at any size. Under a few points on screen the tip is a dot between the arms of a
-/// crosshair. With precise cursors (Use Precise Cursors or Caps Lock) the ring goes round the plain crosshair at any size.
+/// crosshair. With precise cursors (Use Precise Cursors or Caps Lock) the ring goes round the plain crosshair at any size;
+/// a ring with a point that is not finite is left out.
 pub(crate) fn tip_cursor(c: Cursor, ring: TipRing, cx: &ToolContext<'_>, view: &cb::CanvasView) -> cb::Cursor {
     let axes = [(1.0, 0.0), (0.0, 1.0)].map(|(x, y)| view.map_vec((ring.map * Point::new(ring.radius * x, ring.radius * y)).to_vec2()));
     if cx.precise() {
