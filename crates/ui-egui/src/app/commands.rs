@@ -1067,6 +1067,8 @@ impl VectorcraftApp {
         }
         parts.extend(font_warnings);
         self.ui.status = parts.join("; ");
+        // The status bar translates each part by itself, as it does a command's own warnings.
+        self.ui.status_command_warnings = (parts.len() > 1).then(|| (self.ui.status.clone(), parts));
         if self.ui.status.is_empty() {
             self.ui.replace_font_warning = None;
         } else if let Some(warning) = &mut self.ui.replace_font_warning {
@@ -1200,7 +1202,7 @@ impl VectorcraftApp {
     /// runs no preview.
     pub(crate) fn begin_interaction(&mut self, label: &str) -> Result<(), String> {
         let warnings = self.session.begin_interaction_warned(label).map_err(|e| e.to_string())?;
-        self.show_warnings(warnings);
+        self.show_warnings(&warnings);
         Ok(())
     }
 
@@ -1209,14 +1211,25 @@ impl VectorcraftApp {
     /// status bar.
     pub(crate) fn keep_typing(&mut self) -> Result<(), String> {
         let warnings = self.session.keep_typing().map_err(|e| e.to_string())?;
-        self.show_warnings(warnings);
+        self.show_warnings(&warnings);
         Ok(())
     }
 
-    /// Each warning in the status bar in turn, as the tool's status requests show; the last stays.
-    fn show_warnings(&mut self, warnings: Vec<String>) {
-        for w in warnings {
-            self.status(w);
+    /// Show any warnings together in the status bar.
+    fn show_warnings(&mut self, warnings: &[String]) {
+        if !warnings.is_empty() {
+            self.status_with_command_warnings(&warnings.iter().map(String::as_str).collect::<Vec<_>>());
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn show_warnings_keeps_each_warning_in_the_status_bar() {
+    let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+    let warnings = ["First warning", "Second warning"].map(String::from);
+    app.show_warnings(&warnings);
+    assert_eq!(app.status_parts(), warnings);
+    app.show_warnings(&[]);
+    assert_eq!(app.status_parts(), warnings);
 }

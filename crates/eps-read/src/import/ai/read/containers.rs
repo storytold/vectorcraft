@@ -4423,9 +4423,10 @@ impl<'a> Reader<'a> {
             // A dictionary of another type that holds art: left out, but not silently.
             ty if children.iter().any(holds_art) => {
                 self.skipped += 1;
-                let what = art_left_out(ty);
+                let ty: String = ty.chars().take(24).collect();
+                let what = super::super::UNKNOWN_PART.replace("{type}", &ty);
                 if !self.definition_art_left_out(&what, hidden) && !hidden && !self.gs.hidden && self.containers_show() {
-                    self.warn(&format!("{what} was left out"));
+                    self.warn(&format!("art in a part of the file that VectorCraft doesn't know (`{ty}`) was left out"));
                 }
                 // After a group that shows, the state can be that of the group's last member.
                 if self.frames.last().and_then(|f| f.children.last()).is_some_and(|n| n.visible && n.children().is_some()) {
@@ -6412,12 +6413,6 @@ fn cut_fits(letters: &[Node], paths: &[PathData]) -> bool {
         });
     }
     vectorcraft_effects::pathfinder_within_budget(shapes)
-}
-
-/// The kind of art left out with its dictionary, whose type `ty` the reader doesn't know.
-fn art_left_out(ty: &str) -> String {
-    let ty: String = ty.chars().take(24).collect();
-    format!("art in a part of the file that VectorCraft doesn't know (`{ty}`)")
 }
 
 /// The note for clipping paths too many to nest that were read as one ([`Reader::clip_intersection`]).

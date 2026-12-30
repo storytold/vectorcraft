@@ -3769,6 +3769,7 @@ fn settling_a_deferred_preview_keeps_its_warning() {
     assert_eq!(r["undone"], "Bloat", "{r}");
     assert!(r["warning"].as_str().is_some_and(|w| w.contains("type")), "{r}");
     assert_eq!(r["previewWarning"], r["warning"], "{r}");
+    assert_eq!(r["warningDetails"], json!([r["warning"]]), "{r}");
     assert_eq!(s.doc().unwrap().history.undo.len(), before, "the preview was a step of its own, and Undo took it back");
     let r = s.execute("edit.redo", &json!({})).unwrap();
     assert!(r.get("warning").is_none() && r.get("previewWarning").is_none(), "nothing was settled: {r}");

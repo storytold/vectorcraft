@@ -2134,15 +2134,19 @@ impl Imported {
         }
     }
 
-    /// Give the reply `out` of a command that adds resources from a library the warnings of the import.
+    /// Give the reply `out` of a command that adds resources from a library the warnings of the import, after its own:
+    /// joined in `warning`, and one by one in `warningDetails`.
     pub(crate) fn warn(warnings: &[String], out: &mut Value) {
-        if !warnings.is_empty() {
-            let warning = warnings.join("; ");
-            out["warning"] = json!(match out["warning"].as_str() {
-                Some(existing) => format!("{existing}; {warning}"),
-                None => warning,
-            });
+        if warnings.is_empty() {
+            return;
         }
+        let mut details = out["warningDetails"].as_array().cloned().unwrap_or_default();
+        if details.is_empty() {
+            details.extend(out["warning"].as_str().map(Value::from));
+        }
+        details.extend(warnings.iter().map(|warning| json!(warning)));
+        out["warning"] = json!(details.iter().filter_map(Value::as_str).collect::<Vec<_>>().join("; "));
+        out["warningDetails"] = json!(details);
     }
 
     /// Point a pasted copy at the document's resources. A pie's legend labels in wedges that now show a color of the
@@ -3714,6 +3718,24 @@ fn add_swatch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The warnings of an import follow the reply's own, joined and one by one. A reply without `warningDetails` keeps
+    /// its `warning` as the first of them, and an import without warnings leaves the reply as it is.
+    #[test]
+    fn import_warnings_follow_the_replys_own() {
+        let import = ["b".to_string(), "c".to_string()];
+        for (reply, warning, details) in [
+            (json!({"added": 1}), "b; c", json!(["b", "c"])),
+            (json!({"warning": "a; d"}), "a; d; b; c", json!(["a; d", "b", "c"])),
+            (json!({"warning": "a; d", "warningDetails": ["a", "d"]}), "a; d; b; c", json!(["a", "d", "b", "c"])),
+        ] {
+            let mut out = reply.clone();
+            Imported::warn(&[], &mut out);
+            assert_eq!(out, reply);
+            Imported::warn(&import, &mut out);
+            assert_eq!((&out["warning"], &out["warningDetails"]), (&json!(warning), &details), "{reply}");
+        }
+    }
 
     /// Pasted art takes the names its swatches and patterns have in the document in each paint it keeps
     /// beside its appearance.

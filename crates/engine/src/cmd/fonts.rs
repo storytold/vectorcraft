@@ -38,7 +38,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Replace Font",
             [],
             None,
-            "{from: {family, style?}, to: {family (any of its names; stored as the font's own family name, a composite font's as its own name), style?}, selectionOnly?} (style omitted: every style of the family / keep the closest style); an unavailable replacement family is an error that includes any font folder problems; the type in the opacity masks of the objects in scope (disabled masks too) and in the art of the symbols and patterns in scope changes too (all of the document's and the art of its graph designs, or those the selected objects show through their instances and paints, so every instance of a symbol and every object a pattern paints follows); text that is hidden or locked, in a hidden or locked group or layer (or group of a symbol's, pattern's, graph design's or mask's art), in the mask of a hidden or locked object, or on a locked artboard keeps its font; when no run changes (text already set in the new font, or none to change), the document and its undo history stay as they are → {runs: the runs changed, skipped?: the text objects left in the font, warning?: text (some text was left in its font, or the style set isn't available: its type is drawn in the family's closest style)}",
+            "{from: {family, style?}, to: {family (any of its names; stored as the font's own family name, a composite font's as its own name), style?}, selectionOnly?} (style omitted: every style of the family / keep the closest style); an unavailable replacement family is an error that includes any font folder problems; the type in the opacity masks of the objects in scope (disabled masks too) and in the art of the symbols and patterns in scope changes too (all of the document's and the art of its graph designs, or those the selected objects show through their instances and paints, so every instance of a symbol and every object a pattern paints follows); text that is hidden or locked, in a hidden or locked group or layer (or group of a symbol's, pattern's, graph design's or mask's art), in the mask of a hidden or locked object, or on a locked artboard keeps its font; when no run changes (text already set in the new font, or none to change), the document and its undo history stay as they are → {runs: the runs changed, skipped?: the text objects left in the font, warning?: text (some text was left in its font, or the style set isn't available: its type is drawn in the family's closest style), warningDetails?: [each warning by itself]}",
             has_doc,
             replace
         ),
@@ -3104,7 +3104,7 @@ fn in_file_fonts(t: &vectorcraft_doc::TextObject) -> Vec<(&str, &str)> {
 
 /// [`substitution_warning`] for type set in `fonts`.
 pub(super) fn substitution_warning_of(fonts: BTreeSet<UsedFont>) -> Option<String> {
-    substitutions(vectorcraft_text::FontDb::global(), fonts, ("were written", "was drawn"))
+    joined(substitution_warnings(vectorcraft_text::FontDb::global(), fonts, ("were written", "was drawn")))
 }
 
 /// The font (family, style, version) of character style `st`.
@@ -3116,12 +3116,22 @@ pub(super) fn font_of(st: &vectorcraft_doc::CharStyle) -> UsedFont {
 /// fonts they set type in (`fonts`) don't draw it: the family isn't available (the fallback font
 /// is drawn) or doesn't have that style (its closest style is drawn). `None` when all draw it.
 pub(super) fn set_font_warning(fonts: BTreeSet<UsedFont>) -> Option<String> {
-    substitutions(vectorcraft_text::FontDb::global(), fonts, ("are drawn", "is drawn"))
+    joined(set_font_warnings(fonts))
 }
 
-/// The warning for type set in `fonts`, with the verbs `written` and `drawn` (an export's are
+/// [`set_font_warning`] as separate warnings, for a command that lists its warnings.
+pub(super) fn set_font_warnings(fonts: BTreeSet<UsedFont>) -> Vec<String> {
+    substitution_warnings(vectorcraft_text::FontDb::global(), fonts, ("are drawn", "is drawn"))
+}
+
+/// `warnings` as the one text of a `warning` field; `None` when there are none.
+fn joined(warnings: Vec<String>) -> Option<String> {
+    (!warnings.is_empty()).then(|| warnings.join("; "))
+}
+
+/// The warnings for type set in `fonts`, with the verbs `written` and `drawn` (an export's are
 /// `were written` and `was drawn`).
-fn substitutions(db: &vectorcraft_text::FontDb, fonts: BTreeSet<UsedFont>, (written, drawn): (&str, &str)) -> Option<String> {
+fn substitution_warnings(db: &vectorcraft_text::FontDb, fonts: BTreeSet<UsedFont>, (written, drawn): (&str, &str)) -> Vec<String> {
     let mut missing: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
     let mut undrawn = BTreeSet::new();
     let mut styles: BTreeSet<String> = BTreeSet::new();
@@ -3158,7 +3168,7 @@ fn substitutions(db: &vectorcraft_text::FontDb, fonts: BTreeSet<UsedFont>, (writ
             styles.into_iter().collect::<Vec<_>>().join(", ")
         ));
     }
-    (!parts.is_empty()).then(|| parts.join("; "))
+    parts
 }
 
 fn text(d: &Document, id: NodeId) -> Option<&vectorcraft_doc::TextObject> {
@@ -3451,9 +3461,10 @@ fn replace(s: &mut Session, p: &Value) -> Result<Value> {
         out["skipped"] = json!(skipped);
         warnings.push(REPLACE_SKIPPED.to_string());
     }
-    warnings.extend(set_font_warning(set));
+    warnings.extend(set_font_warnings(set));
     if !warnings.is_empty() {
         out["warning"] = json!(warnings.join("; "));
+        out["warningDetails"] = json!(warnings);
     }
     Ok(out)
 }
@@ -4238,7 +4249,7 @@ mod tests {
         let steps = |s: &Session| s.doc().unwrap().history.undo.len();
         let before = steps(&s);
         let r = s.execute("text.replaceFont", &json!({"from": {"family": "Source Serif 4"}, "to": {"family": "Source Sans 3"}})).unwrap();
-        assert_eq!(r, json!({"runs": 0, "skipped": 1, "warning": REPLACE_SKIPPED}));
+        assert_eq!(r, json!({"runs": 0, "skipped": 1, "warning": REPLACE_SKIPPED, "warningDetails": [REPLACE_SKIPPED]}));
         let r = s.execute("text.replaceFont", &json!({"from": {"family": "Nothing Uses This"}, "to": {"family": "Source Sans 3"}})).unwrap();
         assert_eq!(r, json!({"runs": 0}));
         let style = text(&s.doc().unwrap().doc, NodeId(sans)).unwrap().runs[0].style.font_style.clone();
@@ -4512,7 +4523,7 @@ mod tests {
         }
         assert_eq!(mask_families(&s, locked), ["Source Serif 4"]);
         let r = s.execute("text.replaceFont", &serif_to_sans).unwrap();
-        assert_eq!(r, json!({"runs": 0, "skipped": 1, "warning": REPLACE_SKIPPED}));
+        assert_eq!(r, json!({"runs": 0, "skipped": 1, "warning": REPLACE_SKIPPED, "warningDetails": [REPLACE_SKIPPED]}));
         assert_eq!(steps(&s), before + 1);
         s.execute("edit.undo", &json!({})).unwrap();
         for owner in [open, disabled, nested, layer] {
@@ -4687,7 +4698,7 @@ mod tests {
         assert_eq!(s.execute("text.replaceFont", &change(true)).unwrap(), json!({"runs": 0}));
         assert_eq!(steps(&s), before);
         let r = s.execute("text.replaceFont", &change(false)).unwrap();
-        assert_eq!(r, json!({"runs": 1, "skipped": 1, "warning": REPLACE_SKIPPED}));
+        assert_eq!(r, json!({"runs": 1, "skipped": 1, "warning": REPLACE_SKIPPED, "warningDetails": [REPLACE_SKIPPED]}));
         assert_eq!(steps(&s), before + 1);
         assert_eq!(design_families(&s), ["Inter", "Design Only Family"]);
         // Only the hidden type is left, so a second Change All changes nothing.
@@ -5195,7 +5206,7 @@ mod open_tests {
                 );
                 let (face, status) = db.resolve("Arial", style).unwrap();
                 assert_eq!((face.family.as_str(), face.style.as_str(), status), ("Liberation Sans", style, FontMatch::Missing));
-                let warning = substitutions(&db, BTreeSet::from([font_of(&t.runs[0].style)]), (written, drawn)).unwrap();
+                let warning = substitution_warnings(&db, BTreeSet::from([font_of(&t.runs[0].style)]), (written, drawn)).join("; ");
                 assert!(warning.contains(&format!("{written} in the fallback font, Liberation Sans {style}: Arial")), "{warning}");
                 assert!(!warning.contains(FALLBACK_FAMILY), "{warning}");
                 assert_eq!(t.runs[0].style.font_family, "Arial");
@@ -5207,13 +5218,16 @@ mod open_tests {
             let fallback = BTreeSet::from([("No Such Warning Family".into(), "Regular".into(), None)]);
             let (face, status) = db.resolve("No Such Warning Family", "Regular").unwrap();
             assert_eq!((face.family.as_str(), status), (FALLBACK_FAMILY, FontMatch::Missing));
-            let warning = substitutions(&db, fallback, (written, drawn)).unwrap();
+            let [warning] = &substitution_warnings(&db, fallback.clone(), (written, drawn))[..] else { panic!("one warning") };
             assert!(
                 warning.contains(&format!("{written} in the fallback font, {FALLBACK_FAMILY} {}: No Such Warning Family", face.style)),
                 "{warning}"
             );
             let style = BTreeSet::from([("Warning Style Control".into(), "Bold".into(), None)]);
-            let warning = substitutions(&db, style, (written, drawn)).unwrap();
+            // A missing family and a missing style are two warnings.
+            let both = substitution_warnings(&db, fallback.into_iter().chain(style.clone()).collect(), (written, drawn));
+            assert_eq!(both, [warning.clone(), substitution_warnings(&db, style.clone(), (written, drawn)).join("; ")]);
+            let warning = joined(substitution_warnings(&db, style, (written, drawn))).unwrap();
             assert_eq!(
                 warning,
                 format!(
@@ -5221,7 +5235,7 @@ mod open_tests {
                 )
             );
             let exact = BTreeSet::from([("Warning Style Control".into(), "Regular".into(), None)]);
-            assert_eq!(substitutions(&db, exact, (written, drawn)), None);
+            assert_eq!(joined(substitution_warnings(&db, exact, (written, drawn))), None);
         }
     }
 }

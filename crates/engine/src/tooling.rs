@@ -229,13 +229,25 @@ fn nine_slice_guide_preview(cmd: &str, p: &Value) -> bool {
         && p.as_object().is_some_and(|m| m.contains_key("nineSliceGuides") && m.keys().all(|k| k == "name" || k == "nineSliceGuides"))
 }
 
-/// `ui` with a status message first for each of `warnings` (which came before its requests) that it
-/// doesn't already show.
+/// Prepend one status message with the warnings that `ui` doesn't already show.
 fn with_status(mut ui: Vec<UiRequest>, warnings: Vec<String>) -> Vec<UiRequest> {
-    let new: Vec<UiRequest> =
-        warnings.into_iter().filter(|w| !ui.iter().any(|r| matches!(r, UiRequest::Status(s) if s == w))).map(UiRequest::Status).collect();
-    ui.splice(0..0, new);
+    let new: Vec<_> = warnings.into_iter().filter(|w| !ui.iter().any(|r| matches!(r, UiRequest::Status(s) if s == w))).collect();
+    if !new.is_empty() {
+        ui.insert(0, UiRequest::Status(new.join("; ")));
+    }
     ui
+}
+
+#[cfg(test)]
+#[test]
+fn with_status_groups_warnings_missing_from_the_requests() {
+    let ui = vec![UiRequest::Panel("transform".into()), UiRequest::Status("Already shown".into())];
+    let warnings = ["First warning", "Already shown", "Second warning"].map(String::from).to_vec();
+    let mut expected = vec![UiRequest::Status("First warning; Second warning".into())];
+    expected.extend(ui.clone());
+    assert_eq!(with_status(ui.clone(), warnings), expected);
+    assert_eq!(with_status(ui.clone(), vec!["Already shown".into()]), ui);
+    assert_eq!(with_status(ui.clone(), Vec::new()), ui);
 }
 
 /// The `warning` and the `warnings` of a command's reply as one status message, each once.

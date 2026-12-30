@@ -1413,6 +1413,19 @@ impl Session {
         }
     }
 
+    /// Collect a preview's individual warnings, falling back to its warning text.
+    pub(crate) fn note_settled_preview_warnings(&mut self, reply: &Value) {
+        let mut details =
+            reply["warningDetails"].as_array().into_iter().flatten().filter_map(Value::as_str).filter(|warning| !warning.is_empty()).peekable();
+        if details.peek().is_some() {
+            for warning in details {
+                self.note_settled_warning(warning);
+            }
+        } else if let Some(warning) = reply["warning"].as_str() {
+            self.note_settled_warning(warning);
+        }
+    }
+
     /// Run `f`, and → its result with the warnings of the edits and of the previews that settling an
     /// interaction applied while it ran ([`Session::note_settled_warning`]). Warnings an outer `f`
     /// collects are kept for it.
@@ -2108,9 +2121,7 @@ impl Session {
                 if tool_preview {
                     self.mark_pen_endpoint(cmd);
                 }
-                if let Some(w) = v.get("warning").and_then(Value::as_str) {
-                    self.note_settled_warning(w);
-                }
+                self.note_settled_preview_warnings(&v);
             }
             Err(e) => self.note_settled_warning(&e.to_string()),
         }
