@@ -2835,6 +2835,16 @@ const REFINE_ROUNDS: usize = 5;
 /// a blend stays bounded even on long paths; the contour budget still applies.
 const REFINE_GROWTH: usize = 32;
 
+/// The most anchors a step between two open contours of different anchor counts can hold: the union
+/// of their anchor fractions, refined up to [`REFINE_GROWTH`] times and always within the contour
+/// budget. A pair whose counts already exceed that budget does not align ([`pair_open_anchors`]
+/// grows and pads to the larger count), so the bound also covers that count. [`most_step_anchors`]
+/// and [`PairGrowth`] share it, so the clipboard budget and the sharing estimate agree.
+fn open_step_anchors(p: &SubPath, q: &SubPath) -> usize {
+    let (m, n) = (p.anchors.len(), q.anchors.len());
+    REFINE_GROWTH.saturating_mul(m.saturating_add(n)).min(contours::MAX_ANCHORS).max(m).max(n)
+}
+
 /// The diagonal of `sp`'s control hull: the scale its reconstruction error is measured against.
 fn path_size(sp: &SubPath) -> f64 {
     match PathData::single(sp.clone()).bounds() {
@@ -11117,8 +11127,9 @@ fn own_profiles_can_cost(a: &Node, b: &Node) -> bool {
 }
 
 /// The most anchor points that a step between `a` and `b`, paths or compound paths, can have. Two
-/// closed contours each gain at most the anchors of the other ([`contours::fits`]), and an open one
-/// closes when it is paired with a closed one ([`paired_with_closed`]).
+/// closed contours each gain at most the anchors of the other ([`contours::fits`]), an open one
+/// closes when it is paired with a closed one ([`paired_with_closed`]), and two open ones take the
+/// station union, refined up to [`REFINE_GROWTH`] times ([`open_step_anchors`]).
 pub fn most_step_anchors(a: &Node, b: &Node) -> usize {
     let (a, b) = (contours(a), contours(b));
     let most = |i: usize| match (a.get(i), b.get(i)) {
@@ -11128,7 +11139,7 @@ pub fn most_step_anchors(a: &Node, b: &Node) -> usize {
                 (true, true) => m.saturating_add(n),
                 (true, false) => paired_with_closed(q, p),
                 (false, true) => paired_with_closed(p, q),
-                (false, false) => m.max(n),
+                (false, false) => open_step_anchors(p, q),
             }
         }
         (Some(p), None) | (None, Some(p)) => p.anchors.len(),
@@ -15075,6 +15086,43 @@ mod tests {
             let area = step.area().abs();
             assert!(area > whole * 0.55 && area < whole * 0.95, "area {area} of {whole}: {step:?}");
             assert!(step.anchors.len() <= most, "{} anchors, {most} counted", step.anchors.len());
+        }
+    }
+
+    /// A refined open pair's steps hold no more anchors than the clipboard budget counts: the bound
+    /// covers both the station union and its refinement (#12166 review).
+    #[test]
+    fn a_refined_pairs_steps_stay_within_the_anchor_bound() {
+        let at = |p: (f64, f64)| Point::new(p.0, p.1);
+        let anc = |p: (f64, f64), i: (f64, f64), o: (f64, f64)| Anchor { p: at(p), h_in: at(i), h_out: at(o), kind: AnchorKind::Smooth };
+        let two =
+            PathData::single(SubPath::new(vec![anc((0.0, 0.0), (0.0, 0.0), (0.0, 60.0)), anc((100.0, 0.0), (100.0, 60.0), (100.0, 0.0))], false));
+        let three = PathData::single(SubPath::new(
+            vec![
+                anc((0.0, 0.0), (0.0, 0.0), (0.0, 60.0)),
+                anc((50.0, 60.0), (30.0, 90.0), (70.0, 90.0)),
+                anc((100.0, 0.0), (100.0, 60.0), (100.0, 0.0)),
+            ],
+            false,
+        ));
+        let key = |path: &PathData| Node::path(NodeId(1), path.clone(), Appearance::default_art());
+        let (a, b) = (key(&two), key(&three));
+        let most = most_step_anchors(&a, &b);
+        let pair = PathPair::new(&two, &three, (None, None));
+        for t in [0.1, 0.25, 0.5, 0.75, 0.9] {
+            let step = &pair.at(t).subpaths[0];
+            assert!(step.anchors.len() <= most, "the step at {t} holds {} anchors, {most} counted", step.anchors.len());
+        }
+    }
+
+    /// A pair whose anchor counts already exceed the contour budget does not align, so the step
+    /// grows to the larger key's count; the bound must still cover it (#12166 review).
+    #[test]
+    fn the_anchor_bound_covers_a_key_past_the_contour_budget() {
+        let many = zigzag(0.0, 20_001);
+        let few = zigzag(1000.0, 2);
+        for (a, b) in [(&many, &few), (&few, &many)] {
+            assert!(most_step_anchors(a, b) >= 20_001, "the bound misses the larger key's anchors");
         }
     }
 
