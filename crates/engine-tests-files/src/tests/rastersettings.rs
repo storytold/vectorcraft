@@ -1665,8 +1665,8 @@ fn a_staged_transform_copy_stays_in_its_knockout_element() {
     assert!(placements.iter().all(|n| matches!(n.kind, NodeKind::Image(_))));
 }
 
-/// A repeat of a clip group whose clipping path, type or an ellipse, has Rasterize and then Transform
-/// stays a repeat in PDF export, so no image takes the place of the outline that clips.
+/// A repeat of a clip group whose clipping path, type or an ellipse, has Rasterize and then Transform still
+/// clips by outlines in PDF export: the art gets images, and no image takes the place of a clipping path.
 #[test]
 fn a_repeated_clip_group_keeps_its_rasterized_clipping_path() {
     use std::sync::Arc;
@@ -1685,10 +1685,16 @@ fn a_repeated_clip_group_keeps_its_rasterized_clipping_path() {
         let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(repeat));
         d.insert(Some(layer), 0, repeat).unwrap();
 
-        // `None` leaves the document as it is.
-        let flat = crate::flatten_raster_effects(&d).unwrap_or_else(|| d.clone());
-        assert!(matches!(flat.layers[0].children().unwrap()[0].kind, NodeKind::Repeat(_)), "clipped by type: {by_type}");
-        assert!(flat.images.is_empty(), "clipped by type: {by_type}");
+        let flat = crate::flatten_raster_effects(&d).unwrap();
+        assert!(matches!(flat.layers[0].children().unwrap()[0].kind, NodeKind::Group { .. }), "clipped by type: {by_type}");
+        assert!(!flat.images.is_empty(), "clipped by type: {by_type}");
+        let mut clips = 0;
+        flat.layers[0].walk(&mut |n| {
+            let Some(clip) = n.children().filter(|_| n.clips()).and_then(|ch| ch.first()) else { return };
+            clips += 1;
+            clip.walk(&mut |c| assert!(!matches!(c.kind, NodeKind::Image(_)), "clipped by type: {by_type}"));
+        });
+        assert!(clips > 0, "clipped by type: {by_type}");
     }
 }
 

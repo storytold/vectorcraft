@@ -8,7 +8,7 @@ use craft_geom::Rect;
 use vectorcraft_doc::{Document, ImageBlob, NodeId};
 use vectorcraft_render::DecodeFailures;
 
-use super::report::{FlattenReport, UNSIZED_SYMBOLS};
+use super::report::{FlattenReport, MembersLeft, UNSIZED_SYMBOLS};
 use super::{BlendLosses, Result, UNDECODED, Which, imaged};
 use crate::cmd::fileio::HiddenArtwork;
 use crate::cmd::fonts::{PrintedImage, exported_art};
@@ -27,6 +27,9 @@ pub(in crate::cmd) struct LostImages {
     by_object: Vec<(NodeId, DecodeFailures)>,
     /// The images that staging makes for later effects to draw.
     staged_images: Vec<ImageBlob>,
+    /// The live objects, and the groups in place of some, whose members have raster effects that the export
+    /// had no room for ([`FlattenReport::members_left`]).
+    pub members_left: MembersLeft,
     /// The images of effects that lose a blend mode.
     pub blends_lost: BlendLosses,
     /// [`FlattenReport::unsized_symbols`].
@@ -49,6 +52,7 @@ impl LostImages {
             which: Some(report.which),
             by_object: std::mem::take(&mut report.lost),
             staged_images: std::mem::take(&mut report.staged_images),
+            members_left: std::mem::take(&mut report.members_left),
             blends_lost: report.blends_lost.clone(),
             unsized_symbols: report.unsized_symbols,
         }

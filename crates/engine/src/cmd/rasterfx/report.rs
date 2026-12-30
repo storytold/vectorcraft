@@ -50,20 +50,32 @@ pub(super) struct FlattenReport {
     pub lost: Vec<(NodeId, DecodeFailures)>,
     /// The images that staging makes for later effects to draw.
     pub staged_images: Vec<ImageBlob>,
-    /// How many more objects staging may make of the blends, repeats and Intertwine groups in the
-    /// document, those inside others included ([`super::live_images_group`]).
+    /// How many more objects staging and the walk after it may make of the live objects in the document,
+    /// those inside others included ([`super::live_images_group`], [`super::live_object_group`]).
     pub live_left: usize,
-    /// The raster work left for staging members of live objects in this export.
+    /// The raster work left in this export for the members of live objects, in staging and in the walk.
     pub live_raster: LiveRasterBudget,
+    /// The live objects and symbol instances whose images staging had no room for. The live objects stay
+    /// live in the walk. One with the id 0, which many can share, is told by the images it still holds
+    /// ([`super::live_object_group`]).
+    pub unstaged: BTreeSet<NodeId>,
+    /// The groups that staging made of live objects. The walk takes the other images of their members from
+    /// `live_raster`.
+    pub live_groups: BTreeSet<NodeId>,
+    /// Whether the images of the object that is walked now are taken from `live_raster` already, with
+    /// those of one of `live_groups` around it.
+    pub reserved: bool,
+    pub members_left: MembersLeft,
     /// The symbols whose art takes the place of a recolored instance around the object that is staged now,
     /// outermost first ([`super::recolored_instance`]).
     pub recolored_symbols: Vec<String>,
-    /// The symbols whose instances change parts of their art ([`super::overridden_symbols`]).
+    /// The symbols whose instances change or recolor their art ([`super::overridden_symbols`]).
     pub overridden_symbols: BTreeSet<String>,
     /// Whether the art of a symbol or pattern is prepared ([`Self::in_definition`]).
     pub defining: bool,
     /// Whether that is the art of one of `overridden_symbols`, whose instances name its parts by their
-    /// place and give them other paints: staging keeps its adjusted and live objects.
+    /// place and give them other paints: its adjusted objects stay so in staging, and its live objects
+    /// stay live.
     pub keeps_parts: bool,
     /// The last images that Transform effects place, for copies of the same shape to share.
     pub placed_rasters: PlacedRasters,
@@ -82,7 +94,7 @@ pub(super) struct FlattenReport {
     /// of a pattern that nothing drawn uses.
     pub keeps_live: bool,
     /// Whether the object being looked at is a member of an object whose own live effects reshape its
-    /// members ([`super::reshapes_outlines`]).
+    /// members: [`super::reshapes_outlines`] in staging, and [`super::reshapes_members`] in the walk after it.
     pub reshaping: bool,
     pub blends_lost: BlendLosses,
     /// The object being staged whose image has nothing under it in an object that isolates its
@@ -95,6 +107,17 @@ pub(super) struct FlattenReport {
     pub split_losses: HashMap<NodeId, bool>,
 }
 
+/// The objects whose members' images the export has no room for.
+#[derive(Default)]
+pub(in crate::cmd) struct MembersLeft {
+    /// The [`FlattenReport::live_groups`] whose other images did not fit: their members keep those raster
+    /// effects.
+    pub unmade: BTreeSet<NodeId>,
+    /// The live objects whose turned images did not fit: their members lose their raster effects
+    /// ([`super::strip_member_images`]).
+    pub stripped: BTreeSet<NodeId>,
+}
+
 type MaskContext = (MaskId, bool, bool, super::effects::ArtAllowance, super::effects::RasterStagingWork);
 
 struct PreparedMask {
@@ -104,16 +127,29 @@ struct PreparedMask {
     losses: (u64, u64, u64),
 }
 
+/// How many images, and how many pixels in all of them, can still be made of the members of live objects.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct LiveRasterBudget {
     pub images: usize,
     pub pixels: u64,
     /// The remaining placements of staged images in the exported art.
     pub placements: usize,
+    /// [`FlattenReport::clips`].
+    pub clips: bool,
     /// Can the images hold ink amounts, whose transparency is an opacity mask of its own?
     pub inks: bool,
     /// Does staging make the images in opacity masks ([`Which::writes_masks`])?
     pub masks: bool,
+}
+
+impl LiveRasterBudget {
+    /// Take `images` images of `pixels` pixels each. `None` when they do not fit.
+    pub fn take(&mut self, images: usize, pixels: u64) -> Option<()> {
+        let left = self.images.checked_sub(images)?;
+        self.pixels = self.pixels.checked_sub(pixels.checked_mul(images as u64)?)?;
+        self.images = left;
+        Some(())
+    }
 }
 
 #[derive(Default)]
@@ -239,9 +275,14 @@ impl FlattenReport {
                 images: super::effects::MAX_IMAGE_DRAWS,
                 pixels: super::super::menucmds::MAX_PIXELS as u64,
                 placements: super::effects::MAX_IMAGE_DRAWS,
+                clips: true,
                 inks: which == Which::All,
                 masks: which.writes_masks(),
             },
+            unstaged: Default::default(),
+            live_groups: Default::default(),
+            reserved: false,
+            members_left: Default::default(),
             recolored_symbols: vec![],
             overridden_symbols: Default::default(),
             defining: false,
@@ -463,6 +504,7 @@ impl FlattenReport {
     pub fn record_staging_fallback(&mut self, original: &Node) {
         if !vectorcraft_doc::cancel::is_cancelled() {
             self.staging_fallbacks.push(original.id);
+            self.unstaged.insert(original.id);
         }
     }
 

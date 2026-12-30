@@ -22532,6 +22532,22 @@ PDF export renders the raster effects of every kind of object this way (paths, g
 images, symbol instances, live objects, and those in enabled opacity masks, symbols and pattern tiles; a disabled opacity mask is not drawn, so its art keeps its effects and makes no image): shadows and outer glows
 go in an image under the untouched vector art, whose translucent parts show them, other effects replace the object with its image, and a path whose
 fills or strokes carry effects is written as one piece per fill and stroke, so only the affected ones become images.
+A blend, a repeat, an Intertwine group or an envelope whose members have such effects is written as a group of the
+objects it draws, each with images of its own effects. SVG export does the same for the effects it writes as images.
+In one export, the live objects converted this way can make up to 4,004 images with 64,000,000 pixels in all, and one
+live object can make up to 8,009 objects. The images that Transform effects place after Rasterize in a blend, a repeat
+or an Intertwine group count toward the same limits, and are made first. A live object is written without the raster
+effects of its members, and the PDF or SVG export gives a warning about them, when:
+
+- it is past those limits;
+- it is a blend between different spot colors, or holds one, in a print job with separations;
+- it is in a placed file (only PDF export gives the warning for one there);
+- it is in a symbol whose instances recolor its art or change parts of it;
+- it is in a symbol's art with a live effect of its own that reshapes it, or in a group there with such an effect or with
+  a fill or stroke;
+- it is a blend in a symbol or pattern with Smooth Color or Specified Distance spacing;
+- a member has an opacity mask with both raster effects and effects that make copies.
+
 When an image in the art can't be decoded, `object.rasterize` and `object.cropImage` (without `trim`) make their image
 without it, and their results carry the `warning` that Flatten Transparency gives. In both,
 `warningDetails` lists the same warnings as separate strings whenever `warning` is present. `object.rasterize` takes
@@ -22695,19 +22711,23 @@ reference point from the boxes of the places. PDF and SVG export keep the placed
 when any other raster effect follows. They also keep the placed images of the objects in a blend, a repeat or an
 Intertwine group, and write it as a group of the objects it draws. One export makes at most 4,004 such images with
 4,004 places and 64,000,000 pixels in all, from blends, repeats, Intertwine groups and recolored symbol instances that
-draw at most 4,000,000 objects in all. A blend, repeat or Intertwine group past those limits is not written this
-way, and neither is one that draws more than 8,009 objects or has a clipping path with raster effects: the Transform
-effects move the art of its members, and only its own raster effects make an image. PDF export returns a warning with
-the number of objects past the limits. An object with a 3D effect, Vector Bevel or Vector Halftone keeps these effects:
+draw at most 4,000,000 objects in all. The images of the other raster effects in blends, repeats, Intertwine groups and
+envelopes count toward the limits of images and pixels too. A blend, repeat or Intertwine group past those limits is
+not written this way, and neither is one that draws more than 8,009 objects: the Transform effects move the art of its
+members, and only its own raster effects make an image. PDF export returns a warning with the number of objects past
+the limits. In one that has a clipping path with raster effects, the images are made of the moved art of the members.
+An object with a 3D effect, Vector Bevel or Vector Halftone keeps these effects:
 they are made of the art of its members and not of placed images. An object that holds an instance of a symbol whose
 art becomes an image still loses a 3D effect or Vector Bevel in exports. Crop Marks on an object that holds placed
 images stay where the canvas draws them, except those on a group in the art of a symbol, which can go around the images.
 A color adjustment on a group, layer, symbol instance, blend, repeat or Intertwine group recolors the art before these
 images are made, so the white background of Rasterize stays white. The images in a symbol instance past the limits of
 images, places and pixels are made of its moved and recolored art. When the art of the instance exceeds the object
-limit, the images are made of the art of the symbol before it is recolored. In the art of a symbol whose instances change parts of it, a color adjustment recolors the images instead, and a blend, repeat or
-Intertwine group is written as one past the limits is. Expand Appearance and `object.rasterize` make one image of the
-object. When a geometry effect such as Roughen follows the Transform effects, Rasterize makes its image of the
+limit, the images are made of the art of the symbol before it is recolored. In the art of a symbol whose instances
+change parts of it or recolor it, a color adjustment recolors the images instead, and a blend, repeat or Intertwine
+group is written as one past the limits is. So are a blend in a symbol or pattern with Smooth Color or Specified
+Distance spacing and, in a print job with separations, a blend between different spot colors. Expand Appearance and
+`object.rasterize` make one image of the object. When a geometry effect such as Roughen follows the Transform effects, Rasterize makes its image of the
 reshaped art. With a color adjustment such as `adjust.hueSaturation` in the list, it makes one image of the moved art.
 On a path with Drop Shadow, a copying Transform, and then Rasterize, PDF and SVG export bake the geometry before
 making the raster image. If baking moves the shadow onto each copy, Rasterize can use its own options when it is

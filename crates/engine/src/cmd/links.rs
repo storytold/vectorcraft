@@ -3862,7 +3862,8 @@ fn drop_masks_outside_images(d: &Document, n: &mut Node, images: &mut Vec<Node>)
         if shown {
             images.extend(tiny_svg_paint_image(d, n));
         }
-        // Preparation looks for images only in the members of layers and groups.
+        // Only layers and groups have members with images of their own here: a live object that holds
+        // such a member is an image source as a whole ([`tiny_svg_image`]).
         let shown = shown && matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. });
         for c in n.children_mut().into_iter().flatten() {
             drop_in(d, Arc::make_mut(c), shown, baked, images);

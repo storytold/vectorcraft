@@ -139,6 +139,9 @@ impl PaintOverprint {
 struct Measured {
     bounds: Option<Rect>,
     members: Vec<Measured>,
+    /// For an element of a knockout group, the PDF layers it is in below that group, the outermost one
+    /// first ([`Exporter::knockout_members`]).
+    layers: Vec<usize>,
 }
 
 /// The outline boxes of mixing and outline-knockout warp pieces, and image alpha for checking overlaps in paint order.
@@ -680,14 +683,44 @@ impl Exporter<'_> {
     /// clipping path they are in, as its lowest element.
     #[inline(never)]
     fn knockout_children(&mut self, s: &mut Surface, children: &[std::sync::Arc<Node>], page: Rect, isolated: bool, fill: Option<&mut ClipFill>) {
-        let (elements, off_page): (Vec<(&Node, Measured)>, Vec<_>) =
-            Node::knockout_elements(children).into_iter().map(|c| (&**c, self.measure(c))).partition(|(_, m)| on_page(m, page));
-        // The PDF layers off the page are written for their content. They paint nothing on the page, so
-        // they are no elements of the group and count toward none of its limits.
-        for (c, m) in off_page.iter().filter(|(c, _)| self.carries_layers(c)).collect::<Vec<_>>() {
-            self.measured_node(s, c, page, false, Some(m));
+        let mut members = vec![];
+        self.knockout_members(children, &mut vec![], &mut members);
+        let (elements, others): (Vec<(&Node, Measured)>, Vec<_>) = members.into_iter().partition(|(c, m)| c.visible && on_page(m, page));
+        // The PDF layers that are hidden or off the page are written for their content. They paint nothing
+        // on the page, so they are no elements of the group and count toward none of its limits.
+        for (c, m) in others.iter().filter(|(c, _)| self.carries_layers(c)).collect::<Vec<_>>() {
+            self.in_pdf_layers(s, c, m, &m.layers, &mut |ex, s| ex.measured_node(s, c, page, false, Some(m)));
         }
         self.knockout_on_page(s, elements, page, isolated, fill);
+    }
+
+    /// Add the elements of a knockout group of `children` ([`Node::knockout_elements`]) to `out`, with
+    /// their boxes and the PDF layers they are in: `layers`, and the plain layers among `children` that
+    /// contribute their members. The hidden layers that are written are added too.
+    fn knockout_members<'c>(&self, children: &'c [std::sync::Arc<Node>], layers: &mut Vec<usize>, out: &mut Vec<(&'c Node, Measured)>) {
+        for c in children {
+            let layer = self.layer_index.get(&address(c)).copied().filter(|_| self.layers);
+            if c.is_ruler_guide() || !(c.visible || layer.is_some()) {
+                continue;
+            }
+            match c.children() {
+                Some(members) if c.visible && c.passes_knockout_through() => {
+                    layers.extend(layer);
+                    self.knockout_members(members, layers, out);
+                    if layer.is_some() {
+                        layers.pop();
+                    }
+                }
+                _ => out.push((&**c, Measured { layers: layers.clone(), ..self.measure(c) })),
+            }
+        }
+    }
+
+    /// Draw `n` with `draw` as the content of the PDF layers `layers`, each one in the one before it.
+    fn in_pdf_layers(&mut self, s: &mut Surface, n: &Node, measured: &Measured, layers: &[usize], draw: &mut dyn FnMut(&mut Self, &mut Surface)) {
+        let Some((&layer, inner)) = layers.split_first() else { return draw(self, s) };
+        let area = self.layer_area(s, n, Some(measured));
+        crate::forms::layer_form(s, layer, area, |s| self.in_pdf_layers(s, n, measured, inner, draw));
     }
 
     /// Draw the `elements` of a knockout group that are on the page ([`Self::knockout_children`]), over
@@ -786,10 +819,12 @@ impl Exporter<'_> {
         /// Keeps the comparisons for a large group from growing with the square of its elements.
         const MAX_BELOW: usize = 1024;
         let (n, measured) = &elements[i];
-        let fill = fill.filter(|f| std::ptr::eq(f.node, *n));
-        let draw = |ex: &mut Self, s: &mut Surface| match fill {
-            Some(fill) => ex.clip_fill(s, fill, page, Some(measured)),
-            None => ex.measured_node(s, n, page, false, Some(measured)),
+        let mut fill = fill.filter(|f| std::ptr::eq(f.node, *n));
+        let mut draw = |ex: &mut Self, s: &mut Surface| {
+            ex.in_pdf_layers(s, n, measured, &measured.layers, &mut |ex, s| match fill.as_deref_mut() {
+                Some(fill) => ex.clip_fill(s, fill, page, Some(measured)),
+                None => ex.measured_node(s, n, page, false, Some(measured)),
+            });
         };
         if !areas[i].clear || self.unseen_art || i > MAX_BELOW {
             draw(self, s);
@@ -1465,10 +1500,12 @@ impl Exporter<'_> {
             MEASURES.with(|m| m.set(m.get() + 1));
             let reach = vectorcraft_brush::reach_within(&self.symbols, n) + vectorcraft_effects::type_reach_within(&self.symbols, n);
             let painted = grown(n.visual_bounds_with(&self.symbols), reach);
-            return Measured { bounds: craft_geom::union_opt(painted, vectorcraft_effects::knockout_outline_box(n)), members: vec![] };
+            let bounds = craft_geom::union_opt(painted, vectorcraft_effects::knockout_outline_box(n));
+            return Measured { bounds, members: vec![], layers: vec![] };
         }
         let members: Vec<_> = n.editing_children().iter().map(|c| self.measure(c)).collect();
-        Measured { bounds: grown(n.visual_of_members(members.iter().map(|m| m.bounds)), vectorcraft_brush::reach(&self.symbols, n)), members }
+        let bounds = grown(n.visual_of_members(members.iter().map(|m| m.bounds)), vectorcraft_brush::reach(&self.symbols, n));
+        Measured { bounds, members, layers: vec![] }
     }
 
     /// The box `n` paints in, as the walk measures it.
@@ -5544,7 +5581,7 @@ mod tests {
         let symbols = d.symbol_boxes();
         let brushes = vectorcraft_brush::BrushLookup::default();
         let below = &d.symbols[0].art.children().unwrap()[0];
-        let measured = || Measured { bounds: below.geometric_bounds(), members: vec![] };
+        let measured = || Measured { bounds: below.geometric_bounds(), members: vec![], layers: vec![] };
         group.opacity = 0.5;
         let masks = |group: &Node| {
             knockout_masks(BrushSearch::new(&symbols, &brushes), &[(below.as_ref(), measured()), (group, measured())], None, false).map(|m| m.above)
