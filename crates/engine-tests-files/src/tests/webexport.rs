@@ -710,6 +710,35 @@ fn a_replay_keeps_the_black_output_the_export_used() {
     }
 }
 
+/// `document.exportForScreens` and `assets.export` record the `richBlack` of the rows without their own and do not
+/// remember it, so a replay writes the same files after the `blackOutput` preference has changed.
+#[test]
+fn a_replay_of_a_screens_export_keeps_its_black_output() {
+    let mut s = Session::new();
+    run(&mut s, "file.new", json!({"width": 20, "height": 20, "colorMode": "cmyk"}));
+    s.paint.stroke = vectorcraft_color::Paint::None;
+    let id = run(&mut s, "shape.rectangle", json!({"x": 0, "y": 0, "width": 20, "height": 20}))["id"].clone();
+    run(&mut s, "paint.setFill", json!({"color": {"c": 0, "m": 0, "y": 0, "k": 1}}));
+    run(&mut s, "assets.add", json!({"ids": [id], "name": "Black"}));
+    let plain = json!({"formats": [{"format": "png"}]});
+    for id in ["document.exportForScreens", "assets.export"] {
+        for (before, after, rich) in [("rich", "accurate", true), ("accurate", "rich", false)] {
+            run(&mut s, "prefs.set", json!({"key": "blackOutput", "value": before}));
+            let written = run(&mut s, id, plain.clone());
+            let (cmd, recorded) = s.journal.last().unwrap().clone();
+            assert_eq!((cmd.as_str(), &recorded["richBlack"]), (id, &json!(rich)), "{before}");
+            run(&mut s, "prefs.set", json!({"key": "blackOutput", "value": after}));
+            assert_ne!(run(&mut s, id, plain.clone()), written, "{id}: the preference changes the file");
+            assert_eq!(s.replay(id, &recorded).unwrap(), written, "{id}: {before}");
+            let own = json!({"richBlack": !rich, "formats": [{"format": "png", "richBlack": rich}]});
+            assert_eq!(run(&mut s, id, own), written, "{id}: a row's own value wins");
+            assert_ne!(run(&mut s, id, plain.clone()), written, "{id}: the value is not remembered");
+        }
+        let refused = s.execute(id, &json!({"richBlack": "yes", "formats": [{"format": "png"}]})).unwrap_err().to_string();
+        assert!(refused.contains("richBlack"), "{id}: {refused}");
+    }
+}
+
 #[test]
 fn image_size_region_and_metadata() {
     let mut s = two_colours();

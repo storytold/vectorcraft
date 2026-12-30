@@ -78,9 +78,14 @@ impl Guide {
         }
         let n = Vec2::new(-d.y, d.x) / d.hypot();
         let mut offset = n.dot(Vec2::new(tx, ty));
-        if !singular {
+        if !singular && (d.x == 0.0 || d.y == 0.0) {
             let linear = craft_geom::Affine::new([xx, xy, yx, yy, 0.0, 0.0]);
             offset += n.dot((linear * self.point_at(0.0)).to_vec2());
+        } else if !singular {
+            // The distance from the origin grows by the determinant over the direction's stretch. A mapped point of the
+            // line can lie so far along it that its distance from the origin is lost to rounding.
+            let side = self.direction().cross(self.normal());
+            offset += side * self.pos * ((xx / length) * yy - (xy / length) * yx);
         }
         let (vertical, pos, angle) = line_along((n * offset).to_point(), d)?;
         Some(Self { angle, ..Self::new(vertical, pos) })
@@ -267,5 +272,29 @@ impl RulerMode {
     /// The mode of a document saved before the choice existed: global, as its rulers measured.
     pub fn legacy() -> Self {
         Self::Global
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A transform can take a point of the line so far along it that its distance from the origin is lost to rounding.
+    #[test]
+    fn a_mapped_guide_keeps_its_offset_under_a_large_transform() {
+        let m = 2_f64.powi(62);
+        let guide = Guide { angle: 45.0, ..Guide::new(false, 100.0) };
+        let mapped = guide.mapped(craft_geom::Affine::new([m, m, 0.0, 1.0, 0.0, 0.0])).unwrap();
+        // The point (0, 141.42) of the guide stays where it is.
+        assert!(mapped.offset(Point::new(0.0, 100.0 * std::f64::consts::SQRT_2)).abs() < 1e-9, "{mapped:?}");
+        // The other way round, and moved: the same line as its points give.
+        let xf = craft_geom::Affine::new([0.0, 2.0, 3.0, 0.5, 7.0, -4.0]);
+        for angle in [45.0, -30.0, 100.0] {
+            let guide = Guide { angle, ..Guide::new(false, 100.0) };
+            let mapped = guide.mapped(xf).unwrap();
+            for t in [-50.0, 80.0] {
+                assert!(mapped.offset(xf * guide.point_at(t)).abs() < 1e-9, "{angle}: {mapped:?}");
+            }
+        }
     }
 }

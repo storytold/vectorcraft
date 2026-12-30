@@ -10043,7 +10043,7 @@ deselected if its item gives no segments and none of its listed anchors exist. U
 the path does not have, or `segments` with another mode, is an error that changes nothing. With mode `add` or `subtract`,
 `select.magicWand` keeps
 the picked points and segments of the selected paths that do not match, and selects the matching objects it adds as whole
-objects.
+objects. It leaves out, and does not count, paths made into guides while guides are locked or hidden.
 Every id must be a non-negative integer naming an existing object.
 A malformed or unknown id is an error naming that value; the entire selection is left unchanged.
 All four commands return `{count, ids}` for the resulting selection, in selection order.
@@ -11060,8 +11060,8 @@ the drawing area on a standard canvas ends at its edges. A canvas guide that mis
 the area's corners reach along its line. An angled artboard guide that misses its artboard or touches only
 one of its corners has no line to release and stays a ruler guide. `count` is the number of guides released. `skipped`
 counts selected or indexed ruler guides without a line to release. If the command skips guides and releases none, it
-returns an error that the selected guides have no line on their artboards to release. `index` and `ids` are refused while
-guides are locked. The release is one undo step, and the released paths are selected, except hidden or locked ones and, in
+returns an error that the selected guides have no line on their artboards to release. While guides are locked, the
+command is refused. The release is one undo step, and the released paths are selected, except hidden or locked ones and, in
 isolation mode, those outside the isolated object. With the Selection, Direct Selection or Group
 Selection tool, a double-click with Cmd/Ctrl and Shift held releases the ruler guide or guide path under the pointer
 (`pointer_gesture` with a `doubleclick` event and `mods: {cmd: true, shift: true}`), unless guides are hidden or
@@ -12114,8 +12114,10 @@ already walks Image Trace. Short agent entry points:
   Recorded saves and exports keep the resolved settings of saved PDF presets. Built-in PDF presets can stay by
   name. Exports warn when the format ignores a supplied PDF preset. An export that resolves its format records
   the format it writes, including `svgz` for an SVG export to a
-  `.svgz` name. Export As, Export Selection, Save for Office Documents, and Save for Web keep the effective
-  `richBlack` value when they record a raster export. An explicit `richBlack` value overrides the `blackOutput`
+  `.svgz` name. Export As, Export Selection, Export for Screens, Asset Export, Save for Office Documents, and Save for
+  Web keep the effective `richBlack` value when they record an export. `document.exportForScreens` and
+  `assets.export` take `richBlack` for the raster rows without their own, and do not remember it with the document's
+  export settings. An explicit `richBlack` value overrides the `blackOutput`
   preference for RGB raster output. The recorded step leaves out `acknowledgeLoss`.
   The status bar explains when a file is written and the action skips its step. This applies to a save or export
   given a PDF password (`openPassword` or `permissionsPassword`), including a save that reuses remembered security
@@ -17447,7 +17449,8 @@ are at one point, as in a closed path of two anchors, the handles follow the anc
 path turns straight back; `to: "smooth"` of `path.join` and `path.averageJoin` does the same. An anchor with no direction,
 such as a single point, stays as it is. `path.cutAtAnchors {}`
 (Cut Path at Selected Anchor Points) cuts there and answers `{ids}`: a closed path opens at the cut, its two ends
-on top of each other, and an open path becomes one path per piece. Each cut leaves one of its two anchors selected,
+on top of each other, and an open path becomes one path per piece. A clipping path or a key of a blend stays one path
+with a subpath per piece, here and in `path.split`. Each cut leaves one of its two anchors selected,
 so `path.moveAnchors {dx, dy}` (or a Direct Selection drag) pulls the path apart there; `path.join {}` (Connect
 Selected End Points) joins the ends again. The Control Bar, Properties, and Contextual Task Bar enable Join and
 Connect when Object › Path › Join is available. `path.join {ids: [a, b], ends: ["last", "first"]}` joins the ends asked for.
@@ -33739,7 +33742,8 @@ Commands:
   pattern running on across segments that follow one another; the rest of such a path stays as pieces of its own.
   With `fit`, every run between corners and ends holds a whole number of dashes, all stretched or squeezed alike so it
   starts and ends on a dash (a closed path with no corner holds whole periods); otherwise the lengths are exact and the
-  last piece of each run is what is left. The pieces are selected; more than 100,000 is refused. → `{ids, dashes}`.
+  last piece of each run is what is left. A clipping path or a key of a blend stays one path, with the pieces as its
+  subpaths. The pieces are selected; more than 100,000 is refused. → `{ids, dashes}`.
   Divide into Dashes… opens a dialog (`ui.menuDialog {command}`, key `addon.pathtools.divideDashes`) whose fields are these
   parameters, with Preview.
 - `addon.pathtools.expandDashes {ids?}` turns the dashed stroke of each path and compound path under `ids` (default:
@@ -34440,7 +34444,8 @@ when the SVG looks identical. Refresh reloads the canvas version.
 source and applies supported changes in one undo step. Both commands return an error when the system gives no random numbers.
 Use the `data-vc-source-node` markers as supplied so the
 editor can identify the original objects. Every draft must carry the current drawing's `identity`. To submit an
-older revision, also include the original source as `baseSource`. It must exactly match the current projection. New IDs can be up to
+older revision, also include the original source as `baseSource`. It must exactly match the current projection, and a `baseSource` that is
+not text is refused at any revision. A repeated class counts once. New IDs can be up to
 256 bytes and start with an ASCII letter or underscore. The remaining characters can be ASCII letters, digits,
 underscores, hyphens, or periods. VectorCraft reserves the `vectorcraft-id-` prefix for SVG import. An ID edit
 fails if it would break a same-document fragment link. A Layer Names export preserves explicit IDs that look

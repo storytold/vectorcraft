@@ -134,9 +134,23 @@ pub struct Projection {
     pub assigned_ids: HashMap<NodeId, String>,
 }
 
+/// The SVG Source of `doc`, whatever its size.
 pub fn project(doc: &NativeDocument) -> Projection {
+    projection(doc, None).0
+}
+
+/// The SVG Source of `doc` when it has at most `limit` bytes. Past them no further object is written,
+/// and the answer is an error with the bytes written by then.
+pub fn project_within(doc: &NativeDocument, limit: usize) -> Result<Projection, usize> {
+    let (projection, stopped) = projection(doc, Some(limit));
+    let written = projection.source.len();
+    if stopped || written > limit { Err(written) } else { Ok(projection) }
+}
+
+/// The SVG Source of `doc`, and whether objects were left out of it because it passed `limit` bytes.
+fn projection(doc: &NativeDocument, limit: Option<usize>) -> (Projection, bool) {
     let opts = ExportOptions { artboard: None, editor_markers: true, decimals: DECIMALS, images: ImageMode::Link, ..Default::default() };
-    crate::export::source_projection(doc, &opts)
+    crate::export::source_projection(doc, &opts, limit)
 }
 
 pub struct SourcePathEdit {
@@ -539,6 +553,9 @@ fn compare_draft(old: Document<'_>, new: Document<'_>, draft: &str) -> Result<So
         if class.as_ref().is_some_and(|classes| classes.iter().any(|class| !valid_class_token(class))) {
             return Err("SVG Source classes must use characters that SVG export can preserve".into());
         }
+        // A repeated class counts once, as when a file is opened.
+        let mut seen = HashSet::new();
+        let class = class.map(|classes| classes.into_iter().filter(|class| seen.insert(class.clone())).collect::<Vec<_>>());
         let opacity = if opacity_key.is_some() && a.attribute("opacity") != b.attribute("opacity") {
             let original = parse_opacity(a.attribute("opacity"))?;
             let value = parse_opacity(b.attribute("opacity"))?;
@@ -933,6 +950,33 @@ mod tests {
     fn svg_source_refuses_classes_that_export_would_discard() {
         let rejected = SOURCE.replace("id=\"mark\"", "id=\"mark\" class=\"a&#x7f;b\"");
         assert!(changes(SOURCE, &rejected).is_err());
+    }
+
+    #[test]
+    fn a_repeated_class_counts_once() {
+        let repeated = SOURCE.replace("id=\"mark\"", "id=\"mark\" class=\"b a b\ta\"");
+        assert_eq!(changes(SOURCE, &repeated).unwrap()[0].class.as_deref(), Some(&["b".to_string(), "a".to_string()][..]));
+    }
+
+    #[test]
+    fn a_projection_past_the_limit_stops_writing_objects() {
+        let mut doc = NativeDocument::new(1000.0, 1000.0);
+        let layer = doc.layers[0].id;
+        for i in 0..200 {
+            let path = vectorcraft_doc::Node::path(
+                doc.alloc_id(),
+                craft_geom::shapes::rectangle(craft_geom::Rect::new(f64::from(i), 0.0, f64::from(i) + 10.0, 10.0)),
+                vectorcraft_doc::Appearance::default_art(),
+            );
+            doc.insert(Some(layer), usize::MAX, path).unwrap();
+        }
+        let whole = project(&doc).source.len();
+        assert_eq!(project_within(&doc, whole).map(|projection| projection.source.len()).ok(), Some(whole));
+        assert_eq!(project_within(&doc, whole - 1).err(), Some(whole));
+        // One object more than the limit holds is written, not the other 190.
+        let limit = whole / 20;
+        let written = project_within(&doc, limit).err().unwrap();
+        assert!(written > limit && written < 3 * limit, "{written} of {whole} bytes for a limit of {limit}");
     }
 
     #[test]

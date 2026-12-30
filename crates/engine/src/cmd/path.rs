@@ -16,7 +16,7 @@ use super::create::anchor_from_json;
 use super::draw2::usize_opt;
 use super::object::{PlacedAnchors, placed_anchors};
 use super::oncanvas::{holding, on_canvas, stored_move, stored_offset, stored_point, stored_transform};
-use super::pathops::{Beside, is_blend_key};
+use super::pathops::Beside;
 use super::{
     CommandSpec, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, f64_req, finite_numbers, has_anchors, has_doc, has_selected_path,
     has_selection, ids_param, index_opt, number_or, object_param, ok, str_param, switch_or, targets,
@@ -97,7 +97,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Set Anchors",
             [],
             None,
-            "{id, subpaths: [{anchors: [{x,y,in?,out?,smooth?: bool (left out: smooth when both handles are pulled out and in line)}], closed}]} replace a path's geometry; selected anchors, segments and the key anchor the new geometry does not have leave the selection, and the path is deselected when none of its selected anchors is left or it has no points; new geometry whose bounds reach past the document's coordinate limit (4000000 points from the origin on either axis, 1000000000 on an infinite canvas) is an error; with Global Edit on, the change is passed on from what is still selected after that. On area type or type on a path outside perspective it replaces the type path, in document coordinates: at least one subpath and at least two anchors in each, else an error; type that is hidden or locked, or on a locked artboard, is an error; the type flows again, a new height along the frame's own axes turns Auto Size off, and the geometry it has already records no undo step",
+            "{id, subpaths: [{anchors: [{x,y,in?,out?,smooth?: bool (left out: smooth when both handles are pulled out and in line)}], closed}]} replace a path's geometry; selected anchors, segments and the key anchor the new geometry does not have leave the selection, and the path is deselected when none of its selected anchors is left or it has no points; new geometry whose bounds reach past the document's coordinate limit (4000000 points from the origin on either axis, 1000000000 on an infinite canvas) is an error; with Global Edit on, the change is passed on from what is still selected after that; the geometry a plain path has already records no undo step. On area type or type on a path outside perspective it replaces the type path, in document coordinates: at least one subpath and at least two anchors in each, else an error; type that is hidden or locked, or on a locked artboard, is an error; the type flows again, a new height along the frame's own axes turns Auto Size off, and the geometry it has already records no undo step",
             has_doc,
             set_anchors
         ),
@@ -178,7 +178,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Cut Path at Selected Anchor Points",
             [],
             None,
-            "{} cut the paths at their direct-selected anchors (one undo step): a closed path opens there, an open one becomes one path per piece (a key of a blend stays one path, with a subpath per piece); one of each cut's two coincident anchors stays selected; the paths keep the source's fill and stroke settings except that every stroke's alignment becomes Center (in a path of several subpaths, the other subpaths' strokes too) → {ids}",
+            "{} cut the paths at their direct-selected anchors (one undo step): a closed path opens there, an open one becomes one path per piece (a clipping path or a key of a blend stays one path, with a subpath per piece); one of each cut's two coincident anchors stays selected; the paths keep the source's fill and stroke settings except that every stroke's alignment becomes Center (in a path of several subpaths, the other subpaths' strokes too) → {ids}",
             has_anchors,
             cut_at_anchors
         ),
@@ -2116,6 +2116,16 @@ fn set_anchors(s: &mut Session, p: &Value) -> Result<Value> {
     );
     if matches!(s.doc()?.doc.node(id).map(|n| &n.kind), Some(NodeKind::Text(_))) {
         return set_type_anchors(s, id, &data);
+    }
+    // A plain path that has this geometry already records no undo step. A live shape becomes a plain path.
+    if s.doc()?.doc.node(id).is_some_and(|n| {
+        matches!(&n.kind, NodeKind::Path { path, live: None, .. } if *path == data) && {
+            let mut edited = n.clone();
+            CustomShape::anchors_edited(&mut edited);
+            edited == *n
+        }
+    }) {
+        return ok();
     }
     s.edit_with_trimmed_selection("Reshape", &[id], |d, sel| {
         *path_mut(d, id)? = data;
@@ -4735,8 +4745,8 @@ fn cut_at_anchors(s: &mut Session, _: &Value) -> Result<Value> {
             // The paths a cut makes keep the source's appearance with every stroke centered.
             super::draw2::center_strokes(d, id);
             // A path of one subpath becomes one path per piece (the first keeps the id); the
-            // pieces of a compound shape, and of a key of a blend, stay subpaths of it.
-            if !is_blend_key(d, id) && d.node(id).and_then(|n| n.path_data()).is_some_and(|pd| pd.subpaths.len() == 1) {
+            // pieces of a compound shape, of a clipping path and of a key of a blend stay subpaths of it.
+            if !super::draw2::keeps_pieces_in_one_path(d, id) && d.node(id).and_then(|n| n.path_data()).is_some_and(|pd| pd.subpaths.len() == 1) {
                 let ids = super::draw2::replace_with_pieces(d, &mut cut, id, subs.into_iter().map(PathData::single).collect())?;
                 picked.extend(ids.iter().zip(&starts).filter(|(_, s)| **s).map(|(id, _)| (*id, (0, 0))));
                 all.extend(ids);

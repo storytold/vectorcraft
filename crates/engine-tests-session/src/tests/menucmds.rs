@@ -5350,12 +5350,14 @@ fn release_guides_turns_ruler_guides_into_paths() {
     assert_eq!(s.execute("view.guides.release", &json!({"ids": [g.0]})).unwrap()["count"], 1);
     assert!(matches!(node(&s, g).kind, NodeKind::Path { guide: false, .. }));
     assert_eq!(selected(&s), vec![g]);
-    // Locked guides are not released by index or ids.
+    // Locked guides are not released: by index or ids, or with no guide selected.
+    let still = guide_path(&mut s, 50.0);
     s.execute("view.guides.lock", &json!({"locked": true})).unwrap();
-    for p in [json!({"index": 0}), json!({"ids": [g.0]})] {
+    for p in [json!({"index": 0}), json!({"ids": [g.0]}), json!({})] {
         assert!(matches!(s.execute("view.guides.release", &p), Err(EngineError::Other(m)) if m == "guides are locked"), "{p}");
     }
     assert_eq!(guides(&s).len(), 1);
+    assert!(matches!(node(&s, still).kind, NodeKind::Path { guide: true, .. }));
 }
 
 /// Release Guides releases every guide in isolation mode too, and selects only the paths in the isolated group.

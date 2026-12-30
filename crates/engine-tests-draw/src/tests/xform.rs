@@ -3888,3 +3888,42 @@ fn undo_succeeds_after_refused_drag_preview() {
     s.execute("edit.undo", &json!({})).unwrap();
     assert_eq!(s.doc().unwrap().doc, before);
 }
+
+/// A transform that gives one anchor of a path no finite place is refused, also for a path inside a group.
+#[test]
+fn a_transform_that_loses_an_anchor_is_refused() {
+    for grouped in [false, true] {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+        let line = s.execute("path.create", &json!({"d": "M0 0L100 100"})).unwrap()["id"].clone();
+        s.execute("select.set", &json!({"ids": [line]})).unwrap();
+        if grouped {
+            s.execute("object.group", &json!({})).unwrap();
+        }
+        let before = s.doc().unwrap().doc.clone();
+        let refused = s.execute("object.transform", &json!({"matrix": [1e308, 1e308, -1e308, -1e308, 0, 0]}));
+        assert!(refused.is_err(), "grouped {grouped}: {refused:?}");
+        assert_eq!(s.doc().unwrap().doc, before, "grouped {grouped}");
+    }
+}
+
+/// `path.setAnchors` with the geometry a plain path has already records no undo step. A live shape
+/// becomes a plain path in one.
+#[test]
+fn setting_the_anchors_a_path_has_records_no_undo_step() {
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 800, "height": 600})).unwrap();
+    let id = s.execute("shape.rectangle", &json!({"x": 10, "y": 20, "width": 50, "height": 40})).unwrap()["id"].clone();
+    let square = [[10, 20], [60, 20], [60, 60], [10, 60]].map(|[x, y]| json!({"x": x, "y": y}));
+    let params = json!({"id": id, "subpaths": [{"anchors": square, "closed": true}]});
+    let steps = |s: &Session| s.doc().unwrap().history.undo.len();
+    let before = steps(&s);
+    for _ in 0..2 {
+        s.execute("path.setAnchors", &params).unwrap();
+        assert_eq!(steps(&s), before + 1, "only the live rectangle changes");
+    }
+    let mut moved = params.clone();
+    moved["subpaths"][0]["anchors"][0]["x"] = json!(5);
+    s.execute("path.setAnchors", &moved).unwrap();
+    assert_eq!(steps(&s), before + 2);
+}
