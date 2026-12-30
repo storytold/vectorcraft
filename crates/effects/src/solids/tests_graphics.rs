@@ -342,20 +342,75 @@ fn a_perspective_foreshortens_the_graphic_with_its_face() {
     }
 }
 
+/// How far below or above the center of the front of an object with `view` a point of the front's plane
+/// is at or behind the eye.
+fn offset_behind_the_eye(d: &Document, view: &Value) -> f64 {
+    let frame = graphic_frame(Some(d), &object(EXTRUDE, view.clone()), None).unwrap();
+    let map = frame.map(PlanarFace::Front).unwrap();
+    let c = frame.bounds.center();
+    [1.0, -1.0]
+        .into_iter()
+        .flat_map(|s| (1..60).map(move |k| s * 10f64.powf(f64::from(k) / 10.0)))
+        .find(|y| map.local_affine(Point::new(c.x, c.y + y)).is_none())
+        .expect("an offset behind the eye")
+}
+
+/// 1,100 bars across and 1,100 down over a 550 pt square: 4,840,000 pairs of their edges cross, more
+/// than the path operations combine.
+fn crossing_bars() -> PathData {
+    let bars = (0..1100).flat_map(|i| {
+        let at = f64::from(i) * 0.5;
+        [Rect::new(0.0, at, 550.0, at + 0.25), Rect::new(at, 0.0, at + 0.25, 550.0)]
+    });
+    PathData::new(bars.flat_map(|r| shapes::rectangle(r).subpaths).collect())
+}
+
+/// Each contour of art is cut to a window wound either way.
+#[test]
+fn contours_that_cross_are_cut_to_a_window_one_by_one() {
+    let bars = crossing_bars();
+    let mut window = vec![Point::new(-10.0, -10.0), Point::new(274.9, -10.0), Point::new(274.9, 560.0), Point::new(-10.0, 560.0)];
+    for turned in ["one way", "the other way"] {
+        let cut = cut_straight(&bars, window.clone()).unwrap();
+        // Every bar across is cut at 274.9, and the first 550 bars down are whole.
+        assert_eq!(cut.subpaths.len(), 1100 + 550, "{turned}");
+        let covered: f64 = cut.subpaths.iter().map(|s| lap::turn(&s.anchors.iter().map(|a| a.p).collect::<Vec<_>>()).abs() / 2.0).sum();
+        assert!((covered - 0.25 * (1100.0 * 274.9 + 550.0 * 550.0)).abs() < 1e-3, "{turned}: {covered}");
+        window.reverse();
+    }
+}
+
+/// A graphic that reaches behind the eye and crosses itself too often to combine draws the part in
+/// front, with its own fill rule. An edit that requires whole effects stops, and a path with no room for
+/// its straight pieces is left out alone.
+#[test]
+fn a_graphic_too_complex_to_combine_draws_its_part_in_front_of_the_eye() {
+    let mut d = document();
+    let bars = Node::path(NodeId(0), crossing_bars(), Appearance::basic(Paint::solid(red()), Paint::None, 0.0));
+    d.symbols.push(Symbol { dynamic: false, name: "Bars".into(), art: Arc::new(bars) });
+    let mut params = json!({"rotationX": -60.0, "rotationY": 0.0, "perspectiveAngle": 160.0});
+    let y = offset_behind_the_eye(&d, &params);
+    let frame = graphic_frame(Some(&d), &object(EXTRUDE, params.clone()), None).unwrap();
+    let map = frame.map(PlanarFace::Front).unwrap();
+    let place = Affine::translate(frame.bounds.center().to_vec2() + Vec2::new(-275.0, y - 275.0));
+    let (path, room) = (crossing_bars().transformed(place), MAX_ELEMENTS);
+    let (cut, rule) = map_front(&path, FillRule::EvenOdd, map, None, room).unwrap();
+    assert!(!cut.elements().is_empty() && rule == FillRule::EvenOdd, "{rule:?}");
+    assert_eq!(crate::try_whole_effects(|| map_front(&path, rule, map, None, room).is_ok()), Err(crate::IncompleteEffect));
+    assert_eq!(map_front(&path, rule, map, None, 100), Err(NotMapped::Behind));
+
+    params["graphics"] = json!([{"symbol": "Bars", "y": y, "scale": (0.4 * (y.abs() + 50.0)).clamp(1.0, 10_000.0)}]);
+    let found = graphics_in(&solid_art_in(Some(&d), &object(EXTRUDE, params)).unwrap());
+    let [paths] = found.as_slice() else { panic!("one graphic: {}", found.len()) };
+    let [(path, _)] = paths.as_slice() else { panic!("one path: {}", paths.len()) };
+    assert!(!path.is_empty(), "the part in front is drawn (offset {y})");
+}
+
 #[test]
 fn a_graphic_behind_the_eye_leaves_the_others_drawn() {
     let d = document();
     let view = json!({"rotationX": -60.0, "rotationY": 0.0, "perspectiveAngle": 160.0});
-    let n = object(EXTRUDE, view.clone());
-    let frame = graphic_frame(Some(&d), &n, None).unwrap();
-    let map = frame.map(PlanarFace::Front).unwrap();
-    let c = frame.bounds.center();
-    // An offset whose point of the front's plane is at or behind the eye.
-    let y = [1.0, -1.0]
-        .into_iter()
-        .flat_map(|s| (1..60).map(move |k| s * 10f64.powf(f64::from(k) / 10.0)))
-        .find(|y| map.local_affine(Point::new(c.x, c.y + y)).is_none())
-        .expect("an offset behind the eye");
+    let y = offset_behind_the_eye(&d, &view);
     let mut params = view;
     params["graphics"] = json!([{"symbol": "Mark"}, {"symbol": "Mark", "y": y}]);
     let found = graphics_in(&solid_art_in(Some(&d), &object(EXTRUDE, params)).unwrap());

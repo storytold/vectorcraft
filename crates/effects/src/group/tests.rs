@@ -11641,6 +11641,33 @@ fn compound_shape(mode: ShapeMode) -> Node {
     g
 }
 
+/// Members that cross too often to combine give no area, and the compound shape draws them and takes
+/// part as them, in each mode.
+#[test]
+fn a_compound_shape_of_members_too_complex_to_combine_draws_them() {
+    // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges cross.
+    let bars = |across: bool| {
+        let bar = |i: u32| {
+            let at = f64::from(i) * 0.5;
+            shapes::rectangle(if across { Rect::new(0.0, at, 550.0, at + 0.25) } else { Rect::new(at, 0.0, at + 0.25, 550.0) }).subpaths
+        };
+        PathData::new((0..1100).flat_map(bar).collect())
+    };
+    for mode in [ShapeMode::Add, ShapeMode::Subtract, ShapeMode::Intersect, ShapeMode::Exclude] {
+        let mut shape = compound_shape(mode);
+        for (member, across) in shape.children_mut().unwrap().iter_mut().zip([true, false]) {
+            *Arc::make_mut(member).path_data_mut().unwrap() = bars(across);
+        }
+        assert!(within_budget(shape.children().unwrap().iter().map(|c| &**c)), "{mode:?}: the budget of the operation takes them");
+        assert!(compound_shape_area(None, &shape, None).is_none(), "{mode:?}");
+        assert!(compound_shape_too_complex(None, &shape, None), "{mode:?}");
+        assert_eq!(member_leaves(None, &shape, None).len(), 2, "{mode:?}");
+        assert_eq!(crate::try_whole_effects(|| member_leaves(None, &shape, None).len()), Err(crate::IncompleteEffect), "{mode:?}");
+        let drawn = evaluate_container(None, &shape).unwrap().geometric_bounds();
+        assert_eq!(drawn, Some(Rect::new(0.0, 0.0, 550.0, 550.0)), "{mode:?}");
+    }
+}
+
 /// A compound shape's Transform effect turns its fill's drop shadow with the area it turns.
 #[test]
 fn a_compound_shapes_transform_turns_its_fills_shadow() {
@@ -12218,6 +12245,7 @@ fn a_compound_shape_without_an_area_under_the_effect_of_a_group() {
     many.extras_mut().compound_shape = true;
     many.appearance = black().into();
     assert!(compound_shape_area(None, &many, None).is_none());
+    assert!(!compound_shape_too_complex(None, &many, None), "the path operations are not asked");
     let divided = with_effect(many.clone(), effect("pathfinder.divide", serde_json::json!({})));
     for many in [many, divided] {
         let own = many.appearance.effects.clone();

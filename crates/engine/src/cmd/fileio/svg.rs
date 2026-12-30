@@ -329,7 +329,7 @@ fn encode_flattening(
     }
     // Inspect original visible text before effects are flattened. Some SVG export paths turn
     // type into pixels, bypassing the lower-level text writer's omission warning.
-    let text_warnings = crate::cmd::fonts::export_text_warnings_in(doc, &doc.layers, regions.as_deref());
+    let text_warnings = crate::cmd::fonts::export_text_warnings_in(doc, &doc.layers, regions.as_deref(), hidden);
     use crate::cmd::rasterfx::{BLENDS_LOST, contour_counts, contour_warnings, rasterize_band_warning};
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
     use vectorcraft_render::{rasterize_band_fallbacks, without_rasterize_band_fallbacks};

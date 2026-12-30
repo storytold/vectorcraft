@@ -13,8 +13,8 @@ use vectorcraft_render::effects;
 use vectorcraft_render::effects::trap::{Cover, TrapFailure, TrapOptions, TrapPiece, TrapSource, can_trap, trap_appearance, try_traps_between};
 
 use super::{
-    Clip, EngineError, Result, UNITE_RUN_PRECISION, add_clip_paint, changes_members_look, clip_region, clipped, leaves, node_path,
-    offsets_stay_outside, operated_leaves, shape_node, style_of, takes_offsets,
+    Clip, EngineError, Result, UNITE_RUN_PRECISION, add_clip_paint, changes_members_look, clip_region, clipped, holds_uncombined, leaves, node_path,
+    offsets_stay_outside, operated_leaves, shape_node, style_of, takes_offsets, too_complex,
 };
 
 /// An object on the way from a top-level layer down to a selected shape, the shape included.
@@ -303,7 +303,7 @@ impl TrapArt {
             let clips = place.iter().enumerate().map(|(depth, s)| (Some(*s), depth + 1));
             for (clip, below) in [(None, 0)].into_iter().chain(clips) {
                 let Some(scope) = scopes.get_mut(&clip) else { continue };
-                let (path, rule) = self.cut(whole.clone(), place.get(below..).unwrap_or_default(), &mut regions)?;
+                let (path, rule) = self.cut(d, whole.clone(), place.get(below..).unwrap_or_default(), &mut regions)?;
                 if !path.is_empty() {
                     scope.sources.push(TrapSource { path, rule, ..source.clone() });
                     scope.shapes.push(i);
@@ -314,7 +314,7 @@ impl TrapArt {
     }
 
     /// `path` where the clip groups among `steps`, which hold it, show it.
-    fn cut(&self, (path, rule): (PathData, FillRule), steps: &[usize], regions: &mut Regions) -> Result<(PathData, FillRule)> {
+    fn cut(&self, d: &Document, (path, rule): (PathData, FillRule), steps: &[usize], regions: &mut Regions) -> Result<(PathData, FillRule)> {
         let mut clips = steps.iter().copied().filter(|s| self.clips(*s)).peekable();
         let Some(outermost) = clips.peek().copied() else { return Ok((path, rule)) };
         let mut region: Option<Arc<Clip>> = None;
@@ -322,6 +322,7 @@ impl TrapArt {
             let Some(first) = self.steps.get(s).and_then(|s| s.clip.as_ref()) else { continue };
             let inner = match regions.get(&(s, outermost)) {
                 Some(known) => known.clone(),
+                None if effects::clips_partly(first) || holds_uncombined(d, first, true) => return Err(too_complex(effects::trap::TRAP_LABEL)),
                 None => Arc::new(clip_region(first, region.as_deref(), UNITE_RUN_PRECISION)?),
             };
             regions.insert((s, outermost), inner.clone());

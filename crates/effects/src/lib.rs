@@ -113,9 +113,9 @@ pub use bake::{
 pub use brush_box::{BrushBox, brush_art_box};
 pub use clip::{
     ElementSeams, PieceAlpha, WarpSeams, blends_with_its_group, clip_has_effects, clip_members, clip_outline, clip_outline_for_output,
-    clip_paint_effects, clip_paints, clipped_warp_piece, expand_clipping, expanded_clip, geometric_clip_outline, intersect as intersect_regions,
-    knockout_outline_box, knockout_silhouette, outline_clip_glyphs, paints_within_knockout_outline, reshaped_clip_outline, shows_linked_stand_in,
-    unread_warp_pieces, warp_pieces_show_through, warp_pieces_translucent, without_clipped_raster,
+    clip_paint_effects, clip_paints, clipped_warp_piece, clips_partly, expand_clipping, expanded_clip, geometric_clip_outline,
+    intersect as intersect_regions, knockout_outline_box, knockout_silhouette, outline_clip_glyphs, paints_within_knockout_outline,
+    reshaped_clip_outline, shows_linked_stand_in, unread_warp_pieces, warp_pieces_show_through, warp_pieces_translucent, without_clipped_raster,
 };
 pub use distort::{
     TransformGrowth, edit_settled, forget_reference_maps, has_reference_maps, keep_reference_maps, moves_patterns, pick_reference,
@@ -125,12 +125,12 @@ pub use drawn::{BrushArt, MAX_LOOKED_AT, any_blend_step, art_draws};
 pub use group::{
     OutlineHook, PATHFINDER_AFTER_PAINT, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PaintRows,
     PathfinderEffectOptions, SharedSymbolArt, after_paint_matters, applies_after_paint, compound_shape_area, compound_shape_art,
-    counting_three_d_members, cuts_members, drawing_three_d_members, draws, draws_effects, each_own_paint_art, evaluate_container,
-    evaluate_container_rows, evaluate_container_unprojected, evaluate_container_with_paint_budget, finish_solids, has_container_appearance,
-    has_pathfinder, has_paths_only_effects_around, has_plain_group_paint, holds_pathfinder, is_clear_path, is_pathfinder, is_unpainted_path,
-    keeps_members_three_d, measuring_three_d_members, member_leaves, member_shapes, paint_groups, paints, paints_when_shown, pathfinder_children,
-    pinned_container_appearance, replaces_members, reshapes_three_d_members, settle_raised_copies, shape_art, solids_may_carry_raster, takes_part,
-    takes_pathfinder_options, within_budget as pathfinder_within_budget,
+    compound_shape_too_complex, counting_three_d_members, cuts_members, drawing_three_d_members, draws, draws_effects, each_own_paint_art,
+    evaluate_container, evaluate_container_rows, evaluate_container_unprojected, evaluate_container_with_paint_budget, finish_solids,
+    has_container_appearance, has_pathfinder, has_paths_only_effects_around, has_plain_group_paint, holds_pathfinder, is_clear_path, is_pathfinder,
+    is_unpainted_path, keeps_members_three_d, measuring_three_d_members, member_leaves, member_shapes, paint_groups, paints, paints_when_shown,
+    pathfinder_children, pinned_container_appearance, replaces_members, reshapes_three_d_members, settle_raised_copies, shape_art,
+    solids_may_carry_raster, takes_part, takes_pathfinder_options, within_budget as pathfinder_within_budget,
 };
 pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};

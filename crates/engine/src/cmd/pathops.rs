@@ -940,6 +940,29 @@ fn clipped_pf_leaves(d: &Document, n: &Node, clip: Option<&Arc<Clip>>, precision
     clipped.filter(|c| !c.extras().raised_copy).try_for_each(|c| clipped_pf_leaves(d, c, Some(&region), precision, out))
 }
 
+/// Is `n`, or a visible object in it that takes part in Pathfinder operations ([`shape_members`]), a
+/// compound shape too complex to combine ([`vectorcraft_render::effects::compound_shape_too_complex`]),
+/// or a clip group whose clipping path clips by only some of its members
+/// ([`vectorcraft_render::effects::clips_partly`])? Without `clips`, only the clipping paths in art that
+/// a live Pathfinder effect takes its shapes from count.
+fn holds_uncombined(d: &Document, n: &Node, clips: bool) -> bool {
+    use vectorcraft_render::effects::{clips_partly, compound_shape_too_complex, measuring_effects, outline_object, stroke::without_lobe_fallback};
+
+    let hook = |c: &Node| outline_object(Some(d), c);
+    let shape_refused = || without_lobe_fallback(|| measuring_effects(|| compound_shape_too_complex(Some(d), n, Some(&hook))));
+    let clips = clips || last_operation(n).is_some();
+    let takes = |c: &Arc<Node>| clips || !n.clipping_path().is_some_and(|clip| Arc::ptr_eq(clip, c));
+    n.visible
+        && (clips && n.clipping_path().is_some_and(|clip| clips_partly(clip))
+            || n.is_compound_shape() && shape_refused()
+            || shape_members(n).any(|c| takes(c) && holds_uncombined(d, c, clips)))
+}
+
+/// The error of Pathfinder command `label` for art that [`holds_uncombined`] shapes.
+fn too_complex(label: &str) -> EngineError {
+    EngineError::Other(format!("{label}: {}", po::PathOpsError::TooComplex))
+}
+
 /// The region that clipping path `first` shows the members of its clip group through, inside
 /// `outer`, the region of the clip groups around that one.
 fn clip_region(first: &Node, outer: Option<&Clip>, precision: f64) -> Result<Clip> {
@@ -1892,6 +1915,9 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
         let mut prepared = Vec::new();
         for id in &roots {
             let n = d.node(*id).ok_or(EngineError::NoNode(*id))?;
+            if holds_uncombined(d, n, true) {
+                return Err(too_complex(label));
+            }
             let mut leaves = Vec::new();
             clipped_pf_leaves(d, n, None, operand_precision, &mut leaves)?;
             use_boundary_rule(d, *id, shape_mode, &mut leaves);
@@ -2191,6 +2217,10 @@ fn trap_with_trim(s: &mut Session, p: &Value) -> Result<Value> {
     let all_isolated = |st: &crate::DocState, ids: &[NodeId]| ids.iter().all(|id| vectorcraft_tools::in_isolation(&st.doc, st.isolation, *id));
     let inside_isolation = all_isolated(s.doc()?, &roots);
     let ids = s.edit(TRAP_LABEL, |d, sel| {
+        // The regions of the clip groups that cut the shapes are checked in [`trap::TrapArt::scopes`].
+        if roots.iter().any(|id| d.node(*id).is_some_and(|n| holds_uncombined(d, n, false))) {
+            return Err(too_complex(TRAP_LABEL));
+        }
         let art = trap::TrapArt::of(d, &roots)?;
         let scopes = art.scopes(d)?;
         if scopes.iter().all(|s| s.sources.is_empty()) && roots.iter().any(|id| d.node(*id).is_some_and(|n| pathfinder_leaves_nothing(d, n))) {
@@ -3766,6 +3796,96 @@ fn divide_objects_below(s: &mut Session, _: &Value) -> Result<Value> {
 mod unite_tests {
     use super::*;
     use craft_geom::Point;
+
+    /// A session with two sets of 1,100 crossing bars, too many to combine: a clip group that they clip,
+    /// a compound shape of them and a black square. The clip group holds a yellow square and a blue one
+    /// beside it.
+    fn session_with_bars_too_complex_to_combine() -> (Session, [NodeId; 3]) {
+        use vectorcraft_color::Color;
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let bars = |across: bool| {
+            let bar = |i: u32| {
+                let at = f64::from(i) * 0.5;
+                let rect = if across { Rect::new(0.0, at, 550.0, at + 0.25) } else { Rect::new(at, 0.0, at + 0.25, 550.0) };
+                craft_geom::shapes::rectangle(rect).subpaths
+            };
+            PathData::new((0..1100).flat_map(bar).collect())
+        };
+        let mut path =
+            |path: PathData, color: Color| Arc::new(Node::path(doc.alloc_id(), path, Appearance::basic(Paint::solid(color), Paint::None, 0.0)));
+        let square = |x: f64| craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0));
+        let yellow = path(square(0.0), Color::Cmyk { c: 0.0, m: 0.0, y: 1.0, k: 0.0 });
+        let blue = path(square(20.0), Color::Cmyk { c: 1.0, m: 0.6, y: 0.0, k: 0.0 });
+        let black = Arc::unwrap_or_clone(path(square(40.0), Color::BLACK));
+        let shape_members = vec![path(bars(true), Color::BLACK), path(bars(false), Color::BLACK)];
+        let clip_members = vec![path(bars(true), Color::BLACK), path(bars(false), Color::BLACK)];
+        let mut shape = Node::group(doc.alloc_id(), shape_members);
+        shape.extras_mut().compound_shape = true;
+        let mut clip = Node::group(doc.alloc_id(), clip_members);
+        clip.extras_mut().clip_intersect = true;
+        let group = Node::new(doc.alloc_id(), NodeKind::Group { children: vec![Arc::new(clip), yellow, blue], clip: true });
+        let layer = doc.layers[0].id;
+        let ids = [group, shape, black].map(|n| doc.insert(Some(layer), 0, n).unwrap());
+        (s, ids)
+    }
+
+    #[test]
+    fn pathfinder_leaves_art_too_complex_to_combine_unchanged() {
+        let (mut s, [group, shape, black]) = session_with_bars_too_complex_to_combine();
+        for id in [group, shape] {
+            for (command, label, ids) in [("object.pathfinder.unite", "Unite", vec![id]), ("object.pathfinder.trap", "Trap", vec![id, black])] {
+                s.execute("select.set", &json!({"ids": ids})).unwrap();
+                let before = s.doc().unwrap().doc.clone();
+                let error = s.execute(command, &json!({})).unwrap_err();
+                assert_eq!(error.to_string(), format!("{label}: {}", po::PathOpsError::TooComplex), "{ids:?}");
+                assert!(Arc::ptr_eq(&before, &s.doc().unwrap().doc), "{command} {ids:?}");
+            }
+        }
+    }
+
+    /// Traps between the objects of one clip group go inside it, where its clipping path clips them,
+    /// so they are made also when that path clips by only some of its members or is a compound shape
+    /// too complex to combine. Traps with an object outside the group need the region of that path.
+    #[test]
+    fn trap_works_inside_a_clip_group_whose_clipping_path_is_too_complex_to_combine() {
+        for compound in [false, true] {
+            let (mut s, [group, _, black]) = session_with_bars_too_complex_to_combine();
+            let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let clip = Arc::make_mut(&mut doc.node_mut(group).unwrap().children_mut().unwrap()[0]);
+            (clip.extras_mut().compound_shape, clip.extras_mut().clip_intersect) = (compound, !compound);
+            s.execute("select.set", &json!({"ids": [group, black]})).unwrap();
+            let error = s.execute("object.pathfinder.trap", &json!({"thickness": 2})).unwrap_err();
+            assert_eq!(error.to_string(), format!("Trap: {}", po::PathOpsError::TooComplex), "compound shape: {compound}");
+            s.execute("select.set", &json!({"ids": [group]})).unwrap();
+            let made = s.execute("object.pathfinder.trap", &json!({"thickness": 2})).unwrap();
+            let traps = NodeId(made["ids"][0].as_u64().unwrap());
+            assert_eq!(s.doc().unwrap().doc.parent_of(traps), Some(group), "compound shape: {compound}");
+        }
+    }
+
+    /// 200 squares in one place overlap in 19,900 pairs, past the budget that the area of a compound
+    /// shape is kept in while it is live. Unite takes them as its members.
+    #[test]
+    fn unite_combines_a_compound_shape_past_the_live_budget() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let square = craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+        let members = (0..200).map(|_| Arc::new(Node::path(doc.alloc_id(), square.clone(), Appearance::default_art()))).collect();
+        let mut shape = Node::group(doc.alloc_id(), members);
+        shape.extras_mut().compound_shape = true;
+        assert!(vectorcraft_render::effects::compound_shape_area(None, &shape, None).is_none(), "past the budget");
+        let layer = doc.layers[0].id;
+        let shape = doc.insert(Some(layer), 0, shape).unwrap();
+        s.execute("select.set", &json!({"ids": [shape]})).unwrap();
+        let made = s.execute("object.pathfinder.unite", &json!({})).unwrap();
+        let united = NodeId(made["ids"][0].as_u64().unwrap());
+        let (path, rule) = node_path(s.doc().unwrap().doc.node(united).unwrap()).unwrap();
+        assert!((po::area(&path, rule).abs() - 400.0).abs() < 0.1);
+    }
 
     #[test]
     fn clipped_metadata_requires_overlap_with_a_nearby_result_band() {

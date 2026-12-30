@@ -829,6 +829,46 @@ fn a_clip_without_a_region_hides_its_art_in_an_export() {
     assert!(clip_outline(&clip_as_exported(&clip)).is_none());
 }
 
+/// Two members of a clipping path that cross too often to combine clip by the first one, so the clipped
+/// art stays shown, and an edit that requires whole effects stops. With a third member that leaves
+/// little of the second, the region is what all three cover.
+#[test]
+fn a_clip_by_members_too_complex_to_combine_keeps_a_region() {
+    // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges cross.
+    let bars = |across: bool| {
+        let bar = |i: u32| {
+            let at = f64::from(i) * 0.5;
+            shapes::rectangle(if across { Rect::new(0.0, at, 550.0, at + 0.25) } else { Rect::new(at, 0.0, at + 0.25, 550.0) }).subpaths
+        };
+        PathData::new((0..1100).flat_map(bar).collect())
+    };
+    let square = shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0));
+    let member = |id, path| Arc::new(Node::path(NodeId(id), path, Appearance::default()));
+    let mut clip = Node::group(NodeId(9), vec![member(1, bars(true)), member(2, bars(false))]);
+    clip.extras_mut().clip_intersect = true;
+    let area = |region: Option<(craft_geom::BezPath, craft_geom::FillRule)>| {
+        let (region, rule) = region.unwrap();
+        craft_pathops::try_area(&PathData::from_bezpath(&region), rule).unwrap()
+    };
+    let across = area(clip_outline(&clip));
+    assert!((across - 1100.0 * 550.0 * 0.25).abs() < 1.0, "{across}");
+    assert_eq!(crate::try_whole_effects(|| clip_outline(&clip).is_some()), Err(crate::IncompleteEffect));
+    assert_eq!(crate::try_whole_effects(|| crate::clips_partly(&clip)), Ok(true));
+
+    // In a group that clips by the union of its members, the overlap is combined for its own effect.
+    let mut inner = clip.clone();
+    inner.appearance.effects.push(fx("distort.transform", json!({"moveH": 30})));
+    let around = Node::group(NodeId(10), vec![Arc::new(inner)]);
+    assert!(!around.clips_by_overlap());
+    assert!(crate::clips_partly(&around));
+
+    // 40 bars of each kind are in the square.
+    clip.children_mut().unwrap().push(member(3, square));
+    assert!(!crate::clips_partly(&clip));
+    let crossings = area(crate::try_whole_effects(|| clip_outline(&clip)).unwrap());
+    assert!((crossings - 40.0 * 40.0 * 0.25 * 0.25).abs() < 0.1, "{crossings}");
+}
+
 /// Asserts that a Transform effect on the clip group of `clip`, on a group around it or on a group
 /// around a repeat of it moves the region of `clip`, on the canvas and in a direct export.
 fn assert_region_moves_with_the_groups_around_it(clip: &Node, what: &str) {

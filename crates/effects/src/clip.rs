@@ -13,6 +13,15 @@ use vectorcraft_three_d::{spend_boolean_work, spend_union_work};
 
 use crate::warp_pieces::mask_dims;
 
+/// The most combinations that the path operations refuse for one clipping path before the members
+/// not combined yet are left out ([`overlap_of`]).
+const MAX_REFUSED_OVERLAPS: usize = 12;
+
+thread_local! {
+    /// Whether [`overlap_of`] left out a member since [`clips_partly`] cleared this.
+    static PARTIAL_OVERLAP: Cell<bool> = const { Cell::new(false) };
+}
+
 /// The clipping path `clip` of a clip group as one path and fill rule: compound paths keep their
 /// holes, even-odd paths their rule, text clips by its glyph outlines and a group by the union of
 /// its members. The live geometry effects of the clipping path (and of the members it clips by)
@@ -27,6 +36,26 @@ use crate::warp_pieces::mask_dims;
 /// when there is nothing to clip by (the clipped art is then hidden).
 pub fn clip_outline(clip: &Node) -> Option<(BezPath, FillRule)> {
     clip_outline_reserving(clip, None)
+}
+
+/// Whether an overlap clip, `clip` itself or one in it, leaves out members that are too complex to combine.
+pub fn clips_partly(clip: &Node) -> bool {
+    let mut can_overlap = vectorcraft_doc::live::subtree_has_live(clip);
+    clip.walk(&mut |n| can_overlap |= n.clips_by_overlap());
+    if !can_overlap {
+        return false;
+    }
+
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PARTIAL_OVERLAP.set(self.0);
+        }
+    }
+
+    let _restore = Restore(PARTIAL_OVERLAP.replace(false));
+    let _ = crate::stroke::without_lobe_fallback(|| crate::measuring_effects(|| clip_outline(clip)));
+    PARTIAL_OVERLAP.get()
 }
 
 /// [`clip_outline`] with the live art it generates charged to `reserve`: `None` after a refusal.
@@ -2311,15 +2340,87 @@ fn unite(shapes: &[(BezPath, FillRule)]) -> BezPath {
     }
 }
 
-/// What every one of `regions` covers, each under its own fill rule, as one path filled non-zero.
-/// Empty when the intersection exceeds the available boolean work budget.
-pub fn intersect(regions: &[(BezPath, FillRule)]) -> BezPath {
+/// What every one of `regions` covers, each under its own fill rule, as a path and the rule it is
+/// filled by. Empty when finding it takes more steps than are left for 3D geometry. Where the path
+/// operations refuse to combine all of `regions`, those that they refuse are left out ([`overlap_of`]).
+/// The path is filled non-zero, unless they refuse every one: it is then the first region under its
+/// own rule.
+pub fn intersect(regions: &[(BezPath, FillRule)]) -> (BezPath, FillRule) {
     let paths: Vec<(PathData, FillRule)> = regions.iter().map(|(bp, r)| (PathData::from_bezpath(bp), *r)).collect();
-    if !spend_boolean_work(paths.iter().map(|(p, _)| p)) {
-        return BezPath::new();
-    }
     let refs: Vec<(&PathData, FillRule)> = paths.iter().map(|(p, r)| (p, *r)).collect();
-    craft_pathops::boolean_n(&refs, |inside| inside.len() == refs.len()).to_bezpath()
+    let mut refusals = MAX_REFUSED_OVERLAPS;
+    match overlap_of(&refs, &mut refusals) {
+        Some(overlap) => (overlap.to_bezpath(), FillRule::NonZero),
+        None => regions.first().cloned().unwrap_or_default(),
+    }
+}
+
+/// The overlap of `regions`, filled non-zero. Regions that the path operations refuse to combine are
+/// combined by halves. Where they refuse the two halves too, the overlap is that of the first half, and
+/// an evaluation that requires whole effects fails ([`crate::try_whole_effects`]). `None` when they
+/// refuse each region on its own, and empty once no steps are left for 3D geometry. Each refusal takes
+/// one from `refusals`, and regions still to combine once none are left are left out.
+fn overlap_of(regions: &[(&PathData, FillRule)], refusals: &mut usize) -> Option<PathData> {
+    if *refusals > 0 {
+        if !spend_boolean_work(regions.iter().map(|(p, _)| *p)) {
+            return Some(PathData::default());
+        }
+        if let Ok(overlap) = craft_pathops::try_boolean_n(regions, |inside| inside.len() == regions.len()) {
+            return Some(overlap);
+        }
+        *refusals -= 1;
+    }
+    if regions.len() < 2 || *refusals == 0 {
+        PARTIAL_OVERLAP.set(true);
+        crate::note_incomplete_effect();
+        return None;
+    }
+    let (first, second) = regions.split_at(regions.len() / 2);
+    let (first, second) = match (overlap_of(first, refusals), overlap_of(second, refusals)) {
+        (Some(first), Some(second)) => (first, second),
+        (first, second) => return first.or(second),
+    };
+    if *refusals > 0 {
+        if !spend_boolean_work([&first, &second]) {
+            return Some(PathData::default());
+        }
+        let both = [(&first, FillRule::NonZero), (&second, FillRule::NonZero)];
+        if let Ok(overlap) = craft_pathops::try_boolean_n(&both, |inside| inside.len() == 2) {
+            return Some(overlap);
+        }
+        *refusals -= 1;
+    }
+    PARTIAL_OVERLAP.set(true);
+    crate::note_incomplete_effect();
+    Some(first)
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::{Rect, shapes};
+
+    use super::*;
+
+    /// The refusal of the two halves counts like that of all the regions, and once none are left the
+    /// halves are not tried.
+    #[test]
+    fn each_refused_overlap_takes_one_from_the_limit() {
+        // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges cross.
+        let bars = |across: bool| {
+            let bar = |i: u32| {
+                let at = f64::from(i) * 0.5;
+                shapes::rectangle(if across { Rect::new(0.0, at, 550.0, at + 0.25) } else { Rect::new(at, 0.0, at + 0.25, 550.0) }).subpaths
+            };
+            PathData::new((0..1100).flat_map(bar).collect())
+        };
+        let (across, down) = (bars(true), bars(false));
+        let regions = [(&across, FillRule::NonZero), (&down, FillRule::NonZero)];
+        for (limit, left, found) in [(3, 1, true), (2, 0, true), (1, 0, false)] {
+            let mut refusals = limit;
+            let overlap = overlap_of(&regions, &mut refusals);
+            assert_eq!((refusals, overlap.is_some()), (left, found), "a limit of {limit}");
+        }
+    }
 }
 
 #[cfg(test)]

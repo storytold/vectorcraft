@@ -1888,12 +1888,28 @@ fn shape_op(mode: ShapeMode) -> po::BoolOp {
 /// as its outlines through `hook`, open paths closed) combined with the area of the members below
 /// it by the member's shape mode; the backmost member starts the area. `None` when `n` is not a
 /// compound shape, its members are past a live Pathfinder's budget ([`PATHFINDER_MAX_SEGMENTS`],
-/// [`PATHFINDER_MAX_OVERLAPS`], [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES)), or combining
-/// them takes more steps than a check of a 3D effect has left ([`spend_union_work`]).
+/// [`PATHFINDER_MAX_OVERLAPS`], [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES)), combining
+/// them takes more steps than a check of a 3D effect has left ([`spend_union_work`]), or the path
+/// operations refuse to combine them.
 pub fn compound_shape_area(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Option<PathData> {
     let charges = RepeaterCharges::now();
     // The caller takes the members as they are, or evaluates them again.
     compound_shape_area_in(doc, n, hook, &SymbolNodes::default()).inspect_err(|_| charges.take_back()).ok()
+}
+
+thread_local! {
+    /// Whether the path operations found the members too complex to combine in the last compound shape
+    /// whose gathered members gave no area ([`combined_members`]).
+    static AREA_TOO_COMPLEX: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Is `n` a compound shape without an area ([`compound_shape_area`]) because its members' edges cross
+/// too often for the path operations? `false` for one past a live Pathfinder's budget, whose members
+/// an operation can still take one by one.
+pub fn compound_shape_too_complex(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> bool {
+    AREA_TOO_COMPLEX.set(false);
+    // The compound shapes in `n` are combined before `n`, so the answer for `n` is the last one.
+    compound_shape_area(doc, n, hook).is_none() && AREA_TOO_COMPLEX.get()
 }
 
 /// [`compound_shape_area`], with the symbol art given so far counted in `nodes`. Where that gives
@@ -1905,7 +1921,7 @@ pub fn compound_shape_area(doc: Option<&Document>, n: &Node, hook: Option<Outlin
 /// ([`spend_geometry_work`]), once `nodes` has refused symbol art, which it then does for all the
 /// members, and for a Shaper group, whose original shapes take no part.
 fn compound_shape_area_in(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>, nodes: &SymbolNodes) -> Result<PathData, Option<Vec<Node>>> {
-    combined_members(doc, n, hook, nodes, false).map(|(area, _)| area)
+    combined_members(doc, n, hook, nodes).map(|(area, _)| area)
 }
 
 /// [`compound_shape_area`] with the art [`member_art`] gives, for a caller with a limit on its work: its
@@ -1930,20 +1946,19 @@ pub(crate) fn compound_shape_area_within(doc: Option<&Document>, n: &Node, room:
         if crate::solids::spend_sliced_anchors(doc, m, &placed) { Some(placed) } else { refuse() }
     };
     let charges = RepeaterCharges::now();
-    let (area, shapes) = combined_members(doc, n, Some(&hook), &nodes, true).inspect_err(|_| charges.take_back()).ok()?;
+    let (area, shapes) = combined_members(doc, n, Some(&hook), &nodes).inspect_err(|_| charges.take_back()).ok()?;
     let placed = usize::try_from(before.saturating_sub(nodes.left())).unwrap_or(usize::MAX);
     Some((area, placed.saturating_add(shapes)))
 }
 
 /// The area of [`compound_shape_area_in`] and how many shapes its members gave, or what that gives
-/// without an area. Members that the path operations refuse to combine leave an empty area, and give
-/// `Err(None)` when `strict`.
+/// without an area. Members that the path operations refuse to combine give no area, as members past
+/// the budget do, and an evaluation that requires whole effects fails ([`crate::try_whole_effects`]).
 fn combined_members(
     doc: Option<&Document>,
     n: &Node,
     hook: Option<OutlineHook>,
     nodes: &SymbolNodes,
-    strict: bool,
 ) -> Result<(PathData, usize), Option<Vec<Node>>> {
     let _refused = RefusedScope::enter(doc);
     let Some(children) = n.children().filter(|_| n.is_compound_shape() && !nodes.spent()) else { return Err(None) };
@@ -1970,13 +1985,17 @@ fn combined_members(
             members.push((shape_op(c.extras().shape_mode), all.len() - before));
         }
     }
-    if nodes.spent() || !within_budget(&all) || !spend_leaves(&all, &[]) {
+    let refused = |all: Vec<Node>, too_complex: bool| {
+        AREA_TOO_COMPLEX.set(too_complex);
         note_refused(n, PastBudget::Area, hook.is_some(), nodes, counted);
         if nodes.spent() || n.extras().shaper.is_some() {
             charges.take_back();
             return Err(None);
         }
-        return Err(Some(all));
+        Err(Some(all))
+    };
+    if nodes.spent() || !within_budget(&all) || !spend_leaves(&all, &[]) {
+        return refused(all, false);
     }
     if all.is_empty() {
         return Ok((PathData::default(), 0));
@@ -1993,14 +2012,13 @@ fn combined_members(
         }
         area
     };
-    let area = po::boolean_n(&refs, covers);
-    // An empty area is that of members leaving none, or of members refused.
-    // test-lint: allow refused-boolean `try_boolean_n` tells the two apart where the caller asks
-    if strict && area.is_empty() && po::try_boolean_n(&refs, covers).is_err() {
-        charges.take_back();
-        return Err(None);
+    match po::try_boolean_n(&refs, covers) {
+        Ok(area) => Ok((area, all.len())),
+        Err(e) => {
+            crate::note_incomplete_effect();
+            refused(all, matches!(e, po::PathOpsError::TooComplex))
+        }
     }
-    Ok((area, all.len()))
 }
 
 /// Compound shape `n` as one path of its area ([`compound_shape_area`]) with its appearance,
