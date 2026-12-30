@@ -374,7 +374,7 @@ mod tests {
 
     #[test]
     fn the_lists_apply_only_to_the_repository_that_has_them() {
-        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let root = crate::root();
         assert!(root.join(LIST).is_file(), "the check does nothing when {LIST} is another file");
         assert_eq!(check(&root, &[]), Ok(()));
         assert!(check(&root, &[LIST.to_owned()]).is_err_and(|told| told.contains("`OWN_FILES`")), "no listed file is among the files");

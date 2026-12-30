@@ -357,7 +357,7 @@ mod tests {
         let commands: std::collections::HashSet<&str> = crate::custom_toolbars::icons::COMMAND_ICONS.icons.iter().map(|(name, _)| *name).collect();
         let resolves = |id: &str| !commands.contains(id) && has_icon(&IconId::from(std::borrow::Cow::Owned(id.to_owned())));
         let (mut seen, mut unknown) = (0, Vec::new());
-        let here = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let here = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR"));
         let mut stack = vec![here.join("src"), here.join("../ui-dialogs/src")];
         while let Some(dir) = stack.pop() {
             let entries = std::fs::read_dir(&dir).unwrap_or_else(|e| panic!("{}: {e}", dir.display()));
@@ -636,7 +636,7 @@ mod tests {
         // The Classic set's own icons are the app's drawings of the same name.
         for (name, svg) in CLASSIC_ICONS.icons {
             let file = name.strip_prefix("classic-").unwrap_or_else(|| panic!("{name}"));
-            let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../../assets/icons/{file}.svg"));
+            let path = vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).join(format!("../../assets/icons/{file}.svg"));
             assert_eq!(std::fs::read(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display())), *svg, "{name}");
         }
     }

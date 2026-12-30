@@ -160,7 +160,7 @@ fn fonts_dropped_on_create_font_join_its_import() {
     }
     let dialog = ctx.memory(|memory| memory.areas().visible_layer_ids().into_iter().find(|layer| layer.order != egui::Order::Background));
     let dialog = dialog.and_then(|layer| ctx.memory(|memory| memory.area_rect(layer.id))).expect("Create Font shows");
-    let folder = concat!(env!("CARGO_MANIFEST_DIR"), "/../../assets/fonts/");
+    let folder = format!("{}/../../assets/fonts/", vectorcraft_testkit::crate_dir(env!("CARGO_MANIFEST_DIR")).display());
     let fonts = ["Inter-Medium.ttf", "SourceSans3-Regular.ttf"].map(|name| format!("{folder}{name}"));
 
     frame(&mut app, &ctx, over(dialog), &[&fonts[0], &fonts[1]], false);

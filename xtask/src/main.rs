@@ -201,11 +201,17 @@ fn main() -> ExitCode {
     }
 }
 
-/// Workspace root (parent of the xtask crate).
+/// Workspace root (parent of the xtask crate). `cargo xtask`, nextest and the test jobs of
+/// windows-tests.yml name xtask's folder in `CARGO_MANIFEST_DIR`. Without the variable it is the folder
+/// xtask was compiled in, which is on another machine for those test jobs.
 pub fn root() -> PathBuf {
-    // The repository root, as a clean path (`join("..")` would print as `…/xtask/..`).
-    let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    manifest.parent().unwrap_or(manifest).to_path_buf()
+    root_of(std::env::var_os("CARGO_MANIFEST_DIR").map_or_else(|| env!("CARGO_MANIFEST_DIR").into(), PathBuf::from))
+}
+
+/// The folder that holds `manifest`, xtask's own, as a clean path (`join("..")` would print as `…/xtask/..`).
+fn root_of(mut manifest: PathBuf) -> PathBuf {
+    manifest.pop();
+    manifest
 }
 
 /// Tracked and untracked (not ignored) files that exist, relative to `root`.
@@ -569,6 +575,8 @@ fn cmd_ci_shard() -> Result<(), String> {
 /// tests of shard `GATE_SHARD` ([`archive_selection`]) and writes them to the nextest archive
 /// `NEXTEST_ARCHIVE_FILE` ([`archive_command`]). The later parts of a split run the archive of part 1.
 ///
+/// The tests are Windows programs whatever system builds them ([`for_windows`]).
+///
 /// The build runs its compiles through [`rustc_lock`], which starts one only while its memory fits
 /// beside the compiles already running, so the build fits in the 16 GB hosted runner.
 fn cmd_ci_archive() -> Result<(), String> {
@@ -580,7 +588,7 @@ fn cmd_ci_archive() -> Result<(), String> {
     let selection = archive_selection(shards::run()?, shard, &metadata()?)?;
     eprintln!("ci archive {shard}/{count}: the tests of {}", shards::names(selection.crates()));
     let lock = rustc_lock::lock_folder()?;
-    let (build, what) = group_build(&selection, lock.path())?;
+    let (build, what) = for_windows(group_build(&selection, lock.path())?);
     run(build, &what)?;
     drop(lock);
     let (archive, what) = archive_command(&selection, &file);
@@ -601,17 +609,25 @@ fn archive_selection(mut shards: Vec<shards::Shard>, shard: usize, meta: &serde_
     }
 }
 
-/// The `cargo nextest archive` command that writes the tests [`group_build`] built for `selection` to
-/// `file`, and its description.
+/// The `cargo nextest archive` command that writes the tests [`group_build`] built for `selection` and
+/// for Windows to `file`, and its description.
 fn archive_command(selection: &Selection, file: &Path) -> (Command, String) {
     let mut c = group_nextest("archive", selection);
     c.arg("--archive-file").arg(file);
-    (c, format!("cargo nextest archive {} --archive-file {}", selection.shown(), file.display()))
+    for_windows((c, format!("cargo nextest archive {} --archive-file {}", selection.shown(), file.display())))
+}
+
+/// `cmd`, a cargo command and its description, with the target of windows-tests.yml. Its build jobs run
+/// on Linux, and its test jobs run the programs on Windows.
+fn for_windows((mut cmd, what): (Command, String)) -> (Command, String) {
+    let target = ["--target", shards::WINDOWS_TARGET];
+    cmd.args(target);
+    (cmd, format!("{what} {}", target.join(" ")))
 }
 
 /// `cargo xtask ci libraries <minutes>`: builds the tests of the desktop app, and with them the
-/// libraries that the shards of windows-tests.yml share. The features are those of the shards' own
-/// builds ([`archive_selection`]), so those find the libraries fresh.
+/// libraries that the shards of windows-tests.yml share. The features and the target ([`for_windows`])
+/// are those of the shards' own builds ([`archive_selection`]), so those find the libraries fresh.
 ///
 /// After `minutes` no further compile starts ([`rustc_lock::stop_after`]). Cargo then ends when the
 /// running ones have ended, and the command succeeds: the jobs after it build what is left. A compile
@@ -626,7 +642,7 @@ fn cmd_ci_libraries(args: &[&str]) -> Result<(), String> {
     let meta = metadata()?;
     let selection = Selection::app(&meta)?;
     let lock = rustc_lock::lock_folder()?;
-    let (mut build, what) = group_build(&selection, lock.path())?;
+    let (mut build, what) = for_windows(group_build(&selection, lock.path())?);
     rustc_lock::stop_after(&mut build, Duration::from_secs(60 * u64::from(minutes)))?;
     match run(build, &what) {
         Err(_) if rustc_lock::stopped(lock.path()) => {
@@ -1216,11 +1232,17 @@ mod tests {
                 continue;
             }
             let selection = archive_selection(shards::assigned().unwrap(), shard, &meta).unwrap();
-            let (build, _) = group_build(&selection, lock).unwrap();
-            let (archive, _) = archive_command(&selection, file);
+            let (build, built) = for_windows(group_build(&selection, lock).unwrap());
+            let (archive, written) = archive_command(&selection, file);
             // The archives run where the build's font folder is missing, so their tests compile the fonts in.
             assert!(embeds(&build) && embeds(&archive));
             let (build, archive) = (args(&build), args(&archive));
+            // Both are for Windows, on whatever system they run, and their descriptions tell it.
+            let target = ["--target", "x86_64-pc-windows-msvc"];
+            let (build, for_build) = build.split_at(build.len() - 2);
+            let (archive, for_archive) = archive.split_at(archive.len() - 2);
+            assert_eq!([for_build, for_archive], [target; 2]);
+            assert!([built, written].iter().all(|what| what.ends_with(&target.join(" "))));
             // The archive's own cargo build selects what the build built, so it finds it fresh.
             let chosen = &build[1..build.len() - 1];
             assert_eq!(archive[..2], ["nextest", "archive"]);
@@ -1232,6 +1254,12 @@ mod tests {
         let mut all: Vec<String> = shards::members(&meta).unwrap().into_iter().map(|m| m.name).collect();
         all.sort_unstable();
         assert_eq!(archived, all);
+    }
+
+    #[test]
+    fn the_root_is_the_folder_around_xtask_s_own() {
+        assert_eq!(root_of(Path::new("checkout").join("xtask")), Path::new("checkout"));
+        assert!(root().join("xtask").join("Cargo.toml").is_file(), "{}", root().display());
     }
 
     #[test]

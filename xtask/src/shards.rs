@@ -5,7 +5,8 @@
 //!
 //! In windows-tests.yml two jobs in a row first build the libraries that the shards share
 //! (`cargo xtask ci libraries`). Then one job for each shard builds its tests and writes them to a
-//! nextest archive (`cargo xtask ci archive`), and another job runs the archive. The parts of a split
+//! nextest archive (`cargo xtask ci archive`), and another job runs the archive on Windows. The jobs that
+//! compile run on Linux and build for [`WINDOWS_TARGET`]. The parts of a split
 //! run one archive. [`workflow`] compares the jobs with [`GROUPS`].
 //! Without an archive a shard builds and runs the tests of its own crates
 //! and what they depend on. The `cargo xtask ci` steps that are not tests run in ci.yml's `lint`
@@ -389,9 +390,9 @@ const NARROWEST: &str = "vectorcraft";
 /// same answer on every developer's machine: some packages are built for one platform only.
 pub const CI_TARGET: &str = "x86_64-unknown-linux-gnu";
 
-/// The target windows-tests.yml builds for. Its library jobs build the desktop app's tests, so a
+/// The target windows-tests.yml builds for, on Linux. Its library jobs build the desktop app's tests, so a
 /// package that a shard needs with other features is built again there.
-const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
+pub const WINDOWS_TARGET: &str = "x86_64-pc-windows-msvc";
 
 /// One line for each package whose features in `alone`, the [`tree`] of a narrowed selection, differ
 /// from its features in `workspace`, the whole workspace's tree. A pull request's test selection
@@ -450,6 +451,11 @@ pub fn feature_differences(
         .filter(|m| tested(&m.name, workspace) != tested(&m.name, alone))
         .map(|m| format!("{}: features {} in {shard}, {} with the whole workspace", m.name, show(alone.get(&m.name)), show(workspace.get(&m.name))))
         .collect()
+}
+
+/// The [`tree`] of `selection` on `target`.
+fn tree_on(target: &str, selection: &[String], edge_kinds: &str) -> Result<String, String> {
+    tree(&[selection, &["--target".to_owned(), target.to_owned()]].concat(), edge_kinds)
 }
 
 /// Package features from `cargo tree` for the given selection and edge kinds.
@@ -533,18 +539,18 @@ pub fn check() -> Result<Vec<Shard>, String> {
     // Each run is its own cargo command, so cargo resolves features over that run's crates.
     let runs =
         shards.iter().enumerate().flat_map(|(i, s)| s.runs.iter().map(move |r| (format!("shard {}", i + 1), select(&r.crates), &r.crates[..])));
-    check_features(&members, &runs.collect::<Vec<_>>())?;
+    check_features(WINDOWS_TARGET, &members, &runs.collect::<Vec<_>>())?;
     Ok(shards)
 }
 
 /// Checks the features of each cargo command in `selections` (its name for messages, its `-p`
-/// arguments and the crates it tests) with [`feature_differences`], and those of the desktop app
-/// alone with [`check_narrowed`]. `members` are the workspace's.
-pub fn check_features(members: &[Member], selections: &[(String, Vec<String>, &[Member])]) -> Result<(), String> {
-    let workspace = tree_features(&tree(&["--workspace".to_owned()], "normal,dev,build")?, members);
+/// arguments and the crates it tests) with [`feature_differences`] on `target`, the one the commands
+/// build for, and those of the desktop app alone with [`check_narrowed`]. `members` are the workspace's.
+pub fn check_features(target: &str, members: &[Member], selections: &[(String, Vec<String>, &[Member])]) -> Result<(), String> {
+    let workspace = tree_features(&tree_on(target, &["--workspace".to_owned()], "normal,dev,build")?, members);
     let mut differences = Vec::new();
     for (name, packages, crates) in selections {
-        let alone = tree_features(&tree(packages, "normal,dev,build")?, members);
+        let alone = tree_features(&tree_on(target, packages, "normal,dev,build")?, members);
         differences.extend(feature_differences(name, crates, &workspace, &alone));
     }
     if !differences.is_empty() {
@@ -561,8 +567,8 @@ pub fn check_features(members: &[Member], selections: &[(String, Vec<String>, &[
         .find(|m| m.name == NARROWEST)
         .ok_or_else(|| format!("no workspace member is named `{NARROWEST}` (xtask/src/shards.rs › NARROWEST)"))?;
     for target in [CI_TARGET, WINDOWS_TARGET] {
-        let built = |selection: Vec<String>| tree(&[selection, vec!["--target".to_owned(), target.to_owned()]].concat(), "no-build,no-proc-macro");
-        check_narrowed(target, &built(vec!["--workspace".to_owned()])?, &built(select(std::slice::from_ref(narrowest)))?)?;
+        let built = |selection: &[String]| tree_on(target, selection, "no-build,no-proc-macro");
+        check_narrowed(target, &built(&["--workspace".to_owned()])?, &built(&select(std::slice::from_ref(narrowest)))?)?;
     }
     Ok(())
 }
