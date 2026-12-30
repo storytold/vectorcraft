@@ -1027,6 +1027,9 @@ mod tests {
             assert_eq!(clip.flavour_data(mime, || clip.copy_svg()).data, None, "{mime}");
         }
         let note = clip.mask_note().unwrap();
+        assert_eq!(clip.private_or_note(usize::MAX).as_ref(), Err(&note));
+        #[cfg(feature = "craft-objects")]
+        assert_eq!(clip.objects_bundle_or_note(usize::MAX).as_ref(), Err(&note));
         assert_eq!(clip.copy_note(), Some(note));
         assert_eq!(DOCUMENTS_MADE.get(), 0);
 

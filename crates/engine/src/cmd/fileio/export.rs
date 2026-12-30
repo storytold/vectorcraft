@@ -1171,7 +1171,7 @@ fn node_image_bytes_match(doc: &Document, n: &Node, filter: Option<&dyn Fn(&Node
 /// `written` is the art before preparation that the files can show and `regions` the areas they
 /// show. When there is no region and that art is all of `prepared`, `check` does not run. When
 /// `shared` returns the flattener's lowest resolution (the flattener draws overlapping objects
-/// into one image, with one work allowance) and whether it leaves out the layers at 0% opacity,
+/// into one image, with one work allowance) and whether it leaves out all layers at 0% opacity,
 /// `check` is given the art over [`with_overlapping_art`]'s areas instead (the whole document if
 /// that list is empty), and its prepared images are checked over `regions`. The notes of
 /// [`contour_warnings_over`], or with a flattener [`flattened_contour_warnings_over`], follow when
@@ -1237,9 +1237,10 @@ pub(crate) fn contour_warnings_over(
 }
 
 /// [`contour_warnings_over`] for the flattener, whose lowest resolution is `ppi` and which leaves out
-/// the layers at 0% opacity with `omits_clear`. It draws the art that overlaps into one image, so art
+/// all layers at 0% opacity with `omits_clear`. It draws the art that overlaps into one image, so art
 /// beside a region can turn a gradient that reaches the region into an
-/// image, and `prepare` gets that art too ([`with_overlapping_art`]). Without a contour gradient in the
+/// image, and `prepare` gets that art too ([`with_overlapping_art`]), but not for art in the layers that
+/// draws nothing. Without a contour gradient in the
 /// art that reaches the regions there is no note. With one, a gradient beside the regions that art over
 /// them overlaps can give the note.
 pub(crate) fn flattened_contour_warnings_over(
@@ -1252,7 +1253,8 @@ pub(crate) fn flattened_contour_warnings_over(
     if !regions.is_empty() && !holds_contour(&raster_art_over_any(doc, regions), hidden) {
         return vec![];
     }
-    contour_warnings_over(doc, &with_overlapping_art(doc, regions, ppi, omits_clear), hidden, prepare)
+    let areas = with_overlapping_art(&crate::cmd::flatten::without_clear_art(doc), regions, ppi, omits_clear);
+    contour_warnings_over(doc, &areas, hidden, prepare)
 }
 
 /// Whether the art of `doc`, a symbol or pattern that it uses, or a brush can hold a contour gradient.
@@ -1268,9 +1270,9 @@ fn holds_contour(doc: &Document, hidden: HiddenArtwork) -> bool {
 /// `regions` followed by one box per region, grown until the art reaching that region and its
 /// box draws nothing outside the box. Measures whole objects and their brush art with a 1 pt antialiasing margin;
 /// groups, and layers with their own appearance or transparency, count whole. Layers at the top of
-/// the document at 0% opacity are left out with `omits_clear`. Each area reaches one flattener pixel
-/// further at `ppi`, as the flattener's images do. An empty list means the whole document when any
-/// region does not settle after 16 rounds, or when `regions` is empty.
+/// the document at 0% opacity count only if they knock out art and `omits_clear` is false.
+/// Each area reaches one flattener pixel further at `ppi`, as the flattener's images do. An empty list
+/// means the whole document when any region does not settle after 16 rounds, or when `regions` is empty.
 fn with_overlapping_art(doc: &Document, regions: &[craft_geom::Rect], ppi: f64, omits_clear: bool) -> Vec<craft_geom::Rect> {
     if regions.is_empty() {
         return vec![];
@@ -1283,7 +1285,8 @@ fn with_overlapping_art(doc: &Document, regions: &[craft_geom::Rect], ppi: f64, 
     let Some(bounds) = bounds else { return areas };
     let margin = 1.0 / crate::cmd::flatten::raster_scale(bounds, ppi);
     let boxes = vectorcraft_render::drawn_bounds_with_brush_art_each(&symbols, |measure| {
-        let mut objects: Vec<_> = doc.layers.iter().filter(|l| !omits_clear || l.opacity > 0.0).map(AsRef::as_ref).collect();
+        let knockout = !omits_clear && doc.page_knockout;
+        let mut objects: Vec<_> = doc.layers.iter().filter(|l| !vectorcraft_flatten::draws_nothing(l, knockout)).map(AsRef::as_ref).collect();
         let mut boxes = vec![];
         while let Some(node) = objects.pop() {
             if !node.visible {
@@ -1378,6 +1381,7 @@ fn flatten_warning_overlap_keeps_whole_groups_and_both_margins() {
     clear.children_mut().unwrap().push(Arc::new(bar));
     clear.opacity = 0.0;
     doc.layers.push(Arc::new(clear));
+    doc.page_knockout = true;
     for (omits_clear, right) in [(true, 44.0), (false, 62.0)] {
         let areas = with_overlapping_art(&doc, &[region], 72.0, omits_clear);
         assert_eq!(areas, vec![region, Rect::new(9.75, 0.0, right, 10.0)], "{omits_clear}");

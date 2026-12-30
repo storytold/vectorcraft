@@ -1,7 +1,7 @@
 //! What an import warning says about the file: that it holds something the document doesn't, or
 //! only how the document holds it.
 
-use super::{colors, files, variables};
+use super::{colors, files, prepass, variables};
 
 /// A part of the text of each warning that says the file has something the document left out or
 /// changed. Writing the document over the file loses that.
@@ -30,8 +30,12 @@ const LOSSES: &[&str] = &[
     "the style sheet is too large to match against every element",
     "CSS rules that select by an attribute with a variable may not apply",
     "CSS variables set on or around a <use> don't change what it shows",
+    "an SVG of zero size is shown: ",
+    "an SVG of zero size may be shown: ",
+    "style rules may not apply beside art of zero size",
     "deep were merged into the group around them",
     variables::UNRESOLVED,
+    prepass::ONE_LOOK,
     colors::UNCHANGED,
 ];
 

@@ -85,6 +85,8 @@ pub(crate) struct Open {
     /// The values the command's absent keys stand for, as the rows show them: the stored ones for
     /// an edit, the effect's defaults for a new effect.
     opened: Map<String, Value>,
+    /// For an edited Transform effect, the `stackOrder` stored before opening (`None` if omitted or new).
+    stored_stack_order: Option<String>,
     /// The live preview OK keeps and Cancel rolls back.
     pub preview: LivePreview,
     preview_owner: Option<PreviewOwner>,
@@ -228,6 +230,7 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         item: given,
         aligned: p.get("aligned").and_then(Value::as_bool) == Some(true),
         opened: Map::new(),
+        stored_stack_order: None,
         preview: LivePreview::default(),
         preview_owner: None,
         cx: EffectCx::new(app, id, false),
@@ -306,6 +309,7 @@ pub(crate) fn open_last(app: &mut VectorcraftApp, effect: &str, params: Value) -
         item: None,
         aligned: false,
         opened: Map::new(),
+        stored_stack_order: None,
         preview: LivePreview::default(),
         preview_owner: None,
         cx: EffectCx::new(app, effect, false),
@@ -341,6 +345,7 @@ pub(crate) fn open_for_action_studio(app: &mut VectorcraftApp, entry_id: u64, ef
         item: None,
         aligned: false,
         opened: Map::new(),
+        stored_stack_order: None,
         preview: LivePreview::default(),
         preview_owner: None,
         cx: EffectCx::new(app, effect, true),
@@ -454,6 +459,8 @@ fn normalized(app: &VectorcraftApp, id: &str, values: Map<String, Value>, fresh:
         super::raster_effects::preset_of(&mut values);
     } else if id == vectorcraft_effects::addons::halftone::HALFTONE {
         super::halftone::canonical_choices(&mut values);
+    } else if id == "distort.transform" {
+        values.entry("stackOrder").or_insert_with(|| json!("below"));
     }
     values
 }
@@ -516,11 +523,17 @@ fn launch(app: &mut VectorcraftApp, mut open: Open, baseline: Map<String, Value>
         }
         return super::three_d::open(app, &record, open.read);
     }
+    open.stored_stack_order = baseline.get("stackOrder").and_then(Value::as_str).map(str::to_owned);
+    let repeated_stack_order =
+        open.action_studio_entry.is_none() && fresh && id == "distort.transform" && seed.get("stackOrder").and_then(Value::as_str).is_some();
     let (baseline, shown) = (normalized(app, &id, baseline, fresh), normalized(app, &id, shown, fresh));
     let rows = effect_params(&open.cx, &DialogFields::new());
     open.opened = params_of_rows(&id, &rows, &form::fields_of(&rows, &baseline));
-    let fields = form::fields_of(&rows, &shown);
+    let mut fields = form::fields_of(&rows, &shown);
     let opened_without_texture = is_loaded_texture(fields.text("texture")) && fields.text(TEXTURE_IMAGE).and_then(texture).is_none();
+    if repeated_stack_order {
+        fields.set(super::effect_rows::STACK_ORDER_CHOSEN, true);
+    }
     if open.action_studio_entry.is_some() {
         let opening = params_of_rows(&id, &effect_params(&open.cx, &fields), &fields);
         open.recorded = RecordedColors::new(&rows, seed, opening);
@@ -606,6 +619,22 @@ fn finish(
         let style = take_warp_style(&open.cx.id, &result.fields, &mut edited);
         if super::effect_params::loads_texture(&open.cx.id) {
             edited.remove("texturePath");
+        }
+        if open.cx.id == "distort.transform" {
+            edited.remove(super::effect_rows::STACK_ORDER_CHOSEN);
+            if result.fields.bool(super::effect_rows::STACK_ORDER_CHOSEN) != Some(true)
+                && edited.get("stackOrder").and_then(Value::as_str) == Some("below")
+            {
+                let had = app
+                    .session
+                    .active()
+                    .and_then(|st| st.action_studio.find_entry(entry_id))
+                    .and_then(|e| e.params.get("params").and_then(|p| p.get("stackOrder")))
+                    .is_some();
+                if !had {
+                    edited.remove("stackOrder");
+                }
+            }
         }
         if let Err(why) = update_action_studio_effect(app, entry_id, &open.cx.id, edited, style) {
             app.effect_dialogs.effect = Some(open);
@@ -730,11 +759,28 @@ fn command(open: &Open, fields: &DialogFields) -> (&'static str, Value) {
     open.recorded.restore(&mut params);
     params.retain(|k, v| open.opened.get(k) != Some(v));
     let style = take_warp_style(&open.cx.id, fields, &mut params);
+    keep_chosen_stack_order(&open.cx.id, fields, &mut params, open.stored_stack_order.as_deref());
     // Load Texture's path is the dialog's: the image it loaded is in `textureImage`.
     if super::effect_params::loads_texture(&open.cx.id) {
         params.remove("texturePath");
     }
     command_for(&open.cx.id, open.item.as_ref(), open.index, &open.edit_target, open.aligned, params, style)
+}
+
+/// Drops the internal `stackOrderChosen` companion from `params` (only for `distort.transform`)
+/// and, when the user explicitly used Transform's `Stacking Order:` row in `fields`, ensures
+/// `"stackOrder"` stays in `params` unless it already matches `stored`.
+pub(crate) fn keep_chosen_stack_order(id: &str, fields: &DialogFields, params: &mut Map<String, Value>, stored: Option<&str>) {
+    if id != "distort.transform" {
+        return;
+    }
+    params.remove(super::effect_rows::STACK_ORDER_CHOSEN);
+    if fields.bool(super::effect_rows::STACK_ORDER_CHOSEN) == Some(true)
+        && let Some(order) = fields.text("stackOrder")
+        && stored != Some(order)
+    {
+        params.insert("stackOrder".to_string(), json!(order));
+    }
 }
 
 /// Takes the Style row's fields out of the `params` a Warp effect's rows gave (`id` another effect: nothing) and
@@ -1616,5 +1662,95 @@ mod tests {
             effect_frame(&mut app);
             assert!(app.effect_dialogs.effect.as_ref().is_some_and(|open| open.asking), "{at}: the question closed");
         }
+    }
+
+    #[test]
+    fn transform_dialog_leaves_default_stack_order_out_and_keeps_unchanged_edit_clean() {
+        let mut app = app();
+        let node = rect(&mut app, 40);
+        app.run("select.set", json!({"ids": [node]})).unwrap();
+
+        // A new Transform confirmed without touching Stacking Order stores no stackOrder key.
+        assert!(app.run("effect.dialog", json!({"effect": "distort.transform"})).is_ok());
+        effect_frame(&mut app);
+        set(&mut app, "copies", json!(2));
+        ok(&mut app);
+        assert!(params(&app, node).get("stackOrder").is_none(), "new Transform dialog should omit stackOrder");
+
+        // Re-opening and confirming without changes stores no stackOrder and adds no undo step.
+        let undo = steps(&app);
+        assert!(app.run("effect.dialog", json!({"effect": "distort.transform", "index": 0})).is_ok());
+        effect_frame(&mut app);
+        ok(&mut app);
+        assert_eq!(steps(&app), undo, "unchanged Transform edit must not add an undo step");
+        assert!(params(&app, node).get("stackOrder").is_none(), "unchanged Transform edit should omit stackOrder");
+    }
+
+    #[test]
+    fn transform_dialog_picking_below_on_brushed_stroke_stores_stack_order() {
+        let brushed_rect = |app: &mut VectorcraftApp| {
+            let node = rect(app, 40);
+            let nid = vectorcraft_doc::NodeId(node);
+            app.session
+                .edit("Brushed stroke only", |d, _| {
+                    let n = d.node_mut(nid).unwrap();
+                    n.appearance.items.retain(|i| !i.is_fill());
+                    n.appearance.stroke_mut().unwrap().brush = Some("Charcoal".into());
+                    Ok(())
+                })
+                .unwrap();
+            app.run("select.set", json!({"ids": [node]})).unwrap();
+            (node, nid)
+        };
+
+        // New Transform dialog: explicitly picking Below stores "below" and splits brushed copies.
+        let mut app1 = app();
+        let (node, nid) = brushed_rect(&mut app1);
+        assert!(app1.run("effect.dialog", json!({"effect": "distort.transform"})).is_ok());
+        effect_frame(&mut app1);
+        set(&mut app1, "copies", json!(2));
+        set(&mut app1, "stackOrder", json!("below"));
+        ok(&mut app1);
+        assert_eq!(params(&app1, node).get("stackOrder"), Some(&json!("below")));
+        assert!(params(&app1, node).get(super::super::effect_rows::STACK_ORDER_CHOSEN).is_none());
+        let n = app1.session.active().unwrap().doc.node(nid).unwrap();
+        assert!(vectorcraft_effects::has_transform_art(n));
+
+        // Editing an existing brushed-stroke Transform with no stored stackOrder: picking Below stores it.
+        let mut app2 = app();
+        let (node, nid) = brushed_rect(&mut app2);
+        app2.run("effect.apply", json!({"effect": "distort.transform", "params": {"copies": 2, "moveH": 10}})).unwrap();
+        assert!(params(&app2, node).get("stackOrder").is_none());
+        assert!(!vectorcraft_effects::has_transform_art(app2.session.active().unwrap().doc.node(nid).unwrap()));
+        assert!(app2.run("effect.dialog", json!({"effect": "distort.transform", "index": 0})).is_ok());
+        effect_frame(&mut app2);
+        set(&mut app2, "stackOrder", json!("below"));
+        ok(&mut app2);
+        assert_eq!(params(&app2, node).get("stackOrder"), Some(&json!("below")));
+        assert!(params(&app2, node).get(super::super::effect_rows::STACK_ORDER_CHOSEN).is_none());
+        assert!(vectorcraft_effects::has_transform_art(app2.session.active().unwrap().doc.node(nid).unwrap()));
+
+        // Re-clicking the already-stored stackOrder ("below" or "above") adds no undo step.
+        for order in ["below", "above"] {
+            if order == "above" {
+                app2.run("effect.setParams", json!({"index": 0, "params": {"stackOrder": "above"}})).unwrap();
+            }
+            let undo = steps(&app2);
+            assert!(app2.run("effect.dialog", json!({"effect": "distort.transform", "index": 0})).is_ok());
+            effect_frame(&mut app2);
+            set(&mut app2, "stackOrder", json!(order));
+            ok(&mut app2);
+            assert_eq!(steps(&app2), undo, "re-picking stored {order} must not add an undo step");
+        }
+
+        // Last Effect… preserves a stored "below" on a second brushed stroke.
+        let (second, second_nid) = brushed_rect(&mut app1);
+        let (last_id, last_params) = app1.last_effect.clone().expect("last_effect recorded");
+        super::open_last(&mut app1, &last_id, last_params).unwrap();
+        effect_frame(&mut app1);
+        ok(&mut app1);
+        assert_eq!(params(&app1, second).get("stackOrder"), Some(&json!("below")));
+        assert!(params(&app1, second).get(super::super::effect_rows::STACK_ORDER_CHOSEN).is_none());
+        assert!(vectorcraft_effects::has_transform_art(app1.session.active().unwrap().doc.node(second_nid).unwrap()));
     }
 }

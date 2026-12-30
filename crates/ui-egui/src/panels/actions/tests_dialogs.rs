@@ -74,3 +74,29 @@ fn a_step_that_fails_keeps_its_dialog_open_and_can_be_tried_again() {
     confirm_dialog::<HostedParamDialog>(&mut app).unwrap();
     assert_eq!(x(&app), 7.0);
 }
+
+#[test]
+fn transform_action_step_dialog_applies_picked_above_and_below() {
+    for order in ["above", "below"] {
+        let mut app = new_app();
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        let node = app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 40, "height": 40})).unwrap()["id"].as_u64().unwrap();
+        app.run("select.set", json!({"ids": [node]})).unwrap();
+        app.ui.actions = ActionList::new();
+        push_set(
+            &mut app,
+            "Transform",
+            vec![action("Apply", &[("effect.apply", json!({"effect": "distort.transform", "params": {"copies": 2, "moveH": 10}}))])],
+        );
+        step_dialog(&mut app, 0, true);
+        let r = play_first(&mut app);
+        assert_eq!(r["atDialog"], json!(true), "{order}: {r}");
+        assert_eq!(open_kind(&app).as_deref(), Some(KEY));
+
+        set_dialog::<HostedParamDialog>(&mut app, "stackOrder", json!(order));
+        confirm_dialog::<HostedParamDialog>(&mut app).unwrap();
+        let stored = &app.session.active().unwrap().doc.node(vectorcraft_doc::NodeId(node)).unwrap().appearance.effects[0].params;
+        assert_eq!(stored.get("stackOrder"), Some(&json!(order)), "{order}: {stored}");
+        assert!(stored.get(crate::dialogs::effect_rows::STACK_ORDER_CHOSEN).is_none(), "{order}: {stored}");
+    }
+}

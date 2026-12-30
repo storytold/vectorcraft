@@ -103,6 +103,20 @@ fn pdf_1_3_files_hold_opaque_art_of_knockout_and_isolated_groups() {
                 assert!(refused, "{place}: overprinting art that isolates blending is refused {what}");
             }
         }
+        // The same art in a group that isolates blending, which is drawn without a group when it is opaque.
+        for overprint in [false, true] {
+            let grouped = stacked(place, &|n| {
+                n.isolate = true;
+                n.appearance.fill_mut().unwrap().overprint = overprint;
+                let (id, member) = (vectorcraft_doc::NodeId(n.id.0 + 1), n.clone());
+                *n = Node::group(id, vec![member.into()]);
+                (n.isolate, n.knockout) = (true, Knockout::Off);
+            });
+            match export(&grouped, &flat) {
+                Ok(_) => assert!(!overprint, "{place}: overprinting isolated art in an isolated group is refused"),
+                Err(e) => assert!(overprint && e.to_string().contains("PDF 1.3"), "{place}: isolated art in an isolated group: {e}"),
+            }
+        }
     }
 }
 

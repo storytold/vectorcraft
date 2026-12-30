@@ -1194,7 +1194,7 @@ fn an_effect_s_editor_sends_nothing_for_the_defaults_its_rows_fill_in() {
         let shown = fields_of(&rows, &values);
         let mut filled = shown.clone();
         craft::ui::patterns::form_dialogs::open_fields(&rows, &mut filled);
-        assert_eq!(editor_edit(&e.id, &rows, &shown, &filled), (serde_json::Map::new(), None), "{}", e.id);
+        assert_eq!(editor_edit(&e.id, &rows, &shown, &filled, None), (serde_json::Map::new(), None), "{}", e.id);
     }
 }
 

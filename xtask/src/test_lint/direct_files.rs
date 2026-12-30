@@ -81,8 +81,7 @@ type Direct<'a> = (&'a str, &'a [(&'a str, usize)], &'a str);
 /// The calls that need no check. Lower a number when a call goes, and take a function off when its last
 /// call does.
 const DIRECT: &[Direct<'_>] = &[
-    ("crates/engine/src/cmd/arrowheads.rs", &[("edit", 1), ("read", 1), ("same_file", 1)], "the arrowheads file in the app's own folder"),
-    ("crates/engine/src/cmd/bevels.rs", &[("edit", 1)], "makes the app's own folder of the bevels file"),
+    ("crates/engine/src/cmd/arrowheads.rs", &[("read", 1), ("same_file", 1)], "the arrowheads file in the app's own folder"),
     (
         "crates/engine/src/cmd/fileinfo.rs",
         &[("save_template", 1), ("template_bytes", 2), ("template_files", 1)],

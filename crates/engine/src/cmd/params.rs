@@ -407,18 +407,22 @@ const MEMBER_KEYS: &[(&str, &str, &[&str])] = &[
     ("object.setLiveShape", "items", &["id", "corners"]),
     ("addon.pathtools.cornerSet", "items", &["id", "anchors"]),
     ("addon.pathtools.cornerRemove", "items", &["id", "anchors"]),
-    ("path.moveAnchors", "with", &["id", "anchors", "select", "outline"]),
+    ("path.moveAnchors", "with", &["id", "anchors", "splits", "onEdges", "select", "outline"]),
     ("path.moveAnchors", "meshPoints", &["id", "index", "points"]),
-    ("object.nudge", "with", &["id", "anchors", "segments", "select", "outline"]),
+    ("object.nudge", "with", &["id", "anchors", "segments", "splits", "onEdges", "select", "outline"]),
     ("object.nudge", "meshPoints", &["id", "index", "points"]),
+    ("paint.setFill", "meshPoints", &["id", "index", "points"]),
+    ("paint.lastColor", "meshPoints", &["id", "index", "points"]),
+    ("paint.sampleColor", "meshPoints", &["id", "index", "points"]),
+    ("transparency.set", "meshPoints", &["id", "index", "points"]),
     ("path.setHandle", "with", &["id", "subpath", "anchor", "which"]),
-    ("path.setHandle", "follow", &["id", "anchors"]),
-    ("path.moveHandles", "follow", &["id", "anchors"]),
+    ("path.setHandle", "follow", &["id", "anchors", "onEdges"]),
+    ("path.moveHandles", "follow", &["id", "anchors", "onEdges"]),
     ("path.removeAnchor", "with", &["id", "anchors"]),
-    ("path.insertAnchor", "with", &["id", "subpath", "segment", "reversed", "t"]),
+    ("path.insertAnchor", "with", &["id", "subpath", "segment", "reversed", "t", "matchCurve"]),
     ("path.editSegment", "with", &["id", "subpath", "segment", "reversed"]),
     ("path.reshapeSegment", "with", &["id", "subpath", "segment", "reversed"]),
-    ("path.reshapeSegment", "follow", &["id", "anchors"]),
+    ("path.reshapeSegment", "follow", &["id", "anchors", "onEdges"]),
 ];
 
 /// Each object in the arrays [`MEMBER_KEYS`] names for command `id` has only the keys it lists, or
@@ -673,6 +677,13 @@ fn check_effect_types(id: &str, effect: &str, params: &Value) -> Result<()> {
         && style.as_str().and_then(vectorcraft_doc::marks::MarkStyle::parse).is_none()
     {
         return Err(bad(id, "`style` must be roman or japanese"));
+    }
+    // Transform's stacking order is below or above.
+    if effect == "distort.transform"
+        && let Some(order) = given.get("stackOrder")
+        && !matches!(order.as_str(), Some("below" | "above"))
+    {
+        return Err(bad(id, "`stackOrder` must be below or above"));
     }
     Ok(())
 }

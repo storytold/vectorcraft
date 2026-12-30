@@ -278,6 +278,28 @@ fn with_characters_selected_an_id_takes_the_opacity() {
     assert_eq!(node(&s, t), before, "the characters keep their paint");
 }
 
+/// A fill that names gradient mesh points is refused while it would go to selected characters or only to the
+/// defaults, and changes nothing.
+#[test]
+fn a_fill_of_mesh_points_is_refused_for_characters_and_the_defaults() {
+    let mut s = session();
+    let r = rect(&mut s, 10.0);
+    s.execute("object.mesh.create", &json!({"ids": [r.0], "rows": 1, "cols": 1})).unwrap();
+    let t = text(&mut s);
+    select(&mut s, &[t]);
+    select_characters(&mut s, t);
+    let (before, defaults) = (s.doc().unwrap().doc.clone(), s.paint.fill.clone());
+    let points = json!([{"id": r.0, "points": [1]}]);
+    for params in [
+        json!({"color": "#0000ff", "meshPoints": points}),
+        json!({"color": "#0000ff", "meshPoints": 5}),
+        json!({"color": "#0000ff", "defaultsOnly": true, "meshPoints": points}),
+    ] {
+        assert!(matches!(s.execute("paint.setFill", &params), Err(EngineError::BadParams { .. })), "{params}");
+    }
+    assert_eq!((&*s.doc().unwrap().doc, &s.paint.fill), (&*before, &defaults));
+}
+
 /// While the Type tool has characters selected and `id` and `ids` are left out, the paint goes to
 /// the selected characters only. A null `id` or `ids` is refused, and the type keeps its paint.
 #[test]

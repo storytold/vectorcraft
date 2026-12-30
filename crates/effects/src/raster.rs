@@ -1638,9 +1638,8 @@ pub(crate) fn stage_maps_with(n: &Node, at: &[usize], geometry: &dyn Fn(&[Effect
     lowest_first(maps)
 }
 
-/// `maps` of [`placed_art`] in the order the images paint, or `None` when one is not a number.
-fn lowest_first(mut maps: Vec<Affine>) -> Option<Vec<Affine>> {
-    maps.reverse();
+/// `maps` of [`placed_art`] in paint order (lowest first), or `None` when one is not a number.
+fn lowest_first(maps: Vec<Affine>) -> Option<Vec<Affine>> {
     maps.iter().all(|m| m.is_finite()).then_some(maps)
 }
 
@@ -1728,7 +1727,7 @@ impl StagedArt {
     }
 }
 
-/// The maps of [`stage_maps`], the original's first and then each copy's, and the art with those
+/// The maps of [`stage_maps`] in paint order (lowest first, topmost last), and the art with those
 /// Transform effects applied. The Transform effects of `effects` at `moves_art` move the art
 /// ([`within_image_limits`]). `None` past `most` maps ([`stage_maps_within`]). `each` is called for
 /// each of the Transform effects at `at`. `omitted` reports copies left out of these maps.
@@ -1776,13 +1775,30 @@ fn placed_art(
             if made < copies && !vectorcraft_doc::live::copies_left_out() {
                 omitted();
             }
+            let copies_above = crate::distort::TransformOptions::of(&p).copies_above;
             let placed = maps.clone();
             let mut xf = Affine::IDENTITY;
-            for _ in 0..made {
-                xf = m * xf;
-                maps.extend(placed.iter().map(|x| xf * *x));
-                #[cfg(test)]
-                COPY_MAPS_MADE.set(COPY_MAPS_MADE.get() + placed.len());
+            if copies_above {
+                for _ in 0..made {
+                    xf = m * xf;
+                    maps.extend(placed.iter().map(|x| xf * *x));
+                    #[cfg(test)]
+                    COPY_MAPS_MADE.set(COPY_MAPS_MADE.get() + placed.len());
+                }
+            } else {
+                let mut below = Vec::with_capacity(made);
+                for _ in 0..made {
+                    xf = m * xf;
+                    below.push(xf);
+                    #[cfg(test)]
+                    COPY_MAPS_MADE.set(COPY_MAPS_MADE.get() + placed.len());
+                }
+                let mut ordered = Vec::with_capacity((made + 1) * placed.len());
+                for xf in below.into_iter().rev() {
+                    ordered.extend(placed.iter().map(|x| xf * *x));
+                }
+                ordered.extend(placed);
+                maps = ordered;
             }
         }
         b = art.bounds().unwrap_or(b);
