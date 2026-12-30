@@ -1910,6 +1910,7 @@ pub(super) fn set_style(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                 };
                 set.extend(styled.iter().flat_map(super::fonts::run_fonts));
+                set.extend(super::fonts::changed_ruby_fonts(t, &before.runs));
             }
             if let Some(j) = justify {
                 let span = para_span(range, t);

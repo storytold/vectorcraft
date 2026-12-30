@@ -4462,8 +4462,10 @@ that an available family lacks is listed there with its family and shows in the 
 available font without a glyph for some of its type is listed there as for editing data).
 Every export or save that draws type whose family or style isn't available reports the fallback font or closest style
 in the `warnings` that accompany the written file. This applies to PDF, EPS, EMF/WMF, raster images, legacy `.ai` with
-`outlineText`, SVG with outlined or embedded fonts, and any other SVG for the type it holds as outlines or images
-(type in a composite font, vertical type, type with effects). A background save that replies before the file is
+`outlineText`, SVG with outlined or embedded fonts, and any other SVG or legacy `.ai` for the type it holds as outlines
+or images (type in a composite font, vertical type, type with effects). For type in a composite font, the warnings name
+the part fonts that the characters and Ruby readings in the file use, not those of text that doesn't fit
+its frame. A background save that replies before the file is
 written leaves this warning out of its early reply. These warnings exclude available fonts that lack a glyph,
 and they count type that only shapes a clipping path, also where a nested clip in a Pathfinder effect or a clipping
 layer hides it.
@@ -28619,14 +28621,15 @@ The commands that set type in a font (`text.create`, `text.createInPath`, `text.
 `text.newTypeStyle`, `text.keepFont`, `text.replaceFont` and `type.insert`) and the commands that add from a library,
 such as `library.use`, join their warnings with `; ` in `warning`, and `warningDetails` lists them as separate strings.
 `type.insert` checks fonts only when `font` or `style` is given. Fonts that aren't available and font styles that aren't
-available are separate warnings. The `warnings` of Print and of the exports that check fonts (SVG does with
-`outlineText` or `embedFonts`) also list them separately. The `warnings` field of `library.use` is a separate list
+available are separate warnings. The `warnings` of Print and of exports that draw type as outlines or images or
+embed its fonts also list them separately. SVG checks type it writes in any of these forms.
+The `warnings` field of `library.use` is a separate list
 of warnings from placing a graphic or text.
 
 `text.replaceFont` and `addon.cleanup.replaceFonts` with a composite font as the new font set the type in it by its own
-name, and the type keeps its style. `text.fonts` lists a composite font by its name; its `status` is the worst among the
-parts its characters are drawn in, and `missingGlyphs` counts the different characters drawn that their part's font lacks (in
-any font, All Caps type and the lowercase letters of Small Caps type count as the capitals they are drawn in).
+name, and the type keeps its style. `text.fonts` lists a composite font by its name. Its `status` is the worst among the parts
+that draw its base text and Ruby readings. `missingGlyphs` counts the distinct characters those parts' fonts lack.
+In any font, All Caps type and the lowercase letters of Small Caps type count as the capitals they are drawn in.
 A letter and its marks in one run are left out when the font draws them with composed letters.
 `text.missingFonts`, File › Package and the warnings about fonts that aren't available name the part fonts that the
 characters are drawn in. `text.glyphAlternates` lists the alternates of a character from its part's font.

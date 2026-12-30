@@ -440,30 +440,7 @@ pub struct Output {
     pub encoding: Encoding,
 }
 
-/// Which type an export keeps as text and which it writes as outlines. A font is a family and a
-/// style: a composite font counts as those of its parts that the type uses, and a font that only the
-/// document carries doesn't count. Type used as a clipping path is excluded from this report. Its
-/// outlines are written into the `<clipPath>`.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct WrittenType {
-    /// The type objects whose characters are live text. Fills and strokes beside them can be outlines.
-    pub live: std::collections::HashSet<vectorcraft_doc::NodeId>,
-    /// The fonts of all runs of those objects, including runs that don't fit.
-    pub live_fonts: std::collections::BTreeSet<(String, String)>,
-    /// The fonts of the glyphs written as outlines, those that fills and strokes beside live text
-    /// paint included.
-    pub outlined_fonts: std::collections::BTreeSet<(String, String)>,
-}
-
-impl WrittenType {
-    /// Add the type of `other`, another file of the same document. An object is live when it is
-    /// live in one of the files.
-    pub fn add(&mut self, other: Self) {
-        self.live.extend(other.live);
-        self.live_fonts.extend(other.live_fonts);
-        self.outlined_fonts.extend(other.outlined_fonts);
-    }
-}
+pub use vectorcraft_text::WrittenType;
 
 impl Output {
     /// The file: the SVG in its encoding (UTF-16 after a byte order mark).

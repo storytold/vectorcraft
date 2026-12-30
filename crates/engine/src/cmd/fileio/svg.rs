@@ -282,6 +282,18 @@ fn drop_hidden_members(n: &mut Node, clips: &mut HashSet<NodeId>) {
     }
 }
 
+/// `doc` with its live geometry effects applied and the instances of symbols that hold such effects
+/// replaced by their art, as the writer applies and replaces them with `opts`.
+fn baked_as_written(doc: &Document, opts: &ExportOptions) -> Document {
+    use vectorcraft_render::effects::{self, stroke::without_lobe_fallback};
+
+    let hidden = opts.hidden_layers;
+    let masks = opts.profile != vectorcraft_svg::Profile::Tiny12;
+    let layers = effects::WrittenLayers { hidden, non_printing: true, hidden_objects: hidden, masks, tiles: true };
+    let scoped = vectorcraft_brush::with_placed_brushes(doc);
+    without_lobe_fallback(|| effects::bake_document_placing_symbols(&scoped, true, layers)).unwrap_or_else(|| scoped.into_owned())
+}
+
 /// Encode `doc` as SVG (or gzipped, SVGZ): one file per chosen artboard, with the images they
 /// link to and the writer's warnings.
 pub(super) fn encode(doc: &Document, p: &Value, compressed: bool, base: LinkBase<'_>) -> Result<Encoded, String> {
@@ -397,10 +409,10 @@ fn encode_flattening(
     // only the type of the art over it: an image that reaches the artboard with nothing but its
     // padding shows none. Without those options only type the writer can't keep as text uses the
     // fallback font, so the check waits for the files.
-    let font_warnings = |written: &vectorcraft_svg::WrittenType| {
+    let font_warnings = |kept: &crate::cmd::fonts::KeptType<'_>| {
         let over = regions.as_deref().map(|regions| super::export::art_over_any(doc, regions));
-        let written = (!(opts.outline_text || (opts.embed_fonts && filters))).then_some(written);
-        crate::cmd::fonts::svg_font_warnings(doc, &over.as_ref().unwrap_or(doc).layers, hidden, !filters, written)
+        let kept = (!(opts.outline_text || (opts.embed_fonts && filters))).then_some(kept);
+        crate::cmd::fonts::svg_font_warnings(doc, &over.as_ref().unwrap_or(doc).layers, hidden, !filters, kept)
     };
     let mut written_type = vectorcraft_svg::WrittenType::default();
     let source = doc;
@@ -460,7 +472,8 @@ fn encode_flattening(
     if written_blend_loss.get() {
         enc.warnings.push(BLENDS_LOST.into());
     }
-    enc.warnings.extend(font_warnings(&written_type));
+    let art = || Cow::Owned(baked_as_written(doc, &opts));
+    enc.warnings.extend(font_warnings(&crate::cmd::fonts::KeptType { written: &written_type, art: &art }));
     for warning in text_warnings {
         if !enc.warnings.contains(&warning) {
             enc.warnings.push(warning);

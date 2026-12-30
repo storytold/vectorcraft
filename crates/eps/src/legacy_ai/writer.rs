@@ -44,6 +44,18 @@ fn same_gradient(a: &Gradient, b: &Gradient) -> bool {
     a == b
 }
 
+/// The families and styles of the runs of `t` that a font only the document carries draws.
+fn carried_styles(t: &TextObject) -> Vec<(&str, &str)> {
+    let faces = vectorcraft_text::FontDb::global().file_faces(t);
+    let carried = t.runs.iter().zip(faces).filter(|(_, face)| face.is_some());
+    carried.map(|(r, _)| (r.style.font_family.as_str(), r.style.font_style.as_str())).collect()
+}
+
+/// Whether `carried` has the family and style of `st`.
+fn carries(carried: &[(&str, &str)], st: &CharStyle) -> bool {
+    carried.contains(&(st.font_family.as_str(), st.font_style.as_str()))
+}
+
 /// Whether `n` is a symbol instance, a live object or a distorted image, which is written as its art.
 fn written_as_art(n: &Node) -> bool {
     matches!(n.kind, NodeKind::SymbolInstance { .. }) || vectorcraft_doc::live::is_live(n) || n.is_distorted_image()
@@ -156,6 +168,8 @@ pub(super) struct Writer<'a> {
     pub(super) warnings: Vec<String>,
     /// Notes on what the options asked for ([`crate::LegacyAiOutput::setting_notes`]).
     pub(super) setting_notes: Vec<String>,
+    /// How the type was written so far.
+    pub(super) written_type: vectorcraft_text::WrittenType,
     /// The lock state the last `A` set.
     locked: bool,
     /// Symbols and live objects being written inside one another.
@@ -245,6 +259,7 @@ impl<'a> Writer<'a> {
             spot_names: std::collections::HashMap::new(),
             warnings: vec![],
             setting_notes: vec![],
+            written_type: vectorcraft_text::WrittenType::default(),
             locked: false,
             nest: 0,
             pattern_depth: 0,
@@ -1538,6 +1553,8 @@ impl<'a> Writer<'a> {
         }
         if !self.outline_text {
             if as_text {
+                let carried = carried_styles(t);
+                self.written_type.note_live(vectorcraft_text::FontDb::global(), t, &|st| carries(&carried, st));
                 return self.text_object(t, frame.is_some());
             }
             if !holds_as_text(t) {
@@ -1917,8 +1934,11 @@ impl<'a> Writer<'a> {
     /// Type as its glyphs' outlines with their underline and strikethrough bars: a group of the
     /// paths of each run ([`Self::run_art`]) over the run's color glyphs.
     fn outlines(&mut self, t: &TextObject) {
-        let layout = vectorcraft_text::layout(vectorcraft_text::FontDb::global(), t);
-        let bars = vectorcraft_text::decorations(&layout, vectorcraft_text::FontDb::global(), t);
+        let db = vectorcraft_text::FontDb::global();
+        let layout = vectorcraft_text::layout(db, t);
+        let carried = carried_styles(t);
+        self.written_type.note_outlined(db, t, &layout, &|_| true, &|st| carries(&carried, st));
+        let bars = vectorcraft_text::decorations(&layout, db, t);
         self.line("u");
         let glyphs = vectorcraft_text::ByRun::new(&layout.glyphs, t.runs.len(), |g| g.run);
         let ruby = vectorcraft_text::ByRun::new(&layout.ruby, t.runs.len(), |g| g.run);

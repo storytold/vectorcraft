@@ -209,6 +209,8 @@ pub struct LegacyAiOutput {
     pub warnings: Vec<String>,
     /// Notes on what the options asked for: hidden objects left out or written visible.
     pub setting_notes: Vec<String>,
+    /// How the type was written.
+    pub written_type: vectorcraft_text::WrittenType,
 }
 
 /// Whether image node `n` of `doc` is written as a 1-bit image mask in its colorize color
@@ -1901,7 +1903,8 @@ fn export_legacy_ai_inner(doc: &Document, o: &LegacyAiOptions, designs_live: boo
         0 => 0,
         definitions => w.body.lines().filter(|l| !l.starts_with('%')).count().saturating_mul(2).saturating_add(definitions),
     };
-    Ok((LegacyAiOutput { bytes: s.into_bytes(), warnings: w.warnings, setting_notes: w.setting_notes }, most))
+    let out = LegacyAiOutput { bytes: s.into_bytes(), warnings: w.warnings, setting_notes: w.setting_notes, written_type: w.written_type };
+    Ok((out, most))
 }
 
 #[cfg(test)]
