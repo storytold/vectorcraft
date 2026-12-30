@@ -85,7 +85,7 @@ pub const MAX_CHECKED: usize = 256;
 /// masks, make in one import, one for each page an object is on ([`drawn_alike`]), the comparisons of
 /// the other objects in opacity masks ([`WarpedType::settle_masked`]) among them; an object that needs
 /// more keeps its drawn art.
-pub(crate) const MAX_PAGE_COMPARISONS: usize = 4 * (MAX_CHECKED + MAX_DASH_CHECKS);
+pub const MAX_PAGE_COMPARISONS: usize = 4 * (MAX_CHECKED + MAX_DASH_CHECKS);
 /// The most objects whose strokes have dashes aligned to corners or one centered width array that
 /// one import draws to check against their drawn looks (apart from [`MAX_CHECKED`]); more keep
 /// their drawn looks.
@@ -1367,9 +1367,8 @@ impl Spent {
         !matches!(self.begin(a, b, patterns), Err(false))
     }
 
-    /// Spend `cost`, what [`Self::begin`] gave, for one more drawing: `false` when it is more than is
-    /// left.
-    fn again(&mut self, cost: EffectWork) -> bool {
+    /// Spend `cost` for extra drawings only if the full cost fits.
+    pub(super) fn again(&mut self, cost: EffectWork) -> bool {
         self.refused = !self.work.take(cost);
         !self.refused
     }
@@ -1472,23 +1471,35 @@ pub struct WarpedTypeSave {
 #[derive(Debug)]
 pub struct PathShares(Option<Spent>);
 
-impl WarpedTypeSave {
-    /// The comparisons of a file with the pages `boxes`, two of them within half a point of each other
-    /// one page, and an envelope or image with a Warp or Transforms for each of `others`: the box it
-    /// draws in, or `None` for one that may be on any page. `paths` are the boxes of the paths compared
-    /// ([`bends_path`]). For each of both, a check and a comparison with every page it is on are kept
-    /// from the type. Type on a page with any of those has [`TYPE_SHARES`] of it, as in
-    /// [`WarpedType::settle_with`]. The paths have half of what the comparisons may differ by on a
-    /// page, or [`PATH_SHARES`] of one that one of `others` is on, whatever those differ by, and the
-    /// comparisons `others` leave.
-    pub fn new(boxes: impl IntoIterator<Item = Rect>, others: &[Option<Rect>], paths: &[Option<Rect>]) -> Self {
-        let mut pages: Vec<Rect> = vec![];
-        for page in boxes {
-            let same = |p: &Rect| [p.x0 - page.x0, p.y0 - page.y0, p.x1 - page.x1, p.y1 - page.y1].iter().all(|d| d.abs() <= 0.5);
-            if !pages.iter().any(same) {
-                pages.push(page);
-            }
+/// The pages the art of a save may be compared with, of `boxes` in the document: two of them within half
+/// a point of each other are one page.
+pub fn compared_pages(boxes: impl IntoIterator<Item = Rect>) -> Vec<Rect> {
+    let mut pages: Vec<Rect> = vec![];
+    for page in boxes {
+        let same = |p: &Rect| [p.x0 - page.x0, p.y0 - page.y0, p.x1 - page.x1, p.y1 - page.y1].iter().all(|d| d.abs() <= 0.5);
+        if !pages.iter().any(same) {
+            pages.push(page);
         }
+    }
+    pages
+}
+
+/// How many of the [`MAX_PAGE_COMPARISONS`] an object that draws in `reach` takes: one for each of
+/// `pages` it is on.
+pub fn page_comparisons(pages: &[Rect], reach: Rect) -> usize {
+    pages.iter().filter(|page| on_page(around(reach), **page).is_some()).count()
+}
+
+impl WarpedTypeSave {
+    /// The comparisons of a file with the pages of `boxes` ([`compared_pages`]), and an envelope or
+    /// image with a Warp or Transforms for each of `others`: the box it draws in, or `None` for one
+    /// that may be on any page. `paths` are the boxes of the paths compared ([`bends_path`]). For each
+    /// of both, a check and a comparison with every page it is on are kept from the type. Type on a
+    /// page with any of those has [`TYPE_SHARES`] of it, as in [`WarpedType::settle_with`]. The paths have
+    /// half of what the comparisons may differ by on a page, or [`PATH_SHARES`] of one that one of
+    /// `others` is on, whatever those differ by, and the comparisons `others` leave.
+    pub fn new(boxes: impl IntoIterator<Item = Rect>, others: &[Option<Rect>], paths: &[Option<Rect>]) -> Self {
+        let pages = compared_pages(boxes);
         let room = MAX_CHECKED.saturating_sub(others.len().saturating_add(paths.len()));
         let (mut spent, mut own) = (Spent::default(), Spent::default());
         // With no room and no paths, nothing is compared.

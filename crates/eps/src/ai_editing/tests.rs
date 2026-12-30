@@ -32346,7 +32346,7 @@ fn a_transformed_image_at_the_object_limit_is_written_moved() {
 
 /// An image with a shadow or a Transform and an opacity mask keeps its mask when the object limit has
 /// room for one object less than the image with its effects and the mask take: it is written once, moved
-/// by its Transform or without its shadow, with the mask.
+/// by its Transform or without its shadow, with the mask. Nothing is left out for the limit then.
 #[test]
 fn an_image_with_effects_at_the_object_limit_keeps_its_mask() {
     for (what, effect) in [("shadow", drop_shadow()), ("moved", fx("distort.transform", serde_json::json!({"moveH": 20.0})))] {
@@ -32361,6 +32361,7 @@ fn an_image_with_effects_at_the_object_limit_keeps_its_mask() {
         let out = export_within(&doc, &opts(), all - 1).unwrap();
         let (text, styled) = with_a_style(&out.program);
         assert!(!styled, "{what}: {text}");
+        assert!(!out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{what}: {:?}", out.warnings);
         let back = crate::ai_alone(&out.program).unwrap().0;
         assert!(mask_art_in(&back.layers[0]).is_some(), "{what}: no mask in {text}");
         assert_eq!(images_under(&back.layers[0]).len(), 1, "{what}");
@@ -32398,6 +32399,60 @@ fn transformed_images_past_the_readers_checks_are_written_as_their_drawn_look() 
     let live = art.iter().filter(|n| matches!(n.kind, NodeKind::Image(_)) && n.appearance.effects.len() == 1).count();
     assert_eq!(live, 1, "{notes:?}");
     assert!(!notes.iter().any(|n| n.contains("drawn look") || n == crate::import::ENVELOPE_DRAWN), "{notes:?}");
+}
+
+/// The reader compares images with a Transform or a Warp and envelopes with every artboard they are on,
+/// 2,048 times in all. Past that they are written as their drawn look or their art, with a warning, and
+/// everything written live opens live. Hidden ones are compared with no artboard.
+#[test]
+fn art_past_the_comparisons_with_artboards_is_written_as_it_draws() {
+    use vectorcraft_doc::live::{EnvelopeKind, EnvelopeOptions};
+    type Make = fn(&mut Document) -> Node;
+    let boards = 128;
+    let most = crate::import::MAX_PAGE_COMPARISONS / boards;
+    let count = most + 3;
+    let moved: Make = |doc| warped_photo(doc, vec![fx("distort.transform", serde_json::json!({"moveH": 20.0}))]);
+    // Bent this little, the photo stays on the first artboard.
+    let bent: Make = |doc| warped_photo(doc, vec![fx("warp.arc", serde_json::json!({"bend": 10.0}))]);
+    let envelope: Make = |doc| {
+        let points = [(30.0, 10.0), (50.0, 10.0), (30.0, 30.0), (50.0, 30.0)].map(kurbo::Point::from).to_vec();
+        envelope_node(doc, EnvelopeKind::Mesh { rows: 1, cols: 1, points, handles: vec![] }, 50.0, false, EnvelopeOptions::NEW)
+    };
+    for (what, make, visible, warning) in [
+        ("moved", moved, true, writer::WARPED_IMAGES),
+        ("moved, hidden", moved, false, writer::WARPED_IMAGES),
+        ("bent", bent, true, writer::WARPED_IMAGES),
+        ("envelope", envelope, true, writer::ENVELOPES),
+    ] {
+        let mut doc = Document::new(200.0, 100.0);
+        for i in 1..boards {
+            let rect = Rect::new(0.0, 0.0, 200.0, 100.0 + i as f64);
+            doc.artboards.push(Artboard { id: doc.next_artboard_id(), rect, ..doc.artboards[0].clone() });
+        }
+        // The box of the art is the first artboard's.
+        let below = square(&mut doc, Rect::new(0.0, 0.0, 200.0, 100.0), SKY);
+        put(&mut doc, below);
+        for _ in 0..count {
+            let mut n = make(&mut doc);
+            n.visible = visible;
+            put(&mut doc, n);
+        }
+        let written = if visible { most } else { count };
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert_eq!(out.warnings.iter().any(|w| w == warning), visible, "{what}: {:?}", out.warnings);
+        let text = shown(&out.program);
+        assert_eq!(own_styles(&text) + text.matches("(Adobe Deform Plugin) 1 0 0 XP").count(), written, "{what}");
+        if what == "bent" {
+            continue;
+        }
+        let (back, notes) = crate::ai_alone(&out.program).unwrap();
+        let live = |n: &Node| match n.kind {
+            NodeKind::Image(_) => n.appearance.effects.len() == 1,
+            _ => matches!(n.kind, NodeKind::Envelope { .. }),
+        };
+        assert_eq!(back.layers[0].children().unwrap().iter().filter(|n| live(n)).count(), written, "{what}: {notes:?}");
+        assert!(!notes.iter().any(|n| n.contains("drawn look") || n == crate::import::ENVELOPE_DRAWN), "{what}: {notes:?}");
+    }
 }
 
 /// A document of `envelopes` envelopes, which take one of the reader's checks each, and above them an
@@ -32574,7 +32629,8 @@ fn a_shadowed_image_leaves_room_for_the_panels() {
 
 /// An image with a shadow and an opacity mask keeps all of the mask, and loses the shadow, at an
 /// object limit that has room for the image and its mask but not for the shadow too. Nothing is left
-/// out then, so the image below it keeps its own shadow.
+/// out then, so the image below it keeps its own shadow and there is no warning about the limit, which
+/// comes with room for less than the images and the mask.
 #[test]
 fn a_shadowed_image_without_room_for_its_mask_keeps_the_mask() {
     let masked = |effects: Vec<vectorcraft_doc::Effect>| {
@@ -32590,9 +32646,13 @@ fn a_shadowed_image_without_room_for_its_mask_keeps_the_mask() {
     let doc = masked(vec![drop_shadow()]);
     let (bare, all) = (read(&masked(vec![])), read(&doc));
     assert_eq!(all, bare + 2);
+    // The image below without its shadow leaves two objects more.
+    let short = export_within(&doc, &opts(), bare - 3).unwrap();
+    assert!(short.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "{:?}", short.warnings);
     for max in bare..=all {
         let out = export_within(&doc, &opts(), max).unwrap();
         assert_eq!(out.warnings.iter().any(|w| w == writer::EFFECTS), max < all, "room for {max} of {all}: {:?}", out.warnings);
+        assert!(!out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT), "room for {max} of {all}: {:?}", out.warnings);
         let (back, _) = crate::ai_alone(&out.program).unwrap();
         let [below, n] = back.layers[0].children().unwrap().as_slice() else { panic!("room for {max} of {all}: {:#?}", lines(&back)) };
         assert!(matches!(n.kind, NodeKind::Image(_)), "room for {max} of {all}: {n:?}");

@@ -719,7 +719,7 @@ impl Writer<'_> {
         if !synthetic && (self.copied > 0 || !self.take_own_name(whole)) {
             let names = self.copied_names.saturating_add(whole.len());
             if names > self.max_copied_names {
-                self.warn(OBJECT_LIMIT);
+                self.warn_of_limit();
                 return None;
             }
             self.copied_names = names;
@@ -1059,7 +1059,7 @@ impl Writer<'_> {
         if copies.left_out {
             // The type itself is written, so the copy of art it is in lacks nothing.
             self.uncopied_type.insert(n.id);
-            self.warn(OBJECT_LIMIT);
+            self.warn_of_limit();
         }
         baked
     }
@@ -1121,6 +1121,13 @@ impl Writer<'_> {
         }
         self.made_anchors += anchors;
         true
+    }
+
+    /// The warning about the object limit for what is written another way or without a part at it, and
+    /// isn't counted as left out ([`Writer::left_out`]).
+    pub(super) fn warn_of_limit(&mut self) {
+        self.warn(OBJECT_LIMIT);
+        self.limits_told += 1;
     }
 
     /// Art is left out at a limit, with a warning: that on the anchors of copies (`anchors`), or that

@@ -680,7 +680,7 @@ impl Writer<'_> {
             self.replaced_since(before);
             self.brush_set.lacked_objects |= self.left_out_objects() > before.left_out - before.left_out_anchors;
             if self.left_out_since(before) {
-                self.warn(super::OBJECT_LIMIT);
+                self.warn_of_limit();
             }
             return None;
         }

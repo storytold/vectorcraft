@@ -24387,6 +24387,23 @@ fn a_save_has_one_budget_for_the_effects_it_compares() {
     assert_eq!(live(an_anchor_less(all)), [true, true, false]);
 }
 
+/// Boxes within half a point of each other are one page, and an object takes a comparison for each page
+/// that it is on.
+#[test]
+fn an_object_takes_a_comparison_for_each_page_it_is_on() {
+    use super::envelope::{compared_pages, page_comparisons};
+    let boxes = [
+        Rect::new(0.0, 0.0, 200.0, 100.0),
+        Rect::new(0.25, 0.0, 200.0, 100.5),
+        Rect::new(0.0, 0.0, 200.0, 101.0),
+        Rect::new(300.0, 0.0, 500.0, 100.0),
+    ];
+    let pages = compared_pages(boxes);
+    assert_eq!(pages, [boxes[0], boxes[2], boxes[3]]);
+    let takes = |x0: f64, x1: f64| page_comparisons(&pages, Rect::new(x0, 10.0, x1, 20.0));
+    assert_eq!([takes(20.0, 40.0), takes(320.0, 340.0), takes(20.0, 340.0), takes(230.0, 260.0)], [2, 1, 3, 0]);
+}
+
 /// A save makes no more comparisons with pages than the reader, counting those made for paths and type
 /// that aren't written after them. Type that no page shows needs none.
 #[test]

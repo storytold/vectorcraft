@@ -16,7 +16,7 @@ use vectorcraft_effects::{BakedCopies, with_copied_anchor_limit};
 use super::blends::symbols_shown;
 use super::copies::copied_anchor_limit;
 use super::styles::{StyledMap, bakes_members, candidate, change_id, inline_type, is_type, members, styled_in, with_live_type, with_objects};
-use super::{MAX_NEST, OBJECT_LIMIT, SYMBOL_LIMIT, SYMBOL_SIZE_EFFECTS, SYMBOL_SLICE_EFFECTS, Writer, symbols};
+use super::{MAX_NEST, SYMBOL_LIMIT, SYMBOL_SIZE_EFFECTS, SYMBOL_SLICE_EFFECTS, Writer, symbols};
 use crate::ai_editing::bake_art_keeping_hidden;
 
 /// The type that [`type_back`] put back that may be written with an art style, as it is before baking:
@@ -651,7 +651,7 @@ impl<'a> Writer<'a> {
         let made = if copies.left_out { room.max(copies.anchors) } else { copies.anchors };
         self.made_anchors = self.made_anchors.saturating_add(made).saturating_add(copies.steps_refused);
         if copies.left_out {
-            self.warn(OBJECT_LIMIT);
+            self.warn_of_limit();
         }
         baked?.children()?.first().cloned()
     }

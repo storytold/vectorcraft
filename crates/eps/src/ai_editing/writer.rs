@@ -261,6 +261,8 @@ struct Charges {
     /// The reader's checks left ([`Writer::checks_left`]), and those the definitions written took.
     checks_left: usize,
     kept_checks: usize,
+    /// [`Writer::page_comparisons`], which the art in definitions takes none of.
+    page_comparisons: usize,
     /// The images written without their Warp for lack of a check, and those in the definitions written.
     drawn_warps: usize,
     kept_drawn_warps: usize,
@@ -556,6 +558,8 @@ pub(super) struct Writer<'a> {
     image_left_out: bool,
     /// How many times a definition fell short of a limit ([`Self::shortfall`]).
     shortfalls: usize,
+    /// How many times something was written another way at the object limit ([`Self::warn_of_limit`]).
+    limits_told: usize,
     /// How many times a symbol's art, an instance's or an inline graphic's, was left out for
     /// [`vectorcraft_doc::MAX_SYMBOL_NODES`].
     symbols_left_out: usize,
@@ -930,6 +934,11 @@ pub(super) struct Writer<'a> {
     /// live may take: as many as the reader makes in one file ([`crate::import::ENVELOPE_CHECKS`]), one
     /// or more for an image ([`crate::import::image_checks`]) and one for each of the others.
     checks_left: usize,
+    /// How often the reader compares the envelopes and the images with a Warp or Transforms written live
+    /// with a page they are on, of the [`crate::import::MAX_PAGE_COMPARISONS`] it makes for one file, and
+    /// those pages once one of them is written ([`Self::compared_pages`]).
+    page_comparisons: usize,
+    compared_pages: Option<Arc<[craft_geom::Rect]>>,
     /// The comparisons of paths (with a Warp or an effect on a fill or stroke) and type (with a Warp)
     /// with their drawn looks, once there is one ([`Self::path_reads`], [`Self::warp_reads`]).
     warped_type: Option<crate::import::WarpedTypeSave>,
@@ -1207,6 +1216,8 @@ impl<'a> Writer<'a> {
             copied_brushes: HashMap::new(),
             deform: false,
             checks_left: crate::import::ENVELOPE_CHECKS,
+            page_comparisons: 0,
+            compared_pages: None,
             warped_type: None,
             stroke_bound_pairs: crate::import::MAX_FILE_LOOK_PAIRS,
             effect_work: crate::import::save_work(),
@@ -1258,6 +1269,7 @@ impl<'a> Writer<'a> {
             definition_effects_left_out: 0,
             image_left_out: false,
             shortfalls: 0,
+            limits_told: 0,
             symbols_left_out: 0,
             definition_objects: 0,
             definition_links: 0,
@@ -1421,6 +1433,7 @@ impl<'a> Writer<'a> {
             kept_compared: self.definition_compared,
             checks_left: self.checks_left,
             kept_checks: self.definition_checks,
+            page_comparisons: self.page_comparisons,
             drawn_warps: self.drawn_warps,
             kept_drawn_warps: self.definition_drawn_warps,
             image_shapes: self.image_shapes,
@@ -1611,10 +1624,11 @@ impl<'a> Writer<'a> {
     /// of copies charged since, the mesh patches and piece stops its gradients used, the bytes of swatch
     /// names of its gradient meshes ([`Self::mesh_link_bytes`]), the objects counted as
     /// written with a style, the reader's work comparing the colors of brushed paths
-    /// ([`Self::compare_back`]) and its checks ([`Self::checks_left`], [`Self::copies_left`],
-    /// [`Self::dash_checks_left`]), the room taken by images with Transforms or a Warp
-    /// ([`Self::image_shapes`]), the images they left no room for their effects
-    /// ([`Self::image_effects_short`], [`Self::image_effects_crowded`]), the shaped images with effects
+    /// ([`Self::compare_back`]), its checks ([`Self::checks_left`], [`Self::copies_left`],
+    /// [`Self::dash_checks_left`]) and its comparisons with pages ([`Self::page_comparisons`]), the room
+    /// taken by images with Transforms or a Warp ([`Self::image_shapes`]), the images
+    /// they left no room for their effects ([`Self::image_effects_short`],
+    /// [`Self::image_effects_crowded`]), the shaped images with effects
     /// ([`Self::shaped_effects_written`]), the objects written without their effects
     /// ([`Self::effects_left_out`]) and the document's own meshes ([`Self::own_meshes`]) are given back,
     /// except those of the definitions written since. The spare for mesh swatch names
@@ -1633,6 +1647,7 @@ impl<'a> Writer<'a> {
         self.styles.take_back_uses(c.styled);
         self.compare_back(c);
         self.checks_left = c.checks_left - (self.definition_checks - c.kept_checks);
+        self.page_comparisons = c.page_comparisons;
         self.drawn_warps = c.drawn_warps + (self.definition_drawn_warps - c.kept_drawn_warps);
         self.image_shapes = c.image_shapes.plus(self.definition_image_shapes.less(c.kept_image_shapes));
         if self.drawn_warps == 0 {

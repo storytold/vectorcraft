@@ -23,7 +23,7 @@ use vectorcraft_doc::live::MAX_HOOK_DEPTH;
 use vectorcraft_doc::pattern::MaskScope;
 use vectorcraft_doc::{
     Appearance, AppearanceItem, ColorMode, Document, Effect, FillLayer, GraphicStyle, ImageObject, Knockout, Node, NodeId, NodeKind, PatternDef,
-    StrokeLayer, TextKind, TextObject,
+    StrokeLayer, SymbolBoxes, TextKind, TextObject,
 };
 
 use super::blends::LiveBlend;
@@ -52,7 +52,7 @@ pub(in crate::ai_editing) const OUTLINE_WORK: &str = "paths, compound paths and 
 pub(in crate::ai_editing) const COPY_WORK: &str = "objects other than type and images with a Transform that makes copies are written as their drawn look, without their live effects, in the editing data for other apps once the effects compared with drawn looks have made 8 million points or 32 million lines";
 pub(in crate::ai_editing) const PANEL_DISTORTS: &str = "graphic styles with a Free Distort that bends the whole outline open from the editing data with one that moves each anchor and handle by itself, so they can draw another outline";
 pub(in crate::ai_editing) const TYPE_DISTORTS: &str = "type with a Free Distort that bends the whole outline opens from the editing data with one that moves each anchor and handle by itself, so it can draw another outline";
-pub(in crate::ai_editing) const WARPED_IMAGES: &str = "images with a Warp or a Transform past the 256 checks that envelopes, such images, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp share, images with a Warp that take more than 32 of them (one for each copy under each Warp and Transform), and images left once the effects compared with drawn looks have made 8 million points or 32 million lines, are written as their drawn look, without that Warp or Transform, in the editing data for other apps";
+pub(in crate::ai_editing) const WARPED_IMAGES: &str = "images with a Warp or a Transform past the 256 checks that envelopes, such images, paths with a Warp or an effect on a fill or stroke and objects of type with a Warp share, images with a Warp that take more than 32 of them (one for each copy under each Warp and Transform), images past the 2,048 comparisons with artboards that they and envelopes share, and images left once the effects compared with drawn looks have made 8 million points or 32 million lines, are written as their drawn look, without that Warp or Transform, in the editing data for other apps";
 pub(in crate::ai_editing) const STYLE_LINKS: &str = "links to graphic styles are left out of the editing data for other apps on type written as its outlines, images, knockout shapes, objects in the symbols and patterns of a large canvas whose graphic style has stroke weights or effect sizes, and other objects that aren't written with their graphic style";
 
 /// The objects of a symbol instance written with an art style: its drawn look's group, the instance
@@ -1117,12 +1117,18 @@ fn art_size(n: &Node, depth: usize) -> Option<(usize, usize)> {
     }
 }
 
+/// The box of all that `n` draws, effects included.
+fn drawn_box(n: &Node, symbols: &SymbolBoxes<'_>) -> Option<Rect> {
+    craft_geom::union_opt(n.visual_bounds_with(symbols), vectorcraft_render::effect_bounds(symbols, n))
+}
+
 /// Does the reader find that `orig`, a [`shaped_image`] with style text `text`, draws as its drawn
 /// look, `n` as baking left it, in the data of `doc` ([`crate::import::image_draws_as`])? `parsed`
 /// holds the texts already parsed. What geometry effects make for the comparison is taken from `work`. A
 /// comparison that finds it doesn't, or that needs more than `work` has left, takes its checks
 /// ([`checks_of`]) from `checks_left`; an image that can't be compared, or whose blur draws in another
-/// order ([`crate::import::blurs_follow`]), takes none, as in the reader.
+/// order ([`crate::import::blurs_follow`]), takes none, as in the reader. The reader draws the image
+/// again for each of the `pages` it compares it with.
 fn draws_as_look(
     doc: &Document,
     n: &Node,
@@ -1130,12 +1136,12 @@ fn draws_as_look(
     text: &str,
     parsed: &mut Parsed,
     checks_left: &mut usize,
-    work: &mut vectorcraft_effects::EffectWork,
+    (work, pages): (&mut vectorcraft_effects::EffectWork, usize),
 ) -> ImageLook {
     let ppi = parsed.ppi;
     let read = parsed.get(text).and_then(|st| crate::import::read_parsed_style(st, &[], false, None));
     let Some(read) = read.filter(|read| crate::import::blurs_follow(orig, &read.appearance)) else { return ImageLook::NotCompared };
-    let look = crate::import::image_draws_as(orig, &read.appearance, n, &doc.patterns, &doc.images, ppi, work);
+    let look = crate::import::image_draws_as(orig, &read.appearance, n, &doc.patterns, &doc.images, ppi, (work, pages));
     if matches!(look, ImageLook::Unlike | ImageLook::NoWork) {
         *checks_left = checks_left.saturating_sub(checks_of(orig));
     }
@@ -2692,8 +2698,9 @@ impl Writer<'_> {
         let checks = self.checks_left;
         found = ImageLook::Alike;
         if let Some(t) = text.as_ref().filter(|_| compared) {
+            let pages = self.image_pages(orig);
             let work = work_in(&mut self.warped_type, &mut self.effect_work);
-            found = draws_as_look(doc, n, orig, t, &mut self.styles.parsed, &mut self.checks_left, work);
+            found = draws_as_look(doc, n, orig, t, &mut self.styles.parsed, &mut self.checks_left, (work, pages));
         }
         let Some(text) = text.filter(|_| found == ImageLook::Alike) else {
             // The check that the comparison took stays taken.
@@ -2751,6 +2758,7 @@ impl Writer<'_> {
             self.styles.panel.insert(id, self.styles.known.len());
             self.styles.known.push((g.name.clone(), text));
         }
+        let pages = self.image_pages(orig);
         let Some((name, text)) = self.styles.panel.get(&id).and_then(|i| self.styles.known.get(*i)) else {
             self.styles.wanted.insert(id);
             return None;
@@ -2761,7 +2769,7 @@ impl Writer<'_> {
         }
         if compared {
             let work = work_in(&mut self.warped_type, &mut self.effect_work);
-            *found = draws_as_look(doc, n, orig, text, &mut self.styles.parsed, &mut self.checks_left, work);
+            *found = draws_as_look(doc, n, orig, text, &mut self.styles.parsed, &mut self.checks_left, (work, pages));
         }
         (!compared || *found == ImageLook::Alike).then(|| name.clone())
     }
@@ -3061,7 +3069,7 @@ impl Writer<'_> {
             return false;
         }
         let map_changes = orig.appearance.effects.iter().any(warp_map_changes);
-        if self.checks_left > 0 && !map_changes {
+        if self.checks_left > 0 && !map_changes && self.image_pages_left(orig) {
             return true;
         }
         self.drawn_warps += usize::from(!map_changes);
@@ -3334,19 +3342,20 @@ impl Writer<'_> {
     /// cut to a clipping object takes none. Envelopes in opacity masks, pattern tiles, art cut to a clipping
     /// object and other envelopes' contents are not among them, nor are those the reader opens in another shape, those
     /// of threaded type or type with text wrap options, or those of any type in a symbol's definition:
-    /// they are written as their art ([`super::ENVELOPES`]).
+    /// they are written as their art ([`super::ENVELOPES`]). The boxes of the objects are at the scale of
+    /// the canvas and the pages at full size, which are the same here: a large canvas compares no paths
+    /// or type ([`drawn_on_large_canvas`], [`plain_type_style`]).
     fn warped_type_save(&mut self) -> crate::import::WarpedTypeSave {
         let limit = crate::import::ENVELOPE_CHECKS;
         let doc = self.doc;
+        let pages = self.compared_pages();
         let symbols = doc.symbol_boxes();
-        let drawn = || doc.layers.iter().filter(|l| l.visible).filter_map(|l| l.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b));
-        let art = self.eps_page.or_else(drawn);
-        let reach = |n: &Node| craft_geom::union_opt(n.visual_bounds_with(&symbols), vectorcraft_render::effect_bounds(&symbols, n));
+        let reach = |n: &Node| drawn_box(n, &symbols);
         // An object on the layers that is in a graph written as a graph or in art cut to a clipping object
         // takes no check.
         let mut drawn_alone = HashSet::new();
-        // The objects outside opacity masks. One in a mask or hidden takes a check, but the reader
-        // compares it with no page: its box is on none.
+        // The objects outside opacity masks. One in a mask or hidden takes a check, but its box is on no
+        // page: the reader compares a hidden one with none, and one in a mask after the type.
         let mut outside = HashSet::new();
         if self.styled.values().any(|n| compared_path(n) && warped_path(n) || checked_image(n)) {
             let mut designs = crate::ai_graph::Designs::new(doc);
@@ -3418,9 +3427,65 @@ impl Writer<'_> {
             self.in_symbol = in_symbol;
             others.extend(images.iter().map(|_| None).chain(std::iter::repeat_n(no_page, more(&images))));
         }
-        let mut save = crate::import::WarpedTypeSave::new(doc.artboards.iter().map(|a| a.rect).chain(art), &others, &warped);
+        let mut save = crate::import::WarpedTypeSave::new(pages.iter().copied(), &others, &warped);
         save.work = self.effect_work;
         save
+    }
+
+    /// The reader compares this file's art against the full-size artboards and either the EPS page
+    /// or the full-size bounds of the art ([`crate::import::compared_pages`]).
+    fn compared_pages(&mut self) -> Arc<[Rect]> {
+        if let Some(pages) = &self.compared_pages {
+            return pages.clone();
+        }
+        let doc = self.doc;
+        let symbols = doc.symbol_boxes();
+        let drawn = || doc.layers.iter().filter(|l| l.visible).filter_map(|l| l.visual_bounds_with(&symbols)).reduce(|a, b| a.union(b));
+        let full = Affine::scale(self.canvas_scale);
+        let at_full_size = |rect| full.transform_rect_bbox(rect);
+        let art = self.eps_page.or_else(|| drawn().map(at_full_size));
+        let boxes = doc.artboards.iter().map(|a| at_full_size(a.rect)).chain(art);
+        let pages: Arc<[Rect]> = crate::import::compared_pages(boxes).into();
+        self.compared_pages = Some(pages.clone());
+        pages
+    }
+
+    /// How many comparisons with pages `n`, an envelope or an image written live here, takes of those the
+    /// reader makes for a file ([`Self::page_comparisons`]): one for each page it is on. An object that is
+    /// hidden or in a definition is compared with no page. One in an opacity mask counts as none here: the
+    /// reader compares those that show after the rest of the file, with the comparisons that are left, and
+    /// opens the ones past them as their drawn looks.
+    pub(super) fn page_comparisons_of(&mut self, n: &Node) -> usize {
+        if self.in_definition() || (self.hidden > 0 && !self.at_group()) || !n.visible {
+            return 0;
+        }
+        let Some(reach) = drawn_box(n, &self.doc.symbol_boxes()) else { return 0 };
+        crate::import::page_comparisons(&self.compared_pages(), Affine::scale(self.canvas_scale).transform_rect_bbox(reach))
+    }
+
+    /// [`Self::page_comparisons_of`] for `orig` where it is an image that is compared with pages: one with
+    /// a Warp or Transforms, none of which makes copies. Its opacity mask, shadows, glows, feathers and
+    /// blurs are left out of the comparison ([`crate::import::without_raster_effects`]). An image on the
+    /// `%_` lines of a group is compared with no page.
+    fn image_pages(&mut self, orig: &Node) -> usize {
+        let ap = &orig.appearance;
+        if self.hidden > 0 || !checked_image(orig) || crate::import::transform_copies(ap) > 0 || crate::import::stores_too_many(ap) {
+            return 0;
+        }
+        self.page_comparisons_of(&crate::import::without_raster_effects(orig, ap))
+    }
+
+    /// Does the reader make as many comparisons with pages as `orig`, an image with a Warp or Transforms,
+    /// takes beside the art written so far?
+    fn image_pages_left(&mut self, orig: &Node) -> bool {
+        let pages = self.image_pages(orig);
+        self.pages_left(pages)
+    }
+
+    /// Does the reader make `pages` more comparisons with pages for the file
+    /// ([`Self::page_comparisons`])?
+    pub(super) fn pages_left(&self, pages: usize) -> bool {
+        self.page_comparisons.saturating_add(pages) <= crate::import::MAX_PAGE_COMPARISONS
     }
 
     /// Those of `images` that the reader compares ([`Self::image_compared`]). Once they take all of its
@@ -3608,9 +3673,10 @@ impl Writer<'_> {
     }
 
     /// [`Self::check_left`] for `orig`, a [`shaped_image`] of image object `shown`: the reader's
-    /// checks it takes ([`checks_of`]) are left for it, and the data has room for the objects and the
-    /// images of its drawn look `n` ([`look_size`]), one for each copy a Transform makes or the pieces
-    /// of each ([`warped_copies`]), and for the image itself.
+    /// checks it takes ([`checks_of`]) and its comparisons with pages ([`Self::image_pages`]) are left
+    /// for it, and the data has room for the objects and the images of its drawn look `n`
+    /// ([`look_size`]), one for each copy a Transform makes or the pieces of each ([`warped_copies`]),
+    /// and for the image itself.
     /// Without that room it is written as its drawn look, where what doesn't fit is left out as in
     /// other art. So is one in a graph written as a graph.
     fn shape_check_left(&mut self, n: &Node, orig: &Node, shown: &ImageObject) -> bool {
@@ -3632,7 +3698,7 @@ impl Writer<'_> {
             return false;
         }
         let map_changes = effects.iter().any(warp_map_changes);
-        if self.checks_left >= checks_of(orig) && !map_changes {
+        if self.checks_left >= checks_of(orig) && !map_changes && self.image_pages_left(orig) {
             return true;
         }
         self.drawn_warps += usize::from(!map_changes);
@@ -3648,7 +3714,7 @@ impl Writer<'_> {
     /// effects at any limit.
     fn crowded_member(&mut self, orig: &Node, shown: &ImageObject, crowded: bool) {
         if crowded && self.at_group() && self.style_image_bytes(orig, shown).is_some() {
-            self.warn(super::OBJECT_LIMIT);
+            self.warn_of_limit();
         }
     }
 
@@ -4047,7 +4113,7 @@ impl Writer<'_> {
         let member = self.at_group() && !orig.appearance.effects.is_empty();
         if self.objects >= self.max_objects {
             if member {
-                self.warn(super::OBJECT_LIMIT);
+                self.warn_of_limit();
             }
             return None;
         }
@@ -4063,7 +4129,7 @@ impl Writer<'_> {
             // The warning is for the style that the limit costs it: none is lost where it is written as
             // its art with any room.
             if member || self.instance_with_room(orig, symbol, xf) {
-                self.warn(super::OBJECT_LIMIT);
+                self.warn_of_limit();
             }
             return None;
         }
@@ -4089,7 +4155,7 @@ impl Writer<'_> {
             self.forget_left_out(charges);
             // The instance written without a style prepares its entries again.
             self.instance_entries = None;
-            self.warn(super::OBJECT_LIMIT);
+            self.warn_of_limit();
             return None;
         }
         Some(self.styles.named(style))
@@ -4510,7 +4576,7 @@ impl Writer<'_> {
     /// effects, with the warning, as the tiles of its patterns have no room. The thread's story holds
     /// the frame's text, which its outlines would repeat. No object is left out.
     fn bare_frame(&mut self, orig: &Node) {
-        self.warn(super::OBJECT_LIMIT);
+        self.warn_of_limit();
         self.node(&Node { appearance: Default::default(), ..orig.clone() });
     }
 
@@ -4734,7 +4800,7 @@ impl Writer<'_> {
         let shaped = shaped_image(orig);
         self.image_effects_written |= raster_effects_image(orig);
         self.image_shapes_written |= shaped;
-        let (images, shortfalls) = (self.image_left_out, self.shortfalls);
+        let (images, shortfalls, limits) = (self.image_left_out, self.shortfalls, self.limits_untold());
         self.copies_left = copies_left;
         let start = self.body.len();
         let (state, gs, block_start, block_end) = (self.state, self.gs, self.block_start, self.block_end);
@@ -4909,7 +4975,7 @@ impl Writer<'_> {
             self.on_path_back(groups_on_path, defines);
             // What has no room when it is written without its style is counted then.
             self.replaced_since(charges);
-            self.image_effects_back(orig, charges, images, shortfalls);
+            self.image_effects_back(orig, charges, images, (shortfalls, limits));
             self.cut_on_path(charges);
             if crowded {
                 self.count_short(short_data);
@@ -4978,6 +5044,10 @@ impl Writer<'_> {
             NodeKind::Image(im) => {
                 if self.image(orig, &self.doc.shown_image(orig, im), xy) && (shaped_image(orig) || warped_image(orig)) {
                     self.checks_left = self.checks_left.saturating_sub(checks_of(orig));
+                    // It is on the `%_` lines of its own style here, one level in.
+                    self.hidden -= 1;
+                    self.page_comparisons += self.image_pages(orig);
+                    self.hidden += 1;
                 }
                 return self.payload_bytes.saturating_sub(before);
             }
@@ -5070,19 +5140,33 @@ impl Writer<'_> {
     /// ([`Self::image_effects_short`]) and the objects written without their effects
     /// ([`Self::effects_left_out`]), and the warnings about them go. A definition written since stays,
     /// and has all of its art, but the images and objects in it still count. Not when one fell short,
-    /// which may not be tried again. At `c`, `image_left_out` was whether an image was left out, and
-    /// `shortfalls` how often definitions fell short.
-    fn image_effects_back(&mut self, orig: &Node, c: super::Charges, image_left_out: bool, shortfalls: usize) {
+    /// which may not be tried again. At `c`, `image_left_out` was whether an image was left out,
+    /// `shortfalls` how often definitions fell short, and `limits` what [`Self::limits_untold`] gave.
+    ///
+    /// The object limit's warning goes for an image alone, which loses only its effects and has the
+    /// warning about those. A group or an instance keeps it for the style that the limit costs it, and
+    /// so does a group for a member that is an image.
+    fn image_effects_back(&mut self, orig: &Node, c: super::Charges, image_left_out: bool, (shortfalls, limits): (usize, Option<usize>)) {
         let twice = matches!(orig.kind, NodeKind::Group { .. }) || is_live(orig);
         if !(twice || live_effects_image(orig)) || self.shortfalls != shortfalls {
             return;
         }
         self.forget_left_out(c);
         self.effects_back(c);
+        if !twice && !self.at_group() && limits == Some(self.limits_told) {
+            self.warnings.retain(|w| w != super::OBJECT_LIMIT);
+        }
         if !image_left_out {
             self.image_left_out = false;
             self.warnings.retain(|w| w != super::images::IMAGE_DATA);
         }
+    }
+
+    /// How often something was written another way at the object limit ([`Self::limits_told`]) while
+    /// nothing has given the limit's warning yet, or `None` once something has.
+    fn limits_untold(&self) -> Option<usize> {
+        let told = self.warnings.iter().any(|w| w == super::OBJECT_LIMIT);
+        (!told).then_some(self.limits_told)
     }
 
     /// The images written without their shadows ([`Self::image_effects_short`]) and the objects written
@@ -6330,6 +6414,52 @@ mod tests {
         w.effect_work = before;
         assert!(w.object_style(&at(70.0), &orig).is_some());
         assert!(w.effect_work.anchors() < before.anchors(), "{:?}", w.effect_work);
+        // The reader has four times that and draws the image once more for each page it compares it on.
+        let compare = |work: &mut vectorcraft_effects::EffectWork, pages| {
+            crate::import::image_draws_as(&orig, &orig.appearance, &at(70.0), &doc.patterns, &doc.images, 72.0, (work, pages))
+        };
+        let taken = |pages: usize| {
+            let mut left = before;
+            assert_eq!(compare(&mut left, pages), ImageLook::Alike, "{pages} pages");
+            before.anchors() - left.anchors()
+        };
+        let once = taken(0);
+        assert!(once > 0);
+        assert_eq!([3, 4, 12].map(taken), [1, 2, 4].map(|times| times * once));
+        let mut short = vectorcraft_effects::EffectWork::new(3 * once - 1, 400_000);
+        let mut after_first = short;
+        assert_eq!(compare(&mut after_first, 0), ImageLook::Alike);
+        assert_eq!(compare(&mut short, 12), ImageLook::NoWork);
+        assert_eq!(short, after_first);
+        // The image is compared with the artboard it is on, not with one that only its shadow reaches, and
+        // a hidden one with none.
+        let mut two = doc.clone();
+        let beside = Rect::new(300.0, 0.0, 500.0, 100.0);
+        two.artboards.push(vectorcraft_doc::Artboard { id: two.next_artboard_id(), rect: beside, ..two.artboards[0].clone() });
+        let mut shadowed = orig.clone();
+        let shadow = vectorcraft_effects::new_effect("stylize.dropShadow", &serde_json::json!({"x": 300.0})).unwrap();
+        shadowed.appearance.effects.push(shadow);
+        assert!(drawn_box(&shadowed, &two.symbol_boxes()).unwrap().x1 > beside.x0);
+        let hidden = Node { visible: false, ..orig.clone() };
+        {
+            let mut w = Writer::new(&two, kurbo::Affine::IDENTITY, (0.0, 0.0));
+            assert_eq!([&orig, &shadowed, &hidden].map(|n| w.image_pages(n)), [1, 1, 0]);
+            // Nor is one on `%_` lines, as in the copy of a group with an art style.
+            (w.hidden, w.group_level) = (1, Some((1, w.nest)));
+            assert_eq!((w.at_group(), w.image_pages(&orig)), (true, 0));
+        }
+        // On a large canvas, artboards less than half a point apart there are more than that at full size.
+        let near = Rect::new(0.0, 0.0, 200.0, 100.25);
+        two.artboards[1].rect = near;
+        for (scale, pages) in [(1.0, 1), (10.0, 2)] {
+            let mut w = Writer::new(&two, kurbo::Affine::IDENTITY, (0.0, 0.0));
+            w.canvas_scale = scale;
+            assert_eq!(w.image_pages(&orig), pages, "at 1/{scale}");
+        }
+        let mut w = Writer::new(&two, kurbo::Affine::IDENTITY, (0.0, 0.0));
+        w.canvas_scale = 10.0;
+        w.eps_page = Some(Affine::scale(w.canvas_scale).transform_rect_bbox(near));
+        assert_eq!(w.compared_pages().len(), 2);
         // The Transforms would store 20,100 glows: there is no comparison, and no check is taken.
         let glow = vectorcraft_effects::new_effect("stylize.outerGlow", &serde_json::json!({"radius": 3.0})).unwrap();
         let moved = vectorcraft_effects::new_effect("distort.transform", &serde_json::json!({"moveH": 1.0})).unwrap();

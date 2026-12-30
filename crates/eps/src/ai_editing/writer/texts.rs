@@ -1154,9 +1154,9 @@ fn kerning_past_reader(runs: &[TextRun]) -> bool {
     kern_runs(runs).len() > crate::import::MAX_KERN_RUNS
 }
 
-/// Most tab stops the stories of a text document hold in all, fewer than the reader reads of one
-/// story, so stops take at most a small part of the bytes and values it reads ([`TextDoc::fits`]).
-/// A story past it is written without its stops.
+/// Most tab stops the paragraphs of a text document write in all, so stops take at most a small part of
+/// the bytes and values the reader reads ([`TextDoc::fits`]). A paragraph with the stops of its style
+/// writes none. A story past it is written without its stops.
 pub(in crate::ai_editing) const MAX_DOC_TABS: usize = 1 << 17;
 
 /// Hyphenation options `h` as the reader's `Texts::para` reads keys 10 to 15 back, at `scale`
@@ -1284,25 +1284,35 @@ fn tab_entry(tabs: &[TabStop], scale: f64) -> (u32, V) {
     (30, dict(vec![(0, V::List(tabs.iter().map(stop).collect()))]))
 }
 
-/// The tab stops ([`held_tabs`]) of each paragraph style type `t` stores ([`stored_paras`]), and how
-/// many stops its paragraphs have in all. `None` when they are more than `room`: the styles after the
-/// one that passes it are not looked at.
-fn story_tabs(t: &TextObject, scale: f64, room: usize) -> Option<(Vec<Vec<TabStop>>, usize)> {
+/// The tab stops of a stored paragraph style as [`ParaSheets::run`] takes them: `None` where its sheet
+/// gives them ([`ParaSheets::writes_tabs`]).
+type RunTabs = Option<Vec<TabStop>>;
+
+/// Returns the tab stops for each stored paragraph style, the number of stops the paragraphs
+/// write, and whether the total including inherited stops exceeds [`crate::import::MAX_STORY_TABS`].
+/// Returns `None` if the stops the paragraphs write exceed `room`.
+fn story_tabs(t: &TextObject, sheets: &ParaSheets, scale: f64, room: usize) -> Option<(Vec<RunTabs>, usize, bool)> {
     let stored = stored_paras(t);
     // The paragraphs in the last style stored.
     let last = t.paragraph_count() - (stored.len() - 1);
-    let mut count = 0usize;
+    let (mut written, mut read) = (0usize, 0usize);
     let mut held = vec![];
     for (i, p) in stored.iter().enumerate() {
         let tabs = held_tabs(&p.tabs, scale);
         let paragraphs = if i + 1 == stored.len() { last } else { 1 };
-        count = count.saturating_add(tabs.len().saturating_mul(paragraphs));
-        if count > room {
+        let stops = tabs.len().saturating_mul(paragraphs);
+        read = read.saturating_add(stops);
+        let writes = sheets.writes_tabs(p, &tabs, scale);
+        if writes {
+            written = written.saturating_add(stops);
+        }
+        if written > room {
             return None;
         }
-        held.push(tabs);
+        // A paragraph without stops still clears those of its sheet.
+        held.push((writes || tabs.is_empty()).then_some(tabs));
     }
-    Some((held, count))
+    Some((held, written, read > crate::import::MAX_STORY_TABS))
 }
 
 /// Paragraph attributes `p` as the text document holds them at `scale`, in the paragraph style
@@ -1836,9 +1846,9 @@ pub(in crate::ai_editing) struct TextDoc {
     /// ([`crate::import::type_paint_limit`]), each run's counted: type taken out again gives its own
     /// back ([`Self::take_back`]).
     pub(super) paint_bytes: usize,
-    /// A thread written since the last [`Self::take_lost`] has attributes the text document leaves
-    /// out ([`loses`], in any of its frames), or a story its tab stops ([`MAX_DOC_TABS`]) or its
-    /// options ([`without_options`]).
+    /// Since the last [`Self::take_lost`], the writer omitted frame attributes ([`loses`]), story
+    /// tab stops ([`MAX_DOC_TABS`]), or story options ([`without_options`]), or wrote a story with
+    /// more tab stops than the reader keeps ([`crate::import::MAX_STORY_TABS`]).
     lost: bool,
     /// The tab stops of the stories written.
     tab_stops: usize,
@@ -2374,12 +2384,13 @@ impl TextDoc {
             let sheet = self.para_sheets.place(t.para_at(0));
             char_runs.push((self.char_sheets.run(style.style_name.as_deref(), features, sheet), 1));
         }
-        // A story whose stops the document has no room for ([`MAX_DOC_TABS`]) is written without any:
-        // its paragraphs with stops have those of their styles. A bare one leaves out its own below, and
-        // counts none.
+        // Omit paragraph tab stops if they exceed the remaining document budget. Report stops past
+        // the reader's story limit even when they fit in the document. Bare stories omit and count
+        // no paragraph tab stops.
         let counted = if bare { 0 } else { self.tab_stops };
-        let tabs = story_tabs(t, scale, MAX_DOC_TABS.saturating_sub(counted)).map(|(tabs, stops)| {
+        let tabs = story_tabs(t, &self.para_sheets, scale, MAX_DOC_TABS.saturating_sub(counted)).map(|(tabs, stops, past_reader)| {
             self.tab_stops += if bare { 0 } else { stops };
+            self.lost |= past_reader;
             tabs
         });
         self.lost |= tabs.is_none();
@@ -2391,7 +2402,7 @@ impl TextDoc {
             dict(vec![(0, dict(vec![(0, dict(sheet))])), (1, V::Int(n as i64))])
         };
         let para_run = |(i, p): (usize, &str)| {
-            let tabs = tabs.as_ref().map(|tabs| tabs.get(i).or(tabs.last()).map(Vec::as_slice).unwrap_or_default());
+            let tabs = tabs.as_ref().and_then(|tabs| tabs.get(i).or(tabs.last())?.as_deref());
             let (features, sheet) = self.para_sheets.run(t.para_at(i), tabs, scale);
             run((5, features), (6, sheet), p.chars().count())
         };
@@ -3421,6 +3432,38 @@ mod tests {
         let styles = (0..own.paragraph_count()).map(|i| ParaStyle { tabs: stops(MAX_TABS), space_after: i as f64, ..ParaStyle::default() });
         own.set_paragraph_styles(styles.collect());
         assert_eq!(written(&own), (true, 0, MAX_DOC_TABS / MAX_TABS + 1));
+    }
+
+    /// Inherited stops count toward the reader's story limit. The first paragraph's own stops are
+    /// written and counted toward the document budget even when the story exceeds the reader's limit.
+    #[test]
+    fn stops_of_a_paragraph_style_count_only_toward_what_the_reader_takes_of_a_story() {
+        let stops = |n: usize| -> Vec<TabStop> {
+            (0..n).map(|i| TabStop { position: i as f64 + 1.0, align: TabAlign::Left, leader: String::new(), align_on: '.' }).collect()
+        };
+        let styled = |n: usize| ParaStyle { style_name: Some("Body".into()), tabs: stops(n), ..ParaStyle::default() };
+        let (in_style, own) = (100, 3);
+        let mut doc = Document::new(400.0, 200.0);
+        let attrs = serde_json::json!({"tabs": stops(in_style)});
+        doc.para_styles = vec![TextStyleDef::new("Body", attrs.as_object().unwrap().clone())].into();
+        // Whether any stops are lost and how many stops count toward the document budget.
+        let written = |paragraphs: usize| {
+            let mut t = TextObject::point(Point::ZERO, &vec!["a"; paragraphs].join("\n"), CharStyle::default());
+            let mut paras = vec![styled(in_style); paragraphs];
+            paras[0] = styled(own);
+            t.set_paragraph_styles(paras);
+            let mut w = TextDoc::for_document(&doc);
+            w.set_para_styles(&doc, 1.0);
+            w.set_char_styles(&doc);
+            assert_eq!(w.add(&t, Affine::IDENTITY), Some(0), "{paragraphs}");
+            assert_eq!(story_text(&w, 0).matches(" /30 ").count(), 1, "{paragraphs}");
+            (w.take_lost(), w.tab_stops)
+        };
+        let past_document = MAX_DOC_TABS / in_style + 2;
+        assert_eq!(written(past_document), (false, own));
+        let past_reader = crate::import::MAX_STORY_TABS / in_style + 2;
+        assert_eq!(written(past_reader), (true, own));
+        assert_eq!(written(past_reader - 2), (false, own));
     }
 
     /// A story the text document has no room for with its kerning, language, tab stops, hyphenation

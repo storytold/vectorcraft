@@ -75,6 +75,7 @@ pub use envelope::{
     CopyChecks, GridPoint as EnvelopeGridPoint, KEEP_STROKE_WEIGHT_KEY, MAX_CHECKED, PLUGIN as DEFORM_PLUGIN, WARPED_TYPE_DRAWN, WarpedTypeSave,
     copies as transform_copies, last_copy_shows, outline as envelope_outline, replaceable, upright as envelope_upright, warps,
 };
+pub use envelope::{MAX_PAGE_COMPARISONS, compared_pages, page_comparisons};
 pub(crate) use envelope::{MAX_SOLID as ENVELOPE_MAX_SOLID, fitted_any};
 #[cfg(any(test, feature = "work-count"))]
 pub use envelope::{OPEN_WORK_LIMIT, SAVE_WORK_LIMIT};
@@ -82,7 +83,7 @@ pub use envelope::{PathShares, aligns_dashes, bends_path, dashed_path_opens_live
 #[cfg(test)]
 pub(crate) use frames::TEXT_FRAME_SCANS;
 pub(crate) use frames::text_frames;
-pub use image_look::{ImageLook, blurs_follow, checks_needed as image_checks, image_draws_as, stores_too_many};
+pub use image_look::{ImageLook, blurs_follow, checks_needed as image_checks, image_draws_as, stores_too_many, without_raster_effects};
 pub use mesh::{MAX_LINK_BYTES as MAX_MESH_LINK_BYTES, MAX_SIDE as MAX_MESH_SIDE, links_swatch as mesh_links_swatch, mesh_reads};
 pub(crate) use obj::SWATCH_NAMES_SHORTENED;
 pub use obj::{NameEncoding, Names, short_swatch_name};
