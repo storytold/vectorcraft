@@ -4241,7 +4241,12 @@ different from its page, opens as its page: an EPS, or a `.ai` file in the legac
 on the file's own layers when they can be read, the box of their art has the page's size, and at least three quarters of
 the page's objects lie on objects of those layers; layers that the page doesn't draw then come in empty. Otherwise the art
 is on a layer above the file's own layers, which come in empty (left out when they can't be read). Any other `.ai` file opens
-from its PDF content (where plain groups open ungrouped). A warning says why the layers weren't used. Where only
+from its PDF content (where plain groups open ungrouped). When a file with several artboards has that content on layers
+named for its pages, or has a layer several times, it goes on the file's own layers if the editing data's layers can be read,
+its artboards match the pages in count and size, every shown layer in the PDF part has default settings and no hidden
+sublayer, the art of at least one page matches, and the file is within the import's limits on matching and nesting.
+Otherwise the PDF part keeps its layers as they are. When matching succeeds, unmatched pages get layers of their own.
+A warning says why the layers weren't used. Where only
 some objects look different, the import first tries to replace each of them with the page's art in its place. When the
 layers then look like the page, the file opens with its layers, and a warning counts the replaced objects on each layer.
 Where the editing data doesn't say which objects are hidden, an object that the page leaves out stays live and shown

@@ -8,8 +8,8 @@ use vectorcraft_doc::{Document, LayerColor, Node, NodeKind, PatternDef, Unit};
 
 use crate::import::import;
 use crate::import::native::{
-    EPS_LEFT_EMPTY, FROM_PDF_PART, HOLD_EPS_ART, HOLD_PAGE_ART, LAYERS_UNREAD, PAGE_TYPE_ALONE, PAGE_TYPE_AS_OUTLINES, SHOWN_ART_LEFT_OUT,
-    SYMBOL_TYPE_UNREAD, SYMBOLS_LEFT_OUT,
+    EPS_LEFT_EMPTY, FROM_PDF_PART, HOLD_EPS_ART, HOLD_PAGE_ART, LAYERS_UNREAD, PAGE_TYPE_ALONE, PAGE_TYPE_AS_OUTLINES, PAGES_APART,
+    SHOWN_ART_LEFT_OUT, SYMBOL_TYPE_UNREAD, SYMBOLS_LEFT_OUT,
 };
 
 /// `data` as ASCII85, up to the `~>`.
@@ -17600,6 +17600,194 @@ fn a_page_that_isnt_the_layers_art_keeps_its_own_layer() {
         assert_eq!(names(&doc), [name], "{notes:?}");
         assert_eq!(doc.layers, page.layers);
         assert!(notes.iter().any(|n| n.starts_with(LAYERS_UNREAD) && n.ends_with(FROM_PDF_PART)), "{notes:?}");
+    }
+}
+
+/// The editing data of two artboards with three layers. `Cover` has a square on the first one, `Unit 1` is
+/// hidden, and `Unit 2` is locked and has a square on the first and a 60-point one on the second, which
+/// [`page_layers`] paints in another color, so the file comes in as its PDF part.
+fn units_over_two_boards() -> String {
+    let big = "0 0 1 0 k\n20 -130 m\n80 -130 L\n80 -70 L\n20 -70 L\nf";
+    let layers = [
+        layer("Cover", true, &square(10, 10)),
+        layer("Unit 1", false, &square(80, 80)),
+        locked_layer("Unit 2", &format!("{}\n{big}", square(50, 10))),
+    ];
+    native(&(TWO_BOARDS.to_string() + &layers.concat()))
+}
+
+/// A PDF part of two pages with `layers`: the name of each, whether it shows, and its black boxes.
+fn page_layers(layers: &[(&str, bool, &[craft_geom::Rect])]) -> Document {
+    let mut page = two_pages(None);
+    let paint = vectorcraft_color::Paint::solid(vectorcraft_color::Color::cmyk(0.0, 0.0, 0.0, 1.0));
+    let made = layers.iter().map(|(name, visible, boxes)| {
+        let mut layer = Node::layer(page.alloc_id(), name, LayerColor::Preset(0));
+        (layer.visible, *layer.children_mut().unwrap()) = (
+            *visible,
+            boxes
+                .iter()
+                .map(|r| {
+                    let item = vectorcraft_doc::AppearanceItem::Fill(vectorcraft_doc::FillLayer::new(paint.clone()));
+                    let look = vectorcraft_doc::Appearance { items: vec![item], ..Default::default() };
+                    Arc::new(Node::path(page.alloc_id(), craft_geom::shapes::rectangle(*r), look))
+                })
+                .collect(),
+        );
+        Arc::new(layer)
+    });
+    let made = made.collect();
+    page.layers = made;
+    page
+}
+
+/// How each layer of `d` comes in: its name, whether it shows, whether it is locked, and how much it holds.
+fn layer_states(d: &Document) -> Vec<(&str, bool, bool, usize)> {
+    d.layers.iter().map(|l| (l.name.as_deref().unwrap_or_default(), l.visible, l.locked, l.children().map_or(0, Vec::len))).collect()
+}
+
+/// The boxes [`units_over_two_boards`] has on the two pages, in the row the PDF part has them in: that of
+/// `Cover`, and the two of `Unit 2`.
+const UNIT_BOXES: [craft_geom::Rect; 3] =
+    [craft_geom::Rect::new(10.0, 86.0, 14.0, 90.0), craft_geom::Rect::new(50.0, 86.0, 54.0, 90.0), craft_geom::Rect::new(140.0, 20.0, 200.0, 80.0)];
+
+/// #951: a `.ai` of several artboards with a hidden layer whose layers aren't used comes in on the layers of
+/// its editing data, not on a layer for each page or for each page of a layer.
+#[test]
+fn the_art_of_several_pages_goes_on_the_layers_of_the_editing_data() {
+    let [cover, small, big] = UNIT_BOXES;
+    let hidden = craft_geom::Rect::new(80.0, 16.0, 84.0, 20.0);
+    let by_page = page_layers(&[("Page 1", true, &[cover, small]), ("Page 2", true, &[big])]);
+    let copies = page_layers(&[
+        ("Cover", true, &[cover]),
+        ("Unit 1", false, &[hidden]),
+        ("Unit 2", true, &[small]),
+        ("Cover", true, &[]),
+        ("Unit 1", false, &[hidden + craft_geom::Vec2::new(120.0, 0.0)]),
+        ("Unit 2", true, &[big]),
+    ]);
+    for (page, in_hidden) in [(by_page, 0), (copies, 2)] {
+        let (doc, notes, read) = crate::layered_ai(&private(&units_over_two_boards()), page.clone(), vec![], false, false, 1.0).unwrap();
+        assert!(!read, "{notes:?}");
+        assert_eq!(layer_states(&doc), [("Cover", true, false, 1), ("Unit 1", false, false, in_hidden), ("Unit 2", true, true, 2)], "{notes:?}");
+        let note = notes.iter().find(|n| n.starts_with(LAYERS_UNREAD) && n.contains(HOLD_PAGE_ART)).unwrap();
+        assert_eq!(note.contains("come in empty"), in_hidden == 0, "{note}");
+        for (now, before) in doc.artboards.iter().zip(&page.artboards) {
+            let drawn = |d: &Document, rect| vectorcraft_render::Renderer::new().render_region(d, rect, 1.0, false).pixels;
+            assert!(drawn(&doc, now.rect) == drawn(&page, before.rect), "the page looks the same");
+        }
+        let mut ids = vec![];
+        doc.walk(|n| ids.push(n.id));
+        let count = ids.len();
+        ids.sort();
+        ids.dedup();
+        assert_eq!(ids.len(), count, "no id is used twice");
+    }
+}
+
+/// A page whose art the layers don't have keeps a layer of its own, over the layers with the other page's
+/// art. Pages that already are on the file's layers stay on them.
+#[test]
+fn a_page_of_several_that_isnt_the_layers_art_keeps_its_own_layer() {
+    let [cover, small, big] = UNIT_BOXES;
+    let open = |page: Document| crate::layered_ai(&private(&units_over_two_boards()), page, vec![], false, false, 1.0).unwrap();
+    let other = craft_geom::Rect::new(125.0, 5.0, 215.0, 95.0);
+    let page = page_layers(&[("Page 1", true, &[cover, small]), ("Page 2", true, &[other])]);
+    let (doc, mut notes, read) = open(page.clone());
+    assert!(!read, "{notes:?}");
+    let expected = [("Cover", true, false, 1), ("Unit 1", false, false, 0), ("Unit 2", true, true, 1), ("Page 2", true, false, 1)];
+    assert_eq!(layer_states(&doc), expected, "{notes:?}");
+    let apart = |notes: &[String]| notes.iter().filter(|n| *n == PAGES_APART).count();
+    assert_eq!(apart(&notes), 1, "{notes:?}");
+
+    // The PDF part imported once more goes back on them, with the notes of that import.
+    let put_back = |mut page: Document, notes: &mut Vec<String>| {
+        crate::put_back_on_layers(|| Some(units_over_two_boards().into_bytes()), &mut page, notes, 1.0, Default::default());
+        page
+    };
+    let artboards = |doc: &Document| doc.artboards.iter().map(|board| (board.name.clone(), board.rect)).collect::<Vec<_>>();
+    let retried = put_back(page, &mut notes);
+    assert_eq!(layer_states(&retried), expected, "{notes:?}");
+    assert_eq!(artboards(&retried), artboards(&doc));
+    assert_eq!(apart(&notes), 1, "{notes:?}");
+    let whole = put_back(page_layers(&[("Page 1", true, &[cover, small]), ("Page 2", true, &[big])]), &mut notes);
+    assert_eq!(layer_states(&whole), [("Cover", true, false, 1), ("Unit 1", false, false, 0), ("Unit 2", true, true, 2)], "{notes:?}");
+    assert_eq!(artboards(&whole), artboards(&doc));
+    assert_eq!(apart(&notes), 0, "{notes:?}");
+
+    let (doc, notes, read) = open(page_layers(&[("Cover", true, &[cover]), ("Unit 1", false, &[]), ("Unit 2", true, &[small, big])]));
+    assert!(!read, "{notes:?}");
+    assert_eq!(layer_states(&doc), [("Cover", true, false, 1), ("Unit 1", false, false, 0), ("Unit 2", true, true, 2)], "{notes:?}");
+    assert!(notes.iter().any(|n| n.starts_with(LAYERS_UNREAD) && n.ends_with(FROM_PDF_PART)), "{notes:?}");
+}
+
+fn assert_kept_pdf_layers(doc: &Document, page: &Document, notes: &[String]) {
+    assert_eq!(layer_states(doc), layer_states(page), "{notes:?}");
+    assert!(notes.iter().any(|n| n.starts_with(LAYERS_UNREAD) && n.ends_with(FROM_PDF_PART)), "{notes:?}");
+    assert!(!notes.iter().any(|n| n == PAGES_APART), "{notes:?}");
+}
+
+/// A different page count or size keeps the PDF layers.
+#[test]
+fn pages_that_arent_the_artboards_keep_their_pdf_layers() {
+    let [cover, small, big] = UNIT_BOXES;
+    let mut resized = page_layers(&[("Page 1", true, &[cover, small]), ("Page 2", true, &[big])]);
+    let mut three = resized.clone();
+    let mut third = three.artboards[1].clone();
+    (third.id, third.rect) = (3, craft_geom::Rect::new(240.0, 0.0, 340.0, 100.0));
+    three.artboards.push(third);
+    resized.artboards[1].rect.x1 += 20.0;
+
+    for page in [three, resized] {
+        let (doc, notes, read) = crate::layered_ai(&private(&units_over_two_boards()), page.clone(), vec![], false, false, 1.0).unwrap();
+        assert!(!read, "{notes:?}");
+        assert_kept_pdf_layers(&doc, &page, &notes);
+    }
+}
+
+/// A clip or a hidden sublayer on a drawn layer keeps the PDF layers.
+#[test]
+fn pages_with_a_clip_or_hidden_sublayer_keep_their_pdf_layers() {
+    let [cover, small, big] = UNIT_BOXES;
+    let mut nested = page_layers(&[("Page 1", true, &[cover, small]), ("Page 2", true, &[big])]);
+    let mut clipped = nested.clone();
+    let NodeKind::Layer { clip, .. } = &mut Arc::make_mut(&mut clipped.layers[0]).kind else { panic!("a layer") };
+    *clip = true;
+
+    let mut hidden = Node::layer(nested.alloc_id(), "Hidden", LayerColor::Preset(0));
+    hidden.visible = false;
+    let children = Arc::make_mut(&mut nested.layers[0]).children_mut().unwrap();
+    hidden.children_mut().unwrap().push(children.pop().unwrap());
+    children.push(Arc::new(hidden));
+
+    for page in [clipped, nested] {
+        let (doc, notes, read) = crate::layered_ai(&private(&units_over_two_boards()), page.clone(), vec![], false, false, 1.0).unwrap();
+        assert!(!read, "{notes:?}");
+        assert_kept_pdf_layers(&doc, &page, &notes);
+    }
+}
+
+/// With no matching page, the first import and the retry both keep the PDF layers.
+#[test]
+fn when_no_page_matches_the_pdf_layers_stay() {
+    let [cover, small, _] = UNIT_BOXES;
+    let other = craft_geom::Rect::new(5.0, 5.0, 9.0, 9.0);
+    let second = other + craft_geom::Vec2::new(120.0, 0.0);
+    let unmatched = page_layers(&[("Page 1", true, &[other]), ("Page 2", true, &[second])]);
+    let partial = page_layers(&[("Page 1", true, &[cover, small]), ("Page 2", true, &[second])]);
+    let open = |page| crate::layered_ai(&private(&units_over_two_boards()), page, vec![], false, false, 1.0).unwrap();
+    let (first, notes, read) = open(unmatched.clone());
+    assert!(!read, "{notes:?}");
+    assert_kept_pdf_layers(&first, &unmatched, &notes);
+
+    let (_, partial_notes, _) = open(partial.clone());
+    assert!(partial_notes.iter().any(|n| n == PAGES_APART), "{partial_notes:?}");
+    for (page, data) in [(partial, None), (unmatched, Some(units_over_two_boards().into_bytes()))] {
+        let expected = if data.is_some() { &first } else { &page };
+        let mut doc = page.clone();
+        let mut notes = partial_notes.clone();
+        crate::put_back_on_layers(|| data, &mut doc, &mut notes, 1.0, Default::default());
+        assert_kept_pdf_layers(&doc, &page, &notes);
+        assert!(doc.artboards.iter().map(|a| (&a.name, a.rect)).eq(expected.artboards.iter().map(|a| (&a.name, a.rect))), "{notes:?}");
     }
 }
 
