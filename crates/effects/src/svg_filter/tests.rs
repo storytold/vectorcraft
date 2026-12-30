@@ -1777,6 +1777,19 @@ fn values_svg_1_1_lacks_are_written_as_resvg_draws_them() {
 }
 
 #[test]
+fn a_region_is_written_into_one_filter_element() {
+    let region = Rect::new(1.0, 2.0, 4.0, 6.5);
+    let xml = with_user_region(r#"<filter id="f" x="-10%" width="120%"><feFlood/></filter>"#, region).unwrap();
+    let doc = roxmltree::Document::parse(&xml).unwrap();
+    let written = ["id", "filterUnits", "x", "y", "width", "height"].map(|name| doc.root_element().attribute(name).unwrap());
+    assert_eq!(written, ["f", "userSpaceOnUse", "1", "2", "3", "4.5"]);
+    for xml in ["<filter", "<rect/>", "<filter/><filter/>"] {
+        assert_eq!(with_user_region(xml, region), None, "{xml}");
+    }
+    assert_eq!(with_user_region("<filter/>", Rect::new(0.0, 0.0, f64::INFINITY, 1.0)), None);
+}
+
+#[test]
 fn base64_pads_as_rfc_4648_does() {
     assert_eq!(base64(b""), "");
     assert_eq!(base64(b"f"), "Zg==");
