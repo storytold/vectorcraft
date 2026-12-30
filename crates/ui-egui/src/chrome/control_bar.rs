@@ -129,7 +129,7 @@ pub fn anchor_buttons(app: &mut VectorcraftApp, ui: &mut Ui, controls: AnchorCon
         (
             tl!("Anchors:"),
             &[
-                ("pen-tool-delete", tl!("Remove Anchor Points"), "path.removeAnchors", None),
+                ("dc-pen-delete", tl!("Remove Anchor Points"), "path.removeAnchors", None),
                 ("dc-join", tl!("Connect Selected End Points"), "path.join", None),
                 ("scissors", tl!("Cut Path at Selected Anchor Points"), "path.cutAtAnchors", None),
             ],
@@ -529,7 +529,7 @@ fn isolation_action(app: &VectorcraftApp) -> Option<(&'static str, &'static str,
     let [one] = st.selection.objects[..] else { return None };
     let isolates =
         st.doc.node(one).is_some_and(|n| vectorcraft_tools::select::isolates(&n.kind)) && vectorcraft_doc::live::envelope_of(&st.doc, one).is_none();
-    isolates.then_some(("square-dashed", tl!("Isolate Selected Object"), "object.isolate"))
+    isolates.then_some(("dc-isolate", tl!("Isolate Selected Object"), "object.isolate"))
 }
 
 /// The Control bar's isolation button ([`isolation_action`]).
@@ -813,7 +813,7 @@ fn group_label(group: &str) -> &'static str {
         "graphicStyle" => tl!("Graphic Style"),
         "character" => tl!("Character"),
         "paragraph" => tl!("Paragraph"),
-        "verticalAlignment" => tl!("Vertical Alignment"),
+        "verticalAlignment" => tl!("Vertical Text Alignment"),
         "alignDistribute" => tl!("Align and Distribute"),
         "transform" => tl!("Transform"),
         "artboardOptions" => tl!("Artboard Options"),
