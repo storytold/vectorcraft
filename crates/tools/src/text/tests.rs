@@ -900,37 +900,49 @@ fn an_overset_caret_hides_at_the_offset_after_a_soft_return() {
 /// #16833: a soft-return boundary remains visible when the story has another frame.
 #[test]
 fn the_caret_after_a_soft_return_stays_visible_before_the_next_frame() {
-    let text = "Visible\u{2028}";
-    let (mut d, id, mut tool) = one_line_area(text);
-    let laid = vectorcraft_text::layout(FontDb::global(), text_mut(&mut d, id));
-    let after = text.len();
-    assert!(laid.overflow, "setup: the soft-return continuation does not fit");
-    assert_eq!(laid.lines.len(), 1);
-    assert_eq!(laid.lines[0].end, after);
+    for text in ["Visible\u{2028}", "Visible\u{2028}\n"] {
+        let (mut d, id, mut tool) = editing(text);
+        let t = text_mut(&mut d, id);
+        t.xf = craft_geom::Affine::IDENTITY;
+        t.kind = area_kind(200.0, 500.0);
+        let full = vectorcraft_text::layout(FontDb::global(), t);
+        assert!(full.lines.len() >= 2, "setup: the soft-return continuation fits in the tall frame");
+        let bottom = |i: usize| full.lines[i].baseline + full.lines[i].descent;
+        t.kind = area_kind(200.0, (bottom(0) + bottom(1)) * 0.5);
+        let laid = vectorcraft_text::layout(FontDb::global(), t);
+        let after = "Visible\u{2028}".len();
+        assert!(laid.overflow, "setup: the soft-return continuation does not fit");
+        assert_eq!(laid.lines.len(), 1);
+        assert_eq!(laid.lines[0].end, after);
 
-    let (sel, p) = (Selection::default(), paint());
-    {
+        let (sel, p) = (Selection::default(), paint());
+        {
+            let c = cx(&d, &sel, &p);
+            tool.start_editing(id, after);
+            assert!(!shows_text_caret(&tool, &c), "the last frame has no visible continuation");
+            tool.start_editing(id, text.len());
+            assert!(!shows_text_caret(&tool, &c), "the end of the overflowing last frame is hidden");
+        }
+
+        let layer = d.layers[0].id;
+        let next = d.alloc_id();
+        let mut t = TextObject::point(Point::new(300.0, 100.0), "Next", CharStyle { size: 20.0, ..Default::default() });
+        t.kind = area_kind(200.0, 500.0);
+        d.insert(Some(layer), 0, Node::new(next, NodeKind::Text(Box::new(t)))).unwrap();
+        d.text_threads.push(vec![id, next]);
+        assert_eq!(d.story_of(id), vec![id, next]);
         let c = cx(&d, &sel, &p);
-        tool.start_editing(id, after);
-        assert!(!shows_text_caret(&tool, &c), "the last frame has no visible continuation");
+        tool.start_editing(id, "Visible".len() - 1);
+        tool.key(&c, ToolKey::End, Mods::default());
+        assert_eq!(tool.sel(), ("Visible".len(), "Visible".len()), "End stays before the soft return");
+        assert!(shows_text_caret(&tool, &c));
+        tool.start_editing(id, "Visible".len());
+        tool.key(&c, ToolKey::Right, Mods::default());
+        assert_eq!(tool.sel(), (after, after));
+        assert!(shows_text_caret(&tool, &c), "the boundary before a following frame remains visible");
+        tool.start_editing(id, text.len());
+        assert!(shows_text_caret(&tool, &c), "the end of a non-last frame remains visible");
     }
-
-    let layer = d.layers[0].id;
-    let next = d.alloc_id();
-    let mut t = TextObject::point(Point::new(300.0, 100.0), "Overset", CharStyle { size: 20.0, ..Default::default() });
-    t.kind = area_kind(200.0, 500.0);
-    d.insert(Some(layer), 0, Node::new(next, NodeKind::Text(Box::new(t)))).unwrap();
-    d.text_threads.push(vec![id, next]);
-    assert_eq!(d.story_of(id), vec![id, next]);
-    let c = cx(&d, &sel, &p);
-    tool.start_editing(id, "Visible".len() - 1);
-    tool.key(&c, ToolKey::End, Mods::default());
-    assert_eq!(tool.sel(), ("Visible".len(), "Visible".len()), "End stays before the soft return");
-    assert!(shows_text_caret(&tool, &c));
-    tool.start_editing(id, "Visible".len());
-    tool.key(&c, ToolKey::Right, Mods::default());
-    assert_eq!(tool.sel(), (after, after));
-    assert!(shows_text_caret(&tool, &c), "the boundary before a following frame remains visible");
 }
 
 /// #16833: a visible empty continuation line has a caret, even if a later paragraph is overset.
