@@ -3570,7 +3570,7 @@ fn with_raised_ids(n: &Node, left: &mut usize) -> Option<Node> {
 
 /// Whether `n` itself has a geometry effect that [`Drawn::own_art`] applies, its own or one of its
 /// fill's or stroke's (a group, layer or type: also a Pathfinder effect).
-fn reshapes(n: &Node) -> bool {
+pub(crate) fn reshapes(n: &Node) -> bool {
     match &n.kind {
         NodeKind::Group { .. } | NodeKind::Layer { .. } => {
             has_pathfinder(n) || !geometry_effects(n).is_empty() || n.appearance.items.iter().any(|i| draws(i) && has_geometry(i.effects()))

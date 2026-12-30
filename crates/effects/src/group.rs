@@ -5084,6 +5084,47 @@ pub(crate) fn members_as_drawn(doc: Option<&Document>, n: &mut Node) {
     n.extras_mut().measured_as = Some(measured_members_as_drawn(doc, &whole));
 }
 
+/// `n` for a measurement of what it draws, with the clipping path of each group and layer that clips
+/// reshaped by the geometry effects in it ([`crate::clip::with_clip_effects_applied_while`]) and with the
+/// art that `type_art` gives for type in place of that type, at every depth of its visible groups, layers
+/// and Intertwine groups. The members of one that clips, which its clipping path bounds, stay as they are,
+/// and so do those of one with a geometry or Pathfinder effect of its own, which [`evaluate_container`]
+/// draws. `type_art` is also told whether a group or layer around the type paints it with fills or strokes
+/// of its own, and `painted` tells the same of `n`. The limits of [`members_as_drawn`] on the depth and
+/// the number of members apply: what is past them stays as it is. `None` when nothing is replaced.
+pub(crate) fn with_clips_and_type_drawn(n: &Node, painted: bool, type_art: &dyn Fn(&Node, bool) -> Option<Node>) -> Option<Node> {
+    if matches!(n.kind, NodeKind::Text(_)) {
+        return type_art(n, painted);
+    }
+    if !is_container(n) && !matches!(n.kind, NodeKind::Intertwine { .. }) {
+        return None;
+    }
+    let _frame = DrawnFrame::enter()?;
+    if let Some(at) = n.clipping_path_index() {
+        let clip = n.clipping_path().filter(|c| crate::clip::clip_takes_geometry(c, true))?;
+        let clip = crate::clip::with_clip_effects_applied_while(clip, DrawnFrame::take_member)?;
+        let mut art = n.clone();
+        *art.children_mut()?.get_mut(at)? = Arc::new(clip);
+        return Some(art);
+    }
+    if has_pathfinder(n) || !crate::reshape::geometry_effects(n).is_empty() {
+        return None;
+    }
+    let painted = painted || has_own_paint(n);
+    let mut art: Option<Node> = None;
+    for (i, c) in n.children()?.iter().enumerate().filter(|(_, c)| c.visible) {
+        if !DrawnFrame::take_member() {
+            break;
+        }
+        if let Some(drawn) = with_clips_and_type_drawn(c, painted, type_art)
+            && let Some(slot) = art.get_or_insert_with(|| n.clone()).children_mut().and_then(|ch| ch.get_mut(i))
+        {
+            *slot = Arc::new(drawn);
+        }
+    }
+    art
+}
+
 /// The art used for a group's reference boxes, with its members drawn on a budget of their own.
 pub(crate) fn measured_members_as_drawn(doc: Option<&Document>, whole: &Node) -> Arc<Node> {
     Arc::new(crate::marks::outside_copy_room(|| {
