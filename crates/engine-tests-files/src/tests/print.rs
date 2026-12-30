@@ -533,6 +533,8 @@ fn a_document_never_set_up_prints_on_the_regions_paper() {
         s.use_print_region(&Region::from_tag(tag));
         assert_eq!(s.execute("print.setup", &json!({})).unwrap()["settings"]["media"], media, "{tag}");
         assert_eq!(upright_page_width(&mut s), width, "{tag}");
+        let custom = s.execute("print.preview", &json!({"settings": {"media": "custom", "autoRotate": false}})).unwrap();
+        assert_eq!(custom["sheets"][0]["width"].as_f64().unwrap().round(), width, "{tag}: a custom paper given no size");
         let tiling = s.execute("print.tiling", &json!({"settings": {"autoRotate": false}})).unwrap();
         let page = &tiling["pages"][0]["page"];
         assert_eq!((page[2].as_f64().unwrap() - page[0].as_f64().unwrap()).round(), width, "{tag}: {page}");

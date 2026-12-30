@@ -26835,7 +26835,7 @@ current ones): the copies, artboards, paper, orientation, placement, scaling and
 bleed, composite, separations or In-RIP Separations output, graphics and colour management options of File › Print. The paper it keeps
 (`media`, `width`, `height`) is also kept in the preferences: File › Print opens and the print commands start on it for a document with no print
 settings of its own, such as a new document or an opened PDF or SVG. With none kept, that document is on A4 where the
-system's region is metric and on Letter elsewhere. `print.preview
+system's region is metric and on Letter elsewhere. A headless server keeps the paper only until it ends. `print.preview
 {settings?, format?}` lays the job out without printing. It reports `pages` and one copy's `sheets`, each with its page size,
 scale, the `transform` from the document onto the page (pt, y down), the document `area` it prints, its `trim` box on the page
 and, with copies per sheet, each copy's artboard on the page (`copies`) and its offset from the first copy in page

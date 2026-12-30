@@ -10,6 +10,7 @@ use std::{
 
 use craft_geom::{Affine, Rect, Vec2};
 use craft_i18n::Measurement;
+/// The region [`Session::use_print_region`] takes. Its `measurement` chooses the paper, not its `paper`.
 pub use craft_i18n::Region;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -165,9 +166,11 @@ impl Session {
     }
 
     /// The default print settings, those of the [Default] print preset: on the region's paper
-    /// ([`Session::use_print_region`]).
+    /// ([`Session::use_print_region`]), whose size a custom paper given no size takes.
     pub fn default_print_settings(&self) -> PrintSettings {
-        PrintSettings { media: self.region_paper, ..PrintSettings::default() }
+        let default = PrintSettings::default();
+        let (width, height) = self.region_paper.size().unwrap_or((default.width, default.height));
+        PrintSettings { media: self.region_paper, width, height, ..default }
     }
 
     /// The print settings of a document never set up: the default ones on the paper `print.setup` kept last
