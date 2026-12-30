@@ -208,7 +208,7 @@ use art::{included_document, preview_png};
 pub(crate) use art::{join_and, linked_content_key};
 pub(crate) use containers::{GROUP_CLIPS_NOT_JOINED, GROUP_FILLS_CUT, PATH_EFFECTS_LEFT_OUT, with_parts};
 #[cfg(test)]
-pub(crate) use containers::{GROUPED_TYPE_TAGS, SHARED_TYPE_ASSET, WRAPAROUND_PAINT_CLIP, WRAPAROUND_PATH_PAINT_CUT};
+pub(crate) use containers::{GROUPED_TYPE_TAGS, SHARED_TYPE_ASSET, WRAPAROUND_PAINT_CLIP, WRAPAROUND_PATH_PAINT_CUT, WRAPAROUND_TRANSPARENCY};
 pub use document::{
     BindingRef, Brushes, GraphicStyles, PaletteSwatches, Symbols, VariableRead, active_artboard, artboards, bindings_note, brushes, graphic_styles,
     palette, symbols, variables,

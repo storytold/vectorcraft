@@ -261,6 +261,30 @@ fn copies_and_effects_do_not_choose_another_artboard() {
     }
 }
 
+/// The gaps that a group, a group around it or the copies of an object leave stay empty with an effect that only moves
+/// them: the file has the artboard that shows the art.
+#[test]
+fn the_gaps_in_moved_art_do_not_choose_the_artboard() {
+    let mut s = session();
+    let (first, second) = (left(&s, 0), left(&s, 1));
+    let mut rectangle = |x: f64| run(&mut s, "shape.rectangle", json!({"x": x, "y": 10, "width": 5, "height": 5}))["id"].as_u64().unwrap();
+    let pairs = [(); 2].map(|()| [rectangle(first - 30.0), rectangle(second + 2.0)]);
+    let copied = rectangle(first - 30.0);
+    let [group, held] = pairs.map(|ids| run(&mut s, "object.group", json!({"ids": ids}))["id"].as_u64().unwrap());
+    let holder = run(&mut s, "object.group", json!({"ids": [held]}))["id"].as_u64().unwrap();
+    let copy = json!({"moveH": second + 32.0 - first, "copies": 1});
+    for (id, params) in [(group, json!({"moveH": 1})), (holder, json!({"moveH": 1})), (copied, copy)] {
+        run(&mut s, "effect.apply", json!({"effect": "distort.transform", "ids": [id], "item": null, "params": params}));
+    }
+    for (name, id) in [("Group", group), ("Held", held), ("Copies", copied)] {
+        let a = run(&mut s, "assets.add", json!({"ids": [id], "name": name}))["assets"][0].clone();
+        let r = run(&mut s, "document.exportForScreens", json!({"assets": [a], "artboardSize": true, "formats": [{"format": "png"}]}));
+        let shown = picture(&files(&r)[0].1);
+        assert_eq!(shown.dimensions(), (40, 30), "{name}");
+        assert!(inked(&shown, 5, 12), "{name}: the second artboard");
+    }
+}
+
 /// Use Artboard Size goes over a row that asks for the bounds of the art. A row with a value of the wrong type fails as
 /// it does without it.
 #[test]

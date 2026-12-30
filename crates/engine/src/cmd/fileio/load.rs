@@ -97,6 +97,12 @@ impl Loaded {
         self.doc.template || matches!(self.format.id, "ait" | "template" | "cdt" | "dwt")
     }
 
+    /// Were the layers of the file read this time, a PSD's own or those of a PDF's or `.ai`'s editing copy, when they
+    /// were in `first`, an earlier read of it?
+    pub(super) fn has_layers_of(&self, first: &Loaded) -> bool {
+        (first.layers_unread || !self.layers_unread) && (self.editing_data || !first.editing_data)
+    }
+
     /// The file with the grid of Preferences › Guides & Grid, unless it is a native document (also
     /// one that an SVG, PDF, `.ai` or EPS file carries, `restored`), which keeps the grid it was
     /// saved with.
@@ -3511,16 +3517,23 @@ impl ReadFile {
     }
 
     /// Select the source before asking about its color profile or finishing the read. A confirmed
-    /// editable import reads the captured bytes under the caller's open scope.
+    /// editable import reads the captured bytes under the caller's open scope. A later change of the color
+    /// settings decodes the chosen layers again, not the PDF fallback ([`Self::decode_again`]).
     pub fn choose_editable_layers(&mut self, editable: bool) -> Result<()> {
         if let Some(snapshot) = self.editable_alternative.take()
             && editable
         {
             let opts = LoadOptions { trust_editing_data: true, color_mode: None, ..self.opts.clone() };
-            let alternative = load_source_with(&snapshot.name, FileSource::Shared(&snapshot.bytes), &opts)?;
+            let input = FileSource::Shared(&snapshot.bytes);
+            let alternative = load_to_open(&snapshot.name, input, &opts)?;
             if !alternative.editing_data {
                 return Err(err("couldn't open the file from its editable layers"));
             }
+            self.source = match self.rest {
+                Some(rest) => InkFile::of(&snapshot.name, input, &alternative, rest)?,
+                None => None,
+            };
+            self.opts.trust_editing_data = true;
             self.loaded = alternative;
         }
         Ok(())
@@ -3685,7 +3698,7 @@ impl ReadFile {
     /// to. A cancel, an error, leaves the file as it was. When the file can't be decoded again, such as
     /// for lack of memory, or the profile its answer assigned is no longer loaded, before the decoding or
     /// after it, the file keeps the colors it was decoded in, with a note ([`OLD_INK_COLORS`]). So does
-    /// a file whose layers were read and now can't be, only its merged image: it keeps its layers. So do
+    /// a file whose layers were read and now can't be, only its merged image or its PDF part: it keeps its layers. So do
     /// linked pages whose previews can't be drawn again.
     /// The file as it was first read is kept until the linked files are read ([`Self::keep_first_read`]).
     fn decode_again(&mut self) -> Result<()> {
@@ -3709,7 +3722,7 @@ impl ReadFile {
         };
         let loaded = file
             .and_then(|file| decode(file).ok())
-            .filter(|again| self.loaded.layers_unread || !again.layers_unread)
+            .filter(|again| again.has_layers_of(&self.loaded))
             .filter(|again| !(opts.link_pages && lost_previews(&self.loaded.doc, &again.doc)));
         let rest = source.rest;
         #[cfg(test)]
