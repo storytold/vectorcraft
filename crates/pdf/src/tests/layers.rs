@@ -1080,7 +1080,7 @@ fn objects(text: &str) -> Vec<(u32, &str)> {
     text.split("endobj\n")
         .filter_map(|object| {
             let (head, body) = object.split_once(" 0 obj\n")?;
-            Some((head.lines().next_back()?.parse().ok()?, body))
+            Some((head.lines().next_back().unwrap().parse().unwrap(), body))
         })
         .collect()
 }
