@@ -87,7 +87,7 @@ const LINKED_AREAS_LEFT_OUT: &str = "linked type areas past VectorCraft's limits
 pub(super) const MASK_NOT_CLIPPED: &str = "some type used as a mask in linked areas, wraparound text or a compound path doesn't clip";
 /// The warning when type used as a mask doesn't clip because characters of it are in a CMap that can't be read: the art
 /// shows whole rather than cut to the letters that are left.
-const UNREAD_MASK_NOT_CLIPPED: &str = "type used as a mask doesn't clip where its characters couldn't be read";
+pub(crate) const UNREAD_MASK_NOT_CLIPPED: &str = "type used as a mask doesn't clip where its characters couldn't be read";
 /// The warning when paths in a compound path lose the opacity mask of a group they were in: they become one compound path,
 /// which has no mask for some of its paths.
 pub(crate) const PATHS_MASK_LEFT_OUT: &str = "some opacity masks of grouped paths in compound paths were left out";
@@ -1735,7 +1735,7 @@ impl Reader<'_> {
         }
         if !t.paints_frame() {
             if t.unread_clip {
-                self.note_unclipped(true);
+                self.note_unclipped(true, t.kind == 1);
             }
             return false;
         }
@@ -1745,8 +1745,9 @@ impl Reader<'_> {
     }
 
     /// Type used as a mask doesn't clip, as some of its characters were left out (`unread`) or for one of the
-    /// reasons of [`Self::type_unclipped`].
-    fn note_unclipped(&mut self, unread: bool) {
+    /// reasons of [`Self::type_unclipped`]. As a multi-layer mask it masks nothing. `area`: it is area type.
+    fn note_unclipped(&mut self, unread: bool, area: bool) {
+        self.note_unclipped_multi_mask(area);
         if unread {
             self.skipped += 1;
             self.warn_once_shown(UNREAD_MASK_NOT_CLIPPED);
@@ -1895,7 +1896,7 @@ impl Reader<'_> {
         let one_clip = frames.len() == 1 || !(self.in_mask() || self.symbol.is_some() || self.pattern.is_some());
         let clips = t.clips && !t.unread_clip && one_clip && !areas_left_out && (!in_compound || self.in_plain_compound());
         if (t.clips || t.unread_clip) && !clips {
-            self.note_unclipped(t.unread_clip);
+            self.note_unclipped(t.unread_clip, t.kind == 1);
         }
         if clips && let [first, _, ..] = frames.as_slice() {
             self.linked_clips.extend(frames.iter().map(|id| (*id, *first)));

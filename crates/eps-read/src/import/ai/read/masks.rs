@@ -18,8 +18,17 @@ pub(crate) const PER_LAYER: &str = "a mask that covers several layers comes in a
 /// A multi-layer mask being read.
 #[derive(Debug)]
 pub(super) struct MultiMask {
-    /// The mask's clipping path, once `Md` has defined it.
+    /// Has `Md` defined the mask?
+    defined: bool,
+    /// The mask's clipping path, once `Md` has defined it. None stays for type that doesn't clip
+    /// ([`Self::unclipped`]): the objects are then not masked.
     mask: Option<Node>,
+    /// An id taken when type that doesn't clip was read as the mask ([`Reader::note_unclipped_multi_mask`]): when no
+    /// clipping path at `Md` has a later one, that type is the mask.
+    unclipped: Option<NodeId>,
+    /// Was such type read in a group that clipping type goes out of only when it is alone there
+    /// ([`Reader::take_out_clips`])? It is the mask when there is no clipping path at `Md`.
+    unclipped_in_group: bool,
     /// Does the mask hold linked type ([`Reader::linked_stories`]), each copy of which has a thread of its own?
     linked: bool,
     /// What each copy of the mask adds to the objects read ([`copy_weight`]).
@@ -147,19 +156,75 @@ impl Reader<'_> {
         }
         self.end_path_quietly();
         let (start, clips) = self.frames.last().map_or((0, 0), masked_from);
-        self.multi_mask = Some(MultiMask { mask: None, linked: false, weight: 0, strokes: Vec::new(), depth: self.frames.len(), start, clips });
+        let depth = self.frames.len();
+        self.multi_mask = Some(MultiMask {
+            defined: false,
+            mask: None,
+            unclipped: None,
+            unclipped_in_group: false,
+            linked: false,
+            weight: 0,
+            strokes: Vec::new(),
+            depth,
+            start,
+            clips,
+        });
         Ok(())
     }
 
-    /// `Md`: the clipping path painted last since `Mb`, in the same group or layer, is the mask.
+    /// Type used as a mask that doesn't clip was read, before its objects are added. Between `Mb` and `Md`, in the mask's
+    /// own frame, or in wraparound text or a compound path there, it is the multi-layer mask unless a clipping path follows.
+    /// Type stays inside hidden wraparound text, and area type (`area`) inside text after wrap objects
+    /// ([`Reader::end_wraparound`]): neither is the mask.
+    pub(super) fn note_unclipped_multi_mask(&mut self, area: bool) {
+        let in_clip = self.in_clipping_group();
+        let Some(m) = self.multi_mask.as_mut().filter(|m| !m.defined) else { return };
+        let Some([own, inner @ ..]) = m.depth.checked_sub(1).and_then(|at| self.frames.get(at..)) else { return };
+        let mut around = own;
+        for f in inner {
+            let stays = matches!(f.kind, Kind::Wrap) && (f.gs.hidden || (area && around.wraps.any()));
+            if stays || matches!(f.kind, Kind::Mask) {
+                return;
+            }
+            around = f;
+        }
+        let in_wrap = matches!(inner.first(), Some(Frame { kind: Kind::Wrap, .. }));
+        let in_compound = inner.iter().find(|f| !matches!(f.kind, Kind::Wrap)).is_none_or(|f| matches!(f.kind, Kind::Compound));
+        if in_compound && !inner.iter().any(|f| matches!(f.kind, Kind::Clip)) {
+            m.unclipped = Some(self.doc.alloc_id());
+        } else if in_compound || ((in_clip || in_wrap) && inner.iter().all(|f| matches!(f.kind, Kind::Group | Kind::Wrap))) {
+            m.unclipped_in_group = true;
+        }
+    }
+
+    /// Wraparound text with the objects `kids` ended: the type masks among those at `out` go out of it, and copies of the
+    /// paths with later ids ([`Reader::end_wraparound`]). Type noted as the multi-layer mask after all of them
+    /// ([`Self::note_unclipped_multi_mask`]) stays after the copies.
+    pub(super) fn keep_unclipped_after<'k>(&mut self, kids: &[Node], mut out: impl Iterator<Item = &'k usize>) {
+        let Some(m) = self.multi_mask.as_mut() else { return };
+        let Some(id) = m.unclipped else { return };
+        if !out.any(|i| kids.get(*i).is_some_and(|n| n.id > id)) {
+            m.unclipped = Some(self.doc.alloc_id());
+        }
+    }
+
+    /// `Md`: the clipping path painted last since `Mb`, in the same group or layer, is the mask. Type that doesn't clip
+    /// painted after it is a mask that masks nothing.
     fn define_multi_mask(&mut self) -> Result<(), String> {
         let depth = self.frames.len();
-        let Some(m) = self.multi_mask.as_ref() else { return Err("a multi-layer mask's operators are out of order".into()) };
-        if m.mask.is_some() || depth == 0 {
+        let Some(m) = self.multi_mask.as_mut() else { return Err("a multi-layer mask's operators are out of order".into()) };
+        if m.defined || depth == 0 {
             return Err("a multi-layer mask's operators are out of order".into());
         }
         if m.depth != depth {
             return Err("a group crosses a multi-layer mask".into());
+        }
+        let clips = self.frames.last().map_or(&[][..], |f| f.clips.get(m.clips..).unwrap_or_default());
+        let follows = |id: NodeId| self.frames.last().is_some_and(|f| clips.iter().any(|i| f.children.get(*i).is_some_and(|n| n.id > id)));
+        if m.unclipped.map_or(m.unclipped_in_group && clips.is_empty(), |id| !follows(id)) {
+            m.defined = true;
+            self.set_after_object(false);
+            return Ok(());
         }
         let (start, clips_start) = (m.start, m.clips);
         self.take_mask_wraparound_looks(start, clips_start)?;
@@ -221,6 +286,7 @@ impl Reader<'_> {
             m.weight = weight;
             m.strokes = paint.over;
             m.mask = Some(mask);
+            m.defined = true;
         }
         self.set_after_object(false);
         Ok(())
@@ -304,7 +370,7 @@ impl Reader<'_> {
 
     /// `MB`: the masked objects end.
     fn end_multi_mask(&mut self) -> Result<(), String> {
-        if !self.multi_mask.as_ref().is_some_and(|m| m.mask.is_some()) {
+        if !self.multi_mask.as_ref().is_some_and(|m| m.defined) {
             return Err("a multi-layer mask's operators are out of order".into());
         }
         self.wrap_masked()?;
@@ -327,7 +393,7 @@ impl Reader<'_> {
         }
         let Some(m) = self.multi_mask.as_ref() else { return Ok(()) };
         if m.depth != 0 {
-            if m.mask.is_none() {
+            if !m.defined {
                 return Err("a multi-layer mask's operators are out of order".into());
             }
             self.wrap_masked()?;
@@ -354,7 +420,7 @@ impl Reader<'_> {
             return Ok(());
         }
         let Some(m) = self.multi_mask.as_ref() else { return Ok(()) };
-        if m.mask.is_none() {
+        if !m.defined {
             return Err("a multi-layer mask's operators are out of order".into());
         }
         if !matches!(self.frames.last(), Some(Frame { kind: Kind::Layer(_), .. })) {
@@ -408,7 +474,8 @@ impl Reader<'_> {
         result
     }
 
-    /// The masked objects in the innermost frame become a clipping group, a copy of the mask first.
+    /// The masked objects in the innermost frame become a clipping group, a copy of the mask first. They stay as they are
+    /// when the mask is type that doesn't clip.
     fn wrap_masked(&mut self) -> Result<(), String> {
         let Some(m) = self.multi_mask.as_ref() else { return Ok(()) };
         if m.depth == 0 {
@@ -417,11 +484,16 @@ impl Reader<'_> {
         if m.depth != self.frames.len() {
             return Err("a group crosses a multi-layer mask".into());
         }
-        if m.mask.is_none() {
+        if !m.defined {
             return Err("a multi-layer mask's operators are out of order".into());
         }
         let (start, clips_start, weight, linked) = (m.start, m.clips, m.weight, m.linked);
+        let masks = m.mask.is_some();
         if self.frames.last().is_none_or(|f| start >= f.children.len()) {
+            return Ok(());
+        }
+        if !masks {
+            self.set_after_object(false);
             return Ok(());
         }
         self.take_mask_wraparound_looks(start, clips_start)?;

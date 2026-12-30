@@ -523,7 +523,7 @@ impl<'a> Reader<'a> {
     }
 
     /// Is the open container a clipping group (`q` … `Q`), looking past groups, wraparound text and legacy text?
-    fn in_clipping_group(&self) -> bool {
+    pub(super) fn in_clipping_group(&self) -> bool {
         let around = self.frames.iter().rev().find(|f| !matches!(f.kind, Kind::Group | Kind::Wrap) && !is_legacy_text(f));
         around.is_some_and(|f| matches!(f.kind, Kind::Clip))
     }
@@ -1191,6 +1191,7 @@ impl<'a> Reader<'a> {
             return Ok(false);
         }
         let copies = self.clips_out_of_wraparound(kids, &paths)?;
+        self.keep_unclipped_after(kids, type_masks.iter().chain(&paths));
         let (mut masks, rest): (Vec<Indexed>, Vec<Indexed>) = std::mem::take(kids).into_iter().enumerate().partition(|(i, _)| type_masks.contains(i));
         let rest_clips: Vec<usize> = rest.iter().enumerate().filter(|(_, (i, _))| clip_indices.contains(i)).map(|(at, _)| at).collect();
         let painted = |n: &Node| n.visible && (paints_wraparound_mask(n) || self.type_paints.contains_key(&n.id));

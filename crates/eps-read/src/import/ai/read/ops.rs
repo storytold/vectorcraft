@@ -1495,6 +1495,7 @@ impl<'a> Reader<'a> {
             if empty || (look.opacity >= 1.0 && look.blend == BlendMode::Normal && !look.isolate && !look.knockout_shape) {
                 (object.opacity, object.blend, object.isolate, object.knockout, object.knockout_shape) =
                     (look.opacity, look.blend, look.isolate, look.knockout, look.knockout_shape);
+                self.looks_beside.insert(object.id, look.id);
                 if empty && let Some(at) = f.children.len().checked_sub(1) {
                     super::containers::remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints);
                 }

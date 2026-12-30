@@ -254,6 +254,8 @@ pub(super) use types::{blend_mode, blend_name};
 
 #[path = "legacy_text.rs"]
 mod legacy_text;
+#[cfg(test)]
+pub(crate) use {legacy_text::UNREAD_MASK_NOT_CLIPPED, masks::PER_LAYER};
 
 // The version 7 `.ai` writer writes the tab stops and hyphenation languages this reader reads.
 pub(crate) use directives::cut_to_tile;
@@ -1347,6 +1349,9 @@ struct Reader<'a> {
     /// Groups of a text object and its look (see [`Self::style_marker`] and, for the art of an opacity
     /// mask, [`Self::end_mask`]), which aren't a look, each with the text object's slot id.
     text_looks: HashMap<NodeId, NodeId>,
+    /// The look beside a styled text object that shares no group with it, by the text object's slot id.
+    /// One that drew nothing isn't in the document.
+    looks_beside: HashMap<NodeId, NodeId>,
     /// [`Structure::type_left_plain`]: the [`TypeLeftPlain::beside`] list of each slot.
     type_left_plain: HashMap<NodeId, Vec<NodeId>>,
     /// How many more slots the [`TypeLeftPlain::beside`] lists of `type_left_plain` may hold in all.
@@ -1887,6 +1892,7 @@ impl<'a> Reader<'a> {
             ruler_guides: HashMap::new(),
             compound_groups: HashSet::new(),
             text_looks: HashMap::new(),
+            looks_beside: HashMap::new(),
             type_left_plain: HashMap::new(),
             type_beside: node_room.most,
             kept_type: HashSet::new(),
