@@ -771,6 +771,7 @@ impl From<NodeWire> for Node {
             clipping: false,
         };
         if let NodeKind::Group { clip: true, children } | NodeKind::Layer { clip: true, children, .. } = &mut w.kind
+            // test-lint: allow clip-by-place a file keeps the clipping path first, and this sets its mark
             && let Some(mask) = children.first_mut()
             && !matches!(mask.kind, NodeKind::Path { .. } | NodeKind::RulerGuide { .. })
         {
