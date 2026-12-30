@@ -2673,6 +2673,74 @@ fn simulated_character_outlines_keep_random_transforms_in_masks_and_blends() {
     assert_eq!(drawn_turns(&doc.layers[0]), expected);
 }
 
+/// The steps of a blend show the hidden members of its keys with the opacity masks in them. The Transform
+/// effects with Random on in those masks keep the angles that they had.
+#[test]
+fn simulated_character_outlines_keep_random_transforms_in_masks_of_hidden_blend_members() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec, OpacityMask};
+
+    let mut doc = Document::new(300.0, 100.0);
+    let companion = text(&mut doc, true, &[]);
+    // Type and a group do not morph into each other, so each step is a copy of the nearer one.
+    let shown = text(&mut doc, false, &[]);
+    let first = Node::group(doc.alloc_id(), vec![Arc::new(shown)]);
+    let covered = patch(&mut doc, "Covered", Color::BLACK, Rect::new(60.0, 10.0, 80.0, 30.0));
+    let covered = covered.with_mask(Some(Box::new(OpacityMask::new(randomly_turned(&mut doc, "Mask art"), false))));
+    let mut hidden = Node::group(doc.alloc_id(), vec![Arc::new(covered)]);
+    hidden.visible = false;
+    let second = Node::group(doc.alloc_id(), vec![Arc::new(hidden)]);
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(2), ..Default::default() });
+    let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: vec![Arc::new(first), Arc::new(second)], spec });
+    let expected = drawn_turns(&blend);
+    assert_eq!(expected.len(), 2, "the mask in the key and the one in the step nearer to it: {expected:?}");
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(blend)]);
+    define(&mut doc, "Artwork", art);
+    let placed = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+    insert(&mut doc, placed);
+
+    outline_simulated_characters("file.print", &mut doc, 100_000).unwrap();
+    assert_eq!(drawn_turns(&doc.layers[0]), expected);
+}
+
+/// Print makes a group of the keys and steps of a blend that has a Transform effect with Random on in a
+/// key. The marks of the type of the keys stay apart from its shapes, those of the steps do not, and the
+/// fill of a group around the blend does not paint the frames.
+#[test]
+fn simulated_character_outlines_keep_the_marks_of_steps_of_converted_blends_untold() {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+
+    let blue = Paint::solid(Color::cmyk(1.0, 1.0, 0.0, 0.0));
+    let mut doc = Document::new(300.0, 100.0);
+    let companion = text(&mut doc, true, &[]);
+    let keys = [(); 2].map(|()| {
+        let members = vec![Arc::new(randomly_turned(&mut doc, "Turned")), Arc::new(crop_marked_text(&mut doc, false))];
+        Arc::new(Node::group(doc.alloc_id(), members))
+    });
+    let spec = Box::new(BlendSpec { spacing: BlendSpacing::Steps(3), ..Default::default() });
+    let blend = Node::new(doc.alloc_id(), NodeKind::Blend { children: keys.into(), spec });
+    let mut filled = Node::group(doc.alloc_id(), vec![Arc::new(blend)]);
+    filled.appearance = Appearance::basic(blue.clone(), Paint::None, 0.0).into();
+    let art = Node::group(doc.alloc_id(), vec![Arc::new(companion), Arc::new(filled)]);
+    define(&mut doc, "Artwork", art);
+    let placed = instance(&mut doc, "Placed", "Artwork", Affine::IDENTITY);
+    insert(&mut doc, placed);
+
+    let (_, fills) = printed_marks_and_fills(&mut doc, &blue);
+    let (mut blends, mut told_apart) = (0, vec![]);
+    doc.layers[0].walk(&mut |n| {
+        blends += usize::from(matches!(n.kind, NodeKind::Blend { .. }));
+        // The type of the blend prints no simulated ink, so it is not outlined.
+        if matches!(n.kind, NodeKind::Text(_)) {
+            told_apart.push(!n.extras().untold_marks);
+        }
+    });
+    assert_eq!((blends, told_apart), (0, vec![true, false, false, false, true]), "the blend is a group, and its steps are marked");
+    assert!(!fills.is_empty(), "the fill paints the letters");
+    for fill in fills {
+        assert!(fill.width() < CROP_MARKED_FRAME.width() / 2.0, "the fill does not paint the frame: {fill:?}");
+    }
+}
+
 /// The same inline graphic in the clipping type of two filled groups prints as pieces with ids of their
 /// own, and its Transform effect with Random on keeps the angle that it had.
 #[test]

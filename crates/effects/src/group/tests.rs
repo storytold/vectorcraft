@@ -14139,10 +14139,10 @@ fn a_groups_fill_paints_a_closed_member_whatever_its_name() {
     }
 }
 
-/// Finding the subpaths a group's fill leaves out costs a bounded placement nothing more: a group
-/// that fits with Don't Fill Open Paths off fits with it on.
+/// Finding the subpaths a group's fill leaves out costs a bounded placement nothing more, and a fill
+/// takes no room for the open path that it leaves out.
 #[test]
-fn a_group_costs_a_bounded_placement_the_same_with_open_paths_unfilled() {
+fn a_groups_fill_costs_a_bounded_placement_only_the_paths_it_paints() {
     use craft_geom::SubPath;
     let line = SubPath::polyline(&[Point::new(0.0, 60.0), Point::new(20.0, 60.0), Point::new(0.0, 80.0)], false);
     let squares = [0.0, 60.0].map(|x| shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)).subpaths[0].clone());
@@ -14160,8 +14160,10 @@ fn a_group_costs_a_bounded_placement_the_same_with_open_paths_unfilled() {
     };
     let (drawn, cost) = place(false, 1000);
     assert!(drawn && cost > 0, "the squares' two outlines are charged: {cost}");
-    assert_eq!(place(true, cost), (true, cost), "drawn within the same limit");
-    assert!(!place(true, cost - 1).0, "a limit too small for the group still refuses it");
+    let (drawn, unfilled) = place(true, cost);
+    assert!(drawn && unfilled < cost, "the open path takes no room: {unfilled} of {cost}");
+    assert_eq!(place(true, unfilled), (true, unfilled), "drawn when it just fits");
+    assert!(!place(true, unfilled - 1).0, "a limit too small for the group still refuses it");
 }
 
 /// The fills and strokes of a group nested in live art become art among its members. They count

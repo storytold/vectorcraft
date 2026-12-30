@@ -174,6 +174,10 @@ pub struct NodeExtras {
     /// ([`Node::clip_paint`]): that type, to measure how far its graphics paint past the box in a
     /// document. Copies keep it. Documents do not save it.
     pub marks_around: Option<std::sync::Arc<Node>>,
+    /// While print outlines characters: a live object made this object with the id 0, and print gave it
+    /// an id of its own. As without an id, the crop marks that its copies carry are not told apart from
+    /// its shapes, and its type carries no frame. Copies keep it. Documents do not save it.
+    pub untold_marks: bool,
     /// While a Pathfinder operation makes the art of symbols: the names of the symbols, outermost
     /// first, whose art this symbol instance is in, for an instance drawn after the effects around it.
     /// Copies keep them. Documents do not save them.
@@ -495,6 +499,7 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     measured_by_last: false,
     carries_marks: false,
     marks_around: None,
+    untold_marks: false,
     inside_symbols: None,
     kept_shape: false,
     flat_of: None,

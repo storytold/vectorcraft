@@ -6559,15 +6559,19 @@ pub fn shares_ids(n: &Node) -> bool {
 /// Turn the fills and strokes of the groups and layers in `n` into art ([`crate::evaluate_container`])
 /// where the pieces of an object are told by the ids they share ([`shares_ids`]). Those are no shapes that
 /// the fills and strokes paint, and new ids would make them shapes. The art of opacity masks gets new ids
-/// too, so the groups in it are painted as well. `reserve` is charged for the added art. Returns `false`
-/// when it refuses.
-pub fn paint_groups_of_shared_ids(doc: Option<&Document>, n: &mut Arc<Node>, reserve: ReserveArtwork<'_>) -> bool {
+/// too, so the groups in it are painted as well. The added art is taken from `left`, how many objects
+/// may still be made, which also limits the work that makes it. Returns `false` when that is not enough
+/// or the work running here is canceled.
+pub fn paint_groups_of_shared_ids(doc: Option<&Document>, n: &mut Arc<Node>, left: &mut usize) -> bool {
+    if vectorcraft_doc::cancel::is_cancelled() {
+        return false;
+    }
     if !n.visible {
         return true;
     }
     if let Some(mask) = n.extras().mask.as_ref().filter(|mask| shares_ids(&mask.art)) {
         let mut art = Arc::clone(&mask.art);
-        if !paint_groups_of_shared_ids(doc, &mut art, reserve) {
+        if !paint_groups_of_shared_ids(doc, &mut art, left) {
             return false;
         }
         if let Some(mask) = Arc::make_mut(n).extras_mut().mask.as_mut() {
@@ -6577,16 +6581,28 @@ pub fn paint_groups_of_shared_ids(doc: Option<&Document>, n: &mut Arc<Node>, res
     if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) {
         return true;
     }
-    if crate::group::has_own_paint(n)
-        && shares_ids(n)
-        && let Some(art) = crate::evaluate_container(doc, n)
-    {
-        if !reserve(art.count_with_masks().saturating_sub(n.count_with_masks())) {
-            return false;
+    if crate::group::has_own_paint(n) && shares_ids(n) {
+        // The work can reserve the same objects at several stages. The fills and strokes reserve the shapes that
+        // they paint, together at most the finished art, and one more group for each of them. Each Transform
+        // effect with copies reserves at most twice the finished art: the original, the copies it keeps and one
+        // that it discards. Other effects have the room of one such stage. The exact limit applies to the
+        // objects the finished art adds.
+        let stages = copies_made(&n.appearance.effects).filter(|&copies| copies > 0).count().max(1);
+        let finished = left.saturating_add(n.count_with_masks());
+        let mut room = finished.saturating_mul(stages.saturating_mul(2).saturating_add(1)).saturating_add(n.appearance.items.len());
+        let made = vectorcraft_doc::live::with_placement_work(&mut room, || {
+            let art = crate::evaluate_container(doc, n);
+            let added = art.as_ref().map_or(0, |art| art.count_with_masks().saturating_sub(n.count_with_masks()));
+            (art, added)
+        });
+        let Some((art, added)) = made else { return false };
+        let Some(rest) = left.checked_sub(added) else { return false };
+        *left = rest;
+        if let Some(art) = art {
+            *n = Arc::new(art);
         }
-        *n = Arc::new(art);
     }
-    Arc::make_mut(n).children_mut().into_iter().flatten().all(|c| paint_groups_of_shared_ids(doc, c, reserve))
+    Arc::make_mut(n).children_mut().into_iter().flatten().all(|c| paint_groups_of_shared_ids(doc, c, left))
 }
 
 /// Is `n` type with visible Crop Marks on it or its frame, or a group that holds such type?
@@ -6959,12 +6975,13 @@ fn framed_type_art(doc: Option<&Document>, n: &Node, frames: MarkedFrames) -> Op
 }
 
 /// Groups the frame and characters of [`framed_type_art`] before the group's effects apply.
-/// With [`MarkedFrames::Carried`], returns `None` for a painted frame.
+/// With [`MarkedFrames::Carried`], returns `None` for a painted frame or for type that a live object made
+/// without an ID and that print gave one ([`vectorcraft_doc::NodeExtras::untold_marks`]).
 pub fn framed_type_group(doc: Option<&Document>, n: &Node, frames: MarkedFrames) -> Option<Node> {
     let has_frame = match frames {
         MarkedFrames::LeftOut => false,
         MarkedFrames::Members => true,
-        MarkedFrames::Carried => !has_painted_type_frame(n),
+        MarkedFrames::Carried => !n.extras().untold_marks && !has_painted_type_frame(n),
     };
     if has_frame { marked_frame_group(doc, n, true) } else { None }
 }
@@ -16844,22 +16861,126 @@ mod row_effect_transfer_tests {
         let masked = square.with_mask(Some(Box::new(vectorcraft_doc::OpacityMask::new(filled.clone(), true))));
         for (what, source) in [("a group", filled), ("a group in mask art", masked)] {
             let source = Arc::new(source);
-            let charged = Cell::new(0_usize);
-            let reserve = |nodes: usize| {
-                charged.set(charged.get() + nodes);
-                true
-            };
+            let mut left = 1000;
             let mut painted = Arc::clone(&source);
-            assert!(paint_groups_of_shared_ids(None, &mut painted, &reserve), "{what}: print takes the art");
+            assert!(paint_groups_of_shared_ids(None, &mut painted, &mut left), "{what}: print takes the art");
             let group = painted.extras().mask.as_ref().map_or(&*painted, |mask| &*mask.art);
             assert!(group.appearance.items.is_empty(), "{what}: the fill is art");
-            assert!(charged.get() > 0, "{what}: the art of the fill is charged");
-            assert_eq!(painted.count_with_masks(), source.count_with_masks() + charged.get(), "{what}: the charge is what the fill adds");
+            let charged = 1000 - left;
+            assert!(charged > 0, "{what}: the art of the fill is charged");
+            assert_eq!(painted.count_with_masks(), source.count_with_masks() + charged, "{what}: the charge is what the fill adds");
+
+            let mut fitted = Arc::clone(&source);
+            left = charged;
+            assert!(paint_groups_of_shared_ids(None, &mut fitted, &mut left), "{what}: print takes art that just fits");
 
             let mut refused = Arc::clone(&source);
-            assert!(!paint_groups_of_shared_ids(None, &mut refused, &|_| false), "{what}: print refuses the art");
+            left = charged - 1;
+            assert!(!paint_groups_of_shared_ids(None, &mut refused, &mut left), "{what}: print refuses the art");
             assert!(refused == source, "{what}: the refused group is unchanged");
         }
+    }
+
+    /// A filled group whose copies each carry a shadow is painted when the finished art just fits, though
+    /// making it reserves the painted original twice. So is one whose copy is made and then discarded,
+    /// because it would lie past the largest coordinate.
+    #[test]
+    fn painting_a_copied_group_of_marked_type_uses_the_exact_budget() {
+        for (what, x, members) in [("a kept copy", 100.0, 2), ("a discarded copy", crate::distort::MAX_REACH - 100.0, 1)] {
+            check_exact_budget(what, x, members);
+        }
+    }
+
+    /// Paint a filled group with a copying Transform effect, one of whose squares is at `x`: `members`
+    /// members are finished, and room for exactly the art they add is enough.
+    fn check_exact_budget(what: &str, x: f64, members: usize) {
+        let framed = framed_type_group(None, &crop_marked_type("H"), MarkedFrames::Carried).expect("only Crop Marks draw the frame");
+        let marked = Arc::new(framed_group_art(None, framed, MarkedFrames::Carried));
+        let square = |id, x| Arc::new(Node::path(NodeId(id), shapes::rectangle(Rect::new(x, 0.0, x + 20.0, 20.0)), Appearance::default_art()));
+        let mut source = Node::group(NodeId(6), vec![marked, square(7, x), square(8, x + 30.0)]);
+        let black = vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK);
+        source.appearance = Appearance::basic(black, vectorcraft_doc::color::Paint::None, 0.0).into();
+        source.appearance.effects = vec![
+            Effect { id: "stylize.dropShadow".into(), params: serde_json::json!({}), visible: true },
+            Effect { id: "distort.transform".into(), params: serde_json::json!({"moveH": 200, "copies": 1}), visible: true },
+        ];
+        assert_eq!(copied_container_raster_at(&source), Some(1));
+
+        let source = Arc::new(source);
+        let mut painted = Arc::clone(&source);
+        let mut left = 1000;
+        assert!(paint_groups_of_shared_ids(None, &mut painted, &mut left), "{what}");
+        let charged = 1000 - left;
+        assert!(charged > 0, "{what}");
+        assert_eq!(painted.count_with_masks(), source.count_with_masks() + charged, "{what}");
+        assert_eq!(painted.children().map(Vec::len), Some(members), "{what}");
+
+        let mut fitted = source;
+        left = charged;
+        assert!(paint_groups_of_shared_ids(None, &mut fitted, &mut left), "{what}: art that just fits");
+        assert_eq!(left, 0, "{what}");
+    }
+
+    /// A group with crop-marked type, 40 triangles, closed ones or open ones, and 20 fills.
+    fn marked_group_with_many_fills(closed: bool) -> Node {
+        let framed = framed_type_group(None, &crop_marked_type("H"), MarkedFrames::Carried).expect("only Crop Marks draw the frame");
+        let mut members = vec![Arc::new(framed_group_art(None, framed, MarkedFrames::Carried))];
+        for i in 0..40_u32 {
+            let x = 100.0 + 30.0 * f64::from(i);
+            let corner = craft_geom::SubPath::polyline(&[Point::new(x, 0.0), Point::new(x + 20.0, 0.0), Point::new(x, 20.0)], closed);
+            members.push(Arc::new(Node::path(NodeId(u64::from(i) + 10), PathData::single(corner), Appearance::default_art())));
+        }
+        let mut group = Node::group(NodeId(6), members);
+        let black = vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK);
+        let filled = Appearance::basic(black, vectorcraft_doc::color::Paint::None, 0.0);
+        group.appearance.items = (0..20).flat_map(|_| filled.items.clone()).collect();
+        group
+    }
+
+    /// Fills that leave open paths out are painted when the finished art just fits, though an effect of the
+    /// group closes those paths, also one after copies that each carry a shadow. No fill makes art of an
+    /// open path.
+    #[test]
+    fn painting_fills_that_leave_open_paths_out_uses_the_exact_budget() {
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let close = effect("addon.path.close", serde_json::json!({}));
+        let shadow = effect("stylize.dropShadow", serde_json::json!({}));
+        let copies = effect("distort.transform", serde_json::json!({"moveV": 200, "copies": 1}));
+        let mut doc = Document::new(2000.0, 1000.0);
+        doc.setup.dont_fill_open_paths = true;
+        for (what, effects) in [("closed", vec![close.clone()]), ("closed after copies", vec![shadow, copies, close])] {
+            let mut source = marked_group_with_many_fills(false);
+            source.appearance.effects = effects;
+            let source = Arc::new(doc.with_open_fills_hidden_in(&source).into_owned());
+
+            let mut painted = Arc::clone(&source);
+            let mut left = 10_000;
+            crate::group::SHAPES_PAINTED.with(|n| n.set(0));
+            assert!(paint_groups_of_shared_ids(Some(&doc), &mut painted, &mut left), "{what}");
+            let shapes = crate::group::SHAPES_PAINTED.with(Cell::get);
+            assert!(shapes > 0 && shapes < 20 * 40, "{what}: the fills leave the open paths out: {shapes}");
+
+            let charged = 10_000 - left;
+            let mut fitted = source;
+            left = charged;
+            assert!(paint_groups_of_shared_ids(Some(&doc), &mut fitted, &mut left), "{what}: art that just fits");
+            assert_eq!(left, 0, "{what}");
+        }
+    }
+
+    /// Many fills on many shapes are refused before any of their art is made when it is far past the limit.
+    #[test]
+    fn many_fills_past_the_limit_are_refused_before_they_paint() {
+        let source = Arc::new(marked_group_with_many_fills(true));
+        let paint = |mut left: usize| {
+            let mut painted = Arc::clone(&source);
+            crate::group::SHAPES_PAINTED.with(|n| n.set(0));
+            let fits = paint_groups_of_shared_ids(None, &mut painted, &mut left);
+            (fits, painted == source, crate::group::SHAPES_PAINTED.with(Cell::get))
+        };
+        let (fits, unchanged, shapes) = paint(10_000);
+        assert!(fits && !unchanged && shapes >= 20 * 40, "each fill paints each shape: {shapes}");
+        assert_eq!(paint(100), (false, true, 0), "refused, unchanged, and nothing painted");
     }
 
     /// The type in the copies of a repeat in mask art keeps its marked frame while a group with a fill
