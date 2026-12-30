@@ -2084,11 +2084,12 @@ fn a_stroke_filter_says_how_its_gradient_is_laid_out() {
         let [StyleItem::Stroke { gradient_mode, .. }] = st.items.as_slice() else { panic!("{value}: {st:?}") };
         assert_eq!((*gradient_mode, st.plain, st.stacked), (mode, true, true), "{value}");
     }
-    // Beside a fill with the gradient, the look can't tell the place of one within the stroke alone.
-    for (value, unplaced) in [(0, true), (1, false), (2, false)] {
+    // Beside a fill with the gradient, the look has places for the fill and for one within the stroke alone.
+    for (value, places) in [(0, 2), (1, 1), (2, 1)] {
         let rows = [laid(ramp, &format!("{value} /Int (BSGradStrokeType) ,\n")), fill("Bb\n2 (Ramp) 0 0 0 1 1 0 0 1 0 0 1 Bg\n0 BB")];
         let st = read(rows.concat(), &[]);
-        assert_eq!((st.items.len(), st.unplaced_gradient_stroke()), (2, unplaced), "{value}: {st:?}");
+        let placed: Vec<&str> = st.items.iter().filter_map(StyleItem::placed_gradient).collect();
+        assert_eq!((st.items.len(), placed, st.unplaced_gradient_stroke()), (2, vec!["Ramp"; places], false), "{value}: {st:?}");
     }
     let array = "/Array :\n1 /Int ,\n; (BSGradStrokeType) ,\n";
     for entry in ["3 /Int (BSGradStrokeType) ,\n", "-1 /Int (BSGradStrokeType) ,\n", "1 /Real (BSGradStrokeType) ,\n", array] {

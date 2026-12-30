@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -1870,11 +1870,12 @@ pub(crate) struct ExpandedMeshes {
 }
 
 impl ExpandedMeshes {
-    /// Expands the gradient meshes among the selected objects and in them ([`expand_meshes_within`]). `None`
-    /// when there are none.
-    pub(crate) fn of_selected(s: &mut Session) -> Result<Option<Self>> {
+    /// Expands the gradient meshes among the selected objects and in them, except those in `held`
+    /// ([`expand_meshes_within`]). `None` when there are none.
+    pub(crate) fn of_selected(s: &mut Session, held: &HashSet<NodeId>) -> Result<Option<Self>> {
         let before = s.doc()?.doc.clone();
-        let meshes = meshes_under(&before, &selected_roots(s)?);
+        let mut meshes = meshes_under(&before, &selected_roots(s)?);
+        meshes.retain(|id| !held.contains(id));
         if meshes.is_empty() {
             return Ok(None);
         }

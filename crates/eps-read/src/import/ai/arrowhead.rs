@@ -240,9 +240,10 @@ impl Parts {
         match &clip.kind {
             NodeKind::Path { guide: true, .. } => Some((PathData::default(), FillRule::NonZero)),
             NodeKind::Group { clip: false, .. } if clip.extras().clip_pieces && !clip.clips_by_overlap() => {
-                let parts = clip.clip_parts(None);
-                let [shapes] = parts.as_slice() else { return None };
-                match shapes.as_slice() {
+                if clip.holds_clip_overlap() {
+                    return None;
+                }
+                match clip.clip_shapes(None).as_slice() {
                     [] => Some((PathData::default(), FillRule::NonZero)),
                     [(path, rule)] => Some((PathData::from_bezpath(path), *rule)),
                     _ => {

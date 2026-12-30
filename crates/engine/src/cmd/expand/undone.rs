@@ -1,9 +1,9 @@
 //! The steps of Expand whose edit was undone because of the document that it would have made, such as one nested
 //! past the limit. The other steps still run.
 
-use serde_json::{Value, json};
+use serde_json::Value;
 
-use super::{EngineError, FillEffects, NO_GRADIENT_FILLS, NOTHING_TO_EXPAND, Result, Session, append_warning, run_raw, with_dropped};
+use super::{EngineError, FillEffects, NO_GRADIENT_FILLS, NOTHING_TO_EXPAND, Result, append_warning, with_dropped};
 use crate::TOO_DEEP;
 use crate::session::OUT_OF_RANGE;
 
@@ -31,9 +31,10 @@ impl Undone {
         Ok(())
     }
 
-    /// Outline the selected type. The refusals of incomplete outlines are errors of Expand.
-    pub(super) fn outline_type(&mut self, s: &mut Session) -> Result<()> {
-        let Err(error) = run_raw(s, "type.createOutlines", &json!({})) else { return Ok(()) };
+    /// Note the `error` of the step that outlines the type when it refuses the document that the step made
+    /// ([`refuses_result`]). The refusals of incomplete outlines are errors of Expand, and any other error is
+    /// left out.
+    pub(super) fn note_type(&mut self, error: EngineError) -> Result<()> {
         if super::super::typecmd::is_incomplete_outline_refusal(&error) {
             return Err(error);
         }
@@ -94,7 +95,11 @@ fn refuses_result(error: &EngineError) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{AppearanceExpansion, EffectObjects, NodeId};
+    use std::collections::HashSet;
+
+    use serde_json::json;
+
+    use super::super::{AppearanceExpansion, EffectObjects, NodeId, Session};
     use super::*;
     use crate::cmd::effectcmd::expand_appearance_except;
 
@@ -109,7 +114,7 @@ mod tests {
     #[test]
     fn an_undone_fill_step_gives_its_reason_and_its_objects_back() {
         for (message, noted) in [(OUT_OF_RANGE, true), (NOTHING_TO_EXPAND, false), (NO_GRADIENT_FILLS, false)] {
-            let mut effects = FillEffects { objects: EffectObjects::new(), left: false };
+            let mut effects = FillEffects::new();
             let (mut undone, before) = (Undone::default(), effects.objects.left);
             let step = |effects: &mut FillEffects| {
                 effects.objects.left -= 5;
@@ -123,7 +128,7 @@ mod tests {
 
     #[test]
     fn undone_steps_give_warnings_in_order_and_the_first_reason_as_an_error() {
-        let mut effects = FillEffects { objects: EffectObjects::new(), left: false };
+        let mut effects = FillEffects::new();
         let mut undone = Undone::default();
         undone.gradient_fills(&mut effects, |_| Err(refusal(TOO_DEEP))).unwrap();
         undone.pattern_fills(&mut effects, |_| Err(refusal(OUT_OF_RANGE))).unwrap();
@@ -157,7 +162,7 @@ mod tests {
         objects.whole.insert(NodeId(rect));
         let (left, whole) = (objects.left, objects.whole.clone());
 
-        let mut unrestored = EffectObjects { left, whole: whole.clone() };
+        let mut unrestored = EffectObjects { left, whole: whole.clone(), held: HashSet::new() };
         let error = expand_appearance_except(&mut s, &json!({}), &mut Vec::new(), true, &mut unrestored).unwrap_err();
         assert_eq!(error.to_string(), TOO_DEEP);
         assert!(unrestored.left < left, "the refused expansion spent part of the object budget");
@@ -172,7 +177,7 @@ mod tests {
     #[test]
     fn a_cancellation_and_a_busy_session_end_the_command() {
         for stop in [|| EngineError::Cancelled, || EngineError::Busy, || EngineError::PluginBusy] {
-            let mut effects = FillEffects { objects: EffectObjects::new(), left: false };
+            let mut effects = FillEffects::new();
             let mut undone = Undone::default();
             let ends = [
                 undone.gradient_fills(&mut effects, |_| Err(stop())),
