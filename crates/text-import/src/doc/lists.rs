@@ -245,7 +245,7 @@ impl Items {
             let definition = u32_at(lfo, 0).and_then(|lsid| definitions.get(&lsid)).copied();
             // LFOData: a character position, then an LFOLVL for each level it changes.
             at += 4;
-            let (mut starts, mut levels) = ([None; LIST_LEVELS], vec![]);
+            let (mut starts, mut levels, mut replaced) = ([None; LIST_LEVELS], vec![], [false; LIST_LEVELS]);
             let mut own = definition.map(|d| d.levels).unwrap_or_default();
             for _ in 0..*lfo.get(12)? {
                 let flags = u32_at(overrides, at + 4)?;
@@ -257,7 +257,8 @@ impl Items {
                     continue;
                 }
                 if let Some(lvl) = lvl
-                    && !levels.iter().any(|l: &Level| l.index == index)
+                    && let Some(replaced) = replaced.get_mut(index)
+                    && !std::mem::replace(replaced, true)
                 {
                     // The start of a level that is replaced is the new level's.
                     start = lvl.start();
