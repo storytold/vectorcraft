@@ -52,6 +52,13 @@ pub(crate) fn startup_titlebar(
     (decision, desktop_keeps_frame)
 }
 
+/// The environment variable that chose the frame of `decision`, if one did. The shared policy falls back to `CRAFT_TITLEBAR` when `VECTORCRAFT_TITLEBAR` is unset or contains invalid Unicode.
+/// A readable but unrecognized `VECTORCRAFT_TITLEBAR` value hides `CRAFT_TITLEBAR`.
+pub(crate) fn titlebar_variable(decision: &Decision, read_env: impl Fn(&str) -> Option<String>) -> Option<&'static str> {
+    decision.overridden?;
+    Some(if read_env("VECTORCRAFT_TITLEBAR").is_some() { "VECTORCRAFT_TITLEBAR" } else { "CRAFT_TITLEBAR" })
+}
+
 /// The shared policy only integrates the frame on a tiling desktop when forced. Reuse that
 /// decision for the saved opt-in while preserving the caption settings the normal launch reads.
 fn opted_into_tiling_frame(backend: Backend, decision: &Decision, read_env: impl Fn(&str) -> Option<String>) -> Frame {

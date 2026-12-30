@@ -235,14 +235,48 @@ fn every_point_of_a_piece_is_measured_against_the_edge() {
     let arc: PathSeg = CubicBez::new(at(0.0, 0.0), at(300.0, 400.0), at(700.0, 400.0), at(1000.0, 0.0)).into();
     let spike: PathSeg = CubicBez::new(at(0.0, 0.0), at(-30.0, 0.0), at(930.0, 0.001), at(1000.0, 0.0)).into();
     let moved = |seg: &PathSeg, by: f64| Affine::translate((0.0, by)) * *seg;
+    let within = |piece: &PathSeg, edge: &PathSeg, reach: f64| all_within(piece, edge, reach, &Work(Cell::new(MAX_STEPS)));
     for edge in [line, arc] {
         for (by, near) in [(0.0, true), (0.03, true), (0.06, false)] {
-            assert_eq!(all_within(&moved(&edge, by), &edge, 0.05), near, "{by}");
-            assert_eq!(all_within(&moved(&edge, by).reverse(), &edge, 0.05), near, "{by}, turned round");
+            assert_eq!(within(&moved(&edge, by), &edge, 0.05), Ok(near), "{by}");
+            assert_eq!(within(&moved(&edge, by).reverse(), &edge, 0.05), Ok(near), "{by}, turned round");
         }
     }
-    assert!(!all_within(&spike, &line, 0.05), "a narrow fold past the end");
-    assert!(all_within(&spike, &line, 1.0));
+    assert_eq!(within(&spike, &line, 0.05), Ok(false), "a narrow fold past the end");
+    assert_eq!(within(&spike, &line, 1.0), Ok(true));
+    // The points it is measured at count as work.
+    assert_eq!(all_within(&moved(&arc, 0.03), &arc, 0.05, &Work(Cell::new(3))), Err(TooManyEdges));
+    assert_eq!(stays_beside(&line, &line, 0.05, &Work(Cell::new(16))), Err(TooManyEdges));
+}
+
+/// The rest of an edge that leaves far from the shape behind and comes back to its corner is not part of the thin gap.
+#[test]
+fn an_edge_that_comes_back_to_its_corner_keeps_its_loop() {
+    let at = |x: f64, y: f64| Point::new(x, y);
+    let corner = |p: Point| Anchor::with_handles(p, p, p);
+    let looped = PathData::single(SubPath::new(
+        vec![
+            Anchor::with_handles(at(0.0, 0.004), at(0.0, 0.004), at(100.0, 0.004)),
+            Anchor::with_handles(at(1.0, 0.004), at(-100.0, 10.004), at(1.0, 0.004)),
+            corner(at(1.0, 20.0)),
+            corner(at(0.0, 20.0)),
+        ],
+        true,
+    ));
+    let right = looped.bounds().unwrap().x1;
+    assert!(right > 20.0);
+    let paths = [rect(-0.01, -10.0, 1.006, 0.0), looped.clone()];
+    for (i, moved) in close_gaps(&non_zero(&paths), 0.01).unwrap() {
+        assert!(i == 0 || (moved.bounds().unwrap().x1 - right).abs() < 0.1, "{moved:?}");
+    }
+
+    let edge = looped.to_bezpath().segments().next().unwrap();
+    let t = 0.0034;
+    assert!(edge.eval(t).distance(edge.end()) < 0.05);
+    assert!(!is_short(&edge, t, 1.0, 0.05) && !is_short(&edge, 1.0, t, 0.05), "the loop between them");
+    assert!(is_short(&edge, 1.0 - 1e-5, 1.0, 0.05) && is_short(&edge, 1.0, 1.0, 0.05));
+    let line: PathSeg = Line::new(at(0.0, 0.0), at(1.0, 0.0)).into();
+    assert!(is_short(&line, 0.96, 1.0, 0.05) && !is_short(&line, 0.9, 1.0, 0.05));
 }
 
 /// A rectangle moves onto the edge of an EvenOdd hole in same-direction contours.
