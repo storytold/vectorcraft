@@ -549,9 +549,11 @@ private editing data. VectorCraft:
   blending mode of each of its fills and strokes, in
   an art style when they are solid colors or shown gradient fills of different gradients, without brushes or
   effects of their own, filled by the non-zero or the even-odd rule and with no Warp, Distort & Transform or Blur effect on the object. A
-  stroke inside or outside the path keeps its alignment in an art style, and so does such a stroke of a type object's own appearance (the alignment of a stroke
-  set on characters is not written); without a style, as the only paint of a path
-  or beside one fill, both opaque and without effects, it is written as its filled outline, with a warning. A
+  stroke inside or outside the path, or with a width profile, stays live in an art style, also as the only paint of a path
+  or beside one fill, and so does such a stroke of a type object's own appearance. A solid stroke inside or
+  outside the characters of type in one run is written as a stroke of the type object; in type with several runs and in threads
+  the characters keep a centered stroke, with a warning. An aligned stroke that overprints or has an arrowhead, and one in a symbol's art or a
+  pattern tile, is written as its filled outline, with a warning. A
   stack with a gradient fill also needs an outline that the object's effects don't leave empty, and room in the file's
   4,000,000 objects for its drawn look, its outline and its opacity mask. A path or
   compound path with Warps on the object, or with Warps and other geometry effects on its fills and strokes, 32 in all at most,

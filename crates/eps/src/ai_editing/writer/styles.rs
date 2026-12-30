@@ -105,7 +105,8 @@ pub(in crate::ai_editing) fn style_links(doc: &Document) -> usize {
 /// style ([`Writer::styled_object`]), by id (a mask's art root shown, as [`Writer::mask`] writes
 /// it): paths and compound paths with points and groups, with live effects, linked to a graphic
 /// style or (paths and compound paths) with a paint stack ([`paint_stack`]), an effect that changes
-/// geometry on a fill or stroke ([`bent_row`]), a brush on a stroke or a stroke with dashes aligned to
+/// geometry on a fill or stroke ([`bent_row`]), a brush on a stroke, a stroke inside or outside the path
+/// or of varying width ([`sided_path`]) or a stroke with dashes aligned to
 /// corners ([`dashed_path`]), images with one Warp ([`warped_image`]) or with other effects
 /// ([`live_effects_image`]), symbol instances with live effects or linked to a graphic style, gradient meshes, blends without type or an opacity
 /// mask and envelopes, with such effects or such a link, nothing baking changes and no fills or strokes
@@ -763,11 +764,12 @@ fn pathfinder_changes(doc: &Document, n: &Node, members: &[Arc<Node>]) -> bool {
 /// its drawn look, and around one with an art style only where the style holds solid colors
 /// ([`super::wraps_held`]), so such an object that shows one fill or stroke at most has no
 /// style for its fills' and strokes' own transparency, which its one path holds, and one with a
-/// hidden stroke of dashes aligned to corners has none for that stroke.
+/// hidden stroke of dashes aligned to corners has none for that stroke. A stroke that a plain line
+/// can't draw ([`sided_path`]) isn't one path in the look, and has its style there too.
 pub(super) fn candidate(n: &Node, wrapping: bool) -> bool {
     let brushed = brushed(n) && matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
     let one_path = || super::visible_items(n).len() <= 1 && n.appearance.items.iter().any(|i| !i.paint().is_none() && super::translucent(i));
-    let stack = paint_stack(n) && !(wrapping && one_path());
+    let stack = sided_path(n) || (paint_stack(n) && !(wrapping && one_path()));
     // Area type is outlined around an object that shows such a stroke, with an art style or not.
     let dashed = dashed_path(n) && (!wrapping || super::visible_items(n).into_iter().any(corner_dashed));
     let effects = !n.appearance.effects.is_empty() || bent_row(n);
@@ -1180,27 +1182,41 @@ pub(super) fn brushed(n: &Node) -> bool {
 /// gradient of its name. Two fills whose gradients share a definition, and so a name, are refused
 /// when their style is read back.
 fn paint_stack(n: &Node) -> bool {
-    if !matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+    if !stack_paints(n) {
         return false;
     }
-    let (mut fills, mut strokes, mut own) = (0usize, 0usize, false);
-    for i in n.appearance.items.iter().filter(|i| !i.paint().is_none()) {
-        match i.paint() {
-            Paint::Solid { .. } => {}
-            Paint::Gradient(_) if i.is_fill() && i.visible() => {}
-            Paint::Gradient(_) | Paint::Pattern { .. } | Paint::None => return false,
+    let painting = || n.appearance.items.iter().filter(|i| !i.paint().is_none());
+    let fills = painting().filter(|i| i.is_fill()).count();
+    painting().any(super::translucent) || fills > 1 || painting().count() - fills > 1
+}
+
+/// Is `n` a path or compound path whose fills and strokes that paint have only the paints a stack
+/// ([`paint_stack`]) has, without brushes or effects of their own, however many they are?
+fn stack_paints(n: &Node) -> bool {
+    let held = |i: &AppearanceItem| match i.paint() {
+        Paint::Solid { .. } => true,
+        Paint::Gradient(_) => i.is_fill() && i.visible(),
+        Paint::Pattern { .. } | Paint::None => false,
+    };
+    matches!(n.kind, NodeKind::Path { .. } | NodeKind::Compound { .. })
+        && n.appearance
+            .items
+            .iter()
+            .filter(|i| !i.paint().is_none())
+            .all(|i| held(i) && i.effects().is_empty() && !matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()))
+}
+
+/// Does path or compound path `n` show a stroke inside or outside it, or one with a width profile,
+/// that an art style holds ([`Writer::stroke_filter`]), among fills and strokes that one holds
+/// ([`stack_paints`]), if only a single one? Without a style the stroke is written as its filled outline.
+fn sided_path(n: &Node) -> bool {
+    let sided = |i: &&AppearanceItem| match i {
+        AppearanceItem::Stroke(s) => {
+            (s.align != StrokeAlign::Center || s.profile.is_some()) && !s.overprint && s.start_arrow.is_none() && s.end_arrow.is_none()
         }
-        if !i.effects().is_empty() || matches!(i, AppearanceItem::Stroke(s) if s.brush.is_some()) {
-            return false;
-        }
-        own |= super::translucent(i);
-        if i.is_fill() {
-            fills += 1;
-        } else {
-            strokes += 1;
-        }
-    }
-    own || fills > 1 || strokes > 1
+        AppearanceItem::Fill(_) => false,
+    };
+    stack_paints(n) && super::visible_items(n).iter().any(sided)
 }
 
 /// Is one pattern fill all that path or compound path `n` paints, shown, opaque, in Normal mode and
@@ -1273,7 +1289,7 @@ pub(super) fn corner_dashed(i: &AppearanceItem) -> bool {
 }
 
 /// Has `n`, one of the [`styled_objects`], an art style only for its fills and strokes
-/// ([`paint_stack`], [`dashed_path`]) and the effects on them ([`warped_path`]): without live effects on
+/// ([`paint_stack`], [`sided_path`], [`dashed_path`]) and the effects on them ([`warped_path`]): without live effects on
 /// the object, one of `doc`'s graphic styles that it has the look of, or a brush?
 fn only_stacked(n: &Node, doc: &Document) -> bool {
     n.appearance.effects.is_empty() && !brushed(n) && n.extras().graphic_style.is_none_or(|id| changed_since(n, id, doc))
@@ -2697,7 +2713,7 @@ impl Writer<'_> {
         }
         let brushed = brushed(orig);
         let warped = warped_path(orig);
-        let own = paint_stack(orig) || dashed_path(orig) || painted_type(orig);
+        let own = paint_stack(orig) || sided_path(orig) || dashed_path(orig) || painted_type(orig);
         let styled = !orig.appearance.effects.is_empty() || brushed || own || warped;
         // Type takes any style the reader reads ([`object_reads`]).
         let held = matches!(orig.kind, NodeKind::Text(_)) || own_style_holds(orig) || warped_image(orig) || live_effects_image(orig) || warped;
@@ -4719,9 +4735,11 @@ impl Writer<'_> {
     /// ([`Self::take_art`]), and an image written before is checked against the limit on image data
     /// after writing: without room for the objects, the name or all the image's pixels, nothing is
     /// written ([`Styling::NoRoom`]), and the object counts neither as written with its graphic style
-    /// nor as written with a brush on its stroke. A stack with a gradient fill ([`graded_stack`]) without
-    /// room for the objects or the name is written as its drawn look instead, which may fit
-    /// ([`Styling::Cut`]), and so are live art and a group that holds type, without the style. So too
+    /// nor as written with a brush on its stroke. A stack with a gradient fill ([`graded_stack`]) and a
+    /// path with a stroke inside or outside it or of varying width ([`sided_path`]) without
+    /// room for the objects or the name are written as their drawn look instead, which may fit
+    /// ([`Styling::Cut`]), and so are live art, a group that holds type and type with the stroke of its
+    /// characters ([`Writer::own_strokes`]), without the style. So too
     /// when some of the look's art, of
     /// the object or of its opacity mask's art is left out for a limit after that, live art, `live`
     /// itself or a member of a group ([`Self::member_lost`]), isn't
@@ -4753,9 +4771,10 @@ impl Writer<'_> {
         let room = self.take_art(1 + own, long_text(name.len()).saturating_add(text));
         self.copied = in_look;
         if !room {
-            // One object, such as a mesh, may still fit without its look, and so may a group of type.
-            let typed_group = matches!(orig.kind, NodeKind::Group { .. }) && holds_type(orig);
-            if !graded_stack(orig) && live.is_none() && !typed_group {
+            // One object, such as a mesh, may still fit without its look, and so may a group of type or
+            // type with its stroke on its characters.
+            let typed = matches!(orig.kind, NodeKind::Group { .. }) && holds_type(orig) || self.own_strokes.contains(&orig.id);
+            if !graded_stack(orig) && !sided_path(orig) && live.is_none() && !typed {
                 return Styling::NoRoom;
             }
             self.replaced_since(charges);
@@ -5722,7 +5741,8 @@ fn in_document_colors<'a>(doc: &Document, ap: &'a Appearance) -> Cow<'a, Appeara
 }
 
 /// Does the reader read object `n` written with style text `text` as it is: a path or compound
-/// path with a style it reads on any object, a paint stack ([`paint_stack`]), one pattern fill
+/// path with a style it reads on any object, a paint stack ([`paint_stack`]), a stroke inside or
+/// outside it or of varying width ([`sided_path`]), one pattern fill
 /// ([`pattern_filled`]) or Warps and effects on fills and strokes ([`warped_path`]), or a group, symbol instance, gradient mesh, blend or envelope with no fills or strokes of its own and no Zig Zag (which the reader compares with the drawn look
 /// of a path or compound path), with effects that move the outline only where the reader reads them
 /// ([`crate::import::parsed_moves_with`]), and Pucker & Bloat and Pathfinder effects only on a group
@@ -5766,7 +5786,7 @@ fn object_reads(
     let zig_zag = || read.appearance.effects.iter().any(|e| e.id == "distort.zigZag");
     let image_reads = read.image_shape && (warped_image(n) || shaped_image(n)) || read.simple && raster_effects_image(n);
     if (image && !image_reads)
-        || (!image && !(read.simple || read.stacked && (paint_stack(n) || pattern_filled(n)) || read.path_warp && warped_path(n)))
+        || (!image && !(read.simple || read.stacked && (paint_stack(n) || sided_path(n) || pattern_filled(n)) || read.path_warp && warped_path(n)))
         || ((group || instance || live) && (!read.appearance.items.is_empty() || zig_zag()))
         || ((instance || matches!(n.kind, NodeKind::Group { clip: true, .. })) && crate::import::puckers_outline(&read.appearance.effects))
         || (!matches!(n.kind, NodeKind::Group { clip: false, .. }) && read.pathfinder)

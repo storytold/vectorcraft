@@ -404,7 +404,11 @@ fn objects_on_path_groups_without_a_form_are_written_plain_with_a_warning() {
         ("an object in a frame of almost no area", |_, g| options(g, |o| o.members[1].frame *= Affine::scale_non_uniform(1e-13, 1.0))),
         ("a child the record doesn't list", |_, g| options(g, |o| o.members.truncate(2))),
         ("an object listed twice", |_, g| options(g, |o| o.members[1] = o.members[0])),
-        ("a stroke inside the path", |_, g| path(g).appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Inside),
+        ("a stroke inside the path", |_, g| {
+            path(g).appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Inside;
+            // Written without an art style, which would keep the stroke on the path.
+            path(g).knockout_shape = true;
+        }),
         ("two strokes on the path", |_, g| {
             path(g).appearance.items.push(AppearanceItem::Stroke(StrokeLayer { opacity: 0.5, ..StrokeLayer::new(solid(LEAF), 4.0) }));
             // Written without an art style, which would hold both on one path.

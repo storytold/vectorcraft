@@ -76,7 +76,7 @@ pub(super) use styles::{
     LARGE_CANVAS_STYLES, StyledMap, UnbakedType, WARPED_PATHS, WarpedArt, applied_groups, baked_copies_lose_warp, defined_groups, style_links,
     styled_definitions, styled_objects, unbaked_type, unstyled_warps, warped_patterns,
 };
-pub(super) use texts::{CHARACTER_STYLES, PARAGRAPH_STYLES, in_styles, wraps_held};
+pub(super) use texts::{CHARACTER_STYLES, PARAGRAPH_STYLES, in_styles, with_own_strokes, wraps_held};
 pub(super) use variables::marked_objects;
 
 #[cfg(test)]
@@ -726,6 +726,8 @@ pub(super) struct Writer<'a> {
     pub(super) texts: texts::TextDoc,
     /// The area type with wrap shapes that may be written as type ([`texts::wraps_held`]).
     pub(super) wraps_held: HashSet<NodeId>,
+    /// The type whose characters' stroke is a stroke of its own here ([`texts::with_own_strokes`]).
+    pub(super) own_strokes: HashSet<NodeId>,
     /// The containers whose hidden members are kept without the geometry effects of the others, or
     /// left out of a definition ([`super::moved_from_hidden`]).
     pub(super) hidden_moved: HashSet<NodeId>,
@@ -1123,6 +1125,7 @@ impl<'a> Writer<'a> {
             asset_refused: HashSet::new(),
             texts: texts::TextDoc::for_document(doc),
             wraps_held: HashSet::new(),
+            own_strokes: HashSet::new(),
             hidden_moved: HashSet::new(),
             wrapped_typed: false,
             cms: vectorcraft_color::cms::active(),
@@ -3875,11 +3878,16 @@ impl<'a> Writer<'a> {
     /// threaded area type names the story of its thread, which its first frame holds
     /// ([`Self::placed_in_thread`]); one with an art style is written by [`Self::with_style`]. In a
     /// drawn look, type is its outlines: the type itself follows the look ([`Self::styled_object`]).
+    /// Type of [`Self::own_strokes`] without an art style is written with that stroke on its characters.
     fn text(&mut self, n: &Node, xy: Xy) {
-        let NodeKind::Text(t) = &n.kind else { return };
         if self.in_look {
             return self.outlined_text(n, xy);
         }
+        // Without an art style for the stroke of its characters, the type keeps it on them.
+        let own = self.drawn == 0 && !self.in_symbol && self.defining.is_empty() && self.own_strokes.contains(&n.id);
+        let on_characters = if own { texts::with_character_stroke(n) } else { None };
+        let n = on_characters.as_ref().unwrap_or(n);
+        let NodeKind::Text(t) = &n.kind else { return };
         // Dynamic Text is written as the sizes its layout draws the type at, and area type's as its
         // word spacing too (the text document's `block_spaced`). It is laid out below, once it is known
         // that the text document can hold it but for those sizes, and that there is room for it.

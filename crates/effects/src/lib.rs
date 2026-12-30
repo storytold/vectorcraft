@@ -116,7 +116,7 @@ pub use brush_box::{BrushBox, brush_art_box};
 pub use clip::{
     ElementSeams, PieceAlpha, WarpSeams, blends_with_its_group, clip_has_effects, clip_members, clip_outline, clip_outline_for_output,
     clip_paint_effects, clip_paints, clipped_warp_piece, clips_partly, expand_clipping, expanded_clip, geometric_clip_outline,
-    intersect as intersect_regions, knockout_outline_box, knockout_silhouette, outline_clip_glyphs, paints_within_knockout_outline,
+    intersect as intersect_regions, knockout_outline_box, knockout_silhouette, outline_clip_glyphs, paints_within_knockout_outline, reads_strokes,
     reshaped_clip_outline, shown_clip_paint, shows_linked_stand_in, unread_warp_pieces, warp_pieces_show_through, warp_pieces_translucent,
     without_clipped_raster,
 };
