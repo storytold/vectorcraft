@@ -815,7 +815,7 @@ impl OwnPaint {
 
 /// The area that `clip`, the clipping path of a marked copy, shows of it. An edit can have given that path
 /// effects, which reshape the area as on the canvas ([`crate::clip::clip_outline`]).
-fn clipped_area(clip: &Node) -> Option<(PathData, FillRule)> {
+pub fn clipped_area(clip: &Node) -> Option<(PathData, FillRule)> {
     if clip.appearance.effects.is_empty() && clip.appearance.items.is_empty() {
         return geometry(clip);
     }
@@ -1725,10 +1725,16 @@ pub(crate) fn transparency_onto_members(n: &mut Node) {
 /// group's or symbol's art, a group of its pieces, whose swatches and patterns must be in `doc`
 /// (without one, pieces that name one are refused and the path stays as it is).
 pub fn shape_art(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Option<Node> {
+    let art = shape_art_with_raised_copies(doc, n, hook)?;
+    Some(without_raised_copies(&art).into_owned())
+}
+
+/// [`shape_art`] with the marked copies of raised members ([`vectorcraft_doc::NodeExtras::raised_copy`]),
+/// which are no shapes and tell where a member is raised.
+pub fn shape_art_with_raised_copies(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> Option<Node> {
     let _operand = OperandArt::enter();
     let _marks = MarkRaised::enter();
-    let art = shape_art_in(doc, n, hook, &SymbolNodes::default())?;
-    Some(without_raised_copies(&art).into_owned())
+    shape_art_in(doc, n, hook, &SymbolNodes::default())
 }
 
 /// [`shape_art`], with the symbol art given so far counted in `nodes`. The effects measure the marked
@@ -2844,6 +2850,18 @@ fn unmarked(mut leaves: Vec<Node>) -> Vec<Node> {
 /// by its place, so `stack` can have other shapes between them and lack some. With `by_paint`, `stack` is in
 /// the order of [`add_own_paint`], and shapes that it stacks apart do not pass over each other.
 fn weaves_of<'a>(raised: &[Vec<po::Raised>], by_paint: bool, stack: impl Iterator<Item = &'a Node>) -> Vec<po::Weave> {
+    weaves_among(raised, by_paint, stack.map(|l| l.extras().woven.as_slice()))
+}
+
+/// Where the areas `raised` raise some shapes of a stack over others. `woven` has, for each shape, back to
+/// front, the members it is part of ([`vectorcraft_doc::NodeExtras::woven`]): `raised[weave]` holds the areas
+/// of the group of members `weave`, and the part of each area is the member it raises.
+pub fn raised_weaves(raised: &[Vec<po::Raised>], woven: &[Vec<WovenPart>]) -> Vec<po::Weave> {
+    weaves_among(raised, false, woven.iter().map(Vec::as_slice))
+}
+
+/// [`weaves_of`] a stack given by the [`vectorcraft_doc::NodeExtras::woven`] of each shape.
+fn weaves_among<'a>(raised: &[Vec<po::Raised>], by_paint: bool, stack: impl Iterator<Item = &'a [WovenPart]>) -> Vec<po::Weave> {
     /// The shapes of a group of members that pass over each other: runs of the stack, and the member that
     /// each run is of.
     #[derive(Default)]
@@ -2855,8 +2873,8 @@ fn weaves_of<'a>(raised: &[Vec<po::Raised>], by_paint: bool, stack: impl Iterato
         return vec![];
     }
     let mut found: BTreeMap<(usize, usize), Runs> = BTreeMap::new();
-    for (i, l) in stack.enumerate() {
-        for w in &l.extras().woven {
+    for (i, woven) in stack.enumerate() {
+        for w in woven {
             let runs = found.entry((w.weave, if by_paint { w.level } else { 0 })).or_default();
             match runs.parts.last_mut() {
                 Some(last) if last.end == i && runs.members.last() == Some(&w.part) => last.end = i + 1,

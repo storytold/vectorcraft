@@ -124,14 +124,15 @@ pub use distort::{
 };
 pub use drawn::{BrushArt, MAX_LOOKED_AT, any_blend_step, art_draws};
 pub use group::{
-    OutlineHook, PATHFINDER_AFTER_PAINT, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_OPTION_KEYS, PATHFINDER_OPTIONS_DOC, PaintRows,
-    PathfinderEffectOptions, SharedSymbolArt, after_paint_matters, applies_after_paint, compound_shape_area, compound_shape_art,
-    compound_shape_too_complex, counting_three_d_members, cuts_members, drawing_three_d_members, draws, draws_effects, each_own_paint_art,
-    evaluate_container, evaluate_container_rows, evaluate_container_unprojected, evaluate_container_with_paint_budget, finish_solids,
-    has_container_appearance, has_pathfinder, has_paths_only_effects_around, has_plain_group_paint, holds_pathfinder, is_clear_path, is_pathfinder,
-    is_unpainted_path, keeps_members_three_d, leaves_members_apart, measuring_three_d_members, member_leaves, member_shapes, paint_groups, paints,
-    paints_when_shown, pathfinder_children, pinned_container_appearance, reaches_instances, replaces_members, reshapes_three_d_members,
-    settle_raised_copies, shape_art, solids_may_carry_raster, takes_part, takes_pathfinder_options, within_budget as pathfinder_within_budget,
+    OutlineHook, PATHFINDER_AFTER_PAINT, PATHFINDER_EFFECT_PRECISION, PATHFINDER_EFFECTS, PATHFINDER_MAX_SEGMENTS, PATHFINDER_OPTION_KEYS,
+    PATHFINDER_OPTIONS_DOC, PaintRows, PathfinderEffectOptions, SharedSymbolArt, after_paint_matters, applies_after_paint, clipped_area,
+    compound_shape_area, compound_shape_art, compound_shape_too_complex, counting_three_d_members, cuts_members, drawing_three_d_members, draws,
+    draws_effects, each_own_paint_art, evaluate_container, evaluate_container_rows, evaluate_container_unprojected,
+    evaluate_container_with_paint_budget, finish_solids, has_container_appearance, has_pathfinder, has_paths_only_effects_around,
+    has_plain_group_paint, holds_pathfinder, is_clear_path, is_pathfinder, is_unpainted_path, keeps_members_three_d, leaves_members_apart,
+    measuring_three_d_members, member_leaves, member_shapes, paint_groups, paints, paints_when_shown, pathfinder_children,
+    pinned_container_appearance, raised_weaves, reaches_instances, replaces_members, reshapes_three_d_members, settle_raised_copies, shape_art,
+    shape_art_with_raised_copies, solids_may_carry_raster, takes_part, takes_pathfinder_options, within_budget as pathfinder_within_budget,
 };
 pub use lighting::opaque_paint;
 pub use lighting_presets::{LIGHTING_PRESETS, LightingPreset, lighting_preset_params, matching_lighting_preset};
@@ -169,16 +170,17 @@ pub use reshape::type_path_draws;
 pub use reshape::{
     InstanceEffectTransfer, InstanceRowEffects, SYMBOL_ART_MAX_NODES, TypeRowLayout, add_instance_row_effects, add_instance_row_effects_to_parts,
     art_stage_maps, canvas_art, clip_region_path, clipping_text_outline, clipping_text_runs, clipping_type_art, container_outer_effects,
-    copies_carry_raster, cuts_to_stroke, drawn_outer_effects, expand_outlined, expand_outlined_with_type_row_raster, follows_image_pixels,
-    geometry_makes_copies, gives_image_shape, has_copied_row_raster, has_gradient_copies, has_instance_row_raster, has_item_geometry,
-    has_painted_effects, has_painted_stroke_effect, has_painted_type_frame, has_transform_art, has_transform_copies, has_transform_options,
-    has_type_row_raster, image_paint, instance_as_art, instance_as_drawn, item_image_group, needs_outline, outer_effects, outline_art,
-    outline_art_with_complete_inlines, outline_text, outline_text_to_paint, outline_text_with_complete_graphics, outline_text_with_graphics,
-    outline_text_with_inlines, outline_text_with_instances, outlining_clip_in, paint_run_piece, paint_type_piece, painted_row_effects,
-    placed_image_group, places_art_images, places_item_images, project_leaves, project_leaves_reserving, reshape, reshape_type_checked,
-    reshape_type_rows_as, reshape_type_with_inline_art_checked, reshape_with_complete_inlines, separate_clipping_text_paint, separate_type_clip,
-    split_type_rows, stroke_boundary, take_row_copies, try_separate_type_clip, try_separate_type_clip_reserving, type_outline, type_row_split_fits,
-    unmark_inlines, unpainted_clipping_text_runs, whole_type_outline, whole_type_outline_of,
+    copies_carry_raster, cuts_to_stroke, drawn_inline_graphics_art, drawn_outer_effects, expand_outlined, expand_outlined_with_type_row_raster,
+    follows_image_pixels, geometry_makes_copies, gives_image_shape, has_copied_row_raster, has_gradient_copies, has_instance_row_raster,
+    has_item_geometry, has_painted_effects, has_painted_stroke_effect, has_painted_type_frame, has_transform_art, has_transform_copies,
+    has_transform_options, has_type_row_raster, image_paint, inline_graphics_art, instance_as_art, instance_as_drawn, item_image_group,
+    makes_separate_copies, needs_outline, outer_effects, outline_art, outline_art_with_complete_inlines, outline_text, outline_text_to_paint,
+    outline_text_with_complete_graphics, outline_text_with_graphics, outline_text_with_inlines, outline_text_with_instances, outlining_clip_in,
+    paint_run_piece, paint_type_piece, painted_row_effects, placed_image_group, places_art_images, places_item_images, project_leaves,
+    project_leaves_reserving, reshape, reshape_type_checked, reshape_type_rows_as, reshape_type_with_inline_art_checked,
+    reshape_with_complete_inlines, separate_clipping_text_paint, separate_type_clip, split_type_rows, stroke_boundary, take_row_copies,
+    try_separate_type_clip, try_separate_type_clip_reserving, type_outline, type_row_split_fits, unmark_inlines, unpainted_clipping_text_runs,
+    whole_type_outline, whole_type_outline_of,
 };
 pub use revolve::{
     CLASSIC_REVOLVE, REVOLVE, has_revolve, is_revolve, revolve_art, revolve_art_draft_in, revolve_art_drawn_in, revolve_art_in, revolve_options,
