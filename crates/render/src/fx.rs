@@ -97,8 +97,8 @@ pub(crate) use bounds::{effect_cull_bounds_with_budget, visual_bounds};
 #[cfg(test)]
 pub(crate) use brush_reach::made_brush_art_bounds;
 pub(crate) use brush_reach::{
-    brush_art_bounds, brush_art_bounds_each, clip_brush_art_bounds, object_brush_bounds, object_brush_cull_bounds, pieces_bounds, pieces_outline,
-    with_brush_art_bounds,
+    brush_art_bounds, brush_art_bounds_each, clip_brush_art_bounds, container_brush_boxes, object_brush_bounds, object_brush_cull_bounds,
+    pieces_bounds, pieces_outline, with_brush_art_bounds,
 };
 #[cfg(test)]
 pub(crate) use entries::Drawn;

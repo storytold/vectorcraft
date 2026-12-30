@@ -2561,7 +2561,7 @@ impl<'a> Printed<'a> {
     }
 
     /// Where `n` paints, its effects applied as far as the output applies them
-    /// ([`vectorcraft_render::bounds_within_limit`]).
+    /// ([`vectorcraft_render::painted_bounds_within_limit`]).
     fn painted_bounds(&self, n: &Node) -> Option<Rect> {
         self.bounds_painted_in(self.paints_around, n)
     }
@@ -2857,11 +2857,11 @@ impl<'a> Printed<'a> {
 
     /// [`Self::painted_bounds`] of `n`. `painted`: whether a group or layer around it paints its shape.
     fn bounds_painted_in(&self, painted: bool, n: &Node) -> Option<Rect> {
-        use vectorcraft_render::{bounds_within_limit, painted_bounds_with};
+        use vectorcraft_render::painted_bounds_within_limit;
 
-        let Some(fits) = self.without_clip_copies() else { return bounds_within_limit(&self.boxes.unmeasured(), n, painted_bounds_with) };
+        let Some(fits) = self.without_clip_copies() else { return painted_bounds_within_limit(&self.boxes.unmeasured(), n) };
         let changed = fits.clips.art(painted, n);
-        bounds_within_limit(&fits.d.symbol_boxes_by(&fits.symbols), changed.as_ref().unwrap_or(n), painted_bounds_with)
+        painted_bounds_within_limit(&fits.d.symbol_boxes_by(&fits.symbols), changed.as_ref().unwrap_or(n))
     }
 
     /// Whether what `n` paints, its effects applied, meets one of `areas`.

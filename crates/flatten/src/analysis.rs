@@ -3459,8 +3459,12 @@ pub fn painted(n: &Node) -> Option<Rect> {
     let no_symbols = Document::new(0.0, 0.0);
     let symbols = no_symbols.symbol_boxes();
     let brushed = vectorcraft_brush::reach_within(&symbols, n) > 0.0;
-    let measure = if brushed { vectorcraft_render::painted_bounds_with } else { vectorcraft_render::effect_bounds };
-    craft_geom::union_opt(Some(b), vectorcraft_render::bounds_within_limit(&symbols, n, measure))
+    let drawn = if brushed {
+        vectorcraft_render::painted_bounds_within_limit(&symbols, n)
+    } else {
+        vectorcraft_render::bounds_within_limit(&symbols, n, vectorcraft_render::effect_bounds)
+    };
+    craft_geom::union_opt(Some(b), drawn)
 }
 
 /// Where the effects `fx` on art over `bounds` paint: each around what the ones before it painted.

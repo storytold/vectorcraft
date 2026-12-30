@@ -337,21 +337,23 @@ impl Document {
                     if brush(clip, true, rect, exact) {
                         return true;
                     }
+                    if brush(c, false, rect, exact) {
+                        return true;
+                    }
                     if !exact {
                         // The part of `rect` inside the clip's box lies inside `rect`.
                         return rest.any(|m| has(m, s, rect, false, brush));
                     }
                     // The members show only inside the clip's box.
-                    let Some(b) = c.visual_bounds_with(s).filter(|b| meets(Some(*b), rect)) else { return false };
-                    let inside = Rect::new(b.x0.max(rect.x0), b.y0.max(rect.y0), b.x1.min(rect.x1), b.y1.min(rect.y1));
+                    let Some(b) = clip.clip_box(Some(s)).filter(|b| b.overlaps(rect)) else { return false };
+                    let inside = b.intersect(rect);
                     rest.any(|m| has(m, s, inside, true, brush))
                 }
-                NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => children.iter().any(|m| has(m, s, rect, exact, brush)),
-                NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => false,
-                NodeKind::Path { .. } | NodeKind::Compound { .. } | NodeKind::Text(_) => {
-                    art_box_meets(c, s, rect, exact) || brush(c, false, rect, exact)
+                NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } => {
+                    brush(c, false, rect, exact) || children.iter().any(|m| has(m, s, rect, exact, brush))
                 }
-                _ => art_box_meets(c, s, rect, exact),
+                NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } => false,
+                _ => art_box_meets(c, s, rect, exact) || brush(c, false, rect, exact),
             }
         }
         self.layers.iter().any(|l| has(l, symbols, rect, exact, brush))
