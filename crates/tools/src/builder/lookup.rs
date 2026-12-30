@@ -676,6 +676,10 @@ fn collect_members<'a>(n: &'a Node, take: Take<'_>, out: &mut Vec<&'a Node>) {
             );
         }
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().for_each(|c| collect_members(c, take, out)),
+        // A live Blend reaches shapes_of, which reads it as its evaluated steps; other takes
+        // (Fill Area) still drop it. Hidden and locked Blends already returned above and are
+        // filtered by take.uses().
+        NodeKind::Blend { .. } if matches!(take, Take::Builder(_)) => out.push(n),
         _ => {}
     }
 }
@@ -736,7 +740,7 @@ pub fn shapes_for<'a>(doc: &'a Document, roots: &[NodeId]) -> (Vec<po::Shape>, V
 /// The outlines of the members `take` picks from the given roots, keyed by leaf index, with the
 /// members they came from. Hidden and locked members give nothing, and neither does a root in a
 /// locked or hidden group or layer.
-fn shapes_of<'a>(doc: &'a Document, roots: &[NodeId], take: Take) -> (Vec<po::Shape>, Vec<&'a Node>) {
+fn shapes_of<'a>(doc: &'a Document, roots: &[NodeId], take: Take, open_filled_as_closed: bool) -> (Vec<po::Shape>, Vec<&'a Node>) {
     let mut lv = vec![];
     for id in roots {
         if let Some(n) = doc.node(*id)
@@ -748,8 +752,33 @@ fn shapes_of<'a>(doc: &'a Document, roots: &[NodeId], take: Take) -> (Vec<po::Sh
     let mut shapes = vec![];
     let mut used = vec![];
     for l in lv {
-        if take.uses(l)
-            && let Some((p, r)) = if take.whole_clip(l) { clip_area(doc, l) } else { node_outline(l) }
+        if !take.uses(l) {
+            continue;
+        }
+        // A live Blend is an input as its evaluated steps, without expanding it: each step
+        // contributes its path or compound leaves, keyed by the Blend itself. Only the Shape
+        // Builder reads a Blend this way; Fill Area keeps the member collector's behaviour.
+        if matches!(take, Take::Builder(_)) && matches!(l.kind, NodeKind::Blend { .. }) {
+            let mut steps = vec![];
+            blend_leaves(l, &mut steps);
+            for step in &steps {
+                if let Some((mut p, r)) = node_outline(step)
+                    && mappable(&p)
+                {
+                    if open_filled_as_closed && step.appearance.has_drawn_fill() && !doc.hides_open_fill_of(l.id) {
+                        for sp in p.subpaths.iter_mut().filter(|sp| !sp.closed) {
+                            if po::encloses_area(sp) {
+                                *sp = sp.closed_for_fill();
+                            }
+                        }
+                    }
+                    shapes.push(po::Shape::new(p, r, used.len() as u64));
+                    used.push(l);
+                }
+            }
+            continue;
+        }
+        if let Some((p, r)) = if take.whole_clip(l) { clip_area(doc, l) } else { node_outline(l) }
             && mappable(&p)
         {
             shapes.push(po::Shape::new(p, r, used.len() as u64));
@@ -757,6 +786,22 @@ fn shapes_of<'a>(doc: &'a Document, roots: &[NodeId], take: Take) -> (Vec<po::Sh
         }
     }
     (shapes, used)
+}
+
+/// The path and compound leaves of `n` as it is drawn, evaluating a live Blend (and any Blend in
+/// its steps) into its keys and generated steps. Hidden and locked art gives nothing, as with
+/// [`collect_members`].
+fn blend_leaves(n: &Node, out: &mut Vec<Node>) {
+    if !n.visible || n.locked {
+        return;
+    }
+    match &n.kind {
+        NodeKind::Blend { .. } => vectorcraft_doc::live::expand_live(n).iter().for_each(|step| blend_leaves(step, out)),
+        NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => {}
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => out.push(n.clone()),
+        NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => children.iter().for_each(|c| blend_leaves(c, out)),
+        _ => {}
+    }
 }
 
 /// Does a fill of `leaf`, an object of `doc`, draw over the area of its open subpaths, so that
@@ -804,7 +849,7 @@ pub(super) fn area_shapes<'a>(doc: &'a Document, roots: &[NodeId], open_filled_a
 
 /// [`area_shapes`] of the members `take` picks.
 fn outlines_of<'a>(doc: &'a Document, roots: &[NodeId], open_filled_as_closed: bool, take: Take) -> (Vec<po::Shape>, Vec<&'a Node>) {
-    let (mut shapes, leaves) = shapes_of(doc, roots, take);
+    let (mut shapes, leaves) = shapes_of(doc, roots, take, open_filled_as_closed);
     for (s, l) in shapes.iter_mut().zip(&leaves) {
         if named(l, EDGE_NAME) && doc.parent_of(l.id).and_then(|p| doc.node(p)).is_some_and(is_live_paint) {
             // A closed edge opens at its first anchor and keeps its closing segment.

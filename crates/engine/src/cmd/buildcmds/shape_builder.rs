@@ -8,10 +8,10 @@ use super::super::intertwine::fit_freed_wraps;
 use super::super::pathops::Style;
 use super::super::textwrap_results::{warn_then_dropped, with_dropped};
 use super::{
-    Arc, Beside, BuilderMap, Document, EngineError, FillRule, Node, NodeId, Paint, PathData, Point, Rect, Result, Selection, Session, Touched, Value,
-    as_one_key, b, bad, builder_root_ids, check_numbers, fill_param, finite, gap_param, ids_json, is_blend_key, json, marquee_param, named_ids,
-    number_or, paint_param, po, point_param, points_param, remnant, replace_leaves, replace_with_pieces, replaced_unit, sb_gaps_too_many, shape_node,
-    switch_or, without_protected_members,
+    Arc, Beside, BuilderMap, Document, EngineError, FillRule, Node, NodeId, NodeKind, Paint, PathData, Point, Rect, Result, Selection, Session,
+    Touched, Value, as_one_key, b, bad, builder_root_ids, check_numbers, fill_param, finite, gap_param, ids_json, is_blend_key, json, marquee_param,
+    named_ids, number_or, paint_param, po, point_param, points_param, remnant, replace_leaves, replace_with_pieces, replaced_unit, sb_gaps_too_many,
+    shape_node, switch_or, without_protected_members,
 };
 
 /// Give `n` the fill (`fill`) or stroke `paint`, fitted to the box it paints when it is a current
@@ -279,9 +279,7 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
     type Built = (Vec<NodeId>, Option<NodeId>, Touched, Option<NodeId>, bool);
     let build = |d: &mut Document, sel: &mut Selection| -> Result<Built> {
         let before = d.clone();
-        let (map, leaves) = merge_map(d, &roots, &how, erase || split_tol.is_some(), shared.as_ref());
-        let map = &*map;
-        let outlines = if split_tol.is_some() { b::drawn_outlines(d, &leaves.iter().collect::<Vec<_>>()) } else { vec![] };
+        let (mut map, mut leaves) = merge_map(d, &roots, &how, erase || split_tol.is_some(), shared.as_ref());
         if map.shapes.is_empty() {
             return Err(EngineError::Other("Shape Builder: select paths or compound paths".into()));
         }
@@ -290,7 +288,57 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
         if map.gaps_limited() {
             return Err(sb_gaps_too_many());
         }
-        let click = pts.first().copied().zip(split_tol);
+        let mut touched = map.merge_touched(&pts, marquee, piece_tol);
+        // A click that touches nothing may still split a stroke below.
+        if touched.is_empty() && pts.first().copied().zip(split_tol).is_none() {
+            return Err(EngineError::Other("Shape Builder: no region under the pointer".into()));
+        }
+        // A live Blend touched by the merge is expanded, only that Blend, in this same edit, so the
+        // merge below works on real steps and one undo restores the Blend. Untouched Blends stay live.
+        let mut expanded = false;
+        let blend_ids: Vec<NodeId> = {
+            let mut ids: Vec<NodeId> = vec![];
+            for &r in &touched.regions {
+                if let Some((region, ..)) = map.regions.get(r) {
+                    for &src in &region.sources {
+                        if let Some(leaf) = leaves.get(src)
+                            && matches!(leaf.kind, NodeKind::Blend { .. })
+                            && !ids.contains(&leaf.id)
+                        {
+                            ids.push(leaf.id);
+                        }
+                    }
+                }
+            }
+            for (list, pieces) in [(&touched.lines, &map.lines), (&touched.edges, &map.edges)] {
+                for &k in list {
+                    if let Some(key) = pieces.get(k).map(|(l, _)| l.key)
+                        && let Some(leaf) = leaves.get(key as usize)
+                        && matches!(leaf.kind, NodeKind::Blend { .. })
+                        && !ids.contains(&leaf.id)
+                    {
+                        ids.push(leaf.id);
+                    }
+                }
+            }
+            ids
+        };
+        if !touched.is_empty() && !blend_ids.is_empty() {
+            let mut left = vectorcraft_doc::live::max_generated();
+            super::super::live::expand_blends(d, &roots, &mut left, None, |n| blend_ids.contains(&n.id))?;
+            (map, leaves) = merge_map(d, &roots, &how, erase || split_tol.is_some(), None);
+            if map.gaps_limited() {
+                return Err(sb_gaps_too_many());
+            }
+            touched = map.merge_touched(&pts, marquee, piece_tol);
+            if touched.is_empty() {
+                return Err(EngineError::Other("Shape Builder: no region under the pointer".into()));
+            }
+            expanded = true;
+        }
+        let map = &*map;
+        let outlines = if split_tol.is_some() && !expanded { b::drawn_outlines(d, &leaves.iter().collect::<Vec<_>>()) } else { vec![] };
+        let click = pts.first().copied().zip(split_tol).filter(|_| !expanded);
         if let Some((ids, split, touched)) =
             split_stroke(d, &roots, (&leaves, &outlines), map, click, open_filled_as_closed, (fill.as_ref(), shaped))?
         {
@@ -298,13 +346,18 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
             sel.set(ids.iter().copied());
             return Ok((ids, None, touched, Some(split), false));
         }
-        let touched = map.merge_touched(&pts, marquee, piece_tol);
+        // A split that was refused (whole path, or all but a speck) leaves nothing touched:
+        // refuse as outside every region, as before the Blend expansion check above.
         if touched.is_empty() {
             return Err(EngineError::Other("Shape Builder: no region under the pointer".into()));
         }
         // The tool computed this merge on another thread when it would come out the same.
         let ready = prepared.as_ref().filter(|m| {
-            std::ptr::eq(m.map.as_ref(), map) && m.how == how && m.touched == touched && m.art.leaves_in(d, &roots, open_filled_as_closed).is_some()
+            std::ptr::eq(m.map.as_ref(), map)
+                && !expanded
+                && m.how == how
+                && m.touched == touched
+                && m.art.leaves_in(d, &roots, open_filled_as_closed).is_some()
         });
         let computed;
         let parts = match ready {

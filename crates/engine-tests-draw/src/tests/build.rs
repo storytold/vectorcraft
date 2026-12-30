@@ -11582,3 +11582,99 @@ fn shape_builder_merges_rosette_rings_cleanly_however_a_petal_turns() {
     rosette_rings_merge_cleanly(&[(7, &[-45.0])]);
     rosette_rings_merge_cleanly(&[(4, &[100.0, 80.0])]);
 }
+
+/// A live Blend of two overlapping filled rectangles, with two generated steps.
+fn rect_blend(s: &mut Session) -> NodeId {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    s.edit("Make blend", |d, _| {
+        let mut key = |x: f64| {
+            Node::path(d.alloc_id(), craft_geom::shapes::rectangle(Rect::new(x, 0.0, x + 100.0, 100.0)), vectorcraft_doc::Appearance::default_art())
+        };
+        let children = vec![Arc::new(key(0.0)), Arc::new(key(50.0))];
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(2), ..Default::default() };
+        let id = d.alloc_id();
+        Ok(d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Blend { children, spec: Box::new(spec) }))?)
+    })
+    .unwrap()
+}
+
+/// A live Blend of two unfilled open lines.
+fn line_blend(s: &mut Session) -> NodeId {
+    use vectorcraft_doc::{BlendSpacing, BlendSpec};
+    s.edit("Make line blend", |d, _| {
+        let mut key = |y: f64| {
+            let mut ap = vectorcraft_doc::Appearance::default_art();
+            ap.set_fill(Paint::None);
+            Node::path(d.alloc_id(), PathData::single(craft_geom::SubPath::polyline(&[Point::new(0.0, y), Point::new(200.0, y)], false)), ap)
+        };
+        let children = vec![Arc::new(key(40.0)), Arc::new(key(60.0))];
+        let spec = BlendSpec { spacing: BlendSpacing::Steps(1), ..Default::default() };
+        let id = d.alloc_id();
+        Ok(d.insert(d.default_layer(), 0, Node::new(id, NodeKind::Blend { children, spec: Box::new(spec) }))?)
+    })
+    .unwrap()
+}
+
+fn region_summary(s: &mut Session, ids: &[NodeId]) -> Vec<Value> {
+    // Bounds and area only: live sources name the Blend, expanded sources name its steps.
+    let mut regions = s.execute("shapeBuilder.regions", &json!({ "ids": ids.iter().map(|i| i.0).collect::<Vec<_>>() })).unwrap()["regions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|r| json!({ "bounds": r["bounds"], "area": r["area"] }))
+        .collect::<Vec<_>>();
+    let bound = |r: &Value, i: usize| r["bounds"].as_array().unwrap()[i].as_f64().unwrap();
+    regions.sort_by(|a, b| {
+        bound(a, 0)
+            .partial_cmp(&bound(b, 0))
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| bound(a, 1).partial_cmp(&bound(b, 1)).unwrap_or(std::cmp::Ordering::Equal))
+    });
+    regions
+}
+
+#[test]
+fn shape_builder_regions_and_merge_treat_a_live_blend_as_its_steps() {
+    // Live: regions come from the evaluated steps, and a merge expands only the touched Blend,
+    // in the same single undo step.
+    let mut live = session();
+    let blend = rect_blend(&mut live);
+    let live_regions = region_summary(&mut live, &[blend]);
+    assert!(live_regions.len() >= 3, "{live_regions:?}");
+    assert!(s_execute_err(&mut live, "shapeBuilder.merge", &json!({ "ids": [blend.0], "points": [[500.0, 500.0]] })));
+    assert!(matches!(node(&live, blend).kind, NodeKind::Blend { .. }), "a missed merge leaves the Blend live");
+
+    // Expanded control: the same regions, by bounds and area.
+    let mut expanded = session();
+    let control = rect_blend(&mut expanded);
+    expanded.execute("select.set", &json!({ "ids": [control.0] })).unwrap();
+    expanded.execute("object.blend.expand", &json!({})).unwrap();
+    let control_regions = region_summary(&mut expanded, &[control]);
+    assert_eq!(live_regions, control_regions);
+
+    let r = live.execute("shapeBuilder.merge", &json!({ "ids": [blend.0], "points": [[10.0, 50.0], [60.0, 50.0]] })).unwrap();
+    assert!(r["regions"].as_u64().unwrap() >= 2, "{r}");
+    assert!(!matches!(node(&live, blend).kind, NodeKind::Blend { .. }), "a touched Blend is expanded by the merge");
+    live.execute("edit.undo", &json!({})).unwrap();
+    assert!(matches!(node(&live, blend).kind, NodeKind::Blend { .. }), "one undo restores the live Blend");
+}
+
+fn s_execute_err(s: &mut Session, cmd: &str, params: &Value) -> bool {
+    s.execute(cmd, params).is_err()
+}
+
+#[test]
+fn shape_builder_regions_mix_a_lines_only_blend_with_a_filled_blend() {
+    let mut live = session();
+    let lines = line_blend(&mut live);
+    let filled = rect_blend(&mut live);
+    let live_regions = region_summary(&mut live, &[lines, filled]);
+    assert!(!live_regions.is_empty(), "the filled Blend still yields regions beside a lines-only Blend");
+
+    let mut expanded = session();
+    let lines2 = line_blend(&mut expanded);
+    let filled2 = rect_blend(&mut expanded);
+    expanded.execute("select.set", &json!({ "ids": [lines2.0, filled2.0] })).unwrap();
+    expanded.execute("object.blend.expand", &json!({})).unwrap();
+    assert_eq!(live_regions, region_summary(&mut expanded, &[lines2, filled2]));
+}
