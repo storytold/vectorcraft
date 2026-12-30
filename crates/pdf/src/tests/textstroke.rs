@@ -1131,10 +1131,10 @@ fn type_without_paint_makes_no_knockout_group() {
 /// text object that the first of them follows as in a paragraph. Lines that paint apart join as before.
 #[test]
 fn a_line_of_another_text_object_leaves_the_knockout_group_of_the_lines_after_it() {
-    let sizes = |x: f64| {
+    let sizes = |placed: &[(usize, f64, f64)]| {
         let mut d = Document::new(300.0, 200.0);
         let mut lines = vec![];
-        for (object, x, down) in [(0, 20.0, 0.0), (1, 20.0, 48.0), (1, x, 48.0)] {
+        for &(object, x, down) in placed {
             let (mut n, facts) = typed_line(&mut d, "H", x, red_fill(), 0.5);
             if let NodeKind::Text(t) = &mut n.kind {
                 t.xf = kurbo::Affine::translate((0.0, down)) * t.xf;
@@ -1144,8 +1144,13 @@ fn a_line_of_another_text_object_leaves_the_knockout_group_of_the_lines_after_it
         }
         rebuilt(&mut d, lines, |_| {}).iter().map(|n| n.children().map_or(1, Vec::len)).collect::<Vec<_>>()
     };
-    assert_eq!(sizes(30.0), [1, 2], "the last two overlap");
-    assert_eq!(sizes(80.0), [1, 1], "the last is apart, and the first two are one object");
+    let after_another = |x: f64| sizes(&[(0, 20.0, 0.0), (1, 20.0, 48.0), (1, x, 48.0)]);
+    assert_eq!(after_another(30.0), [1, 2], "the last two overlap");
+    assert_eq!(after_another(80.0), [1, 1], "the last is apart, and the first two are one object");
+    // The lines of the other object may be between lines of this one.
+    let around_another = |x: f64| sizes(&[(1, 20.0, 0.0), (0, 20.0, 48.0), (1, 20.0, 96.0), (1, x, 96.0)]);
+    assert_eq!(around_another(30.0), [1, 2], "the first two are one object, and the last two overlap");
+    assert_eq!(around_another(80.0), [1, 1], "the last is apart, and the first three are one object");
 }
 
 /// Replacement text (`ActualText`) that is wider than the glyph the file draws for it counts with the ink it is
@@ -2158,6 +2163,21 @@ fn knocked_out(d: &Document) -> Vec<Vec<&'static str>> {
         }
     });
     groups
+}
+
+/// A see-through stroke that comes off a line of replacement text counts with the text it strokes alone: opaque type
+/// under another span of that line is in no knockout group with it, and type under the stroke is.
+#[test]
+fn a_stroke_off_a_line_counts_only_the_replacement_text_it_strokes() {
+    let font = b"<< /Type /Font /Subtype /TrueType /BaseFont /SourceSans3-Regular /Encoding /WinAnsiEncoding /FirstChar 46 /LastChar 66 /Widths [249 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 544 588] >>";
+    // The stroke is in a group with its own fill, which it shows.
+    for (x, size) in [(0, 2), (26, 3)] {
+        let spans = "/Span << /ActualText (W) >> BDC (A) Tj EMC 2 Tr /Span << /ActualText (B) >> BDC (B) Tj EMC 0 Tr";
+        let content = format!("/G gs 0.5 w 1 0 0 rg /F 30 Tf {x} 16 Td (.) Tj {} -16 Td {spans}", -x);
+        let d = import(&super::actual_text::custom_pdf(&content, font, "/ExtGState << /G << /ca 1 /CA 0.5 >> >>", &[])).unwrap();
+        assert_eq!(type_looks(&d).len(), 3, "{x}: {:?}", type_looks(&d));
+        assert_eq!(knocked_out(&d), [vec!["type"; size]], "{x}: {:?}", type_looks(&d));
+    }
 }
 
 /// A see-through or blended glyph of a span drawn over one of its text object is in a knockout group with

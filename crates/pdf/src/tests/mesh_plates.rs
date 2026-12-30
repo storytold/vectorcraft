@@ -185,11 +185,23 @@ fn separations_warn_about_a_mesh_on_the_artboards_that_print() {
             assert_eq!(ink_warnings(d, &set), expected, "{what}, range {}, bleed {:?}", set.range, set.bleed);
         }
     }
+    // An artboard that is skipped as blank prints no bleed either.
+    let mut third = direct.artboards[0].clone();
+    third.id += 2;
+    third.rect = Rect::new(1000.0, 0.0, 1200.0, 100.0);
+    direct.artboards.push(third);
+    let look = Appearance::basic(Paint::solid(CYAN), Paint::None, 0.0);
+    let square = Node::path(NodeId(902), shapes::rectangle(Rect::new(1010.0, 10.0, 1050.0, 50.0)), look);
+    direct.insert(direct.default_layer(), 0, square).unwrap();
+    for (skip_blank, expected) in [(false, 1), (true, 0)] {
+        let set = PrintSettings { skip_blank, ..range("2-3", 72.0) };
+        assert_eq!(ink_warnings(&direct, &set), expected, "skip blank artboards: {skip_blank}");
+    }
 }
 
-/// A file whose mesh lost its ink gives the warning when a brush on the printed artboard shows it, also when the file is
-/// placed on another artboard too, and when it is in a symbol or a pattern of the brush. A symbol that draws a brushed
-/// stroke is left out of the brush, and so is the file in it.
+/// A file whose mesh lost its ink gives the warning when a brush on the printed artboard shows it, itself or in a symbol
+/// or a pattern, also when the file is placed on another artboard too. A stroke with that brush on another artboard gives
+/// none. A symbol that draws a brushed stroke is left out of the brush, and so is the file in it.
 #[test]
 fn separations_warn_about_a_mesh_in_a_file_that_a_brush_shows() {
     use std::sync::Arc;
@@ -201,14 +213,15 @@ fn separations_warn_about_a_mesh_in_a_file_that_a_brush_shows() {
         let look = Appearance::basic(paint, Paint::None, 0.0);
         Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look)
     };
-    for (key, tile, brushed, beside, expected) in [
-        ("mesh-in-brush", "file", true, false, 1),
-        ("mesh-in-brush-and-beside", "file", true, true, 1),
-        ("mesh-beside", "file", false, true, 0),
-        ("mesh-in-symbol", "symbol", true, false, 1),
-        ("mesh-in-symbol-beside", "symbol", false, true, 0),
-        ("mesh-in-pattern", "pattern", true, false, 1),
-        ("mesh-in-brushed-symbol", "brushed symbol", true, false, 0),
+    for (key, stroke, tile, beside, expected) in [
+        ("mesh-in-brush", Some((20.0, 1.0)), "file", false, 1),
+        ("mesh-in-brush-and-beside", Some((20.0, 1.0)), "file", true, 1),
+        ("mesh-in-symbol-in-brush", Some((20.0, 1.0)), "symbol", false, 1),
+        ("mesh-in-pattern-in-brush", Some((20.0, 1.0)), "pattern", false, 1),
+        ("mesh-in-brushed-symbol-in-brush", Some((20.0, 1.0)), "brushed symbol", false, 0),
+        ("mesh-in-brush-elsewhere", Some((1020.0, 1.0)), "file", false, 0),
+        ("mesh-in-clear-brush", Some((20.0, 0.0)), "file", false, 0),
+        ("mesh-beside", None, "file", true, 0),
     ] {
         let mut d = mesh_doc(&Paint::solid(CYAN), &Paint::solid(CYAN), &[("Gold", ORANGE)], None);
         let mut second = d.artboards[0].clone();
@@ -233,14 +246,15 @@ fn separations_warn_about_a_mesh_in_a_file_that_a_brush_shows() {
         placed_document::prime(&placed(0.0), blob.bytes.clone(), (Document::new(20.0, 20.0), art, Rect::new(0.0, 0.0, 20.0, 20.0)));
         d.images.insert(key.into(), blob);
         let file = |id: u64, x: f64| Node::new(NodeId(id), NodeKind::PlacedDocument(Box::new(placed(x))));
-        let line = |id: u64| {
+        let line = |id: u64, x: f64, opacity: f32| {
             let mut look = Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 1.0);
-            look.stroke_mut().unwrap().brush = Some("Files".into());
-            Node::path(NodeId(id), shapes::line((20.0, 50.0).into(), (180.0, 50.0).into()), look)
+            let brushed = look.stroke_mut().unwrap();
+            (brushed.brush, brushed.opacity) = (Some("Files".into()), opacity);
+            Node::path(NodeId(id), shapes::line((x, 50.0).into(), (x + 160.0, 50.0).into()), look)
         };
         let mut held = vec![Arc::new(file(3, 0.0))];
         if tile == "brushed symbol" {
-            held.push(Arc::new(line(4)));
+            held.push(Arc::new(line(4, 20.0, 1.0)));
         }
         d.symbols.push(Symbol { name: "Holder".into(), art: Arc::new(Node::group(NodeId(2), held)), dynamic: false });
         d.patterns.push(PatternDef::new("Files", vec![Arc::new(file(5, 0.0))]));
@@ -250,8 +264,8 @@ fn separations_warn_about_a_mesh_in_a_file_that_a_brush_shows() {
             _ => Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Holder".into(), xf: craft_geom::Affine::IDENTITY }),
         };
         store(&mut d, &[Brush { name: "Files".into(), kind: BrushKind::Scatter(Scatter { art, ..Default::default() }) }]);
-        if brushed {
-            d.insert(d.default_layer(), 0, line(902)).unwrap();
+        if let Some((x, opacity)) = stroke {
+            d.insert(d.default_layer(), 0, line(902, x, opacity)).unwrap();
         }
         if beside {
             d.insert(d.default_layer(), 0, file(903, 1050.0)).unwrap();

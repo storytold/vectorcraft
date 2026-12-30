@@ -211,7 +211,7 @@ pub(crate) fn has_art(doc: &Document, r: Rect) -> bool {
 /// Does one of `nodes`, objects of `doc`, reach into an area that prints with `set`: an artboard picked with its bleed, or
 /// all the art? They do too where no area can be told, as the job then says why.
 pub(super) fn any_prints(doc: &Document, set: &PrintSettings, nodes: &[&Node]) -> bool {
-    let Ok(areas) = regions(doc, &PrintSettings { skip_blank: false, ..set.clone() }) else { return true };
+    let Ok(areas) = regions(doc, set) else { return true };
     let [top, bottom, left, right] = crate::page_bleed(&set.bleed, doc);
     let measure = Measure::new(doc);
     areas.iter().any(|(_, r)| {

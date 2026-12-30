@@ -219,7 +219,7 @@ fn shows_part(art: &Node, path: &[u32]) -> bool {
 }
 
 /// The strokes of `n` that name a brush.
-fn brushed_strokes(n: &Node) -> impl Iterator<Item = &StrokeLayer> {
+pub(super) fn brushed_strokes(n: &Node) -> impl Iterator<Item = &StrokeLayer> {
     rows(n).filter_map(|i| match i {
         AppearanceItem::Stroke(st) if st.brush.is_some() => Some(st),
         _ => None,

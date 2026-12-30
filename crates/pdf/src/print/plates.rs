@@ -1944,7 +1944,8 @@ struct MaskArt<'a> {
     pending_placed: Vec<(String, String, Arc<Node>)>,
 }
 
-struct MaskBrushes {
+/// The brushes of a document and of the files placed in it.
+pub(super) struct MaskBrushes {
     definitions: Vec<vectorcraft_brush::Brush>,
     stored_slots: Vec<usize>,
     indices: BTreeMap<String, usize>,
@@ -1959,62 +1960,6 @@ pub(super) fn used_placed_art_with_brushes(doc: &Document) -> Vec<(String, Arc<N
         return vec![];
     }
     MaskBrushes::new(doc).used_placed_art(doc)
-}
-
-/// [`used_placed_art_with_brushes`], and the keys of the files whose art the brushes that strokes draw with show, in
-/// the symbols and patterns of their tiles too.
-pub(super) fn used_placed_art_and_brush_files(doc: &Document) -> (Vec<(String, Arc<Node>)>, BTreeSet<String>) {
-    let files = RefCell::new(BTreeSet::new());
-    if doc.placed_resource_documents().next().is_none() {
-        return (vec![], files.into_inner());
-    }
-    let brushes = MaskBrushes::new(doc);
-    // The brush tiles already searched, by their address.
-    let searched = RefCell::new(HashSet::new());
-    let definitions = RefCell::new((BTreeSet::new(), BTreeSet::new()));
-    let used = doc.used_placed_art_with_brushes(|file, name| {
-        let art = brushes.named(file, name).map_or_else(Vec::new, |brush| brush.art());
-        for tile in &art {
-            // Strokes leave out the instances and patterns of a tile that draw with a brush.
-            if searched.borrow_mut().insert(std::ptr::from_ref(*tile))
-                && let Some(tile) = vectorcraft_brush::drawn_tile(doc, tile)
-            {
-                add_tile_files(doc, &tile, &mut definitions.borrow_mut(), &mut files.borrow_mut());
-            }
-        }
-        art
-    });
-    (used, files.into_inner())
-}
-
-/// Add the keys of the files that `tile` shows to `files`, those in the art of its symbols and patterns included.
-/// `symbols` and `patterns` name the definitions already searched.
-fn add_tile_files(doc: &Document, tile: &Node, (symbols, patterns): &mut (BTreeSet<String>, BTreeSet<String>), files: &mut BTreeSet<String>) {
-    let mut waiting = vec![tile];
-    while let Some(n) = waiting.pop() {
-        let inline: &[_] = if let NodeKind::Text(t) = &n.kind { &t.runs } else { &[] };
-        let mut used: Vec<&str> = inline.iter().filter_map(|r| r.inline.as_ref()).map(|art| art.symbol.as_str()).collect();
-        match &n.kind {
-            NodeKind::PlacedDocument(p) => {
-                files.insert(p.key.clone());
-            }
-            NodeKind::SymbolInstance { symbol, .. } => used.push(symbol),
-            _ => {}
-        }
-        for name in used {
-            // An instance draws the art of its symbol whether or not the root of the art is shown.
-            if symbols.insert(name.to_owned()) {
-                waiting.extend(doc.symbol(name).map(|s| &*s.art));
-            }
-        }
-        for name in super::tiles::drawn_patterns(n, |name| doc.symbol(name).map(|s| &*s.art)) {
-            let art = doc.pattern(&name).map_or(&[][..], |p| &p.art);
-            if patterns.insert(name) {
-                waiting.extend(art.iter().filter(|n| n.visible).map(|n| &**n));
-            }
-        }
-        waiting.extend(n.children().into_iter().flatten().filter(|c| c.visible).map(|c| &**c));
-    }
 }
 
 /// Add the names that the art of the brushes of `doc` and of the files placed in it uses to `taken`.
@@ -2064,7 +2009,7 @@ pub(super) fn has_marked_overprint(doc: &Document) -> bool {
 }
 
 impl MaskBrushes {
-    fn new(doc: &Document) -> Self {
+    pub(super) fn new(doc: &Document) -> Self {
         let (definitions, stored_slots) =
             doc.unknown.get(vectorcraft_brush::DOC_KEY).map(vectorcraft_brush::parse_library_with_slots).unwrap_or_default();
         let mut indices = BTreeMap::new();
@@ -2097,7 +2042,7 @@ impl MaskBrushes {
 
     /// The art of the files placed in `doc` that the layers show, in the art of the brushes that
     /// strokes draw with too ([`Document::used_placed_art_with_brushes`]).
-    fn used_placed_art<'a>(&'a self, doc: &'a Document) -> Vec<(String, Arc<Node>)> {
+    pub(super) fn used_placed_art<'a>(&'a self, doc: &'a Document) -> Vec<(String, Arc<Node>)> {
         doc.used_placed_art_with_brushes(|file, name| self.named(file, name).map_or_else(Vec::new, |brush| brush.art()))
     }
 
@@ -2106,6 +2051,23 @@ impl MaskBrushes {
     fn named(&self, file: Option<&str>, name: &str) -> Option<&vectorcraft_brush::Brush> {
         let mounted = file.and_then(|key| self.mounted.get(key)?.get(name));
         mounted.or_else(|| self.indices.get(name).map(|&index| &self.definitions[index]))
+    }
+
+    /// What tells the brush that [`Self::named`] gives from those of other files: its name, after the key of
+    /// its file if a placed one has it.
+    pub(super) fn key(&self, file: Option<&str>, name: &str) -> String {
+        match file.filter(|key| self.mounted.get(*key).is_some_and(|brushes| brushes.contains_key(name))) {
+            Some(file) => format!("{file}\0{name}"),
+            None => name.to_string(),
+        }
+    }
+
+    /// The art of each brush, with its [`Self::key`].
+    pub(super) fn keyed_art(&self) -> impl Iterator<Item = (String, Vec<&Node>)> {
+        let own = self.indices.iter().map(|(name, &index)| (name.clone(), self.definitions[index].art()));
+        let of_files =
+            self.mounted.iter().flat_map(|(file, brushes)| brushes.iter().map(move |(name, brush)| (format!("{file}\0{name}"), brush.art())));
+        own.chain(of_files)
     }
 }
 

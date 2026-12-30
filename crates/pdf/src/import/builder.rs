@@ -3035,11 +3035,10 @@ impl<'p> Builder<'p> {
         let mut over: Vec<usize> = line.strokes_by_type().filter(unlike_type).map(|(at, _)| at).collect();
         over.append(&mut line.strokes_apart);
         over.sort_unstable();
-        let mut strokes = line.split_strokes();
+        let strokes = line.split_strokes();
         // Only type of a text object with text knockout on is compared by it.
-        strokes.undrawn = if glyphs.first().is_some_and(|g| g.text.object.is_some()) { line.undrawn_ink() } else { vec![] };
-        if let Some((mut t, opacity, mut facts)) = line.finish() {
-            facts.undrawn_ink = strokes.undrawn.iter().map(|(_, ink)| *ink).collect();
+        let compared = glyphs.first().is_some_and(|g| g.text.object.is_some());
+        if let Some((mut t, opacity, mut facts)) = line.finish_told(compared) {
             let as_drawn = facts.as_drawn.take();
             // The warning names why: the glyph conflict, else type that reshapes as it is set.
             let note = if conflict {
