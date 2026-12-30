@@ -11110,3 +11110,10 @@ file-filter	Applications	Aplikacje
 	Select a Repeater.	Zaznacz powielacz.
 	Remove master	Usuń wzorzec
 	Remove instance	Usuń instancję
+
+# Batch action folder and error-report labels (AI-assisted clean-room drafts; reviewed by the contributor, a native Polish speaker).
+	Source Folder	Folder źródłowy
+	Destination Folder	Folder docelowy
+	Error Log	Dziennik błędów
+	Text File	Plik tekstowy
+	Stop on Errors ended the batch at this error.	Przetwarzanie wsadowe zatrzymano na tym błędzie zgodnie z ustawieniem zatrzymywania po błędzie.
