@@ -1109,13 +1109,8 @@ pub(super) fn build_weighing(
         let in_tiles = tile_type.in_tiles(&doc, &read);
         let unscaled = in_symbols.chain(in_tiles.into_iter().map(|(_, own, t)| (own, t))).map(|(own, t)| (own / scale, t));
         let as_read: Vec<_> = as_read.into_iter().map(|(_, own, t)| (own, t)).chain(unscaled).collect();
-        // The type that took the scale of the document decides what the styles it is in are defined at.
-        let linked = |character: bool| {
-            let mut scales = linked_own_scales(as_read.iter().copied(), character);
-            scales.extend(linked_own_scales(large.iter().map(|(_, own, t)| (own * unit, *t)), character));
-            scales
-        };
-        let (character_scales, own_scales) = (linked(true), linked(false));
+        let large: Vec<_> = large.into_iter().map(|(_, own, t)| (own, t)).collect();
+        let [character_scales, own_scales] = [true, false].map(|character| scales_of_styles(&as_read, &large, unit, character));
         let unlinked = unlinked_scale(visible, small.as_deref(), unit);
         doc.char_styles = texts.character_style_defs(scale, &character_scales, unlinked).into();
         // A style's swatch link takes the room that the type left.
@@ -1136,6 +1131,15 @@ pub(super) fn build_weighing(
     // The page may have given the artboard after the reader centered the drawing area.
     doc.recenter_canvas();
     Ok((doc, notes))
+}
+
+/// The scales the text styles are defined at for the type in them ([`linked_own_scales`]), type given
+/// with its own scale: `as_read` has the lengths of the data, and `large` took the scale `unit` of the
+/// document into its lengths ([`enlarged_type`]), which decides over the other type of a style.
+fn scales_of_styles(as_read: &[(f64, &TextObject)], large: &[(f64, &TextObject)], unit: f64, character: bool) -> HashMap<String, f64> {
+    let mut scales = linked_own_scales(as_read.iter().copied(), character);
+    scales.extend(linked_own_scales(large.iter().copied(), character).into_iter().map(|(name, own)| (name, own * unit)));
+    scales
 }
 
 /// The text styles of `doc`, defined at `scale` ([`unlinked_scale`]), without the noise of the
@@ -7042,6 +7046,25 @@ mod candidate_tests {
             ("in a mask at its own size", in_mask(masks[1].0), (3.0, 1.0)),
         ] {
             assert!((points - want.0).abs() < 1e-9 && (scale - want.1).abs() < 1e-9, "type {what}: {points} at {scale}");
+        }
+    }
+
+    /// A style that as many objects use at half their size as at their own is defined for those at their
+    /// own size, in a document drawn larger than its data too. Type that took the scale of the document
+    /// decides over type that keeps the lengths of the data.
+    #[test]
+    fn styles_follow_the_unscaled_type_of_a_document_drawn_larger() {
+        let linked = |name: &str| {
+            let style = vectorcraft_doc::CharStyle { style_name: Some(name.into()), ..Default::default() };
+            let mut text = TextObject::point(craft_geom::Point::ZERO, "Type", style);
+            text.para.style_name = Some(name.into());
+            text
+        };
+        let [shared, in_tile] = ["Shared", "In a tile"].map(linked);
+        for character in [true, false] {
+            let as_read = [(1.0, &shared), (1.0, &in_tile)];
+            let scales = scales_of_styles(&as_read, &[(0.5, &shared), (1.0, &shared)], 10.0, character);
+            assert_eq!(scales, HashMap::from([("Shared".to_string(), 10.0), ("In a tile".to_string(), 1.0)]), "{character}");
         }
     }
 

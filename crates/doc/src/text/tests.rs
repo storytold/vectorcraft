@@ -2647,15 +2647,38 @@ fn area_type_that_takes_a_scale_keeps_the_lines_of_its_file() {
     assert_eq!(text.source_lines_in_use(), None);
 }
 
-/// Type whose size or tab stop would be past the range of a document keeps its scale in the matrix.
+/// Area type of one cell that takes a scale takes it into the gutters it doesn't use, as type with
+/// columns does. The gutter of new area type stays as it is in type of one cell.
+#[test]
+fn area_type_that_takes_a_scale_scales_its_unused_gutters() {
+    for (columns, gutter, row_gutter, want) in [
+        (1, 1.8, None, (18.0, None)),
+        (1, 1.8, Some(2.5), (18.0, Some(25.0))),
+        (1, 18.0, None, (18.0, None)),
+        (2, 1.8, Some(2.5), (18.0, Some(25.0))),
+        (2, 18.0, None, (180.0, None)),
+    ] {
+        let mut text = TextObject::point(Point::ZERO, "Some words", CharStyle::default());
+        text.kind = TextKind::Area { frame: craft_geom::shapes::rectangle(Rect::new(0.0, 0.0, 600.0, 400.0)) };
+        (text.area.columns, text.area.gutter, text.area.row_gutter) = (columns, gutter, row_gutter);
+        text.xf = Affine::scale(10.0);
+        assert!(text.take_scale(10.0, false));
+        assert_eq!((text.area.gutter, text.area.row_gutter), want, "{columns} columns, {gutter}");
+    }
+}
+
+/// Type whose size, stroke weight or tab stop would be past the range of a document keeps its scale in
+/// the matrix.
 #[test]
 fn type_that_cannot_take_a_scale_stays_as_it_is() {
     let mut large = TextObject::point(Point::ZERO, "Type", CharStyle { size: crate::MAX_COORD / 2.0, ..Default::default() });
     large.xf = Affine::scale(3.0);
+    let mut stroked = TextObject::point(Point::ZERO, "Type", CharStyle { stroke_width: crate::MAX_COORD / 2.0, ..Default::default() });
+    stroked.xf = Affine::scale(3.0);
     let mut tabbed = TextObject::point(Point::ZERO, "A\ttab", CharStyle::default());
     tabbed.para.tabs = vec![TabStop { position: 40_000.0, align: TabAlign::Left, leader: String::new(), align_on: '.' }];
     tabbed.xf = Affine::scale(3.0);
-    for mut text in [large, tabbed] {
+    for mut text in [large, stroked, tabbed] {
         let before = text.clone();
         assert!(!text.take_scale(3.0, true), "{:?}", text.xf);
         assert!(!text.take_scale(0.0, true), "{:?}", text.xf);

@@ -104,7 +104,7 @@ impl TextObject {
     /// stops somewhere in the story ([`Self::uses_tab_stops`]), so the distance between the implicit
     /// ones takes the scale; without it, type on the standard grid of them stays on that grid.
     /// Whether it did: type that can't take the scale, or would then have values that a document
-    /// doesn't keep ([`Self::keep_type_values_in_range`], [`ParaStyle::keep_spacing_in_range`]), stays
+    /// doesn't keep ([`Self::keep_type_values_in_range`], [`CharStyle::keep_stroke_in_range`]), stays
     /// untouched.
     pub fn take_scale(&mut self, k: f64, tabbed: bool) -> bool {
         let mut grown = self.clone();
@@ -121,12 +121,14 @@ impl TextObject {
             }
         }
         grown.set_paragraph_styles(paragraphs);
-        // The hash that keeps the file's lines in use covers the paragraphs, which were just replaced.
+        grown.area.scale_unused_gutters(k);
+        // The hash that keeps the file's lines in use covers the paragraphs and the gutters.
         if self.source_lines_in_use().is_some() {
             grown.renew_source_lines();
         }
         let mut kept = grown.clone();
         kept.keep_type_values_in_range();
+        kept.runs.iter_mut().for_each(|run| run.style.keep_stroke_in_range());
         if kept != grown {
             return false;
         }
@@ -148,8 +150,7 @@ impl TextObject {
 
     /// Bakes the scale of `xf` into the attributes. `keep_fitted`: a fitted gradient that an uneven
     /// scale would reshape is placed where it is drawn. `tidy`: the characters' lengths are without
-    /// the noise of the multiplication, as those of the paragraphs always are, and their strokes are
-    /// within the ranges a document takes.
+    /// the noise of the multiplication, as those of the paragraphs always are.
     fn bake_scale(&mut self, keep_fitted: bool, tidy: bool) -> Result<bool, &'static str> {
         let Some(mut scale) = self.style_scale() else { return Ok(false) };
         let [a, b, c, d, _, _] = self.xf.as_coeffs();
@@ -1225,13 +1226,12 @@ fn pin_fitted_gradient(paint: &mut Paint, from: Rect, to: Rect, a: Affine) {
 }
 
 /// `style`, just scaled, with its lengths without the noise of the multiplication
-/// ([`round_drawn_length`]) and its stroke within the ranges a document takes.
+/// ([`round_drawn_length`]).
 fn tidied(mut style: CharStyle) -> CharStyle {
     style.leading = style.leading.map(round_drawn_length);
     for v in [&mut style.size, &mut style.baseline_shift, &mut style.stroke_width] {
         *v = round_drawn_length(*v);
     }
-    style.keep_stroke_in_range();
     style
 }
 
