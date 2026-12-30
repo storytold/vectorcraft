@@ -2125,7 +2125,10 @@ pub fn expanded_repeat_group_drawing(n: &Node, doc: &crate::Document, drawn: Vec
 pub fn with_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T, usize)) -> Option<(T, usize)> {
     let limit = *left;
     let _budget = PlacementBudget::enter(limit, false);
+    let copies_refused = COPY_WORK_LEFT.get().is_some_and(|work| work.refused);
     let (art, used) = build();
+    // A copy that is refused in this work refuses this limit, and not the one around it.
+    COPY_WORK_LEFT.set(COPY_WORK_LEFT.get().map(|work| CopyWork { refused: copies_refused, ..work }));
     let reserved = limit - PlacementBudget::left();
     if PlacementBudget::refused() {
         *left -= reserved;
@@ -2147,6 +2150,8 @@ struct CopyWork {
     path: usize,
     /// The subpaths that all copies may still have.
     left: usize,
+    /// Whether a copy exceeds either limit.
+    refused: bool,
 }
 
 std::thread_local! {
@@ -2176,7 +2181,7 @@ impl Drop for RestoreCopyWork {
 /// a path with its copies has more subpaths than `left`, also when a later effect or the outline of a
 /// stroke would join them, and when all copies have more than [`COPY_WORK`] times as many.
 pub fn with_placement_work_limiting_copies<T>(left: &mut usize, build: impl FnOnce() -> (T, usize)) -> Option<(T, usize)> {
-    let _outer = RestoreCopyWork::replacing(Some(CopyWork { path: *left, left: left.saturating_mul(COPY_WORK) }));
+    let _outer = RestoreCopyWork::replacing(Some(CopyWork { path: *left, left: left.saturating_mul(COPY_WORK), refused: false }));
     with_placement_work(left, build)
 }
 
@@ -2220,6 +2225,27 @@ pub fn with_inner_placement_work<T>(left: &mut usize, build: impl FnOnce() -> (T
     }
     *left -= spent;
     made
+}
+
+/// What `build` makes while it may reserve at most `room` objects ([`reserve_placement_work`]), or `None`
+/// once it asks for more. What it reserves also comes out of a placement limit that is already running,
+/// which still takes art after an object room refusal. A copy limit refusal also refuses the running
+/// placement limit. A running limit that has refused art, has no more than `room` left, or counts
+/// anchors or work ([`counts_work`]) applies alone. In that case this returns `Some(build())`.
+pub fn within_placement_room<T>(room: usize, build: impl FnOnce() -> T) -> Option<T> {
+    let limit = match PLACEMENT_BUDGET.get() {
+        Some(outer) if outer.refused || outer.anchors || outer.work || outer.left <= room => return Some(build()),
+        _ => PlacementWork { left: room, refused: false, anchors: false, work: false },
+    };
+    let budget = PlacementBudget::replace(Some(limit));
+    let made = build();
+    let (spent, refused) = (room.saturating_sub(PlacementBudget::left()), PlacementBudget::refused());
+    drop(budget);
+    PlacementBudget::reserve(spent);
+    if running_copy_work().is_some_and(|work| work.refused) {
+        PlacementBudget::refuse();
+    }
+    (!refused).then_some(made)
 }
 
 /// What `build` makes. Inside a placement limit, the objects that `count` finds in it are charged
@@ -3238,18 +3264,23 @@ pub fn work_left() -> Option<usize> {
 
 /// Reserve `subpaths` for one more copy that an effect makes of a path in the path itself, when the
 /// placement limit running here limits the work ([`counts_work`]) or the copies
-/// ([`with_placement_work_limiting_copies`]).
+/// ([`with_placement_work_limiting_copies`]). A copy limit refusal also refuses the placement limit
+/// around a smaller object room.
 pub fn reserve_copy_work(subpaths: usize) -> bool {
     if counts_work() {
         return PlacementBudget::reserve(subpaths);
     }
     let Some(work) = running_copy_work() else { return true };
-    let left = work.left.checked_sub(subpaths).filter(|_| !PlacementBudget::refused());
-    match left {
-        Some(left) => COPY_WORK_LEFT.set(Some(CopyWork { left, ..work })),
-        None => PlacementBudget::refuse(),
+    if PlacementBudget::refused() {
+        return false;
     }
-    left.is_some()
+    let Some(left) = work.left.checked_sub(subpaths) else {
+        COPY_WORK_LEFT.set(Some(CopyWork { refused: true, ..work }));
+        PlacementBudget::refuse();
+        return false;
+    };
+    COPY_WORK_LEFT.set(Some(CopyWork { left, ..work }));
+    true
 }
 
 /// The limit on copies in paths of the placement limit running here.
@@ -3258,13 +3289,13 @@ fn running_copy_work() -> Option<CopyWork> {
 }
 
 /// May an effect make copies in a path until it has `subpaths` in all? More than a
-/// [`with_placement_work_limiting_copies`] allows refuses the art.
+/// [`with_placement_work_limiting_copies`] allows makes the placement limit refuse the art, including
+/// the limit around a smaller object room.
 pub fn fits_copied_path(subpaths: usize) -> bool {
-    let fits = running_copy_work().is_none_or(|work| subpaths <= work.path);
-    if !fits {
-        PlacementBudget::refuse();
-    }
-    fits
+    let Some(work) = running_copy_work().filter(|work| subpaths > work.path) else { return true };
+    COPY_WORK_LEFT.set(Some(CopyWork { refused: true, ..work }));
+    PlacementBudget::refuse();
+    false
 }
 
 /// Does the placement limit running here have room for `count` more objects, when it limits the work
@@ -3651,6 +3682,66 @@ mod placement_tests {
             assert_eq!(fits.then_some(left), inner_left, "{work} objects with {inner} left inside {outer}");
             assert_eq!(whole.is_some().then_some(around), outer_left, "{work} objects with {inner} left inside {outer}: the outer limit");
         }
+    }
+
+    #[test]
+    fn a_placement_room_comes_out_of_the_limit_around_it() {
+        // The room, the allowance around it, what the work reserves, whether the room takes it, and what
+        // the allowance has left, or `None` once it refuses the art.
+        let cases =
+            [(5, 10, 3, true, Some(7)), (5, 10, 6, false, Some(10)), (10, 5, 4, true, Some(1)), (10, 5, 6, true, None), (5, 5, 6, true, None)];
+        for (room, outer, work, fits, outer_left) in cases {
+            let mut around = outer;
+            let whole = with_placement_work(&mut around, || (within_placement_room(room, || reserve_placement_work(|| work)).is_some(), 0));
+            let what = format!("{work} objects in a room of {room} inside {outer}");
+            assert_eq!(whole, outer_left.map(|_| (fits, 0)), "{what}");
+            assert_eq!(whole.map(|_| around), outer_left, "{what}: the allowance");
+        }
+    }
+
+    #[test]
+    fn a_copy_refusal_in_a_placement_room_refuses_the_limit_around_it() {
+        type Check = (fn(usize) -> bool, usize);
+        let mut left = 10;
+        let checks: [Check; 2] = [(reserve_copy_work, 10 * COPY_WORK + 1), (fits_copied_path, 11)];
+        for (check, subpaths) in checks {
+            let whole = with_placement_work_limiting_copies(&mut left, || {
+                assert!(within_placement_room(5, || assert!(!check(subpaths))).is_none());
+                ((), 0)
+            });
+            assert!(whole.is_none());
+        }
+        let whole = with_placement_work_limiting_copies(&mut left, || {
+            let room = within_placement_room(5, || {
+                assert!(!reserve_placement_work(|| 6));
+                assert!(!reserve_copy_work(10 * COPY_WORK + 1));
+            });
+            assert!(room.is_none());
+            ((), 0)
+        });
+        assert!(whole.is_some());
+        // An inner limit refuses a copy on its own, before a room that makes no copies and inside one.
+        let refused_alone = || with_placement_work(&mut 5, || (fits_copied_path(11), 0)).is_none();
+        let whole = with_placement_work_limiting_copies(&mut left, || {
+            let before = refused_alone();
+            let after = within_placement_room(5, || reserve_placement_work(|| 1));
+            ((before, after, within_placement_room(4, refused_alone)), 0)
+        });
+        assert_eq!(whole, Some(((true, Some(true), Some(true)), 0)));
+    }
+
+    #[test]
+    fn a_placement_room_limits_work_without_a_limit_around_it() {
+        assert_eq!([3, 4].map(|work| within_placement_room(3, || reserve_placement_work(|| work))), [Some(true), None]);
+        assert!(reserve_placement_work(|| 100), "the room ends with the work");
+    }
+
+    /// Work that takes copies in a path as objects is limited by its own limit, not by the room.
+    #[test]
+    fn a_limit_on_the_work_applies_without_a_placement_room() {
+        let mut left = 10;
+        let made = with_inner_placement_work(&mut left, || (within_placement_room(3, || reserve_copy_work(4)), 0));
+        assert_eq!((made, left), (Some((Some(true), 0)), 6));
     }
 
     #[test]

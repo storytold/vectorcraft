@@ -2391,6 +2391,48 @@ fn crop_marked_text(doc: &mut Document, overprints: bool) -> Node {
     framed
 }
 
+/// Print takes framed type with a few copies, each with a shadow, and reports the artwork limit for type
+/// whose copies pass it, after a part of them, in the document and in the art of an instance whose fill
+/// has an effect.
+#[test]
+fn simulated_character_outlines_limit_the_copies_of_marked_type() {
+    use vectorcraft_doc::Effect;
+
+    for in_instance in [false, true] {
+        // The result, whether the document is unchanged, and how many objects the effects reserved.
+        let print = |copies: u32, remaining: usize| {
+            let mut doc = Document::new(2000.0, 200.0);
+            let mut framed = crop_marked_text(&mut doc, true);
+            let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+            framed.appearance.effects =
+                vec![effect("stylize.dropShadow", json!({})), effect("distort.transform", json!({"moveH": 1, "copies": copies}))];
+            if in_instance {
+                define(&mut doc, "Framed", framed);
+                framed = instance(&mut doc, "Copies", "Framed", Affine::IDENTITY);
+                let mut fill = vectorcraft_doc::FillLayer::new(Paint::None);
+                fill.effects.push(effect("distort.transform", json!({"moveH": 3})));
+                framed.appearance.items.push(vectorcraft_doc::AppearanceItem::Fill(fill));
+            }
+            insert(&mut doc, framed);
+            let before = doc.clone();
+            let around = 1_000_000;
+            let mut left = around;
+            let printed = vectorcraft_doc::live::with_placement_work(&mut left, || {
+                (outline_simulated_characters("file.print", &mut doc, remaining).map_err(|error| error.to_string()), 0)
+            });
+            let (printed, _) = printed.expect("the limit around print takes all of this work");
+            (printed, doc == before, around - left)
+        };
+        let (printed, unchanged, _) = print(3, 1_000);
+        assert_eq!((printed, unchanged), (Ok(()), false), "in an instance: {in_instance}: outlined");
+        let (printed, unchanged, reserved) = print(1000, 100);
+        assert!(printed.is_err_and(|error| error.contains("print artwork limit")), "in an instance: {in_instance}");
+        assert!(unchanged, "in an instance: {in_instance}: the refused document stays as it was");
+        // Each copy holds at least one object.
+        assert!((1..1000).contains(&reserved), "in an instance: {in_instance}: {reserved} objects reserved for 1,000 copies");
+    }
+}
+
 /// `n` with the fills and effects of the groups in it as art.
 fn painted_groups(doc: &Document, n: &Node) -> Node {
     let mut art = vectorcraft_render::effects::evaluate_container(Some(doc), n).unwrap_or_else(|| n.clone());
