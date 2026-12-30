@@ -1044,6 +1044,23 @@ fn match_size_reaches_a_small_size_far_from_the_page() {
     assert!((b.width() - 0.1).abs() < 1e-7 && (b.height() - 0.1).abs() < 1e-7, "{b:?}");
 }
 
+/// Art that an effect draws far to the side takes a height as exactly as art on the page.
+#[test]
+fn match_size_far_to_the_side_keeps_the_height_exact() {
+    let mut s = session();
+    s.prefs.use_preview_bounds = true;
+    let target = rect(&mut s, 0.0, 0.0, 20.0, 20.0);
+    for _ in 0..2 {
+        s.execute("effect.apply", &json!({"ids": [target.0], "effect": "distort.transform", "params": {"moveH": 5_000_000.3}})).unwrap();
+    }
+    let source = rect(&mut s, 0.0, 1.0, 0.1, 0.1);
+    select(&mut s, &[target, source]);
+    s.execute("select.key", &json!({"id": source.0})).unwrap();
+    s.execute("addon.arrange.match", &json!({"size": "both"})).unwrap();
+    let b = bounds(&s, target);
+    assert!((b.width() - 0.1).abs() < 1e-7 && (b.height() - 0.1).abs() < 1.1e-9, "{b:?}");
+}
+
 /// The box of a line painted by a scatter brush grows in steps, as copies are added. The copies here are
 /// 10 points wide and are centered 15 and 45 points along the line. A box 35 points wide and high needs a
 /// line too long for one copy, and the second copy makes the box larger. The line then takes the size

@@ -824,11 +824,11 @@ struct Fit {
 /// `xf`, which sizes and turns object `id`, made to give the object the size `fit.goal` (within
 /// 1e-9 of the larger of 1 and each side, or what the coordinates measured can tell apart) as
 /// `object.setBounds` measures it in the frame the object ends in. When it misses, for example when a
-/// stroke or an effect does not turn with the art, scales in that frame are fitted with [`refit_drawn`] from the object turned by `turned` alone,
-/// and point `fit.refi` of the fitted box goes to `fit.at`. The object is measured before Align to
-/// Pixel Grid snaps it, as every transform snaps it after. `None` when no scale gives the size or
-/// there is too much brush art to measure, and an error of command `cmd` when the size can only be
-/// estimated.
+/// stroke or an effect does not turn with the art, scales in that frame are fitted with
+/// [`refit_drawn`] from the object turned by `turned` alone, and point `fit.refi` of the fitted box
+/// goes to `fit.at`. The object is measured before Align to Pixel Grid snaps it, as every transform
+/// snaps it after. `None` when no scale gives the size or there is too much brush art to measure, and
+/// an error of command `cmd` when the size can only be estimated.
 fn fit_turned(s: &mut Session, id: NodeId, (xf, turned): (Affine, Affine), fit: Fit, cmd: &str) -> Result<Option<Affine>> {
     let Fit { at, refi, goal, strokes, corners, art_strokes, by_strokes } = fit;
     let mut q = json!({ "strokes": strokes, "corners": corners });
@@ -870,10 +870,20 @@ fn fit_turned(s: &mut Session, id: NodeId, (xf, turned): (Affine, Affine), fit: 
         b.filter(|_| !limited.get())
     };
     let measure = |xf: Affine| measure_with(&boxes(), xf);
-    // The farthest coordinate measured: an effect can draw the art so far out that the sides of its box
-    // come out coarser than the size is wanted.
-    let farthest = Cell::new(0.0_f64);
-    let tolerances = || goal.map(|side| (1e-9 * side.max(1.0)).max(4.0 * f64::EPSILON * farthest.get()));
+    // The farthest coordinate measured along each side: an effect can draw the art so far out that the
+    // sides of its box come out coarser than the size is wanted. In a frame at a slant, both sides
+    // come from both coordinates.
+    let farthest = Cell::new([0.0_f64; 2]);
+    let upright = frame.angle.rem_euclid(90.0) == 0.0;
+    let reach = |b: Rect| {
+        let [x, y] = farthest.get();
+        let (x, y) = (x.max(b.x0.abs()).max(b.x1.abs()), y.max(b.y0.abs()).max(b.y1.abs()));
+        farthest.set(if upright { [x, y] } else { [x.max(y); 2] });
+    };
+    let tolerances = || {
+        let [x, y] = farthest.get();
+        [(goal[0], x), (goal[1], y)].map(|(side, far)| (1e-9 * side.max(1.0)).max(4.0 * f64::EPSILON * far))
+    };
     let fits = |r: Rect| {
         let t = tolerances();
         (r.width() - goal[0]).abs() <= t[0] && (r.height() - goal[1]).abs() <= t[1]
@@ -888,7 +898,7 @@ fn fit_turned(s: &mut Session, id: NodeId, (xf, turned): (Affine, Affine), fit: 
     // or an effect that does not turn with the art moves it.
     let placed = |xf: Affine| -> Option<(Affine, Rect)> {
         let b = measure(xf)?;
-        farthest.set([b.x0, b.y0, b.x1, b.y1].into_iter().fold(farthest.get(), |far, v| far.max(v.abs())));
+        reach(b);
         let correction = rp - craft_geom::reference_point(b, refi);
         if correction.x.abs() <= 1e-12 && correction.y.abs() <= 1e-12 {
             return Some((xf, b));
