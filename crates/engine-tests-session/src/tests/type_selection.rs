@@ -233,6 +233,25 @@ fn a_kerning_step_plays_at_the_caret() {
     assert_eq!((&noted["kerningBefore"], noted.get("kerning").filter(|v| !v.is_null())), (&json!(80), None), "{noted}");
 }
 
+/// A switch that only says how a setting is applied, and a null setting, leave kerning at the caret.
+#[test]
+fn modifiers_and_nulls_leave_a_kerning_step_at_the_caret() {
+    for (key, value) in [("keepLineGap", json!(false)), ("keepLineGap", json!(true)), ("keepSame", json!(false)), ("size", json!(null))] {
+        let mut s = session();
+        let a = text(&mut s, 50.0, "ABCD");
+        edit(&mut s, a, 2, 2);
+        play(&mut s, "text.setRangeStyle", &json!({"typeSelection": true, "kerning": 20, (key): value}));
+        let kerned: String = obj(&s, a).runs.iter().filter(|r| r.style.kerning == Some(20.0)).map(|r| r.text.as_str()).collect();
+        assert_eq!(kerned, "B", "{key} {value}");
+    }
+    // A modifier alone is no kerning: the size goes to the whole frame.
+    let mut s = session();
+    let a = text(&mut s, 50.0, "ABCD");
+    edit(&mut s, a, 2, 2);
+    play(&mut s, "text.setRangeStyle", &json!({"typeSelection": true, "size": 30, "keepLineGap": true}));
+    assert_eq!(sized(&s, a, 30.0), "ABCD");
+}
+
 /// The Type tool's Alt+arrow and Tab keys record a step for the text selected when it plays.
 #[test]
 fn steps_from_the_type_tools_keys_play_on_the_selection() {
@@ -721,6 +740,91 @@ fn an_action_studio_group_formats_the_type_a_batch_made() {
     let sizes: Vec<String> = [other.0, other.0 + 1].map(|id| sized(&s, NodeId(id), 30.0)).into();
     assert_eq!(sizes, ["", "First"]);
     assert_eq!(sized(&s, second, 30.0), "");
+}
+
+/// One batch can make type and format it, and the group plays the same each time.
+#[test]
+fn an_action_studio_batch_formats_the_letters_of_the_type_it_makes() {
+    let mut s = session();
+    let next = s.doc().unwrap().doc.peek_next_id();
+    let line = |y: f64, text: &str| json!({"command": "text.create", "params": {"x": 20, "y": y, "text": text, "size": 12}});
+    let group = studio_group(&mut s, |s| {
+        let format = json!({"command": "text.setRangeStyle", "params": first_word_in_30(NodeId(next))});
+        run(s, "command.batch", json!({"commands": [line(50.0, "First words"), format, line(100.0, "Other line")]}));
+        run(s, "text.setRangeStyle", json!({"id": next + 1, "start": 0, "end": 5, "typeSelection": true, "size": 40}));
+    });
+    assert_eq!(sized(&s, NodeId(next), 30.0), "First");
+    for _ in 0..2 {
+        let first = played_type(&mut s, group);
+        let other = NodeId(first.0 + 1);
+        assert_eq!((sized(&s, first, 30.0), sized(&s, first, 40.0)), ("First".into(), String::new()));
+        assert_eq!((sized(&s, other, 30.0), sized(&s, other, 40.0)), (String::new(), "Other".into()));
+    }
+}
+
+/// Undo and Redo leave the list alone: the group formats the same letters after each of them.
+#[test]
+fn an_action_studio_group_plays_the_same_after_undo_and_redo() {
+    let mut s = session();
+    let mut first = NodeId(0);
+    let group = studio_group(&mut s, |s| {
+        first = text(s, 50.0, "First words");
+        run(s, "text.setRangeStyle", first_word_in_30(first));
+    });
+    let plays = |s: &mut Session| {
+        let made = played_type(s, group);
+        assert_eq!(sized(s, made, 30.0), "First");
+        made
+    };
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.doc().unwrap().doc.node(first).is_none());
+    run(&mut s, "edit.redo", json!({}));
+    run(&mut s, "edit.redo", json!({}));
+    let second = plays(&mut s);
+    assert_ne!(second, first);
+    for _ in 0..3 {
+        run(&mut s, "edit.undo", json!({}));
+    }
+    // The type that the group makes has the id of the type taken back.
+    assert_eq!(plays(&mut s), first);
+    assert_eq!(plays(&mut s), second);
+}
+
+/// Type that Redo brings back is the type its entry made, also for a step recorded since.
+#[test]
+fn an_action_studio_group_formats_type_brought_back_by_redo() {
+    let mut s = session();
+    let group = studio_group(&mut s, |s| {
+        let first = text(s, 50.0, "First words");
+        run(s, "edit.undo", json!({}));
+        run(s, "edit.redo", json!({}));
+        run(s, "text.setRangeStyle", first_word_in_30(first));
+    });
+    let made = played_type(&mut s, group);
+    assert_eq!(sized(&s, made, 30.0), "First");
+}
+
+/// Two entries that made type with one id, an Undo between them, each keep the steps recorded after them.
+#[test]
+fn action_studio_steps_format_the_type_of_their_own_time() {
+    let mut s = session();
+    let group = studio_group(&mut s, |s| {
+        let undone = text(s, 50.0, "First words");
+        run(s, "text.setRangeStyle", first_word_in_30(undone));
+        run(s, "edit.undo", json!({}));
+        run(s, "edit.undo", json!({}));
+        let later = text(s, 100.0, "Other line");
+        assert_eq!(later, undone);
+        run(s, "text.setRangeStyle", json!({"id": later.0, "start": 0, "end": 5, "typeSelection": true, "size": 40}));
+    });
+    let steps = run(&mut s, "actionStudio.steps", json!({"id": group}));
+    let named: Vec<&Value> = [1, 3].map(|n| &steps["steps"][n]["params"]["pickedArt"]["/id"]).into();
+    assert!(named.iter().all(|mark| mark.is_string()) && named[0] != named[1], "{named:?}");
+    let first = played_type(&mut s, group);
+    let other = NodeId(first.0 + 1);
+    assert_eq!((sized(&s, first, 30.0), sized(&s, first, 40.0)), ("First".into(), String::new()));
+    assert_eq!((sized(&s, other, 30.0), sized(&s, other, 40.0)), (String::new(), "Other".into()));
 }
 
 /// After an Undo, other type can get the id of the type an entry made.

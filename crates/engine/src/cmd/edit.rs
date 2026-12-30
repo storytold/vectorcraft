@@ -1020,6 +1020,7 @@ fn undo(s: &mut Session, p: &Value) -> Result<Value> {
     turned.transform_again = follow_transform_again(st, e.transform_again, follow, group_step);
     // Move ordinary stamps for IDs the restored allocator can give to a new object.
     let previous_next_id = turned.doc.peek_next_id();
+    turned.studio_makers = vectorcraft_doc::ActionStudio::note_undone(&mut st.action_studio, st.doc.peek_next_id());
     turned.svg_source_targets = st.take_freed_svg_source_targets(previous_next_id);
     turned.recost_paints();
     st.history.push_redo(turned);
@@ -1104,6 +1105,7 @@ fn redo(s: &mut Session, p: &Value) -> Result<Value> {
     turned.gradient_marks = restored.map(|step| step.redoing(marks));
     turned.transform_again = follow_transform_again(st, e.transform_again, follow, e.group_redo);
     st.svg_source_targets.extend(e.svg_source_targets);
+    vectorcraft_doc::ActionStudio::note_redone(&mut st.action_studio, &e.studio_makers, st.doc.peek_next_id());
     let previous_next_id = turned.doc.peek_next_id();
     turned.recost_paints();
     st.history.push_undo(turned);

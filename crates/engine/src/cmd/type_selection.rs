@@ -279,11 +279,17 @@ fn selected_text(s: &mut Session, command: &str, p: &Value, at_caret: AtCaret, s
     Ok(Some(out))
 }
 
-/// Whether `p` sets kerning and nothing else, as the Character panel's Kerning field does.
+/// Whether the param `key` names the text or says how a setting is applied, and sets nothing itself.
+fn sets_nothing(key: &str) -> bool {
+    key == TYPE_SELECTION || TARGET_KEYS.contains(&key) || MODIFIER_KEYS.contains(&key)
+}
+
+/// Whether `p` sets kerning and nothing else, as the Character panel's Kerning field does. A null
+/// param counts as left out.
 fn sets_only_kerning(command: &str, p: &Value) -> bool {
-    let mut keys =
-        p.as_object().into_iter().flat_map(Map::keys).filter(|key| *key != TYPE_SELECTION && (*key != "story" || names_target(p, key))).peekable();
-    command == RANGE_STYLE && keys.peek().is_some() && keys.all(|key| matches!(key.as_str(), "kerning" | "kerningBefore"))
+    let set = p.as_object().into_iter().flatten().filter(|(key, value)| !value.is_null() && !sets_nothing(key));
+    let mut keys = set.map(|(key, _)| key.as_str()).peekable();
+    command == RANGE_STYLE && keys.peek().is_some() && keys.all(|key| matches!(key, "kerning" | "kerningBefore"))
 }
 
 fn is_caret_kerning_mode(mode: &str) -> bool {
@@ -317,7 +323,6 @@ fn with_kerning(mut out: Map<String, Value>, p: &Value, (start, end): (usize, us
 
 /// Whether `p` holds a character setting, which a caret gives to all the text of the frame.
 fn sets_characters(p: &Value) -> bool {
-    let sets_nothing = |key: &str| key == TYPE_SELECTION || TARGET_KEYS.contains(&key) || MODIFIER_KEYS.contains(&key);
     p.as_object().into_iter().flatten().any(|(key, value)| !value.is_null() && !sets_nothing(key) && takes(RANGE_STYLE, key))
 }
 

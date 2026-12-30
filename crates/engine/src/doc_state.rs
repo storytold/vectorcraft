@@ -807,14 +807,14 @@ impl DocState {
         self.take_freed_svg_source_targets(previous_next_id);
     }
 
-    /// Take stamps for ordinary IDs freed by restoring an earlier document. The Action Studio list
-    /// forgets which entries made the objects that had them.
+    /// Take stamps for ordinary IDs freed by restoring an earlier document. Later entries of the Action
+    /// Studio list no longer name the objects that had them.
     pub(crate) fn take_freed_svg_source_targets(&mut self, previous_next_id: u64) -> Vec<(NodeId, u64)> {
         let next_id = self.doc.peek_next_id();
         if next_id >= previous_next_id {
             return Vec::new();
         }
-        vectorcraft_doc::ActionStudio::forget_made(&mut self.action_studio, next_id);
+        vectorcraft_doc::ActionStudio::note_undone(&mut self.action_studio, next_id);
         self.svg_source_targets.extract_if(NodeId(next_id)..NodeId(previous_next_id), |_, _| true).collect()
     }
 
@@ -1227,7 +1227,7 @@ impl DocState {
         params: serde_json::Value,
         ran_on_stroke: Option<u64>,
         stroke_art: Option<NodeId>,
-        made: vectorcraft_doc::MadeArt,
+        made: Vec<vectorcraft_doc::MadeArt>,
     ) -> Option<crate::journal::LiveTakeBack> {
         let recorded =
             Arc::make_mut(&mut self.action_studio).record_tracked_with_art(label.to_owned(), command.to_owned(), params, ran_on_stroke, made)?;

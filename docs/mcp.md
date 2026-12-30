@@ -5942,7 +5942,9 @@ names out, unless an earlier step of the action made the text, and each time it 
 the Type tool has selected, or every frame of the selected type's stories when no text is being edited. At a caret with
 no characters selected, `text.setRangeStyle` and the character settings of `text.setStyle` and `text.setFormat` change
 all the text of the frame, and paragraph settings alone change the caret's paragraph. `text.setGlyphAlternate` and glyph
-feature steps change one character: the first selected one, or the one before the caret. They fail when the caret is at
+feature steps change one character: the first selected one, or the one before the caret. A glyph feature step
+(`text.setRangeStyle` with `glyphAlternate: null`) that has `glyphSpan: [before, after]` also changes that many characters
+before and after it, as for a ligature. Both kinds of step fail when the caret is at
 the start of the text and when no text is being edited. The `new` and `redefine` commands for a style sample the first selected type object when no text is being edited. Kerning recorded
 at a caret goes to the caret's place when the action plays. A step that names its text without `typeSelection` changes
 that text each time. `text.setRangeStyle` that names no text takes the Type tool's selection without `typeSelection` too.
