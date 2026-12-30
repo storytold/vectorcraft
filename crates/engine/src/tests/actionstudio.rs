@@ -912,6 +912,32 @@ fn an_edited_svg_filter_origin_plays_back_on_the_selection() {
     }
 }
 
+/// A previewed or executed batch that moves a filter's origin and then selects other art records the origin
+/// for the object that had the filter.
+#[test]
+fn a_batch_that_selects_other_art_records_the_origin_of_the_first_selection() {
+    for previewed in [false, true] {
+        let mut s = session_with_doc();
+        let other = filtered_square(&mut s, 200.0, 150.0);
+        filtered_square(&mut s, 10.0, 20.0);
+        let edit = json!({ "command": "effect.setParams", "params": { "index": 0, "item": null, "params": { "origin": [15.0, 30.0] } } });
+        let batch = json!({ "commands": [edit, { "command": "select.set", "params": { "ids": [other.0] } }] });
+        if previewed {
+            s.begin_interaction("Effect Options").unwrap();
+            s.preview("command.batch", &batch).unwrap();
+            s.commit_interaction().unwrap();
+        } else {
+            s.execute("command.batch", &batch).unwrap();
+        }
+        assert_eq!(s.doc().unwrap().selection.objects.to_vec(), [other], "previewed: {previewed}");
+        let live = list(&mut s);
+        let recorded = live["nodes"].as_array().unwrap().last().unwrap();
+        let params = &recorded["params"]["commands"][0]["params"]["params"];
+        // 5 pt and 10 pt from the corner of a square of 40 pt.
+        assert_eq!(params, &json!({ "originRel": [-0.375, -0.25, 0.0, 0.0] }), "previewed: {previewed}");
+    }
+}
+
 /// The origin of a filter on a horizontal line, whose box has no height, keeps its distance from the
 /// line, and Use Preview Bounds does not change where the origin plays back.
 #[test]

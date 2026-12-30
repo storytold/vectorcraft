@@ -668,7 +668,8 @@ pub(crate) const EFFECT_TARGET_COMMANDS: [&str; 7] =
 const EFFECT_ORIGIN_COMMANDS: [&str; 3] = ["effect.apply", "appearance.addEffect", "effect.setParams"];
 
 /// The params of `command` with each SVG filter origin relative to the object the filter is on
-/// ([`relativize_effect_origin`]), or `None` when it gives no origin. The steps of a batch are
+/// ([`relativize_effect_origin`]), or `None` when it gives no origin. The steps of a previewed batch take
+/// what they were converted to as they ran ([`Session::preview_effect_origins`]). Those of another batch are
 /// converted when all of them edit effects: another step can move the objects or select others.
 pub(crate) fn relative_effect_params(s: &Session, command: &str, params: &Value) -> Option<Value> {
     if EFFECT_ORIGIN_COMMANDS.contains(&command) {
@@ -678,12 +679,21 @@ pub(crate) fn relative_effect_params(s: &Session, command: &str, params: &Value)
         return None;
     }
     let edits_effects = |step: &Value| step["command"].as_str().is_some_and(|id| EFFECT_TARGET_COMMANDS.contains(&id));
-    let steps = params["commands"].as_array().filter(|steps| steps.iter().all(edits_effects))?;
+    let steps = params["commands"].as_array()?;
+    let only_effects = steps.iter().all(edits_effects);
+    let previewed = |i: usize, given: &Value| {
+        let mut ran = s.preview_effect_origins.iter();
+        ran.find(|(at, params, _)| *at == i && params == given).map(|(.., relative)| relative.clone())
+    };
     let relative: Vec<_> = steps
         .iter()
         .enumerate()
         .filter(|(_, step)| step["command"].as_str().is_some_and(|id| EFFECT_ORIGIN_COMMANDS.contains(&id)))
-        .filter_map(|(i, step)| Some((i, relativize_effect_origin(s, &step["params"])?)))
+        .filter_map(|(i, step)| {
+            let given = &step["params"];
+            let relative = previewed(i, given).or_else(|| only_effects.then(|| relativize_effect_origin(s, given)).flatten())?;
+            Some((i, relative))
+        })
         .collect();
     if relative.is_empty() {
         return None;

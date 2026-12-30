@@ -246,6 +246,10 @@ pub struct Session {
     replaying: bool,
     /// Set while a tool or its dialog draws ([`Session::set_drawn_by_hand`]).
     drawn_by_hand: bool,
+    /// The steps of the last previewed batch that give an SVG filter's origin: their index, their params, and
+    /// those with the origin relative to the object they ran on
+    /// ([`cmd::actionstudio::relative_effect_params`]).
+    preview_effect_origins: Vec<(usize, Value, Value)>,
     /// Set while the `links.update` runs that a requested look at the linked files ends with
     /// ([`Session::ask_link_update`]), which Action Studio records as `links.updateChanged`.
     updating_changed_links: bool,

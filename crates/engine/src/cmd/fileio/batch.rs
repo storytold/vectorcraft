@@ -271,6 +271,9 @@ fn batch_impl(s: &mut Session, p: &Value, keep_shape_selection: bool, hook: impl
     let item_docs = start.iter().filter(|st| s.libraries.opened(st)).map(|st| st.uid).collect();
     let outer_stash = s.batch_stash.replace(BatchStash { remembers_each_paint, item_docs, ..BatchStash::of(&start) });
     let mut grouped = Vec::new();
+    if s.previewing && outer_stash.is_none() {
+        s.preview_effect_origins.clear();
+    }
     let mut live_cmds = (!s.previewing && !keep_shape_selection && s.action_studio_recording()).then(Vec::new);
     // The Type tool keeps what the steps' Undo and Redo change in it, to put back on a rollback.
     s.notify_text_tool("batch.begin");
@@ -883,7 +886,14 @@ fn run_steps(
         // Record restoration before a tab switch when the step can run after the departing
         // selection is restored. New Document from State reads art and history, but no selection.
         s.batch_step_prefix = opens_or_activates(&id).then(Vec::new);
-        let pre_effect_rel = live_cmds.as_ref().and_then(|_| crate::cmd::actionstudio::relative_effect_params(s, &id, &params));
+        // Taken before the step runs: it, or a later step, can select other art.
+        let relative = |s: &Session| crate::cmd::actionstudio::relative_effect_params(s, &id, &params);
+        let pre_effect_rel = live_cmds.as_ref().and_then(|_| relative(s));
+        if s.previewing
+            && let Some(relative) = relative(s)
+        {
+            s.preview_effect_origins.push((results.len(), c["params"].clone(), relative));
+        }
         s.restoring_selection = restored;
         let step = crate::file_access::confine(no_files.as_ref(), || {
             if s.replaying() && c[PREVIEW_OUTPUT_RECORDED] == true {
