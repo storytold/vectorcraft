@@ -2190,7 +2190,7 @@ fn seg_end_tangent(c: CubicBez) -> Vec2 {
 const TRUE_CORNER: f64 = 1e-3;
 
 /// Whether `sp` has a true corner at anchor `i`: a `Corner` anchor whose segments either side turn
-/// by more than [`TRUE_CORNER`].
+/// by more than [`TRUE_CORNER`], or turn back on themselves.
 fn turns_at(sp: &SubPath, i: usize) -> bool {
     if sp.anchors[i].kind != AnchorKind::Corner {
         return false;
@@ -2209,8 +2209,10 @@ fn turns_at(sp: &SubPath, i: usize) -> bool {
     if la <= 1e-9 || lb <= 1e-9 {
         return false;
     }
-    let sine = a.cross(b) / (la * lb);
-    sine.is_finite() && sine.abs() > TRUE_CORNER
+    let (sine, cosine) = (a.cross(b) / (la * lb), a.dot(b) / (la * lb));
+    // A reversal has a zero cross product, so the sine alone misses it; opposite tangents are a
+    // cusp, and the control-point branch rounds it the way it rounds any true corner.
+    sine.is_finite() && cosine.is_finite() && (cosine < 0.0 || sine.abs() > TRUE_CORNER)
 }
 
 /// Whether `a` and `b` are the same curve shifted by one vector: the anchors and handles match up to
@@ -10021,10 +10023,13 @@ mod tests {
         ((x1 - x0).powi(2) + (y1 - y0).powi(2)).sqrt()
     }
 
-    fn worst_kink_deg(sp: &SubPath) -> f64 {
+    /// The largest turn between an anchor's two handle directions, over the anchors that have both.
+    /// `smooth_only` looks at smooth anchors, whose handles a step must keep in line; otherwise every
+    /// anchor with two arms counts, which is what a reversal at a fold shows.
+    fn worst_handle_turn_deg(sp: &SubPath, smooth_only: bool) -> f64 {
         let mut worst = 0.0f64;
         for an in &sp.anchors {
-            if an.kind != AnchorKind::Smooth {
+            if smooth_only && an.kind != AnchorKind::Smooth {
                 continue;
             }
             let (v, w) = (an.h_in - an.p, an.h_out - an.p);
@@ -10052,7 +10057,7 @@ mod tests {
         assert!(!pair.linear[0], "the closed pair is matched by position, not by length");
         for t in [0.25, 0.5, 0.75] {
             let sp = &pair.at(t).subpaths[0];
-            let kink = worst_kink_deg(sp);
+            let kink = worst_handle_turn_deg(sp, true);
             assert!(kink <= 1e-3, "the step at {t} kinks by {kink} deg");
         }
     }
@@ -10182,7 +10187,23 @@ mod tests {
         let open = SubPath::new(vec![Anchor::corner(at((0.0, 0.0))), Anchor::corner(at((10.0, 0.0)))], false);
         assert!(!turns_at(&open, 0), "an open path's first anchor has no incoming segment");
         let straight = SubPath::polyline(&[at((0.0, 0.0)), at((10.0, 0.0))], true);
-        assert!(!turns_at(&straight, 0), "a closed straight path's collinear corners are not corners");
+        assert!(turns_at(&straight, 0), "a closed path that runs out and back reverses at its seam");
+        assert!(turns_at(&straight, 1), "the reversal counts at the far anchor too");
+    }
+
+    /// A folded open contour blended with a circle keeps its ends smooth (#12166 review): the fold
+    /// is a reversal, so the pair takes the control-point blend, whose handles stay in line instead
+    /// of both pointing the way the fold came from.
+    #[test]
+    fn a_line_blended_to_a_circle_keeps_smooth_ends() {
+        let circle = shapes::ellipse(Rect::new(0.0, 0.0, 100.0, 100.0));
+        let line = PathData::single(SubPath::polyline(&[Point::new(0.0, 50.0), Point::new(100.0, 50.0)], false));
+        let pair = PathPair::new(&line, &circle, (None, None));
+        for t in [0.25, 0.5, 0.75] {
+            let sp = &pair.at(t).subpaths[0];
+            let turn = worst_handle_turn_deg(sp, false);
+            assert!(turn <= 1.0, "the step at {t} turns by {turn} deg");
+        }
     }
 
     /// A morph to a turned copy flattens at the centre (#12166): the mirrored arcs' middle step
