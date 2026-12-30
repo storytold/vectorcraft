@@ -4023,7 +4023,9 @@ named as the layer and listed under its parent layer's: hidden layers are off (t
 show, with its raster effects as images), non-printing ones have `/PrintState /OFF` and locked ones are locked. It needs
 PDF 1.5 or later (at 1.4 it warns), and the file reopens with those layers and sublayers. The `/BBox` of a layer's form is the box of the art that the
 layer shows on the page, in whole units of the page. It is all of the page or bleed area, within the clips around the layer,
-when the layer shows no art or the bounds of its art aren't certain. A `.ai` file writes them unless `createLayers` is false,
+when the layer shows no art or the bounds of its art aren't certain. A hidden sublayer of a knockout layer is knocked out
+by the objects above it when a reader shows it; `warnings` says when those have brushed strokes, or too many objects or too
+detailed patterns for that. A `.ai` file writes them unless `createLayers` is false,
 so apps that read its PDF part find the layers, hidden ones included; hidden objects aren't in the PDF part.
 A reader can turn off a sublayer of a layer with Knockout Group on, and the art below it then shows whole. A hidden
 sublayer of such a layer is written at its place among the others. Turned on in a reader, translucent and blending art in or
@@ -14951,6 +14953,10 @@ There is one more exception: when the topmost object of another group of objects
 objects of this group in paint order and the two groups touch, this group stays whole in the place of its topmost object.
 The same goes for a knockout layer or group, and for one with Knockout Group off in a knockout group or page.
 Objects of a knockout page or group that flatten together knock each other out in the flat art as they do on the page.
+A plain group among the targets that is in a knockout layer or group, or on a knockout page with `preserveAlpha`, stands for
+its objects when it holds see-through objects with `knockoutShape` on and others with it off. The group then stays around the
+flat art, unless that takes the place of an object outside it and leaves the group empty. A group that type runs around, or
+that holds hidden or locked objects, flattens as one object, and so does every such group with `balance` 0.
 The art of an opacity mask or a pattern that is being edited is drawn apart from the page, so Page Knockout Group does not
 count for it, here, in `object.rasterize` and in `object.vectorHalftone`. It also flattens apart from targets on the page.
 Those two commands also draw objects of a knockout layer or group with its knockout when the group itself is not a target.
@@ -34603,6 +34609,8 @@ effect needs. White strokes in groups, clip groups, type and symbols are kept th
   The stroke's own opacity counts, not that of its brush's bristles or art.
   The opacity, blend mode, and mask of the object with the live effect apply to its dots and strokes together, so they do
   not count here. `object.vectorHalftone` samples them, so they count there;
+- strokes in a layer or group with Knockout Group on, when a see-through object in it meets the bounds of another object
+  below it there;
 - strokes with an effect that repaints them, such as a blur, on them or on an object they are in (geometry effects, Drop
   Shadow and Outer Glow keep them);
 - strokes on an object with Outline Stroke on the object or on its fill, which makes the stroke part of the filled area;
