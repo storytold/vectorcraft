@@ -688,9 +688,7 @@ impl Renderer {
         if bytes.saturating_mul(stack.files.len() as u64) > room || !crate::paint::stack_tiles_fit(&stack.files, mip, missing) {
             return None;
         }
-        let last = missing.iter().map(|(_, row)| ((u64::from(*row) + 1) * u64::from(images::TILE)) << mip).max()?;
-        let work = u64::from(stack.size.0) * last.min(u64::from(stack.size.1)) * stack.files.len() as u64;
-        if !self.charge_stack_work(work) {
+        if !self.charge_stack_work(crate::paint::stack_pixels_read(&stack.files, stack.size, mip, missing)?) {
             self.stats.stacks_deferred += 1;
             return Some(None);
         }
