@@ -181,6 +181,12 @@ fn a_row_click_counts_by_where_the_pointer_went_before_the_release() {
     panel.frame_with(vec![moved_to(at), egui::Event::PointerMoved(at), up(at)]);
     panel.frame();
     assert_eq!(tool_and_row(&panel), ("selection", 1), "the pointer moved away and back before the release");
+
+    let mut panel = click_panel(2, true);
+    let at = panel.rect("Artboard 2").center();
+    panel.press("Artboard 2");
+    panel.frame_with(vec![up(at), egui::Event::PointerGone]);
+    assert_eq!(tool_and_row(&panel), ("artboard", 1), "the touch release came before the pointer left");
 }
 
 /// With the preference on, a slow click on a row chooses the Artboard tool as a short one does.

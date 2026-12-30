@@ -657,7 +657,8 @@ pub fn show(app: &mut VectorcraftApp, ui: &mut Ui) {
 /// `artboardsPanelSelectsTool` on. A press makes its row active at once ([`PageListEvent::Go`]), as an arrow
 /// key, a right-click and a press on a row's icons do, so the click is told apart here: a primary press with no
 /// modifier on the row and not on its lock or options icon, released where it went down however long it was held, that
-/// opened no menu and that Escape did not cancel. `list` is the id of the list's panel.
+/// opened no menu and that Escape did not cancel. Losing the pointer before the release is no click.
+/// `list` is the id of the list's panel.
 fn clicked_row(app: &mut VectorcraftApp, ctx: &egui::Context, list: egui::Id, uid: u64, events: &[PageListEvent]) -> Option<usize> {
     if !app.session.prefs.artboards_panel_selects_tool {
         app.ui.artboards_ui.pressed = None;

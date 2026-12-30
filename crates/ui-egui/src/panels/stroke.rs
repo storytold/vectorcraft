@@ -59,6 +59,18 @@ struct FieldGesture {
     serial: u64,
 }
 
+impl FieldGesture {
+    /// Ends the gesture if it edits the closed document `uid`.
+    fn forget_document(&mut self, uid: u64) {
+        if let Some((start, last)) = &self.held
+            && [start, last].into_iter().any(|target| target.as_ref().is_some_and(|target| target.doc == uid))
+        {
+            self.held = None;
+            self.serial = self.serial.wrapping_add(1);
+        }
+    }
+}
+
 /// Global Edit members in propagation order, with the transforms that place each member.
 type GlobalEditTarget = Option<Vec<(NodeId, [u64; 6])>>;
 
@@ -94,6 +106,19 @@ pub(crate) struct StrokePanel {
 }
 
 impl StrokePanel {
+    /// Ends the gestures of the fields that edit the closed document `uid`.
+    pub(crate) fn forget_document(&mut self, uid: u64) {
+        for gesture in [
+            &mut self.editor_gesture,
+            &mut self.scale_gesture,
+            &mut self.weight_gesture,
+            &mut self.bar_weight_gesture,
+            &mut self.properties_weight_gesture,
+        ] {
+            gesture.forget_document(uid);
+        }
+    }
+
     /// The gesture of the weight field at `place`.
     fn weight_gesture(&mut self, place: WeightPlace) -> &mut FieldGesture {
         match place {
@@ -127,6 +152,13 @@ pub(crate) struct PopupView {
 }
 
 impl PopupView {
+    /// Ends the gestures of the pop-up's fields that edit the closed document `uid`.
+    pub(crate) fn forget_document(&mut self, uid: u64) {
+        for gesture in [&mut self.editor_gesture, &mut self.scale_gesture, &mut self.weight_gesture] {
+            gesture.forget_document(uid);
+        }
+    }
+
     /// Exchanges the settings with those of `panel`.
     pub(crate) fn exchange(&mut self, panel: &mut StrokePanel) {
         std::mem::swap(&mut self.hide_options, &mut panel.hide_options);
@@ -1528,6 +1560,69 @@ mod tests {
         assert!(app.ui.stroke_panel.weight_gesture.held.is_none(), "the docked panel's field has no gesture");
         let held = super::super::popup_view::with(&mut app, |app| app.ui.stroke_panel.weight_gesture.held.is_some());
         assert!(held, "the pop-up's field keeps the wheel run's target");
+    }
+
+    #[test]
+    fn closing_a_document_clears_its_stroke_gestures() {
+        let (mut app, _) = profiled_line(None);
+        let ctx = egui::Context::default();
+        let first = edit_target(&app, &ctx);
+        let hold = |app: &mut VectorcraftApp| {
+            let panel = &mut app.ui.stroke_panel;
+            for gesture in [&mut panel.editor_gesture, &mut panel.scale_gesture, &mut panel.weight_gesture] {
+                gesture.held = Some((first.clone(), first.clone()));
+            }
+        };
+        hold(&mut app);
+        super::super::popup_view::with(&mut app, hold);
+        app.ui.stroke_panel.properties_weight_gesture.held = Some((first.clone(), first.clone()));
+
+        app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+        let second = edit_target(&app, &ctx);
+        assert_ne!(first, second);
+        let bar = Some((second.clone(), second));
+        app.ui.stroke_panel.bar_weight_gesture.held = bar.clone();
+
+        app.session.execute("file.close", &json!({"index": 0})).unwrap();
+        app.sync_views();
+        let check = |app: &mut VectorcraftApp| {
+            let panel = &app.ui.stroke_panel;
+            assert!(panel.editor_gesture.held.is_none());
+            assert!(panel.scale_gesture.held.is_none());
+            assert!(panel.weight_gesture.held.is_none());
+        };
+        check(&mut app);
+        super::super::popup_view::with(&mut app, check);
+        assert!(app.ui.stroke_panel.properties_weight_gesture.held.is_none());
+        assert_eq!(app.ui.stroke_panel.bar_weight_gesture.held, bar);
+
+        app.session.execute("file.close", &json!({"index": 0})).unwrap();
+        app.sync_views();
+        assert!(app.ui.stroke_panel.bar_weight_gesture.held.is_none());
+    }
+
+    #[test]
+    fn measuring_weight_with_a_different_target_keeps_the_gesture() {
+        use craft::ui::runtime::measure;
+
+        let (mut app, _) = profiled_line(None);
+        let ctx = egui::Context::default();
+        let target = edit_target(&app, &ctx);
+        app.ui.stroke_panel.weight_gesture.held = Some((target.clone(), target.clone()));
+        let before = app.ui.stroke_panel.weight_gesture.clone();
+        app.run("stroke.set", json!({"weight": 7.0})).unwrap();
+        assert_ne!(edit_target(&app, &ctx), target);
+
+        let panel = Panel::new(app, |app, ui| {
+            let ctx = ui.ctx().clone();
+            measure::run(&ctx, || {
+                weight_row(app, ui, "Weight", SideLabel::new().scrub(true), Some(7.0), WeightPlace::Panel);
+            });
+        });
+        let app = panel.app();
+        let after = &app.ui.stroke_panel.weight_gesture;
+        assert_eq!(after.held, before.held);
+        assert_eq!(after.serial, before.serial);
     }
 
     #[test]
