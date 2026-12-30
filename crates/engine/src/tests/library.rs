@@ -407,6 +407,28 @@ fn a_linked_graphic_does_not_move_while_a_library_file_cannot_be_read() {
     assert_eq!(s.linked_graphic(&file).unwrap().unwrap().library, "Alpha");
 }
 
+/// While the library folder is away, a linked graphic stays with its library and the folder is not made
+/// again: a library file in it can hold a higher count.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn a_linked_graphic_does_not_move_while_the_library_folder_is_missing() {
+    let parent = vectorcraft_testkit::TempDir::new("library-linked-move-missing");
+    let dir = vectorcraft_testkit::TempDir::new("library-linked-move-missing-folder");
+    let (mut s, g, file) = linked_in_zulu(&dir);
+    let away = parent.join("away");
+    std::fs::rename(&*dir, &away).unwrap();
+
+    let moving = json!({"library": "Zulu", "items": [{"kind": "graphic", "item": g}], "to": "Alpha"});
+    let error = s.execute("library.moveItems", &moving).unwrap_err().to_string();
+    assert!(error.contains(&format!("while `{}` can't be read", dir.to_string_lossy())), "{error}");
+    assert!(!dir.exists());
+
+    std::fs::rename(&away, &*dir).unwrap();
+    assert_eq!(s.linked_graphic(&file).unwrap().unwrap().library, "Zulu");
+    run(&mut s, "library.moveItems", moving);
+    assert_eq!(s.linked_graphic(&file).unwrap().unwrap().library, "Alpha");
+}
+
 /// A save whose linked file is overwritten only in part warns that the file is damaged, and a save without
 /// changes writes it whole.
 #[cfg(not(target_arch = "wasm32"))]
