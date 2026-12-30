@@ -120,8 +120,9 @@ impl PanelDrag {
     }
 
     /// `paint` dragged from a Fill/Stroke proxy, a Recent Colors chip, a Color Guide color or the
-    /// Gradient panel's thumbnail. A gradient carries no placement: it fits the art it lands on
-    /// (freeform points are placed afresh there, coloured like the dragged ones).
+    /// Gradient panel's thumbnail. A gradient carries no vector: it fits the art it lands on, a
+    /// radial, conic or diamond one with its aspect ratio (freeform points are placed afresh there,
+    /// coloured like the dragged ones). A swatch made from the drag also keeps its focal point.
     pub fn paint(paint: Paint) -> Self {
         Self::paint_from(paint, None)
     }
@@ -129,6 +130,7 @@ impl PanelDrag {
     /// [`Self::paint`] dragged from document `source` (its uid and revert count), whose swatches the paint's links name.
     pub fn paint_from(mut paint: Paint, source: Option<(u64, u64)>) -> Self {
         if let Paint::Gradient(g) = &mut paint {
+            g.shape = g.own_shape();
             g.geom = None;
             g.freeform = None;
         }

@@ -3087,10 +3087,10 @@ something that holds it,
 these commands, `paint.swap` and `paint.default` store what they change for every label of its kind: the label's object
 rows, as the `appearance.*` commands store them, and the fill, stroke, stroke weight, caps, joins, miter limit, dashes,
 stroke alignment and overprint of its characters when all of its characters show them alike. A gradient on the characters is
-stored without its placement (its vector, aspect ratio, focal point and freeform points), and each label fits it to its
-own box when the graph is drawn again, so `paint.setGradientGeom` and the `paint.freeform.*` edits do not store the
-placement they set there. A stroke weight and dashes are stored as the label shows them, also on a label that was
-scaled. When the characters of labels of one kind change differently, the frontmost label sets what the kind keeps. On
+stored without its placement (its vector and freeform points), and each label fits it to its own box when the graph is
+drawn again, a radial, conic or diamond one with its aspect ratio and focal point. `paint.setGradientGeom` stores no
+vector there, and the `paint.freeform.*` edits store no points. A stroke weight and dashes are stored as the label shows
+them, also on a label that was scaled. When the characters of labels of one kind change differently, the frontmost label sets what the kind keeps. On
 a pie with Legends in Wedges, a fill a command sets on the legend labels is drawn on every wedge, black included, until
 that command is undone; a size, font or stroke change does not set one. A fill that an applied character or paragraph
 style gives is drawn on every wedge too. When the labels then lose it, to a style without a fill, an edit of the style or
@@ -3177,7 +3177,8 @@ equal to a kind's default stroke (0.5 pt black for axis lines and tick marks, 0.
 an edit of a hidden row that leaves the topmost visible rows as they were stores nothing. When one command reaches
 several lines of one kind, the frontmost line in
 paint order sets what the kind keeps, whatever order the `ids` are in. A gradient is stored without its placement, and
-each line fits it when the graph is drawn again. The graph saves the rows as `axisRows` and `ringRows` in its label
+each line fits it when the graph is drawn again, a radial, conic or diamond one with its aspect ratio and focal point.
+The graph saves the rows as `axisRows` and `ringRows` in its label
 styles. Other stroke options (caps, joins, miter limit, alignment, dashes and arrowheads), rows below the topmost one of
 each kind, and effects are not stored, so a dash set on a line is drawn solid again.
 
@@ -6890,7 +6891,8 @@ through `$`:
   compound path takes the paint the first path that goes in was drawn with: the path's own, or the paint of the
   compound path it leaves. Other objects are refused. A path that `move` takes out of a compound path into a layer or
   a group takes the compound path's paint, fill rule, transparency and pixel alignment, as Release Compound Path gives
-  them to its paths. It keeps its own opacity mask when the compound path has none.
+  them to its paths. It is linked to the compound path's graphic style while it has that style's look, and otherwise to
+  no style. It keeps its own opacity mask when the compound path has none.
   `artboards.add` and `insert` stop at 100 artboards in a document, the limit `Documents.add` uses. An artboard's rectangle is
   `[left, top, right, bottom]` in script coordinates, with its right side right of its left side, its bottom below
   its top, each side from 1 to 3,999,856 points and every edge at most 4,000,000 points from the document origin
@@ -8004,7 +8006,7 @@ through `$`:
   document, among them. The `matrix` of a style's `PatternColor` places the pattern in the type that uses the style, with
   Y up from the type's own origin (where point type starts), and the pattern moves, turns and scales with that type. The
   `matrix` of the text's own color gives the place on the page. A gradient given to a style fits each type object that
-  uses the style, without the aspect ratio its swatch was saved with. A style that sets no color
+  uses the style, with the aspect ratio and focal point its swatch was saved with. A style that sets no color
   leaves the color the text has when `clearingOverrides` is false; when it is true, the text takes the Normal style's
   color, or the default color where that style sets none. A style set to a `NoColor` takes the paint away. A
   `strokeColor` that gives the style another color also gives a style whose `strokeWeight` is not set, or is 0, the
@@ -12829,7 +12831,8 @@ there when the graph is drawn again; this rule is VectorCraft's own. With `item`
 topmost visible one of its kind, the graph stores nothing, and neither does it for a row without paint, such as the fill
 of a line. `edit.colors.overprintBlack` and `addon.color.printFixes` store the overprint they change on a mark's,
 line's or label's fill or stroke, and only when that fill or stroke shows the paint the graph stores for it or draws by
-default, whatever the other one shows. The legend labels a pie paints white on its dark wedges (`pieLegend: "wedges"`)
+default, whatever the other one shows. A gradient with the stored stops counts as the stored paint, whatever its vector,
+aspect ratio and focal point. The legend labels a pie paints white on its dark wedges (`pieLegend: "wedges"`)
 have a fill that knocks out.
 PDF export writes them with `advanced.overprint: "preserve"` (the default): each overprinting fill and stroke sets a
 graphics state with `/OP true /op true /OPM 1` (`/OPM 0` in PDF/A). With `discardWhiteOverprint` (`document.setup`, on by
@@ -13484,6 +13487,7 @@ back where the press found it, leaves the maps as they were stored and the dialo
 the image; linked images are left alone) and the tiles of pattern fills and strokes (a recolored copy saved as a new
 pattern swatch, e.g. "Dots 2"; the original pattern is untouched). Colorized image fills are recolored when fills are in
 scope, but their pixels are never recolored. `includeImages: false` leaves other images' pixels unchanged.
+A gradient stop that gets another color or another swatch drops the process plates printed beside its old ink.
 For `edit.colors.*`, `fill: false` leaves colorized image fills unchanged. `recolor.apply` always includes fills.
 `edit.colors.toGrayscale` and `edit.colors.adjustBalance` with `mode: "gray"` and `convert: true` store an embedded image
 with one gray channel, so a PDF writes it in gray. They and `edit.colors.toIndexed` convert the colors an image shows: a

@@ -1059,6 +1059,30 @@ fn an_untouched_gradient_stop_keeps_its_swatch() {
     }
 }
 
+/// A gradient stop that a row links to another swatch does not keep the process plates printed beside
+/// its old ink. A stop that no row changes keeps its own.
+#[test]
+fn a_recolored_gradient_stop_drops_its_process_plates() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop, Paint};
+    let mut s = session();
+    let inks = [("Ink", Color::cmyk(0.0, 0.7, 0.2, 0.0)), ("Sea", Color::cmyk(0.9, 0.1, 0.0, 0.0)), ("Moss", Color::cmyk(0.5, 0.0, 0.8, 0.2))];
+    for (name, color) in inks {
+        run(&mut s, "swatch.new", json!({"name": name, "color": color, "spot": true}));
+    }
+    let shape = rect(&mut s, json!("#000000"));
+    let plates = Some([0.0, 0.0, 0.3, 0.0]);
+    let stop = |(name, color): (&str, Color), at| GradientStop { swatch: Some(name.into()), plates, ..GradientStop::new(at, color) };
+    let g = Gradient::new(GradientKind::Linear, vec![stop(inks[0], 0.0), stop(inks[1], 1.0)]);
+    let st = s.doc_mut().unwrap();
+    std::sync::Arc::make_mut(&mut st.doc).node_mut(shape).unwrap().appearance.set_fill(Paint::Gradient(Box::new(GradientPaint::new(g))));
+    select_all(&mut s);
+    let key = |c: Color| vectorcraft_color::recolor::ColorKey::of(&c).to_string();
+    run(&mut s, "recolor.apply", json!({"map": [{"from": [key(inks[0].1)], "to": key(inks[2].1), "swatch": {"name": "Moss"}}]}));
+    let Paint::Gradient(g) = s.doc().unwrap().doc.node(shape).unwrap().appearance.fill_paint().clone() else { panic!("no gradient") };
+    let looks: Vec<_> = g.gradient.stops.iter().map(|s| (s.swatch.as_deref(), s.plates)).collect();
+    assert_eq!(looks, [(Some("Moss"), None), (Some("Sea"), plates)]);
+}
+
 /// Art linked to the swatch its row names or Limit to Library finds keeps its stored color and tint
 /// when that is the color it has. Unlinked art of that color still takes the link.
 #[test]

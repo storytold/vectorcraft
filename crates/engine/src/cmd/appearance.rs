@@ -2579,10 +2579,10 @@ fn copy_from(s: &mut Session, p: &Value) -> Result<Value> {
         }
         run_attrs(st, &source_rows, &attrs.appearance);
         if attrs.appearance.fill.color {
-            st.fill = super::gradient::unplaced(&st.fill);
+            st.fill = super::gradient::unplaced_in_shape(&st.fill);
         }
         if attrs.appearance.stroke.color {
-            st.stroke = super::gradient::unplaced(&st.stroke);
+            st.stroke = super::gradient::unplaced_in_shape(&st.stroke);
         }
     };
     // Only a pick that applies character attributes, a paragraph style or the paints, overprint and stroke options

@@ -21,7 +21,7 @@ use vectorcraft_doc::{
 use vectorcraft_engine_art::type_layout::refresh_bounds;
 use vectorcraft_engine_art::{
     char_stroke_scale, clip_group, default_black, default_white, doc_cms, placed, scale_layer, semicolon_separated_sheet, separator_line, unplaced,
-    utf16_order_without_mark,
+    unplaced_in_shape, utf16_order_without_mark,
 };
 use vectorcraft_engine_base::{EngineError, Result};
 

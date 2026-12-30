@@ -757,7 +757,7 @@ pub(crate) fn decode_paint(v: &Value, at: &str) -> Result<Paint> {
             g.angle = g.angle.rem_euclid(360.0);
             g.gradient.repeats = g.gradient.repeat_count();
             let no_focal = matches!(g.gradient.kind, GradientKind::Conic | GradientKind::Diamond);
-            if let Some(geom) = &mut g.geom {
+            for geom in [g.geom.as_mut(), g.shape.as_mut()].into_iter().flatten() {
                 check_point(geom.start, at)?;
                 check_point(geom.end, at)?;
                 if let Some(f) = geom.focal {

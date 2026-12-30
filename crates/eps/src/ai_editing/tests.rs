@@ -28385,7 +28385,12 @@ fn graphic_styles_with_gradients_and_patterns_the_data_cant_hold_are_left_out() 
     perceptual.gradient.method = vectorcraft_color::gradient::GradientMethod::Perceptual;
     let mut over_missing = filled(Paint::Gradient(Box::new(perceptual)));
     over_missing.items.insert(0, AppearanceItem::Fill(FillLayer::new(pattern("Missing"))));
+    let mut oval = fitted_gradient(GradientKind::Radial, 0.0);
+    oval.shape = Some(vectorcraft_color::gradient::GradientGeom { start: (0.0, 0.0).into(), end: (1.0, 0.0).into(), aspect: 0.5, focal: None });
+    let oval = Paint::Gradient(Box::new(oval));
     for (what, ap) in [
+        ("a fitted gradient with an aspect ratio", filled(oval.clone())),
+        ("a stroke with that gradient", Appearance::basic(black_fill(), oval, 2.0)),
         ("a placed gradient under a fitted one", stack),
         ("a freeform gradient", filled(graded(GradientKind::Freeform))),
         ("a conic gradient", filled(graded(GradientKind::Conic))),

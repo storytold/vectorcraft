@@ -1932,8 +1932,10 @@ impl Writer<'_> {
                 (String::new(), format!("Bb\n{}0 BB\n", self.gradient_bg(&placed, path)?))
             }
             // The linear and radial gradients that stand for conic and diamond ones fit an object
-            // another way than those do.
-            (Paint::Gradient(g), PaintOn::Any) if g.geom.is_none() && matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial) => {
+            // another way than those do, and an instance without a placement has no aspect ratio.
+            (Paint::Gradient(g), PaintOn::Any)
+                if g.geom.is_none() && g.shape.is_none() && matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial) =>
+            {
                 (String::new(), self.unplaced_instance(&g.gradient, g.angle, g.swatch.as_deref(), false)?)
             }
             (Paint::Pattern { pattern, xf }, PaintOn::Any) => (self.pattern_line(pattern, *xf, false).ok()?, String::new()),
@@ -1984,7 +1986,7 @@ impl Writer<'_> {
                 (String::new(), format!("1 Bb\n{}0 BB\n", self.gradient_bg(&placed, path)?))
             }
             (Paint::Gradient(g), PaintOn::Any)
-                if graded && g.geom.is_none() && matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial) =>
+                if graded && g.geom.is_none() && g.shape.is_none() && matches!(g.gradient.kind, GradientKind::Linear | GradientKind::Radial) =>
             {
                 (String::new(), self.unplaced_instance(&g.gradient, g.angle, g.swatch.as_deref(), true)?)
             }

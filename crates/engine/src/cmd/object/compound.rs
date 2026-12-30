@@ -74,6 +74,9 @@ pub(super) fn compound_make(s: &mut Session, _: &Value) -> Result<Value> {
             c.extras_mut().pixel_aligned = true;
             super::pixelgrid::snap_if_aligned(&mut c);
         }
+        if let Some(b) = &backmost {
+            link_to_style_of(d, &mut c, b);
+        }
         super::mark_replacement(d, &ids, &mut c);
         c.gather_text_wrap();
         d.wrap(&ids, |_| c)?;
@@ -161,9 +164,10 @@ pub(crate) fn copy_transparency(to: &mut Node, from: &Node) {
 /// Give `path`, a path of `compound`, the look the compound path drew it with: its paint, fill rule,
 /// transparency and pixel alignment. The path keeps its own opacity mask when the compound path has
 /// none. A gradient without a placement of its own fits the bounds of the path, not those of the
-/// compound path, after Release Compound Path as after a move. The art of the compound path's mask
-/// keeps its ids.
-pub(crate) fn give_compound_look(path: &mut Node, compound: &Node) {
+/// compound path, after Release Compound Path as after a move. The path is linked to the compound
+/// path's graphic style while it has that style's look, else to none. The art of the compound path's
+/// mask keeps its ids.
+pub(crate) fn give_compound_look(d: &Document, path: &mut Node, compound: &Node) {
     if let (NodeKind::Compound { rule: compound_rule, .. }, NodeKind::Path { rule, .. }) = (&compound.kind, &mut path.kind) {
         *rule = *compound_rule;
     }
@@ -176,6 +180,15 @@ pub(crate) fn give_compound_look(path: &mut Node, compound: &Node) {
     if compound.extras().pixel_aligned {
         path.extras_mut().pixel_aligned = true;
     }
+    link_to_style_of(d, path, compound);
+}
+
+/// Link `n` to the graphic style that `from`, whose look it took, is linked to, or to none when `n`
+/// does not have that style's look.
+fn link_to_style_of(d: &Document, n: &mut Node, from: &Node) {
+    n.extras_mut().graphic_style = from.extras().graphic_style;
+    let link = crate::cmd::style::linked_style(d, n).map(|g| g.id);
+    n.extras_mut().graphic_style = link;
 }
 
 /// The look that compound path `id` of `d` gives a path that leaves it ([`give_compound_look`]), as a
@@ -188,6 +201,7 @@ pub(crate) fn compound_look(d: &mut Document, id: NodeId) -> Option<Node> {
     look.appearance = n.appearance.clone();
     copy_transparency(&mut look, n);
     look.extras_mut().pixel_aligned = n.extras().pixel_aligned;
+    look.extras_mut().graphic_style = n.extras().graphic_style;
     if let Some(mask) = look.extras_if_any().and_then(|e| e.mask.as_mut()) {
         mask.art = copy_mask_art(d, &mask.art);
     }
@@ -373,8 +387,10 @@ pub(crate) fn take_compound_look(d: &mut Document, id: NodeId, from: NodeId) {
         return;
     }
     let Some(look) = compound_look(d, from) else { return };
+    let Some(mut path) = d.node(id).cloned() else { return };
+    give_compound_look(d, &mut path, &look);
     if let Some(n) = d.node_mut(id) {
-        give_compound_look(n, &look);
+        *n = path;
     }
     // Type in the copied mask art whose layout caches `reid` dropped has them again.
     if look.extras().mask.is_some() {
@@ -423,7 +439,7 @@ pub(super) fn compound_release(s: &mut Session, _: &Value) -> Result<Value> {
                 NodeKind::Compound { children, .. } => {
                     for (k, c) in children.iter().enumerate() {
                         let mut c = (**c).clone();
-                        give_compound_look(&mut c, &n);
+                        give_compound_look(d, &mut c, &n);
                         // Each path keeps the compound path's opacity mask; after the first, a copy
                         // of its art with ids of its own.
                         if k > 0
