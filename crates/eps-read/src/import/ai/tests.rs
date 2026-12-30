@@ -15160,7 +15160,7 @@ fn an_instance_leaves_out_a_change_to_type_with_its_drawn_look_beside_it() {
         ("a path after them", &bar, "B", Some(vec![2])),
         ("type whose look drew it alone", "", "T", Some(vec![0])),
     ] {
-        let typed = format!("0 Ae\nu\n{copy}{drawn}U\n0 0 Xd\n6 () XW\n{}{}1 (Unlisted) XW\n", commented(&slot_object(0)), id("T"));
+        let typed = format!("0 Ae\nu\n{copy}{drawn}U\n0 1 0 2 0 Xy\n0 0 Xd\n6 () XW\n{}{}1 (Unlisted) XW\n", commented(&slot_object(0)), id("T"));
         let label = dynamic_symbol("Label", &format!("{typed}{RED}{}f\n{}", rect_path(2.0, -2.0, 6.0, 2.0), id("B")));
         let placed = instance("Label", [1.0, 0.0, 0.0, -1.0, 100.0, 50.0]) + &instance_changes(&[(part, 1)]);
         let r = read_ok(&format!("{template}{}{styles}{}", symbols(&label), layer(&placed)));
