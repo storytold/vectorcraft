@@ -49,6 +49,20 @@ fn from_clipboard(v: &Value) -> Option<serde_json::Map<String, Value>> {
     }
 }
 
+/// End stays on a visible line, even if a soft return's continuation has no line.
+fn visible_line_end(lay: &vectorcraft_text::TextLayout, kind: &TextKind, text: &str, caret: usize) -> usize {
+    let to = vectorcraft_text::line_end_of(lay, caret);
+    if matches!(kind, TextKind::Area { .. })
+        && lay.overflow
+        && lay.line_of(caret) + 1 == lay.lines.len()
+        && lay.lines.last().is_some_and(|line| line.start < line.end && to == line.end)
+        && let Some(before) = text.get(..to).and_then(|s| s.strip_suffix('\u{2028}'))
+    {
+        return before.len();
+    }
+    to
+}
+
 impl Tool for TypeTool {
     fn id(&self) -> &'static str {
         match (self.mode, self.vertical) {
@@ -412,17 +426,7 @@ impl Tool for TypeTool {
                 self.move_to(to, mods.shift)
             }
             ToolKey::End => {
-                let mut to = if mods.cmd { len } else { vectorcraft_text::line_end_of(&lay, self.caret) };
-                // End stays on a visible line, even if a soft return's continuation has no line.
-                if !mods.cmd
-                    && matches!(&t.kind, TextKind::Area { .. })
-                    && lay.overflow
-                    && lay.line_of(self.caret) + 1 == lay.lines.len()
-                    && lay.lines.last().is_some_and(|line| line.start < line.end && to == line.end)
-                    && let Some(before) = text.get(..to).and_then(|s| s.strip_suffix('\u{2028}'))
-                {
-                    to = before.len();
-                }
+                let to = if mods.cmd { len } else { visible_line_end(&lay, &t.kind, &text, self.caret) };
                 self.move_to(to, mods.shift)
             }
             _ => {
