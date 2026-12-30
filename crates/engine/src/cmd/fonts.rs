@@ -741,17 +741,17 @@ pub(super) fn export_type_warnings(d: &Document, layers: &[Arc<Node>], areas: Op
 const PARTIAL_CLIP: &str =
     "A clipping path is too complex to combine and clips by only some of its objects, so the export can show art that it should hide";
 
-/// The warning of an export with a compound shape that draws its members instead of their area
-/// ([`leaves_members_apart`]).
-const MEMBERS_APART: &str = "A compound shape is too complex to combine, so the export shows its objects separately";
+/// The warning of an export with a compound shape or a live Pathfinder effect that draws its members
+/// instead of their combined shapes ([`leaves_members_apart`]).
+const MEMBERS_APART: &str = "A compound shape or Pathfinder effect is too complex to combine, so the export shows its objects separately";
 
-/// Is `n` a compound shape of `d` whose members are too complex to combine, or past the budget of a
-/// live Pathfinder, so that it draws them as they are?
+/// Does compound shape `n` of `d`, or `n` with a live Pathfinder effect, draw its members or letters as they are
+/// ([`vectorcraft_render::effects::leaves_members_apart`])?
 fn leaves_members_apart(d: &Document, n: &Node) -> bool {
-    use vectorcraft_render::effects::{compound_shape_area, measuring_effects, outline_object, stroke::without_lobe_fallback};
+    use vectorcraft_render::effects::{leaves_members_apart, measuring_effects, outline_object, stroke::without_lobe_fallback};
 
     let hook = |c: &Node| outline_object(Some(d), c);
-    n.is_compound_shape() && without_lobe_fallback(|| measuring_effects(|| compound_shape_area(Some(d), n, Some(&hook)).is_none()))
+    without_lobe_fallback(|| measuring_effects(|| leaves_members_apart(Some(d), n, Some(&hook))))
 }
 
 /// The art too complex to combine that [`Printed`] finds.
@@ -759,7 +759,7 @@ fn leaves_members_apart(d: &Document, n: &Node) -> bool {
 struct Uncombined {
     /// A clipping path clips by only some of its members ([`clips_partly`]).
     clip: bool,
-    /// A compound shape draws its members ([`leaves_members_apart`]).
+    /// A compound shape or live Pathfinder effect draws the members apart ([`leaves_members_apart`]).
     shape: bool,
     /// Whether only hidden objects, and the art in them, are looked at.
     hidden_only: bool,
@@ -1573,7 +1573,10 @@ impl<'a> Printed<'a> {
             return;
         }
         match &n.kind {
-            NodeKind::Text(t) => self.text_contents(n, t, &drawn),
+            NodeKind::Text(t) => {
+                self.note_uncombined(n, None, areas);
+                self.text_contents(n, t, &drawn);
+            }
             NodeKind::Image(im) => self.record_image(n, &self.d.shown_image(n, im)),
             // An instance whose overrides change its symbol's art draws that changed art.
             NodeKind::SymbolInstance { symbol, .. } if !n.extras().symbol_overrides.is_empty() => {
@@ -1629,6 +1632,7 @@ impl<'a> Printed<'a> {
                 // Of what a clipping path clips, a group or layer paints nothing.
                 let paints_clip = self.paints_around || n.appearance.items.iter().any(vectorcraft_render::effects::draws);
                 self.paints_around = paints_clip && !*clip;
+                let around = areas;
                 let shifted = translated_areas(areas, offset);
                 let areas = shifted.as_ref().or(areas);
                 // Exports crop the members of a painted group one by one unless an image holds them all.
@@ -1639,7 +1643,7 @@ impl<'a> Printed<'a> {
                 }
                 // A hidden clipping path still clips, with its type's glyph outlines.
                 let mask = n.clipping_path().filter(|_| *clip);
-                self.note_uncombined(n, mask.map(|c| &**c));
+                self.note_uncombined(n, mask.map(|c| &**c), around);
                 let hidden_clip = mask.filter(|c| !c.visible && self.hidden != HiddenArtwork::Included);
                 if whole {
                     match (hidden_clip, mask) {
@@ -1680,15 +1684,18 @@ impl<'a> Printed<'a> {
         }
     }
 
-    /// Notes in [`Printed::uncombined`] whether group or layer `n`, which `mask` clips, is too complex to
-    /// combine. A walk of the brushes in reshaped art notes nothing: the walk of the members does.
-    fn note_uncombined(&mut self, n: &Node, mask: Option<&Node>) {
+    /// Notes in [`Printed::uncombined`] whether type, group or layer `n`, which `mask` clips, is too
+    /// complex to combine. One whose members are drawn apart outside `areas` is left out, and so is
+    /// reshaped art that is walked for its brushes alone.
+    fn note_uncombined(&mut self, n: &Node, mask: Option<&Node>, areas: Option<&PrintAreas<'_>>) {
         if self.brushes_only.is_some() {
             return;
         }
-        let Some(found) = self.uncombined.as_mut().filter(|found| self.in_hidden || !found.hidden_only) else { return };
+        let Some(mut found) = self.uncombined.filter(|found| self.in_hidden || !found.hidden_only) else { return };
+        let outside = || areas.is_some_and(|a| self.written_bounds(n).is_some_and(|b| !a.meets(b)));
         found.clip = found.clip || mask.is_some_and(clips_partly);
-        found.shape = found.shape || leaves_members_apart(self.d, n);
+        found.shape = found.shape || (leaves_members_apart(self.d, n) && !outside());
+        self.uncombined = Some(found);
     }
 
     /// The art that the fills, strokes and effects of `n` draw, whose characters `runs` draw, and that of
@@ -4320,6 +4327,47 @@ mod tests {
         Arc::make_mut(&mut doc.layers[0]).children_mut().unwrap().push(Arc::new(set));
         for (format, expected) in [("emf", [0, 0]), ("wmf", [1, 0]), ("pict", [1, 0]), ("cmx", [1, 0]), ("dxf", [1, 0])] {
             assert_eq!(found(&mut s, format), expected, "outside the clipping path, {format}");
+        }
+    }
+
+    /// An export says that a group with a live Pathfinder effect shows its members apart when they
+    /// cross too often to combine, and says nothing of one whose members it combines, of a hidden
+    /// effect or of Trap, which keeps the members.
+    #[test]
+    fn exports_report_a_live_pathfinder_effect_that_leaves_its_members_apart() {
+        for (count, id, visible, expected) in [
+            (1100, "pathfinder.add", true, true),
+            (4, "pathfinder.add", true, false),
+            (1100, "pathfinder.add", false, false),
+            (4, "pathfinder.trap", true, false),
+        ] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+            let doc = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            let mut bars = |across: bool| {
+                let bar = |i: u32| {
+                    let at = f64::from(i) * 0.5;
+                    let bar = if across { Rect::new(0.0, at, 550.0, at + 0.25) } else { Rect::new(at, 0.0, at + 0.25, 550.0) };
+                    craft_geom::shapes::rectangle(bar).subpaths
+                };
+                let black = vectorcraft_doc::Appearance::basic(Paint::solid(vectorcraft_doc::color::Color::BLACK), Paint::None, 0.0);
+                Arc::new(Node::path(doc.alloc_id(), PathData::new((0..count).flat_map(bar).collect()), black))
+            };
+            let members = vec![bars(true), bars(false)];
+            let mut group = Node::group(doc.alloc_id(), members);
+            group.appearance.effects.push(vectorcraft_doc::Effect { id: id.into(), params: json!({}), visible });
+            let layer = doc.layers[0].id;
+            doc.insert(Some(layer), 0, group).unwrap();
+            for format in ["emf", "dxf"] {
+                let out = s.execute("document.export", &json!({"format": format})).unwrap();
+                let warned = out["warnings"].as_array().is_some_and(|all| all.iter().any(|w| w.as_str() == Some(MEMBERS_APART)));
+                assert_eq!(warned, expected, "{format}: {count} bars each way, {id}, visible {visible}");
+            }
+            // Only a page that shows the group reports it.
+            let doc = &s.doc_mut().unwrap().doc;
+            let pages = [Rect::new(0.0, 0.0, 600.0, 600.0), Rect::new(700.0, 0.0, 1300.0, 600.0)];
+            let warned = pages.map(|page| export_type_warnings(doc, &doc.layers, Some(&[page])).iter().any(|w| w == MEMBERS_APART));
+            assert_eq!(warned, [expected, false], "{count} bars each way, {id}, visible {visible}");
         }
     }
 

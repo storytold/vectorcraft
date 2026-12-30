@@ -121,7 +121,7 @@ struct ClipRegion {
 }
 
 /// Is every coordinate of `p` finite?
-fn is_finite(p: &PathData) -> bool {
+pub(super) fn is_finite(p: &PathData) -> bool {
     p.subpaths.iter().flat_map(|sp| &sp.anchors).all(|a| [a.p, a.h_in, a.h_out].iter().all(|q| q.is_finite()))
 }
 

@@ -2630,15 +2630,124 @@ fn remove_member_strokes(all: &mut [Vec<Node>], front: Option<usize>) {
 /// as its cropping shape: type gives one for each run of its characters and more for its own fills
 /// and its frame, and a path without a fill one for each of its strokes that becomes a shape. Returns
 /// false when they have no area left at `precision`.
-fn unite_front_shapes(leaves: &mut Vec<Node>, precision: f64) -> bool {
+fn unite_front_shapes(leaves: &mut Vec<Node>, precision: f64) -> Result<bool, po::PathOpsError> {
     let at = front_shapes_at(leaves);
-    let Some(id) = leaves.last().map(|l| l.id).filter(|_| leaves.len() - at > 1) else { return true };
+    let Some(id) = leaves.last().map(|l| l.id).filter(|_| leaves.len() - at > 1) else { return Ok(true) };
     let parts: Vec<(PathData, FillRule)> = leaves.drain(at..).filter_map(|l| geometry(&l)).collect();
-    let refs: Vec<(&PathData, FillRule)> = parts.iter().map(|(p, r)| (p, *r)).collect();
-    let united = po::unite_all_with(&refs, precision);
+    let united = unite_parts(&parts, precision)?;
     let has_area = !united.is_empty();
     leaves.push(Node::path(id, united, Appearance::default()));
-    has_area
+    Ok(has_area)
+}
+
+/// The union of `parts`. A path that no operation takes, such as one with coordinates that are not finite
+/// or too large, is left out of it. Fails when the others cannot be united, and when a path is too complex.
+fn unite_usable(parts: &[(&PathData, FillRule)], precision: f64) -> Result<PathData, po::PathOpsError> {
+    let unusable = |e: &po::PathOpsError| *e != po::PathOpsError::TooComplex;
+    let united = po::try_unite_all_with(parts, precision);
+    if !united.as_ref().is_err_and(unusable) {
+        return united;
+    }
+    let alone = |part: &(&PathData, FillRule)| po::try_unite_all_with(std::slice::from_ref(part), precision);
+    let usable: Vec<(&PathData, FillRule)> = parts.iter().filter(|part| !alone(part).as_ref().is_err_and(unusable)).copied().collect();
+    if usable.len() == parts.len() { united } else { po::try_unite_all_with(&usable, precision) }
+}
+
+/// [`unite_usable`] of the shapes `parts` of one object.
+fn unite_parts(parts: &[(PathData, FillRule)], precision: f64) -> Result<PathData, po::PathOpsError> {
+    unite_usable(&parts.iter().map(|(p, r)| (p, *r)).collect::<Vec<_>>(), precision)
+}
+
+/// The shapes that a Pathfinder effect combines.
+struct OperandShapes {
+    /// The shapes, back to front. Their keys index `sources`.
+    shapes: Vec<po::Shape>,
+    /// The object that each shape takes its look from.
+    sources: Vec<Node>,
+}
+
+/// The shapes that `op` combines of the members' shapes `all`. `front` is the member that Crop crops to.
+/// `None` when an operand without area leaves nothing of the others, or there are no shapes. Fails when
+/// the shapes of a member that takes part as one shape cannot be united.
+fn operand_shapes(
+    op: PathfinderOp,
+    mut all: Vec<Vec<Node>>,
+    front: Option<usize>,
+    precision: f64,
+) -> Result<Option<OperandShapes>, po::PathOpsError> {
+    if let Some(front) = front.and_then(|i| all.get_mut(i))
+        && !unite_front_shapes(front, precision)?
+    {
+        return Ok(None);
+    }
+    let shape_mode = is_shape_mode(op);
+    let (mut shapes, mut sources): (Vec<po::Shape>, Vec<Node>) = (vec![], vec![]);
+    // Keys of the group operands whose art has no area left at the precision, and of the operands
+    // that their own effects left nothing of.
+    let mut collapsed: Vec<u64> = vec![];
+    for mut lv in all {
+        let emptied = lv.iter().find(|l| is_empty_operand(l)).cloned();
+        // Each path of a member is a shape of its own to Crop, one without area too: the front one crops.
+        lv.retain(|l| !has_no_points(l) || (op == PathfinderOp::Crop && is_empty_operand(l)));
+        if let Some(l) = emptied.filter(|_| shape_mode && lv.is_empty()) {
+            let key = sources.len() as u64;
+            collapsed.push(key);
+            shapes.push(po::Shape::new(PathData::default(), FillRule::NonZero, key));
+            sources.push(l);
+            continue;
+        }
+        if shape_mode && lv.len() > 1 {
+            let parts: Vec<(PathData, FillRule)> = lv.iter().filter_map(geometry).collect();
+            let key = sources.len() as u64;
+            let mark = lv.iter().flat_map(|l| l.appearance.items.iter()).find(|i| is_region_mark(i)).cloned();
+            if let Some(mut top) = lv.pop() {
+                let mark = mark.filter(|_| !has_visible_fill(&top));
+                top.appearance.items.extend(mark);
+                let united = unite_parts(&parts, precision)?;
+                if united.is_empty() && !parts.is_empty() {
+                    collapsed.push(key);
+                }
+                shapes.push(po::Shape::new(united, FillRule::NonZero, key));
+                sources.push(top);
+            }
+        } else {
+            for l in lv {
+                if is_empty_operand(&l) {
+                    let key = sources.len() as u64;
+                    collapsed.push(key);
+                    shapes.push(po::Shape::new(PathData::default(), FillRule::NonZero, key));
+                    sources.push(l);
+                } else if let Some((p, r)) = geometry(&l) {
+                    shapes.push(po::Shape::new(p, r, sources.len() as u64));
+                    sources.push(l);
+                }
+            }
+        }
+    }
+    // An operand with no area still takes part: Intersect, Minus Front or Minus Back when it is
+    // the shape the others are cut from, and Crop when it is the cropping shape, then leave nothing.
+    let is_collapsed = |s: &po::Shape| collapsed.contains(&s.key);
+    let nothing_left = match op {
+        PathfinderOp::Intersect => shapes.iter().any(is_collapsed),
+        PathfinderOp::MinusFront => shapes.first().is_some_and(is_collapsed),
+        PathfinderOp::MinusBack | PathfinderOp::Crop => shapes.last().is_some_and(is_collapsed),
+        _ => false,
+    };
+    if nothing_left {
+        return Ok(None);
+    }
+    shapes.retain(|s| !s.path.is_empty() && clipped::is_finite(&s.path));
+    Ok((!shapes.is_empty()).then_some(OperandShapes { shapes, sources }))
+}
+
+/// What `op` leaves of `shapes`. Fails when Unite is refused by the path operations. The other
+/// operations leave nothing then.
+fn combine_shapes(op: PathfinderOp, shapes: &[po::Shape], weaves: &[po::Weave], precision: f64) -> Result<Vec<po::Shape>, po::PathOpsError> {
+    let Some(front) = shapes.last().filter(|_| op == PathfinderOp::Unite) else {
+        return Ok(po::pathfinder_woven(op, shapes, weaves, precision));
+    };
+    let refs: Vec<(&PathData, FillRule)> = shapes.iter().map(|s| (&s.path, s.rule)).collect();
+    Ok(vec![po::Shape::new(unite_usable(&refs, precision)?, FillRule::NonZero, front.key)])
 }
 
 /// Does `op` give each place the paint of what is in front there, or mix the paint of what lies there
@@ -2918,13 +3027,34 @@ pub(crate) fn within_budget_anywhere(leaves: impl IntoIterator<Item = Node>, pie
 /// Evaluate the visible Pathfinder effects of `group` in order: the resulting child objects.
 /// `None` when the group has no Pathfinder effect. Past the budget ([`PATHFINDER_MAX_SEGMENTS`],
 /// [`PATHFINDER_MAX_OVERLAPS`], [`SYMBOL_ART_MAX_NODES`](crate::SYMBOL_ART_MAX_NODES) for
-/// each effect) it returns the children as they are, and a Trap effect with too many shapes near each
+/// each effect), or when the path operations refuse to unite its shapes, it returns the children as
+/// they are ([`leaves_members_apart`]), and a Trap effect with too many shapes near each
 /// other or too complex ones ([`crate::trap::try_traps`]) adds no traps; both fail an evaluation that requires whole
 /// effects ([`crate::try_whole_effects`]). The geometry effects that all the fills and strokes of a
 /// member share reshape it before the operation, and a group or layer with a Pathfinder effect of
 /// its own takes part as the shapes that effect leaves. The swatches and patterns that live-effect
 /// plug-ins painting their pieces name are looked up in `doc` ([`shape_art`]).
 pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<OutlineHook>) -> Option<Vec<Arc<Node>>> {
+    pathfinder_result(doc, group, hook).map(|(children, _)| children)
+}
+
+/// Does `n`, a compound shape or a group or layer with a visible Pathfinder effect other than Trap, draw
+/// its members as they are, because they are past the budget of [`pathfinder_children`] or the path
+/// operations refuse to combine them? The members of type are its letters
+/// ([`crate::combined_type_pieces`]).
+pub fn leaves_members_apart(doc: Option<&Document>, n: &Node, hook: Option<OutlineHook>) -> bool {
+    if !n.is_compound_shape() && !n.appearance.effects.iter().any(replaces_members) {
+        return false;
+    }
+    if let NodeKind::Text(t) = &n.kind {
+        return n.combines_letters() && t.xf.inverse().is_finite() && crate::combined_type_pieces(doc, n).is_none();
+    }
+    pathfinder_result(doc, n, hook).is_some_and(|(_, combined)| !combined)
+}
+
+/// [`pathfinder_children`], and whether the effects were applied: `false` when the children are given as
+/// they are.
+fn pathfinder_result(doc: Option<&Document>, group: &Node, hook: Option<OutlineHook>) -> Option<(Vec<Arc<Node>>, bool)> {
     if !has_pathfinder(group) {
         return None;
     }
@@ -2932,7 +3062,7 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
     if group.extras().shaper.is_some() {
         let mut shown = group.clone();
         drop_shaper_sources(&mut shown);
-        return pathfinder_children(doc, &shown, hook);
+        return pathfinder_result(doc, &shown, hook);
     }
     let source: &[Arc<Node>] = group.children()?;
     // A layer's ruler guides take no part in the operation: they stay above its result.
@@ -2942,9 +3072,9 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
         if let Some(ch) = without.children_mut() {
             ch.truncate(art);
         }
-        let mut out = pathfinder_children(doc, &without, hook)?;
+        let (mut out, combined) = pathfinder_result(doc, &without, hook)?;
         out.extend(source.iter().skip(art).cloned());
-        return Some(out);
+        return Some((out, combined));
     }
     let _refused = RefusedScope::enter(doc);
     // The area of a compound shape is looked up on its own ([`compound_shape_area_in`]). Once the steps
@@ -2952,14 +3082,17 @@ pub fn pathfinder_children(doc: Option<&Document>, group: &Node, hook: Option<Ou
     let refused = || !group.is_compound_shape() && refused_before(group, Some(&group.appearance.effects), hook.is_some(), &SymbolNodes::default());
     if !spend_geometry_work(0) || refused() {
         crate::note_incomplete_effect();
-        return Some(source.to_vec());
+        return Some((source.to_vec(), false));
     }
     let charges = RepeaterCharges::now();
-    Some(pathfinder_pieces(doc, group, hook, None).unwrap_or_else(|_| {
-        // The live objects among the children stay live.
-        charges.take_back();
-        source.to_vec()
-    }))
+    Some(match pathfinder_pieces(doc, group, hook, None) {
+        Ok(pieces) => (pieces, true),
+        Err(_) => {
+            // The live objects among the children stay live.
+            charges.take_back();
+            (source.to_vec(), false)
+        }
+    })
 }
 
 thread_local! {
@@ -3028,26 +3161,26 @@ impl Drop for Mixing {
 }
 
 /// The shapes that the visible Pathfinder effects of `group`, a group of plain paths, leave, or `None`
-/// past the budget of [`pathfinder_children`].
+/// past the budget of [`pathfinder_children`] or when the path operations refuse to unite its shapes.
 pub(crate) fn combined_paths(group: &Node) -> Option<Vec<Arc<Node>>> {
     let _refused = RefusedScope::enter(None);
     pathfinder_pieces(None, group, None, None).ok()
 }
 
-/// The shapes the visible Pathfinder effects of `group` leave ([`pathfinder_children`]), or past the
-/// budget the shapes its members take part as ([`leaves`]), so that an operation around it does not
-/// work them out again. With `shared`, the symbol art is counted there instead of afresh for each
-/// effect. A group past the budget is kept for [`refused_before`], which finds it when its members are
-/// drawn.
+/// The shapes the visible Pathfinder effects of `group` leave ([`pathfinder_children`]). Past the
+/// budget, or when the path operations refuse to unite the shapes, it fails with the shapes its members
+/// take part as ([`leaves`]), so that an operation around it does not work them out again. With
+/// `shared`, the symbol art is counted there instead of afresh for each effect, and only then does a
+/// refusal by the path operations give those shapes. A refused group is kept for [`refused_before`],
+/// which finds it when its members are drawn.
 fn pathfinder_pieces(
     doc: Option<&Document>,
     group: &Node,
     hook: Option<OutlineHook>,
     shared: Option<&SymbolNodes>,
 ) -> Result<Vec<Arc<Node>>, Vec<Node>> {
-    // The members' shapes, kept for a later effect that passes the budget.
+    // The members' shapes, kept for an operation around this one when an effect cannot be applied.
     let mut members: Option<Vec<Node>> = None;
-    let several = shared.is_some() && group.appearance.effects.iter().filter(|e| replaces_members(e)).count() > 1;
     let for_mix = MIXING.get();
     let before = (PlacedTotal::placed(), crate::bake::nested_counts(), RepeaterCharges::now());
     let counted = CountedArt::now(shared.unwrap_or(&SymbolNodes::default()));
@@ -3159,7 +3292,6 @@ fn pathfinder_pieces(
             _ => {}
         }
         let options = PathfinderEffectOptions::from_params(&e.params);
-        let shape_mode = is_shape_mode(op);
         let own = SymbolNodes::default();
         let nodes = shared.unwrap_or(&own);
         let (mut segments, paint) = (0, OwnPaint::for_op(op));
@@ -3191,19 +3323,13 @@ fn pathfinder_pieces(
             return past_budget(all.into_iter().flatten().collect(), members, nodes, taken_in);
         };
         taken_in = true;
-        if several && members.is_none() {
+        if shared.is_some() && members.is_none() {
             members = Some(all.iter().flatten().cloned().collect());
         }
         // In the region of a clipping path, only Remove Unpainted Artwork of Divide goes by the shapes'
         // paint. The other operations take them in the order of the objects, whose effects they keep.
         let by_paint = !ON_SHAPES_ONLY.get() || (op == PathfinderOp::Divide && options.remove_unpainted);
         put_in_object_order(&mut all, &mut orders, by_paint);
-        // (style source, shape) per stack entry; keys index `sources`.
-        let mut sources: Vec<Node> = vec![];
-        let mut shapes: Vec<po::Shape> = vec![];
-        // Keys of the group operands whose art has no area left at the precision, and of the operands
-        // that their own effects left nothing of.
-        let mut collapsed: Vec<u64> = vec![];
         let front_is_object = crop_region.is_none();
         if op == PathfinderOp::Crop {
             match crop_region {
@@ -3229,67 +3355,10 @@ fn pathfinder_pieces(
                 continue;
             }
         }
-        if let Some(front) = front.and_then(|i| all.get_mut(i))
-            && !unite_front_shapes(front, options.precision)
-        {
-            return Ok(vec![]);
-        }
-        for mut lv in all {
-            let emptied = lv.iter().find(|l| is_empty_operand(l)).cloned();
-            // Each path of a member is a shape of its own to Crop, one without area too: the front one crops.
-            lv.retain(|l| !has_no_points(l) || (op == PathfinderOp::Crop && is_empty_operand(l)));
-            if let Some(l) = emptied.filter(|_| shape_mode && lv.is_empty()) {
-                let key = sources.len() as u64;
-                collapsed.push(key);
-                shapes.push(po::Shape::new(PathData::default(), FillRule::NonZero, key));
-                sources.push(l);
-                continue;
-            }
-            if shape_mode && lv.len() > 1 {
-                let parts: Vec<(PathData, FillRule)> = lv.iter().filter_map(geometry).collect();
-                let refs: Vec<(&PathData, FillRule)> = parts.iter().map(|(p, r)| (p, *r)).collect();
-                let key = sources.len() as u64;
-                let mark = lv.iter().flat_map(|l| l.appearance.items.iter()).find(|i| is_region_mark(i)).cloned();
-                if let Some(mut top) = lv.pop() {
-                    let mark = mark.filter(|_| !has_visible_fill(&top));
-                    top.appearance.items.extend(mark);
-                    let united = po::unite_all_with(&refs, options.precision);
-                    if united.is_empty() && !parts.is_empty() {
-                        collapsed.push(key);
-                    }
-                    shapes.push(po::Shape::new(united, FillRule::NonZero, key));
-                    sources.push(top);
-                }
-            } else {
-                for l in lv {
-                    if is_empty_operand(&l) {
-                        let key = sources.len() as u64;
-                        collapsed.push(key);
-                        shapes.push(po::Shape::new(PathData::default(), FillRule::NonZero, key));
-                        sources.push(l);
-                    } else if let Some((p, r)) = geometry(&l) {
-                        shapes.push(po::Shape::new(p, r, sources.len() as u64));
-                        sources.push(l);
-                    }
-                }
-            }
-        }
-        // An operand with no area still takes part: Intersect, Minus Front or Minus Back when it is
-        // the shape the others are cut from, and Crop when it is the cropping shape, then leave nothing.
-        let is_collapsed = |s: &po::Shape| collapsed.contains(&s.key);
-        let nothing_left = match op {
-            PathfinderOp::Intersect => shapes.iter().any(is_collapsed),
-            PathfinderOp::MinusFront => shapes.first().is_some_and(is_collapsed),
-            PathfinderOp::MinusBack | PathfinderOp::Crop => shapes.last().is_some_and(is_collapsed),
-            _ => false,
+        let Ok(taken) = operand_shapes(op, all, front, options.precision) else {
+            return past_budget(vec![], members, nodes, taken_in);
         };
-        if nothing_left {
-            return Ok(vec![]);
-        }
-        shapes.retain(|s| !s.path.is_empty() && s.path.subpaths.iter().all(|sp| sp.anchors.iter().all(|a| a.p.x.is_finite() && a.p.y.is_finite())));
-        if shapes.is_empty() {
-            return Ok(vec![]);
-        }
+        let Some(OperandShapes { mut shapes, sources }) = taken else { return Ok(vec![]) };
         let weaves = weaves_of_shapes(op, &raised, by_paint, &shapes, &sources);
         stack = if op == PathfinderOp::SoftMix {
             let rate = mixing_rate(&e.params);
@@ -3316,7 +3385,10 @@ fn pathfinder_pieces(
             let fill_sources: Vec<Option<Node>> = sources.iter().map(style_of).collect();
             let fill_source = |k: u64| fill_sources[k as usize].as_ref().unwrap_or(&sources[k as usize]);
             let joined = if op == PathfinderOp::Merge { join_alike(&mut shapes, &sources) } else { HashMap::new() };
-            po::pathfinder_woven(op, &shapes, &weaves, options.precision)
+            let Ok(pieces) = combine_shapes(op, &shapes, &weaves, options.precision) else {
+                return past_budget(vec![], members, nodes, taken_in);
+            };
+            pieces
                 .into_iter()
                 .filter(|r| !r.path.is_empty() && !(unpainted && !has_visible_fill(fill_source(r.key))))
                 .map(|r| {
