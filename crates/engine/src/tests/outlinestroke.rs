@@ -232,6 +232,30 @@ fn flatten_transparency_reports_outline_failure_for_a_zero_opacity_knockout_memb
     assert_flatten_reports_outline_failure(&mut s, json!({"ids": [outer]}));
 }
 
+/// With every stroke outlined, a group flattens without its member at 0% opacity, whose stroke cannot be
+/// outlined. As a knockout group it uses the shape of that member, so it reports the failure.
+#[test]
+fn flatten_transparency_outlines_the_strokes_of_a_group_without_its_zero_opacity_member() {
+    let (mut s, stroke) = filled_path_with_complex_stroke();
+    let inner = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [inner], "opacity": 0, "knockout": "off"})).unwrap();
+    let backdrop = s.execute("shape.rectangle", &json!({"x": -5, "y": -5, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap();
+    s.execute("paint.setFill", &json!({"ids": [backdrop], "color": "#000000"})).unwrap();
+    s.execute("transparency.set", &json!({"ids": [backdrop], "opacity": 50})).unwrap();
+    s.execute("object.arrange.sendToBack", &json!({})).unwrap();
+    s.execute("select.set", &json!({"ids": [backdrop, inner]})).unwrap();
+    let outer = s.execute("object.group", &json!({})).unwrap()["id"].as_u64().unwrap();
+    s.execute("transparency.set", &json!({"ids": [outer], "knockout": "on"})).unwrap();
+    let params = json!({"ids": [outer], "strokesToOutlines": true});
+    assert_flatten_reports_outline_failure(&mut s, params.clone());
+    s.execute("transparency.set", &json!({"ids": [outer], "knockout": "off"})).unwrap();
+
+    let out = s.execute("object.flattenTransparency", &params).unwrap();
+
+    assert!(out["vector"].as_u64().unwrap() > 0);
+    assert!(s.doc().unwrap().doc.node(stroke).is_none(), "the member is not in the flat art");
+}
+
 /// Selected alone, a 0% opacity member of a knockout group reports the failure as when its group is selected.
 #[test]
 fn flatten_transparency_reports_outline_failure_for_a_selected_zero_opacity_knockout_member() {
