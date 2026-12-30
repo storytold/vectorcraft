@@ -851,6 +851,7 @@ fn rotate_tool_mid_drag_b_works_in_floating_document_window() {
     let mut h = crate::panel_docking::native_tests::Harness::new();
     let ctx = h.ctx();
     if !craft::ui::runtime::windows::WindowHost::of(&ctx).viewports_available() {
+        // test-lint: allow early-return Wayland lacks separate OS viewports
         return;
     }
     h.app.run("file.new", json!({"width": 400, "height": 300})).unwrap();
