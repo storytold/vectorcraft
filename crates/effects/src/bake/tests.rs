@@ -8076,6 +8076,23 @@ fn a_groups_own_gradient_counts_its_lines_for_each_shape() {
     assert_eq!(crate::written_anchors(&doc_with(group.clone()), &group, &HashSet::new(), usize::MAX), 2 * 4 * 4 + 3 * 10);
 }
 
+/// A horizontal gradient of 12 stops that fills a group of two vertical lines, one above the other, is
+/// written as a color, since the group has no width, and counts no lines. With the lines apart, it counts
+/// 10 for each.
+#[test]
+fn a_groups_own_gradient_counts_no_lines_across_bounds_without_width() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    let upright = |id, x, y| Arc::new(Node::path(NodeId(id), shapes::line(Point::new(x, y), Point::new(x, y + 5.0)), Appearance::default_art()));
+    let stops = (0..12_u8).map(|i| GradientStop::new(f32::from(i) / 11.0, Color::BLACK)).collect();
+    let ramp = Paint::Gradient(Box::new(GradientPaint::new(Gradient::new(GradientKind::Linear, stops))));
+    let written = |x: f64| {
+        let mut group = Node::group(NodeId(70), vec![upright(71, 3.0, 0.0), upright(72, x, 10.0)]);
+        group.appearance = Appearance::basic(ramp.clone(), Paint::None, 0.0).into();
+        crate::written_anchors(&doc_with(group.clone()), &group, &HashSet::new(), usize::MAX)
+    };
+    assert_eq!((written(3.0), written(9.0)), (2 * 2 * 2, 2 * 2 * 2 + 2 * 10));
+}
+
 /// A group's own fill and stroke each count the glyph outlines of area or point type. The text
 /// bytes and any area frame count once.
 #[test]

@@ -14111,8 +14111,11 @@ fn a_character_style_comes_back_setting_only_what_it_sets() {
         same(json!({"stroke_join": LineJoin::Bevel})),
         same(json!({"stroke_miter_limit": 4.0})),
         same(json!({"overprint_stroke": false})),
+        same(json!({"underline": false})),
+        same(json!({"strikethrough": false})),
     ];
     let normal = json!({
+        "underline": true, "strikethrough": true,
         "leading": 20.0, "rotation": 30.0, "opticalKerning": true, "language": "fr", "akiLeft": 100.0, "stroke": red, "stroke_width": 2.0,
         "stroke_cap": LineCap::Round, "overprint_stroke": true,
     });
@@ -47625,29 +47628,74 @@ fn a_dynamic_instances_gradient_on_type_keeps_its_place() {
     }
 }
 
-/// A stroke that a dynamic symbol's instance gives type without one stays as wide as on the canvas. An
-/// instance stays live only where the characters read back, which have no stroke weight, get that
-/// width from the change: type drawn at its own size, in characters without a weight or with one of
-/// 1 pt. The others are written as their art, whose characters hold the width.
+/// A stroke that a dynamic symbol instance gives type without one keeps its canvas width.
+/// The instance stays live when the imported characters retain the weight or get the same width
+/// from the 1 pt default. Characters that turn off a stroke inherited from a style lose their
+/// weight on import. When that would change the width, the instance is written as its art.
 #[test]
 fn a_stroke_given_to_type_keeps_its_width() {
+    #[derive(Debug)]
+    enum StrokeSheet {
+        None,
+        Character,
+        UnusedCharacter,
+        Paragraph,
+        /// As `Paragraph`, but the first paragraph's characters have a stroke of their own.
+        ParagraphAfterStroke,
+    }
+
     let blue = solid(Color::rgb(0.0, 0.0, 1.0));
     // The type's own scale, its characters' stroke weight without paint, whether the symbol has
-    // 9-slice guides at twice its size, and the width on the canvas.
-    for (scale, weight, guided, width) in
-        [(1.0, 0.0, false, 1.0), (1.0, 1.0, false, 1.0), (1.0, 3.0, false, 3.0), (2.0, 0.0, false, 2.0), (1.0, 0.0, true, 2.0), (0.5, 0.0, true, 1.0)]
-    {
-        let what = format!("scale {scale}, weight {weight}, guided {guided}");
+    // 9-slice guides at twice its size, the source of the style stroke, the canvas width, and whether
+    // the instance stays live.
+    for (scale, weight, guided, sheet, width, live) in [
+        (1.0, 0.0, false, StrokeSheet::None, 1.0, true),
+        (1.0, 1.0, false, StrokeSheet::None, 1.0, true),
+        (1.0, 3.0, false, StrokeSheet::None, 3.0, true),
+        (2.0, 3.0, false, StrokeSheet::None, 6.0, true),
+        (2.0, 0.0, false, StrokeSheet::None, 2.0, false),
+        (1.0, 0.0, true, StrokeSheet::None, 2.0, false),
+        (0.5, 0.0, true, StrokeSheet::None, 1.0, true),
+        (1.0, 1.0, false, StrokeSheet::Character, 1.0, true),
+        (1.0, 3.0, false, StrokeSheet::Character, 3.0, false),
+        (1.0, 3.0, false, StrokeSheet::UnusedCharacter, 3.0, true),
+        (1.0, 3.0, false, StrokeSheet::Paragraph, 3.0, false),
+        (1.0, 3.0, false, StrokeSheet::ParagraphAfterStroke, 3.0, false),
+    ] {
+        let what = format!("scale {scale}, weight {weight}, guided {guided}, sheet {sheet:?}");
+        let paragraphs = matches!(sheet, StrokeSheet::Paragraph | StrokeSheet::ParagraphAfterStroke);
         let change = vectorcraft_doc::SymbolOverride { path: vec![1], stroke: Some(blue.clone()), ..Default::default() };
         let art = |doc: &mut Document| {
             let frame = square(doc, Rect::new(0.0, 0.0, 20.0, 20.0), LEAF);
-            let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "Tag", style(6.0, Color::BLACK));
+            let text = if matches!(sheet, StrokeSheet::Paragraph) { "Tag\nTag" } else { "Tag" };
+            let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, text, style(6.0, Color::BLACK));
             t.xf = Affine::translate((2.0, 14.0)) * Affine::scale(scale);
             t.runs[0].style.stroke_width = weight;
+            t.runs[0].style.style_name = matches!(sheet, StrokeSheet::Character).then(|| "Outlined".into());
+            if matches!(sheet, StrokeSheet::ParagraphAfterStroke) {
+                let mut first = t.runs[0].clone();
+                first.text = "Tag\n".into();
+                first.style.stroke = solid(LEAF);
+                t.runs.insert(0, first);
+            }
+            if paragraphs {
+                let outlined = vectorcraft_doc::ParaStyle { style_name: Some("Outlined".into()), ..Default::default() };
+                t.set_paragraph_styles(vec![vectorcraft_doc::ParaStyle::default(), outlined]);
+            }
             let label = text_node(doc, t);
             group(doc, vec![frame, label], false)
         };
         let mut doc = dynamic_instance_doc(art, vec![change]);
+        let outlined = || serde_json::json!({"stroke": solid(LEAF), "stroke_width": 2.0});
+        match sheet {
+            StrokeSheet::None => {}
+            StrokeSheet::Character | StrokeSheet::UnusedCharacter => {
+                doc.char_styles = in_character_styles((200.0, 100.0), &[("Outlined", outlined())], vec![]).char_styles;
+            }
+            StrokeSheet::Paragraph | StrokeSheet::ParagraphAfterStroke => {
+                doc.para_styles = in_type_styles((200.0, 100.0), &[("Outlined", outlined())], &[], vec![]).para_styles;
+            }
+        }
         if guided {
             doc.unknown.insert("symbolSizes".into(), serde_json::json!({"Leaf": [40.0, 40.0]}));
             doc.set_symbol_nine_slice("Leaf", Some(vectorcraft_doc::SymbolNineSlice::default()));
@@ -47657,7 +47705,7 @@ fn a_stroke_given_to_type_keeps_its_width() {
         }
         let back = read_back(&doc);
         let one = &back.layers[0].children().unwrap()[0];
-        assert_eq!(matches!(one.kind, NodeKind::SymbolInstance { .. }), width == 1.0, "{what}");
+        assert_eq!(matches!(one.kind, NodeKind::SymbolInstance { .. }), live, "{what}");
         let drawn = match &one.kind {
             NodeKind::SymbolInstance { .. } => {
                 let changes = &one.extras().symbol_overrides;
@@ -47675,6 +47723,76 @@ fn a_stroke_given_to_type_keeps_its_width() {
             }
         });
         assert!(!widths.is_empty() && widths.iter().all(|w| *w == r3(width)), "{what}: {widths:?}");
+    }
+}
+
+/// Type without a stroke stays editable when its weight exceeds the text format's limit.
+/// Export warns about the omitted weight, including when the fill has an Offset Path.
+#[test]
+fn a_weight_past_the_limit_on_type_without_a_stroke_gives_the_warning() {
+    for (weight, offset, want) in [
+        (3.0, false, vec![]),
+        (9_999.0, false, vec![]),
+        (9_999.999_999_999, false, vec![writer::TYPE_ATTRIBUTES]),
+        (10_000.0, false, vec![writer::TYPE_ATTRIBUTES]),
+        (10_000.0, true, vec![writer::TYPE_ATTRIBUTES]),
+    ] {
+        let mut doc = Document::new(200.0, 100.0);
+        let mut n = label(&mut doc, 20.0, 50.0, "Tag");
+        let NodeKind::Text(t) = &mut n.kind else { panic!("type") };
+        t.runs[0].style.stroke_width = weight;
+        if offset {
+            let effects = vec![fx("path.offsetPath", serde_json::json!({"offset": 3.0}))];
+            let fill = FillLayer { effects, ..FillLayer::new(solid(SKY)) };
+            n.appearance = Appearance { items: vec![AppearanceItem::Fill(fill)], effects: vec![], contents_index: Some(1) }.into();
+        }
+        put(&mut doc, n);
+        assert_eq!(export_ai_editing(&doc, &opts()).unwrap().warnings, want, "{weight}, Offset Path: {offset}");
+        let back = read_back(&doc);
+        let [node] = back.layers[0].children().unwrap().as_slice() else { panic!("one object") };
+        assert!(matches!(node.kind, NodeKind::Text(_)), "{weight}, Offset Path: {offset}");
+    }
+}
+
+/// On a large canvas, styled groups in one another are scaled once: the art of the inner ones is that of
+/// the outermost, and a styled object apart from them is scaled alone.
+#[test]
+fn styled_groups_in_one_another_share_their_scaled_art() {
+    let mut doc = Document::new(200.0, 100.0);
+    let leaf = Arc::new(square(&mut doc, Rect::new(0.0, 0.0, 10.0, 20.0), LEAF));
+    let inner = Arc::new(Node::group(doc.alloc_id(), vec![leaf.clone()]));
+    let outer = Arc::new(Node::group(doc.alloc_id(), vec![inner.clone()]));
+    let apart = Arc::new(square(&mut doc, Rect::new(40.0, 0.0, 60.0, 20.0), SKY));
+    let mut styled: writer::StyledMap = [&leaf, &inner, &outer, &apart].into_iter().map(|n| (n.id, n.clone())).collect();
+    scale_styled(&mut styled, 0.5);
+    assert_eq!(styled.len(), 4);
+    let only = |n: &Arc<Node>| styled[&n.id].children().unwrap()[0].clone();
+    assert!(Arc::ptr_eq(&only(&outer), &styled[&inner.id]), "the outer group holds the inner one");
+    assert!(Arc::ptr_eq(&only(&inner), &styled[&leaf.id]), "the inner group holds the square");
+    let boxes = [&leaf, &outer, &apart].map(|n| styled[&n.id].geometric_bounds().unwrap());
+    assert_eq!(boxes, [Rect::new(0.0, 0.0, 5.0, 10.0), Rect::new(0.0, 0.0, 5.0, 10.0), Rect::new(20.0, 0.0, 30.0, 10.0)]);
+}
+
+/// Two groups with a drop shadow in one another come back from a large canvas as from an ordinary one:
+/// their members at the same places, each with its stroke weight and effects.
+#[test]
+fn groups_with_effects_in_one_another_on_a_large_canvas_come_back_at_their_size() {
+    for large in [false, true] {
+        let mut doc = one_swatch_document(200.0, 100.0);
+        let mut leaf = square(&mut doc, Rect::new(20.0, 20.0, 60.0, 50.0), LEAF);
+        leaf.appearance = Appearance::basic(solid(LEAF), solid(Color::BLACK), 3.0).into();
+        let inner = with_effects(group(&mut doc, vec![leaf], false), &[drop_shadow()]);
+        let beside = square(&mut doc, Rect::new(80.0, 20.0, 120.0, 50.0), LEAF);
+        let outer = with_effects(group(&mut doc, vec![inner, beside], false), &[drop_shadow()]);
+        put(&mut doc, outer.clone());
+        let doc = if large { on_large_canvas(doc) } else { doc };
+        let out = export_ai_editing(&doc, &opts()).unwrap();
+        assert!(!loses_styles(&out), "large canvas: {large}, {:?}", out.warnings);
+        assert_eq!(shown(&out.program).contains("%AI24_LargeCanvasScale: 10\n"), large);
+        let back = read_back(&doc);
+        let [got] = back.layers[0].children().unwrap().as_slice() else { panic!("large canvas: {large}, {:#?}", back.layers[0]) };
+        assert_same_art(got, &outer, if large { "a large canvas" } else { "an ordinary canvas" });
+        same_lines(&outlines(&back), &outlines(&doc));
     }
 }
 

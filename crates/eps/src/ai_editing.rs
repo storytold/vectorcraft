@@ -623,7 +623,9 @@ fn export_held_inner(
     // A symbol whose art only some of its instances' appearances read has a copy for those, as on the
     // pages, until the document is baked.
     let apart = drawn.read_symbols_apart();
-    let doc = apart.as_ref().map_or(&*drawn, |(apart, _)| apart);
+    // Baking copies the names of the objects it copies, so short ones stand for the long ones.
+    let (named, stand_ins) = writer::without_long_names(apart.as_ref().map_or(&*drawn, |(apart, _)| apart));
+    let doc = &*named;
     let board = doc.artboards.first().ok_or("the document has no artboard")?.rect;
     if !(board.is_finite() && board.width() > 0.0 && board.height() > 0.0) {
         return Err("the document has no artboard".into());
@@ -704,7 +706,7 @@ fn export_held_inner(
     let live = doc;
     // The names of its objects, before baking copies them too.
     let brushes = vectorcraft_brush::library(&unbaked);
-    let own_names = writer::own_names(&unbaked, &brushes);
+    let own_names = writer::own_names(&unbaked, &brushes, &stand_ins);
     let doc = baked.as_ref().unwrap_or(doc);
     let reduced = (scale != 1.0).then(|| {
         let mut d = doc.clone();
@@ -719,10 +721,7 @@ fn export_held_inner(
         crate::import::scale_document(&mut d, 1.0 / scale, true, true);
         // The objects as they are before baking, by the same scale as on the layers. Those in an
         // unlinked mask's art too: the writer brings that art to this scale as it writes it.
-        for n in styled.values_mut() {
-            unmark_design_copies(n);
-            crate::import::scale_art(Arc::make_mut(n), 1.0 / scale, true);
-        }
+        scale_styled(&mut styled, 1.0 / scale);
         // Symbol and pattern art is placed without scaling its strokes, effects and pattern tiles, so
         // they are scaled here. Pattern art written in the pattern's space (a definition, or tiles) is
         // taken from the document at its own size ([`Writer::symbol_doc`]).
@@ -774,6 +773,7 @@ fn export_held_inner(
     w.marked = writer::marked_objects(source, doc);
     w.own_meshes = own_meshes;
     w.own_names = own_names;
+    w.stand_ins = stand_ins.clone();
     w.instances = instances;
     w.take_baked_copies(copies);
     w.symbol_doc = symbol_doc;
@@ -1919,6 +1919,51 @@ fn unmark_design_copies(n: &mut Arc<Node>) {
     }
     for c in n.children_mut().into_iter().flatten() {
         unmark_design_copies(c);
+    }
+}
+
+/// The objects `styled`, `k` times as large ([`crate::import::scale_art`]) and without the marks of
+/// graph designs' copies ([`unmark_design_copies`]). One that is in another of them, in its groups and
+/// layers, is scaled with that one, and both share it.
+fn scale_styled(styled: &mut writer::StyledMap, k: f64) {
+    /// The objects that a transform of `n` transforms as it would each alone. Those of a graph aren't.
+    fn members(n: &Node) -> &[Arc<Node>] {
+        match &n.kind {
+            NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } if n.extras().graph.is_none() => children,
+            _ => &[],
+        }
+    }
+    fn note_members(n: &Node, inside: &mut HashSet<*const Node>) {
+        for c in members(n) {
+            if inside.insert(Arc::as_ptr(c)) {
+                note_members(c, inside);
+            }
+        }
+    }
+    /// Each object of `n` in `wanted`, by its address, as it is in `new`, which is `n` scaled.
+    fn pair(n: &Arc<Node>, new: &Arc<Node>, wanted: &HashSet<*const Node>, scaled: &mut HashMap<*const Node, Arc<Node>>) {
+        if wanted.contains(&Arc::as_ptr(n)) {
+            scaled.insert(Arc::as_ptr(n), new.clone());
+        }
+        for (c, new) in members(n).iter().zip(members(new)) {
+            pair(c, new, wanted, scaled);
+        }
+    }
+    let (mut wanted, mut inside, mut scaled) = (HashSet::new(), HashSet::new(), HashMap::new());
+    for n in styled.values() {
+        wanted.insert(Arc::as_ptr(n));
+        note_members(n, &mut inside);
+    }
+    for n in styled.values().filter(|n| !inside.contains(&Arc::as_ptr(n))) {
+        let mut new = n.clone();
+        unmark_design_copies(&mut new);
+        crate::import::scale_art(Arc::make_mut(&mut new), k, true);
+        pair(n, &new, &wanted, &mut scaled);
+    }
+    for n in styled.values_mut() {
+        if let Some(new) = scaled.get(&Arc::as_ptr(n)) {
+            *n = new.clone();
+        }
     }
 }
 

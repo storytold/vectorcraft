@@ -51,7 +51,7 @@ pub(super) use copies::{
     COPIED_ANCHOR_LIMIT, COPIED_NAME_LIMIT, DEFINITIONS_WRITTEN, INSTANCES_PLACED, MAX_COPIED_ANCHORS, MAX_COPIED_NAMES, NAMES_COPIED, PIECES_MADE,
     SHORT_TEXT, TILE_CLIP_ANCHORS, TILES_MADE, TYPE_FITTED, TYPE_OUTLINED,
 };
-pub(super) use copies::{copied_anchor_limit, instance_ids, own_names};
+pub(super) use copies::{copied_anchor_limit, instance_ids, own_names, without_long_names};
 pub(super) use envelopes::ENVELOPES;
 pub(super) use expanded::{ExpandedType, ShapedSymbols, outlines_instance_type, type_back};
 #[cfg(test)]
@@ -917,9 +917,9 @@ pub(super) struct Writer<'a> {
     pub(super) own_names: HashMap<&'a str, [usize; 2 * meshes::PLACES]>,
     /// The names taken from [`Self::own_names`], in the order written, as in [`Self::mesh_order`].
     name_order: Vec<(&'a str, usize)>,
-    /// The long names that short ones stand for in the art that copies are made of
-    /// ([`Self::art_to_copy`]), by the short one.
-    short_names: HashMap<String, Arc<str>>,
+    /// The long names that short ones stand for in the document as it is baked
+    /// ([`copies::without_long_names`]) and in the art that copies are made of ([`Self::art_to_copy`]).
+    pub(super) stand_ins: copies::StandIns,
     /// The art of symbols and patterns by its address, held here so that no other art gets that
     /// address, and as copies are made of it ([`Self::art_to_copy`]).
     copied_art: HashMap<*const Node, (Arc<Node>, Arc<Node>)>,
@@ -1211,7 +1211,7 @@ impl<'a> Writer<'a> {
             mesh_link_spare: 0,
             own_names: HashMap::new(),
             name_order: vec![],
-            short_names: HashMap::new(),
+            stand_ins: copies::StandIns::default(),
             copied_art: HashMap::new(),
             copied_brushes: HashMap::new(),
             deform: false,
@@ -3842,10 +3842,9 @@ impl<'a> Writer<'a> {
         threads.get(*frames.get(&id)?)
     }
 
-    /// Reports the attributes the stories lose to make room for one another
-    /// ([`texts::TextDoc::options_dropped`]), once all the type is written.
+    /// Reports story options dropped for space and out-of-range weights on type without strokes.
     pub(super) fn lost_type_options(&mut self) {
-        if self.texts.options_dropped() {
+        if self.texts.options_dropped() || self.texts.lost_unpainted_weight() {
             self.warn(texts::TYPE_ATTRIBUTES);
         }
     }
