@@ -1779,10 +1779,10 @@ fn simulated_character_outlines_keep_the_stroke_of_warped_clipping_type() {
         let near = |a: f64, b: f64| (a - b).abs() < 0.05;
         assert!(near(printed.x0, drawn.x0) && near(printed.x1, drawn.x1), "{width} pt: {printed:?}, want {drawn:?}");
         assert!(near(printed.y0, drawn.y0) && near(printed.y1, drawn.y1), "{width} pt: {printed:?}, want {drawn:?}");
-        // The effect on the instance's fill moves the letters' fill 3 pt to the right, and that fill
-        // paints the whole region there.
+        // The effect on the instance's fill moves art 3 pt to the right. What clipping type paints takes
+        // no effect of the instance, so the letters' fill paints the whole region where it is.
         let fill = moved_box(&doc, &members(&doc.layers[0])[1]);
-        assert!(near(fill.x0, printed.x0 + 3.0) && near(fill.x1, printed.x1 + 3.0), "{width} pt: the fill {fill:?} covers {printed:?}");
+        assert!(near(fill.x0, printed.x0) && near(fill.x1, printed.x1), "{width} pt: the fill {fill:?} covers {printed:?}");
         assert!(near(fill.y0, printed.y0) && near(fill.y1, printed.y1), "{width} pt: the fill {fill:?} covers {printed:?}");
         canvas.push(drawn);
     }

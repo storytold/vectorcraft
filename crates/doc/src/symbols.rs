@@ -470,6 +470,9 @@ pub struct SymbolBoxes<'a> {
     sliced_estimates: RefCell<HashMap<(Placing, SlicedPaints), Option<Rect>>>,
     /// Whether the tiles [`Self::tile_draws_symbols`] has searched draw symbol art, by pattern name.
     symbol_tiles: RefCell<HashMap<String, bool>>,
+    /// The object of each id that [`Self::draws_mapped`] checked last, and whether its 3D effects draw
+    /// symbol art.
+    mapped_objects: RefCell<HashMap<crate::NodeId, (Node, bool)>>,
     /// The boxes [`Self::place_shown`] has measured, by the placement and what the paint overrides
     /// of the instances change.
     shown_placements: RefCell<HashMap<(PlacementMeasure, crate::symbol_overrides::PaintKey), Rect>>,
@@ -1008,6 +1011,7 @@ impl Document {
             sliced_instances: RefCell::default(),
             sliced_estimates: RefCell::default(),
             symbol_tiles: RefCell::default(),
+            mapped_objects: RefCell::default(),
             shown_placements: RefCell::default(),
             repainted_placements: RefCell::default(),
             scaled_estimates: RefCell::default(),
@@ -3817,7 +3821,27 @@ impl<'a> SymbolBoxes<'a> {
     /// the document whose tile, or a pattern in that tile, draws symbol art as the document is drawn
     /// ([`Document::with_open_fills_hidden`]).
     pub(crate) fn draws_symbol_art(&self, n: &Node) -> bool {
-        draws_symbol_art_with(n, |pattern| self.tile_draws_symbols(pattern), |n| draws_mapped_symbols(self.doc, n))
+        draws_symbol_art_with(n, |pattern| self.tile_draws_symbols(pattern), |n| self.draws_mapped(n))
+    }
+
+    /// Whether the 3D effects of `n` draw symbol art ([`draws_mapped_symbols`]). An object is
+    /// checked again only after another one with its id, and where a budget that has refused art can leave
+    /// the check incomplete.
+    fn draws_mapped(&self, n: &Node) -> bool {
+        let three_d = |a: &crate::Appearance| crate::node::three_d(&a.effects) || a.items.iter().any(|i| crate::node::three_d(i.effects()));
+        let on_path = || matches!(&n.kind, NodeKind::Text(t) if t.type_path_paint.as_deref().is_some_and(three_d));
+        if !three_d(&n.appearance) && !on_path() {
+            return false;
+        }
+        if crate::live::budget_refused() {
+            return draws_mapped_symbols(self.doc, n);
+        }
+        let known = self.mapped_objects.borrow().get(&n.id).filter(|(m, _)| m == n).map(|&(_, draws)| draws);
+        known.unwrap_or_else(|| {
+            let draws = draws_mapped_symbols(self.doc, n);
+            self.mapped_objects.borrow_mut().insert(n.id, (n.clone(), draws));
+            draws
+        })
     }
 
     /// Whether the tile of the document's pattern `name` draws symbol art. Each tile is searched once.
@@ -3837,7 +3861,7 @@ impl<'a> SymbolBoxes<'a> {
                         }
                         false
                     };
-                    draws_symbol_art_with(&self.doc.tile_with_open_fills_hidden(&tile, n), pattern, |n| draws_mapped_symbols(self.doc, n))
+                    draws_symbol_art_with(&self.doc.tile_with_open_fills_hidden(&tile, n), pattern, |n| self.draws_mapped(n))
                 })
             });
         }

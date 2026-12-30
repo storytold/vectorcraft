@@ -4470,21 +4470,8 @@ fn stretched_type_takes_part_with_the_fill_and_stroke_effects_of_its_instance() 
         return;
     }
     let blue = Color::rgb(0.0, 0.0, 1.0);
-    let mut stretched = type_h();
-    let NodeKind::Text(text) = &mut stretched.kind else { panic!("type fixture") };
-    text.xf = craft_geom::Affine::scale_non_uniform(2.0, 1.0);
-    text.runs[0].style.stroke = Paint::solid(Color::BLACK);
-    text.runs[0].style.stroke_width = 2.0;
-    let mut clipping = stretched.clone();
-    clipping.set_clipping_path(true);
-    let clip = Node::new(NodeId(22), NodeKind::Group { children: vec![Arc::new(clipping)], clip: true });
-    let mut empty = TextObject::point(Point::ZERO, "", CharStyle::default());
-    empty.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)) };
-    empty.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(blue), Paint::solid(Color::BLACK), 2.0)));
-    let mut empty = Node::new(NodeId(28), NodeKind::Text(Box::new(empty)));
-    empty.set_clipping_path(true);
-    assert!(crate::clip_outline(&empty).is_some_and(|(region, _)| region.elements().is_empty()), "no characters give an empty glyph region");
-    let empty_clip = Node::new(NodeId(29), NodeKind::Group { children: vec![Arc::new(empty)], clip: true });
+    let (stretched, clip) = stretched_type_and_clip();
+    let empty_clip = painted_frame_clip(Appearance::basic(Paint::solid(blue), Paint::solid(Color::BLACK), 2.0));
     let up = || effect("distort.transform", serde_json::json!({"moveV": 5.0}));
     let mut shadow = FillLayer::new(Paint::None);
     shadow.effects.push(effect("stylize.dropShadow", serde_json::json!({})));
@@ -4536,6 +4523,152 @@ fn stretched_type_takes_part_with_the_fill_and_stroke_effects_of_its_instance() 
                     });
                     assert!(painted, "{symbol:?} keeps its paint in {color:?}, own effect: {own}");
                 }
+            }
+        }
+    }
+}
+
+/// Unevenly stretched type "H" with a blue fill and a black stroke, and a clip group that it is the
+/// clipping path of.
+fn stretched_type_and_clip() -> (Node, Node) {
+    let mut stretched = type_h();
+    let NodeKind::Text(text) = &mut stretched.kind else { panic!("type fixture") };
+    text.xf = craft_geom::Affine::scale_non_uniform(2.0, 1.0);
+    text.runs[0].style.stroke = Paint::solid(Color::BLACK);
+    text.runs[0].style.stroke_width = 2.0;
+    let mut clipping = stretched.clone();
+    clipping.set_clipping_path(true);
+    let clip = Node::new(NodeId(22), NodeKind::Group { children: vec![Arc::new(clipping)], clip: true });
+    (stretched, clip)
+}
+
+/// A clip group whose clipping path is type without characters, in a frame with the paint `frame`. It clips
+/// to nothing.
+fn painted_frame_clip(frame: Appearance) -> Node {
+    let mut empty = TextObject::point(Point::ZERO, "", CharStyle::default());
+    empty.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 60.0, 60.0)) };
+    empty.type_path_paint = Some(Box::new(frame));
+    let mut empty = Node::new(NodeId(28), NodeKind::Text(Box::new(empty)));
+    empty.set_clipping_path(true);
+    assert!(crate::clip_outline(&empty).is_some_and(|(region, _)| region.elements().is_empty()), "no characters give an empty glyph region");
+    Node::new(NodeId(29), NodeKind::Group { children: vec![Arc::new(empty)], clip: true })
+}
+
+/// An instance of `symbol` whose fill has effect `id` with a mark of 3, and its stroke with one of 7.
+fn instance_with_rows(symbol: &str, id: &str) -> Node {
+    let marked = |by: f64| effect(id, serde_json::json!({"moveH": by}));
+    let mut fill = FillLayer::new(Paint::None);
+    fill.effects.push(marked(3.0));
+    let mut stroke = StrokeLayer::new(Paint::None, 1.0);
+    stroke.effects.push(marked(7.0));
+    let mut instance = instance_of(9, symbol);
+    instance.appearance.items = vec![AppearanceItem::Fill(fill), AppearanceItem::Stroke(stroke)];
+    instance
+}
+
+/// A plain instance whose symbol holds an instance with a Drop Shadow on its fill and stroke, in a
+/// group or a repeat, draws the shadows on the characters of a repeat in that symbol. Type that clips
+/// in the repeat keeps its paint without them. The same goes when the hook that places the symbol's art
+/// already evaluates the repeat in it.
+#[test]
+fn clipping_type_in_a_live_object_takes_no_shadow_of_a_nested_instance() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let blue = Color::rgb(0.0, 0.0, 1.0);
+    let (stretched, clip) = stretched_type_and_clip();
+    for (symbol, fill, stroke) in [("live type", vec![3.0], vec![7.0]), ("live clip", vec![], vec![])] {
+        let shadowed = instance_with_rows(symbol, "stylize.dropShadow");
+        let doc = doc_with_symbols(vec![
+            ("live type", one_cell(stretched.clone())),
+            ("live clip", one_cell(clip.clone())),
+            ("in a group", Node::group(NodeId(26), vec![Arc::new(shadowed.clone())])),
+            ("in a repeat", Node::group(NodeId(27), vec![Arc::new(one_cell(shadowed))])),
+        ]);
+        for (holder, evaluates) in [("in a group", false), ("in a repeat", false), ("in a group", true)] {
+            let hook = |n: &Node| {
+                let art = crate::outline_object(Some(&doc), n)?;
+                let live = matches!(&n.kind, NodeKind::SymbolInstance { symbol: shown, .. } if shown == symbol);
+                Some(if evaluates && live { crate::reshape::outlined_members(Some(&doc), &art) } else { art })
+            };
+            let art = instance_as_drawn(Some(&doc), &instance_of(6, holder), &hook, &SymbolNodes::default()).unwrap();
+            for (color, moves) in [(blue, &fill), (Color::BLACK, &stroke)] {
+                let mut painted = false;
+                art.walk(&mut |n| {
+                    painted |= n.appearance.items.iter().any(|item| crate::paints(item) && item.paint().color() == Some(color));
+                });
+                assert!(painted, "{symbol} {holder}, evaluated by the hook: {evaluates}, keeps its paint in {color:?}");
+                assert_eq!(&moves_on(&art, color), moves, "{symbol} {holder}, evaluated by the hook: {evaluates}, paint in {color:?}");
+            }
+        }
+    }
+}
+
+/// How many fills and strokes in `art` paint `color`, and the horizontal moves on them.
+fn paints_and_moves(art: &Node, color: Color) -> (usize, Vec<f64>) {
+    let (mut painted, mut moves) = (0, vec![]);
+    art.walk(&mut |n| {
+        for item in n.appearance.items.iter().filter(|item| crate::paints(item) && item.paint().color() == Some(color)) {
+            painted += 1;
+            moves.extend(item.effects().iter().filter_map(|effect| effect.params["moveH"].as_f64()));
+        }
+    });
+    (painted, moves)
+}
+
+/// `art`, the art of symbol "s", with the effects of the fill and stroke of `instance`, on the canvas and
+/// in print.
+fn with_rows_on_canvas_and_in_print(art: Node, instance: &Node) -> [(&'static str, Node); 2] {
+    let doc = doc_with_symbols(vec![("s", art.clone())]);
+    let mut canvas = art.clone();
+    crate::add_instance_row_effects(Some(&doc), instance, &mut canvas);
+    let symbols = doc.symbol_boxes().quick();
+    let transfer = crate::InstanceEffectTransfer::new(&symbols);
+    let outline = |n: &Node, _: usize, _: usize, clipping: bool| {
+        // Type without characters clips to an empty group.
+        if clipping { crate::clipping_text_outline(n).or_else(|| Some(Node::group(n.id, vec![]))) } else { crate::outline_text(n) }
+    };
+    let mut print = art;
+    assert!(transfer.transfer_instance(instance, &mut print, &|_| true, &outline, &std::collections::HashSet::new()).is_some());
+    [("canvas", canvas), ("print", print)]
+}
+
+/// What clipping type paints, its characters or only its frame, takes none of the effects of the fill and
+/// stroke of the instance around it: in a repeat, in a repeat with an effect of its own and in an envelope,
+/// on the canvas and in print. The art that the type clips, or that is beside it, takes them.
+#[test]
+fn clipping_type_in_live_objects_takes_no_row_effects_on_the_canvas_or_in_print() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let (blue, green, red) = (Color::rgb(0.0, 0.0, 1.0), Color::rgb(0.0, 1.0, 0.0), Color::rgb(1.0, 0.0, 0.0));
+    let up = || effect("distort.transform", serde_json::json!({"moveV": 5.0}));
+    let contents = || {
+        let paint = Appearance::basic(Paint::solid(green), Paint::solid(red), 2.0);
+        Arc::new(Node::path(NodeId(31), shapes::rectangle(Rect::new(100.0, 20.0, 300.0, 60.0)), paint))
+    };
+    let (_, mut characters) = stretched_type_and_clip();
+    characters.children_mut().unwrap().push(contents());
+    let mut paint = Appearance::basic(Paint::solid(blue), Paint::solid(Color::BLACK), 2.0);
+    paint.items[0].effects_mut().push(up());
+    let frame = Node::group(NodeId(32), vec![contents(), Arc::new(painted_frame_clip(paint))]);
+    let instance = instance_with_rows("s", "distort.transform");
+    for (what, clip) in [("characters", characters), ("a frame", frame)] {
+        let lives = [
+            ("a repeat", one_cell(clip.clone())),
+            ("a repeat with an effect", one_cell(with_effect(one_cell(clip.clone()), up()))),
+            ("an envelope", in_an_envelope(Arc::new(clip))),
+        ];
+        for (live, art) in lives {
+            for (place, art) in with_rows_on_canvas_and_in_print(art, &instance) {
+                for color in [blue, Color::BLACK] {
+                    let (painted, moves) = paints_and_moves(&art, color);
+                    // In print, type that only a repeat without effects holds stays type.
+                    assert!(painted > 0 || (place, live) == ("print", "a repeat"), "{what} in {live}, {place}: {color:?} stays");
+                    assert_eq!(moves, Vec::<f64>::new(), "{what} in {live}, {place}: {color:?}");
+                }
+                let [fill, stroke] = [green, red].map(|color| paints_and_moves(&art, color).1);
+                assert_eq!((fill, stroke), (vec![3.0], vec![7.0]), "the other art of {what} in {live}, {place}");
             }
         }
     }

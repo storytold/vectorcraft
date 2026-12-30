@@ -904,16 +904,22 @@ fn evaluate_row_art(n: &Node, transfer: RowTransfer<'_>) -> Option<Node> {
     };
     // The envelope charges what the split returns, so the split charges only the outlines it checks.
     // It leaves out the contents of a glyph clip that reveals nothing. Other clipping type stays
-    // type, so its effects reshape the bent region and the bent paint alike.
+    // type, so its effects reshape the bent region and the bent paint alike. The paint is marked, so
+    // that it takes none of the instance's effects.
     let separate_type_clip = |node: &Node| {
         let first = node.clipping_path()?;
         if type_reveals_clip(first, &|t| outline(t, 0, true))? || first.clip_shapes(None).iter().any(|(path, _)| !path.elements().is_empty()) {
-            return separate_clipping_text_paint(node, true);
+            return separate_type_paint(node);
         }
-        let paint = first.clip_paint();
+        let mut paint = first.clip_paint();
         // Without a region, a group of clipping pieces draws only its Crop Marks over the art.
-        let stroke = if matches!(first.kind, NodeKind::Group { .. }) { first.clip_crop_marks() } else { paint.stroke };
-        Some(without_clip_region(node.clone(), paint.background.map(Arc::new), stroke.map(Arc::new)))
+        if matches!(first.kind, NodeKind::Group { .. }) {
+            paint.stroke = first.clip_crop_marks();
+        }
+        for part in paint.background.iter_mut().chain(&mut paint.stroke) {
+            mark_clip_paint(part);
+        }
+        Some(without_clip_region(node.clone(), paint.background.map(Arc::new), paint.stroke.map(Arc::new)))
     };
     // Tiles are copies of the swatch's art, charged before they are made, as placed symbols are. The
     // tiles of a fill are marked, so that they take the instance's effects as one fill. Art whose
@@ -988,9 +994,9 @@ fn outlines_own_type(n: &Node) -> bool {
 /// the outlines that print's outliner makes of it. The outliner checks the drawing depth and charges the
 /// outlines and the inline graphics before it makes them. The paint of clipping type, or of a clipping
 /// path's pieces that hold type ([`Node::clips_as_type`]), is outlined apart from its region
-/// ([`try_separate_type_clip_reserving`]). Clipping type that paints nothing stays for
-/// [`outline_nested_text`], as its region holds no inline graphics. Returns `false` when print refuses
-/// the art.
+/// ([`separate_type_clip_with`]) and marked, so that it takes none of the instance's effects. Clipping
+/// type that paints nothing stays for [`outline_nested_text`], as its region holds no inline graphics.
+/// Returns `false` when print refuses the art.
 fn outline_printed_type(n: &mut Node, transfer: RowTransfer<'_>) -> bool {
     let Some((_, reserve, _)) = transfer.print else { return true };
     if !reserve(0) {
@@ -1003,15 +1009,19 @@ fn outline_printed_type(n: &mut Node, transfer: RowTransfer<'_>) -> bool {
     let _frames = takes_type_shapes(n).then(MarkedFramesLeftOut::enter);
     let member = RowTransfer { level: transfer.level + 1, ..transfer };
     if let Some(clip) = n.clipping_path().filter(|c| c.visible && c.clips_as_type() && crate::clip::clip_paints(c)).map(|c| c.id) {
-        let charge = |nodes| reserve(nodes).then_some(()).ok_or(());
-        let outline = |c: &mut Arc<Node>| {
+        let charge = |nodes: usize| reserve(nodes).then_some(()).ok_or(());
+        let outline = |c: &mut Arc<Node>, painted: bool| {
             // The painted parts are art, without the mark of a clipping path.
             if c.id == clip && c.is_clipping_path() {
                 Arc::make_mut(c).set_clipping_path(false);
             }
-            outline_printed_member(c, member).then_some(()).ok_or(())
+            let outlined = outline_printed_member(c, member);
+            if outlined && painted {
+                mark_clip_paint(Arc::make_mut(c));
+            }
+            outlined.then_some(()).ok_or(())
         };
-        let Ok(separated) = try_separate_type_clip_reserving(n, charge, outline) else { return false };
+        let Ok(separated) = separate_type_clip_with(n, Some(&charge), outline) else { return false };
         if let Some(separated) = separated {
             *n = separated;
             if !n.clips() {
@@ -5567,13 +5577,16 @@ fn art_of(
         return None;
     }
     let past_depth = INSTANCES_PAST_DEPTH.get();
+    let transfers = !nodes.drawn_instances && !nodes.in_envelope();
+    let marks = if transfers { MarkedCharacterStrokes::for_instance(n) } else { None };
     let mut art = nodes.in_region(false, || outline(n))?;
-    if !nodes.drawn_instances && !nodes.in_envelope() {
+    if transfers {
         let rows = add_instance_row_effects(paint_doc, n, &mut art);
         if matches!(effects, InstanceEffects::Draw(_)) && has_instance_row_raster(n) {
             // The art around the instance is outlined without these effects.
             outline_type_with_rows(paint_doc, &mut art, rows);
         }
+        MarkedCharacterStrokes::finish(marks, &mut art);
     }
     if !nodes.charge_with_masks(&art) {
         return None;
@@ -5871,8 +5884,8 @@ pub fn separate_type_clip(n: &Node) -> Option<Node> {
 /// contents at their source depth before assembling any wrapper groups. When there is no glyph
 /// region, only the frame paint, the stroke and trailing guides survive, and of the stroke of a group of
 /// a clipping path's pieces only the Crop Marks.
-pub fn try_separate_type_clip<E>(n: &Node, visit: impl FnMut(&mut Arc<Node>) -> Result<(), E>) -> Result<Option<Node>, E> {
-    separate_type_clip_with(n, None, visit)
+pub fn try_separate_type_clip<E>(n: &Node, mut visit: impl FnMut(&mut Arc<Node>) -> Result<(), E>) -> Result<Option<Node>, E> {
+    separate_type_clip_with(n, None, |part, _| visit(part))
 }
 
 /// [`try_separate_type_clip`] for print artwork, with `reserve` charged for the frame paint, the
@@ -5881,9 +5894,9 @@ pub fn try_separate_type_clip<E>(n: &Node, visit: impl FnMut(&mut Arc<Node>) -> 
 pub fn try_separate_type_clip_reserving<E>(
     n: &Node,
     reserve: impl Fn(usize) -> Result<(), E>,
-    visit: impl FnMut(&mut Arc<Node>) -> Result<(), E>,
+    mut visit: impl FnMut(&mut Arc<Node>) -> Result<(), E>,
 ) -> Result<Option<Node>, E> {
-    separate_type_clip_with(n, Some(&reserve), visit)
+    separate_type_clip_with(n, Some(&reserve), |part, _| visit(part))
 }
 
 /// Separate the clipping path of clip group or clipping layer `n`, of any kind, into the region it
@@ -5892,7 +5905,7 @@ pub fn try_separate_type_clip_reserving<E>(
 /// effects. `None` when `n` does not clip or is empty.
 pub(crate) fn separate_clip(n: &Node) -> Option<Node> {
     let id = n.clipping_path()?.id;
-    separate_clip_with(n, None, |part| {
+    separate_clip_with(n, None, |part, _| {
         if part.id == id && part.is_clipping_path() {
             Arc::make_mut(part).set_clipping_path(false);
         }
@@ -5907,7 +5920,7 @@ pub(crate) fn separate_clip(n: &Node) -> Option<Node> {
 fn separate_type_clip_with<E>(
     n: &Node,
     charge: Option<&dyn Fn(usize) -> Result<(), E>>,
-    visit: impl FnMut(&mut Arc<Node>) -> Result<(), E>,
+    visit: impl FnMut(&mut Arc<Node>, bool) -> Result<(), E>,
 ) -> Result<Option<Node>, E> {
     if !n.clipping_path().is_some_and(|clip| clip.clips_as_type()) {
         return Ok(None);
@@ -5950,10 +5963,13 @@ fn hide_stroke_items(items: &mut [AppearanceItem]) {
     }
 }
 
+/// The clipping path of `n` separated into its region and its paint, with `charge` asked for the objects
+/// that adds. `visit` gets each part, and whether the clipping path paints it: `false` for the contents
+/// that the region clips.
 fn separate_clip_with<E>(
     n: &Node,
     charge: Option<&dyn Fn(usize) -> Result<(), E>>,
-    mut visit: impl FnMut(&mut Arc<Node>) -> Result<(), E>,
+    mut visit: impl FnMut(&mut Arc<Node>, bool) -> Result<(), E>,
 ) -> Result<Option<Node>, E> {
     let reserve = |nodes| charge.map_or(Ok(()), |charge| charge(nodes));
     let Some((first, rest)) = n.children().filter(|_| n.clips()).and_then(|children| vectorcraft_doc::split_clipping_path(children)) else {
@@ -5964,7 +5980,7 @@ fn separate_clip_with<E>(
     let mut background = paint.background.take().map(Arc::new);
     if let Some(frame) = &mut background {
         reserve(frame.count_with_masks())?;
-        visit(frame)?;
+        visit(frame, true)?;
     }
     let mut m = n.clone();
     reserve(1)?;
@@ -5977,7 +5993,7 @@ fn separate_clip_with<E>(
     let Some(clip) = region.filter(|clip| !empty(clip)) else {
         let mut stroke = paint.stroke.map(Arc::new);
         if let Some(stroke) = &mut stroke {
-            visit(stroke)?;
+            visit(stroke, true)?;
         }
         let mut m = without_clip_region(m, background, stroke);
         drop_clip_group_pathfinder(&mut m);
@@ -5988,14 +6004,18 @@ fn separate_clip_with<E>(
     }
     keep_stroke_link(&mut paint.stroke, paint.fill.is_some());
     let mut members = vec![Arc::new(clip)];
-    members.extend(paint.fill.map(Arc::new));
-    members.extend(rest);
-    for content in &mut members[1..] {
-        visit(content)?;
+    if let Some(fill) = paint.fill {
+        let mut fill = Arc::new(fill);
+        visit(&mut fill, true)?;
+        members.push(fill);
+    }
+    for mut content in rest {
+        visit(&mut content, false)?;
+        members.push(content);
     }
     let mut stroke = paint.stroke.map(Arc::new);
     if let Some(stroke) = &mut stroke {
-        visit(stroke)?;
+        visit(stroke, true)?;
     }
     if stroke.is_none() && background.is_none() {
         if let Some(children) = m.children_mut() {
@@ -6465,7 +6485,7 @@ fn paint_type_clip_with(doc: Option<&Document>, n: &mut Node, frames: MarkedFram
     let grouped = matches!(text.kind, NodeKind::Group { .. });
     let own = |p: Node| if grouped { pieces_art(p, &|p| own_effects_art(doc, p)) } else { own_effects_art(doc, &p).unwrap_or(p) };
     let mark = |mut part: Node| {
-        if MARKED_CHARACTER_STROKES.get() {
+        if marks_character_strokes() {
             mark_clip_paint(&mut part);
         }
         Arc::new(part)
@@ -6541,7 +6561,7 @@ fn carry_marks(n: &mut Node, id: NodeId) {
 
 /// Mark `art`, which clipping type paints, and the objects in it
 /// ([`vectorcraft_doc::NodeExtras::clip_type_paint`]).
-fn mark_clip_paint(art: &mut Node) {
+pub(crate) fn mark_clip_paint(art: &mut Node) {
     art.extras_mut().clip_type_paint = true;
     for c in art.children_mut().into_iter().flatten() {
         mark_clip_paint(Arc::make_mut(c));

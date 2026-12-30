@@ -3190,12 +3190,18 @@ pub fn fits_generation(count: usize) -> bool {
     fits
 }
 
+/// Has the placement limit or the [`with_distorted_repeater_work`] running here refused some art, so that
+/// what is evaluated next can be incomplete ([`without_second_charge`])?
+pub(crate) fn budget_refused() -> bool {
+    PlacementBudget::refused() || REPEATER_WORK.get().is_some_and(|work| work.refused)
+}
+
 /// Run `f`, which evaluates again art that this placement, the live evaluation around it and the
 /// running [`with_distorted_repeater_work`] were already charged for, without charging them a second
 /// time. `refusals`: [`generation_refusals`] before the first evaluation. When a budget refused some
 /// of the art, that evaluation does not bound this one, and `f` runs on what the budgets have left.
 pub fn without_second_charge<T>(refusals: u64, f: impl FnOnce() -> T) -> T {
-    if PlacementBudget::refused() || generation_refusals() != refusals || REPEATER_WORK.get().is_some_and(|work| work.refused) {
+    if budget_refused() || generation_refusals() != refusals {
         return f();
     }
     let _repeaters = RestoreRepeaterWork(REPEATER_WORK.replace(None));
