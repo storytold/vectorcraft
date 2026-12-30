@@ -4391,7 +4391,7 @@ fn draw_container_members(doc: Option<&Document>, owner: &Node, m: &mut Node, pa
     let _painted = crate::reshape::PaintedType::enter(owner);
     let _total = PlacedTotal::enter();
     if !pathfinder {
-        if crate::type_paths::members_only_paint(owner) {
+        if crate::type_paths::groups_paint_first(owner) {
             paint_groups_of_type(doc, m);
         }
         crate::member_images::place_type_members(doc, m);
@@ -4405,12 +4405,13 @@ fn draw_container_members(doc: Option<&Document>, owner: &Node, m: &mut Node, pa
 /// of its groups and layers, before the type in `n` is outlined. Their type then has its fill and its stroke
 /// on paths of their own, as it has in one without own paint. Those with an effect on an own fill or stroke
 /// that draws keep theirs, and so do those that take their members as shapes and those in a group or layer
-/// with a Transform effect that changes strokes or patterns too, which own fills and strokes do not follow.
+/// that does more than place them ([`crate::type_paths::places_groups`], which the caller checks for `n`).
 /// Art taken for its shapes alone stays as it is: own fills and strokes would add shapes to it. `false` when
 /// a limit refuses some of the art: the groups and layers left stay as they are.
 pub(crate) fn paint_groups_of_type(doc: Option<&Document>, n: &mut Node) -> bool {
-    let reaches_paint = |e: &&Effect| e.id == "distort.transform" && crate::distort::TransformOptions::of(&e.params).reach_appearance();
-    if takes_shapes_alone() || crate::reshape::geometry_effects(n).iter().any(reaches_paint) {
+    use crate::type_paths::{places_groups, reshapes_member_paths};
+
+    if takes_shapes_alone() {
         return true;
     }
     let has_effect = |i: &AppearanceItem| draws(i) && i.effects().iter().any(|e| e.visible);
@@ -4418,17 +4419,21 @@ pub(crate) fn paint_groups_of_type(doc: Option<&Document>, n: &mut Node) -> bool
     let Some(members) = n.children_mut() else { return true };
     for (i, c) in members.iter_mut().enumerate() {
         let drawn = is_container(c) && Some(i) != clip && !c.draws_nothing();
-        if !drawn || crate::type_paths::reshapes_member_paths(c) || !crate::bake::holds_type(c) {
+        let own_paint = has_own_paint(c);
+        let paints = if own_paint { !reshapes_member_paths(c) && !c.appearance.items.iter().any(has_effect) } else { places_groups(c) };
+        if !drawn || !paints || !crate::bake::holds_type(c) {
             continue;
         }
-        if !has_own_paint(c) {
+        if own_paint {
+            // The Transform effects around it that make copies copy what it draws.
+            let _apart = crate::TypeOnOnePath::separate();
+            let Some(art) = own_paint_art(doc, c) else { return false };
+            *c = Arc::new(art);
+        } else {
             let _later = crate::reshape::later_effects_of(c);
             if !paint_groups_of_type(doc, Arc::make_mut(c)) {
                 return false;
             }
-        } else if !c.appearance.items.iter().any(has_effect) {
-            let Some(art) = own_paint_art(doc, c) else { return false };
-            *c = Arc::new(art);
         }
     }
     true
@@ -4930,6 +4935,9 @@ fn copied_container_source(doc: Option<&Document>, n: &Node, t: usize, keep: fn(
         let _later = crate::raster::LaterGroups::enter(n);
         // What the live members draw and the other members share one total of placed art.
         let _total = PlacedTotal::enter();
+        if crate::type_paths::groups_paint_first(n) {
+            paint_groups_of_type(doc, &mut source);
+        }
         if !has_pathfinder(n) {
             crate::member_images::place_type_members(doc, &mut source);
         }
@@ -5032,7 +5040,7 @@ fn copied_container(doc: Option<&Document>, n: &Node, t: usize, keep: fn(&Appear
         None
     };
     // An Outline Stroke effect after the Transform effect is not among the effects of the source.
-    let outlined = crate::reshape::OutlinedMembers::enter(&n.appearance.effects);
+    let outlined = crate::reshape::OutlinedMembers::enter_copied(n);
     let (mut piece, mut left) = evaluate_container_carrying(doc, &source, closed.as_deref(), keep, false).unwrap_or_else(|| {
         let mut p = source.clone();
         p.appearance.effects = crate::raster::without_geometry(&p.appearance.effects, n.id.0);

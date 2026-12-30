@@ -4865,7 +4865,7 @@ fn container_keeping_type(d: &Document, n: &Node) -> Option<Node> {
         let total = crate::group::PlacedTotal::enter();
         let before = nested_counts();
         let mut placed = n.clone();
-        if crate::type_paths::members_only_paint(n) {
+        if crate::type_paths::groups_paint_first(n) {
             crate::group::paint_groups_of_type(Some(d), &mut placed);
         }
         let keeps_type = crate::reshape::KeepsType::enter();

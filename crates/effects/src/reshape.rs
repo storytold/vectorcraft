@@ -1456,6 +1456,13 @@ impl OutlinedMembers {
         Self { was: OUTLINED_MEMBERS.replace(outlined), _shapes: TypeOnOnePath::under_effects_of(owner) }
     }
 
+    /// [`Self::enter`] for the effects of the group or layer `owner`, whose Transform effect copies what its
+    /// members draw.
+    pub(crate) fn enter_copied(owner: &Node) -> Self {
+        let outlined = OUTLINED_MEMBERS.get() || outlines_stroke(&owner.appearance.effects);
+        Self { was: OUTLINED_MEMBERS.replace(outlined), _shapes: TypeOnOnePath::under_effects_alone(owner) }
+    }
+
     /// Draw the members of a group whose own geometry effects take the overlap of those members as one
     /// path ([`reshapes_overlap`]): no Outline Stroke effect, its own or one around it, reaches them.
     pub(crate) fn suspend() -> Self {
