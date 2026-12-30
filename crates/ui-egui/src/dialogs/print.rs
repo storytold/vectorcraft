@@ -420,16 +420,23 @@ fn own_media() -> Vec<(String, String)> {
 /// name of another choice also shows its keyword.
 fn media_choices(papers: &[Paper], current: &str) -> Vec<(String, String)> {
     let custom = Media::Custom.id();
+    // The keyword of each choice that is a paper of the driver's or a saved one, also under one of the dialog's own ids.
+    let mut keywords: std::collections::HashMap<String, &str> = std::collections::HashMap::new();
     let mut out = if papers.iter().all(|p| p.saved) {
         let mut out = own_media();
         let at = out.iter().position(|(i, _)| i == custom).unwrap_or(out.len());
-        out.splice(at..at, papers.iter().map(|p| (format!("{PRINTER_PAPER}{}", p.key), p.label.clone())));
+        for (i, p) in papers.iter().enumerate() {
+            let id = format!("{PRINTER_PAPER}{}", p.key);
+            keywords.insert(id.clone(), &p.key);
+            out.insert(at + i, (id, p.label.clone()));
+        }
         out
     } else {
         let mut out: Vec<(String, String)> = Vec::new();
         for p in papers {
             let id = own_media_choice(p, papers).map_or_else(|| format!("{PRINTER_PAPER}{}", p.key), |m| m.id().to_string());
             if out.iter().all(|(i, _)| *i != id) {
+                keywords.insert(id.clone(), &p.key);
                 out.push((id, p.label.clone()));
             }
         }
@@ -447,7 +454,7 @@ fn media_choices(papers: &[Paper], current: &str) -> Vec<(String, String)> {
         *named.entry(label.clone()).or_default() += 1;
     }
     for (id, label) in &mut out {
-        if let Some(key) = id.strip_prefix(PRINTER_PAPER).filter(|_| named.get(label.as_str()).is_some_and(|n| *n > 1)) {
+        if let Some(key) = keywords.get(id.as_str()).filter(|_| named.get(label.as_str()).is_some_and(|n| *n > 1)) {
             *label = format!("{label} ({key})");
         }
     }
@@ -2806,6 +2813,12 @@ mod plate_cache_tests {
         let choices = super::media_choices(&papers, Media::A5.id());
         let labels: Vec<&str> = choices.iter().map(|(_, label)| label.as_str()).collect();
         assert_eq!(labels, ["A5 (A5)", "A5 (A5R)", "B9", Media::Custom.label(), Media::A5.label()]);
+        // Papers that take the dialog's own ids are told apart too.
+        let papers = crate::print::ppd_papers("*PaperDimension Letter/Plain: \"612 792\"\n*PaperDimension A4/Plain: \"595 842\"\n");
+        let choices = super::media_choices(&papers, Media::Letter.id());
+        let shown: Vec<(&str, &str)> = choices.iter().map(|(id, label)| (id.as_str(), label.as_str())).collect();
+        let custom = (Media::Custom.id(), Media::Custom.label());
+        assert_eq!(shown, [(Media::Letter.id(), "Plain (Letter)"), (Media::A4.id(), "Plain (A4)"), custom]);
     }
 
     #[test]
