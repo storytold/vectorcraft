@@ -991,9 +991,8 @@ fn arrow_rows(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>, t
 /// The Flip Along and Flip Across buttons: on only for a stroke with a profile that a brush does not keep the size of.
 fn flip_buttons(app: &mut VectorcraftApp, ui: &mut Ui, st: Option<&StrokeLayer>) {
     let can_flip = st.is_some_and(|s| s.profile.is_some()) && brush_keeps_size(app, st).is_none();
-    // Lucide names these icons for their mirror line: the vertical-line icon flips the
-    // profile along the path, while the horizontal-line icon flips it across the path.
-    for (icon, label, way) in [("flip-vertical-2", tl!("Flip Along"), "along"), ("flip-horizontal-2", tl!("Flip Across"), "across")] {
+    // On a path drawn from left to right, Flip Along mirrors the profile left to right and Flip Across top to bottom.
+    for (icon, label, way) in [("dc-flip-left-right", tl!("Flip Along"), "along"), ("dc-flip-top-bottom", tl!("Flip Across"), "across")] {
         if IconButton::new(IconId::new(icon)).label(label).enabled(can_flip).show(ui).clicked() {
             super::run_or_report(app, "stroke.setAdvanced", json!({"flipProfile": way}));
         }

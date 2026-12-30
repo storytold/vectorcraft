@@ -15,8 +15,9 @@ fn every_tool_cursors_hotspot_is_on_its_glyph() {
     crate::testing::ui_context()
         .run_ui(Default::default(), |ui| {
             let env = Env::of(ui);
-            // The tool marks are black; their white halo is not a part of the glyph a click lands on.
-            let near_ink = |px: &[u8]| px[3] == 255 && px[..3].iter().all(|value| *value <= 8);
+            // The tool marks are black, with lighter tints of it over their white halo. The halo alone is not a part
+            // of the glyph a click lands on.
+            let near_ink = |px: &[u8]| px[3] == 255 && px[..3].iter().all(|value| *value <= 128);
             for &c in GLYPHS {
                 let cb::Cursor::Painted(painted @ (PaintedCursor::Tool { .. } | PaintedCursor::Drawn { pointer: None, .. })) = tool_cursor(c) else {
                     continue;
@@ -125,6 +126,27 @@ fn tool_cursors_are_smaller_than_the_standard_size_at_every_display_scale() {
         }
         let (ours, standard) = (drawn_size(&app_image(Cursor::Crosshair, scale, false)), drawn_size(&app_image(Cursor::Crosshair, scale, true)));
         assert!(ours[0] <= standard[0] && ours[1] <= standard[1], "the crosshair at {scale}: {ours:?} beside {standard:?}");
+    }
+}
+
+/// The pointers that point with a tip at their lower left click there: a drawing whose tip points elsewhere needs
+/// another hotspot.
+#[test]
+fn a_pointer_clicks_at_the_tip_of_its_drawing() {
+    for c in [Cursor::Eyedropper, Cursor::Knife, Cursor::LivePaintBucketEdge] {
+        for scale in DISPLAY_SCALES {
+            let image = app_image(c, scale, false);
+            let [width, hx, hy] = [image.size[0], image.hotspot[0], image.hotspot[1]].map(usize::from);
+            let drawn = || image.rgba.as_chunks::<4>().0.iter().enumerate().filter(|(_, px)| px[3] > 0).map(|(i, _)| (i % width, i / width));
+            let left = drawn().map(|(x, _)| x).min().expect("the pointer is drawn");
+            let bottom = drawn().map(|(_, y)| y).max().expect("the pointer is drawn");
+            // The white edge around the drawing reaches past its tip.
+            let room = 3.0 * scale;
+            assert!(
+                hx.abs_diff(left) as f32 <= room && hy.abs_diff(bottom) as f32 <= room,
+                "{c:?} at {scale}: the hotspot ({hx}, {hy}) is away from the lower left corner ({left}, {bottom}) of the drawing"
+            );
+        }
     }
 }
 

@@ -45,7 +45,7 @@ use crate::panel_drag::PanelDrag;
 pub const ID: &str = "swatchStrip";
 
 /// The panel's icon: in the icon column, and in its message while no document is open.
-pub const ICON: &str = "swatch-book";
+pub const ICON: &str = "dc-swatches-panel";
 
 /// The least size of the panel's body: one chip with the panel's padding around it, and beside the chip the scroll bar.
 /// A chip is as high and wide as a control, which grows with the line height of the interface font.
