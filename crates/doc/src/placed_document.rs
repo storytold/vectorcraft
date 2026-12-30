@@ -5243,13 +5243,14 @@ impl Document {
 
     /// The art of the file this prepared document read under `key`, with the names of this document's
     /// resources in it and its brushed strokes drawing with the file's brushes. With `darkened`, its
-    /// overprints have the blend modes they are drawn with ([`crate::overprint::darken_overprints`]).
-    pub(crate) fn mounted_file_art(&self, key: &str, darkened: bool) -> Option<Arc<Node>> {
+    /// overprints have the blend modes they are drawn with ([`crate::overprint::darken_overprints`])
+    /// when Discard White Overprint is as `darkened` says.
+    pub(crate) fn mounted_file_art(&self, key: &str, darkened: Option<bool>) -> Option<Arc<Node>> {
         let file = self.placed_brush_owner(key)?;
         let (art, prefix) = self.mounted_art(key)?;
         let mut art = art.clone();
-        if darkened {
-            crate::overprint::darken_overprints(&mut art, &crate::overprint::DiscardWhite::of(&file), &file.images);
+        if let Some(discards) = darkened {
+            crate::overprint::darken_overprints(&mut art, &crate::overprint::DiscardWhite::in_file(discards, &file), &file.images);
         }
         // Without a prefix, the art has those names already.
         if !prefix.is_empty() {

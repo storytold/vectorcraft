@@ -515,6 +515,12 @@ impl DiscardWhite {
         Self { on: doc.setup.discard_white_overprint, spot_inks: doc.spot_ink_names().into_iter().filter(|n| spot(n)).collect() }
     }
 
+    /// The setting `on`, that of the document which shows or prints placed file `file`, with the file's
+    /// spot inks.
+    pub fn in_file(on: bool, file: &Document) -> Self {
+        Self { on, ..Self::of(file) }
+    }
+
     /// The setting `on`, with no spot inks.
     pub fn new(on: bool) -> Self {
         Self { on, spot_inks: BTreeSet::new() }

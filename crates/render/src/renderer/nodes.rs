@@ -1472,7 +1472,7 @@ impl Renderer {
         let original = symbols.map(crate::SymbolBoxes::document);
         // Linked art draws without Darken in masks, even when the preview flag stays on, and no brush or
         // character overprints on the plate there.
-        let (darkens_files, brush_plate) = f.symbols.darkened_overprints();
+        let [darkens_files, _, brush_plate] = f.symbols.darkened_overprints();
         let mask_symbols = (symbols.is_none() && (darkens_files || brush_plate))
             .then(|| f.symbols.unmeasured().quick().with_brush_plate(false).with_brush_check(vectorcraft_brush::is_brush));
         let opts = RenderOptions {

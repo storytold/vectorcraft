@@ -407,6 +407,9 @@ pub struct SymbolBoxes<'a> {
     reads_files: Cell<bool>,
     /// Set in boxes made by [`Self::with_darkened_files`], and in those of the files placed in them.
     darkens_files: bool,
+    /// Discard White Overprint of the document that the document is placed in, for the boxes
+    /// [`Self::in_file`] makes: it takes the place of the file's own.
+    host_discards_white: Option<bool>,
     /// Whether the document is a print plate that brushed strokes are blended with as they are drawn
     /// ([`Document::brush_plate`]), or a file placed in one.
     brush_plate: bool,
@@ -987,6 +990,7 @@ impl Document {
             file_depth: 0,
             reads_files: Cell::new(false),
             darkens_files: false,
+            host_discards_white: None,
             brush_plate: self.brush_plate.as_ref().is_some_and(|plate| !plate.is_postscript()),
             darkens_characters: false,
             inline_repeats: RefCell::default(),

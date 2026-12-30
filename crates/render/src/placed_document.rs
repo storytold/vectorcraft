@@ -2238,13 +2238,20 @@ pub(crate) struct PlacedProof {
 #[derive(Clone)]
 pub(crate) struct CompositeProof {
     read: Weak<ReadDocument>,
-    /// None when preparation uses the original art unchanged.
+    /// Discard White Overprint of the document that shows the file.
+    discard_white: bool,
+    /// None when preparation uses the original art unchanged and the file has that setting too.
     doc: Option<Arc<Document>>,
 }
 
 impl CompositeProof {
     /// A weak reference keeps the read's allocation, even after its contents have been dropped.
     const OVERHEAD: usize = size_of::<ReadDocument>() + size_of::<Self>() + size_of::<usize>();
+
+    /// Whether this is the proof of `read` in a document whose Discard White Overprint is `discard_white`.
+    fn is_of(&self, read: &Weak<ReadDocument>, discard_white: bool) -> bool {
+        Weak::ptr_eq(&self.read, read) && self.discard_white == discard_white
+    }
 
     /// About how many bytes the proof keeps once its read is dropped. `None` when the estimate cannot
     /// follow every document it keeps.
@@ -2336,9 +2343,9 @@ impl FrameProofs {
         self.last = self.last.take().filter(|proof| proof.read.as_ptr() != key);
     }
 
-    /// The proof kept of `read`.
-    fn get(&self, read: &Weak<ReadDocument>) -> Option<&CompositeProof> {
-        let same = |kept: &CompositeProof| Weak::ptr_eq(&kept.read, read);
+    /// The proof kept of `read` in a document whose Discard White Overprint is `discard_white`.
+    fn get(&self, read: &Weak<ReadDocument>, discard_white: bool) -> Option<&CompositeProof> {
+        let same = |kept: &CompositeProof| kept.is_of(read, discard_white);
         if self.last.as_ref().is_some_and(same) {
             return self.last.as_ref();
         }
@@ -2573,7 +2580,7 @@ impl Renderer {
             child_plates = crate::proof::plate_lut_kept(f.opts, source.as_deref().unwrap_or(&e.doc), kept.plates.as_ref());
             kept.plates.clone_from(&child_plates);
         } else if overprints {
-            proof_doc = self.composite_placed_proof(&e, f.opts);
+            proof_doc = self.composite_placed_proof(&e, f.doc.setup.discard_white_overprint, f.opts);
         } else if crate::proof::overprints(f.opts) {
             // The art of an opacity mask is not prepared, but reading its files can let other reads go.
             self.frame_placed_composite_proofs.drop_unread();
@@ -2624,26 +2631,30 @@ impl Renderer {
         }
     }
 
-    /// Prepare composite overprints with the file's own swatches, reusing unchanged node identities.
-    fn composite_placed_proof(&mut self, read: &Arc<ReadDocument>, opts: &RenderOptions) -> Option<Arc<Document>> {
+    /// Prepare composite overprints with the file's own swatches and the Discard White Overprint
+    /// `discard_white` of the document that shows the file, reusing unchanged node identities.
+    fn composite_placed_proof(&mut self, read: &Arc<ReadDocument>, discard_white: bool, opts: &RenderOptions) -> Option<Arc<Document>> {
         let key = Arc::as_ptr(read) as usize;
         let weak = Arc::downgrade(read);
-        if let Some(kept) = self.frame_placed_composite_proofs.get(&weak) {
+        if let Some(kept) = self.frame_placed_composite_proofs.get(&weak, discard_white) {
             return kept.doc.clone();
         }
-        if let Some(kept) = self.placed_composite_proof.get_if(&key, self.stamp, |kept| Weak::ptr_eq(&kept.read, &weak)) {
+        if let Some(kept) = self.placed_composite_proof.get_if(&key, self.stamp, |kept| kept.is_of(&weak, discard_white)) {
             return kept.doc.clone();
         }
 
         self.frame_placed_composite_proofs.drop_unread();
         let mut file = (*read.doc).clone();
         file.drop_editable_read();
+        file.setup.discard_white_overprint = discard_white;
         file.layers = vec![read.art.clone()];
-        let doc = match crate::proof::prepare(&file, opts, &mut None) {
-            std::borrow::Cow::Owned(prepared) => Some(Arc::new(prepared)),
+        let prepared = match crate::proof::prepare(&file, opts, &mut None) {
+            std::borrow::Cow::Owned(prepared) => Some(prepared),
             std::borrow::Cow::Borrowed(_) => None,
         };
-        let proof = CompositeProof { read: weak, doc: doc.clone() };
+        // Characters and the files placed in this one read the setting as they are drawn.
+        let doc = prepared.or_else(|| (read.doc.setup.discard_white_overprint != discard_white).then(|| file.clone())).map(Arc::new);
+        let proof = CompositeProof { read: weak, discard_white, doc: doc.clone() };
         let bytes = proof.bytes().filter(|&bytes| bytes <= crate::lru::PLACED_COMPOSITE_PROOF_BUDGET);
         let cached = bytes.is_some_and(|bytes| self.placed_composite_proof.insert(key, proof.clone(), bytes, self.stamp));
         if !cached {
@@ -3072,7 +3083,7 @@ mod tests {
     /// The proof of `read` that `renderer` draws in Overprint Preview.
     fn overprint_proof(renderer: &mut Renderer, read: &Arc<ReadDocument>) -> Arc<Document> {
         let opts = RenderOptions { overprint_preview: true, ..Default::default() };
-        renderer.composite_placed_proof(read, &opts).expect("overprinting art is prepared")
+        renderer.composite_placed_proof(read, false, &opts).expect("overprinting art is prepared")
     }
 
     /// How many proofs drawing `reads` in turn, three times in one frame, prepares.
