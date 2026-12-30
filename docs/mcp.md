@@ -11544,10 +11544,19 @@ already walks Image Trace. Short agent entry points:
   `variable.makeTextDynamic`, `variable.makeVisibilityDynamic`, `variable.makeImageDynamic`, `variable.makeGraphDynamic`
   (`variable.bind` and `variable.makeTextDynamic` refuse type that already has another text variable and name it),
   `variable.unbind`, `variable.rename`, `variable.delete`, `variable.highlight` (image values are file paths, graph
-  values CSV as `graph.setData`). `variable.rename {name, newName?, kind?}` is Variable Options: it renames a
-  variable, changes its kind, or both, in one undo step, and adds none when the name and kind are the ones it has.
+  values CSV as `graph.setData`). An image variable binds linked images and placed documents.
+  `variable.bind` also binds an embedded image so a data set can give it a file, while `variable.setBinding` refuses
+  embedded images. A data set's image file shows as a linked image, and its EPS, PDF, `.ai` or VectorCraft file as a
+  placed document of its first page, in the bounds of the bound object; the page that a placed document of the same file
+  shows stays. A data set skips a placed
+  document file for an image with a color mask or one changed by Perspective Distort or Free Distort. It reports why
+  a document file could not be read or shown in `warnings` once per file, even when every binding is skipped.
+  The chosen row becomes active even when nothing applies, so Next and Previous
+  can move past it. `variable.rename {name, newName?, kind?}` is
+  Variable Options: it renames a variable, changes its kind, or both, in one undo step, and adds none when the name
+  and kind are the ones it has.
   A kind change unbinds each object that can't hold the new kind (a text variable keeps type with no other text
-  variable, an image variable keeps image objects, a graph variable keeps graph roots, a visibility variable keeps
+  variable, an image variable keeps image objects and placed documents, a graph variable keeps graph roots, a visibility variable keeps
   every object; locks and hidden layers don't unbind anything) and drops the variable's values in every data set.
   That rule is VectorCraft's own. `variable.lock {locked?}` (Lock Variables) locks or unlocks the variables;
   without `locked` it toggles, and the lock is saved with the document. While the variables are locked,
@@ -11569,7 +11578,7 @@ already walks Image Trace. Short agent entry points:
   `sort: {by, descending}`. `variable.setBinding {id, slot: visibility|content,
   variable?}` binds one object to `variable` for one slot and unbinds the object's other variables of that slot's
   kind: `visibility` takes a visibility variable, and `content` the kind that drives the object (text for type, image
-  for a linked image, graph for a graph). Without `variable`, or with null, it unbinds them all. A variable of
+  for a linked image or a placed document, graph for a graph). Without `variable`, or with null, it unbinds them all. A variable of
   another kind, an object of no content kind, and an embedded image for an image variable are errors, and nothing
   changes. One undo step, and none when the object already has just that binding → `{id, slot, variable,
   unbound}`.
@@ -16854,8 +16863,8 @@ linked file that wasn't found, a script, a filter, editing or variable data…),
 `acknowledgeLoss: true`, and the desktop app asks first. The same holds for a VectorCraft document that opens without the
 settings of a Mockup, the distortion of an image or matched points of a blend, and for an `.ai` or EPS file whose brushes
 are left out of the Brushes panel or come in without some of their settings, or that
-holds a copy of a placed file and opens with only a link to that file, as for an EPS file with a preview that an image
-variable binds. A warning that a text came in as several objects needs no `acknowledgeLoss`. These are VectorCraft's own rules. For every format, `document.save`, `file.saveAs` and `file.saveCopy`
+holds a copy of a placed file and opens with only a link to that file, as for a DCS file or an EPS file that can't be
+read. A warning that a text came in as several objects needs no `acknowledgeLoss`. These are VectorCraft's own rules. For every format, `document.save`, `file.saveAs` and `file.saveCopy`
 stop needing it once they have replaced the file, and `file.revert` decides it again from what it reads. After Save As,
 the file the document was opened from and the file a revert reads each need it, until a save has replaced that one. A
 document keeps 100 such files besides the first. With more, every other file that is there needs it until a save replaces it.
@@ -19450,7 +19459,8 @@ Actions panel plays an action as a `command.batch`, omitting steps whose playbac
 cleared. An action set saved as `.vcactions` keeps each excluded step with `excluded: true`; loading
 an earlier version 1 set without that flag includes every step. The Actions panel menu's Batch… runs
 `action.batch`: the same steps on every readable file in a folder (or every data set of the open document), with
-destination `none` | `saveAndClose` | `folder` and Override Open / Save / Export. With a Data Sets source,
+destination `none` | `saveAndClose` | `folder` and Override Open / Save / Export. Each data set's result row carries
+any `warnings` from `dataset.select`. With a Data Sets source,
 `saveAndClose` saves the open document over its own file after each data set, so the file keeps only the last one,
 and a document that was never saved, was converted from an older version or was restored by Data Recovery is
 refused before a data set is selected, unless a recorded Save or Save As step (not in the template format) writes a
@@ -22926,7 +22936,14 @@ there whose id is 0 or already used by another object a new id, and the next sav
 again for the placed documents of it inside that art in the other open documents. A PNG, JPEG,
 GIF or WebP file whose pixels can't be read is not shown: `links.relink` fails with "the image's pixels can't be
 read", and `links.update`, or `document.open` when it reads the file, lists it as missing, its images keeping what they
-showed. Without a file system (the web), linked images show their previews. A link whose path has a colon and no `/`
+showed. When `document.open` or `links.update` reads an ordinary EPS file (PostScript other than DCS, `.ai` or `.ait`)
+for a linked image, the image becomes a placed document. The image's Placement Options determine how it is placed,
+keeping its bounds by default. An image with a color mask or one changed by Perspective Distort or Free Distort stays
+as it is, and its file is listed as missing. A placed document whose file is now a DCS file or another image file
+becomes a linked image in the same way. `links.relink` does the same with the
+file it is given. It refuses an ordinary EPS file with `copy` or for an image with a color mask or one changed by
+Perspective Distort or Free Distort. Without a file system (the web),
+linked images show their previews. A link whose path has a colon and no `/`
 or `\` is read as a classic Mac OS path (`Disk:Folder:file.tif`), a form that older `.ai` files can hold. The link
 keeps that path and is named by its last part. `links.info` gives that part as `fileName` and the rest as `location`,
 and `links.relink {folder}`, the search of the document's folder and `links.findFiles` look for a file of that name.

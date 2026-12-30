@@ -16693,10 +16693,9 @@ fn a_placed_pdf_page_too_small_to_place_stays_a_linked_image() {
     assert_eq!(kinds, [("image", true)], "{notes:?}");
 }
 
-/// A placed PDF page bound to an image variable stays a linked image, the object an image variable
-/// binds, so the binding is kept.
+/// A placed PDF page bound to an image variable comes in as a placed document of its page, still bound.
 #[test]
-fn a_placed_pdf_page_bound_to_an_image_variable_stays_a_linked_image() {
+fn a_placed_pdf_page_bound_to_an_image_variable_shows_its_page() {
     use vectorcraft_testkit::ai::{XmlValue, variable_library_data, xml_element, xml_node};
     let declared = vec![xml_node(
         1,
@@ -16710,7 +16709,8 @@ fn a_placed_pdf_page_bound_to_an_image_variable_stays_a_linked_image() {
     let data = native(&(library + &layer("Jig", true, &placed_page_two(false))));
     let (d, notes) = crate::ai_alone(&private(&data)).unwrap();
     let n = &d.layers[0].children().unwrap()[0];
-    assert!(matches!(&n.kind, NodeKind::Image(im) if im.link.as_ref().is_some_and(|l| l.page.is_none())), "{:?} {notes:?}", n.kind);
+    let (p, _) = placed_document(n);
+    assert_eq!((p.link.path.as_str(), p.link.page), ("/files/pages.pdf", Some(2)), "{notes:?}");
     assert_eq!(d.variables.objects_of("v_file"), [n.id], "{notes:?}");
 }
 
@@ -16730,53 +16730,36 @@ fn placed_eps_variable_library() -> String {
 
 const READABLE_PLACED_EPS: &str = "%!PS-Adobe-3.0 EPSF-3.0\n%%BoundingBox: 0 0 40 40\n%%EndComments\n0 0 40 40 rectfill\n%%EOF\n";
 
-/// An included EPS keeps its linked preview and binding when an image variable binds it.
+/// An included EPS that an image variable binds keeps its bytes and its binding, as one that no
+/// variable binds keeps its bytes.
 #[test]
-fn a_placed_eps_with_a_preview_preserves_its_image_variable_binding() {
+fn a_placed_eps_with_a_preview_keeps_its_bytes_and_its_image_variable_binding() {
     let eps = READABLE_PLACED_EPS;
     let place = placed_eps_with_preview(eps) + &vectorcraft_testkit::ai::named("eps");
     let art = layer("Jig", true, &place);
-    let (bound, notes) = crate::ai_alone(&private(&native(&(placed_eps_variable_library() + &art)))).unwrap();
-    let n = &bound.layers[0].children().unwrap()[0];
-    let NodeKind::Image(im) = &n.kind else { panic!("{:?} {notes:?}", n.kind) };
-    assert_eq!(im.link.as_ref().unwrap().path, "/files/shape.eps");
-    assert_eq!((im.width, im.height), (2, 2));
-    assert_eq!(bound.images[&im.key].mime, "image/png");
-    assert!(bound.images.values().all(|b| b.mime != "application/postscript"));
-    assert_eq!(bound.variables.objects_of("v_file"), [n.id], "{notes:?}");
-    assert!(!notes.iter().any(|n| n.contains("variable bindings")), "{notes:?}");
-    assert!(notes.iter().any(|n| n.contains("low-resolution preview")), "the preview it shows is noted: {notes:?}");
-    let left_out = |notes: &[String]| notes.iter().filter(|n| *n == crate::PLACED_COPIES_LEFT_OUT && crate::is_loss(n)).count();
-    assert_eq!(left_out(&notes), 1, "its bytes are left out: {notes:?}");
-    let (unbound, notes) = crate::ai_alone(&private(&native(&art))).unwrap();
-    assert_eq!(left_out(&notes), 0, "its bytes are kept: {notes:?}");
-    assert!(!notes.iter().any(|n| n.contains("low-resolution preview")), "it draws its bytes: {notes:?}");
-    let converted = &unbound.layers[0].children().unwrap()[0];
-    assert_eq!(converted.id, n.id);
-    let NodeKind::PlacedDocument(p) = &converted.kind else { panic!("{:?} {notes:?}", converted.kind) };
-    assert_eq!(&*unbound.images[&p.key].bytes, eps.as_bytes());
-    assert!(unbound.images[&p.key].proxy.is_none());
+    let left_out = |notes: &[String]| notes.iter().any(|n| crate::is_loss(n) || n == crate::LINKED_PREVIEWS || n.contains("variable bindings"));
+    for library in [placed_eps_variable_library(), String::new()] {
+        let bound = !library.is_empty();
+        let (doc, notes) = crate::ai_alone(&private(&native(&(library + &art)))).unwrap();
+        let n = &doc.layers[0].children().unwrap()[0];
+        let (p, _) = placed_document(n);
+        assert_eq!(p.link.path, "/files/shape.eps");
+        assert_eq!(&*doc.images[&p.key].bytes, eps.as_bytes());
+        assert!(doc.images[&p.key].proxy.is_none());
+        assert_eq!(doc.variables.objects_of("v_file"), if bound { vec![n.id] } else { vec![] }, "{notes:?}");
+        assert!(!left_out(&notes), "{notes:?}");
+    }
 }
 
-/// A bound EPS adds the copy loss note if needed and shares the preview note with an earlier link.
+/// An included EPS without a preview is bound to its image variable too.
 #[test]
-fn included_eps_files_that_keep_only_previews_are_noted_once() {
-    let unreadable = READABLE_PLACED_EPS.replace("rectfill", "nosuchoperator");
-    let preview_only = placed_eps_with_preview("").replace("%%BeginDocument: /files/shape.eps\n%%EndDocument\n", "");
-    let second = placed_eps_with_preview(READABLE_PLACED_EPS) + &vectorcraft_testkit::ai::named("eps");
-    for first in [placed_eps_with_preview(&unreadable), preview_only] {
-        let art = layer("Jig", true, &(first.replace("shape.eps", "first.eps") + &second));
-        let (doc, notes) = crate::ai_alone(&private(&native(&(placed_eps_variable_library() + &art)))).unwrap();
-        let children = doc.layers[0].children().unwrap();
-        assert_eq!(children.len(), 2, "{notes:?}");
-        for node in children {
-            assert!(matches!(&node.kind, NodeKind::Image(im) if im.link.is_some()), "{:?} {notes:?}", node.kind);
-        }
-        assert_eq!(doc.variables.objects_of("v_file"), [children[1].id], "{notes:?}");
-        for note in [crate::LINKED_PREVIEWS, crate::PLACED_COPIES_LEFT_OUT] {
-            assert_eq!(notes.iter().filter(|n| *n == note).count(), 1, "{notes:?}");
-        }
-    }
+fn a_placed_eps_without_a_preview_is_bound_to_its_image_variable() {
+    let place = placed_eps_with_preview(READABLE_PLACED_EPS).replace(&placed_eps_preview(), "") + &vectorcraft_testkit::ai::named("eps");
+    let data = native(&(placed_eps_variable_library() + &layer("Jig", true, &place)));
+    let (doc, notes) = crate::ai_alone(&private(&data)).unwrap();
+    let n = &doc.layers[0].children().unwrap()[0];
+    assert_eq!(placed_document(n).0.link.path, "/files/shape.eps");
+    assert_eq!(doc.variables.objects_of("v_file"), [n.id], "{notes:?}");
 }
 
 /// A placed file with a second included body isn't read, also when the first is past the size limit.

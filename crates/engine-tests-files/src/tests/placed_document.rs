@@ -2760,6 +2760,35 @@ fn a_linked_pdf_page_outputs_as_vectors_after_the_document_reopens() {
     assert_eq!((full["images"][&key]["proxy"].clone(), full["images"][&key]["mime"].as_str()), (Value::Null, Some("application/pdf")));
 }
 
+/// A data set gives a placed PDF the page and box it shows already when it names the same file, also by
+/// another name, and
+/// the first page in the crop box when it names another one.
+#[test]
+fn a_data_set_keeps_the_page_and_box_of_the_same_pdf_only() {
+    use vectorcraft_doc::PageBox;
+    let dir = Folder::new("data-set-pdf");
+    let (flyer, other) = (dir.file("flyer.pdf"), dir.file("other.pdf"));
+    pdf_source(&flyer, "pdf", &[RED, BLUE], 4);
+    pdf_source(&other, "pdf", &[RED], 4);
+    let alias = dir.file("alias.pdf");
+    std::fs::hard_link(&flyer, &alias).unwrap();
+    let mut s = session();
+    let r = s.execute("file.place", &json!({"path": flyer, "page": 2, "crop": "media", "at": [200, 150]})).unwrap();
+    let id = NodeId(r["ids"][0].as_u64().unwrap());
+    s.execute("variable.define", &json!({"name": "Page", "kind": "image"})).unwrap();
+    s.execute("variable.bind", &json!({"variable": "Page", "ids": [id.0]})).unwrap();
+    for (name, path, page, page_box, color) in
+        [("Same", &flyer, 2, PageBox::Media, BLUE), ("Alias", &alias, 2, PageBox::Media, BLUE), ("Other", &other, 1, PageBox::Crop, RED)]
+    {
+        s.execute("dataset.new", &json!({"name": name, "values": {"Page": path}})).unwrap();
+        let r = s.execute("dataset.select", &json!({"name": name})).unwrap();
+        assert_eq!(r["applied"], json!(1), "{r}");
+        let p = placed(&s, id);
+        assert_eq!((&p.link.path, p.link.page, p.page_box, p.bounding), (path, Some(page), page_box, false), "{name}");
+        assert!(near(centre_colour(&s.doc().unwrap().doc), color), "{name}");
+    }
+}
+
 #[test]
 fn saving_and_reopening_keeps_a_linked_pdf_pages_number_and_box() {
     let dir = Folder::new("placed-pdf-reopen");
