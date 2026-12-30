@@ -447,8 +447,9 @@ impl<'a, 'i> Measure<'a, 'i> {
         if let Some(style) = n.attribute("style") {
             bytes = simplecss::DeclarationTokenizer::from(style).map(|d| copied(&d)).fold(bytes, u64::saturating_add);
         }
-        // The geometry usvg builds from the element's path data, once for each copy.
-        let geometry = ["d", "points"].iter().filter_map(|a| n.attribute(*a)).map(|v| v.len() as u64).sum();
+        // The geometry usvg builds from the element's path data, once for each copy: every `d` and
+        // `points` attribute, whatever its namespace, so a foreign one hides none from the count.
+        let geometry = n.attributes().filter(|a| matches!(a.name(), "d" | "points")).map(|a| a.value().len() as u64).sum();
         Cost {
             elements: 1,
             bytes,
@@ -694,6 +695,10 @@ mod tests {
         assert!(whole >= 51 * d.len() as u64, "the path and its fifty copies: {whole}");
         assert_eq!(measure(&xml, Cost { geometry: whole - 1, ..NO_LIMITS }, usize::MAX).err(), Some(Past::Geometry));
         assert!(measure(&xml, Cost { geometry: whole, ..NO_LIMITS }, usize::MAX).is_ok());
+        // An empty `d` in another namespace before the real one hides none of its data.
+        let foreign = text.replace("<path id='p' d=", "<path xmlns:x='urn:x' id='p' x:d='' d=");
+        let xml = roxmltree::Document::parse(&foreign).unwrap();
+        assert!(measure(&xml, NO_LIMITS, usize::MAX).unwrap().geometry >= whole);
     }
 
     fn past(text: &str, elements: u64, bytes: u64) -> Option<Past> {

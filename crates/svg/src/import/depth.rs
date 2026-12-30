@@ -116,20 +116,26 @@ const RESOURCE_PROPERTIES: [(&str, &str); 5] =
 /// again and again until its stack is gone (an abort, not an error); such a file is refused as
 /// nested without end. Without recursion.
 fn resource_loop<'a, 'i>(xml: &'a roxmltree::Document<'i>, ids: &HashMap<&str, XNode<'a, 'i>>, css: &Styles) -> bool {
+    // Match usvg's one-million-element ceiling. Tree edges are linear in this count.
+    resource_loop_within(xml, ids, css, 1_000_000)
+}
+
+/// [`resource_loop`] with at most `limit` elements, and as many reference edges kept.
+fn resource_loop_within<'a, 'i>(xml: &'a roxmltree::Document<'i>, ids: &HashMap<&str, XNode<'a, 'i>>, css: &Styles, limit: usize) -> bool {
     let is_resource = |n: XNode| n.is_element() && matches!(n.tag_name().name(), "clipPath" | "mask" | "filter");
     if !xml.descendants().any(is_resource) {
         return false;
     }
     // Share instantiated subtrees across users. Definitions are reached through explicit
     // references only, so unused definitions cannot supply dependencies to their parents.
-    // Match usvg's one-million-element ceiling. Tree edges are linear in this count.
-    // Limit reference work separately, including duplicate URLs, before retaining edges.
-    const LIMIT: usize = 1_000_000;
-    let nodes: Vec<_> = xml.descendants().filter(XNode::is_element).take(LIMIT + 1).collect();
-    if nodes.len() > LIMIT {
+    // Reference edges are what can grow past the element count: as many are kept, counted where
+    // they are stored, so a file of many clip paths or gradient paints is not charged for each
+    // `url(…)` read for it.
+    let nodes: Vec<_> = xml.descendants().filter(XNode::is_element).take(limit + 1).collect();
+    if nodes.len() > limit {
         return true;
     }
-    let mut left = LIMIT;
+    let mut left = limit;
     // <use> resolves the first element of an id. The resource lookup retains the last.
     let resources: HashMap<_, _> = nodes.iter().copied().filter_map(|n| Some((n.attribute("id")?, n))).collect();
     let count = nodes.len();
@@ -151,28 +157,36 @@ fn resource_loop<'a, 'i>(xml: &'a roxmltree::Document<'i>, ids: &HashMap<&str, X
         let n = nodes[from % count];
         let clip = from >= count || n.tag_name().name() == "clipPath";
         let context = if clip { count } else { 0 };
-        let mut add = |to: usize| {
-            if seen[to] != from {
-                seen[to] = from;
-                out.push(to);
+        let mut add = |to: usize| -> bool {
+            if seen[to] == from {
+                return false;
             }
+            seen[to] = from;
+            out.push(to);
+            true
         };
         for child in n.children().filter(XNode::is_element) {
             if !is_resource(child) && !matches!(child.tag_name().name(), "defs" | "symbol" | "marker" | "pattern") {
                 add(context + index[&child.id()]);
             }
         }
-        if matches!(n.tag_name().name(), "use" | "feImage") {
-            let targets = if n.tag_name().name() == "use" { ids } else { &resources };
+        let tag = n.tag_name().name();
+        // A pattern without children of its own shows those of the pattern its href names.
+        if matches!(tag, "use" | "feImage") || (tag == "pattern" && !n.children().any(|c| c.is_element())) {
+            let targets = if tag == "use" { ids } else { &resources };
             if let Some(target) = effective_href(n).and_then(|v| v.trim().strip_prefix('#')).and_then(|id| targets.get(id)) {
                 add(context + index[&target.id()]);
             }
         }
         for (name, kind) in RESOURCE_PROPERTIES {
-            if (clip && name != "clip-path") || (name == "filter" && n.tag_name().name() == "filter") {
+            if (clip && name != "clip-path") || (name == "filter" && tag == "filter") {
                 continue;
             }
             let Some(value) = css.own(n, name) else { continue };
+            // A paint usvg can't read is its fallback colour, so it converts no pattern.
+            if matches!(name, "fill" | "stroke") && !matches!(svgtypes::Paint::from_str(&value), Ok(svgtypes::Paint::FuncIRI(..))) {
+                continue;
+            }
             if name == "filter"
                 && svgtypes::FilterValueListParser::from(value.as_str())
                     .flatten()
@@ -181,66 +195,63 @@ fn resource_loop<'a, 'i>(xml: &'a roxmltree::Document<'i>, ids: &HashMap<&str, X
                 continue;
             }
             for id in urls(&value) {
-                let Some(next) = left.checked_sub(1) else { return true };
-                left = next;
                 let Some(target) = resources.get(id) else { continue };
-                if target.tag_name().name() == kind {
-                    add(index[&target.id()]);
+                // The clip context's edges are among the plain context's: those are counted.
+                if target.tag_name().name() == kind && add(index[&target.id()]) && from < count {
+                    let Some(next) = left.checked_sub(1) else { return true };
+                    left = next;
                 }
             }
         }
     }
-    // Strongly connected parts (Tarjan, without recursion): one of three resources or more is a
-    // loop that usvg doesn't take out.
+    // Strongly connected parts (Tarjan, without recursion) of what the drawn art reaches, from
+    // the root element: one of three resources or more is a loop that usvg doesn't take out. A
+    // ring that no drawn element refers to is never converted.
     const UNSEEN: usize = usize::MAX;
     let n = edges.len();
     let (mut order, mut low, mut on_stack) = (vec![UNSEEN; n], vec![0usize; n], vec![false; n]);
     let (mut stack, mut counter) = (vec![], 0usize);
-    for root in 0..n {
-        if order[root] != UNSEEN {
+    let root = index[&xml.root_element().id()];
+    let mut frames = vec![(root, 0usize)];
+    (order[root], low[root], counter) = (counter, counter, counter + 1);
+    stack.push(root);
+    on_stack[root] = true;
+    while let Some(&(f, i)) = frames.last() {
+        if let Some(&to) = edges[f].get(i) {
+            if let Some(top) = frames.last_mut() {
+                top.1 += 1;
+            }
+            if order[to] == UNSEEN {
+                (order[to], low[to], counter) = (counter, counter, counter + 1);
+                stack.push(to);
+                on_stack[to] = true;
+                frames.push((to, 0));
+            } else if on_stack[to] {
+                low[f] = low[f].min(order[to]);
+            }
             continue;
         }
-        let mut frames = vec![(root, 0usize)];
-        (order[root], low[root], counter) = (counter, counter, counter + 1);
-        stack.push(root);
-        on_stack[root] = true;
-        while let Some(&(f, i)) = frames.last() {
-            if let Some(&to) = edges[f].get(i) {
-                if let Some(top) = frames.last_mut() {
-                    top.1 += 1;
+        frames.pop();
+        if let Some(&(parent, _)) = frames.last() {
+            low[parent] = low[parent].min(low[f]);
+        }
+        if low[f] == order[f] {
+            let mut size = 0;
+            let mut image = false;
+            let mut pattern = false;
+            while let Some(g) = stack.pop() {
+                on_stack[g] = false;
+                size += usize::from(is_resource(nodes[g % count]));
+                image |= nodes[g % count].tag_name().name() == "feImage";
+                pattern |= nodes[g % count].tag_name().name() == "pattern";
+                if g == f {
+                    break;
                 }
-                if order[to] == UNSEEN {
-                    (order[to], low[to], counter) = (counter, counter, counter + 1);
-                    stack.push(to);
-                    on_stack[to] = true;
-                    frames.push((to, 0));
-                } else if on_stack[to] {
-                    low[f] = low[f].min(order[to]);
-                }
-                continue;
             }
-            frames.pop();
-            if let Some(&(parent, _)) = frames.last() {
-                low[parent] = low[parent].min(low[f]);
-            }
-            if low[f] == order[f] {
-                let mut size = 0;
-                let mut image = false;
-                let mut pattern = false;
-                while let Some(g) = stack.pop() {
-                    on_stack[g] = false;
-                    size += usize::from(is_resource(nodes[g % count]));
-                    image |= nodes[g % count].tag_name().name() == "feImage";
-                    pattern |= nodes[g % count].tag_name().name() == "pattern";
-                    if g == f {
-                        break;
-                    }
-                }
-                // A filter image converts its linked art without usvg's short-loop removal.
-                // A pattern converts its painted children before caching the result.
-                if size >= 3 || ((image || pattern) && size > 0) {
-                    return true;
-                }
+            // A filter image converts its linked art without usvg's short-loop removal.
+            // A pattern converts its painted children before caching the result.
+            if size >= 3 || ((image || pattern) && size > 0) {
+                return true;
             }
         }
     }
@@ -607,6 +618,20 @@ mod tests {
             assert!(deep(&svg(&mixed)));
             assert!(matches!(crate::import(&svg(&mixed)), Err(crate::SvgError::TooDeep(_))));
         }
+        // A pattern without children of its own shows the children of the pattern its href names.
+        let linked = |own: &str, used: &str| {
+            format!(
+                "<defs><mask id='m'><rect width='2' height='2' fill='url(#p)'/></mask><pattern id='p' width='1' height='1' href='#q'>{own}</pattern>\
+                 <pattern id='q' width='1' height='1'><rect width='2' height='2' {used}/></pattern></defs><rect width='2' height='2' mask='url(#m)'/>"
+            )
+        };
+        assert!(deep(&svg(&linked("", "mask='url(#m)'"))));
+        assert!(matches!(crate::import(&svg(&linked("", "mask='url(#m)'"))), Err(crate::SvgError::TooDeep(_))));
+        assert!(!deep(&svg(&linked("", ""))), "a chain of pattern hrefs is not a loop");
+        assert!(!deep(&svg(&linked("<rect width='1' height='1'/>", "mask='url(#m)'"))), "a pattern with children shows its own");
+        // A paint usvg can't read is its fallback, so it converts no pattern.
+        let unreadable = linked("", "mask='url(#m)'").replace("fill='url(#p)'", "fill='red url(#p)'");
+        assert!(!deep(&svg(&unreadable)));
         assert_eq!(urls("url(#a) url(#b j) url(#c )").collect::<Vec<_>>(), ["a", "c"]);
         // The property must match the target kind. Inline style wins over presentation.
         assert!(!deep(&svg(&ring("mask", "filter"))));
@@ -630,8 +655,11 @@ mod tests {
         let clip_use = "<g id='art' mask='url(#b)'/><clipPath id='a'><use href='#art'/></clipPath><mask id='b' mask='url(#c)'/><mask id='c' clip-path='url(#a)'/>";
         assert!(!deep(&svg(clip_use)));
         let quoted =
-            r#"<clipPath id="a)" clip-path="url('#b)')"/><clipPath id="b)" clip-path="url('#c)')"/><clipPath id="c)" clip-path="url('#a)')"/>"#;
+            r#"<clipPath id="a)" clip-path="url('#b)')"/><clipPath id="b)" clip-path="url('#c)')"/><clipPath id="c)" clip-path="url('#a)')"/><rect clip-path="url('#a)')" width="1" height="1"/>"#;
         assert!(deep(&svg(quoted)));
+        // A ring that no drawn element refers to is never converted.
+        let unused = ring("clipPath", "clip-path");
+        assert!(!deep(&svg(&unused[..unused.find("</defs>").unwrap() + 7])));
         let duplicate = format!("<g id='a'/><g id='b'/><g id='c'/>{}", ring("mask", "mask"));
         assert!(deep(&svg(&duplicate)));
         let filter = "<filter id='f'><feImage href='#art'/></filter><rect id='art' filter='url(#f)' width='1' height='1'/>";
@@ -646,6 +674,22 @@ mod tests {
         assert!(!deep(&svg(two)));
         let chain = "<defs><clipPath id='a' clip-path='url(#b)'><rect width='1' height='1'/></clipPath><clipPath id='b' clip-path='url(#c)'><rect width='1' height='1'/></clipPath><clipPath id='c'><rect width='1' height='1'/></clipPath></defs><rect clip-path='url(#a)' width='5' height='5'/>";
         assert!(!deep(&svg(chain)));
+    }
+
+    /// The cap on the loop check's work counts the edges it keeps (a clip path, mask, filter or
+    /// pattern a drawn element names), not every `url(…)` it reads: a large file that clips and
+    /// paints each of its elements is well within it.
+    #[test]
+    fn the_loop_check_is_charged_for_the_edges_it_keeps() {
+        // 55 elements: 50 rectangles that each name the one clip path and the gradient, one edge
+        // each, though 200 `url(…)`s are read for them over both contexts.
+        let defs = "<defs><clipPath id='c'><rect width='1' height='1'/></clipPath><linearGradient id='g'/></defs>";
+        let art = "<rect clip-path='url(#c)' fill='url(#g)' width='1' height='1'/>".repeat(50);
+        let text = svg(&format!("{defs}{art}"));
+        let xml = roxmltree::Document::parse(&text).unwrap();
+        let css = Styles::new(&xml);
+        assert!(!resource_loop_within(&xml, &HashMap::new(), &css, 55));
+        assert!(resource_loop_within(&xml, &HashMap::new(), &css, 54), "past the element count");
     }
 
     #[test]

@@ -8263,6 +8263,16 @@ fn deeply_nested_svg_is_refused_or_merged() {
             "<svg {SVG_NS} width=\"9\" height=\"9\"><defs>{links}<rect id=\"u3000\" width=\"1\" height=\"1\"/></defs><use href=\"#u0\"/></svg>"
         );
         assert!(open_deep("chain.svg", chain.as_bytes()).is_none());
+        // A loop of three clip paths: usvg takes out loops of one and two only, and would convert
+        // this one until its stack is gone. Refused as nested without end.
+        let ring: String = [("a", "b"), ("b", "c"), ("c", "a")]
+            .iter()
+            .map(|(me, next)| format!("<clipPath id=\"{me}\" clip-path=\"url(#{next})\"><rect width=\"1\" height=\"1\"/></clipPath>"))
+            .collect();
+        let looped =
+            format!("<svg {SVG_NS} width=\"9\" height=\"9\"><defs>{ring}</defs><rect width=\"5\" height=\"5\" clip-path=\"url(#a)\"/></svg>");
+        let e = vectorcraft_engine::cmd::fileio::load("loop.svg", looped.as_bytes()).err().expect("refused").to_string();
+        assert!(e.contains(&format!("nested more than {most} deep")), "{e}");
         // SVG images in SVG images, read on the same stack: each too deep, of a type that is read
         // as SVG too (`text/plain`), or each within the cap but not all together (#3562). What is
         // past the cap is left out.
@@ -8274,7 +8284,7 @@ fn deeply_nested_svg_is_refused_or_merged() {
         // Placed and pasted, as opened.
         let mut s = vectorcraft_engine::Session::new();
         s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
-        for svg in [nested_svg(40), nested_svg(2 * most)].iter().chain(&images) {
+        for svg in [nested_svg(40), nested_svg(2 * most), looped].iter().chain(&images) {
             let p = json!({"name": "deep.svg", "dataBase64": vectorcraft_format::base64_encode(svg.as_bytes())});
             let _ = no_panic(s.execute("file.place", &p));
             let _ = no_panic(s.execute("clipboard.importSvg", &json!({"svg": svg})));

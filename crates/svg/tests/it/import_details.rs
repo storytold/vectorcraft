@@ -877,6 +877,24 @@ fn styles_that_expand_past_the_limit_are_refused() {
     assert_eq!(art(&d).len(), 5000);
 }
 
+/// A long path that a chain of `<use>`s copies is refused before usvg builds its geometry for each
+/// copy; the same chain over a short path shows its 1,024 paths.
+#[test]
+fn path_data_that_expands_past_the_limit_is_refused() {
+    // Groups `p0` to `p10`: `p0` a path of `d`, each other two `<use>`s of the one before.
+    let chain = |d: &str| {
+        let links: String = (1..=10).map(|i| format!(r##"<g id="p{i}"><use href="#p{0}"/><use href="#p{0}"/></g>"##, i - 1)).collect();
+        svg(&format!(r##"<defs><path id="p0" d="{d}"/>{links}</defs><use href="#p10"/>"##))
+    };
+    // 1,024 copies of 300 KB: 300 MB of path data from a file of 300 KB.
+    let long = format!("M0 0{}", " l1 1".repeat(60_000));
+    let err = import_with(&chain(&long), &ImportOptions::default()).unwrap_err();
+    assert!(matches!(err, SvgError::PathDataTooLarge(256)), "{err:?}");
+    assert_eq!(err.to_string(), "the SVG's paths expand to more than 256 MB of path data");
+    let (d, _) = import_with(&chain("M0 0h1v1z"), &ImportOptions::default()).unwrap();
+    assert_eq!(art(&d).iter().filter(|n| n.children().is_none()).count(), 1024);
+}
+
 /// `err` refuses an SVG past the element limit: the most usvg reads, or fewer on a machine whose
 /// memory has room for fewer (#10165).
 fn past_the_element_limit(err: &SvgError) -> bool {
