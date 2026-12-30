@@ -188,6 +188,67 @@ fn always_export_group_as_block_reference_writes_an_insert_and_stays_through_a_p
     assert_eq!(fields(&app).bool("groupBlocks"), Some(true));
 }
 
+/// Asked for DWG by name, Export As and DXF Options open in a build that writes it, and answer the
+/// reason in one that can't, where Export As doesn't list it.
+#[test]
+fn the_export_dialogs_open_on_dwg_only_in_a_build_that_writes_it() {
+    use vectorcraft_engine::cmd::fileio;
+    let refusal = fileio::unwritten_in_this_build(fileio::format("dwg").unwrap());
+    assert_eq!(refusal.is_none(), vectorcraft_engine::dwg::DECODES);
+    for id in ["file.exportAs", "ui.dxfOptionsDialog"] {
+        let (mut app, _) = app(1);
+        assert_eq!(app.run(id, json!({"format": "dwg"})).err().map(|e| e.to_string()), refusal, "{id}");
+        let shown = kind(&app).map(|_| show(&fields(&app), "format"));
+        assert_eq!(shown, refusal.is_none().then(|| "dwg".into()), "{id} opens on DWG, or not at all");
+    }
+    // The Format menu takes DWG only where it lists it.
+    let (mut app, _) = app(1);
+    app.run("file.exportAs", json!({"format": "dxf"})).unwrap();
+    assert_eq!(try_set(&mut app, "format", json!("dwg")).is_ok(), refusal.is_none());
+}
+
+/// An export dialog asked for a format it can't use (unknown, only read, another dialog's, or not text) answers an error
+/// and doesn't open on another format. A format left out, or null in the options dialogs, takes the default.
+#[test]
+fn an_export_dialog_refuses_a_format_it_can_t_use() {
+    use vectorcraft_engine::cmd::fileio::writable_format;
+    let reason = |format: &str| writable_format(Some(format), None).expect_err(format);
+    let (mut app, _) = app(1);
+    let refused = |app: &mut VectorcraftApp, id: &str, format: serde_json::Value| {
+        let error = app.run(id, json!({"format": format})).expect_err(id).to_string();
+        assert_eq!(kind(app), None, "{id} {format} opened no dialog");
+        error
+    };
+    for id in ["file.exportAs", "ui.dxfOptionsDialog", "ui.epsOptionsDialog", "ui.hpglOptionsDialog"] {
+        for format in ["nosuch", "dwt", ".DWS", ""] {
+            assert_eq!(refused(&mut app, id, json!(format)), reason(format), "{id} {format}");
+        }
+        assert_eq!(refused(&mut app, id, json!(5)), "`format` must be a string", "{id}");
+    }
+    // Formats the build writes, which these dialogs have no choice for.
+    for (id, format, names) in [
+        ("file.exportAs", "vectorcraft", "file.saveAs"),
+        ("file.exportAs", "ai", "file.saveAs"),
+        ("ui.dxfOptionsDialog", "svg", "dxf or dwg"),
+        ("ui.epsOptionsDialog", "dxf", "eps"),
+        ("ui.hpglOptionsDialog", "eps", "hpgl"),
+    ] {
+        let error = refused(&mut app, id, json!(format));
+        assert!(error.contains(names), "{id} {format}: {error}");
+    }
+    for (id, format, opened) in [
+        ("file.exportAs", json!({}), "png"),
+        ("file.exportAs", json!({"format": ".SVG"}), "svg"),
+        ("ui.dxfOptionsDialog", json!({"format": null}), "dxf"),
+        ("ui.epsOptionsDialog", json!({"format": "eps"}), "eps"),
+        ("ui.hpglOptionsDialog", json!({"format": "plt"}), "hpgl"),
+    ] {
+        app.run(id, format.clone()).unwrap_or_else(|e| panic!("{id} {format}: {e}"));
+        assert_eq!(show(&fields(&app), "format"), opened, "{id} {format}");
+        cancel(&mut app);
+    }
+}
+
 /// DWG Options leave Binary DXF out, and exporting a DWG keeps the choice made for DXF.
 #[cfg(not(any(target_arch = "wasm32", all(target_os = "freebsd", target_arch = "aarch64"))))]
 #[test]
@@ -208,10 +269,10 @@ fn dwg_options_leave_binary_dxf_out_and_keep_its_choice() {
 fn bad_dxf_options_keep_the_dialog_open() {
     let (mut app, written) = app(1);
     app.run("ui.dxfOptionsDialog", json!({"path": "/out/a.dxf"})).unwrap();
-    set(&mut app, "scale", json!(-1));
-    assert!(try_confirm(&mut app).is_err());
-    assert_eq!(kind(&app).as_deref(), Some("dxfOptions"));
     set(&mut app, "scale", json!(1));
+    let e = try_set(&mut app, "scale", json!(-1)).unwrap_err();
+    assert!(e.contains("`scale`") && e.contains("a number from"), "{e}");
+    assert_eq!(show(&fields(&app), "scale"), "1", "a refused scale leaves the one before it");
     let e = try_set(&mut app, "dxfPreset", json!("laser")).unwrap_err();
     assert!(e.contains("dxfPreset"), "{e}");
     set(&mut app, "dxfPreset", json!("custom"));

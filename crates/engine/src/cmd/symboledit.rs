@@ -20,7 +20,7 @@ use vectorcraft_doc::symbol_overrides::SymbolOverride;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection, SymbolEdit, SymbolRegistration, TextKind, TextObject, TypeFragment};
 
 use super::brushsym::{fit_parts, natural_size, place_xf};
-use super::{EngineError, Result, Session, bad, number_or, object_param, ok, str_param};
+use super::{EngineError, Result, Session, bad, number_or, object_param, ok};
 
 /// The name of the undo step that enters symbol editing mode.
 const ENTER: &str = "Edit Symbol";
@@ -64,6 +64,7 @@ fn editing_xf(d: &Document, name: &str, xf: Affine) -> Affine {
 /// Enter symbol editing mode (`symbol.edit`).
 pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "symbol.edit";
+    let (named, artboard) = (super::recorded_text(p, "name", C)?, super::recorded_index(p, "artboard", C)?.unwrap_or(0));
     let st = s.doc()?;
     if st.doc.mask_edit.is_some() {
         return Err(bad(C, "stop editing the opacity mask first"));
@@ -71,6 +72,7 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
     if st.doc.pattern_edit.is_some() {
         return Err(bad(C, "finish editing the pattern first"));
     }
+    let view_center = super::optional_point(p, "viewCenter", C)?;
     let ids = super::ids_param(p, "ids", C)?;
     let given = object_param(p, "id", C)?.map(|i| vec![i]).or_else(|| ids.filter(|v| !v.is_empty()));
     let (name, xf, instance) = match given {
@@ -86,10 +88,10 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => {
             // Refused while an object of a dynamic instance's art is selected, unless `name` is given.
-            if str_param(p, "name").is_none() && st.selection.symbol_part.is_some() {
+            if named.is_none() && st.selection.symbol_part.is_some() {
                 return Err(super::brushsym::part_only());
             }
-            let picked = if str_param(p, "name").is_some() { vec![] } else { selected_instances(st) };
+            let picked = if named.is_some() { vec![] } else { selected_instances(st) };
             let symbols: Vec<(String, Affine)> = picked.iter().filter_map(|id| instance_of(&st.doc, *id)).collect();
             match symbols.first() {
                 Some((first, xf)) => {
@@ -100,15 +102,14 @@ pub(crate) fn enter(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 None => {
                     let d = &st.doc;
-                    let name = match str_param(p, "name") {
+                    let name = match named {
                         Some(n) if d.symbols.iter().any(|x| x.name == n) => d.base_symbol(n).to_string(),
                         Some(n) => return Err(bad(C, format!("no symbol named `{n}`"))),
                         None => super::brushsym::current_symbol(d).ok_or_else(|| EngineError::Other("the document has no symbols".into()))?,
                     };
-                    let artboard = p.get("artboard").and_then(Value::as_u64).map_or(0, super::index);
                     let center = match d.artboards.get(artboard).or(d.artboards.first()) {
                         Some(a) => a.rect.center(),
-                        None => super::point_param(p, "viewCenter").unwrap_or(Point::ZERO),
+                        None => view_center.unwrap_or(Point::ZERO),
                     };
                     let at = Point::new(number_or(p, "x", center.x, C)?, number_or(p, "y", center.y, C)?);
                     (name.clone(), place_xf(at, natural_size(d, &name), SymbolRegistration::CENTER), None)
@@ -187,10 +188,12 @@ fn spreads(art: &Node) -> bool {
 }
 
 /// Enter symbol editing for `name` inside an edit: copy its art, placed by `xf`, onto a new
-/// editing layer and select it. Returns the layer.
+/// editing layer and select it. Returns the layer. An error when the copy would hold too many copies of
+/// the opacity masks the art shares.
 fn begin(d: &mut Document, sel: &mut Selection, name: &str, xf: Affine, instance: Option<NodeId>) -> Result<NodeId> {
     let art =
         d.symbols.iter().find(|x| x.name == name).map(|x| x.art.clone()).ok_or_else(|| EngineError::Other(format!("no symbol named `{name}`")))?;
+    super::object::check_shared_masks([&*art])?;
     let group = spreads(&art);
     let parts = match art.children() {
         Some(ch) if group => ch.clone(),
@@ -342,6 +345,11 @@ impl Return {
     /// This return and the returns it holds ([`Return::outer`]), innermost first.
     pub(crate) fn chain(&self) -> impl Iterator<Item = &Return> {
         std::iter::successors(Some(self), |r| r.outer.as_deref())
+    }
+
+    /// Returns the documents held by the redo steps and the starting state of each return in the chain.
+    pub(crate) fn documents(&self) -> impl Iterator<Item = &Arc<Document>> {
+        self.chain().flat_map(|back| back.redo.iter().map(|e| &e.doc).chain(&back.before))
     }
 
     /// Lets the redo steps of the outermost return of the chain go, from link `first` on (0 is this
@@ -803,6 +811,9 @@ fn reflow_definition_threads(doc: &Document, art: &Arc<Node>) -> Option<Arc<Node
         let (fitted, fonts) = super::fileio::fit_in_edited_fonts(doc, &source, |fonts| {
             let mut runs = vectorcraft_text::thread::story(&source);
             super::fileio::name_story_fonts(&mut runs, fonts);
+            // The frames of a story with no text can differ in style, and the definition's take each one's.
+            let mut own = super::threads::empty_runs(&source);
+            super::fileio::name_story_fonts(&mut own, fonts);
             let fragment = TypeFragment {
                 runs,
                 paras: vectorcraft_text::thread::story_paras(&source, &[]),
@@ -810,7 +821,7 @@ fn reflow_definition_threads(doc: &Document, art: &Arc<Node>) -> Option<Arc<Node
             };
             ids.iter()
                 .zip(&targets)
-                .zip(super::threads::fitted_slices(&targets, &fragment, &source))
+                .zip(super::threads::with_own_runs(super::threads::fitted_slices(&targets, &fragment, &source), own))
                 .filter_map(|((id, t), (part, lead))| Some((*id, super::threads::fitted_frame(t, part, lead, t.optical_margin, t.vertical)?)))
                 .collect()
         });
@@ -1022,6 +1033,38 @@ mod tests {
         assert!(plain(&stored[0]).is_empty(), "the definition's first frame is fully wrapped");
         assert_eq!(plain(&stored[1]), story, "the second frame receives the entire story");
         assert!(!plain(doc.node(first).unwrap()).is_empty(), "the editing layer keeps its own split");
+    }
+
+    /// The frames of a story with no text give the symbol's art each their own font, not the first frame's.
+    #[test]
+    fn symbol_writeback_keeps_the_fonts_of_an_empty_storys_frames() {
+        let mut doc = Document::new(300.0, 200.0);
+        let layer = doc.add_layer(Some("Editing"));
+        let (first, second) = (doc.alloc_id(), doc.alloc_id());
+        let frame = |id, x, family: &str, style: &str| {
+            let mut t = TextObject::point(Point::new(x, 0.0), "", Default::default());
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 100.0, 40.0)) };
+            t.runs[0].style.font_family = family.into();
+            t.runs[0].style.font_style = style.into();
+            Node::new(id, NodeKind::Text(Box::new(t)))
+        };
+        let frames = |style| [frame(first, 0.0, "Source Sans 3", style), frame(second, 150.0, "Source Serif 4", style)];
+        let art = Arc::new(Node::group(doc.alloc_id(), frames("Regular").map(Arc::new).to_vec()));
+        for part in frames("Bold") {
+            doc.insert(Some(layer), usize::MAX, part).unwrap();
+        }
+        doc.text_threads.push(vec![first, second]);
+        let written = reflow_definition_threads(&doc, &art).expect("the art takes the edited style");
+        let fonts: Vec<_> = written
+            .children()
+            .unwrap()
+            .iter()
+            .map(|node| match &node.kind {
+                NodeKind::Text(t) => (t.runs.len(), t.runs[0].style.font_family.clone(), t.runs[0].style.font_style.clone()),
+                _ => panic!("text frame"),
+            })
+            .collect();
+        assert_eq!(fonts, [(1, "Source Sans 3".into(), "Bold".into()), (1, "Source Serif 4".into(), "Bold".into())]);
     }
 
     #[test]

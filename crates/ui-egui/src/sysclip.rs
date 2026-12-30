@@ -109,6 +109,18 @@ impl CopyNotes {
         Self { notes, ..Self::default() }
     }
 
+    /// Adds `note` unless it is there already.
+    fn add(&mut self, note: String) {
+        if !self.notes.contains(&note) {
+            self.notes.push(note);
+        }
+    }
+
+    /// The bytes of `made`, or none with its note added to `notes`.
+    fn bytes_or_noted(made: Result<Vec<u8>, String>, notes: &Mutex<Self>) -> Option<Vec<u8>> {
+        made.map_err(|note| notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).add(note)).ok()
+    }
+
     /// The notes so far, which leave `notes` empty.
     pub(crate) fn take(notes: &Mutex<Self>) -> Vec<String> {
         std::mem::take(&mut notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner).notes)
@@ -123,12 +135,12 @@ impl CopyNotes {
 /// except for an EMF that changes how the art looks, which [`rendered`] puts after the PNG. What
 /// the encoders say goes to `notes`.
 pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, emf: bool, notes: &Arc<Mutex<CopyNotes>>) -> Vec<CopyPart> {
-    let (private, objects) = (Arc::clone(clip), Arc::clone(clip));
+    let (private, objects) = ((Arc::clone(clip), Arc::clone(notes)), (Arc::clone(clip), Arc::clone(notes)));
     // The limit is a `u64`; where it does not fit a `usize`, no copy can reach it.
     let app_max = usize::try_from(CLIPBOARD_LIMITS.app_bytes).unwrap_or(usize::MAX);
     let mut parts = vec![
-        CopyPart::later(VECTORCRAFT_CLIP.mime, move || private.to_private_bounded(app_max)),
-        CopyPart::later(CRAFT_OBJECTS.mime, move || objects.to_objects_bundle_bounded(app_max)),
+        CopyPart::later(VECTORCRAFT_CLIP.mime, move || CopyNotes::bytes_or_noted(private.0.private_or_note(app_max), &private.1)),
+        CopyPart::later(CRAFT_OBJECTS.mime, move || CopyNotes::bytes_or_noted(objects.0.objects_bundle_or_note(app_max), &objects.1)),
     ];
     // The worker must render with the same stroke geometry used to decide
     // which formats this Copy can offer, even after a preference change.
@@ -148,9 +160,7 @@ pub(crate) fn copy_parts(clip: &Arc<InternalClipboard>, svg: bool, pdf: bool, em
             let mut said = notes.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             said.metafile_changes_look |= made.changes_look;
             for note in made.notes {
-                if !said.notes.contains(&note) {
-                    said.notes.push(note);
-                }
+                said.add(note);
             }
             made.data
         }));
@@ -1501,29 +1511,35 @@ fn unless_busy<T>(read: Result<Option<T>, ClipboardError>) -> Result<Option<T>, 
     }
 }
 
-/// The command (and its params) that loads `f` into the internal clipboard, centred on `center`.
+/// `params` with `center`, or without one when there is no view to center on: the commands then use
+/// their default, and refuse a null.
+fn centered(mut params: Value, center: Option<[f64; 2]>) -> Value {
+    if let Some(center) = center {
+        params["center"] = json!(center);
+    }
+    params
+}
+
+/// The command (and its params) that loads `f` into the internal clipboard, centered on `center`.
 pub(crate) fn import_command(f: &Flavour, center: Option<[f64; 2]>) -> (&'static str, Value) {
     let b64 = || vectorcraft_format::base64_encode(&f.data);
     if let Some(cmd) = art_command(f.mime) {
-        return (cmd, json!({ "dataBase64": b64(), "center": center }));
+        return (cmd, centered(json!({ "dataBase64": b64() }), center));
     }
-    match f.mime {
+    let (cmd, params) = match f.mime {
         TEXT => {
             let text = String::from_utf8_lossy(&f.data);
-            if looks_like_svg(&text) {
-                ("clipboard.importSvg", json!({ "svg": text, "center": center }))
-            } else {
-                ("clipboard.importText", json!({ "text": text, "center": center }))
-            }
+            if looks_like_svg(&text) { ("clipboard.importSvg", json!({ "svg": text })) } else { ("clipboard.importText", json!({ "text": text })) }
         }
-        SVG => ("clipboard.importSvg", json!({ "dataBase64": b64(), "center": center })),
-        PDF => ("clipboard.importPdf", json!({ "dataBase64": b64(), "center": center })),
-        AI => ("clipboard.importPdf", json!({ "dataBase64": b64(), "editingData": true, "center": center })),
-        DXF => ("clipboard.importCad", json!({ "dataBase64": b64(), "format": "dxf", "center": center })),
-        DWG => ("clipboard.importCad", json!({ "dataBase64": b64(), "format": "dwg", "center": center })),
-        HPGL => ("clipboard.importCad", json!({ "dataBase64": b64(), "format": "hpgl", "center": center })),
-        mime => ("clipboard.importImage", json!({ "dataBase64": b64(), "mime": mime, "center": center })),
-    }
+        SVG => ("clipboard.importSvg", json!({ "dataBase64": b64() })),
+        PDF => ("clipboard.importPdf", json!({ "dataBase64": b64() })),
+        AI => ("clipboard.importPdf", json!({ "dataBase64": b64(), "editingData": true })),
+        DXF => ("clipboard.importCad", json!({ "dataBase64": b64(), "format": "dxf" })),
+        DWG => ("clipboard.importCad", json!({ "dataBase64": b64(), "format": "dwg" })),
+        HPGL => ("clipboard.importCad", json!({ "dataBase64": b64(), "format": "hpgl" })),
+        mime => ("clipboard.importImage", json!({ "dataBase64": b64(), "mime": mime })),
+    };
+    (cmd, centered(params, center))
 }
 
 impl VectorcraftApp {
@@ -1677,8 +1693,8 @@ impl VectorcraftApp {
                 Err(e) => app.status(format!("Couldn't copy to the system clipboard: {e}")),
                 // Input injected by automation never replaces what the user copied: nothing was copied.
                 Ok(Written::Fenced) => {}
-                // The SVG's, PNG's, PDF's and EMF's notes (an image that couldn't be decoded, type in the
-                // fallback font or as outlines), unless another message has replaced the Copy or Cut's since.
+                // The formats' notes (an image that couldn't be decoded, type in the fallback font or as
+                // outlines, a format left out), unless another message has replaced the Copy or Cut's since.
                 Ok(Written::Written) => {
                     if app.clipboard_publishing.shows_status(&app.ui) {
                         show_copy_notes(app, cut, warnings);
@@ -2138,7 +2154,7 @@ impl VectorcraftApp {
                 if self.take_own_copy() {
                     return Ok(None);
                 }
-                ("clipboard.importSvg", json!({ "svg": text, "center": center }))
+                ("clipboard.importSvg", centered(json!({ "svg": text }), center))
             }
         };
         self.session.execute(cmd, &params).map_err(|e| format!("Couldn't paste from the clipboard: {e}"))?;
@@ -2179,7 +2195,7 @@ impl VectorcraftApp {
             // The paste's own warnings would replace the message that this is a picture.
             read.keep_notes_out_of_pastes();
         }
-        self.session.import_art_read(*read, &json!({ "center": center })).map_err(|e| failed(e.to_string()))?;
+        self.session.import_art_read(*read, &centered(json!({}), center)).map_err(|e| failed(e.to_string()))?;
         self.loaded_from_system();
         if picture_instead {
             self.show_picture_instead(notes);
@@ -2605,7 +2621,7 @@ impl VectorcraftApp {
     /// [`Self::adopt_flavour`] for a bitmap of type `mime` decoded off the UI thread: the image `read`
     /// replaces the internal clipboard, centered on `center`.
     pub(crate) fn adopt_image_read(&mut self, mime: &str, center: Option<[f64; 2]>, read: Result<ImageRead, String>) -> Result<(), String> {
-        let params = json!({ "mime": mime, "center": center });
+        let params = centered(json!({ "mime": mime }), center);
         read.and_then(|read| self.session.import_image_read(read, &params).map_err(|e| e.to_string()))
             .map_err(|e| format!("Couldn't paste from the clipboard: {e}"))?;
         self.loaded_from_system();

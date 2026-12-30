@@ -672,6 +672,11 @@ impl KeptInlineSizes {
         self.0.is_empty()
     }
 
+    /// Whether both hold the same allocation.
+    pub(crate) fn is_shared_with(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
     fn get(&self, name: &str) -> Option<&Arc<KeptInlineSize>> {
         self.0.get(name)
     }

@@ -325,6 +325,63 @@ fn the_drawing_mode_buttons_report_the_current_mode() {
     }
 }
 
+/// #16764: Draw Inside's button is dimmed unless one path, compound path or text is selected, while Draw Normal and
+/// Draw Behind stay on. In Draw Inside its button stays on whatever is selected, and a click on it with nothing to draw
+/// into keeps the mode without an error.
+#[test]
+fn draw_inside_is_dimmed_without_one_object_to_draw_into() {
+    const INSIDE: &str = "Draw Inside (Shift+D)";
+    let mut app = app_with(200, 200);
+    let ctx = reader();
+    app.run("window.toolbarColumns", json!({ "double": true })).unwrap();
+    let square = |app: &mut VectorcraftApp, x: u32| {
+        app.run("shape.rectangle", json!({"x": x, "y": 10, "width": 20, "height": 20})).unwrap()["id"].as_u64().unwrap()
+    };
+    let ids = [10, 40, 70, 100, 130, 160].map(|x| square(&mut app, x));
+    let text = app.run("text.create", json!({"x": 10, "y": 100, "text": "Type"})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [ids[2], ids[3]]})).unwrap();
+    let group = app.run("object.group", json!({})).unwrap()["id"].as_u64().unwrap();
+    app.run("select.set", json!({"ids": [ids[4], ids[5]]})).unwrap();
+    let compound = app.run("object.compoundPath.make", json!({})).unwrap()["id"].as_u64().unwrap();
+    let disabled =
+        |nodes: &[Node], label: &str| nodes.iter().find(|n| n.label() == Some(label)).unwrap_or_else(|| panic!("{label} is shown")).is_disabled();
+    let mut t = 0.0;
+    let cases = [
+        ("nothing", vec![], true),
+        ("one path", vec![ids[0]], false),
+        ("several paths", vec![ids[0], ids[1]], true),
+        ("one text", vec![text], false),
+        ("one group", vec![group], true),
+        ("one compound path", vec![compound], false),
+    ];
+    for (case, selected, dimmed) in cases {
+        app.run("select.set", json!({ "ids": selected })).unwrap();
+        let nodes = settled(&mut app, &ctx, t, 2000.0);
+        t += 10.0;
+        assert_eq!(disabled(&nodes, INSIDE), dimmed, "{case} selected");
+        for label in ["Draw Normal (Shift+D)", "Draw Behind (Shift+D)"] {
+            assert!(!disabled(&nodes, label), "{case} selected: {label} takes clicks");
+        }
+    }
+    // The compound path is still selected: a click starts Draw Inside in it.
+    let nodes = settled(&mut app, &ctx, t, 2000.0);
+    click(&mut app, &ctx, t + 1.0, named_rect(&nodes, INSIDE).center(), 2000.0);
+    let drawing = |app: &VectorcraftApp| (app.session.draw_mode, app.session.draw_inside.map(|id| id.0));
+    let inside = (vectorcraft_engine::DrawMode::Inside, Some(compound));
+    assert_eq!(drawing(&app), inside);
+    app.run("select.none", json!({})).unwrap();
+    let nodes = settled(&mut app, &ctx, t + 10.0, 2000.0);
+    assert!(!disabled(&nodes, INSIDE), "the current mode's button stays on");
+    let status = app.ui.status.clone();
+    click(&mut app, &ctx, t + 11.0, named_rect(&nodes, INSIDE).center(), 2000.0);
+    assert_eq!((drawing(&app), &app.ui.status), (inside, &status), "a click keeps the mode and reports nothing");
+    // With another path selected, a click on the pressed button draws into that path.
+    app.run("select.set", json!({"ids": [ids[0]]})).unwrap();
+    let nodes = settled(&mut app, &ctx, t + 20.0, 2000.0);
+    click(&mut app, &ctx, t + 21.0, named_rect(&nodes, INSIDE).center(), 2000.0);
+    assert_eq!(drawing(&app), (vectorcraft_engine::DrawMode::Inside, Some(ids[0])));
+}
+
 /// A Learn link's tool in a collapsed group of the Tools panel opens that group's flyout with the tool in it, and
 /// chooses nothing: the rail reveals the located tool.
 #[test]

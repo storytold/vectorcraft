@@ -972,6 +972,35 @@ fn instances_cut_away_leave_no_others_out() {
     assert_eq!(writer::INSTANCES_PLACED.with(std::cell::Cell::get), 3);
 }
 
+/// Whether a clipping object cuts an instance away is told by where its symbol's 9-slice guides put the
+/// art, by the box they cut before the art's effects.
+#[test]
+fn a_nine_slice_instance_is_cut_away_by_the_box_of_the_art_before_its_effects() {
+    // The instance draws from -10 to 50 across. Guides that cut the box of the larger art would put it
+    // from -20 to 60.
+    let placed = |x: f64| {
+        let mut doc = Document::new(400.0, 100.0);
+        let polygon = polygon(&mut doc, 100);
+        add_symbol(&mut doc, "Polygon", polygon);
+        let mut leaf = square(&mut doc, Rect::new(0.0, 0.0, 20.0, 20.0), Color::BLACK);
+        leaf.appearance.effects = vec![fx("path.offsetPath", serde_json::json!({"offset": 10.0}))];
+        add_symbol(&mut doc, "Leaf", leaf);
+        doc.set_symbol_nine_slice("Leaf", Some(vectorcraft_doc::SymbolNineSlice::default()));
+        // As many anchors are made as may be written before the last instance is looked at.
+        let mut members: Vec<Node> = (0..2).map(|_| isolated(&mut doc, "Polygon", 100.0)).collect();
+        let mut sliced = instance(&mut doc, "Leaf", Affine::scale_non_uniform(2.0, 1.0));
+        sliced.isolate = true;
+        members.push(sliced);
+        let members = group(&mut doc, members, false);
+        let cut = cut_by_a_group(&mut doc, &[Rect::new(x, 5.0, x + 2.0, 15.0)], members);
+        put(&mut doc, cut);
+        writer::INSTANCES_PLACED.with(|c| c.set(0));
+        with_copied_anchors(150, || export_ai_editing(&doc, &opts()).unwrap());
+        writer::INSTANCES_PLACED.with(std::cell::Cell::get)
+    };
+    assert_eq!([placed(45.0), placed(54.0)], [3, 2], "the art reaches the first square and not the second");
+}
+
 /// Brushed strokes that a clipping object cuts away whole don't use up the pieces that may be made: a
 /// stroke in plain view after 40 of them is written, and nothing is left out.
 #[test]
@@ -1092,6 +1121,46 @@ fn tiles_stop_at_the_object_limit(link: Option<vectorcraft_doc::LinkInfo>) {
         let (cut, left_out) = made(objects);
         assert!((1..=objects).contains(&cut) && left_out, "room for {objects}: {cut} tiles, left out: {left_out}");
     }
+}
+
+/// The tiles that fill a path of many points are cut to the part of it that they reach, and together
+/// they paint all of it.
+#[test]
+fn the_tiles_of_a_detailed_shape_are_cut_to_the_part_they_reach() {
+    // GUARDS: each tile was cut to the whole shape, so the time grew with its points times its tiles.
+    const POINTS: usize = 3000;
+    const RADIUS: f64 = 200.0;
+    let mut doc = Document::new(400.0, 400.0);
+    let tile = Rect::new(0.0, 0.0, 10.0, 10.0);
+    let art = Node::path(doc.alloc_id(), shapes::rectangle(tile), Appearance::basic(solid(Color::BLACK), Paint::None, 0.0));
+    doc.patterns.push(vectorcraft_doc::PatternDef {
+        tile,
+        tile_type: vectorcraft_doc::TileType::BrickByRow { offset: 0.5 },
+        ..vectorcraft_doc::PatternDef::new("Bricks", vec![Arc::new(art)])
+    });
+    // A disk with a jagged edge.
+    let at = |i: usize| {
+        let radius = if i.is_multiple_of(2) { RADIUS } else { RADIUS - 5.0 };
+        Point::new(RADIUS, RADIUS) + Vec2::from_angle(i as f64 / POINTS as f64 * std::f64::consts::TAU) * radius
+    };
+    let outline = PathData::single(SubPath::polyline(&(0..POINTS).map(at).collect::<Vec<_>>(), true));
+    let whole = outline.to_bezpath().area().abs();
+    let fill = Paint::Pattern { pattern: "Bricks".into(), xf: Affine::IDENTITY };
+    let disk = Node::path(doc.alloc_id(), outline, Appearance::basic(fill, Paint::None, 0.0));
+    put(&mut doc, disk);
+    writer::TILES_MADE.with(|c| c.set(0));
+    writer::TILE_CLIP_ANCHORS.with(|c| c.set(0));
+    let out = as_tiles(|| export_ai_editing(&doc, &opts()).unwrap());
+    let (tiles, held) = (writer::TILES_MADE.with(std::cell::Cell::get), writer::TILE_CLIP_ANCHORS.with(std::cell::Cell::get));
+    assert!(tiles > 1000, "{tiles} tiles");
+    assert!(held < tiles * POINTS / 20, "{held} points for {tiles} tiles");
+    let mut painted = 0.0;
+    crate::ai_alone(&out.program).unwrap().0.walk(|n| {
+        if let NodeKind::Path { path, .. } = &n.kind {
+            painted += path.subpaths.iter().map(|sp| PathData::single(sp.clone()).to_bezpath().area().abs()).sum::<f64>();
+        }
+    });
+    assert!((painted / whole - 1.0).abs() < 1e-3, "{painted} painted, not {whole}");
 }
 
 /// The fill and the stroke of one path too large to fit count as one path left out, so a small copy

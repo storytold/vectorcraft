@@ -15,15 +15,17 @@ use crate::reshape::is_similarity;
 /// with the gradients of its type as its meshes draw them ([`MeshPaint`]); `None` when nothing
 /// changes. A gradient fitted to type fits the type's layout, as it is drawn without the effect, and
 /// not the outlines the solid is built from. A freeform gradient, whose points spread by the size of
-/// the layout ([`type_box`]), becomes one color on type in perspective, and on the characters of type
-/// that is stretched or sheared: no box gives how far its points spread there. The distance of a
-/// contour gradient is a length of the type's own space: it scales with the characters, and on
-/// stretched or sheared ones the gradient becomes one color.
-pub(super) fn settled(n: &Node) -> Option<Node> {
+/// the layout ([`type_box`]), becomes one color on type in perspective whose solid is that of its flat
+/// art, and on the characters of type that is stretched or sheared: no box gives how far its points
+/// spread there. Type in perspective that is a `member` of the group with the effect is drawn on its
+/// plane ([`super::carried::onto_plane`]), whose outline gives that box. The distance of a contour
+/// gradient is a length of the type's own space: it scales with the characters, and on stretched or
+/// sheared ones the gradient becomes one color.
+pub(super) fn settled(n: &Node, member: bool) -> Option<Node> {
     if is_container(n) {
         let mut out = None;
         for (k, c) in n.children()?.iter().enumerate() {
-            if let Some(member) = settled(c)
+            if let Some(member) = settled(c, true)
                 && let Some(slot) = out.get_or_insert_with(|| n.clone()).children_mut().and_then(|kids| kids.get_mut(k))
             {
                 *slot = Arc::new(member);
@@ -32,15 +34,16 @@ pub(super) fn settled(n: &Node) -> Option<Node> {
         return out;
     }
     let NodeKind::Text(t) = &n.kind else { return None };
+    let on_plane = member && !crate::live::makes_solid(n);
     if !n.appearance.items.iter().any(crate::paints) {
-        return settle_characters(n, t);
+        return settle_characters(n, t, on_plane);
     }
     if !n.appearance.items.iter().any(|i| matches!(i.paint(), Paint::Gradient(_))) {
         return None;
     }
     let mut out = n.clone();
     out.appearance.pin_gradients(layout_bounds(t));
-    if n.projection().is_some() {
+    if !on_plane && n.projection().is_some() {
         out.appearance.items.iter_mut().map(AppearanceItem::paint_mut).filter(|p| is_freeform(p)).for_each(one_color);
     }
     Some(out)
@@ -85,12 +88,12 @@ fn is_freeform(paint: &Paint) -> bool {
 /// [`settled`] for type `n` (`t`) whose object has no paint of its own: the paints of its characters
 /// and of its type path. Their other gradients are placed on the layout by [`crate::outline_text`].
 /// The object keeps no fill or stroke, so an Outline Stroke before the 3D effect outlines the type
-/// as it does on the canvas.
-fn settle_characters(n: &Node, t: &TextObject) -> Option<Node> {
+/// as it does on the canvas. Are its solids those of its outlines on its plane (`on_plane`)?
+fn settle_characters(n: &Node, t: &TextObject, on_plane: bool) -> Option<Node> {
     let (projected, similar) = (n.projection().is_some(), is_similarity(t.xf));
     // Type in perspective is drawn as outlines in the document, where distances keep their length.
     let scale = if projected { 1.0 } else { t.xf.determinant().abs().sqrt() };
-    let placeless = |p: &Paint| (is_freeform(p) && (projected || !similar)) || (is_contour(p) && !projected && !similar);
+    let placeless = |p: &Paint| (is_freeform(p) && (projected && !on_plane || !similar)) || (is_contour(p) && !projected && !similar);
     let scaled = |p: &Paint| is_contour(p) && (scale - 1.0).abs() > 1e-9;
     // The type path is drawn in the document as it is, not stretched with the characters.
     let mut frame = t.type_path_paint.iter().filter(|_| projected).flat_map(|a| &a.items).map(AppearanceItem::paint);
@@ -215,8 +218,8 @@ pub(super) fn cut_from(mut piece: Node, fit: Option<Rect>, whole: Option<Arc<Nod
 pub struct MeshPaint {
     /// A gradient placed where it fits the art, or a pattern.
     pub paint: Paint,
-    /// The box of the art a gradient fits, by whose size a freeform gradient's points spread; `None`
-    /// for a pattern, and for a gradient with [`Self::traced`] art.
+    /// The box of the art a gradient fits; for a freeform gradient the box by whose size its points
+    /// spread ([`Profile::spread_box`]). `None` for a pattern, and for a gradient with [`Self::traced`] art.
     pub fit: Option<Rect>,
     /// The art whose outline the gradient follows, for a contour gradient and for one along or
     /// across a stroke: a path with one opaque fill or stroke. The solid takes the colors that this
@@ -262,13 +265,13 @@ impl MeshPaint {
             Paint::Pattern { .. } => None,
             Paint::Gradient(_) if traced.is_some() => None,
             Paint::Gradient(g) if !g.gradient.stops.is_empty() && !follows_outline(item) => {
-                let bounds = shape.gradient_box()?;
-                let fit = match item {
+                let painted = |bounds: Rect| match item {
                     AppearanceItem::Fill(_) => bounds,
                     AppearanceItem::Stroke(s) => s.paint_bounds(bounds),
                 };
+                let fit = painted(shape.gradient_box()?);
                 g.pin(fit);
-                Some(fit)
+                Some(if g.gradient.kind == GradientKind::Freeform { painted(shape.spread_box()?) } else { fit })
             }
             _ => return None,
         };

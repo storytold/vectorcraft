@@ -4,6 +4,8 @@ use super::{
     face_at, finite, fit_to_old_edge, ids_json, is_live_paint, json, lp_too_many, number_or, object_param, paint_from, po, point_param, repaint_from,
     replace_roots, root_ids, source_nodes, source_shapes, switch_or, whole_root_ids,
 };
+use vectorcraft_doc::hit::{AncestorClips, HitOptions};
+
 use crate::cmd::edit::{check_editable, check_named_editable};
 use crate::cmd::shaper::editing_layer;
 use crate::cmd::textwrap::taken_to;
@@ -15,12 +17,14 @@ fn stored_gap_options(options: GapOptions, name: Option<&str>) -> Option<Box<Gap
     (!marked || options != GapOptions::default()).then(|| Box::new(options))
 }
 
-/// The Gap Options of Live Paint groups merged into one, given bottom-most first: the bottom-most
-/// group's when its Gap Detection is on; else Gap Detection on with Small Gaps when another
-/// group's is on; else the bottom-most group's.
-fn merged_gap_options(groups: &[GapOptions]) -> GapOptions {
-    let Some(&bottom) = groups.first() else { return GapOptions::default() };
-    if !bottom.detect && groups.iter().any(|g| g.detect) { GapOptions { detect: true, size: GapSize::Small, ..bottom } } else { bottom }
+/// Refuse the point `p` when the clipping masks around the objects `roots` hide the face there of the
+/// Live Paint group made from them ([`b::made_face_shows`]), or when that takes too many pieces to find.
+fn check_made_face_shows(d: &Document, roots: &[NodeId], p: Point, view: HitOptions) -> Result<()> {
+    if b::made_face_shows(d, roots, p, view).map_err(lp_too_many)? {
+        Ok(())
+    } else {
+        Err(EngineError::Other("no Live Paint face at that point".into()))
+    }
 }
 
 /// Refuse `roots` when one of them is something Live Paint can't take ([`b::live_paint_takes`]):
@@ -274,8 +278,8 @@ fn merge_live(d: &mut Document, sel: &mut Selection, roots: &[NodeId], keep_empt
     }
     // Merge applies the Gap Options' merge rules to the groups' options, bottom-most first.
     let groups: Vec<GapOptions> = roots.iter().filter_map(|r| d.node(*r)).filter(|n| is_live_paint(n)).map(Node::gap_options).collect();
-    let options = merged_gap_options(&groups);
-    let (children, nf, ne) = if keep_empty && source_shapes(&sources).0.is_empty() {
+    let options = GapOptions::merged(&groups);
+    let (children, nf, ne) = if keep_empty && source_shapes(d, &sources).0.is_empty() {
         let mut src = Node::group(d.alloc_id(), sources);
         src.name = Some(SOURCES_NAME.into());
         src.visible = false;
@@ -582,7 +586,7 @@ fn rebuild_paths(d: &mut Document, g: NodeId) -> Result<()> {
     let old = d.node(g).cloned().ok_or(EngineError::NoNode(g))?;
     let sources = source_nodes(&old);
     let mut n = old.clone();
-    if source_shapes(&sources).0.is_empty() {
+    if source_shapes(d, &sources).0.is_empty() {
         let src = b::sources(&old).cloned().ok_or(EngineError::NoNode(g))?;
         set_parts(&mut n, vec![src], &[]);
     } else {
@@ -677,8 +681,8 @@ fn gap_options_json(o: GapOptions) -> Value {
 }
 
 /// Find gaps up to the chosen size after cutting the source paths to their masks.
-fn open_gaps(sources: &[Arc<Node>], options: GapOptions) -> Result<Vec<[Point; 2]>> {
-    let (shapes, _) = checked_source_shapes(sources)?;
+fn open_gaps(d: &Document, sources: &[Arc<Node>], options: GapOptions) -> Result<Vec<[Point; 2]>> {
+    let (shapes, _) = checked_source_shapes(d, sources)?;
     po::try_find_gaps(&shapes, options.size.points()).map_err(lp_too_many)
 }
 
@@ -687,20 +691,20 @@ fn open_gaps(sources: &[Arc<Node>], options: GapOptions) -> Result<Vec<[Point; 2
 /// only the gaps of the search that stays within its own limit ([`po::find_gaps`]): the gaps from
 /// loose ends when the search between closed paths passes its limit, the gaps between closed paths
 /// when the search from loose ends passes its limit, and none when both pass theirs.
-fn listed_gaps(group: &Node, options: GapOptions) -> (Vec<[Point; 2]>, bool) {
-    let shapes = source_shapes(&source_nodes(group)).0;
+fn listed_gaps(d: &Document, group: &Node, options: GapOptions) -> (Vec<[Point; 2]>, bool) {
+    let shapes = source_shapes(d, &source_nodes(group)).0;
     let report = po::find_gaps_with_report(&shapes, options.size.points());
     let limited = report.is_limited();
     (report.gaps, limited)
 }
 
-/// The gaps View › Show Live Paint Gaps shows on `group`: those up to its Gap Options' size wide,
+/// The gaps View › Show Live Paint Gaps shows on `group` of `d`: those up to its Gap Options' size wide,
 /// as `livePaint.info` lists them ([`listed_gaps`]). None when `group` is not a Live Paint group.
 /// When the gap search passes its work limit, the view shows the gaps `livePaint.info` lists with
 /// `gapsLimited`, and Gap Options stops with the status when it closes gaps or builds the faces
 /// with Gap Detection on.
-pub fn live_paint_gaps(group: &Node) -> Vec<[Point; 2]> {
-    if is_live_paint(group) { po::find_gaps(&source_shapes(&source_nodes(group)).0, group.gap_options().size.points()) } else { vec![] }
+pub fn live_paint_gaps(d: &Document, group: &Node) -> Vec<[Point; 2]> {
+    if is_live_paint(group) { po::find_gaps(&source_shapes(d, &source_nodes(group)).0, group.gap_options().size.points()) } else { vec![] }
 }
 
 pub(super) fn lp_gap_options(s: &mut Session, p: &Value) -> Result<Value> {
@@ -722,6 +726,7 @@ pub(super) fn lp_gap_options(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let close = switch_or(p, "closeGaps", false, C)?;
     let targets = live_targets(s, p)?;
+    check_named_editable(s, p, &targets, C)?;
     let with_params = |mut options: GapOptions| {
         options.detect = detect.unwrap_or(options.detect);
         options.size = size.unwrap_or(options.size);
@@ -741,7 +746,7 @@ pub(super) fn lp_gap_options(s: &mut Session, p: &Value) -> Result<Value> {
                 break;
             }
             // Close Gaps With Paths needs every gap, so past the work limit it stops with the status.
-            let (open, past) = if close { (open_gaps(&source_nodes(old), options)?, false) } else { listed_gaps(old, options) };
+            let (open, past) = if close { (open_gaps(d, &source_nodes(old), options)?, false) } else { listed_gaps(d, old, options) };
             if close && !open.is_empty() {
                 same = false;
                 break;
@@ -766,7 +771,7 @@ pub(super) fn lp_gap_options(s: &mut Session, p: &Value) -> Result<Value> {
             let mut added = 0;
             if close {
                 // Close Gaps With Paths adds an unpainted line across each gap to the group's paths.
-                for gap in open_gaps(&sources, options)? {
+                for gap in open_gaps(d, &sources, options)? {
                     let line = PathData::single(SubPath::polyline(&gap, false));
                     sources.push(Arc::new(Node::path(d.alloc_id(), line, Appearance::default())));
                     added += 1;
@@ -785,7 +790,7 @@ pub(super) fn lp_gap_options(s: &mut Session, p: &Value) -> Result<Value> {
             // The reply lists the gaps Info lists, with gapsLimited past the work limit. The lines
             // Close Gaps With Paths adds are searched too, so past the limit it stops with the status
             // and adds no path.
-            let (open, past) = if close { (open_gaps(&source_nodes(&n), options)?, false) } else { listed_gaps(&n, options) };
+            let (open, past) = if close { (open_gaps(d, &source_nodes(&n), options)?, false) } else { listed_gaps(d, &n, options) };
             gaps.extend(open);
             limited |= past;
             changed.put(d, *g, vec![n])?;
@@ -896,14 +901,16 @@ pub(super) fn lp_fill(s: &mut Session, p: &Value) -> Result<Value> {
     let bucket = Bucket { fill: true, paint: &paint, swatch, params: p, width: 0.0 };
     let group = object_param(p, "group", C)?;
     let roots = if group.is_none() { whole_root_ids(s, p, C)? } else { vec![] };
+    let outline = switch_or(p, "outline", false, C)?;
     // The faces the click or drag paints in Live Paint group `gid`: the visible face at the point,
-    // the faces its scope adds, and every visible face the drag crosses; → (the face at the point,
-    // the faces).
+    // the faces its scope adds, and every visible face the drag crosses, at the point and along the
+    // drag only where `masks`, the clipping masks around the group, show it; → (the face at the
+    // point, the faces).
     let isolation = s.doc()?.isolation;
-    let targets_in = |d: &Document, gid: NodeId| -> Result<(NodeId, std::collections::BTreeSet<NodeId>)> {
+    let targets_in = |d: &Document, gid: NodeId, masks: &AncestorClips| -> Result<(NodeId, std::collections::BTreeSet<NodeId>)> {
         let fid = d
             .node(gid)
-            .and_then(|n| b::visible_face_at(n, pt))
+            .and_then(|n| b::shown_face_at(n, masks, pt))
             .map(|f| f.id)
             .ok_or_else(|| EngineError::Other("no Live Paint face at that point".into()))?;
         let mut targets = std::collections::BTreeSet::from([fid]);
@@ -935,7 +942,7 @@ pub(super) fn lp_fill(s: &mut Session, p: &Value) -> Result<Value> {
                 }
             }
             let map = b::BuilderMap { regions, ..Default::default() };
-            for chunk in chunks {
+            for chunk in b::shown_stretches(masks, chunks).iter() {
                 targets.extend(map.hits_along(chunk, None).regions.iter().filter_map(|i| face_ids.get(*i).copied()));
             }
         }
@@ -954,22 +961,27 @@ pub(super) fn lp_fill(s: &mut Session, p: &Value) -> Result<Value> {
             }
             None => {
                 let live_at = |face: fn(&Node, Point) -> Option<&Arc<Node>>| {
-                    roots.iter().copied().find(|r| d.node(*r).is_some_and(|n| is_live_paint(n) && face(n, pt).is_some()))
+                    let shows = |r: NodeId| b::live_paint_masks(d, r, isolation, outline).contains(pt);
+                    roots.iter().copied().find(|r| d.node(*r).is_some_and(|n| is_live_paint(n) && face(n, pt).is_some()) && shows(*r))
                 };
                 match (live_at(b::visible_face_at), live_at(face_at)) {
                     (Some(g), _) => Some(g),
                     // At a point on a hidden face of a Live Paint group among the objects, the command returns an error
                     // and does not merge the objects.
                     (None, Some(_)) => return Err(EngineError::Other("no Live Paint face at that point".into())),
-                    (None, None) => None,
+                    // The same goes for a point that a clipping mask hides.
+                    (None, None) => {
+                        check_made_face_shows(d, &roots, pt, HitOptions { scope: isolation, outline, ..Default::default() })?;
+                        None
+                    }
                 }
             }
         }
     };
     let (g, face, count) = match live {
         Some(gid) => {
-            let (fid, mut targets) = targets_in(&s.doc()?.doc, gid)?;
             let d = &s.doc()?.doc;
+            let (fid, mut targets) = targets_in(d, gid, &b::live_paint_masks(d, gid, isolation, outline))?;
             targets.retain(|id| vectorcraft_tools::in_isolation(d, isolation, *id));
             let count = targets.len();
             // Faces that already have only the fill the bucket would leave ([`bucket_keeps`]) stay as
@@ -985,7 +997,8 @@ pub(super) fn lp_fill(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => s.edit("Live Paint Bucket", |d, sel| {
             let gid = make_live(d, sel, &roots)?.0;
-            let (fid, targets) = targets_in(d, gid)?;
+            let masks = b::live_paint_masks(d, gid, isolation, outline);
+            let (fid, targets) = targets_in(d, gid, &masks)?;
             let count = targets.len();
             let painted = bucket.painted(d, targets)?;
             set_painted(d, painted)?;
@@ -1015,10 +1028,11 @@ pub(super) fn lp_stroke_edge(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "width out of range"));
     }
     let bucket = Bucket { fill: false, paint: &paint, swatch, params: p, width };
-    let tol = number_or(p, "tolerance", 4.0, C)?.clamp(0.0, 1000.0);
+    let tol = crate::cmd::number_in(p, "tolerance", 4.0, (0.0, 1000.0), C)?;
     let scope = scope_param(p, C)?;
     let like = match_param(p, C, scope != LpScope::One, "\"connected\" or \"samePaint\"")?;
     let path = path_param(p, C, pt, scope)?;
+    let outline = switch_or(p, "outline", false, C)?;
     let through: Vec<NodeId> = match p.get("through") {
         None => vec![],
         Some(_) if scope != LpScope::Connected => return Err(bad(C, "through applies to scope \"connected\"")),
@@ -1040,17 +1054,18 @@ pub(super) fn lp_stroke_edge(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some(id) = through.iter().find(|id| !group_edges.contains(id) || !seen.insert(**id)) {
             return Err(bad(C, format!("through: {id} is not an edge of {g}, or is given twice")));
         }
-        let start = b::visible_edge_near_where(n, pt, tol, |id| vectorcraft_tools::in_isolation(d, isolation, id))
+        let masks = b::live_paint_masks(d, g, isolation, outline);
+        let (start, _) = b::shown_edge_near(n, &masks, pt, tol, |id| vectorcraft_tools::in_isolation(d, isolation, id))
             .ok_or_else(|| EngineError::Other("no Live Paint edge near that point".into()))?;
         let eid = start.id;
         let like = like.unwrap_or_else(|| b::lp_stroke_paint(start));
         let mut targets: Vec<NodeId> = match scope {
             // A drag also reaches every edge of the group that is not hidden and that its path
-            // crosses or touches.
+            // crosses or touches where the masks show the path.
             LpScope::One => std::iter::once(eid)
                 .chain(
                     path.as_deref()
-                        .map(|chunks| b::visible_edges_along(n, chunks))
+                        .map(|chunks| b::shown_edges_along(n, &masks, chunks))
                         .unwrap_or_default()
                         .into_iter()
                         .map(|e| e.id)
@@ -1283,7 +1298,7 @@ pub(super) fn lp_info(s: &mut Session, p: &Value) -> Result<Value> {
     let options = n.gap_options();
     // Gap Options opens from this query, so past the gap search's work limit it still answers, with
     // gapsLimited.
-    let (gaps, limited) = listed_gaps(n, options);
+    let (gaps, limited) = listed_gaps(d, n, options);
     Ok(json!({
         "faces": faces,
         "edges": edges,

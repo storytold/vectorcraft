@@ -22,14 +22,14 @@ use serde_json::Value;
 use serde_json::json;
 
 #[cfg(not(target_arch = "wasm32"))]
-use super::super::{ParamsPlace, check_switches, find_command, switch_or, text_param};
-use super::super::{Result, Session, bad};
+use super::super::{ParamsPlace, check_switches, find_command, switch_or};
+use super::super::{Result, Session, bad, text_param};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::EngineError;
 #[cfg(not(target_arch = "wasm32"))]
 use crate::cmd::swatchlib::{concealed_file_name, concealed_library_ids};
 #[cfg(not(target_arch = "wasm32"))]
-use crate::cmd::webexport::WebPreset;
+use crate::cmd::webexport::{COLOR_TABLE_EXT, WebPreset};
 #[cfg(not(target_arch = "wasm32"))]
 use crate::journal::{Journal, json_heap_bytes, json_member_overhead};
 #[cfg(not(target_arch = "wasm32"))]
@@ -412,10 +412,17 @@ fn writes_beside_path(id: &str) -> bool {
         || (redirects_export_file(id) && !exports_font_file(id) && id != CUT_EXPORT)
 }
 
+/// Whether `id` writes a single file for its `path`, adding an extension of its own when needed.
+#[cfg(not(target_arch = "wasm32"))]
+fn only_adds_extension(id: &str) -> bool {
+    matches!(id, COLOR_TABLE | "links.unembed")
+}
+
 /// Whether an export among `steps` can write the existing file `file` in the folder its params or its
-/// export preset give, or a save or an export beside the file at its `path`. Paired PDFs are known by
-/// name. The other steps name their files after the art of each source, so a file counts there when it has
-/// an extension the step writes and is where it puts its files.
+/// export preset give, a save or an export beside the file at its `path`, or a step at its `path` with
+/// an extension added ([`only_adds_extension`]). Paired PDFs are known by
+/// name, and a package by its folder. The other steps name their files after the art of each source, so a file
+/// counts there when it has an extension the step writes and is where it puts its files.
 #[cfg(not(target_arch = "wasm32"))]
 fn exports_write<'a>(s: &Session, steps: impl Iterator<Item = &'a Value>, file: &Path) -> bool {
     use super::{
@@ -426,7 +433,8 @@ fn exports_write<'a>(s: &Session, steps: impl Iterator<Item = &'a Value>, file: 
 
     let Some(existing) = ExistingFile::at(file) else { return false };
     let changes_presets = |id: &str| matches!(id, PRESET_SAVE | PRESET_IMPORT);
-    let commands = commands_of(steps, |id| exports_folder(id) || writes_beside_path(id) || changes_presets(id));
+    let writes = |id: &str| exports_folder(id) || writes_beside_path(id) || only_adds_extension(id) || id == PACKAGE;
+    let commands = commands_of(steps, |id| writes(id) || changes_presets(id));
     let (changes, exports): (Vec<_>, Vec<_>) = commands.into_iter().partition(|(id, _)| changes_presets(id));
     exports.into_iter().any(|(id, params)| match id {
         paired_pdf::CMD => paired_pdf::files(params).is_ok_and(|files| files.iter().any(|f| same_file(file, f))),
@@ -434,6 +442,8 @@ fn exports_write<'a>(s: &Session, steps: impl Iterator<Item = &'a Value>, file: 
         // Each source adds the settings it remembers, so any format and any folder layout counts.
         "assets.export" => existing.is_written(params, 1..=3, &writes_extension),
         "document.exportForScreens" => existing.is_written_for_screens(s, params, &changes),
+        PACKAGE => existing.is_in_package(params),
+        id if only_adds_extension(id) => existing.is_path_with_extension(id, params),
         _ => existing.is_beside_path(params),
     })
 }
@@ -474,10 +484,13 @@ impl ExistingFile {
         use super::screens;
 
         let Some(possible) = screens::with_changed_presets(s, params, changes) else {
-            // An imported preset can give any format, any folder layout and, when the step names none, any folder.
+            // An imported preset can give any format, any folder layout and, when the step has no `folder`, any
+            // folder. A `folder` of the step wins over the preset's, also one that names none: no file is written then.
+            if params.get("folder").is_some() {
+                return self.is_written(params, 1..=3, &screens::writes_extension);
+            }
             let zip = params["zip"] == true;
-            let format = |ext: &str| if zip { ext == "zip" } else { screens::writes_extension(ext) };
-            return self.is_in(path_param(params, "folder").as_deref(), &(1..=3), &format);
+            return self.is_in(None, &(1..=3), &|ext| if zip { ext == "zip" } else { screens::writes_extension(ext) });
         };
         possible.iter().any(|params| {
             let (Ok(rows), Ok(depth)) = (screens::row_extensions(s, params), screens::folder_depth(params)) else { return false };
@@ -486,17 +499,80 @@ impl ExistingFile {
     }
 
     /// Whether the file is one that a save or an export with the `path` of `params` can write beside it, or
-    /// in a folder there as a page's images are ([`writes_beside_path`]). A path without an extension gets
-    /// one as the step runs, so a file with the name of the path and any extension counts too.
+    /// in a folder there as a page's images are ([`writes_beside_path`]), or has the name of that
+    /// `path` with an extension added or an artboard's name ([`Self::is_named_after`]).
     fn is_beside_path(&self, params: &Value) -> bool {
         let Some(path) = path_param(params, "path") else { return false };
-        let with_extension = |name: &PathBuf| {
+        let template = |ext: &str| super::format(ext).is_some_and(|f| f.id == "template");
+        let written = |ext: &str| super::screens::writes_at_path(ext) || template(ext) || matches!(ext, "html" | "map");
+        self.names.iter().any(|name| {
             let ext = name.extension().map(|ext| ext.to_string_lossy()).unwrap_or_default();
             same_file(name, Path::new(&format!("{}.{ext}", path.to_string_lossy())))
+        }) || path.parent().is_some_and(|folder| self.is_in(Some(folder), &(1..=2), &written))
+            || self.is_named_after(&path)
+    }
+
+    /// Whether the file is in the folder of `path`, with its extension and its name, then `-` or `_` and more. The
+    /// artboard files of an export to `path` are named so, whatever extension that is.
+    fn is_named_after(&self, path: &Path) -> bool {
+        let lower = |text: &std::ffi::OsStr| text.to_string_lossy().to_lowercase();
+        let parts = |file: &Path| Some((lower(file.file_stem()?), file.extension().map(lower)));
+        let (Some((stem, ext)), Some(folder)) = (parts(path), path.parent()) else { return false };
+        let follows = |name: &Path| {
+            parts(name).is_some_and(|(name, of)| of == ext && name.strip_prefix(&stem).is_some_and(|rest| rest.starts_with(['-', '_'])))
         };
-        let template = |ext: &str| super::format(ext).is_some_and(|f| f.id == "template");
-        let written = |ext: &str| super::screens::writes_extension(ext) || template(ext) || matches!(ext, "html" | "map");
-        self.names.iter().any(with_extension) || path.parent().is_some_and(|folder| self.is_in(Some(folder), &(1..=2), &written))
+        self.names.iter().any(|name| follows(name) && is_in_folder(name, folder, &(1..=1)))
+    }
+
+    /// Whether the file is in a package that a `file.package` step with `params` can write: in the folder with its
+    /// `name`, else in any `<document> Folder`, or in the `Links` or `Fonts` folder there.
+    fn is_in_package(&self, params: &Value) -> bool {
+        let Some(folder) = params["folder"].as_str() else { return false };
+        if crate::cmd::package::check_name(params).is_err() {
+            return false;
+        }
+        // An empty `folder` is the working directory, as for the step.
+        let folder = PathBuf::from(super::absolute_path(if folder.is_empty() { "." } else { folder }));
+        let packages: Vec<PathBuf> = match params["name"].as_str() {
+            Some(name) => vec![folder.join(name)],
+            None => {
+                // The packages of a folder that can't be looked through are not known, and one may link to the file.
+                if crate::file_access::check_read(&folder.to_string_lossy()).is_err() {
+                    return true;
+                }
+                let entries = match std::fs::read_dir(&folder) {
+                    Ok(entries) => entries,
+                    // No folder there, so no package in it.
+                    Err(e) => return !matches!(e.kind(), std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory),
+                };
+                let mut packages = Vec::new();
+                for entry in entries {
+                    let Ok(entry) = entry else { return true };
+                    let name = entry.file_name();
+                    if name.to_string_lossy().to_lowercase().ends_with(" folder") {
+                        packages.push(folder.join(name));
+                    }
+                }
+                packages
+            }
+        };
+        let holds = |dir: &Path| self.is_in(Some(dir), &(1..=1), &|_| true);
+        packages.iter().any(|package| holds(package) || holds(&package.join("Links")) || holds(&package.join("Fonts")))
+    }
+
+    /// Whether the file is at the `path` of `params` with an extension the command can add, including
+    /// when that path is a link to the file. The path as given is checked separately by the batch.
+    fn is_path_with_extension(&self, id: &str, params: &Value) -> bool {
+        let Some(path) = params["path"].as_str().filter(|path| !path.trim().is_empty()) else { return false };
+        let is_file = |ext| {
+            let added = super::absolute_path(&format!("{path}.{ext}"));
+            self.names.iter().any(|name| same_file(name, Path::new(&added)))
+        };
+        match id {
+            COLOR_TABLE => Path::new(path).extension().is_none() && is_file(COLOR_TABLE_EXT),
+            "links.unembed" => super::extension(path).is_empty() && crate::cmd::links::stored_extensions().any(is_file),
+            _ => false,
+        }
     }
 }
 
@@ -726,16 +802,25 @@ const ONE_FILE_WARNING: &str = "each data set saves over the same file, which ke
 /// Save for Web, whose settings give the file its extension.
 const WEB_EXPORT: &str = "document.exportForWeb";
 
+/// Save Color Table of Save for Web.
+const COLOR_TABLE: &str = "document.exportForWeb.saveColorTable";
+
 /// Export Cut File, whose machine or language gives the file its extension.
 const CUT_EXPORT: &str = "cut.export";
+
+/// Package, which names its folder after the document unless it is given a name.
+const PACKAGE: &str = "file.package";
 
 /// Whether an `action.batch` with params `p` plays on data sets of the open document in `s` and
 /// writes each data set to the same file. Save and Close saves the open document over its own file
 /// after every data set, unless a Save step that Override Save points into `destinationFolder`
-/// first makes each data set's file the document's own. A step that the batch does not point into `destinationFolder` writes the
+/// first makes each data set's file the document's own and no step can switch to another document
+/// ([`saves_move_to_each_file`]). A step that the batch does not point into `destinationFolder` writes the
 /// same file every time when it writes one: a Save, Save As, Save a Copy, Save as Template, Export,
 /// Export Selection, Export Font, Export Font Features, Export Font Collection, Export Font Specimen, PDF, EPS, DXF, Save for Web, Save for Office
-/// Documents, Export Cut File, Export CSS or Print step that gives a `path` (Print with `maxPages: 0` only counts pages);
+/// Documents, Export Cut File, Export CSS, Save Color Table, Unembed or Print step that gives a `path` (Print with `maxPages: 0` only counts pages);
+/// a Compare with Image step that gives a `diffPath`; a Package step that gives a `folder` (even an empty string),
+/// unless it uses the document's name and a Save step before it gives each data set its own document file in the same way;
 /// a Save step without a `path` when the document has a file of its own (saved, and not converted from an older version or restored by
 /// Data Recovery) and the step gives no `format` or
 /// the document's own; a Save step that puts the document back into the library graphic or text item it
@@ -751,13 +836,14 @@ pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
     let redirected = |key: &str| folder && p.get(key).and_then(Value::as_bool).unwrap_or(true);
     let (save, export) = (redirected("overrideSave"), redirected("overrideExport"));
     let steps = p.get("commands").and_then(Value::as_array).map_or(&[][..], Vec::as_slice);
-    if p.get("destination").and_then(Value::as_str) == Some("saveAndClose") && !saves_move_to_each_file(steps, save) {
+    let closes = matches!(text_param(p, "destination", "action.batch"), Ok(Some("saveAndClose")));
+    if closes && !saves_move_to_each_file(steps, steps.len(), save) {
         return true;
     }
     // The format of the open document's own file, which a Save step without a `path` writes.
     let own_format = s.active().filter(|st| st.path.is_some() && !st.converted && !st.recovered).map(|st| st.format);
     let names = |v: Option<&Value>| v.and_then(Value::as_str).is_some_and(|s| !s.is_empty());
-    steps.iter().any(|c| {
+    steps.iter().enumerate().any(|(at, c)| {
         let params = c.get("params").cloned().unwrap_or_else(|| Value::Object(Default::default()));
         let path = names(params.get("path"));
         let own_file = || match params.get("format").and_then(Value::as_str).filter(|f| !f.is_empty()) {
@@ -770,8 +856,12 @@ pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
             "file.saveCopy" | "file.saveAsTemplate" => path,
             id if redirects_export_file(id) => !export && path,
             // The batch does not point these into `destinationFolder`: pictures that a style sheet
-            // refers to are named after the objects, and a print is no export.
-            "css.export" => path,
+            // refers to are named after the objects, a color table goes with an image, an unembedded image
+            // is linked at its path, and a print is no export.
+            "css.export" | COLOR_TABLE | "links.unembed" => path,
+            // The picture of the differences from the image at `path`.
+            "document.compare" => names(params.get("diffPath")),
+            PACKAGE => package_overwrites_one_file(&params, steps, at, save),
             "file.print" => path && params.get("maxPages").and_then(Value::as_u64) != Some(0),
             // Override Export gives a folder export a folder for each data set; otherwise its `folder` stays.
             "document.exportForScreens" => !export && super::screens::with_preset(s, &params).is_ok_and(|p| names(p.get("folder"))),
@@ -780,6 +870,15 @@ pub fn batch_overwrites_one_file(s: &Session, p: &Value) -> bool {
             _ => false,
         }
     })
+}
+
+/// Whether the Package step with `params` at the index `at` of `steps` writes the same folder on disk for each data set:
+/// its name is fixed, or no save before it gives the document another file name (`save`: Override Save applies). After a
+/// save that comes later, the document still has the last data set's file name when the next one is packaged. A step
+/// whose `folder` or `name` the command refuses writes nothing.
+fn package_overwrites_one_file(params: &Value, steps: &[Value], at: usize, save: bool) -> bool {
+    let (Ok(Some(_)), Ok(name)) = (text_param(params, "folder", PACKAGE), text_param(params, "name", PACKAGE)) else { return false };
+    super::super::package::check_name(params).is_ok() && (name.is_some() || !saves_move_to_each_file(steps, at, save))
 }
 
 /// Is `id` an export that writes a file at its `path`, which Override Export points into the
@@ -809,11 +908,14 @@ fn exports_font_file(id: &str) -> bool {
     matches!(id, "document.exportFont" | "document.exportFontFeatures" | "document.exportFontCollection" | crate::font_specimen::COMMAND)
 }
 
-/// Whether `steps` hold a Save, Save As or `document.save` step that Override Save points at each
-/// data set's own file in the destination folder (`redirected`). Such a step makes that file the
-/// document's own, so Save and Close then saves each data set to its own file.
-fn saves_move_to_each_file(steps: &[Value], redirected: bool) -> bool {
-    redirected && steps.iter().any(|c| retargeting_save(c, true))
+/// Whether the first `before` of `steps` hold a Save, Save As or `document.save` step that Override
+/// Save points at each data set's own file in the destination folder (`redirected`). Such a step makes
+/// that file the document's own, so what comes after it, as Save and Close does, uses each data set's own
+/// file. Not when any of `steps` can make another document the active one: the save may then be that
+/// document's, also for the next data set. The batch skips `document.open` steps.
+fn saves_move_to_each_file(steps: &[Value], before: usize, redirected: bool) -> bool {
+    let switches = |c: &Value| c["command"].as_str().is_some_and(|id| id != "document.open" && crate::action_art::changes_document(id));
+    redirected && steps.iter().take(before).any(|c| retargeting_save(c, true)) && !steps.iter().any(switches)
 }
 
 /// Whether step `c` is a Save, Save As or `document.save` that writes a file (its own `path`, or one
@@ -1207,22 +1309,27 @@ fn batch_datasets(s: &mut Session, cmd: &str, run: &Run<'_>, log: Option<&ErrorL
 }
 
 /// Whether `a` and `b` name the same directory entry: the same name listed in the same folder
-/// ([`listed_entry`]). A file whose name differs from the other's only in case is another file on
+/// ([`listed_name`]). A file whose name differs from the other's only in case is another file on
 /// a case-sensitive file system, and a link to a file, hard or symbolic, is an entry of its own;
 /// two spellings of one name on a case-insensitive volume are the same entry.
 #[cfg(not(target_arch = "wasm32"))]
 fn same_entry(a: &std::path::Path, b: &std::path::Path) -> bool {
-    listed_entry(a).is_some_and(|a| listed_entry(b) == Some(a))
+    let (Some((dir, a)), Some((other, b))) = (named_entry(a), named_entry(b)) else { return false };
+    if dir != other {
+        return false;
+    }
+    // One name needs no listing, which the folder's permissions may refuse.
+    if a == b {
+        return dir.join(a).symlink_metadata().is_ok();
+    }
+    listed_name(&dir, a).is_some_and(|a| listed_name(&dir, b) == Some(a))
 }
 
-/// The folder that holds `path`, with its links followed, and the name that folder lists for the
-/// entry `path` names ([`listed_name`]); none when there is no such entry.
+/// The folder that holds `path`, with its links followed, and the name `path` gives in it.
 #[cfg(not(target_arch = "wasm32"))]
-fn listed_entry(path: &std::path::Path) -> Option<(std::path::PathBuf, std::ffi::OsString)> {
+fn named_entry(path: &std::path::Path) -> Option<(std::path::PathBuf, &std::ffi::OsStr)> {
     let dir = path.parent().filter(|dir| !dir.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
-    let dir = std::fs::canonicalize(dir).ok()?;
-    let name = listed_name(&dir, path.file_name()?)?;
-    Some((dir, name))
+    Some((std::fs::canonicalize(dir).ok()?, path.file_name()?))
 }
 
 /// The name the folder `dir` lists for the entry `name` names in it: `name` itself when the folder
@@ -1299,13 +1406,14 @@ impl KeptFiles {
             let dir = std::fs::canonicalize(dir).ok().map(crate::cmd::findfiles::plain);
             let Some(dir) = dir.filter(|dir| dir.starts_with(&self.folder)) else { continue };
             let key = dir.join(name);
+            // `own_target` has its links followed and `path` may not, so they are compared as entries.
+            let names = |file: &std::path::Path| file == target.as_path() || same_entry(&key, file);
             // A folder there, or a link to one, is not replaced: a write into it is checked on its own.
             match target.symlink_metadata() {
                 Err(_) => new.push(key),
                 Ok(meta) if meta.is_dir() || self.wrote(&key) => {}
                 Ok(meta) if meta.is_symlink() && std::fs::metadata(target).is_ok_and(|m| m.is_dir()) => {}
-                Ok(_) if own.is_some_and(|own| own == target.as_path() || same_entry(&key, own)) => {}
-                Ok(_) if own_target == Some(target.as_path()) => {}
+                Ok(_) if own.is_some_and(names) || own_target.is_some_and(names) => {}
                 Ok(_) => {
                     return Err(format!("{} was in the destination folder before the batch, which does not replace it", name.to_string_lossy()));
                 }
@@ -2776,6 +2884,13 @@ mod tests {
         let (plan, page) = (at("document.exportDxf", "Plan.dxf"), at("document.exportForWeb", "Page.png"));
         let (copy, font) = (at("file.saveCopy", "Copy.svg"), at("document.exportFont", "Face.otf"));
         let (printed, template) = (at("file.print", "Proof.pdf"), at("file.saveAsTemplate", "Card"));
+        let (image, other) = (at("document.export", "Image.jpeg"), at("document.export", "Image.out"));
+        for dir in ["Card Folder/Links", "Card Folder/2x", "Final/Links", "2x/Notes Folder"] {
+            std::fs::create_dir_all(out.join(dir)).unwrap();
+        }
+        let package = |params: Value| json!({"command": "file.package", "params": params});
+        let (packed, final_pack) = (package(json!({"folder": folder})), package(json!({"folder": folder, "name": "Final"})));
+        let (misnamed, returned) = (package(json!({"folder": folder, "name": "a/b"})), package(json!({"name": "Final"})));
         let cases: &[(&Value, &str, bool)] = &[
             (&pdfs, "Panel_print.pdf", true),
             (&pdfs, "Panel-knife.pdf", true),
@@ -2830,6 +2945,41 @@ mod tests {
             (&template, "Card-2.vctemplate", true),
             (&template, "Card.txt", true),
             (&template, "Cards.txt", false),
+            // A color table and an unembedded image get theirs too, and are the only files of their steps.
+            (&at(COLOR_TABLE, "Palette"), "Palette.act", true),
+            (&at(COLOR_TABLE, "Palette"), "Palette.txt", false),
+            (&at(COLOR_TABLE, "Palette"), "Palette-2.png", false),
+            (&at("links.unembed", "Photo"), "Photo.png", true),
+            (&at("links.unembed", "Photo"), "Photo-2.png", false),
+            // A file at a path keeps any extension of its format, and artboard files keep one of no format too.
+            (&image, "Image-Front.jpeg", true),
+            (&image, "a1b2.JPEG", true),
+            (&image, "a1b2.tiff", true),
+            (&image, "a1b2.epsf", true),
+            (&image, "a1b2.vda", true),
+            (&image, "a1b2.pict", true),
+            (&image, "a1b2.hgl", true),
+            (&image, "a1b2.dws", false),
+            (&image, "errors.txt", false),
+            (&other, "Image-Front.out", true),
+            (&other, "Image_Front.OUT", true),
+            (&other, "ImageNotes.out", false),
+            (&other, "a1b2.out", false),
+            (&other, "2x/Image-Front.out", false),
+            // Export for Screens and Export Assets name their files with the first extension.
+            (&assets, "Logo.jpeg", false),
+            // A package has the document's name or its own, with the links and fonts in folders there.
+            (&packed, "Card Folder/Card.vectorcraft", true),
+            (&packed, "Card Folder/Links/a1b2.raw", true),
+            (&packed, "2x/a1b2.png", false),
+            (&packed, "Card.vectorcraft", false),
+            (&packed, "Card Folder/2x/a1b2.png", false),
+            (&packed, "2x/Notes Folder/errors.txt", false),
+            (&final_pack, "Final/Links/a1b2.png", true),
+            (&final_pack, "Final/Card Report.txt", true),
+            (&final_pack, "Card Folder/Card.vectorcraft", false),
+            (&misnamed, "Card Folder/Card.vectorcraft", false),
+            (&returned, "Final/Card Report.txt", false),
         ];
         for &(step, name, written) in cases {
             let file = out.join(name);
@@ -2838,6 +2988,38 @@ mod tests {
             assert_eq!(exports_write(&s, std::iter::once(step), &file), written, "{name}: {step}");
             std::fs::remove_file(&file).unwrap();
         }
+        // A folder that automation may write but not read is not looked through, so the step may write any file. The
+        // package that a step names is known.
+        let write_only = crate::file_access::AutomationRoots::new(&[], &[out.as_path()]).unwrap();
+        for (step, name, written) in [
+            (&packed, "Card Folder/Links/a1b2.raw", true),
+            (&packed, "errors.txt", true),
+            (&final_pack, "Final/Links/a1b2.png", true),
+            (&final_pack, "errors.txt", false),
+        ] {
+            let file = out.join(name);
+            std::fs::write(&file, "kept").unwrap();
+            let found = crate::file_access::confine(write_only.as_ref(), || exports_write(&s, std::iter::once(step), &file));
+            assert_eq!(found, written, "{name}: {step}");
+            std::fs::remove_file(&file).unwrap();
+        }
+        // A package folder that is not there yet holds no package.
+        let notes = out.join("errors.txt");
+        std::fs::write(&notes, "kept").unwrap();
+        let later = package(json!({"folder": out.join("later").to_string_lossy()}));
+        assert!(!exports_write(&s, std::iter::once(&later), &notes));
+        // The system can refuse to list a folder too. A user that no permission stops lists it all the same.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+
+            std::fs::set_permissions(out.as_path(), std::fs::Permissions::from_mode(0o300)).unwrap();
+            let listed = std::fs::read_dir(out.as_path()).is_ok();
+            let found = exports_write(&s, std::iter::once(&packed), &notes);
+            std::fs::set_permissions(out.as_path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+            assert_eq!(found, !listed);
+        }
+        std::fs::remove_file(&notes).unwrap();
         // The export writes through a subfolder that is a link, and a link to a file it writes is that file.
         #[cfg(unix)]
         {
@@ -2847,7 +3029,20 @@ mod tests {
             std::fs::write(&inside, "kept").unwrap();
             std::fs::write(out.join("Logo.png"), "kept").unwrap();
             std::os::unix::fs::symlink(out.join("Logo.png"), &alias).unwrap();
-            for (step, file) in [(&rows, inside), (&screens, alias)] {
+            let notes = out.join("notes.txt");
+            std::fs::write(&notes, "kept").unwrap();
+            std::os::unix::fs::symlink(&notes, out.join("Palette.act")).unwrap();
+            // A package writes through its Links folder too.
+            let shared = elsewhere.join("a1b2.raw");
+            std::fs::write(&shared, "kept").unwrap();
+            for dir in ["Linked Folder", "Linked"] {
+                std::fs::create_dir(out.join(dir)).unwrap();
+                std::os::unix::fs::symlink(elsewhere.as_path(), out.join(dir).join("Links")).unwrap();
+            }
+            let linked = package(json!({"folder": folder, "name": "Linked"}));
+            for (step, file) in
+                [(&rows, inside), (&screens, alias), (&at(COLOR_TABLE, "Palette"), notes), (&packed, shared.clone()), (&linked, shared)]
+            {
                 assert!(exports_write(&s, std::iter::once(step), &file), "{}", file.display());
             }
         }
@@ -2869,6 +3064,17 @@ mod tests {
         p["destinationFolder"] = json!(dest.to_string_lossy());
         let reply = s.execute("action.batch", &p).unwrap();
         assert_eq!((&reply["failed"], &reply["errorLogPath"]), (&json!(1), &json!(print.to_string_lossy())), "{reply}");
+
+        let swatches = out.join("Swatches.act");
+        std::fs::write(&swatches, "kept").unwrap();
+        let mut p = failing_batch(&sources, &swatches, true);
+        p["commands"] = json!([at(COLOR_TABLE, "Swatches")]);
+        for source in ["folder", "datasets"] {
+            p["source"] = json!(source);
+            let e = s.execute("action.batch", &p).unwrap_err().to_string();
+            assert!(e.contains("names a file a step of the action uses"), "{source}: {e}");
+            assert_eq!(std::fs::read(&swatches).unwrap(), b"kept", "{source}");
+        }
     }
 
     /// A log is not written over a file that an export writes with a preset that a step of the batch saves
@@ -2886,6 +3092,8 @@ mod tests {
         let export = |name| json!({"command": "document.exportForScreens", "params": {"exportPreset": name}});
         let here = json!({"command": "document.exportForScreens", "params": {"exportPreset": "New", "folder": out.join("png").to_string_lossy()}});
         let zipped = json!({"command": "document.exportForScreens", "params": {"exportPreset": "New", "zip": true}});
+        let zipped_to =
+            |folder: Value| json!({"command": "document.exportForScreens", "params": {"exportPreset": "New", "zip": true, "folder": folder}});
         let cases: &[(&[Value], &str, bool)] = &[
             (&[export("New")], "Logo.png", false),
             (&[save("New", "png"), export("New")], "Logo.png", true),
@@ -2903,6 +3111,11 @@ mod tests {
             (&[import.clone(), here], "Logo.pdf", false),
             (&[import.clone(), zipped.clone()], "Logo.zip", true),
             (&[import.clone(), zipped], "Logo.pdf", false),
+            // The ZIP goes into the folder itself, and an empty or null folder of the step brings the data back.
+            (&[import.clone(), zipped_to(json!(folder))], "Logo.zip", true),
+            (&[import.clone(), zipped_to(json!(folder))], "png/Logo.zip", false),
+            (&[import.clone(), zipped_to(json!(""))], "Logo.zip", false),
+            (&[import.clone(), zipped_to(Value::Null)], "Logo.zip", false),
             // No step changes a built-in preset.
             (&[import, export("Print-Ready PDF")], "Logo.png", false),
         ];
@@ -4022,6 +4235,81 @@ mod tests {
         batch_export_after_link_write(&mut s, &dest, &target);
         assert!(std::fs::symlink_metadata(&alias).unwrap().file_type().is_symlink());
         assert_eq!(file_names(&dest), ["Alpha-2-A.svg", "Alpha-2-C.svg", "Alpha-A.svg", "proof.svg"]);
+    }
+
+    /// A step may write the file the document's own link leads to when the destination folder is
+    /// given through a link as well.
+    #[cfg(unix)]
+    #[test]
+    fn batch_replaces_the_target_of_its_own_link_in_a_folder_behind_a_link() {
+        let base = vectorcraft_testkit::TempDir::new("batch-linked-folder");
+        std::fs::create_dir(base.join("real")).unwrap();
+        let dest = base.join("linked");
+        std::os::unix::fs::symlink(base.join("real"), &dest).unwrap();
+        let alias = dest.join("Alpha-A.svg");
+        let target = dest.join("proof.svg");
+        let mut s = batch_document_with_link(&alias, &target);
+        batch_export_after_link_write(&mut s, &dest, &target);
+        assert!(std::fs::symlink_metadata(&alias).unwrap().file_type().is_symlink());
+        assert_eq!(file_names(&dest), ["Alpha-2-A.svg", "Alpha-2-C.svg", "Alpha-A.svg", "proof.svg"]);
+    }
+
+    /// In a destination folder given through a link, a pass may replace the file its own link leads
+    /// to, and neither another link to that file, symbolic or hard, nor another file. The same holds
+    /// in a folder that may be written but not listed.
+    #[cfg(unix)]
+    #[test]
+    fn kept_files_in_a_folder_behind_a_link_allow_only_the_own_file() {
+        let base = vectorcraft_testkit::TempDir::new("batch-linked-folder-kept");
+        std::fs::create_dir(base.join("real")).unwrap();
+        let dest = base.join("linked");
+        std::os::unix::fs::symlink(base.join("real"), &dest).unwrap();
+        for name in ["proof.svg", "other.svg"] {
+            std::fs::write(dest.join(name), b"old").unwrap();
+        }
+        for name in ["own.svg", "second.svg"] {
+            std::os::unix::fs::symlink(dest.join("proof.svg"), dest.join(name)).unwrap();
+        }
+        std::fs::hard_link(dest.join("proof.svg"), dest.join("hard.svg")).unwrap();
+        let own = dest.join("own.svg");
+        let kept = std::rc::Rc::new(KeptFiles::of(dest.to_str()).unwrap());
+        let guard = KeptFiles::guard(&kept, own.to_str());
+        let checks = || {
+            [dest.clone(), base.join("real")]
+                .map(|folder| ["own.svg", "proof.svg", "second.svg", "hard.svg", "other.svg"].map(|name| guard(&folder.join(name)).is_ok()))
+        };
+        let listed = checks();
+        let mode = |mode| std::fs::set_permissions(base.join("real"), std::os::unix::fs::PermissionsExt::from_mode(mode)).unwrap();
+        mode(0o300);
+        let unlisted = checks();
+        mode(0o700);
+        assert_eq!(listed, [[true, true, false, false, false]; 2]);
+        assert_eq!(unlisted, listed);
+    }
+
+    /// One name in one folder is the same entry only while the folder has it; a link that leads
+    /// nowhere is an entry.
+    #[cfg(unix)]
+    #[test]
+    fn same_entry_needs_an_entry() {
+        let dir = vectorcraft_testkit::TempDir::new("batch-same-entry");
+        std::os::unix::fs::symlink(dir.join("missing"), dir.join("dangling")).unwrap();
+        let same = |name: &str| same_entry(&dir.join(name), &dir.join(name));
+        assert_eq!(["missing", "dangling"].map(same), [false, true]);
+    }
+
+    /// The file the document's link leads to may be replaced when its real path is spelled
+    /// differently from the path written, as with the `\\?\` that following links adds on Windows.
+    #[test]
+    fn kept_files_allow_the_own_target_by_its_real_path() {
+        let dest = vectorcraft_testkit::TempDir::new("batch-own-real-path");
+        for name in ["proof.svg", "other.svg"] {
+            std::fs::write(dest.join(name), b"old").unwrap();
+        }
+        let kept = KeptFiles::of(dest.to_str()).unwrap();
+        let own_target = std::fs::canonicalize(dest.join("proof.svg")).unwrap();
+        let allowed = |name: &str| kept.check(&dest.join(name), None, Some(&own_target)).is_ok();
+        assert_eq!(["proof.svg", "other.svg"].map(allowed), [true, false]);
     }
 
     /// A redirected export skips a link whose target in a subfolder received a checked write.

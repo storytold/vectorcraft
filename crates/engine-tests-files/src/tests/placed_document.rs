@@ -872,6 +872,75 @@ fn placed_art_keeps_the_look_of_its_layer() {
     }
 }
 
+/// A gradient mesh in the CMYK tints of an ink is still that mesh in the saved editing data beside a file
+/// that defines the ink in RGB, whichever of the two is placed first, also when the other file has the ink
+/// in the tints of a gradient alone. Those keep their RGB tints.
+#[test]
+fn a_placed_rgb_ink_leaves_a_mesh_in_its_cmyk_tints_editable() {
+    use vectorcraft_color::{Gradient, GradientKind, GradientPaint, GradientStop};
+    use vectorcraft_doc::{GradientMesh, MeshPoint};
+    let dir = Folder::new("placed-rgb-ink-beside-mesh");
+    let (ink, rgb) = (Color::cmyk(1.0, 0.7, 0.0, 0.1), Color::rgb(0.0, 0.25, 0.75));
+    let file = |name: &str, source: Option<Color>, art: &dyn Fn(&Document) -> Node| {
+        let mut d = Document::new_with_mode(200.0, 200.0, vectorcraft_doc::ColorMode::Cmyk);
+        d.swatches.push(vectorcraft_color::Swatch { name: "Quay Ink".into(), paint: Paint::solid(ink), global: true, spot: true });
+        assert!(source.is_none_or(|rgb| d.set_tint_source("Quay Ink", rgb)));
+        let mut n = art(&d);
+        n.id = d.alloc_id();
+        d.insert(d.default_layer(), 0, n).unwrap();
+        let path = dir.file(name);
+        write(&path, &vectorcraft_format::save_file(&d));
+        path
+    };
+    let tints = [1.0, 0.5, 0.25, 0.75];
+    let mesh = file("mesh.vectorcraft", None, &|d| {
+        let corners = [(20.0, 20.0), (120.0, 20.0), (20.0, 120.0), (120.0, 120.0)];
+        let points = corners.iter().zip(tints).map(|(&(x, y), tint)| {
+            let mut p = MeshPoint::new(craft_geom::Point::new(x, y), Color::WHITE, 1.0, Default::default());
+            p.set_paint(&d.tint_paint("Quay Ink", tint).unwrap());
+            p
+        });
+        Node::new(NodeId(0), NodeKind::Mesh(GradientMesh { rows: 1, cols: 1, points: points.collect() }))
+    });
+    let filled = |fill: Paint| Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::basic(fill, Paint::None, 0.0));
+    let full = file("full.vectorcraft", Some(rgb), &|d| filled(d.tint_paint("Quay Ink", 1.0).unwrap()));
+    let fade = file("fade.vectorcraft", Some(rgb), &|d| {
+        let stop = |at, tint| GradientStop { swatch: Some("Quay Ink".into()), tint, ..GradientStop::new(at, rgb.tinted(tint)) };
+        let mut g = Gradient::new(GradientKind::Linear, vec![stop(0.0, 0.8), stop(1.0, 0.2)]);
+        assert!(d.source_stops(&mut g));
+        filled(Paint::Gradient(Box::new(GradientPaint::new(g))))
+    });
+    for (what, first, second) in
+        [("mesh, full ink", &mesh, &full), ("full ink, mesh", &full, &mesh), ("mesh, gradient", &mesh, &fade), ("gradient, mesh", &fade, &mesh)]
+    {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200, "colorMode": "cmyk"})).unwrap();
+        for path in [first, second] {
+            s.execute("file.place", &json!({"path": path, "link": false})).unwrap();
+        }
+        let saved = vectorcraft_eps::export_ai_editing(&s.doc().unwrap().doc, &Default::default()).unwrap();
+        let back = vectorcraft_eps::ai_alone(&saved.program).unwrap().0;
+        let (mut meshes, mut stops) = (vec![], vec![]);
+        back.walk(|n| match &n.kind {
+            NodeKind::Mesh(m) => meshes.push(m.points.iter().map(|p| p.color.to_rgb()).collect::<Vec<_>>()),
+            _ => {
+                if let Paint::Gradient(g) = n.appearance.fill_paint() {
+                    stops.extend(g.gradient.stops.iter().map(|s| s.color.to_rgb()));
+                }
+            }
+        });
+        let alike = |got: &[[f32; 3]], want: &[Color]| {
+            got.len() == want.len() && got.iter().zip(want).all(|(a, b)| a.iter().zip(b.to_rgb()).all(|(a, b)| (a - b).abs() < 0.01))
+        };
+        assert_eq!(meshes.len(), 1, "{what}: {:?}", saved.warnings);
+        assert!(alike(&meshes[0], &tints.map(|t| ink.tinted(t))), "{what}: {meshes:?}");
+        if what.contains("gradient") {
+            assert!(alike(&stops, &[0.8, 0.2].map(|t| rgb.tinted(t))), "{what}: {stops:?}");
+        }
+        assert_eq!(back.tint_paint("Quay Ink", 0.3).and_then(|p| p.color()), Some(rgb.tinted(0.3)), "{what}: a new tint");
+    }
+}
+
 /// The objects of a layer without a look of its own are placed without a group for the layer.
 #[test]
 fn a_layer_without_a_look_places_as_its_objects() {
@@ -3448,6 +3517,79 @@ fn documents_that_place_each_other_dont_loop() {
     }
 }
 
+/// Two placed pages relinked, one call each, to a file that has only one of them: the file is read
+/// ahead for both calls, and only the call for the page it lacks fails.
+#[test]
+fn a_page_missing_from_a_file_read_ahead_fails_only_its_own_relink() {
+    let dir = Folder::new("placed-relink-ahead-pages");
+    let (two, one) = (dir.file("two.ai"), dir.file("one.ai"));
+    for (path, art) in [(&two, pdf_artwork(&[RED, BLUE], 0)), (&one, pdf_artwork(&[BLUE], 0))] {
+        write(path, &cmd::fileio::encode_all(&art, "ai", &json!({"pdfCompatible": true})).unwrap().files[0].1);
+    }
+    let mut s = session();
+    let ids = [1, 2].map(|page| {
+        let r = s.execute("file.place", &json!({"path": two, "link": true, "page": page, "at": [200, 150]})).unwrap();
+        r["ids"][0].as_u64().unwrap()
+    });
+    let calls = ids.map(|id| json!({"ids": [id], "path": one}));
+    let read = s.prepare_relink(&calls).unwrap().read().unwrap();
+    s.hand_in_relink(Some(read));
+    assert_eq!(s.execute("links.relink", &calls[0]).unwrap()["relinked"], json!([ids[0]]));
+    let e = s.execute("links.relink", &calls[1]).unwrap_err().to_string();
+    assert!(e.contains("page 2"), "{e}");
+}
+
+#[test]
+fn a_relink_uses_the_page_read_ahead_after_the_missing_page_object_is_deleted() {
+    let dir = Folder::new("placed-relink-ahead-page-left");
+    let (two, one) = (dir.file("two.ai"), dir.file("one.ai"));
+    for (path, art) in [(&two, pdf_artwork(&[RED, BLUE], 0)), (&one, pdf_artwork(&[BLUE], 0))] {
+        write(path, &cmd::fileio::encode_all(&art, "ai", &json!({"pdfCompatible": true})).unwrap().files[0].1);
+    }
+    let mut s = session();
+    let ids = [1, 2].map(|page| {
+        let r = s.execute("file.place", &json!({"path": two, "link": true, "page": page, "at": [200, 150]})).unwrap();
+        r["ids"][0].as_u64().unwrap()
+    });
+    let job = s.prepare_relink(&[json!({"ids": ids, "path": one})]).unwrap();
+    let call = job.calls()[0].clone();
+    let read = job.read().unwrap();
+    s.execute("edit.clear", &json!({"ids": [ids[1]]})).unwrap();
+    std::fs::remove_file(&one).unwrap();
+    s.hand_in_relink(Some(read));
+    let left = s.relink_left(&call, &Default::default()).unwrap();
+    assert_eq!(s.execute("links.relink", &left).unwrap()["relinked"], json!([ids[0]]));
+    let p = placed(&s, NodeId(ids[0]));
+    assert_eq!((p.link.path.as_str(), p.link.page), (one.as_str(), Some(1)));
+}
+
+/// A file that could not be opened ahead of a relink is not opened again for the objects that are left,
+/// which show fewer pages than those it was prepared for.
+#[test]
+fn a_file_that_could_not_be_opened_ahead_fails_the_relink_of_the_pages_left() {
+    let dir = Folder::new("placed-relink-ahead-unopened");
+    let (two, one) = (dir.file("two.ai"), dir.file("one.ai"));
+    let ai = |pages: &[[u8; 3]]| cmd::fileio::encode_all(&pdf_artwork(pages, 0), "ai", &json!({"pdfCompatible": true})).unwrap().files.remove(0).1;
+    write(&two, &ai(&[RED, BLUE]));
+    let mut s = session();
+    let ids = [1, 2].map(|page| {
+        let r = s.execute("file.place", &json!({"path": two, "link": true, "page": page, "at": [200, 150]})).unwrap();
+        r["ids"][0].as_u64().unwrap()
+    });
+    let job = s.prepare_relink(&[json!({"ids": ids, "path": one})]).unwrap();
+    let call = job.calls()[0].clone();
+    let read = job.read().unwrap();
+    write(&one, &ai(&[BLUE]));
+    s.execute("edit.clear", &json!({"ids": [ids[1]]})).unwrap();
+    s.hand_in_relink(Some(read));
+    let left = s.relink_left(&call, &Default::default()).unwrap();
+    let e = s.execute("links.relink", &left).unwrap_err().to_string();
+    assert!(e.contains("one.ai"), "{e}");
+    assert_eq!(placed(&s, NodeId(ids[0])).link.path, two);
+    s.hand_in_relink(None);
+    assert_eq!(s.execute("links.relink", &left).unwrap()["relinked"], json!([ids[0]]));
+}
+
 #[test]
 fn what_cant_be_placed_linked_is_an_error() {
     let dir = Folder::new("placed-errors");
@@ -3693,6 +3835,44 @@ fn saved_for_older_apps_the_placed_art_keeps_its_resources_in_later_saves() {
             assert!(picture(&later) == shown, "saved for version {old}, then for {version}: the art shows as before");
         }
     }
+}
+
+/// A file placed in a document that has the resources of an earlier placement of it, from a save for
+/// an older version, is saved with its own symbol, also after the document's was edited.
+#[test]
+fn a_file_placed_again_after_a_save_for_older_apps_is_saved_with_its_own_symbol() {
+    let dir = Folder::new("placed-older-placed-again");
+    let (src, older) = (dir.file("star.vectorcraft"), dir.file("older.vectorcraft"));
+    star_source(&src, "star");
+    let mut s = session();
+    // The saved art keeps its ids: keep the document's apart from the file's.
+    Arc::make_mut(&mut s.doc_mut().unwrap().doc).raise_next_id(5000);
+    place(&mut s, &src);
+    let old = vectorcraft_format::PLACED_SINCE - 1;
+    s.execute("file.saveCopy", &json!({"path": older, "version": old})).unwrap();
+
+    open(&mut s, &older);
+    let symbols = &mut Arc::make_mut(&mut s.doc_mut().unwrap().doc).symbols;
+    assert_eq!(symbols.len(), 1);
+    let own = symbols[0].name.clone();
+    symbols[0].art = Arc::new(rect(901, 0.0, 100.0, look(RED)));
+    let id = place(&mut s, &src);
+    assert_eq!(own, format!("{}{}/Star", vectorcraft_doc::placed_document::RESOURCE_PREFIX, placed(&s, id).key));
+
+    // The second placement covers the first.
+    assert!(near(centre_colour(&s.doc().unwrap().doc), BLUE), "the canvas draws the file");
+    let saved = decode(&s.execute("document.serialize", &json!({"format": "vectorcraft", "version": old})).unwrap());
+    let mut saved = vectorcraft_format::load(&saved).unwrap();
+    assert!(!saved.has_placed());
+    assert!(near(centre_colour(&saved), BLUE), "the art of the second placement");
+    let names: Vec<&str> = saved.symbols.iter().map(|s| s.name.as_str()).collect();
+    assert_eq!(names.len(), 2, "{names:?}");
+    assert_eq!(names[0], own);
+    // Without it, the first shows the document's edited symbol.
+    let layer = saved.layers[0].id;
+    let top = saved.node(layer).unwrap().children().unwrap().last().unwrap().id;
+    saved.remove(top).unwrap();
+    assert!(near(centre_colour(&saved), RED), "the art of the first placement");
 }
 
 /// Checks that every stored object of the active document has an id of its own, then sets the
@@ -4046,6 +4226,97 @@ fn expanding_an_envelope_brings_in_the_resources_of_a_placed_document() {
     let doc = &s.doc().unwrap().doc;
     assert!(matches!(doc.node(envelope).unwrap().kind, NodeKind::Envelope { .. }));
     assert_eq!((doc.symbols.len(), doc.swatch("Plate")), (1, None), "one undo step");
+}
+
+/// Expand Envelope and Expand leave the art of a placed file in an envelope where Transform effects
+/// with Random on put it on the canvas, on an object of the file, in the art of a symbol and in a
+/// pattern tile: the shares come from the ids in the file, also when an object beside the placed one
+/// has the same id.
+#[test]
+fn expanding_a_placed_document_keeps_the_results_of_random_effects() {
+    let _g = crate::tests_colormgmt::GLOBAL.lock().unwrap_or_else(|e| e.into_inner());
+    let dir = Folder::new("placed-random-effects");
+    let left = |s: &Session| {
+        let shown = picture(s);
+        (0..400).find(|x| near(picture_at(&shown, *x, 150), RED)).unwrap()
+    };
+    for holder in ["path", "symbol", "pattern"] {
+        let mut art = rect(502, 0.0, 10.0, look(RED));
+        let params = json!({"moveH": 80, "random": true});
+        art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+        let mut d = Document::new(100.0, 50.0);
+        if holder == "symbol" {
+            d.symbols.push(vectorcraft_doc::Symbol { dynamic: false, name: "Bar".into(), art: Arc::new(art) });
+            art = Node::new(NodeId(503), NodeKind::SymbolInstance { symbol: "Bar".into(), xf: craft_geom::Affine::IDENTITY });
+        } else if holder == "pattern" {
+            let tile = Rect::new(0.0, 0.0, 100.0, 50.0);
+            d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Bar", vec![Arc::new(art)]) });
+            art = rect(503, 0.0, 100.0, Appearance::basic(vectorcraft_doc::pattern::pattern_paint("Bar"), Paint::None, 0.0));
+        }
+        d.insert(Some(d.layers[0].id), 0, art).unwrap();
+        d.raise_next_id(1000);
+        let src = dir.file(&format!("{holder}.vectorcraft"));
+        write(&src, &vectorcraft_format::save_file(&d));
+        for (command, distort) in ["object.envelope.expand", "object.expand"].into_iter().flat_map(|command| [(command, false), (command, true)]) {
+            let mut s = session();
+            let id = place(&mut s, &src);
+            let host = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+            host.raise_next_id(1000);
+            let beside = Node::path(NodeId(502), shapes::rectangle(Rect::new(110.0, 110.0, 120.0, 120.0)), look(BLUE));
+            host.insert(Some(host.layers[0].id), usize::MAX, beside).unwrap();
+            s.execute("select.set", &json!({"ids": [id.0, 502]})).unwrap();
+            s.execute("object.envelope.makeWithMesh", &json!({"rows": 1, "cols": 1})).unwrap();
+            s.execute("object.envelope.options", &json!({"distortAppearance": distort})).unwrap();
+            let before = left(&s);
+            s.execute(command, &json!({})).unwrap();
+            assert!(!s.doc().unwrap().doc.has_placed());
+            let after = left(&s);
+            assert!(before.abs_diff(after) <= 1, "{command}, {holder}, distort {distort}: from {before} to {after}");
+        }
+    }
+}
+
+/// New values for a Transform effect whose random results an expansion kept make it a plain one, also
+/// when the values it had, `randomSettled` included, are given with them. Hiding it, or giving it the
+/// values it has, does not.
+#[test]
+fn an_edited_transform_effect_no_longer_keeps_random_results() {
+    let mut s = session();
+    let mut art = rect(502, 0.0, 10.0, look(RED));
+    let map = json!([0.0, 1.0, -1.0, 0.0]);
+    let params = json!({"moveH": 25, "random": false, "randomSettled": true, "referenceMap": map, "moveMap": map});
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+    let host = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    host.raise_next_id(1000);
+    host.insert(Some(host.layers[0].id), usize::MAX, art).unwrap();
+    for (edit, kept) in [
+        (json!({"visible": false}), true),
+        (json!({"params": {"moveH": 25.0, "scaleH": 100, "random": false, "randomSettled": true}}), true),
+        (json!({"params": {"moveH": 25, "referenceMap": [0, 1, -1, 0], "moveMap": [0, 1, -1, 0], "randomSettled": true}}), true),
+        (json!({"params": {"moveH": 25, "rotate": 90, "randomSettled": true}}), false),
+    ] {
+        let mut p = json!({"ids": [502], "index": 0, "item": null});
+        p.as_object_mut().unwrap().extend(edit.as_object().unwrap().clone());
+        s.execute("effect.setParams", &p).unwrap();
+        let effect = &s.doc().unwrap().doc.node(NodeId(502)).unwrap().appearance.effects[0];
+        assert_eq!((effect.params["moveH"].as_f64(), effect.params.get("randomSettled").is_some()), (Some(25.0), kept), "{edit}");
+    }
+}
+
+/// An effect of another kind keeps a stored `randomSettled` parameter when other values change: only
+/// a Transform effect gives it a meaning.
+#[test]
+fn an_edited_effect_of_another_kind_keeps_a_stored_random_settled() {
+    let mut s = session();
+    let mut art = rect(502, 0.0, 10.0, look(RED));
+    let params = json!({"size": 5, "randomSettled": true});
+    art.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.roughen".into(), params, visible: true });
+    let host = Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+    host.raise_next_id(1000);
+    host.insert(Some(host.layers[0].id), usize::MAX, art).unwrap();
+    s.execute("effect.setParams", &json!({"ids": [502], "index": 0, "item": null, "params": {"size": 8}})).unwrap();
+    let effect = &s.doc().unwrap().doc.node(NodeId(502)).unwrap().appearance.effects[0];
+    assert_eq!((effect.params["size"].as_f64(), effect.params.get("randomSettled")), (Some(8.0), Some(&json!(true))));
 }
 
 /// A rectangle from `x0` to `x1`, 50 pt high.
@@ -5184,6 +5455,8 @@ fn expanded_placed_art_shows_the_moves_of_its_transform_effects() {
             let (sin, cos) = angle.to_radians().sin_cos();
             let across = (h * sin - v * cos).abs();
             assert!(h.max(v) > 0.0 && across < 1e-6 * h.max(v), "turned by {angle}: {e} does not move along the turned axis");
+            // Enlarged, the long move is past the longest one: its longer part becomes that long.
+            assert!(params["random"] == true || (h.max(v) - 1.0e7).abs() < 1.0, "turned by {angle}: {e} is not shortened to the longest move");
         }
     }
 }
@@ -6416,18 +6689,15 @@ fn flattening_regression_coverage_expands_decorated_placements() {
                 before.pixels.iter().zip(&shown.pixels).all(|(a, b)| a.abs_diff(*b) <= 2),
                 "nested {nested}, fill {fill}: the entire flattened picture must match the original over white"
             );
-            let mut samples = vec![(200, 150), (149, 150)];
-            if fill {
-                samples.push((160, 135));
+            let (want, got) = (before.pixel(200, 150), after.pixel(200, 150));
+            assert_eq!(got[3], 255, "nested {nested}, fill {fill}, unused pattern {unused}: painted interiors stay opaque");
+            for (a, b) in want.into_iter().zip(got) {
+                assert!(a.abs_diff(b) <= 2, "nested {nested}, fill {fill}: {want:?} != {got:?}");
             }
-            for (x, y) in samples {
-                let (want, got) = (before.pixel(x, y), after.pixel(x, y));
-                assert_eq!(got[3], 255, "nested {nested}, fill {fill}, unused pattern {unused}, ({x}, {y}): painted interiors stay opaque");
-                for (a, b) in want.into_iter().zip(got) {
-                    assert!(a.abs_diff(b) <= 2, "nested {nested}, fill {fill}, ({x}, {y}): {want:?} != {got:?}");
-                }
+            // The fill and the stroke of the placed document are not drawn, so they cover nothing.
+            for (x, y) in [(149, 150), (160, 135), (100, 100)] {
+                assert_eq!(after.pixel(x, y)[3], 0, "nested {nested}, fill {fill}, unused pattern {unused}, ({x}, {y}): empty space stays empty");
             }
-            assert_eq!(after.pixel(100, 100)[3], 0, "empty space stays empty");
         }
     }
 }
@@ -6667,7 +6937,8 @@ fn flattening_regression_documented_raster_and_placement_limits() {
                     &json!({"ids": [id.0, over], "balance": balance, "clipComplexRegions": false, "lineArtPpi": 72}),
                 )
                 .unwrap();
-            assert_eq!(r["rasterized"].as_u64().unwrap() > 0, own_fill || balance == 0, "{r}");
+            // A placed document draws only its file's art, so a fill of its own needs no image.
+            assert_eq!(r["rasterized"].as_u64().unwrap() > 0, balance == 0, "own fill {own_fill}: {r}");
             if balance == 0 {
                 assert_eq!(r["vector"], 0, "balance zero rasterizes solid paths too");
             } else {
@@ -8786,6 +9057,7 @@ fn flattening_regression_freeform_point_coverage_preserves_color_pass() {
                         color: Color::rgb8(200, 30, 30),
                         opacity,
                         spread: 1.0,
+                        selection_tag: 0,
                     }],
                     ..Default::default()
                 });

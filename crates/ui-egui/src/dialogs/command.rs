@@ -68,6 +68,8 @@ struct Open {
     label: String,
     /// The values the dialog opened with: they give each row its kind and its first value.
     opening: Map<String, Value>,
+    /// Type on a Path Options: the spacing read from the selection when it falls outside the command's range.
+    selected_spacing: Option<f64>,
     /// The fixed parameters (`__params`) sent with the dialog's own.
     fixed: Map<String, Value>,
     /// The file access of the caller that sent the fixed parameters, which can name a file: the command keeps to it
@@ -144,7 +146,23 @@ fn sliver_unit(stroke: vectorcraft_doc::Unit) -> vectorcraft_doc::Unit {
 /// restore count and default to the active document. Repeater geometry save dialogs also record the document's
 /// rollback count. Repeat Options always edits the selected repeats (it refuses `__params`) and also records its
 /// targets and repeat kinds for Preview and OK.
-pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut params: Map<String, Value>) -> Result<Value, String> {
+pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, params: Map<String, Value>) -> Result<Value, String> {
+    open_with_spacing(app, command, label, params, None)
+}
+
+/// Opens Type on a Path Options with the values queried from the selection.
+pub(crate) fn open_path_options(app: &mut VectorcraftApp, label: &str, params: Map<String, Value>) -> Result<Value, String> {
+    let spacing = params.get("spacing").and_then(Value::as_f64).filter(|v| !(-1000.0..=1000.0).contains(v));
+    open_with_spacing(app, "type.pathOptions", label, params, spacing)
+}
+
+fn open_with_spacing(
+    app: &mut VectorcraftApp,
+    command: &str,
+    label: &str,
+    mut params: Map<String, Value>,
+    selected_spacing: Option<f64>,
+) -> Result<Value, String> {
     let doc = match params.remove("__doc") {
         None => None,
         Some(value) => Some(value.as_u64().ok_or("`__doc` must be a document id")?),
@@ -183,6 +201,15 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
     let history_restores = guarded_doc.map(|st| st.history_restores);
     let rollbacks = guarded_doc.filter(|_| guard_rollbacks).map(|st| st.rollbacks);
     params.retain(|k, _| !k.starts_with("__"));
+    if matches!(command, "object.repeat.grid" | "object.repeat.options") {
+        for key in ["rows", "cols"] {
+            if let Some(value) = params.get_mut(key)
+                && let Some(count) = value.as_f64()
+            {
+                *value = form::typed_number(count.trunc().clamp(1.0, 500.0));
+            }
+        }
+    }
     let previews = if repeat_targets.is_some() { first_selected_previews(app) } else { previews(command) };
     let reverts_of = doc.or_else(|| app.session.active().filter(|_| previews).map(|st| (st.uid, st.reverts)));
     let setting = Setting::of(app);
@@ -212,6 +239,7 @@ pub(crate) fn open(app: &mut VectorcraftApp, command: &str, label: &str, mut par
         command: command.to_string(),
         label: label.to_string(),
         opening: params,
+        selected_spacing,
         fixed,
         fixed_scope,
         linked,
@@ -343,7 +371,7 @@ fn step(app: &mut VectorcraftApp, open: &mut Open) {
             }
             return;
         }
-        let value = call(&open.command, &open.fixed, open.linked, json);
+        let value = call(open, json);
         // Centerline runs only once its values are traced, off the UI thread.
         if open.command == crate::addons::pathtools::CENTERLINE {
             // An edit a tool computes on another thread lands before the interaction begins: the art it leaves is the
@@ -403,7 +431,7 @@ fn confirm(app: &mut VectorcraftApp, token: &Arc<()>, fields: &DialogFields) -> 
         return Err(repeat_targets_refusal().into());
     }
     let params = command_params(&open.command, &open.opening, Setting::of(app));
-    let value = call(&open.command, &open.fixed, open.linked, form::json_of(&params, fields));
+    let value = call(&open, form::json_of(&params, fields));
     let result = if open.previews {
         // Commit refuses OK during a gesture that suspended the preview, so nothing waits for a trace then.
         if open.command == crate::addons::pathtools::CENTERLINE && !app.session.dialog_preview_suspended() {
@@ -894,10 +922,15 @@ fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Para
     Some(match value {
         Value::Bool(on) => Param::new(key, label, ParamKind::bool(*on)),
         Value::Number(n) => {
+            if let (Some(most), Some(count)) = (most_rows(command, key), n.as_i64()) {
+                return Some(Param::new(key, label, ParamKind::int(Some(1), Some(most), count)));
+            }
             let whole = n.is_i64() || n.is_u64();
             let range = number_range(command, key);
-            // A ranged number (a fold angle) is shown to every place it keeps.
+            // A ranged number (a fold angle) is shown to every place it keeps. A rotation step takes three places, as in
+            // the Preferences window.
             let decimals = match range {
+                Some(_) if crate::menus::smart_guides::step(command).is_some() => 3,
                 Some(_) => u32::try_from(crate::addons::packaging::angle_places(n.as_f64())).unwrap_or(u32::MAX),
                 None if whole => 0,
                 None => 3,
@@ -911,6 +944,9 @@ fn row(command: &str, key: &str, value: &Value, setting: Setting) -> Option<Para
                 if let Some(range) = length_range(command, key) {
                     param = param.bounds(Some(*range.start()), Some(*range.end()));
                 }
+            }
+            if (command, key) == ("text.areaOptions", "fitMinPercent") {
+                param = param.bounds(Some(vectorcraft_doc::AreaFit::MIN_PERCENT), Some(100.0));
             }
             if key == "ppi" {
                 param = param.unit(UnitKind::PixelsPerInch);
@@ -987,18 +1023,24 @@ fn first_selected_previews(app: &VectorcraftApp) -> bool {
 }
 
 /// The parameters the command runs with: the dialog's values and the fixed ones.
-fn call(command: &str, fixed: &Map<String, Value>, linked: Option<f64>, mut params: Map<String, Value>) -> Value {
-    params.extend(fixed.clone());
+fn call(open: &Open, mut params: Map<String, Value>) -> Value {
+    // Keep each object's spacing when the field still shows an out-of-range opening value.
+    if let Some(spacing) = open.selected_spacing
+        && params.get("spacing").and_then(Value::as_f64) == Some(spacing)
+    {
+        params.remove("spacing");
+    }
+    params.extend(open.fixed.clone());
     // Area Type Options: a Row Gutter left as it opened, on rows without a gutter of their own,
     // isn't sent, so the rows take the Gutter.
-    if let Some(linked) = linked
+    if let Some(linked) = open.linked
         && params.get("rowGutter").and_then(Value::as_f64) == Some(linked)
     {
         params.remove("rowGutter");
     }
     // Weed Box and Lines: a Spacing of 0, or none, leaves the Count in use; any other Spacing is
     // sent instead of the Count, so the command refuses one below 0.
-    if command == crate::addons::cutting::WEED {
+    if open.command == crate::addons::cutting::WEED {
         let zero = |s: &Value| match s {
             Value::Null => true,
             Value::String(t) => vectorcraft_doc::Unit::Points.parse(t).or_else(|| t.trim().parse().ok()) == Some(0.0),
@@ -1042,6 +1084,15 @@ fn lengths(command: &str) -> &'static [&'static str] {
     }
 }
 
+/// The most rows or columns the count `key` of `command` takes (at least 1). `None` for any other parameter.
+fn most_rows(command: &str, key: &str) -> Option<i64> {
+    match (command, key) {
+        ("object.repeat.grid" | "object.repeat.options", "rows" | "cols") => Some(500),
+        ("text.areaOptions", "rows" | "columns") => i64::try_from(vectorcraft_doc::AreaOptions::MAX_ROWS_COLUMNS).ok(),
+        _ => None,
+    }
+}
+
 /// The range (points) of a distance parameter of the commands this dialog edits, where the
 /// command has one: the field refuses a distance typed outside it.
 pub(crate) fn length_range(command: &str, key: &str) -> Option<std::ops::RangeInclusive<f64>> {
@@ -1049,6 +1100,11 @@ pub(crate) fn length_range(command: &str, key: &str) -> Option<std::ops::RangeIn
         (crate::addons::pathtools::CENTERLINE, "tolerance") => Some(0.01..=10.0),
         (crate::addons::pathtools::CENTERLINE, "minimumBranchLength") => Some(0.0..=1_000_000.0),
         ("object.textWrap.options", "offset") => Some(vectorcraft_engine::TEXT_WRAP_OFFSET_RANGE),
+        ("text.areaOptions", "width" | "height") => Some(1.0..=100_000.0),
+        ("text.areaOptions", "gutter" | "rowGutter" | "inset" | "firstBaselineMin") => Some(0.0..=10_000.0),
+        // The largest is the size of an infinite canvas. The command refuses a graph that reaches past
+        // the edge of the document's own canvas.
+        ("graph.create", "width" | "height") => Some(1.0..=2.0 * vectorcraft_doc::MAX_COORD_INFINITE),
         // The bounding shapes take an offset of 0 or more, and the command refuses one that takes
         // the shape past the edge of the document's canvas (an infinite one is the largest).
         (crate::addons::pathtools::BOUNDING_RECTANGLE | crate::addons::pathtools::BOUNDING_CIRCLE, "offset") => {
@@ -1064,6 +1120,7 @@ pub(crate) fn length_range(command: &str, key: &str) -> Option<std::ops::RangeIn
 fn number_range(command: &str, key: &str) -> Option<std::ops::RangeInclusive<f64>> {
     match (command, key) {
         (crate::addons::packaging::SET_FOLD_ANGLE, "angle") => Some(crate::addons::packaging::FOLD_ANGLES),
+        (command, "angle") if crate::menus::smart_guides::step(command).is_some() => Some(vectorcraft_tools::rotation_step::RANGE),
         _ => None,
     }
 }
@@ -1296,6 +1353,43 @@ mod tests {
         }
     }
 
+    #[test]
+    fn repeat_options_sends_bounded_whole_grid_counts() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
+        app.run("object.repeat.grid", json!({})).unwrap();
+        app.run("ui.paramDialog", json!({"command": "object.repeat.options", "params": {"rows": 2.5, "cols": 501}})).unwrap();
+
+        answer_ok(&mut app);
+        assert!(app.command_dialog.open.is_none());
+        assert_eq!(repeat_value(&app, "rows"), Some(json!(2)));
+        assert_eq!(cols(&app), 500);
+    }
+
+    #[test]
+    fn path_options_refuses_spacing_outside_the_range_from_the_caller() {
+        let mut app = windowed();
+        app.run("file.new", json!({"width": 400, "height": 400})).unwrap();
+        let path = app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 60, "height": 20})).unwrap();
+        let text = app.run("text.createInPath", json!({"path": path["id"], "mode": "onPath", "text": "Along"})).unwrap();
+        app.run("select.set", json!({"ids": [text["id"]]})).unwrap();
+        let id = vectorcraft_doc::NodeId(text["id"].as_u64().unwrap());
+        let doc = Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+        let NodeKind::Text(text) = &mut doc.node_mut(id).unwrap().kind else { panic!("not text") };
+        text.path_spacing = 1500.0;
+        let before = app.session.doc().unwrap().doc.clone();
+        app.run("ui.paramDialog", json!({"command": "type.pathOptions", "params": {"spacing": 1500, "effect": "skew"}})).unwrap();
+        let dialog = id_of(&app);
+
+        answer_ok(&mut app);
+        assert!(matches!(
+            app.dialogs().unwrap().with(|h| h.held_state(dialog)),
+            Some(craft::ui::dialog::HeldOk::Refused(reason)) if reason.as_str().contains("`spacing` must be from -1000 to 1000, not 1500")
+        ));
+        assert_eq!(app.session.doc().unwrap().doc, before);
+    }
+
     /// With a Radial repeat selected before an older Grid repeat, Repeat Options shows the Radial repeat's fields
     /// and previews.
     #[test]
@@ -1467,7 +1561,7 @@ mod tests {
         let range = length_range("object.textWrap.options", "offset").expect("a range");
         assert_eq!(range, vectorcraft_engine::TEXT_WRAP_OFFSET_RANGE);
         assert_eq!(length_range("object.textWrap.options", "invert"), None);
-        assert_eq!(length_range("text.areaOptions", "inset"), None);
+        assert_eq!(length_range("text.areaOptions", "lineGap"), None);
         let mut s = Session::new();
         s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
         s.execute("shape.rectangle", &json!({"x": 10, "y": 10, "width": 20, "height": 20})).unwrap();
@@ -1478,6 +1572,64 @@ mod tests {
         }
         for sent in [5000.0, -5000.0] {
             assert!(s.execute("object.textWrap.options", &json!({ "offset": sent })).is_err(), "{sent}");
+        }
+    }
+
+    #[test]
+    fn area_type_options_keep_an_oversized_width_with_normal_edit_bounds() {
+        let (mut app, id) = prepared("text.areaOptions");
+        let doc = std::sync::Arc::make_mut(&mut app.session.doc_mut().unwrap().doc);
+        let NodeKind::Text(t) = &mut doc.node_mut(NodeId(id)).unwrap().kind else { panic!("area text") };
+        t.xf = craft_geom::Affine::scale_non_uniform(750.0, 1.0);
+        let width = app.run("text.areaOptions", json!({})).unwrap()["width"].as_f64().unwrap();
+        let limit = *length_range("text.areaOptions", "width").unwrap().end();
+        assert!(width > limit);
+
+        crate::menus::invoke(&mut app, "text.areaOptions", json!({}));
+        let (ctx, dialog) = (app.ui_ctx().clone().unwrap(), id_of(&app));
+        app.dialogs().unwrap().with(|host| {
+            let held = host.get_by_id::<HostedParamDialog>(dialog).unwrap();
+            assert_eq!(held.fields().number("width"), Some(width));
+            assert!(host.set_json_field(&ctx, dialog, "width", json!((width + limit) / 2.0)).is_err());
+        });
+        set(&mut app, "inset", json!(5));
+        answer_ok(&mut app);
+        assert!(app.command_dialog.open.is_none());
+        let reported = app.run("text.areaOptions", json!({})).unwrap();
+        assert_eq!(reported["width"].as_f64(), Some(width));
+        assert_eq!(reported["inset"].as_f64(), Some(5.0));
+    }
+
+    /// The ranges of Area Type Options' fields are the ones `text.areaOptions` takes, ends included.
+    #[test]
+    fn area_type_fields_keep_to_the_commands_ranges() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        s.execute("text.create", &json!({"x": 10, "y": 10, "text": "a", "area": {"width": 100, "height": 60}})).unwrap();
+        for key in ["gutter", "rowGutter", "inset", "firstBaselineMin", "width", "height"] {
+            let range = length_range("text.areaOptions", key).expect("a range");
+            for (end, past) in [(*range.end(), range.end() + 1.0), (*range.start(), range.start() - 1.0)] {
+                assert!(s.execute("text.areaOptions", &json!({ key: past })).is_err(), "{key} {past}");
+                s.execute("text.areaOptions", &json!({ key: end })).unwrap();
+            }
+        }
+        for key in ["rows", "columns"] {
+            let most = most_rows("text.areaOptions", key).expect("a limit");
+            assert!(s.execute("text.areaOptions", &json!({ key: most + 1 })).is_err(), "{key}");
+            s.execute("text.areaOptions", &json!({ key: most })).unwrap();
+        }
+    }
+
+    /// The least number the size fields of a new graph keep is the least the command takes.
+    #[test]
+    fn graph_size_is_within_the_commands_range() {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 400, "height": 400})).unwrap();
+        for key in ["width", "height"] {
+            assert!(lengths("graph.create").contains(&key));
+            let least = *length_range("graph.create", key).expect("a range").start();
+            assert!(s.execute("graph.create", &json!({"x": 10, "y": 10, key: least / 2.0})).is_err(), "{key}");
+            s.execute("graph.create", &json!({"x": 10, "y": 10, key: least})).unwrap();
         }
     }
 

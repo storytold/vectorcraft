@@ -346,12 +346,13 @@ pub struct BlendMatch {
     /// Whether the second contour was reversed to match the first contour's winding.
     #[serde(default, skip_serializing_if = "is_false")]
     pub reversed: bool,
-    /// The sign of each closed contour's drawn area before winding normalization. Zero is used
-    /// for an open contour or zero area. Older files omit this field and keep their stored start
+    /// The sign of each contour's drawn area before winding normalization, an open one's once a
+    /// straight segment closes it. Zero is used for a folded contour or zero area. Older files omit this field and keep their stored start
     /// when the other match checks agree.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub winding: Option<[i8; 2]>,
-    /// Which contour was folded and from which end.
+    /// Which open contour was folded, run along itself and back, and from which end. None when both
+    /// are closed or a straight segment closed the open one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fold: Option<BlendFold>,
     /// For the contour with fewer anchors, how many parts each of its segments was split into to

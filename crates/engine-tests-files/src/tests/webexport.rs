@@ -97,6 +97,21 @@ fn gif_transparent_index(gif: &[u8]) -> Option<u8> {
 }
 
 #[test]
+fn file_size_checks_the_rectangle_against_the_rendering() {
+    use cmd::webexport::{self, INVALID_FILE_RECT, WebSettings};
+
+    let s = two_colours();
+    let doc = &s.active().unwrap().doc;
+    let settings = WebSettings::default();
+    let r = webexport::render(doc, &settings, false).unwrap();
+    let bytes = webexport::optimize(doc, &r.rgba, r.width, r.height, &settings).unwrap().bytes;
+
+    assert_eq!(webexport::file_size(doc, &r, [0, 0, r.width, r.height], &settings), Ok(bytes.len()));
+    assert_eq!(webexport::file_size(doc, &r, [r.width, 0, 0, r.height], &settings).unwrap_err(), INVALID_FILE_RECT);
+    assert_eq!(webexport::file_size(doc, &r, [0, 0, r.width + 1, r.height], &settings).unwrap_err(), INVALID_FILE_RECT);
+}
+
+#[test]
 fn two_colours_give_a_two_colour_palette() {
     let mut s = two_colours();
     for format in ["gif", "png8"] {

@@ -325,11 +325,13 @@ fn encode_flattening(
     // Linked images written as links are checked where they are written.
     if !links && !warnings.is_empty() {
         let over = regions.as_deref().map(|regions| super::export::art_over_any(doc, regions));
-        warnings = crate::cmd::fonts::drawn_preview_warnings(&warnings, over.as_ref().unwrap_or(doc), &[], None, hidden);
+        let written = over.as_ref().unwrap_or(doc);
+        let tiny = (opts.profile == vectorcraft_svg::Profile::Tiny12).then(|| crate::cmd::links::without_svg_tiny_masks(written));
+        warnings = crate::cmd::fonts::drawn_preview_warnings(&warnings, tiny.as_ref().unwrap_or(written), &[], None, hidden);
     }
     // Inspect original visible text before effects are flattened. Some SVG export paths turn
     // type into pixels, bypassing the lower-level text writer's omission warning.
-    let text_warnings = crate::cmd::fonts::export_text_warnings_in(doc, &doc.layers, regions.as_deref());
+    let text_warnings = crate::cmd::fonts::export_text_warnings_in(doc, &doc.layers, regions.as_deref(), hidden);
     use crate::cmd::rasterfx::{BLENDS_LOST, contour_counts, contour_warnings, rasterize_band_warning};
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, note_lobe_fallback, with_lobe_fallback, without_lobe_fallback};
     use vectorcraft_render::{rasterize_band_fallbacks, without_rasterize_band_fallbacks};
@@ -756,7 +758,7 @@ fn svg_reports_preparation_fallback_when_only_raster_padding_reaches_the_artboar
         (700.0, "group", Some(false)),
         (128.0, "symbol", None),
         (700.0, "symbol", Some(false)),
-        (45.0, "enlarged symbol", Some(true)),
+        (27.0, "enlarged symbol", Some(true)),
         (240.0, "reduced symbol", None),
         (700.0, "mixed symbol", None),
     ] {

@@ -168,6 +168,70 @@ pub(crate) fn holds_instance(n: &Node) -> bool {
     holds
 }
 
+/// Does `n` hold what a clipping path leaves out of its region and a drawing paints: a symbol instance,
+/// or type with more than its letters ([`effects::paints_beside_letters`])?
+pub(crate) fn holds_painted_parts(n: &Node) -> bool {
+    let mut holds = false;
+    n.walk(&mut |c| holds = holds || matches!(c.kind, NodeKind::SymbolInstance { .. }) || effects::paints_beside_letters(c));
+    holds
+}
+
+/// Does `n` hold type that its effects or perspective draw as outlines ([`effects::outlines_type`])?
+pub(crate) fn holds_outlined_type(n: &Node) -> bool {
+    let mut holds = false;
+    n.walk(&mut |c| holds = holds || matches!(c.kind, NodeKind::Text(_)) && effects::outlines_type(c));
+    holds
+}
+
+/// Has `n` a visible Rasterize effect of its own on white? Guides draw without their effects.
+pub(crate) fn rasterizes_on_white(n: &Node) -> bool {
+    if n.is_guide() {
+        return false;
+    }
+    let on_white = |e: &vectorcraft_doc::Effect| e.params.get("background").and_then(|b| b.as_str()).is_some_and(|b| b.eq_ignore_ascii_case("white"));
+    n.appearance.effects.iter().any(|e| e.visible && e.id == effects::RASTERIZE && on_white(e))
+}
+
+/// Is an object in `n`, at any depth, drawn as an image on white ([`rasterizes_on_white`])?
+pub(crate) fn holds_white_image(n: &Node) -> bool {
+    let mut holds = false;
+    n.walk(&mut |c| holds = holds || (!std::ptr::eq(c, n) && rasterizes_on_white(c)));
+    holds
+}
+
+/// Can the raster effects around `n` have another outline than a clipping path's: with parts beside its
+/// letters and paths ([`holds_painted_parts`]), or with images on white or in other places
+/// ([`holds_white_image`], [`holds_outlined_type`])?
+pub(crate) fn paints_past_clip(n: &Node) -> bool {
+    holds_painted_parts(n) || holds_outlined_type(n) || holds_white_image(n)
+}
+
+/// Does `n` hold type, also in the art of the symbols that its instances show?
+pub(crate) fn shows_type(symbols: &vectorcraft_doc::SymbolBoxes, n: &Node) -> bool {
+    fn look(n: &Node, names: &mut Vec<String>) -> bool {
+        let mut type_in = false;
+        n.walk(&mut |c| match &c.kind {
+            NodeKind::Text(_) => type_in = true,
+            NodeKind::SymbolInstance { symbol, .. } => names.push(symbol.clone()),
+            _ => {}
+        });
+        type_in
+    }
+    let mut names = vec![];
+    if look(n, &mut names) {
+        return true;
+    }
+    let mut seen = BTreeSet::new();
+    while let Some(name) = names.pop() {
+        let art = if seen.contains(&name) { None } else { symbols.symbol(&name).map(|s| &s.art) };
+        if art.is_some_and(|art| look(art, &mut names)) {
+            return true;
+        }
+        seen.insert(name);
+    }
+    false
+}
+
 /// Does `n` hold a brushed stroke, on an object or on the type path of type, or an object whose
 /// live-effect plug-ins paint pieces, which can have one? Its viewport bounds leave the room the brush
 /// definition asks for, and its hairlines ([`crate::Renderer`]) follow the strokes in the brush.
@@ -212,7 +276,7 @@ pub(crate) fn left_out(opts: &crate::RenderOptions, doc: &vectorcraft_doc::Docum
 }
 
 /// [`left_out`] for `a` in a copy of a Repeat, whose ids are not those of the objects it copies.
-fn copy_left_out(opts: &crate::RenderOptions, a: &Node) -> bool {
+pub(crate) fn copy_left_out(opts: &crate::RenderOptions, a: &Node) -> bool {
     !a.visible || a.is_ruler_guide() || crate::view_items::ViewItems::left_out(opts).hold(a)
 }
 

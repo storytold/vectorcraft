@@ -126,7 +126,8 @@ pub(crate) fn artboard_size_row(app: &mut VectorcraftApp, ui: &mut Ui, i: usize,
     let indices = artboards::resized_with(app, i);
     if let Err(e) = artboards::set_props(app, &indices, json!({ "scaleArt": scale_art }), |j, r| {
         let (width, height) = choice.size_for(r.width(), r.height())?;
-        Some(json!({ "index": j, "width": width, "height": height }))
+        // `artboard.switchOrientation` makes a side shorter than 1 pt that long too.
+        Some(json!({ "index": j, "width": width.max(1.0), "height": height.max(1.0) }))
     }) {
         app.status(e);
     }
@@ -226,8 +227,8 @@ fn artboard_fill_row(app: &mut VectorcraftApp, ui: &mut Ui, i: usize, color: Opt
     let fills = artboards::fill_colors(app);
     let shown = artboards::fill_name(app, color);
     let drawn = color.map(|c| crate::panels::color::indicator_color(app, c));
-    let mut entries: Vec<Entry<usize>> = artboards::FILLS.iter().enumerate().map(|(k, name)| Entry::new(k, *name)).collect();
-    entries.push(Entry::new(artboards::FILLS.len(), "Color Picker…"));
+    let mut entries: Vec<Entry<usize>> = artboards::FILLS.iter().enumerate().map(|(k, name)| Entry::new(k, tl!(*name))).collect();
+    entries.push(Entry::new(artboards::FILLS.len(), tl!("Color Picker…")));
     let current = artboards::FILLS.iter().position(|name| *name == shown).map_or(Mixed::Mixed, Mixed::Same);
     let mut set = None;
     let mut pick = false;

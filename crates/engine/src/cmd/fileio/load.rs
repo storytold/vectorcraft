@@ -80,8 +80,8 @@ pub struct Loaded {
     pub(crate) image_profile: Option<ImageProfile>,
     /// The color settings that turned inks of a raster image file, or of the images of a drawing or a
     /// Word file, into RGB as it was decoded, which happens to an image whose inks can't be kept, such as
-    /// one with transparency. Those of a drawing or a Word file are noted only when it opens as a
-    /// document of its own.
+    /// one with transparency, and to the inks of a PDF's soft mask that become grays. Those of a drawing,
+    /// a Word file or a PDF are noted only when it opens as a document of its own.
     pub(crate) inks: Option<InkSource>,
     /// A PSD or PSB file read as its merged image because its layers couldn't be read.
     pub(crate) layers_unread: bool,
@@ -95,6 +95,12 @@ impl Loaded {
     /// .dwt file), which opens as a new untitled document.
     fn is_template(&self) -> bool {
         self.doc.template || matches!(self.format.id, "ait" | "template" | "cdt" | "dwt")
+    }
+
+    /// Were the layers of the file read this time, a PSD's own or those of a PDF's or `.ai`'s editing copy, when they
+    /// were in `first`, an earlier read of it?
+    pub(super) fn has_layers_of(&self, first: &Loaded) -> bool {
+        (first.layers_unread || !self.layers_unread) && (self.editing_data || !first.editing_data)
     }
 
     /// The file with the grid of Preferences › Guides & Grid, unless it is a native document (also
@@ -1592,14 +1598,24 @@ impl<'a> FileBytes<'a> {
         }
     }
 
+    /// Whether keeping this file as a shared buffer allocates another copy.
+    pub fn copies_to_shared(self) -> bool {
+        match self {
+            Self::Borrowed(_) => true,
+            Self::Shared(bytes) => has_excess_capacity(bytes),
+        }
+    }
+
     /// Returns the file bytes to keep after this read. Reuses a shared buffer if its spare capacity
     /// is at most one eighth of the file size. Copies borrowed bytes and shared bytes with more
     /// spare capacity.
     pub fn to_shared(self) -> Arc<Vec<u8>> {
-        match self {
-            Self::Borrowed(bytes) => Arc::new(bytes.to_vec()),
-            Self::Shared(bytes) if has_excess_capacity(bytes) => Arc::new(bytes.to_vec()),
-            Self::Shared(bytes) => Arc::clone(bytes),
+        if let Self::Shared(bytes) = self
+            && !self.copies_to_shared()
+        {
+            Arc::clone(bytes)
+        } else {
+            Arc::new(self.bytes().to_vec())
         }
     }
 
@@ -1967,9 +1983,9 @@ fn excerpt_errors_are_returned_without_a_whole_file_read() {
     assert!(!file.is_held_whole());
 }
 
-/// [`load_with`], the inks of a raster image file or of a drawing's images turned into RGB with the
-/// color settings `through` where they can't be kept. Without them, a raster image file's go through
-/// the working settings and a drawing's through the active ones.
+/// [`load_with`], the inks of a raster image file, of a drawing's images or of a PDF's art turned into
+/// RGB with the color settings `through` where they can't be kept. Without them, a raster image file's
+/// go through the working settings and those of the others through the active ones.
 fn load_through(
     name: &str,
     source: FileSource<'_>,
@@ -2000,7 +2016,31 @@ fn load_through(
         }
         _ => None,
     };
-    loaded(format, source, &reading, read, &raster_inks, fonts_generation, original_len)
+    if read.is_some() || !matches!(format.id, "pdf" | "ai" | "ait") {
+        return loaded(format, source, &reading, read, &raster_inks, fonts_generation, original_len);
+    }
+    loaded_noting_inks(format, source, &reading, &raster_inks, fonts_generation, original_len)
+}
+
+/// [`loaded`] for a PDF or `.ai` file, with the inks of its art noted ([`importing_drawing`]). It is apart
+/// from [`load_through`], which waits while an EPS file reads the files placed in it: the documents
+/// passed on here would take stack at each level.
+#[inline(never)]
+fn loaded_noting_inks(
+    format: &'static Format,
+    source: FileSource<'_>,
+    reading: &Reading<'_>,
+    raster_inks: &std::sync::Arc<Cms>,
+    fonts_generation: u64,
+    original_len: Option<u64>,
+) -> Result<Loaded> {
+    let mut noted = None;
+    let mut read =
+        importing_drawing(&mut noted, reading.through, || loaded(format, source, reading, None, raster_inks, fonts_generation, original_len));
+    if let Ok(loaded) = &mut read {
+        loaded.inks = noted;
+    }
+    read
 }
 
 /// What a [`Reader::Source`] made of a file, with the file's format when it is another one.
@@ -3477,16 +3517,23 @@ impl ReadFile {
     }
 
     /// Select the source before asking about its color profile or finishing the read. A confirmed
-    /// editable import reads the captured bytes under the caller's open scope.
+    /// editable import reads the captured bytes under the caller's open scope. A later change of the color
+    /// settings decodes the chosen layers again, not the PDF fallback ([`Self::decode_again`]).
     pub fn choose_editable_layers(&mut self, editable: bool) -> Result<()> {
         if let Some(snapshot) = self.editable_alternative.take()
             && editable
         {
             let opts = LoadOptions { trust_editing_data: true, color_mode: None, ..self.opts.clone() };
-            let alternative = load_source_with(&snapshot.name, FileSource::Shared(&snapshot.bytes), &opts)?;
+            let input = FileSource::Shared(&snapshot.bytes);
+            let alternative = load_to_open(&snapshot.name, input, &opts)?;
             if !alternative.editing_data {
                 return Err(err("couldn't open the file from its editable layers"));
             }
+            self.source = match self.rest {
+                Some(rest) => InkFile::of(&snapshot.name, input, &alternative, rest)?,
+                None => None,
+            };
+            self.opts.trust_editing_data = true;
             self.loaded = alternative;
         }
         Ok(())
@@ -3651,7 +3698,7 @@ impl ReadFile {
     /// to. A cancel, an error, leaves the file as it was. When the file can't be decoded again, such as
     /// for lack of memory, or the profile its answer assigned is no longer loaded, before the decoding or
     /// after it, the file keeps the colors it was decoded in, with a note ([`OLD_INK_COLORS`]). So does
-    /// a file whose layers were read and now can't be, only its merged image: it keeps its layers. So do
+    /// a file whose layers were read and now can't be, only its merged image or its PDF part: it keeps its layers. So do
     /// linked pages whose previews can't be drawn again.
     /// The file as it was first read is kept until the linked files are read ([`Self::keep_first_read`]).
     fn decode_again(&mut self) -> Result<()> {
@@ -3675,7 +3722,7 @@ impl ReadFile {
         };
         let loaded = file
             .and_then(|file| decode(file).ok())
-            .filter(|again| self.loaded.layers_unread || !again.layers_unread)
+            .filter(|again| again.has_layers_of(&self.loaded))
             .filter(|again| !(opts.link_pages && lost_previews(&self.loaded.doc, &again.doc)));
         let rest = source.rest;
         #[cfg(test)]
@@ -4013,20 +4060,16 @@ const KEPT_NOT_SHOWN: &str = "the CMYK profile the image embeds was kept, and it
 /// has them, and the document is not assigned the profile. An image whose embedded profile can't
 /// convert keeps showing its inks through the working CMYK profile, or the one the document is
 /// assigned, with a note saying so → the notes, each once. Under other policies the images are left as
-/// they are, and so are those of a document that opens in CMYK mode, which shows every image's inks
-/// through its own profile, with a note when the answer to the file's question keeps their profile.
+/// they are ([`ImagePolicies::open`] sets those it could not convert), and so are those of a document
+/// that opens in CMYK mode, which shows every image's inks through its own profile, with a note when
+/// the answer to the file's question keeps their profile.
 fn show_embedded_cmyk_profiles(policies: &ImagePolicies, d: &mut Document) -> Vec<String> {
     if !policies.own_profiles() {
         let chosen = policies.keeps_cmyk_profiles() && policies.chosen(true);
         let kept = chosen && d.images.values().any(|blob| blob.cmyk_icc_profile().is_some());
         return if kept { vec![KEPT_NOT_SHOWN.to_owned()] } else { Vec::new() };
     }
-    let other = if d.color_profiles.cmyk.is_some() { super::imagepolicy::DOCUMENT_PROFILE } else { "working CMYK profile" };
-    let (keys, notes) = super::imagepolicy::shown_through_own_profile(other, &d.images);
-    if !keys.is_empty() {
-        d.edit_nodes_where(|n| matches!(&n.kind, NodeKind::Image(im) if keys.contains(&im.key)), |n| n.extras_mut().embedded_profile = true);
-    }
-    notes
+    super::imagepolicy::show_opened_through_own_profile(d, |_, _| true)
 }
 
 /// The PDF `name` (`bytes`, read from `path`) opened with `linkPages`: its pages as placed documents
@@ -4452,7 +4495,8 @@ pub(super) fn new_from_template(s: &mut Session, p: &Value) -> Result<Value> {
         Some(path) => (path, reader::input(path, &Value::Null, || super::read_document_file(path))?),
         None => {
             if let Some(data) = str_param(p, "dataBase64") {
-                super::check_document_data(str_param(p, "name").unwrap_or("Untitled"), data, super::freehand_input_limit())?;
+                let name = crate::cmd::text_or_null(p, "name", "file.newFromTemplate")?.unwrap_or("Untitled");
+                super::check_document_data(name, data, super::freehand_input_limit())?;
             }
             let src = source(p, "file.newFromTemplate")?;
             (src.name, src.bytes.into())
@@ -4609,13 +4653,20 @@ pub(crate) fn check_not_lossy_overwrite(st: &crate::DocState, target: &str, p: &
 
 /// The refusal to write `target`, a file the document was read from, when reading it left out `losses`.
 fn lossy_overwrite(target: &str, losses: &[String], cmd: &str) -> EngineError {
-    let what = losses_summary(losses);
-    bad(
-        cmd,
-        format!(
-            "{target} is the file this document was read from, and reading it left things out ({what}): writing over it would lose them for good. Write another file instead, or pass acknowledgeLoss: true to replace it anyway"
+    match listed_losses(losses) {
+        (what, 0) => bad(
+            cmd,
+            format!(
+                "{target} is the file this document was read from, and reading it left things out ({what}): writing over it would lose them for good. Write another file instead, or pass acknowledgeLoss: true to replace it anyway"
+            ),
         ),
-    )
+        (what, n) => bad(
+            cmd,
+            format!(
+                "{target} is the file this document was read from, and reading it left things out ({what}; {n} more): writing over it would lose them for good. Write another file instead, or pass acknowledgeLoss: true to replace it anyway"
+            ),
+        ),
+    }
 }
 
 /// The files the document was read from and what reading each left out, when a write to one of them
@@ -4648,13 +4699,19 @@ pub fn overwrite_losses<'a>(st: &'a crate::DocState, target: &str, p: &Value) ->
     if bool_or(p, "acknowledgeLoss", false) { None } else { document_losses(st, target, p) }
 }
 
-/// Up to three of `losses`, quoted, and how many more.
+/// Up to three of `losses`, quoted, and how many more, as one English text.
 pub fn losses_summary(losses: &[String]) -> String {
-    let mut what = losses.iter().take(3).map(|n| format!("“{n}”")).collect::<Vec<_>>().join("; ");
-    if losses.len() > 3 {
-        what.push_str(&format!("; {} more", losses.len() - 3));
+    match listed_losses(losses) {
+        (what, 0) => what,
+        (what, more) => format!("{what}; {more} more"),
     }
-    what
+}
+
+/// Up to three of `losses`, quoted, and how many more there are, for a message that has a wording for each case.
+pub(crate) fn listed_losses(losses: &[String]) -> (String, usize) {
+    const NAMED: usize = 3;
+    let what = losses.iter().take(NAMED).map(|n| format!("“{n}”")).collect::<Vec<_>>().join("; ");
+    (what, losses.len().saturating_sub(NAMED))
 }
 
 /// The real path of the file at `path` when it is there. An export makes the folders its files go

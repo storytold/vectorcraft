@@ -1167,6 +1167,7 @@ fn arb_svg_attr() -> impl Strategy<Value = String> {
         "overflow",
         "data-vc-blend",
         "data-vc-glow-gain",
+        "data-vc-from-outline",
         "data-vc-face",
         // SVG Interactivity: event attributes, kept as text.
         "onclick",
@@ -6175,8 +6176,8 @@ proptest! {
     }
 
     /// A `.ai` whose legacy type is set in a CJK composite font (a predefined CMap the reader
-    /// carries, one it reads through another, one it decodes byte by byte, a Unicode CMap, or a
-    /// name that only looks like one), with any bytes in its strings.
+    /// carries, one it reads through another, one it can't read, a Unicode CMap, or a name that
+    /// only looks like one), with any bytes in its strings.
     #[test]
     fn ai_legacy_type_in_cjk_fonts_never_panics(
         cmap in prop::sample::select(vec![
@@ -8805,9 +8806,9 @@ proptest! {
 /// files, a dialog, menu commands, E4X, an operator and a message to another app.
 const SCRIPT_SAMPLE: &str = concat!(
     "#target acme_2-12-en_US\n",
+    "#targetengine session\n",
     "//@include \"lib/util.jsxinc\"\n",
     "#includepath \"lib;shared\"\n",
-    "#targetengine session\n",
     "var doc = app.activeDocument;\n",
     "var w = new Window(\"dialog { text: 'Tidy' }\");\n",
     "var f = File.saveDialog('Save'); f.open('w'); f.write(doc.acmeName); f.close();\n",

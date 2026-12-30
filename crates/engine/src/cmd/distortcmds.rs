@@ -13,13 +13,13 @@ use vectorcraft_tools::distort::liquify::{Dabber, LiquifyParams, PathStroke, Res
 use vectorcraft_tools::distort::perspective::{self as persp, DrawnRun, PerspectiveGrid, Plane};
 use vectorcraft_tools::distort::{
     PinSet, arap, bounds_in_perspective, closed_stroke, has_closed_subpath, mesh_for, points_by_member, project_node_with, runs_round,
-    smooth_closed_start, stroke_owner, warp_from_rest, warp_node_with,
+    smooth_closed_start, start_warp_corner_axes, stroke_owner, warp_from_rest, warp_node_with,
 };
 
 use super::edit::{duplicate_in, outermost, refuse_symbol_part, selected_roots};
 use super::{
-    CommandSpec, Result, Session, bad, check_numbers, check_switches, cmd, f64_or, f64_req, finite_numbers, has_doc, has_selection, matrix_param,
-    named_id, named_ids, number_or, object_param, ok, point_indices, point_param, str_param, switch_or, targets, text_param, u64_req,
+    CommandSpec, Result, Session, bad, check_numbers, check_switches, cmd, f64_req, finite_numbers, has_doc, has_selection, in_range, matrix_param,
+    named_id, named_ids, number_in, number_or, object_param, ok, point_indices, point_param, str_param, switch_or, targets, text_param, u64_req,
 };
 use crate::EngineError;
 
@@ -94,7 +94,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Puppet Warp",
             [],
             None,
-            "{id?|ids? (default: selection; an object listed twice is warped once), pins: [[x,y]…] (current pin positions), moved: [[x,y]…] (targets, same length), angles?: [deg|null…] (same length: the turn the art takes around each pin, clockwise, as Alt-dragging around a pin does; null leaves it free), expand?: pt, rest?: bool, auto?: bool (as object.puppetWarp.pins reports; ignored)} as-rigid-as-possible mesh warp of anchors and handles. rest: true = the Puppet Warp tool's pins: `pins` are points on the shape the pins started from (object.puppetWarp.pins), each must be on its mesh, the warp replaces the previous one instead of adding to it, and the pins are kept with the document for Undo (an empty list removes them all, leaving the art as it is)",
+            "{id?|ids? (default: selection; an object listed twice is warped once), pins: [[x,y]…] (current pin positions), moved: [[x,y]…] (targets, same length), angles?: [deg|null…] (same length: the turn the art takes around each pin, clockwise, as Alt-dragging around a pin does; null leaves it free), expand?: pt 0..1000 (3), rest?: bool, auto?: bool (as object.puppetWarp.pins reports; ignored)} as-rigid-as-possible mesh warp of anchors and handles. rest: true = the Puppet Warp tool's pins: `pins` are points on the shape the pins started from (object.puppetWarp.pins), each must be on its mesh, the warp replaces the previous one instead of adding to it, and the pins are kept with the document for Undo (an empty list removes them all, leaving the art as it is)",
             has_doc,
             puppet_warp
         ),
@@ -103,7 +103,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Puppet Warp Pins",
             [],
             None,
-            "{id?|ids? (default: selection), expand?: pt} → {ids, pins, moved, angles, expand, rest: true, auto} the Puppet Warp pins on the art: pins = where each sits on the shape they started from, moved = where it is now, angles = the turn it holds (deg clockwise, null = free); auto: none placed yet (the tool's automatic pins: the centre and the end of each limb). Change moved/angles (or add/remove pins) and pass it back to object.puppetWarp",
+            "{id?|ids? (default: selection), expand?: pt 0..1000 (3)} → {ids, pins, moved, angles, expand, rest: true, auto} the Puppet Warp pins on the art: pins = where each sits on the shape they started from, moved = where it is now, angles = the turn it holds (deg clockwise, null = free); auto: none placed yet (the tool's automatic pins: the centre and the end of each limb). Change moved/angles (or add/remove pins) and pass it back to object.puppetWarp",
             has_doc,
             puppet_pins
         ),
@@ -461,7 +461,7 @@ fn edit_width(s: &mut Session, label: &str, id: NodeId, select: bool, f: impl Fn
 fn width_point_set(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "stroke.widthPoint.set";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
-    let t = f64_req(p, "t", C)?.clamp(0.0, 1.0);
+    let t = in_range(f64_req(p, "t", C)?, "t", (0.0, 1.0), C)?;
     let (left, right) = (f64_req(p, "left", C)?, f64_req(p, "right", C)?);
     if !(left.is_finite() && right.is_finite()) || left < 0.0 || right < 0.0 || left.max(right) > 1.0e5 {
         return Err(bad(C, "left/right must be non-negative widths"));
@@ -619,7 +619,7 @@ fn width_point_set(s: &mut Session, p: &Value) -> Result<Value> {
 fn width_point_copy(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "stroke.widthPoint.copy";
     let id = object_param(p, "id", C)?.ok_or_else(|| bad(C, "missing id"))?;
-    let t = f64_req(p, "t", C)?.clamp(0.0, 1.0);
+    let t = in_range(f64_req(p, "t", C)?, "t", (0.0, 1.0), C)?;
     let select = switch_or(p, "select", false, C)?;
     // When the profile comes out as it was (the copy replaces a side of a discontinuous point that has
     // its widths already), the document and its undo history stay as they are.
@@ -1096,7 +1096,7 @@ fn puppet_ids(p: &Value, default: impl FnOnce() -> Result<Vec<NodeId>>) -> Resul
 
 fn puppet_warp(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.puppetWarp";
-    check_numbers(p, &["expand"], C)?;
+    let expand = expand_param(p, C)?;
     let pins = points_of(p, "pins").ok_or_else(|| bad(C, "pins must be [[x,y]…]"))?;
     let moved = points_of(p, "moved").ok_or_else(|| bad(C, "moved must be [[x,y]…]"))?;
     let rest = switch_or(p, "rest", false, C)?;
@@ -1113,7 +1113,6 @@ fn puppet_warp(s: &mut Session, p: &Value) -> Result<Value> {
         Ok(s.doc()?.selection.objects.clone())
     };
     let ids = if rest { puppet_ids(p, selected)? } else { outermost(&s.doc()?.doc, puppet_ids(p, || selected_roots(s))?) };
-    let expand = f64_or(p, "expand", 3.0).clamp(0.0, 1000.0);
     let angles: Vec<Option<f64>> = match p.get("angles") {
         None | Some(Value::Null) => vec![None; pins.len()],
         Some(Value::Array(a)) if a.len() == pins.len() && a.iter().all(|v| v.is_null() || v.is_number()) => {
@@ -1143,8 +1142,12 @@ fn puppet_warp(s: &mut Session, p: &Value) -> Result<Value> {
     let deformed = arap::deform(&mesh, &pins);
     let f = |q: Point| mesh.map(&deformed, q);
     s.edit("Puppet Warp", |d, _| {
+        let placements = d.corner_placements(ids.iter().copied());
         for id in &ids {
             let n = d.node_mut(*id).ok_or(EngineError::NoNode(*id))?;
+            if let Some(&placement) = placements.get(id) {
+                start_warp_corner_axes(n, placement, None);
+            }
             warp_node_with(n, &f);
         }
         Ok(())
@@ -1158,10 +1161,14 @@ pub(crate) fn drop_puppet_pins(st: &mut crate::DocState) {
     st.change_unsaved(|d| Arc::make_mut(d).puppet = None);
 }
 
+/// `expand` of the Puppet Warp commands: how far the mesh reaches past the art, 0 to 1000 pt (3 by default).
+fn expand_param(p: &Value, cmd: &str) -> Result<f64> {
+    number_in(p, "expand", 3.0, (0.0, 1000.0), cmd)
+}
+
 fn puppet_pins(s: &mut Session, p: &Value) -> Result<Value> {
-    check_numbers(p, &["expand"], "object.puppetWarp.pins")?;
+    let expand = expand_param(p, "object.puppetWarp.pins")?;
     let ids = puppet_ids(p, || Ok(s.doc()?.selection.objects.clone()))?;
-    let expand = f64_or(p, "expand", 3.0).clamp(0.0, 1000.0);
     let set = PinSet::of(&s.doc()?.doc, &ids, expand).ok_or_else(|| EngineError::Other("nothing to warp".into()))?;
     let mut v = set.params(&set.pins, expand);
     v["auto"] = json!(set.auto);

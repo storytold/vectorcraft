@@ -10,7 +10,7 @@ pub(super) use vectorcraft_doc::{default_gray, default_series_color};
 
 use super::axis::radar_axis;
 use super::generate::is_dark;
-use super::labels::{Line, Role, filled_lines_on, kept_line_angle, kept_line_rows, label_para, label_size, label_style, line_slot, type_stretch};
+use super::labels::{Line, Role, kept_line_angle, kept_line_rows, label_para, label_size, label_style, line_slot, type_stretch};
 use super::{
     Affine, Arc, CharStyle, Color, ColorMode, Document, GraphKind, GraphSpec, HashMap, Node, NodeId, NodeKind, Paint, Rect, Result, default_black,
     default_white, refresh_bounds,
@@ -507,8 +507,7 @@ fn may_be_band(n: &Node, width: f64) -> bool {
 /// between blank cells, and it is a band when two neighboring points of it are in different places. A radar series draws
 /// one line around two or more categories, a band when a value is plotted away from the center.
 fn lines_filled(g: &GraphSpec, i: usize) -> Vec<bool> {
-    let series = g.rows.iter().map(Vec::len).max().unwrap_or(0).clamp(1, vectorcraft_doc::MAX_GRAPH_SERIES);
-    if !g.connect_points || !filled_lines_on(g, series) {
+    if !g.connect_points || !g.draws_filled_lines() {
         return Vec::new();
     }
     let cells = g.cells();
@@ -1209,6 +1208,11 @@ fn graph_label_of(doc: &Document, id: NodeId, own: &mut HashMap<NodeId, HashMap<
     None
 }
 
+/// The labels that graph `n` generates.
+pub fn labels_of(n: &Node) -> Vec<NodeId> {
+    n.extras().graph.as_deref().map_or_else(Vec::new, |g| own_labels(n, g).into_iter().map(|(id, _)| id).collect())
+}
+
 /// The generated labels of graph `n` (with spec `g`) and what each shows, as [`graph_labels`] finds them.
 fn own_labels(n: &Node, g: &GraphSpec) -> Vec<(NodeId, Role)> {
     let mut out = vec![];
@@ -1387,6 +1391,68 @@ pub fn follow_wedge_shades(n: &mut Node, was: &HashMap<NodeId, Vec<bool>>, mode:
     }
 }
 
+/// The graphs that generate the legend labels among `ids`, each once, with the first of those labels.
+pub fn legend_label_graphs(doc: &Document, ids: &[NodeId]) -> Vec<(NodeId, NodeId)> {
+    let mut own = HashMap::new();
+    let mut seen = HashSet::new();
+    ids.iter()
+        .filter_map(|id| Some((graph_label_of(doc, *id, &mut own)?, *id)))
+        .filter(|((graph, role), _)| *role == Role::Legend && seen.insert(*graph))
+        .map(|((graph, _), id)| (graph, id))
+        .collect()
+}
+
+/// Give the white characters of the legend labels among `ids` whose pie picks their fill
+/// ([`GraphSpec::picks_legend_fill`]) the black fill and the overprint the pie keeps, so that an edit of their styles sees
+/// the attributes a redraw starts from. [`set_wedge_contrast`] draws them white again.
+pub fn drop_wedge_contrast(doc: &mut Document, ids: &[NodeId]) {
+    let mode = doc.color_mode;
+    let mut own = HashMap::new();
+    let picked: Vec<(NodeId, CharStyle)> = ids
+        .iter()
+        .filter_map(|id| {
+            let (graph, role) = graph_label_of(doc, *id, &mut own)?;
+            let g = doc.node(graph)?.extras().graph.as_deref()?;
+            (role == Role::Legend && g.picks_legend_fill()).then(|| (*id, label_style(g, role, mode)))
+        })
+        .collect();
+    let converted: LazyCell<Vec<[f32; 3]>> = LazyCell::new(converted_black_and_white);
+    for (id, kept) in picked {
+        let Some(NodeKind::Text(t)) = doc.node_mut(id).map(|n| &mut n.kind) else { continue };
+        for r in t.runs.iter_mut().filter(|r| !is_dark(&r.style.fill) && black_or_white(&r.style.fill, &converted)) {
+            (r.style.fill, r.style.overprint_fill) = (kept.fill.clone(), kept.overprint_fill);
+        }
+    }
+}
+
+/// Give the white characters of the legend labels of graph `n` the black of color mode `mode` when the graph picks their
+/// fill ([`GraphSpec::picks_legend_fill`]), as [`drop_wedge_contrast`] does for some labels.
+pub fn drop_label_contrast(n: &mut Node, mode: ColorMode) {
+    if n.extras().graph.as_deref().is_some_and(picks_legend_fill) {
+        let on_light: HashMap<NodeId, bool> = legend_labels(n).into_iter().map(|t| (t.id, false)).collect();
+        let converted: LazyCell<Vec<[f32; 3]>> = LazyCell::new(converted_black_and_white);
+        set_legend_fills(n, &on_light, mode, |fill, _| !is_dark(fill) && black_or_white(fill, &converted));
+    }
+}
+
+/// Give the black and white legend labels of graph `n` the contrast a redraw sets when the graph picks their fill
+/// ([`GraphSpec::picks_legend_fill`]): white on a dark wedge, black on a light one.
+pub fn set_label_contrast(n: &mut Node, mode: ColorMode) {
+    if n.extras().graph.as_deref().is_some_and(picks_legend_fill) {
+        restore_own_contrast(n, mode);
+    }
+}
+
+/// [`set_label_contrast`] for each of `graphs`.
+pub fn set_wedge_contrast(doc: &mut Document, graphs: &[NodeId]) {
+    let mode = doc.color_mode;
+    for graph in graphs {
+        if let Some(n) = doc.node_mut(*graph) {
+            set_label_contrast(n, mode);
+        }
+    }
+}
+
 /// The pies in `n` that [`wedge_shades`] read as `was` with a wedge that now shows a fill of the other darkness.
 fn reshaded_pies(n: &Node, was: &HashMap<NodeId, Vec<bool>>) -> Vec<NodeId> {
     let mut changed = vec![];
@@ -1421,17 +1487,23 @@ pub fn recolor_with_wedge_labels(d: &mut Document, recolor: impl FnOnce(&mut Doc
     recolored
 }
 
+/// Set the legend labels of pie `n` as a redraw in a document of color mode `mode` sets them on their wedges. Only black
+/// characters on a dark wedge and white ones on a light wedge change ([`black_or_white`]); characters in another color
+/// keep it.
+fn restore_own_contrast(n: &mut Node, mode: ColorMode) {
+    let on_dark = match n.extras().graph.as_deref() {
+        Some(g) => redrawn_on_dark(n, g).unwrap_or_else(|| legend_on_dark(n, g)),
+        None => HashMap::new(),
+    };
+    let converted: LazyCell<Vec<[f32; 3]>> = LazyCell::new(converted_black_and_white);
+    set_legend_fills(n, &on_dark, mode, |fill, dark| is_dark(fill) == dark && black_or_white(fill, &converted));
+}
+
 /// Set the legend labels of the pies `ids` in `n` (`n` itself or ones inside it, opacity-mask art included) as a redraw
-/// in a document of color mode `mode` sets them on their wedges. Only black characters on a dark wedge and white ones on
-/// a light wedge change ([`black_or_white`]); characters in another color keep it.
+/// in a document of color mode `mode` sets them on their wedges ([`restore_own_contrast`]).
 fn restore_contrast(n: &mut Node, ids: &[NodeId], mode: ColorMode) {
     if ids.contains(&n.id) {
-        let on_dark = match n.extras().graph.as_deref() {
-            Some(g) => redrawn_on_dark(n, g).unwrap_or_else(|| legend_on_dark(n, g)),
-            None => HashMap::new(),
-        };
-        let converted: LazyCell<Vec<[f32; 3]>> = LazyCell::new(converted_black_and_white);
-        set_legend_fills(n, &on_dark, mode, |fill, dark| is_dark(fill) == dark && black_or_white(fill, &converted));
+        restore_own_contrast(n, mode);
     }
     let holds = |c: &Node| {
         let mut found = false;
@@ -1482,8 +1554,15 @@ fn converted_black_and_white() -> Vec<[f32; 3]> {
 }
 
 /// The legend labels of graph `n`: the type in its Legend group, as [`own_labels`] finds them.
-fn legend_labels(n: &Node) -> Vec<&Node> {
+pub(super) fn legend_labels(n: &Node) -> Vec<&Node> {
     legend_in(n.children().map_or(&[], |c| c.as_slice()))
+}
+
+/// The value and category labels of graph `n`: the type in its Axes group, as [`own_labels`] finds them.
+pub(super) fn axis_labels(n: &Node) -> Vec<&Node> {
+    let axes = n.children().into_iter().flatten().filter(|c| is_axes_group(c));
+    let labels = axes.flat_map(|c| c.children().into_iter().flatten()).map(|t| t.as_ref());
+    labels.filter(|t| matches!(t.kind, NodeKind::Text(_))).collect()
 }
 
 /// The type in the Legend group among a graph's `children`.
@@ -1980,9 +2059,10 @@ pub fn capture_label_paragraphs(doc: &mut Document, ids: &[NodeId], change: &dyn
 
 /// Run `change` on type in the character style and paragraph attributes labels of each kind are drawn with in a document
 /// of color mode `mode`, and keep in graph `g` those it changed, so that labels a style edit changed look the same when
-/// the graph is drawn again. On a graph that colors its legend labels itself ([`picks_legend_fill`]), their fill stays
-/// the graph's black or white.
-pub fn update_kept_labels(g: &mut GraphSpec, mode: ColorMode, change: &mut dyn FnMut(&mut vectorcraft_doc::TextObject)) {
+/// the graph is drawn again. `given` is the fill the edited styles now give the legend labels. When `change` leaves them
+/// that fill, it is their own, black included. Otherwise, on a graph that colors its legend labels itself
+/// ([`picks_legend_fill`]), their fill stays the graph's black or white.
+pub fn update_kept_labels(g: &mut GraphSpec, mode: ColorMode, given: Option<&Paint>, change: &mut dyn FnMut(&mut vectorcraft_doc::TextObject)) {
     let picks_fill = picks_legend_fill(g);
     for role in [Role::Value, Role::Category, Role::Legend] {
         let (style, para) = (label_style(g, role, mode), label_para(&g.label_styles, role));
@@ -1990,11 +2070,14 @@ pub fn update_kept_labels(g: &mut GraphSpec, mode: ColorMode, change: &mut dyn F
         let mut t = vectorcraft_doc::TextObject::point(craft_geom::Point::ZERO, "0", style.clone());
         t.para = para.clone();
         change(&mut t);
-        if let Some(r) = t.runs.first_mut().filter(|_| picks_fill && role == Role::Legend) {
+        let own = role == Role::Legend && given.is_some() && t.runs.first().map(|r| &r.style.fill) == given;
+        if let Some(r) = t.runs.first_mut().filter(|_| picks_fill && role == Role::Legend && !own) {
             r.style.fill.clone_from(&style.fill);
         }
-        let now = t.runs.into_iter().next().map(|r| r.style).filter(|st| *st != style);
-        if now.is_some() && role == Role::Legend {
+        let now = t.runs.into_iter().next().map(|r| r.style).filter(|st| own || *st != style);
+        if own {
+            styles.legend_fill_set = true;
+        } else if now.is_some() && role == Role::Legend {
             styles.mark_own_legend_fill();
         }
         let (kept, kept_para) = match role {
@@ -2013,15 +2096,15 @@ pub fn update_kept_labels(g: &mut GraphSpec, mode: ColorMode, change: &mut dyn F
 
 /// The object rows graph label `n` shows ([`vectorcraft_doc::LabelRows`]): the paint, weight, opacity, blend mode and
 /// overprint of its topmost visible fill and stroke row, its object opacity and blend mode, and where those rows paint. A
-/// placed gradient is kept without its placement, so it fits each label it lands on. `None`: no visible row, opaque and
-/// Normal.
+/// placed gradient is kept without its placement, so it fits each label it lands on, with its aspect ratio and focal
+/// point. `None`: no visible row, opaque and Normal.
 pub fn label_rows(n: &Node) -> Option<vectorcraft_doc::LabelRows> {
     use vectorcraft_doc::AppearanceItem;
     let items = &n.appearance.items;
     let top = |fill: bool| items.iter().rposition(|it| it.is_fill() == fill && it.visible());
     let opacity = |o: f32| (o != 1.0).then_some(o);
     let blend = |b: BlendMode| (b != BlendMode::Normal).then_some(b);
-    let unplaced = super::unplaced;
+    let unplaced = super::unplaced_in_shape;
     let mut rows = vectorcraft_doc::SeriesPaint { opacity: opacity(n.opacity), blend: blend(n.blend), ..Default::default() };
     let (fill, stroke) = (top(true), top(false));
     if let Some(f) = fill.and_then(|i| items.get(i)) {
@@ -2501,11 +2584,13 @@ pub fn capture_label_overprint(doc: &mut Document, edited: &[(NodeId, bool)]) ->
 }
 
 /// Whether `shown`, a paint on graph art, is the paint `kept` that its graph keeps for it, gradients without their
-/// placement, which follows the art's box. Document Color Mode and Convert to Grayscale convert the default black and grays
-/// that the art shows like any color, and those a graph keeps in black ink not at all or to the other color mode's: the
-/// RGB default converted ([`is_converted`]) counts as the same paint as the default in either mode ([`rgb_default`]), and
-/// so does the gray that Convert to Grayscale makes of the kept ink itself. Beside a kept solid black ink, another black
-/// counts only when it is what the color settings of `doc` make of RGB black.
+/// placement, aspect ratio and focal point, which the overprint does not depend on.
+///
+/// Document Color Mode and Convert to Grayscale convert the default black and grays that the art shows like any color,
+/// and those a graph keeps in black ink not at all or to the other color mode's: the RGB default converted
+/// ([`is_converted`]) counts as the same paint as the default in either mode ([`rgb_default`]), and so does the gray that
+/// Convert to Grayscale makes of the kept ink itself. Beside a kept solid black ink, another black counts only when it is
+/// what the color settings of `doc` make of RGB black.
 fn is_kept_paint(doc: &Document, kept: &Paint, shown: &Paint) -> bool {
     if super::unplaced(kept) == super::unplaced(shown) {
         return true;
@@ -2888,7 +2973,7 @@ fn run_paint_change(was: &Node, now: &Node, fill: bool) -> Option<(CharStyle, Ve
     if changed.is_empty() {
         return None;
     }
-    let unplaced = super::unplaced;
+    let unplaced = super::unplaced_in_shape;
     let mut style = first_now.clone();
     (style.fill, style.stroke) = (unplaced(&style.fill), unplaced(&style.stroke));
     // Character strokes are drawn in text space, scaled by the type's transform.

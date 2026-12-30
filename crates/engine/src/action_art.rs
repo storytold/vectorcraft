@@ -24,12 +24,16 @@ use crate::{DocState, Session};
 /// objects that the step with that mark made, or to `<mark>:in:<n>/<count>` for the objects inside
 /// those.
 pub const PICKED_ART: &str = "pickedArt";
+/// The commands that paint or fade the gradient mesh points their `meshPoints` param lists, and note them for a replay.
+pub const PAINTS_MESH_POINTS: [&str; 4] = ["paint.setFill", "paint.lastColor", "paint.sampleColor", "transparency.set"];
 
 /// The params that hold one object id, and those that hold a list of them.
 const ID_KEYS: [&str; 2] = ["id", "member"];
 const ID_LIST_KEYS: [&str; 4] = ["ids", "range", "slices", crate::cmd::select::RESTORED_NEW_ART];
 /// The params that hold a list of objects with an `id` each: the points, handles and paths a step acts on.
 const ITEM_LIST_KEYS: [&str; 5] = ["items", "handles", "with", "points", "meshPoints"];
+/// The param that lists neighbors of the edited paths by `id`: art that earlier steps need not have made.
+const NEIGHBOR_LIST_KEY: &str = "follow";
 const OPERAND_KEYS: [&str; 7] = ["target", "group", "layer", "path", "parent", "source", "boundary"];
 /// The operands that are an object holding one id, and that id's key: the paths a drawing tool
 /// continues, joins or redraws, the type a paste goes into, and the shapes a connector binds to.
@@ -117,7 +121,7 @@ fn moves_history(command: &str) -> bool {
 }
 
 /// Whether another document can be the active one after `command`.
-fn changes_document(command: &str) -> bool {
+pub(crate) fn changes_document(command: &str) -> bool {
     can_switch_document(command) || command == "file.recovery.restore"
 }
 
@@ -328,6 +332,12 @@ fn names_document_art(command: &str, params: &Value) -> bool {
     !command.starts_with("history.") && params.get("sourceDocument").is_none()
 }
 
+/// Whether a replay of the command leaves out what it finds at `place` when that is not among its targets: the
+/// gradient mesh points a paint or an opacity goes to.
+fn leaves_out_unmade(command: &str, place: &str) -> bool {
+    PAINTS_MESH_POINTS.contains(&command) && place.starts_with("/meshPoints/")
+}
+
 fn single_id(params: &Value, key: &str) -> Option<(String, u64)> {
     params.get(key).and_then(Value::as_u64).map(|id| (format!("/{key}"), id))
 }
@@ -361,7 +371,8 @@ fn art_operand(command: &str, key: &str) -> bool {
     }
 }
 
-/// The JSON pointers and values of the step's single object and layer operands.
+/// The JSON pointers and values of the step's single object and layer operands, of the neighbors it lists, and of the
+/// paths whose edges those lie on.
 fn operand_places<'a>(command: &'a str, params: &'a Value) -> impl Iterator<Item = (String, u64)> + 'a {
     let plain = OPERAND_KEYS
         .into_iter()
@@ -371,7 +382,23 @@ fn operand_places<'a>(command: &'a str, params: &'a Value) -> impl Iterator<Item
         .into_iter()
         .filter(move |_| names_document_art(command, params))
         .filter_map(move |(key, id)| Some((format!("/{key}/{id}"), params.get(key)?.get(id)?.as_u64()?)));
-    plain.chain(objects)
+    let neighbors = params.get(NEIGHBOR_LIST_KEY).filter(|_| names_document_art(command, params));
+    let neighbors = neighbors.and_then(Value::as_array).into_iter().flatten().enumerate();
+    let neighbors = neighbors.filter_map(|(i, item)| Some((format!("/{NEIGHBOR_LIST_KEY}/{i}/id"), item.get("id")?.as_u64()?)));
+    plain.chain(objects).chain(neighbors).chain(edge_places(command, params))
+}
+
+/// The JSON pointers and values of the paths whose edges the step's neighbors lie on: the third entry of each list in
+/// `onEdges`.
+fn edge_places<'a>(command: &'a str, params: &'a Value) -> impl Iterator<Item = (String, u64)> + 'a {
+    let keys = ["with", NEIGHBOR_LIST_KEY].into_iter().filter(move |_| names_document_art(command, params));
+    keys.flat_map(move |key| {
+        let items = params.get(key).and_then(Value::as_array).into_iter().flatten().enumerate();
+        items.flat_map(move |(i, item)| {
+            let entries = item.get("onEdges").and_then(Value::as_array).into_iter().flatten().enumerate();
+            entries.filter_map(move |(j, entry)| Some((format!("/{key}/{i}/onEdges/{j}/2"), entry.get(2)?.as_u64()?)))
+        })
+    })
 }
 
 /// Marks each of `steps`, the entries of `journal` that an action records with their numbers, that
@@ -553,6 +580,13 @@ impl StepArt {
 }
 
 impl ActionArt {
+    /// Clones the step params and resolves art references for this run. Returns `None` if preparation fails.
+    pub fn step_params(&self, s: &Session, command: &str, params: &Value) -> Option<Value> {
+        let mut params = params.clone();
+        self.prepare(s, command, &mut params).ok()?;
+        Some(params)
+    }
+
     /// Drops art from documents whose history changed between batches.
     fn begin_batch(&mut self, docs: &[DocState]) {
         self.in_batch.clear();
@@ -587,7 +621,11 @@ impl ActionArt {
             let places: HashSet<String> =
                 id_places(command, params).into_iter().chain(operand_places(command, params)).map(|(place, _)| place).collect();
             for (place, reference) in picked {
-                let id = self.id_of(s.active().map(document_of), reference)?;
+                let id = match self.id_of(s.active().map(document_of), reference) {
+                    // No object has the id 0, so the command leaves the entry out.
+                    Err(_) if leaves_out_unmade(command, place) && reference.as_str().and_then(parse_reference).is_some() => 0,
+                    id => id?,
+                };
                 let recorded = params.pointer_mut(place).filter(|_| places.contains(place));
                 *recorded.ok_or_else(|| format!("`{PICKED_ART}` names `{place}`, which holds no object id"))? = json!(id);
             }

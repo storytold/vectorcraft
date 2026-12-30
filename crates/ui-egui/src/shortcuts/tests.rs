@@ -25,6 +25,92 @@ fn right_alt_state_at_the_chord() {
     }
 }
 
+/// With text loaded from a port and no button down, the shortcuts run commands and choose tools. While the press on
+/// the port or the one that places the text is held, they wait.
+#[test]
+fn shortcuts_run_while_text_is_loaded_and_wait_while_it_is_placed() {
+    use vectorcraft_tools::{Cursor, Mods, PointerEvent, PointerKind};
+
+    use crate::canvas::{busy_tool, dispatch};
+
+    for tool in ["selection", "type"] {
+        let (mut app, ctx, id) = app_with_overflowing_type(tool);
+        let view = app.view_info();
+        let empty = craft_geom::Point::new(150.0, 150.0);
+
+        on_its_port(&mut app, id, PointerKind::Down);
+        assert!(busy_tool(&app), "{tool}: the press on the port is held");
+        on_its_port(&mut app, id, PointerKind::Up);
+        assert_eq!(app.session.cursor(empty, Mods::default(), view), Cursor::LoadedText, "{tool}");
+        assert!(!busy_tool(&app), "{tool}: no press is held");
+
+        dispatch(&mut app, &PointerEvent::new(PointerKind::Down, empty.x, empty.y), view);
+        assert!(busy_tool(&app), "{tool}: a press places the text");
+        crate::canvas::drop_press(&mut app);
+        assert_eq!(app.session.cursor(empty, Mods::default(), view), Cursor::LoadedText, "{tool}: a dropped press leaves the text loaded");
+
+        key_frame(&mut app, &ctx, typed(Key::P, Modifiers::NONE, "p"));
+        assert_eq!(app.session.tool_id(), "pen", "{tool}: P chooses the Pen");
+    }
+}
+
+/// An app with `tool` chosen and area type selected that holds more text than fits, its context, whose canvas has the
+/// keyboard, and the type.
+fn app_with_overflowing_type(tool: &str) -> (VectorcraftApp, egui::Context, NodeId) {
+    let mut app = new_app();
+    let text = json!({"x": 20, "y": 20, "text": "Words that overflow the frame. ".repeat(4), "size": 20, "area": {"width": 100, "height": 40}});
+    let id = NodeId(app.session.execute("text.create", &text).unwrap()["id"].as_u64().unwrap());
+    app.session.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+    app.select_tool(tool);
+    let ctx = ready(&mut app);
+    focus_canvas(&mut app, &ctx);
+    (app, ctx, id)
+}
+
+/// Sends the pointer event `kind` on the out port of area type `id`.
+fn on_its_port(app: &mut VectorcraftApp, id: NodeId, kind: vectorcraft_tools::PointerKind) {
+    use vectorcraft_tools::text::{Port, port_centre};
+    let view = app.view_info();
+    let port = {
+        let vectorcraft_doc::NodeKind::Text(t) = &app.session.doc().unwrap().doc.node(id).unwrap().kind else { panic!("expected type") };
+        port_centre(t, Port::Out, 1.0 / view.zoom).unwrap()
+    };
+    crate::canvas::dispatch(app, &vectorcraft_tools::PointerEvent::new(kind, port.x, port.y), view);
+}
+
+/// A command that deletes or locks the type the loaded text came from drops the text. Deselecting the type and a
+/// canceled preview of its deletion keep the text loaded.
+#[test]
+fn loaded_text_is_dropped_with_the_type_it_came_from() {
+    use vectorcraft_tools::PointerKind;
+
+    for tool in ["selection", "type"] {
+        let (mut app, _, id) = app_with_overflowing_type(tool);
+        on_its_port(&mut app, id, PointerKind::Down);
+        on_its_port(&mut app, id, PointerKind::Up);
+        assert!(app.session.tool_holds_loaded_text(), "{tool}: loaded");
+        app.session.execute("select.none", &json!({})).unwrap();
+        assert!(app.session.tool_holds_loaded_text(), "{tool}: the type is still there");
+        app.session.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        app.session.begin_interaction("Clear").unwrap();
+        app.session.preview("edit.clear", &json!({})).unwrap();
+        app.session.cancel_interaction().unwrap();
+        assert!(app.session.tool_holds_loaded_text(), "{tool}: a canceled preview put the type back");
+        app.session.begin_interaction("Clear").unwrap();
+        app.session.preview("edit.clear", &json!({})).unwrap();
+        app.session.commit_interaction().unwrap();
+        assert!(!app.session.tool_holds_loaded_text(), "{tool}: the type is gone");
+
+        app.session.execute("edit.undo", &json!({})).unwrap();
+        app.session.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        on_its_port(&mut app, id, PointerKind::Down);
+        on_its_port(&mut app, id, PointerKind::Up);
+        assert!(app.session.tool_holds_loaded_text(), "{tool}: loaded again");
+        app.session.execute("object.lock", &json!({})).unwrap();
+        assert!(!app.session.tool_holds_loaded_text(), "{tool}: the type is locked");
+    }
+}
+
 /// The effect of the open Effect dialog, when the window's top dialog is it (its key is `effect`;
 /// the effect is the app's, not a field).
 fn open_effect(app: &VectorcraftApp) -> Option<String> {
@@ -417,11 +503,19 @@ const DOWN: egui::Vec2 = egui::vec2(0.0, 1.0);
 const LEFT: egui::Vec2 = egui::vec2(-1.0, 0.0);
 const RIGHT: egui::Vec2 = egui::vec2(1.0, 0.0);
 
-/// With the Shared Points tool an arrow key moves the corner another shape has at a picked one too.
-/// With Direct Selection, and for a pattern-only nudge, the neighbor stays.
+/// With the Shared Points tool an arrow key moves the corner another shape has at a picked one, or at one of a shape
+/// selected whole, too. With Direct Selection, for a pattern-only nudge and when Alt copies a shape, the neighbor stays.
 #[test]
 fn arrows_move_the_corner_a_neighbor_shares() {
-    for (tool, patterns_only, neighbor) in [("sharedPoints", false, 101.0), ("directSelection", false, 100.0), ("sharedPoints", true, 100.0)] {
+    for (tool, patterns_only, whole, alt, neighbor) in [
+        ("sharedPoints", false, false, false, 101.0),
+        ("directSelection", false, false, false, 100.0),
+        ("sharedPoints", true, false, false, 100.0),
+        ("sharedPoints", false, true, false, 101.0),
+        ("directSelection", false, true, false, 100.0),
+        ("sharedPoints", true, true, false, 100.0),
+        ("sharedPoints", false, true, true, 100.0),
+    ] {
         let mut app = new_app();
         let mut square = |x: i32| {
             let anchors = json!([{"x": x, "y": 100}, {"x": x + 50, "y": 100}, {"x": x + 50, "y": 150}, {"x": x, "y": 150}]);
@@ -429,10 +523,15 @@ fn arrows_move_the_corner_a_neighbor_shares() {
         };
         let (left, right) = (square(50), square(100));
         app.select_tool(tool);
-        app.session.execute("select.anchorsMany", &json!({"items": [{"id": left, "anchors": [[0, 1]]}]})).unwrap();
-        super::nudge(&mut app, RIGHT, craft::keymap::Mods::default(), patterns_only);
+        if whole {
+            app.session.execute("select.set", &json!({"ids": [left]})).unwrap();
+        } else {
+            app.session.execute("select.anchorsMany", &json!({"items": [{"id": left, "anchors": [[0, 1]]}]})).unwrap();
+        }
+        super::nudge(&mut app, RIGHT, craft::keymap::Mods { alt, ..Default::default() }, patterns_only);
         let doc = &app.session.active().unwrap().doc;
-        assert_eq!(doc.node(NodeId(right)).unwrap().path_data().unwrap().subpaths[0].anchors[0].p.x, neighbor, "{tool} {}", app.ui.status);
+        let what = format!("{tool}, patterns only {patterns_only}, whole {whole}, Alt {alt}: {}", app.ui.status);
+        assert_eq!(doc.node(NodeId(right)).unwrap().path_data().unwrap().subpaths[0].anchors[0].p.x, neighbor, "{what}");
     }
 }
 

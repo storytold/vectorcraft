@@ -94,6 +94,25 @@ fn the_second_reading_keeps_the_visibility_walks_group_names() {
     assert_eq!(colors(layer("Layer 4")), [Color::rgb(0.0, 0.0, 1.0)]);
 }
 
+/// The pages are read again for a font whose type draws something else, and the note about the hidden layers
+/// left out stays, once. The shown content that is on because the group is off keeps the file from being read
+/// with that group on.
+#[test]
+fn the_second_reading_keeps_the_note_about_hidden_layers() {
+    let catalog = "/OCProperties << /OCGs [10 0 R] /D << /OFF [10 0 R] >> >>";
+    let resources = "/Properties << /Hidden 10 0 R /Without 11 0 R >>";
+    let art = "/OC /Hidden BDC 0 1 0 rg 10 10 20 20 re f EMC /OC /Without BDC 1 0 0 rg 40 10 20 20 re f EMC";
+    let objects = vec![b"<< /Type /OCG /Name (Hidden) >>".to_vec(), b"<< /Type /OCMD /OCGs [10 0 R] /P /AnyOff >>".to_vec()];
+    let bytes = pages_with_catalog(&["aa"], art, resources, objects, 1, catalog);
+    let before = imports_of(&bytes);
+    let report = crate::import::read(&bytes, &ImportOptions { text_as: TextAs::Text, ..Default::default() }).unwrap();
+    assert_eq!(imports_of(&bytes) - before, 2);
+    let notes: Vec<&String> = report.warnings.iter().filter(|w| w.contains("hidden layers")).collect();
+    assert_eq!(notes.len(), 1, "{:?}", report.warnings);
+    let red = report.document.layers.iter().filter(|layer| layer.visible && colors(layer).contains(&Color::rgb(1.0, 0.0, 0.0))).count();
+    assert_eq!(red, 1, "the shown content opens");
+}
+
 /// A stroke in one group along the fill of another goes to its own layer, also in a pattern, whose cell is
 /// read between the two. In the group of the fill it is one object with it.
 #[test]
@@ -327,6 +346,106 @@ fn a_clip_in_a_transparency_group_stays_one_group() {
             assert_eq!(art, expected, "{group}, off: {off}");
             assert_eq!(r.warnings.iter().any(|w| w.contains("the art of hidden layers was left out")), left_out, "{:?}", r.warnings);
         }
+    }
+}
+
+/// A transparency group that shows as its art does without it isn't kept as one group, so the art in it stays
+/// on its layers, that of a hidden one too. One that isolates, knocks out, or is composited see-through, in
+/// a blend mode or with a soft mask goes to one layer, and the art of the hidden one is left out.
+#[test]
+fn an_opaque_transparency_group_keeps_the_art_of_a_hidden_layer() {
+    let both = "/OC /MC0 BDC 1 0 0 rg 10 10 10 10 re f EMC /OC /MC1 BDC 0 0 1 rg 50 10 10 10 re f EMC";
+    // The tag of the shown layer is the first one in the form, and the art is that of the hidden layer.
+    let hidden = "/OC /MC0 BDC EMC /OC /MC1 BDC 0 0 1 rg 50 10 10 10 re f EMC";
+    let in_hidden = "/OC /MC1 BDC /X1 Do EMC";
+    let first = first_extra(1) + 2;
+    let states = format!(
+        "/ExtGState << /H << /ca 0.5 >> /M << /BM /Multiply >> /L << /BM [/Compatible /Multiply] >> /S << /SMask << /S /Alpha /G {} 0 R >> >> \
+         /N << /ca 1 /BM /Normal /SMask /None >> /F << /BM [/Unknown /Normal /Multiply] >> /U << /BM /Unknown >> >>",
+        first + 2
+    );
+    let deep = format!("{}/M gs Q Q Q Q /X0 Do", "q ".repeat(4100));
+    // Multiply is set in 4000 saved states and restored. With 600 clips before, the states can take more
+    // bytes than are kept.
+    let clipped = |clips: usize| {
+        let clips = "0 0 100 100 re W n ".repeat(clips);
+        format!("q {clips}Q {}/M gs {}/X0 Do", "q ".repeat(4000), "Q ".repeat(4000))
+    };
+    let (few, many) = (clipped(500), clipped(600));
+    for (page_content, outer, content, entries, left_out) in [
+        ("/X0 Do", "", both, "", false),
+        ("/X0 Do", "", both, "/I false /K false", false),
+        ("/X0 Do", "", both, "/I true", true),
+        ("/X0 Do", "", both, "/K true", true),
+        ("/H gs /X0 Do", "", both, "", true),
+        ("/M gs /X0 Do", "", both, "", true),
+        ("/L gs /X0 Do", "", both, "", true),
+        ("/F gs /X0 Do", "", both, "", false),
+        ("/M gs /U gs /X0 Do", "", both, "", false),
+        ("/S gs /X0 Do", "", both, "", true),
+        ("q /H gs /M gs /S gs Q /X0 Do", "", both, "", false),
+        ("/H gs /M gs /S gs /N gs /X0 Do", "", both, "", false),
+        ("/M gs /X1 Do", "/X0 Do", both, "", true),
+        (in_hidden, "/X0 Do", hidden, "", false),
+        (in_hidden, "/X0 Do", hidden, "/I true", true),
+        (in_hidden, "/X0 Do", hidden, "/K true", true),
+        (in_hidden, "/H gs /X0 Do", hidden, "", true),
+        (in_hidden, "/S gs /X0 Do", hidden, "", true),
+        (in_hidden, "/M gs /X0 Do", hidden, "", true),
+        (in_hidden, "q /M gs Q /X0 Do", hidden, "", false),
+        ("/M gs /OC /MC1 BDC /X1 Do EMC", "/X0 Do", hidden, "", true),
+        // The four restores leave Multiply active when the form draws.
+        (deep.as_str(), "", both, "", true),
+        (in_hidden, deep.as_str(), hidden, "", true),
+        (few.as_str(), "", both, "", false),
+        (many.as_str(), "", both, "", true),
+        (in_hidden, few.as_str(), hidden, "", false),
+        (in_hidden, many.as_str(), hidden, "", true),
+    ] {
+        let case = format!("{page_content:.60} | {outer:.60} | {entries}");
+        let (objs, catalog, ids) = groups(1, "/OFF [{B}]");
+        let resources = format!("{} /XObject << /X0 {first} 0 R /X1 {} 0 R >> {states}", page(ids).resources, first + 1);
+        let form = |group: &str, data: &str| {
+            stream(&format!("/Type /XObject /Subtype /Form /BBox [0 0 100 100] {group} /Resources << {resources} >>"), data)
+        };
+        let group = form(&format!("/Group << /S /Transparency {entries} >>"), content);
+        let mask = stream("/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >>", "0 g 0 0 100 100 re f");
+        let page = PdfPage { resources: resources.clone(), ..PdfPage::new(100.0, 100.0, page_content) };
+        let bytes = pdf_with_catalog(&[page], &[&objs[0], &objs[1], &group, &form("", outer), &mask], &catalog, None);
+        let r = import_with_report(&bytes, &ImportOptions::default()).unwrap();
+        let mut art = vec![];
+        colors_where(&r.document.layers, |n| n.visible, true, &mut art);
+        art.retain(|(color, _)| *color == Color::rgb(0.0, 0.0, 1.0));
+        assert_eq!(art.iter().map(|(_, shown)| *shown).collect::<Vec<_>>(), if left_out { vec![] } else { vec![false] }, "{case}");
+        assert_eq!(r.warnings.iter().any(|w| w.contains("the art of hidden layers was left out")), left_out, "{case}: {:?}", r.warnings);
+    }
+}
+
+/// The blend mode that a transparency group is drawn in isn't that of the groups in it. One that starts with
+/// an empty tag of a hidden layer keeps its shown art on its layer there, unless it blends itself.
+#[test]
+fn a_group_in_a_blended_group_is_composited_by_the_state_in_it() {
+    let red = "/OC /MC0 BDC 1 0 0 rg 10 10 10 10 re f EMC";
+    let first = first_extra(1) + 2;
+    for (before, left_out) in [("", false), ("/M gs", true)] {
+        let (objs, catalog, ids) = groups(1, "/OFF [{B}]");
+        let resources =
+            format!("{} /XObject << /X0 {first} 0 R /X1 {} 0 R >> /ExtGState << /M << /BM /Multiply >> >>", page(ids).resources, first + 1);
+        let group = |content: &str| {
+            let dict = "/Type /XObject /Subtype /Form /BBox [0 0 100 100] /Group << /S /Transparency >>";
+            stream(&format!("{dict} /Resources << {resources} >>"), content)
+        };
+        let (outer, inner) = (group(&format!("{red} {before} /X1 Do")), group("/OC /MC1 BDC EMC /OC /MC0 BDC 0 1 0 rg 30 10 10 10 re f EMC"));
+        let content = "/OC /MC1 BDC 0 0 1 rg 50 10 10 10 re f EMC /M gs /X0 Do";
+        let page = PdfPage { resources: resources.clone(), ..PdfPage::new(100.0, 100.0, content) };
+        let r = import_with_report(&pdf_with_catalog(&[page], &[&objs[0], &objs[1], &outer, &inner], &catalog, None), &Default::default()).unwrap();
+        let mut art = vec![];
+        colors_where(&r.document.layers, |n| n.visible, true, &mut art);
+        let (red, green, blue) = (Color::rgb(1.0, 0.0, 0.0), Color::rgb(0.0, 1.0, 0.0), Color::rgb(0.0, 0.0, 1.0));
+        for (color, shown) in [(red, vec![true]), (green, vec![true]), (blue, if left_out { vec![] } else { vec![false] })] {
+            assert_eq!(art.iter().filter(|(c, _)| *c == color).map(|(_, shown)| *shown).collect::<Vec<_>>(), shown, "{before}: {color:?}");
+        }
+        assert_eq!(r.warnings.iter().any(|w| w.contains("the art of hidden layers was left out")), left_out, "{before}: {:?}", r.warnings);
     }
 }
 
@@ -601,7 +720,7 @@ fn layer_reopen_preserves_marked_content_memberships() {
     for (first, second, policy, enclosed, visible, blocked) in [
         (a, b, "AllOn", false, false, true),
         (a, b, "AnyOff", false, true, true),
-        (b, a, "AnyOn", false, true, true),
+        (b, a, "AnyOn", false, true, false),
         (a, b, "AnyOn", false, true, false),
         (a, b, "AnyOn", true, false, true),
     ] {

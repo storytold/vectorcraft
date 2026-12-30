@@ -1,6 +1,6 @@
 //! What clipping masks show of the art that the Shape Builder and Live Paint take.
 
-use super::fill_area::{Masks, clip_to_with, mask_of, mask_outline, middle, shown_pieces, shows_through, split};
+use super::fill_area::{Masks, clip_to_with, mask_in, mask_of, mask_outline, middle, shown_pieces, shows_through, split};
 use super::lookup::{fill_closes, node_outline};
 use super::mask::Area;
 use super::*;
@@ -39,10 +39,10 @@ fn encloses(doc: &Document, n: &Node) -> bool {
     path.subpaths.iter().any(|sp| sp.closed) || path.subpaths.iter().any(po::encloses_area) && fill_closes(doc, n)
 }
 
-/// The area clip group `n` shows, with its fill rule: its clipping path as it clips. None when it
-/// clips to nothing.
-pub fn clip_area(n: &Node) -> Option<(PathData, FillRule)> {
-    mask_outline(n)?.1
+/// The area clip group `n` shows, with its fill rule: its clipping path as it clips, with the inline
+/// graphics of its type measured from the symbols of `doc`. None when it clips to nothing.
+pub fn clip_area(doc: &Document, n: &Node) -> Option<(PathData, FillRule)> {
+    mask_outline(doc, n)?.1
 }
 
 /// Does clipping path `mask` clip by its own outline ([`node_outline`]): a path or compound path that
@@ -83,11 +83,11 @@ pub(super) fn shown(doc: &Document, line: &[NodeId], shape: po::Shape, masks: &m
 }
 
 /// Cut `shape` to its masks, reporting a failed cut separately from a hidden shape.
-fn try_shown(doc: &Document, line: &[NodeId], shape: po::Shape, masks: &mut Masks) -> Result<Option<po::Shape>, Uncut> {
+pub(super) fn try_shown(doc: &Document, line: &[NodeId], shape: po::Shape, masks: &mut Masks) -> Result<Option<po::Shape>, Uncut> {
     let Some((_, around)) = line.split_last() else { return Ok(Some(shape)) };
     let mut out = shape;
     for a in around {
-        let Some((mask, outline)) = masks.entry(*a).or_insert_with(|| doc.node(*a).and_then(mask_of)) else { continue };
+        let Some((mask, outline)) = masks.entry(*a).or_insert_with(|| mask_in(doc, *a)) else { continue };
         if line.contains(mask) {
             continue;
         }
@@ -132,7 +132,7 @@ pub fn first_showing(doc: &Document, places: &[&Node], path: &PathData) -> Optio
 
 /// The path could not be cut to its clipping mask.
 #[derive(Debug)]
-struct Uncut;
+pub(super) struct Uncut;
 
 /// `shape` cut to `mask` as [`clip_to_with`] cuts it, but unchanged when the mask shows all of it. A
 /// subpath whose crossings with the mask cannot be found at once is cut in parts. None when the mask
@@ -194,35 +194,45 @@ pub struct ShownPath<'a> {
 
 /// Paths and compound paths (as one shape) of a subtree in paint order, cut to where the clipping
 /// masks in the subtree show them. Guides, clipping paths, hidden objects and paths that a mask
-/// hides are skipped. A Live Paint group contributes its faces and edges.
-pub fn shown_paths<'a>(n: &'a Node, out: &mut Vec<ShownPath<'a>>) {
-    push_shown(n, &mut vec![], 1.0, out);
+/// hides are skipped. A Live Paint group contributes its faces and edges. Inline graphics in the type
+/// of a mask are measured from the symbols of `doc`, which does not have to hold `n`.
+pub fn shown_paths<'a>(doc: &Document, n: &'a Node, out: &mut Vec<ShownPath<'a>>) {
+    visit_shown(doc, n, &mut vec![], 1.0, &mut |path| {
+        out.push(path);
+        false
+    });
 }
 
-/// [`shown_paths`] of `n`, with the clipping masks around it and the opacity of the groups around it.
-fn push_shown<'a>(n: &'a Node, masks: &mut Vec<Area>, opacity: f32, out: &mut Vec<ShownPath<'a>>) {
+/// Whether the masks in `n` show a part, with at least one segment, of one of its [`shown_paths`].
+/// A path that could not be cut to its masks counts. The search stops at the first path found.
+pub(super) fn shows_an_outline(doc: &Document, n: &Node) -> bool {
+    visit_shown(doc, n, &mut vec![], 1.0, &mut |s| s.uncut || s.path.subpaths.iter().any(|sp| sp.segment_count() > 0))
+}
+
+/// Gives `visit` the [`shown_paths`] of `n`, with the clipping masks around it and the opacity of the
+/// groups around it. Stops when `visit` returns true, and returns whether it did.
+fn visit_shown<'a>(doc: &Document, n: &'a Node, masks: &mut Vec<Area>, opacity: f32, visit: &mut impl FnMut(ShownPath<'a>) -> bool) -> bool {
     if !n.visible {
-        return;
+        return false;
     }
     let within = |c: &Node| if matches!(c.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) { opacity * c.opacity } else { opacity };
     if n.extras().shaper.is_some() {
-        n.children().into_iter().flatten().skip(1).for_each(|c| push_shown(c, masks, within(c), out));
-        return;
+        return n.children().into_iter().flatten().skip(1).any(|c| visit_shown(doc, c, masks, within(c), visit));
     }
     match &n.kind {
-        NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => {}
-        NodeKind::Path { .. } | NodeKind::Compound { .. } => out.extend(shown_path(n, masks, opacity)),
+        NodeKind::Path { guide: true, .. } | NodeKind::Path { clipping: true, .. } => false,
+        NodeKind::Path { .. } | NodeKind::Compound { .. } => shown_path(n, masks, opacity).is_some_and(visit),
         NodeKind::Group { children, .. } | NodeKind::Layer { children, .. } => {
-            let Some((mask, area)) = mask_of(n) else {
-                children.iter().for_each(|c| push_shown(c, masks, within(c), out));
-                return;
+            let Some((mask, area)) = mask_of(doc, n) else {
+                return children.iter().any(|c| visit_shown(doc, c, masks, within(c), visit));
             };
-            let Some(area) = area else { return };
+            let Some(area) = area else { return false };
             masks.push(area);
-            children.iter().filter(|c| c.id != mask).for_each(|c| push_shown(c, masks, within(c), out));
+            let stopped = children.iter().filter(|c| c.id != mask).any(|c| visit_shown(doc, c, masks, within(c), visit));
             masks.pop();
+            stopped
         }
-        _ => {}
+        _ => false,
     }
 }
 
@@ -248,6 +258,41 @@ fn shown_path<'a>(leaf: &'a Node, masks: &[Area], group_opacity: f32) -> Option<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The inline graphics in a mask of type are measured from the symbols of the document, also for a
+    /// clip group that the document does not hold.
+    #[test]
+    fn a_mask_of_type_is_measured_with_its_inline_graphics() {
+        use vectorcraft_doc::{Appearance, CharStyle, InlineArt, Symbol, TextObject, TextRun};
+
+        let mut d = Document::new(500.0, 500.0);
+        let rectangle = |id, r: Rect| Node::path(id, craft_geom::shapes::rectangle(r), Appearance::default_art());
+        // A graphic that is not measured is as wide as it is tall, so one twice as wide moves the letter.
+        let symbol = rectangle(d.alloc_id(), Rect::new(0.0, 0.0, 200.0, 100.0));
+        d.symbols.push(Symbol { dynamic: false, name: "Bar".into(), art: Arc::new(symbol) });
+        let style = CharStyle { size: 200.0, ..Default::default() };
+        let mut text = TextObject::point(Point::new(100.0, 300.0), "O", style.clone());
+        text.runs.insert(0, TextRun::inline(InlineArt::new("Bar"), style));
+        let letter = Arc::new(Node::new(d.alloc_id(), NodeKind::Text(Box::new(text))));
+        let resolved = d.inline_resolved_art(&letter).expect("the bounds are not read yet");
+        let r = vectorcraft_effects::clip_outline(&resolved).expect("the type has an outline").0.bounding_box();
+        // On the right side of the letter, in the middle of its height.
+        let ink = Point::new(r.x1 - 5.0, 230.0);
+        let art = rectangle(d.alloc_id(), Rect::from_center_size(ink, (1.0, 1.0)));
+        let art_id = art.id;
+        let mut clip = Node::group(d.alloc_id(), vec![letter, Arc::new(art)]);
+        clip.set_clips(true);
+
+        let without_symbols = Document::new(500.0, 500.0);
+        for (doc, shows) in [(&d, true), (&without_symbols, false)] {
+            assert_eq!(clip_area(doc, &clip).is_some_and(|(path, rule)| path_contains(&path, rule, ink)), shows);
+            let mut shown = vec![];
+            shown_paths(doc, &clip, &mut shown);
+            let whole: Vec<_> = shown.iter().filter(|s| !s.cut).map(|s| s.leaf.id).collect();
+            assert_eq!(whole, if shows { vec![art_id] } else { vec![] });
+            assert_eq!(shows_an_outline(doc, &clip), shows);
+        }
+    }
 
     /// An open path with more segments than are cut at once is still cut to the mask.
     #[test]

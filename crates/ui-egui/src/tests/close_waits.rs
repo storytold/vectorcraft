@@ -724,6 +724,12 @@ fn a_pdf_opens_in_the_viewer_once_it_is_written() {
     for queued in [false, true] {
         let gate = Gate::default();
         let (mut app, files) = app(gate.clone());
+        let opened = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let seen = opened.clone();
+        app.services.open_file = Some(Box::new(move |path| {
+            seen.borrow_mut().push(path.to_owned());
+            Ok(())
+        }));
         if queued {
             start_save(&mut app, A);
         } else {
@@ -733,11 +739,12 @@ fn a_pdf_opens_in_the_viewer_once_it_is_written() {
         let params = json!({"path": "/docs/view.pdf", "viewAfterSaving": true});
         let r = crate::io::save_pdf(&mut app, vectorcraft_engine::cmd::fileio::SaveMode::Save, params).unwrap();
         assert_eq!((r["background"] == true, r["queued"] == true), (true, queued), "{r}");
-        assert!(app.pending_url.is_none(), "the file is not written yet");
+        assert!(opened.borrow().is_empty() && app.pending_url.is_none(), "the file is not written yet");
         gate.open();
         background::wait_all(&mut app);
         assert_eq!(written(&files).last().map(String::as_str), Some("/docs/view.pdf"));
-        assert!(app.pending_url.as_deref().is_some_and(|url| url.ends_with("/docs/view.pdf")), "queued: {queued}");
+        assert_eq!(*opened.borrow(), [std::path::absolute("/docs/view.pdf").unwrap().to_string_lossy().into_owned()], "queued: {queued}");
+        assert!(app.pending_url.is_none(), "no browser URL");
     }
 }
 

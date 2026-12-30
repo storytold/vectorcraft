@@ -1600,6 +1600,319 @@ fn measuring_without_template_layers_places_art_as_the_page_does() {
     }
 }
 
+/// A 10 × 10 square at `at` on both axes, which paints nothing.
+fn unpainted_square(d: &mut Document, at: f64) -> Arc<Node> {
+    let path = shapes::rectangle(Rect::new(at, at, at + 10.0, at + 10.0));
+    Arc::new(Node::path(d.alloc_id(), path, Appearance::default()))
+}
+
+/// A blend between two clipping groups that hold only their clipping paths, squares at 300 and 500.
+fn blend_of_clipping_paths(d: &mut Document) -> Node {
+    let children = [300.0, 500.0]
+        .map(|at| {
+            let clipping_path = unpainted_square(d, at);
+            let mut group = Node::group(d.alloc_id(), vec![clipping_path]);
+            if let NodeKind::Group { clip, .. } = &mut group.kind {
+                *clip = true;
+            }
+            Arc::new(group)
+        })
+        .to_vec();
+    Node::new(d.alloc_id(), NodeKind::Blend { children, spec: Box::default() })
+}
+
+/// The box of object `i` of the first layer of `d`.
+fn box_of_object(d: &Document, i: usize) -> Rect {
+    d.layers[0].children().unwrap()[i].geometric_bounds_with(&d.symbol_boxes()).unwrap()
+}
+
+/// The measuring document keeps a blend, repeat, or envelope of clipping paths in symbol art when a fill of a
+/// layer or group around it, at any depth, paints along them. Without one, or with a fill of no
+/// paint, it leaves the object out.
+#[test]
+fn measuring_without_template_layers_keeps_clipping_paths_that_a_fill_around_them_paints() {
+    use vectorcraft_color::{Color, Paint};
+    let cases = [("no fill", None), ("a fill of no paint", Some(Paint::None)), ("a fill", Some(Paint::solid(Color::BLACK)))];
+    for (around, fill) in cases {
+        for in_group in [false, true] {
+            for live in ["blend", "repeat", "envelope"] {
+                let mut d = Document::new(100.0, 100.0);
+                let near = unpainted_square(&mut d, 0.0);
+                let mut undrawn = blend_of_clipping_paths(&mut d);
+                if live == "repeat" {
+                    let kind = RepeatKind::Radial {
+                        instances: 3,
+                        radius: 40.0,
+                        center: Point::new(100.0, 100.0),
+                        reverse_overlap: false,
+                        start_angle: 0.0,
+                        end_angle: 360.0,
+                    };
+                    undrawn = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec { kind, source: vec![Arc::new(undrawn)] }));
+                } else if live == "envelope" {
+                    let surface = Rect::new(600.0, 700.0, 800.0, 900.0);
+                    let kind = crate::EnvelopeKind::Mesh { rows: 1, cols: 1, points: crate::live::grid_points(surface, 1, 1), handles: vec![] };
+                    undrawn = Node::new(
+                        d.alloc_id(),
+                        NodeKind::Envelope {
+                            content: vec![Arc::new(undrawn)],
+                            kind: Box::new(kind),
+                            frame: Box::new(Affine::IDENTITY),
+                            options: Default::default(),
+                            fidelity: 50.0,
+                            editing: false,
+                        },
+                    );
+                }
+                if in_group {
+                    undrawn = Node::group(d.alloc_id(), vec![Arc::new(undrawn)]);
+                }
+                let mut art = Node::group(d.alloc_id(), vec![near, Arc::new(undrawn)]);
+                if let Some(fill) = &fill {
+                    art.appearance = Appearance::basic(fill.clone(), Paint::None, 0.0).into();
+                }
+                d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: false });
+                let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+                let layer = d.layers[0].id;
+                d.insert(Some(layer), 0, instance).unwrap();
+                let whole = box_of_object(&d, 0);
+                assert!(whole.x1 > 100.0, "the box on the page holds the clipping paths: {whole:?}");
+                let expected = if around == "a fill" { whole } else { Rect::new(0.0, 0.0, 10.0, 10.0) };
+                let measured = box_of_object(&d.measuring_without_template_layers(), 0);
+                assert_eq!(measured, expected, "{around}, in a group: {in_group}, live object: {live}");
+            }
+        }
+    }
+}
+
+/// The measuring document keeps a blend of clipping paths for the symbol instance whose own fill of
+/// the group around it paints along them, also in the art of another symbol and in a clipping group.
+/// Another instance of the symbol is measured without it. Guides for 9-slice scaling place both.
+#[test]
+fn measuring_without_template_layers_keeps_clipping_paths_for_the_instance_that_paints_them() {
+    use vectorcraft_color::{Color, Paint};
+    for holder in ["the layer", "a symbol", "a clipping group"] {
+        for sliced in [false, true] {
+            let mut d = Document::new(100.0, 100.0);
+            let (near, blend) = (unpainted_square(&mut d, 0.0), blend_of_clipping_paths(&mut d));
+            let around = Node::group(d.alloc_id(), vec![Arc::new(blend)]);
+            let art = Node::group(d.alloc_id(), vec![near, Arc::new(around)]);
+            d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: true });
+            // Instances show the first symbol of a name.
+            let second = unpainted_square(&mut d, 900.0);
+            d.symbols.push(Symbol { name: "Art".into(), art: second, dynamic: true });
+            d.set_symbol_nine_slice("Art", sliced.then(SymbolNineSlice::default));
+            let mut instance = |symbol: &str, xf: Affine| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf });
+            let wider = Affine::scale_non_uniform(2.0, 1.0);
+            let (mut painting, plain, shown) = (instance("Art", wider), instance("Art", wider), instance("Holder", Affine::IDENTITY));
+            let fill = Some(Paint::solid(Color::BLACK));
+            painting.extras_mut().symbol_overrides.push(SymbolOverride { path: vec![1], fill, ..Default::default() });
+            if holder != "the layer" {
+                let mut members = vec![Arc::new(painting)];
+                if holder == "a clipping group" {
+                    let frame = shapes::rectangle(Rect::new(-2000.0, -2000.0, 2000.0, 2000.0));
+                    members.insert(0, Arc::new(Node::path(d.alloc_id(), frame, Appearance::default())));
+                }
+                let mut held = Node::group(d.alloc_id(), members);
+                if let NodeKind::Group { clip, .. } = &mut held.kind {
+                    *clip = holder == "a clipping group";
+                }
+                painting = held;
+            }
+            if holder == "a symbol" {
+                d.symbols.push(Symbol { name: "Holder".into(), art: Arc::new(painting), dynamic: false });
+                painting = shown;
+            }
+            let layer = d.layers[0].id;
+            for n in [plain, painting] {
+                d.insert(Some(layer), 0, n).unwrap();
+            }
+            let boxes = |d: &Document| {
+                // The box of a clipping group is that of its clipping path, so the member is measured.
+                let symbols = d.symbol_boxes();
+                let objects = d.layers[0].children().unwrap();
+                let painting = if holder == "a clipping group" { &objects[0].children().unwrap()[1] } else { &objects[0] };
+                [painting, &objects[1]].map(|n| n.geometric_bounds_with(&symbols).unwrap())
+            };
+            let measuring = d.measuring_without_template_layers();
+            assert_eq!(measuring.symbols.iter().filter(|s| s.name.starts_with("Art painted")).count(), 1, "one copy, of the first symbol");
+            let ([painting, plain], page) = (boxes(&measuring), boxes(&d));
+            assert!(page[0].x1 > 500.0, "the box on the page holds the clipping paths: {:?}", page[0]);
+            assert_eq!(painting, page[0], "the instance that paints, in {holder}, with guides: {sliced}");
+            let width = if sliced { 10.0 } else { 20.0 };
+            assert!((plain.x1 - width).abs() < 1e-6 && (plain.y1 - 10.0).abs() < 1e-6, "the other, with guides: {sliced}: {plain:?}");
+        }
+    }
+}
+
+/// An instance alone is measured with the clipping paths it paints. Its repeat is placed with the
+/// whole symbol's art. Another repeat keeps the page's placement when a template layer in its symbol
+/// refers to a missing symbol whose name the painted copy would otherwise get.
+#[test]
+fn measuring_without_template_layers_places_repeats_beside_an_instance_that_paints_clipping_paths() {
+    let mut d = Document::new(100.0, 100.0);
+    let blend = blend_of_clipping_paths(&mut d);
+    let painted = Node::group(d.alloc_id(), vec![Arc::new(blend)]);
+    let mut unpainted = blend_of_clipping_paths(&mut d);
+    unpainted.transform(Affine::translate((500.0, 0.0)), false);
+    let art = Node::group(d.alloc_id(), vec![Arc::new(painted), Arc::new(unpainted)]);
+    d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: true });
+    let mut instance = |symbol: &str| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+    let (mut painting, missing, slot) = (instance("Art"), instance("Art painted"), instance("Slot"));
+    let fill = Some(vectorcraft_color::Paint::solid(vectorcraft_color::Color::BLACK));
+    painting.extras_mut().symbol_overrides.push(SymbolOverride { path: vec![0], fill, ..Default::default() });
+    let mut notes = Node::layer(d.alloc_id(), "Notes", LayerColor::Preset(1));
+    if let NodeKind::Layer { template, children, .. } = &mut notes.kind {
+        *template = true;
+        children.push(Arc::new(missing));
+    }
+    let near = unpainted_square(&mut d, 0.0);
+    let art = Node::group(d.alloc_id(), vec![near, Arc::new(notes)]);
+    d.symbols.push(Symbol { name: "Slot".into(), art: Arc::new(art), dynamic: false });
+    let mut repeat = |source: Node| {
+        let kind = RepeatKind::Radial {
+            instances: 3,
+            radius: 40.0,
+            center: Point::new(100.0, 100.0),
+            reverse_overlap: false,
+            start_angle: 0.0,
+            end_angle: 360.0,
+        };
+        Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec { kind, source: vec![Arc::new(source)] }))
+    };
+    let (of_painting, of_slot) = (repeat(painting.clone()), repeat(slot));
+    let layer = d.layers[0].id;
+    for n in [of_slot, of_painting, painting] {
+        d.insert(Some(layer), 0, n).unwrap();
+    }
+    let measured = d.measuring_without_template_layers();
+    assert_eq!(box_of_object(&d, 0), Rect::new(300.0, 300.0, 1010.0, 510.0));
+    assert_eq!(box_of_object(&measured, 0), Rect::new(300.0, 300.0, 510.0, 510.0));
+    for (i, object) in [(1, "a repeat of the instance"), (2, "a repeat of the other symbol")] {
+        assert_eq!(box_of_object(&measured, i), box_of_object(&d, i), "{object}");
+    }
+}
+
+/// The measuring document keeps clipping paths when the instance's final overrides make the
+/// surrounding group paint along them.
+#[test]
+fn measuring_without_template_layers_keeps_clipping_paths_that_the_final_overrides_paint() {
+    use vectorcraft_color::{Color, Paint};
+    let fill = |paint| SymbolOverride { path: vec![1], fill: Some(paint), ..Default::default() };
+    let stroke = || SymbolOverride { path: vec![1], stroke: Some(Paint::solid(Color::BLACK)), ..Default::default() };
+    let opacity = |path, value| SymbolOverride { path, opacity: Some(value), ..Default::default() };
+    let black = || fill(Paint::solid(Color::BLACK));
+    let visible_fill = (true, 1.0);
+    let cases = [
+        ("a visible fill", visible_fill, Paint::None, 1.0, vec![black()], true),
+        ("a hidden fill", (false, 1.0), Paint::None, 1.0, vec![black()], false),
+        ("a fill at zero opacity", (true, 0.0), Paint::None, 1.0, vec![black()], false),
+        ("a fill cleared later", visible_fill, Paint::None, 1.0, vec![black(), fill(Paint::None)], false),
+        ("a fill on a transparent object", visible_fill, Paint::None, 1.0, vec![black(), opacity(vec![1], 0.0)], false),
+        ("a fill under a group made transparent", visible_fill, Paint::None, 1.0, vec![black(), opacity(vec![], 0.0)], false),
+        ("a fill under a transparent root group", visible_fill, Paint::None, 0.0, vec![black()], false),
+        ("a fill under a root group made opaque", visible_fill, Paint::None, 0.0, vec![black(), opacity(vec![], 1.0)], true),
+        ("a new stroke color at zero width", visible_fill, Paint::solid(Color::WHITE), 1.0, vec![stroke()], false),
+        ("paint on a stroke with no paint or width", visible_fill, Paint::None, 1.0, vec![stroke()], true),
+    ];
+    for (case, (visible, fill_opacity), initial_stroke, root_opacity, overrides, kept) in cases {
+        let mut d = Document::new(100.0, 100.0);
+        let (near, blend) = (unpainted_square(&mut d, 0.0), blend_of_clipping_paths(&mut d));
+        let mut around = Node::group(d.alloc_id(), vec![Arc::new(blend)]);
+        let mut appearance = Appearance::basic(Paint::None, initial_stroke, 0.0);
+        let fill = appearance.fill_mut().unwrap();
+        (fill.visible, fill.opacity) = (visible, fill_opacity);
+        around.appearance = appearance.into();
+        let mut art = Node::group(d.alloc_id(), vec![near, Arc::new(around)]);
+        art.opacity = root_opacity;
+        d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: true });
+        let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+        instance.extras_mut().symbol_overrides = overrides;
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, instance).unwrap();
+        let right = if kept { 510.0 } else { 10.0 };
+        let measured = d.measuring_without_template_layers();
+        assert_eq!(box_of_object(&measured, 0), Rect::new(0.0, 0.0, right, right), "{case}");
+        assert_eq!(measured.symbols.len(), 1 + usize::from(kept), "{case}");
+    }
+}
+
+/// A fill override on a type clipping path needs a painted symbol copy. A blend clipping path
+/// draws no fill of its own, so the same override leaves the symbol count unchanged.
+#[test]
+fn measuring_without_template_layers_creates_copies_for_clipping_paths_that_use_override_paint() {
+    use vectorcraft_color::{Color, Paint};
+    let mut d = Document::new(100.0, 100.0);
+    let blend = blend_of_clipping_paths(&mut d);
+    let style = CharStyle { fill: Paint::None, stroke: Paint::None, ..Default::default() };
+    let text = TextObject::point(Point::new(50.0, 50.0), "A", style);
+    let text = Node::new(d.alloc_id(), NodeKind::Text(Box::new(text)));
+    for (name, mut mask, copies) in [("Blend", blend, 0), ("Type", text, 1)] {
+        let mut d = d.clone();
+        mask.set_clipping_path(true);
+        let art = Node::new(d.alloc_id(), NodeKind::Group { children: vec![Arc::new(mask)], clip: true });
+        d.symbols.push(Symbol { name: name.into(), art: Arc::new(art), dynamic: true });
+        let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: name.into(), xf: Affine::IDENTITY });
+        let fill = Some(Paint::solid(Color::BLACK));
+        instance.extras_mut().symbol_overrides.push(SymbolOverride { path: vec![0], fill, ..Default::default() });
+        let layer = d.layers[0].id;
+        d.insert(Some(layer), 0, instance).unwrap();
+
+        let measured = d.measuring_without_template_layers();
+        assert_eq!(measured.symbols.len(), d.symbols.len() + copies, "{name}");
+    }
+}
+
+/// Overrides that cannot name a target leave the measured box and the symbol list unchanged.
+#[test]
+fn measuring_without_template_layers_ignores_invalid_override_paths() {
+    use crate::symbol_overrides::MAX_PATH_DEPTH;
+    use vectorcraft_color::{Color, Paint};
+    let mut d = Document::new(100.0, 100.0);
+    let (near, blend, deep_blend) = (unpainted_square(&mut d, 0.0), blend_of_clipping_paths(&mut d), blend_of_clipping_paths(&mut d));
+    let target = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(deep_blend)]));
+    let deep = (0..MAX_PATH_DEPTH).fold(target, |child, _| Arc::new(Node::group(d.alloc_id(), vec![child])));
+    let art = Node::group(d.alloc_id(), vec![near, Arc::new(blend), deep]);
+    d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: true });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Art".into(), xf: Affine::IDENTITY });
+    let layer = d.layers[0].id;
+    d.insert(Some(layer), 0, instance).unwrap();
+    let baseline = d.measuring_without_template_layers();
+    let mut too_deep = vec![0; MAX_PATH_DEPTH + 1];
+    too_deep[0] = 2;
+    let instance = Arc::make_mut(&mut Arc::make_mut(&mut d.layers[0]).children_mut().unwrap()[0]);
+    instance.extras_mut().symbol_overrides = [vec![3], vec![1, 0], too_deep]
+        .into_iter()
+        .map(|path| SymbolOverride { path, fill: Some(Paint::solid(Color::BLACK)), ..Default::default() })
+        .collect();
+    let measured = d.measuring_without_template_layers();
+    assert_eq!(box_of_object(&baseline, 0), Rect::new(0.0, 0.0, 10.0, 10.0));
+    assert_eq!(box_of_object(&measured, 0), box_of_object(&baseline, 0));
+    assert_eq!(measured.symbols.len(), 1);
+}
+
+/// The measuring document leaves a clipping path in symbol art as it is when it lies above other
+/// members of its group, and hides a member below it that draws nothing.
+#[test]
+fn measuring_without_template_layers_leaves_a_clipping_path_above_other_members() {
+    let mut d = Document::new(100.0, 100.0);
+    let (clipped, mut clipping_path) = (Arc::new(blend_of_clipping_paths(&mut d)), blend_of_clipping_paths(&mut d));
+    clipping_path.set_clipping_path(true);
+    let mut group = Node::group(d.alloc_id(), vec![clipped, Arc::new(clipping_path)]);
+    if let NodeKind::Group { clip, .. } = &mut group.kind {
+        *clip = true;
+    }
+    assert_eq!(group.clipping_path_index(), Some(1));
+    let members = group.children().unwrap().clone();
+    let art = Node::group(d.alloc_id(), vec![Arc::new(group)]);
+    d.symbols.push(Symbol { name: "Art".into(), art: Arc::new(art), dynamic: false });
+    let measuring = d.measuring_without_template_layers();
+    let measured = measuring.symbols[0].art.children().unwrap()[0].children().unwrap();
+    assert_eq!(measured[1], members[1], "the clipping path");
+    let below = measured[0].children().unwrap();
+    assert!(!below[0].visible, "the member below it: {:?}", below[0]);
+}
+
 /// A clipping group whose content is template art draws nothing, so those bounds leave it out, also in
 /// a symbol. A clipping path that paints, also with the paint a symbol instance gives it, other
 /// content, and a fill of the layer around it keep it; a fill of no paint does not.

@@ -3474,37 +3474,47 @@ impl Drop for ThreadKeys {
     }
 }
 
+/// The error of [`UnreachableKeys`].
+const UNREACHABLE_KEYS: &str = "the key store is locked";
+
 /// A key store that is locked or can't be reached.
 struct UnreachableKeys;
 
 impl crate::store::grant_keys::GrantKeyStore for UnreachableKeys {
     fn key(&self) -> std::result::Result<Option<crate::store::grant_keys::GrantKey>, crate::store::grant_keys::KeyStoreError> {
-        Err(crate::store::grant_keys::KeyStoreError("the key store is locked".into()))
+        Err(crate::store::grant_keys::KeyStoreError(UNREACHABLE_KEYS.into()))
     }
 
     fn set_key(&self, _: &crate::store::grant_keys::GrantKey) -> std::result::Result<(), crate::store::grant_keys::KeyStoreError> {
-        Err(crate::store::grant_keys::KeyStoreError("the key store is locked".into()))
+        Err(crate::store::grant_keys::KeyStoreError(UNREACHABLE_KEYS.into()))
     }
 
     fn generation(&self, _: &std::path::Path) -> std::result::Result<Option<u64>, crate::store::grant_keys::KeyStoreError> {
-        Err(crate::store::grant_keys::KeyStoreError("the key store is locked".into()))
+        Err(crate::store::grant_keys::KeyStoreError(UNREACHABLE_KEYS.into()))
     }
 
     fn set_generation(&self, _: &std::path::Path, _: u64) -> std::result::Result<(), crate::store::grant_keys::KeyStoreError> {
-        Err(crate::store::grant_keys::KeyStoreError("the key store is locked".into()))
+        Err(crate::store::grant_keys::KeyStoreError(UNREACHABLE_KEYS.into()))
     }
 }
 
-/// A memory key store the test keeps a handle on. While `file_generations_fail` is set, it fails to
-/// keep the generation that the grants file in the folder is at, and keeps every other one.
+/// The error of [`SharedKeys`] while `file_generations_fail` is set.
+const GENERATION_NOT_KEPT: &str = "the key store can't keep it";
+
+/// The error of [`SharedKeys`] while `generation_writes_fail` is set.
+const GENERATION_WRITE_REFUSED: &str = "the key store refuses generation writes";
+
+/// A memory key store the test keeps a handle on. It can refuse all generation writes or just the
+/// one that keeps the grants file's generation.
 struct SharedKeys {
     keys: std::sync::Arc<crate::store::grant_keys::MemoryGrantKeys>,
     file_generations_fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    generation_writes_fail: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl SharedKeys {
     fn new(keys: &std::sync::Arc<crate::store::grant_keys::MemoryGrantKeys>) -> Self {
-        SharedKeys { keys: keys.clone(), file_generations_fail: std::sync::Arc::default() }
+        SharedKeys { keys: keys.clone(), file_generations_fail: std::sync::Arc::default(), generation_writes_fail: std::sync::Arc::default() }
     }
 }
 
@@ -3522,10 +3532,13 @@ impl crate::store::grant_keys::GrantKeyStore for SharedKeys {
     }
 
     fn set_generation(&self, folder: &std::path::Path, generation: u64) -> std::result::Result<(), crate::store::grant_keys::KeyStoreError> {
+        if self.generation_writes_fail.load(std::sync::atomic::Ordering::SeqCst) {
+            return Err(crate::store::grant_keys::KeyStoreError(GENERATION_WRITE_REFUSED.into()));
+        }
         if self.file_generations_fail.load(std::sync::atomic::Ordering::SeqCst)
             && std::fs::read(folder.join("grants.json")).ok().and_then(|bytes| generation_of(&bytes)) == Some(generation)
         {
-            return Err(crate::store::grant_keys::KeyStoreError("the key store can't keep it".into()));
+            return Err(crate::store::grant_keys::KeyStoreError(GENERATION_NOT_KEPT.into()));
         }
         crate::store::grant_keys::GrantKeyStore::set_generation(self.keys.as_ref(), folder, generation)
     }
@@ -3723,6 +3736,7 @@ fn an_unreachable_key_store_keeps_approvals_in_the_session() {
     assert_eq!(std::fs::read(&module).unwrap(), wasm, "the store keeps the module its grant covers");
     let refused = s.execute("plugin.remove", &json!({"id": id})).unwrap_err().to_string();
     assert!(refused.contains(crate::store::GRANT_NOT_REMOVED), "{refused}");
+    assert!(refused.contains(UNREACHABLE_KEYS) && refused.contains(crate::store::START_KEY_STORE), "it says why: {refused}");
     assert_eq!(std::fs::read(&grants).unwrap(), written);
 
     drop(locked);
@@ -3775,10 +3789,94 @@ fn a_removal_the_key_store_cannot_make_last_fails() {
     let locked = ThreadKeys::using(UnreachableKeys);
     let refused = s.execute("plugin.remove", &json!({"id": id})).unwrap_err().to_string();
     assert!(refused.contains(crate::store::GRANT_NOT_REMOVED), "with a grants file that can't be checked: {refused}");
+    assert!(refused.contains(UNREACHABLE_KEYS) && refused.contains(crate::store::START_KEY_STORE), "it says why: {refused}");
     assert!(vectorcraft_plugins::registry::get(id).is_some() && module.exists(), "the plug-in stays installed");
     drop(locked);
     run(&mut s, "plugin.remove", json!({"id": id}));
     run(&mut s, "plugin.remove", json!({"id": other}));
+}
+
+/// Where the key store can't be reached (a server without one), removing a plug-in that lists no
+/// permissions fails while no grants file was ever written, installed or only stored, and the error
+/// says why and what to do. The removal goes through once the key store can be reached.
+#[test]
+fn a_removal_without_a_key_store_says_why_it_fails() {
+    let folder = crate::tests_links::Folder::new("plugin-store-no-key-store-remove");
+    let id = "test.engine.permissions.nokeystoreremove";
+    let data = vectorcraft_format::base64_encode(&asking(id, "null", &json!({"objects": []})));
+    let expected = format!("{}: {UNREACHABLE_KEYS}. {}", crate::store::GRANT_NOT_REMOVED, crate::store::START_KEY_STORE);
+    let unreachable = ThreadKeys::using(UnreachableKeys);
+    let mut s = session();
+    s.attach_plugin_store(folder.0.clone());
+    run(&mut s, "plugin.install", json!({"dataBase64": data}));
+    let module = std::path::PathBuf::from(s.stored_plugin_file(id).unwrap());
+    assert!(module.is_file() && !folder.0.join("grants.json").exists(), "the module is stored without a grants file");
+
+    let refused = s.execute("plugin.remove", &json!({"id": id})).unwrap_err().to_string();
+    assert_eq!(refused, expected);
+    assert!(vectorcraft_plugins::registry::get(id).is_some() && module.is_file(), "the plug-in stays installed");
+
+    vectorcraft_plugins::registry::remove(id);
+    let refused = s.execute("plugin.remove", &json!({"id": id})).unwrap_err().to_string();
+    assert_eq!(refused, expected, "the same for a stored module that isn't installed");
+    assert!(module.is_file());
+
+    drop(unreachable);
+    assert_eq!(s.execute("plugin.remove", &json!({"id": id})).ok(), Some(json!({"removed": id})));
+    assert!(!module.exists());
+}
+
+/// A removal also says why it fails when the key store can be read and can't keep the generation of
+/// the grants file that still holds another plug-in's grant.
+#[test]
+fn a_removal_whose_generation_is_not_kept_says_why_it_fails() {
+    let folder = crate::tests_links::Folder::new("plugin-store-remove-not-kept");
+    let keys = SharedKeys::new(&std::sync::Arc::default());
+    let fails = keys.file_generations_fail.clone();
+    let _keys = ThreadKeys::using(keys);
+    let ids = ["test.engine.permissions.removenotkept", "test.engine.permissions.removenotkeptother"];
+    let mut s = session();
+    s.attach_plugin_store(folder.0.clone());
+    for id in ids {
+        let data = vectorcraft_format::base64_encode(&asking(id, r#"["doc.read"]"#, &json!({"objects": []})));
+        run(&mut s, "plugin.install", json!({"dataBase64": data, "grant": ["doc.read"]}));
+    }
+    fails.store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = s.execute("plugin.remove", &json!({"id": ids[0]})).unwrap_err().to_string();
+    fails.store(false, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(refused, format!("{}: {GENERATION_NOT_KEPT}. {}", crate::store::GRANT_NOT_REMOVED, crate::store::START_KEY_STORE));
+    assert!(vectorcraft_plugins::registry::get(ids[0]).is_some(), "the plug-in stays installed");
+    for id in ids {
+        run(&mut s, "plugin.remove", json!({"id": id}));
+    }
+}
+
+/// Removing a plug-in leaves the grants file and module intact when the key store refuses to raise the generation.
+#[test]
+fn a_removal_whose_generation_cannot_be_raised_says_why_it_fails() {
+    let folder = crate::tests_links::Folder::new("plugin-store-remove-cannot-raise");
+    let id = "test.engine.permissions.removecannotraise";
+    let keys = SharedKeys::new(&std::sync::Arc::default());
+    let fails = keys.generation_writes_fail.clone();
+    let _keys = ThreadKeys::using(keys);
+    let wasm = asking(id, r#"["doc.read"]"#, &json!({"objects": []}));
+    let data = vectorcraft_format::base64_encode(&wasm);
+    let mut s = session();
+    s.attach_plugin_store(folder.0.clone());
+    run(&mut s, "plugin.install", json!({"dataBase64": data, "grant": ["doc.read"]}));
+    let module = std::path::PathBuf::from(s.stored_plugin_file(id).unwrap());
+    let grants = folder.0.join("grants.json");
+    let written = std::fs::read(&grants).unwrap();
+
+    fails.store(true, std::sync::atomic::Ordering::SeqCst);
+    let refused = s.execute("plugin.remove", &json!({"id": id})).unwrap_err().to_string();
+    assert_eq!(refused, format!("{}: {GENERATION_WRITE_REFUSED}. {}", crate::store::GRANT_NOT_REMOVED, crate::store::START_KEY_STORE));
+    assert_eq!(std::fs::read(&grants).unwrap(), written);
+    assert_eq!(std::fs::read(&module).unwrap(), wasm);
+    assert!(vectorcraft_plugins::registry::get(id).is_some());
+
+    fails.store(false, std::sync::atomic::Ordering::SeqCst);
+    run(&mut s, "plugin.remove", json!({"id": id}));
 }
 
 /// A stored plug-in that didn't load, because the grants file of an older version doesn't count, and

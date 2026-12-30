@@ -15,7 +15,7 @@ use vectorcraft_doc::{
 };
 
 use super::designs::{copies_show_design, draws_design};
-use super::{Records, columns_per_series, default_fill, draws_lines, ink_style};
+use super::{BandForm, Records, columns_per_series, default_fill, draws_lines, ink_style};
 use crate::ai_ops::{dash_fits, line_style};
 
 /// Most customizations one graph applies.
@@ -53,6 +53,7 @@ pub(super) struct SeriesLook {
 pub(super) fn looks(g: &GraphSpec, children: &[Arc<Node>], series: usize, doc: &Document, patterns: &[Paint]) -> (Vec<SeriesLook>, bool) {
     let mut left_out = false;
     let mut looks = vec![];
+    let cells = if g.filled_lines { g.cells() } else { vec![] };
     for s in 0..series {
         if draws_design(g, s)
             && let Some(slot) = g.series_paints.get(s)
@@ -67,7 +68,8 @@ pub(super) fn looks(g: &GraphSpec, children: &[Arc<Node>], series: usize, doc: &
                 || slot.no_outline
                 || slot.no_line;
         }
-        let Some(look) = series_look(g, s, doc.color_mode, patterns, &mut left_out) else { continue };
+        let thin_line = BandForm::of(g, &cells, s).is_some_and(|bands| bands.thin_line);
+        let Some(look) = series_look(g, (s, thin_line), doc.color_mode, patterns, &mut left_out) else { continue };
         if copies_show_design(doc, children, g, s) {
             looks.push(look);
         } else {
@@ -115,7 +117,35 @@ fn written_slot(kept: &SeriesPaint, (kind, filled_lines): (GraphKind, bool), pat
     (slot, !(fill && stroke))
 }
 
-fn series_look(g: &GraphSpec, s: usize, mode: ColorMode, patterns: &[Paint], left_out: &mut bool) -> Option<SeriesLook> {
+/// Whether the records of a series drawn without bands leave out what `slot` keeps for them alone: a fill that they
+/// wouldn't take from the stroke, else from the series' default color (`default` tells it), or an overprint of their
+/// outline other than the stroke's.
+fn bands_left_out(slot: &SeriesPaint, default: impl Fn(&Paint) -> bool) -> bool {
+    let stroke = slot.stroke.as_ref().filter(|p| !p.is_none());
+    let overprint = slot.band_overprint.is_some_and(|on| on != slot.stroke_overprint);
+    let follows = |band: &Paint| stroke.map_or_else(|| default(band), |stroke| stroke == band);
+    overprint || (slot.fill.is_none() && slot.band_fill.as_ref().is_some_and(|band| !follows(band)))
+}
+
+/// Whether the stroke `slot` keeps for the line of a series with bands opens in other paint, when they are filled with
+/// `band` and its marks have no stroke: it takes the paint of the bands then. A series without a stroke opens so again
+/// beside bands without a fill or in the series' default color (`default` tells it).
+fn band_replaces_stroke(slot: &SeriesPaint, band: &Paint, default: impl Fn(&Paint) -> bool) -> bool {
+    match slot.stroke.as_ref().filter(|p| !p.is_none()) {
+        Some(stroke) => stroke != band,
+        None => !band.is_none() && !default(band),
+    }
+}
+
+/// Checks whether the kept stroke has paint and an explicit width that prevents it from drawing.
+fn painted_stroke_without_width(slot: &SeriesPaint) -> bool {
+    slot.stroke.as_ref().is_some_and(|p| !p.is_none()) && slot.stroke_width.is_some_and(|w| !(w > 0.0 && w.is_finite()))
+}
+
+/// What the records give for series `s` of `g`, its paint as a paint style can give it ([`written_slot`]). `left_out` is set
+/// when they leave out some of it. `None` for a series they give no paint. `thin_line` tells whether the series has a
+/// thin line beside its bands ([`BandForm::thin_line`]), whose stroke the art shows.
+fn series_look(g: &GraphSpec, (s, thin_line): (usize, bool), mode: ColorMode, patterns: &[Paint], left_out: &mut bool) -> Option<SeriesLook> {
     let slot = g.series_paints.get(s)?;
     let kind = g.series_kind(s);
     let lines = draws_lines(kind);
@@ -128,13 +158,20 @@ fn series_look(g: &GraphSpec, s: usize, mode: ColorMode, patterns: &[Paint], lef
         !lines && width <= 0.0
     };
     *left_out |= stroke_left_out && slot.stroke.as_ref().is_some_and(|p| !p.is_none());
+    // Bands and marks look alike with an empty stroke and with none, and only a thin line shows which the series keeps.
+    *left_out |= filled_lines && !thin_line && slot.stroke.as_ref().is_some_and(Paint::is_none);
+    let hidden_line = thin_line && filled_lines && painted_stroke_without_width(slot);
+    *left_out |= hidden_line;
+    let thin_line = thin_line && !hidden_line;
     let cmyk = (mode == ColorMode::Cmyk).then_some(0.0);
+    *left_out |= !filled_lines && bands_left_out(slot, |p| default_series_fill(s, p, cmyk));
     let keeps_fill = slot.fill.is_some();
     // The fill the series keeps for its bands alone.
     let band_fill = slot.band_fill.as_ref().filter(|_| filled_lines && !keeps_fill);
     let (slot, partly) = &written_slot(slot, (kind, filled_lines), patterns);
     *left_out |= *partly;
-    let default_bands = band_fill.is_none_or(|p| default_series_fill(s, p, cmyk));
+    let default_outline = !filled_lines || slot.band_overprint.is_none_or(|on| on == slot.stroke_overprint);
+    let default_bands = default_outline && band_fill.is_none_or(|p| default_series_fill(s, p, cmyk));
     (!(default_bands && default_look(s, slot, (kind, filled_lines), cmyk))).then_some(())?;
     if band_fill.is_some_and(|p| !has_paint_style(p, patterns)) {
         *left_out = true;
@@ -153,6 +190,12 @@ fn series_look(g: &GraphSpec, s: usize, mode: ColorMode, patterns: &[Paint], lef
         (!st.paint.is_none() && st.width > 0.0 && st.width.is_finite()).then_some(st)
     };
     let mark = stroke(Paint::solid(default_gray(1.0, 0.0, mode)), mark_width);
+    // Beside marks without a stroke the overprint of the bands' outline is read as the series' own, unless a thin line
+    // with paint shows that one.
+    let painted_line = thin_line && slot.stroke.as_ref().is_none_or(|p| !p.is_none());
+    *left_out |= !default_outline && mark.is_none() && !painted_line;
+    let replaced = |band: &Paint| band_replaces_stroke(slot, band, |p| default_series_fill(s, p, cmyk));
+    *left_out |= mark.is_none() && !thin_line && band_fill.is_some_and(replaced);
     let series_line = (lines && !filled_lines && (slot.stroke.is_some() || slot.stroke_overprint))
         .then(|| Look { fill: None, stroke: stroke(default(), SERIES_LINE_WIDTH) });
     let column = s * columns_per_series(g.kind);
@@ -164,7 +207,10 @@ fn series_look(g: &GraphSpec, s: usize, mode: ColorMode, patterns: &[Paint], lef
         // series keeps no fill, and a thin black outline.
         let kept = slot.fill.as_ref().or(band_fill).or_else(|| slot.stroke.as_ref().filter(|p| !keeps_fill && !p.is_none()));
         let band = kept.cloned().unwrap_or_else(default);
-        let outline = line(Paint::solid(default_gray(0.0, 1.0, mode)), FILLED_LINE_OUTLINE_WIDTH);
+        let outline = StrokeLayer {
+            overprint: slot.band_overprint.unwrap_or(slot.stroke_overprint),
+            ..StrokeLayer::new(Paint::solid(default_gray(0.0, 1.0, mode)), FILLED_LINE_OUTLINE_WIDTH)
+        };
         Some(Look { fill: filled(band), stroke: Some(outline) })
     } else {
         series_line
@@ -371,6 +417,36 @@ mod tests {
         assert_eq!(customizations("a line graph", &doc), format!("{line}{markers}"));
     }
 
+    /// The outline of the bands of a line graph with filled lines has the overprint kept for it, and the stroke of the
+    /// markers keeps the series' own. A series in its default paint has customizations for that overprint too, but no
+    /// stroke that keeps its own, which is noted as left out.
+    #[test]
+    fn the_outline_of_bands_is_written_with_the_overprint_kept_for_it() {
+        let blue = Paint::solid(Color::rgb(0.0, 0.0, 1.0));
+        let plain = SeriesPaint { band_overprint: Some(true), ..SeriesPaint::default() };
+        let stroked = |stroke_overprint: bool| SeriesPaint {
+            stroke: Some(blue.clone()),
+            stroke_width: Some(2.0),
+            stroke_overprint,
+            band_overprint: Some(!stroke_overprint),
+            ..SeriesPaint::default()
+        };
+        for (what, paint, outline, markers) in [
+            ("default paint", plain, "%_1 R\n%_0.25 w", None),
+            ("the bands", stroked(false), "%_1 R\n%_0.25 w", Some("%_0 R\n%_2 w")),
+            ("the markers", stroked(true), "%_0 R\n%_0.25 w", Some("%_1 R\n%_2 w")),
+        ] {
+            let mut g = spec(GraphKind::Line);
+            g.filled_lines = true;
+            let doc = painted_in_records(g, vec![paint]);
+            let text = customizations(what, &doc);
+            let (bands, marks) = text.split_once("%_GX\n").expect("a customization of the bands");
+            assert!(bands.contains(outline), "{what}: {bands}");
+            assert_eq!(markers.is_some_and(|stroke| marks.contains(stroke)), markers.is_some(), "{what}: {marks}");
+            assert_eq!(made(&doc).paint_left_out, markers.is_none(), "{what}");
+        }
+    }
+
     /// The operators of the fill the first series has by default.
     fn default_fill_ops() -> String {
         ops(&Paint::solid(default_series_color(0, ColorMode::Rgb)), false)
@@ -418,7 +494,9 @@ mod tests {
             (None, by_hand().remove(0).stroke_style, true, "%_0 0 1 Xa\n"),
         ] {
             let paint = SeriesPaint { fill, stroke: Some(blue.clone()), stroke_style, ..SeriesPaint::default() };
-            let doc = painted_in_records(g.clone(), vec![paint, by_hand().remove(1)]);
+            // An empty stroke is left out of the records too, so the second series has none.
+            let second = SeriesPaint { stroke: None, ..by_hand().remove(1) };
+            let doc = painted_in_records(g.clone(), vec![paint, second]);
             assert_eq!(made(&doc).paint_left_out, left_out);
             let styles = customizations("filled lines with a widthless stroke", &doc);
             assert!(styles.starts_with(&format!("%_0 Gl\n{band}")));
@@ -465,27 +543,69 @@ mod tests {
     }
 
     /// A band is written with the fill kept for the bands alone, not with the stroke of the markers. A band fill that does
-    /// not fit is left out, and one kept beside no other paint is written.
+    /// not fit is left out, and one kept beside no other paint is written. Beside marks without a stroke the bands' fill
+    /// is read as the paint of the series' stroke, so another paint the series has for its line is noted as left out.
     #[test]
     fn bands_are_written_with_the_fill_kept_for_them() {
         let (red, blue) = (Paint::solid(Color::rgb(1.0, 0.0, 0.0)), Paint::solid(Color::rgb(0.0, 0.0, 1.0)));
         let gray = Paint::solid(default_series_color(0, ColorMode::Rgb));
         let gradient = Paint::Gradient(Box::new(GradientPaint::new(Gradient::default())));
-        for (what, band_fill, stroke, band) in [
-            ("a default band beside a red stroke", &gray, Some(&red), Some(ops(&gray, false))),
-            ("a blue band beside a red stroke", &blue, Some(&red), Some(ops(&blue, false))),
-            ("a blue band alone", &blue, None, Some(ops(&blue, false))),
-            ("a gradient band", &gradient, Some(&red), None),
+        for (what, band_fill, (stroke, stroke_width), band, noted) in [
+            ("a default band beside a red stroke", &gray, (Some(&red), Some(3.0)), Some(ops(&gray, false)), false),
+            ("a blue band beside a red stroke", &blue, (Some(&red), Some(3.0)), Some(ops(&blue, false)), false),
+            ("a blue band beside a red line", &blue, (Some(&red), None), Some(ops(&blue, false)), true),
+            ("a default band beside a red line", &gray, (Some(&red), None), Some(ops(&gray, false)), true),
+            ("an unfilled band beside a red line", &Paint::None, (Some(&red), None), None, true),
+            ("a red band beside a red line", &red, (Some(&red), None), Some(ops(&red, false)), false),
+            ("a blue band alone", &blue, (None, None), Some(ops(&blue, false)), true),
+            ("an unfilled band alone", &Paint::None, (None, None), None, false),
+            ("an unfilled band beside a line without paint", &Paint::None, (Some(&Paint::None), None), None, true),
+            ("a default band beside a line without paint", &gray, (Some(&Paint::None), None), None, true),
+            ("a gradient band", &gradient, (Some(&red), Some(3.0)), None, true),
         ] {
-            let paint =
-                SeriesPaint { band_fill: Some(band_fill.clone()), stroke: stroke.cloned(), stroke_width: Some(3.0), ..SeriesPaint::default() };
+            let paint = SeriesPaint { band_fill: Some(band_fill.clone()), stroke: stroke.cloned(), stroke_width, ..SeriesPaint::default() };
             let g = GraphSpec { filled_lines: true, series_paints: vec![paint], ..spec(GraphKind::Line) };
             let mut doc = Document::new(100.0, 100.0);
             doc.color_mode = ColorMode::Rgb;
             let (looks, left_out) = looks(&g, &[], 1, &doc, &[]);
-            assert_eq!(left_out, band.is_none(), "{what}");
+            assert_eq!(left_out, noted, "{what}");
             let written = looks.first().and_then(|look| look.whole.as_ref()?.fill.as_ref()).map(|(paint, _)| ops(paint, false));
             assert_eq!(written, band, "{what}");
+        }
+        // Points in one place give a thin line, which shows the stroke beside the band of the other points.
+        let in_place = vec![Some(5.0), Some(5.0)];
+        for (what, cells, noted) in [
+            ("a thin line", vec![in_place.clone(), in_place.clone(), vec![None; 2], in_place.clone(), vec![Some(7.0), Some(8.0)]], false),
+            ("a thin line alone", vec![in_place.clone(); 2], false),
+            ("bands alone", vec![in_place, vec![Some(7.0), Some(8.0)]], true),
+        ] {
+            for (stroke, band_overprint) in
+                [(Some(&red), None), (Some(&Paint::None), None), (None, None), (Some(&red), Some(true)), (None, Some(true))]
+            {
+                let paint = SeriesPaint { band_fill: Some(blue.clone()), stroke: stroke.cloned(), band_overprint, ..SeriesPaint::default() };
+                let mut g = GraphSpec { filled_lines: true, series_paints: vec![paint], ..spec(GraphKind::Scatter) };
+                g.set_cells(cells.clone());
+                let (looks, left_out) = looks(&g, &[], 1, &Document::new(100.0, 100.0), &[]);
+                let band = looks.first().and_then(|look| look.whole.as_ref()?.fill.as_ref()).map(|(paint, _)| paint);
+                assert_eq!((left_out, band), (noted, Some(&blue)), "{what}: {stroke:?}, {band_overprint:?}");
+            }
+            if !noted {
+                for band_fill in [&blue, &red] {
+                    for band_overprint in [None, Some(true)] {
+                        let paint = SeriesPaint {
+                            band_fill: Some(band_fill.clone()),
+                            stroke: Some(red.clone()),
+                            stroke_width: Some(0.0),
+                            band_overprint,
+                            ..SeriesPaint::default()
+                        };
+                        let mut g = GraphSpec { filled_lines: true, series_paints: vec![paint], ..spec(GraphKind::Scatter) };
+                        g.set_cells(cells.clone());
+                        let (_, left_out) = looks(&g, &[], 1, &Document::new(100.0, 100.0), &[]);
+                        assert!(left_out, "{what}: zero-width red stroke, {band_fill:?}, {band_overprint:?}");
+                    }
+                }
+            }
         }
     }
 

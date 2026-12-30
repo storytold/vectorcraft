@@ -4,13 +4,17 @@
 //! `Session::execute` refuses a parameter that the command's params text does not list. When the code
 //! of a command reads such a parameter, every use of it fails, and for a command in `UNCHECKED` the text
 //! hides it. The step reads the whole tree, because an edit of a text breaks tests that the change does
-//! not touch. It reports three things:
+//! not touch. It reports five things:
 //!
 //! - A key that the code of a command reads and its text does not list ([`unlisted_reads`]).
 //! - A key that a test gives a command and its text does not list: every hit of the `unlisted-param` rule
 //!   ([`command_params`]), not only those in changed lines.
 //! - An id that a test runs and no command has: every hit of the `unknown-command` rule
 //!   ([`super::unknown_command`]). A renamed command breaks tests of other files too.
+//! - A params text that cannot be read: every hit of the `unread-params` rule ([`unread_params`]). The
+//!   first two checks leave out the command of such a text.
+//! - A parameter that a command needs and a test leaves out: every hit of the `missing-param` rule
+//!   ([`super::missing_param`]).
 //!
 //! A read is `p.get("key")`, `p.contains_key("key")` or `p["key"]`, with a literal or a constant, where
 //! `p` is the second parameter of what runs the command. The parameters are followed as an argument (`p`
@@ -37,7 +41,7 @@ use super::shared_process::type_head;
 use super::{
     File, Hit, Lines, Rule, allows, angle_end, blank, bound_at, calls_at, cfg_requires_test, closure_param_patterns, closure_params_end,
     command_params, contains, enclosing_block, find, in_regions, is_assignment, is_ident, is_scanned, is_test_file, mask, matching, parallel,
-    read_all, skip_ws, split_args, statement_start, test_regions, tests_in, words,
+    read_all, skip_ws, split_args, statement_start, test_regions, tests_in, unread_params, words,
 };
 
 const ENGINE: &str = "crates/engine/src/";
@@ -209,8 +213,10 @@ pub fn run(root: &Path) -> Result<(), String> {
     if !known.has_app_ids() {
         return Err(format!("command-params: no commands of the app found in {}", crate::ui_commands::MIRROR));
     }
-    let (unknown, given): (Vec<Hit>, Vec<Hit>) = in_tests(&sources, &known).into_iter().partition(|hit| hit.rule == Rule::UnknownCommand);
-    if unlisted.is_empty() && given.is_empty() && unknown.is_empty() {
+    let (unread, found): (Vec<Hit>, Vec<Hit>) = in_files(&sources, &known).into_iter().partition(|hit| hit.rule == Rule::UnreadParams);
+    let (given, runs): (Vec<Hit>, Vec<Hit>) = found.into_iter().partition(|hit| hit.rule == Rule::UnlistedParam);
+    let (missing, unknown): (Vec<Hit>, Vec<Hit>) = runs.into_iter().partition(|hit| hit.rule == Rule::MissingParam);
+    if unlisted.is_empty() && given.is_empty() && missing.is_empty() && unknown.is_empty() && unread.is_empty() {
         println!(
             "command-params: the params texts of {commands} commands list what the tests give them and what their code reads ({only_theirs} of {reads} reads checked), and the tests give {effects} effects parameters that they take"
         );
@@ -225,9 +231,18 @@ pub fn run(root: &Path) -> Result<(), String> {
             shown.join("\n")
         ));
     }
+    if !missing.is_empty() {
+        let shown: Vec<String> = missing.iter().map(Hit::show).collect();
+        failed.push(format!("command-params: {} run(s) of a command without a parameter that it needs:\n{}", shown.len(), shown.join("\n")));
+    }
     if !unknown.is_empty() {
         let shown: Vec<String> = unknown.iter().map(Hit::show).collect();
         failed.push(format!("command-params: {} run(s) of a command that does not exist:\n{}", shown.len(), shown.join("\n")));
+    }
+    if !unread.is_empty() {
+        let shown: Vec<String> = unread.iter().map(Hit::show).collect();
+        let advice = Rule::UnreadParams.advice();
+        failed.push(format!("command-params: {} params text(s) that cannot be read:\n{}\nFix: {advice}", shown.len(), shown.join("\n")));
     }
     Err(failed.join("\n"))
 }
@@ -237,14 +252,16 @@ pub(super) fn source_of(sources: &[(String, String)], path: &str) -> Option<Stri
     sources.iter().find(|(own, _)| own == path).map(|(_, src)| src.clone())
 }
 
-/// The hits of `unlisted-param` and `unknown-command` in all of `sources`.
-fn in_tests(sources: &[(String, String)], known: &Known) -> Vec<Hit> {
+/// The hits of `unlisted-param`, `missing-param`, `unknown-command` and `unread-params` in all of `sources`.
+fn in_files(sources: &[(String, String)], known: &Known) -> Vec<Hit> {
     let hits = parallel::map(sources, |(path, src)| {
-        if !known.concerns(path, src) {
+        let (runs, declares) = (known.concerns(path, src), unread_params::concerns(path, src));
+        if !runs && !declares {
             return vec![];
         }
         let file = File::new(path, src);
-        let mut hits = command_params::hits(&file, known);
+        let mut hits = if runs { command_params::hits(&file, known) } else { vec![] };
+        hits.extend(unread_params::hits(&file));
         if !hits.is_empty() {
             let allows = allows(src, &file.m);
             hits.retain(|h| !allows.iter().any(|&(line, rule)| rule == h.rule && line + 1 >= h.first && line <= h.line));
@@ -1449,7 +1466,7 @@ mod tests {
             |src: String| [("crates/engine/src/cmd/textstyles.rs".to_owned(), made.clone()), ("crates/ui-egui/src/x_tests.rs".to_owned(), src)];
         let unlisted_in_tests = |sources: &[(String, String)]| {
             let known = Known::of(sources, sources, &|path| source_of(sources, path));
-            super::in_tests(sources, &known).iter().map(super::Hit::show).collect::<Vec<String>>()
+            super::in_files(sources, &known).iter().map(super::Hit::show).collect::<Vec<String>>()
         };
         let shown = unlisted_in_tests(&files(test("")));
         assert_eq!(shown.len(), 1, "{shown:?}");
@@ -1467,5 +1484,20 @@ mod tests {
         included.push(("crates/ui-egui/src/tests/support.rs".to_owned(), run.to_owned()));
         let shown = unlisted_in_tests(&included);
         assert!(matches!(&shown[..], [one] if one.starts_with("crates/ui-egui/src/x_tests.rs:4:")), "a file that runs nothing itself: {shown:?}");
+    }
+
+    #[test]
+    fn a_params_text_that_cannot_be_read_is_reported_in_a_file_without_a_test() {
+        let shown = |allow: &str| {
+            let src = format!(
+                "pub fn specs() -> Vec<CommandSpec> {{\n    vec![\n{allow}        cmd!(\"a.set\", \"Set\", [], None, \"{{ids?, in any order}}\", ok, set),\n    ]\n}}\n"
+            );
+            let sources = [("crates/engine/src/cmd/a.rs".to_owned(), src)];
+            let known = Known::of(&sources, &sources, &|path| source_of(&sources, path));
+            super::in_files(&sources, &known).iter().map(super::Hit::show).collect::<Vec<String>>()
+        };
+        let found = shown("");
+        assert!(matches!(&found[..], [one] if one.starts_with("crates/engine/src/cmd/a.rs:3: [unread-params]")), "{found:?}");
+        assert_eq!(shown("        // test-lint: allow unread-params the text is a sample\n"), [""; 0]);
     }
 }

@@ -278,6 +278,11 @@ pub mod dialogs {
         pub fn open_replace_files(app: &crate::VectorcraftApp) -> Option<Vec<String>> {
             crate::dialogs::confirm::open_replace_files(app)
         }
+
+        /// The text under the question about replacing files as shown, while it is open.
+        pub fn open_replace_note(app: &crate::VectorcraftApp) -> Option<String> {
+            crate::dialogs::confirm::open_replace_note(app)
+        }
     }
 
     pub mod document_setup {

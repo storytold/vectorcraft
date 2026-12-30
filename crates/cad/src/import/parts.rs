@@ -11,11 +11,11 @@ use craft_dxf::model::{Document, EntityRecord};
 use craft_dxf::parts::{Part, PartError, PartOptions, PartProgress, PartReader};
 use craft_dxf::{DxfError, Tag, Value};
 use vectorcraft_doc::cancel;
-use vectorcraft_doc::source::{Chunks, ClosedFile, Source, free_memory, need_memory};
+use vectorcraft_doc::source::{Chunks, ClosedFile, Source, SourceError, free_memory, need_memory};
 
 use super::xref::XrefData;
 use super::{Steps, reader};
-use crate::dwg::{Converted, NO_MEMORY};
+use crate::dwg::{CANT_READ, Converted, NO_MEMORY};
 use crate::rendition::{ReadFrom, Reader};
 
 const TOO_LARGE: &str = "the drawing is too large to open";
@@ -148,7 +148,7 @@ impl<'s> Dxf<'s> {
             PartError::TooLarge { .. } | PartError::Dxf(DxfError::TooLarge { .. }) => TOO_LARGE.into(),
             PartError::Dxf(DxfError::OutOfMemory { .. }) => NO_MEMORY.into(),
             PartError::Io(e) if e.kind() == std::io::ErrorKind::OutOfMemory => NO_MEMORY.into(),
-            PartError::Io(e) => format!("the drawing can't be read: {e}"),
+            PartError::Io(e) => format!("{CANT_READ}{e}"),
             _ if binary => DAMAGED_BINARY.into(),
             _ => NOT_DXF.into(),
         }
@@ -298,12 +298,20 @@ impl Memory {
     }
 }
 
+/// Why the file of a drawing can't be read.
+fn unread(e: &SourceError) -> String {
+    match e {
+        SourceError::Io(e) => format!("{CANT_READ}{e}"),
+        e => e.to_string(),
+    }
+}
+
 impl Parts<'static> {
     /// Reads all that the DXF or DWG drawing in `file` draws, and fails when the file changes meanwhile.
     /// A file on disk is not kept open: [`Self::each_batch`] opens it again, and fails when it changed.
     pub fn read_owned(file: XrefData, room: Room) -> Result<Self, String> {
         let read = Parts::read(file.source(), room, Want::Art);
-        file.source().finish().map_err(|e| e.to_string())?;
+        file.source().finish().map_err(|e| unread(&e))?;
         let Parts { dxf, file_bytes, room, held, in_batches, notes } = read?;
         let dxf = match (dxf, &file) {
             (dxf, _) if !in_batches => Dxf::Done((&dxf).size()),
@@ -421,10 +429,10 @@ impl<'s> Parts<'s> {
 
     fn batches(&self, from: u64, to: u64, draw: impl FnMut(&[EntityRecord<'_>]) -> Result<(), String>) -> Result<(), String> {
         let Dxf::Closed(file) = &self.dxf else { return self.batches_of(&self.dxf, from, to, draw) };
-        let file = file.open().map_err(|e| e.to_string())?;
+        let file = file.open().map_err(|e| unread(&e))?;
         let source = Source::File(&file);
         let read = self.batches_of(&Dxf::File(source), from, to, draw);
-        source.finish().map_err(|e| e.to_string())?;
+        source.finish().map_err(|e| unread(&e))?;
         read
     }
 
@@ -476,5 +484,13 @@ mod tests {
             let e = PartError::Dxf(DxfError::OutOfMemory { tags: 5 });
             assert_eq!(Dxf::File(Source::Borrowed(bytes)).refusal(&e), NO_MEMORY);
         }
+    }
+
+    #[test]
+    fn a_file_the_system_does_not_read_gives_the_error_of_the_system() {
+        let e = || std::io::Error::other("no files");
+        assert_eq!(unread(&SourceError::Io(e())), format!("{CANT_READ}no files"));
+        assert_eq!(Dxf::File(Source::Borrowed(b"")).refusal(&PartError::Io(e())), format!("{CANT_READ}no files"));
+        assert_eq!(unread(&SourceError::Changed), SourceError::Changed.to_string());
     }
 }

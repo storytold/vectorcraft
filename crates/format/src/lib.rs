@@ -1014,7 +1014,7 @@ fn load_unpacked(file: unpack::Unpacked<'_>, budget: Budget) -> Result<NativeFil
             doc.coord_limit()
         )));
     }
-    depth_notes.extend(beyond.note());
+    depth_notes.extend(beyond.notes());
     // The saved ruler guides become nodes on their layers (after the guides beyond the canvas are
     // dropped, and after `fix_next_id`: new ids start above the file's).
     doc.guides_into_nodes();

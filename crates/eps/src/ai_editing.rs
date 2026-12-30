@@ -295,13 +295,14 @@
 //! pattern fills in another pattern's tile, in large-canvas symbols or of a period of more than
 //! 20,000 objects as their tiles cut to the shape, clipping groups and clipping layers whose clipping object isn't a path,
 //! and the clipping groups inside them, as their art cut to that object (its fill cut too, its
-//! stroke not; an image or a gradient mesh in a clipping group of the region it is cut to), images that can't be
+//! stroke not; an image or a gradient mesh in a clipping group of the region it is cut to), art that cannot
+//! be cut to a clipping object left out, images that can't be
 //! decoded or have more than 33,554,432 pixels as their outlines filled mid gray, images of 16 bits
 //! a channel at 8 bits, copies of images past 512 MB of image data in all left out, linked images in opacity masks, pattern tiles and symbols as embedded images,
 //! symbol instances with a fill, appearance changes, isolation, knockout or knockout shape of their
-//! own, instances of symbols with pattern paint, instances in pattern tiles or in art cut to a
-//! clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols whose
-//! 9-slice guides are left out, that have such guides and freeform gradients, or that hold type, live objects,
+//! own, instances of symbols with pattern paint, instances in pattern tiles, in the brush art of
+//! overprinting strokes or in art cut to a clipping object, instances scaled almost flat, instances that turn, mirror or scale symbols whose
+//! 9-slice guides are left out, that have such guides and freeform gradients, or that hold type, live objects, effects that change their shape,
 //! instances written as their art, shapes with rounded live corners or strokes written as outlines or brush art,
 //! instances that scale their symbol or the part between its 9-slice guides more than 100 times,
 //! instances that stretch symbols painted with freeform gradients or turn them by other than quarter
@@ -530,16 +531,23 @@ struct Written {
 /// again with that type as its outlines. When a graph's designs are defined and art is left out, it is
 /// written again with the graphs drawn with designs as their art, so that the definitions take no room
 /// from the art. The data holds one brush library, which the brushes of placed files join
-/// ([`vectorcraft_brush::carry_placed_brushes`]).
+/// ([`vectorcraft_brush::carry_placed_brushes`]). When the copies that all the clipping paths make do not
+/// fit in the limit on generated objects, the clipping paths are written without them.
 fn export_held(source: &Document, o: &AiEditingOptions, max_objects: usize, keep_wraps: bool, eps_page: Option<Rect>) -> Result<Written, String> {
     use vectorcraft_effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
     let live = (keep_wraps, true, writer::ImageEffects::All, writer::ImagesCrowded::default());
     let source = vectorcraft_brush::carry_placed_brushes(source, false);
-    let (out, fallback) = with_lobe_fallback(|| export_held_inner(&source, o, max_objects, live, eps_page, &Refused::default()));
+    // The writer holds the region of each clip group.
+    let fits = vectorcraft_effects::measured_without_clip_copies(&source);
+    let source = fits.as_ref().unwrap_or(&source);
+    let (out, fallback) = with_lobe_fallback(|| export_held_inner(source, o, max_objects, live, eps_page, &Refused::default()));
     let (mut out, _) = out?;
     if fallback {
         out.warnings.push(STROKE_OUTLINE_LOBES.into());
+    }
+    if fits.is_some() && !out.warnings.iter().any(|w| w == writer::OBJECT_LIMIT) {
+        out.warnings.push(writer::OBJECT_LIMIT.into());
     }
     Ok(out)
 }
@@ -667,6 +675,7 @@ fn export_held_inner(
         Some(baked) if scale == 1.0 => writer::type_back(doc, baked, copies),
         _ => writer::ExpandedType::new(),
     };
+    let type_outlined = baked.as_ref().is_some_and(|baked| writer::outlines_instance_type(doc, baked, &expanded_type));
     if let Some(b) = &baked {
         let (copied, patterns) = writer::baked_copies_lose_warp(doc, b, &symbol_styled);
         unstyled_warps |= copied;
@@ -689,6 +698,13 @@ fn export_held_inner(
         symbol_styled.retain(|name, _| !left_out.contains(name));
         unbaked_type.retain(|name, _| !left_out.contains(name));
         unbaked.to_mut().symbols.retain(|s| !left_out.contains(&s.name));
+    }
+    // A definition's guides are told by the box of the art it holds, and an instance is placed, and
+    // measured, by the box that the canvas cuts: that of the art before baking.
+    let outlined = |n: &Node| writer::outlined_stroke(n, o.version);
+    let symbol_grids = crate::symbol_guides::grids(baked.as_ref().unwrap_or(doc), &symbol_cuts, &outlined);
+    if let Some(baked) = &mut baked {
+        baked.keep_slice_boxes_of(doc);
     }
     let links = writer::style_links(&unbaked);
     // The meshes the document holds, before baking copies them.
@@ -728,10 +744,11 @@ fn export_held_inner(
         }
         d
     });
+    let shaped_symbols = writer::ShapedSymbols::of(live);
     let mut file_blends = writer::FileBlends::default();
     let (mut full_size_symbols, mut full_size) = (HashSet::new(), HashMap::new());
     if scale != 1.0 {
-        full_size_symbols = writer::symbols_at_full_size(doc, &mut file_blends);
+        full_size_symbols = writer::symbols_at_full_size(doc, &shaped_symbols.bakeable().collect(), &mut file_blends);
         full_size = writer::counted_at_full_size(doc, &doc.layers, &full_size_symbols, &mut file_blends, 1.0 / scale);
     }
     // Symbols are defined at their own size, whatever the canvas.
@@ -769,7 +786,8 @@ fn export_held_inner(
     w.take_baked_copies(copies);
     w.symbol_doc = symbol_doc;
     w.live = live;
-    w.symbol_grids = crate::symbol_guides::grids(symbol_doc, &symbol_cuts, &|n| writer::outlined_stroke(n, o.version));
+    w.shaped_symbols = shaped_symbols;
+    w.symbol_grids = symbol_grids;
     w.texts.set_para_styles(doc, scale);
     if w.texts.loses_para_styles() {
         w.warnings.push(writer::PARAGRAPH_STYLES.to_string());
@@ -779,6 +797,9 @@ fn export_held_inner(
     w.image_effects = image_effects;
     w.images_crowded = crowded;
     expanded.kinds.iter().for_each(|kind| w.warn(kind));
+    if type_outlined {
+        w.warn(writer::TYPE);
+    }
     w.expanded = expanded.contents;
     w.reserve_swatch_gradients();
     (w.applied_groups, w.defined_groups) = (applied_groups, defined_groups);
@@ -1044,13 +1065,34 @@ impl Templates<'_> {
     /// which names none of them.
     fn find(&mut self, n: &Arc<Node>, end: u64) {
         if n.is_template() && n.id != NodeId(0) && n.id.0 < end {
-            self.layers.entry(n.id).or_insert_with(|| n.clone());
+            self.layers.entry(n.id).or_insert_with(|| Self::without_template_copies(n, end).unwrap_or_else(|| n.clone()));
         }
         if let NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Intertwine { children } = &n.kind {
             for c in children {
                 self.find(c, end);
             }
         }
+    }
+
+    /// Remove copied template layers from the kept subtree, cloning only changed containers.
+    fn without_template_copies(n: &Node, end: u64) -> Option<Arc<Node>> {
+        let (NodeKind::Layer { children, .. } | NodeKind::Group { children, .. } | NodeKind::Intertwine { children }) = &n.kind else {
+            return None;
+        };
+        let mut held = None;
+        for (i, c) in children.iter().enumerate() {
+            if c.is_template() && c.id != NodeId(0) && c.id.0 >= end {
+                held.get_or_insert_with(|| children[..i].to_vec());
+            } else if let Some(new) = Self::without_template_copies(c, end) {
+                held.get_or_insert_with(|| children[..i].to_vec()).push(new);
+            } else if let Some(held) = &mut held {
+                held.push(c.clone());
+            }
+        }
+        let held = held?;
+        let mut new = n.clone();
+        *new.children_mut()? = held;
+        Some(Arc::new(new))
     }
 
     /// Note the ids in `n`, other than those of its emptied template layers.
@@ -1101,7 +1143,8 @@ impl Templates<'_> {
 
 /// `printed`, which is `doc` without the art of its template sublayers, baked, with the template
 /// sublayers of `full`, which is `doc` baked with their art, in their places. Of the copies that an
-/// effect makes of a template layer, the lowest one is kept: the farthest from the original.
+/// effect makes of a template layer none is kept, only the original
+/// ([`vectorcraft_doc::NodeExtras::effect_copy`]).
 fn with_template_sublayers(mut full: Document, mut printed: Document, doc: &Document) -> Document {
     // The template sublayers left out of a symbol's art count in the size that type gives the symbol.
     full.keep_inline_sizes_of(doc);

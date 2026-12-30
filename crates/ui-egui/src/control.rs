@@ -239,6 +239,8 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         "taskBar": {"pinned": app.ui.task_bar_place.place.pinned},
         // The Quick Pen toolbar: pinned (not saved either); `ui.locate` finds where it shows.
         "quickPenToolbar": {"pinned": app.ui.quick_pen_bar_place.place.pinned},
+        // The checkboxes of the Asset Export panel and its menu, as they show for the active document (null without one).
+        "assetExport": crate::panels::asset_export::inspected(app),
         "view": app.view().map(|v| serde_json::to_value(v).unwrap_or_default()),
         "canvasRect": app.canvas_view().map(|v| json!([v.rect.left(), v.rect.top(), v.rect.width(), v.rect.height()])),
         "contourGradientFallback": own_frame && app.canvas.contour_fallback,
@@ -302,8 +304,9 @@ pub fn inspect(app: &VectorcraftApp, ctx: &egui::Context) -> Value {
         // the ones outside the read root.
         "opening": app.opening.pending.iter().map(|p| p.path.as_str()).filter(|p| readable(p)).collect::<Vec<_>>(),
         // Files still being read off the UI thread for Place (the Place dialog's OK, drops): their
-        // names, in the order they are placed.
-        "placing": app.placing.pending.iter().map(|p| p.name.as_str()).collect::<Vec<_>>(),
+        // names, in the order they are placed. Linked files that changed on disk follow them, without those
+        // that only try again a file that could not be read.
+        "placing": app.placing.busy().map(|p| p.name.as_str()).collect::<Vec<_>>(),
         // The screen color sampler is shown, waiting for the person at the computer
         // (`ui.sampleScreenColor`).
         // PLAN: assumed `ScreenPick::busy(&self) -> bool` on `app.screen_pick` (shell C2)
@@ -1165,7 +1168,9 @@ pub fn handle(app: &mut VectorcraftApp, ctx: &egui::Context, req: &ControlReques
     app.held_before = Hiding::default();
     // Before the request and after it: neither it nor the window's next edit can hide a change by undoing it.
     crate::dialogs::save_pdf::observe(app);
-    let reply = handle_observed(app, ctx, req);
+    // A request writes the paths given to it, and a name that an open dialog holds stays noted as free. The save or
+    // export of a dialog whose OK the request presses runs in the dialogs' pump, outside this call.
+    let reply = vectorcraft_engine::cmd::fileio::NewNames::apart(|| handle_observed(app, ctx, req));
     crate::dialogs::save_pdf::observe(app);
     reply
 }
@@ -1459,6 +1464,19 @@ fn collect_library_params(v: &Value, ids: &mut std::collections::BTreeSet<String
     }
 }
 
+/// `ui.menu.invoke` of Other Angle Tick Step… or Other Shift Step While Rotating…, whose command is `id`: opens the dialog
+/// that asks for the step, or says why it is dimmed; `None` for any other command.
+fn invoke_step_row(app: &mut VectorcraftApp, id: &str) -> Option<Reply> {
+    use crate::menus::smart_guides::{dialog, off_reason, step};
+    step(id)?;
+    let prefs = &app.session.prefs;
+    if let Some(why) = off_reason(prefs, id) {
+        return Some(err(why));
+    }
+    let dialog = dialog(prefs, id)?;
+    Some(wrap(app.run("ui.paramDialog", dialog)))
+}
+
 /// What `ui.menu.invoke` of command `id` does as its menu item does, unlike `engine.execute`; `None` when it runs the
 /// command as `engine.execute` does.
 fn invoke_as_menu(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str, params: &Value) -> Option<Reply> {
@@ -1471,9 +1489,13 @@ fn invoke_as_menu(app: &mut VectorcraftApp, ctx: &egui::Context, id: &str, param
             return Some(wrap(opened.map(|()| Value::Null)));
         }
     }
-    // A set of construction guide angles is refused while its row is dimmed. Other commands with params run as they are.
+    // A set of construction guide angles or a step of the angle ticks is refused while its row is dimmed. Other commands
+    // with params run as they are.
     if !params.as_object().is_some_and(serde_json::Map::is_empty) {
         return crate::menus::smart_guides::off_reason(&app.session.prefs, id).map(err);
+    }
+    if let Some(reply) = invoke_step_row(app, id) {
+        return Some(reply);
     }
     // View › Snapping › Pixel Snapping Options… and Snap to Glyph Options… open their dialogs, after an edit the tool is
     // still computing.

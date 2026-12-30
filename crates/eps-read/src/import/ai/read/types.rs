@@ -430,8 +430,19 @@ pub(super) struct AddedParts {
     pub(super) one_story: bool,
     /// Is the container's opacity mask kept for them ([`Reader::parts_take_mask`])?
     pub(super) masked: bool,
-    /// Are they clipping paths alone, with no fills read apart? The last path then takes the container's opacity mask.
+    /// Are they clipping paths alone, with no fills read apart? The last path then takes the container's opacity mask, until
+    /// the compound path around several ends ([`Reader::paths_masks`]).
     pub(super) only_paths: bool,
+}
+
+/// The opacity masks of groups in a compound path that hold several clipping paths alone, for the last of those paths
+/// ([`Reader::paths_masks`]).
+#[derive(Debug)]
+pub(super) struct PathsMasks {
+    /// The path's own opacity mask, which those of the groups took the place of on it.
+    pub(super) own: Option<Box<vectorcraft_doc::OpacityMask>>,
+    /// The masks from the innermost group out, each with the number of its paths.
+    pub(super) masks: Vec<(usize, vectorcraft_doc::OpacityMask)>,
 }
 
 #[derive(Debug)]
@@ -480,6 +491,8 @@ pub(super) struct Frame {
     pub(super) compound_members: bool,
     /// Unread kinds belonging to this top-level object.
     pub(super) unread: Vec<String>,
+    /// [`Reader::type_in_layer`] when it opened.
+    pub(super) type_in_layer: bool,
     /// [`Reader::skipped`] when it opened.
     pub(super) skipped: usize,
     /// [`Reader::left_out`] when it opened.
@@ -868,13 +881,44 @@ pub(super) struct BrushArtColors {
 
 impl BrushArtColors {
     /// Keep at most `limit` names, using the first definition in color operator and image ink,
-    /// mesh corner, then gradient stop order.
+    /// mesh corner, then gradient stop order. A name that is both a spot ink's and a process color's
+    /// keeps the first definition of each kind, and counts twice. The first use at a 0% tint is kept
+    /// too ([`FirstColors`]).
     pub(super) fn keep_first(&mut self, limit: usize) {
-        let mut seen = std::collections::HashSet::new();
-        let mut keep = |n: &Named| seen.len() < limit && seen.insert(n.name.clone());
-        self.spots.retain(|n| keep(n));
-        self.mesh_spots.retain(|n| keep(n));
-        self.stop_spots.retain(|n| keep(n));
+        let mut first = FirstColors::new(limit);
+        self.spots.retain(|n| first.keep(n));
+        self.mesh_spots.retain(|n| first.keep(n));
+        self.stop_spots.retain(|n| first.keep(n));
+    }
+}
+
+/// Picks the first definition of each name and kind out of the named colors of brush art, up to a number
+/// of them. The first use of a kept one at a 0% tint is picked too, without counting: the warning about
+/// such links needs it (`Reader::file_swatches`).
+#[derive(Debug)]
+pub(super) struct FirstColors {
+    limit: usize,
+    /// The names and kinds kept, each with whether a use at a 0% tint was.
+    kept: HashMap<(String, bool), bool>,
+}
+
+impl FirstColors {
+    pub(super) fn new(limit: usize) -> Self {
+        Self { limit, kept: HashMap::new() }
+    }
+
+    /// Whether `n`, the next color in order, is kept.
+    pub(super) fn keep(&mut self, n: &Named) -> bool {
+        let zero = n.tint <= 0.0;
+        let key = (n.name.clone(), n.spot);
+        if let Some(had) = self.kept.get_mut(&key) {
+            return zero && !std::mem::replace(had, true);
+        }
+        let room = self.kept.len() < self.limit;
+        if room {
+            self.kept.insert(key, zero);
+        }
+        room
     }
 }
 

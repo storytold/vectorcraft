@@ -1,7 +1,8 @@
 //! The color field that takes picked colors in place of the art. A panel with color fields of its own makes one active
 //! ([`activate`]) while the person works in it. The Swatch Strip and the Swatches panel then give a clicked swatch to
 //! that field ([`take_swatch`]) instead of painting the selection, and the field's eyedropper samples the canvas or,
-//! when its press is let go outside the window, the screen.
+//! when its press is let go outside the window, the screen. A solid color or None dragged from a panel sets the field it
+//! is dropped on ([`take_drop`]), whether or not that field is active.
 //!
 //! A field stops being active when it is no longer shown, another document becomes active, or a press lands outside
 //! its active areas. Escape turns off an armed eyedropper first, then ends the field. Picking a color records no undo step.
@@ -14,12 +15,15 @@ use craft_geom::Point;
 use egui::{Context, Event, LayerId, Pos2, Rect, Ui, ViewportId};
 use serde_json::{Value, json};
 use vectorcraft_color::recolor::ColorKey;
+use vectorcraft_color::swatch::REGISTRATION;
 use vectorcraft_color::{BlendMode, Color, Paint, cms};
 use vectorcraft_doc::hit::{HitKind, HitOptions, hit_test_visible};
 use vectorcraft_doc::{AppearanceItem, Document, Node, NodeKind};
 use vectorcraft_engine::swatch_state::SwatchEdit;
 
 use crate::VectorcraftApp;
+use crate::panel_drag::PanelDrag;
+use crate::panels::swatches::follow;
 use crate::panels::{color_json, find_replace_art, srgba};
 
 /// How far a channel of a sampled color can be from the art's own color, from rounding to 8 bits and blending.
@@ -73,17 +77,35 @@ impl ColorPick {
         Some(linked.unwrap_or_else(|| Self::color(*color)))
     }
 
+    /// The solid color or None that `drag` carries. An unchanged row in the active document applies by name.
+    /// Other rows keep their Registration link and tint or use their captured color. Returns `None` for a drag
+    /// that color fields reject ([`takes_drag`]).
+    fn of_drag(app: &mut VectorcraftApp, drag: &PanelDrag) -> Option<Self> {
+        let document = app.session.active().map(|st| (st.uid, st.reverts));
+        let PanelDrag::Paint { paint, rows, source, .. } = drag else { return None };
+        if !takes_drag(drag, document) {
+            return None;
+        }
+        let Some(color) = paint.color() else { return Some(Self::none()) };
+        // Every document has Registration. A row of a tint of it has a name of its own.
+        let named = match rows {
+            Some(rows) => rows.grabbed == REGISTRATION || follow(app, rows).contains(&rows.grabbed),
+            None => source.is_none() || *source == document,
+        };
+        let linked = app.session.active().and_then(|st| match rows {
+            Some(rows) if named => Self::swatch(st.uid, &st.doc, &rows.grabbed, None),
+            _ if named || paint.is_registration() => Self::of_paint(st.uid, &st.doc, paint),
+            _ => None,
+        });
+        Some(linked.unwrap_or_else(|| Self::color(rows.as_ref().and_then(|rows| rows.held.shown).unwrap_or(color))))
+    }
+
     /// The paint represented by this pick.
     pub(crate) fn paint(&self) -> &Paint {
         &self.paint
     }
 
-    /// Whether the pick stands for the art linked to a global or spot swatch.
-    pub(crate) fn is_linked(&self) -> bool {
-        matches!(self.paint, Paint::Solid { swatch: Some(_), .. })
-    }
-
-    /// What a text field shows for the pick: `none`, the name of a global or spot swatch, or the color's values in the
+    /// The label shown for the pick: `none`, the name of a global or spot swatch, or the color's values in the
     /// form that commands read (`#ff0000`, `cmyk 0 100 100 0`).
     pub(crate) fn text(&self) -> String {
         match (&self.paint, &self.swatch) {
@@ -372,6 +394,20 @@ pub(crate) fn take_color(app: &mut VectorcraftApp, color: Color) -> bool {
     let Some(field) = active(app) else { return false };
     give(app, field, ColorPick::color(color));
     true
+}
+
+/// Whether a color field takes `drag` while `document` (its uid and revert count) is active: a solid color or None. It
+/// takes no gradient, pattern or color group, and no swatch row from before File › Revert.
+pub(crate) fn takes_drag(drag: &PanelDrag, document: Option<(u64, u64)>) -> bool {
+    matches!(drag, PanelDrag::Paint { paint: Paint::None | Paint::Solid { .. }, params, .. } if !params.is_null()) && !drag.stale_rows(document)
+}
+
+/// Gives `field` the color of `drag`, which was dropped on it. It does not have to be the active field, and the active
+/// field stays active.
+pub(crate) fn take_drop(app: &mut VectorcraftApp, field: ColorField, drag: &PanelDrag) {
+    if let Some(pick) = ColorPick::of_drag(app, drag) {
+        give(app, field, pick);
+    }
 }
 
 /// Sets the color of `field`. A field that is gone takes nothing.

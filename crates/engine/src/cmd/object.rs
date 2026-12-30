@@ -44,9 +44,9 @@ pub(crate) use clipping::{mark_replacement, refresh as refresh_clips};
 pub use commands::specs;
 pub use compound::selection_has_clipping_release_target;
 pub(super) use compound::{
-    as_clipping_path, check_mask_copies, check_mask_objects, check_moved_masks, check_shared_masks, compound_look, copy_transparency,
-    drop_masks_around, give_compound_look, in_compound, is_clipping_path_kind, is_masked_compound, make_clipping_path, release_clip,
-    shared_mask_objects, take_compound_look, taken_mask_objects, unmark_but,
+    CopyCount, as_clipping_path, check_copied_objects, check_mask_copies, check_mask_objects, check_moved_masks, check_replacement_copies,
+    check_shared_masks, compound_look, copy_transparency, drop_masks_around, give_compound_look, in_compound, is_clipping_path_kind,
+    is_masked_compound, make_clipping_path, release_clip, shared_mask_objects, take_compound_look, taken_mask_objects, unmark_but,
 };
 #[cfg(test)]
 pub(crate) use length::lengths_measured;

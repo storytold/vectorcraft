@@ -46,6 +46,7 @@ use vectorcraft_doc::{AppearanceItem, ClippingPathAt, ColorProfiles, Document, N
 
 use super::brush_art_options::ArtSource;
 use super::color_context::OwnerProfiles;
+use super::set_rules::{set_choice, set_number_in};
 use super::{brush_art_options, form, host};
 use crate::VectorcraftApp;
 
@@ -511,18 +512,24 @@ pub(super) fn clamped(fields: &DialogFields, key: &str, (lo, hi): (f64, f64)) ->
     fields.number(key).unwrap_or(lo).clamp(lo, hi)
 }
 
-/// Sets number field `key` to `value` from outside its row, and refuses a value that is not a number.
-pub(super) fn set_number(f: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
-    f.set(key, value.as_f64().ok_or_else(|| FieldRefusal::Rejects(&value).message(key))?);
-    Ok(())
+/// The values that number field `key` of a brush of type `ty` takes; `None` for a field that is no number of a custom
+/// row.
+fn number_range(ty: &str, key: &str) -> Option<(f64, f64)> {
+    match ty {
+        "bristle" => BRISTLE.iter().find(|(field, ..)| *field == key).map(|(_, _, range)| *range),
+        "calligraphic" => {
+            let of = key.strip_suffix("Variation");
+            let at = CALLI.iter().position(|(field, ..)| *field == of.unwrap_or(key))?;
+            if of.is_some() { Calligraphic::MAX_VARIATION.get(at).map(|max| (0.0, *max)) } else { Calligraphic::RANGES.get(at).copied() }
+        }
+        _ => brush_art_options::number_range(key),
+    }
 }
 
-/// Sets menu field `key` to `value` from outside its row: one of `ids`, or the id the field holds. Any other value is
-/// refused.
-pub(super) fn set_choice<'a>(f: &mut DialogFields, key: &str, value: &Value, ids: impl IntoIterator<Item = &'a str>) -> Result<(), String> {
-    let id = value.as_str().filter(|id| f.text(key) == Some(*id) || ids.into_iter().any(|offered| offered == *id));
-    f.set(key, id.ok_or_else(|| FieldRefusal::Rejects(value).message(key))?);
-    Ok(())
+/// Sets number field `key` to `value` from outside its row, and refuses a value outside the row's range.
+pub(super) fn set_number(f: &mut DialogFields, key: &str, value: Value) -> Result<(), String> {
+    let range = number_range(&string(f, "__type"), key).ok_or_else(|| FieldRefusal::Unknown.message(key))?;
+    set_number_in(f, key, &value, range)
 }
 
 /// Sets field `key` of a row with a variation from outside the row: the menu of [`mode_key`] or a number.
@@ -642,8 +649,8 @@ fn bristle_shape_row() -> Param {
     .on_set(|f: &mut DialogFields, key: &str, value: Value| set_choice(f, key, &value, SHAPES.iter().map(|(id, _)| *id)))
 }
 
-/// A Bristle slider, kept within `range` while typed or dragged. A custom row: a value set by command
-/// outside the range is kept and clamped on OK ([`params`]), not refused.
+/// A Bristle slider, kept within `range` while typed or dragged. A value set from outside it past the range is
+/// refused ([`set_number`]).
 fn bristle_slider(key: &'static str, label: &'static str, range: (f64, f64)) -> Param {
     Param::custom(key, label, move |ui, d, _| {
         let shown = SliderField::new(label, Bind::given(clamped(d, key, range)), range.0..=range.1)
@@ -666,7 +673,7 @@ fn bristle_slider(key: &'static str, label: &'static str, range: (f64, f64)) -> 
 /// Fixed) the variation's amount. Automation sets the three fields through the one row.
 fn variation_row(key: &'static str, label: Label, suffix: &'static str, decimals: usize, range: (f64, f64), max: f64) -> Param {
     let (mode_id, variation_id) = (mode_key(key), variation_key(key));
-    let entries: Vec<Entry<String>> = Variation::offered(key == "size").iter().map(|m| Entry::new(m.id().to_string(), m.label())).collect();
+    let entries: Vec<Entry<String>> = Variation::offered(key == "size").iter().map(|m| Entry::new(m.id().to_string(), tl!(m.label()))).collect();
     let companions = [mode_id.clone(), variation_id.clone()];
     let name = label.clone();
     Param::custom(key, label, move |ui, d, _| {

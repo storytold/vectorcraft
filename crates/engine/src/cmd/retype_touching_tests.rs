@@ -10,8 +10,8 @@ use vectorcraft_text::{FontDb, FontFace};
 
 use super::{
     COMPARED, Cut, FaceFit, Fit, Fitted, Letter, MAX_CUT_PARTS, MAX_RUNS, MAX_VALLEYS, Near, Part, PartReading, Piece, RUN_OUTLINES, Reading, Room,
-    Run, Search, Step, Touching, anchors, best_row, cut_parts, fitted, near_keys, on_one_line, prefer_whole_glyphs, preferred_face, read, read_batch,
-    read_latin, reading_from_fits, reading_of, runs, separated, unread_ink,
+    Run, Search, Step, Touching, anchors, best_row, column_ink, cut_parts, fitted, near_keys, on_one_line, prefer_whole_glyphs, preferred_face, read,
+    read_batch, read_latin, reading_from_fits, reading_of, runs, separated, unread_ink,
 };
 use crate::Session;
 
@@ -84,6 +84,28 @@ fn read_in_sans(pieces: &[Piece], fitted: &[Fitted]) -> Vec<Touching> {
 /// The number of each part read, with its letters.
 fn texts(read: &[Touching]) -> Vec<(usize, String)> {
     read.iter().map(|t| (t.piece, t.letters.iter().map(|l| l.matches[0].ch).collect())).collect()
+}
+
+#[test]
+fn an_outline_that_crosses_its_columns_too_often_is_not_measured() {
+    // Lines from side to side, 1,024 columns wide: each crosses all of them.
+    let zigzag = |lines: usize| {
+        let mut path = BezPath::new();
+        path.move_to((0.0, 0.0));
+        for k in 1..=lines {
+            path.line_to((if k % 2 == 1 { 800.0 } else { 0.0 }, 100.0 * k as f64 / lines as f64));
+        }
+        path.close_path();
+        path
+    };
+    let measured = |lines: usize| column_ink(&zigzag(lines), Rect::new(0.0, 0.0, 800.0, 100.0)).map(|ink| ink.len());
+    assert_eq!([measured(200), measured(300)], [Some(1024), None]);
+    // The rest of an outline past the limit is not read.
+    let path = zigzag(3000);
+    let mut read = 0;
+    let ink = super::ink_from(path.iter().inspect(|_| read += 1), 100.0, 0.0, 800.0 / 1024.0, 1024.0);
+    assert_eq!(ink, None);
+    assert!(read < 300, "{read} of {} elements read", path.elements().len());
 }
 
 #[test]
@@ -470,6 +492,30 @@ fn area_keeps_only_split_letters_centered_inside_it() {
     let read = vec![Touching { piece: 1, letters: vec![letter(left.clone()), letter(right)], conversion_face: face.id() }];
     let out = separated(vec![piece(0, left), piece(1, part)], read, Some(Rect::new(9.0, -1.0, 11.0, 11.0)));
     assert_eq!((out.from, out.outside), (vec![0], vec![1]));
+}
+
+#[test]
+fn area_counts_only_letters_centered_inside_it() {
+    let face = sans();
+    let left = Rect::new(0.0, 0.0, 12.0, 10.0).to_path(0.1);
+    let right = Rect::new(12.0, 0.0, 20.0, 10.0).to_path(0.1);
+    let letter = |path| Letter { path, matches: vec![n_match(face.clone())] };
+    let part = Touching { piece: 0, letters: vec![letter(left), letter(right)], conversion_face: face.id() };
+
+    assert_eq!(part.centered_letters(Some(Rect::new(9.0, -1.0, 21.0, 11.0))), 1);
+    assert_eq!(part.centered_letters(Some(Rect::new(9.0, -1.0, 11.0, 11.0))), 0);
+    assert_eq!(part.centered_letters(None), 2);
+}
+
+#[test]
+fn letters_across_an_area_edge_leave_room_for_the_pieces_still_to_come() {
+    let mut room = Room::new(0);
+    room.pieces = 5;
+    // Two letters fit beside three pieces, and one more does not.
+    assert_eq!((room.take_beside(2, 3), room.pieces), (true, 3));
+    assert_eq!((room.take_beside(1, 3), room.pieces), (false, 3));
+    // A shape without a letter in the area takes nothing, also when more pieces are to come than fit.
+    assert_eq!((room.take_beside(0, 4), room.pieces), (true, 3));
 }
 
 #[test]

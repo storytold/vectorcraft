@@ -125,9 +125,11 @@ impl VectorcraftApp {
         // Each source holds a box for every object of its drawing.
         self.canvas.content_bounds.retain(|((uid, _), _)| uids.contains(uid));
         self.canvas.content_bounds_sources.retain(|uid, _| uids.contains(uid));
+        let closed: Vec<u64> = self.view_uids.iter().filter(|u| !uids.contains(u)).copied().collect();
+        self.closed_memory.closed(&closed);
         if let Some(ctx) = &self.ui_ctx {
-            for closed in self.view_uids.iter().filter(|u| !uids.contains(u)) {
-                panels::layers::forget(ctx, *closed);
+            for uid in closed {
+                panels::layers::forget(ctx, uid);
             }
             panels::layers::retain_open(ctx, uids);
             panels::history::retain_bookmark_thumbnails(ctx, docs);
@@ -503,6 +505,7 @@ impl VectorcraftApp {
             snap_to_point: self.ui.view.snap_to_point,
             snap_to_glyph: self.ui.view.snap_to_glyph,
             corner_widgets: self.ui.view.corner_widgets && self.ui.view.edges,
+            edges: self.ui.view.edges,
             shape_widgets: self.ui.view.shape_widgets,
             screen: self.screen_frame(),
             artboard: self.view().map_or(0, |v| v.artboard),

@@ -12,7 +12,7 @@ use vectorcraft_doc::text::TextKind;
 use vectorcraft_doc::{Document, Node, NodeId, NodeKind, Selection};
 
 use super::buildcmds::LivePaintMove;
-use super::layer::{MAX_ROWS, NewLayers, can_leave, row_roots, rows_param};
+use super::layer::{MAX_ROWS, NewLayers, can_leave, refuse_on_locked_artboard, row_roots, rows_param};
 use super::{CommandSpec, Result, Session, bad, checked_id, cmd, has_doc, object_param, ok, switch_or};
 use crate::EngineError;
 
@@ -32,7 +32,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Flatten Artwork",
             ["Window", "Layers"],
             None,
-            "{id?} (default: the highlighted row's top-level layer, else the current one's) move the art of every other visible top-level layer into this one, keeping the stacking order; hidden layers and their art are deleted, template layers stay. The clipping masks of the emptied layers are released, and so is that of this layer when an object or sublayer moves in: their clipping paths become ordinary objects in their places. Every selected object left hidden or locked, such as one flattened into a locked layer, is deselected (the key object too). One undo step → {id, discarded}",
+            "{id?} (default: the highlighted row's top-level layer, else the current one's) move the art of every other visible top-level layer into this one, keeping the stacking order; hidden layers and their art are deleted, template layers stay. An object of a hidden layer, shown or hidden, on a locked artboard is an error, and nothing changes. The clipping masks of the emptied layers are released, and so is that of this layer when an object or sublayer moves in: their clipping paths become ordinary objects in their places. Every selected object left hidden or locked, such as one flattened into a locked layer, is deselected (the key object too). One undo step → {id, discarded}",
             has_doc,
             flatten
         ),
@@ -41,7 +41,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Release to Layers (Sequence)",
             ["Window", "Layers"],
             None,
-            "{id?: layer or group (default: the highlighted row, else the current layer), build?: bool} each object in it goes into a new sublayer of its own, in stacking order (a group's objects go into sublayers of its layer, where the group was). `build`: Release to Layers (Build), each new sublayer holds copies of the objects up to its own, so the layers add up. A clipping layer keeps its clipping path below the new sublayers. The shown objects of a group take its text wrap options when it has some (in a clip group, the clipping path does and the art it clipped has none); with `build`, each has them in the lowest layer that holds it, and area type in every layer. Refused for a group that is a clipping path or is inside one, until its clipping mask is released; a plain group in a sublayer that is a clipping path is released where layer.merge could take its objects out of it. One undo step → {ids}",
+            "{id?: layer or group (default: the highlighted row, else the current layer), build?: bool} each object in it goes into a new sublayer of its own, in stacking order (a group's objects go into sublayers of its layer, where the group was). `build`: Release to Layers (Build), each new sublayer holds copies of the objects up to its own, so the layers add up; an error when the copies would hold more than 250,000 objects in all, the art of their opacity masks included. A clipping layer keeps its clipping path below the new sublayers. The shown objects of a group take its text wrap options when it has some (in a clip group, the clipping path does and the art it clipped has none); with `build`, each has them in the lowest layer that holds it, and area type in every layer. Refused for a group that is a clipping path or is inside one, until its clipping mask is released; a plain group in a sublayer that is a clipping path is released where layer.merge could take its objects out of it. One undo step → {ids}",
             has_doc,
             release
         ),
@@ -484,6 +484,7 @@ fn flatten(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let others: Vec<NodeId> = d.layers.iter().filter(|l| l.id != into && l.visible && !l.is_template()).map(|l| l.id).collect();
     let hidden: Vec<NodeId> = d.layers.iter().filter(|l| l.id != into && !l.visible && !l.is_template()).map(|l| l.id).collect();
+    refuse_on_locked_artboard(d, &hidden, C)?;
     s.edit("Flatten Artwork", |d, sel| {
         // Hidden layers are discarded with their guides.
         d.remove_many(&hidden)?;
@@ -515,12 +516,11 @@ fn group_members(d: &Document, n: &Node) -> (Vec<Arc<Node>>, bool) {
     (members, n.text_wrap_for_members().is_some())
 }
 
-/// Object `o` in a layer that Build makes: itself in the top layer (`keeps`), else a copy. When a layer
-/// below holds it too, with the text wrap options its group gave it (`again`), it goes without them, so
-/// type wraps around it once. Area type keeps them: without them it would wrap around the objects above
-/// it. So does hidden area type, which can be shown later.
-fn built(d: &mut Document, o: &Arc<Node>, keeps: bool, again: bool) -> Arc<Node> {
-    let mut o = if keeps { o.clone() } else { Arc::new(d.reid(o)) };
+/// Object `o` in a layer that Build makes. When a layer below holds it too, with the text wrap options its
+/// group gave it (`again`), it goes without them, so type wraps around it once. Area type keeps them:
+/// without them it would wrap around the objects above it. So does hidden area type, which can be shown
+/// later.
+fn built(mut o: Arc<Node>, again: bool) -> Arc<Node> {
     let mut holds_area_type = false;
     o.walk(&mut |c| holds_area_type |= matches!(&c.kind, NodeKind::Text(t) if matches!(t.kind, TextKind::Area { .. })));
     if again && !holds_area_type {
@@ -562,6 +562,10 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
     if objects.is_empty() {
         return Err(EngineError::Other("there are no objects to release".into()));
     }
+    if build {
+        // Each object is copied into every new layer above its own but the top one, which keeps the objects.
+        super::object::check_copied_objects(objects.iter().rev().enumerate().map(|(above, o)| (&**o, above)))?;
+    }
     let new = s.edit(if build { "Release to Layers (Build)" } else { "Release to Layers (Sequence)" }, |d, sel| {
         // A group's objects go into sublayers of the layer holding it, where it was.
         let (parent, index) = if group {
@@ -572,6 +576,7 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
             (id, layer_insert_index)
         };
         let new = d.keep_template_sources(&[id], |d| -> Result<Vec<NodeId>> {
+            // test-lint: allow unsettled-members the objects leave a layer, or a group whose text wrap `group_members` gives them
             let removed = d.remove_many(&ids)?;
             let originals = if group {
                 d.remove(id)?;
@@ -586,9 +591,9 @@ fn release(s: &mut Session, p: &Value) -> Result<Value> {
                 let mut layer = names.make(d, None);
                 let held: Vec<Arc<Node>> = if build {
                     // Copies of the objects below and itself; the top layer keeps the originals.
-                    let below = originals.iter().take(k).map(|o| (o, wraps));
-                    let all = below.chain(originals.get(k).map(|o| (o, false)));
-                    all.map(|(o, again)| built(d, o, k == last, again)).collect()
+                    let all = originals.get(..=k).unwrap_or_default();
+                    let all = if k == last { all.to_vec() } else { d.reid_connector_parts(all).into_iter().map(Arc::new).collect() };
+                    all.into_iter().enumerate().map(|(i, o)| built(o, wraps && i < k)).collect()
                 } else {
                     originals.get(k).cloned().into_iter().collect()
                 };

@@ -452,7 +452,7 @@ fn a_compound_shape_of_blends_counts_its_members() {
     }
     run(&mut s, "select.set", json!({"ids": blends}));
     let id = make(&mut s, "add");
-    assert_eq!(crate::cmd::pathops::shape_count(&node(&s, id)), 2);
+    assert_eq!(crate::cmd::operand_count(&s.doc().unwrap().doc, &[id], crate::cmd::OperandTaker::ShapeMode), 2);
 }
 
 /// Expand compound shape `id` → the area of the path it makes.

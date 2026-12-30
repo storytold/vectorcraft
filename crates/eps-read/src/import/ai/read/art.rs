@@ -14,7 +14,7 @@ use super::{
     Affine, AnchorKind, Appearance, AppearanceItem, Arc, BTreeSet, BezPath, CANVAS_CENTRE, Document, FillLayer, Gradient, ImageBlob, ImageObject,
     Inks, Instance, LinkInfo, Node, NodeId, NodeKind, Obj, OpacityMask, PageBox, Paint, PathData, PathEl, Point, Reader, Rect, StrokeLayer, V, ps,
 };
-use crate::import::ai::mesh::{name_bytes, show_tints};
+use crate::import::ai::mesh::{name_bytes, settle_links, show_tints};
 use vectorcraft_doc::links::{hash_bytes, missing_placeholder};
 use vectorcraft_doc::overprint::is_white;
 use vectorcraft_doc::placed_document::key_for;
@@ -317,6 +317,7 @@ impl<'a> Reader<'a> {
             Some(s) => format!("{TEXT_SLOT}{s}:{frame}"),
             None => TEXT_SLOT.to_string(),
         });
+        self.type_in_layer = true;
         // The type takes the state's transparency, as a path does; an `Xy` after it sets the slot's own.
         n.opacity = gs.opacity;
         n.blend = gs.blend;
@@ -765,11 +766,13 @@ impl<'a> Reader<'a> {
         if m.links_dropped || stitched_without_links {
             self.warn(MESH_LINKS_LIMIT);
         }
-        // Once the patches are joined, as their corners meet in the CMYK colors.
-        match &mut one {
-            Ok(mesh) => show_tints([mesh], &m.named, &self.names),
-            Err(_) => show_tints(&mut m.patches, &m.named, &self.names),
-        }
+        let meshes = match &mut one {
+            Ok(mesh) => std::slice::from_mut(mesh),
+            Err(_) => m.patches.as_mut_slice(),
+        };
+        // The patches join using CMYK colors before spot tints take on their RGB colors.
+        settle_links(meshes.iter_mut(), &mut m.named, &m.linked);
+        show_tints(meshes.iter_mut(), (&m.named, &m.in_rgb), &self.names);
         // The mesh's color spaces define whether its named swatches are spot or global process.
         self.mesh_spots.extend(m.named);
         let gs = self.gs.clone();

@@ -302,9 +302,9 @@ fn grouping_a_knockout_layer_keeps_its_art_within_the_depth_limit() {
     assert!(!pasted.too_deep(None));
 }
 
-/// The objects of a layer arrive without the layer's lock, and pasting takes those of hidden layers
-/// too, visible: so does the group that takes the place of a knockout layer. Place leaves a hidden
-/// layer out, so its objects stay as they are.
+/// The objects of a layer arrive without the layer's lock and setting to show, and pasting takes those
+/// of hidden layers too: so does the group that takes the place of a knockout layer. Place leaves a
+/// hidden layer out, so its objects stay as they are.
 #[test]
 fn the_group_of_a_hidden_or_locked_knockout_layer_arrives_as_other_objects_do() {
     for (visible, placed, grouped) in [(true, true, true), (true, false, true), (false, true, false), (false, false, true)] {
