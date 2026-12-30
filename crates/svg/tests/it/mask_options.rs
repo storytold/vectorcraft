@@ -927,6 +927,41 @@ fn a_hidden_filled_clipping_path_does_not_keep_a_knockout_group_from_coming_back
     }
 }
 
+/// A clip group whose hidden, translucent clipping path has a stroke, or is type with a painted frame, is an
+/// element of a knockout group that comes back. The file keeps the paint outside the clip, not displayed.
+#[test]
+fn a_knockout_group_comes_back_with_the_hidden_paint_of_a_clipping_path() {
+    for framed in [false, true] {
+        let mut d = Document::new(100.0, 100.0);
+        let paint = Color::rgb8(12, 34, 56);
+        let mut clip = glass(&mut d, 8.0, [0, 0, 0]);
+        clip.appearance = Appearance::basic(Paint::None, Paint::solid(paint), 2.0).into();
+        if framed {
+            let mut type_ = TextObject::point(Point::ZERO, "HI", CharStyle { fill: Paint::None, ..Default::default() });
+            type_.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(18.0, 18.0, 82.0, 82.0)) };
+            type_.type_path_paint = Some(Box::new(Appearance::basic(Paint::solid(paint), Paint::None, 0.0)));
+            clip = Node::new(d.alloc_id(), NodeKind::Text(Box::new(type_)));
+            clip.opacity = 0.5;
+        }
+        clip.visible = false;
+        let mut content = glass(&mut d, 0.0, [0, 0, 255]);
+        content.opacity = 1.0;
+        let mut element = Node::group(d.alloc_id(), vec![clip.into(), content.into()]);
+        element.set_clips(true);
+        element.opacity = 0.5;
+        element.knockout = Knockout::Off;
+        let children = vec![glass(&mut d, 0.0, [255, 0, 0]), element];
+        let group = knockout_group(&mut d, children);
+        let d = page(d, group);
+
+        let svg = export(&d, &ExportOptions { hidden_layers: true, ..Default::default() });
+        assert!(svg.contains("#0c2238"), "framed {framed}: {svg}");
+        let (back, _) = import_with_report(&svg).unwrap();
+        let group = back.layers[0].children().and_then(|c| c.last()).unwrap();
+        assert_eq!((group.knockout, masks(&back).len()), (Knockout::On, 0), "framed {framed}: {svg}");
+    }
+}
+
 /// A knockout layer comes back as one. The objects of a page knockout group come back in one
 /// knockout group.
 #[test]

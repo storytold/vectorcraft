@@ -3923,7 +3923,7 @@ fn clip_group_with_type_clip(d: &mut Document, n: &Node) -> Option<Node> {
             return Some(baked);
         }
     };
-    let mut paint = if clipping { Default::default() } else { text.clip_paint() };
+    let mut paint = if clipping { Default::default() } else { text.clip_paint_kept(true) };
     if matches!(text.kind, NodeKind::Group { .. }) {
         paint.keep_shared_stroke_links();
     }

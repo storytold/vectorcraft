@@ -3813,18 +3813,21 @@ pub(crate) fn svg_tiny_source_art(d: &Document, hidden: bool) -> super::clipboar
     whole.symbols = masked.symbols;
     whole.patterns = masked.patterns;
     whole.graph_designs = masked.graph_designs;
+    let baked = symbols_in_baked_art(&whole, &masked.nodes, hidden);
     let mut bare = whole.clone();
     let resources = |d: &mut Document, images: &mut Vec<Node>| {
-        let symbols = d.symbols.iter_mut().map(|s| &mut s.art);
+        for s in &mut d.symbols {
+            drop_masks_outside_images(&whole, hidden, baked.contains(&s.name), Arc::make_mut(&mut s.art), images);
+        }
         let designs = d.graph_designs.iter_mut().map(|g| &mut g.art);
-        for n in symbols.chain(designs).chain(d.patterns.iter_mut().flat_map(|p| &mut p.art)) {
-            drop_masks_outside_images(&whole, hidden, Arc::make_mut(n), images);
+        for n in designs.chain(d.patterns.iter_mut().flat_map(|p| &mut p.art)) {
+            drop_masks_outside_images(&whole, hidden, false, Arc::make_mut(n), images);
         }
     };
     resources(&mut bare, &mut vec![]);
     let (mut nodes, mut images) = (masked.nodes, vec![]);
     for n in &mut nodes {
-        drop_masks_outside_images(&whole, hidden, n, &mut images);
+        drop_masks_outside_images(&whole, hidden, false, n, &mut images);
     }
     // Only the images in the resources that the remaining art uses are written.
     let used = gather(&bare, nodes, true);
@@ -3840,10 +3843,64 @@ pub(crate) fn svg_tiny_source_art(d: &Document, hidden: bool) -> super::clipboar
     gather(&bare, used.nodes, true)
 }
 
+/// The symbols expanded in place by effects in the written art and the definitions it uses.
+/// SVG Tiny only uses opacity masks inside images and halftones.
+fn symbols_in_baked_art(d: &Document, nodes: &[Node], hidden: bool) -> BTreeSet<String> {
+    use super::rasterfx::{bakes_whole, tiny_svg_image};
+    use vectorcraft_color::Paint;
+    use vectorcraft_doc::swatches::{node_paints, override_paints};
+    use vectorcraft_render::effects::addons::halftone::has_halftone;
+
+    let mut pending: Vec<_> = nodes.iter().map(|n| (n, Some(false), false, false)).collect();
+    let mut seen = BTreeSet::new();
+    let mut symbols = BTreeSet::new();
+    while let Some((n, baked, in_image, root)) = pending.pop() {
+        if !(n.visible || hidden || root) || n.is_template() || !seen.insert((std::ptr::from_ref(n), baked, in_image, root)) {
+            continue;
+        }
+        let prepared = baked.is_some();
+        let baked = in_image || baked.is_some_and(|baked| baked || bakes_whole(n));
+        let in_image = in_image || (prepared && (tiny_svg_image(d, n, baked) || has_halftone(n)));
+        if let NodeKind::SymbolInstance { symbol, .. } = &n.kind
+            && let Some(definition) = d.symbol(symbol)
+        {
+            if baked || in_image {
+                symbols.insert(symbol.to_owned());
+            }
+            pending.push((&definition.art, Some(baked), in_image, true));
+        }
+        let written = n.appearance.items.iter().map(vectorcraft_render::effects::paints).chain(std::iter::repeat(true));
+        let paints = node_paints(n).zip(written).filter_map(|(paint, written)| written.then_some(paint));
+        for paint in paints.chain(override_paints(n)) {
+            if let Paint::Pattern { pattern, .. } = paint
+                && let Some(tile) = d.pattern(pattern)
+            {
+                pending.extend(tile.art.iter().map(|part| (&**part, Some(in_image), in_image, false)));
+            }
+        }
+        if let Some(graph) = &n.extras().graph {
+            let designs = graph.design_names().filter_map(|name| d.graph_designs.iter().find(|g| g.name == name));
+            pending.extend(designs.map(|g| (&*g.art, Some(baked), in_image, false)));
+        }
+        if in_image && let Some(mask) = n.extras().mask.as_ref().filter(|m| !m.disabled) {
+            pending.push((&mask.art, Some(true), true, true));
+        }
+        // Unbaked construction members supply resource references, but their effects make no images.
+        let prepares_children = baked || in_image || (prepared && matches!(n.kind, NodeKind::Layer { .. } | NodeKind::Group { .. }));
+        let children = match &n.kind {
+            NodeKind::Repeat(repeat) => repeat.repeated(),
+            _ => n.children().map_or(&[][..], Vec::as_slice),
+        };
+        pending.extend(children.iter().map(|c| (&**c, prepares_children.then_some(baked), in_image, false)));
+    }
+    symbols
+}
+
 /// Take the opacity masks out of `n` (an object of `d`) and its members, except those inside an
 /// object that SVG Tiny 1.2 preparation draws into an image or a halftone. Those objects are added
-/// to `images`. `hidden`: the file keeps hidden layers and objects.
-fn drop_masks_outside_images(d: &Document, hidden: bool, n: &mut Node, images: &mut Vec<Node>) {
+/// to `images`. `hidden`: the file keeps hidden layers and objects. `baked`: `n` is the art of a symbol
+/// in [`symbols_in_baked_art`].
+fn drop_masks_outside_images(d: &Document, hidden: bool, baked: bool, n: &mut Node, images: &mut Vec<Node>) {
     use vectorcraft_render::effects::addons::halftone::has_halftone;
 
     fn drop_in(d: &Document, hidden: bool, n: &mut Node, (shown, baked): (bool, bool), images: &mut Vec<Node>) {
@@ -3873,7 +3930,7 @@ fn drop_masks_outside_images(d: &Document, hidden: bool, n: &mut Node, images: &
             drop_in(d, hidden, Arc::make_mut(c), (shown, baked), images);
         }
     }
-    drop_in(d, hidden, n, (true, false), images);
+    drop_in(d, hidden, n, (true, baked), images);
 }
 
 /// `n` (an object of `d`) as the SVG writer writes it, or `None` when it writes none of it: a
@@ -7362,6 +7419,70 @@ mod tests {
 
     use super::*;
     use crate::tests::links::{Folder, RED, png, session, write};
+
+    /// SVG Tiny 1.2 has no opacity masks. An object in a Repeat that a symbol holds becomes an image, made
+    /// through its mask, once an effect around the instance makes the export apply everything in it. Then
+    /// the art that the warnings look at keeps the mask.
+    #[test]
+    fn svg_tiny_source_art_keeps_the_masks_of_images_in_a_symbol_with_a_baked_instance() {
+        use vectorcraft_doc::{Effect, OpacityMask, RepeatSpec, Symbol};
+
+        let effect = |id: &str, params: Value| Effect { id: id.into(), params, visible: true };
+        let moved = || effect("distort.transform", json!({"moveH": 10}));
+        // Effects on the instance, its group or the outer instance. An effected instance can also
+        // be in the mask of a vector object or of an object drawn into an image.
+        for (effected, mask_image) in [
+            ([false; 3], None),
+            ([true, false, false], None),
+            ([false, true, false], None),
+            ([false, false, true], None),
+            ([false; 3], Some(false)),
+            ([false; 3], Some(true)),
+        ] {
+            let mut d = Document::new(200.0, 200.0);
+            let mut square = |side: f64| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, side, side)), Appearance::default_art());
+            let (mut member, mask) = (square(40.0), square(20.0));
+            member.appearance.effects.push(effect("blur.radial", json!({"amount": 4, "quality": "draft"})));
+            let member = member.with_mask(Some(Box::new(OpacityMask::new(mask, true))));
+            let repeat = Node::new(d.alloc_id(), NodeKind::Repeat(RepeatSpec::grid(vec![Arc::new(member)], 0.0, 0.0)));
+            d.symbols.push(Symbol { name: "Inner".into(), art: Arc::new(repeat), dynamic: false });
+            let mut instance = |symbol: &str| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+            let (mut inner, mut outer) = (instance("Inner"), instance("Outer"));
+            if effected[0] {
+                inner.appearance.effects.push(moved());
+            }
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(inner)]);
+            if effected[1] {
+                group.appearance.effects.push(moved());
+            }
+            if effected[2] {
+                outer.appearance.effects.push(moved());
+            }
+            d.symbols.push(Symbol { name: "Outer".into(), art: Arc::new(group), dynamic: false });
+            d.insert(Some(d.layers[0].id), 0, outer).unwrap();
+            if let Some(image) = mask_image {
+                let mut art = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Inner".into(), xf: Affine::IDENTITY });
+                art.appearance.effects.push(moved());
+                d.symbols.push(Symbol { name: "Mask".into(), art: Arc::new(art), dynamic: false });
+                let mask = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Mask".into(), xf: Affine::IDENTITY });
+                let path = shapes::rectangle(Rect::new(0.0, 0.0, 40.0, 40.0));
+                let mut masked = Node::path(d.alloc_id(), path, Appearance::default_art());
+                if image {
+                    masked.appearance.effects.push(effect("blur.radial", json!({"amount": 4, "quality": "draft"})));
+                }
+                let masked = masked.with_mask(Some(Box::new(OpacityMask::new(mask, true))));
+                d.insert(Some(d.layers[0].id), 1, masked).unwrap();
+            }
+
+            let written = svg_tiny_source_art(&d, false);
+
+            let symbol = written.symbols.iter().find(|s| s.name == "Inner").unwrap();
+            let mut masks = 0;
+            symbol.art.walk(&mut |n| masks += usize::from(n.extras().mask.is_some()));
+            let keeps_mask = mask_image.unwrap_or(effected.contains(&true));
+            assert_eq!(masks, usize::from(keeps_mask), "{effected:?}, mask on image: {mask_image:?}");
+        }
+    }
 
     #[cfg(windows)]
     #[test]

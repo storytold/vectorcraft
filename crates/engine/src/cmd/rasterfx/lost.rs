@@ -1,21 +1,22 @@
 //! The images that raster effects were drawn as images without, as they failed to decode or the
 //! document doesn't hold their pixels, and whether the art that a print job or an export writes
-//! misses one of them. Also the images of raster effects that lose a blend mode, and the objects that
-//! hold more turned images than an export makes.
+//! misses one of them. Also the images of raster effects that lose a blend mode, those that a size
+//! limit made coarser than they were asked for, and the objects that hold more turned images than an
+//! export makes.
 
-use std::collections::{BTreeSet, HashSet};
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 
 use craft_geom::Rect;
-use vectorcraft_doc::swatches::walk_with_masks;
-use vectorcraft_doc::{Document, ImageBlob};
+use vectorcraft_color::Paint;
+use vectorcraft_doc::swatches::{node_paints, node_paints_mut, walk_with_masks};
+use vectorcraft_doc::{Document, ImageBlob, Node};
 use vectorcraft_render::DecodeFailures;
 
-use super::report::{FlattenReport, MembersLeft, UNSIZED_SYMBOLS};
-use super::report::{FlattenReport, UNSIZED_SYMBOLS, unturned_warning};
-use super::report::{FlattenReport, ObjectLoss, UNSIZED_SYMBOLS};
+use super::report::{FlattenReport, MembersLeft, ObjectLoss, Reduction, UNSIZED_SYMBOLS, reduction_warnings, unturned_warning};
 use super::{BlendLosses, Result, UNDECODED, Which, imaged};
-use crate::cmd::fileio::HiddenArtwork;
+use crate::cmd::fileio::{HiddenArtwork, drawn_definitions, drawn_ids, shown_art};
 use crate::cmd::fonts::{PrintedImage, PrintedObjects, exported_art};
 
 /// The images left out while the raster effects of the document were rendered, those that
@@ -37,8 +38,13 @@ pub(in crate::cmd) struct LostImages {
     /// The live objects, and the groups in place of some, whose members have raster effects that the export
     /// had no room for ([`FlattenReport::members_left`]).
     pub members_left: MembersLeft,
-    /// The objects with more turned images than staging makes, listed as those of `by_object` are.
-    unturned: BTreeSet<NodeId>,
+    /// The objects with more turned images than staging makes, each once, listed as those of `by_object`
+    /// are, without lost images.
+    unturned: Vec<ObjectLoss>,
+    /// The images that a size limit made coarser than they were asked for.
+    reductions: Vec<Reduction>,
+    /// Whether the writer uses a solid color for patterns outside raster effects.
+    omit_pattern_tiles: bool,
     /// [`FlattenReport::unsized_symbols`].
     unsized_symbols: bool,
 }
@@ -52,7 +58,7 @@ impl LostImages {
     }
 
     /// The losses that `report` holds, of effects drawn since [`vectorcraft_render::decode_failures`]
-    /// was `before`.
+    /// was `before`. The report keeps its reductions.
     pub(super) fn take(report: &mut FlattenReport, before: u64) -> Self {
         Self {
             any: vectorcraft_render::decode_failures() > before,
@@ -62,23 +68,105 @@ impl LostImages {
             blends_lost: report.blends_lost.clone(),
             members_left: std::mem::take(&mut report.members_left),
             unturned: report.take_unturned(),
+            reductions: report.reductions.clone(),
+            omit_pattern_tiles: false,
             unsized_symbols: report.unsized_symbols,
         }
     }
 
-    /// The warning about the written `objects`, and pieces that belong to no object of `art`, that hold more
-    /// turned images than staging makes.
-    pub fn unturned_from(&self, art: &Document, objects: &HashSet<NodeId>) -> Option<String> {
-        let first_new_id = art.peek_next_id();
-        unturned_warning(self.unturned.iter().filter(|id| objects.contains(id) || id.0 >= first_new_id).count())
+    /// The warning about the written `objects`, and pieces that belong to no object of `art` or of the placed
+    /// file they were made in, that hold more turned images than staging makes.
+    pub fn unturned_from(&self, art: &Document, objects: &PrintedObjects) -> Option<String> {
+        unturned_warning(Self::written(&self.unturned, art, objects).count())
     }
 
     /// Add the warning of [`Self::unturned_from`] for an export of `doc` to `warnings`. The other arguments
     /// are those of [`Self::note_over`].
     pub fn note_unturned(&self, doc: &Document, regions: Option<&[Rect]>, hidden: HiddenArtwork, omit_masks: bool, warnings: &mut Vec<String>) {
         if let Some(which) = self.which.filter(|_| !self.unturned.is_empty()) {
-            let written = exported_art(&doc.with_placed_art(), regions, hidden, omit_masks, &|n| imaged(n, which));
+            let written = exported_art(&doc.with_placed_art(), regions, hidden, omit_masks, false, &|n| imaged(n, which));
             warnings.extend(self.unturned_from(doc, &written.objects));
+        }
+    }
+
+    /// The warnings about the images that a size limit made coarser than they were asked for, one for
+    /// each of the written `objects` of `doc`. An image made for a symbol instance that has raster effects
+    /// of its own counts with the instance. An object in a symbol or pattern counts when `draws` says that
+    /// the written art uses the symbol (`false`) or pattern (`true`) with that name. It is also told whether
+    /// staging made the image, which can be drawn into another image.
+    pub fn resolution_warnings(&self, doc: &Document, objects: &PrintedObjects, draws: impl Fn(bool, &(bool, String)) -> bool) -> Vec<String> {
+        let first_new_id = doc.peek_next_id();
+        let written = |r: &&Reduction| {
+            if let Some(made) = r.definition.as_ref().filter(|_| r.file.is_none()) {
+                return draws(made.staged, &made.key);
+            }
+            let id = r.instance.unwrap_or(r.id);
+            let listed = objects.ids.contains(&id) || id.0 >= first_new_id;
+            match &r.file {
+                Some(file) => listed && !objects.unshown_files.contains(file),
+                None => listed,
+            }
+        };
+        reduction_warnings(self.reductions.iter().filter(written).cloned())
+    }
+
+    /// Leave out the reduced images in the tiles of patterns, for a format that writes one color in place
+    /// of the tiles, except for staged tiles drawn into the images of other objects.
+    pub fn omit_pattern_tiles(&mut self) {
+        self.omit_pattern_tiles = true;
+        self.reductions.retain(|r| r.definition.as_ref().is_none_or(|made| made.staged || !made.key.0));
+    }
+
+    /// Add [`Self::resolution_warnings`] to `warnings` for an export of `doc`, with the arguments of
+    /// [`Self::note_over`]. `prepared` is `doc` with its raster effects as images. The padding of an image
+    /// can reach a region that the object does not.
+    pub fn note_resolution_over(
+        &self,
+        doc: &Document,
+        prepared: &Document,
+        regions: Option<&[Rect]>,
+        hidden: HiddenArtwork,
+        omit_masks: bool,
+        warnings: &mut Vec<String>,
+    ) {
+        let Some(which) = self.which.filter(|_| !self.reductions.is_empty()) else { return };
+        // Flattening mounts the files that brushes place, too.
+        let scoped = vectorcraft_brush::with_placed_brushes(doc);
+        let mounted = scoped.with_placed_art();
+        let mounted = mounted.without_template_layers();
+        let written = exported_art(&mounted, regions, hidden, omit_masks, self.omit_pattern_tiles, &|n| imaged(n, which));
+        let mut objects = written.objects;
+        let art = |doc: &Document| {
+            let mut art = shown_art(doc, regions.unwrap_or_default(), hidden);
+            if omit_masks || self.omit_pattern_tiles {
+                let roots =
+                    art.layers.iter_mut().chain(art.symbols.iter_mut().map(|s| &mut s.art)).chain(art.patterns.iter_mut().flat_map(|p| &mut p.art));
+                for root in roots {
+                    if let Some(node) = omit_vector_art(root, which, omit_masks, self.omit_pattern_tiles) {
+                        *root = Arc::new(node);
+                    }
+                }
+            }
+            art
+        };
+        let after = art(&prepared.without_template_layers());
+        objects.ids.extend(drawn_ids(&after));
+        let (used_before, used_after) = (OnceCell::new(), OnceCell::new());
+        let draws = |staged: bool, key: &(bool, String)| {
+            if self.omit_pattern_tiles && key.0 {
+                return written.raster_patterns.contains(&key.1);
+            }
+            let used = if staged {
+                used_before.get_or_init(|| drawn_definitions(&art(&mounted)).0)
+            } else {
+                used_after.get_or_init(|| drawn_definitions(&after).0)
+            };
+            used.contains(key)
+        };
+        for warning in self.resolution_warnings(doc, &objects, draws) {
+            if !warnings.contains(&warning) {
+                warnings.push(warning);
+            }
         }
     }
 
@@ -105,18 +193,18 @@ impl LostImages {
 
     /// [`Self::no_room`], for the objects whose failures `counts` takes.
     fn written_loss(&self, art: &Document, images: &[PrintedImage], objects: &PrintedObjects, counts: fn(&DecodeFailures) -> bool) -> bool {
-        self.written(art, objects).filter(|lost| counts(lost)).any(|lost| {
+        Self::written(&self.by_object, art, objects).map(|loss| &loss.images).filter(|lost| counts(lost)).any(|lost| {
             images.iter().any(|image| image.in_effect && lost.no_room_for(&image.blob))
                 || self.staged_images.iter().any(|blob| lost.no_room_for(blob))
                 || lost.no_room_outside(art.images.values())
         })
     }
 
-    /// The losses of `objects`, and those of pieces that belong to no object of `art` or of the placed
+    /// Those of `losses` that are of `objects`, and those of pieces that belong to no object of `art` or of the placed
     /// file they were made in. Those of objects in placed files that show in no written art are left
     /// out, whatever their ids. The objects of a file have ids of the file's own, which can be higher
     /// than those of `art`.
-    fn written<'a>(&'a self, art: &Document, objects: &'a PrintedObjects) -> impl Iterator<Item = &'a DecodeFailures> {
+    fn written<'a>(losses: &'a [ObjectLoss], art: &Document, objects: &'a PrintedObjects) -> impl Iterator<Item = &'a ObjectLoss> {
         let first_new_id = art.peek_next_id();
         let shown = move |loss: &ObjectLoss| loss.file.as_ref().is_none_or(|file| !objects.unshown_files.contains(file));
         // The document holds the symbols and patterns of its files, so a loss in one of them has no file.
@@ -128,7 +216,7 @@ impl LostImages {
         // The ids that no object of the document has, and those of each file without the objects of that
         // file.
         let mut pieces: HashMap<Option<&'a str>, HashSet<_>> = HashMap::new();
-        for loss in self.by_object.iter().filter(|loss| shown(loss) && is_new(loss)) {
+        for loss in losses.iter().filter(|loss| shown(loss) && is_new(loss)) {
             pieces.entry(loss.file.as_deref()).or_default().insert(loss.id);
         }
         for (file, ids) in &mut pieces {
@@ -140,7 +228,7 @@ impl LostImages {
         }
         let is_piece = move |loss: &ObjectLoss| pieces.get(&loss.file.as_deref()).is_some_and(|ids| ids.contains(&loss.id));
         let written = move |loss: &&ObjectLoss| shown(loss) && (prints(loss) || is_piece(loss));
-        self.by_object.iter().filter(written).map(|loss| &loss.images)
+        losses.iter().filter(written)
     }
 
     /// Add the undecoded image note to `warnings`, once, when an export of `doc` over `regions`
@@ -165,14 +253,47 @@ impl LostImages {
     fn missing_over(&self, doc: &Document, regions: Option<&[Rect]>, hidden: HiddenArtwork, omit_masks: bool) -> Result<bool> {
         let Some(which) = self.which else { return Ok(false) };
         let mounted = doc.with_placed_art();
-        let written = exported_art(&mounted, regions, hidden, omit_masks, &|n| imaged(n, which));
+        let written = exported_art(&mounted, regions, hidden, omit_masks, false, &|n| imaged(n, which));
         // Effects that the preparation leaves alone (a hidden object's, or those SVG draws live)
         // lose nothing, whatever is lost in art the file leaves out.
-        if self.written(doc, &written.objects).next().is_none() {
+        if Self::written(&self.by_object, doc, &written.objects).next().is_none() {
             return Ok(false);
         }
         Ok(written.missing_in_effect || self.missing_from(doc, &written.images, &written.objects)?)
     }
+}
+
+/// Remove masks and pattern paints the format omits from vector objects. Artwork inside an object
+/// drawn into an image keeps both. Return a copy only when the node or its descendants change.
+fn omit_vector_art(n: &Node, which: Which, omit_masks: bool, omit_pattern_tiles: bool) -> Option<Node> {
+    if imaged(n, which) {
+        return None;
+    }
+
+    let mut out = None;
+    if omit_masks && n.extras().mask.is_some() {
+        out.insert(n.clone()).extras_mut().mask = None;
+    } else if let Some(mask) = &n.extras().mask
+        && let Some(art) = omit_vector_art(&mask.art, which, omit_masks, omit_pattern_tiles)
+        && let Some(mask) = &mut out.get_or_insert_with(|| n.clone()).extras_mut().mask
+    {
+        mask.art = Arc::new(art);
+    }
+    if omit_pattern_tiles && node_paints(n).any(|paint| matches!(paint, Paint::Pattern { .. })) {
+        for paint in node_paints_mut(out.get_or_insert_with(|| n.clone())) {
+            if matches!(paint, Paint::Pattern { .. }) {
+                *paint = Paint::None;
+            }
+        }
+    }
+    for (i, child) in n.children().into_iter().flatten().enumerate() {
+        if let Some(child) = omit_vector_art(child, which, omit_masks, omit_pattern_tiles)
+            && let Some(children) = out.get_or_insert_with(|| n.clone()).children_mut()
+        {
+            children[i] = Arc::new(child);
+        }
+    }
+    out
 }
 
 /// Whether one of `images` can't be decoded, so the art it belongs to is written without it.
@@ -212,7 +333,8 @@ mod tests {
 
         let noted = |doc: &Document, regions: Option<&[Rect]>| {
             [Which::Pixel { cmyk: false, filters: true }, Which::All].map(|which| {
-                let lost = LostImages { which: Some(which), unturned: [shown, member].into(), ..Default::default() };
+                let unturned = [shown, member].map(|id| ObjectLoss { file: None, id, images: DecodeFailures::default() }).into();
+                let lost = LostImages { which: Some(which), unturned, ..Default::default() };
                 let mut warnings = vec![];
                 lost.note_unturned(doc, regions, HiddenArtwork::Omitted, false, &mut warnings);
                 warnings.iter().map(|w| w.split_whitespace().next().unwrap_or_default().to_owned()).collect::<Vec<_>>()

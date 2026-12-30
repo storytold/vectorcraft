@@ -1,7 +1,7 @@
-//! PDF export warns once per object when the 64 million pixel cap or the 32,768 pixel side limit
-//! reduces an image below the document's raster effects resolution or a Rasterize effect's finer resolution.
-//! Exports and Print also warn about live objects and symbol instances that hold more turned images than they
-//! can make.
+//! PDF, SVG and metafile export and printing warn once per object when the 64 million pixel cap or the
+//! 32,768 pixel side limit reduces an image below the document's raster effects resolution or a Rasterize
+//! effect's finer resolution. They also warn about live objects and symbol instances that hold more turned
+//! images than they can make.
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -51,8 +51,10 @@ pub(super) struct FlattenReport {
     definition: Option<Definition>,
     /// The symbol instance whose art is being looked at in its place ([`Self::in_instance`]).
     instance: Option<NodeId>,
-    reductions: Vec<Reduction>,
-    staging_fallbacks: Vec<NodeId>,
+    pub reductions: Vec<Reduction>,
+    /// The objects with more turned images than staging makes, each with the placed file that holds it, as
+    /// for [`ObjectLoss::file`].
+    staging_fallbacks: Vec<(Option<String>, NodeId)>,
     /// The keys of the images made at the resolution of an object's own Rasterize effect.
     own_resolution: BTreeSet<String>,
     /// The images that failed to decode in the raster effects of each object that lost any.
@@ -67,7 +69,7 @@ pub(super) struct FlattenReport {
     /// The live objects and symbol instances whose images staging had no room for. The live objects stay
     /// live in the walk. One with the id 0, which many can share, is told by the images it still holds
     /// ([`super::live_object_group`]).
-    pub unstaged: BTreeSet<NodeId>,
+    unstaged: BTreeSet<(Option<String>, NodeId)>,
     /// The groups that staging made of live objects. The walk takes the other images of their members from
     /// `live_raster`.
     pub live_groups: BTreeSet<NodeId>,
@@ -241,15 +243,17 @@ pub(super) struct Definition {
     pub key: (bool, String),
 }
 
-struct Reduction {
+/// An image of raster effects that a size limit made coarser than it was asked for.
+#[derive(Clone)]
+pub(super) struct Reduction {
     /// [`FlattenReport::file`] of the object `id`.
-    file: Option<String>,
-    id: NodeId,
+    pub file: Option<String>,
+    pub id: NodeId,
     name: Option<String>,
     /// `None` for an image in the layers or in the art of a placed file.
-    definition: Option<Definition>,
+    pub definition: Option<Definition>,
     /// The symbol instance that the image was made for, when the object is in the art of its symbol.
-    instance: Option<NodeId>,
+    pub instance: Option<NodeId>,
     requested_ppi: f64,
     achieved_ppi: f64,
     /// The image size limit met, for the user.
@@ -553,16 +557,27 @@ impl FlattenReport {
     pub fn record_lost(&mut self, original: &Node, before: u64) {
         let images = DecodeFailures::since(before);
         if images.any() {
-            let file = self.file.as_ref().map(|key| self.mask_files.get(key).unwrap_or(key).clone());
-            self.lost.push(ObjectLoss { file, id: original.id, images });
+            self.lost.push(ObjectLoss { file: self.source_file(), id: original.id, images });
         }
     }
 
+    /// The key that the document has for the placed file whose art is made into images.
+    fn source_file(&self) -> Option<String> {
+        self.file.as_ref().map(|key| self.mask_files.get(key).unwrap_or(key).clone())
+    }
+
+    /// Note that `original` stays live, as staging has no room for its turned images. In the copy of a
+    /// placed file that opacity masks show, it is of the source, as for [`Self::record_lost`].
     pub fn record_staging_fallback(&mut self, original: &Node) {
         if !vectorcraft_doc::cancel::is_cancelled() {
-            self.staging_fallbacks.push(original.id);
-            self.unstaged.insert(original.id);
+            self.staging_fallbacks.push((self.source_file(), original.id));
+            self.unstaged.insert((self.file.clone(), original.id));
         }
+    }
+
+    /// Whether [`Self::record_staging_fallback`] noted object `id` of the art being looked at.
+    pub fn is_unstaged(&self, id: NodeId) -> bool {
+        !self.unstaged.is_empty() && self.unstaged.contains(&(self.file.clone(), id))
     }
 
     /// How many reductions, objects with lost images, and staging fallbacks are recorded.
@@ -600,7 +615,7 @@ impl FlattenReport {
         for loss in self.lost.iter_mut().skip(lost).filter(|loss| generated(loss.id)) {
             loss.id = original.id;
         }
-        for id in self.staging_fallbacks.iter_mut().skip(staging_fallbacks).filter(|id| generated(**id)) {
+        for (_, id) in self.staging_fallbacks.iter_mut().skip(staging_fallbacks).filter(|(_, id)| generated(*id)) {
             *id = original.id;
         }
     }
@@ -608,36 +623,17 @@ impl FlattenReport {
     /// A warning for each object with a reduced image, about the image that got the smallest share of
     /// the resolution it was asked for, and one when images lose a blend mode.
     pub fn warnings(self) -> Vec<String> {
-        let mut lowest: Vec<Reduction> = vec![];
-        for reduction in self.reductions {
-            if let Some(existing) = lowest.iter_mut().find(|r| r.id == reduction.id && r.file == reduction.file) {
-                if reduction.share() < existing.share() {
-                    *existing = reduction;
-                }
-            } else {
-                lowest.push(reduction);
-            }
-        }
-        let unsized_symbols = self.unsized_symbols.then(|| UNSIZED_SYMBOLS.to_owned());
-        lowest
-            .into_iter()
-            .map(|r| {
-                // The id and the name are one value of the message, so a catalog can match it.
-                let object = match r.name {
-                    Some(name) => format!("{} ({name})", r.id.0),
-                    None => r.id.0.to_string(),
-                };
-                let (requested, achieved, limit) = (r.requested_ppi, r.achieved_ppi, r.limit);
-                format!("raster effects on object {object}: requested {requested:.1} ppi, achieved {achieved:.1} ppi due to the {limit}")
-            })
-            .chain(unsized_symbols)
-            .chain((!self.blends_lost.is_empty()).then(|| super::BLENDS_LOST.to_string()))
-            .collect()
+        let mut warnings = reduction_warnings(self.reductions);
+        warnings.extend(self.unsized_symbols.then(|| UNSIZED_SYMBOLS.to_owned()));
+        warnings.extend((!self.blends_lost.is_empty()).then(|| super::BLENDS_LOST.to_string()));
+        warnings
     }
 
-    /// The objects with more turned images than staging makes ([`unturned_warning`]), for [`super::LostImages`] to warn about.
-    pub fn take_unturned(&mut self) -> BTreeSet<NodeId> {
-        std::mem::take(&mut self.staging_fallbacks).into_iter().collect()
+    /// The objects with more turned images than staging makes ([`unturned_warning`]), each once, for
+    /// [`super::LostImages`] to warn about.
+    pub fn take_unturned(&mut self) -> Vec<ObjectLoss> {
+        let objects: BTreeSet<_> = std::mem::take(&mut self.staging_fallbacks).into_iter().collect();
+        objects.into_iter().map(|(file, id)| ObjectLoss { file, id, images: DecodeFailures::default() }).collect()
     }
 }
 
@@ -655,6 +651,31 @@ pub(super) fn unturned_warning(count: usize) -> Option<String> {
              different from those on the canvas."
         )),
     }
+}
+
+/// A warning for each object in `reductions`, about its image that got the smallest share of the
+/// resolution it was asked for.
+pub(super) fn reduction_warnings(reductions: impl IntoIterator<Item = Reduction>) -> Vec<String> {
+    let mut lowest: Vec<Reduction> = vec![];
+    for reduction in reductions {
+        if let Some(existing) = lowest.iter_mut().find(|r| r.id == reduction.id && r.file == reduction.file) {
+            if reduction.share() < existing.share() {
+                *existing = reduction;
+            }
+        } else {
+            lowest.push(reduction);
+        }
+    }
+    let warning = |r: Reduction| {
+        // The id and the name are one value of the message, so a catalog can match it.
+        let object = match r.name {
+            Some(name) => format!("{} ({name})", r.id.0),
+            None => r.id.0.to_string(),
+        };
+        let (requested, achieved, limit) = (r.requested_ppi, r.achieved_ppi, r.limit);
+        format!("raster effects on object {object}: requested {requested:.1} ppi, achieved {achieved:.1} ppi due to the {limit}")
+    };
+    lowest.into_iter().map(warning).collect()
 }
 
 #[cfg(test)]

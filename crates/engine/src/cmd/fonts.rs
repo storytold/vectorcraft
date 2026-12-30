@@ -587,12 +587,14 @@ pub(super) fn printed_art(
 /// Collects the images and objects that an export writes across all layers. `areas` gives the
 /// regions in document space, or `None` for the whole document. `hidden` selects which hidden
 /// objects to include. `makes_image` identifies objects drawn into images with their raster
-/// effects. With `omit_masks`, only masks inside an enclosing rasterized object count.
+/// effects. With `omit_masks` or `omit_pattern_tiles`, the corresponding artwork counts only
+/// inside a rasterized object.
 pub(super) fn exported_art(
     d: &Document,
     areas: Option<&[Rect]>,
     hidden: HiddenArtwork,
     omit_masks: bool,
+    omit_pattern_tiles: bool,
     makes_image: &dyn Fn(&Node) -> bool,
 ) -> PrintedArt {
     let mut walk = Printed::new(d);
@@ -600,6 +602,7 @@ pub(super) fn exported_art(
     walk.images = Some(BTreeMap::new());
     walk.hidden = hidden;
     walk.omit_masks = omit_masks;
+    walk.omit_pattern_tiles = omit_pattern_tiles;
     walk.makes_image = Some(makes_image);
     walk.children(&d.layers, areas.map(PrintAreas::Sheet).as_ref());
     walk.into_art()
@@ -618,6 +621,8 @@ pub(super) struct PrintedArt {
     pub missing_in_effect: bool,
     /// The objects that print.
     pub objects: PrintedObjects,
+    /// The pattern tiles drawn when the output replaces vector patterns with solid colors.
+    pub raster_patterns: BTreeSet<String>,
 }
 
 /// The objects that print, by the ids they have in the document or in the placed file that holds them.
@@ -936,6 +941,8 @@ struct Printed<'a> {
     in_effect: bool,
     /// Whether to skip opacity masks outside enclosing rasterized objects.
     omit_masks: bool,
+    /// Whether to skip pattern tiles outside raster effects.
+    omit_pattern_tiles: bool,
     /// What applies around the object being walked, without its own effects.
     around: Around<'a>,
     /// The objects that print of the document or placed file being walked, while the images are collected.
@@ -1191,6 +1198,7 @@ impl<'a> Printed<'a> {
             makes_image: None,
             in_effect: false,
             omit_masks: false,
+            omit_pattern_tiles: false,
             around: Around::default(),
             objects: HashSet::new(),
             objects_in_files: HashMap::new(),
@@ -1228,6 +1236,7 @@ impl<'a> Printed<'a> {
             images: self.images.unwrap_or_default().into_values().collect(),
             missing_image: self.missing_image,
             missing_in_effect: self.missing_in_effect,
+            raster_patterns: if self.omit_pattern_tiles { self.patterns.into_iter().map(|(name, _)| name).collect() } else { BTreeSet::new() },
             objects: PrintedObjects { ids: self.objects, in_files: self.objects_in_files, files: self.files, unshown_files },
         }
     }
@@ -2117,7 +2126,8 @@ impl<'a> Printed<'a> {
         if pixels == ImagePixels::InPatterns {
             self.pixels = ImagePixels::All;
         }
-        for &name in &paint.patterns {
+        let patterns = if self.omit_pattern_tiles && !self.in_effect { &[][..] } else { paint.patterns.as_slice() };
+        for &name in patterns {
             if self.patterns.insert((name.to_string(), self.state()))
                 && let Some(p) = d.pattern(name)
             {

@@ -2333,6 +2333,29 @@ fn a_painted_type_frame_takes_no_part_in_a_clipping_groups_pathfinder_effect() {
     }
 }
 
+/// The painted frame of hidden clipping type becomes hidden art when the clipping path expands, whether
+/// its characters paint or not.
+#[test]
+fn expanding_a_clip_group_keeps_the_frame_of_hidden_type_hidden() {
+    let red = Paint::solid(Color::rgb8(210, 30, 40));
+    for characters in [false, true] {
+        let mut area = painted_type(4, characters, false);
+        if let NodeKind::Text(t) = &mut area.kind {
+            t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 300.0, 100.0)) };
+            t.type_path_paint = Some(Box::new(Appearance::basic(red.clone(), Paint::None, 0.0)));
+        }
+        area.visible = false;
+        let expanded = crate::expand_clipping(&clip_group(1, area)).expect("the clipping path expands");
+        let mut frames = vec![];
+        expanded.walk(&mut |n| {
+            if n.path_data().is_some() && n.appearance.items.iter().any(|i| i.paint() == &red) {
+                frames.push(n.visible);
+            }
+        });
+        assert_eq!(frames, [false], "characters that paint: {characters}");
+    }
+}
+
 /// The character strokes of stretched type, which are outlined as filled paths beside the glyphs, take
 /// no part in a Pathfinder effect on a clipping group, even with a geometry effect on the type and
 /// with the type in a group inside.

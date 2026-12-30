@@ -6054,7 +6054,8 @@ fn separate_clip_with<E>(
         return Ok(None);
     };
     let rest: Vec<Arc<Node>> = rest.cloned().collect();
-    let mut paint = first.clip_paint();
+    // Hidden type keeps its frame as hidden art, except in the art for print that `charge` counts.
+    let mut paint = first.clip_paint_kept(charge.is_none());
     let mut background = paint.background.take().map(Arc::new);
     if let Some(frame) = &mut background {
         reserve(frame.count_with_masks())?;

@@ -2398,6 +2398,17 @@ fn crop_marks_alone_make_a_type_frame_drawn() {
         assert_eq!(n.clip_paint().background.is_some(), drawn, "{what}, behind clipping type");
         n.visible = false;
         assert!(n.clip_paint().background.is_none(), "{what}, behind hidden clipping type");
+        assert!(n.clip_paint_kept(false).background.is_none(), "{what}, in output without hidden objects");
+        let kept = n.clip_paint_kept(true).background;
+        assert_eq!(kept.map(|frame| frame.visible), drawn.then_some(false), "{what}, in output with hidden objects");
+
+        // A hidden piece of a clipping path gives its frame in the group of the pieces.
+        let mut pieces = Node::group(NodeId(10), vec![std::sync::Arc::new(n)]);
+        pieces.extras_mut().clip_pieces = true;
+        assert!(pieces.clip_paint().background.is_none(), "{what}, behind a hidden piece");
+        let kept = pieces.clip_paint_kept(true).background;
+        let frame = kept.as_ref().and_then(|group| group.children()).map(|members| members[0].visible);
+        assert_eq!(frame, drawn.then_some(false), "{what}, behind a hidden piece in output with hidden objects");
     }
 }
 

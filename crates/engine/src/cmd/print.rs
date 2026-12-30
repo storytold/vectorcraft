@@ -1159,7 +1159,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         refuse_without_inks(&found, &prepared_losses)?;
         note_undecoded(&lost, warning_art, &found, &mut prepared_losses)?;
         prepared_losses.extend(lost.unturned_from(warning_art, &found.objects));
-        let ArtWarnings { fallbacks: mut warnings, typed, .. } = found;
+        let ArtWarnings { fallbacks: mut warnings, typed, objects, .. } = found;
         // The driver's options go to the print queue with the job, not into the PDF.
         let driver = set.printer_options.clone();
         let copies = spooler_copies.then_some((set.copies.max(1), set.collate));
@@ -1181,6 +1181,7 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
         warnings.extend(printed_band_warning(warning_art, &printed_areas, band_fallbacks, flattened, bitmap));
         warnings.extend(printed_blend_warning(doc, &printed_areas, &lost, bitmap));
         note_printed_contours(warning_art, &printed_areas, &contours, bitmap, &mut warnings);
+        warnings.extend(printed_resolution_warnings(&lost, warning_art, doc, &objects, &printed_areas, bitmap));
         super::rasterfx::note_left_out(printed_left_out(warning_art, &printed_areas, left_out, bitmap), &mut warnings);
         warnings.extend(typed);
         warnings.extend(bristle_strokes::warning(&source).map(str::to_owned));
@@ -1269,12 +1270,13 @@ fn compose(request: PrintRequest) -> Result<ComposedPrint> {
     refuse_without_inks(&found, &prepared_losses)?;
     note_undecoded(&lost, warning_art, &found, &mut prepared_losses)?;
     prepared_losses.extend(lost.unturned_from(warning_art, &found.objects));
-    let ArtWarnings { fallbacks: mut warnings, typed, .. } = found;
+    let ArtWarnings { fallbacks: mut warnings, typed, objects, .. } = found;
     warnings.extend(transparency_flattened.then(|| TRANSPARENCY_FLATTENED.to_owned()));
     warnings.extend(printed_strokes_warning(warning_art, &areas, uncut_before));
     warnings.extend(printed_band_warning(warning_art, &areas, band_fallbacks, flattened, bitmap));
     warnings.extend(printed_blend_warning(doc, &areas, &lost, bitmap));
     note_printed_contours(warning_art, &areas, &contours, bitmap, &mut warnings);
+    warnings.extend(printed_resolution_warnings(&lost, warning_art, doc, &objects, &areas, bitmap));
     for w in prepared_losses.iter().chain(&color_notes).chain(&plan.warnings).chain(&out.warnings) {
         if !warnings.contains(w) {
             warnings.push(w.clone());
@@ -1339,6 +1341,35 @@ fn note_undecoded(lost: &LostImages, art: &Document, printed: &ArtWarnings, loss
         losses.push(super::rasterfx::UNDECODED.to_owned());
     }
     Ok(())
+}
+
+/// The warnings of a print job about the images of raster effects that a size limit made coarser than
+/// they were asked for ([`LostImages::resolution_warnings`]). Staged images can be drawn into other
+/// images, so they count where the source uses them. The others count where the prepared art uses them.
+fn printed_resolution_warnings(
+    lost: &LostImages,
+    source: &Document,
+    prepared: &Document,
+    objects: &PrintedObjects,
+    areas: &[Rect],
+    bitmap: bool,
+) -> Vec<String> {
+    // No area means that no artwork was printed.
+    if areas.is_empty() {
+        return vec![];
+    }
+    let (before, after) = (std::cell::OnceCell::new(), std::cell::OnceCell::new());
+    lost.resolution_warnings(source, objects, |staged, key| {
+        let (art, used) = if staged { (source, &before) } else { (prepared, &after) };
+        let used = used.get_or_init(|| {
+            let scoped = vectorcraft_brush::with_placed_brushes(art);
+            let mounted = scoped.with_placed_art();
+            let art = mounted.without_template_layers();
+            let shown = super::fileio::shown_art(&art, &shown_areas(areas, bitmap), super::fileio::HiddenArtwork::Omitted);
+            super::fileio::drawn_definitions(&shown).0
+        });
+        used.contains(key)
+    })
 }
 
 /// The Rasterize band warning of a print job. The fallbacks counted from `before` to `flattened`

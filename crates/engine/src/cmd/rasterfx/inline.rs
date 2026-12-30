@@ -14,7 +14,7 @@ use vectorcraft_doc::{Document, InlinePlacement, Node, NodeKind};
 use vectorcraft_render::effects;
 
 use super::report::FlattenReport;
-use super::{holds_raster_clip, reserve_stage_images, staged};
+use super::{hidden, holds_raster_clip, reserve_stage_images, staged};
 
 /// The symbols that staging has made for inline graphics.
 #[derive(Default)]
@@ -159,7 +159,7 @@ pub(super) fn staged_graphics(out: &mut Document, n: &mut Node, report: &mut Fla
 /// inline graphics with its paint. Type or pieces whose own effects reshape the images in the symbols they
 /// show get the live art of those symbols ([`StagedSymbols::show_live_art`](super::symbols::StagedSymbols::show_live_art)).
 pub(super) fn staged_clip_graphics(out: &mut Document, clip: &mut Node, report: &mut FlattenReport) -> bool {
-    if !clip.visible {
+    if !hidden::written(clip) {
         return false;
     }
     let checkpoint = report.checkpoint();
@@ -194,6 +194,8 @@ fn staged_symbol_art(
     if holds_raster_clip(source) {
         return None;
     }
+    // The art becomes that of a symbol.
+    let _resources = hidden::WrittenHidden::in_resources();
     let objects = source.count_with_masks();
     let mut budget = report.live_raster;
     let mut art = source.clone();

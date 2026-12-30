@@ -300,7 +300,16 @@ pub fn expanded_clip(clip: &Node) -> Option<Node> {
 
 /// Does clipping path `clip` paint anything ([`Node::clip_paint`])?
 pub fn clip_paints(clip: &Node) -> bool {
-    let paint = clip.clip_paint();
+    holds_paint(&clip.clip_paint())
+}
+
+/// Does clipping path `clip` paint anything in output that keeps hidden objects
+/// ([`Node::clip_paint_kept`])?
+pub fn clip_paints_kept(clip: &Node) -> bool {
+    holds_paint(&clip.clip_paint_kept(true))
+}
+
+fn holds_paint(paint: &vectorcraft_doc::node::ClipPaint) -> bool {
     paint.background.is_some() || paint.fill.is_some() || paint.stroke.is_some()
 }
 
@@ -366,7 +375,8 @@ pub fn expand_clipping(n: &Node) -> Option<Node> {
         *m.children_mut()?.get_mut(at)? = std::sync::Arc::new(clip);
         Some(m)
     };
-    if !clip_paints(first) {
+    // The frame of hidden type becomes hidden art, as the fills and strokes of a hidden clipping path do.
+    if !clip_paints_kept(first) {
         return clipped_to(expanded_clip(first)?);
     }
     let mut m = crate::reshape::separate_clip(n)?;
@@ -379,7 +389,7 @@ pub fn expand_clipping(n: &Node) -> Option<Node> {
     (empty.name, empty.visible) = (first.name.clone(), first.visible);
     // An empty path is within the outline limit.
     let _ = empty.take_text_wrap(first);
-    let background = usize::from(first.clip_paint().background.is_some());
+    let background = usize::from(first.clip_paint_kept(true).background.is_some());
     let guides = Node::guide_run_start(&rest);
     let pieces = m.children_mut()?;
     if matches!(first.kind, NodeKind::Text(_)) {

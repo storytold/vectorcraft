@@ -289,6 +289,164 @@ fn pdf_resolution_cap_names_the_object_whose_moved_image_has_a_shadow() {
     assert!(capped[0].contains(&format!("object {} (Long strip):", id.0)), "{:?}", r.warnings);
 }
 
+/// An SVG, a metafile and a print job name the objects whose raster effects have an image that a size
+/// limit makes coarser than they ask for, and only those that they show.
+#[test]
+fn the_resolution_cap_names_objects_in_svg_metafile_and_print() {
+    let mut d = two_wide_artboards();
+    // On the first artboard, in a symbol there, and beside both artboards.
+    let [shown, held, beside] = [20.0, 60.0, 1500.0].map(|y| {
+        let mut strip = rect(&mut d, Rect::new(20.0, y, 1220.0, y + 2.0), Color::BLACK);
+        strip.appearance.effects = vec![Effect { id: effects::RASTERIZE.into(), params: json!({}), visible: true }];
+        strip
+    });
+    let ids = [shown.id, held.id, beside.id];
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Strip".into(), art: Arc::new(held), dynamic: false });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Strip".into(), xf: Affine::IDENTITY });
+    for n in [shown, instance, beside] {
+        add(&mut d, n);
+    }
+    // How many of `warnings` name each strip.
+    let named = |warnings: &[String]| {
+        ids.map(|id| {
+            let warning = format!("raster effects on object {}: requested 2400.0 ppi", id.0);
+            warnings.iter().filter(|w| w.starts_with(&warning)).count()
+        })
+    };
+
+    for (format, params, want) in [
+        ("svg", json!({"artboard": 0}), [1, 1, 0]),
+        ("svg", json!({"artboard": 0, "profile": "tiny12"}), [1, 1, 0]),
+        ("svg", json!({"artboard": 1}), [0, 0, 0]),
+        ("emf", json!({"artboard": 0}), [1, 1, 0]),
+    ] {
+        let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&d, format, &params).unwrap();
+        assert_eq!(named(&warnings), want, "{format} {params}: {warnings:?}");
+    }
+
+    // A WMF or PICT writes one color for a pattern, so its tile has no image there.
+    let mut tiled = two_wide_artboards();
+    let mut strip = rect(&mut tiled, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::BLACK);
+    strip.appearance.effects = vec![Effect { id: effects::RASTERIZE.into(), params: json!({}), visible: true }];
+    let warning = format!("raster effects on object {}:", strip.id.0);
+    let tile_warnings = |warnings: &[String]| warnings.iter().filter(|w| w.starts_with(&warning)).count();
+    let tile = Rect::new(0.0, 0.0, 1300.0, 100.0);
+    tiled.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Strip", vec![Arc::new(strip)]) });
+    let paint = Paint::Pattern { pattern: "Strip".into(), xf: Affine::IDENTITY };
+    let filled = Node::path(tiled.alloc_id(), shapes::rectangle(tile), Appearance::basic(paint, Paint::None, 0.0));
+    let filled_id = filled.id;
+    add(&mut tiled, filled);
+    for (format, want) in [("svg", 1), ("emf", 1), ("wmf", 0), ("pict", 0)] {
+        let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&tiled, format, &json!({"artboard": 0})).unwrap();
+        assert_eq!(tile_warnings(&warnings), want, "{format}: {warnings:?}");
+    }
+
+    // A staged tile draws into the shadow's image.
+    let transform = Effect { id: "distort.transform".into(), params: json!({"moveH": 5}), visible: true };
+    Arc::make_mut(&mut tiled.patterns[0].art[0]).appearance.effects.push(transform);
+    *tiled.node_mut(filled_id).unwrap().path_data_mut().unwrap() = shapes::rectangle(Rect::new(20.0, 20.0, 120.0, 24.0));
+    for with_shadow in [false, true] {
+        if with_shadow {
+            let effect = Effect { params: json!({"x": 1.0, "y": 1.0, "blur": 0.0}), ..shadow() };
+            tiled.node_mut(filled_id).unwrap().appearance.effects.push(effect);
+        }
+        for format in ["wmf", "pict"] {
+            let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&tiled, format, &json!({"artboard": 0})).unwrap();
+            assert_eq!(tile_warnings(&warnings), usize::from(with_shadow), "{format}, shadow: {with_shadow}: {warnings:?}");
+        }
+    }
+
+    let mut s = crate::Session::new();
+    s.execute("file.new", &json!({"width": 1300, "height": 100})).unwrap();
+    s.doc_mut().unwrap().doc = Arc::new(d);
+    for format in ["pdf", "postscript"] {
+        let reply = s.execute("file.print", &json!({"settings": {}, "format": format})).unwrap();
+        let warnings: Vec<String> = serde_json::from_value(reply["warnings"].clone()).unwrap();
+        assert_eq!(named(&warnings), [1, 1, 0], "print to {format}: {warnings:?}");
+    }
+}
+
+#[test]
+fn svg_and_print_name_a_symbols_reduced_image_only_where_it_is_written() {
+    for (rasterized, template) in [(false, false), (true, false), (false, true)] {
+        let mut d = two_wide_artboards();
+        // SVG Tiny has no filters and makes no image of a blur, but it does of a Rasterize effect.
+        let strip = with(rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::BLACK), rasterize());
+        let warning = format!("raster effects on object {}:", strip.id.0);
+        d.symbols.push(vectorcraft_doc::Symbol { name: "Strip".into(), art: Arc::new(strip), dynamic: false });
+        let mut instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Strip".into(), xf: Affine::IDENTITY });
+        if rasterized {
+            instance.appearance.effects.push(rasterize());
+        }
+        let beside = rect(&mut d, Rect::new(20.0, 60.0, 40.0, 80.0), Color::BLACK);
+        if template {
+            let mut layer = Node::layer(d.alloc_id(), "Notes", vectorcraft_doc::LayerColor::Preset(0));
+            if let NodeKind::Layer { template, children, .. } = &mut layer.kind {
+                *template = true;
+                children.push(Arc::new(instance));
+            }
+            let art = Node::group(d.alloc_id(), vec![Arc::new(layer), Arc::new(beside)]);
+            d.symbols.push(vectorcraft_doc::Symbol { name: "Sheet".into(), art: Arc::new(art), dynamic: false });
+            let sheet = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Sheet".into(), xf: Affine::IDENTITY });
+            add(&mut d, sheet);
+        } else {
+            add(&mut d, beside);
+            add(&mut d, instance);
+        }
+        let names_strip = |warnings: &[String]| warnings.iter().any(|w| w.starts_with(&warning));
+        let expected = !rasterized && !template;
+        let params = json!({"artboard": 0, "profile": "tiny12", "hiddenLayers": true});
+        let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&d, "svg", &params).unwrap();
+        assert_eq!(names_strip(&warnings), expected, "SVG, rasterized {rasterized}, template {template}: {warnings:?}");
+
+        let mut s = crate::Session::new();
+        s.execute("file.new", &json!({"width": 1300, "height": 100})).unwrap();
+        s.doc_mut().unwrap().doc = Arc::new(d);
+        for format in ["pdf", "postscript"] {
+            let reply = s.execute("file.print", &json!({"settings": {}, "format": format})).unwrap();
+            let warnings: Vec<String> = serde_json::from_value(reply["warnings"].clone()).unwrap();
+            assert_eq!(names_strip(&warnings), expected, "print to {format}, rasterized {rasterized}, template {template}: {warnings:?}");
+        }
+    }
+}
+
+#[test]
+fn svg_tiny_names_a_symbols_reduced_image_in_a_rasterized_groups_masked_member() {
+    let mut d = two_wide_artboards();
+    let mut strip = rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::WHITE);
+    strip.appearance.effects = moved_image();
+    let warning = format!("raster effects on object {}:", strip.id.0);
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Strip".into(), art: Arc::new(strip), dynamic: false });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Strip".into(), xf: Affine::IDENTITY });
+    let mask_art = Node::group(d.alloc_id(), vec![Arc::new(instance)]);
+    let mut member = rect(&mut d, Rect::new(20.0, 20.0, 120.0, 40.0), Color::BLACK);
+    member.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask_art, true)));
+    let group = Node::group(d.alloc_id(), vec![Arc::new(member)]);
+    add(&mut d, with(group, rasterize()));
+
+    let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&d, "svg", &json!({"artboard": 0, "profile": "tiny12"})).unwrap();
+    assert_eq!(warnings.iter().filter(|w| w.starts_with(&warning)).count(), 1, "{warnings:?}");
+}
+
+#[test]
+fn only_emf_names_a_symbols_reduced_image_in_a_vector_pattern() {
+    let mut d = two_wide_artboards();
+    let strip = with(rect(&mut d, Rect::new(20.0, 20.0, 1220.0, 22.0), Color::BLACK), hard_blur());
+    let warning = format!("raster effects on object {}:", strip.id.0);
+    d.symbols.push(vectorcraft_doc::Symbol { name: "Strip".into(), art: Arc::new(strip), dynamic: false });
+    let instance = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Strip".into(), xf: Affine::IDENTITY });
+    let tile = Rect::new(0.0, 0.0, 1300.0, 100.0);
+    d.patterns.push(vectorcraft_doc::PatternDef { tile, ..vectorcraft_doc::PatternDef::new("Tile", vec![Arc::new(instance)]) });
+    let paint = Paint::Pattern { pattern: "Tile".into(), xf: Affine::IDENTITY };
+    let filled = Node::path(d.alloc_id(), shapes::rectangle(tile), Appearance::basic(paint, Paint::None, 0.0));
+    add(&mut d, filled);
+
+    for (format, want) in [("wmf", 0), ("emf", 1)] {
+        let (_, warnings) = crate::cmd::fileio::encode_with_warnings(&d, format, &json!({"artboard": 0})).unwrap();
+        assert_eq!(warnings.iter().filter(|w| w.starts_with(&warning)).count(), want, "{format}: {warnings:?}");
+    }
+}
+
 /// How the art of a page uses the symbol or pattern `Strip` ([`strip_is_named`]).
 #[derive(Clone, Copy, Debug)]
 enum Use {
@@ -460,12 +618,14 @@ fn hard_blur() -> Effect {
     Effect { params: json!({"radius": 0.0}), ..blur() }
 }
 
+/// A Rasterize effect at the resolution of the document.
+fn rasterize() -> Effect {
+    Effect { id: effects::RASTERIZE.into(), params: json!({}), visible: true }
+}
+
 /// A Rasterize effect and a Transform effect that moves its image, which is made before other images.
 fn moved_image() -> Vec<Effect> {
-    vec![
-        Effect { id: effects::RASTERIZE.into(), params: json!({}), visible: true },
-        Effect { id: "distort.transform".into(), params: json!({"moveV": 10}), visible: true },
-    ]
+    vec![rasterize(), Effect { id: "distort.transform".into(), params: json!({"moveV": 10}), visible: true }]
 }
 
 /// A line for `d` whose stroke draws with a scatter brush of `art`, the only brush of `d`.

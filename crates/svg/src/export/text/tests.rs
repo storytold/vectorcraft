@@ -574,6 +574,42 @@ fn review13_background_only_clip_identity() {
     }
 }
 
+/// An SVG that keeps hidden objects writes the painted frame of hidden clipping type, not displayed,
+/// also when a geometry effect of the type is applied first. Other SVGs leave the frame out.
+#[test]
+fn an_svg_that_keeps_hidden_objects_writes_the_frame_of_hidden_clipping_type() {
+    use craft_svg::tree::usvg::roxmltree;
+
+    for effected in [false, true] {
+        let mut d = Document::new(200.0, 100.0);
+        let mut t = point("Hi");
+        t.kind = TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 160.0, 80.0)) };
+        let frame = Appearance::basic(Paint::solid(vectorcraft_color::Color::rgb8(40, 60, 200)), Paint::None, 0.0);
+        t.type_path_paint = Some(Box::new(frame));
+        let mut clip = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        clip.visible = false;
+        if effected {
+            let params = serde_json::json!({"moveH": 10});
+            clip.appearance.effects.push(vectorcraft_doc::Effect { id: "distort.transform".into(), params, visible: true });
+        }
+        let square = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 50.0, 50.0)), Appearance::default_art());
+        let mut group = Node::group(d.alloc_id(), vec![Arc::new(clip), Arc::new(square)]);
+        group.set_clips(true);
+        d.insert(Some(d.layers[0].id), 0, group).unwrap();
+
+        // Whether each element with the color of the frame is displayed.
+        let frames = |hidden_layers: bool| -> Vec<bool> {
+            let svg = crate::export(&d, &crate::ExportOptions { hidden_layers, ..Default::default() });
+            let options = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
+            let xml = roxmltree::Document::parse_with_options(&svg, options).unwrap();
+            let filled = xml.descendants().filter(|n| n.attribute("fill") == Some("#283cc8"));
+            filled.map(|n| !n.ancestors().any(|a| a.attribute("display") == Some("none"))).collect()
+        };
+        assert_eq!(frames(true), [false], "with an effect: {effected}");
+        assert_eq!(frames(false), [false; 0], "with an effect: {effected}");
+    }
+}
+
 /// Each frame of a clipping story has its identity on one element, even when it paints only its background.
 #[test]
 fn the_frames_of_a_clipping_story_keep_one_identity_each() {
