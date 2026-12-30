@@ -946,8 +946,8 @@ Each item records one gap, shipped behavior, or piece of assessment evidence. It
   The writer leaves out the guides with a warning if the symbol art has no width, no height, brushed strokes, or
   live effects that change its shape. A qualifying dynamic symbol instance stays live with its parts' fill, stroke,
   opacity, and blend changes in VectorCraft only, if the changes fit in 1 MiB. Fill and stroke changes to type held
-  as outlines are lost. If the copy leaves out an earlier part such as an empty path, a change can apply to a
-  different part or to none.
+  as outlines are lost. If the copy leaves out a changed part or a part before it, such as an empty path, the
+  instance is saved as drawn art.
   Meshes lose their settings if they mix two spot colors, have a point in Registration, a Lab spot color, or a Lab
   swatch color outside the RGB gamut, have more than 256 rows or columns, are folded and mostly turned over, would
   reopen with a different appearance, are in pattern tiles, or are far from the region cut out by a clipping
