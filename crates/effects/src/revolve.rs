@@ -1501,8 +1501,10 @@ fn art_from_source(doc: Option<&Document>, n: &Node, expand: bool, build: Build,
                 {
                     // The shadow keeps its own blur (the light's Softness) below the later effects.
                     shadow.appearance.effects.extend(art.appearance.effects.iter().cloned());
+                    crate::solids::flag_solid_art(&mut shadow);
                     shadows.push(Arc::new(shadow));
                 }
+                crate::solids::flag_solid_art(&mut art);
                 children.push(Arc::new(art));
             } else {
                 let path = &own.shape.path;

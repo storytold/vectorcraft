@@ -2840,11 +2840,25 @@ fn legacy_type_a_tile_cannot_hold_leaves_the_pattern_out() {
     let past_limit = areas(&"1 0 0 1 0 0 0 Tp\nTP\n".repeat(4096));
     let whole = format!("{RED}{}f\n{}", rect_path(0.0, 0.0, 10.0, 10.0), point_type("", "Hi"));
     let unended = whole.strip_suffix("TO\n").unwrap().to_string();
-    for (what, art, kept) in
-        [("one area", areas(""), 1), ("linked", linked, 0), ("past the limit", past_limit, 0), ("whole", whole.clone(), 1), ("unended", unended, 0)]
-    {
+    for (what, art, kept) in [
+        ("one area", areas(""), 1),
+        ("linked", linked, 0),
+        ("past the limit", past_limit, 0),
+        ("whole", whole.clone(), 1),
+        ("one after the other", format!("{whole}{}", point_type("", "Ho")), 1),
+        ("unended before another", format!("{unended}{}", point_type("", "Ho")), 0),
+        ("unended", unended, 0),
+    ] {
         let r = read_ok(&format!("{}{}", operator_tile(&art), layer("")));
         assert_eq!(r.doc.patterns.len(), kept, "{what}");
+    }
+    // A symbol isn't whole without the text object either.
+    let ended = point_type("", "Hi");
+    let cut_off = ended.strip_suffix("TO\n").unwrap();
+    for (what, first, kept) in [("ended", ended.as_str(), 1), ("unended", cut_off, 0)] {
+        let art = format!("{first}{}", point_type("", "Ho"));
+        let r = read_ok(&format!("{}{}", symbols(&symbol("Type", &art, 5)), layer("")));
+        assert_eq!(r.doc.symbols.len(), kept, "{what}");
     }
 }
 
@@ -10820,6 +10834,12 @@ fn one_long_run_of_legacy_type_stops_at_the_allowance() {
     let long = "a".repeat(ALLOWANCE + 10);
     let texts = legacy_texts(&point_type("", &long));
     assert_eq!(texts[0].plain_text().chars().count(), ALLOWANCE);
+    // Type that is cut in a symbol stays in it, with the note.
+    let r = read_ok(&format!("{}{}", symbols(&symbol("Long", &point_type("", &long), 5)), layer("")));
+    let NodeKind::Text(kept) = &r.doc.symbols[0].art.kind else { panic!("type: {:?}", r.doc.symbols[0].art.kind) };
+    assert_eq!(kept.plain_text().chars().count(), ALLOWANCE);
+    assert_eq!(r.warnings, [read::TYPE_CUT]);
+    assert!(crate::is_loss(read::TYPE_CUT), "writing over the file would lose them");
 }
 
 /// The fill and stroke colors of a text object's first run (None: no paint).
@@ -34478,12 +34498,15 @@ fn a_thin_line_beside_filled_lines_keeps_its_own_color() {
     let style = LIVE_STYLE.replace("%_5 0 0 14 0 1 0", "%_7 0 0 14 1 1 1");
     // The recorded outline of the bands doesn't overprint.
     let outlined = customs.replacen("%_1 0 1 0 0 Gf", "%_0 0 0 1 K\n%_0 R\n%_0.25 w\n%_1 1 1 0 0 Gf", 1);
+    let stroked = customs.replacen("%_0 0 0 1 k\n%_1 0 1 0 0 Gf", "%_0 0 0 1 k\n%_1 0 0 0 K\n%_0 R\n%_3 w\n%_1 1 1 0 0 Gf", 1);
     for (customs, color, paint, stroke, overprint) in [
         (customs, "0 0 0 1", "S", None, false),
         (customs, "1 0 0 0", "S", Some(cyan.clone()), false),
         (customs, "0 0 0 1", "N", Some(Paint::None), false),
         (outlined.as_str(), "0 0 0 1", "S", None, true),
         (outlined.as_str(), "1 0 0 0", "S", Some(cyan), true),
+        // A stroke recorded for the marks isn't the one that the line shows.
+        (stroked.as_str(), "0 0 0 1", "S", None, false),
     ] {
         let line = format!("{color} K\n1 w\n{} R\n110 120 m\n150 150 L\n{paint}\n", u8::from(overprint));
         let band_overprint = overprint.then_some(false);

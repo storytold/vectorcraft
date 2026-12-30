@@ -730,6 +730,33 @@ mod tests {
         assert_eq!(Binding { object, port: Port::Center }.resolve(&doc, &symbols), Some((Point::new(100.0, 100.0), Vec2::ZERO)));
     }
 
+    /// A rounded shape that placed art stretches or shears becomes a plain path. Its ports stay on the sides that
+    /// it had, moved with the art.
+    #[test]
+    fn the_ports_of_a_stretched_live_shape_stay_on_its_sides() {
+        let place = Affine::translate((30.0, 20.0)) * Affine::rotate(0.4);
+        let (radii_relative, kinds) = (false, Default::default());
+        for (what, shape) in [
+            ("a rectangle", LiveShape::Rectangle { w: 100.0, h: 60.0, radii: [10.0; 4], kinds, radii_relative, xf: Affine::IDENTITY }),
+            ("a turned rectangle", LiveShape::Rectangle { w: 100.0, h: 60.0, radii: [10.0; 4], kinds, radii_relative, xf: place }),
+            ("a square corner", LiveShape::Rectangle { w: 100.0, h: 60.0, radii: [0.0; 4], kinds, radii_relative, xf: Affine::IDENTITY }),
+            ("a star", LiveShape::Star { r1: 40.0, r2: 20.0, points: 5, xf: place, radii: vec![3.0; 10], kinds: vec![], radii_relative }),
+        ] {
+            for a in [Affine::new([1.0, 0.0, 0.5, 1.0, 0.0, 0.0]), Affine::scale_non_uniform(3.0, 1.0), Affine::translate((5.0, 6.0))] {
+                let mut doc = Document::new(500.0, 500.0);
+                let object = insert_live(&mut doc, shape.clone());
+                let ports = |doc: &Document| {
+                    [Port::Top, Port::Right, Port::Bottom, Port::Left]
+                        .map(|port| Binding { object, port }.resolve(doc, &doc.symbol_boxes()).expect("the shape has ports").0)
+                };
+                let before = ports(&doc);
+                doc.node_mut(object).unwrap().transform(a, crate::Scaling { stretch_corners: true, ..Default::default() });
+                let off: Vec<f64> = ports(&doc).iter().zip(before).map(|(now, was)| now.distance(a * was)).collect();
+                assert!(off[0] < 1e-6 && off[1] < 1e-6 && off[2] < 1e-6 && off[3] < 1e-6, "{what} moved by {a:?}: {off:?}");
+            }
+        }
+    }
+
     #[test]
     fn star_bottom_port_follows_its_local_bounds_when_rotated() {
         let mut doc = Document::new(300.0, 300.0);

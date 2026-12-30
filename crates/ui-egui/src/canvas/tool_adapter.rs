@@ -929,15 +929,16 @@ impl CanvasTool for SessionTool<'_> {
         if let Some(secs) = wait {
             self.ctx.request_repaint_after_secs(secs as f32);
         }
+        // PLAN: assumed the engine's own precise step is dropped (canvas-w25); the canvas's Caps Lock/preference state arrives as `cx.precise()`.
+        let c = if cx.precise() { c.precise() } else { c };
         // A tool with a brush tip shows the tip round the pointer, one cursor with its center marked.
-        if crate::cursors::takes_tip(c, cx.precise())
+        if crate::cursors::takes_tip(c)
             && pointer_shows_tip(&app, &self.ctx)
             && let Some(ring) = app.session.tool_pointer_ring(self.view)
         {
             return crate::cursors::tip_cursor(c, ring, cx, &space.view);
         }
-        // PLAN: assumed the engine's own precise step is dropped (canvas-w25); the canvas's Caps Lock/preference state arrives as `cx.precise()`.
-        tool_cursor(if cx.precise() { c.precise() } else { c })
+        tool_cursor(c)
     }
 
     fn takes_every_move(&self) -> bool {
@@ -1714,7 +1715,7 @@ fn pointer_shows_tip(app: &VectorcraftApp, ctx: &egui::Context) -> bool {
 /// ([`pointer_shows_tip`]).
 fn tip_on_canvas(app: &mut VectorcraftApp, view: ViewInfo, at: Point) -> Vec<vectorcraft_tools::Overlay> {
     let precise = app.precise_cursors();
-    if !app.canvas.hover_cursor.is_some_and(|(.., c)| crate::cursors::takes_tip(c, precise)) {
+    if !app.canvas.hover_cursor.is_some_and(|(.., c)| crate::cursors::takes_tip(if precise { c.precise() } else { c })) {
         return vec![];
     }
     app.session.tool_pointer_ring(view).map_or_else(Vec::new, |ring| ring.overlays(at))

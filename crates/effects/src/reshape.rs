@@ -1007,23 +1007,26 @@ impl<'a> InstanceEffectTransfer<'a> {
         Some(false)
     }
 
-    /// The names of the symbols whose instances are in the art of the symbol named `name`. `None` once `reserve`
-    /// refuses.
+    /// The names of the symbols whose instances the art of the symbol named `name` shows, those of the inline
+    /// graphics in the lines of its type included ([`laid_out_symbols`]). Hidden members of groups and layers
+    /// show none. `None` once `reserve` refuses.
     fn symbols_shown_in(&self, name: &str, reserve: ReserveArtwork<'_>) -> Option<Vec<String>> {
-        use std::ops::ControlFlow::{Break, Continue};
-
         let mut names = vec![];
-        let Some(definition) = self.symbols.symbol(name) else { return Some(names) };
-        let walked = definition.art.try_walk(&mut |node| {
+        let mut pending: Vec<&Node> = self.symbols.symbol(name).map(|definition| &*definition.art).into_iter().collect();
+        while let Some(node) = pending.pop() {
             if !reserve(0) {
-                return Break(());
+                return None;
             }
-            if let NodeKind::SymbolInstance { symbol, .. } = &node.kind {
-                names.push(symbol.clone());
+            match &node.kind {
+                NodeKind::SymbolInstance { symbol, .. } => names.push(symbol.clone()),
+                NodeKind::Text(t) => names.extend(laid_out_symbols(self.symbols.document(), t).map(str::to_owned)),
+                _ => {}
             }
-            Continue(())
-        });
-        walked.is_continue().then_some(names)
+            // The steps of a blend can show a hidden key.
+            let skips_hidden = matches!(node.kind, NodeKind::Group { .. } | NodeKind::Layer { .. });
+            pending.extend(node.children().into_iter().flatten().rev().filter(|c| c.visible || !skips_hidden).map(|c| &**c));
+        }
+        Some(names)
     }
 
     fn print_transfer<'b>(&'b self, reserve: ReserveArtwork<'b>, outline: PrintOutliner<'b>) -> RowTransfer<'b> {
@@ -3721,6 +3724,16 @@ pub(crate) fn set_inline_counts(counts: InlineCounts) {
     INLINES_DROPPED.set(counts.1);
     INSTANCES_PAST_DEPTH.set(counts.2);
     MEASURED_INLINES.set(counts.3);
+}
+
+/// The symbols of the inline graphics that type `t` of `doc` has in its lines, those without a size included, as
+/// a graphic of a symbol in its own art is. One in the text that does not fit its frame is not drawn.
+pub(crate) fn laid_out_symbols<'t>(doc: &Document, t: &'t TextObject) -> impl Iterator<Item = &'t str> + use<'t> {
+    let holds_any = t.runs.iter().any(|run| run.inline.is_some());
+    let layout = holds_any.then(|| vectorcraft_text::layout(vectorcraft_text::FontDb::global(), &doc.inline_resolved(t)));
+    let in_lines: HashSet<usize> = layout.into_iter().flat_map(|layout| layout.glyphs).map(|glyph| glyph.run).collect();
+    let runs = t.runs.iter().enumerate().filter(move |(i, _)| in_lines.contains(i));
+    runs.filter_map(|(_, run)| run.inline.as_ref()).map(|art| art.symbol.as_str())
 }
 
 /// At the depth limit, only graphics that would have been placed count as dropped.
@@ -7385,7 +7398,7 @@ pub fn keep_pieces_told(n: &mut Node) {
 /// room of one. Where Pathfinder combines art that is still to be made, the room is at least the copy limit
 /// ([`crate::distort::max_copy_objects`]). `doc` has the symbols of the art.
 fn effect_work_room(doc: Option<&Document>, n: &Node, finished: usize) -> usize {
-    let mut counted = EffectStages { doc, symbols: HashMap::new(), depth: 0, symbol_depth: 0, rows: 0 };
+    let mut counted = EffectStages { doc, symbols: HashMap::new(), depth: 0, cut: false, symbol_depth: 0, rows: 0 };
     let stages = counted.of(n);
     if stages == usize::MAX {
         return crate::distort::max_copy_objects().max(stage_room(1, finished, counted.rows));
@@ -7402,11 +7415,14 @@ fn stage_room(stages: usize, finished: usize, rows: usize) -> usize {
 /// Counts the stages that one after another make art of the same part of an object, and the fills and strokes.
 struct EffectStages<'a> {
     doc: Option<&'a Document>,
-    /// The stages in the art of the symbols counted so far, by name. A symbol whose art is being counted has
-    /// none, so one that holds itself ends.
-    symbols: HashMap<&'a str, usize>,
+    /// The stages in the art of the symbols counted so far, by name, each with the least [`Self::depth`] that
+    /// they hold for: 0, or the one that they were counted at when the limit on nested art left some out. A
+    /// symbol whose art is being counted has none, so one that holds itself ends.
+    symbols: HashMap<&'a str, (usize, usize)>,
     /// How many objects are around the one being counted.
     depth: usize,
+    /// Whether the limit on nested art left some out.
+    cut: bool,
     /// How many symbols the object being counted is in.
     symbol_depth: usize,
     /// The fills and strokes of the objects counted so far. Those of a symbol count once.
@@ -7424,6 +7440,7 @@ impl EffectStages<'_> {
     /// Pathfinder combines art that is still to be made.
     fn of(&mut self, n: &Node) -> usize {
         if self.depth >= vectorcraft_doc::depth::MAX_DRAWN_DEPTH {
+            self.cut = true;
             return 0;
         }
         self.depth += 1;
@@ -7457,15 +7474,20 @@ impl EffectStages<'_> {
 
     /// The stages in the art of the symbol named `name`.
     fn of_symbol(&mut self, name: &str) -> usize {
-        if let Some(&stages) = self.symbols.get(name) {
+        if let Some(&(stages, depth)) = self.symbols.get(name)
+            && self.depth >= depth
+        {
+            self.cut |= depth > 0;
             return stages;
         }
         let Some(symbol) = self.doc.and_then(|doc| doc.symbol(name)) else { return 0 };
-        self.symbols.insert(&symbol.name, 0);
+        self.symbols.insert(&symbol.name, (0, 0));
         self.symbol_depth += 1;
+        let cut_before = std::mem::replace(&mut self.cut, false);
         let stages = self.of(&symbol.art);
         self.symbol_depth -= 1;
-        self.symbols.insert(&symbol.name, stages);
+        self.symbols.insert(&symbol.name, (stages, if self.cut { self.depth } else { 0 }));
+        self.cut |= cut_before;
         stages
     }
 }
@@ -7944,7 +7966,8 @@ pub fn framed_group_copies(group: &Node, frames: MarkedFrames) -> usize {
     let mut art = group.clone();
     carry_frame_marks(&mut art, frames);
     let own = art.count_with_masks() as u64;
-    usize::try_from(copied_art_nodes(group, &art, own).saturating_sub(own)).unwrap_or(usize::MAX)
+    // The count adds the group around the copies itself, so it takes what is in the group.
+    usize::try_from(copied_art_nodes(group, &art, own.saturating_sub(1)).saturating_sub(own)).unwrap_or(usize::MAX)
 }
 
 /// The art that the effects of `group`, that of [`framed_type_group`], make with its frame as `frames` says,
@@ -18621,6 +18644,13 @@ mod row_effect_transfer_tests {
             assert_eq!(room, 10 * (2 * stages + 1), "{what}");
         }
 
+        // The art of a symbol that is nested too deep in one place counts whole in another, in either order.
+        let deep = (3..vectorcraft_doc::depth::MAX_DRAWN_DEPTH).fold(instance(8), |n, _| Node::group(NodeId(5), vec![Arc::new(n)]));
+        for order in [[deep.clone(), instance(9)], [instance(9), deep]] {
+            let both = Node::group(NodeId(6), order.map(Arc::new).to_vec());
+            assert_eq!(effect_work_room(Some(&doc), &both, 10), 10 * (2 * 3 + 1));
+        }
+
         // An instance passes the effects of a fill without paint on to its art. The art of the symbol has
         // no fills or strokes.
         let mut filled = instance(8);
@@ -18672,7 +18702,8 @@ mod row_effect_transfer_tests {
     }
 
     /// The copies that a Transform effect makes of type with a marked frame are counted before they are made:
-    /// at least those made, and none without copies.
+    /// the art of each once with the group around it, so that copies that just fit are not refused, and none
+    /// without copies.
     #[test]
     fn the_copies_of_marked_type_are_counted_before_they_are_made() {
         let square = |id| {
@@ -18680,7 +18711,8 @@ mod row_effect_transfer_tests {
             let black = vectorcraft_doc::color::Paint::solid(vectorcraft_doc::color::Color::BLACK);
             Arc::new(Node::path(NodeId(id), path, Appearance::basic(black, vectorcraft_doc::color::Paint::None, 0.0)))
         };
-        for (what, frames) in [("a frame", MarkedFrames::Members), ("carried marks", MarkedFrames::Carried)] {
+        // Carried marks are two objects more in each copy.
+        for (what, frames, each) in [("a frame", MarkedFrames::Members, 5), ("carried marks", MarkedFrames::Carried, 7)] {
             // The objects counted for the copies, and all objects of the art.
             let art = |copies: usize| {
                 let mut group = framed_type_group(None, &crop_marked_type("H"), frames).expect("only Crop Marks draw the frame");
@@ -18688,12 +18720,15 @@ mod row_effect_transfer_tests {
                 group.children_mut().unwrap()[1] = Arc::new(Node::group(NodeId(20), vec![square(21), square(22)]));
                 let params = serde_json::json!({"moveH": 5, "copies": copies});
                 group.appearance.effects.push(Effect { id: "distort.transform".into(), params, visible: true });
+                assert_eq!(group.count_with_masks(), 5, "{what}: the group, the frame, and two characters in a group");
                 (framed_group_copies(&group, frames), framed_group_art(None, group, frames).count_with_masks())
             };
             let ((none, plain), (counted, copied)) = (art(0), art(5));
             assert_eq!(none, 0, "{what}: no copies are asked for");
             let added = copied - plain;
             assert!((15..=counted).contains(&added), "{what}: each copy has at least three objects, {added} added, {counted} counted");
+            // Five copies, and the group around all of them.
+            assert_eq!(counted, 5 * each + 1, "{what}");
         }
     }
 

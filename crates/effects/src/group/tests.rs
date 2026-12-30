@@ -652,6 +652,26 @@ fn a_stroked_type_frame_hides_nothing_under_trim_and_merge() {
     }
 }
 
+/// An inline graphic that does not fit in the frame of its type is not placed, so its anchors take none of the
+/// steps for 3D geometry.
+#[test]
+fn an_overset_inline_graphic_counts_no_anchors() {
+    if skip_without_craft_fonts() {
+        return;
+    }
+    let doc = doc_with_symbols(vec![("s", square_at_100())]);
+    let counted = |side: f64| {
+        let mut t = TextObject::point(Point::ZERO, "", CharStyle { size: 40.0, ..CharStyle::default() });
+        t.runs = vec![vectorcraft_doc::text::TextRun::inline(vectorcraft_doc::text::InlineArt::new("s"), CharStyle::default())];
+        t.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, side, side)) };
+        let before = vectorcraft_three_d::geometry_work();
+        assert!(spend_inline_anchors(Some(&doc), &Node::new(NodeId(2), NodeKind::Text(Box::new(t)))));
+        vectorcraft_three_d::geometry_work() - before
+    };
+    assert_eq!(counted(2.0), 0, "a frame that does not hold it");
+    assert!(counted(500.0) > 0, "a frame that holds it");
+}
+
 /// Point type "HI" at 60 pt inside the square of [`square_and`], each letter a run in its own paint.
 fn type_hi(h: Paint, i: Paint) -> Node {
     let style = |fill: Paint| CharStyle { size: 60.0, fill, stroke: Paint::None, ..CharStyle::default() };
@@ -3107,6 +3127,21 @@ fn drawn_group(doc: &Document, members: Vec<Node>, e: Effect) -> Node {
     evaluate_container(Some(doc), &with_effect(Node::group(NodeId(10), members.into_iter().map(Arc::new).collect()), e)).unwrap()
 }
 
+/// Art that is drawn only to measure where marks go takes no members from the drawing around it, also when
+/// that has little room left.
+#[test]
+fn measuring_for_marks_leaves_the_members_of_the_drawing() {
+    let _frame = DrawnFrame::enter().unwrap();
+    let running = (DRAWN.get().0, crate::SYMBOL_ART_MAX_NODES - 1);
+    DRAWN.set(running);
+    let moved = |_: usize| Arc::new(with_effect(square_at_100(), offset_10()));
+    let mut group = Node::group(NodeId(10), (0..3).map(moved).collect());
+    crate::marks::outside_copy_room(|| members_as_drawn(None, &mut group));
+    let widths = group.children().unwrap().iter().map(|c| c.geometric_bounds().unwrap().width()).collect::<Vec<_>>();
+    assert_eq!(widths, [120.0; 3], "all of them are drawn for the measurement");
+    assert_eq!(DRAWN.get(), running);
+}
+
 /// The box of each path under `n` in document order, and how many symbol instances and geometry
 /// effects are under it.
 fn paths_and_rest(n: &Node) -> (Vec<Rect>, usize, usize) {
@@ -3219,7 +3254,7 @@ fn a_plain_symbol_instance_that_cannot_be_drawn_stays_under_a_groups_offset() {
 /// Under an effect that reshapes paths, a symbol instance stays when its symbol shows itself, in its own
 /// art, through another symbol, in an opacity mask or in a line of type. An instance of a symbol that only
 /// shows such a symbol is drawn, with the instance in it left, and so is one of a symbol that holds itself
-/// hidden, or in a disabled mask that is not linked. Inside a drawing, which keeps what it finds, the
+/// hidden, in a disabled mask that is not linked, or in type past the end of its frame. Inside a drawing, which keeps what it finds, the
 /// answers are the same in any order.
 #[test]
 fn a_plain_instance_of_a_symbol_that_shows_itself_stays_under_a_groups_offset() {
@@ -3230,8 +3265,15 @@ fn a_plain_instance_of_a_symbol_that_shows_itself_stays_under_a_groups_offset() 
         }
         masked
     };
-    let mut text = TextObject::point(Point::ZERO, "", CharStyle::default());
-    text.runs = vec![vectorcraft_doc::text::TextRun::inline(vectorcraft_doc::text::InlineArt::new("typed"), CharStyle::default())];
+    // Type at a point, or in a frame that ends before its graphic.
+    let typed = |symbol: &str, overset: bool| {
+        let mut text = TextObject::point(Point::ZERO, if overset { "\n\n\n\n" } else { "" }, CharStyle::default());
+        if overset {
+            text.kind = vectorcraft_doc::TextKind::Area { frame: shapes::rectangle(Rect::new(0.0, 0.0, 30.0, 30.0)) };
+        }
+        text.runs.push(vectorcraft_doc::text::TextRun::inline(vectorcraft_doc::text::InlineArt::new(symbol), CharStyle::default()));
+        Node::new(NodeId(8), NodeKind::Text(Box::new(text)))
+    };
     let doc = doc_with_symbols(vec![
         ("itself", holding(vec![square_at_100(), instance_of(7, "itself")])),
         ("first", holding(vec![square_at_100(), instance_of(7, "second")])),
@@ -3240,7 +3282,8 @@ fn a_plain_instance_of_a_symbol_that_shows_itself_stays_under_a_groups_offset() 
         ("unlinked", holding(vec![masked_by(square_at_100(), instance_of(7, "unlinked"), false)])),
         ("disabled", holding(vec![disabled(masked_by(square_at_100(), instance_of(7, "disabled"), true))])),
         ("undrawn", holding(vec![disabled(masked_by(square_at_100(), instance_of(7, "undrawn"), false))])),
-        ("typed", holding(vec![square_at_100(), Node::new(NodeId(8), NodeKind::Text(Box::new(text)))])),
+        ("typed", holding(vec![square_at_100(), typed("typed", false)])),
+        ("overset", holding(vec![square_at_100(), typed("overset", true)])),
         ("around", holding(vec![square_at_100(), instance_of(7, "itself")])),
         ("twice", holding(vec![instance_of(7, "s"), instance_of(8, "s")])),
         ("hidden", holding(vec![square_at_100(), Node { visible: false, ..instance_of(7, "hidden") }])),
@@ -3255,12 +3298,18 @@ fn a_plain_instance_of_a_symbol_that_shows_itself_stays_under_a_groups_offset() 
         ("disabled", true),
         ("undrawn", false),
         ("typed", true),
+        ("overset", false),
         ("around", false),
         ("twice", false),
         ("hidden", false),
     ];
     let found = |(name, _): (&'static str, bool)| (name, symbol_shows_itself(&doc, doc.symbols.iter().find(|s| s.name == name).unwrap()));
     assert_eq!(itself.map(found), itself);
+    // The transfer of effects to the art of an instance finds a cycle through type too, and none that is not drawn.
+    let boxes = doc.symbol_boxes();
+    let transfer = crate::InstanceEffectTransfer::new(&boxes);
+    let cyclic = ["itself", "typed", "twice", "overset", "hidden"].map(|name| transfer.shows_a_symbol_in_itself(name, &|_| true));
+    assert_eq!(cyclic, [Some(true), Some(true), Some(false), Some(false), Some(false)]);
     let mut backward = itself;
     backward.reverse();
     for order in [itself, backward] {
@@ -10385,8 +10434,42 @@ fn a_clip_group_with_stroked_type_keeps_its_fill_in_a_solid() {
 
     let art = evaluate_for_solid(None, &clip).unwrap();
     let inner = crate::reshape::painted_clip_inner(&art).expect("the stroke is art beside the clip");
-    let painted: Vec<_> = inner.appearance.items.iter().map(|i| i.paint().clone()).filter(|p| !p.is_none()).collect();
-    assert_eq!((painted, art.appearance.items.len()), (vec![Paint::solid(Color::WHITE)], 0));
+    let painted: Vec<_> = inner.appearance.items.iter().map(|i| (i.is_fill(), i.paint().clone())).filter(|(_, p)| !p.is_none()).collect();
+    assert_eq!((painted, art.appearance.items.len()), (vec![(true, Paint::solid(Color::WHITE))], 0));
+}
+
+/// For a 3D effect around it, each copy that a Transform effect makes of a group with a shadow has the
+/// placed gradient of the group at its own place, also after an effect that runs on the copies.
+#[test]
+fn the_copies_of_a_group_in_a_solid_carry_their_own_placed_gradients() {
+    use vectorcraft_color::GradientGeom;
+    let stops = vec![GradientStop::new(0.0, Color::rgb(1.0, 0.0, 0.0)), GradientStop::new(1.0, Color::rgb(0.0, 0.0, 1.0))];
+    let ramp = GradientPaint::new(Gradient::new(GradientKind::Linear, stops));
+    let geom = GradientGeom { start: (100.0, 120.0).into(), end: (140.0, 120.0).into(), aspect: 1.0, focal: None };
+    let paint = Paint::Gradient(Box::new(GradientPaint { geom: Some(geom), ..ramp }));
+    let starts = |later: Option<Effect>| {
+        let mut group = Node::group(NodeId(5), vec![Arc::new(square_at_100())]);
+        group.appearance = Appearance::basic(paint.clone(), Paint::None, 0.0).into();
+        group.appearance.effects = vec![
+            effect("path.offsetPath", serde_json::json!({"offset": 2})),
+            effect("stylize.dropShadow", serde_json::json!({})),
+            effect("distort.transform", serde_json::json!({"moveH": 200, "copies": 2})),
+        ];
+        group.appearance.effects.extend(later);
+        let _solid = SolidShapes::enter();
+        let art = evaluate_for_solid(None, &group).unwrap();
+        let mut starts = vec![];
+        for copy in art.children().unwrap() {
+            assert_eq!(copy.appearance.items.len(), 2, "the fill and stroke of the group");
+            let Paint::Gradient(g) = copy.appearance.fill_paint() else { panic!("a gradient fill") };
+            starts.push(g.geom.unwrap().start.x.round());
+        }
+        starts.sort_by(f64::total_cmp);
+        starts
+    };
+    assert_eq!(starts(None), [100.0, 300.0, 500.0]);
+    let moved = effect("distort.transform", serde_json::json!({"moveH": 30}));
+    assert_eq!(starts(Some(moved)), [130.0, 330.0, 530.0]);
 }
 
 /// A clip group whose clipping type has a stroke becomes a plain group of the clip and the stroke

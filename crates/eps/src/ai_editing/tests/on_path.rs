@@ -114,6 +114,25 @@ fn objects_on_path_groups_are_read_back_live() {
     }
 }
 
+/// A key path with an inside stroke keeps both its art style and its attachment record.
+#[test]
+fn an_objects_on_path_group_keeps_its_key_paths_inside_stroke() {
+    use vectorcraft_doc::StrokeAlign;
+    let mut doc = Document::new(200.0, 200.0);
+    let mut path = spine(&mut doc, ring());
+    path.appearance.stroke_mut().unwrap().align = StrokeAlign::Inside;
+    let members = tags(&mut doc);
+    let g = attached(&mut doc, path, members, CENTER, 0.0);
+    let doc = holding(doc, g);
+    let out = export_ai_editing(&doc, &opts()).unwrap();
+    assert!(!out.warnings.iter().any(|w| w == writer::ON_PATH || w == writer::STROKES), "{:?}", out.warnings);
+    let back = crate::ai_alone(&out.program).unwrap().0;
+    let g = first(&back);
+    let rec = record(g).expect("the attachment record");
+    assert_eq!(rec.members.len(), 3);
+    assert_eq!(child(g, rec.path).appearance.stroke().unwrap().align, StrokeAlign::Inside);
+}
+
 /// A group with a Drop Shadow along the path that fits the object limit only without its art style is
 /// written without it and keeps its place on the path.
 #[test]
@@ -404,7 +423,11 @@ fn objects_on_path_groups_without_a_form_are_written_plain_with_a_warning() {
         ("an object in a frame of almost no area", |_, g| options(g, |o| o.members[1].frame *= Affine::scale_non_uniform(1e-13, 1.0))),
         ("a child the record doesn't list", |_, g| options(g, |o| o.members.truncate(2))),
         ("an object listed twice", |_, g| options(g, |o| o.members[1] = o.members[0])),
-        ("a stroke inside the path", |_, g| path(g).appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Inside),
+        ("a stroke inside the path", |_, g| {
+            path(g).appearance.stroke_mut().unwrap().align = vectorcraft_doc::StrokeAlign::Inside;
+            // Written without an art style, which would keep the stroke on the path.
+            path(g).knockout_shape = true;
+        }),
         ("two strokes on the path", |_, g| {
             path(g).appearance.items.push(AppearanceItem::Stroke(StrokeLayer { opacity: 0.5, ..StrokeLayer::new(solid(LEAF), 4.0) }));
             // Written without an art style, which would hold both on one path.

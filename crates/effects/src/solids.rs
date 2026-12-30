@@ -3296,12 +3296,16 @@ fn solid_art_from_source(doc: Option<&Document>, n: &Node, build: Build, warning
                 let (shadow, surfaces) = art_for(doc, n, &item.effects()[index..], &[shape], build, true, warning)?;
                 let later: Vec<Effect> = item.effects().iter().skip(index + 1).filter(|e| !is_three_d(&e.id)).cloned().collect();
                 let with_later = |mut art: Arc<Node>| {
-                    Arc::make_mut(&mut art).appearance.effects = later.clone();
+                    let surface = Arc::make_mut(&mut art);
+                    surface.appearance.effects = later.clone();
+                    flag_solid_art(surface);
                     art
                 };
                 // A shadow keeps its own blur (the light's Softness) below the later effects.
                 shadows.extend(shadow.into_iter().map(|mut art| {
-                    Arc::make_mut(&mut art).appearance.effects.extend(later.iter().cloned());
+                    let shadow = Arc::make_mut(&mut art);
+                    shadow.appearance.effects.extend(later.iter().cloned());
+                    flag_solid_art(shadow);
                     art
                 }));
                 children.extend(surfaces.into_iter().map(with_later));
@@ -3321,10 +3325,11 @@ fn solid_art_from_source(doc: Option<&Document>, n: &Node, build: Build, warning
     Some(art)
 }
 
-/// Flag `art`, the group of what the 3D effects of an object draw, when the object has the id 0
-/// ([`vectorcraft_doc::NodeExtras::solid_art`]), for [`crate::reshape::ArtOf::group`].
+/// Flag `art`, the group of what the 3D effects of an object draw or the group of one surface or shadow in it,
+/// when the object has the id 0 ([`vectorcraft_doc::NodeExtras::solid_art`]), for
+/// [`crate::reshape::ArtOf::group`]. A surface that is no group stays as it is.
 pub(crate) fn flag_solid_art(art: &mut Node) {
-    if art.id == NodeId(0) {
+    if art.id == NodeId(0) && matches!(art.kind, NodeKind::Group { .. }) {
         art.extras_mut().solid_art = true;
     }
 }

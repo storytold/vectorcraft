@@ -3138,6 +3138,13 @@ fn live_images_group(out: &mut Document, n: &Node, report: &mut FlattenReport) -
     if report.reshaping || !(moves_live_images(n) || reshaped()) || stays_live(out, n, report) {
         return None;
     }
+    // At 0% opacity it paints nothing and, outside knockout groups, hides nothing: its images would take the
+    // work that those of visible objects need. The art of a symbol can be drawn in a knockout group.
+    if n.opacity <= 0.0 && !report.knocked_out && !report.defining && moves_live_images(n) {
+        let mut clear = n.clone();
+        strip_member_images(&mut clear, report.which);
+        return Some((clear, true));
+    }
     let Some(mut group) = reserve_live_images_group(out, n, report) else {
         report.record_staging_fallback(n);
         return None;

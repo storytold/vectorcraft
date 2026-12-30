@@ -69,6 +69,26 @@ fn cancelling_output_choices_preserves_custom_ppi_and_the_diagnostic_report() {
     assert_eq!(panel.app().session.active().unwrap().history.undo.len(), undo);
 }
 
+/// The print report of a document never set up is made again when the paper it takes from the session changes, which
+/// leaves the document's revision as it is.
+#[test]
+fn the_print_report_follows_the_paper_of_a_first_print() {
+    let mut app = VectorcraftApp::new(Session::new(), Default::default());
+    app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+    app.ui.preflight_panel.options.output = 1;
+    let mut panel = Panel::new(app, show);
+    let paper = |panel: &mut Panel| {
+        panel.frame();
+        let app = panel.app();
+        app.ui.preflight_panel.cache.key.unwrap().7.map(|(media, ..)| media)
+    };
+    assert_eq!(paper(&mut panel), Some(vectorcraft_pdf::Media::Letter));
+    panel.app().session.use_print_region(&craft::i18n::Region::from_tag("de-DE"));
+    assert_eq!(paper(&mut panel), Some(vectorcraft_pdf::Media::A4));
+    panel.app().run("print.setup", json!({"settings": {"media": "legal"}})).unwrap();
+    assert_eq!(paper(&mut panel), None, "the document's own setup, which its revision covers");
+}
+
 #[test]
 fn print_scope_toggle_rechecks_the_saved_ignore_artboards_mode() {
     let mut app = VectorcraftApp::new(Session::new(), Default::default());

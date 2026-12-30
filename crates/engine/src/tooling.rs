@@ -181,9 +181,6 @@ pub struct ViewInfo {
     /// The ticks of the rulers while they do not count the General unit from the ruler origin (View →
     /// Rulers → Show Video Rulers): a ruler guide dragged with Shift lands on them.
     pub ruler_ticks: Option<vectorcraft_tools::RulerTicks>,
-    /// Precise cursors in this call: the canvas's `CanvasSpace::precise`, the preference toggled by
-    /// Caps Lock. The one source for the tools' crosshair and for hiding the brush tip.
-    pub precise: bool,
     /// The theme's standard handle side (screen points, `size.handle.md`) the canvas draws the
     /// bounding box's handles from ([`vectorcraft_tools::box_handle_side`]); without a window,
     /// [`vectorcraft_tools::DEFAULT_THEME_HANDLE_SIDE`].
@@ -211,7 +208,6 @@ impl Default for ViewInfo {
             screen: None,
             artboard: 0,
             ruler_ticks: None,
-            precise: false,
             theme_handle_side: vectorcraft_tools::DEFAULT_THEME_HANDLE_SIDE,
         }
     }
@@ -1274,7 +1270,6 @@ impl Session {
             screen: view.screen,
             plane_widget: self.prefs.perspective_widget.show.then_some(self.prefs.perspective_widget.position),
             plane_targets: self.prefs.perspective_widget.targets(),
-            precise_cursors: view.precise,
             global_edit: st.global_edit.as_ref().map_or(&[], |g| g.members.as_slice()),
             interaction_doc: st.interaction.as_ref().map(|it| &*it.doc),
             interaction_base: st.interaction.as_ref().map(|it| (&*it.selection, it.revision)),

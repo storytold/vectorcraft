@@ -410,6 +410,32 @@ fn a_blend_whose_3d_effect_builds_nothing_keeps_its_knockout_group() {
     assert!(off <= 10, "object.expand changes the drawing by {off}");
 }
 
+/// A Transform beside the 3D effect that builds nothing reshapes the blend: its steps are then drawn without
+/// a knockout, and the groups that Expand and Release make of it have Knockout Group Off.
+#[test]
+fn a_reshaped_blend_whose_3d_effect_builds_nothing_turns_its_knockout_group_off() {
+    for setting in [Knockout::On, Knockout::Off] {
+        for command in ["object.blend.expand", "object.blend.release"] {
+            let (mut s, id) = blend_without_solids();
+            s.edit("Move", |d, _| {
+                let blend = d.node_mut(id).unwrap();
+                blend.knockout = setting;
+                blend.appearance.effects.insert(0, vectorcraft_render::effects::new_effect("distort.transform", &json!({"moveV": 8})).unwrap());
+                Ok(())
+            })
+            .unwrap();
+            let before = render(&s);
+            s.execute(command, &json!({})).unwrap();
+            assert_eq!(node(&s, id).knockout, Knockout::Off, "{command} with {setting:?}");
+            // Release leaves the keys without the step between them.
+            if command == "object.blend.expand" {
+                let off = apart(&before, &render(&s));
+                assert!(off <= 2, "{command} with {setting:?} changes the drawing by {off}");
+            }
+        }
+    }
+}
+
 /// A live object without a 3D effect, or with a hidden one, keeps a neutral or Off Knockout Group
 /// through Expand outside a knockout group. On stays On for a blend and becomes Off for an envelope
 /// or a repeat.

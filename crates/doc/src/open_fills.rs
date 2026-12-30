@@ -45,6 +45,7 @@ use vectorcraft_color::Paint;
 
 use crate::coverage::draws_color;
 use crate::node::Looked;
+use crate::symbol_variants::VariantLookup;
 use crate::{Appearance, AppearanceItem, Document, Effect, FillLayer, Node, NodeId, NodeKind};
 
 /// The geometry effect that keeps the closed subpaths of the art a fill paints. It exists only in
@@ -451,9 +452,9 @@ struct Asked {
 
 impl Asked {
     /// Does the operation still act as it did, given the art of `doc`? The object is searched again
-    /// only when some of that art is other art now.
-    fn holds(&mut self, doc: &Document) -> bool {
-        if self.looked.iter().all(|art| art.is_current(doc)) {
+    /// only when some of that art is other art now. `variants` looks up the symbols of `doc`.
+    fn holds(&mut self, doc: &Document, variants: &VariantLookup) -> bool {
+        if self.looked.iter().all(|art| art.is_current(doc, variants)) {
             return true;
         }
         let Some(n) = self.of.upgrade() else { return false };
@@ -480,6 +481,8 @@ struct Kept {
     prune_at: usize,
     /// What the objects looked at so far in this call add to [`Entry::asked`].
     asked: Vec<Asked>,
+    /// The symbols of the document, looked up once for all the entries of this call.
+    variants: VariantLookup,
 }
 
 /// The least weight at which entries of dropped objects are let go.
@@ -509,6 +512,7 @@ impl Kept {
     fn of(doc: &Document) -> MutexGuard<'_, Self> {
         let mut kept = doc.open_fill_cache.0.lock().unwrap_or_else(PoisonError::into_inner);
         kept.asked.clear();
+        kept.variants = VariantLookup::default();
         kept
     }
 
@@ -516,7 +520,7 @@ impl Kept {
     fn shared(&mut self, doc: &Document, n: &Arc<Node>, at: Within) -> Option<Arc<Node>> {
         let key = (Arc::as_ptr(n) as usize, at);
         if let Some(entry) = self.made.get_mut(&key)
-            && entry.asked.iter_mut().all(|asked| asked.holds(doc))
+            && entry.asked.iter_mut().all(|asked| asked.holds(doc, &self.variants))
         {
             self.asked.extend_from_slice(&entry.asked);
             return entry.made.clone();
@@ -1905,6 +1909,50 @@ mod tests {
         }
     }
 
+    /// The paints that an instance gives a compound shape in its symbol decide whether that shape is built from
+    /// the area of its members, which leaves an image out, or as a group.
+    #[test]
+    fn the_paints_of_an_instance_decide_whether_an_image_leaves_no_faces() {
+        let shape = |look: Appearance| {
+            let mut shape = Node::group(NodeId(30), vec![Arc::new(path(31, &[true], filled())), Arc::new(picture(32))]);
+            shape.extras_mut().compound_shape = true;
+            shape.appearance = look.into();
+            shape
+        };
+        let d = with_symbols(doc(vec![]), vec![("Bare", shape(Appearance::default())), ("Painted", shape(filled()))]);
+        let painted_by = |symbol: &str, fill: Paint| {
+            let mut n = instance(20, symbol, Affine::IDENTITY);
+            n.extras_mut().symbol_overrides = vec![crate::SymbolOverride { fill: Some(fill), ..Default::default() }];
+            n
+        };
+        for (what, member, joined) in [
+            ("no paint", instance(20, "Bare", Affine::IDENTITY), false),
+            ("a paint of the instance", painted_by("Bare", red()), true),
+            ("a paint", instance(20, "Painted", Affine::IDENTITY), true),
+            ("a paint that the instance takes away", painted_by("Painted", Paint::None), false),
+        ] {
+            assert_eq!(open_member_keeps(&d, &solid_blend(member)), joined, "{what}");
+        }
+    }
+
+    /// The boundary of a Repeater only clips the copies, so an image there leaves the faces of the copies to
+    /// join. One that is repeated does not.
+    #[test]
+    fn an_image_as_the_boundary_of_a_repeater_is_not_drawn() {
+        let repeat = |member: Node, boundary: Node| {
+            Node::new(NodeId(20), NodeKind::Repeat(crate::RepeatSpec::repeater(vec![Arc::new(member)], Arc::new(boundary))))
+        };
+        let square = || path(21, &[true], filled());
+        let d = doc(vec![]);
+        for (what, member, joined) in [
+            ("an image as the boundary", repeat(square(), picture(22)), true),
+            ("an image that is repeated", repeat(picture(21), path(22, &[true], filled())), false),
+            ("no image", repeat(square(), path(22, &[true], filled())), true),
+        ] {
+            assert_eq!(open_member_keeps(&d, &solid_blend(member)), joined, "{what}");
+        }
+    }
+
     /// The 3D effect refuses art with an instance of a symbol that the document does not have, so the open
     /// path loses its fill. A hidden instance is no part of that art. A painted compound shape is built from
     /// the area of its members, for which only the symbols of its own instances have to be there. One
@@ -1987,6 +2035,30 @@ mod tests {
             let blend = &drawn.layers[0].children().unwrap()[0].children().unwrap()[0];
             assert_eq!(keeps_fill(&blend.children().unwrap()[1]), joined, "{what}");
             assert!(Arc::ptr_eq(&group, &d.layers[0].children().unwrap()[0]), "{what}: the object is unchanged");
+        }
+    }
+
+    /// An area of a Template takes an unnamed instance of a variant by the name of the variant's symbol. Making a
+    /// symbol a variant, or no longer one, changes what the unchanged live object draws, though no art changed.
+    #[test]
+    fn a_symbol_made_a_variant_changes_the_fills_of_the_template_that_draws_it() {
+        use crate::repeater::RepeaterGeometry;
+        use crate::repeater_template::{RepeaterTemplate, TemplateArea};
+        use crate::{RepeatKind, RepeatSpec, SymbolVariant};
+        let mut repeat = RepeatSpec::repeater(vec![Arc::new(instance(21, "Photo", Affine::IDENTITY))], Arc::new(path(22, &[true], filled())));
+        let RepeatKind::Repeater(grid) = &mut repeat.kind else { panic!("a Repeater") };
+        grid.geometry = RepeaterGeometry::Template;
+        let bounds = craft_geom::Rect::new(0.0, 0.0, 20.0, 20.0);
+        grid.template = RepeaterTemplate::new(vec![TemplateArea { name: "Tile".into(), bounds }]).map(Box::new);
+        let blend = solid_blend(Node::new(NodeId(20), NodeKind::Repeat(repeat)));
+        let layer = doc(vec![Node::group(NodeId(9), vec![Arc::new(blend)])]);
+        let mut d = with_symbols(layer, vec![("Tile", path(30, &[true], filled())), ("Photo", picture(31))]);
+        let variant = SymbolVariant { of: "Tile".into(), swaps: vec![] };
+        for (what, made, joined) in [("no variant", None, true), ("a variant of Tile", Some(&variant), false), ("no variant again", None, true)] {
+            d.set_symbol_variant("Photo", made);
+            let drawn = d.with_open_fills_hidden();
+            let blend = &drawn.layers[0].children().unwrap()[0].children().unwrap()[0];
+            assert_eq!(keeps_fill(&blend.children().unwrap()[1]), joined, "{what}");
         }
     }
 

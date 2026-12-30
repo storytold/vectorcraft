@@ -126,6 +126,7 @@ impl Session {
             copies: 0,
             clipboard_copied: false,
             clipboard_metafile: false,
+            region_paper: vectorcraft_pdf::Media::Letter,
             journal: Journal::default(),
             history_budget: crate::default_history_budget(),
             histories_seen: None,

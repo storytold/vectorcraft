@@ -67,6 +67,7 @@ pub fn is_loss(note: &str) -> bool {
         || note.ends_with(ai::APPEARANCE_LEFT_OUT)
         || note.ends_with(ai::DEFINITIONS_LEFT_OUT)
         || note.ends_with(ai::FONT_NAMES_CUT)
+        || note.ends_with(ai::TYPE_CUT)
         || crate::import::text::LOSSES.iter().any(|n| note.ends_with(n))
         || [ART_LEFT_OUT, SHOWN_ART_LEFT_OUT, LAYERS_UNREAD, DREW_DIFFERENTLY, graphics::TOO_MUCH, graphics::NO_MEMORY_FOR_ART, graphics::FAR_AWAY]
             .iter()

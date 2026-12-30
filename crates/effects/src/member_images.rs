@@ -592,14 +592,27 @@ impl Spread {
 /// Can type, placed image or symbol instance `n` stay in a [`drawn_container`], as an object that places
 /// its own images ([`own_images`]), when the groups around it, with Transform effects only, give it the
 /// places `around`? Not when it is drawn through other art, past [`MAX_IMAGES`], or when a map flattens an
-/// image. Found without a document from the effects alone.
-pub(crate) fn may_place_own_images(n: &Node, around: Spread) -> bool {
+/// image. Found from the effects alone. When they ask for more copies than fit, those that `n` keeps within
+/// reach are counted as [`own_images`] counts them, with the art in `doc`.
+pub(crate) fn may_place_own_images(doc: Option<&Document>, n: &Node, around: Spread) -> bool {
     if !places_art_images(n) || n.extras().mask.is_some() || n.projection().is_some() {
         return false;
     }
     let Some(at) = crate::rasterize_stage(n) else { return false };
     let images = around.moved_by(at.iter().filter_map(|&i| n.appearance.effects.get(i)), n.id.0);
-    images.places <= MAX_IMAGES as u64 && images.smallest > 1e-12 && !places_no_image(&crate::staged(n, &at))
+    let stage = crate::staged(n, &at);
+    if images.smallest <= 1e-12 || places_no_image(&stage) {
+        return false;
+    }
+    let most = MAX_IMAGES as u64;
+    if images.places <= most {
+        return true;
+    }
+    if doc.is_none() || around.places > most {
+        return false;
+    }
+    let maps = crate::group::probing_art(|| art_stage_maps_within(doc, &stage, n, &at, MAX_IMAGES, || {}));
+    maps.is_some_and(|maps| !maps.is_empty() && maps_are_invertible(&maps) && around.places.saturating_mul(maps.len() as u64) <= most)
 }
 
 /// Name a place for `art`, the art of `n` with its own effects, made without places, when `n` places

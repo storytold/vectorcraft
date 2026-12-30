@@ -552,11 +552,12 @@ pub(crate) fn outside_copy_room<T>(measure: impl FnOnce() -> T) -> T {
 
 /// Run `measure`, which makes art only to place marks or copies and which is made again where it is
 /// drawn: the symbol art, images and Repeaters in it do not count toward the limits on them, nor its
-/// objects toward a placement limit on those of the result ([`PlacementCharges`]).
+/// objects toward a placement limit on those of the result ([`PlacementCharges`]) or its members toward those
+/// of the drawing around it ([`crate::group::counting_own_members`]).
 fn uncounted<T>(measure: impl FnOnce() -> T) -> T {
     let (placed, nested, repeaters) = (PlacedTotal::placed(), crate::bake::nested_counts(), RepeaterCharges::now());
     let charges = PlacementCharges::now();
-    let out = measure();
+    let out = crate::group::counting_own_members(measure);
     // A limit that refused some of the art keeps its refusal: the marks would miss that art.
     if reserve_placement_work(|| 0) {
         charges.take_back();
