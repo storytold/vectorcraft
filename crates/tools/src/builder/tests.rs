@@ -385,10 +385,114 @@ fn edits_that_change_no_input_keep_a_large_map() {
     assert_eq!((t.cache.builds, t.cache.background, art_reads() - reads), (1, 2, 0));
 }
 
+/// A change of the fonts, plug-ins or placed files, without an edit, has the next hover read art again that a
+/// group clips, as such a clipping path can depend on them, and art of a document with a locked artboard, as
+/// what is on it can. Until then nothing is highlighted. Other art keeps its map.
+#[test]
+fn a_change_outside_the_document_reads_the_art_that_depends_on_it_again() {
+    let _held = hold_outside_inputs();
+    let p = paint();
+    let hover = ev(PointerKind::Move, 15.0, 10.0);
+    let mut beside_a_locked_artboard = square_row(40);
+    let mut locked = beside_a_locked_artboard.0.artboards[0].clone();
+    (locked.id, locked.rect, locked.locked) = (locked.id + 1, Rect::new(1000.0, 0.0, 1500.0, 500.0), true);
+    beside_a_locked_artboard.0.artboards.push(locked);
+    let cases = [
+        ("plain", square_row(40), false),
+        ("clipped by a group", squares_clipped_by_a_group(), true),
+        ("beside a locked artboard", beside_a_locked_artboard, true),
+    ];
+    for (what, (d, s), again) in cases {
+        let cx = cx(&d, &s, &p);
+        let mut t = ShapeBuilderTool::default();
+        HELD_OUTSIDE_INPUTS.set(Some((1, 0)));
+        t.pointer(&cx, &hover);
+        poll_until_ready(&mut t, &cx);
+        assert!(!t.overlays(&cx).is_empty() && t.cache.background == 1, "{what}");
+        HELD_OUTSIDE_INPUTS.set(Some((2, 0)));
+        assert_eq!(t.overlays(&cx).is_empty(), again, "{what}: before the pointer moves");
+        t.pointer(&cx, &hover);
+        assert_eq!(t.waiting(), again, "{what}");
+        poll_until_ready(&mut t, &cx);
+        assert_eq!(t.cache.background, if again { 2 } else { 1 }, "{what}");
+        assert!(!t.overlays(&cx).is_empty(), "{what}: with the art as it is now");
+    }
+}
+
+/// The Live Paint Bucket's outline of a region, and its cursor, go with the region map when the fonts,
+/// plug-ins or placed files change, and come back once the pointer moves.
+#[test]
+fn a_change_outside_the_document_takes_the_bucket_highlight_away() {
+    let _held = hold_outside_inputs();
+    let (d, s) = squares_clipped_by_a_group();
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = LivePaintBucketTool::default();
+    t.set_option("cursorSwatchPreview", &json!(false));
+    let mut shown = |inputs: u64, moves: bool| {
+        HELD_OUTSIDE_INPUTS.set(Some((inputs, 0)));
+        if moves {
+            t.pointer(&cx, &ev(PointerKind::Move, 15.0, 10.0));
+            poll_until_ready(&mut t, &cx);
+        }
+        (t.overlays(&cx).len(), t.cursor(&cx, Point::new(15.0, 10.0), Mods::default()))
+    };
+    let highlighted = (1, Cursor::LivePaintBucketFace);
+    assert_eq!([shown(1, true), shown(2, false), shown(2, true)], [highlighted, (0, Cursor::LivePaintBucket), highlighted]);
+}
+
+/// A drag keeps its map through release when the outside inputs change.
+#[test]
+fn a_drag_keeps_its_map_when_outside_inputs_change() {
+    let _held = hold_outside_inputs();
+    let (d, s) = squares_clipped_by_a_group();
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = ShapeBuilderTool::default();
+    HELD_OUTSIDE_INPUTS.set(Some((1, 0)));
+    t.pointer(&cx, &ev(PointerKind::Move, 5.0, 10.0));
+    poll_until_ready(&mut t, &cx);
+    let map = Arc::clone(&t.cache.built.map);
+    let reads = art_reads();
+
+    t.pointer(&cx, &ev(PointerKind::Down, 5.0, 10.0));
+    t.pointer(&cx, &ev(PointerKind::Drag, 15.0, 10.0));
+    HELD_OUTSIDE_INPUTS.set(Some((2, 0)));
+    t.pointer(&cx, &ev(PointerKind::Drag, 25.0, 10.0));
+    assert!(Arc::ptr_eq(&t.cache.built.map, &map));
+    let acts = t.pointer(&cx, &ev(PointerKind::Up, 25.0, 10.0));
+    assert_eq!(art_reads(), reads);
+    assert!(matches!(acts.as_slice(), [Action::Exec(id, _)] if id == "shapeBuilder.merge"), "{acts:?}");
+}
+
+/// When the map for changed outside inputs failed to build on its thread, a press builds it instead of
+/// using the map of the inputs before.
+#[test]
+fn a_press_builds_the_map_that_failed_on_its_thread() {
+    let _held = hold_outside_inputs();
+    let (d, s) = squares_clipped_by_a_group();
+    let p = paint();
+    let cx = cx(&d, &s, &p);
+    let mut t = ShapeBuilderTool::default();
+    HELD_OUTSIDE_INPUTS.set(Some((1, 0)));
+    t.pointer(&cx, &ev(PointerKind::Move, 5.0, 10.0));
+    poll_until_ready(&mut t, &cx);
+    HELD_OUTSIDE_INPUTS.set(Some((2, 0)));
+    let closed = t.opts.open_filled_as_closed;
+    let source = t.cache.source_for(&cx, closed);
+    // A thread that panicked has dropped its end of the channel.
+    let done = std::sync::mpsc::channel().1;
+    t.cache.pending = Some(super::cache::Pending { key: RegionCache::key_for(&cx, closed), source, done });
+    let reads = art_reads();
+    t.pointer(&cx, &ev(PointerKind::Down, 5.0, 10.0));
+    assert_eq!((art_reads() - reads, t.cache.is_current(&cx, closed)), (1, true));
+}
+
 /// Art read before stands for the art of another version of the document only when the selected objects and
 /// what the groups, layers and artboards around them do to them are the same.
 #[test]
 fn art_is_the_same_only_with_the_same_objects_and_surroundings() {
+    let _held = hold_outside_inputs();
     let mut d = Document::new(400.0, 400.0);
     let l = d.layers[0].id;
     let mut square = |x: f64| Node::path(d.alloc_id(), shapes::rectangle(Rect::new(x, 0.0, x + 50.0, 50.0)), Appearance::default_art());

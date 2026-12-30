@@ -2716,6 +2716,33 @@ fn angle_guides_refresh_effect_masks_when_stroke_trimming_changes() {
     });
 }
 
+/// The targets gathered for a hover and for a rotation stay while nothing changes, and are gathered again
+/// after a change of the fonts, plug-ins or placed files, which can change the art and what clips it.
+#[test]
+fn targets_are_gathered_again_after_a_change_outside_the_document() {
+    let _held = hold_outside_inputs();
+    let (mut doc, _) = doc_with_rect();
+    let mut path = BezPath::new();
+    path.move_to((300.0, 300.0));
+    path.line_to((380.0, 340.0));
+    let id = angle_guide_path(&mut doc, &path, false);
+    let selection = Selection { objects: vec![id], ..Default::default() };
+    let paint = paint();
+    let cx = cx(&doc, &selection, &paint);
+    HELD_OUTSIDE_INPUTS.set(Some((1, 0)));
+    let (mut snap, mut rotation) = (DrawSnap::default(), RotationEdges::begin(&cx).unwrap());
+    snap.hover(&cx, Point::new(101.0, 101.0), &[], None);
+    let mut copy_guides = || rotation.overlays(&cx, Affine::IDENTITY, true).is_some();
+    assert_eq!([snap.is_current(&cx, &[]), copy_guides()], [true, true]);
+    rotation.copy_targets = Some(Targets::default());
+    let mut copy_guides = || rotation.overlays(&cx, Affine::IDENTITY, true).is_some();
+    assert_eq!([snap.is_current(&cx, &[]), copy_guides()], [true, false], "the targets kept");
+    let settings = super::SnapSettings::of(&cx);
+    HELD_OUTSIDE_INPUTS.set(Some((2, 0)));
+    assert_eq!([snap.is_current(&cx, &[]), copy_guides()], [false, true]);
+    assert!(settings != super::SnapSettings::of(&cx), "a point snapped before does not stand for a click now");
+}
+
 #[test]
 fn angle_guides_effect_masks_follow_isolation_scope() {
     let mut doc = effect_mask_angle_fixture();

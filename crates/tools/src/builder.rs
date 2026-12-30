@@ -355,7 +355,7 @@ impl ShapeBuilderTool {
         if alt || !self.opts.click_stroke_splits {
             return None;
         }
-        self.cache.get(cx, self.opts.open_filled_as_closed);
+        self.cache.for_gesture(cx, self.opts.open_filled_as_closed);
         self.cache.built.map.stroke_at(&self.cache.built.inputs.outlines, p, line_tolerance(cx)).map(|(_, run)| run)
     }
 
@@ -411,7 +411,7 @@ impl ShapeBuilderTool {
     /// did not (small selections, the web build), and the command computes it.
     fn start_merge(&mut self, cx: &ToolContext, params: &Value) -> bool {
         let key = RegionCache::key_for(cx, self.opts.open_filled_as_closed);
-        if cfg!(target_arch = "wasm32") || params.get("splitStroke").is_some() || self.cache.key.as_ref() != Some(&key) {
+        if cfg!(target_arch = "wasm32") || params.get("splitStroke").is_some() || !self.map_current(cx) {
             return false;
         }
         let map = Arc::clone(&self.cache.built.map);
@@ -537,7 +537,7 @@ impl ShapeBuilderTool {
     fn touch(&mut self, cx: &ToolContext, from: Option<Point>, to: Point) {
         let pts: Vec<Point> = from.into_iter().chain([to]).collect();
         let tol = Self::line_tol(cx, self.alt);
-        let touched = self.cache.get(cx, self.opts.open_filled_as_closed).builder_hits_along(&pts, tol);
+        let touched = self.cache.for_gesture(cx, self.opts.open_filled_as_closed).builder_hits_along(&pts, tol);
         self.touched.extend(&touched);
     }
 
@@ -563,7 +563,7 @@ impl ShapeBuilderTool {
         if start == p {
             self.touch(cx, None, start);
         } else {
-            self.touched.regions = self.cache.get(cx, self.opts.open_filled_as_closed).regions_in_marquee(start, p);
+            self.touched.regions = self.cache.for_gesture(cx, self.opts.open_filled_as_closed).regions_in_marquee(start, p);
         }
     }
 
@@ -573,7 +573,7 @@ impl ShapeBuilderTool {
     /// neither ([`NO_REGION`]).
     fn nothing_built(&mut self, cx: &ToolContext, p: Point) -> Action {
         self.diagnosed = true;
-        self.cache.get(cx, self.opts.open_filled_as_closed);
+        self.cache.for_gesture(cx, self.opts.open_filled_as_closed);
         if self.cache.built.inputs.shapes.is_empty() {
             return Action::Status(SELECT_PATHS.into());
         }
@@ -702,7 +702,7 @@ impl Tool for ShapeBuilderTool {
                 // where the press was; a marquee splits nothing.
                 let press = points.first().copied().filter(|s| marquee.is_none() && !self.far && s.distance(p) <= cx.tol(CLICK_TOL_PX));
                 let split = press.filter(|q| self.stroke_at(cx, *q, erase).is_some());
-                let limited = self.cache.get(cx, self.opts.open_filled_as_closed).gaps_limited();
+                let limited = self.cache.for_gesture(cx, self.opts.open_filled_as_closed).gaps_limited();
                 let nothing = std::mem::take(&mut self.touched).is_empty() && split.is_none();
                 if limited || nothing {
                     // Nothing is built, so the hover is for where the drag ended, in the mode of the
