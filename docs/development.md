@@ -646,12 +646,15 @@ egui keeps the nodes of an accessibility tree in a hash map and lists them in th
 
 ### Values, messages and frames a test loses
 
-The lint also fails on a hit of these four rules:
+The lint also fails on a hit of these seven rules:
 
 - `dropped-parse`: a test collects parsed values with `filter_map(|t| t.parse().ok())` or `flat_map(|t| t.parse())`. A value that the code wrote wrong, such as `12pt`, is then not in the list, and the assertions about the rest pass. Leave out what is no value by what it is, then `unwrap` each parse: `d.split(' ').filter(|t| !t.is_empty()).map(|t| t.parse::<f64>().unwrap())`. The rule also reads `from_str`, `from_str_radix`, a `.parse().ok()?` inside the closure, and a function or closure of the file that is passed by name. It does not report `find_map`, or a parse with a value to use instead (`.ok().unwrap_or(0)`).
 - `message-borrow`: the message of an `assert_eq!` or `assert_ne!` borrows or locks a value that a compared operand still holds, as in `assert_eq!(lefts(&panel.app()), [10.0], "{}", panel.app().ui.status)`. When the values differ, the test panics with `RefCell already mutably borrowed` instead of its message, and with a `Mutex` it hangs. Bind the compared value to a local first, or let a helper take the panel and borrow the app itself. `assert!` drops the values of its condition before it writes the message, so it is not reported.
 - `dropped-frame`: `let _ = ctx.run_ui(…)` or `drop(ctx.run_ui(…))` throws away the output of an egui frame. egui panics when it drops texture changes that nobody applied, so the test fails as soon as the frame draws a new letter or image. End the call with `.textures_delta.clear()` or `.drop_without_applying_deltas()`.
 - `idle-frame`: a test draws the app with `tick` or `app_frame` and expects a `repaint_delay` of `Duration::MAX`, so no more frames. The app scans the system's fonts in the background and asks for a frame when the scan ends, so the test fails when that happens during the frame. Call `vectorcraft_text::FontDb::global().wait_for_installed()` before the first frame. The rule follows the functions of the same file. A wait inside an `if` still counts. It does not report a comparison that ends a loop, or a test that calls a function of another file with `settle` or `steady` in its name.
+- `replaced-window`: a test opens a file or a dialog in its app and then calls `threaded(&mut app)` or `with_jobs(&mut app, …)` of the `background` test module. Both give the app a new window, and the open dialogs stay in the old one, so the test does not find them. Call `threaded_in_window(&mut app)`, which keeps the window, or give the app its jobs before the dialog opens. The rule follows the functions of the same file. It does not find a dialog that a command opens.
+- `unmade-folder`: a test saves a file to a path such as `dir.file("doc/art.vectorcraft")` in a test folder it has just made, and nothing before the save names the folder `doc`. The save fails, because it makes no folders. Call `std::fs::create_dir_all(dir.file("doc"))` first. The rule does not read a `Folder` that the file defines or gets from an `include!`.
+- `split-canvas`: a panel is moved to the canvas with `DockPlacement::Split`, `SplitSized`, `Tab`, `Group` or `Column`, including the functions that build those placements. The canvas takes no other panel into its frame, so the layout refuses the move. Use `DockPlacement::Edge`, or another panel as the anchor.
 
 ### Two borrows of one cell
 
@@ -773,6 +776,18 @@ None of these rules reads code that only test builds have, and none follows a se
 `craft_pathops::boolean` gives an empty path for shapes that cross too often to combine, and `area` gives 0 for a path it cannot resolve. A check such as `po::area(&po::boolean(&art, rule, &region, rule, BoolOp::Intersect), rule) > 1e-6` then takes art that covers the region for art away from it.
 
 - `refused-boolean` reports `area` of a `boolean` or `boolean_n` in the code that ships, written as its argument or through one local. Use `try_boolean` or `try_boolean_n` with `try_area`, and decide what the error means: a command that changes art stops with it and leaves the document as it was, and a check that must not lose art takes the shapes to overlap. The rule does not follow a second local, a parameter or a helper, and it does not report a result tested with `is_empty`, so check for those in review. Where the shapes cannot be refused, write `// test-lint: allow refused-boolean <reason>` on the line above.
+
+### Rarely set parts compared with their default
+
+`NodeExtras` holds rarely set parts of an object, such as a mask, a note, or a link. Scaling, turning, or shearing most paths sets `port_frame`, the axes of the connector ports. Flattening a straight path also sets `port_segment_delta`. These fields draw nothing, but a check such as `*n.extras() == NodeExtras::default()` is then false for a plain path, and the code handles it as one with settings of its own.
+
+- `default-extras` reports `==` and `!=` between a value named `extras` and `NodeExtras::default()`, `Extras::default()` or `Default::default()` in the code that ships. It also reports `==` and `!=` with a `NodeExtras { …, ..NodeExtras::default() }` unless it names both `port_frame` and `port_segment_delta`. The default has to stand on the right of the operator. Use `n.extras().only_ports()`, or give the compared value the `port_frame` and `port_segment_delta` of the object. The rule can exempt a comparison when a condition names a group, which has no such axes. It does not check that the group in the condition is the object being compared, and it does not follow a local that holds the default. Where the axes count, write `// test-lint: allow default-extras <reason>` on the line above.
+
+### Messages with two values side by side
+
+A translation is found by the English message, and the words between two values tell where the first one ends. A catalog row can't have two placeholders side by side, so the app shows a message such as `format!("some stops were left out: {list}{more}")` in English in every language.
+
+- `joined-values` reports a `format!` in the code of `crates` that ships whose text has two placeholders side by side and at least three words. Write one whole sentence for each case, or put words between the values. The rule does not report a placeholder named after a constant, or text with a `<`, `=` or line break. It also skips text that starts or ends as part of another text (a space, comma, semicolon or period at the start, or a space or `(` at the end). It does not read raw strings or check where the text goes. For text that the interface does not show, such as a comment in a file, write `// test-lint: allow joined-values <reason>` on the line above.
 
 ### Files copied in memory
 

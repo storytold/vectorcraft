@@ -583,6 +583,15 @@ pub(super) static NO_EXTRAS: NodeExtras = NodeExtras {
     gradient_art: None,
 };
 
+impl NodeExtras {
+    /// True when no extras are set or only the connector port axes are set. Scaling, turning, or
+    /// shearing most paths sets [`Self::port_frame`]. Flattening a straight path also sets
+    /// [`Self::port_segment_delta`]. Neither field draws anything.
+    pub fn only_ports(&self) -> bool {
+        *self == NodeExtras { port_frame: self.port_frame, port_segment_delta: self.port_segment_delta, ..NodeExtras::default() }
+    }
+}
+
 /// A node's [`NodeExtras`], if it has any ([`Node::extras`]). Extras that are all unset equal
 /// none.
 #[derive(Clone, Debug, Default)]

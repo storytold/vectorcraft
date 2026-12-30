@@ -28807,6 +28807,9 @@ fn a_brushs_frame_leaves_the_groups_own_state() {
     let frame = Node::path(NodeId(1), craft_geom::shapes::rectangle(square), Default::default());
     let group = Node::group(NodeId(3), vec![Arc::new(frame), Arc::new(dot)]);
     assert!(matches!(super::brush::without_frame(group.clone()).kind, NodeKind::Path { .. }), "a plain group is its one object");
+    let mut scaled = group.clone();
+    scaled.transform(kurbo::Affine::scale(2.0), false);
+    assert!(matches!(super::brush::without_frame(scaled).kind, NodeKind::Path { .. }), "a frame that was scaled is one");
     // A closed path through the four corners across the square, not along its sides, isn't a frame.
     let corners = [Point::new(0.0, 0.0), Point::new(4.0, 4.0), Point::new(4.0, 0.0), Point::new(0.0, 4.0)];
     let crossing = craft_geom::PathData::single(craft_geom::SubPath::polyline(&corners, true));

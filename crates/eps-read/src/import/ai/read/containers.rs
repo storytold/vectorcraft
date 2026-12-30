@@ -6901,7 +6901,7 @@ fn only_masked(group: &Node) -> bool {
         && transparency == (1.0, BlendMode::Normal, false, vectorcraft_doc::Knockout::Neutral, false)
         && group.appearance.items.is_empty()
         && group.appearance.effects.is_empty()
-        && extras == vectorcraft_doc::NodeExtras::default()
+        && extras.only_ports()
 }
 
 /// Add `effects` after those of each of `parts`. Neighbors with equal appearances share the new one.

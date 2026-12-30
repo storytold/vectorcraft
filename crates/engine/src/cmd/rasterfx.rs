@@ -886,7 +886,7 @@ fn make_raster_image(
         return Some(image);
     }
     if vectorcraft_render::casts_alone(&whole, split_at(d, &whole)) {
-        let cache = cache.filter(|_| n.extras() == &vectorcraft_doc::NodeExtras::default());
+        let cache = cache.filter(|_| n.extras().only_ports());
         return effect_image_with_cache(d, &whole, Holds::Shadows, scale, stored, cache, None);
     }
     let mut bare = whole.clone();
