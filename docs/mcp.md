@@ -10810,7 +10810,8 @@ headless automation refuses them.
   with a `tool` param names the same tool button, and a tool id that names no tool is an error. A default Quick
   Action that this selection does not offer, such as Make Clipping Mask with a raster image in front or Create
   Outlines with perspective text that has stored frame paint, is an error. Adding `select.globalEdit` is an error
-  because the Global Edit control already runs it. This applies even when the control is hidden.
+  because the Global Edit control already runs it. This applies even when the control is hidden. A kind of selection
+  holds at most 64 commands. Adding one to a full list first drops the saved commands that no longer exist.
 - `ui.quickActions.remove {command}` takes a button out. A default Quick Action stays out until it is added
   again or the kind is reset.
 - `ui.quickActions.move {command, by}` swaps a button with the previous (-1) or next (1) button shown for the
