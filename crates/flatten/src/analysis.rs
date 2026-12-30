@@ -4166,6 +4166,34 @@ mod tests {
         }
     }
 
+    /// A disabled opacity mask is not baked, so a blend with random keys in it becomes a group, whose keys
+    /// keep the values of their ids.
+    #[test]
+    fn a_random_blend_in_a_disabled_mask_becomes_a_group() {
+        let square = |id, params| {
+            let mut n = Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+            n.appearance.effects.push(Effect { id: "distort.transform".into(), params, visible: true });
+            n
+        };
+        for random in [true, false] {
+            let key = |id| Arc::new(square(id, serde_json::json!({"moveH": 30, "random": random})));
+            let blend = Node::new(NodeId(3), NodeKind::Blend { children: vec![key(4), key(5)], spec: Default::default() });
+            let mut mask = vectorcraft_doc::OpacityMask::new(blend, false);
+            mask.disabled = true;
+            let mut n = square(2, serde_json::json!({"moveH": 10}));
+            n.extras_mut().mask = Some(Box::new(mask));
+            let mut n = Node::group(NodeId(1), vec![Arc::new(n)]);
+            settle_random(&mut Document::new(40.0, 40.0), &mut n).unwrap();
+            let extras = n.children().unwrap()[0].extras();
+            let art = &extras.mask.as_ref().unwrap().art;
+            assert_eq!(matches!(art.kind, NodeKind::Blend { .. }), !random);
+            let first = &art.children().unwrap()[0].appearance.effects[0].params;
+            let moved = if random { 30.0 * vectorcraft_doc::random_transform::share(4, 2) } else { 30.0 };
+            assert!((first["moveH"].as_f64().unwrap() - moved).abs() < 1e-9, "random: {random}, {first}");
+            assert_eq!(first["random"], false, "random: {random}");
+        }
+    }
+
     /// A group whose effects measure its members keeps its bounds when a hidden member loses its effects.
     /// A hidden live object is not evaluated: a path of its size takes its place.
     #[test]

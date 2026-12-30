@@ -976,6 +976,21 @@ fn a_groups_copies_above_are_whole_groups_on_top_of_the_original() {
     }
 }
 
+/// The copies of a brushed stroke are objects of their own when the Transform effect has a stack order, and
+/// contours of one path without it. A hidden effect makes none.
+#[test]
+fn copies_of_a_brushed_stroke_are_separate_with_a_stack_order_only() {
+    let mut n =
+        Node::path(NodeId(31), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), Appearance::basic(Paint::None, Paint::solid(Color::BLACK), 4.0));
+    n.appearance.stroke_mut().unwrap().brush = Some("Charcoal".into());
+    let ordered = transform(json!({"moveH": 25, "copies": 2, "stackOrder": "above"}));
+    let unordered = transform(json!({"moveH": 25, "copies": 2}));
+    let hidden = Effect { visible: false, ..ordered.clone() };
+    for (effects, separate) in [(vec![ordered], true), (vec![unordered.clone()], false), (vec![unordered, hidden], false)] {
+        assert_eq!(crate::makes_separate_copies(&effects, &n), separate, "{effects:?}");
+    }
+}
+
 #[test]
 fn art_brush_stroke_copies_match_expand_for_both_stack_orders() {
     for (order, want_first_x, want_last_x) in [("below", 50.0, 0.0), ("above", 0.0, 50.0)] {
