@@ -2838,10 +2838,28 @@ fn pair_open_anchors(
                 || (0..sb.anchors.len()).any(|i| turns_at(sb, i))
                 || point_of(sa).is_some()
                 || point_of(sb).is_some();
-            // The Hermite steps only reach a key as `t -> 0`/`t -> 1` where its own handles agree
-            // with the canonical ones, so split those station intervals before aligning.
-            let stations = if plain_blend { stations } else { refine_stations(sa, sb, stations) };
-            let parts = (align_anchors(sa, &stations), align_anchors(sb, &stations));
+            let (stations, parts) = if plain_blend {
+                let parts = (align_anchors(sa, &stations), align_anchors(sb, &stations));
+                (stations, parts)
+            } else {
+                // The Hermite steps only reach a key as `t -> 0`/`t -> 1` where its own handles
+                // agree with the canonical ones, so split those station intervals before aligning.
+                let refined = refine_stations(sa, sb, stations.clone());
+                // `same_curve_shifted` is only known once both contours carry the same stations,
+                // so trial the refined alignment on copies: when the keys turn out to be one
+                // curve, the step takes the plain blend and the refined anchors would only show
+                // after Expand.
+                let (mut ta, mut tb) = (sa.clone(), sb.clone());
+                let parts = (align_anchors(&mut ta, &refined), align_anchors(&mut tb, &refined));
+                if same_curve_shifted(&ta, &tb) {
+                    let parts = (align_anchors(sa, &stations), align_anchors(sb, &stations));
+                    (stations, parts)
+                } else {
+                    *sa = ta;
+                    *sb = tb;
+                    (refined, parts)
+                }
+            };
             OpenAnchors { stations: Some(stations), parts }
         }
         None => OpenAnchors {
@@ -9890,6 +9908,28 @@ mod tests {
         assert!(paired.stations.is_some(), "the counts differ, so the pair still aligns");
         assert_eq!(sa.anchors.len(), sb.anchors.len());
         assert!(sa.anchors.len() <= 7, "refinement grew the pair to {} anchors", sa.anchors.len());
+    }
+
+    /// A pair whose keys are one curve split at another anchor count takes the plain blend, so it
+    /// must not be refined: the extra anchors would only show after Expand (#12166 review).
+    #[test]
+    fn a_same_curve_pair_is_not_refined() {
+        let at = |p: (f64, f64)| Point::new(p.0, p.1);
+        let anc = |p: (f64, f64), i: (f64, f64), o: (f64, f64)| Anchor { p: at(p), h_in: at(i), h_out: at(o), kind: AnchorKind::Smooth };
+        // A cubic and its own subdivision at `t` = 0.5.
+        let mut sa = SubPath::new(vec![anc((0.0, 0.0), (0.0, 0.0), (0.0, 100.0)), anc((100.0, 0.0), (100.0, 100.0), (100.0, 0.0))], false);
+        let mut sb = SubPath::new(
+            vec![
+                anc((0.0, 0.0), (0.0, 0.0), (0.0, 50.0)),
+                anc((50.0, 75.0), (25.0, 75.0), (75.0, 75.0)),
+                anc((100.0, 0.0), (100.0, 50.0), (100.0, 0.0)),
+            ],
+            false,
+        );
+        let paired = pair_open_anchors(&mut sa, &mut sb, 3, [2, 3], false, true, None);
+        assert!(paired.stations.is_some(), "the counts differ, so the pair still aligns");
+        assert_eq!(sa.anchors.len(), sb.anchors.len());
+        assert_eq!(sa.anchors.len(), 3, "refinement grew a same-curve pair to {} anchors", sa.anchors.len());
     }
 
     /// Refinement drops a new midpoint that would collide with a station already kept, but never one
