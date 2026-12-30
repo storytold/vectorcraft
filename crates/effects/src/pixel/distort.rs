@@ -185,11 +185,6 @@ pub(super) fn ocean_ripple(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixel
         let n = 2.0 * n - 1.0;
         (2.2 * (n.abs() - 0.12).max(0.0)).min(1.0).copysign(n)
     };
-    let inward = |n: f64, at: f64, length: f64| {
-        // How far across the object the pixel lies.
-        let u = if length > 0.0 { (at / length + 0.5).clamp(0.0, 1.0) } else { 0.5 };
-        n * most.min(length) * if n > 0.0 { 1.0 - u } else { u }
-    };
     let back = turn.inverse();
     bend(px, &place, most * std::f64::consts::SQRT_2, |q| {
         let f = back * q;
@@ -197,8 +192,18 @@ pub(super) fn ocean_ripple(px: &mut [[u8; 4]], w: usize, h: usize, space: &Pixel
         let y = ripple(value_noise(SALT_RIPPLE + 1, f.x / across, f.y / along));
         // The object's bounds lie along the page's axes.
         let way = turn * Point::new(x, y);
-        Vec2::new(inward(way.x, q.x, space.size.x), inward(way.y, q.y, space.size.y))
+        Vec2::new(inward(way.x, q.x, space.size.x, most), inward(way.y, q.y, space.size.y, most))
     });
+}
+
+/// The shift of Ocean Ripple along one side of the object's bounds, `length` long, for a pixel `at`
+/// from their middle: the share `n` (-1..1, and as much for one beyond) of `most`, and less the nearer
+/// the side it runs to, so that it ends within the bounds.
+pub(super) fn inward(n: f64, at: f64, length: f64, most: f64) -> f64 {
+    let n = n.clamp(-1.0, 1.0);
+    // How far across the object the pixel lies.
+    let u = if length > 0.0 { (at / length + 0.5).clamp(0.0, 1.0) } else { 0.5 };
+    n * most.min(length) * if n > 0.0 { 1.0 - u } else { u }
 }
 
 /// Diffuse Glow: the object as seen through a soft diffusion filter. Its light, on white paper
