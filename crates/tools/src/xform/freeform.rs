@@ -864,6 +864,12 @@ mod tests {
         a
     }
 
+    /// A click that joins points is held open in an undo interaction (`Begin`) so that a
+    /// double-click can cancel it.
+    fn joined(action: Action) -> Vec<Action> {
+        vec![Action::Begin("Gradient".into()), action]
+    }
+
     #[test]
     fn clicks_select_points_add_points_and_split_lines() {
         let (d, s) = doc(FreeformMode::Points);
@@ -985,7 +991,7 @@ mod tests {
         cx.freeform_point = Some(2);
         assert!(click(&mut t, &cx, 150.0, 180.0).is_empty());
         // A click on a second point connects it: it is selected and the line continues from it.
-        assert_eq!(click(&mut t, &cx, 120.0, 120.0), vec![connect(2, 0)]);
+        assert_eq!(click(&mut t, &cx, 120.0, 120.0), joined(connect(2, 0)));
         cx.freeform_point = Some(0);
         assert!(t.claims_key(&cx, ToolKey::Escape));
         // The rubber band follows the pointer from the point just connected.
@@ -1046,7 +1052,7 @@ mod tests {
             cx.freeform_point = Some(0);
             assert!(click(&mut t, &cx, 120.0, 120.0).is_empty());
             // Click B: A and B make a new line, not an extension of [X, B].
-            assert_eq!(click(&mut t, &cx, 190.0, 120.0), vec![connect(0, 1, None)]);
+            assert_eq!(click(&mut t, &cx, 190.0, 120.0), joined(connect(0, 1, None)));
         }
         // The engine creates line 1 ([A, B]); keep the document in step with it.
         set_freeform_lines(&mut d, id, vec![vec![3, 1], vec![0, 1]]);
@@ -1054,7 +1060,7 @@ mod tests {
             let mut cx = cx(&d, &s, &p);
             cx.freeform_point = Some(1);
             // Click C: the active line is extended, not the older [X, B] that also ends at B.
-            assert_eq!(click(&mut t, &cx, 160.0, 190.0), vec![connect(1, 2, Some(1))]);
+            assert_eq!(click(&mut t, &cx, 160.0, 190.0), vec![Action::Commit, Action::Begin("Gradient".into()), connect(1, 2, Some(1))]);
         }
         set_freeform_lines(&mut d, id, vec![vec![3, 1], vec![0, 1, 2]]);
         let mut cx = cx(&d, &s, &p);
@@ -1064,7 +1070,7 @@ mod tests {
             "paint.freeform.addPoint".into(),
             json!({"at": [140.0, 140.0], "line": true, "lineIndex": 1, "stroke": false, "item": null}),
         );
-        assert_eq!(click(&mut t, &cx, 140.0, 140.0), vec![add]);
+        assert_eq!(click(&mut t, &cx, 140.0, 140.0), vec![Action::Commit, add]);
     }
 
     /// With an active line [A, B] and another line [B, C], clicking C from B extends the active
@@ -1081,7 +1087,7 @@ mod tests {
         t.lines.open = true;
         t.lines.line = Some(0);
         let connect = Action::Exec("paint.freeform.connectPoints".into(), json!({"from": 1, "to": 2, "line": 0, "stroke": false, "item": null}));
-        assert_eq!(click(&mut t, &cx, 150.0, 180.0), vec![connect]);
+        assert_eq!(click(&mut t, &cx, 150.0, 180.0), joined(connect));
     }
 
     /// An outside edit that removes a line before the active one shifts its index onto another
@@ -1125,7 +1131,7 @@ mod tests {
         t.history_moved();
         // Clicking C extends [A, B] (index 0) at B, not the stale index 1 ([Z, B]).
         let connect = Action::Exec("paint.freeform.connectPoints".into(), json!({"from": 2, "to": 4, "stroke": false, "item": null}));
-        assert_eq!(click(&mut t, &cx, 160.0, 190.0), vec![connect]);
+        assert_eq!(click(&mut t, &cx, 160.0, 190.0), joined(connect));
     }
 
     /// Clicking a neighboring point in Lines mode only selects it and continues from the line
@@ -1145,7 +1151,7 @@ mod tests {
         // Continuing from A extends [A, B] at A.
         cx.freeform_point = Some(0);
         let connect = Action::Exec("paint.freeform.connectPoints".into(), json!({"from": 0, "to": 2, "line": 0, "stroke": false, "item": null}));
-        assert_eq!(click(&mut t, &cx, 150.0, 180.0), vec![connect]);
+        assert_eq!(click(&mut t, &cx, 150.0, 180.0), joined(connect));
     }
 
     /// With two lines directly joining neighboring points, the active line is the one that
@@ -1164,7 +1170,7 @@ mod tests {
         assert_eq!(click(&mut t, &cx, 180.0, 120.0), vec![select(Some(1))], "selects the neighbor on the active line");
         cx.freeform_point = Some(1);
         let connect = Action::Exec("paint.freeform.connectPoints".into(), json!({"from": 1, "to": 2, "line": 1, "stroke": false, "item": null}));
-        assert_eq!(click(&mut t, &cx, 150.0, 180.0), vec![connect]);
+        assert_eq!(click(&mut t, &cx, 150.0, 180.0), joined(connect));
     }
 
     /// Escape while the button is held ends the line: the release joins nothing and leaves the
@@ -1270,7 +1276,7 @@ mod tests {
             cx.freeform_point = Some(2);
             assert_eq!(
                 t.pointer(&cx, &ev(PointerKind::Up, 150.0, 180.0)),
-                vec![Action::Exec("paint.freeform.connectPoints".into(), json!({"from": 1, "to": 2, "line": 0, "stroke": false, "item": null}))]
+                joined(Action::Exec("paint.freeform.connectPoints".into(), json!({"from": 1, "to": 2, "line": 0, "stroke": false, "item": null})))
             );
         }
         // The same holds for a new point joined to the open line. (The engine has extended fill
@@ -1316,7 +1322,7 @@ mod tests {
         cx.freeform_point = Some(2);
         assert_eq!(
             t.pointer(&cx, &ev(PointerKind::Up, 150.0, 180.0)),
-            vec![Action::Exec("paint.freeform.connectPoints".into(), json!({"from": 1, "to": 2, "line": 0, "stroke": false, "item": 0}))]
+            joined(Action::Exec("paint.freeform.connectPoints".into(), json!({"from": 1, "to": 2, "line": 0, "stroke": false, "item": 0})))
         );
     }
 
