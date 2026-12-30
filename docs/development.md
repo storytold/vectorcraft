@@ -1145,8 +1145,8 @@ crate counts as changed when it owns a changed file, or reads one that `[package
 
 - Every push to a pull request, from a fork too, starts them as the check
   `light tests / changed crates (ubuntu-24.04)`. The summary of the run says how many tests passed, or names the
-  ones that failed. The label that starts the full tests skips them, and the check is then called
-  `light tests (not started)`.
+  ones that failed. For a documentation test it says only that one failed, and the log of the run has its name. The
+  label that starts the full tests skips them, and the check is then called `light tests (not started)`.
 - A push whose last commit message has `[skip ci]` starts nothing. A person who can start workflows then runs the lint
   checks and the light tests by hand. The results are the commit statuses `lint` and `tests` of the head commit:
 
@@ -1167,9 +1167,10 @@ crate counts as changed when it owns a changed file, or reads one that `[package
   had an error. A test that hangs fails when it reaches nextest's own limit of 30 minutes before that; otherwise the
   full CI finds it.
 
-`cargo xtask ci changed upstream/main` runs the same tests on your computer, for the committed and the uncommitted
-changes of tracked files. With `list` after it, the command only prints the crates. It needs
-[cargo-nextest](https://nexte.st).
+`cargo xtask ci changed origin/main` runs the same tests on your computer, for the committed and the uncommitted
+changes of tracked files. Run `git fetch origin main` first, so that it compares with the newest base. In a clone of
+your fork, where a remote named `upstream` is this repository, use `git fetch upstream main` and `upstream/main`. With
+`list` after it, the command only prints the crates. It needs [cargo-nextest](https://nexte.st).
 
 ## Tests
 

@@ -3990,6 +3990,18 @@ fn names_with_path(m: &[u8]) -> HashSet<&[u8]> {
     out
 }
 
+/// Where the `use` declarations of the masked code start. The `use<…>` of a return type, which says what it
+/// captures, is none.
+fn imports(m: &[u8]) -> Vec<usize> {
+    words(m, b"use", 0, m.len()).into_iter().filter(|&at| m.get(skip_ws(m, at + "use".len())) != Some(&b'<')).collect()
+}
+
+/// The value of a number that is written out: `-2.5`, `1_000.0`, `3f64`.
+fn float_value(text: &str) -> Option<f64> {
+    let text = text.replace('_', "");
+    text.strip_suffix("f64").or_else(|| text.strip_suffix("f32")).unwrap_or(&text).parse().ok().filter(|value: &f64| value.is_finite())
+}
+
 /// Whether the masked text at `at` is inside a `use` declaration, its groups (`use a::{b, c}`)
 /// included.
 fn in_use(m: &[u8], at: usize) -> bool {
