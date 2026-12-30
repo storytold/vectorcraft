@@ -5,8 +5,10 @@ on:
     branches: [main]
     paths: ["crates/**", "xtask/**", "Cargo.toml", "Cargo.lock", ".github/workflows/affinity-corpus.yml"]
   # A pull request runs these tests only when it changes the Affinity import, its tests or the
-  # dependencies. Pushes to main run them for every other code change.
+  # dependencies, and only after a label starts them (start-ci.yml). Pushes to main run them for every
+  # other code change.
   pull_request:
+    types: [synchronize, labeled]
     paths:
       - "Cargo.toml"
       - "Cargo.lock"
@@ -34,12 +36,22 @@ on:
 permissions:
   contents: read
 
+# Adding a label that starts no tests gets a group of its own, so it never cancels a real run.
 concurrency:
-  group: affinity-corpus-${{ github.ref }}
+  group: affinity-corpus-${{ github.event.action == 'labeled' && !contains(fromJSON('["run-ci","full-ci"]'), github.event.label.name) && github.run_id || github.ref }}
   cancel-in-progress: true
 
 jobs:
+  # Lets a pull request's tests start once every review thread is resolved.
+  start:
+    permissions:
+      contents: read
+      pull-requests: read
+    uses: ./.github/workflows/start-ci.yml
+
   affinity3:
+    needs: start
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.start.outputs.run == 'true') }}
     # Tracks @main so suite-wide CI fixes reach every app without a PR in each repository.
     uses: storytold/craft-common-actions/.github/workflows/gate.yml@main
     with:

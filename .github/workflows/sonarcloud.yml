@@ -53,5 +53,5 @@ jobs:
       # (runs 52070004221, 52242495459), which left the nightly's commit without an analysis.
       timeout-minutes: 240
       python-coverage-source: .github/scripts
-      python-coverage-script: .github/scripts/tests/test_release_rpm_smoke.py
+      python-coverage-script: .github/scripts/tests/all.py
     secrets: inherit
