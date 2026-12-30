@@ -5099,6 +5099,7 @@ fn the_control_bar_s_closed_width_profile_paints_the_selected_profile() {
                 continue;
             }
             assert!(clip.contains_rect(mesh_bounds), "the closed Profile picker clips the silhouette for {state}");
+            assert!(mesh.vertices.iter().any(|v| v.color.a() > 0), "the closed Profile picker paints the silhouette for {state}");
             bounds = bounds.union(mesh_bounds);
             meshes.push(mesh);
         }
@@ -5139,6 +5140,11 @@ fn the_control_bar_s_closed_width_profile_paints_the_selected_profile() {
     for (side, end) in [("left", left), ("right", right)] {
         assert!(middle < 0.5 * end, "the custom center thickness {middle} is at least half the {side} end thickness {end}");
     }
+    // Unequal ends: the picker shows the start of the path on the left.
+    bar.app().run("stroke.widthProfile.set", json!({"ids": [id], "points": [[0, 1, 1], [0.5, 0.2, 0.2], [1, 0.5, 0.5]]})).unwrap();
+    bar.settle();
+    let [left, middle, right] = extents(&mut bar, "the uneven profile");
+    assert!(middle < right && right < 0.75 * left, "the start is the thicker end: {left}, {middle}, {right}");
 }
 
 /// User Interface › Regular-Width Tab Titles: with a condensed tab-title face in the interface fonts, the document tabs

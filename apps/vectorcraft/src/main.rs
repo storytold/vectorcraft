@@ -1376,13 +1376,7 @@ fn main() -> std::process::ExitCode {
                 };
                 // The previous nightly session did not finish normally: say so once, in the window
                 // that is now up, and only then let a clean exit clear the record.
-                if previous_nightly_unclean {
-                    // A graphics, plug-in or hang message may be up already: keep it, as above.
-                    if app.ui.status.is_empty() {
-                        app.status(
-                            "The previous VectorCraft Nightly session did not finish normally. Nothing has been sent anywhere; Help › About has this build's version for a bug report",
-                        );
-                    }
+                if previous_nightly_unclean && nightly_session::show_notice(&mut app) {
                     nightly_session::mark_notice_shown();
                 }
                 let mut control_server = None;

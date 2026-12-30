@@ -211,6 +211,27 @@ fn craft_objects_paste_before_svg_and_give_way_to_it_when_they_dont_decode() {
     }
 }
 
+/// Another app can take long to hand over its text, so Copy and Cut do not read it on a host whose clipboard counts its
+/// changes. Without the counter they read it to tell a later copy.
+#[test]
+fn copy_and_cut_read_no_text_beside_a_change_counter() {
+    for command in ["edit.copy", "edit.cut"] {
+        for counted in [true, false] {
+            let (mut app, board) = app();
+            run(&mut app, "shape.rectangle", json!({"x": 10, "y": 10, "width": 50, "height": 40}));
+            if !counted {
+                app.services.clipboard_changes = None;
+            }
+            copy_elsewhere(&board, vec![(TEXT, b"foo".to_vec())]);
+            run(&mut app, command, json!({}));
+            background::wait_all(&mut app);
+            let board = board.lock().unwrap();
+            assert!(board.ours, "{command}: the formats are written");
+            assert_eq!(board.text_reads == 0, counted, "{command}: {} reads", board.text_reads);
+        }
+    }
+}
+
 #[test]
 fn a_direct_editor_copy_replaces_a_failed_art_copy_with_identical_system_text() {
     for next_tick in [false, true] {
