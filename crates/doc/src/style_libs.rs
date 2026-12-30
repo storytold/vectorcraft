@@ -15,8 +15,8 @@ use vectorcraft_color::{BlendMode, Color, Gradient, GradientGeom, GradientKind, 
 
 use crate::swatches::{map_node_paints_in, walk_with_masks};
 use crate::{
-    Appearance, AppearanceItem, Arrowhead, Dash, Document, Effect, FillLayer, GraphicStyle, Knockout, LineCap, LineJoin, Node, NodeKind, PatternDef,
-    StrokeAlign, StrokeLayer, WidthProfile,
+    Appearance, AppearanceItem, Arrowhead, ChangedMasks, Dash, Document, Effect, FillLayer, GraphicStyle, Knockout, LineCap, LineJoin, Node,
+    NodeKind, PatternDef, StrokeAlign, StrokeLayer, WidthProfile,
 };
 
 /// A graphic style library: its name, its styles and the patterns and brushes they paint with.
@@ -266,10 +266,17 @@ struct NativeFile {
 pub fn write(lib: &StyleLibrary) -> String {
     let mut file = NativeFile { format: STYLES_EXT.into(), version: STYLES_VERSION, library: lib.clone() };
     // Non-path masks keep their mark only in memory; files find them by their first position.
-    for root in file.library.patterns.iter_mut().flat_map(|p| p.art.iter_mut()) {
-        Arc::make_mut(root).put_clipping_paths(crate::ClippingPathAt::First);
-    }
+    put_in_file_order(&mut file.library.patterns);
     serde_json::to_string_pretty(&file).unwrap_or_default()
+}
+
+/// Put the clipping paths in the tiles of `patterns` first, as in a file. Objects that share an opacity mask go on
+/// sharing it.
+fn put_in_file_order(patterns: &mut [PatternDef]) {
+    let mut masks = ChangedMasks::default();
+    for root in patterns.iter_mut().flat_map(|p| p.art.iter_mut()) {
+        Arc::make_mut(root).put_clipping_paths_with(crate::ClippingPathAt::First, &mut masks);
+    }
 }
 
 /// Rarity Tiers: loot-grade fills and glows for RPG/gamedev art (original, catalogue stylize effects only).
@@ -1066,6 +1073,31 @@ mod tests {
         assert_eq!(decoded.styles, lib.styles, "the style still paints the pattern");
         assert_eq!(lib, original, "writing preserves the caller's topmost mask and mark");
         assert_eq!(d, before, "extracting and writing a library preserves the document");
+    }
+
+    /// The clipping path in an opacity mask that objects of two patterns share is put first once, and the objects
+    /// go on sharing the mask.
+    #[test]
+    fn patterns_in_file_order_share_the_opacity_masks_their_objects_share() {
+        use crate::{Node, NodeId, OpacityMask};
+        use craft_geom::{Rect, shapes};
+
+        let path = |id: u64| Node::path(NodeId(id), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default_art());
+        let mut top = path(2);
+        top.set_clipping_path(true);
+        let mut clip = Node::group(NodeId(3), vec![Arc::new(path(1)), Arc::new(top)]);
+        clip.set_clips(true);
+        let mask = OpacityMask::new(clip, true);
+        let masked = |id| Arc::new(path(id).with_mask(Some(Box::new(mask.clone()))));
+        let mut patterns = [PatternDef::new("Two", vec![masked(10), masked(11)]), PatternDef::new("One", vec![masked(12)])];
+
+        put_in_file_order(&mut patterns);
+        let objects = patterns.iter().flat_map(|p| &p.art);
+        let arts: Vec<_> = objects.filter_map(|n| n.extras().mask.as_deref()).map(|m| &m.art).collect();
+        assert_eq!(arts.len(), 3);
+        assert_eq!(arts.iter().filter(|art| Arc::ptr_eq(art, arts[0])).count(), 3);
+        let ids: Vec<u64> = arts[0].children().unwrap().iter().map(|n| n.id.0).collect();
+        assert_eq!(ids, [2, 1]);
     }
 
     /// A file keeps each clipping path first in its clip: a mark on another member of a pattern's

@@ -193,7 +193,13 @@ fn tile_options(pattern: &PatternDef) -> PatternDef {
     PatternDef { name: String::new(), art: vec![], ..pattern.clone() }
 }
 
-/// Pattern tile art for normalized comparison. Shared opacity mask art is stored once, separately from
+#[cfg(test)]
+thread_local! {
+    /// How many pairs of trees [`TileTrees::same`] has compared on this thread.
+    static TREES_COMPARED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Pattern tile art for comparison. Shared opacity mask art is stored once, separately from
 /// the objects that use it.
 struct TileTrees {
     /// The `roots` objects of the tile, then the art of each mask. The masks in a tree have an empty
@@ -265,6 +271,8 @@ impl TileTrees {
         let mut seen = HashSet::new();
         let mut left: Vec<(usize, usize)> = (0..self.roots).map(|i| (i, i)).collect();
         while let Some((have, wanted)) = left.pop() {
+            #[cfg(test)]
+            TREES_COMPARED.with(|n| n.set(n.get() + 1));
             let ((have, have_masks), (wanted, wanted_masks)) = (&self.trees[have], &other.trees[wanted]);
             if have_masks.len() != wanted_masks.len() || have != wanted {
                 return false;
@@ -305,6 +313,23 @@ fn clipping_paths_on_top(art: &[Arc<Node>]) -> Vec<Arc<Node>> {
     art
 }
 
+/// Compares tiles with their original IDs and collects mask art only for roots that do not share an Arc.
+fn same_exact_tile(have: &[Arc<Node>], wanted: &[Arc<Node>]) -> bool {
+    if have.len() != wanted.len() || have.iter().zip(wanted).any(|(have, wanted)| have.id != wanted.id) {
+        return false;
+    }
+    let (have, wanted): (Vec<_>, Vec<_>) = have
+        .iter()
+        .zip(wanted)
+        .filter(|(have, wanted)| !Arc::ptr_eq(have, wanted))
+        .map(|(have, wanted)| (Arc::clone(have), Arc::clone(wanted)))
+        .unzip();
+    if have.is_empty() {
+        return true;
+    }
+    TileTrees::of(&have).same(&TileTrees::of(&wanted))
+}
+
 fn same_tile_art(d: &Document, have: &[Arc<Node>], wanted: &[Arc<Node>]) -> bool {
     TileTrees::comparable(have, Some(d)).same(&TileTrees::comparable(wanted, None))
 }
@@ -326,7 +351,7 @@ fn matching_pattern<'a>(d: &'a Document, def: &PatternDef, brushes: &Brushes) ->
         .filter(|p| brushes.match_tile_names(&p.art, &def.art))
         .partition(|p| brushes.restores_tile(&p.art));
     [whole, lacking].into_iter().find_map(|tiles| {
-        let exact = tiles.iter().find(|p| tile_key(&p.art) == wanted_key);
+        let exact = tiles.iter().find(|p| same_exact_tile(&tile_key(&p.art), &wanted_key));
         exact
             .or_else(|| tiles.iter().find(|p| TileTrees::comparable(&tile_key(&p.art), Some(d)).same(&wanted_art)))
             .or_else(|| tiles.iter().find(|p| same_wrapped_now(&tile_key(&p.art), &wanted_key, |a, b| same_tile_art(d, a, b))))
@@ -340,7 +365,7 @@ fn same_tile(d: &Document, p: &PatternDef, def: &PatternDef, brushes: &Brushes) 
         return false;
     }
     let (have, wanted) = (tile_key(&p.art), tile_key(&def.art));
-    have == wanted || same_tile_art(d, &have, &wanted) || same_wrapped_now(&have, &wanted, |a, b| same_tile_art(d, a, b))
+    same_exact_tile(&have, &wanted) || same_tile_art(d, &have, &wanted) || same_wrapped_now(&have, &wanted, |a, b| same_tile_art(d, a, b))
 }
 
 /// Library style `g` as a document style: its patterns brought along (`renamed`: library pattern
@@ -851,7 +876,7 @@ mod tests {
             d.patterns = vec![PatternDef { art: vec![Arc::new(copy)], ..wanted.clone() }];
             let brushes = Brushes::new(&d, &lib);
             assert_eq!(matching_pattern(&d, wanted, &brushes).is_some(), matches);
-            assert_eq!(super::same_tile(&d.patterns[0], wanted, &brushes), matches);
+            assert_eq!(super::same_tile(&d, &d.patterns[0], wanted, &brushes), matches);
         }
     }
 
@@ -908,6 +933,34 @@ mod tests {
                 assert_eq!((found, kept), (same, same), "apart: {apart}, opacity: {opacity}, base: {base}");
             }
         }
+    }
+
+    /// Exact comparison reads each pair of opacity masks once: tiles whose masks are nested, with two objects
+    /// that share the mask at each level, take one comparison for each level.
+    #[test]
+    fn nested_shared_opacity_masks_are_compared_level_by_level() {
+        const LEVELS: usize = 8;
+        let tile = |opacity: f32| {
+            let mut inner = Node::group(NodeId(1), vec![]);
+            inner.opacity = opacity;
+            let mut mask = OpacityMask::new(inner, true);
+            let masked = |id: u64, mask: &OpacityMask| Arc::new(Node::group(NodeId(id), vec![]).with_mask(Some(Box::new(mask.clone()))));
+            for _ in 1..LEVELS {
+                let members = vec![masked(2, &mask), masked(3, &mask)];
+                mask = OpacityMask::new(Node::group(NodeId(4), members), true);
+            }
+            PatternDef::new("Marks", vec![masked(5, &mask)])
+        };
+        let mut d = Document::new(100.0, 100.0);
+        d.patterns = vec![tile(1.0)];
+        let lib = StyleLibrary { patterns: vec![tile(1.0), tile(0.5)], ..Default::default() };
+        let brushes = Brushes::new(&d, &lib);
+        super::TREES_COMPARED.set(0);
+        assert!(matching_pattern(&d, &lib.patterns[0], &brushes).is_some());
+        assert_eq!(super::TREES_COMPARED.replace(0), LEVELS + 1);
+        assert!(super::same_tile(&d, &d.patterns[0], &lib.patterns[0], &brushes));
+        assert_eq!(super::TREES_COMPARED.replace(0), LEVELS + 1);
+        assert!(!super::same_tile(&d, &d.patterns[0], &lib.patterns[1], &brushes));
     }
 
     #[test]
