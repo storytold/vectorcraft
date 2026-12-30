@@ -459,9 +459,13 @@ pub fn left_out_warning(left_out: &craft_dwg::Unwritten, files: usize) -> Option
         return None;
     }
     let kinds: Vec<String> = left_out.iter().map(|(kind, n)| format!("{kind} × {n}")).collect();
-    let of = if files > 1 { format!("these {files} drawings") } else { "this drawing".to_string() };
-    let records = if total == 1 { "record" } else { "records" };
-    Some(format!("DWG: {total} {records} of {of} can't be written in this DWG version and were left out ({})", kinds.join(", ")))
+    let kinds = kinds.join(", ");
+    Some(match (total, files) {
+        (1, 0..=1) => format!("DWG: {total} record of this drawing can't be written in this DWG version and was left out ({kinds})"),
+        (_, 0..=1) => format!("DWG: {total} records of this drawing can't be written in this DWG version and were left out ({kinds})"),
+        (1, _) => format!("DWG: {total} record of these {files} drawings can't be written in this DWG version and was left out ({kinds})"),
+        _ => format!("DWG: {total} records of these {files} drawings can't be written in this DWG version and were left out ({kinds})"),
+    })
 }
 
 /// craft-dwg's message or note on reading a DWG, in VectorCraft's words.
@@ -846,8 +850,12 @@ mod tests {
         assert_eq!(left_out_warning(&craft_dwg::Unwritten::new(), 1), None);
         let one: craft_dwg::Unwritten = [("ACME_WIDGET".to_string(), 1)].into_iter().collect();
         let w = left_out_warning(&one, 1).unwrap();
-        assert!(w.contains("1 record of this drawing") && w.contains("ACME_WIDGET × 1"), "{w}");
+        assert!(w.contains("1 record of this drawing") && w.ends_with("was left out (ACME_WIDGET × 1)"), "{w}");
+        let w = left_out_warning(&one, 3).unwrap();
+        assert!(w.contains("1 record of these 3 drawings") && w.ends_with("was left out (ACME_WIDGET × 1)"), "{w}");
         let some: craft_dwg::Unwritten = [("ACME_WIDGET".to_string(), 2), ("ACME_OBJECT".to_string(), 1)].into_iter().collect();
+        let w = left_out_warning(&some, 1).unwrap();
+        assert!(w.contains("3 records of this drawing") && w.ends_with("were left out (ACME_OBJECT × 1, ACME_WIDGET × 2)"), "{w}");
         let w = left_out_warning(&some, 3).unwrap();
         assert!(w.contains("3 records of these 3 drawings") && w.contains("ACME_OBJECT × 1, ACME_WIDGET × 2"), "{w}");
     }

@@ -5505,10 +5505,14 @@ fn unpreserved_note(doc: &Document, reads: &[(Vec<NodeId>, Read)]) -> Option<Str
         .filter(|id| stored(doc, **id).is_some_and(Node::is_distorted_image))
         .map(|id| id.0.to_string())
         .collect();
-    let images = if ids.len() == 1 { "image" } else { "images" };
-    (!ids.is_empty()).then(|| {
-        format!("preserve was not applied to {images} {}: an image changed by Perspective Distort or Free Distort keeps its corners", ids.join(", "))
-    })
+    match ids.as_slice() {
+        [] => None,
+        [id] => Some(format!("preserve was not applied to image {id}: an image changed by Perspective Distort or Free Distort keeps its corners")),
+        _ => {
+            let ids = ids.join(", ");
+            Some(format!("preserve was not applied to images {ids}: an image changed by Perspective Distort or Free Distort keeps its corners"))
+        }
+    }
 }
 
 /// `links.relink {scope: "missingInFolder"}`: the other missing links of `st` (not `given`; only

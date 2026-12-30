@@ -317,6 +317,9 @@
 //! `foreign-href` also reads code that ships: the link of an XML element read as the first `href` in any
 //! namespace, so an `xlink:href` before a plain `href` wins ([`foreign_href`]).
 //!
+//! `spliced-plural` also reads code that ships: a message that puts the singular or the plural form of a
+//! word into a sentence, which a translation cannot match as a whole ([`spliced_plural`]).
+//!
 //! `english-label` also reads code that ships: a menu or a radio row of the interface that shows the English
 //! `label()` of its choices without `tl!` ([`english_label`]).
 //!
@@ -452,6 +455,7 @@ mod shared_process;
 mod shared_state;
 mod shared_test;
 mod silent_cut;
+mod spliced_plural;
 mod subset;
 mod tag_count;
 mod test_only_fn;
@@ -613,6 +617,7 @@ pub enum Rule {
     ParamInEdit,
     DroppedNotes,
     ForeignHref,
+    SplicedPlural,
     EnglishLabel,
     ClearedCache,
     IdleFrame,
@@ -720,6 +725,7 @@ impl Rule {
         Rule::ParamInEdit,
         Rule::DroppedNotes,
         Rule::ForeignHref,
+        Rule::SplicedPlural,
         Rule::EnglishLabel,
         Rule::ClearedCache,
         Rule::IdleFrame,
@@ -827,6 +833,7 @@ impl Rule {
             Rule::ParamInEdit => "param-in-edit",
             Rule::DroppedNotes => "dropped-notes",
             Rule::ForeignHref => "foreign-href",
+            Rule::SplicedPlural => "spliced-plural",
             Rule::EnglishLabel => "english-label",
             Rule::ClearedCache => "cleared-cache",
             Rule::IdleFrame => "idle-frame",
@@ -1077,6 +1084,9 @@ impl Rule {
             Rule::ForeignHref => {
                 "take the link from `link` or `link_of` in `crates/svg/src/import/budget.rs`, or look for an `href` whose `namespace()` is `None` first and for the XLink one after it"
             }
+            Rule::SplicedPlural => {
+                "write two whole sentences, one for 1 and one for other counts, both with the count: `if n == 1 { format!(\"{n} page was left out\") } else { format!(\"{n} pages were left out\") }`. A catalog translates a message as a whole"
+            }
             Rule::EnglishLabel => {
                 "translate the text where it is shown, as in `Entry::new(mode, tl!(mode.label()))`: the `label()` of a type outside the interface is English. If the names are the same in every language, say so in an allow comment"
             }
@@ -1201,9 +1211,9 @@ fn route_gate_changed(
 /// inline module, an allow comment left it out, a parameter that is copied had another type, or an
 /// import gave the name of the start to other code. The same holds for the hits of `refused-boolean`,
 /// `uncut-outline`, `kept-renderer`, `random-source`, `path-slash`, `lost-setting`, `param-in-edit`,
-/// `dropped-notes`, `foreign-href` and `english-label`, and of `cleared-cache` when the function starts to
-/// make textures, which read the code that ships too, and of `unchecked-row` and `dropped-range`, whose
-/// hit is on the row or the field while a later call or statement can lead to it.
+/// `dropped-notes`, `foreign-href`, `spliced-plural` and `english-label`, and of `cleared-cache` when the
+/// function starts to make textures, which read the code that ships too, and of `unchecked-row` and
+/// `dropped-range`, whose hit is on the row or the field while a later call or statement can lead to it.
 /// An `idle-frame` hit also counts if a setup function lost its wait for fonts.
 fn counts_unchanged(hit: &Hit) -> bool {
     matches!(
@@ -1224,6 +1234,7 @@ fn counts_unchanged(hit: &Hit) -> bool {
             | Rule::ParamInEdit
             | Rule::DroppedNotes
             | Rule::ForeignHref
+            | Rule::SplicedPlural
             | Rule::EnglishLabel
             | Rule::ClearedCache
             | Rule::IdleFrame
@@ -3981,6 +3992,7 @@ pub fn lint_file(path: &str, src: &str, ctx: &Ctx) -> Vec<Hit> {
     hits.extend(lost_setting::hits(&file, inherited_cfgs));
     hits.extend(dropped_notes::hits(&file, inherited_cfgs));
     hits.extend(foreign_href::hits(&file, inherited_cfgs));
+    hits.extend(spliced_plural::hits(&file, inherited_cfgs));
     hits.extend(param_in_edit::hits(&file, inherited_cfgs));
     hits.extend(english_label::hits(&file, inherited_cfgs));
     hits.extend(cleared_cache::hits(&file, inherited_cfgs));

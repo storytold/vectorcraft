@@ -748,6 +748,24 @@ fn relink_embed_and_unembed_keep_a_distorted_images_corners() {
     assert!(near(centre_colour(&s.doc().unwrap().doc), RED));
 }
 
+#[test]
+fn relink_reports_one_preserve_warning_for_two_distorted_images() {
+    let dir = Folder::new("distorted-relink-pair");
+    let (photo, other) = (dir.file("photo.png"), dir.file("other.png"));
+    write(&photo, &png(20, 10, RED));
+    write(&other, &png(60, 20, BLUE));
+    let mut s = session();
+    let (a, b) = (place(&mut s, &photo), place(&mut s, &photo));
+    for id in [a, b] {
+        s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
+        s.execute("object.distort", &json!({"corners": [[150, 100], [250, 110], [260, 200], [140, 190]]})).unwrap();
+    }
+    let r = s.execute("links.relink", &json!({"ids": [a.0, b.0], "path": other, "preserve": "fileDimensions"})).unwrap();
+    let warning =
+        format!("preserve was not applied to images {}, {}: an image changed by Perspective Distort or Free Distort keeps its corners", a.0, b.0);
+    assert_eq!(r, json!({"relinked": [a.0, b.0], "notFound": [], "warnings": [warning]}));
+}
+
 /// Place with Replace of a distorted image by an image file keeps its corners, in one undo step:
 /// the new file's pixels fill them, the new image is linked to that file, and its transform is the
 /// old image's scaled to the new pixel size. Undo brings the old image back between the same

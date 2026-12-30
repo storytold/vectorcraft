@@ -297,8 +297,13 @@ fn loaded_art(
     }
     let n = l.doc.artboards.len();
     let board = (page as usize).checked_sub(1).and_then(|i| l.doc.artboards.get(i)).map(|a| a.rect);
-    let artboards = if n == 1 { "artboard" } else { "artboards" };
-    let board = board.ok_or_else(|| bad(cmd, format!("page {page}: `{file}` has {n} {artboards}")))?;
+    let board = board.ok_or_else(|| {
+        if n == 1 {
+            bad(cmd, format!("page {page}: `{file}` has {n} artboard"))
+        } else {
+            bad(cmd, format!("page {page}: `{file}` has {n} artboards"))
+        }
+    })?;
     // Native and restored page artwork stores the fill outside the layers we extract.
     if let Some(filled) = l.doc.with_artboard_fills([page as usize - 1]) {
         l.doc = filled;

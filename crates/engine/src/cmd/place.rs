@@ -1081,9 +1081,7 @@ fn place_vector(p: &Value, cmd: &str, name: String, read: VectorRead, page: usiz
         let bounds = if frame.is_none() { placed_bounds(&symbols, &nodes, matches!(format.id, "svg" | "svgz")) } else { None };
         (nodes, frame, bounds)
     } else {
-        let n = doc.artboards.len();
-        let pages = if n == 1 { "page" } else { "pages" };
-        let board = doc.artboards.get(page - 1).map(|a| a.rect).ok_or_else(|| bad(cmd, format!("page {page}: `{name}` has {n} {pages}")))?;
+        let board = doc.artboards.get(page - 1).map(|a| a.rect).ok_or_else(|| no_page(cmd, page, &name, doc.artboards.len()))?;
         // An EPS file's art is whatever lies on the artboard.
         let (nodes, bounds) = on_artboard(&symbols, &layers, board, crop);
         (nodes, crop.then_some(board), bounds)
@@ -1381,9 +1379,7 @@ pub(crate) fn pdf_art(
     // The page placed is a PDF import's only one, with one layer; the editing data's art is
     // whatever lies on the artboard.
     let index = if alone { index } else { 0 };
-    let n = doc.artboards.len();
-    let pages = if n == 1 { "page" } else { "pages" };
-    let board = doc.artboards.get(index).map(|a| a.rect).ok_or_else(|| bad(cmd, format!("page {page}: `{name}` has {n} {pages}")))?;
+    let board = doc.artboards.get(index).map(|a| a.rect).ok_or_else(|| no_page(cmd, page, &name, doc.artboards.len()))?;
     let pages = if alone { &layers[..] } else { layers.get(index..=index).unwrap_or_default() };
     let (nodes, bounds) = on_artboard(&symbols, pages, board, !bounding);
     let clip = (!bounding).then_some(board);
@@ -2443,6 +2439,11 @@ impl Session {
 fn no_art(cmd: &str, what: &str, warnings: &[String]) -> EngineError {
     let none = format!("{what} has no art to place");
     bad(cmd, if warnings.is_empty() { none } else { format!("{none}: {}", warnings.join("; ")) })
+}
+
+/// The error of command `cmd` for `page`, which the file `name` with `n` pages does not have.
+fn no_page(cmd: &str, page: usize, name: &str, n: usize) -> EngineError {
+    if n == 1 { bad(cmd, format!("page {page}: `{name}` has {n} page")) } else { bad(cmd, format!("page {page}: `{name}` has {n} pages")) }
 }
 
 fn place(s: &mut Session, p: &Value) -> Result<Value> {
