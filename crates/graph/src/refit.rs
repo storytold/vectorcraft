@@ -394,7 +394,7 @@ fn take_ids(n: &mut Node, from: &Node) {
 
 /// `mark` as it is saved, with ids of `d` and without the wrap shapes of its type.
 fn comparable(d: &mut Document, mark: &Node) -> Option<Value> {
-    let mut n = d.reid(mark);
+    let mut n = d.reid_with_connectors(mark);
     each_mut(&mut n, &mut |n| {
         if let NodeKind::Text(t) = &mut n.kind {
             t.wrap.clear();

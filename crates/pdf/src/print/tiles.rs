@@ -640,7 +640,11 @@ mod tests {
         override_opacity_only(&mut doc, &[], 1.0);
 
         let (drawn, tiles) = overprinting_tiles(&doc).unwrap();
+        assert_eq!(tiles.patterns.keys().collect::<Vec<_>>(), ["Art"]);
         assert!(drawn.pattern(&tiles.patterns["Art"]).is_some());
+
+        override_opacity_only(&mut doc, &[], 0.0);
+        assert!(overprinting_tiles(&doc).is_none(), "no instance shows the stroke");
     }
 
     #[test]

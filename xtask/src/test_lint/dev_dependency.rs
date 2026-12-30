@@ -16,6 +16,7 @@
 //!   does that for all of its modules, and also for `::wgpu`. In a block with a `*` import from the package, a
 //!   name that any of its files gives to something else.
 //! - The code of a build script, an example and a fuzz target, and of a package in the folder of another one.
+//! - A file outside `src`, as `build/tables.rs`, that uses a crate of `[build-dependencies]`.
 //!
 //! The rule goes by the name that the manifest has for a dependency. It misses a crate whose library has
 //! another name than its package. It does not follow a `*` import to its module, so a file that uses the name
@@ -70,15 +71,12 @@ fn names(packages: BTreeSet<String>, read: &dyn Fn(&str) -> Option<String>) -> N
 
 /// The names in code of the crates that `manifest` lists for the tests and not for the code that ships.
 fn dev_only(manifest: &str) -> BTreeSet<String> {
-    let in_code = |name: &str| name.trim_matches(['"', '\'']).replace('-', "_");
     let (mut of_tests, mut others) = (BTreeSet::new(), BTreeSet::new());
     for (key, value) in entries(manifest) {
         if key == "package.name" || key == "lib.name" {
             others.insert(in_code(&value));
         }
-        // `dev-dependencies.NAME`, `target.'cfg(unix)'.dependencies.NAME.features`.
-        let Some((kind, dependency)) = key.rsplit_once("dependencies.") else { continue };
-        let name = in_code(dependency.split('.').next().unwrap_or(dependency));
+        let Some((kind, name)) = dependency(&key) else { continue };
         if kind.ends_with("dev-") {
             of_tests.insert(name);
         } else if !kind.ends_with("build-") {
@@ -86,6 +84,28 @@ fn dev_only(manifest: &str) -> BTreeSet<String> {
         }
     }
     of_tests.difference(&others).cloned().collect()
+}
+
+/// The name in code of a crate or a package.
+fn in_code(name: &str) -> String {
+    name.trim_matches(['"', '\'']).replace('-', "_")
+}
+
+/// The crate that the manifest entry `key` is about, by its name in code, after what is in front of
+/// `dependencies` there: `dev-dependencies.NAME`, `target.'cfg(unix)'.dependencies.NAME.features`.
+fn dependency(key: &str) -> Option<(&str, String)> {
+    let (kind, dependency) = key.rsplit_once("dependencies.")?;
+    Some((kind, in_code(dependency.split('.').next().unwrap_or(dependency))))
+}
+
+/// Whether `file` is outside `src` and the build script of its package has the crate `name`. Such a file is a
+/// module of the build script, which the tests can have too.
+fn is_for_build_script(file: &Code, name: &str, read: &dyn Fn(&str) -> Option<String>) -> bool {
+    let has_it = |manifest: String| {
+        let entries = entries(&manifest);
+        entries.iter().filter_map(|(key, _)| dependency(key)).any(|(kind, of)| kind.ends_with("build-") && of == name)
+    };
+    in_src(&file.package, file.path).is_none() && read(&format!("{}/Cargo.toml", file.package)).is_some_and(has_it)
 }
 
 /// Whether the text of a file has one of the names of its package.
@@ -125,7 +145,8 @@ fn hits(sources: &[(String, String)], names: &Names, cfgs: &Cfgs, read: &dyn Fn(
             binds: bound.contains(&(file.package.as_str(), name)),
             renames: !own.is_empty() && own.iter().all(|root| root.renamed.contains(name)),
         };
-        found.extend(names[&file.package].iter().filter_map(|name| file.hit(name, &elsewhere(name))));
+        let hit = |name: &String| file.hit(name, &elsewhere(name)).filter(|_| !is_for_build_script(file, name, read));
+        found.extend(names[&file.package].iter().filter_map(hit));
     }
     found
 }
@@ -455,6 +476,16 @@ mod tests {
         assert_eq!(hits_in(&[parent, from_crate]), [("src/child.rs".to_owned(), 2)]);
         // Nothing in the package gives the name to something else.
         assert_eq!(hits_in(&[with_glob]), [("src/child.rs".to_owned(), 2)]);
+    }
+
+    #[test]
+    fn a_module_of_the_build_script_can_use_the_crates_of_the_script() {
+        let src = "use vectorcraft_color::Color;\n".to_owned();
+        let sources = ["build/cut.rs", "src/cut.rs"].map(|path| (format!("crates/x/{path}"), src.clone()));
+        let paths = |manifest: String| all(&sources, &Cfgs::new(), &|path| (path == "crates/x/Cargo.toml").then(|| manifest.clone())).into_iter();
+        let with_script = format!("{MANIFEST}\n[build-dependencies]\nvectorcraft-color = \"1\"\n");
+        assert_eq!(paths(with_script).map(|hit| hit.path).collect::<Vec<_>>(), ["crates/x/src/cut.rs"]);
+        assert_eq!(paths(MANIFEST.to_owned()).map(|hit| hit.path).collect::<Vec<_>>(), ["crates/x/build/cut.rs", "crates/x/src/cut.rs"]);
     }
 
     #[test]
