@@ -467,6 +467,45 @@ mod slot_tests {
         }
     }
 
+    /// The lines along the edges of the title bar, the Control bar, the Help bar and the status bar meet no button of the
+    /// bars, and the status bar's snapping buttons stand on the line of its other buttons.
+    #[test]
+    fn the_lines_along_the_bars_meet_no_button() {
+        const WIDTH: f32 = 1600.0;
+        for contrast in ["standard", "high"] {
+            let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            app.session.prefs.ui_contrast = contrast.into();
+            let mut panel = Panel::new(app, draw);
+            panel.room(egui::vec2(WIDTH, 500.0));
+            for per_point in [1.0, 1.5, 2.0] {
+                let mut shapes = Vec::new();
+                for _ in 0..8 {
+                    shapes = panel.paint_at(per_point).0;
+                }
+                let lines: Vec<egui::Rect> = shapes
+                    .iter()
+                    .filter(|shape| matches!(shape, egui::Shape::LineSegment { .. }))
+                    .map(egui::Shape::visual_bounding_rect)
+                    .filter(|line| line.width() >= WIDTH && line.height() < 2.0)
+                    .collect();
+                assert_eq!(lines.len(), 4, "{contrast} contrast at {per_point}: each bar has one line along it: {lines:?}");
+                for name in ["Home", "Panel menu", "Show", "Smart Guides", "Snap to Point", "Snap to Grid", "Snapping"] {
+                    for button in panel.rects(name) {
+                        for line in &lines {
+                            assert!(
+                                button.bottom() <= line.top() || button.top() >= line.bottom(),
+                                "{contrast} contrast at {per_point}: the line {line:?} covers a part of {name} at {button:?}"
+                            );
+                        }
+                    }
+                }
+                let (show, snap) = (panel.rect("Show"), panel.rect("Snap to Grid"));
+                assert!((show.center().y - snap.center().y).abs() < 0.5, "{contrast} contrast at {per_point}: {show:?} and {snap:?}");
+            }
+        }
+    }
+
     /// Unchanged shell slots replay, and their actual pixels match fresh callbacks in the same scope.
     #[test]
     fn versioned_shell_slots_preserve_pixels_and_refresh_visible_settings() {
