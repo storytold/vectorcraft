@@ -1241,6 +1241,7 @@ fn end_tool_hover(app: &mut VectorcraftApp, view: ViewInfo, button_down: bool) {
 /// Takes the pointer and keys through the host, updates the view and finds the document point under the pointer.
 /// The returned view info is for painting overlays after the canvas has settled its transform.
 pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (ToolHostResponse, Option<ViewInfo>) {
+    app.canvas.rotate_view_ran = false;
     if crate::dialogs::three_d::gizmo_shown(app) {
         // The 3D dialog's gizmo owns the pointer.
         app.canvas.tool_hover = ToolHover::None;
@@ -1316,6 +1317,7 @@ pub(super) fn run(app: &mut VectorcraftApp, ui: &mut Ui, pass: &ToolPass) -> (To
                 response
             }
             "rotateView" => {
+                app.canvas.rotate_view_ran = true;
                 app.canvas.hand = None;
                 app.canvas.zoom_tool = None;
                 let mut rotate = app.canvas.rotate_view_tool.take().unwrap_or_default();

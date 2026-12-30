@@ -106,6 +106,7 @@ pub const PREF_PLACEMENT: &[Page] = &[
                     "zoomWithMouseWheel",
                     "ctrlWheelScrollsSideways",
                     "trackpadRotateView",
+                    "rotatedViewCrossGuide",
                     "panWithSpaceWithoutClick",
                     "scrubNumericFields",
                     "altSelectsMenuBar",
