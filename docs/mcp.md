@@ -6453,7 +6453,8 @@ throws a `TypeError`, since that engine was made without the ECMAScript 2015 bui
 an engine that `#targetengine` keeps reads each run the way that run's script does. A `.js` script, a `.mjs` file,
 and a run with `module: true` also have the
 globals `Proxy`, with `Proxy.revocable`, and `Reflect` (https://262.ecma-international.org/11.0/, sections 9.5, 26.1
-and 26.2), with string and Symbol property keys. A trap is a script call: it takes fuel and counts against the limit on nested calls.
+and 26.2), with string and Symbol property keys. A trap is a script call: it takes fuel and counts against the limit on nested calls. The argument list given to an
+`apply` or `construct` trap takes one unit of fuel for each argument.
 The copy of the property name it is given, key lists retained by enumeration callers, and the names retained during
 a `for-in` prototype walk count against the heap limit. Each name an `ownKeys` trap returns takes fuel for its
 UTF-16 code units. The `ownKeys` invariant check takes one unit of fuel for each of the target's own keys. When the
@@ -6525,7 +6526,8 @@ Deleting a binding in a `with` scope calls the proxy's `deleteProperty`
 trap without first calling its `getOwnPropertyDescriptor` trap. Target descriptor values and accessors stay
 reachable during proxy callbacks, including callbacks that revoke a nested target proxy.
 A `with` scope checks `Symbol.unscopables` after finding a property. If that lookup returns an object whose
-property for the binding name is truthy, resolution continues in the outer scope. Each read calls a proxy's `get` trap
+property for the binding name is truthy, resolution continues in the outer scope.
+`Array.prototype[Symbol.unscopables]` lists the array methods that ECMAScript 2015 and later added. Each read calls a proxy's `get` trap
 when its receiver is a proxy.
 `Reflect.set` and ordinary assignment ignore invalid numeric indices found on a typed-array prototype
 without creating a property on the receiver; when that typed array is the receiver, the value is converted to a
