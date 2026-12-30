@@ -247,12 +247,12 @@ impl ThumbSource<BookmarkThumb> for BookmarkThumbs {
     }
 
     /// The state's identity (a bookmark that follows its state to a new document draws again), the
-    /// state's color settings, stroke trimming and the text layout inputs.
+    /// state's color settings with the installed plug-ins, stroke trimming and the text layout inputs.
     fn revision(&self, key: &BookmarkThumb, _request: &ThumbRequest) -> Revision {
         let state = self.state(key);
         let at = state.map_or(0, |state| state.as_ptr() as usize);
-        let colors = state.and_then(Weak::upgrade).map(|doc| vectorcraft_render::color_settings_key(&state_colors(&doc)));
-        Revision::of(&(at, colors, self.trim, self.layout_inputs))
+        let drawn = state.and_then(Weak::upgrade).map(|doc| super::picture_key_of(&state_colors(&doc)));
+        Revision::of(&(at, drawn, self.trim, self.layout_inputs))
     }
 
     fn render(&self, key: &BookmarkThumb, request: &ThumbRequest) -> ThumbRender {
@@ -286,7 +286,7 @@ fn picture_region(doc: &Document) -> DRect {
 /// them, as exported (template layers and guides left out).
 fn render_state(doc: &Document, side: u32) -> vectorcraft_render::Rendered<Vec<u32>> {
     thread_local! {
-        static RENDERER: std::cell::RefCell<vectorcraft_render::Renderer> = std::cell::RefCell::new(vectorcraft_render::Renderer::new());
+        static RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
     }
     let region = picture_region(doc);
     let scale = f64::from(side) / region.width().max(region.height()).max(f64::EPSILON);
@@ -1445,8 +1445,9 @@ mod tests {
         }
 
         let mut app = app_with_two_rectangles();
-        // The app's scan of the installed fonts has ended: its end changes every picture's revision.
-        let _steady = vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global());
+        // The app's scan of the installed fonts has ended: its end changes every picture's revision, and so does a
+        // plug-in that another test installs.
+        let _steady = (vectorcraft_text::test_fonts::steady_fonts(vectorcraft_text::FontDb::global()), vectorcraft_plugins::steady::steady_plugins());
         app.run("history.addBookmark", json!({"index": 0})).unwrap();
         app.run("history.addBookmark", json!({})).unwrap();
         let st = app.session.active().unwrap();
@@ -1487,6 +1488,7 @@ mod tests {
 
     #[test]
     fn bookmark_thumbnail_revision_changes_with_text_layout_inputs() {
+        let _steady = vectorcraft_plugins::steady::steady_plugins();
         let mut app = app_with_two_rectangles();
         app.run("history.addBookmark", json!({})).unwrap();
         let st = app.session.active().unwrap();
@@ -1498,7 +1500,30 @@ mod tests {
     }
 
     #[test]
+    fn bookmark_thumbnail_revision_changes_with_installed_plugins() {
+        use vectorcraft_plugins::{registry, steady::steady_plugins, wat as tpl};
+
+        let _steady = steady_plugins();
+        let mut app = app_with_two_rectangles();
+        app.run("history.addBookmark", json!({})).unwrap();
+        let st = app.session.active().unwrap();
+        let key = BookmarkThumb { uid: st.uid, id: st.history.bookmarks()[0].id };
+        let source = BookmarkThumbs::of(&st.history);
+        let request = ThumbRequest::for_cell(32.0, 1.0);
+        let before = source.revision(&key, &request);
+        assert_eq!(source.revision(&key, &request), before, "the same plug-ins keep the picture");
+        let id = "test.ui.bookmark.picture";
+        let effect = tpl::module(&tpl::manifest(id, "effect", "{}"), tpl::ECHO, "", 1);
+        registry::install_bytes(&wat::parse_str(effect).unwrap()).unwrap();
+        let installed = source.revision(&key, &request);
+        assert!(registry::remove(id));
+        assert_ne!(installed, before, "a plug-in was installed");
+        assert_ne!(source.revision(&key, &request), installed, "the plug-in was removed");
+    }
+
+    #[test]
     fn bookmark_thumbnail_revision_changes_with_stroke_trimming() {
+        let _steady = vectorcraft_plugins::steady::steady_plugins();
         let mut app = app_with_two_rectangles();
         app.run("history.addBookmark", json!({})).unwrap();
         let st = app.session.active().unwrap();
@@ -1572,6 +1597,7 @@ mod tests {
     /// that state; a bookmark whose state has gone draws nothing.
     #[test]
     fn a_bookmarks_picture_is_drawn_from_its_state() {
+        let _steady = vectorcraft_plugins::steady::steady_plugins();
         let mut app = app_with_two_rectangles();
         app.run("history.addBookmark", json!({ "index": 0 })).unwrap();
         app.run("history.addBookmark", json!({ "index": 2 })).unwrap();

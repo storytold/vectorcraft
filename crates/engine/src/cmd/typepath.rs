@@ -68,7 +68,7 @@ pub(crate) fn recorded_targets(s: &Session, p: &Value, cmd: &str) -> Result<Opti
     }
     let ids = replayable_frames(s).ok_or_else(invalid)?;
     // The gradient commands leave out the art of graph designs, as `gradient_targets` does live.
-    let gradient = cmd == "paint.setGradientGeom" || cmd.starts_with("paint.freeform.");
+    let gradient = matches!(cmd, "paint.setGradientGeom" | "paint.editGradient") || cmd.starts_with("paint.freeform.");
     let kept = |id: &NodeId| !gradient || s.active().is_some_and(|st| !st.doc.is_graph_design_art(*id));
     if p.get("recordedSingleTypePath") == Some(&Value::Bool(true)) && ids.len() != 1 {
         return Err(super::bad(cmd, "the saved point edit needs exactly one text frame selected"));
@@ -121,7 +121,7 @@ pub(crate) fn gradient_targets(s: &Session, p: &Value) -> Result<Vec<NodeId>> {
 
 /// The stored fills and strokes of `n`'s type path, in paint order (none for anything but type),
 /// read without building the type path's geometry.
-fn stored_items(n: &Node) -> &[vectorcraft_doc::AppearanceItem] {
+pub(crate) fn stored_items(n: &Node) -> &[vectorcraft_doc::AppearanceItem] {
     match &n.kind {
         NodeKind::Text(t) => t.type_path_paint.as_deref().map_or(&[], |ap| ap.items.as_slice()),
         _ => &[],
@@ -252,7 +252,9 @@ pub(crate) fn edit(s: &mut Session, ids: &[NodeId], label: &str, mut f: impl FnM
         && s.active().and_then(|st| st.doc.node(id)).is_some_and(|n| stored_items(n).iter().any(|it| it.is_fill()))
     {
         rows_changed(s);
+        let before = s.active_appearance_item.clone();
         s.reactivate_appearance_item(index + 1);
+        s.remember_preview_appearance_remap(before);
     }
     Ok(changed)
 }

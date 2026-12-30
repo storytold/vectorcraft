@@ -397,7 +397,7 @@ impl Document {
             metadata: DocMetadata::default(),
             raster_effects: RasterEffectsSettings::default(),
             last_view: None,
-            transparency_grid: false,
+            transparency_grid: None,
             layers_open: None,
             color_profiles: ColorProfiles::default(),
             profile_owners: Default::default(),
@@ -473,6 +473,11 @@ impl Document {
 
     pub fn peek_next_id(&self) -> u64 {
         self.next_id
+    }
+
+    /// How many ids are left to give out.
+    pub fn ids_left(&self) -> u64 {
+        MAX_NEXT_ID.saturating_sub(self.next_id)
     }
 
     /// Makes the next id at least `id`, so ids below it are not given out again.

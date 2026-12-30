@@ -5580,6 +5580,12 @@ digits	Malayalam	Malayalam
 	Live curve fitting	Kurvetilpasning undervejs
 	The document has no colour swatches.	Dokumentet har ingen farveprøver.
 	Style Name:	Typografinavn:
+page-box	Art	Grafik
+page-box	Bleed	Beskæring
+page-box	Bounding Box	Afgrænsningsboks
+page-box	Crop	Synligt sideområde
+page-box	Media	Medie
+page-box	Trim	Færdigt format
 	Crop To	Beskær til
 	e.g. 1-3, 5	f.eks. 1-3, 5
 	First Page	Første side
@@ -6020,7 +6026,7 @@ antiAlias	Sharp	Skarp
 	Write pages longer than 200 in at full size in points	Skriv sider længere end 200 in i fuld størrelse i punkter
 	Left:	Venstre:
 	Mark as trapped	Markér som trappet
-	Marks and Bleeds	Mærker og udløb
+	Marks and Bleeds	Mærker og beskæring
 	Monochrome images	Monokrome billeder
 	Monochrome	Monokrom
 	New PDF Preset	Ny PDF-forudindstilling
@@ -6060,7 +6066,7 @@ antiAlias	Sharp	Skarp
 	Top:	Øverst:
 	Trim mark weight:	Vægt for beskæringsmærker:
 	Trim marks	Beskæringsmærker
-	Use document bleed settings	Brug dokumentets udløbsindstillinger
+	Use document bleed settings	Brug dokumentets beskæringsindstillinger
 	View PDF after saving	Vis PDF efter lagring
 	Warnings	Advarsler
 	CMYK profile in effect	CMYK-profil i brug
@@ -8663,8 +8669,8 @@ imageTrace	Outline	Kontur
 @msgplural	{n} image couldn't be decoded and shows as a crossed box|{n} images couldn't be decoded and show as crossed boxes	{n} billede kunne ikke afkodes og vises som en overkrydset boks|{n} billeder kunne ikke afkodes og vises som overkrydsede bokse
 @msgplural	{n} linked image changed on disk: Update Links shows the new version|{n} linked images changed on disk: Update Links shows the new versions	{n} linket billede er ændret på disken: Opdatér links viser den nye version|{n} linkede billeder er ændret på disken: Opdatér links viser de nye versioner
 @msgplural	Updated {n} linked file changed on disk|Updated {n} linked files changed on disk	Opdaterede {n} linket fil ændret på disken|Opdaterede {n} linkede filer ændret på disken
-@msg	the document sets a bleed that this PDF/X file leaves out: turn on Use document bleed settings	dokumentet angiver et udløb, som denne PDF/X-fil udelader: slå „Brug dokumentets udløbsindstillinger“ til
-@msgplural	{n} object reaches the trim edge but stops short of the bleed|{n} objects reach the trim edge but stop short of the bleed	{n} objekt når til beskæringskanten, men stopper før udløbet|{n} objekter når til beskæringskanten, men stopper før udløbet
+@msg	the document sets a bleed that this PDF/X file leaves out: turn on Use document bleed settings	dokumentet angiver en beskæring, som denne PDF/X-fil udelader: slå „Brug dokumentets beskæringsindstillinger“ til
+@msgplural	{n} object reaches the trim edge but stops short of the bleed|{n} objects reach the trim edge but stop short of the bleed	{n} objekt når til kanten af det færdige format, men går ikke langt nok ud i beskæringen|{n} objekter når til kanten af det færdige format, men går ikke langt nok ud i beskæringen
 @msgplural	Exported {what} with {n} note: {first}|Exported {what} with {n} notes: {first}	Eksporterede {what} med {n} note: {first}|Eksporterede {what} med {n} noter: {first}
 @msgplural	{n} font file is now in {folder}|{n} font files are now in {folder}	{n} skrifttypefil er nu i {folder}|{n} skrifttypefiler er nu i {folder}
 @msgplural	{n} font file is now in {folder}; {failed} couldn't be added: {reason}|{n} font files are now in {folder}; {failed} couldn't be added: {reason}	{n} skrifttypefil er nu i {folder}; {failed} kunne ikke tilføjes: {reason}|{n} skrifttypefiler er nu i {folder}; {failed} kunne ikke tilføjes: {reason}

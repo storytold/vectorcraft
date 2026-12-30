@@ -7,7 +7,7 @@
 //! swatch names and export formats instead of a fixed list that goes stale.
 
 use serde_json::{Value, json};
-use vectorcraft_engine::cmd::fileio::FORMATS;
+use vectorcraft_engine::cmd::fileio::written_formats;
 
 use crate::backend::Backend;
 
@@ -52,7 +52,7 @@ impl Values {
 /// The values of one live catalogue, read fresh so a suggestion is never stale.
 pub(crate) fn live_values(b: &mut dyn Backend, live: Live) -> Vec<String> {
     match live {
-        Live::Formats => FORMATS.iter().filter(|f| f.write).map(|f| f.id.to_string()).collect(),
+        Live::Formats => written_formats().map(|f| f.id.to_string()).collect(),
         Live::TracePresets => names(b, "imageTrace.presets", Some("presets")),
         Live::Effects => names(b, "effect.list", Some("catalog")),
         // The command catalogue is a control method, not an engine command.
@@ -698,8 +698,12 @@ mod tests {
 
         // A nonsense prefix falls back to substring matches, and never exceeds 100.
         let v = complete(b.as_mut(), &json!({"ref": {"type": "ref/prompt", "name": "export-set"}, "argument": {"name": "formats", "value": ""}}));
-        let all = v["completion"]["values"].as_array().unwrap().len();
+        let formats = v["completion"]["values"].as_array().unwrap();
+        let all = formats.len();
         assert!(all > 3, "formats should answer: {v}");
+        // DWG only in a build that writes it.
+        let offers = |id: &str| formats.contains(&json!(id));
+        assert_eq!((offers("dxf"), offers("dwg")), (true, vectorcraft_engine::dwg::DECODES), "{v}");
         assert!(v["completion"]["total"].as_u64().unwrap() >= all as u64);
     }
 

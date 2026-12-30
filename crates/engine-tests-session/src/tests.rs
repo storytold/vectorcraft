@@ -27,6 +27,7 @@ mod journal;
 pub(super) mod large_edits;
 mod layers;
 mod library;
+mod library_linked;
 mod library_notes;
 mod library_roots;
 mod library_text;
@@ -1542,12 +1543,9 @@ fn set_bounds_acts_on_direct_selected_anchors() {
     assert_eq!(points(&s), [(10.0, 0.0), (140.0, 20.0), (60.0, 100.0), (10.0, 100.0)]);
 }
 
-/// `object.setBounds` reads a `reference` past 8 as 8, the bottom-right point, as
-/// `object.transformEach` does, for a path selected whole and for direct-selected anchors. Before,
-/// 9 read as the bottom-left point, 2^32 as the bottom center, and a 32-bit build read 2^32 as the
-/// top-left point.
+/// A live bounds edit rejects a reference past 8. A saved step uses the bottom-right point.
 #[test]
-fn set_bounds_reads_a_reference_past_8_as_8() {
+fn set_bounds_rejects_a_live_reference_past_8_and_limits_a_saved_one() {
     for reference in [9, 1u64 << 32] {
         for anchors in [false, true] {
             let mut s = session();
@@ -1558,7 +1556,12 @@ fn set_bounds_reads_a_reference_past_8_as_8() {
             } else {
                 s.execute("select.set", &json!({"ids": [id.0]})).unwrap();
             }
-            s.execute("object.setBounds", &json!({"width": 50, "height": 50, "reference": reference})).unwrap();
+            let past = json!({"width": 50, "height": 50, "reference": reference});
+            let before = s.doc().unwrap().doc.clone();
+            let error = s.execute("object.setBounds", &past).unwrap_err().to_string();
+            assert!(error.contains("`reference` must be"), "{error}");
+            assert_eq!(s.doc().unwrap().doc, before);
+            s.replay("object.setBounds", &past).unwrap();
             let NodeKind::Path { path, .. } = &s.doc().unwrap().doc.node(id).unwrap().kind else { panic!("a path") };
             let points: Vec<(f64, f64)> = path.subpaths[0].anchors.iter().map(|a| (a.p.x.round(), a.p.y.round())).collect();
             assert_eq!(points, [(50.0, 50.0), (100.0, 50.0), (100.0, 100.0), (50.0, 100.0)], "reference {reference}, anchors {anchors}");
@@ -4438,11 +4441,17 @@ fn mosaic_preserves_display_samples(gray: bool) {
 
 #[test]
 fn object_mosaic_preserves_tagged_working_rgb() {
+    if !in_own_process("tests::object_mosaic_preserves_tagged_working_rgb") {
+        return;
+    }
     mosaic_tagged_rgb(vectorcraft_color::cms::PROPHOTO_RGB);
 }
 
 #[test]
 fn object_mosaic_uses_displayed_colors_of_other_rgb_profiles() {
+    if !in_own_process("tests::object_mosaic_uses_displayed_colors_of_other_rgb_profiles") {
+        return;
+    }
     mosaic_tagged_rgb(vectorcraft_color::cms::SRGB);
     mosaic_tagged_rgb(vectorcraft_color::cms::DISPLAY_P3);
 }
@@ -4488,9 +4497,6 @@ fn object_mosaic_uses_displayed_colors_of_a_linear_gray_profile() {
 
 fn mosaic_tagged_rgb(working: &str) {
     use vectorcraft_color::{Paint, cms};
-    if !in_own_process("tests::object_mosaic_preserves_tagged_working_rgb") {
-        return;
-    }
     let [r, g, b] = TAGGED_INK;
     let png = prophoto_png(12, 4, |x, _| {
         if x < 4 {
@@ -4653,7 +4659,7 @@ fn object_mosaic_refuses_columns_and_rows_that_are_not_whole_numbers() {
 }
 
 /// A new width or height, or a spacing, given as text or as another value that is not a number is an error naming the
-/// key, and no mosaic is made.
+/// key, and no mosaic is made. So is a spacing below 0.
 #[test]
 fn object_mosaic_refuses_a_size_or_spacing_given_as_text() {
     let mut s = session();
@@ -4667,6 +4673,8 @@ fn object_mosaic_refuses_a_size_or_spacing_given_as_text() {
         (json!({"spacingX": "4"}), "`spacingX` must be a number, not \"4\""),
         (json!({"spacingY": [4]}), "`spacingY` must be a number, not [4]"),
         (json!({"spacingX": null}), "`spacingX` must be a number, not null"),
+        (json!({"spacingX": -4}), "`spacingX` must be 0 or more, not -4"),
+        (json!({"spacingY": -0.5}), "`spacingY` must be 0 or more, not -0.5"),
     ] {
         let r = s.execute("object.createObjectMosaic", &p);
         assert!(matches!(&r, Err(EngineError::BadParams { msg: m, .. }) if m == msg), "{p}: {r:?}");
@@ -4674,6 +4682,26 @@ fn object_mosaic_refuses_a_size_or_spacing_given_as_text() {
     }
     let r = s.execute("object.createObjectMosaic", &json!({"columns": 2, "rows": 1, "width": 200})).unwrap();
     assert_eq!(r["tiles"], json!(2));
+}
+
+#[test]
+fn object_mosaic_uses_zero_for_negative_spacing_in_a_saved_step() {
+    let setup = || {
+        let mut s = session();
+        rect(&mut s, 0.0, 0.0, 100.0, 50.0);
+        s.execute("object.rasterize", &json!({"ppi": 72})).unwrap();
+        s
+    };
+    let mut replayed = setup();
+    let mut run = setup();
+    let params = |spacing: i32| json!({"columns": 2, "rows": 2, "spacingX": spacing, "spacingY": spacing});
+    let cmd = "object.createObjectMosaic";
+    let made = replayed.replay(cmd, &params(-4)).unwrap();
+    assert_eq!(made, run.execute(cmd, &params(0)).unwrap());
+    let id = NodeId(made["id"].as_u64().unwrap());
+    let saved_node = replayed.doc().unwrap().doc.node(id).unwrap();
+    let live_node = run.doc().unwrap().doc.node(id).unwrap();
+    assert!(saved_node == live_node);
 }
 
 /// Gray or Delete Raster given as text or as another value that is not true or false is an error naming the key. No

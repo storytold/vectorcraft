@@ -423,13 +423,20 @@ fn key_root(s: &Session, ids: &[NodeId]) -> Option<NodeId> {
     ids.iter().copied().find(|id| ancestry.contains(id))
 }
 
+/// Refuses an `artboard` that is not a whole number of 0 or more. A saved step with a fraction or a negative number uses
+/// the artboard that [`reference_rect`] finds without one, as when it was recorded.
+fn check_artboard(p: &Value, cmd: &str) -> Result<()> {
+    check_numbers(p, &["artboard"], cmd)?;
+    crate::cmd::recorded_index(p, "artboard", cmd).map(|_| ())
+}
+
 pub(super) fn align(s: &mut Session, p: &Value) -> Result<Value> {
     let ids = selected_roots(s)?;
     let m = measure(s, p, "object.align")?;
     let (h, v) = align_direction(p, "object.align")?;
     let to = choice(p, "object.align", "to", &["selection", "artboard", "key", "auto"])?;
     check_switches(p, &["patterns"], "object.align")?;
-    check_numbers(p, &["artboard"], "object.align")?;
+    check_artboard(p, "object.align")?;
     if h.is_none() && v.is_none() {
         return Err(bad("object.align", "give horizontal or vertical"));
     }
@@ -841,7 +848,7 @@ fn snap_anchor_path(d: &mut Document, id: NodeId) {
 
 pub(super) fn distribute(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &["patterns"], "object.distribute")?;
-    check_numbers(p, &["artboard"], "object.distribute")?;
+    check_artboard(p, "object.distribute")?;
     let ids = selected_roots(s)?;
     let m = measure(s, p, "object.distribute")?;
     let board = distribute_to(s, p, &ids, m, "object.distribute")?;
@@ -936,7 +943,7 @@ pub(super) fn distribute(s: &mut Session, p: &Value) -> Result<Value> {
 
 pub(super) fn distribute_spacing(s: &mut Session, p: &Value) -> Result<Value> {
     check_switches(p, &["patterns"], "object.distributeSpacing")?;
-    check_numbers(p, &["artboard"], "object.distributeSpacing")?;
+    check_artboard(p, "object.distributeSpacing")?;
     let ids = selected_roots(s)?;
     let horiz = choice(p, "object.distributeSpacing", "axis", &["horizontal", "vertical"])? != Some("vertical");
     let m = measure(s, p, "object.distributeSpacing")?;

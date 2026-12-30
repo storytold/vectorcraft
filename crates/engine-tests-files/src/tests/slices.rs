@@ -78,6 +78,22 @@ fn undo_steps(s: &Session) -> usize {
     s.doc().unwrap().history.undo.len()
 }
 
+#[test]
+fn slice_selection_is_resolved_per_document() {
+    let mut s = session();
+    let sliced = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    run(&mut s, "object.slice.make", json!({"ids": [sliced]}));
+    run(&mut s, "select.set", json!({"ids": [sliced]}));
+
+    run(&mut s, "file.new", json!({"width": 300, "height": 300}));
+    let unsliced = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    run(&mut s, "select.set", json!({"ids": [unsliced]}));
+
+    assert_eq!(s.documents()[0].selected_slice_ids(), [NodeId(sliced)]);
+    assert!(s.documents()[1].selected_slice_ids().is_empty());
+    assert!(s.selected_slice_ids().is_empty());
+}
+
 /// Object › Slice › Make on a targeted layer slices the layer, and the Slice commands act on that
 /// slice while the layer is the target.
 #[test]
@@ -799,6 +815,86 @@ fn slice_list_reports_an_object_slice_selected_with_its_object() {
     assert_eq!(selected(&mut s), [json!(a)]);
     run(&mut s, "select.none", json!({}));
     assert!(selected(&mut s).is_empty());
+}
+
+/// Expand Appearance makes a group of a sliced object and its crop marks. The slice still covers the
+/// object without its marks, and the group stands for it in the Slice commands.
+#[test]
+fn the_group_of_a_sliced_object_and_its_crop_marks_stands_for_the_slice() {
+    let mut s = session();
+    let group = rect(&mut s, 100.0, 100.0, 50.0, 40.0);
+    run(&mut s, "object.slice.make", json!({}));
+    run(&mut s, "effect.apply", json!({"effect": "cropMarks", "item": null}));
+    run(&mut s, "effect.expandAppearance", json!({}));
+    let list = slices(&mut s);
+    let own: Vec<&Value> = list.iter().filter(|v| v["source"] == "object").collect();
+    assert_eq!(own.len(), 1);
+    assert_eq!(own[0]["selected"], true, "the selected group stands for the slice");
+    let object = own[0]["id"].as_u64().unwrap();
+    assert_ne!(object, group);
+    assert_eq!(rect_of(&mut s, object), [100.0, 100.0, 50.0, 40.0]);
+    assert_eq!(s.selected_slice_ids(), [NodeId(object)]);
+
+    // Make adds no second slice, and Slice Options sets the one there is.
+    assert_eq!(run(&mut s, "object.slice.make", json!({}))["ids"], json!([]));
+    run(&mut s, "object.slice.options", json!({"name": "card"}));
+    assert_eq!(s.doc().unwrap().doc.slice_options(NodeId(object)).unwrap().name, "card");
+
+    // Moved by either id, the slice takes the marks along.
+    let bounds = |s: &Session| s.doc().unwrap().doc.node(NodeId(group)).unwrap().geometric_bounds().unwrap();
+    for id in [group, object] {
+        let (steps, was, slice) = (undo_steps(&s), bounds(&s), rect_of(&mut s, object));
+        run(&mut s, "object.slice.move", json!({"slices": [id], "dx": 10, "dy": 0}));
+        let now = bounds(&s);
+        assert!((now.x0 - was.x0 - 10.0).abs() < 1e-6 && (now.x1 - was.x1 - 10.0).abs() < 1e-6, "{was:?} to {now:?}");
+        assert_eq!(rect_of(&mut s, object), [slice[0] + 10.0, slice[1], slice[2], slice[3]]);
+        assert_eq!(undo_steps(&s), steps + 1);
+    }
+
+    // Release selects the group. Delete by the group's id removes the slice options of the object.
+    assert_eq!(run(&mut s, "object.slice.release", json!({}))["ids"], json!([group]));
+    assert!(slices(&mut s).is_empty());
+    assert_eq!(s.doc().unwrap().selection.objects, [NodeId(group)]);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "object.slice.delete", json!({"slices": [group]}));
+    assert!(slices(&mut s).is_empty());
+    assert!(!sliced(&s, object));
+}
+
+/// Crop marks around an object with crop marks: the outer group stands for the slice too, and moves with it.
+#[test]
+fn the_outer_group_of_two_sets_of_crop_marks_stands_for_the_slice() {
+    let mut s = session();
+    let group = rect(&mut s, 100.0, 100.0, 50.0, 40.0);
+    run(&mut s, "object.slice.make", json!({}));
+    for _ in 0..2 {
+        run(&mut s, "select.set", json!({"ids": [group]}));
+        run(&mut s, "effect.apply", json!({"effect": "cropMarks", "item": null}));
+        run(&mut s, "effect.expandAppearance", json!({}));
+    }
+    let slice = s.selected_slice_ids();
+    assert_eq!(slice.len(), 1);
+    assert_eq!(s.doc().unwrap().doc.slice_group(slice[0]), Some(NodeId(group)));
+    assert_eq!(rect_of(&mut s, slice[0].0), [100.0, 100.0, 50.0, 40.0]);
+    let bounds = |s: &Session| s.doc().unwrap().doc.node(NodeId(group)).unwrap().geometric_bounds().unwrap();
+    let was = bounds(&s);
+    run(&mut s, "object.slice.move", json!({"slices": [slice[0].0], "dx": 10, "dy": 0}));
+    let now = bounds(&s);
+    assert!((now.x0 - was.x0 - 10.0).abs() < 1e-6 && (now.x1 - was.x1 - 10.0).abs() < 1e-6, "{was:?} to {now:?}");
+}
+
+/// A group of two objects of which one is sliced does not stand for that slice.
+#[test]
+fn a_plain_group_does_not_stand_for_the_slice_of_an_object_in_it() {
+    let mut s = session();
+    let a = rect(&mut s, 10.0, 10.0, 20.0, 20.0);
+    run(&mut s, "object.slice.make", json!({}));
+    let b = rect(&mut s, 100.0, 100.0, 20.0, 20.0);
+    run(&mut s, "select.set", json!({"ids": [a, b]}));
+    let group = run(&mut s, "object.group", json!({}))["id"].as_u64().unwrap();
+    assert!(s.selected_slice_ids().is_empty());
+    assert!(s.execute("object.slice.move", &json!({"slices": [group], "dx": 10, "dy": 0})).is_err());
+    assert_eq!(run(&mut s, "object.slice.make", json!({}))["ids"], json!([group]));
 }
 
 #[test]

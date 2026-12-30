@@ -6,7 +6,7 @@ use vectorcraft_doc::handles::{handle_factor, scale_handles, scaled_by};
 use vectorcraft_doc::live::{BlendPairMatches, BlendSpineMode};
 use vectorcraft_doc::open_fills::{joins_members, settle_blend_art};
 use vectorcraft_doc::{Effect, Knockout};
-use vectorcraft_render::effects::{builds_solid, settle_object_pieces, take_group_effects};
+use vectorcraft_render::effects::{draws_without_knockout, settle_object_pieces, take_group_effects};
 
 use super::super::expand::{
     LEFT_AS_THEY_ARE, PaintScope, before_expanding, before_steps, discard_own_paint, drop_unused_paint, paints_around_effects, paints_effects_under,
@@ -198,12 +198,12 @@ pub(super) fn blend_release(s: &mut Session, _: &Value) -> Result<Value> {
                 || !n.effects_as_group().is_empty()
             {
                 let mut g = n.clone();
-                if builds_solid(&n) {
-                    g.knockout = Knockout::Off;
-                }
                 g.kind = NodeKind::Group { children: nodes.into_iter().map(Arc::new).collect(), clip: false };
                 g.extras_mut().wrap = None;
                 take_group_effects(d, &mut g, &n, || in_clipping_path(d, *b));
+                if draws_without_knockout(d, &n, &g) {
+                    g.knockout = Knockout::Off;
+                }
                 groups.push(g.id);
                 nodes = vec![g];
             }
@@ -558,7 +558,8 @@ pub(super) fn spine_convert_anchor(s: &mut Session, p: &Value) -> Result<Value> 
 pub(super) fn spine_reshape_segment(s: &mut Session, p: &Value) -> Result<Value> {
     const C: &str = "object.blend.spine.reshapeSegment";
     let seg = index_param(p, "segment", C)?;
-    let t = number_or(p, "t", 0.5, C)?.clamp(0.05, 0.95);
+    // A point too near an end of the segment can't bend it, so the bend is at 0.05 to 0.95.
+    let t = crate::cmd::number_in(p, "t", 0.5, (0.0, 1.0), C)?.clamp(0.05, 0.95);
     let dv = Vec2::new(number_or(p, "dx", 0.0, C)?, number_or(p, "dy", 0.0, C)?);
     if !(t.is_finite() && dv.x.is_finite() && dv.y.is_finite() && dv.hypot() < 1e9) {
         return Err(bad(C, "t, dx and dy must be finite"));
@@ -943,12 +944,14 @@ fn expand_blend(d: &mut Document, id: NodeId) -> Result<()> {
     }
     let (n, kept) = drawn_blend(d, id).ok_or(EngineError::NoNode(id))?;
     let _marks = marks_around(d, id);
-    let mut g = blend_group(d, &n);
+    let mut g = blend_group(d, &n, true);
     if let Some(kept) = &kept {
-        settle_blend_art(&mut g, Some(&blend_group(d, kept)));
+        // Fill restoration uses the stored copy's zero IDs to recognize steps.
+        settle_blend_art(&mut g, Some(&blend_group(d, kept, false)));
     }
     fix_ids(d, &mut g);
     settle_object_pieces(d, &mut g, in_clipping_path(d, id));
+    d.release_moved_connector_ends(&mut g);
     *d.node_mut(id).ok_or(EngineError::NoNode(id))? = g;
     Ok(())
 }
@@ -969,12 +972,24 @@ fn drawn_blend(d: &Document, id: NodeId) -> Option<(Node, Option<Node>)> {
 
 /// Blend `n` as a group of its keys and steps with its effects, for the caller to settle
 /// ([`Node::take_effects_as_group`]), and without the fills and strokes of its own that it does not draw
-/// and a group would ([`drop_unused_paint`]). With a visible 3D effect the group's Knockout Group is Off,
-/// so its solids draw as the blend's do ([`builds_solid`]). The steps are new objects, so each clip in them
-/// has its clipping path on top; the keys keep theirs where it is.
-fn blend_group(d: &Document, n: &Node) -> Node {
+/// and a group would ([`drop_unused_paint`]). Where a 3D effect builds solids from the group, its
+/// Knockout Group is Off, so they draw as the blend's do ([`draws_without_knockout`]). The steps are new
+/// objects, so each clip in them has its clipping path on top; the keys keep theirs where it is. When
+/// `restore_links` is set for a blend with connectors, its steps get fresh IDs and their connectors
+/// follow those IDs.
+fn blend_group(d: &mut Document, n: &Node, restore_links: bool) -> Node {
     let mut art = vectorcraft_render::expand_live(n);
-    for step in art.iter_mut().filter(|object| object.id == NodeId(0)) {
+    let sources = if restore_links { blend_step_sources(n, &art) } else { None };
+    let mut sources = sources.into_iter().flatten();
+    for step in &mut art {
+        let source = sources.next();
+        if step.id != NodeId(0) {
+            continue;
+        }
+        if let Some(source) = source {
+            fix_ids(d, step);
+            d.restore_drawn_connectors(source, step);
+        }
         step.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     }
     let children = art.into_iter().map(Arc::new).collect();
@@ -982,10 +997,44 @@ fn blend_group(d: &Document, n: &Node) -> Node {
     drop_unused_paint(d, &mut g);
     g.kind = NodeKind::Group { children, clip: false };
     g.take_effects_as_group(n);
-    if builds_solid(n) {
+    if draws_without_knockout(d, n, &g) {
         g.knockout = Knockout::Off;
     }
     g
+}
+
+/// Lays out the same steps with the IDs of the objects their connectors refer to.
+fn blend_step_sources(n: &Node, art: &[Node]) -> Option<Vec<Node>> {
+    let NodeKind::Blend { children, spec } = &n.kind else { return None };
+    let holds_connector = n.try_walk(&mut |node| {
+        if node.extras().connector.is_some() { std::ops::ControlFlow::Break(()) } else { std::ops::ControlFlow::Continue(()) }
+    });
+    if holds_connector.is_continue() {
+        return None;
+    }
+    let mut budget = live::max_generated();
+    let (sources, counts) = live::without_copy_room(|| vectorcraft_doc::blend::blend_expand_within(children, spec, &mut budget, true))?;
+    if sources.len() != art.len() || !blend_steps_line_up(children, &counts, art, &sources) {
+        return None;
+    }
+    Some(sources)
+}
+
+/// Checks that both layouts have each key in the same place, with the expected steps after it.
+fn blend_steps_line_up(keys: &[Arc<Node>], counts: &[usize], art: &[Node], sources: &[Node]) -> bool {
+    let mut at = 0;
+    for (i, key) in keys.iter().enumerate() {
+        if key.id == NodeId(0) || art.get(at).map(|node| node.id) != Some(key.id) || sources.get(at).map(|node| node.id) != Some(key.id) {
+            return false;
+        }
+        at += 1;
+        let end = at + counts.get(i).copied().unwrap_or_default();
+        if !art.get(at..end).is_some_and(|steps| steps.iter().all(|step| step.id == NodeId(0))) {
+            return false;
+        }
+        at = end;
+    }
+    at == art.len()
 }
 
 /// Object › Expand's error when the art of the blends would be more than [`live::MAX_GENERATED`] objects.
@@ -1035,6 +1084,7 @@ pub(crate) fn expand_blends(
             }
             fix_ids(d, &mut n);
             settle_object_pieces(d, &mut n, in_clipping_path(d, id));
+            d.release_moved_connector_ends(&mut n);
             *d.node_mut(id).ok_or(EngineError::NoNode(id))? = n;
         }
         Ok(blends)
@@ -1109,7 +1159,7 @@ fn expand_blend_tree(
         if kept.is_none() {
             discard_own_paint(n, scope)?;
         }
-        *n = blend_group(d, n);
+        *n = blend_group(d, n, true);
         // The live objects in the steps become groups too, some before a group around them can paint.
         refuse_painted(kept.is_none() && scope.shows(n) && paints_around_effects(n, false))?;
         if kept.is_some() {
@@ -1122,7 +1172,7 @@ fn expand_blend_tree(
         }
         *left = left.saturating_sub(made);
         if let Some(stored) = stored.as_deref_mut() {
-            *stored = blend_group(d, stored);
+            *stored = blend_group(d, stored, false);
         }
     }
     let _marks = vectorcraft_render::effects::holds_pathfinder(n).then(vectorcraft_doc::intertwine::MarkRaised::enter);

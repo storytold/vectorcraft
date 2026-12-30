@@ -637,6 +637,152 @@ fn a_placed_file_is_read_once_for_each_colors_of_its_inks() {
     }
 }
 
+/// A document that places `card` and is assigned other CMYK profile `cmyk` after that, with the key of
+/// the file, the preview made as it was placed, and the one made in the document's color settings. The
+/// profile changes the color settings of the process: a test that calls this runs in one of its own.
+fn placed_before_a_profile(card: &str, cmyk: &str) -> (Session, String, [std::sync::Arc<Vec<u8>>; 2]) {
+    let mut s = session();
+    let id = place(&mut s, card);
+    let key = placed(&s, id).key;
+    let old = s.doc().unwrap().doc.images[&key].proxy.clone().unwrap();
+    s.execute("edit.assignProfile", &json!({"cmyk": cmyk})).unwrap();
+    let bytes = std::fs::read(card).unwrap();
+    let now = crate::cmd::colormgmt::doc_cms(&s.doc().unwrap().doc);
+    let source = || cmd::place::document::source(card, &bytes, Some(card), 1, false, vectorcraft_doc::PageBox::Crop, "file.place").unwrap();
+    let new = vectorcraft_color::cms::with_active(now, source).blob.proxy.unwrap();
+    (s, key, [old, new])
+}
+
+/// A save and a recovery copy store the preview of a placed file in the colors its inks have in the
+/// document, also when a profile was assigned after the file was placed. The open document keeps its own.
+#[test]
+fn a_save_stores_the_preview_of_a_placed_file_in_the_documents_colors() {
+    use vectorcraft_color::cms;
+    if !crate::tests::in_own_process("tests::placed_document::a_save_stores_the_preview_of_a_placed_file_in_the_documents_colors") {
+        return;
+    }
+    let dir = Folder::new("placed-saved-colors");
+    let card = dir.file("card.vectorcraft");
+    card_with_image(&dir, &card, true);
+    let mut seen = std::collections::BTreeSet::new();
+    for (i, cmyk) in [cms::DEVICE_CMYK, cms::FOGRA52_CMYK].into_iter().enumerate() {
+        let (mut s, key, [old, new]) = placed_before_a_profile(&card, cmyk);
+        assert!(old != new, "{cmyk}: the inks show in other colors");
+        let stored = cmd::links::with_previews_apart(&s.doc().unwrap().doc).images[&key].proxy.clone().unwrap();
+        assert!(stored == new, "{cmyk}: what a save stores");
+        let host = dir.file(&format!("host-{i}.vectorcraft"));
+        save(&mut s, &host);
+        assert!(s.doc().unwrap().doc.images[&key].proxy.as_ref() == Some(&old), "{cmyk}: the open document's own");
+        let saved = vectorcraft_format::load(&std::fs::read(&host).unwrap()).unwrap();
+        let blob = &saved.images[&key];
+        assert!(blob.is_proxy() && blob.bytes == new, "{cmyk}: the saved file's");
+        seen.insert(blob.bytes.to_vec());
+    }
+    assert_eq!(seen.len(), 2, "a preview for each profile");
+}
+
+#[test]
+fn a_save_refreshes_the_preview_of_a_placed_file_after_another_read() {
+    use vectorcraft_color::cms;
+    use vectorcraft_doc::{ImageBlob, placed_document::prime};
+
+    if !crate::tests::in_own_process("tests::placed_document::a_save_refreshes_the_preview_of_a_placed_file_after_another_read") {
+        return;
+    }
+    let dir = Folder::new("placed-saved-new-read");
+    let card = dir.file("card.vectorcraft");
+    card_with_image(&dir, &card, true);
+    let (s, key, [old, new]) = placed_before_a_profile(&card, cms::DEVICE_CMYK);
+    let d = &s.doc().unwrap().doc;
+    let stored = || cmd::links::with_previews_apart(d).images[&key].proxy.clone().unwrap();
+    let first = stored();
+    assert!(first == new && first != old, "the save uses the document's colors");
+
+    let mut other = Document::new(100.0, 50.0);
+    // An image keeps the read apart by link folder.
+    other.images.insert("photo".into(), ImageBlob::new("image/png", crate::tests_links::png(1, 1, RED)));
+    let frame = other.artboards[0].rect;
+    let art = Node::path(other.alloc_id(), shapes::rectangle(frame), look(BLUE));
+    d.visit_placed(|_, p| {
+        cms::with_active(cmd::colormgmt::doc_cms(d), || prime(p, d.images[&key].bytes.clone(), (other.clone(), art.clone(), frame)));
+    });
+
+    let second = stored();
+    assert!(second != first && second != old, "the save uses the new read's artwork");
+}
+
+/// The preview in an opened file counts as made in the document's color settings, so a save after a
+/// profile is assigned makes it again from the file, though nothing drew the document before.
+#[test]
+fn a_preview_in_an_opened_file_is_made_again_after_a_profile_is_assigned() {
+    use vectorcraft_color::cms;
+    if !crate::tests::in_own_process("tests::placed_document::a_preview_in_an_opened_file_is_made_again_after_a_profile_is_assigned") {
+        return;
+    }
+    let dir = Folder::new("placed-opened-colors");
+    let (card, host) = (dir.file("card.vectorcraft"), dir.file("host.vectorcraft"));
+    card_with_image(&dir, &card, true);
+    let (mut s, key, [_, new]) = placed_before_a_profile(&card, cms::DEVICE_CMYK);
+    save(&mut s, &host);
+    // A preview that was never seen before.
+    let mut d = vectorcraft_format::load(&std::fs::read(&host).unwrap()).unwrap();
+    let mut blob = vectorcraft_doc::ImageBlob::new("image/png", crate::tests_links::png(31, 3, RED));
+    blob.proxy = Some(blob.bytes.clone());
+    d.images.insert(key.clone(), blob.clone());
+    write(&host, &vectorcraft_format::save_file(&d));
+
+    let mut s = session();
+    open(&mut s, &host);
+    let stored = |s: &Session| cmd::links::with_previews_apart(&s.doc().unwrap().doc).images[&key].bytes.clone();
+    s.doc().unwrap().doc.visit_placed(|_, p| assert!(vectorcraft_doc::placed_document::full_bytes(p, &blob).is_some()));
+    assert!(stored(&s) == blob.bytes, "the document's own color settings");
+    s.execute("edit.assignProfile", &json!({"cmyk": cms::FOGRA52_CMYK})).unwrap();
+    let other = stored(&s);
+    assert!(other != blob.bytes && other != new, "another profile");
+    s.execute("edit.assignProfile", &json!({"cmyk": cms::DEVICE_CMYK})).unwrap();
+    assert!(stored(&s) == blob.bytes, "the first profile again");
+}
+
+/// Placing a file again after a profile was assigned gives the document the preview made then.
+#[test]
+fn placing_a_file_again_replaces_a_preview_in_other_colors() {
+    if !crate::tests::in_own_process("tests::placed_document::placing_a_file_again_replaces_a_preview_in_other_colors") {
+        return;
+    }
+    let dir = Folder::new("placed-again-colors");
+    let card = dir.file("card.vectorcraft");
+    card_with_image(&dir, &card, true);
+    let (mut s, key, [old, new]) = placed_before_a_profile(&card, vectorcraft_color::cms::DEVICE_CMYK);
+    assert!(old != new, "the inks show in other colors");
+    let id = place(&mut s, &card);
+    assert_eq!(placed(&s, id).key, key, "one file, one key");
+    let blob = &s.doc().unwrap().doc.images[&key];
+    assert!(!blob.is_proxy() && blob.proxy.as_ref() == Some(&new));
+}
+
+#[test]
+fn equal_placed_files_in_different_folders_keep_the_stored_preview() {
+    if !crate::tests::in_own_process("tests::placed_document::equal_placed_files_in_different_folders_keep_the_stored_preview") {
+        return;
+    }
+    let dir = Folder::new("placed-colors-first");
+    let other = Folder::new("placed-colors-second");
+    let card = dir.file("card.vectorcraft");
+    let copy = other.file("card.vectorcraft");
+    card_with_image(&dir, &card, true);
+    std::fs::copy(&card, &copy).unwrap();
+    std::fs::copy(dir.file("inks.tif"), other.file("inks.tif")).unwrap();
+
+    let (mut s, key, [old, new]) = placed_before_a_profile(&card, vectorcraft_color::cms::DEVICE_CMYK);
+    assert!(old != new, "the inks show in other colors");
+    let id = place(&mut s, &copy);
+    assert_eq!(placed(&s, id).key, key, "equal files share one key");
+    let d = &s.doc().unwrap().doc;
+    assert!(d.images[&key].proxy.as_ref() == Some(&old), "placing keeps the stored preview");
+    let saved = cmd::links::with_previews_apart(d);
+    assert!(saved.images[&key].proxy.as_ref() == Some(&old), "saving keeps the stored preview");
+}
+
 /// A caller confined to some folders and the person at the keyboard each get reads of their own of a
 /// placed file, in each color settings and whoever placed and drew it first: a linked image outside the
 /// folders shows its stored preview to the confined caller alone.
@@ -1719,18 +1865,20 @@ fn flattening_regression_decorated_placed_transparency_detection() {
         };
         d.insert(Some(d.layers[0].id), 0, n).unwrap();
         write(&src, &vectorcraft_format::save_file(&d));
-        for fill in [false, true] {
-            for nested in [false, true] {
+        for nested in [false, true] {
+            // The counts of the placement without paint of its own, which is the first one.
+            let mut plain = None;
+            for own in ["none", "stroke", "fill"] {
                 let mut s = session();
                 let id = place(&mut s, &src);
-                Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().appearance = Appearance::basic(
-                    if fill { Paint::solid(Color::rgb8(0, 255, 0)) } else { Paint::None },
-                    if fill { Paint::None } else { Paint::solid(Color::rgb8(0, 0, 255)) },
-                    8.0,
-                )
+                Arc::make_mut(&mut s.doc_mut().unwrap().doc).node_mut(id).unwrap().appearance = match own {
+                    "stroke" => Appearance::basic(Paint::None, Paint::solid(Color::rgb8(0, 0, 255)), 8.0),
+                    "fill" => look([0, 255, 0]),
+                    _ => Appearance::default(),
+                }
                 .into();
                 if nested {
-                    let outer = dir.file(&format!("outer-{resource}-{fill}.vectorcraft"));
+                    let outer = dir.file(&format!("outer-{resource}-{own}.vectorcraft"));
                     save(&mut s, &outer);
                     s = session();
                     place(&mut s, &outer);
@@ -1740,21 +1888,24 @@ fn flattening_regression_decorated_placed_transparency_detection() {
                     let expected = resource != "opaque" && (resource != "image" || pixel_alpha);
                     let got = cmd::flatten::placed_art_shows_transparency(&s.doc().unwrap().doc, &o);
                     if got != expected {
-                        missed.push((resource, fill, nested, pixel_alpha, expected));
+                        missed.push((resource, own, nested, pixel_alpha, expected));
                     }
                 }
                 if matches!(resource, "opacity" | "opaque") {
                     let printed = s.execute("file.print", &json!({"format": "postscript"})).unwrap();
                     let warned = |text: &str| printed["warnings"].as_array().unwrap().iter().any(|w| w.as_str().unwrap().contains(text));
-                    // The flattener keeps the decorated placement live, so the job writes its art opaque.
-                    if (warned("transparency is flattened"), warned("is written opaque: EPS")) != (false, resource == "opacity") {
-                        missed.push((resource, fill, nested, false, resource == "opacity"));
+                    // The job flattens the see-through art, so none of it is written opaque.
+                    if (warned("transparency is flattened"), warned("is written opaque: EPS")) != (resource == "opacity", false) {
+                        missed.push((resource, own, nested, false, resource == "opacity"));
                     }
                 }
-                // Planning must still retain the decorated placement as one live object.
+                // A placed document draws only its file's art, so its own paint changes nothing.
                 let result = s.execute("object.flattenTransparency", &json!({})).unwrap();
-                assert_eq!(result["rasterized"], 0, "{resource}, fill {fill}, nested {nested}: {result}");
-                assert_eq!(result["vector"], 0, "{resource}, fill {fill}, nested {nested}: {result}");
+                let counts = (result["rasterized"].as_u64().unwrap(), result["vector"].as_u64().unwrap());
+                if matches!(resource, "opacity" | "opaque") {
+                    assert_eq!(counts.0 + counts.1 > 0, resource == "opacity", "{resource}, own paint {own}, nested {nested}: {result}");
+                }
+                assert_eq!(counts, *plain.get_or_insert(counts), "{resource}, own paint {own}, nested {nested}: {result}");
             }
         }
     }

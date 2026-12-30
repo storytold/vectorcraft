@@ -8,8 +8,8 @@ use serde_json::{Value, json};
 use vectorcraft_color::Paint;
 use vectorcraft_doc::hit::{drawn_transforms, placed_within};
 use vectorcraft_doc::pattern::MaskScope;
-use vectorcraft_doc::{Document, Node, NodeKind, OrientedBox, Scaling, SymbolBoxes};
-use vectorcraft_tools::distort::{bounds_by_art, project_node};
+use vectorcraft_doc::{Document, Node, NodeKind, OrientedBox, RepeaterExtent, Scaling, SymbolBoxes};
+use vectorcraft_tools::distort::{affine_of, bounds_by_art, project_node};
 
 use super::edit::{outermost_once, selected_roots};
 use super::oncanvas::{holding, is_drawn, measured_doc};
@@ -35,7 +35,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Sample Color",
             [],
             None,
-            "{color (#rrggbbaa and #rgba are refused), stroke?: bool (default: whichever proxy is active), ids?, defaultsOnly?: bool, stop?: index, clearStroke?: bool} sample a color into the chosen fill or stroke for new art and the targeted objects. `ids: []` and `defaultsOnly: true` change only the paint default. `defaultsOnly: true` cannot be combined with `ids`. Without `ids`, a sample also changes only the default while the Live Paint Bucket is active, or for a fill while Shape Builder is active. `clearStroke: true` requires `stroke: false`, `ids: []` and no `stop`, and clears the default stroke after sampling an image into the fill. With `stop`, recolor that stop of the source gradient (paint.editGradient). The source with `ids: []` or `defaultsOnly: true` is the default paint. With objects in `ids`, the source is the topmost fill or stroke of the first object that paint.editGradient edits for those ids (a compound path for its member), whatever tool is active. A nonempty list must resolve to at least one paintable object. Without `ids` or `defaultsOnly: true`, the source is the paint behind the proxy. In a CMYK document an RGB color is stored as CMYK through the color settings, as paint.setFill stores it",
+            "{color (#rrggbbaa and #rgba are refused), stroke?: bool (default: whichever proxy is active), ids?, meshPoints?: [{id, index | points: [index…]}…] (for a fill without `stop`, as paint.setFill), defaultsOnly?: bool, stop?: index, clearStroke?: bool} sample a color into the chosen fill or stroke for new art and the targeted objects. `ids: []` and `defaultsOnly: true` change only the paint default. `defaultsOnly: true` cannot be combined with `ids`. Without `ids`, a sample also changes only the default while the Live Paint Bucket is active, or for a fill while Shape Builder is active. `clearStroke: true` requires `stroke: false`, `ids: []` and no `stop`, and clears the default stroke after sampling an image into the fill. With `stop`, recolor that stop of the source gradient (paint.editGradient). The source with `ids: []` or `defaultsOnly: true` is the default paint. With objects in `ids`, the source is the topmost fill or stroke of the first object that paint.editGradient edits for those ids (a compound path for its member), whatever tool is active. A nonempty list must resolve to at least one paintable object. Without `ids` or `defaultsOnly: true`, the source is the paint behind the proxy. In a CMYK document an RGB color is stored as CMYK through the color settings, as paint.setFill stores it",
             has_doc,
             sample_color
         ),
@@ -570,8 +570,12 @@ fn distort(s: &mut Session, p: &Value) -> Result<Value> {
     let measure = |n: &Node| bounds_by_art(placed_within(n).as_ref().unwrap_or(n), &symbols);
     holding(s, ids.iter().copied().filter(|_| drawn), |s| {
         s.edit_with_mesh_effect("Free Distort", super::globaledit::MeshEffect::Distort(&transform_mesh), |d, _| {
+            let corners = d.corner_placements(warps.iter().map(|(id, _)| *id));
             for (id, pr) in &warps {
                 if let Some(n) = d.node_mut(*id) {
+                    // The warp of a whole blend goes to each key alone, so a blend starts its keys here.
+                    let placement = corners.get(id).copied().unwrap_or(Affine::IDENTITY);
+                    n.start_corner_axes(placement, affine_of(&pr.homography()).map(|a| (a, RepeaterExtent::Whole)));
                     warp_node(n, pr, &measure, &|_| true, MaskScope::default())?;
                 }
             }
@@ -803,6 +807,10 @@ fn sample_color(s: &mut Session, p: &Value) -> Result<Value> {
     // against selection inheritance.
     if let Some(ids) = ids.filter(|_| !empty_ids) {
         q["ids"] = ids.clone();
+    }
+    // The paint command notes the points it colors in this command's journal entry, and takes them back from it.
+    if let Some(points) = super::given(p, "meshPoints") {
+        q["meshPoints"] = points.clone();
     }
     let q = super::paint::with_defaults_only(q, defaults);
     let spec = find_command(id).ok_or_else(|| EngineError::UnknownCommand(id.into()))?;

@@ -3,7 +3,7 @@ use super::document::{BindingRef, holds_wrap_object, is_wrap_object, slot_frame,
 use super::legacy_object::{LEGACY_MASK_LEFT_OUT, LEGACY_TEXT, holds_art, is_legacy_text, last_kept, only_kept};
 use super::legacy_text::{MASK_NOT_CLIPPED, NESTED_MASK_LEFT_OUT, PATHS_MASK_LEFT_OUT, TYPE_MASK_LEFT_OUT, is_painted};
 use super::masks::{copy_weight, fill_weight, weight_with_looks};
-use super::ops::{check_left_for, keep_contents, paints_apart, path_rule, show_look_members, take_attributes, takes_room};
+use super::ops::{check_left_for, draws_opaque, item_shows, keep_contents, paints_apart, path_rule, show_look_members, take_attributes, takes_room};
 use super::profile::{Foreign, ForeignColors};
 use super::types::{
     AddedParts, BlendArt, DrawnEnvelope, Frame, GState, Kind, LayerMark, MAX_DEPTH, MAX_TAGS, PartState, PathsMasks, PendingEnvelope, PluginEnded,
@@ -96,11 +96,15 @@ pub(crate) const GROUPED_TYPE_TAGS: &str =
     "some type that clips a group is in groups with more object tags than it can take on: the last ones are left out";
 
 /// The note for painted type that goes out of wraparound text with a transparency of its own ([`Reader::end_wraparound`]).
-const WRAPAROUND_TRANSPARENCY: &str =
+pub(crate) const WRAPAROUND_TRANSPARENCY: &str =
     "some wraparound text used as a mask has group transparency: the painted parts blend separately, which can change how they overlap";
 
 /// The note when a clipping path stays in wraparound text as painted type moves out.
 pub(crate) const WRAPAROUND_PAINT_CLIP: &str = "a clipping path in wraparound text clips its other objects but does not clip the lifted type's paint";
+
+/// The note when copies of painted clipping paths clip what is around wraparound text, and that text's group with it.
+pub(crate) const WRAPAROUND_PATH_PAINT_CUT: &str =
+    "a clipping path in wraparound text keeps only the part of its fill and stroke that is inside every clipping path of that text";
 
 /// The note when an asset member names a group whose type masks went out of it, all of them or all but the first.
 pub(crate) const SHARED_TYPE_ASSET: &str = "an Asset Export asset that holds wraparound text leaves out type used as a mask in it";
@@ -133,7 +137,11 @@ impl<'a> Reader<'a> {
             self.count_open_image();
         }
         let base = if matches!(kind, Kind::Obj(_)) { self.stack.len() } else { self.frames.last().map_or(0, |f| f.base) };
+        // Type outside an opacity mask doesn't wrap around the mask's art.
+        let type_in_layer = self.type_in_layer;
+        self.type_in_layer &= !matches!(kind, Kind::Mask);
         self.frames.push(Frame {
+            type_in_layer,
             kind,
             children: Vec::new(),
             hidden,
@@ -298,6 +306,7 @@ impl<'a> Reader<'a> {
             }
             return self.add_parts(&kind, kids, &clips, opened_hidden || hidden);
         }
+        let clips_out = self.take_out_wraparound_clips(&kind, &mut kids, &mut clips, &gs, opened_hidden || hidden)?;
         let has_clips = matches!(kind, Kind::Group) && !mask_owner_left_out && unread.is_empty() && !clips.is_empty();
         if has_clips && self.take_out_clips(&mut kids, &clips, &gs, opened_hidden || hidden, holds_lifted)? {
             return Ok(());
@@ -368,6 +377,8 @@ impl<'a> Reader<'a> {
         if type_alone {
             self.type_groups.insert(node.id);
         }
+        // They leave with the group when something else takes its place ([`remove_group`]).
+        self.wrapped_masks.extend(clips_out.into_iter().map(|id| (id, node.id)));
         if compound_members {
             self.compound_groups.insert(node.id);
         }
@@ -513,6 +524,65 @@ impl<'a> Reader<'a> {
         {
             parent.wraps.note(parent.children.len());
         }
+    }
+
+    /// Is the open container a clipping group (`q` … `Q`), looking past groups, wraparound text and legacy text?
+    pub(super) fn in_clipping_group(&self) -> bool {
+        let around = self.frames.iter().rev().find(|f| !matches!(f.kind, Kind::Group | Kind::Wrap) && !is_legacy_text(f));
+        around.is_some_and(|f| matches!(f.kind, Kind::Clip))
+    }
+
+    /// The copies of clipping paths that wraparound text left in a group (`u` … `U`) that ends ([`Self::end_wraparound`]) go
+    /// to its parent, below the group, as they clip until the `Q` around it. `kids`: the group's objects, with the clipping
+    /// paths at `clips`. The copies stay in a hidden group, as do those after a clipping path of the group's own that paints,
+    /// as they don't clip that paint. Returns the ids of those that went out.
+    fn take_out_wraparound_clips(
+        &mut self,
+        kind: &Kind,
+        kids: &mut Vec<Node>,
+        clips: &mut Vec<usize>,
+        gs: &GState,
+        hidden: bool,
+    ) -> Result<Vec<NodeId>, String> {
+        if self.wrap_clips.is_empty() || !matches!(kind, Kind::Group) || gs.hidden || !self.in_clipping_group() {
+            return Ok(vec![]);
+        }
+        let clip_indices: HashSet<usize> = clips.iter().copied().collect();
+        // The first clipping path of the group that paints, or the paint beside it. A hidden one paints nothing.
+        let paints_here = |(i, n): (usize, &Node)| {
+            // A copy paints nothing, also when the parts of a compound path in it have paint.
+            let clip = clip_indices.contains(&i) && !self.wrap_clips.contains(&n.id) && (paints(n) || is_painted(n));
+            n.visible && (clip || self.clip_fills.contains(&n.id) || self.type_paints.contains_key(&n.id))
+        };
+        let end = kids.iter().enumerate().position(paints_here).unwrap_or(kids.len());
+        if !kids.iter().take(end).any(|n| self.wrap_clips.contains(&n.id)) {
+            return Ok(vec![]);
+        }
+        clips.clear();
+        let mut out = vec![];
+        for (i, n) in std::mem::take(kids).into_iter().enumerate() {
+            if i < end && self.wrap_clips.contains(&n.id) {
+                out.push(n);
+                continue;
+            }
+            if clip_indices.contains(&i) {
+                clips.push(kids.len());
+            }
+            kids.push(n);
+        }
+        if let Some(parent) = self.frames.last_mut() {
+            let at = parent.children.len();
+            parent.wraps.insert(at, out.len());
+            parent.clips.extend(at..at + out.len());
+        }
+        let ids = out.iter().map(|n| n.id).collect();
+        // `add` counts them again.
+        self.nodes = self.nodes.saturating_sub(out.len());
+        for mut n in out {
+            n.locked |= gs.locked;
+            self.add(n, hidden)?;
+        }
+        Ok(ids)
     }
 
     /// Is the open container wraparound text, looking past groups?
@@ -1065,8 +1135,16 @@ impl<'a> Reader<'a> {
     /// A hidden group keeps its masks and they clip its own objects. Area type after earlier wrap objects in the same
     /// container also clips its own group, with a warning. So does type right in the art of a symbol, a pattern or a
     /// brush, or anywhere in the kept art of legacy text.
-    /// Returns true when the type moves out and the group of other objects is added with the unread kinds in `unread`, noted
-    /// as partly read since `counts` ([`Self::note_partly_read`]).
+    ///
+    /// A `W` path clips until the `Q` of the clipping group around it (§5.6.2), so visible wraparound text in a clipping
+    /// group, also through groups and other wraparound text, leaves copies of its clipping paths in the container around
+    /// it ([`Self::clips_out_of_wraparound`]). Those in a group go on to its parent
+    /// ([`Self::take_out_wraparound_clips`]). The paths themselves stay in the text's group with what they paint, under the
+    /// group's transparency. The copies clip that group too, so a path's stroke loses what is outside the path, and its fill
+    /// what is outside a later path, with a warning. A hidden path in that text clips too, as one right in the clipping
+    /// group does.
+    /// Returns true when the type or such copies go out and the group of other objects is added with the unread kinds in
+    /// `unread`, noted as partly read since `counts` ([`Self::note_partly_read`]).
     fn end_wraparound(
         &mut self,
         kids: &mut Vec<Node>,
@@ -1079,7 +1157,9 @@ impl<'a> Reader<'a> {
         let mut type_masks: HashSet<usize> = clips.iter().copied().filter(|&i| kids.get(i).is_some_and(holds_type)).collect();
         for (i, k) in kids.iter_mut().enumerate() {
             let guide = matches!(k.kind, NodeKind::Path { guide: true, .. });
-            if !guide && !is_type(k) && !type_masks.contains(&i) && slot_of(k.name.as_deref()).is_none() && k.extras().wrap.is_none() {
+            // The copy of a clipping path is beside the group that holds the path itself.
+            let apart = guide || is_type(k) || type_masks.contains(&i) || self.wrap_clips.contains(&k.id);
+            if !apart && slot_of(k.name.as_deref()).is_none() && k.extras().wrap.is_none() {
                 k.extras_mut().wrap = Some(TextWrap { offset: 0.0, invert: false });
             }
         }
@@ -1089,8 +1169,15 @@ impl<'a> Reader<'a> {
         // Only wrap objects above the type can wrap it.
         let wraps = kids.iter().enumerate().any(|(i, k)| !type_masks.contains(&i) && is_wrap_object(k));
         let no_place = self.right_in_definition() || self.frames.iter().any(is_legacy_text);
+        let clips_group = self.in_clipping_group() && !no_place && !hidden;
         let Some(parent) = self.frames.last_mut() else { return Ok(false) };
         let wraps_before = parent.wraps.any();
+        let paths: HashSet<usize> = if clips_group {
+            let is_path = |n: &Node| matches!(n.kind, NodeKind::Path { guide: false, .. } | NodeKind::Compound { .. });
+            clips.iter().copied().filter(|&i| kids.get(i).is_some_and(is_path)).collect()
+        } else {
+            HashSet::new()
+        };
         let mask_count = type_masks.len();
         if no_place {
             type_masks.clear();
@@ -1098,24 +1185,31 @@ impl<'a> Reader<'a> {
             type_masks.retain(|&i| !kids.get(i).is_some_and(holds_area_type));
         }
         if wraps {
-            // The group of the other objects comes after the type that moves out.
-            parent.wraps.note(parent.children.len() + type_masks.len());
+            // The group of the other objects comes after the type that moves out and the copies of its clipping paths.
+            parent.wraps.note(parent.children.len() + type_masks.len() + paths.len());
         }
         if type_masks.len() < mask_count {
             self.type_unclipped();
+            self.note_mask_left_in_wraparound();
         }
-        if type_masks.is_empty() {
+        if type_masks.is_empty() && paths.is_empty() {
             return Ok(false);
         }
-        let (masks, rest): (Vec<Indexed>, Vec<Indexed>) = std::mem::take(kids).into_iter().enumerate().partition(|(i, _)| type_masks.contains(i));
+        let copies = self.clips_out_of_wraparound(kids, &paths)?;
+        self.keep_unclipped_after(kids, type_masks.iter().chain(&paths));
+        let (mut masks, rest): (Vec<Indexed>, Vec<Indexed>) = std::mem::take(kids).into_iter().enumerate().partition(|(i, _)| type_masks.contains(i));
         let rest_clips: Vec<usize> = rest.iter().enumerate().filter(|(_, (i, _))| clip_indices.contains(i)).map(|(at, _)| at).collect();
-        if !rest_clips.is_empty() && masks.iter().any(|(_, n)| paints_wraparound_mask(n) || self.type_paints.contains_key(&n.id)) {
-            self.warn(WRAPAROUND_PAINT_CLIP);
+        let painted = |n: &Node| n.visible && (paints_wraparound_mask(n) || self.type_paints.contains_key(&n.id));
+        if rest_clips.len() > paths.len() && masks.iter().any(|(_, n)| painted(n)) {
+            self.warn_once_shown(WRAPAROUND_PAINT_CLIP);
         }
         let alone = rest.is_empty();
         let rest = rest.into_iter().map(|(_, n)| n).collect();
         let (children, clip) = self.clip_first(rest, &rest_clips, false, self.nesting() + 1)?;
         let group = self.new_node(NodeKind::Group { children, clip }, gs);
+        // Each clips what those before it leave, as in the file.
+        masks.extend(copies);
+        masks.sort_unstable_by_key(|(i, _)| *i);
         for (_, mut n) in masks {
             n.locked |= gs.locked;
             self.wrapped_masks.insert(n.id, group.id);
@@ -1135,6 +1229,52 @@ impl<'a> Reader<'a> {
         Ok(true)
     }
 
+    /// Copies of the clipping paths at `paths` among `kids`, the objects of wraparound text, that paint nothing, each with
+    /// its index. They clip the clipping group around that text. An error past the limit of objects.
+    fn clips_out_of_wraparound(&mut self, kids: &[Node], paths: &HashSet<usize>) -> Result<Vec<Indexed>, String> {
+        let last = paths.iter().copied().max().unwrap_or(0);
+        let cut = kids.iter().enumerate().filter(|(_, kid)| kid.visible).any(|(i, kid)| {
+            if !paths.contains(&i) {
+                return i < last && self.clip_fills.contains(&kid.id);
+            }
+            let paint = kid.clip_paint();
+            paint.stroke.is_some() || (i < last && paint.fill.is_some())
+        });
+        if cut {
+            self.warn_once_shown(WRAPAROUND_PATH_PAINT_CUT);
+        }
+        let mut copies = Vec::with_capacity(paths.len());
+        for (i, kid) in kids.iter().enumerate().filter(|(i, _)| paths.contains(i)) {
+            let mut read = kid.clone();
+            clear_paint(&mut read);
+            read.appearance.effects.retain(|e| is_geometry(e) || vectorcraft_effects::replaces_members(e));
+            // Effects on fills and strokes can give each item a different outline, and those of the object can take their
+            // settings from its strokes.
+            let items = &kid.appearance.items;
+            let of_object = !items.is_empty() && vectorcraft_effects::has_geometry(&kid.appearance.effects);
+            if of_object || items.iter().any(|item| vectorcraft_effects::has_geometry(item.effects())) {
+                let (path, rule) = vectorcraft_effects::clip_outline(kid)
+                    .map_or_else(|| (PathData::default(), FillRule::NonZero), |(path, rule)| (PathData::from_bezpath(&path), rule));
+                read.kind = NodeKind::Path { path, rule, live: None, clipping: true, guide: false };
+                read.appearance.effects.clear();
+            }
+            read.name = None;
+            if let Some(extras) = read.extras_if_any() {
+                (extras.attrs, extras.wrap, extras.mask) = (None, None, None);
+            }
+            for c in read.children_mut().into_iter().flatten().filter(|c| c.extras().mask.is_some()) {
+                Arc::make_mut(c).extras_mut().mask = None;
+            }
+            // `add` counts the root when it inserts the copy.
+            self.count_copies(self.copy_weight(&read, 1).saturating_sub(1))?;
+            let copy = self.copy_of(&read);
+            self.spare_clips.insert(copy.id);
+            self.wrap_clips.insert(copy.id);
+            copies.push((i, copy));
+        }
+        Ok(copies)
+    }
+
     /// A container with the objects `kids` and the clipping paths among them at `clips` ended: give the type that went out of
     /// wraparound text in it ([`Self::end_wraparound`]) the transparency and the opacity mask that the file gives that text
     /// after its end, over its own. An opacity mask shows only in what the type paints. The group of wraparound text with
@@ -1146,30 +1286,27 @@ impl<'a> Reader<'a> {
         }
         let masks: Vec<(usize, NodeId)> =
             clips.iter().filter_map(|&i| kids.get(i).and_then(|n| self.wrapped_masks.remove(&n.id)).map(|group| (i, group))).collect();
-        let mut painted_types: HashMap<NodeId, usize> = HashMap::new();
+        // How many parts the type of each group paints, and how many of those are in visible type.
+        let mut painted_types: HashMap<NodeId, (usize, usize)> = HashMap::new();
         for &(i, group) in &masks {
-            let painted = kids.get(i).map_or(0, |n| {
-                if let Some(paint) = self.type_paints.get(&n.id) {
-                    paint.behind.len() + paint.under.len() + paint.over.len()
-                } else if matches!(n.kind, NodeKind::Group { .. }) && n.extras().clip_pieces {
-                    let paint = n.clip_paint();
-                    usize::from(paint.background.is_some()) + usize::from(paint.fill.is_some()) + usize::from(paint.stroke.is_some())
-                } else {
-                    usize::from(is_painted(n))
-                }
-            });
-            *painted_types.entry(group).or_default() += painted;
+            let Some(n) = kids.get(i) else { continue };
+            let parts = self.painted_part_count(n);
+            let (painted, shown) = painted_types.entry(group).or_default();
+            *painted += parts;
+            *shown += if n.visible { parts } else { 0 };
         }
         // The indexes of the groups with no object.
         let mut stand_ins: Vec<usize> = Vec::new();
-        // Each group's transparency and mask, whether its type shares the group, and whether the group blends as one.
-        let mut looks: HashMap<NodeId, (PartState, Option<OpacityMask>, bool, bool)> = HashMap::new();
+        // Each group's transparency and mask, whether its hidden type and its visible type share the group with other
+        // paint, and whether the group blends as one. Hidden type also shares it with other hidden type.
+        let mut looks: HashMap<NodeId, (PartState, Option<OpacityMask>, [bool; 2], bool)> = HashMap::new();
         for (i, k) in kids.iter().enumerate() {
-            let Some(&painted) = painted_types.get(&k.id) else { continue };
+            let Some(&(painted, shown)) = painted_types.get(&k.id) else { continue };
             let has_objects = k.children().is_some_and(|c| !c.is_empty());
             let mask = k.extras().mask.as_deref();
             let active_mask = mask.is_some_and(|m| !m.disabled);
-            let shared = has_objects || painted > 1;
+            let objects_show = has_objects && shows_paint(k);
+            let shared = [painted, shown].map(|parts| objects_show || parts > 1);
             let group_blends = k.opacity < 1.0 || k.blend != BlendMode::Normal || k.knockout == Knockout::On || active_mask;
             let mask = mask.filter(|m| !has_objects || !m.disabled).cloned();
             looks.insert(k.id, (look_of(k), mask, shared, group_blends));
@@ -1177,6 +1314,8 @@ impl<'a> Reader<'a> {
                 stand_ins.push(i);
             } else if painted > 0 {
                 self.shared_type_stand_ins.insert(k.id);
+            } else {
+                self.unpainted_type_groups.insert(k.id);
             }
         }
         for &(i, group) in &masks {
@@ -1184,13 +1323,17 @@ impl<'a> Reader<'a> {
             if !(paints_wraparound_mask(n) || self.type_paints.contains_key(&n.id)) {
                 continue;
             }
-            self.take_wraparound_transparency(n, *state, *shared, *group_blends);
+            let [hidden_shares, visible_shares] = *shared;
+            let shares = if n.visible { visible_shares } else { hidden_shares };
+            self.take_wraparound_transparency(n, *state, shares, *group_blends);
             let Some(mask) = mask else { continue };
             match n.extras().mask.as_deref() {
                 Some(own) if !mask.disabled && own.disabled => n.extras_mut().mask = None,
                 // Active masks need separate objects when the outer mask shows what is outside its art.
                 Some(_) if !mask.disabled && (!mask.clip || mask.invert) => {
-                    self.warn(LEGACY_MASK_LEFT_OUT);
+                    if n.visible {
+                        self.warn_once_shown(LEGACY_MASK_LEFT_OUT);
+                    }
                     continue;
                 }
                 _ => {}
@@ -1211,13 +1354,26 @@ impl<'a> Reader<'a> {
         Ok(())
     }
 
-    /// Apply the group's transparency to lifted type and account for the paint that it draws separately.
+    /// How many parts `n`, a type mask that went out of wraparound text, paints.
+    fn painted_part_count(&self, n: &Node) -> usize {
+        if let Some(paint) = self.type_paints.get(&n.id) {
+            paint.behind.len() + paint.under.len() + paint.over.len()
+        } else if matches!(n.kind, NodeKind::Group { .. }) && n.extras().clip_pieces {
+            let paint = n.clip_paint();
+            usize::from(paint.background.is_some()) + usize::from(paint.fill.is_some()) + usize::from(paint.stroke.is_some())
+        } else {
+            usize::from(is_painted(n))
+        }
+    }
+
+    /// Apply the group's transparency to lifted type and account for the paint that it draws separately. Hidden type gives
+    /// no warning.
     fn take_wraparound_transparency(&mut self, n: &mut Node, state: PartState, shared: bool, group_blends: bool) {
         let (_, blend, isolate, _) = state;
         let part_blends = isolate && self.type_paints.get_mut(&n.id).is_some_and(|paint| paint.isolate_blends(blend, shared));
         // Isolation limits the type's own blending to the objects inside the group.
-        if shared && (group_blends || (isolate && (n.blend != BlendMode::Normal || part_blends))) {
-            self.warn(WRAPAROUND_TRANSPARENCY);
+        if n.visible && shared && (group_blends || (isolate && (n.blend != BlendMode::Normal || part_blends))) {
+            self.warn_once_shown(WRAPAROUND_TRANSPARENCY);
         }
         take_transparency(n, state);
         if isolate {
@@ -1645,12 +1801,6 @@ impl<'a> Reader<'a> {
         if !matches!(kind, Kind::Compound) || !holds_mask(clips) {
             return None;
         }
-        if !self.is_linked_story(kids) && self.leave_painted_stories(kids, clips) {
-            self.type_unclipped();
-            if !holds_mask(clips) {
-                return None;
-            }
-        }
         // Type doesn't clip with parts that an opacity mask is kept for, which their places among `kids` find.
         if !kids.iter().any(|k| self.masked_parts.contains_key(&k.id)) {
             // [`Self::type_shape`] checks how deep the groups are.
@@ -1660,25 +1810,10 @@ impl<'a> Reader<'a> {
         let shape = self.type_shape(kids, clips, hidden);
         if shape.is_none() {
             self.type_unclipped();
+            self.note_unclipped_multi_mask(clips.iter().any(|&i| kids.get(i).is_some_and(holds_area_type)));
             self.leave_type_unclipped(kids, clips);
         }
         shape
-    }
-
-    /// Take painted linked text objects among `kids`, the members of a compound path that ends, out of its clipping paths
-    /// `clips`: what one paints beside other members goes on objects of their own ([`Self::take_type_paint`]), where its story
-    /// isn't laid out through its frames. Returns whether there were any.
-    fn leave_painted_stories(&mut self, kids: &[Node], clips: &mut Vec<usize>) -> bool {
-        let story = |linked: &HashMap<NodeId, NodeId>, i: usize| kids.get(i).and_then(|n| linked.get(&n.id)).copied();
-        let painted: HashSet<NodeId> =
-            clips.iter().filter(|&&i| kids.get(i).is_some_and(is_painted)).filter_map(|&i| story(&self.linked_clips, i)).collect();
-        let (left, kept): (Vec<usize>, Vec<usize>) =
-            clips.drain(..).partition(|&i| story(&self.linked_clips, i).is_some_and(|first| painted.contains(&first)));
-        *clips = kept;
-        for n in left.iter().filter_map(|&i| kids.get(i)) {
-            self.linked_clips.remove(&n.id);
-        }
-        !left.is_empty()
     }
 
     /// Take the type among `kids`, the members of a compound path that ends, out of its clipping paths `clips`. The frames of
@@ -2864,7 +2999,7 @@ impl<'a> Reader<'a> {
     /// ([`Self::is_all_painted_as`]), were all painted with. `None` when they differ, when type has its transparency from a
     /// container, or without type that clips.
     fn painted_look<'n>(&self, mut parts: impl Iterator<Item = &'n Node> + Clone) -> Option<PartState> {
-        let look = *self.type_looks.get(&parts.clone().find(|n| is_type(n))?.id)?;
+        let look = self.first_type_look(parts.clone().find(|n| self.is_type_member(n))?)?;
         parts.all(|n| self.is_all_painted_as(n, look)).then_some(look)
     }
 
@@ -2904,7 +3039,8 @@ impl<'a> Reader<'a> {
     /// Move what `n`, a member of a clipping path made of type and paths, paints to `paint`, as objects of their own that
     /// are shown and locked as `gs` says. `apart`: the fills already read apart from it, which are under its own. Counts the
     /// copies toward the objects read; an error past the limit. A drawn look kept for `n` ([`Reader::masked_looks`]) is
-    /// dropped: it draws that paint too.
+    /// dropped: it draws that paint too. The characters of a linked text object, which its group `n` stands for, are laid out
+    /// through frames of their own in each copy ([`Self::thread_copied_story`]).
     pub(super) fn take_type_paint(
         &mut self,
         n: Option<&mut Node>,
@@ -2918,15 +3054,27 @@ impl<'a> Reader<'a> {
         self.masked_looks.remove(&n.id);
         // As in [`Self::fill_apart`].
         let inside = self.nesting() + 4;
-        let parts = n.clip_paint();
+        let mut parts = n.clip_paint();
+        let areas = if self.linked_type_in(n).is_some() { n.children().map_or(1, Vec::len) } else { 1 };
+        let is_story = areas > 1;
+        if is_story {
+            for frame in n.children().into_iter().flatten() {
+                self.masked_looks.remove(&frame.id);
+            }
+            parts.fill = parts.fill.map(|_| story_part(n, |frame| frame.clip_paint().fill));
+            parts.stroke = parts.stroke.map(|_| story_part(n, |frame| frame.clip_paint().stroke));
+        }
         for (part, to) in [(parts.background, &mut paint.behind), (parts.fill, &mut paint.under), (parts.stroke, &mut paint.over)] {
             let Some(read) = part else { continue };
-            self.count_copies(self.copy_weight(&read, 1))?;
+            self.count_copies(self.copy_weight(&read, areas))?;
             let mut part = self.copy_of(&read);
             if let Some(origin) = gs.lock_origin.filter(|_| gs.locked) {
                 self.lock_origins.insert(part.id, origin);
             }
             self.copy_slots(&read, &mut part, false, inside);
+            if is_story {
+                self.thread_copied_story(&mut part);
+            }
             part.set_clipping_path(false);
             // The name, the attributes and the text wrap stay with the clipping path.
             part.name = None;
@@ -2945,7 +3093,38 @@ impl<'a> Reader<'a> {
             to.push(part);
         }
         clear_paint(n);
+        if is_story {
+            if n.extras().clip_pieces {
+                n.extras_mut().clip_pieces = false;
+            }
+            for frame in n.children_mut().into_iter().flatten() {
+                clear_paint(Arc::make_mut(frame));
+            }
+        }
         Ok(())
+    }
+
+    /// Thread the frames of `part`, a copy of the group of a linked text object's frames ([`Self::linked_type_group`]) that
+    /// paints beside it: the story flows through them as through the frames it was copied from. They are known as frames of
+    /// linked type too ([`Reader::linked_clips`]). The names, the attributes and the text wrap stay with the clipping path.
+    /// The frames that paint behind the letters are paths, which have no story.
+    fn thread_copied_story(&mut self, part: &mut Node) {
+        let mut frames = vec![];
+        // The group holds the story's first frame last.
+        for frame in part.children_mut().into_iter().flatten().rev() {
+            let frame = Arc::make_mut(frame);
+            frame.name = None;
+            if let Some(extras) = frame.extras_if_any() {
+                (extras.attrs, extras.wrap) = (None, None);
+            }
+            if is_type(frame) {
+                frames.push(frame.id);
+            }
+        }
+        if let [first, _, ..] = frames.as_slice() {
+            self.linked_clips.extend(frames.iter().map(|id| (*id, *first)));
+            self.doc.text_threads.push(frames);
+        }
     }
 
     /// `children` of a container at depth `at`, their clipping path first when `clip`, with what that path paints where it
@@ -3084,28 +3263,57 @@ impl<'a> Reader<'a> {
     }
 
     /// The nodes of a container whose clipping paths are too many to nest, with the type among the clipping paths `clip` no
-    /// clipping path but art in its place, with its paint, and the indexes of the clipping paths left. `rest`: the other
-    /// nodes. `None` when no clipping path is type; a group of linked type doesn't count ([`Self::without_linked_type_clips`]).
-    /// An error past the limit of objects.
+    /// clipping path but art in its place, with its paint, and the indexes of the clipping paths left. The paths beside type
+    /// in a compound clipping path still clip, without the type ([`take_deep_type`]). `rest`: the other nodes. Where no
+    /// clipping path is type, those that can stop clipping do ([`Reader::spare_clips`]). `None` when there are none of either;
+    /// a group of linked type doesn't count ([`Self::without_linked_type_clips`]). An error past the limit of objects.
     fn without_type_clips(&mut self, mut clip: Vec<Indexed>, mut rest: Vec<Indexed>) -> Result<Option<NodesAndClips>, String> {
         let is_path = |n: &Node| !holds_type(n) || self.linked_type_in(n).is_some();
-        let clips: HashSet<usize> = clip.iter().filter(|(_, n)| is_path(n)).map(|(i, _)| *i).collect();
-        if clips.len() == clip.len() && !clip.iter().any(|(_, n)| self.type_paints.contains_key(&n.id)) {
-            return Ok(None);
+        let mut clips: HashSet<usize> = clip.iter().filter(|(_, n)| is_path(n)).map(|(i, _)| *i).collect();
+        let every = clip.len();
+        if clips.len() == every && !clip.iter().any(|(_, n)| self.type_paints.contains_key(&n.id)) {
+            clips = clip.iter().filter(|(_, n)| !self.spare_clips.contains(&n.id)).map(|(i, _)| *i).collect();
+            if clips.len() == every {
+                return Ok(None);
+            }
+            self.skipped += 1;
+            self.warn_once_shown(PATHS_NOT_CLIPPED);
+        } else {
+            self.type_unclipped();
+        }
+        // The clipping paths made of paths and type, which are paths once the type is out of them.
+        let mixed: HashSet<usize> = clip.iter().filter(|(i, n)| !clips.contains(i) && self.holds_type_and_paths(n)).map(|(i, _)| *i).collect();
+        // A marked path among the art would be the group's clipping path in place of an unmarked one, such as a compound path.
+        for (_, n) in clip.iter_mut().filter(|(i, _)| !clips.contains(i) && !mixed.contains(i)) {
+            n.set_clipping_path(false);
         }
         clip.append(&mut rest);
         clip.sort_unstable_by_key(|(i, _)| *i);
-        let (mut kids, mut left) = (Vec::with_capacity(clip.len()), Vec::with_capacity(clips.len()));
-        for (i, n) in clip {
+        let (mut kids, mut left, mut copies) = (Vec::with_capacity(clip.len()), Vec::with_capacity(clips.len()), 0);
+        for (i, mut n) in clip {
             let paint = self.type_paint_of(&n)?;
             kids.extend(paint.behind.into_iter().chain(paint.under));
-            if clips.contains(&i) {
+            let mut types = None;
+            if mixed.contains(&i) {
+                types = take_deep_type(&mut n, false, (&self.linked_clips, &self.masked_looks), &mut self.legacy_slot_ids, &mut copies);
+                self.spare_clips.insert(n.id);
+            }
+            if clips.contains(&i) || types.is_some() {
                 left.push(kids.len());
             }
             kids.push(n);
+            kids.extend(types.into_iter().flatten().map(Arc::unwrap_or_clone));
             kids.extend(paint.over);
         }
+        self.count_copies(copies)?;
         Ok(Some((kids, left)))
+    }
+
+    /// Is `n` a clipping path made of type and paths ([`Self::type_compound`]), not of type alone?
+    fn holds_type_and_paths(&self, n: &Node) -> bool {
+        let typed = |c: &Arc<Node>| is_type(c) || holds_frames(c, &self.linked_clips);
+        let NodeKind::Group { children, clip: false } = &n.kind else { return false };
+        children.iter().any(typed) && !children.iter().all(typed)
     }
 
     /// The slots of a look's type that [`Self::ungrouped_members`] drops from `kids`, a compound path's, in a
@@ -3251,20 +3459,24 @@ impl<'a> Reader<'a> {
             let paints_apart = clip.iter().any(|(_, n)| self.type_paints.contains_key(&n.id));
             let fits = !paints_apart && at + output_depth <= vectorcraft_doc::MAX_DEPTH;
             let has_type = paints_apart || clip.iter().any(|(_, n)| holds_type(n));
-            let kept = (has_type || !self.linked_clips.is_empty()).then(|| (clip.clone(), rest.clone()));
+            // Without any type, some paths can stop clipping.
+            let can_leave = has_type || clip.iter().any(|(_, n)| self.spare_clips.contains(&n.id));
+            let kept = (can_leave || !self.linked_clips.is_empty()).then(|| (clip.clone(), rest.clone()));
             if let Some(one) = fits.then(|| self.clip_intersection(clip, rest)).flatten() {
                 self.warn(CLIPS_COMBINED);
                 return Ok(one);
             }
             // Type has no common area with a path: without it as a clipping path, what is left can fit.
             let (clip, rest) = kept.ok_or(CLIPS_TOO_DEEP)?;
-            let types = has_type.then(|| (clip.clone(), rest.clone()));
-            let left = match self.without_linked_type_clips(clip, rest, at) {
-                Some(left) => Some(left?),
+            let types = can_leave.then(|| (clip.clone(), rest.clone()));
+            let left = match self.without_linked_type_clips(clip, rest, at)? {
+                Some(left) => {
+                    self.type_unclipped();
+                    Some(left)
+                }
                 None => types.map(|(clip, rest)| self.without_type_clips(clip, rest)).transpose()?.flatten(),
             };
             let (kids, clips) = left.ok_or(CLIPS_TOO_DEEP)?;
-            self.type_unclipped();
             return self.clip_first(kids, &clips, union, at);
         }
         // Each level: its clipping path, the fills read apart from it, which paint under the art they clip, then the art.
@@ -3404,7 +3616,7 @@ impl<'a> Reader<'a> {
     /// Without the second kind, those among the clipping paths that don't fit ([`Self::linked_type_that_fits`]), or else
     /// those in the art that are too deep under all the clipping paths, or else all of the second kind. And the indexes of
     /// the clipping paths left. `None` when there is none, and an error past the limit of objects.
-    fn without_linked_type_clips(&mut self, mut clip: Vec<Indexed>, mut rest: Vec<Indexed>, at: usize) -> Option<Result<NodesAndClips, String>> {
+    fn without_linked_type_clips(&mut self, mut clip: Vec<Indexed>, mut rest: Vec<Indexed>, at: usize) -> Result<Option<NodesAndClips>, String> {
         let (mut any, mut copies) = (false, 0);
         // Under one clipping path the art is a level under the container. Type too deep there can't clip in any case, and
         // the art goes less deep without its clip. Two paths can still be read as one, so more levels aren't sure here.
@@ -3429,7 +3641,7 @@ impl<'a> Reader<'a> {
             apart = self.take_deep_linked_members(&mut clip, vectorcraft_doc::MAX_DEPTH, &mut copies);
         }
         if !any && apart.is_empty() {
-            return None;
+            return Ok(None);
         }
         let clips: HashSet<usize> = clip.iter().map(|(i, _)| *i).collect();
         clip.append(&mut rest);
@@ -3439,11 +3651,16 @@ impl<'a> Reader<'a> {
             if !clips.contains(&i) {
                 kids.push(n);
             } else if let Some(frames) = apart.remove(&i) {
-                if frames.is_some() {
+                if let Some(frames) = frames {
                     left.push(kids.len());
+                    kids.push(n);
+                    kids.extend(frames.into_iter().map(Arc::unwrap_or_clone));
+                } else {
+                    let paint = self.type_paint_of(&n)?;
+                    kids.extend(paint.behind.into_iter().chain(paint.under));
+                    kids.push(n);
+                    kids.extend(paint.over);
                 }
-                kids.push(n);
-                kids.extend(frames.into_iter().flatten().map(Arc::unwrap_or_clone));
             } else if self.linked_type_in(&n).is_some() && leaves(&i) {
                 let frames = linked_type_frames(n, &self.masked_looks, &mut self.legacy_slot_ids, &mut copies);
                 kids.extend(frames.into_iter().map(Arc::unwrap_or_clone));
@@ -3452,7 +3669,8 @@ impl<'a> Reader<'a> {
                 kids.push(n);
             }
         }
-        Some(self.count_copies(copies).map(|()| (kids, left)))
+        self.count_copies(copies)?;
+        Ok(Some((kids, left)))
     }
 
     /// Take the groups of linked type out of the clipping paths `clip` of a container at depth `at` that hold them with other
@@ -3469,7 +3687,10 @@ impl<'a> Reader<'a> {
             if at + over + 3 > vectorcraft_doc::MAX_DEPTH && holds_linked_group(n, &self.linked_clips) {
                 let frames = take_deep_type(n, false, (&self.linked_clips, &self.masked_looks), &mut self.legacy_slot_ids, copies);
                 // With no part left it isn't a clipping path over the next ones.
-                over += usize::from(frames.is_some());
+                if frames.is_some() {
+                    over += 1;
+                    self.spare_clips.insert(n.id);
+                }
                 apart.insert(*i, frames);
             } else {
                 over += 1;
@@ -4078,6 +4299,7 @@ impl<'a> Reader<'a> {
     pub(super) fn end_mask(&mut self) -> Result<(), String> {
         self.end_path_quietly();
         let mut f = self.close("X+", |k| matches!(k, Kind::Mask))?;
+        self.type_in_layer = f.type_in_layer;
         self.closed_mask_notes = Some(f.notes);
         self.take_wraparound_looks(&mut f.children, &mut f.clips)?;
         // The mask's art is one level under the object it masks.
@@ -4314,6 +4536,9 @@ impl<'a> Reader<'a> {
         if let Some(colors) = self.foreign_groups.get(&was).cloned() {
             self.foreign_groups.insert(n.id, colors);
         }
+        if let Some(filled) = self.type_fills.get(&was).cloned() {
+            self.type_fills.insert(n.id, filled);
+        }
         let parts = self.placed_parts.as_ref();
         for p in vectorcraft_doc::swatches::node_paints_mut(n) {
             if let Paint::Gradient(g) = p {
@@ -4338,13 +4563,13 @@ impl<'a> Reader<'a> {
     }
 
     /// [`Self::reid`] for `art` read as a document of its own. Its ids can be those of objects read here, which are other
-    /// ones: it takes nothing that is known of those ([`Reader::foreign_groups`]).
+    /// ones: it takes nothing that is known of those ([`Reader::foreign_groups`], [`Reader::type_fills`]).
     pub(super) fn reid_imported(&mut self, art: &mut [Node]) {
-        let known = std::mem::take(&mut self.foreign_groups);
+        let known = (std::mem::take(&mut self.foreign_groups), std::mem::take(&mut self.type_fills));
         for n in art {
             self.reid(n);
         }
-        self.foreign_groups = known;
+        (self.foreign_groups, self.type_fills) = known;
     }
 
     /// Mark omitted art in a definition that needs complete artwork.
@@ -4734,10 +4959,18 @@ impl<'a> Reader<'a> {
         self.frames.iter().any(|f| matches!(f.kind, Kind::Mask))
     }
 
+    /// May the document have type below the object read next that can wrap around it: type read before it
+    /// ([`Self::type_in_layer`]), or the type of the wraparound text it is in, which can move below it
+    /// ([`Self::end_wraparound`])?
+    fn type_may_be_below(&self) -> bool {
+        self.type_in_layer || self.frames.iter().rev().take_while(|f| !matches!(f.kind, Kind::Mask)).any(|f| matches!(f.kind, Kind::Wrap))
+    }
+
     /// A blend's record read: the blend's own art (the group of its key objects and spine, on `%_`
     /// lines) and its drawn steps (the group after it) become one live blend, or, where they can't,
     /// the drawn steps stay, without the blend's own art drawn over them (see [`super::blend`]).
-    /// A blend whose key objects hold type waits for the type ([`Self::wait_for_key_type`]).
+    /// A blend whose key objects hold type, or whose steps type may wrap around, waits for the type
+    /// ([`Self::wait_for_key_type`]).
     pub(super) fn end_blend(&mut self) {
         let Some((_, hex)) = self.blend_record.take() else { return };
         let mut record = crate::import::ai::blend::hex_bytes(&hex).as_deref().and_then(crate::import::ai::blend::record);
@@ -4761,6 +4994,7 @@ impl<'a> Reader<'a> {
             return;
         }
         self.unread_blend_ended(false);
+        let type_below = self.type_may_be_below();
         let roles = &self.blend_roles;
         let Some(f) = self.frames.last_mut() else { return };
         // Text of an older format version with no art is neither: it leaves the document.
@@ -4787,28 +5021,44 @@ impl<'a> Reader<'a> {
         self.plugin_ended = None;
         // Type that isn't waited for can't be compared: the drawn steps stay, with theirs.
         let record = record.filter(|_| !self.blend_art.holds_type(edit) && !self.blend_art.holds_type(steps));
-        let mut budget = self.blend_budget;
-        let live = record.and_then(|record| crate::import::ai::blend::live_blend(edit, steps, &record, roles, &mut budget));
-        self.blend_budget = budget;
         let wraps = f.wraps.forget(drawn);
         let mut steps = f.children.remove(drawn);
-        remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints);
-        // The steps, or the blend in their place, go after text left out that followed them.
-        if wraps {
-            f.wraps.note(f.children.len());
-        }
+        let mut edit = remove_group(f, at, &mut self.wrapped_masks, &mut self.type_paints);
         // A hidden blend's steps are hidden as one, and so is what its keys hold.
-        show_look_members(&mut steps, &self.own_states, &self.joined_hidden);
+        for art in [&mut steps, &mut edit] {
+            show_look_members(art, &self.own_states, &self.joined_hidden);
+        }
+        // A live blend has one set of text wrap options, and type wraps around its bounds: steps with
+        // several, or with some on a part of them, stay as drawn, and so do those that can't wait for the
+        // type below them, which may wrap around the outline of each.
+        // Steps that an asset lists or a variable is bound to stay too.
+        let referenced = !self.referenced.is_empty()
+            && steps.children().into_iter().flatten().any(|step| crate::import::ai::blend::any_node(step, &|n| self.referenced.contains(&n.id)));
+        let live = record.filter(|_| !referenced).and_then(|record| {
+            let wrap = if crate::import::ai::blend::has_wrap_options(&steps) {
+                if type_below {
+                    return None;
+                }
+                Some(steps.found_text_wrap()?)
+            } else {
+                None
+            };
+            crate::import::ai::blend::live_blend(&edit, &steps, &record, roles, &mut self.blend_budget).map(|kind| (kind, wrap))
+        });
+        // The steps, or the blend in their place, go after text left out that followed them.
         match live {
-            Some(kind) => {
+            Some((kind, wrap)) => {
                 // The steps the blend lays out count as the objects they draw, as its drawn steps
                 // did (they were counted as read).
                 let mut blend = Node::new(self.doc.alloc_id(), kind);
                 (blend.name, blend.visible, blend.locked) = (steps.name.take(), steps.visible, steps.locked);
                 (blend.opacity, blend.blend, blend.isolate, blend.knockout, blend.knockout_shape) =
                     (steps.opacity, steps.blend, steps.isolate, steps.knockout, steps.knockout_shape);
-                // Its note, URL and data (object tags) too.
+                // Its note, URL and data (object tags) too, and the text wrap options that the steps share.
                 blend.extras_mut().attrs = steps.extras_mut().attrs.take();
+                if wrap.is_some() {
+                    blend.extras_mut().wrap = wrap;
+                }
                 // On `%_` lines as its steps are, it is an object after its drawn look
                 // ([`Self::style_marker`]), and an object that comes in keeps what it holds. On plain
                 // lines, its keys are its own, not copies on `%_` lines that the `strip` of a look
@@ -4824,13 +5074,20 @@ impl<'a> Reader<'a> {
                     self.own_states.insert(blend.id, own);
                 }
                 super::perspective::take_plane(&mut blend, &steps);
-                self.drawn_steps.remember(&blend, steps.kind);
+                let promoted_wrap = wrap.is_some() && steps.extras().wrap.is_none();
+                self.drawn_steps.remember(&blend, steps.kind, promoted_wrap);
                 self.skipped += usize::from(in_compound);
+                if is_wrap_object(&blend) {
+                    f.wraps.note(f.children.len());
+                }
                 f.children.push(blend);
             }
             None => {
                 self.skipped += left;
                 self.partly_read.insert(steps.id);
+                if wraps {
+                    f.wraps.note(f.children.len());
+                }
                 f.children.push(steps);
                 self.warn(crate::import::ai::blend::DRAWN);
             }
@@ -4864,7 +5121,8 @@ impl<'a> Reader<'a> {
     }
 
     /// The blend whose record was just read waits for the text document's type when its key objects
-    /// hold text slots ([`crate::import::ai::blend::TypedBlend`]): its own art stays, hidden, before
+    /// hold text slots ([`crate::import::ai::blend::TypedBlend`]), or when its drawn steps have text wrap
+    /// options and there is type below them that may wrap around each ([`Self::type_in_layer`]): its own art stays, hidden, before
     /// its drawn steps, and its record is taken. It waits on a layer, outside opacity masks, compound
     /// paths, wraparound text and dictionaries, when it holds no other blend that waits, its key
     /// objects no type that a look draws and none of its art an object the reader couldn't read, and
@@ -4900,7 +5158,10 @@ impl<'a> Reader<'a> {
             return false;
         }
         let (Some(edit), Some(steps)) = (f.children.get(at), f.children.get(drawn)) else { return false };
-        if !self.blend_art.holds_type(edit) {
+        // The blend's own dictionary, and that of a group around it, come after the record: their options
+        // aren't the steps'.
+        let wrapped_steps = crate::import::ai::blend::has_wrap_options(steps);
+        if !(self.type_in_layer && wrapped_steps) && !self.blend_art.holds_type(edit) {
             return false;
         }
         let mut look_type = false;
@@ -4925,7 +5186,7 @@ impl<'a> Reader<'a> {
             own.visible = false;
             f.wraps.forget(at);
             self.blend_art.waits.insert(drawn, edit);
-            self.typed_blends.push(TypedBlend { edit, drawn, record, roles, slots });
+            self.typed_blends.push(TypedBlend { edit, drawn, record, roles, slots, wrapped_steps });
             return true;
         }
         false
@@ -5705,6 +5966,23 @@ fn paints_wraparound_mask(n: &Node) -> bool {
     is_painted(n) || (matches!(n.kind, NodeKind::Group { .. }) && n.extras().clip_pieces)
 }
 
+/// Does `n`, or an object in it, show paint? Hidden objects and fills and those at 0% opacity don't. Those on `%_` lines do:
+/// they stay in the document. A text object's slot does too: its type is filled in later. Visible Crop Marks are paint
+/// without a fill or stroke, around what is visible in the object.
+fn shows_paint(n: &Node) -> bool {
+    if n.draws_nothing() {
+        return false;
+    }
+    let marked = n.appearance.has_crop_marks();
+    let paints = marked || n.appearance.items.iter().any(|i| item_shows(i) && !i.paint().is_none());
+    match &n.kind {
+        NodeKind::Group { children, .. } => slot_of(n.name.as_deref()).is_some() || children.iter().any(|c| (paints && c.visible) || shows_paint(c)),
+        NodeKind::Text(_) => paints || is_painted(n),
+        NodeKind::Compound { children, .. } if marked => children.iter().any(|c| c.visible),
+        _ => marked || draws_opaque(n, &HashSet::new(), false),
+    }
+}
+
 /// Is `n`, a clipping path, type or a group with type ([`Reader::type_compound`]), alone or in the group of a linked text
 /// object's frames ([`Reader::linked_type_group`])?
 fn holds_type(n: &Node) -> bool {
@@ -5853,6 +6131,23 @@ fn clear_paint(n: &mut Node) {
             (r.style.fill, r.style.stroke) = (Paint::None, Paint::None);
         }
     }
+}
+
+/// The group `n` of a linked text object's frames with the `part` that each paints, as ordinary art. A frame without that
+/// part stays, unpainted and without effects: the story flows through it.
+fn story_part(n: &Node, part: fn(&Node) -> Option<Node>) -> Node {
+    let mut n = n.clone();
+    n.extras_mut().clip_pieces = false;
+    for frame in n.children_mut().into_iter().flatten() {
+        let painted = part(frame).filter(is_type).unwrap_or_else(|| {
+            let mut empty = Node::clone(frame);
+            clear_paint(&mut empty);
+            empty.appearance.effects.clear();
+            empty
+        });
+        *frame = Arc::new(painted);
+    }
+    n
 }
 
 /// Restore flags cleared when a clipping group's paths joined a compound path that did not clip.
@@ -6234,6 +6529,10 @@ fn art_left_out(ty: &str) -> String {
 /// The note for clipping paths too many to nest that were read as one ([`Reader::clip_intersection`]).
 pub(super) const CLIPS_COMBINED: &str =
     "clipping masks with more clipping paths than objects can be nested were each read as one clipping path, the area the paths all cover";
+
+/// The note for paths of [`Reader::spare_clips`] that don't clip.
+const PATHS_NOT_CLIPPED: &str =
+    "some clipping paths beside type in a compound path, or in wraparound text, don't clip all they should: there are too many to nest";
 
 /// The error for clipping paths too many to nest that can't be read as one.
 pub(super) const CLIPS_TOO_DEEP: &str = "its clipping masks are nested too deeply";
@@ -6629,7 +6928,7 @@ fn only_masked(group: &Node) -> bool {
         && transparency == (1.0, BlendMode::Normal, false, vectorcraft_doc::Knockout::Neutral, false)
         && group.appearance.items.is_empty()
         && group.appearance.effects.is_empty()
-        && extras == vectorcraft_doc::NodeExtras::default()
+        && extras.only_ports()
 }
 
 /// Add `effects` after those of each of `parts`. Neighbors with equal appearances share the new one.
@@ -6848,6 +7147,57 @@ mod tests {
         assert!(reader.warnings.is_empty(), "{:?}", reader.warnings);
     }
 
+    /// A fill that is hidden or at 0% opacity shows no paint, on a path, on a group and on an object in one.
+    #[test]
+    fn a_fill_that_does_not_show_is_no_shown_paint() {
+        let filled = |id, shown: bool, opacity: f32| {
+            let mut n =
+                Node::path(NodeId(id), PathData::default(), Appearance::basic(Paint::solid(vectorcraft_doc::color::Color::BLACK), Paint::None, 0.0));
+            for item in &mut n.appearance.items {
+                if let AppearanceItem::Fill(f) = item {
+                    (f.visible, f.opacity) = (shown, opacity);
+                }
+            }
+            n
+        };
+        for (shown, opacity, paints) in [(true, 1.0, true), (true, 0.5, true), (true, 0.0, false), (false, 1.0, false)] {
+            let path = filled(1, shown, opacity);
+            let in_group = Node::group(NodeId(2), vec![Arc::new(path.clone())]);
+            let bare = Node::path(NodeId(3), PathData::default(), Default::default());
+            let mut on_group = Node::group(NodeId(4), vec![Arc::new(bare)]);
+            on_group.appearance = path.appearance.clone();
+            assert_eq!([&path, &in_group, &on_group].map(shows_paint), [paints; 3], "{shown} {opacity}");
+        }
+    }
+
+    /// Visible Crop Marks show paint around an object without a fill or stroke: a path, and a compound path and a group
+    /// with something visible in them. Hidden marks and those of a hidden object don't.
+    #[test]
+    fn crop_marks_show_paint_without_a_fill_or_stroke() {
+        let square = |id, visible| {
+            let path = craft_geom::shapes::rectangle(craft_geom::Rect::new(0.0, 0.0, 10.0, 10.0));
+            let mut n = Node::path(NodeId(id), path, Default::default());
+            n.visible = visible;
+            n
+        };
+        let compound = |id, child: Node| Node::new(NodeId(id), NodeKind::Compound { children: vec![Arc::new(child)], rule: FillRule::NonZero });
+        let group = |id, child: Node| Node::group(NodeId(id), vec![Arc::new(child)]);
+        for (marks_shown, shown, paints) in [(true, true, true), (false, true, false), (true, false, false)] {
+            let objects = [square(1, true), compound(2, square(3, true)), group(4, square(5, true))].map(|mut n| {
+                n.visible = shown;
+                let params = serde_json::json!({});
+                n.appearance.effects.push(Effect { id: vectorcraft_doc::marks::CROP_MARKS.into(), params, visible: marks_shown });
+                n
+            });
+            assert_eq!(objects.each_ref().map(shows_paint), [paints; 3], "{marks_shown} {shown}");
+            assert_eq!(shows_paint(&group(6, objects[0].clone())), paints, "in a group, {marks_shown} {shown}");
+        }
+        for mut empty in [compound(7, square(8, false)), group(9, square(10, false))] {
+            empty.appearance.effects.push(Effect { id: vectorcraft_doc::marks::CROP_MARKS.into(), params: serde_json::json!({}), visible: true });
+            assert!(!shows_paint(&empty), "{empty:?}");
+        }
+    }
+
     /// Opacity mask art that several objects share counts at the deepest of them, in either order.
     #[test]
     fn shared_mask_art_counts_at_its_deepest_object() {
@@ -6890,6 +7240,52 @@ mod tests {
             visible: true,
         });
         [plain, shifted]
+    }
+
+    /// An unpainted wraparound clip copy keeps its transform and drops crop marks.
+    #[test]
+    fn wraparound_clip_copy_keeps_the_transform_and_leaves_crop_marks_on_the_original() {
+        let mut reader = Reader::new(&[]);
+        let [_, mut path] = paths_that_only_nest();
+        path.set_clipping_path(true);
+        let transforms = path.appearance.effects.clone();
+        path.appearance.effects.push(Effect { id: vectorcraft_doc::marks::CROP_MARKS.into(), params: serde_json::json!({}), visible: true });
+        let copies = reader.clips_out_of_wraparound(std::slice::from_ref(&path), &HashSet::from([0])).unwrap();
+        let [(0, copy)] = copies.as_slice() else { panic!("{copies:?}") };
+        assert!(path.clip_paint().stroke.is_some());
+        assert!(copy.clip_paint().stroke.is_none());
+        assert_eq!(copy.appearance.effects, transforms);
+        assert!(copy.is_clipping_path());
+        assert_eq!(reader.nodes + 1, reader.copy_weight(copy, 1));
+    }
+
+    /// A wraparound clip copy clips to the outline that an effect of the fill, or one of the object that takes its width from
+    /// the stroke, gives the original. It doesn't paint.
+    #[test]
+    fn wraparound_clip_copy_keeps_the_outline_of_effects_on_paint() {
+        let black = || Paint::solid(vectorcraft_color::Color::BLACK);
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let mut offset = vectorcraft_doc::FillLayer::new(black());
+        offset.effects.push(effect("path.offsetPath", serde_json::json!({"offset": 5.0})));
+        let stroke = AppearanceItem::Stroke(vectorcraft_doc::StrokeLayer::new(black(), 6.0));
+        for (item, own) in [(AppearanceItem::Fill(offset), None), (stroke, Some(effect("path.outlineStroke", serde_json::json!({}))))] {
+            let [mut path, _] = paths_that_only_nest();
+            path.set_clipping_path(true);
+            path.appearance.items = vec![item];
+            path.appearance.effects.extend(own);
+            let original = vectorcraft_effects::clip_outline(&path).unwrap();
+            assert_ne!(original.0, vectorcraft_effects::geometric_clip_outline(&path).unwrap().0);
+
+            let copies = Reader::new(&[]).clips_out_of_wraparound(std::slice::from_ref(&path), &HashSet::from([0])).unwrap();
+            let [(0, copy)] = copies.as_slice() else { panic!("{copies:?}") };
+            assert!(copy.is_clipping_path());
+            assert!(!vectorcraft_effects::clip_paints(copy));
+            let outline = vectorcraft_effects::clip_outline(copy).unwrap();
+            assert_eq!(outline.1, original.1);
+            let (area, bounds) = (|p: &BezPath| kurbo::Shape::area(p), |p: &BezPath| kurbo::Shape::bounding_box(p));
+            assert!((area(&outline.0) - area(&original.0)).abs() < 1e-6, "{outline:?}");
+            assert_eq!(bounds(&outline.0), bounds(&original.0));
+        }
     }
 
     /// The ids of the paths in `n`, those of a group in `group(…)` and those of a clipping group in `clip(…)`.
@@ -7049,6 +7445,50 @@ mod tests {
         assert_eq!(reader.warnings, [MASK_NOT_CLIPPED, CLIPS_COMBINED]);
     }
 
+    /// Where a clipping path made of type and a path is too deep under another one, the type alone stops clipping: the path
+    /// clips, nested or read as one with the other. It stops too where neither fits, so that the file still opens.
+    #[test]
+    fn a_path_beside_type_clips_without_it_where_clipping_paths_nest_too_deeply() {
+        const MAX: usize = vectorcraft_doc::MAX_DEPTH;
+        let [plain, shifted] = paths_that_only_nest();
+        for (outer, at, nesting, notes) in [
+            (&shifted, MAX - 2, "clip(2 clip(1010 1012 1099))", vec![MASK_NOT_CLIPPED]),
+            (&plain, MAX - 1, "clip(1 1012 1099)", vec![MASK_NOT_CLIPPED, CLIPS_COMBINED]),
+            (&shifted, MAX - 1, "clip(2 1010 1012 1099)", vec![MASK_NOT_CLIPPED, PATHS_NOT_CLIPPED]),
+        ] {
+            let mut own = plain.clone();
+            own.id = NodeId(1015);
+            let text = TextObject::point(kurbo::Point::ZERO, "a", Default::default());
+            let shape = group_of(1010, vec![Node::new(NodeId(1012), NodeKind::Text(Box::new(text))), own], false);
+            let art = Node::path(NodeId(1099), PathData::default(), Default::default());
+            let mut reader = Reader::new(&[]);
+            let (children, clip) = reader.clip_first(vec![outer.clone(), shape, art], &[0, 1], false, at).unwrap();
+            assert_eq!(nesting_of(&Node::new(NodeId(0), NodeKind::Group { children, clip })), nesting, "at {at}");
+            assert_eq!(reader.warnings, notes, "at {at}");
+        }
+    }
+
+    /// A copy of a wraparound text's clipping path that is too many to nest is art after the clipping path that stays, a
+    /// compound path, and doesn't take its place.
+    #[test]
+    fn a_wraparound_clip_copy_that_stops_clipping_leaves_a_compound_path_to_clip() {
+        let mut reader = Reader::new(&[]);
+        let [mut path, shifted] = paths_that_only_nest();
+        path.set_clipping_path(true);
+        let mut copies = reader.clips_out_of_wraparound(std::slice::from_ref(&path), &HashSet::from([0])).unwrap();
+        let Some((0, copy)) = copies.pop() else { panic!("no copy") };
+        let spare = copy.id;
+        // An effect keeps the two from being read as one.
+        let mut outer = compound_of(10);
+        outer.appearance = shifted.appearance.clone();
+        let art = group_of(98, vec![Node::path(NodeId(99), PathData::default(), Default::default())], false);
+        let (children, clip) = reader.clip_first(vec![outer, copy, art], &[0, 1], false, vectorcraft_doc::MAX_DEPTH - 2).unwrap();
+        let group = Node::new(NodeId(97), NodeKind::Group { children, clip });
+        assert_eq!(nesting_of(&group), format!("clip(10 {} group(99))", spare.0));
+        assert_eq!(group.clipping_path().map(|n| n.id), Some(NodeId(10)));
+        assert_eq!(reader.warnings, [PATHS_NOT_CLIPPED]);
+    }
+
     /// Of two linked text objects that clip a container beside a path, the inner one alone stops clipping where only one
     /// fits over the art, or where its own frames are too deep. Both stop where the art has no room for either.
     #[test]
@@ -7103,6 +7543,29 @@ mod tests {
         let nesting = nesting_of(&Node::new(NodeId(0), NodeKind::Group { children, clip }));
         assert_eq!(nesting, "clip(1 1011 1012 clip(group(22 23) 24))");
         assert_eq!(reader.warnings, [MASK_NOT_CLIPPED, CLIPS_COMBINED]);
+    }
+
+    /// A clipping path of nothing but linked stories paints beside its frames where it is too deep to clip.
+    #[test]
+    fn a_compound_clip_of_linked_stories_keeps_its_paint_when_it_stops_clipping() {
+        let mut reader = Reader::new(&[]);
+        let story = |id: u64, linked: &mut HashMap<NodeId, NodeId>| {
+            let frames = [id + 1, id + 2].map(|i| {
+                linked.insert(NodeId(i), NodeId(id + 2));
+                Node::new(NodeId(i), NodeKind::Text(Box::new(TextObject::point(Point::ORIGIN, "", Default::default()))))
+            });
+            group_of(id, Vec::from(frames), false)
+        };
+        let shape = group_of(10, vec![story(20, &mut reader.linked_clips), story(30, &mut reader.linked_clips)], false);
+        let [path, _] = paths_that_only_nest();
+        let part = |id| Node::path(NodeId(id), PathData::default(), Default::default());
+        reader
+            .type_paints
+            .insert(shape.id, TypePaint { behind: vec![part(40)], under: vec![part(41)], over: vec![part(42)], ..TypePaint::default() });
+        let (children, clip) = reader.clip_first(vec![shape, path, part(50)], &[0, 1], false, vectorcraft_doc::MAX_DEPTH - 2).unwrap();
+        assert_eq!(nesting_of(&Node::new(NodeId(0), NodeKind::Group { children, clip })), "clip(1 40 41 group(21 22 31 32) 42 50)");
+        assert!(reader.type_paints.is_empty());
+        assert_eq!(reader.warnings, [MASK_NOT_CLIPPED]);
     }
 
     /// An opacity mask on linked type used as a mask, or on the group of its frames, that is too deep doesn't keep the type
@@ -8800,6 +9263,29 @@ mod tests {
         assert!(reader.type_shape(&kids, &[0], false).is_some(), "in a group of a layer");
         reader.pattern = Some(super::super::types::PatternHead::default());
         assert!(reader.type_shape(&kids, &[0], false).is_none(), "directly in a pattern's art");
+    }
+
+    /// Type wraps around the art after it in its layer and in an opacity mask apart from the other. The type of
+    /// wraparound text may also move below the art before it there.
+    #[test]
+    fn type_of_a_layer_is_not_below_the_art_of_an_opacity_mask() {
+        let mut reader = Reader::new(&[]);
+        reader.open(Kind::Layer(Box::default()), false).unwrap();
+        for (in_layer, in_mask) in [(false, true), (true, false)] {
+            reader.type_in_layer = in_layer;
+            reader.open(Kind::Obj(Box::default()), true).unwrap();
+            reader.open(Kind::Mask, true).unwrap();
+            assert!(!reader.type_may_be_below(), "type in the layer: {in_layer}");
+            reader.type_in_layer = in_mask;
+            assert_eq!(reader.type_may_be_below(), in_mask);
+            reader.end_mask().unwrap();
+            assert_eq!(reader.type_may_be_below(), in_layer);
+            reader.close("", |k| matches!(k, Kind::Obj(_))).unwrap();
+        }
+        reader.type_in_layer = false;
+        reader.open(Kind::Wrap, false).unwrap();
+        reader.open(Kind::Group, false).unwrap();
+        assert!(reader.type_may_be_below());
     }
 
     /// A filled path that winds with the letters of type, with the fill rule `rule`.

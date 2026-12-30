@@ -31,7 +31,7 @@ use vectorcraft_doc::placed_document::brushed_strokes;
 use vectorcraft_doc::swatches::walk_with_masks;
 use vectorcraft_doc::{Appearance, AppearanceItem, Document, FillLayer, LineCap, Node, NodeId, NodeKind, StrokeLayer, SymbolBoxes};
 
-pub use colorize::{art_colors, colorize, instance_art, stain, tint_node};
+pub use colorize::{TileColors, art_colors, colorize, instance_art, stain, tint_node};
 pub use defaults::defaults;
 pub use serde_json;
 pub use vectorcraft_doc::live::type_size;
@@ -164,6 +164,9 @@ impl Default for Calligraphic {
 }
 
 impl Calligraphic {
+    /// Smallest drawn nib diameter at 1 pt stroke weight.
+    pub const MIN_NIB_SIZE: f64 = 0.05;
+
     /// The ranges of angle (°), roundness (%) and size (pt), and the most each varies.
     pub const RANGES: [(f64, f64); 3] = [(-180.0, 180.0), (0.0, 100.0), (0.0, 1296.0)];
     pub const MAX_VARIATION: [f64; 3] = [180.0, 100.0, 1296.0];
@@ -186,7 +189,7 @@ impl Calligraphic {
         // Compare the angle offset and the roundness and size after their drawing limits apply.
         let angle = |by: f64| by;
         let roundness = |by: f64| Self::moved(1, self.roundness, by).clamp(1.0, 100.0);
-        let size = |by: f64| Self::moved(2, self.size, by).max(0.05);
+        let size = |by: f64| Self::moved(2, self.size, by).max(Self::MIN_NIB_SIZE);
         let values: [&dyn Fn(f64) -> f64; 3] = [&angle, &roundness, &size];
         let modes = self.modes();
         let changes = |i: usize| {
@@ -1335,7 +1338,8 @@ impl BrushLookup {
     /// that is bent along a path. Closed paths use no start or end tiles, and paths without corners use
     /// no corner tiles. A pattern brush does not draw the dashes of its stroke, so they change nothing
     /// here. As in the pieces of a brush, the symbols and patterns that draw a brushed stroke are left
-    /// out. `None` for another kind of brush and without a brush.
+    /// out, and the tiles have the opacity and blend of the stroke. `None` for another kind of brush and
+    /// without a brush.
     pub fn tiles_along(&self, doc: &Document, path: &BezPath, stroke: &StrokeLayer) -> Option<Vec<Node>> {
         let (brush, stroke) = self.resolved_stroke(doc, stroke)?;
         let brush = with_stroke_settings(&brush, &stroke);
@@ -1347,7 +1351,7 @@ impl BrushLookup {
         for tile in &mut tiles {
             tile.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
         }
-        Some(tiles)
+        Some(composited(tiles, &stroke))
     }
 
     /// Whether the stroke's scatter brush takes the size, spacing, scatter or rotation of its copies
@@ -1968,6 +1972,32 @@ pub fn unique_name(lib: &[Brush], base: &str) -> String {
 
 // ---------- geometry ----------
 
+thread_local! {
+    static PLACEMENT_SCALE: std::cell::Cell<f64> = const { std::cell::Cell::new(1.0) };
+}
+
+/// Maximum magnification used to refine brush geometry.
+const MAX_PLACEMENT_SCALE: f64 = 256.0;
+
+/// Stretch of a placed stroke, rounded up in sixteenths of an octave for caching.
+pub fn placement_scale(transform: craft_geom::Affine) -> f64 {
+    let stretch = vectorcraft_doc::image_quad::max_stretch(transform).clamp(1.0, MAX_PLACEMENT_SCALE);
+    ((stretch.log2() * 16.0).ceil() / 16.0).exp2().clamp(1.0, MAX_PLACEMENT_SCALE)
+}
+
+/// Refine calligraphic and bristle outlines at `scale`, measured from the stroke's space to its output.
+pub fn with_placement_scale<R>(scale: f64, generate: impl FnOnce() -> R) -> R {
+    struct Restore(f64);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            PLACEMENT_SCALE.set(self.0);
+        }
+    }
+
+    let _restore = Restore(PLACEMENT_SCALE.replace(if scale.is_finite() { scale.clamp(1.0, MAX_PLACEMENT_SCALE) } else { 1.0 }));
+    generate()
+}
+
 /// Flattening tolerance for brush geometry, relative to its size.
 fn tolerance(scale: f64) -> f64 {
     (0.02 * scale).clamp(0.01, 0.25)
@@ -2304,8 +2334,8 @@ fn stroke_pieces_at(
         })
     };
     let mut out = match &brush.kind {
-        BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, stroke_seed()),
-        BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, rng.get_or_insert_with(|| track::Rng::new(stroke_seed()))),
+        BrushKind::Calligraphic(c) => calli::calligraphic(c, bp, w, stroke, stroke_seed(), PLACEMENT_SCALE.get()),
+        BrushKind::Bristle(b) => calli::bristle(b, bp, w, stroke, rng.get_or_insert_with(|| track::Rng::new(stroke_seed())), PLACEMENT_SCALE.get()),
         BrushKind::Art(a) => warp::art(a, bp, w, stroke, origin, room),
         BrushKind::Scatter(s) => warp::scatter(s, bp, w, stroke, rng.get_or_insert_with(|| track::Rng::new(stroke_seed())), anchors, room),
         BrushKind::Pattern(p) => warp::pattern(p, bp, w, stroke, origin, anchors, room),
@@ -2367,10 +2397,10 @@ fn stroke_pieces_at(
         n.put_clipping_paths(vectorcraft_doc::ClippingPathAt::Top);
     }
     let overprints = stroke.overprint && stroke.blend == BlendMode::Normal;
-    if let Some(plate) = plate.filter(|plate| overprints && plate.has_source_symbols()) {
+    if let Some(plate) = plate.filter(|plate| (overprints || plate.replaces_ink()) && plate.has_source_symbols()) {
         vectorcraft_doc::live::with_generation_budget(vectorcraft_doc::live::MAX_GENERATED, || {
             for piece in &mut out {
-                materialize_brush_symbols(piece, doc, plate, budget, 0);
+                materialize_brush_symbols(piece, doc, plate, budget, overprints, 0);
             }
         });
     }
@@ -2392,6 +2422,7 @@ fn stroke_pieces_at(
         if overprints && plate.replaces_ink() {
             for piece in &mut out {
                 mark_brush_overprints(piece);
+                use_overprinting_files(piece, plate);
             }
         } else if overprints {
             // Classify the generated paints while they still carry their source inks. Once
@@ -2419,11 +2450,20 @@ fn stroke_pieces_at(
     (out, blend)
 }
 
-fn materialize_brush_symbols(n: &mut Node, doc: &Document, plate: &vectorcraft_doc::BrushPlate, budget: &mut BrushSymbolBudget<'_>, depth: usize) {
+fn materialize_brush_symbols(
+    n: &mut Node,
+    doc: &Document,
+    plate: &vectorcraft_doc::BrushPlate,
+    budget: &mut BrushSymbolBudget<'_>,
+    all: bool,
+    depth: usize,
+) {
     if !n.visible || n.opacity <= 0.0 {
         return;
     }
     if let NodeKind::SymbolInstance { symbol, xf } = &n.kind
+        // Pattern overrides inherit the overprint of the paint they replace.
+        && (all || plate.repaints_with_pattern(n))
         && let Some(source) = plate.source_symbol_art(symbol)
     {
         let map = doc.symbol_slice_map(symbol, *xf);
@@ -2454,7 +2494,7 @@ fn materialize_brush_symbols(n: &mut Node, doc: &Document, plate: &vectorcraft_d
             // Ordinary symbol drawing forces the placed definition root. The new group
             // must draw that root as a child while respecting its descendants' visibility.
             art.visible = true;
-            materialize_brush_symbols(&mut art, doc, plate, budget, depth + 1);
+            materialize_brush_symbols(&mut art, doc, plate, budget, all, depth + 1);
             n.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(n);
             n.kind = NodeKind::Group { children: vec![Arc::new(art)], clip: false };
         } else {
@@ -2464,7 +2504,7 @@ fn materialize_brush_symbols(n: &mut Node, doc: &Document, plate: &vectorcraft_d
         return;
     }
     for child in n.children_mut().into_iter().flatten() {
-        materialize_brush_symbols(Arc::make_mut(child), doc, plate, budget, depth);
+        materialize_brush_symbols(Arc::make_mut(child), doc, plate, budget, all, depth);
     }
 }
 
@@ -2485,8 +2525,30 @@ fn brush_paint_items(n: &mut Node) -> impl Iterator<Item = &mut AppearanceItem> 
 }
 
 /// Make the art `n` of a stroke's brush ([`stroke_pieces`]) overprint as an overprinting stroke does:
-/// its fills and strokes in Normal mode, colorized images and type.
+/// its fills and strokes in Normal mode, colorized images and type. The art of a placed file is not in
+/// `n`: a plate has a copy of the file for it ([`vectorcraft_doc::BrushPlate::overprinting_file`]).
 pub fn mark_brush_overprints(n: &mut Node) {
+    mark_own_overprints(n);
+    for child in n.children_mut().into_iter().flatten() {
+        mark_brush_overprints(Arc::make_mut(child));
+    }
+}
+
+/// Place the copies whose art overprints ([`vectorcraft_doc::BrushPlate::overprinting_file`]) of the files
+/// placed in `n`, the art of an overprinting stroke's brush.
+fn use_overprinting_files(n: &mut Node, plate: &vectorcraft_doc::BrushPlate) {
+    if let NodeKind::PlacedDocument(placed) = &mut n.kind
+        && let Some(copy) = plate.overprinting_file(&placed.key)
+    {
+        placed.key = copy.to_owned();
+    }
+    for child in n.children_mut().into_iter().flatten() {
+        use_overprinting_files(Arc::make_mut(child), plate);
+    }
+}
+
+/// [`mark_brush_overprints`] for `n` alone, without the objects in it.
+pub fn mark_own_overprints(n: &mut Node) {
     for item in brush_paint_items(n) {
         if item.blend() == BlendMode::Normal {
             *item.overprint_mut() = true;
@@ -2500,9 +2562,6 @@ pub fn mark_brush_overprints(n: &mut Node) {
             run.style.overprint_fill = true;
             run.style.overprint_stroke = true;
         }
-    }
-    for child in n.children_mut().into_iter().flatten() {
-        mark_brush_overprints(Arc::make_mut(child));
     }
 }
 

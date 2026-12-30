@@ -194,7 +194,8 @@ pub fn profile_points(profile: &str, steps: usize) -> Vec<(f64, f64)> {
 /// paths (or `None` when `n` has no visible `stylize.vectorBevel` effect). The visible Pathfinder
 /// effects of type combine its letters before the bevel, wherever the list has them
 /// ([`Node::combines_letters`]). The facets of an object that is no group or layer do not carry its
-/// Pathfinder effects, except with a 3D effect.
+/// Pathfinder effects, except with a 3D effect. The clipping path, the hidden members and the guides
+/// of a group or layer get no facets.
 pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
     let at = n.appearance.effects.iter().rposition(|e| e.visible && e.id == VECTOR_BEVEL)?;
     let fx = &n.appearance.effects[at];
@@ -206,7 +207,7 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
     let after_non_geom: Vec<Effect> = n.appearance.effects[at + 1..].iter().filter(|e| on_facets(e)).cloned().collect();
     let before_raster: Vec<Effect> = n.appearance.effects[..at].iter().filter(|e| e.visible && crate::is_raster(&e.id)).cloned().collect();
     let combines_letters = n.combines_letters();
-    let mut base_node = n.clone();
+    let mut base_node = crate::adjust::rows_recolored(d, n).unwrap_or_else(|| n.clone());
     base_node.appearance.effects.retain(|e| combines_letters && !e.goes_on_art());
 
     let mut is_clip = false;
@@ -219,14 +220,15 @@ pub fn vector_bevel_art(d: &Document, n: &Node) -> Option<Node> {
         if let NodeKind::Group { children: kids, clip } | NodeKind::Layer { children: kids, clip, .. } = &base_node.kind {
             is_clip = *clip;
             for (idx, kid) in kids.iter().enumerate() {
-                if Some(idx) == clipping || !kid.visible {
+                if Some(idx) == clipping || !kid.visible || kid.is_guide() {
                     children.push(Arc::clone(kid));
                     continue;
                 }
                 let mut sub = (**kid).clone();
                 sub.appearance.effects.push(fx.clone());
                 if let Some(art) = vector_bevel_art(d, &sub) {
-                    children.push(Arc::new(art));
+                    // The facets have the member's paints, which its color adjustments then recolor.
+                    children.push(Arc::new(crate::adjust::with_adjustments_of(kid, art)));
                 } else {
                     children.push(Arc::clone(kid));
                 }
@@ -362,6 +364,20 @@ fn base_fill_paint(d: &Document, n: &Node) -> (Paint, Color) {
     }
 }
 
+/// The part of `outer` around `inner`, a path inset from it, and the rule that fills it. Outlines that
+/// cannot be combined are both kept in one even-odd path, which leaves the inside of `inner` empty.
+/// Empty for two equal outlines, as an outline too complex to inset gives.
+fn band_between(outer: &PathData, inner: &PathData) -> (PathData, FillRule) {
+    if outer == inner {
+        return (PathData::default(), FillRule::NonZero);
+    }
+    let band = craft_pathops::try_boolean(outer, FillRule::NonZero, inner, FillRule::NonZero, BoolOp::Difference, craft_pathops::DEFAULT_PRECISION);
+    band.map_or_else(
+        |_| (PathData::new(outer.subpaths.iter().chain(&inner.subpaths).cloned().collect()), FillRule::EvenOdd),
+        |band| (band, FillRule::NonZero),
+    )
+}
+
 /// Build the shaded bevel nodes (clipped facet rings + flat cap + stroke overlay) for `path`.
 fn build_bevel_nodes(source: &Node, path: &PathData, rule: FillRule, flat_paint: &Paint, base_color: Color, opts: &VectorBevel) -> Vec<Arc<Node>> {
     let profile = profile_points(opts.profile, opts.steps);
@@ -372,8 +388,11 @@ fn build_bevel_nodes(source: &Node, path: &PathData, rule: FillRule, flat_paint:
     // same-winding nested contours survive `offset_path` (which treats closed subpaths as NonZero).
     let region = if rule == FillRule::EvenOdd {
         let empty = PathData::new(vec![]);
-        let r = craft_pathops::boolean(path, FillRule::EvenOdd, &empty, FillRule::NonZero, BoolOp::Union);
-        if r.subpaths.is_empty() { path.clone() } else { r }
+        // A path that crosses itself too often to resolve is beveled as it is.
+        match craft_pathops::try_boolean(path, FillRule::EvenOdd, &empty, FillRule::NonZero, BoolOp::Union, craft_pathops::DEFAULT_PRECISION) {
+            Ok(r) if !r.subpaths.is_empty() => r,
+            _ => path.clone(),
+        }
     } else {
         path.clone()
     };
@@ -406,11 +425,7 @@ fn build_bevel_nodes(source: &Node, path: &PathData, rule: FillRule, flat_paint:
         let (d0, d1) = if opts.outside { (t0 * opts.size, t1 * opts.size) } else { (-t0 * opts.size, -t1 * opts.size) };
         let r0 = craft_pathops::offset_path(outline, d0, opts.join, 4.0);
         let r1 = craft_pathops::offset_path(outline, d1, opts.join, 4.0);
-        let band = if opts.outside {
-            craft_pathops::boolean(&r1, FillRule::NonZero, &r0, FillRule::NonZero, BoolOp::Difference)
-        } else {
-            craft_pathops::boolean(&r0, FillRule::NonZero, &r1, FillRule::NonZero, BoolOp::Difference)
-        };
+        let (band, band_rule) = if opts.outside { band_between(&r1, &r0) } else { band_between(&r0, &r1) };
         if band.subpaths.is_empty() {
             continue;
         }
@@ -419,7 +434,7 @@ fn build_bevel_nodes(source: &Node, path: &PathData, rule: FillRule, flat_paint:
         let slope = ((h1 - h0) / dt) * (opts.depth / 100.0) * if opts.outside { -1.0 } else { 1.0 };
         if slope.abs() < 1e-9 {
             // Flat plateau band: keep the object's original fill paint verbatim (CMYK/spot safe).
-            out.push(Arc::new(solid_paint_node(NodeId(0), band, FillRule::NonZero, flat_paint.clone())));
+            out.push(Arc::new(solid_paint_node(NodeId(0), band, band_rule, flat_paint.clone())));
             continue;
         }
         let band_lo = t0 * opts.size;
@@ -427,7 +442,7 @@ fn build_bevel_nodes(source: &Node, path: &PathData, rule: FillRule, flat_paint:
         let mut facets = Vec::new();
 
         // Fill the band with the flat paint as a safety backdrop against hairline anti-aliasing gaps.
-        facets.push(Arc::new(solid_paint_node(NodeId(0), band.clone(), FillRule::NonZero, flat_paint.clone())));
+        facets.push(Arc::new(solid_paint_node(NodeId(0), band.clone(), band_rule, flat_paint.clone())));
 
         for poly in &polys {
             let m = poly.verts.len();
@@ -462,7 +477,7 @@ fn build_bevel_nodes(source: &Node, path: &PathData, rule: FillRule, flat_paint:
             }
         }
 
-        let mut clip_node = Node::new(NodeId(0), NodeKind::Path { path: band, rule: FillRule::NonZero, live: None, clipping: true, guide: false });
+        let mut clip_node = Node::new(NodeId(0), NodeKind::Path { path: band, rule: band_rule, live: None, clipping: true, guide: false });
         clip_node.appearance = Appearance::default().into();
         let mut group_children = Vec::with_capacity(facets.len() + 1);
         group_children.push(Arc::new(clip_node));
@@ -981,6 +996,28 @@ mod tests {
         n
     }
 
+    /// A band whose two outlines cross too often to combine keeps both of them, filled even-odd.
+    #[test]
+    fn a_band_between_outlines_too_complex_to_combine_keeps_both() {
+        // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges can cross.
+        let bars = |across: bool| {
+            let bar = |i: u32| {
+                let at = f64::from(i) * 0.5;
+                shapes::rectangle(if across { Rect::new(0.0, at, 550.0, at + 0.25) } else { Rect::new(at, 0.0, at + 0.25, 550.0) }).subpaths
+            };
+            PathData::new((0..1100).flat_map(bar).collect())
+        };
+        let (across, down) = (bars(true), bars(false));
+        let (band, rule) = band_between(&across, &down);
+        assert_eq!((band.subpaths.len(), rule), (across.subpaths.len() + down.subpaths.len(), FillRule::EvenOdd));
+        assert!(band_between(&band, &band).0.is_empty(), "nothing lies between equal outlines");
+
+        let square = |by: f64| shapes::rectangle(Rect::new(by, by, 100.0 - by, 100.0 - by));
+        let (band, rule) = band_between(&square(0.0), &square(10.0));
+        assert_eq!(rule, FillRule::NonZero);
+        assert!((craft_pathops::area(&band, rule) - 3600.0).abs() < 1e-6, "100 x 100 without 80 x 80");
+    }
+
     #[test]
     fn all_15_profiles_sample_in_unit_range() {
         assert_eq!(PROFILES.len(), 15);
@@ -1309,6 +1346,22 @@ mod tests {
         let art = vector_bevel_art(&doc, &n).expect("cmyk bevel");
         let cap = art.children().unwrap().last().expect("cap");
         assert_eq!(cap.appearance.fill_paint(), Paint::solid(cmyk), "flat cap must preserve original CMYK fill");
+    }
+
+    #[test]
+    fn a_guide_in_a_beveled_group_stays_a_guide() {
+        let doc = Document::new(200.0, 200.0);
+        let mut square = rect_node(Color::BLACK, json!({"size": 10.0}));
+        let effects = std::mem::take(&mut square.appearance.effects);
+        let mut guide = Node::path(NodeId(2), shapes::rectangle(Rect::new(120.0, 0.0, 180.0, 60.0)), Appearance::default());
+        let NodeKind::Path { guide: is_guide, .. } = &mut guide.kind else { panic!("a path") };
+        *is_guide = true;
+        let mut group = Node::group(NodeId(3), vec![Arc::new(square), Arc::new(guide)]);
+        group.appearance.effects = effects;
+        let art = vector_bevel_art(&doc, &group).expect("beveled group");
+        let members = art.children().unwrap();
+        assert_eq!(members.iter().map(|c| c.children().is_some()).collect::<Vec<_>>(), [true, false], "only the square has facets");
+        assert!(members[1].is_guide());
     }
 
     #[test]

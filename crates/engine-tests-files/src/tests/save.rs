@@ -248,7 +248,7 @@ fn refused_multi_file_save_never_calls_the_writer() {
         let mut calls = 0;
         let error = confine(roots.as_ref(), || {
             job.write_unless(
-                |_| None,
+                |_, _| None,
                 |_, _| {
                     calls += 1;
                     Ok(())
@@ -261,6 +261,53 @@ fn refused_multi_file_save_never_calls_the_writer() {
         assert!(error.contains("outside the write root"), "{error}");
         assert_eq!(error.contains(&outside.to_string_lossy().to_string()), explicit, "{error}");
         assert_eq!(std::fs::read(&own).unwrap(), original);
+    }
+    let _ = std::fs::remove_dir_all(d);
+}
+
+/// A save of several files, one of which the document was read from with losses, hands every path to the caller's
+/// check first, so the caller can ask about that file. A caller that goes on without the loss accepted is refused
+/// before any file is written, and one that accepts it writes them all.
+#[test]
+fn the_check_of_a_save_sees_a_file_read_from_with_losses_before_the_save_is_refused() {
+    use crate::cmd::fileio::save_job;
+
+    let d = dir("lossy-check");
+    let own = path(&d, "doc.vectorcraft");
+    let mut s = Session::new();
+    s.execute("file.new", &json!({"width": 200, "height": 100, "artboards": 2})).unwrap();
+    s.execute("document.save", &json!({"path": own, "separateArtboards": true})).unwrap();
+    let there: Vec<String> = std::fs::read_dir(&d).unwrap().map(|e| e.unwrap().path().to_string_lossy().into_owned()).collect();
+    assert!(there.len() > 1, "{there:?}");
+    let source = there.iter().find(|p| **p != own).unwrap().clone();
+    let real = std::fs::canonicalize(&source).unwrap();
+    let st = s.doc_mut().unwrap();
+    st.imported_from = Some(source.clone());
+    st.import_losses = vec!["hidden layers".into()];
+    for (accepted, stops) in [(false, true), (false, false), (true, false)] {
+        let p = if accepted { json!({"separateArtboards": true, "acknowledgeLoss": [real]}) } else { json!({"separateArtboards": true}) };
+        let plan = save_plan(&s, SaveMode::Save, &p).unwrap();
+        let job = save_job(&mut s, plan).unwrap();
+        let (mut seen, mut written) = (0, 0);
+        let reply = job.write_unless(
+            |paths, _| {
+                seen = paths.len();
+                stops.then(|| json!("asks"))
+            },
+            |_, _| {
+                written += 1;
+                Ok(())
+            },
+        );
+        assert_eq!(seen, there.len(), "the check sees every file");
+        assert_eq!(written, if accepted { there.len() } else { 0 });
+        if stops {
+            assert_eq!(reply.unwrap(), json!("asks"));
+        } else if accepted {
+            reply.unwrap();
+        } else {
+            assert!(reply.unwrap_err().to_string().contains("acknowledgeLoss"));
+        }
     }
     let _ = std::fs::remove_dir_all(d);
 }
@@ -652,30 +699,48 @@ fn transparency_grid_round_trips_without_dirtying() {
     let d = dir("transparency-grid");
     let mut s = session();
     let native = path(&d, "grid.vectorcraft");
+    let grid = |s: &Session| [false, true].map(|default| s.doc().unwrap().transparency_grid_enabled(default));
     for on in [true, false] {
+        s.execute("prefs.set", &json!({"key": "transparencyGridByDefault", "value": !on})).unwrap();
         s.execute("view.transparencyGrid", &json!({"on": on})).unwrap();
         assert!(!s.doc().unwrap().is_dirty(), "the grid is view state, not an edit");
         s.execute("document.save", &json!({"path": native})).unwrap();
         s.execute("document.open", &json!({"path": native})).unwrap();
-        assert_eq!(s.doc().unwrap().transparency_grid, on);
+        assert_eq!(grid(&s), [on; 2]);
+        assert_eq!(s.doc().unwrap().transparency_grid_enabled(!on), on);
         assert!(s.doc().unwrap().history.undo.is_empty());
         assert!(!s.doc().unwrap().is_dirty());
         if on {
             let svg = path(&d, "grid.svg");
             s.execute("file.saveCopy", &json!({"path": svg})).unwrap();
             s.execute("document.open", &json!({"path": svg})).unwrap();
-            assert!(!s.doc().unwrap().transparency_grid, "SVG does not store view state");
+            assert_eq!(grid(&s), [false, true], "SVG does not store view state");
             s.execute("document.open", &json!({"path": native})).unwrap();
-            assert!(s.doc().unwrap().transparency_grid);
+            assert_eq!(grid(&s), [true; 2]);
         }
     }
-    // A native file written before this setting existed still opens with the grid hidden.
+    // A legacy native file lacks an override and uses the current preference.
     let old = path(&d, "old.vectorcraft");
     let bytes = vectorcraft_format::save(&Document::new(5.0, 5.0), false);
     assert!(!String::from_utf8_lossy(&bytes).contains("transparency_grid"));
     std::fs::write(&old, bytes).unwrap();
     s.execute("document.open", &json!({"path": old})).unwrap();
-    assert!(!s.doc().unwrap().transparency_grid);
+    assert_eq!(grid(&s), [false, true]);
+    assert!(s.doc().unwrap().transparency_grid_enabled(s.prefs.transparency_grid_by_default));
+    let copy = path(&d, "inherited.vectorcraft");
+    s.execute("document.save", &json!({"path": copy})).unwrap();
+    s.execute("prefs.set", &json!({"key": "transparencyGridByDefault", "value": false})).unwrap();
+    s.execute("document.open", &json!({"path": copy})).unwrap();
+    assert_eq!(grid(&s), [false, true]);
+    assert!(!s.doc().unwrap().transparency_grid_enabled(s.prefs.transparency_grid_by_default));
+
+    s.execute("view.transparencyGrid", &json!({"on": false})).unwrap();
+    s.execute("prefs.set", &json!({"key": "transparencyGridByDefault", "value": true})).unwrap();
+    assert!(!s.doc().unwrap().transparency_grid_enabled(s.prefs.transparency_grid_by_default));
+    rect(&mut s);
+    s.execute("file.revert", &json!({})).unwrap();
+    assert!(s.doc().unwrap().transparency_grid_enabled(s.prefs.transparency_grid_by_default));
+    assert!(!s.doc().unwrap().is_dirty());
     let _ = std::fs::remove_dir_all(d);
 }
 

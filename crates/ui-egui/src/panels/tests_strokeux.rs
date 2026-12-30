@@ -62,6 +62,11 @@ fn stroke_style_choices_cross_the_editor_bridge_in_both_directions() {
         assert_eq!(params, json!({"cap": keyword}));
         assert_eq!(current_stroke(&app).unwrap().cap, choice);
     }
+    // A miter limit outside the ones the command takes is sent as the nearest of them.
+    for (typed, sent) in [(0.5, 1.0), (900.0, 500.0)] {
+        let new = draw::StrokeStyle { miter_limit: typed, ..draw::StrokeStyle::default() };
+        assert_eq!(stroke::params_of(&draw::StrokeStyle::default(), &new, StrokeField::MiterLimit), json!({"miterLimit": sent}));
+    }
     let rows = [
         (LineJoin::Miter, draw::LineJoin::Miter, "miter"),
         (LineJoin::Round, draw::LineJoin::Round, "round"),

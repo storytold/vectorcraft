@@ -82,6 +82,25 @@ fn outlined_shapes_without_exact_matches_can_rank_a_loaded_font() {
 }
 
 #[test]
+fn an_exact_outside_match_clears_near_hits_in_every_font() {
+    let db = bundled();
+    let hit = |shape, residual, character| super::Hit { shape, residual, exact: false, character, letter: character, angles: vec![] };
+    let font = |style, hits| {
+        let face = db.face("Source Sans 3", style).unwrap();
+        let mut ranked = super::Ranked { face, hits, matched: 0, residual: 0.0, character: false };
+        ranked.recount();
+        ranked
+    };
+    let mut ranked = vec![font("Regular", vec![hit(1, 0.01, true), hit(2, 0.02, false)]), font("Bold", vec![hit(1, 0.03, true)])];
+
+    super::remove_near_hits(&mut ranked, &[1].into());
+
+    let [remaining] = ranked.as_slice() else { panic!("only the font with another hit should remain") };
+    assert_eq!(remaining.hits[0].shape, 2);
+    assert_eq!((remaining.matched, remaining.residual, remaining.character), (1, 0.02, false));
+}
+
+#[test]
 fn count_lists_the_first_fonts_and_more_says_others_match() {
     let mut s = session();
     let a = outlined(&mut s, json!({"x": 40, "y": 100, "text": "Aa", "size": 30, "font": "Source Sans 3", "style": "Regular"}));

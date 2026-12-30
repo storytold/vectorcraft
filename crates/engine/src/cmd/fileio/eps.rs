@@ -17,8 +17,8 @@ use vectorcraft_eps::{EpsFile, EpsOptions, Level, Overprint, Preview, Raster, Re
 use vectorcraft_render::{RenderOptions, Rendered};
 
 use super::super::flatten::{
-    FlattenOptions, GRADIENTS_RASTERIZED, OverWhite, SPOTS_IN_PROCESS, brush_art_shows_transparency, expand_tiles_noting, flatten_expanded_noting_in,
-    flatten_source_noting_in, live_instance_warning, placed_art_shows_transparency, symbol_art_shows_transparency,
+    FlattenOptions, GRADIENTS_RASTERIZED, OverWhite, SPOTS_IN_PROCESS, drawn_art_shows_transparency, expand_tiles_noting, flatten_expanded_noting_in,
+    flatten_source_noting_in, live_instance_warning,
 };
 use super::super::links::LinkBase;
 use super::super::{CommandSpec, EngineError, Result, Session, bad, cmd, has_doc, str_param, switch_or};
@@ -494,7 +494,8 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     // The pages draw no fill in an open path when Document Setup says so; the editing data keeps it.
     let hidden = doc.with_open_fills_hidden();
     let doc = &*hidden;
-    let (pages, blank) = pages(doc, &set, saving)?;
+    let (pages, opened_clips) = crate::cmd::rasterfx::with_opened_clip_warning(|| pages(doc, &set, saving));
+    let (pages, blank) = pages?;
     if pages.is_empty() {
         return Err(bad(C, "the document has no artboard"));
     }
@@ -520,9 +521,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     let shows_transparency = written.layers.iter().any(|l| set.flatten.shows_transparency(&written, l));
     let transparent = shows_transparency
         || written.layers.iter().any(|l| set.flatten.draws_see_through_image(l))
-        || placed_art_shows_transparency(&written, &set.flatten)
-        || symbol_art_shows_transparency(&written, &set.flatten)
-        || brush_art_shows_transparency(&written, &set.flatten);
+        || drawn_art_shows_transparency(&written, &set.flatten, &regions);
     let trim_regions = if pages.iter().any(|(b, _, _)| b.is_some()) { regions.as_slice() } else { &[] };
     // The EPS pages write the objects within 1 pt of their area when the art is not cropped.
     let shown: Vec<_> = if trim_regions.is_empty() || !vectorcraft_render::effects::stroke::trims_inner_lobes() {
@@ -545,6 +544,7 @@ fn encode_document_inner(doc: &Document, p: &Value, base: LinkBase<'_>, saving: 
     // Raster fringes can reach the page. Level 2 also writes otherwise clear pixels as paper.
     let drawn = super::export::trim_export_source(flat.as_ref().unwrap_or(source), trim_regions);
     let mut enc = Encoded { joiner: Some("_"), ..Encoded::default() };
+    enc.add_warnings(opened_clips.filter(|_| !blank));
     // See-through images over bare paper are not flattened, and neither is art that draws nothing.
     // A pattern fill that is expanded for the images in its tile counts.
     if transparent && flat_notes.flattened_on_pages {

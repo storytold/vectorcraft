@@ -1134,6 +1134,11 @@ impl History {
         self.undo.iter().chain(&self.redo).chain(self.set_aside.iter().flatten())
     }
 
+    /// Returns the documents that Undo, Redo, and leaving symbol editing can put back.
+    pub(crate) fn documents(&self) -> impl Iterator<Item = &Arc<Document>> {
+        self.steps().map(|e| &e.doc).chain(self.symbol_edit_return.documents())
+    }
+
     /// Puts back `saved`, the symbol editing return from before edits that were canceled, when the
     /// step that entered symbol editing for the return now is gone. If the current return is for the
     /// same entry, restores its saved redo steps and `outer` chain, including any trimmed parked

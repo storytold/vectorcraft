@@ -83,6 +83,7 @@ pub mod objects_on_path;
 pub mod open_fills;
 pub mod orient;
 pub mod overprint;
+pub mod path_outline;
 pub mod pattern;
 pub mod perspective;
 mod pixels;
@@ -107,6 +108,7 @@ pub use raster_limit::{
 };
 pub mod rastersettings;
 mod reach;
+pub mod read_notes;
 pub mod recolor;
 pub mod repeater;
 pub mod repeater_path;
@@ -124,6 +126,8 @@ pub mod separated;
 pub mod setup;
 pub mod shape_data;
 pub mod shaper;
+mod shown_search;
+pub use shown_search::search_shown;
 pub mod slices;
 pub mod source;
 pub mod source_icc;
@@ -132,20 +136,21 @@ pub use stored_brush::find_stored_brush;
 pub mod style_libs;
 pub mod swatches;
 mod symbols;
-pub use symbols::{ArtChange, BrushReach, EmptyInstances, SymbolBoxes, without_hidden_members};
+pub use symbols::{ArtChange, BrushReach, EmptyInstances, SymbolBoxes, SymbolIndex, without_hidden_members};
 #[cfg(any(test, feature = "symbol-read-count"))]
 #[doc(hidden)]
 pub use symbols::{art_boxes_measured, symbols_read};
 pub mod text;
 mod tiff_page;
 pub mod tiff_parts;
+pub mod tile_overprint;
 pub mod trace;
 pub mod twist;
 pub mod variables;
 pub mod xml_id;
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 /// `skip_serializing_if` predicates: fields equal to their serde default are not written.
 pub(crate) mod skip;
@@ -154,7 +159,8 @@ pub use appearance::StrokeGradientMode;
 pub use appearance::{
     AngleProfile, Appearance, AppearanceItem, ArrowAlign, Arrowhead, CustomArrowhead, CutMesh, Dash, Effect, FillLayer, LineCap, LineJoin,
     MeshCorner, MeshInks, MeshSource, PaintSources, PressureProfile, ProfilePreset, SavedProfile, StepClusters, StrokeAlign, StrokeLayer,
-    WidthProfile, miter_limit_in_range, normalize_profile_start, recolor_with_mesh_sources, stroke_width_in_range, with_mesh_inks, with_mesh_sources,
+    WidthProfile, existing_mesh_ink_losses, miter_limit_in_range, normalize_profile_start, note_recolored_meshes, recolor_with_mesh_sources,
+    stroke_width_in_range, with_mesh_inks, with_mesh_sources,
 };
 pub use assets::ExportAsset;
 pub use compound_shape::ShapeMode;
@@ -269,12 +275,17 @@ pub struct BrushPlate {
     postscript: bool,
     /// Made by [`Self::drawn`].
     drawn: bool,
+    /// The keys of the copies of placed files whose art overprints, by those of the files
+    /// ([`Self::with_overprinting_files`]).
+    overprinting_files: Arc<BTreeMap<String, String>>,
 }
 
 struct BrushPlateData {
     convert: Box<dyn Fn(&mut Node) + Send + Sync>,
     discard_white: Option<overprint::DiscardWhite>,
     symbols: BTreeMap<String, Arc<Node>>,
+    /// The names of the symbols that [`BrushPlate::repaints_with_pattern`] looks for.
+    pattern_repaints: OnceLock<BTreeSet<String>>,
 }
 
 impl BrushPlate {
@@ -289,8 +300,22 @@ impl BrushPlate {
         discard_white: Option<overprint::DiscardWhite>,
         symbols: BTreeMap<String, Arc<Node>>,
     ) -> Self {
-        let data = BrushPlateData { convert: Box::new(convert), discard_white, symbols };
-        Self { data: Arc::new(data), spot_ink: false, postscript: false, drawn: false }
+        let data = BrushPlateData { convert: Box::new(convert), discard_white, symbols, pattern_repaints: OnceLock::new() };
+        Self { data: Arc::new(data), spot_ink: false, postscript: false, drawn: false, overprinting_files: Arc::default() }
+    }
+
+    /// The same with `files`, the keys of copies of placed files whose fills, strokes and type are set to
+    /// overprint, by those of the files. An overprinting brush stamps the copies
+    /// ([`Self::overprinting_file`]).
+    #[must_use]
+    pub fn with_overprinting_files(self, files: BTreeMap<String, String>) -> Self {
+        Self { overprinting_files: Arc::new(files), ..self }
+    }
+
+    /// The key of the copy of the placed file under `key` whose art overprints
+    /// ([`Self::with_overprinting_files`]).
+    pub fn overprinting_file(&self, key: &str) -> Option<&str> {
+        self.overprinting_files.get(key).map(String::as_str)
     }
 
     /// The same for a spot ink's plate when `spot_ink`: brush art blends on it with the modes the
@@ -313,14 +338,23 @@ impl BrushPlate {
         !self.data.symbols.is_empty()
     }
 
+    /// Whether symbol instance `n`, or an instance at any depth in the art of its symbol, gives its
+    /// symbol's art a pattern. The pattern overprints where the paint it replaces does.
+    pub fn repaints_with_pattern(&self, n: &Node) -> bool {
+        let NodeKind::SymbolInstance { symbol, .. } = &n.kind else { return false };
+        let symbols = || self.data.symbols.iter().map(|(name, art)| (name.as_str(), art.as_ref()));
+        swatches::overrides_with_pattern(n)
+            || self.data.pattern_repaints.get_or_init(|| swatches::symbols_repainted_with_patterns(symbols())).contains(symbol)
+    }
+
     /// Keep a converter for brush artwork drawn on PostScript plates.
     pub fn postscript(
         convert: impl Fn(&mut Node) + Send + Sync + 'static,
         discard_white: overprint::DiscardWhite,
         symbols: BTreeMap<String, Arc<Node>>,
     ) -> Self {
-        let data = BrushPlateData { convert: Box::new(convert), discard_white: Some(discard_white), symbols };
-        Self { data: Arc::new(data), spot_ink: false, postscript: true, drawn: false }
+        let data = BrushPlateData { convert: Box::new(convert), discard_white: Some(discard_white), symbols, pattern_repaints: OnceLock::new() };
+        Self { data: Arc::new(data), spot_ink: false, postscript: true, drawn: false, overprinting_files: Arc::default() }
     }
 
     /// Whether the plate goes to a PostScript writer, which marks overprinting art itself.
@@ -363,7 +397,9 @@ impl std::fmt::Debug for BrushPlate {
 
 impl PartialEq for BrushPlate {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.data, &other.data) && (self.spot_ink, self.postscript, self.drawn) == (other.spot_ink, other.postscript, other.drawn)
+        Arc::ptr_eq(&self.data, &other.data)
+            && (self.spot_ink, self.postscript, self.drawn) == (other.spot_ink, other.postscript, other.drawn)
+            && self.overprinting_files == other.overprinting_files
     }
 }
 
@@ -523,10 +559,9 @@ pub struct Document {
     /// save time only, so changing the view never marks the document modified.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_view: Option<SavedView>,
-    /// View → Show Transparency Grid when the document was saved. Written at save time only,
-    /// like [`Document::last_view`]; older files open with the grid hidden.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub transparency_grid: bool,
+    /// The saved View → Show Transparency Grid choice, if the document overrides the preference.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transparency_grid: Option<bool>,
     /// The layers, sublayers and groups open in the Layers panel when the document was saved; they
     /// reopen that way. `None`: the default, only the top-level layers open. Written at save time
     /// only, like [`Document::last_view`].

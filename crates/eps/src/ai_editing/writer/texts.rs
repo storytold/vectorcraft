@@ -270,10 +270,12 @@ impl std::hash::Hash for GradientLink {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         // 0 and -0 are equal, so they hash alike.
         let bits = |v: f64| (v + 0.0).to_bits();
-        let GradientPaint { gradient, geom, angle, swatch, freeform, contour } = &*self.0;
+        let GradientPaint { gradient, geom, angle, swatch, freeform, contour, shape } = &*self.0;
         (gradient_key(gradient), bits(*angle), swatch).hash(state);
-        let geom = geom.map(|g| ([g.start.x, g.start.y, g.end.x, g.end.y, g.aspect].map(bits), g.focal.map(|f| [f.x, f.y].map(bits))));
-        geom.hash(state);
+        for geom in [geom, shape] {
+            let geom = geom.map(|g| ([g.start.x, g.start.y, g.end.x, g.end.y, g.aspect].map(bits), g.focal.map(|f| [f.x, f.y].map(bits))));
+            geom.hash(state);
+        }
         contour.map(|c| (bits(c.distance), std::mem::discriminant(&c.direction))).hash(state);
         // Freeform points a linear or radial gradient still has: their places tell them apart.
         let points = freeform.as_ref().map(|f| f.points.iter().map(|p| [p.at.x, p.at.y].map(bits)).collect::<Vec<_>>());

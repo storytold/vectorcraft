@@ -215,6 +215,12 @@ pub fn transform_translation(effect: &vectorcraft_doc::Effect) -> Option<(Vec2, 
         .and_then(|params| transform_move(&params))
 }
 
+/// Whether a visible Transform effect in `effects` moves the patterns of the paints it is on along
+/// (Transform Patterns).
+pub fn moves_patterns(effects: &[Effect]) -> bool {
+    effects.iter().any(|e| e.visible && e.id == "distort.transform" && TransformOptions::of(&e.params).patterns)
+}
+
 /// Returns the offsets of successive translation-only Transform effects, with the original first.
 /// Tracks bounds, anchors, and nonempty subpaths to check copy limits without building outlines.
 /// Returns `None` for an unsupported transform or a copy that exceeds the anchor, placement work, or reach limit.
@@ -353,19 +359,33 @@ pub(crate) struct TransformOptions {
     /// Scale Strokes & Effects (default off): stroke weights and dashes, and the distances of the
     /// effects on the fills and strokes, scale by the map's mean scale (`√|det|`).
     pub strokes: bool,
+    /// Stack each copy above the previous one (`"stackOrder": "above"`, default `"below"`):
+    /// off keeps the original on top with copies below (#6316); on puts the original at the bottom
+    /// with each copy on top of the one before.
+    pub copies_above: bool,
 }
 
 impl TransformOptions {
     /// The options of a Transform effect with params `p`. Missing keys take their defaults, so
     /// effects saved before the options existed draw as they did.
     pub fn of(p: &Value) -> Self {
-        Self { objects: flag(p, "objects", true), patterns: flag(p, "patterns", false), strokes: flag(p, "strokes", false) }
+        Self {
+            objects: flag(p, "objects", true),
+            patterns: flag(p, "patterns", false),
+            strokes: flag(p, "strokes", false),
+            copies_above: matches!(p.get("stackOrder").and_then(Value::as_str), Some("above")),
+        }
     }
 
     /// Do they reach past the geometry (Transform Patterns or Scale Strokes & Effects)?
     pub fn reach_appearance(self) -> bool {
         self.patterns || self.strokes
     }
+}
+
+/// Does `p` (the unmerged parameters of a Transform effect) explicitly specify `stackOrder`?
+pub(crate) fn has_stack_order(p: &Value) -> bool {
+    matches!(p.get("stackOrder").and_then(Value::as_str), Some("below" | "above"))
 }
 
 /// The Transform effect's map and how many copies of what it is applied to it makes, for bounds
@@ -455,6 +475,33 @@ pub fn transform_places(n: &vectorcraft_doc::Node, most: usize) -> Option<Vec<(A
         places = next;
     }
     Some(places)
+}
+
+/// The map of the Transform effect at `at` of `effects`, worked out from the art as the effect leaves
+/// it: `measure` gives the bounds of that art moved by a map. Its reference point lies on the bounds of
+/// the art before the effect. `None` when the effect moves at random, when its reference point is of
+/// art that a placement turned ([`REFERENCE_MAP`]), when it flattens the art, and without art.
+pub fn transform_from_result(effects: &[Effect], at: usize, measure: impl FnOnce(Affine) -> Option<Rect>) -> Option<Affine> {
+    let e = effects.get(at).filter(|e| e.id == "distort.transform")?;
+    let p = crate::raster::geometry_params(effects, e, None, 0);
+    if is_random(&p) || p.get(REFERENCE_MAP).is_some() {
+        return None;
+    }
+    let turn = transform_affine(Rect::ZERO, &p, 0).with_translation(Vec2::ZERO);
+    if vectorcraft_doc::node::flattens(turn) {
+        return None;
+    }
+    // The art before the effect, moved: the reference point of these bounds is where `turn` takes from
+    // the effect's own reference point with the effect's move added.
+    let bounds = measure(turn.inverse())?;
+    let map = transform_affine(bounds, &p, 0);
+    if pinned_reference(&p).is_some() {
+        return Some(map).filter(Affine::is_finite);
+    }
+    let point = craft_geom::reference_point(crate::raster::reference_box(bounds, &p, 0, Affine::IDENTITY), reference(&p));
+    let moved = map * point - point;
+    let own = turn * point - moved;
+    Some(transform_affine(bounds + (own - point), &p, 0)).filter(Affine::is_finite)
 }
 
 /// How much the visible Transform effects in a list can grow an object, each by its largest copy.

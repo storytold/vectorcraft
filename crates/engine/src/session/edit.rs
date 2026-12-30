@@ -2722,7 +2722,7 @@ impl Session {
             cmd::repeat_neighbors(&st.doc, &st.selection, &preview.1, &mut options);
             Some(LastTransform::Matrix(craft_geom::Affine::translate(moved), options))
         } else if preview.0 == "object.transformEach" && changed {
-            Some(LastTransform::Each(cmd::menucmds::repeated_each_params(&preview.1)))
+            Some(LastTransform::Each(cmd::menucmds::repeated_each_params(&preview.1, st.doc.coord_limit())))
         } else {
             None
         };
@@ -2750,9 +2750,7 @@ impl Session {
         let outer = self.set_drawn_by_hand(self.drawn_by_hand | by_tool);
         let live = self.record_action_studio_after(&entry.0, &entry.1, stroke_before, stroke_art);
         self.set_drawn_by_hand(outer);
-        if let Some(slot) = self.journal.len().checked_sub(1) {
-            self.journal.set_live(slot, live);
-        }
+        self.keep_take_back(live);
         self.journal_in_undo_groups(doc, &grouped, journal);
         if self.depth == 0 {
             self.trim_histories();
@@ -2760,7 +2758,8 @@ impl Session {
         if deselected {
             self.notify_deselection();
         }
-        if self.tool.id() == vectorcraft_tools::curvature_circle::ID || self.tool.holds_numbered_points() || (changed && field_preview) {
+        self.keep_crop_box_for_selected();
+        if self.tool_hears_commits() || (changed && field_preview) {
             self.after_command(None);
         }
         Ok(())

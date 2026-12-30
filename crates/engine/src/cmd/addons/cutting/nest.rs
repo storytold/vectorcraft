@@ -141,8 +141,12 @@ fn nest(s: &mut Session, p: &Value) -> Result<Value> {
     let turned: Vec<Option<(Affine, Rect)>> = if turn {
         let mut t = vectorcraft_doc::Document::clone(&s.doc()?.doc);
         let xfs: Vec<Option<Affine>> = items.iter().map(|(id, r)| (!in_aligned_compound(&t, *id)).then(|| quarter_turn(r.center()))).collect();
+        let placements = t.corner_placements(all.iter().copied());
         for ((id, _), xf) in items.iter().zip(&xfs) {
             if let (Some(xf), Some(n)) = (xf, t.node_mut(*id)) {
+                if let Some(placement) = placements.get(id) {
+                    n.start_corner_axes(*placement, Some((*xf, sc.repeater_extent)));
+                }
                 transform_node(n, *xf, sc, true);
             }
         }
@@ -213,12 +217,16 @@ fn nest(s: &mut Session, p: &Value) -> Result<Value> {
     let move_ids: Vec<NodeId> = moves.iter().map(|(id, _, _)| *id).collect();
     s.edit_with_mesh_transforms("Nest Shapes", |d, _, record| {
         let on_area_before = on_drawing_area(d, &move_ids);
+        let placements = d.corner_placements(move_ids.iter().copied());
         for (id, xf, dv) in &moves {
             // The turn is the one the object was measured with in the copy, and the shift after it
             // is whole points for an object on the pixel grid.
             let shift = Affine::translate(*dv);
             for step in xf.iter().copied().chain([shift]) {
                 if let Some(n) = d.node_mut(*id) {
+                    if let Some(placement) = placements.get(id) {
+                        n.start_corner_axes(*placement, Some((step, sc.repeater_extent)));
+                    }
                     transform_node(n, step, sc, true);
                 }
                 keep_compound_aligned(d, *id, sc);

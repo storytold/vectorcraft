@@ -93,6 +93,46 @@ fn an_interactive_ai_open_can_choose_editable_layers_after_a_visual_mismatch() {
     assert!(names(&editable.document().layers).iter().any(|name| name == "Editable artwork"));
 }
 
+/// The editable layers chosen for a `.ai` stay when the working CMYK space changes before the file opens. The file, whose
+/// PDF part has a luminosity mask in CMYK, is decoded again for that, as the choice says.
+#[test]
+fn chosen_editable_layers_stay_after_a_change_of_the_cmyk_space() {
+    use vectorcraft_color::cms;
+
+    let art = format!("0 0 0 1 k\n{}f\n", ai::rect(8.0, 8.0, 95.0, 92.0));
+    let data = ai::editing_data(200.0, 100.0, &ai::layer("Editable artwork", &art));
+    let mask_art = "1 0 0 0 k 105 8 40 84 re f";
+    let form = "/Type /XObject /Subtype /Form /BBox [0 0 200 100] /Group << /S /Transparency /CS /DeviceRGB >>";
+    let group = format!("<< {form} /Length {} >>\nstream\n{mask_art}\nendstream", mask_art.len());
+    // The resources of the page have the graphics state after their color spaces. Object 7 is the first extra one.
+    // The transfer function is what turns the inks of the mask into grays as the file is read.
+    let mask = "/Type /Mask /S /Luminosity /TR << /FunctionType 2 /Domain [0 1] /N 2 >> /G 7 0 R";
+    let resources = &format!("/CS0 /DeviceRGB >> /ExtGState << /GS0 << /SMask << {mask} >> >>");
+    let file = ai::ai_with_color_spaces(&compressed(data.as_bytes()), "/GS0 gs 1 0 0 rg 105 8 87 84 re f", resources, &[&group]);
+    let under = |cmyk: &str| Arc::new(cms::Cms::new(&cms::ColorSettings { cmyk: cmyk.into(), ..Default::default() }).unwrap());
+    for editable in [false, true] {
+        let mut read = cms::with_active(under(cms::GENERIC_CMYK), || {
+            let mut read = super::read_for_open_asking("art.ai", &file, None, &json!({}), false, false, true).unwrap();
+            assert!(read.has_editable_alternative());
+            read.choose_editable_layers(editable).unwrap();
+            read
+        });
+        let chosen = names(&read.document().layers);
+        assert_eq!(chosen.iter().any(|name| name == "Editable artwork"), editable, "{chosen:?}");
+        load::DECODES.set(0);
+        cms::with_active(under(cms::DEVICE_CMYK), || read.finish_read()).unwrap();
+        assert_eq!(names(&read.document().layers), chosen);
+        assert_eq!(load::DECODES.get(), 1, "decoded again, editable: {editable}");
+    }
+    // Where the layers are decoded again and only the PDF part can be read by then, the first read stays.
+    let [part, layers] = [false, true].map(|trust_editing_data| {
+        let opts = LoadOptions { trust_editing_data, ..Default::default() };
+        load::load_with("art.ai", &file, &opts).unwrap()
+    });
+    let kept = [(&part, &part), (&part, &layers), (&layers, &part), (&layers, &layers)].map(|(again, first)| again.has_layers_of(first));
+    assert_eq!(kept, [true, false, true, true]);
+}
+
 /// A `.ai` whose document data has a variable library opens with its variables, data sets, active
 /// data set and lock, whether its layers are read or it comes in as its PDF part: `variable.list`
 /// and `dataset.list` report them. A variable of unknown kind can't be bound. What of the library

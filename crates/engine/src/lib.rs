@@ -52,7 +52,7 @@ use vectorcraft_tools::{PaintDefaults, Tool};
 
 pub use cmd::FONT_REFLOW_SELECTION_WARNING;
 pub use cmd::clipboard::{Clipboard, SourceLayer};
-pub use cmd::create::{constrain_click, ease_arc_ends};
+pub use cmd::create::{DRAW_INSIDE_NEEDS_TARGET, constrain_click, draw_inside_target, ease_arc_ends};
 pub use cmd::distortcmds::{perspective_click, width_point_pair};
 pub use cmd::flare::flare_settings;
 pub use cmd::gradient::{GradientEditPaints, GradientSelections, StopOwner};
@@ -517,6 +517,10 @@ pub struct Session {
     pub(crate) art_hand_off: Option<cmd::clipboard::ArtRead>,
     /// The images read and converted for the next `links.embed` ([`Session::hand_in_embed`]).
     pub(crate) embed_hand_off: Option<cmd::links::EmbedRead>,
+    /// The files read for the `links.relink` calls that follow ([`Session::hand_in_relink`]).
+    pub(crate) relink_hand_off: Option<cmd::links::RelinkRead>,
+    /// The files read for the next `links.update` ([`Session::hand_in_update`]).
+    pub(crate) update_hand_off: Option<cmd::links::UpdateRead>,
     /// What a [`cmd::TraceRun`] traced, until the next `imageTrace.make` or
     /// `imageTrace.makeAndExpand` takes it ([`cmd::Traced::hand_in`]).
     pub(crate) trace_hand_off: Option<cmd::Traced>,
@@ -744,8 +748,14 @@ pub struct Session {
     /// Each open document's linked files' size and modification time when last seen (linked
     /// files changing while the document is open, [`link_watch`]).
     pub link_stamps: std::collections::HashMap<(u64, cmd::links::WatchedPlace), link_watch::Seen>,
+    /// For each document whose changed linked files were given out to be read ([`Session::read_changed_links`]),
+    /// the objects that a command updated or relinked since.
+    pub(crate) newer_link_updates: std::collections::HashMap<u64, std::collections::BTreeSet<u64>>,
     /// The stamps being taken on a worker thread ([`Session::start_link_scan`]).
     pub link_scan: Option<link_watch::LinkScan>,
+    /// The documents whose changed linked files the next look reads again whatever Update Links says
+    /// ([`Session::ask_link_update`]).
+    pub(crate) link_update_asked: std::collections::BTreeSet<u64>,
     /// Result of the last desktop DCS plate content check.
     pub(crate) plate_scan: Option<link_watch::PlateScan>,
     /// The Links panel asks for plate content checks while it is being shown.

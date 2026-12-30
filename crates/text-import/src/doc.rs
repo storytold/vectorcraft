@@ -18,7 +18,7 @@
 //!   are separated by tabs and each row (a table terminating mark) is a paragraph; of merged cells,
 //!   only the first gives its text ([`merged`]). Tabs are tabs,
 //!   and U+001E and U+001F are the nonbreaking and optional hyphens. Of a field (U+0013, U+0014 and
-//!   U+0015), its result is read.
+//!   U+0015), its result is read ([`fields`]).
 //! - Text boxes: the text of the main text's text boxes is placed after the main text, box after
 //!   box in the order of their anchors, each from a new paragraph and without blank paragraphs at
 //!   its end ([`boxes`]). A text box anchored in hidden or deleted text or in a field's
@@ -62,8 +62,10 @@
 //! - Paragraph formatting: alignment (`sprmPJc80`, then `sprmPJc`: start and end follow the
 //!   direction, and the kashida alignments are justified with Short, Medium or Long kashidas), the
 //!   left and right indents (the physical ones Word 97 writes, unless the logical ones later
-//!   versions write are given), first-line indent, space before and after, and direction
-//!   (`sprmPFBiDi`).
+//!   versions write are given), what `sprmPNest80` adds to the left indent or `sprmPNest` to the start
+//!   one (§2.6.2; as in the older specification, the sum is 0 or more), first-line indent, space before
+//!   and after, and direction (`sprmPFBiDi`). Properties too long for a property page are read from the
+//!   `Data` stream ([`papx`]).
 //! - Formatting is resolved as "Determining Formatting Properties" describes: the style sheet's
 //!   default font and 10 pt, then the paragraph style (STSH, §2.9.271) and the styles it is based
 //!   on, then the run's character style (`sprmCIstd`) and the styles it is based on, then the
@@ -75,20 +77,30 @@
 //!   §2.4.6.2). They may also change the paragraph's style (`sprmPIstd`, `sprmPIstdPermute`,
 //!   `sprmPIncLvl`) or the text's (`sprmCIstdPermute`), and give text back the formatting of its
 //!   paragraph's style (`sprmCMajority`). A Prm1 that names no list of the Clx changes nothing.
-//!
+//! - Properties of pieces that only the older specification of the format has
+//!   (<https://download.microsoft.com/download/0/b/e/0be8bdd7-e5e8-422a-abfd-4342ed7ad886/word97-2007binaryfileformat(doc)specification.pdf>)
+//!   are read as it says: `sprmCHpsNew50`, `sprmCHpsInc1`, `sprmCMajority50`, the size and the position of
+//!   `sprmCSizePos`, and the position of `sprmCHpsPosAdj`. The number of font levels in `sprmCSizePos` and
+//!   `sprmCHpsInc`, and the level that a change of the position adds or takes, are left out with a warning:
+//!   they are places in a list of font sizes that the specification doesn't give.
+//! - Lists ([`lists`]): a paragraph in a list, or in a style that puts it in one, gets the indents and the
+//!   number or bullet of its list level, by the rules of a `.docx` document: as a paragraph of a VectorCraft
+//!   list when that draws the same marker, else as text.
 //! - Pictures ([`pictures`]): an inline picture (U+0001 with `sprmCFSpec` and `sprmCPicLocation`) is
 //!   an inline graphic where it is in the text, and so is the picture an embedded object shows. A
 //!   floating picture ([`floating`]) is one where its anchor (U+0008) is, and so are the pictures of a
 //!   group of shapes and one that fills a shape.
 //!
 //! Hidden text, deleted revisions, field instructions, drawn shapes, symbols that can't be read,
-//! comment references and the comments are left out. The reply's warnings name the kinds of content that were left out or changed: drawn shapes,
-//! floating shapes that can't be read, symbols that can't be read, text that names a symbol but isn't
-//! marked as one, fields, fields left out (no result, or nested too deep), text boxes, notes, note
-//! numbers that differ from the document's, headers and footers, comments, tracked changes and
-//! tables, and the pictures left out for each reason. Each warning comes once; content of one kind
-//! that was partly placed and partly left out has a warning for each. The headers and footers of more
-//! than 100,000 sections are left out as ones that can't be read are. A stream larger than
+//! comment references and the comments are left out. The reply's warnings name the kinds of content that
+//! were left out or changed: drawn shapes, floating shapes that can't be read, paragraph formatting that
+//! can't be read, changes of the type size by font levels, list markers that were changed and lists that
+//! can't be read, symbols that can't be read, text that names a symbol but isn't marked as one, fields,
+//! fields left out (no result, or nested too deep), text boxes, notes, note numbers that differ
+//! from the document's, headers and footers, comments, tracked changes and tables, and the pictures left
+//! out for each reason. Each warning comes once; content of one kind that was partly placed and partly
+//! left out has a warning for each. The headers and footers of more than 100,000 sections are left out
+//! as ones that can't be read are. A stream larger than
 //! [`MAX_STREAM`] bytes (the `Data` stream, which holds the inline pictures, has the limits of the
 //! pictures instead), a main text, text boxes, notes, headers and footers that together are longer
 //! than [`text::MAX_TEXT`] characters, more than [`MAX_PIECES`] pieces or [`MAX_PAGES`] property
@@ -106,13 +118,15 @@
 //! the sections when they go past the limit, and covered table cells keep their text.
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use craft_cfb::CompoundFile;
 use vectorcraft_doc::source::{Source as FileSource, SourceError};
-use vectorcraft_doc::text::{INLINE_CHAR, Kashida};
+use vectorcraft_doc::text::{INLINE_CHAR, Kashida, ParaList};
 use vectorcraft_doc::{CharPosition, CharStyle, Justify, ParaDirection, ParaStyle, ScriptMetrics, TextRun};
 
 use super::docx::pictures::Limits;
+use super::docx::{marker_stop, settle};
 use super::files::{self, Failed};
 use super::limits::{self, past};
 use super::pictures::Readers;
@@ -121,13 +135,18 @@ use super::text::{self, Story};
 use super::{DOC_EXTS, EngineError, Format, Paint, Result, bad, extension};
 
 mod boxes;
+mod fields;
 mod floating;
 mod headers;
+mod lists;
 mod merged;
 mod notes;
 mod numbers;
+mod papx;
 mod pictures;
 mod sections;
+
+use fields::Begun;
 
 /// Word 97-2003 documents as `file.place` reports them.
 pub const FORMAT: Format = Format {
@@ -170,6 +189,8 @@ const MAX_PRCS: usize = 0x8000;
 const MAX_FIELDS: usize = 64;
 /// `istdBase` of a style that is based on none.
 const NO_STYLE: u16 = 0x0FFF;
+/// The largest size of text, in half points.
+const MAX_HALF_POINTS: u16 = 3276;
 /// The istd of the default character style, which text naming no character style has.
 const DEFAULT_CHARACTER_STYLE: u16 = 10;
 
@@ -240,7 +261,11 @@ fn import_streams(file: CompoundFile<'_>, allowed: Limits, readers: Readers, cmd
     let mut notes = notes::append(&mut text, main, (&wd, &table), &pieces, &fib, &mut stored, cmd)?;
     let numbered = notes::any_automatic(&notes);
     let [_, headers, ..] = fib.stories;
-    let needed = sections::Needed { notes: numbered && numbers::by_section(&fib), headers: headers > 0 && headers::has_list(&table, &fib, cmd) };
+    let needed = sections::Needed {
+        notes: numbered && numbers::by_section(&fib),
+        headers: headers > 0 && headers::has_list(&table, &fib, cmd),
+        pages: numbered && numbers::paged_by_document(&table, &fib, cmd),
+    };
     let sections = if numbered || needed.headers { sections::read((&wd, &table), &fib, needed, &mut prl_left, cmd)? } else { None };
     notes::set_rules(&mut notes, &numbers::Numbering::of(&table, &fib, sections.as_ref(), cmd));
     let headers = headers::append(&mut text, (&wd, &table), &pieces, &fib, sections.as_ref(), &mut stored, cmd)?;
@@ -255,9 +280,9 @@ fn import_streams(file: CompoundFile<'_>, allowed: Limits, readers: Readers, cmd
         Some(plc) => runs(&wd, plc, Fkp::Chpx, &mut prl_left, cmd)?,
         None => vec![],
     };
-    let papx = match fib.part(&table, PLCF_BTE_PAPX, cmd)? {
-        Some(plc) => runs(&wd, plc, Fkp::Papx, &mut prl_left, cmd)?,
-        None => vec![],
+    let (papx, unread_formatting) = match fib.part(&table, PLCF_BTE_PAPX, cmd)? {
+        Some(plc) => papx::read((&wd, plc), &file, &mut prl_left, cmd)?,
+        None => (vec![], false),
     };
     let sheet = match fib.part(&table, STSHF, cmd)? {
         Some(stsh) => Sheet::read(stsh, &mut prl_left, cmd)?,
@@ -268,6 +293,8 @@ fn import_streams(file: CompoundFile<'_>, allowed: Limits, readers: Readers, cmd
         None => vec![],
     };
     let mut r = Reader::new(&sheet, &fonts, &modifiers);
+    r.items = lists::Items::read(&table, &fib, &sheet, &fonts, cmd);
+    r.seen.unread_formatting = unread_formatting;
     let boxes = [boxes, header_boxes];
     r.seen.unread_boxes = boxes.each_ref().map(Option::is_none);
     r.boxes = boxes.map(Option::unwrap_or_default);
@@ -473,9 +500,10 @@ fn pieces(clx: &[u8], prl_left: &mut usize, cmd: &str) -> Result<(Vec<Piece>, Ve
 
 /// The sprms the reader knows that a Prm0 can name, by their `isprm` (§2.9.215); each has a
 /// one-byte operand.
-const PRM0: [(u16, u16); 19] = [
+const PRM0: [(u16, u16); 20] = [
     (0x04, 0x2602),
     (0x05, 0x2461),
+    (0x0C, 0x260A),
     (0x18, 0x2416),
     (0x19, 0x2417),
     (0x41, 0x0800),
@@ -504,9 +532,9 @@ struct Modifier {
     /// The character properties, when they are the same for any text.
     chars: Direct,
     /// The whole list, when what it does to text depends on the text's formatting
-    /// (`sprmCIstdPermute`, `sprmCMajority`) or on the style sheet (a character style replaces one
-    /// listed before it, or keeps a flag listed before it that takes or reverses the value of the
-    /// text's own style); else empty.
+    /// (`sprmCIstdPermute`, `sprmCMajority`, `sprmCMajority50`, `sprmCHpsInc1`) or on the style sheet
+    /// (a character style replaces one listed before it, or keeps a flag listed before it that takes or
+    /// reverses the value of the text's own style); else empty.
     listed: Vec<u8>,
 }
 
@@ -517,7 +545,7 @@ impl Modifier {
         let (mut listed, mut chars, sheet) = (false, Direct::default(), Sheet::default());
         each_prl(grpprl, |sprm, op| {
             let style = matches!(sprm, 0x4A30 | 0x2A33);
-            listed |= matches!(sprm, 0xCA31 | 0xCA47) || (style && chars.asks_style());
+            listed |= matches!(sprm, 0xCA31 | 0xCA47 | 0xCA4A | 0xCA4C) || (style && chars.asks_style());
             // Until it is listed it replaces no style of its own, so no style is looked up.
             chars.set(sprm, op, &sheet);
             // sgc 1: a paragraph property.
@@ -551,6 +579,27 @@ fn permuted(op: &[u8], istd: u16) -> Option<u16> {
         return None;
     }
     u16_at(op, 5 + 2 * usize::from(istd - first))
+}
+
+/// The style that the paragraph property `sprm` with operand `op` gives a paragraph in style `istd`
+/// (`sprmPIstd`, `sprmPIstdPermute`), which replaces the formatting listed before it; None when it gives
+/// none.
+fn style_given(sprm: u16, op: &[u8], istd: u16) -> Option<u16> {
+    match sprm {
+        0x4600 => u16_at(op, 0),
+        0xC601 => permuted(op, istd),
+        _ => None,
+    }
+}
+
+/// The style that a `sprmPIncLvl` with operand `op` puts under the formatting of a paragraph in style
+/// `istd`: another heading level for a heading.
+fn incremented(op: &[u8], istd: u16) -> u16 {
+    if !(1..=9).contains(&istd) {
+        return istd;
+    }
+    let by = op.first().map_or(0, |&by| i16::from(by as i8));
+    istd.saturating_add_signed(by).clamp(1, 9)
 }
 
 /// A character of the text: the character, the file position of its bytes, their number, and its
@@ -642,8 +691,28 @@ struct Run<'a> {
     end: u32,
     /// The paragraph style (Papx only).
     istd: u16,
-    /// The properties, in their property page.
-    grpprl: &'a [u8],
+    /// The properties, in their property page, or from the `Data` stream ([`papx`]).
+    grpprl: Cow<'a, [u8]>,
+}
+
+impl Run<'_> {
+    /// Counts the bytes from the `Data` stream that [`Reader::modified`] applies again when the
+    /// piece's properties change the heading level without giving a style.
+    fn reapplied(&self, grpprl: &[u8]) -> usize {
+        let Cow::Owned(list) = &self.grpprl else { return 0 };
+        if !(1..=9).contains(&self.istd) {
+            return 0;
+        }
+        let (mut istd, mut given) = (self.istd, false);
+        each_prl(grpprl, |sprm, op| {
+            if let Some(to) = style_given(sprm, op, istd) {
+                (istd, given) = (to, true);
+            } else if sprm == 0x2602 {
+                istd = incremented(op, istd);
+            }
+        });
+        if !given && istd != self.istd { list.len() } else { 0 }
+    }
 }
 
 /// The runs of the property pages the bin table `plc` (PlcBteChpx or PlcBtePapx) points to, in
@@ -720,7 +789,7 @@ fn page_runs<'a>(page: &'a [u8], kind: Fkp, out: &mut Vec<Run<'a>>) -> Option<()
         if end <= start {
             return None;
         }
-        out.push(Run { start, end, istd, grpprl });
+        out.push(Run { start, end, istd, grpprl: Cow::Borrowed(grpprl) });
     }
     Some(())
 }
@@ -760,6 +829,11 @@ thread_local! {
 /// Calls `f` with each Prl of `grpprl`: its sprm and its operand. False when the list is cut short: its
 /// last Prl has no whole operand and is not zero bytes that fill the list up.
 fn each_prl(grpprl: &[u8], mut f: impl FnMut(u16, &[u8])) -> bool {
+    each_prl_at(grpprl, |_, sprm, op| f(sprm, op))
+}
+
+/// [`each_prl`], with the bytes of `grpprl` that each Prl takes.
+fn each_prl_at(grpprl: &[u8], mut f: impl FnMut(Range<usize>, u16, &[u8])) -> bool {
     let mut at = 0;
     while let Some(sprm) = u16_at(grpprl, at) {
         #[cfg(any(test, feature = "test-access"))]
@@ -768,7 +842,7 @@ fn each_prl(grpprl: &[u8], mut f: impl FnMut(u16, &[u8])) -> bool {
         let Some((n, op)) = operand_len(sprm, rest).and_then(|n| Some((n, rest.get(..n)?))) else { break };
         // A variable operand's bytes follow its size.
         let op = if sprm >> 13 == 6 && !matches!(sprm, 0xD608 | 0xC615) { op.get(1..).unwrap_or_default() } else { op };
-        f(sprm, op);
+        f(at..at + 2 + n, sprm, op);
         at += 2 + n;
     }
     grpprl.iter().skip(at).all(|b| *b == 0)
@@ -959,6 +1033,8 @@ struct Chars {
     /// The font's number in the font table.
     font: Option<u16>,
     half_points: u16,
+    /// The size was also changed by a number of font levels, which isn't in `half_points`.
+    unread_size: bool,
     bold: bool,
     italic: bool,
     caps: bool,
@@ -993,6 +1069,7 @@ impl Default for Chars {
             font: None,
             // The default size: 20 half points.
             half_points: 20,
+            unread_size: false,
             bold: false,
             italic: false,
             caps: false,
@@ -1042,6 +1119,7 @@ impl Chars {
         Chars {
             font: c.font.or(self.font),
             half_points: c.half_points.unwrap_or(self.half_points),
+            unread_size: c.unread_size.unwrap_or(self.unread_size) || c.raised.is_some_and(|raised| raised != (self.shift != 0)),
             bold: c.bold.on(self.bold),
             italic: c.italic.on(self.italic),
             caps: c.caps.on(self.caps),
@@ -1126,6 +1204,11 @@ impl Toggle {
 struct CharsChange {
     font: Option<u16>,
     half_points: Option<u16>,
+    /// Whether the last size given is followed by a change by font levels.
+    unread_size: Option<bool>,
+    /// The first position given that adjusts the size raises or lowers the text (true) or takes it to the
+    /// baseline: it changes the size by a font level when the formatting this is applied over doesn't.
+    raised: Option<bool>,
     bold: Toggle,
     italic: Toggle,
     caps: Toggle,
@@ -1180,8 +1263,36 @@ impl CharsChange {
             0x2A53 => toggle(&mut self.dstrike),
             0x2A3E => self.underline = byte.or(self.underline),
             0x2A42 => self.color = Some(byte.and_then(|i| usize::from(i).checked_sub(1)).and_then(|i| ICO.get(i)).copied()),
-            0x4A43 => self.half_points = word.filter(|v| (2..=3276).contains(v)).or(self.half_points),
+            // sprmCHps, and Word 97's sprmCHpsNew50.
+            0x4A43 | 0xCA49 => self.resize(word.filter(|v| (2..=MAX_HALF_POINTS).contains(v))),
+            // Word 97's sprmCHpsInc: a number of font levels.
+            0x2A44 => {
+                if byte.is_some_and(|levels| levels != 0) {
+                    self.unread_size = Some(true);
+                }
+            }
             0x4845 => self.shift = word.map(|v| v as i16).or(self.shift),
+            // Word 97's sprmCHpsPosAdj.
+            0x2A46 => {
+                if let Some(v) = byte {
+                    self.adjust(v as i8);
+                }
+            }
+            // Word 97's sprmCSizePos: a size, or 0 for none, a number of font levels in the upper 7 bits,
+            // whether the position adjusts the size, and a position in half points, or 0x80 for none.
+            0xEA3F => {
+                if let [size, levels, position] = *op {
+                    self.resize(Some(u16::from(size)).filter(|v| *v >= 2));
+                    if levels >> 1 != 0 {
+                        self.unread_size = Some(true);
+                    }
+                    match position {
+                        0x80 => {}
+                        _ if levels & 1 != 0 => self.adjust(position as i8),
+                        _ => self.shift = Some((position as i8).into()),
+                    }
+                }
+            }
             0x2A48 => {
                 self.script = Some(match byte {
                     Some(1) => Script::Super,
@@ -1200,6 +1311,24 @@ impl CharsChange {
             }
             _ => {}
         }
+    }
+
+    /// Sets the size to `half_points`, when there is one, whatever the size was before.
+    fn resize(&mut self, half_points: Option<u16>) {
+        if half_points.is_some() {
+            (self.half_points, self.unread_size, self.raised) = (half_points, Some(false), None);
+        }
+    }
+
+    /// Raises the text to `position`, in half points. Text that leaves the baseline gets a font level
+    /// smaller, and text that comes back to it a level larger.
+    fn adjust(&mut self, position: i8) {
+        match self.shift {
+            Some(before) if (before != 0) != (position != 0) => self.unread_size = Some(true),
+            Some(_) => {}
+            None => self.raised = Some(position != 0),
+        }
+        self.shift = Some(position.into());
     }
 
     /// This of a style, then `later` of what is applied over the style.
@@ -1222,6 +1351,9 @@ impl CharsChange {
         }
         clear(&mut self.font, now.font, like.font);
         clear(&mut self.half_points, now.half_points, like.half_points);
+        // What changed that size goes with it.
+        clear(&mut self.unread_size, now.half_points, like.half_points);
+        clear(&mut self.raised, now.half_points, like.half_points);
         clear(&mut self.bold, now.bold, like.bold);
         clear(&mut self.italic, now.italic, like.italic);
         clear(&mut self.caps, now.caps, like.caps);
@@ -1237,9 +1369,15 @@ impl CharsChange {
 
     /// This, then `later`, with `toggle` giving each property that is on or off.
     fn merge(&self, later: &CharsChange, toggle: impl Fn(Toggle, Toggle) -> Toggle) -> CharsChange {
+        let level = later.raised.zip(self.shift).is_some_and(|(raised, before)| raised != (before != 0));
         CharsChange {
             font: later.font.or(self.font),
             half_points: later.half_points.or(self.half_points),
+            unread_size: if level { Some(true) } else { later.unread_size.or(self.unread_size) },
+            raised: match self.shift {
+                Some(_) => self.raised.filter(|_| later.unread_size != Some(false)),
+                None => later.raised,
+            },
             bold: toggle(self.bold, later.bold),
             italic: toggle(self.italic, later.italic),
             caps: toggle(self.caps, later.caps),
@@ -1352,6 +1490,10 @@ struct Para {
     set_at: [u32; 4],
     /// The indent properties applied so far.
     applied: u32,
+    /// What `sprmPNest80` adds to the physical left indent, and `sprmPNest` to the logical start one.
+    /// The second holds instead of the first.
+    nest80: Option<i32>,
+    nest: Option<i32>,
     first: i16,
     before: u16,
     after: u16,
@@ -1360,9 +1502,26 @@ struct Para {
     row_end: bool,
     /// The paragraph's mark ends a cell of a nested table (`sprmPFInnerTableCell`).
     cell_end: bool,
+    /// The paragraph is in a table (`sprmPFInTable`).
+    in_table: bool,
+    /// The list the paragraph is in, and its level there (`sprmPIlfo`, `sprmPIlvl`).
+    ilfo: i16,
+    ilvl: u8,
+    /// The list that draws the paragraph's marker; a numbered one starts at the paragraph's number.
+    list: Option<ParaList>,
+    /// The paragraph starts with a marker placed as text and a tab, which goes to its start indent.
+    marker_tab: bool,
+    /// The paragraph's marker ends where the first line starts and a tab goes after it.
+    right_marker: bool,
 }
 
 impl Para {
+    /// This formatting for the text after a line break in a paragraph with a list marker: without the
+    /// marker, and starting at the start indent like the paragraph's other lines.
+    fn after_break(self) -> Self {
+        Self { first: 0, list: None, marker_tab: false, right_marker: false, ..self }
+    }
+
     /// The paragraph properties of `grpprl` applied over this formatting.
     fn apply(&mut self, grpprl: &[u8]) {
         each_prl(grpprl, |sprm, op| self.set(sprm, op));
@@ -1408,12 +1567,21 @@ impl Para {
                     *at = self.applied;
                 }
             }
+            0x4610 | 0x465F => {
+                let nest = if sprm == 0x4610 { &mut self.nest80 } else { &mut self.nest };
+                if let Some(by) = word {
+                    *nest = Some(nest.unwrap_or_default().saturating_add(i32::from(by as i16)));
+                }
+            }
             0x8411 | 0x8460 => self.first = word.map_or(self.first, |v| v as i16),
             0xA413 => self.before = word.unwrap_or(self.before),
             0xA414 => self.after = word.unwrap_or(self.after),
             0x2441 => self.rtl = byte.map(|v| v != 0),
             0x2417 | 0x244C => self.row_end = byte.is_some_and(|v| v != 0),
             0x244B => self.cell_end = byte.is_some_and(|v| v != 0),
+            0x2416 => self.in_table = byte.is_some_and(|v| v != 0),
+            0x260A => self.ilvl = byte.unwrap_or(self.ilvl),
+            0x460B => self.ilfo = word.map_or(self.ilfo, |v| v as i16),
             _ => {}
         }
     }
@@ -1430,8 +1598,22 @@ impl Para {
         };
         let (start, end) = (side((self.start, start_at), physical_start), side((self.end, end_at), physical_end));
         let (left, right) = if rtl { (end, start) } else { (start, end) };
+        // An indent that was added to is 0 or more.
+        let nested = |indent: i16, by: Option<i32>| by.map_or(i32::from(indent), |by| by.saturating_add(i32::from(indent)).max(0));
+        let (left, right) = match (self.nest, rtl) {
+            (None, _) => (nested(left, self.nest80), i32::from(right)),
+            (by, false) => (nested(left, by), i32::from(right)),
+            (by, true) => (i32::from(left), nested(right, by)),
+        };
+        let (left, right) = (f64::from(left), f64::from(right));
+        // A right-to-left list paragraph measures its left indent from the right.
+        let (left, right) = if rtl && self.list.is_some() { (right, left) } else { (left, right) };
+        // The layout adds the indent of the paragraph's list level to its left indent.
+        let left = left - self.list.map_or(0.0, |l| 20.0 * l.level_indent());
         let points = |v: f64| (v / 20.0).clamp(-1296.0, 1296.0);
         ParaStyle {
+            list: self.list,
+            tabs: marker_stop(self.marker_tab, f64::from(self.first), left).into_iter().collect(),
             justify: match self.align {
                 Align::Left => Justify::Left,
                 Align::Center => Justify::Center,
@@ -1443,8 +1625,8 @@ impl Para {
                 Align::End if rtl => Justify::Left,
                 Align::End => Justify::Right,
             },
-            left_indent: points(f64::from(left)),
-            right_indent: points(f64::from(right)),
+            left_indent: points(left),
+            right_indent: points(right),
             first_line_indent: points(f64::from(self.first)),
             space_before: points(f64::from(self.before)),
             space_after: points(f64::from(self.after)),
@@ -1458,6 +1640,10 @@ impl Para {
 /// The kinds of content a warning names.
 #[derive(Clone, Copy, Default)]
 struct Seen {
+    /// Paragraph formatting in the `Data` stream that could not be read.
+    unread_formatting: bool,
+    /// Text whose size was changed by font levels.
+    unread_sizes: bool,
     /// Symbols that could not be read.
     symbols: bool,
     /// Text that names a symbol but isn't marked as one.
@@ -1523,6 +1709,37 @@ struct StoryStart {
     pending: Option<(Para, Chars)>,
 }
 
+/// The runs of character and of paragraph properties of the text, and what each one gives, worked out the
+/// first time the text reaches it.
+struct Formats<'r> {
+    chpx: &'r [Run<'r>],
+    papx: &'r [Run<'r>],
+    /// The formatting of the paragraphs of each of `papx`, and of their text before any of its own.
+    paragraphs: Vec<Option<(Para, Chars)>>,
+    /// The direct formatting of each of `chpx`.
+    directs: Vec<Option<Direct>>,
+}
+
+impl Formats<'_> {
+    /// What the formatting of the character `ch` depends on: its run of `chpx` and its piece's properties
+    /// (Prm).
+    fn key(&self, ch: &Char) -> (Option<usize>, u16) {
+        (run_at(self.chpx, ch.1), ch.3)
+    }
+
+    /// Does the character end a paragraph? A paragraph or cell mark does, and so does a page or section break
+    /// at the end of its paragraph properties.
+    fn ends(&self, &(c, fc, width, _): &Char) -> bool {
+        matches!(c, '\r' | '\u{7}')
+            || (c == '\u{C}' && run_at(self.papx, fc).and_then(|i| self.papx.get(i)).is_some_and(|r| r.end == fc + u32::from(width)))
+    }
+
+    /// Where the paragraph that starts at `start` of the story `text` ends, after its mark.
+    fn paragraph_end(&self, text: &[Char], start: usize) -> usize {
+        text.get(start..).and_then(|rest| rest.iter().position(|ch| self.ends(ch))).map_or(text.len(), |at| start + at + 1)
+    }
+}
+
 struct Reader<'a> {
     sheet: &'a Sheet,
     fonts: &'a [Font],
@@ -1530,6 +1747,8 @@ struct Reader<'a> {
     modifiers: &'a [Modifier],
     pictures: pictures::Inline<'a>,
     floating: floating::Floating<'a>,
+    /// The document's lists, and the place in them of the paragraph being read.
+    items: lists::Items,
     /// The paragraph being read.
     para: Para,
     /// A paragraph that has ended (its formatting and its mark's): its break goes before the
@@ -1541,15 +1760,8 @@ struct Reader<'a> {
     cell_tab: bool,
     /// The cells of the story being read that merged cells cover.
     cells: merged::Cells,
-    /// The fields open: true while their instructions are being read.
-    fields: Vec<bool>,
-    /// The fields of `fields` whose instructions are being read.
-    in_instructions: usize,
-    /// The start of the outermost of those fields, where a note's reference can be: the note is shown
-    /// once the field has a result.
-    field_start: Option<usize>,
-    /// Fields begun past [`MAX_FIELDS`] and not yet ended.
-    field_overflow: usize,
+    /// The fields of the story being read.
+    fields: fields::Fields,
     /// The text, in runs of one character formatting; paragraphs end with `\n`.
     spans: Vec<(String, Chars)>,
     /// The bytes of text in `spans`.
@@ -1586,15 +1798,13 @@ impl<'a> Reader<'a> {
             modifiers,
             pictures: pictures::Inline::default(),
             floating: floating::Floating::default(),
+            items: lists::Items::default(),
             para: Para::default(),
             pending: None,
             cell_end: None,
             cell_tab: false,
             cells: merged::Cells::default(),
-            fields: vec![],
-            in_instructions: 0,
-            field_start: None,
-            field_overflow: 0,
+            fields: fields::Fields::default(),
             spans: vec![],
             len: 0,
             blank_from: Some(0),
@@ -1614,9 +1824,7 @@ impl<'a> Reader<'a> {
     /// `papx`; the properties of its pieces that are applied one by one are taken from `prl_left`
     /// each time.
     fn read(&mut self, text: &[Char], chpx: &[Run], papx: &[Run], prl_left: &mut usize, cmd: &str) -> Result<()> {
-        // Each property run's formatting, worked out the first time the text reaches it.
-        let mut paragraphs: Vec<Option<(Para, Chars)>> = vec![None; papx.len()];
-        let mut directs: Vec<Option<Direct>> = vec![None; chpx.len()];
+        let mut formats = Formats { chpx, papx, paragraphs: vec![None; papx.len()], directs: vec![None; chpx.len()] };
         // The paragraphs read, shown or not: each paragraph's segment and each line break.
         let mut paragraphs_read = 0usize;
         // The stories after the main text whose start has been reached.
@@ -1639,16 +1847,12 @@ impl<'a> Reader<'a> {
                 }
             }
             let story_end = self.part_after(parts_read).map_or(text.len(), |(at, ..)| at);
-            // A paragraph runs to its mark: a paragraph or cell mark, or a page or section break at
-            // the end of its paragraph properties.
-            let ends = |&(c, fc, width, _): &Char| {
-                matches!(c, '\r' | '\u{7}')
-                    || (c == '\u{C}' && run_at(papx, fc).and_then(|i| papx.get(i)).is_some_and(|r| r.end == fc + u32::from(width)))
-            };
             if !left_out {
-                self.find_covered_cells(text, start..story_end, chpx, papx, ends);
+                self.find_covered_cells(text, start..story_end, chpx, papx, |ch| formats.ends(ch));
+                self.find_fields(text, start..story_end, chpx, papx, |ch| formats.ends(ch));
             }
-            let end = text.get(start..story_end).and_then(|rest| rest.iter().position(ends)).map_or(story_end, |at| start + at + 1);
+            let story = text.get(..story_end).unwrap_or_default();
+            let end = formats.paragraph_end(story, start);
             let segment = text.get(start..end).unwrap_or_default();
             // The mark that guards a header or footer, after the mark of its last paragraph.
             if matches!(self.part, Part::Header) && end == story_end && matches!(segment, [('\r', ..)]) {
@@ -1666,42 +1870,33 @@ impl<'a> Reader<'a> {
                 self.at = start;
                 continue;
             }
-            let (mark_fc, mark_prm) = segment.last().map(|&(_, fc, _, prm)| (fc, prm)).unwrap_or_default();
-            let run = run_at(papx, mark_fc).and_then(|i| Some((papx.get(i)?, paragraphs.get_mut(i)?)));
-            let own = run.as_ref().map(|&(r, _)| r);
-            let (mut para, mut base) = match run {
-                Some((r, slot)) => *slot.get_or_insert_with(|| self.paragraph(Some(r))),
-                None => self.paragraph(None),
+            // A story can have no text.
+            let Some(end_mark) = segment.last() else {
+                start = end;
+                continue;
             };
-            if let Some(m) = self.modifier(mark_prm).filter(|m| !m.para.is_empty()) {
-                spend(prl_left, m.para.len(), cmd)?;
-                (para, base) = self.modified(own, para, base, &m.para);
+            let (para, base) = self.paragraph_with(end_mark, &mut formats, prl_left, cmd)?;
+            // The formatting of the last character read, and of the mark of a list paragraph.
+            let (mut last, mut last_mark) = (None::<((Option<usize>, u16), Chars)>, None);
+            if self.begin_paragraph(para, base) {
+                let key = formats.key(end_mark);
+                let mark = self.chars(key, &base, &mut formats, prl_left, cmd)?;
+                // The properties applied to look ahead count only once the text they are in is read. When they are
+                // more than are left, that refuses the document.
+                let mut ahead = *prl_left;
+                let in_cell = self.line_in_cell(story, start..end, (para, base, mark), &mut formats, &mut ahead, cmd).unwrap_or(false);
+                self.set_mark(mark, in_cell);
+                last_mark = Some((key, mark));
             }
-            self.para = para;
-            let mut cached: Option<((Option<usize>, u16), Chars)> = None;
             for (k, ch) in segment.iter().enumerate() {
-                let key = (run_at(chpx, ch.1), ch.3);
-                let chars = match cached {
-                    Some((last, chars)) if last == key => chars,
-                    _ => {
-                        let own = match key.0.and_then(|i| Some((chpx.get(i)?, directs.get_mut(i)?))) {
-                            Some((r, slot)) => *slot.get_or_insert_with(|| Direct::of(r.grpprl, self.sheet)),
-                            None => Direct::default(),
-                        };
-                        let direct = match self.modifier(key.1) {
-                            Some(m) if m.listed.is_empty() => own.followed_by(&m.chars, self.sheet),
-                            Some(m) => {
-                                spend(prl_left, m.listed.len(), cmd)?;
-                                self.listed(own, &base, &m.listed)
-                            }
-                            None => own,
-                        };
-                        base.with(&direct.over_style(self.sheet))
-                    }
+                let key = formats.key(ch);
+                let chars = match last.iter().chain(&last_mark).find(|(of, _)| *of == key) {
+                    Some(&(_, chars)) => chars,
+                    None => self.chars(key, &base, &mut formats, prl_left, cmd)?,
                 };
-                cached = Some((key, chars));
+                last = Some((key, chars));
                 if !self.covered(ch.0, &chars) {
-                    self.character(ch.0, chars, k + 1 == segment.len() && ends(ch));
+                    self.character(ch.0, chars, k + 1 == segment.len() && formats.ends(ch));
                 }
                 self.at += 1;
             }
@@ -1711,6 +1906,40 @@ impl<'a> Reader<'a> {
             self.end_story();
         }
         Ok(())
+    }
+
+    /// The formatting of the paragraph that ends with the character `mark`, and of its text before any of its
+    /// own. The properties of the mark's piece are taken from `prl_left`.
+    fn paragraph_with(&self, mark: &Char, formats: &mut Formats, prl_left: &mut usize, cmd: &str) -> Result<(Para, Chars)> {
+        let papx = formats.papx;
+        let at = run_at(papx, mark.1);
+        let own = at.and_then(|i| papx.get(i));
+        let (para, base) = match at.and_then(|i| formats.paragraphs.get_mut(i)) {
+            Some(slot) => *slot.get_or_insert_with(|| self.paragraph(own)),
+            None => self.paragraph(None),
+        };
+        let Some(m) = self.modifier(mark.3).filter(|m| !m.para.is_empty()) else { return Ok((para, base)) };
+        spend(prl_left, m.para.len(), cmd)?;
+        spend(prl_left, own.map_or(0, |r| r.reapplied(&m.para)), cmd)?;
+        Ok(self.modified(own, para, base, &m.para))
+    }
+
+    /// The formatting of text whose [`Formats::key`] is `key`, in a paragraph whose text is formatted as
+    /// `base`. The piece's properties that are applied one by one are taken from `prl_left`.
+    fn chars(&self, (run, prm): (Option<usize>, u16), base: &Chars, formats: &mut Formats, prl_left: &mut usize, cmd: &str) -> Result<Chars> {
+        let own = match run.and_then(|i| Some((formats.chpx.get(i)?, formats.directs.get_mut(i)?))) {
+            Some((r, slot)) => *slot.get_or_insert_with(|| Direct::of(&r.grpprl, self.sheet)),
+            None => Direct::default(),
+        };
+        let direct = match self.modifier(prm) {
+            Some(m) if m.listed.is_empty() => own.followed_by(&m.chars, self.sheet),
+            Some(m) => {
+                spend(prl_left, m.listed.len(), cmd)?;
+                self.listed(own, base, &m.listed)
+            }
+            None => own,
+        };
+        Ok(base.with(&direct.over_style(self.sheet)))
     }
 
     /// The story after the main text and the first `n` stories that follow it: where it starts,
@@ -1755,17 +1984,11 @@ impl<'a> Reader<'a> {
         let (mut n, mut replaced) = (0usize, None);
         each_prl(grpprl, |sprm, op| {
             n += 1;
-            let style = match sprm {
-                0x4600 => u16_at(op, 0),
-                0xC601 => permuted(op, istd),
-                _ => None,
-            };
-            if let Some(to) = style {
+            if let Some(to) = style_given(sprm, op, istd) {
                 istd = to;
                 replaced = Some(n);
-            } else if sprm == 0x2602 && (1..=9).contains(&istd) {
-                let by = op.first().map_or(0, |&by| i16::from(by as i8));
-                istd = istd.saturating_add_signed(by).clamp(1, 9);
+            } else if sprm == 0x2602 {
+                istd = incremented(op, istd);
             } else {
                 para.set(sprm, op);
             }
@@ -1775,7 +1998,7 @@ impl<'a> Reader<'a> {
         }
         let (mut restyled, base) = self.sheet.paragraph_style(istd);
         if let (None, Some(r)) = (replaced, run) {
-            restyled.apply(r.grpprl);
+            restyled.apply(&r.grpprl);
         }
         let mut n = 0;
         each_prl(grpprl, |sprm, op| {
@@ -1784,20 +2007,15 @@ impl<'a> Reader<'a> {
                 restyled.set(sprm, op);
             }
         });
-        (restyled.row_end, restyled.cell_end) = (para.row_end, para.cell_end);
+        (restyled.row_end, restyled.cell_end, restyled.in_table) = (para.row_end, para.cell_end, para.in_table);
         (restyled, base)
     }
 
-    /// Ends the story being read ([`Reader::part`]): its open fields and cells end with it, the
-    /// blank paragraphs at its end are dropped, and the next story starts a paragraph.
+    /// Ends the story being read ([`Reader::part`]): its open cells end with it, the blank paragraphs at
+    /// its end are dropped, and the next story starts a paragraph.
     fn end_story(&mut self) {
-        // A field still in its instructions has no result.
-        self.seen.unread_fields |= self.in_instructions > 0;
-        self.fields.clear();
-        self.in_instructions = 0;
-        self.field_start = None;
-        self.field_overflow = 0;
         self.cell_tab = false;
+        self.items.end_story();
         let from = std::mem::take(&mut self.story);
         let cell = self.cell_end.take();
         let last = self.pending.take().or(cell).unwrap_or_else(|| (self.para, self.spans.last().map_or(Chars::default(), |s| s.1)));
@@ -1859,7 +2077,7 @@ impl<'a> Reader<'a> {
     fn paragraph(&self, run: Option<&Run>) -> (Para, Chars) {
         let (mut para, chars) = self.sheet.paragraph_style(run.map_or(0, |r| r.istd));
         if let Some(r) = run {
-            para.apply(r.grpprl);
+            para.apply(&r.grpprl);
         }
         (para, chars)
     }
@@ -1875,12 +2093,20 @@ impl<'a> Reader<'a> {
                 }
             }
             // sprmCMajority gives text with no character style the paragraph's formatting where its
-            // own is the same as the formatting listed (or the default).
-            0xCA47 => {
+            // own is the same as the formatting listed (or the default). sprmCMajority50 does the same.
+            0xCA47 | 0xCA4C => {
                 if direct.istd() == DEFAULT_CHARACTER_STYLE {
                     let like = Chars { font: self.sheet.font, ..Chars::default() }.with(&CharsChange::of(op));
                     let now = base.with(&direct.over_style(self.sheet));
                     direct.change.reset(&now, &like);
+                }
+            }
+            // sprmCHpsInc1 adds half points to the text's size, which stays 4 pt or more.
+            0xCA4A => {
+                if let Some(by) = u16_at(op, 0) {
+                    let now = base.with(&direct.over_style(self.sheet)).half_points;
+                    let size = i32::from(now) + i32::from(by as i16);
+                    direct.change.half_points = Some(size.clamp(8, i32::from(MAX_HALF_POINTS)) as u16);
                 }
             }
             _ => direct.set(sprm, op, self.sheet),
@@ -1895,71 +2121,37 @@ impl<'a> Reader<'a> {
         if self.full {
             return;
         }
-        let symbol = chars.symbol;
-        // The runs of other characters aren't split where it changes.
-        let chars = Chars { symbol: None, ..chars };
+        let (symbol, unread_size) = (chars.symbol, chars.unread_size);
+        // The runs of other characters aren't split where these change.
+        let chars = Chars { symbol: None, unread_size: false, ..chars };
         if chars.inserted || chars.deleted {
             self.seen.revisions = true;
         }
         if chars.deleted {
+            self.items.leave_out(mark);
             return;
         }
         // A note is placed with its reference, whatever character that is. Its mark can start with a
         // field, and then it is placed with the field's result.
-        let left_out = self.field_overflow > 0 || self.in_instructions > 0 || chars.hidden;
+        let left_out = self.fields.hides(self.at) || chars.hidden;
+        let field = if c == '\u{13}' { self.fields.begin(self.at) } else { Begun::Nothing };
+        self.seen.fields |= field == Begun::Result;
+        self.seen.unread_fields |= field == Begun::LeftOut;
+        // The reference of an automatically numbered note is never a field's start, so a field has no
+        // number to write.
         let number = match self.part {
-            Part::Main if !left_out && c != '\u{13}' => notes::refer(&mut self.notes, self.at),
+            Part::Main if !left_out && field != Begun::LeftOut => notes::refer(&mut self.notes, self.at),
             Part::Note { kind, index } if c == '\u{2}' => self.notes.get(kind).and_then(|n| n.number(index)).map(str::to_string),
             _ => None,
         };
-        match c {
-            '\u{13}' => {
-                if self.fields.len() < MAX_FIELDS && self.field_overflow == 0 {
-                    self.fields.push(true);
-                    if self.in_instructions == 0 {
-                        self.field_start = (!left_out && matches!(self.part, Part::Main)).then_some(self.at);
-                    }
-                    self.in_instructions += 1;
-                } else {
-                    self.seen.unread_fields = true;
-                    self.field_overflow += 1;
-                }
-                return;
-            }
-            '\u{14}' if self.field_overflow == 0 => {
-                if let Some(instructions) = self.fields.last_mut() {
-                    if std::mem::take(instructions) {
-                        self.in_instructions = self.in_instructions.saturating_sub(1);
-                    }
-                    self.seen.fields = true;
-                }
-                if self.in_instructions == 0
-                    && let Some(at) = self.field_start.take()
-                {
-                    // The reference of an automatically numbered note is never a field's start, so
-                    // there is no number to write.
-                    notes::refer(&mut self.notes, at);
-                }
-                return;
-            }
-            '\u{15}' => {
-                if self.field_overflow > 0 {
-                    self.field_overflow -= 1;
-                } else if self.fields.pop() == Some(true) {
-                    // A field that ends without a separator has no result.
-                    self.in_instructions = self.in_instructions.saturating_sub(1);
-                    if self.in_instructions == 0 {
-                        self.field_start = None;
-                    }
-                    self.seen.unread_fields = true;
-                }
-                return;
-            }
-            _ => {}
-        }
-        if left_out {
+        if matches!(c, '\u{13}'..='\u{15}') {
             return;
         }
+        if left_out {
+            self.items.leave_out(mark);
+            return;
+        }
+        self.seen.unread_sizes |= unread_size && (c == '\u{2}' || !c.is_control());
         let para = self.para;
         let (location, data) = (chars.location, chars.data);
         // They are of no other character, whose run they would split.
@@ -1969,13 +2161,13 @@ impl<'a> Reader<'a> {
             '\u{2}' => number.iter().flat_map(|n| n.chars()).for_each(|c| self.put(c, chars)),
             '\r' if para.row_end => self.row_end(para, chars),
             '\r' if para.cell_end => self.cell(para, chars),
-            '\r' => self.end_paragraph(para, chars),
+            '\r' => self.end_paragraph(chars),
             '\u{7}' if para.row_end => self.row_end(para, chars),
             '\u{7}' => self.cell(para, chars),
-            '\u{C}' if mark => self.end_paragraph(para, chars),
+            '\u{C}' if mark => self.end_paragraph(chars),
             '\u{B}' => {
                 self.seen.unmarked_symbols |= symbol.is_some();
-                self.end_paragraph(para, chars);
+                self.line_break(chars);
             }
             // The data of a form field or a hyperlink, which shows nothing.
             '\u{1}' if data => {}
@@ -2026,16 +2218,28 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The end of a paragraph in formatting `para` whose mark is in formatting `mark`.
-    fn end_paragraph(&mut self, para: Para, mark: Chars) {
+    /// The end of the paragraph being read, whose mark is in formatting `mark`.
+    fn end_paragraph(&mut self, mark: Chars) {
         self.flush();
-        self.pending = Some((para, mark));
+        self.marker(None);
+        self.pending = Some((self.para, mark));
+    }
+
+    /// A line break in formatting `chars`: the rest of the paragraph is a new paragraph in the same
+    /// formatting, without the paragraph's list marker.
+    fn line_break(&mut self, chars: Chars) {
+        self.flush();
+        self.pending = Some((self.para, chars));
+        if self.items.is_marked() {
+            self.para = self.para.after_break();
+        }
     }
 
     /// The end of a table cell: its paragraph goes on in the next cell, after a tab.
     fn cell(&mut self, para: Para, mark: Chars) {
         self.seen.tables = true;
         self.flush();
+        self.marker(None);
         if self.cell_tab {
             self.push('\t', mark);
         }
@@ -2054,6 +2258,7 @@ impl<'a> Reader<'a> {
     /// Character `c` of the document's text in formatting `chars`.
     fn put(&mut self, c: char, chars: Chars) {
         self.flush();
+        self.marker(Some((c, chars.font)));
         if std::mem::take(&mut self.cell_tab) {
             self.push('\t', chars);
         }
@@ -2112,6 +2317,13 @@ impl<'a> Reader<'a> {
         if self.floating.unread {
             out.push("the Word document's floating pictures and shapes that can't be read were left out".to_string());
         }
+        if self.seen.unread_formatting {
+            out.push("the Word document's paragraphs whose formatting can't be read were placed in its default paragraph style".to_string());
+        }
+        if self.seen.unread_sizes {
+            out.push("the Word document's changes of the type size by font levels were left out".to_string());
+        }
+        out.extend(self.items.warnings());
         if self.seen.symbols {
             out.push("the Word document's symbols whose font or character can't be read were left out".to_string());
         }
@@ -2121,8 +2333,7 @@ impl<'a> Reader<'a> {
         if self.seen.fields {
             out.push("the Word document's fields were placed as the text of their results".to_string());
         }
-        // A field still in its instructions when the text ends has no result either.
-        if self.seen.unread_fields || self.in_instructions > 0 {
+        if self.seen.unread_fields {
             out.push("the Word document's fields without a result that could be read were left out".to_string());
         }
         if self.seen.revisions {
@@ -2231,6 +2442,8 @@ impl<'a> Reader<'a> {
         if past(all.len(), text::MAX_TEXT) {
             return Err(refused());
         }
+        let right = settle(&all, &self.spans, self.paras.iter_mut().map(|p| (&mut p.list, p.marker_tab, p.right_marker)));
+        let right_markers = right.into_iter().map(|(i, text, chars)| (i, TextRun::new(text, self.style(&chars)))).collect();
         let mut pictures = self.pictures.take();
         let mut keep = all.len();
         let mut runs: Vec<TextRun> = vec![];
@@ -2252,7 +2465,7 @@ impl<'a> Reader<'a> {
             }
         }
         let paras = self.paras.iter().map(Para::style).collect();
-        Ok(Story { runs, paras, right_markers: vec![], pictures, one_chunk: false })
+        Ok(Story { runs, paras, right_markers, pictures, one_chunk: false })
     }
 }
 

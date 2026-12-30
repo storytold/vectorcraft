@@ -2302,6 +2302,24 @@ fn switching_to_the_eyedropper_keeps_the_whole_story_selected() {
     }
 }
 
+/// Undo as a step of `command.batch` ends the selection of the whole story, and the rollback of a batch that fails
+/// after it brings the selection back.
+#[test]
+fn a_failed_batch_keeps_the_whole_story_selected() {
+    let (mut s, a, b, _) = threaded_story_edited_in_its_second_frame();
+    s.execute("select.all", &json!({})).unwrap();
+    s.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
+    let selected = s.tool_options();
+    assert_eq!((&selected["editing"], &selected["story"]), (&json!(a.0), &json!([a.0, b.0])));
+    let steps = json!({"commands": [{"command": "edit.undo"}, {"command": "no.suchCommand"}]});
+    let failed = s.execute("command.batch", &steps).unwrap_err().to_string();
+    assert!(failed.contains("batch step 1 "), "Undo runs and the step after it fails: {failed}");
+    assert!(all_red(&s, a) && all_red(&s, b), "the rollback puts the fill back");
+    assert_eq!(s.tool_options(), selected);
+    s.tool_text("x", ViewInfo::default()).unwrap();
+    assert_eq!(format!("{}{}", obj(&s, a).plain_text(), obj(&s, b).plain_text()), "x", "typing replaces the whole story");
+}
+
 #[test]
 fn a_selection_inside_one_threaded_frame_stays_in_that_frame_under_the_eyedropper() {
     for mods in eyedropper_picks() {

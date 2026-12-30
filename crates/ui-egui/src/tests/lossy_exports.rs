@@ -666,6 +666,62 @@ fn a_staged_file_whose_path_became_the_source_while_copying_asks_first() {
     }
 }
 
+/// The app's saves and exports refuse an `acknowledgeLoss` that is neither true, false nor a list of
+/// absolute paths, also for a new file. The OK of the question what replacing the source loses still
+/// writes it.
+#[test]
+fn a_wrong_acknowledge_loss_is_refused_and_the_answer_to_the_question_is_not() {
+    let dir = TempDir::new("lossy-exports-wrong");
+    for (id, name) in [("file.saveAs", "new.svg"), ("file.saveCopy", "new.svg"), ("file.exportAs", "new.svg"), ("file.export.pdf", "new.pdf")] {
+        let mut app = app(false);
+        let new = dir.join(name);
+        for answer in [json!("true"), json!([name])] {
+            let e = app.run(id, json!({"path": new.to_string_lossy(), "acknowledgeLoss": answer})).unwrap_err();
+            assert!(e.contains("`acknowledgeLoss` must be true, false or a list"), "{id} {answer}: {e}");
+            assert!(!new.exists(), "{id} {answer}: nothing is written");
+        }
+    }
+    // Without a path each of these would open a dialog or a save panel first.
+    for id in ["file.exportAs", "file.export.png", "document.exportSelection"] {
+        let e = app(false).run(id, json!({"acknowledgeLoss": "true"})).unwrap_err();
+        assert!(e.contains("`acknowledgeLoss` must be true"), "{id}: {e}");
+    }
+    for (id, name) in [("file.exportAs", "source.svg"), ("file.export.pdf", "source.pdf")] {
+        let mut app = app(false);
+        let source = dir.join(name);
+        std::fs::write(&source, b"the original").unwrap();
+        opened_with_losses(&mut app, &source);
+        export(&mut app, id, &json!({"path": source.to_string_lossy()}));
+        let (_, detail, _) = open_question(&app).unwrap_or_else(|| panic!("{id} asks: {}", app.ui.status));
+        assert!(detail.contains("hidden layers"), "{id}: {detail}");
+        assert_eq!(std::fs::read(&source).unwrap(), b"the original", "{id}: nothing is written while it asks");
+        let question = open_dialogs(&app).pop().map(|d| d.id).expect("the question is open");
+        answer_dialog(&mut app, question, &[], true);
+        crate::background::wait_all(&mut app);
+        assert_ne!(std::fs::read(&source).unwrap(), b"the original", "{id}: {}", app.ui.status);
+    }
+}
+
+/// A print job saved to the source file is refused unless the request acknowledges the loss.
+#[test]
+fn a_print_job_saved_to_the_source_needs_acknowledge_loss() {
+    let dir = TempDir::new("lossy-exports-print");
+    let source = dir.join("job.pdf");
+    std::fs::write(&source, b"the original").unwrap();
+    let mut app = app(false);
+    opened_with_losses(&mut app, &source);
+    let mut p = json!({"path": source.to_string_lossy()});
+    let e = app.run("file.print", p.clone()).unwrap_err();
+    assert!(e.contains("hidden layers"), "{e}");
+    p["acknowledgeLoss"] = json!("true");
+    let e = app.run("file.print", p.clone()).unwrap_err();
+    assert!(e.contains("`acknowledgeLoss` must be true or false"), "{e}");
+    assert_eq!(std::fs::read(&source).unwrap(), b"the original", "nothing is written");
+    p["acknowledgeLoss"] = json!(true);
+    app.run("file.print", p).unwrap();
+    assert_ne!(std::fs::read(&source).unwrap(), b"the original", "{}", app.ui.status);
+}
+
 /// `document.exportSelection` to a path refuses the source file in every format, also when the path
 /// comes to lead to it while a native file is written, unless the request acknowledges the loss.
 #[test]

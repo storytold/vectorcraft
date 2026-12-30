@@ -7,9 +7,9 @@ use super::super::gradient::{new_art_paint_on, new_stroke_bounds};
 use super::super::pathops::Style;
 use super::{
     Arc, Beside, BuilderMap, Document, EngineError, FillRule, Node, NodeId, Paint, PathData, Point, Rect, Result, Session, Touched, Value,
-    as_one_key, b, bad, builder_root_ids, check_numbers, f64_or, fill_param, finite, gap_param, ids_json, is_blend_key, json, marquee_param,
-    named_ids, number_or, paint_param, po, point_param, points_param, remnant, replace_leaves, replace_with_pieces, replaced_unit, sb_gaps_too_many,
-    shape_node, switch_or, without_protected_members,
+    as_one_key, b, bad, builder_root_ids, check_numbers, fill_param, finite, gap_param, ids_json, is_blend_key, json, marquee_param, named_ids,
+    number_or, paint_param, po, point_param, points_param, remnant, replace_leaves, replace_with_pieces, replaced_unit, sb_gaps_too_many, shape_node,
+    switch_or, without_protected_members,
 };
 
 /// Give `n` the fill (`fill`) or stroke `paint`, fitted to the box it paints when it is a current
@@ -244,13 +244,13 @@ pub(super) fn sb_merge(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(C, "points must be a non-empty list of finite [x,y]"));
     }
     let erase = switch_or(p, "erase", false, C)?;
-    check_numbers(p, &["tolerance", "gap"], C)?;
+    check_numbers(p, &["gap"], C)?;
+    let tolerance = crate::cmd::number_in(p, "tolerance", 2.0, (0.0, 1000.0), C)?;
     // Line pieces and edges are only deleted (erase mode), never merged.
-    let piece_tol = erase.then(|| f64_or(p, "tolerance", 2.0).clamp(0.0, 1000.0));
+    let piece_tol = erase.then_some(tolerance);
     // In Merge Mode, Clicking Stroke Splits the Path: a click (one point) on a stroke splits it; a
     // marquee does not.
-    let split_tol = (switch_or(p, "splitStroke", false, C)? && !erase && pts.len() == 1 && marquee.is_none())
-        .then(|| f64_or(p, "tolerance", 2.0).clamp(0.0, 1000.0));
+    let split_tol = (switch_or(p, "splitStroke", false, C)? && !erase && pts.len() == 1 && marquee.is_none()).then_some(tolerance);
     let open_filled_as_closed = switch_or(p, "openFilledAsClosed", true, C)?;
     let swatches = match p.get("pickColorFrom") {
         None | Some(Value::Null) => false,
@@ -403,6 +403,8 @@ fn copy_region(s: &mut Session, p: &Value, c: &str) -> Result<Value> {
     Ok(json!({ "id": id.0, "above": area.above.0 }))
 }
 
+/// The faces that Shape Builder makes of the objects, with their bounds, areas ([`region_area`]) and sources, and
+/// the open paths and edges between them.
 pub(super) fn sb_regions(s: &mut Session, p: &Value) -> Result<Value> {
     let open_filled_as_closed = switch_or(p, "openFilledAsClosed", true, "shapeBuilder.regions")?;
     check_numbers(p, &["gap"], "shapeBuilder.regions")?;
@@ -420,7 +422,7 @@ pub(super) fn sb_regions(s: &mut Session, p: &Value) -> Result<Value> {
         .map(|(r, _, bb)| {
             json!({
                 "bounds": [bb.x0, bb.y0, bb.x1, bb.y1],
-                "area": po::area(&r.path, FillRule::NonZero),
+                "area": region_area(&r.path),
                 "sources": r.sources.iter().filter_map(|&i| id_of(i)).collect::<Vec<_>>(),
             })
         })
@@ -429,4 +431,29 @@ pub(super) fn sb_regions(s: &mut Session, p: &Value) -> Result<Value> {
         list.iter().map(|(l, bb)| json!({ "bounds": [bb.x0, bb.y0, bb.x1, bb.y1], "source": id_of(l.key as usize) })).collect()
     };
     Ok(json!({ "regions": regions, "lines": pieces(&map.lines), "edges": pieces(&map.edges) }))
+}
+
+/// The area of a region's outline for the reply, or `null` when it cannot be measured, as when the outline is
+/// too complex.
+fn region_area(path: &PathData) -> Value {
+    json!(po::try_area(path, FillRule::NonZero).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use craft_geom::shapes::rectangle;
+
+    use super::*;
+
+    #[test]
+    fn the_area_of_a_region_too_complex_to_measure_is_null() {
+        // 1,100 bars across and 1,100 down: 4,840,000 pairs of their edges can cross.
+        let bars = |i: u32| {
+            let at = f64::from(i) * 0.5;
+            [Rect::new(0.0, at, 550.0, at + 0.25), Rect::new(at, 0.0, at + 0.25, 550.0)]
+        };
+        let grid = PathData::new((0..1100).flat_map(bars).flat_map(|bar| rectangle(bar).subpaths).collect());
+        assert_eq!(region_area(&grid), Value::Null);
+        assert_eq!(region_area(&rectangle(Rect::new(0.0, 0.0, 10.0, 20.0))), json!(200.0));
+    }
 }

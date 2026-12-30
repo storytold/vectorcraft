@@ -106,6 +106,43 @@ fn process_art_over_spot_art_blends_on_each_plate() {
     check(&mut s, &[((40, 40), &[("Red Ink", 100)]), ((90, 90), &[("Red Ink", 50), ("Cyan", 50)]), ((140, 140), &[("Cyan", 50)])]);
 }
 
+/// The pieces that an effect cuts a gradient mesh into, under translucent art and over it, print the
+/// same amounts on a flattened plate as on one with live transparency.
+#[test]
+fn flattened_pieces_of_a_mesh_keep_the_inks_they_mix() {
+    use vectorcraft_color::Color;
+    use vectorcraft_doc::live::{GradientMesh, MeshAppearance};
+    for under in [true, false] {
+        let mut s = session();
+        square(&mut s, 40.0, 60.0, json!({"color": {"c": 0, "m": 100, "y": 0, "k": 0}}));
+        run(&mut s, "transparency.set", json!({"opacity": 50}));
+        let doc = std::sync::Arc::make_mut(&mut s.doc_mut().unwrap().doc);
+        let bounds = craft_geom::shapes::rectangle(Rect::new(20.0, 60.0, 180.0, 120.0));
+        let mut mesh = GradientMesh::for_path(&bounds, 1, 1, Color::cmyk(1.0, 0.0, 0.0, 0.0), MeshAppearance::Flat, 0.0).unwrap();
+        for row in 0..=1 {
+            let i = mesh.idx(row, 0);
+            mesh.points[i].set_paint(&Paint::Solid { color: Color::cmyk(0.0, 0.9, 0.8, 0.0), swatch: Some("Red Ink".into()), tint: 1.0 });
+        }
+        let mut node = Node::new(doc.alloc_id(), NodeKind::Mesh(mesh));
+        let params = json!({"offset": 1});
+        node.appearance.effects.push(vectorcraft_doc::Effect { id: "path.offsetPath".into(), params, visible: true });
+        doc.insert(doc.default_layer(), if under { 0 } else { usize::MAX }, node).unwrap();
+
+        let points = [(50, 80), (90, 80), (120, 110), (165, 110)];
+        for ink in INKS {
+            let (flat, v) = plate(&mut s, "flattened pdf", ink, "medium");
+            let live = plate(&mut s, "pdf", ink, "medium").0;
+            let [flat, live] = [flat, live].map(|page| points.map(|at| ink_at(&page, at)));
+            assert!(flat.iter().zip(live).all(|(a, b)| (a - b).abs() <= 4), "under {under}, {ink}: {flat:?}, not {live:?}");
+            if ink == "Red Ink" {
+                let covered = if under { 30..=50 } else { 60..=100 };
+                assert!(covered.contains(&flat[0]) && flat[3] < 25, "under {under}: {flat:?}");
+            }
+            assert!(!v["warnings"].to_string().contains("spot"), "under {under}, {ink}: {}", v["warnings"]);
+        }
+    }
+}
+
 #[test]
 fn a_shadow_leaves_the_object_over_it_in_its_ink() {
     for (fill, ink) in [(red_ink(), "Red Ink"), (black(), "Black")] {

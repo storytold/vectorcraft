@@ -730,9 +730,13 @@ impl<'a> Scene<'a> {
             self.warn(NO_TRUE_COLOR);
         }
         let doc = self.doc;
-        for l in &doc.layers {
-            self.node(l, false);
-        }
+        // DXF clips nothing, so the art of 9-sliced symbols has no clipped cells, also in the art that
+        // live objects and type are written as.
+        vectorcraft_effects::without_slice_clips(|| {
+            for l in &doc.layers {
+                self.node(l, false);
+            }
+        });
         let r = self.o.region;
         let limits = [0.0, 0.0, r.width() * self.k, r.height() * self.k];
         let one = (self.o.scale - 1.0).abs() < 1e-12;
@@ -1021,7 +1025,13 @@ impl<'a> Scene<'a> {
         if let Some(background) = &paint.background {
             self.node(background, false);
         }
-        if clip_shows(self.o.crop.then_some(self.o.region), || vectorcraft_effects::clip_outline(clip_path)) {
+        let mut has_region = false;
+        let outline = || {
+            let outline = vectorcraft_effects::clip_outline(clip_path);
+            has_region = outline.is_some();
+            outline
+        };
+        if clip_shows(self.o.crop.then_some(self.o.region), outline) {
             if let Some(f) = &paint.fill {
                 self.node(f, false);
             }
@@ -1034,8 +1044,8 @@ impl<'a> Scene<'a> {
         } else {
             self.empty_layers(rest);
         }
-        if let Some(s) = &paint.stroke {
-            self.node(s, false);
+        if let Some(s) = clip_path.strokes_over_clip(paint.stroke, || has_region) {
+            self.node(&s, false);
         }
     }
 

@@ -1021,6 +1021,7 @@ fn give_item(a: &AppearanceItem, b: &AppearanceItem, m: &AppearanceItem, n: &mut
                 darkened: _,
                 open: _,
                 part: _,
+                measure_for_marks: _,
             } = m;
             give_fields!(a, b, n: paint, opacity, blend, visible, effects, overprint);
         }
@@ -1035,6 +1036,7 @@ fn give_stroke(a: &StrokeLayer, b: &StrokeLayer, m: &StrokeLayer, n: &mut Stroke
         plate_source: _,
         brush_placement: _,
         measure_in_clip_fill: _,
+        measure_for_marks: _,
         darkened: _,
         paint,
         width,
@@ -1374,6 +1376,7 @@ impl GiveContext<'_> {
         }
         let original = peer.clone();
         let peer_xf = self.transform_in_peer_frame(xf);
+        peer.start_corner_axes(self.before.corner_placement(peer.id), Some((peer_xf, scaling.repeater_extent)));
         if matches!(self.mesh_effect, MeshEffect::Distort(_)) {
             super::xform::warp_affine_node(peer, peer_xf, &|child| !self.protect_child(child, true, true))?;
         } else {
@@ -1450,6 +1453,7 @@ fn give_mesh(a: &Node, b: &Node, placed: &Node, n: &mut Node, ctx: &GiveContext<
     let (NodeKind::Mesh(before), NodeKind::Mesh(after), NodeKind::Mesh(peer)) = (&a.kind, &b.kind, &mut n.kind) else { return Ok(()) };
     if let Some((xf, scaling)) = ctx.recorded_transform(a.id) {
         let peer_xf = ctx.transform_in_peer_frame(xf);
+        n.start_corner_axes(ctx.before.corner_placement(n.id), Some((peer_xf, scaling.repeater_extent)));
         if matches!(ctx.mesh_effect, MeshEffect::Distort(_)) {
             super::xform::transform_for_distort(n, peer_xf, &|_| true)?;
         } else {

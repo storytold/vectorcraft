@@ -583,17 +583,88 @@ fn untranslated_report_checks_import_and_export_warnings() {
                 "and the layers that part doesn't draw come in empty",
             ),
         ),
+        ("engine", "{n} text object doesn't fit its frame: the text past the end of the frame doesn't print (id {list})"),
+        ("engine", "{n} text objects don't fit their frames: the text past the end of each frame doesn't print (ids {list} and {more} more)"),
+        (
+            "engine",
+            "{n} text objects don't fit their frames: the text past the end of each frame isn't drawn in the export (ids {list} and {more} more)",
+        ),
+        (
+            "engine",
+            concat!(
+                "{n} text objects run over the edges of their artboards: ",
+                "the parts past the edges aren't drawn in the export (ids {list} and {more} more)",
+            ),
+        ),
+        ("eps-read", "hidden layers have art this can't read ({kinds}), left out of them"),
+        ("engine", "in the files of artboards {names} and {n} more: {text}"),
+        ("engine", "{total} font(s) could not be loaded and were left out: {names} and {n} more"),
+        ("engine", "blend modes were lost in the PSD layers: art in {what}; {n} more no longer blends with the layers below it"),
+        ("eps-read", "hidden layers have art this can't read ({kinds}, {n} more), left out of them"),
+        ("eps-read", "art VectorCraft can't read from the file yet is left out ({kinds}, {n} more)"),
+        ("eps-read", "symbols with type that wasn't made from the file's text document are left out ({names}, {n} more)"),
         ("import", "{n} adjustment layers were not applied"),
         ("import", "the profile the file embeds can't be used for its CMYK colors ({why}), so they show as those of a file without one"),
         ("import", "the profile the file embeds can't be used for its {colors} colors ({why}), so they show as those of a file without one"),
         ("metafile", "character spacing was not applied"),
+        (
+            "pdf",
+            concat!(
+                "the file paints some layers in turns: where their art overlaps, it may be stacked in another order than in the file. ",
+                "The layers are {names} and {n} more",
+            ),
+        ),
+        ("pdf", "there is no ink named {names} to print (inks: {inks})"),
+        ("pdf", "there is no ink named {names} and {n} more to print (inks: {inks})"),
+        ("pdf", "there is no ink named {names} to print (inks: {inks} and others)"),
+        ("pdf", "there is no ink named {names} and {n} more to print (inks: {inks} and others)"),
+        ("pdf", "{names} print as process inks already: only spot inks convert to process"),
+        ("svg", "images linked from filters are embedded in the document: {names}"),
+        ("svg", "images linked from filters are embedded in the document: {names} and {n} more"),
         ("svg", "colors that can't be read were left out: {named}"),
         ("svg", "colors that can't be read were left out: {named} and others"),
+        ("svg", "a stroke scaled more in one direction than in the other came in with one width, the mean of the two: {names}"),
+        ("svg", "{n} strokes scaled more in one direction than in the other came in with one width each, the mean of the two: {names}"),
+        ("svg", "CSS variables without a usable value were left out: {names}"),
+        ("svg", "CSS variables without a usable value were left out: {names} and others"),
+        ("svg", "CSS variables set on or around a <use> don't change what it shows: {names}"),
+        ("svg", "CSS variables set on or around a <use> don't change what it shows: {names} and others"),
         ("text-import", "the Word document's drawn shapes were left out"),
     ];
     for (krate, warning) in listed {
         assert!(warning_literals_in(&[krate]).contains(warning), "{krate}: {warning}");
         assert!(reported.contains(warning), "the report skips {krate}: {warning}");
+    }
+}
+
+/// The errors of commands that shorten a list of names are in the report with a count of the rest.
+#[test]
+fn untranslated_report_lists_errors_that_shorten_a_list() {
+    let reported = reported_messages();
+    for part in [
+        "give `entry` ({total} total): {names} and {n} more",
+        "reading it left things out ({what}; {n} more): writing over it",
+        "reading it left things out ({what}; {n} more): sending the job there",
+    ] {
+        assert!(reported.iter().any(|m| m.contains(part)), "{part}");
+    }
+}
+
+/// A `@msgplural` row takes only a number for `{n}`, so a name that holds the text before the count stays whole.
+#[test]
+fn a_counted_row_keeps_names_whole_that_look_like_the_end_of_the_list() {
+    let row = |start: &str, end: &str| format!("@msgplural\t{start}{end}|{start}{end}");
+    let rows = [
+        row("files are embedded: {names}", " and {n} more") + "\tDateien eingebettet: {names} + {n}|Dateien eingebettet: {names} + {n}",
+        row("art is left out ({names}", ", {n} more)") + "\tOhne: {names} + {n}|Ohne: {names} + {n}",
+    ];
+    let (catalog, _) = I18n::from_owned([("de".to_string(), String::new(), rows.join("\n"))], &["de"]);
+    let de = catalog.from_code("de").expect("German offered in the fixture");
+    for (english, shown) in [
+        ("files are embedded: Arts and Crafts.png, b.png and 2 more", "Dateien eingebettet: Arts and Crafts.png, b.png + 2"),
+        ("art is left out (a, b, c, 2 more)", "Ohne: a, b, c + 2"),
+    ] {
+        assert_eq!(catalog.message(de, english), shown);
     }
 }
 

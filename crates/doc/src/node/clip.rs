@@ -8,9 +8,9 @@ use std::collections::HashSet;
 /// live above this crate (`craft-pathops`), so callers supply it.
 pub type Uniter<'a> = &'a dyn Fn(&[(BezPath, FillRule)]) -> BezPath;
 
-/// Intersects filled regions (each under its own fill rule) into one path filled non-zero: what
-/// all of them cover. Booleans live above this crate (`craft-pathops`), so callers supply it.
-pub type Intersector<'a> = &'a dyn Fn(&[(BezPath, FillRule)]) -> BezPath;
+/// Intersects filled regions and returns the resulting path and its fill rule. Booleans live
+/// above this crate (`craft-pathops`), so callers supply it.
+pub type Intersector<'a> = &'a dyn Fn(&[(BezPath, FillRule)]) -> (BezPath, FillRule);
 
 /// What the region of a clipping path takes from the crates above this one
 /// ([`Node::clip_outline_with`]).
@@ -386,8 +386,8 @@ impl Node {
     /// by the renderer and the SVG and PDF writers so every output clips alike. One shape keeps its
     /// own rule; several are united by `unite` (filled non-zero). A group that clips by its
     /// members' overlap ([`Self::clip_parts`]) has each member's shapes united that way, and the
-    /// members' regions intersected by `intersect` (filled non-zero). `None` when there is nothing
-    /// to clip by, members that do not overlap included: the clipped art is then hidden.
+    /// members' regions intersected by `intersect` under the rule it returns. `None` when there is
+    /// nothing to clip by, including disjoint members. The clipped art is then hidden.
     pub fn clip_outline(&self, text: Outliner, unite: Uniter, intersect: Intersector) -> Option<(BezPath, FillRule)> {
         self.clip_outline_with(ClipHooks { text, ..Default::default() }, unite, intersect)
     }
@@ -411,8 +411,8 @@ impl Node {
         if regions.is_empty() {
             return None;
         }
-        let overlap = intersect(&regions);
-        (!overlap.elements().is_empty()).then_some((overlap, FillRule::NonZero))
+        let (overlap, rule) = intersect(&regions);
+        (!overlap.elements().is_empty()).then_some((overlap, rule))
     }
 
     /// What this object paints as the clipping path of a clip group, shared by the renderer and
@@ -433,8 +433,8 @@ impl Node {
     /// The parts of type leave out a Pathfinder effect that would combine their letters
     /// ([`Self::combines_letters`]). A stroke of no weight paints when an effect of its own creates
     /// pixels without painted input ([`crate::AppearanceItem::paints_without_input`]). Visible Crop
-    /// Marks of a path, compound path or type draw over the clipped art too: with its strokes, or
-    /// alone when none paints.
+    /// Marks of a path, compound path, type or group of pieces draw over the clipped art too: with its
+    /// strokes, or alone when none paints. Those of a group go around all its pieces.
     pub fn clip_paint(&self) -> ClipPaint {
         self.clip_paint_on(false)
     }
@@ -444,14 +444,12 @@ impl Node {
     /// ([`crate::PatternDef::stand_in_paint`]).
     pub(crate) fn clip_paint_on(&self, plate: bool) -> ClipPaint {
         if matches!(self.kind, NodeKind::Group { clip: false, .. }) && self.extras().clip_pieces {
-            let as_art = |mut n: Node| {
-                n.extras_mut().clip_pieces = false;
-                n.extras_mut().wrap = None;
-                n
-            };
-            let stroke = if self.clip_part_paints(false, plate) { pieces_of(self, false, plate) } else { marks_of(self, plate) }.map(as_art);
-            let fill = self.clip_part_paints(true, plate).then(|| pieces_of(self, true, plate)).flatten().map(as_art);
-            let background = backgrounds_of(self, plate).map(as_art).map(|mut n| {
+            let whole = self.with_whole_pieces();
+            let pieces = whole.as_ref().unwrap_or(self);
+            let strokes = self.clip_part_paints(false, plate);
+            let stroke = if strokes { pieces_of(pieces, false, plate, false) } else { marks_of(pieces, false, false) }.map(pieces_as_art);
+            let fill = self.clip_part_paints(true, plate).then(|| pieces_of(pieces, true, plate, false)).flatten().map(pieces_as_art);
+            let background = backgrounds_of(pieces, plate).map(pieces_as_art).map(|mut n| {
                 if fill.is_some() || stroke.is_some() {
                     n.name = None;
                     n.extras_mut().attrs = None;
@@ -482,11 +480,13 @@ impl Node {
                 }
                 if fill {
                     remove_visible_crop_marks(&mut n);
+                } else if self.appearance.has_crop_marks() {
+                    keep_measured_fills(&mut n, self, false);
                 }
                 n
             })
         };
-        let (fill, stroke) = (part(true), part(false).or_else(|| self.clip_marks(as_art)));
+        let (fill, stroke) = (part(true), part(false).or_else(|| self.clip_marks(as_art, false)));
         let draws = |n: &Node| {
             n.appearance.has_crop_marks()
                 || effects_leave_pixels(&n.appearance.effects, true)
@@ -496,6 +496,10 @@ impl Node {
             if !self.effects_on_pieces().is_empty() {
                 let mut outer = Node::group(self.id, vec![std::sync::Arc::new(frame)]);
                 outer.take_effects_on_pieces(self);
+                // The type's own Crop Marks draw once, over the clipped art.
+                if stroke.as_ref().is_some_and(|s| s.appearance.has_crop_marks()) {
+                    remove_visible_crop_marks(&mut outer);
+                }
                 frame = outer;
             }
             frame.visible = self.visible;
@@ -520,34 +524,124 @@ impl Node {
     /// The `stroke` part of [`Self::clip_paint`] of a path, compound path or type with visible Crop
     /// Marks and no stroke that paints: an object that draws only the marks, where an object that does
     /// not clip has them. It keeps the effects that change the shape of this one, as marks listed after
-    /// a Transform effect that makes copies go around the copies. Type uses its visual box, including
-    /// the reach of its type path's paint. With `as_art`, it is ordinary art without the mark of a
-    /// clipping path. `None` for an object without visible Crop Marks, and for type without a box or
-    /// where the shapes of the art are taken ([`crate::marks::MarkedFramesLeftOut`]).
-    fn clip_marks(&self, as_art: bool) -> Option<Node> {
-        if !self.appearance.has_crop_marks() {
+    /// a Transform effect that makes copies go around the copies. The strokes that paint of a path or
+    /// compound path, which [`Self::clip_crop_marks`] leaves out, stay as hidden strokes that count in
+    /// its visual bounds ([`crate::StrokeLayer::measure_for_marks`]), and its fills stay hidden when a
+    /// fill or stroke has an effect of its own that changes its shape, or beside strokes when a contour
+    /// fill reaches past the object. A stroked object in perspective uses its visual box, and so does
+    /// type, including the reach of its type path's paint. With `as_art`, it is ordinary art without the mark of a
+    /// clipping path. With `boxed`, for the marks of a group around this object to go around, it is there
+    /// without visible Crop Marks too, and of an image or another object that clips by its frame or its
+    /// art, the visual box. `None` for a guide or symbol instance, which clip nothing, for another object
+    /// without visible Crop Marks, and for type without a box or where the shapes of the art are taken
+    /// ([`crate::marks::MarkedFramesLeftOut`]).
+    fn clip_marks(&self, as_art: bool, boxed: bool) -> Option<Node> {
+        let shape = matches!(self.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
+        let is_type = matches!(self.kind, NodeKind::Text(_));
+        let marked = (shape || is_type) && self.appearance.has_crop_marks();
+        if !self.can_clip() || !(boxed || marked) {
             return None;
         }
         let mut n = self.only_strokes();
-        if matches!(self.kind, NodeKind::Text(_)) {
-            if crate::marks::MarkedFramesLeftOut::on() {
+        let stroked = shape && self.strokes_as_clip();
+        if shape && (!stroked || self.extras().perspective.is_none()) {
+            if stroked {
+                hide_measured_strokes(&mut n.appearance);
+            }
+            keep_measured_fills(&mut n, self, stroked);
+        } else {
+            if is_type && crate::marks::MarkedFramesLeftOut::on() {
                 return None;
+            }
+            if matches!(&self.kind, NodeKind::Text(t) if t.runs.iter().any(|r| r.inline.is_some())) {
+                n.extras_mut().marks_around = Some(std::sync::Arc::new(self.clone()));
             }
             let frame = shapes::rectangle(self.visual_bounds()?);
             n.kind = Node::path(self.id, frame, Appearance::default()).kind;
             n.appearance.items.clear();
             n.appearance.contents_index = None;
+            // The fills and strokes of the groups around an image do not paint it.
+            if matches!(self.kind, NodeKind::Image(_)) {
+                n.extras_mut().operand_instance = true;
+            }
             // The box has the perspective already.
             if n.extras().perspective.is_some() {
                 n.extras_mut().perspective = None;
             }
         }
-        n.appearance.effects.retain(|e| e.id == crate::marks::CROP_MARKS || reshapes_path(&e.id));
+        keep_marks_and_shape(&mut n);
         n.set_clipping_path(self.is_clipping_path() && !as_art);
         if n.extras().wrap.is_some() {
             n.extras_mut().wrap = None;
         }
         Some(n)
+    }
+
+    /// The visible Crop Marks that [`Self::clip_paint`] draws over the clipped art, without the strokes
+    /// there: all that a group of a clipping path's pieces draws over the art when it has no region to
+    /// clip to. They go around what the strokes paint too. `None` when there are none.
+    pub fn clip_crop_marks(&self) -> Option<Node> {
+        if matches!(self.kind, NodeKind::Group { .. }) {
+            if !self.extras().clip_pieces {
+                return None;
+            }
+            let whole = self.with_whole_pieces();
+            return marks_of(whole.as_ref().unwrap_or(self), false, true).map(pieces_as_art);
+        }
+        self.clip_marks(false, false)
+    }
+
+    /// This group of a clipping path's pieces, in which each group with a visible effect that changes its
+    /// shape keeps a copy of itself with all its pieces ([`crate::NodeExtras::measured_as`]). The
+    /// effect then has the same reference box for the region, the fills and the strokes of the pieces.
+    /// The copy leaves out guides and symbol instances because they clip nothing. Trap preserves the
+    /// member shapes. Other visible Pathfinder effects and compound shapes combine the pieces of each
+    /// part first, so those groups keep no copy. Returns `None` when every group that needs a copy
+    /// already has one or no group needs one.
+    pub fn with_whole_pieces(&self) -> Option<Node> {
+        fn needs(n: &Node) -> bool {
+            let effects = &n.appearance.effects;
+            n.extras().measured_as.is_none()
+                && effects.iter().any(|e| e.visible && reshapes_path(&e.id))
+                && !effects.iter().any(|e| e.visible && e.id.starts_with("pathfinder.") && e.id != "pathfinder.trap")
+                && !n.is_compound_shape()
+        }
+        fn holds(n: &Node) -> bool {
+            matches!(&n.kind, NodeKind::Group { children, clip: false } if needs(n) || children.iter().any(|c| holds(c)))
+        }
+        fn keep_whole(n: &mut Node) {
+            let whole = needs(n).then(|| {
+                let mut whole = pieces_as_art(n.clone());
+                leave_out_unclipping(&mut whole);
+                Arc::new(whole)
+            });
+            for c in n.children_mut().into_iter().flatten().filter(|c| holds(c)) {
+                keep_whole(Arc::make_mut(c));
+            }
+            if whole.is_some() {
+                n.extras_mut().measured_as = whole;
+            }
+        }
+        holds(self).then(|| {
+            let mut n = self.clone();
+            keep_whole(&mut n);
+            n
+        })
+    }
+
+    /// Whether this object, as a clipping path or a piece of one, can clip: guides and symbol instances do
+    /// not.
+    fn can_clip(&self) -> bool {
+        !matches!(self.kind, NodeKind::Path { guide: true, .. } | NodeKind::RulerGuide { .. } | NodeKind::SymbolInstance { .. })
+    }
+
+    /// What this clipping path draws over the clipped art, of `strokes`, the [`ClipPaint::stroke`] of its
+    /// paint. `has_region` tells whether it has a region to clip to and is called only for a group of a
+    /// clipping path's pieces with strokes: without a region, such a group draws its Crop Marks alone
+    /// ([`Self::clip_crop_marks`]).
+    pub fn strokes_over_clip(&self, strokes: Option<Node>, has_region: impl FnOnce() -> bool) -> Option<Node> {
+        let pieces = matches!(self.kind, NodeKind::Group { .. });
+        if strokes.is_some() && pieces && !has_region() { self.clip_crop_marks() } else { strokes }
     }
 
     /// Whether this object paints a fill or a stroke as the clipping path of a clip group: whether
@@ -694,10 +788,10 @@ fn transforms_paint(effects: &[crate::Effect]) -> bool {
     effects.iter().any(|e| e.visible && e.id == "distort.transform" && ["patterns", "strokes"].iter().any(|k| e.params.get(k).is_some_and(on)))
 }
 
-/// Is `id` that of an effect that changes the shape of an object without a stroke, and does not paint?
+/// Is `id` that of an effect, built in or of a plug-in, that changes the shape of an object and does not
+/// paint?
 fn reshapes_path(id: &str) -> bool {
-    let shapes = ["addon.path.", "convertToShape.", "distort.", "path.", "warp."];
-    id == "stylize.roundCorners" || (id != "path.outlineStroke" && shapes.iter().any(|prefix| id.starts_with(prefix)))
+    crate::overprint::reshapes_only(id) || crate::hit::plugin_reshapes(id)
 }
 
 /// Is `n` type, or a plain group that holds some at any depth?
@@ -706,6 +800,26 @@ fn holds_type(n: &Node) -> bool {
         NodeKind::Text(_) => true,
         NodeKind::Group { children, clip: false } => children.iter().any(|c| holds_type(c)),
         _ => false,
+    }
+}
+
+/// Part `n` of a group of a clipping path's pieces as an ordinary group, without the text wrap options.
+fn pieces_as_art(mut n: Node) -> Node {
+    n.extras_mut().clip_pieces = false;
+    n.extras_mut().wrap = None;
+    n
+}
+
+/// Remove the members of the plain group `n`, at any depth of its plain groups, that clip nothing
+/// ([`Node::can_clip`]).
+fn leave_out_unclipping(n: &mut Node) {
+    fn holds(n: &Node) -> bool {
+        matches!(&n.kind, NodeKind::Group { children, clip: false } if children.iter().any(|c| !c.can_clip() || holds(c)))
+    }
+    let NodeKind::Group { children, clip: false } = &mut n.kind else { return };
+    children.retain(|c| c.can_clip());
+    for c in children.iter_mut().filter(|c| holds(c)) {
+        leave_out_unclipping(Arc::make_mut(c));
     }
 }
 
@@ -734,30 +848,221 @@ fn with_members(n: &Node, kept: Vec<Arc<Node>>) -> Option<Node> {
 }
 
 /// `n`, a group of a clipping path's pieces or one of them, keeping only what the type in it paints
-/// behind the glyph clip ([`ClipPaint::background`]); `None` when it holds no shown type that does.
+/// behind the glyph clip ([`ClipPaint::background`]); `None` when it holds no shown type that does. The
+/// visible Crop Marks of a group are not here but over the clipped art ([`marks_of`]).
 fn backgrounds_of(n: &Node, plate: bool) -> Option<Node> {
     match &n.kind {
         _ if !n.visible => None,
         NodeKind::Text(_) => n.clip_paint_on(plate).background,
         NodeKind::Group { children, clip: false } => {
-            with_members(n, children.iter().filter_map(|c| backgrounds_of(c, plate).map(Arc::new)).collect())
+            let mut group = with_members(n, children.iter().filter_map(|c| backgrounds_of(c, plate).map(Arc::new)).collect())?;
+            remove_visible_crop_marks(&mut group);
+            Some(group)
         }
         _ => None,
     }
 }
 
-/// Keep only the visible Crop Marks of the pieces of `n` when no stroke paints.
-fn marks_of(n: &Node, plate: bool) -> Option<Node> {
-    match &n.kind {
-        _ if !n.visible => None,
-        NodeKind::Group { children, clip: false } => {
-            let mut group = with_members(n, children.iter().filter_map(|c| marks_of(c, plate).map(Arc::new)).collect())?;
-            remove_visible_crop_marks(&mut group);
-            Some(group)
+/// `n`, a group of a clipping path's pieces or one of them, with only its visible Crop Marks and the
+/// effects that change its shape ([`Node::clip_marks`]). The marks of a group go around all its shown
+/// pieces, so with them, or `boxed` for those of a group around `n`, it holds the pieces without marks
+/// too, unpainted. A group in which only pieces have marks keeps its other effects on them, but for
+/// those that paint without painted input, unless `alone` is set. The group's fills and strokes, which
+/// would paint the shapes of the pieces, are left out, or hidden where marks go around them
+/// ([`leave_measured_paint`]).
+fn marks_of(n: &Node, boxed: bool, alone: bool) -> Option<Node> {
+    if !n.visible {
+        return None;
+    }
+    let NodeKind::Group { children, clip: false } = &n.kind else { return n.clip_marks(false, boxed) };
+    let boxed = boxed || n.appearance.has_crop_marks();
+    let mut group = with_members(n, children.iter().filter_map(|c| marks_of(c, boxed, alone).map(Arc::new)).collect())?;
+    leave_measured_paint(&mut group.appearance, boxed);
+    if boxed || alone {
+        keep_marks_and_shape(&mut group);
+    } else {
+        group.appearance.effects.retain(|e| !effects_leave_pixels(std::slice::from_ref(e), true));
+    }
+    Some(group)
+}
+
+/// Whether a shown piece of `n`, a group of a clipping path's pieces or one of them, paints in the
+/// stroke pass.
+fn shown_strokes_paint(n: &Node, plate: bool) -> bool {
+    n.visible
+        && match &n.kind {
+            NodeKind::Group { children, clip: false } => children.iter().any(|c| shown_strokes_paint(c, plate)),
+            _ => pieces_paint(n, false, plate),
         }
-        NodeKind::Text(_) if is_marked_piece(n) => n.clip_paint_on(plate).stroke,
-        _ if is_marked_piece(n) => n.clip_marks(false),
+}
+
+/// Whether `n`, a member of a group of a clipping path's pieces, is or holds a shown piece or group
+/// that is in the stroke pass for its visible Crop Marks alone.
+fn holds_marks_alone(n: &Node, plate: bool) -> bool {
+    n.visible
+        && match &n.kind {
+            NodeKind::Group { children, clip: false } => {
+                n.appearance.has_crop_marks() && !shown_strokes_paint(n, plate) || children.iter().any(|c| holds_marks_alone(c, plate))
+            }
+            _ => is_marked_piece(n) && !pieces_paint(n, false, plate),
+        }
+}
+
+/// Hide the strokes of `look` that paint, with only those of their own effects that change their shape,
+/// for Crop Marks to go around ([`crate::StrokeLayer::measure_for_marks`]). Its other fills and strokes
+/// are removed.
+fn hide_measured_strokes(look: &mut Appearance) {
+    use crate::appearance::AppearanceItem;
+    look.contents_index = None;
+    look.items.retain_mut(|item| match item {
+        AppearanceItem::Stroke(s) if (s.visible || s.measure_for_marks) && !s.paint.is_none() => {
+            s.visible = false;
+            s.measure_for_marks = true;
+            // Warps and Twists that use stroke bounds measure it too.
+            s.measure_in_clip_fill = true;
+            s.plate_source = None;
+            s.effects.retain(|e| reshapes_path(&e.id));
+            true
+        }
+        _ => false,
+    });
+}
+
+/// The fills of `look` that paint, hidden for Crop Marks to go around
+/// ([`crate::FillLayer::measure_for_marks`]), with only those of their own effects that change their
+/// shape. None unless a fill or stroke that paints has such an effect or, with `contour`, a contour fill
+/// reaches past the object: all others paint along the shape of the object itself.
+fn measured_fills(look: &Appearance, contour: bool) -> Vec<crate::appearance::AppearanceItem> {
+    use crate::appearance::AppearanceItem;
+    let paints = |item: &AppearanceItem| (item.visible() || item.measure_for_marks()) && !item.paint().is_none();
+    let reshaped = |item: &AppearanceItem| item.effects().iter().any(|e| e.visible && reshapes_path(&e.id));
+    if !(contour && look.fill_outset() > 0.0) && !look.items.iter().any(|item| paints(item) && reshaped(item)) {
+        return vec![];
+    }
+    let measured = |item: &AppearanceItem| match item {
+        AppearanceItem::Fill(f) if paints(item) => {
+            let mut fill = f.clone();
+            fill.visible = false;
+            fill.measure_for_marks = true;
+            fill.plate_source = None;
+            fill.effects.retain(|e| reshapes_path(&e.id));
+            Some(AppearanceItem::Fill(fill))
+        }
         _ => None,
+    };
+    look.items.iter().filter_map(measured).collect()
+}
+
+/// Put the [`measured_fills`] of `source` in `n`, a copy of it without its fills.
+fn keep_measured_fills(n: &mut Node, source: &Node, contour: bool) {
+    let fills = measured_fills(&source.appearance, contour);
+    if !fills.is_empty() {
+        n.appearance.items.extend(fills);
+    }
+}
+
+/// Take the fills and strokes of a group off its appearance `look`. When Crop Marks go around the group
+/// (`boxed`), its strokes that paint and its [`measured_fills`] stay in it, hidden.
+fn leave_measured_paint(look: &mut Appearance, boxed: bool) {
+    let fills = if boxed { measured_fills(look, false) } else { vec![] };
+    if boxed {
+        hide_measured_strokes(look);
+    } else {
+        look.items.clear();
+        look.contents_index = None;
+    }
+    look.items.extend(fills);
+}
+
+/// Leave object `n` only its Crop Marks and the effects that change its shape.
+fn keep_marks_and_shape(n: &mut Node) {
+    n.appearance.effects.retain(|e| e.id == crate::marks::CROP_MARKS || reshapes_path(&e.id));
+}
+
+/// Apply the group's fills and strokes only to members that paint in the stroke pass. The outer
+/// group keeps the effects and transparency and includes the unpainted members for Crop Marks.
+/// Split nested plain groups into painted members and boxes. A nested group stays whole when it
+/// has visible Crop Marks of its own or a visible effect that changes its shape, so its marks and
+/// bounds-relative effects use the bounds of all its members. When marks go around the group
+/// (`boxed`), its paint is hidden on the boxes ([`leave_measured_paint`]), so that the marks go around
+/// what it would paint there.
+fn keep_paint_inside_marks(group: &mut Node, plate: bool, boxed: bool) {
+    let NodeKind::Group { children, .. } = &mut group.kind else { return };
+    if group.appearance.items.is_empty() {
+        return;
+    }
+    let items = std::mem::take(&mut group.appearance.items);
+    let contents_index = group.appearance.contents_index.take();
+    let mut measured = Appearance { items: items.clone(), ..Appearance::default() };
+    leave_measured_paint(&mut measured, boxed);
+    let mut painted = vec![];
+    let mut boxes = vec![];
+    for child in std::mem::take(children) {
+        split_marks_member(child, (plate, boxed), &mut painted, &mut boxes);
+    }
+    if !boxes.is_empty() && !measured.items.is_empty() {
+        let mut around = Node::group(group.id, boxes);
+        around.appearance = measured.into();
+        boxes = vec![Arc::new(around)];
+    }
+    *children = boxes;
+    if !painted.is_empty() {
+        let mut inner = Node::group(group.id, painted);
+        inner.appearance.items = items;
+        inner.appearance.contents_index = contents_index;
+        children.insert(0, Arc::new(inner));
+    }
+}
+
+/// Put member `n` of a group with Crop Marks in `painted` when it paints in the stroke pass and in
+/// `boxes` when it is there for the marks. Split a nested plain group between the two unless it
+/// has visible Crop Marks of its own or a visible effect that changes its shape. `plate` and `boxed`
+/// are those of [`keep_paint_inside_marks`].
+fn split_marks_member(n: Arc<Node>, (plate, boxed): (bool, bool), painted: &mut Vec<Arc<Node>>, boxes: &mut Vec<Arc<Node>>) {
+    if let NodeKind::Group { children, clip: false } = &n.kind
+        && !n.appearance.has_crop_marks()
+        && !n.appearance.effects.iter().any(|e| reshapes_path(&e.id) && e.visible)
+    {
+        let mut painted_members = vec![];
+        let mut box_members = vec![];
+        for child in children {
+            split_marks_member(Arc::clone(child), (plate, boxed), &mut painted_members, &mut box_members);
+        }
+        if let Some(group) = with_members(&n, painted_members) {
+            painted.push(Arc::new(group));
+        }
+        if let Some(mut group) = with_members(&n, box_members) {
+            leave_measured_paint(&mut group.appearance, boxed);
+            keep_marks_and_shape(&mut group);
+            boxes.push(Arc::new(group));
+        }
+    } else if pieces_paint(&n, false, plate) {
+        let mut n = n;
+        if matches!(n.kind, NodeKind::Group { .. }) {
+            keep_group_paint_off_boxes(Arc::make_mut(&mut n), plate);
+        }
+        painted.push(n);
+    } else {
+        boxes.push(n);
+    }
+}
+
+/// Mark the members of group `n`, at any depth, that do not paint in the stroke pass and are there for
+/// Crop Marks, so that the fills and strokes of the groups around them do not paint them
+/// ([`crate::NodeExtras::operand_instance`]). The marks go around that paint along them
+/// ([`crate::NodeExtras::measured_piece`]), but for the frames of images, which it leaves out.
+fn keep_group_paint_off_boxes(n: &mut Node, plate: bool) {
+    let NodeKind::Group { children, clip: false } = &mut n.kind else { return };
+    for c in children {
+        if !pieces_paint(c, false, plate) {
+            if !c.extras().operand_instance {
+                let mut extras = Arc::make_mut(c).extras_mut();
+                extras.operand_instance = true;
+                extras.measured_piece = true;
+            }
+        } else if matches!(c.kind, NodeKind::Group { .. }) {
+            keep_group_paint_off_boxes(Arc::make_mut(c), plate);
+        }
     }
 }
 
@@ -765,23 +1070,34 @@ fn marks_of(n: &Node, plate: bool) -> Option<Node> {
 /// (`fill`) or of its strokes, at every depth of the groups an effect put them in; `None` when it
 /// holds none. Type keeps its own fills or strokes ([`Node::clip_paint_on`] with `plate`). A hidden
 /// stroke beside a fill, whose width an effect around the pieces takes, makes no piece of a stroke. A
-/// piece without a stroke that paints gives its visible Crop Marks ([`Node::clip_marks`]). A
-/// member that draws in the opposite pass keeps only the rows for this pass.
-fn pieces_of(n: &Node, fill: bool, plate: bool) -> Option<Node> {
+/// piece without a stroke that paints gives its visible Crop Marks ([`Node::clip_marks`]). The visible
+/// Crop Marks of a group are with the strokes alone. When `boxed` is set for its members, hidden
+/// members are left out and shown members without a stroke that paints supply unpainted bounds.
+/// The group's fills and strokes apply only to the painting members. A member that draws in the
+/// opposite pass keeps only the rows for this pass.
+fn pieces_of(n: &Node, fill: bool, plate: bool, boxed: bool) -> Option<Node> {
     use crate::appearance::AppearanceItem;
+    if !fill && boxed && !n.visible {
+        return None;
+    }
+    let boxed = boxed && n.visible;
     match &n.kind {
         NodeKind::Group { children, clip: false } => {
-            return with_members(n, children.iter().filter_map(|c| pieces_of(c, fill, plate).map(Arc::new)).collect());
+            return group_pieces_of(n, children, (fill, plate, boxed || n.visible && n.appearance.has_crop_marks()));
         }
         NodeKind::Text(_) => {
             let own = n.clip_paint_on(plate);
-            return if fill { own.fill } else { own.stroke };
+            return if fill { own.fill } else { own.stroke.or_else(|| n.clip_marks(false, boxed)) };
         }
         _ => {}
     }
     let items = &n.appearance.items;
-    if !fill && is_marked_piece(n) && !items.iter().any(|i| item_paints(false, i, plate)) {
-        return n.clip_marks(false);
+    if !fill
+        && (boxed || is_marked_piece(n))
+        && !items.iter().any(|i| item_paints(false, i, plate))
+        && let Some(marks) = n.clip_marks(false, boxed)
+    {
+        return Some(marks);
     }
     let filled = items.iter().any(AppearanceItem::is_fill);
     let held = |i: &AppearanceItem| match i {
@@ -801,10 +1117,33 @@ fn pieces_of(n: &Node, fill: bool, plate: bool) -> Option<Node> {
         (true, true) => n.only_fills(),
         (true, false) => n.only_strokes(),
     };
+    // The marks of the piece and those of a group around it go around its fill too.
     if fill && is_marked_piece(n) {
         remove_visible_crop_marks(&mut piece);
+    } else if !fill && opposite_draws && (boxed || is_marked_piece(n)) {
+        keep_measured_fills(&mut piece, n, false);
     }
     Some(piece)
+}
+
+/// [`pieces_of`] of group `n` with `children`, for its `fill`, `plate` and `boxed`. In the stroke pass, a
+/// group in which no shown piece paints is there for Crop Marks alone ([`marks_of`]), without the effects
+/// that would paint over the clipped art, and the group's own fills and strokes leave out the members
+/// that are there for marks.
+fn group_pieces_of(n: &Node, children: &[Arc<Node>], (fill, plate, boxed): (bool, bool, bool)) -> Option<Node> {
+    if !fill && n.visible && !shown_strokes_paint(n, plate) {
+        let marks = marks_of(n, boxed, false);
+        if boxed || marks.is_some() {
+            return marks;
+        }
+    }
+    let mut group = with_members(n, children.iter().filter_map(|c| pieces_of(c, fill, plate, boxed).map(Arc::new)).collect())?;
+    if fill {
+        remove_visible_crop_marks(&mut group);
+    } else if boxed || !n.appearance.items.is_empty() && children.iter().any(|c| holds_marks_alone(c, plate)) {
+        keep_paint_inside_marks(&mut group, plate, boxed);
+    }
+    Some(group)
 }
 
 /// What a clipping path paints ([`Node::clip_paint`]).
@@ -815,7 +1154,8 @@ pub struct ClipPaint {
     /// The clipping path with only its fills, and hidden strokes where an Outline Stroke effect
     /// takes its settings from them: painted behind the clipped art (inside the clip).
     pub fill: Option<Node>,
-    /// The clipping path with only its strokes: painted over the clipped art, not clipped.
+    /// The clipping path with only its strokes, and hidden fills where Crop Marks go around them:
+    /// painted over the clipped art, not clipped.
     pub stroke: Option<Node>,
 }
 

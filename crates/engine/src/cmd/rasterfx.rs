@@ -22,7 +22,7 @@
 
 use std::borrow::Cow;
 use std::cell::OnceCell;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Weak};
 
 use craft_geom::{Affine, FillRule, PathData, Rect};
@@ -50,12 +50,17 @@ mod members;
 mod placed_rasters;
 mod report;
 mod shadow_cache;
+mod sized;
 #[cfg(test)]
 mod spots_tests;
 pub(super) use lost::{LostImages, any_undecodable};
 pub(crate) use members::members_lose_blend;
 use report::FlattenReport;
+#[cfg(test)]
+pub(crate) use report::UNSIZED_SYMBOLS;
 use shadow_cache::ShadowCache;
+#[cfg(test)]
+pub(crate) use sized::ROOM as SIZED_ROOM;
 pub(super) use vectorcraft_flatten::inks::InkPixels;
 use vectorcraft_flatten::{inks, spots};
 
@@ -376,6 +381,18 @@ pub(crate) fn note_left_out(before: LeftOut, warnings: &mut Vec<String>) {
     warnings.extend(left_out.into_iter().map(str::to_owned));
 }
 
+/// The warning for bounds measured with clipping paths open: for artboards fitted to art, and for the page
+/// or the crop of an export.
+pub const OPENED_CLIP_FIT: &str = "Artwork bounds were approximated with clipping paths open because their copies exceeded the object limit";
+
+/// What `measure` returns, with [`OPENED_CLIP_FIT`] when it measured art with clipping paths open
+/// ([`vectorcraft_render::encode::opened_for_size`]).
+pub(crate) fn with_opened_clip_warning<R>(measure: impl FnOnce() -> R) -> (R, Option<&'static str>) {
+    let before = vectorcraft_render::encode::opened_sizes();
+    let measured = measure();
+    (measured, (vectorcraft_render::encode::opened_sizes() != before).then_some(OPENED_CLIP_FIT))
+}
+
 /// What `draw` returns, with the notes a raster export gives for the pixels it draws on this thread,
 /// in a PNG export's order: an image that couldn't be decoded ([`undecoded_warning`]), then a
 /// Rasterize image made at the surrounding drawing's resolution, then contour gradients drawn with
@@ -429,6 +446,7 @@ pub fn with_png_export_warnings<R>(
 ) -> (R, Vec<String>) {
     use vectorcraft_render::effects::stroke::{STROKE_OUTLINE_LOBES, with_lobe_fallback};
 
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let (full, linked) = super::place::document::full_documents(doc, base);
     let _reads = full.use_prepared_placed_reads();
     let art = full.without_edit_modes();
@@ -574,8 +592,13 @@ fn effect_image_with_cache(
             return None;
         }
         let image = ink_node(out, &px.finished(&look), stored.png, region, scale)?;
+        if !whole_object {
+            return Some(image);
+        }
         // The object that the image replaces keeps an opacity mask of its own.
-        return Some(if whole_object { nest_masked(out, image) } else { image });
+        let mut image = nest_masked(out, image);
+        vectorcraft_doc::note_recolored_meshes(Some(&*out), whole, &mut image);
+        return Some(image);
     }
     let mut img = render(out, whole.clone(), region, scale, how);
     if effects::render_allowance::refused() {
@@ -596,7 +619,11 @@ fn effect_image_with_cache(
     if let Some((cache, key)) = cache.zip(key) {
         cache.remember(key, &blob, size);
     }
-    Some(effect_node(out, blob, size, region, scale))
+    let mut image = effect_node(out, blob, size, region, scale);
+    if whole_object {
+        vectorcraft_doc::note_recolored_meshes(Some(&*out), whole, &mut image);
+    }
+    Some(image)
 }
 
 /// Limit fast compression to small effect images (`bytes` of pixels), where it shortens the whole
@@ -649,20 +676,17 @@ fn effect_images_in_spots(
     look: &vectorcraft_doc::RasterEffectsSettings,
     ink_amounts: bool,
 ) -> Option<Node> {
-    // The plates are drawn in RGB: in a CMYK document they are drawn as finely as the process
-    // colors are, so each plate and the process image sample the same art.
-    let fine_images = out.color_mode == ColorMode::Cmyk;
+    // The plates are drawn in RGB: where the process colors are ink amounts, they are drawn as finely
+    // as those are, so each plate and the process image sample the same art.
+    let ink_amounts = ink_amounts || found.fixes_process();
+    let fine_images = out.color_mode == ColorMode::Cmyk || found.fixes_process();
     let how = RenderOptions { anti_alias, fine_images, overprint_preview: found.overprints(), ..Default::default() };
     let raster = |(mut doc, art): (Document, Node)| {
         let img = render(&mut doc, art, region, scale, how.clone());
         (!effects::render_allowance::refused()).then_some(img)
     };
-    let mut plates = vec![];
-    for ink in found.inks() {
-        // A cancelled export drops the result.
-        vectorcraft_doc::cancel::check().ok()?;
-        plates.push((ink.to_string(), spots::coverage(&raster(found.plate(out, whole, ink))?.pixels)));
-    }
+    // A cancelled export drops the result.
+    let plates = found.plates(out, whole, &mut |plate| Some(spots::coverage(&raster(plate)?.pixels)))?;
     let (mut doc, art) = found.process(out, whole);
     let (process, size) = if ink_amounts {
         let px = render_inks(&mut doc, art, region, scale, how.clone())?;
@@ -678,7 +702,12 @@ fn effect_images_in_spots(
         (spots::Process::Rgba(px.to_straight(), px.width), (px.width, px.height))
     };
     let place = |d: &mut Document, blob: ImageBlob| effect_node(d, blob, size, region, scale);
-    spots::group(out, &process, plates, found.keeps_process(), &place)
+    let mut images = spots::group(out, process, plates, found.keeps_process(), &place)?;
+    // The images have the inks of the mesh pieces, but not those that an effect took from them.
+    if let Some(lost) = vectorcraft_doc::existing_mesh_ink_losses(out, whole) {
+        images.extras_mut().mesh_ink_sources = Some(lost);
+    }
+    Some(images)
 }
 
 /// The image node of `out` that shows `blob`, `width` × `height` pixels of raster effects over
@@ -869,7 +898,7 @@ fn make_raster_image(
         return Some(image);
     }
     if vectorcraft_render::casts_alone(&whole, split_at(d, &whole)) {
-        let cache = cache.filter(|_| n.extras() == &vectorcraft_doc::NodeExtras::default());
+        let cache = cache.filter(|_| n.extras().only_ports());
         return effect_image_with_cache(d, &whole, Holds::Shadows, scale, stored, cache, None);
     }
     let mut bare = whole.clone();
@@ -913,7 +942,7 @@ fn image_scale(d: &Document, n: &Node) -> f64 {
 /// keep its spot inks ([`spots::Spots::images`]).
 pub(crate) fn raster_images(d: &Document, n: &Node, below: bool, members: bool) -> u32 {
     if !below && let Some(spots) = spots::Spots::of(d, &effect_art(d, n, below, members)) {
-        return spots.images();
+        return spots.images(|| raster_pixels(d, n, below, members));
     }
     let masked = d.color_mode == ColorMode::Cmyk
         && match (!below).then(|| rasterize_effect_size(d, n)).flatten() {
@@ -1017,9 +1046,6 @@ fn rasterize_effect_image(
         *placements_refused = true;
         return None;
     }
-    if !reserve_placement_work(|| added) {
-        return None;
-    }
     let p = json!({
         "ppi": r.ppi.unwrap_or(d.raster_effects_ppi),
         "colorModel": r.color_model.id(),
@@ -1036,7 +1062,9 @@ fn rasterize_effect_image(
                 let image =
                     super::menucmds::rasterize_art(d, vec![whole.clone()], &p, "object.rasterize", ink_amounts, false, false).ok()?.into_node(d);
                 // The replacement can keep its own opacity mask.
-                nest_masked(d, image)
+                let mut image = nest_masked(d, image);
+                vectorcraft_doc::note_recolored_meshes(Some(&*d), &whole, &mut image);
+                image
             }
         };
         if placement_cost(&image) > room {
@@ -1050,16 +1078,27 @@ fn rasterize_effect_image(
         Some(image)
     };
     let key = maps.as_ref().and_then(|_| placed_rasters::Key::new(&whole, &p));
-    let mut image = match (report.as_deref_mut(), key) {
-        (Some(report), Some(key)) => shared_raster(d, report, key, make)?,
-        (report, _) => make(d, report.map(|r| &r.spot_plates))?,
+    let made = vectorcraft_doc::live::undoing_failed_work(|| {
+        if !reserve_placement_work(|| added) {
+            return Ok(None);
+        }
+        let image = match (report.as_deref_mut(), key) {
+            (Some(report), Some(key)) => shared_raster(d, report, key, make),
+            (report, _) => make(d, report.map(|r| &r.spot_plates)),
+        };
+        // A shared raster can cost more than the remaining allowance.
+        let past_room = image.as_ref().is_some_and(|image| placement_cost(image) > room);
+        // Without an image nothing is placed, so the placements take nothing. A refusal stays.
+        if past_room || image.is_none() && reserve_placement_work(|| 0) { Err(past_room) } else { Ok(image) }
+    });
+    let mut image = match made {
+        Ok(image) => image?,
+        Err(past_room) => {
+            *placements_refused |= past_room;
+            return None;
+        }
     };
-    // A shared raster can cost more than the remaining allowance.
     let cost = placement_cost(&image);
-    if cost > room {
-        *placements_refused = true;
-        return None;
-    }
     if !reserve_placement_work(|| cost.saturating_sub(added)) {
         return None;
     }
@@ -1123,19 +1162,15 @@ fn rasterize_in_spots(d: &mut Document, whole: &Node, p: &Value, ink_amounts: bo
     }
     let found = spots::Spots::for_plates(d, whole, spot_plates)?;
     // As in `effect_images_in_spots`: the plates sample the art as the process image does.
-    let (fine, overprints) = (d.color_mode == ColorMode::Cmyk, found.overprints());
+    let ink_amounts = ink_amounts || found.fixes_process();
+    let (fine, overprints) = (d.color_mode == ColorMode::Cmyk || found.fixes_process(), found.overprints());
     let raster = |(doc, art): (Document, Node), p: &Value| {
         super::menucmds::rasterize_art(&doc, vec![art], p, "object.rasterize", ink_amounts, fine, overprints).ok()
     };
     // The paper white of a white background goes in the process image.
     let mut clear = p.clone();
     clear["background"] = json!("transparent");
-    let mut plates = vec![];
-    for ink in found.inks() {
-        vectorcraft_doc::cancel::check().ok()?;
-        let (_, _, cover) = raster(found.plate(d, whole, ink), &clear)?.blob.coverage()?;
-        plates.push((ink.to_string(), cover));
-    }
+    let plates = found.plates(d, whole, &mut |plate| raster(plate, &clear)?.blob.coverage().map(|(_, _, cover)| cover))?;
     let process = raster(found.process(d, whole), p)?;
     let pixels = if process.blob.is_cmyk() {
         spots::Process::Inks(InkPixels::read(&process.blob, process.alpha.as_deref())?)
@@ -1148,7 +1183,11 @@ fn rasterize_in_spots(d: &mut Document, whole: &Node, p: &Value, ink_amounts: bo
         (image.blob, image.alpha) = (blob, None);
         image.into_node(d)
     };
-    spots::group(d, &pixels, plates, found.keeps_process(), &place)
+    let mut images = spots::group(d, pixels, plates, found.keeps_process(), &place)?;
+    if let Some(lost) = vectorcraft_doc::existing_mesh_ink_losses(d, whole) {
+        images.extras_mut().mesh_ink_sources = Some(lost);
+    }
+    Some(images)
 }
 
 /// What [`rasterize_effect_image`] makes its image of: `n`, or the art before the Transform effects
@@ -1256,6 +1295,11 @@ pub(crate) fn replace_with_image(mut v: Node, image: Node) -> Node {
         v.extras_mut().baked_stroke_lobes = false;
     }
     if !v.is_layer() {
+        // The mesh inks that the image is without, for a warning.
+        let lost_inks = image.extras().mesh_ink_sources.clone();
+        if lost_inks.is_some() || v.extras().mesh_ink_sources.is_some() {
+            v.extras_mut().mesh_ink_sources = lost_inks;
+        }
         if let Some(e) = v.extras_if_any() {
             // The new pixels already show a distorted image's distortion and a colorized image's
             // color.
@@ -1502,7 +1546,8 @@ fn inner_glow_blends(n: &Node) -> bool {
         let mut rows = n.appearance.items.iter().filter(|i| effects::draws(i)).peekable();
         // Type without fills and strokes of its own has those of its characters.
         let shows = |fill: &Paint| !fill.is_none() && (soft || see_through(fill));
-        let characters = matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| shows(&r.style.fill)));
+        // Characters with a stroke and no fill leave their outline clear, where the glow paints.
+        let characters = matches!(&n.kind, NodeKind::Text(t) if members::drawn_runs(t).any(|r| shows(&r.style.fill) || members::stroked_only(r)));
         if !on_white && (characters || rows.peek().is_some()) && !rows.any(covers_glow) {
             return true;
         }
@@ -1609,7 +1654,8 @@ fn note_split_losses(n: &Node, split: &Node, report: &mut FlattenReport) {
 
 /// Can one image hold the shadows and outer glows of `n` itself, cast from its fills and strokes with
 /// their raster effects, without the shadows of those ([`casting_group`])? Geometry effects of the
-/// object change its shadows too, and the group has none.
+/// object change its shadows too, and the group has none, so an object with such effects casts from
+/// itself when its lowest fill or stroke that paints has a shadow of its own ([`shadows_hold_row`]).
 fn casts_apart(n: &Node) -> bool {
     let own = &n.appearance.effects;
     effects::raster_effects(own).is_empty() || (vectorcraft_render::casts_alone(n, 0) && !(shadows_hold_row(n, 0) && effects::has_geometry(own)))
@@ -1653,11 +1699,11 @@ fn split_items(out: &mut Document, n: &Node) -> Option<Node> {
     if !blends && !splits_items(n) {
         return None;
     }
-    expand_split_path(out, n, &mut |d, path, rule, st| Some(stroke_piece(d, path, rule, st)), blends)
+    expand_split_path(out, n, &mut |d, path, rule, st| Some(stroke_piece(d, path, rule, st)), blends, false)
 }
 
-pub(crate) fn expand_split_path(d: &mut Document, n: &Node, stroke_art: effects::StrokeArt<'_>, blends: bool) -> Option<Node> {
-    let mut expanded = effects::expand_leaf(d, n, stroke_art)?;
+pub(crate) fn expand_split_path(d: &mut Document, n: &Node, stroke_art: effects::StrokeArt<'_>, blends: bool, rows_only: bool) -> Option<Node> {
+    let mut expanded = if rows_only { effects::expand_leaf_rows(d, n, stroke_art) } else { effects::expand_leaf(d, n, stroke_art) }?;
     // The split rows composite as one element in an enclosing knockout group.
     if blends
         && n.knockout == Knockout::Neutral
@@ -1678,13 +1724,14 @@ pub(super) fn splits_items(n: &Node) -> bool {
         && items.iter().filter(|i| effects::paints(i)).any(|i| !effects::raster_effects(i.effects()).is_empty())
 }
 
-/// Symbol instance `n` as a group of its symbol's art (placed, and tinted as the instance tints
-/// it) with the instance's appearance and transparency, which PDF export draws the same: the
-/// instance alone has no size to render its effects' image over. `None` for other objects.
-fn placed_symbol(d: &Document, n: &Node) -> Option<Node> {
+/// Symbol instance `n` as a group of its symbol's art (placed, through its 9-slice guides when it
+/// has them, clipped to their cells with `clips`, and tinted as the instance tints it) with the
+/// instance's appearance and transparency, which PDF export draws the same: the instance alone has
+/// no size to render its effects' image over. `None` for other objects.
+fn placed_symbol(d: &Document, n: &Node, clips: bool) -> Option<Node> {
     let NodeKind::SymbolInstance { symbol, xf } = &n.kind else { return None };
-    let mut art = vectorcraft_render::instance_art(&d.symbols.iter().find(|s| s.name == *symbol)?.art, n);
-    art.transform(*xf, false);
+    let art = vectorcraft_render::instance_art(&d.symbols.iter().find(|s| s.name == *symbol)?.art, n);
+    let art = if clips { d.place_symbol_art(symbol, &art, *xf) } else { d.place_symbol_art_unclipped(symbol, &art, *xf) }?;
     let mut g = n.clone();
     g.appearance.effects = vectorcraft_doc::symbol_overrides::art_effects(n);
     g.kind = NodeKind::Group { children: vec![Arc::new(art)], clip: false };
@@ -1985,7 +2032,7 @@ fn walk_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Optio
         }
         return Some(m);
     }
-    if let Some(g) = placed_symbol(out, n) {
+    if let Some(g) = placed_symbol(out, n, report.clips) {
         return Some(report.in_instance(n.id, |report| walk(out, &g, report)).unwrap_or(g));
     }
     let below = below_only(n);
@@ -2152,8 +2199,9 @@ fn staged_inner(out: &mut Document, n: &Node, report: &mut FlattenReport) -> Opt
         strip_raster(&mut v, false);
         return staged_image(out, n, v, report);
     }
+    // A frame that draws nothing stays with its text, whose image keeps its place.
     if n.visible
-        && n.type_path_shape().is_some_and(|shape| needs(&shape, report.which))
+        && n.type_path_shape().is_some_and(|shape| effects::type_path_draws(&shape) && needs(&shape, report.which))
         && let Some(group) = effects::separate_type_path(out, n)
     {
         let mut prepared = staged(out, &group, report).unwrap_or(group);
@@ -2355,13 +2403,14 @@ fn inks_for(out: &mut Document, which: Which) {
 /// `None` when nothing changes. Its placed files are mounted, so that the images are drawn with the
 /// images, symbols and patterns of those files.
 fn staged_document(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
+    // The symbols and patterns of the placed files are among those of the mounted copy.
+    let mounted = doc.with_placed_art();
     let holds = doc.layers.iter().any(|n| holds_stage(n))
-        || doc.symbols.iter().any(|s| holds_stage(&s.art))
-        || doc.patterns.iter().any(|p| p.art.iter().any(|n| holds_stage(n)));
+        || mounted.symbols.iter().any(|s| holds_stage(&s.art))
+        || mounted.patterns.iter().any(|p| p.art.iter().any(|n| holds_stage(n)));
     if !holds {
         return None;
     }
-    let mounted = doc.with_placed_art();
     let mut out = Document::clone(&mounted);
     out.keep_inline_sizes_of(&mounted);
     inks_for(&mut out, report.which);
@@ -2405,10 +2454,28 @@ fn replace_definitions(out: &mut Document, report: &mut FlattenReport, symbol: P
         }
     }
 
-    let symbols: Vec<(String, Arc<Node>)> = out.symbols.iter().map(|s| (s.name.clone(), s.art.clone())).collect();
-    let tiles: Vec<(String, Arc<Node>)> = out.patterns.iter().flat_map(|p| p.art.iter().map(|art| (p.name.clone(), art.clone()))).collect();
-    let symbols: Vec<Option<Arc<Node>>> =
-        symbols.iter().map(|(name, art)| report.in_definition(false, name, |report| symbol(&mut *out, art, report)).map(Arc::new)).collect();
+    /// The art `art` of the definition `name`, prepared by `make`. Only the `first` definition of a name
+    /// is drawn, so the others report no resolution reductions.
+    fn prepared(
+        out: &mut Document,
+        report: &mut FlattenReport,
+        pattern: bool,
+        (name, art, first): &(String, Arc<Node>, bool),
+        make: Prepare,
+    ) -> Option<Node> {
+        let mut made = |report: &mut FlattenReport| report.in_definition(pattern, name, |report| make(out, art, report));
+        if *first { made(report) } else { report.without_reductions(made) }
+    }
+
+    let (mut symbol_names, mut pattern_names) = (HashSet::new(), HashSet::new());
+    let symbols: Vec<(String, Arc<Node>, bool)> =
+        out.symbols.iter().map(|s| (s.name.clone(), s.art.clone(), symbol_names.insert(s.name.clone()))).collect();
+    let mut tiles: Vec<(String, Arc<Node>, bool)> = vec![];
+    for pattern in &out.patterns {
+        let first = pattern_names.insert(pattern.name.clone());
+        tiles.extend(pattern.art.iter().map(|art| (pattern.name.clone(), art.clone(), first)));
+    }
+    let symbols: Vec<Option<Arc<Node>>> = symbols.iter().map(|definition| prepared(out, report, false, definition, symbol).map(Arc::new)).collect();
     let painted = masks.map(|masks| {
         let held = out.symbols.clone();
         put(&mut out.symbols, &symbols);
@@ -2418,11 +2485,11 @@ fn replace_definitions(out: &mut Document, report: &mut FlattenReport, symbol: P
     });
     let tiles: Vec<Option<Node>> = tiles
         .iter()
-        .map(|(name, art)| {
+        .map(|definition| {
             if let Some(painted) = &painted {
-                report.keeps_live = !painted.contains(name);
+                report.keeps_live = !painted.contains(&definition.0);
             }
-            report.in_definition(true, name, |report| tile(&mut *out, art, report))
+            prepared(out, report, true, definition, tile)
         })
         .collect();
     let mut changed = symbols.iter().any(Option::is_some);
@@ -2477,6 +2544,14 @@ pub(super) fn flatten_raster_effects_noting(doc: &Document, print: Option<&vecto
     let mut report = FlattenReport::new(Which::All, doc);
     if let Some(set) = print.filter(|set| set.output.mode.separates()) {
         report.spot_plates = vectorcraft_pdf::print_inks(doc, set).0.into_iter().filter(|ink| ink.spot).map(|ink| ink.name).collect();
+        let spots = doc.spot_ink_names();
+        // In a CMYK document without spot inks, the process colors of Registration are its tint already.
+        if !spots.is_empty() || doc.color_mode == ColorMode::Rgb {
+            // The plates separate the display color of a swatch that the job converts to process.
+            let converted = vectorcraft_pdf::spots_printed_as_process(doc, set, None);
+            let process = spots.into_iter().filter(|name| vectorcraft_doc::inks::spot_color(doc, name).is_none() && !converted.contains(name));
+            report.spot_plates.extend(process.chain([vectorcraft_color::swatch::REGISTRATION.to_owned()]));
+        }
     }
     let masked = if report.spot_plates.is_empty() { None } else { masks::own_definitions(doc) };
     let run = || match masked {
@@ -2495,8 +2570,17 @@ pub(super) fn flatten_raster_effects_noting(doc: &Document, print: Option<&vecto
 /// [`flatten_raster_effects_noting`] for a file that holds RGB images alone: those of a CMYK document
 /// hold screen colors with their transparency.
 pub(super) fn flatten_raster_effects_in_rgb(doc: &Document) -> (Option<Document>, LostImages) {
+    flatten_in_rgb(doc, true)
+}
+
+/// [`flatten_raster_effects_in_rgb`] for a writer that can't clip art, such as WMF's.
+pub(super) fn flatten_raster_effects_in_rgb_unclipped(doc: &Document) -> (Option<Document>, LostImages) {
+    flatten_in_rgb(doc, false)
+}
+
+fn flatten_in_rgb(doc: &Document, clips: bool) -> (Option<Document>, LostImages) {
     let mut report = FlattenReport::new(Which::All, doc);
-    report.stored.inks = false;
+    (report.stored.inks, report.clips) = (false, clips);
     flatten_noting(doc, &mut report)
 }
 
@@ -2546,18 +2630,27 @@ pub(super) fn flatten_svg_link_effects(doc: &Document, filters: bool) -> Flatten
     (flat, report.svg_previews, lost, report.blends_lost)
 }
 
+/// Whether the layers of `doc`, or the symbols and pattern tiles of it and of its placed files, hold
+/// raster effects that `which` turns into images ([`needs`]).
+fn document_needs(doc: &Document, which: Which) -> bool {
+    let any = |nodes: &[Arc<Node>]| nodes.iter().any(|n| needs(n, which));
+    let definitions = |d: &Document| d.symbols.iter().any(|s| needs_shown(&s.art, which)) || d.patterns.iter().any(|p| any(&p.art));
+    any(&doc.layers) || definitions(doc) || matches!(&doc.with_placed_art(), Cow::Owned(mounted) if definitions(mounted))
+}
+
 fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     if vectorcraft_doc::cancel::is_cancelled() {
         return None;
     }
+    let _output = vectorcraft_doc::placed_document::OutputReads::begin();
     let which = report.which;
-    let any = |nodes: &[Arc<Node>]| nodes.iter().any(|n| needs(n, which));
-    if !any(&doc.layers) && !doc.symbols.iter().any(|s| needs_shown(&s.art, which)) && !doc.patterns.iter().any(|p| any(&p.art)) {
+    if !document_needs(doc, which) {
         return None;
     }
     let scoped = vectorcraft_brush::with_placed_brushes(doc);
     let shown = symbol_roots_shown(&scoped);
-    let doc = &*shown;
+    let sized = sized::sized_symbols(&shown, report);
+    let doc = sized.as_ref().unwrap_or(&shown);
     // Rasterize images that Transform effects after them move, before those effects are baked.
     report.staging = true;
     let pre = effects::evaluating_before_raster(|| staged_document(doc, report));
@@ -2570,8 +2663,8 @@ fn flatten(doc: &Document, report: &mut FlattenReport) -> Option<Document> {
     let src = baked.as_ref().unwrap_or(doc);
     let mut out = src.clone();
     // The images can reach past the art of a symbol, or fall short of it. Type that shows the symbol
-    // inline keeps its layout. The art of placed files is mounted by now, and only staging, which
-    // keeps the sizes itself, has changed the art of symbols.
+    // inline keeps its layout. The art of placed files is mounted by now, and only sizing and staging,
+    // which keep the sizes themselves, have changed the art of symbols.
     out.keep_inline_sizes_of(src);
     inks_for(&mut out, which);
     report.knocked_out = doc.page_knockout;
@@ -2913,6 +3006,63 @@ mod tests {
         }
     }
 
+    /// The Rasterize image of a symbol in a placed file is made before the Transform effect after it and
+    /// turned with it, also when the document itself has no such object or no raster effect at all.
+    #[test]
+    fn a_placed_files_symbol_is_an_image_before_its_transform_turns_it() {
+        use std::sync::Arc;
+
+        use craft_geom::{Affine, Rect, shapes};
+        use vectorcraft_doc::{Appearance, Document, Effect, ImageBlob, LinkInfo, Node, NodeId, PlacedDocument, Symbol};
+
+        let fx = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+        let square = |id| Node::path(NodeId(id), shapes::rectangle(Rect::new(20.0, 30.0, 60.0, 50.0)), Appearance::default_art());
+        let mut file = Document::new(100.0, 100.0);
+        let mut art = square(2);
+        art.appearance.effects.push(fx("rasterize", json!({"useDocumentResolution": false, "resolution": 72})));
+        art.appearance.effects.push(fx("distort.transform", json!({"rotate": 90})));
+        file.symbols.push(Symbol { dynamic: false, name: "Turned".into(), art: Arc::new(art) });
+        let instance = Node::new(NodeId(3), NodeKind::SymbolInstance { symbol: "Turned".into(), xf: Affine::IDENTITY });
+        let p = PlacedDocument {
+            link: LinkInfo::new("turned.vectorcraft"),
+            key: "engine-staged-symbol".into(),
+            bounding: false,
+            page_box: Default::default(),
+            width: 100.0,
+            height: 100.0,
+            xf: Affine::IDENTITY,
+            placement: Default::default(),
+        };
+        let blob = ImageBlob::new("application/json", vec![49]);
+        let read = (file, Node::group(NodeId(4), vec![Arc::new(instance)]), Rect::new(0.0, 0.0, 100.0, 100.0));
+        vectorcraft_doc::placed_document::prime(&p, blob.bytes.clone(), read);
+
+        let mut d = Document::new(100.0, 100.0);
+        d.images.insert(p.key.clone(), blob);
+        let placed = Node::new(d.alloc_id(), NodeKind::PlacedDocument(Box::new(p)));
+        d.insert(Some(d.layers[0].id), 0, placed).unwrap();
+        // No Transform effect moves the shadow.
+        let mut with_shadow = d.clone();
+        let mut shadowed = square(5);
+        shadowed.id = with_shadow.alloc_id();
+        shadowed.appearance.effects.push(fx("stylize.dropShadow", json!({})));
+        with_shadow.insert(Some(with_shadow.layers[0].id), 0, shadowed).unwrap();
+
+        for (case, d) in [("no raster effect of its own", d), ("a shadow of its own", with_shadow)] {
+            let flat = super::flatten_raster_effects(&d).expect(case);
+            let mut turned = vec![];
+            for symbol in &flat.symbols {
+                symbol.art.walk(&mut |n| {
+                    if let NodeKind::Image(im) = &n.kind {
+                        let [a, b, ..] = im.xf.as_coeffs();
+                        turned.push(b.abs() > 0.5 && a.abs() < 1e-6);
+                    }
+                });
+            }
+            assert_eq!(turned, [true], "{case}: one image, placed by the turn");
+        }
+    }
+
     /// Art that did not fit is warned of once, also beside the warning of a distorted Repeater.
     #[test]
     fn art_left_out_is_warned_of_beside_a_distorted_repeater() {
@@ -3093,6 +3243,106 @@ mod tests {
         assert_eq!((short.iter().map(|(n, _)| *n).collect::<Vec<_>>(), left), (vec![5, 1, 4], 1));
         // The one image shows all the copies, with the 2 pt around them that `effect_region` adds.
         assert_eq!((whole[1].1, short[1].1), (130.0, 134.0));
+    }
+
+    /// A square in a new document that Rasterize makes an image of and Transform copies four times.
+    fn placed_square() -> (vectorcraft_doc::Document, vectorcraft_doc::Node) {
+        use craft_geom::{Rect, shapes};
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, Document, Effect, Node};
+
+        let effect = |id: &str, params| Effect { id: id.into(), params, visible: true };
+        let mut d = Document::new(200.0, 100.0);
+        let square = shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0));
+        let mut n = Node::path(d.alloc_id(), square, Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0));
+        n.appearance.effects = vec![effect("rasterize", json!({})), effect("distort.transform", json!({"moveH": 20, "copies": 4}))];
+        (d, n)
+    }
+
+    /// [`placed_square`] as an ellipse in a CMYK document. Its image has see-through corners, so it gets a mask.
+    fn placed_ellipse() -> (vectorcraft_doc::Document, vectorcraft_doc::Node) {
+        use craft_geom::{Rect, shapes};
+
+        let (mut d, mut n) = placed_square();
+        d.color_mode = vectorcraft_doc::ColorMode::Cmyk;
+        n.appearance.effects[0].params = json!({"background": "transparent"});
+        let vectorcraft_doc::NodeKind::Path { path, .. } = &mut n.kind else { panic!("expected a path") };
+        *path = shapes::ellipse(Rect::new(0.0, 0.0, 10.0, 10.0));
+        (d, n)
+    }
+
+    /// An image that cannot be made places no copies, so they take nothing from an expansion's limit.
+    #[test]
+    fn copies_of_an_image_that_cannot_be_made_take_nothing_from_the_limit() {
+        let left_after = |ppi: f64| {
+            let (mut d, n) = placed_square();
+            d.raster_effects_ppi = ppi;
+            let mut left = 100;
+            let made = vectorcraft_doc::live::with_placement_work(&mut left, || {
+                (super::rasterize_effect_image(&mut d, &n, false, None, &mut false).is_some(), 0)
+            });
+            (made.unwrap().0, left)
+        };
+        assert_eq!(left_after(72.0), (true, 96));
+        // Rasterize takes at most 2400 pixels per inch.
+        assert_eq!(left_after(5000.0), (false, 100));
+    }
+
+    /// The copies of an image that another object has already had made are refused like those of the first.
+    #[test]
+    fn copies_of_a_shared_image_are_refused_past_the_limit() {
+        let (mut d, n) = placed_ellipse();
+        let mut report = super::FlattenReport::new(super::Which::All, &d);
+        let mut place = |report: &mut super::FlattenReport, left: &mut usize, refused: &mut bool| {
+            let make = || (super::rasterize_effect_image(&mut d, &n, true, Some(report), refused), 0);
+            vectorcraft_doc::live::with_placement_work(left, make).and_then(|(image, _)| image)
+        };
+        let mut left = 100;
+        let first = place(&mut report, &mut left, &mut false).unwrap();
+        let images = first.children().unwrap();
+        assert_eq!(images.len(), 5);
+        assert!(images[0].count_with_masks() > 1);
+        // Four bare copies fit the report's budget, but their masks also count.
+        report.placements_left = 4;
+        let before = left;
+        let mut refused = false;
+        assert!(place(&mut report, &mut left, &mut refused).is_none());
+        assert!(refused);
+        assert_eq!(left, before, "nothing is placed");
+    }
+
+    /// Refusing the bare copies leaves the placement budget refused.
+    #[test]
+    fn copies_that_do_not_fit_without_masks_stay_refused() {
+        use vectorcraft_doc::live::{reserve_placement_work, with_placement_work};
+
+        let (mut d, n) = placed_square();
+        let mut left = 3;
+        let placed = with_placement_work(&mut left, || {
+            let mut refused = false;
+            assert!(super::rasterize_effect_image(&mut d, &n, false, None, &mut refused).is_none());
+            assert!(!reserve_placement_work(|| 0));
+            ((), 0)
+        });
+        assert_eq!(placed, None);
+        assert_eq!(left, 3);
+        assert!(d.images.is_empty());
+    }
+
+    /// The opacity masks of the images placed count toward an expansion's limit with the copies.
+    #[test]
+    fn copies_that_fit_without_their_masks_are_refused() {
+        let placed_within = |room: usize| {
+            let (mut d, n) = placed_ellipse();
+            let mut left = room;
+            let make = || (super::rasterize_effect_image(&mut d, &n, true, None, &mut false), 0);
+            vectorcraft_doc::live::with_placement_work(&mut left, make).and_then(|(image, _)| image)
+        };
+        let whole = placed_within(100).unwrap();
+        let one = whole.children().unwrap()[0].count_with_masks();
+        assert!(one > 1, "each image has a mask");
+        assert!(placed_within(4 * one).is_some());
+        assert!(placed_within(4 * one - 1).is_none());
     }
 
     #[test]
@@ -3428,6 +3678,39 @@ mod tests {
         }
     }
 
+    /// The Rasterize image of area type is turned with the type by the Transform effect after it when the
+    /// blurred frame has only a hidden fill.
+    #[test]
+    fn a_blurred_frame_that_draws_nothing_leaves_the_image_of_its_text_in_place() {
+        use vectorcraft_color::{Color, Paint};
+        use vectorcraft_doc::{Appearance, Effect};
+
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 200, "height": 200})).unwrap();
+        let area = json!({"x": 20, "y": 20, "size": 48, "area": {"width": 160, "height": 120}, "text": "H"});
+        let id = vectorcraft_doc::NodeId(s.execute("text.create", &area).unwrap()["id"].as_u64().unwrap());
+        let mut doc = (*s.doc().unwrap().doc).clone();
+        let fx = |id: &str, params: serde_json::Value| Effect { id: id.into(), params, visible: true };
+        let text = doc.node_mut(id).unwrap();
+        text.appearance.effects =
+            vec![fx("rasterize", json!({"useDocumentResolution": false, "resolution": 72})), fx("distort.transform", json!({"rotate": 30}))];
+        let NodeKind::Text(t) = &mut text.kind else { panic!("area type") };
+        let mut frame = Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        frame.fill_mut().unwrap().visible = false;
+        frame.effects.push(fx("blur.gaussian", json!({"radius": 3})));
+        t.type_path_paint = Some(Box::new(frame));
+
+        let mut report = super::FlattenReport::new(super::Which::All, &doc);
+        let staged = super::staged_document(&doc, &mut report).unwrap();
+        let (mut texts, mut turned) = (0, 0);
+        staged.walk(|n| match &n.kind {
+            NodeKind::Text(_) => texts += 1,
+            NodeKind::Image(im) => turned += usize::from(im.xf.as_coeffs()[1].abs() > 1e-3),
+            _ => {}
+        });
+        assert_eq!((texts, turned), (0, 1));
+    }
+
     /// The groups that stand in for a symbol instance while its raster effects become images and
     /// while transparency is flattened take its effects without its Pathfinder effect.
     #[test]
@@ -3442,7 +3725,7 @@ mod tests {
         for id in ["pathfinder.add", "stylize.dropShadow"] {
             n.appearance.effects.push(Effect { id: id.into(), params: json!({}), visible: true });
         }
-        for group in [super::placed_symbol(&d, &n), crate::cmd::flatten::instance_group(&d, &n)] {
+        for group in [super::placed_symbol(&d, &n, true), crate::cmd::flatten::instance_group(&d, &n)] {
             let group = group.unwrap();
             assert!(matches!(group.kind, NodeKind::Group { .. }));
             assert_eq!(group.appearance.effects.iter().map(|e| e.id.as_str()).collect::<Vec<_>>(), ["stylize.dropShadow"]);

@@ -169,7 +169,8 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     if let Some(d) = s.active() {
         let revision = d.interaction.as_ref().map_or(d.revision, |it| it.revision);
         let previewing = d.interaction.as_ref().is_some_and(|it| !it.by_tool());
-        (d.uid, revision, previewing, d.history.undo.len(), d.history.redo.len(), d.transparency_grid, d.print_tiling).hash(&mut h);
+        let grid = d.transparency_grid_enabled(s.prefs.transparency_grid_by_default);
+        (d.uid, revision, previewing, d.history.undo.len(), d.history.redo.len(), grid, d.print_tiling).hash(&mut h);
     }
     (app.system_paste, app.last_effect.is_some(), app.ui.recent_files.len(), app.ui.recent_files.first(), app.recent_fonts()).hash(&mut h);
     crate::closed_docs::menu_key(app).for_each(|closed| closed.hash(&mut h));
@@ -208,6 +209,7 @@ fn rows_key(app: &VectorcraftApp, input: Option<u64>) -> u64 {
     app.ui.align_to.hash(&mut h);
     crate::panels::actions::menu::key(app).hash(&mut h);
     crate::panels::script_console::key(app).hash(&mut h);
+    crate::whats_new::state_key(app).hash(&mut h);
     // Edit › Replay and Recorded Operations follow Action Studio's list and its panel's selection.
     crate::panels::action_studio::menu_key(app).hash(&mut h);
     h.finish()
@@ -1188,12 +1190,19 @@ fn linked_defaults(command: &CommandRef) -> Option<Vec<Binding>> {
     defs.ok()?.into_iter().find(|def| def.command.id == command.id).map(|def| def.defaults)
 }
 
+/// What's New's state, for its command `id`: marked with a dot while it has unread entries, with a description that gives
+/// their number. `None` for another command.
+fn news_state(app: &VectorcraftApp, id: &str) -> Option<CommandState> {
+    if id == crate::whats_new::COMMAND { crate::whats_new::command_state(app) } else { None }
+}
+
 /// The state of the row `command`, named `label` in the catalog: on or dimmed with its reason, checked, and its title
 /// where the app shows another.
 fn row_state(app: &VectorcraftApp, command: &CommandRef, label: &str, checks: &mut Checks) -> CommandState {
     let state_id = crate::keymap::state_id(command);
     let (enabled, checked) = shown_state_with(app, state_id, &command.params, &mut |id| checks.why_off(app, id)).unwrap_or((false, None));
-    let mut state = CommandState::new().enabled(enabled);
+    let news = news_state(app, &command.id).filter(|_| enabled);
+    let mut state = news.unwrap_or_else(|| CommandState::new().enabled(enabled));
     if let Some(on) = checked {
         state = state.checked(on);
     }
@@ -1359,7 +1368,8 @@ impl Build<'_> {
         let (app, checks) = (self.app, &mut self.checks);
         let (enabled, checked) = shown_state_with(app, id, params, &mut |id| checks.why_off(app, id))?;
         let title = self.item_title(id, params, &source.label);
-        let mut state = CommandState::new().enabled(enabled).title(title.clone());
+        let news = news_state(app, id).filter(|_| enabled);
+        let mut state = news.unwrap_or_else(|| CommandState::new().enabled(enabled)).title(title.clone());
         if let Some(on) = checked {
             state = state.checked(on);
         }

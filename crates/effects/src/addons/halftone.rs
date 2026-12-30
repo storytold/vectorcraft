@@ -34,7 +34,7 @@ mod seams;
 mod strokes;
 
 use outline::Boundary;
-pub use outline::{BrushPieces, art_outline, inline_outward_contour};
+pub use outline::{BrushPieces, art_outline, holds_area, inline_outward_contour};
 pub use strokes::{Rules, Unstroked, paint_bounds, without_white_strokes};
 
 /// Vector Halftone, the live effect.
@@ -1833,9 +1833,64 @@ pub fn split(n: &Node) -> (Node, Node) {
     (object, g)
 }
 
-/// How far the dots of `n`'s halftone can reach past the art ([`Halftone::dot_reach`]).
+/// How far the dots of `n`'s halftone can reach past the art by its settings ([`Halftone::dot_reach`]).
+/// Dots of art without an outline can reach farther ([`drawn_reach`]).
 pub fn reach(n: &Node) -> f64 {
     Halftone::of(n).map_or(0.0, |h| h.dot_reach())
+}
+
+/// How far the dots of `n`'s halftone, drawn in `doc`, can reach past the art: 0 when Clip to Art has an
+/// outline to clip them to ([`art_outline`]) and when the art is nothing but white strokes, which make
+/// no dots. Brushed strokes count as plain ones.
+pub fn drawn_reach(doc: &Document, n: &Node) -> f64 {
+    Halftone::of(n).filter(|h| leaves_dots_free(doc, n, h)).map_or(0.0, |h| h.unclipped_dot_reach())
+}
+
+/// The farthest that the dots of `n`'s halftone can reach past the art, without working out the outline
+/// of the art.
+pub fn most_reach(n: &Node) -> f64 {
+    Halftone::of(n).filter(|h| !h.clip || !holds_area(n)).map_or(0.0, |h| h.unclipped_dot_reach())
+}
+
+/// Does `h`, the halftone of `n`, make dots that nothing clips: those without Clip to Art, and those of
+/// art that has no outline, such as a symbol instance? The white strokes, which are drawn beside the dots,
+/// do not count, except brushed ones.
+fn leaves_dots_free(doc: &Document, n: &Node, h: &Halftone) -> bool {
+    use vectorcraft_doc::{AppearanceItem, StrokeLayer};
+
+    if holds_area(n) {
+        return !h.clip;
+    }
+    let rules = Rules {
+        below: h.clip || !h.invert,
+        fills_clips: h.invert,
+        dot_reach: h.dot_reach(),
+        shadows: !h.clip,
+        whole: &|s| s.brush.is_none(),
+        brush_reach: &|_, _| 0.0,
+        symbol_brush_reach: |_, _, _, _, _| 0.0,
+    };
+    // Measures a brushed path as a solid stroke because pattern brushes ignore dashes.
+    let solid_brush = |path: &PathData, stroke: &StrokeLayer, _: &mut usize| {
+        stroke.brush.as_ref()?;
+        let stroke = StrokeLayer { brush: None, dash: None, ..stroke.clone() };
+        let appearance = Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() };
+        Some(vec![Node::path(NodeId(0), path.clone(), appearance)])
+    };
+    let measure = || {
+        let Unstroked { art, shape, .. } = without_white_strokes(doc, vec![split(n).0], &rules);
+        !art.is_empty() && (!h.clip || art_outline(doc, shape.as_ref().unwrap_or(&art), &solid_brush).is_none())
+    };
+    crate::measuring_effects(|| crate::stroke::without_lobe_fallback(measure))
+}
+
+/// `b`, the box of the art that `n`'s halftone samples in `doc`, with the room its dots can take past it
+/// ([`drawn_reach`]). `b` as it is for an object without a halftone, and when the halftone makes no dots
+/// over it ([`Halftone::plan`]).
+pub fn with_dot_reach(doc: &Document, n: &Node, b: Rect) -> Rect {
+    let makes_dots = Halftone::of(n).is_some_and(|h| h.plan(b).is_some());
+    let reach = if makes_dots { drawn_reach(doc, n) } else { 0.0 };
+    b.inflate(reach, reach)
 }
 
 /// Makes the art of an object with a visible Vector Halftone effect ([`halftone_art`]).
@@ -1897,6 +1952,40 @@ mod tests {
         let mut n = Node::path(NodeId(7), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), Appearance::default());
         n.appearance.effects.push(Effect { id: HALFTONE.into(), params, visible: true });
         n
+    }
+
+    #[test]
+    fn a_brushed_line_in_a_dash_gap_keeps_halftone_reach_clipped() {
+        use vectorcraft_doc::{AppearanceItem, Dash, NodeKind, StrokeLayer};
+
+        let doc = Document::new(100.0, 100.0);
+        let halftone = Effect { id: HALFTONE.into(), params: json!({"clip": true}), visible: true };
+        let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "Mark".into(), xf: Affine::IDENTITY });
+        instance.appearance.effects.push(halftone.clone());
+        assert_eq!(drawn_reach(&doc, &instance), 2.0 * Halftone::of(&instance).unwrap().cell());
+
+        instance.appearance.effects.clear();
+        let mut stroke = StrokeLayer::new(Paint::solid(Color::BLACK), 2.0);
+        stroke.brush = Some("Pattern".into());
+        stroke.dash = Some(Dash { pattern: vec![5.0, 50.0], offset: 10.0, ..Dash::default() });
+        let path = shapes::line(Point::new(0.0, 20.0), Point::new(20.0, 20.0));
+        let line = Node::path(NodeId(2), path, Appearance { items: vec![AppearanceItem::Stroke(stroke)], ..Appearance::default() });
+        let mut group = Node::group(NodeId(3), vec![Arc::new(instance), Arc::new(line)]);
+        group.appearance.effects.push(halftone);
+        assert_eq!(drawn_reach(&doc, &group), 0.0);
+    }
+
+    /// An opaque white stroke is drawn beside the dots, so a path with nothing else has no dots that could
+    /// reach past it. A black stroke makes dots.
+    #[test]
+    fn a_lone_white_stroke_has_no_dots_to_leave_room_for() {
+        let doc = Document::new(100.0, 100.0);
+        for (color, reach) in [(Color::WHITE, 0.0), (Color::BLACK, 7.2)] {
+            let look = Appearance::basic(Paint::None, Paint::solid(color), 2.0);
+            let mut n = Node::path(NodeId(1), shapes::rectangle(Rect::new(0.0, 0.0, 20.0, 20.0)), look);
+            n.appearance.effects.push(Effect { id: HALFTONE.into(), params: json!({"frequency": 20, "clip": false}), visible: true });
+            assert!((drawn_reach(&doc, &n) - reach).abs() < 1e-9, "{color:?}");
+        }
     }
 
     #[test]

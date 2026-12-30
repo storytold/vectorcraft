@@ -3,7 +3,8 @@
 //! object linked to the same files, and Missing Links from This Folder the selected ones and then
 //! every other missing link whose file name is in the new file's folder. Each Link Separately asks
 //! for a file for each link in turn, one OK each, and relinks them all at the last one. Every
-//! choice is one `links.relink` call: one undo step. Rows with the same name show the folders of their files.
+//! choice is one `links.relink` call: one undo step. Rows with the same name show the folders of their linked files and
+//! the places of their embedded images.
 //!
 //! Fields: `ids` (the images and placed documents), `links` (`[{name, ids}]`, one row per stored path
 //! and found file, then one per embedded image), `scope` (each|selected|all|missingInFolder; default
@@ -12,6 +13,7 @@
 
 // PLAN: assumed craft_ui paths for CloseReason, HoldsOk, List, ListRow, SelectMode, ResetFooter, ResetPick, Field and craft_behavior's DisplayOrder/ItemSource.
 use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 
 use craft::behavior::{DisplayOrder, ItemSource};
@@ -26,8 +28,9 @@ use craft::ui::pickers::Select;
 use craft::ui::runtime::env::Label;
 use craft::ui::runtime::overlay::CloseReason;
 use serde_json::{Value, json};
+use vectorcraft_doc::hit::drawn_document;
 use vectorcraft_doc::links::path_separators;
-use vectorcraft_doc::{Document, LinkInfo, NodeKind};
+use vectorcraft_doc::{Document, LinkInfo, Node, NodeId, NodeKind};
 use vectorcraft_engine::cmd::links::with_brush_art;
 
 use crate::VectorcraftApp;
@@ -38,8 +41,8 @@ const CMD: &str = "links.relink";
 const SCOPES: [&str; 4] = ["each", "selected", "all", "missingInFolder"];
 /// The rows the link list shows before it scrolls.
 const LIST_ROWS: u16 = 6;
-/// The most lines a folder can take in a link row.
-const FOLDER_LINES: u8 = 3;
+/// The most lines the text under a link row's name can take.
+const DETAIL_LINES: u8 = 3;
 
 fn scope_label(scope: &str) -> Label {
     match scope {
@@ -82,9 +85,14 @@ pub fn open(app: &mut VectorcraftApp, p: &Value) -> Result<Value, String> {
         for row in list["links"].as_array().into_iter().flatten() {
             rows.entry(&row["id"]).or_insert(row);
         }
+        let first = links.len();
         for id in embedded {
             let name = rows.get(&id).and_then(|r| r["name"].as_str()).ok_or_else(|| format!("no image or placed document with id {id}"))?.to_owned();
             links.push(LinkRow { name, ids: vec![id], ..LinkRow::default() });
+        }
+        let st = app.session.active().ok_or("no document open")?;
+        for (at, place) in image_places(app, &st.doc, &links, first, &rows) {
+            links[at].place = Some(place);
         }
     }
     let dialog = RelinkDialog::new(document, ids, links);
@@ -100,7 +108,112 @@ struct LinkRow {
     path: Option<String>,
     /// The file the link finds away from `path`.
     found: Option<String>,
+    /// Where an embedded image that shares its name with another row is in the document.
+    place: Option<ImagePlace>,
     ids: Vec<Value>,
+}
+
+/// Where an embedded image is in the document.
+struct ImagePlace {
+    /// Its layer and artboard, or its definition, plus its opacity mask when present.
+    holder: String,
+    /// Its position as the Transform panel shows it. An image in a definition has none.
+    position: Option<String>,
+    /// Its place in the order the document stores its objects, the backmost first.
+    order: usize,
+}
+
+/// A stored object at its drawn position.
+struct Stored<'a> {
+    node: &'a Node,
+    /// [`ImagePlace::order`].
+    order: usize,
+}
+
+/// The place of each embedded image of `links` (the rows from `first` on) that shares its name with another row, by the
+/// row's index. `doc` is the active document, and `listed` holds the rows of `links.list` by id.
+fn image_places(app: &VectorcraftApp, doc: &Document, links: &[LinkRow], first: usize, listed: &HashMap<&Value, &Value>) -> Vec<(usize, ImagePlace)> {
+    let mut named: HashMap<&str, usize> = HashMap::new();
+    for link in links {
+        *named.entry(&link.name).or_default() += 1;
+    }
+    let shared: Vec<_> = links
+        .iter()
+        .enumerate()
+        .skip(first)
+        .filter(|(_, link)| named[link.name.as_str()] > 1)
+        .filter_map(|(at, link)| {
+            let id = link.ids.first()?;
+            Some((at, NodeId(id.as_u64()?), &listed.get(id)?["owner"]))
+        })
+        .collect();
+    if shared.is_empty() {
+        return vec![];
+    }
+    let doc = with_brush_art(doc);
+    let mut masked = HashMap::new();
+    doc.visit_stored(|node, place| {
+        if let Some(object) = place.mask_of {
+            masked.entry(node.id).or_insert(object);
+        }
+    });
+    // A mask can be on an object that is in a mask itself. The art of a definition is not on the canvas.
+    let on_canvas = |mut id: NodeId, owner: &Value| {
+        while let Some(&object) = masked.get(&id) {
+            id = object;
+        }
+        (owner.is_null() || owner["kind"] == "layers").then_some(id)
+    };
+    // A blend can turn or move its keys, with their linked masks: they are measured where the canvas shows them.
+    let drawn = drawn_document(&doc, shared.iter().filter_map(|&(_, id, owner)| on_canvas(id, owner)));
+    let mut stored = HashMap::new();
+    let mut order = 0;
+    let mut last_root = None;
+    let mut variant = false;
+    drawn.visit_stored(|node, place| {
+        order += 1;
+        if last_root != Some(place.root) {
+            last_root = Some(place.root);
+            variant = drawn.is_variant_art(place.root);
+        }
+        if !variant {
+            stored.entry(node.id).or_insert(Stored { node, order });
+        }
+    });
+    let place = |id, owner| image_place(app, &drawn, &stored, id, on_canvas(id, owner), owner);
+    shared.into_iter().filter_map(|(at, id, owner)| Some((at, place(id, owner)?))).collect()
+}
+
+/// Where image `id` is drawn in `doc`. `stored` holds the objects of `doc` by id, `on_canvas` is the image or the
+/// object of the layer tree whose opacity mask holds it, and `owner` comes from `links.list`.
+fn image_place(
+    app: &VectorcraftApp,
+    doc: &Document,
+    stored: &HashMap<NodeId, Stored<'_>>,
+    id: NodeId,
+    on_canvas: Option<NodeId>,
+    owner: &Value,
+) -> Option<ImagePlace> {
+    let lang = crate::i18n::current();
+    let named = |node: &Node| crate::panels::layers::shown_name(app, node, lang);
+    let image = stored.get(&id)?;
+    let masked = owner["maskOf"].as_u64().and_then(|m| stored.get(&NodeId(m)));
+    let mut parts = crate::panels::links::owner_lines(owner, masked.map(|object| named(object.node)));
+    let layer = on_canvas.and_then(|n| doc.layer_containing(n)).and_then(|n| doc.node(n));
+    parts.extend(layer.map(named));
+    let geometry = layer.and_then(|_| image.node.geometric_bounds());
+    parts.extend(geometry.and_then(|b| doc.artboard_for_bounds(b)).and_then(|i| doc.artboards.get(i)).map(|a| a.name.clone()));
+    // Measured as the Transform panel does. An object in a mask has only its geometry.
+    let measured = on_canvas
+        .filter(|&n| n == id)
+        .and_then(|_| vectorcraft_effects::preview::box_bounds_with(doc, &[id], app.session.bounds_measure(), true))
+        .map(|b| b.rect);
+    let position = measured.or(geometry).map(|b| {
+        let at = craft_geom::reference_point(b, app.ui.transform_panel.reference_point) - app.ruler_origin();
+        let unit = app.session.general_unit();
+        format!("{} {}, {} {}", tl!("X:"), unit.format(at.x), tl!("Y:"), unit.format(at.y))
+    });
+    Some(ImagePlace { holder: parts.join(", "), position, order: image.order })
 }
 
 impl LinkRow {
@@ -154,6 +267,7 @@ fn linked_rows(check: &Value, doc: &Document) -> Vec<LinkRow> {
                 name: l["name"].as_str().unwrap_or_default().to_owned(),
                 path: path.map(str::to_owned),
                 found: found.map(str::to_owned),
+                place: None,
                 ids,
             });
         } else {
@@ -163,18 +277,46 @@ fn linked_rows(check: &Value, doc: &Document) -> Vec<LinkRow> {
     rows
 }
 
-/// The folder shown under the name of a row that shares its name with another row, or the path of the row's file when
-/// that file has another name (a link can find a renamed file). A row whose file another row finds too also shows the
-/// folder its link stores: `stored → found`.
+/// The text under the name of a row that shares its name with another row. For a linked file it is the folder, or the
+/// path of the row's file when that file has another name (a link can find a renamed file). A row whose file another row
+/// finds too also shows the folder its link stores: `stored → found`. For an embedded image it is its [`ImagePlace`].
 #[derive(Clone)]
-struct RowFolder {
+struct RowDetail {
     /// The end of the path, as many parts as it takes to differ from the other rows of the name.
     shown: String,
     whole: String,
 }
 
+/// The text under each row's name: the folders of the linked files ([`row_folders`]) and the places of the embedded
+/// images. An image also shows its position when another image of its name has the same holder, and images that still
+/// read the same are numbered from the front: `1/2`, `2/2`. A place reads `Embedded: …` when a linked file has the name.
+fn row_details(rows: &[LinkRow]) -> Vec<Option<RowDetail>> {
+    let mut details = row_folders(rows);
+    let linked: HashSet<&str> = rows.iter().filter(|row| row.place.is_none()).map(|row| row.name.as_str()).collect();
+    let places = || rows.iter().enumerate().filter_map(|(at, row)| Some((at, row.name.as_str(), row.place.as_ref()?)));
+    let mut held: HashMap<(&str, &str), usize> = HashMap::new();
+    for (_, name, place) in places() {
+        *held.entry((name, &place.holder)).or_default() += 1;
+    }
+    let mut same: HashMap<(&str, String), Vec<(usize, usize)>> = HashMap::new();
+    for (at, name, place) in places() {
+        let position = place.position.as_ref().filter(|_| held[&(name, place.holder.as_str())] > 1);
+        let shown = position.map_or_else(|| place.holder.clone(), |position| format!("{}, {position}", place.holder));
+        same.entry((name, shown)).or_default().push((place.order, at));
+    }
+    for ((name, shown), mut images) in same {
+        let shown = if linked.contains(name) { format!("{} {shown}", crate::i18n::colon(tl!("Embedded"))) } else { shown };
+        images.sort_unstable_by_key(|&(order, _)| Reverse(order));
+        for (i, &(_, at)) in images.iter().enumerate() {
+            let shown = if images.len() > 1 { format!("{shown}, {}/{}", i + 1, images.len()) } else { shown.clone() };
+            details[at] = Some(RowDetail { whole: shown.clone(), shown });
+        }
+    }
+    details
+}
+
 /// The folder each row shows: `None` for a row whose name no other row has, and for one without a known folder.
-fn row_folders(rows: &[LinkRow]) -> Vec<Option<RowFolder>> {
+fn row_folders(rows: &[LinkRow]) -> Vec<Option<RowDetail>> {
     let mut by_name: HashMap<&str, Vec<usize>> = HashMap::new();
     for (at, row) in rows.iter().enumerate() {
         by_name.entry(&row.name).or_default().push(at);
@@ -201,7 +343,7 @@ fn row_folders(rows: &[LinkRow]) -> Vec<Option<RowFolder>> {
         });
         for (at, from) in places_apart(&stored.collect::<Vec<_>>()) {
             folders[at] = Some(match folders[at].take() {
-                Some(to) => RowFolder { shown: format!("{} → {}", from.shown, to.shown), whole: format!("{} → {}", from.whole, to.whole) },
+                Some(to) => RowDetail { shown: format!("{} → {}", from.shown, to.shown), whole: format!("{} → {}", from.whole, to.whole) },
                 None => from,
             });
         }
@@ -209,7 +351,7 @@ fn row_folders(rows: &[LinkRow]) -> Vec<Option<RowFolder>> {
     folders
 }
 
-/// Where the file of row `at` is: its folder, or its path ([`RowFolder`]).
+/// Where the file of row `at` is: its folder, or its path ([`RowDetail`]).
 struct Place {
     at: usize,
     whole: String,
@@ -226,7 +368,7 @@ impl Place {
 
 /// Each of `places` with its row and an end of its path that no other path among them is shown by. An end grows by one
 /// part while another path is shown by the same one. A file whose path names no folder is left out.
-fn places_apart(places: &[Place]) -> Vec<(usize, RowFolder)> {
+fn places_apart(places: &[Place]) -> Vec<(usize, RowDetail)> {
     let mut shown: Vec<(&Place, usize)> = places.iter().filter(|place| !place.whole.is_empty()).map(|place| (place, 1)).collect();
     loop {
         // Each end shown, with a path that has it and whether every path with that end is that one.
@@ -248,11 +390,13 @@ fn places_apart(places: &[Place]) -> Vec<(usize, RowFolder)> {
             break;
         }
     }
-    shown.into_iter().map(|(place, parts)| (place.at, RowFolder { shown: place.end(parts).to_owned(), whole: place.whole.clone() })).collect()
+    shown.into_iter().map(|(place, parts)| (place.at, RowDetail { shown: place.end(parts).to_owned(), whole: place.whole.clone() })).collect()
 }
 
 /// The relink rule: one `links.relink` call with the answer's parameters, and the status it earns. OK is refused in
-/// another document, and in the opening document after File > Revert has replaced its content.
+/// another document, and in the opening document after File > Revert has replaced its content. The files are read off
+/// the UI thread where Place reads them there ([`crate::placing::relink`]): the dialog then closes, and the status bar
+/// says when one can't be read.
 fn relink(app: &mut VectorcraftApp, ((document, reverts), params): &((u64, u64), Value)) -> Result<(), String> {
     let refusal = match app.session.active() {
         Some(st) if st.uid == *document && st.reverts == *reverts => None,
@@ -263,11 +407,13 @@ fn relink(app: &mut VectorcraftApp, ((document, reverts), params): &((u64, u64),
         app.status(reason);
         return Err(reason.to_owned());
     }
-    let r = app.run(CMD, params.clone())?;
-    let missed: Vec<&str> = r["notFound"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
-    let status = crate::panels::links::relinked_status_missed(r["relinked"].as_array().map_or(0, Vec::len), &missed);
-    app.status(crate::panels::links::with_warnings(status, &r));
-    Ok(())
+    crate::placing::relink_one(app, params.clone(), |app, p| {
+        let r = app.run(CMD, p)?;
+        let missed: Vec<&str> = r["notFound"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        let status = crate::panels::links::relinked_status_missed(r["relinked"].as_array().map_or(0, Vec::len), &missed);
+        app.status(crate::panels::links::with_warnings(status, &r));
+        Ok(())
+    })
 }
 
 /// The link names as the list's rows; a row's key is its place.
@@ -297,8 +443,8 @@ pub(crate) struct RelinkDialog {
     document: (u64, u64),
     ids: Vec<Value>,
     links: Vec<LinkRow>,
-    /// The folder each of `links` shows ([`row_folders`]).
-    folders: Vec<Option<RowFolder>>,
+    /// The text each of `links` shows under its name ([`row_details`]).
+    details: Vec<Option<RowDetail>>,
     scope: String,
     path: String,
     paths: Vec<String>,
@@ -313,7 +459,7 @@ impl RelinkDialog {
             id: dialog_id(KEY),
             document,
             ids,
-            folders: row_folders(&links),
+            details: row_details(&links),
             links,
             scope: "selected".into(),
             path: String::new(),
@@ -404,7 +550,7 @@ impl StackDialog for RelinkDialog {
         let names = self.names();
         let (each, done) = (self.scope == "each", self.paths.len());
         let entries: Vec<Entry<String>> = SCOPES.iter().map(|s| Entry::new((*s).to_owned(), scope_label(s))).collect();
-        let (paths, folders) = (&self.paths, &self.folders);
+        let (paths, details) = (&self.paths, &self.details);
         let mut taken = None;
         let footer = ResetFooter::new(ui, None, true);
         let shown = FormDialog::new(tl!("Relink"), Bind::bound(&mut self.scope))
@@ -421,8 +567,8 @@ impl StackDialog for RelinkDialog {
                 let source = Names(&names);
                 List::new(tl!("Links")).id_salt("links").select(SelectMode::None).max_rows(LIST_ROWS).show_items(ui, &source, &mut |&i, _| {
                     let row = ListRow::new(names[i].clone()).strong(each && i == done);
-                    let row = match &folders[i] {
-                        Some(folder) => row.lines(folder.shown.clone()).line_limit(FOLDER_LINES).room_tip(folder.whole.clone()),
+                    let row = match &details[i] {
+                        Some(detail) => row.lines(detail.shown.clone()).line_limit(DETAIL_LINES).room_tip(detail.whole.clone()),
                         None => row,
                     };
                     match paths.get(i).filter(|_| each) {
@@ -515,7 +661,7 @@ mod tests {
         let given = |path: &str| (!path.is_empty()).then(|| path.to_owned());
         let rows: Vec<LinkRow> = rows
             .iter()
-            .map(|(name, path, found)| LinkRow { name: (*name).to_owned(), path: given(path), found: given(found), ids: vec![] })
+            .map(|(name, path, found)| LinkRow { name: (*name).to_owned(), path: given(path), found: given(found), ..LinkRow::default() })
             .collect();
         row_folders(&rows).into_iter().map(|folder| folder.map(|f| f.shown)).collect()
     }
@@ -559,6 +705,34 @@ mod tests {
         );
         // Embedded images and paths outside the read roots have no folder, and neither has a file at the root.
         assert_eq!(shown_folders(&[("x.png", "", ""), ("x.png", "/a/x.png", ""), ("x.png", "/x.png", "")]), shown(&["", "a", ""]));
+    }
+
+    #[test]
+    fn embedded_images_that_read_the_same_are_numbered_from_the_front() {
+        let image = |holder: &str, position: &str, order: usize| LinkRow {
+            name: "x.png".into(),
+            place: Some(ImagePlace { holder: holder.into(), position: (!position.is_empty()).then(|| position.into()), order }),
+            ..LinkRow::default()
+        };
+        let linked = LinkRow { name: "x.png".into(), path: Some("/art/x.png".into()), ..LinkRow::default() };
+        let rows = [
+            image("Front", "X: 1 pt", 4),
+            linked,
+            image("Front", "X: 1 pt", 2),
+            image("Front", "X: 5 pt", 3),
+            image("Mark", "", 6),
+            image("Mark", "", 7),
+        ];
+        let shown: Vec<_> = row_details(&rows).into_iter().map(|detail| detail.unwrap().shown).collect();
+        let expected = [
+            "Embedded: Front, X: 1 pt, 1/2",
+            "art",
+            "Embedded: Front, X: 1 pt, 2/2",
+            "Embedded: Front, X: 5 pt",
+            "Embedded: Mark, 2/2",
+            "Embedded: Mark, 1/2",
+        ];
+        assert_eq!(shown, expected);
     }
 
     /// A CMYK image file whose embedded profile can't convert: the status bar says so after Relink's count, and when a

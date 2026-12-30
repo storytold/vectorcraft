@@ -195,6 +195,53 @@ fn separate_letters_with_aki_or_tsume_are_placed_where_they_are_drawn() {
     }
 }
 
+/// An `f` with Optical kerning before an `i` without it is drawn as a letter. Laid out as a reader
+/// spaces it, the two would join, and the letter keeps its own width, not the ligature's.
+#[test]
+fn letters_set_apart_by_optical_kerning_keep_their_own_advances() {
+    let serif = CharStyle { font_family: "Source Serif 4".into(), h_scale: 150.0, ..style() };
+    let mut t = point("");
+    t.runs = vec![TextRun::new("f", CharStyle { optical_kerning: true, ..serif.clone() }), TextRun::new("i", serif)];
+    let lay = vectorcraft_text::layout(FontDb::global(), &t);
+    assert_eq!(lay.glyphs.iter().map(|g| (g.byte, g.len)).collect::<Vec<_>>(), [(0, 1), (1, 1)]);
+    let segs = text_lines(&t, &lay, false).remove(0).segs;
+    assert_eq!(segs.iter().map(|s| s.text.as_str()).collect::<Vec<_>>(), ["f", "i"]);
+    for (seg, g) in segs.iter().zip(&lay.glyphs) {
+        assert!((seg.advance - g.width).abs() < 1e-6, "{}: {} for {}", seg.text, seg.advance, g.width);
+    }
+}
+
+/// The 32nd paragraph of a lettered list is numbered "ff.", whose letters join: with spacing that is the
+/// layout's own, also when only the marker has it, the type is written as outlines. Without that
+/// spacing, with fewer `<tspan>` elements, and in a list that ends at "ee.", it is live text.
+#[test]
+fn a_marker_with_a_ligature_and_layout_spacing_is_outlined() {
+    use vectorcraft_doc::text::NumberStyle;
+    let written = |paragraphs: usize, optical_kerning: bool, kerning: Option<f64>, fractional_widths: bool, fewer_tspans: bool| {
+        let st = CharStyle { optical_kerning, kerning, ..style() };
+        let mut t = TextObject::point(Point::new(20.0, 20.0), "x\n".repeat(paragraphs).trim_end(), st);
+        t.para.list = Some(ParaList::numbered(NumberStyle::LowerLetters));
+        t.fractional_widths = fractional_widths;
+        let out = crate::export_full(&doc_of(t, vec![]), &crate::ExportOptions { fewer_tspans, ..Default::default() }, None);
+        (out.svg.contains("<text"), out.warnings.len())
+    };
+    for (optical_kerning, kerning, fractional_widths, outlined) in
+        [(false, None, true, false), (false, None, false, true), (true, None, true, true), (true, Some(10.0), true, true)]
+    {
+        let got = [31, 32].map(|paragraphs| written(paragraphs, optical_kerning, kerning, fractional_widths, false));
+        assert_eq!(
+            got,
+            [(true, 0), (!outlined, usize::from(outlined))],
+            "optical {optical_kerning}, kerning {kerning:?}, fractional widths {fractional_widths}"
+        );
+        assert_eq!(
+            written(32, optical_kerning, kerning, fractional_widths, true),
+            (true, 0),
+            "fewer tspans, optical {optical_kerning}, kerning {kerning:?}, fractional widths {fractional_widths}"
+        );
+    }
+}
+
 /// A middle dot is a character the Mojikumi sets space: type holding only middle dots is laid out
 /// again with each set that spaces them.
 #[test]
@@ -472,6 +519,41 @@ fn review11_frame_identity_is_explicit() {
         let opts = crate::ExportOptions { outline_text: mode == 0 || mode == 3, ..Default::default() };
         let svg = crate::export(&d, &opts);
         assert_eq!(svg.matches("id=\"maximum-node\"").count(), 1, "{svg}");
+    }
+}
+
+/// Type without letters that is written as outlines, with or without the object's own fill, leaves no empty
+/// group in the file, and no link around it. The same type with letters keeps its group, and SVG Source keeps an element for each object.
+#[test]
+fn blank_type_written_as_outlines_leaves_no_empty_group() {
+    use craft_svg::tree::usvg::roxmltree;
+    let export = |t: TextObject, items: Vec<AppearanceItem>, editor_markers: bool| {
+        let mut d = Document::new(300.0, 200.0);
+        let l = d.layers[0].id;
+        let mut n = Node::new(d.alloc_id(), NodeKind::Text(Box::new(t)));
+        n.name = Some("type".into());
+        n.edit_attrs(|a| a.url = "https://example.com/type".into());
+        n.appearance.items = items;
+        d.insert(Some(l), 0, n).unwrap();
+        let below = Node::path(d.alloc_id(), shapes::rectangle(Rect::new(0.0, 0.0, 9.0, 9.0)), Appearance::default_art());
+        d.insert(Some(l), 1, below).unwrap();
+        crate::export(&d, &crate::ExportOptions { outline_text: true, editor_markers, ..Default::default() })
+    };
+    let empty_groups = |svg: &str| {
+        let xml = roxmltree::Document::parse(svg).unwrap();
+        xml.descendants().filter(|n| n.has_tag_name("g") && !n.children().any(|c| c.is_element())).count()
+    };
+    for styled in [style(), stroked(StrokeAlign::Outside)] {
+        for items in [vec![], red_fill()] {
+            let of = |text: &str| TextObject::point(Point::new(20.0, 20.0), text, styled.clone());
+            let blank = export(of("   "), items.clone(), false);
+            let counts = |svg: &str| (empty_groups(svg), svg.matches("id=\"type\"").count(), svg.matches("<a ").count());
+            assert_eq!(counts(&blank), (0, 0, 0), "{blank}");
+            let letters = export(of("Hi"), items.clone(), false);
+            assert_eq!(counts(&letters), (0, 1, 1), "{letters}");
+            let source = export(of("   "), items, true);
+            assert_eq!(source.matches("id=\"type\"").count(), 1, "{source}");
+        }
     }
 }
 

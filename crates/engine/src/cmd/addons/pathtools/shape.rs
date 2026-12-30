@@ -105,11 +105,16 @@ fn carry(old: &ParametricShape, new: &ParametricShape) -> Option<Affine> {
     (!same).then(|| new.frame() * Affine::scale_non_uniform(new.width / old.width, new.height / old.height) * old.frame().inverse())
 }
 
-/// Path node `n`, shape `old`, becomes shape `new`: the node takes the transform between them
+/// Path `id` of `d`, shape `old`, becomes shape `new`: the node takes the transform between them
 /// ([`carry`]) with `sc`, and then the outline and numbers of `new` ([`shape_node`]).
-fn reshape(n: &mut Node, old: &DrawnShape, new: &DrawnShape, sc: Scaling, cmd: &str) -> Result<()> {
+fn reshape(d: &mut Document, id: NodeId, (old, new): (&DrawnShape, &DrawnShape), sc: Scaling, cmd: &str) -> Result<()> {
     let path = outline(new, cmd)?;
-    if let Some(xf) = carry(&old.shape, &new.shape) {
+    let carried = carry(&old.shape, &new.shape);
+    if carried.is_some() {
+        d.start_corner_axes([id], carried.map(|xf| (xf, sc.repeater_extent)));
+    }
+    let n = d.node_mut(id).ok_or(EngineError::NoNode(id))?;
+    if let Some(xf) = carried {
         n.transform(xf, sc.for_edit());
     }
     shape_node(n, new, path);
@@ -235,14 +240,14 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
         let base = if scales { object::scaling(s, p) } else { Scaling::default() };
         let sc = Scaling { patterns: object::transform_patterns(s, p, &[id])?, ..base };
         s.edit(EDIT, |d, sel| {
-            reshape(d.node_mut(id).ok_or(EngineError::NoNode(id))?, &old, &shape, sc, C)?;
+            reshape(d, id, (&old, &shape), sc, C)?;
             if let Some((i, m, was)) = keep
                 && let Some(now) = boxed(d, m).map(|(_, b)| b.reference_point(i))
                 && now != was
             {
                 let mut moved = shape;
                 moved.shape.center += was - now;
-                reshape(d.node_mut(id).ok_or(EngineError::NoNode(id))?, &shape, &moved, sc, C)?;
+                reshape(d, id, (&shape, &moved), sc, C)?;
             }
             // A shape named by `id` and not selected is not checked after the edit: one the edit
             // takes past the coordinate limit is an error here, and nothing changes.

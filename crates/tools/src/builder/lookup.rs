@@ -1,8 +1,9 @@
 use vectorcraft_color::{GradientGeom, GradientKind, GradientPaint};
-use vectorcraft_doc::hit::{AncestorClips, HitOptions};
+use vectorcraft_doc::hit::HitOptions;
 
 use super::clipped::{lines_of, shown, shows_an_outline};
 use super::fill_area::Masks;
+use super::live_paint_masks::masks_around;
 use super::*;
 
 pub use vectorcraft_doc::live_paint::{EDGE_NAME, FACE_NAME, LIVE_PAINT_NAME, SOURCES_NAME};
@@ -261,11 +262,13 @@ fn same_gradient_shape(a: &GradientPaint, b: &GradientPaint) -> bool {
         return false;
     }
     let angle = |g: &GradientPaint| g.geom.filter(|geom| geom.length() > 0.0).map_or(g.angle, |geom| geom.angle_deg());
-    let aspect = |g: &GradientPaint| g.geom.map_or(1.0, |geom| geom.aspect);
+    // Without a vector, a gradient has the aspect and focal point that it takes to each box.
+    let shape = |g: &GradientPaint| g.geom.map(|geom| geom.drawn_as(g.gradient.kind)).or_else(|| g.own_shape());
+    let aspect = |g: &GradientPaint| shape(g).map_or(1.0, |geom| geom.aspect);
     let focal = |g: &GradientPaint| {
-        let geom = g.geom.as_ref()?;
+        let geom = shape(g)?;
         // Measured from the ellipse's center, which loses no precision far from the origin.
-        let centered = GradientGeom { start: Point::ORIGIN, end: (geom.end - geom.start).to_point(), ..*geom };
+        let centered = GradientGeom { start: Point::ORIGIN, end: (geom.end - geom.start).to_point(), ..geom };
         Some((centered.unit_frame()?.inverse() * (geom.focal? - geom.start).to_point()).to_vec2())
     };
     let turn = (angle(a) - angle(b) + 180.0).rem_euclid(360.0) - 180.0;
@@ -597,7 +600,7 @@ pub fn live_paint_at(doc: &Document, p: Point) -> Option<NodeId> {
 pub(super) fn live_paint_at_where(doc: &Document, p: Point, opt: HitOptions, takes: impl Fn(NodeId) -> bool) -> Option<NodeId> {
     let mut hit = None;
     doc.walk(|n| {
-        if is_live_paint(n) && visible_face_at(n, p).is_some() && takes(n.id) && AncestorClips::new(doc, n.id, opt).contains(p) {
+        if is_live_paint(n) && visible_face_at(n, p).is_some() && takes(n.id) && masks_around(doc, n.id, opt).contains(p) {
             hit = Some(n.id);
         }
     });
@@ -608,8 +611,11 @@ pub(super) fn live_paint_at_where(doc: &Document, p: Point, opt: HitOptions, tak
 /// paths that the clipping masks in `n` hide. A selected Live Paint group contributes its source
 /// paths. A path that cannot be cut to its masks counts so the command can report why. Cutting many
 /// paths to their masks takes long, so keep the answer where it is needed on each frame.
-pub fn has_live_paint_outline(n: &Node) -> bool {
-    if is_live_paint(n) { sources(n).and_then(|g| g.children()).into_iter().flatten().any(|c| shows_an_outline(c)) } else { shows_an_outline(n) }
+pub fn has_live_paint_outline(doc: &Document, n: &Node) -> bool {
+    if !is_live_paint(n) {
+        return shows_an_outline(doc, n);
+    }
+    sources(n).and_then(|g| g.children()).into_iter().flatten().any(|c| shows_an_outline(doc, c))
 }
 
 /// Which members of an object [`collect_members`] collects: paths and compound paths, without guides
@@ -721,7 +727,7 @@ fn mappable(path: &PathData) -> bool {
 pub fn shapes_for<'a>(doc: &'a Document, roots: &[NodeId]) -> (Vec<po::Shape>, Vec<&'a Node>) {
     let mut shown = vec![];
     for n in roots.iter().filter_map(|id| doc.node(*id)) {
-        shown_paths(n, &mut shown);
+        shown_paths(doc, n, &mut shown);
     }
     let shown = shown.into_iter().filter(|s| mappable(&s.path));
     shown.enumerate().map(|(i, s)| (po::Shape::new(s.path, s.rule, i as u64), s.leaf)).unzip()
@@ -743,7 +749,7 @@ fn shapes_of<'a>(doc: &'a Document, roots: &[NodeId], take: Take) -> (Vec<po::Sh
     let mut used = vec![];
     for l in lv {
         if take.uses(l)
-            && let Some((p, r)) = if take.whole_clip(l) { clip_area(l) } else { node_outline(l) }
+            && let Some((p, r)) = if take.whole_clip(l) { clip_area(doc, l) } else { node_outline(l) }
             && mappable(&p)
         {
             shapes.push(po::Shape::new(p, r, used.len() as u64));
@@ -782,7 +788,7 @@ pub fn shape_builder_shapes<'a>(doc: &'a Document, roots: &[NodeId], open_filled
 
 /// The paths and compound paths of `roots` that bound Fill Area areas, whatever clips them, keyed by
 /// leaf index, with the objects they came from: the open subpaths of filled paths are closed where
-/// that encloses an area (the fill bounds a region, as if an invisible edge closed it) when
+/// that encloses an area (the fill bounds a region, as if an invisible straight edge closed it) when
 /// `open_filled_as_closed`. Unfilled open paths and straight lines stay open and cut the regions
 /// they cross, and so do filled open paths without `open_filled_as_closed` or whose fills Don't Fill
 /// Open Paths keeps from drawing ([`fill_closes`]). A path, face or edge
@@ -810,7 +816,9 @@ fn outlines_of<'a>(doc: &'a Document, roots: &[NodeId], open_filled_as_closed: b
             continue;
         }
         for sp in s.path.subpaths.iter_mut().filter(|sp| !sp.closed) {
-            sp.closed = po::encloses_area(sp);
+            if po::encloses_area(sp) {
+                *sp = sp.closed_for_fill();
+            }
         }
     }
     (shapes, leaves)

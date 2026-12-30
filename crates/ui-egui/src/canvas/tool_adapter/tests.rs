@@ -621,6 +621,7 @@ fn rotate_tool_mid_drag_b_toggles_box_only_handles_repeat_and_alt_and_resets() {
             egui::Event::PointerMoved(start),
             btn(start, true, egui::Modifiers::NONE),
             key_b(true, false, egui::Key::B, egui::Modifiers::NONE),
+            egui::Event::Text("b".into()),
             key_b(false, false, egui::Key::B, egui::Modifiers::NONE),
         ],
     );
@@ -673,9 +674,9 @@ fn rotate_tool_mid_drag_b_toggles_box_only_handles_repeat_and_alt_and_resets() {
     // 3f. Holding B past the mouse release must not switch to Paintbrush on repeated press events (even `repeat: false`).
     app_step(&mut app, vec![egui::Event::PointerMoved(start), btn(start, true, egui::Modifiers::NONE)]);
     app_step(&mut app, vec![egui::Event::PointerMoved(moved)]);
-    app_step(&mut app, vec![key_b(true, false, egui::Key::B, egui::Modifiers::NONE)]);
+    app_step(&mut app, vec![key_b(true, false, egui::Key::B, egui::Modifiers::NONE), egui::Event::Text("b".into())]);
     app_step(&mut app, vec![btn(moved, false, egui::Modifiers::NONE)]);
-    app_step(&mut app, vec![key_b(true, false, egui::Key::B, egui::Modifiers::NONE)]);
+    app_step(&mut app, vec![key_b(true, false, egui::Key::B, egui::Modifiers::NONE), egui::Event::Text("b".into())]);
     assert_eq!(app.session.tool_id(), "rotate", "holding B past mouse release must stay on Rotate");
     app_step(&mut app, vec![key_b(false, false, egui::Key::B, egui::Modifiers::NONE)]);
     app.run("edit.undo", json!({})).unwrap();

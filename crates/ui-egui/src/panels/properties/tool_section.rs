@@ -20,26 +20,37 @@ use super::tool_rows::{RowsOf, dimension_rows, option_rows, range_message};
 use crate::VectorcraftApp;
 use crate::dialogs::tool_options::ToolRows;
 
-/// A value being typed or scrubbed in the Tool Options section, not committed yet. The docked canvas is drawn before
-/// the panels, so a press on it sets the value itself ([`commit_tool_draft`]).
+/// A tool option being typed or scrubbed. A canvas press can set it before the field commits.
 #[derive(Clone, Debug)]
-pub(super) struct ToolDraft {
+pub(crate) struct ToolDraft {
     /// What the fields edited when the value was typed.
     target: EditTarget,
     /// The option's key in `tool.setOption`.
-    key: &'static str,
+    pub(crate) key: &'static str,
     /// The press-ready value in option units, if the current edit has one.
-    value: Option<f64>,
+    pub(crate) value: Option<f64>,
     /// The stored option at the time of the edit.
     before: Option<f64>,
     /// The section was drawn since [`drop_unshown_tool_draft`] last ran.
     shown: bool,
 }
 
+impl ToolDraft {
+    /// Whether the field still edits the option it began with.
+    fn matches(&self, target: &EditTarget, options: &Value) -> bool {
+        self.target.holds(self.key, target) && options[self.key].as_f64() == self.before
+    }
+
+    /// Whether the Control bar field still shows the same option in the same units.
+    pub(crate) fn matches_bar(&self, target: &EditTarget, options: &Value) -> bool {
+        self.target.same_fields(target) && self.matches(target, options)
+    }
+}
+
 /// The document and tool the section edits, and the settings that affect its fields. A draft is dropped when its
 /// field's target changes ([`EditTarget::holds`]).
 #[derive(Clone, Copy, Debug)]
-pub(super) struct EditTarget {
+pub(crate) struct EditTarget {
     /// The active document's uid, used in the Properties field ids.
     document: Option<u64>,
     /// The number of times the active document has been reverted.
@@ -60,7 +71,7 @@ pub(super) struct EditTarget {
 
 impl EditTarget {
     /// Captures the document, tool and field settings of the active Tool Options section.
-    pub(super) fn of(app: &VectorcraftApp) -> Self {
+    pub(crate) fn of(app: &VectorcraftApp) -> Self {
         let tool = app.session.tool_id();
         let options = app.session.tool_options_of(tool);
         EditTarget {
@@ -81,7 +92,7 @@ impl EditTarget {
     }
 
     /// Identifies rows by the active document, its revert count, the tool and the length settings.
-    pub(super) fn fields_id(&self) -> (Option<u64>, u64, &'static str, &'static str, bool) {
+    pub(crate) fn fields_id(&self) -> (Option<u64>, u64, &'static str, &'static str, bool) {
         (self.document, self.reverts, self.tool, self.unit, self.bare_points)
     }
 
@@ -109,10 +120,10 @@ impl EditTarget {
     }
 }
 
-/// Sets the Tool Options draft before the tool handles the press. On the docked canvas, the field commits later in
-/// the pass and finds the value set. In a floating document window, the field may still be editing when the press
-/// arrives, and this sets the value the same way. An error goes to the status bar.
+/// Sets pending tool options from the Control bar and Properties before the tool handles a press.
+/// A field that commits later finds its value already set. An error goes to the status bar.
 pub(crate) fn commit_tool_draft(app: &mut VectorcraftApp) {
+    crate::toolbar::commit_bar_tool_draft(app);
     if let Some(draft) = app.ui.properties_panel.tool_draft.take()
         && let Some(value) = draft.value
         && panel_shows_options(app)
@@ -137,9 +148,11 @@ pub(crate) fn commit_tool_draft_on_press(app: &mut VectorcraftApp, ui: &Ui) {
 
 /// Forgets pending edits and saves on press when their section was hidden in the pass that ends.
 pub(crate) fn drop_unshown_tool_draft(app: &mut VectorcraftApp) {
-    let draft = &mut app.ui.properties_panel.tool_draft;
-    if draft.as_mut().is_some_and(|draft| !std::mem::take(&mut draft.shown)) {
-        *draft = None;
+    let panel = &mut app.ui.properties_panel;
+    for draft in [&mut panel.tool_draft, &mut panel.bar_tool_draft] {
+        if draft.as_mut().is_some_and(|draft| !std::mem::take(&mut draft.shown)) {
+            *draft = None;
+        }
     }
     let draft = &mut app.ui.properties_panel.rows_draft;
     if draft.as_mut().is_some_and(|draft| !std::mem::take(&mut draft.shown)) {
@@ -247,8 +260,7 @@ fn liquify_fields(app: &mut VectorcraftApp, ui: &mut Ui, tool: &'static str) {
     Field::new(tl!("Intensity")).show(ui, |ui, _| {
         let field = NumberField::new(tl!("Intensity"), Bind::given(intensity))
             .unit_kind(UnitKind::Percent)
-            // The dialog's range.
-            .range(1.0..=100.0)
+            .range(0.0..=100.0)
             .whole_steps()
             .commit_decimals(0)
             .enabled(!pressure)
@@ -381,17 +393,21 @@ impl<'a> ToolEdits<'a> {
 }
 
 fn take_number_draft(app: &mut VectorcraftApp, options: &serde_json::Value, target: &EditTarget) -> Option<ToolDraft> {
-    app.ui.properties_panel.tool_draft.take().filter(|draft| draft.target.holds(draft.key, target) && options[draft.key].as_f64() == draft.before)
+    app.ui.properties_panel.tool_draft.take().filter(|draft| draft.matches(target, options))
 }
 
-fn track_number_draft(
+/// Keeps a typed number for a canvas press and clears the field's draft when the edit ends or is rejected.
+/// The painted text can be a known plain number or known nonliteral input, which withdraws the pending value.
+/// A focused field with unseen text can keep its draft while nothing edits the text. With no focused text,
+/// the tracker uses the widget's update, if there is one.
+pub(crate) fn track_number_draft(
     draft: &mut Option<ToolDraft>,
     edit_target: EditTarget,
     key: &'static str,
     before: Option<f64>,
     shown: Option<f64>,
     (out, text): (&NumberOutput, Option<Option<bool>>),
-    to_option: fn(f64) -> f64,
+    to_option: impl FnOnce(f64) -> f64,
 ) {
     let events = &out.edit.events;
     let current = draft.as_ref().is_some_and(|draft| draft.key == key);
@@ -457,7 +473,7 @@ fn option_form_fields(app: &mut VectorcraftApp, ui: &mut Ui, tool: &'static str)
 /// Records a range message on commit and reads the field's painted text. A focused field that paints no text counts
 /// as unknown while the input leaves its text alone. If input may have edited the unseen text, the field has no
 /// press-ready number.
-fn show_number(ui: &mut Ui, field: NumberField<'_>, range_status: &mut Option<String>) -> (NumberOutput, Option<Option<bool>>) {
+pub(crate) fn show_number(ui: &mut Ui, field: NumberField<'_>, range_status: &mut Option<String>) -> (NumberOutput, Option<Option<bool>>) {
     let ctx = ui.ctx().clone();
     let layer = ui.layer_id();
     let start = painted_shapes(ui);

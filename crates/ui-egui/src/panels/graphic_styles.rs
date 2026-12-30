@@ -37,7 +37,8 @@ use craft::ui::patterns::presets::{
 };
 use craft::ui::popover::Popover;
 use craft::ui::primitives::{
-    ContentPainterCx, IconSpec, PaintShape, Priority, Revision, ThumbPaint, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions, Thumbnails,
+    ContentPainterCx, IconSpec, PaintShape, Priority, Revision, TextureKey, ThumbPaint, ThumbRender, ThumbRequest, ThumbSource, ThumbnailOptions,
+    Thumbnails,
 };
 use craft::ui::runtime::commands::{CommandRef, CommandState, CommandStates};
 use craft::ui::runtime::env::Env;
@@ -175,13 +176,43 @@ const STYLE_THUMBS: &str = "vc-style-thumbs";
 const POPUP_STYLE_THUMBS: &str = "vc-style-popup-thumbs";
 
 /// Thumbnail caches separate styles from libraries that use the same name, and the independently configured popup.
-fn thumbnails(ctx: &egui::Context, salt: &'static str) -> Thumbnails<StyleKey> {
+fn thumbnails<K: TextureKey>(ctx: &egui::Context, salt: &'static str) -> Thumbnails<K> {
     Thumbnails::in_context(ctx, salt, ThumbnailOptions::new())
+}
+
+/// A document's style as the key of its picture: the document's uid and the style's name.
+type DocumentStyle = (u64, StyleKey);
+
+/// The pictures of the documents' styles in `store`, [`STYLE_THUMBS`] or [`POPUP_STYLE_THUMBS`].
+fn document_thumbnails(ctx: &egui::Context, store: &'static str) -> Thumbnails<DocumentStyle> {
+    thumbnails(ctx, store)
+}
+
+/// The large picture [`object_preview`] keeps: its document's uid, what it shows, and the texture.
+type LargePicture = (u64, egui::Id, TextureHandle);
+
+/// Where `ctx` keeps the [`LargePicture`].
+fn large_picture_slot() -> egui::Id {
+    egui::Id::unique("gs-large")
+}
+
+/// Keeps the pictures of the styles of the documents `open` (uids): those of the panel and of the Control bar's pop-up,
+/// and the large one of the tips.
+pub(crate) fn retain_open(ctx: &egui::Context, open: &[u64]) {
+    for store in [STYLE_THUMBS, POPUP_STYLE_THUMBS] {
+        document_thumbnails(ctx, store).retain(ctx, |(uid, _)| open.contains(uid));
+    }
+    let slot = large_picture_slot();
+    ctx.data_mut(|data| {
+        if data.get_temp::<LargePicture>(slot).is_some_and(|(uid, ..)| !open.contains(&uid)) {
+            data.remove::<LargePicture>(slot);
+        }
+    });
 }
 
 thread_local! {
     // PLAN: the sheet drops RENDERER, but `render` and `render_object` need one renderer that outlives a call.
-    static RENDERER: RefCell<vectorcraft_render::Renderer> = RefCell::new(vectorcraft_render::Renderer::new());
+    static RENDERER: vectorcraft_render::KeptRenderer = vectorcraft_render::KeptRenderer::new();
 }
 
 // ---------- thumbnails ----------
@@ -308,14 +339,14 @@ impl<'a> Paints<'a> {
     }
 }
 
-/// Hash the appearance, transparency, referenced patterns, color mode, and active color settings
-/// and profiles of `g`. For a style that draws with a brush ([`Paints::draws_with_brush`]), include
+/// Hash the appearance, transparency, referenced patterns, color mode, active color settings
+/// and profiles, and installed plug-ins of `g`. For a style that draws with a brush ([`Paints::draws_with_brush`]), include
 /// the hash of the entire brush list that [`render`] makes available to pattern tiles and brush
 /// artwork. For a style that can mix two spot inks ([`may_mix_inks`]), include the hash of the
 /// document's inks.
 fn look_hash(paints: Paints, brush_hash: u64, ink_hash: u64, g: &GraphicStyle) -> u64 {
     let mut h = DefaultHasher::new();
-    super::color_key().hash(&mut h);
+    super::picture_key().hash(&mut h);
     serde_json::to_vec(&(&g.appearance, g.opacity, g.blend, g.isolate, g.knockout, paints.mode)).unwrap_or_default().hash(&mut h);
     for it in &g.appearance.items {
         if let Paint::Pattern { pattern, .. } = it.paint()
@@ -333,10 +364,10 @@ fn look_hash(paints: Paints, brush_hash: u64, ink_hash: u64, g: &GraphicStyle) -
     h.finish()
 }
 
-/// [`look_hash`] of every style of the active document, computed once per revision and color context.
+/// [`look_hash`] of every style of the active document, computed once per revision, color context and set of plug-ins.
 fn look_hashes(panel: &mut GraphicStylesPanel, app: &VectorcraftApp) -> Arc<Vec<u64>> {
     let Some(st) = app.session.active() else { return Arc::default() };
-    let key = (st.uid, st.revision, super::color_key());
+    let key = (st.uid, st.revision, super::picture_key());
     match &panel.looks {
         Some((k, looks)) if *k == key => looks.clone(),
         _ => {
@@ -415,6 +446,8 @@ fn thumb_revision(hash: u64, look: ThumbLook) -> Revision {
 pub(crate) struct StyleThumbs<'a> {
     uid: u64,
     revision: u64,
+    /// The color settings and plug-ins the thumbnails are drawn with ([`super::picture_key`]).
+    pictures: u64,
     #[memo_props(covered_by = "revision", reason = "a document version's styles are fixed")]
     d: &'a Document,
     #[memo_props(covered_by = "revision", reason = "worked out once from the document version")]
@@ -423,9 +456,16 @@ pub(crate) struct StyleThumbs<'a> {
     store: &'static str,
 }
 
-impl ThumbSource<StyleKey> for StyleThumbs<'_> {
-    fn revision(&self, key: &StyleKey, _: &ThumbRequest) -> Revision {
-        let look = self.d.graphic_style_index(key).map(|i| {
+impl StyleThumbs<'_> {
+    /// Paints the thumbnail of the document's style `name` into `rect` ([`paint_thumb`]).
+    fn paint(&self, cx: &ContentPainterCx<'_>, rect: Rect, name: &StyleKey) {
+        paint_thumb(cx, rect, self.store, self, &(self.uid, name.clone()));
+    }
+}
+
+impl ThumbSource<DocumentStyle> for StyleThumbs<'_> {
+    fn revision(&self, (_, name): &DocumentStyle, _: &ThumbRequest) -> Revision {
+        let look = self.d.graphic_style_index(name).map(|i| {
             self.looks.get(i).copied().unwrap_or_else(|| {
                 let g = &self.d.graphic_styles[i];
                 let (paints, one) = (Paints::of(self.d), std::slice::from_ref(g));
@@ -435,8 +475,8 @@ impl ThumbSource<StyleKey> for StyleThumbs<'_> {
         thumb_revision(look.unwrap_or_default(), self.look)
     }
 
-    fn render(&self, key: &StyleKey, request: &ThumbRequest) -> ThumbRender {
-        let Some(g) = self.d.graphic_style(key) else { return ThumbRender::Blank };
+    fn render(&self, (_, name): &DocumentStyle, request: &ThumbRequest) -> ThumbRender {
+        let Some(g) = self.d.graphic_style(name) else { return ThumbRender::Blank };
         render(Paints::of(self.d), g, self.look, request.side).map_or(ThumbRender::Blank, ThumbRender::Ready)
     }
 }
@@ -466,7 +506,7 @@ pub(super) fn library_thumbnail(app: &VectorcraftApp, style: &LibStyle) -> Thumb
 
 /// Paint `key`'s thumbnail of `source`, kept in the cache named `store` ([`thumbnails`]), into `rect`; white until the
 /// picture is there.
-fn paint_thumb(cx: &ContentPainterCx<'_>, rect: Rect, store: &'static str, source: &dyn ThumbSource<StyleKey>, key: &StyleKey) {
+fn paint_thumb<K: TextureKey>(cx: &ContentPainterCx<'_>, rect: Rect, store: &'static str, source: &dyn ThumbSource<K>, key: &K) {
     let ctx = cx.painter.ctx().clone();
     let thumbs = thumbnails(&ctx, store);
     let request = ThumbRequest::for_cell(rect.width().max(rect.height()), ctx.pixels_per_point());
@@ -483,13 +523,13 @@ fn paint_thumb(cx: &ContentPainterCx<'_>, rect: Rect, store: &'static str, sourc
 /// want of memory ([`crate::ink_retry`]).
 fn object_preview(app: &VectorcraftApp, ctx: &egui::Context, g: &GraphicStyle, look: u64, preview: Preview, px: u32) -> Option<TextureHandle> {
     let st = app.session.active()?;
-    let slot = egui::Id::unique("gs-large");
+    let slot = large_picture_slot();
     let trim = vectorcraft_render::effects::stroke::trim_generation();
     let selected = st.selection.objects.first().copied();
     let shown = (st.uid, st.revision, selected, look, px, preview, app.session.prefs.override_char_color, trim);
     let kept = crate::ink_retry::KeptPicture::new(ctx, "gs-large", shown);
     let key = egui::Id::unique((shown, kept.tries()));
-    if let Some((k, tex)) = ctx.data(|d| d.get_temp::<(egui::Id, TextureHandle)>(slot))
+    if let Some((_, k, tex)) = ctx.data(|d| d.get_temp::<LargePicture>(slot))
         && k == key
     {
         return Some(tex);
@@ -499,7 +539,8 @@ fn object_preview(app: &VectorcraftApp, ctx: &egui::Context, g: &GraphicStyle, l
         None => render(Paints::of(&st.doc), g, ThumbLook::of(app, preview), px),
     })?;
     let tex = ctx.load_texture("gs-large", image, egui::TextureOptions::LINEAR);
-    ctx.data_mut(|d| d.insert_temp(slot, (key, tex.clone())));
+    let picture: LargePicture = (st.uid, key, tex.clone());
+    ctx.data_mut(|d| d.insert_temp(slot, picture));
     Some(tex)
 }
 
@@ -552,7 +593,7 @@ fn large_tip(app: &VectorcraftApp, thumbs: &StyleThumbs, ui: &mut Ui, key: &Styl
 fn style_source(thumbs: StyleThumbs<'_>, in_place: bool) -> PresetSource<'_, StyleKey> {
     let fns = PresetFns::new(|t: &StyleThumbs, _| t.d.graphic_styles.iter().map(|g| PresetRow::item(g.name.clone(), g.name.clone(), 0)).collect())
         .can_delete(|t, key| key != DEFAULT_GRAPHIC_STYLE && t.d.graphic_style_index(key).is_some())
-        .thumb(|t, cx, rect, info| paint_thumb(cx, rect, t.store, t, info.key));
+        .thumb(|t, cx, rect, info| t.paint(cx, rect, info.key));
     let fns = if in_place { fns.can_rename(|_, key| key != DEFAULT_GRAPHIC_STYLE) } else { fns.can_rename(|_, _| false) };
     PresetSource::new(thumbs, fns)
 }
@@ -575,7 +616,7 @@ fn rename_key(ctx: &egui::Context, list: egui::Id) -> bool {
 /// `preview`.
 fn style_thumbs<'a>(app: &VectorcraftApp, doc: &'a Document, looks: &'a [u64], preview: Preview, store: &'static str) -> StyleThumbs<'a> {
     let (uid, revision) = app.session.active().map_or((0, 0), |st| (st.uid, st.revision));
-    StyleThumbs { uid, revision, d: doc, looks, look: ThumbLook::of(app, preview), store }
+    StyleThumbs { uid, revision, pictures: super::picture_key(), d: doc, looks, look: ThumbLook::of(app, preview), store }
 }
 
 /// The styles selected in the panel (those still in the document), in panel order.
@@ -971,7 +1012,7 @@ fn style_chip(app: &mut VectorcraftApp, ui: &mut Ui, open: bool) -> Option<Butto
     let shown = linked.clone().unwrap_or_default();
     // Decorative: the chip's description names the style.
     let face = Picture::painter("", ThumbAspect::SQUARE, move |cx, rect| {
-        paint_thumb(cx, rect, STYLE_THUMBS, &thumbs, &shown);
+        thumbs.paint(cx, rect, &shown);
     });
     let chip = Button::new(tl!("Graphic Styles"))
         .painted("")
@@ -1200,7 +1241,8 @@ impl LibStyle {
 type LibStyles = Arc<Vec<LibStyle>>;
 
 thread_local! {
-    /// The libraries the library panel showed, with their styles' looks (computed once per library and color context).
+    /// The libraries the library panel showed, with their styles' looks (computed once per library, color context and set
+    /// of plug-ins).
     static SHOWN_LIBS: RefCell<Vec<(Arc<StyleLibrary>, u64, LibStyles)>> = const { RefCell::new(Vec::new()) };
 }
 
@@ -1208,8 +1250,8 @@ thread_local! {
 fn shown_library(lib: Arc<StyleLibrary>) -> LibStyles {
     SHOWN_LIBS.with(|c| {
         let mut c = c.borrow_mut();
-        let color = super::color_key();
-        if let Some((_, _, shown)) = c.iter().find(|(l, k, _)| Arc::ptr_eq(l, &lib) && *k == color) {
+        let pictures = super::picture_key();
+        if let Some((_, _, shown)) = c.iter().find(|(l, k, _)| Arc::ptr_eq(l, &lib) && *k == pictures) {
             return shown.clone();
         }
         let paints = Paints::library(&lib);
@@ -1220,7 +1262,7 @@ fn shown_library(lib: Arc<StyleLibrary>) -> LibStyles {
         if c.len() >= 16 {
             c.remove(0);
         }
-        c.push((lib, color, shown.clone()));
+        c.push((lib, pictures, shown.clone()));
         shown
     })
 }
@@ -1408,6 +1450,75 @@ mod tests {
         assert_eq!(carried.name, "Dragged Style");
     }
 
+    /// The style pictures of a closed document go with it, those of a document still open stay, and none are left when
+    /// the last document closes: in the panel, in the Control bar's pop-up and the large one of the tips.
+    #[test]
+    fn a_closed_documents_style_pictures_are_dropped() {
+        type Draw = fn(&mut VectorcraftApp, &mut Ui);
+        let views: [(&'static str, Draw); 2] = [(STYLE_THUMBS, show), (POPUP_STYLE_THUMBS, popover)];
+        for (store, draw) in views {
+            let mut app = app();
+            app.run("graphicStyle.new", json!({"name": "First"})).unwrap();
+            let mut panel = crate::tests::panel_harness::Panel::new(app, draw);
+            panel.frame();
+            let ctx = panel.ctx().clone();
+            let kept = |name: &str| {
+                let mut found = false;
+                document_thumbnails(&ctx, store).retain(&ctx, |(_, key)| {
+                    found |= key == name;
+                    true
+                });
+                found
+            };
+            let large = || ctx.data(|data| data.get_temp::<LargePicture>(large_picture_slot())).map(|(uid, ..)| uid);
+            assert!(kept("First"), "{store} has the style's picture");
+            {
+                let app = panel.app();
+                let doc = Arc::clone(&app.session.active().unwrap().doc);
+                assert!(object_preview(&app, &ctx, &doc.graphic_styles[0], 0, Preview::Square, 32).is_some());
+                let uid = app.session.active().unwrap().uid;
+                retain_open(&ctx, &[uid]);
+                assert_eq!(large(), Some(uid), "another document closed");
+            }
+            {
+                let mut app = panel.app();
+                app.run("file.new", json!({"width": 100, "height": 100})).unwrap();
+                app.run("shape.rectangle", json!({"x": 0, "y": 0, "width": 50, "height": 50})).unwrap();
+                app.run("graphicStyle.new", json!({"name": "Second"})).unwrap();
+            }
+            panel.frame();
+            panel.frame();
+            assert!(kept("First") && kept("Second"), "{store}");
+
+            let mut app = panel.app();
+            app.sync_views();
+            let mut close = || {
+                app.session.execute("file.close", &json!({"index": 0})).unwrap();
+                app.sync_views();
+                crate::closed_memory::release(&mut app, &ctx);
+            };
+            close();
+            assert_eq!((kept("First"), kept("Second"), large()), (false, true, None), "{store}");
+            close();
+            assert_eq!(document_thumbnails(&ctx, store).cache().statistics(&ctx).entries, 0, "{store} without a document");
+        }
+    }
+
+    /// A style's picture that a closed document painted goes also when an open document has a style of that name.
+    #[test]
+    fn a_closed_documents_picture_of_a_shared_name_is_dropped() {
+        let mut app = app();
+        let open = app.session.active().unwrap().uid;
+        app.session.execute("file.new", &json!({"width": 100, "height": 100})).unwrap();
+        let mut panel = crate::tests::panel_harness::Panel::new(app, show);
+        panel.frame();
+        let ctx = panel.ctx().clone();
+        let entries = || document_thumbnails(&ctx, STYLE_THUMBS).cache().statistics(&ctx).entries;
+        assert!(entries() > 0, "the panel has pictures of the default styles");
+        retain_open(&ctx, &[open]);
+        assert_eq!(entries(), 0);
+    }
+
     fn doc(app: &VectorcraftApp) -> Document {
         (*app.session.active().unwrap().doc).clone()
     }
@@ -1496,7 +1607,8 @@ mod tests {
         let rev = |app: &VectorcraftApp, panel: &mut GraphicStylesPanel, i: usize, preview: Preview| {
             let d = doc(app);
             let looks = look_hashes(panel, app);
-            style_thumbs(app, &d, &looks, preview, STYLE_THUMBS).revision(&d.graphic_styles[i].name, &request)
+            let thumbs = style_thumbs(app, &d, &looks, preview, STYLE_THUMBS);
+            thumbs.revision(&(thumbs.uid, d.graphic_styles[i].name.clone()), &request)
         };
         app.session.execute("paint.setFill", &json!({"color": "#ff0000"})).unwrap();
         app.session.execute("graphicStyle.new", &json!({"name": "Red"})).unwrap();
@@ -1528,6 +1640,7 @@ mod tests {
     /// Library memoization includes rendering settings and keeps empty libraries empty.
     #[test]
     fn library_style_thumbnails_follow_color_settings() {
+        let _steady = vectorcraft_plugins::steady::steady_plugins();
         let lib = Arc::new(StyleLibrary {
             name: "Plain".into(),
             styles: vec![GraphicStyle::new("Gray", Appearance::basic(Paint::solid(Color::gray(0.9)), Paint::None, 0.0))],

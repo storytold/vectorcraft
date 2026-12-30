@@ -34,7 +34,7 @@
 @msg	each of `items` is {kind, item}	`items`-ის თითოეული ჩანაწერი არის {kind, item}
 @msg	files must be {name, dataBase64}	files უნდა იყოს {name, dataBase64}
 @msg	give `matches`: [{kind, name, target}]	მიუთითეთ `matches`: [{kind, name, target}]
-@msg	give color, none, swatch, gradient or opacity	მიუთითეთ color, none, swatch, gradient ან opacity
+@msg	give color, none, swatch, gradient, pattern or opacity	მიუთითეთ color, none, swatch, gradient, pattern ან opacity
 @msg	give the settings to change, e.g. {"formats"}]}	მიუთითეთ შესაცვლელი პარამეტრები, მაგ. {"formats"}]}
 @msg	give {key, value} or {values}	მიუთითეთ {key, value} ან {values}
 @msg	missing `map` (rows [{from, to}] or {current})	აკლია `map` (სტრიქონები [{from, to}] ან {current})
@@ -4857,6 +4857,12 @@ digits	Malayalam	მალაიალამური
 	Fill new strokes	ახალი შემოხაზვების შევსება
 	The document has no colour swatches.	დოკუმენტს ფერის ნიმუშები არ აქვს.
 	Style Name:	სტილის სახელი:
+page-box	Art	ნახატი
+page-box	Bleed	ჭრისპირა არე
+page-box	Bounding Box	შემომსაზღვრელი ჩარჩო
+page-box	Crop	ჩამოჭრა
+page-box	Media	გვერდის სრული ზომა
+page-box	Trim	საბოლოო ზომა
 	Crop To	ჩამოჭრა:
 	e.g. 1-3, 5	მაგ. 1-3, 5
 	First Page	პირველი გვერდი

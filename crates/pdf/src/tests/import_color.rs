@@ -1024,6 +1024,37 @@ fn ink_names_never_clash_with_the_document_swatches() {
     assert!(d.swatch(&renamed).unwrap().spot);
 }
 
+/// The inks of a CMYK image in a soft mask's art are noted as inks that go through the color settings in
+/// force, as those of its CMYK paints are. Art in RGB, and an image in RGB, note none.
+#[test]
+fn the_inks_of_an_image_in_a_mask_are_noted() {
+    use vectorcraft_doc::cmyk::Inks;
+    use vectorcraft_doc::source_icc::watch_inks;
+    use vectorcraft_doc::{ImageBlob, ImageObject};
+
+    let file = craft::pdf::syntax::Pdf::new(pdf(&[PdfPage::new(10.0, 10.0, "")], None)).unwrap();
+    let mut colors = Colors::new(&file, vec![]);
+    let mut png = vec![];
+    image::RgbImage::new(1, 1).write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
+    let inks = ImageBlob::cmyk_tiff(&Inks::new(1, 1, vec![255, 0, 0, 0]).unwrap()).unwrap();
+    let images = [("inks".to_string(), inks), ("rgb".to_string(), ImageBlob::new("image/png", png))].into_iter().collect();
+    let image = |key: &str| {
+        let xf = kurbo::Affine::IDENTITY;
+        let im = ImageObject { key: key.into(), width: 1, height: 1, xf, link: None, placement: Default::default(), pixels: None };
+        Node::new(NodeId(0), NodeKind::Image(Box::new(im)))
+    };
+    let square = |c: Color| {
+        let look = Appearance::basic(Paint::solid(c), Paint::None, 0.0);
+        Node::path(NodeId(0), shapes::rectangle(Rect::new(0.0, 0.0, 10.0, 10.0)), look)
+    };
+    let cases = [(image("inks"), true), (image("rgb"), false), (square(Color::cmyk(1.0, 0.0, 0.0, 0.0)), true), (square(Color::WHITE), false)];
+    for (art, holds_inks) in cases {
+        let (own, noted) = watch_inks(|| colors.mask_inks(&art, &images));
+        assert!(own.is_none(), "the file has no profile");
+        assert_eq!(noted.is_some_and(|noted| noted.settings().is_some()), holds_inks, "{:?}", art.kind);
+    }
+}
+
 #[test]
 fn colour_spaces_are_read_from_the_interpreters_debug_form() {
     let pdf = craft::pdf::syntax::Pdf::new(pdf(&[PdfPage::new(10.0, 10.0, "")], None)).unwrap();

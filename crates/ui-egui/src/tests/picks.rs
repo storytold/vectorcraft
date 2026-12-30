@@ -237,6 +237,12 @@ fn direct_place_refuses_paths_that_are_not_a_list() {
 #[test]
 fn a_pdf_automation_asked_for_is_not_opened_when_its_save_panel_answers() {
     let mut app = app();
+    let opened = Rc::new(RefCell::new(Vec::new()));
+    let seen = opened.clone();
+    app.services.open_file = Some(Box::new(move |path| {
+        seen.borrow_mut().push(path.to_owned());
+        Ok(())
+    }));
     let picker = scripted_sheets(&mut app, true);
     app.run("file.new", json!({"width": 100, "height": 80})).unwrap();
     app.run("shape.rectangle", json!({"x": 10, "y": 10, "width": 30, "height": 20})).unwrap();
@@ -249,13 +255,15 @@ fn a_pdf_automation_asked_for_is_not_opened_when_its_save_panel_answers() {
     picker.answer_saved("/art/automated.pdf", None);
     let urls = opened_urls(&mut app);
     assert_eq!(picker.written(), ["/art/automated.pdf"]);
-    assert!(urls.is_empty(), "{urls:?}");
+    assert!(urls.is_empty() && opened.borrow().is_empty(), "{urls:?}");
 
     let _ = app.run("file.export.pdf", view);
-    picker.answer_saved("/art/mine.pdf", None);
+    let path = "/art/mine (100%).pdf";
+    picker.answer_saved(path, None);
     let urls = opened_urls(&mut app);
-    assert_eq!(picker.written(), ["/art/automated.pdf", "/art/mine.pdf"]);
-    assert!(matches!(urls.as_slice(), [url] if url.ends_with("/art/mine.pdf")), "{urls:?}");
+    assert_eq!(picker.written(), ["/art/automated.pdf", path]);
+    assert_eq!(*opened.borrow(), [std::path::absolute(path).unwrap().to_string_lossy().into_owned()]);
+    assert!(urls.is_empty(), "the ordinary export opens in the system viewer, not the browser");
 }
 
 /// A replace question automation asked while confined to a folder: what Replace allows runs as

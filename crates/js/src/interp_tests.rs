@@ -927,6 +927,124 @@ fn strict_writes_are_separate_from_es5_strict() {
     assert_eq!(realm.run("Object.preventExtensions(this); newName = 1; typeof newName"), Ok(JsValue::String("undefined".into())));
 }
 
+/// A realm that reads `const` statements ([`Options::var_constants`]).
+fn var_constants() -> Realm {
+    Realm::with_options(Options { var_constants: true, ..Options::default() }, Limits::default())
+}
+
+#[test]
+fn a_const_statement_declares_a_script_name_as_var_does_and_makes_it_read_only() {
+    for (src, want) in [
+        ("const a = 1, b = a + 1; a + ',' + b", "1,2"),
+        // Assignments leave it, compound ones and a later `var` included.
+        ("const a = 1; a = 2; a += 5; a++; var a = 3; String(a)", "1"),
+        ("const a = 1; for (a in { x: 1 }) {} String(a)", "1"),
+        // The object it holds is not read-only.
+        ("const o = {}; o.x = 1; String(o.x)", "1"),
+        // The name is there before the declaration runs, and outside the block it stands in.
+        ("var before = typeof a; { const a = 1; } before + a", "undefined1"),
+        ("if (true) const a = 1; String(a)", "1"),
+        // A variable the script had already is made read-only too.
+        ("var a = 1; const a = 2; a = 3; String(a)", "2"),
+        // A declaration that runs again gives the constant its new value.
+        ("var s = ''; for (var i = 0; i < 3; i++) { const a = i; a = 9; s += a; } s", "012"),
+        ("eval('const e = 1; e = 2; e') + eval('const e = 5; e') + ''", "6"),
+        // The value's own code removed the name: the declaration makes it again.
+        ("eval('const a = (delete this.a, 1)'); a = 2; String(a)", "1"),
+        // The names of strict mode eval code are in no object.
+        ("String(eval(\"'use strict'; const a = 1; a = 2; a\"))", "2"),
+        // A property that was read-only before stays as it is.
+        ("const NaN = 1; String(NaN)", "NaN"),
+        ("const a = 1; Object.freeze(this); eval('const a = 2'); String(a)", "1"),
+        ("const a = 1; Object.defineProperty(this, 'a', {writable: false}); eval('const a = 2'); String(a)", "1"),
+        // A sealed object with only a constant is frozen too.
+        ("var o = {a: 0}; with (o) { const a = 1; Object.seal(o); const a = 2; } [Object.isFrozen(o), o.a].join()", "true,1"),
+        // A definition that leaves the property as it is keeps it a constant.
+        ("const a = 1; Object.defineProperty(this, 'a', {}); eval('const a = 2'); a = 3; String(a)", "2"),
+        ("var o = {a: 0}; with (o) { const a = 1; Object.defineProperty(o, 'a', {configurable: false}); const a = 2; } String(o.a)", "1"),
+        // A setter that puts a data property in its place leaves it writable.
+        (
+            "var o = {set a(n) { Object.defineProperty(this, 'a', {value: n, writable: true, configurable: true}); }}; \
+             with (o) { const a = 1; } var one = o.a; o.a = 2; [one, o.a].join()",
+            "1,2",
+        ),
+        // An array's length is assigned and stays writable.
+        ("var l = [1, 2]; with (l) { const length = 1; } var one = l.length; l.length = 0; one + ',' + l.length", "1,0"),
+        // An accessor still uses its setter for the declaration and later assignments.
+        (
+            "var v = 0, o = {get a() { return v; }, set a(n) { v = n; }}; \
+             with (o) { const a = 1; } var one = o.a; o.a = 2; [one, o.a].join()",
+            "1,2",
+        ),
+    ] {
+        assert_eq!(var_constants().run(src), Ok(JsValue::String(want.into())), "{src}");
+    }
+}
+
+#[test]
+fn a_const_statement_in_a_function_declares_an_ordinary_variable() {
+    let src = "const a = 1; (function () { const a = 5; a = 6; return a; })() + ',' + a";
+    assert_eq!(var_constants().run(src), Ok(JsValue::String("6,1".into())));
+}
+
+#[test]
+fn a_const_statement_in_a_with_statement_makes_the_object_s_property_read_only() {
+    let src = "var o = { a: null, b: 0 }; with (o) { const a = 1; b = 2; } o.a = 2; o.b = 3; [o.a, o.b, typeof a].join()";
+    assert_eq!(var_constants().run(src), Ok(JsValue::String("1,3,undefined".into())));
+    let in_function = format!("(function () {{ {}; return [o.a, o.b, typeof a].join(); }})()", src.rsplit_once(';').unwrap().0);
+    assert_eq!(var_constants().run(&in_function), Ok(JsValue::String("1,3,undefined".into())));
+}
+
+#[test]
+fn a_const_statement_in_a_with_statement_propagates_accessor_write_errors() {
+    let mut realm = var_constants();
+    realm.set_strict_writes(true);
+    let e = realm.run("with ({get a() { return 1; }}) { const a = 2; }").unwrap_err();
+    assert_eq!(e.kind, RunErrorKind::Thrown);
+    assert!(e.message.contains("TypeError") && e.message.contains("it has only a getter"), "{}", e.message);
+    let src = "var error = {}; try { with ({set a(v) { throw error; }}) { const a = 2; } false } catch (e) { e === error }";
+    assert_eq!(realm.run(src), Ok(JsValue::Bool(true)));
+}
+
+#[test]
+fn assigning_a_constant_throws_where_writes_to_read_only_properties_do() {
+    let mut realm = var_constants();
+    realm.set_strict_writes(true);
+    let e = realm.run("const a = 1; a = 2;").unwrap_err();
+    assert!(e.message.contains("cannot assign to property 'a': it is read-only"), "{}", e.message);
+    // The next run declares it again, as a script a kept engine runs twice does.
+    assert_eq!(realm.run("const a = 4; a"), Ok(JsValue::Number(4.0)));
+    let e = realm.run("Object.preventExtensions(this); const a = 5;").unwrap_err();
+    assert!(e.message.contains("cannot assign to property 'a': it is read-only"), "{}", e.message);
+    assert_eq!(realm.run("a"), Ok(JsValue::Number(4.0)));
+    let e = var_constants().run("'use strict'; const a = 1; a = 2;").unwrap_err();
+    assert!(e.message.contains("cannot assign to property 'a': it is read-only"), "{}", e.message);
+}
+
+#[test]
+fn a_const_statement_needs_a_name_and_a_value() {
+    for src in [
+        "const a;",
+        "const a, b = 1;",
+        "const a = ;",
+        "const;",
+        "const [a] = [1];",
+        "const { a } = {};",
+        "for (const a = 0; a < 1;) {}",
+        "for (const a in {}) {}",
+    ] {
+        let r = var_constants().run(src);
+        assert!(matches!(r, Err(RunError { kind: RunErrorKind::Syntax, .. })), "{src}: {r:?}");
+    }
+    let e = var_constants().run("const a;").unwrap_err();
+    assert!(e.message.contains("const 'a' needs an initializer"), "{}", e.message);
+    // With ES2015 on, `const` is that edition's.
+    let both = Options { var_constants: true, es2015: true, ..Options::default() };
+    assert_eq!(Realm::with_options(both.clone(), Limits::default()).run("{ const a = 1; } typeof a"), Ok(JsValue::String("undefined".into())));
+    let r = Realm::with_options(both, Limits::default()).run("if (true) const a = 1;");
+    assert!(matches!(r, Err(RunError { kind: RunErrorKind::Syntax, .. })), "{r:?}");
+}
+
 #[test]
 fn an_apply_that_throws_while_reading_its_arguments_keeps_nothing_alive() {
     // Each call reads a fresh array at index 0 before index 1 throws; the arrays must not stay
@@ -1017,7 +1135,7 @@ fn code(ops: Vec<Op>) -> Code {
         ops,
         numbers: vec![1.0],
         strings: Vec::new(),
-        names: Vec::new(),
+        names: vec![crate::heap::key("a")],
         functions: Vec::new(),
         regexps: Vec::new(),
         handlers: Vec::new(),
@@ -1060,8 +1178,10 @@ fn the_verifier_rejects_bad_bytecode() {
     let bad: Vec<(Vec<Op>, &str)> = vec![
         (vec![Op::Jump(9)], "past the end"),
         (vec![Op::Pop, Op::Undefined, Op::Return], "pops below"),
+        (vec![Op::InitConstant(0), Op::Undefined, Op::Return], "pops below"),
         (vec![Op::Number(5), Op::Return], "number 5 out of range"),
-        (vec![Op::GetVar(0), Op::Return], "name 0 out of range"),
+        (vec![Op::GetVar(1), Op::Return], "name 1 out of range"),
+        (vec![Op::Undefined, Op::InitConstant(1), Op::Undefined, Op::Return], "name 1 out of range"),
         (vec![Op::Closure(0), Op::Return], "function 0 out of range"),
         (vec![Op::Undefined], "past its last instruction"),
         (vec![Op::True, Op::JumpIfFalse(3), Op::Undefined, Op::Undefined, Op::Return], "depths"),
@@ -1093,7 +1213,8 @@ proptest! {
     #[test]
     fn arbitrary_fragment_programs_never_panic(parts in proptest::collection::vec(0..crate::tests::FRAGMENTS.len(), 0..60)) {
         let src: String = parts.iter().map(|&i| crate::tests::FRAGMENTS[i]).collect();
-        let mut realm = small(Limits { fuel: 20_000, heap_bytes: 1 << 20, frames: 200, reentry: 8 });
+        let options = Options { var_constants: true, ..Options::default() };
+        let mut realm = Realm::with_options(options, Limits { fuel: 20_000, heap_bytes: 1 << 20, frames: 200, reentry: 8 });
         if let Err(e) = realm.run(&src) {
             prop_assert!(e.kind != RunErrorKind::Internal, "{src:?}: {e:?}");
         }

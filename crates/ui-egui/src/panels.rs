@@ -75,7 +75,9 @@ use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
-pub(crate) use vectorcraft_ui_dialogs::panels::{c32, color_key, label_or_name, paint_params, section, srgba, whole_steps};
+pub(crate) use vectorcraft_ui_dialogs::panels::{
+    c32, color_key, label_or_name, paint_params, picture_key, picture_key_of, section, srgba, whole_steps,
+};
 
 use craft::behavior::{CancelReason, EditEvent, GestureId, IconId, Mixed, Selection};
 use craft::color_ui::GrayModel;
@@ -1610,7 +1612,12 @@ fn drop_paint(app: &mut VectorcraftApp, well: Well, drag: &PanelDrag) {
         if let Err(e) = crate::panel_drag::run_with_pattern(app, &dragged, paint) {
             app.status(e);
         }
-    } else if let Some(params) = drag.paint_drop_params(app.session.active().map(|st| (st.uid, st.reverts))) {
+    } else if let Some(mut params) = drag.paint_drop_params(app.session.active().map(|st| (st.uid, st.reverts))) {
+        if well == Well::Secondary
+            && let Some(gradient) = params.get_mut("gradient").and_then(Value::as_object_mut)
+        {
+            gradient.remove("dither");
+        }
         run_or_report(app, cmd, params);
     }
 }
@@ -2196,6 +2203,20 @@ pub(crate) fn swatch_paint_params(p: &Paint) -> Value {
     v
 }
 
+/// [`swatch_paint_params`] to store `p` in a swatch. A gradient that keeps an aspect ratio and focal
+/// point without a vector ([`vectorcraft_color::GradientPaint::shape`]) is placed on the box swatches
+/// are stored on, so that the params give its focal point beside a vector.
+pub(crate) fn stored_paint_params(p: &Paint) -> Value {
+    match p {
+        Paint::Gradient(g) if g.geom.is_none() && g.own_shape().is_some() => {
+            let mut placed = g.clone();
+            placed.pin(vectorcraft_doc::GraphicStyle::UNIT_BOX);
+            swatch_paint_params(&Paint::Gradient(placed))
+        }
+        _ => swatch_paint_params(p),
+    }
+}
+
 /// A CMYK ink percent row's rule over `range`: [`whole_steps`], showing and taking the decimals that the scope's
 /// `InkDecimals` gives an ink percent. The decimals come from the framework's rule for the Grayscale K, an ink percent
 /// like C, M, Y and K, so rows the app builds itself read the same setting as the Color panel's.
@@ -2630,6 +2651,79 @@ mod tests {
     }
 
     #[test]
+    fn a_gradient_swatch_dropped_on_foreign_wells_keeps_its_gradient() {
+        use crate::panel_drag::SwatchRows;
+
+        let mut app = VectorcraftApp::new(vectorcraft_engine::Session::new(), Default::default());
+        let name = "Shared Gradient";
+        app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+        app.run(
+            "swatch.new",
+            json!({"name": name, "paint": {"gradient": {
+                "kind": "radial", "start": [4, 5], "end": [4, 15], "aspect": 65, "focal": [6, 7], "dither": true,
+                "stops": [{"offset": 0, "color": "#ff0000"}, {"offset": 1, "color": "#000000"}]
+            }}}),
+        )
+        .unwrap();
+        let st = app.session.active().unwrap();
+        let original = st.doc.swatch(name).unwrap().paint.clone();
+        let Paint::Gradient(source) = &original else { panic!("expected a radial gradient") };
+        let origin = source.geom.unwrap();
+        let drag = PanelDrag::Paint {
+            paint: original.clone(),
+            params: json!({"swatch": name}),
+            rows: Some(SwatchRows {
+                document: st.uid,
+                reverts: st.reverts,
+                grabbed: name.into(),
+                names: vec![name.into()],
+                groups: false,
+                unlinked_process_color: false,
+                held: Default::default(),
+            }),
+            library: None,
+            source: None,
+        };
+
+        for (collision, selected) in [(false, true), (true, true), (true, false)] {
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            let rectangle = json!({"x": 40, "y": 40, "width": 70, "height": 50});
+            if collision {
+                app.run(
+                    "swatch.new",
+                    json!({"name": name, "paint": {"gradient": {
+                        "stops": [{"offset": 0, "color": "#0000ff"}, {"offset": 1, "color": "#ffffff"}]
+                    }}}),
+                )
+                .unwrap();
+            }
+            if selected {
+                app.run("shape.rectangle", rectangle.clone()).unwrap();
+            }
+            drop_paint(&mut app, Well::Primary, &drag);
+            drop_paint(&mut app, Well::Secondary, &drag);
+            if !selected {
+                app.run("shape.rectangle", rectangle).unwrap();
+            }
+            let (fill, stroke) = current_paints(&app);
+            for (paint, dither) in [(fill, true), (stroke, false)] {
+                let Paint::Gradient(g) = paint else { panic!("expected the dragged gradient") };
+                let fit = g.geom.unwrap();
+                assert_eq!(g.swatch, None);
+                assert_eq!(g.gradient.kind, vectorcraft_color::GradientKind::Radial);
+                assert_eq!(g.gradient.stops[0].color, Color::from_hex("#ff0000").unwrap());
+                assert_eq!(g.gradient.dither, dither);
+                assert!((fit.aspect - origin.aspect).abs() < 1e-9);
+                assert!((fit.angle_deg() - origin.angle_deg()).abs() < 1e-9);
+                let source_focal = origin.unit_frame().unwrap().inverse() * origin.focal.unwrap();
+                let target_focal = fit.unit_frame().unwrap().inverse() * fit.focal.unwrap();
+                assert!(source_focal.distance(target_focal) < 1e-9);
+                assert_ne!(fit.start, origin.start);
+            }
+        }
+    }
+
+    #[test]
     fn proxy_linked_swatches_stay_in_their_source_drawing() {
         use crate::panel_drag::SwatchRows;
 
@@ -2690,6 +2784,21 @@ mod tests {
         let p = paint_params(&g);
         assert_eq!(p["gradient"]["kind"], "linear");
         assert_eq!(p["gradient"]["stops"].as_array().unwrap().len(), 2);
+        // A shape kept without a vector is stored with a vector and its focal point, and applied as fractions.
+        let mut oval = vectorcraft_color::GradientPaint::new(vectorcraft_color::Gradient::new(vectorcraft_color::GradientKind::Radial, vec![]));
+        oval.pin(vectorcraft_doc::GraphicStyle::UNIT_BOX);
+        if let Some(geom) = &mut oval.geom {
+            geom.aspect = 0.5;
+            geom.set_focal(Some(craft_geom::Point::new(0.6, 0.5)));
+        }
+        let shape = oval.own_shape();
+        let fitted = Paint::Gradient(Box::new(vectorcraft_color::GradientPaint { geom: None, shape, ..oval }));
+        let stored = stored_paint_params(&fitted)["gradient"].clone();
+        assert_eq!(stored["aspect"], json!(50.0));
+        assert!((stored["focal"][0].as_f64().unwrap() - 0.6).abs() < 1e-9, "{stored}");
+        let applied = swatch_paint_params(&fitted)["gradient"].clone();
+        assert_eq!((applied.get("start"), applied.get("focal")), (None, None));
+        assert!((applied["focalOffset"][0].as_f64().unwrap() - 0.2).abs() < 1e-9, "{applied}");
         assert_eq!(paint_params(&vectorcraft_doc::pattern::pattern_paint("Dots")), json!({"pattern": "Dots"}));
         assert_eq!(p["gradient"]["stops"][0]["midpoint"], json!(0.5));
         let tint = Paint::Solid { color: Color::gray(0.5), swatch: Some("Ink".into()), tint: 0.5 };
@@ -2734,6 +2843,8 @@ mod tests_effectedit;
 mod tests_links;
 #[cfg(test)]
 mod tests_menu_names;
+#[cfg(test)]
+mod tests_picture_key;
 #[cfg(test)]
 mod tests_plugin_panel;
 #[cfg(test)]

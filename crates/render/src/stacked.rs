@@ -26,7 +26,7 @@ pub(crate) struct Stack {
 
 impl Stack {
     /// The address of the stack's images, the same for each of them.
-    fn id(&self) -> usize {
+    pub(crate) fn id(&self) -> usize {
         Arc::as_ptr(&self.members).cast::<()>() as usize
     }
 }
@@ -56,6 +56,12 @@ pub(crate) struct StackKeys {
 }
 
 impl StackKeys {
+    /// Returns the cache key for a colorized member of a stack mip.
+    pub(crate) fn mip_key(&self, at: usize, tint: crate::images::Tint, level: u8) -> Option<ImageKey> {
+        let ((own, _), above) = (self.own.get(at)?, self.above.get(at)?);
+        Some(ImageKey { tint: Some(tint), mip: level, stack: *above, ..own.clone() })
+    }
+
     /// The keys of `own`, bottom first, with the hashes of the keys above each.
     pub(crate) fn new(own: Vec<(ImageKey, (u16, u16))>) -> Self {
         use std::hash::{Hash, Hasher};

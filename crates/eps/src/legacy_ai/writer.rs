@@ -12,7 +12,7 @@ use super::{
 };
 use super::{
     CONIC, CONIC_WEDGES, DEEP_ART, DEEP_DISTORTED, DIAMOND, GRAPHS, HUE_STOPS, IMAGE_INK, MIDPOINTS, MIXES_PAST_LIMIT, OMITTED_SYMBOL,
-    PERCEPTUAL_STOPS, SERIES_PAINT, SERIES_PATTERNS, SPREAD, SPREAD_CAPPED, STOP_MIXES, TYPE_STROKES,
+    PERCEPTUAL_STOPS, RASTER_FX, SERIES_PAINT, SERIES_PATTERNS, SPREAD, SPREAD_CAPPED, STOP_MIXES, TILES_KNOCK_OUT, TYPE_STROKES,
 };
 use crate::gradient_key::gradient_key;
 use crate::gradient_midpoints::{rounds_midpoints, written_midpoints, written_run_colors};
@@ -47,6 +47,23 @@ fn same_gradient(a: &Gradient, b: &Gradient) -> bool {
 /// Whether `n` is a symbol instance, a live object or a distorted image, which is written as its art.
 fn written_as_art(n: &Node) -> bool {
     matches!(n.kind, NodeKind::SymbolInstance { .. }) || vectorcraft_doc::live::is_live(n) || n.is_distorted_image()
+}
+
+/// Whether `n`, something in it or a type path of these has a visible raster effect.
+fn holds_raster_effects(n: &Node) -> bool {
+    use std::ops::ControlFlow;
+    let has = |n: &Node| {
+        vectorcraft_effects::has_raster_effects(n) || n.type_path_shape().is_some_and(|frame| vectorcraft_effects::has_raster_effects(&frame))
+    };
+    n.try_walk(&mut |n| if has(n) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
+}
+
+/// Whether `n` is or holds a symbol instance, a placed file or a gradient mesh, whose fills and strokes
+/// are not in the object: overprint marks reach them only in the art it is written as.
+fn paints_from_elsewhere(n: &Node) -> bool {
+    use std::ops::ControlFlow;
+    let elsewhere = |n: &Node| matches!(n.kind, NodeKind::SymbolInstance { .. } | NodeKind::PlacedDocument(_) | NodeKind::Mesh(_));
+    n.try_walk(&mut |n| if elsewhere(n) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
 }
 
 /// Whether `n` has opacity, a blending mode or an enabled opacity mask of its own.
@@ -131,6 +148,16 @@ pub(super) struct Font {
     pub(super) japanese: bool,
 }
 
+/// A hidden object kept for the hidden layer ([`Writer::hidden_layer`]), with the state it was found in.
+struct HiddenArt {
+    node: Node,
+    locked: bool,
+    /// [`Writer::to_art`] there.
+    to_art: Affine,
+    /// [`Writer::brush_overprints`] there.
+    brush_overprints: bool,
+}
+
 pub(super) struct Writer<'a> {
     doc: &'a Document,
     /// Maps the space being drawn in into art space: the document's, a flip and a move, or a pattern
@@ -157,9 +184,8 @@ pub(super) struct Writer<'a> {
     hidden: HiddenObjects,
     /// Type as outlines.
     outline_text: bool,
-    /// The layer being written's hidden objects for its hidden layer, whether each is locked and
-    /// what maps it into art space ([`Self::to_art`] where it was found).
-    hidden_art: Vec<(Node, bool, Affine)>,
+    /// The layer being written's hidden objects for its hidden layer.
+    hidden_art: Vec<HiddenArt>,
     /// Writing a layer that is hidden (or the hidden layer of one's hidden objects): hidden objects
     /// are written where they are.
     in_hidden: bool,
@@ -220,6 +246,11 @@ pub(super) struct Writer<'a> {
     brushes: vectorcraft_brush::BrushLookup,
     /// How many more objects and path points of brush art the file may hold.
     pub(super) brush_room: usize,
+    /// Objects left to look at for the raster effects warning.
+    look_left: usize,
+    /// The art being written is that of an overprinting brush stroke: the symbols and live objects in it
+    /// are marked once they are written as their art ([`Self::mark_expanded`]).
+    brush_overprints: bool,
 }
 
 impl<'a> Writer<'a> {
@@ -267,6 +298,8 @@ impl<'a> Writer<'a> {
             mixed_ink_ramps: ai_ops::MixedInkRamps::default(),
             brushes: vectorcraft_brush::BrushLookup::default(),
             brush_room: vectorcraft_doc::pattern::MAX_TILE_WORK,
+            look_left: vectorcraft_effects::MAX_LOOKED_AT,
+            brush_overprints: false,
         }
     }
 
@@ -377,6 +410,9 @@ impl<'a> Writer<'a> {
         };
         let start = self.body.len();
         self.contents(&art, *clip, false);
+        if n.opacity > 0.0 && self.body[start..].lines().any(|line| !matches!(line, "0 A" | "1 A")) {
+            self.note_raster_effects(n);
+        }
         self.warn_layer_transparency(n, start);
         self.in_hidden = false;
         self.line("LB\n%AI5_EndLayer--");
@@ -407,10 +443,12 @@ impl<'a> Writer<'a> {
         self.in_hidden = true;
         let to_art = self.to_art;
         let start = self.body.len();
-        for (node, locked, placed) in &art {
-            self.to_art = *placed;
-            self.node(node, *locked);
+        for hidden in &art {
+            self.to_art = hidden.to_art;
+            self.brush_overprints = hidden.brush_overprints;
+            self.node(&hidden.node, hidden.locked);
         }
+        self.brush_overprints = false;
         self.warn_layer_transparency(n, start);
         self.to_art = to_art;
         self.in_hidden = false;
@@ -444,6 +482,74 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// Warn when `n` or a fill or stroke of it has a raster effect that draws something: the file holds
+    /// `n` without it. The effects of the document's own objects are images by then where they fit, but
+    /// those in the art of live objects are not.
+    fn note_raster_effects(&mut self, n: &Node) {
+        // Asked until the first warning: it can take the art of brushes.
+        if !self.warnings.iter().any(|w| w == RASTER_FX) && self.has_raster_effects(n) {
+            self.warn(RASTER_FX);
+        }
+    }
+
+    /// Does `n`, its type path, or its live object art have a raster effect that draws something?
+    /// The expansion of `n` leaves out the effects of the live objects in it.
+    fn has_raster_effects(&mut self, n: &Node) -> bool {
+        let (doc, left) = (self.doc, &mut self.look_left);
+        let mut art = |path: Option<&BezPath>, st: &StrokeLayer, left: &mut usize| self.brushes.art_along(doc, path, st, left);
+        // Whether the art of `n` draws is looked at only when it matters.
+        let own = vectorcraft_effects::raster_effects_draw(doc, n, true, left, &mut art) && {
+            // The writer includes the art of template layers.
+            let mut layer;
+            let drawn_art = if n.is_template() {
+                layer = n.clone();
+                if let NodeKind::Layer { template, .. } = &mut layer.kind {
+                    *template = false;
+                }
+                &layer
+            } else {
+                n
+            };
+            let drawn = vectorcraft_effects::art_draws(doc, drawn_art, false, left, &mut art);
+            vectorcraft_effects::raster_effects_draw(doc, n, drawn, left, &mut art)
+        };
+        own || n.type_path_shape().is_some_and(|frame| self.has_raster_effects(&frame))
+            || (vectorcraft_doc::live::is_live(n) && (self.members_have_raster_effects(n) || self.steps_have_raster_effects(n)))
+    }
+
+    /// [`Self::has_raster_effects`] for the art in `n`, part of a live object. Art that isn't written is
+    /// passed over.
+    fn members_have_raster_effects(&mut self, n: &Node) -> bool {
+        let hidden = self.in_hidden || !matches!(self.hidden, HiddenObjects::Omit);
+        n.children().into_iter().flatten().any(|c| (c.visible || hidden) && self.member_has_raster_effects(c))
+    }
+
+    /// [`Self::has_raster_effects`] for `n`, art of a live object, and what is in it.
+    fn member_has_raster_effects(&mut self, n: &Node) -> bool {
+        n.opacity > 0.0
+            && (self.has_raster_effects(n)
+                || (matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. }) && self.members_have_raster_effects(n)))
+    }
+
+    /// [`Self::has_raster_effects`] for the steps of `n`, when it is a blend: they are drawn also between
+    /// keys that are hidden or at 0% opacity, with the effects of those keys.
+    fn steps_have_raster_effects(&mut self, n: &Node) -> bool {
+        let NodeKind::Blend { children: keys, spec } = &n.kind else { return false };
+        // Steps are made only when a key can give them such an effect.
+        if !keys.iter().any(|key| holds_raster_effects(key)) {
+            return false;
+        }
+        let mut left = self.look_left;
+        let found = vectorcraft_effects::any_blend_step(keys, spec, &mut left, &mut |step, left| {
+            self.look_left = *left;
+            let found = self.member_has_raster_effects(step);
+            *left = self.look_left;
+            found
+        });
+        self.look_left = left;
+        found
+    }
+
     /// One object (inside a container locked when `locked`).
     fn node(&mut self, n: &Node, locked: bool) {
         // Ruler guides are kept in the document's native copy only.
@@ -466,7 +572,12 @@ impl<'a> Writer<'a> {
                 }
                 HiddenObjects::Layer => {
                     self.warn(HIDDEN_LAYER);
-                    self.hidden_art.push((n.clone(), locked || n.locked, self.to_art));
+                    self.hidden_art.push(HiddenArt {
+                        node: n.clone(),
+                        locked: locked || n.locked,
+                        to_art: self.to_art,
+                        brush_overprints: self.brush_overprints,
+                    });
                     return;
                 }
                 HiddenObjects::Visible => self.note_setting(HIDDEN_SHOWN),
@@ -475,6 +586,7 @@ impl<'a> Writer<'a> {
         if has_transparency(n) {
             self.warn(TRANSPARENCY);
         }
+        self.note_raster_effects(n);
         if n.name.as_deref().is_some_and(|s| !s.is_empty()) && !n.is_layer() {
             self.warn(NAMES);
         }
@@ -545,6 +657,7 @@ impl<'a> Writer<'a> {
                     self.warn(DEEP_ART);
                 } else if let Some(mut art) = self.doc.place_symbol_art(symbol, &vectorcraft_doc::symbol_overrides::instance_art(&sym.art, n), *xf) {
                     art.visible = true;
+                    self.mark_expanded(n, &mut art);
                     self.nest += 1;
                     self.node(&art, locked);
                     self.nest -= 1;
@@ -563,10 +676,11 @@ impl<'a> Writer<'a> {
                 if self.nest < MAX_NEST {
                     let hidden = self.in_hidden || !matches!(self.hidden, HiddenObjects::Omit);
                     let written = vectorcraft_effects::WrittenArt { hidden, clear: false, masks: false, nested: true };
-                    let (g, undistorted) = vectorcraft_effects::expand_finding_undistorted(self.doc, n, written, || self.live_art(n));
+                    let (mut g, undistorted) = vectorcraft_effects::expand_finding_undistorted(self.doc, n, written, || self.live_art(n));
                     if undistorted {
                         self.warn(vectorcraft_effects::REPEATER_UNDISTORTED);
                     }
+                    self.mark_expanded(n, &mut g);
                     self.nest += 1;
                     if let Some(children) = g.children() {
                         // The group of a Repeater that clips its copies is the clipping group itself.
@@ -579,6 +693,17 @@ impl<'a> Writer<'a> {
             }
             // Ruler guides are kept in the document's native copy only.
             NodeKind::RulerGuide { .. } => {}
+        }
+    }
+
+    /// Make `art`, which `n` is written as, overprint where `n` is in the art of an overprinting brush
+    /// stroke ([`Self::brush_overprints`]) and is or holds a symbol, placed file or mesh
+    /// ([`paints_from_elsewhere`]). Other live objects are made from art that is marked already, and the
+    /// pattern tiles they bend stay as they are. Tiles bent in a live object that holds one of those can't
+    /// be told from its art and overprint with it, as all of a brush's art does in EPS files.
+    fn mark_expanded(&self, n: &Node, art: &mut Node) {
+        if self.brush_overprints && paints_from_elsewhere(n) {
+            vectorcraft_brush::mark_brush_overprints(art);
         }
     }
 
@@ -858,15 +983,18 @@ impl<'a> Writer<'a> {
         if left == 0 {
             return false;
         }
-        if s.overprint && s.blend == BlendMode::Normal {
+        let overprints = s.overprint && s.blend == BlendMode::Normal;
+        if overprints {
             pieces.iter_mut().for_each(vectorcraft_brush::mark_brush_overprints);
         }
         let pieces: Vec<Arc<Node>> = pieces.into_iter().map(Arc::new).collect();
         let Some(room) = self.room_after_expanding(&pieces, left - 1) else { return false };
         self.brush_room = room;
+        let outer = std::mem::replace(&mut self.brush_overprints, overprints);
         self.nest += 1;
         self.group(&pieces, false, self.locked);
         self.nest -= 1;
+        self.brush_overprints = outer;
         true
     }
 
@@ -921,7 +1049,7 @@ impl<'a> Writer<'a> {
             AppearanceItem::Stroke(s) => {
                 self.warn(STROKES);
                 let outline = stroke::outline_region_placed(path, rule, s, self.to_art);
-                let fill = FillLayer { overprint: s.overprint, ..FillLayer::new(s.paint.clone()) };
+                let fill = FillLayer { overprint: s.overprint, blend: s.blend, ..FillLayer::new(s.paint.clone()) };
                 self.fill_object(&outline, FillRule::NonZero, &fill);
             }
         }
@@ -976,7 +1104,7 @@ impl<'a> Writer<'a> {
         };
         if let Some(warning) = flat {
             let found = def.stand_in_paint(false, &|st| self.brushes.stroke(doc, st).is_some());
-            let vectorcraft_doc::StandIn { paint, overprint, blend, opacity } =
+            let vectorcraft_doc::StandIn { paint, overprint, blend, opacity, .. } =
                 found.unwrap_or_else(|| vectorcraft_doc::StandIn::plain(Paint::solid(Color::gray(0.5))));
             if !paint.is_none() {
                 self.warn(warning);
@@ -1000,7 +1128,7 @@ impl<'a> Writer<'a> {
             self.line("*U");
         }
         let locked = self.locked;
-        self.tiles(def, *xf, &offsets, locked);
+        self.tiles((f, def), *xf, &offsets, locked);
         self.lock(locked);
         self.line("Q");
     }
@@ -1044,19 +1172,28 @@ impl<'a> Writer<'a> {
         })
     }
 
-    /// Write the tiles of `def`, placed by `paint_xf`, at `offsets` ([`PatternDef::offsets_covering`]).
-    /// Each is written in the space its art is stored in, as the canvas draws it: its strokes,
-    /// dashes, brush art and symbols take the pattern's scale with it.
-    fn tiles(&mut self, def: &PatternDef, paint_xf: Affine, offsets: &[Vec2], locked: bool) {
+    /// Write the tiles of fill `f` with the pattern `def`, placed by `paint_xf`, at `offsets`
+    /// ([`PatternDef::offsets_covering`]). Each is written in the space its art is stored in, as the canvas
+    /// draws it: its strokes, dashes, brush art and symbols take the pattern's scale with it. The tiles of
+    /// an overprinting fill, one in the art of an overprinting brush stroke too, overprint what is below
+    /// it, but not one another ([`vectorcraft_doc::tile_overprint::printed_tile`]).
+    fn tiles(&mut self, (f, def): (&FillLayer, &PatternDef), paint_xf: Affine, offsets: &[Vec2], locked: bool) {
         let to_art = self.to_art;
+        let brush_overprints = std::mem::take(&mut self.brush_overprints);
+        let art = def.art.iter().map(|a| (**a).clone()).collect();
+        let (art, knocks_out) = vectorcraft_doc::tile_overprint::printed_tile(f, def, art);
+        if knocks_out {
+            self.warn(TILES_KNOCK_OUT);
+        }
         self.pattern_depth += 1;
         for &o in offsets {
             self.to_art = to_art * paint_xf * def.instance_xf(o);
-            for n in &def.art {
+            for n in &art {
                 self.node(n, locked);
             }
         }
         self.pattern_depth -= 1;
+        self.brush_overprints = brush_overprints;
         self.to_art = to_art;
     }
 

@@ -1219,8 +1219,9 @@ fn area_type_of_a_symbol_opened_as_outlines_goes_around_the_same_shape() {
     }
 }
 
-/// Type with an inline graphic stays type in a group with a fill and in a group that a Pathfinder
-/// effect unites, which take its letters alone. Without the graphic it becomes outlines there.
+/// Type with an inline graphic stays type in a group with a fill, which paints its letters alone, and in a
+/// group that a Pathfinder effect unites in the style of the letters. Without the graphic it becomes
+/// outlines there.
 #[test]
 fn type_with_inline_graphics_in_a_painted_or_united_group_stays_type() {
     for (united, graphic) in [(false, false), (false, true), (true, false), (true, true)] {

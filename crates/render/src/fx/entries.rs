@@ -420,7 +420,8 @@ pub(crate) struct ShadowEntry {
     pub(super) anchor: craft_geom::Point,
     /// Pixel offset of the raster's top-left from the anchor's view position.
     pub(super) rel: (f64, f64),
-    pub(super) image: std::sync::Arc<vello_cpu::Pixmap>,
+    /// The blurred, tinted shadow raster.
+    pub(crate) image: std::sync::Arc<vello_cpu::Pixmap>,
     /// The part of a pixel that the type in the silhouette was put on whole pixels for
     /// ([`crate::Frame::type_phase`]): the raster is made again at another one.
     pub(super) phase: Option<[i64; 2]>,

@@ -21,6 +21,24 @@ use crate::{Services, VectorcraftApp, background};
 
 include!("../tests/support/dialogs/tests_screens.rs");
 
+/// Without More Options the strip has no Layers tab, except while Layers is the tab shown.
+#[test]
+fn the_layers_tab_shows_with_more_options_or_while_it_is_the_tab() {
+    let layers_shown = |tab: &'static str, layers: bool| {
+        let app = VectorcraftApp::new(Session::new(), Services::default());
+        let mut fields = Map::from_iter([("tab".to_string(), json!(tab))]);
+        let mut panel = crate::tests::panel_harness::Panel::showing(app, move |_, ui| {
+            export_for_screens::item_tabs(ui, &mut fields, false, layers);
+        });
+        panel.room(egui::vec2(600.0, 200.0)).frame();
+        panel.frame();
+        panel.shows("Layers")
+    };
+    assert!(!layers_shown("artboards", false));
+    assert!(layers_shown("artboards", true));
+    assert!(layers_shown("layers", false), "a tab set by a script stays in the strip");
+}
+
 /// In a pane too narrow for both tabs, the More tabs menu opens the tab that does not fit.
 #[test]
 fn the_more_tabs_menu_opens_the_assets_tab() {
@@ -28,7 +46,7 @@ fn the_more_tabs_menu_opens_the_assets_tab() {
     let drawn = Rc::clone(&fields);
     let app = VectorcraftApp::new(Session::new(), Services::default());
     let mut panel = crate::tests::panel_harness::Panel::showing(app, move |_, ui| {
-        export_for_screens::item_tabs(ui, &mut drawn.borrow_mut(), false);
+        export_for_screens::item_tabs(ui, &mut drawn.borrow_mut(), false, false);
     });
     panel.pick_hidden_tab("Assets");
     assert_eq!(fields.borrow().get("tab"), Some(&json!("assets")));

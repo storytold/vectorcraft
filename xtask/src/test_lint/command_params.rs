@@ -1096,6 +1096,11 @@ pub(super) fn listed_keys(text: &str) -> Option<BTreeSet<String>> {
     Some(text::doc_keys(text).ok()?.keys.into_iter().map(str::to_owned).collect())
 }
 
+/// Why the keys of a params text cannot be read, or `None` when they can.
+pub(super) fn unread(text: &str) -> Option<String> {
+    text::doc_keys(text).err()
+}
+
 /// The value of `arg` when it is a string literal and nothing else.
 pub(super) fn literal(src: &[u8], m: &[u8], arg: Span) -> Option<String> {
     let (from, to) = unborrowed(m, arg);

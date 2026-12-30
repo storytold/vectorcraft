@@ -85,9 +85,13 @@ impl StepOption {
     }
 }
 
+/// Angle Tick Step, which the settings of the Rotate and Selection tools also show.
+pub const ANGLE_TICK_STEP: StepOption =
+    StepOption { id: TICK_STEP, key: "rotationTickStep", label: "Angle Tick Step", other: "Other Angle Tick Step…", step: Prefs::tick_step };
+
 /// The steps: the ticks', which belongs under Angle Ticks While Rotating, and Shift's.
 pub static STEPS: [StepOption; 2] = [
-    StepOption { id: TICK_STEP, key: "rotationTickStep", label: "Angle Tick Step", other: "Other Angle Tick Step…", step: Prefs::tick_step },
+    ANGLE_TICK_STEP,
     StepOption {
         id: SHIFT_STEP,
         key: "rotationShiftStep",
@@ -97,8 +101,9 @@ pub static STEPS: [StepOption; 2] = [
     },
 ];
 
-/// The ready steps of both submenus: the label and the degrees.
-pub const STEP_CHOICES: [(&str, u32); 6] = [("5°", 5), ("10°", 10), ("15°", 15), ("30°", 30), ("45°", 45), ("90°", 90)];
+/// The ready steps of both submenus and of the settings of the Rotate and Selection tools: the label and the degrees.
+pub const STEP_CHOICES: [(&str, u32); 10] =
+    [("1°", 1), ("2°", 2), ("3°", 3), ("5°", 5), ("10°", 10), ("15°", 15), ("20°", 20), ("30°", 30), ("45°", 45), ("90°", 90)];
 
 /// The step command `id` sets.
 pub fn step(id: &str) -> Option<&'static StepOption> {

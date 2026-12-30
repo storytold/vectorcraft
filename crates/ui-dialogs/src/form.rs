@@ -42,6 +42,22 @@ fn unit_of(kind: &str, key: &str) -> Option<UnitKind> {
     }
 }
 
+/// The bounds for a count row.
+fn count_range(kind: &str, key: &str) -> Option<(i64, i64)> {
+    match (kind, key) {
+        ("rectangularGrid", "rows" | "columns") | ("polarGrid", "concentric" | "radial") => Some((0, 999)),
+        ("polygon", "sides") => Some((3, 1000)),
+        ("star", "points") | ("spiral", "segments") | ("ellipse", "anchors") => Some((2, 1000)),
+        _ => None,
+    }
+}
+
+/// An integer row kind with the dialog's count bounds and opening default.
+pub fn count_kind(kind: &str, key: &str, default: i64) -> ParamKind {
+    let range = count_range(kind, key);
+    ParamKind::int(range.map(|(least, _)| least), range.map(|(_, most)| most), default)
+}
+
 /// The fields of the form dialogs ([`grid_params`]) that the dialog's own body draws, by dialog kind.
 fn own_rows(kind: &str) -> &'static [&'static str] {
     match kind {
@@ -169,7 +185,7 @@ pub fn grid_params(kind: &str, fields: &Map<String, Value>, units: LengthUnits) 
             } else if let Some(count) = value.as_i64() {
                 // PLAN: the sheet types every other field as text; a numeric value stays a number so the command
                 // reads the integer it was given.
-                Param::new(key, label(&name), ParamKind::int(None, None, count))
+                Param::new(key, label(&name), count_kind(kind, key, count))
             } else if value.is_number() {
                 Param::number(key, label(&name), number, 1.0, 3)
             } else {
@@ -184,6 +200,7 @@ pub fn grid_params(kind: &str, fields: &Map<String, Value>, units: LengthUnits) 
 /// Read other values with the command color reader first, then use the plugin manifest color reader.
 fn color_in(value: &Value) -> Option<[f32; 3]> {
     let color = match value {
+        // test-lint: allow hex-alpha a row shows the color that the effect draws, which leaves out the alpha of its text
         Value::String(hex) => vectorcraft_color::Color::from_hex(hex).or_else(|| color_value(value)),
         _ => color_value(value).or_else(|| vectorcraft_plugins::manifest::color_value(value)),
     }?;

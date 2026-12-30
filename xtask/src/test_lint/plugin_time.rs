@@ -92,7 +92,7 @@ fn package_of<'a>(field: &str, value: &'a str) -> Option<&'a str> {
 
 /// The entries of a manifest, with each key prefixed by its table name. Arrays and inline tables can span
 /// several lines. Multiline strings are unsupported, and no workspace manifest uses them.
-fn entries(manifest: &str) -> Vec<(String, String)> {
+pub(super) fn entries(manifest: &str) -> Vec<(String, String)> {
     let mut found: Vec<(String, String)> = vec![];
     let (mut table, mut depth) = (String::new(), 0);
     for line in manifest.lines() {
@@ -114,7 +114,7 @@ fn entries(manifest: &str) -> Vec<(String, String)> {
 }
 
 /// The line without the comment at its end.
-fn uncommented(line: &str) -> &str {
+pub(super) fn uncommented(line: &str) -> &str {
     outside_strings(line).find(|&(_, c)| c == '#').map_or(line, |(at, _)| &line[..at])
 }
 

@@ -321,6 +321,26 @@ fn the_open_drawer_runs_the_rail_in_every_pass() {
     compare_with_a_fresh_run(&mut h);
 }
 
+/// Floating a bottom-docked toolbar by command gives its new column grid steps.
+#[test]
+fn a_command_floating_a_bottom_toolbar_restores_resize_steps() {
+    let mut h = settled();
+    run(&mut h, "window.toolbar.new", json!({"name": "Mine"}));
+    run(&mut h, "toolbar.addTool", json!({"tool": "pen", "toolbar": "Mine"}));
+    let panel = Owner::Toolbar(h.app.ui.custom_toolbars.first().unwrap().id).panel();
+    let bottom = Action::move_beside(panel.clone(), CANVAS.to_owned(), DockPlacement::Edge(DockSide::Bottom));
+    run(&mut h, "window.panel.layout", json!({"action": bottom}));
+    let layout = layout_of(&h.app.ui);
+    assert!(floating_window(layout, &panel).is_none());
+    assert!(column_of(layout, &panel).is_none());
+
+    run(&mut h, "window.toolbar.float", json!({"name": "Mine"}));
+    let layout = layout_of(&h.app.ui);
+    assert!(floating_window(layout, &panel).is_some());
+    let steps = column_of(layout, &panel).expect("a floating toolbar has a column").1.steps;
+    assert!(steps.is_some_and(|steps| steps >= 1), "the floating column snaps to whole toolbar steps");
+}
+
 /// A docked toolbar made with New Toolbar and a docked strip torn off the Tools panel replay too, and run when the tool
 /// changes. A toolbar with a command button runs in every pass, as the button shows its command's state.
 #[test]

@@ -342,9 +342,11 @@ fn pattern_options_scale_follows_the_pen() {
         assert_eq!((f.text("scaleMode"), f.number("scaleMax")), (Some(mode), Some(300.0)), "{mode}");
         cancel(&mut app);
     }
-    // A second scale past the range is kept within it.
+    // A second scale past the range is refused, and its end is not.
     open(&mut app, "Diamonds");
-    set(&mut app, json!({"scaleMode": "pressure", "scaleMax": 1e9}));
+    set(&mut app, json!({"scaleMode": "pressure", "scaleMax": 10000}));
+    let reply = crate::testing::control_reply(&mut app, "ui.dialog.set", json!({"field": "scaleMax", "value": 1e9}));
+    assert_eq!(reply["ok"], false, "{reply}");
     confirm(&mut app).unwrap();
     assert_eq!(app.run("brush.get", json!({"name": "Diamonds"})).unwrap()["scale_max"], json!(10000.0));
     // Fixed drops the second scale, and the stroke draws as it did.
@@ -400,7 +402,7 @@ fn a_taken_name_keeps_the_dialog_open() {
 fn bristle_options_and_an_unknown_brush() {
     let mut app = app();
     open(&mut app, "Bristle Round");
-    set(&mut app, json!({"shape": "flatFan", "density": 0, "length": 120}));
+    set(&mut app, json!({"shape": "flatFan", "density": 1, "length": 120}));
     confirm(&mut app).unwrap();
     let def = app.run("brush.get", json!({"name": "Bristle Round"})).unwrap();
     assert_eq!((def["shape"].clone(), def["density"].clone(), def["length"].clone()), (json!("flatFan"), json!(1.0), json!(120.0)));

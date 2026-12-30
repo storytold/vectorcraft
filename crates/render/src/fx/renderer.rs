@@ -143,6 +143,15 @@ fn glows_by_alpha(content: &Content) -> bool {
     content.loose || content.part.painted || paints_image(content.node)
 }
 
+/// The effects of `a` whose color adjustments its built art still takes, with `recolored_source` set
+/// when the 3D build applied them.
+/// Vector Halftone samples the object with its adjustments, and an image of a solid is rendered with
+/// them: the dots and the solid keep their colors.
+fn adjustments_of_art(a: &Node, recolored_source: bool) -> &[vectorcraft_doc::Effect] {
+    let made_with = effects::addons::halftone::has_halftone(a) || recolored_source;
+    if made_with { &[] } else { &a.appearance.effects }
+}
+
 /// Blend object `a` as the group of its steps, the live objects in them kept as the canvas draws
 /// them, when it can knock them out and that shows. `None` for any other object, and under a
 /// Pathfinder effect, which joins the steps.
@@ -1390,7 +1399,7 @@ impl Renderer {
         let original = f.unseparated.and_then(|symbols| {
             let doc = symbols.document();
             let source = f.unseparated_node(a.id)?;
-            let outer = matches!(source.kind, NodeKind::SymbolInstance { .. }).then(|| effects::color_map(&source.appearance.effects)).flatten();
+            let outer = if matches!(source.kind, NodeKind::SymbolInstance { .. }) { source.appearance.effects.clone() } else { vec![] };
             let source = match &source.kind {
                 NodeKind::SymbolInstance { symbol, .. } => {
                     let definition = f.source_symbol(symbol)?;
@@ -1398,7 +1407,7 @@ impl Renderer {
                 }
                 _ => source.clone(),
             };
-            effects::adjust(&source, outer.as_ref(), &|name| effects::addons::duotone::swatch_kind(doc, name), &mut |_, _| None, &|key| {
+            effects::adjust(&source, &outer, &|name| effects::addons::duotone::swatch_kind(doc, name), &mut |_, _| None, &|key| {
                 doc.images.contains_key(key)
             })
         });
@@ -1430,7 +1439,7 @@ impl Renderer {
         let GroupImages { image, inside, .. } = placed.unwrap_or_default();
         match reach {
             Some(reach) if !f.opts.outline && !rfx.is_empty() => {
-                let region = outline.or_else(|| clipped.then(|| self.clip_of(f.doc, art)).flatten());
+                let region = outline.or_else(|| clipped.then(|| self.painted_region(f, art, None)).flatten());
                 // A 3D effect's art is in hand: Rasterize takes its bounds, measured once while it is
                 // kept, without building it again.
                 let rasterizes = rfx.iter().any(|x| matches!(x, RasterFx::Rasterize(_)));
@@ -1952,6 +1961,7 @@ impl Renderer {
         let doc = symbols.document();
         // Whether the art is a 3D effect's ([`Self::three_d_art_bounds`]).
         let mut three_d = false;
+        let mut recolored_source = false;
         let symbol = match &a.kind {
             NodeKind::SymbolInstance { symbol, .. } => {
                 symbols.symbol(symbol).map(|s| converted_type_marked(symbols, crate::brush_fx::instance_art(&s.art, a)))
@@ -1967,14 +1977,11 @@ impl Renderer {
             .or_else(|| effects::vector_bevel_art(doc, a))
             .or_else(|| crate::addons::halftone::drafted_art(doc, a, self.three_d_draft))
             .or_else(|| {
-                let art = if self.three_d_draft {
-                    effects::revolve_art_draft_in(Some(doc), a).or_else(|| effects::solid_art_draft_in(Some(doc), a))
-                } else {
-                    effects::revolve_art_drawn_in(Some(doc), a).or_else(|| effects::solid_art_drawn_in(Some(doc), a))
-                };
-                self.stats.three_d_built += usize::from(art.is_some());
-                three_d |= art.is_some();
-                art
+                let (art, recolored) = effects::three_d_art_drawn_in(Some(doc), a, self.three_d_draft)?;
+                self.stats.three_d_built += 1;
+                three_d = true;
+                recolored_source = recolored;
+                Some(art)
             })
             .or_else(|| match rows {
                 Some(rows) => effects::reshape_type_rows_as(doc, a, rows),
@@ -2003,13 +2010,7 @@ impl Renderer {
         }
         // The object inside its crop marks keeps its colour adjustments and is recoloured when it is
         // drawn; the marks keep their paint.
-        let mut art = if marks_around {
-            art
-        } else {
-            // Vector Halftone samples the object with its colour adjustments: its dots keep their inks.
-            let outer = if effects::addons::halftone::has_halftone(a) { None } else { effects::color_map(&a.appearance.effects) };
-            self.adjusted_art(doc, art, outer.as_ref())
-        };
+        let mut art = if marks_around { art } else { self.adjusted_art(doc, art, adjustments_of_art(a, recolored_source)) };
         // A path's geometry effects still apply when it is drawn, its Transform effects about the
         // reference points they have with the raster effects.
         let path = matches!(art.kind, NodeKind::Path { .. } | NodeKind::Compound { .. });
@@ -2111,10 +2112,10 @@ impl Renderer {
         self.fx_owner = outer;
     }
 
-    /// `art` with the colour adjustments inside it applied, then `outer` (its object's own) on
-    /// everything ([`effects::adjust`]), with `doc`'s swatches. Embedded images become recoloured
-    /// copies, cached with the decoded images under a key naming the adjustment.
-    fn adjusted_art(&mut self, doc: &vectorcraft_doc::Document, mut art: Node, outer: Option<&effects::ColorMap>) -> Node {
+    /// `art` with the colour adjustments inside it applied, then those in `outer` (its object's own
+    /// effects) on everything ([`effects::adjust`]), with `doc`'s swatches. Embedded images become
+    /// recoloured copies, cached with the decoded images under a key naming the adjustment.
+    fn adjusted_art(&mut self, doc: &vectorcraft_doc::Document, mut art: Node, outer: &[vectorcraft_doc::Effect]) -> Node {
         art.appearance.effects.retain(|e| !effects::is_adjustment(&e.id));
         let mut wanted: Vec<(String, String, u64, effects::ColorMap)> = vec![];
         // shortcut: art kept by `fx_arts` isn't made again when only a swatch's kind (spot or
@@ -2193,24 +2194,19 @@ impl Renderer {
         grids.all(|(view, anti_alias)| anti_alias == grid.1 && type_grid(view) == shared).then_some(grid)
     }
 
-    /// The silhouette of `content` with its type on whole pixels. Uses the recorded grid, the
-    /// expected Rasterize grid, or the supplied view and edge smoothing, and the grids kept for the
-    /// members of the content ([`Self::keep_letters_grid`]). `None` leaves [`Content::outline`].
-    pub(super) fn letters_outline(
-        &mut self,
-        doc: &vectorcraft_doc::Document,
-        content: &Content,
-        drawn: LettersGrid,
-    ) -> Option<Arc<(BezPath, FillRule)>> {
+    /// The silhouette of `content` with its painted type and the boxes of its images on white.
+    /// Uses the recorded grid, the expected Rasterize grid, or the supplied view and edge smoothing
+    /// ([`Self::painted_region`]). `None` leaves [`Content::outline`].
+    pub(super) fn letters_outline(&mut self, f: &Frame, content: &Content, drawn: LettersGrid) -> Option<Arc<(BezPath, FillRule)>> {
         let letters = content.letters?;
         let grid = letters.seen.get().or(letters.grid).unwrap_or(drawn);
-        if grid.1 != crate::AntiAlias::Type && self.letters_grids.is_empty() {
+        if grid.1 != crate::AntiAlias::Type && self.letters_grids.is_empty() && !crate::node_checks::paints_past_clip(letters.art) {
             return None;
         }
         if draws_type_rows(letters.art) {
-            return self.type_rows_region(doc, letters.art, grid);
+            return self.type_rows_region(f.doc, letters.art, grid);
         }
-        self.clip_on_grid(doc, letters.art, Some(grid))
+        self.painted_region(f, letters.art, Some(grid))
     }
 
     /// Paint `content` with raster effects `rfx`, in which Rasterize only comes first, in their drawing
@@ -2649,7 +2645,7 @@ impl Renderer {
         // visible pixels, not its frame (#5308), in the places of its Rasterize image as well, as does
         // that of brush art that is not only paths, and that of what earlier effects painted.
         let glows = rfx.iter().any(|fx| matches!(fx, RasterFx::InnerGlow { .. }));
-        let snapped = glows.then(|| self.letters_outline(f.doc, content, (f.view, f.opts.anti_alias))).flatten();
+        let snapped = glows.then(|| self.letters_outline(f, content, (f.view, f.opts.anti_alias))).flatten();
         let Some((g, rule)) = snapped.as_deref().map(|(g, rule)| (g, *rule)).or(content.outline) else { return };
         let drawn = content.seen_letters_grid();
         let painted = content.part.painted;

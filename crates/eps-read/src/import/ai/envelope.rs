@@ -259,6 +259,11 @@ fn shown_paints<'a>(n: &'a Node, paints: &mut Vec<&'a Paint>) {
     }
 }
 
+/// What drawing `object` once with `appearance` takes ([`painted_parts`]).
+pub(super) fn painted_work(object: &Node, appearance: &Appearance) -> usize {
+    painted_parts(object, appearance, |dash| &dash.pattern)
+}
+
 /// What drawing path, compound path or group `n` once with `appearance` takes, with the copies that the
 /// Transforms of its fills and strokes make: the anchors of each
 /// outline that a fill or stroke paints, the entries of a stroke's dash pattern as often as it
@@ -1834,6 +1839,12 @@ impl WarpedType {
     pub(crate) fn waiting_art(&mut self) -> impl Iterator<Item = &mut Node> {
         let envelopes = self.envelopes.iter_mut().flat_map(|e| e.before.iter_mut().chain(&mut e.inner));
         envelopes.chain(self.looks.iter_mut().map(|l| &mut l.look))
+    }
+
+    /// The art of [`Self::waiting_art`], and the drawn looks of the objects of opacity masks.
+    pub(crate) fn art_beside(&mut self) -> impl Iterator<Item = &mut Node> {
+        let envelopes = self.envelopes.iter_mut().flat_map(|e| e.before.iter_mut().chain(&mut e.inner));
+        envelopes.chain(self.looks.iter_mut().map(|l| &mut l.look)).chain(self.masked.values_mut())
     }
 
     /// Make each envelope of type live where it draws as its drawn art, its contents' text slots

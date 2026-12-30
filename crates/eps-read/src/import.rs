@@ -145,8 +145,9 @@ pub use ai::{
     parsed_moves_with, parsed_type_color, parsed_type_gradient, parsed_type_pattern, pathfinder_command, pathfinder_precision,
     pathfinder_removes_unpainted, puckers_outline, read_brush_object, read_panel_style, read_parsed_style, read_style_list, replaceable,
     reshapes_whole, same_steps_scaled, short_swatch_name, shows_nothing, symbol_art_member, texts_in, transform_copies, turn_brush_art_over,
-    type_as_read, type_paint_limit, warp_number, warps, wrapped_around,
+    type_as_read, type_paint_limit, warp_number, warps,
 };
+pub use ai::{GradientLook, GradientPlaces, GradientRow, gradient_rows_to_place, type_gradient_places};
 pub use ai::{HYPHENATION_LANGUAGES, MAX_LEGACY_SIZE, MAX_LEGACY_STORY_TABS, MAX_LEGACY_TAB_POSITION, MAX_LEGACY_TABS};
 pub use ai::{ImageLook, outlines_countable, save_work};
 pub use ai::{LINKED_PAGE_PICTURES, LINKED_PLACEHOLDERS, LINKED_PREVIEWS, NameEncoding, STYLES_UNREAD};
@@ -171,7 +172,9 @@ pub use native::{
     decode_ai_private, is_loss, is_page_picture, layered_ai, layered_ai_from, layered_ai_with_mismatch, page_picture_key, put_back_on_layers,
 };
 pub use native::{MAX_TEXT, MAX_WRAP_WORK, scale_art, scale_blend_distances, scale_document};
-pub(crate) use native::{data_effect_scaling, keep_steps_in_symbols, place_instances_by, put_back_in_symbols, scale_read_symbols};
+pub(crate) use native::{
+    data_effect_scaling, keep_steps_in_symbols, place_instances_by, place_instances_in, put_back_in_symbols, scale_read_symbols,
+};
 pub use predefined_cmap::{JAPANESE, composite_font, japanese_code, with_selectors};
 pub(crate) use text::document_font;
 pub use text::{document_font_kept, postscript_face, postscript_form, postscript_word};

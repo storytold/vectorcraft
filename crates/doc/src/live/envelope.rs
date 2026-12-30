@@ -66,6 +66,28 @@ impl EnvelopeKind {
         let corners = Coons::top_object_corners(&path, None, None);
         Self::TopObject { path, corners, axes: Some(CornerAxes::PAGE) }
     }
+
+    /// Whether this is a top object without corner axes.
+    pub(crate) fn lacks_axes(&self) -> bool {
+        matches!(self, Self::TopObject { axes: None, .. })
+    }
+
+    /// Give a top object without corner axes the axes along the page where `placement` draws the envelope
+    /// ([`CornerAxes::along_page`]). Stored corners stay; without them, the ones found there are stored.
+    /// The axes keep how each side shares out the content through a shear, and find the corners again when
+    /// an edit removes one of their anchors. A `placement` that flattens or nearly
+    /// flattens the envelope ([`usable_frame`]) leaves the kind as it is.
+    pub(crate) fn start_axes(&mut self, placement: Affine) {
+        let Self::TopObject { path, corners, axes: axes @ None } = self else { return };
+        if !usable_frame(placement) {
+            return;
+        }
+        let start = CornerAxes::along_page(placement);
+        if corners.is_none() {
+            *corners = Coons::top_object_corners(path, None, start.frame());
+        }
+        *axes = Some(start);
+    }
 }
 
 /// The axes in which the corners of a top object are found ([`EnvelopeKind::TopObject`]): the turns,
@@ -77,6 +99,12 @@ pub struct CornerAxes([f64; 4]);
 impl CornerAxes {
     /// Along the page.
     pub const PAGE: Self = Self([1.0, 0.0, 0.0, 1.0]);
+
+    /// The axes, where an envelope is stored, that `placement` draws along the page. [`Self::PAGE`] when
+    /// `placement` has no inverse.
+    pub fn along_page(placement: Affine) -> Self {
+        Self::PAGE.turned(placement.inverse())
+    }
 
     /// The axes as a map to the document, `None` for those of the page and those of a damaged file.
     pub fn frame(self) -> Option<Affine> {

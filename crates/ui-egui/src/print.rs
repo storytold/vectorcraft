@@ -1041,12 +1041,17 @@ pub(crate) fn run_with_preview(app: &mut VectorcraftApp, p: &Value, preview: Opt
     if paper.is_some() && (to_file || direct_pdf || !app.services.print.as_ref().is_some_and(|s| s.applies_paper())) {
         return Err("The print service cannot apply a paper keyword for this job.".into());
     }
+    io::export::check_loss_answer(app, p, "file.print", false)?;
     let mut q = json!({});
     for k in ["preset", "settings", "format", "level", "dataFormat", "flattenerPreset", "documentColors", "maxPages"] {
         // An explicit null `maxPages` goes on, so the engine rejects it instead of printing every page.
         if let Some(v) = p.get(k).filter(|v| !v.is_null() || k == "maxPages") {
             q[k] = v.clone();
         }
+    }
+    // A list of files in a saved step accepts nothing here, as in any print job.
+    if let Some(v) = p.get("acknowledgeLoss").filter(|v| v.is_boolean()) {
+        q["acknowledgeLoss"] = v.clone();
     }
     // The app decides `forPrinter` itself. The engine refuses a value that is not true or false.
     if !app.session.replaying()

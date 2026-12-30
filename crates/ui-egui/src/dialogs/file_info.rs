@@ -111,8 +111,9 @@ enum Request {
     List,
     /// Show the metadata templates folder.
     Folder,
-    /// Save the fields as a template at the path the save pick answered.
-    SaveTo(PathBuf),
+    /// Save the fields as a template at the path the save pick answered. `unasked`: no file was there when it answered
+    /// ([`file_asks::as_picked`]).
+    SaveTo { path: PathBuf, unasked: bool },
     /// A browser picker returned a template larger than the import limit.
     TemplateTooLarge,
     /// Download the current draft as a template, without requiring a filesystem path.
@@ -153,9 +154,11 @@ struct Templates {
 
 impl Templates {
     /// Takes the answer of the pick in flight: an imported template waits for its merge choice, a save path goes to the pump.
-    fn answer(&mut self, cx: &FormCx<'_, '_>, import: &mut Option<Info>) {
+    fn answer(&mut self, ctx: &egui::Context, cx: &FormCx<'_, '_>, import: &mut Option<Info>) {
+        // A measuring run leaves the answer for the real run of the body.
         if let Some((id, kind)) = self.ticket
-            && let Some(answer) = cx.take_pick_answer(id)
+            && !measure::active(ctx)
+            && let Some((answer, unasked)) = cx.env.host().and_then(|host| host.files().take_answer_unasked(id))
         {
             self.ticket = None;
             if let (Pick::Open, Picked::Contents(files)) = (kind, &answer) {
@@ -170,7 +173,7 @@ impl Templates {
             let Some(path) = answer.first_path() else { return };
             match kind {
                 Pick::Open => *import = Some(source("path", path.to_string_lossy().into_owned())),
-                Pick::Save => self.requests.push(Request::SaveTo(path)),
+                Pick::Save => self.requests.push(Request::SaveTo { path, unasked }),
             }
         }
     }
@@ -443,7 +446,7 @@ impl StackDialog for FileInfoDialog {
         }
         let mut answered = None;
         let shown = form.show(ui, |ui, cx, fields| {
-            templates.answer(cx, import);
+            templates.answer(ui.ctx(), cx, import);
             templates.menu(ui, cx, &text_of(fields, "title"), import);
             Self::rows(ui, fields);
             if import.is_some() {
@@ -670,8 +673,8 @@ pub(crate) fn pump(app: &mut VectorcraftApp, _ctx: &egui::Context) {
                 Ok(())
             }
             Request::Folder => show_folder(app),
-            Request::SaveTo(path) => match dialogs.with(|host| host.get_by_id::<FileInfoDialog>(id).map(FileInfoDialog::filed_fields)) {
-                Some(fields) => save_template(app, path, fields),
+            Request::SaveTo { path, unasked } => match dialogs.with(|host| host.get_by_id::<FileInfoDialog>(id).map(FileInfoDialog::filed_fields)) {
+                Some(fields) => file_asks::as_picked(app, unasked, |app| save_template(app, path, fields)),
                 None => Ok(()),
             },
             Request::TemplateTooLarge => Err(tl!("The metadata template is larger than 8 MB.").to_owned()),
@@ -951,6 +954,40 @@ mod tests {
         crate::tests::picks::poll(&mut app, &ctx);
         assert!(std::fs::read_to_string(&granted).is_ok_and(|xmp| xmp.contains("Ada")), "the granted name is written");
         assert_eq!(picker.requests().len(), 1, "a granted name is written without asking again");
+    }
+
+    /// Save Metadata Template… asks about a file created after its save pick closed: Cancel keeps the file, and OK
+    /// writes the template.
+    #[test]
+    fn a_template_save_asks_about_a_file_created_after_its_save_pick_closed() {
+        use std::sync::Arc;
+
+        use craft::host::{Files as _, PickRequest, Picked, ScriptedFiles};
+
+        for proceed in [false, true] {
+            let dir = vectorcraft_testkit::TempDir::new("ui-file-info-late");
+            let mut app = windowed();
+            let files = Arc::new(ScriptedFiles::held().saving_unasked());
+            crate::tests::picks::install_files(&mut app, files.clone());
+            app.session.attach_metadata_templates_dir(dir.join("Metadata Templates"));
+            app.run("file.new", json!({"width": 200, "height": 200})).unwrap();
+            app.run("ui.fileInfoDialog", json!({})).unwrap();
+            set(&app, "author", json!("Ada")).unwrap();
+            let ticket = files.pick(PickRequest::save(super::PURPOSE));
+            with_dialog(&app, |d| d.templates.ticket = Some((ticket, super::Pick::Save))).unwrap();
+            let late = dir.join("Late.xmp");
+            assert!(files.answer(Picked::Saved { path: late.clone(), file_type: None }).is_some());
+            std::fs::write(&late, b"another program's file").unwrap();
+            let ctx = app.ui_ctx.clone().unwrap();
+            for _ in 0..3 {
+                crate::tests::synthetic::key_frame(&mut app, &ctx, Vec::new());
+            }
+            super::pump(&mut app, &ctx);
+            assert_eq!(crate::tests::picks::replace_asked(&app).as_deref(), Some("Late.xmp"), "{}", app.ui.status);
+            assert_eq!(std::fs::read(&late).unwrap(), b"another program's file", "nothing replaces it while it asks");
+            crate::tests::picks::answer_replace(&mut app, proceed);
+            assert_eq!(std::fs::read_to_string(&late).unwrap().contains("Ada"), proceed);
+        }
     }
 
     #[test]

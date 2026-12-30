@@ -96,6 +96,12 @@ impl SymbolOverride {
         alone.appearance.items.iter().any(|i| blends(i) && !i.paint().is_none())
     }
 
+    /// Whether this override paints a character fill or stroke of type `n` that overprints.
+    fn paints_overprinting_characters(&self, n: &Node) -> bool {
+        let [fills, strokes] = [&self.fill, &self.stroke].map(|p| p.as_ref().is_some_and(|p| !p.is_none()));
+        matches!(&n.kind, NodeKind::Text(t) if t.runs.iter().any(|r| fills && r.style.overprint_fill || strokes && r.style.overprint_stroke))
+    }
+
     /// Whether this override's paints can paint object `n` farther past its shape than its own do: a
     /// stroke on one without a stroke, or a contour gradient that grows farther. `false` for symbol
     /// instances and images, which draw no stroke that an override gives them.
@@ -120,6 +126,44 @@ impl SymbolOverride {
                     || painted.appearance.fill_outset() > n.appearance.fill_outset()
             }
         }
+    }
+
+    /// Returns whether the ordered overrides give `n` paint and leave it drawing at nonzero
+    /// opacity. Groups, layers, paths, and compound paths use the resulting appearance. Type
+    /// uses the final fill and stroke overrides.
+    pub(crate) fn draws_with_overrides(n: &Node, overrides: &[&Self]) -> bool {
+        if Self::overridden_opacity(overrides).unwrap_or(n.opacity) <= 0.0
+            || !overrides.iter().any(|o| o.paints() && [&o.fill, &o.stroke].into_iter().flatten().any(|p| !p.is_none()))
+        {
+            return false;
+        }
+        if !matches!(n.kind, NodeKind::Group { .. } | NodeKind::Layer { .. } | NodeKind::Path { .. } | NodeKind::Compound { .. }) {
+            if !matches!(n.kind, NodeKind::Text(_)) {
+                return false;
+            }
+            let mut ordered = overrides.iter().rev().filter(|o| o.paints());
+            let fill = ordered.clone().find_map(|o| o.fill.as_ref());
+            let stroke = ordered.find_map(|o| o.stroke.as_ref());
+            return [fill, stroke].into_iter().flatten().any(|p| !p.is_none());
+        }
+        let mut shell = Node::group(n.id, vec![]);
+        shell.appearance = n.appearance.clone();
+        shell.opacity = n.opacity;
+        for o in overrides {
+            o.apply(&mut shell, None, None);
+        }
+        shell.appearance.paints_members()
+    }
+
+    /// Returns the last finite opacity from an override without a tint, clamped to the range
+    /// from 0 to 1.
+    pub(crate) fn overridden_opacity(overrides: &[&Self]) -> Option<f32> {
+        overrides.iter().rev().filter(|o| o.tint.is_none()).find_map(|o| o.object_opacity())
+    }
+
+    /// Returns the opacity clamped to the range from 0 to 1, or `None` if absent or nonfinite.
+    fn object_opacity(&self) -> Option<f32> {
+        self.opacity.filter(|o| o.is_finite()).map(|o| o.clamp(0.0, 1.0))
     }
 
     /// An empty group with the appearance of `n`, an object other than type, as this override paints
@@ -173,8 +217,8 @@ impl SymbolOverride {
                 }
             }
         }
-        if let Some(o) = self.opacity.filter(|o| o.is_finite()) {
-            n.opacity = o.clamp(0.0, 1.0);
+        if let Some(o) = self.object_opacity() {
+            n.opacity = o;
         }
         if let Some(b) = self.blend {
             n.blend = b;
@@ -272,6 +316,14 @@ pub fn part<'a>(art: &'a Node, path: &[u32]) -> Option<&'a Node> {
         return None;
     }
     path.iter().try_fold(art, |n, &i| groups_children(n)?.get(i as usize).map(|c| &**c))
+}
+
+/// Is the object at `path` in symbol art `art` one that Direct Selection reaches: neither it nor a
+/// group or layer around it is hidden, locked or a template? The root's own visibility does not
+/// count, since an instance draws the root of its art even when that is hidden ([`root_shown`]).
+pub fn reachable_part(art: &Node, path: &[u32]) -> bool {
+    let reached = |k: usize| part(art, &path[..k]).is_some_and(|n| (k == 0 || n.visible) && !n.locked && !n.is_template());
+    (0..=path.len()).all(reached)
 }
 
 /// [`part`], to change (the nodes on the way are copied when shared).
@@ -642,7 +694,8 @@ pub(crate) enum PaintExtent {
 }
 
 impl PaintExtent {
-    fn of(paint: &Paint) -> Self {
+    /// The [`PaintExtent`] of `paint`.
+    pub(crate) fn of(paint: &Paint) -> Self {
         match paint {
             Paint::None => PaintExtent::None,
             Paint::Solid { .. } => PaintExtent::Solid,
@@ -666,10 +719,17 @@ pub(crate) fn paint_key(overrides: &[SymbolOverride]) -> PaintKey {
     overrides.iter().filter(|o| o.paints()).map(|o| (o.path.clone(), [extent(&o.fill), extent(&o.stroke)])).collect()
 }
 
+/// The opacity of the root of symbol art `art` in an instance with `overrides`, without a copy of the art.
+pub fn root_opacity(art: &Node, overrides: &[SymbolOverride]) -> f32 {
+    // As in [`opacity_switches`], the last override counts, and a tint changes no opacity.
+    let mut set = overrides.iter().rev().filter(|o| o.path.is_empty() && o.tint.is_none());
+    set.find_map(|o| o.opacity.filter(|v| v.is_finite())).map_or(art.opacity, |v| v.clamp(0.0, 1.0))
+}
+
 /// The objects of symbol art `art` that `overrides` show or hide by their opacity, by path and in the
 /// order of the paths: each one at 0% opacity in the art that gets more, with `true`, and each one with
 /// more that gets 0%, with `false`.
-pub(crate) fn opacity_switches(art: &Node, overrides: &[SymbolOverride]) -> Vec<(Vec<u32>, bool)> {
+pub fn opacity_switches(art: &Node, overrides: &[SymbolOverride]) -> Vec<(Vec<u32>, bool)> {
     // The last override of an object counts, and a tint changes no opacity ([`SymbolOverride::apply`]).
     let set = overrides.iter().filter(|o| o.tint.is_none());
     let last: BTreeMap<&[u32], f32> = set.filter_map(|o| Some((o.path.as_slice(), o.opacity.filter(|v| v.is_finite())?))).collect();
@@ -679,6 +739,15 @@ pub(crate) fn opacity_switches(art: &Node, overrides: &[SymbolOverride]) -> Vec<
         (shown != stored).then(|| (path.to_vec(), shown))
     });
     switched.collect()
+}
+
+/// The objects at 0% opacity in symbol art `art` that `overrides` show, by their opacity. Those in a
+/// group that stays or gets transparent are left out.
+pub fn revealed_parts<'a>(art: &'a Node, overrides: &[SymbolOverride]) -> Vec<&'a Node> {
+    let switched: BTreeMap<_, _> = opacity_switches(art, overrides).into_iter().collect();
+    let shows = |path: &[u32]| switched.get(path).copied().unwrap_or_else(|| part(art, path).is_some_and(|n| n.opacity > 0.0));
+    let revealed = switched.iter().filter(|(path, shown)| **shown && (0..path.len()).all(|end| shows(&path[..end])));
+    revealed.filter_map(|(path, _)| part(art, path)).collect()
 }
 
 /// What tells the overrides of two instances apart when the reach of the effects in their art is
@@ -988,6 +1057,11 @@ pub fn with_source_inks<T>(run: impl FnOnce() -> T) -> T {
     run()
 }
 
+/// Whether [`with_source_inks`] runs.
+pub(crate) fn tracks_source_inks() -> bool {
+    TRACK_INKS.with(std::cell::Cell::get)
+}
+
 /// Allocate attribution only in an export diagnostic scope. Generated copies can share it.
 pub fn source_inks(make: impl FnOnce() -> Vec<(Color, Option<String>)>) -> crate::PaintSources {
     TRACK_INKS.with(std::cell::Cell::get).then(|| Arc::new(make()))
@@ -1070,6 +1144,10 @@ fn tint_node_paint(
             AppearanceItem::Fill(f) => {
                 f.plate_source.as_deref_mut().into_iter().for_each(mix_plate);
                 mix(&mut f.paint, &mut f.source_inks);
+                if amount >= 1.0 {
+                    // The stain covers every ink of a mesh piece.
+                    f.mesh_inks = None;
+                }
             }
             AppearanceItem::Stroke(s) => {
                 s.plate_source.as_deref_mut().into_iter().for_each(mix_plate);
@@ -1208,17 +1286,23 @@ pub fn drop_instance_pathfinder(n: &Node, effects: &mut Vec<Effect>) {
     }
 }
 
-/// The effects of `n` that the group of art standing in for it keeps ([`drop_instance_pathfinder`]).
+/// The effects of `n` that the group of art standing in for it keeps: not its visible Pathfinder effects
+/// ([`drop_instance_pathfinder`]), and for a symbol instance not its visible Vector Bevel effects, which
+/// make no facets of an instance and would make them of that group.
 pub fn art_effects(n: &Node) -> Vec<Effect> {
     let mut effects = n.appearance.effects.clone();
     drop_instance_pathfinder(n, &mut effects);
+    if matches!(n.kind, NodeKind::SymbolInstance { .. }) {
+        effects.retain(|e| !(e.visible && e.id == "stylize.vectorBevel"));
+    }
     effects
 }
 
 /// Whether one of `overrides` makes an object of symbol art `art` blend with the art below the
 /// instance: it gives the object a blend mode other than Normal, or it gives a paint to a fill or
-/// stroke that has one. Not for an object that is hidden or in one that is, or in one that isolates.
-pub(crate) fn adds_blend(art: &Node, overrides: &[SymbolOverride]) -> bool {
+/// stroke that has one, or to characters that overprint when these are drawn with Darken
+/// (`darkens_characters`). Not for an object that is hidden or in one that is, or in one that isolates.
+pub(crate) fn adds_blend(art: &Node, overrides: &[SymbolOverride], darkens_characters: bool) -> bool {
     overrides.iter().any(|o| {
         let blends = o.blend.is_some_and(|b| b != BlendMode::Normal);
         let paints = o.paints() && [&o.fill, &o.stroke].into_iter().flatten().any(|p| !p.is_none());
@@ -1231,7 +1315,7 @@ pub(crate) fn adds_blend(art: &Node, overrides: &[SymbolOverride]) -> bool {
             let Some(member) = member.filter(|c| c.visible) else { return false };
             n = member;
         }
-        blends || (!n.isolate && o.paints_a_blend(n))
+        blends || (!n.isolate && (o.paints_a_blend(n) || (darkens_characters && o.paints_overprinting_characters(n))))
     })
 }
 
@@ -1246,6 +1330,14 @@ mod tests {
     use crate::NodeId;
     use craft_geom::{Rect, shapes};
     use vectorcraft_color::{Gradient, GradientPaint};
+
+    #[test]
+    fn overridden_opacity_skips_nonfinite_values_and_tints() {
+        let valid = SymbolOverride { opacity: Some(0.5), ..Default::default() };
+        let nonfinite = SymbolOverride { opacity: Some(f32::NAN), ..Default::default() };
+        let tint = SymbolOverride { opacity: Some(0.0), tint: Some(1.0), ..Default::default() };
+        assert_eq!(SymbolOverride::overridden_opacity(&[&valid, &nonfinite, &tint]), Some(0.5));
+    }
 
     /// An override of a clip group's clipping path widens what the art shows by the path's stroke,
     /// wherever the path lies; one of the art it clips does not.
@@ -1264,15 +1356,21 @@ mod tests {
         }
     }
 
-    /// The art of a symbol instance takes its effects without its visible Pathfinder effects, and
-    /// the art of any other object takes all of them.
+    /// The art of a symbol instance takes its effects without its visible Pathfinder and Vector Bevel
+    /// effects, and the art of any other object takes all of them.
     #[test]
-    fn the_art_of_an_instance_leaves_out_its_visible_pathfinder_effects() {
+    fn the_art_of_an_instance_leaves_out_its_visible_pathfinder_and_bevel_effects() {
         let fx = |id: &str, visible| Effect { id: id.into(), params: serde_json::json!({}), visible };
-        let effects = vec![fx("pathfinder.add", true), fx("stylize.dropShadow", true), fx("pathfinder.divide", false)];
+        let effects = vec![
+            fx("pathfinder.add", true),
+            fx("stylize.vectorBevel", true),
+            fx("stylize.dropShadow", true),
+            fx("pathfinder.divide", false),
+            fx("stylize.vectorBevel", false),
+        ];
         let mut instance = Node::new(NodeId(1), NodeKind::SymbolInstance { symbol: "S".into(), xf: craft_geom::Affine::IDENTITY });
         instance.appearance.effects = effects.clone();
-        assert_eq!(art_effects(&instance), effects[1..]);
+        assert_eq!(art_effects(&instance), effects[2..]);
         let mut group = Node::group(NodeId(2), vec![]);
         group.appearance.effects = effects.clone();
         assert_eq!(art_effects(&group), effects);
@@ -1924,17 +2022,24 @@ mod tests {
         let art = Node::group(NodeId(1), vec![Arc::new(faded), square(3)]);
         let set = |path: &[u32], opacity: f32| SymbolOverride { path: path.to_vec(), opacity: Some(opacity), ..Default::default() };
         let tint = SymbolOverride { fill: Some(Paint::solid(Color::BLACK)), tint: Some(1.0), ..set(&[0], 1.0) };
+        let root_tint = SymbolOverride { path: vec![], ..tint.clone() };
         let cases = [
             (vec![set(&[1], 0.0), set(&[0], 0.5), set(&[], 0.0)], vec![(vec![], false), (vec![0], true), (vec![1], false)]),
             (vec![set(&[0], 0.0), set(&[1], 0.5), set(&[], 1.0)], vec![]),
             (vec![set(&[0], 1.0), set(&[0], -1.0)], vec![]),
             (vec![set(&[0], 0.0), set(&[0], 1.0), set(&[0], f32::NAN)], vec![(vec![0], true)]),
             (vec![tint, set(&[2], 0.0), set(&[1, 0], 0.0)], vec![]),
+            (vec![set(&[], 0.25), set(&[], 0.0), set(&[], f32::NAN), root_tint], vec![(vec![], false)]),
         ];
         for (overrides, switched) in cases {
             assert_eq!(opacity_switches(&art, &overrides), switched, "{overrides:?}");
             let mut shown = art.clone();
             apply(&mut shown, &overrides);
+            assert_eq!(root_opacity(&art, &overrides).to_bits(), shown.opacity.to_bits(), "{overrides:?}");
+            let in_shown = |path: &[u32]| path.is_empty() || shown.opacity > 0.0;
+            let revealed = switched.iter().filter(|(path, visible)| *visible && in_shown(path));
+            let revealed: Vec<_> = revealed.map(|(path, _)| part(&art, path).unwrap()).collect();
+            assert_eq!(revealed_parts(&art, &overrides), revealed, "{overrides:?}");
             for (path, visible) in switched {
                 assert_eq!(part(&shown, &path).unwrap().opacity > 0.0, visible, "{path:?} with {overrides:?}");
             }

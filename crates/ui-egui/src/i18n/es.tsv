@@ -808,6 +808,12 @@ font-technology	Variable	Variables
 	Edit Path	Editar trazado
 	Mask	Máscara
 	Crop Marks	Marcas de corte
+page-box	Art	Ilustración
+page-box	Bleed	Sangrado
+page-box	Bounding Box	Cuadro delimitador
+page-box	Crop	Recorte
+page-box	Media	Soporte
+page-box	Trim	Formato final
 	Crop To	Recortar a
 	Crystallize Tool	Herramienta Cristalizar
 	CSS Properties	Propiedades CSS
