@@ -20,7 +20,9 @@ use serde_json::{Map, Value, json};
 use vectorcraft_color::{Color, Paint};
 pub use vectorcraft_doc::text::{NORMAL_CHAR, NORMAL_PARA};
 use vectorcraft_doc::text::{TypeChanges, TypeStyles, UNSTYLED, font_change, keep_file_font, same_attr, same_attrs};
-use vectorcraft_doc::{CharStyle, Document, LabelStyles, Node, NodeId, NodeKind, ParaStyle, TabStop, TextObject, TextStyleDef};
+use vectorcraft_doc::{
+    CharStyle, Document, LabelStyles, Node, NodeId, NodeKind, ParaStyle, TabStop, TextObject, TextRun, TextStyleDef, TypeFragment,
+};
 pub(crate) use vectorcraft_flatten::families::{each_node_with_text_mut, each_text_mut};
 use vectorcraft_text::edit::restyle_paragraphs;
 
@@ -1224,14 +1226,22 @@ pub(crate) fn normal_char_style(d: &Document) -> CharStyle {
 pub(crate) struct PlainType {
     style: CharStyle,
     pub(crate) para: ParaStyle,
+    /// The type keeps the attributes at their size in the document, whatever the scale of its object
+    /// ([`Self::at_document_size`]).
+    document_size: bool,
 }
 
 impl PlainType {
+    /// This type for objects that show it at its own size, also when they are scaled.
+    pub(crate) fn at_document_size(self) -> Self {
+        Self { document_size: true, ..self }
+    }
+
     /// The plain type of `d`. Attributes of `[Normal Paragraph Style]` that do not read leave the
     /// defaults.
     pub(crate) fn of(d: &Document) -> Self {
         let para = style_attrs(d, true, NORMAL_PARA).and_then(|attrs| with_attrs(&ParaStyle::default(), &attrs, "edit.paste").ok());
-        Self { style: TypeStyles::of(d).new_type_in(None), para: para.unwrap_or_default() }
+        Self { style: TypeStyles::of(d).new_type_in(None), para: para.unwrap_or_default(), document_size: false }
     }
 
     pub(crate) fn font_family(&self) -> &str {
@@ -1245,11 +1255,17 @@ impl PlainType {
         CharStyle { fill: black(&self.style.fill), stroke: black(&self.style.stroke), ..self.style.clone() }
     }
 
-    /// Give the characters of `t`, which are in [`Self::unpainted`], the document's paints.
+    /// Give the characters of `t`, which are in [`Self::unpainted`], the document's paints. The patterns and
+    /// gradients of [`Self::at_document_size`] are stored so that they show at that size in a scaled object.
     pub(crate) fn paint(&self, t: &mut TextObject) {
+        let stored = self.document_size.then(|| {
+            let run = TextRun { text: "x".into(), style: self.style.clone(), inline: None };
+            t.fragment_from_document(TypeFragment { runs: vec![run], paras: vec![], ruby: vec![] })
+        });
+        let style = stored.as_ref().and_then(|f| f.runs.first()).map_or(&self.style, |r| &r.style);
         for r in &mut t.runs {
-            r.style.fill.clone_from(&self.style.fill);
-            r.style.stroke.clone_from(&self.style.stroke);
+            r.style.fill.clone_from(&style.fill);
+            r.style.stroke.clone_from(&style.stroke);
         }
     }
 }
