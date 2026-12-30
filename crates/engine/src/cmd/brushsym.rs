@@ -303,7 +303,7 @@ pub fn specs() -> Vec<CommandSpec> {
             "Delete Symbol",
             [],
             None,
-            "{name | names: [name…], expandInstances?: true} delete a symbol (or several, in one undo step); its instances are expanded (or deleted with false), with the own fills and strokes of a group around one made paths as symbol.breakLink makes them; where they can't be, they paint the art too → nothing, or {warning, warningDetails: [the warnings]} when they do, or when expanded art lost the text wrap options of its instance because wrapping text around it would take too much work",
+            "{name | names: [name…], expandInstances?: true} delete a symbol (or several, in one undo step); its instances are expanded (or deleted with false), with the own fills and strokes of a group around one made paths as symbol.breakLink makes them; where they can't be, they paint the art too → nothing, or {warning, warningDetails: [the warnings]} when they do, or when expanded art lost the text wrap options of its instance, or area type in the art of a symbol, pattern, brush, graph design or opacity mask kept its line breaks, because wrapping text around it would take too much work",
             has_doc,
             symbol_delete
         ),

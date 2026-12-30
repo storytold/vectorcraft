@@ -537,7 +537,7 @@ impl SettledWraps {
             roots.extend(outermost_wrap_with(d, g).filter(|around| *around != g).map(|around| (around, false)));
         }
         roots.extend(freed_roots(d, self.freed));
-        if roots.is_empty() { Ok(()) } else { fit_plain_wraps(before, d, &roots) }
+        if roots.is_empty() { Ok(()) } else { fit_plain_wraps(before, d, &roots, super::textwrap::fit_limit()) }
     }
 }
 
@@ -633,8 +633,13 @@ fn outermost_wrap_with(d: &Document, id: NodeId) -> Option<NodeId> {
 /// a clipping mask that they were or were in, or made them, as a Live Paint group or of brushed paths or
 /// gradient meshes.
 pub(crate) fn fit_freed_wraps(before: &Document, d: &mut Document, ids: impl IntoIterator<Item = NodeId>) -> Result<()> {
+    fit_freed_wraps_within(before, d, ids, super::textwrap::fit_limit())
+}
+
+/// [`fit_freed_wraps`] with room for `limit` work.
+pub(super) fn fit_freed_wraps_within(before: &Document, d: &mut Document, ids: impl IntoIterator<Item = NodeId>, limit: usize) -> Result<()> {
     let roots = freed_roots(d, ids);
-    if roots.is_empty() { Ok(()) } else { fit_plain_wraps(before, d, &roots) }
+    if roots.is_empty() { Ok(()) } else { fit_plain_wraps(before, d, &roots, limit) }
 }
 
 /// `join` puts the objects `ids` in one group or compound path, which it returns, where the last of them
@@ -720,23 +725,23 @@ struct PlainWrap {
 }
 
 /// Drops wraps from `roots` and released clips together in the order of [`plain_wrap_order`] until the
-/// refresh fits. Each root is marked true when its member replaces it. Keeps wraps with area type
-/// below them before the edit when their kind and options match and their outline does not grow.
+/// refresh fits in `limit`. Each root is marked true when its member replaces it. Keeps wraps with area
+/// type below them before the edit when their kind and options match and their outline does not grow.
 /// Keeps the original wraps if the refresh still exceeds the budget after all candidates are gone.
-fn fit_plain_wraps(before: &Document, d: &mut Document, roots: &[(NodeId, bool)]) -> Result<()> {
+fn fit_plain_wraps(before: &Document, d: &mut Document, roots: &[(NodeId, bool)], limit: usize) -> Result<()> {
     use super::textwrap::WrapRefreshBudget;
 
     // The copy accounts for clips that stop clipping and can then lose their wraps too.
     let mut settled = d.clone();
     super::refresh_clips(before, &mut settled)?;
     let released = super::released_clips(before, &settled);
-    if released.is_empty() && WrapRefreshBudget::fits(before, d) {
+    if released.is_empty() && WrapRefreshBudget::fits_within(before, d, limit) {
         return Ok(());
     }
     // The edit rebuilds Shaper Groups that lose shapes, or removes them when empty, before type layout.
     let rebuilt = super::shaper::refresh(before, &mut settled)?;
     let released = if rebuilt { super::released_clips(before, &settled) } else { released };
-    if (rebuilt || !released.is_empty()) && WrapRefreshBudget::fits(before, &settled) {
+    if (rebuilt || !released.is_empty()) && WrapRefreshBudget::fits_within(before, &settled, limit) {
         return Ok(());
     }
     let mut roots = roots.to_vec();
@@ -750,7 +755,7 @@ fn fit_plain_wraps(before: &Document, d: &mut Document, roots: &[(NodeId, bool)]
     let fits_without = |count: usize| -> Result<bool> {
         let mut trial = settled.clone();
         drop_plain_wraps(&mut trial, &order[..count])?;
-        Ok(WrapRefreshBudget::fits(before, &trial))
+        Ok(WrapRefreshBudget::fits_within(before, &trial, limit))
     };
     // A longer prefix can expose costlier wraps. This tries up to 32 prefixes in order, then uses
     // logarithmically many trials by doubling and narrowing the interval.

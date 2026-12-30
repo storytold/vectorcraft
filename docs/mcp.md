@@ -27011,6 +27011,15 @@ anchors than the art had, can be too much work. The reply then has the Text Wrap
 status bar shows it. After any other edit that releases a clip the warning is in `previewWarning`, and also in `warning` when the
 command has no warning of its own. These rules are VectorCraft's own.
 
+`symbol.delete` also changes the art of other symbols, pattern tiles, brushes, graph designs and opacity masks that place the symbol. Area type
+there wraps again around the art that takes the place of an instance, and no longer around an instance that is deleted. The art
+that takes the place of an instance there loses its text wrap options under the same limit. When wrapping the type is
+too much work without them too, all options stay, the type keeps the shapes it had, and the reply has the warning "Text Wrap
+kept its saved shapes because rebuilding them would copy too many outlines." An instance of a dynamic symbol with a replaced nested
+symbol has the text wrap options that the symbol's own art has after the edit, and its type keeps the shapes it had when wrapping it
+is too much work. The same holds for the instances of the symbol being edited. Its own art is on the editing layer and has the limit
+of the layers, which is separate from the limit of the stored art. These rules are VectorCraft's own.
+
 `object.ungroup`, `addon.cleanup.deepUngroup`, `addon.cleanup.releaseAll`, `layer.releaseToLayers` and `shaper.release`
 give the text wrap options of a group to the shown objects it held, so the lines of the type below stay where they were.
 The group's options replace those that a member has, because type uses the options of the outermost object; when the

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use super::dynamic::{fit_overrides, type_id, type_param};
 use super::symbolism::{Grid, Mean, Method, Sides, look, mean, method_param, natural_side, record_set_density, spacing, spray_modes, wrap_angle};
@@ -10,7 +11,10 @@ use super::{
 };
 use crate::cmd::expand::{LEFT_AS_THEY_ARE, before_breaking, report_left_because};
 use crate::cmd::object::check_shared_masks;
-use crate::cmd::textwrap_results::{drop_unjoined_wraps, fit_made_wraps, note_dropped, warn_dropped, with_dropped};
+use crate::cmd::repeater::same_stored_wrap_inputs;
+use crate::cmd::textwrap_results::{
+    append_warning, drop_unjoined_wraps, fit_made_wraps, note_dropped, settle_stored_wraps, warn_dropped, with_dropped,
+};
 use crate::cmd::{edit::roots_in_paint_order, textwrap::WrapRefreshBudget};
 use vectorcraft_doc::{VariantBases, VariantLookup, live::max_generated};
 use vectorcraft_flatten::own_paint::{PAINTED_OVER, before_stored, before_targets_with_budget};
@@ -18,7 +22,7 @@ pub(crate) use vectorcraft_flatten::symbols::{
     InstanceClip, MAX_EXPAND_NODES, sampled_instance_stays_linked, sampling_makes_art, set_natural_size, stored_natural_size,
 };
 use vectorcraft_flatten::symbols::{expand_in_place, expanded_bound, expanded_instance, take_instance_wrap};
-use vectorcraft_flatten::wraps::{runs_inside, stops_joining};
+use vectorcraft_flatten::wraps::{on_copy, runs_inside, stops_joining};
 
 // ---------- symbols ----------
 
@@ -988,9 +992,11 @@ fn placed_in_stored_art(d: &Document, names: &[String]) -> bool {
 /// by their art as [`break_links`] places it, or taken out when `expand` is false. One level of
 /// nesting: instances that the placed art holds stay. Fails before any edit when the instances
 /// together would make more objects than the command has `left` ([`break_links_within`]), and when
-/// the art of one in an Intertwine group can't be intertwined, naming command `cmd`. Returns whether the
-/// own paint of a group around an instance paints the art put in its place.
-fn take_from_stored_art(d: &mut Document, names: &[String], expand: bool, left: &mut u64, cmd: &str) -> Result<bool> {
+/// the art of one in an Intertwine group can't be intertwined, naming command `cmd`. Area type in the art
+/// wraps around the wrap objects that this leaves there, within the budget of `wraps`. Returns
+/// whether the own paint of a group around an instance paints the art put in its place.
+fn take_from_stored_art(d: &mut Document, names: &[String], expand: bool, left: &mut u64, wraps: &mut StoredWraps, cmd: &str) -> Result<bool> {
+    wraps.earlier = std::mem::take(&mut wraps.unsettled);
     if expand {
         let mut found = vec![];
         each_stored_art(d, names, &mut |n| {
@@ -1002,7 +1008,19 @@ fn take_from_stored_art(d: &mut Document, names: &[String], expand: bool, left: 
         });
         take_costs(left, found.iter().map(|n| expanded_bound(d, n)))?;
     }
-    let mut take = Take { names, expand, left, in_dynamic: false, placed: vec![], painted_over: false, solid: false };
+    let mut take = Take {
+        names,
+        expand,
+        left,
+        wraps,
+        in_dynamic: false,
+        in_variant: false,
+        stored_art: StoredArt::LayerMask,
+        placed: vec![],
+        rewrapped: vec![],
+        painted_over: false,
+        solid: false,
+    };
     let mut masked = vec![];
     d.walk(|n| {
         if let Some(mask) = n.extras().mask.as_deref().filter(|m| places_any(&m.art, names)) {
@@ -1022,8 +1040,10 @@ fn take_from_stored_art(d: &mut Document, names: &[String], expand: bool, left: 
         if !names.contains(&d.symbols[i].name) && !is_edited(d, &d.symbols[i].name) && places_any(&d.symbols[i].art, names) {
             let art = Arc::clone(&d.symbols[i].art);
             take.in_dynamic = d.symbols[i].dynamic;
-            d.symbols[i].art = Arc::new(art_without_instances(d, &art, &mut take));
-            changed.push((d.symbols[i].name.clone(), art));
+            take.stored_art = StoredArt::Symbol(i);
+            let name = d.symbols[i].name.clone();
+            d.symbols[i].art = symbol_without_instances(d, &name, &art, &mut take);
+            changed.push((name, art));
         }
     }
     // The appearance changes and replacements of the instances follow the objects of the changed art;
@@ -1033,17 +1053,21 @@ fn take_from_stored_art(d: &mut Document, names: &[String], expand: bool, left: 
         crate::cmd::symboledit::follow_art_change(d, name, old);
     }
     take.in_dynamic = false;
+    take.in_variant = false;
     for i in 0..d.graph_designs.len() {
         if places_any(&d.graph_designs[i].art, names) {
             let art = Arc::clone(&d.graph_designs[i].art);
+            take.stored_art = StoredArt::GraphDesign(i);
             d.graph_designs[i].art = Arc::new(art_without_instances(d, &art, &mut take));
         }
     }
     for i in 0..d.patterns.len() {
         let art = std::mem::take(&mut d.patterns[i].art);
+        take.stored_art = StoredArt::Pattern(i);
         d.patterns[i].art = pattern_without_instances(d, art, &mut take);
     }
     if let Some(art) = d.pattern_edit.as_mut().and_then(|pe| pe.original.as_mut()).map(|p| std::mem::take(&mut p.art)) {
+        take.stored_art = StoredArt::CancelTile;
         let art = pattern_without_instances(d, art, &mut take);
         if let Some(p) = d.pattern_edit.as_mut().and_then(|pe| pe.original.as_mut()) {
             p.art = art;
@@ -1053,14 +1077,15 @@ fn take_from_stored_art(d: &mut Document, names: &[String], expand: bool, left: 
     // not read, as [`rename_in_brushes`] does.
     let mut stored = d.unknown.get(brush::DOC_KEY).and_then(Value::as_array).cloned().unwrap_or_default();
     let mut changed = false;
-    for raw in &mut stored {
+    for (i, raw) in stored.iter_mut().enumerate() {
         let Ok(mut b) = brush::Brush::from_json(raw.clone()) else { continue };
         if !b.art().into_iter().any(|n| places_any(n, names)) {
             continue;
         }
         let base = json!(b);
-        for art in b.art_mut() {
+        for (j, art) in b.art_mut().into_iter().enumerate() {
             let before = take.placed.len();
+            take.stored_art = StoredArt::Brush(i, j);
             *art = art_without_instances(d, art, &mut take);
             // The check of the document's art below doesn't read the art of brushes.
             crate::cmd::intertwine::check_placed_in(art, &take.placed[before..], cmd)?;
@@ -1089,18 +1114,37 @@ fn keep_replacements(d: &mut Document, names: &[String]) {
     }
 }
 
-/// What [`take_from_stored_art`] takes out of the art it goes through, and what it put there.
+/// Identifies stored art across rounds. Layer masks use a shared key because their owners can change.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum StoredArt {
+    LayerMask,
+    Symbol(usize),
+    GraphDesign(usize),
+    Pattern(usize),
+    CancelTile,
+    Brush(usize, usize),
+}
+
+/// What [`take_from_stored_art`] takes out of the art it goes through, and what it puts there.
 struct Take<'a> {
     names: &'a [String],
     /// Expand the instances; else they go.
     expand: bool,
     /// The objects that paint conversion and instance expansion can still add.
     left: &'a mut u64,
+    wraps: &'a mut StoredWraps,
     /// The art is a dynamic symbol's, whose instances may change the opacity and blending mode of
     /// the instance that expands.
     in_dynamic: bool,
+    /// The art is a variant's, whose type wraps once its base symbol is settled
+    /// ([`super::variants::derive_changed_variants`]).
+    in_variant: bool,
+    stored_art: StoredArt,
     /// The ids of the art put in place of instances.
     placed: Vec<NodeId>,
+    /// The IDs of art that replaces instances and groups that lose their text wrap options.
+    /// Settling stored art clears its IDs so they stay separate from any enclosing art.
+    rewrapped: Vec<NodeId>,
     /// Whether the own paint of a group around an instance can't become paths, so that it paints the art
     /// put there.
     painted_over: bool,
@@ -1122,22 +1166,92 @@ impl Take<'_> {
             *self.left = self.left.saturating_sub(added as u64);
         }
     }
+
+    /// `art`, a root of stored art that was `before`, with its area type wrapped around the objects it has now
+    /// ([`settle_stored_wraps`]). `from` is the count of [`Self::rewrapped`] before the art changed. The type
+    /// stays as it is in the art of a variant, and while the art holds instances that the next round expands.
+    fn settle_wraps(&mut self, d: &Document, before: Node, art: Node, from: usize) -> Node {
+        if self.in_variant {
+            self.rewrapped.truncate(from);
+            return art;
+        }
+        let placed = self.rewrapped.get(from..).unwrap_or_default();
+        let earlier = placed.iter().find_map(|id| self.wraps.earlier.get(&(self.stored_art, *id)).cloned());
+        let (before, mut made) = earlier.map_or_else(|| (Arc::new(before), vec![]), Rc::unwrap_or_clone);
+        made.extend_from_slice(placed);
+        self.rewrapped.truncate(from);
+        let mut nested = vec![];
+        if self.expand {
+            art.walk(&mut |n| nested.extend(instance_of(n, self.names).then_some(n.id)));
+        }
+        if !nested.is_empty() {
+            let round = Rc::new((before, made));
+            self.wraps.unsettled.extend(nested.into_iter().map(|id| ((self.stored_art, id), Rc::clone(&round))));
+            return art;
+        }
+        Arc::unwrap_or_clone(settle_stored_wraps(d, &before, Arc::new(art), &made, &mut self.wraps.budget))
+    }
+}
+
+/// Stored art as it was before Delete Symbol, and the ids of the objects put in it since.
+type Unsettled = Rc<(Arc<Node>, Vec<NodeId>)>;
+type UnsettledMap = HashMap<(StoredArt, NodeId), Unsettled>;
+
+/// The text wraps of stored art through the rounds of Delete Symbol ([`take_instances`]).
+struct StoredWraps {
+    /// The work that wrapping area type again can still take.
+    budget: WrapRefreshBudget,
+    /// Pending wraps from the previous round, keyed by stored art and instance ID.
+    /// Entries stay available for masks that share instance IDs.
+    earlier: UnsettledMap,
+    /// Pending wraps from this round, keyed by stored art and each instance ID that still needs to expand.
+    unsettled: UnsettledMap,
+    /// The variants whose art changed, each with whether its wrap objects or its area type did.
+    variants: HashMap<String, bool>,
+}
+
+impl StoredWraps {
+    fn new() -> Self {
+        Self { budget: WrapRefreshBudget::new(), earlier: HashMap::new(), unsettled: HashMap::new(), variants: HashMap::new() }
+    }
 }
 
 /// `art` with its instances of `names` expanded or taken out ([`without_instances`]); an empty
 /// group when the whole art was an instance that goes.
 fn art_without_instances(d: &mut Document, art: &Node, take: &mut Take) -> Node {
-    let mut art = art.clone();
-    take.prepare_paint(d, &mut art);
-    without_instances(d, art, take, false).unwrap_or_else(|| Node::group(d.alloc_id(), vec![]))
+    let from = take.rewrapped.len();
+    let mut out = art.clone();
+    take.prepare_paint(d, &mut out);
+    let out = without_instances(d, out, take, false).unwrap_or_else(|| Node::group(d.alloc_id(), vec![]));
+    take.settle_wraps(d, art.clone(), out, from)
+}
+
+/// [`art_without_instances`] of `art`, the art of symbol `name`. The text wrap options that the art of a
+/// variant loses do not count: the variant takes those that its base symbol has in the end. Its type is
+/// wrapped again only when its wrap objects or its area type changed.
+fn symbol_without_instances(d: &mut Document, name: &str, art: &Arc<Node>, take: &mut Take) -> Arc<Node> {
+    take.in_variant = d.variant_base(name).is_some();
+    if !take.in_variant {
+        return Arc::new(art_without_instances(d, art, take));
+    }
+    let out = Arc::new(on_copy(|| art_without_instances(d, art, take)));
+    *take.wraps.variants.entry(name.to_string()).or_default() |= !same_stored_wrap_inputs(art, &out);
+    out
 }
 
 /// The art `list` of a pattern with its instances of `names` expanded or taken out.
 fn pattern_without_instances(d: &mut Document, mut list: Vec<Arc<Node>>, take: &mut Take) -> Vec<Arc<Node>> {
+    if !list.iter().any(|c| places_any(c, take.names)) {
+        return list;
+    }
+    let from = take.rewrapped.len();
+    // The objects of a tile wrap one another as those of a layer do.
+    let before = Node::group(NodeId(0), list.clone());
     for c in list.iter_mut().filter(|c| places_any(c, take.names)) {
         take.prepare_paint(d, Arc::make_mut(c));
     }
-    list_without_instances(d, list, take, None)
+    let out = Node::group(NodeId(0), list_without_instances(d, list, take, None));
+    take.settle_wraps(d, before, out, from).children_mut().map(std::mem::take).unwrap_or_default()
 }
 
 /// The objects `list` with their instances of `names` expanded or taken out ([`without_instances`]).
@@ -1187,6 +1301,9 @@ fn in_edited_dynamic_art(d: &Document, id: NodeId) -> bool {
 /// then too many to join for its text wrap options loses them ([`stops_joining`]), unless it is a
 /// clipping path that clips to where its members overlap.
 fn without_instances(d: &mut Document, mut n: Node, take: &mut Take, is_clip: bool) -> Option<Node> {
+    if !take.expand && instance_of(&n, take.names) {
+        return None;
+    }
     if let Some(art) = n.extras().mask.as_deref().filter(|m| places_any(&m.art, take.names)).map(|m| Arc::clone(&m.art)) {
         // A 3D effect builds no faces from an opacity mask.
         let solid = std::mem::take(&mut take.solid);
@@ -1197,9 +1314,6 @@ fn without_instances(d: &mut Document, mut n: Node, take: &mut Take, is_clip: bo
         }
     }
     if instance_of(&n, take.names) {
-        if !take.expand {
-            return None;
-        }
         let Some(mut art) = expanded_instance(d, &n, take.solid) else { return Some(n) };
         if take.in_dynamic {
             art = with_own_look_inside(art, &n);
@@ -1209,6 +1323,7 @@ fn without_instances(d: &mut Document, mut n: Node, take: &mut Take, is_clip: bo
         art.locked |= n.locked;
         art.id = n.id;
         take.placed.push(art.id);
+        take.rewrapped.push(art.id);
         return Some(art);
     }
     let solid = take.solid;
@@ -1223,6 +1338,7 @@ fn without_instances(d: &mut Document, mut n: Node, take: &mut Take, is_clip: bo
     if !clips_overlap && wrapped.is_some_and(|from| stops_joining(&from, &n)) {
         n.extras_mut().wrap = None;
         note_dropped(true);
+        take.rewrapped.push(n.id);
     }
     take.solid = solid;
     Some(n)
@@ -1248,10 +1364,18 @@ fn layer_instances(d: &Document, names: &[String]) -> Vec<NodeId> {
 /// out instances of another being deleted (nested in its art), which expand in turn while their
 /// definitions are still there. Each round expands one level of nesting, so the rounds are capped, and
 /// all of them together may make `left` objects. `made` gets the ids of the art made on the layers and
-/// of the groups that lose wrap options. A later round can replace some of that art. Returns whether
-/// the own paint of a group around an instance can't become paths, so that it paints the new art.
-/// An error leaves `d` part way.
-fn take_instances(d: &mut Document, names: &[String], expand: bool, mut left: u64, cmd: &str, made: &mut Vec<NodeId>) -> Result<bool> {
+/// of the groups that lose wrap options. A later round can replace some of that art. Area type in stored art
+/// is wrapped again within the budget of `wraps`. Returns whether the own paint of a group around an
+/// instance can't become paths, so that it paints the new art. An error leaves `d` part way.
+fn take_instances(
+    d: &mut Document,
+    names: &[String],
+    expand: bool,
+    mut left: u64,
+    wraps: &mut StoredWraps,
+    cmd: &str,
+    made: &mut Vec<NodeId>,
+) -> Result<bool> {
     let mut painted_over = false;
     for _ in 0..=MAX_DELETE_ROUNDS {
         let inst = layer_instances(d, names);
@@ -1276,7 +1400,7 @@ fn take_instances(d: &mut Document, names: &[String], expand: bool, mut left: u6
             remove_each(d, &inst)?;
         }
         if nested {
-            painted_over |= take_from_stored_art(d, names, expand, &mut left, cmd)?;
+            painted_over |= take_from_stored_art(d, names, expand, &mut left, wraps, cmd)?;
         }
     }
     if !layer_instances(d, names).is_empty() || placed_in_stored_art(d, names) {
@@ -1332,13 +1456,14 @@ pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
         s.end_text_edit();
     }
     let label = if several { "Delete Symbols" } else { "Delete Symbol" };
-    let delete = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| -> Result<bool> {
+    let delete = |d: &mut Document, sel: &mut vectorcraft_doc::Selection| -> Result<(bool, [Option<&'static str>; 2])> {
         let before = d.clone();
+        let mut wraps = StoredWraps::new();
         if editing {
             crate::cmd::symboledit::finish(d, sel);
         }
         let mut made = vec![];
-        let mut clear = |d: &mut Document| take_instances(d, &names, expand, MAX_EXPAND_NODES as u64, C, &mut made);
+        let mut clear = |d: &mut Document| take_instances(d, &names, expand, MAX_EXPAND_NODES as u64, &mut wraps, C, &mut made);
         // Expanding an instance may not take a Template Repeater's last source, and deleting it may.
         let painted_over = if expand {
             let all = layer_instances(d, &names);
@@ -1347,14 +1472,22 @@ pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
             clear(d)?
         };
         remove_symbols(d, &names.iter().cloned().collect());
-        fit_made_wraps(&before, d, made)?;
-        Ok(painted_over)
+        super::variants::derive_changed_variants(d, &wraps.variants, &mut wraps.budget)?;
+        super::variants::without_edited_variants(d, |d| fit_made_wraps(&before, d, made))?;
+        super::variants::derive_edited_variants(&before, d, &wraps.variants, &mut wraps.budget)?;
+        Ok((painted_over, wraps.budget.stored_warnings()))
     };
-    let (painted_over, wrap_dropped) = with_dropped(|| crate::cmd::symboledit::edit_out(s, editing, label, delete))?;
+    let ((painted_over, wrap_warnings), wrap_dropped) = with_dropped(|| crate::cmd::symboledit::edit_out(s, editing, label, delete))?;
     if let Some(se) = &session {
         crate::cmd::symboledit::leave_editing(s, se)?;
     }
-    if !wrap_dropped && !painted_over {
+    delete_reply(painted_over, wrap_dropped, wrap_warnings)
+}
+
+/// What Delete Symbol returns: nothing, or its warnings. `wrap_warnings` are about type in stored art that
+/// was not wrapped again.
+fn delete_reply(painted_over: bool, wrap_dropped: bool, wrap_warnings: [Option<&'static str>; 2]) -> Result<Value> {
+    if !wrap_dropped && !painted_over && wrap_warnings == [None, None] {
         return ok();
     }
     let mut reply = json!({});
@@ -1363,6 +1496,9 @@ pub(super) fn symbol_delete(s: &mut Session, p: &Value) -> Result<Value> {
         reply["warningDetails"] = json!([PAINTED_OVER]);
     }
     warn_dropped(&mut reply, wrap_dropped);
+    for warning in wrap_warnings.into_iter().flatten() {
+        append_warning(&mut reply, warning);
+    }
     Ok(reply)
 }
 
@@ -2144,9 +2280,513 @@ mod tests {
         each_stored_art(d, &names, &mut |n| n.walk(&mut |c| costs.extend(Some(expanded_bound(d, c)).filter(|c| *c > 0))));
         assert_eq!(costs.len(), 2, "one instance on the layer, one in the tile");
         let both: u64 = costs.iter().sum();
-        take_instances(&mut Document::clone(d), &names, true, both, "symbol.delete", &mut vec![]).unwrap();
-        let err = take_instances(&mut Document::clone(d), &names, true, both - 1, "symbol.delete", &mut vec![]).unwrap_err();
+        let delete = |left| take_instances(&mut Document::clone(d), &names, true, left, &mut StoredWraps::new(), "symbol.delete", &mut vec![]);
+        delete(both).unwrap();
+        let err = delete(both - 1).unwrap_err();
         assert!(err.to_string().contains("Too many pieces"), "{err}");
+    }
+
+    const NEAR: vectorcraft_doc::TextWrap = vectorcraft_doc::TextWrap { offset: 6.0, invert: false };
+
+    /// Black triangles, `count` of them in one path.
+    fn triangles(d: &mut Document, count: usize) -> Node {
+        let triangle = |i: usize| {
+            let corners = [(0.0, 20.0), (4.0, 20.0), (2.0, 24.0)].map(|(x, y)| Point::new(x + i as f64 * 5.0, y));
+            craft_geom::SubPath::polyline(&corners, true)
+        };
+        let look = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0);
+        Node::path(d.alloc_id(), craft_geom::PathData::new((0..count).map(triangle).collect()), look)
+    }
+
+    /// A session, and area type that is not in its document.
+    fn session_and_area_type() -> (Session, Node) {
+        let mut s = Session::new();
+        s.execute("file.new", &json!({"width": 600, "height": 600})).unwrap();
+        let text = json!({"x": 0, "y": 0, "text": "word ".repeat(40), "size": 12, "area": {"width": 200, "height": 200}});
+        let id = NodeId(s.execute("text.create", &text).unwrap()["id"].as_u64().unwrap());
+        let text = s.edit("Take", |d, _| Ok(Arc::unwrap_or_clone(d.remove(id)?))).unwrap();
+        (s, text)
+    }
+
+    /// The kinds of stored art that [`type_under_instances`] fills.
+    const STORED: usize = 6;
+
+    /// A document with area type under an instance of symbol Dot in the art of a symbol, a graph design, a
+    /// pattern tile and a brush, and in an opacity mask on a layer and one in a symbol. The type is wrapped
+    /// around the box of the instance. Dot has three triangles.
+    fn type_under_instances() -> Session {
+        let (mut s, text) = session_and_area_type();
+        s.edit("Store", |d, _| {
+            let dot = triangles(d, 3);
+            let arts: [Arc<Node>; STORED] = std::array::from_fn(|_| {
+                let mut text = text.clone();
+                text.id = d.alloc_id();
+                let mut over = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+                over.extras_mut().wrap = Some(NEAR);
+                let art = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(text), Arc::new(over)]));
+                vectorcraft_doc::text::resolve_symbol_wrap(&art, true, |_| ()).unwrap()
+            });
+            let [held, design, tile, brushed, on_layer, in_symbol] = arts;
+            let [on_layer, in_symbol] = [on_layer, in_symbol].map(|art| {
+                let mut masked = triangles(d, 1);
+                masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(Arc::unwrap_or_clone(art), true)));
+                masked
+            });
+            for (name, art) in [("Dot", Arc::new(dot)), ("Holder", held), ("Masked", Arc::new(in_symbol))] {
+                d.symbols.push(Symbol { name: name.into(), dynamic: false, art });
+            }
+            d.graph_designs.push(vectorcraft_doc::GraphDesign { name: "Column".into(), art: design });
+            d.patterns.push(vectorcraft_doc::PatternDef::new("Tile", tile.children().unwrap().clone()));
+            let art = brush::ArtBrush { art: Arc::unwrap_or_clone(brushed), ..Default::default() };
+            let stroke = brush::Brush { name: "Stroke".into(), kind: brush::BrushKind::Art(art) };
+            d.unknown.insert(brush::DOC_KEY.into(), json!([stroke]));
+            let layer = d.layers[0].id;
+            d.insert(Some(layer), 0, on_layer)?;
+            Ok(())
+        })
+        .unwrap();
+        s
+    }
+
+    /// For each area type in the stored art of `s`, the number of outlines in each shape it wraps around.
+    fn stored_shapes(s: &Session) -> Vec<Vec<usize>> {
+        let mut found = vec![];
+        each_stored_art(&s.doc().unwrap().doc, &[], &mut |n| {
+            vectorcraft_doc::swatches::walk_with_masks(n, &mut |m| {
+                if let NodeKind::Text(t) = &m.kind {
+                    found.push(t.wrap.iter().map(|shape| shape.path.subpaths.len()).collect());
+                }
+            });
+        });
+        found
+    }
+
+    /// Area type in every kind of stored art wraps around the art that Delete Symbol puts in place of an
+    /// instance there, and around nothing when the instance goes. Undo puts the earlier shapes back.
+    #[test]
+    fn deleting_a_symbol_wraps_the_type_in_stored_art_again() {
+        for (expand, shapes) in [(true, vec![3_usize]), (false, vec![])] {
+            let mut s = type_under_instances();
+            let around_boxes = vec![vec![1_usize]; STORED];
+            assert_eq!(stored_shapes(&s), around_boxes);
+            let reply = s.execute("symbol.delete", &json!({"name": "Dot", "expandInstances": expand})).unwrap();
+            assert_eq!(reply, Value::Null, "expand {expand}");
+            assert_eq!(stored_shapes(&s), vec![shapes; STORED], "expand {expand}");
+            s.execute("edit.undo", &json!({})).unwrap();
+            assert_eq!(stored_shapes(&s), around_boxes, "expand {expand}");
+        }
+    }
+
+    /// Past the work limit of an edit, the art that Delete Symbol puts in stored art loses its text wrap
+    /// options there, as much of it as needed, and the command warns.
+    #[test]
+    fn deleting_a_symbol_drops_text_wraps_in_stored_art_past_the_work_limit() {
+        let dot = triangles(&mut Document::new(1.0, 1.0), 3);
+        // The outline is made once in each art, and copied into its one area type.
+        let all = STORED * 2 * (vectorcraft_doc::text::wrap_outline_units(&dot) + 1);
+        for (limit, kept) in [(all, STORED), (all - 1, STORED - 1), (0, 0)] {
+            let mut s = type_under_instances();
+            let reply = {
+                let _limit = crate::cmd::textwrap::FitLimit::for_edits(limit);
+                s.execute("symbol.delete", &json!({"name": "Dot"})).unwrap()
+            };
+            let mut shapes = stored_shapes(&s);
+            shapes.sort();
+            let mut expected = vec![vec![]; STORED - kept];
+            expected.extend(vec![vec![3_usize]; kept]);
+            assert_eq!(shapes, expected, "{limit}");
+            let warning = if kept < STORED { json!(crate::cmd::textwrap_results::WRAPS_DROPPED) } else { Value::Null };
+            assert_eq!(reply["warning"], warning, "{limit}");
+        }
+    }
+
+    /// Delete Symbol of a symbol and the one nested in it wraps type in stored art again once, around the art
+    /// that is there in the end: it fits a limit with room for that alone. Another instance that expands
+    /// later than the wrap object does not keep the type from following it.
+    #[test]
+    fn deleting_nested_symbols_wraps_the_type_in_stored_art_once() {
+        let dot = triangles(&mut Document::new(1.0, 1.0), 3);
+        let once = 2 * (vectorcraft_doc::text::wrap_outline_units(&dot) + 1);
+        for (wrapped, plain) in [("Outer", None), ("Dot", Some("Outer"))] {
+            let (mut s, text) = session_and_area_type();
+            s.edit("Store", |d, _| {
+                let mut instance = |symbol: &str| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+                let nested = instance("Dot");
+                let mut over = instance(wrapped);
+                over.extras_mut().wrap = Some(NEAR);
+                let members = [text, over].into_iter().chain(plain.map(instance)).map(Arc::new).collect();
+                let holder = Node::group(d.alloc_id(), members);
+                for (name, art) in [("Dot", dot.clone()), ("Outer", nested), ("Holder", holder)] {
+                    d.symbols.push(Symbol { name: name.into(), dynamic: false, art: Arc::new(art) });
+                }
+                Ok(())
+            })
+            .unwrap();
+            let reply = {
+                let _limit = crate::cmd::textwrap::FitLimit::for_edits(once);
+                s.execute("symbol.delete", &json!({"names": ["Outer", "Dot"]})).unwrap()
+            };
+            assert_eq!(reply, Value::Null, "{wrapped}");
+            assert_eq!(stored_shapes(&s), [vec![3_usize]], "{wrapped}");
+        }
+    }
+
+    /// While a pattern is edited, the type in its stored tile and in the tile that Cancel puts back both wrap
+    /// around the art of an instance that expands in an earlier round than another one there.
+    #[test]
+    fn deleting_nested_symbols_wraps_the_type_in_the_tile_that_cancel_puts_back() {
+        let (_, mut text) = session_and_area_type();
+        let mut d = Document::new(600.0, 600.0);
+        text.id = d.alloc_id();
+        let mut instance = |symbol: &str| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        let (nested, mut over, plain) = (instance("Dot"), instance("Dot"), instance("Outer"));
+        over.extras_mut().wrap = Some(NEAR);
+        let dot = triangles(&mut d, 3);
+        for (name, art) in [("Dot", dot), ("Outer", nested)] {
+            d.symbols.push(Symbol { name: name.into(), dynamic: false, art: Arc::new(art) });
+        }
+        let tile = vectorcraft_doc::PatternDef::new("Tile", [text, over, plain].map(Arc::new).to_vec());
+        d.patterns = vec![tile.clone()];
+        d.pattern_edit = Some(vectorcraft_doc::PatternEdit { pattern: "Tile".into(), layer: d.layers[0].id, original: Some(tile) });
+        let names = ["Outer", "Dot"].map(String::from);
+        take_instances(&mut d, &names, true, 100, &mut StoredWraps::new(), "symbol.delete", &mut vec![]).unwrap();
+        let original = d.pattern_edit.unwrap().original.unwrap();
+        for tile in [&d.patterns[0], &original] {
+            let NodeKind::Text(t) = &tile.art[0].kind else { panic!("area type") };
+            let shapes: Vec<usize> = t.wrap.iter().map(|shape| shape.path.subpaths.len()).collect();
+            assert_eq!(shapes, [3]);
+        }
+    }
+
+    /// The mask of an instance on a layer goes to the art that takes the instance's place. Area type in the mask
+    /// wraps around the art of an instance that expands in an earlier round than another one there.
+    #[test]
+    fn deleting_nested_symbols_wraps_the_type_in_an_instance_mask() {
+        let (_, mut text) = session_and_area_type();
+        let mut d = Document::new(600.0, 600.0);
+        text.id = d.alloc_id();
+        let mut instance = |symbol: &str| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        let (nested, mut over, plain, mut masked) = (instance("Dot"), instance("Dot"), instance("Outer"), instance("Outer"));
+        over.extras_mut().wrap = Some(NEAR);
+        let dot = triangles(&mut d, 3);
+        for (name, art) in [("Dot", dot), ("Outer", nested)] {
+            d.symbols.push(Symbol { name: name.into(), dynamic: false, art: Arc::new(art) });
+        }
+        let mask = Node::group(d.alloc_id(), [text, over, plain].map(Arc::new).to_vec());
+        masked.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(mask, true)));
+        d.insert(Some(d.layers[0].id), 0, masked).unwrap();
+
+        let names = ["Outer", "Dot"].map(String::from);
+        take_instances(&mut d, &names, true, 100, &mut StoredWraps::new(), "symbol.delete", &mut vec![]).unwrap();
+        let owner = &d.layers[0].children().unwrap()[0];
+        let mask = owner.extras().mask.as_ref().unwrap();
+        let NodeKind::Text(t) = &mask.art.children().unwrap()[0].kind else { panic!("area type") };
+        let shapes: Vec<usize> = t.wrap.iter().map(|shape| shape.path.subpaths.len()).collect();
+        assert_eq!(shapes, [3]);
+    }
+
+    /// Area type in both stored brushes wraps around the art from the earlier round, even when the
+    /// two brushes share node IDs.
+    #[test]
+    fn deleting_nested_symbols_wraps_the_type_in_duplicate_brush_art() {
+        let (_, mut text) = session_and_area_type();
+        let mut d = Document::new(600.0, 600.0);
+        text.id = d.alloc_id();
+        let mut instance = |symbol: &str| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        let (nested, mut over, plain) = (instance("Dot"), instance("Dot"), instance("Outer"));
+        over.extras_mut().wrap = Some(NEAR);
+        let dot = triangles(&mut d, 3);
+        for (name, art) in [("Dot", dot), ("Outer", nested)] {
+            d.symbols.push(Symbol { name: name.into(), dynamic: false, art: Arc::new(art) });
+        }
+        let art = Node::group(d.alloc_id(), [text, over, plain].map(Arc::new).to_vec());
+        let stroke = brush::Brush { name: "Stroke".into(), kind: brush::BrushKind::Art(brush::ArtBrush { art, ..Default::default() }) };
+        let mut copy = stroke.clone();
+        copy.name = "Stroke Copy".into();
+        d.unknown.insert(brush::DOC_KEY.into(), json!([stroke, copy]));
+
+        let names = ["Outer", "Dot"].map(String::from);
+        take_instances(&mut d, &names, true, 100, &mut StoredWraps::new(), "symbol.delete", &mut vec![]).unwrap();
+        let brushes = stored_brushes(&d);
+        assert_eq!(brushes.len(), 2);
+        for brush in brushes {
+            let brush::BrushKind::Art(art) = &brush.kind else { panic!("art brush") };
+            let NodeKind::Text(t) = &art.art.children().unwrap()[0].kind else { panic!("area type") };
+            let shapes: Vec<usize> = t.wrap.iter().map(|shape| shape.path.subpaths.len()).collect();
+            assert_eq!(shapes, [3], "{}", brush.name);
+        }
+    }
+
+    /// Two stored brushes with the same node IDs hold a group with text wrap options, and one group has more art
+    /// besides its instance. Past the work limit each group is compared with what it was in its own brush, so both
+    /// have grown and both lose the options.
+    #[test]
+    fn deleting_nested_symbols_fits_each_brush_to_the_art_it_had() {
+        let (_, mut text) = session_and_area_type();
+        let mut d = Document::new(600.0, 600.0);
+        text.id = d.alloc_id();
+        let mut instance = |symbol: &str| Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+        let (nested, inside, plain) = (instance("Dot"), instance("Dot"), instance("Outer"));
+        let (dot, more) = (triangles(&mut d, 3), triangles(&mut d, 30));
+        for (name, art) in [("Dot", dot), ("Outer", nested)] {
+            d.symbols.push(Symbol { name: name.into(), dynamic: false, art: Arc::new(art) });
+        }
+        let (group, root) = (d.alloc_id(), d.alloc_id());
+        let stroke = |name: &str, members: Vec<Node>| {
+            let mut wrapped = Node::group(group, members.into_iter().map(Arc::new).collect());
+            wrapped.extras_mut().wrap = Some(NEAR);
+            let art = Node::group(root, [text.clone(), wrapped, plain.clone()].map(Arc::new).to_vec());
+            brush::Brush { name: name.into(), kind: brush::BrushKind::Art(brush::ArtBrush { art, ..Default::default() }) }
+        };
+        let library = [stroke("Small", vec![inside.clone()]), stroke("Large", vec![inside, more])];
+        d.unknown.insert(brush::DOC_KEY.into(), json!(library));
+
+        let names = ["Outer", "Dot"].map(String::from);
+        {
+            let _limit = crate::cmd::textwrap::FitLimit::for_edits(0);
+            take_instances(&mut d, &names, true, 100, &mut StoredWraps::new(), "symbol.delete", &mut vec![]).unwrap();
+        }
+        let brushes = stored_brushes(&d);
+        assert_eq!(brushes.len(), 2);
+        for brush in brushes {
+            let brush::BrushKind::Art(art) = &brush.kind else { panic!("art brush") };
+            assert_eq!(art.art.children().unwrap()[1].extras().wrap, None, "{}", brush.name);
+        }
+    }
+
+    /// Stored art whose wrap object loses its options has type without wrap shapes, also when the type has the next
+    /// ID that the document gives out, or the largest ID there is.
+    #[test]
+    fn dropping_wrap_options_clears_brush_type_shapes_at_any_id() {
+        for last in [false, true] {
+            let (_, mut text) = session_and_area_type();
+            let mut d = Document::new(600.0, 600.0);
+            let mut over = triangles(&mut d, 1);
+            let mut replacement = triangles(&mut d, 3);
+            let root = d.alloc_id();
+            text.id = NodeId(if last { u64::MAX } else { d.peek_next_id() });
+            over.extras_mut().wrap = Some(NEAR);
+            replacement.extras_mut().wrap = Some(NEAR);
+            replacement.id = over.id;
+            let made = [replacement.id];
+            let before = Arc::new(Node::group(root, [text, over].map(Arc::new).to_vec()));
+            let before = vectorcraft_doc::text::resolve_symbol_wrap(&before, true, |_| ()).unwrap();
+            let mut brush = brush::ArtBrush { art: (*before).clone(), ..Default::default() };
+            brush.art.children_mut().unwrap()[1] = Arc::new(replacement);
+
+            let _limit = crate::cmd::textwrap::FitLimit::for_edits(0);
+            let art = settle_stored_wraps(&d, &before, Arc::new(brush.art), &made, &mut WrapRefreshBudget::new());
+            let children = art.children().unwrap();
+            assert_eq!(children[1].extras().wrap, None, "last {last}");
+            let NodeKind::Text(t) = &children[0].kind else { panic!("area type") };
+            assert!(t.wrap.is_empty(), "last {last}");
+        }
+    }
+
+    /// The fill of a group with text wrap options in stored art becomes paths, which add to the group's outline.
+    /// The instance there is a key of a blend, whose outline is a box. Past the work limit the group loses the options.
+    #[test]
+    fn deleting_a_symbol_drops_the_wrap_of_a_group_that_its_own_fill_enlarges() {
+        use vectorcraft_doc::{live::BlendSpec, text::wrap_outline_units};
+
+        let (mut s, text) = session_and_area_type();
+        s.edit("Store", |d, _| {
+            let dot = triangles(d, 3);
+            let first = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Dot".into(), xf: Affine::IDENTITY });
+            let keys = [first, triangles(d, 1)].map(Arc::new).to_vec();
+            let blend = Node::new(d.alloc_id(), NodeKind::Blend { children: keys, spec: Box::new(BlendSpec::default()) });
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(blend)]);
+            group.appearance = vectorcraft_doc::Appearance::basic(Paint::solid(Color::BLACK), Paint::None, 0.0).into();
+            group.extras_mut().wrap = Some(NEAR);
+            let holder = Node::group(d.alloc_id(), [text, group].map(Arc::new).to_vec());
+            for (name, art) in [("Dot", dot), ("Holder", holder)] {
+                d.symbols.push(Symbol { name: name.into(), dynamic: false, art: Arc::new(art) });
+            }
+            Ok(())
+        })
+        .unwrap();
+        let group = |s: &Session| Arc::clone(&s.doc().unwrap().doc.symbol("Holder").unwrap().art.children().unwrap()[1]);
+        let before = group(&s);
+        let reply = {
+            let _limit = crate::cmd::textwrap::FitLimit::for_edits(0);
+            s.execute("symbol.delete", &json!({"name": "Dot"})).unwrap()
+        };
+        let after = group(&s);
+        assert!(after.appearance.items.is_empty(), "the fill is paths now");
+        assert!(wrap_outline_units(&after) > wrap_outline_units(&before));
+        assert_eq!(after.extras().wrap, None);
+        assert_eq!(stored_shapes(&s), [Vec::<usize>::new()]);
+        assert_eq!(reply["warning"], json!(crate::cmd::textwrap_results::WRAPS_DROPPED));
+    }
+
+    /// The work of wrapping the type of Card ([`session_with_card`]) around the art of Dot, and around the
+    /// instance of Star.
+    fn card_wrap_work() -> [usize; 2] {
+        let mut plain = Document::new(1.0, 1.0);
+        let dot = triangles(&mut plain, 3);
+        let star = Node::new(plain.alloc_id(), NodeKind::SymbolInstance { symbol: "Star".into(), xf: Affine::IDENTITY });
+        // Each outline is made once, and copied into the one area type.
+        [&dot, &star].map(|n| 2 * (vectorcraft_doc::text::wrap_outline_units(n) + 1))
+    }
+
+    /// A session with dynamic symbol Card, whose area type is under an instance of Dot with the options
+    /// `dot_wrap` and one of Star with options. Each of `shown` instances of Card shows a symbol of its own in
+    /// place of Star. When `masked`, an opacity mask in Card has type that wraps around another instance of Dot.
+    /// Dot has `outlines` outlines.
+    fn session_with_card(dot_wrap: Option<vectorcraft_doc::TextWrap>, masked: bool, outlines: usize, shown: usize) -> Session {
+        let (mut s, text) = session_and_area_type();
+        let instances = s
+            .edit("Store", |d, _| {
+                let mut nested = |symbol: &str, wrap: Option<vectorcraft_doc::TextWrap>| {
+                    let mut n = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: symbol.into(), xf: Affine::IDENTITY });
+                    n.extras_mut().wrap = wrap;
+                    n
+                };
+                let (dot, star, dot_in_mask) = (nested("Dot", dot_wrap), nested("Star", Some(NEAR)), nested("Dot", Some(NEAR)));
+                let mut members = [text.clone(), dot, star].map(Arc::new).to_vec();
+                if masked {
+                    let mut words = text;
+                    words.id = d.alloc_id();
+                    let art = Arc::new(Node::group(d.alloc_id(), [words, dot_in_mask].map(Arc::new).to_vec()));
+                    let art = vectorcraft_doc::text::resolve_symbol_wrap(&art, true, |_| ()).unwrap();
+                    let mut behind = triangles(d, 1);
+                    behind.extras_mut().mask = Some(Box::new(vectorcraft_doc::OpacityMask::new(Arc::unwrap_or_clone(art), true)));
+                    members.push(Arc::new(behind));
+                }
+                let card = Arc::new(Node::group(d.alloc_id(), members));
+                let card = vectorcraft_doc::text::resolve_symbol_wrap(&card, true, |_| ()).unwrap();
+                d.symbols.push(Symbol { name: "Card".into(), dynamic: true, art: card });
+                let own = (0..shown).map(|i| (format!("Shape {i}"), 1));
+                for (name, count) in [("Dot".to_string(), outlines), ("Star".to_string(), 1)].into_iter().chain(own) {
+                    let art = Arc::new(triangles(d, count));
+                    d.symbols.push(Symbol { name, dynamic: false, art });
+                }
+                let layer = d.layers[0].id;
+                let mut instances = vec![];
+                for _ in 0..shown {
+                    let id = d.alloc_id();
+                    d.insert(Some(layer), 0, Node::new(id, NodeKind::SymbolInstance { symbol: "Card".into(), xf: Affine::IDENTITY }))?;
+                    instances.push(id);
+                }
+                Ok(instances)
+            })
+            .unwrap();
+        for (i, id) in instances.into_iter().enumerate() {
+            s.execute("symbol.replace", &json!({"name": format!("Shape {i}"), "ids": [id.0], "path": [2]})).unwrap();
+        }
+        s
+    }
+
+    /// The number of wrap objects in Card and in each of its variants, and the sorted outline counts of the
+    /// shapes of the type there. Card is first, and the variants are sorted.
+    fn card_type(s: &Session) -> Vec<(usize, Vec<usize>)> {
+        let mut found: Vec<(usize, Vec<usize>)> = vec![];
+        for sym in &s.doc().unwrap().doc.symbols {
+            let members = sym.art.children().map_or(&[][..], Vec::as_slice);
+            let Some(NodeKind::Text(t)) = members.first().map(|n| &n.kind) else { continue };
+            let mut shapes: Vec<usize> = t.wrap.iter().map(|shape| shape.path.subpaths.len()).collect();
+            shapes.sort();
+            found.push((members.iter().filter(|n| n.extras().wrap.is_some()).count(), shapes));
+        }
+        found[1..].sort();
+        found
+    }
+
+    /// Delete Symbol of Dot while Card is edited gives the variants of Card what they get outside symbol
+    /// editing. The type in each wraps again while the limit has room for it, and keeps its shapes with a
+    /// warning after that. It takes no work when Dot has no text wrap options. The work for the variants does not
+    /// refuse the command, and does not take options off the art on the editing layer. When an opacity mask of
+    /// Card loses its options at the limit, the type outside the mask stays as it is without any work.
+    #[test]
+    fn deleting_a_nested_symbol_while_its_symbol_is_edited_wraps_the_type_of_the_variants() {
+        use crate::cmd::{textwrap::KEPT_SHAPES, textwrap_results::WRAPS_DROPPED};
+
+        let [around_dot, around_star] = card_wrap_work();
+        let around_both = around_dot + around_star;
+        let wrapped = (2_usize, vec![1_usize, 3]);
+        let mut one_kept = vec![wrapped.clone(); 9];
+        one_kept[1] = (2, vec![1, 1]);
+        for (dot_wrap, masked, outlines, shown, limit, expected, warnings) in [
+            (Some(NEAR), false, 3, 2, vectorcraft_doc::text::MAX_WRAP_WORK, vec![wrapped; 3], Value::Null),
+            (Some(NEAR), false, 3, 8, 7 * around_both, one_kept, json!([KEPT_SHAPES])),
+            (Some(NEAR), false, 3, 2, 7 * around_star, vec![(1, vec![1]); 3], json!([WRAPS_DROPPED])),
+            (None, false, 3, 8, 7 * around_star, vec![(1, vec![1]); 9], Value::Null),
+            (None, true, 12, 8, 7 * around_star, vec![(1, vec![1]); 9], json!([WRAPS_DROPPED])),
+        ] {
+            let mut s = session_with_card(dot_wrap, masked, outlines, shown);
+            s.execute("symbol.edit", &json!({"name": "Card"})).unwrap();
+            let reply = {
+                let _limit = crate::cmd::textwrap::FitLimit::for_edits(limit);
+                s.execute("symbol.delete", &json!({"name": "Dot"})).unwrap()
+            };
+            assert!(s.doc().unwrap().doc.symbol_edit.is_some(), "{limit}");
+            assert_eq!(card_type(&s), expected, "{limit}");
+            assert_eq!(reply["warningDetails"], warnings, "{limit}");
+        }
+    }
+
+    /// Two instances of dynamic symbol Card show another symbol in place of Star ([`session_with_card`]). The
+    /// type in their art has as many wrap objects with options as the type in Card has. When wrapping it again
+    /// is too much work, it keeps its shapes. When Dot has no options there, that type stays as it is without
+    /// any work, also when an opacity mask in Card has type to wrap again, which each variant takes from Card.
+    #[test]
+    fn deleting_a_symbol_gives_replaced_nested_symbols_the_wraps_of_their_base_symbol() {
+        use crate::cmd::{textwrap::KEPT_SHAPES, textwrap_results::WRAPS_DROPPED};
+        use vectorcraft_doc::text::MAX_WRAP_WORK;
+
+        let [around_dot, around_star] = card_wrap_work();
+        let around_both = around_dot + around_star;
+        let wrapped = vec![1_usize, 3];
+        for (dot_wrap, masked, limit, expected, warnings) in [
+            (Some(NEAR), false, MAX_WRAP_WORK, vec![(2_usize, wrapped.clone()); 3], Value::Null),
+            (Some(NEAR), false, around_both + 2 * around_star, vec![(2, wrapped), (2, vec![1, 1]), (2, vec![1, 1])], json!([KEPT_SHAPES])),
+            (Some(NEAR), false, around_both - 1, vec![(1, vec![1]); 3], json!([WRAPS_DROPPED])),
+            (None, false, 0, vec![(1, vec![1]); 3], Value::Null),
+            (None, true, around_dot, vec![(1, vec![1]); 3], Value::Null),
+        ] {
+            let mut s = session_with_card(dot_wrap, masked, 3, 2);
+            let reply = {
+                let _limit = crate::cmd::textwrap::FitLimit::for_edits(limit);
+                s.execute("symbol.delete", &json!({"name": "Dot"})).unwrap()
+            };
+            assert_eq!(card_type(&s), expected, "{limit}");
+            assert_eq!(reply["warningDetails"], warnings, "{limit}");
+            let members = s.doc().unwrap().doc.symbols.iter().flat_map(|sym| sym.art.children().into_iter().flatten());
+            let mut in_masks: Vec<usize> = vec![];
+            for mask in members.filter_map(|n| n.extras().mask.as_deref()) {
+                let NodeKind::Text(t) = &mask.art.children().unwrap()[0].kind else { panic!("area type") };
+                in_masks.extend(t.wrap.iter().map(|shape| shape.path.subpaths.len()));
+            }
+            assert_eq!(in_masks, if masked { vec![3, 3, 3] } else { vec![] }, "{limit}");
+        }
+    }
+
+    /// Area type that Delete Symbol puts under a wrap object of another symbol wraps around it. When that is
+    /// too much work, the object keeps its options, the type has the shapes it had, and the command warns.
+    #[test]
+    fn deleting_a_symbol_of_area_type_keeps_the_wrap_object_above_it() {
+        let most = vectorcraft_doc::text::MAX_WRAP_WORK;
+        for (limit, shapes, warning) in [(most, vec![2_usize], Value::Null), (0, vec![], json!(crate::cmd::textwrap::KEPT_SHAPES))] {
+            let (mut s, text) = session_and_area_type();
+            s.edit("Store", |d, _| {
+                let under = Node::new(d.alloc_id(), NodeKind::SymbolInstance { symbol: "Words".into(), xf: Affine::IDENTITY });
+                let mut over = triangles(d, 2);
+                over.extras_mut().wrap = Some(NEAR);
+                let holder = Arc::new(Node::group(d.alloc_id(), vec![Arc::new(under), Arc::new(over)]));
+                d.symbols.push(Symbol { name: "Words".into(), dynamic: false, art: Arc::new(text) });
+                d.symbols.push(Symbol { name: "Holder".into(), dynamic: false, art: holder });
+                Ok(())
+            })
+            .unwrap();
+            let reply = {
+                let _limit = crate::cmd::textwrap::FitLimit::for_edits(limit);
+                s.execute("symbol.delete", &json!({"name": "Words"})).unwrap()
+            };
+            assert_eq!(reply["warning"], warning, "{limit}");
+            assert_eq!(stored_shapes(&s), [shapes], "{limit}");
+            let holder = &s.doc().unwrap().doc.symbols.iter().find(|sym| sym.name == "Holder").unwrap().art;
+            assert_eq!(holder.children().unwrap()[1].extras().wrap, Some(NEAR), "{limit}");
+        }
     }
 
     fn instance(id: u64) -> Arc<Node> {

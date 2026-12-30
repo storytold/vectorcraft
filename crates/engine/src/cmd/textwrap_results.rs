@@ -5,14 +5,15 @@ use std::sync::Arc;
 
 use serde_json::{Value, json};
 use vectorcraft_doc::text::wrap_outline_units;
-use vectorcraft_doc::{Document, Node, NodeId, Selection, TextWrap};
+use vectorcraft_doc::{Document, LayerColor, Node, NodeId, NodeKind, Selection, TextWrap};
 pub(super) use vectorcraft_flatten::wraps::{
     WRAPS_DROPPED, append_warning, holds_objects, is_wrap_object, note_dropped, pieces_keep, set_wrap_alone, shared_by_wrap_objects,
     take_joinable_wrap, warn_dropped, with_dropped, wrapped_units, wraps_clip_region,
 };
 use vectorcraft_flatten::wraps::{holds_wrap, on_copy, reports_losses, runs_inside, stops_joining};
 
-use super::intertwine::{fit_expanded_wraps, fit_freed_wraps};
+use super::intertwine::{fit_expanded_wraps, fit_freed_wraps, fit_freed_wraps_within};
+use super::repeater::{refresh_stored_wrap, same_stored_wrap_inputs, stored_wrap_stack};
 use super::textwrap::WrapRefreshBudget;
 use crate::{Result, Session};
 
@@ -69,11 +70,87 @@ pub(super) fn fit_spread_wraps(before: &Document, d: &mut Document, selected: &[
 /// Fit the text wraps of the art `ids`, which the edit from `before` to `d` put in the place of other
 /// objects, and of the groups around it. The ones whose pieces are now too many to join for their options
 /// lose them ([`drop_unjoined_wraps`]). Then the largest outlines, including those newly exposed to type,
-/// lose theirs as needed to fit the work limit ([`fit_freed_wraps`]).
+/// lose theirs as needed to fit the work limit ([`fit_freed_wraps`]). So do the groups around the art whose
+/// outlines grew ([`grown_around`]).
 pub(super) fn fit_made_wraps(before: &Document, d: &mut Document, ids: impl IntoIterator<Item = NodeId>) -> Result<()> {
     let ids: Vec<NodeId> = ids.into_iter().collect();
     let unjoined = drop_unjoined_wraps(before, d, &ids);
-    fit_freed_wraps(before, d, ids.into_iter().chain(unjoined))
+    let grown = grown_around(before, d, &ids);
+    fit_freed_wraps(before, d, ids.into_iter().chain(unjoined).chain(grown))
+}
+
+/// The objects around the objects `ids` of `d` that have text wrap options and a larger outline than in
+/// `before`. The own fills and strokes of a group that became paths add to its outline, also when that does
+/// not count the object in `ids`, such as one in a blend.
+fn grown_around(before: &Document, d: &Document, ids: &[NodeId]) -> Vec<NodeId> {
+    let mut seen = HashSet::new();
+    let mut grown = vec![];
+    for around in ids.iter().flat_map(|id| d.ancestry(*id).unwrap_or_default()) {
+        if seen.insert(around)
+            && let (Some(from), Some(n)) = (before.node(around), d.node(around))
+            && is_wrap_object(n)
+            && wrap_outline_units(n) > wrap_outline_units(from)
+        {
+            grown.push(around);
+        }
+    }
+    grown
+}
+
+/// Stored art `art`, the root of a symbol's, a pattern tile's, a brush's or an opacity mask's objects, which
+/// an edit changed from `before`, with its area type wrapped around the wrap objects that it has now. The
+/// art stays as it is when none of those objects changed. When that is more work than `budget` has left, the
+/// objects `made` and the groups around them that count them or grew ([`grown_around`]) lose their text wrap
+/// options, the largest outlines first, as needed to fit ([`fit_freed_wraps_within`]). When it does not fit
+/// without them, all options stay and so do the shapes of the type ([`WrapRefreshBudget::keep_shapes`]).
+pub(super) fn settle_stored_wraps(d: &Document, before: &Arc<Node>, art: Arc<Node>, made: &[NodeId], budget: &mut WrapRefreshBudget) -> Arc<Node> {
+    if same_stored_wrap_inputs(before, &art) {
+        return art;
+    }
+    if let Ok(settled) = refresh_stored_wrap(Arc::clone(&art), budget) {
+        return settled;
+    }
+    let mut taken = HashSet::new();
+    for root in [before, &art] {
+        vectorcraft_doc::swatches::walk_with_masks(root, &mut |n| {
+            taken.insert(n.id.0);
+        });
+    }
+    let next_id = taken.iter().fold(d.peek_next_id(), |next, id| next.max(id.saturating_add(1)));
+    let (old, mut fitted) = (on_a_layer(before, &taken, next_id), on_a_layer(&art, &taken, next_id));
+    let grown = grown_around(&old, &fitted, made);
+    let fits = with_dropped(|| {
+        fit_freed_wraps_within(&old, &mut fitted, made.iter().copied().chain(grown), budget.left())?;
+        budget.refresh_layers(&old, &mut fitted)
+    });
+    if fits.is_err() {
+        budget.keep_shapes();
+        return art;
+    }
+    let Some(stack) = fitted.layers.first().and_then(|layer| layer.children()).cloned() else { return art };
+    if !matches!(art.kind, NodeKind::Group { clip: false, .. }) {
+        return stack.into_iter().next().unwrap_or(art);
+    }
+    let mut root = Arc::unwrap_or_clone(art);
+    if let Some(members) = root.children_mut() {
+        *members = stack;
+    }
+    Arc::new(root)
+}
+
+/// A document whose one layer holds the objects of stored art `art` ([`stored_wrap_stack`]). The layer has the
+/// highest id below `next_id`, or `next_id` itself, that is not among `taken`. The document gives out ids from
+/// after `next_id`.
+fn on_a_layer(art: &Arc<Node>, taken: &HashSet<u64>, next_id: u64) -> Document {
+    let id = (0..=next_id).rev().find(|id| !taken.contains(id)).unwrap_or(next_id);
+    let mut layer = Node::layer(NodeId(id), "", LayerColor::Preset(0));
+    if let Some(objects) = layer.children_mut() {
+        *objects = stored_wrap_stack(art).to_vec();
+    }
+    let mut alone = Document::new(1.0, 1.0);
+    alone.raise_next_id(next_id.saturating_add(1));
+    alone.layers = vec![Arc::new(layer)];
+    alone
 }
 
 /// Take the text wrap options off the objects `ids` of `d`, those in them and the groups around them that
