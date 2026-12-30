@@ -399,7 +399,10 @@ each other object's equal row, else in its row at the same index (`aligned: true
 row at OK. Opened without `index`, it sends the name alone, so a given `item` is not used.
 The Transform effect's dialog (`effect.dialog {effect: "distort.transform"}`) has Transform Each's controls: sliders
 for `scaleH`, `scaleV` (%) and `moveH`, `moveV` (pt), an angle dial for `rotate`, then `copies`, `stackOrder`
-(`"below"` or `"above"`, default `"below"`), `reflectX`,
+(`"below"` or `"above"`, default `"below"`; omitting `stackOrder` behaves like `"below"` except on a brushed stroke,
+where omitted keeps copies in one path while explicit `"below"` or `"above"` splits them into separate objects; on a
+gradient fill or stroke row with Transform Patterns and Scale Strokes & Effects off, the row stays one path so the
+order has no effect), `reflectX`,
 `reflectY`, `reference` (0–8, the 9-point grid) and `random` (each object varies its own way, the same on every redraw).
 
 Plug-in dialogs: `engine.execute {command: "plugin.dialog", params: {id}}` (Object › Plug-ins) runs an object filter
