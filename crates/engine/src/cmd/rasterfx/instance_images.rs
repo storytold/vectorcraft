@@ -28,7 +28,8 @@ const MAX_COORD: f64 = 1_048_576.0;
 
 /// What the images of an instance are made from.
 struct Key {
-    /// The instance near the origin, without its id and its name.
+    /// The instance near the origin, without its id, its name and the extras that no image shows
+    /// ([`clear_undrawn`]).
     look: Node,
     context: Context,
     cms: Arc<Cms>,
@@ -90,6 +91,9 @@ impl InstanceImages {
         let home = Vec2::new(part_of_pixel(at.x, pixel)?, part_of_pixel(at.y, pixel)?);
         let mut look = n.clone();
         (look.id, look.name) = (NodeId(0), None);
+        if let Some(e) = look.extras_if_any() {
+            clear_undrawn(e);
+        }
         look.kind = NodeKind::SymbolInstance { symbol: symbol.clone(), xf: xf.with_translation(home) };
         let key = Key { look, context, cms: cms::active() };
         let known = self.saved.iter().rev().map(|(slot, _)| &slot.key).find(|known| known.matches(&key));
@@ -210,6 +214,7 @@ fn instance_moves_whole(n: &Node) -> bool {
     }
     // Those were looked at above, and the numbers beside them hold no place.
     let mut rest = e.clone();
+    clear_undrawn(&mut rest);
     rest.symbol_overrides.clear();
     (rest.repeater_color, rest.plate_repeater_color, rest.plate_stain) = (None, None, None);
     (rest.plate_override_strokes, rest.plate_override_fills) = (None, None);
@@ -218,7 +223,16 @@ fn instance_moves_whole(n: &Node) -> bool {
 }
 
 fn looks_move_whole(n: &Node) -> bool {
-    n.extras() == &NodeExtras::default() && appearance_moves_whole(n)
+    let mut rest = n.extras().clone();
+    clear_undrawn(&mut rest);
+    rest == NodeExtras::default() && appearance_moves_whole(n)
+}
+
+/// Unset the extras that no image shows: the graphic style last applied, the Attributes panel's, slice
+/// options, Align to Pixel Grid, and the frame of connector ports, which scaling a path sets.
+fn clear_undrawn(e: &mut NodeExtras) {
+    (e.graphic_style, e.attrs, e.slice) = (None, None, None);
+    (e.pixel_aligned, e.port_frame, e.port_segment_delta) = (false, None, None);
 }
 
 fn appearance_moves_whole(n: &Node) -> bool {
@@ -257,12 +271,14 @@ fn effects_move_whole(effects: &[Effect]) -> bool {
 mod tests {
     use std::collections::BTreeSet;
 
-    use craft_geom::{Rect, shapes};
+    use craft_geom::{FillRule, Rect, shapes};
     use serde_json::{Value, json};
     use vectorcraft_color::{Color, Gradient, GradientKind, GradientPaint, GradientStop};
-    use vectorcraft_doc::{Appearance, ColorMode, Symbol, SymbolOverride};
+    use vectorcraft_doc::cancel::{CancelToken, scope};
+    use vectorcraft_doc::{Appearance, ColorMode, Knockout, Symbol, SymbolOverride};
+    use vectorcraft_render::addons::halftone::restore_uncut_strokes;
 
-    use super::super::{below_only, flatten_raster_effects, image_keys, placed_symbol, raster_image};
+    use super::super::{Session, Which, below_only, flatten_raster_effects, image_keys, placed_symbol, raster_image};
     use super::*;
 
     const BLUR: &str = "blur.gaussian";
@@ -384,23 +400,30 @@ mod tests {
         type Change = fn(&mut Node);
         let shadow = effect(SHADOW, json!({"x": 2, "y": 3, "blur": 2}));
         let blur = effect(BLUR, json!({"radius": 3}));
-        let changes: [(&str, f64, Change); _] = [
-            ("part of a pixel", 72.0, |n| n.kind = NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::translate((95.5, 70.0)) }),
-            ("part of a pixel at 100 ppi", 100.0, |_| {}),
-            ("a reflection", 72.0, |n| {
+        // A symbol with a blurred member gets a copy for each reflection and override, which has another
+        // name: the cases without one tell the instances apart by these alone.
+        let changes: [(&str, f64, Option<Effect>, Change); _] = [
+            ("part of a pixel", 72.0, Some(blur.clone()), |n| {
+                n.kind = NodeKind::SymbolInstance { symbol: "S".into(), xf: Affine::translate((95.5, 70.0)) };
+            }),
+            ("part of a pixel at 100 ppi", 100.0, Some(blur.clone()), |_| {}),
+            ("a reflection", 72.0, None, |n| {
                 let xf = Affine::translate((95.0, 70.0)) * Affine::FLIP_X;
                 n.kind = NodeKind::SymbolInstance { symbol: "S".into(), xf };
             }),
-            ("a stain", 72.0, |n| n.appearance.items = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0).items),
-            ("an override", 72.0, |n| {
+            ("a stain", 72.0, Some(blur.clone()), |n| {
+                n.appearance.items = Appearance::basic(Paint::solid(Color::rgb(0.0, 0.0, 1.0)), Paint::None, 0.0).items;
+            }),
+            ("an override", 72.0, None, |n| {
                 let fill = Some(Paint::solid(Color::rgb(0.0, 1.0, 0.0)));
                 n.extras_mut().symbol_overrides.push(SymbolOverride { path: vec![0], fill, ..Default::default() });
             }),
-            ("an effect option", 72.0, |n| n.appearance.effects[0].params = json!({"x": 2, "y": 3, "blur": 4})),
-            ("a blend mode of the shadow", 72.0, |n| n.appearance.effects[0].params["mode"] = json!("screen")),
+            ("an effect option", 72.0, Some(blur.clone()), |n| n.appearance.effects[0].params = json!({"x": 2, "y": 3, "blur": 4})),
+            ("a blend mode of the shadow", 72.0, Some(blur), |n| n.appearance.effects[0].params["mode"] = json!("screen")),
         ];
-        for (what, ppi, change) in changes {
-            let mut d = doc(ColorMode::Rgb, red(), Some(blur.clone()));
+        for (what, ppi, inner, change) in changes {
+            let made = 1 + usize::from(inner.is_some());
+            let mut d = doc(ColorMode::Rgb, red(), inner);
             d.raster_effects_ppi = ppi;
             let first = instance(&mut d, Affine::translate((20.0, 30.0)), &shadow);
             let mut second = instance(&mut d, Affine::translate((95.0, 70.0)), &shadow);
@@ -408,8 +431,168 @@ mod tests {
             put(&mut d, vec![first, second]);
             let flat = flatten_raster_effects(&d).unwrap();
             let [first, second]: [BTreeSet<String>; 2] = [0, 1].map(|at| image_keys(member(&flat, at)));
-            assert!(first.len() == 2 && !second.is_empty(), "{what}: {first:?} {second:?}");
+            assert!(first.len() == made && !second.is_empty(), "{what}: {first:?} {second:?}");
             assert!(first.is_disjoint(&second), "{what}: {first:?} {second:?}");
+        }
+    }
+
+    /// Paths and compound paths that New Symbol scaled to the square of a symbol, and that are scaled
+    /// again to the size of the instances, share images.
+    #[test]
+    fn instances_of_paths_made_into_a_symbol_share_images() {
+        let shadow = effect(SHADOW, json!({"x": 2, "y": 3, "blur": 2}));
+        for compound in [false, true] {
+            let mut s = Session::new();
+            s.execute("file.new", &json!({"width": 300, "height": 200})).unwrap();
+            let drawn = s
+                .edit("Draw", |d, _| {
+                    let look = Appearance::basic(red(), Paint::None, 0.0);
+                    let boxes = [Rect::new(20.0, 30.0, 60.0, 60.0), Rect::new(30.0, 40.0, 50.0, 50.0)];
+                    let mut art = Node::path(d.alloc_id(), shapes::rectangle(boxes[0]), look.clone());
+                    if compound {
+                        let hole = Node::path(d.alloc_id(), shapes::rectangle(boxes[1]), look.clone());
+                        let children = vec![Arc::new(art), Arc::new(hole)];
+                        art = Node::new(d.alloc_id(), NodeKind::Compound { children, rule: FillRule::EvenOdd });
+                        art.appearance = look.into();
+                    }
+                    art.appearance.effects.push(effect(BLUR, json!({"radius": 3})));
+                    let id = art.id;
+                    put(d, vec![art]);
+                    Ok(id)
+                })
+                .unwrap();
+            let placed = s.execute("symbol.new", &json!({"name": "Drawn", "ids": [drawn.0]})).unwrap();
+            let mut d = s.doc().unwrap().doc.as_ref().clone();
+            d.raster_effects_ppi = 72.0;
+            let mut framed = 0;
+            let symbol = d.symbols.iter().find(|symbol| symbol.name == "Drawn").unwrap();
+            symbol.art.walk(&mut |n| framed += usize::from(n.extras().port_frame.is_some()));
+            assert!(framed > 0, "New Symbol keeps the axes of the ports of a scaled path");
+            let mut first = d.node(NodeId(placed["id"].as_u64().unwrap())).unwrap().clone();
+            first.appearance.effects.push(shadow.clone());
+            let mut second = first.clone();
+            second.id = d.alloc_id();
+            second.transform(Affine::translate((100.0, 50.0)), false);
+            put(&mut d, vec![first, second]);
+            let flat = flatten_raster_effects(&d).unwrap();
+            let [first, second] = [0, 1].map(|at| image_keys(member(&flat, at)));
+            assert!(first.len() == 2 && first == second, "compound {compound}: {first:?} {second:?}");
+        }
+    }
+
+    /// Instances at one scale share the images of the art made at their size, and one at another scale
+    /// has images of its own.
+    #[test]
+    fn instances_at_one_scale_share_images() {
+        let shadow = effect(SHADOW, json!({"x": 2, "y": 3, "blur": 2}));
+        let mut d = doc(ColorMode::Rgb, red(), Some(effect(BLUR, json!({"radius": 3}))));
+        let placed = [(20.0, 30.0, 1.5), (95.0, 70.0, 1.5), (160.0, 90.0, 2.0)]
+            .map(|(x, y, scale)| instance(&mut d, Affine::translate((x, y)) * Affine::scale(scale), &shadow));
+        put(&mut d, placed.to_vec());
+        let flat = flatten_raster_effects(&d).unwrap();
+        let [first, second, larger] = [0, 1, 2].map(|at| image_keys(member(&flat, at)));
+        assert!(first.len() == 2 && first == second, "{first:?} {second:?}");
+        assert!(larger.len() == 2 && larger.is_disjoint(&first), "{first:?} {larger:?}");
+    }
+
+    /// A note, slice options, the graphic style last applied and Align to Pixel Grid, on an instance or
+    /// in the art of its symbol, do not keep instances from sharing images.
+    #[test]
+    fn settings_that_draw_nothing_do_not_keep_images_apart() {
+        let mark = |n: &mut Node| {
+            n.edit_attrs(|attrs| attrs.note = "Left".into());
+            let mut e = n.extras_mut();
+            (e.slice, e.graphic_style, e.pixel_aligned) = (Some(Box::default()), Some(3), true);
+        };
+        let shadow = effect(SHADOW, json!({"x": 2, "y": 3, "blur": 2}));
+        for in_art in [false, true] {
+            let mut d = doc(ColorMode::Rgb, red(), None);
+            if in_art {
+                mark(Arc::make_mut(&mut Arc::make_mut(&mut d.symbols[0].art).children_mut().unwrap()[0]));
+            }
+            let first = instance(&mut d, Affine::translate((20.0, 30.0)), &shadow);
+            let mut second = instance(&mut d, Affine::translate((95.0, 70.0)), &shadow);
+            if !in_art {
+                mark(&mut second);
+            }
+            put(&mut d, vec![first, second]);
+            let flat = flatten_raster_effects(&d).unwrap();
+            let [first, second] = [0, 1].map(|at| image_keys(member(&flat, at)));
+            assert!(first.len() == 1 && first == second, "in the art {in_art}: {first:?} {second:?}");
+            let note = member(&flat, 1).extras().attrs.as_ref().map(|attrs| attrs.note.as_str());
+            assert_eq!(note, (!in_art).then_some("Left"), "in the art {in_art}");
+        }
+    }
+
+    /// An instance in a knockout group has images of its own, and one in a plain group does not.
+    #[test]
+    fn an_instance_in_a_knockout_group_does_not_share() {
+        let shadow = effect(SHADOW, json!({"x": 2, "y": 3, "blur": 2}));
+        for (knockout, shares) in [(Knockout::Neutral, true), (Knockout::On, false)] {
+            let mut d = doc(ColorMode::Rgb, red(), None);
+            let [first, second] = [(20.0, 30.0), (95.0, 70.0)].map(|at| instance(&mut d, Affine::translate(at), &shadow));
+            let mut group = Node::group(d.alloc_id(), vec![Arc::new(second)]);
+            group.knockout = knockout;
+            put(&mut d, vec![first, group]);
+            let flat = flatten_raster_effects(&d).unwrap();
+            let [first, second] = [0, 1].map(|at| image_keys(member(&flat, at)));
+            assert_eq!([first.len(), second.len()], [1, 1], "{knockout:?}");
+            assert_eq!(first == second, shares, "{knockout:?}: {first:?} {second:?}");
+        }
+    }
+
+    /// Images are looked up by what the report says of the place, and not at all under a limit on what is
+    /// rendered or copied.
+    #[test]
+    fn the_place_and_the_limits_keep_images_apart() {
+        let mut d = doc(ColorMode::Rgb, red(), None);
+        let n = instance(&mut d, Affine::translate((20.0, 30.0)), &effect(SHADOW, json!({})));
+        let plain = Context { knocked_out: false, keeps_live: false, separates: false };
+        let mut kept = InstanceImages::default();
+        kept.current = kept.placement(&d, &n, plain);
+        let slot = kept.next_slot().unwrap();
+        kept.keep(slot, vec![]);
+        let contexts = [plain, Context { knocked_out: true, ..plain }, Context { keeps_live: true, ..plain }, Context { separates: true, ..plain }];
+        let found = contexts.map(|context| {
+            kept.current = kept.placement(&d, &n, context);
+            let slot = kept.next_slot().unwrap();
+            kept.get(&slot).is_some()
+        });
+        assert_eq!(found, [true, false, false, false]);
+
+        let allowance = effects::render_allowance::Allowance { images: 9, pixels: u64::MAX, refused: false };
+        let (rendered, _) = effects::render_allowance::with_allowance(allowance, || kept.placement(&d, &n, plain).is_some());
+        let (copied, _) = vectorcraft_doc::live::with_copy_room(1_000_000, || kept.placement(&d, &n, plain).is_some());
+        assert_eq!([rendered, copied, kept.placement(&d, &n, plain).is_some()], [false, false, true]);
+    }
+
+    /// An image is not kept when making it kept the lobes of a stroke, left strokes in halftone dots or
+    /// was canceled.
+    #[test]
+    fn images_made_with_a_loss_are_not_kept() {
+        type Spoil = fn(&CancelToken);
+        let cases: [(&str, Spoil, usize); _] = [
+            ("nothing lost", |_| {}, 1),
+            ("lobes kept", |_| effects::stroke::note_lobe_fallback(), 0),
+            ("strokes left in halftone dots", |_| restore_uncut_strokes(super::super::uncut_strokes().wrapping_add(1)), 0),
+            ("canceled", CancelToken::cancel, 0),
+        ];
+        for (what, spoil, count) in cases {
+            let mut d = doc(ColorMode::Rgb, red(), None);
+            let n = instance(&mut d, Affine::translate((20.0, 30.0)), &effect(SHADOW, json!({})));
+            let mut report = FlattenReport::new(Which::All, &d);
+            let context = Context { knocked_out: false, keeps_live: false, separates: false };
+            let placement = report.instance_images.placement(&d, &n, context);
+            report.instance_images.current = placement;
+            let token = CancelToken::new();
+            let made = scope(&token, None, || {
+                shared(&mut d, &mut report, |_, _| {
+                    spoil(&token);
+                    Some(vec![Node::group(NodeId(7), vec![])])
+                })
+            });
+            assert_eq!(made.map(|images| images.len()), Some(1), "{what}: the instance itself gets the image");
+            assert_eq!(report.instance_images.saved.len(), count, "{what}");
         }
     }
 
