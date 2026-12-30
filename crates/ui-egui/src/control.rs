@@ -63,7 +63,7 @@ use serde_json::{Value, json};
 use vectorcraft_engine::cmd::ParamsPlace;
 use vectorcraft_engine::cmd::links::LinkBase;
 use vectorcraft_engine::cmd::rasterfx::{checking_type_edges, png_export_render_options, with_png_export_warnings};
-use vectorcraft_tools::{Mods, PointerEvent, PointerKind};
+use vectorcraft_tools::{PointerEvent, PointerKind};
 
 use crate::VectorcraftApp;
 
@@ -1131,15 +1131,6 @@ pub(crate) fn screenshot_viewport(app: &VectorcraftApp, p: &Value) -> Result<Opt
     }
 }
 
-/// A pointer packet's `mods`: none when omitted or null, else an object of booleans.
-fn packet_mods(value: Option<&Value>) -> Result<Option<Mods>, String> {
-    match value {
-        None | Some(Value::Null) => Ok(None),
-        Some(m) if !m.is_object() => Err("`mods` must be an object of true or false values".to_string()),
-        Some(m) => serde_json::from_value(m.clone()).map(Some).map_err(|e| format!("`mods` must be an object of true or false values: {e}")),
-    }
-}
-
 /// The params that name a library or a library panel, at any depth of a request (`ui.set {panel}`,
 /// `engine.execute {params: {panel}}`, `ui.libraryPanel {panel, library}`), with the docking
 /// commands' destinations (`window.panel.move {anchor, before}`, `ui.dock {target}`,
@@ -2014,19 +2005,8 @@ fn rotate_view_pointer(app: &mut VectorcraftApp, kind: PointerKind, position: cr
     Ok(())
 }
 
-/// A Rotate View packet accepts only the documented boolean modifier fields.
-fn validate_rotate_view_mods(value: Option<&Value>) -> Result<(), String> {
-    let Some(value) = value.filter(|value| !value.is_null()) else { return Ok(()) };
-    let Some(fields) = value.as_object() else { return Err("Rotate View `mods` must be an object of booleans".into()) };
-    if fields.iter().any(|(key, value)| !matches!(key.as_str(), "shift" | "alt" | "cmd" | "ctrl" | "space") || !value.is_boolean()) {
-        return Err("Rotate View `mods` accepts only boolean shift, alt, cmd, ctrl and space".into());
-    }
-    Ok(())
-}
-
-/// Reject malformed coordinates and modifiers before any event can change the angle or press.
-fn validate_rotate_view_events(params: &Value, events: &[Value]) -> Result<(), String> {
-    validate_rotate_view_mods(params.get("mods"))?;
+/// Reject malformed coordinates before any event can change the angle or press.
+fn validate_rotate_view_events(events: &[Value]) -> Result<(), String> {
     for event in events {
         // A `leave` needs no position.
         let axes = if event.get("kind").and_then(Value::as_str) == Some("leave") { [].as_slice() } else { ["x", "y"].as_slice() };
@@ -2035,7 +2015,6 @@ fn validate_rotate_view_events(params: &Value, events: &[Value]) -> Result<(), S
                 return Err(format!("Rotate View `{axis}` must be a finite number"));
             }
         }
-        validate_rotate_view_mods(event.get("mods"))?;
         if event.get("space").is_some_and(|space| !matches!(space.as_str(), Some("doc" | "screen"))) {
             return Err("Rotate View `space` must be doc or screen".into());
         }
@@ -2073,12 +2052,12 @@ fn check_screen_position(event: &Value) -> Result<(), String> {
 fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value) -> Reply {
     let Some(events) = p.get("events").and_then(Value::as_array) else { return err("missing `events`") };
     let rotating = app.session.tool_id() == "rotateView";
-    if rotating && let Err(error) = validate_rotate_view_events(p, events) {
+    if rotating && let Err(error) = validate_rotate_view_events(events) {
         return err(error);
     }
     let screen = |e: &Value| e.get("space").and_then(Value::as_str) == Some("screen");
     // Every event is read before any is sent, so a malformed packet sends none of them.
-    let read = packet_mods(p.get("mods")).and_then(|base| {
+    let read = PointerEvent::json_mods(p).and_then(|base| {
         let base = base.unwrap_or_default();
         events
             .iter()
@@ -2087,7 +2066,7 @@ fn pointer_events_inner(app: &mut VectorcraftApp, ctx: &egui::Context, p: &Value
                 if screen(e) {
                     check_screen_position(e)?;
                 }
-                Ok((step, packet_mods(e.get("mods"))?.unwrap_or(base)))
+                Ok((step, PointerEvent::json_mods(e)?.unwrap_or(base)))
             })
             .collect::<Result<Vec<_>, String>>()
     });

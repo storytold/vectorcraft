@@ -1985,6 +1985,8 @@ fn headless_methods_refuse_params_of_the_wrong_type() {
         ("ui.pointer", drag(json!({"shift": "yes"})), "mods"),
         ("ui.pointer", json!({"mods": 1, "events": []}), "mods"),
         ("ui.pointer", drag(json!([true])), "mods"),
+        ("ui.pointer", drag(json!({"shfit": true})), "shfit"),
+        ("ui.pointer", json!({"mods": {"command": true}, "events": []}), "command"),
         // A whole rectangle comes before the malformed event, and none of it is drawn.
         ("ui.pointer", after_rect(json!({"kind": "move", "x": "bad", "y": 0})), "x"),
         ("ui.pointer", after_rect(json!({"kind": "move", "x": 1})), "y"),

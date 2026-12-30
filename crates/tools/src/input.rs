@@ -18,6 +18,24 @@ pub struct Mods {
     pub space: bool,
 }
 
+impl Mods {
+    /// The `mods` of a JSON request (control channel, MCP): `None` when absent or null, and an
+    /// error when it is not an object of booleans or names a key that is not in `takes`.
+    pub fn from_json(request: &Value, takes: &[&str]) -> Result<Option<Self>, String> {
+        let malformed = || "`mods` must be an object of true or false values".to_owned();
+        let Some(given) = request.get("mods").filter(|m| !m.is_null()) else { return Ok(None) };
+        let given = given.as_object().ok_or_else(malformed)?;
+        if let Some(other) = given.keys().find(|name| !takes.contains(&name.as_str())) {
+            return Err(format!("`mods` takes only {}, not `{other}`", takes.join(", ")));
+        }
+        if given.values().any(|held| !held.is_boolean()) {
+            return Err(malformed());
+        }
+        let held = |name: &str| given.get(name) == Some(&Value::Bool(true));
+        Ok(Some(Self { shift: held("shift"), alt: held("alt"), cmd: held("cmd"), ctrl: held("ctrl"), space: held("space") }))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PointerKind {
@@ -155,6 +173,12 @@ impl PointerEvent {
     pub fn json_backquote(v: &Value, default: bool) -> Result<bool, String> {
         v.get("backquote").map_or(Ok(default), |b| b.as_bool().ok_or_else(|| "`backquote` must be a boolean".to_owned()))
     }
+    /// The `mods` of a JSON pointer event, or of the packet that holds it (control channel, MCP):
+    /// `None` when absent or null, and an error when it is not an object of booleans or names a key
+    /// other than `shift`, `alt`, `cmd`, `ctrl` and `space`.
+    pub fn json_mods(v: &Value) -> Result<Option<Mods>, String> {
+        Mods::from_json(v, &["shift", "alt", "cmd", "ctrl", "space"])
+    }
     /// The `x` and `y` of a JSON pointer event (control channel, MCP), in the event's own space: an
     /// error when either is absent, null or not a number.
     pub fn json_position(e: &Value) -> Result<Point, String> {
@@ -287,6 +311,29 @@ mod tests {
         assert_eq!(PointerEvent::json_backquote(&json!({"backquote": true}), false), Ok(true));
         for bad in [json!("true"), json!(1), json!(null)] {
             assert!(PointerEvent::json_backquote(&json!({"backquote": bad}), false).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn json_mods_refuses_unknown_names_and_values_that_are_not_booleans() {
+        use serde_json::json;
+        let all = Mods { shift: true, alt: true, cmd: true, ctrl: true, space: true };
+        for (given, mods) in [
+            (json!({}), None),
+            (json!({"mods": null}), None),
+            (json!({"mods": {}}), Some(Mods::default())),
+            (json!({"mods": {"alt": false, "space": true}}), Some(Mods { space: true, ..Mods::default() })),
+            (json!({"mods": {"shift": true, "alt": true, "cmd": true, "ctrl": true, "space": true}}), Some(all)),
+        ] {
+            assert_eq!(PointerEvent::json_mods(&given), Ok(mods), "{given}");
+        }
+        for (name, held) in [("shfit", true), ("Shift", true), ("command", false)] {
+            let refused = Err(format!("`mods` takes only shift, alt, cmd, ctrl, space, not `{name}`"));
+            assert_eq!(PointerEvent::json_mods(&json!({"mods": {name: held}})), refused, "{name}");
+        }
+        for bad in [json!(true), json!([true]), json!({"shift": "yes"}), json!({"shift": null})] {
+            let refused = Err("`mods` must be an object of true or false values".to_owned());
+            assert_eq!(PointerEvent::json_mods(&json!({"mods": bad})), refused, "{bad}");
         }
     }
 

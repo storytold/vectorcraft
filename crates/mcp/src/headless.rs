@@ -94,11 +94,6 @@ fn opt_text(p: &Value, k: &str) -> Result<Option<String>, String> {
     opt(p, k, |v| v.as_str().map(str::to_owned), "a string")
 }
 
-/// A pointer packet's `mods`: none when omitted or null, else an object of booleans.
-pub(crate) fn packet_mods(p: &Value) -> Result<Option<Mods>, String> {
-    opt(p, "mods", |m| m.as_object().and_then(|_| serde_json::from_value(m.clone()).ok()), "an object of true or false values")
-}
-
 fn tool_key(name: &str) -> Option<ToolKey> {
     Some(match name.to_ascii_lowercase().as_str() {
         "enter" | "return" => ToolKey::Enter,
@@ -264,7 +259,7 @@ impl Headless {
 
     fn pointer(&mut self, p: &Value) -> Result<Value, String> {
         let events = p.get("events").and_then(Value::as_array).ok_or("missing `events`")?;
-        let base = packet_mods(p)?.unwrap_or_default();
+        let base = PointerEvent::json_mods(p)?.unwrap_or_default();
         let default = PointerEvent::json_backquote(p, false)?;
         let held = events.iter().map(|e| PointerEvent::json_backquote(e, default)).collect::<Result<Vec<_>, _>>()?;
         // Every event is read before any is sent, so a malformed packet sends none of them.
@@ -272,7 +267,7 @@ impl Headless {
             .iter()
             .zip(held)
             .map(|(e, backquote)| {
-                let mods = packet_mods(e)?.unwrap_or(base);
+                let mods = PointerEvent::json_mods(e)?.unwrap_or(base);
                 let step = PointerEvent::json_step(e)?;
                 if s(e, "space") == Some("screen") {
                     return Err("screen-space pointer events need the desktop app; use document coordinates".to_string());
