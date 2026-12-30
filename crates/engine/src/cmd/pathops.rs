@@ -1176,14 +1176,13 @@ pub(crate) fn remove_each(d: &mut Document, ids: &[NodeId]) -> Result<()> {
 // ---------- Pathfinder ----------
 
 /// Pathfinder panel › Pathfinder Options (`object.pathfinder.options`, the `pathfinder` preference
-/// group), which every Shape Mode and Pathfinder operation of the panel uses. The defaults leave
-/// the results as they were before the options existed.
+/// group), which every Shape Mode and Pathfinder operation of the panel uses.
 #[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct PathfinderOptions {
     /// How closely results follow the paths (pt): they are refit to within it and pieces thinner
     /// than it are dropped ([`po::pathfinder_with`]). Unite, Exclude and Merge join edges with a gap
-    /// of at most this between them ([`close_gaps`]).
+    /// of at most this precision, up to 10 micrometers ([`close_gaps`]).
     pub precision: f64,
     /// Results lose the anchors that don't change their shape (to within `precision`).
     pub remove_redundant_points: bool,
@@ -1337,7 +1336,21 @@ pub(super) fn with_trim_param(s: &mut Session, p: &Value, cmd: &str, run: impl F
 }
 
 /// Commands whose results list each warning in `warningDetails` as well as joining them in `warning`.
-const WARNING_DETAIL_COMMANDS: &[&str] = &["effect.expandAppearance", "object.flattenTransparency", "object.rasterize"];
+const WARNING_DETAIL_COMMANDS: &[&str] = &[
+    "effect.expandAppearance",
+    "object.flattenTransparency",
+    "object.pathfinder.unite",
+    "object.pathfinder.minusFront",
+    "object.pathfinder.intersect",
+    "object.pathfinder.exclude",
+    "object.pathfinder.divide",
+    "object.pathfinder.trim",
+    "object.pathfinder.merge",
+    "object.pathfinder.crop",
+    "object.pathfinder.outline",
+    "object.pathfinder.minusBack",
+    "object.rasterize",
+];
 
 /// Run with the requested trimming setting and add any outline fallback to the reply.
 pub(super) fn with_trim_warning(trim: bool, run: impl FnOnce() -> Result<Value>) -> Result<Value> {
@@ -1373,7 +1386,7 @@ fn with_lobe_warning(trim: bool, details: bool, run: impl FnOnce() -> Result<Val
     Ok(result)
 }
 
-/// Rasterize, Flatten Transparency and Expand Appearance list an outline fallback in
+/// Pathfinder, Rasterize, Flatten Transparency and Expand Appearance list an outline fallback in
 /// `warningDetails`, whether it is their only warning or joins others; commands without the field
 /// do not gain it.
 #[cfg(test)]
@@ -1383,7 +1396,7 @@ fn trim_param_lists_lobe_fallback_in_warning_details() {
 
     let mut s = Session::new();
     let trim = json!({"trimInnerStrokeLobes": true});
-    for cmd in ["object.rasterize", "object.flattenTransparency", "effect.expandAppearance"] {
+    for cmd in ["object.rasterize", "object.flattenTransparency", "effect.expandAppearance", "object.pathfinder.unite"] {
         let alone = with_trim_param(&mut s, &trim, cmd, |_| {
             note_lobe_fallback();
             Ok(json!({"id": 1}))
@@ -1890,6 +1903,9 @@ fn no_shapes_error<'a>(label: &str, leaves: impl Iterator<Item = &'a ClippedLeaf
 /// stops at its limit.
 const THIN_GAPS_LEFT_WARNING: &str = "the shapes have too many edges to close thin gaps between them; select fewer objects to close the gaps";
 
+/// The warning when an edit uses geometry from an incomplete effect.
+pub(super) const INCOMPLETE_EFFECT_WARNING: &str = "a geometry effect could not be applied in full";
+
 /// Take the shapes of `n` and report whether an effect was left incomplete.
 fn take_pf_operand(operands: &mut Operands<'_>, n: &Node) -> Result<bool> {
     let (taken, incomplete) = noting_incomplete_effects(|| operands.take(n, None));
@@ -2193,7 +2209,7 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
         let warnings = [
             warning.or(no_area.then_some(SHAPE_MODE_OPEN_PATH_NO_AREA)),
             gaps_left.then_some(THIN_GAPS_LEFT_WARNING),
-            incomplete_effects.then_some("a geometry effect could not be applied in full"),
+            incomplete_effects.then_some(INCOMPLETE_EFFECT_WARNING),
         ];
         Ok((vec![nid], warnings))
     })?;
@@ -2201,8 +2217,6 @@ fn apply_pf(s: &mut Session, p: &Value, op: PathfinderOp) -> Result<Value> {
     let warnings: Vec<&str> = warnings.into_iter().flatten().collect();
     if !warnings.is_empty() {
         out["warning"] = json!(warnings.join("; "));
-    }
-    if warnings.len() > 1 {
         out["warningDetails"] = json!(warnings);
     }
     Ok(out)

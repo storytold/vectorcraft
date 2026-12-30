@@ -141,6 +141,23 @@ fn a_search_counts_as_work_for_3d_geometry() {
     assert_eq!(vectorcraft_three_d::within_geometry_work(steps - 1, search), Err(TooManyEdges));
 }
 
+/// Merge leaves both keys' shapes unchanged when the work limit stops the second search.
+#[test]
+fn merge_leaves_every_shape_unchanged_when_a_later_key_runs_out_of_work() {
+    let shape = |x, key| Shape::new(rect(x, 0.0, x + 10.0, 10.0), FillRule::NonZero, key);
+    let original = [shape(0.0, 0), shape(10.004, 0), shape(30.0, 1), shape(40.004, 1)];
+    let mut first_key = original[..2].to_vec();
+    let before = vectorcraft_three_d::geometry_work();
+    close_shape_gaps(PathfinderOp::Merge, &mut first_key, PRECISION).unwrap();
+    let steps = vectorcraft_three_d::geometry_work() - before;
+    assert_ne!(first_key[1].path, original[1].path);
+
+    let mut shapes = original.clone();
+    let result = vectorcraft_three_d::within_geometry_work(steps, || close_shape_gaps(PathfinderOp::Merge, &mut shapes, PRECISION));
+    assert_eq!(result, Err(TooManyEdges));
+    assert_eq!(shapes, original);
+}
+
 /// Only the near edge of a shape thinner than the gap is moved, so the shape stays.
 #[test]
 fn a_thin_shape_beside_an_edge_keeps_its_far_edge() {
@@ -183,6 +200,21 @@ fn curved_edges_close() {
     assert_eq!(filled.subpaths.len(), 1);
     assert!((area(&filled) - 10_000.0).abs() < 0.1);
     assert!(unchanged(&[hole(20.1), disk]));
+}
+
+/// A rectangle moves onto the edge of an EvenOdd hole in same-direction contours.
+/// With NonZero the inner contour is filled and the rectangle stays in place.
+#[test]
+fn the_fill_rule_decides_whether_an_inner_edge_can_close_a_gap() {
+    let mut plate = rect(0.0, 0.0, 50.0, 50.0);
+    plate.subpaths.extend(rect(10.0, 10.0, 40.0, 40.0).subpaths);
+    let inset = rect(10.004, 15.0, 20.0, 25.0);
+    let search = |rule| close_gaps(&[(&plate, rule), (&inset, FillRule::NonZero)], PRECISION).unwrap();
+
+    let moved = search(FillRule::EvenOdd);
+    let [(1, front)] = moved.as_slice() else { panic!("only the inset rectangle moves: {moved:?}") };
+    assert!((front.bounds().unwrap().x0 - 10.0).abs() <= MEETS);
+    assert!(search(FillRule::NonZero).is_empty());
 }
 
 /// Edges that overlap in part, three shapes in a row, four tiles at one corner, and edges at a small angle.

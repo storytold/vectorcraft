@@ -4,6 +4,7 @@ use craft_geom::{FillRule, PathData, Point, Rect, SubPath};
 use serde_json::{Value, json};
 use vectorcraft_color::{Color, Paint};
 use vectorcraft_doc::{Appearance, NodeKind};
+use vectorcraft_render::effects::within_geometry_work;
 
 use crate::*;
 
@@ -328,6 +329,21 @@ fn operations_that_join_shapes_close_a_thin_gap_between_them() {
             assert_eq!(*s.doc().unwrap().doc, *before);
         }
     }
+}
+
+/// Unite keeps both contours and warns when the gap search has no steps left.
+#[test]
+fn unite_keeps_the_gap_when_the_search_stops() {
+    let mut s = session();
+    let back = rect(&mut s, 0.0, 0.0, 50.0, 50.0);
+    let front = rect(&mut s, 50.004, 0.0, 50.0, 50.0);
+    s.execute("select.set", &json!({"ids": [back.0, front.0]})).unwrap();
+    let reply = within_geometry_work(0, || s.execute("object.pathfinder.unite", &json!({"precision": 0.01}))).unwrap();
+    let made = ids(&reply);
+    assert_eq!(made.len(), 1);
+    assert_eq!(path_of(&s, made[0]).0.subpaths.len(), 2);
+    let warning = "the shapes have too many edges to close thin gaps between them; select fewer objects to close the gaps";
+    assert_eq!(reply, json!({"ids": [made[0].0], "warning": warning, "warningDetails": [warning]}));
 }
 
 #[test]
@@ -1529,6 +1545,7 @@ fn shape_modes_report_lines_that_enclose_no_area() {
         let r = s.execute(&format!("object.pathfinder.{op}"), &json!({})).unwrap_or_else(|e| panic!("{what}, {op}: {e}"));
         let warning = r.get("warning").and_then(Value::as_str);
         assert_eq!(warning, warned.then_some(SHAPE_MODE_OPEN_PATH_NO_AREA), "{what}, {op}: {r}");
+        assert_eq!(r.get("warningDetails").cloned(), warned.then(|| json!([SHAPE_MODE_OPEN_PATH_NO_AREA])), "{what}, {op}: {r}");
         if let Some(want) = want {
             let got = area_of(&s, ids(&r)[0]);
             assert!((got - want).abs() < 1.0, "{what}, {op}: area {got}, want {want}");
