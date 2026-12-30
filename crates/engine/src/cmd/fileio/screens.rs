@@ -32,6 +32,10 @@ use super::{
     writable, write_file,
 };
 
+mod covered;
+
+use covered::covered_area;
+
 const C: &str = "document.exportForScreens";
 /// The Asset Export panel's export, which exports through [`export`].
 const ASSETS: &str = "assets.export";
@@ -586,11 +590,15 @@ impl Item {
         if self.alone { matches!(self.frame, Frame::Artboard { .. }) } else { self.every_artboard.is_none() }
     }
 
+    /// What gives the file of row `r` its size.
+    fn frame_in(&self, r: &Row) -> Frame {
+        let kind = CropKind::of(r.format.id);
+        self.cuts.iter().find(|cut| cut.kind == kind).map_or(self.frame, |cut| cut.frame)
+    }
+
     /// Does the file of row `r` have the size of an artboard that some of the art in it reaches past?
     fn crosses_artboard_in(&self, r: &Row) -> bool {
-        let kind = CropKind::of(r.format.id);
-        let frame = self.cuts.iter().find(|cut| cut.kind == kind).map_or(self.frame, |cut| cut.frame);
-        frame == Frame::Artboard { crosses: true } && !self.is_empty_in(r)
+        self.frame_in(r) == Frame::Artboard { crosses: true } && !self.is_empty_in(r)
     }
 
     /// Does the file of row `r` show nothing of the art?
@@ -670,7 +678,7 @@ pub const PAST_ARTBOARD: &str = "DXF, DWG, WMF, PICT and VectorCraft files, and 
 const UNCUT_FORMATS: [&str; 7] = ["dxf", "dwg", "wmf", "pict", "vectorcraft", "ai", "eps"];
 
 /// The artboard of `doc` that objects `ids` are on, whose crop is `art`: the one that shows the largest part of them, by
-/// the box of the parts it shows of what each object draws.
+/// the area that the boxes of what each object draws cover on it.
 /// The first artboard wins ties. `None` when no artboard shows any.
 fn home_board(doc: &Document, crops: &OutputCrops, ids: &[NodeId], art: Rect) -> Option<Rect> {
     let overlap = |a: Rect, b: Rect| {
@@ -710,12 +718,15 @@ fn home_board(doc: &Document, crops: &OutputCrops, ids: &[NodeId], art: Rect) ->
         };
         objects.iter().flat_map(shown).collect()
     };
+    if let [only] = boards[..] {
+        return parts.iter().any(|part| overlap(*part, only).is_some()).then_some(only);
+    }
     let mut best: Option<(f64, Rect)> = None;
     for board in boards {
-        // The box of what the artboard shows, so that objects over each other count once.
-        let on_board = parts.iter().filter_map(|part| overlap(*part, board)).reduce(|a, b| a.union(b));
-        let shown = on_board.map_or(0.0, |part| part.width() * part.height());
-        if shown > 0.0 && best.is_none_or(|(most, _)| shown > most) {
+        let on_board: Vec<Rect> = parts.iter().filter_map(|part| overlap(*part, board)).collect();
+        let shown = covered_area(&on_board);
+        // Equal parts on two artboards can differ by rounding.
+        if shown > 0.0 && best.is_none_or(|(most, _)| shown > most * (1.0 + 1e-12)) {
             best = Some((shown, board));
         }
     }
@@ -2362,11 +2373,11 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
     // A PDF page of an artboard has the artboard as its trim, with or without Include Bleed. A
     // page of its art's bounds has every object at its edge: it doesn't say whether art stops
     // short of the bleed.
-    let artboard_page = (o.assets.is_none() && o.layers.is_none() && o.selection.is_none()) || items.iter().all(Item::on_artboard);
-    let mut write = |doc: &Document, format: &str, options: &Value| -> Result<(Vec<u8>, Vec<vectorcraft_svg::LinkedImage>)> {
+    let artboard_page = |item: &Item, r: &Row| !item.alone || matches!(item.frame_in(r), Frame::Artboard { .. });
+    let mut write = |on_page: bool, doc: &Document, format: &str, options: &Value| -> Result<(Vec<u8>, Vec<vectorcraft_svg::LinkedImage>)> {
         // The steps are the files: an encoder's own steps (artboards, pages) are not reported.
         let file = vectorcraft_doc::cancel::quiet(|| super::encode::encode_with_images(doc, format, options, base))?;
-        for n in file.notes.into_iter().filter(|n| artboard_page || !super::pdf::is_short_of_bleed(&n.text)) {
+        for n in file.notes.into_iter().filter(|n| on_page || !super::pdf::is_short_of_bleed(&n.text)) {
             add_note(&mut notes, n);
         }
         Ok((file.bytes, file.images))
@@ -2386,15 +2397,16 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
             step += 1;
             let Some(name) = namer.next(&mut out, index, item, r) else { continue };
             let single = artboards.as_ref().filter(|_| r.format.id == "pdf");
+            let on_page = artboard_page(item, r);
             let (bytes, images) = if let Some(boards) = single {
                 let mut options = r.options.clone();
                 options["range"] = json!(boards.iter().map(|b| (b + 1).to_string()).collect::<Vec<_>>().join(", "));
-                write(pdf_doc.unwrap_or(&item.doc), "pdf", &options)?
+                write(on_page, pdf_doc.unwrap_or(&item.doc), "pdf", &options)?
             } else if let (Some(all), "pdf") = (&item.every_artboard, r.format.id) {
                 // One page per artboard.
                 let mut options = r.options.clone();
                 options["range"] = json!("all");
-                write(pdf_doc.unwrap_or(all), "pdf", &options)?
+                write(on_page, pdf_doc.unwrap_or(all), "pdf", &options)?
             } else if r.whole_document() && item.artboard.is_some() {
                 let b = item.artboard.unwrap_or(0);
                 let d = board_docs
@@ -2407,7 +2419,7 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
                 if r.format.id == "eps" {
                     options["useArtboards"] = json!(true);
                 }
-                write(&d, r.format.id, &options)?
+                write(on_page, &d, r.format.id, &options)?
             } else {
                 let (art, region) = item.for_row(r);
                 let doc = if r.format.id == "pdf" { pdf_doc.unwrap_or(art) } else { art };
@@ -2420,7 +2432,7 @@ fn encode_and_write(export: ScreenExport, writer: &mut dyn FnMut(&str, &[u8]) ->
                 if matches!(r.format.id, "dxf" | "dwg") && item.on_artboard() {
                     options["useArtboards"] = json!(true);
                 }
-                write(doc, r.format.id, &options)?
+                write(on_page, doc, r.format.id, &options)?
             };
             let sub = name.rsplit_once('/').map_or(String::new(), |(sub, _)| format!("{sub}/"));
             let images: Vec<(String, _)> = images.into_iter().map(|image| (format!("{sub}{}", image.name), image.bytes)).collect();

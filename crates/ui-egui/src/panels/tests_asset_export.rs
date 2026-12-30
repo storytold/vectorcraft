@@ -1035,6 +1035,36 @@ fn a_cmyk_assets_tile_shows_translucent_art_as_the_page_does() {
     assert_eq!(image.pixels[0], egui::Color32::WHITE, "the paper around the art");
 }
 
+/// A layer's picture leaves out its template sublayers, as the layer's files do, and is fitted to the rest.
+#[test]
+fn a_layers_picture_leaves_out_its_template_sublayers() {
+    use vectorcraft_color::{Color, Paint};
+    use vectorcraft_doc::{Appearance, Document, LayerColor, Node, NodeKind};
+    let mut doc = Document::new(100.0, 100.0);
+    let square = |doc: &mut Document, r| {
+        Node::path(doc.alloc_id(), craft_geom::shapes::rectangle(r), Appearance::basic(Paint::solid(Color::gray(1.0)), Paint::None, 0.0))
+    };
+    let layer = doc.layers[0].id;
+    let art = square(&mut doc, craft_geom::Rect::new(10.0, 10.0, 20.0, 20.0));
+    doc.insert(Some(layer), 0, art).unwrap();
+    let picture = |doc: &Document| {
+        let mut r = vectorcraft_render::Renderer::new();
+        thumb_image(&mut r, doc, &[doc.node(layer).unwrap()], 40).expect("the square draws").pixels
+    };
+    let alone = picture(&doc);
+    for template in [false, true] {
+        let mut sublayer = Node::layer(doc.alloc_id(), "Guide art", LayerColor::Preset(0));
+        if let NodeKind::Layer { template: is_template, .. } = &mut sublayer.kind {
+            *is_template = template;
+        }
+        let (id, wide) = (sublayer.id, square(&mut doc, craft_geom::Rect::new(0.0, 0.0, 100.0, 5.0)));
+        let mut with = doc.clone();
+        with.insert(Some(layer), 0, sublayer).unwrap();
+        with.insert(Some(id), 0, wide).unwrap();
+        assert_eq!(picture(&with) == alone, template, "template {template}");
+    }
+}
+
 /// Mixed exports defer picture encoding as well as writes, and cancellation can stop the batch.
 #[test]
 fn joint_exports_encode_pictures_on_the_background_lane() {

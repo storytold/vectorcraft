@@ -23792,6 +23792,8 @@ Batch exports (#1935):
   An object of a blend, envelope, repeat or intertwine is drawn on its own. Those layers are drawn even when they are
   hidden, template or non-printing layers, and a PSD of the file names its layers after them.
   Hidden and template sublayers of a layer export are kept as editing data and excluded from the crop and the picture.
+  With `artboardSize`, a VectorCraft file of a layer that is on an artboard leaves out their objects off that artboard, except
+  those that an effect of the layer needs.
   `document.exportSelection` and the pictures of `css.export {rasterize: true}` draw the selected objects the same way.
 - **Names:** `name` is a pattern for every file: `<filename>` (the document's file name without its extension, or
   its title before it is saved; the Full Document file and the `.zip` use the same name), `<name>` (the artboard,
@@ -23835,7 +23837,8 @@ Batch exports (#1935):
   too, keeps the settings. Deleting a saved preset turns it off in every document and in an open Export for Screens, also
   when the same batch saves another under its name. `assets.settings.set {exportPreset}` applies a preset to the settings the panel shares: its rows or
   `preset`, its format settings, its prefix (none when it has none), its `folders` (Create Sub-folders is on for `rows`
-  only), its anti-aliasing and its Use Artboard Size. With Create Sub-folders off, `assets.export` writes every file into the folder itself,
+  only), its anti-aliasing and its Use Artboard Size. A preset without `artboardSize`, as the built-in ones are, leaves
+  Use Artboard Size as it is: give `artboardSize: false` as well to turn it off. With Create Sub-folders off, `assets.export` writes every file into the folder itself,
   mobile and density rows included. Saved `folders` of `format`, `item` or `itemFormat` still sort the files when `subfolders` is saved as
   false; `subfolders: false` in the call itself turns them off, unless the call also gives `folders`, which wins.
 - **Use Artboard Size** (`artboardSize`, off by default) writes the files of `assets`, `layers` or `selection` at the size

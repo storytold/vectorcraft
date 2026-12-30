@@ -135,6 +135,35 @@ fn an_artboard_in_a_gap_of_the_art_is_not_its_artboard() {
     }
 }
 
+/// Two dots in opposite corners of the first artboard show less than one square on the second.
+#[test]
+fn gaps_between_objects_do_not_count_as_art() {
+    let mut s = session();
+    let (first, second) = (left(&s, 0), left(&s, 1));
+    let shapes = [[first + 1.0, 1.0, 1.0, 1.0], [first + 38.0, 28.0, 1.0, 1.0], [second + 10.0, 5.0, 20.0, 20.0]];
+    let ids = shapes.map(|[x, y, w, h]| run(&mut s, "shape.rectangle", json!({"x": x, "y": y, "width": w, "height": h}))["id"].clone());
+    run(&mut s, "select.set", json!({"ids": ids}));
+    let r = run(&mut s, "document.exportForScreens", json!({"selection": "one", "artboardSize": true, "formats": [{"format": "png"}]}));
+    let shown = picture(&files(&r)[0].1);
+    assert_eq!(shown.dimensions(), (40, 30));
+    assert!(inked(&shown, 20, 15), "the square shows");
+}
+
+/// A PDF of an asset at the size of its artboard warns about art short of the bleed, whatever the other assets are on.
+#[test]
+fn an_asset_off_the_artboards_does_not_hide_the_bleed_warning_of_another() {
+    let mut s = session();
+    run(&mut s, "document.setup", json!({"bleed": 6}));
+    let on = asset(&mut s, "On", [0.0, 0.0, 40.0, 10.0]);
+    let off = asset(&mut s, "Off", [5.0, 500.0, 12.0, 8.0]);
+    let formats = json!([{"format": "pdf", "bleed": {"useDocument": true}}]);
+    for (assets, expected) in [(vec![on], true), (vec![on, off], true), (vec![off], false)] {
+        let r = run(&mut s, "document.exportForScreens", json!({"assets": assets, "artboardSize": true, "formats": formats}));
+        let warned = r["warnings"].as_array().unwrap().iter().any(|w| super::pdf::is_short_of_bleed(w.as_str().unwrap()));
+        assert_eq!(warned, expected, "{assets:?}: {}", r["warnings"]);
+    }
+}
+
 /// A layer or group can move its members onto another artboard.
 #[test]
 fn the_artboard_follows_an_effect_on_the_holder() {

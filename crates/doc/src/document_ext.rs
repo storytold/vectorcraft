@@ -486,6 +486,12 @@ impl Document {
         }
     }
 
+    /// `n` with every template layer inside it hidden and emptied, as [`Self::without_template_layers`] does, or `None`
+    /// when there is none. When `n` is a template layer itself, it stays as it is.
+    pub fn with_all_template_sublayers_emptied(n: &Arc<Node>) -> Option<Arc<Node>> {
+        if n.is_template() { None } else { with_template_sublayers_emptied(n, false, true, None) }
+    }
+
     /// Put an empty group, which has no box, in place of each symbol instance, blend, envelope and
     /// repeat in `layers` that holds no art, going by this document's symbols. They draw nothing, but
     /// an instance of a symbol without art measures as a default square.
