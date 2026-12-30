@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use unicode_segmentation::UnicodeSegmentation;
 use vectorcraft_doc::{CharStyle, RubySpan, TextKind, TextObject, TextRun};
 
-use crate::{FontDb, LentCompositeFonts, TextLayout};
+use crate::{FontDb, LentCompositeFonts, PositionedGlyph, TextLayout};
 
 /// A font as type names it: a family and a style.
 pub type FontName = (String, String);
@@ -85,12 +85,15 @@ impl FontDb {
 
     /// The fonts that the glyphs of each run of `t` are drawn in, for `t` laid out as `lay`: the
     /// run's own font, or in a composite font those of the parts that the characters with glyphs and the
-    /// Ruby readings fall in. A list marker takes the part of its paragraph's first character.
+    /// Ruby readings fall in. A list marker takes the part of its paragraph's first character. The other
+    /// glyphs without a character of their own, such as the hyphen at the end of a broken line, count
+    /// with the character that they follow.
     /// An inline graphic contributes only the fonts of its laid out readings.
     pub fn drawn_fonts(&self, t: &TextObject, lay: &TextLayout) -> Vec<BTreeSet<FontName>> {
         let _fonts = self.lend_placed_fonts(t);
         let mut spans: Vec<Vec<(usize, usize)>> = vec![vec![]; t.runs.len()];
-        for g in lay.glyphs.iter().filter(|g| !g.off_path) {
+        let of_text = |i: usize, g: &PositionedGlyph| !g.off_path && (g.len > 0 || lay.marker_of(i).is_some());
+        for (_, g) in lay.glyphs.iter().enumerate().filter(|(i, g)| of_text(*i, g)) {
             if let Some(run) = spans.get_mut(g.run) {
                 run.push((g.byte, g.byte.saturating_add(g.len.max(1))));
             }

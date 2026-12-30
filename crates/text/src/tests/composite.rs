@@ -427,6 +427,8 @@ fn composite_fonts_for_text_follow_each_characters_part() {
     let pair = |family: &str| (family.to_string(), "Regular".to_string());
     assert_eq!(fonts("A1"), [pair("JetBrains Mono"), pair("Inter")]);
     assert_eq!(fonts(""), [pair("Source Sans 3")]);
+    assert_eq!(fonts("\n"), [], "a line break alone draws no glyph");
+    assert_eq!(fonts("\nA\t"), [pair("JetBrains Mono")]);
     assert!(db.composite_fonts_for("Inter", "A").is_none());
     let exact = db.composite_coverage("Parts", &["A1"]).unwrap();
     assert_eq!((exact.status, exact.lacking.len()), (FontMatch::Exact, 0));
@@ -575,6 +577,23 @@ fn drawn_fonts_are_those_of_the_characters_ruby_and_markers_with_glyphs() {
     let marker = lay.glyphs[lay.markers.first().expect("a list marker").glyphs.start].font_id;
     assert_eq!(marker, face_id(&db, "Source Sans 3"), "CONTROL: the marker takes the part of the first character");
     assert_eq!(drawn_families(&db, &listed), [["Source Sans 3"]]);
+}
+
+/// The hyphen of a line that breaks at a soft hyphen counts with the letters before it, not with the
+/// numerals after it that don't fit the frame.
+#[test]
+fn drawn_fonts_leave_out_the_character_after_a_line_end_hyphen() {
+    let db = FontDb::with_font_dirs(vec![]);
+    db.set_composite_font(&mixed("Hyphened"));
+    // The class of the soft hyphen itself is that of the Kanji part, which is also in the first line.
+    let mut t = TextObject::point(Point::ZERO, "漢ab\u{AD}123456", style("Hyphened", 20.0));
+    t.kind = TextKind::Area { frame: PathData::from_bezpath(&Rect::new(0.0, 0.0, 60.0, 30.0).to_path(0.1)) };
+    t.xf = Affine::IDENTITY;
+    let lay = layout(&db, &t);
+    let numerals = "漢ab\u{AD}".len();
+    assert!(lay.glyphs.iter().any(|g| g.len == 0 && g.byte == numerals), "CONTROL: the line ends in a hyphen");
+    assert!(lay.glyphs.iter().all(|g| g.len == 0 || g.byte < numerals), "CONTROL: the numerals don't fit");
+    assert_eq!(drawn_families(&db, &t), [["JetBrains Mono", "Source Sans 3"]]);
 }
 
 /// Line breaks draw no glyph, so the part they fall in doesn't count, and they keep the characters
