@@ -1735,8 +1735,8 @@ mod tests {
                 SHOWN_FLIP_ICONS.with(|shown| shown.borrow_mut().clear());
                 panel.frame();
                 let expected = match (kind, left_right) {
-                    (None, true) => "flip-vertical-2".to_owned(),
-                    (None, false) => "flip-horizontal-2".to_owned(),
+                    (None, true) => "dc-flip-left-right".to_owned(),
+                    (None, false) => "dc-flip-top-bottom".to_owned(),
                     (Some(band), true) => format!("{band}-left-right"),
                     (Some(band), false) => format!("{band}-top-bottom"),
                 };

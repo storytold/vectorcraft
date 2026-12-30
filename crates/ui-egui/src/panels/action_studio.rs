@@ -712,7 +712,7 @@ fn show_panel(app: &mut VectorcraftApp, ui: &mut Ui) {
                 },
                 FooterAction::new(IconId::new("lock"), tl!("Lock Selected Entries")).enabled(!selected.is_empty()),
                 if group_count > 0 {
-                    FooterAction::new(IconId::new("ungroup"), tl!("Ungroup Selected")).enabled(can_group)
+                    FooterAction::new(IconId::new("dc-ungroup"), tl!("Ungroup Selected")).enabled(can_group)
                 } else {
                     FooterAction::new(IconId::new("link"), tl!("Group Selected")).enabled(can_group)
                 },

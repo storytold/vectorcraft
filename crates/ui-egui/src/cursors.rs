@@ -117,16 +117,16 @@ const HELD_TIP: Vec2 = Vec2::new(2.0, 22.0);
 const ROPE_END: Vec2 = Vec2::new(4.52, 20.65);
 /// The middle of the top edge of the Anchor Point caret's hollow square, the glyph's tip.
 const CARET: Vec2 = Vec2::new(12.0, 3.5);
-/// The blade's point of the knife, at the box's upper right.
-const BLADE_POINT: Vec2 = Vec2::new(20.0, 4.0);
+/// The blade's point of the knife, at the box's lower left.
+const BLADE_POINT: Vec2 = Vec2::new(2.6, 21.4);
 /// The middle of the box: the crossing of the move, resize and not-allowed glyphs and the vertical I-beam's center.
 const CENTER: Vec2 = Vec2::new(12.0, 12.0);
 /// The bottom of the drop below the paint bucket.
 const BUCKET_DROP: Vec2 = Vec2::new(20.0, 22.0);
 /// The bottom of the drop beside the Live Paint diamond.
 const DIAMOND_DROP: Vec2 = Vec2::new(20.0, 18.0);
-/// The middle of the brush's bristle edge, at its lower left.
-const BRISTLE_TIP: Vec2 = Vec2::new(6.0, 17.5);
+/// The point of the brush's bristles, at its lower left.
+const BRISTLE_TIP: Vec2 = Vec2::new(1.4, 22.4);
 
 /// The side of the box of the glyphs drawn whole, with their white edge, in points. The hotspots below are in this box.
 const DRAWN_BOX: f32 = 48.0;
@@ -281,8 +281,8 @@ pub fn tool_cursor(c: Cursor) -> cb::Cursor {
         Cursor::Busy => system(CursorIcon::Progress),
         Cursor::AddStop => beside(HollowArrow, "cursor-mark-add-stop"),
         Cursor::RemoveStop => beside(HollowArrow, "cursor-mark-remove-stop"),
-        Cursor::Slice => marked(Crosshair, "slice"),
-        Cursor::SliceSelect => marked(Arrow, "slice"),
+        Cursor::Slice => marked(Crosshair, "dc-slice-tool"),
+        Cursor::SliceSelect => marked(Arrow, "dc-slice-tool"),
         Cursor::Width => marked(Arrow, "cursor-width"),
         Cursor::WidthAdd => marked(Arrow, "cursor-width-add"),
         Cursor::WidthPoint => marked(Arrow, "cursor-width-point"),
@@ -341,9 +341,9 @@ pub fn tool_cursor(c: Cursor) -> cb::Cursor {
         // Only the center: [`tip_cursor`] shows the tip round the pointer.
         Cursor::BlobBrush | Cursor::Eraser => PaintedCursor::circle(1.25).into(),
         Cursor::Knife => tool("dc-knife", BLADE_POINT, None),
-        Cursor::LivePaintBucket => tool("paint-bucket", BUCKET_DROP, None),
+        Cursor::LivePaintBucket => tool("dc-paint-bucket", BUCKET_DROP, None),
         Cursor::LivePaintBucketFace => tool("dc-live-bucket", DIAMOND_DROP, None),
-        Cursor::LivePaintBucketEdge => tool("paintbrush", BRISTLE_TIP, None),
+        Cursor::LivePaintBucketEdge => tool("dc-paintbrush", BRISTLE_TIP, None),
         Cursor::LivePaintSelectFace => marked(Arrow, "cursor-mark-square"),
         Cursor::LivePaintSelectEdge => marked(Arrow, "cursor-mark-edge"),
         Cursor::LivePaintSelectOutside => marked(Arrow, "x"),

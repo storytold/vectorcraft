@@ -25,23 +25,12 @@ pub fn register() {
     craft::ui::primitives::register_app_icons(&LUCIDE_APP_ICONS);
 }
 
-/// The Classic tool icons whose names the framework's catalog also has: the app's own drawings, as 0.24 drew
-/// them, under names of their own (the catalog's icon of the same name would be drawn in their place). The
-/// Enclosing Lasso and Slice Selection tools, which shared the Lasso's and the Slice's icon in 0.24, have Classic
+/// The Classic tool icons drawn with Lucide's stroke width, under names of their own: the framework's catalog has a
+/// `star` too and would draw it in place of the app's file. The Enclosing Lasso and Slice Selection tools have Classic
 /// drawings of their own.
 const CLASSIC: &[(&str, &[u8])] = &[
-    ("classic-brush", include_bytes!("../../../assets/icons/brush.svg")),
-    ("classic-eraser", include_bytes!("../../../assets/icons/eraser.svg")),
-    ("classic-hand", include_bytes!("../../../assets/icons/hand.svg")),
-    ("classic-lasso", include_bytes!("../../../assets/icons/lasso.svg")),
     ("classic-lasso-enclosing", include_bytes!("../../../assets/icons/lasso-enclosing.svg")),
-    ("classic-pencil", include_bytes!("../../../assets/icons/pencil.svg")),
-    ("classic-ruler", include_bytes!("../../../assets/icons/ruler.svg")),
-    ("classic-scaling", include_bytes!("../../../assets/icons/scaling.svg")),
-    ("classic-scissors", include_bytes!("../../../assets/icons/scissors.svg")),
     ("classic-slice-select", include_bytes!("../../../assets/icons/slice-select.svg")),
-    ("classic-spline", include_bytes!("../../../assets/icons/spline.svg")),
-    ("classic-square", include_bytes!("../../../assets/icons/square.svg")),
     ("classic-star", include_bytes!("../../../assets/icons/star.svg")),
 ];
 
@@ -53,11 +42,11 @@ pub static CLASSIC_ICONS: AppIcons = AppIcons::new("vectorcraft-classic", Some(2
 pub enum ToolIcons {
     /// The tool icons of this version.
     Current,
-    /// The tool icons of version 0.24 where available, with the shared Spiral icon and Classic icons of their own for
-    /// the Enclosing Lasso and Slice Selection tools. Every tool shows an icon no other tool shows: the tools that
-    /// showed another tool's icon in 0.24 (the Symbolism tools other than the Symbol Sprayer, the Graph tools other
-    /// than the Column Graph, the Perspective Selection tool and the Path Precision Tools add-on's Corner, Slide Anchor
-    /// and Shared Edge tools) show their current icons.
+    /// Version 0.24's choice of tool icons, most of them redrawn with more detail. Tools whose redrawn icon serves both
+    /// sets, such as Rectangle, Warp and Artboard, show it here too. Every tool shows an icon no other tool shows: the
+    /// tools that showed another tool's icon in 0.24 (the Symbolism tools other than the Symbol Sprayer, the Graph tools
+    /// other than the Column Graph, the Perspective Selection tool and the Path Precision Tools add-on's Corner, Slide
+    /// Anchor and Shared Edge tools) show their current icons.
     #[default]
     Classic,
 }
@@ -82,37 +71,30 @@ impl ToolIcons {
     }
 }
 
-/// The icon 0.24 showed for the tool-catalogue icon name `name`, where it differs from [`tool_icon`]'s or the
-/// framework's catalog now draws it. `None` for a tool that shows the same icon in both sets, and for the tools added
-/// since 0.24 and the 3D Box tool, which had no icon of its own then. Spiral uses the shared icon, and the Enclosing
-/// Lasso and Slice Selection tools have Classic icons of their own. `None` also for a tool whose 0.24 icon was
-/// another tool's, such as the Symbol Shifter's (the Symbol Sprayer's) or the Bar Graph's (the Column Graph's), so
-/// that each tool shows an icon of its own.
+/// The icon Classic shows for the tool-catalogue icon name `name`, where it differs from [`tool_icon`]'s. `None` for a
+/// tool that shows the same icon in both sets, and for the tools added since 0.24 and the 3D Box tool, which had no icon
+/// of its own then. `None` also for a tool whose 0.24 icon was another tool's, such as the Symbol Shifter's (the Symbol
+/// Sprayer's) or the Bar Graph's (the Column Graph's), so that each tool shows an icon of its own.
 fn classic_tool_icon(name: &str) -> Option<&'static str> {
     Some(match name {
-        "tool-magic-wand" => "wand-sparkles",
-        "tool-lasso" => "classic-lasso",
+        "tool-magic-wand" => "dc-magic-wand",
+        "tool-lasso" => "dc-lasso-tool",
         "tool-lasso-enclosing" => "classic-lasso-enclosing",
-        "tool-curvature" => "classic-spline",
-        "tool-rect" => "classic-square",
+        "tool-curvature" => "dc-curvature",
         "tool-star" => "classic-star",
-        "tool-blob-brush" => "classic-brush",
-        "tool-shaper" => "shapes",
-        "tool-pencil" => "classic-pencil",
-        "tool-eraser" => "classic-eraser",
-        "tool-scissors" => "classic-scissors",
-        "tool-rotate" => "rotate-ccw",
-        "tool-scale" => "classic-scaling",
-        "tool-warp" => "waves",
+        "tool-blob-brush" => "dc-blob-brush-tool",
+        "tool-pencil" => "dc-pencil",
+        "tool-eraser" => "dc-eraser",
+        "tool-scissors" => "dc-scissors",
+        "tool-rotate" => "dc-rotate-tool",
+        "tool-scale" => "dc-scale-tool",
         "tool-eyedropper" => "pipette",
-        "tool-graph" => "chart-column",
-        "tool-artboard" => "frame",
-        "tool-slice" => "slice",
+        "tool-graph" => "dc-graph-column-tool",
+        "tool-slice" => "dc-slice-tool",
         "tool-slice-select" => "classic-slice-select",
-        "tool-hand" => "classic-hand",
-        "tool-print-tiling" => "printer",
-        "tool-zoom" => "zoom-in",
-        // The app's own drawings as 0.24 drew them, where the current set has since redrawn them.
+        "tool-hand" => "dc-hand",
+        "tool-print-tiling" => "dc-print-tiling-tool",
+        "tool-zoom" => "dc-zoom",
         "tool-path-eraser" => "dc-path-eraser-classic",
         "tool-mirror-cut" => "dc-mirror-cut-classic",
         "tool-rect-cut" => "dc-rect-cut-classic",
@@ -126,8 +108,6 @@ fn classic_tool_icon(name: &str) -> Option<&'static str> {
         "tool-width" => "dc-width-classic",
         // The Path Precision Tools add-on's tools.
         "dc-arrow-extend" => "dc-arrow-extend-classic",
-        "dc-measure-inspect" => "classic-ruler",
-        "dc-parametric-shape" => "hexagon",
         _ => return None,
     })
 }
@@ -143,9 +123,9 @@ pub fn tool_icon(name: &str) -> &'static str {
         "tool-magic-wand" => "wand_sparkles",
         "tool-lasso" => "dc-lasso",
         "tool-lasso-enclosing" => "dc-lasso-enclosing",
-        "tool-pen" => "pen-tool",
-        "tool-pen-add" => "pen-tool-add",
-        "tool-pen-delete" => "pen-tool-delete",
+        "tool-pen" => "dc-pen",
+        "tool-pen-add" => "dc-pen-add",
+        "tool-pen-delete" => "dc-pen-delete",
         "tool-anchor" => "dc-anchor",
         "tool-quick-pen" => "dc-quick-pen",
         "tool-curvature" => "spline",
@@ -171,7 +151,7 @@ pub fn tool_icon(name: &str) -> &'static str {
         "tool-polygon" => "dc-polygon",
         "tool-star" => "star",
         "tool-flare" => "dc-flare",
-        "tool-brush" => "paintbrush",
+        "tool-brush" => "dc-paintbrush",
         "tool-blob-brush" => "dc-blob-brush",
         "tool-shaper" => "dc-shaper",
         "tool-pencil" => "pencil",
@@ -185,7 +165,7 @@ pub fn tool_icon(name: &str) -> &'static str {
         "tool-line-cut" => "dc-line-cut",
         "tool-rect-cut" => "dc-rect-cut",
         "tool-rotate" => "dc-rotate",
-        "tool-reflect" => "flip-horizontal-2",
+        "tool-reflect" => "dc-reflect",
         "tool-scale" => "dc-scale",
         "tool-shear" => "dc-shear",
         "tool-reshape" => "dc-reshape",
@@ -505,23 +485,30 @@ mod tests {
     }
 
     // Regression test for #479: the Add and Delete Anchor Point tools' icons were drawn apart from
-    // the Pen tool's, so the three tools didn't read as one family. They are the Pen's pen with a
-    // plus or a minus beside it.
+    // the Pen tool's, so the three tools didn't read as one family. Add and Delete have one nib, made
+    // of the same parts at the same angle as the Pen's, with a plus or a minus beside it.
     #[test]
     fn the_add_and_delete_anchor_tool_icons_are_the_pen_icon_with_a_badge() {
-        let svg = |tool: &str| app_svg(tool_icon(tool));
-        let shapes =
-            |svg: &str| svg.lines().map(|l| l.trim().to_string()).filter(|l| l.starts_with("<path") || l.starts_with("<circle")).collect::<Vec<_>>();
-        let pen = shapes(&svg("tool-pen"));
-        assert!(!pen.is_empty(), "the Pen's icon has shapes");
-        let (add, delete) = (shapes(&svg("tool-pen-add")), shapes(&svg("tool-pen-delete")));
-        for (tool, icon) in [("tool-pen-add", &add), ("tool-pen-delete", &delete)] {
-            for shape in &pen {
-                assert!(icon.contains(shape), "{tool}'s icon lacks the Pen's {shape}");
-            }
-            assert!(icon.len() > pen.len(), "{tool}'s icon has a badge of its own");
-        }
-        assert_ne!(add, delete, "plus and minus differ");
+        // The nib is the icon's turned group; the badge follows it.
+        let split = |tool: &str| -> (String, String) {
+            let svg = app_svg(tool_icon(tool));
+            let (nib, badge) = svg.split_once("</g>").unwrap_or_else(|| panic!("{tool}'s icon has a nib group"));
+            let nib = nib.split_once("<g ").unwrap_or_else(|| panic!("{tool}'s icon has a nib group")).1;
+            (nib.to_owned(), badge.trim().trim_end_matches("</svg>").to_owned())
+        };
+        // The group's turn, then the kinds of its shapes in their order.
+        let parts = |nib: &str| -> Vec<String> {
+            let shapes = nib.split('<').skip(1).filter_map(|shape| shape.split(' ').next());
+            nib.split('>').take(1).chain(shapes).map(str::to_owned).collect()
+        };
+        let (pen, none) = split("tool-pen");
+        let ((add, plus), (delete, minus)) = (split("tool-pen-add"), split("tool-pen-delete"));
+        assert!(parts(&pen).len() > 2, "the Pen's nib has shapes: {pen}");
+        assert_eq!(none, "", "the Pen has no badge");
+        assert_eq!(add, delete, "Add and Delete show one nib");
+        assert_eq!(parts(&add), parts(&pen), "the nib has the parts of the Pen's");
+        assert!(!plus.is_empty() && !minus.is_empty(), "each has a badge");
+        assert_ne!(plus, minus, "plus and minus differ");
     }
 
     /// The seven type tools each have an icon of their own, drawn for VectorCraft (the vertical
@@ -602,30 +589,44 @@ mod tests {
         }
     }
 
-    /// Classic shows the tool icons of 0.24: the app's own drawings where the catalog now has an icon of the same
-    /// name. Classic is the default; Current keeps this version's icons; Spiral and the tools added since 0.24 show
-    /// the same icon in both sets.
+    /// Classic is the default and has drawings of its own for tools such as Zoom and Rotate; Current keeps this
+    /// version's icons. Tools such as Rectangle, Warp and Spiral, and the tools added since 0.24, show the same icon in
+    /// both sets.
     #[test]
-    fn classic_shows_the_tool_icons_of_0_24_and_is_the_default() {
+    fn classic_has_drawings_of_its_own_and_is_the_default() {
         assert_eq!(ToolIcons::default(), ToolIcons::Classic);
         assert_eq!(ToolIcons::of(&vectorcraft_engine::Prefs::default()), ToolIcons::Classic);
         let current = vectorcraft_engine::Prefs { ui_tool_icons: "current".into(), ..Default::default() };
         assert_eq!(ToolIcons::of(&current), ToolIcons::Current);
         let icon = |set: ToolIcons, id: &str| set.tool_icon(vectorcraft_tools::tool_info(id).unwrap_or_else(|| panic!("{id} is a tool")).icon);
-        let then = [
-            ("rectangle", "classic-square"),
-            ("zoom", "zoom-in"),
+        let classic = [
+            ("magicWand", "dc-magic-wand"),
+            ("zoom", "dc-zoom"),
             ("eyedropper", "pipette"),
-            ("hand", "classic-hand"),
-            ("warp", "waves"),
-            ("measureInspect", "classic-ruler"),
-            ("columnGraph", "chart-column"),
+            ("hand", "dc-hand"),
+            ("rotate", "dc-rotate-tool"),
+            ("star", "classic-star"),
+            ("columnGraph", "dc-graph-column-tool"),
         ];
-        for (id, icon_then) in then {
-            assert_eq!(icon(ToolIcons::Classic, id), icon_then, "{id}");
-            assert_ne!(icon(ToolIcons::Current, id), icon_then, "{id}");
+        for (id, own) in classic {
+            assert_eq!(icon(ToolIcons::Classic, id), own, "{id}");
+            assert_ne!(icon(ToolIcons::Current, id), own, "{id}");
         }
-        for id in ["selection", "pen", "spiral", "circle", "fillArea", "box3d", "symbolSprayer", "symbolSizer", "barGraph", "perspectiveSelection"] {
+        for id in [
+            "selection",
+            "pen",
+            "rectangle",
+            "warp",
+            "measureInspect",
+            "spiral",
+            "circle",
+            "fillArea",
+            "box3d",
+            "symbolSprayer",
+            "symbolSizer",
+            "barGraph",
+            "perspectiveSelection",
+        ] {
             assert_eq!(icon(ToolIcons::Classic, id), icon(ToolIcons::Current, id), "{id}");
         }
         // The Classic set's own icons are the app's drawings of the same name.
@@ -647,14 +648,14 @@ mod tests {
             assert_ne!(icon(tool), icon(shared), "{tool} borrows {shared}'s Classic icon");
             assert!(resolves(icon(tool)), "{tool} maps to {}, which isn't an icon", icon(tool));
         }
-        assert_eq!(icon("lasso"), "classic-lasso");
-        assert_eq!(icon("slice"), "slice");
+        assert_eq!(icon("lasso"), "dc-lasso-tool");
+        assert_eq!(icon("slice"), "dc-slice-tool");
     }
 
-    /// A tool whose current icon was redrawn after 0.24 keeps the 0.24 drawing in Classic: Classic and Current name
+    /// A tool with a Classic drawing in the app's set does not show the current one in Classic: Classic and Current name
     /// different icons, and the Classic one's document is not the current one's.
     #[test]
-    fn classic_keeps_the_0_24_drawing_of_a_redrawn_tool_icon() {
+    fn classic_and_current_draw_these_tools_differently() {
         let svg = |name: &str| APP_ICONS.icons.iter().find(|(n, _)| *n == name).map(|(_, svg)| *svg);
         for id in ["blend", "pathEraser", "width", "extendPath"] {
             let icon = vectorcraft_tools::tool_info(id).unwrap_or_else(|| panic!("{id} is a tool")).icon;

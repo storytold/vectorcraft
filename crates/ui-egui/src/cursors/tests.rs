@@ -128,6 +128,27 @@ fn tool_cursors_are_smaller_than_the_standard_size_at_every_display_scale() {
     }
 }
 
+/// The pointers that point with a tip at their lower left click there: a drawing whose tip points elsewhere needs
+/// another hotspot.
+#[test]
+fn a_pointer_clicks_at_the_tip_of_its_drawing() {
+    for c in [Cursor::Eyedropper, Cursor::Knife, Cursor::LivePaintBucketEdge] {
+        for scale in DISPLAY_SCALES {
+            let image = app_image(c, scale, false);
+            let [width, hx, hy] = [image.size[0], image.hotspot[0], image.hotspot[1]].map(usize::from);
+            let drawn = || image.rgba.chunks_exact(4).enumerate().filter(|(_, px)| px[3] > 0).map(|(i, _)| (i % width, i / width));
+            let left = drawn().map(|(x, _)| x).min().expect("the pointer is drawn");
+            let bottom = drawn().map(|(_, y)| y).max().expect("the pointer is drawn");
+            // The white edge around the drawing reaches past its tip.
+            let room = 3.0 * scale;
+            assert!(
+                hx.abs_diff(left) as f32 <= room && hy.abs_diff(bottom) as f32 <= room,
+                "{c:?} at {scale}: the hotspot ({hx}, {hy}) is away from the lower left corner ({left}, {bottom}) of the drawing"
+            );
+        }
+    }
+}
+
 /// The pointer tells the tools apart (#1998): a brush, a selection tool, a tool that cuts, a tool that keeps the
 /// crosshair to aim with and a symbolism tool each draw something other than the plain crosshair and than each other.
 #[test]

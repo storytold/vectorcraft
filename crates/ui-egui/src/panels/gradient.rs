@@ -1493,7 +1493,7 @@ fn number_presets(values: &[f64], unit: &str) -> Vec<Entry<NumberPick>> {
 
 /// The Angle field with its icon, dimmed for freeform gradients or while the gradient follows a stroke.
 fn angle_field(app: &mut VectorcraftApp, ui: &mut Ui, g: &GradientPaint, placed: bool, draft: Option<&GradientPaint>) {
-    Icon::new(IconSpec::svg(IconId::new("rotate-ccw"))).tooltip(tl!("Angle")).enabled(placed).show(ui);
+    Icon::new(IconSpec::svg(IconId::new("dc-angle"))).tooltip(tl!("Angle")).enabled(placed).show(ui);
     let angle = g.geom.map_or(g.angle, |x| x.angle_deg());
     let presets = number_presets(&ANGLE_PRESETS, "°");
     let field = NumberField::new(tl!("Angle"), Bind::given(Some((angle * 10.0).round() / 10.0)))

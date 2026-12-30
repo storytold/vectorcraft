@@ -1165,9 +1165,9 @@ fn mirror_icon(app: &mut VectorcraftApp, cmd: &str) -> IconId {
     );
     let same = |mirrored: Vec<Point>| mirrored.iter().all(|m| after.iter().any(|a| (*a - *m).hypot() < 1e-6));
     if same(before.iter().map(|p| Point::new(x2 - p.x, p.y)).collect()) {
-        IconId::new("flip-vertical-2")
+        IconId::new("dc-flip-left-right")
     } else if same(before.iter().map(|p| Point::new(p.x, y2 - p.y)).collect()) {
-        IconId::new("flip-horizontal-2")
+        IconId::new("dc-flip-top-bottom")
     } else {
         panic!("{cmd} mirrored {before:?} to {after:?}, neither left-right nor top-bottom")
     }

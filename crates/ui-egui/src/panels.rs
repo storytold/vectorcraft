@@ -1808,7 +1808,7 @@ fn paint_popover(app: &mut VectorcraftApp, ui: &mut Ui) {
     let mut sampled = None;
     Row::new().show(ui, |ui, _| {
         let views = [
-            ("swatch-book", tl!("Swatches"), ChipView::Swatches),
+            ("dc-swatches-panel", tl!("Swatches"), ChipView::Swatches),
             ("palette", tl!("Color Mixer (Shift-click the chip)"), ChipView::Mixer),
             ("dc-gradient", tl!("Gradient"), ChipView::Gradient),
         ];

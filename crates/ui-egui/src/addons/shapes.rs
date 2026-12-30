@@ -469,7 +469,7 @@ fn draw_arc_controls(app: &mut VectorcraftApp, ui: &mut Ui, fields: &ShapeFields
         fields.edit_angle(app, ("arcEnd", "endAngle"), v, start_deg, phase, gesture);
     });
     const MODES: [Choice; 4] =
-        [("pie", "Slice", "target"), ("chord", "Closed", "circle-off"), ("arc", "Arc", "dc-arc"), ("whole", "Open", "dc-ellipse")];
+        [("pie", "Slice", "target"), ("chord", "Closed", "dc-ellipse-chord"), ("arc", "Arc", "dc-arc"), ("whole", "Open", "dc-ellipse")];
     let Some(m_id) = choice(ui, fields.rank, "Arc", mode.unwrap_or(""), &MODES) else { return };
     if m_id == "whole" {
         let tool = [("arcMode", json!(m_id)), ("arcStart", json!(0.0)), ("arcEnd", json!(0.0))];

@@ -741,7 +741,7 @@ pub(super) fn end_interrupted_rotate_preview(app: &mut VectorcraftApp, ui: &Ui) 
 /// The plain field of [`rotate_field`] without its edits, for measuring a row.
 pub(crate) fn rotate_field_shape(app: &mut VectorcraftApp, ui: &mut Ui) {
     let angle = app.selection_angle();
-    angle_field(ui, tl!("Rotate"), Some("rotate-ccw"), Some(angle), -360.0..=f64::INFINITY, &[], None);
+    angle_field(ui, tl!("Rotate"), Some("dc-angle"), Some(angle), -360.0..=f64::INFINITY, &[], None);
 }
 
 /// Rotate: the angle the selected objects keep ([`VectorcraftApp::selection_angle`]), at which their bounding box
@@ -754,7 +754,7 @@ pub(crate) fn rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, presets: &[f64
     let revision = app.session.active().map(|st| (st.uid, st.revision));
     let target = app.ui.transform_panel.rotate_edit_target.filter(|target| Some(target.revision) == revision).map(|target| target.key).or(revision);
     let shown = measured.then_some(angle);
-    let Some(out) = angle_field(ui, tl!("Rotate"), Some("rotate-ccw"), shown, -360.0..=f64::INFINITY, presets, target) else {
+    let Some(out) = angle_field(ui, tl!("Rotate"), Some("dc-angle"), shown, -360.0..=f64::INFINITY, presets, target) else {
         return false;
     };
     use craft::ui::runtime::focus::{self, FocusTarget};
@@ -958,7 +958,7 @@ fn guide_rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, absolute: bool) {
     let field = if absolute {
         field
     } else {
-        field.side(SideLabel::new().tooltip(tl!(label)).scrub(true).kind(LabelKind::Glyph(GlyphLabel::icon(IconId::new("rotate-ccw")))))
+        field.side(SideLabel::new().tooltip(tl!(label)).scrub(true).kind(LabelKind::Glyph(GlyphLabel::icon(IconId::new("dc-angle")))))
     };
     let out = field
         .show(ui, |ui, _| {
@@ -1000,13 +1000,11 @@ fn guide_rotate_field(app: &mut VectorcraftApp, ui: &mut Ui, absolute: bool) {
     }
 }
 
-/// The icon of a button that mirrors left to right on the page. Lucide's flip icons are named for
-/// their mirror line, so this is `flip-vertical-2`, which draws a vertical line.
-pub(crate) const FLIP_LEFT_RIGHT_ICON: &str = "flip-vertical-2";
+/// The icon of a button that mirrors left to right on the page, with a vertical mirror line.
+pub(crate) const FLIP_LEFT_RIGHT_ICON: &str = "dc-flip-left-right";
 
-/// The icon of a button that mirrors top to bottom on the page: `flip-horizontal-2`, which draws a
-/// horizontal mirror line.
-pub(crate) const FLIP_TOP_BOTTOM_ICON: &str = "flip-horizontal-2";
+/// The icon of a button that mirrors top to bottom on the page, with a horizontal mirror line.
+pub(crate) const FLIP_TOP_BOTTOM_ICON: &str = "dc-flip-top-bottom";
 
 /// Whether axes turned by `degrees` lie nearer a quarter turn than upright, so that each one runs
 /// nearer the other page axis.
